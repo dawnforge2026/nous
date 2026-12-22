@@ -1,8 +1,25 @@
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import type { NodeCapabilities } from "@nous/protocol";
+import {
+  BinaryManifestSchema,
+  type BinaryManifest,
+  type NodeCapabilities,
+  type Platform,
+} from "@nous/protocol";
 import {
   currentArch,
   currentPlatform,
@@ -32,6 +49,54 @@ export interface DoctorReport {
   healthy: boolean;
 }
 
+export interface DoctorSyncAction {
+  name: string;
+  kind: "standalone_binary" | "npm_package";
+  version: string;
+  status: "up_to_date" | "planned" | "installed" | "skipped" | "failed";
+  url?: string;
+  expectedSha256?: string;
+  actualSha256?: string;
+  installedPath?: string;
+  command?: string;
+  note?: string;
+}
+
+export interface DoctorSyncOptions {
+  manifestPath?: string;
+  extraBinDirs?: string[];
+  installBinDir?: string;
+  npmToolsDir?: string;
+  dryRun?: boolean;
+  installNpmPackages?: boolean;
+  /** Override platform/arch for cross-platform planning or tests. */
+  platformOverride?: Platform;
+  archOverride?: "x64" | "arm64";
+}
+
+export interface DoctorSyncReport {
+  platform: string;
+  arch: string;
+  targetKey: string;
+  dryRun: boolean;
+  actions: DoctorSyncAction[];
+  allSynced: boolean;
+  doctor: DoctorReport;
+}
+
+export function resolveManifestTargetKey(
+  platform: Platform = currentPlatform(),
+  arch: "x64" | "arm64" = currentArch(),
+): string {
+  const osPrefix = platform === "darwin" ? "macos" : platform === "win32" ? "windows" : "linux";
+  const archSuffix = arch === "arm64" ? "aarch64" : "x86_64";
+  return `${osPrefix}-${archSuffix}`;
+}
+
+export function computeSha256(data: Buffer): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
 async function probeVersion(bin: string, args: string[] = ["--version"]): Promise<string | null> {
   try {
     const isWinShim = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
@@ -45,18 +110,36 @@ async function probeVersion(bin: string, args: string[] = ["--version"]): Promis
   }
 }
 
+function versionMatches(detected: string | undefined, expected: string | undefined): boolean {
+  if (!detected || !expected) return false;
+  return detected.includes(expected);
+}
+
+function findExtractedFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    const st = statSync(full);
+    if (st.isDirectory()) {
+      out.push(...findExtractedFiles(full));
+    } else if (st.isFile()) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
 export async function runDoctor(opts: {
   manifestPath?: string;
   extraBinDirs?: string[];
 } = {}): Promise<DoctorReport> {
   const extraDirs = opts.extraBinDirs ?? [];
-  let manifest: {
-    npmPackages?: Record<string, { version: string }>;
-    standaloneBinaries?: Record<string, { version: string }>;
-  } = {};
+  let manifest: Partial<BinaryManifest> = {};
 
   if (opts.manifestPath && existsSync(resolve(opts.manifestPath))) {
-    manifest = JSON.parse(readFileSync(resolve(opts.manifestPath), "utf-8")) as typeof manifest;
+    manifest = BinaryManifestSchema.parse(
+      JSON.parse(readFileSync(resolve(opts.manifestPath), "utf-8")),
+    );
   }
 
   const checks: DoctorCheckItem[] = [];
@@ -90,7 +173,7 @@ export async function runDoctor(opts: {
     expectedVersion: hcExpected,
     detectedVersion: hcDetected,
     path: hcBin,
-    note: hcBin ? undefined : "Install via https://releases.herdr.dev/core/install.sh (or install.ps1 on Windows)",
+    note: hcBin ? undefined : "Run `nous doctor --sync` to install SHA-256 verified herdr-core",
   });
 
   // 4. agent-browser
@@ -165,3 +248,234 @@ export async function runDoctor(opts: {
     healthy,
   };
 }
+
+/**
+ * Aligns local node binaries and pinned CLI packages against `binary-manifest.json`.
+ * Strictly verifies SHA-256 digests BEFORE installing any downloaded standalone binary.
+ */
+export async function syncManifestDependencies(
+  opts: DoctorSyncOptions = {},
+): Promise<DoctorSyncReport> {
+  const manifestPath = resolve(opts.manifestPath ?? "binary-manifest.json");
+  if (!existsSync(manifestPath)) {
+    throw new Error(`binary-manifest.json not found at ${manifestPath}`);
+  }
+  const manifest = BinaryManifestSchema.parse(JSON.parse(readFileSync(manifestPath, "utf-8")));
+  const platform = opts.platformOverride ?? currentPlatform();
+  const arch = opts.archOverride ?? currentArch();
+  const targetKey = resolveManifestTargetKey(platform, arch);
+  const dryRun = opts.dryRun ?? false;
+  const installBinDir = resolve(opts.installBinDir ?? join(homedir(), ".local", "bin"));
+  const npmToolsDir = resolve(opts.npmToolsDir ?? join(homedir(), ".nous", "tools"));
+  const extraBinDirs = [installBinDir, join(npmToolsDir, "node_modules", ".bin"), ...(opts.extraBinDirs ?? [])];
+
+  const initialReport = await runDoctor({ manifestPath, extraBinDirs });
+  const actions: DoctorSyncAction[] = [];
+
+  // 1. Standalone binaries (e.g. herdr-core) with strict SHA-256 verification
+  for (const [binName, spec] of Object.entries(manifest.standaloneBinaries)) {
+    const existing = initialReport.checks.find((c) => c.name === binName);
+    if (existing?.status === "ok" && versionMatches(existing.detectedVersion, spec.version)) {
+      actions.push({
+        name: binName,
+        kind: "standalone_binary",
+        version: spec.version,
+        status: "up_to_date",
+        installedPath: existing.path ?? undefined,
+      });
+      continue;
+    }
+
+    const target = spec.targets[targetKey];
+    if (!target) {
+      actions.push({
+        name: binName,
+        kind: "standalone_binary",
+        version: spec.version,
+        status: "skipped",
+        note: `No manifest target published for ${targetKey}`,
+      });
+      continue;
+    }
+
+    if (dryRun) {
+      actions.push({
+        name: binName,
+        kind: "standalone_binary",
+        version: spec.version,
+        status: "planned",
+        url: target.url,
+        expectedSha256: target.sha256,
+        note: `Would download, verify SHA-256, and install into ${installBinDir}`,
+      });
+      continue;
+    }
+
+    const scratch = join(tmpdir(), `nous-sync-${binName}-${Date.now()}`);
+    mkdirSync(scratch, { recursive: true });
+    try {
+      const res = await fetch(target.url);
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} downloading ${target.url}`);
+      }
+      const bytes = Buffer.from(await res.arrayBuffer());
+      const actualSha256 = computeSha256(bytes);
+      if (actualSha256.toLowerCase() !== target.sha256.toLowerCase()) {
+        throw new Error(
+          `SHA-256 mismatch for ${binName}@${spec.version} (${targetKey}): expected ${target.sha256}, got ${actualSha256}`,
+        );
+      }
+
+      const fileName = basename(new URL(target.url).pathname) || `${binName}.bin`;
+      const downloadPath = join(scratch, fileName);
+      writeFileSync(downloadPath, bytes);
+      mkdirSync(installBinDir, { recursive: true });
+
+      const installedPaths: string[] = [];
+      if (fileName.endsWith(".tar.gz") || fileName.endsWith(".tgz")) {
+        const extractDir = join(scratch, "extract");
+        mkdirSync(extractDir, { recursive: true });
+        await execFileAsync("tar", ["-xzf", downloadPath, "-C", extractDir], { timeout: 30_000 });
+        for (const f of findExtractedFiles(extractDir)) {
+          const dest = join(installBinDir, basename(f));
+          copyFileSync(f, dest);
+          if (process.platform !== "win32") chmodSync(dest, 0o755);
+          installedPaths.push(dest);
+        }
+      } else if (fileName.endsWith(".zip")) {
+        const extractDir = join(scratch, "extract");
+        mkdirSync(extractDir, { recursive: true });
+        if (process.platform === "win32") {
+          await execFileAsync(
+            "powershell",
+            [
+              "-NoProfile",
+              "-Command",
+              `Expand-Archive -Path '${downloadPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
+            ],
+            { timeout: 30_000 },
+          );
+        } else {
+          await execFileAsync("unzip", ["-o", downloadPath, "-d", extractDir], { timeout: 30_000 });
+        }
+        for (const f of findExtractedFiles(extractDir)) {
+          const dest = join(installBinDir, basename(f));
+          copyFileSync(f, dest);
+          if (process.platform !== "win32") chmodSync(dest, 0o755);
+          installedPaths.push(dest);
+        }
+      } else {
+        const dest = join(installBinDir, fileName);
+        copyFileSync(downloadPath, dest);
+        if (process.platform !== "win32") chmodSync(dest, 0o755);
+        installedPaths.push(dest);
+      }
+
+      actions.push({
+        name: binName,
+        kind: "standalone_binary",
+        version: spec.version,
+        status: "installed",
+        url: target.url,
+        expectedSha256: target.sha256,
+        actualSha256,
+        installedPath: installedPaths[0] ?? installBinDir,
+      });
+    } catch (err) {
+      actions.push({
+        name: binName,
+        kind: "standalone_binary",
+        version: spec.version,
+        status: "failed",
+        url: target.url,
+        expectedSha256: target.sha256,
+        note: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  }
+
+  // 2. Pinned CLI npm packages (agent-browser, codex-acp, claude-agent-acp, sandbox-runtime)
+  const npmCliMap: Array<{ pkg: string; checkName: string }> = [
+    { pkg: "agent-browser", checkName: "agent-browser" },
+    { pkg: "@agentclientprotocol/codex-acp", checkName: "codex-acp" },
+    { pkg: "@agentclientprotocol/claude-agent-acp", checkName: "claude-acp" },
+    { pkg: "@anthropic-ai/sandbox-runtime", checkName: "os-sandbox" },
+  ];
+
+  for (const item of npmCliMap) {
+    const pkgSpec = manifest.npmPackages[item.pkg];
+    if (!pkgSpec) continue;
+    const existing = initialReport.checks.find((c) => c.name === item.checkName);
+    if (existing?.status === "ok" && versionMatches(existing.detectedVersion, pkgSpec.version)) {
+      actions.push({
+        name: item.pkg,
+        kind: "npm_package",
+        version: pkgSpec.version,
+        status: "up_to_date",
+        installedPath: existing.path ?? undefined,
+      });
+      continue;
+    }
+
+    const pinnedSpec = `${item.pkg}@${pkgSpec.version}`;
+    const installCmd = `npm install --prefix ${npmToolsDir} --no-save ${pinnedSpec}`;
+
+    if (dryRun || !opts.installNpmPackages) {
+      actions.push({
+        name: item.pkg,
+        kind: "npm_package",
+        version: pkgSpec.version,
+        status: dryRun ? "planned" : "skipped",
+        command: installCmd,
+        note: dryRun
+          ? `Would install pinned ${pinnedSpec}`
+          : "Pass installNpmPackages=true (or --install-npm) to install pinned CLI npm packages",
+      });
+      continue;
+    }
+
+    try {
+      mkdirSync(npmToolsDir, { recursive: true });
+      const npmBin = findExecutableOnPath("npm");
+      if (!npmBin) throw new Error("npm binary not found on PATH");
+      const isWinShim = process.platform === "win32" && /\.(cmd|bat)$/i.test(npmBin);
+      await execFileAsync(npmBin, ["install", "--prefix", npmToolsDir, "--no-save", pinnedSpec], {
+        timeout: 120_000,
+        shell: isWinShim,
+      });
+      actions.push({
+        name: item.pkg,
+        kind: "npm_package",
+        version: pkgSpec.version,
+        status: "installed",
+        command: installCmd,
+        installedPath: join(npmToolsDir, "node_modules", ".bin"),
+      });
+    } catch (err) {
+      actions.push({
+        name: item.pkg,
+        kind: "npm_package",
+        version: pkgSpec.version,
+        status: "failed",
+        command: installCmd,
+        note: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  const finalReport = await runDoctor({ manifestPath, extraBinDirs });
+  const allSynced = actions.every((a) => a.status !== "failed");
+
+  return {
+    platform,
+    arch,
+    targetKey,
+    dryRun,
+    actions,
+    allSynced,
+    doctor: finalReport,
+  };
+}
+

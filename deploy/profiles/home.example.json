@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "profile": "home",
+  "displayName": "Home Instance (Personal)",
+  "networkBoundary": "local_only",
+  "hub": {
+    "host": "127.0.0.1",
+    "port": 8788
+  },
+  "node": {
+    "nodeId": "node-home-local",
+    "name": "home-workstation",
+    "hubWsUrl": "ws://127.0.0.1:8788/ws/node",
+    "allowedRoots": [
+      "~/.nous-profiles/home/workspaces"
+    ]
+  },
+  "paths": {
+    "rootDir": "~/.nous-profiles/home",
+    "dbPath": "~/.nous-profiles/home/data/hub.sqlite",
+    "artifactDir": "~/.nous-profiles/home/artifacts",
+    "knowledgeDir": "~/.nous-profiles/home/knowledge",
+    "keysDir": "~/.nous-profiles/home/keys",
+    "browserProfilesDir": "~/.nous-profiles/home/browser-profiles",
+    "credentialsFile": "~/.nous-profiles/home/secrets/credentials.env",
+    "logsDir": "~/.nous-profiles/home/logs"
+  },
+  "channels": {
+    "enabled": ["telegram", "web", "webhook"],
+    "nonOwnerMode": "read_only_l0"
+  },
+  "deployment": {
+    "linuxUserUnit": "nous-hub@home.service",
+    "macosLaunchAgentLabel": "dev.nous.home",
+    "windowsTaskName": "Nous-Node-home"
+  }
+}

@@ -209,6 +209,12 @@ importers:
         specifier: ^13.1.0
         version: 13.1.0
 
+  apps/desktop-tauri:
+    devDependencies:
+      vitest:
+        specifier: ^3.2.7
+        version: 3.2.7(@types/node@22.20.8)(tsx@4.23.16)
+
   apps/hub:
     dependencies:
       '@hono/node-server':

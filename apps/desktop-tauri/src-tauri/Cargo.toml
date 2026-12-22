@@ -1,0 +1,19 @@
+[package]
+name = "nous-desktop"
+version = "0.4.0"
+description = "Nous Agent OS Tauri v2 thin desktop shell (macOS / Windows / Linux)"
+authors = ["Nous Contributors"]
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+name = "nous_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

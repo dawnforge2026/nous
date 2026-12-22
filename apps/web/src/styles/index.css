@@ -688,6 +688,42 @@ body,
   flex: 1;
 }
 
+/* ---------- Inline Sandboxed Visual Cards ---------- */
+
+.visual-card {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.visual-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-muted);
+}
+
+.visual-card-frame {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+}
+
+.visual-card-source {
+  margin: 0;
+  padding: 12px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-x: auto;
+  max-height: 360px;
+  background: var(--bg-canvas);
+}
+
 /* ---------- Responsive Mobile Layout ---------- */
 
 @media (max-width: 900px) {

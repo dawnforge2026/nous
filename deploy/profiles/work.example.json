@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "profile": "work",
+  "displayName": "Work Instance (Isolated)",
+  "networkBoundary": "intranet_only",
+  "hub": {
+    "host": "127.0.0.1",
+    "port": 8787
+  },
+  "node": {
+    "nodeId": "node-work-local",
+    "name": "work-workstation",
+    "hubWsUrl": "ws://127.0.0.1:8787/ws/node",
+    "allowedRoots": [
+      "~/.nous-profiles/work/workspaces"
+    ]
+  },
+  "paths": {
+    "rootDir": "~/.nous-profiles/work",
+    "dbPath": "~/.nous-profiles/work/data/hub.sqlite",
+    "artifactDir": "~/.nous-profiles/work/artifacts",
+    "knowledgeDir": "~/.nous-profiles/work/knowledge",
+    "keysDir": "~/.nous-profiles/work/keys",
+    "browserProfilesDir": "~/.nous-profiles/work/browser-profiles",
+    "credentialsFile": "~/.nous-profiles/work/secrets/credentials.env",
+    "logsDir": "~/.nous-profiles/work/logs"
+  },
+  "channels": {
+    "enabled": ["feishu", "web", "webhook"],
+    "nonOwnerMode": "read_only_l0"
+  },
+  "deployment": {
+    "linuxUserUnit": "nous-hub@work.service",
+    "macosLaunchAgentLabel": "dev.nous.work",
+    "windowsTaskName": "Nous-Node-work"
+  }
+}

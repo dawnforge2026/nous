@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { parseUnifiedDiff, scaleCanvasPoint, toWsUrl } from "./lib/api.js";
+import {
+  buildSandboxedVisualSrcDoc,
+  extractMessageSegments,
+  INLINE_VISUAL_CSP,
+  INLINE_VISUAL_SANDBOX,
+} from "./lib/inline-visuals.js";
 
 describe("@nous/web cockpit utilities", () => {
   it("scales canvas pointer coordinates accurately against frame metadata deviceWidth/deviceHeight", () => {
@@ -39,5 +45,39 @@ describe("@nous/web cockpit utilities", () => {
     expect(toWsUrl("https://hub.example.com", "/ws/browser/n1/work")).toBe(
       "wss://hub.example.com/ws/browser/n1/work",
     );
+  });
+
+  it("enforces strict Inline Visuals sandbox=allow-scripts (NO allow-same-origin) and zero-network CSP", () => {
+    // Non-negotiable security red line (§3.2 / §4.2)
+    expect(INLINE_VISUAL_SANDBOX).toBe("allow-scripts");
+    expect(INLINE_VISUAL_SANDBOX).not.toContain("allow-same-origin");
+    expect(INLINE_VISUAL_CSP).toBe(
+      "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;",
+    );
+
+    const md = [
+      "Summary before chart.",
+      "```nous-visual Latency Breakdown",
+      '<meta http-equiv="Content-Security-Policy" content="default-src *">',
+      '<base href="https://evil.example.com/">',
+      '<div id="chart">42ms</div><script>document.getElementById("chart").textContent += " OK";</script>',
+      "```",
+      "Conclusion after chart.",
+    ].join("\n");
+
+    const segs = extractMessageSegments(md, "evt_1");
+    expect(segs).toHaveLength(3);
+    expect(segs[0]).toEqual({ kind: "text", content: "Summary before chart." });
+    expect(segs[1]?.kind).toBe("visual");
+    if (segs[1]?.kind === "visual") {
+      expect(segs[1].title).toBe("Latency Breakdown");
+      const doc = buildSandboxedVisualSrcDoc(segs[1].html, segs[1].id);
+      expect(doc).toContain(`content="${INLINE_VISUAL_CSP}"`);
+      // Attacker CSP override & <base> MUST be stripped!
+      expect(doc).not.toContain("default-src *");
+      expect(doc).not.toContain("evil.example.com");
+      expect(doc).toContain("nous-visual-resize");
+    }
+    expect(segs[2]).toEqual({ kind: "text", content: "Conclusion after chart." });
   });
 });

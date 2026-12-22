@@ -19,6 +19,13 @@ import {
   type SessionSummary,
   type SkillDraftRecord,
 } from "./lib/api.js";
+import {
+  getDesktopRuntimeInfo,
+  isTauriDesktop,
+  subscribeNativeProfileSwitch,
+  syncTrayStatus,
+  type DesktopRuntimeInfo,
+} from "./lib/tauri-bridge.js";
 import { BrowserTakeoverView } from "./views/BrowserTakeoverView.js";
 import { ObservatoryView } from "./views/ObservatoryView.js";
 import { SessionsView } from "./views/SessionsView.js";
@@ -26,12 +33,13 @@ import { TerminalView } from "./views/TerminalView.js";
 import { TimeMachineView } from "./views/TimeMachineView.js";
 
 type NavTab = "sessions" | "timemachine" | "terminal" | "browser" | "observatory";
+const NAV_ORDER: NavTab[] = ["sessions", "timemachine", "terminal", "browser", "observatory"];
 
 const TAB_META: Record<NavTab, { label: string; title: string; subtitle: string }> = {
   sessions: {
     label: "Sessions",
     title: "Sessions · Live Conversation & L2 Approvals",
-    subtitle: "实时流式对话、模型热切、工具调用时间轴与 L2 同步审批",
+    subtitle: "实时流式对话、模型热切、内联沙箱视觉卡片与 L2 同步审批",
   },
   timemachine: {
     label: "Time Machine",
@@ -59,6 +67,8 @@ export function App() {
   const [tab, setTab] = useState<NavTab>("sessions");
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const [hubUrl, setHubUrl] = useState<string>(defaultHubBaseUrl);
+  const [activeProfile, setActiveProfile] = useState<string>("default");
+  const [desktopInfo, setDesktopInfo] = useState<DesktopRuntimeInfo | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
 
   const [nodes, setNodes] = useState<NodeSummary[]>([]);
@@ -75,6 +85,21 @@ export function App() {
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
+
+  // Detect Tauri v2 desktop thin shell and subscribe to native tray profile switching
+  useEffect(() => {
+    void getDesktopRuntimeInfo().then((info) => {
+      if (info) {
+        setDesktopInfo(info);
+        setActiveProfile(info.profile);
+        if (info.hubUrl) setHubUrl(info.hubUrl);
+      }
+    });
+    return subscribeNativeProfileSwitch(({ profile, hubUrl: nextHub }) => {
+      setActiveProfile(profile);
+      setHubUrl(nextHub);
+    });
+  }, []);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -98,6 +123,23 @@ export function App() {
 
   useEffect(() => {
     void refreshAll();
+  }, [refreshAll]);
+
+  // Non-stealing desktop shortcuts: Cmd/Ctrl+1..5 switches views, Cmd/Ctrl+R in Tauri soft-syncs Hub
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+      const idx = Number(e.key) - 1;
+      if (idx >= 0 && idx < NAV_ORDER.length) {
+        e.preventDefault();
+        setTab(NAV_ORDER[idx]!);
+      } else if (isTauriDesktop() && e.key.toLowerCase() === "r") {
+        e.preventDefault();
+        void refreshAll();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, [refreshAll]);
 
   // Live Hub /ws/ui subscription for hot ephemeral deltas & durable state transitions
@@ -173,6 +215,14 @@ export function App() {
   const proposedDrafts = drafts.filter((d) => d.status === "proposed").length;
   const onlineNodes = nodes.filter((n) => n.status === "online").length;
 
+  useEffect(() => {
+    const lamp = !wsConnected ? "offline" : onlineNodes > 0 ? "online" : "degraded";
+    void syncTrayStatus(
+      lamp,
+      `Nous (${activeProfile}) · ${wsConnected ? "Hub Live" : "Offline"} · ${onlineNodes}/${nodes.length} nodes`,
+    );
+  }, [wsConnected, onlineNodes, nodes.length, activeProfile]);
+
   const meta = TAB_META[tab];
 
   return (
@@ -183,7 +233,9 @@ export function App() {
             <div className="brand-glyph">N</div>
             <div>
               <div className="brand-title">Nous</div>
-              <span className="brand-sub">Agent OS v0.3</span>
+              <span className="brand-sub">
+                {desktopInfo ? `Desktop · ${activeProfile}` : "Agent OS v0.4"}
+              </span>
             </div>
           </div>
           <button

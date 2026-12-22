@@ -35,3 +35,12 @@ jobs:
 
       - name: Run unit & E2E tests
         run: pnpm test
+
+      - name: Install Linux Tauri v2 system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: Compile & test Tauri v2 desktop thin shell (3-OS Rust)
+        run: cargo test --manifest-path apps/desktop-tauri/src-tauri/Cargo.toml

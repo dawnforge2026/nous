@@ -16,6 +16,9 @@ import {
   type DurableEventRecord,
   type SessionSummary,
 } from "../lib/api.js";
+import { InlineVisualCard } from "../components/InlineVisualCard.js";
+import { extractMessageSegments } from "../lib/inline-visuals.js";
+import { subscribeNativeFileDrop } from "../lib/tauri-bridge.js";
 
 interface SessionsViewProps {
   hubUrl: string;
@@ -51,6 +54,16 @@ export function SessionsView({
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    return subscribeNativeFileDrop((paths) => {
+      setPrompt((prev) => {
+        const joined = paths.join("\n");
+        return prev.trim() ? `${prev.trimEnd()}\n${joined}` : joined;
+      });
+      setStatusMsg(`已附加本地真实绝对路径 (${paths.length})`);
+    });
+  }, []);
 
   useEffect(() => {
     if (!newBotId && bots[0]) {
@@ -415,13 +428,30 @@ export function SessionsView({
                 );
               }
               if (evt.kind === "assistant_final") {
+                const rawText = String(evt.payload.finalText ?? "");
+                const segments = extractMessageSegments(rawText, evt.eventId);
                 return (
                   <div key={evt.eventId} className="msg-block assistant">
                     <div className="msg-meta">
                       <span>Assistant · Turn {evt.turnIndex}</span>
                       <span className="mono">seq #{evt.seq}</span>
                     </div>
-                    <p className="msg-content">{String(evt.payload.finalText ?? "")}</p>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                      {segments.map((seg, idx) =>
+                        seg.kind === "visual" ? (
+                          <InlineVisualCard
+                            key={seg.id}
+                            id={seg.id}
+                            title={seg.title}
+                            html={seg.html}
+                          />
+                        ) : (
+                          <p key={`${evt.eventId}_txt_${idx}`} className="msg-content">
+                            {seg.content}
+                          </p>
+                        ),
+                      )}
+                    </div>
                   </div>
                 );
               }

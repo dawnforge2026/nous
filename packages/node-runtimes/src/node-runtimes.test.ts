@@ -1,14 +1,18 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  computeSha256,
   detectOsSandboxKind,
   findExecutableOnPath,
   HerdrPtyRuntime,
   hostExec,
+  resolveManifestTargetKey,
   runDoctor,
+  syncManifestDependencies,
 } from "./index.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -130,5 +134,109 @@ describe("@nous/node-runtimes", () => {
     expect(report.checks.find((c) => c.name === "node")?.status).toBe("ok");
     expect(report.checks.find((c) => c.name === "git")?.status).toBe("ok");
     expect(report.capabilities.acpProviders.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("plans doctor --sync dry-run and strictly verifies SHA-256 before installing standalone binaries", async () => {
+    const dry = await syncManifestDependencies({
+      manifestPath: join(REPO_ROOT, "binary-manifest.json"),
+      dryRun: true,
+      platformOverride: "win32",
+      archOverride: "x64",
+    });
+    expect(dry.targetKey).toBe("windows-x86_64");
+    expect(dry.actions.some((a) => a.name === "herdr-core")).toBe(true);
+
+    // Local HTTP fixture server for real SHA-256 match & tamper rejection
+    const goodPayload = Buffer.from("#!/bin/sh\necho fake-tool 9.9.9\n");
+    const goodSha = computeSha256(goodPayload);
+    const badPayload = Buffer.from("TAMPERED_MALICIOUS_BYTES");
+
+    const srv = createServer((req, res) => {
+      if (req.url === "/good-tool.bin") {
+        res.writeHead(200, { "content-type": "application/octet-stream" });
+        res.end(goodPayload);
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/octet-stream" });
+      res.end(badPayload);
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+    const port = (srv.address() as { port: number }).port;
+
+    const scratch = join(tmpdir(), `nous-sync-test-${Date.now()}`);
+    const binDir = join(scratch, "bin");
+    mkdirSync(scratch, { recursive: true });
+    dirs.push(scratch);
+
+    try {
+      const targetKey = resolveManifestTargetKey();
+      const goodManifest = join(scratch, "good-manifest.json");
+      writeFileSync(
+        goodManifest,
+        JSON.stringify({
+          schemaVersion: 1,
+          updatedAt: "2026-12-22T00:00:00Z",
+          npmPackages: {},
+          standaloneBinaries: {
+            "fake-tool": {
+              version: "9.9.9",
+              license: "Apache-2.0",
+              role: "test",
+              targets: {
+                [targetKey]: {
+                  url: `http://127.0.0.1:${port}/good-tool.bin`,
+                  sha256: goodSha,
+                },
+              },
+            },
+          },
+        }),
+      );
+
+      const okRes = await syncManifestDependencies({
+        manifestPath: goodManifest,
+        installBinDir: binDir,
+        dryRun: false,
+      });
+      expect(okRes.allSynced).toBe(true);
+      expect(okRes.actions[0]?.status).toBe("installed");
+      expect(readFileSync(join(binDir, "good-tool.bin")).equals(goodPayload)).toBe(true);
+
+      // Tampered payload MUST fail SHA-256 verification and NOT write to binDir
+      const badManifest = join(scratch, "bad-manifest.json");
+      writeFileSync(
+        badManifest,
+        JSON.stringify({
+          schemaVersion: 1,
+          updatedAt: "2026-12-22T00:00:00Z",
+          npmPackages: {},
+          standaloneBinaries: {
+            "tampered-tool": {
+              version: "9.9.9",
+              license: "Apache-2.0",
+              role: "test",
+              targets: {
+                [targetKey]: {
+                  url: `http://127.0.0.1:${port}/tampered-tool.bin`,
+                  sha256: goodSha,
+                },
+              },
+            },
+          },
+        }),
+      );
+
+      const failRes = await syncManifestDependencies({
+        manifestPath: badManifest,
+        installBinDir: binDir,
+        dryRun: false,
+      });
+      expect(failRes.allSynced).toBe(false);
+      expect(failRes.actions[0]?.status).toBe("failed");
+      expect(failRes.actions[0]?.note).toContain("SHA-256 mismatch");
+      expect(existsSync(join(binDir, "tampered-tool.bin"))).toBe(false);
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
   });
 });
