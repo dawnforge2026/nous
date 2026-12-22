@@ -1,6 +1,11 @@
+import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { FeishuChannelAdapter } from "@nous/channel-feishu";
+import type { ChannelAdapter } from "@nous/channel-sdk";
+import { TelegramChannelAdapter } from "@nous/channel-telegram";
+import { WebhookChannelAdapter } from "@nous/channel-webhook";
 import {
   assertProfilesPhysicallyIsolated,
   buildDefaultProfileConfig,
@@ -8,6 +13,10 @@ import {
   type NousProfileConfig,
   type ProfileIsolationReport,
 } from "@nous/protocol";
+import {
+  discoverInstalledAcpProviders,
+  type AcpServerLaunchConfig,
+} from "@nous/provider-acp";
 
 export interface ProfileInitResult {
   profile: NousProfileConfig;
@@ -30,6 +39,175 @@ function safeChmod(targetPath: string, mode: number): void {
   } catch {
     // Ignore on filesystems without POSIX permissions
   }
+}
+
+export function parseCredentialsEnv(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eqIdx = line.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = line.slice(0, eqIdx).trim();
+    let value = line.slice(eqIdx + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    if (key && value) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+/**
+ * Reads an isolated 0600 `credentials.env` file into a local map WITHOUT mutating `process.env`
+ * (guarantees channel/Hub secrets never leak into spawned Agent child processes).
+ */
+export function loadCredentialsEnvFile(filePath: string): Record<string, string> {
+  if (!existsSync(filePath)) return {};
+  return parseCredentialsEnv(readFileSync(filePath, "utf-8"));
+}
+
+/**
+ * Ensures the profile's 0600 credentials file has a unique `NOUS_API_TOKEN` and returns it.
+ */
+export function ensureProfileApiToken(credentialsFile: string): string {
+  const existing = loadCredentialsEnvFile(credentialsFile);
+  if (existing.NOUS_API_TOKEN) {
+    return existing.NOUS_API_TOKEN;
+  }
+  const token = `nous_${randomBytes(24).toString("hex")}`;
+  mkdirSync(dirname(credentialsFile), { recursive: true });
+  safeChmod(dirname(credentialsFile), 0o700);
+  const prev = existsSync(credentialsFile) ? readFileSync(credentialsFile, "utf-8") : "";
+  const sep = prev.length > 0 && !prev.endsWith("\n") ? "\n" : "";
+  writeFileSync(credentialsFile, `${prev}${sep}NOUS_API_TOKEN=${token}\n`, "utf-8");
+  safeChmod(credentialsFile, 0o600);
+  return token;
+}
+
+function parseCsvIds(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Declaratively instantiates ONLY configured & enabled `profile.channels.instances` whose secrets
+ * exist in `credentials` (or explicit env fallback). Returns empty array cleanly if none configured,
+ * keeping zero intrusion for external business clients calling Hub REST/WS API directly.
+ */
+export function buildConfiguredChannelAdapters(
+  profile: NousProfileConfig | null,
+  credentials: Record<string, string>,
+): { adapters: ChannelAdapter[]; skipped: Array<{ id: string; reason: string }> } {
+  const adapters: ChannelAdapter[] = [];
+  const skipped: Array<{ id: string; reason: string }> = [];
+  if (!profile || profile.channels.instances.length === 0) {
+    return { adapters, skipped };
+  }
+
+  const readSecret = (envKey: string): string | undefined =>
+    credentials[envKey] ?? process.env[envKey];
+
+  for (const inst of profile.channels.instances) {
+    if (!inst.enabled) {
+      skipped.push({ id: inst.id, reason: "disabled" });
+      continue;
+    }
+
+    const ownerIds = [
+      ...inst.ownerIds,
+      ...(inst.ownerIdsEnv ? parseCsvIds(readSecret(inst.ownerIdsEnv)) : []),
+    ];
+
+    if (inst.kind === "feishu") {
+      const appId = readSecret(inst.appIdEnv ?? "FEISHU_APP_ID");
+      const appSecret = readSecret(inst.appSecretEnv ?? "FEISHU_APP_SECRET");
+      if (!appId || !appSecret) {
+        skipped.push({ id: inst.id, reason: "missing_feishu_credentials" });
+        continue;
+      }
+      const feishuOwners =
+        ownerIds.length > 0 ? ownerIds : parseCsvIds(readSecret("FEISHU_OWNER_OPEN_IDS"));
+      adapters.push(
+        new FeishuChannelAdapter({
+          id: inst.id,
+          appId,
+          appSecret,
+          ownerOpenIds: feishuOwners,
+        }),
+      );
+      continue;
+    }
+
+    if (inst.kind === "telegram") {
+      const botToken = readSecret(inst.botTokenEnv ?? "TELEGRAM_BOT_TOKEN");
+      if (!botToken) {
+        skipped.push({ id: inst.id, reason: "missing_telegram_token" });
+        continue;
+      }
+      const tgOwners =
+        ownerIds.length > 0 ? ownerIds : parseCsvIds(readSecret("TELEGRAM_OWNER_USER_IDS"));
+      adapters.push(
+        new TelegramChannelAdapter({
+          id: inst.id,
+          botToken,
+          ownerUserIds: tgOwners,
+        }),
+      );
+      continue;
+    }
+
+    if (inst.kind === "webhook") {
+      const secret = readSecret(inst.webhookSecretEnv ?? "NOUS_WEBHOOK_SECRET");
+      if (!secret) {
+        skipped.push({ id: inst.id, reason: "missing_webhook_secret" });
+        continue;
+      }
+      adapters.push(
+        new WebhookChannelAdapter({
+          id: inst.id,
+          hmacSecret: secret,
+          trustedSenderIds: ownerIds,
+        }),
+      );
+    }
+  }
+
+  return { adapters, skipped };
+}
+
+/**
+ * Resolves ACP providers for `nous node start` and `nous all-in-one` by combining
+ * locally discovered standard ACP binaries (`agy-acp`, `codex-acp`, `claude-acp`)
+ * with profile-declared custom providers.
+ */
+export function resolveNodeProviders(
+  profile: NousProfileConfig | null,
+  opts: {
+    extraBinDirs?: string[];
+    customProviders?: AcpServerLaunchConfig[];
+    lookupExecutable?: (name: string, extraDirs?: string[]) => string | null;
+  } = {},
+): AcpServerLaunchConfig[] {
+  const custom = [
+    ...(profile?.node.providers ?? []),
+    ...(opts.customProviders ?? []),
+  ];
+  return discoverInstalledAcpProviders({
+    extraBinDirs: opts.extraBinDirs,
+    appDataDir: profile ? join(profile.paths.rootDir, "providers", "agy-data") : undefined,
+    geminiDir: profile ? join(profile.paths.rootDir, "providers", "gemini") : undefined,
+    customProviders: custom,
+    lookupExecutable: opts.lookupExecutable,
+  });
 }
 
 /**
@@ -81,12 +259,14 @@ export function initProfile(opts: {
 
   writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`, "utf-8");
 
-  // Write 0600 credentials template (zero real secrets!)
+  // Write 0600 credentials template with a unique per-profile Hub API token (zero real external secrets!)
   if (!existsSync(cfg.paths.credentialsFile)) {
+    const generatedApiToken = `nous_${randomBytes(24).toString("hex")}`;
     const templateLines = [
       `# Nous credentials for isolated profile: ${cfg.profile}`,
       `# Keep file mode 0600 (owner-only). Never commit or pass into Agent child process env.`,
       `NOUS_PROFILE=${cfg.profile}`,
+      `NOUS_API_TOKEN=${generatedApiToken}`,
       cfg.profile === "work"
         ? `# FEISHU_APP_ID=\n# FEISHU_APP_SECRET=\n# FEISHU_OWNER_OPEN_IDS=`
         : `# TELEGRAM_BOT_TOKEN=\n# TELEGRAM_OWNER_USER_IDS=`,

@@ -1,11 +1,16 @@
 import {
+  createHash,
+  createHmac,
   createPrivateKey,
   createPublicKey,
   generateKeyPairSync,
   randomBytes,
   sign,
+  timingSafeEqual,
   verify,
 } from "node:crypto";
+
+export const SESSION_COOKIE_NAME = "nous_session";
 
 export interface Ed25519KeyPairPem {
   publicKeyPem: string;
@@ -44,4 +49,56 @@ export function verifyChallengeSignature(
   } catch {
     return false;
   }
+}
+
+export function generateApiToken(): string {
+  return `nous_${randomBytes(24).toString("hex")}`;
+}
+
+export function timingSafeTokenEqual(provided: string, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const a = createHash("sha256").update(provided, "utf-8").digest();
+  const b = createHash("sha256").update(expected, "utf-8").digest();
+  return timingSafeEqual(a, b);
+}
+
+export function extractBearerToken(authorizationHeader: string | undefined): string | null {
+  if (!authorizationHeader) return null;
+  const trimmed = authorizationHeader.trim();
+  if (!/^bearer\s+/i.test(trimmed)) return null;
+  const token = trimmed.replace(/^bearer\s+/i, "").trim();
+  return token.length > 0 ? token : null;
+}
+
+export function signSessionCookie(secret: string, expiresAtMs: number): string {
+  const payload = `v1.${Math.trunc(expiresAtMs)}`;
+  const sig = createHmac("sha256", secret).update(payload).digest("hex");
+  return `${payload}.${sig}`;
+}
+
+export function verifySessionCookie(
+  secret: string,
+  cookieValue: string,
+  nowMs = Date.now(),
+): boolean {
+  const parts = cookieValue.split(".");
+  if (parts.length !== 3 || parts[0] !== "v1") return false;
+  const expiresAtMs = Number(parts[1]);
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) return false;
+  const payload = `${parts[0]}.${parts[1]}`;
+  const expectedSig = createHmac("sha256", secret).update(payload).digest("hex");
+  return timingSafeTokenEqual(parts[2] ?? "", expectedSig);
+}
+
+export function parseCookieValue(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return null;
 }

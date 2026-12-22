@@ -7,7 +7,14 @@ import {
   Square,
   Type,
 } from "lucide-react";
-import { hubFetch, scaleCanvasPoint, toWsUrl, type NodeSummary } from "../lib/api.js";
+import {
+  getHubApiToken,
+  hubFetch,
+  isCrossOriginHub,
+  scaleCanvasPoint,
+  toWsUrl,
+  type NodeSummary,
+} from "../lib/api.js";
 
 interface BrowserTakeoverViewProps {
   hubUrl: string;
@@ -109,9 +116,11 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
     stopStream();
     setStatusMsg(null);
 
+    const wsToken = isCrossOriginHub(hubUrl) ? getHubApiToken() : null;
     const url = toWsUrl(
       hubUrl,
       `/ws/browser/${encodeURIComponent(nodeId)}/${encodeURIComponent(profileId.trim())}?maxFps=15`,
+      wsToken,
     );
     const ws = new WebSocket(url);
     wsRef.current = ws;

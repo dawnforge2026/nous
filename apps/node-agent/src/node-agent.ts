@@ -35,6 +35,7 @@ import {
   PtyWriteParamsSchema,
   RunTurnParamsSchema,
   SessionCancelParamsSchema,
+  SessionSteerParamsSchema,
   WorktreeCheckpointParamsSchema,
   WorktreeCheckpointsListParamsSchema,
   WorktreeDiffParamsSchema,
@@ -65,6 +66,7 @@ export interface NodeAgentOptions {
 interface ActiveRunState {
   runId: string;
   sessionId: string;
+  provider: string;
   generation: number;
   abort: AbortController;
   lastEventSeq: number;
@@ -122,6 +124,10 @@ export class NodeAgent {
 
   public registerProvider(cfg: AcpServerLaunchConfig): void {
     this.adapters.set(cfg.id, new AcpProviderAdapter(cfg));
+  }
+
+  public listProviders(): string[] {
+    return [...this.adapters.keys()];
   }
 
   public get isConnected(): boolean {
@@ -187,6 +193,7 @@ export class NodeAgent {
         new Promise((r) => setTimeout(r, 4000)),
       ]);
     }
+    await Promise.allSettled([...this.adapters.values()].map((adapter) => adapter.dispose()));
   }
 
   private connectSocket(): void {
@@ -333,6 +340,7 @@ export class NodeAgent {
           const runState: ActiveRunState = {
             runId: parsed.runId,
             sessionId: parsed.sessionId,
+            provider: parsed.provider,
             generation: parsed.generation,
             abort,
             lastEventSeq: 0,
@@ -345,8 +353,12 @@ export class NodeAgent {
           const isGitRepo = existsSync(join(parsed.cwd, ".git"));
           runState.completion = adapter
             .runTurn({
+              runId: parsed.runId,
               cwd: parsed.cwd,
               prompt: parsed.userPrompt,
+              systemPrompt: parsed.systemPrompt,
+              model: parsed.model,
+              effort: parsed.effort,
               nativeSessionRef: parsed.nativeSessionRef,
               sandbox: parsed.useSandbox
                 ? { allowWriteDirs: [parsed.cwd], allowedDomains: parsed.allowedDomains }
@@ -423,6 +435,25 @@ export class NodeAgent {
             .finally(() => {
               this.activeRuns.delete(parsed.runId);
             });
+          return;
+        }
+
+        case "session.steer": {
+          const parsed = SessionSteerParamsSchema.parse(params);
+          const runState =
+            this.activeRuns.get(parsed.runId) ??
+            [...this.activeRuns.values()].find((r) => r.sessionId === parsed.sessionId);
+          if (!runState) {
+            replyOk({ delivered: false, mode: "not_running" });
+            return;
+          }
+          const adapter = this.adapters.get(runState.provider);
+          if (!adapter) {
+            replyOk({ delivered: false, mode: "not_running" });
+            return;
+          }
+          const steered = await adapter.steer(runState.runId, parsed.text);
+          replyOk(steered);
           return;
         }
 

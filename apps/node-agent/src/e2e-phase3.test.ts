@@ -120,9 +120,11 @@ describe("Phase 3 End-to-End: Browser Takeover Real-Ack Proxy + Time Machine + N
       expect(manifestRes.status).toBe(200);
     }
 
+    const authHeaders = { authorization: `Bearer ${hub.apiToken}` };
+
     // 3. Connect /ws/ui and verify live event delivery (attach listener before open to never miss hello frame)
     const uiEvents: unknown[] = [];
-    const uiWs = new WebSocket(`ws://127.0.0.1:${hubInfo.port}/ws/ui`);
+    const uiWs = new WebSocket(`ws://127.0.0.1:${hubInfo.port}/ws/ui`, { headers: authHeaders });
     uiWs.on("message", (raw) => uiEvents.push(JSON.parse(raw.toString("utf-8"))));
     cleanups.push(() => uiWs.close());
     await new Promise<void>((resolve, reject) => {
@@ -134,7 +136,7 @@ describe("Phase 3 End-to-End: Browser Takeover Real-Ack Proxy + Time Machine + N
     const leaseRes = await (
       await fetch(`${hubInfo.baseUrl}/api/v1/nodes/node-p3-1/browser/lease`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...authHeaders },
         body: JSON.stringify({
           profileId: "work-sso",
           sessionId: "sess-ui",
@@ -147,7 +149,7 @@ describe("Phase 3 End-to-End: Browser Takeover Real-Ack Proxy + Time Machine + N
     const ssoRes = await (
       await fetch(`${hubInfo.baseUrl}/api/v1/nodes/node-p3-1/browser/sso-probe`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...authHeaders },
         body: JSON.stringify({
           profileId: "work-sso",
           checkUrl: "https://app.example.com",
@@ -161,6 +163,7 @@ describe("Phase 3 End-to-End: Browser Takeover Real-Ack Proxy + Time Machine + N
     const receivedFrames: Array<{ seq: number; data: string; metadata: { deviceHeight: number } }> = [];
     const browserWs = new WebSocket(
       `ws://127.0.0.1:${hubInfo.port}/ws/browser/node-p3-1/work-sso?maxFps=15`,
+      { headers: authHeaders },
     );
     browserWs.on("message", (raw) => {
       const msg = JSON.parse(raw.toString("utf-8")) as {
@@ -247,6 +250,7 @@ describe("Phase 3 End-to-End: Browser Takeover Real-Ack Proxy + Time Machine + N
         `${hubInfo.baseUrl}/api/v1/sessions/${sess.id}/diff?worktreePath=${encodeURIComponent(
           repoDir,
         )}&from=${encodeURIComponent(cp1.refName)}&to=${encodeURIComponent(cp2.refName)}`,
+        { headers: authHeaders },
       )
     ).json() as { diff: string };
     expect(diffRes.diff).toContain("-export const state = 'turn1';");
@@ -255,7 +259,7 @@ describe("Phase 3 End-to-End: Browser Takeover Real-Ack Proxy + Time Machine + N
     const rbRes = await (
       await fetch(`${hubInfo.baseUrl}/api/v1/sessions/${sess.id}/rollback`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...authHeaders },
         body: JSON.stringify({
           targetTurnIndex: 1,
           refName: cp1.refName,
@@ -269,7 +273,9 @@ describe("Phase 3 End-to-End: Browser Takeover Real-Ack Proxy + Time Machine + N
     expect(existsSync(join(repoDir, "extra.ts"))).toBe(false);
 
     // 7. Native Observatory endpoint reading directly from Hub SQLite + 30d cold compaction
-    const obsRes = await (await fetch(`${hubInfo.baseUrl}/api/v1/observatory`)).json() as {
+    const obsRes = await (
+      await fetch(`${hubInfo.baseUrl}/api/v1/observatory`, { headers: authHeaders })
+    ).json() as {
       sessions: { total: number };
       nodes: Array<{ id: string }>;
     };
@@ -279,7 +285,7 @@ describe("Phase 3 End-to-End: Browser Takeover Real-Ack Proxy + Time Machine + N
     const compactRes = await (
       await fetch(`${hubInfo.baseUrl}/api/v1/observatory/compact`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...authHeaders },
         body: JSON.stringify({ olderThanDays: 30 }),
       })
     ).json() as { compacted: number };

@@ -141,7 +141,7 @@ describe("Phase 2 End-to-End: IM Channels + Four-Layer Knowledge + Credential-Is
     const feishuMock = createFakeFeishu();
     const feishuAdapter = new FeishuChannelAdapter({
       ownerOpenIds: ["ou_owner"],
-      artifactBridge: new HttpArtifactBridge(hubInfo.baseUrl),
+      artifactBridge: new HttpArtifactBridge(hubInfo.baseUrl, hub.apiToken),
       transport: feishuMock.transport,
     });
     const tgMock = createFakeTelegram();
@@ -368,11 +368,13 @@ describe("Phase 2 End-to-End: IM Channels + Four-Layer Knowledge + Credential-Is
     expect(commits.some((c) => c.subject.includes("linux-bwrap-probe"))).toBe(true);
     expect(hub.knowledge.loadSkill("linux-bwrap-probe")?.body).toContain("probeLinuxBwrapSandbox");
 
+    const authHeaders = { authorization: `Bearer ${hub.apiToken}` };
+
     // DoD 3: Bilingual Chinese (2-char / 3-char / long phrase) + code identifier FTS5 search!
-    const search2Char = await (await fetch(`${hubInfo.baseUrl}/api/v1/search?q=${encodeURIComponent("沙盒")}`)).json() as { hits: unknown[] };
-    const search3Char = await (await fetch(`${hubInfo.baseUrl}/api/v1/search?q=${encodeURIComponent("工作区")}`)).json() as { hits: unknown[] };
-    const searchLong = await (await fetch(`${hubInfo.baseUrl}/api/v1/search?q=${encodeURIComponent("零污染暂存区")}`)).json() as { hits: unknown[] };
-    const searchCode = await (await fetch(`${hubInfo.baseUrl}/api/v1/search?q=${encodeURIComponent("captureCheckpoint")}`)).json() as { hits: unknown[] };
+    const search2Char = await (await fetch(`${hubInfo.baseUrl}/api/v1/search?q=${encodeURIComponent("沙盒")}`, { headers: authHeaders })).json() as { hits: unknown[] };
+    const search3Char = await (await fetch(`${hubInfo.baseUrl}/api/v1/search?q=${encodeURIComponent("工作区")}`, { headers: authHeaders })).json() as { hits: unknown[] };
+    const searchLong = await (await fetch(`${hubInfo.baseUrl}/api/v1/search?q=${encodeURIComponent("零污染暂存区")}`, { headers: authHeaders })).json() as { hits: unknown[] };
+    const searchCode = await (await fetch(`${hubInfo.baseUrl}/api/v1/search?q=${encodeURIComponent("captureCheckpoint")}`, { headers: authHeaders })).json() as { hits: unknown[] };
     expect(search2Char.hits.length).toBeGreaterThanOrEqual(1);
     expect(search3Char.hits.length).toBeGreaterThanOrEqual(1);
     expect(searchLong.hits.length).toBeGreaterThanOrEqual(1);
@@ -403,7 +405,7 @@ describe("Phase 2 End-to-End: IM Channels + Four-Layer Knowledge + Credential-Is
 
     const cronRes = await fetch(`${hubInfo.baseUrl}/api/v1/cron`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...authHeaders },
       body: JSON.stringify({
         name: "every-minute-compaction",
         cronExpr: "* * * * *",
@@ -412,7 +414,7 @@ describe("Phase 2 End-to-End: IM Channels + Four-Layer Knowledge + Credential-Is
       }),
     });
     expect(cronRes.status).toBe(201);
-    const tickRes = await (await fetch(`${hubInfo.baseUrl}/api/v1/cron/tick`, { method: "POST" })).json() as { triggered: string[] };
+    const tickRes = await (await fetch(`${hubInfo.baseUrl}/api/v1/cron/tick`, { method: "POST", headers: authHeaders })).json() as { triggered: string[] };
     expect(tickRes.triggered).toHaveLength(1);
   }, 30_000);
 });

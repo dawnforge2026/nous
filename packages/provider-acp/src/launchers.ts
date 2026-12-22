@@ -1,0 +1,222 @@
+import { existsSync, readFileSync } from "node:fs";
+import { basename, dirname, resolve } from "node:path";
+import { findExecutableOnPath } from "@nous/node-runtimes";
+import type { ProfileProviderConfig } from "@nous/protocol";
+import type { AcpServerLaunchConfig } from "./acp-adapter.js";
+
+export interface ResolvedCommand {
+  command: string;
+  argsPrefix: string[];
+}
+
+export interface AgyAcpLauncherOptions {
+  id?: string;
+  executable?: string;
+  appDataDir?: string;
+  geminiDir?: string;
+  permissionArgs?: string[];
+  extraArgs?: string[];
+  allowlistEnvKeys?: string[];
+  extraEnv?: Record<string, string>;
+  initializeTimeoutMs?: number;
+  idleTimeoutMs?: number;
+}
+
+export interface StandardAcpLauncherOptions {
+  id?: string;
+  executable?: string;
+  extraArgs?: string[];
+  allowlistEnvKeys?: string[];
+  extraEnv?: Record<string, string>;
+  initializeTimeoutMs?: number;
+  idleTimeoutMs?: number;
+}
+
+export interface DiscoverAcpProvidersOptions {
+  extraBinDirs?: string[];
+  appDataDir?: string;
+  geminiDir?: string;
+  customProviders?: Array<AcpServerLaunchConfig | ProfileProviderConfig>;
+  /** Override PATH lookup for deterministic unit testing. */
+  lookupExecutable?: (name: string, extraDirs?: string[]) => string | null;
+}
+
+const DEFAULT_AGY_ENV_ALLOWLIST = ["GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_CLOUD_PROJECT"];
+const DEFAULT_CODEX_ENV_ALLOWLIST = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME"];
+const DEFAULT_CLAUDE_ENV_ALLOWLIST = ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR"];
+
+/**
+ * Rejects raw `npx` / `npx.cmd` invocations (known Windows quoting/zombie/cold-start hazard)
+ * and unwraps Windows npm `.cmd` / `.bat` shims directly to `node <entrypoint.js>` whenever possible.
+ */
+export function resolveDirectExecutable(
+  binPath: string,
+  opts: { platform?: NodeJS.Platform; nodeExecPath?: string } = {},
+): ResolvedCommand {
+  const platform = opts.platform ?? process.platform;
+  const nodeExecPath = opts.nodeExecPath ?? process.execPath;
+  const base = (binPath.split(/[\\/]/).pop() ?? basename(binPath)).toLowerCase();
+
+  if (base === "npx" || base === "npx.cmd" || base === "npx.bat" || base === "npx.exe") {
+    throw new Error(
+      `Refusing to launch ACP provider via raw "${binPath}". Install the provider CLI locally and point directly to its executable or Node JS entrypoint.`,
+    );
+  }
+
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(binPath) && existsSync(binPath)) {
+    const content = readFileSync(binPath, "utf-8");
+    // Standard npm/pnpm Windows shim pattern: "%_prog%" "%dp0%\node_modules\...\bin.js" %*
+    const match =
+      /"%(?:~)?dp0%\\([^"\r\n]+\.(?:mjs|cjs|js))"/i.exec(content) ??
+      /%(?:~)?dp0%\\([^\s"\r\n]+\.(?:mjs|cjs|js))/i.exec(content);
+    if (match?.[1]) {
+      const relScript = match[1].replaceAll("\\", "/");
+      const scriptPath = resolve(dirname(binPath), relScript);
+      if (existsSync(scriptPath)) {
+        return {
+          command: nodeExecPath,
+          argsPrefix: [scriptPath],
+        };
+      }
+    }
+  }
+
+  return { command: binPath, argsPrefix: [] };
+}
+
+/**
+ * Builds an ACP launch config for Antigravity (`agy acp`) with optional isolated
+ * `--app-data-dir`, `--gemini-dir`, and permission arguments.
+ */
+export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpServerLaunchConfig {
+  const rawBin = opts.executable ?? "agy";
+  const resolved = resolveDirectExecutable(rawBin);
+  const args: string[] = [...resolved.argsPrefix, "acp"];
+
+  if (opts.appDataDir) {
+    args.push("--app-data-dir", resolve(opts.appDataDir));
+  }
+  if (opts.geminiDir) {
+    args.push("--gemini-dir", resolve(opts.geminiDir));
+  }
+  if (opts.permissionArgs?.length) {
+    args.push(...opts.permissionArgs);
+  }
+  if (opts.extraArgs?.length) {
+    args.push(...opts.extraArgs);
+  }
+
+  return {
+    id: opts.id ?? "agy-acp",
+    command: resolved.command,
+    args,
+    allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_AGY_ENV_ALLOWLIST,
+    extraEnv: opts.extraEnv,
+    initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
+    idleTimeoutMs: opts.idleTimeoutMs,
+  };
+}
+
+/**
+ * Builds an ACP launch config for Codex (`codex-acp`).
+ */
+export function buildCodexAcpLaunchConfig(
+  opts: StandardAcpLauncherOptions = {},
+): AcpServerLaunchConfig {
+  const rawBin = opts.executable ?? "codex-acp";
+  const resolved = resolveDirectExecutable(rawBin);
+  return {
+    id: opts.id ?? "codex-acp",
+    command: resolved.command,
+    args: [...resolved.argsPrefix, ...(opts.extraArgs ?? [])],
+    allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_CODEX_ENV_ALLOWLIST,
+    extraEnv: opts.extraEnv,
+    initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
+    idleTimeoutMs: opts.idleTimeoutMs,
+  };
+}
+
+/**
+ * Builds an ACP launch config for Claude Code (`claude-agent-acp`).
+ */
+export function buildClaudeAcpLaunchConfig(
+  opts: StandardAcpLauncherOptions = {},
+): AcpServerLaunchConfig {
+  const rawBin = opts.executable ?? "claude-agent-acp";
+  const resolved = resolveDirectExecutable(rawBin);
+  return {
+    id: opts.id ?? "claude-acp",
+    command: resolved.command,
+    args: [...resolved.argsPrefix, ...(opts.extraArgs ?? [])],
+    allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_CLAUDE_ENV_ALLOWLIST,
+    extraEnv: opts.extraEnv,
+    initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
+    idleTimeoutMs: opts.idleTimeoutMs,
+  };
+}
+
+function normalizeCustomProvider(
+  cfg: AcpServerLaunchConfig | ProfileProviderConfig,
+): AcpServerLaunchConfig {
+  const resolved = resolveDirectExecutable(cfg.command);
+  const args = [...resolved.argsPrefix, ...(cfg.args ?? [])];
+
+  const maybeAgy = cfg as ProfileProviderConfig;
+  if (maybeAgy.appDataDir && !args.includes("--app-data-dir")) {
+    args.push("--app-data-dir", resolve(maybeAgy.appDataDir));
+  }
+  if (maybeAgy.geminiDir && !args.includes("--gemini-dir")) {
+    args.push("--gemini-dir", resolve(maybeAgy.geminiDir));
+  }
+
+  return {
+    id: cfg.id,
+    command: resolved.command,
+    args,
+    allowlistEnvKeys: cfg.allowlistEnvKeys,
+    extraEnv: cfg.extraEnv,
+    initializeTimeoutMs: cfg.initializeTimeoutMs,
+    idleTimeoutMs: cfg.idleTimeoutMs,
+  };
+}
+
+/**
+ * Discovers locally installed standard ACP providers (`agy-acp`, `codex-acp`, `claude-acp`)
+ * and merges them with explicit profile/custom providers (custom providers override by `id`).
+ */
+export function discoverInstalledAcpProviders(
+  opts: DiscoverAcpProvidersOptions = {},
+): AcpServerLaunchConfig[] {
+  const lookup = opts.lookupExecutable ?? findExecutableOnPath;
+  const byId = new Map<string, AcpServerLaunchConfig>();
+
+  const agyBin = lookup("agy", opts.extraBinDirs);
+  if (agyBin) {
+    byId.set(
+      "agy-acp",
+      buildAgyAcpLaunchConfig({
+        executable: agyBin,
+        appDataDir: opts.appDataDir,
+        geminiDir: opts.geminiDir,
+      }),
+    );
+  }
+
+  const codexBin = lookup("codex-acp", opts.extraBinDirs);
+  if (codexBin) {
+    byId.set("codex-acp", buildCodexAcpLaunchConfig({ executable: codexBin }));
+  }
+
+  const claudeBin =
+    lookup("claude-agent-acp", opts.extraBinDirs) ??
+    lookup("claude-code-acp", opts.extraBinDirs);
+  if (claudeBin) {
+    byId.set("claude-acp", buildClaudeAcpLaunchConfig({ executable: claudeBin }));
+  }
+
+  for (const custom of opts.customProviders ?? []) {
+    byId.set(custom.id, normalizeCustomProvider(custom));
+  }
+
+  return [...byId.values()];
+}

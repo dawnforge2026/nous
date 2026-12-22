@@ -7,11 +7,16 @@ import { HubServer } from "@nous/hub";
 import { NodeAgent } from "@nous/node-agent";
 import { BrowserBridge, runDoctor, syncManifestDependencies } from "@nous/node-runtimes";
 import { RpcMethodSchemas } from "@nous/protocol";
+import type { AcpServerLaunchConfig } from "@nous/provider-acp";
 import {
+  buildConfiguredChannelAdapters,
   defaultProfilesBaseDir,
+  ensureProfileApiToken,
   initProfile,
+  loadCredentialsEnvFile,
   loadProfile,
   renderDeploymentArtifact,
+  resolveNodeProviders,
   validateProfilesIsolation,
   type DeployRole,
   type DeployTargetOs,
@@ -28,15 +33,29 @@ function defaultHubUrl(): string {
   return process.env.NOUS_HUB_URL ?? "http://127.0.0.1:8787";
 }
 
+function resolveCliToken(explicitToken?: string): string | undefined {
+  if (explicitToken?.trim()) return explicitToken.trim();
+  if (process.env.NOUS_API_TOKEN?.trim()) return process.env.NOUS_API_TOKEN.trim();
+  if (process.env.NOUS_PROFILE?.trim()) {
+    const cfg = loadProfile(process.env.NOUS_PROFILE.trim());
+    const creds = loadCredentialsEnvFile(cfg.paths.credentialsFile);
+    if (creds.NOUS_API_TOKEN) return creds.NOUS_API_TOKEN;
+  }
+  return undefined;
+}
+
 async function apiJson(
   hubUrl: string,
   path: string,
   init?: RequestInit,
+  token?: string,
 ): Promise<unknown> {
+  const bearer = resolveCliToken(token);
   const res = await fetch(`${hubUrl.replace(/\/$/, "")}${path}`, {
     ...init,
     headers: {
       "content-type": "application/json",
+      ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
       ...(init?.headers ?? {}),
     },
   });
@@ -51,6 +70,127 @@ async function apiJson(
     throw new Error(`HTTP ${res.status}: ${JSON.stringify(data)}`);
   }
   return data;
+}
+
+export interface StartHubRuntimeOptions {
+  profile?: string;
+  profilesRoot?: string;
+  host?: string;
+  port?: number;
+  dbPath?: string;
+  webDistDir?: string;
+  apiToken?: string;
+}
+
+export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
+  const profileCfg = opts.profile ? loadProfile(opts.profile, opts.profilesRoot) : null;
+  const credentials = profileCfg ? loadCredentialsEnvFile(profileCfg.paths.credentialsFile) : {};
+  const apiToken =
+    opts.apiToken ??
+    process.env.NOUS_API_TOKEN ??
+    credentials.NOUS_API_TOKEN ??
+    (profileCfg ? ensureProfileApiToken(profileCfg.paths.credentialsFile) : undefined);
+
+  const hub = new HubServer({
+    host: opts.host ?? profileCfg?.hub.host ?? "127.0.0.1",
+    port: opts.port ?? profileCfg?.hub.port ?? 8787,
+    dbPath: resolve(opts.dbPath ?? profileCfg?.paths.dbPath ?? join(homedir(), ".nous", "hub.sqlite")),
+    artifactDir: profileCfg?.paths.artifactDir,
+    knowledgeDir: profileCfg?.paths.knowledgeDir,
+    nonOwnerMode: profileCfg?.channels.nonOwnerMode,
+    apiToken,
+    allowedOrigins: profileCfg?.hub.allowedOrigins,
+    webDistDir: opts.webDistDir
+      ? resolve(opts.webDistDir)
+      : profileCfg?.hub.webDistDir
+        ? resolve(profileCfg.hub.webDistDir)
+        : undefined,
+  });
+
+  const { adapters, skipped } = buildConfiguredChannelAdapters(profileCfg, credentials);
+  for (const adapter of adapters) {
+    hub.registerChannel(adapter);
+  }
+
+  const info = await hub.start();
+  return {
+    hub,
+    info,
+    profile: profileCfg?.profile ?? "default",
+    channelsRegistered: adapters.map((a) => a.id),
+    channelsSkipped: skipped,
+  };
+}
+
+export interface StartNodeRuntimeOptions {
+  profile?: string;
+  profilesRoot?: string;
+  hubWsUrl?: string;
+  nodeId?: string;
+  customProviders?: AcpServerLaunchConfig[];
+  lookupExecutable?: (name: string, extraDirs?: string[]) => string | null;
+}
+
+export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
+  const profileCfg = opts.profile ? loadProfile(opts.profile, opts.profilesRoot) : null;
+  const defaultDataDir = join(homedir(), ".nous");
+  const providers = resolveNodeProviders(profileCfg, {
+    customProviders: opts.customProviders,
+    lookupExecutable: opts.lookupExecutable,
+  });
+
+  const nodeId = opts.nodeId ?? profileCfg?.node.nodeId ?? "node-local";
+  const agent = new NodeAgent({
+    nodeId,
+    name: profileCfg?.node.name,
+    hubWsUrl: opts.hubWsUrl ?? profileCfg?.node.hubWsUrl ?? "ws://127.0.0.1:8787/ws/node",
+    keyDir: profileCfg?.paths.keysDir ?? join(defaultDataDir, "keys"),
+    allowedRoots: profileCfg?.node.allowedRoots,
+    providers,
+    browserBridge: new BrowserBridge({
+      profilesDir: profileCfg?.paths.browserProfilesDir ?? join(defaultDataDir, "browser-profiles"),
+    }),
+  });
+  await agent.start();
+  return {
+    agent,
+    nodeId,
+    profile: profileCfg?.profile ?? "default",
+    providers: agent.listProviders(),
+  };
+}
+
+export interface StartAllInOneRuntimeOptions extends StartHubRuntimeOptions {
+  nodeId?: string;
+  customProviders?: AcpServerLaunchConfig[];
+  lookupExecutable?: (name: string, extraDirs?: string[]) => string | null;
+}
+
+export async function startAllInOneRuntime(opts: StartAllInOneRuntimeOptions = {}) {
+  const hubStarted = await startHubRuntime(opts);
+  try {
+    const nodeStarted = await startNodeRuntime({
+      profile: opts.profile,
+      profilesRoot: opts.profilesRoot,
+      hubWsUrl: hubStarted.info.wsNodeUrl,
+      nodeId: opts.nodeId,
+      customProviders: opts.customProviders,
+      lookupExecutable: opts.lookupExecutable,
+    });
+    return {
+      ...hubStarted,
+      agent: nodeStarted.agent,
+      nodeId: nodeStarted.nodeId,
+      providers: nodeStarted.providers,
+      stop: async () => {
+        await nodeStarted.agent.stop();
+        await hubStarted.hub.stop();
+      },
+    };
+  } catch (err) {
+    await hubStarted.hub.stop();
+    throw err;
+  }
 }
 
 function printOut(data: unknown, asJson: boolean): void {
@@ -70,7 +210,13 @@ export function buildCli(): Command {
     .description("Nous Multi-Machine Agent OS Control Plane CLI")
     .version(CLI_VERSION)
     .option("--hub <url>", "Hub base URL", defaultHubUrl())
+    .option("--token <token>", "Hub API Bearer token (defaults to NOUS_API_TOKEN or profile credentials.env)")
     .option("--json", "Output machine-readable JSON", false);
+
+  const hubApi = (path: string, init?: RequestInit) => {
+    const g = program.opts<{ hub: string; token?: string }>();
+    return apiJson(g.hub, path, init, g.token);
+  };
 
   program
     .command("doctor")
@@ -255,24 +401,27 @@ export function buildCli(): Command {
     .option("--db <path>", "SQLite WAL database path")
     .option("--web-dist <dir>", "Optional built Web PWA dist directory to serve statically")
     .action(async (opts) => {
-      const profileCfg = opts.profile ? loadProfile(opts.profile, opts.profilesRoot) : null;
-      const hub = new HubServer({
-        host: opts.host ?? profileCfg?.hub.host ?? "127.0.0.1",
-        port: Number(opts.port ?? profileCfg?.hub.port ?? 8787),
-        dbPath: resolve(opts.db ?? profileCfg?.paths.dbPath ?? join(homedir(), ".nous", "hub.sqlite")),
-        artifactDir: profileCfg?.paths.artifactDir,
-        knowledgeDir: profileCfg?.paths.knowledgeDir,
-        nonOwnerMode: profileCfg?.channels.nonOwnerMode,
-        webDistDir: opts.webDist
-          ? resolve(opts.webDist)
-          : profileCfg?.hub.webDistDir
-            ? resolve(profileCfg.hub.webDistDir)
-            : undefined,
+      const g = program.opts<{ token?: string }>();
+      const started = await startHubRuntime({
+        profile: opts.profile,
+        profilesRoot: opts.profilesRoot,
+        host: opts.host,
+        port: opts.port ? Number(opts.port) : undefined,
+        dbPath: opts.db,
+        webDistDir: opts.webDist,
+        apiToken: g.token,
       });
-      const info = await hub.start();
-      console.log(JSON.stringify({ status: "hub_started", profile: profileCfg?.profile ?? "default", ...info }));
+      console.log(
+        JSON.stringify({
+          status: "hub_started",
+          profile: started.profile,
+          ...started.info,
+          authEnabled: true,
+          channels: started.channelsRegistered,
+        }),
+      );
       const shutdown = () => {
-        void hub.stop().finally(() => process.exit(0));
+        void started.hub.stop().finally(() => process.exit(0));
       };
       process.once("SIGINT", shutdown);
       process.once("SIGTERM", shutdown);
@@ -286,28 +435,22 @@ export function buildCli(): Command {
     .option("--hub-ws <url>", "Hub WebSocket URL (ws://.../ws/node)")
     .option("--node-id <id>", "Execution node ID")
     .action(async (opts) => {
-      const profileCfg = opts.profile ? loadProfile(opts.profile, opts.profilesRoot) : null;
-      const defaultDataDir = join(homedir(), ".nous");
-      const agent = new NodeAgent({
-        nodeId: opts.nodeId ?? profileCfg?.node.nodeId ?? "node-local",
-        name: profileCfg?.node.name,
-        hubWsUrl: opts.hubWs ?? profileCfg?.node.hubWsUrl ?? "ws://127.0.0.1:8787/ws/node",
-        keyDir: profileCfg?.paths.keysDir ?? join(defaultDataDir, "keys"),
-        allowedRoots: profileCfg?.node.allowedRoots,
-        browserBridge: new BrowserBridge({
-          profilesDir: profileCfg?.paths.browserProfilesDir ?? join(defaultDataDir, "browser-profiles"),
-        }),
+      const started = await startNodeRuntime({
+        profile: opts.profile,
+        profilesRoot: opts.profilesRoot,
+        hubWsUrl: opts.hubWs,
+        nodeId: opts.nodeId,
       });
-      await agent.start();
       console.log(
         JSON.stringify({
           status: "node_started",
-          profile: profileCfg?.profile ?? "default",
-          nodeId: opts.nodeId ?? profileCfg?.node.nodeId ?? "node-local",
+          profile: started.profile,
+          nodeId: started.nodeId,
+          providers: started.providers,
         }),
       );
       const shutdown = () => {
-        void agent.stop().finally(() => process.exit(0));
+        void started.agent.stop().finally(() => process.exit(0));
       };
       process.once("SIGINT", shutdown);
       process.once("SIGTERM", shutdown);
@@ -324,44 +467,30 @@ export function buildCli(): Command {
     .option("--db <path>", "SQLite WAL database path")
     .option("--web-dist <dir>", "Optional built Web PWA dist directory to serve statically")
     .action(async (opts) => {
-      const profileCfg = opts.profile ? loadProfile(opts.profile, opts.profilesRoot) : null;
-      const dataDir = profileCfg?.paths.rootDir ?? join(homedir(), ".nous");
-      const hub = new HubServer({
-        host: opts.host ?? profileCfg?.hub.host ?? "127.0.0.1",
-        port: Number(opts.port ?? profileCfg?.hub.port ?? 8787),
-        dbPath: resolve(opts.db ?? profileCfg?.paths.dbPath ?? join(dataDir, "hub.sqlite")),
-        artifactDir: profileCfg?.paths.artifactDir,
-        knowledgeDir: profileCfg?.paths.knowledgeDir,
-        nonOwnerMode: profileCfg?.channels.nonOwnerMode,
-        webDistDir: opts.webDist
-          ? resolve(opts.webDist)
-          : profileCfg?.hub.webDistDir
-            ? resolve(profileCfg.hub.webDistDir)
-            : undefined,
+      const g = program.opts<{ token?: string }>();
+      const started = await startAllInOneRuntime({
+        profile: opts.profile,
+        profilesRoot: opts.profilesRoot,
+        host: opts.host,
+        port: opts.port ? Number(opts.port) : undefined,
+        nodeId: opts.nodeId,
+        dbPath: opts.db,
+        webDistDir: opts.webDist,
+        apiToken: g.token,
       });
-      const info = await hub.start();
-      const nodeId = opts.nodeId ?? profileCfg?.node.nodeId ?? "node-local";
-      const agent = new NodeAgent({
-        nodeId,
-        name: profileCfg?.node.name,
-        hubWsUrl: info.wsNodeUrl,
-        keyDir: profileCfg?.paths.keysDir ?? join(dataDir, "keys"),
-        allowedRoots: profileCfg?.node.allowedRoots,
-        browserBridge: new BrowserBridge({
-          profilesDir: profileCfg?.paths.browserProfilesDir ?? join(dataDir, "browser-profiles"),
-        }),
-      });
-      await agent.start();
       console.log(
         JSON.stringify({
           status: "all_in_one_started",
-          profile: profileCfg?.profile ?? "default",
-          ...info,
-          nodeId,
+          profile: started.profile,
+          ...started.info,
+          authEnabled: true,
+          nodeId: started.nodeId,
+          providers: started.providers,
+          channels: started.channelsRegistered,
         }),
       );
       const shutdown = () => {
-        void agent.stop().then(() => hub.stop()).finally(() => process.exit(0));
+        void started.stop().finally(() => process.exit(0));
       };
       process.once("SIGINT", shutdown);
       process.once("SIGTERM", shutdown);
@@ -369,14 +498,14 @@ export function buildCli(): Command {
 
   const nodesCmd = program.command("nodes").description("Inspect registered execution nodes");
   nodesCmd.command("list").action(async () => {
-    const g = program.opts<{ hub: string; json: boolean }>();
-    printOut(await apiJson(g.hub, "/api/v1/nodes"), g.json);
+    const g = program.opts<{ json: boolean }>();
+    printOut(await hubApi("/api/v1/nodes"), g.json);
   });
 
   const botsCmd = program.command("bots").description("Manage bots");
   botsCmd.command("list").action(async () => {
     const g = program.opts<{ hub: string; json: boolean }>();
-    printOut(await apiJson(g.hub, "/api/v1/bots"), g.json);
+    printOut(await hubApi("/api/v1/bots"), g.json);
   });
   botsCmd
     .command("create")
@@ -389,7 +518,7 @@ export function buildCli(): Command {
     .option("--policy <level>", "L0|L1|L2", "L1")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
-      const res = await apiJson(g.hub, "/api/v1/bots", {
+      const res = await hubApi("/api/v1/bots", {
         method: "POST",
         body: JSON.stringify({
           name: opts.name,
@@ -413,7 +542,7 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await apiJson(g.hub, "/api/v1/sessions", {
+        await hubApi("/api/v1/sessions", {
           method: "POST",
           body: JSON.stringify({ botId: opts.bot, nodeId: opts.node, entityKey: opts.entity }),
         }),
@@ -431,7 +560,7 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await apiJson(g.hub, `/api/v1/sessions/${opts.session}/turns`, {
+        await hubApi(`/api/v1/sessions/${opts.session}/turns`, {
           method: "POST",
           headers: opts.requestId ? { "idempotency-key": opts.requestId, "x-caller-id": "cli" } : { "x-caller-id": "cli" },
           body: JSON.stringify({
@@ -450,7 +579,7 @@ export function buildCli(): Command {
     .option("--limit <n>", "Max events", "100")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
-      printOut(await apiJson(g.hub, `/api/v1/sessions/${opts.session}/events?limit=${opts.limit}`), g.json);
+      printOut(await hubApi(`/api/v1/sessions/${opts.session}/events?limit=${opts.limit}`), g.json);
     });
 
   sessCmd
@@ -462,9 +591,25 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await apiJson(g.hub, `/api/v1/sessions/${opts.session}/switch-model`, {
+        await hubApi(`/api/v1/sessions/${opts.session}/switch-model`, {
           method: "POST",
           body: JSON.stringify({ provider: opts.provider, model: opts.model, effort: opts.effort }),
+        }),
+        g.json,
+      );
+    });
+
+  sessCmd
+    .command("steer")
+    .description("Send live mid-turn steering instruction to an in-flight session run")
+    .requiredOption("--session <sessionId>")
+    .requiredOption("--text <text>")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/steer`, {
+          method: "POST",
+          body: JSON.stringify({ text: opts.text }),
         }),
         g.json,
       );
@@ -477,7 +622,7 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await apiJson(g.hub, `/api/v1/sessions/${opts.session}/cancel`, {
+        await hubApi(`/api/v1/sessions/${opts.session}/cancel`, {
           method: "POST",
           body: JSON.stringify({ reason: opts.reason }),
         }),
@@ -494,7 +639,7 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await apiJson(g.hub, `/api/v1/approvals/${opts.approval}/resolve`, {
+        await hubApi(`/api/v1/approvals/${opts.approval}/resolve`, {
           method: "POST",
           body: JSON.stringify({
             sessionId: opts.session,
@@ -517,7 +662,7 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await apiJson(g.hub, `/api/v1/nodes/${opts.node}/exec`, {
+        await hubApi(`/api/v1/nodes/${opts.node}/exec`, {
           method: "POST",
           body: JSON.stringify({
             command: opts.cmd,
@@ -535,17 +680,17 @@ export function buildCli(): Command {
     .description("Search bilingual Chinese + code history via FTS5 trigram")
     .action(async (query: string) => {
       const g = program.opts<{ hub: string; json: boolean }>();
-      printOut(await apiJson(g.hub, `/api/v1/search?q=${encodeURIComponent(query)}`), g.json);
+      printOut(await hubApi(`/api/v1/search?q=${encodeURIComponent(query)}`), g.json);
     });
 
   const knowledgeCmd = program.command("knowledge").description("Inspect four-layer knowledge repository");
   knowledgeCmd.command("context").action(async () => {
     const g = program.opts<{ hub: string; json: boolean }>();
-    printOut(await apiJson(g.hub, "/api/v1/knowledge/context"), g.json);
+    printOut(await hubApi("/api/v1/knowledge/context"), g.json);
   });
   knowledgeCmd.command("skill <name>").action(async (name: string) => {
     const g = program.opts<{ hub: string; json: boolean }>();
-    printOut(await apiJson(g.hub, `/api/v1/knowledge/skills/${encodeURIComponent(name)}`), g.json);
+    printOut(await hubApi(`/api/v1/knowledge/skills/${encodeURIComponent(name)}`), g.json);
   });
 
   const draftsCmd = program.command("drafts").description("Review and promote self-distilled knowledge drafts");
@@ -555,7 +700,7 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const qs = opts.status ? `?status=${encodeURIComponent(opts.status)}` : "";
-      printOut(await apiJson(g.hub, `/api/v1/drafts${qs}`), g.json);
+      printOut(await hubApi(`/api/v1/drafts${qs}`), g.json);
     });
   draftsCmd
     .command("approve <draftId>")
@@ -563,7 +708,7 @@ export function buildCli(): Command {
     .action(async (draftId: string, opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await apiJson(g.hub, `/api/v1/drafts/${encodeURIComponent(draftId)}/review`, {
+        await hubApi(`/api/v1/drafts/${encodeURIComponent(draftId)}/review`, {
           method: "POST",
           body: JSON.stringify({ approve: true, removeInvariantIds: opts.removeInvariants }),
         }),
@@ -573,7 +718,7 @@ export function buildCli(): Command {
   draftsCmd.command("reject <draftId>").action(async (draftId: string) => {
     const g = program.opts<{ hub: string; json: boolean }>();
     printOut(
-      await apiJson(g.hub, `/api/v1/drafts/${encodeURIComponent(draftId)}/review`, {
+      await hubApi(`/api/v1/drafts/${encodeURIComponent(draftId)}/review`, {
         method: "POST",
         body: JSON.stringify({ approve: false }),
       }),
@@ -584,7 +729,7 @@ export function buildCli(): Command {
   const cronCmd = program.command("cron").description("Manage Hub scheduled cron jobs");
   cronCmd.command("list").action(async () => {
     const g = program.opts<{ hub: string; json: boolean }>();
-    printOut(await apiJson(g.hub, "/api/v1/cron"), g.json);
+    printOut(await hubApi("/api/v1/cron"), g.json);
   });
   cronCmd
     .command("add")
@@ -597,7 +742,7 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await apiJson(g.hub, "/api/v1/cron", {
+        await hubApi("/api/v1/cron", {
           method: "POST",
           body: JSON.stringify({
             name: opts.name,
@@ -613,11 +758,11 @@ export function buildCli(): Command {
     });
   cronCmd.command("tick").action(async () => {
     const g = program.opts<{ hub: string; json: boolean }>();
-    printOut(await apiJson(g.hub, "/api/v1/cron/tick", { method: "POST" }), g.json);
+    printOut(await hubApi("/api/v1/cron/tick", { method: "POST" }), g.json);
   });
   cronCmd.command("delete <id>").action(async (id: string) => {
     const g = program.opts<{ hub: string; json: boolean }>();
-    printOut(await apiJson(g.hub, `/api/v1/cron/${encodeURIComponent(id)}`, { method: "DELETE" }), g.json);
+    printOut(await hubApi(`/api/v1/cron/${encodeURIComponent(id)}`, { method: "DELETE" }), g.json);
   });
 
   // ---------- Observatory, Time Machine, Persistent PTY & Remote Browser Commands ----------
@@ -625,7 +770,7 @@ export function buildCli(): Command {
   const obsCmd = program.command("observatory").description("Read direct Hub SQLite telemetry and compact cold data");
   obsCmd.command("status").action(async () => {
     const g = program.opts<{ hub: string; json: boolean }>();
-    printOut(await apiJson(g.hub, "/api/v1/observatory"), g.json);
+    printOut(await hubApi("/api/v1/observatory"), g.json);
   });
   obsCmd
     .command("compact")
@@ -633,7 +778,7 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await apiJson(g.hub, "/api/v1/observatory/compact", {
+        await hubApi("/api/v1/observatory/compact", {
           method: "POST",
           body: JSON.stringify({ olderThanDays: Number(opts.days) }),
         }),
@@ -649,7 +794,7 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const qs = opts.worktree ? `?worktreePath=${encodeURIComponent(resolve(opts.worktree))}` : "";
-      printOut(await apiJson(g.hub, `/api/v1/sessions/${encodeURIComponent(opts.session)}/checkpoints${qs}`), g.json);
+      printOut(await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/checkpoints${qs}`), g.json);
     });
   tmCmd
     .command("diff")
@@ -664,7 +809,7 @@ export function buildCli(): Command {
         from: opts.from,
         to: opts.to,
       }).toString();
-      printOut(await apiJson(g.hub, `/api/v1/sessions/${encodeURIComponent(opts.session)}/diff?${qs}`), g.json);
+      printOut(await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/diff?${qs}`), g.json);
     });
   tmCmd
     .command("rollback")
@@ -675,7 +820,7 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await apiJson(g.hub, `/api/v1/sessions/${encodeURIComponent(opts.session)}/rollback`, {
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/rollback`, {
           method: "POST",
           body: JSON.stringify({
             worktreePath: resolve(opts.worktree),
@@ -693,7 +838,7 @@ export function buildCli(): Command {
     .requiredOption("--node <nodeId>")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
-      printOut(await apiJson(g.hub, `/api/v1/nodes/${encodeURIComponent(opts.node)}/pty`), g.json);
+      printOut(await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/pty`), g.json);
     });
   ptyCmd
     .command("run")
@@ -705,7 +850,7 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await apiJson(g.hub, `/api/v1/nodes/${encodeURIComponent(opts.node)}/pty/run`, {
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/pty/run`, {
           method: "POST",
           body: JSON.stringify({
             name: opts.name,
@@ -724,8 +869,7 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await apiJson(
-          g.hub,
+        await hubApi(
           `/api/v1/nodes/${encodeURIComponent(opts.node)}/pty/${encodeURIComponent(opts.name)}/read?lines=${Number(opts.lines)}`,
         ),
         g.json,
@@ -740,8 +884,7 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await apiJson(
-          g.hub,
+        await hubApi(
           `/api/v1/nodes/${encodeURIComponent(opts.node)}/pty/${encodeURIComponent(opts.name)}/write`,
           {
             method: "POST",
@@ -758,8 +901,7 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await apiJson(
-          g.hub,
+        await hubApi(
           `/api/v1/nodes/${encodeURIComponent(opts.node)}/pty/${encodeURIComponent(opts.name)}`,
           { method: "DELETE" },
         ),
@@ -778,7 +920,7 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await apiJson(g.hub, `/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/lease`, {
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/lease`, {
           method: "POST",
           body: JSON.stringify({
             profileId: opts.profile,
@@ -802,7 +944,7 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await apiJson(g.hub, `/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/action`, {
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/action`, {
           method: "POST",
           body: JSON.stringify({
             leaseId: opts.lease,
@@ -823,8 +965,7 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await apiJson(
-          g.hub,
+        await hubApi(
           `/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/lease/${encodeURIComponent(opts.lease)}`,
           { method: "DELETE" },
         ),
@@ -840,7 +981,7 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await apiJson(g.hub, `/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/sso-probe`, {
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/sso-probe`, {
           method: "POST",
           body: JSON.stringify({
             profileId: opts.profile,

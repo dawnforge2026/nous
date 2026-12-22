@@ -27,11 +27,13 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous bots create --name dev --node node-local --provider codex-acp --model gpt-5-codex --home ~/.nous/bots/dev --json\`
 - \`nous session create --bot <botId> --json\`
 - \`nous session send --session <sessionId> --cwd <absPath> --prompt "<text>" --request-id <id> --json\`
+- \`nous session steer --session <sessionId> --text "<instruction>" --json\`
 - \`nous session events --session <sessionId> --json\`
 - \`nous session switch-model --session <sessionId> --model <model> [--provider <provider>] [--effort low|medium|high|xhigh] --json\`
 - \`nous session cancel --session <sessionId> --json\`
 - \`nous approve --approval <approvalId> --session <sessionId> --decision allow_once|allow_session|reject --json\`
 - \`nous exec --node <nodeId> --cwd <absPath> --cmd <binary> [--args "..."] [--no-sandbox] --json\`
+- Pass \`--token <token>\` or set \`NOUS_API_TOKEN\` (auto-loaded from profile \`0600 credentials.env\` when \`NOUS_PROFILE\` is set).
 
 ## Remote Browser (\`agent-browser\`), Persistent PTY (\`herdr-core\`) & Git Time Machine
 

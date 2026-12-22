@@ -190,6 +190,18 @@ importers:
 
   apps/cli:
     dependencies:
+      '@nous/channel-feishu':
+        specifier: workspace:*
+        version: link:../../packages/channel-feishu
+      '@nous/channel-sdk':
+        specifier: workspace:*
+        version: link:../../packages/channel-sdk
+      '@nous/channel-telegram':
+        specifier: workspace:*
+        version: link:../../packages/channel-telegram
+      '@nous/channel-webhook':
+        specifier: workspace:*
+        version: link:../../packages/channel-webhook
       '@nous/core-engine':
         specifier: workspace:*
         version: link:../../packages/core-engine
@@ -205,6 +217,9 @@ importers:
       '@nous/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
+      '@nous/provider-acp':
+        specifier: workspace:*
+        version: link:../../packages/provider-acp
       commander:
         specifier: ^13.1.0
         version: 13.1.0

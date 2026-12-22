@@ -1158,6 +1158,59 @@ export class CoreOrchestrator {
     return { cancelledSessionIds };
   }
 
+  public getActiveRun(sessionId: string): {
+    runId: string;
+    jobId: string;
+    nodeId: string;
+    generation: number;
+    state: string;
+  } | null {
+    const row = this.coreDb.db
+      .prepare(
+        `SELECT id, run_id, node_id, generation, state FROM jobs
+         WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval')
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(sessionId) as
+      | { id: string; run_id: string; node_id: string; generation: number; state: string }
+      | undefined;
+    if (!row) return null;
+    return {
+      runId: row.run_id,
+      jobId: row.id,
+      nodeId: row.node_id,
+      generation: row.generation,
+      state: row.state,
+    };
+  }
+
+  public recordSteerEvent(params: {
+    sessionId: string;
+    runId: string;
+    generation: number;
+    text: string;
+    mode: string;
+  }): DurableEventBroadcast | null {
+    const sess = this.getSession(params.sessionId);
+    if (!sess) return null;
+    const now = Date.now();
+    let published: DurableEventBroadcast | null = null;
+    this.coreDb.transaction(() => {
+      published = this.appendEventInTx(
+        sess.id,
+        sess.turnCount,
+        params.generation,
+        "user_steer",
+        { runId: params.runId, text: params.text, mode: params.mode },
+        now,
+      );
+    });
+    if (published) {
+      this.eventBus.emitDurable(published);
+    }
+    return published;
+  }
+
   // ---------- Activity-based Stall Detection, Search, History & Compaction ----------
 
   public detectStalledJobs(staleThresholdMs = 180_000, now = Date.now()): string[] {
