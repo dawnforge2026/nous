@@ -4,6 +4,7 @@ import {
   adaptOutboundForCapabilities,
   buildApprovalCard,
   ChannelGateway,
+  resolveChannelRoute,
   splitMarkdownLossless,
   verifyChannelAdapterContract,
   type ChannelAdapter,
@@ -242,5 +243,69 @@ describe("@nous/channel-sdk", () => {
     expect(res.inboundVerified).toBe(2);
     expect(res.outboundVerified).toBe(1);
     expect(res.recallVerified).toBe(true);
+  });
+
+  it("resolves multi-channel routes deterministically by specificity (mention > conversation > channel > defaults)", () => {
+    const rules = [
+      { channelId: "feishu-dev", botId: "bot-dev" },
+      { channelId: "feishu-dev", conversationKey: "oc_release", botId: "bot-release" },
+      { channelId: "feishu-dev", mentionPattern: "@sec\\b", botId: "bot-sec" },
+    ];
+    const channelDefaultBots = { "feishu-ops": "bot-ops" };
+
+    expect(
+      resolveChannelRoute({
+        rules,
+        channelDefaultBots,
+        hubDefaultBotId: "bot-fallback",
+        channelId: "feishu-dev",
+        conversationKey: "oc_release",
+        text: "@sec audit release",
+      }),
+    ).toMatchObject({ botRef: "bot-sec", matchedBy: "rule", matchedMention: true });
+
+    expect(
+      resolveChannelRoute({
+        rules,
+        channelDefaultBots,
+        hubDefaultBotId: "bot-fallback",
+        channelId: "feishu-dev",
+        conversationKey: "oc_release",
+        text: "cut v0.4.2",
+      }),
+    ).toMatchObject({ botRef: "bot-release", matchedBy: "rule", matchedMention: false });
+
+    expect(
+      resolveChannelRoute({
+        rules,
+        channelDefaultBots,
+        hubDefaultBotId: "bot-fallback",
+        channelId: "feishu-dev",
+        conversationKey: "oc_other",
+        text: "hello",
+      }),
+    ).toMatchObject({ botRef: "bot-dev", matchedBy: "rule", matchedMention: false });
+
+    expect(
+      resolveChannelRoute({
+        rules,
+        channelDefaultBots,
+        hubDefaultBotId: "bot-fallback",
+        channelId: "feishu-ops",
+        conversationKey: "oc_any",
+        text: "status",
+      }),
+    ).toMatchObject({ botRef: "bot-ops", matchedBy: "channel_default", matchedMention: false });
+
+    expect(
+      resolveChannelRoute({
+        rules,
+        channelDefaultBots,
+        hubDefaultBotId: "bot-fallback",
+        channelId: "telegram-home",
+        conversationKey: "tg_1",
+        text: "hi",
+      }),
+    ).toMatchObject({ botRef: "bot-fallback", matchedBy: "hub_default", matchedMention: false });
   });
 });

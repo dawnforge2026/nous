@@ -11,6 +11,7 @@ import {
   buildApprovalCard,
   buildSkillDraftCard,
   ChannelGateway,
+  resolveChannelRoute,
   type ChannelAdapter,
   type NonOwnerPolicyMode,
 } from "@nous/channel-sdk";
@@ -58,6 +59,7 @@ import {
   WorktreeListParamsSchema,
   WorktreeRemoveParamsSchema,
   type ApprovalRequest,
+  type ChannelRouteRule,
   type CronJob,
   type McpServerConfig,
   type OutboundResponse,
@@ -110,6 +112,10 @@ export interface HubServerOptions {
   outboxPollMs?: number;
   nonOwnerMode?: NonOwnerPolicyMode;
   defaultBotId?: string;
+  /** Declarative multi-channel routing rules (`channelId`, `conversationKey`, `mentionPattern` -> `botId`). */
+  channelRoutes?: ChannelRouteRule[];
+  /** Per-channel-instance default Bot mappings (`channelId` -> bot ID, name, or slug). */
+  channelDefaultBots?: Record<string, string>;
   defaultCwd?: string;
   defaultUseSandbox?: boolean;
   approvalTimeoutMs?: number;
@@ -165,6 +171,8 @@ export class HubServer {
   private readonly host: string;
   private readonly requestedPort: number;
   private readonly defaultBotId?: string;
+  private channelRoutes: ChannelRouteRule[];
+  private readonly channelDefaultBots: Map<string, string>;
   private readonly defaultCwd?: string;
   private readonly defaultUseSandbox: boolean;
   private readonly webDistDir?: string;
@@ -181,6 +189,8 @@ export class HubServer {
     this.allowAutoEnroll = opts.allowAutoEnroll ?? true;
     this.trustedKeys = new Map(Object.entries(opts.trustedNodeKeys ?? {}));
     this.defaultBotId = opts.defaultBotId;
+    this.channelRoutes = [...(opts.channelRoutes ?? [])];
+    this.channelDefaultBots = new Map(Object.entries(opts.channelDefaultBots ?? {}));
     this.defaultCwd = opts.defaultCwd;
     this.defaultUseSandbox = opts.defaultUseSandbox ?? true;
     this.webDistDir = opts.webDistDir ? resolve(opts.webDistDir) : undefined;
@@ -224,26 +234,46 @@ export class HubServer {
       {
         claimIdempotency: (channelId, key) =>
           this.orchestrator.claimChannelIdempotency(channelId, key),
-        resolveOrCreateSession: async ({ channelId, externalKey, conversationKey, threadKey }) => {
-          const existing = this.orchestrator.getChannelBinding(channelId, externalKey);
+        resolveOrCreateSession: async ({
+          channelId,
+          externalKey,
+          conversationKey,
+          threadKey,
+          envelope,
+        }) => {
+          const route = resolveChannelRoute({
+            rules: this.channelRoutes,
+            channelDefaultBots: Object.fromEntries(this.channelDefaultBots),
+            hubDefaultBotId: this.defaultBotId,
+            channelId,
+            conversationKey,
+            text: envelope.text,
+          });
+          const routedBot = route ? this.orchestrator.getBotByNameOrId(route.botRef) : null;
+          const bindingKey =
+            route?.matchedMention && routedBot ? `${externalKey}::bot=${routedBot.id}` : externalKey;
+
+          const existing = this.orchestrator.getChannelBinding(channelId, bindingKey);
           if (existing) {
             const sess = this.orchestrator.getSession(existing.sessionId);
-            if (sess && sess.status !== "closed") {
+            if (sess && sess.status !== "closed" && (!routedBot || sess.botId === routedBot.id)) {
               const bot = this.orchestrator.getBot(sess.botId);
               return { sessionId: sess.id, cwd: this.defaultCwd ?? bot?.homeDir ?? process.cwd() };
             }
           }
+
           const bot =
-            (this.defaultBotId ? this.orchestrator.getBot(this.defaultBotId) : null) ??
+            routedBot ??
+            (this.defaultBotId ? this.orchestrator.getBotByNameOrId(this.defaultBotId) : null) ??
             this.orchestrator.listBots()[0];
           if (!bot) {
             throw new Error("No Bot configured on Hub to handle inbound channel message");
           }
           const session = this.orchestrator.createSession({
             botId: bot.id,
-            entityKey: `${channelId}:${externalKey}`,
+            entityKey: `${channelId}:${bindingKey}`,
           });
-          this.orchestrator.upsertChannelBinding(channelId, externalKey, session.id, {
+          this.orchestrator.upsertChannelBinding(channelId, bindingKey, session.id, {
             conversationKey,
             threadKey,
           });
@@ -321,8 +351,19 @@ export class HubServer {
     return `ws://${this.host}:${this.boundPort}/ws/node`;
   }
 
-  public registerChannel(adapter: ChannelAdapter): void {
+  public registerChannel(adapter: ChannelAdapter, opts?: { defaultBotId?: string }): void {
     this.channels.register(adapter);
+    if (opts?.defaultBotId) {
+      this.channelDefaultBots.set(adapter.id, opts.defaultBotId);
+    }
+  }
+
+  public setChannelRoutes(routes: ChannelRouteRule[]): void {
+    this.channelRoutes = [...routes];
+  }
+
+  public addChannelRoute(rule: ChannelRouteRule): void {
+    this.channelRoutes.push(rule);
   }
 
   private isOriginAllowed(origin: string): boolean {

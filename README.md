@@ -124,6 +124,7 @@ node apps/cli/dist/index.js skills get nous
 | [`apps/desktop-tauri`](./apps/desktop-tauri) | Tauri v2 thin desktop shell wrapping `apps/web/dist` (tray status lamp, profile switcher, native absolute-path drag-and-drop) |
 | [`skills/`](./skills) | Generic platform skills (`skills/nous/` single external CLI skill + internal `bot-architect` and `skill-distiller` meta-skills) |
 | [`deploy/`](./deploy) | Physically isolated `work`/`home` profile examples and 3-OS production daemon templates |
+| [`docs/external-client-integration.md`](./docs/external-client-integration.md) | REST + `/ws/ui` Bearer Token integration guide for external services and multi-channel routing |
 | [`docs/design/`](./docs/design) | System architecture specification, benchmarking analysis, and ADRs |
 
 ---
