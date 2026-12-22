@@ -1,0 +1,9 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+  - "spikes"
+allowBuilds:
+  agent-browser: true
+  esbuild: true
+minimumReleaseAgeExclude:
+  - "@agentclientprotocol/claude-agent-acp@0.119.0"

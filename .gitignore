@@ -1,0 +1,21 @@
+node_modules/
+dist/
+build/
+.turbo/
+.cache/
+*.tsbuildinfo
+*.log
+.DS_Store
+Thumbs.db
+
+# Local runtime state & secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+.nous-data/
+.spike-tmp/
+coverage/

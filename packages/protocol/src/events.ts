@@ -1,0 +1,75 @@
+import { z } from "zod";
+import { ArtifactRefSchema, EffortLevelSchema } from "./common.js";
+
+/**
+ * Ephemeral high-frequency streaming deltas (EventBus / WS only — NEVER persisted per-chunk in SQLite).
+ */
+export const EphemeralDeltaEventSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("text_delta"), text: z.string() }),
+  z.object({ type: z.literal("thinking_delta"), text: z.string() }),
+]);
+export type EphemeralDeltaEvent = z.infer<typeof EphemeralDeltaEventSchema>;
+
+/**
+ * Durable canonical turn events (persisted in SQLite `session_events`).
+ */
+export const CanonicalTurnEventSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("text_delta"), text: z.string() }),
+  z.object({ type: z.literal("thinking_delta"), text: z.string() }),
+  z.object({
+    type: z.literal("tool_start"),
+    callId: z.string().min(1),
+    name: z.string().min(1),
+    input: z.unknown(),
+  }),
+  z.object({
+    type: z.literal("tool_end"),
+    callId: z.string().min(1),
+    output: z.string(),
+    isError: z.boolean(),
+    durationMs: z.number().int().nonnegative(),
+  }),
+  z.object({
+    type: z.literal("usage"),
+    inputTokens: z.number().int().nonnegative(),
+    cachedTokens: z.number().int().nonnegative(),
+    outputTokens: z.number().int().nonnegative(),
+  }),
+  z.object({
+    type: z.literal("model_switch"),
+    fromProvider: z.string(),
+    toProvider: z.string(),
+    model: z.string(),
+    effort: EffortLevelSchema,
+  }),
+  z.object({
+    type: z.literal("checkpoint"),
+    turnIndex: z.number().int().nonnegative(),
+    refName: z.string().min(1),
+    commitOid: z.string().min(7),
+  }),
+  z.object({
+    type: z.literal("done"),
+    finalText: z.string(),
+    nativeSessionRef: z.string().optional(),
+    artifacts: z.array(ArtifactRefSchema).optional(),
+  }),
+  z.object({
+    type: z.literal("error"),
+    code: z.string().min(1),
+    message: z.string(),
+    retryable: z.boolean(),
+  }),
+]);
+export type CanonicalTurnEvent = z.infer<typeof CanonicalTurnEventSchema>;
+
+export const PersistedEventEnvelopeSchema = z.object({
+  eventId: z.string().min(1),
+  sessionId: z.string().min(1),
+  runId: z.string().min(1),
+  turnIndex: z.number().int().nonnegative(),
+  generation: z.number().int().positive(),
+  event: CanonicalTurnEventSchema,
+  createdAt: z.number().int().positive(),
+});
+export type PersistedEventEnvelope = z.infer<typeof PersistedEventEnvelopeSchema>;

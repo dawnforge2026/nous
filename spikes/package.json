@@ -1,0 +1,25 @@
+{
+  "name": "@nous/spikes",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "spike:acp": "tsx src/spike1-acp.ts",
+    "spike:pty": "tsx src/spike2-pty-processtree.ts",
+    "spike:browser": "tsx src/spike3-browser-stream.ts",
+    "spike:sandbox-git-fts": "tsx src/spike4-sandbox-git-fts.ts",
+    "spike:all": "pnpm run spike:acp && pnpm run spike:pty && pnpm run spike:browser && pnpm run spike:sandbox-git-fts"
+  },
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.119.0",
+    "@agentclientprotocol/codex-acp": "2.16.1",
+    "@agentclientprotocol/sdk": "2.15.0",
+    "@anthropic-ai/sandbox-runtime": "0.0.84",
+    "agent-browser": "0.45.1",
+    "ws": "^8.23.4",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.1"
+  }
+}

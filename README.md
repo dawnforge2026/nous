@@ -12,3 +12,19 @@
 4. [03-core-runtime-and-protocol.md](./docs/design/03-core-runtime-and-protocol.md) — SQLite WAL Schema、EventSink + 多泳道 Outbox + 断连对账、ACP-First 适配、`herdr-core` PTY、Hidden Git Refs 与 **L0/L1/L2 双层纵深防御**
 5. [04-channels-knowledge-and-browser.md](./docs/design/04-channels-knowledge-and-browser.md) — Channel Gateway、四层知识自进化、基于 `vercel-labs/agent-browser` 的浏览器引擎、CLI/`doctor` 与 Web PWA / Tauri v2
 6. [05-roadmap-and-handoff-checklist.md](./docs/design/05-roadmap-and-handoff-checklist.md) — 瘦身后的 4~6 周分阶段落地路线图、三端部署规范、DoD 验收标准与绝对红线
+
+## 当前工程进度（Phase 0 已完成）
+
+- **Phase 0 实测报告**：[docs/phase0-spike-report.md](./docs/phase0-spike-report.md)（全部 4 项技术探针实测通过）
+- **外部组件版本锁**：[binary-manifest.json](./binary-manifest.json)
+- **端到端共享协议包**：[`packages/protocol`](./packages/protocol)（Zod v4 强类型契约 + Vitest 单元测试）
+- **探针源码**：[`spikes/`](./spikes)
+
+### 本地校验命令
+
+```bash
+pnpm install
+pnpm typecheck && pnpm build && pnpm test
+pnpm run spike:all
+```
+
