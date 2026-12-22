@@ -140,4 +140,32 @@ describe("@nous/git-workspace", () => {
     expect(await pruneCheckpoints(repo, "sess-cp")).toBe(3);
     expect(await listCheckpoints(repo, "sess-cp")).toEqual([]);
   });
+
+  it("captures same-size tracked edits made within the same second even after crossing a 1s boundary (racy-git)", async () => {
+    const repo = await initTempRepo();
+
+    // Immediately overwrite app.ts with identical byte length (26 bytes) in the same second as initial commit
+    writeFileSync(join(repo, "app.ts"), "export const version = 2;\n");
+
+    const cp1 = await captureCheckpoint({
+      worktreePath: repo,
+      sessionId: "sess-racy",
+      turnIndex: 1,
+    });
+
+    // Wait >1s so tmpIndex would get a strictly newer second if its mtime weren't preserved
+    await new Promise((r) => setTimeout(r, 1100));
+
+    const cp2 = await captureCheckpoint({
+      worktreePath: repo,
+      sessionId: "sess-racy",
+      turnIndex: 2,
+    });
+
+    expect(cp2.skippedUnchanged).toBe(true);
+    expect(cp2.commitOid).toBe(cp1.commitOid);
+
+    const blobContent = (await runGit(repo, ["show", `${cp2.refName}:app.ts`])).stdout;
+    expect(blobContent).toBe("export const version = 2;\n");
+  });
 });

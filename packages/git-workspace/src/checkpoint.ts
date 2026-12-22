@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { runGit } from "./git-exec.js";
@@ -57,11 +57,20 @@ export async function captureCheckpoint(
   const skippedOversizedFiles: Array<{ path: string; bytes: number }> = [];
 
   try {
-    // 1. Copy current index into isolated temp index so tracked deletions/moves are preserved
+    // 1. Copy current index into isolated temp index so tracked deletions/moves are preserved.
+    //    CRITICAL: Preserve the real index's mtime (floored to whole seconds) so Git's racy-git
+    //    check stays intact on Linux/macOS/Windows when a tracked file was modified with identical
+    //    byte length in the same second as the real index update.
     const realIndexRel = (await runGit(cwd, ["rev-parse", "--git-path", "index"])).stdout.trim();
     const realIndexAbs = resolve(cwd, realIndexRel);
     if (existsSync(realIndexAbs)) {
+      const realIndexStat = statSync(realIndexAbs);
       copyFileSync(realIndexAbs, tmpIndex);
+      utimesSync(
+        tmpIndex,
+        Math.floor(realIndexStat.atimeMs / 1000),
+        Math.floor(realIndexStat.mtimeMs / 1000),
+      );
     }
 
     const indexEnv = { GIT_INDEX_FILE: tmpIndex };
@@ -70,12 +79,11 @@ export async function captureCheckpoint(
     await runGit(cwd, ["add", "-u", "--", "."], indexEnv);
 
     // 3. Enumerate untracked non-ignored files and filter oversized binaries
-    const { stdout: untrackedRaw } = await runGit(cwd, [
-      "ls-files",
-      "--others",
-      "--exclude-standard",
-      "-z",
-    ]);
+    const { stdout: untrackedRaw } = await runGit(
+      cwd,
+      ["ls-files", "--others", "--exclude-standard", "-z"],
+      indexEnv,
+    );
     const untracked = untrackedRaw.split("\0").filter(Boolean);
     const eligibleUntracked: string[] = [];
 
