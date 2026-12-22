@@ -13,12 +13,20 @@
 5. [04-channels-knowledge-and-browser.md](./docs/design/04-channels-knowledge-and-browser.md) — Channel Gateway、四层知识自进化、基于 `vercel-labs/agent-browser` 的浏览器引擎、CLI/`doctor` 与 Web PWA / Tauri v2
 6. [05-roadmap-and-handoff-checklist.md](./docs/design/05-roadmap-and-handoff-checklist.md) — 瘦身后的 4~6 周分阶段落地路线图、三端部署规范、DoD 验收标准与绝对红线
 
-## 当前工程进度（Phase 0 已完成）
+## 当前工程进度（Phase 0 + Phase 1 核心底座已完成）
 
-- **Phase 0 实测报告**：[docs/phase0-spike-report.md](./docs/phase0-spike-report.md)（全部 4 项技术探针实测通过）
+- **Phase 0 实测报告**：[docs/phase0-spike-report.md](./docs/phase0-spike-report.md)（4/4 技术探针实测通过）
 - **外部组件版本锁**：[binary-manifest.json](./binary-manifest.json)
-- **端到端共享协议包**：[`packages/protocol`](./packages/protocol)（Zod v4 强类型契约 + Vitest 单元测试）
-- **探针源码**：[`spikes/`](./spikes)
+- **核心包（`packages/`）**：
+  - [`packages/protocol`](./packages/protocol) — 端到端 Zod v4 共享契约（RPC / 事件 / Channel / Policy）
+  - [`packages/core-engine`](./packages/core-engine) — 12 表 SQLite WAL（Node 22 内置 `node:sqlite`）、EventSink、四泳道 Outbox、重连对账、代际围栏、递归/预算熔断、中文 `FTS5 trigram` 与 HMAC ArtifactStore
+  - [`packages/git-workspace`](./packages/git-workspace) — 跨平台 Worktree（APFS CoW / Linux reflink / Windows `longpaths`）+ 隔离临时 `GIT_INDEX_FILE` Hidden Git Ref 检查点与原子回滚
+  - [`packages/node-runtimes`](./packages/node-runtimes) — 跨平台进程树强杀、`hostExec`、`herdr-core` 薄桥接、`@anthropic-ai/sandbox-runtime` 内核沙箱与 `doctor` 体检引擎
+  - [`packages/provider-acp`](./packages/provider-acp) — ACP-First 统一驱动（`@agentclientprotocol/sdk@2.15.0`）、凭据环境清洗、同步 L2 审批回调与跨 Provider 摘要交接
+- **核心应用（`apps/`）**：
+  - [`apps/hub`](./apps/hub) — 单权威星型中枢（Hono REST + Ed25519 反向 WS 节点网关 + 优先级队列 + Artifact HTTP 服务）
+  - [`apps/node-agent`](./apps/node-agent) — 轻量常驻执行节点（Ed25519 身份、自动重连 `activeRuns[]` 对账、本地 ACP / `host.exec` / Hidden Ref 执行）
+  - [`apps/cli`](./apps/cli) — 一等公民 `--json` CLI（`doctor`、`skills get`、`schema`、`all-in-one`、`hub`、`session`、`approve`、`exec`、`search`）
 
 ### 本地校验命令
 
@@ -27,4 +35,5 @@ pnpm install
 pnpm typecheck && pnpm build && pnpm test
 pnpm run spike:all
 ```
+
 

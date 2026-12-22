@@ -1,0 +1,1401 @@
+import { createHash, randomUUID } from "node:crypto";
+import type {
+  ActiveRunReport,
+  ApprovalDecision,
+  ApprovalRequest,
+  CanonicalTurnEvent,
+  EffortLevel,
+  NodeCapabilities,
+  OutboxLane,
+  PermissionLevel,
+  Platform,
+  SessionStatus,
+} from "@nous/protocol";
+import type { CoreDatabase } from "./database.js";
+import { CoreEventBus, type DurableEventBroadcast } from "./event-bus.js";
+
+export interface NodeRecord {
+  id: string;
+  name: string;
+  platform: Platform;
+  arch: "x64" | "arm64";
+  publicKey: string;
+  status: "online" | "offline" | "draining";
+  capabilities: NodeCapabilities;
+  allowedRoots: string[];
+  lastHeartbeat: number;
+}
+
+export interface BotRecord {
+  id: string;
+  name: string;
+  defaultNodeId: string;
+  defaultProvider: string;
+  defaultModel: string;
+  defaultEffort: EffortLevel;
+  permissionPolicy: PermissionLevel;
+  maxDelegationDepth: number;
+  tokenBudgetPerRoot: number;
+  homeDir: string;
+  enabledSkills: string[];
+  updatedAt: number;
+}
+
+export interface SessionRecord {
+  id: string;
+  botId: string;
+  nodeId: string;
+  parentSessionId: string | null;
+  rootSessionId: string;
+  delegationDepth: number;
+  entityKey: string | null;
+  worktreeId: string | null;
+  provider: string;
+  model: string;
+  effort: EffortLevel;
+  contextWindowTokens: number;
+  lastTurnInputTokens: number;
+  nativeSessionRef: string | null;
+  generation: number;
+  status: SessionStatus;
+  turnCount: number;
+  stepCount: number;
+  totalInputTokens: number;
+  totalCachedTokens: number;
+  totalOutputTokens: number;
+  continuityBrief: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface OutboxEffectRow {
+  id: string;
+  lane: OutboxLane;
+  sessionId: string;
+  runId: string | null;
+  generation: number;
+  effectType: string;
+  target: string;
+  payload: unknown;
+  status: "pending" | "inflight" | "done" | "retired" | "dead";
+  attempts: number;
+  nextRetryAt: number;
+  lastError: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ReconcileSummary {
+  nodeId: string;
+  reattachedRunIds: string[];
+  retiredRunIds: string[];
+}
+
+export interface RolloverAssessment {
+  level: "ok" | "soft_warn" | "hard_rollover";
+  windowRatio: number;
+  stepCount: number;
+  reason?: string;
+}
+
+export class IdempotencyConflictError extends Error {
+  constructor(callerId: string, requestId: string) {
+    super(`Idempotency conflict for (${callerId}, ${requestId}): payload hash mismatch`);
+    this.name = "IdempotencyConflictError";
+  }
+}
+
+export class GuardrailError extends Error {
+  constructor(public readonly code: string, message: string) {
+    super(message);
+    this.name = "GuardrailError";
+  }
+}
+
+function sha256Json(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+/**
+ * Hub Orchestrator + EventSink:
+ * - Single SQLite WAL transaction commits events, projections, command receipts, and outbox effects.
+ * - Enforces generation fencing, idempotency, delegation/cycle/budget guardrails, and reconnect reconciliation.
+ */
+export class CoreOrchestrator {
+  constructor(
+    private readonly coreDb: CoreDatabase,
+    public readonly eventBus: CoreEventBus = new CoreEventBus(),
+  ) {}
+
+  // ---------- Nodes & Reconnect Reconciliation ----------
+
+  public upsertNode(params: {
+    id: string;
+    name: string;
+    platform: Platform;
+    arch: "x64" | "arm64";
+    publicKey: string;
+    capabilities: NodeCapabilities;
+    allowedRoots?: string[];
+    status?: "online" | "offline" | "draining";
+  }): NodeRecord {
+    const now = Date.now();
+    const status = params.status ?? "online";
+    const allowedRoots = params.allowedRoots ?? [];
+    this.coreDb.db
+      .prepare(
+        `INSERT INTO nodes (id, name, platform, arch, public_key, status, capabilities, allowed_roots, last_heartbeat, meta_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           platform = excluded.platform,
+           arch = excluded.arch,
+           public_key = excluded.public_key,
+           status = excluded.status,
+           capabilities = excluded.capabilities,
+           allowed_roots = excluded.allowed_roots,
+           last_heartbeat = excluded.last_heartbeat`,
+      )
+      .run(
+        params.id,
+        params.name,
+        params.platform,
+        params.arch,
+        params.publicKey,
+        status,
+        JSON.stringify(params.capabilities),
+        JSON.stringify(allowedRoots),
+        now,
+      );
+    return this.getNode(params.id)!;
+  }
+
+  public getNode(nodeId: string): NodeRecord | null {
+    const row = this.coreDb.db
+      .prepare(
+        `SELECT id, name, platform, arch, public_key, status, capabilities, allowed_roots, last_heartbeat
+         FROM nodes WHERE id = ?`,
+      )
+      .get(nodeId) as
+      | {
+          id: string;
+          name: string;
+          platform: Platform;
+          arch: "x64" | "arm64";
+          public_key: string;
+          status: "online" | "offline" | "draining";
+          capabilities: string;
+          allowed_roots: string;
+          last_heartbeat: number;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      name: row.name,
+      platform: row.platform,
+      arch: row.arch,
+      publicKey: row.public_key,
+      status: row.status,
+      capabilities: JSON.parse(row.capabilities) as NodeCapabilities,
+      allowedRoots: JSON.parse(row.allowed_roots) as string[],
+      lastHeartbeat: row.last_heartbeat,
+    };
+  }
+
+  public listNodes(): NodeRecord[] {
+    const rows = this.coreDb.db.prepare("SELECT id FROM nodes ORDER BY id").all() as Array<{ id: string }>;
+    return rows.map((r) => this.getNode(r.id)!);
+  }
+
+  public markNodeOffline(nodeId: string): void {
+    this.coreDb.db
+      .prepare("UPDATE nodes SET status = 'offline' WHERE id = ?")
+      .run(nodeId);
+  }
+
+  public touchNodeHeartbeat(nodeId: string, now = Date.now()): void {
+    this.coreDb.db
+      .prepare("UPDATE nodes SET status = 'online', last_heartbeat = ? WHERE id = ?")
+      .run(now, nodeId);
+  }
+
+  /**
+   * "Act only on proof" reconnect reconciliation:
+   * - Runs still reported alive by the reconnecting node are kept attached (NEVER re-dispatched!).
+   * - Runs previously `inflight`/`running` on this node that are ABSENT from `activeRuns` are
+   *   retired (outbox -> 'retired', job/session -> 'interrupted_unknown'), NEVER blindly replayed.
+   */
+  public reconcileNodeRuns(nodeId: string, activeRuns: ActiveRunReport[]): ReconcileSummary {
+    const activeMap = new Map(activeRuns.map((r) => [r.runId, r]));
+    const reattachedRunIds: string[] = [];
+    const retiredRunIds: string[] = [];
+    const published: DurableEventBroadcast[] = [];
+    const now = Date.now();
+
+    this.coreDb.transaction(() => {
+      this.coreDb.db
+        .prepare("UPDATE nodes SET status = 'online', last_heartbeat = ? WHERE id = ?")
+        .run(now, nodeId);
+
+      const inflightJobs = this.coreDb.db
+        .prepare(
+          `SELECT id, run_id, session_id, generation, state
+           FROM jobs
+           WHERE node_id = ? AND state IN ('running', 'waiting_approval')`,
+        )
+        .all(nodeId) as Array<{
+        id: string;
+        run_id: string;
+        session_id: string;
+        generation: number;
+        state: string;
+      }>;
+
+      for (const job of inflightJobs) {
+        const live = activeMap.get(job.run_id);
+        if (live && live.generation === job.generation) {
+          reattachedRunIds.push(job.run_id);
+          this.coreDb.db
+            .prepare("UPDATE jobs SET last_activity_at = ? WHERE id = ?")
+            .run(now, job.id);
+        } else {
+          retiredRunIds.push(job.run_id);
+          this.coreDb.db
+            .prepare("UPDATE jobs SET state = 'interrupted_unknown', error_text = ?, finished_at = ? WHERE id = ?")
+            .run("Node reconnected without active run; retired without blind replay", now, job.id);
+          this.coreDb.db
+            .prepare(
+              `UPDATE outbox_effects SET status = 'retired', last_error = ?, updated_at = ?
+               WHERE run_id = ? AND effect_type = 'node.run_turn' AND status IN ('pending', 'inflight')`,
+            )
+            .run("Retired on node reconnect reconciliation", now, job.run_id);
+          this.coreDb.db
+            .prepare(
+              `UPDATE sessions SET status = 'interrupted_unknown', updated_at = ?
+               WHERE id = ? AND generation = ? AND status IN ('running', 'awaiting_approval')`,
+            )
+            .run(now, job.session_id, job.generation);
+
+          const sess = this.getSession(job.session_id);
+          if (sess) {
+            published.push(
+              this.appendEventInTx(
+                job.session_id,
+                sess.turnCount,
+                job.generation,
+                "job_state",
+                { runId: job.run_id, state: "interrupted_unknown", reason: "node_reconcile_missing" },
+                now,
+              ),
+            );
+          }
+        }
+      }
+    });
+
+    for (const evt of published) {
+      this.eventBus.emitDurable(evt);
+    }
+
+    return { nodeId, reattachedRunIds, retiredRunIds };
+  }
+
+  // ---------- Bots ----------
+
+  public createBot(params: {
+    id?: string;
+    name: string;
+    defaultNodeId: string;
+    defaultProvider: string;
+    defaultModel: string;
+    defaultEffort?: EffortLevel;
+    permissionPolicy?: PermissionLevel;
+    maxDelegationDepth?: number;
+    tokenBudgetPerRoot?: number;
+    homeDir: string;
+    enabledSkills?: string[];
+  }): BotRecord {
+    const id = params.id ?? `bot_${randomUUID().slice(0, 8)}`;
+    const now = Date.now();
+    this.coreDb.db
+      .prepare(
+        `INSERT INTO bots (
+          id, name, default_node_id, default_provider, default_model, default_effort,
+          permission_policy, max_delegation_depth, token_budget_per_root, home_dir,
+          enabled_skills, config_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?)`,
+      )
+      .run(
+        id,
+        params.name,
+        params.defaultNodeId,
+        params.defaultProvider,
+        params.defaultModel,
+        params.defaultEffort ?? "medium",
+        params.permissionPolicy ?? "L1",
+        params.maxDelegationDepth ?? 3,
+        params.tokenBudgetPerRoot ?? 2_000_000,
+        params.homeDir,
+        JSON.stringify(params.enabledSkills ?? []),
+        now,
+      );
+    return this.getBot(id)!;
+  }
+
+  public getBot(botId: string): BotRecord | null {
+    const row = this.coreDb.db
+      .prepare(
+        `SELECT id, name, default_node_id, default_provider, default_model, default_effort,
+                permission_policy, max_delegation_depth, token_budget_per_root, home_dir,
+                enabled_skills, updated_at
+         FROM bots WHERE id = ?`,
+      )
+      .get(botId) as
+      | {
+          id: string;
+          name: string;
+          default_node_id: string;
+          default_provider: string;
+          default_model: string;
+          default_effort: EffortLevel;
+          permission_policy: PermissionLevel;
+          max_delegation_depth: number;
+          token_budget_per_root: number;
+          home_dir: string;
+          enabled_skills: string;
+          updated_at: number;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      name: row.name,
+      defaultNodeId: row.default_node_id,
+      defaultProvider: row.default_provider,
+      defaultModel: row.default_model,
+      defaultEffort: row.default_effort,
+      permissionPolicy: row.permission_policy,
+      maxDelegationDepth: row.max_delegation_depth,
+      tokenBudgetPerRoot: row.token_budget_per_root,
+      homeDir: row.home_dir,
+      enabledSkills: JSON.parse(row.enabled_skills) as string[],
+      updatedAt: row.updated_at,
+    };
+  }
+
+  public listBots(): BotRecord[] {
+    const rows = this.coreDb.db.prepare("SELECT id FROM bots ORDER BY name").all() as Array<{ id: string }>;
+    return rows.map((r) => this.getBot(r.id)!);
+  }
+
+  // ---------- Sessions & Guardrails ----------
+
+  public createSession(params: {
+    id?: string;
+    botId: string;
+    nodeId?: string;
+    parentSessionId?: string;
+    entityKey?: string;
+    worktreeId?: string;
+    provider?: string;
+    model?: string;
+    effort?: EffortLevel;
+    contextWindowTokens?: number;
+    continuityBrief?: string;
+  }): SessionRecord {
+    const bot = this.getBot(params.botId);
+    if (!bot) throw new GuardrailError("BOT_NOT_FOUND", `Unknown bot: ${params.botId}`);
+
+    const id = params.id ?? `sess_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const now = Date.now();
+    let rootSessionId = id;
+    let delegationDepth = 0;
+
+    if (params.parentSessionId) {
+      const parent = this.getSession(params.parentSessionId);
+      if (!parent) {
+        throw new GuardrailError("PARENT_NOT_FOUND", `Parent session not found: ${params.parentSessionId}`);
+      }
+      rootSessionId = parent.rootSessionId;
+      delegationDepth = parent.delegationDepth + 1;
+
+      if (delegationDepth > bot.maxDelegationDepth) {
+        throw new GuardrailError(
+          "MAX_DELEGATION_DEPTH_EXCEEDED",
+          `Delegation depth ${delegationDepth} exceeds bot limit ${bot.maxDelegationDepth}`,
+        );
+      }
+
+      // Cycle detection on ancestor chain for same (botId, entityKey)
+      if (params.entityKey) {
+        let cursor: SessionRecord | null = parent;
+        while (cursor) {
+          if (cursor.botId === params.botId && cursor.entityKey === params.entityKey) {
+            throw new GuardrailError(
+              "DELEGATION_CYCLE_DETECTED",
+              `Cycle detected: bot=${params.botId} entity=${params.entityKey} already active in ancestor chain`,
+            );
+          }
+          cursor = cursor.parentSessionId ? this.getSession(cursor.parentSessionId) : null;
+        }
+      }
+
+      // Root token budget circuit breaker
+      const rootTokens = this.getRootTreeTokenUsage(rootSessionId);
+      if (rootTokens >= bot.tokenBudgetPerRoot) {
+        throw new GuardrailError(
+          "ROOT_TOKEN_BUDGET_EXCEEDED",
+          `Root session ${rootSessionId} used ${rootTokens} tokens >= budget ${bot.tokenBudgetPerRoot}`,
+        );
+      }
+    }
+
+    this.coreDb.db
+      .prepare(
+        `INSERT INTO sessions (
+          id, bot_id, node_id, parent_session_id, root_session_id, delegation_depth,
+          entity_key, worktree_id, provider, model, effort, context_window_tokens,
+          continuity_brief, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        bot.id,
+        params.nodeId ?? bot.defaultNodeId,
+        params.parentSessionId ?? null,
+        rootSessionId,
+        delegationDepth,
+        params.entityKey ?? null,
+        params.worktreeId ?? null,
+        params.provider ?? bot.defaultProvider,
+        params.model ?? bot.defaultModel,
+        params.effort ?? bot.defaultEffort,
+        params.contextWindowTokens ?? 200_000,
+        params.continuityBrief ?? null,
+        now,
+        now,
+      );
+
+    return this.getSession(id)!;
+  }
+
+  public getSession(sessionId: string): SessionRecord | null {
+    const row = this.coreDb.db
+      .prepare("SELECT * FROM sessions WHERE id = ?")
+      .get(sessionId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return this.mapSessionRow(row);
+  }
+
+  public listSessions(): SessionRecord[] {
+    const rows = this.coreDb.db
+      .prepare("SELECT * FROM sessions ORDER BY updated_at DESC")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSessionRow(r));
+  }
+
+  public getRootTreeTokenUsage(rootSessionId: string): number {
+    const row = this.coreDb.db
+      .prepare(
+        `SELECT COALESCE(SUM(total_input_tokens + total_output_tokens), 0) AS total
+         FROM sessions WHERE root_session_id = ?`,
+      )
+      .get(rootSessionId) as { total: number };
+    return row.total;
+  }
+
+  public assessRollover(sessionId: string): RolloverAssessment {
+    const sess = this.getSession(sessionId);
+    if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${sessionId}`);
+    const windowRatio =
+      sess.contextWindowTokens > 0 ? sess.lastTurnInputTokens / sess.contextWindowTokens : 0;
+
+    if (windowRatio >= 0.8 || sess.stepCount >= 250) {
+      return {
+        level: "hard_rollover",
+        windowRatio,
+        stepCount: sess.stepCount,
+        reason:
+          windowRatio >= 0.8
+            ? `Context window ratio ${(windowRatio * 100).toFixed(1)}% >= 80%`
+            : `Step count ${sess.stepCount} >= 250`,
+      };
+    }
+    if (windowRatio >= 0.65 || sess.stepCount >= 180) {
+      return {
+        level: "soft_warn",
+        windowRatio,
+        stepCount: sess.stepCount,
+        reason:
+          windowRatio >= 0.65
+            ? `Context window ratio ${(windowRatio * 100).toFixed(1)}% >= 65%`
+            : `Step count ${sess.stepCount} >= 180`,
+      };
+    }
+    return { level: "ok", windowRatio, stepCount: sess.stepCount };
+  }
+
+  // ---------- Idempotent Turn Submission (EventSink) ----------
+
+  public submitTurn(params: {
+    callerId: string;
+    requestId: string;
+    sessionId: string;
+    userPrompt: string;
+    cwd: string;
+    systemPrompt?: string;
+    parentJobId?: string;
+    artifacts?: unknown[];
+    useSandbox?: boolean;
+  }): { deduplicated: boolean; runId: string; jobId: string; turnIndex: number; generation: number } {
+    const payloadHash = sha256Json({
+      sessionId: params.sessionId,
+      userPrompt: params.userPrompt,
+      cwd: params.cwd,
+    });
+
+    const published: DurableEventBroadcast[] = [];
+
+    const result = this.coreDb.transaction(() => {
+      // 1. Check mutation_receipts idempotency
+      const existing = this.coreDb.db
+        .prepare("SELECT payload_hash, receipt_json FROM mutation_receipts WHERE caller_id = ? AND request_id = ?")
+        .get(params.callerId, params.requestId) as
+        | { payload_hash: string; receipt_json: string | null }
+        | undefined;
+
+      if (existing) {
+        if (existing.payload_hash !== payloadHash) {
+          throw new IdempotencyConflictError(params.callerId, params.requestId);
+        }
+        const saved = JSON.parse(existing.receipt_json ?? "{}") as {
+          runId: string;
+          jobId: string;
+          turnIndex: number;
+          generation: number;
+        };
+        return { deduplicated: true, ...saved };
+      }
+
+      const sess = this.getSession(params.sessionId);
+      if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
+      if (sess.status === "closed") {
+        throw new GuardrailError("SESSION_CLOSED", `Session ${sess.id} is closed`);
+      }
+
+      const bot = this.getBot(sess.botId)!;
+      const rootTokens = this.getRootTreeTokenUsage(sess.rootSessionId);
+      if (rootTokens >= bot.tokenBudgetPerRoot) {
+        throw new GuardrailError(
+          "ROOT_TOKEN_BUDGET_EXCEEDED",
+          `Root session ${sess.rootSessionId} exceeded token budget (${rootTokens}/${bot.tokenBudgetPerRoot})`,
+        );
+      }
+
+      const now = Date.now();
+      const nextTurn = sess.turnCount + 1;
+      const runId = `run_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      const jobId = `job_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      const effectId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+
+      // Update session projection
+      this.coreDb.db
+        .prepare(
+          `UPDATE sessions SET status = 'running', turn_count = ?, updated_at = ? WHERE id = ?`,
+        )
+        .run(nextTurn, now, sess.id);
+
+      // Insert job projection
+      this.coreDb.db
+        .prepare(
+          `INSERT INTO jobs (id, run_id, session_id, parent_job_id, node_id, generation, state, last_activity_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+        )
+        .run(jobId, runId, sess.id, params.parentJobId ?? null, sess.nodeId, sess.generation, now, now);
+
+      // Append durable user_msg event + index in FTS5
+      published.push(
+        this.appendEventInTx(sess.id, nextTurn, sess.generation, "user_msg", { text: params.userPrompt }, now),
+      );
+      this.indexFtsInTx(sess.id, sess.botId, nextTurn, "user", params.userPrompt);
+
+      // Enqueue outbox effect in 'turn' lane
+      this.coreDb.db
+        .prepare(
+          `INSERT INTO outbox_effects (id, lane, session_id, run_id, generation, effect_type, target, payload_json, status, created_at, updated_at)
+           VALUES (?, 'turn', ?, ?, ?, 'node.run_turn', ?, ?, 'pending', ?, ?)`,
+        )
+        .run(
+          effectId,
+          sess.id,
+          runId,
+          sess.generation,
+          sess.nodeId,
+          JSON.stringify({
+            runId,
+            jobId,
+            sessionId: sess.id,
+            generation: sess.generation,
+            provider: sess.provider,
+            model: sess.model,
+            effort: sess.effort,
+            nativeSessionRef: sess.nativeSessionRef ?? undefined,
+            cwd: params.cwd,
+            systemPrompt: params.systemPrompt,
+            userPrompt: params.userPrompt,
+            artifacts: params.artifacts ?? [],
+            permissionLevel: bot.permissionPolicy,
+            useSandbox: params.useSandbox ?? true,
+          }),
+          now,
+          now,
+        );
+
+      const receipt = { runId, jobId, turnIndex: nextTurn, generation: sess.generation };
+      this.coreDb.db
+        .prepare(
+          `INSERT INTO mutation_receipts (caller_id, request_id, method, payload_hash, state, receipt_json, created_at)
+           VALUES (?, ?, 'session.submit_turn', ?, 'completed', ?, ?)`,
+        )
+        .run(params.callerId, params.requestId, payloadHash, JSON.stringify(receipt), now);
+
+      return { deduplicated: false, ...receipt };
+    });
+
+    for (const evt of published) {
+      this.eventBus.emitDurable(evt);
+    }
+
+    return result;
+  }
+
+  // ---------- Event Ingestion with Generation Fencing & Hot/Cold Split ----------
+
+  public ingestTurnEvent(params: {
+    sessionId: string;
+    runId: string;
+    generation: number;
+    event: CanonicalTurnEvent;
+    worktreePath?: string;
+  }): { accepted: boolean; reason?: string } {
+    const sess = this.getSession(params.sessionId);
+    if (!sess) return { accepted: false, reason: "session_not_found" };
+
+    // Strict Generation Fencing: drop stale events from superseded/cancelled runs
+    if (params.generation < sess.generation) {
+      return { accepted: false, reason: "stale_generation" };
+    }
+
+    const now = Date.now();
+
+    // Hot path: ephemeral deltas NEVER write to SQLite!
+    if (CoreEventBus.isEphemeralDelta(params.event)) {
+      this.coreDb.db
+        .prepare("UPDATE jobs SET last_activity_at = ?, state = CASE WHEN state = 'queued' THEN 'running' ELSE state END WHERE run_id = ?")
+        .run(now, params.runId);
+      this.eventBus.emitDelta({
+        sessionId: params.sessionId,
+        runId: params.runId,
+        generation: params.generation,
+        delta: params.event,
+        timestamp: now,
+      });
+      return { accepted: true };
+    }
+
+    const published: DurableEventBroadcast[] = [];
+    this.coreDb.transaction(() => {
+      // Re-verify generation inside write lock
+      const locked = this.getSession(params.sessionId);
+      if (!locked || params.generation < locked.generation) return;
+
+      this.coreDb.db
+        .prepare("UPDATE jobs SET last_activity_at = ?, state = CASE WHEN state = 'queued' THEN 'running' ELSE state END WHERE run_id = ?")
+        .run(now, params.runId);
+
+      const ev = params.event;
+      switch (ev.type) {
+        case "tool_start":
+          this.coreDb.db
+            .prepare("UPDATE sessions SET step_count = step_count + 1, updated_at = ? WHERE id = ?")
+            .run(now, locked.id);
+          published.push(
+            this.appendEventInTx(locked.id, locked.turnCount, params.generation, "tool_call", ev, now),
+          );
+          break;
+
+        case "tool_end":
+          published.push(
+            this.appendEventInTx(
+              locked.id,
+              locked.turnCount,
+              params.generation,
+              "tool_result",
+              ev,
+              now,
+              ev.durationMs,
+            ),
+          );
+          break;
+
+        case "usage":
+          this.coreDb.db
+            .prepare(
+              `UPDATE sessions SET
+                 last_turn_input_tokens = ?,
+                 total_input_tokens = total_input_tokens + ?,
+                 total_cached_tokens = total_cached_tokens + ?,
+                 total_output_tokens = total_output_tokens + ?,
+                 updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(ev.inputTokens, ev.inputTokens, ev.cachedTokens, ev.outputTokens, now, locked.id);
+          published.push(
+            this.appendEventInTx(locked.id, locked.turnCount, params.generation, "usage", ev, now),
+          );
+          break;
+
+        case "done": {
+          const needsCheckpoint = Boolean(params.worktreePath);
+          const nextStatus: SessionStatus = needsCheckpoint ? "checkpointing" : "idle";
+          const nextJobState = needsCheckpoint ? "checkpointing" : "succeeded";
+
+          this.coreDb.db
+            .prepare(
+              `UPDATE sessions SET
+                 status = ?,
+                 native_session_ref = COALESCE(?, native_session_ref),
+                 updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(nextStatus, ev.nativeSessionRef ?? null, now, locked.id);
+
+          this.coreDb.db
+            .prepare(
+              `UPDATE jobs SET state = ?, finished_at = CASE WHEN ? = 'succeeded' THEN ? ELSE finished_at END
+               WHERE run_id = ?`,
+            )
+            .run(nextJobState, nextJobState, now, params.runId);
+
+          this.coreDb.db
+            .prepare("UPDATE outbox_effects SET status = 'done', updated_at = ? WHERE run_id = ? AND effect_type = 'node.run_turn'")
+            .run(now, params.runId);
+
+          published.push(
+            this.appendEventInTx(locked.id, locked.turnCount, params.generation, "assistant_final", ev, now),
+          );
+          if (ev.finalText.trim().length > 0) {
+            this.indexFtsInTx(locked.id, locked.botId, locked.turnCount, "assistant", ev.finalText);
+          }
+
+          if (needsCheckpoint && params.worktreePath) {
+            const effId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+            this.coreDb.db
+              .prepare(
+                `INSERT INTO outbox_effects (id, lane, session_id, run_id, generation, effect_type, target, payload_json, status, created_at, updated_at)
+                 VALUES (?, 'checkpoint', ?, ?, ?, 'git.checkpoint', ?, ?, 'pending', ?, ?)`,
+              )
+              .run(
+                effId,
+                locked.id,
+                params.runId,
+                params.generation,
+                locked.nodeId,
+                JSON.stringify({
+                  sessionId: locked.id,
+                  runId: params.runId,
+                  worktreePath: params.worktreePath,
+                  turnIndex: locked.turnCount,
+                }),
+                now,
+                now,
+              );
+          }
+          break;
+        }
+
+        case "checkpoint":
+          this.coreDb.db
+            .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ? AND status = 'checkpointing'")
+            .run(now, locked.id);
+          this.coreDb.db
+            .prepare("UPDATE jobs SET state = 'succeeded', finished_at = ? WHERE run_id = ? AND state = 'checkpointing'")
+            .run(now, params.runId);
+          published.push(
+            this.appendEventInTx(locked.id, ev.turnIndex, params.generation, "checkpoint", ev, now),
+          );
+          break;
+
+        case "error":
+          this.coreDb.db
+            .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?")
+            .run(now, locked.id);
+          this.coreDb.db
+            .prepare("UPDATE jobs SET state = 'failed', error_text = ?, finished_at = ? WHERE run_id = ?")
+            .run(ev.message, now, params.runId);
+          this.coreDb.db
+            .prepare("UPDATE outbox_effects SET status = 'dead', last_error = ?, updated_at = ? WHERE run_id = ? AND effect_type = 'node.run_turn'")
+            .run(ev.message, now, params.runId);
+          published.push(
+            this.appendEventInTx(locked.id, locked.turnCount, params.generation, "error", ev, now),
+          );
+          break;
+
+        default:
+          published.push(
+            this.appendEventInTx(locked.id, locked.turnCount, params.generation, ev.type, ev, now),
+          );
+          break;
+      }
+    });
+
+    for (const evt of published) {
+      this.eventBus.emitDurable(evt);
+    }
+
+    return { accepted: true };
+  }
+
+  // ---------- L2 Approvals ----------
+
+  public recordApprovalRequest(req: ApprovalRequest): boolean {
+    const sess = this.getSession(req.sessionId);
+    if (!sess || req.generation < sess.generation) return false;
+    const now = Date.now();
+    let published: DurableEventBroadcast | null = null;
+    this.coreDb.transaction(() => {
+      this.coreDb.db
+        .prepare("UPDATE sessions SET status = 'awaiting_approval', updated_at = ? WHERE id = ?")
+        .run(now, sess.id);
+      this.coreDb.db
+        .prepare("UPDATE jobs SET state = 'waiting_approval', last_activity_at = ? WHERE run_id = ?")
+        .run(now, req.runId);
+      published = this.appendEventInTx(
+        sess.id,
+        sess.turnCount,
+        req.generation,
+        "approval_req",
+        req,
+        now,
+      );
+    });
+    if (published) this.eventBus.emitDurable(published);
+    return true;
+  }
+
+  public resolveApproval(params: {
+    approvalId: string;
+    sessionId: string;
+    decision: ApprovalDecision;
+    resolvedBy: string;
+    reason?: string;
+  }): { generation: number; nodeId: string } {
+    const sess = this.getSession(params.sessionId);
+    if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
+    const now = Date.now();
+    let published: DurableEventBroadcast | null = null;
+
+    this.coreDb.transaction(() => {
+      this.coreDb.db
+        .prepare("UPDATE sessions SET status = 'running', updated_at = ? WHERE id = ? AND status = 'awaiting_approval'")
+        .run(now, sess.id);
+      this.coreDb.db
+        .prepare("UPDATE jobs SET state = 'running', last_activity_at = ? WHERE session_id = ? AND state = 'waiting_approval'")
+        .run(now, sess.id);
+
+      const resolution = {
+        approvalId: params.approvalId,
+        sessionId: sess.id,
+        generation: sess.generation,
+        decision: params.decision,
+        resolvedBy: params.resolvedBy,
+        reason: params.reason,
+        resolvedAt: now,
+      };
+      published = this.appendEventInTx(
+        sess.id,
+        sess.turnCount,
+        sess.generation,
+        "approval_res",
+        resolution,
+        now,
+      );
+
+      const effId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      this.coreDb.db
+        .prepare(
+          `INSERT INTO outbox_effects (id, lane, session_id, generation, effect_type, target, payload_json, status, created_at, updated_at)
+           VALUES (?, 'control', ?, ?, 'policy.approval_resolve', ?, ?, 'pending', ?, ?)`,
+        )
+        .run(effId, sess.id, sess.generation, sess.nodeId, JSON.stringify(resolution), now, now);
+    });
+
+    if (published) this.eventBus.emitDurable(published);
+    return { generation: sess.generation, nodeId: sess.nodeId };
+  }
+
+  // ---------- Model Switch & Rollback ----------
+
+  public switchModel(params: {
+    sessionId: string;
+    provider?: string;
+    model: string;
+    effort?: EffortLevel;
+    contextWindowTokens?: number;
+  }): SessionRecord {
+    const sess = this.getSession(params.sessionId);
+    if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
+    const nextProvider = params.provider ?? sess.provider;
+    const providerChanged = nextProvider !== sess.provider;
+    const nextGen = sess.generation + 1;
+    const now = Date.now();
+    let published: DurableEventBroadcast | null = null;
+
+    this.coreDb.transaction(() => {
+      // Switching across providers clears native_session_ref so next turn uses canonical handoff
+      this.coreDb.db
+        .prepare(
+          `UPDATE sessions SET
+             provider = ?,
+             model = ?,
+             effort = ?,
+             context_window_tokens = COALESCE(?, context_window_tokens),
+             native_session_ref = CASE WHEN ? THEN NULL ELSE native_session_ref END,
+             generation = ?,
+             updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextProvider,
+          params.model,
+          params.effort ?? sess.effort,
+          params.contextWindowTokens ?? null,
+          providerChanged ? 1 : 0,
+          nextGen,
+          now,
+          sess.id,
+        );
+
+      published = this.appendEventInTx(
+        sess.id,
+        sess.turnCount,
+        nextGen,
+        "model_switch",
+        {
+          type: "model_switch",
+          fromProvider: sess.provider,
+          toProvider: nextProvider,
+          model: params.model,
+          effort: params.effort ?? sess.effort,
+        },
+        now,
+      );
+    });
+
+    if (published) this.eventBus.emitDurable(published);
+    return this.getSession(sess.id)!;
+  }
+
+  /**
+   * Prepare session state for "Edit from here" rollback to turn N.
+   * If provider cannot rollback natively, clears native_session_ref to prevent conversation/filesystem split-brain.
+   */
+  public prepareRollback(params: {
+    sessionId: string;
+    targetTurn: number;
+    supportsNativeRollback: boolean;
+  }): SessionRecord {
+    const sess = this.getSession(params.sessionId);
+    if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
+    if (sess.status === "checkpointing") {
+      throw new GuardrailError("CHECKPOINT_IN_PROGRESS", "Wait for active checkpoint barrier before rollback");
+    }
+    const nextGen = sess.generation + 1;
+    const now = Date.now();
+
+    this.coreDb.transaction(() => {
+      this.coreDb.db
+        .prepare(
+          `UPDATE sessions SET
+             turn_count = ?,
+             generation = ?,
+             status = 'idle',
+             native_session_ref = CASE WHEN ? THEN native_session_ref ELSE NULL END,
+             updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(params.targetTurn, nextGen, params.supportsNativeRollback ? 1 : 0, now, sess.id);
+    });
+
+    return this.getSession(sess.id)!;
+  }
+
+  // ---------- Cascade Cancel ----------
+
+  public cancelSessionTree(sessionId: string, reason = "user_cancelled"): { cancelledSessionIds: string[] } {
+    const target = this.getSession(sessionId);
+    if (!target) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${sessionId}`);
+
+    const now = Date.now();
+    const cancelledSessionIds: string[] = [];
+    const published: DurableEventBroadcast[] = [];
+
+    this.coreDb.transaction(() => {
+      // Collect target + all descendants in the same root tree
+      const allInRoot = this.coreDb.db
+        .prepare("SELECT id, parent_session_id, node_id, generation, turn_count FROM sessions WHERE root_session_id = ?")
+        .all(target.rootSessionId) as Array<{
+        id: string;
+        parent_session_id: string | null;
+        node_id: string;
+        generation: number;
+        turn_count: number;
+      }>;
+
+      const toCancel = new Set<string>([sessionId]);
+      let added = true;
+      while (added) {
+        added = false;
+        for (const s of allInRoot) {
+          if (s.parent_session_id && toCancel.has(s.parent_session_id) && !toCancel.has(s.id)) {
+            toCancel.add(s.id);
+            added = true;
+          }
+        }
+      }
+
+      for (const s of allInRoot) {
+        if (!toCancel.has(s.id)) continue;
+        const nextGen = s.generation + 1;
+        cancelledSessionIds.push(s.id);
+
+        this.coreDb.db
+          .prepare("UPDATE sessions SET generation = ?, status = 'idle', updated_at = ? WHERE id = ?")
+          .run(nextGen, now, s.id);
+
+        this.coreDb.db
+          .prepare(
+            `UPDATE jobs SET state = 'cancelled', error_text = ?, finished_at = ?
+             WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval')`,
+          )
+          .run(reason, now, s.id);
+
+        this.coreDb.db
+          .prepare(
+            `UPDATE outbox_effects SET status = 'retired', last_error = ?, updated_at = ?
+             WHERE session_id = ? AND effect_type = 'node.run_turn' AND status IN ('pending', 'inflight')`,
+          )
+          .run(reason, now, s.id);
+
+        // Emit high-priority 'control' lane cancel effect
+        const effId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+        this.coreDb.db
+          .prepare(
+            `INSERT INTO outbox_effects (id, lane, session_id, generation, effect_type, target, payload_json, status, created_at, updated_at)
+             VALUES (?, 'control', ?, ?, 'node.cancel', ?, ?, 'pending', ?, ?)`,
+          )
+          .run(
+            effId,
+            s.id,
+            nextGen,
+            s.node_id,
+            JSON.stringify({ sessionId: s.id, newGeneration: nextGen, reason }),
+            now,
+            now,
+          );
+
+        published.push(
+          this.appendEventInTx(s.id, s.turn_count, nextGen, "job_state", { state: "cancelled", reason }, now),
+        );
+      }
+    });
+
+    for (const evt of published) {
+      this.eventBus.emitDurable(evt);
+    }
+
+    return { cancelledSessionIds };
+  }
+
+  // ---------- Activity-based Stall Detection, Search, History & Compaction ----------
+
+  public detectStalledJobs(staleThresholdMs = 180_000, now = Date.now()): string[] {
+    const cutoff = now - staleThresholdMs;
+    const stalled = this.coreDb.db
+      .prepare("SELECT id FROM jobs WHERE state = 'running' AND last_activity_at < ?")
+      .all(cutoff) as Array<{ id: string }>;
+
+    if (stalled.length === 0) return [];
+
+    this.coreDb.transaction(() => {
+      const upd = this.coreDb.db.prepare("UPDATE jobs SET state = 'stalled' WHERE id = ?");
+      for (const row of stalled) {
+        upd.run(row.id);
+      }
+    });
+    return stalled.map((r) => r.id);
+  }
+
+  public listSessionEvents(sessionId: string, limit = 100): DurableEventBroadcast[] {
+    const rows = this.coreDb.db
+      .prepare(
+        `SELECT seq, event_id, session_id, turn_index, generation, kind, payload_json, created_at
+         FROM session_events WHERE session_id = ? ORDER BY seq ASC LIMIT ?`,
+      )
+      .all(sessionId, limit) as Array<{
+      seq: number;
+      event_id: string;
+      session_id: string;
+      turn_index: number;
+      generation: number;
+      kind: string;
+      payload_json: string;
+      created_at: number;
+    }>;
+    return rows.map((r) => ({
+      seq: r.seq,
+      eventId: r.event_id,
+      sessionId: r.session_id,
+      turnIndex: r.turn_index,
+      generation: r.generation,
+      kind: r.kind,
+      payload: JSON.parse(r.payload_json),
+      createdAt: r.created_at,
+    }));
+  }
+
+  /**
+   * Bilingual Chinese + code search using FTS5 trigram (>=3 chars) with automatic LIKE fallback (1-2 chars).
+   */
+  public searchHistory(
+    query: string,
+    limit = 20,
+  ): Array<{ sessionId: string; botId: string; turnIndex: number; role: string; content: string }> {
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+
+    const rows =
+      trimmed.length >= 3
+        ? (this.coreDb.db
+            .prepare(
+              `SELECT session_id, bot_id, turn_index, role, content
+               FROM session_fts WHERE session_fts MATCH ? LIMIT ?`,
+            )
+            .all(`"${trimmed.replaceAll('"', '""')}"`, limit) as Array<{
+            session_id: string;
+            bot_id: string;
+            turn_index: number;
+            role: string;
+            content: string;
+          }>)
+        : (this.coreDb.db
+            .prepare(
+              `SELECT session_id, bot_id, turn_index, role, content
+               FROM session_fts WHERE content LIKE ? LIMIT ?`,
+            )
+            .all(`%${trimmed}%`, limit) as Array<{
+            session_id: string;
+            bot_id: string;
+            turn_index: number;
+            role: string;
+            content: string;
+          }>);
+
+    return rows.map((r) => ({
+      sessionId: r.session_id,
+      botId: r.bot_id,
+      turnIndex: r.turn_index,
+      role: r.role,
+      content: r.content,
+    }));
+  }
+
+  /**
+   * 30-day cold compaction: shrinks oversized tool_result payloads on closed sessions to keep SQLite compact.
+   */
+  public compactColdToolResults(olderThanMs = 30 * 24 * 60 * 60 * 1000, now = Date.now()): number {
+    const cutoff = now - olderThanMs;
+    const rows = this.coreDb.db
+      .prepare(
+        `SELECT e.seq, e.payload_json
+         FROM session_events e
+         JOIN sessions s ON s.id = e.session_id
+         WHERE s.status = 'closed' AND e.kind = 'tool_result' AND e.created_at < ?
+           AND length(e.payload_json) > 512`,
+      )
+      .all(cutoff) as Array<{ seq: number; payload_json: string }>;
+
+    if (rows.length === 0) return 0;
+
+    this.coreDb.transaction(() => {
+      const upd = this.coreDb.db.prepare("UPDATE session_events SET payload_json = ? WHERE seq = ?");
+      for (const r of rows) {
+        const parsed = JSON.parse(r.payload_json) as Record<string, unknown>;
+        const outputStr = typeof parsed.output === "string" ? parsed.output : "";
+        upd.run(
+          JSON.stringify({
+            ...parsed,
+            output: `${outputStr.slice(0, 200)}...[compacted ${outputStr.length} chars]`,
+            compacted: true,
+          }),
+          r.seq,
+        );
+      }
+    });
+
+    return rows.length;
+  }
+
+  // ---------- Outbox Queries (used by Multi-Lane OutboxWorker) ----------
+
+  public claimPendingOutbox(lane: OutboxLane, limit = 10, now = Date.now()): OutboxEffectRow[] {
+    return this.coreDb.transaction(() => {
+      const rows = this.coreDb.db
+        .prepare(
+          `SELECT * FROM outbox_effects
+           WHERE lane = ? AND status = 'pending' AND next_retry_at <= ?
+           ORDER BY created_at ASC LIMIT ?`,
+        )
+        .all(lane, now, limit) as Array<Record<string, unknown>>;
+
+      const claimed: OutboxEffectRow[] = [];
+      const markInflight = this.coreDb.db.prepare(
+        "UPDATE outbox_effects SET status = 'inflight', attempts = attempts + 1, updated_at = ? WHERE id = ?",
+      );
+
+      for (const r of rows) {
+        const sessionId = String(r.session_id);
+        // Per-session ordering barrier across 'turn' and 'checkpoint' lanes
+        if (lane === "turn" || lane === "checkpoint") {
+          const busy = this.coreDb.db
+            .prepare(
+              `SELECT 1 FROM outbox_effects
+               WHERE session_id = ? AND lane IN ('turn', 'checkpoint') AND status = 'inflight' LIMIT 1`,
+            )
+            .get(sessionId);
+          if (busy) continue;
+        }
+        markInflight.run(now, String(r.id));
+        claimed.push({
+          id: String(r.id),
+          lane: r.lane as OutboxLane,
+          sessionId,
+          runId: (r.run_id as string | null) ?? null,
+          generation: Number(r.generation),
+          effectType: String(r.effect_type),
+          target: String(r.target),
+          payload: JSON.parse(String(r.payload_json)),
+          status: "inflight",
+          attempts: Number(r.attempts) + 1,
+          nextRetryAt: Number(r.next_retry_at),
+          lastError: (r.last_error as string | null) ?? null,
+          createdAt: Number(r.created_at),
+          updatedAt: now,
+        });
+      }
+      return claimed;
+    });
+  }
+
+  public markOutboxDone(effectId: string): void {
+    this.coreDb.db
+      .prepare("UPDATE outbox_effects SET status = 'done', updated_at = ? WHERE id = ?")
+      .run(Date.now(), effectId);
+  }
+
+  public markOutboxFailed(effectId: string, error: string, retryable: boolean, maxAttempts = 5): void {
+    const now = Date.now();
+    const row = this.coreDb.db
+      .prepare("SELECT attempts, effect_type FROM outbox_effects WHERE id = ?")
+      .get(effectId) as { attempts: number; effect_type: string } | undefined;
+    if (!row) return;
+
+    // Never auto-retry side-effecting node.run_turn if dispatch failed ambiguously unless explicitly retryable
+    if (!retryable || row.attempts >= maxAttempts) {
+      this.coreDb.db
+        .prepare("UPDATE outbox_effects SET status = 'dead', last_error = ?, updated_at = ? WHERE id = ?")
+        .run(error, now, effectId);
+      return;
+    }
+
+    const backoffMs = Math.min(30_000, 500 * 2 ** (row.attempts - 1));
+    this.coreDb.db
+      .prepare("UPDATE outbox_effects SET status = 'pending', next_retry_at = ?, last_error = ?, updated_at = ? WHERE id = ?")
+      .run(now + backoffMs, error, now, effectId);
+  }
+
+  // ---------- Internal helpers ----------
+
+  private appendEventInTx(
+    sessionId: string,
+    turnIndex: number,
+    generation: number,
+    kind: string,
+    payload: unknown,
+    createdAt: number,
+    durationMs?: number,
+  ): DurableEventBroadcast {
+    const eventId = `evt_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const info = this.coreDb.db
+      .prepare(
+        `INSERT INTO session_events (event_id, session_id, turn_index, generation, kind, payload_json, duration_ms, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(eventId, sessionId, turnIndex, generation, kind, JSON.stringify(payload), durationMs ?? null, createdAt);
+
+    return {
+      seq: Number(info.lastInsertRowid),
+      eventId,
+      sessionId,
+      turnIndex,
+      generation,
+      kind,
+      payload,
+      createdAt,
+    };
+  }
+
+  private indexFtsInTx(
+    sessionId: string,
+    botId: string,
+    turnIndex: number,
+    role: string,
+    content: string,
+  ): void {
+    this.coreDb.db
+      .prepare(
+        "INSERT INTO session_fts (session_id, bot_id, turn_index, role, content) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run(sessionId, botId, turnIndex, role, content);
+  }
+
+  private mapSessionRow(row: Record<string, unknown>): SessionRecord {
+    return {
+      id: String(row.id),
+      botId: String(row.bot_id),
+      nodeId: String(row.node_id),
+      parentSessionId: (row.parent_session_id as string | null) ?? null,
+      rootSessionId: String(row.root_session_id),
+      delegationDepth: Number(row.delegation_depth),
+      entityKey: (row.entity_key as string | null) ?? null,
+      worktreeId: (row.worktree_id as string | null) ?? null,
+      provider: String(row.provider),
+      model: String(row.model),
+      effort: row.effort as EffortLevel,
+      contextWindowTokens: Number(row.context_window_tokens),
+      lastTurnInputTokens: Number(row.last_turn_input_tokens),
+      nativeSessionRef: (row.native_session_ref as string | null) ?? null,
+      generation: Number(row.generation),
+      status: row.status as SessionStatus,
+      turnCount: Number(row.turn_count),
+      stepCount: Number(row.step_count),
+      totalInputTokens: Number(row.total_input_tokens),
+      totalCachedTokens: Number(row.total_cached_tokens),
+      totalOutputTokens: Number(row.total_output_tokens),
+      continuityBrief: (row.continuity_brief as string | null) ?? null,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+}

@@ -1,0 +1,232 @@
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+export const SCHEMA_VERSION = 1;
+
+export const CORE_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS schema_meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+-- 1. 节点注册表（Linux / macOS / Windows 执行机）
+CREATE TABLE IF NOT EXISTS nodes (
+  id              TEXT PRIMARY KEY,
+  name            TEXT NOT NULL,
+  platform        TEXT NOT NULL CHECK(platform IN ('linux', 'darwin', 'win32')),
+  arch            TEXT NOT NULL,
+  public_key      TEXT NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'offline' CHECK(status IN ('online', 'offline', 'draining')),
+  capabilities    TEXT NOT NULL DEFAULT '{}',
+  allowed_roots   TEXT NOT NULL DEFAULT '[]',
+  last_heartbeat  INTEGER NOT NULL,
+  meta_json       TEXT NOT NULL DEFAULT '{}'
+);
+
+-- 2. 常驻 Bot 注册表（声明式角色配置）
+CREATE TABLE IF NOT EXISTS bots (
+  id                    TEXT PRIMARY KEY,
+  name                  TEXT NOT NULL UNIQUE,
+  default_node_id       TEXT NOT NULL REFERENCES nodes(id),
+  default_provider      TEXT NOT NULL,
+  default_model         TEXT NOT NULL,
+  default_effort        TEXT NOT NULL DEFAULT 'medium',
+  permission_policy     TEXT NOT NULL DEFAULT 'L1' CHECK(permission_policy IN ('L0', 'L1', 'L2')),
+  max_delegation_depth  INTEGER NOT NULL DEFAULT 3,
+  token_budget_per_root INTEGER NOT NULL DEFAULT 2000000,
+  home_dir              TEXT NOT NULL,
+  enabled_skills        TEXT NOT NULL DEFAULT '[]',
+  config_json           TEXT NOT NULL DEFAULT '{}',
+  updated_at            INTEGER NOT NULL
+);
+
+-- 3. 会话主表
+CREATE TABLE IF NOT EXISTS sessions (
+  id                      TEXT PRIMARY KEY,
+  bot_id                  TEXT NOT NULL REFERENCES bots(id),
+  node_id                 TEXT NOT NULL REFERENCES nodes(id),
+  parent_session_id       TEXT,
+  root_session_id         TEXT NOT NULL,
+  delegation_depth        INTEGER NOT NULL DEFAULT 0,
+  entity_key              TEXT,
+  worktree_id             TEXT,
+  provider                TEXT NOT NULL,
+  model                   TEXT NOT NULL,
+  effort                  TEXT NOT NULL,
+  context_window_tokens   INTEGER NOT NULL DEFAULT 200000,
+  last_turn_input_tokens  INTEGER NOT NULL DEFAULT 0,
+  native_session_ref      TEXT,
+  generation              INTEGER NOT NULL DEFAULT 1,
+  status                  TEXT NOT NULL DEFAULT 'idle'
+    CHECK(status IN ('idle', 'running', 'awaiting_approval', 'checkpointing', 'paused', 'interrupted_unknown', 'closed')),
+  turn_count              INTEGER NOT NULL DEFAULT 0,
+  step_count              INTEGER NOT NULL DEFAULT 0,
+  total_input_tokens      INTEGER NOT NULL DEFAULT 0,
+  total_cached_tokens     INTEGER NOT NULL DEFAULT 0,
+  total_output_tokens     INTEGER NOT NULL DEFAULT 0,
+  continuity_brief        TEXT,
+  created_at              INTEGER NOT NULL,
+  updated_at              INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_root ON sessions(root_session_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
+
+-- 4. 追加式持久化事件日志（高频逐字 delta 不落此表！）
+CREATE TABLE IF NOT EXISTS session_events (
+  seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id        TEXT NOT NULL UNIQUE,
+  session_id      TEXT NOT NULL REFERENCES sessions(id),
+  turn_index      INTEGER NOT NULL,
+  generation      INTEGER NOT NULL,
+  kind            TEXT NOT NULL,
+  payload_json    TEXT NOT NULL,
+  duration_ms     INTEGER,
+  created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_session_seq ON session_events(session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_events_created ON session_events(created_at);
+
+-- 5. 多泳道事务型发件箱
+CREATE TABLE IF NOT EXISTS outbox_effects (
+  id              TEXT PRIMARY KEY,
+  lane            TEXT NOT NULL CHECK(lane IN ('control', 'turn', 'checkpoint', 'channel')),
+  session_id      TEXT NOT NULL,
+  run_id          TEXT,
+  generation      INTEGER NOT NULL,
+  effect_type     TEXT NOT NULL,
+  target          TEXT NOT NULL,
+  payload_json    TEXT NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'inflight', 'done', 'retired', 'dead')),
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  next_retry_at   INTEGER NOT NULL DEFAULT 0,
+  last_error      TEXT,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_lane_status ON outbox_effects(lane, status, next_retry_at);
+CREATE INDEX IF NOT EXISTS idx_outbox_session ON outbox_effects(session_id, status);
+
+-- 6. 幂等回执账本
+CREATE TABLE IF NOT EXISTS mutation_receipts (
+  caller_id       TEXT NOT NULL,
+  request_id      TEXT NOT NULL,
+  method          TEXT NOT NULL,
+  payload_hash    TEXT NOT NULL,
+  state           TEXT NOT NULL CHECK(state IN ('pending', 'completed')),
+  receipt_json    TEXT,
+  created_at      INTEGER NOT NULL,
+  PRIMARY KEY (caller_id, request_id)
+);
+
+-- 7. 持久化长任务与活跃度心跳表
+CREATE TABLE IF NOT EXISTS jobs (
+  id               TEXT PRIMARY KEY,
+  run_id           TEXT NOT NULL UNIQUE,
+  session_id       TEXT NOT NULL REFERENCES sessions(id),
+  parent_job_id    TEXT,
+  node_id          TEXT NOT NULL,
+  generation       INTEGER NOT NULL,
+  state            TEXT NOT NULL CHECK(state IN ('queued', 'running', 'waiting_approval', 'checkpointing', 'succeeded', 'failed', 'cancelled', 'stalled', 'interrupted_unknown')),
+  last_activity_at INTEGER NOT NULL,
+  error_text       TEXT,
+  created_at       INTEGER NOT NULL,
+  finished_at      INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_session ON jobs(session_id, state);
+
+-- 8. 隔离工作区记录
+CREATE TABLE IF NOT EXISTS worktrees (
+  id              TEXT PRIMARY KEY,
+  node_id         TEXT NOT NULL,
+  repo_path       TEXT NOT NULL,
+  worktree_path   TEXT NOT NULL,
+  branch          TEXT NOT NULL,
+  base_ref        TEXT NOT NULL,
+  cow_strategy    TEXT NOT NULL DEFAULT 'none' CHECK(cow_strategy IN ('apfs', 'reflink', 'none')),
+  status          TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'archived', 'cleaned')),
+  last_used_at    INTEGER NOT NULL,
+  created_at      INTEGER NOT NULL
+);
+
+-- 9. 渠道会话绑定
+CREATE TABLE IF NOT EXISTS channel_bindings (
+  channel_id      TEXT NOT NULL,
+  external_key    TEXT NOT NULL,
+  session_id      TEXT NOT NULL REFERENCES sessions(id),
+  meta_json       TEXT NOT NULL DEFAULT '{}',
+  updated_at      INTEGER NOT NULL,
+  PRIMARY KEY (channel_id, external_key)
+);
+
+-- 10. 二进制附件与截图对象元数据
+CREATE TABLE IF NOT EXISTS artifacts (
+  id              TEXT PRIMARY KEY,
+  session_id      TEXT,
+  mime_type       TEXT NOT NULL,
+  byte_size       INTEGER NOT NULL,
+  sha256          TEXT NOT NULL,
+  storage_path    TEXT NOT NULL,
+  expires_at      INTEGER,
+  created_at      INTEGER NOT NULL
+);
+
+-- 11. Agent 自沉淀提案队列
+CREATE TABLE IF NOT EXISTS skill_drafts (
+  id              TEXT PRIMARY KEY,
+  kind            TEXT NOT NULL CHECK(kind IN ('skill', 'invariant', 'bot_blueprint')),
+  source_session  TEXT NOT NULL,
+  title           TEXT NOT NULL,
+  content_md      TEXT NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'proposed' CHECK(status IN ('proposed', 'approved', 'rejected', 'applied')),
+  created_at      INTEGER NOT NULL,
+  reviewed_at     INTEGER
+);
+
+-- 12. 历史情景全文检索虚拟表（trigram 分词器支持中文、英文与代码符号）
+CREATE VIRTUAL TABLE IF NOT EXISTS session_fts USING fts5(
+  session_id UNINDEXED,
+  bot_id UNINDEXED,
+  turn_index UNINDEXED,
+  role,
+  content,
+  tokenize = 'trigram'
+);
+`;
+
+export class CoreDatabase {
+  public readonly db: DatabaseSync;
+
+  constructor(public readonly dbPath: string) {
+    if (dbPath !== ":memory:") {
+      mkdirSync(dirname(dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA foreign_keys = ON;");
+    this.db.exec("PRAGMA busy_timeout = 5000;");
+    if (dbPath !== ":memory:") {
+      this.db.exec("PRAGMA journal_mode = WAL;");
+      this.db.exec("PRAGMA synchronous = NORMAL;");
+    }
+    this.db.exec(CORE_SCHEMA_SQL);
+    this.db
+      .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")
+      .run(String(SCHEMA_VERSION));
+  }
+
+  public transaction<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT;");
+      return result;
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
+    }
+  }
+
+  public close(): void {
+    this.db.close();
+  }
+}
