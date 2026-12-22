@@ -294,7 +294,7 @@ describe("@nous/cli", () => {
     const creds = loadCredentialsEnvFile(work.profile.paths.credentialsFile);
     expect(creds.NOUS_HMAC_SECRET).toMatch(/^[a-f0-9]{64}$/);
 
-    // 2. P1-4: Cross-OS deploy render warns explicitly and never writes Windows C:\ paths into Linux systemd
+    // 2. P1-4: Cross-OS deploy render warns explicitly and never leaks host-OS paths into target artifacts
     const crossLinux = renderDeploymentArtifact({
       profile: work.profile,
       os: "linux",
@@ -303,7 +303,20 @@ describe("@nous/cli", () => {
     });
     expect(crossLinux.warnings.length).toBeGreaterThanOrEqual(2);
     expect(crossLinux.content).toContain("ExecStart=/usr/bin/node /opt/nous/apps/cli/dist/index.js");
+    expect(crossLinux.content).toContain("WorkingDirectory=%h/.nous/profiles/work");
+    expect(crossLinux.content).toContain("EnvironmentFile=-%h/.nous/profiles/work/secrets/credentials.env");
     expect(crossLinux.content).not.toContain("C:\\");
+
+    const crossWin = renderDeploymentArtifact({
+      profile: work.profile,
+      os: "windows",
+      role: "node",
+      hostPlatform: "linux",
+    });
+    expect(crossWin.warnings.length).toBeGreaterThanOrEqual(2);
+    expect(crossWin.content).toContain("<Command>node.exe</Command>");
+    expect(crossWin.content).toContain("<WorkingDirectory>%USERPROFILE%\\.nous\\profiles\\work</WorkingDirectory>");
+    expect(crossWin.content).not.toContain("/tmp/");
 
     // 3. P0-1: startAllInOneRuntime bound on 0.0.0.0 dials local 127.0.0.1 cleanly (never ws://0.0.0.0)
     const aio = await startAllInOneRuntime({

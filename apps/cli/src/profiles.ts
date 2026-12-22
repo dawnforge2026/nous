@@ -512,6 +512,24 @@ export function renderDeploymentArtifact(opts: {
         ? `node start --profile ${profile.profile}`
         : `all-in-one --profile ${profile.profile}`;
 
+  const targetRootDir = isCrossOs
+    ? os === "windows"
+      ? `%USERPROFILE%\\.nous\\profiles\\${profile.profile}`
+      : os === "linux"
+        ? `%h/.nous/profiles/${profile.profile}`
+        : `/Users/<user>/.nous/profiles/${profile.profile}`
+    : profile.paths.rootDir;
+  const targetCredentialsFile = isCrossOs
+    ? os === "windows"
+      ? `${targetRootDir}\\secrets\\credentials.env`
+      : `${targetRootDir}/secrets/credentials.env`
+    : profile.paths.credentialsFile;
+  const targetLogsDir = isCrossOs
+    ? os === "windows"
+      ? `${targetRootDir}\\logs`
+      : `${targetRootDir}/logs`
+    : profile.paths.logsDir;
+
   if (os === "linux") {
     const unitName = `nous-${role}@${profile.profile}.service`;
     const content = `[Unit]
@@ -524,9 +542,9 @@ Type=simple
 UMask=0077
 Environment=NODE_ENV=production
 Environment=NOUS_PROFILE=${profile.profile}
-EnvironmentFile=-${profile.paths.credentialsFile}
+EnvironmentFile=-${targetCredentialsFile}
 ExecStart=${quoteSystemdArg(nodeBin)} ${quoteSystemdArg(cliEntry)} ${cliArgs}
-WorkingDirectory=${profile.paths.rootDir}
+WorkingDirectory=${targetRootDir}
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15
@@ -550,6 +568,8 @@ WantedBy=default.target
         ? [nodeBin, cliEntry, "all-in-one", "--profile", profile.profile]
         : [nodeBin, cliEntry, role, "start", "--profile", profile.profile];
     const argsXml = argItems.map((a) => `    <string>${a}</string>`).join("\n");
+    const stdoutLog = `${targetLogsDir.replace(/\/+$/, "")}/${role}.stdout.log`;
+    const stderrLog = `${targetLogsDir.replace(/\/+$/, "")}/${role}.stderr.log`;
     const content = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -577,9 +597,9 @@ ${argsXml}
     <false/>
   </dict>
   <key>StandardOutPath</key>
-  <string>${join(profile.paths.logsDir, `${role}.stdout.log`)}</string>
+  <string>${stdoutLog}</string>
   <key>StandardErrorPath</key>
-  <string>${join(profile.paths.logsDir, `${role}.stderr.log`)}</string>
+  <string>${stderrLog}</string>
 </dict>
 </plist>
 `;
@@ -625,7 +645,7 @@ ${argsXml}
     <Exec>
       <Command>${nodeBin}</Command>
       <Arguments>"${cliEntry}" ${cliArgs}</Arguments>
-      <WorkingDirectory>${profile.paths.rootDir}</WorkingDirectory>
+      <WorkingDirectory>${targetRootDir}</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>
