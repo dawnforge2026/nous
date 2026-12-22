@@ -27,6 +27,16 @@
       "version": "0.0.84",
       "license": "Apache-2.0",
       "role": "OS-level process sandbox (macOS Seatbelt, Linux bubblewrap, Windows alpha)"
+    },
+    "@larksuiteoapi/node-sdk": {
+      "version": "1.78.0",
+      "license": "MIT",
+      "role": "Official Feishu/Lark SDK with outbound WSClient and Card 2.0 support"
+    },
+    "grammy": {
+      "version": "1.48.0",
+      "license": "MIT",
+      "role": "Telegram Bot framework supporting Long Polling, Forum Topics, and Inline Keyboards"
     }
   },
   "standaloneBinaries": {

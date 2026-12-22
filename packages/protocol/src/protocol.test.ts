@@ -2,12 +2,16 @@ import { describe, expect, it } from "vitest";
 import {
   ApprovalRequestSchema,
   CanonicalTurnEventSchema,
+  CronJobSchema,
   InboundEnvelopeSchema,
+  InvariantEntrySchema,
+  McpServerConfigSchema,
   NodeRegisterParamsSchema,
   PolicyConfigSchema,
   ProviderCapabilitiesSchema,
   RpcMethodSchemas,
   RunTurnParamsSchema,
+  SkillDraftSchema,
 } from "./index.js";
 
 describe("@nous/protocol schemas", () => {
@@ -115,6 +119,47 @@ describe("@nous/protocol schemas", () => {
       userPrompt: "Fix tests",
     });
     expect(runTurn.effort).toBe("medium");
+    expect(runTurn.mcpServers).toEqual([]);
     expect(RpcMethodSchemas["browser.stream_ack"].parse({ sessionId: "s1", seq: 7 }).seq).toBe(7);
+  });
+
+  it("validates Phase 2 knowledge, skill_drafts, MCP-over-ACP, and cron schemas", () => {
+    const inv = InvariantEntrySchema.parse({
+      id: "inv-1",
+      rule: "Never mutate .git/index during checkpoint capture",
+      verifiedAt: "2026-12-22",
+    });
+    expect(inv.verifiedAt).toBe("2026-12-22");
+    expect(() =>
+      InvariantEntrySchema.parse({ id: "inv-bad", rule: "x", verifiedAt: "bad-date" }),
+    ).toThrow();
+
+    const draft = SkillDraftSchema.parse({
+      id: "draft-1",
+      kind: "skill",
+      sourceSession: "sess-1",
+      title: "git-racy-checkpoint-fix",
+      contentMd: "---\nname: git-racy-checkpoint-fix\ndescription: Fix racy git\n---\nBody",
+      status: "proposed",
+      createdAt: Date.now(),
+    });
+    expect(draft.kind).toBe("skill");
+
+    const mcp = McpServerConfigSchema.parse({
+      type: "http",
+      name: "nous-hub",
+      url: "http://127.0.0.1:8787/mcp/v1/sessions/sess-1",
+      headers: [{ name: "authorization", value: "Bearer session_token" }],
+    });
+    expect(mcp.type).toBe("http");
+
+    const cron = CronJobSchema.parse({
+      id: "cron-1",
+      name: "nightly-compaction",
+      cronExpr: "0 3 * * *",
+      kind: "compaction",
+      createdAt: Date.now(),
+    });
+    expect(cron.enabled).toBe(true);
   });
 });

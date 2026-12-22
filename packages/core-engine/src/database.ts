@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -191,6 +191,21 @@ CREATE VIRTUAL TABLE IF NOT EXISTS session_fts USING fts5(
   role,
   content,
   tokenize = 'trigram'
+);
+
+-- 13. Hub 定时任务调度表
+CREATE TABLE IF NOT EXISTS cron_jobs (
+  id               TEXT PRIMARY KEY,
+  name             TEXT NOT NULL,
+  cron_expression  TEXT NOT NULL,
+  kind             TEXT NOT NULL CHECK(kind IN ('turn', 'compaction', 'webhook_ping')),
+  bot_id           TEXT,
+  session_id       TEXT,
+  cwd              TEXT,
+  prompt           TEXT,
+  enabled          INTEGER NOT NULL DEFAULT 1,
+  last_run_at      INTEGER,
+  created_at       INTEGER NOT NULL
 );
 `;
 

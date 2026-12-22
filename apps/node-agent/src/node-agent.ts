@@ -45,6 +45,7 @@ interface ActiveRunState {
   generation: number;
   abort: AbortController;
   lastEventSeq: number;
+  completion?: Promise<unknown>;
 }
 
 /**
@@ -133,8 +134,10 @@ export class NodeAgent {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    const completions: Promise<unknown>[] = [];
     for (const run of this.activeRuns.values()) {
       run.abort.abort();
+      if (run.completion) completions.push(run.completion);
     }
     for (const resolveApproval of this.pendingApprovals.values()) {
       resolveApproval("reject");
@@ -145,6 +148,12 @@ export class NodeAgent {
       this.ws = null;
     }
     this.registered = false;
+    if (completions.length > 0) {
+      await Promise.race([
+        Promise.allSettled(completions),
+        new Promise((r) => setTimeout(r, 4000)),
+      ]);
+    }
   }
 
   private connectSocket(): void {
@@ -301,7 +310,7 @@ export class NodeAgent {
           replyOk({ accepted: true, runId: parsed.runId });
 
           const isGitRepo = existsSync(join(parsed.cwd, ".git"));
-          void adapter
+          runState.completion = adapter
             .runTurn({
               cwd: parsed.cwd,
               prompt: parsed.userPrompt,
@@ -309,6 +318,7 @@ export class NodeAgent {
               sandbox: parsed.useSandbox
                 ? { allowWriteDirs: [parsed.cwd], allowedDomains: parsed.allowedDomains }
                 : null,
+              mcpServers: parsed.mcpServers,
               signal: abort.signal,
               onEvent: (event) => {
                 runState.lastEventSeq++;

@@ -314,6 +314,88 @@ export function buildCli(): Command {
       printOut(await apiJson(g.hub, `/api/v1/search?q=${encodeURIComponent(query)}`), g.json);
     });
 
+  const knowledgeCmd = program.command("knowledge").description("Inspect four-layer knowledge repository");
+  knowledgeCmd.command("context").action(async () => {
+    const g = program.opts<{ hub: string; json: boolean }>();
+    printOut(await apiJson(g.hub, "/api/v1/knowledge/context"), g.json);
+  });
+  knowledgeCmd.command("skill <name>").action(async (name: string) => {
+    const g = program.opts<{ hub: string; json: boolean }>();
+    printOut(await apiJson(g.hub, `/api/v1/knowledge/skills/${encodeURIComponent(name)}`), g.json);
+  });
+
+  const draftsCmd = program.command("drafts").description("Review and promote self-distilled knowledge drafts");
+  draftsCmd
+    .command("list")
+    .option("--status <status>", "Filter by proposed|approved|rejected|applied")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const qs = opts.status ? `?status=${encodeURIComponent(opts.status)}` : "";
+      printOut(await apiJson(g.hub, `/api/v1/drafts${qs}`), g.json);
+    });
+  draftsCmd
+    .command("approve <draftId>")
+    .option("--remove-invariants <ids...>", "Optional old invariant IDs to prune when promoting an invariant")
+    .action(async (draftId: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await apiJson(g.hub, `/api/v1/drafts/${encodeURIComponent(draftId)}/review`, {
+          method: "POST",
+          body: JSON.stringify({ approve: true, removeInvariantIds: opts.removeInvariants }),
+        }),
+        g.json,
+      );
+    });
+  draftsCmd.command("reject <draftId>").action(async (draftId: string) => {
+    const g = program.opts<{ hub: string; json: boolean }>();
+    printOut(
+      await apiJson(g.hub, `/api/v1/drafts/${encodeURIComponent(draftId)}/review`, {
+        method: "POST",
+        body: JSON.stringify({ approve: false }),
+      }),
+      g.json,
+    );
+  });
+
+  const cronCmd = program.command("cron").description("Manage Hub scheduled cron jobs");
+  cronCmd.command("list").action(async () => {
+    const g = program.opts<{ hub: string; json: boolean }>();
+    printOut(await apiJson(g.hub, "/api/v1/cron"), g.json);
+  });
+  cronCmd
+    .command("add")
+    .requiredOption("--name <name>")
+    .requiredOption("--expr <cronExpr>", "5-field UTC cron expression")
+    .requiredOption("--kind <kind>", "turn|compaction|webhook_ping")
+    .option("--bot <botId>")
+    .option("--cwd <dir>")
+    .option("--prompt <text>")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await apiJson(g.hub, "/api/v1/cron", {
+          method: "POST",
+          body: JSON.stringify({
+            name: opts.name,
+            cronExpr: opts.expr,
+            kind: opts.kind,
+            botId: opts.bot,
+            cwd: opts.cwd ? resolve(opts.cwd) : undefined,
+            prompt: opts.prompt,
+          }),
+        }),
+        g.json,
+      );
+    });
+  cronCmd.command("tick").action(async () => {
+    const g = program.opts<{ hub: string; json: boolean }>();
+    printOut(await apiJson(g.hub, "/api/v1/cron/tick", { method: "POST" }), g.json);
+  });
+  cronCmd.command("delete <id>").action(async (id: string) => {
+    const g = program.opts<{ hub: string; json: boolean }>();
+    printOut(await apiJson(g.hub, `/api/v1/cron/${encodeURIComponent(id)}`, { method: "DELETE" }), g.json);
+  });
+
   return program;
 }
 

@@ -18,7 +18,10 @@
   },
   "dependencies": {
     "@hono/node-server": "^1.14.1",
+    "@nous/channel-sdk": "workspace:*",
+    "@nous/channel-webhook": "workspace:*",
     "@nous/core-engine": "workspace:*",
+    "@nous/knowledge": "workspace:*",
     "@nous/protocol": "workspace:*",
     "hono": "^4.7.10",
     "ws": "^8.23.4",

@@ -2,40 +2,71 @@ import { serve, type ServerType } from "@hono/node-server";
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import { WebSocketServer, type WebSocket } from "ws";
+import {
+  buildApprovalCard,
+  buildSkillDraftCard,
+  ChannelGateway,
+  type ChannelAdapter,
+  type NonOwnerPolicyMode,
+} from "@nous/channel-sdk";
+import { WebhookChannelAdapter } from "@nous/channel-webhook";
 import {
   ArtifactStore,
   CoreDatabase,
   CoreEventBus,
   CoreOrchestrator,
   GuardrailError,
+  HubCronScheduler,
   IdempotencyConflictError,
   OutboxWorker,
 } from "@nous/core-engine";
+import {
+  assertNoSecrets,
+  distillSkillDraftFromFriction,
+  extractFrictionEntries,
+  KnowledgeGuardError,
+  KnowledgeRepository,
+} from "@nous/knowledge";
 import {
   ApprovalRequestSchema,
   ApprovalResolutionSchema,
   HostExecParamsSchema,
   NodeHeartbeatParamsSchema,
   NodeRegisterParamsSchema,
+  OutboundResponseSchema,
   RpcFrameSchema,
   SessionEventPushSchema,
+  type ApprovalRequest,
+  type CronJob,
+  type McpServerConfig,
+  type OutboundResponse,
+  type SkillDraft,
   type WirePriority,
 } from "@nous/protocol";
 import { createChallengeNonce, verifyChallengeSignature } from "./auth.js";
+import { ControlledToolGateway } from "./controlled-tools.js";
 
 export interface HubServerOptions {
   host?: string;
   port?: number;
   dbPath: string;
   artifactDir?: string;
+  knowledgeDir?: string;
   hmacSecret?: string;
   /** Trusted node public keys (nodeId -> PEM). If allowAutoEnroll=true, new nodes enroll on first signed handshake. */
   trustedNodeKeys?: Record<string, string>;
   allowAutoEnroll?: boolean;
   outboxPollMs?: number;
+  nonOwnerMode?: NonOwnerPolicyMode;
+  defaultBotId?: string;
+  defaultCwd?: string;
+  defaultUseSandbox?: boolean;
+  approvalTimeoutMs?: number;
+  cronTickMs?: number;
 }
 
 interface ConnectedNode {
@@ -55,9 +86,10 @@ interface PendingRpc {
 
 /**
  * Single-authority Hub server:
- * - Hono HTTP control API + HMAC-signed Artifact Store
+ * - Hono HTTP control API + HMAC-signed Artifact Store + session-scoped MCP-over-ACP HTTP gateway
  * - Outbound-only reverse WS gateway (`/ws/node`) with Ed25519 challenge-response auth
- * - Priority send queues (`control` > `normal` > `stream`) + multi-lane OutboxWorker
+ * - Priority send queues (`control` > `normal` > `stream`) + 4-lane OutboxWorker
+ * - Platform-agnostic ChannelGateway + Four-Layer KnowledgeRepository + SkillDistiller + HubCronScheduler
  */
 export class HubServer {
   public readonly coreDb: CoreDatabase;
@@ -65,6 +97,10 @@ export class HubServer {
   public readonly orchestrator: CoreOrchestrator;
   public readonly outbox: OutboxWorker;
   public readonly artifacts: ArtifactStore;
+  public readonly knowledge: KnowledgeRepository;
+  public readonly channels: ChannelGateway;
+  public readonly tools: ControlledToolGateway;
+  public readonly cron: HubCronScheduler;
   public readonly app: Hono;
 
   private server: ServerType | null = null;
@@ -75,6 +111,10 @@ export class HubServer {
   private readonly allowAutoEnroll: boolean;
   private readonly host: string;
   private readonly requestedPort: number;
+  private readonly defaultBotId?: string;
+  private readonly defaultCwd?: string;
+  private readonly defaultUseSandbox: boolean;
+  private readonly unsubscribeBus: () => void;
   private boundPort = 0;
 
   constructor(opts: HubServerOptions) {
@@ -82,6 +122,11 @@ export class HubServer {
     this.requestedPort = opts.port ?? 0;
     this.allowAutoEnroll = opts.allowAutoEnroll ?? true;
     this.trustedKeys = new Map(Object.entries(opts.trustedNodeKeys ?? {}));
+    this.defaultBotId = opts.defaultBotId;
+    this.defaultCwd = opts.defaultCwd;
+    this.defaultUseSandbox = opts.defaultUseSandbox ?? true;
+
+    const hmacSecret = opts.hmacSecret ?? randomUUID();
 
     this.coreDb = new CoreDatabase(opts.dbPath);
     this.eventBus = new CoreEventBus();
@@ -91,11 +136,105 @@ export class HubServer {
     });
     this.artifacts = new ArtifactStore(
       this.coreDb,
-      opts.artifactDir ?? join(opts.dbPath === ":memory:" ? "/tmp/nous-artifacts" : `${opts.dbPath}.artifacts`),
-      opts.hmacSecret ?? randomUUID(),
+      opts.artifactDir ??
+        (opts.dbPath === ":memory:"
+          ? join(tmpdir(), `nous-artifacts-${randomUUID().slice(0, 8)}`)
+          : `${opts.dbPath}.artifacts`),
+      hmacSecret,
+    );
+    this.knowledge = new KnowledgeRepository(
+      opts.knowledgeDir ??
+        (opts.dbPath === ":memory:"
+          ? join(tmpdir(), `nous-knowledge-${randomUUID().slice(0, 8)}`)
+          : `${opts.dbPath}.knowledge`),
+    );
+    this.tools = new ControlledToolGateway(
+      this.orchestrator,
+      this.eventBus,
+      hmacSecret,
+      opts.approvalTimeoutMs ?? 300_000,
     );
 
+    this.channels = new ChannelGateway(
+      {
+        claimIdempotency: (channelId, key) =>
+          this.orchestrator.claimChannelIdempotency(channelId, key),
+        resolveOrCreateSession: async ({ channelId, externalKey, conversationKey, threadKey }) => {
+          const existing = this.orchestrator.getChannelBinding(channelId, externalKey);
+          if (existing) {
+            const sess = this.orchestrator.getSession(existing.sessionId);
+            if (sess && sess.status !== "closed") {
+              const bot = this.orchestrator.getBot(sess.botId);
+              return { sessionId: sess.id, cwd: this.defaultCwd ?? bot?.homeDir ?? process.cwd() };
+            }
+          }
+          const bot =
+            (this.defaultBotId ? this.orchestrator.getBot(this.defaultBotId) : null) ??
+            this.orchestrator.listBots()[0];
+          if (!bot) {
+            throw new Error("No Bot configured on Hub to handle inbound channel message");
+          }
+          const session = this.orchestrator.createSession({
+            botId: bot.id,
+            entityKey: `${channelId}:${externalKey}`,
+          });
+          this.orchestrator.upsertChannelBinding(channelId, externalKey, session.id, {
+            conversationKey,
+            threadKey,
+          });
+          return { sessionId: session.id, cwd: this.defaultCwd ?? bot.homeDir };
+        },
+        submitTurn: async ({
+          callerId,
+          requestId,
+          sessionId,
+          cwd,
+          userPrompt,
+          attachments,
+          permissionLevel,
+        }) => {
+          this.orchestrator.submitTurn({
+            callerId,
+            requestId,
+            sessionId,
+            cwd,
+            userPrompt,
+            artifacts: attachments,
+            permissionLevel,
+            useSandbox: this.defaultUseSandbox,
+          });
+        },
+        resolveApproval: async ({ approvalId, sessionId, decision, resolvedBy }) => {
+          this.orchestrator.resolveApproval({
+            approvalId,
+            sessionId,
+            decision,
+            resolvedBy,
+            dispatchToNode: !this.tools.isPendingHubApproval(approvalId),
+          });
+        },
+        reviewSkillDraft: async ({ draftId, approve }) => {
+          return this.reviewAndApplySkillDraft({ draftId, approve });
+        },
+        cancelSession: async (sessionId, reason) => {
+          this.orchestrator.cancelSessionTree(sessionId, reason);
+        },
+      },
+      { nonOwnerMode: opts.nonOwnerMode ?? "ignore" },
+    );
+
+    this.cron = new HubCronScheduler(
+      {
+        listJobs: () => this.orchestrator.listCronJobs(),
+        markJobRan: (id, now) => this.orchestrator.markCronJobRan(id, now),
+        onTrigger: (job, now) => this.executeCronJob(job, now),
+      },
+      opts.cronTickMs ?? 30_000,
+    );
+
+    this.registerBuiltinControlledTools();
     this.registerOutboxHandlers();
+    this.unsubscribeBus = this.wireDurableEventListeners();
     this.app = this.buildHttpApp();
   }
 
@@ -111,10 +250,16 @@ export class HubServer {
     return `ws://${this.host}:${this.boundPort}/ws/node`;
   }
 
+  public registerChannel(adapter: ChannelAdapter): void {
+    this.channels.register(adapter);
+  }
+
   public async start(): Promise<{ host: string; port: number; wsNodeUrl: string; baseUrl: string }> {
     if (this.server) {
       return { host: this.host, port: this.boundPort, wsNodeUrl: this.wsNodeUrl, baseUrl: this.baseUrl };
     }
+
+    await this.knowledge.init();
 
     this.server = serve({
       fetch: this.app.fetch,
@@ -142,12 +287,19 @@ export class HubServer {
       });
     });
 
+    await this.channels.startAll();
     this.outbox.start();
+    this.cron.start();
     return { host: this.host, port: this.boundPort, wsNodeUrl: this.wsNodeUrl, baseUrl: this.baseUrl };
   }
 
   public async stop(): Promise<void> {
+    this.cron.stop();
     this.outbox.stop();
+    this.unsubscribeBus();
+    this.tools.dispose();
+    await this.channels.stopAll();
+
     for (const p of this.pendingRpcs.values()) {
       clearTimeout(p.timer);
       p.reject(new Error("Hub shutting down"));
@@ -172,6 +324,51 @@ export class HubServer {
 
   public isNodeConnected(nodeId: string): boolean {
     return this.nodes.has(nodeId);
+  }
+
+  /**
+   * Builds the session-scoped MCP-over-ACP HTTP server config pointing back to this Hub.
+   * Grants access ONLY to this session's controlled MCP endpoint — zero IM/GitHub secrets leave Hub.
+   */
+  public buildSessionMcpConfig(sessionId: string): McpServerConfig {
+    const token = this.tools.signSessionToken(sessionId);
+    return {
+      type: "http",
+      name: "nous-hub",
+      url: `${this.baseUrl}/mcp/v1/sessions/${encodeURIComponent(sessionId)}`,
+      headers: [{ name: "authorization", value: `Bearer ${token}` }],
+    };
+  }
+
+  public async reviewAndApplySkillDraft(params: {
+    draftId: string;
+    approve: boolean;
+    removeInvariantIds?: string[];
+  }): Promise<{ status: string; draft?: SkillDraft; commitOid?: string; relativePath?: string; error?: string }> {
+    const draft = this.orchestrator.getSkillDraft(params.draftId);
+    if (!draft) {
+      return { status: "not_found", error: `Unknown skill draft: ${params.draftId}` };
+    }
+    if (!params.approve) {
+      const updated = this.orchestrator.updateSkillDraftStatus(draft.id, "rejected") ?? draft;
+      return { status: "rejected", draft: updated };
+    }
+
+    try {
+      const applied = await this.knowledge.applyApprovedDraft(draft, {
+        removeInvariantIds: params.removeInvariantIds,
+      });
+      const updated = this.orchestrator.updateSkillDraftStatus(draft.id, "applied") ?? draft;
+      return {
+        status: "applied",
+        draft: updated,
+        commitOid: applied.commitOid,
+        relativePath: applied.relativePath,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { status: "validation_failed", draft, error: msg };
+    }
   }
 
   public async callNodeRpc<T = unknown>(
@@ -230,11 +427,259 @@ export class HubServer {
     return true;
   }
 
+  // ---------- Built-in Credential-Isolated Hub Tools ----------
+
+  private registerBuiltinControlledTools(): void {
+    // L0: Read-only bilingual FTS5 + L3 skill index search
+    this.tools.registerTool(
+      {
+        name: "nous_knowledge_search",
+        description: "Search historical session_fts (Chinese/English/code) and installed L3 skill index.",
+        level: "L0",
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: { type: "string" },
+            limit: { type: "number" },
+          },
+          required: ["query"],
+        },
+      },
+      async (args) => {
+        const query = String(args.query ?? "");
+        const limit = typeof args.limit === "number" ? args.limit : 10;
+        const hits = this.orchestrator.searchHistory(query, limit);
+        const skills = this.knowledge
+          .listSkillIndex()
+          .filter(
+            (s) =>
+              s.name.toLowerCase().includes(query.toLowerCase()) ||
+              s.description.toLowerCase().includes(query.toLowerCase()),
+          );
+        return { hits, skills };
+      },
+    );
+
+    // L0: Progressive on-demand L3 skill loader
+    this.tools.registerTool(
+      {
+        name: "nous_knowledge_load_skill",
+        description: "Load full SKILL.md body and companion script list for a specific skill on demand.",
+        level: "L0",
+        inputSchema: {
+          type: "object",
+          properties: { name: { type: "string" } },
+          required: ["name"],
+        },
+      },
+      async (args) => {
+        const skill = this.knowledge.loadSkill(String(args.name ?? ""));
+        if (!skill) return { found: false };
+        return {
+          found: true,
+          name: skill.name,
+          description: skill.description,
+          body: skill.body,
+          scripts: skill.scripts,
+        };
+      },
+    );
+
+    // L1: Propose a new skill/invariant draft (never writes to Knowledge repo without owner approval!)
+    this.tools.registerTool(
+      {
+        name: "nous_knowledge_propose_draft",
+        description: "Propose a skill_draft or invariant draft for owner review and Git commit.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            kind: { type: "string", enum: ["skill", "invariant", "bot_blueprint"] },
+            title: { type: "string" },
+            contentMd: { type: "string" },
+          },
+          required: ["kind", "title", "contentMd"],
+        },
+      },
+      async (args, ctx) => {
+        const contentMd = String(args.contentMd ?? "");
+        assertNoSecrets(contentMd);
+        const draft = this.orchestrator.createSkillDraft({
+          kind: (args.kind as SkillDraft["kind"]) ?? "skill",
+          sourceSession: ctx.sessionId,
+          title: String(args.title ?? "untitled"),
+          contentMd,
+        });
+        this.pushDraftCardToBoundChannels(ctx.sessionId, draft);
+        return { draftId: draft.id, status: draft.status };
+      },
+    );
+
+    // L2: Credential-isolated IM outbound send (credentials never enter Agent child process!)
+    this.tools.registerTool(
+      {
+        name: "nous_channel_send",
+        description:
+          "Send an outbound message to a registered IM channel using Hub-isolated credentials. Always requires Owner L2 approval.",
+        level: "L2",
+        inputSchema: {
+          type: "object",
+          properties: {
+            channelId: { type: "string" },
+            conversationKey: { type: "string" },
+            threadKey: { type: "string" },
+            markdown: { type: "string" },
+            isExternalGroup: { type: "boolean" },
+          },
+          required: ["channelId", "conversationKey", "markdown"],
+        },
+      },
+      async (args) => {
+        const channelId = String(args.channelId ?? "");
+        const response = OutboundResponseSchema.parse({
+          conversationKey: String(args.conversationKey ?? ""),
+          threadKey: typeof args.threadKey === "string" ? args.threadKey : undefined,
+          markdown: String(args.markdown ?? ""),
+        });
+        const sent = await this.channels.send(channelId, response);
+        const adapter = this.channels.getAdapter(channelId);
+        return {
+          channelId,
+          externalMessageIds: sent.map((s) => s.externalMessageId),
+          recallSupported: Boolean(adapter?.capabilities.recall),
+          recallWindowEndsAt: Date.now() + 120_000,
+        };
+      },
+      (args) => ({
+        summary: `${args.isExternalGroup ? "[EXTERNAL GROUP DOUBLE-CONFIRM] " : ""}Send outbound message via channel "${String(args.channelId)}" to "${String(args.conversationKey)}"`,
+        commandPreview: String(args.markdown ?? "").slice(0, 300),
+      }),
+    );
+  }
+
+  // ---------- Durable Event Listeners (Channel Reply + Approval Push + Friction Distillation) ----------
+
+  private wireDurableEventListeners(): () => void {
+    return this.eventBus.onDurable((evt) => {
+      if (evt.kind === "approval_req") {
+        const req = evt.payload as ApprovalRequest;
+        const bindings = this.orchestrator.listChannelBindingsBySession(evt.sessionId);
+        for (const b of bindings) {
+          if (!this.channels.getAdapter(b.channelId)) continue;
+          const convKey = String(b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey);
+          const threadKey = typeof b.meta.threadKey === "string" ? b.meta.threadKey : undefined;
+          this.orchestrator.enqueueChannelOutbound(
+            evt.sessionId,
+            b.channelId,
+            evt.generation,
+            buildApprovalCard(convKey, req, threadKey),
+          );
+        }
+        return;
+      }
+
+      if (evt.kind === "assistant_final") {
+        const payload = evt.payload as { finalText?: string };
+        const finalText = payload.finalText ?? "";
+        const bindings = this.orchestrator.listChannelBindingsBySession(evt.sessionId);
+
+        // 1. Deliver final assistant reply back to bound IM channels via durable channel outbox lane
+        if (finalText.trim()) {
+          for (const b of bindings) {
+            if (!this.channels.getAdapter(b.channelId)) continue;
+            const convKey = String(b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey);
+            const threadKey = typeof b.meta.threadKey === "string" ? b.meta.threadKey : undefined;
+            this.orchestrator.enqueueChannelOutbound(evt.sessionId, b.channelId, evt.generation, {
+              conversationKey: convKey,
+              threadKey,
+              markdown: finalText,
+            });
+          }
+        }
+
+        // 2. Meta-Evolution Friction Distillation (STRICTLY blocked for non-owner L0 turns!)
+        const effPerm = this.orchestrator.getSessionEffectivePermission(evt.sessionId);
+        if (effPerm !== "L0" && finalText.includes("Friction")) {
+          const frictions = extractFrictionEntries(finalText, evt.sessionId);
+          for (const entry of frictions) {
+            const proposal = distillSkillDraftFromFriction(entry);
+            const draft = this.orchestrator.createSkillDraft(proposal);
+            this.pushDraftCardToBoundChannels(evt.sessionId, draft);
+          }
+        }
+      }
+    });
+  }
+
+  private pushDraftCardToBoundChannels(sessionId: string, draft: SkillDraft): void {
+    const sess = this.orchestrator.getSession(sessionId);
+    const generation = sess?.generation ?? 1;
+    const bindings = this.orchestrator.listChannelBindingsBySession(sessionId);
+    for (const b of bindings) {
+      if (!this.channels.getAdapter(b.channelId)) continue;
+      const convKey = String(b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey);
+      const threadKey = typeof b.meta.threadKey === "string" ? b.meta.threadKey : undefined;
+      this.orchestrator.enqueueChannelOutbound(
+        sessionId,
+        b.channelId,
+        generation,
+        buildSkillDraftCard(convKey, draft, threadKey),
+      );
+    }
+  }
+
+  private async executeCronJob(job: CronJob, now: Date): Promise<void> {
+    if (job.kind === "compaction") {
+      this.orchestrator.compactColdToolResults(30 * 24 * 60 * 60 * 1000, now.getTime());
+      return;
+    }
+    if (job.kind === "turn" && job.prompt) {
+      let sessionId = job.sessionId;
+      let cwd = job.cwd;
+      if (!sessionId) {
+        const bot =
+          (job.botId ? this.orchestrator.getBot(job.botId) : null) ??
+          this.orchestrator.listBots()[0];
+        if (!bot) return;
+        const created = this.orchestrator.createSession({ botId: bot.id, entityKey: `cron:${job.id}` });
+        sessionId = created.id;
+        cwd = cwd ?? bot.homeDir;
+      }
+      this.orchestrator.submitTurn({
+        callerId: `cron:${job.id}`,
+        requestId: `${job.id}_${Math.floor(now.getTime() / 60_000)}`,
+        sessionId,
+        cwd: cwd ?? process.cwd(),
+        userPrompt: job.prompt,
+      });
+    }
+  }
+
   // ---------- Outbox Handlers ----------
 
   private registerOutboxHandlers(): void {
     this.outbox.register("node.run_turn", async (effect) => {
-      await this.callNodeRpc(effect.target, "session.run_turn", effect.payload, {
+      const payload = { ...(effect.payload as Record<string, unknown>) };
+      // Inject session-scoped Hub MCP server (credential-isolated!) + L1/L2/L3-index context
+      if (this.boundPort > 0) {
+        const existingMcp = Array.isArray(payload.mcpServers)
+          ? (payload.mcpServers as McpServerConfig[])
+          : [];
+        if (!existingMcp.some((m) => m.name === "nous-hub")) {
+          payload.mcpServers = [...existingMcp, this.buildSessionMcpConfig(effect.sessionId)];
+        }
+        const existingDomains = Array.isArray(payload.allowedDomains)
+          ? (payload.allowedDomains as string[])
+          : [];
+        if (!existingDomains.includes(this.host)) {
+          payload.allowedDomains = [...existingDomains, this.host];
+        }
+      }
+      if (!payload.systemPrompt) {
+        payload.systemPrompt = this.knowledge.compileTurnContext().systemPromptSection;
+      }
+
+      await this.callNodeRpc(effect.target, "session.run_turn", payload, {
         priority: "normal",
         timeoutMs: 15_000,
       });
@@ -252,6 +697,7 @@ export class HubServer {
     });
 
     this.outbox.register("policy.approval_resolve", async (effect) => {
+      if (!this.isNodeConnected(effect.target)) return {};
       await this.callNodeRpc(effect.target, "policy.approval_resolve", effect.payload, {
         priority: "control",
         timeoutMs: 10_000,
@@ -291,6 +737,14 @@ export class HubServer {
           commitOid: cp.commitOid,
         },
       });
+      return {};
+    });
+
+    this.outbox.register("channel.send", async (effect) => {
+      if (!this.channels.getAdapter(effect.target)) {
+        return {};
+      }
+      await this.channels.send(effect.target, effect.payload as OutboundResponse);
       return {};
     });
   }
@@ -469,7 +923,7 @@ export class HubServer {
     }
   }
 
-  // ---------- HTTP REST + Artifact API ----------
+  // ---------- HTTP REST + MCP-over-ACP + Artifact + Webhook API ----------
 
   private buildHttpApp(): Hono {
     const app = new Hono();
@@ -478,12 +932,49 @@ export class HubServer {
       c.json({
         ok: true,
         connectedNodes: [...this.nodes.keys()],
+        channels: this.channels.listAdapters().map((a) => a.id),
         timestamp: Date.now(),
       }),
     );
 
-    app.get("/api/v1/nodes", (c) => c.json({ nodes: this.orchestrator.listNodes() }));
+    // Session-scoped MCP-over-ACP HTTP JSON-RPC 2.0 endpoint (credential-isolated Hub tools!)
+    app.post("/mcp/v1/sessions/:sessionId", async (c) => {
+      const sessionId = c.req.param("sessionId");
+      const auth = c.req.header("authorization") ?? "";
+      const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+      if (!this.tools.verifySessionToken(sessionId, token)) {
+        return c.json({ error: "UNAUTHORIZED_MCP_SESSION" }, 401);
+      }
+      const body = (await c.req.json()) as {
+        jsonrpc?: string;
+        id?: string | number | null;
+        method?: string;
+        params?: Record<string, unknown>;
+      };
+      const response = await this.tools.handleMcpJsonRpc(sessionId, body);
+      return c.json(response);
+    });
 
+    // Webhook channel ingress
+    app.post("/api/v1/webhooks/:channelId", async (c) => {
+      const channelId = c.req.param("channelId");
+      const adapter = this.channels.getAdapter(channelId);
+      if (!adapter || !(adapter instanceof WebhookChannelAdapter)) {
+        return c.json({ error: "WEBHOOK_CHANNEL_NOT_FOUND" }, 404);
+      }
+      const rawBody = Buffer.from(await c.req.arrayBuffer());
+      const headers: Record<string, string | undefined> = {};
+      c.req.raw.headers.forEach((v, k) => {
+        headers[k.toLowerCase()] = v;
+      });
+      const res = await adapter.handleHttpRequest({ rawBody, headers });
+      if (!res.accepted) {
+        return c.json({ error: res.reason ?? "REJECTED" }, 401);
+      }
+      return c.json({ ok: true }, 202);
+    });
+
+    app.get("/api/v1/nodes", (c) => c.json({ nodes: this.orchestrator.listNodes() }));
     app.get("/api/v1/bots", (c) => c.json({ bots: this.orchestrator.listBots() }));
 
     app.post("/api/v1/bots", async (c) => {
@@ -514,6 +1005,7 @@ export class HubServer {
           userPrompt: string;
           cwd: string;
           systemPrompt?: string;
+          permissionLevel?: "L0" | "L1" | "L2";
           useSandbox?: boolean;
         };
         const callerId = c.req.header("x-caller-id") ?? "http";
@@ -526,6 +1018,7 @@ export class HubServer {
           userPrompt: body.userPrompt,
           cwd: body.cwd,
           systemPrompt: body.systemPrompt,
+          permissionLevel: body.permissionLevel,
           useSandbox: body.useSandbox,
         });
         return c.json(receipt, 202);
@@ -584,8 +1077,74 @@ export class HubServer {
         decision: parsed.decision,
         resolvedBy: parsed.resolvedBy,
         reason: parsed.reason,
+        dispatchToNode: !this.tools.isPendingHubApproval(approvalId),
       });
       return c.json({ ok: true, ...res });
+    });
+
+    // Knowledge & Skill Drafts API
+    app.get("/api/v1/knowledge/context", (c) => c.json(this.knowledge.compileTurnContext()));
+
+    app.get("/api/v1/knowledge/skills/:name", (c) => {
+      const skill = this.knowledge.loadSkill(c.req.param("name"));
+      if (!skill) return c.json({ error: "SKILL_NOT_FOUND" }, 404);
+      return c.json({ skill });
+    });
+
+    app.get("/api/v1/drafts", (c) => {
+      const status = c.req.query("status") as SkillDraft["status"] | undefined;
+      return c.json({ drafts: this.orchestrator.listSkillDrafts(status) });
+    });
+
+    app.post("/api/v1/drafts", async (c) => {
+      try {
+        const body = (await c.req.json()) as {
+          kind: SkillDraft["kind"];
+          sourceSession: string;
+          title: string;
+          contentMd: string;
+        };
+        assertNoSecrets(body.contentMd);
+        const draft = this.orchestrator.createSkillDraft(body);
+        return c.json({ draft }, 201);
+      } catch (err) {
+        if (err instanceof KnowledgeGuardError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/drafts/:id/review", async (c) => {
+      const draftId = c.req.param("id");
+      const body = (await c.req.json()) as { approve: boolean; removeInvariantIds?: string[] };
+      const res = await this.reviewAndApplySkillDraft({
+        draftId,
+        approve: Boolean(body.approve),
+        removeInvariantIds: body.removeInvariantIds,
+      });
+      if (res.status === "not_found") return c.json(res, 404);
+      if (res.status === "validation_failed") return c.json(res, 400);
+      return c.json(res);
+    });
+
+    // Hub Cron API
+    app.get("/api/v1/cron", (c) => c.json({ jobs: this.orchestrator.listCronJobs() }));
+
+    app.post("/api/v1/cron", async (c) => {
+      const body = (await c.req.json()) as Parameters<CoreOrchestrator["createCronJob"]>[0];
+      const job = this.orchestrator.createCronJob(body);
+      return c.json({ job }, 201);
+    });
+
+    app.post("/api/v1/cron/tick", async (c) => {
+      const triggered = await this.cron.tick(new Date());
+      return c.json({ triggered });
+    });
+
+    app.delete("/api/v1/cron/:id", (c) => {
+      const ok = this.orchestrator.deleteCronJob(c.req.param("id"));
+      return c.json({ deleted: ok });
     });
 
     app.post("/api/v1/nodes/:nodeId/exec", async (c) => {
@@ -613,7 +1172,14 @@ export class HubServer {
       const buf = Buffer.from(await c.req.arrayBuffer());
       const meta = this.artifacts.put({ data: buf, mimeType, sessionId });
       const token = this.artifacts.signToken(meta.id);
-      return c.json({ artifact: meta, token, downloadUrl: `${this.baseUrl}/api/v1/artifacts/${meta.id}?token=${token}` }, 201);
+      return c.json(
+        {
+          artifact: meta,
+          token,
+          downloadUrl: `${this.baseUrl}/api/v1/artifacts/${meta.id}?token=${token}`,
+        },
+        201,
+      );
     });
 
     app.get("/api/v1/artifacts/:id", (c) => {

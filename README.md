@@ -13,26 +13,31 @@
 5. [04-channels-knowledge-and-browser.md](./docs/design/04-channels-knowledge-and-browser.md) — Channel Gateway、四层知识自进化、基于 `vercel-labs/agent-browser` 的浏览器引擎、CLI/`doctor` 与 Web PWA / Tauri v2
 6. [05-roadmap-and-handoff-checklist.md](./docs/design/05-roadmap-and-handoff-checklist.md) — 瘦身后的 4~6 周分阶段落地路线图、三端部署规范、DoD 验收标准与绝对红线
 
-## 当前工程进度（Phase 0 + Phase 1 核心底座已完成）
+## 当前工程进度（Phase 0 + Phase 1 + Phase 2 已完成）
 
 - **Phase 0 实测报告**：[docs/phase0-spike-report.md](./docs/phase0-spike-report.md)（4/4 技术探针实测通过）
 - **外部组件版本锁**：[binary-manifest.json](./binary-manifest.json)
 - **核心包（`packages/`）**：
-  - [`packages/protocol`](./packages/protocol) — 端到端 Zod v4 共享契约（RPC / 事件 / Channel / Policy）
-  - [`packages/core-engine`](./packages/core-engine) — 12 表 SQLite WAL（Node 22 内置 `node:sqlite`）、EventSink、四泳道 Outbox、重连对账、代际围栏、递归/预算熔断、中文 `FTS5 trigram` 与 HMAC ArtifactStore
-  - [`packages/git-workspace`](./packages/git-workspace) — 跨平台 Worktree（APFS CoW / Linux reflink / Windows `longpaths`）+ 隔离临时 `GIT_INDEX_FILE` Hidden Git Ref 检查点与原子回滚
-  - [`packages/node-runtimes`](./packages/node-runtimes) — 跨平台进程树强杀、`hostExec`、`herdr-core` 薄桥接、`@anthropic-ai/sandbox-runtime` 内核沙箱与 `doctor` 体检引擎
-  - [`packages/provider-acp`](./packages/provider-acp) — ACP-First 统一驱动（`@agentclientprotocol/sdk@2.15.0`）、凭据环境清洗、同步 L2 审批回调与跨 Provider 摘要交接
+  - [`packages/protocol`](./packages/protocol) — 端到端 Zod v4 共享契约（RPC / 事件 / Channel / Policy / Knowledge / MCP-over-ACP / Cron）
+  - [`packages/core-engine`](./packages/core-engine) — 13 表 SQLite WAL（Node 22 内置 `node:sqlite`）、EventSink、四泳道 Outbox、重连对账、代际围栏、递归/预算熔断、中文 `FTS5 trigram`、HMAC ArtifactStore 与 `HubCronScheduler`
+  - [`packages/git-workspace`](./packages/git-workspace) — 跨平台 Worktree（APFS CoW / Linux reflink / Windows `longpaths`）+ 隔离临时 `GIT_INDEX_FILE`（保留 `mtime` 防 racy-git）Hidden Git Ref 检查点与原子回滚
+  - [`packages/node-runtimes`](./packages/node-runtimes) — 跨平台进程树强杀、`hostExec`、`herdr-core` 薄桥接、`@anthropic-ai/sandbox-runtime` 内核沙箱（Linux 实测 `bwrap`+`socat`+unshare 探针）与 `doctor` 体检引擎
+  - [`packages/provider-acp`](./packages/provider-acp) — ACP-First 统一驱动（`@agentclientprotocol/sdk@2.15.0`）、凭据环境清洗、同步 L2 审批回调、MCP-over-ACP 注入与跨 Provider 摘要交接
+  - [`packages/knowledge`](./packages/knowledge) — 四层防熵增知识体系（`SOUL.md`、`INVARIANTS.md` ≤30条/2KB/强校验 `verified_at`、`agentskills.io` 渐进技能加载、`## Friction` 蒸馏器、防密钥泄露守卫与独立知识 Git 仓 Commit/Revert）
+  - [`packages/channel-sdk`](./packages/channel-sdk) — OpenClaw 风格零平台耦合 `ChannelGateway`（硬性 `isOwner` 门禁、代码块感知 UTF-8 无损分片、按钮降级、Artifact 附件桥接与离线契约测试套件）
+  - [`packages/channel-feishu`](./packages/channel-feishu) — 飞书渠道插件（`@larksuiteoapi/node-sdk@1.78.0` 出站 `WSClient`、Card 2.0 自适应多行卡片、图文 Artifact 桥接与撤回）
+  - [`packages/channel-telegram`](./packages/channel-telegram) — Telegram 渠道插件（`grammy@1.48.0` Long Polling、Forum Topics 会话隔离、64B 安全 Inline Keyboard 回调压缩与撤回）
+  - [`packages/channel-webhook`](./packages/channel-webhook) — HMAC-SHA256 验签 Webhook 入站插件（GitHub / GitLab / CI / 告警）
 - **核心应用（`apps/`）**：
-  - [`apps/hub`](./apps/hub) — 单权威星型中枢（Hono REST + Ed25519 反向 WS 节点网关 + 优先级队列 + Artifact HTTP 服务）
-  - [`apps/node-agent`](./apps/node-agent) — 轻量常驻执行节点（Ed25519 身份、自动重连 `activeRuns[]` 对账、本地 ACP / `host.exec` / Hidden Ref 执行）
-  - [`apps/cli`](./apps/cli) — 一等公民 `--json` CLI（`doctor`、`skills get`、`schema`、`all-in-one`、`hub`、`session`、`approve`、`exec`、`search`）
+  - [`apps/hub`](./apps/hub) — 单权威星型中枢（Hono REST + Ed25519 反向 WS 节点网关 + 凭据隔离 L2 `ControlledToolGateway` / MCP-over-ACP HTTP 端点 + `ChannelGateway` + `KnowledgeRepository` + `HubCronScheduler` + Artifact Store）
+  - [`apps/node-agent`](./apps/node-agent) — 轻量常驻执行节点（Ed25519 身份、自动重连 `activeRuns[]` 对账、本地 ACP / MCP-over-ACP / `host.exec` / Hidden Ref 执行）
+  - [`apps/cli`](./apps/cli) — 一等公民 `--json` CLI（`doctor`、`skills get`、`schema`、`all-in-one`、`hub`、`session`、`approve`、`exec`、`search`、`knowledge`、`drafts`、`cron`）
 
 ### 本地校验命令
 
 ```bash
 pnpm install
-pnpm typecheck && pnpm build && pnpm test
+pnpm build && pnpm typecheck && pnpm test
 pnpm run spike:all
 ```
 

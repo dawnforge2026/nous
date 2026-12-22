@@ -1,0 +1,289 @@
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import type { CoreEventBus, CoreOrchestrator } from "@nous/core-engine";
+import type { ApprovalDecision, ControlledToolSpec, PermissionLevel } from "@nous/protocol";
+
+export interface ControlledToolExecutionContext {
+  sessionId: string;
+  approvalId?: string;
+  permissionLevel: PermissionLevel;
+}
+
+export type ControlledToolHandler = (
+  args: Record<string, unknown>,
+  ctx: ControlledToolExecutionContext,
+) => Promise<unknown>;
+
+interface RegisteredTool {
+  spec: ControlledToolSpec;
+  handler: ControlledToolHandler;
+  summarize?: (args: Record<string, unknown>) => { summary: string; commandPreview?: string };
+}
+
+interface PendingHubApproval {
+  approvalId: string;
+  sessionId: string;
+  resolve: (decision: ApprovalDecision) => void;
+  timer: NodeJS.Timeout;
+}
+
+const PERM_RANK: Record<PermissionLevel, number> = { L0: 0, L1: 1, L2: 2 };
+
+/**
+ * Hub-side Credential-Isolated L2 Tool & MCP-over-ACP Gateway:
+ * - Credentials live ONLY inside Hub-side tool handlers — never inside NodeAgent or Agent child env
+ * - Enforces session permission ceiling (L0 non-owner sessions cannot call L1/L2 tools)
+ * - Synchronously suspends every L2 call via `approval_req` until the Owner clicks Approve/Reject
+ * - Speaks standard MCP JSON-RPC 2.0 over HTTP (`/mcp/v1/sessions/:sessionId`) with session-scoped HMAC tokens
+ */
+export class ControlledToolGateway {
+  private readonly tools = new Map<string, RegisteredTool>();
+  private readonly pendingApprovals = new Map<string, PendingHubApproval>();
+  private readonly sessionAllowedL2 = new Set<string>();
+  private readonly unsubscribeBus: () => void;
+
+  constructor(
+    private readonly orchestrator: CoreOrchestrator,
+    private readonly eventBus: CoreEventBus,
+    private readonly hmacSecret: string,
+    private readonly approvalTimeoutMs = 300_000,
+  ) {
+    this.unsubscribeBus = this.eventBus.onDurable((evt) => {
+      if (evt.kind === "approval_res") {
+        const p = evt.payload as { approvalId?: string; decision?: ApprovalDecision };
+        if (p.approvalId && p.decision) {
+          this.settlePendingApproval(p.approvalId, p.decision);
+        }
+      } else if (evt.kind === "cancelled") {
+        for (const pending of this.pendingApprovals.values()) {
+          if (pending.sessionId === evt.sessionId) {
+            this.settlePendingApproval(pending.approvalId, "reject");
+          }
+        }
+      }
+    });
+  }
+
+  public dispose(): void {
+    this.unsubscribeBus();
+    for (const pending of this.pendingApprovals.values()) {
+      clearTimeout(pending.timer);
+      pending.resolve("reject");
+    }
+    this.pendingApprovals.clear();
+  }
+
+  public registerTool(
+    spec: ControlledToolSpec,
+    handler: ControlledToolHandler,
+    summarize?: (args: Record<string, unknown>) => { summary: string; commandPreview?: string },
+  ): void {
+    this.tools.set(spec.name, { spec, handler, summarize });
+  }
+
+  public listTools(): ControlledToolSpec[] {
+    return [...this.tools.values()].map((t) => t.spec);
+  }
+
+  public isPendingHubApproval(approvalId: string): boolean {
+    return this.pendingApprovals.has(approvalId);
+  }
+
+  public signSessionToken(sessionId: string, ttlMs = 3_600_000): string {
+    const exp = Date.now() + ttlMs;
+    const sig = createHmac("sha256", this.hmacSecret)
+      .update(`mcp:${sessionId}:${exp}`)
+      .digest("hex");
+    return `${exp}.${sig}`;
+  }
+
+  public verifySessionToken(sessionId: string, token: string): boolean {
+    const [expStr, sigHex] = token.split(".");
+    if (!expStr || !sigHex) return false;
+    const exp = Number(expStr);
+    if (!Number.isFinite(exp) || Date.now() > exp) return false;
+    const expected = createHmac("sha256", this.hmacSecret)
+      .update(`mcp:${sessionId}:${exp}`)
+      .digest("hex");
+    const a = Buffer.from(sigHex);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length) return false;
+    return timingSafeEqual(a, b);
+  }
+
+  public async invokeTool(
+    sessionId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<{ ok: boolean; result?: unknown; error?: string; approvalId?: string }> {
+    const registered = this.tools.get(toolName);
+    if (!registered) {
+      return { ok: false, error: `UNKNOWN_TOOL: ${toolName}` };
+    }
+
+    const sess = this.orchestrator.getSession(sessionId);
+    if (!sess) {
+      return { ok: false, error: `SESSION_NOT_FOUND: ${sessionId}` };
+    }
+
+    const sessionPerm = this.orchestrator.getSessionEffectivePermission(sessionId);
+
+    // Hard L0 ceiling (e.g., non-owner group messages) CANNOT invoke L1 or L2 tools
+    if (sessionPerm === "L0" && PERM_RANK[registered.spec.level] > 0) {
+      return {
+        ok: false,
+        error: `FORBIDDEN_BY_L0_POLICY: Tool "${toolName}" (${registered.spec.level}) is blocked in L0 read-only session`,
+      };
+    }
+
+    let approvalId: string | undefined;
+
+    if (registered.spec.level === "L2") {
+      const sessionKey = `${sessionId}:${toolName}`;
+      if (!this.sessionAllowedL2.has(sessionKey)) {
+        approvalId = `hub_appr_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+        const details = registered.summarize?.(args) ?? {
+          summary: `Execute Hub-controlled L2 tool ${toolName}`,
+          commandPreview: JSON.stringify(args).slice(0, 400),
+        };
+
+        const decision = await new Promise<ApprovalDecision>((resolve) => {
+          const timer = setTimeout(() => {
+            this.pendingApprovals.delete(approvalId!);
+            resolve("reject");
+          }, this.approvalTimeoutMs);
+          timer.unref?.();
+
+          this.pendingApprovals.set(approvalId!, {
+            approvalId: approvalId!,
+            sessionId,
+            resolve,
+            timer,
+          });
+
+          this.orchestrator.recordApprovalRequest({
+            approvalId: approvalId!,
+            sessionId,
+            runId: `hub_tool_${approvalId!}`,
+            generation: sess.generation,
+            source: "hub_controlled_tool",
+            level: "L2",
+            toolName,
+            summary: details.summary,
+            commandPreview: details.commandPreview,
+            rawInput: args,
+            createdAt: Date.now(),
+          });
+        });
+
+        if (decision === "reject") {
+          return {
+            ok: false,
+            error: `L2_APPROVAL_REJECTED: Owner rejected Hub-controlled tool "${toolName}"`,
+            approvalId,
+          };
+        }
+        if (decision === "allow_session") {
+          this.sessionAllowedL2.add(sessionKey);
+        }
+      }
+    }
+
+    try {
+      const result = await registered.handler(args, {
+        sessionId,
+        approvalId,
+        permissionLevel: sessionPerm,
+      });
+      return { ok: true, result, approvalId };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err), approvalId };
+    }
+  }
+
+  /**
+   * Standard MCP JSON-RPC 2.0 over HTTP dispatcher (`initialize`, `tools/list`, `tools/call`).
+   */
+  public async handleMcpJsonRpc(
+    sessionId: string,
+    body: { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> },
+  ): Promise<Record<string, unknown>> {
+    const id = body.id ?? null;
+    const method = body.method ?? "";
+
+    if (method === "initialize") {
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          protocolVersion: "2025-03-26",
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: "nous-hub-mcp", version: "0.2.0" },
+        },
+      };
+    }
+
+    if (method === "notifications/initialized" || method === "ping") {
+      return { jsonrpc: "2.0", id, result: {} };
+    }
+
+    if (method === "tools/list") {
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          tools: this.listTools().map((t) => ({
+            name: t.name,
+            description: `[${t.level}] ${t.description}`,
+            inputSchema: t.inputSchema,
+          })),
+        },
+      };
+    }
+
+    if (method === "tools/call") {
+      const name = String(body.params?.name ?? "");
+      const args = (body.params?.arguments ?? {}) as Record<string, unknown>;
+      const outcome = await this.invokeTool(sessionId, name, args);
+      if (!outcome.ok) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            isError: true,
+            content: [{ type: "text", text: outcome.error ?? "Tool call failed" }],
+          },
+        };
+      }
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          isError: false,
+          content: [
+            {
+              type: "text",
+              text:
+                typeof outcome.result === "string"
+                  ? outcome.result
+                  : JSON.stringify(outcome.result ?? { ok: true }),
+            },
+          ],
+        },
+      };
+    }
+
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32601, message: `Unsupported MCP method: ${method}` },
+    };
+  }
+
+  private settlePendingApproval(approvalId: string, decision: ApprovalDecision): void {
+    const pending = this.pendingApprovals.get(approvalId);
+    if (!pending) return;
+    this.pendingApprovals.delete(approvalId);
+    clearTimeout(pending.timer);
+    pending.resolve(decision);
+  }
+}
