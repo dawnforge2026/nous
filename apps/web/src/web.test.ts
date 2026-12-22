@@ -10,15 +10,15 @@ import { isNewerSemver, WEB_APP_VERSION } from "./components/UpdateBanner.js";
 
 describe("@nous/web cockpit utilities", () => {
   it("compares SemVer release tags accurately for updater notifications", () => {
-    expect(WEB_APP_VERSION).toBe("0.5.2");
-    expect(isNewerSemver("v0.5.3", "0.5.2")).toBe(true);
+    expect(WEB_APP_VERSION).toBe("0.5.3");
+    expect(isNewerSemver("v0.5.4", "0.5.3")).toBe(true);
     expect(isNewerSemver("0.6.0", "0.5.9")).toBe(true);
     expect(isNewerSemver("1.0.0", "0.9.9")).toBe(true);
-    expect(isNewerSemver("v0.5.2", "0.5.2")).toBe(false);
-    expect(isNewerSemver("0.5.1", "0.5.2")).toBe(false);
-    expect(isNewerSemver("0.5.2", "0.5.2-rc.1")).toBe(true);
-    expect(isNewerSemver("0.5.2-rc.1", "0.5.2")).toBe(false);
-    expect(isNewerSemver("not-a-version", "0.5.2")).toBe(false);
+    expect(isNewerSemver("v0.5.3", "0.5.3")).toBe(false);
+    expect(isNewerSemver("0.5.2", "0.5.3")).toBe(false);
+    expect(isNewerSemver("0.5.3", "0.5.3-rc.1")).toBe(true);
+    expect(isNewerSemver("0.5.3-rc.1", "0.5.3")).toBe(false);
+    expect(isNewerSemver("not-a-version", "0.5.3")).toBe(false);
   });
 
   it("scales canvas pointer coordinates accurately against frame metadata deviceWidth/deviceHeight", () => {

@@ -47,6 +47,7 @@ export function adaptOutboundForCapabilities(
       threadKey,
       markdown: chunk,
       editMessageId: idx === 0 ? editMessageId : undefined,
+      ...(isLast && response.isFinal !== undefined ? { isFinal: response.isFinal } : {}),
       artifactIds: isLast ? artifactIds : undefined,
       actions: isLast ? actions : undefined,
     };

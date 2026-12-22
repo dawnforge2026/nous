@@ -3,10 +3,12 @@ import type { InboundEnvelope } from "@nous/protocol";
 import { describe, expect, it } from "vitest";
 import {
   buildFeishuCard20,
+  createLarkSdkTransport,
   FeishuChannelAdapter,
   type FeishuRawCardActionEvent,
   type FeishuRawMessageEvent,
   type FeishuTransport,
+  type LarkSdkClientLike,
 } from "./index.js";
 
 function createMockFeishuTransport() {
@@ -324,5 +326,270 @@ describe("@nous/channel-feishu", () => {
     expect(mock.patchedCards[1]?.cardJson).toContain("Streaming chunk #10");
 
     await adapter.stop();
+  });
+
+  it("P0-2 & P1-3: replies to Feishu topics with om_root + reply_in_thread, implements sendImageBuffer + card toast + error checks, degrades failed media downloads, and evicts streamingPatches", async () => {
+    // 1. Test FeishuChannelAdapter topic reply mapping (omt_ -> om_root + replyInThread=true)
+    //    and graceful inbound image/file downloadResource degradation + streamingPatches eviction
+    const replyCalls: Array<{ chatId: string; replyToMessageId?: string; replyInThread?: boolean }> = [];
+    const imageCalls: Array<{ chatId: string; replyToMessageId?: string; replyInThread?: boolean }> = [];
+    let msgHandler: ((evt: FeishuRawMessageEvent) => Promise<void>) | null = null;
+
+    const bridge: ArtifactBridge = {
+      async upload({ data, mimeType }) {
+        return { artifactId: "art_ok", mimeType, byteSize: data.byteLength };
+      },
+      async download() {
+        return { data: Buffer.from("fake-png-bytes"), mimeType: "image/png" };
+      },
+    };
+
+    const customTransport: FeishuTransport = {
+      async start(handlers) {
+        msgHandler = handlers.onMessage;
+      },
+      async stop() {
+        msgHandler = null;
+      },
+      async sendInteractiveCard(params) {
+        replyCalls.push(params);
+        return { messageId: `om_reply_${replyCalls.length}` };
+      },
+      async sendImageBuffer(params) {
+        imageCalls.push(params);
+        return { messageId: `om_img_out_${imageCalls.length}` };
+      },
+      async patchInteractiveCard() {
+        // ok
+      },
+      async deleteMessage() {
+        // ok
+      },
+      async downloadResource() {
+        throw new Error("expired file_key 234001");
+      },
+    };
+
+    const adapter = new FeishuChannelAdapter({
+      ownerOpenIds: ["ou_owner"],
+      artifactBridge: bridge,
+      transport: customTransport,
+      patchThrottleMs: 100,
+      patchStateTtlMs: 80,
+    });
+    const received: InboundEnvelope[] = [];
+    await adapter.start(async (env) => {
+      received.push(env);
+    });
+
+    // Topic message carrying threadId=omt_topic_1 + rootId=om_root_99 + messageId=om_msg_100
+    await msgHandler!({
+      messageId: "om_msg_100",
+      chatId: "oc_group_1",
+      threadId: "omt_topic_1",
+      rootId: "om_root_99",
+      senderOpenId: "ou_owner",
+      messageType: "text",
+      contentJson: JSON.stringify({ text: "Topic question" }),
+    });
+    expect(received[0]?.threadKey).toBe("omt_topic_1");
+
+    // Outbound card & image reply MUST pass om_root_99 (NEVER omt_topic_1) + replyInThread=true!
+    await adapter.send({
+      conversationKey: "oc_group_1",
+      threadKey: "omt_topic_1",
+      markdown: "Here is the chart",
+      artifactIds: ["art_chart_1"],
+    });
+    expect(imageCalls[0]).toMatchObject({
+      chatId: "oc_group_1",
+      replyToMessageId: "om_root_99",
+      replyInThread: true,
+    });
+    expect(replyCalls[0]).toMatchObject({
+      chatId: "oc_group_1",
+      replyToMessageId: "om_root_99",
+      replyInThread: true,
+    });
+
+    // Inbound image/file downloadResource failure MUST degrade gracefully without throwing
+    await msgHandler!({
+      messageId: "om_bad_img",
+      chatId: "oc_group_1",
+      senderOpenId: "ou_owner",
+      messageType: "image",
+      contentJson: JSON.stringify({ image_key: "img_expired" }),
+    });
+    await msgHandler!({
+      messageId: "om_bad_file",
+      chatId: "oc_group_1",
+      senderOpenId: "ou_owner",
+      messageType: "file",
+      contentJson: JSON.stringify({ file_key: "file_expired", file_name: "report.pdf" }),
+    });
+    expect(received[1]?.text).toBe("[image: download failed]");
+    expect(received[2]?.text).toBe("[file: report.pdf (download failed)]");
+
+    // P1-3: streamingPatches evicts immediately on terminal PATCH (isFinal=true) and after idle TTL
+    await adapter.send({
+      conversationKey: "oc_group_1",
+      editMessageId: "om_stream_1",
+      markdown: "chunk 1",
+    });
+    expect(adapter.trackedStreamingPatchCount).toBe(1);
+    await adapter.send({
+      conversationKey: "oc_group_1",
+      editMessageId: "om_stream_1",
+      markdown: "final chunk",
+      isFinal: true,
+    });
+    expect(adapter.trackedStreamingPatchCount).toBe(0);
+
+    await adapter.send({
+      conversationKey: "oc_group_1",
+      editMessageId: "om_stream_ttl",
+      markdown: "idle chunk",
+    });
+    expect(adapter.trackedStreamingPatchCount).toBe(1);
+    await new Promise((r) => setTimeout(r, 120));
+    expect(adapter.trackedStreamingPatchCount).toBe(0);
+    await adapter.stop();
+
+    // 2. Test production createLarkSdkTransport directly with injected mock SDK client & WS factory
+    const sdkReplies: Array<Record<string, unknown>> = [];
+    const sdkCreates: Array<Record<string, unknown>> = [];
+    const sdkImages: Array<Record<string, unknown>> = [];
+    let capturedDispatcher: { invoke: (payload: Record<string, unknown>) => Promise<unknown> } | null = null;
+    let nextReplyCode = 0;
+
+    const fakeLarkClient: LarkSdkClientLike = {
+      im: {
+        message: {
+          async reply(payload) {
+            sdkReplies.push(payload);
+            return { code: nextReplyCode, msg: nextReplyCode ? "invalid message_id" : "ok", data: { message_id: "om_lark_reply" } };
+          },
+          async create(payload) {
+            sdkCreates.push(payload);
+            return { code: 0, data: { message_id: "om_lark_create" } };
+          },
+          async patch() {
+            return { code: 0 };
+          },
+          async delete() {
+            return { code: 0 };
+          },
+          async get() {
+            return { code: 0, data: { items: [] } };
+          },
+        },
+        image: {
+          async create(payload) {
+            sdkImages.push(payload);
+            return { code: 0, image_key: "img_v3_uploaded_1" };
+          },
+        },
+        messageResource: {
+          async get() {
+            return {
+              async *getReadableStream() {
+                yield Buffer.from("img");
+              },
+            };
+          },
+        },
+      },
+    };
+
+    const sdkTransport = createLarkSdkTransport({
+      appId: "cli_test",
+      appSecret: "sec_test",
+      client: fakeLarkClient,
+      wsClientFactory: () => ({
+        async start({ eventDispatcher }) {
+          capturedDispatcher = eventDispatcher as unknown as {
+            invoke: (payload: Record<string, unknown>) => Promise<unknown>;
+          };
+        },
+        close() {
+          // no-op
+        },
+      }),
+    });
+
+    const cardEvents: FeishuRawCardActionEvent[] = [];
+    await sdkTransport.start({
+      onMessage: async () => undefined,
+      onCardAction: async (evt) => {
+        cardEvents.push(evt);
+      },
+    });
+
+    // Passing omt_... directly MUST fall back to im.message.create (NEVER im.message.reply!)
+    await sdkTransport.sendInteractiveCard({
+      chatId: "oc_chat_sdk",
+      replyToMessageId: "omt_never_reply",
+      replyInThread: true,
+      cardJson: "{}",
+    });
+    expect(sdkReplies).toHaveLength(0);
+    expect(sdkCreates).toHaveLength(1);
+
+    // Passing valid om_... + replyInThread=true calls im.message.reply with reply_in_thread: true
+    await sdkTransport.sendInteractiveCard({
+      chatId: "oc_chat_sdk",
+      replyToMessageId: "om_root_sdk",
+      replyInThread: true,
+      cardJson: "{}",
+    });
+    expect(sdkReplies[0]).toMatchObject({
+      path: { message_id: "om_root_sdk" },
+      data: { msg_type: "interactive", reply_in_thread: true },
+    });
+
+    // sendImageBuffer uploads via im.image.create and replies with msg_type: "image" + reply_in_thread: true
+    expect(sdkTransport.sendImageBuffer).toBeTypeOf("function");
+    await sdkTransport.sendImageBuffer!({
+      chatId: "oc_chat_sdk",
+      replyToMessageId: "om_root_sdk",
+      replyInThread: true,
+      data: Buffer.from("png-data"),
+      mimeType: "image/png",
+    });
+    expect(sdkImages).toHaveLength(1);
+    expect(sdkReplies[1]).toMatchObject({
+      path: { message_id: "om_root_sdk" },
+      data: {
+        msg_type: "image",
+        content: JSON.stringify({ image_key: "img_v3_uploaded_1" }),
+        reply_in_thread: true,
+      },
+    });
+
+    // card.action.trigger MUST return valid Card 2.0 toast response
+    const cardResp = await capturedDispatcher!.invoke({
+      schema: "2.0",
+      header: { event_type: "card.action.trigger" },
+      event: {
+        token: "tok_cb_1",
+        operator: { open_id: "ou_owner" },
+        context: { open_chat_id: "oc_chat_sdk", open_message_id: "om_card_1" },
+        action: { value: { actionId: "approve_once:a1", kind: "approval" } },
+      },
+    });
+    expect(cardEvents).toHaveLength(1);
+    expect(cardResp).toMatchObject({ toast: { type: "info" } });
+
+    // Non-zero SDK response code MUST throw explicitly
+    nextReplyCode = 230001;
+    await expect(
+      sdkTransport.sendInteractiveCard({
+        chatId: "oc_chat_sdk",
+        replyToMessageId: "om_root_sdk",
+        cardJson: "{}",
+      }),
+    ).rejects.toThrow(/code 230001/);
+
+    await sdkTransport.stop();
   });
 });

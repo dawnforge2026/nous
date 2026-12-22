@@ -362,16 +362,28 @@ export class CoreOrchestrator {
     skillPacks?: string[];
   }): BotRecord {
     const id = params.id ?? `bot_${randomUUID().slice(0, 8)}`;
-    const asciiSlug = (params.slug ?? params.name)
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 48);
-    const slug =
-      asciiSlug.length >= 2
-        ? asciiSlug
-        : `bot_${createHash("sha256").update(params.name.trim() || id, "utf-8").digest("hex").slice(0, 8)}`;
+    let slug: string;
+    if (params.slug !== undefined) {
+      const candidate = params.slug.trim();
+      if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(candidate)) {
+        throw new GuardrailError(
+          "INVALID_BOT_SLUG",
+          `Invalid bot slug "${params.slug}": must match ^[a-z0-9][a-z0-9_-]{0,63}$`,
+        );
+      }
+      slug = candidate;
+    } else {
+      const asciiSlug = params.name
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 48);
+      slug =
+        asciiSlug.length >= 2
+          ? asciiSlug
+          : `bot_${createHash("sha256").update(params.name.trim() || id, "utf-8").digest("hex").slice(0, 8)}`;
+    }
     const now = Date.now();
     const configJson = JSON.stringify({
       slug,
@@ -933,13 +945,23 @@ export class CoreOrchestrator {
         )
         .run(nextTurn, now, activeSess.id);
 
-      // Insert job projection
+      // Insert job projection (bound to its own turn permission_level so queued turns cannot escalate in-flight turns)
       this.coreDb.db
         .prepare(
-          `INSERT INTO jobs (id, run_id, session_id, parent_job_id, node_id, generation, state, last_activity_at, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+          `INSERT INTO jobs (id, run_id, session_id, parent_job_id, node_id, generation, permission_level, state, last_activity_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
         )
-        .run(jobId, runId, activeSess.id, params.parentJobId ?? null, activeSess.nodeId, activeSess.generation, now, now);
+        .run(
+          jobId,
+          runId,
+          activeSess.id,
+          params.parentJobId ?? null,
+          activeSess.nodeId,
+          activeSess.generation,
+          effectivePermission,
+          now,
+          now,
+        );
 
       // Append durable user_msg event + index in FTS5 (stores original raw user prompt)
       published.push(
@@ -982,7 +1004,7 @@ export class CoreOrchestrator {
             artifacts: params.artifacts ?? [],
             permissionLevel: effectivePermission,
             mcpServers: params.mcpServers ?? [],
-            useSandbox: params.useSandbox ?? true,
+            useSandbox: params.useSandbox ?? false,
           }),
           now,
           now,
@@ -1736,10 +1758,41 @@ export class CoreOrchestrator {
   }
 
   /**
-   * Returns the active turn's effective permission level (narrowed for non-owner L0 turns),
-   * falling back to the session's Bot default permission policy.
+   * Returns the active turn's effective permission level (bound to the currently executing job
+   * so a later queued owner `L1` message can NEVER escalate an in-flight non-owner `L0` turn),
+   * falling back to the oldest queued job, latest `user_msg`, or the session's Bot policy.
    */
   public getSessionEffectivePermission(sessionId: string): PermissionLevel {
+    const activeJob = this.coreDb.db
+      .prepare(
+        `SELECT permission_level FROM jobs
+         WHERE session_id = ? AND state IN ('running', 'waiting_approval')
+         ORDER BY created_at ASC, rowid ASC LIMIT 1`,
+      )
+      .get(sessionId) as { permission_level?: PermissionLevel } | undefined;
+    if (
+      activeJob?.permission_level === "L0" ||
+      activeJob?.permission_level === "L1" ||
+      activeJob?.permission_level === "L2"
+    ) {
+      return activeJob.permission_level;
+    }
+
+    const queuedJob = this.coreDb.db
+      .prepare(
+        `SELECT permission_level FROM jobs
+         WHERE session_id = ? AND state = 'queued'
+         ORDER BY created_at ASC, rowid ASC LIMIT 1`,
+      )
+      .get(sessionId) as { permission_level?: PermissionLevel } | undefined;
+    if (
+      queuedJob?.permission_level === "L0" ||
+      queuedJob?.permission_level === "L1" ||
+      queuedJob?.permission_level === "L2"
+    ) {
+      return queuedJob.permission_level;
+    }
+
     const row = this.coreDb.db
       .prepare(
         `SELECT payload_json FROM session_events
@@ -2052,6 +2105,9 @@ export class CoreOrchestrator {
       const markInflight = this.coreDb.db.prepare(
         "UPDATE outbox_effects SET status = 'inflight', attempts = attempts + 1, updated_at = ? WHERE id = ?",
       );
+      const markJobRunning = this.coreDb.db.prepare(
+        "UPDATE jobs SET state = 'running', last_activity_at = ? WHERE run_id = ? AND state = 'queued'",
+      );
 
       for (const r of rows) {
         const sessionId = String(r.session_id);
@@ -2066,6 +2122,9 @@ export class CoreOrchestrator {
           if (busy) continue;
         }
         markInflight.run(now, String(r.id));
+        if (String(r.effect_type) === "node.run_turn" && r.run_id) {
+          markJobRunning.run(now, String(r.run_id));
+        }
         claimed.push({
           id: String(r.id),
           lane: r.lane as OutboxLane,

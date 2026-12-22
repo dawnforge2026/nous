@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { runGit } from "@nous/git-workspace";
 import type {
@@ -88,6 +88,22 @@ export interface CompiledKnowledgeContext {
 export interface KnowledgeRegistryOptions {
   /** Optional read-only external skill directories (e.g. `~/.agents/skills`) scanned into the skill pool. */
   externalSkillDirs?: string[];
+}
+
+const SAFE_BOT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+/**
+ * Validates that a bot directory slug contains only safe lowercase ASCII characters
+ * (`^[a-z0-9][a-z0-9_-]{0,63}$`), preventing path traversal or separator injection.
+ */
+export function assertSafeBotSlug(slug: string): string {
+  const trimmed = slug.trim();
+  if (!SAFE_BOT_SLUG_RE.test(trimmed)) {
+    throw new Error(
+      `Invalid bot slug "${slug}": must match ${SAFE_BOT_SLUG_RE.source} (no path separators or traversal)`,
+    );
+  }
+  return trimmed;
 }
 
 /**
@@ -237,12 +253,23 @@ export class KnowledgeRegistry {
     }
   }
 
+  private resolveSafeBotDir(slug: string): string {
+    const safeSlug = assertSafeBotSlug(slug);
+    const botsRoot = resolve(this.rootDir, "bots");
+    const targetDir = resolve(botsRoot, safeSlug);
+    const rel = relative(botsRoot, targetDir);
+    if (!rel || rel === "." || rel.startsWith("..") || isAbsolute(rel)) {
+      throw new Error(`Bot slug "${slug}" escapes bots directory "${botsRoot}"`);
+    }
+    return targetDir;
+  }
+
   public getBotKnowledgeDir(slugOrTarget: string | BotKnowledgeTarget): string {
     const slug =
       typeof slugOrTarget === "string"
         ? slugOrTarget
         : slugOrTarget.slug ?? toBotSlug(slugOrTarget.name ?? slugOrTarget.botId ?? "default");
-    return join(this.rootDir, "bots", slug);
+    return this.resolveSafeBotDir(slug);
   }
 
   public ensureBotKnowledgeDir(
@@ -305,7 +332,7 @@ export class KnowledgeRegistry {
     const dirs: string[] = [];
     const slug = target.slug ?? (target.name ? toBotSlug(target.name) : target.botId ? toBotSlug(target.botId) : null);
     if (slug) {
-      dirs.push(join(this.rootDir, "bots", slug));
+      dirs.push(this.resolveSafeBotDir(slug));
     }
     if (target.homeDir) {
       const absHome = resolve(target.homeDir);
@@ -512,10 +539,12 @@ export class KnowledgeRegistry {
 
     if (draft.kind === "invariant") {
       if (opts.targetBotSlug) {
-        const botInvPath = join(this.rootDir, "bots", opts.targetBotSlug, "INVARIANTS.md");
+        const safeSlug = assertSafeBotSlug(opts.targetBotSlug);
+        const botDir = this.resolveSafeBotDir(safeSlug);
+        const botInvPath = join(botDir, "INVARIANTS.md");
         const existing = existsSync(botInvPath) ? readFileSync(botInvPath, "utf-8") : "# INVARIANTS\n\n";
         const merged = mergeInvariantSnippet(existing, draft.contentMd, opts.removeInvariantIds);
-        relativePath = `bots/${opts.targetBotSlug}/INVARIANTS.md`;
+        relativePath = `bots/${safeSlug}/INVARIANTS.md`;
         filePath = botInvPath;
         mkdirSync(dirname(filePath), { recursive: true });
         writeFileSync(filePath, merged.markdown, "utf-8");
@@ -536,8 +565,10 @@ export class KnowledgeRegistry {
     } else if (draft.kind === "skill") {
       const parsed = parseAndValidateSkillMarkdown(draft.contentMd);
       if (opts.targetBotSlug) {
-        relativePath = `bots/${opts.targetBotSlug}/skills/${parsed.name}/SKILL.md`;
-        filePath = join(this.rootDir, "bots", opts.targetBotSlug, "skills", parsed.name, "SKILL.md");
+        const safeSlug = assertSafeBotSlug(opts.targetBotSlug);
+        const botDir = this.resolveSafeBotDir(safeSlug);
+        relativePath = `bots/${safeSlug}/skills/${parsed.name}/SKILL.md`;
+        filePath = join(botDir, "skills", parsed.name, "SKILL.md");
       } else {
         relativePath = `global/skills/${parsed.name}/SKILL.md`;
         filePath = join(this.rootDir, "global", "skills", parsed.name, "SKILL.md");
@@ -551,16 +582,17 @@ export class KnowledgeRegistry {
       filesToStage.push(relativePath);
     } else {
       botBlueprint = parseBotBlueprintDraft(draft);
-      const botDir = join(this.rootDir, "bots", botBlueprint.slug);
+      const safeSlug = assertSafeBotSlug(botBlueprint.slug);
+      const botDir = this.resolveSafeBotDir(safeSlug);
       mkdirSync(join(botDir, "skills"), { recursive: true });
-      relativePath = `bots/${botBlueprint.slug}/SOUL.md`;
+      relativePath = `bots/${safeSlug}/SOUL.md`;
       filePath = join(botDir, "SOUL.md");
       writeFileSync(filePath, botBlueprint.soulMd, "utf-8");
       filesToStage.push(relativePath);
 
       if (botBlueprint.invariantsMd) {
         parseAndValidateInvariants(botBlueprint.invariantsMd);
-        const botInvRel = `bots/${botBlueprint.slug}/INVARIANTS.md`;
+        const botInvRel = `bots/${safeSlug}/INVARIANTS.md`;
         writeFileSync(join(botDir, "INVARIANTS.md"), botBlueprint.invariantsMd, "utf-8");
         filesToStage.push(botInvRel);
       }

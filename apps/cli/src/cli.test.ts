@@ -303,8 +303,8 @@ describe("@nous/cli", () => {
     });
     expect(crossLinux.warnings.length).toBeGreaterThanOrEqual(2);
     expect(crossLinux.content).toContain("ExecStart=/usr/bin/node /opt/nous/apps/cli/dist/index.js");
-    expect(crossLinux.content).toContain("WorkingDirectory=%h/.nous/profiles/work");
-    expect(crossLinux.content).toContain("EnvironmentFile=-%h/.nous/profiles/work/secrets/credentials.env");
+    expect(crossLinux.content).toContain("WorkingDirectory=%h/.nous-profiles/work");
+    expect(crossLinux.content).toContain("EnvironmentFile=-%h/.nous-profiles/work/secrets/credentials.env");
     expect(crossLinux.content).not.toContain("C:\\");
 
     const crossWin = renderDeploymentArtifact({
@@ -315,7 +315,7 @@ describe("@nous/cli", () => {
     });
     expect(crossWin.warnings.length).toBeGreaterThanOrEqual(2);
     expect(crossWin.content).toContain("<Command>node.exe</Command>");
-    expect(crossWin.content).toContain("<WorkingDirectory>%USERPROFILE%\\.nous\\profiles\\work</WorkingDirectory>");
+    expect(crossWin.content).toContain("<WorkingDirectory>%USERPROFILE%\\.nous-profiles\\work</WorkingDirectory>");
     expect(crossWin.content).not.toContain("/tmp/");
 
     // 3. P0-1: startAllInOneRuntime bound on 0.0.0.0 dials local 127.0.0.1 cleanly (never ws://0.0.0.0)
@@ -419,5 +419,32 @@ describe("@nous/cli", () => {
 
     // Verify credentials file untouched & still contains NOUS_HMAC_SECRET (and no corrupted lines)
     writeFileSync(join(baseDir, "marker.txt"), "ok", "utf-8");
+
+    // 5. P0-1: profile.hub.defaultUseSandbox defaults to false and honors explicit profile override
+    expect(work.profile.hub.defaultUseSandbox).toBe(false);
+    expect(work.profile.node.sandbox).toEqual({ allowedDomains: [], allowWriteDirs: [] });
+    const profileJsonPath = join(work.profile.paths.rootDir, "profile.json");
+    const updatedProfile = {
+      ...work.profile,
+      hub: { ...work.profile.hub, defaultUseSandbox: true },
+      node: {
+        ...work.profile.node,
+        sandbox: {
+          allowedDomains: ["api.openai.com"],
+          allowWriteDirs: [join(baseDir, "extra-cache")],
+        },
+      },
+    };
+    writeFileSync(profileJsonPath, JSON.stringify(updatedProfile, null, 2), "utf-8");
+    const hubWithSandbox = await startHubRuntime({
+      profile: "work",
+      profilesRoot: baseDir,
+      port: 0,
+    });
+    try {
+      expect(hubWithSandbox.hub.defaultUseSandboxEnabled).toBe(true);
+    } finally {
+      await hubWithSandbox.hub.stop();
+    }
   }, 20_000);
 });

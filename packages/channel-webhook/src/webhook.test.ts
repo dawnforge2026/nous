@@ -67,6 +67,24 @@ describe("@nous/channel-webhook", () => {
     });
     expect(bad.accepted).toBe(false);
     expect(bad.reason).toBe("INVALID_HMAC_SIGNATURE");
+
+    // P1-3: Valid HMAC signature with malformed JSON returns INVALID_JSON cleanly instead of throwing
+    const malformed = "{not valid json";
+    const badJson = await adapter.handleHttpRequest({
+      rawBody: malformed,
+      headers: { "x-hub-signature-256": computeWebhookSignature(malformed, secret) },
+    });
+    expect(badJson.accepted).toBe(false);
+    expect(badJson.reason).toBe("INVALID_JSON");
+
+    const nonObj = "[]";
+    const nonObjRes = await adapter.handleHttpRequest({
+      rawBody: nonObj,
+      headers: { "x-hub-signature-256": computeWebhookSignature(nonObj, secret) },
+    });
+    expect(nonObjRes.accepted).toBe(false);
+    expect(nonObjRes.reason).toBe("INVALID_JSON");
+
     await adapter.stop();
   });
 });

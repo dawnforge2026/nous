@@ -1,12 +1,12 @@
 import { createServer } from "node:http";
-import { rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocketServer } from "ws";
 import type { BrowserStreamFrame } from "@nous/protocol";
-import { BrowserBridge, findExecutableOnPath } from "./index.js";
+import { BrowserBridge, findExecutableOnPath, unwrapWindowsCommandShim } from "./index.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, "..", "..", "..");
@@ -241,4 +241,137 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     await bridge.releaseTabLease(leaseB.leaseId, false);
     await bridge.releaseTabLease(leaseA.leaseId, true);
   }, 30_000);
+
+  it("P0-3: unwraps Windows .cmd shims with shell=false, preserves & in URLs, rejects non-Node .bat, locks probeSsoHealth with tab switch, and guards leading-hyphen args", async () => {
+    const workDir = join(tmpdir(), `nous-bp-p03-${Date.now()}`);
+    mkdirSync(join(workDir, "node_modules", "agent-browser", "bin"), { recursive: true });
+    cleanups.push(() => rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+
+    // 1. Windows .cmd shim unwrapping -> direct node <entry.js> (never shell: true)
+    const fakeEntryJs = join(workDir, "node_modules", "agent-browser", "bin", "cli.js");
+    writeFileSync(
+      fakeEntryJs,
+      `process.stdout.write(JSON.stringify(process.argv.slice(2)));\n`,
+      "utf-8",
+    );
+    const fakeCmdShim = join(workDir, "agent-browser.cmd");
+    writeFileSync(
+      fakeCmdShim,
+      `@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\agent-browser\\bin\\cli.js" %*\r\n`,
+      "utf-8",
+    );
+
+    const unwrapped = unwrapWindowsCommandShim(fakeCmdShim, {
+      platform: "win32",
+      nodeExecPath: process.execPath,
+      rejectUnwrappedBatch: true,
+    });
+    expect(unwrapped.command).toBe(process.execPath);
+    expect(unwrapped.argsPrefix).toEqual([fakeEntryJs]);
+
+    // Non-Node raw .bat file MUST be rejected when rejectUnwrappedBatch=true (never fall back to cmd.exe!)
+    const rawBat = join(workDir, "unsafe.bat");
+    writeFileSync(rawBat, "@echo off\r\necho dangerous %*\r\n", "utf-8");
+    expect(() =>
+      unwrapWindowsCommandShim(rawBat, { platform: "win32", rejectUnwrappedBatch: true }),
+    ).toThrow(/Refusing to execute non-Node Windows batch shim/);
+
+    // 2. Real subprocess execution (without custom executor!) preserves `&` query parameters verbatim
+    if (process.platform === "win32") {
+      const realShimBridge = new BrowserBridge({
+        binaryPath: fakeCmdShim,
+        profilesDir: join(workDir, "profiles-win"),
+      });
+      const urlWithAmpersand = "https://example.com/app?a=1&b=2&token=xyz";
+      const lease = await realShimBridge.acquireTabLease({
+        profileId: "win-amp",
+        sessionId: "s-amp",
+        initialUrl: urlWithAmpersand,
+      });
+      const openRes = await realShimBridge.executeAction({
+        leaseId: lease.leaseId,
+        action: "open",
+        target: urlWithAmpersand,
+        observe: false,
+      });
+      const argv = JSON.parse(openRes.output) as string[];
+      expect(argv).toContain(urlWithAmpersand);
+      expect(argv).toContain("--");
+    }
+
+    // 3. probeSsoHealth MUST acquire withProfileLock and focus ["tab", lease.label] BEFORE ["get", "url"]
+    //    so concurrent sibling actions on the same profile NEVER cause cross-tab URL misreads!
+    let focusedTab = "";
+    const tabUrls = new Map<string, string>();
+    const trace: string[] = [];
+
+    const concurrentBridge = new BrowserBridge({
+      binaryPath: "mock-agent-browser",
+      profilesDir: join(workDir, "profiles-conc"),
+      executor: {
+        async run(args) {
+          const tabNewIdx = args.indexOf("--label");
+          if (args.includes("tab") && args.includes("new") && tabNewIdx !== -1) {
+            const label = args[tabNewIdx + 1]!;
+            const url = args[args.length - 1]!;
+            tabUrls.set(label, url);
+            focusedTab = label;
+            trace.push(`tab:new:${label}`);
+            return { stdout: "OK", stderr: "" };
+          }
+          const tabIdx = args.indexOf("tab");
+          if (tabIdx !== -1 && args[tabIdx + 1] !== "new" && args[tabIdx + 1] !== "close") {
+            const label = args[tabIdx + 1]!;
+            focusedTab = label;
+            trace.push(`tab:focus:${label}`);
+            // Small delay inside lock to prove sibling action waits until probeSsoHealth completes!
+            await new Promise((r) => setTimeout(r, 25));
+            return { stdout: "OK", stderr: "" };
+          }
+          if (args.includes("get") && args.includes("url")) {
+            trace.push(`get:url:${focusedTab}`);
+            return { stdout: tabUrls.get(focusedTab) ?? "about:blank", stderr: "" };
+          }
+          return { stdout: "OK", stderr: "" };
+        },
+      },
+    });
+    cleanups.push(() => concurrentBridge.dispose());
+
+    const activeLease = await concurrentBridge.acquireTabLease({
+      profileId: "shared-sso",
+      sessionId: "sess-active",
+      initialUrl: "https://sso.example.com/login?other-tab",
+    });
+
+    // Launch probeSsoHealth AND a concurrent sibling action targeting the expired-looking tab simultaneously
+    const [probeRes] = await Promise.all([
+      concurrentBridge.probeSsoHealth({
+        profileId: "shared-sso",
+        checkUrl: "https://corp.example.com/dashboard?a=1&b=2",
+        loginUrlPattern: "/login",
+      }),
+      concurrentBridge.executeAction({
+        leaseId: activeLease.leaseId,
+        action: "snapshot",
+      }),
+    ]);
+
+    expect(probeRes.status).toBe("healthy");
+    expect(probeRes.currentUrl).toBe("https://corp.example.com/dashboard?a=1&b=2");
+    // Verify the trace shows tab:focus:<probeLabel> immediately followed by get:url:<probeLabel>
+    const getUrlIdx = trace.findIndex((t) => t.startsWith("get:url:"));
+    expect(getUrlIdx).toBeGreaterThan(0);
+    const probedLabel = trace[getUrlIdx]!.slice("get:url:".length);
+    expect(trace[getUrlIdx - 1]).toBe(`tab:focus:${probedLabel}`);
+
+    // 4. Reject leading-hyphen target args to prevent CLI flag confusion
+    await expect(
+      concurrentBridge.executeAction({
+        leaseId: activeLease.leaseId,
+        action: "open",
+        target: "--session=evil",
+      }),
+    ).rejects.toThrow(/must not start with "-"/);
+  });
 });

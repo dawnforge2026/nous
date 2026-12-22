@@ -292,4 +292,45 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
     await repo.revertCommit(invApplied.commitOid);
     expect(repo.readInvariants().entries.some((e) => e.id === "inv-racy-git")).toBe(false);
   });
+
+  it("P1-1: rejects invalid or path-traversal bot slugs across getBotKnowledgeDir, ensureBotKnowledgeDir, and applyApprovedDraft", async () => {
+    const dir = makeRepoDir();
+    const repo = new KnowledgeRepository(dir);
+    await repo.init();
+
+    for (const badSlug of ["../evil", "../../etc", "a/b", "a\\b", ".", "..", "-leading", "UPPER"]) {
+      expect(() => repo.getBotKnowledgeDir(badSlug)).toThrow(/Invalid bot slug/);
+      expect(() => repo.ensureBotKnowledgeDir(badSlug)).toThrow(/Invalid bot slug/);
+    }
+
+    await expect(
+      repo.applyApprovedDraft(
+        {
+          id: "draft-bad-slug-1",
+          kind: "invariant",
+          sourceSession: "sess-1",
+          title: "bad",
+          contentMd: "- [inv-bad] (verified_at: 2026-12-22) Rule.\n",
+          status: "approved",
+          createdAt: Date.now(),
+        },
+        { targetBotSlug: "../escaped" },
+      ),
+    ).rejects.toThrow(/Invalid bot slug/);
+
+    await expect(
+      repo.applyApprovedDraft(
+        {
+          id: "draft-bad-slug-2",
+          kind: "skill",
+          sourceSession: "sess-1",
+          title: "good-skill",
+          contentMd: "---\nname: good-skill\ndescription: test\n---\n# Body\n",
+          status: "approved",
+          createdAt: Date.now(),
+        },
+        { targetBotSlug: "nested/bot" },
+      ),
+    ).rejects.toThrow(/Invalid bot slug/);
+  });
 });

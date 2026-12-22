@@ -1,4 +1,4 @@
-export const CLI_VERSION = "0.5.2";
+export const CLI_VERSION = "0.5.3";
 
 export const CLI_SKILLS_MANUAL = `# Nous Agent OS CLI Skill Manual (v${CLI_VERSION})
 

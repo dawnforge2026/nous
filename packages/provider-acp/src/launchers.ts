@@ -1,7 +1,6 @@
-import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, posix, resolve, win32 } from "node:path";
-import { findExecutableOnPath } from "@nous/node-runtimes";
+import { basename, posix, resolve, win32 } from "node:path";
+import { findExecutableOnPath, unwrapWindowsCommandShim } from "@nous/node-runtimes";
 import type { ProfileProviderConfig } from "@nous/protocol";
 import type { AcpServerLaunchConfig } from "./acp-adapter.js";
 
@@ -105,8 +104,6 @@ export function resolveDirectExecutable(
   binPath: string,
   opts: { platform?: NodeJS.Platform; nodeExecPath?: string } = {},
 ): ResolvedCommand {
-  const platform = opts.platform ?? process.platform;
-  const nodeExecPath = opts.nodeExecPath ?? process.execPath;
   const base = (binPath.split(/[\\/]/).pop() ?? basename(binPath)).toLowerCase();
 
   if (base === "npx" || base === "npx.cmd" || base === "npx.bat" || base === "npx.exe") {
@@ -115,25 +112,7 @@ export function resolveDirectExecutable(
     );
   }
 
-  if (platform === "win32" && /\.(cmd|bat)$/i.test(binPath) && existsSync(binPath)) {
-    const content = readFileSync(binPath, "utf-8");
-    // Standard npm/pnpm Windows shim pattern: "%_prog%" "%dp0%\node_modules\...\bin.js" %*
-    const match =
-      /"%(?:~)?dp0%\\([^"\r\n]+\.(?:mjs|cjs|js))"/i.exec(content) ??
-      /%(?:~)?dp0%\\([^\s"\r\n]+\.(?:mjs|cjs|js))/i.exec(content);
-    if (match?.[1]) {
-      const relScript = match[1].replaceAll("\\", "/");
-      const scriptPath = resolve(dirname(binPath), relScript);
-      if (existsSync(scriptPath)) {
-        return {
-          command: nodeExecPath,
-          argsPrefix: [scriptPath],
-        };
-      }
-    }
-  }
-
-  return { command: binPath, argsPrefix: [] };
+  return unwrapWindowsCommandShim(binPath, opts);
 }
 
 /**
@@ -161,12 +140,18 @@ export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpSe
     args.push(...opts.extraArgs);
   }
 
+  const providerWriteDirs = [
+    opts.geminiDir ? resolve(opts.geminiDir) : resolve(homedir(), ".gemini"),
+    resolve(homedir(), ".antigravity"),
+  ];
+
   return {
     id: opts.id ?? "agy-acp",
     command: resolved.command,
     args,
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_AGY_ENV_ALLOWLIST,
     extraEnv: opts.extraEnv,
+    sandboxAllowWriteDirs: providerWriteDirs,
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
     idleTimeoutMs: opts.idleTimeoutMs,
   };
@@ -180,12 +165,16 @@ export function buildCodexAcpLaunchConfig(
 ): AcpServerLaunchConfig {
   const rawBin = opts.executable ?? "codex-acp";
   const resolved = resolveDirectExecutable(rawBin);
+  const codexHome = opts.extraEnv?.CODEX_HOME
+    ? resolve(opts.extraEnv.CODEX_HOME)
+    : resolve(homedir(), ".codex");
   return {
     id: opts.id ?? "codex-acp",
     command: resolved.command,
     args: [...resolved.argsPrefix, ...(opts.extraArgs ?? [])],
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_CODEX_ENV_ALLOWLIST,
     extraEnv: opts.extraEnv,
+    sandboxAllowWriteDirs: [codexHome],
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
     idleTimeoutMs: opts.idleTimeoutMs,
   };
@@ -199,12 +188,16 @@ export function buildClaudeAcpLaunchConfig(
 ): AcpServerLaunchConfig {
   const rawBin = opts.executable ?? "claude-agent-acp";
   const resolved = resolveDirectExecutable(rawBin);
+  const claudeDir = opts.extraEnv?.CLAUDE_CONFIG_DIR
+    ? resolve(opts.extraEnv.CLAUDE_CONFIG_DIR)
+    : resolve(homedir(), ".claude");
   return {
     id: opts.id ?? "claude-acp",
     command: resolved.command,
     args: [...resolved.argsPrefix, ...(opts.extraArgs ?? [])],
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_CLAUDE_ENV_ALLOWLIST,
     extraEnv: opts.extraEnv,
+    sandboxAllowWriteDirs: [claudeDir],
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
     idleTimeoutMs: opts.idleTimeoutMs,
   };
@@ -217,14 +210,23 @@ function normalizeCustomProvider(
   const args = [...resolved.argsPrefix, ...(cfg.args ?? [])];
 
   const maybeAgy = cfg as ProfileProviderConfig;
+  const sandboxAllowWriteDirs: string[] = [
+    ...((cfg as AcpServerLaunchConfig).sandboxAllowWriteDirs ?? []),
+  ];
   if (maybeAgy.appDataDir && !args.includes("--app-data-dir")) {
     const relAppData = normalizeAgyAppDataDir(maybeAgy.appDataDir, {
       baseDir: maybeAgy.geminiDir ? resolve(maybeAgy.geminiDir) : homedir(),
     });
     args.push("--app-data-dir", relAppData);
   }
-  if (maybeAgy.geminiDir && !args.includes("--gemini-dir")) {
-    args.push("--gemini-dir", resolve(maybeAgy.geminiDir));
+  if (maybeAgy.geminiDir) {
+    const absGemini = resolve(maybeAgy.geminiDir);
+    if (!args.includes("--gemini-dir")) {
+      args.push("--gemini-dir", absGemini);
+    }
+    if (!sandboxAllowWriteDirs.includes(absGemini)) {
+      sandboxAllowWriteDirs.push(absGemini);
+    }
   }
 
   return {
@@ -233,6 +235,7 @@ function normalizeCustomProvider(
     args,
     allowlistEnvKeys: cfg.allowlistEnvKeys,
     extraEnv: cfg.extraEnv,
+    ...(sandboxAllowWriteDirs.length > 0 ? { sandboxAllowWriteDirs } : {}),
     initializeTimeoutMs: cfg.initializeTimeoutMs,
     idleTimeoutMs: cfg.idleTimeoutMs,
   };

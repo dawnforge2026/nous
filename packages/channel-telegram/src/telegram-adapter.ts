@@ -180,11 +180,129 @@ export function createGrammyTransport(botToken: string): TelegramTransport {
   };
 }
 
+const MAX_TELEGRAM_CALLBACK_BYTES = 64;
+const MAX_FALLBACK_CALLBACK_ENTRIES = 2048;
+const DEFAULT_FALLBACK_CALLBACK_TTL_MS = 24 * 60 * 60_000;
+
+interface StoredCallbackEntry {
+  actionId: string;
+  payload: Record<string, unknown>;
+  expiresAt: number;
+}
+
+const APPROVAL_TO_CODE: Record<string, string> = {
+  allow_once: "o",
+  allow_session: "s",
+  reject: "r",
+};
+
+const CODE_TO_APPROVAL: Record<string, "allow_once" | "allow_session" | "reject"> = {
+  o: "allow_once",
+  s: "allow_session",
+  r: "reject",
+};
+
+/**
+ * Encodes standard Nous approval and skill_draft button actions into self-contained
+ * `<= 64`-byte Telegram `callback_data` tokens so buttons remain functional across Hub restarts.
+ * Returns `null` when an action uses a custom/oversized payload requiring in-memory lookup.
+ */
+export function encodeCompactTelegramCallback(
+  payload: Record<string, unknown>,
+): string | null {
+  if (
+    payload.kind === "approval" &&
+    typeof payload.approvalId === "string" &&
+    typeof payload.decision === "string"
+  ) {
+    const code = APPROVAL_TO_CODE[payload.decision];
+    const approvalId = payload.approvalId.trim();
+    const sessionId = typeof payload.sessionId === "string" ? payload.sessionId.trim() : "";
+    if (code && approvalId && !approvalId.includes(":") && !sessionId.includes(":")) {
+      const compact = `a:${code}:${approvalId}:${sessionId}`;
+      if (Buffer.byteLength(compact, "utf-8") <= MAX_TELEGRAM_CALLBACK_BYTES) {
+        return compact;
+      }
+    }
+  }
+
+  if (
+    payload.kind === "skill_draft" &&
+    typeof payload.draftId === "string" &&
+    (payload.action === "approve" || payload.action === "reject")
+  ) {
+    const draftId = payload.draftId.trim();
+    const code = payload.action === "approve" ? "a" : "r";
+    if (draftId && !draftId.includes(":")) {
+      const compact = `d:${code}:${draftId}`;
+      if (Buffer.byteLength(compact, "utf-8") <= MAX_TELEGRAM_CALLBACK_BYTES) {
+        return compact;
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Decodes self-contained `<= 64`-byte Telegram `callback_data` tokens without requiring
+ * any in-memory state (survives Hub/adapter restarts cleanly).
+ */
+export function decodeCompactTelegramCallback(
+  data: string,
+): { actionId: string; payload: Record<string, unknown> } | null {
+  if (data.startsWith("a:")) {
+    const parts = data.split(":");
+    if (parts.length === 4) {
+      const [, code, approvalId, sessionId] = parts;
+      const decision = code ? CODE_TO_APPROVAL[code] : undefined;
+      if (decision && approvalId) {
+        const actionPrefix =
+          decision === "allow_once"
+            ? "approve_once"
+            : decision === "allow_session"
+              ? "approve_session"
+              : "reject";
+        return {
+          actionId: `${actionPrefix}:${approvalId}`,
+          payload: {
+            kind: "approval",
+            approvalId,
+            ...(sessionId ? { sessionId } : {}),
+            decision,
+          },
+        };
+      }
+    }
+  }
+
+  if (data.startsWith("d:")) {
+    const parts = data.split(":");
+    if (parts.length === 3) {
+      const [, code, draftId] = parts;
+      if ((code === "a" || code === "r") && draftId) {
+        const action = code === "a" ? "approve" : "reject";
+        return {
+          actionId: `draft_${action}:${draftId}`,
+          payload: {
+            kind: "skill_draft",
+            action,
+            draftId,
+          },
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
 /**
  * Telegram Channel Adapter (Personal/Home primary):
  * - grammY Long Polling (NAT-friendly, no public domain required)
  * - Maps Telegram Forum Topics (`message_thread_id`) to isolated Sessions
- * - Compacts Inline Keyboard payloads into <=64-byte opaque callback keys to obey Telegram Bot API limits
+ * - Encodes approval/draft buttons as self-contained <=64-byte restart-safe `callback_data`,
+ *   with TTL+FIFO bounded fallback storage for arbitrary custom actions
  * - Strict `ownerUserIds` allowlist for `sender.isOwner`
  */
 export class TelegramChannelAdapter implements ChannelAdapter {
@@ -194,13 +312,15 @@ export class TelegramChannelAdapter implements ChannelAdapter {
   private readonly ownerSet: Set<string>;
   private readonly transport: TelegramTransport;
   private readonly artifactBridge?: ArtifactBridge;
-  private readonly callbackPayloads = new Map<string, { actionId: string; payload: Record<string, unknown> }>();
+  private readonly callbackPayloads = new Map<string, StoredCallbackEntry>();
+  private readonly callbackTtlMs: number;
   private onInbound?: (env: InboundEnvelope) => Promise<void>;
 
-  constructor(opts: TelegramChannelOptions) {
+  constructor(opts: TelegramChannelOptions & { callbackTtlMs?: number }) {
     this.id = opts.id ?? "telegram";
     this.ownerSet = new Set(opts.ownerUserIds);
     this.artifactBridge = opts.artifactBridge;
+    this.callbackTtlMs = opts.callbackTtlMs ?? DEFAULT_FALLBACK_CALLBACK_TTL_MS;
     if (opts.transport) {
       this.transport = opts.transport;
     } else {
@@ -253,22 +373,39 @@ export class TelegramChannelAdapter implements ChannelAdapter {
     await this.transport.deleteMessage({ chatId: chatId!, messageId: messageId! });
   }
 
+  private pruneExpiredCallbacks(now: number): void {
+    for (const [k, entry] of this.callbackPayloads.entries()) {
+      if (entry.expiresAt <= now) {
+        this.callbackPayloads.delete(k);
+      }
+    }
+    while (this.callbackPayloads.size >= MAX_FALLBACK_CALLBACK_ENTRIES) {
+      const oldest = this.callbackPayloads.keys().next().value;
+      if (oldest === undefined) break;
+      this.callbackPayloads.delete(oldest);
+    }
+  }
+
   private encodeActionRows(res: OutboundResponse): TelegramButtonSpec[][] | undefined {
     if (!res.actions || res.actions.length === 0) return undefined;
 
-    // Keep callback store bounded (FIFO eviction above 2048 entries)
-    if (this.callbackPayloads.size > 2048) {
-      const oldest = this.callbackPayloads.keys().next().value;
-      if (oldest) this.callbackPayloads.delete(oldest);
-    }
-
+    const now = Date.now();
     const rows: TelegramButtonSpec[][] = [];
     for (let i = 0; i < res.actions.length; i += 2) {
       const slice = res.actions.slice(i, i + 2);
       rows.push(
         slice.map((act) => {
+          const compact = encodeCompactTelegramCallback(act.payload);
+          if (compact) {
+            return { text: act.label, callbackData: compact };
+          }
+          this.pruneExpiredCallbacks(now);
           const token = `cb_${randomBytes(8).toString("hex")}`; // Always 19 bytes (well under Telegram's 64-byte cap)
-          this.callbackPayloads.set(token, { actionId: act.id, payload: act.payload });
+          this.callbackPayloads.set(token, {
+            actionId: act.id,
+            payload: act.payload,
+            expiresAt: now + this.callbackTtlMs,
+          });
           return { text: act.label, callbackData: token };
         }),
       );
@@ -313,8 +450,17 @@ export class TelegramChannelAdapter implements ChannelAdapter {
 
   private async handleCallback(evt: TelegramRawCallback): Promise<void> {
     if (!this.onInbound) return;
-    const stored = this.callbackPayloads.get(evt.data);
-    if (!stored) return;
+    const now = Date.now();
+    let resolved = decodeCompactTelegramCallback(evt.data);
+    if (!resolved) {
+      const stored = this.callbackPayloads.get(evt.data);
+      if (!stored) return;
+      if (stored.expiresAt <= now) {
+        this.callbackPayloads.delete(evt.data);
+        return;
+      }
+      resolved = { actionId: stored.actionId, payload: stored.payload };
+    }
 
     await this.onInbound({
       channelId: this.id,
@@ -329,10 +475,10 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       text: "",
       attachments: [],
       actionCallback: {
-        actionId: stored.actionId,
-        payload: stored.payload,
+        actionId: resolved.actionId,
+        payload: resolved.payload,
       },
-      timestamp: Date.now(),
+      timestamp: now,
     });
   }
 }

@@ -54,6 +54,11 @@ import { AcpProviderAdapter, type AcpServerLaunchConfig } from "@nous/provider-a
 import { assertPathWithinAllowedRoots } from "./allowed-roots.js";
 import { loadOrCreateNodeIdentity, signNodeChallenge, type NodeIdentity } from "./identity.js";
 
+export interface NodeSandboxAllowlistOptions {
+  allowedDomains?: string[];
+  allowWriteDirs?: string[];
+}
+
 export interface NodeAgentOptions {
   nodeId: string;
   name?: string;
@@ -63,6 +68,8 @@ export interface NodeAgentOptions {
   keyDir?: string;
   identity?: NodeIdentity;
   allowedRoots?: string[];
+  /** Optional extra sandbox allowlists merged when a turn explicitly enables useSandbox=true. */
+  sandbox?: NodeSandboxAllowlistOptions;
   providers?: AcpServerLaunchConfig[];
   browserBridge?: BrowserBridge;
   browserOptions?: BrowserBridgeOptions;
@@ -83,6 +90,37 @@ interface ActiveRunState {
 }
 
 /**
+ * Merges workspace cwd, provider writable state/auth dirs, and node-level sandbox allowlists
+ * when an ACP turn explicitly opts into OS-level sandboxing (`useSandbox: true`).
+ */
+export function buildTurnSandboxSpec(opts: {
+  cwd: string;
+  requestedAllowedDomains?: string[];
+  providerAllowWriteDirs?: string[];
+  nodeSandbox?: NodeSandboxAllowlistOptions;
+}): { allowWriteDirs: string[]; allowedDomains: string[] } {
+  const allowWriteDirs = [
+    ...new Set(
+      [
+        opts.cwd,
+        ...(opts.providerAllowWriteDirs ?? []),
+        ...(opts.nodeSandbox?.allowWriteDirs ?? []),
+      ]
+        .map((d) => d.trim())
+        .filter(Boolean),
+    ),
+  ];
+  const allowedDomains = [
+    ...new Set(
+      [...(opts.requestedAllowedDomains ?? []), ...(opts.nodeSandbox?.allowedDomains ?? [])]
+        .map((d) => d.trim())
+        .filter(Boolean),
+    ),
+  ];
+  return { allowWriteDirs, allowedDomains };
+}
+
+/**
  * Lightweight Node Agent daemon:
  * - Opens outbound reverse WS connection to Hub (zero inbound ports required).
  * - Authenticates via Ed25519 challenge-response and reports `activeRuns[]` on every reconnect.
@@ -100,6 +138,7 @@ export class NodeAgent {
   private readonly fencedGenerations = new Map<string, number>();
   private readonly pendingApprovals = new Map<string, (decision: ApprovalDecision) => void>();
   private readonly allowedRoots: string[];
+  private readonly sandboxPolicy: NodeSandboxAllowlistOptions;
   private readonly name: string;
   private readonly hubWsUrl: string;
   private readonly enrollToken?: string;
@@ -121,6 +160,10 @@ export class NodeAgent {
     this.hubWsUrl = opts.hubWsUrl;
     this.enrollToken = opts.enrollToken?.trim() || undefined;
     this.allowedRoots = opts.allowedRoots ?? [];
+    this.sandboxPolicy = {
+      allowedDomains: [...(opts.sandbox?.allowedDomains ?? [])],
+      allowWriteDirs: [...(opts.sandbox?.allowWriteDirs ?? [])],
+    };
     this.capabilitiesOverride = opts.capabilitiesOverride;
     this.heartbeatIntervalMs = opts.heartbeatIntervalMs ?? 10_000;
     this.reconnectBaseDelayMs = opts.reconnectBaseDelayMs ?? 200;
@@ -405,7 +448,12 @@ export class NodeAgent {
               effort: parsed.effort,
               nativeSessionRef: parsed.nativeSessionRef,
               sandbox: parsed.useSandbox
-                ? { allowWriteDirs: [parsed.cwd], allowedDomains: parsed.allowedDomains }
+                ? buildTurnSandboxSpec({
+                    cwd: parsed.cwd,
+                    requestedAllowedDomains: parsed.allowedDomains,
+                    providerAllowWriteDirs: adapter.sandboxAllowWriteDirs,
+                    nodeSandbox: this.sandboxPolicy,
+                  })
                 : null,
               mcpServers: parsed.mcpServers,
               signal: abort.signal,

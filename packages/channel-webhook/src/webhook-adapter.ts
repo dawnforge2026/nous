@@ -100,7 +100,16 @@ export class WebhookChannelAdapter implements ChannelAdapter {
     }
 
     const bodyStr = Buffer.isBuffer(req.rawBody) ? req.rawBody.toString("utf-8") : req.rawBody;
-    const payload = JSON.parse(bodyStr) as Record<string, unknown>;
+    let parsedRaw: unknown;
+    try {
+      parsedRaw = JSON.parse(bodyStr);
+    } catch {
+      return { accepted: false, reason: "INVALID_JSON" };
+    }
+    if (!parsedRaw || typeof parsedRaw !== "object" || Array.isArray(parsedRaw)) {
+      return { accepted: false, reason: "INVALID_JSON" };
+    }
+    const payload = parsedRaw as Record<string, unknown>;
 
     const deliveryId =
       lowerHeaders["x-github-delivery"] ??
