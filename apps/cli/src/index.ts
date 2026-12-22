@@ -99,6 +99,7 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     knowledgeDir: profileCfg?.paths.knowledgeDir,
     externalSkillDirs: profileCfg?.knowledge.externalSkillDirs,
     nonOwnerMode: profileCfg?.channels.nonOwnerMode,
+    channelRoutes: profileCfg?.channels.routes,
     apiToken,
     allowedOrigins: profileCfg?.hub.allowedOrigins,
     webDistDir: opts.webDistDir
@@ -108,9 +109,9 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
         : undefined,
   });
 
-  const { adapters, skipped } = buildConfiguredChannelAdapters(profileCfg, credentials);
+  const { adapters, defaultBots, skipped } = buildConfiguredChannelAdapters(profileCfg, credentials);
   for (const adapter of adapters) {
-    hub.registerChannel(adapter);
+    hub.registerChannel(adapter, { defaultBotId: defaultBots[adapter.id] });
   }
 
   const info = await hub.start();

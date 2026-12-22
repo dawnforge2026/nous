@@ -106,11 +106,16 @@ function parseCsvIds(raw: string | undefined): string[] {
 export function buildConfiguredChannelAdapters(
   profile: NousProfileConfig | null,
   credentials: Record<string, string>,
-): { adapters: ChannelAdapter[]; skipped: Array<{ id: string; reason: string }> } {
+): {
+  adapters: ChannelAdapter[];
+  defaultBots: Record<string, string>;
+  skipped: Array<{ id: string; reason: string }>;
+} {
   const adapters: ChannelAdapter[] = [];
+  const defaultBots: Record<string, string> = {};
   const skipped: Array<{ id: string; reason: string }> = [];
   if (!profile || profile.channels.instances.length === 0) {
-    return { adapters, skipped };
+    return { adapters, defaultBots, skipped };
   }
 
   const readSecret = (envKey: string): string | undefined =>
@@ -144,6 +149,7 @@ export function buildConfiguredChannelAdapters(
           ownerOpenIds: feishuOwners,
         }),
       );
+      if (inst.defaultBotId) defaultBots[inst.id] = inst.defaultBotId;
       continue;
     }
 
@@ -162,6 +168,7 @@ export function buildConfiguredChannelAdapters(
           ownerUserIds: tgOwners,
         }),
       );
+      if (inst.defaultBotId) defaultBots[inst.id] = inst.defaultBotId;
       continue;
     }
 
@@ -178,10 +185,11 @@ export function buildConfiguredChannelAdapters(
           trustedSenderIds: ownerIds,
         }),
       );
+      if (inst.defaultBotId) defaultBots[inst.id] = inst.defaultBotId;
     }
   }
 
-  return { adapters, skipped };
+  return { adapters, defaultBots, skipped };
 }
 
 /**

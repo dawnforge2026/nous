@@ -35,7 +35,7 @@ export function buildFeishuCard20(res: OutboundResponse): FeishuCard20 {
       const rowActions = res.actions.slice(i, i + 2);
       elements.push({
         tag: "column_set",
-        flex_mode: "bisect",
+        flex_mode: "none",
         horizontal_spacing: "small",
         columns: rowActions.map((act) => ({
           tag: "column",
