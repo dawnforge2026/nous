@@ -16,6 +16,12 @@ import {
   type DeployRole,
   type DeployTargetOs,
 } from "./profiles.js";
+import {
+  installBundledSkills,
+  listBundledSkills,
+  readBundledSkill,
+  type SkillInstallTarget,
+} from "./skill-installer.js";
 import { CLI_SKILLS_MANUAL, CLI_VERSION } from "./skills-doc.js";
 
 function defaultHubUrl(): string {
@@ -157,25 +163,72 @@ export function buildCli(): Command {
       printOut(g.json ? artifact : artifact.content, g.json);
     });
 
-  const skillsCmd = program.command("skills").description("Version-bound agent skill introspection");
+  const skillsCmd = program.command("skills").description("Version-bound AI agent skill discovery & installer (agentskills.io)");
   skillsCmd
-    .command("get")
-    .description("Print the CLI skill manual matching this binary version")
-    .action(() => {
+    .command("list")
+    .description("List all bundled agentskills.io skills shipped with Nous")
+    .option("--skills-dir <dir>", "Optional custom skills directory")
+    .action((opts) => {
       const globalOpts = program.opts<{ json: boolean }>();
+      const skills = listBundledSkills(opts.skillsDir);
       printOut(
-        globalOpts.json ? { version: CLI_VERSION, markdown: CLI_SKILLS_MANUAL } : CLI_SKILLS_MANUAL,
+        globalOpts.json
+          ? { version: CLI_VERSION, skills: skills.map(({ name, description }) => ({ name, description })) }
+          : skills.map((s) => `${s.name} — ${s.description}`).join("\n"),
         globalOpts.json,
       );
+    });
+  skillsCmd
+    .command("get [name]")
+    .description("Print the CLI skill manual (no args) or a specific bundled SKILL.md by name")
+    .option("--skills-dir <dir>", "Optional custom skills directory")
+    .action((name: string | undefined, opts) => {
+      const globalOpts = program.opts<{ json: boolean }>();
+      if (!name) {
+        printOut(
+          globalOpts.json ? { version: CLI_VERSION, markdown: CLI_SKILLS_MANUAL } : CLI_SKILLS_MANUAL,
+          globalOpts.json,
+        );
+        return;
+      }
+      const found = readBundledSkill(name, opts.skillsDir);
+      if (!found) {
+        throw new Error(`Unknown skill "${name}". Run \`nous skills list\` to see available skills.`);
+      }
+      printOut(
+        globalOpts.json ? { version: CLI_VERSION, ...found } : found.markdown,
+        globalOpts.json,
+      );
+    });
+  skillsCmd
+    .command("install")
+    .description("Install all Nous agentskills.io skills into external AI tools (Claude Code, Codex, Antigravity, Cursor, .agents)")
+    .option("--target <target>", "claude | codex | antigravity | cursor | agents | all", "agents")
+    .option("--dir <dir>", "Override install directory directly")
+    .option("--project <dir>", "Project root when --target agents or all", process.cwd())
+    .option("--skills-dir <dir>", "Optional custom source skills directory")
+    .option("--no-force", "Skip overwriting existing SKILL.md files")
+    .action((opts) => {
+      const globalOpts = program.opts<{ json: boolean }>();
+      const res = installBundledSkills({
+        target: opts.target as SkillInstallTarget,
+        customDir: opts.dir,
+        projectDir: opts.project,
+        skillsDir: opts.skillsDir,
+        force: opts.force,
+      });
+      printOut(res, globalOpts.json);
     });
 
   program
     .command("schema")
-    .description("Print supported RPC methods and version metadata")
+    .description("Print supported RPC methods, CLI commands, and version metadata")
     .action(() => {
       printOut(
         {
           version: CLI_VERSION,
+          commands: program.commands.map((c) => c.name()),
+          bundledSkills: listBundledSkills().map((s) => s.name),
           rpcMethods: Object.keys(RpcMethodSchemas),
         },
         true,
@@ -557,12 +610,251 @@ export function buildCli(): Command {
     printOut(await apiJson(g.hub, `/api/v1/cron/${encodeURIComponent(id)}`, { method: "DELETE" }), g.json);
   });
 
+  // ---------- Phase 3/4 First-Class Domain Commands (100% Hub API Coverage for External AIs) ----------
+
+  const obsCmd = program.command("observatory").description("Read direct Hub SQLite telemetry and compact cold data");
+  obsCmd.command("status").action(async () => {
+    const g = program.opts<{ hub: string; json: boolean }>();
+    printOut(await apiJson(g.hub, "/api/v1/observatory"), g.json);
+  });
+  obsCmd
+    .command("compact")
+    .option("--days <days>", "Archive tool outputs older than N days", "30")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await apiJson(g.hub, "/api/v1/observatory/compact", {
+          method: "POST",
+          body: JSON.stringify({ olderThanDays: Number(opts.days) }),
+        }),
+        g.json,
+      );
+    });
+
+  const tmCmd = program.command("timemachine").description("Inspect Hidden Git Ref checkpoints, turn diffs, and atomic rollbacks");
+  tmCmd
+    .command("checkpoints")
+    .requiredOption("--session <sessionId>")
+    .option("--worktree <dir>", "Optional absolute worktree path to query refs live from node")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const qs = opts.worktree ? `?worktreePath=${encodeURIComponent(resolve(opts.worktree))}` : "";
+      printOut(await apiJson(g.hub, `/api/v1/sessions/${encodeURIComponent(opts.session)}/checkpoints${qs}`), g.json);
+    });
+  tmCmd
+    .command("diff")
+    .requiredOption("--session <sessionId>")
+    .requiredOption("--worktree <dir>")
+    .requiredOption("--from <ref>")
+    .requiredOption("--to <ref>")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const qs = new URLSearchParams({
+        worktreePath: resolve(opts.worktree),
+        from: opts.from,
+        to: opts.to,
+      }).toString();
+      printOut(await apiJson(g.hub, `/api/v1/sessions/${encodeURIComponent(opts.session)}/diff?${qs}`), g.json);
+    });
+  tmCmd
+    .command("rollback")
+    .requiredOption("--session <sessionId>")
+    .requiredOption("--worktree <dir>")
+    .requiredOption("--turn <n>", "Target turn index to roll back to")
+    .requiredOption("--ref <refName>", "Hidden Git Ref name")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await apiJson(g.hub, `/api/v1/sessions/${encodeURIComponent(opts.session)}/rollback`, {
+          method: "POST",
+          body: JSON.stringify({
+            worktreePath: resolve(opts.worktree),
+            targetTurnIndex: Number(opts.turn),
+            refName: opts.ref,
+          }),
+        }),
+        g.json,
+      );
+    });
+
+  const ptyCmd = program.command("pty").description("Manage remote persistent herdr-core (hc) terminals");
+  ptyCmd
+    .command("list")
+    .requiredOption("--node <nodeId>")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(await apiJson(g.hub, `/api/v1/nodes/${encodeURIComponent(opts.node)}/pty`), g.json);
+    });
+  ptyCmd
+    .command("run")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--name <name>")
+    .requiredOption("--cwd <dir>")
+    .requiredOption("--cmd <command>")
+    .option("--args <args...>", "Command arguments")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await apiJson(g.hub, `/api/v1/nodes/${encodeURIComponent(opts.node)}/pty/run`, {
+          method: "POST",
+          body: JSON.stringify({
+            name: opts.name,
+            cwd: resolve(opts.cwd),
+            command: [opts.cmd, ...(opts.args ?? [])],
+          }),
+        }),
+        g.json,
+      );
+    });
+  ptyCmd
+    .command("read")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--name <name>")
+    .option("--lines <n>", "Number of lines to read", "120")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await apiJson(
+          g.hub,
+          `/api/v1/nodes/${encodeURIComponent(opts.node)}/pty/${encodeURIComponent(opts.name)}/read?lines=${Number(opts.lines)}`,
+        ),
+        g.json,
+      );
+    });
+  ptyCmd
+    .command("write")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--name <name>")
+    .requiredOption("--text <text>")
+    .option("--no-enter", "Do not append Enter/newline")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await apiJson(
+          g.hub,
+          `/api/v1/nodes/${encodeURIComponent(opts.node)}/pty/${encodeURIComponent(opts.name)}/write`,
+          {
+            method: "POST",
+            body: JSON.stringify({ text: opts.text, enter: opts.enter }),
+          },
+        ),
+        g.json,
+      );
+    });
+  ptyCmd
+    .command("kill")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--name <name>")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await apiJson(
+          g.hub,
+          `/api/v1/nodes/${encodeURIComponent(opts.node)}/pty/${encodeURIComponent(opts.name)}`,
+          { method: "DELETE" },
+        ),
+        g.json,
+      );
+    });
+
+  const browserCmd = program.command("browser").description("Drive remote agent-browser tab leases, actions, and SSO probes");
+  browserCmd
+    .command("lease")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--profile <profileId>")
+    .requiredOption("--session <sessionId>")
+    .option("--url <url>", "Initial URL to open")
+    .option("--allowed-domains <domains...>", "Optional domain allowlist")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await apiJson(g.hub, `/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/lease`, {
+          method: "POST",
+          body: JSON.stringify({
+            profileId: opts.profile,
+            sessionId: opts.session,
+            initialUrl: opts.url,
+            allowedDomains: opts.allowedDomains ?? [],
+          }),
+        }),
+        g.json,
+      );
+    });
+  browserCmd
+    .command("action")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--lease <leaseId>")
+    .requiredOption("--action <action>", "open|snapshot|click|fill|get_text|errors|insert_text")
+    .option("--target <target>", "URL, @ref, or CSS selector")
+    .option("--value <value>", "Text value for fill or insert_text")
+    .option("--delta", "Return delta snapshot diff", false)
+    .option("--no-observe", "Disable --observe error collection")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await apiJson(g.hub, `/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/action`, {
+          method: "POST",
+          body: JSON.stringify({
+            leaseId: opts.lease,
+            action: opts.action,
+            target: opts.target,
+            value: opts.value,
+            delta: Boolean(opts.delta),
+            observe: opts.observe,
+          }),
+        }),
+        g.json,
+      );
+    });
+  browserCmd
+    .command("release")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--lease <leaseId>")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await apiJson(
+          g.hub,
+          `/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/lease/${encodeURIComponent(opts.lease)}`,
+          { method: "DELETE" },
+        ),
+        g.json,
+      );
+    });
+  browserCmd
+    .command("sso-probe")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--profile <profileId>")
+    .requiredOption("--url <checkUrl>")
+    .option("--login-pattern <pattern>", "URL substring/regex indicating expired login", "/login")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await apiJson(g.hub, `/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/sso-probe`, {
+          method: "POST",
+          body: JSON.stringify({
+            profileId: opts.profile,
+            checkUrl: opts.url,
+            loginUrlPattern: opts.loginPattern,
+          }),
+        }),
+        g.json,
+      );
+    });
+
   return program;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  buildCli().parseAsync(process.argv).catch((err) => {
-    console.error(err instanceof Error ? err.message : String(err));
+  const cli = buildCli();
+  cli.parseAsync(process.argv).catch((err) => {
+    const message = err instanceof Error ? err.message : String(err);
+    const wantsJson = process.argv.includes("--json");
+    if (wantsJson) {
+      console.error(JSON.stringify({ ok: false, error: message }));
+    } else {
+      console.error(message);
+    }
     process.exit(1);
   });
 }

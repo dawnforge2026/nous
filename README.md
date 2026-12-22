@@ -32,13 +32,13 @@
   - [`apps/hub`](./apps/hub) — 单权威星型中枢（Hono REST + Ed25519 反向 WS + `/ws/ui` 实时推送 + `/ws/browser/:nodeId/:profileId` 端到端真 `ack` 代理 + 凭据隔离 L2 MCP-over-ACP + `ChannelGateway` + `KnowledgeRepository` + `HubCronScheduler` + Native Observatory + 静态 PWA 托管）
   - [`apps/node-agent`](./apps/node-agent) — 轻量常驻执行节点（Ed25519 身份、自动重连 `activeRuns[]` 对账、本地 ACP / MCP-over-ACP / `host.exec` / Hidden Ref / `herdr-core` PTY / `agent-browser` 执行）
   - [`apps/web`](./apps/web) — React 19 + Vite + PWA 五视图驾驶舱（Sessions 实时对话 / **Inline Visuals 严格 `sandbox="allow-scripts"` 零外网沙箱卡片** / L2 审批、Turn Diff 时光机、`xterm.js` 实时终端、Browser Takeover 真 `ack` 画布与中文 IME/粘贴栏、直读 SQLite 原生观测与知识审批看板）
-  - [`apps/desktop-tauri`](./apps/desktop-tauri) — **Tauri v2 三端桌面轻壳**（零重写包裹 `apps/web/dist`，内置系统托盘状态灯、`work`/`home` 托盘切换、不抢热键、拖拽本地文件获取真实绝对路径，输出 macOS `.app/.dmg`、Windows MSI/NSIS、Linux AppImage/deb）
-  - [`apps/cli`](./apps/cli) — 一等公民 `--json` CLI（`doctor --sync`、`profile init/show/validate`、`deploy render`、`skills get`、`schema`、`all-in-one --profile`、`hub`、`node`、`session`、`approve`、`exec`、`search`、`knowledge`、`drafts`、`cron`）
-- **内置元技能与三端部署模板**：
-  - [`skills/`](./skills) — 4 套 `agentskills.io` 标准元技能（`skill-distiller`、`bot-architect`、`browser-core`、`devtools-debug`）
+  - [`apps/desktop-tauri`](./apps/desktop-tauri) — **Tauri v2 三端桌面轻壳**（零重写包裹 `apps/web/dist`，内置系统托盘状态灯、`work`/`home` 托盘切换、不抢热键、拖拽本地文件获取真实绝对路径，由 [`.github/workflows/release.yml`](./.github/workflows/release.yml) 自动产出 macOS `.dmg`/`.app`、Windows `.msi`/`-setup.exe`、Linux `.deb`/`.AppImage` 与 `SHA256SUMS.txt`）
+  - [`apps/cli`](./apps/cli) — 一等公民 `--json` CLI（100% 覆盖 Hub API：`doctor --sync`、`profile`、`deploy`、`skills list/get/install`、`schema`、`all-in-one`、`hub`、`node`、`session`、`approve`、`exec`、`browser`、`pty`、`timemachine`、`observatory`、`search`、`knowledge`、`drafts`、`cron`）
+- **内置 AI 配套技能包与三端部署模板**：
+  - [`skills/`](./skills) — 8 套 `agentskills.io` 模块化按需技能（`nous-core`、`browser-core`、`nous-pty`、`nous-timemachine`、`nous-ops`、`bot-architect`、`skill-distiller`、`devtools-debug`），一键执行 `nous skills install --target all` 即可接入 Claude Code / Codex / Antigravity / Cursor / `.agents/skills`
   - [`deploy/`](./deploy) — `work` / `home` 100% 物理隔离双实例配置与三端生产守护模板（Linux `systemd --user` + `UMask=0077`、macOS `LaunchAgent Aqua`、Windows Task Scheduler `InteractiveToken` 严禁 Session 0 服务）
 
-### 本地校验与双实例快速起步
+### 本地校验、AI 技能安装与双实例快速起步
 
 ```bash
 # 1. 全量构建、类型检查与测试（Node + Tauri v2 Rust）
@@ -46,11 +46,14 @@ pnpm install
 pnpm build && pnpm typecheck && pnpm test
 cargo test --manifest-path apps/desktop-tauri/src-tauri/Cargo.toml
 
-# 2. 初始化并校验 100% 物理隔离的 work / home 双实例
-pnpm --filter @nous/cli exec node dist/index.js profile init --profile work --json
-pnpm --filter @nous/cli exec node dist/index.js profile init --profile home --json
-pnpm --filter @nous/cli exec node dist/index.js profile validate --profiles work,home --json
+# 2. 让其他 AI（Claude Code / Codex / Antigravity / Cursor）一键学会使用 nous CLI
+node apps/cli/dist/index.js skills install --target all --json
 
-# 3. 检查并预览外部二进制 SHA-256 同步计划
-pnpm --filter @nous/cli exec node dist/index.js doctor --sync --dry-run --json
+# 3. 初始化并校验 100% 物理隔离的 work / home 双实例
+node apps/cli/dist/index.js profile init --profile work --json
+node apps/cli/dist/index.js profile init --profile home --json
+node apps/cli/dist/index.js profile validate --profiles work,home --json
+
+# 4. 检查并预览外部二进制 SHA-256 同步计划
+node apps/cli/dist/index.js doctor --sync --dry-run --json
 ```

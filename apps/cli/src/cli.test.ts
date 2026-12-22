@@ -1,4 +1,4 @@
-import { existsSync, rmSync, statSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -8,6 +8,11 @@ import {
   renderDeploymentArtifact,
   validateProfilesIsolation,
 } from "./profiles.js";
+import {
+  installBundledSkills,
+  listBundledSkills,
+  readBundledSkill,
+} from "./skill-installer.js";
 import { CLI_SKILLS_MANUAL, CLI_VERSION } from "./skills-doc.js";
 
 describe("@nous/cli", () => {
@@ -19,31 +24,84 @@ describe("@nous/cli", () => {
     }
   });
 
-  it("exposes version-bound skill manual and complete Phase 1-4 subcommands", () => {
+  it("exposes version-bound skill manual and 100% Hub domain subcommands", () => {
     const cli = buildCli();
     const names = cli.commands.map((c) => c.name());
 
-    expect(names).toContain("doctor");
-    expect(names).toContain("profile");
-    expect(names).toContain("deploy");
-    expect(names).toContain("node");
-    expect(names).toContain("skills");
-    expect(names).toContain("schema");
-    expect(names).toContain("hub");
-    expect(names).toContain("all-in-one");
-    expect(names).toContain("nodes");
-    expect(names).toContain("bots");
-    expect(names).toContain("session");
-    expect(names).toContain("approve");
-    expect(names).toContain("exec");
-    expect(names).toContain("search");
-    expect(names).toContain("knowledge");
-    expect(names).toContain("drafts");
-    expect(names).toContain("cron");
+    for (const expected of [
+      "doctor",
+      "profile",
+      "deploy",
+      "node",
+      "skills",
+      "schema",
+      "hub",
+      "all-in-one",
+      "nodes",
+      "bots",
+      "session",
+      "approve",
+      "exec",
+      "search",
+      "knowledge",
+      "drafts",
+      "cron",
+      "observatory",
+      "timemachine",
+      "pty",
+      "browser",
+    ]) {
+      expect(names).toContain(expected);
+    }
+
     expect(CLI_SKILLS_MANUAL).toContain(`v${CLI_VERSION}`);
-    expect(CLI_SKILLS_MANUAL).toContain("nous doctor --sync");
-    expect(CLI_SKILLS_MANUAL).toContain("nous profile validate");
-    expect(CLI_SKILLS_MANUAL).toContain("nous deploy render");
+    expect(CLI_SKILLS_MANUAL).toContain("nous skills install");
+    expect(CLI_SKILLS_MANUAL).toContain("nous browser lease");
+    expect(CLI_SKILLS_MANUAL).toContain("nous pty list|run|read|write|kill");
+    expect(CLI_SKILLS_MANUAL).toContain("nous timemachine checkpoints|diff|rollback");
+    expect(CLI_SKILLS_MANUAL).toContain("nous observatory status");
+  });
+
+  it("bundles 8 modular agentskills.io skills and installs them cleanly into external AI agent paths", () => {
+    const skills = listBundledSkills();
+    const names = skills.map((s) => s.name);
+    for (const required of [
+      "nous-core",
+      "nous-pty",
+      "nous-timemachine",
+      "nous-ops",
+      "browser-core",
+      "bot-architect",
+      "skill-distiller",
+      "devtools-debug",
+    ]) {
+      expect(names).toContain(required);
+    }
+
+    const core = readBundledSkill("nous-core");
+    expect(core?.markdown).toContain("nous session send");
+    expect(core?.markdown).toContain("--json");
+
+    const scratch = join(tmpdir(), `nous-skill-install-${Date.now()}`);
+    const fakeHome = join(scratch, "home");
+    const fakeProject = join(scratch, "project");
+    dirs.push(scratch);
+
+    const installed = installBundledSkills({
+      target: "all",
+      homeDir: fakeHome,
+      projectDir: fakeProject,
+    });
+    expect(installed.installedDirs).toHaveLength(5);
+    expect(installed.skills).toHaveLength(skills.length);
+    expect(existsSync(join(fakeHome, ".claude", "skills", "nous-core", "SKILL.md"))).toBe(true);
+    expect(existsSync(join(fakeHome, ".codex", "skills", "browser-core", "SKILL.md"))).toBe(true);
+    expect(existsSync(join(fakeHome, ".gemini", "antigravity", "skills", "nous-pty", "SKILL.md"))).toBe(true);
+    expect(existsSync(join(fakeHome, ".cursor", "skills", "nous-timemachine", "SKILL.md"))).toBe(true);
+    expect(existsSync(join(fakeProject, ".agents", "skills", "nous-ops", "SKILL.md"))).toBe(true);
+    expect(
+      readFileSync(join(fakeHome, ".claude", "skills", "nous-core", "SKILL.md"), "utf-8"),
+    ).toContain("name: nous-core");
   });
 
   it("scaffolds physically isolated work/home instances and renders verified 3-OS deployment artifacts", () => {
