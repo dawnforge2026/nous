@@ -76,10 +76,7 @@ jobs:
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
-        run: |
-          pnpm --filter @nous/desktop-tauri exec tauri build \
-            --target ${{ matrix.rust_target }} \
-            --bundles ${{ matrix.bundles }}
+        run: pnpm --filter @nous/desktop-tauri exec tauri build --target ${{ matrix.rust_target }} --bundles ${{ matrix.bundles }}
 
       - name: Collect desktop artifacts (Unix)
         if: runner.os != 'Windows'
