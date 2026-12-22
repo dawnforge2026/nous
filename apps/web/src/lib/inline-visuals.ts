@@ -1,5 +1,5 @@
 /**
- * Strict security constants for Inline Visuals (v2 Design Spec §4.2 & Red Line §3.2):
+ * Strict security constants for Inline Visuals:
  * - iframe MUST ONLY have `sandbox="allow-scripts"` (NEVER `allow-same-origin`!)
  * - Zero-network Content-Security-Policy completely blocks fetch/XHR/WebSocket/external assets
  *   and prevents any access to parent Hub tokens or localStorage.

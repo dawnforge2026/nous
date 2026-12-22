@@ -1,59 +1,152 @@
-# Nous · 自研多机 Agent OS（Design Spec v2）
+# Nous
 
-> 轻量、Local-First、BYOS（自带订阅）、支持 **macOS / Windows / Linux** 三端协同的多机 AI Agent 控制平面与工作台。
+English | [简体中文](./README.zh-CN.md)
 
-## 设计文档导航（v2）
+> Local-first, BYOS (Bring Your Own Subscription), cross-platform (**macOS · Windows · Linux**) multi-machine AI Agent OS control plane.
 
-完整架构设计与云端 Agent 研发交接文档位于 [`docs/design/`](./docs/design/)：
+Nous turns your laptops, workstations, and headless Linux servers into a single unified AI engineering control plane. A lightweight single-authority **Hub** coordinates persistent **Node Agents** over outbound Ed25519-authenticated WebSockets—with zero inbound ports, zero cloud relay lock-in, and defense-in-depth L0/L1/L2 security.
 
-1. [00-README.md](./docs/design/00-README.md) — 愿景、v1 → v2 核心演进总览与接手指令
-2. [01-background-and-benchmarking.md](./docs/design/01-background-and-benchmarking.md) — 行业标杆拆解、**全模块开源复用图谱**、浏览器方案评测与 ADR 决策记录
-3. [02-system-architecture.md](./docs/design/02-system-architecture.md) — 五层架构、星型拓扑、双实例隔离、Monorepo 结构与 **macOS / Windows / Linux 跨平台矩阵**
-4. [03-core-runtime-and-protocol.md](./docs/design/03-core-runtime-and-protocol.md) — SQLite WAL Schema、EventSink + 多泳道 Outbox + 断连对账、ACP-First 适配、`herdr-core` PTY、Hidden Git Refs 与 **L0/L1/L2 双层纵深防御**
-5. [04-channels-knowledge-and-browser.md](./docs/design/04-channels-knowledge-and-browser.md) — Channel Gateway、四层知识自进化、基于 `vercel-labs/agent-browser` 的浏览器引擎、CLI/`doctor` 与 Web PWA / Tauri v2
-6. [05-roadmap-and-handoff-checklist.md](./docs/design/05-roadmap-and-handoff-checklist.md) — 瘦身后的 4~6 周分阶段落地路线图、三端部署规范、DoD 验收标准与绝对红线
+---
 
-## 工程交付总览（Phase 0 ~ Phase 4 全部完成）
+## Key Capabilities
 
-- **Phase 0 实测报告**：[docs/phase0-spike-report.md](./docs/phase0-spike-report.md)（4/4 技术探针实测通过）
-- **外部组件版本锁**：[binary-manifest.json](./binary-manifest.json)（配合 `nous doctor --sync` 执行 SHA-256 严格校验拉齐）
-- **核心包（`packages/`）**：
-  - [`packages/protocol`](./packages/protocol) — 端到端 Zod v4 共享契约（RPC / 事件 / Channel / Policy / Knowledge / MCP-over-ACP / Cron / Browser / Observatory / Dual-Instance Isolation）
-  - [`packages/core-engine`](./packages/core-engine) — 13 表 SQLite WAL（Node 22 内置 `node:sqlite`）、EventSink、四泳道 Outbox、重连对账、代际围栏、递归/预算熔断、中文 `FTS5 trigram`、HMAC ArtifactStore、`HubCronScheduler` 与零爬虫原生观测聚合
-  - [`packages/git-workspace`](./packages/git-workspace) — 跨平台 Worktree（APFS CoW / Linux reflink / Windows `longpaths`）+ 隔离临时 `GIT_INDEX_FILE`（保留 `mtime` 防 racy-git）Hidden Git Ref 检查点与原子回滚
-  - [`packages/node-runtimes`](./packages/node-runtimes) — 跨平台进程树强杀、`hostExec`、`herdr-core` 薄桥接、`@anthropic-ai/sandbox-runtime` 内核沙箱（Linux 实测 `bwrap`+`socat`+unshare 探针）、[`BrowserBridge`](./packages/node-runtimes/src/browser-bridge.ts)（`vercel-labs/agent-browser` 1 Profile 多 Tab 租约池 + 真 `ack` 流代理 + 中文 `insertText` + SSO 探活）与 `doctor` / `doctor --sync` SHA-256 体检拉齐引擎
-  - [`packages/provider-acp`](./packages/provider-acp) — ACP-First 统一驱动（`@agentclientprotocol/sdk@2.15.0`）、凭据环境清洗、同步 L2 审批回调、MCP-over-ACP 注入与跨 Provider 摘要交接
-  - [`packages/knowledge`](./packages/knowledge) — 四层防熵增知识体系（`SOUL.md`、`INVARIANTS.md` ≤30条/2KB/强校验 `verified_at`、`agentskills.io` 渐进技能加载、`## Friction` 蒸馏器、防密钥泄露守卫与独立知识 Git 仓 Commit/Revert）
-  - [`packages/channel-sdk`](./packages/channel-sdk) — OpenClaw 风格零平台耦合 `ChannelGateway`（硬性 `isOwner` 门禁、代码块感知 UTF-8 无损分片、按钮降级、Artifact 附件桥接与离线契约测试套件）
-  - [`packages/channel-feishu`](./packages/channel-feishu) — 飞书渠道插件（`@larksuiteoapi/node-sdk@1.78.0` 出站 `WSClient`、Card 2.0 自适应多行卡片、图文 Artifact 桥接与撤回）
-  - [`packages/channel-telegram`](./packages/channel-telegram) — Telegram 渠道插件（`grammy@1.48.0` Long Polling、Forum Topics 会话隔离、64B 安全 Inline Keyboard 回调压缩与撤回）
-  - [`packages/channel-webhook`](./packages/channel-webhook) — HMAC-SHA256 验签 Webhook 入站插件（GitHub / GitLab / CI / 告警）
-- **核心应用（`apps/`）**：
-  - [`apps/hub`](./apps/hub) — 单权威星型中枢（Hono REST + Ed25519 反向 WS + `/ws/ui` 实时推送 + `/ws/browser/:nodeId/:profileId` 端到端真 `ack` 代理 + 凭据隔离 L2 MCP-over-ACP + `ChannelGateway` + `KnowledgeRepository` + `HubCronScheduler` + Native Observatory + 静态 PWA 托管）
-  - [`apps/node-agent`](./apps/node-agent) — 轻量常驻执行节点（Ed25519 身份、自动重连 `activeRuns[]` 对账、本地 ACP / MCP-over-ACP / `host.exec` / Hidden Ref / `herdr-core` PTY / `agent-browser` 执行）
-  - [`apps/web`](./apps/web) — React 19 + Vite + PWA 五视图驾驶舱（Sessions 实时对话 / **Inline Visuals 严格 `sandbox="allow-scripts"` 零外网沙箱卡片** / L2 审批、Turn Diff 时光机、`xterm.js` 实时终端、Browser Takeover 真 `ack` 画布与中文 IME/粘贴栏、直读 SQLite 原生观测与知识审批看板）
-  - [`apps/desktop-tauri`](./apps/desktop-tauri) — **Tauri v2 三端桌面轻壳**（零重写包裹 `apps/web/dist`，内置系统托盘状态灯、`work`/`home` 托盘切换、不抢热键、拖拽本地文件获取真实绝对路径，由 [`.github/workflows/release.yml`](./.github/workflows/release.yml) 自动产出 macOS `.dmg`/`.app`、Windows `.msi`/`-setup.exe`、Linux `.deb`/`.AppImage` 与 `SHA256SUMS.txt`）
-  - [`apps/cli`](./apps/cli) — 一等公民 `--json` CLI（100% 覆盖 Hub API：`doctor --sync`、`profile`、`deploy`、`skills list/get/install`、`schema`、`all-in-one`、`hub`、`node`、`session`、`approve`、`exec`、`browser`、`pty`、`timemachine`、`observatory`、`search`、`knowledge`、`drafts`、`cron`）
-- **内置 AI 配套技能包与三端部署模板**：
-  - [`skills/`](./skills) — 主流单入口 `agentskills.io` 渐进技能设计：面向外部 AI 仅暴露 **1 个入口技能** [`skills/nous/SKILL.md`](./skills/nous/SKILL.md)（常驻仅 ~55 Tokens）+ `references/{browser,pty,timemachine,ops}.md`（0 常驻开销按需读取），另含 2 个平台内部元技能（`bot-architect`、`skill-distiller`）；一键执行 `nous skills install --target all` 即可接入 Claude Code / Codex / Antigravity / Cursor / `.agents/skills`
-  - [`deploy/`](./deploy) — `work` / `home` 100% 物理隔离双实例配置与三端生产守护模板（Linux `systemd --user` + `UMask=0077`、macOS `LaunchAgent Aqua`、Windows Task Scheduler `InteractiveToken` 严禁 Session 0 服务）
+- **Multi-Machine Star Topology**: One Hub (`node:sqlite` WAL + 4-lane Outbox + reconnect `active_runs[]` reconciliation + `generation` fencing) orchestrates Node Agents across Linux, macOS, and Windows over outbound reverse WebSockets.
+- **ACP-First Provider Runtime**: Unified `@agentclientprotocol/sdk` adapter supporting `agy acp`, `@agentclientprotocol/codex-acp`, `@agentclientprotocol/claude-agent-acp`, mid-session model/effort switching, and cross-provider handoff summaries.
+- **Defense-in-Depth L0 / L1 / L2 Security**:
+  - Agent child processes run with stripped credentials (`env` sanitization) and OS-level sandboxing (`@anthropic-ai/sandbox-runtime`: macOS Seatbelt / Linux Bubblewrap).
+  - High-risk actions pause synchronously via ACP `session/request_permission` or Hub credential-isolated MCP-over-ACP tools until approved by the owner.
+- **Remote Browser Engine & Human Takeover**: Built on `vercel-labs/agent-browser` with a 1-profile multi-tab lease pool (preventing Chrome `SingletonLock` collisions), strict end-to-end real-`ack` WebSocket streaming, Chinese IME `insert_text`, and SSO session health probes.
+- **Persistent Terminals & Git Time Machine**:
+  - `herdr-core` (`hc`) keeps dev servers and watchers alive across Hub restarts on Unix PTY and Windows ConPTY.
+  - Per-turn Hidden Git Refs (`refs/agentos/checkpoints/...`) captured via an isolated temporary `GIT_INDEX_FILE` (zero staging-area pollution) enable unified turn diffs and atomic `Edit from here` rollbacks.
+- **Pluggable IM Channels & Four-Layer Knowledge**:
+  - Channel-agnostic `ChannelGateway` with hard `isOwner` guards and built-in adapters for **Feishu** (`WSClient` + Card 2.0), **Telegram** (`grammY` + Forum Topics + Inline Keyboards), **Webhook** (HMAC-SHA256), and **Web PWA / Tauri v2**.
+  - Anti-entropy four-layer knowledge (`SOUL.md`, `INVARIANTS.md` capped at ≤30 rules / ≤2 KB, `agentskills.io` progressive skills, SQLite FTS5 `trigram` bilingual Chinese + code search) with isolated Git-backed self-distillation.
+- **Web PWA & ~3 MB Tauri v2 Desktop Cockpit**: Shared React 19 + Vite frontend delivering Sessions (with strictly sandboxed zero-network Inline Visuals), Time Machine, `xterm.js` Live Terminal, Browser Takeover, and direct-SQLite Native Observatory, wrapped in a native Tauri v2 shell with system tray status lamp and true local absolute-path drag-and-drop.
+- **100% Physically Isolated Dual Instances (`work` / `home`)**: Separate SQLite DBs, Artifact Stores, Knowledge Git repos, Ed25519 keys, Chrome profiles, `0600` credential files, and Hub ports with automated isolation validation.
 
-### 本地校验、AI 技能安装与双实例快速起步
+---
+
+## Architecture Overview
+
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Clients & Channels                                                      │
+│ Web PWA · Tauri v2 Desktop (macOS/Win/Linux) · CLI · Feishu · Telegram  │
+└────────────────────────────────────┬────────────────────────────────────┘
+                                     │ REST / WS (/ws/ui, /ws/browser) / Envelope
+                                     ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Hub Control Plane (Single Source of Truth · Node 22 SQLite WAL)         │
+│ Orchestrator · 4-Lane Outbox · Reconciler · L2 Controlled MCP · FTS5    │
+│ ChannelGateway · Knowledge Git Repo · Artifact Store · Cron · Observatory│
+└────────────────────────────────────┬────────────────────────────────────┘
+                                     │ Outbound Ed25519 Reverse WS
+          ┌──────────────────────────┼──────────────────────────┐
+          ▼                          ▼                          ▼
+┌───────────────────┐      ┌───────────────────┐      ┌───────────────────┐
+│ Linux Node Agent  │      │ macOS Node Agent  │      │ Windows Node Agent│
+│ ACP · herdr-core  │      │ ACP · herdr-core  │      │ ACP · herdr-core  │
+│ agent-browser     │      │ agent-browser     │      │ agent-browser     │
+│ bwrap · Git Refs  │      │ Seatbelt · APFS   │      │ ConPTY · longpaths│
+└───────────────────┘      └───────────────────┘      └───────────────────┘
+```
+
+---
+
+## Quick Start
+
+### 1. Desktop Installers (Recommended for Cockpit UI)
+
+Download prebuilt, SHA-256 checksummed installers from [GitHub Releases](https://github.com/dawnforge2026/nous/releases):
+- **macOS**: `Nous_*_aarch64.dmg` (Apple Silicon) / `Nous_*_x64.dmg` (Intel)
+- **Windows**: `Nous_*_x64-setup.exe` (NSIS) / `Nous_*_x64_en-US.msi` (WiX)
+- **Linux**: `Nous_*_amd64.deb` / `Nous_*_amd64.AppImage`
+
+### 2. Run Hub, Node Agent & CLI from Source
+
+**Prerequisites**: Node.js `>= 22.12.0`, `pnpm` `12.x`, Git. (Rust toolchain is only required if building the Tauri desktop shell.)
 
 ```bash
-# 1. 全量构建、类型检查与测试（Node + Tauri v2 Rust）
+git clone https://github.com/dawnforge2026/nous.git
+cd nous
 pnpm install
-pnpm build && pnpm typecheck && pnpm test
-cargo test --manifest-path apps/desktop-tauri/src-tauri/Cargo.toml
+pnpm build
 
-# 2. 让其他 AI（Claude Code / Codex / Antigravity / Cursor）一键学会使用 nous CLI
-node apps/cli/dist/index.js skills install --target all --json
+# Verify local node dependencies against binary-manifest.json (SHA-256 locked)
+node apps/cli/dist/index.js doctor --json
+node apps/cli/dist/index.js doctor --sync --dry-run --json
 
-# 3. 初始化并校验 100% 物理隔离的 work / home 双实例
+# Initialize and verify 100% physically isolated work & home profiles
 node apps/cli/dist/index.js profile init --profile work --json
 node apps/cli/dist/index.js profile init --profile home --json
 node apps/cli/dist/index.js profile validate --profiles work,home --json
 
-# 4. 检查并预览外部二进制 SHA-256 同步计划
-node apps/cli/dist/index.js doctor --sync --dry-run --json
+# Start single-machine Hub + local Node Agent + Web PWA Cockpit
+node apps/cli/dist/index.js all-in-one --profile home --web-dist apps/web/dist
 ```
+
+For production background service setup across Linux (`systemd --user`), macOS (`LaunchAgent Aqua`), and Windows (Task Scheduler `InteractiveToken`), see [deploy/README.md](./deploy/README.md).
+
+### 3. Connect External AI Agents (Claude Code · Codex · Antigravity · Cursor)
+
+Nous ships a single mainstream `agentskills.io` entrypoint skill ([`skills/nous/SKILL.md`](./skills/nous/SKILL.md), ~50 tokens always-loaded) with zero-overhead on-demand sub-references (`references/{browser,pty,timemachine,ops}.md`):
+
+```bash
+# Install the single `nous` skill into Claude Code, Codex, Antigravity, Cursor, and .agents/skills
+node apps/cli/dist/index.js skills install --target all --json
+
+# Or inspect available commands / schema directly
+node apps/cli/dist/index.js schema
+node apps/cli/dist/index.js skills get nous
+```
+
+---
+
+## Repository Structure
+
+| Path | Package / Role |
+| :--- | :--- |
+| [`packages/protocol`](./packages/protocol) | Shared Zod v4 contracts (WS RPC, Canonical Events, Policy, Channel, Knowledge, Browser, Observatory, Profiles) |
+| [`packages/core-engine`](./packages/core-engine) | Platform-agnostic Hub core: SQLite WAL (13 tables), EventSink, 4-lane Outbox, Reconciler, FTS5 `trigram`, ArtifactStore, Cron, Observatory |
+| [`packages/provider-acp`](./packages/provider-acp) | Unified ACP client adapter (`@agentclientprotocol/sdk`), env credential stripping, L2 approval bridge, MCP-over-ACP |
+| [`packages/git-workspace`](./packages/git-workspace) | Cross-platform Git worktrees (APFS CoW / Linux reflink / Windows `longpaths`) and isolated-index Hidden Git Refs |
+| [`packages/node-runtimes`](./packages/node-runtimes) | Cross-platform process-tree termination, `hostExec`, `herdr-core` PTY bridge, `agent-browser` bridge, `srt` sandbox, `doctor --sync` |
+| [`packages/knowledge`](./packages/knowledge) | Four-layer knowledge repository (`SOUL.md`, `INVARIANTS.md`, `agentskills.io` skills, friction distillation, Git commit/revert) |
+| [`packages/channel-sdk`](./packages/channel-sdk) | Platform-agnostic `ChannelGateway`, `isOwner` guard, code-fence-aware chunker, offline contract test helpers |
+| [`packages/channel-feishu`](./packages/channel-feishu) | Feishu/Lark adapter (`@larksuiteoapi/node-sdk` outbound `WSClient` + Card 2.0) |
+| [`packages/channel-telegram`](./packages/channel-telegram) | Telegram adapter (`grammY` Long Polling + Forum Topics + Inline Keyboards) |
+| [`packages/channel-webhook`](./packages/channel-webhook) | HMAC-SHA256 verified Webhook ingress adapter |
+| [`apps/hub`](./apps/hub) | Central Hub server (Hono REST + Ed25519 WS Gateway + `/ws/ui` + `/ws/browser` real-ack proxy + L2 MCP Gateway + PWA hosting) |
+| [`apps/node-agent`](./apps/node-agent) | Execution node daemon (outbound Ed25519 WS, capability probing, ACP/PTY/Browser/Worktree RPCs) |
+| [`apps/cli`](./apps/cli) | Machine-readable `--json` CLI covering 100% of Hub APIs, `doctor --sync`, profile isolation, deploy rendering, and skill installer |
+| [`apps/web`](./apps/web) | Responsive React 19 + Vite PWA cockpit (Sessions + Inline Visuals, Time Machine, Terminal, Browser Takeover, Observatory) |
+| [`apps/desktop-tauri`](./apps/desktop-tauri) | Tauri v2 thin desktop shell wrapping `apps/web/dist` (tray status lamp, profile switcher, native absolute-path drag-and-drop) |
+| [`skills/`](./skills) | Generic platform skills (`skills/nous/` single external CLI skill + internal `bot-architect` and `skill-distiller` meta-skills) |
+| [`deploy/`](./deploy) | Physically isolated `work`/`home` profile examples and 3-OS production daemon templates |
+| [`docs/design/`](./docs/design) | System architecture specification, benchmarking analysis, and ADRs |
+
+---
+
+## Development & Verification
+
+```bash
+# Build, typecheck, and run all TypeScript unit + E2E tests
+pnpm build && pnpm typecheck && pnpm test
+
+# Compile and run Tauri v2 Rust unit tests
+pnpm test:rust
+
+# Run targeted package tests during iteration
+pnpm --filter @nous/core-engine test
+pnpm --filter @nous/cli test
+```
+
+- **AI Coding Agents (Claude Code, Codex, Antigravity, Cursor)**: read [`AGENTS.md`](./AGENTS.md) (and [`CLAUDE.md`](./CLAUDE.md)) before making changes.
+- **Human Contributors**: see [`CONTRIBUTING.md`](./CONTRIBUTING.md) for architecture guidelines, adding channels/providers, and release workflows.
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](./LICENSE).
