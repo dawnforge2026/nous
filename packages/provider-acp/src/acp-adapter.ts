@@ -376,6 +376,16 @@ export class AcpProviderAdapter {
 
     const poolKey = computePoolKey(this.config.id, opts.cwd, opts.sandbox);
     const entry = await this.acquireWarmProcess(poolKey, opts);
+    if (opts.signal?.aborted) {
+      return {
+        stopReason: "cancelled",
+        finalText: "",
+        sessionId: opts.nativeSessionRef ?? "",
+        capabilities: entry.capabilities,
+        pid: entry.pid,
+        resumed: false,
+      };
+    }
     entry.inFlightCount++;
     entry.lastUsedAt = Date.now();
     if (entry.idleTimer) {
@@ -408,7 +418,18 @@ export class AcpProviderAdapter {
       }
 
       // Apply model & effort config options if requested and changed
-      await this.applySessionConfigOptions(entry, sessionId, opts.model, opts.effort);
+      await this.applySessionConfigOptions(entry, sessionId, opts.model, opts.effort, opts.signal);
+
+      if (opts.signal?.aborted) {
+        return {
+          stopReason: "cancelled",
+          finalText: "",
+          sessionId,
+          capabilities: entry.capabilities,
+          pid: entry.pid,
+          resumed,
+        };
+      }
 
       // Prepare prompt text: if agent lacks native systemPrompt support, prepend once on first turn
       let effectivePrompt = opts.prompt;
@@ -457,7 +478,11 @@ export class AcpProviderAdapter {
           cancelGraceTimer.unref?.();
         }
       };
-      opts.signal?.addEventListener("abort", onAbort, { once: true });
+      if (opts.signal?.aborted) {
+        onAbort();
+      } else {
+        opts.signal?.addEventListener("abort", onAbort, { once: true });
+      }
 
       try {
         let promptRes = await Promise.race([
@@ -1048,13 +1073,14 @@ export class AcpProviderAdapter {
     sessionId: string,
     model: string | undefined,
     effort: EffortLevel | undefined,
+    signal?: AbortSignal,
   ): Promise<void> {
-    if (!model && !effort) return;
+    if ((!model && !effort) || signal?.aborted) return;
     const options = entry.sessionConfigOptions.get(sessionId) ?? [];
     const applied = entry.appliedOptions.get(sessionId) ?? {};
     const allowFallbackIds = entry.capabilities.supportsEffort || options.length > 0;
 
-    if (model && applied.model !== model) {
+    if (model && applied.model !== model && !signal?.aborted) {
       const modelOpt = options.find(
         (o) =>
           o.category === "model" ||
@@ -1077,7 +1103,7 @@ export class AcpProviderAdapter {
       }
     }
 
-    if (effort && applied.effort !== effort) {
+    if (effort && applied.effort !== effort && !signal?.aborted) {
       const latestOptions = entry.sessionConfigOptions.get(sessionId) ?? options;
       const effortOpt = latestOptions.find((o) => {
         const id = String(o.id ?? "");

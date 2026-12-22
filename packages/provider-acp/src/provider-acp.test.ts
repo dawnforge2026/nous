@@ -424,5 +424,42 @@ describe("@nous/provider-acp", () => {
     } finally {
       await concurrentAdapter.dispose();
     }
+
+    // 3. Abort firing while session/set_config_option is in flight MUST cancel cleanly
+    // instead of launching an un-cancellable 15s [SLOW_TASK] prompt!
+    const slowConfigAdapter = new AcpProviderAdapter({
+      id: "mock-acp-slow-config",
+      command: process.execPath,
+      args: [tsxCli, MOCK_AGENT],
+      extraEnv: { MOCK_SLOW_SET_CONFIG_MS: "250" },
+      idleTimeoutMs: 60_000,
+    });
+    try {
+      // Warm up the ACP process first so initialize completes deterministically before the test turn
+      await slowConfigAdapter.runTurn({
+        runId: "run-slow-cfg-warmup",
+        cwd: process.cwd(),
+        prompt: "[PLAIN_REPLY:warm]",
+        onEvent: () => undefined,
+      });
+
+      const acCfg = new AbortController();
+      const startedAt = Date.now();
+      const abortTimer = setTimeout(() => acCfg.abort(), 80);
+      const cancelDuringCfgRes = await slowConfigAdapter.runTurn({
+        runId: "run-slow-cfg-abort",
+        cwd: process.cwd(),
+        prompt: "[SLOW_TASK]",
+        model: "gpt-5.4",
+        signal: acCfg.signal,
+        onEvent: () => undefined,
+      });
+      clearTimeout(abortTimer);
+      const elapsedMs = Date.now() - startedAt;
+      expect(cancelDuringCfgRes.stopReason).toBe("cancelled");
+      expect(elapsedMs).toBeLessThan(3000);
+    } finally {
+      await slowConfigAdapter.dispose();
+    }
   }, 30_000);
 });
