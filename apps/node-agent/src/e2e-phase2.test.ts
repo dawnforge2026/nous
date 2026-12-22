@@ -393,6 +393,13 @@ describe("Phase 2 End-to-End: IM Channels + Four-Layer Knowledge + Credential-Is
       body: whBody,
     });
     expect(whRes.status).toBe(202);
+    await waitFor(() => {
+      const whBinding = hub.orchestrator.getChannelBinding("webhook", "repo/nous");
+      if (!whBinding) return undefined;
+      return hub.orchestrator
+        .listSessionEvents(whBinding.sessionId)
+        .find((e) => e.kind === "assistant_final");
+    });
 
     const cronRes = await fetch(`${hubInfo.baseUrl}/api/v1/cron`, {
       method: "POST",
