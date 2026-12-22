@@ -1,9 +1,10 @@
 import { serve, type ServerType } from "@hono/node-server";
 import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { extname, join, normalize, resolve } from "node:path";
 import { Hono } from "hono";
 import { WebSocketServer, type WebSocket } from "ws";
 import {
@@ -34,10 +35,17 @@ import {
 import {
   ApprovalRequestSchema,
   ApprovalResolutionSchema,
+  BrowserActionParamsSchema,
+  BrowserInputEventSchema,
+  BrowserLeaseRequestSchema,
+  BrowserSsoProbeParamsSchema,
+  BrowserStreamFrameSchema,
   HostExecParamsSchema,
   NodeHeartbeatParamsSchema,
   NodeRegisterParamsSchema,
   OutboundResponseSchema,
+  PtyRunParamsSchema,
+  PtyWriteParamsSchema,
   RpcFrameSchema,
   SessionEventPushSchema,
   type ApprovalRequest,
@@ -50,12 +58,26 @@ import {
 import { createChallengeNonce, verifyChallengeSignature } from "./auth.js";
 import { ControlledToolGateway } from "./controlled-tools.js";
 
+const STATIC_MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+};
+
 export interface HubServerOptions {
   host?: string;
   port?: number;
   dbPath: string;
   artifactDir?: string;
   knowledgeDir?: string;
+  /** Optional directory containing built `apps/web/dist` PWA static bundle. */
+  webDistDir?: string;
   hmacSecret?: string;
   /** Trusted node public keys (nodeId -> PEM). If allowAutoEnroll=true, new nodes enroll on first signed handshake. */
   trustedNodeKeys?: Record<string, string>;
@@ -88,6 +110,7 @@ interface PendingRpc {
  * Single-authority Hub server:
  * - Hono HTTP control API + HMAC-signed Artifact Store + session-scoped MCP-over-ACP HTTP gateway
  * - Outbound-only reverse WS gateway (`/ws/node`) with Ed25519 challenge-response auth
+ * - Real-time UI event WS (`/ws/ui`) + end-to-end real-`ack` Browser Stream proxy (`/ws/browser/:nodeId/:profileId`)
  * - Priority send queues (`control` > `normal` > `stream`) + 4-lane OutboxWorker
  * - Platform-agnostic ChannelGateway + Four-Layer KnowledgeRepository + SkillDistiller + HubCronScheduler
  */
@@ -106,6 +129,9 @@ export class HubServer {
   private server: ServerType | null = null;
   private wss: WebSocketServer | null = null;
   private readonly nodes = new Map<string, ConnectedNode>();
+  private readonly uiClients = new Set<WebSocket>();
+  /** Key: `${nodeId}::${profileId}` -> set of Web PWA browser takeover sockets */
+  private readonly browserClients = new Map<string, Set<WebSocket>>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
   private readonly trustedKeys: Map<string, string>;
   private readonly allowAutoEnroll: boolean;
@@ -114,7 +140,10 @@ export class HubServer {
   private readonly defaultBotId?: string;
   private readonly defaultCwd?: string;
   private readonly defaultUseSandbox: boolean;
+  private readonly webDistDir?: string;
   private readonly unsubscribeBus: () => void;
+  private readonly unsubscribeUiEphemeral: () => void;
+  private readonly unsubscribeUiDurable: () => void;
   private boundPort = 0;
 
   constructor(opts: HubServerOptions) {
@@ -125,6 +154,7 @@ export class HubServer {
     this.defaultBotId = opts.defaultBotId;
     this.defaultCwd = opts.defaultCwd;
     this.defaultUseSandbox = opts.defaultUseSandbox ?? true;
+    this.webDistDir = opts.webDistDir ? resolve(opts.webDistDir) : undefined;
 
     const hmacSecret = opts.hmacSecret ?? randomUUID();
 
@@ -235,6 +265,12 @@ export class HubServer {
     this.registerBuiltinControlledTools();
     this.registerOutboxHandlers();
     this.unsubscribeBus = this.wireDurableEventListeners();
+    this.unsubscribeUiEphemeral = this.eventBus.onDelta((evt) => {
+      this.broadcastUi({ scope: "ephemeral", event: evt });
+    });
+    this.unsubscribeUiDurable = this.eventBus.onDurable((evt) => {
+      this.broadcastUi({ scope: "durable", event: evt });
+    });
     this.app = this.buildHttpApp();
   }
 
@@ -277,14 +313,35 @@ export class HubServer {
 
     this.wss = new WebSocketServer({ noServer: true });
     this.server.on("upgrade", (req: IncomingMessage, socket, head) => {
-      const urlPath = (req.url ?? "").split("?")[0];
-      if (urlPath !== "/ws/node") {
-        socket.destroy();
+      const fullUrl = new URL(req.url ?? "/", `http://${this.host}:${this.boundPort}`);
+      const urlPath = fullUrl.pathname;
+
+      if (urlPath === "/ws/node") {
+        this.wss!.handleUpgrade(req, socket, head, (ws) => {
+          this.handleNodeSocket(ws);
+        });
         return;
       }
-      this.wss!.handleUpgrade(req, socket, head, (ws) => {
-        this.handleNodeSocket(ws);
-      });
+
+      if (urlPath === "/ws/ui") {
+        this.wss!.handleUpgrade(req, socket, head, (ws) => {
+          this.handleUiSocket(ws);
+        });
+        return;
+      }
+
+      const browserMatch = /^\/ws\/browser\/([^/]+)\/([^/]+)$/.exec(urlPath);
+      if (browserMatch) {
+        const nodeId = decodeURIComponent(browserMatch[1]!);
+        const profileId = decodeURIComponent(browserMatch[2]!);
+        const maxFps = Number(fullUrl.searchParams.get("maxFps") ?? 15);
+        this.wss!.handleUpgrade(req, socket, head, (ws) => {
+          void this.handleBrowserProxySocket(ws, nodeId, profileId, Number.isFinite(maxFps) ? maxFps : 15);
+        });
+        return;
+      }
+
+      socket.destroy();
     });
 
     await this.channels.startAll();
@@ -297,8 +354,20 @@ export class HubServer {
     this.cron.stop();
     this.outbox.stop();
     this.unsubscribeBus();
+    this.unsubscribeUiEphemeral();
+    this.unsubscribeUiDurable();
     this.tools.dispose();
     await this.channels.stopAll();
+
+    for (const ws of this.uiClients) {
+      ws.close();
+    }
+    this.uiClients.clear();
+
+    for (const set of this.browserClients.values()) {
+      for (const ws of set) ws.close();
+    }
+    this.browserClients.clear();
 
     for (const p of this.pendingRpcs.values()) {
       clearTimeout(p.timer);
@@ -881,6 +950,37 @@ export class HubServer {
           }
           break;
         }
+        case "browser.stream_frame": {
+          const parsed = BrowserStreamFrameSchema.safeParse(frame.params);
+          if (parsed.success) {
+            const key = `${authedNodeId}::${parsed.data.profileId}`;
+            const clients = this.browserClients.get(key);
+            if (clients && clients.size > 0) {
+              const rawStr = JSON.stringify(parsed.data);
+              for (const clientWs of clients) {
+                if (clientWs.readyState === clientWs.OPEN) {
+                  clientWs.send(rawStr);
+                }
+              }
+            }
+          }
+          break;
+        }
+        case "browser.stream_closed": {
+          const profileId = (frame.params as { profileId?: string } | undefined)?.profileId;
+          if (profileId) {
+            const key = `${authedNodeId}::${profileId}`;
+            const clients = this.browserClients.get(key);
+            if (clients) {
+              for (const clientWs of clients) {
+                if (clientWs.readyState === clientWs.OPEN) {
+                  clientWs.send(JSON.stringify({ type: "stream_closed", profileId }));
+                }
+              }
+            }
+          }
+          break;
+        }
         default:
           break;
       }
@@ -892,6 +992,128 @@ export class HubServer {
         this.orchestrator.markNodeOffline(authedNodeId);
       }
     });
+  }
+
+  private handleUiSocket(ws: WebSocket): void {
+    this.uiClients.add(ws);
+    ws.send(
+      JSON.stringify({
+        scope: "system",
+        event: {
+          type: "hello",
+          connectedNodes: [...this.nodes.keys()],
+          timestamp: Date.now(),
+        },
+      }),
+    );
+    ws.on("close", () => {
+      this.uiClients.delete(ws);
+    });
+    ws.on("error", () => {
+      this.uiClients.delete(ws);
+    });
+  }
+
+  private broadcastUi(payload: unknown): void {
+    if (this.uiClients.size === 0) return;
+    const raw = JSON.stringify(payload);
+    for (const ws of this.uiClients) {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(raw);
+      }
+    }
+  }
+
+  /**
+   * Pure pass-through Browser Takeover WS proxy (`/ws/browser/:nodeId/:profileId`):
+   * - STRICTLY NEVER fabricates synthetic `ack`!
+   * - Only forwards `{ type: "ack", seq }` received from the Web `<canvas>` after painting.
+   * - Relays mouse/keyboard/touch and Chinese IME `insert_text` straight to the target NodeAgent.
+   */
+  private async handleBrowserProxySocket(
+    ws: WebSocket,
+    nodeId: string,
+    profileId: string,
+    maxFps: number,
+  ): Promise<void> {
+    if (!this.isNodeConnected(nodeId)) {
+      ws.send(JSON.stringify({ type: "error", message: `Node ${nodeId} is offline` }));
+      ws.close(4004, "Node offline");
+      return;
+    }
+
+    const key = `${nodeId}::${profileId}`;
+    let clients = this.browserClients.get(key);
+    const isFirst = !clients || clients.size === 0;
+    if (!clients) {
+      clients = new Set<WebSocket>();
+      this.browserClients.set(key, clients);
+    }
+    clients.add(ws);
+
+    ws.on("message", (raw) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(raw.toString("utf-8")) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if (msg.type === "ack" && typeof msg.seq === "number") {
+        // Real end-to-end ack from Web <canvas> -> Hub -> NodeAgent -> agent-browser
+        this.sendNodeNotification(nodeId, "browser.stream_ack", { profileId, seq: msg.seq }, "control");
+        return;
+      }
+
+      const inputParsed = BrowserInputEventSchema.safeParse(msg);
+      if (inputParsed.success) {
+        void this.callNodeRpc(
+          nodeId,
+          "browser.stream_input",
+          { profileId, event: inputParsed.data },
+          { priority: "control", timeoutMs: 10_000 },
+        ).catch(() => undefined);
+      }
+    });
+
+    const cleanup = () => {
+      const set = this.browserClients.get(key);
+      if (!set) return;
+      set.delete(ws);
+      if (set.size === 0) {
+        this.browserClients.delete(key);
+        if (this.isNodeConnected(nodeId)) {
+          void this.callNodeRpc(nodeId, "browser.stream_stop", { profileId }, { priority: "control", timeoutMs: 5000 }).catch(
+            () => undefined,
+          );
+        }
+      }
+    };
+
+    ws.on("close", cleanup);
+    ws.on("error", cleanup);
+
+    if (isFirst) {
+      try {
+        const started = await this.callNodeRpc<{ profileId: string; streamPort: number }>(
+          nodeId,
+          "browser.stream_start",
+          { profileId, maxFps },
+          { priority: "control", timeoutMs: 25_000 },
+        );
+        if (ws.readyState === ws.OPEN) {
+          ws.send(JSON.stringify({ type: "stream_ready", ...started }));
+        }
+      } catch (err) {
+        if (ws.readyState === ws.OPEN) {
+          ws.send(JSON.stringify({ type: "error", message: err instanceof Error ? err.message : String(err) }));
+          ws.close(1011, "Stream start failed");
+        }
+        cleanup();
+      }
+    } else if (ws.readyState === ws.OPEN) {
+      ws.send(JSON.stringify({ type: "stream_ready", profileId }));
+    }
   }
 
   private enqueueFrame(conn: ConnectedNode, priority: WirePriority, payload: string): void {
@@ -923,10 +1145,20 @@ export class HubServer {
     }
   }
 
-  // ---------- HTTP REST + MCP-over-ACP + Artifact + Webhook API ----------
+  // ---------- HTTP REST + MCP-over-ACP + Artifact + Webhook + PWA API ----------
 
   private buildHttpApp(): Hono {
     const app = new Hono();
+
+    app.use("*", async (c, next) => {
+      c.header("Access-Control-Allow-Origin", c.req.header("origin") ?? "*");
+      c.header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
+      c.header("Access-Control-Allow-Headers", "content-type,authorization,idempotency-key,x-caller-id,x-session-id,x-filename");
+      if (c.req.method === "OPTIONS") {
+        return c.body(null, 204);
+      }
+      await next();
+    });
 
     app.get("/health", (c) =>
       c.json({
@@ -1195,6 +1427,173 @@ export class HubServer {
         headers: { "content-type": found.meta.mimeType },
       });
     });
+
+    // ---------- Phase 3: Native Observatory ----------
+
+    app.get("/api/v1/observatory", (c) => c.json(this.orchestrator.getObservatoryOverview()));
+
+    app.post("/api/v1/observatory/compact", async (c) => {
+      const body = (await c.req.json().catch(() => ({}))) as { olderThanDays?: number };
+      const days = typeof body.olderThanDays === "number" ? body.olderThanDays : 30;
+      const compacted = this.orchestrator.compactColdToolResults(days * 24 * 60 * 60 * 1000);
+      return c.json({ compacted, olderThanDays: days });
+    });
+
+    // ---------- Phase 3: Turn Diff & Edit-from-Here Time Machine ----------
+
+    app.get("/api/v1/sessions/:id/checkpoints", async (c) => {
+      const sessionId = c.req.param("id");
+      const sess = this.orchestrator.getSession(sessionId);
+      if (!sess) return c.json({ error: "SESSION_NOT_FOUND" }, 404);
+      const worktreePath = c.req.query("worktreePath");
+      if (worktreePath && this.isNodeConnected(sess.nodeId)) {
+        const res = await this.callNodeRpc(
+          sess.nodeId,
+          "worktree.checkpoints",
+          { sessionId, worktreePath },
+          { priority: "normal", timeoutMs: 15_000 },
+        );
+        return c.json(res);
+      }
+      const events = this.orchestrator
+        .listSessionEvents(sessionId, 500)
+        .filter((e) => e.kind === "checkpoint")
+        .map((e) => e.payload);
+      return c.json({ checkpoints: events });
+    });
+
+    app.get("/api/v1/sessions/:id/diff", async (c) => {
+      const sessionId = c.req.param("id");
+      const sess = this.orchestrator.getSession(sessionId);
+      if (!sess) return c.json({ error: "SESSION_NOT_FOUND" }, 404);
+      const worktreePath = c.req.query("worktreePath") ?? "";
+      const fromRef = c.req.query("from") ?? "";
+      const toRef = c.req.query("to") ?? "";
+      if (!worktreePath || !fromRef || !toRef) {
+        return c.json({ error: "MISSING_DIFF_PARAMS" }, 400);
+      }
+      const res = await this.callNodeRpc(
+        sess.nodeId,
+        "worktree.diff",
+        { worktreePath, fromRef, toRef },
+        { priority: "normal", timeoutMs: 15_000 },
+      );
+      return c.json(res);
+    });
+
+    app.post("/api/v1/sessions/:id/rollback", async (c) => {
+      const sessionId = c.req.param("id");
+      const sess = this.orchestrator.getSession(sessionId);
+      if (!sess) return c.json({ error: "SESSION_NOT_FOUND" }, 404);
+      const body = (await c.req.json()) as {
+        targetTurnIndex: number;
+        refName: string;
+        worktreePath: string;
+        supportsNativeRollback?: boolean;
+      };
+      const restored = await this.callNodeRpc(
+        sess.nodeId,
+        "worktree.restore",
+        { worktreePath: body.worktreePath, refName: body.refName },
+        { priority: "control", timeoutMs: 30_000 },
+      );
+      const prep = this.orchestrator.prepareRollback({
+        sessionId,
+        targetTurn: body.targetTurnIndex,
+        supportsNativeRollback: body.supportsNativeRollback ?? false,
+      });
+      return c.json({ ok: true, restored, rollback: prep });
+    });
+
+    // ---------- Phase 3: Live herdr-core PTY Terminal ----------
+
+    app.get("/api/v1/nodes/:nodeId/pty", async (c) => {
+      const nodeId = c.req.param("nodeId");
+      const res = await this.callNodeRpc(nodeId, "pty.list", {}, { timeoutMs: 10_000 });
+      return c.json(res);
+    });
+
+    app.post("/api/v1/nodes/:nodeId/pty/run", async (c) => {
+      const nodeId = c.req.param("nodeId");
+      const body = PtyRunParamsSchema.parse(await c.req.json());
+      const res = await this.callNodeRpc(nodeId, "pty.run", body, { timeoutMs: 15_000 });
+      return c.json(res, 201);
+    });
+
+    app.get("/api/v1/nodes/:nodeId/pty/:name/read", async (c) => {
+      const nodeId = c.req.param("nodeId");
+      const name = c.req.param("name");
+      const lines = Number(c.req.query("lines") ?? 120);
+      const res = await this.callNodeRpc(nodeId, "pty.read", { name, lines }, { timeoutMs: 10_000 });
+      return c.json(res);
+    });
+
+    app.post("/api/v1/nodes/:nodeId/pty/:name/write", async (c) => {
+      const nodeId = c.req.param("nodeId");
+      const name = c.req.param("name");
+      const raw = (await c.req.json()) as { text: string; enter?: boolean };
+      const body = PtyWriteParamsSchema.parse({ name, text: raw.text, enter: raw.enter ?? true });
+      const res = await this.callNodeRpc(nodeId, "pty.write", body, { priority: "control", timeoutMs: 10_000 });
+      return c.json(res);
+    });
+
+    app.delete("/api/v1/nodes/:nodeId/pty/:name", async (c) => {
+      const nodeId = c.req.param("nodeId");
+      const name = c.req.param("name");
+      const res = await this.callNodeRpc(nodeId, "pty.kill", { name }, { priority: "control", timeoutMs: 10_000 });
+      return c.json(res);
+    });
+
+    // ---------- Phase 3: Browser Engine (agent-browser) Leases & SSO Probes ----------
+
+    app.post("/api/v1/nodes/:nodeId/browser/lease", async (c) => {
+      const nodeId = c.req.param("nodeId");
+      const body = BrowserLeaseRequestSchema.parse(await c.req.json());
+      const res = await this.callNodeRpc(nodeId, "browser.acquire", body, { timeoutMs: 45_000 });
+      return c.json(res, 201);
+    });
+
+    app.post("/api/v1/nodes/:nodeId/browser/action", async (c) => {
+      const nodeId = c.req.param("nodeId");
+      const body = BrowserActionParamsSchema.parse(await c.req.json());
+      const res = await this.callNodeRpc(nodeId, "browser.action", body, { timeoutMs: 45_000 });
+      return c.json(res);
+    });
+
+    app.delete("/api/v1/nodes/:nodeId/browser/lease/:leaseId", async (c) => {
+      const nodeId = c.req.param("nodeId");
+      const leaseId = c.req.param("leaseId");
+      const res = await this.callNodeRpc(nodeId, "browser.release", { leaseId }, { timeoutMs: 15_000 });
+      return c.json(res);
+    });
+
+    app.post("/api/v1/nodes/:nodeId/browser/sso-probe", async (c) => {
+      const nodeId = c.req.param("nodeId");
+      const body = BrowserSsoProbeParamsSchema.parse(await c.req.json());
+      const res = await this.callNodeRpc(nodeId, "browser.sso_probe", body, { timeoutMs: 45_000 });
+      return c.json(res);
+    });
+
+    // Optional built Web PWA static serving (for `nous all-in-one` / production Hub)
+    if (this.webDistDir && existsSync(this.webDistDir)) {
+      const distRoot = this.webDistDir;
+      app.get("*", (c) => {
+        const reqPath = c.req.path === "/" ? "/index.html" : c.req.path;
+        const safeRel = normalize(reqPath).replace(/^(\.\.(\/|\\|$))+/, "");
+        let candidate = resolve(distRoot, `.${safeRel.startsWith("/") ? safeRel : `/${safeRel}`}`);
+        if (!candidate.startsWith(distRoot) || !existsSync(candidate) || !statSync(candidate).isFile()) {
+          candidate = join(distRoot, "index.html");
+        }
+        if (!existsSync(candidate)) {
+          return c.text("Not Found", 404);
+        }
+        const mime = STATIC_MIME[extname(candidate).toLowerCase()] ?? "application/octet-stream";
+        return new Response(new Uint8Array(readFileSync(candidate)), {
+          status: 200,
+          headers: { "content-type": mime },
+        });
+      });
+    }
 
     return app;
   }

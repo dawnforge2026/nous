@@ -8,6 +8,8 @@ import type {
   EffortLevel,
   McpServerConfig,
   NodeCapabilities,
+  ObservatoryOverview,
+  ObservatoryToolStat,
   OutboundResponse,
   OutboxLane,
   PermissionLevel,
@@ -1532,6 +1534,133 @@ export class CoreOrchestrator {
   public deleteCronJob(id: string): boolean {
     const info = this.coreDb.db.prepare("DELETE FROM cron_jobs WHERE id = ?").run(id);
     return Number(info.changes) > 0;
+  }
+
+  /**
+   * Native Observatory overview reading directly from Hub SQLite event/session/job/node tables
+   * (zero external log scrapers or crawlers).
+   */
+  public getObservatoryOverview(): ObservatoryOverview {
+    const tokRow = this.coreDb.db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(total_input_tokens), 0) AS inp,
+           COALESCE(SUM(total_cached_tokens), 0) AS cached,
+           COALESCE(SUM(total_output_tokens), 0) AS outp,
+           COUNT(*) AS total_sessions
+         FROM sessions`,
+      )
+      .get() as { inp: number; cached: number; outp: number; total_sessions: number };
+
+    const totalInput = Number(tokRow.inp ?? 0);
+    const totalCached = Number(tokRow.cached ?? 0);
+    const totalOutput = Number(tokRow.outp ?? 0);
+
+    const sessStatusRows = this.coreDb.db
+      .prepare("SELECT status, COUNT(*) AS cnt FROM sessions GROUP BY status")
+      .all() as Array<{ status: string; cnt: number }>;
+    const sessionsByStatus: Record<string, number> = {};
+    for (const r of sessStatusRows) {
+      sessionsByStatus[String(r.status)] = Number(r.cnt);
+    }
+
+    const jobStateRows = this.coreDb.db
+      .prepare("SELECT state, COUNT(*) AS cnt FROM jobs GROUP BY state")
+      .all() as Array<{ state: string; cnt: number }>;
+    const jobsByState: Record<string, number> = {};
+    let totalJobs = 0;
+    for (const r of jobStateRows) {
+      const c = Number(r.cnt);
+      jobsByState[String(r.state)] = c;
+      totalJobs += c;
+    }
+
+    const draftRows = this.coreDb.db
+      .prepare("SELECT status, COUNT(*) AS cnt FROM skill_drafts GROUP BY status")
+      .all() as Array<{ status: string; cnt: number }>;
+    const draftCounts = { proposed: 0, applied: 0, rejected: 0 };
+    for (const r of draftRows) {
+      if (r.status === "proposed") draftCounts.proposed = Number(r.cnt);
+      else if (r.status === "applied") draftCounts.applied = Number(r.cnt);
+      else if (r.status === "rejected") draftCounts.rejected = Number(r.cnt);
+    }
+
+    // Build tool call duration breakdown by pairing tool_call names with tool_result durations
+    const callNames = new Map<string, string>();
+    const toolCallRows = this.coreDb.db
+      .prepare("SELECT payload_json FROM session_events WHERE kind = 'tool_call' ORDER BY seq DESC LIMIT 1000")
+      .all() as Array<{ payload_json: string }>;
+    for (const r of toolCallRows) {
+      try {
+        const p = JSON.parse(r.payload_json) as { callId?: string; name?: string };
+        if (p.callId && p.name) callNames.set(p.callId, p.name);
+      } catch {
+        // ignore malformed row
+      }
+    }
+
+    const toolBuckets = new Map<string, { calls: number; errors: number; totalMs: number; maxMs: number }>();
+    const toolResRows = this.coreDb.db
+      .prepare(
+        "SELECT payload_json, duration_ms FROM session_events WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1000",
+      )
+      .all() as Array<{ payload_json: string; duration_ms: number | null }>;
+    for (const r of toolResRows) {
+      try {
+        const p = JSON.parse(r.payload_json) as { callId?: string; isError?: boolean; durationMs?: number };
+        const name = (p.callId ? callNames.get(p.callId) : undefined) ?? "tool";
+        const dur = Number(r.duration_ms ?? p.durationMs ?? 0);
+        const cur = toolBuckets.get(name) ?? { calls: 0, errors: 0, totalMs: 0, maxMs: 0 };
+        cur.calls += 1;
+        if (p.isError) cur.errors += 1;
+        cur.totalMs += dur;
+        if (dur > cur.maxMs) cur.maxMs = dur;
+        toolBuckets.set(name, cur);
+      } catch {
+        // ignore
+      }
+    }
+
+    const toolStats: ObservatoryToolStat[] = [...toolBuckets.entries()]
+      .map(([toolName, b]) => ({
+        toolName,
+        calls: b.calls,
+        errors: b.errors,
+        avgDurationMs: b.calls > 0 ? Math.round(b.totalMs / b.calls) : 0,
+        maxDurationMs: b.maxMs,
+      }))
+      .sort((a, b) => b.calls - a.calls);
+
+    const nodes = this.listNodes().map((n) => ({
+      id: n.id,
+      name: n.name,
+      platform: n.platform,
+      arch: n.arch,
+      status: n.status,
+      lastHeartbeat: n.lastHeartbeat,
+      capabilities: n.capabilities,
+    }));
+
+    return {
+      generatedAt: Date.now(),
+      tokens: {
+        totalInput,
+        totalCached,
+        totalOutput,
+        cacheHitRatio: totalInput > 0 ? Math.min(1, totalCached / totalInput) : 0,
+      },
+      sessions: {
+        total: Number(tokRow.total_sessions ?? 0),
+        byStatus: sessionsByStatus,
+      },
+      jobs: {
+        total: totalJobs,
+        byState: jobsByState,
+      },
+      drafts: draftCounts,
+      toolStats,
+      nodes,
+    };
   }
 
   private mapSkillDraftRow(row: Record<string, unknown>): SkillDraft {

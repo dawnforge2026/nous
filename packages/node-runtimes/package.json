@@ -18,6 +18,10 @@
   },
   "dependencies": {
     "@anthropic-ai/sandbox-runtime": "0.0.84",
-    "@nous/protocol": "workspace:*"
+    "@nous/protocol": "workspace:*",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.1"
   }
 }

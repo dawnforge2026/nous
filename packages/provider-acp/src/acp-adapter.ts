@@ -136,6 +136,14 @@ export class AcpProviderAdapter {
       },
     );
 
+    const childClosed = new Promise<void>((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        resolve();
+      } else {
+        child.once("close", () => resolve());
+      }
+    });
+
     let stderrBuf = "";
     child.stderr.on("data", (d: Buffer) => {
       stderrBuf = (stderrBuf + d.toString("utf-8")).slice(-2000);
@@ -150,6 +158,22 @@ export class AcpProviderAdapter {
     const toolStartTimes = new Map<string, number>();
 
     try {
+      if (opts.signal?.aborted) {
+        return {
+          stopReason: "cancelled",
+          finalText: "",
+          sessionId: "",
+          capabilities: {
+            supportsSteer: false,
+            supportsEffort: false,
+            supportsNativeResume: false,
+            supportsToolInterception: true,
+            supportsNativeRollback: false,
+            supportsMcpOverAcp: false,
+          },
+        };
+      }
+
       const result = await acp
         .client({ name: "nous-node-agent" })
         .onRequest(acp.methods.client.session.requestPermission, async (ctx) => {
@@ -175,6 +199,8 @@ export class AcpProviderAdapter {
           return { outcome: { outcome: "selected", optionId } };
         })
         .connectWith(stream, async (ctx) => {
+          let initTimer: ReturnType<typeof setTimeout> | undefined;
+          let onInitAbort: (() => void) | undefined;
           const init = await Promise.race([
             ctx.request(acp.methods.agent.initialize, {
               protocolVersion: acp.PROTOCOL_VERSION,
@@ -184,8 +210,8 @@ export class AcpProviderAdapter {
               },
               clientInfo: { name: "nous-node-agent", version: "0.1.0" },
             }),
-            new Promise<never>((_, reject) =>
-              setTimeout(
+            new Promise<never>((_, reject) => {
+              initTimer = setTimeout(
                 () =>
                   reject(
                     new Error(
@@ -193,9 +219,22 @@ export class AcpProviderAdapter {
                     ),
                   ),
                 this.initTimeoutMs,
-              ),
-            ),
-          ]);
+              );
+              onInitAbort = () => {
+                child.stdin.destroy();
+                child.stdout.destroy();
+                reject(new Error(`ACP turn aborted during initialize for ${this.config.id}`));
+              };
+              if (opts.signal?.aborted) {
+                onInitAbort();
+              } else {
+                opts.signal?.addEventListener("abort", onInitAbort, { once: true });
+              }
+            }),
+          ]).finally(() => {
+            if (initTimer) clearTimeout(initTimer);
+            if (onInitAbort) opts.signal?.removeEventListener("abort", onInitAbort);
+          });
 
           const capabilities = extractHonestCapabilities(init);
 
@@ -308,6 +347,7 @@ export class AcpProviderAdapter {
       if (child.pid) {
         await killProcessTree(child.pid, 500);
       }
+      await Promise.race([childClosed, new Promise<void>((r) => setTimeout(r, 2000))]);
       prepared.cleanup();
     }
   }

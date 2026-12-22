@@ -1,0 +1,91 @@
+import { describe, expect, it } from "vitest";
+import { CoreDatabase, CoreEventBus, CoreOrchestrator } from "./index.js";
+
+describe("@nous/core-engine Native Observatory", () => {
+  it("aggregates token cache hit ratio, tool latency breakdown, nodes, and drafts natively from SQLite", () => {
+    const coreDb = new CoreDatabase(":memory:");
+    const orch = new CoreOrchestrator(coreDb, new CoreEventBus());
+
+    orch.upsertNode({
+      id: "node-mac-1",
+      name: "Mac Studio",
+      platform: "darwin",
+      arch: "arm64",
+      publicKey: "pk1",
+      capabilities: {
+        acpProviders: ["codex-acp", "claude-acp"],
+        herdrCore: true,
+        agentBrowser: true,
+        osSandbox: "seatbelt",
+        cow: "apfs",
+      },
+      allowedRoots: ["/Users/dev"],
+      status: "online",
+    });
+
+    const bot = orch.createBot({
+      name: "architect",
+      defaultNodeId: "node-mac-1",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5-codex",
+      homeDir: "/tmp",
+    });
+
+    const sess = orch.createSession({ botId: bot.id });
+    const turn = orch.submitTurn({
+      callerId: "test",
+      requestId: "obs-req-1",
+      sessionId: sess.id,
+      cwd: "/tmp",
+      userPrompt: "Analyze latency",
+    });
+
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: turn.runId,
+      generation: turn.generation,
+      event: { type: "tool_start", callId: "c1", name: "git_diff", input: {} },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: turn.runId,
+      generation: turn.generation,
+      event: { type: "tool_end", callId: "c1", output: "ok", isError: false, durationMs: 240 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: turn.runId,
+      generation: turn.generation,
+      event: { type: "usage", inputTokens: 10_000, cachedTokens: 6_500, outputTokens: 1_200 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: turn.runId,
+      generation: turn.generation,
+      event: { type: "done", finalText: "Done" },
+    });
+
+    orch.createSkillDraft({
+      kind: "skill",
+      sourceSession: sess.id,
+      title: "sample-skill",
+      contentMd: "---\nname: sample-skill\ndescription: demo\n---\nbody",
+    });
+
+    const overview = orch.getObservatoryOverview();
+    expect(overview.tokens.totalInput).toBe(10_000);
+    expect(overview.tokens.totalCached).toBe(6_500);
+    expect(overview.tokens.cacheHitRatio).toBeCloseTo(0.65, 2);
+    expect(overview.toolStats[0]).toMatchObject({
+      toolName: "git_diff",
+      calls: 1,
+      errors: 0,
+      avgDurationMs: 240,
+      maxDurationMs: 240,
+    });
+    expect(overview.nodes[0]?.platform).toBe("darwin");
+    expect(overview.drafts.proposed).toBe(1);
+
+    coreDb.close();
+  });
+});
