@@ -9,6 +9,7 @@ import {
 import type {
   ApprovalDecision,
   CanonicalTurnEvent,
+  McpServerConfig,
   ProviderCapabilities,
 } from "@nous/protocol";
 import { sanitizeAgentEnv } from "./env-sanitizer.js";
@@ -36,6 +37,7 @@ export interface AcpRunTurnOptions {
   prompt: string;
   nativeSessionRef?: string;
   sandbox?: SandboxSpec | null;
+  mcpServers?: McpServerConfig[];
   onEvent: (event: CanonicalTurnEvent) => void;
   onApprovalRequest?: (req: AcpApprovalPrompt) => Promise<ApprovalDecision>;
   signal?: AbortSignal;
@@ -197,7 +199,26 @@ export class AcpProviderAdapter {
 
           const capabilities = extractHonestCapabilities(init);
 
-          return ctx.buildSession(opts.cwd).withSession(async (session) => {
+          let sessionBuilder = ctx.buildSession(opts.cwd);
+          for (const srv of opts.mcpServers ?? []) {
+            if (srv.type === "http") {
+              sessionBuilder = sessionBuilder.withMcpServer({
+                type: "http",
+                name: srv.name,
+                url: srv.url,
+                headers: srv.headers.map((h) => ({ name: h.name, value: h.value })),
+              });
+            } else {
+              sessionBuilder = sessionBuilder.withMcpServer({
+                name: srv.name,
+                command: srv.command,
+                args: srv.args,
+                env: srv.env.map((e) => ({ name: e.name, value: e.value })),
+              });
+            }
+          }
+
+          return sessionBuilder.withSession(async (session) => {
             if (opts.signal?.aborted) {
               return {
                 stopReason: "cancelled",

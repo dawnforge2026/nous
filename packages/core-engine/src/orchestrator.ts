@@ -4,15 +4,39 @@ import type {
   ApprovalDecision,
   ApprovalRequest,
   CanonicalTurnEvent,
+  CronJob,
   EffortLevel,
+  McpServerConfig,
   NodeCapabilities,
+  OutboundResponse,
   OutboxLane,
   PermissionLevel,
   Platform,
   SessionStatus,
+  SkillDraft,
+  SkillDraftKind,
+  SkillDraftStatus,
 } from "@nous/protocol";
 import type { CoreDatabase } from "./database.js";
 import { CoreEventBus, type DurableEventBroadcast } from "./event-bus.js";
+
+const PERMISSION_RANK: Record<PermissionLevel, number> = { L0: 0, L1: 1, L2: 2 };
+
+export function narrowPermissionLevel(
+  requested: PermissionLevel | undefined,
+  policyCeiling: PermissionLevel,
+): PermissionLevel {
+  if (!requested) return policyCeiling;
+  return PERMISSION_RANK[requested] <= PERMISSION_RANK[policyCeiling] ? requested : policyCeiling;
+}
+
+export interface ChannelBindingRecord {
+  channelId: string;
+  externalKey: string;
+  sessionId: string;
+  meta: Record<string, unknown>;
+  updatedAt: number;
+}
 
 export interface NodeRecord {
   id: string;
@@ -547,6 +571,8 @@ export class CoreOrchestrator {
     systemPrompt?: string;
     parentJobId?: string;
     artifacts?: unknown[];
+    permissionLevel?: PermissionLevel;
+    mcpServers?: McpServerConfig[];
     useSandbox?: boolean;
   }): { deduplicated: boolean; runId: string; jobId: string; turnIndex: number; generation: number } {
     const payloadHash = sha256Json({
@@ -585,6 +611,7 @@ export class CoreOrchestrator {
       }
 
       const bot = this.getBot(sess.botId)!;
+      const effectivePermission = narrowPermissionLevel(params.permissionLevel, bot.permissionPolicy);
       const rootTokens = this.getRootTreeTokenUsage(sess.rootSessionId);
       if (rootTokens >= bot.tokenBudgetPerRoot) {
         throw new GuardrailError(
@@ -616,7 +643,14 @@ export class CoreOrchestrator {
 
       // Append durable user_msg event + index in FTS5
       published.push(
-        this.appendEventInTx(sess.id, nextTurn, sess.generation, "user_msg", { text: params.userPrompt }, now),
+        this.appendEventInTx(
+          sess.id,
+          nextTurn,
+          sess.generation,
+          "user_msg",
+          { text: params.userPrompt, permissionLevel: effectivePermission },
+          now,
+        ),
       );
       this.indexFtsInTx(sess.id, sess.botId, nextTurn, "user", params.userPrompt);
 
@@ -645,7 +679,8 @@ export class CoreOrchestrator {
             systemPrompt: params.systemPrompt,
             userPrompt: params.userPrompt,
             artifacts: params.artifacts ?? [],
-            permissionLevel: bot.permissionPolicy,
+            permissionLevel: effectivePermission,
+            mcpServers: params.mcpServers ?? [],
             useSandbox: params.useSandbox ?? true,
           }),
           now,
@@ -890,6 +925,7 @@ export class CoreOrchestrator {
     decision: ApprovalDecision;
     resolvedBy: string;
     reason?: string;
+    dispatchToNode?: boolean;
   }): { generation: number; nodeId: string } {
     const sess = this.getSession(params.sessionId);
     if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
@@ -922,13 +958,15 @@ export class CoreOrchestrator {
         now,
       );
 
-      const effId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-      this.coreDb.db
-        .prepare(
-          `INSERT INTO outbox_effects (id, lane, session_id, generation, effect_type, target, payload_json, status, created_at, updated_at)
-           VALUES (?, 'control', ?, ?, 'policy.approval_resolve', ?, ?, 'pending', ?, ?)`,
-        )
-        .run(effId, sess.id, sess.generation, sess.nodeId, JSON.stringify(resolution), now, now);
+      if (params.dispatchToNode !== false) {
+        const effId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+        this.coreDb.db
+          .prepare(
+            `INSERT INTO outbox_effects (id, lane, session_id, generation, effect_type, target, payload_json, status, created_at, updated_at)
+             VALUES (?, 'control', ?, ?, 'policy.approval_resolve', ?, ?, 'pending', ?, ?)`,
+          )
+          .run(effId, sess.id, sess.generation, sess.nodeId, JSON.stringify(resolution), now, now);
+      }
     });
 
     if (published) this.eventBus.emitDurable(published);
@@ -1245,6 +1283,268 @@ export class CoreOrchestrator {
     });
 
     return rows.length;
+  }
+
+  // ---------- Phase 2: Channel Ingress, Bindings, Outbound, Skill Drafts & Cron ----------
+
+  /**
+   * Atomically claims `(channelId, idempotencyKey)` in `mutation_receipts`.
+   * Returns `true` if already delivered (duplicate), `false` on first delivery.
+   */
+  public claimChannelIdempotency(channelId: string, idempotencyKey: string): boolean {
+    const callerId = `channel_ingress:${channelId}`;
+    const now = Date.now();
+    return this.coreDb.transaction(() => {
+      const existing = this.coreDb.db
+        .prepare("SELECT 1 FROM mutation_receipts WHERE caller_id = ? AND request_id = ?")
+        .get(callerId, idempotencyKey);
+      if (existing) return true;
+      this.coreDb.db
+        .prepare(
+          `INSERT INTO mutation_receipts (caller_id, request_id, method, payload_hash, state, receipt_json, created_at)
+           VALUES (?, ?, 'channel.inbound', ?, 'completed', '{}', ?)`,
+        )
+        .run(callerId, idempotencyKey, sha256Json({ channelId, idempotencyKey }), now);
+      return false;
+    });
+  }
+
+  public getChannelBinding(channelId: string, externalKey: string): ChannelBindingRecord | null {
+    const row = this.coreDb.db
+      .prepare("SELECT * FROM channel_bindings WHERE channel_id = ? AND external_key = ?")
+      .get(channelId, externalKey) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      channelId: String(row.channel_id),
+      externalKey: String(row.external_key),
+      sessionId: String(row.session_id),
+      meta: JSON.parse(String(row.meta_json)),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  public upsertChannelBinding(
+    channelId: string,
+    externalKey: string,
+    sessionId: string,
+    meta: Record<string, unknown> = {},
+  ): ChannelBindingRecord {
+    const now = Date.now();
+    this.coreDb.db
+      .prepare(
+        `INSERT INTO channel_bindings (channel_id, external_key, session_id, meta_json, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(channel_id, external_key) DO UPDATE SET
+           session_id = excluded.session_id,
+           meta_json = excluded.meta_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(channelId, externalKey, sessionId, JSON.stringify(meta), now);
+    return { channelId, externalKey, sessionId, meta, updatedAt: now };
+  }
+
+  public listChannelBindingsBySession(sessionId: string): ChannelBindingRecord[] {
+    const rows = this.coreDb.db
+      .prepare("SELECT * FROM channel_bindings WHERE session_id = ? ORDER BY updated_at DESC")
+      .all(sessionId) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      channelId: String(row.channel_id),
+      externalKey: String(row.external_key),
+      sessionId: String(row.session_id),
+      meta: JSON.parse(String(row.meta_json)),
+      updatedAt: Number(row.updated_at),
+    }));
+  }
+
+  public enqueueChannelOutbound(
+    sessionId: string,
+    channelId: string,
+    generation: number,
+    response: OutboundResponse,
+  ): string {
+    const effId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const now = Date.now();
+    this.coreDb.db
+      .prepare(
+        `INSERT INTO outbox_effects (id, lane, session_id, generation, effect_type, target, payload_json, status, created_at, updated_at)
+         VALUES (?, 'channel', ?, ?, 'channel.send', ?, ?, 'pending', ?, ?)`,
+      )
+      .run(effId, sessionId, generation, channelId, JSON.stringify(response), now, now);
+    return effId;
+  }
+
+  /**
+   * Returns the active turn's effective permission level (narrowed for non-owner L0 turns),
+   * falling back to the session's Bot default permission policy.
+   */
+  public getSessionEffectivePermission(sessionId: string): PermissionLevel {
+    const row = this.coreDb.db
+      .prepare(
+        `SELECT payload_json FROM session_events
+         WHERE session_id = ? AND kind = 'user_msg'
+         ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(sessionId) as { payload_json: string } | undefined;
+    if (row) {
+      const parsed = JSON.parse(row.payload_json) as { permissionLevel?: PermissionLevel };
+      if (parsed.permissionLevel === "L0" || parsed.permissionLevel === "L1" || parsed.permissionLevel === "L2") {
+        return parsed.permissionLevel;
+      }
+    }
+    const sess = this.getSession(sessionId);
+    const bot = sess ? this.getBot(sess.botId) : null;
+    return bot?.permissionPolicy ?? "L0";
+  }
+
+  // ---------- Skill Drafts (Knowledge Self-Evolution Queue) ----------
+
+  public createSkillDraft(params: {
+    id?: string;
+    kind: SkillDraftKind;
+    sourceSession: string;
+    title: string;
+    contentMd: string;
+  }): SkillDraft {
+    const id = params.id ?? `draft_${randomUUID().replaceAll("-", "").slice(0, 10)}`;
+    const now = Date.now();
+    this.coreDb.db
+      .prepare(
+        `INSERT INTO skill_drafts (id, kind, source_session, title, content_md, status, created_at)
+         VALUES (?, ?, ?, ?, ?, 'proposed', ?)`,
+      )
+      .run(id, params.kind, params.sourceSession, params.title, params.contentMd, now);
+    return {
+      id,
+      kind: params.kind,
+      sourceSession: params.sourceSession,
+      title: params.title,
+      contentMd: params.contentMd,
+      status: "proposed",
+      createdAt: now,
+      reviewedAt: null,
+    };
+  }
+
+  public getSkillDraft(id: string): SkillDraft | null {
+    const row = this.coreDb.db
+      .prepare("SELECT * FROM skill_drafts WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapSkillDraftRow(row) : null;
+  }
+
+  public listSkillDrafts(status?: SkillDraftStatus): SkillDraft[] {
+    const rows = status
+      ? (this.coreDb.db
+          .prepare("SELECT * FROM skill_drafts WHERE status = ? ORDER BY created_at DESC")
+          .all(status) as Array<Record<string, unknown>>)
+      : (this.coreDb.db
+          .prepare("SELECT * FROM skill_drafts ORDER BY created_at DESC")
+          .all() as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapSkillDraftRow(r));
+  }
+
+  public updateSkillDraftStatus(id: string, status: SkillDraftStatus): SkillDraft | null {
+    const now = Date.now();
+    this.coreDb.db
+      .prepare("UPDATE skill_drafts SET status = ?, reviewed_at = ? WHERE id = ?")
+      .run(status, now, id);
+    return this.getSkillDraft(id);
+  }
+
+  // ---------- Hub Cron Jobs ----------
+
+  public createCronJob(params: {
+    id?: string;
+    name: string;
+    cronExpr: string;
+    kind: CronJob["kind"];
+    botId?: string;
+    sessionId?: string;
+    cwd?: string;
+    prompt?: string;
+    enabled?: boolean;
+  }): CronJob {
+    const id = params.id ?? `cron_${randomUUID().replaceAll("-", "").slice(0, 10)}`;
+    const now = Date.now();
+    const enabled = params.enabled ?? true;
+    this.coreDb.db
+      .prepare(
+        `INSERT INTO cron_jobs (id, name, cron_expression, kind, bot_id, session_id, cwd, prompt, enabled, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        params.name,
+        params.cronExpr,
+        params.kind,
+        params.botId ?? null,
+        params.sessionId ?? null,
+        params.cwd ?? null,
+        params.prompt ?? null,
+        enabled ? 1 : 0,
+        now,
+      );
+    return {
+      id,
+      name: params.name,
+      cronExpr: params.cronExpr,
+      kind: params.kind,
+      botId: params.botId,
+      sessionId: params.sessionId,
+      cwd: params.cwd,
+      prompt: params.prompt,
+      enabled,
+      lastRunAt: null,
+      createdAt: now,
+    };
+  }
+
+  public listCronJobs(): CronJob[] {
+    const rows = this.coreDb.db
+      .prepare("SELECT * FROM cron_jobs ORDER BY created_at DESC")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      cronExpr: String(r.cron_expression),
+      kind: r.kind as CronJob["kind"],
+      botId: (r.bot_id as string | null) ?? undefined,
+      sessionId: (r.session_id as string | null) ?? undefined,
+      cwd: (r.cwd as string | null) ?? undefined,
+      prompt: (r.prompt as string | null) ?? undefined,
+      enabled: Number(r.enabled) === 1,
+      lastRunAt: (r.last_run_at as number | null) ?? null,
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  public setCronJobEnabled(id: string, enabled: boolean): boolean {
+    const info = this.coreDb.db
+      .prepare("UPDATE cron_jobs SET enabled = ? WHERE id = ?")
+      .run(enabled ? 1 : 0, id);
+    return Number(info.changes) > 0;
+  }
+
+  public markCronJobRan(id: string, now = Date.now()): void {
+    this.coreDb.db.prepare("UPDATE cron_jobs SET last_run_at = ? WHERE id = ?").run(now, id);
+  }
+
+  public deleteCronJob(id: string): boolean {
+    const info = this.coreDb.db.prepare("DELETE FROM cron_jobs WHERE id = ?").run(id);
+    return Number(info.changes) > 0;
+  }
+
+  private mapSkillDraftRow(row: Record<string, unknown>): SkillDraft {
+    return {
+      id: String(row.id),
+      kind: row.kind as SkillDraftKind,
+      sourceSession: String(row.source_session),
+      title: String(row.title),
+      contentMd: String(row.content_md),
+      status: row.status as SkillDraftStatus,
+      createdAt: Number(row.created_at),
+      reviewedAt: (row.reviewed_at as number | null) ?? null,
+    };
   }
 
   // ---------- Outbox Queries (used by Multi-Lane OutboxWorker) ----------

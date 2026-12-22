@@ -18,7 +18,11 @@ describe("@nous/cli", () => {
     expect(names).toContain("approve");
     expect(names).toContain("exec");
     expect(names).toContain("search");
+    expect(names).toContain("knowledge");
+    expect(names).toContain("drafts");
+    expect(names).toContain("cron");
     expect(CLI_SKILLS_MANUAL).toContain(`v${CLI_VERSION}`);
     expect(CLI_SKILLS_MANUAL).toContain("nous doctor --json");
+    expect(CLI_SKILLS_MANUAL).toContain("nous drafts approve");
   });
 });

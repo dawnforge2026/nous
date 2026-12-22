@@ -309,6 +309,7 @@ export class NodeAgent {
               sandbox: parsed.useSandbox
                 ? { allowWriteDirs: [parsed.cwd], allowedDomains: parsed.allowedDomains }
                 : null,
+              mcpServers: parsed.mcpServers,
               signal: abort.signal,
               onEvent: (event) => {
                 runState.lastEventSeq++;

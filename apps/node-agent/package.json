@@ -24,7 +24,12 @@
     "ws": "^8.23.4"
   },
   "devDependencies": {
+    "@nous/channel-feishu": "workspace:*",
+    "@nous/channel-sdk": "workspace:*",
+    "@nous/channel-telegram": "workspace:*",
+    "@nous/channel-webhook": "workspace:*",
     "@nous/hub": "workspace:*",
+    "@nous/knowledge": "workspace:*",
     "@types/ws": "^8.18.1"
   }
 }

@@ -1,4 +1,4 @@
-export const CLI_VERSION = "0.1.0";
+export const CLI_VERSION = "0.2.0";
 
 export const CLI_SKILLS_MANUAL = `# Nous Agent OS CLI Skill Manual (v${CLI_VERSION})
 
@@ -21,4 +21,10 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous approve --approval <approvalId> --session <sessionId> --decision allow_once|allow_session|reject --json\`
 - \`nous exec --node <nodeId> --cwd <absPath> --cmd <binary> [--args "..."] [--no-sandbox] --json\` — Run non-interactive streaming host.exec.
 - \`nous search "<query>" --json\` — Search historical sessions (FTS5 trigram bilingual Chinese + code).
+- \`nous knowledge context --json\` — View compiled L1 (SOUL.md) + L2 (INVARIANTS.md) + L3 skill index.
+- \`nous knowledge skill <name> --json\` — Load a full L3 SKILL.md on demand.
+- \`nous drafts list [--status proposed] --json\` — List distilled knowledge proposals awaiting owner review.
+- \`nous drafts approve <draftId> --json\` — Validate and commit an approved skill/invariant into the isolated Knowledge Git repo.
+- \`nous drafts reject <draftId> --json\` — Reject a knowledge proposal.
+- \`nous cron list|add|tick|delete --json\` — Manage Hub-side scheduled cron jobs (turns & cold compaction).
 `;

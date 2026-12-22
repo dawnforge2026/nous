@@ -7,6 +7,7 @@ import {
   PlatformSchema,
 } from "./common.js";
 import { CanonicalTurnEventSchema } from "./events.js";
+import { McpServerConfigSchema } from "./knowledge.js";
 import { ApprovalRequestSchema, ApprovalResolutionSchema, PermissionLevelSchema } from "./policy.js";
 
 export const WirePrioritySchema = z.enum(["control", "normal", "stream"]);
@@ -57,6 +58,7 @@ export const RunTurnParamsSchema = z.object({
   permissionLevel: PermissionLevelSchema.default("L1"),
   useSandbox: z.boolean().default(true),
   allowedDomains: z.array(z.string()).default([]),
+  mcpServers: z.array(McpServerConfigSchema).default([]),
 });
 export type RunTurnParams = z.infer<typeof RunTurnParamsSchema>;
 
