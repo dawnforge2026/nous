@@ -125,10 +125,25 @@ describe("Phase 4 End-to-End: Dual-Instance Work/Home Physical Isolation + Multi
       homeDir: homeProfile.paths.rootDir,
     });
 
-    const workBots = (await (await fetch(`${workInfo.baseUrl}/api/v1/bots`)).json()) as {
+    expect(workHub.apiToken).not.toBe(homeHub.apiToken);
+    // Cross-instance API token isolation: home token MUST be rejected by work Hub
+    const crossAuth = await fetch(`${workInfo.baseUrl}/api/v1/bots`, {
+      headers: { authorization: `Bearer ${homeHub.apiToken}` },
+    });
+    expect(crossAuth.status).toBe(401);
+
+    const workBots = (await (
+      await fetch(`${workInfo.baseUrl}/api/v1/bots`, {
+        headers: { authorization: `Bearer ${workHub.apiToken}` },
+      })
+    ).json()) as {
       bots: Array<{ name: string }>;
     };
-    const homeBots = (await (await fetch(`${homeInfo.baseUrl}/api/v1/bots`)).json()) as {
+    const homeBots = (await (
+      await fetch(`${homeInfo.baseUrl}/api/v1/bots`, {
+        headers: { authorization: `Bearer ${homeHub.apiToken}` },
+      })
+    ).json()) as {
       bots: Array<{ name: string }>;
     };
     expect(workBots.bots.map((b) => b.name)).toEqual(["corp-ci-bot"]);

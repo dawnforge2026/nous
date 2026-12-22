@@ -25,6 +25,43 @@ export const NousProfilePathsSchema = z.object({
 });
 export type NousProfilePaths = z.infer<typeof NousProfilePathsSchema>;
 
+export const ProfileProviderConfigSchema = z.object({
+  id: z.string().min(1),
+  command: z.string().min(1),
+  args: z.array(z.string()).default([]),
+  allowlistEnvKeys: z.array(z.string()).default([]),
+  extraEnv: z.record(z.string(), z.string()).default({}),
+  initializeTimeoutMs: z.number().int().positive().optional(),
+  idleTimeoutMs: z.number().int().positive().optional(),
+  /** Optional isolated data directories (used by agy-acp launcher). */
+  appDataDir: z.string().min(1).optional(),
+  geminiDir: z.string().min(1).optional(),
+});
+export type ProfileProviderConfig = z.infer<typeof ProfileProviderConfigSchema>;
+
+export const ProfileChannelInstanceSchema = z.object({
+  id: z.string().min(1),
+  kind: z.enum(["feishu", "telegram", "webhook"]),
+  enabled: z.boolean().default(true),
+  /** Environment variable names resolved from 0600 credentials.env (never plaintext secrets in profile.json). */
+  appIdEnv: z.string().min(1).optional(),
+  appSecretEnv: z.string().min(1).optional(),
+  botTokenEnv: z.string().min(1).optional(),
+  webhookSecretEnv: z.string().min(1).optional(),
+  ownerIdsEnv: z.string().min(1).optional(),
+  ownerIds: z.array(z.string().min(1)).default([]),
+  defaultBotId: z.string().min(1).optional(),
+});
+export type ProfileChannelInstance = z.infer<typeof ProfileChannelInstanceSchema>;
+
+export const ChannelRouteRuleSchema = z.object({
+  channelId: z.string().min(1).optional(),
+  conversationKey: z.string().min(1).optional(),
+  mentionPattern: z.string().min(1).optional(),
+  botId: z.string().min(1),
+});
+export type ChannelRouteRule = z.infer<typeof ChannelRouteRuleSchema>;
+
 export const NousProfileConfigSchema = z.object({
   schemaVersion: z.literal(1).default(1),
   profile: ProfileNameSchema,
@@ -34,18 +71,27 @@ export const NousProfileConfigSchema = z.object({
     host: z.string().min(1),
     port: z.number().int().min(1024).max(65535),
     webDistDir: z.string().min(1).optional(),
+    allowedOrigins: z.array(z.string().min(1)).default([]),
   }),
   node: z.object({
     nodeId: z.string().min(1),
     name: z.string().min(1),
     hubWsUrl: z.string().min(1),
     allowedRoots: z.array(z.string().min(1)).default([]),
+    providers: z.array(ProfileProviderConfigSchema).default([]),
   }),
   paths: NousProfilePathsSchema,
   channels: z.object({
     enabled: z.array(ChannelKindSchema).min(1),
     nonOwnerMode: z.enum(["read_only_l0", "ignore"]).default("read_only_l0"),
+    instances: z.array(ProfileChannelInstanceSchema).default([]),
+    routes: z.array(ChannelRouteRuleSchema).default([]),
   }),
+  knowledge: z
+    .object({
+      externalSkillDirs: z.array(z.string().min(1)).default([]),
+    })
+    .default({ externalSkillDirs: [] }),
   deployment: z.object({
     linuxUserUnit: z.string().min(1),
     macosLaunchAgentLabel: z.string().min(1),

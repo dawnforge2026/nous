@@ -10,8 +10,12 @@ import {
   Terminal,
 } from "lucide-react";
 import {
+  authenticateHubSession,
   defaultHubBaseUrl,
+  getHubApiToken,
+  HubApiError,
   hubFetch,
+  isCrossOriginHub,
   toWsUrl,
   type BotSummary,
   type NodeSummary,
@@ -70,6 +74,10 @@ export function App() {
   const [activeProfile, setActiveProfile] = useState<string>("default");
   const [desktopInfo, setDesktopInfo] = useState<DesktopRuntimeInfo | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [tokenInput, setTokenInput] = useState("");
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authEpoch, setAuthEpoch] = useState(0);
 
   const [nodes, setNodes] = useState<NodeSummary[]>([]);
   const [bots, setBots] = useState<BotSummary[]>([]);
@@ -110,16 +118,35 @@ export function App() {
         hubFetch<ObservatoryOverview>(hubUrl, "/api/v1/observatory"),
         hubFetch<{ drafts: SkillDraftRecord[] }>(hubUrl, "/api/v1/drafts"),
       ]);
+      setAuthRequired(false);
+      setAuthError(null);
       setNodes(nRes.nodes);
       setBots(bRes.bots);
       setSessions(sRes.sessions);
       setOverview(oRes);
       setDrafts(dRes.drafts);
       setSelectedSessionId((prev) => prev ?? sRes.sessions[0]?.id ?? null);
-    } catch {
-      // Hub may be restarting or unreachable
+    } catch (err) {
+      if (err instanceof HubApiError && err.status === 401) {
+        setAuthRequired(true);
+      }
     }
   }, [hubUrl]);
+
+  async function handleAuthSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!tokenInput.trim()) return;
+    setAuthError(null);
+    try {
+      await authenticateHubSession(hubUrl, tokenInput);
+      setTokenInput("");
+      setAuthRequired(false);
+      setAuthEpoch((n) => n + 1);
+      await refreshAll();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Authentication failed");
+    }
+  }
 
   useEffect(() => {
     void refreshAll();
@@ -144,13 +171,15 @@ export function App() {
 
   // Live Hub /ws/ui subscription for hot ephemeral deltas & durable state transitions
   useEffect(() => {
+    if (authRequired) return;
     let closed = false;
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
 
     const connect = () => {
       if (closed) return;
-      ws = new WebSocket(toWsUrl(hubUrl, "/ws/ui"));
+      const wsToken = isCrossOriginHub(hubUrl) ? getHubApiToken() : null;
+      ws = new WebSocket(toWsUrl(hubUrl, "/ws/ui", wsToken));
       ws.onopen = () => setWsConnected(true);
       ws.onclose = () => {
         setWsConnected(false);
@@ -209,7 +238,7 @@ export function App() {
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, [hubUrl, refreshAll]);
+  }, [hubUrl, refreshAll, authRequired, authEpoch]);
 
   const awaitingCount = sessions.filter((s) => s.status === "awaiting_approval").length;
   const proposedDrafts = drafts.filter((d) => d.status === "proposed").length;
@@ -328,6 +357,38 @@ export function App() {
             </button>
           </div>
         </header>
+
+        {authRequired && (
+          <form
+            id="hub-auth-form"
+            onSubmit={(e) => void handleAuthSubmit(e)}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              padding: "10px 20px",
+              borderBottom: "1px solid var(--border)",
+              background: "var(--bg-subtle)",
+            }}
+          >
+            <span style={{ fontSize: 12.5, fontWeight: 600 }}>Hub Auth Required:</span>
+            <input
+              id="hub-token-input"
+              type="password"
+              className="input mono"
+              placeholder="Paste NOUS_API_TOKEN (exchanged for HttpOnly session cookie)"
+              value={tokenInput}
+              onChange={(e) => setTokenInput(e.target.value)}
+              style={{ flex: 1, maxWidth: 420, fontSize: 12 }}
+            />
+            <button id="hub-token-submit" type="submit" className="btn btn-primary btn-sm">
+              Sign In
+            </button>
+            {authError && (
+              <span style={{ color: "var(--danger)", fontSize: 12 }}>{authError}</span>
+            )}
+          </form>
+        )}
 
         <section className="view-scroll">
           {tab === "sessions" && (

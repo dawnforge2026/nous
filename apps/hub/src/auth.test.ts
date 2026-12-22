@@ -1,3 +1,4 @@
+import WebSocket from "ws";
 import { describe, expect, it } from "vitest";
 import {
   createChallengeNonce,
@@ -6,6 +7,42 @@ import {
   signChallenge,
   verifyChallengeSignature,
 } from "./index.js";
+
+function expectWsRejected(
+  url: string,
+  headers?: Record<string, string>,
+): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url, { headers });
+    ws.on("unexpected-response", (_req, res) => {
+      resolve(res.statusCode ?? 0);
+      ws.terminate();
+    });
+    ws.on("open", () => {
+      ws.close();
+      reject(new Error(`Expected WebSocket ${url} to be rejected, but it opened`));
+    });
+    ws.on("error", () => {
+      // handled by unexpected-response
+    });
+  });
+}
+
+function connectWsAndReadFirst(
+  url: string,
+  headers?: Record<string, string>,
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url, { headers });
+    // Attach message listener BEFORE open (prevents immediate-frame race!)
+    ws.once("message", (raw) => {
+      const parsed = JSON.parse(raw.toString("utf-8")) as Record<string, unknown>;
+      ws.close();
+      resolve(parsed);
+    });
+    ws.once("error", reject);
+  });
+}
 
 describe("@nous/hub", () => {
   it("generates Ed25519 keypairs, signs challenges, and rejects tampered signatures or wrong nodes", () => {
@@ -21,15 +58,117 @@ describe("@nous/hub", () => {
     expect(verifyChallengeSignature(nonce, "node-mac-1", sig, otherKeys.publicKeyPem)).toBe(false);
   });
 
-  it("starts and stops HubServer cleanly and serves /health", async () => {
-    const hub = new HubServer({ dbPath: ":memory:" });
+  it("enforces minimal /health, mandatory Bearer & HttpOnly cookie auth on /api/v1/* and /ws/ui, and strict CORS allowlist", async () => {
+    const hub = new HubServer({
+      dbPath: ":memory:",
+      apiToken: "nous_test_secret_token_12345",
+      allowedOrigins: ["http://192.168.10.20:8787"],
+    });
     const info = await hub.start();
+    const wsUiUrl = info.baseUrl.replace(/^http:/, "ws:") + "/ws/ui";
+
     try {
-      const res = await fetch(`${info.baseUrl}/health`);
-      expect(res.status).toBe(200);
-      const body = (await res.json()) as { ok: boolean; connectedNodes: string[] };
-      expect(body.ok).toBe(true);
-      expect(body.connectedNodes).toEqual([]);
+      // 1. Minimal /health (zero topology leak)
+      const healthRes = await fetch(`${info.baseUrl}/health`);
+      expect(healthRes.status).toBe(200);
+      const healthBody = (await healthRes.json()) as Record<string, unknown>;
+      expect(healthBody.ok).toBe(true);
+      expect(typeof healthBody.timestamp).toBe("number");
+      expect(healthBody.connectedNodes).toBeUndefined();
+      expect(healthBody.channels).toBeUndefined();
+
+      // 2. Unauthenticated HTTP control endpoints -> 401
+      const unauthNodes = await fetch(`${info.baseUrl}/api/v1/nodes`);
+      expect(unauthNodes.status).toBe(401);
+
+      const unauthExec = await fetch(`${info.baseUrl}/api/v1/nodes/n1/exec`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ command: "echo", args: ["hi"], cwd: process.cwd() }),
+      });
+      expect(unauthExec.status).toBe(401);
+
+      // 3. Unauthenticated WS /ws/ui -> 401
+      const wsUnauthStatus = await expectWsRejected(wsUiUrl);
+      expect(wsUnauthStatus).toBe(401);
+
+      // 4. Evil Origin rejected by strict CORS & WS Origin guard
+      const evilPreflight = await fetch(`${info.baseUrl}/api/v1/nodes`, {
+        method: "OPTIONS",
+        headers: { origin: "https://evil-attacker.example" },
+      });
+      expect(evilPreflight.status).toBe(403);
+      expect(evilPreflight.headers.get("access-control-allow-origin")).toBeNull();
+
+      const evilGet = await fetch(`${info.baseUrl}/api/v1/nodes`, {
+        headers: {
+          origin: "https://evil-attacker.example",
+          authorization: `Bearer ${hub.apiToken}`,
+        },
+      });
+      expect(evilGet.headers.get("access-control-allow-origin")).toBeNull();
+
+      const wsEvilOrigin = await expectWsRejected(wsUiUrl, {
+        origin: "https://evil-attacker.example",
+        authorization: `Bearer ${hub.apiToken}`,
+      });
+      expect(wsEvilOrigin).toBe(403);
+
+      // 5. Trusted Origins allowed (loopback, tauri://localhost, explicit allowedOrigins)
+      const allowedPreflight = await fetch(`${info.baseUrl}/api/v1/nodes`, {
+        method: "OPTIONS",
+        headers: { origin: "http://192.168.10.20:8787" },
+      });
+      expect(allowedPreflight.status).toBe(204);
+      expect(allowedPreflight.headers.get("access-control-allow-origin")).toBe(
+        "http://192.168.10.20:8787",
+      );
+
+      const tauriPreflight = await fetch(`${info.baseUrl}/api/v1/nodes`, {
+        method: "OPTIONS",
+        headers: { origin: "tauri://localhost" },
+      });
+      expect(tauriPreflight.status).toBe(204);
+      expect(tauriPreflight.headers.get("access-control-allow-origin")).toBe("tauri://localhost");
+
+      // 6. Bearer Token auth succeeds on HTTP + WS
+      const authedNodes = await fetch(`${info.baseUrl}/api/v1/nodes`, {
+        headers: { authorization: `Bearer ${hub.apiToken}` },
+      });
+      expect(authedNodes.status).toBe(200);
+
+      const wsHello = await connectWsAndReadFirst(wsUiUrl, {
+        authorization: `Bearer ${hub.apiToken}`,
+      });
+      expect(wsHello.scope).toBe("system");
+
+      // 7. One-time Token -> HttpOnly Session Cookie exchange works on HTTP + WS
+      const badLogin = await fetch(`${info.baseUrl}/api/v1/auth/session`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: "wrong-token" }),
+      });
+      expect(badLogin.status).toBe(401);
+
+      const goodLogin = await fetch(`${info.baseUrl}/api/v1/auth/session`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: hub.apiToken }),
+      });
+      expect(goodLogin.status).toBe(200);
+      const setCookie = goodLogin.headers.get("set-cookie") ?? "";
+      expect(setCookie).toContain("nous_session=");
+      expect(setCookie).toContain("HttpOnly");
+      expect(setCookie).toContain("SameSite=Strict");
+
+      const cookiePair = setCookie.split(";")[0]!;
+      const cookieNodes = await fetch(`${info.baseUrl}/api/v1/nodes`, {
+        headers: { cookie: cookiePair },
+      });
+      expect(cookieNodes.status).toBe(200);
+
+      const wsCookieHello = await connectWsAndReadFirst(wsUiUrl, { cookie: cookiePair });
+      expect(wsCookieHello.scope).toBe("system");
     } finally {
       await hub.stop();
     }

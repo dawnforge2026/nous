@@ -2,9 +2,11 @@ import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildCli } from "./index.js";
+import { buildCli, startAllInOneRuntime } from "./index.js";
 import {
+  buildConfiguredChannelAdapters,
   initProfile,
+  loadCredentialsEnvFile,
   renderDeploymentArtifact,
   validateProfilesIsolation,
 } from "./profiles.js";
@@ -156,5 +158,90 @@ describe("@nous/cli", () => {
     expect(windows.content).toContain("<LogonType>InteractiveToken</LogonType>");
     expect(windows.content).toContain("<RunLevel>LeastPrivilege</RunLevel>");
     expect(windows.content).not.toContain("Session 0");
+
+    // Verify work and home profiles generate distinct NOUS_API_TOKEN values in 0600 credentials.env
+    const workCreds = loadCredentialsEnvFile(work.profile.paths.credentialsFile);
+    const homeCreds = loadCredentialsEnvFile(home.profile.paths.credentialsFile);
+    expect(workCreds.NOUS_API_TOKEN).toMatch(/^nous_[a-f0-9]{48}$/);
+    expect(homeCreds.NOUS_API_TOKEN).toMatch(/^nous_[a-f0-9]{48}$/);
+    expect(workCreds.NOUS_API_TOKEN).not.toBe(homeCreds.NOUS_API_TOKEN);
+  });
+
+  it("wires real ACP providers, 0600 credentials auth, and optional declarative channels in startAllInOneRuntime", async () => {
+    const baseDir = join(tmpdir(), `nous-cli-aio-${Date.now()}`);
+    dirs.push(baseDir);
+
+    const work = initProfile({ profile: "work", baseDir });
+    const creds = loadCredentialsEnvFile(work.profile.paths.credentialsFile);
+    expect(creds.NOUS_API_TOKEN).toBeTruthy();
+
+    // 1. Default profile (zero declarative channel instances -> zero channels registered, zero intrusion)
+    const runtime = await startAllInOneRuntime({
+      profile: "work",
+      profilesRoot: baseDir,
+      port: 0,
+      lookupExecutable: (name) => {
+        if (name === "agy") return "/opt/bin/agy";
+        if (name === "codex-acp") return "/opt/bin/codex-acp";
+        return null;
+      },
+      customProviders: [{ id: "local-mock", command: process.execPath, args: ["-v"] }],
+    });
+
+    try {
+      expect(runtime.channelsRegistered).toEqual([]);
+      expect(runtime.providers).toEqual(["agy-acp", "codex-acp", "local-mock"]);
+
+      // Unauthenticated GET /api/v1/nodes -> 401
+      const unauth = await fetch(`${runtime.info.baseUrl}/api/v1/nodes`);
+      expect(unauth.status).toBe(401);
+
+      // Authenticated with 0600 credentials.env NOUS_API_TOKEN -> 200 with real ACP providers!
+      const authed = await fetch(`${runtime.info.baseUrl}/api/v1/nodes`, {
+        headers: { authorization: `Bearer ${creds.NOUS_API_TOKEN}` },
+      });
+      expect(authed.status).toBe(200);
+      const body = (await authed.json()) as {
+        nodes: Array<{ id: string; capabilities: { acpProviders: string[] } }>;
+      };
+      expect(body.nodes).toHaveLength(1);
+      expect(body.nodes[0]?.capabilities.acpProviders).toEqual([
+        "agy-acp",
+        "codex-acp",
+        "local-mock",
+      ]);
+    } finally {
+      await runtime.stop();
+    }
+
+    // 2. Declarative channel instance wiring: enabled webhook loads cleanly when secret exists
+    const profileWithWebhook = {
+      ...work.profile,
+      channels: {
+        ...work.profile.channels,
+        instances: [
+          {
+            id: "wh-ops",
+            kind: "webhook" as const,
+            enabled: true,
+            webhookSecretEnv: "OPS_WEBHOOK_SECRET",
+            ownerIds: ["ops-bot"],
+          },
+          {
+            id: "feishu-unconfigured",
+            kind: "feishu" as const,
+            enabled: true,
+            ownerIds: [],
+          },
+        ],
+      },
+    };
+    const built = buildConfiguredChannelAdapters(profileWithWebhook, {
+      OPS_WEBHOOK_SECRET: "whsec-test-123",
+    });
+    expect(built.adapters.map((a) => a.id)).toEqual(["wh-ops"]);
+    expect(built.skipped).toEqual([
+      { id: "feishu-unconfigured", reason: "missing_feishu_credentials" },
+    ]);
   });
 });

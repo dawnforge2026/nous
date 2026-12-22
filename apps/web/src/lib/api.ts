@@ -98,10 +98,69 @@ export function defaultHubBaseUrl(): string {
   return "http://127.0.0.1:8787";
 }
 
-export function toWsUrl(baseUrl: string, path: string): string {
+export class HubApiError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "HubApiError";
+  }
+}
+
+let inMemoryHubToken: string | null = null;
+const TOKEN_STORAGE_KEY = "nous_hub_api_token";
+
+export function getHubApiToken(): string | null {
+  if (inMemoryHubToken) return inMemoryHubToken;
+  if (typeof window !== "undefined") {
+    try {
+      const stored = window.sessionStorage.getItem(TOKEN_STORAGE_KEY);
+      if (stored) {
+        inMemoryHubToken = stored;
+        return stored;
+      }
+    } catch {
+      // sessionStorage may be unavailable
+    }
+  }
+  return null;
+}
+
+export function setHubApiToken(token: string | null): void {
+  const clean = token?.trim() || null;
+  inMemoryHubToken = clean;
+  if (typeof window !== "undefined") {
+    try {
+      if (clean) {
+        window.sessionStorage.setItem(TOKEN_STORAGE_KEY, clean);
+      } else {
+        window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function isCrossOriginHub(baseUrl: string): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return new URL(baseUrl).origin !== window.location.origin;
+  } catch {
+    return true;
+  }
+}
+
+export function toWsUrl(baseUrl: string, path: string, token?: string | null): string {
   const clean = baseUrl.replace(/\/$/, "");
   const wsBase = clean.replace(/^https:/, "wss:").replace(/^http:/, "ws:");
-  return `${wsBase}${path.startsWith("/") ? path : `/${path}`}`;
+  const fullPath = path.startsWith("/") ? path : `/${path}`;
+  if (token?.trim()) {
+    const sep = fullPath.includes("?") ? "&" : "?";
+    return `${wsBase}${fullPath}${sep}token=${encodeURIComponent(token.trim())}`;
+  }
+  return `${wsBase}${fullPath}`;
 }
 
 /**
@@ -155,15 +214,40 @@ export function parseUnifiedDiff(rawDiff: string): DiffLine[] {
   return result;
 }
 
+/**
+ * Exchanges a Hub API token for an HttpOnly SameSite=Strict session cookie.
+ * Keeps token in session memory only when talking cross-origin (e.g. Tauri desktop / dev server).
+ */
+export async function authenticateHubSession(baseUrl: string, token: string): Promise<void> {
+  const clean = token.trim();
+  const res = await fetch(`${baseUrl.replace(/\/$/, "")}/api/v1/auth/session`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ token: clean }),
+  });
+  if (!res.ok) {
+    throw new HubApiError(res.status, "Invalid Hub API token");
+  }
+  if (isCrossOriginHub(baseUrl)) {
+    setHubApiToken(clean);
+  } else {
+    setHubApiToken(null);
+  }
+}
+
 export async function hubFetch<T>(
   baseUrl: string,
   path: string,
   init?: RequestInit,
 ): Promise<T> {
+  const token = getHubApiToken();
   const res = await fetch(`${baseUrl.replace(/\/$/, "")}${path}`, {
     ...init,
+    credentials: "include",
     headers: {
       "content-type": "application/json",
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
       ...(init?.headers ?? {}),
     },
   });
@@ -176,7 +260,7 @@ export async function hubFetch<T>(
   }
   if (!res.ok) {
     const errObj = json as { message?: string; error?: string };
-    throw new Error(errObj.message ?? errObj.error ?? `HTTP ${res.status}`);
+    throw new HubApiError(res.status, errObj.message ?? errObj.error ?? `HTTP ${res.status}`);
   }
   return json as T;
 }

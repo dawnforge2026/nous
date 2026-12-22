@@ -36,7 +36,10 @@ export interface ArtifactBridge {
 export class HttpArtifactBridge implements ArtifactBridge {
   private readonly tokens = new Map<string, string>();
 
-  constructor(private readonly hubBaseUrl: string) {}
+  constructor(
+    private readonly hubBaseUrl: string,
+    private readonly apiToken?: string,
+  ) {}
 
   public async upload(params: {
     data: Buffer;
@@ -47,6 +50,7 @@ export class HttpArtifactBridge implements ArtifactBridge {
     const headers: Record<string, string> = {
       "content-type": params.mimeType,
     };
+    if (this.apiToken) headers.authorization = `Bearer ${this.apiToken}`;
     if (params.sessionId) headers["x-session-id"] = params.sessionId;
     if (params.filename) headers["x-filename"] = params.filename;
 

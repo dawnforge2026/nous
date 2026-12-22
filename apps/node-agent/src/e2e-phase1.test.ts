@@ -108,8 +108,12 @@ describe("Phase 1 End-to-End: Hub <-> Outbound Ed25519 NodeAgent <-> ACP + L2 + 
     await agent.start();
     cleanups.push(() => agent.stop());
 
+    const authHeaders = { authorization: `Bearer ${hub.apiToken}` };
+
     // Verify node is online via Hub HTTP API
-    const nodesRes = (await (await fetch(`${hubInfo.baseUrl}/api/v1/nodes`)).json()) as {
+    const nodesRes = (await (
+      await fetch(`${hubInfo.baseUrl}/api/v1/nodes`, { headers: authHeaders })
+    ).json()) as {
       nodes: Array<{ id: string; status: string }>;
     };
     expect(nodesRes.nodes.find((n) => n.id === "node-e2e-1")?.status).toBe("online");
@@ -118,7 +122,7 @@ describe("Phase 1 End-to-End: Hub <-> Outbound Ed25519 NodeAgent <-> ACP + L2 + 
     const botRes = (await (
       await fetch(`${hubInfo.baseUrl}/api/v1/bots`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...authHeaders },
         body: JSON.stringify({
           name: "e2e-bot",
           defaultNodeId: "node-e2e-1",
@@ -132,7 +136,7 @@ describe("Phase 1 End-to-End: Hub <-> Outbound Ed25519 NodeAgent <-> ACP + L2 + 
     const sessRes = (await (
       await fetch(`${hubInfo.baseUrl}/api/v1/sessions`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...authHeaders },
         body: JSON.stringify({ botId: botRes.bot.id }),
       })
     ).json()) as { session: { id: string } };
@@ -147,6 +151,7 @@ describe("Phase 1 End-to-End: Hub <-> Outbound Ed25519 NodeAgent <-> ACP + L2 + 
           "content-type": "application/json",
           "idempotency-key": "e2e-turn-1",
           "x-caller-id": "e2e-test",
+          ...authHeaders,
         },
         body: JSON.stringify({
           userPrompt: "Push feature branch 飞书审批验证",
@@ -165,6 +170,7 @@ describe("Phase 1 End-to-End: Hub <-> Outbound Ed25519 NodeAgent <-> ACP + L2 + 
           "content-type": "application/json",
           "idempotency-key": "e2e-turn-1",
           "x-caller-id": "e2e-test",
+          ...authHeaders,
         },
         body: JSON.stringify({
           userPrompt: "Push feature branch 飞书审批验证",
@@ -187,7 +193,7 @@ describe("Phase 1 End-to-End: Hub <-> Outbound Ed25519 NodeAgent <-> ACP + L2 + 
     // Approve over Hub REST API -> control lane pushes resolution over WS -> ACP completes -> Checkpoint written!
     const approveHttp = await fetch(`${hubInfo.baseUrl}/api/v1/approvals/${approvalReq.approvalId}/resolve`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...authHeaders },
       body: JSON.stringify({
         sessionId,
         decision: "allow_once",
@@ -209,7 +215,9 @@ describe("Phase 1 End-to-End: Hub <-> Outbound Ed25519 NodeAgent <-> ACP + L2 + 
 
     // 6. Bilingual Chinese FTS5 search over HTTP API
     const searchRes = (await (
-      await fetch(`${hubInfo.baseUrl}/api/v1/search?q=${encodeURIComponent("飞书审批")}`)
+      await fetch(`${hubInfo.baseUrl}/api/v1/search?q=${encodeURIComponent("飞书审批")}`, {
+        headers: authHeaders,
+      })
     ).json()) as { hits: Array<{ sessionId: string }> };
     expect(searchRes.hits.some((h) => h.sessionId === sessionId)).toBe(true);
 
@@ -217,7 +225,7 @@ describe("Phase 1 End-to-End: Hub <-> Outbound Ed25519 NodeAgent <-> ACP + L2 + 
     const execRes = (await (
       await fetch(`${hubInfo.baseUrl}/api/v1/nodes/node-e2e-1/exec`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...authHeaders },
         body: JSON.stringify({
           command: process.execPath,
           args: ["-e", "console.log('REMOTE_EXEC_OK')"],
@@ -233,7 +241,7 @@ describe("Phase 1 End-to-End: Hub <-> Outbound Ed25519 NodeAgent <-> ACP + L2 + 
     const artRes = (await (
       await fetch(`${hubInfo.baseUrl}/api/v1/artifacts`, {
         method: "POST",
-        headers: { "content-type": "text/plain", "x-session-id": sessionId },
+        headers: { "content-type": "text/plain", "x-session-id": sessionId, ...authHeaders },
         body: "screenshot-payload-bytes",
       })
     ).json()) as { artifact: { id: string }; downloadUrl: string };

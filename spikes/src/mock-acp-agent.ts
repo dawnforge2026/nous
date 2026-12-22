@@ -5,25 +5,85 @@ import { Readable, Writable } from "node:stream";
 interface SessionState {
   abort: AbortController | null;
   mcpServers: acp.McpServer[];
+  model: string;
+  effort: string;
+  systemPrompt: string | null;
+  turnCount: number;
+  resumed: boolean;
+  steers: string[];
+  onSteer: ((text: string) => void) | null;
 }
 
 const sessions = new Map<string, SessionState>();
+const nativeSystemPrompt = process.env.MOCK_NATIVE_SYSTEM_PROMPT === "1";
+
+function buildConfigOptions(model: string, effort: string): acp.SessionConfigOption[] {
+  return [
+    {
+      type: "select",
+      id: "model",
+      name: "Model",
+      category: "model",
+      currentValue: model,
+      options: [
+        { value: "mock-v1", name: "Mock v1" },
+        { value: "gpt-5.4", name: "GPT-5.4" },
+        { value: "claude-opus-4-6", name: "Claude Opus 4.6" },
+        { value: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+      ],
+    },
+    {
+      type: "select",
+      id: "effort",
+      name: "Reasoning Effort",
+      category: "thought_level",
+      currentValue: effort,
+      options: [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+        { value: "xhigh", name: "Extra High" },
+      ],
+    },
+  ];
+}
+
+function extractNativeSystemPrompt(params: Record<string, unknown>): string | null {
+  const sp = params.systemPrompt as
+    | { content?: Array<{ type?: string; text?: string }> }
+    | null
+    | undefined;
+  if (!sp?.content || !Array.isArray(sp.content)) return null;
+  const text = sp.content
+    .filter((b) => b.type === "text" && typeof b.text === "string")
+    .map((b) => b.text!)
+    .join("\n");
+  return text || null;
+}
 
 const input = Writable.toWeb(process.stdout);
 const output = Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>;
 const stream = acp.ndJsonStream(input, output);
 
 await acp
-  .agent({ name: "nous-spike-mock-agent", version: "0.2.0" })
+  .agent({ name: "nous-spike-mock-agent", version: "0.4.2" })
   .onRequest(acp.methods.agent.initialize, async () => ({
     protocolVersion: acp.PROTOCOL_VERSION,
     agentCapabilities: {
       loadSession: true,
       mcpCapabilities: { http: true },
+      sessionCapabilities: {
+        resume: {},
+        ...(nativeSystemPrompt ? { systemPrompt: {} } : {}),
+      } as acp.SessionCapabilities,
     },
     agentInfo: {
       name: "nous-spike-mock-agent",
-      version: "0.2.0",
+      version: "0.4.2",
+    },
+    _meta: {
+      steering: { supported: true },
+      supportsConfigOptions: true,
     },
   }))
   .onRequest(acp.methods.agent.session.new, async (ctx) => {
@@ -31,9 +91,101 @@ await acp
       throw acp.RequestError.invalidParams({ cwd: ctx.params.cwd }, "cwd must be absolute");
     }
     const sessionId = `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-    sessions.set(sessionId, { abort: null, mcpServers: ctx.params.mcpServers ?? [] });
-    return { sessionId };
+    const sp = extractNativeSystemPrompt(ctx.params as unknown as Record<string, unknown>);
+    const state: SessionState = {
+      abort: null,
+      mcpServers: ctx.params.mcpServers ?? [],
+      model: "mock-v1",
+      effort: "medium",
+      systemPrompt: sp,
+      turnCount: 0,
+      resumed: false,
+      steers: [],
+      onSteer: null,
+    };
+    sessions.set(sessionId, state);
+    return {
+      sessionId,
+      configOptions: buildConfigOptions(state.model, state.effort),
+    };
   })
+  .onRequest(acp.methods.agent.session.resume, async (ctx) => {
+    const existing = sessions.get(ctx.params.sessionId);
+    const sp = extractNativeSystemPrompt(ctx.params as unknown as Record<string, unknown>);
+    const state: SessionState = existing ?? {
+      abort: null,
+      mcpServers: ctx.params.mcpServers ?? [],
+      model: "mock-v1",
+      effort: "medium",
+      systemPrompt: sp,
+      turnCount: 1,
+      resumed: true,
+      steers: [],
+      onSteer: null,
+    };
+    state.resumed = true;
+    if (ctx.params.mcpServers?.length) state.mcpServers = ctx.params.mcpServers;
+    if (sp) state.systemPrompt = sp;
+    sessions.set(ctx.params.sessionId, state);
+    return {
+      configOptions: buildConfigOptions(state.model, state.effort),
+    };
+  })
+  .onRequest(acp.methods.agent.session.load, async (ctx) => {
+    const existing = sessions.get(ctx.params.sessionId);
+    const sp = extractNativeSystemPrompt(ctx.params as unknown as Record<string, unknown>);
+    const state: SessionState = existing ?? {
+      abort: null,
+      mcpServers: ctx.params.mcpServers ?? [],
+      model: "mock-v1",
+      effort: "medium",
+      systemPrompt: sp,
+      turnCount: 1,
+      resumed: true,
+      steers: [],
+      onSteer: null,
+    };
+    state.resumed = true;
+    if (ctx.params.mcpServers?.length) state.mcpServers = ctx.params.mcpServers;
+    if (sp) state.systemPrompt = sp;
+    sessions.set(ctx.params.sessionId, state);
+    return {
+      configOptions: buildConfigOptions(state.model, state.effort),
+    };
+  })
+  .onRequest(acp.methods.agent.session.setConfigOption, async (ctx) => {
+    const s = sessions.get(ctx.params.sessionId);
+    if (!s) throw acp.RequestError.invalidParams({}, "unknown session");
+    if (ctx.params.configId === "model" && typeof ctx.params.value === "string") {
+      s.model = ctx.params.value;
+    } else if (ctx.params.configId === "effort" && typeof ctx.params.value === "string") {
+      s.effort = ctx.params.value;
+    }
+    return {
+      configOptions: buildConfigOptions(s.model, s.effort),
+    };
+  })
+  .onNotification(
+    "session/steer",
+    (raw) => raw as { sessionId?: string; text?: string; prompt?: Array<{ type?: string; text?: string }> },
+    async (ctx) => {
+      const sid = ctx.params.sessionId;
+      if (!sid) return;
+      const s = sessions.get(sid);
+      if (!s) return;
+      const steerText =
+        ctx.params.text ??
+        ctx.params.prompt
+          ?.filter((b) => b.type === "text" && typeof b.text === "string")
+          .map((b) => b.text!)
+          .join("\n") ??
+        "";
+      if (steerText) {
+        s.steers.push(steerText);
+        s.onSteer?.(steerText);
+      }
+    },
+  )
   .onNotification(acp.methods.agent.session.cancel, async (ctx) => {
     const s = sessions.get(ctx.params.sessionId);
     s?.abort?.abort();
@@ -44,17 +196,32 @@ await acp
 
     const abort = new AbortController();
     s.abort = abort;
+    s.turnCount += 1;
 
     const promptText = ctx.params.prompt
       .filter((b): b is Extract<typeof b, { type: "text" }> => b.type === "text")
       .map((b) => b.text)
       .join("\n");
 
+    // Detect fallback <system_instructions> block if native systemPrompt was not used
+    const sysMatch = /<system_instructions>\n([\s\S]*?)\n<\/system_instructions>/.exec(promptText);
+    if (sysMatch?.[1] && !s.systemPrompt) {
+      s.systemPrompt = sysMatch[1];
+    }
+
     const emit = (update: acp.SessionUpdate) =>
       ctx.client.notify(acp.methods.client.session.update, {
         sessionId: ctx.params.sessionId,
         update,
       });
+
+    const usageMeta = {
+      usage: {
+        inputTokens: 1000 + s.turnCount * 200,
+        cachedReadTokens: s.turnCount > 1 ? 800 : 200,
+        outputTokens: 150,
+      },
+    };
 
     await emit({
       sessionUpdate: "agent_thought_chunk",
@@ -66,18 +233,86 @@ await acp
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text: "Starting long task..." },
       });
-      await new Promise<void>((resolve) => {
-        const t = setTimeout(resolve, 5000);
+      await new Promise<void>((resolveWait) => {
+        const t = setTimeout(resolveWait, 5000);
         abort.signal.addEventListener("abort", () => {
           clearTimeout(t);
-          resolve();
+          resolveWait();
         });
       });
       return { stopReason: abort.signal.aborted ? "cancelled" : "end_turn" };
     }
 
+    if (promptText.includes("[STEER_TEST]")) {
+      await emit({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Running task; awaiting live steer..." },
+      });
+      const steerText = await new Promise<string | null>((resolveSteer) => {
+        if (s.steers.length > 0) {
+          resolveSteer(s.steers[s.steers.length - 1]!);
+          return;
+        }
+        const t = setTimeout(() => {
+          s.onSteer = null;
+          resolveSteer(null);
+        }, 5000);
+        s.onSteer = (txt) => {
+          clearTimeout(t);
+          s.onSteer = null;
+          resolveSteer(txt);
+        };
+        abort.signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(t);
+            s.onSteer = null;
+            resolveSteer(null);
+          },
+          { once: true },
+        );
+      });
+      if (abort.signal.aborted) {
+        return { stopReason: "cancelled" };
+      }
+      await emit({
+        sessionUpdate: "agent_message_chunk",
+        content: {
+          type: "text",
+          text: steerText ? ` | STEER_APPLIED:${steerText}` : " | NO_STEER",
+        },
+      });
+      return { stopReason: "end_turn", _meta: usageMeta };
+    }
+
+    if (promptText.includes("[INSPECT_STATE]")) {
+      await emit({
+        sessionUpdate: "usage_update",
+        used: usageMeta.usage.inputTokens,
+        size: 128000,
+        _meta: usageMeta.usage,
+      });
+      await emit({
+        sessionUpdate: "agent_message_chunk",
+        content: {
+          type: "text",
+          text: JSON.stringify({
+            pid: process.pid,
+            sessionId: ctx.params.sessionId,
+            turnCount: s.turnCount,
+            resumed: s.resumed,
+            model: s.model,
+            effort: s.effort,
+            systemPrompt: s.systemPrompt,
+            hasFallbackSystemBlock: Boolean(sysMatch),
+          }),
+        },
+      });
+      return { stopReason: "end_turn", _meta: usageMeta };
+    }
+
     if (promptText.includes("[CHECK_ENV]")) {
-      const leaked = ["FEISHU_APP_SECRET", "TELEGRAM_BOT_TOKEN", "GITHUB_TOKEN", "NOUS_HUB_SECRET"].filter(
+      const leaked = ["FEISHU_APP_SECRET", "TELEGRAM_BOT_TOKEN", "GITHUB_TOKEN", "NOUS_HUB_SECRET", "NOUS_API_TOKEN"].filter(
         (k) => Boolean(process.env[k]),
       );
       await emit({
@@ -90,7 +325,7 @@ await acp
           }),
         },
       });
-      return { stopReason: "end_turn" };
+      return { stopReason: "end_turn", _meta: usageMeta };
     }
 
     const mcpMatch = /\[MCP_CALL:([^|\]]+)\|([^\]]+)\]/.exec(promptText);
@@ -105,7 +340,7 @@ await acp
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: "MCP_ERROR: nous-hub server not injected" },
         });
-        return { stopReason: "end_turn" };
+        return { stopReason: "end_turn", _meta: usageMeta };
       }
       const headers: Record<string, string> = { "content-type": "application/json" };
       for (const h of hubMcp.headers) {
@@ -132,7 +367,7 @@ await acp
           text: `MCP_RESULT(${json.result?.isError ? "ERR" : "OK"}): ${mcpText}`,
         },
       });
-      return { stopReason: "end_turn" };
+      return { stopReason: "end_turn", _meta: usageMeta };
     }
 
     if (promptText.includes("[EMIT_FRICTION]")) {
@@ -151,7 +386,7 @@ await acp
           ].join("\n"),
         },
       });
-      return { stopReason: "end_turn" };
+      return { stopReason: "end_turn", _meta: usageMeta };
     }
 
     const plainMatch = /\[PLAIN_REPLY:([^\]]+)\]/.exec(promptText);
@@ -160,7 +395,7 @@ await acp
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text: plainMatch[1]! },
       });
-      return { stopReason: "end_turn" };
+      return { stopReason: "end_turn", _meta: usageMeta };
     }
 
     const command = promptText.includes("FORCE_PUSH")
@@ -216,6 +451,6 @@ await acp
       },
     });
 
-    return { stopReason: "end_turn" };
+    return { stopReason: "end_turn", _meta: usageMeta };
   })
   .connect(stream);

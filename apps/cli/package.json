@@ -13,11 +13,16 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@nous/channel-feishu": "workspace:*",
+    "@nous/channel-sdk": "workspace:*",
+    "@nous/channel-telegram": "workspace:*",
+    "@nous/channel-webhook": "workspace:*",
     "@nous/core-engine": "workspace:*",
     "@nous/hub": "workspace:*",
     "@nous/node-agent": "workspace:*",
     "@nous/node-runtimes": "workspace:*",
     "@nous/protocol": "workspace:*",
+    "@nous/provider-acp": "workspace:*",
     "commander": "^13.1.0"
   }
 }

@@ -55,7 +55,17 @@ import {
   type SkillDraft,
   type WirePriority,
 } from "@nous/protocol";
-import { createChallengeNonce, verifyChallengeSignature } from "./auth.js";
+import {
+  createChallengeNonce,
+  extractBearerToken,
+  generateApiToken,
+  parseCookieValue,
+  SESSION_COOKIE_NAME,
+  signSessionCookie,
+  timingSafeTokenEqual,
+  verifyChallengeSignature,
+  verifySessionCookie,
+} from "./auth.js";
 import { ControlledToolGateway } from "./controlled-tools.js";
 
 const STATIC_MIME: Record<string, string> = {
@@ -79,6 +89,10 @@ export interface HubServerOptions {
   /** Optional directory containing built `apps/web/dist` PWA static bundle. */
   webDistDir?: string;
   hmacSecret?: string;
+  /** Hub control-plane API Bearer token (defaults to NOUS_API_TOKEN or auto-generated secret). */
+  apiToken?: string;
+  /** Additional trusted browser Origins allowed by strict CORS & WebSocket checks. */
+  allowedOrigins?: string[];
   /** Trusted node public keys (nodeId -> PEM). If allowAutoEnroll=true, new nodes enroll on first signed handshake. */
   trustedNodeKeys?: Record<string, string>;
   allowAutoEnroll?: boolean;
@@ -125,6 +139,7 @@ export class HubServer {
   public readonly tools: ControlledToolGateway;
   public readonly cron: HubCronScheduler;
   public readonly app: Hono;
+  public readonly apiToken: string;
 
   private server: ServerType | null = null;
   private wss: WebSocketServer | null = null;
@@ -141,6 +156,8 @@ export class HubServer {
   private readonly defaultCwd?: string;
   private readonly defaultUseSandbox: boolean;
   private readonly webDistDir?: string;
+  private readonly cookieSecret: string;
+  private readonly extraAllowedOrigins: Set<string>;
   private readonly unsubscribeBus: () => void;
   private readonly unsubscribeUiEphemeral: () => void;
   private readonly unsubscribeUiDurable: () => void;
@@ -157,6 +174,11 @@ export class HubServer {
     this.webDistDir = opts.webDistDir ? resolve(opts.webDistDir) : undefined;
 
     const hmacSecret = opts.hmacSecret ?? randomUUID();
+    this.apiToken = opts.apiToken ?? process.env.NOUS_API_TOKEN ?? generateApiToken();
+    this.cookieSecret = `${hmacSecret}:nous-session-cookie`;
+    this.extraAllowedOrigins = new Set(
+      (opts.allowedOrigins ?? []).map((o) => o.trim().replace(/\/$/, "").toLowerCase()).filter(Boolean),
+    );
 
     this.coreDb = new CoreDatabase(opts.dbPath);
     this.eventBus = new CoreEventBus();
@@ -290,6 +312,51 @@ export class HubServer {
     this.channels.register(adapter);
   }
 
+  private isOriginAllowed(origin: string): boolean {
+    const norm = origin.trim().replace(/\/$/, "").toLowerCase();
+    if (!norm) return false;
+    if (this.extraAllowedOrigins.has(norm)) return true;
+    const port = this.boundPort || this.requestedPort;
+    const defaults = new Set<string>([
+      "tauri://localhost",
+      "http://tauri.localhost",
+      "https://tauri.localhost",
+    ]);
+    if (port > 0) {
+      defaults.add(`http://127.0.0.1:${port}`);
+      defaults.add(`http://localhost:${port}`);
+      defaults.add(`http://${this.host.toLowerCase()}:${port}`);
+    }
+    return defaults.has(norm);
+  }
+
+  private isControlRequestAuthorized(
+    headers: { authorization?: string; cookie?: string },
+    queryToken?: string | null,
+  ): boolean {
+    const bearer = extractBearerToken(headers.authorization);
+    if (bearer && timingSafeTokenEqual(bearer, this.apiToken)) {
+      return true;
+    }
+    const cookieVal = parseCookieValue(headers.cookie, SESSION_COOKIE_NAME);
+    if (cookieVal && verifySessionCookie(this.cookieSecret, cookieVal)) {
+      return true;
+    }
+    if (queryToken && timingSafeTokenEqual(queryToken, this.apiToken)) {
+      return true;
+    }
+    return false;
+  }
+
+  private rejectUpgrade(socket: import("node:stream").Duplex, status: 401 | 403, error: string): void {
+    const statusText = status === 401 ? "Unauthorized" : "Forbidden";
+    const body = JSON.stringify({ error });
+    socket.write(
+      `HTTP/1.1 ${status} ${statusText}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+    );
+    socket.destroy();
+  }
+
   public async start(): Promise<{ host: string; port: number; wsNodeUrl: string; baseUrl: string }> {
     if (this.server) {
       return { host: this.host, port: this.boundPort, wsNodeUrl: this.wsNodeUrl, baseUrl: this.baseUrl };
@@ -323,7 +390,24 @@ export class HubServer {
         return;
       }
 
+      const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+      if (origin && !this.isOriginAllowed(origin)) {
+        this.rejectUpgrade(socket, 403, "CORS_ORIGIN_DENIED");
+        return;
+      }
+
       if (urlPath === "/ws/ui") {
+        const authed = this.isControlRequestAuthorized(
+          {
+            authorization: typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+            cookie: typeof req.headers.cookie === "string" ? req.headers.cookie : undefined,
+          },
+          fullUrl.searchParams.get("token"),
+        );
+        if (!authed) {
+          this.rejectUpgrade(socket, 401, "UNAUTHORIZED");
+          return;
+        }
         this.wss!.handleUpgrade(req, socket, head, (ws) => {
           this.handleUiSocket(ws);
         });
@@ -332,6 +416,17 @@ export class HubServer {
 
       const browserMatch = /^\/ws\/browser\/([^/]+)\/([^/]+)$/.exec(urlPath);
       if (browserMatch) {
+        const authed = this.isControlRequestAuthorized(
+          {
+            authorization: typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+            cookie: typeof req.headers.cookie === "string" ? req.headers.cookie : undefined,
+          },
+          fullUrl.searchParams.get("token"),
+        );
+        if (!authed) {
+          this.rejectUpgrade(socket, 401, "UNAUTHORIZED");
+          return;
+        }
         const nodeId = decodeURIComponent(browserMatch[1]!);
         const profileId = decodeURIComponent(browserMatch[2]!);
         const maxFps = Number(fullUrl.searchParams.get("maxFps") ?? 15);
@@ -1150,21 +1245,35 @@ export class HubServer {
   private buildHttpApp(): Hono {
     const app = new Hono();
 
+    // Strict Origin allowlist CORS (never reflect arbitrary untrusted Origins)
     app.use("*", async (c, next) => {
-      c.header("Access-Control-Allow-Origin", c.req.header("origin") ?? "*");
-      c.header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
-      c.header("Access-Control-Allow-Headers", "content-type,authorization,idempotency-key,x-caller-id,x-session-id,x-filename");
-      if (c.req.method === "OPTIONS") {
+      const origin = c.req.header("origin");
+      if (origin) {
+        if (this.isOriginAllowed(origin)) {
+          c.header("Access-Control-Allow-Origin", origin);
+          c.header("Access-Control-Allow-Credentials", "true");
+          c.header("Vary", "Origin");
+          c.header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
+          c.header(
+            "Access-Control-Allow-Headers",
+            "content-type,authorization,idempotency-key,x-caller-id,x-session-id,x-filename",
+          );
+          if (c.req.method === "OPTIONS") {
+            return c.body(null, 204);
+          }
+        } else if (c.req.method === "OPTIONS") {
+          return c.json({ error: "CORS_ORIGIN_DENIED" }, 403);
+        }
+      } else if (c.req.method === "OPTIONS") {
         return c.body(null, 204);
       }
       await next();
     });
 
+    // Minimal liveness probe (zero topology/channel leakage)
     app.get("/health", (c) =>
       c.json({
         ok: true,
-        connectedNodes: [...this.nodes.keys()],
-        channels: this.channels.listAdapters().map((a) => a.id),
         timestamp: Date.now(),
       }),
     );
@@ -1187,7 +1296,35 @@ export class HubServer {
       return c.json(response);
     });
 
-    // Webhook channel ingress
+    // One-time Token -> HttpOnly Session Cookie login endpoint for Web PWA / Tauri
+    app.post("/api/v1/auth/session", async (c) => {
+      const body = (await c.req.json().catch(() => ({}))) as { token?: string };
+      const provided = typeof body.token === "string" ? body.token.trim() : "";
+      if (!provided || !timingSafeTokenEqual(provided, this.apiToken)) {
+        return c.json({ error: "UNAUTHORIZED" }, 401);
+      }
+      const maxAgeSec = 7 * 24 * 60 * 60;
+      const expiresAt = Date.now() + maxAgeSec * 1000;
+      const signed = signSessionCookie(this.cookieSecret, expiresAt);
+      const isHttps =
+        c.req.header("x-forwarded-proto") === "https" || c.req.url.startsWith("https://");
+      const securePart = isHttps ? "; Secure" : "";
+      c.header(
+        "Set-Cookie",
+        `${SESSION_COOKIE_NAME}=${encodeURIComponent(signed)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${securePart}`,
+      );
+      return c.json({ ok: true, expiresAt });
+    });
+
+    app.delete("/api/v1/auth/session", (c) => {
+      c.header(
+        "Set-Cookie",
+        `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
+      );
+      return c.json({ ok: true });
+    });
+
+    // Webhook channel ingress (authenticates via per-webhook HMAC signature)
     app.post("/api/v1/webhooks/:channelId", async (c) => {
       const channelId = c.req.param("channelId");
       const adapter = this.channels.getAdapter(channelId);
@@ -1205,6 +1342,33 @@ export class HubServer {
       }
       return c.json({ ok: true }, 202);
     });
+
+    // Mandatory control-plane authentication for all remaining /api/v1/* endpoints
+    app.use("/api/v1/*", async (c, next) => {
+      const reqPath = c.req.path;
+      // Signed artifact download URLs carry their own short-lived HMAC query token
+      if (
+        c.req.method === "GET" &&
+        /^\/api\/v1\/artifacts\/[^/]+$/.test(reqPath) &&
+        Boolean(c.req.query("token"))
+      ) {
+        await next();
+        return;
+      }
+      const authed = this.isControlRequestAuthorized({
+        authorization: c.req.header("authorization"),
+        cookie: c.req.header("cookie"),
+      });
+      if (!authed) {
+        return c.json(
+          { error: "UNAUTHORIZED", message: "Valid Hub API Bearer token or session cookie required" },
+          401,
+        );
+      }
+      await next();
+    });
+
+    app.get("/api/v1/auth/status", (c) => c.json({ authenticated: true }));
 
     app.get("/api/v1/nodes", (c) => c.json({ nodes: this.orchestrator.listNodes() }));
     app.get("/api/v1/bots", (c) => c.json({ bots: this.orchestrator.listBots() }));
@@ -1263,6 +1427,40 @@ export class HubServer {
         }
         throw err;
       }
+    });
+
+    app.post("/api/v1/sessions/:id/steer", async (c) => {
+      const sessionId = c.req.param("id");
+      const body = (await c.req.json().catch(() => ({}))) as { text?: string };
+      const text = typeof body.text === "string" ? body.text.trim() : "";
+      if (!text) {
+        return c.json({ error: "INVALID_STEER", message: "text is required" }, 400);
+      }
+      const active = this.orchestrator.getActiveRun(sessionId);
+      if (!active) {
+        return c.json({ delivered: false, mode: "not_running" }, 409);
+      }
+      const result = await this.callNodeRpc<{ delivered: boolean; mode: string }>(
+        active.nodeId,
+        "session.steer",
+        {
+          sessionId,
+          runId: active.runId,
+          generation: active.generation,
+          text,
+        },
+        { priority: "control", timeoutMs: 10_000 },
+      );
+      if (result.delivered) {
+        this.orchestrator.recordSteerEvent({
+          sessionId,
+          runId: active.runId,
+          generation: active.generation,
+          text,
+          mode: result.mode,
+        });
+      }
+      return c.json({ ok: result.delivered, runId: active.runId, ...result });
     });
 
     app.post("/api/v1/sessions/:id/cancel", async (c) => {
