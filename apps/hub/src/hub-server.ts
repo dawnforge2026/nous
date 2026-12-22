@@ -244,7 +244,14 @@ export class HubServer {
     this.channelRoutes = [...(opts.channelRoutes ?? [])];
     this.channelDefaultBots = new Map(Object.entries(opts.channelDefaultBots ?? {}));
     this.defaultCwd = opts.defaultCwd;
-    this.defaultUseSandbox = opts.defaultUseSandbox ?? true;
+    const rawEnvSandbox = process.env.NOUS_DEFAULT_USE_SANDBOX?.trim().toLowerCase();
+    const envDefaultSandbox =
+      rawEnvSandbox === "1" || rawEnvSandbox === "true" || rawEnvSandbox === "yes" || rawEnvSandbox === "on"
+        ? true
+        : rawEnvSandbox === "0" || rawEnvSandbox === "false" || rawEnvSandbox === "no" || rawEnvSandbox === "off"
+          ? false
+          : undefined;
+    this.defaultUseSandbox = opts.defaultUseSandbox ?? envDefaultSandbox ?? false;
     this.webDistDir = opts.webDistDir ? resolve(opts.webDistDir) : undefined;
 
     const hmacSecret = opts.hmacSecret ?? randomUUID();
@@ -431,6 +438,11 @@ export class HubServer {
   public get localWsNodeUrl(): string {
     const dialHost = isWildcardBindHost(this.host) ? "127.0.0.1" : this.host;
     return `ws://${dialHost}:${this.boundPort}/ws/node`;
+  }
+
+  /** Effective default OS sandbox setting for ACP turns (`false` unless explicitly enabled). */
+  public get defaultUseSandboxEnabled(): boolean {
+    return this.defaultUseSandbox;
   }
 
   /**
@@ -1530,6 +1542,7 @@ export class HubServer {
         sessionId,
         cwd: cwd ?? process.cwd(),
         userPrompt: job.prompt,
+        useSandbox: this.defaultUseSandbox,
       });
     }
   }
@@ -2032,6 +2045,13 @@ export class HubServer {
         params?: Record<string, unknown>;
       };
       const response = await this.tools.handleMcpJsonRpc(sessionId, body);
+      if (
+        body.id === undefined &&
+        typeof body.method === "string" &&
+        body.method.startsWith("notifications/")
+      ) {
+        return c.body(null, 202);
+      }
       return c.json(response);
     });
 
@@ -2077,7 +2097,9 @@ export class HubServer {
       });
       const res = await adapter.handleHttpRequest({ rawBody, headers });
       if (!res.accepted) {
-        return c.json({ error: res.reason ?? "REJECTED" }, 401);
+        const status =
+          res.reason === "INVALID_JSON" ? 400 : res.reason === "ADAPTER_NOT_STARTED" ? 503 : 401;
+        return c.json({ error: res.reason ?? "REJECTED" }, status);
       }
       return c.json({ ok: true }, 202);
     });
@@ -2130,9 +2152,16 @@ export class HubServer {
     app.get("/api/v1/bots", (c) => c.json({ bots: this.orchestrator.listBots() }));
 
     app.post("/api/v1/bots", async (c) => {
-      const body = (await c.req.json()) as Parameters<CoreOrchestrator["createBot"]>[0];
-      const bot = this.orchestrator.createBot(body);
-      return c.json({ bot }, 201);
+      try {
+        const body = (await c.req.json()) as Parameters<CoreOrchestrator["createBot"]>[0];
+        const bot = this.orchestrator.createBot(body);
+        return c.json({ bot }, 201);
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        throw err;
+      }
     });
 
     app.get("/api/v1/sessions", (c) => c.json({ sessions: this.orchestrator.listSessions() }));
@@ -2171,7 +2200,7 @@ export class HubServer {
           cwd: body.cwd,
           systemPrompt: body.systemPrompt,
           permissionLevel: body.permissionLevel,
-          useSandbox: body.useSandbox,
+          useSandbox: body.useSandbox ?? this.defaultUseSandbox,
         });
         return c.json(receipt, 202);
       } catch (err) {

@@ -222,7 +222,7 @@ export class ControlledToolGateway {
       };
     }
 
-    if (method === "notifications/initialized" || method === "ping") {
+    if (method === "ping" || method.startsWith("notifications/")) {
       return { jsonrpc: "2.0", id, result: {} };
     }
 

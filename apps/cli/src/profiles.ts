@@ -514,10 +514,10 @@ export function renderDeploymentArtifact(opts: {
 
   const targetRootDir = isCrossOs
     ? os === "windows"
-      ? `%USERPROFILE%\\.nous\\profiles\\${profile.profile}`
+      ? `%USERPROFILE%\\.nous-profiles\\${profile.profile}`
       : os === "linux"
-        ? `%h/.nous/profiles/${profile.profile}`
-        : `/Users/<user>/.nous/profiles/${profile.profile}`
+        ? `%h/.nous-profiles/${profile.profile}`
+        : `/Users/<user>/.nous-profiles/${profile.profile}`
     : profile.paths.rootDir;
   const targetCredentialsFile = isCrossOs
     ? os === "windows"

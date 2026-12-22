@@ -1,7 +1,7 @@
 import { execFile, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { OsSandboxKind, Platform } from "@nous/protocol";
 
@@ -91,6 +91,58 @@ export function findExecutableOnPath(name: string, extraDirs: string[] = []): st
     }
   }
   return null;
+}
+
+export interface UnwrappedCommand {
+  command: string;
+  argsPrefix: string[];
+}
+
+/**
+ * Unwraps Windows npm/pnpm `.cmd` / `.bat` shims directly into `node <entrypoint.js>`
+ * so callers can ALWAYS run `execFile`/`spawn` with `shell: false` (eliminating `cmd.exe`
+ * `&` URL truncation and command injection).
+ *
+ * When `rejectUnwrappedBatch` is true, refuses to execute any `.cmd`/`.bat` file that
+ * cannot be unwrapped to a concrete JS entrypoint rather than falling back to `shell: true`.
+ */
+export function unwrapWindowsCommandShim(
+  binPath: string,
+  opts: {
+    platform?: NodeJS.Platform;
+    nodeExecPath?: string;
+    rejectUnwrappedBatch?: boolean;
+  } = {},
+): UnwrappedCommand {
+  const platform = opts.platform ?? process.platform;
+  const nodeExecPath = opts.nodeExecPath ?? process.execPath;
+
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(binPath)) {
+    if (existsSync(binPath)) {
+      const content = readFileSync(binPath, "utf-8");
+      // Standard npm/pnpm/yarn Windows shim patterns: "%_prog%" "%dp0%\node_modules\...\bin.js" %*
+      const match =
+        /"%(?:~)?dp0%[\\/]([^"\r\n]+\.(?:mjs|cjs|js))"/i.exec(content) ??
+        /%(?:~)?dp0%[\\/]([^\s"\r\n]+\.(?:mjs|cjs|js))/i.exec(content);
+      if (match?.[1]) {
+        const relScript = match[1].replaceAll("\\", "/");
+        const scriptPath = resolve(dirname(binPath), relScript);
+        if (existsSync(scriptPath)) {
+          return {
+            command: nodeExecPath,
+            argsPrefix: [scriptPath],
+          };
+        }
+      }
+    }
+    if (opts.rejectUnwrappedBatch) {
+      throw new Error(
+        `Refusing to execute non-Node Windows batch shim "${binPath}" via cmd.exe shell; install a Node JS CLI shim or point directly to a native executable.`,
+      );
+    }
+  }
+
+  return { command: binPath, argsPrefix: [] };
 }
 
 export function currentPlatform(): Platform {

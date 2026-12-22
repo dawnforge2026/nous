@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -127,6 +127,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   parent_job_id    TEXT,
   node_id          TEXT NOT NULL,
   generation       INTEGER NOT NULL,
+  permission_level TEXT NOT NULL DEFAULT 'L1' CHECK(permission_level IN ('L0', 'L1', 'L2')),
   state            TEXT NOT NULL CHECK(state IN ('queued', 'running', 'waiting_approval', 'checkpointing', 'succeeded', 'failed', 'cancelled', 'stalled', 'interrupted_unknown')),
   last_activity_at INTEGER NOT NULL,
   error_text       TEXT,
@@ -237,6 +238,13 @@ export class CoreDatabase {
       this.db.exec("PRAGMA synchronous = NORMAL;");
     }
     this.db.exec(CORE_SCHEMA_SQL);
+    // Idempotent schema migration for pre-v0.5.3 databases lacking jobs.permission_level
+    const jobCols = this.db.prepare("PRAGMA table_info(jobs)").all() as Array<{ name: string }>;
+    if (!jobCols.some((c) => c.name === "permission_level")) {
+      this.db.exec(
+        "ALTER TABLE jobs ADD COLUMN permission_level TEXT NOT NULL DEFAULT 'L1' CHECK(permission_level IN ('L0', 'L1', 'L2'));",
+      );
+    }
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")
       .run(String(SCHEMA_VERSION));

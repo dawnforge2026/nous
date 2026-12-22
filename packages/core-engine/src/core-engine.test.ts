@@ -337,4 +337,69 @@ describe("@nous/core-engine", () => {
 
     db.close();
   });
+
+  it("P1-1 & P1-2: rejects invalid bot slugs in createBot and binds active job permission_level to block group-chat L0 concurrent escalation", () => {
+    const { db, orch, bot } = setupEngine();
+
+    // P1-1: createBot strictly rejects path-traversal or slash slugs
+    for (const badSlug of ["../evil", "a/b", "Bot_Upper", "-dash"]) {
+      expect(() =>
+        orch.createBot({
+          name: `Bad ${badSlug}`,
+          slug: badSlug,
+          defaultNodeId: "node-1",
+          defaultProvider: "agy-acp",
+          defaultModel: "mock-v1",
+          homeDir: "/tmp/bot",
+        }),
+      ).toThrow(/Invalid bot slug/);
+    }
+
+    // P1-2: Non-owner L0 turn is active/in-flight on a shared group session while owner queues L1 turn
+    const groupSess = orch.createSession({ botId: bot.id, entityKey: "group-chat-1" });
+    const l0Turn = orch.submitTurn({
+      callerId: "feishu",
+      requestId: "msg-guest-l0",
+      sessionId: groupSess.id,
+      userPrompt: "Guest read-only request",
+      cwd: "/workspace",
+      permissionLevel: "L0",
+    });
+
+    // Claim L0 turn in outbox -> marks job running
+    const claimedL0 = orch.claimPendingOutbox("turn", 5);
+    expect(claimedL0).toHaveLength(1);
+    expect(claimedL0[0]?.runId).toBe(l0Turn.runId);
+    expect(orch.getSessionEffectivePermission(groupSess.id)).toBe("L0");
+
+    // Owner sends L1 message to the SAME group session while L0 turn is still running!
+    const l1Turn = orch.submitTurn({
+      callerId: "feishu",
+      requestId: "msg-owner-l1",
+      sessionId: groupSess.id,
+      userPrompt: "Owner privileged request",
+      cwd: "/workspace",
+      permissionLevel: "L1",
+    });
+
+    // Latest user_msg event is now L1, but the actively executing job is STILL L0 -> MUST stay L0!
+    expect(orch.getSessionEffectivePermission(groupSess.id)).toBe("L0");
+
+    // Once L0 job completes, the queued L1 job becomes next -> effective permission transitions to L1
+    orch.ingestTurnEvent({
+      sessionId: groupSess.id,
+      runId: l0Turn.runId,
+      generation: l0Turn.generation,
+      event: { type: "done", finalText: "L0 done" },
+    });
+    expect(orch.getSessionEffectivePermission(groupSess.id)).toBe("L1");
+
+    // Claim and finish L1 job cleanly
+    const claimedL1 = orch.claimPendingOutbox("turn", 5);
+    expect(claimedL1).toHaveLength(1);
+    expect(claimedL1[0]?.runId).toBe(l1Turn.runId);
+    expect(orch.getSessionEffectivePermission(groupSess.id)).toBe("L1");
+
+    db.close();
+  });
 });

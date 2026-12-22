@@ -23,6 +23,8 @@ export interface AcpServerLaunchConfig {
   args?: string[];
   allowlistEnvKeys?: string[];
   extraEnv?: Record<string, string>;
+  /** Provider-specific writable state/auth dirs merged when explicit OS sandboxing (`useSandbox: true`) is enabled. */
+  sandboxAllowWriteDirs?: string[];
   /** Codex cold-start takes 10-15s; Phase 0 locked default >= 35s. */
   initializeTimeoutMs?: number;
   /** Idle timeout before a warm pooled ACP child process is evicted (default 5 min). */
@@ -297,6 +299,10 @@ export class AcpProviderAdapter {
 
   public get id(): string {
     return this.config.id;
+  }
+
+  public get sandboxAllowWriteDirs(): string[] {
+    return [...(this.config.sandboxAllowWriteDirs ?? [])];
   }
 
   public get warmProcessCount(): number {
@@ -880,7 +886,7 @@ export class AcpProviderAdapter {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
           },
-          clientInfo: { name: "nous-node-agent", version: "0.5.2" },
+          clientInfo: { name: "nous-node-agent", version: "0.5.3" },
         }),
         new Promise<never>((_, reject) => {
           initTimer = setTimeout(

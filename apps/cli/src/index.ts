@@ -80,6 +80,7 @@ export interface StartHubRuntimeOptions {
   host?: string;
   port?: number;
   publicBaseUrl?: string;
+  defaultUseSandbox?: boolean;
   dbPath?: string;
   webDistDir?: string;
   apiToken?: string;
@@ -99,11 +100,22 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     process.env.NOUS_HMAC_SECRET ??
     credentials.NOUS_HMAC_SECRET ??
     (profileCfg ? ensureProfileHmacSecret(profileCfg.paths.credentialsFile) : undefined);
+  const envSandboxRaw = process.env.NOUS_DEFAULT_USE_SANDBOX?.trim().toLowerCase();
+  const hasEnvSandbox =
+    envSandboxRaw === "1" ||
+    envSandboxRaw === "true" ||
+    envSandboxRaw === "yes" ||
+    envSandboxRaw === "on" ||
+    envSandboxRaw === "0" ||
+    envSandboxRaw === "false" ||
+    envSandboxRaw === "no" ||
+    envSandboxRaw === "off";
 
   const hub = new HubServer({
     host: opts.host ?? profileCfg?.hub.host ?? "127.0.0.1",
     port: opts.port ?? profileCfg?.hub.port ?? 8787,
     publicBaseUrl: opts.publicBaseUrl ?? profileCfg?.hub.publicBaseUrl,
+    defaultUseSandbox: opts.defaultUseSandbox ?? (hasEnvSandbox ? undefined : profileCfg?.hub.defaultUseSandbox),
     dbPath: resolve(opts.dbPath ?? profileCfg?.paths.dbPath ?? join(homedir(), ".nous", "hub.sqlite")),
     artifactDir: profileCfg?.paths.artifactDir,
     knowledgeDir: profileCfg?.paths.knowledgeDir,
@@ -146,6 +158,7 @@ export interface StartNodeRuntimeOptions {
   hubWsUrl?: string;
   nodeId?: string;
   enrollToken?: string;
+  sandbox?: { allowedDomains?: string[]; allowWriteDirs?: string[] };
   customProviders?: AcpServerLaunchConfig[];
   lookupExecutable?: (name: string, extraDirs?: string[]) => string | null;
 }
@@ -177,6 +190,7 @@ export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
     enrollToken,
     keyDir: profileCfg?.paths.keysDir ?? join(defaultDataDir, "keys"),
     allowedRoots: profileCfg?.node.allowedRoots,
+    sandbox: opts.sandbox ?? profileCfg?.node.sandbox,
     providers,
     browserBridge: new BrowserBridge({
       profilesDir: profileCfg?.paths.browserProfilesDir ?? join(defaultDataDir, "browser-profiles"),
@@ -644,9 +658,12 @@ export function buildCli(): Command {
     .requiredOption("--cwd <dir>")
     .requiredOption("--prompt <text>")
     .option("--request-id <id>", "Idempotency key")
+    .option("--sandbox", "Enable OS sandbox for this turn")
     .option("--no-sandbox", "Disable OS sandbox for this turn")
-    .action(async (opts) => {
+    .action(async (opts, cmd: Command) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const explicitSandbox =
+        cmd.getOptionValueSource("sandbox") === "cli" ? Boolean(opts.sandbox) : undefined;
       printOut(
         await hubApi(`/api/v1/sessions/${opts.session}/turns`, {
           method: "POST",
@@ -654,7 +671,7 @@ export function buildCli(): Command {
           body: JSON.stringify({
             userPrompt: opts.prompt,
             cwd: normalizeRemotePathInput(opts.cwd),
-            useSandbox: opts.sandbox,
+            ...(explicitSandbox !== undefined ? { useSandbox: explicitSandbox } : {}),
           }),
         }),
         g.json,

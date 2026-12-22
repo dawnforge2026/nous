@@ -63,5 +63,6 @@ export const OutboundResponseSchema = z.object({
   artifactIds: z.array(z.string()).optional(),
   actions: z.array(OutboundActionSchema).optional(),
   editMessageId: z.string().optional(),
+  isFinal: z.boolean().optional(),
 });
 export type OutboundResponse = z.infer<typeof OutboundResponseSchema>;

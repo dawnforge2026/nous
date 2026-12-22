@@ -67,15 +67,15 @@ export class HerdrPtyRuntime {
   }
 
   public async read(target: string, lines = 100): Promise<string> {
-    return this.runHc(["read", target, "--lines", String(lines)]);
+    return this.runHc(["read", "--lines", String(lines), "--", target]);
   }
 
   public async send(target: string, text: string): Promise<void> {
-    await this.runHc(["send", target, text]);
+    await this.runHc(["send", "--", target, text]);
   }
 
   public async kill(target: string): Promise<void> {
-    await this.runHc(["kill", target]);
+    await this.runHc(["kill", "--", target]);
   }
 
   public async restartServer(): Promise<string> {

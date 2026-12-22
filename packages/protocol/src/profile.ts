@@ -62,6 +62,12 @@ export const ChannelRouteRuleSchema = z.object({
 });
 export type ChannelRouteRule = z.infer<typeof ChannelRouteRuleSchema>;
 
+export const NodeSandboxPolicySchema = z.object({
+  allowedDomains: z.array(z.string().min(1)).default([]),
+  allowWriteDirs: z.array(z.string().min(1)).default([]),
+});
+export type NodeSandboxPolicy = z.infer<typeof NodeSandboxPolicySchema>;
+
 export const NousProfileConfigSchema = z.object({
   schemaVersion: z.literal(1).default(1),
   profile: ProfileNameSchema,
@@ -72,6 +78,8 @@ export const NousProfileConfigSchema = z.object({
     port: z.number().int().min(1024).max(65535),
     /** Explicit reachable URL advertised to remote nodes, MCP servers, and artifact download links (e.g. http://192.168.1.10:8787). */
     publicBaseUrl: z.string().url().optional(),
+    /** Default OS-level sandbox wrapping for ACP turns (defaults to false; ACP CLIs manage internal sandboxes and require LLM API network access). */
+    defaultUseSandbox: z.boolean().default(false),
     webDistDir: z.string().min(1).optional(),
     allowedOrigins: z.array(z.string().min(1)).default([]),
   }),
@@ -82,6 +90,8 @@ export const NousProfileConfigSchema = z.object({
     /** Optional env var name holding a pairing/enroll token in 0600 credentials.env (defaults to NOUS_NODE_ENROLL_TOKEN / NOUS_API_TOKEN). */
     enrollTokenEnv: z.string().min(1).optional(),
     allowedRoots: z.array(z.string().min(1)).default([]),
+    /** Extra sandbox allowlists merged when a turn explicitly enables useSandbox=true. */
+    sandbox: NodeSandboxPolicySchema.default({ allowedDomains: [], allowWriteDirs: [] }),
     providers: z.array(ProfileProviderConfigSchema).default([]),
   }),
   paths: NousProfilePathsSchema,

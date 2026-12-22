@@ -132,4 +132,121 @@ describe("@nous/channel-telegram", () => {
     );
     await adapter.stop();
   });
+
+  it("P1-3: encodes approval and skill_draft buttons as <=64B restart-safe callback_data and expires fallback custom callbacks by TTL", async () => {
+    const mock1 = createMockTelegramTransport();
+    const adapter1 = new TelegramChannelAdapter({
+      ownerUserIds: ["10001"],
+      transport: mock1.transport,
+      callbackTtlMs: 60,
+    });
+    await adapter1.start(async () => undefined);
+
+    await adapter1.send({
+      conversationKey: "-100999",
+      threadKey: "7",
+      markdown: "Approve L2 tool call?",
+      actions: [
+        {
+          id: "approve_once:appr_a1b2c3d4e5f6",
+          label: "Allow Once",
+          style: "primary",
+          payload: {
+            kind: "approval",
+            approvalId: "appr_a1b2c3d4e5f6",
+            sessionId: "sess_112233445566",
+            decision: "allow_once",
+          },
+        },
+        {
+          id: "draft_approve:draft_9988776655",
+          label: "Approve Draft",
+          style: "default",
+          payload: {
+            kind: "skill_draft",
+            action: "approve",
+            draftId: "draft_9988776655",
+          },
+        },
+      ],
+    });
+
+    const apprData = mock1.sent[0]?.buttons?.[0]?.[0]?.callbackData ?? "";
+    const draftData = mock1.sent[0]?.buttons?.[0]?.[1]?.callbackData ?? "";
+    expect(apprData).toBe("a:o:appr_a1b2c3d4e5f6:sess_112233445566");
+    expect(draftData).toBe("d:a:draft_9988776655");
+    expect(Buffer.byteLength(apprData, "utf-8")).toBeLessThanOrEqual(64);
+    expect(Buffer.byteLength(draftData, "utf-8")).toBeLessThanOrEqual(64);
+    await adapter1.stop();
+
+    // Simulate Hub restart: brand-new TelegramChannelAdapter with empty in-memory map!
+    const mock2 = createMockTelegramTransport();
+    const adapter2 = new TelegramChannelAdapter({
+      ownerUserIds: ["10001"],
+      transport: mock2.transport,
+      callbackTtlMs: 60,
+    });
+    const receivedAfterRestart: InboundEnvelope[] = [];
+    await adapter2.start(async (env) => {
+      receivedAfterRestart.push(env);
+    });
+
+    await mock2.emitCallback({
+      callbackQueryId: "cq_restart_1",
+      chatId: "-100999",
+      threadId: "7",
+      fromUserId: "10001",
+      fromName: "owner",
+      data: apprData,
+    });
+    await mock2.emitCallback({
+      callbackQueryId: "cq_restart_2",
+      chatId: "-100999",
+      threadId: "7",
+      fromUserId: "10001",
+      fromName: "owner",
+      data: draftData,
+    });
+
+    expect(receivedAfterRestart).toHaveLength(2);
+    expect(receivedAfterRestart[0]?.actionCallback?.payload).toEqual({
+      kind: "approval",
+      approvalId: "appr_a1b2c3d4e5f6",
+      sessionId: "sess_112233445566",
+      decision: "allow_once",
+    });
+    expect(receivedAfterRestart[1]?.actionCallback?.payload).toEqual({
+      kind: "skill_draft",
+      action: "approve",
+      draftId: "draft_9988776655",
+    });
+
+    // Fallback arbitrary custom action respects TTL eviction
+    await adapter2.send({
+      conversationKey: "-100999",
+      markdown: "Custom action",
+      actions: [
+        {
+          id: "custom:1",
+          label: "Custom",
+          style: "default",
+          payload: { kind: "custom_ephemeral", extra: "x".repeat(80) },
+        },
+      ],
+    });
+    const customToken = mock2.sent[0]?.buttons?.[0]?.[0]?.callbackData ?? "";
+    expect(customToken.startsWith("cb_")).toBe(true);
+    await new Promise((r) => setTimeout(r, 85));
+    await mock2.emitCallback({
+      callbackQueryId: "cq_expired",
+      chatId: "-100999",
+      fromUserId: "10001",
+      fromName: "owner",
+      data: customToken,
+    });
+    // Expired token is silently dropped
+    expect(receivedAfterRestart).toHaveLength(2);
+
+    await adapter2.stop();
+  });
 });

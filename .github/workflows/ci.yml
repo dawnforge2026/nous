@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   verify:
     strategy:
@@ -41,6 +45,12 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: Restore Rust Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop-tauri/src-tauri
+          shared-key: ci-rust-${{ runner.os }}
 
       - name: Compile & test Tauri v2 desktop thin shell (3-OS Rust)
         run: cargo test --manifest-path apps/desktop-tauri/src-tauri/Cargo.toml

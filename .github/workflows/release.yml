@@ -21,21 +21,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: macos-arm64
+          - label: macos
             os: macos-latest
-            rust_target: aarch64-apple-darwin
-            bundles: dmg,app
-          - label: macos-x64
-            os: macos-latest
-            rust_target: x86_64-apple-darwin
+            rust_targets: aarch64-apple-darwin x86_64-apple-darwin
             bundles: dmg,app
           - label: windows-x64
             os: windows-latest
-            rust_target: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
             bundles: msi,nsis
           - label: linux-x64
             os: ubuntu-22.04
-            rust_target: x86_64-unknown-linux-gnu
+            rust_targets: x86_64-unknown-linux-gnu
             bundles: deb,appimage
     runs-on: ${{ matrix.os }}
     steps:
@@ -50,11 +46,25 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - name: Ensure Rust target installed
-        run: rustup target add ${{ matrix.rust_target }}
+      - name: Ensure Rust target(s) installed (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: rustup target add ${{ matrix.rust_targets }}
+
+      - name: Ensure Rust target installed (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: rustup target add ${{ matrix.rust_targets }}
+
+      - name: Restore Rust Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop-tauri/src-tauri
+          shared-key: release-rust-${{ matrix.label }}
 
       - name: Install Linux Tauri v2 bundling libraries
         if: runner.os == 'Linux'
+        shell: bash
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
@@ -66,35 +76,60 @@ jobs:
             patchelf \
             file
 
-      - name: Install workspace dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Install desktop workspace dependencies
+        run: pnpm install --frozen-lockfile --filter @nous/web... --filter @nous/desktop-tauri...
 
       - name: Build Web PWA cockpit (apps/web)
         run: pnpm --filter @nous/web build
 
-      - name: Build Tauri v2 desktop installers (${{ matrix.label }})
+      - name: Build Tauri v2 desktop installers (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
-        run: pnpm --filter @nous/desktop-tauri exec tauri build --target ${{ matrix.rust_target }} --bundles ${{ matrix.bundles }}
+        run: |
+          set -euo pipefail
+          for target in ${{ matrix.rust_targets }}; do
+            echo "=== Building Tauri desktop bundle for target: $target ==="
+            pnpm --filter @nous/desktop-tauri exec tauri build --target "$target" --bundles "${{ matrix.bundles }}"
+          done
+
+      - name: Build Tauri v2 desktop installers (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: pnpm --filter @nous/desktop-tauri exec tauri build --target ${{ matrix.rust_targets }} --bundles ${{ matrix.bundles }}
 
       - name: Collect desktop artifacts (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p release-out
-          BUNDLE_DIR="apps/desktop-tauri/src-tauri/target/${{ matrix.rust_target }}/release/bundle"
-          find "$BUNDLE_DIR" -maxdepth 2 -type f \( -name "*.dmg" -o -name "*.deb" -o -name "*.AppImage" -o -name "*.AppImage.sig" \) -exec cp -v {} release-out/ \;
-          if [ -f "$BUNDLE_DIR/macos/Nous.app.tar.gz" ]; then
-            cp -v "$BUNDLE_DIR/macos/Nous.app.tar.gz" "release-out/Nous_${{ matrix.label }}.app.tar.gz"
-            if [ -f "$BUNDLE_DIR/macos/Nous.app.tar.gz.sig" ]; then
-              cp -v "$BUNDLE_DIR/macos/Nous.app.tar.gz.sig" "release-out/Nous_${{ matrix.label }}.app.tar.gz.sig"
+          for target in ${{ matrix.rust_targets }}; do
+            BUNDLE_DIR="apps/desktop-tauri/src-tauri/target/${target}/release/bundle"
+            find "$BUNDLE_DIR" -maxdepth 2 -type f \( -name "*.dmg" -o -name "*.deb" -o -name "*.AppImage" -o -name "*.AppImage.sig" \) -exec cp -v {} release-out/ \;
+            if [ "$target" = "aarch64-apple-darwin" ]; then
+              MAC_LABEL="macos-arm64"
+            elif [ "$target" = "x86_64-apple-darwin" ]; then
+              MAC_LABEL="macos-x64"
+            else
+              MAC_LABEL="${{ matrix.label }}"
             fi
-          elif [ -d "$BUNDLE_DIR/macos/Nous.app" ]; then
-            tar -czf "release-out/Nous_${{ matrix.label }}.app.tar.gz" -C "$BUNDLE_DIR/macos" Nous.app
-          fi
+            if [ -f "$BUNDLE_DIR/macos/Nous.app.tar.gz" ]; then
+              cp -v "$BUNDLE_DIR/macos/Nous.app.tar.gz" "release-out/Nous_${MAC_LABEL}.app.tar.gz"
+              if [ -f "$BUNDLE_DIR/macos/Nous.app.tar.gz.sig" ]; then
+                cp -v "$BUNDLE_DIR/macos/Nous.app.tar.gz.sig" "release-out/Nous_${MAC_LABEL}.app.tar.gz.sig"
+              fi
+            elif [ -d "$BUNDLE_DIR/macos/Nous.app" ]; then
+              tar -czf "release-out/Nous_${MAC_LABEL}.app.tar.gz" -C "$BUNDLE_DIR/macos" Nous.app
+            fi
+          done
           ls -lh release-out/
 
       - name: Collect desktop artifacts (Windows)
@@ -102,7 +137,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-out | Out-Null
-          $bundleDir = "apps/desktop-tauri/src-tauri/target/${{ matrix.rust_target }}/release/bundle"
+          $bundleDir = "apps/desktop-tauri/src-tauri/target/${{ matrix.rust_targets }}/release/bundle"
           Get-ChildItem -Path $bundleDir -Recurse -File | Where-Object { $_.Extension -in '.msi', '.exe', '.sig' } | ForEach-Object {
             Copy-Item $_.FullName -Destination release-out/ -Verbose
           }

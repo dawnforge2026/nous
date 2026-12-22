@@ -67,7 +67,7 @@ export const RunTurnParamsSchema = z.object({
   userPrompt: z.string(),
   artifacts: z.array(ArtifactRefSchema).default([]),
   permissionLevel: PermissionLevelSchema.default("L1"),
-  useSandbox: z.boolean().default(true),
+  useSandbox: z.boolean().default(false),
   allowedDomains: z.array(z.string()).default([]),
   mcpServers: z.array(McpServerConfigSchema).default([]),
 });

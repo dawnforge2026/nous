@@ -4,9 +4,10 @@ import { join } from "node:path";
 import WebSocket from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import { HubServer } from "@nous/hub";
+import { buildAgyAcpLaunchConfig } from "@nous/provider-acp";
 import { assertPathWithinAllowedRoots } from "./allowed-roots.js";
 import { loadOrCreateNodeIdentity, signNodeChallenge } from "./identity.js";
-import { NodeAgent } from "./node-agent.js";
+import { buildTurnSandboxSpec, NodeAgent } from "./node-agent.js";
 
 describe("PR #13 NodeAgent security hardening: allowedRoots (P0-5) & non-loopback pairing auth (P0-6)", () => {
   const cleanups: Array<() => Promise<void> | void> = [];
@@ -242,4 +243,35 @@ describe("PR #13 NodeAgent security hardening: allowedRoots (P0-5) & non-loopbac
     });
     expect(rogueCloseCode).toBe(4003);
   }, 15_000);
+
+  it("P0-1: merges cwd, provider sandboxAllowWriteDirs (e.g. agy geminiDir), and node.sandbox allowlists when explicit sandboxing is enabled", () => {
+    const base = join(tmpdir(), `nous-pr14-sbx-${Date.now()}`);
+    const cwd = join(base, "repo");
+    const geminiDir = join(base, "custom-gemini");
+    const extraWrite = join(base, "cache-dir");
+
+    const agyCfg = buildAgyAcpLaunchConfig({
+      executable: "/usr/local/bin/agy",
+      geminiDir,
+      appDataDir: "work-agy",
+    });
+    expect(agyCfg.sandboxAllowWriteDirs).toContain(geminiDir);
+
+    const spec = buildTurnSandboxSpec({
+      cwd,
+      requestedAllowedDomains: ["127.0.0.1"],
+      providerAllowWriteDirs: agyCfg.sandboxAllowWriteDirs,
+      nodeSandbox: {
+        allowedDomains: ["generativelanguage.googleapis.com", "127.0.0.1"],
+        allowWriteDirs: [extraWrite, cwd],
+      },
+    });
+
+    expect(spec.allowWriteDirs).toContain(cwd);
+    expect(spec.allowWriteDirs).toContain(geminiDir);
+    expect(spec.allowWriteDirs).toContain(extraWrite);
+    // Deduplicated
+    expect(spec.allowWriteDirs.filter((d) => d === cwd)).toHaveLength(1);
+    expect(spec.allowedDomains).toEqual(["127.0.0.1", "generativelanguage.googleapis.com"]);
+  });
 });

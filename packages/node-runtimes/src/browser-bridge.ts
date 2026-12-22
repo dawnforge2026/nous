@@ -14,7 +14,7 @@ import type {
   BrowserStreamFrame,
   BrowserTabLease,
 } from "@nous/protocol";
-import { findExecutableOnPath } from "./platform/process-tree.js";
+import { findExecutableOnPath, unwrapWindowsCommandShim } from "./platform/process-tree.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -51,6 +51,13 @@ interface ActiveStream {
 function sanitizeSessionToken(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
   return cleaned || "default";
+}
+
+function assertNonFlagArg(label: string, value: string): string {
+  if (value.trimStart().startsWith("-")) {
+    throw new Error(`Invalid browser ${label}: value must not start with "-"`);
+  }
+  return value;
 }
 
 function makeTabLabel(idx: number): string {
@@ -103,11 +110,13 @@ export class BrowserBridge {
               "agent-browser binary not found on PATH. Install agent-browser@0.45.1 or run `nous doctor`.",
             );
           }
-          const isWinShim = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
-          const res = await execFileAsync(bin, args, {
+          // Unwrap Windows npm/pnpm .cmd shims to `node <entry.js>` and strictly enforce `shell: false`
+          // so URLs containing `&` or user inputs containing shell metacharacters never pass through cmd.exe.
+          const resolved = unwrapWindowsCommandShim(bin, { rejectUnwrappedBatch: true });
+          const res = await execFileAsync(resolved.command, [...resolved.argsPrefix, ...args], {
             timeout: 45_000,
             maxBuffer: 16 * 1024 * 1024,
-            shell: isWinShim,
+            shell: false,
             env: { ...process.env, ...extraEnv },
           });
           return { stdout: res.stdout.trim(), stderr: res.stderr.trim() };
@@ -150,6 +159,7 @@ export class BrowserBridge {
     req: Omit<BrowserLeaseRequest, "allowedDomains"> & { allowedDomains?: string[] },
   ): Promise<BrowserTabLease> {
     const profileKey = sanitizeSessionToken(req.profileId);
+    const startUrl = assertNonFlagArg("initialUrl", req.initialUrl ?? "about:blank");
     return this.withProfileLock(profileKey, async () => {
       const profileDir = join(this.profilesDir, profileKey);
       mkdirSync(profileDir, { recursive: true });
@@ -163,21 +173,19 @@ export class BrowserBridge {
 
       if (existingSet.size === 0) {
         // First lease initializes the shared Chrome instance for this persistent profile
-        const startUrl = req.initialUrl ?? "about:blank";
-        await this.runForProfile(profileKey, profileDir, ["open", startUrl], env);
+        await this.runForProfile(profileKey, profileDir, ["open", "--", startUrl], env);
         // Open a labeled tab so every lease has a deterministic tab handle (safe to close individually)
         await this.runForProfile(
           profileKey,
           profileDir,
-          ["tab", "new", "--label", label, startUrl],
+          ["tab", "new", "--label", label, "--", startUrl],
           env,
         );
       } else {
-        const startUrl = req.initialUrl ?? "about:blank";
         await this.runForProfile(
           profileKey,
           profileDir,
-          ["tab", "new", "--label", label, startUrl],
+          ["tab", "new", "--label", label, "--", startUrl],
           env,
         );
       }
@@ -187,7 +195,7 @@ export class BrowserBridge {
         profileId: profileKey,
         sessionId: req.sessionId,
         tabIndex,
-        url: req.initialUrl ?? "about:blank",
+        url: startUrl,
         createdAt: Date.now(),
         label,
         allowedDomains: req.allowedDomains ?? [],
@@ -228,8 +236,9 @@ export class BrowserBridge {
       switch (params.action) {
         case "open": {
           if (!params.target) throw new Error("browser.action open requires `target` URL");
-          args = observe ? ["--observe", "open", params.target] : ["open", params.target];
-          lease.url = params.target;
+          const safeUrl = assertNonFlagArg("open target URL", params.target);
+          args = observe ? ["--observe", "open", "--", safeUrl] : ["open", "--", safeUrl];
+          lease.url = safeUrl;
           break;
         }
         case "snapshot": {
@@ -239,19 +248,22 @@ export class BrowserBridge {
         }
         case "click": {
           if (!params.target) throw new Error("browser.action click requires `target` ref/selector");
-          args = observe ? ["--observe", "click", params.target] : ["click", params.target];
+          const safeTarget = assertNonFlagArg("click target", params.target);
+          args = observe ? ["--observe", "click", "--", safeTarget] : ["click", "--", safeTarget];
           break;
         }
         case "fill": {
           if (!params.target) throw new Error("browser.action fill requires `target` ref/selector");
+          const safeTarget = assertNonFlagArg("fill target", params.target);
           args = observe
-            ? ["--observe", "fill", params.target, params.value ?? ""]
-            : ["fill", params.target, params.value ?? ""];
+            ? ["--observe", "fill", safeTarget, "--", params.value ?? ""]
+            : ["fill", safeTarget, "--", params.value ?? ""];
           break;
         }
         case "get_text": {
           if (!params.target) throw new Error("browser.action get_text requires `target` selector");
-          args = ["get", "text", params.target];
+          const safeTarget = assertNonFlagArg("get_text target", params.target);
+          args = ["get", "text", safeTarget];
           break;
         }
         case "errors": {
@@ -259,7 +271,7 @@ export class BrowserBridge {
           break;
         }
         case "insert_text": {
-          args = ["keyboard", "inserttext", params.value ?? ""];
+          args = ["keyboard", "inserttext", "--", params.value ?? ""];
           break;
         }
         case "screenshot": {
@@ -303,7 +315,7 @@ export class BrowserBridge {
 
   /**
    * Lightweight SSO health check on a persistent profile: opens a temporary probe tab,
-   * inspects the resulting URL against `loginUrlPattern`, and closes the probe tab cleanly.
+   * focuses it strictly inside `withProfileLock`, inspects URL/selector, and releases it cleanly.
    */
   public async probeSsoHealth(params: BrowserSsoProbeParams): Promise<BrowserSsoHealth> {
     const profileKey = sanitizeSessionToken(params.profileId);
@@ -316,47 +328,54 @@ export class BrowserBridge {
         initialUrl: params.checkUrl,
         allowedDomains: [],
       });
+      const internalLease = this.leases.get(lease.leaseId);
 
       try {
         const profileDir = join(this.profilesDir, profileKey);
-        const urlRes = await this.runForProfile(profileKey, profileDir, ["get", "url"]);
-        const currentUrl = urlRes.stdout.trim();
-        const lowerUrl = currentUrl.toLowerCase();
-        const pattern = params.loginUrlPattern.toLowerCase();
+        return await this.withProfileLock(profileKey, async () => {
+          if (internalLease) {
+            await this.runForProfile(profileKey, profileDir, ["tab", internalLease.label]);
+          }
+          const urlRes = await this.runForProfile(profileKey, profileDir, ["get", "url"]);
+          const currentUrl = urlRes.stdout.trim();
+          const lowerUrl = currentUrl.toLowerCase();
+          const pattern = params.loginUrlPattern.toLowerCase();
 
-        if (pattern && lowerUrl.includes(pattern)) {
-          return {
-            profileId: profileKey,
-            status: "expired",
-            currentUrl,
-            checkedAt,
-            detail: `Redirected to login URL matching "${params.loginUrlPattern}". Takeover required.`,
-          };
-        }
-
-        if (params.expectedSelector) {
-          const textRes = await this.runForProfile(profileKey, profileDir, [
-            "get",
-            "text",
-            params.expectedSelector,
-          ]).catch(() => null);
-          if (!textRes || !textRes.stdout.trim()) {
+          if (pattern && lowerUrl.includes(pattern)) {
             return {
               profileId: profileKey,
               status: "expired",
               currentUrl,
               checkedAt,
-              detail: `Expected authenticated selector "${params.expectedSelector}" not present.`,
+              detail: `Redirected to login URL matching "${params.loginUrlPattern}". Takeover required.`,
             };
           }
-        }
 
-        return {
-          profileId: profileKey,
-          status: "healthy",
-          currentUrl,
-          checkedAt,
-        };
+          if (params.expectedSelector) {
+            const safeSelector = assertNonFlagArg("expectedSelector", params.expectedSelector);
+            const textRes = await this.runForProfile(profileKey, profileDir, [
+              "get",
+              "text",
+              safeSelector,
+            ]).catch(() => null);
+            if (!textRes || !textRes.stdout.trim()) {
+              return {
+                profileId: profileKey,
+                status: "expired",
+                currentUrl,
+                checkedAt,
+                detail: `Expected authenticated selector "${params.expectedSelector}" not present.`,
+              };
+            }
+          }
+
+          return {
+            profileId: profileKey,
+            status: "healthy",
+            currentUrl,
+            checkedAt,
+          };
+        });
       } finally {
         await this.releaseTabLease(lease.leaseId, false);
       }
@@ -486,7 +505,7 @@ export class BrowserBridge {
 
     if (event.type === "insert_text") {
       const profileDir = join(this.profilesDir, profileKey);
-      await this.runForProfile(profileKey, profileDir, ["keyboard", "inserttext", event.text]);
+      await this.runForProfile(profileKey, profileDir, ["keyboard", "inserttext", "--", event.text]);
       return true;
     }
 
