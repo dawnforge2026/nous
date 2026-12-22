@@ -92,6 +92,8 @@ export class NodeAgent {
   private readonly pty: HerdrPtyRuntime | null;
   private readonly adapters = new Map<string, AcpProviderAdapter>();
   private readonly activeRuns = new Map<string, ActiveRunState>();
+  /** Highest generation established by `session.cancel` per session, fencing stale late `session.run_turn` RPCs. */
+  private readonly fencedGenerations = new Map<string, number>();
   private readonly pendingApprovals = new Map<string, (decision: ApprovalDecision) => void>();
   private readonly allowedRoots: string[];
   private readonly name: string;
@@ -336,6 +338,11 @@ export class NodeAgent {
       switch (method) {
         case "session.run_turn": {
           const parsed = RunTurnParamsSchema.parse(params);
+          const fencedGen = this.fencedGenerations.get(parsed.sessionId) ?? 0;
+          if (parsed.generation < fencedGen) {
+            replyOk({ accepted: false, fenced: true, runId: parsed.runId });
+            return;
+          }
           const adapter = this.adapters.get(parsed.provider);
           if (!adapter) {
             replyErr(`Provider not configured on node ${this.identity.nodeId}: ${parsed.provider}`);
@@ -465,9 +472,17 @@ export class NodeAgent {
 
         case "session.cancel": {
           const parsed = SessionCancelParamsSchema.parse(params);
+          const prevFence = this.fencedGenerations.get(parsed.sessionId) ?? 0;
+          if (parsed.newGeneration > prevFence) {
+            this.fencedGenerations.set(parsed.sessionId, parsed.newGeneration);
+          }
           let cancelled = 0;
           for (const run of this.activeRuns.values()) {
-            if (run.sessionId === parsed.sessionId && (!parsed.runId || run.runId === parsed.runId)) {
+            if (
+              run.sessionId === parsed.sessionId &&
+              run.generation < parsed.newGeneration &&
+              (!parsed.runId || run.runId === parsed.runId)
+            ) {
               run.abort.abort();
               cancelled++;
             }
