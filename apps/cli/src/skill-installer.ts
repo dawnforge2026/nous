@@ -7,22 +7,28 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 
 export type SkillInstallTarget = "claude" | "codex" | "antigravity" | "cursor" | "agents" | "all";
 
+/** Internal Nous platform meta-skills (excluded from external AI installs unless `--include-meta`). */
+const INTERNAL_META_SKILLS = new Set(["bot-architect", "skill-distiller"]);
+
 export interface BundledSkillSummary {
   name: string;
   description: string;
+  scope: "external_cli" | "internal_meta";
+  references: string[];
   sourceDir: string;
   skillFile: string;
 }
 
 export interface SkillInstallResult {
   target: SkillInstallTarget;
+  includeMeta: boolean;
   installedDirs: string[];
   skills: string[];
   copiedFiles: number;
 }
 
 /**
- * Resolves the repository/package `skills/` directory containing all bundled agentskills.io skills.
+ * Resolves the repository/package `skills/` directory containing bundled agentskills.io skills.
  */
 export function resolveBundledSkillsDir(explicitDir?: string): string {
   if (explicitDir && existsSync(resolve(explicitDir))) {
@@ -53,6 +59,15 @@ function parseFrontmatter(md: string): { name?: string; description?: string } {
   return out;
 }
 
+function listReferenceFiles(skillDir: string): string[] {
+  const refsDir = join(skillDir, "references");
+  if (!existsSync(refsDir) || !statSync(refsDir).isDirectory()) return [];
+  return readdirSync(refsDir)
+    .filter((f) => f.endsWith(".md"))
+    .sort()
+    .map((f) => `references/${f}`);
+}
+
 export function listBundledSkills(skillsDir?: string): BundledSkillSummary[] {
   const root = resolveBundledSkillsDir(skillsDir);
   if (!existsSync(root)) return [];
@@ -64,9 +79,12 @@ export function listBundledSkills(skillsDir?: string): BundledSkillSummary[] {
     if (!statSync(dir).isDirectory() || !existsSync(skillFile)) continue;
     const raw = readFileSync(skillFile, "utf-8");
     const fm = parseFrontmatter(raw);
+    const name = fm.name || entry;
     results.push({
-      name: fm.name || entry,
+      name,
       description: fm.description || "",
+      scope: INTERNAL_META_SKILLS.has(name) ? "internal_meta" : "external_cli",
+      references: listReferenceFiles(dir),
       sourceDir: dir,
       skillFile,
     });
@@ -74,18 +92,45 @@ export function listBundledSkills(skillsDir?: string): BundledSkillSummary[] {
   return results;
 }
 
-export function readBundledSkill(name: string, skillsDir?: string): {
+/**
+ * Reads either a skill's `SKILL.md` (`nous`) or a nested reference doc (`nous/browser` or `nous/references/browser.md`).
+ */
+export function readBundledSkill(nameOrRef: string, skillsDir?: string): {
   name: string;
   description: string;
+  references: string[];
   markdown: string;
 } | null {
-  const found = listBundledSkills(skillsDir).find((s) => s.name === name);
-  if (!found) return null;
-  return {
-    name: found.name,
-    description: found.description,
-    markdown: readFileSync(found.skillFile, "utf-8"),
-  };
+  const all = listBundledSkills(skillsDir);
+  const direct = all.find((s) => s.name === nameOrRef);
+  if (direct) {
+    return {
+      name: direct.name,
+      description: direct.description,
+      references: direct.references,
+      markdown: readFileSync(direct.skillFile, "utf-8"),
+    };
+  }
+
+  // Support `<skill>/<ref>` shorthand, e.g. `nous/browser` or `nous/references/browser.md`
+  const slashIdx = nameOrRef.indexOf("/");
+  if (slashIdx > 0) {
+    const skillName = nameOrRef.slice(0, slashIdx);
+    const refPart = nameOrRef.slice(slashIdx + 1).replace(/^references\//, "").replace(/\.md$/, "");
+    const skill = all.find((s) => s.name === skillName);
+    if (skill) {
+      const refFile = join(skill.sourceDir, "references", `${refPart}.md`);
+      if (existsSync(refFile)) {
+        return {
+          name: `${skill.name}/${refPart}`,
+          description: `Reference doc for ${skill.name}: references/${refPart}.md`,
+          references: skill.references,
+          markdown: readFileSync(refFile, "utf-8"),
+        };
+      }
+    }
+  }
+  return null;
 }
 
 export function resolveTargetSkillDirs(opts: {
@@ -134,18 +179,23 @@ function copyDirRecursive(srcDir: string, dstDir: string, force: boolean): numbe
 }
 
 /**
- * Installs all bundled `agentskills.io` Nous skills into external AI agent discovery directories
- * (Claude Code, Codex, Antigravity, Cursor, or project `.agents/skills`).
+ * Installs Nous `agentskills.io` skills into external AI discovery directories.
+ * By default installs ONLY the single mainstream entrypoint skill (`nous/` + `references/*.md`, ~55 tokens always-loaded).
+ * Pass `includeMeta: true` to also install internal Nous platform meta-skills (`bot-architect`, `skill-distiller`).
  */
 export function installBundledSkills(opts: {
   target: SkillInstallTarget;
+  includeMeta?: boolean;
   skillsDir?: string;
   homeDir?: string;
   projectDir?: string;
   customDir?: string;
   force?: boolean;
 }): SkillInstallResult {
-  const skills = listBundledSkills(opts.skillsDir);
+  const includeMeta = opts.includeMeta ?? false;
+  const skills = listBundledSkills(opts.skillsDir).filter(
+    (s) => includeMeta || s.scope === "external_cli",
+  );
   const destRoots = resolveTargetSkillDirs({
     target: opts.target,
     homeDir: opts.homeDir,
@@ -165,6 +215,7 @@ export function installBundledSkills(opts: {
 
   return {
     target: opts.target,
+    includeMeta,
     installedDirs: destRoots,
     skills: skills.map((s) => s.name),
     copiedFiles,

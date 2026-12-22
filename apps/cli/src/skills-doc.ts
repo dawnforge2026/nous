@@ -6,9 +6,9 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 
 ## Skill Discovery & External AI Integration (\`agentskills.io\`)
 
-- \`nous skills list --json\` — List all 8 bundled \`agentskills.io\` modular skills.
-- \`nous skills get [name] --json\` — Print this full CLI manual (no args) or a specific \`SKILL.md\` by name (\`nous-core\`, \`browser-core\`, \`nous-pty\`, \`nous-timemachine\`, \`nous-ops\`, \`bot-architect\`, \`skill-distiller\`, \`devtools-debug\`).
-- \`nous skills install --target claude|codex|antigravity|cursor|agents|all --json\` — Install all Nous skills into external AI agent auto-discovery paths (\`~/.claude/skills\`, \`~/.codex/skills\`, \`~/.gemini/antigravity/skills\`, \`~/.cursor/skills\`, \`.agents/skills\`).
+- \`nous skills list --json\` — List bundled skills (single external entrypoint \`nous\` with on-demand \`references/*.md\` + internal platform meta-skills).
+- \`nous skills get [name] --json\` — Print this full CLI manual (no args), a skill (\`nous\`), or an on-demand reference (\`nous/browser\`, \`nous/pty\`, \`nous/timemachine\`, \`nous/ops\`).
+- \`nous skills install --target claude|codex|antigravity|cursor|agents|all [--include-meta] --json\` — Install the single \`nous\` skill (~55 tokens always-loaded + zero-cost \`references/*.md\`) into external AI auto-discovery directories.
 - \`nous schema\` — Print JSON metadata for all CLI commands, bundled skills, and RPC methods.
 
 ## Node Diagnostics, Dual-Instance Profiles & 3-OS Deployment

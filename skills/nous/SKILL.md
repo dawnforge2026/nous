@@ -1,0 +1,39 @@
+---
+name: nous
+description: Control the Nous multi-machine Agent OS CLI (`nous`) to run remote sessions, commands, persistent PTYs, browsers, Git rollbacks, and diagnostics across Linux/macOS/Windows nodes.
+---
+
+# Nous Multi-Machine Agent OS CLI (`nous`)
+
+Use `nous` whenever you need to dispatch AI sessions, run commands, manage persistent background terminals, drive remote browsers, inspect Hidden Git Ref checkpoints, or manage isolated `work`/`home` nodes across Linux, macOS, and Windows.
+
+## Golden Rules
+1. **Always pass `--json`** so output is strict JSON (errors also return `{"ok":false,"error":"..."}`).
+2. **Never guess flags** — run `nous schema` or `nous skills get` to inspect commands matching this binary.
+3. **Pass `--request-id <id>`** on `nous session send` for 100% idempotent retries.
+4. **Load sub-references on demand** (zero context cost until needed):
+   - Remote browser (`agent-browser`, SSO, Chinese `insert_text`, `chrome-devtools-mcp`) -> read `references/browser.md`
+   - Persistent background terminals (`herdr-core` / `nous pty`) -> read `references/pty.md`
+   - Per-turn Hidden Git Refs & atomic rollback (`nous timemachine`) -> read `references/timemachine.md`
+   - Observatory, `doctor --sync`, dual-instance `work`/`home` profiles, 3-OS deploy, Cron -> read `references/ops.md`
+
+## Core Commands
+```bash
+# Discover online nodes and registered bots
+nous nodes list --json
+nous bots list --json
+
+# Create an isolated session & submit an idempotent turn
+nous session create --bot <botId> --json
+nous session send --session <sessionId> --cwd <absPath> --prompt "<task>" --request-id req_001 --json
+
+# Inspect events, hot-switch model, resolve L2 approval, or cancel
+nous session events --session <sessionId> --json
+nous session switch-model --session <sessionId> --model <model> --effort high --json
+nous approve --approval <approvalId> --session <sessionId> --decision allow_once|allow_session|reject --json
+nous session cancel --session <sessionId> --json
+
+# One-shot finite remote command (use references/pty.md for long-lived servers!) & bilingual FTS5 search
+nous exec --node <nodeId> --cwd <absPath> --cmd git --args status --json
+nous search "工作区检查点" --json
+```

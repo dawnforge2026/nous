@@ -62,46 +62,60 @@ describe("@nous/cli", () => {
     expect(CLI_SKILLS_MANUAL).toContain("nous observatory status");
   });
 
-  it("bundles 8 modular agentskills.io skills and installs them cleanly into external AI agent paths", () => {
+  it("bundles single mainstream `nous` skill (+ references/) and installs only 1 top-level skill into external AI tools by default", () => {
     const skills = listBundledSkills();
     const names = skills.map((s) => s.name);
-    for (const required of [
-      "nous-core",
-      "nous-pty",
-      "nous-timemachine",
-      "nous-ops",
-      "browser-core",
-      "bot-architect",
-      "skill-distiller",
-      "devtools-debug",
-    ]) {
-      expect(names).toContain(required);
-    }
+    expect(names).toEqual(["bot-architect", "nous", "skill-distiller"]);
 
-    const core = readBundledSkill("nous-core");
+    const nousSkill = skills.find((s) => s.name === "nous");
+    expect(nousSkill?.scope).toBe("external_cli");
+    expect(nousSkill?.references).toEqual([
+      "references/browser.md",
+      "references/ops.md",
+      "references/pty.md",
+      "references/timemachine.md",
+    ]);
+
+    const core = readBundledSkill("nous");
     expect(core?.markdown).toContain("nous session send");
-    expect(core?.markdown).toContain("--json");
+    expect(core?.markdown).toContain("references/browser.md");
+
+    const browserRef = readBundledSkill("nous/browser");
+    expect(browserRef?.markdown).toContain("nous browser lease");
 
     const scratch = join(tmpdir(), `nous-skill-install-${Date.now()}`);
     const fakeHome = join(scratch, "home");
     const fakeProject = join(scratch, "project");
     dirs.push(scratch);
 
+    // Default install: ONLY 1 top-level skill (`nous` + its `references/`), zero clutter!
     const installed = installBundledSkills({
       target: "all",
       homeDir: fakeHome,
       projectDir: fakeProject,
     });
     expect(installed.installedDirs).toHaveLength(5);
-    expect(installed.skills).toHaveLength(skills.length);
-    expect(existsSync(join(fakeHome, ".claude", "skills", "nous-core", "SKILL.md"))).toBe(true);
-    expect(existsSync(join(fakeHome, ".codex", "skills", "browser-core", "SKILL.md"))).toBe(true);
-    expect(existsSync(join(fakeHome, ".gemini", "antigravity", "skills", "nous-pty", "SKILL.md"))).toBe(true);
-    expect(existsSync(join(fakeHome, ".cursor", "skills", "nous-timemachine", "SKILL.md"))).toBe(true);
-    expect(existsSync(join(fakeProject, ".agents", "skills", "nous-ops", "SKILL.md"))).toBe(true);
+    expect(installed.skills).toEqual(["nous"]);
+    expect(existsSync(join(fakeHome, ".claude", "skills", "nous", "SKILL.md"))).toBe(true);
+    expect(existsSync(join(fakeHome, ".claude", "skills", "nous", "references", "browser.md"))).toBe(true);
+    expect(existsSync(join(fakeHome, ".codex", "skills", "nous", "references", "pty.md"))).toBe(true);
+    expect(existsSync(join(fakeHome, ".gemini", "antigravity", "skills", "nous", "references", "timemachine.md"))).toBe(true);
+    expect(existsSync(join(fakeHome, ".cursor", "skills", "nous", "references", "ops.md"))).toBe(true);
+    expect(existsSync(join(fakeProject, ".agents", "skills", "nous", "SKILL.md"))).toBe(true);
+    // Internal meta-skills NOT installed by default
+    expect(existsSync(join(fakeHome, ".claude", "skills", "bot-architect", "SKILL.md"))).toBe(false);
     expect(
-      readFileSync(join(fakeHome, ".claude", "skills", "nous-core", "SKILL.md"), "utf-8"),
-    ).toContain("name: nous-core");
+      readFileSync(join(fakeHome, ".claude", "skills", "nous", "SKILL.md"), "utf-8"),
+    ).toContain("name: nous");
+
+    // Opt-in `--include-meta` installs internal platform meta-skills too
+    const withMeta = installBundledSkills({
+      target: "claude",
+      includeMeta: true,
+      homeDir: fakeHome,
+    });
+    expect(withMeta.skills).toEqual(["bot-architect", "nous", "skill-distiller"]);
+    expect(existsSync(join(fakeHome, ".claude", "skills", "bot-architect", "SKILL.md"))).toBe(true);
   });
 
   it("scaffolds physically isolated work/home instances and renders verified 3-OS deployment artifacts", () => {

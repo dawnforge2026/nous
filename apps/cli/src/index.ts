@@ -166,21 +166,29 @@ export function buildCli(): Command {
   const skillsCmd = program.command("skills").description("Version-bound AI agent skill discovery & installer (agentskills.io)");
   skillsCmd
     .command("list")
-    .description("List all bundled agentskills.io skills shipped with Nous")
+    .description("List bundled agentskills.io skills (single external entrypoint `nous` + internal meta-skills)")
     .option("--skills-dir <dir>", "Optional custom skills directory")
     .action((opts) => {
       const globalOpts = program.opts<{ json: boolean }>();
       const skills = listBundledSkills(opts.skillsDir);
       printOut(
         globalOpts.json
-          ? { version: CLI_VERSION, skills: skills.map(({ name, description }) => ({ name, description })) }
-          : skills.map((s) => `${s.name} — ${s.description}`).join("\n"),
+          ? {
+              version: CLI_VERSION,
+              skills: skills.map(({ name, description, scope, references }) => ({
+                name,
+                description,
+                scope,
+                references,
+              })),
+            }
+          : skills.map((s) => `${s.name} [${s.scope}] — ${s.description}`).join("\n"),
         globalOpts.json,
       );
     });
   skillsCmd
     .command("get [name]")
-    .description("Print the CLI skill manual (no args) or a specific bundled SKILL.md by name")
+    .description("Print the CLI manual (no args), a skill SKILL.md (`nous`), or a sub-reference (`nous/browser`)")
     .option("--skills-dir <dir>", "Optional custom skills directory")
     .action((name: string | undefined, opts) => {
       const globalOpts = program.opts<{ json: boolean }>();
@@ -193,7 +201,7 @@ export function buildCli(): Command {
       }
       const found = readBundledSkill(name, opts.skillsDir);
       if (!found) {
-        throw new Error(`Unknown skill "${name}". Run \`nous skills list\` to see available skills.`);
+        throw new Error(`Unknown skill or reference "${name}". Run \`nous skills list\` to see available skills.`);
       }
       printOut(
         globalOpts.json ? { version: CLI_VERSION, ...found } : found.markdown,
@@ -202,8 +210,9 @@ export function buildCli(): Command {
     });
   skillsCmd
     .command("install")
-    .description("Install all Nous agentskills.io skills into external AI tools (Claude Code, Codex, Antigravity, Cursor, .agents)")
+    .description("Install the single `nous` agentskills.io skill (+ references/) into external AI tools")
     .option("--target <target>", "claude | codex | antigravity | cursor | agents | all", "agents")
+    .option("--include-meta", "Also install internal platform meta-skills (bot-architect, skill-distiller)", false)
     .option("--dir <dir>", "Override install directory directly")
     .option("--project <dir>", "Project root when --target agents or all", process.cwd())
     .option("--skills-dir <dir>", "Optional custom source skills directory")
@@ -212,6 +221,7 @@ export function buildCli(): Command {
       const globalOpts = program.opts<{ json: boolean }>();
       const res = installBundledSkills({
         target: opts.target as SkillInstallTarget,
+        includeMeta: Boolean(opts.includeMeta),
         customDir: opts.dir,
         projectDir: opts.project,
         skillsDir: opts.skillsDir,
