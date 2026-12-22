@@ -16,6 +16,7 @@ interface SessionState {
 
 const sessions = new Map<string, SessionState>();
 const nativeSystemPrompt = process.env.MOCK_NATIVE_SYSTEM_PROMPT === "1";
+const omitInitConfigCap = process.env.MOCK_OMIT_INIT_CONFIG_CAP === "1";
 
 function buildConfigOptions(model: string, effort: string): acp.SessionConfigOption[] {
   return [
@@ -34,7 +35,7 @@ function buildConfigOptions(model: string, effort: string): acp.SessionConfigOpt
     },
     {
       type: "select",
-      id: "effort",
+      id: omitInitConfigCap ? "reasoning_effort" : "effort",
       name: "Reasoning Effort",
       category: "thought_level",
       currentValue: effort,
@@ -42,7 +43,7 @@ function buildConfigOptions(model: string, effort: string): acp.SessionConfigOpt
         { value: "low", name: "Low" },
         { value: "medium", name: "Medium" },
         { value: "high", name: "High" },
-        { value: "xhigh", name: "Extra High" },
+        { value: omitInitConfigCap ? "max" : "xhigh", name: "Extra High" },
       ],
     },
   ];
@@ -83,7 +84,7 @@ await acp
     },
     _meta: {
       steering: { supported: true },
-      supportsConfigOptions: true,
+      ...(omitInitConfigCap ? {} : { supportsConfigOptions: true }),
     },
   }))
   .onRequest(acp.methods.agent.session.new, async (ctx) => {
@@ -158,7 +159,10 @@ await acp
     if (!s) throw acp.RequestError.invalidParams({}, "unknown session");
     if (ctx.params.configId === "model" && typeof ctx.params.value === "string") {
       s.model = ctx.params.value;
-    } else if (ctx.params.configId === "effort" && typeof ctx.params.value === "string") {
+    } else if (
+      (ctx.params.configId === "effort" || ctx.params.configId === "reasoning_effort") &&
+      typeof ctx.params.value === "string"
+    ) {
       s.effort = ctx.params.value;
     }
     return {

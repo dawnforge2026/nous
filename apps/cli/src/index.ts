@@ -300,6 +300,8 @@ export function buildCli(): Command {
     .requiredOption("--os <os>", "Target OS: linux | macos | windows")
     .option("--role <role>", "Daemon role: hub | node | all-in-one", "all-in-one")
     .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .option("--cli-entry <path>", "Explicit absolute path to Nous CLI entrypoint (defaults to installed dist/index.js)")
+    .option("--node-bin <path>", "Explicit persistent path to the node executable")
     .action((opts) => {
       const g = program.opts<{ json: boolean }>();
       const cfg = loadProfile(opts.profile, opts.profilesRoot);
@@ -307,7 +309,14 @@ export function buildCli(): Command {
         profile: cfg,
         os: opts.os as DeployTargetOs,
         role: opts.role as DeployRole,
+        cliEntry: opts.cliEntry,
+        nodeBin: opts.nodeBin,
       });
+      if (!g.json && artifact.warnings.length > 0) {
+        for (const w of artifact.warnings) {
+          console.error(`[nous deploy] ${w}`);
+        }
+      }
       printOut(g.json ? artifact : artifact.content, g.json);
     });
 

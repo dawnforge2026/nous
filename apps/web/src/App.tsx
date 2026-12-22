@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   Activity,
+  Download,
   Globe,
   History,
   MessageSquare,
@@ -30,6 +31,7 @@ import {
   syncTrayStatus,
   type DesktopRuntimeInfo,
 } from "./lib/tauri-bridge.js";
+import { UpdateBanner, WEB_APP_VERSION } from "./components/UpdateBanner.js";
 import { BrowserTakeoverView } from "./views/BrowserTakeoverView.js";
 import { ObservatoryView } from "./views/ObservatoryView.js";
 import { SessionsView } from "./views/SessionsView.js";
@@ -89,6 +91,7 @@ export function App() {
   const [liveTextBySession, setLiveTextBySession] = useState<Record<string, string>>({});
   const [liveThinkingBySession, setLiveThinkingBySession] = useState<Record<string, string>>({});
   const [eventTick, setEventTick] = useState(0);
+  const [updateCheckTick, setUpdateCheckTick] = useState(0);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -263,7 +266,9 @@ export function App() {
             <div>
               <div className="brand-title">Nous</div>
               <span className="brand-sub">
-                {desktopInfo ? `Desktop · ${activeProfile}` : "Agent OS v0.4"}
+                {desktopInfo
+                  ? `Desktop · ${activeProfile} · v${desktopInfo.tauriVersion}`
+                  : `Agent OS v${WEB_APP_VERSION}`}
               </span>
             </div>
           </div>
@@ -351,12 +356,25 @@ export function App() {
             <h1 className="topbar-title">{meta.title}</h1>
             <p className="topbar-subtitle">{meta.subtitle}</p>
           </div>
-          <div className="topbar-actions">
+          <div className="topbar-actions" style={{ display: "flex", gap: 8 }}>
+            <button
+              id="check-updates-btn"
+              className="btn btn-sm"
+              title="Check for Nous updates"
+              onClick={() => setUpdateCheckTick((n) => n + 1)}
+            >
+              <Download size={13} /> Updates
+            </button>
             <button id="global-refresh-btn" className="btn btn-sm" onClick={() => void refreshAll()}>
               <RefreshCw size={13} /> Sync
             </button>
           </div>
         </header>
+
+        <UpdateBanner
+          checkRequestTick={updateCheckTick}
+          currentVersion={desktopInfo?.tauriVersion ?? WEB_APP_VERSION}
+        />
 
         {authRequired && (
           <form

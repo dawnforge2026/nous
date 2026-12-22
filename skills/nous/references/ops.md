@@ -21,7 +21,7 @@ nous profile validate --profiles work,home --json
 # Render verified 3-OS daemon configs (Linux systemd --user, macOS LaunchAgent Aqua, Windows InteractiveToken)
 nous deploy render --profile work --os linux --role hub
 nous deploy render --profile home --os macos --role all-in-one
-nous deploy render --profile work --os windows --role node
+nous deploy render --profile work --os windows --role node --node-bin "C:\\Program Files\\nodejs\\node.exe"
 ```
 
 ## Authentication, Live Steer, Bots, Knowledge Drafts & Cron

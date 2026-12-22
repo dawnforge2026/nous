@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { FeishuChannelAdapter } from "@nous/channel-feishu";
 import type { ChannelAdapter } from "@nous/channel-sdk";
 import { TelegramChannelAdapter } from "@nous/channel-telegram";
@@ -211,7 +212,7 @@ export function resolveNodeProviders(
   ];
   return discoverInstalledAcpProviders({
     extraBinDirs: opts.extraBinDirs,
-    appDataDir: profile ? join(profile.paths.rootDir, "providers", "agy-data") : undefined,
+    appDataDir: profile ? `nous-${profile.profile}-agy` : undefined,
     geminiDir: profile ? join(profile.paths.rootDir, "providers", "gemini") : undefined,
     customProviders: custom,
     lookupExecutable: opts.lookupExecutable,
@@ -331,6 +332,74 @@ export type DeployTargetOs = "linux" | "macos" | "windows";
 export type DeployRole = "hub" | "node" | "all-in-one";
 
 /**
+ * Resolves the absolute path to the compiled Nous CLI entrypoint (`dist/index.js`),
+ * never falling back to a bare `"nous"` string that `node` cannot load as a module.
+ */
+export function resolveDefaultCliEntry(moduleUrl: string = import.meta.url): string {
+  const here = dirname(fileURLToPath(moduleUrl));
+  if (/[\\/]src$/i.test(here)) {
+    const builtDist = resolve(here, "..", "dist", "index.js");
+    if (existsSync(builtDist)) return builtDist;
+  }
+  return resolve(here, "index.js");
+}
+
+/**
+ * Detects ephemeral Windows `fnm_multishells` node paths (which vanish on reboot) and
+ * resolves a persistent `node.exe` installation when available, returning a clear warning otherwise.
+ */
+export function resolvePersistentNodeBin(
+  rawNodeBin: string,
+  opts: {
+    os: DeployTargetOs;
+    nodeVersion?: string;
+    env?: NodeJS.ProcessEnv;
+    exists?: (p: string) => boolean;
+  },
+): { nodeBin: string; warning?: string } {
+  if (opts.os !== "windows" || !/fnm_multishells/i.test(rawNodeBin)) {
+    return { nodeBin: rawNodeBin };
+  }
+
+  const env = opts.env ?? process.env;
+  const exists = opts.exists ?? existsSync;
+  const ver = opts.nodeVersion ?? process.version;
+  const fnmBases = [
+    env.FNM_DIR,
+    env.APPDATA ? `${env.APPDATA.replace(/[\\/]+$/, "")}\\fnm` : undefined,
+    env.LOCALAPPDATA ? `${env.LOCALAPPDATA.replace(/[\\/]+$/, "")}\\fnm` : undefined,
+  ].filter((d): d is string => Boolean(d && d.trim()));
+
+  const candidates: string[] = [];
+  for (const base of fnmBases) {
+    const clean = base.replace(/[\\/]+$/, "");
+    candidates.push(`${clean}\\node-versions\\${ver}\\installation\\node.exe`);
+    candidates.push(`${clean}\\aliases\\default\\node.exe`);
+  }
+  if (env.ProgramFiles) {
+    candidates.push(`${env.ProgramFiles.replace(/[\\/]+$/, "")}\\nodejs\\node.exe`);
+  }
+
+  for (const candidate of candidates) {
+    if (exists(candidate)) {
+      return {
+        nodeBin: candidate,
+        warning: `Detected ephemeral fnm_multishells path "${rawNodeBin}"; resolved persistent Node executable "${candidate}".`,
+      };
+    }
+  }
+
+  return {
+    nodeBin: rawNodeBin,
+    warning: `WARNING: "${rawNodeBin}" resides inside an ephemeral fnm_multishells directory that is removed after shell exit/reboot. Pass --node-bin <persistent-path-to-node.exe> before registering the Windows scheduled task.`,
+  };
+}
+
+function quoteSystemdArg(arg: string): string {
+  return /\s/.test(arg) ? `"${arg.replaceAll('"', '\\"')}"` : arg;
+}
+
+/**
  * Renders 3-OS production daemon definitions enforcing:
  * - Linux: `systemd --user` non-root unit with `UMask=0077`
  * - macOS: `LaunchAgent` in `Aqua` interactive session domain (Keychain & Chrome safe)
@@ -342,10 +411,21 @@ export function renderDeploymentArtifact(opts: {
   role: DeployRole;
   nodeBin?: string;
   cliEntry?: string;
-}): { filename: string; content: string; note: string } {
+  env?: NodeJS.ProcessEnv;
+  exists?: (p: string) => boolean;
+}): { filename: string; content: string; note: string; warnings: string[] } {
   const { profile, os, role } = opts;
-  const nodeBin = opts.nodeBin ?? process.execPath;
-  const cliEntry = opts.cliEntry ?? "nous";
+  const warnings: string[] = [];
+  const rawNodeBin = opts.nodeBin?.trim() || process.execPath;
+  const resolvedNode = resolvePersistentNodeBin(rawNodeBin, {
+    os,
+    env: opts.env,
+    exists: opts.exists,
+  });
+  const nodeBin = resolvedNode.nodeBin;
+  if (resolvedNode.warning) warnings.push(resolvedNode.warning);
+
+  const cliEntry = opts.cliEntry?.trim() || resolveDefaultCliEntry();
 
   const cliArgs =
     role === "hub"
@@ -367,7 +447,7 @@ UMask=0077
 Environment=NODE_ENV=production
 Environment=NOUS_PROFILE=${profile.profile}
 EnvironmentFile=-${profile.paths.credentialsFile}
-ExecStart=${nodeBin} ${cliEntry} ${cliArgs}
+ExecStart=${quoteSystemdArg(nodeBin)} ${quoteSystemdArg(cliEntry)} ${cliArgs}
 WorkingDirectory=${profile.paths.rootDir}
 Restart=on-failure
 RestartSec=3
@@ -381,6 +461,7 @@ WantedBy=default.target
       filename: unitName,
       content,
       note: "Install into ~/.config/systemd/user/ and enable via `systemctl --user enable --now`.",
+      warnings,
     };
   }
 
@@ -428,6 +509,7 @@ ${argsXml}
       filename: `${label}.plist`,
       content,
       note: "Install into ~/Library/LaunchAgents/ (Aqua interactive session; never root LaunchDaemon).",
+      warnings,
     };
   }
 
@@ -474,5 +556,6 @@ ${argsXml}
     filename: `${taskName}.xml`,
     content,
     note: "Import via `schtasks /Create /TN ... /XML ...` or `deploy/windows/register-nous-task.ps1` (InteractiveToken only; never Session 0 Windows Service).",
+    warnings,
   };
 }

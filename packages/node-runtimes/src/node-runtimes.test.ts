@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   computeSha256,
   detectOsSandboxKind,
+  findBrowserExecutable,
   findExecutableOnPath,
   HerdrPtyRuntime,
   hostExec,
@@ -134,6 +135,30 @@ describe("@nous/node-runtimes", () => {
     expect(report.checks.find((c) => c.name === "node")?.status).toBe("ok");
     expect(report.checks.find((c) => c.name === "git")?.status).toBe("ok");
     expect(report.capabilities.acpProviders.length).toBeGreaterThanOrEqual(2);
+  }, 15_000);
+
+  it("detects standard Windows Chrome and Edge paths even when absent from PATH", () => {
+    const winEnv = {
+      ProgramFiles: "C:\\Program Files",
+      "ProgramFiles(x86)": "C:\\Program Files (x86)",
+      LOCALAPPDATA: "C:\\Users\\dev\\AppData\\Local",
+    };
+
+    const chromeFound = findBrowserExecutable({
+      platform: "win32",
+      env: winEnv,
+      lookupOnPath: () => null,
+      exists: (p) => p === "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    });
+    expect(chromeFound).toBe("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe");
+
+    const edgeFound = findBrowserExecutable({
+      platform: "win32",
+      env: winEnv,
+      lookupOnPath: () => null,
+      exists: (p) => p === "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    });
+    expect(edgeFound).toBe("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe");
   });
 
   it("plans doctor --sync dry-run and strictly verifies SHA-256 before installing standalone binaries", async () => {

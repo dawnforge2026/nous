@@ -79,3 +79,13 @@ export function subscribeNativeProfileSwitch(
   window.addEventListener("nous:switch-profile", handler);
   return () => window.removeEventListener("nous:switch-profile", handler);
 }
+
+/**
+ * Subscribes to manual update check requests dispatched from the native Tauri system tray menu.
+ */
+export function subscribeNativeCheckUpdates(onCheck: () => void): () => void {
+  if (typeof window === "undefined") return () => undefined;
+  const handler = () => onCheck();
+  window.addEventListener("nous:check-updates", handler);
+  return () => window.removeEventListener("nous:check-updates", handler);
+}
