@@ -12,9 +12,11 @@ import {
   buildConfiguredChannelAdapters,
   defaultProfilesBaseDir,
   ensureProfileApiToken,
+  ensureProfileHmacSecret,
   initProfile,
   loadCredentialsEnvFile,
   loadProfile,
+  normalizeRemotePathInput,
   renderDeploymentArtifact,
   resolveNodeProviders,
   validateProfilesIsolation,
@@ -77,9 +79,11 @@ export interface StartHubRuntimeOptions {
   profilesRoot?: string;
   host?: string;
   port?: number;
+  publicBaseUrl?: string;
   dbPath?: string;
   webDistDir?: string;
   apiToken?: string;
+  hmacSecret?: string;
 }
 
 export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
@@ -90,10 +94,16 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     process.env.NOUS_API_TOKEN ??
     credentials.NOUS_API_TOKEN ??
     (profileCfg ? ensureProfileApiToken(profileCfg.paths.credentialsFile) : undefined);
+  const hmacSecret =
+    opts.hmacSecret ??
+    process.env.NOUS_HMAC_SECRET ??
+    credentials.NOUS_HMAC_SECRET ??
+    (profileCfg ? ensureProfileHmacSecret(profileCfg.paths.credentialsFile) : undefined);
 
   const hub = new HubServer({
     host: opts.host ?? profileCfg?.hub.host ?? "127.0.0.1",
     port: opts.port ?? profileCfg?.hub.port ?? 8787,
+    publicBaseUrl: opts.publicBaseUrl ?? profileCfg?.hub.publicBaseUrl,
     dbPath: resolve(opts.dbPath ?? profileCfg?.paths.dbPath ?? join(homedir(), ".nous", "hub.sqlite")),
     artifactDir: profileCfg?.paths.artifactDir,
     knowledgeDir: profileCfg?.paths.knowledgeDir,
@@ -101,6 +111,7 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     nonOwnerMode: profileCfg?.channels.nonOwnerMode,
     channelRoutes: profileCfg?.channels.routes,
     apiToken,
+    hmacSecret,
     allowedOrigins: profileCfg?.hub.allowedOrigins,
     webDistDir: opts.webDistDir
       ? resolve(opts.webDistDir)
@@ -109,7 +120,12 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
         : undefined,
   });
 
-  const { adapters, defaultBots, skipped } = buildConfiguredChannelAdapters(profileCfg, credentials);
+  const artifactBridge = hub.createChannelArtifactBridge();
+  const { adapters, defaultBots, skipped } = buildConfiguredChannelAdapters(
+    profileCfg,
+    credentials,
+    artifactBridge,
+  );
   for (const adapter of adapters) {
     hub.registerChannel(adapter, { defaultBotId: defaultBots[adapter.id] });
   }
@@ -129,23 +145,36 @@ export interface StartNodeRuntimeOptions {
   profilesRoot?: string;
   hubWsUrl?: string;
   nodeId?: string;
+  enrollToken?: string;
   customProviders?: AcpServerLaunchConfig[];
   lookupExecutable?: (name: string, extraDirs?: string[]) => string | null;
 }
 
 export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
   const profileCfg = opts.profile ? loadProfile(opts.profile, opts.profilesRoot) : null;
+  const credentials = profileCfg ? loadCredentialsEnvFile(profileCfg.paths.credentialsFile) : {};
   const defaultDataDir = join(homedir(), ".nous");
   const providers = resolveNodeProviders(profileCfg, {
     customProviders: opts.customProviders,
     lookupExecutable: opts.lookupExecutable,
   });
 
+  const enrollToken =
+    opts.enrollToken ??
+    (profileCfg?.node.enrollTokenEnv
+      ? (credentials[profileCfg.node.enrollTokenEnv] ?? process.env[profileCfg.node.enrollTokenEnv])
+      : undefined) ??
+    process.env.NOUS_NODE_ENROLL_TOKEN ??
+    credentials.NOUS_NODE_ENROLL_TOKEN ??
+    process.env.NOUS_API_TOKEN ??
+    credentials.NOUS_API_TOKEN;
+
   const nodeId = opts.nodeId ?? profileCfg?.node.nodeId ?? "node-local";
   const agent = new NodeAgent({
     nodeId,
     name: profileCfg?.node.name,
     hubWsUrl: opts.hubWsUrl ?? profileCfg?.node.hubWsUrl ?? "ws://127.0.0.1:8787/ws/node",
+    enrollToken,
     keyDir: profileCfg?.paths.keysDir ?? join(defaultDataDir, "keys"),
     allowedRoots: profileCfg?.node.allowedRoots,
     providers,
@@ -164,6 +193,7 @@ export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
 
 export interface StartAllInOneRuntimeOptions extends StartHubRuntimeOptions {
   nodeId?: string;
+  enrollToken?: string;
   customProviders?: AcpServerLaunchConfig[];
   lookupExecutable?: (name: string, extraDirs?: string[]) => string | null;
 }
@@ -174,8 +204,10 @@ export async function startAllInOneRuntime(opts: StartAllInOneRuntimeOptions = {
     const nodeStarted = await startNodeRuntime({
       profile: opts.profile,
       profilesRoot: opts.profilesRoot,
-      hubWsUrl: hubStarted.info.wsNodeUrl,
+      // Always dial loopback-normalized localWsNodeUrl (never 0.0.0.0, which fails on Windows)
+      hubWsUrl: hubStarted.info.localWsNodeUrl,
       nodeId: opts.nodeId,
+      enrollToken: opts.enrollToken ?? hubStarted.hub.apiToken,
       customProviders: opts.customProviders,
       lookupExecutable: opts.lookupExecutable,
     });
@@ -409,6 +441,7 @@ export function buildCli(): Command {
     .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
     .option("--host <host>", "Bind host")
     .option("--port <port>", "Bind port")
+    .option("--public-base-url <url>", "Reachable public/LAN Hub base URL (e.g. http://192.168.1.10:8787)")
     .option("--db <path>", "SQLite WAL database path")
     .option("--web-dist <dir>", "Optional built Web PWA dist directory to serve statically")
     .action(async (opts) => {
@@ -418,6 +451,7 @@ export function buildCli(): Command {
         profilesRoot: opts.profilesRoot,
         host: opts.host,
         port: opts.port ? Number(opts.port) : undefined,
+        publicBaseUrl: opts.publicBaseUrl,
         dbPath: opts.db,
         webDistDir: opts.webDist,
         apiToken: g.token,
@@ -445,12 +479,14 @@ export function buildCli(): Command {
     .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
     .option("--hub-ws <url>", "Hub WebSocket URL (ws://.../ws/node)")
     .option("--node-id <id>", "Execution node ID")
+    .option("--enroll-token <token>", "Enrollment token for first-time pairing to a non-loopback Hub")
     .action(async (opts) => {
       const started = await startNodeRuntime({
         profile: opts.profile,
         profilesRoot: opts.profilesRoot,
         hubWsUrl: opts.hubWs,
         nodeId: opts.nodeId,
+        enrollToken: opts.enrollToken,
       });
       console.log(
         JSON.stringify({
@@ -474,6 +510,7 @@ export function buildCli(): Command {
     .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
     .option("--host <host>", "Bind host")
     .option("--port <port>", "Bind port")
+    .option("--public-base-url <url>", "Reachable public/LAN Hub base URL (e.g. http://192.168.1.10:8787)")
     .option("--node-id <id>", "Local node id")
     .option("--db <path>", "SQLite WAL database path")
     .option("--web-dist <dir>", "Optional built Web PWA dist directory to serve statically")
@@ -484,6 +521,7 @@ export function buildCli(): Command {
         profilesRoot: opts.profilesRoot,
         host: opts.host,
         port: opts.port ? Number(opts.port) : undefined,
+        publicBaseUrl: opts.publicBaseUrl,
         nodeId: opts.nodeId,
         dbPath: opts.db,
         webDistDir: opts.webDist,
@@ -507,11 +545,31 @@ export function buildCli(): Command {
       process.once("SIGTERM", shutdown);
     });
 
-  const nodesCmd = program.command("nodes").description("Inspect registered execution nodes");
+  const nodesCmd = program.command("nodes").description("Inspect and pair execution nodes");
   nodesCmd.command("list").action(async () => {
     const g = program.opts<{ json: boolean }>();
     printOut(await hubApi("/api/v1/nodes"), g.json);
   });
+  nodesCmd
+    .command("enroll-token")
+    .description("Mint a short-lived pairing token for onboarding a new remote Node Agent")
+    .option("--ttl <seconds>", "Token lifetime in seconds", "900")
+    .option("--max-uses <n>", "Maximum node enrollments permitted for this token", "1")
+    .option("--note <text>", "Optional operator note")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi("/api/v1/nodes/enroll-token", {
+          method: "POST",
+          body: JSON.stringify({
+            ttlSeconds: Number(opts.ttl),
+            maxUses: Number(opts.maxUses),
+            note: opts.note,
+          }),
+        }),
+        g.json,
+      );
+    });
 
   const botsCmd = program.command("bots").description("Manage bots");
   botsCmd.command("list").action(async () => {
@@ -549,7 +607,7 @@ export function buildCli(): Command {
           defaultModel: opts.model,
           defaultEffort: opts.effort,
           permissionPolicy: opts.policy,
-          homeDir: resolve(opts.home),
+          homeDir: normalizeRemotePathInput(opts.home),
           enabledSkills: splitCsv(opts.skills),
           skillPacks: splitCsv(opts.skillPacks),
         }),
@@ -595,7 +653,7 @@ export function buildCli(): Command {
           headers: opts.requestId ? { "idempotency-key": opts.requestId, "x-caller-id": "cli" } : { "x-caller-id": "cli" },
           body: JSON.stringify({
             userPrompt: opts.prompt,
-            cwd: resolve(opts.cwd),
+            cwd: normalizeRemotePathInput(opts.cwd),
             useSandbox: opts.sandbox,
           }),
         }),
@@ -697,7 +755,7 @@ export function buildCli(): Command {
           body: JSON.stringify({
             command: opts.cmd,
             args: opts.args ?? [],
-            cwd: resolve(opts.cwd),
+            cwd: normalizeRemotePathInput(opts.cwd),
             useSandbox: opts.sandbox,
           }),
         }),
@@ -791,7 +849,7 @@ export function buildCli(): Command {
             cronExpr: opts.expr,
             kind: opts.kind,
             botId: opts.bot,
-            cwd: opts.cwd ? resolve(opts.cwd) : undefined,
+            cwd: opts.cwd ? normalizeRemotePathInput(opts.cwd) : undefined,
             prompt: opts.prompt,
           }),
         }),
@@ -835,7 +893,7 @@ export function buildCli(): Command {
     .option("--worktree <dir>", "Optional absolute worktree path to query refs live from node")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
-      const qs = opts.worktree ? `?worktreePath=${encodeURIComponent(resolve(opts.worktree))}` : "";
+      const qs = opts.worktree ? `?worktreePath=${encodeURIComponent(normalizeRemotePathInput(opts.worktree))}` : "";
       printOut(await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/checkpoints${qs}`), g.json);
     });
   tmCmd
@@ -847,7 +905,7 @@ export function buildCli(): Command {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const qs = new URLSearchParams({
-        worktreePath: resolve(opts.worktree),
+        worktreePath: normalizeRemotePathInput(opts.worktree),
         from: opts.from,
         to: opts.to,
       }).toString();
@@ -865,7 +923,7 @@ export function buildCli(): Command {
         await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/rollback`, {
           method: "POST",
           body: JSON.stringify({
-            worktreePath: resolve(opts.worktree),
+            worktreePath: normalizeRemotePathInput(opts.worktree),
             targetTurnIndex: Number(opts.turn),
             refName: opts.ref,
           }),
@@ -888,8 +946,8 @@ export function buildCli(): Command {
         await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/worktrees`, {
           method: "POST",
           body: JSON.stringify({
-            repoPath: resolve(opts.repo),
-            worktreePath: resolve(opts.worktree),
+            repoPath: normalizeRemotePathInput(opts.repo),
+            worktreePath: normalizeRemotePathInput(opts.worktree),
             branch: opts.branch,
             baseRef: opts.base,
           }),
@@ -903,7 +961,7 @@ export function buildCli(): Command {
     .requiredOption("--repo <dir>", "Absolute path to the base Git repository")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
-      const qs = new URLSearchParams({ repoPath: resolve(opts.repo) }).toString();
+      const qs = new URLSearchParams({ repoPath: normalizeRemotePathInput(opts.repo) }).toString();
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/worktrees?${qs}`),
         g.json,
@@ -921,8 +979,8 @@ export function buildCli(): Command {
         await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/worktrees`, {
           method: "DELETE",
           body: JSON.stringify({
-            repoPath: resolve(opts.repo),
-            worktreePath: resolve(opts.worktree),
+            repoPath: normalizeRemotePathInput(opts.repo),
+            worktreePath: normalizeRemotePathInput(opts.worktree),
             force: Boolean(opts.force),
           }),
         }),
@@ -952,7 +1010,7 @@ export function buildCli(): Command {
           method: "POST",
           body: JSON.stringify({
             name: opts.name,
-            cwd: resolve(opts.cwd),
+            cwd: normalizeRemotePathInput(opts.cwd),
             command: [opts.cmd, ...(opts.args ?? [])],
           }),
         }),

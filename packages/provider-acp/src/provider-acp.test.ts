@@ -353,4 +353,76 @@ describe("@nous/provider-acp", () => {
       await adapter.dispose();
     }
   }, 25_000);
+
+  it("P1-1 & P1-2: advertises honest clientCapabilities=false, does not misreport supportsEffort on model-only configOptions, and drains unhealthy turns without killing sibling concurrent turns", async () => {
+    const tsxCli = require.resolve("tsx/cli");
+
+    // 1. Model-only configOptions MUST NOT falsely flip supportsEffort=true, and clientCapabilities MUST be honest false
+    const modelOnlyAdapter = new AcpProviderAdapter({
+      id: "mock-acp-model-only",
+      command: process.execPath,
+      args: [tsxCli, MOCK_AGENT],
+      extraEnv: { MOCK_MODEL_ONLY_CONFIG: "1" },
+      idleTimeoutMs: 60_000,
+    });
+    try {
+      const res = await modelOnlyAdapter.runTurn({
+        runId: "run-model-only",
+        cwd: process.cwd(),
+        prompt: "[INSPECT_STATE]",
+        model: "gpt-5.4",
+        onEvent: () => undefined,
+      });
+      expect(res.capabilities.supportsEffort).toBe(false);
+      const state = JSON.parse(res.finalText) as {
+        model: string;
+        clientCapabilities: { fs?: { readTextFile?: boolean; writeTextFile?: boolean }; terminal?: boolean };
+      };
+      expect(state.model).toBe("gpt-5.4");
+      expect(state.clientCapabilities).toMatchObject({
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+      });
+    } finally {
+      await modelOnlyAdapter.dispose();
+    }
+
+    // 2. Concurrent turns sharing same cwd: Turn A hits cancel grace timeout -> process detaches/drains WITHOUT killing Turn B!
+    const concurrentAdapter = new AcpProviderAdapter({
+      id: "mock-acp-concurrent",
+      command: process.execPath,
+      args: [tsxCli, MOCK_AGENT],
+      idleTimeoutMs: 60_000,
+    });
+    try {
+      const acA = new AbortController();
+      const turnAPromise = concurrentAdapter.runTurn({
+        runId: "run-conc-a",
+        cwd: process.cwd(),
+        prompt: "[IGNORE_CANCEL]",
+        signal: acA.signal,
+        onEvent: (e) => {
+          if (e.type === "text_delta" && !acA.signal.aborted) {
+            acA.abort();
+          }
+        },
+      });
+      // Give Turn A a tiny head start so Turn B shares the same warm process entry
+      await new Promise((r) => setTimeout(r, 150));
+      const turnBPromise = concurrentAdapter.runTurn({
+        runId: "run-conc-b",
+        cwd: process.cwd(),
+        prompt: "[DELAYED_OK:3200]",
+        onEvent: () => undefined,
+      });
+
+      const [resA, resB] = await Promise.all([turnAPromise, turnBPromise]);
+      expect(resA.stopReason).toBe("cancelled");
+      expect(resB.stopReason).toBe("end_turn");
+      expect(resB.finalText).toContain("DELAYED_OK");
+      expect(resB.pid).toBe(resA.pid);
+    } finally {
+      await concurrentAdapter.dispose();
+    }
+  }, 30_000);
 });

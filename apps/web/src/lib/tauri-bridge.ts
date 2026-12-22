@@ -11,6 +11,7 @@ export interface DesktopRuntimeInfo {
   profile: string;
   tauriVersion: string;
   hubUrl: string;
+  updaterEndpoint?: string | null;
 }
 
 interface TauriInternals {

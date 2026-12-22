@@ -41,6 +41,9 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(conf.bundle.targets).toBe("all");
     expect(conf.bundle.createUpdaterArtifacts).toBe(true);
     expect(conf.app.security.csp).toContain("default-src 'self'");
+    expect(conf.app.security.csp).toContain("connect-src 'self' http: https: ws: wss:");
+    expect(conf.app.security.csp).toContain("img-src 'self' http: https: data: blob:");
+    expect(conf.app.security.csp).toContain("script-src 'self';");
     expect(conf.plugins?.updater?.pubkey?.length ?? 0).toBeGreaterThan(40);
     expect(conf.plugins?.updater?.endpoints).toContain(
       "https://github.com/dawnforge2026/nous/releases/latest/download/latest.json",

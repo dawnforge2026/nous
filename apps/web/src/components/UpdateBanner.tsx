@@ -2,10 +2,18 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUpCircle, CheckCircle2, ExternalLink, Loader2, X } from "lucide-react";
 import { isTauriDesktop, subscribeNativeCheckUpdates } from "../lib/tauri-bridge.js";
 
-export const WEB_APP_VERSION = "0.5.1";
+export const WEB_APP_VERSION = "0.5.2";
 export const RELEASES_REPO = "dawnforge2026/nous";
 const GITHUB_LATEST_RELEASE_API = `https://api.github.com/repos/${RELEASES_REPO}/releases/latest`;
 const GITHUB_RELEASES_URL = `https://github.com/${RELEASES_REPO}/releases/latest`;
+
+function isPrivateOrNotFoundUpdateError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /\b404\b|not found|valid release json|status code 404|private/i.test(msg);
+}
+
+const PRIVATE_REPO_UPDATE_NOTICE =
+  "Release feed returned 404 (repository is private or unreachable). Set NOUS_UPDATER_ENDPOINT to an internal manifest mirror, or install updates manually.";
 
 interface ParsedSemver {
   major: number;
@@ -75,11 +83,27 @@ export interface UpdateBannerProps {
   checkRequestTick: number;
   /** Current desktop/web version string for comparison. */
   currentVersion?: string;
+  /** Optional custom updater manifest URL (e.g. from `NOUS_UPDATER_ENDPOINT` for intranet mirrors). */
+  updaterEndpoint?: string | null;
+}
+
+function resolveConfiguredUpdaterEndpoint(propEndpoint?: string | null): string | null {
+  if (propEndpoint?.trim()) return propEndpoint.trim();
+  if (typeof window !== "undefined") {
+    try {
+      const saved = window.localStorage.getItem("nous.updaterEndpoint")?.trim();
+      if (saved) return saved;
+    } catch {
+      // Ignore storage restrictions
+    }
+  }
+  return null;
 }
 
 export function UpdateBanner({
   checkRequestTick,
   currentVersion = WEB_APP_VERSION,
+  updaterEndpoint,
 }: UpdateBannerProps) {
   const [phase, setPhase] = useState<UpdatePhase>("idle");
   const [updateInfo, setUpdateInfo] = useState<AvailableUpdateInfo | null>(null);
@@ -98,8 +122,10 @@ export function UpdateBanner({
         setPhase("checking");
       }
 
+      const customEndpoint = resolveConfiguredUpdaterEndpoint(updaterEndpoint);
+
       try {
-        if (isTauriDesktop()) {
+        if (isTauriDesktop() && !customEndpoint) {
           const { check } = await import("@tauri-apps/plugin-updater");
           const update = (await check()) as TauriUpdateHandle | null;
           if (update && update.version) {
@@ -116,32 +142,39 @@ export function UpdateBanner({
           return;
         }
 
-        // Standard Web / PWA fallback: lightweight read-only check against GitHub Releases API
+        // Custom intranet mirror (`latest.json`) OR standard Web / PWA fallback (GitHub Releases API)
+        const targetUrl = customEndpoint ?? GITHUB_LATEST_RELEASE_API;
         const controller = new AbortController();
         const timer = window.setTimeout(() => controller.abort(), 5000);
         try {
-          const resp = await fetch(GITHUB_LATEST_RELEASE_API, {
-            headers: { accept: "application/vnd.github+json" },
+          const resp = await fetch(targetUrl, {
+            headers: customEndpoint ? { accept: "application/json" } : { accept: "application/vnd.github+json" },
             signal: controller.signal,
           });
           if (!resp.ok) {
             if (manual) {
-              setErrorMessage(`Release check failed (HTTP ${resp.status})`);
+              setErrorMessage(
+                resp.status === 404
+                  ? PRIVATE_REPO_UPDATE_NOTICE
+                  : `Release check failed (HTTP ${resp.status})`,
+              );
               setPhase("error");
             }
             return;
           }
           const data = (await resp.json()) as {
+            version?: string;
+            notes?: string;
             tag_name?: string;
             html_url?: string;
             body?: string;
           };
-          const latestTag = data.tag_name ?? "";
-          if (latestTag && isNewerSemver(latestTag, currentVersion)) {
+          const latestRaw = data.version ?? data.tag_name ?? "";
+          if (latestRaw && isNewerSemver(latestRaw, currentVersion)) {
             setUpdateInfo({
-              version: latestTag.replace(/^v/i, ""),
-              notes: data.body?.split("\n").find((l) => l.trim().length > 0),
-              url: data.html_url ?? GITHUB_RELEASES_URL,
+              version: latestRaw.replace(/^v/i, ""),
+              notes: data.notes ?? data.body?.split("\n").find((l) => l.trim().length > 0),
+              url: data.html_url ?? customEndpoint ?? GITHUB_RELEASES_URL,
             });
             setPhase("available");
           } else {
@@ -153,14 +186,20 @@ export function UpdateBanner({
         }
       } catch (err) {
         if (manual) {
-          setErrorMessage(err instanceof Error ? err.message : "Unable to reach update server");
+          setErrorMessage(
+            isPrivateOrNotFoundUpdateError(err)
+              ? PRIVATE_REPO_UPDATE_NOTICE
+              : err instanceof Error
+                ? err.message
+                : "Unable to reach update server",
+          );
           setPhase("error");
         }
       } finally {
         inFlightRef.current = false;
       }
     },
-    [currentVersion],
+    [currentVersion, updaterEndpoint],
   );
 
   // Silent non-blocking startup check 2.5s after mount

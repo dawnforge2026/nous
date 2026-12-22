@@ -38,6 +38,8 @@ export const NodeRegisterParamsSchema = z.object({
   /** Reconnect reconciliation payload: Hub never blindly replays in-flight turns without checking this list. */
   activeRuns: z.array(ActiveRunReportSchema).default([]),
   challengeSignature: z.string().min(1),
+  /** Pairing/enrollment token required for unknown nodes enrolling against a non-loopback Hub. */
+  enrollToken: z.string().min(1).optional(),
 });
 export type NodeRegisterParams = z.infer<typeof NodeRegisterParamsSchema>;
 

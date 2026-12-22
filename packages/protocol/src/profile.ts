@@ -70,6 +70,8 @@ export const NousProfileConfigSchema = z.object({
   hub: z.object({
     host: z.string().min(1),
     port: z.number().int().min(1024).max(65535),
+    /** Explicit reachable URL advertised to remote nodes, MCP servers, and artifact download links (e.g. http://192.168.1.10:8787). */
+    publicBaseUrl: z.string().url().optional(),
     webDistDir: z.string().min(1).optional(),
     allowedOrigins: z.array(z.string().min(1)).default([]),
   }),
@@ -77,6 +79,8 @@ export const NousProfileConfigSchema = z.object({
     nodeId: z.string().min(1),
     name: z.string().min(1),
     hubWsUrl: z.string().min(1),
+    /** Optional env var name holding a pairing/enroll token in 0600 credentials.env (defaults to NOUS_NODE_ENROLL_TOKEN / NOUS_API_TOKEN). */
+    enrollTokenEnv: z.string().min(1).optional(),
     allowedRoots: z.array(z.string().min(1)).default([]),
     providers: z.array(ProfileProviderConfigSchema).default([]),
   }),
@@ -145,6 +149,7 @@ export function buildDefaultProfileConfig(
     baseDir?: string;
     host?: string;
     port?: number;
+    publicBaseUrl?: string;
     nodeId?: string;
     webDistDir?: string;
   } = {},
@@ -156,6 +161,7 @@ export function buildDefaultProfileConfig(
   const isWork = safeName === "work";
   const isHome = safeName === "home";
   const host = opts.host ?? "127.0.0.1";
+  const dialHost = host === "0.0.0.0" || host === "::" || host === "[::]" ? "127.0.0.1" : host;
   const defaultPort = isWork ? 8787 : isHome ? 8788 : 8789 + (safeName.charCodeAt(0) % 100);
   const port = opts.port ?? defaultPort;
 
@@ -167,12 +173,13 @@ export function buildDefaultProfileConfig(
     hub: {
       host,
       port,
+      ...(opts.publicBaseUrl ? { publicBaseUrl: opts.publicBaseUrl.replace(/\/$/, "") } : {}),
       ...(opts.webDistDir ? { webDistDir: resolve(opts.webDistDir) } : {}),
     },
     node: {
       nodeId: opts.nodeId ?? `node-${safeName}-local`,
       name: `${safeName}-workstation`,
-      hubWsUrl: `ws://${host}:${port}/ws/node`,
+      hubWsUrl: `ws://${dialHost}:${port}/ws/node`,
       allowedRoots: [join(rootDir, "workspaces")],
     },
     paths: {

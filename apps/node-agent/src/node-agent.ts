@@ -51,12 +51,15 @@ import {
   type NodeCapabilities,
 } from "@nous/protocol";
 import { AcpProviderAdapter, type AcpServerLaunchConfig } from "@nous/provider-acp";
+import { assertPathWithinAllowedRoots } from "./allowed-roots.js";
 import { loadOrCreateNodeIdentity, signNodeChallenge, type NodeIdentity } from "./identity.js";
 
 export interface NodeAgentOptions {
   nodeId: string;
   name?: string;
   hubWsUrl: string;
+  /** Optional pairing/enrollment token for first-time registration against a non-loopback Hub. */
+  enrollToken?: string;
   keyDir?: string;
   identity?: NodeIdentity;
   allowedRoots?: string[];
@@ -83,6 +86,7 @@ interface ActiveRunState {
  * Lightweight Node Agent daemon:
  * - Opens outbound reverse WS connection to Hub (zero inbound ports required).
  * - Authenticates via Ed25519 challenge-response and reports `activeRuns[]` on every reconnect.
+ * - Enforces `allowedRoots` (realpath-canonicalized) on every filesystem/exec/worktree/PTY RPC.
  * - Executes ACP turns (with L2 sync approval), `host.exec`, isolated-index Git checkpoints,
  *   `herdr-core` PTY management, and `agent-browser` tab leases + real-ack stream proxy.
  */
@@ -98,6 +102,7 @@ export class NodeAgent {
   private readonly allowedRoots: string[];
   private readonly name: string;
   private readonly hubWsUrl: string;
+  private readonly enrollToken?: string;
   private readonly capabilitiesOverride?: Partial<NodeCapabilities>;
   private readonly heartbeatIntervalMs: number;
   private readonly reconnectBaseDelayMs: number;
@@ -108,12 +113,13 @@ export class NodeAgent {
   private reconnectAttempt = 0;
   private stopped = false;
   private registered = false;
-  private readyResolvers: Array<() => void> = [];
+  private readyWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
 
   constructor(opts: NodeAgentOptions) {
     this.identity = opts.identity ?? loadOrCreateNodeIdentity(opts.nodeId, opts.keyDir);
     this.name = opts.name ?? opts.nodeId;
     this.hubWsUrl = opts.hubWsUrl;
+    this.enrollToken = opts.enrollToken?.trim() || undefined;
     this.allowedRoots = opts.allowedRoots ?? [];
     this.capabilitiesOverride = opts.capabilitiesOverride;
     this.heartbeatIntervalMs = opts.heartbeatIntervalMs ?? 10_000;
@@ -161,17 +167,29 @@ export class NodeAgent {
     if (this.isConnected) return Promise.resolve();
     return new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
+        const idx = this.readyWaiters.indexOf(waiter);
+        if (idx >= 0) this.readyWaiters.splice(idx, 1);
         reject(new Error(`NodeAgent ${this.identity.nodeId} failed to connect within ${timeoutMs}ms`));
       }, timeoutMs);
-      this.readyResolvers.push(() => {
-        clearTimeout(timer);
-        resolve();
-      });
+      const waiter = {
+        resolve: () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        reject: (err: Error) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      };
+      this.readyWaiters.push(waiter);
     });
   }
 
   public async stop(): Promise<void> {
     this.stopped = true;
+    for (const waiter of this.readyWaiters.splice(0)) {
+      waiter.reject(new Error(`NodeAgent ${this.identity.nodeId} stopped before connecting`));
+    }
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -206,7 +224,12 @@ export class NodeAgent {
 
   private connectSocket(): void {
     if (this.stopped) return;
-    const ws = new WebSocket(this.hubWsUrl);
+    const ws = new WebSocket(
+      this.hubWsUrl,
+      this.enrollToken
+        ? { headers: { authorization: `Bearer ${this.enrollToken}` } }
+        : undefined,
+    );
     this.ws = ws;
     this.registered = false;
 
@@ -223,8 +246,8 @@ export class NodeAgent {
         this.registered = true;
         this.reconnectAttempt = 0;
         this.startHeartbeat();
-        for (const fn of this.readyResolvers.splice(0)) {
-          fn();
+        for (const waiter of this.readyWaiters.splice(0)) {
+          waiter.resolve();
         }
         return;
       }
@@ -259,6 +282,7 @@ export class NodeAgent {
             allowedRoots: this.allowedRoots,
             activeRuns: this.listActiveRuns(),
             challengeSignature: sig,
+            ...(this.enrollToken ? { enrollToken: this.enrollToken } : {}),
           },
         });
         return;
@@ -267,11 +291,17 @@ export class NodeAgent {
       void this.handleHubRpc(ws, msg.id as string | number | undefined, method, msg.params);
     });
 
-    ws.on("close", () => {
+    ws.on("close", (code, reasonBuf) => {
       this.registered = false;
       if (this.heartbeatTimer) {
         clearInterval(this.heartbeatTimer);
         this.heartbeatTimer = null;
+      }
+      if (code === 4003 && this.readyWaiters.length > 0) {
+        const reason = reasonBuf.toString("utf-8") || "Node authentication or enrollment rejected";
+        for (const waiter of this.readyWaiters.splice(0)) {
+          waiter.reject(new Error(`NodeAgent ${this.identity.nodeId} rejected (4003): ${reason}`));
+        }
       }
       if (!this.stopped) {
         this.scheduleReconnect();
@@ -338,6 +368,7 @@ export class NodeAgent {
       switch (method) {
         case "session.run_turn": {
           const parsed = RunTurnParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.cwd, this.allowedRoots);
           const fencedGen = this.fencedGenerations.get(parsed.sessionId) ?? 0;
           if (parsed.generation < fencedGen) {
             replyOk({ accepted: false, fenced: true, runId: parsed.runId });
@@ -504,6 +535,7 @@ export class NodeAgent {
 
         case "host.exec": {
           const parsed = HostExecParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.cwd, this.allowedRoots);
           const res = await hostExec({
             command: parsed.command,
             args: parsed.args,
@@ -517,6 +549,8 @@ export class NodeAgent {
 
         case "worktree.create": {
           const parsed = WorktreeCreateParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.repoPath, this.allowedRoots);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
           const created = await createWorktree(parsed);
           replyOk(created);
           return;
@@ -524,6 +558,8 @@ export class NodeAgent {
 
         case "worktree.remove": {
           const parsed = WorktreeRemoveParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.repoPath, this.allowedRoots);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
           await Promise.allSettled(
             [...this.adapters.values()].map((adapter) =>
               adapter.evictIdleWorkersForPath(parsed.worktreePath),
@@ -536,6 +572,7 @@ export class NodeAgent {
 
         case "worktree.list": {
           const parsed = WorktreeListParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.repoPath, this.allowedRoots);
           const worktrees = await listWorktrees(parsed.repoPath);
           replyOk({ worktrees });
           return;
@@ -543,6 +580,7 @@ export class NodeAgent {
 
         case "worktree.checkpoint": {
           const parsed = WorktreeCheckpointParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
           const cp = await captureCheckpoint(parsed);
           replyOk(cp);
           return;
@@ -550,6 +588,7 @@ export class NodeAgent {
 
         case "worktree.checkpoints": {
           const parsed = WorktreeCheckpointsListParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
           const entries = await listCheckpoints(parsed.worktreePath, parsed.sessionId);
           replyOk({ checkpoints: entries });
           return;
@@ -557,6 +596,7 @@ export class NodeAgent {
 
         case "worktree.diff": {
           const parsed = WorktreeDiffParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
           const diff = await diffCheckpoints(parsed.worktreePath, parsed.fromRef, parsed.toRef);
           replyOk({ diff });
           return;
@@ -564,6 +604,7 @@ export class NodeAgent {
 
         case "worktree.restore": {
           const parsed = WorktreeRestoreParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
           const res = await restoreCheckpoint(parsed.worktreePath, parsed.refName);
           replyOk(res);
           return;
@@ -582,11 +623,12 @@ export class NodeAgent {
         }
 
         case "pty.run": {
+          const parsed = PtyRunParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.cwd, this.allowedRoots);
           if (!this.pty) {
             replyErr("herdr-core (hc) is not installed on this node");
             return;
           }
-          const parsed = PtyRunParamsSchema.parse(params);
           const res = await this.pty.runBackground(parsed);
           replyOk(res);
           return;

@@ -9,8 +9,16 @@ export type OutboxHandler = (effect: OutboxEffectRow) => Promise<{
   keepInflight?: boolean;
 }>;
 
+export interface OutboxRetryableError extends Error {
+  /** Explicitly controls whether OutboxWorker should retry this failure (even for node.run_turn when RPC never left Hub). */
+  readonly outboxRetryable?: boolean;
+  /** Optional override for max attempts before dead-lettering. */
+  readonly outboxMaxAttempts?: number;
+}
+
 export interface OutboxWorkerOptions {
   pollIntervalMs?: number;
+  baseRetryDelayMs?: number;
   lanes?: OutboxLane[];
 }
 
@@ -27,6 +35,7 @@ export class OutboxWorker {
   private readonly activeByLane = new Map<OutboxLane, boolean>();
   private running = false;
   private readonly pollIntervalMs: number;
+  private readonly baseRetryDelayMs: number;
   private readonly lanes: OutboxLane[];
 
   constructor(
@@ -34,6 +43,7 @@ export class OutboxWorker {
     opts: OutboxWorkerOptions = {},
   ) {
     this.pollIntervalMs = opts.pollIntervalMs ?? 50;
+    this.baseRetryDelayMs = opts.baseRetryDelayMs ?? 500;
     this.lanes = opts.lanes ?? DEFAULT_LANES;
   }
 
@@ -80,6 +90,8 @@ export class OutboxWorker {
               effect.id,
               `No handler registered for effect_type=${effect.effectType}`,
               false,
+              1,
+              this.baseRetryDelayMs,
             );
             return;
           }
@@ -89,8 +101,27 @@ export class OutboxWorker {
               this.orchestrator.markOutboxDone(effect.id);
             }
           } catch (err) {
-            const retryable = effect.effectType !== "node.run_turn";
-            this.orchestrator.markOutboxFailed(effect.id, String(err), retryable);
+            const tagged = err as Partial<OutboxRetryableError> | null;
+            const isRunTurn = effect.effectType === "node.run_turn";
+            // For side-effecting node.run_turn, ONLY retry errors explicitly tagged `outboxRetryable: true`
+            // (deterministic pre-dispatch connection failures where the RPC never reached the node).
+            const retryable = isRunTurn
+              ? tagged?.outboxRetryable === true
+              : tagged?.outboxRetryable !== false;
+            const maxAttempts =
+              typeof tagged?.outboxMaxAttempts === "number" && tagged.outboxMaxAttempts > 0
+                ? tagged.outboxMaxAttempts
+                : isRunTurn
+                  ? 3
+                  : 5;
+            const message = err instanceof Error ? err.message : String(err);
+            this.orchestrator.markOutboxFailed(
+              effect.id,
+              message,
+              retryable,
+              maxAttempts,
+              this.baseRetryDelayMs,
+            );
           }
         }),
       );

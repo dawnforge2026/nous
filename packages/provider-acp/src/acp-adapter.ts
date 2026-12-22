@@ -110,6 +110,8 @@ interface WarmProcessEntry {
   idleTimer: NodeJS.Timeout | null;
   lastUsedAt: number;
   alive: boolean;
+  /** True when marked unhealthy/draining while other concurrent turns are still in flight. */
+  draining: boolean;
 }
 
 const DEFAULT_CAPABILITIES: ProviderCapabilities = {
@@ -273,7 +275,15 @@ export class AcpProviderAdapter {
   private readonly idleTimeoutMs: number;
   private readonly maxWarmProcesses: number;
   private readonly pool = new Map<string, WarmProcessEntry>();
-  private readonly pendingSpawns = new Map<string, Promise<WarmProcessEntry>>();
+  private readonly drainingEntries = new Set<WarmProcessEntry>();
+  private readonly pendingSpawns = new Map<
+    string,
+    {
+      promise: Promise<WarmProcessEntry>;
+      abortController: AbortController;
+      waiters: Set<symbol>;
+    }
+  >();
   private readonly activeRuns = new Map<
     string,
     { entry: WarmProcessEntry; sessionId: string; turn: ActiveTurnContext }
@@ -316,14 +326,23 @@ export class AcpProviderAdapter {
   }
 
   /**
-   * Shuts down all warm pooled ACP processes cleanly and waits for child exit handles
+   * Shuts down all warm pooled and draining ACP processes cleanly and waits for child exit handles
    * (prevents Windows `EBUSY` directory locks on teardown).
    */
   public async dispose(): Promise<void> {
+    for (const pending of this.pendingSpawns.values()) {
+      pending.waiters.clear();
+      pending.abortController.abort();
+    }
     const entries = [...this.pool.entries()];
+    const draining = [...this.drainingEntries];
     this.pool.clear();
+    this.drainingEntries.clear();
     this.activeRuns.clear();
-    await Promise.allSettled(entries.map(([key, entry]) => this.evictProcess(key, entry)));
+    await Promise.allSettled([
+      ...entries.map(([key, entry]) => this.evictProcess(key, entry)),
+      ...draining.map((entry) => this.evictProcess(entry.key, entry)),
+    ]);
   }
 
   /**
@@ -519,15 +538,25 @@ export class AcpProviderAdapter {
     } finally {
       entry.inFlightCount = Math.max(0, entry.inFlightCount - 1);
       entry.lastUsedAt = Date.now();
-      const broken =
-        turnFailedTransport ||
+      const processDead =
         !entry.alive ||
         entry.conn.signal.aborted ||
         entry.child.exitCode !== null ||
         entry.child.signalCode !== null;
 
-      if (broken) {
+      if (processDead) {
         await this.evictProcess(poolKey, entry);
+      } else if (turnFailedTransport || entry.draining) {
+        // Detach from pool so new turns spawn a clean process, but NEVER kill the child
+        // while sibling concurrent sessions are still running on this warm process.
+        entry.draining = true;
+        if (this.pool.get(poolKey) === entry) {
+          this.pool.delete(poolKey);
+        }
+        this.drainingEntries.add(entry);
+        if (entry.inFlightCount === 0) {
+          await this.evictProcess(poolKey, entry);
+        }
       } else if (entry.inFlightCount === 0) {
         entry.idleTimer = setTimeout(() => {
           if (entry.inFlightCount === 0) {
@@ -546,6 +575,7 @@ export class AcpProviderAdapter {
     const existing = this.pool.get(poolKey);
     if (
       existing &&
+      !existing.draining &&
       existing.alive &&
       existing.child.exitCode === null &&
       existing.child.signalCode === null &&
@@ -554,24 +584,86 @@ export class AcpProviderAdapter {
       return existing;
     }
     if (existing) {
-      await this.evictProcess(poolKey, existing);
+      if (existing.draining && existing.inFlightCount > 0) {
+        this.pool.delete(poolKey);
+        this.drainingEntries.add(existing);
+      } else {
+        await this.evictProcess(poolKey, existing);
+      }
     }
 
-    const inflightSpawn = this.pendingSpawns.get(poolKey);
-    if (inflightSpawn) {
-      return inflightSpawn;
+    if (opts.signal?.aborted) {
+      throw new Error(`ACP turn aborted before initialize for ${this.config.id}`);
     }
 
-    const spawnPromise = this.spawnWarmProcess(poolKey, opts).finally(() => {
-      this.pendingSpawns.delete(poolKey);
-    });
-    this.pendingSpawns.set(poolKey, spawnPromise);
-    return spawnPromise;
+    let pending = this.pendingSpawns.get(poolKey);
+    if (!pending) {
+      const abortController = new AbortController();
+      const waiters = new Set<symbol>();
+      const record = {
+        promise: null as unknown as Promise<WarmProcessEntry>,
+        abortController,
+        waiters,
+      };
+      record.promise = this.spawnWarmProcess(
+        poolKey,
+        opts.cwd,
+        opts.sandbox,
+        abortController.signal,
+      ).finally(() => {
+        if (this.pendingSpawns.get(poolKey) === record) {
+          this.pendingSpawns.delete(poolKey);
+        }
+      });
+      // Prevent unhandled rejection when last waiter aborts and spawn rejects asynchronously
+      record.promise.catch(() => undefined);
+      this.pendingSpawns.set(poolKey, record);
+      pending = record;
+    }
+
+    const waiterId = Symbol("acp-spawn-waiter");
+    pending.waiters.add(waiterId);
+
+    if (!opts.signal) {
+      try {
+        return await pending.promise;
+      } finally {
+        pending.waiters.delete(waiterId);
+      }
+    }
+
+    const callerSignal = opts.signal;
+    let onCallerAbort: (() => void) | undefined;
+    try {
+      return await Promise.race([
+        pending.promise,
+        new Promise<never>((_, reject) => {
+          onCallerAbort = () => {
+            pending!.waiters.delete(waiterId);
+            // Only abort the shared initializing child when NO other concurrent caller is waiting
+            if (pending!.waiters.size === 0) {
+              pending!.abortController.abort();
+            }
+            reject(new Error(`ACP turn aborted during initialize for ${this.config.id}`));
+          };
+          if (callerSignal.aborted) {
+            onCallerAbort();
+          } else {
+            callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+          }
+        }),
+      ]);
+    } finally {
+      pending.waiters.delete(waiterId);
+      if (onCallerAbort) callerSignal.removeEventListener("abort", onCallerAbort);
+    }
   }
 
   private async spawnWarmProcess(
     poolKey: string,
-    opts: AcpRunTurnOptions,
+    cwd: string,
+    sandbox: SandboxSpec | null | undefined,
+    spawnAbortSignal: AbortSignal,
   ): Promise<WarmProcessEntry> {
     // Enforce max warm pool size by evicting oldest idle entry
     if (this.pool.size >= this.maxWarmProcesses) {
@@ -594,8 +686,8 @@ export class AcpProviderAdapter {
       extraEnv: { NO_BROWSER: "1", ...this.config.extraEnv },
     });
 
-    const prepared = opts.sandbox
-      ? prepareSandboxedCommand(this.config.command, this.config.args ?? [], opts.sandbox)
+    const prepared = sandbox
+      ? prepareSandboxedCommand(this.config.command, this.config.args ?? [], sandbox)
       : {
           executable: this.config.command,
           args: this.config.args ?? [],
@@ -607,7 +699,7 @@ export class AcpProviderAdapter {
       prepared.executable,
       prepared.args,
       {
-        cwd: opts.cwd,
+        cwd,
         detached: process.platform !== "win32",
         stdio: ["pipe", "pipe", "pipe"],
         env: cleanEnv,
@@ -624,7 +716,7 @@ export class AcpProviderAdapter {
 
     const entry: WarmProcessEntry = {
       key: poolKey,
-      cwd: resolve(opts.cwd),
+      cwd: resolve(cwd),
       child,
       pid: child.pid,
       childClosed,
@@ -644,6 +736,7 @@ export class AcpProviderAdapter {
       idleTimer: null,
       lastUsedAt: Date.now(),
       alive: true,
+      draining: false,
     };
 
     child.stderr.on("data", (d: Buffer) => {
@@ -683,7 +776,7 @@ export class AcpProviderAdapter {
       .onNotification(acp.methods.client.session.update, async (ctx) => {
         const { sessionId, update: u } = ctx.params;
         if (u.sessionUpdate === "config_option_update") {
-          entry.sessionConfigOptions.set(sessionId, u.configOptions);
+          this.recordSessionConfigOptions(entry, sessionId, u.configOptions);
           return;
         }
         const turn = entry.activeTurnsBySession.get(sessionId);
@@ -745,6 +838,7 @@ export class AcpProviderAdapter {
       if (this.pool.get(poolKey) === entry) {
         this.pool.delete(poolKey);
       }
+      this.drainingEntries.delete(entry);
     });
     void conn.closed.finally(() => {
       entry.alive = false;
@@ -756,11 +850,12 @@ export class AcpProviderAdapter {
       const init = await Promise.race([
         conn.agent.request(acp.methods.agent.initialize, {
           protocolVersion: acp.PROTOCOL_VERSION,
+          // Honest capability advertisement: agent CLI executes file/shell tools inside its own sandbox.
           clientCapabilities: {
-            fs: { readTextFile: true, writeTextFile: true },
-            terminal: true,
+            fs: { readTextFile: false, writeTextFile: false },
+            terminal: false,
           },
-          clientInfo: { name: "nous-node-agent", version: "0.4.2" },
+          clientInfo: { name: "nous-node-agent", version: "0.5.2" },
         }),
         new Promise<never>((_, reject) => {
           initTimer = setTimeout(
@@ -775,15 +870,15 @@ export class AcpProviderAdapter {
           onInitAbort = () => {
             reject(new Error(`ACP turn aborted during initialize for ${this.config.id}`));
           };
-          if (opts.signal?.aborted) {
+          if (spawnAbortSignal.aborted) {
             onInitAbort();
           } else {
-            opts.signal?.addEventListener("abort", onInitAbort, { once: true });
+            spawnAbortSignal.addEventListener("abort", onInitAbort, { once: true });
           }
         }),
       ]).finally(() => {
         if (initTimer) clearTimeout(initTimer);
-        if (onInitAbort) opts.signal?.removeEventListener("abort", onInitAbort);
+        if (onInitAbort) spawnAbortSignal.removeEventListener("abort", onInitAbort);
       });
 
       const caps = init.agentCapabilities as Record<string, unknown> | undefined;
@@ -809,17 +904,16 @@ export class AcpProviderAdapter {
     if (!configOptions || configOptions.length === 0) return;
     entry.sessionConfigOptions.set(sessionId, configOptions);
 
-    const hasEffortOrModel = configOptions.some((o) => {
+    const hasEffortOption = configOptions.some((o) => {
       const id = String(o.id ?? "");
       const name = String(o.name ?? "");
       return (
         o.category === "thought_level" ||
-        o.category === "model" ||
         /(effort|reasoning|thought)/i.test(id) ||
         /(effort|reasoning|thought)/i.test(name)
       );
     });
-    if (hasEffortOrModel && !entry.capabilities.supportsEffort) {
+    if (hasEffortOption && !entry.capabilities.supportsEffort) {
       entry.capabilities = { ...entry.capabilities, supportsEffort: true };
     }
   }
@@ -1019,6 +1113,7 @@ export class AcpProviderAdapter {
       entry.idleTimer = null;
     }
     entry.alive = false;
+    this.drainingEntries.delete(entry);
     if (this.pool.get(poolKey) === entry) {
       this.pool.delete(poolKey);
     }
