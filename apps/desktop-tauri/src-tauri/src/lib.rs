@@ -16,6 +16,7 @@ pub struct DesktopRuntimeInfo {
     pub profile: String,
     pub tauri_version: String,
     pub hub_url: String,
+    pub updater_endpoint: Option<String>,
 }
 
 pub struct DesktopState {
@@ -106,11 +107,17 @@ fn get_desktop_info(state: State<'_, DesktopState>) -> DesktopRuntimeInfo {
         .map(|g| g.clone())
         .unwrap_or_else(|_| resolve_profile_hub_url(&profile));
 
+    let updater_endpoint = std::env::var("NOUS_UPDATER_ENDPOINT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     DesktopRuntimeInfo {
         platform: std::env::consts::OS.to_string(),
         profile,
         tauri_version: env!("CARGO_PKG_VERSION").to_string(),
         hub_url,
+        updater_endpoint,
     }
 }
 

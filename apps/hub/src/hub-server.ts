@@ -1,10 +1,10 @@
 import { serve, type ServerType } from "@hono/node-server";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { extname, join, normalize, resolve } from "node:path";
+import { extname, join, normalize, resolve, sep } from "node:path";
 import { Hono } from "hono";
 import { WebSocketServer, type WebSocket } from "ws";
 import {
@@ -12,6 +12,7 @@ import {
   buildSkillDraftCard,
   ChannelGateway,
   resolveChannelRoute,
+  type ArtifactBridge,
   type ChannelAdapter,
   type NonOwnerPolicyMode,
 } from "@nous/channel-sdk";
@@ -27,6 +28,7 @@ import {
   isSilentNoReply,
   OutboxWorker,
   type BotRecord,
+  type OutboxRetryableError,
   type SessionRecord,
 } from "@nous/core-engine";
 import {
@@ -91,9 +93,36 @@ const STATIC_MIME: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
+export function isWildcardBindHost(host: string): boolean {
+  const h = host.trim().toLowerCase();
+  return h === "0.0.0.0" || h === "::" || h === "[::]";
+}
+
+export function isLoopbackBindHost(host: string): boolean {
+  const h = host.trim().toLowerCase();
+  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+}
+
+/**
+ * Deterministic pre-dispatch connection error thrown when a target node is not connected.
+ * Tagged `outboxRetryable = true` so `OutboxWorker` can briefly retry `node.run_turn`
+ * across transient 1–3s reconnect windows without ever replaying ambiguous post-dispatch failures.
+ */
+export class NodeNotConnectedError extends Error implements OutboxRetryableError {
+  public readonly outboxRetryable = true;
+  public readonly outboxMaxAttempts = 3;
+
+  constructor(public readonly nodeId: string) {
+    super(`Node ${nodeId} is not connected`);
+    this.name = "NodeNotConnectedError";
+  }
+}
+
 export interface HubServerOptions {
   host?: string;
   port?: number;
+  /** Explicit reachable base URL advertised to remote nodes, MCP endpoints, and artifact links (e.g. http://192.168.1.10:8787). */
+  publicBaseUrl?: string;
   dbPath: string;
   artifactDir?: string;
   knowledgeDir?: string;
@@ -109,7 +138,12 @@ export interface HubServerOptions {
   /** Trusted node public keys (nodeId -> PEM). If allowAutoEnroll=true, new nodes enroll on first signed handshake. */
   trustedNodeKeys?: Record<string, string>;
   allowAutoEnroll?: boolean;
+  /** Require an enrollment token (`NOUS_API_TOKEN` or minted enroll token) for unknown nodes. Defaults to true when Hub binds non-loopback. */
+  requireNodeEnrollToken?: boolean;
   outboxPollMs?: number;
+  outboxBaseRetryDelayMs?: number;
+  /** TTL after which an orphaned `inflight` turn on an offline node is reaped to `failed`. Default 5 minutes. */
+  staleInflightTurnTtlMs?: number;
   nonOwnerMode?: NonOwnerPolicyMode;
   defaultBotId?: string;
   /** Declarative multi-channel routing rules (`channelId`, `conversationKey`, `mentionPattern` -> `botId`). */
@@ -137,12 +171,19 @@ interface PendingRpc {
   timer: NodeJS.Timeout;
 }
 
+interface NodeEnrollTokenRecord {
+  expiresAt: number;
+  maxUses: number;
+  uses: number;
+  note?: string;
+}
+
 /**
  * Single-authority Hub server:
  * - Hono HTTP control API + HMAC-signed Artifact Store + session-scoped MCP-over-ACP HTTP gateway
- * - Outbound-only reverse WS gateway (`/ws/node`) with Ed25519 challenge-response auth
+ * - Outbound-only reverse WS gateway (`/ws/node`) with Ed25519 challenge-response auth + non-loopback pairing guard
  * - Real-time UI event WS (`/ws/ui`) + end-to-end real-`ack` Browser Stream proxy (`/ws/browser/:nodeId/:profileId`)
- * - Priority send queues (`control` > `normal` > `stream`) + 4-lane OutboxWorker
+ * - Priority send queues (`control` > `normal` > `stream`) + 4-lane OutboxWorker with restart recovery
  * - Platform-agnostic ChannelGateway + Three-Layer KnowledgeRegistry + Multi-Bot Collaboration + HubCronScheduler
  */
 export class HubServer {
@@ -160,15 +201,20 @@ export class HubServer {
 
   private server: ServerType | null = null;
   private wss: WebSocketServer | null = null;
+  private staleTurnTimer: NodeJS.Timeout | null = null;
   private readonly nodes = new Map<string, ConnectedNode>();
   private readonly uiClients = new Set<WebSocket>();
   /** Key: `${nodeId}::${profileId}` -> set of Web PWA browser takeover sockets */
   private readonly browserClients = new Map<string, Set<WebSocket>>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
   private readonly sessionLastCwd = new Map<string, string>();
+  private readonly nodeEnrollTokens = new Map<string, NodeEnrollTokenRecord>();
   private readonly trustedKeys: Map<string, string>;
   private readonly allowAutoEnroll: boolean;
+  private readonly requireNodeEnrollToken: boolean;
+  private readonly staleInflightTurnTtlMs: number;
   private readonly host: string;
+  private readonly configuredPublicBaseUrl?: string;
   private readonly requestedPort: number;
   private readonly defaultBotId?: string;
   private channelRoutes: ChannelRouteRule[];
@@ -185,8 +231,14 @@ export class HubServer {
 
   constructor(opts: HubServerOptions) {
     this.host = opts.host ?? "127.0.0.1";
+    const rawPublicBase = opts.publicBaseUrl ?? process.env.NOUS_PUBLIC_BASE_URL;
+    this.configuredPublicBaseUrl = rawPublicBase?.trim()
+      ? rawPublicBase.trim().replace(/\/+$/, "")
+      : undefined;
     this.requestedPort = opts.port ?? 0;
     this.allowAutoEnroll = opts.allowAutoEnroll ?? true;
+    this.requireNodeEnrollToken = opts.requireNodeEnrollToken ?? !isLoopbackBindHost(this.host);
+    this.staleInflightTurnTtlMs = opts.staleInflightTurnTtlMs ?? 5 * 60_000;
     this.trustedKeys = new Map(Object.entries(opts.trustedNodeKeys ?? {}));
     this.defaultBotId = opts.defaultBotId;
     this.channelRoutes = [...(opts.channelRoutes ?? [])];
@@ -198,15 +250,29 @@ export class HubServer {
     const hmacSecret = opts.hmacSecret ?? randomUUID();
     this.apiToken = opts.apiToken ?? process.env.NOUS_API_TOKEN ?? generateApiToken();
     this.cookieSecret = `${hmacSecret}:nous-session-cookie`;
+    const envAllowedOrigins = (process.env.NOUS_ALLOWED_ORIGINS ?? "")
+      .split(",")
+      .map((o) => o.trim())
+      .filter(Boolean);
     this.extraAllowedOrigins = new Set(
-      (opts.allowedOrigins ?? []).map((o) => o.trim().replace(/\/$/, "").toLowerCase()).filter(Boolean),
+      [...(opts.allowedOrigins ?? []), ...envAllowedOrigins]
+        .map((o) => o.trim().replace(/\/$/, "").toLowerCase())
+        .filter(Boolean),
     );
+    if (this.configuredPublicBaseUrl) {
+      try {
+        this.extraAllowedOrigins.add(new URL(this.configuredPublicBaseUrl).origin.toLowerCase());
+      } catch {
+        // Ignore malformed URL here; validated elsewhere if configured via profile schema
+      }
+    }
 
     this.coreDb = new CoreDatabase(opts.dbPath);
     this.eventBus = new CoreEventBus();
     this.orchestrator = new CoreOrchestrator(this.coreDb, this.eventBus);
     this.outbox = new OutboxWorker(this.orchestrator, {
       pollIntervalMs: opts.outboxPollMs ?? 30,
+      baseRetryDelayMs: opts.outboxBaseRetryDelayMs ?? 500,
     });
     this.artifacts = new ArtifactStore(
       this.coreDb,
@@ -343,12 +409,118 @@ export class HubServer {
     return this.boundPort;
   }
 
+  /**
+   * Reachable HTTP base URL advertised to remote nodes, MCP endpoints, and Artifact downloads.
+   * Never emits wildcard `0.0.0.0` / `::` (uses explicit `publicBaseUrl`, falling back to `127.0.0.1`).
+   */
   public get baseUrl(): string {
-    return `http://${this.host}:${this.boundPort}`;
+    if (this.configuredPublicBaseUrl) {
+      return this.configuredPublicBaseUrl;
+    }
+    const dialHost = isWildcardBindHost(this.host) ? "127.0.0.1" : this.host;
+    return `http://${dialHost}:${this.boundPort}`;
   }
 
+  /** Reachable WebSocket `/ws/node` URL derived from `baseUrl` (never wildcard `0.0.0.0`). */
   public get wsNodeUrl(): string {
-    return `ws://${this.host}:${this.boundPort}/ws/node`;
+    const wsBase = this.baseUrl.replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://");
+    return `${wsBase}/ws/node`;
+  }
+
+  /** Loopback-normalized local WS URL for co-located `all-in-one` NodeAgent dialing. */
+  public get localWsNodeUrl(): string {
+    const dialHost = isWildcardBindHost(this.host) ? "127.0.0.1" : this.host;
+    return `ws://${dialHost}:${this.boundPort}/ws/node`;
+  }
+
+  /**
+   * Resolves the best reachable base URL for an HTTP request context (e.g. Artifact `downloadUrl`):
+   * 1. Explicit `publicBaseUrl` if configured.
+   * 2. Request `Host` + `X-Forwarded-Proto` when Hub binds a wildcard address (`0.0.0.0` / `::`).
+   * 3. `this.baseUrl` (loopback fallback).
+   */
+  public resolveRequestBaseUrl(headers?: {
+    host?: string;
+    xForwardedProto?: string;
+  }): string {
+    if (this.configuredPublicBaseUrl) {
+      return this.configuredPublicBaseUrl;
+    }
+    if (isWildcardBindHost(this.host) && headers?.host?.trim()) {
+      const rawHost = headers.host.trim();
+      const rawProto = headers.xForwardedProto?.split(",")[0]?.trim().toLowerCase();
+      const proto = rawProto === "https" ? "https" : "http";
+      return `${proto}://${rawHost}`;
+    }
+    return this.baseUrl;
+  }
+
+  /**
+   * Direct in-process `ArtifactBridge` for Hub-hosted IM channels (Feishu / Telegram),
+   * avoiding HTTP loopback overhead while generating valid HMAC-signed download URLs.
+   */
+  public createChannelArtifactBridge(): ArtifactBridge {
+    return {
+      upload: async ({ data, mimeType, sessionId }) => {
+        const meta = this.artifacts.put({ data, mimeType, sessionId });
+        const token = this.artifacts.signToken(meta.id);
+        return {
+          artifactId: meta.id,
+          mimeType: meta.mimeType,
+          byteSize: meta.byteSize,
+          downloadUrl: `${this.baseUrl}/api/v1/artifacts/${meta.id}?token=${token}`,
+        };
+      },
+      download: async (artifactId) => {
+        const found = this.artifacts.readBytes(artifactId);
+        if (!found) {
+          throw new Error(`Artifact not found: ${artifactId}`);
+        }
+        return { data: found.data, mimeType: found.meta.mimeType };
+      },
+    };
+  }
+
+  /**
+   * Mints a short-lived pairing/enrollment token for registering a new remote node against a non-loopback Hub.
+   */
+  public issueNodeEnrollToken(opts: {
+    ttlMs?: number;
+    maxUses?: number;
+    note?: string;
+  } = {}): { token: string; expiresAt: number; maxUses: number } {
+    const ttlMs = Math.max(10_000, opts.ttlMs ?? 15 * 60_000);
+    const maxUses = Math.max(1, opts.maxUses ?? 1);
+    const token = `nous_enroll_${randomBytes(24).toString("hex")}`;
+    const expiresAt = Date.now() + ttlMs;
+    this.nodeEnrollTokens.set(token, { expiresAt, maxUses, uses: 0, note: opts.note });
+    return { token, expiresAt, maxUses };
+  }
+
+  private verifyAndConsumeNodeEnrollToken(provided: string | undefined): boolean {
+    const candidate = provided?.trim();
+    if (!candidate) return false;
+    if (timingSafeTokenEqual(candidate, this.apiToken)) {
+      return true;
+    }
+    const now = Date.now();
+    let matchedKey: string | null = null;
+    for (const [token, rec] of this.nodeEnrollTokens.entries()) {
+      if (rec.expiresAt <= now) {
+        this.nodeEnrollTokens.delete(token);
+        continue;
+      }
+      if (timingSafeTokenEqual(candidate, token)) {
+        matchedKey = token;
+      }
+    }
+    if (!matchedKey) return false;
+    const rec = this.nodeEnrollTokens.get(matchedKey)!;
+    rec.uses += 1;
+    if (rec.uses >= rec.maxUses) {
+      this.nodeEnrollTokens.delete(matchedKey);
+    }
+    return true;
   }
 
   public registerChannel(adapter: ChannelAdapter, opts?: { defaultBotId?: string }): void {
@@ -366,10 +538,27 @@ export class HubServer {
     this.channelRoutes.push(rule);
   }
 
-  private isOriginAllowed(origin: string): boolean {
+  public isOriginAllowed(origin: string, requestHost?: string): boolean {
     const norm = origin.trim().replace(/\/$/, "").toLowerCase();
     if (!norm) return false;
     if (this.extraAllowedOrigins.has(norm)) return true;
+
+    // Same-origin check against the HTTP/WS Host header (allows LAN browsers on http://<lan-ip>:<port>
+    // while strictly blocking cross-origin third-party websites)
+    if (requestHost?.trim()) {
+      try {
+        const parsed = new URL(norm);
+        if (
+          (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+          parsed.host.toLowerCase() === requestHost.trim().toLowerCase()
+        ) {
+          return true;
+        }
+      } catch {
+        return false;
+      }
+    }
+
     const port = this.boundPort || this.requestedPort;
     const defaults = new Set<string>([
       "tauri://localhost",
@@ -379,7 +568,9 @@ export class HubServer {
     if (port > 0) {
       defaults.add(`http://127.0.0.1:${port}`);
       defaults.add(`http://localhost:${port}`);
-      defaults.add(`http://${this.host.toLowerCase()}:${port}`);
+      if (!isWildcardBindHost(this.host)) {
+        defaults.add(`http://${this.host.toLowerCase()}:${port}`);
+      }
     }
     return defaults.has(norm);
   }
@@ -411,12 +602,28 @@ export class HubServer {
     socket.destroy();
   }
 
-  public async start(): Promise<{ host: string; port: number; wsNodeUrl: string; baseUrl: string }> {
+  public async start(): Promise<{
+    host: string;
+    port: number;
+    wsNodeUrl: string;
+    localWsNodeUrl: string;
+    baseUrl: string;
+  }> {
     if (this.server) {
-      return { host: this.host, port: this.boundPort, wsNodeUrl: this.wsNodeUrl, baseUrl: this.baseUrl };
+      return {
+        host: this.host,
+        port: this.boundPort,
+        wsNodeUrl: this.wsNodeUrl,
+        localWsNodeUrl: this.localWsNodeUrl,
+        baseUrl: this.baseUrl,
+      };
     }
 
     await this.knowledge.init();
+
+    // Recover any non-turn inflight Outbox rows orphaned by a prior crash/restart
+    // BEFORE starting OutboxWorker so checkpoint/channel barriers can never deadlock.
+    this.orchestrator.recoverOrphanedInflightEffects();
 
     this.server = serve({
       fetch: this.app.fetch,
@@ -432,20 +639,29 @@ export class HubServer {
     const addr = this.server.address() as AddressInfo;
     this.boundPort = addr.port;
 
+    if (isWildcardBindHost(this.host) && !this.configuredPublicBaseUrl) {
+      console.warn(
+        `[nous hub] Listening on ${this.host}:${this.boundPort} without publicBaseUrl. For multi-machine LAN deployments, configure hub.publicBaseUrl or NOUS_PUBLIC_BASE_URL (e.g. http://<lan-ip>:${this.boundPort}).`,
+      );
+    }
+
     this.wss = new WebSocketServer({ noServer: true });
     this.server.on("upgrade", (req: IncomingMessage, socket, head) => {
-      const fullUrl = new URL(req.url ?? "/", `http://${this.host}:${this.boundPort}`);
+      const reqHost = typeof req.headers.host === "string" ? req.headers.host : undefined;
+      const fullUrl = new URL(req.url ?? "/", `http://${reqHost ?? `127.0.0.1:${this.boundPort}`}`);
       const urlPath = fullUrl.pathname;
 
       if (urlPath === "/ws/node") {
+        const upgradeAuth =
+          typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
         this.wss!.handleUpgrade(req, socket, head, (ws) => {
-          this.handleNodeSocket(ws);
+          this.handleNodeSocket(ws, upgradeAuth);
         });
         return;
       }
 
       const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
-      if (origin && !this.isOriginAllowed(origin)) {
+      if (origin && !this.isOriginAllowed(origin, reqHost)) {
         this.rejectUpgrade(socket, 403, "CORS_ORIGIN_DENIED");
         return;
       }
@@ -496,10 +712,29 @@ export class HubServer {
     await this.channels.startAll();
     this.outbox.start();
     this.cron.start();
-    return { host: this.host, port: this.boundPort, wsNodeUrl: this.wsNodeUrl, baseUrl: this.baseUrl };
+    const sweepIntervalMs = Math.min(30_000, Math.max(1000, Math.floor(this.staleInflightTurnTtlMs / 2)));
+    this.staleTurnTimer = setInterval(() => {
+      this.orchestrator.reapStaleInflightTurnRuns({
+        maxOfflineMs: this.staleInflightTurnTtlMs,
+        isNodeConnected: (id) => this.isNodeConnected(id),
+      });
+    }, sweepIntervalMs);
+    this.staleTurnTimer.unref?.();
+
+    return {
+      host: this.host,
+      port: this.boundPort,
+      wsNodeUrl: this.wsNodeUrl,
+      localWsNodeUrl: this.localWsNodeUrl,
+      baseUrl: this.baseUrl,
+    };
   }
 
   public async stop(): Promise<void> {
+    if (this.staleTurnTimer) {
+      clearInterval(this.staleTurnTimer);
+      this.staleTurnTimer = null;
+    }
     this.cron.stop();
     this.outbox.stop();
     this.unsubscribeBus();
@@ -656,8 +891,8 @@ export class HubServer {
     opts: { priority?: WirePriority; timeoutMs?: number } = {},
   ): Promise<T> {
     const conn = this.nodes.get(nodeId);
-    if (!conn) {
-      throw new Error(`Node ${nodeId} is not connected`);
+    if (!conn || conn.ws.readyState !== conn.ws.OPEN) {
+      throw new NodeNotConnectedError(nodeId);
     }
 
     const id = `rpc_${randomUUID().slice(0, 12)}`;
@@ -1238,6 +1473,17 @@ export class HubServer {
       if (evt.kind === "error") {
         const payload = evt.payload as { message?: string; code?: string };
         const msg = payload.message ?? payload.code ?? "Turn failed";
+        const bindings = this.orchestrator.listChannelBindingsBySession(evt.sessionId);
+        for (const b of bindings) {
+          if (!this.channels.getAdapter(b.channelId)) continue;
+          const convKey = String(b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey);
+          const threadKey = typeof b.meta.threadKey === "string" ? b.meta.threadKey : undefined;
+          this.orchestrator.enqueueChannelOutbound(evt.sessionId, b.channelId, evt.generation, {
+            conversationKey: convKey,
+            threadKey,
+            markdown: `⚠️ Turn failed: ${msg}`,
+          });
+        }
         this.handleChildSessionTerminalEvent(evt.sessionId, "failed", msg);
         this.flushQueuedChildReportsIfIdle(evt.sessionId);
       }
@@ -1294,7 +1540,7 @@ export class HubServer {
     this.outbox.register("node.run_turn", async (effect) => {
       const payload = { ...(effect.payload as Record<string, unknown>) };
       // Inject session-scoped Hub MCP server (credential-isolated!) + per-Bot L1/L2/L3-index context
-      if (this.boundPort > 0) {
+      if (this.boundPort > 0 || this.configuredPublicBaseUrl) {
         const existingMcp = Array.isArray(payload.mcpServers)
           ? (payload.mcpServers as McpServerConfig[])
           : [];
@@ -1304,8 +1550,14 @@ export class HubServer {
         const existingDomains = Array.isArray(payload.allowedDomains)
           ? (payload.allowedDomains as string[])
           : [];
-        if (!existingDomains.includes(this.host)) {
-          payload.allowedDomains = [...existingDomains, this.host];
+        let hubHostname = isWildcardBindHost(this.host) ? "127.0.0.1" : this.host;
+        try {
+          hubHostname = new URL(this.baseUrl).hostname;
+        } catch {
+          // Keep normalized fallback
+        }
+        if (hubHostname && !isWildcardBindHost(hubHostname) && !existingDomains.includes(hubHostname)) {
+          payload.allowedDomains = [...existingDomains, hubHostname];
         }
       }
       if (!payload.systemPrompt) {
@@ -1388,9 +1640,10 @@ export class HubServer {
 
   // ---------- WS Node Protocol ----------
 
-  private handleNodeSocket(ws: WebSocket): void {
+  private handleNodeSocket(ws: WebSocket, upgradeAuthHeader?: string): void {
     const nonce = createChallengeNonce();
     let authedNodeId: string | null = null;
+    const upgradeBearer = extractBearerToken(upgradeAuthHeader);
 
     ws.send(
       JSON.stringify({
@@ -1442,10 +1695,23 @@ export class HubServer {
         }
 
         const existingNode = this.orchestrator.getNode(reg.data.nodeId);
-        const expectedPubKey =
-          this.trustedKeys.get(reg.data.nodeId) ??
-          existingNode?.publicKey ??
-          (this.allowAutoEnroll ? pubKey : undefined);
+        const knownPubKey = this.trustedKeys.get(reg.data.nodeId) ?? existingNode?.publicKey;
+        let expectedPubKey = knownPubKey;
+
+        if (!knownPubKey) {
+          if (!this.allowAutoEnroll) {
+            ws.close(4003, "Node auto-enrollment is disabled");
+            return;
+          }
+          if (this.requireNodeEnrollToken) {
+            const providedEnrollToken = reg.data.enrollToken ?? upgradeBearer ?? undefined;
+            if (!this.verifyAndConsumeNodeEnrollToken(providedEnrollToken)) {
+              ws.close(4003, "Valid enrollToken required for first-time node registration");
+              return;
+            }
+          }
+          expectedPubKey = pubKey;
+        }
 
         if (
           !expectedPubKey ||
@@ -1722,7 +1988,7 @@ export class HubServer {
     app.use("*", async (c, next) => {
       const origin = c.req.header("origin");
       if (origin) {
-        if (this.isOriginAllowed(origin)) {
+        if (this.isOriginAllowed(origin, c.req.header("host"))) {
           c.header("Access-Control-Allow-Origin", origin);
           c.header("Access-Control-Allow-Credentials", "true");
           c.header("Vary", "Origin");
@@ -1844,6 +2110,23 @@ export class HubServer {
     app.get("/api/v1/auth/status", (c) => c.json({ authenticated: true }));
 
     app.get("/api/v1/nodes", (c) => c.json({ nodes: this.orchestrator.listNodes() }));
+    app.post("/api/v1/nodes/enroll-token", async (c) => {
+      const body = (await c.req.json().catch(() => ({}))) as {
+        ttlSeconds?: number;
+        maxUses?: number;
+        note?: string;
+      };
+      const ttlMs =
+        typeof body.ttlSeconds === "number" && Number.isFinite(body.ttlSeconds) && body.ttlSeconds > 0
+          ? Math.min(24 * 60 * 60_000, Math.round(body.ttlSeconds * 1000))
+          : 15 * 60_000;
+      const maxUses =
+        typeof body.maxUses === "number" && Number.isFinite(body.maxUses) && body.maxUses >= 1
+          ? Math.min(100, Math.floor(body.maxUses))
+          : 1;
+      const minted = this.issueNodeEnrollToken({ ttlMs, maxUses, note: body.note });
+      return c.json({ ...minted, wsNodeUrl: this.wsNodeUrl }, 201);
+    });
     app.get("/api/v1/bots", (c) => c.json({ bots: this.orchestrator.listBots() }));
 
     app.post("/api/v1/bots", async (c) => {
@@ -2088,11 +2371,15 @@ export class HubServer {
       const buf = Buffer.from(await c.req.arrayBuffer());
       const meta = this.artifacts.put({ data: buf, mimeType, sessionId });
       const token = this.artifacts.signToken(meta.id);
+      const reqBaseUrl = this.resolveRequestBaseUrl({
+        host: c.req.header("host"),
+        xForwardedProto: c.req.header("x-forwarded-proto"),
+      });
       return c.json(
         {
           artifact: meta,
           token,
-          downloadUrl: `${this.baseUrl}/api/v1/artifacts/${meta.id}?token=${token}`,
+          downloadUrl: `${reqBaseUrl}/api/v1/artifacts/${meta.id}?token=${token}`,
         },
         201,
       );
@@ -2298,7 +2585,11 @@ export class HubServer {
         const reqPath = c.req.path === "/" ? "/index.html" : c.req.path;
         const safeRel = normalize(reqPath).replace(/^(\.\.(\/|\\|$))+/, "");
         let candidate = resolve(distRoot, `.${safeRel.startsWith("/") ? safeRel : `/${safeRel}`}`);
-        if (!candidate.startsWith(distRoot) || !existsSync(candidate) || !statSync(candidate).isFile()) {
+        if (
+          (candidate !== distRoot && !candidate.startsWith(`${distRoot}${sep}`)) ||
+          !existsSync(candidate) ||
+          !statSync(candidate).isFile()
+        ) {
           candidate = join(distRoot, "index.html");
         }
         if (!existsSync(candidate)) {

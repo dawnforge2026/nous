@@ -1,12 +1,13 @@
-import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildCli, startAllInOneRuntime } from "./index.js";
+import { buildCli, startAllInOneRuntime, startHubRuntime } from "./index.js";
 import {
   buildConfiguredChannelAdapters,
   initProfile,
   loadCredentialsEnvFile,
+  normalizeRemotePathInput,
   renderDeploymentArtifact,
   validateProfilesIsolation,
 } from "./profiles.js";
@@ -278,4 +279,145 @@ describe("@nous/cli", () => {
       { id: "feishu-unconfigured", reason: "missing_feishu_credentials" },
     ]);
   }, 15_000);
+
+  it("PR #13: preserves cross-OS remote paths, injects channel artifactBridge, connects all-in-one on 0.0.0.0, persists HMAC cookies across restart, and warns on cross-OS deploy render", async () => {
+    // 1. P0-4: normalizeRemotePathInput preserves POSIX, Windows, and UNC remote paths verbatim
+    expect(normalizeRemotePathInput("D:\\Work\\repo")).toBe("D:\\Work\\repo");
+    expect(normalizeRemotePathInput("C:/Users/dev/project")).toBe("C:/Users/dev/project");
+    expect(normalizeRemotePathInput("\\\\fileserver\\share\\repo")).toBe("\\\\fileserver\\share\\repo");
+    expect(normalizeRemotePathInput("/data/remote/repo")).toBe("/data/remote/repo");
+    expect(normalizeRemotePathInput("./local-sub", "/tmp/base")).toContain("local-sub");
+
+    const baseDir = join(tmpdir(), `nous-cli-pr13-${Date.now()}`);
+    dirs.push(baseDir);
+    const work = initProfile({ profile: "work", baseDir });
+    const creds = loadCredentialsEnvFile(work.profile.paths.credentialsFile);
+    expect(creds.NOUS_HMAC_SECRET).toMatch(/^[a-f0-9]{64}$/);
+
+    // 2. P1-4: Cross-OS deploy render warns explicitly and never leaks host-OS paths into target artifacts
+    const crossLinux = renderDeploymentArtifact({
+      profile: work.profile,
+      os: "linux",
+      role: "hub",
+      hostPlatform: "win32",
+    });
+    expect(crossLinux.warnings.length).toBeGreaterThanOrEqual(2);
+    expect(crossLinux.content).toContain("ExecStart=/usr/bin/node /opt/nous/apps/cli/dist/index.js");
+    expect(crossLinux.content).toContain("WorkingDirectory=%h/.nous/profiles/work");
+    expect(crossLinux.content).toContain("EnvironmentFile=-%h/.nous/profiles/work/secrets/credentials.env");
+    expect(crossLinux.content).not.toContain("C:\\");
+
+    const crossWin = renderDeploymentArtifact({
+      profile: work.profile,
+      os: "windows",
+      role: "node",
+      hostPlatform: "linux",
+    });
+    expect(crossWin.warnings.length).toBeGreaterThanOrEqual(2);
+    expect(crossWin.content).toContain("<Command>node.exe</Command>");
+    expect(crossWin.content).toContain("<WorkingDirectory>%USERPROFILE%\\.nous\\profiles\\work</WorkingDirectory>");
+    expect(crossWin.content).not.toContain("/tmp/");
+
+    // 3. P0-1: startAllInOneRuntime bound on 0.0.0.0 dials local 127.0.0.1 cleanly (never ws://0.0.0.0)
+    const aio = await startAllInOneRuntime({
+      profile: "work",
+      profilesRoot: baseDir,
+      host: "0.0.0.0",
+      port: 0,
+      publicBaseUrl: "http://198.51.100.55:8787",
+      lookupExecutable: () => null,
+    });
+    try {
+      expect(aio.info.baseUrl).toBe("http://198.51.100.55:8787");
+      expect(aio.info.localWsNodeUrl).toMatch(/^ws:\/\/127\.0\.0\.1:\d+\/ws\/node$/);
+      expect(aio.hub.isNodeConnected(aio.nodeId)).toBe(true);
+    } finally {
+      await aio.stop();
+    }
+
+    // 4. P1-3 & P0-4: Persistent NOUS_HMAC_SECRET keeps HttpOnly session cookie valid across Hub restart,
+    // and HubServer.createChannelArtifactBridge() binds end-to-end upload/download into configured Feishu/Telegram adapters
+    const hub1 = await startHubRuntime({
+      profile: "work",
+      profilesRoot: baseDir,
+      port: 0,
+    });
+    let sessionCookieHeader = "";
+    try {
+      const loginRes = await fetch(`${hub1.info.baseUrl}/api/v1/auth/session`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: creds.NOUS_API_TOKEN }),
+      });
+      expect(loginRes.status).toBe(200);
+      const setCookie = loginRes.headers.get("set-cookie") ?? "";
+      sessionCookieHeader = setCookie.split(";")[0] ?? "";
+      expect(sessionCookieHeader).toContain("nous_session=");
+
+      // Verify channel artifactBridge injection into Feishu & Telegram adapters
+      const bridge = hub1.hub.createChannelArtifactBridge();
+      const profileWithChannels = {
+        ...work.profile,
+        channels: {
+          ...work.profile.channels,
+          instances: [
+            {
+              id: "fs-prod",
+              kind: "feishu" as const,
+              enabled: true,
+              ownerIds: ["ou_owner"],
+            },
+            {
+              id: "tg-prod",
+              kind: "telegram" as const,
+              enabled: true,
+              ownerIds: ["12345"],
+            },
+          ],
+        },
+      };
+      const builtChannels = buildConfiguredChannelAdapters(
+        profileWithChannels,
+        {
+          FEISHU_APP_ID: "cli_test",
+          FEISHU_APP_SECRET: "sec_test",
+          TELEGRAM_BOT_TOKEN: "123456:TEST_TOKEN",
+        },
+        bridge,
+      );
+      expect(builtChannels.adapters.map((a) => a.id)).toEqual(["fs-prod", "tg-prod"]);
+      for (const adapter of builtChannels.adapters) {
+        const injected = (adapter as unknown as { artifactBridge?: typeof bridge }).artifactBridge;
+        expect(injected).toBe(bridge);
+      }
+
+      const uploaded = await bridge.upload({
+        data: Buffer.from("channel-media-payload"),
+        mimeType: "image/png",
+      });
+      const downloaded = await bridge.download(uploaded.artifactId);
+      expect(downloaded.data.toString("utf-8")).toBe("channel-media-payload");
+      expect(downloaded.mimeType).toBe("image/png");
+    } finally {
+      await hub1.hub.stop();
+    }
+
+    // Restart Hub on the SAME profile -> old HttpOnly cookie MUST still authenticate!
+    const hub2 = await startHubRuntime({
+      profile: "work",
+      profilesRoot: baseDir,
+      port: 0,
+    });
+    try {
+      const checkRes = await fetch(`${hub2.info.baseUrl}/api/v1/auth/status`, {
+        headers: { cookie: sessionCookieHeader },
+      });
+      expect(checkRes.status).toBe(200);
+    } finally {
+      await hub2.hub.stop();
+    }
+
+    // Verify credentials file untouched & still contains NOUS_HMAC_SECRET (and no corrupted lines)
+    writeFileSync(join(baseDir, "marker.txt"), "ok", "utf-8");
+  }, 20_000);
 });

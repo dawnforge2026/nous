@@ -2093,25 +2093,214 @@ export class CoreOrchestrator {
       .run(Date.now(), effectId);
   }
 
-  public markOutboxFailed(effectId: string, error: string, retryable: boolean, maxAttempts = 5): void {
+  public markOutboxFailed(
+    effectId: string,
+    error: string,
+    retryable: boolean,
+    maxAttempts = 5,
+    baseBackoffMs = 500,
+  ): void {
     const now = Date.now();
-    const row = this.coreDb.db
-      .prepare("SELECT attempts, effect_type FROM outbox_effects WHERE id = ?")
-      .get(effectId) as { attempts: number; effect_type: string } | undefined;
-    if (!row) return;
+    const published: DurableEventBroadcast[] = [];
 
-    // Never auto-retry side-effecting node.run_turn if dispatch failed ambiguously unless explicitly retryable
-    if (!retryable || row.attempts >= maxAttempts) {
+    this.coreDb.transaction(() => {
+      const row = this.coreDb.db
+        .prepare(
+          "SELECT id, session_id, run_id, generation, effect_type, attempts, status FROM outbox_effects WHERE id = ?",
+        )
+        .get(effectId) as
+        | {
+            id: string;
+            session_id: string;
+            run_id: string | null;
+            generation: number;
+            effect_type: string;
+            attempts: number;
+            status: string;
+          }
+        | undefined;
+      if (!row || row.status === "done" || row.status === "dead") return;
+
+      // Never auto-retry side-effecting node.run_turn if dispatch failed ambiguously unless explicitly retryable
+      if (!retryable || row.attempts >= maxAttempts) {
+        this.coreDb.db
+          .prepare("UPDATE outbox_effects SET status = 'dead', last_error = ?, updated_at = ? WHERE id = ?")
+          .run(error, now, effectId);
+
+        if (row.effect_type === "node.run_turn") {
+          if (row.run_id) {
+            this.coreDb.db
+              .prepare(
+                `UPDATE jobs SET state = 'failed', error_text = ?, finished_at = ?
+                 WHERE run_id = ? AND state IN ('queued', 'running', 'waiting_approval')`,
+              )
+              .run(error, now, row.run_id);
+          }
+
+          const sess = this.getSession(row.session_id);
+          if (sess && sess.status !== "closed") {
+            const otherActive = this.coreDb.db
+              .prepare(
+                `SELECT 1 FROM jobs
+                 WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval', 'checkpointing')
+                 LIMIT 1`,
+              )
+              .get(sess.id);
+            if (!otherActive) {
+              this.coreDb.db
+                .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?")
+                .run(now, sess.id);
+            }
+            published.push(
+              this.appendEventInTx(
+                sess.id,
+                sess.turnCount,
+                row.generation,
+                "error",
+                {
+                  type: "error",
+                  code: "OUTBOX_DISPATCH_FAILED",
+                  message: error,
+                },
+                now,
+              ),
+            );
+          }
+        } else if (row.effect_type === "git.checkpoint") {
+          // Unlock checkpointing session/job so a failed git checkpoint never permanently deadlocks the session
+          if (row.run_id) {
+            this.coreDb.db
+              .prepare(
+                "UPDATE jobs SET state = 'succeeded', finished_at = COALESCE(finished_at, ?) WHERE run_id = ? AND state = 'checkpointing'",
+              )
+              .run(now, row.run_id);
+          }
+          this.coreDb.db
+            .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ? AND status = 'checkpointing'")
+            .run(now, row.session_id);
+        }
+        return;
+      }
+
+      const backoffMs = Math.min(30_000, Math.max(10, baseBackoffMs) * 2 ** Math.max(0, row.attempts - 1));
       this.coreDb.db
-        .prepare("UPDATE outbox_effects SET status = 'dead', last_error = ?, updated_at = ? WHERE id = ?")
-        .run(error, now, effectId);
-      return;
-    }
+        .prepare(
+          "UPDATE outbox_effects SET status = 'pending', next_retry_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+        )
+        .run(now + backoffMs, error, now, effectId);
+    });
 
-    const backoffMs = Math.min(30_000, 500 * 2 ** (row.attempts - 1));
-    this.coreDb.db
-      .prepare("UPDATE outbox_effects SET status = 'pending', next_retry_at = ?, last_error = ?, updated_at = ? WHERE id = ?")
-      .run(now + backoffMs, error, now, effectId);
+    for (const evt of published) {
+      this.eventBus.emitDurable(evt);
+    }
+  }
+
+  /**
+   * Startup recovery for non-turn `inflight` Outbox rows orphaned by a previous Hub crash/restart.
+   * Prevents permanent per-session ordering barrier deadlocks (e.g. an orphaned `git.checkpoint` row
+   * blocking all future `turn` claims on that session).
+   * Note: `node.run_turn` rows remain `inflight` for `reconcileNodeRuns` / `reapStaleInflightTurnRuns`
+   * so we never blindly replay side-effecting turns across restarts.
+   */
+  public recoverOrphanedInflightEffects(opts: { maxAttempts?: number; now?: number } = {}): {
+    recovered: number;
+    deadLettered: number;
+  } {
+    const maxAttempts = opts.maxAttempts ?? 5;
+    const now = opts.now ?? Date.now();
+    let recovered = 0;
+    let deadLettered = 0;
+
+    this.coreDb.transaction(() => {
+      const orphans = this.coreDb.db
+        .prepare(
+          `SELECT id, session_id, run_id, effect_type, attempts
+           FROM outbox_effects
+           WHERE status = 'inflight' AND effect_type != 'node.run_turn'`,
+        )
+        .all() as Array<{
+        id: string;
+        session_id: string;
+        run_id: string | null;
+        effect_type: string;
+        attempts: number;
+      }>;
+
+      for (const row of orphans) {
+        if (row.attempts >= maxAttempts) {
+          this.coreDb.db
+            .prepare(
+              "UPDATE outbox_effects SET status = 'dead', last_error = ?, updated_at = ? WHERE id = ?",
+            )
+            .run("Orphaned inflight effect exceeded maxAttempts across Hub restart", now, row.id);
+          if (row.effect_type === "git.checkpoint") {
+            if (row.run_id) {
+              this.coreDb.db
+                .prepare(
+                  "UPDATE jobs SET state = 'succeeded', finished_at = COALESCE(finished_at, ?) WHERE run_id = ? AND state = 'checkpointing'",
+                )
+                .run(now, row.run_id);
+            }
+            this.coreDb.db
+              .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ? AND status = 'checkpointing'")
+              .run(now, row.session_id);
+          }
+          deadLettered++;
+        } else {
+          this.coreDb.db
+            .prepare(
+              "UPDATE outbox_effects SET status = 'pending', next_retry_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+            )
+            .run(now, "Recovered orphaned inflight effect after Hub restart", now, row.id);
+          recovered++;
+        }
+      }
+    });
+
+    return { recovered, deadLettered };
+  }
+
+  /**
+   * TTL fallback for orphaned `node.run_turn` effects whose target node stayed offline past `maxOfflineMs`.
+   * Fails those turns cleanly via `markOutboxFailed` so sessions never remain stuck in `running` forever.
+   */
+  public reapStaleInflightTurnRuns(opts: {
+    maxOfflineMs?: number;
+    now?: number;
+    isNodeConnected?: (nodeId: string) => boolean;
+  } = {}): number {
+    const maxOfflineMs = opts.maxOfflineMs ?? 5 * 60_000;
+    const now = opts.now ?? Date.now();
+    const cutoff = now - maxOfflineMs;
+
+    const candidates = this.coreDb.db
+      .prepare(
+        `SELECT o.id, o.target, o.updated_at, j.last_activity_at
+         FROM outbox_effects o
+         LEFT JOIN jobs j ON j.run_id = o.run_id
+         WHERE o.effect_type = 'node.run_turn' AND o.status = 'inflight'`,
+      )
+      .all() as Array<{
+      id: string;
+      target: string;
+      updated_at: number;
+      last_activity_at: number | null;
+    }>;
+
+    let reaped = 0;
+    for (const c of candidates) {
+      if (opts.isNodeConnected?.(c.target)) continue;
+      const lastActivity = c.last_activity_at ?? c.updated_at;
+      if (lastActivity <= cutoff) {
+        this.markOutboxFailed(
+          c.id,
+          `Orphaned inflight turn timed out after node ${c.target} remained offline for >${Math.round(maxOfflineMs / 1000)}s`,
+          false,
+        );
+        reaped++;
+      }
+    }
+    return reaped;
   }
 
   // ---------- Internal helpers ----------

@@ -374,6 +374,7 @@ export function App() {
         <UpdateBanner
           checkRequestTick={updateCheckTick}
           currentVersion={desktopInfo?.tauriVersion ?? WEB_APP_VERSION}
+          updaterEndpoint={desktopInfo?.updaterEndpoint}
         />
 
         {authRequired && (

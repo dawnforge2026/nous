@@ -28,6 +28,7 @@ nous deploy render --profile work --os windows --role node --node-bin "C:\\Progr
 ```bash
 # Authenticate CLI against Hub control plane (Bearer token from 0600 credentials.env)
 export NOUS_API_TOKEN="nous_..." # or pass --token <token>
+nous nodes enroll-token --ttl 900 --max-uses 1 --json
 nous session steer --session <sessionId> --text "Focus only on failing unit tests" --json
 
 nous bots create --name dev --node <nodeId> --provider codex-acp --model <model> --home <dir> --policy L1 --json

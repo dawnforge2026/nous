@@ -17,9 +17,12 @@ interface SessionState {
 const sessions = new Map<string, SessionState>();
 const nativeSystemPrompt = process.env.MOCK_NATIVE_SYSTEM_PROMPT === "1";
 const omitInitConfigCap = process.env.MOCK_OMIT_INIT_CONFIG_CAP === "1";
+const modelOnlyConfig = process.env.MOCK_MODEL_ONLY_CONFIG === "1";
+const slowSetConfigMs = Math.max(0, Number(process.env.MOCK_SLOW_SET_CONFIG_MS ?? "0") || 0);
+let lastClientCapabilities: unknown = null;
 
 function buildConfigOptions(model: string, effort: string): acp.SessionConfigOption[] {
-  return [
+  const opts: acp.SessionConfigOption[] = [
     {
       type: "select",
       id: "model",
@@ -33,7 +36,9 @@ function buildConfigOptions(model: string, effort: string): acp.SessionConfigOpt
         { value: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
       ],
     },
-    {
+  ];
+  if (!modelOnlyConfig) {
+    opts.push({
       type: "select",
       id: omitInitConfigCap ? "reasoning_effort" : "effort",
       name: "Reasoning Effort",
@@ -45,8 +50,9 @@ function buildConfigOptions(model: string, effort: string): acp.SessionConfigOpt
         { value: "high", name: "High" },
         { value: omitInitConfigCap ? "max" : "xhigh", name: "Extra High" },
       ],
-    },
-  ];
+    });
+  }
+  return opts;
 }
 
 function extractNativeSystemPrompt(params: Record<string, unknown>): string | null {
@@ -68,25 +74,28 @@ const stream = acp.ndJsonStream(input, output);
 
 await acp
   .agent({ name: "nous-spike-mock-agent", version: "0.4.2" })
-  .onRequest(acp.methods.agent.initialize, async () => ({
-    protocolVersion: acp.PROTOCOL_VERSION,
-    agentCapabilities: {
-      loadSession: true,
-      mcpCapabilities: { http: true },
-      sessionCapabilities: {
-        resume: {},
-        ...(nativeSystemPrompt ? { systemPrompt: {} } : {}),
-      } as acp.SessionCapabilities,
-    },
-    agentInfo: {
-      name: "nous-spike-mock-agent",
-      version: "0.4.2",
-    },
-    _meta: {
-      steering: { supported: true },
-      ...(omitInitConfigCap ? {} : { supportsConfigOptions: true }),
-    },
-  }))
+  .onRequest(acp.methods.agent.initialize, async (ctx) => {
+    lastClientCapabilities = ctx.params.clientCapabilities ?? null;
+    return {
+      protocolVersion: acp.PROTOCOL_VERSION,
+      agentCapabilities: {
+        loadSession: true,
+        mcpCapabilities: { http: true },
+        sessionCapabilities: {
+          resume: {},
+          ...(nativeSystemPrompt ? { systemPrompt: {} } : {}),
+        } as acp.SessionCapabilities,
+      },
+      agentInfo: {
+        name: "nous-spike-mock-agent",
+        version: "0.4.2",
+      },
+      _meta: {
+        steering: { supported: true },
+        ...(omitInitConfigCap || modelOnlyConfig ? {} : { supportsConfigOptions: true }),
+      },
+    };
+  })
   .onRequest(acp.methods.agent.session.new, async (ctx) => {
     if (!isAbsolute(ctx.params.cwd)) {
       throw acp.RequestError.invalidParams({ cwd: ctx.params.cwd }, "cwd must be absolute");
@@ -157,6 +166,9 @@ await acp
   .onRequest(acp.methods.agent.session.setConfigOption, async (ctx) => {
     const s = sessions.get(ctx.params.sessionId);
     if (!s) throw acp.RequestError.invalidParams({}, "unknown session");
+    if (slowSetConfigMs > 0) {
+      await new Promise((r) => setTimeout(r, slowSetConfigMs));
+    }
     if (ctx.params.configId === "model" && typeof ctx.params.value === "string") {
       s.model = ctx.params.value;
     } else if (
@@ -338,13 +350,19 @@ await acp
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text: "Starting long task..." },
       });
-      await new Promise<void>((resolveWait) => {
-        const t = setTimeout(resolveWait, 15_000);
-        abort.signal.addEventListener("abort", () => {
-          clearTimeout(t);
-          resolveWait();
+      if (!abort.signal.aborted) {
+        await new Promise<void>((resolveWait) => {
+          const t = setTimeout(resolveWait, 15_000);
+          abort.signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(t);
+              resolveWait();
+            },
+            { once: true },
+          );
         });
-      });
+      }
       return { stopReason: abort.signal.aborted ? "cancelled" : "end_turn" };
     }
 
@@ -369,6 +387,9 @@ await acp
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text: "Running task; awaiting live steer..." },
       });
+      if (abort.signal.aborted) {
+        return { stopReason: "cancelled" };
+      }
       const steerText = await new Promise<string | null>((resolveSteer) => {
         if (s.steers.length > 0) {
           resolveSteer(s.steers[s.steers.length - 1]!);
@@ -426,8 +447,33 @@ await acp
             effort: s.effort,
             systemPrompt: s.systemPrompt,
             hasFallbackSystemBlock: Boolean(sysMatch),
+            clientCapabilities: lastClientCapabilities,
           }),
         },
+      });
+      return { stopReason: "end_turn", _meta: usageMeta };
+    }
+
+    if (promptText.includes("[IGNORE_CANCEL]")) {
+      await emit({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Ignoring cancel..." },
+      });
+      await new Promise<void>((r) => setTimeout(r, 4000));
+      return { stopReason: "end_turn", _meta: usageMeta };
+    }
+
+    const delayedMatch = /\[DELAYED_OK:(\d+)\]/.exec(promptText);
+    if (delayedMatch) {
+      const ms = Math.min(8000, Math.max(50, Number(delayedMatch[1])));
+      await emit({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Working..." },
+      });
+      await new Promise<void>((r) => setTimeout(r, ms));
+      await emit({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "DELAYED_OK" },
       });
       return { stopReason: "end_turn", _meta: usageMeta };
     }

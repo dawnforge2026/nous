@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FeishuChannelAdapter } from "@nous/channel-feishu";
-import type { ChannelAdapter } from "@nous/channel-sdk";
+import type { ArtifactBridge, ChannelAdapter } from "@nous/channel-sdk";
 import { TelegramChannelAdapter } from "@nous/channel-telegram";
 import { WebhookChannelAdapter } from "@nous/channel-webhook";
 import {
@@ -31,6 +31,24 @@ export function defaultProfilesBaseDir(): string {
 
 export function profileConfigPath(profile: string, baseDir = defaultProfilesBaseDir()): string {
   return join(resolve(baseDir), profile, "profile.json");
+}
+
+/**
+ * Preserves remote OS absolute paths (POSIX `/...`, Windows `C:\...` / `C:/...`, UNC `\\...`)
+ * verbatim without running host `path.resolve()`, preventing cross-OS path corruption when
+ * controlling Windows nodes from macOS/Linux or vice versa. Relative paths resolve locally.
+ */
+export function normalizeRemotePathInput(rawPath: string, localBaseDir?: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return trimmed;
+  if (
+    trimmed.startsWith("/") ||
+    /^[a-zA-Z]:[\\/]/.test(trimmed) ||
+    trimmed.startsWith("\\\\")
+  ) {
+    return trimmed;
+  }
+  return localBaseDir ? resolve(localBaseDir, trimmed) : resolve(trimmed);
 }
 
 function safeChmod(targetPath: string, mode: number): void {
@@ -73,22 +91,46 @@ export function loadCredentialsEnvFile(filePath: string): Record<string, string>
   return parseCredentialsEnv(readFileSync(filePath, "utf-8"));
 }
 
+function ensureCredentialSecret(
+  credentialsFile: string,
+  envKey: string,
+  generate: () => string,
+): string {
+  const existing = loadCredentialsEnvFile(credentialsFile);
+  if (existing[envKey]) {
+    return existing[envKey]!;
+  }
+  const secret = generate();
+  mkdirSync(dirname(credentialsFile), { recursive: true });
+  safeChmod(dirname(credentialsFile), 0o700);
+  const prev = existsSync(credentialsFile) ? readFileSync(credentialsFile, "utf-8") : "";
+  const newline = prev.length > 0 && !prev.endsWith("\n") ? "\n" : "";
+  writeFileSync(credentialsFile, `${prev}${newline}${envKey}=${secret}\n`, "utf-8");
+  safeChmod(credentialsFile, 0o600);
+  return secret;
+}
+
 /**
  * Ensures the profile's 0600 credentials file has a unique `NOUS_API_TOKEN` and returns it.
  */
 export function ensureProfileApiToken(credentialsFile: string): string {
-  const existing = loadCredentialsEnvFile(credentialsFile);
-  if (existing.NOUS_API_TOKEN) {
-    return existing.NOUS_API_TOKEN;
-  }
-  const token = `nous_${randomBytes(24).toString("hex")}`;
-  mkdirSync(dirname(credentialsFile), { recursive: true });
-  safeChmod(dirname(credentialsFile), 0o700);
-  const prev = existsSync(credentialsFile) ? readFileSync(credentialsFile, "utf-8") : "";
-  const sep = prev.length > 0 && !prev.endsWith("\n") ? "\n" : "";
-  writeFileSync(credentialsFile, `${prev}${sep}NOUS_API_TOKEN=${token}\n`, "utf-8");
-  safeChmod(credentialsFile, 0o600);
-  return token;
+  return ensureCredentialSecret(
+    credentialsFile,
+    "NOUS_API_TOKEN",
+    () => `nous_${randomBytes(24).toString("hex")}`,
+  );
+}
+
+/**
+ * Ensures the profile's 0600 credentials file has a persistent `NOUS_HMAC_SECRET`
+ * so Web PWA HttpOnly session cookies and signed Artifact URLs survive Hub restarts.
+ */
+export function ensureProfileHmacSecret(credentialsFile: string): string {
+  return ensureCredentialSecret(
+    credentialsFile,
+    "NOUS_HMAC_SECRET",
+    () => randomBytes(32).toString("hex"),
+  );
 }
 
 function parseCsvIds(raw: string | undefined): string[] {
@@ -107,6 +149,7 @@ function parseCsvIds(raw: string | undefined): string[] {
 export function buildConfiguredChannelAdapters(
   profile: NousProfileConfig | null,
   credentials: Record<string, string>,
+  artifactBridge?: ArtifactBridge,
 ): {
   adapters: ChannelAdapter[];
   defaultBots: Record<string, string>;
@@ -148,6 +191,7 @@ export function buildConfiguredChannelAdapters(
           appId,
           appSecret,
           ownerOpenIds: feishuOwners,
+          artifactBridge,
         }),
       );
       if (inst.defaultBotId) defaultBots[inst.id] = inst.defaultBotId;
@@ -167,6 +211,7 @@ export function buildConfiguredChannelAdapters(
           id: inst.id,
           botToken,
           ownerUserIds: tgOwners,
+          artifactBridge,
         }),
       );
       if (inst.defaultBotId) defaultBots[inst.id] = inst.defaultBotId;
@@ -268,19 +313,21 @@ export function initProfile(opts: {
 
   writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`, "utf-8");
 
-  // Write 0600 credentials template with a unique per-profile Hub API token (zero real external secrets!)
+  // Write 0600 credentials template with unique per-profile Hub API token & HMAC secret (zero real external secrets!)
   if (!existsSync(cfg.paths.credentialsFile)) {
     const generatedApiToken = `nous_${randomBytes(24).toString("hex")}`;
+    const generatedHmacSecret = randomBytes(32).toString("hex");
     const templateLines = [
       `# Nous credentials for isolated profile: ${cfg.profile}`,
       `# Keep file mode 0600 (owner-only). Never commit or pass into Agent child process env.`,
       `NOUS_PROFILE=${cfg.profile}`,
       `NOUS_API_TOKEN=${generatedApiToken}`,
+      `NOUS_HMAC_SECRET=${generatedHmacSecret}`,
       cfg.profile === "work"
         ? `# FEISHU_APP_ID=\n# FEISHU_APP_SECRET=\n# FEISHU_OWNER_OPEN_IDS=`
         : `# TELEGRAM_BOT_TOKEN=\n# TELEGRAM_OWNER_USER_IDS=`,
       `# NOUS_WEBHOOK_SECRET=`,
-      `# NOUS_HMAC_SECRET=`,
+      `# NOUS_NODE_ENROLL_TOKEN=`,
       "",
     ];
     writeFileSync(cfg.paths.credentialsFile, templateLines.join("\n"), "utf-8");
@@ -413,10 +460,28 @@ export function renderDeploymentArtifact(opts: {
   cliEntry?: string;
   env?: NodeJS.ProcessEnv;
   exists?: (p: string) => boolean;
+  /** Override host platform for deterministic cross-OS rendering tests. */
+  hostPlatform?: NodeJS.Platform;
 }): { filename: string; content: string; note: string; warnings: string[] } {
   const { profile, os, role } = opts;
   const warnings: string[] = [];
-  const rawNodeBin = opts.nodeBin?.trim() || process.execPath;
+  const hostPlatform = opts.hostPlatform ?? process.platform;
+  const hostOs: DeployTargetOs =
+    hostPlatform === "win32" ? "windows" : hostPlatform === "darwin" ? "macos" : "linux";
+  const isCrossOs = hostOs !== os;
+
+  let rawNodeBin = opts.nodeBin?.trim();
+  if (!rawNodeBin) {
+    if (isCrossOs) {
+      rawNodeBin =
+        os === "windows" ? "node.exe" : os === "macos" ? "/usr/local/bin/node" : "/usr/bin/node";
+      warnings.push(
+        `Rendering ${os} deployment artifact on ${hostOs} host without --node-bin; using placeholder "${rawNodeBin}". Pass --node-bin with the target machine's persistent node executable.`,
+      );
+    } else {
+      rawNodeBin = process.execPath;
+    }
+  }
   const resolvedNode = resolvePersistentNodeBin(rawNodeBin, {
     os,
     env: opts.env,
@@ -425,7 +490,20 @@ export function renderDeploymentArtifact(opts: {
   const nodeBin = resolvedNode.nodeBin;
   if (resolvedNode.warning) warnings.push(resolvedNode.warning);
 
-  const cliEntry = opts.cliEntry?.trim() || resolveDefaultCliEntry();
+  let cliEntry = opts.cliEntry?.trim();
+  if (!cliEntry) {
+    if (isCrossOs) {
+      cliEntry =
+        os === "windows"
+          ? "C:\\nous\\apps\\cli\\dist\\index.js"
+          : "/opt/nous/apps/cli/dist/index.js";
+      warnings.push(
+        `Rendering ${os} deployment artifact on ${hostOs} host without --cli-entry; using placeholder "${cliEntry}". Pass --cli-entry with the target machine's compiled dist/index.js path.`,
+      );
+    } else {
+      cliEntry = resolveDefaultCliEntry();
+    }
+  }
 
   const cliArgs =
     role === "hub"
@@ -433,6 +511,24 @@ export function renderDeploymentArtifact(opts: {
       : role === "node"
         ? `node start --profile ${profile.profile}`
         : `all-in-one --profile ${profile.profile}`;
+
+  const targetRootDir = isCrossOs
+    ? os === "windows"
+      ? `%USERPROFILE%\\.nous\\profiles\\${profile.profile}`
+      : os === "linux"
+        ? `%h/.nous/profiles/${profile.profile}`
+        : `/Users/<user>/.nous/profiles/${profile.profile}`
+    : profile.paths.rootDir;
+  const targetCredentialsFile = isCrossOs
+    ? os === "windows"
+      ? `${targetRootDir}\\secrets\\credentials.env`
+      : `${targetRootDir}/secrets/credentials.env`
+    : profile.paths.credentialsFile;
+  const targetLogsDir = isCrossOs
+    ? os === "windows"
+      ? `${targetRootDir}\\logs`
+      : `${targetRootDir}/logs`
+    : profile.paths.logsDir;
 
   if (os === "linux") {
     const unitName = `nous-${role}@${profile.profile}.service`;
@@ -446,9 +542,9 @@ Type=simple
 UMask=0077
 Environment=NODE_ENV=production
 Environment=NOUS_PROFILE=${profile.profile}
-EnvironmentFile=-${profile.paths.credentialsFile}
+EnvironmentFile=-${targetCredentialsFile}
 ExecStart=${quoteSystemdArg(nodeBin)} ${quoteSystemdArg(cliEntry)} ${cliArgs}
-WorkingDirectory=${profile.paths.rootDir}
+WorkingDirectory=${targetRootDir}
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15
@@ -472,6 +568,8 @@ WantedBy=default.target
         ? [nodeBin, cliEntry, "all-in-one", "--profile", profile.profile]
         : [nodeBin, cliEntry, role, "start", "--profile", profile.profile];
     const argsXml = argItems.map((a) => `    <string>${a}</string>`).join("\n");
+    const stdoutLog = `${targetLogsDir.replace(/\/+$/, "")}/${role}.stdout.log`;
+    const stderrLog = `${targetLogsDir.replace(/\/+$/, "")}/${role}.stderr.log`;
     const content = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -499,9 +597,9 @@ ${argsXml}
     <false/>
   </dict>
   <key>StandardOutPath</key>
-  <string>${join(profile.paths.logsDir, `${role}.stdout.log`)}</string>
+  <string>${stdoutLog}</string>
   <key>StandardErrorPath</key>
-  <string>${join(profile.paths.logsDir, `${role}.stderr.log`)}</string>
+  <string>${stderrLog}</string>
 </dict>
 </plist>
 `;
@@ -547,7 +645,7 @@ ${argsXml}
     <Exec>
       <Command>${nodeBin}</Command>
       <Arguments>"${cliEntry}" ${cliArgs}</Arguments>
-      <WorkingDirectory>${profile.paths.rootDir}</WorkingDirectory>
+      <WorkingDirectory>${targetRootDir}</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>
