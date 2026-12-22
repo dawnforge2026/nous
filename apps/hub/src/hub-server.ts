@@ -23,14 +23,20 @@ import {
   GuardrailError,
   HubCronScheduler,
   IdempotencyConflictError,
+  isSilentNoReply,
   OutboxWorker,
+  type BotRecord,
+  type SessionRecord,
 } from "@nous/core-engine";
 import {
   assertNoSecrets,
   distillSkillDraftFromFriction,
   extractFrictionEntries,
+  findSimilarSkillOrDraft,
+  hasExplicitFrictionHeading,
   KnowledgeGuardError,
-  KnowledgeRepository,
+  KnowledgeRegistry,
+  type BotKnowledgeTarget,
 } from "@nous/knowledge";
 import {
   ApprovalRequestSchema,
@@ -48,6 +54,9 @@ import {
   PtyWriteParamsSchema,
   RpcFrameSchema,
   SessionEventPushSchema,
+  WorktreeCreateParamsSchema,
+  WorktreeListParamsSchema,
+  WorktreeRemoveParamsSchema,
   type ApprovalRequest,
   type CronJob,
   type McpServerConfig,
@@ -86,6 +95,8 @@ export interface HubServerOptions {
   dbPath: string;
   artifactDir?: string;
   knowledgeDir?: string;
+  /** Optional read-only external skill directories mounted into KnowledgeRegistry. */
+  externalSkillDirs?: string[];
   /** Optional directory containing built `apps/web/dist` PWA static bundle. */
   webDistDir?: string;
   hmacSecret?: string;
@@ -126,7 +137,7 @@ interface PendingRpc {
  * - Outbound-only reverse WS gateway (`/ws/node`) with Ed25519 challenge-response auth
  * - Real-time UI event WS (`/ws/ui`) + end-to-end real-`ack` Browser Stream proxy (`/ws/browser/:nodeId/:profileId`)
  * - Priority send queues (`control` > `normal` > `stream`) + 4-lane OutboxWorker
- * - Platform-agnostic ChannelGateway + Four-Layer KnowledgeRepository + SkillDistiller + HubCronScheduler
+ * - Platform-agnostic ChannelGateway + Three-Layer KnowledgeRegistry + Multi-Bot Collaboration + HubCronScheduler
  */
 export class HubServer {
   public readonly coreDb: CoreDatabase;
@@ -134,7 +145,7 @@ export class HubServer {
   public readonly orchestrator: CoreOrchestrator;
   public readonly outbox: OutboxWorker;
   public readonly artifacts: ArtifactStore;
-  public readonly knowledge: KnowledgeRepository;
+  public readonly knowledge: KnowledgeRegistry;
   public readonly channels: ChannelGateway;
   public readonly tools: ControlledToolGateway;
   public readonly cron: HubCronScheduler;
@@ -148,6 +159,7 @@ export class HubServer {
   /** Key: `${nodeId}::${profileId}` -> set of Web PWA browser takeover sockets */
   private readonly browserClients = new Map<string, Set<WebSocket>>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
+  private readonly sessionLastCwd = new Map<string, string>();
   private readonly trustedKeys: Map<string, string>;
   private readonly allowAutoEnroll: boolean;
   private readonly host: string;
@@ -194,11 +206,12 @@ export class HubServer {
           : `${opts.dbPath}.artifacts`),
       hmacSecret,
     );
-    this.knowledge = new KnowledgeRepository(
+    this.knowledge = new KnowledgeRegistry(
       opts.knowledgeDir ??
         (opts.dbPath === ":memory:"
           ? join(tmpdir(), `nous-knowledge-${randomUUID().slice(0, 8)}`)
           : `${opts.dbPath}.knowledge`),
+      { externalSkillDirs: opts.externalSkillDirs },
     );
     this.tools = new ControlledToolGateway(
       this.orchestrator,
@@ -504,11 +517,36 @@ export class HubServer {
     };
   }
 
+  private botKnowledgeTarget(bot: BotRecord | null | undefined): BotKnowledgeTarget | undefined {
+    if (!bot) return undefined;
+    return {
+      botId: bot.id,
+      slug: bot.slug,
+      name: bot.name,
+      homeDir: bot.homeDir,
+      enabledSkills: bot.enabledSkills,
+      skillPacks: bot.skillPacks,
+    };
+  }
+
+  private resolveSessionBotTarget(sessionId: string): BotKnowledgeTarget | undefined {
+    const sess = this.orchestrator.getSession(sessionId);
+    if (!sess) return undefined;
+    return this.botKnowledgeTarget(this.orchestrator.getBot(sess.botId));
+  }
+
   public async reviewAndApplySkillDraft(params: {
     draftId: string;
     approve: boolean;
     removeInvariantIds?: string[];
-  }): Promise<{ status: string; draft?: SkillDraft; commitOid?: string; relativePath?: string; error?: string }> {
+  }): Promise<{
+    status: string;
+    draft?: SkillDraft;
+    commitOid?: string;
+    relativePath?: string;
+    createdBot?: BotRecord;
+    error?: string;
+  }> {
     const draft = this.orchestrator.getSkillDraft(params.draftId);
     if (!draft) {
       return { status: "not_found", error: `Unknown skill draft: ${params.draftId}` };
@@ -522,12 +560,47 @@ export class HubServer {
       const applied = await this.knowledge.applyApprovedDraft(draft, {
         removeInvariantIds: params.removeInvariantIds,
       });
+
+      let createdBot: BotRecord | undefined;
+      if (draft.kind === "bot_blueprint" && applied.botBlueprint) {
+        const bp = applied.botBlueprint;
+        const existingBot =
+          this.orchestrator.getBotByNameOrId(bp.name) ?? this.orchestrator.getBotByNameOrId(bp.slug);
+        if (existingBot) {
+          createdBot = existingBot;
+        } else {
+          const allNodes = this.orchestrator.listNodes();
+          const defaultNode =
+            (bp.defaultNodeId ? this.orchestrator.getNode(bp.defaultNodeId) : null) ??
+            allNodes.find((n) => n.status === "online") ??
+            allNodes[0];
+          if (defaultNode) {
+            createdBot = this.orchestrator.createBot({
+              name: bp.name,
+              slug: bp.slug,
+              defaultNodeId: defaultNode.id,
+              defaultProvider:
+                bp.defaultProvider ?? defaultNode.capabilities.acpProviders[0] ?? "codex-acp",
+              defaultModel: bp.defaultModel ?? "default",
+              defaultEffort: bp.defaultEffort ?? "medium",
+              permissionPolicy: bp.permissionPolicy ?? "L1",
+              maxDelegationDepth: bp.maxDelegationDepth,
+              tokenBudgetPerRoot: bp.tokenBudgetPerRoot,
+              homeDir: this.knowledge.getBotKnowledgeDir(bp.slug),
+              enabledSkills: bp.enabledSkills ?? [],
+              skillPacks: bp.skillPacks ?? [],
+            });
+          }
+        }
+      }
+
       const updated = this.orchestrator.updateSkillDraftStatus(draft.id, "applied") ?? draft;
       return {
         status: "applied",
         draft: updated,
         commitOid: applied.commitOid,
         relativePath: applied.relativePath,
+        ...(createdBot ? { createdBot } : {}),
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -594,27 +667,32 @@ export class HubServer {
   // ---------- Built-in Credential-Isolated Hub Tools ----------
 
   private registerBuiltinControlledTools(): void {
-    // L0: Read-only bilingual FTS5 + L3 skill index search
+    // L0: Read-only bilingual FTS5 + per-Bot filtered L3 skill index search
     this.tools.registerTool(
       {
         name: "nous_knowledge_search",
-        description: "Search historical session_fts (Chinese/English/code) and installed L3 skill index.",
+        description: "Search historical session_fts (Chinese/English/code) and the caller Bot's enabled L3 skill index.",
         level: "L0",
         inputSchema: {
           type: "object",
           properties: {
             query: { type: "string" },
+            botId: { type: "string" },
             limit: { type: "number" },
           },
           required: ["query"],
         },
       },
-      async (args) => {
+      async (args, ctx) => {
         const query = String(args.query ?? "");
         const limit = typeof args.limit === "number" ? args.limit : 10;
+        const explicitBot =
+          typeof args.botId === "string"
+            ? this.botKnowledgeTarget(this.orchestrator.getBotByNameOrId(args.botId))
+            : this.resolveSessionBotTarget(ctx.sessionId);
         const hits = this.orchestrator.searchHistory(query, limit);
         const skills = this.knowledge
-          .listSkillIndex()
+          .listSkillIndex(explicitBot)
           .filter(
             (s) =>
               s.name.toLowerCase().includes(query.toLowerCase()) ||
@@ -624,20 +702,32 @@ export class HubServer {
       },
     );
 
-    // L0: Progressive on-demand L3 skill loader
+    // L0: Progressive on-demand L3 skill & reference loader (supports `references/*.md`)
     this.tools.registerTool(
       {
         name: "nous_knowledge_load_skill",
-        description: "Load full SKILL.md body and companion script list for a specific skill on demand.",
+        description:
+          "Load full SKILL.md body (+ scripts[] and references[]) or a specific on-demand reference file (`reference`) for a skill.",
         level: "L0",
         inputSchema: {
           type: "object",
-          properties: { name: { type: "string" } },
+          properties: {
+            name: { type: "string" },
+            reference: { type: "string" },
+          },
           required: ["name"],
         },
       },
-      async (args) => {
-        const skill = this.knowledge.loadSkill(String(args.name ?? ""));
+      async (args, ctx) => {
+        const name = String(args.name ?? "");
+        const refPath = typeof args.reference === "string" ? args.reference.trim() : "";
+        const target = this.resolveSessionBotTarget(ctx.sessionId);
+        if (refPath) {
+          const ref = this.knowledge.loadSkillReference(name, refPath, target);
+          if (!ref) return { found: false, name, reference: refPath };
+          return { found: true, name: ref.skillName, path: ref.path, content: ref.content };
+        }
+        const skill = this.knowledge.loadSkill(name, target);
         if (!skill) return { found: false };
         return {
           found: true,
@@ -645,6 +735,225 @@ export class HubServer {
           description: skill.description,
           body: skill.body,
           scripts: skill.scripts,
+          references: skill.references,
+          source: skill.source,
+        };
+      },
+    );
+
+    // L1: Cross-Bot non-blocking task delegation with parent-child linkage & guardrails
+    this.tools.registerTool(
+      {
+        name: "nous_bot_delegate",
+        description:
+          "Delegate a task non-blocking to another Bot (on any connected Node) by creating or reusing a child session linked to the caller session. Automatically wakes the parent when the child finishes.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            targetBot: { type: "string", description: "Target Bot ID, name, or slug" },
+            prompt: { type: "string", description: "Task prompt for the delegated Bot" },
+            cwd: { type: "string", description: "Optional working directory (defaults to target Bot homeDir)" },
+            nodeId: { type: "string", description: "Optional override Node ID" },
+            entityKey: { type: "string", description: "Optional entity key for cycle detection" },
+            targetSessionId: { type: "string", description: "Optional existing child session ID to reuse" },
+            worktreeId: { type: "string" },
+            useSandbox: { type: "boolean" },
+          },
+          required: ["targetBot", "prompt"],
+        },
+      },
+      async (args, ctx) => {
+        const targetBotRef = String(args.targetBot ?? "").trim();
+        const prompt = String(args.prompt ?? "").trim();
+        if (!targetBotRef || !prompt) {
+          throw new Error("targetBot and prompt are required");
+        }
+        const targetBot = this.orchestrator.getBotByNameOrId(targetBotRef);
+        if (!targetBot) {
+          throw new Error(`Unknown targetBot: ${targetBotRef}`);
+        }
+
+        let childSess =
+          typeof args.targetSessionId === "string" && args.targetSessionId.trim()
+            ? this.orchestrator.getSession(args.targetSessionId.trim())
+            : null;
+        if (childSess && childSess.botId !== targetBot.id) {
+          throw new Error(`targetSessionId ${childSess.id} does not belong to bot ${targetBot.name}`);
+        }
+        if (!childSess) {
+          childSess = this.orchestrator.createSession({
+            botId: targetBot.id,
+            nodeId: typeof args.nodeId === "string" ? args.nodeId : targetBot.defaultNodeId,
+            parentSessionId: ctx.sessionId,
+            entityKey: typeof args.entityKey === "string" ? args.entityKey : undefined,
+            worktreeId: typeof args.worktreeId === "string" ? args.worktreeId : undefined,
+          });
+        }
+
+        const cwd =
+          typeof args.cwd === "string" && args.cwd.trim()
+            ? args.cwd.trim()
+            : targetBot.homeDir && existsSync(targetBot.homeDir)
+              ? targetBot.homeDir
+              : this.sessionLastCwd.get(ctx.sessionId) ?? this.defaultCwd ?? process.cwd();
+        const useSandbox =
+          typeof args.useSandbox === "boolean" ? args.useSandbox : this.defaultUseSandbox;
+
+        const receipt = this.orchestrator.submitTurn({
+          callerId: `delegate:${ctx.sessionId}`,
+          requestId: `del_${randomUUID().slice(0, 12)}`,
+          sessionId: childSess.id,
+          userPrompt: prompt,
+          cwd,
+          useSandbox,
+        });
+
+        return {
+          childSessionId: receipt.sessionId,
+          runId: receipt.runId,
+          jobId: receipt.jobId,
+          targetBotId: targetBot.id,
+          targetBotName: targetBot.name,
+          targetNodeId: childSess.nodeId,
+          delegationDepth: childSess.delegationDepth,
+        };
+      },
+    );
+
+    // L1: Send follow-up prompt (or live steer if running) to an existing child/peer session
+    this.tools.registerTool(
+      {
+        name: "nous_session_send",
+        description:
+          "Send a follow-up message to an existing session (steers live if running, otherwise submits a follow-up turn).",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            sessionId: { type: "string" },
+            text: { type: "string" },
+            cwd: { type: "string" },
+            steerIfRunning: { type: "boolean" },
+            useSandbox: { type: "boolean" },
+          },
+          required: ["sessionId", "text"],
+        },
+      },
+      async (args, ctx) => {
+        const targetSessionId = String(args.sessionId ?? "").trim();
+        const text = String(args.text ?? "").trim();
+        if (!targetSessionId || !text) {
+          throw new Error("sessionId and text are required");
+        }
+        const sess = this.orchestrator.getSession(targetSessionId);
+        if (!sess) throw new Error(`Unknown session: ${targetSessionId}`);
+        const bot = this.orchestrator.getBot(sess.botId);
+
+        const active = this.orchestrator.getActiveRun(targetSessionId);
+        if (active && args.steerIfRunning !== false && this.isNodeConnected(active.nodeId)) {
+          const steered = await this.callNodeRpc<{ delivered: boolean; mode: string }>(
+            active.nodeId,
+            "session.steer",
+            {
+              sessionId: targetSessionId,
+              runId: active.runId,
+              generation: active.generation,
+              text,
+            },
+            { priority: "control", timeoutMs: 10_000 },
+          );
+          if (steered.delivered) {
+            this.orchestrator.recordSteerEvent({
+              sessionId: targetSessionId,
+              runId: active.runId,
+              generation: active.generation,
+              text,
+              mode: steered.mode,
+            });
+            return {
+              sessionId: targetSessionId,
+              mode: "steered",
+              steerMode: steered.mode,
+              delivered: steered.delivered,
+              runId: active.runId,
+            };
+          }
+        }
+
+        const cwd =
+          typeof args.cwd === "string" && args.cwd.trim()
+            ? args.cwd.trim()
+            : bot?.homeDir ?? this.defaultCwd ?? process.cwd();
+        const useSandbox =
+          typeof args.useSandbox === "boolean" ? args.useSandbox : this.defaultUseSandbox;
+
+        const receipt = this.orchestrator.submitTurn({
+          callerId: `session_send:${ctx.sessionId}`,
+          requestId: `send_${randomUUID().slice(0, 12)}`,
+          sessionId: targetSessionId,
+          userPrompt: text,
+          cwd,
+          useSandbox,
+        });
+        return {
+          sessionId: receipt.sessionId,
+          mode: "submitted_turn",
+          runId: receipt.runId,
+          jobId: receipt.jobId,
+        };
+      },
+    );
+
+    // L0: Read-only status/progress/result query for a session or all children of the caller session
+    this.tools.registerTool(
+      {
+        name: "nous_session_status",
+        description:
+          "Read-only status, token usage, and latest summary for a specific sessionId or all child sessions of the current session.",
+        level: "L0",
+        inputSchema: {
+          type: "object",
+          properties: {
+            sessionId: { type: "string" },
+          },
+        },
+      },
+      async (args, ctx) => {
+        const summarizeSession = (sessId: string) => {
+          const s = this.orchestrator.getSession(sessId);
+          if (!s) return null;
+          const b = this.orchestrator.getBot(s.botId);
+          const evts = this.orchestrator.listSessionEvents(s.id, 200);
+          const lastFinal = [...evts].reverse().find((e) => e.kind === "assistant_final");
+          const lastErr = [...evts].reverse().find((e) => e.kind === "error");
+          const lastSummary = lastFinal
+            ? String((lastFinal.payload as { finalText?: string }).finalText ?? "").slice(0, 800)
+            : lastErr
+              ? `ERROR: ${String((lastErr.payload as { message?: string }).message ?? "")}`
+              : null;
+          return {
+            sessionId: s.id,
+            botId: s.botId,
+            botName: b?.name ?? s.botId,
+            nodeId: s.nodeId,
+            status: s.status,
+            turnCount: s.turnCount,
+            stepCount: s.stepCount,
+            totalInputTokens: s.totalInputTokens,
+            totalOutputTokens: s.totalOutputTokens,
+            lastSummary,
+          };
+        };
+
+        if (typeof args.sessionId === "string" && args.sessionId.trim()) {
+          const summary = summarizeSession(args.sessionId.trim());
+          return summary ? { found: true, session: summary } : { found: false };
+        }
+        const children = this.orchestrator.listChildSessions(ctx.sessionId);
+        return {
+          parentSessionId: ctx.sessionId,
+          children: children.map((c) => summarizeSession(c.id)).filter(Boolean),
         };
       },
     );
@@ -653,7 +962,7 @@ export class HubServer {
     this.tools.registerTool(
       {
         name: "nous_knowledge_propose_draft",
-        description: "Propose a skill_draft or invariant draft for owner review and Git commit.",
+        description: "Propose a skill_draft, invariant, or bot_blueprint draft for owner review and Git commit.",
         level: "L1",
         inputSchema: {
           type: "object",
@@ -721,7 +1030,101 @@ export class HubServer {
     );
   }
 
-  // ---------- Durable Event Listeners (Channel Reply + Approval Push + Friction Distillation) ----------
+  // ---------- Parent-Child Async Wakeup & Coalescing ----------
+
+  private resolveActiveParentSession(childSessionId: string): SessionRecord | null {
+    const child = this.orchestrator.getSession(childSessionId);
+    if (!child || !child.parentSessionId) return null;
+    let cursor: SessionRecord | null = this.orchestrator.getSession(child.parentSessionId);
+    // 1. Walk up past closed rollover predecessors of the child itself (rollover preserves delegationDepth)
+    while (
+      cursor &&
+      cursor.status === "closed" &&
+      cursor.botId === child.botId &&
+      cursor.delegationDepth === child.delegationDepth
+    ) {
+      cursor = cursor.parentSessionId ? this.orchestrator.getSession(cursor.parentSessionId) : null;
+    }
+    if (!cursor) return null;
+    // 2. If the delegating parent itself rolled over while children were running, follow its rollover successor
+    while (cursor && cursor.status === "closed") {
+      const current: SessionRecord = cursor;
+      const successor: SessionRecord | undefined = this.orchestrator
+        .listChildSessions(current.id)
+        .find(
+          (s) =>
+            s.id !== childSessionId &&
+            s.botId === current.botId &&
+            s.delegationDepth === current.delegationDepth,
+        );
+      if (!successor) break;
+      cursor = successor;
+    }
+    if (!cursor || cursor.status === "closed" || cursor.id === childSessionId) return null;
+    return cursor;
+  }
+
+  private handleChildSessionTerminalEvent(
+    childSessionId: string,
+    status: "succeeded" | "failed",
+    summaryText: string,
+  ): void {
+    // Filter silent NO_REPLY sentinel so silent child turns never trigger noisy parent wakeups
+    if (status === "succeeded" && isSilentNoReply(summaryText)) {
+      return;
+    }
+    const parent = this.resolveActiveParentSession(childSessionId);
+    if (!parent) return;
+
+    const child = this.orchestrator.getSession(childSessionId);
+    const childBot = child ? this.orchestrator.getBot(child.botId) : null;
+    const botName = childBot?.name ?? child?.botId ?? "child-bot";
+
+    this.orchestrator.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId,
+      botName,
+      status,
+      summaryText: summaryText.trim().slice(0, 4000) || `(${status})`,
+    });
+
+    this.flushQueuedChildReportsIfIdle(parent.id);
+  }
+
+  private flushQueuedChildReportsIfIdle(parentSessionId: string): void {
+    const parent = this.orchestrator.getSession(parentSessionId);
+    if (!parent || parent.status !== "idle") return;
+
+    const reports = this.orchestrator.drainPendingChildReports(parent.id);
+    if (reports.length === 0) return;
+
+    const parentBot = this.orchestrator.getBot(parent.botId);
+    const blocks = reports.map(
+      (r) =>
+        `[CHILD_REPORT from ${r.botName} (session=${r.childSessionId}, status=${r.status})]\n${r.summaryText}`,
+    );
+    const combinedPrompt = blocks.join("\n\n");
+    const cwd =
+      this.sessionLastCwd.get(parent.id) ??
+      (parentBot?.homeDir && existsSync(parentBot.homeDir) ? parentBot.homeDir : undefined) ??
+      this.defaultCwd ??
+      process.cwd();
+
+    try {
+      this.orchestrator.submitTurn({
+        callerId: "hub:child_wakeup",
+        requestId: `wake_${parent.id}_${reports[reports.length - 1]!.id}`,
+        sessionId: parent.id,
+        userPrompt: combinedPrompt,
+        cwd,
+        useSandbox: this.defaultUseSandbox,
+      });
+    } catch {
+      // Parent may have hit token budget or been closed concurrently; skip safely
+    }
+  }
+
+  // ---------- Durable Event Listeners (Channel Reply + Approval Push + Friction Distillation + Child Wakeup) ----------
 
   private wireDurableEventListeners(): () => void {
     return this.eventBus.onDurable((evt) => {
@@ -747,8 +1150,8 @@ export class HubServer {
         const finalText = payload.finalText ?? "";
         const bindings = this.orchestrator.listChannelBindingsBySession(evt.sessionId);
 
-        // 1. Deliver final assistant reply back to bound IM channels via durable channel outbox lane
-        if (finalText.trim()) {
+        // 1. Deliver final assistant reply back to bound IM channels (STRICT NO_REPLY sentinel filter!)
+        if (finalText.trim() && !isSilentNoReply(finalText)) {
           for (const b of bindings) {
             if (!this.channels.getAdapter(b.channelId)) continue;
             const convKey = String(b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey);
@@ -761,16 +1164,38 @@ export class HubServer {
           }
         }
 
-        // 2. Meta-Evolution Friction Distillation (STRICTLY blocked for non-owner L0 turns!)
+        // 2. Meta-Evolution Friction Distillation (strictly explicit `## Friction` H2 + dedup; blocked for L0!)
         const effPerm = this.orchestrator.getSessionEffectivePermission(evt.sessionId);
-        if (effPerm !== "L0" && finalText.includes("Friction")) {
+        if (effPerm !== "L0" && hasExplicitFrictionHeading(finalText)) {
           const frictions = extractFrictionEntries(finalText, evt.sessionId);
+          const target = this.resolveSessionBotTarget(evt.sessionId);
+          const existingSkills = this.knowledge.listSkillIndex(target);
+          const pendingDrafts = this.orchestrator.listSkillDrafts("proposed");
           for (const entry of frictions) {
-            const proposal = distillSkillDraftFromFriction(entry);
+            const match = findSimilarSkillOrDraft(entry, existingSkills, pendingDrafts);
+            if (match?.kind === "pending_draft") {
+              continue; // Avoid duplicate draft spam
+            }
+            const proposal = distillSkillDraftFromFriction(entry, {
+              updateSkillName: match?.kind === "existing_skill" ? match.name : undefined,
+            });
             const draft = this.orchestrator.createSkillDraft(proposal);
+            pendingDrafts.push(draft);
             this.pushDraftCardToBoundChannels(evt.sessionId, draft);
           }
         }
+
+        // 3. Parent-child async wakeup + drain any child reports queued while this session was running
+        this.handleChildSessionTerminalEvent(evt.sessionId, "succeeded", finalText);
+        this.flushQueuedChildReportsIfIdle(evt.sessionId);
+        return;
+      }
+
+      if (evt.kind === "error") {
+        const payload = evt.payload as { message?: string; code?: string };
+        const msg = payload.message ?? payload.code ?? "Turn failed";
+        this.handleChildSessionTerminalEvent(evt.sessionId, "failed", msg);
+        this.flushQueuedChildReportsIfIdle(evt.sessionId);
       }
     });
   }
@@ -824,7 +1249,7 @@ export class HubServer {
   private registerOutboxHandlers(): void {
     this.outbox.register("node.run_turn", async (effect) => {
       const payload = { ...(effect.payload as Record<string, unknown>) };
-      // Inject session-scoped Hub MCP server (credential-isolated!) + L1/L2/L3-index context
+      // Inject session-scoped Hub MCP server (credential-isolated!) + per-Bot L1/L2/L3-index context
       if (this.boundPort > 0) {
         const existingMcp = Array.isArray(payload.mcpServers)
           ? (payload.mcpServers as McpServerConfig[])
@@ -840,7 +1265,11 @@ export class HubServer {
         }
       }
       if (!payload.systemPrompt) {
-        payload.systemPrompt = this.knowledge.compileTurnContext().systemPromptSection;
+        const target = this.resolveSessionBotTarget(effect.sessionId);
+        payload.systemPrompt = this.knowledge.compileTurnContext(target).systemPromptSection;
+      }
+      if (typeof payload.cwd === "string" && payload.cwd) {
+        this.sessionLastCwd.set(effect.sessionId, payload.cwd);
       }
 
       await this.callNodeRpc(effect.target, "session.run_turn", payload, {
@@ -1513,10 +1942,23 @@ export class HubServer {
     });
 
     // Knowledge & Skill Drafts API
-    app.get("/api/v1/knowledge/context", (c) => c.json(this.knowledge.compileTurnContext()));
+    app.get("/api/v1/knowledge/context", (c) => {
+      const botRef = c.req.query("botId");
+      const target = botRef ? this.botKnowledgeTarget(this.orchestrator.getBotByNameOrId(botRef)) : undefined;
+      return c.json(this.knowledge.compileTurnContext(target));
+    });
 
     app.get("/api/v1/knowledge/skills/:name", (c) => {
-      const skill = this.knowledge.loadSkill(c.req.param("name"));
+      const name = c.req.param("name");
+      const botRef = c.req.query("botId");
+      const refPath = c.req.query("reference");
+      const target = botRef ? this.botKnowledgeTarget(this.orchestrator.getBotByNameOrId(botRef)) : undefined;
+      if (refPath) {
+        const ref = this.knowledge.loadSkillReference(name, refPath, target);
+        if (!ref) return c.json({ error: "SKILL_REFERENCE_NOT_FOUND" }, 404);
+        return c.json({ reference: ref });
+      }
+      const skill = this.knowledge.loadSkill(name, target);
       if (!skill) return c.json({ error: "SKILL_NOT_FOUND" }, 404);
       return c.json({ skill });
     });
@@ -1701,6 +2143,39 @@ export class HubServer {
         supportsNativeRollback: body.supportsNativeRollback ?? false,
       });
       return c.json({ ok: true, restored, rollback: prep });
+    });
+
+    // ---------- Managed Git Worktrees (Node RPC Bridge) ----------
+
+    app.post("/api/v1/nodes/:nodeId/worktrees", async (c) => {
+      const nodeId = c.req.param("nodeId");
+      const body = WorktreeCreateParamsSchema.parse(await c.req.json());
+      const res = await this.callNodeRpc(nodeId, "worktree.create", body, {
+        priority: "normal",
+        timeoutMs: 30_000,
+      });
+      return c.json(res, 201);
+    });
+
+    app.get("/api/v1/nodes/:nodeId/worktrees", async (c) => {
+      const nodeId = c.req.param("nodeId");
+      const repoPath = c.req.query("repoPath") ?? "";
+      const body = WorktreeListParamsSchema.parse({ repoPath });
+      const res = await this.callNodeRpc(nodeId, "worktree.list", body, {
+        priority: "normal",
+        timeoutMs: 15_000,
+      });
+      return c.json(res);
+    });
+
+    app.delete("/api/v1/nodes/:nodeId/worktrees", async (c) => {
+      const nodeId = c.req.param("nodeId");
+      const body = WorktreeRemoveParamsSchema.parse(await c.req.json());
+      const res = await this.callNodeRpc(nodeId, "worktree.remove", body, {
+        priority: "normal",
+        timeoutMs: 30_000,
+      });
+      return c.json(res);
     });
 
     // ---------- Phase 3: Live herdr-core PTY Terminal ----------

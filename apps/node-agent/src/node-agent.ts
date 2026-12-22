@@ -4,8 +4,11 @@ import { join } from "node:path";
 import WebSocket from "ws";
 import {
   captureCheckpoint,
+  createWorktree,
   diffCheckpoints,
   listCheckpoints,
+  listWorktrees,
+  removeWorktree,
   restoreCheckpoint,
 } from "@nous/git-workspace";
 import {
@@ -38,7 +41,10 @@ import {
   SessionSteerParamsSchema,
   WorktreeCheckpointParamsSchema,
   WorktreeCheckpointsListParamsSchema,
+  WorktreeCreateParamsSchema,
   WorktreeDiffParamsSchema,
+  WorktreeListParamsSchema,
+  WorktreeRemoveParamsSchema,
   WorktreeRestoreParamsSchema,
   type ActiveRunReport,
   type ApprovalDecision,
@@ -350,7 +356,7 @@ export class NodeAgent {
           // Acknowledge launch immediately so Hub marks outbox inflight while streaming asynchronously
           replyOk({ accepted: true, runId: parsed.runId });
 
-          const isGitRepo = existsSync(join(parsed.cwd, ".git"));
+          const isManagedWorktree = Boolean(parsed.worktreeId) && existsSync(join(parsed.cwd, ".git"));
           runState.completion = adapter
             .runTurn({
               runId: parsed.runId,
@@ -377,7 +383,7 @@ export class NodeAgent {
                     generation: parsed.generation,
                     seq: runState.lastEventSeq,
                     event,
-                    ...(event.type === "done" && isGitRepo ? { worktreePath: parsed.cwd } : {}),
+                    ...(event.type === "done" && isManagedWorktree ? { worktreePath: parsed.cwd } : {}),
                   },
                 });
               },
@@ -491,6 +497,32 @@ export class NodeAgent {
             sandbox: parsed.useSandbox ? { allowWriteDirs: [parsed.cwd] } : null,
           });
           replyOk(res);
+          return;
+        }
+
+        case "worktree.create": {
+          const parsed = WorktreeCreateParamsSchema.parse(params);
+          const created = await createWorktree(parsed);
+          replyOk(created);
+          return;
+        }
+
+        case "worktree.remove": {
+          const parsed = WorktreeRemoveParamsSchema.parse(params);
+          await Promise.allSettled(
+            [...this.adapters.values()].map((adapter) =>
+              adapter.evictIdleWorkersForPath(parsed.worktreePath),
+            ),
+          );
+          await removeWorktree(parsed);
+          replyOk({ removed: true, worktreePath: parsed.worktreePath });
+          return;
+        }
+
+        case "worktree.list": {
+          const parsed = WorktreeListParamsSchema.parse(params);
+          const worktrees = await listWorktrees(parsed.repoPath);
+          replyOk({ worktrees });
           return;
         }
 

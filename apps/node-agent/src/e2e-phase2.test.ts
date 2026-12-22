@@ -363,7 +363,7 @@ describe("Phase 2 End-to-End: IM Channels + Four-Layer Knowledge + Credential-Is
     });
 
     // Verify SKILL.md is persisted into the isolated Knowledge Git repository with a clean Git commit!
-    await waitFor(() => existsSync(join(knowledgeDir, "skills", "linux-bwrap-probe", "SKILL.md")));
+    await waitFor(() => existsSync(join(knowledgeDir, "global", "skills", "linux-bwrap-probe", "SKILL.md")));
     const commits = await hub.knowledge.logCommits(5);
     expect(commits.some((c) => c.subject.includes("linux-bwrap-probe"))).toBe(true);
     expect(hub.knowledge.loadSkill("linux-bwrap-probe")?.body).toContain("probeLinuxBwrapSandbox");

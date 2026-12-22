@@ -1,7 +1,7 @@
 import * as acp from "@agentclientprotocol/sdk";
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { resolve } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import {
   killProcessTree,
@@ -90,6 +90,7 @@ interface ActiveTurnContext {
 
 interface WarmProcessEntry {
   key: string;
+  cwd: string;
   child: ChildProcessByStdio<Writable, Readable, Readable>;
   pid?: number;
   childClosed: Promise<void>;
@@ -323,6 +324,24 @@ export class AcpProviderAdapter {
     this.pool.clear();
     this.activeRuns.clear();
     await Promise.allSettled(entries.map(([key, entry]) => this.evictProcess(key, entry)));
+  }
+
+  /**
+   * Evict idle warm ACP processes whose cwd lies within `targetPath` (critical on Windows
+   * so `git worktree remove` does not fail with EBUSY due to an open cwd handle).
+   */
+  public async evictIdleWorkersForPath(targetPath: string): Promise<void> {
+    const normTarget = resolve(targetPath);
+    const matching: Array<[string, WarmProcessEntry]> = [];
+    for (const [key, entry] of this.pool.entries()) {
+      if (entry.inFlightCount > 0) continue;
+      const rel = relative(normTarget, entry.cwd);
+      const isInside = rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+      if (isInside) {
+        matching.push([key, entry]);
+      }
+    }
+    await Promise.allSettled(matching.map(([key, entry]) => this.evictProcess(key, entry)));
   }
 
   public async runTurn(opts: AcpRunTurnOptions): Promise<AcpTurnResult> {
@@ -605,6 +624,7 @@ export class AcpProviderAdapter {
 
     const entry: WarmProcessEntry = {
       key: poolKey,
+      cwd: resolve(opts.cwd),
       child,
       pid: child.pid,
       childClosed,

@@ -1,4 +1,10 @@
-import { FrictionEntrySchema, type FrictionEntry, type SkillDraftKind } from "@nous/protocol";
+import {
+  FrictionEntrySchema,
+  type FrictionEntry,
+  type SkillDraft,
+  type SkillDraftKind,
+  type SkillIndexEntry,
+} from "@nous/protocol";
 import { assertNoSecrets, redactSecrets } from "./secret-guard.js";
 
 export interface DistilledDraftProposal {
@@ -6,6 +12,19 @@ export interface DistilledDraftProposal {
   title: string;
   contentMd: string;
   sourceSession: string;
+  updateTargetSkill?: string;
+}
+
+export interface FrictionDedupMatch {
+  kind: "existing_skill" | "pending_draft";
+  name: string;
+  similarity: number;
+}
+
+const EXPLICIT_FRICTION_HEADING_RE = /^##\s+Friction\b/im;
+
+export function hasExplicitFrictionHeading(text: string): boolean {
+  return EXPLICIT_FRICTION_HEADING_RE.test(text);
 }
 
 function slugifySkillName(raw: string): string {
@@ -17,11 +36,89 @@ function slugifySkillName(raw: string): string {
   return ascii.length >= 2 ? ascii : `skill-${Date.now().toString(36)}`;
 }
 
+function tokenizeForSimilarity(text: string): Set<string> {
+  const lower = text.toLowerCase();
+  const tokens = new Set<string>();
+  // ASCII words >= 3 chars
+  for (const m of lower.matchAll(/[a-z0-9_]{3,}/g)) {
+    tokens.add(m[0]);
+  }
+  // CJK 2-char shingles for Chinese similarity
+  const cjk = lower.replace(/[^\u4e00-\u9fff]+/g, "");
+  for (let i = 0; i < cjk.length - 1; i++) {
+    tokens.add(cjk.slice(i, i + 2));
+  }
+  return tokens;
+}
+
+function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let inter = 0;
+  for (const item of a) {
+    if (b.has(item)) inter++;
+  }
+  return inter / (a.size + b.size - inter);
+}
+
+/**
+ * Checks whether a captured friction entry duplicates a pending draft or overlaps an existing
+ * installed skill, enabling deduplication or targeted skill-update proposals instead of spam.
+ */
+export function findSimilarSkillOrDraft(
+  entry: FrictionEntry,
+  existingSkills: SkillIndexEntry[],
+  pendingDrafts: SkillDraft[] = [],
+  threshold = 0.45,
+): FrictionDedupMatch | null {
+  const proposedName = entry.suggestedSkillName
+    ? slugifySkillName(entry.suggestedSkillName)
+    : null;
+  const entryTokens = tokenizeForSimilarity(
+    `${entry.suggestedSkillName ?? ""} ${entry.symptom} ${entry.rootCause} ${entry.fix}`,
+  );
+
+  // 1. Check pending/proposed drafts first to avoid duplicate approval cards
+  for (const draft of pendingDrafts) {
+    if (draft.status !== "proposed") continue;
+    if (proposedName && slugifySkillName(draft.title) === proposedName) {
+      return { kind: "pending_draft", name: draft.title, similarity: 1 };
+    }
+    const sim = jaccardSimilarity(
+      entryTokens,
+      tokenizeForSimilarity(`${draft.title} ${draft.contentMd}`),
+    );
+    if (sim >= threshold) {
+      return { kind: "pending_draft", name: draft.title, similarity: sim };
+    }
+  }
+
+  // 2. Check existing installed skills -> propose updating that skill instead of spawning a clone
+  let bestSkill: FrictionDedupMatch | null = null;
+  for (const skill of existingSkills) {
+    if (proposedName && skill.name === proposedName) {
+      return { kind: "existing_skill", name: skill.name, similarity: 1 };
+    }
+    const sim = jaccardSimilarity(
+      entryTokens,
+      tokenizeForSimilarity(`${skill.name} ${skill.description}`),
+    );
+    if (sim >= threshold && (!bestSkill || sim > bestSkill.similarity)) {
+      bestSkill = { kind: "existing_skill", name: skill.name, similarity: sim };
+    }
+  }
+
+  return bestSkill;
+}
+
 /**
  * Extracts structured `## Friction` blocks emitted by an Agent at turn completion.
- * Supports both Chinese (`症状 / 根因 / 确定性解法`) and English (`Symptom / Root Cause / Fix`) keys.
+ * Strictly requires an explicit `## Friction` H2 heading AND all 3 structured fields
+ * (`Symptom` / `Root Cause` / `Fix` in English or Chinese).
  */
 export function extractFrictionEntries(text: string, sourceSessionId: string): FrictionEntry[] {
+  if (!hasExplicitFrictionHeading(text)) {
+    return [];
+  }
   const sections = text.split(/^##\s+Friction\b[^\r\n]*/im).slice(1);
   const results: FrictionEntry[] = [];
 
@@ -64,7 +161,7 @@ export function extractFrictionEntries(text: string, sourceSessionId: string): F
  */
 export function distillSkillDraftFromFriction(
   entry: FrictionEntry,
-  opts: { kind?: "skill" | "invariant"; verifiedDate?: string } = {},
+  opts: { kind?: "skill" | "invariant"; verifiedDate?: string; updateSkillName?: string } = {},
 ): DistilledDraftProposal {
   const kind = opts.kind ?? "skill";
   const today = opts.verifiedDate ?? new Date().toISOString().slice(0, 10);
@@ -82,10 +179,16 @@ export function distillSkillDraftFromFriction(
     };
   }
 
-  const skillName = slugifySkillName(entry.suggestedSkillName ?? entry.rootCause);
+  const skillName = opts.updateSkillName
+    ? slugifySkillName(opts.updateSkillName)
+    : slugifySkillName(entry.suggestedSkillName ?? entry.rootCause);
   const description = redactSecrets(
     `Fix: ${entry.symptom.slice(0, 100)} (${entry.fix.slice(0, 100)})`,
   ).replaceAll('"', "'");
+
+  const headingNote = opts.updateSkillName
+    ? `_Proposed update to existing skill \`${skillName}\` from session \`${entry.sourceSessionId}\` on ${today}._`
+    : `_Distilled from session \`${entry.sourceSessionId}\` on ${today}._`;
 
   const contentMd = [
     "---",
@@ -104,7 +207,7 @@ export function distillSkillDraftFromFriction(
     "## Deterministic Fix",
     entry.fix,
     "",
-    `_Distilled from session \`${entry.sourceSessionId}\` on ${today}._`,
+    headingNote,
     "",
   ].join("\n");
 
@@ -114,5 +217,6 @@ export function distillSkillDraftFromFriction(
     title: skillName,
     contentMd,
     sourceSession: entry.sourceSessionId,
+    ...(opts.updateSkillName ? { updateTargetSkill: skillName } : {}),
   };
 }

@@ -1,14 +1,28 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { parse as parseYaml } from "yaml";
 import { runGit } from "@nous/git-workspace";
-import type { InvariantEntry, SkillDraft, SkillIndexEntry } from "@nous/protocol";
-import { mergeInvariantSnippet, parseAndValidateInvariants } from "./invariants.js";
-import { assertNoSecrets, KnowledgeGuardError } from "./secret-guard.js";
+import type {
+  EffortLevel,
+  InvariantEntry,
+  PermissionLevel,
+  SkillDraft,
+  SkillIndexEntry,
+} from "@nous/protocol";
 import {
-  listSkillIndex,
-  loadSkill,
+  mergeInvariantLayers,
+  mergeInvariantSnippet,
+  parseAndValidateInvariants,
+} from "./invariants.js";
+import { assertNoSecrets } from "./secret-guard.js";
+import {
+  listSkillsInDir,
+  loadSkillFromDir,
+  loadSkillReferenceFromDir,
   parseAndValidateSkillMarkdown,
   type LoadedSkill,
+  type LoadedSkillReference,
 } from "./skills-loader.js";
 
 const GIT_AUTHOR_ENV = {
@@ -31,10 +45,36 @@ const DEFAULT_INVARIANTS_MD = `# INVARIANTS
 - [inv-no-secrets] (verified_at: 2026-12-22) Never store tokens, API keys, or secrets in knowledge files, git commits, or agent logs.
 `;
 
+export interface BotKnowledgeTarget {
+  botId?: string;
+  slug?: string;
+  name?: string;
+  homeDir?: string;
+  enabledSkills?: string[];
+  skillPacks?: string[];
+}
+
+export interface ParsedBotBlueprint {
+  slug: string;
+  name: string;
+  soulMd: string;
+  invariantsMd?: string;
+  defaultNodeId?: string;
+  defaultProvider?: string;
+  defaultModel?: string;
+  defaultEffort?: EffortLevel;
+  permissionPolicy?: PermissionLevel;
+  enabledSkills?: string[];
+  skillPacks?: string[];
+  maxDelegationDepth?: number;
+  tokenBudgetPerRoot?: number;
+}
+
 export interface ApplyDraftResult {
   filePath: string;
   relativePath: string;
   commitOid: string;
+  botBlueprint?: ParsedBotBlueprint;
 }
 
 export interface CompiledKnowledgeContext {
@@ -45,21 +85,116 @@ export interface CompiledKnowledgeContext {
   systemPromptSection: string;
 }
 
-/**
- * Manages the dedicated, isolated Knowledge Git Repository (physically separate from
- * business code repositories). Only Hub-side controlled promotion writes into this repo,
- * creating an auditable Git commit with one-click `revertCommit` support.
- */
-export class KnowledgeRepository {
-  public readonly rootDir: string;
+export interface KnowledgeRegistryOptions {
+  /** Optional read-only external skill directories (e.g. `~/.agents/skills`) scanned into the skill pool. */
+  externalSkillDirs?: string[];
+}
 
-  constructor(rootDir: string) {
+/**
+ * Generates a safe ASCII directory slug for any Bot name/title (including pure-Chinese titles).
+ * Never throws on non-ASCII titles: falls back deterministically to `bot_<sha256-prefix>`.
+ */
+export function toBotSlug(raw: string): string {
+  const ascii = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  if (ascii.length >= 2) return ascii;
+  const hash = createHash("sha256").update(raw.trim() || "bot", "utf-8").digest("hex").slice(0, 8);
+  return `bot_${hash}`;
+}
+
+/**
+ * Parses a `bot_blueprint` draft (supporting optional YAML frontmatter metadata + SOUL body).
+ * Safely handles pure-Chinese titles without throwing `INVALID_SKILL_NAME`.
+ */
+export function parseBotBlueprintDraft(draft: SkillDraft): ParsedBotBlueprint {
+  assertNoSecrets(draft.contentMd);
+  const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(draft.contentMd);
+  let meta: Record<string, unknown> = {};
+  let body = draft.contentMd.trim();
+
+  if (fmMatch) {
+    try {
+      const parsed = parseYaml(fmMatch[1] ?? "");
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        meta = parsed as Record<string, unknown>;
+      }
+      body = (fmMatch[2] ?? "").trim() || draft.contentMd.trim();
+    } catch {
+      // Treat as plain SOUL markdown if frontmatter is non-YAML
+    }
+  }
+
+  const displayName =
+    typeof meta.name === "string" && meta.name.trim() ? meta.name.trim() : draft.title.trim();
+  const explicitSlug =
+    typeof meta.slug === "string" && meta.slug.trim() ? toBotSlug(meta.slug) : null;
+  const slug = explicitSlug ?? toBotSlug(displayName);
+
+  const toStrArray = (v: unknown): string[] | undefined =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : undefined;
+  const pickStr = (...vals: unknown[]): string | undefined => {
+    for (const v of vals) {
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+    return undefined;
+  };
+  const pickNum = (...vals: unknown[]): number | undefined => {
+    for (const v of vals) {
+      if (typeof v === "number" && Number.isFinite(v)) return v;
+    }
+    return undefined;
+  };
+
+  const perm = meta.permissionPolicy ?? meta.permission_policy;
+  const effort = meta.defaultEffort ?? meta.default_effort;
+
+  return {
+    slug,
+    name: displayName,
+    soulMd: body.endsWith("\n") ? body : `${body}\n`,
+    invariantsMd: pickStr(meta.invariantsMd, meta.invariants_md),
+    defaultNodeId: pickStr(meta.defaultNodeId, meta.default_node_id),
+    defaultProvider: pickStr(meta.defaultProvider, meta.default_provider),
+    defaultModel: pickStr(meta.defaultModel, meta.default_model),
+    defaultEffort:
+      effort === "low" || effort === "medium" || effort === "high" || effort === "xhigh"
+        ? effort
+        : undefined,
+    permissionPolicy: perm === "L0" || perm === "L1" || perm === "L2" ? perm : undefined,
+    enabledSkills: toStrArray(meta.enabledSkills ?? meta.enabled_skills),
+    skillPacks: toStrArray(meta.skillPacks ?? meta.skill_packs),
+    maxDelegationDepth: pickNum(meta.maxDelegationDepth, meta.max_delegation_depth),
+    tokenBudgetPerRoot: pickNum(meta.tokenBudgetPerRoot, meta.token_budget_per_root),
+  };
+}
+
+/**
+ * Three-Layer Knowledge Registry (Global + Skill Packs + Per-Bot Overlay + Read-Only External Skills):
+ * - Physical Git isolation under `rootDir`:
+ *   - `global/INVARIANTS.md` & `global/skills/` (backward-compatible with legacy root `SOUL.md`/`INVARIANTS.md`/`skills/`)
+ *   - `packs/<packName>.json` (reusable role skill pack manifests)
+ *   - `bots/<botSlug>/{SOUL.md, INVARIANTS.md, skills/}` (per-Bot isolated brain)
+ * - External read-only skill dirs (configured in `profile.json`) scanned without mutating or committing them.
+ * - Precedence on name collisions: `Bot Private > Global Managed > External Read-Only`.
+ */
+export class KnowledgeRegistry {
+  public readonly rootDir: string;
+  private readonly externalSkillDirs: string[];
+
+  constructor(rootDir: string, opts: KnowledgeRegistryOptions = {}) {
     this.rootDir = resolve(rootDir);
+    this.externalSkillDirs = (opts.externalSkillDirs ?? []).map((d) => resolve(d));
   }
 
   public async init(opts: { soulMd?: string; invariantsMd?: string } = {}): Promise<void> {
     mkdirSync(this.rootDir, { recursive: true });
+    mkdirSync(join(this.rootDir, "global", "skills"), { recursive: true });
     mkdirSync(join(this.rootDir, "skills"), { recursive: true });
+    mkdirSync(join(this.rootDir, "packs"), { recursive: true });
     mkdirSync(join(this.rootDir, "bots"), { recursive: true });
 
     const isGitRepo = existsSync(join(this.rootDir, ".git"));
@@ -67,68 +202,278 @@ export class KnowledgeRepository {
       await runGit(this.rootDir, ["init", "-b", "main"], GIT_AUTHOR_ENV);
     }
 
-    let changed = false;
+    const toStage: string[] = [];
     const soulPath = join(this.rootDir, "SOUL.md");
     if (!existsSync(soulPath)) {
       const content = opts.soulMd ?? DEFAULT_SOUL_MD;
       assertNoSecrets(content);
       writeFileSync(soulPath, content, "utf-8");
-      changed = true;
+      toStage.push("SOUL.md");
     }
 
-    const invariantsPath = join(this.rootDir, "INVARIANTS.md");
-    if (!existsSync(invariantsPath)) {
+    const legacyInvPath = join(this.rootDir, "INVARIANTS.md");
+    const globalInvPath = join(this.rootDir, "global", "INVARIANTS.md");
+    if (!existsSync(globalInvPath) && !existsSync(legacyInvPath)) {
       const content = opts.invariantsMd ?? DEFAULT_INVARIANTS_MD;
       parseAndValidateInvariants(content);
-      writeFileSync(invariantsPath, content, "utf-8");
-      changed = true;
+      writeFileSync(globalInvPath, content, "utf-8");
+      toStage.push("global/INVARIANTS.md");
+    } else if (!existsSync(globalInvPath) && existsSync(legacyInvPath)) {
+      // Keep legacy INVARIANTS.md untouched for backward compatibility; readGlobalInvariants reads either
+      if (!isGitRepo) toStage.push("INVARIANTS.md");
     }
 
-    if (!isGitRepo || changed) {
-      await runGit(this.rootDir, ["add", "SOUL.md", "INVARIANTS.md"], GIT_AUTHOR_ENV);
+    if (!isGitRepo || toStage.length > 0) {
+      const addList = toStage.length > 0 ? toStage : ["SOUL.md"];
+      await runGit(this.rootDir, ["add", ...addList], GIT_AUTHOR_ENV);
       const status = (await runGit(this.rootDir, ["status", "--porcelain"])).stdout.trim();
       if (status) {
         await runGit(
           this.rootDir,
-          ["commit", "-m", "chore(knowledge): initialize four-layer knowledge repository"],
+          ["commit", "-m", "chore(knowledge): initialize three-layer knowledge registry"],
           GIT_AUTHOR_ENV,
         );
       }
     }
   }
 
-  public readSoul(): string {
-    const p = join(this.rootDir, "SOUL.md");
-    return existsSync(p) ? readFileSync(p, "utf-8") : DEFAULT_SOUL_MD;
+  public getBotKnowledgeDir(slugOrTarget: string | BotKnowledgeTarget): string {
+    const slug =
+      typeof slugOrTarget === "string"
+        ? slugOrTarget
+        : slugOrTarget.slug ?? toBotSlug(slugOrTarget.name ?? slugOrTarget.botId ?? "default");
+    return join(this.rootDir, "bots", slug);
   }
 
-  public readInvariants(): { markdown: string; entries: InvariantEntry[]; byteSize: number } {
-    const p = join(this.rootDir, "INVARIANTS.md");
-    const markdown = existsSync(p) ? readFileSync(p, "utf-8") : DEFAULT_INVARIANTS_MD;
-    const parsed = parseAndValidateInvariants(markdown);
-    return { markdown, entries: parsed.entries, byteSize: parsed.byteSize };
+  public ensureBotKnowledgeDir(
+    slug: string,
+    opts: { soulMd?: string; invariantsMd?: string } = {},
+  ): string {
+    const botDir = this.getBotKnowledgeDir(slug);
+    mkdirSync(join(botDir, "skills"), { recursive: true });
+    if (opts.soulMd !== undefined) {
+      assertNoSecrets(opts.soulMd);
+      writeFileSync(
+        join(botDir, "SOUL.md"),
+        opts.soulMd.endsWith("\n") ? opts.soulMd : `${opts.soulMd}\n`,
+        "utf-8",
+      );
+    }
+    if (opts.invariantsMd !== undefined) {
+      parseAndValidateInvariants(opts.invariantsMd);
+      writeFileSync(
+        join(botDir, "INVARIANTS.md"),
+        opts.invariantsMd.endsWith("\n") ? opts.invariantsMd : `${opts.invariantsMd}\n`,
+        "utf-8",
+      );
+    }
+    return botDir;
   }
 
-  public listSkillIndex(): SkillIndexEntry[] {
-    return listSkillIndex(this.rootDir);
+  public writeSkillPack(packName: string, skills: string[]): string {
+    const safePack = toBotSlug(packName);
+    const packPath = join(this.rootDir, "packs", `${safePack}.json`);
+    mkdirSync(dirname(packPath), { recursive: true });
+    writeFileSync(packPath, `${JSON.stringify({ name: safePack, skills }, null, 2)}\n`, "utf-8");
+    return packPath;
   }
 
-  public loadSkill(skillName: string): LoadedSkill | null {
-    return loadSkill(this.rootDir, skillName);
+  public readSkillPack(packName: string): string[] {
+    const candidates = [
+      join(this.rootDir, "packs", `${packName}.json`),
+      join(this.rootDir, "packs", `${toBotSlug(packName)}.json`),
+    ];
+    for (const p of candidates) {
+      if (!existsSync(p)) continue;
+      try {
+        const parsed = JSON.parse(readFileSync(p, "utf-8")) as unknown;
+        if (Array.isArray(parsed)) {
+          return parsed.filter((x): x is string => typeof x === "string");
+        }
+        if (parsed && typeof parsed === "object" && Array.isArray((parsed as { skills?: unknown }).skills)) {
+          return ((parsed as { skills: unknown[] }).skills).filter((x): x is string => typeof x === "string");
+        }
+      } catch {
+        // ignore malformed pack
+      }
+    }
+    return [];
+  }
+
+  private resolveBotDirs(target?: BotKnowledgeTarget): string[] {
+    if (!target) return [];
+    const dirs: string[] = [];
+    const slug = target.slug ?? (target.name ? toBotSlug(target.name) : target.botId ? toBotSlug(target.botId) : null);
+    if (slug) {
+      dirs.push(join(this.rootDir, "bots", slug));
+    }
+    if (target.homeDir) {
+      const absHome = resolve(target.homeDir);
+      if (!dirs.includes(absHome)) {
+        dirs.push(absHome);
+      }
+    }
+    return dirs;
+  }
+
+  public readSoul(target?: BotKnowledgeTarget): string {
+    for (const dir of this.resolveBotDirs(target)) {
+      const p = join(dir, "SOUL.md");
+      if (existsSync(p)) {
+        const content = readFileSync(p, "utf-8");
+        assertNoSecrets(content);
+        return content;
+      }
+    }
+    const rootSoul = join(this.rootDir, "SOUL.md");
+    return existsSync(rootSoul) ? readFileSync(rootSoul, "utf-8") : DEFAULT_SOUL_MD;
+  }
+
+  private globalInvariantsPath(): string {
+    const layered = join(this.rootDir, "global", "INVARIANTS.md");
+    if (existsSync(layered)) return layered;
+    const legacy = join(this.rootDir, "INVARIANTS.md");
+    if (existsSync(legacy)) return legacy;
+    return layered;
+  }
+
+  public readInvariants(target?: BotKnowledgeTarget): {
+    markdown: string;
+    entries: InvariantEntry[];
+    byteSize: number;
+  } {
+    const globalPath = this.globalInvariantsPath();
+    const globalMd = existsSync(globalPath) ? readFileSync(globalPath, "utf-8") : DEFAULT_INVARIANTS_MD;
+    const globalParsed = parseAndValidateInvariants(globalMd);
+
+    let botEntries: InvariantEntry[] = [];
+    for (const dir of this.resolveBotDirs(target)) {
+      const p = join(dir, "INVARIANTS.md");
+      if (existsSync(p)) {
+        botEntries = parseAndValidateInvariants(readFileSync(p, "utf-8")).entries;
+        break;
+      }
+    }
+
+    if (botEntries.length === 0) {
+      return { markdown: globalMd, entries: globalParsed.entries, byteSize: globalParsed.byteSize };
+    }
+
+    const merged = mergeInvariantLayers(globalParsed.entries, botEntries);
+    return {
+      markdown: merged.markdown,
+      entries: merged.entries,
+      byteSize: Buffer.byteLength(merged.markdown, "utf-8"),
+    };
   }
 
   /**
-   * Compiles the L1 (SOUL.md) + L2 (INVARIANTS.md) + L3 (one-line skill index ONLY) prompt block.
+   * Lists available skills with strict layering (`Bot Private > Global Managed > External Read-Only`)
+   * and optional per-Bot allowlist filtering (`skillPacks` + `enabledSkills`, supporting `"*"`).
    */
-  public compileTurnContext(): CompiledKnowledgeContext {
-    const soulMd = this.readSoul();
-    const { markdown: invariantsMd, entries: invariants } = this.readInvariants();
-    const skillIndex = this.listSkillIndex();
+  public listSkillIndex(target?: BotKnowledgeTarget): SkillIndexEntry[] {
+    const byName = new Map<string, SkillIndexEntry>();
+
+    // Layer 3 (lowest precedence): External read-only skill dirs
+    for (const extDir of this.externalSkillDirs) {
+      for (const entry of listSkillsInDir(extDir, "external", "external")) {
+        byName.set(entry.name, entry);
+      }
+    }
+
+    // Layer 2: Global managed skills (legacy `skills/` then `global/skills/`)
+    for (const entry of listSkillsInDir(join(this.rootDir, "skills"), "global", "skills")) {
+      byName.set(entry.name, entry);
+    }
+    for (const entry of listSkillsInDir(join(this.rootDir, "global", "skills"), "global", "global/skills")) {
+      byName.set(entry.name, entry);
+    }
+
+    // Layer 1 (highest precedence): Per-Bot private skills
+    const botSlug =
+      target?.slug ??
+      (target?.name ? toBotSlug(target.name) : target?.botId ? toBotSlug(target.botId) : null);
+    for (const dir of this.resolveBotDirs(target)) {
+      const prefix = botSlug ? `bots/${botSlug}/skills` : "bot/skills";
+      for (const entry of listSkillsInDir(join(dir, "skills"), "bot", prefix)) {
+        byName.set(entry.name, entry);
+      }
+    }
+
+    const all = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+    if (!target) return all;
+
+    const enabled = target.enabledSkills ?? [];
+    const packs = target.skillPacks ?? [];
+
+    // Legacy / wildcard behavior: if neither filter is specified or `"*"` is included, expose all
+    if ((enabled.length === 0 && packs.length === 0) || enabled.includes("*")) {
+      return all;
+    }
+
+    const allowed = new Set<string>(enabled);
+    for (const pack of packs) {
+      for (const skillName of this.readSkillPack(pack)) {
+        allowed.add(skillName);
+      }
+    }
+
+    return all.filter((entry) => allowed.has(entry.name));
+  }
+
+  /**
+   * Resolves a skill on demand with precedence `Bot Private > Global Managed > External Read-Only`.
+   */
+  public loadSkill(skillName: string, target?: BotKnowledgeTarget): LoadedSkill | null {
+    for (const dir of this.resolveBotDirs(target)) {
+      const botSkill = loadSkillFromDir(join(dir, "skills"), skillName, "bot");
+      if (botSkill) return botSkill;
+    }
+
+    const globalLayered = loadSkillFromDir(join(this.rootDir, "global", "skills"), skillName, "global");
+    if (globalLayered) return globalLayered;
+
+    const globalLegacy = loadSkillFromDir(join(this.rootDir, "skills"), skillName, "global");
+    if (globalLegacy) return globalLegacy;
+
+    for (const extDir of this.externalSkillDirs) {
+      const extSkill = loadSkillFromDir(extDir, skillName, "external");
+      if (extSkill) return extSkill;
+    }
+
+    return null;
+  }
+
+  /**
+   * Loads an on-demand reference file (`references/*.md`) from a resolved skill.
+   */
+  public loadSkillReference(
+    skillName: string,
+    refPath: string,
+    target?: BotKnowledgeTarget,
+  ): LoadedSkillReference | null {
+    const skill = this.loadSkill(skillName, target);
+    if (!skill) return null;
+    return loadSkillReferenceFromDir(skill.skillDir, skill.name, refPath);
+  }
+
+  /**
+   * Compiles the isolated per-Bot L1 (SOUL.md) + L2 (merged INVARIANTS.md) + L3 (filtered skill index) prompt block.
+   */
+  public compileTurnContext(target?: BotKnowledgeTarget): CompiledKnowledgeContext {
+    const soulMd = this.readSoul(target);
+    const { markdown: invariantsMd, entries: invariants } = this.readInvariants(target);
+    const skillIndex = this.listSkillIndex(target);
 
     const indexLines =
       skillIndex.length > 0
-        ? skillIndex.map((s) => `- \`${s.name}\`: ${s.description} (${s.path})`).join("\n")
-        : "_(no skills installed yet)_";
+        ? skillIndex
+            .map((s) => {
+              const refHint = s.references?.length ? ` [refs: ${s.references.join(", ")}]` : "";
+              return `- \`${s.name}\`: ${s.description} (${s.path})${refHint}`;
+            })
+            .join("\n")
+        : "_(no skills enabled)_";
 
     const systemPromptSection = [
       "## L1 · Soul",
@@ -156,37 +501,72 @@ export class KnowledgeRepository {
    */
   public async applyApprovedDraft(
     draft: SkillDraft,
-    opts: { removeInvariantIds?: string[] } = {},
+    opts: { removeInvariantIds?: string[]; targetBotSlug?: string } = {},
   ): Promise<ApplyDraftResult> {
     assertNoSecrets(draft.contentMd);
 
     let relativePath: string;
     let filePath: string;
+    let botBlueprint: ParsedBotBlueprint | undefined;
+    const filesToStage: string[] = [];
 
     if (draft.kind === "invariant") {
-      const existing = this.readInvariants().markdown;
-      const merged = mergeInvariantSnippet(existing, draft.contentMd, opts.removeInvariantIds);
-      relativePath = "INVARIANTS.md";
-      filePath = join(this.rootDir, relativePath);
-      writeFileSync(filePath, merged.markdown, "utf-8");
+      if (opts.targetBotSlug) {
+        const botInvPath = join(this.rootDir, "bots", opts.targetBotSlug, "INVARIANTS.md");
+        const existing = existsSync(botInvPath) ? readFileSync(botInvPath, "utf-8") : "# INVARIANTS\n\n";
+        const merged = mergeInvariantSnippet(existing, draft.contentMd, opts.removeInvariantIds);
+        relativePath = `bots/${opts.targetBotSlug}/INVARIANTS.md`;
+        filePath = botInvPath;
+        mkdirSync(dirname(filePath), { recursive: true });
+        writeFileSync(filePath, merged.markdown, "utf-8");
+      } else {
+        const targetInvPath = this.globalInvariantsPath();
+        const existing = existsSync(targetInvPath)
+          ? readFileSync(targetInvPath, "utf-8")
+          : DEFAULT_INVARIANTS_MD;
+        const merged = mergeInvariantSnippet(existing, draft.contentMd, opts.removeInvariantIds);
+        relativePath = targetInvPath.endsWith(join("global", "INVARIANTS.md"))
+          ? "global/INVARIANTS.md"
+          : "INVARIANTS.md";
+        filePath = targetInvPath;
+        mkdirSync(dirname(filePath), { recursive: true });
+        writeFileSync(filePath, merged.markdown, "utf-8");
+      }
+      filesToStage.push(relativePath);
     } else if (draft.kind === "skill") {
       const parsed = parseAndValidateSkillMarkdown(draft.contentMd);
-      relativePath = join("skills", parsed.name, "SKILL.md").replaceAll("\\", "/");
-      filePath = join(this.rootDir, "skills", parsed.name, "SKILL.md");
-      mkdirSync(dirname(filePath), { recursive: true });
-      writeFileSync(filePath, draft.contentMd.endsWith("\n") ? draft.contentMd : `${draft.contentMd}\n`, "utf-8");
-    } else {
-      const safeName = draft.title.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
-      if (!safeName) {
-        throw new KnowledgeGuardError("INVALID_SKILL_NAME", `Invalid bot blueprint title: ${draft.title}`);
+      if (opts.targetBotSlug) {
+        relativePath = `bots/${opts.targetBotSlug}/skills/${parsed.name}/SKILL.md`;
+        filePath = join(this.rootDir, "bots", opts.targetBotSlug, "skills", parsed.name, "SKILL.md");
+      } else {
+        relativePath = `global/skills/${parsed.name}/SKILL.md`;
+        filePath = join(this.rootDir, "global", "skills", parsed.name, "SKILL.md");
       }
-      relativePath = `bots/${safeName}.md`;
-      filePath = join(this.rootDir, "bots", `${safeName}.md`);
       mkdirSync(dirname(filePath), { recursive: true });
-      writeFileSync(filePath, draft.contentMd.endsWith("\n") ? draft.contentMd : `${draft.contentMd}\n`, "utf-8");
+      writeFileSync(
+        filePath,
+        draft.contentMd.endsWith("\n") ? draft.contentMd : `${draft.contentMd}\n`,
+        "utf-8",
+      );
+      filesToStage.push(relativePath);
+    } else {
+      botBlueprint = parseBotBlueprintDraft(draft);
+      const botDir = join(this.rootDir, "bots", botBlueprint.slug);
+      mkdirSync(join(botDir, "skills"), { recursive: true });
+      relativePath = `bots/${botBlueprint.slug}/SOUL.md`;
+      filePath = join(botDir, "SOUL.md");
+      writeFileSync(filePath, botBlueprint.soulMd, "utf-8");
+      filesToStage.push(relativePath);
+
+      if (botBlueprint.invariantsMd) {
+        parseAndValidateInvariants(botBlueprint.invariantsMd);
+        const botInvRel = `bots/${botBlueprint.slug}/INVARIANTS.md`;
+        writeFileSync(join(botDir, "INVARIANTS.md"), botBlueprint.invariantsMd, "utf-8");
+        filesToStage.push(botInvRel);
+      }
     }
 
-    await runGit(this.rootDir, ["add", "--", relativePath], GIT_AUTHOR_ENV);
+    await runGit(this.rootDir, ["add", "--", ...filesToStage], GIT_AUTHOR_ENV);
     const status = (await runGit(this.rootDir, ["status", "--porcelain"])).stdout.trim();
     if (status) {
       await runGit(
@@ -197,7 +577,7 @@ export class KnowledgeRepository {
     }
 
     const commitOid = (await runGit(this.rootDir, ["rev-parse", "HEAD"])).stdout.trim();
-    return { filePath, relativePath, commitOid };
+    return { filePath, relativePath, commitOid, ...(botBlueprint ? { botBlueprint } : {}) };
   }
 
   public async revertCommit(commitOid: string): Promise<string> {
@@ -206,11 +586,7 @@ export class KnowledgeRepository {
   }
 
   public async logCommits(limit = 10): Promise<Array<{ oid: string; subject: string }>> {
-    const { stdout } = await runGit(this.rootDir, [
-      "log",
-      `-${limit}`,
-      "--format=%H %s",
-    ]);
+    const { stdout } = await runGit(this.rootDir, ["log", `-${limit}`, "--format=%H %s"]);
     return stdout
       .split(/\r?\n/)
       .filter(Boolean)
@@ -220,3 +596,6 @@ export class KnowledgeRepository {
       });
   }
 }
+
+/** Backward-compatible alias for `KnowledgeRegistry`. */
+export { KnowledgeRegistry as KnowledgeRepository };

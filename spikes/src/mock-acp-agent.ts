@@ -228,19 +228,136 @@ await acp
       content: { type: "text", text: "Analyzing request and checking L2 policy..." },
     });
 
-    if (promptText.includes("CANCEL_TEST")) {
+    // Parse one or more [MCP_CALL:toolName|{...}] directives FIRST so parent calls carrying
+    // child directives like [NO_REPLY] or [SLOW_TASK] in JSON arguments invoke MCP tools properly!
+    const mcpCalls: Array<{ toolName: string; toolArgs: Record<string, unknown> }> = [];
+    {
+      const marker = "[MCP_CALL:";
+      let idx = 0;
+      while ((idx = promptText.indexOf(marker, idx)) !== -1) {
+        const pipeIdx = promptText.indexOf("|", idx + marker.length);
+        if (pipeIdx === -1) break;
+        const toolName = promptText.slice(idx + marker.length, pipeIdx).trim();
+        let pos = pipeIdx + 1;
+        while (pos < promptText.length && /\s/.test(promptText[pos]!)) pos += 1;
+        if (promptText[pos] !== "{") {
+          idx = pipeIdx + 1;
+          continue;
+        }
+        let depth = 0;
+        let inStr = false;
+        let escaped = false;
+        const startJson = pos;
+        for (; pos < promptText.length; pos += 1) {
+          const ch = promptText[pos]!;
+          if (inStr) {
+            if (escaped) {
+              escaped = false;
+            } else if (ch === "\\") {
+              escaped = true;
+            } else if (ch === "\"") {
+              inStr = false;
+            }
+            continue;
+          }
+          if (ch === "\"") {
+            inStr = true;
+          } else if (ch === "{") {
+            depth += 1;
+          } else if (ch === "}") {
+            depth -= 1;
+            if (depth === 0) {
+              pos += 1;
+              break;
+            }
+          }
+        }
+        if (depth === 0) {
+          const jsonText = promptText.slice(startJson, pos);
+          mcpCalls.push({
+            toolName,
+            toolArgs: JSON.parse(jsonText) as Record<string, unknown>,
+          });
+          idx = pos;
+        } else {
+          break;
+        }
+      }
+    }
+
+    if (mcpCalls.length > 0) {
+      const hubMcp = s.mcpServers.find(
+        (m): m is Extract<acp.McpServer, { type: "http" }> => "type" in m && m.type === "http" && m.name === "nous-hub",
+      );
+      if (!hubMcp) {
+        await emit({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "MCP_ERROR: nous-hub server not injected" },
+        });
+        return { stopReason: "end_turn", _meta: usageMeta };
+      }
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      for (const h of hubMcp.headers) {
+        headers[h.name] = h.value;
+      }
+      const outputs: string[] = [];
+      for (let i = 0; i < mcpCalls.length; i += 1) {
+        const call = mcpCalls[i]!;
+        const res = await fetch(hubMcp.url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: `mcp-call-${i + 1}`,
+            method: "tools/call",
+            params: { name: call.toolName, arguments: call.toolArgs },
+          }),
+        });
+        const json = (await res.json()) as {
+          result?: { isError?: boolean; content?: Array<{ text?: string }> };
+        };
+        const mcpText = json.result?.content?.[0]?.text ?? JSON.stringify(json);
+        outputs.push(`MCP_RESULT(${json.result?.isError ? "ERR" : "OK"}): ${mcpText}`);
+      }
+      await emit({
+        sessionUpdate: "agent_message_chunk",
+        content: {
+          type: "text",
+          text: outputs.join("\n"),
+        },
+      });
+      return { stopReason: "end_turn", _meta: usageMeta };
+    }
+
+    if (promptText.includes("CANCEL_TEST") || promptText.includes("[SLOW_TASK]")) {
       await emit({
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text: "Starting long task..." },
       });
       await new Promise<void>((resolveWait) => {
-        const t = setTimeout(resolveWait, 5000);
+        const t = setTimeout(resolveWait, 15_000);
         abort.signal.addEventListener("abort", () => {
           clearTimeout(t);
           resolveWait();
         });
       });
       return { stopReason: abort.signal.aborted ? "cancelled" : "end_turn" };
+    }
+
+    if (promptText.includes("[NO_REPLY]")) {
+      await emit({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "NO_REPLY" },
+      });
+      return { stopReason: "end_turn", _meta: usageMeta };
+    }
+
+    if (promptText.includes("[ECHO_PROMPT]")) {
+      await emit({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: promptText },
+      });
+      return { stopReason: "end_turn", _meta: usageMeta };
     }
 
     if (promptText.includes("[STEER_TEST]")) {
@@ -328,48 +445,6 @@ await acp
       return { stopReason: "end_turn", _meta: usageMeta };
     }
 
-    const mcpMatch = /\[MCP_CALL:([^|\]]+)\|([^\]]+)\]/.exec(promptText);
-    if (mcpMatch) {
-      const toolName = mcpMatch[1]!.trim();
-      const toolArgs = JSON.parse(mcpMatch[2]!.trim()) as Record<string, unknown>;
-      const hubMcp = s.mcpServers.find(
-        (m): m is Extract<acp.McpServer, { type: "http" }> => "type" in m && m.type === "http" && m.name === "nous-hub",
-      );
-      if (!hubMcp) {
-        await emit({
-          sessionUpdate: "agent_message_chunk",
-          content: { type: "text", text: "MCP_ERROR: nous-hub server not injected" },
-        });
-        return { stopReason: "end_turn", _meta: usageMeta };
-      }
-      const headers: Record<string, string> = { "content-type": "application/json" };
-      for (const h of hubMcp.headers) {
-        headers[h.name] = h.value;
-      }
-      const res = await fetch(hubMcp.url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: "mcp-call-1",
-          method: "tools/call",
-          params: { name: toolName, arguments: toolArgs },
-        }),
-      });
-      const json = (await res.json()) as {
-        result?: { isError?: boolean; content?: Array<{ text?: string }> };
-      };
-      const mcpText = json.result?.content?.[0]?.text ?? JSON.stringify(json);
-      await emit({
-        sessionUpdate: "agent_message_chunk",
-        content: {
-          type: "text",
-          text: `MCP_RESULT(${json.result?.isError ? "ERR" : "OK"}): ${mcpText}`,
-        },
-      });
-      return { stopReason: "end_turn", _meta: usageMeta };
-    }
-
     if (promptText.includes("[EMIT_FRICTION]")) {
       await emit({
         sessionUpdate: "agent_message_chunk",
@@ -394,6 +469,14 @@ await acp
       await emit({
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text: plainMatch[1]! },
+      });
+      return { stopReason: "end_turn", _meta: usageMeta };
+    }
+
+    if (promptText.includes("[CHILD_REPORT")) {
+      await emit({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: `AGGREGATED_CHILD_REPORTS:\n${promptText}` },
       });
       return { stopReason: "end_turn", _meta: usageMeta };
     }

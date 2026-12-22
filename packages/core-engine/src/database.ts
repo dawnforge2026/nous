@@ -207,6 +207,19 @@ CREATE TABLE IF NOT EXISTS cron_jobs (
   last_run_at      INTEGER,
   created_at       INTEGER NOT NULL
 );
+
+-- 14. 父子 Bot 异步回调待合并报告队列
+CREATE TABLE IF NOT EXISTS pending_child_reports (
+  id                TEXT PRIMARY KEY,
+  parent_session_id TEXT NOT NULL,
+  child_session_id  TEXT NOT NULL,
+  bot_name          TEXT NOT NULL,
+  status            TEXT NOT NULL,
+  summary_text      TEXT NOT NULL,
+  created_at        INTEGER NOT NULL,
+  consumed_at       INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_pending_child_reports_parent ON pending_child_reports(parent_session_id, consumed_at);
 `;
 
 export class CoreDatabase {

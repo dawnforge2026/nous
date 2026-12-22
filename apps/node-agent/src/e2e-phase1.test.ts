@@ -137,7 +137,7 @@ describe("Phase 1 End-to-End: Hub <-> Outbound Ed25519 NodeAgent <-> ACP + L2 + 
       await fetch(`${hubInfo.baseUrl}/api/v1/sessions`, {
         method: "POST",
         headers: { "content-type": "application/json", ...authHeaders },
-        body: JSON.stringify({ botId: botRes.bot.id }),
+        body: JSON.stringify({ botId: botRes.bot.id, worktreeId: "wt-e2e-1" }),
       })
     ).json()) as { session: { id: string } };
     const sessionId = sessRes.session.id;

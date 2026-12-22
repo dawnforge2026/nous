@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -143,9 +143,12 @@ describe("@nous/git-workspace", () => {
 
   it("captures same-size tracked edits made within the same second even after crossing a 1s boundary (racy-git)", async () => {
     const repo = await initTempRepo();
+    const indexStat = statSync(join(repo, ".git", "index"));
 
-    // Immediately overwrite app.ts with identical byte length (26 bytes) in the same second as initial commit
+    // Overwrite app.ts with identical byte length (26 bytes) and explicitly align mtime to .git/index
+    // to deterministically reproduce the exact same-second racy-git condition under any CI load
     writeFileSync(join(repo, "app.ts"), "export const version = 2;\n");
+    utimesSync(join(repo, "app.ts"), indexStat.atime, indexStat.mtime);
 
     const cp1 = await captureCheckpoint({
       worktreePath: repo,
@@ -167,5 +170,5 @@ describe("@nous/git-workspace", () => {
 
     const blobContent = (await runGit(repo, ["show", `${cp2.refName}:app.ts`])).stdout;
     expect(blobContent).toBe("export const version = 2;\n");
-  });
+  }, 15_000);
 });

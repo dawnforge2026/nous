@@ -19,6 +19,11 @@ import type {
   SkillDraftKind,
   SkillDraftStatus,
 } from "@nous/protocol";
+import {
+  buildCoreHandoffPrompt,
+  buildDeterministicContinuityBrief,
+  type HandoffTurnSummary,
+} from "./continuity.js";
 import type { CoreDatabase } from "./database.js";
 import { CoreEventBus, type DurableEventBroadcast } from "./event-bus.js";
 
@@ -40,6 +45,16 @@ export interface ChannelBindingRecord {
   updatedAt: number;
 }
 
+export interface PendingChildReport {
+  id: string;
+  parentSessionId: string;
+  childSessionId: string;
+  botName: string;
+  status: string;
+  summaryText: string;
+  createdAt: number;
+}
+
 export interface NodeRecord {
   id: string;
   name: string;
@@ -55,6 +70,7 @@ export interface NodeRecord {
 export interface BotRecord {
   id: string;
   name: string;
+  slug: string;
   defaultNodeId: string;
   defaultProvider: string;
   defaultModel: string;
@@ -64,6 +80,7 @@ export interface BotRecord {
   tokenBudgetPerRoot: number;
   homeDir: string;
   enabledSkills: string[];
+  skillPacks: string[];
   updatedAt: number;
 }
 
@@ -332,6 +349,7 @@ export class CoreOrchestrator {
   public createBot(params: {
     id?: string;
     name: string;
+    slug?: string;
     defaultNodeId: string;
     defaultProvider: string;
     defaultModel: string;
@@ -341,16 +359,31 @@ export class CoreOrchestrator {
     tokenBudgetPerRoot?: number;
     homeDir: string;
     enabledSkills?: string[];
+    skillPacks?: string[];
   }): BotRecord {
     const id = params.id ?? `bot_${randomUUID().slice(0, 8)}`;
+    const asciiSlug = (params.slug ?? params.name)
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48);
+    const slug =
+      asciiSlug.length >= 2
+        ? asciiSlug
+        : `bot_${createHash("sha256").update(params.name.trim() || id, "utf-8").digest("hex").slice(0, 8)}`;
     const now = Date.now();
+    const configJson = JSON.stringify({
+      slug,
+      skillPacks: params.skillPacks ?? [],
+    });
     this.coreDb.db
       .prepare(
         `INSERT INTO bots (
           id, name, default_node_id, default_provider, default_model, default_effort,
           permission_policy, max_delegation_depth, token_budget_per_root, home_dir,
           enabled_skills, config_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -364,6 +397,7 @@ export class CoreOrchestrator {
         params.tokenBudgetPerRoot ?? 2_000_000,
         params.homeDir,
         JSON.stringify(params.enabledSkills ?? []),
+        configJson,
         now,
       );
     return this.getBot(id)!;
@@ -374,7 +408,7 @@ export class CoreOrchestrator {
       .prepare(
         `SELECT id, name, default_node_id, default_provider, default_model, default_effort,
                 permission_policy, max_delegation_depth, token_budget_per_root, home_dir,
-                enabled_skills, updated_at
+                enabled_skills, config_json, updated_at
          FROM bots WHERE id = ?`,
       )
       .get(botId) as
@@ -390,13 +424,31 @@ export class CoreOrchestrator {
           token_budget_per_root: number;
           home_dir: string;
           enabled_skills: string;
+          config_json: string;
           updated_at: number;
         }
       | undefined;
     if (!row) return null;
+    let parsedCfg: { slug?: string; skillPacks?: string[] } = {};
+    try {
+      parsedCfg = JSON.parse(row.config_json || "{}") as { slug?: string; skillPacks?: string[] };
+    } catch {
+      parsedCfg = {};
+    }
+    const fallbackSlug = row.name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48);
     return {
       id: row.id,
       name: row.name,
+      slug:
+        parsedCfg.slug ||
+        (fallbackSlug.length >= 2
+          ? fallbackSlug
+          : `bot_${createHash("sha256").update(row.name, "utf-8").digest("hex").slice(0, 8)}`),
       defaultNodeId: row.default_node_id,
       defaultProvider: row.default_provider,
       defaultModel: row.default_model,
@@ -406,8 +458,20 @@ export class CoreOrchestrator {
       tokenBudgetPerRoot: row.token_budget_per_root,
       homeDir: row.home_dir,
       enabledSkills: JSON.parse(row.enabled_skills) as string[],
+      skillPacks: Array.isArray(parsedCfg.skillPacks) ? parsedCfg.skillPacks : [],
       updatedAt: row.updated_at,
     };
+  }
+
+  public getBotByNameOrId(idOrName: string): BotRecord | null {
+    const byId = this.getBot(idOrName);
+    if (byId) return byId;
+    const byName = this.coreDb.db
+      .prepare("SELECT id FROM bots WHERE name = ?")
+      .get(idOrName) as { id: string } | undefined;
+    if (byName) return this.getBot(byName.id);
+    const all = this.listBots();
+    return all.find((b) => b.slug === idOrName) ?? null;
   }
 
   public listBots(): BotRecord[] {
@@ -521,6 +585,92 @@ export class CoreOrchestrator {
     return rows.map((r) => this.mapSessionRow(r));
   }
 
+  public listChildSessions(parentSessionId: string): SessionRecord[] {
+    const rows = this.coreDb.db
+      .prepare("SELECT * FROM sessions WHERE parent_session_id = ? ORDER BY created_at ASC")
+      .all(parentSessionId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSessionRow(r));
+  }
+
+  public listSessionsByRoot(rootSessionId: string): SessionRecord[] {
+    const rows = this.coreDb.db
+      .prepare("SELECT * FROM sessions WHERE root_session_id = ? ORDER BY created_at ASC")
+      .all(rootSessionId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSessionRow(r));
+  }
+
+  public enqueuePendingChildReport(params: {
+    parentSessionId: string;
+    childSessionId: string;
+    botName: string;
+    status: string;
+    summaryText: string;
+  }): PendingChildReport {
+    const id = `crep_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const now = Date.now();
+    this.coreDb.db
+      .prepare(
+        `INSERT INTO pending_child_reports (id, parent_session_id, child_session_id, bot_name, status, summary_text, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        params.parentSessionId,
+        params.childSessionId,
+        params.botName,
+        params.status,
+        params.summaryText,
+        now,
+      );
+    return {
+      id,
+      parentSessionId: params.parentSessionId,
+      childSessionId: params.childSessionId,
+      botName: params.botName,
+      status: params.status,
+      summaryText: params.summaryText,
+      createdAt: now,
+    };
+  }
+
+  public drainPendingChildReports(parentSessionId: string): PendingChildReport[] {
+    return this.coreDb.transaction(() => {
+      const rows = this.coreDb.db
+        .prepare(
+          `SELECT id, parent_session_id, child_session_id, bot_name, status, summary_text, created_at
+           FROM pending_child_reports
+           WHERE parent_session_id = ? AND consumed_at IS NULL
+           ORDER BY created_at ASC`,
+        )
+        .all(parentSessionId) as Array<{
+        id: string;
+        parent_session_id: string;
+        child_session_id: string;
+        bot_name: string;
+        status: string;
+        summary_text: string;
+        created_at: number;
+      }>;
+      if (rows.length === 0) return [];
+      const now = Date.now();
+      this.coreDb.db
+        .prepare(
+          `UPDATE pending_child_reports SET consumed_at = ?
+           WHERE parent_session_id = ? AND consumed_at IS NULL`,
+        )
+        .run(now, parentSessionId);
+      return rows.map((r) => ({
+        id: r.id,
+        parentSessionId: r.parent_session_id,
+        childSessionId: r.child_session_id,
+        botName: r.bot_name,
+        status: r.status,
+        summaryText: r.summary_text,
+        createdAt: r.created_at,
+      }));
+    });
+  }
+
   public getRootTreeTokenUsage(rootSessionId: string): number {
     const row = this.coreDb.db
       .prepare(
@@ -576,7 +726,16 @@ export class CoreOrchestrator {
     permissionLevel?: PermissionLevel;
     mcpServers?: McpServerConfig[];
     useSandbox?: boolean;
-  }): { deduplicated: boolean; runId: string; jobId: string; turnIndex: number; generation: number } {
+  }): {
+    deduplicated: boolean;
+    sessionId: string;
+    rolledOverFrom?: string;
+    handoffInjected?: boolean;
+    runId: string;
+    jobId: string;
+    turnIndex: number;
+    generation: number;
+  } {
     const payloadHash = sha256Json({
       sessionId: params.sessionId,
       userPrompt: params.userPrompt,
@@ -598,32 +757,171 @@ export class CoreOrchestrator {
           throw new IdempotencyConflictError(params.callerId, params.requestId);
         }
         const saved = JSON.parse(existing.receipt_json ?? "{}") as {
+          sessionId?: string;
+          rolledOverFrom?: string;
+          handoffInjected?: boolean;
           runId: string;
           jobId: string;
           turnIndex: number;
           generation: number;
         };
-        return { deduplicated: true, ...saved };
+        return {
+          deduplicated: true,
+          sessionId: saved.sessionId ?? params.sessionId,
+          ...(saved.rolledOverFrom ? { rolledOverFrom: saved.rolledOverFrom } : {}),
+          ...(saved.handoffInjected ? { handoffInjected: saved.handoffInjected } : {}),
+          runId: saved.runId,
+          jobId: saved.jobId,
+          turnIndex: saved.turnIndex,
+          generation: saved.generation,
+        };
       }
 
-      const sess = this.getSession(params.sessionId);
-      if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
-      if (sess.status === "closed") {
-        throw new GuardrailError("SESSION_CLOSED", `Session ${sess.id} is closed`);
+      const initialSess = this.getSession(params.sessionId);
+      if (!initialSess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
+      if (initialSess.status === "closed") {
+        throw new GuardrailError("SESSION_CLOSED", `Session ${initialSess.id} is closed`);
       }
 
-      const bot = this.getBot(sess.botId)!;
+      const bot = this.getBot(initialSess.botId)!;
       const effectivePermission = narrowPermissionLevel(params.permissionLevel, bot.permissionPolicy);
-      const rootTokens = this.getRootTreeTokenUsage(sess.rootSessionId);
+      const rootTokens = this.getRootTreeTokenUsage(initialSess.rootSessionId);
       if (rootTokens >= bot.tokenBudgetPerRoot) {
         throw new GuardrailError(
           "ROOT_TOKEN_BUDGET_EXCEEDED",
-          `Root session ${sess.rootSessionId} exceeded token budget (${rootTokens}/${bot.tokenBudgetPerRoot})`,
+          `Root session ${initialSess.rootSessionId} exceeded token budget (${rootTokens}/${bot.tokenBudgetPerRoot})`,
         );
       }
 
       const now = Date.now();
-      const nextTurn = sess.turnCount + 1;
+      let activeSess = initialSess;
+      let rolledOverFrom: string | undefined;
+      let handoffInjected = false;
+      let dispatchedUserPrompt = params.userPrompt;
+
+      // 2. Production Auto-Rollover check (soft_warn / hard_rollover)
+      const rollover = this.assessRollover(initialSess.id);
+      if (rollover.level === "soft_warn") {
+        published.push(
+          this.appendEventInTx(
+            initialSess.id,
+            initialSess.turnCount,
+            initialSess.generation,
+            "rollover_warn",
+            {
+              windowRatio: rollover.windowRatio,
+              stepCount: rollover.stepCount,
+              reason: rollover.reason,
+            },
+            now,
+          ),
+        );
+      } else if (rollover.level === "hard_rollover") {
+        const recentEvents = this.listSessionEvents(initialSess.id, 100);
+        const brief = buildDeterministicContinuityBrief({
+          existingBrief: initialSess.continuityBrief,
+          events: recentEvents,
+          maxChars: 1500,
+        });
+
+        const nextSessionId = `sess_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+        this.coreDb.db
+          .prepare(
+            `INSERT INTO sessions (
+              id, bot_id, node_id, parent_session_id, root_session_id, delegation_depth,
+              entity_key, worktree_id, provider, model, effort, context_window_tokens,
+              continuity_brief, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            nextSessionId,
+            initialSess.botId,
+            initialSess.nodeId,
+            initialSess.id,
+            initialSess.rootSessionId,
+            initialSess.delegationDepth,
+            initialSess.entityKey,
+            initialSess.worktreeId,
+            initialSess.provider,
+            initialSess.model,
+            initialSess.effort,
+            initialSess.contextWindowTokens,
+            brief,
+            now,
+            now,
+          );
+
+        // Migrate channel_bindings atomically from old session to successor session
+        this.coreDb.db
+          .prepare("UPDATE channel_bindings SET session_id = ?, updated_at = ? WHERE session_id = ?")
+          .run(nextSessionId, now, initialSess.id);
+
+        // Close old session & record rollover audit event
+        this.coreDb.db
+          .prepare("UPDATE sessions SET status = 'closed', continuity_brief = ?, updated_at = ? WHERE id = ?")
+          .run(brief, now, initialSess.id);
+        published.push(
+          this.appendEventInTx(
+            initialSess.id,
+            initialSess.turnCount,
+            initialSess.generation,
+            "session_rolled_over",
+            {
+              successorSessionId: nextSessionId,
+              reason: rollover.reason,
+              continuityBrief: brief,
+            },
+            now,
+          ),
+        );
+
+        activeSess = this.getSession(nextSessionId)!;
+        rolledOverFrom = initialSess.id;
+        dispatchedUserPrompt = buildCoreHandoffPrompt({
+          continuityBrief: brief,
+          recentTurns: [],
+          nextUserPrompt: params.userPrompt,
+        });
+        handoffInjected = true;
+      }
+
+      // 3. Cross-Provider / Non-Native-Rollback Handoff: when turnCount > 0 && !nativeSessionRef
+      if (!rolledOverFrom && activeSess.turnCount > 0 && !activeSess.nativeSessionRef) {
+        const recentEvents = this.listSessionEvents(activeSess.id, 100);
+        const recentTurns: HandoffTurnSummary[] = [];
+        for (const ev of recentEvents) {
+          const p = (ev.payload && typeof ev.payload === "object"
+            ? ev.payload
+            : {}) as Record<string, unknown>;
+          if (ev.kind === "user_msg" && typeof p.text === "string") {
+            recentTurns.push({ turnIndex: ev.turnIndex, role: "user", text: p.text });
+          } else if (ev.kind === "assistant_final" && typeof p.finalText === "string") {
+            recentTurns.push({ turnIndex: ev.turnIndex, role: "assistant", text: p.finalText });
+          }
+        }
+        dispatchedUserPrompt = buildCoreHandoffPrompt({
+          continuityBrief: activeSess.continuityBrief,
+          recentTurns,
+          nextUserPrompt: params.userPrompt,
+        });
+        handoffInjected = true;
+        published.push(
+          this.appendEventInTx(
+            activeSess.id,
+            activeSess.turnCount,
+            activeSess.generation,
+            "cross_provider_handoff",
+            {
+              provider: activeSess.provider,
+              model: activeSess.model,
+              includedTurns: recentTurns.slice(-8).length,
+            },
+            now,
+          ),
+        );
+      }
+
+      const nextTurn = activeSess.turnCount + 1;
       const runId = `run_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
       const jobId = `job_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
       const effectId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
@@ -633,7 +931,7 @@ export class CoreOrchestrator {
         .prepare(
           `UPDATE sessions SET status = 'running', turn_count = ?, updated_at = ? WHERE id = ?`,
         )
-        .run(nextTurn, now, sess.id);
+        .run(nextTurn, now, activeSess.id);
 
       // Insert job projection
       this.coreDb.db
@@ -641,20 +939,20 @@ export class CoreOrchestrator {
           `INSERT INTO jobs (id, run_id, session_id, parent_job_id, node_id, generation, state, last_activity_at, created_at)
            VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
         )
-        .run(jobId, runId, sess.id, params.parentJobId ?? null, sess.nodeId, sess.generation, now, now);
+        .run(jobId, runId, activeSess.id, params.parentJobId ?? null, activeSess.nodeId, activeSess.generation, now, now);
 
-      // Append durable user_msg event + index in FTS5
+      // Append durable user_msg event + index in FTS5 (stores original raw user prompt)
       published.push(
         this.appendEventInTx(
-          sess.id,
+          activeSess.id,
           nextTurn,
-          sess.generation,
+          activeSess.generation,
           "user_msg",
           { text: params.userPrompt, permissionLevel: effectivePermission },
           now,
         ),
       );
-      this.indexFtsInTx(sess.id, sess.botId, nextTurn, "user", params.userPrompt);
+      this.indexFtsInTx(activeSess.id, activeSess.botId, nextTurn, "user", params.userPrompt);
 
       // Enqueue outbox effect in 'turn' lane
       this.coreDb.db
@@ -664,22 +962,23 @@ export class CoreOrchestrator {
         )
         .run(
           effectId,
-          sess.id,
+          activeSess.id,
           runId,
-          sess.generation,
-          sess.nodeId,
+          activeSess.generation,
+          activeSess.nodeId,
           JSON.stringify({
             runId,
             jobId,
-            sessionId: sess.id,
-            generation: sess.generation,
-            provider: sess.provider,
-            model: sess.model,
-            effort: sess.effort,
-            nativeSessionRef: sess.nativeSessionRef ?? undefined,
+            sessionId: activeSess.id,
+            generation: activeSess.generation,
+            provider: activeSess.provider,
+            model: activeSess.model,
+            effort: activeSess.effort,
+            nativeSessionRef: activeSess.nativeSessionRef ?? undefined,
             cwd: params.cwd,
+            worktreeId: activeSess.worktreeId ?? undefined,
             systemPrompt: params.systemPrompt,
-            userPrompt: params.userPrompt,
+            userPrompt: dispatchedUserPrompt,
             artifacts: params.artifacts ?? [],
             permissionLevel: effectivePermission,
             mcpServers: params.mcpServers ?? [],
@@ -689,7 +988,15 @@ export class CoreOrchestrator {
           now,
         );
 
-      const receipt = { runId, jobId, turnIndex: nextTurn, generation: sess.generation };
+      const receipt = {
+        sessionId: activeSess.id,
+        ...(rolledOverFrom ? { rolledOverFrom } : {}),
+        ...(handoffInjected ? { handoffInjected } : {}),
+        runId,
+        jobId,
+        turnIndex: nextTurn,
+        generation: activeSess.generation,
+      };
       this.coreDb.db
         .prepare(
           `INSERT INTO mutation_receipts (caller_id, request_id, method, payload_hash, state, receipt_json, created_at)
