@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   ApprovalRequestSchema,
+  assertProfilesPhysicallyIsolated,
+  BinaryManifestSchema,
+  buildDefaultProfileConfig,
   CanonicalTurnEventSchema,
   CronJobSchema,
+  ensureProfilesPhysicallyIsolated,
   InboundEnvelopeSchema,
   InvariantEntrySchema,
   McpServerConfigSchema,
@@ -161,5 +165,48 @@ describe("@nous/protocol schemas", () => {
       createdAt: Date.now(),
     });
     expect(cron.enabled).toBe(true);
+  });
+
+  it("enforces 100% physical isolation between work and home profiles and catches shared paths or ports", () => {
+    const work = buildDefaultProfileConfig("work", { baseDir: "/tmp/nous-iso-test" });
+    const home = buildDefaultProfileConfig("home", { baseDir: "/tmp/nous-iso-test" });
+
+    expect(work.channels.enabled).toContain("feishu");
+    expect(home.channels.enabled).toContain("telegram");
+    expect(assertProfilesPhysicallyIsolated([work, home])).toEqual({ isolated: true, violations: [] });
+    expect(() => ensureProfilesPhysicallyIsolated([work, home])).not.toThrow();
+
+    // Tamper: share SQLite DB and Hub port -> MUST fail!
+    const leakyHome = {
+      ...home,
+      hub: { ...home.hub, port: work.hub.port },
+      paths: { ...home.paths, dbPath: work.paths.dbPath, credentialsFile: work.paths.credentialsFile },
+    };
+    const report = assertProfilesPhysicallyIsolated([work, leakyHome]);
+    expect(report.isolated).toBe(false);
+    expect(report.violations.some((v) => v.includes("shared Hub port"))).toBe(true);
+    expect(report.violations.some((v) => v.includes("paths.dbPath"))).toBe(true);
+    expect(report.violations.some((v) => v.includes("paths.credentialsFile"))).toBe(true);
+    expect(() => ensureProfilesPhysicallyIsolated([work, leakyHome])).toThrow(/isolation violated/i);
+
+    const parsedManifest = BinaryManifestSchema.parse({
+      schemaVersion: 1,
+      updatedAt: "2026-12-22T00:00:00Z",
+      npmPackages: { "agent-browser": { version: "0.45.1", license: "Apache-2.0", role: "browser" } },
+      standaloneBinaries: {
+        "herdr-core": {
+          version: "0.1.23",
+          license: "Apache-2.0",
+          role: "pty",
+          targets: {
+            "linux-x86_64": {
+              url: "https://example.com/hc.tar.gz",
+              sha256: "a".repeat(64),
+            },
+          },
+        },
+      },
+    });
+    expect(parsedManifest.standaloneBinaries["herdr-core"]?.version).toBe("0.1.23");
   });
 });

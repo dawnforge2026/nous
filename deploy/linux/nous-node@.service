@@ -1,0 +1,18 @@
+[Unit]
+Description=Nous Agent OS Node Agent (profile=%i)
+After=network-online.target
+
+[Service]
+Type=simple
+# Runs in user session (never root) so Chrome profiles, herdr-core UDS, and bwrap work cleanly
+UMask=0077
+Environment=NODE_ENV=production
+Environment=NOUS_PROFILE=%i
+EnvironmentFile=-%h/.nous-profiles/%i/secrets/credentials.env
+ExecStart=/usr/bin/env nous node start --profile %i
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

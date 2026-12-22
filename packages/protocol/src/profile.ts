@@ -1,0 +1,243 @@
+import { homedir } from "node:os";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import { z } from "zod";
+
+export const ProfileNameSchema = z
+  .string()
+  .regex(/^[a-z0-9][a-z0-9_-]{0,31}$/, "Profile name must be lowercase alphanumeric with - or _");
+export type ProfileName = z.infer<typeof ProfileNameSchema>;
+
+export const NetworkBoundarySchema = z.enum(["intranet_only", "local_only", "lan"]);
+export type NetworkBoundary = z.infer<typeof NetworkBoundarySchema>;
+
+export const ChannelKindSchema = z.enum(["feishu", "telegram", "web", "webhook"]);
+export type ChannelKind = z.infer<typeof ChannelKindSchema>;
+
+export const NousProfilePathsSchema = z.object({
+  rootDir: z.string().min(1),
+  dbPath: z.string().min(1),
+  artifactDir: z.string().min(1),
+  knowledgeDir: z.string().min(1),
+  keysDir: z.string().min(1),
+  browserProfilesDir: z.string().min(1),
+  credentialsFile: z.string().min(1),
+  logsDir: z.string().min(1),
+});
+export type NousProfilePaths = z.infer<typeof NousProfilePathsSchema>;
+
+export const NousProfileConfigSchema = z.object({
+  schemaVersion: z.literal(1).default(1),
+  profile: ProfileNameSchema,
+  displayName: z.string().min(1),
+  networkBoundary: NetworkBoundarySchema,
+  hub: z.object({
+    host: z.string().min(1),
+    port: z.number().int().min(1024).max(65535),
+    webDistDir: z.string().min(1).optional(),
+  }),
+  node: z.object({
+    nodeId: z.string().min(1),
+    name: z.string().min(1),
+    hubWsUrl: z.string().min(1),
+    allowedRoots: z.array(z.string().min(1)).default([]),
+  }),
+  paths: NousProfilePathsSchema,
+  channels: z.object({
+    enabled: z.array(ChannelKindSchema).min(1),
+    nonOwnerMode: z.enum(["read_only_l0", "ignore"]).default("read_only_l0"),
+  }),
+  deployment: z.object({
+    linuxUserUnit: z.string().min(1),
+    macosLaunchAgentLabel: z.string().min(1),
+    windowsTaskName: z.string().min(1),
+  }),
+});
+export type NousProfileConfig = z.infer<typeof NousProfileConfigSchema>;
+
+export const BinaryTargetSchema = z.object({
+  url: z.string().url(),
+  sha256: z.string().regex(/^[a-fA-F0-9]{64}$/, "Expected 64-character hex SHA-256 digest"),
+});
+export type BinaryTarget = z.infer<typeof BinaryTargetSchema>;
+
+export const BinaryManifestSchema = z.object({
+  schemaVersion: z.number().int().positive(),
+  updatedAt: z.string().min(1),
+  npmPackages: z.record(
+    z.string(),
+    z.object({
+      version: z.string().min(1),
+      license: z.string().min(1),
+      role: z.string().min(1),
+    }),
+  ),
+  standaloneBinaries: z.record(
+    z.string(),
+    z.object({
+      version: z.string().min(1),
+      generation: z.number().int().positive().optional(),
+      license: z.string().min(1),
+      role: z.string().min(1),
+      targets: z.record(z.string(), BinaryTargetSchema),
+    }),
+  ),
+});
+export type BinaryManifest = z.infer<typeof BinaryManifestSchema>;
+
+export interface ProfileIsolationReport {
+  isolated: boolean;
+  violations: string[];
+}
+
+/**
+ * Builds a completely physically isolated profile configuration (`work`, `home`, or custom).
+ * Never hardcodes private IPs, company domains, or real credentials.
+ */
+export function buildDefaultProfileConfig(
+  profile: string,
+  opts: {
+    baseDir?: string;
+    host?: string;
+    port?: number;
+    nodeId?: string;
+    webDistDir?: string;
+  } = {},
+): NousProfileConfig {
+  const safeName = ProfileNameSchema.parse(profile);
+  const baseDir = resolve(opts.baseDir ?? join(homedir(), ".nous-profiles"));
+  const rootDir = join(baseDir, safeName);
+
+  const isWork = safeName === "work";
+  const isHome = safeName === "home";
+  const host = opts.host ?? "127.0.0.1";
+  const defaultPort = isWork ? 8787 : isHome ? 8788 : 8789 + (safeName.charCodeAt(0) % 100);
+  const port = opts.port ?? defaultPort;
+
+  return NousProfileConfigSchema.parse({
+    schemaVersion: 1,
+    profile: safeName,
+    displayName: isWork ? "Work Instance (Isolated)" : isHome ? "Home Instance (Personal)" : `Nous (${safeName})`,
+    networkBoundary: isWork ? "intranet_only" : "local_only",
+    hub: {
+      host,
+      port,
+      ...(opts.webDistDir ? { webDistDir: resolve(opts.webDistDir) } : {}),
+    },
+    node: {
+      nodeId: opts.nodeId ?? `node-${safeName}-local`,
+      name: `${safeName}-workstation`,
+      hubWsUrl: `ws://${host}:${port}/ws/node`,
+      allowedRoots: [join(rootDir, "workspaces")],
+    },
+    paths: {
+      rootDir,
+      dbPath: join(rootDir, "data", "hub.sqlite"),
+      artifactDir: join(rootDir, "artifacts"),
+      knowledgeDir: join(rootDir, "knowledge"),
+      keysDir: join(rootDir, "keys"),
+      browserProfilesDir: join(rootDir, "browser-profiles"),
+      credentialsFile: join(rootDir, "secrets", "credentials.env"),
+      logsDir: join(rootDir, "logs"),
+    },
+    channels: {
+      enabled: isWork ? ["feishu", "web", "webhook"] : ["telegram", "web", "webhook"],
+      nonOwnerMode: "read_only_l0",
+    },
+    deployment: {
+      linuxUserUnit: `nous-hub@${safeName}.service`,
+      macosLaunchAgentLabel: `dev.nous.${safeName}`,
+      windowsTaskName: `Nous-Node-${safeName}`,
+    },
+  });
+}
+
+function normalizePathForCompare(p: string): string {
+  const abs = resolve(p);
+  return process.platform === "win32" || process.platform === "darwin" ? abs.toLowerCase() : abs;
+}
+
+function pathsOverlap(a: string, b: string): boolean {
+  const na = normalizePathForCompare(a);
+  const nb = normalizePathForCompare(b);
+  if (na === nb) return true;
+  const relAB = relative(na, nb);
+  const relBA = relative(nb, na);
+  const bInsideA = relAB !== "" && !relAB.startsWith("..") && !isAbsolute(relAB);
+  const aInsideB = relBA !== "" && !relBA.startsWith("..") && !isAbsolute(relBA);
+  return bInsideA || aInsideB;
+}
+
+/**
+ * Verifies 100% physical isolation across multiple Nous instances (e.g. `work` vs `home`).
+ * Zero shared SQLite DB, Artifact Store, Knowledge repo, Keys, Browser profiles, Credentials, or Ports.
+ */
+export function assertProfilesPhysicallyIsolated(
+  profiles: NousProfileConfig[],
+): ProfileIsolationReport {
+  const violations: string[] = [];
+
+  for (let i = 0; i < profiles.length; i++) {
+    for (let j = i + 1; j < profiles.length; j++) {
+      const a = profiles[i]!;
+      const b = profiles[j]!;
+      const pair = `[${a.profile} <-> ${b.profile}]`;
+
+      if (a.profile === b.profile) {
+        violations.push(`${pair} duplicate profile name "${a.profile}"`);
+      }
+
+      if (a.hub.port === b.hub.port) {
+        violations.push(`${pair} shared Hub port ${a.hub.port}`);
+      }
+
+      if (a.node.nodeId === b.node.nodeId) {
+        violations.push(`${pair} shared Node ID "${a.node.nodeId}"`);
+      }
+
+      if (a.deployment.macosLaunchAgentLabel === b.deployment.macosLaunchAgentLabel) {
+        violations.push(`${pair} shared macOS LaunchAgent label "${a.deployment.macosLaunchAgentLabel}"`);
+      }
+
+      if (a.deployment.windowsTaskName === b.deployment.windowsTaskName) {
+        violations.push(`${pair} shared Windows Task Scheduler name "${a.deployment.windowsTaskName}"`);
+      }
+
+      const pathKeys: Array<keyof NousProfilePaths> = [
+        "rootDir",
+        "dbPath",
+        "artifactDir",
+        "knowledgeDir",
+        "keysDir",
+        "browserProfilesDir",
+        "credentialsFile",
+        "logsDir",
+      ];
+
+      for (const k of pathKeys) {
+        if (pathsOverlap(a.paths[k], b.paths[k])) {
+          violations.push(`${pair} overlapping paths.${k}: "${a.paths[k]}" vs "${b.paths[k]}"`);
+        }
+      }
+
+      // Also cross-check rootDir of one against every sub-path of the other
+      for (const k of pathKeys) {
+        if (k === "rootDir") continue;
+        if (pathsOverlap(a.paths.rootDir, b.paths[k])) {
+          violations.push(`${pair} ${b.profile}.paths.${k} overlaps ${a.profile}.paths.rootDir`);
+        }
+        if (pathsOverlap(b.paths.rootDir, a.paths[k])) {
+          violations.push(`${pair} ${a.profile}.paths.${k} overlaps ${b.profile}.paths.rootDir`);
+        }
+      }
+    }
+  }
+
+  return { isolated: violations.length === 0, violations };
+}
+
+export function ensureProfilesPhysicallyIsolated(profiles: NousProfileConfig[]): void {
+  const report = assertProfilesPhysicallyIsolated(profiles);
+  if (!report.isolated) {
+    throw new Error(`Dual-instance physical isolation violated:\n- ${report.violations.join("\n- ")}`);
+  }
+}

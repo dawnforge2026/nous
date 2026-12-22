@@ -5,8 +5,17 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { HubServer } from "@nous/hub";
 import { NodeAgent } from "@nous/node-agent";
-import { runDoctor } from "@nous/node-runtimes";
+import { BrowserBridge, runDoctor, syncManifestDependencies } from "@nous/node-runtimes";
 import { RpcMethodSchemas } from "@nous/protocol";
+import {
+  defaultProfilesBaseDir,
+  initProfile,
+  loadProfile,
+  renderDeploymentArtifact,
+  validateProfilesIsolation,
+  type DeployRole,
+  type DeployTargetOs,
+} from "./profiles.js";
 import { CLI_SKILLS_MANUAL, CLI_VERSION } from "./skills-doc.js";
 
 function defaultHubUrl(): string {
@@ -59,13 +68,93 @@ export function buildCli(): Command {
 
   program
     .command("doctor")
-    .description("Check local node dependencies against binary-manifest.json")
+    .description("Check or sync local node dependencies against binary-manifest.json")
     .option("--manifest <path>", "Path to binary-manifest.json", resolve("binary-manifest.json"))
+    .option("--sync", "Download & SHA-256 verify pinned binaries from binary-manifest.json", false)
+    .option("--dry-run", "Show planned --sync actions without mutating disk", false)
+    .option("--install-npm", "Also install pinned npm CLI packages during --sync", false)
+    .option("--bin-dir <dir>", "Target install directory for standalone binaries")
     .action(async (opts) => {
       const globalOpts = program.opts<{ json: boolean }>();
+      if (opts.sync) {
+        const syncReport = await syncManifestDependencies({
+          manifestPath: opts.manifest,
+          dryRun: Boolean(opts.dryRun),
+          installNpmPackages: Boolean(opts.installNpm),
+          installBinDir: opts.binDir ? resolve(opts.binDir) : undefined,
+        });
+        printOut(syncReport, globalOpts.json);
+        if (!syncReport.allSynced || !syncReport.doctor.healthy) process.exitCode = 1;
+        return;
+      }
       const report = await runDoctor({ manifestPath: opts.manifest });
       printOut(report, globalOpts.json);
       if (!report.healthy) process.exitCode = 1;
+    });
+
+  const profileCmd = program.command("profile").description("Manage physically isolated dual-instance profiles (work / home)");
+  profileCmd
+    .command("init")
+    .requiredOption("--profile <name>", "Profile name (e.g. work, home)")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .option("--host <host>", "Hub bind host")
+    .option("--port <port>", "Hub bind port")
+    .option("--node-id <id>", "Local Node ID")
+    .option("--web-dist <dir>", "Optional built Web PWA dist directory")
+    .option("--force", "Overwrite existing profile.json", false)
+    .action((opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const res = initProfile({
+        profile: opts.profile,
+        baseDir: opts.profilesRoot,
+        host: opts.host,
+        port: opts.port ? Number(opts.port) : undefined,
+        nodeId: opts.nodeId,
+        webDistDir: opts.webDist,
+        force: Boolean(opts.force),
+      });
+      printOut(res, g.json);
+    });
+  profileCmd
+    .command("show")
+    .requiredOption("--profile <name>", "Profile name")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .action((opts) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(loadProfile(opts.profile, opts.profilesRoot), g.json);
+    });
+  profileCmd
+    .command("validate")
+    .description("Verify 100% physical isolation across multiple profiles (zero shared DB/secrets/ports)")
+    .requiredOption("--profiles <list>", "Comma-separated profile names (e.g. work,home)")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .action((opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const names = String(opts.profiles)
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const report = validateProfilesIsolation(names, opts.profilesRoot);
+      printOut(report, g.json);
+      if (!report.isolated) process.exitCode = 1;
+    });
+
+  const deployCmd = program.command("deploy").description("Render 3-OS daemon templates (systemd --user / LaunchAgent / Task Scheduler InteractiveToken)");
+  deployCmd
+    .command("render")
+    .requiredOption("--profile <name>", "Isolated profile name (e.g. work, home)")
+    .requiredOption("--os <os>", "Target OS: linux | macos | windows")
+    .option("--role <role>", "Daemon role: hub | node | all-in-one", "all-in-one")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .action((opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const cfg = loadProfile(opts.profile, opts.profilesRoot);
+      const artifact = renderDeploymentArtifact({
+        profile: cfg,
+        os: opts.os as DeployTargetOs,
+        role: opts.role as DeployRole,
+      });
+      printOut(g.json ? artifact : artifact.content, g.json);
     });
 
   const skillsCmd = program.command("skills").description("Version-bound agent skill introspection");
@@ -96,21 +185,66 @@ export function buildCli(): Command {
   const hubCmd = program.command("hub").description("Manage the central Hub control plane");
   hubCmd
     .command("start")
-    .option("--host <host>", "Bind host", "127.0.0.1")
-    .option("--port <port>", "Bind port", "8787")
-    .option("--db <path>", "SQLite WAL database path", join(homedir(), ".nous", "hub.sqlite"))
+    .option("--profile <name>", "Load isolated profile configuration (e.g. work, home)")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .option("--host <host>", "Bind host")
+    .option("--port <port>", "Bind port")
+    .option("--db <path>", "SQLite WAL database path")
     .option("--web-dist <dir>", "Optional built Web PWA dist directory to serve statically")
     .action(async (opts) => {
+      const profileCfg = opts.profile ? loadProfile(opts.profile, opts.profilesRoot) : null;
       const hub = new HubServer({
-        host: opts.host,
-        port: Number(opts.port),
-        dbPath: resolve(opts.db),
-        webDistDir: opts.webDist ? resolve(opts.webDist) : undefined,
+        host: opts.host ?? profileCfg?.hub.host ?? "127.0.0.1",
+        port: Number(opts.port ?? profileCfg?.hub.port ?? 8787),
+        dbPath: resolve(opts.db ?? profileCfg?.paths.dbPath ?? join(homedir(), ".nous", "hub.sqlite")),
+        artifactDir: profileCfg?.paths.artifactDir,
+        knowledgeDir: profileCfg?.paths.knowledgeDir,
+        nonOwnerMode: profileCfg?.channels.nonOwnerMode,
+        webDistDir: opts.webDist
+          ? resolve(opts.webDist)
+          : profileCfg?.hub.webDistDir
+            ? resolve(profileCfg.hub.webDistDir)
+            : undefined,
       });
       const info = await hub.start();
-      console.log(JSON.stringify({ status: "hub_started", ...info }));
+      console.log(JSON.stringify({ status: "hub_started", profile: profileCfg?.profile ?? "default", ...info }));
       const shutdown = () => {
         void hub.stop().finally(() => process.exit(0));
+      };
+      process.once("SIGINT", shutdown);
+      process.once("SIGTERM", shutdown);
+    });
+
+  const nodeCmd = program.command("node").description("Manage a local execution Node Agent");
+  nodeCmd
+    .command("start")
+    .option("--profile <name>", "Load isolated profile configuration (e.g. work, home)")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .option("--hub-ws <url>", "Hub WebSocket URL (ws://.../ws/node)")
+    .option("--node-id <id>", "Execution node ID")
+    .action(async (opts) => {
+      const profileCfg = opts.profile ? loadProfile(opts.profile, opts.profilesRoot) : null;
+      const defaultDataDir = join(homedir(), ".nous");
+      const agent = new NodeAgent({
+        nodeId: opts.nodeId ?? profileCfg?.node.nodeId ?? "node-local",
+        name: profileCfg?.node.name,
+        hubWsUrl: opts.hubWs ?? profileCfg?.node.hubWsUrl ?? "ws://127.0.0.1:8787/ws/node",
+        keyDir: profileCfg?.paths.keysDir ?? join(defaultDataDir, "keys"),
+        allowedRoots: profileCfg?.node.allowedRoots,
+        browserBridge: new BrowserBridge({
+          profilesDir: profileCfg?.paths.browserProfilesDir ?? join(defaultDataDir, "browser-profiles"),
+        }),
+      });
+      await agent.start();
+      console.log(
+        JSON.stringify({
+          status: "node_started",
+          profile: profileCfg?.profile ?? "default",
+          nodeId: opts.nodeId ?? profileCfg?.node.nodeId ?? "node-local",
+        }),
+      );
+      const shutdown = () => {
+        void agent.stop().finally(() => process.exit(0));
       };
       process.once("SIGINT", shutdown);
       process.once("SIGTERM", shutdown);
@@ -119,27 +253,50 @@ export function buildCli(): Command {
   program
     .command("all-in-one")
     .description("Start Hub + local Node Agent together (single-machine mode)")
-    .option("--host <host>", "Bind host", "127.0.0.1")
-    .option("--port <port>", "Bind port", "8787")
-    .option("--node-id <id>", "Local node id", "node-local")
-    .option("--db <path>", "SQLite WAL database path", join(homedir(), ".nous", "hub.sqlite"))
+    .option("--profile <name>", "Load isolated profile configuration (e.g. work, home)")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .option("--host <host>", "Bind host")
+    .option("--port <port>", "Bind port")
+    .option("--node-id <id>", "Local node id")
+    .option("--db <path>", "SQLite WAL database path")
     .option("--web-dist <dir>", "Optional built Web PWA dist directory to serve statically")
     .action(async (opts) => {
-      const dataDir = join(homedir(), ".nous");
+      const profileCfg = opts.profile ? loadProfile(opts.profile, opts.profilesRoot) : null;
+      const dataDir = profileCfg?.paths.rootDir ?? join(homedir(), ".nous");
       const hub = new HubServer({
-        host: opts.host,
-        port: Number(opts.port),
-        dbPath: resolve(opts.db),
-        webDistDir: opts.webDist ? resolve(opts.webDist) : undefined,
+        host: opts.host ?? profileCfg?.hub.host ?? "127.0.0.1",
+        port: Number(opts.port ?? profileCfg?.hub.port ?? 8787),
+        dbPath: resolve(opts.db ?? profileCfg?.paths.dbPath ?? join(dataDir, "hub.sqlite")),
+        artifactDir: profileCfg?.paths.artifactDir,
+        knowledgeDir: profileCfg?.paths.knowledgeDir,
+        nonOwnerMode: profileCfg?.channels.nonOwnerMode,
+        webDistDir: opts.webDist
+          ? resolve(opts.webDist)
+          : profileCfg?.hub.webDistDir
+            ? resolve(profileCfg.hub.webDistDir)
+            : undefined,
       });
       const info = await hub.start();
+      const nodeId = opts.nodeId ?? profileCfg?.node.nodeId ?? "node-local";
       const agent = new NodeAgent({
-        nodeId: opts.nodeId,
+        nodeId,
+        name: profileCfg?.node.name,
         hubWsUrl: info.wsNodeUrl,
-        keyDir: join(dataDir, "keys"),
+        keyDir: profileCfg?.paths.keysDir ?? join(dataDir, "keys"),
+        allowedRoots: profileCfg?.node.allowedRoots,
+        browserBridge: new BrowserBridge({
+          profilesDir: profileCfg?.paths.browserProfilesDir ?? join(dataDir, "browser-profiles"),
+        }),
       });
       await agent.start();
-      console.log(JSON.stringify({ status: "all_in_one_started", ...info, nodeId: opts.nodeId }));
+      console.log(
+        JSON.stringify({
+          status: "all_in_one_started",
+          profile: profileCfg?.profile ?? "default",
+          ...info,
+          nodeId,
+        }),
+      );
       const shutdown = () => {
         void agent.stop().then(() => hub.stop()).finally(() => process.exit(0));
       };

@@ -1,4 +1,4 @@
-export const CLI_VERSION = "0.2.0";
+export const CLI_VERSION = "0.4.0";
 
 export const CLI_SKILLS_MANUAL = `# Nous Agent OS CLI Skill Manual (v${CLI_VERSION})
 
@@ -7,10 +7,15 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 ## Quick Commands
 
 - \`nous doctor --json\` — Inspect local node capabilities (Node, Git, herdr-core, agent-browser, ACP adapters, OS sandbox, Chrome).
+- \`nous doctor --sync [--dry-run] [--install-npm] --json\` — Align local node binaries to \`binary-manifest.json\` with strict SHA-256 verification.
+- \`nous profile init --profile work|home --json\` — Scaffold a 100% physically isolated instance (separate DB, Artifact Store, Knowledge Git repo, Keys, Browser profiles, 0600 credentials).
+- \`nous profile validate --profiles work,home --json\` — Assert zero shared paths, credentials, or ports between dual instances.
+- \`nous deploy render --profile work|home --os linux|macos|windows --role hub|node|all-in-one\` — Render 3-OS production daemon definitions (Linux \`systemd --user\`, macOS \`LaunchAgent Aqua\`, Windows Task Scheduler \`InteractiveToken\`).
 - \`nous skills get\` — Print this version-matched manual.
 - \`nous schema\` — Print JSON metadata for all supported RPC methods.
-- \`nous all-in-one --port 8787 --db ~/.nous/hub.sqlite\` — Start Hub + local Node Agent together (single-machine mode).
-- \`nous hub start --port 8787 --db ~/.nous/hub.sqlite\` — Start the central Hub control plane.
+- \`nous all-in-one --profile home --web-dist apps/web/dist\` — Start Hub + local Node Agent + Web PWA together in an isolated profile.
+- \`nous hub start --profile work --web-dist apps/web/dist\` — Start the central Hub control plane for an isolated profile.
+- \`nous node start --profile work\` — Start a local execution Node Agent bound to an isolated profile.
 - \`nous nodes list --hub http://127.0.0.1:8787 --json\` — List registered nodes and online status.
 - \`nous bots create --name dev --node node-local --provider codex-acp --model gpt-5-codex --home ~/.nous/bots/dev --json\`
 - \`nous session create --bot <botId> --json\` — Create an isolated session.

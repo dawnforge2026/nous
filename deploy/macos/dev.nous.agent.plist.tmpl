@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS LaunchAgent (Interactive Aqua Session — NEVER root LaunchDaemon).
+  Guarantees macOS Keychain, Chrome persistent profiles, Seatbelt sandbox-exec, and TCC permissions.
+  Install to: ~/Library/LaunchAgents/dev.nous.{{PROFILE}}.{{ROLE}}.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.nous.{{PROFILE}}.{{ROLE}}</string>
+
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>{{NODE_BIN}}</string>
+    <string>{{NOUS_CLI}}</string>
+    <string>{{CLI_SUBCOMMAND}}</string>
+    <string>{{CLI_ACTION}}</string>
+    <string>--profile</string>
+    <string>{{PROFILE}}</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>NOUS_PROFILE</key>
+    <string>{{PROFILE}}</string>
+    <key>PATH</key>
+    <string>{{HOME}}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+
+  <key>Umask</key>
+  <integer>63</integer>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>StandardOutPath</key>
+  <string>{{LOGS_DIR}}/{{ROLE}}.stdout.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>{{LOGS_DIR}}/{{ROLE}}.stderr.log</string>
+</dict>
+</plist>
