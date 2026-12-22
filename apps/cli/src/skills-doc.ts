@@ -1,4 +1,4 @@
-export const CLI_VERSION = "0.5.0";
+export const CLI_VERSION = "0.5.1";
 
 export const CLI_SKILLS_MANUAL = `# Nous Agent OS CLI Skill Manual (v${CLI_VERSION})
 
@@ -17,7 +17,7 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous doctor --sync [--dry-run] [--install-npm] --json\` — Align local node binaries to \`binary-manifest.json\` with strict SHA-256 verification.
 - \`nous profile init --profile work|home --json\` — Scaffold a 100% physically isolated instance (separate DB, Artifact Store, Knowledge Git repo, Keys, Browser profiles, 0600 credentials).
 - \`nous profile validate --profiles work,home --json\` — Assert zero shared paths, credentials, or ports between dual instances.
-- \`nous deploy render --profile work|home --os linux|macos|windows --role hub|node|all-in-one\` — Render 3-OS daemon definitions.
+- \`nous deploy render --profile work|home --os linux|macos|windows --role hub|node|all-in-one [--cli-entry <path>] [--node-bin <path>]\` — Render 3-OS daemon definitions.
 - \`nous all-in-one --profile home --web-dist apps/web/dist\` — Start Hub + local Node Agent + Web PWA together.
 - \`nous hub start --profile work --web-dist apps/web/dist\` / \`nous node start --profile work\`.
 

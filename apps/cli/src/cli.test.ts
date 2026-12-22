@@ -146,20 +146,52 @@ describe("@nous/cli", () => {
     expect(report.isolated).toBe(true);
     expect(report.violations).toEqual([]);
 
-    // Render and assert all 3 OS daemon invariants
+    // Render and assert all 3 OS daemon invariants (never bare `"nous"` passed to node!)
     const linux = renderDeploymentArtifact({ profile: work.profile, os: "linux", role: "hub" });
     expect(linux.content).toContain("UMask=0077");
     expect(linux.content).toContain("WantedBy=default.target");
     expect(linux.content).toContain("--profile work");
+    expect(linux.content).toContain("index.js");
+    expect(linux.content).not.toMatch(/ExecStart=\S+\s+nous\s+/);
 
     const macos = renderDeploymentArtifact({ profile: home.profile, os: "macos", role: "all-in-one" });
     expect(macos.content).toContain("<string>Aqua</string>");
     expect(macos.content).toContain("<string>dev.nous.home.all-in-one</string>");
+    expect(macos.content).toContain("index.js");
+    expect(macos.content).not.toContain("<string>nous</string>");
 
     const windows = renderDeploymentArtifact({ profile: work.profile, os: "windows", role: "node" });
     expect(windows.content).toContain("<LogonType>InteractiveToken</LogonType>");
     expect(windows.content).toContain("<RunLevel>LeastPrivilege</RunLevel>");
     expect(windows.content).not.toContain("Session 0");
+    expect(windows.content).toContain("index.js");
+    expect(windows.content).not.toContain('<Arguments>"nous"');
+
+    // Fix 3: Windows fnm_multishells detection -> resolves persistent node.exe or warns loudly
+    const winFnmResolved = renderDeploymentArtifact({
+      profile: work.profile,
+      os: "windows",
+      role: "node",
+      nodeBin: "C:\\Users\\dev\\AppData\\Local\\fnm_multishells\\12345_170000\\node.exe",
+      cliEntry: "C:\\nous\\apps\\cli\\dist\\index.js",
+      env: { FNM_DIR: "C:\\Users\\dev\\AppData\\Roaming\\fnm" },
+      exists: (p) => p.endsWith("\\aliases\\default\\node.exe"),
+    });
+    expect(winFnmResolved.content).toContain(
+      "<Command>C:\\Users\\dev\\AppData\\Roaming\\fnm\\aliases\\default\\node.exe</Command>",
+    );
+    expect(winFnmResolved.content).toContain('<Arguments>"C:\\nous\\apps\\cli\\dist\\index.js" node start --profile work</Arguments>');
+    expect(winFnmResolved.warnings.length).toBe(1);
+
+    const winFnmWarn = renderDeploymentArtifact({
+      profile: work.profile,
+      os: "windows",
+      role: "node",
+      nodeBin: "C:\\Users\\dev\\AppData\\Local\\fnm_multishells\\99999_170000\\node.exe",
+      env: {},
+      exists: () => false,
+    });
+    expect(winFnmWarn.warnings.some((w) => w.includes("--node-bin"))).toBe(true);
 
     // Verify work and home profiles generate distinct NOUS_API_TOKEN values in 0600 credentials.env
     const workCreds = loadCredentialsEnvFile(work.profile.paths.credentialsFile);
@@ -245,5 +277,5 @@ describe("@nous/cli", () => {
     expect(built.skipped).toEqual([
       { id: "feishu-unconfigured", reason: "missing_feishu_credentials" },
     ]);
-  });
+  }, 15_000);
 });

@@ -88,6 +88,11 @@ pub fn build_profile_switch_dispatch_js(profile: &str, hub_url: &str) -> String 
     )
 }
 
+pub fn build_check_updates_dispatch_js() -> String {
+    "window.dispatchEvent(new CustomEvent('nous:check-updates', { detail: { manual: true } }));"
+        .to_string()
+}
+
 #[tauri::command]
 fn get_desktop_info(state: State<'_, DesktopState>) -> DesktopRuntimeInfo {
     let profile = state
@@ -154,12 +159,23 @@ fn switch_profile(app: &AppHandle, profile: &str) {
     }
 }
 
+fn trigger_update_check(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.set_focus();
+        let js = build_check_updates_dispatch_js();
+        let _ = win.eval(&js);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let initial_profile = std::env::var("NOUS_PROFILE").unwrap_or_else(|_| "work".to_string());
     let initial_hub_url = resolve_profile_hub_url(&initial_profile);
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(DesktopState {
             profile: Mutex::new(initial_profile),
             hub_url: Mutex::new(initial_hub_url),
@@ -173,8 +189,12 @@ pub fn run() {
             let show_item = MenuItem::with_id(app, "show", "Show / Hide Cockpit", true, None::<&str>)?;
             let work_item = MenuItem::with_id(app, "profile_work", "Profile: Work (8787)", true, None::<&str>)?;
             let home_item = MenuItem::with_id(app, "profile_home", "Profile: Home (8788)", true, None::<&str>)?;
+            let updates_item = MenuItem::with_id(app, "check_updates", "Check for Updates...", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit Nous", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &work_item, &home_item, &quit_item])?;
+            let menu = Menu::with_items(
+                app,
+                &[&show_item, &work_item, &home_item, &updates_item, &quit_item],
+            )?;
 
             let lamp = Image::new_owned(render_status_lamp_rgba("degraded"), 16, 16);
             let _tray = TrayIconBuilder::with_id(TRAY_ID)
@@ -188,6 +208,7 @@ pub fn run() {
                     }
                     "profile_work" => switch_profile(app, "work"),
                     "profile_home" => switch_profile(app, "home"),
+                    "check_updates" => trigger_update_check(app),
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -268,5 +289,12 @@ mod tests {
         assert!(js.contains("nous:file-drop"));
         assert!(js.contains(r"C:\\Users\\dev\\repo\\中文文件's.ts"));
         assert!(js.contains("/Users/dev/project/README.md"));
+    }
+
+    #[test]
+    fn builds_manual_check_updates_dispatch_event() {
+        let js = build_check_updates_dispatch_js();
+        assert!(js.contains("nous:check-updates"));
+        assert!(js.contains("manual: true"));
     }
 }

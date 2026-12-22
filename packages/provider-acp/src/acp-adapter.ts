@@ -801,6 +801,69 @@ export class AcpProviderAdapter {
     }
   }
 
+  private recordSessionConfigOptions(
+    entry: WarmProcessEntry,
+    sessionId: string,
+    configOptions: acp.SessionConfigOption[] | null | undefined,
+  ): void {
+    if (!configOptions || configOptions.length === 0) return;
+    entry.sessionConfigOptions.set(sessionId, configOptions);
+
+    const hasEffortOrModel = configOptions.some((o) => {
+      const id = String(o.id ?? "");
+      const name = String(o.name ?? "");
+      return (
+        o.category === "thought_level" ||
+        o.category === "model" ||
+        /(effort|reasoning|thought)/i.test(id) ||
+        /(effort|reasoning|thought)/i.test(name)
+      );
+    });
+    if (hasEffortOrModel && !entry.capabilities.supportsEffort) {
+      entry.capabilities = { ...entry.capabilities, supportsEffort: true };
+    }
+  }
+
+  private resolveSelectOptionValue(
+    option: acp.SessionConfigOption | undefined,
+    desired: string,
+  ): string {
+    if (!option || option.type !== "select" || !Array.isArray(option.options)) {
+      return desired;
+    }
+    const flatValues: Array<{ value: string; name?: string }> = [];
+    for (const item of option.options as Array<Record<string, unknown>>) {
+      if (typeof item.value === "string") {
+        flatValues.push({ value: item.value, name: typeof item.name === "string" ? item.name : undefined });
+      } else if (Array.isArray(item.options)) {
+        for (const nested of item.options as Array<Record<string, unknown>>) {
+          if (typeof nested.value === "string") {
+            flatValues.push({
+              value: nested.value,
+              name: typeof nested.name === "string" ? nested.name : undefined,
+            });
+          }
+        }
+      }
+    }
+    if (flatValues.length === 0) return desired;
+    const exact = flatValues.find((v) => v.value === desired);
+    if (exact) return exact.value;
+    const lower = desired.toLowerCase();
+    const ci = flatValues.find(
+      (v) => v.value.toLowerCase() === lower || v.name?.toLowerCase() === lower,
+    );
+    if (ci) return ci.value;
+    // Map xhigh -> max/extra_high when agent uses alternate naming
+    if (lower === "xhigh") {
+      const xhighAlias = flatValues.find((v) =>
+        /^(max|extra[_-]?high|highest|very[_-]?high)$/i.test(v.value),
+      );
+      if (xhighAlias) return xhighAlias.value;
+    }
+    return desired;
+  }
+
   private async resolveOrCreateSession(
     entry: WarmProcessEntry,
     opts: AcpRunTurnOptions,
@@ -834,9 +897,7 @@ export class AcpProviderAdapter {
             req as acp.ResumeSessionRequest,
           )) as acp.ResumeSessionResponse | undefined;
           entry.knownSessions.add(opts.nativeSessionRef);
-          if (resp?.configOptions) {
-            entry.sessionConfigOptions.set(opts.nativeSessionRef, resp.configOptions);
-          }
+          this.recordSessionConfigOptions(entry, opts.nativeSessionRef, resp?.configOptions);
           if (nativeSystemPrompt) {
             entry.systemPromptAppliedSessions.add(opts.nativeSessionRef);
           }
@@ -859,9 +920,7 @@ export class AcpProviderAdapter {
             req as acp.LoadSessionRequest,
           )) as acp.LoadSessionResponse | undefined;
           entry.knownSessions.add(opts.nativeSessionRef);
-          if (resp?.configOptions) {
-            entry.sessionConfigOptions.set(opts.nativeSessionRef, resp.configOptions);
-          }
+          this.recordSessionConfigOptions(entry, opts.nativeSessionRef, resp?.configOptions);
           if (nativeSystemPrompt) {
             entry.systemPromptAppliedSessions.add(opts.nativeSessionRef);
           }
@@ -883,9 +942,7 @@ export class AcpProviderAdapter {
       newReq as acp.NewSessionRequest,
     );
     entry.knownSessions.add(created.sessionId);
-    if (created.configOptions) {
-      entry.sessionConfigOptions.set(created.sessionId, created.configOptions);
-    }
+    this.recordSessionConfigOptions(entry, created.sessionId, created.configOptions);
     if (nativeSystemPrompt) {
       entry.systemPromptAppliedSessions.add(created.sessionId);
     }
@@ -904,17 +961,21 @@ export class AcpProviderAdapter {
     const allowFallbackIds = entry.capabilities.supportsEffort || options.length > 0;
 
     if (model && applied.model !== model) {
-      const modelOpt = options.find((o) => o.category === "model" || o.id === "model");
+      const modelOpt = options.find(
+        (o) =>
+          o.category === "model" ||
+          o.id === "model" ||
+          /(^|[_-])model$/i.test(String(o.id ?? "")),
+      );
       const configId = modelOpt?.id ?? (allowFallbackIds ? "model" : null);
       if (configId) {
+        const mappedModel = this.resolveSelectOptionValue(modelOpt, model);
         try {
           const resp = await entry.conn.agent.request(
             acp.methods.agent.session.setConfigOption,
-            { sessionId, configId, value: model },
+            { sessionId, configId, value: mappedModel },
           );
-          if (resp?.configOptions) {
-            entry.sessionConfigOptions.set(sessionId, resp.configOptions);
-          }
+          this.recordSessionConfigOptions(entry, sessionId, resp?.configOptions);
           applied.model = model;
         } catch {
           // Agent does not support changing this config option; proceed gracefully
@@ -923,23 +984,25 @@ export class AcpProviderAdapter {
     }
 
     if (effort && applied.effort !== effort) {
-      const effortOpt = options.find(
-        (o) =>
+      const latestOptions = entry.sessionConfigOptions.get(sessionId) ?? options;
+      const effortOpt = latestOptions.find((o) => {
+        const id = String(o.id ?? "");
+        const name = String(o.name ?? "");
+        return (
           o.category === "thought_level" ||
-          o.id === "effort" ||
-          o.id === "reasoning_effort" ||
-          o.id === "thought_level",
-      );
+          /(effort|reasoning|thought)/i.test(id) ||
+          /(effort|reasoning|thought)/i.test(name)
+        );
+      });
       const configId = effortOpt?.id ?? (allowFallbackIds ? "effort" : null);
       if (configId) {
+        const mappedEffort = this.resolveSelectOptionValue(effortOpt, effort);
         try {
           const resp = await entry.conn.agent.request(
             acp.methods.agent.session.setConfigOption,
-            { sessionId, configId, value: effort },
+            { sessionId, configId, value: mappedEffort },
           );
-          if (resp?.configOptions) {
-            entry.sessionConfigOptions.set(sessionId, resp.configOptions);
-          }
+          this.recordSessionConfigOptions(entry, sessionId, resp?.configOptions);
           applied.effort = effort;
         } catch {
           // Agent does not support effort config option; proceed gracefully

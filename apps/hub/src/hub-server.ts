@@ -832,12 +832,14 @@ export class HubServer {
           });
         }
 
+        // Never check remote bot.homeDir with local Hub existsSync (cross-OS path space belongs to target Node)
         const cwd =
           typeof args.cwd === "string" && args.cwd.trim()
             ? args.cwd.trim()
-            : targetBot.homeDir && existsSync(targetBot.homeDir)
-              ? targetBot.homeDir
-              : this.sessionLastCwd.get(ctx.sessionId) ?? this.defaultCwd ?? process.cwd();
+            : targetBot.homeDir.trim() ||
+              this.sessionLastCwd.get(ctx.sessionId) ||
+              this.defaultCwd ||
+              process.cwd();
         const useSandbox =
           typeof args.useSandbox === "boolean" ? args.useSandbox : this.defaultUseSandbox;
 
@@ -1145,9 +1147,10 @@ export class HubServer {
         `[CHILD_REPORT from ${r.botName} (session=${r.childSessionId}, status=${r.status})]\n${r.summaryText}`,
     );
     const combinedPrompt = blocks.join("\n\n");
+    // Never check remote parentBot.homeDir with local Hub existsSync (cross-OS path space belongs to target Node)
     const cwd =
       this.sessionLastCwd.get(parent.id) ??
-      (parentBot?.homeDir && existsSync(parentBot.homeDir) ? parentBot.homeDir : undefined) ??
+      (parentBot?.homeDir?.trim() || undefined) ??
       this.defaultCwd ??
       process.cwd();
 

@@ -12,6 +12,7 @@ import {
   buildCodexAcpLaunchConfig,
   buildCrossProviderHandoffPrompt,
   discoverInstalledAcpProviders,
+  normalizeAgyAppDataDir,
   resolveDirectExecutable,
   sanitizeAgentEnv,
 } from "./index.js";
@@ -68,11 +69,36 @@ describe("@nous/provider-acp", () => {
     expect(prompt).toContain("Now write the OutboxWorker");
   });
 
-  it("builds agy-acp/codex-acp/claude-acp launchers, rejects raw npx, and unwraps Windows .cmd shims", () => {
+  it("builds agy-acp/codex-acp/claude-acp launchers, keeps --app-data-dir relative on POSIX & Windows, rejects raw npx, and unwraps Windows .cmd shims", () => {
     expect(() => resolveDirectExecutable("npx")).toThrow(/Refusing to launch/);
     expect(() => resolveDirectExecutable("C:\\Program Files\\nodejs\\npx.cmd")).toThrow(
       /Refusing to launch/,
     );
+
+    // Fix 1: normalizeAgyAppDataDir enforces relative paths on both POSIX and Windows
+    expect(normalizeAgyAppDataDir("nous-work-agy")).toBe("nous-work-agy");
+    expect(normalizeAgyAppDataDir("profiles/work/agy-data")).toBe("profiles/work/agy-data");
+    expect(normalizeAgyAppDataDir("profiles\\work\\agy-data", { platform: "win32" })).toBe(
+      "profiles\\work\\agy-data",
+    );
+    expect(
+      normalizeAgyAppDataDir("/home/dev/.gemini/nous-work", { baseDir: "/home/dev/.gemini" }),
+    ).toBe("nous-work");
+    expect(
+      normalizeAgyAppDataDir("C:\\Users\\dev\\.gemini\\nous-work", {
+        baseDir: "C:\\Users\\dev\\.gemini",
+        platform: "win32",
+      }),
+    ).toBe("nous-work");
+    expect(() =>
+      normalizeAgyAppDataDir("/tmp/outside-agy", { baseDir: "/home/dev/.gemini" }),
+    ).toThrow(/must be a relative path/);
+    expect(() =>
+      normalizeAgyAppDataDir("D:\\other-drive\\agy", {
+        baseDir: "C:\\Users\\dev\\.gemini",
+        platform: "win32",
+      }),
+    ).toThrow(/must be a relative path/);
 
     // Simulate a Windows npm .cmd shim pointing to a real local JS entrypoint
     const dir = join(tmpdir(), `nous-shim-test-${Date.now()}`);
@@ -94,19 +120,30 @@ describe("@nous/provider-acp", () => {
     expect(unwrapped.command).toBe("/mock/node");
     expect(unwrapped.argsPrefix).toEqual([entryJs]);
 
-    // Standard launchers
+    // Standard launchers: relative --app-data-dir is preserved verbatim (never resolved to absolute!)
     const agy = buildAgyAcpLaunchConfig({
       executable: "/usr/local/bin/agy",
-      appDataDir: join(dir, "agy-data"),
+      appDataDir: "nous-work-agy",
       geminiDir: join(dir, "gemini-dir"),
       permissionArgs: ["--permission-mode", "ask"],
     });
     expect(agy.id).toBe("agy-acp");
     expect(agy.command).toBe("/usr/local/bin/agy");
     expect(agy.args).toContain("acp");
-    expect(agy.args).toContain("--app-data-dir");
+    const appDataIdx = agy.args!.indexOf("--app-data-dir");
+    expect(appDataIdx).toBeGreaterThan(-1);
+    expect(agy.args![appDataIdx + 1]).toBe("nous-work-agy");
     expect(agy.args).toContain("--gemini-dir");
     expect(agy.args).toContain("--permission-mode");
+
+    // Absolute appDataDir inside geminiDir is converted to a relative path automatically
+    const agyNested = buildAgyAcpLaunchConfig({
+      executable: "/usr/local/bin/agy",
+      appDataDir: join(dir, "gemini-dir", "work-sub"),
+      geminiDir: join(dir, "gemini-dir"),
+    });
+    const nestedIdx = agyNested.args!.indexOf("--app-data-dir");
+    expect(agyNested.args![nestedIdx + 1]).toBe("work-sub");
 
     const codex = buildCodexAcpLaunchConfig({ executable: "/usr/local/bin/codex-acp" });
     expect(codex.id).toBe("codex-acp");
@@ -116,7 +153,7 @@ describe("@nous/provider-acp", () => {
 
     // Auto-discovery + custom override
     const discovered = discoverInstalledAcpProviders({
-      appDataDir: join(dir, "agy-data"),
+      appDataDir: "nous-discovered-agy",
       lookupExecutable: (name) => {
         if (name === "agy") return "/opt/bin/agy";
         if (name === "codex-acp") return "/opt/bin/codex-acp";
@@ -272,6 +309,48 @@ describe("@nous/provider-acp", () => {
     } finally {
       await adapter.dispose();
       expect(adapter.warmProcessCount).toBe(0);
+    }
+  }, 25_000);
+
+  it("discovers supportsEffort dynamically from session/new configOptions and maps xhigh aliases", async () => {
+    const tsxCli = require.resolve("tsx/cli");
+    const adapter = new AcpProviderAdapter({
+      id: "mock-acp-dynamic-config",
+      command: process.execPath,
+      args: [tsxCli, MOCK_AGENT],
+      extraEnv: { MOCK_OMIT_INIT_CONFIG_CAP: "1" },
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      const t1 = await adapter.runTurn({
+        runId: "run-dyn-1",
+        cwd: process.cwd(),
+        prompt: "[INSPECT_STATE]",
+        model: "gemini-2.5-pro",
+        effort: "high",
+        onEvent: () => undefined,
+      });
+
+      expect(t1.capabilities.supportsEffort).toBe(true);
+      const s1 = JSON.parse(t1.finalText) as { model: string; effort: string };
+      expect(s1.model).toBe("gemini-2.5-pro");
+      expect(s1.effort).toBe("high");
+
+      // xhigh should map cleanly to the provider's "max" option value
+      const t2 = await adapter.runTurn({
+        runId: "run-dyn-2",
+        cwd: process.cwd(),
+        prompt: "[INSPECT_STATE]",
+        nativeSessionRef: t1.sessionId,
+        effort: "xhigh",
+        onEvent: () => undefined,
+      });
+      expect(t2.capabilities.supportsEffort).toBe(true);
+      const s2 = JSON.parse(t2.finalText) as { model: string; effort: string };
+      expect(s2.effort).toBe("max");
+    } finally {
+      await adapter.dispose();
     }
   }, 25_000);
 });

@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, posix, resolve, win32 } from "node:path";
 import { findExecutableOnPath } from "@nous/node-runtimes";
 import type { ProfileProviderConfig } from "@nous/protocol";
 import type { AcpServerLaunchConfig } from "./acp-adapter.js";
@@ -45,6 +46,57 @@ const DEFAULT_AGY_ENV_ALLOWLIST = ["GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_C
 const DEFAULT_CODEX_ENV_ALLOWLIST = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME"];
 const DEFAULT_CLAUDE_ENV_ALLOWLIST = ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR"];
 
+function isWindowsAbsolutePath(p: string): boolean {
+  return /^[a-zA-Z]:[\\/]/.test(p) || p.startsWith("\\\\");
+}
+
+function isPosixAbsolutePath(p: string): boolean {
+  return p.startsWith("/");
+}
+
+/**
+ * `agy acp` rejects absolute paths for `--app-data-dir` (`must not be absolute`).
+ * - Relative paths are passed through verbatim.
+ * - Absolute paths inside `baseDir` (`geminiDir` or `homedir()`) are converted to a safe relative path.
+ * - Absolute paths outside `baseDir` or on another Windows drive throw an explicit actionable error.
+ */
+export function normalizeAgyAppDataDir(
+  appDataDir: string,
+  opts: { baseDir?: string; platform?: NodeJS.Platform } = {},
+): string {
+  const raw = appDataDir.trim();
+  if (!raw) {
+    throw new Error("agy acp --app-data-dir must be a non-empty relative path");
+  }
+
+  const winAbs = isWindowsAbsolutePath(raw);
+  const posixAbs = isPosixAbsolutePath(raw);
+  if (!winAbs && !posixAbs) {
+    return raw;
+  }
+
+  const useWin = winAbs || opts.platform === "win32";
+  const pathMod = useWin ? win32 : posix;
+  const baseDir = (opts.baseDir ?? homedir()).trim();
+  const rel = pathMod.relative(baseDir, raw);
+
+  if (
+    !rel ||
+    rel === "." ||
+    rel === ".." ||
+    rel.startsWith("../") ||
+    rel.startsWith("..\\") ||
+    isWindowsAbsolutePath(rel) ||
+    isPosixAbsolutePath(rel)
+  ) {
+    throw new Error(
+      `agy acp --app-data-dir must be a relative path (received absolute path "${appDataDir}" outside base "${baseDir}")`,
+    );
+  }
+
+  return rel;
+}
+
 /**
  * Rejects raw `npx` / `npx.cmd` invocations (known Windows quoting/zombie/cold-start hazard)
  * and unwraps Windows npm `.cmd` / `.bat` shims directly to `node <entrypoint.js>` whenever possible.
@@ -86,7 +138,7 @@ export function resolveDirectExecutable(
 
 /**
  * Builds an ACP launch config for Antigravity (`agy acp`) with optional isolated
- * `--app-data-dir`, `--gemini-dir`, and permission arguments.
+ * `--app-data-dir` (strictly relative), `--gemini-dir`, and permission arguments.
  */
 export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpServerLaunchConfig {
   const rawBin = opts.executable ?? "agy";
@@ -94,7 +146,10 @@ export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpSe
   const args: string[] = [...resolved.argsPrefix, "acp"];
 
   if (opts.appDataDir) {
-    args.push("--app-data-dir", resolve(opts.appDataDir));
+    const relAppData = normalizeAgyAppDataDir(opts.appDataDir, {
+      baseDir: opts.geminiDir ? resolve(opts.geminiDir) : homedir(),
+    });
+    args.push("--app-data-dir", relAppData);
   }
   if (opts.geminiDir) {
     args.push("--gemini-dir", resolve(opts.geminiDir));
@@ -163,7 +218,10 @@ function normalizeCustomProvider(
 
   const maybeAgy = cfg as ProfileProviderConfig;
   if (maybeAgy.appDataDir && !args.includes("--app-data-dir")) {
-    args.push("--app-data-dir", resolve(maybeAgy.appDataDir));
+    const relAppData = normalizeAgyAppDataDir(maybeAgy.appDataDir, {
+      baseDir: maybeAgy.geminiDir ? resolve(maybeAgy.geminiDir) : homedir(),
+    });
+    args.push("--app-data-dir", relAppData);
   }
   if (maybeAgy.geminiDir && !args.includes("--gemini-dir")) {
     args.push("--gemini-dir", resolve(maybeAgy.geminiDir));

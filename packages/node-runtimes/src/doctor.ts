@@ -129,6 +129,61 @@ function findExtractedFiles(dir: string): string[] {
   return out;
 }
 
+/**
+ * Locates an installed Chromium-family browser across PATH and standard OS installation directories
+ * (crucial on Windows where Chrome and Edge are not added to PATH by default).
+ */
+export function findBrowserExecutable(opts: {
+  platform?: NodeJS.Platform;
+  extraDirs?: string[];
+  env?: NodeJS.ProcessEnv;
+  exists?: (p: string) => boolean;
+  lookupOnPath?: (name: string, extraDirs?: string[]) => string | null;
+} = {}): string | null {
+  const platform = opts.platform ?? process.platform;
+  const extraDirs = opts.extraDirs ?? [];
+  const env = opts.env ?? process.env;
+  const exists = opts.exists ?? existsSync;
+  const lookup = opts.lookupOnPath ?? findExecutableOnPath;
+
+  const pathNames =
+    platform === "win32"
+      ? ["chrome", "google-chrome", "msedge", "chromium"]
+      : ["google-chrome", "chromium", "chromium-browser"];
+
+  for (const name of pathNames) {
+    const found = lookup(name, extraDirs);
+    if (found) return found;
+  }
+
+  if (platform === "win32") {
+    const roots = [env.ProgramFiles, env["ProgramFiles(x86)"], env.LOCALAPPDATA].filter(
+      (r): r is string => Boolean(r && r.trim()),
+    );
+    const relCandidates = [
+      "Google\\Chrome\\Application\\chrome.exe",
+      "Microsoft\\Edge\\Application\\msedge.exe",
+    ];
+    for (const rel of relCandidates) {
+      for (const root of roots) {
+        const candidate = `${root.replace(/[\\/]+$/, "")}\\${rel}`;
+        if (exists(candidate)) return candidate;
+      }
+    }
+  } else if (platform === "darwin") {
+    const macCandidates = [
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Chromium.app/Contents/MacOS/Chromium",
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ];
+    for (const candidate of macCandidates) {
+      if (exists(candidate)) return candidate;
+    }
+  }
+
+  return null;
+}
+
 export async function runDoctor(opts: {
   manifestPath?: string;
   extraBinDirs?: string[];
@@ -141,6 +196,28 @@ export async function runDoctor(opts: {
       JSON.parse(readFileSync(resolve(opts.manifestPath), "utf-8")),
     );
   }
+
+  const gitBin = findExecutableOnPath("git", extraDirs);
+  const hcBin = findExecutableOnPath("hc", extraDirs) ?? findExecutableOnPath("herdr-core", extraDirs);
+  const abBin = findExecutableOnPath("agent-browser", extraDirs);
+  const acpSpecs = [
+    ["agy-acp", "agy", null],
+    ["codex-acp", "codex-acp", "@agentclientprotocol/codex-acp"],
+    ["claude-acp", "claude-agent-acp", "@agentclientprotocol/claude-agent-acp"],
+  ] as const;
+  const acpBins = acpSpecs.map(([label, binName, pkgKey]) => ({
+    label,
+    pkgKey,
+    found: findExecutableOnPath(binName, extraDirs),
+  }));
+
+  // Probe all independent binary versions in parallel to avoid slow serial CreateProcess overhead on Windows
+  const [gitVer, hcVer, abVer, ...acpVers] = await Promise.all([
+    gitBin ? probeVersion(gitBin) : Promise.resolve(null),
+    hcBin ? probeVersion(hcBin) : Promise.resolve(null),
+    abBin ? probeVersion(abBin) : Promise.resolve(null),
+    ...acpBins.map((item) => (item.found ? probeVersion(item.found) : Promise.resolve(null))),
+  ]);
 
   const checks: DoctorCheckItem[] = [];
 
@@ -155,55 +232,46 @@ export async function runDoctor(opts: {
   });
 
   // 2. Git
-  const gitBin = findExecutableOnPath("git", extraDirs);
   checks.push({
     name: "git",
     status: gitBin ? "ok" : "missing",
-    detectedVersion: gitBin ? (await probeVersion(gitBin)) ?? undefined : undefined,
+    detectedVersion: gitVer ?? undefined,
     path: gitBin,
   });
 
   // 3. herdr-core (hc)
-  const hcBin = findExecutableOnPath("hc", extraDirs) ?? findExecutableOnPath("herdr-core", extraDirs);
   const hcExpected = manifest.standaloneBinaries?.["herdr-core"]?.version;
-  const hcDetected = hcBin ? (await probeVersion(hcBin)) ?? undefined : undefined;
   checks.push({
     name: "herdr-core",
     status: hcBin ? "ok" : "warn",
     expectedVersion: hcExpected,
-    detectedVersion: hcDetected,
+    detectedVersion: hcVer ?? undefined,
     path: hcBin,
     note: hcBin ? undefined : "Run `nous doctor --sync` to install SHA-256 verified herdr-core",
   });
 
   // 4. agent-browser
-  const abBin = findExecutableOnPath("agent-browser", extraDirs);
   const abExpected = manifest.npmPackages?.["agent-browser"]?.version;
   checks.push({
     name: "agent-browser",
     status: abBin ? "ok" : "warn",
     expectedVersion: abExpected,
-    detectedVersion: abBin ? (await probeVersion(abBin)) ?? undefined : undefined,
+    detectedVersion: abVer ?? undefined,
     path: abBin,
   });
 
   // 5. ACP adapters
   const acpProviders: string[] = [];
-  for (const [label, binName, pkgKey] of [
-    ["agy-acp", "agy", null],
-    ["codex-acp", "codex-acp", "@agentclientprotocol/codex-acp"],
-    ["claude-acp", "claude-agent-acp", "@agentclientprotocol/claude-agent-acp"],
-  ] as const) {
-    const found = findExecutableOnPath(binName, extraDirs);
-    if (found) acpProviders.push(label);
+  acpBins.forEach((item, idx) => {
+    if (item.found) acpProviders.push(item.label);
     checks.push({
-      name: label,
-      status: found ? "ok" : "warn",
-      expectedVersion: pkgKey ? manifest.npmPackages?.[pkgKey]?.version : undefined,
-      detectedVersion: found ? (await probeVersion(found)) ?? undefined : undefined,
-      path: found,
+      name: item.label,
+      status: item.found ? "ok" : "warn",
+      expectedVersion: item.pkgKey ? manifest.npmPackages?.[item.pkgKey]?.version : undefined,
+      detectedVersion: acpVers[idx] ?? undefined,
+      path: item.found,
     });
-  }
+  });
 
   // 6. OS Sandbox
   const osSandbox = detectOsSandboxKind();
@@ -219,11 +287,8 @@ export async function runDoctor(opts: {
         : undefined,
   });
 
-  // 7. Chrome / Chromium
-  const chromeBin =
-    findExecutableOnPath("google-chrome", extraDirs) ??
-    findExecutableOnPath("chromium", extraDirs) ??
-    findExecutableOnPath("chromium-browser", extraDirs);
+  // 7. Chrome / Edge / Chromium
+  const chromeBin = findBrowserExecutable({ extraDirs });
   checks.push({
     name: "chrome",
     status: chromeBin ? "ok" : "warn",

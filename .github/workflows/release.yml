@@ -76,6 +76,8 @@ jobs:
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         run: pnpm --filter @nous/desktop-tauri exec tauri build --target ${{ matrix.rust_target }} --bundles ${{ matrix.bundles }}
 
       - name: Collect desktop artifacts (Unix)
@@ -84,8 +86,13 @@ jobs:
         run: |
           mkdir -p release-out
           BUNDLE_DIR="apps/desktop-tauri/src-tauri/target/${{ matrix.rust_target }}/release/bundle"
-          find "$BUNDLE_DIR" -maxdepth 2 -type f \( -name "*.dmg" -o -name "*.deb" -o -name "*.AppImage" \) -exec cp -v {} release-out/ \;
-          if [ -d "$BUNDLE_DIR/macos/Nous.app" ]; then
+          find "$BUNDLE_DIR" -maxdepth 2 -type f \( -name "*.dmg" -o -name "*.deb" -o -name "*.AppImage" -o -name "*.AppImage.sig" \) -exec cp -v {} release-out/ \;
+          if [ -f "$BUNDLE_DIR/macos/Nous.app.tar.gz" ]; then
+            cp -v "$BUNDLE_DIR/macos/Nous.app.tar.gz" "release-out/Nous_${{ matrix.label }}.app.tar.gz"
+            if [ -f "$BUNDLE_DIR/macos/Nous.app.tar.gz.sig" ]; then
+              cp -v "$BUNDLE_DIR/macos/Nous.app.tar.gz.sig" "release-out/Nous_${{ matrix.label }}.app.tar.gz.sig"
+            fi
+          elif [ -d "$BUNDLE_DIR/macos/Nous.app" ]; then
             tar -czf "release-out/Nous_${{ matrix.label }}.app.tar.gz" -C "$BUNDLE_DIR/macos" Nous.app
           fi
           ls -lh release-out/
@@ -96,7 +103,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path release-out | Out-Null
           $bundleDir = "apps/desktop-tauri/src-tauri/target/${{ matrix.rust_target }}/release/bundle"
-          Get-ChildItem -Path $bundleDir -Recurse -File | Where-Object { $_.Extension -in '.msi', '.exe' } | ForEach-Object {
+          Get-ChildItem -Path $bundleDir -Recurse -File | Where-Object { $_.Extension -in '.msi', '.exe', '.sig' } | ForEach-Object {
             Copy-Item $_.FullName -Destination release-out/ -Verbose
           }
           Get-ChildItem release-out/
@@ -164,11 +171,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
         with:
           path: all-artifacts
           merge-multiple: true
+
+      - name: Generate Tauri v2 updater manifest (latest.json)
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          node scripts/generate-updater-manifest.mjs --dir all-artifacts --tag "$TAG" --repo "${{ github.repository }}" --out all-artifacts/latest.json --require-all
+          cat all-artifacts/latest.json
 
       - name: Generate SHA256SUMS.txt
         run: |
