@@ -122,7 +122,7 @@ describe("Phase 2 End-to-End: IM Channels + Four-Layer Knowledge + Credential-Is
     const knowledgeDir = join(workRoot, "knowledge-repo");
     const keyDir = join(workRoot, "keys");
     mkdirSync(workspaceDir, { recursive: true });
-    cleanups.push(() => rmSync(workRoot, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(workRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     const hub = new HubServer({
       dbPath: join(workRoot, "hub.sqlite"),
