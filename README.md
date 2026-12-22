@@ -35,7 +35,7 @@
   - [`apps/desktop-tauri`](./apps/desktop-tauri) — **Tauri v2 三端桌面轻壳**（零重写包裹 `apps/web/dist`，内置系统托盘状态灯、`work`/`home` 托盘切换、不抢热键、拖拽本地文件获取真实绝对路径，由 [`.github/workflows/release.yml`](./.github/workflows/release.yml) 自动产出 macOS `.dmg`/`.app`、Windows `.msi`/`-setup.exe`、Linux `.deb`/`.AppImage` 与 `SHA256SUMS.txt`）
   - [`apps/cli`](./apps/cli) — 一等公民 `--json` CLI（100% 覆盖 Hub API：`doctor --sync`、`profile`、`deploy`、`skills list/get/install`、`schema`、`all-in-one`、`hub`、`node`、`session`、`approve`、`exec`、`browser`、`pty`、`timemachine`、`observatory`、`search`、`knowledge`、`drafts`、`cron`）
 - **内置 AI 配套技能包与三端部署模板**：
-  - [`skills/`](./skills) — 8 套 `agentskills.io` 模块化按需技能（`nous-core`、`browser-core`、`nous-pty`、`nous-timemachine`、`nous-ops`、`bot-architect`、`skill-distiller`、`devtools-debug`），一键执行 `nous skills install --target all` 即可接入 Claude Code / Codex / Antigravity / Cursor / `.agents/skills`
+  - [`skills/`](./skills) — 主流单入口 `agentskills.io` 渐进技能设计：面向外部 AI 仅暴露 **1 个入口技能** [`skills/nous/SKILL.md`](./skills/nous/SKILL.md)（常驻仅 ~55 Tokens）+ `references/{browser,pty,timemachine,ops}.md`（0 常驻开销按需读取），另含 2 个平台内部元技能（`bot-architect`、`skill-distiller`）；一键执行 `nous skills install --target all` 即可接入 Claude Code / Codex / Antigravity / Cursor / `.agents/skills`
   - [`deploy/`](./deploy) — `work` / `home` 100% 物理隔离双实例配置与三端生产守护模板（Linux `systemd --user` + `UMask=0077`、macOS `LaunchAgent Aqua`、Windows Task Scheduler `InteractiveToken` 严禁 Session 0 服务）
 
 ### 本地校验、AI 技能安装与双实例快速起步

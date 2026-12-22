@@ -1,0 +1,35 @@
+# Nous Operations, Dual-Instance Isolation & Cron (`nous-ops`)
+
+## Telemetry & Diagnostics
+```bash
+# Native Observatory (direct Hub SQLite reads: tokens, cache hit rate, tool latencies, node matrix)
+nous observatory status --json
+nous observatory compact --days 30 --json
+
+# Local node check & SHA-256 verified binary alignment against binary-manifest.json
+nous doctor --json
+nous doctor --sync --dry-run --json
+```
+
+## Physically Isolated Dual Instances (`work` / `home`)
+```bash
+# Scaffold 100% isolated data dirs, SQLite DBs, Knowledge Git repos, keys, browser profiles, and 0600 credentials
+nous profile init --profile work --json
+nous profile init --profile home --json
+nous profile validate --profiles work,home --json
+
+# Render verified 3-OS daemon configs (Linux systemd --user, macOS LaunchAgent Aqua, Windows InteractiveToken)
+nous deploy render --profile work --os linux --role hub
+nous deploy render --profile home --os macos --role all-in-one
+nous deploy render --profile work --os windows --role node
+```
+
+## Bots, Knowledge Drafts & Cron
+```bash
+nous bots create --name dev --node <nodeId> --provider codex-acp --model <model> --home <dir> --policy L1 --json
+nous knowledge context --json
+nous drafts list --status proposed --json
+nous drafts approve <draftId> --json
+nous cron list --json
+nous cron add --name nightly-compact --expr "0 3 * * *" --kind compaction --json
+```

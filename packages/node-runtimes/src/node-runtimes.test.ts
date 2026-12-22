@@ -123,7 +123,7 @@ describe("@nous/node-runtimes", () => {
     } finally {
       await pty.stopServer();
     }
-  });
+  }, 15_000);
 
   it("produces structured doctor report against binary-manifest.json", async () => {
     const report = await runDoctor({

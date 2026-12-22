@@ -160,13 +160,14 @@ describe("Phase 4 End-to-End: Dual-Instance Work/Home Physical Isolation + Multi
     const winPs1 = readFileSync(join(REPO_ROOT, "deploy", "windows", "register-nous-task.ps1"), "utf-8");
     expect(winPs1).toContain("-LogonType Interactive");
 
-    // 4. Verify all 4 built-in agentskills.io meta skills parse cleanly
+    // 4. Verify mainstream single-entry `nous` skill (+ references/) and internal platform meta-skills parse cleanly
     const repoKnowledge = new KnowledgeRepository(REPO_ROOT);
     const skillIndex = repoKnowledge.listSkillIndex();
     const skillNames = skillIndex.map((s) => s.name);
+    expect(skillNames).toContain("nous");
     expect(skillNames).toContain("skill-distiller");
     expect(skillNames).toContain("bot-architect");
-    expect(skillNames).toContain("browser-core");
-    expect(skillNames).toContain("devtools-debug");
+    expect(existsSync(join(REPO_ROOT, "skills", "nous", "references", "browser.md"))).toBe(true);
+    expect(existsSync(join(REPO_ROOT, "skills", "nous", "references", "pty.md"))).toBe(true);
   }, 25_000);
 });
