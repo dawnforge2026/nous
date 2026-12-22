@@ -539,8 +539,14 @@ describe("PR #9 E2E: Multi-Bot Collaboration, 3-Layer KnowledgeRegistry, Auto-Ro
     // Wait until both slow children are actively running on Node 1 and Node 2
     const runningChildren = await waitFor(() => {
       const kids = hub.orchestrator.listChildSessions(sessCancelParent.id);
-      return kids.length === 2 && kids.every((k) => k.status === "running") ? kids : null;
-    }, 10_000);
+      if (kids.length !== 2 || !kids.every((k) => k.status === "running")) return null;
+      const onNode1 = kids.find((k) => k.nodeId === "node-pr9-1");
+      const onNode2 = kids.find((k) => k.nodeId === "node-pr9-2");
+      if (!onNode1 || !onNode2) return null;
+      const live1 = node1.listActiveRuns().some((r) => r.sessionId === onNode1.id);
+      const live2 = node2.listActiveRuns().some((r) => r.sessionId === onNode2.id);
+      return live1 && live2 ? kids : null;
+    }, 15_000);
     expect(runningChildren.map((c) => c.nodeId).sort()).toEqual(["node-pr9-1", "node-pr9-2"]);
 
     // Cancel root session -> cascades across Node 1 and Node 2!
