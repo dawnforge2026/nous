@@ -42,12 +42,13 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous browser sso-probe --node <nodeId> --profile <profileId> --url <checkUrl> --json\`
 - \`nous browser release --node <nodeId> --lease <leaseId> --json\`
 - \`nous pty list|run|read|write|kill --node <nodeId> ... --json\`
+- \`nous worktree create|list|remove --node <nodeId> --repo <absPath> ... --json\`
 - \`nous timemachine checkpoints|diff|rollback --session <sessionId> --worktree <dir> ... --json\`
 
 ## Knowledge, FTS5 Search, Observatory & Cron
 
 - \`nous search "<query>" --json\` — Bilingual Chinese + code FTS5 trigram search.
-- \`nous knowledge context --json\` / \`nous knowledge skill <name> --json\`
+- \`nous knowledge context [--bot <botId>] --json\` / \`nous knowledge skill <name> [--bot <botId>] [--ref <path>] --json\`
 - \`nous drafts list [--status proposed] --json\` / \`nous drafts approve|reject <draftId> --json\`
 - \`nous observatory status --json\` / \`nous observatory compact [--days 30] --json\`
 - \`nous cron list|add|tick|delete --json\`

@@ -1,36 +1,54 @@
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   distillSkillDraftFromFriction,
   extractFrictionEntries,
+  findSimilarSkillOrDraft,
+  hasExplicitFrictionHeading,
   KnowledgeGuardError,
+  KnowledgeRegistry,
   KnowledgeRepository,
+  MAX_INVARIANTS_BYTES,
   MAX_INVARIANTS_COUNT,
   parseAndValidateInvariants,
+  parseAndValidateSkillMarkdown,
+  toBotSlug,
 } from "./index.js";
 
-describe("@nous/knowledge four-layer anti-entropy system", () => {
+describe("@nous/knowledge three-layer anti-entropy system", () => {
   const dirs: string[] = [];
 
   afterEach(() => {
     for (const d of dirs.splice(0)) {
-      rmSync(d, { recursive: true, force: true });
+      rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
-  function makeRepoDir(): string {
-    const d = join(tmpdir(), `nous-know-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  function makeRepoDir(prefix = "nous-know"): string {
+    const d = join(tmpdir(), `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
     dirs.push(d);
     return d;
   }
 
-  it("enforces INVARIANTS.md hard caps (<=30 entries, <=2KB, verified_at required, zero secrets)", () => {
+  it("enforces INVARIANTS.md hard caps (<=30 entries, <=4096 UTF-8 bytes for Chinese, verified_at required, zero secrets)", () => {
+    expect(MAX_INVARIANTS_BYTES).toBe(4096);
+
     // Missing verified_at rejected
     expect(() =>
       parseAndValidateInvariants("# INVARIANTS\n\n- Always run tests before push\n"),
     ).toThrow(KnowledgeGuardError);
+
+    // 25 Chinese entries fit comfortably within 4096 bytes
+    const chinese25 = Array.from(
+      { length: 25 },
+      (_, i) => `- [inv-cn-${i}] (verified_at: 2026-12-22) 中文铁律第${i}条：严禁把私钥写入仓库日志。`,
+    ).join("\n");
+    const parsedCn = parseAndValidateInvariants(`# INVARIANTS\n\n${chinese25}\n`);
+    expect(parsedCn.entries).toHaveLength(25);
+    expect(parsedCn.byteSize).toBeGreaterThan(2048);
+    expect(parsedCn.byteSize).toBeLessThanOrEqual(4096);
 
     // >30 entries rejected
     const lines31 = Array.from(
@@ -41,10 +59,10 @@ describe("@nous/knowledge four-layer anti-entropy system", () => {
       /exceeding hard cap of 30/,
     );
 
-    // >2048 bytes rejected
-    const bigLine = `- [inv-huge] (verified_at: 2026-12-22) ${"x".repeat(2100)}\n`;
+    // >4096 bytes rejected
+    const bigLine = `- [inv-huge] (verified_at: 2026-12-22) ${"x".repeat(4150)}\n`;
     expect(() => parseAndValidateInvariants(`# INVARIANTS\n\n${bigLine}`)).toThrow(
-      /exceeds hard cap of 2048 bytes/,
+      /exceeds hard cap of 4096 bytes/,
     );
 
     // Secret leaked into invariant rejected
@@ -55,10 +73,159 @@ describe("@nous/knowledge four-layer anti-entropy system", () => {
     ).toThrow(/potential secret/i);
   });
 
-  it("extracts Chinese & English ## Friction blocks, redacts secrets, distills SKILL.md, promotes with Git commit, and supports git revert", async () => {
+  it("parses multiline YAML frontmatter (>- and |), scans references/*.md, and isolates per-bot SOUL/INVARIANTS/filtered skills", async () => {
+    const repoDir = makeRepoDir("nous-3layer");
+    const extSkillsDir = makeRepoDir("nous-ext-skills");
+    mkdirSync(join(extSkillsDir, "ext-shared", "references"), { recursive: true });
+    mkdirSync(join(extSkillsDir, "override-me"), { recursive: true });
+
+    // Multiline folded block scalar `>-` + references/*.md in external read-only skill dir
+    writeFileSync(
+      join(extSkillsDir, "ext-shared", "SKILL.md"),
+      [
+        "---",
+        "name: ext-shared",
+        "description: >-",
+        "  Control external CI pipelines",
+        "  and inspect build artifacts safely.",
+        "---",
+        "# External Shared Skill",
+        "Body content here.",
+      ].join("\n"),
+      "utf-8",
+    );
+    writeFileSync(
+      join(extSkillsDir, "ext-shared", "references", "ci.md"),
+      "# CI Reference\nAlways verify exit codes.\n",
+      "utf-8",
+    );
+    writeFileSync(
+      join(extSkillsDir, "override-me", "SKILL.md"),
+      "---\nname: override-me\ndescription: |\n  External version\n  line 2\n---\nExternal body\n",
+      "utf-8",
+    );
+
+    const parsedFolded = parseAndValidateSkillMarkdown(
+      [
+        "---",
+        "name: folded-test",
+        "description: >-",
+        "  First line of description",
+        "  second line folded cleanly.",
+        "---",
+        "Body",
+      ].join("\n"),
+    );
+    expect(parsedFolded.name).toBe("folded-test");
+    expect(parsedFolded.description).toBe("First line of description second line folded cleanly.");
+
+    const registry = new KnowledgeRegistry(repoDir, { externalSkillDirs: [extSkillsDir] });
+    await registry.init();
+
+    // Global managed skill + pack
+    mkdirSync(join(repoDir, "global", "skills", "global-ops"), { recursive: true });
+    writeFileSync(
+      join(repoDir, "global", "skills", "global-ops", "SKILL.md"),
+      "---\nname: global-ops\ndescription: Global ops health check\n---\nOps body\n",
+      "utf-8",
+    );
+    mkdirSync(join(repoDir, "global", "skills", "override-me"), { recursive: true });
+    writeFileSync(
+      join(repoDir, "global", "skills", "override-me", "SKILL.md"),
+      "---\nname: override-me\ndescription: Global override version\n---\nGlobal body\n",
+      "utf-8",
+    );
+    registry.writeSkillPack("dev-pack", ["ext-shared", "override-me"]);
+
+    // Bot A: developer bot with private SOUL, private invariant overriding global, and dev-pack
+    registry.ensureBotKnowledgeDir("dev-bot", {
+      soulMd: "# SOUL\nYou are Dev Bot Alpha.\n",
+      invariantsMd:
+        "# INVARIANTS\n\n- [inv-no-secrets] (verified_at: 2026-12-22) Bot Alpha stricter secret policy.\n- [inv-dev] (verified_at: 2026-12-22) Always run typecheck.\n",
+    });
+    mkdirSync(join(repoDir, "bots", "dev-bot", "skills", "override-me"), { recursive: true });
+    writeFileSync(
+      join(repoDir, "bots", "dev-bot", "skills", "override-me", "SKILL.md"),
+      "---\nname: override-me\ndescription: Bot Alpha private version\n---\nBot private body\n",
+      "utf-8",
+    );
+
+    // Bot B: ops bot with completely different SOUL and ONLY global-ops skill
+    registry.ensureBotKnowledgeDir("ops-bot", {
+      soulMd: "# SOUL\nYou are Ops Bot Beta.\n",
+    });
+
+    const ctxA = registry.compileTurnContext({
+      slug: "dev-bot",
+      skillPacks: ["dev-pack"],
+      enabledSkills: [],
+    });
+    const ctxB = registry.compileTurnContext({
+      slug: "ops-bot",
+      enabledSkills: ["global-ops"],
+    });
+
+    // Strict per-Bot SOUL isolation
+    expect(ctxA.soulMd).toContain("Dev Bot Alpha");
+    expect(ctxA.soulMd).not.toContain("Ops Bot Beta");
+    expect(ctxB.soulMd).toContain("Ops Bot Beta");
+    expect(ctxB.soulMd).not.toContain("Dev Bot Alpha");
+
+    // Merged INVARIANTS with Bot overriding Global matching ID
+    expect(ctxA.invariants.find((e) => e.id === "inv-no-secrets")?.rule).toContain("Bot Alpha stricter");
+    expect(ctxA.invariants.some((e) => e.id === "inv-dev")).toBe(true);
+    expect(ctxB.invariants.some((e) => e.id === "inv-dev")).toBe(false);
+
+    // Filtered skill indices + precedence (Bot Private > Global > External)
+    expect(ctxA.skillIndex.map((s) => s.name)).toEqual(["ext-shared", "override-me"]);
+    expect(ctxA.skillIndex.find((s) => s.name === "override-me")?.source).toBe("bot");
+    expect(ctxA.skillIndex.find((s) => s.name === "ext-shared")?.references).toEqual([
+      "references/ci.md",
+    ]);
+    expect(ctxB.skillIndex.map((s) => s.name)).toEqual(["global-ops"]);
+
+    // On-demand skill + references/*.md loading + path traversal rejection
+    const loadedExt = registry.loadSkill("ext-shared", { slug: "dev-bot" });
+    expect(loadedExt?.references).toEqual(["references/ci.md"]);
+    const loadedRef = registry.loadSkillReference("ext-shared", "references/ci.md", { slug: "dev-bot" });
+    expect(loadedRef?.content).toContain("Always verify exit codes");
+    expect(registry.loadSkillReference("ext-shared", "../../etc/passwd", { slug: "dev-bot" })).toBeNull();
+
+    // Pure-Chinese bot_blueprint draft does NOT crash with INVALID_SKILL_NAME
+    const cnSlug = toBotSlug("架构评审专家");
+    expect(cnSlug).toMatch(/^bot_[a-f0-9]{8}$/);
+    const appliedBp = await registry.applyApprovedDraft({
+      id: "draft-cn-bp",
+      kind: "bot_blueprint",
+      sourceSession: "sess-1",
+      title: "架构评审专家",
+      contentMd: [
+        "---",
+        "name: 架构评审专家",
+        "permissionPolicy: L0",
+        "skillPacks:",
+        "  - dev-pack",
+        "---",
+        "# SOUL",
+        "你是一名只读架构评审专家。",
+      ].join("\n"),
+      status: "approved",
+      createdAt: Date.now(),
+    });
+    expect(appliedBp.relativePath).toBe(`bots/${cnSlug}/SOUL.md`);
+    expect(appliedBp.botBlueprint?.name).toBe("架构评审专家");
+    expect(appliedBp.botBlueprint?.permissionPolicy).toBe("L0");
+    expect(existsSync(appliedBp.filePath)).toBe(true);
+  });
+
+  it("extracts explicit ## Friction blocks only, deduplicates similar proposals, promotes with Git commit, and supports git revert", async () => {
     const dir = makeRepoDir();
     const repo = new KnowledgeRepository(dir);
     await repo.init();
+
+    // Ordinary prose mentioning "Friction" without explicit `## Friction` heading MUST NOT trigger
+    expect(hasExplicitFrictionHeading("Let's reduce developer Friction in onboarding.")).toBe(false);
+    expect(extractFrictionEntries("Discussion about Friction without heading", "sess-0")).toEqual([]);
 
     const turnOutput = [
       "任务已完成，以下是经验总结：",
@@ -89,8 +256,13 @@ describe("@nous/knowledge four-layer anti-entropy system", () => {
       createdAt: Date.now(),
     });
 
-    expect(applied.relativePath).toBe("skills/git-racy-index-fix/SKILL.md");
+    expect(applied.relativePath).toBe("global/skills/git-racy-index-fix/SKILL.md");
     expect(existsSync(applied.filePath)).toBe(true);
+
+    // Dedup check against existing installed skill -> matches existing_skill
+    const dupMatch = findSimilarSkillOrDraft(frictions[0]!, repo.listSkillIndex(), []);
+    expect(dupMatch?.kind).toBe("existing_skill");
+    expect(dupMatch?.name).toBe("git-racy-index-fix");
 
     // Progressive disclosure: index shows summary only; loadSkill returns full body on demand
     const ctx = repo.compileTurnContext();

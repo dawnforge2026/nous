@@ -97,6 +97,7 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     dbPath: resolve(opts.dbPath ?? profileCfg?.paths.dbPath ?? join(homedir(), ".nous", "hub.sqlite")),
     artifactDir: profileCfg?.paths.artifactDir,
     knowledgeDir: profileCfg?.paths.knowledgeDir,
+    externalSkillDirs: profileCfg?.knowledge.externalSkillDirs,
     nonOwnerMode: profileCfg?.channels.nonOwnerMode,
     apiToken,
     allowedOrigins: profileCfg?.hub.allowedOrigins,
@@ -514,20 +515,33 @@ export function buildCli(): Command {
     .requiredOption("--provider <provider>")
     .requiredOption("--model <model>")
     .requiredOption("--home <dir>")
+    .option("--slug <slug>", "Optional isolated knowledge directory slug (bots/<slug>)")
+    .option("--skills <csv>", "Comma-separated enabled skill names")
+    .option("--skill-packs <csv>", "Comma-separated enabled skill pack names")
     .option("--effort <effort>", "low|medium|high|xhigh", "medium")
     .option("--policy <level>", "L0|L1|L2", "L1")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const splitCsv = (val?: string) =>
+        val
+          ? val
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
       const res = await hubApi("/api/v1/bots", {
         method: "POST",
         body: JSON.stringify({
           name: opts.name,
+          slug: opts.slug,
           defaultNodeId: opts.node,
           defaultProvider: opts.provider,
           defaultModel: opts.model,
           defaultEffort: opts.effort,
           permissionPolicy: opts.policy,
           homeDir: resolve(opts.home),
+          enabledSkills: splitCsv(opts.skills),
+          skillPacks: splitCsv(opts.skillPacks),
         }),
       });
       printOut(res, g.json);
@@ -539,12 +553,18 @@ export function buildCli(): Command {
     .requiredOption("--bot <botId>")
     .option("--node <nodeId>")
     .option("--entity <key>")
+    .option("--worktree <id>", "Managed worktree ID to enable automatic per-turn checkpoints")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
         await hubApi("/api/v1/sessions", {
           method: "POST",
-          body: JSON.stringify({ botId: opts.bot, nodeId: opts.node, entityKey: opts.entity }),
+          body: JSON.stringify({
+            botId: opts.bot,
+            nodeId: opts.node,
+            entityKey: opts.entity,
+            worktreeId: opts.worktree,
+          }),
         }),
         g.json,
       );
@@ -683,15 +703,27 @@ export function buildCli(): Command {
       printOut(await hubApi(`/api/v1/search?q=${encodeURIComponent(query)}`), g.json);
     });
 
-  const knowledgeCmd = program.command("knowledge").description("Inspect four-layer knowledge repository");
-  knowledgeCmd.command("context").action(async () => {
-    const g = program.opts<{ hub: string; json: boolean }>();
-    printOut(await hubApi("/api/v1/knowledge/context"), g.json);
-  });
-  knowledgeCmd.command("skill <name>").action(async (name: string) => {
-    const g = program.opts<{ hub: string; json: boolean }>();
-    printOut(await hubApi(`/api/v1/knowledge/skills/${encodeURIComponent(name)}`), g.json);
-  });
+  const knowledgeCmd = program.command("knowledge").description("Inspect three-layer knowledge registry");
+  knowledgeCmd
+    .command("context")
+    .option("--bot <botId>", "Compile per-Bot isolated SOUL/INVARIANTS/skills context")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const qs = opts.bot ? `?botId=${encodeURIComponent(opts.bot)}` : "";
+      printOut(await hubApi(`/api/v1/knowledge/context${qs}`), g.json);
+    });
+  knowledgeCmd
+    .command("skill <name>")
+    .option("--bot <botId>", "Resolve skill in the context of a specific Bot")
+    .option("--ref <refPath>", "Read an on-demand reference file inside the skill (e.g. references/guide.md)")
+    .action(async (name: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const params = new URLSearchParams();
+      if (opts.bot) params.set("botId", opts.bot);
+      if (opts.ref) params.set("reference", opts.ref);
+      const qs = params.toString() ? `?${params.toString()}` : "";
+      printOut(await hubApi(`/api/v1/knowledge/skills/${encodeURIComponent(name)}${qs}`), g.json);
+    });
 
   const draftsCmd = program.command("drafts").description("Review and promote self-distilled knowledge drafts");
   draftsCmd
@@ -826,6 +858,62 @@ export function buildCli(): Command {
             worktreePath: resolve(opts.worktree),
             targetTurnIndex: Number(opts.turn),
             refName: opts.ref,
+          }),
+        }),
+        g.json,
+      );
+    });
+
+  const wtCmd = program.command("worktree").description("Manage isolated Git worktrees on connected nodes");
+  wtCmd
+    .command("create")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--repo <dir>", "Absolute path to the base Git repository")
+    .requiredOption("--worktree <dir>", "Target path for the new Git worktree")
+    .requiredOption("--branch <branch>", "Branch name to create for the worktree")
+    .option("--base <ref>", "Optional base ref (defaults to HEAD)")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/worktrees`, {
+          method: "POST",
+          body: JSON.stringify({
+            repoPath: resolve(opts.repo),
+            worktreePath: resolve(opts.worktree),
+            branch: opts.branch,
+            baseRef: opts.base,
+          }),
+        }),
+        g.json,
+      );
+    });
+  wtCmd
+    .command("list")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--repo <dir>", "Absolute path to the base Git repository")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const qs = new URLSearchParams({ repoPath: resolve(opts.repo) }).toString();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/worktrees?${qs}`),
+        g.json,
+      );
+    });
+  wtCmd
+    .command("remove")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--repo <dir>", "Absolute path to the base Git repository")
+    .requiredOption("--worktree <dir>", "Absolute path of the worktree to remove")
+    .option("--force", "Force removal even if dirty", false)
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/worktrees`, {
+          method: "DELETE",
+          body: JSON.stringify({
+            repoPath: resolve(opts.repo),
+            worktreePath: resolve(opts.worktree),
+            force: Boolean(opts.force),
           }),
         }),
         g.json,

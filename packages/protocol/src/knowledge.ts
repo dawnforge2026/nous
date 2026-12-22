@@ -39,6 +39,8 @@ export const SkillIndexEntrySchema = z.object({
   name: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
   description: z.string().min(1),
   path: z.string().min(1),
+  source: z.enum(["bot", "global", "external"]).optional(),
+  references: z.array(z.string()).optional(),
 });
 export type SkillIndexEntry = z.infer<typeof SkillIndexEntrySchema>;
 

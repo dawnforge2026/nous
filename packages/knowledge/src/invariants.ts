@@ -2,7 +2,8 @@ import { InvariantEntrySchema, type InvariantEntry } from "@nous/protocol";
 import { assertNoSecrets, KnowledgeGuardError } from "./secret-guard.js";
 
 export const MAX_INVARIANTS_COUNT = 30;
-export const MAX_INVARIANTS_BYTES = 2048;
+/** Raised to 4096 UTF-8 bytes so 30 concise Chinese invariants fit without artificial truncation. */
+export const MAX_INVARIANTS_BYTES = 4096;
 
 const INVARIANT_LINE_RE = /^-\s+\[([a-zA-Z0-9._-]+)\]\s+\(verified_at:\s*(\d{4}-\d{2}-\d{2})\)\s+(.+)$/;
 const BULLET_LINE_RE = /^-\s+(.+)$/;
@@ -15,7 +16,7 @@ export interface ParsedInvariants {
 /**
  * Parses and strictly validates INVARIANTS.md:
  * - Hard cap: <= 30 entries
- * - Hard cap: <= 2048 UTF-8 bytes
+ * - Hard cap: <= 4096 UTF-8 bytes
  * - Every bullet entry MUST carry `(verified_at: YYYY-MM-DD)`
  * - Zero secrets permitted
  */
@@ -78,7 +79,7 @@ export function formatInvariantsMarkdown(entries: InvariantEntry[]): string {
 /**
  * Merges a proposed invariant markdown snippet (one or more `- [id] (verified_at: YYYY-MM-DD) ...` lines)
  * into an existing INVARIANTS.md document, replacing matching IDs or appending new ones,
- * and enforcing the 30-entry / 2KB hard guard before returning.
+ * and enforcing the 30-entry / 4KB hard guard before returning.
  */
 export function mergeInvariantSnippet(
   existingMarkdown: string,
@@ -106,4 +107,28 @@ export function mergeInvariantSnippet(
     entries: merged,
     byteSize: Buffer.byteLength(markdown, "utf-8"),
   };
+}
+
+/**
+ * Overlays Bot-private invariants on top of Global invariants.
+ * When both define the same `id`, the Bot-private rule overrides the Global rule.
+ */
+export function mergeInvariantLayers(
+  globalEntries: InvariantEntry[],
+  botEntries: InvariantEntry[],
+): { entries: InvariantEntry[]; markdown: string } {
+  const byId = new Map<string, InvariantEntry>();
+  for (const e of globalEntries) {
+    byId.set(e.id, e);
+  }
+  for (const e of botEntries) {
+    byId.set(e.id, e);
+  }
+  const entries = [...byId.values()];
+  const header = "# INVARIANTS\n\n";
+  const body = entries
+    .map((e) => `- [${e.id}] (verified_at: ${e.verifiedAt}) ${e.rule.trim()}`)
+    .join("\n");
+  const markdown = body ? `${header}${body}\n` : header;
+  return { entries, markdown };
 }

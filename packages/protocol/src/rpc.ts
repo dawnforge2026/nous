@@ -59,6 +59,8 @@ export const RunTurnParamsSchema = z.object({
   effort: EffortLevelSchema.default("medium"),
   nativeSessionRef: z.string().optional(),
   cwd: z.string().min(1),
+  /** Non-empty ONLY when this session is explicitly bound to a managed Git worktree. */
+  worktreeId: z.string().min(1).optional(),
   systemPrompt: z.string().optional(),
   userPrompt: z.string(),
   artifacts: z.array(ArtifactRefSchema).default([]),
@@ -103,6 +105,28 @@ export const HostExecParamsSchema = z.object({
   useSandbox: z.boolean().default(true),
 });
 export type HostExecParams = z.infer<typeof HostExecParamsSchema>;
+
+export const WorktreeCreateParamsSchema = z.object({
+  repoPath: z.string().min(1),
+  worktreePath: z.string().min(1),
+  branch: z.string().min(1),
+  baseRef: z.string().min(1).optional(),
+  sparsePaths: z.array(z.string().min(1)).optional(),
+  includePaths: z.array(z.string().min(1)).optional(),
+});
+export type WorktreeCreateParams = z.infer<typeof WorktreeCreateParamsSchema>;
+
+export const WorktreeRemoveParamsSchema = z.object({
+  repoPath: z.string().min(1),
+  worktreePath: z.string().min(1),
+  force: z.boolean().default(false),
+});
+export type WorktreeRemoveParams = z.infer<typeof WorktreeRemoveParamsSchema>;
+
+export const WorktreeListParamsSchema = z.object({
+  repoPath: z.string().min(1),
+});
+export type WorktreeListParams = z.infer<typeof WorktreeListParamsSchema>;
 
 export const WorktreeCheckpointParamsSchema = z.object({
   sessionId: z.string().min(1),
@@ -198,6 +222,9 @@ export const RpcMethodSchemas = {
   "policy.approval_request": ApprovalRequestSchema,
   "policy.approval_resolve": ApprovalResolutionSchema,
   "host.exec": HostExecParamsSchema,
+  "worktree.create": WorktreeCreateParamsSchema,
+  "worktree.remove": WorktreeRemoveParamsSchema,
+  "worktree.list": WorktreeListParamsSchema,
   "worktree.checkpoint": WorktreeCheckpointParamsSchema,
   "worktree.checkpoints": WorktreeCheckpointsListParamsSchema,
   "worktree.diff": WorktreeDiffParamsSchema,

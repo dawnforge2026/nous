@@ -50,6 +50,7 @@ describe("@nous/cli", () => {
       "cron",
       "observatory",
       "timemachine",
+      "worktree",
       "pty",
       "browser",
     ]) {
@@ -60,6 +61,7 @@ describe("@nous/cli", () => {
     expect(CLI_SKILLS_MANUAL).toContain("nous skills install");
     expect(CLI_SKILLS_MANUAL).toContain("nous browser lease");
     expect(CLI_SKILLS_MANUAL).toContain("nous pty list|run|read|write|kill");
+    expect(CLI_SKILLS_MANUAL).toContain("nous worktree create|list|remove");
     expect(CLI_SKILLS_MANUAL).toContain("nous timemachine checkpoints|diff|rollback");
     expect(CLI_SKILLS_MANUAL).toContain("nous observatory status");
   });
