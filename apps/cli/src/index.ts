@@ -620,7 +620,7 @@ export function buildCli(): Command {
     printOut(await apiJson(g.hub, `/api/v1/cron/${encodeURIComponent(id)}`, { method: "DELETE" }), g.json);
   });
 
-  // ---------- Phase 3/4 First-Class Domain Commands (100% Hub API Coverage for External AIs) ----------
+  // ---------- Observatory, Time Machine, Persistent PTY & Remote Browser Commands ----------
 
   const obsCmd = program.command("observatory").description("Read direct Hub SQLite telemetry and compact cold data");
   obsCmd.command("status").action(async () => {
