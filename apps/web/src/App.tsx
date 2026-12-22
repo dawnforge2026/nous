@@ -1,0 +1,315 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  Activity,
+  Globe,
+  History,
+  MessageSquare,
+  Moon,
+  RefreshCw,
+  Sun,
+  Terminal,
+} from "lucide-react";
+import {
+  defaultHubBaseUrl,
+  hubFetch,
+  toWsUrl,
+  type BotSummary,
+  type NodeSummary,
+  type ObservatoryOverview,
+  type SessionSummary,
+  type SkillDraftRecord,
+} from "./lib/api.js";
+import { BrowserTakeoverView } from "./views/BrowserTakeoverView.js";
+import { ObservatoryView } from "./views/ObservatoryView.js";
+import { SessionsView } from "./views/SessionsView.js";
+import { TerminalView } from "./views/TerminalView.js";
+import { TimeMachineView } from "./views/TimeMachineView.js";
+
+type NavTab = "sessions" | "timemachine" | "terminal" | "browser" | "observatory";
+
+const TAB_META: Record<NavTab, { label: string; title: string; subtitle: string }> = {
+  sessions: {
+    label: "Sessions",
+    title: "Sessions · Live Conversation & L2 Approvals",
+    subtitle: "实时流式对话、模型热切、工具调用时间轴与 L2 同步审批",
+  },
+  timemachine: {
+    label: "Time Machine",
+    title: "Turn Diff & Edit from Here",
+    subtitle: "独立临时索引 Hidden Git Refs 按轮对比与工作区原子回滚",
+  },
+  terminal: {
+    label: "Live Terminal",
+    title: "Live Terminal · herdr-core Persistent PTY",
+    subtitle: "跨机挂载各节点 herdr-core (hc) 持久终端与构建进程",
+  },
+  browser: {
+    label: "Browser Takeover",
+    title: "Browser Takeover · agent-browser Live Stream",
+    subtitle: "单 Profile 多 Tab 租约、真 Ack 背压实时画布、中文 IME 与验证码一键粘贴",
+  },
+  observatory: {
+    label: "Observatory",
+    title: "Native Observatory & Knowledge Queue",
+    subtitle: "直读 Hub SQLite 事件表 · 零外部爬虫 · 三端节点能力矩阵与知识自进化审批",
+  },
+};
+
+export function App() {
+  const [tab, setTab] = useState<NavTab>("sessions");
+  const [theme, setTheme] = useState<"light" | "dark">("light");
+  const [hubUrl, setHubUrl] = useState<string>(defaultHubBaseUrl);
+  const [wsConnected, setWsConnected] = useState(false);
+
+  const [nodes, setNodes] = useState<NodeSummary[]>([]);
+  const [bots, setBots] = useState<BotSummary[]>([]);
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [overview, setOverview] = useState<ObservatoryOverview | null>(null);
+  const [drafts, setDrafts] = useState<SkillDraftRecord[]>([]);
+
+  const [liveTextBySession, setLiveTextBySession] = useState<Record<string, string>>({});
+  const [liveThinkingBySession, setLiveThinkingBySession] = useState<Record<string, string>>({});
+  const [eventTick, setEventTick] = useState(0);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+  }, [theme]);
+
+  const refreshAll = useCallback(async () => {
+    try {
+      const [nRes, bRes, sRes, oRes, dRes] = await Promise.all([
+        hubFetch<{ nodes: NodeSummary[] }>(hubUrl, "/api/v1/nodes"),
+        hubFetch<{ bots: BotSummary[] }>(hubUrl, "/api/v1/bots"),
+        hubFetch<{ sessions: SessionSummary[] }>(hubUrl, "/api/v1/sessions"),
+        hubFetch<ObservatoryOverview>(hubUrl, "/api/v1/observatory"),
+        hubFetch<{ drafts: SkillDraftRecord[] }>(hubUrl, "/api/v1/drafts"),
+      ]);
+      setNodes(nRes.nodes);
+      setBots(bRes.bots);
+      setSessions(sRes.sessions);
+      setOverview(oRes);
+      setDrafts(dRes.drafts);
+      setSelectedSessionId((prev) => prev ?? sRes.sessions[0]?.id ?? null);
+    } catch {
+      // Hub may be restarting or unreachable
+    }
+  }, [hubUrl]);
+
+  useEffect(() => {
+    void refreshAll();
+  }, [refreshAll]);
+
+  // Live Hub /ws/ui subscription for hot ephemeral deltas & durable state transitions
+  useEffect(() => {
+    let closed = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      ws = new WebSocket(toWsUrl(hubUrl, "/ws/ui"));
+      ws.onopen = () => setWsConnected(true);
+      ws.onclose = () => {
+        setWsConnected(false);
+        if (!closed) {
+          reconnectTimer = window.setTimeout(connect, 2000);
+        }
+      };
+      ws.onmessage = (msg) => {
+        try {
+          const parsed = JSON.parse(String(msg.data)) as {
+            scope: string;
+            event: {
+              sessionId?: string;
+              kind?: string;
+              delta?: { type?: string; text?: string };
+              event?: { type?: string; text?: string };
+            };
+          };
+          if (parsed.scope === "ephemeral" && parsed.event?.sessionId) {
+            const sid = parsed.event.sessionId;
+            const inner = parsed.event.delta ?? parsed.event.event;
+            if (inner?.type === "text_delta" && inner.text) {
+              setLiveTextBySession((prev) => ({ ...prev, [sid]: (prev[sid] ?? "") + inner.text }));
+            } else if (inner?.type === "thinking_delta" && inner.text) {
+              setLiveThinkingBySession((prev) => ({
+                ...prev,
+                [sid]: (prev[sid] ?? "") + inner.text,
+              }));
+            }
+          } else if (parsed.scope === "durable") {
+            const sid = parsed.event?.sessionId;
+            if (sid && (parsed.event.kind === "assistant_final" || parsed.event.kind === "error" || parsed.event.kind === "cancelled")) {
+              setLiveTextBySession((prev) => {
+                const next = { ...prev };
+                delete next[sid];
+                return next;
+              });
+              setLiveThinkingBySession((prev) => {
+                const next = { ...prev };
+                delete next[sid];
+                return next;
+              });
+            }
+            setEventTick((t) => t + 1);
+            void refreshAll();
+          }
+        } catch {
+          // ignore non-JSON frame
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      ws?.close();
+    };
+  }, [hubUrl, refreshAll]);
+
+  const awaitingCount = sessions.filter((s) => s.status === "awaiting_approval").length;
+  const proposedDrafts = drafts.filter((d) => d.status === "proposed").length;
+  const onlineNodes = nodes.filter((n) => n.status === "online").length;
+
+  const meta = TAB_META[tab];
+
+  return (
+    <div className="app-shell">
+      <aside className="nav-rail" aria-label="Primary navigation">
+        <div className="brand-header">
+          <div className="brand-mark">
+            <div className="brand-glyph">N</div>
+            <div>
+              <div className="brand-title">Nous</div>
+              <span className="brand-sub">Agent OS v0.3</span>
+            </div>
+          </div>
+          <button
+            id="theme-toggle-btn"
+            className="btn btn-sm"
+            aria-label="Toggle light/dark theme"
+            onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+          >
+            {theme === "light" ? <Moon size={14} /> : <Sun size={14} />}
+          </button>
+        </div>
+
+        <nav className="nav-list">
+          <button
+            id="nav-sessions"
+            className={`nav-item ${tab === "sessions" ? "active" : ""}`}
+            onClick={() => setTab("sessions")}
+          >
+            <span className="nav-item-left">
+              <MessageSquare size={15} /> {TAB_META.sessions.label}
+            </span>
+            {awaitingCount > 0 && <span className="nav-badge">{awaitingCount}</span>}
+          </button>
+          <button
+            id="nav-timemachine"
+            className={`nav-item ${tab === "timemachine" ? "active" : ""}`}
+            onClick={() => setTab("timemachine")}
+          >
+            <span className="nav-item-left">
+              <History size={15} /> {TAB_META.timemachine.label}
+            </span>
+          </button>
+          <button
+            id="nav-terminal"
+            className={`nav-item ${tab === "terminal" ? "active" : ""}`}
+            onClick={() => setTab("terminal")}
+          >
+            <span className="nav-item-left">
+              <Terminal size={15} /> {TAB_META.terminal.label}
+            </span>
+          </button>
+          <button
+            id="nav-browser"
+            className={`nav-item ${tab === "browser" ? "active" : ""}`}
+            onClick={() => setTab("browser")}
+          >
+            <span className="nav-item-left">
+              <Globe size={15} /> {TAB_META.browser.label}
+            </span>
+          </button>
+          <button
+            id="nav-observatory"
+            className={`nav-item ${tab === "observatory" ? "active" : ""}`}
+            onClick={() => setTab("observatory")}
+          >
+            <span className="nav-item-left">
+              <Activity size={15} /> {TAB_META.observatory.label}
+            </span>
+            {proposedDrafts > 0 && <span className="nav-badge">{proposedDrafts}</span>}
+          </button>
+        </nav>
+
+        <div className="rail-footer">
+          <div className="connection-pill">
+            <span className={`dot ${wsConnected ? "ok" : "warn"}`} />
+            <span>
+              Hub {wsConnected ? "Live" : "Reconnecting"} · {onlineNodes}/{nodes.length} nodes
+            </span>
+          </div>
+          <input
+            id="hub-url-input"
+            aria-label="Hub base URL"
+            className="input mono"
+            style={{ fontSize: 11.5 }}
+            value={hubUrl}
+            onChange={(e) => setHubUrl(e.target.value)}
+          />
+        </div>
+      </aside>
+
+      <main className="workspace">
+        <header className="topbar">
+          <div className="topbar-title-group">
+            <h1 className="topbar-title">{meta.title}</h1>
+            <p className="topbar-subtitle">{meta.subtitle}</p>
+          </div>
+          <div className="topbar-actions">
+            <button id="global-refresh-btn" className="btn btn-sm" onClick={() => void refreshAll()}>
+              <RefreshCw size={13} /> Sync
+            </button>
+          </div>
+        </header>
+
+        <section className="view-scroll">
+          {tab === "sessions" && (
+            <SessionsView
+              hubUrl={hubUrl}
+              bots={bots}
+              sessions={sessions}
+              selectedSessionId={selectedSessionId}
+              onSelectSession={setSelectedSessionId}
+              onRefresh={() => void refreshAll()}
+              liveTextBySession={liveTextBySession}
+              liveThinkingBySession={liveThinkingBySession}
+              eventTick={eventTick}
+            />
+          )}
+          {tab === "timemachine" && (
+            <TimeMachineView
+              hubUrl={hubUrl}
+              sessions={sessions}
+              selectedSessionId={selectedSessionId}
+            />
+          )}
+          {tab === "terminal" && <TerminalView hubUrl={hubUrl} nodes={nodes} />}
+          {tab === "browser" && <BrowserTakeoverView hubUrl={hubUrl} nodes={nodes} />}
+          {tab === "observatory" && (
+            <ObservatoryView
+              hubUrl={hubUrl}
+              overview={overview}
+              drafts={drafts}
+              onRefresh={() => void refreshAll()}
+            />
+          )}
+        </section>
+      </main>
+    </div>
+  );
+}

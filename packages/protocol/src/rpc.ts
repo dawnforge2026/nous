@@ -6,6 +6,13 @@ import {
   NodeCapabilitiesSchema,
   PlatformSchema,
 } from "./common.js";
+import {
+  BrowserActionParamsSchema,
+  BrowserInputEventSchema,
+  BrowserLeaseRequestSchema,
+  BrowserSsoProbeParamsSchema,
+  BrowserStreamStartParamsSchema,
+} from "./browser.js";
 import { CanonicalTurnEventSchema } from "./events.js";
 import { McpServerConfigSchema } from "./knowledge.js";
 import { ApprovalRequestSchema, ApprovalResolutionSchema, PermissionLevelSchema } from "./policy.js";
@@ -106,10 +113,71 @@ export const WorktreeCheckpointParamsSchema = z.object({
 export type WorktreeCheckpointParams = z.infer<typeof WorktreeCheckpointParamsSchema>;
 
 export const BrowserStreamAckSchema = z.object({
-  sessionId: z.string().min(1),
+  sessionId: z.string().min(1).optional(),
+  profileId: z.string().min(1).optional(),
   seq: z.number().int().nonnegative(),
 });
 export type BrowserStreamAck = z.infer<typeof BrowserStreamAckSchema>;
+
+export const BrowserStreamInputRpcSchema = z.object({
+  profileId: z.string().min(1),
+  event: BrowserInputEventSchema,
+});
+export type BrowserStreamInputRpc = z.infer<typeof BrowserStreamInputRpcSchema>;
+
+export const BrowserReleaseParamsSchema = z.object({
+  leaseId: z.string().min(1),
+});
+export type BrowserReleaseParams = z.infer<typeof BrowserReleaseParamsSchema>;
+
+export const BrowserStreamStopParamsSchema = z.object({
+  profileId: z.string().min(1),
+});
+export type BrowserStreamStopParams = z.infer<typeof BrowserStreamStopParamsSchema>;
+
+export const WorktreeCheckpointsListParamsSchema = z.object({
+  sessionId: z.string().min(1),
+  worktreePath: z.string().min(1),
+});
+export type WorktreeCheckpointsListParams = z.infer<typeof WorktreeCheckpointsListParamsSchema>;
+
+export const WorktreeDiffParamsSchema = z.object({
+  worktreePath: z.string().min(1),
+  fromRef: z.string().min(1),
+  toRef: z.string().min(1),
+});
+export type WorktreeDiffParams = z.infer<typeof WorktreeDiffParamsSchema>;
+
+export const WorktreeRestoreParamsSchema = z.object({
+  worktreePath: z.string().min(1),
+  refName: z.string().min(1),
+});
+export type WorktreeRestoreParams = z.infer<typeof WorktreeRestoreParamsSchema>;
+
+export const PtyRunParamsSchema = z.object({
+  name: z.string().min(1),
+  cwd: z.string().min(1),
+  command: z.array(z.string().min(1)).min(1),
+});
+export type PtyRunParams = z.infer<typeof PtyRunParamsSchema>;
+
+export const PtyReadParamsSchema = z.object({
+  name: z.string().min(1),
+  lines: z.number().int().positive().max(2000).default(120),
+});
+export type PtyReadParams = z.infer<typeof PtyReadParamsSchema>;
+
+export const PtyWriteParamsSchema = z.object({
+  name: z.string().min(1),
+  text: z.string(),
+  enter: z.boolean().default(true),
+});
+export type PtyWriteParams = z.infer<typeof PtyWriteParamsSchema>;
+
+export const PtyKillParamsSchema = z.object({
+  name: z.string().min(1),
+});
+export type PtyKillParams = z.infer<typeof PtyKillParamsSchema>;
 
 export const RpcFrameSchema = z.object({
   jsonrpc: z.literal("2.0"),
@@ -131,7 +199,21 @@ export const RpcMethodSchemas = {
   "policy.approval_resolve": ApprovalResolutionSchema,
   "host.exec": HostExecParamsSchema,
   "worktree.checkpoint": WorktreeCheckpointParamsSchema,
+  "worktree.checkpoints": WorktreeCheckpointsListParamsSchema,
+  "worktree.diff": WorktreeDiffParamsSchema,
+  "worktree.restore": WorktreeRestoreParamsSchema,
+  "pty.run": PtyRunParamsSchema,
+  "pty.read": PtyReadParamsSchema,
+  "pty.write": PtyWriteParamsSchema,
+  "pty.kill": PtyKillParamsSchema,
+  "browser.acquire": BrowserLeaseRequestSchema,
+  "browser.action": BrowserActionParamsSchema,
+  "browser.release": BrowserReleaseParamsSchema,
+  "browser.sso_probe": BrowserSsoProbeParamsSchema,
+  "browser.stream_start": BrowserStreamStartParamsSchema,
+  "browser.stream_stop": BrowserStreamStopParamsSchema,
   "browser.stream_ack": BrowserStreamAckSchema,
+  "browser.stream_input": BrowserStreamInputRpcSchema,
 } as const;
 
 export type RpcMethodName = keyof typeof RpcMethodSchemas;

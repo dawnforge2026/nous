@@ -99,11 +99,13 @@ export function buildCli(): Command {
     .option("--host <host>", "Bind host", "127.0.0.1")
     .option("--port <port>", "Bind port", "8787")
     .option("--db <path>", "SQLite WAL database path", join(homedir(), ".nous", "hub.sqlite"))
+    .option("--web-dist <dir>", "Optional built Web PWA dist directory to serve statically")
     .action(async (opts) => {
       const hub = new HubServer({
         host: opts.host,
         port: Number(opts.port),
         dbPath: resolve(opts.db),
+        webDistDir: opts.webDist ? resolve(opts.webDist) : undefined,
       });
       const info = await hub.start();
       console.log(JSON.stringify({ status: "hub_started", ...info }));
@@ -121,12 +123,14 @@ export function buildCli(): Command {
     .option("--port <port>", "Bind port", "8787")
     .option("--node-id <id>", "Local node id", "node-local")
     .option("--db <path>", "SQLite WAL database path", join(homedir(), ".nous", "hub.sqlite"))
+    .option("--web-dist <dir>", "Optional built Web PWA dist directory to serve statically")
     .action(async (opts) => {
       const dataDir = join(homedir(), ".nous");
       const hub = new HubServer({
         host: opts.host,
         port: Number(opts.port),
         dbPath: resolve(opts.db),
+        webDistDir: opts.webDist ? resolve(opts.webDist) : undefined,
       });
       const info = await hub.start();
       const agent = new NodeAgent({

@@ -1,0 +1,17 @@
+{
+  "name": "Nous Agent OS",
+  "short_name": "Nous",
+  "description": "Local-first multi-machine AI Agent OS control plane & browser takeover cockpit.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F7F6F3",
+  "theme_color": "#18181B",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

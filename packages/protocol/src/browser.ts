@@ -1,0 +1,145 @@
+import { z } from "zod";
+import { NodeCapabilitiesSchema, PlatformSchema } from "./common.js";
+
+export const BrowserTabLeaseSchema = z.object({
+  leaseId: z.string().min(1),
+  profileId: z.string().min(1),
+  sessionId: z.string().min(1),
+  tabIndex: z.number().int().nonnegative(),
+  url: z.string().optional(),
+  createdAt: z.number().int().positive(),
+});
+export type BrowserTabLease = z.infer<typeof BrowserTabLeaseSchema>;
+
+export const BrowserLeaseRequestSchema = z.object({
+  profileId: z.string().min(1),
+  sessionId: z.string().min(1),
+  initialUrl: z.string().url().optional(),
+  allowedDomains: z.array(z.string()).default([]),
+});
+export type BrowserLeaseRequest = z.infer<typeof BrowserLeaseRequestSchema>;
+
+export const BrowserActionParamsSchema = z.object({
+  leaseId: z.string().min(1),
+  action: z.enum(["open", "snapshot", "click", "fill", "get_text", "errors", "insert_text", "screenshot"]),
+  target: z.string().optional(),
+  value: z.string().optional(),
+  observe: z.boolean().default(true),
+  delta: z.boolean().default(false),
+});
+export type BrowserActionParams = z.infer<typeof BrowserActionParamsSchema>;
+
+export const BrowserSsoProbeParamsSchema = z.object({
+  profileId: z.string().min(1),
+  checkUrl: z.string().url(),
+  /** If final URL matches this substring/pattern (e.g. '/login' or 'sso.'), mark as expired. */
+  loginUrlPattern: z.string().default("login"),
+  /** Optional text/selector expected when authenticated. */
+  expectedSelector: z.string().optional(),
+});
+export type BrowserSsoProbeParams = z.infer<typeof BrowserSsoProbeParamsSchema>;
+
+export const BrowserSsoHealthSchema = z.object({
+  profileId: z.string().min(1),
+  status: z.enum(["healthy", "expired", "error"]),
+  currentUrl: z.string().optional(),
+  checkedAt: z.number().int().positive(),
+  detail: z.string().optional(),
+});
+export type BrowserSsoHealth = z.infer<typeof BrowserSsoHealthSchema>;
+
+export const BrowserStreamFrameSchema = z.object({
+  type: z.literal("frame"),
+  profileId: z.string().min(1),
+  seq: z.number().int().nonnegative(),
+  data: z.string().min(1),
+  mimeType: z.string().default("image/jpeg"),
+  metadata: z.object({
+    deviceWidth: z.number().positive(),
+    deviceHeight: z.number().positive(),
+    timestampMs: z.number().int().positive().optional(),
+  }),
+});
+export type BrowserStreamFrame = z.infer<typeof BrowserStreamFrameSchema>;
+
+export const BrowserInputEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("input_mouse"),
+    eventType: z.enum(["mousePressed", "mouseReleased", "mouseMoved", "mouseWheel"]),
+    x: z.number(),
+    y: z.number(),
+    button: z.enum(["left", "right", "middle", "none"]).optional(),
+    clickCount: z.number().int().nonnegative().optional(),
+    deltaX: z.number().optional(),
+    deltaY: z.number().optional(),
+  }),
+  z.object({
+    type: z.literal("input_keyboard"),
+    eventType: z.enum(["keyDown", "keyUp", "char"]),
+    key: z.string().optional(),
+    code: z.string().optional(),
+    text: z.string().optional(),
+    modifiers: z.number().int().nonnegative().optional(),
+  }),
+  z.object({
+    type: z.literal("input_touch"),
+    eventType: z.enum(["touchStart", "touchMove", "touchEnd"]),
+    touchPoints: z.array(z.object({ x: z.number(), y: z.number() })),
+  }),
+  z.object({
+    type: z.literal("insert_text"),
+    text: z.string(),
+  }),
+]);
+export type BrowserInputEvent = z.infer<typeof BrowserInputEventSchema>;
+
+export const BrowserStreamStartParamsSchema = z.object({
+  profileId: z.string().min(1),
+  maxFps: z.number().int().min(1).max(30).default(15),
+});
+export type BrowserStreamStartParams = z.infer<typeof BrowserStreamStartParamsSchema>;
+
+export const ObservatoryToolStatSchema = z.object({
+  toolName: z.string(),
+  calls: z.number().int().nonnegative(),
+  errors: z.number().int().nonnegative(),
+  avgDurationMs: z.number().nonnegative(),
+  maxDurationMs: z.number().nonnegative(),
+});
+export type ObservatoryToolStat = z.infer<typeof ObservatoryToolStatSchema>;
+
+export const ObservatoryOverviewSchema = z.object({
+  generatedAt: z.number().int().positive(),
+  tokens: z.object({
+    totalInput: z.number().int().nonnegative(),
+    totalCached: z.number().int().nonnegative(),
+    totalOutput: z.number().int().nonnegative(),
+    cacheHitRatio: z.number().min(0).max(1),
+  }),
+  sessions: z.object({
+    total: z.number().int().nonnegative(),
+    byStatus: z.record(z.string(), z.number().int().nonnegative()),
+  }),
+  jobs: z.object({
+    total: z.number().int().nonnegative(),
+    byState: z.record(z.string(), z.number().int().nonnegative()),
+  }),
+  drafts: z.object({
+    proposed: z.number().int().nonnegative(),
+    applied: z.number().int().nonnegative(),
+    rejected: z.number().int().nonnegative(),
+  }),
+  toolStats: z.array(ObservatoryToolStatSchema),
+  nodes: z.array(
+    z.object({
+      id: z.string(),
+      name: z.string(),
+      platform: PlatformSchema,
+      arch: z.string(),
+      status: z.string(),
+      lastHeartbeat: z.number().int().nonnegative(),
+      capabilities: NodeCapabilitiesSchema,
+    }),
+  ),
+});
+export type ObservatoryOverview = z.infer<typeof ObservatoryOverviewSchema>;
