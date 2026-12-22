@@ -8,6 +8,7 @@ import {
   currentPlatform,
   detectOsSandboxKind,
   findExecutableOnPath,
+  probeLinuxBwrapSandbox,
 } from "./platform/process-tree.js";
 
 const execFileAsync = promisify(execFile);
@@ -123,13 +124,15 @@ export async function runDoctor(opts: {
 
   // 6. OS Sandbox
   const osSandbox = detectOsSandboxKind();
+  const linuxSandboxReason =
+    process.platform === "linux" && osSandbox === "none" ? probeLinuxBwrapSandbox().reason : undefined;
   checks.push({
     name: "os-sandbox",
     status: osSandbox !== "none" ? "ok" : "warn",
     detectedVersion: osSandbox,
     note:
       osSandbox === "none"
-        ? "OS sandbox inactive; Hub split-authority credential isolation + ACP approval remain enforced"
+        ? `${linuxSandboxReason ? `${linuxSandboxReason}; ` : ""}OS sandbox inactive; Hub split-authority credential isolation + ACP approval remain enforced`
         : undefined,
   });
 

@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -6,6 +6,8 @@ import { promisify } from "node:util";
 import type { OsSandboxKind, Platform } from "@nous/protocol";
 
 const execFileAsync = promisify(execFile);
+
+let cachedLinuxBwrapProbe: { ok: boolean; reason?: string } | null = null;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -101,6 +103,44 @@ export function currentArch(): "x64" | "arm64" {
 }
 
 /**
+ * Verifies that Linux bubblewrap + socat are installed AND that unprivileged user/net
+ * namespaces are actually permitted by the kernel/AppArmor (cached per process).
+ */
+export function probeLinuxBwrapSandbox(): { ok: boolean; reason?: string } {
+  if (cachedLinuxBwrapProbe) return cachedLinuxBwrapProbe;
+
+  const bwrap = findExecutableOnPath("bwrap");
+  if (!bwrap) {
+    cachedLinuxBwrapProbe = { ok: false, reason: "bubblewrap (bwrap) not installed" };
+    return cachedLinuxBwrapProbe;
+  }
+
+  const socat = findExecutableOnPath("socat");
+  if (!socat) {
+    cachedLinuxBwrapProbe = { ok: false, reason: "socat not installed (required by srt on Linux)" };
+    return cachedLinuxBwrapProbe;
+  }
+
+  const probe = spawnSync(
+    bwrap,
+    ["--unshare-user", "--unshare-net", "--dev-bind", "/", "/", "true"],
+    { timeout: 3000, stdio: "ignore" },
+  );
+
+  if (probe.status !== 0) {
+    cachedLinuxBwrapProbe = {
+      ok: false,
+      reason:
+        "bwrap unprivileged user namespaces blocked by kernel/AppArmor (e.g. Ubuntu 24.04 restrict_unprivileged_userns)",
+    };
+    return cachedLinuxBwrapProbe;
+  }
+
+  cachedLinuxBwrapProbe = { ok: true };
+  return cachedLinuxBwrapProbe;
+}
+
+/**
  * Honestly probes the OS-level sandbox primitive available on the current machine.
  */
 export function detectOsSandboxKind(): OsSandboxKind {
@@ -108,7 +148,7 @@ export function detectOsSandboxKind(): OsSandboxKind {
     return existsSync("/usr/bin/sandbox-exec") ? "seatbelt" : "none";
   }
   if (process.platform === "linux") {
-    return findExecutableOnPath("bwrap") ? "bwrap" : "none";
+    return probeLinuxBwrapSandbox().ok ? "bwrap" : "none";
   }
   if (process.platform === "win32") {
     // Windows srt alpha does NOT support Session 0 services; only report alpha when explicitly enabled
