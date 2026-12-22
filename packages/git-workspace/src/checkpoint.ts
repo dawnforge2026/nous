@@ -1,0 +1,236 @@
+import { randomUUID } from "node:crypto";
+import { copyFileSync, existsSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { runGit } from "./git-exec.js";
+
+const CHECKPOINT_REF_PREFIX = "refs/agentos/checkpoints";
+const DEFAULT_MAX_UNTRACKED_BYTES = 10 * 1024 * 1024; // 10 MiB
+
+export interface CaptureCheckpointOptions {
+  worktreePath: string;
+  sessionId: string;
+  turnIndex: number;
+  maxUntrackedFileBytes?: number;
+}
+
+export interface CaptureCheckpointResult {
+  refName: string;
+  treeOid: string;
+  commitOid: string;
+  skippedUnchanged: boolean;
+  skippedOversizedFiles: Array<{ path: string; bytes: number }>;
+}
+
+export interface CheckpointEntry {
+  turnIndex: number;
+  refName: string;
+  commitOid: string;
+}
+
+export function checkpointRefName(sessionId: string, turnIndex: number): string {
+  return `${CHECKPOINT_REF_PREFIX}/${sessionId}/turn/${turnIndex}`;
+}
+
+async function resolveOptionalRef(cwd: string, ref: string): Promise<string | null> {
+  try {
+    const { stdout } = await runGit(cwd, ["rev-parse", "--verify", "--quiet", ref]);
+    const oid = stdout.trim();
+    return oid.length > 0 ? oid : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Captures a full workspace snapshot (tracked edits + untracked non-ignored files)
+ * into a hidden Git ref using an isolated temporary GIT_INDEX_FILE.
+ * NEVER mutates the user's real `.git/index`, HEAD, or branch list.
+ */
+export async function captureCheckpoint(
+  opts: CaptureCheckpointOptions,
+): Promise<CaptureCheckpointResult> {
+  const cwd = resolve(opts.worktreePath);
+  const maxBytes = opts.maxUntrackedFileBytes ?? DEFAULT_MAX_UNTRACKED_BYTES;
+  const tmpIndex = join(tmpdir(), `nous-git-idx-${randomUUID()}`);
+
+  const skippedOversizedFiles: Array<{ path: string; bytes: number }> = [];
+
+  try {
+    // 1. Copy current index into isolated temp index so tracked deletions/moves are preserved
+    const realIndexRel = (await runGit(cwd, ["rev-parse", "--git-path", "index"])).stdout.trim();
+    const realIndexAbs = resolve(cwd, realIndexRel);
+    if (existsSync(realIndexAbs)) {
+      copyFileSync(realIndexAbs, tmpIndex);
+    }
+
+    const indexEnv = { GIT_INDEX_FILE: tmpIndex };
+
+    // 2. Stage tracked modifications & deletions
+    await runGit(cwd, ["add", "-u", "--", "."], indexEnv);
+
+    // 3. Enumerate untracked non-ignored files and filter oversized binaries
+    const { stdout: untrackedRaw } = await runGit(cwd, [
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+    ]);
+    const untracked = untrackedRaw.split("\0").filter(Boolean);
+    const eligibleUntracked: string[] = [];
+
+    for (const relPath of untracked) {
+      const fullPath = join(cwd, relPath);
+      try {
+        const st = statSync(fullPath);
+        if (st.isFile() && st.size > maxBytes) {
+          skippedOversizedFiles.push({ path: relPath, bytes: st.size });
+          continue;
+        }
+        eligibleUntracked.push(relPath);
+      } catch {
+        // File vanished concurrently; skip safely
+      }
+    }
+
+    if (eligibleUntracked.length > 0) {
+      await runGit(cwd, ["add", "--", ...eligibleUntracked], indexEnv);
+    }
+
+    // 4. Write tree & check deduplication against previous turn
+    const treeOid = (await runGit(cwd, ["write-tree"], indexEnv)).stdout.trim();
+    const refName = checkpointRefName(opts.sessionId, opts.turnIndex);
+
+    const prevRef =
+      opts.turnIndex > 1 ? checkpointRefName(opts.sessionId, opts.turnIndex - 1) : null;
+    const prevCommitOid = prevRef ? await resolveOptionalRef(cwd, prevRef) : null;
+
+    if (prevCommitOid) {
+      const prevTreeOid = (await runGit(cwd, ["rev-parse", `${prevCommitOid}^{tree}`])).stdout.trim();
+      if (prevTreeOid === treeOid) {
+        await runGit(cwd, ["update-ref", refName, prevCommitOid]);
+        return {
+          refName,
+          treeOid,
+          commitOid: prevCommitOid,
+          skippedUnchanged: true,
+          skippedOversizedFiles,
+        };
+      }
+    }
+
+    const headOid = await resolveOptionalRef(cwd, "HEAD");
+    const parentOid = prevCommitOid ?? headOid;
+    const commitArgs = ["commit-tree", treeOid];
+    if (parentOid) {
+      commitArgs.push("-p", parentOid);
+    }
+    commitArgs.push("-m", `nous checkpoint session=${opts.sessionId} turn=${opts.turnIndex}`);
+
+    const commitOid = (
+      await runGit(cwd, commitArgs, {
+        GIT_AUTHOR_NAME: "Nous Checkpoint",
+        GIT_AUTHOR_EMAIL: "checkpoint@nous.local",
+        GIT_COMMITTER_NAME: "Nous Checkpoint",
+        GIT_COMMITTER_EMAIL: "checkpoint@nous.local",
+      })
+    ).stdout.trim();
+
+    await runGit(cwd, ["update-ref", refName, commitOid]);
+
+    return {
+      refName,
+      treeOid,
+      commitOid,
+      skippedUnchanged: false,
+      skippedOversizedFiles,
+    };
+  } finally {
+    rmSync(tmpIndex, { force: true });
+  }
+}
+
+export async function listCheckpoints(
+  worktreePath: string,
+  sessionId: string,
+): Promise<CheckpointEntry[]> {
+  const cwd = resolve(worktreePath);
+  const prefix = `${CHECKPOINT_REF_PREFIX}/${sessionId}/turn/`;
+  const { stdout } = await runGit(cwd, [
+    "for-each-ref",
+    "--format=%(refname) %(objectname)",
+    prefix,
+  ]);
+  const entries: CheckpointEntry[] = [];
+  for (const line of stdout.split(/\r?\n/).filter(Boolean)) {
+    const [refName, commitOid] = line.split(" ");
+    if (!refName || !commitOid) continue;
+    const turnStr = refName.slice(prefix.length);
+    const turnIndex = Number(turnStr);
+    if (Number.isInteger(turnIndex)) {
+      entries.push({ turnIndex, refName, commitOid });
+    }
+  }
+  return entries.sort((a, b) => a.turnIndex - b.turnIndex);
+}
+
+export async function diffCheckpoints(
+  worktreePath: string,
+  fromRef: string,
+  toRef: string,
+): Promise<string> {
+  const { stdout } = await runGit(resolve(worktreePath), ["diff", fromRef, toRef]);
+  return stdout;
+}
+
+/**
+ * Restores the working tree files to the exact snapshot captured in `refName`,
+ * using an isolated temp index so HEAD and the user's real `.git/index` stay intact,
+ * and cleans up any non-ignored files created after that snapshot.
+ */
+export async function restoreCheckpoint(
+  worktreePath: string,
+  refName: string,
+): Promise<{ restoredFiles: number; removedExtraFiles: string[] }> {
+  const cwd = resolve(worktreePath);
+  const tmpIndex = join(tmpdir(), `nous-git-restore-${randomUUID()}`);
+
+  try {
+    const { stdout: targetFilesRaw } = await runGit(cwd, ["ls-tree", "-r", "--name-only", "-z", refName]);
+    const targetFiles = new Set(targetFilesRaw.split("\0").filter(Boolean));
+
+    // Find current tracked + untracked (non-ignored) files to remove extras created after snapshot
+    const { stdout: currentRaw } = await runGit(cwd, [
+      "ls-files",
+      "--cached",
+      "--others",
+      "--exclude-standard",
+      "-z",
+    ]);
+    const currentFiles = currentRaw.split("\0").filter(Boolean);
+    const removedExtraFiles: string[] = [];
+    for (const rel of currentFiles) {
+      if (!targetFiles.has(rel)) {
+        rmSync(join(cwd, rel), { force: true });
+        removedExtraFiles.push(rel);
+      }
+    }
+
+    const indexEnv = { GIT_INDEX_FILE: tmpIndex };
+    await runGit(cwd, ["read-tree", refName], indexEnv);
+    await runGit(cwd, ["checkout-index", "-a", "-f"], indexEnv);
+
+    return { restoredFiles: targetFiles.size, removedExtraFiles };
+  } finally {
+    rmSync(tmpIndex, { force: true });
+  }
+}
+
+export async function pruneCheckpoints(worktreePath: string, sessionId: string): Promise<number> {
+  const cwd = resolve(worktreePath);
+  const entries = await listCheckpoints(cwd, sessionId);
+  for (const e of entries) {
+    await runGit(cwd, ["update-ref", "-d", e.refName]);
+  }
+  return entries.length;
+}

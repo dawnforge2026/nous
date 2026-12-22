@@ -1,0 +1,23 @@
+{
+  "name": "@nous/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "nous": "./dist/index.js",
+    "agentos": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@nous/core-engine": "workspace:*",
+    "@nous/hub": "workspace:*",
+    "@nous/node-agent": "workspace:*",
+    "@nous/node-runtimes": "workspace:*",
+    "@nous/protocol": "workspace:*",
+    "commander": "^13.1.0"
+  }
+}
