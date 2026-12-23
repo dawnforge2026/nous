@@ -1,4 +1,4 @@
-export const CLI_VERSION = "0.6.1";
+export const CLI_VERSION = "0.7.0";
 
 export const CLI_SKILLS_MANUAL = `# Nous Agent OS CLI Skill Manual (v${CLI_VERSION})
 
@@ -21,19 +21,20 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous all-in-one --profile home --web-dist apps/web/dist [--public-base-url <url>]\` — Start Hub + local Node Agent + Web PWA together.
 - \`nous hub start --profile work --web-dist apps/web/dist [--public-base-url <url>]\` / \`nous node start --profile work [--enroll-token <token>]\`.
 
-## Sessions, Bots, Projects, Inbox & Execution
+## Sessions, Bots, Projects, Workstreams, Inbox & Execution
 
-- \`nous inbox --json\` — Unified Needs You inbox (pending L2 approvals, proposed knowledge drafts, offline nodes, failed jobs).
+- \`nous inbox --json\` — Unified Needs You inbox (pending L2 approvals, proposed knowledge drafts with source Bot, offline nodes, failed jobs).
 - \`nous nodes list --json\` / \`nous nodes repos --node <nodeId> [--depth 2] --json\` / \`nous nodes enroll-token [--ttl 900] [--max-uses 1] --json\` / \`nous bots list --json\`
-- \`nous bots create --name dev --node node-local --provider codex-acp --model gpt-5.4 --home ~/.nous/bots/dev [--acp-policy auto_l1|strict_ask|bypass] --json\`
-- \`nous bots update <idOrName> [--model <model>] [--effort <effort>] [--node <nodeId>] [--policy L0|L1|L2] [--acp-policy auto_l1|strict_ask|bypass|clear] [--skills <csv>] --json\`
+- \`nous bots create --name dev --node node-local --provider codex-acp --model gpt-5.4 --home ~/.nous/bots/dev [--description "<role>"] [--default-project <projectId>] [--policy L0|L1] [--acp-policy auto_l1|strict_ask|bypass] --json\`
+- \`nous bots update <idOrName> [--description "<role>"] [--default-project <projectId|clear>] [--model <model>] [--effort <effort>] [--node <nodeId>] [--policy L0|L1] [--acp-policy auto_l1|strict_ask|bypass|clear] [--skills <csv>] --json\`
 - \`nous bots delete <idOrName> --json\`
+- **Plan B Permissions**: Bot capability is two-state (\`L0\` hard read-only vs \`L1\` read/write with mandatory Owner approval on all \`L2\` high-risk actions; legacy \`L2\` behaves identically to \`L1\`). Local \`--acp-policy bypass\` never overrides \`L0\` read-only bounds or Hub \`L2\` tools, and delegations monotonically narrow permissions.
 - \`nous providers models --json\` / \`nous updates latest [--force] --json\`
 - \`nous projects list --json\` / \`nous projects add --name <name> --node <nodeId> --repo <absPath> [--branch main] [--bot <botId>] --json\`
 - \`nous projects update <projectId> [--name <name>] [--branch <branch>] [--bot <botId>] --json\` / \`nous projects delete <projectId> --json\`
-- \`nous projects session <projectId> [--mode new_worktree|main_checkout|existing_worktree] [--worktree <absPath>] [--bot <botId>] [--branch <branch>] [--title "<title>"] --json\`
-- \`nous session list [--active|--archived] --json\` / \`nous session create --bot <botId> [--title "<title>"] --json\`
-- \`nous session update --session <sessionId> [--title "<title>"] [--archive|--unarchive] [--pin|--unpin] --json\` / \`nous session delete --session <sessionId> --json\`
+- \`nous projects session <projectId> [--mode new_worktree|main_checkout|existing_worktree] [--worktree <absPath>] [--bot <botId>] [--branch <branch>] [--title "<title>"] [--workstream <workstreamId>] [--stage <tag>] [--context-mode standard|minimal] --json\`
+- \`nous session list [--active|--archived] --json\` / \`nous session create --bot <botId> [--title "<title>"] [--workstream <workstreamId>] [--stage <tag>] [--context-mode standard|minimal] --json\`
+- \`nous session update --session <sessionId> [--title "<title>"] [--archive|--unarchive] [--pin|--unpin] [--workstream <workstreamId|clear>] [--stage <tag|clear>] [--context-mode standard|minimal] --json\` / \`nous session delete --session <sessionId> --json\`
 - \`nous session send --session <sessionId> [--cwd <absPath>] --prompt "<text>" [--artifact <artId...>] [--acp-policy <policy>] --request-id <id> --json\`
 - \`nous session steer --session <sessionId> [--text "<instruction>"] [--artifact <artId...>] --json\`
 - \`nous session events --session <sessionId> [--tail <n>] [--after-seq <n>] [--limit <n>] [--include-superseded] --json\`
@@ -43,6 +44,21 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous exec --node <nodeId> --cwd <absPath> --cmd <binary> [--args "..."] [--sandbox|--no-sandbox] --json\`
 - Pass \`--token <token>\` or set \`NOUS_API_TOKEN\` (auto-loaded from profile \`0600 credentials.env\` when \`NOUS_PROFILE\` is set).
 
+## Workstreams (Multi-Bot Workflows, On-Demand Docs & Cold Archiving)
+
+- \`nous workstreams list [--status active|archived|all] --json\` — List active or archived workstreams with session/doc/worktree counts.
+- \`nous workstreams create --title "<title>" [--coordinator <botId>] [--brief "<md>"|--brief-file <path>] [--tags <csv>] --json\` — Create a workstream (single-writer brief <= 8 KiB when \`--coordinator\` is set).
+- \`nous workstreams get <workstreamId> --json\` — Inspect workstream brief, on-demand docs index, staged sessions, and tracked cross-repo worktrees.
+- \`nous workstreams update <workstreamId> [--title "<title>"] [--coordinator <botId|clear>] [--brief "<md>"|--brief-file <path>] [--tags <csv>] --json\`
+- \`nous workstreams delete <workstreamId> --json\` — Delete workstream record (detaches sessions/worktrees without deleting code on disk).
+- \`nous workstreams search "<query>" [--status active|archived|all] [--limit <n>] --json\` — Two-hop cold search (hop 1: workstream titles, briefs, and closure summaries via FTS5).
+- \`nous workstreams session <workstreamId> [--bot <botId>] [--title "<title>"] [--stage <tag>] [--context-mode standard|minimal] [--project <projectId>] [--mode new_worktree|existing_worktree|main_checkout] [--branch <branch>] [--base-ref <ref>] [--worktree-path <path>] --json\` — Launch a staged session (use \`--context-mode minimal\` for fresh-eyes review or \`--mode existing_worktree\` to reuse a tracked worktree).
+- \`nous workstreams doc list <workstreamId> --json\` / \`nous workstreams doc read <workstreamId> <slug> --json\`
+- \`nous workstreams doc write <workstreamId> <slug> --title "<title>" [--content "<md>"|--file <path>] --json\` / \`nous workstreams doc delete <workstreamId> <slug> --json\`
+- \`nous workstreams archive-preview <workstreamId> --json\` — Probe live Git health (clean/dirty/unmerged/offline) across linked worktrees and preview deterministic closure summary.
+- \`nous workstreams archive <workstreamId> [--summary "<md>"|--summary-file <path>] [--keep-sessions] [--cancel-running] [--remove-worktrees <csv>] [--force-worktrees <csv>] --json\` — Freeze brief, archive sessions, index closure summary, and safely reclaim selected worktrees.
+- \`nous workstreams reopen <workstreamId> [--restore-sessions] --json\` — Reactivate an archived workstream.
+
 ## Remote Browser (\`agent-browser\`), Persistent PTY (\`herdr-core\` + built-in interactive PTY) & Git Time Machine
 
 - \`nous browser lease --node <nodeId> --profile <profileId> --session <sessionId> [--url <url>] --json\`
@@ -50,17 +66,17 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous browser sso-probe --node <nodeId> --profile <profileId> --url <checkUrl> --json\`
 - \`nous browser release --node <nodeId> --lease <leaseId> --json\`
 - \`nous pty list|run|read|write|kill --node <nodeId> ... --json\` (\`run\` supports optional \`--cwd\`/\`--cmd\`/\`--mode auto|interactive|herdr\`)
-- \`nous worktree create|list|remove|status|diff --node <nodeId> ... --json\`
+- \`nous worktree create|list|remove|status|diff --node <nodeId> ... --json\` (\`status\` accepts optional \`--repo <absPath> --base <ref>\` for merge-base checks)
 - \`nous timemachine checkpoints|diff|rollback --session <sessionId> [--worktree <dir>] ... --json\` (\`rollback --turn 0\` restores \`HEAD\`)
 
 ## Knowledge, FTS5 Search, Observatory & Cron
 
-- \`nous search "<query>" --json\` — Bilingual Chinese + code FTS5 trigram search with \`<mark>\` snippets & per-session deduplication.
+- \`nous search "<query>" [--bot <botId>] [--workstream <workstreamId>] [--no-archived] [--limit <n>] --json\` — Bilingual Chinese + code FTS5 trigram search with \`<mark>\` snippets & per-session deduplication.
 - \`nous knowledge context [--bot <botId>] --json\` / \`nous knowledge skill <name> [--bot <botId>] [--ref <path>] --json\`
 - \`nous knowledge tree [--bot <botId>] --json\` / \`nous knowledge read [--bot <botId>] --path <relPath> --json\`
 - \`nous knowledge write [--bot <botId>] --path <relPath> --content "<md>"|--file <absPath> [--confirm-global] --json\`
 - \`nous knowledge delete [--bot <botId>] --path <relPath> [--confirm-global] --json\` / \`nous knowledge revert <commitOid> --json\`
-- \`nous drafts list [--status proposed] --json\` / \`nous drafts approve|reject <draftId> --json\`
+- \`nous drafts list [--status proposed] --json\` / \`nous drafts approve <draftId> [--scope bot|global] [--remove-invariants <ids...>] --json\` / \`nous drafts reject <draftId> --json\` (skill/invariant drafts default to \`--scope bot\`, writing to the source Bot's private knowledge repo)
 - \`nous observatory status --json\` / \`nous observatory compact [--days 30] --json\`
 - \`nous cron list|add|update|run|tick|delete --json\` (\`add\`/\`update\` support \`--timezone <IANA>\`, e.g. \`Asia/Shanghai\`; \`run <id>\` triggers immediately)
 `;

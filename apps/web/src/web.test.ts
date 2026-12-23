@@ -1,13 +1,29 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { DiffFile } from "@git-diff-view/react";
 import { describe, expect, it } from "vitest";
 import {
+  classifyWorktreeHealth,
   createDebouncedScheduler,
+  formatByteSize,
+  formatDraftReviewFeedback,
   formatNodeDisplay,
+  formatPermissionBadge,
   getSessionDisplayTitle,
   isInsecureRemoteHttp,
+  normalizePermissionCapability,
   parseUnifiedDiff,
+  parseWorkstreamTags,
   scaleCanvasPoint,
+  suggestDocSlug,
   toWsUrl,
+  utf8ByteLength,
+  WORKSTREAM_BRIEF_MAX_BYTES,
+  WORKSTREAM_CLOSURE_MAX_BYTES,
+  WORKSTREAM_DOC_MAX_BYTES,
+  WORKSTREAM_DOC_SLUG_RE,
+  type WorkstreamWorktreeHealth,
 } from "./lib/api.js";
 import {
   buildConversationTimeline,
@@ -39,15 +55,15 @@ import { describeCronExpression, parseMaxDelegationDepth } from "./views/BotHubV
 
 describe("@nous/web cockpit utilities", () => {
   it("compares SemVer release tags accurately for updater notifications", () => {
-    expect(WEB_APP_VERSION).toBe("0.6.1");
-    expect(isNewerSemver("v0.6.2", "0.6.1")).toBe(true);
-    expect(isNewerSemver("0.7.0", "0.6.1")).toBe(true);
+    expect(WEB_APP_VERSION).toBe("0.7.0");
+    expect(isNewerSemver("v0.7.1", "0.7.0")).toBe(true);
+    expect(isNewerSemver("0.8.0", "0.7.0")).toBe(true);
     expect(isNewerSemver("1.0.0", "0.9.9")).toBe(true);
-    expect(isNewerSemver("v0.6.1", "0.6.1")).toBe(false);
-    expect(isNewerSemver("0.6.0", "0.6.1")).toBe(false);
-    expect(isNewerSemver("0.6.1", "0.6.1-rc.1")).toBe(true);
-    expect(isNewerSemver("0.6.1-rc.1", "0.6.1")).toBe(false);
-    expect(isNewerSemver("not-a-version", "0.6.1")).toBe(false);
+    expect(isNewerSemver("v0.7.0", "0.7.0")).toBe(false);
+    expect(isNewerSemver("0.6.1", "0.7.0")).toBe(false);
+    expect(isNewerSemver("0.7.0", "0.7.0-rc.1")).toBe(true);
+    expect(isNewerSemver("0.7.0-rc.1", "0.7.0")).toBe(false);
+    expect(isNewerSemver("not-a-version", "0.7.0")).toBe(false);
   });
 
   it("PR #15 P2-3: coalesces burst WS durable refreshes via createDebouncedScheduler", async () => {
@@ -742,4 +758,233 @@ describe("@nous/web cockpit utilities", () => {
       ),
     ).toBe("排查构建流水线缓存未命中问题");
   });
+
+  // =========================================================================
+  // Workstreams & Plan B 2-State Permission Unit Tests
+  // =========================================================================
+
+  it("normalizes Plan B 2-state permissions cleanly (L0 stays read-only, L1 and legacy L2 converge to L1)", () => {
+    expect(normalizePermissionCapability("L0")).toBe("L0");
+    expect(normalizePermissionCapability("l0")).toBe("L0");
+    expect(normalizePermissionCapability("L1")).toBe("L1");
+    expect(normalizePermissionCapability("L2")).toBe("L1");
+    expect(normalizePermissionCapability(undefined)).toBe("L1");
+
+    expect(formatPermissionBadge("L0")).toMatchObject({
+      level: "L0",
+      shortLabel: "L0 只读",
+      isLegacyL2: false,
+    });
+    expect(formatPermissionBadge("L1")).toMatchObject({
+      level: "L1",
+      shortLabel: "L1 可读写",
+      isLegacyL2: false,
+    });
+    expect(formatPermissionBadge("L2")).toMatchObject({
+      level: "L1",
+      shortLabel: "L1 可读写",
+      isLegacyL2: true,
+    });
+  });
+
+  it("computes accurate UTF-8 byte budgets, parses tags, validates and suggests Workstream doc slugs", () => {
+    expect(WORKSTREAM_BRIEF_MAX_BYTES).toBe(8192);
+    expect(WORKSTREAM_DOC_MAX_BYTES).toBe(65536);
+    expect(WORKSTREAM_CLOSURE_MAX_BYTES).toBe(8192);
+
+    expect(utf8ByteLength("abc")).toBe(3);
+    expect(utf8ByteLength("事项契约")).toBe(12); // 4 CJK chars * 3 UTF-8 bytes
+    expect(formatByteSize(512)).toBe("512 B");
+    expect(formatByteSize(2048)).toBe("2.0 KB");
+
+    expect(parseWorkstreamTags("release, backend，release,  perf \n api")).toEqual([
+      "release",
+      "backend",
+      "perf",
+      "api",
+    ]);
+
+    expect(WORKSTREAM_DOC_SLUG_RE.test("api-contract_v2")).toBe(true);
+    expect(WORKSTREAM_DOC_SLUG_RE.test("-invalid")).toBe(false);
+    expect(WORKSTREAM_DOC_SLUG_RE.test("InvalidCaps")).toBe(false);
+    expect(WORKSTREAM_DOC_SLUG_RE.test(suggestDocSlug("API Contract v2"))).toBe(true);
+    expect(suggestDocSlug("API Contract v2")).toBe("api-contract-v2");
+    expect(WORKSTREAM_DOC_SLUG_RE.test(suggestDocSlug("中文方案设计"))).toBe(true);
+  });
+
+  it("classifies Workstream worktree Git health accurately for archive safety checks", () => {
+    const baseWorktree = {
+      id: "wt_1",
+      nodeId: "node_1",
+      projectId: "proj_1",
+      workstreamId: "ws_1",
+      repoPath: "/repo",
+      worktreePath: "/repo/.nous-worktrees/feat-x",
+      branch: "feat/x",
+      baseRef: "main",
+      cowStrategy: "apfs",
+      status: "active" as const,
+      lastUsedAt: 1000,
+      createdAt: 1000,
+    };
+
+    const cleanItem: WorkstreamWorktreeHealth = {
+      worktree: baseWorktree,
+      nodeOnline: true,
+      safeToRemove: true,
+      status: {
+        worktreePath: baseWorktree.worktreePath,
+        branch: "feat/x",
+        exists: true,
+        ahead: 0,
+        behind: 0,
+        aheadOfBase: 0,
+        mergedIntoBase: true,
+        stagedCount: 0,
+        unstagedCount: 0,
+        untrackedCount: 0,
+        clean: true,
+        files: [],
+      },
+    };
+    expect(classifyWorktreeHealth(cleanItem)).toMatchObject({
+      kind: "clean",
+      requiresForce: false,
+      canRemove: true,
+    });
+
+    const dirtyItem: WorkstreamWorktreeHealth = {
+      ...cleanItem,
+      safeToRemove: false,
+      status: {
+        ...cleanItem.status!,
+        clean: false,
+        unstagedCount: 2,
+        untrackedCount: 1,
+      },
+    };
+    expect(classifyWorktreeHealth(dirtyItem)).toMatchObject({
+      kind: "dirty",
+      requiresForce: true,
+      canRemove: true,
+    });
+
+    const unmergedItem: WorkstreamWorktreeHealth = {
+      ...cleanItem,
+      safeToRemove: false,
+      status: {
+        ...cleanItem.status!,
+        clean: true,
+        aheadOfBase: 3,
+        mergedIntoBase: false,
+      },
+    };
+    expect(classifyWorktreeHealth(unmergedItem)).toMatchObject({
+      kind: "unmerged",
+      requiresForce: true,
+      canRemove: true,
+    });
+
+    const offlineItem: WorkstreamWorktreeHealth = {
+      worktree: baseWorktree,
+      nodeOnline: false,
+      safeToRemove: false,
+      warning: "Node offline",
+    };
+    expect(classifyWorktreeHealth(offlineItem)).toMatchObject({
+      kind: "offline",
+      canRemove: false,
+    });
+
+    const missingDirItem: WorkstreamWorktreeHealth = {
+      ...cleanItem,
+      status: {
+        ...cleanItem.status!,
+        exists: false,
+      },
+    };
+    expect(classifyWorktreeHealth(missingDirItem)).toMatchObject({
+      kind: "missing",
+      requiresForce: false,
+      canRemove: true,
+    });
+
+    const cleanedItem: WorkstreamWorktreeHealth = {
+      ...cleanItem,
+      worktree: { ...baseWorktree, status: "cleaned" },
+    };
+    expect(classifyWorktreeHealth(cleanedItem)).toMatchObject({
+      kind: "cleaned",
+      canRemove: false,
+    });
+  });
+
+  it("enforces ZERO native window.confirm / window.alert / window.prompt calls across apps/web/src", () => {
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const walk = (dir: string): string[] => {
+      const files: string[] = [];
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          files.push(...walk(full));
+        } else if (/\.(?:ts|tsx)$/.test(entry.name) && entry.name !== "web.test.ts") {
+          files.push(full);
+        }
+      }
+      return files;
+    };
+
+    const violations: string[] = [];
+    const nativeDialogRe = /\bwindow\.(?:confirm|alert|prompt)\s*\(/;
+    for (const file of walk(srcRoot)) {
+      const stripped = readFileSync(file, "utf8")
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/\/\/.*$/gm, "");
+      if (nativeDialogRe.test(stripped)) {
+        violations.push(file);
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it("formats draft review toast feedback accurately including bot-to-global fallback warning", () => {
+    expect(
+      formatDraftReviewFeedback({
+        approve: true,
+        requestedScope: "bot",
+        res: { status: "applied", appliedScope: "bot", targetBotSlug: "mobile-dev", commitOid: "abcdef1234" },
+      }),
+    ).toEqual({
+      variant: "success",
+      message: "提案已批准并归入该 Bot 私有库 (mobile-dev) (abcdef1)",
+    });
+
+    expect(
+      formatDraftReviewFeedback({
+        approve: true,
+        requestedScope: "bot",
+        res: { status: "applied", appliedScope: "global", targetBotSlug: null, commitOid: "1234567890" },
+      }),
+    ).toEqual({
+      variant: "warning",
+      message: "来源 Bot 或会话已不存在，提案已自动回退归入全局知识库 (1234567)",
+    });
+
+    expect(
+      formatDraftReviewFeedback({
+        approve: true,
+        requestedScope: "global",
+        res: { status: "applied", appliedScope: "global", commitOid: "99887766" },
+      }),
+    ).toEqual({
+      variant: "success",
+      message: "提案已批准并提升至全局知识库 (9988776)",
+    });
+
+    expect(formatDraftReviewFeedback({ approve: false })).toEqual({
+      variant: "success",
+      message: "已驳回知识提案",
+    });
+  });
 });
+

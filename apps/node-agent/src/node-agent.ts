@@ -822,7 +822,13 @@ export class NodeAgent {
         case "worktree.status": {
           const parsed = WorktreeStatusParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
-          const status = await getWorktreeStatus(parsed.worktreePath);
+          if (parsed.repoPath) {
+            assertPathWithinAllowedRoots(parsed.repoPath, this.allowedRoots);
+          }
+          const status = await getWorktreeStatus(parsed.worktreePath, {
+            ...(parsed.repoPath ? { repoPath: parsed.repoPath } : {}),
+            ...(parsed.baseRef ? { baseRef: parsed.baseRef } : {}),
+          });
           replyOk(status);
           return;
         }

@@ -4,7 +4,9 @@ import {
   Activity,
   AlertTriangle,
   ArrowUpRight,
+  Bot,
   CheckCircle2,
+  Globe,
   Inbox,
   MessageSquare,
   Plus,
@@ -15,11 +17,13 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  formatDraftReviewFeedback,
   formatNodeDisplay,
   formatRelativeTime,
   getSessionDisplayTitle,
   hubFetch,
   type BotSummary,
+  type DraftReviewResponse,
   type InboxPayload,
   type SessionSummary,
 } from "../lib/api.js";
@@ -76,14 +80,27 @@ export function NeedsYouView({
     }
   }
 
-  async function handleReviewDraft(draftId: string, approve: boolean) {
+  async function handleReviewDraft(
+    draftId: string,
+    approve: boolean,
+    scope?: "bot" | "global",
+  ) {
     setBusyId(draftId);
     try {
-      await hubFetch(hubUrl, `/api/v1/drafts/${encodeURIComponent(draftId)}/review`, {
-        method: "POST",
-        body: JSON.stringify({ approve }),
-      });
-      toast.success(approve ? "提案已批准并提交知识仓 Git" : "已驳回知识提案");
+      const res = await hubFetch<DraftReviewResponse>(
+        hubUrl,
+        `/api/v1/drafts/${encodeURIComponent(draftId)}/review`,
+        {
+          method: "POST",
+          body: JSON.stringify({ approve, ...(scope ? { scope } : {}) }),
+        },
+      );
+      const feedback = formatDraftReviewFeedback({ approve, requestedScope: scope, res });
+      if (feedback.variant === "warning") {
+        toast.warning(feedback.message);
+      } else {
+        toast.success(feedback.message);
+      }
       onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "审核提案失败");
@@ -371,65 +388,110 @@ export function NeedsYouView({
               <Sparkles size={15} color="var(--accent-primary)" />
               <span>知识自进化提案 ({drafts.length})</span>
             </div>
-            {drafts.map((draft) => (
-              <div
-                key={draft.id}
-                style={{
-                  border: "1px solid var(--border-hairline)",
-                  borderRadius: 12,
-                  padding: 15,
-                  background: "var(--bg-surface)",
-                  boxShadow: "var(--shadow-xs)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 10,
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <span className="ui-badge ui-badge-accent">{draft.kind}</span>
-                    <strong style={{ fontSize: 13.5 }}>{draft.title}</strong>
-                  </div>
-                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                    {formatRelativeTime(draft.createdAt)}
-                  </span>
-                </div>
+            {drafts.map((draft) => {
+              const sourceBotLabel =
+                draft.sourceBotName ||
+                (draft.sourceBotId ? botById.get(draft.sourceBotId)?.name : undefined) ||
+                draft.sourceBotSlug ||
+                null;
+              const isScopedKnowledgeDraft =
+                draft.kind === "skill" || draft.kind === "invariant";
 
+              return (
                 <div
+                  key={draft.id}
                   style={{
-                    maxHeight: 240,
-                    overflowY: "auto",
-                    padding: 12,
-                    borderRadius: 9,
-                    background: "var(--bg-subtle)",
                     border: "1px solid var(--border-hairline)",
+                    borderRadius: 12,
+                    padding: 15,
+                    background: "var(--bg-surface)",
+                    boxShadow: "var(--shadow-xs)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
                   }}
                 >
-                  <MarkdownRenderer content={draft.contentMd} eventId={`draft_${draft.id}`} theme={theme} />
-                </div>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <span className="ui-badge ui-badge-accent">{draft.kind}</span>
+                      {sourceBotLabel && (
+                        <span className="ui-badge" title={`来源 Bot：${sourceBotLabel}`}>
+                          <Bot size={11} />
+                          <span>{sourceBotLabel}</span>
+                        </span>
+                      )}
+                      <strong style={{ fontSize: 13.5 }}>{draft.title}</strong>
+                    </div>
+                    <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                      {formatRelativeTime(draft.createdAt)}
+                    </span>
+                  </div>
 
-                <div style={{ display: "flex", gap: 8 }}>
-                  <button
-                    type="button"
-                    className="ui-btn ui-btn-primary ui-btn-sm"
-                    disabled={busyId === draft.id}
-                    onClick={() => void handleReviewDraft(draft.id, true)}
+                  <div
+                    style={{
+                      maxHeight: 240,
+                      overflowY: "auto",
+                      padding: 12,
+                      borderRadius: 9,
+                      background: "var(--bg-subtle)",
+                      border: "1px solid var(--border-hairline)",
+                    }}
                   >
-                    <CheckCircle2 size={13} />
-                    <span>批准并提交 Git</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="ui-btn ui-btn-danger ui-btn-sm"
-                    disabled={busyId === draft.id}
-                    onClick={() => void handleReviewDraft(draft.id, false)}
-                  >
-                    <XCircle size={13} />
-                    <span>驳回</span>
-                  </button>
+                    <MarkdownRenderer content={draft.contentMd} eventId={`draft_${draft.id}`} theme={theme} />
+                  </div>
+
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    {isScopedKnowledgeDraft ? (
+                      <>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-primary ui-btn-sm"
+                          disabled={busyId === draft.id}
+                          onClick={() => void handleReviewDraft(draft.id, true, "bot")}
+                          title={
+                            sourceBotLabel
+                              ? `写入 ${sourceBotLabel} 的私有知识库（不污染其他 Bot）`
+                              : "写入来源 Bot 的私有知识库"
+                          }
+                        >
+                          <CheckCircle2 size={13} />
+                          <span>批准归入该 Bot 私有库</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-sm"
+                          disabled={busyId === draft.id}
+                          onClick={() => void handleReviewDraft(draft.id, true, "global")}
+                          title="提升为全局知识，注入到全部 Bot"
+                        >
+                          <Globe size={13} />
+                          <span>提升为全局</span>
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-primary ui-btn-sm"
+                        disabled={busyId === draft.id}
+                        onClick={() => void handleReviewDraft(draft.id, true)}
+                      >
+                        <CheckCircle2 size={13} />
+                        <span>批准并提交 Git</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-danger ui-btn-sm"
+                      disabled={busyId === draft.id}
+                      onClick={() => void handleReviewDraft(draft.id, false)}
+                    >
+                      <XCircle size={13} />
+                      <span>驳回</span>
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </section>
         )}
 

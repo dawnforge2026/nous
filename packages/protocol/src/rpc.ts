@@ -193,6 +193,8 @@ export type WorktreeRestoreParams = z.infer<typeof WorktreeRestoreParamsSchema>;
 
 export const WorktreeStatusParamsSchema = z.object({
   worktreePath: z.string().min(1),
+  repoPath: z.string().min(1).optional(),
+  baseRef: z.string().min(1).optional(),
 });
 export type WorktreeStatusParams = z.infer<typeof WorktreeStatusParamsSchema>;
 

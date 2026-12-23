@@ -14,6 +14,7 @@ import {
   GitBranch,
   Globe,
   Inbox,
+  Layers,
   LogOut,
   Menu,
   MessageSquare,
@@ -67,6 +68,8 @@ import {
   type SessionSummary,
   type SkillDraftRecord,
   type ThemePreference,
+  type WorkstreamRecord,
+  type WorkstreamSummary,
 } from "./lib/api.js";
 import { createRafDeltaBatcher } from "./lib/chat-stream.js";
 import {
@@ -95,7 +98,11 @@ import { CommandPalette } from "./components/CommandPalette.js";
 import { ConfirmProvider, useConfirm } from "./components/ConfirmDialog.js";
 import { ConnectHubScreen } from "./components/ConnectHubScreen.js";
 import { ConversationStage } from "./components/ConversationStage.js";
-import { CreateBotDialog, CreateProjectDialog } from "./components/CreateEntityModals.js";
+import {
+  CreateBotDialog,
+  CreateProjectDialog,
+  CreateWorkstreamDialog,
+} from "./components/CreateEntityModals.js";
 import { RightInspector, type InspectorTab } from "./components/RightInspector.js";
 import { UpdateBanner } from "./components/UpdateBanner.js";
 import { BotHubView, type BotHubSubTab } from "./views/BotHubView.js";
@@ -105,9 +112,11 @@ import { NodesView } from "./views/NodesView.js";
 import { ObservatoryView } from "./views/ObservatoryView.js";
 import { ProjectView } from "./views/ProjectView.js";
 import { SettingsView } from "./views/SettingsView.js";
+import { WorkstreamView } from "./views/WorkstreamView.js";
 
 type MainRoute =
   | { kind: "inbox" }
+  | { kind: "workstream"; workstreamId: string }
   | { kind: "session"; sessionId: string }
   | { kind: "bot"; botId: string; subTab?: BotHubSubTab }
   | { kind: "project"; projectId: string }
@@ -165,6 +174,7 @@ function AppShell() {
   const [bots, setBots] = useState<BotSummary[]>([]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [workstreams, setWorkstreams] = useState<WorkstreamSummary[]>([]);
   const [inbox, setInbox] = useState<InboxPayload | null>(null);
   const [overview, setOverview] = useState<ObservatoryOverview | null>(null);
   const [drafts, setDrafts] = useState<SkillDraftRecord[]>([]);
@@ -181,6 +191,8 @@ function AppShell() {
   const [lastBotSubTab, setLastBotSubTab] = useState<BotHubSubTab>("chats");
   const [highlightTurnIndex, setHighlightTurnIndex] = useState<number | null>(null);
 
+  const [workstreamsExpanded, setWorkstreamsExpanded] = useState(true);
+  const [showArchivedWorkstreams, setShowArchivedWorkstreams] = useState(false);
   const [recentExpanded, setRecentExpanded] = useState(true);
   const [botsExpanded, setBotsExpanded] = useState(true);
   const [projectsExpanded, setProjectsExpanded] = useState(true);
@@ -221,6 +233,8 @@ function AppShell() {
   const [cmdkOpen, setCmdkOpen] = useState(false);
   const [createBotOpen, setCreateBotOpen] = useState(false);
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
+  const [createWorkstreamOpen, setCreateWorkstreamOpen] = useState(false);
+  const [promoteSessionDraft, setPromoteSessionDraft] = useState<SessionSummary | null>(null);
 
   const hasInitialRoutedRef = useRef(false);
   const connStateRef = useRef(connState);
@@ -326,6 +340,22 @@ function AppShell() {
     [hubUrl],
   );
 
+  const refreshWorkstreams = useCallback(
+    async (targetUrl?: string) => {
+      const base = (targetUrl ?? hubUrl).replace(/\/$/, "");
+      try {
+        const res = await hubFetch<{ workstreams: WorkstreamSummary[] }>(
+          base,
+          "/api/v1/workstreams?status=all",
+        );
+        setWorkstreams(res.workstreams ?? []);
+      } catch {
+        // ignore transient refresh failure or older Hub without workstreams
+      }
+    },
+    [hubUrl],
+  );
+
   const refreshObservatory = useCallback(
     async (targetUrl?: string) => {
       const base = (targetUrl ?? hubUrl).replace(/\/$/, "");
@@ -352,11 +382,15 @@ function AppShell() {
         if (connStateRef.current !== "connected") {
           await hubFetch<{ authenticated: boolean }>(base, "/api/v1/auth/status");
         }
-        const [nRes, bRes, sRes, pRes, iRes, oRes, dRes, cRes] = await Promise.all([
+        const [nRes, bRes, sRes, pRes, wRes, iRes, oRes, dRes, cRes] = await Promise.all([
           hubFetch<{ nodes: NodeSummary[] }>(base, "/api/v1/nodes"),
           hubFetch<{ bots: BotSummary[] }>(base, "/api/v1/bots"),
           hubFetch<{ sessions: SessionSummary[] }>(base, "/api/v1/sessions"),
           hubFetch<{ projects: ProjectSummary[] }>(base, "/api/v1/projects"),
+          hubFetch<{ workstreams: WorkstreamSummary[] }>(
+            base,
+            "/api/v1/workstreams?status=all",
+          ).catch(() => ({ workstreams: [] as WorkstreamSummary[] })),
           hubFetch<InboxPayload>(base, "/api/v1/inbox"),
           hubFetch<ObservatoryOverview>(base, "/api/v1/observatory"),
           hubFetch<{ drafts: SkillDraftRecord[] }>(base, "/api/v1/drafts"),
@@ -367,6 +401,7 @@ function AppShell() {
         setBots(bRes.bots);
         setSessions(sRes.sessions);
         setProjects(pRes.projects);
+        setWorkstreams(wRes.workstreams ?? []);
         setInbox(iRes);
         setOverview(oRes);
         setDrafts(dRes.drafts);
@@ -516,6 +551,27 @@ function AppShell() {
     () => (route.kind === "session" ? sessions.find((s) => s.id === route.sessionId) ?? null : null),
     [route, sessions],
   );
+  const activeWorkstream = useMemo(
+    () =>
+      route.kind === "workstream"
+        ? workstreams.find((w) => w.id === route.workstreamId) ?? null
+        : null,
+    [route, workstreams],
+  );
+  const activeWorkstreams = useMemo(
+    () =>
+      workstreams
+        .filter((w) => w.status === "active")
+        .sort((a, b) => b.updatedAt - a.updatedAt),
+    [workstreams],
+  );
+  const archivedWorkstreams = useMemo(
+    () =>
+      workstreams
+        .filter((w) => w.status === "archived")
+        .sort((a, b) => (b.archivedAt ?? b.updatedAt) - (a.archivedAt ?? a.updatedAt)),
+    [workstreams],
+  );
   const activeBot = useMemo(() => {
     if (route.kind === "bot") return bots.find((b) => b.id === route.botId) ?? null;
     if (activeSession) return bots.find((b) => b.id === activeSession.botId) ?? null;
@@ -549,6 +605,8 @@ function AppShell() {
     let pageTitle = "Nous";
     if (route.kind === "inbox") {
       pageTitle = inboxBadgeCount > 0 ? `待你处理 (${inboxBadgeCount}) — Nous` : "待你处理 — Nous";
+    } else if (route.kind === "workstream" && activeWorkstream) {
+      pageTitle = `${activeWorkstream.title} — Nous`;
     } else if (route.kind === "session" && activeSession) {
       const botName = botById.get(activeSession.botId)?.name;
       pageTitle = `${getSessionDisplayTitle(activeSession, botName)} — Nous`;
@@ -566,7 +624,16 @@ function AppShell() {
       pageTitle = "系统设置 — Nous";
     }
     void setWindowTitle(pageTitle);
-  }, [connState, route, inboxBadgeCount, activeSession, activeBot, activeProject, botById]);
+  }, [
+    connState,
+    route,
+    inboxBadgeCount,
+    activeWorkstream,
+    activeSession,
+    activeBot,
+    activeProject,
+    botById,
+  ]);
 
   // Sync macOS Dock / Windows Taskbar badge count (P1-05)
   useEffect(() => {
@@ -722,7 +789,7 @@ function AppShell() {
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
 
-    const pendingScopes = new Set<"sessions" | "inbox" | "nodes" | "observatory" | "all">();
+    const pendingScopes = new Set<"sessions" | "workstreams" | "inbox" | "nodes" | "observatory" | "all">();
     const durableRefresh = createDebouncedScheduler(() => {
       if (closed) return;
       setEventTick((t) => t + 1);
@@ -734,6 +801,7 @@ function AppShell() {
         return;
       }
       if (scopes.has("sessions")) void refreshSessions();
+      if (scopes.has("workstreams")) void refreshWorkstreams();
       if (scopes.has("inbox")) void refreshInbox();
       if (scopes.has("nodes")) void refreshNodes();
       if (scopes.has("observatory")) void refreshObservatory();
@@ -844,6 +912,7 @@ function AppShell() {
               pendingScopes.add("sessions");
             } else if (kind === "assistant_final" || kind === "error" || isTerminalCancel) {
               pendingScopes.add("sessions");
+              pendingScopes.add("workstreams");
               pendingScopes.add("inbox");
               pendingScopes.add("observatory");
             } else if (kind === "tool_call" || kind === "tool_result" || kind === "checkpoint" || kind === "user_msg" || kind === "steer" || kind === "rollback" || kind === "child_report") {
@@ -868,7 +937,17 @@ function AppShell() {
       if (reconnectTimer !== null) clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, [hubUrl, connState, authEpoch, refreshAll, refreshSessions, refreshInbox, refreshNodes, refreshObservatory]);
+  }, [
+    hubUrl,
+    connState,
+    authEpoch,
+    refreshAll,
+    refreshSessions,
+    refreshWorkstreams,
+    refreshInbox,
+    refreshNodes,
+    refreshObservatory,
+  ]);
 
   // Sync Tauri tray lamp
   const onlineNodes = nodes.filter((n) => n.status === "online").length;
@@ -1581,6 +1660,155 @@ function AppShell() {
           {inboxBadgeCount > 0 && <span className="ui-badge ui-badge-danger">{inboxBadgeCount}</span>}
         </button>
 
+        {/* 工作流 / 事项 (WORKSTREAMS) Section — active by default + lightweight archived toggle */}
+        <div>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              padding: "2px 6px 4px",
+              fontSize: 11,
+              fontWeight: 650,
+              color: "var(--text-muted)",
+              letterSpacing: "0.03em",
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setWorkstreamsExpanded((v) => !v)}
+              style={{
+                border: "none",
+                background: "transparent",
+                padding: 0,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                color: "inherit",
+                fontWeight: "inherit",
+                fontSize: "inherit",
+                cursor: "pointer",
+              }}
+            >
+              {workstreamsExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              <span>工作流 / 事项 ({activeWorkstreams.length})</span>
+            </button>
+            <button
+              id="sidebar-create-workstream-btn"
+              type="button"
+              className="ui-btn ui-btn-ghost ui-btn-xs"
+              style={{ height: 20, padding: "0 4px" }}
+              onClick={() => {
+                setPromoteSessionDraft(null);
+                setCreateWorkstreamOpen(true);
+              }}
+              title="新建工作流 / 事项"
+              aria-label="新建工作流 / 事项"
+            >
+              <Plus size={12} />
+            </button>
+          </div>
+
+          {workstreamsExpanded && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+              {activeWorkstreams.map((ws) => {
+                const isWsActive = route.kind === "workstream" && route.workstreamId === ws.id;
+                return (
+                  <button
+                    key={ws.id}
+                    type="button"
+                    className="sidebar-nav-item"
+                    data-active={isWsActive}
+                    style={{ padding: "6px 8px" }}
+                    onClick={() => navigateAndCloseDrawer({ kind: "workstream", workstreamId: ws.id })}
+                    title={ws.title}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                      <Layers
+                        size={13}
+                        color={isWsActive ? "var(--accent-primary)" : "var(--text-muted)"}
+                        style={{ flexShrink: 0 }}
+                      />
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {ws.title}
+                      </span>
+                    </span>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                      {ws.activeSessionCount > 0 && (
+                        <span className="ui-badge" style={{ padding: "0 5px", fontSize: 10.5 }}>
+                          {ws.activeSessionCount}
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
+
+              {activeWorkstreams.length === 0 && (
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  style={{ justifyContent: "flex-start" }}
+                  onClick={() => {
+                    setPromoteSessionDraft(null);
+                    setCreateWorkstreamOpen(true);
+                  }}
+                >
+                  <Plus size={12} /> 新建第一个事项
+                </button>
+              )}
+
+              {archivedWorkstreams.length > 0 && (
+                <div style={{ marginTop: 2 }}>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    style={{
+                      width: "100%",
+                      justifyContent: "space-between",
+                      fontSize: 11,
+                      color: "var(--text-muted)",
+                      padding: "0 8px",
+                    }}
+                    onClick={() => setShowArchivedWorkstreams((v) => !v)}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                      <Archive size={11} />
+                      <span>已归档 ({archivedWorkstreams.length})</span>
+                    </span>
+                    {showArchivedWorkstreams ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                  </button>
+                  {showArchivedWorkstreams && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 1, marginTop: 2, paddingLeft: 6 }}>
+                      {archivedWorkstreams.map((ws) => {
+                        const isWsActive = route.kind === "workstream" && route.workstreamId === ws.id;
+                        return (
+                          <button
+                            key={ws.id}
+                            type="button"
+                            className="sidebar-nav-item"
+                            data-active={isWsActive}
+                            style={{ padding: "5px 8px", fontSize: 12, opacity: isWsActive ? 1 : 0.72 }}
+                            onClick={() => navigateAndCloseDrawer({ kind: "workstream", workstreamId: ws.id })}
+                            title={ws.title}
+                          >
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                              <Archive size={11} style={{ flexShrink: 0 }} />
+                              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {ws.title}
+                              </span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
         {/* Collapsible 最近会话 Section (P0-10) */}
         {visibleSessions.length > 0 && (
           <div>
@@ -2171,6 +2399,39 @@ function AppShell() {
           />
         )}
 
+        {route.kind === "workstream" && (
+          <WorkstreamView
+            key={route.workstreamId}
+            hubUrl={hubUrl}
+            workstreamId={route.workstreamId}
+            workstreamSummary={activeWorkstream}
+            bots={bots}
+            nodes={nodes}
+            projects={projects}
+            theme={resolvedTheme}
+            onOpenSession={(sid: string) => {
+              setHighlightTurnIndex(null);
+              setRoute({ kind: "session", sessionId: sid });
+            }}
+            onOpenBot={(bid: string) => {
+              setLastBotSubTab("chats");
+              setRoute({ kind: "bot", botId: bid, subTab: "chats" });
+            }}
+            onOpenProject={(pid: string) => setRoute({ kind: "project", projectId: pid })}
+            onOpenInspector={(tab: InspectorTab, ctx?: InspectorOpenContext) => openInspector(tab, ctx)}
+            onDeleted={() => {
+              setRoute({ kind: "inbox" });
+              void refreshWorkstreams();
+              void refreshSessions();
+            }}
+            onRefresh={() => {
+              void refreshWorkstreams();
+              void refreshSessions();
+              void refreshProjects();
+            }}
+          />
+        )}
+
         {route.kind === "session" && activeSession && (
           <ConversationStage
             key={activeSession.id}
@@ -2182,6 +2443,7 @@ function AppShell() {
             project={activeProject}
             bots={bots}
             nodes={nodes}
+            workstreams={workstreams}
             childSessions={childSessionsForActive}
             liveText={liveTextBySession[activeSession.id] ?? ""}
             liveThinking={liveThinkingBySession[activeSession.id] ?? ""}
@@ -2197,8 +2459,17 @@ function AppShell() {
               setHighlightTurnIndex(null);
               setRoute({ kind: "session", sessionId: sid });
             }}
+            onOpenWorkstream={(wid: string) => {
+              setHighlightTurnIndex(null);
+              setRoute({ kind: "workstream", workstreamId: wid });
+            }}
+            onPromoteToWorkstream={(sess: SessionSummary) => {
+              setPromoteSessionDraft(sess);
+              setCreateWorkstreamOpen(true);
+            }}
             onRefresh={() => {
               void refreshSessions();
+              void refreshWorkstreams();
               void refreshInbox();
             }}
             onOpenInspector={(tab: InspectorTab, ctx?: InspectorOpenContext) => openInspector(tab, ctx)}
@@ -2234,6 +2505,7 @@ function AppShell() {
             hubUrl={hubUrl}
             bot={activeBot}
             nodes={nodes}
+            projects={projects}
             sessions={sessions}
             cronJobs={cronJobs}
             theme={resolvedTheme}
@@ -2256,6 +2528,7 @@ function AppShell() {
             onRefresh={() => {
               void refreshBots();
               void refreshSessions();
+              void refreshWorkstreams();
               void refreshObservatory();
             }}
           />
@@ -2602,6 +2875,7 @@ function AppShell() {
         bots={bots}
         projects={projects}
         sessions={sessions}
+        workstreams={workstreams}
         theme={resolvedTheme}
         inboxCount={inboxBadgeCount}
         onSelectSession={(sid, turnIndex) => {
@@ -2616,6 +2890,11 @@ function AppShell() {
           })
         }
         onSelectProject={(pid) => navigateAndCloseDrawer({ kind: "project", projectId: pid })}
+        onSelectWorkstream={(wid) => navigateAndCloseDrawer({ kind: "workstream", workstreamId: wid })}
+        onCreateWorkstream={() => {
+          setPromoteSessionDraft(null);
+          setCreateWorkstreamOpen(true);
+        }}
         onNavigate={(view) => navigateAndCloseDrawer({ kind: view })}
         onToggleTheme={toggleLightDarkTheme}
       />
@@ -2626,6 +2905,7 @@ function AppShell() {
         onOpenChange={setCreateBotOpen}
         hubUrl={hubUrl}
         nodes={nodes}
+        projects={projects}
         onCreated={(bot) => {
           void refreshBots();
           setLastBotSubTab("chats");
@@ -2641,6 +2921,46 @@ function AppShell() {
         onCreated={(proj) => {
           void refreshProjects();
           setRoute({ kind: "project", projectId: proj.id });
+        }}
+      />
+      <CreateWorkstreamDialog
+        open={createWorkstreamOpen}
+        onOpenChange={(nextOpen) => {
+          setCreateWorkstreamOpen(nextOpen);
+          if (!nextOpen) setPromoteSessionDraft(null);
+        }}
+        hubUrl={hubUrl}
+        bots={bots}
+        initialTitle={
+          promoteSessionDraft
+            ? getSessionDisplayTitle(
+                promoteSessionDraft,
+                botById.get(promoteSessionDraft.botId)?.name,
+              )
+            : ""
+        }
+        initialCoordinatorBotId={promoteSessionDraft?.botId ?? ""}
+        onCreated={(ws: WorkstreamRecord) => {
+          const promoted = promoteSessionDraft;
+          setPromoteSessionDraft(null);
+          if (promoted) {
+            void hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(promoted.id)}`, {
+              method: "PATCH",
+              body: JSON.stringify({ workstreamId: ws.id }),
+            })
+              .then(() => {
+                toast.success(`已将当前会话归入新事项「${ws.title}」`);
+                void refreshSessions();
+                void refreshWorkstreams();
+              })
+              .catch((err) => {
+                toast.error(err instanceof Error ? err.message : "自动绑定会话到新事项失败");
+                void refreshWorkstreams();
+              });
+            return;
+          }
+          void refreshWorkstreams();
+          setRoute({ kind: "workstream", workstreamId: ws.id });
         }}
       />
     </div>

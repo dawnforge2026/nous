@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -53,6 +53,9 @@ CREATE TABLE IF NOT EXISTS sessions (
   title                   TEXT,
   source                  TEXT,
   project_id              TEXT,
+  workstream_id           TEXT,
+  stage_tag               TEXT,
+  context_mode            TEXT NOT NULL DEFAULT 'standard' CHECK(context_mode IN ('standard', 'minimal')),
   worktree_id             TEXT,
   worktree_path           TEXT,
   branch_name             TEXT,
@@ -148,6 +151,8 @@ CREATE INDEX IF NOT EXISTS idx_jobs_session ON jobs(session_id, state);
 CREATE TABLE IF NOT EXISTS worktrees (
   id              TEXT PRIMARY KEY,
   node_id         TEXT NOT NULL,
+  workstream_id   TEXT,
+  project_id      TEXT,
   repo_path       TEXT NOT NULL,
   worktree_path   TEXT NOT NULL,
   branch          TEXT NOT NULL,
@@ -226,6 +231,7 @@ CREATE TABLE IF NOT EXISTS pending_child_reports (
   bot_name          TEXT NOT NULL,
   status            TEXT NOT NULL,
   summary_text      TEXT NOT NULL,
+  batch_id          TEXT,
   created_at        INTEGER NOT NULL,
   consumed_at       INTEGER
 );
@@ -243,6 +249,56 @@ CREATE TABLE IF NOT EXISTS projects (
   updated_at      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_projects_node ON projects(node_id);
+
+-- 16. 事项级工作流容器（Workstreams；coordinator_bot_id 不设阻塞外键以确保 deleteBot 幂等安全）
+CREATE TABLE IF NOT EXISTS workstreams (
+  id                 TEXT PRIMARY KEY,
+  title              TEXT NOT NULL,
+  status             TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'archived')),
+  coordinator_bot_id TEXT,
+  brief_md           TEXT NOT NULL DEFAULT '',
+  closure_summary    TEXT,
+  tags_json          TEXT NOT NULL DEFAULT '[]',
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL,
+  archived_at        INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_workstreams_status ON workstreams(status, updated_at DESC);
+
+-- 17. Workstream 按需文档（PRD / 接口契约 / 设计方案）
+CREATE TABLE IF NOT EXISTS workstream_docs (
+  id            TEXT PRIMARY KEY,
+  workstream_id TEXT NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
+  slug          TEXT NOT NULL,
+  title         TEXT NOT NULL,
+  content_md    TEXT NOT NULL DEFAULT '',
+  author_bot_id TEXT,
+  updated_at    INTEGER NOT NULL,
+  UNIQUE(workstream_id, slug)
+);
+
+-- 18. Workstream 全文检索虚拟表（trigram 支持中英文冷检索）
+CREATE VIRTUAL TABLE IF NOT EXISTS workstream_fts USING fts5(
+  workstream_id UNINDEXED,
+  title,
+  brief_md,
+  closure_summary,
+  tokenize = 'trigram'
+);
+
+-- 19. 多 Bot 委派扇出批次汇聚表
+CREATE TABLE IF NOT EXISTS delegation_batches (
+  id                 TEXT PRIMARY KEY,
+  parent_session_id  TEXT NOT NULL,
+  workstream_id      TEXT,
+  wake_policy        TEXT NOT NULL DEFAULT 'immediate' CHECK(wake_policy IN ('immediate', 'wait_all', 'wait_all_or_error')),
+  expected_sessions  TEXT NOT NULL DEFAULT '[]',
+  completed_sessions TEXT NOT NULL DEFAULT '[]',
+  status             TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'flushed', 'cancelled')),
+  created_at         INTEGER NOT NULL,
+  updated_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_delegation_batches_parent ON delegation_batches(parent_session_id, status);
 `;
 
 export class CoreDatabase {
@@ -260,7 +316,7 @@ export class CoreDatabase {
       this.db.exec("PRAGMA synchronous = NORMAL;");
     }
     this.db.exec(CORE_SCHEMA_SQL);
-    // Idempotent schema migrations for pre-v0.6.0 databases
+    // Idempotent schema migrations for pre-v0.7.0 databases
     const jobCols = this.db.prepare("PRAGMA table_info(jobs)").all() as Array<{ name: string }>;
     if (!jobCols.some((c) => c.name === "permission_level")) {
       this.db.exec(
@@ -277,6 +333,17 @@ export class CoreDatabase {
     if (!sessionCols.some((c) => c.name === "project_id")) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN project_id TEXT;");
     }
+    if (!sessionCols.some((c) => c.name === "workstream_id")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN workstream_id TEXT;");
+    }
+    if (!sessionCols.some((c) => c.name === "stage_tag")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN stage_tag TEXT;");
+    }
+    if (!sessionCols.some((c) => c.name === "context_mode")) {
+      this.db.exec(
+        "ALTER TABLE sessions ADD COLUMN context_mode TEXT NOT NULL DEFAULT 'standard' CHECK(context_mode IN ('standard', 'minimal'));",
+      );
+    }
     if (!sessionCols.some((c) => c.name === "worktree_path")) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN worktree_path TEXT;");
     }
@@ -289,6 +356,17 @@ export class CoreDatabase {
     if (!sessionCols.some((c) => c.name === "pinned")) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;");
     }
+    const worktreeCols = this.db.prepare("PRAGMA table_info(worktrees)").all() as Array<{ name: string }>;
+    if (!worktreeCols.some((c) => c.name === "workstream_id")) {
+      this.db.exec("ALTER TABLE worktrees ADD COLUMN workstream_id TEXT;");
+    }
+    if (!worktreeCols.some((c) => c.name === "project_id")) {
+      this.db.exec("ALTER TABLE worktrees ADD COLUMN project_id TEXT;");
+    }
+    const reportCols = this.db.prepare("PRAGMA table_info(pending_child_reports)").all() as Array<{ name: string }>;
+    if (!reportCols.some((c) => c.name === "batch_id")) {
+      this.db.exec("ALTER TABLE pending_child_reports ADD COLUMN batch_id TEXT;");
+    }
     const eventCols = this.db.prepare("PRAGMA table_info(session_events)").all() as Array<{ name: string }>;
     if (!eventCols.some((c) => c.name === "superseded")) {
       this.db.exec("ALTER TABLE session_events ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0;");
@@ -297,6 +375,10 @@ export class CoreDatabase {
     if (!cronCols.some((c) => c.name === "timezone")) {
       this.db.exec("ALTER TABLE cron_jobs ADD COLUMN timezone TEXT;");
     }
+    // Create indexes on migrated columns AFTER ALTER TABLE checks so pre-v7 DBs upgrade cleanly
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_workstream ON sessions(workstream_id);");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_worktrees_workstream ON worktrees(workstream_id);");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_pending_child_reports_batch ON pending_child_reports(batch_id);");
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")
       .run(String(SCHEMA_VERSION));

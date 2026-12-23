@@ -362,11 +362,16 @@ describe("Phase 2 End-to-End: IM Channels + Four-Layer Knowledge + Credential-Is
       actionValue: draftApproveVal,
     });
 
-    // Verify SKILL.md is persisted into the isolated Knowledge Git repository with a clean Git commit!
-    await waitFor(() => existsSync(join(knowledgeDir, "global", "skills", "linux-bwrap-probe", "SKILL.md")));
+    // Verify SKILL.md is persisted into the source Bot's private Knowledge dir by default (v0.7.0) with a clean Git commit!
+    await waitFor(() =>
+      existsSync(join(knowledgeDir, "bots", bot.slug, "skills", "linux-bwrap-probe", "SKILL.md")),
+    );
+    expect(existsSync(join(knowledgeDir, "global", "skills", "linux-bwrap-probe", "SKILL.md"))).toBe(false);
     const commits = await hub.knowledge.logCommits(5);
     expect(commits.some((c) => c.subject.includes("linux-bwrap-probe"))).toBe(true);
-    expect(hub.knowledge.loadSkill("linux-bwrap-probe")?.body).toContain("probeLinuxBwrapSandbox");
+    expect(hub.knowledge.loadSkill("linux-bwrap-probe", { slug: bot.slug })?.body).toContain(
+      "probeLinuxBwrapSandbox",
+    );
 
     const authHeaders = { authorization: `Bearer ${hub.apiToken}` };
 

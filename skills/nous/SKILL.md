@@ -15,7 +15,7 @@ Use `nous` whenever you need to dispatch AI sessions, run commands, manage persi
    - Remote browser (`agent-browser`, SSO, Chinese `insert_text`, `chrome-devtools-mcp`) -> read `references/browser.md`
    - Persistent background terminals (`herdr-core` / `nous pty`) -> read `references/pty.md`
    - Per-turn Hidden Git Refs & atomic rollback (`nous timemachine`) -> read `references/timemachine.md`
-   - Observatory, `doctor --sync`, dual-instance `work`/`home` profiles, 3-OS deploy, Cron -> read `references/ops.md`
+   - Workstreams, Observatory, `doctor --sync`, dual-instance `work`/`home` profiles, 3-OS deploy, Cron -> read `references/ops.md`
 
 ## Core Commands
 ```bash

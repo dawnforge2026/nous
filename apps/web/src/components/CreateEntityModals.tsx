@@ -1,15 +1,20 @@
 import { useEffect, useMemo, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { toast } from "sonner";
-import { FolderSearch, Loader2, X } from "lucide-react";
+import { FolderSearch, Layers, Loader2, X } from "lucide-react";
 import {
   formatNodeDisplay,
   hubFetch,
+  parseWorkstreamTags,
+  utf8ByteLength,
+  WORKSTREAM_BRIEF_MAX_BYTES,
   type BotSummary,
   type GitRepoCandidate,
   type NodeSummary,
+  type PermissionCapability,
   type ProjectSummary,
   type ProviderCatalogEntry,
+  type WorkstreamRecord,
 } from "../lib/api.js";
 
 const FALLBACK_DEFAULT_MODEL_BY_PROVIDER: Record<string, string> = {
@@ -24,6 +29,7 @@ interface CreateBotDialogProps {
   onOpenChange: (open: boolean) => void;
   hubUrl: string;
   nodes: NodeSummary[];
+  projects?: ProjectSummary[];
   onCreated: (bot: BotSummary) => void;
 }
 
@@ -32,14 +38,17 @@ export function CreateBotDialog({
   onOpenChange,
   hubUrl,
   nodes,
+  projects = [],
   onCreated,
 }: CreateBotDialogProps) {
   const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [defaultProjectId, setDefaultProjectId] = useState("");
   const [nodeId, setNodeId] = useState(nodes[0]?.id ?? "");
   const [provider, setProvider] = useState("");
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState<"low" | "medium" | "high" | "xhigh">("medium");
-  const [permissionPolicy, setPermissionPolicy] = useState<"L0" | "L1" | "L2">("L1");
+  const [permissionPolicy, setPermissionPolicy] = useState<PermissionCapability>("L1");
   const [homeDir, setHomeDir] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [catalog, setCatalog] = useState<ProviderCatalogEntry[]>([]);
@@ -66,6 +75,8 @@ export function CreateBotDialog({
   useEffect(() => {
     if (!open) {
       setName("");
+      setDescription("");
+      setDefaultProjectId("");
       setNodeId(nodes[0]?.id ?? "");
       setProvider("");
       setModel("");
@@ -137,6 +148,8 @@ export function CreateBotDialog({
         method: "POST",
         body: JSON.stringify({
           name: name.trim(),
+          ...(description.trim() ? { description: description.trim() } : {}),
+          ...(defaultProjectId ? { defaultProjectId } : {}),
           defaultNodeId: effectiveNodeId,
           defaultProvider: resolvedProvider,
           defaultModel: resolvedModel,
@@ -177,6 +190,18 @@ export function CreateBotDialog({
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 required
+              />
+            </div>
+
+            <div>
+              <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                职责描述（可选）
+              </label>
+              <input
+                className="ui-input"
+                placeholder="供多 Bot 委派发现的简短说明，例如：专注代码审阅与架构把关"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
               />
             </div>
 
@@ -230,30 +255,53 @@ export function CreateBotDialog({
               </div>
 
               <div>
-                <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>思考强度 / 权限上限</label>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <select
-                    className="ui-select mono"
-                    value={effort}
-                    onChange={(e) => setEffort(e.target.value as "low" | "medium" | "high" | "xhigh")}
-                  >
-                    <option value="low">low</option>
-                    <option value="medium">medium</option>
-                    <option value="high">high</option>
-                    <option value="xhigh">xhigh</option>
-                  </select>
-                  <select
-                    className="ui-select"
-                    value={permissionPolicy}
-                    onChange={(e) => setPermissionPolicy(e.target.value as "L0" | "L1" | "L2")}
-                  >
-                    <option value="L0">L0 只读</option>
-                    <option value="L1">L1 读写</option>
-                    <option value="L2">L2 审批</option>
-                  </select>
-                </div>
+                <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>思考强度</label>
+                <select
+                  className="ui-select mono"
+                  value={effort}
+                  onChange={(e) => setEffort(e.target.value as "low" | "medium" | "high" | "xhigh")}
+                >
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                  <option value="xhigh">xhigh</option>
+                </select>
               </div>
             </div>
+
+            <div>
+              <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                Bot 能力上限
+              </label>
+              <select
+                className="ui-select"
+                value={permissionPolicy}
+                onChange={(e) => setPermissionPolicy(e.target.value as PermissionCapability)}
+              >
+                <option value="L1">L1 · 可读写（高危操作强制审批）</option>
+                <option value="L0">L0 · 只读（禁止写文件/执行命令）</option>
+              </select>
+            </div>
+
+            {projects.length > 0 && (
+              <div>
+                <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                  默认关联代码项目（可选）
+                </label>
+                <select
+                  className="ui-select"
+                  value={defaultProjectId}
+                  onChange={(e) => setDefaultProjectId(e.target.value)}
+                >
+                  <option value="">不绑定默认项目</option>
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.defaultBranch} · {p.nodeId})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             <div>
               <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
@@ -588,3 +636,196 @@ export function CreateProjectDialog({
     </Dialog.Root>
   );
 }
+
+interface CreateWorkstreamDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  hubUrl: string;
+  bots: BotSummary[];
+  initialTitle?: string;
+  initialCoordinatorBotId?: string | null;
+  initialBriefMd?: string;
+  onCreated: (workstream: WorkstreamRecord) => void;
+}
+
+export function CreateWorkstreamDialog({
+  open,
+  onOpenChange,
+  hubUrl,
+  bots,
+  initialTitle = "",
+  initialCoordinatorBotId = "",
+  initialBriefMd = "",
+  onCreated,
+}: CreateWorkstreamDialogProps) {
+  const [title, setTitle] = useState(initialTitle);
+  const [coordinatorBotId, setCoordinatorBotId] = useState(initialCoordinatorBotId ?? "");
+  const [briefMd, setBriefMd] = useState(initialBriefMd);
+  const [tagsText, setTagsText] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  const briefBytes = useMemo(() => utf8ByteLength(briefMd), [briefMd]);
+
+  useEffect(() => {
+    if (open) {
+      setTitle(initialTitle);
+      setCoordinatorBotId(initialCoordinatorBotId ?? "");
+      setBriefMd(initialBriefMd);
+      setTagsText("");
+    } else {
+      setTitle("");
+      setCoordinatorBotId("");
+      setBriefMd("");
+      setTagsText("");
+    }
+  }, [open, initialTitle, initialCoordinatorBotId, initialBriefMd]);
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!title.trim()) {
+      toast.error("请填写事项标题");
+      return;
+    }
+    if (briefBytes > WORKSTREAM_BRIEF_MAX_BYTES) {
+      toast.error(`初始契约超过 ${WORKSTREAM_BRIEF_MAX_BYTES} B 上限`);
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const tags = parseWorkstreamTags(tagsText);
+      const res = await hubFetch<{ workstream: WorkstreamRecord }>(hubUrl, "/api/v1/workstreams", {
+        method: "POST",
+        body: JSON.stringify({
+          title: title.trim(),
+          coordinatorBotId: coordinatorBotId || null,
+          ...(briefMd.trim() ? { briefMd } : {}),
+          ...(tags.length > 0 ? { tags } : {}),
+        }),
+      });
+      toast.success(`已创建事项 "${res.workstream.title}"`);
+      onOpenChange(false);
+      onCreated(res.workstream);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "创建事项失败");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="radix-overlay" />
+        <Dialog.Content className="radix-content">
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
+            <Dialog.Title
+              style={{
+                margin: 0,
+                fontSize: 16,
+                fontWeight: 650,
+                display: "flex",
+                alignItems: "center",
+                gap: 7,
+              }}
+            >
+              <Layers size={17} color="var(--accent-primary)" />
+              <span>新建工作流 / 事项</span>
+            </Dialog.Title>
+            <Dialog.Close asChild>
+              <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" aria-label="关闭">
+                <X size={15} />
+              </button>
+            </Dialog.Close>
+          </div>
+          <form onSubmit={(e) => void handleSubmit(e)} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div>
+              <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>事项标题</label>
+              <input
+                autoFocus
+                className="ui-input"
+                placeholder="例如：多端同步重构 / API 性能优化 / 版本发布准备"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                required
+              />
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+              <div>
+                <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                  主控 Bot（单写者，可选）
+                </label>
+                <select
+                  className="ui-select"
+                  value={coordinatorBotId}
+                  onChange={(e) => setCoordinatorBotId(e.target.value)}
+                >
+                  <option value="">不指定（任意可写 Bot 可更新）</option>
+                  {bots.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                  标签（逗号分隔，可选）
+                </label>
+                <input
+                  className="ui-input"
+                  placeholder="例如：release, backend"
+                  value={tagsText}
+                  onChange={(e) => setTagsText(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
+                <label style={{ fontSize: 12, fontWeight: 600 }}>初始共享契约 brief_md（可选）</label>
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: 11,
+                    color:
+                      briefBytes > WORKSTREAM_BRIEF_MAX_BYTES
+                        ? "var(--status-danger)"
+                        : "var(--text-muted)",
+                  }}
+                >
+                  {briefBytes} / {WORKSTREAM_BRIEF_MAX_BYTES} B
+                </span>
+              </div>
+              <textarea
+                className="ui-textarea mono"
+                rows={5}
+                placeholder="简要写下目标、范围边界或关键约束；大段资料可在创建后放入「按需文档」..."
+                value={briefMd}
+                onChange={(e) => setBriefMd(e.target.value)}
+                style={{ fontSize: 12.5, lineHeight: 1.5 }}
+              />
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+              <Dialog.Close asChild>
+                <button type="button" className="ui-btn ui-btn-sm">
+                  取消
+                </button>
+              </Dialog.Close>
+              <button
+                type="submit"
+                className="ui-btn ui-btn-primary ui-btn-sm"
+                disabled={submitting || briefBytes > WORKSTREAM_BRIEF_MAX_BYTES}
+              >
+                {submitting ? "创建中..." : "创建事项"}
+              </button>
+            </div>
+          </form>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
