@@ -5,25 +5,44 @@ import {
   INLINE_VISUAL_SANDBOX,
 } from "../lib/inline-visuals.js";
 
-interface InlineVisualCardProps {
+export interface InlineVisualCardProps {
   id: string;
   title: string;
   html: string;
+  theme?: "light" | "dark";
 }
 
 const MIN_HEIGHT = 120;
 const MAX_HEIGHT = 680;
 
+function readDocumentTheme(): "light" | "dark" {
+  if (typeof document === "undefined") return "light";
+  return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+}
+
 /**
  * Sandboxed Inline Visual card inside Sessions view.
  * Security invariant: strictly `sandbox="allow-scripts"` (NEVER `allow-same-origin`) + zero-network CSP.
  */
-export function InlineVisualCard({ id, title, html }: InlineVisualCardProps) {
+export function InlineVisualCard({ id, title, html, theme }: InlineVisualCardProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [height, setHeight] = useState(220);
   const [showSource, setShowSource] = useState(false);
+  const [observedTheme, setObservedTheme] = useState<"light" | "dark">(readDocumentTheme);
 
-  const srcDoc = useMemo(() => buildSandboxedVisualSrcDoc(html, id), [html, id]);
+  useEffect(() => {
+    if (theme || typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+    const obs = new MutationObserver(() => setObservedTheme(readDocumentTheme()));
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    return () => obs.disconnect();
+  }, [theme]);
+
+  const effectiveTheme = theme ?? observedTheme;
+
+  const srcDoc = useMemo(
+    () => buildSandboxedVisualSrcDoc(html, id, effectiveTheme),
+    [html, id, effectiveTheme],
+  );
 
   useEffect(() => {
     const onMessage = (evt: MessageEvent) => {
@@ -44,7 +63,10 @@ export function InlineVisualCard({ id, title, html }: InlineVisualCardProps) {
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <ShieldCheck size={14} color="var(--status-ok)" />
           <strong style={{ fontSize: 12.5 }}>{title}</strong>
-          <span className="ui-badge ui-badge-ok" title="sandbox='allow-scripts' without allow-same-origin; zero-network CSP">
+          <span
+            className="ui-badge ui-badge-ok"
+            title="sandbox='allow-scripts' without allow-same-origin; zero-network CSP"
+          >
             沙箱 · 零网络
           </span>
         </div>

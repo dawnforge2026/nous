@@ -589,6 +589,18 @@ export function buildCli(): Command {
         g.json,
       );
     });
+  nodesCmd
+    .command("repos")
+    .description("Discover primary Git repositories under a node's allowedRoots")
+    .requiredOption("--node <nodeId>")
+    .option("--depth <n>", "Max directory scan depth (0-4)", "2")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/git-repos?maxDepth=${Number(opts.depth)}`),
+        g.json,
+      );
+    });
 
   const botsCmd = program.command("bots").description("Manage bots");
   const splitCsv = (val?: string) =>
@@ -680,8 +692,25 @@ export function buildCli(): Command {
       });
       printOut(res, g.json);
     });
+  botsCmd
+    .command("delete <idOrName>")
+    .description("Delete a Bot and clean up its sessions/bindings")
+    .action(async (idOrName: string) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(await hubApi(`/api/v1/bots/${encodeURIComponent(idOrName)}`, { method: "DELETE" }), g.json);
+    });
 
-  const sessCmd = program.command("session").description("Manage sessions and turns");
+  const sessCmd = program.command("session").alias("sessions").description("Manage sessions and turns");
+  sessCmd
+    .command("list")
+    .description("List sessions with previews, pin, and archive state")
+    .option("--archived", "Show only archived sessions")
+    .option("--active", "Show only non-archived sessions")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = opts.archived ? "?archived=true" : opts.active ? "?archived=false" : "";
+      printOut(await hubApi(`/api/v1/sessions${qs}`), g.json);
+    });
   sessCmd
     .command("create")
     .requiredOption("--bot <botId>")
@@ -708,16 +737,38 @@ export function buildCli(): Command {
 
   sessCmd
     .command("update")
-    .description("Update metadata (e.g. title) on an existing session")
+    .description("Update metadata (title, archive, pin) on an existing session")
     .requiredOption("--session <sessionId>")
-    .requiredOption("--title <title>", "New human-readable title (empty string clears)")
+    .option("--title <title>", "New human-readable title (empty string clears)")
+    .option("--archive", "Mark session as archived")
+    .option("--unarchive", "Restore session from archive")
+    .option("--pin", "Pin session to top")
+    .option("--unpin", "Unpin session")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const patch: Record<string, unknown> = {};
+      if (opts.title !== undefined) patch.title = opts.title === "" ? null : opts.title;
+      if (opts.archive) patch.archived = true;
+      if (opts.unarchive) patch.archived = false;
+      if (opts.pin) patch.pinned = true;
+      if (opts.unpin) patch.pinned = false;
       printOut(
         await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}`, {
           method: "PATCH",
-          body: JSON.stringify({ title: opts.title === "" ? null : opts.title }),
+          body: JSON.stringify(patch),
         }),
+        g.json,
+      );
+    });
+
+  sessCmd
+    .command("delete")
+    .description("Permanently delete a session and its events/child delegation sessions")
+    .requiredOption("--session <sessionId>")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}`, { method: "DELETE" }),
         g.json,
       );
     });
@@ -761,6 +812,7 @@ export function buildCli(): Command {
     .option("--limit <n>", "Max events to return")
     .option("--after-seq <n>", "Return events strictly after this seq cursor (for incremental polling)")
     .option("--tail <n>", "Return the latest N events in chronological order")
+    .option("--include-superseded", "Include post-rollback superseded events")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const qs = new URLSearchParams();
@@ -768,6 +820,7 @@ export function buildCli(): Command {
       if (opts.afterSeq !== undefined) qs.set("afterSeq", String(opts.afterSeq));
       if (opts.limit !== undefined) qs.set("limit", String(opts.limit));
       else if (opts.tail === undefined) qs.set("limit", "100");
+      if (opts.includeSuperseded) qs.set("includeSuperseded", "1");
       printOut(
         await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/events?${qs.toString()}`),
         g.json,
@@ -793,15 +846,22 @@ export function buildCli(): Command {
 
   sessCmd
     .command("steer")
-    .description("Send live mid-turn steering instruction to an in-flight session run")
+    .description("Send live mid-turn steering instruction (and optional artifacts) to an in-flight session run")
     .requiredOption("--session <sessionId>")
-    .requiredOption("--text <text>")
+    .option("--text <text>", "Steering instruction text")
+    .option("--artifact <artifactIds...>", "Optional Hub Artifact IDs to attach")
     .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();
+      const artifacts = Array.isArray(opts.artifact)
+        ? (opts.artifact as string[]).map((artifactId) => ({ artifactId }))
+        : undefined;
       printOut(
         await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/steer`, {
           method: "POST",
-          body: JSON.stringify({ text: opts.text }),
+          body: JSON.stringify({
+            ...(opts.text ? { text: opts.text } : {}),
+            ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
+          }),
         }),
         g.json,
       );
@@ -1038,10 +1098,11 @@ export function buildCli(): Command {
   });
   projectsCmd
     .command("session <projectId>")
-    .option("--mode <mode>", "new_worktree|main_checkout", "new_worktree")
+    .option("--mode <mode>", "new_worktree|main_checkout|existing_worktree", "new_worktree")
     .option("--bot <botId>", "Bot ID override")
     .option("--branch <branch>", "Branch name for new worktree")
     .option("--base <ref>", "Base branch/ref")
+    .option("--worktree <dir>", "Existing or custom target worktree path")
     .option("--title <title>", "Human-readable session title")
     .action(async (projectId: string, opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
@@ -1053,6 +1114,7 @@ export function buildCli(): Command {
             ...(opts.bot ? { botId: opts.bot } : {}),
             ...(opts.branch ? { branch: opts.branch } : {}),
             ...(opts.base ? { baseRef: opts.base } : {}),
+            ...(opts.worktree ? { worktreePath: normalizeRemotePathInput(opts.worktree) } : {}),
             ...(opts.title ? { title: opts.title } : {}),
             source: "cli",
           }),
@@ -1156,6 +1218,13 @@ export function buildCli(): Command {
         g.json,
       );
     });
+  cronCmd
+    .command("run <id>")
+    .description("Manually trigger a Cron job immediately")
+    .action(async (id: string) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(await hubApi(`/api/v1/cron/${encodeURIComponent(id)}/run`, { method: "POST" }), g.json);
+    });
   cronCmd.command("tick").action(async () => {
     const g = program.opts<{ hub: string; json: boolean }>();
     printOut(await hubApi("/api/v1/cron/tick", { method: "POST" }), g.json);
@@ -1164,6 +1233,22 @@ export function buildCli(): Command {
     const g = program.opts<{ hub: string; json: boolean }>();
     printOut(await hubApi(`/api/v1/cron/${encodeURIComponent(id)}`, { method: "DELETE" }), g.json);
   });
+
+  const providersCmd = program.command("providers").description("Inspect available ACP providers and model catalogs");
+  providersCmd.command("models").action(async () => {
+    const g = program.opts<{ json: boolean }>();
+    printOut(await hubApi("/api/v1/providers/models"), g.json);
+  });
+
+  const updatesCmd = program.command("updates").description("Check Hub-proxied Nous release updates");
+  updatesCmd
+    .command("latest")
+    .option("--force", "Bypass Hub 10-minute manifest cache", false)
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = opts.force ? "?force=1" : "";
+      printOut(await hubApi(`/api/v1/updates/latest${qs}`), g.json);
+    });
 
   // ---------- Observatory, Time Machine, Persistent PTY & Remote Browser Commands ----------
 
@@ -1199,40 +1284,47 @@ export function buildCli(): Command {
   tmCmd
     .command("diff")
     .requiredOption("--session <sessionId>")
-    .requiredOption("--worktree <dir>")
-    .requiredOption("--from <ref>")
-    .requiredOption("--to <ref>")
+    .option("--worktree <dir>")
+    .option("--from <ref>")
+    .option("--to <ref>")
+    .option("--mode <mode>", "Optional live diff mode: working_tree|staged|vs_base")
+    .option("--base <ref>", "Optional base ref for vs_base mode")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
-      const qs = new URLSearchParams({
-        worktreePath: normalizeRemotePathInput(opts.worktree),
-        from: opts.from,
-        to: opts.to,
-      }).toString();
+      const params: Record<string, string> = {};
+      if (opts.worktree) params.worktreePath = normalizeRemotePathInput(opts.worktree);
+      if (opts.from) params.from = opts.from;
+      if (opts.to) params.to = opts.to;
+      if (opts.mode) params.mode = opts.mode;
+      if (opts.base) params.base = opts.base;
+      const qs = new URLSearchParams(params).toString();
       printOut(await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/diff?${qs}`), g.json);
     });
   tmCmd
     .command("rollback")
     .requiredOption("--session <sessionId>")
-    .requiredOption("--worktree <dir>")
-    .requiredOption("--turn <n>", "Target turn index to roll back to")
-    .requiredOption("--ref <refName>", "Hidden Git Ref name")
+    .option("--worktree <dir>")
+    .requiredOption("--turn <n>", "Target turn index to roll back to (0 = HEAD baseline)")
+    .option("--ref <refName>", "Hidden Git Ref name (defaults to HEAD when --turn 0)")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
         await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/rollback`, {
           method: "POST",
           body: JSON.stringify({
-            worktreePath: normalizeRemotePathInput(opts.worktree),
+            ...(opts.worktree ? { worktreePath: normalizeRemotePathInput(opts.worktree) } : {}),
             targetTurnIndex: Number(opts.turn),
-            refName: opts.ref,
+            ...(opts.ref ? { refName: opts.ref } : {}),
           }),
         }),
         g.json,
       );
     });
 
-  const wtCmd = program.command("worktree").description("Manage isolated Git worktrees on connected nodes");
+  const wtCmd = program
+    .command("worktree")
+    .alias("worktrees")
+    .description("Manage isolated Git worktrees, live status, and live diffs on connected nodes");
   wtCmd
     .command("create")
     .requiredOption("--node <nodeId>")
@@ -1268,6 +1360,39 @@ export function buildCli(): Command {
       );
     });
   wtCmd
+    .command("status")
+    .description("Inspect live Git branch, ahead/behind, and dirty file counts for a worktree")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--worktree <dir>", "Absolute path of the worktree")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = new URLSearchParams({ worktreePath: normalizeRemotePathInput(opts.worktree) }).toString();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/worktrees/status?${qs}`),
+        g.json,
+      );
+    });
+  wtCmd
+    .command("diff")
+    .description("Inspect live Git diff (working_tree | staged | vs_base) for a worktree")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--worktree <dir>", "Absolute path of the worktree")
+    .option("--mode <mode>", "working_tree|staged|vs_base", "working_tree")
+    .option("--base <ref>", "Base branch/ref for vs_base mode")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const params: Record<string, string> = {
+        worktreePath: normalizeRemotePathInput(opts.worktree),
+        mode: opts.mode,
+      };
+      if (opts.base) params.base = opts.base;
+      const qs = new URLSearchParams(params).toString();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/worktrees/live-diff?${qs}`),
+        g.json,
+      );
+    });
+  wtCmd
     .command("remove")
     .requiredOption("--node <nodeId>")
     .requiredOption("--repo <dir>", "Absolute path to the base Git repository")
@@ -1288,7 +1413,7 @@ export function buildCli(): Command {
       );
     });
 
-  const ptyCmd = program.command("pty").description("Manage remote persistent herdr-core (hc) terminals");
+  const ptyCmd = program.command("pty").description("Manage remote persistent interactive & herdr-core (hc) terminals");
   ptyCmd
     .command("list")
     .requiredOption("--node <nodeId>")
@@ -1300,9 +1425,10 @@ export function buildCli(): Command {
     .command("run")
     .requiredOption("--node <nodeId>")
     .requiredOption("--name <name>")
-    .requiredOption("--cwd <dir>")
-    .requiredOption("--cmd <command>")
+    .option("--cwd <dir>", "Optional working directory (defaults to node allowedRoot/home)")
+    .option("--cmd <command>", "Optional command (defaults to OS shell)")
     .option("--args <args...>", "Command arguments")
+    .option("--mode <mode>", "auto|interactive|herdr", "auto")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
@@ -1310,8 +1436,9 @@ export function buildCli(): Command {
           method: "POST",
           body: JSON.stringify({
             name: opts.name,
-            cwd: normalizeRemotePathInput(opts.cwd),
-            command: [opts.cmd, ...(opts.args ?? [])],
+            ...(opts.cwd ? { cwd: normalizeRemotePathInput(opts.cwd) } : {}),
+            ...(opts.cmd ? { command: [opts.cmd, ...(opts.args ?? [])] } : {}),
+            mode: opts.mode,
           }),
         }),
         g.json,

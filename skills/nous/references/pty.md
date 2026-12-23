@@ -1,14 +1,14 @@
-# Nous Persistent PTY (`nous pty` / `herdr-core`)
+# Nous Persistent & Interactive PTY (`nous pty` / built-in PTY & `herdr-core`)
 
-Use `nous pty` (instead of `nous exec`) whenever a process must stay alive across turns or Hub restarts (dev servers, test watchers, docker compose, interactive REPLs).
+Use `nous pty` (instead of `nous exec`) whenever a process must stay alive across turns or needs an interactive shell (dev servers, test watchers, docker compose, interactive REPLs). Nodes automatically support built-in cross-platform interactive PTYs even when `herdr-core` (`hc`) is not installed.
 
 ## Commands
 ```bash
-# List active persistent terminals on a node
+# List active persistent terminals, backend, and default OS shell/cwd on a node
 nous pty list --node <nodeId> --json
 
-# Launch a named persistent background terminal
-nous pty run --node <nodeId> --name dev-server --cwd <absPath> --cmd pnpm --args dev --json
+# Launch a named persistent terminal (--cwd and --cmd default to node allowedRoot & OS shell)
+nous pty run --node <nodeId> --name dev-server [--cwd <absPath>] [--cmd pnpm --args dev] [--mode auto|interactive|herdr] --json
 
 # Read recent scrollback lines
 nous pty read --node <nodeId> --name dev-server --lines 120 --json
@@ -21,5 +21,5 @@ nous pty kill --node <nodeId> --name dev-server --json
 ```
 
 ## Notes
-- Linux/macOS run on Unix PTY; Windows runs on native ConPTY.
+- Linux/macOS allocate a real OS pseudo-terminal (`pty.fork` + live resize) or bridge `herdr-core`; Windows uses native `pwsh`/`powershell` or ConPTY.
 - Always check `nous pty list --node <nodeId> --json` before starting a duplicate server on the same port.

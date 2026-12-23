@@ -153,4 +153,69 @@ describe("@nous/core-engine Native Observatory", () => {
 
     coreDb.close();
   });
+
+  it("PR #17: normalizes raw multi-line shell scripts and MCP/file tools into canonical single-line Observatory toolStats", () => {
+    const coreDb = new CoreDatabase(":memory:");
+    const orch = new CoreOrchestrator(coreDb, new CoreEventBus());
+    orch.upsertNode({
+      id: "node-obs-1",
+      name: "Obs Node",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pk-obs",
+      capabilities: { acpProviders: ["codex-acp"], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+      allowedRoots: [],
+      status: "online",
+    });
+    const bot = orch.createBot({
+      name: "obs-bot",
+      defaultNodeId: "node-obs-1",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      homeDir: "/tmp",
+    });
+    const sess = orch.createSession({ botId: bot.id });
+    const turn = orch.submitTurn({
+      callerId: "test",
+      requestId: "obs-norm-1",
+      sessionId: sess.id,
+      cwd: "/tmp",
+      userPrompt: "Test tool normalization",
+    });
+
+    const samples = [
+      { id: "c1", name: "bash -lc 'set -e\ncd /repo\npnpm test\ngit status'", dur: 300 },
+      { id: "c2", name: "git status && pnpm build", dur: 100 },
+      { id: "c3", name: "read_file", dur: 50 },
+      { id: "c4", name: "replace_file_content", dur: 80 },
+      { id: "c5", name: "mcp__nous-hub__nous_bot_delegate", dur: 400 },
+    ];
+    for (const s of samples) {
+      orch.ingestTurnEvent({
+        sessionId: sess.id,
+        runId: turn.runId,
+        generation: turn.generation,
+        event: { type: "tool_start", callId: s.id, name: s.name, input: {} },
+      });
+      orch.ingestTurnEvent({
+        sessionId: sess.id,
+        runId: turn.runId,
+        generation: turn.generation,
+        event: { type: "tool_end", callId: s.id, output: "ok", isError: false, durationMs: s.dur },
+      });
+    }
+
+    const overview = orch.getObservatoryOverview();
+    const byName = new Map(overview.toolStats.map((t) => [t.toolName, t]));
+    expect(byName.get("Shell")).toMatchObject({ calls: 2, avgDurationMs: 200, maxDurationMs: 300 });
+    expect(byName.get("Read File")).toMatchObject({ calls: 1, avgDurationMs: 50 });
+    expect(byName.get("Edit File")).toMatchObject({ calls: 1, avgDurationMs: 80 });
+    expect(byName.get("MCP: nous_bot_delegate")).toMatchObject({ calls: 1, avgDurationMs: 400 });
+    for (const stat of overview.toolStats) {
+      expect(stat.toolName).not.toMatch(/[\r\n]/);
+      expect(stat.toolName.length).toBeLessThanOrEqual(48);
+    }
+
+    coreDb.close();
+  });
 });

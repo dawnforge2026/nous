@@ -1,6 +1,8 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
+  Bookmark,
+  Globe,
   KeyRound,
   Moon,
   RefreshCw,
@@ -8,24 +10,32 @@ import {
   ShieldCheck,
   Sparkles,
   Sun,
+  Trash2,
+  Wifi,
   WifiOff,
 } from "lucide-react";
-import { isInsecureRemoteHttp } from "../lib/api.js";
+import type { SavedHubBookmark } from "../lib/api.js";
+import { classifyHubNetwork } from "../lib/platform.js";
 import type { LocalProfileSummary } from "../lib/tauri-bridge.js";
+import { WEB_APP_VERSION } from "./UpdateBanner.js";
 
-interface ConnectHubScreenProps {
+export interface ConnectHubScreenProps {
   hubUrl: string;
   mode: "auth_required" | "connection_error";
   errorDetail: string | null;
   connecting: boolean;
   theme: "light" | "dark";
   isDesktop: boolean;
+  isFirstTimeSetup?: boolean;
   localProfiles: LocalProfileSummary[];
+  savedHubs: SavedHubBookmark[];
   onToggleTheme: () => void;
   onChangeHubUrl: (url: string) => void;
-  onSubmitAuth: (hubUrl: string, token: string) => Promise<void>;
-  onRetryConnection: (hubUrl: string) => Promise<void>;
+  onSubmitAuth: (hubUrl: string, token: string, opts: { rememberCredential: boolean; label?: string }) => Promise<void>;
+  onRetryConnection: (hubUrl: string, opts?: { label?: string }) => Promise<void>;
   onConnectLocalProfile: (profile: LocalProfileSummary) => Promise<void>;
+  onConnectSavedHub: (bookmark: SavedHubBookmark) => Promise<void>;
+  onRemoveSavedHub: (idOrUrl: string) => void;
 }
 
 export function ConnectHubScreen({
@@ -35,18 +45,30 @@ export function ConnectHubScreen({
   connecting,
   theme,
   isDesktop,
+  isFirstTimeSetup = false,
   localProfiles,
+  savedHubs,
   onToggleTheme,
   onChangeHubUrl,
   onSubmitAuth,
   onRetryConnection,
   onConnectLocalProfile,
+  onConnectSavedHub,
+  onRemoveSavedHub,
 }: ConnectHubScreenProps) {
   const [urlDraft, setUrlDraft] = useState(hubUrl);
+  const [labelDraft, setLabelDraft] = useState("");
   const [tokenDraft, setTokenDraft] = useState("");
+  const [rememberCredential, setRememberCredential] = useState(isDesktop);
   const [localError, setLocalError] = useState<string | null>(null);
 
-  const insecureHttp = isInsecureRemoteHttp(urlDraft);
+  // Sync urlDraft whenever parent hubUrl changes (P2-10)
+  useEffect(() => {
+    setUrlDraft(hubUrl);
+  }, [hubUrl]);
+
+  const networkKind = classifyHubNetwork(urlDraft);
+  const requiresTokenNow = mode === "auth_required" && !tokenDraft.trim();
 
   async function handleFormSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -55,12 +77,17 @@ export function ConnectHubScreen({
       setLocalError("Hub 地址需以 http:// 或 https:// 开头");
       return;
     }
+    if (mode === "auth_required" && !tokenDraft.trim()) {
+      setLocalError("当前 Hub 需要 API Token，请输入后再连接");
+      return;
+    }
     setLocalError(null);
     onChangeHubUrl(cleanUrl);
+    const label = labelDraft.trim() || undefined;
     if (tokenDraft.trim()) {
-      await onSubmitAuth(cleanUrl, tokenDraft.trim());
+      await onSubmitAuth(cleanUrl, tokenDraft.trim(), { rememberCredential, label });
     } else {
-      await onRetryConnection(cleanUrl);
+      await onRetryConnection(cleanUrl, { label });
     }
   }
 
@@ -72,22 +99,22 @@ export function ConnectHubScreen({
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
-        background: "var(--bg-sidebar)",
+        background: "var(--bg-canvas)",
         padding: 20,
         overflowY: "auto",
       }}
     >
       <div
         style={{
-          width: "min(480px, 100%)",
+          width: "min(500px, 100%)",
           background: "var(--bg-surface)",
           border: "1px solid var(--border-hairline)",
           borderRadius: 16,
-          padding: 28,
+          padding: 26,
           boxShadow: "var(--shadow-md)",
           display: "flex",
           flexDirection: "column",
-          gap: 18,
+          gap: 16,
         }}
       >
         {/* Top bar */}
@@ -98,8 +125,8 @@ export function ConnectHubScreen({
                 width: 34,
                 height: 34,
                 borderRadius: 10,
-                background: "var(--accent-primary)",
-                color: "#fff",
+                background: "var(--accent-btn-bg)",
+                color: "var(--accent-btn-fg)",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
@@ -128,8 +155,29 @@ export function ConnectHubScreen({
           </button>
         </div>
 
-        {/* Status Diagnostic Banner */}
-        {mode === "connection_error" ? (
+        {/* Status Diagnostic / First-Time Onboarding Banner (P1-03) */}
+        {isFirstTimeSetup && mode === "connection_error" ? (
+          <div
+            style={{
+              padding: "12px 14px",
+              borderRadius: 10,
+              background: "var(--accent-soft)",
+              color: "var(--text-primary)",
+              fontSize: 12.5,
+              display: "flex",
+              gap: 10,
+              alignItems: "flex-start",
+            }}
+          >
+            <Sparkles size={16} color="var(--accent-primary)" style={{ flexShrink: 0, marginTop: 2 }} />
+            <div style={{ flex: 1 }}>
+              <div style={{ fontWeight: 600, marginBottom: 2 }}>欢迎使用 Nous 桌面客户端</div>
+              <div style={{ color: "var(--text-secondary)", lineHeight: 1.55 }}>
+                本机尚未检测到已配置的本地 Profile。请输入你的 Nous Hub 地址（如局域网、Tailscale 或本机地址）与 API Token 即可开始使用。
+              </div>
+            </div>
+          </div>
+        ) : mode === "connection_error" ? (
           <div
             style={{
               padding: "11px 13px",
@@ -173,9 +221,84 @@ export function ConnectHubScreen({
           </div>
         )}
 
+        {/* Saved Multi-Hub Bookmarks (P0-04, P1-03) */}
+        {savedHubs.length > 0 && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)", display: "flex", alignItems: "center", gap: 5 }}>
+              <Bookmark size={12} />
+              <span>已保存的 Hub 环境</span>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              {savedHubs.map((bm) => (
+                <div
+                  key={bm.id}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    padding: "8px 10px",
+                    borderRadius: 10,
+                    border: "1px solid var(--border-hairline)",
+                    background: "var(--bg-subtle)",
+                  }}
+                >
+                  <button
+                    type="button"
+                    disabled={connecting}
+                    onClick={() => {
+                      setUrlDraft(bm.hubUrl);
+                      void onConnectSavedHub(bm);
+                    }}
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      border: "none",
+                      background: "transparent",
+                      padding: 0,
+                      textAlign: "left",
+                      cursor: connecting ? "wait" : "pointer",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    <div style={{ fontWeight: 600, fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {bm.name}
+                    </div>
+                    <div className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {bm.hubUrl}
+                    </div>
+                  </button>
+                  <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-primary ui-btn-xs"
+                      disabled={connecting}
+                      onClick={() => {
+                        setUrlDraft(bm.hubUrl);
+                        void onConnectSavedHub(bm);
+                      }}
+                    >
+                      连接
+                    </button>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      title="移除书签"
+                      aria-label={`移除 ${bm.name}`}
+                      onClick={() => onRemoveSavedHub(bm.id)}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* Tauri Local Profile One-Click Connect */}
         {localProfiles.length > 0 && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
               本机已发现的 Profile
             </div>
@@ -193,7 +316,7 @@ export function ConnectHubScreen({
                   alignItems: "center",
                   justifyContent: "space-between",
                   gap: 10,
-                  padding: "10px 12px",
+                  padding: "9px 11px",
                   borderRadius: 10,
                   border: "1px solid var(--border-hairline)",
                   background: "var(--bg-subtle)",
@@ -236,63 +359,132 @@ export function ConnectHubScreen({
             >
               Hub 服务地址
             </label>
-            <div style={{ position: "relative" }}>
-              <input
-                id="connect-hub-url"
-                className="ui-input mono"
-                value={urlDraft}
-                onChange={(e) => setUrlDraft(e.target.value)}
-                placeholder="http://127.0.0.1:8787"
-                autoComplete="off"
-              />
-            </div>
-            {insecureHttp && (
+            <input
+              id="connect-hub-url"
+              className="ui-input mono"
+              value={urlDraft}
+              onChange={(e) => setUrlDraft(e.target.value)}
+              placeholder="http://127.0.0.1:8787"
+              autoComplete="off"
+            />
+            {networkKind === "private_lan" && (
+              <div
+                style={{
+                  marginTop: 5,
+                  fontSize: 11.5,
+                  color: "var(--text-muted)",
+                  display: "flex",
+                  alignItems: "flex-start",
+                  gap: 6,
+                }}
+              >
+                <Wifi size={13} style={{ flexShrink: 0, marginTop: 2, color: "var(--accent-teal)" }} />
+                <span>检测到局域网 / Tailscale 私有地址，可直接安全连通。</span>
+              </div>
+            )}
+            {networkKind === "public_http" && (
               <div
                 style={{
                   marginTop: 5,
                   fontSize: 11.5,
                   color: "var(--status-warn)",
                   display: "flex",
-                  alignItems: "center",
-                  gap: 5,
+                  alignItems: "flex-start",
+                  gap: 6,
                 }}
               >
-                <AlertTriangle size={12} />
-                <span>明文 HTTP 远端连接：局域网/Tailscale 内网正常可用，跨公网建议使用 HTTPS 反代。</span>
+                <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 2 }} />
+                <span>公网明文 HTTP 连接存在凭证泄露风险，跨公网建议使用 HTTPS 反代或 Tailscale。</span>
+              </div>
+            )}
+            {networkKind === "https" && (
+              <div
+                style={{
+                  marginTop: 5,
+                  fontSize: 11.5,
+                  color: "var(--status-ok)",
+                  display: "flex",
+                  alignItems: "flex-start",
+                  gap: 6,
+                }}
+              >
+                <Globe size={13} style={{ flexShrink: 0, marginTop: 2 }} />
+                <span>已启用 HTTPS 加密传输。</span>
               </div>
             )}
           </div>
 
-          <div>
-            <label
-              htmlFor="connect-hub-token"
-              style={{ display: "block", fontSize: 12, fontWeight: 600, color: "var(--text-secondary)", marginBottom: 5 }}
-            >
-              API Token（<code className="mono" style={{ fontSize: 11.5 }}>NOUS_API_TOKEN</code>
-              {mode === "auth_required" ? "，必填" : "，可选"}）
-            </label>
-            <input
-              id="connect-hub-token"
-              type="password"
-              className="ui-input mono"
-              value={tokenDraft}
-              onChange={(e) => setTokenDraft(e.target.value)}
-              placeholder="粘贴 credentials.env 中的 NOUS_API_TOKEN..."
-              autoComplete="off"
-            />
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <div style={{ gridColumn: "1 / -1" }}>
+              <label
+                htmlFor="connect-hub-token"
+                style={{ display: "block", fontSize: 12, fontWeight: 600, color: "var(--text-secondary)", marginBottom: 5 }}
+              >
+                API Token（<code className="mono" style={{ fontSize: 11.5 }}>NOUS_API_TOKEN</code>
+                {mode === "auth_required" ? "，必填" : "，可选"}）
+              </label>
+              <input
+                id="connect-hub-token"
+                type="password"
+                className="ui-input mono"
+                value={tokenDraft}
+                onChange={(e) => setTokenDraft(e.target.value)}
+                placeholder="粘贴 credentials.env 中的 NOUS_API_TOKEN..."
+                autoComplete="off"
+              />
+            </div>
+
+            <div style={{ gridColumn: "1 / -1" }}>
+              <label
+                htmlFor="connect-hub-label"
+                style={{ display: "block", fontSize: 12, fontWeight: 600, color: "var(--text-secondary)", marginBottom: 5 }}
+              >
+                环境备注名称（可选，便于多 Hub 一键切换）
+              </label>
+              <input
+                id="connect-hub-label"
+                className="ui-input"
+                value={labelDraft}
+                onChange={(e) => setLabelDraft(e.target.value)}
+                placeholder="例如：研发机 Hub / 家庭主机"
+                autoComplete="off"
+              />
+            </div>
           </div>
+
+          {isDesktop && (
+            <label
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                fontSize: 12.5,
+                color: "var(--text-secondary)",
+                cursor: "pointer",
+                userSelect: "none",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={rememberCredential}
+                onChange={(e) => setRememberCredential(e.target.checked)}
+                style={{ accentColor: "var(--accent-primary)" }}
+              />
+              <span>在此设备安全记住凭据（写入操作系统钥匙串 / 凭据管理器，重启免重输）</span>
+            </label>
+          )}
 
           {localError && (
             <div style={{ fontSize: 12, color: "var(--status-danger)" }}>{localError}</div>
           )}
 
-          <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+          <div style={{ display: "flex", gap: 8, marginTop: 2 }}>
             <button
               id="connect-hub-submit"
               type="submit"
               className="ui-btn ui-btn-primary"
               style={{ flex: 1, height: 36 }}
-              disabled={connecting}
+              disabled={connecting || requiresTokenNow}
             >
               {connecting ? <RefreshCw size={14} className="animate-spin" /> : <Server size={14} />}
               <span>{tokenDraft.trim() ? "登录并连接 Hub" : "测试并连接 Hub"}</span>
@@ -313,9 +505,11 @@ export function ConnectHubScreen({
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
             <ShieldCheck size={13} color="var(--status-ok)" />
-            地址自动记忆，凭证仅用于当前会话鉴权
+            {isDesktop
+              ? "凭据由系统安全凭据库加密隔离存储"
+              : "地址自动记忆，凭据仅通过 HttpOnly 会话 Cookie 鉴权"}
           </span>
-          <span className="mono">v0.6.0</span>
+          <span className="mono">v{WEB_APP_VERSION}</span>
         </div>
       </div>
     </div>

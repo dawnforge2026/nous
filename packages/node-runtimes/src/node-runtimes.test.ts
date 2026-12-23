@@ -9,8 +9,10 @@ import {
   detectOsSandboxKind,
   findBrowserExecutable,
   findExecutableOnPath,
+  getDefaultPtyShell,
   HerdrPtyRuntime,
   hostExec,
+  InteractivePtyManager,
   resolveManifestTargetKey,
   runDoctor,
   syncManifestDependencies,
@@ -264,4 +266,55 @@ describe("@nous/node-runtimes", () => {
       await new Promise<void>((r) => srv.close(() => r()));
     }
   });
+
+  it("PR #17: runs built-in cross-platform InteractivePtyManager with live streaming, resize, secret stripping, and clean kill", async () => {
+    const shell = getDefaultPtyShell();
+    expect(shell.length).toBeGreaterThanOrEqual(1);
+
+    const mgr = new InteractivePtyManager();
+    const prevSecret = process.env.NOUS_API_TOKEN;
+    process.env.NOUS_API_TOKEN = "nous_super_secret_should_not_leak";
+    try {
+      const info = mgr.start({
+        name: "test-pty",
+        cwd: tmpdir(),
+        command: process.platform === "win32" ? ["cmd.exe"] : ["/bin/sh"],
+        cols: 80,
+        rows: 24,
+      });
+      expect(info.backend).toBe("builtin");
+      expect(info.status).toBe("running");
+
+      let streamed = "";
+      const unsub = mgr.subscribe("test-pty", {
+        onData: (chunk) => {
+          streamed += chunk;
+        },
+      });
+
+      mgr.resize("test-pty", 120, 40);
+      expect(mgr.get("test-pty")?.cols).toBe(120);
+      expect(mgr.get("test-pty")?.rows).toBe(40);
+
+      mgr.write("test-pty", "echo PR17_PTY_READY && echo SECRET=$NOUS_API_TOKEN");
+
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && !streamed.includes("PR17_PTY_READY")) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      unsub();
+
+      const snap = mgr.read("test-pty", 50);
+      expect(streamed).toContain("PR17_PTY_READY");
+      expect(snap).toContain("PR17_PTY_READY");
+      expect(snap).not.toContain("nous_super_secret_should_not_leak");
+
+      await mgr.kill("test-pty");
+      expect(mgr.list()).toEqual([]);
+    } finally {
+      if (prevSecret === undefined) delete process.env.NOUS_API_TOKEN;
+      else process.env.NOUS_API_TOKEN = prevSecret;
+      await mgr.dispose();
+    }
+  }, 15_000);
 });

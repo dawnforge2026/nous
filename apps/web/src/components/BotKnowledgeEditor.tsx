@@ -1,10 +1,21 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import CodeMirror from "@uiw/react-codemirror";
 import { markdown } from "@codemirror/lang-markdown";
+import { RangeSetBuilder } from "@codemirror/state";
 import { oneDark } from "@codemirror/theme-one-dark";
+import {
+  Decoration,
+  EditorView,
+  ViewPlugin,
+  type DecorationSet,
+  type ViewUpdate,
+} from "@codemirror/view";
+import * as Dialog from "@radix-ui/react-dialog";
 import { toast } from "sonner";
 import {
   AlertTriangle,
+  BookMarked,
+  Columns2,
   Eye,
   FileText,
   GitCommitHorizontal,
@@ -16,6 +27,8 @@ import {
   ShieldAlert,
   Sparkles,
   Trash2,
+  WrapText,
+  X,
 } from "lucide-react";
 import {
   hubFetch,
@@ -26,7 +39,11 @@ import {
   type KnowledgeFileWriteResult,
   type KnowledgeTreeResponse,
 } from "../lib/api.js";
+import { formatShortcut } from "../lib/platform.js";
+import { useConfirm } from "./ConfirmDialog.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
+
+export const SKILL_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 interface BotKnowledgeEditorProps {
   hubUrl: string;
@@ -35,26 +52,331 @@ interface BotKnowledgeEditorProps {
   theme: "light" | "dark";
 }
 
+type ViewMode = "edit" | "split" | "preview";
+
+const cmBaseTheme = EditorView.theme({
+  "&": {
+    height: "100%",
+  },
+  ".cm-scroller": {
+    overflow: "auto",
+  },
+  // Never underline YAML frontmatter (`---`) or Markdown headings in CodeMirror 6
+  ".cm-content span": {
+    textDecoration: "none",
+  },
+});
+
+const cmLightTheme = EditorView.theme(
+  {
+    "&": {
+      backgroundColor: "#ffffff",
+      color: "#1e293b",
+    },
+    ".cm-content": {
+      caretColor: "#1d4ed8",
+    },
+    ".cm-cursor, .cm-dropCursor": {
+      borderLeftColor: "#1d4ed8",
+    },
+    "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection":
+      {
+        backgroundColor: "rgba(37, 99, 235, 0.16)",
+      },
+    ".cm-activeLine": {
+      backgroundColor: "rgba(15, 23, 42, 0.035)",
+    },
+    ".cm-gutters": {
+      backgroundColor: "#f8fafc",
+      color: "#94a3b8",
+      borderRight: "1px solid #e2e8f0",
+    },
+    ".cm-activeLineGutter": {
+      backgroundColor: "#f1f5f9",
+      color: "#475569",
+    },
+    ".cm-md-heading": {
+      color: "#1d4ed8",
+      fontWeight: "650",
+      textDecoration: "none",
+    },
+    ".cm-md-fm-fence": {
+      color: "#64748b",
+      fontWeight: "600",
+      textDecoration: "none",
+    },
+    ".cm-md-fm-key": {
+      color: "#0369a1",
+      fontWeight: "600",
+      textDecoration: "none",
+    },
+    ".cm-md-fm-val": {
+      color: "#0f766e",
+      textDecoration: "none",
+    },
+    ".cm-md-code-fence": {
+      color: "#64748b",
+      fontWeight: "600",
+    },
+    ".cm-md-code-block": {
+      color: "#0f766e",
+    },
+    ".cm-md-code": {
+      color: "#be185d",
+      backgroundColor: "rgba(15, 23, 42, 0.045)",
+      borderRadius: "3px",
+    },
+    ".cm-md-bold": {
+      color: "#0f172a",
+      fontWeight: "700",
+    },
+    ".cm-md-link": {
+      color: "#2563eb",
+      textDecoration: "none",
+    },
+    ".cm-md-quote": {
+      color: "#64748b",
+      fontStyle: "italic",
+    },
+    ".cm-md-list": {
+      color: "#7c3aed",
+      fontWeight: "600",
+    },
+    ".cm-md-comment": {
+      color: "#64748b",
+      fontStyle: "italic",
+    },
+  },
+  { dark: false },
+);
+
+const decoHeading = Decoration.mark({ class: "cm-md-heading" });
+const decoFmFence = Decoration.mark({ class: "cm-md-fm-fence" });
+const decoFmKey = Decoration.mark({ class: "cm-md-fm-key" });
+const decoFmVal = Decoration.mark({ class: "cm-md-fm-val" });
+const decoCodeFence = Decoration.mark({ class: "cm-md-code-fence" });
+const decoCodeBlock = Decoration.mark({ class: "cm-md-code-block" });
+const decoInlineCode = Decoration.mark({ class: "cm-md-code" });
+const decoBold = Decoration.mark({ class: "cm-md-bold" });
+const decoLink = Decoration.mark({ class: "cm-md-link" });
+const decoQuote = Decoration.mark({ class: "cm-md-quote" });
+const decoList = Decoration.mark({ class: "cm-md-list" });
+const decoComment = Decoration.mark({ class: "cm-md-comment" });
+
+function buildMarkdownLightDecorations(view: EditorView): DecorationSet {
+  const doc = view.state.doc;
+  const builder = new RangeSetBuilder<Decoration>();
+  if (doc.lines === 0) return builder.finish();
+
+  // Detect YAML frontmatter (`---` ... `---`) at top of document so it is never underlined as Setext H2
+  let fmEndLine = 0;
+  if (doc.lines >= 3 && doc.line(1).text.trim() === "---") {
+    const scanMax = Math.min(doc.lines, 80);
+    for (let ln = 2; ln <= scanMax; ln++) {
+      const t = doc.line(ln).text.trim();
+      if (t === "---" || t === "...") {
+        fmEndLine = ln;
+        break;
+      }
+    }
+  }
+
+  let maxVisibleLine = 0;
+  const visibleLineNums = new Set<number>();
+  for (const range of view.visibleRanges) {
+    const startLn = doc.lineAt(range.from).number;
+    const endLn = doc.lineAt(range.to).number;
+    if (endLn > maxVisibleLine) maxVisibleLine = endLn;
+    for (let ln = startLn; ln <= endLn; ln++) {
+      visibleLineNums.add(ln);
+    }
+  }
+  if (maxVisibleLine === 0) return builder.finish();
+
+  const marks: Array<{ from: number; to: number; deco: Decoration }> = [];
+  let inCodeFence = false;
+
+  for (let ln = 1; ln <= maxVisibleLine; ln++) {
+    const line = doc.line(ln);
+    const text = line.text;
+    const visible = visibleLineNums.has(ln);
+
+    if (fmEndLine > 0 && ln <= fmEndLine) {
+      if (visible && line.from < line.to) {
+        if (ln === 1 || ln === fmEndLine) {
+          marks.push({ from: line.from, to: line.to, deco: decoFmFence });
+        } else {
+          const kv = /^(\s*[A-Za-z0-9_.-]+\s*:)(\s*)(.*)$/.exec(text);
+          if (kv) {
+            const keyEnd = line.from + kv[1]!.length;
+            marks.push({ from: line.from, to: keyEnd, deco: decoFmKey });
+            const valStart = keyEnd + kv[2]!.length;
+            if (kv[3] && valStart < line.to) {
+              marks.push({ from: valStart, to: line.to, deco: decoFmVal });
+            }
+          } else {
+            marks.push({ from: line.from, to: line.to, deco: decoFmVal });
+          }
+        }
+      }
+      continue;
+    }
+
+    if (/^\s*(?:```|~~~)/.test(text)) {
+      inCodeFence = !inCodeFence;
+      if (visible && line.from < line.to) {
+        marks.push({ from: line.from, to: line.to, deco: decoCodeFence });
+      }
+      continue;
+    }
+
+    if (!visible || line.from >= line.to) continue;
+
+    if (inCodeFence) {
+      marks.push({ from: line.from, to: line.to, deco: decoCodeBlock });
+      continue;
+    }
+
+    if (/^\s*#{1,6}\s+/.test(text)) {
+      marks.push({ from: line.from, to: line.to, deco: decoHeading });
+      continue;
+    }
+
+    if (/^\s*>\s?/.test(text)) {
+      marks.push({ from: line.from, to: line.to, deco: decoQuote });
+      continue;
+    }
+
+    const lineMarks: Array<{ from: number; to: number; deco: Decoration }> = [];
+    const listMatch = /^(\s*(?:[-*+]|\d+\.)\s)/.exec(text);
+    if (listMatch) {
+      lineMarks.push({ from: line.from, to: line.from + listMatch[1]!.length, deco: decoList });
+    }
+
+    const inlinePatterns: Array<[RegExp, Decoration]> = [
+      [/<!--[\s\S]*?-->/g, decoComment],
+      [/`[^`\n]+`/g, decoInlineCode],
+      [/\*\*[^*\n]+\*\*/g, decoBold],
+      [/\[[^\]\n]+\]\([^)\n]+\)/g, decoLink],
+    ];
+    for (const [re, deco] of inlinePatterns) {
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text)) !== null) {
+        const from = line.from + m.index;
+        const to = from + m[0].length;
+        if (from < to) lineMarks.push({ from, to, deco });
+      }
+    }
+
+    lineMarks.sort((a, b) => a.from - b.from || a.to - b.to);
+    let cursor = line.from;
+    for (const item of lineMarks) {
+      if (item.from >= cursor && item.from < item.to) {
+        marks.push(item);
+        cursor = item.to;
+      }
+    }
+  }
+
+  for (const m of marks) {
+    builder.add(m.from, m.to, m.deco);
+  }
+  return builder.finish();
+}
+
+const markdownLightHighlighter = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+    constructor(view: EditorView) {
+      this.decorations = buildMarkdownLightDecorations(view);
+    }
+    update(update: ViewUpdate) {
+      if (update.docChanged || update.viewportChanged) {
+        this.decorations = buildMarkdownLightDecorations(update.view);
+      }
+    }
+  },
+  {
+    decorations: (plugin) => plugin.decorations,
+  },
+);
+
+function formatCommitTime(authoredAt?: string): string {
+  if (!authoredAt) return "";
+  const date = new Date(authoredAt);
+  if (Number.isNaN(date.getTime())) return authoredAt.slice(0, 16);
+  const diffSec = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000));
+  if (diffSec < 60) return "刚刚";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}小时前`;
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  return `${m}-${d} ${hh}:${mm}`;
+}
+
 export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorProps) {
+  const confirm = useConfirm();
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const loadSeqRef = useRef(0);
+
+  const [containerWidth, setContainerWidth] = useState<number>(960);
   const [tree, setTree] = useState<KnowledgeTreeResponse | null>(null);
+  const [treeLoading, setTreeLoading] = useState(true);
   const [selectedPath, setSelectedPath] = useState<string>("");
   const [fileMeta, setFileMeta] = useState<KnowledgeFileReadResult | null>(null);
   const [content, setContent] = useState<string>("");
   const [savedContent, setSavedContent] = useState<string>("");
-  const [previewMode, setPreviewMode] = useState(false);
+  const [viewMode, setViewMode] = useState<ViewMode>("edit");
+  const [wrapLines, setWrapLines] = useState(true);
   const [saving, setSaving] = useState(false);
   const [loadingFile, setLoadingFile] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [confirmGlobalChecked, setConfirmGlobalChecked] = useState(false);
+
+  // Create Skill modal state
   const [newSkillOpen, setNewSkillOpen] = useState(false);
   const [newSkillName, setNewSkillName] = useState("");
   const [newSkillDesc, setNewSkillDesc] = useState("");
+  const [creatingSkill, setCreatingSkill] = useState(false);
+
+  const isNarrow = containerWidth < 640;
+  const canSplit = containerWidth >= 880;
+  const effectiveViewMode: ViewMode = viewMode === "split" && !canSplit ? "edit" : viewMode;
 
   const isGlobalMode = !botId;
-  const isDirty = content !== savedContent;
+  const isReadOnly = Boolean(fileMeta && (!fileMeta.editable || fileMeta.scope === "external"));
+  const isDirty = !loadingFile && Boolean(fileMeta) && !isReadOnly && content !== savedContent;
   const isEditingGlobalFile = fileMeta?.scope === "global";
 
+  const canSave = Boolean(
+    !saving &&
+      !loadingFile &&
+      fileMeta &&
+      !isReadOnly &&
+      selectedPath &&
+      isDirty &&
+      (!isEditingGlobalFile || confirmGlobalChecked),
+  );
+
+  // Track responsive container width cleanly (works inside Settings, BotHub, and mobile viewports)
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const update = () => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 0) setContainerWidth(w);
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   const loadTree = useCallback(async () => {
+    setTreeLoading(true);
     try {
       const endpoint = botId
         ? `/api/v1/bots/${encodeURIComponent(botId)}/knowledge/tree`
@@ -62,12 +384,20 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
       const res = await hubFetch<KnowledgeTreeResponse>(hubUrl, endpoint);
       setTree(res);
       setSelectedPath((prev) => {
-        const allPaths = [...res.files.map((f) => f.path), ...res.globalFiles.map((f) => f.path)];
+        const allPaths = [
+          ...res.files.map((f) => f.path),
+          ...res.globalFiles.map((f) => f.path),
+          ...(res.externalSkills ?? []).map((f) => f.path),
+        ];
         if (prev && allPaths.includes(prev)) return prev;
-        return isGlobalMode ? res.globalFiles[0]?.path ?? "" : res.files[0]?.path ?? res.globalFiles[0]?.path ?? "";
+        return isGlobalMode
+          ? res.globalFiles[0]?.path ?? res.externalSkills?.[0]?.path ?? ""
+          : res.files[0]?.path ?? res.globalFiles[0]?.path ?? res.externalSkills?.[0]?.path ?? "";
       });
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "加载知识目录失败");
+    } finally {
+      setTreeLoading(false);
     }
   }, [hubUrl, botId, isGlobalMode]);
 
@@ -77,8 +407,18 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
 
   const loadFile = useCallback(
     async (relPath: string) => {
-      if (!relPath) return;
+      if (!relPath) {
+        setFileMeta(null);
+        setContent("");
+        setSavedContent("");
+        return;
+      }
+      const seq = ++loadSeqRef.current;
+      // Clear stale metadata immediately to prevent blank-overwrite during loading (P0-07)
       setLoadingFile(true);
+      setFileMeta(null);
+      setContent("");
+      setSavedContent("");
       setErrorBanner(null);
       setConfirmGlobalChecked(false);
       try {
@@ -86,13 +426,17 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
           ? `/api/v1/bots/${encodeURIComponent(botId)}/knowledge/file?path=${encodeURIComponent(relPath)}`
           : `/api/v1/knowledge/file?path=${encodeURIComponent(relPath)}`;
         const res = await hubFetch<KnowledgeFileReadResult>(hubUrl, endpoint);
+        if (seq !== loadSeqRef.current) return;
         setFileMeta(res);
         setContent(res.content);
         setSavedContent(res.content);
       } catch (err) {
+        if (seq !== loadSeqRef.current) return;
         setErrorBanner(err instanceof Error ? err.message : "读取文件失败");
       } finally {
-        setLoadingFile(false);
+        if (seq === loadSeqRef.current) {
+          setLoadingFile(false);
+        }
       }
     },
     [hubUrl, botId],
@@ -101,13 +445,37 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
   useEffect(() => {
     if (selectedPath) {
       void loadFile(selectedPath);
+    } else {
+      setFileMeta(null);
+      setContent("");
+      setSavedContent("");
     }
   }, [selectedPath, loadFile]);
 
+  const handleSelectPath = useCallback(
+    async (nextPath: string) => {
+      if (!nextPath || nextPath === selectedPath) return;
+      if (isDirty) {
+        const ok = await confirm({
+          title: "放弃未保存的修改？",
+          description: "当前知识文件仍有未提交的修改，切换文件后这些编辑将被清空。",
+          detail: selectedPath,
+          confirmLabel: "放弃并切换",
+          cancelLabel: "留在当前文件",
+          variant: "danger",
+        });
+        if (!ok) return;
+      }
+      setSelectedPath(nextPath);
+    },
+    [selectedPath, isDirty, confirm],
+  );
+
   const handleSave = useCallback(async () => {
-    if (!selectedPath || saving) return;
-    if (isEditingGlobalFile && !confirmGlobalChecked) {
-      setErrorBanner("保存全局知识文件前，请先勾选下方“我已确认该修改将影响所有 Bot”复选框。");
+    if (!canSave) {
+      if (!loadingFile && fileMeta && isEditingGlobalFile && !confirmGlobalChecked && isDirty) {
+        setErrorBanner("保存全局知识文件前，请先勾选下方“我已确认修改全局规则”复选框。");
+      }
       return;
     }
     setSaving(true);
@@ -133,39 +501,63 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
       await loadTree();
       await loadFile(selectedPath);
     } catch (err) {
-      const msg = err instanceof HubApiError ? err.message : err instanceof Error ? err.message : "保存失败";
+      // Secret Guard & validation errors display cleanly in the top banner ONLY (P2-6)
+      const msg =
+        err instanceof HubApiError ? err.message : err instanceof Error ? err.message : "保存失败";
       setErrorBanner(msg);
-      toast.error(msg);
     } finally {
       setSaving(false);
     }
-  }, [selectedPath, saving, isEditingGlobalFile, confirmGlobalChecked, botId, hubUrl, content, loadTree, loadFile]);
+  }, [
+    canSave,
+    loadingFile,
+    fileMeta,
+    isEditingGlobalFile,
+    confirmGlobalChecked,
+    isDirty,
+    botId,
+    hubUrl,
+    selectedPath,
+    content,
+    loadTree,
+    loadFile,
+  ]);
 
-  // Cmd/Ctrl+S keyboard shortcut inside editor
+  // Cmd/Ctrl+S keyboard shortcut inside editor (strictly gated by canSave)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        void handleSave();
+        if (canSave) {
+          void handleSave();
+        } else if (!loadingFile && fileMeta && isEditingGlobalFile && !confirmGlobalChecked && isDirty) {
+          setErrorBanner("保存全局知识文件前，请先勾选下方“我已确认修改全局规则”复选框。");
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleSave]);
+  }, [canSave, handleSave, loadingFile, fileMeta, isEditingGlobalFile, confirmGlobalChecked, isDirty]);
+
+  const trimmedSkillSlug = newSkillName.trim();
+  const skillSlugValid = SKILL_SLUG_RE.test(trimmedSkillSlug);
+  const skillSlugError =
+    trimmedSkillSlug.length > 0 && !skillSlugValid
+      ? "名称必须以小写字母或数字开头，仅允许小写字母、数字、下划线(_)与连字符(-)，长度 1~64"
+      : null;
 
   async function handleCreateSkill(e: React.FormEvent) {
     e.preventDefault();
-    const safeName = newSkillName
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, "-")
-      .replace(/^-+|-+$/g, "");
-    if (!safeName) {
-      toast.error("Skill 名称需为小写字母/数字/连字符");
+    if (!skillSlugValid) {
       return;
     }
-    const targetRel = botId && tree?.botSlug ? `bots/${tree.botSlug}/skills/${safeName}/SKILL.md` : `global/skills/${safeName}/SKILL.md`;
+    const safeName = trimmedSkillSlug;
+    const targetRel =
+      botId && tree?.botSlug
+        ? `bots/${tree.botSlug}/skills/${safeName}/SKILL.md`
+        : `global/skills/${safeName}/SKILL.md`;
     const starter = `---\nname: ${safeName}\ndescription: ${newSkillDesc.trim() || `${safeName} skill instructions`}\n---\n\n# ${safeName}\n\n## 使用时机\n\n- 描述何时加载此技能\n\n## 执行步骤\n\n1. \n`;
+    setCreatingSkill(true);
     try {
       const endpoint = botId
         ? `/api/v1/bots/${encodeURIComponent(botId)}/knowledge/file`
@@ -185,28 +577,47 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
       setSelectedPath(targetRel);
       toast.success(`已创建技能 ${safeName}`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "创建 Skill 失败");
+      setErrorBanner(err instanceof Error ? err.message : "创建 Skill 失败");
+    } finally {
+      setCreatingSkill(false);
     }
   }
 
   async function handleDeleteCurrent() {
-    if (!fileMeta?.deletable || !selectedPath) return;
-    if (!window.confirm(`确定删除 ${selectedPath}？该操作会自动生成一条 Git 提交，可随时从提交历史还原。`)) return;
+    if (!fileMeta?.deletable || !selectedPath || isReadOnly) return;
+    const ok = await confirm({
+      title: "删除知识文件",
+      description: "确定删除该知识文件？该操作会自动生成一条 Git 提交，可随时从提交历史一键还原。",
+      detail: selectedPath,
+      confirmLabel: "确认删除",
+      variant: "danger",
+    });
+    if (!ok) return;
     try {
       const endpoint = botId
         ? `/api/v1/bots/${encodeURIComponent(botId)}/knowledge/file?path=${encodeURIComponent(selectedPath)}${isEditingGlobalFile ? "&confirmGlobal=true" : ""}`
         : `/api/v1/knowledge/file?path=${encodeURIComponent(selectedPath)}&confirmGlobal=true`;
       await hubFetch(hubUrl, endpoint, { method: "DELETE" });
       toast.success(`已删除 ${selectedPath}`);
+      setFileMeta(null);
+      setContent("");
+      setSavedContent("");
       setSelectedPath("");
       await loadTree();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "删除失败");
+      setErrorBanner(err instanceof Error ? err.message : "删除失败");
     }
   }
 
   async function handleRevertCommit(commit: KnowledgeCommitSummary) {
-    if (!window.confirm(`确定一键还原提交 ${commit.shortOid} (${commit.subject})？`)) return;
+    const ok = await confirm({
+      title: "还原历史 Git 提交",
+      description: `确定一键还原提交 ${commit.shortOid}？系统将生成一条新的 revert 提交，下一轮对话立即生效。`,
+      detail: `${commit.shortOid} · ${commit.subject}`,
+      confirmLabel: "确认还原",
+      variant: "danger",
+    });
+    if (!ok) return;
     try {
       const res = await hubFetch<{ commitOid: string }>(hubUrl, "/api/v1/knowledge/revert", {
         method: "POST",
@@ -216,17 +627,54 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
       await loadTree();
       if (selectedPath) await loadFile(selectedPath);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "还原失败");
+      setErrorBanner(err instanceof Error ? err.message : "还原失败");
     }
   }
 
+  const cmExtensions = useMemo(() => {
+    const exts = [markdown(), cmBaseTheme];
+    if (theme === "light") {
+      exts.push(markdownLightHighlighter);
+    }
+    if (wrapLines) {
+      exts.push(EditorView.lineWrapping);
+    }
+    return exts;
+  }, [wrapLines, theme]);
+
+  const byteCount = useMemo(() => new TextEncoder().encode(content).length, [content]);
+
+  // Live INVARIANTS.md budget (条数/30 · 字节/4096B)
+  const invariantsBudgetInfo = useMemo(() => {
+    if (fileMeta?.kind !== "invariants" && !selectedPath.endsWith("INVARIANTS.md")) {
+      return null;
+    }
+    const serverBudget =
+      fileMeta?.scope === "global" ? tree?.globalInvariantsBudget : tree?.invariantsBudget;
+    const maxLines = serverBudget?.maxLines ?? 30;
+    const maxBytes = serverBudget?.maxBytes ?? 4096;
+    const liveRules = content
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !l.startsWith("#")).length;
+    const lineCount = fileMeta ? liveRules : serverBudget?.lineCount ?? 0;
+    const bytes = fileMeta ? byteCount : serverBudget?.byteSize ?? 0;
+    const overLimit = lineCount > maxLines || bytes > maxBytes;
+    const nearLimit = !overLimit && (lineCount >= Math.floor(maxLines * 0.8) || bytes >= Math.floor(maxBytes * 0.8));
+    return { lineCount, maxLines, byteSize: bytes, maxBytes, overLimit, nearLimit };
+  }, [fileMeta, selectedPath, tree?.invariantsBudget, tree?.globalInvariantsBudget, content, byteCount]);
+
+  const externalSkills = tree?.externalSkills ?? [];
+
   const renderTreeItem = (node: KnowledgeFileNode) => {
     const active = node.path === selectedPath;
+    const isExt = node.scope === "external";
     return (
       <button
         key={node.path}
         type="button"
-        onClick={() => setSelectedPath(node.path)}
+        onClick={() => void handleSelectPath(node.path)}
+        title={node.description ? `${node.name} — ${node.description}` : node.path}
         style={{
           width: "100%",
           border: "none",
@@ -245,147 +693,216 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
         }}
       >
         <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-          {node.scope === "global" ? <Lock size={12} /> : <FileText size={13} />}
+          {isExt ? (
+            <BookMarked size={12} style={{ flexShrink: 0, color: "var(--accent-teal)" }} />
+          ) : node.scope === "global" ? (
+            <Lock size={12} style={{ flexShrink: 0 }} />
+          ) : (
+            <FileText size={13} style={{ flexShrink: 0 }} />
+          )}
           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {node.name}
           </span>
         </span>
-        {!node.exists && <span style={{ fontSize: 10.5, color: "var(--text-faint)" }}>未建</span>}
+        {isExt ? (
+          <span style={{ fontSize: 10, color: "var(--text-faint)", flexShrink: 0 }}>只读</span>
+        ) : !node.exists ? (
+          <span style={{ fontSize: 10.5, color: "var(--text-faint)", flexShrink: 0 }}>未建</span>
+        ) : null}
       </button>
     );
   };
 
-  const byteCount = new TextEncoder().encode(content).length;
-
   return (
     <div
+      ref={rootRef}
       style={{
         display: "flex",
+        flexDirection: isNarrow ? "column" : "row",
         height: "100%",
-        minHeight: 420,
+        minHeight: 0,
         border: "1px solid var(--border-hairline)",
         borderRadius: 12,
         overflow: "hidden",
         background: "var(--bg-surface)",
       }}
     >
-      {/* Left File Tree */}
-      <aside
-        style={{
-          width: 224,
-          flexShrink: 0,
-          borderRight: "1px solid var(--border-hairline)",
-          background: "var(--bg-sidebar)",
-          padding: 10,
-          display: "flex",
-          flexDirection: "column",
-          gap: 12,
-          overflowY: "auto",
-        }}
-      >
-        {!isGlobalMode && (
-          <div>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                padding: "0 4px 6px",
-                fontSize: 11,
-                fontWeight: 600,
-                color: "var(--text-muted)",
-                textTransform: "uppercase",
-              }}
-            >
-              <span>Bot 专属知识</span>
-              <button
-                type="button"
-                className="ui-btn ui-btn-ghost ui-btn-xs"
-                onClick={() => setNewSkillOpen((v) => !v)}
-                title="新建 Bot 专属 Skill"
-              >
-                <Plus size={12} />
-                <span>Skill</span>
-              </button>
-            </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-              {(tree?.files ?? []).map(renderTreeItem)}
-            </div>
-          </div>
-        )}
-
-        <div>
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              padding: "0 4px 6px",
-              fontSize: 11,
-              fontWeight: 600,
-              color: "var(--text-muted)",
-              textTransform: "uppercase",
-            }}
+      {/* Mobile / Narrow (<640px) Top File Picker Bar */}
+      {isNarrow ? (
+        <div
+          style={{
+            padding: "8px 10px",
+            borderBottom: "1px solid var(--border-hairline)",
+            background: "var(--bg-sidebar)",
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            flexShrink: 0,
+          }}
+        >
+          <select
+            aria-label="选择知识文件"
+            className="ui-select mono"
+            style={{ flex: 1, minWidth: 0, padding: "5px 8px", fontSize: 12 }}
+            value={selectedPath}
+            onChange={(e) => void handleSelectPath(e.target.value)}
           >
-            <span>全局共享规则</span>
-            {isGlobalMode && (
-              <button
-                type="button"
-                className="ui-btn ui-btn-ghost ui-btn-xs"
-                onClick={() => setNewSkillOpen((v) => !v)}
-              >
-                <Plus size={12} />
-                <span>Skill</span>
-              </button>
+            {!isGlobalMode && (tree?.files ?? []).length > 0 && (
+              <optgroup label="Bot 专属知识">
+                {(tree?.files ?? []).map((f) => (
+                  <option key={f.path} value={f.path}>
+                    {f.name}
+                    {!f.exists ? " (未建)" : ""}
+                  </option>
+                ))}
+              </optgroup>
             )}
-          </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-            {(tree?.globalFiles ?? []).map(renderTreeItem)}
-          </div>
-        </div>
-
-        {newSkillOpen && (
-          <form
-            onSubmit={(e) => void handleCreateSkill(e)}
-            style={{
-              padding: 8,
-              borderRadius: 8,
-              border: "1px solid var(--border-hairline)",
-              background: "var(--bg-surface)",
-              display: "flex",
-              flexDirection: "column",
-              gap: 6,
-            }}
+            {(tree?.globalFiles ?? []).length > 0 && (
+              <optgroup label="全局共享规则">
+                {(tree?.globalFiles ?? []).map((f) => (
+                  <option key={f.path} value={f.path}>
+                    [全局] {f.name}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {externalSkills.length > 0 && (
+              <optgroup label="外部共享技能 (只读)">
+                {externalSkills.map((f) => (
+                  <option key={f.path} value={f.path}>
+                    [外部只读] {f.name}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </select>
+          <button
+            type="button"
+            className="ui-btn ui-btn-xs"
+            onClick={() => setNewSkillOpen(true)}
+            title="新建 Skill"
+            style={{ flexShrink: 0 }}
           >
-            <div style={{ fontSize: 11.5, fontWeight: 600 }}>新建 Skill</div>
-            <input
-              className="ui-input mono"
-              style={{ fontSize: 12, padding: "5px 7px" }}
-              placeholder="skill-name (小写)"
-              value={newSkillName}
-              onChange={(e) => setNewSkillName(e.target.value)}
-            />
-            <input
-              className="ui-input"
-              style={{ fontSize: 12, padding: "5px 7px" }}
-              placeholder="一句话描述用途..."
-              value={newSkillDesc}
-              onChange={(e) => setNewSkillDesc(e.target.value)}
-            />
-            <div style={{ display: "flex", gap: 4 }}>
-              <button type="submit" className="ui-btn ui-btn-primary ui-btn-xs" style={{ flex: 1 }}>
-                创建
-              </button>
-              <button type="button" className="ui-btn ui-btn-xs" onClick={() => setNewSkillOpen(false)}>
-                取消
-              </button>
+            <Plus size={12} />
+            <span>Skill</span>
+          </button>
+        </div>
+      ) : (
+        /* Desktop Left File Tree */
+        <aside
+          style={{
+            width: 224,
+            flexShrink: 0,
+            borderRight: "1px solid var(--border-hairline)",
+            background: "var(--bg-sidebar)",
+            padding: 10,
+            display: "flex",
+            flexDirection: "column",
+            gap: 12,
+            overflowY: "auto",
+          }}
+        >
+          {treeLoading && !tree ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: 4 }}>
+              <div className="nous-skeleton" style={{ height: 14, width: "60%" }} />
+              <div className="nous-skeleton" style={{ height: 26, width: "100%" }} />
+              <div className="nous-skeleton" style={{ height: 26, width: "92%" }} />
+              <div className="nous-skeleton" style={{ height: 26, width: "85%" }} />
             </div>
-          </form>
-        )}
-      </aside>
+          ) : (
+            <>
+              {!isGlobalMode && (
+                <div>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      padding: "0 4px 6px",
+                      fontSize: 11,
+                      fontWeight: 600,
+                      color: "var(--text-muted)",
+                      textTransform: "uppercase",
+                    }}
+                  >
+                    <span>Bot 专属知识</span>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      onClick={() => setNewSkillOpen(true)}
+                      title="新建 Bot 专属 Skill"
+                    >
+                      <Plus size={12} />
+                      <span>Skill</span>
+                    </button>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                    {(tree?.files ?? []).map(renderTreeItem)}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    padding: "0 4px 6px",
+                    fontSize: 11,
+                    fontWeight: 600,
+                    color: "var(--text-muted)",
+                    textTransform: "uppercase",
+                  }}
+                >
+                  <span>全局共享规则</span>
+                  {isGlobalMode && (
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      onClick={() => setNewSkillOpen(true)}
+                      title="新建全局共享 Skill"
+                    >
+                      <Plus size={12} />
+                      <span>Skill</span>
+                    </button>
+                  )}
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  {(tree?.globalFiles ?? []).map(renderTreeItem)}
+                </div>
+              </div>
+
+              {externalSkills.length > 0 && (
+                <div>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      padding: "0 4px 6px",
+                      fontSize: 11,
+                      fontWeight: 600,
+                      color: "var(--text-muted)",
+                    }}
+                  >
+                    <span>外部共享技能 (只读)</span>
+                    <span className="mono" style={{ fontSize: 10.5 }}>
+                      {externalSkills.length}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                    {externalSkills.map(renderTreeItem)}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </aside>
+      )}
 
       {/* Right CodeMirror 6 Editor & History */}
-      <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column" }}>
+      <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: "flex", flexDirection: "column" }}>
         {/* Toolbar */}
         <div
           style={{
@@ -396,54 +913,112 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
             justifyContent: "space-between",
             gap: 8,
             flexWrap: "wrap",
+            flexShrink: 0,
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <span className="mono" style={{ fontSize: 12.5, fontWeight: 600 }}>
-              {selectedPath || "请选择文件"}
-            </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
+            {!isNarrow && (
+              <span
+                className="mono"
+                title={selectedPath}
+                style={{
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  maxWidth: 260,
+                }}
+              >
+                {selectedPath || "请选择文件"}
+              </span>
+            )}
             {isDirty && <span className="ui-badge ui-badge-warn">未保存</span>}
             {isEditingGlobalFile && <span className="ui-badge ui-badge-danger">全局生效</span>}
-            <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              {byteCount} B
-            </span>
+            {isReadOnly && <span className="ui-badge">只读</span>}
+            {invariantsBudgetInfo ? (
+              <span
+                className={`ui-badge mono ${
+                  invariantsBudgetInfo.overLimit
+                    ? "ui-badge-danger"
+                    : invariantsBudgetInfo.nearLimit
+                      ? "ui-badge-warn"
+                      : ""
+                }`}
+                title="INVARIANTS.md 硬约束预算上限：30 条 / 4096 字节"
+              >
+                {invariantsBudgetInfo.lineCount}/{invariantsBudgetInfo.maxLines} 条 ·{" "}
+                {invariantsBudgetInfo.byteSize}/{invariantsBudgetInfo.maxBytes}B
+              </span>
+            ) : (
+              <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                {byteCount} B
+              </span>
+            )}
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <button
               type="button"
-              className="ui-btn ui-btn-xs"
-              onClick={() => setPreviewMode((v) => !v)}
+              className={`ui-btn ui-btn-xs ${wrapLines ? "ui-btn-ok" : ""}`}
+              onClick={() => setWrapLines((v) => !v)}
+              title={wrapLines ? "关闭自动换行" : "开启自动换行"}
+            >
+              <WrapText size={12} />
+              {!isNarrow && <span>自动换行</span>}
+            </button>
+
+            {canSplit && (
+              <button
+                type="button"
+                className={`ui-btn ui-btn-xs ${effectiveViewMode === "split" ? "ui-btn-primary" : ""}`}
+                onClick={() => setViewMode((m) => (m === "split" ? "edit" : "split"))}
+                title="编辑与 Markdown 分屏实时预览"
+              >
+                <Columns2 size={12} />
+                <span>分屏</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              className={`ui-btn ui-btn-xs ${effectiveViewMode === "preview" ? "ui-btn-primary" : ""}`}
+              onClick={() => setViewMode((m) => (m === "preview" ? "edit" : "preview"))}
             >
               <Eye size={12} />
-              <span>{previewMode ? "返回编辑" : "Markdown 预览"}</span>
+              <span>{effectiveViewMode === "preview" ? "返回编辑" : "预览"}</span>
             </button>
-            {fileMeta?.deletable && fileMeta.exists && (
+
+            {!isReadOnly && fileMeta?.deletable && fileMeta.exists && (
               <button
                 type="button"
                 className="ui-btn ui-btn-danger ui-btn-xs"
                 onClick={() => void handleDeleteCurrent()}
               >
                 <Trash2 size={12} />
-                <span>删除</span>
+                {!isNarrow && <span>删除</span>}
               </button>
             )}
-            <button
-              type="button"
-              className="ui-btn ui-btn-primary ui-btn-xs"
-              disabled={saving || !selectedPath || (isEditingGlobalFile && !confirmGlobalChecked)}
-              onClick={() => void handleSave()}
-              title="保存并自动 Git Commit (Cmd/Ctrl+S)"
-            >
-              <Save size={12} />
-              <span>{saving ? "提交中..." : "保存并提交"}</span>
-            </button>
+
+            {!isReadOnly && (
+              <button
+                type="button"
+                className="ui-btn ui-btn-primary ui-btn-xs"
+                disabled={!canSave}
+                onClick={() => void handleSave()}
+                title={`保存并自动 Git Commit (${formatShortcut("S")})`}
+              >
+                <Save size={12} />
+                <span>{saving ? "提交中..." : "保存并提交"}</span>
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Secret Guard / Validation Alert */}
+        {/* Secret Guard / Validation Alert (top banner ONLY — no duplicate toast) */}
         {errorBanner && (
           <div
+            role="alert"
             style={{
               padding: "9px 12px",
               background: "var(--status-danger-bg)",
@@ -452,16 +1027,48 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
               borderBottom: "1px solid var(--border-hairline)",
               display: "flex",
               alignItems: "center",
+              justifyContent: "space-between",
               gap: 8,
+              flexShrink: 0,
             }}
           >
-            <ShieldAlert size={15} style={{ flexShrink: 0 }} />
-            <span>{errorBanner}</span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+              <ShieldAlert size={15} style={{ flexShrink: 0 }} />
+              <span style={{ wordBreak: "break-word" }}>{errorBanner}</span>
+            </span>
+            <button
+              type="button"
+              className="ui-btn ui-btn-ghost ui-btn-xs"
+              onClick={() => setErrorBanner(null)}
+              aria-label="关闭错误提示"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
+
+        {/* Read-only notice for External Shared Skills */}
+        {isReadOnly && !loadingFile && (
+          <div
+            style={{
+              padding: "7px 12px",
+              background: "var(--accent-teal-soft)",
+              color: "var(--accent-teal)",
+              borderBottom: "1px solid var(--border-hairline)",
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              fontSize: 12,
+              flexShrink: 0,
+            }}
+          >
+            <BookMarked size={13} style={{ flexShrink: 0 }} />
+            <span>此文件来自宿主外部共享技能目录（只读展示，不支持在线修改或删除）。</span>
           </div>
         )}
 
         {/* Double-confirmation guard for Global files */}
-        {isEditingGlobalFile && (
+        {isEditingGlobalFile && !loadingFile && (
           <div
             style={{
               padding: "8px 12px",
@@ -473,13 +1080,30 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
               gap: 10,
               fontSize: 12,
               flexWrap: "wrap",
+              flexShrink: 0,
             }}
           >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--status-warn)", fontWeight: 500 }}>
-              <AlertTriangle size={14} />
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                color: "var(--status-warn)",
+                fontWeight: 500,
+              }}
+            >
+              <AlertTriangle size={14} style={{ flexShrink: 0 }} />
               <span>此文件属于全局知识层，保存后将立即注入所有 Bot 的系统提示词。</span>
             </span>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer", fontWeight: 600 }}>
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                cursor: "pointer",
+                fontWeight: 600,
+              }}
+            >
               <input
                 type="checkbox"
                 checked={confirmGlobalChecked}
@@ -490,108 +1114,256 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
           </div>
         )}
 
-        {/* Editor or Live Preview */}
-        <div style={{ flex: 1, minHeight: 240, overflow: "hidden" }}>
+        {/* Editor & Live Preview Area — CodeMirror stays mounted during preview toggle to preserve undo stack */}
+        <div
+          style={{
+            flex: 1,
+            minHeight: 0,
+            overflow: "hidden",
+            display: "flex",
+            position: "relative",
+          }}
+        >
           {loadingFile ? (
-            <div style={{ padding: 20, color: "var(--text-muted)", fontSize: 13 }}>读取中...</div>
-          ) : previewMode ? (
-            <div style={{ height: "100%", overflowY: "auto", padding: 18 }}>
-              <MarkdownRenderer content={content} eventId={`preview_${selectedPath}`} />
+            <div style={{ padding: 20, width: "100%", display: "flex", flexDirection: "column", gap: 10 }}>
+              <div className="nous-skeleton" style={{ height: 18, width: "42%" }} />
+              <div className="nous-skeleton" style={{ height: 14, width: "92%" }} />
+              <div className="nous-skeleton" style={{ height: 14, width: "86%" }} />
+              <div className="nous-skeleton" style={{ height: 14, width: "74%" }} />
+              <div className="nous-skeleton" style={{ height: 14, width: "88%" }} />
             </div>
           ) : (
-            <div className="nous-cm-wrap">
-              <CodeMirror
-                value={content}
-                height="100%"
-                extensions={[markdown()]}
-                theme={theme === "dark" ? oneDark : "light"}
-                onChange={(val) => setContent(val)}
-                basicSetup={{
-                  lineNumbers: true,
-                  foldGutter: true,
-                  highlightActiveLine: true,
+            <>
+              <div
+                className="nous-cm-wrap"
+                style={{
+                  display: effectiveViewMode === "preview" ? "none" : "block",
+                  flex: 1,
+                  minWidth: 0,
+                  height: "100%",
                 }}
-              />
-            </div>
+              >
+                <CodeMirror
+                  value={content}
+                  height="100%"
+                  extensions={cmExtensions}
+                  theme={theme === "dark" ? oneDark : cmLightTheme}
+                  readOnly={isReadOnly}
+                  editable={!isReadOnly}
+                  onChange={(val) => {
+                    if (!isReadOnly) setContent(val);
+                  }}
+                  basicSetup={{
+                    lineNumbers: true,
+                    foldGutter: true,
+                    highlightActiveLine: !isReadOnly,
+                    syntaxHighlighting: theme === "dark",
+                  }}
+                />
+              </div>
+
+              {(effectiveViewMode === "preview" || effectiveViewMode === "split") && (
+                <div
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    height: "100%",
+                    overflowY: "auto",
+                    padding: 18,
+                    borderLeft:
+                      effectiveViewMode === "split" ? "1px solid var(--border-hairline)" : undefined,
+                    background: "var(--bg-canvas)",
+                  }}
+                >
+                  <MarkdownRenderer
+                    content={content || "_暂无内容_"}
+                    eventId={`preview_${selectedPath}`}
+                    theme={theme}
+                  />
+                </div>
+              )}
+            </>
           )}
         </div>
 
-        {/* Git Commit History Footer */}
-        <div
-          style={{
-            borderTop: "1px solid var(--border-hairline)",
-            background: "var(--bg-sidebar)",
-            padding: "8px 12px",
-            maxHeight: 132,
-            overflowY: "auto",
-          }}
-        >
+        {/* Git Commit History Footer (hidden for external read-only skills) */}
+        {!isReadOnly && (
           <div
             style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              flexWrap: "wrap",
-              gap: "4px 10px",
-              fontSize: 11.5,
-              color: "var(--text-muted)",
-              marginBottom: 5,
+              borderTop: "1px solid var(--border-hairline)",
+              background: "var(--bg-sidebar)",
+              padding: "8px 12px",
+              maxHeight: 132,
+              overflowY: "auto",
+              flexShrink: 0,
             }}
           >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontWeight: 600, whiteSpace: "nowrap" }}>
-              <History size={12} />
-              <span>最近 Git 提交 · Secret Guard</span>
-            </span>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 4, whiteSpace: "nowrap" }}>
-              <Sparkles size={11} /> 下一轮自动生效
-            </span>
-          </div>
-          {fileMeta?.commits && fileMeta.commits.length > 0 ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              {fileMeta.commits.map((c) => (
-                <div
-                  key={c.oid}
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    fontSize: 12,
-                  }}
-                >
-                  <span
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: "4px 10px",
+                fontSize: 11.5,
+                color: "var(--text-muted)",
+                marginBottom: 5,
+              }}
+            >
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  fontWeight: 600,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                <History size={12} />
+                <span>最近 Git 提交 · Secret Guard</span>
+              </span>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 4, whiteSpace: "nowrap" }}>
+                <Sparkles size={11} /> 下一轮自动生效
+              </span>
+            </div>
+            {fileMeta?.commits && fileMeta.commits.length > 0 ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                {fileMeta.commits.map((c) => (
+                  <div
+                    key={c.oid}
                     style={{
-                      display: "inline-flex",
+                      display: "flex",
                       alignItems: "center",
-                      gap: 6,
-                      minWidth: 0,
-                      overflow: "hidden",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      fontSize: 12,
                     }}
                   >
-                    <GitCommitHorizontal size={13} color="var(--text-faint)" style={{ flexShrink: 0 }} />
-                    <span className="mono" style={{ fontSize: 11, color: "var(--accent-primary)", flexShrink: 0 }}>
-                      {c.shortOid}
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                        minWidth: 0,
+                        overflow: "hidden",
+                      }}
+                    >
+                      <GitCommitHorizontal size={13} color="var(--text-faint)" style={{ flexShrink: 0 }} />
+                      <span className="mono" style={{ fontSize: 11, color: "var(--accent-primary)", flexShrink: 0 }}>
+                        {c.shortOid}
+                      </span>
+                      <span
+                        title={c.subject}
+                        style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                      >
+                        {c.subject}
+                      </span>
+                      {c.authoredAt && (
+                        <span
+                          className="mono"
+                          title={c.authoredAt}
+                          style={{ fontSize: 10.5, color: "var(--text-faint)", flexShrink: 0 }}
+                        >
+                          · {formatCommitTime(c.authoredAt)}
+                        </span>
+                      )}
                     </span>
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {c.subject}
-                    </span>
-                  </span>
-                  <button
-                    type="button"
-                    className="ui-btn ui-btn-ghost ui-btn-xs"
-                    onClick={() => void handleRevertCommit(c)}
-                  >
-                    <RotateCcw size={11} />
-                    <span>还原</span>
-                  </button>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div style={{ fontSize: 11.5, color: "var(--text-faint)" }}>尚无针对该文件的提交记录</div>
-          )}
-        </div>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      onClick={() => void handleRevertCommit(c)}
+                      style={{ flexShrink: 0 }}
+                    >
+                      <RotateCcw size={11} />
+                      <span>还原</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div style={{ fontSize: 11.5, color: "var(--text-faint)" }}>尚无针对该文件的提交记录</div>
+            )}
+          </div>
+        )}
       </div>
+
+      {/* Create Skill Modal (accessible from top toolbar on both desktop and mobile) */}
+      <Dialog.Root
+        open={newSkillOpen}
+        onOpenChange={(open) => {
+          setNewSkillOpen(open);
+          if (!open) {
+            setNewSkillName("");
+            setNewSkillDesc("");
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="radix-overlay" />
+          <Dialog.Content className="radix-content" style={{ width: "min(440px, calc(100vw - 24px))" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 12 }}>
+              <Dialog.Title style={{ margin: 0, fontSize: 15.5, fontWeight: 650 }}>
+                {isGlobalMode ? "新建全局共享 Skill" : "新建 Bot 专属 Skill"}
+              </Dialog.Title>
+              <Dialog.Close asChild>
+                <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" aria-label="关闭">
+                  <X size={15} />
+                </button>
+              </Dialog.Close>
+            </div>
+            <Dialog.Description style={{ margin: "0 0 14px", fontSize: 12.5, color: "var(--text-muted)" }}>
+              将自动创建标准 <code className="mono">SKILL.md</code> 模板并提交至本地知识 Git 仓库。
+            </Dialog.Description>
+            <form onSubmit={(e) => void handleCreateSkill(e)} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div>
+                <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                  Skill 标识 (slug)
+                </label>
+                <input
+                  autoFocus
+                  className="ui-input mono"
+                  placeholder="例如：release-checklist"
+                  value={newSkillName}
+                  onChange={(e) => setNewSkillName(e.target.value)}
+                />
+                {skillSlugError ? (
+                  <div style={{ fontSize: 11.5, color: "var(--status-danger)", marginTop: 4 }}>
+                    {skillSlugError}
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 11.5, color: "var(--text-faint)", marginTop: 4 }}>
+                    规则：<code className="mono">^[a-z0-9][a-z0-9_-]&#123;0,63&#125;$</code>
+                  </div>
+                )}
+              </div>
+              <div>
+                <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                  用途简介
+                </label>
+                <input
+                  className="ui-input"
+                  placeholder="一句话描述何时触发该技能..."
+                  value={newSkillDesc}
+                  onChange={(e) => setNewSkillDesc(e.target.value)}
+                />
+              </div>
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+                <button type="button" className="ui-btn ui-btn-sm" onClick={() => setNewSkillOpen(false)}>
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  className="ui-btn ui-btn-primary ui-btn-sm"
+                  disabled={creatingSkill || !skillSlugValid}
+                >
+                  <Plus size={13} />
+                  <span>{creatingSkill ? "创建中..." : "创建并打开"}</span>
+                </button>
+              </div>
+            </form>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
     </div>
   );
 }

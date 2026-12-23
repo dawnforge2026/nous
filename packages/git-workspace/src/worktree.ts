@@ -1,8 +1,24 @@
 import { execFile } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import type { CowStrategy } from "@nous/protocol";
+import type {
+  CowStrategy,
+  GitRepoCandidate,
+  WorktreeLiveDiffMode,
+  WorktreeLiveDiffResult,
+  WorktreeStatus,
+  WorktreeStatusFile,
+} from "@nous/protocol";
 import { runGit } from "./git-exec.js";
 
 const execFileAsync = promisify(execFile);
@@ -147,3 +163,402 @@ export async function listWorktrees(repoPath: string): Promise<Array<{ path: str
   if (current) entries.push(current);
   return entries;
 }
+
+function splitLeadingSpaces(line: string, count: number): string[] {
+  const out: string[] = [];
+  let pos = 0;
+  for (let i = 0; i < count; i++) {
+    const sp = line.indexOf(" ", pos);
+    if (sp < 0) return out;
+    out.push(line.slice(pos, sp));
+    pos = sp + 1;
+  }
+  out.push(line.slice(pos));
+  return out;
+}
+
+/**
+ * Inspects real-time Git status for a worktree/checkout using `-c core.quotePath=false`
+ * and `--porcelain=v2 --branch -z` so CJK & space-containing filenames are never octal-escaped.
+ */
+export async function getWorktreeStatus(worktreePath: string): Promise<WorktreeStatus> {
+  const cwd = resolve(worktreePath);
+  const { stdout } = await runGit(cwd, [
+    "-c",
+    "core.quotePath=false",
+    "status",
+    "--porcelain=v2",
+    "--branch",
+    "-z",
+  ]);
+
+  let branch = "HEAD";
+  let headOid: string | undefined;
+  let upstream: string | undefined;
+  let ahead = 0;
+  let behind = 0;
+  const files: WorktreeStatusFile[] = [];
+
+  const tokens = stdout.split("\0");
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i];
+    if (!entry) continue;
+
+    if (entry.startsWith("# ")) {
+      if (entry.startsWith("# branch.oid ")) {
+        const val = entry.slice("# branch.oid ".length).trim();
+        if (val && val !== "(initial)") headOid = val;
+      } else if (entry.startsWith("# branch.head ")) {
+        const val = entry.slice("# branch.head ".length).trim();
+        if (val) branch = val;
+      } else if (entry.startsWith("# branch.upstream ")) {
+        const val = entry.slice("# branch.upstream ".length).trim();
+        if (val) upstream = val;
+      } else if (entry.startsWith("# branch.ab ")) {
+        const m = /\+(\d+)\s+-(\d+)/.exec(entry);
+        if (m) {
+          ahead = Number(m[1]) || 0;
+          behind = Number(m[2]) || 0;
+        }
+      }
+      continue;
+    }
+
+    if (entry.startsWith("? ")) {
+      const filePath = entry.slice(2);
+      if (filePath) {
+        files.push({
+          path: filePath,
+          stagedStatus: " ",
+          unstagedStatus: "?",
+          untracked: true,
+        });
+      }
+      continue;
+    }
+
+    if (entry.startsWith("1 ")) {
+      // 1 XY sub mH mI mW hH hI path
+      const parts = splitLeadingSpaces(entry, 8);
+      const xy = parts[1] ?? "..";
+      const filePath = parts[8];
+      if (filePath) {
+        files.push({
+          path: filePath,
+          stagedStatus: xy[0] === "." ? " " : (xy[0] ?? " "),
+          unstagedStatus: xy[1] === "." ? " " : (xy[1] ?? " "),
+          untracked: false,
+        });
+      }
+      continue;
+    }
+
+    if (entry.startsWith("2 ")) {
+      // 2 XY sub mH mI mW hH hI Xscore path \0 origPath
+      const parts = splitLeadingSpaces(entry, 9);
+      const xy = parts[1] ?? "..";
+      const filePath = parts[9];
+      const origPath = tokens[i + 1];
+      i += 1;
+      if (filePath) {
+        files.push({
+          path: filePath,
+          ...(origPath ? { origPath } : {}),
+          stagedStatus: xy[0] === "." ? " " : (xy[0] ?? " "),
+          unstagedStatus: xy[1] === "." ? " " : (xy[1] ?? " "),
+          untracked: false,
+        });
+      }
+      continue;
+    }
+
+    if (entry.startsWith("u ")) {
+      // u XY sub m1 m2 m3 mW h1 h2 h3 path
+      const parts = splitLeadingSpaces(entry, 10);
+      const xy = parts[1] ?? "UU";
+      const filePath = parts[10];
+      if (filePath) {
+        files.push({
+          path: filePath,
+          stagedStatus: xy[0] === "." ? " " : (xy[0] ?? "U"),
+          unstagedStatus: xy[1] === "." ? " " : (xy[1] ?? "U"),
+          untracked: false,
+        });
+      }
+    }
+  }
+
+  if (branch === "(detached)") {
+    branch = headOid ? `detached@${headOid.slice(0, 7)}` : "HEAD";
+  }
+
+  let stagedCount = 0;
+  let unstagedCount = 0;
+  let untrackedCount = 0;
+  for (const f of files) {
+    if (f.untracked) {
+      untrackedCount += 1;
+    } else {
+      if (f.stagedStatus.trim().length > 0) stagedCount += 1;
+      if (f.unstagedStatus.trim().length > 0) unstagedCount += 1;
+    }
+  }
+
+  return {
+    worktreePath: cwd,
+    branch,
+    ...(headOid ? { headOid } : {}),
+    ...(upstream ? { upstream } : {}),
+    ahead,
+    behind,
+    stagedCount,
+    unstagedCount,
+    untrackedCount,
+    clean: files.length === 0,
+    files,
+  };
+}
+
+function isBinaryBuffer(buf: Buffer): boolean {
+  const sampleLen = Math.min(buf.length, 8192);
+  for (let i = 0; i < sampleLen; i++) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
+function formatUntrackedFileUnifiedDiff(relPath: string, fullPath: string, maxFileBytes: number): string {
+  try {
+    const st = statSync(fullPath);
+    if (!st.isFile()) return "";
+    if (st.size > maxFileBytes) {
+      return [
+        `diff --git a/${relPath} b/${relPath}`,
+        "new file mode 100644",
+        `Binary files /dev/null and b/${relPath} differ`,
+        "",
+      ].join("\n");
+    }
+    const buf = readFileSync(fullPath);
+    if (isBinaryBuffer(buf)) {
+      return [
+        `diff --git a/${relPath} b/${relPath}`,
+        "new file mode 100644",
+        `Binary files /dev/null and b/${relPath} differ`,
+        "",
+      ].join("\n");
+    }
+    const text = buf.toString("utf-8");
+    const hasTrailingNewline = text.endsWith("\n");
+    const rawLines = text.length === 0 ? [] : text.replace(/\r\n/g, "\n").split("\n");
+    if (hasTrailingNewline && rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
+      rawLines.pop();
+    }
+    const header = [
+      `diff --git a/${relPath} b/${relPath}`,
+      "new file mode 100644",
+      "--- /dev/null",
+      `+++ b/${relPath}`,
+    ];
+    if (rawLines.length === 0) {
+      return `${header.join("\n")}\n`;
+    }
+    header.push(`@@ -0,0 +1,${rawLines.length} @@`);
+    for (const line of rawLines) {
+      header.push(`+${line}`);
+    }
+    if (!hasTrailingNewline) {
+      header.push("\\ No newline at end of file");
+    }
+    return `${header.join("\n")}\n`;
+  } catch {
+    return "";
+  }
+}
+
+async function resolveOptionalGitRef(cwd: string, ref: string): Promise<boolean> {
+  try {
+    const { stdout } = await runGit(cwd, ["rev-parse", "--verify", "--quiet", ref]);
+    return stdout.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Produces a live unified diff for a Git worktree/checkout using `-c core.quotePath=false`
+ * across three modes:
+ * - `"working_tree"`: all uncommitted tracked changes (staged + unstaged vs HEAD) + untracked non-ignored files
+ * - `"staged"`: currently staged changes (`git diff --cached`)
+ * - `"vs_base"`: working tree changes relative to `baseRef` (defaults to main/master/HEAD)
+ */
+export async function getWorktreeLiveDiff(
+  worktreePath: string,
+  opts: {
+    mode?: WorktreeLiveDiffMode;
+    baseRef?: string;
+    maxDiffBytes?: number;
+  } = {},
+): Promise<WorktreeLiveDiffResult> {
+  const cwd = resolve(worktreePath);
+  const mode: WorktreeLiveDiffMode = opts.mode ?? "working_tree";
+  const maxDiffBytes = opts.maxDiffBytes ?? 4 * 1024 * 1024;
+  let diff = "";
+  let resolvedBaseRef: string | undefined = opts.baseRef?.trim() || undefined;
+
+  if (mode === "staged") {
+    diff = (await runGit(cwd, ["-c", "core.quotePath=false", "diff", "--cached"])).stdout;
+  } else if (mode === "vs_base") {
+    if (!resolvedBaseRef) {
+      if (await resolveOptionalGitRef(cwd, "main")) resolvedBaseRef = "main";
+      else if (await resolveOptionalGitRef(cwd, "master")) resolvedBaseRef = "master";
+      else resolvedBaseRef = "HEAD";
+    }
+    diff = (await runGit(cwd, ["-c", "core.quotePath=false", "diff", resolvedBaseRef])).stdout;
+  } else {
+    const hasHead = await resolveOptionalGitRef(cwd, "HEAD");
+    diff = (
+      await runGit(
+        cwd,
+        hasHead
+          ? ["-c", "core.quotePath=false", "diff", "HEAD"]
+          : ["-c", "core.quotePath=false", "diff", "--cached"],
+      )
+    ).stdout;
+
+    // Also include untracked non-ignored files in working_tree mode
+    const { stdout: untrackedRaw } = await runGit(cwd, [
+      "-c",
+      "core.quotePath=false",
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+    ]);
+    const untracked = untrackedRaw.split("\0").filter(Boolean).slice(0, 60);
+    for (const rel of untracked) {
+      if (Buffer.byteLength(diff, "utf-8") >= maxDiffBytes) break;
+      const chunk = formatUntrackedFileUnifiedDiff(rel, join(cwd, rel), 512 * 1024);
+      if (chunk) {
+        diff = diff && !diff.endsWith("\n") ? `${diff}\n${chunk}` : `${diff}${chunk}`;
+      }
+    }
+  }
+
+  let truncated = false;
+  if (Buffer.byteLength(diff, "utf-8") > maxDiffBytes) {
+    diff = Buffer.from(diff, "utf-8").subarray(0, maxDiffBytes).toString("utf-8");
+    truncated = true;
+  }
+
+  return {
+    diff,
+    mode,
+    ...(resolvedBaseRef ? { baseRef: resolvedBaseRef } : {}),
+    ...(truncated ? { truncated: true } : {}),
+  };
+}
+
+const DISCOVER_SKIP_DIRS = new Set([
+  ".git",
+  ".nous-worktrees",
+  "node_modules",
+  "dist",
+  "build",
+  "target",
+  ".next",
+  ".turbo",
+  "__pycache__",
+  ".venv",
+  "venv",
+]);
+
+async function detectRepoDefaultBranch(repoDir: string): Promise<string> {
+  try {
+    const { stdout } = await runGit(repoDir, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]);
+    const remoteHead = stdout.trim();
+    if (remoteHead) {
+      return remoteHead.replace(/^origin\//, "");
+    }
+  } catch {
+    // ignore if no origin remote
+  }
+  try {
+    const { stdout } = await runGit(repoDir, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    const cur = stdout.trim();
+    if (cur && cur !== "HEAD") return cur;
+  } catch {
+    // ignore unborn HEAD
+  }
+  return "main";
+}
+
+/**
+ * Scans `roots` up to `maxDepth` (default 2) for primary Git repositories (directories containing
+ * a `.git` directory, excluding linked worktrees whose `.git` is a file) for 1-click Project import.
+ */
+export async function discoverGitRepos(
+  roots: string[],
+  maxDepth = 2,
+): Promise<GitRepoCandidate[]> {
+  const depthCap = Math.max(0, Math.min(4, Math.trunc(maxDepth)));
+  const seen = new Set<string>();
+  const foundDirs: string[] = [];
+
+  const scanDir = (dir: string, depth: number) => {
+    const abs = resolve(dir);
+    if (seen.has(abs) || !existsSync(abs)) return;
+    let st;
+    try {
+      st = statSync(abs);
+    } catch {
+      return;
+    }
+    if (!st.isDirectory()) return;
+
+    const dotGit = join(abs, ".git");
+    try {
+      if (existsSync(dotGit) && statSync(dotGit).isDirectory()) {
+        seen.add(abs);
+        foundDirs.push(abs);
+        return; // Do not recurse inside an already discovered repo
+      }
+    } catch {
+      // ignore stat race
+    }
+
+    if (depth >= depthCap) return;
+
+    let entries;
+    try {
+      entries = readdirSync(abs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      if (ent.name.startsWith(".") || DISCOVER_SKIP_DIRS.has(ent.name)) continue;
+      scanDir(join(abs, ent.name), depth + 1);
+    }
+  };
+
+  for (const root of roots) {
+    if (root && root.trim()) {
+      scanDir(root, 0);
+    }
+  }
+
+  const results: GitRepoCandidate[] = [];
+  for (const repoPath of foundDirs) {
+    const defaultBranch = await detectRepoDefaultBranch(repoPath);
+    results.push({
+      name: basename(repoPath) || repoPath,
+      repoPath,
+      defaultBranch,
+    });
+  }
+
+  return results.sort((a, b) => a.name.localeCompare(b.name) || a.repoPath.localeCompare(b.repoPath));
+}
+

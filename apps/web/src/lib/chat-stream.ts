@@ -66,6 +66,215 @@ export function createRafDeltaBatcher<T>(
   };
 }
 
+/**
+ * Computes prompt-cache hit percentage safely (`0..100`), handling providers that report
+ * `cachedTokens` separately from uncached `inputTokens` (`cachedTokens > inputTokens`).
+ * Fixes absurd >100% values like `缓存 470%` (P0-11).
+ */
+export function computeCacheHitPercent(inputTokens: number, cachedTokens: number): number {
+  if (!Number.isFinite(cachedTokens) || cachedTokens <= 0) return 0;
+  const safeInput = Number.isFinite(inputTokens) && inputTokens > 0 ? inputTokens : 0;
+  const denominator = cachedTokens > safeInput ? safeInput + cachedTokens : safeInput;
+  if (denominator <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((cachedTokens / denominator) * 100)));
+}
+
+export interface ParsedChannelMessage {
+  isWrapped: boolean;
+  channelLabel?: string;
+  senderInfo?: string;
+  body: string;
+  bridgeContext?: string;
+}
+
+/**
+ * Parses historical or bridged channel user messages such as:
+ * `【来自主人飞书私聊 ...】\n<human text>\n（执行说明：...）`
+ * into a clean human body, source badge label, and collapsible bridge context (P0-11).
+ */
+export function parseChannelMessage(rawText: string): ParsedChannelMessage {
+  const trimmed = rawText.trim();
+  if (!trimmed) return { isWrapped: false, body: "" };
+
+  const contextParts: string[] = [];
+  let working = trimmed;
+  let channelLabel: string | undefined;
+  let senderInfo: string | undefined;
+  let isWrapped = false;
+
+  // Strip optional leading [TIER:...] control prefix
+  const tierMatch = /^\[TIER:[^\]]+\]\s*/i.exec(working);
+  if (tierMatch) {
+    contextParts.push(tierMatch[0].trim());
+    working = working.slice(tierMatch[0].length).trimStart();
+    isWrapped = true;
+  }
+
+  // Match leading Chinese channel bridge header `【来自...】`
+  const headerMatch = /^【(来自[^】]{1,120})】\s*\r?\n?/.exec(working);
+  if (headerMatch) {
+    isWrapped = true;
+    const headerContent = headerMatch[1]!.trim();
+    contextParts.push(`【${headerContent}】`);
+    working = working.slice(headerMatch[0].length).trimStart();
+
+    if (/飞书/.test(headerContent)) {
+      channelLabel = /群/.test(headerContent) ? "飞书群聊" : "飞书私聊";
+    } else if (/telegram/i.test(headerContent)) {
+      channelLabel = "Telegram";
+    } else if (/webhook/i.test(headerContent)) {
+      channelLabel = "Webhook";
+    } else {
+      channelLabel = headerContent.replace(/^来自/, "").slice(0, 18).trim() || "外部通道";
+    }
+    senderInfo = headerContent;
+  }
+
+  // Extract trailing bridge execution instruction block `（执行说明：...）` or `(执行说明：...)`
+  const execInstrRe =
+    /(?:\r?\n\s*|\s+)(?:[（(](?:执行说明|系统说明|桥接说明|回复规范)[:：][\s\S]*?[）)]|【(?:执行说明|系统说明|桥接说明)】[\s\S]*)$/;
+  const instrMatch = execInstrRe.exec(working);
+  if (instrMatch) {
+    isWrapped = true;
+    contextParts.push(instrMatch[0].trim());
+    working = working.slice(0, instrMatch.index).trimEnd();
+  }
+
+  // Also strip optional "消息内容：" / "用户消息：" prefix immediately following bridge header
+  if (isWrapped) {
+    working = working.replace(/^(?:消息内容|用户消息|正文)[:：]\s*/, "").trim();
+  }
+
+  if (!isWrapped) {
+    return { isWrapped: false, body: rawText };
+  }
+
+  return {
+    isWrapped: true,
+    channelLabel: channelLabel ?? "通道桥接",
+    ...(senderInfo ? { senderInfo } : {}),
+    body: working || trimmed,
+    ...(contextParts.length > 0 ? { bridgeContext: contextParts.join("\n\n") } : {}),
+  };
+}
+
+export interface ChildReportEntry {
+  botName: string;
+  childSessionId?: string;
+  status?: string;
+  body: string;
+}
+
+export interface ParsedChildReport {
+  isChildReport: boolean;
+  reports: ChildReportEntry[];
+}
+
+/**
+ * Detects and parses `[CHILD_REPORT from <botName> (session=..., status=...)]\n<body>`
+ * blocks (single or multiple queued reports) so UI renders them as collaboration report cards (P0-11).
+ */
+export function parseChildReport(rawText: string): ParsedChildReport {
+  const trimmed = rawText.trim();
+  if (!/^\[CHILD_REPORT\s+from\s+/i.test(trimmed)) {
+    return { isChildReport: false, reports: [] };
+  }
+
+  const blocks = trimmed
+    .split(/(?=^\[CHILD_REPORT\s+from\s+)/im)
+    .map((b) => b.trim())
+    .filter(Boolean);
+
+  const reports: ChildReportEntry[] = [];
+  for (const block of blocks) {
+    const m = /^\[CHILD_REPORT\s+from\s+([^\(\]]+?)(?:\s*\(([^)]*)\))?\]\s*\r?\n?([\s\S]*)$/i.exec(
+      block,
+    );
+    if (!m) continue;
+    const botName = (m[1] ?? "子 Bot").trim();
+    const meta = m[2] ?? "";
+    const body = (m[3] ?? "").trim();
+    const sessionMatch = /session\s*=\s*([^\s,)]+)/i.exec(meta);
+    const statusMatch = /status\s*=\s*([^\s,)]+)/i.exec(meta);
+    reports.push({
+      botName,
+      ...(sessionMatch?.[1] ? { childSessionId: sessionMatch[1] } : {}),
+      ...(statusMatch?.[1] ? { status: statusMatch[1] } : {}),
+      body,
+    });
+  }
+
+  return {
+    isChildReport: reports.length > 0,
+    reports,
+  };
+}
+
+export interface OutboundDraftItem {
+  raw: string;
+  channel?: string;
+  target?: string;
+  title?: string;
+  content?: string;
+  data: Record<string, unknown>;
+}
+
+export interface ExtractedOutboundDrafts {
+  cleanMarkdown: string;
+  drafts: OutboundDraftItem[];
+}
+
+const OUTBOUND_DRAFT_RE = /<!--\s*OUTBOUND_DRAFT\b([\s\S]*?)-->/g;
+
+/**
+ * Extracts `<!-- OUTBOUND_DRAFT {...} -->` markers from assistant Markdown so they can be
+ * rendered as clean, compact draft preview cards instead of raw HTML comments / JSON (P0-11).
+ */
+export function extractOutboundDrafts(rawText: string): ExtractedOutboundDrafts {
+  if (!rawText || !rawText.includes("OUTBOUND_DRAFT")) {
+    return { cleanMarkdown: rawText, drafts: [] };
+  }
+
+  const drafts: OutboundDraftItem[] = [];
+  const cleanMarkdown = rawText
+    .replace(OUTBOUND_DRAFT_RE, (_full, innerRaw: string) => {
+      const inner = innerRaw.trim();
+      let data: Record<string, unknown> = {};
+      if (inner) {
+        try {
+          const parsed = JSON.parse(inner) as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            data = parsed as Record<string, unknown>;
+          } else {
+            data = { value: parsed };
+          }
+        } catch {
+          data = { raw: inner };
+        }
+      }
+      const pickStr = (...keys: string[]): string | undefined => {
+        for (const k of keys) {
+          const v = data[k];
+          if (typeof v === "string" && v.trim()) return v.trim();
+        }
+        return undefined;
+      };
+      drafts.push({
+        raw: inner,
+        channel: pickStr("channel", "platform", "via"),
+        target: pickStr("target", "to", "recipient", "chatName", "chat_name", "chatId", "chat_id", "receive_id"),
+        title: pickStr("title", "subject", "summary"),
+        content: pickStr("content", "text", "message", "body", "markdown", "raw"),
+        data,
+      });
+      return "";
+    })
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  return { cleanMarkdown, drafts };
+}
+
 export interface ToolExecutionStep {
   id: string;
   callId: string;
@@ -77,7 +286,7 @@ export interface ToolExecutionStep {
   output?: string;
   isError?: boolean;
   durationMs?: number;
-  status: "running" | "done" | "error";
+  status: "running" | "done" | "error" | "cancelled";
   delegatedSessionId?: string;
 }
 
@@ -98,8 +307,29 @@ export interface TurnUsageSummary {
   outputTokens: number;
 }
 
+export interface TurnApprovalItem {
+  approvalId: string;
+  toolName: string;
+  summary: string;
+  commandPreview?: string;
+  level: string;
+  resolvedDecision?: string;
+  cancelled?: boolean;
+  createdAt: number;
+}
+
+export interface TurnChildReportItem {
+  eventId: string;
+  botName: string;
+  childSessionId?: string;
+  status?: string;
+  body: string;
+  createdAt: number;
+}
+
 export interface ConversationTurn {
   turnIndex: number;
+  generation?: number;
   userEvent?: {
     eventId: string;
     text: string;
@@ -107,17 +337,10 @@ export interface ConversationTurn {
     artifacts: UploadedArtifactRef[];
     createdAt: number;
   };
+  childReports: TurnChildReportItem[];
   steers: Array<{ eventId: string; text: string; createdAt: number }>;
   tools: ToolExecutionStep[];
-  approvals: Array<{
-    approvalId: string;
-    toolName: string;
-    summary: string;
-    commandPreview?: string;
-    level: string;
-    resolvedDecision?: string;
-    createdAt: number;
-  }>;
+  approvals: TurnApprovalItem[];
   delegations: SessionSummary[];
   thinkingText?: string;
   thinkingDurationMs?: number;
@@ -132,16 +355,104 @@ export interface ConversationTurn {
     code: string;
     message: string;
   };
+  cancelled?: boolean;
   checkpoint?: CheckpointSummary;
   usage?: TurnUsageSummary;
 }
+
+/**
+ * Unwraps nested MCP `Arguments` / `arguments` JSON strings so tool descriptions and
+ * detail views expose real structured fields instead of raw escaped strings (P1-08).
+ */
+export function unwrapToolInput(input: unknown): Record<string, unknown> {
+  let base: Record<string, unknown> = {};
+  if (typeof input === "string") {
+    const t = input.trim();
+    if (t.startsWith("{") && t.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(t) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          base = parsed as Record<string, unknown>;
+        }
+      } catch {
+        return { raw: input };
+      }
+    } else {
+      return t ? { raw: t } : {};
+    }
+  } else if (input && typeof input === "object" && !Array.isArray(input)) {
+    base = { ...(input as Record<string, unknown>) };
+  } else {
+    return {};
+  }
+
+  for (const wrapperKey of ["Arguments", "arguments", "args", "params", "input"]) {
+    const nested = base[wrapperKey];
+    if (typeof nested === "string") {
+      const trimmed = nested.trim();
+      if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+        try {
+          const parsed = JSON.parse(trimmed) as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            base = { ...base, ...(parsed as Record<string, unknown>) };
+          }
+        } catch {
+          // ignore malformed nested JSON
+        }
+      }
+    } else if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+      base = { ...base, ...(nested as Record<string, unknown>) };
+    }
+  }
+
+  return base;
+}
+
+/**
+ * Formats tool input/output cleanly, pretty-printing compressed single-line JSON strings (P1-08).
+ */
+export function formatToolPayload(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (
+      (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+      (trimmed.startsWith("[") && trimmed.endsWith("]"))
+    ) {
+      try {
+        return JSON.stringify(JSON.parse(trimmed), null, 2);
+      } catch {
+        return value;
+      }
+    }
+    return value;
+  }
+  try {
+    const unwrapped =
+      typeof value === "object" && !Array.isArray(value) ? unwrapToolInput(value) : value;
+    return JSON.stringify(unwrapped, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+const FILE_EXT_RE = /\.[a-z0-9]{1,8}(?:[\s"'`)\]]|$)/i;
+const FILE_READ_RE =
+  /(?:^|[\s:_/-])(read|read_file|view|view_file|cat|head|tail|grep|rg|search|find|glob|list|list_dir|ls|stat)(?:$|[\s:_/-])/i;
+const FILE_EDIT_RE =
+  /(?:^|[\s:_/-])(write|write_file|write_to_file|edit|replace|replace_file_content|patch|apply_patch|multi_edit|create_file|delete_file|worktree)(?:$|[\s:_/-])/i;
+const SHELL_EXEC_RE =
+  /(?:^|[\s:_/-])(exec|command|run_command|bash|shell|sh|zsh|pwsh|powershell|terminal|pty|run)(?:$|[\s:_/-])/i;
+const DELEGATE_TOOL_RE =
+  /^(?:mcp__.+?__|nous[_:])?(?:nous_bot_delegate|bot_delegate|delegate_task|delegate_to_bot|delegate)$/i;
 
 export function describeToolCall(
   name: string,
   input: unknown,
 ): { label: string; detail: string; category: ToolExecutionStep["category"] } {
-  const lower = name.toLowerCase();
-  const obj = input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {};
+  const cleanName = name.trim();
+  const lower = cleanName.toLowerCase();
+  const obj = unwrapToolInput(input);
   const pick = (...keys: string[]) => {
     for (const k of keys) {
       const v = obj[k];
@@ -150,53 +461,125 @@ export function describeToolCall(
     return "";
   };
 
-  if (lower.includes("delegate") || lower === "nous_bot_delegate") {
-    const targetBot = pick("targetBot", "botId", "bot", "target");
-    const task = pick("task", "prompt", "instruction");
+  // 1. Prioritize file read / edit / shell BEFORE loose `delegate` substring so filenames like
+  //    `Read nous_bot_delegate.json` or `cat delegate_config.yaml` are never misclassified (P1-08).
+  const isExplicitDelegateTool =
+    DELEGATE_TOOL_RE.test(lower) ||
+    (lower.includes("nous_bot_delegate") && !FILE_EXT_RE.test(lower) && !FILE_READ_RE.test(lower) && !FILE_EDIT_RE.test(lower));
+
+  if (!isExplicitDelegateTool && FILE_READ_RE.test(cleanName)) {
+    const target = pick("path", "filePath", "file_path", "AbsolutePath", "file", "query", "pattern", "dir");
+    return {
+      label: "读取与检索",
+      detail: target ? `${cleanName} · ${target}` : cleanName,
+      category: "read",
+    };
+  }
+
+  if (!isExplicitDelegateTool && FILE_EDIT_RE.test(cleanName)) {
+    const target = pick("path", "filePath", "file_path", "TargetFile", "targetFile", "branch");
+    return {
+      label: "修改工作区",
+      detail: target ? `${cleanName} · ${target}` : cleanName,
+      category: "edit",
+    };
+  }
+
+  if (!isExplicitDelegateTool && SHELL_EXEC_RE.test(cleanName)) {
+    const cmd = pick("command", "CommandLine", "commandLine", "cmd", "script");
+    return {
+      label: "执行命令",
+      detail: cmd ? cmd.replace(/\s+/g, " ").slice(0, 96) : cleanName,
+      category: "exec",
+    };
+  }
+
+  // 2. Real delegation tool (with unwrapped MCP Arguments support)
+  if (isExplicitDelegateTool || (lower.includes("delegate") && !FILE_EXT_RE.test(lower))) {
+    const targetBot = pick("targetBot", "target_bot", "botName", "bot_name", "botId", "bot_id", "bot", "target");
+    const task = pick("task", "prompt", "instruction", "message", "goal");
     return {
       label: targetBot ? `跨机委派 · ${targetBot}` : "跨机委派子任务",
-      detail: task.slice(0, 90),
+      detail: task.replace(/\s+/g, " ").slice(0, 96),
       category: "delegate",
     };
   }
+
   if (lower.includes("browser")) {
     const url = pick("url", "action", "selector");
-    return { label: `浏览器 · ${name}`, detail: url.slice(0, 80), category: "browser" };
+    return { label: `浏览器 · ${cleanName}`, detail: url.slice(0, 80), category: "browser" };
   }
+
   if (lower.includes("knowledge") || lower.includes("skill")) {
-    const target = pick("name", "query", "reference");
-    return { label: "检索知识与技能", detail: target || name, category: "knowledge" };
+    const target = pick("name", "query", "reference", "path");
+    return { label: "检索知识与技能", detail: target || cleanName, category: "knowledge" };
   }
-  if (lower.includes("read") || lower.includes("view") || lower.includes("grep") || lower.includes("search") || lower.includes("list")) {
-    const target = pick("path", "filePath", "file", "query", "pattern", "dir");
-    return { label: "读取与检索", detail: target ? `${name} · ${target}` : name, category: "read" };
+
+  const fallbackDetail = pick("path", "filePath", "query", "url", "command", "name", "id");
+  return { label: cleanName, detail: fallbackDetail.slice(0, 90), category: "other" };
+}
+
+function settleTurnAsCancelled(turn: ConversationTurn): void {
+  turn.cancelled = true;
+  for (const step of turn.tools) {
+    if (step.status === "running") {
+      step.status = "cancelled";
+    }
   }
-  if (lower.includes("write") || lower.includes("edit") || lower.includes("replace") || lower.includes("patch") || lower.includes("worktree")) {
-    const target = pick("path", "filePath", "targetFile", "branch");
-    return { label: "修改工作区", detail: target ? `${name} · ${target}` : name, category: "edit" };
+  for (const appr of turn.approvals) {
+    if (!appr.resolvedDecision) {
+      appr.resolvedDecision = "cancelled";
+      appr.cancelled = true;
+    }
   }
-  if (lower.includes("exec") || lower.includes("command") || lower.includes("bash") || lower.includes("shell") || lower.includes("pty") || lower.includes("run")) {
-    const cmd = pick("command", "commandLine", "cmd", "script");
-    return { label: "执行命令", detail: cmd ? cmd.slice(0, 96) : name, category: "exec" };
+}
+
+function settleTurnAsFailed(turn: ConversationTurn): void {
+  for (const step of turn.tools) {
+    if (step.status === "running") {
+      step.status = "error";
+    }
   }
-  const fallbackDetail = pick("path", "query", "url", "command", "name", "id");
-  return { label: name, detail: fallbackDetail.slice(0, 90), category: "other" };
+  for (const appr of turn.approvals) {
+    if (!appr.resolvedDecision) {
+      appr.resolvedDecision = "cancelled";
+      appr.cancelled = true;
+    }
+  }
+}
+
+function isTurnNonEmpty(turn: ConversationTurn): boolean {
+  return Boolean(
+    turn.userEvent ||
+      turn.childReports.length > 0 ||
+      turn.steers.length > 0 ||
+      turn.tools.length > 0 ||
+      turn.approvals.length > 0 ||
+      turn.delegations.length > 0 ||
+      turn.thinkingText ||
+      turn.assistantFinal ||
+      turn.error ||
+      turn.checkpoint,
+  );
 }
 
 /**
  * Transforms raw durable `session_events` + child delegation sessions into a structured
- * turn-by-turn conversation timeline (paired tools, inline approvals, delegations, checkpoints).
+ * turn-by-turn conversation timeline (paired tools, inline approvals, delegations, checkpoints,
+ * rollback truncation, generation superseding, child_report events, and cancelled cleanup).
  */
 export function buildConversationTimeline(
   events: DurableEventRecord[],
   childSessions: SessionSummary[] = [],
 ): ConversationTurn[] {
   const turns = new Map<number, ConversationTurn>();
-  const getTurn = (turnIndex: number): ConversationTurn => {
+  const getTurn = (turnIndex: number, generation?: number): ConversationTurn => {
     let t = turns.get(turnIndex);
     if (!t) {
       t = {
         turnIndex,
+        ...(typeof generation === "number" ? { generation } : {}),
+        childReports: [],
         steers: [],
         tools: [],
         approvals: [],
@@ -210,16 +593,82 @@ export function buildConversationTimeline(
   const resolvedApprovals = new Map<string, string>();
   for (const evt of events) {
     if (evt.kind === "approval_res") {
-      const id = String(evt.payload.approvalId ?? "");
-      if (id) resolvedApprovals.set(id, String(evt.payload.decision ?? "resolved"));
+      const id = String(evt.payload?.approvalId ?? "");
+      if (id) resolvedApprovals.set(id, String(evt.payload?.decision ?? "resolved"));
     }
   }
 
   const toolsByCallId = new Map<string, ToolExecutionStep>();
 
   for (const evt of events) {
-    const turn = getTurn(evt.turnIndex);
     const p = evt.payload ?? {};
+    if (p.superseded === true) continue;
+
+    // Handle explicit rollback truncation (P0-09): drop all turns > targetTurnIndex
+    if (evt.kind === "rollback") {
+      const rawTarget = p.targetTurnIndex ?? p.toTurnIndex ?? p.turnIndex ?? evt.turnIndex ?? 0;
+      const targetTurnIndex = Number.isFinite(Number(rawTarget)) ? Number(rawTarget) : 0;
+      for (const [ti, existingTurn] of [...turns.entries()]) {
+        if (ti > targetTurnIndex) {
+          for (const step of existingTurn.tools) {
+            toolsByCallId.delete(step.callId);
+          }
+          turns.delete(ti);
+        }
+      }
+      continue;
+    }
+
+    // Session/job cancellation & failure lifecycle handling (P0-11)
+    if (evt.kind === "cancelled" || evt.kind === "job_state") {
+      const state = evt.kind === "cancelled" ? "cancelled" : String(p.state ?? "").toLowerCase();
+      if (state === "cancelled" || state === "canceled") {
+        const target = evt.turnIndex > 0 ? turns.get(evt.turnIndex) : undefined;
+        if (target) {
+          settleTurnAsCancelled(target);
+        }
+        // Settle any prior turn left with running tools or pending approvals
+        for (const existingTurn of turns.values()) {
+          const hasOpenTool = existingTurn.tools.some((s) => s.status === "running");
+          const hasOpenApproval = existingTurn.approvals.some((a) => !a.resolvedDecision);
+          if (hasOpenTool || hasOpenApproval) {
+            settleTurnAsCancelled(existingTurn);
+          }
+        }
+      } else if (state === "failed" || state === "error") {
+        const target = evt.turnIndex > 0 ? turns.get(evt.turnIndex) : undefined;
+        if (target) {
+          settleTurnAsFailed(target);
+        }
+        for (const existingTurn of turns.values()) {
+          const hasOpenTool = existingTurn.tools.some((s) => s.status === "running");
+          const hasOpenApproval = existingTurn.approvals.some((a) => !a.resolvedDecision);
+          if (hasOpenTool || hasOpenApproval) {
+            settleTurnAsFailed(existingTurn);
+          }
+        }
+      }
+      continue;
+    }
+
+    // If a fresh turn re-executes at the same turnIndex under a newer generation after rollback,
+    // replace the superseded turn cleanly so old and new events never merge (P0-09).
+    if (evt.kind === "user_msg" || evt.kind === "child_report") {
+      const existing = turns.get(evt.turnIndex);
+      if (
+        existing &&
+        typeof existing.generation === "number" &&
+        typeof evt.generation === "number" &&
+        evt.generation > existing.generation
+      ) {
+        for (const step of existing.tools) {
+          toolsByCallId.delete(step.callId);
+        }
+        turns.delete(evt.turnIndex);
+      }
+    }
+
+    const turn = getTurn(evt.turnIndex, evt.generation);
 
     switch (evt.kind) {
       case "user_msg": {
@@ -231,6 +680,47 @@ export function buildConversationTimeline(
           artifacts: rawArtifacts,
           createdAt: evt.createdAt,
         };
+        break;
+      }
+      case "child_report": {
+        if (Array.isArray(p.reports) && p.reports.length > 0) {
+          for (const rawItem of p.reports) {
+            if (!rawItem || typeof rawItem !== "object") continue;
+            const r = rawItem as Record<string, unknown>;
+            turn.childReports.push({
+              eventId: evt.eventId,
+              botName: String(r.botName ?? r.fromBot ?? "子 Bot"),
+              ...(typeof r.childSessionId === "string" ? { childSessionId: r.childSessionId } : {}),
+              ...(typeof r.status === "string" ? { status: r.status } : {}),
+              body: String(r.summaryText ?? r.text ?? r.body ?? ""),
+              createdAt: evt.createdAt,
+            });
+          }
+          break;
+        }
+        const rawBody = String(p.summaryText ?? p.text ?? p.body ?? "");
+        const parsed = parseChildReport(rawBody);
+        if (parsed.isChildReport) {
+          for (const r of parsed.reports) {
+            turn.childReports.push({
+              eventId: evt.eventId,
+              botName: r.botName,
+              childSessionId: r.childSessionId ?? (typeof p.childSessionId === "string" ? p.childSessionId : undefined),
+              status: r.status ?? (typeof p.status === "string" ? p.status : undefined),
+              body: r.body,
+              createdAt: evt.createdAt,
+            });
+          }
+        } else {
+          turn.childReports.push({
+            eventId: evt.eventId,
+            botName: String(p.botName ?? p.fromBot ?? "子 Bot"),
+            ...(typeof p.childSessionId === "string" ? { childSessionId: p.childSessionId } : {}),
+            ...(typeof p.status === "string" ? { status: p.status } : {}),
+            body: rawBody,
+            createdAt: evt.createdAt,
+          });
+        }
         break;
       }
       case "steer": {
@@ -270,7 +760,6 @@ export function buildConversationTimeline(
           existing.isError = isError;
           existing.durationMs = durationMs;
           existing.status = isError ? "error" : "done";
-          // Extract child sessionId if present in delegation result
           const m = /\b(sess_[a-zA-Z0-9]+)\b/.exec(output);
           if (existing.category === "delegate" && m) {
             existing.delegatedSessionId = m[1];
@@ -319,7 +808,6 @@ export function buildConversationTimeline(
         if (typeof p.thinkingDurationMs === "number") {
           turn.thinkingDurationMs = p.thinkingDurationMs;
         }
-        // Any still-running tool steps in a completed turn should settle cleanly
         for (const step of turn.tools) {
           if (step.status === "running") step.status = "done";
         }
@@ -352,9 +840,7 @@ export function buildConversationTimeline(
           code: String(p.code ?? "ERROR"),
           message: String(p.message ?? "执行失败"),
         };
-        for (const step of turn.tools) {
-          if (step.status === "running") step.status = "error";
-        }
+        settleTurnAsFailed(turn);
         break;
       }
       default:
@@ -362,7 +848,9 @@ export function buildConversationTimeline(
     }
   }
 
-  const ordered = [...turns.values()].sort((a, b) => a.turnIndex - b.turnIndex);
+  const ordered = [...turns.values()]
+    .filter(isTurnNonEmpty)
+    .sort((a, b) => a.turnIndex - b.turnIndex);
 
   // Attach child delegation sessions to matching turns (either by tool output sessionId or creation timestamp)
   if (childSessions.length > 0 && ordered.length > 0) {
@@ -378,7 +866,6 @@ export function buildConversationTimeline(
         }
       }
     }
-    // Any remaining child sessions attach to the closest preceding turn or latest turn
     for (const child of childSessions) {
       if (attached.has(child.id)) continue;
       const hostTurn =
@@ -395,15 +882,20 @@ export function buildConversationTimeline(
 
 export interface UnifiedDiffFile {
   fileName: string;
+  oldFileName?: string;
+  isRenamed?: boolean;
+  isBinary?: boolean;
   fileLang: string;
   additions: number;
   deletions: number;
+  lineCount?: number;
   hunks: string[];
 }
 
 const EXT_TO_LANG: Record<string, string> = {
   ts: "typescript",
   tsx: "tsx",
+  ets: "typescript",
   js: "javascript",
   jsx: "jsx",
   mjs: "javascript",
@@ -413,33 +905,140 @@ const EXT_TO_LANG: Record<string, string> = {
   go: "go",
   java: "java",
   kt: "kotlin",
+  kts: "kotlin",
+  gradle: "groovy",
+  groovy: "groovy",
   swift: "swift",
+  m: "objectivec",
+  mm: "objectivec",
   c: "c",
   cpp: "cpp",
+  cc: "cpp",
   h: "c",
+  hpp: "cpp",
+  cs: "csharp",
+  dart: "dart",
+  rb: "ruby",
+  php: "php",
+  vue: "xml",
+  svelte: "xml",
   css: "css",
   scss: "scss",
+  less: "less",
   html: "xml",
   xml: "xml",
+  svg: "xml",
   json: "json",
   yaml: "yaml",
   yml: "yaml",
   toml: "ini",
+  ini: "ini",
   md: "markdown",
   sh: "bash",
   bash: "bash",
+  zsh: "bash",
+  ps1: "powershell",
   sql: "sql",
 };
 
 export function inferDiffLanguage(fileName: string): string {
-  const dot = fileName.lastIndexOf(".");
+  const base = fileName.split("/").pop() ?? fileName;
+  if (base.toLowerCase() === "dockerfile") return "dockerfile";
+  const dot = base.lastIndexOf(".");
   if (dot === -1) return "plaintext";
-  const ext = fileName.slice(dot + 1).toLowerCase();
+  const ext = base.slice(dot + 1).toLowerCase();
   return EXT_TO_LANG[ext] ?? "plaintext";
+}
+
+function unquoteGitPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    const inner = trimmed.slice(1, -1);
+    const bytes: number[] = [];
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i]!;
+      if (ch === "\\" && i + 1 < inner.length) {
+        const next = inner[i + 1]!;
+        if (/[0-7]/.test(next) && i + 3 < inner.length && /^[0-7]{3}$/.test(inner.slice(i + 1, i + 4))) {
+          bytes.push(Number.parseInt(inner.slice(i + 1, i + 4), 8));
+          i += 3;
+          continue;
+        }
+        const escMap: Record<string, string> = { n: "\n", r: "\r", t: "\t", '"': '"', "\\": "\\" };
+        const mapped = escMap[next] ?? next;
+        for (const b of new TextEncoder().encode(mapped)) bytes.push(b);
+        i += 1;
+        continue;
+      }
+      for (const b of new TextEncoder().encode(ch)) bytes.push(b);
+    }
+    try {
+      return new TextDecoder("utf-8").decode(new Uint8Array(bytes));
+    } catch {
+      return inner;
+    }
+  }
+  return trimmed;
+}
+
+function stripGitPrefix(raw: string, prefix: "a/" | "b/"): string {
+  const unquoted = unquoteGitPath(raw);
+  return unquoted.startsWith(prefix) ? unquoted.slice(2) : unquoted;
+}
+
+function parseDiffGitHeaderPaths(headerLine: string): { oldPath?: string; newPath?: string } {
+  const rest = headerLine.replace(/^diff --git\s+/, "");
+  // Quoted paths: "a/..." "b/..." (or one quoted, one unquoted)
+  const quotedBoth = /^("(?:[^"\\]|\\.)+")\s+("(?:[^"\\]|\\.)+")$/.exec(rest);
+  if (quotedBoth) {
+    return {
+      oldPath: stripGitPrefix(quotedBoth[1]!, "a/"),
+      newPath: stripGitPrefix(quotedBoth[2]!, "b/"),
+    };
+  }
+  const quotedLeft = /^("(?:[^"\\]|\\.)+")\s+(b\/.+)$/.exec(rest);
+  if (quotedLeft) {
+    return {
+      oldPath: stripGitPrefix(quotedLeft[1]!, "a/"),
+      newPath: stripGitPrefix(quotedLeft[2]!, "b/"),
+    };
+  }
+  const quotedRight = /^(a\/.+?)\s+("(?:[^"\\]|\\.)+")$/.exec(rest);
+  if (quotedRight) {
+    return {
+      oldPath: stripGitPrefix(quotedRight[1]!, "a/"),
+      newPath: stripGitPrefix(quotedRight[2]!, "b/"),
+    };
+  }
+
+  // Unquoted paths (including spaces / CJK): find ` b/` split where left == right if unmodified name
+  if (rest.startsWith("a/")) {
+    const body = rest.slice(2);
+    const sepToken = " b/";
+    let idx = body.indexOf(sepToken);
+    while (idx !== -1) {
+      const left = body.slice(0, idx);
+      const right = body.slice(idx + sepToken.length);
+      if (left === right) {
+        return { oldPath: left, newPath: right };
+      }
+      idx = body.indexOf(sepToken, idx + 1);
+    }
+    // Fallback for unquoted renames: last ` b/` split
+    const lastIdx = body.lastIndexOf(sepToken);
+    if (lastIdx !== -1) {
+      return {
+        oldPath: body.slice(0, lastIdx),
+        newPath: body.slice(lastIdx + sepToken.length),
+      };
+    }
+  }
+  return {};
 }
 
 /**
  * Splits a multi-file `git diff` string into per-file patches compatible with `@git-diff-view/react`.
+ * Supports `.ets`/`.kts`/`.gradle`/`.m`/`.mm`/`.vue`, spaces/CJK/quoted paths, renames, and binary files (P1-13).
  */
 export function splitUnifiedDiffByFile(rawDiff: string): UnifiedDiffFile[] {
   if (!rawDiff.trim()) return [];
@@ -448,27 +1047,66 @@ export function splitUnifiedDiffByFile(rawDiff: string): UnifiedDiffFile[] {
 
   for (const chunk of chunks) {
     const lines = chunk.split(/\r?\n/);
-    let fileName = "unknown";
-    const headerMatch = /^diff --git a\/(.+?) b\/(.+)$/.exec(lines[0] ?? "");
-    if (headerMatch) {
-      fileName = headerMatch[2] || headerMatch[1] || "unknown";
+    const headerPaths = parseDiffGitHeaderPaths(lines[0] ?? "");
+    let oldFileName = headerPaths.oldPath;
+    let fileName = headerPaths.newPath || headerPaths.oldPath || "unknown";
+    let isRenamed = false;
+    let isBinary = false;
+
+    const hunkStartIdx = lines.findIndex((l) => l.startsWith("@@"));
+    const metaLines = hunkStartIdx >= 0 ? lines.slice(1, hunkStartIdx) : lines.slice(1);
+
+    let plusPath: string | undefined;
+    let minusPath: string | undefined;
+
+    for (const line of metaLines) {
+      if (line.startsWith("rename from ")) {
+        oldFileName = unquoteGitPath(line.slice("rename from ".length));
+        isRenamed = true;
+      } else if (line.startsWith("rename to ")) {
+        fileName = unquoteGitPath(line.slice("rename to ".length));
+        isRenamed = true;
+      } else if (line.startsWith("--- ")) {
+        const p = line.slice(4).trim();
+        if (p !== "/dev/null") minusPath = stripGitPrefix(p, "a/");
+      } else if (line.startsWith("+++ ")) {
+        const p = line.slice(4).trim();
+        if (p !== "/dev/null") plusPath = stripGitPrefix(p, "b/");
+      } else if (/^Binary files .* differ$/.test(line) || line === "GIT binary patch") {
+        isBinary = true;
+      }
     }
+
+    if (!isRenamed) {
+      if (plusPath) {
+        fileName = plusPath;
+      } else if (minusPath) {
+        fileName = minusPath;
+      }
+      if (minusPath && plusPath && minusPath !== plusPath) {
+        oldFileName = minusPath;
+        isRenamed = true;
+      }
+    }
+
     let additions = 0;
     let deletions = 0;
-    const hunkStartIdx = lines.findIndex((l) => l.startsWith("@@"));
-    const bodyLines = hunkStartIdx >= 0 ? lines.slice(hunkStartIdx) : [];
+    const bodyLines = !isBinary && hunkStartIdx >= 0 ? lines.slice(hunkStartIdx) : [];
     for (const line of bodyLines) {
       if (line.startsWith("+") && !line.startsWith("+++")) additions += 1;
       else if (line.startsWith("-") && !line.startsWith("---")) deletions += 1;
     }
 
     // `@git-diff-view/core` DiffParser requires the `---` / `+++` file headers preceding `@@` hunks.
-    const fullPatch = hunkStartIdx >= 0 ? chunk.trimEnd() : "";
+    const fullPatch = !isBinary && hunkStartIdx >= 0 ? chunk.trimEnd() : "";
     files.push({
       fileName,
+      ...(isRenamed && oldFileName && oldFileName !== fileName ? { oldFileName, isRenamed: true } : {}),
+      ...(isBinary ? { isBinary: true } : {}),
       fileLang: inferDiffLanguage(fileName),
       additions,
       deletions,
+      lineCount: bodyLines.length,
       hunks: fullPatch ? [fullPatch] : [],
     });
   }

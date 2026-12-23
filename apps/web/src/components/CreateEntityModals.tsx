@@ -1,14 +1,23 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { toast } from "sonner";
-import { X } from "lucide-react";
+import { FolderSearch, Loader2, X } from "lucide-react";
 import {
-  formatPlatformShort,
+  formatNodeDisplay,
   hubFetch,
   type BotSummary,
+  type GitRepoCandidate,
   type NodeSummary,
   type ProjectSummary,
+  type ProviderCatalogEntry,
 } from "../lib/api.js";
+
+const FALLBACK_DEFAULT_MODEL_BY_PROVIDER: Record<string, string> = {
+  "claude-acp": "claude-sonnet-4-5",
+  "codex-acp": "gpt-5.3-codex",
+  "agy-acp": "claude-sonnet-4-5",
+  "opencode-acp": "claude-sonnet-4-5",
+};
 
 interface CreateBotDialogProps {
   open: boolean;
@@ -27,16 +36,86 @@ export function CreateBotDialog({
 }: CreateBotDialogProps) {
   const [name, setName] = useState("");
   const [nodeId, setNodeId] = useState(nodes[0]?.id ?? "");
-  const [provider, setProvider] = useState("agy-acp");
-  const [model, setModel] = useState("gemini-2.5-pro");
+  const [provider, setProvider] = useState("");
+  const [model, setModel] = useState("");
   const [effort, setEffort] = useState<"low" | "medium" | "high" | "xhigh">("medium");
   const [permissionPolicy, setPermissionPolicy] = useState<"L0" | "L1" | "L2">("L1");
   const [homeDir, setHomeDir] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [catalog, setCatalog] = useState<ProviderCatalogEntry[]>([]);
 
   const effectiveNodeId = nodeId || nodes[0]?.id || "";
-  const selectedNode = nodes.find((n) => n.id === effectiveNodeId);
-  const suggestedRoot = selectedNode?.allowedRoots?.[0] || "/tmp";
+  const selectedNode = useMemo(
+    () => nodes.find((n) => n.id === effectiveNodeId) ?? null,
+    [nodes, effectiveNodeId],
+  );
+
+  const nodeProviders = useMemo(() => {
+    const listed = selectedNode?.capabilities.acpProviders ?? [];
+    if (listed.length > 0) return listed;
+    if (catalog.length > 0) return catalog.map((c) => c.id);
+    return ["claude-acp", "codex-acp", "agy-acp"];
+  }, [selectedNode, catalog]);
+
+  const activeCatalogEntry = useMemo(
+    () => catalog.find((c) => c.id === provider) ?? null,
+    [catalog, provider],
+  );
+
+  // Reset form cleanly when dialog opens/closes (P1-11, P1-13)
+  useEffect(() => {
+    if (!open) {
+      setName("");
+      setNodeId(nodes[0]?.id ?? "");
+      setProvider("");
+      setModel("");
+      setEffort("medium");
+      setPermissionPolicy("L1");
+      setHomeDir("");
+      return;
+    }
+    let cancelled = false;
+    void hubFetch<{ providers: ProviderCatalogEntry[] }>(hubUrl, "/api/v1/providers/models")
+      .then((res) => {
+        if (!cancelled) setCatalog(res.providers ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setCatalog([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, hubUrl, nodes]);
+
+  // Keep provider & model aligned with node capabilities / catalog instead of stale hardcoded models
+  useEffect(() => {
+    if (!open) return;
+    if (!provider || !nodeProviders.includes(provider)) {
+      const nextProv = nodeProviders[0] ?? "claude-acp";
+      setProvider(nextProv);
+      const entry = catalog.find((c) => c.id === nextProv);
+      setModel(entry?.defaultModel || FALLBACK_DEFAULT_MODEL_BY_PROVIDER[nextProv] || "claude-sonnet-4-5");
+    }
+  }, [open, nodeProviders, provider, catalog]);
+
+  const suggestedHomeDir = useMemo(() => {
+    const root = selectedNode?.allowedRoots?.[0];
+    if (root) {
+      const sep = selectedNode?.platform === "win32" ? "\\" : "/";
+      return `${root.replace(/[\\/]+$/, "")}${sep}workspace`;
+    }
+    return selectedNode?.platform === "win32" ? "C:\\Users\\you\\workspace" : "~/workspace";
+  }, [selectedNode]);
+
+  function handleProviderChange(nextProv: string) {
+    setProvider(nextProv);
+    const entry = catalog.find((c) => c.id === nextProv);
+    if (entry?.defaultModel) {
+      setModel(entry.defaultModel);
+    } else if (FALLBACK_DEFAULT_MODEL_BY_PROVIDER[nextProv]) {
+      setModel(FALLBACK_DEFAULT_MODEL_BY_PROVIDER[nextProv]!);
+    }
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -44,6 +123,14 @@ export function CreateBotDialog({
       toast.error("请填写 Bot 名称并选择执行节点");
       return;
     }
+    const resolvedProvider = provider.trim() || nodeProviders[0] || "claude-acp";
+    const resolvedModel =
+      model.trim() ||
+      activeCatalogEntry?.defaultModel ||
+      FALLBACK_DEFAULT_MODEL_BY_PROVIDER[resolvedProvider] ||
+      "claude-sonnet-4-5";
+    const resolvedHomeDir = homeDir.trim() || selectedNode?.allowedRoots?.[0] || suggestedHomeDir;
+
     setSubmitting(true);
     try {
       const res = await hubFetch<{ bot: BotSummary }>(hubUrl, "/api/v1/bots", {
@@ -51,16 +138,14 @@ export function CreateBotDialog({
         body: JSON.stringify({
           name: name.trim(),
           defaultNodeId: effectiveNodeId,
-          defaultProvider: provider.trim(),
-          defaultModel: model.trim(),
+          defaultProvider: resolvedProvider,
+          defaultModel: resolvedModel,
           defaultEffort: effort,
           permissionPolicy,
-          homeDir: homeDir.trim() || suggestedRoot,
+          homeDir: resolvedHomeDir,
         }),
       });
       toast.success(`已创建 Bot "${res.bot.name}"`);
-      setName("");
-      setHomeDir("");
       onOpenChange(false);
       onCreated(res.bot);
     } catch (err) {
@@ -78,7 +163,7 @@ export function CreateBotDialog({
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
             <Dialog.Title style={{ margin: 0, fontSize: 16, fontWeight: 650 }}>新建 Bot 角色</Dialog.Title>
             <Dialog.Close asChild>
-              <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs">
+              <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" aria-label="关闭">
                 <X size={15} />
               </button>
             </Dialog.Close>
@@ -94,32 +179,58 @@ export function CreateBotDialog({
                 required
               />
             </div>
+
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
               <div>
                 <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>默认执行节点</label>
                 <select className="ui-select" value={effectiveNodeId} onChange={(e) => setNodeId(e.target.value)}>
                   {nodes.map((n) => (
                     <option key={n.id} value={n.id}>
-                      {n.name} ({formatPlatformShort(n.platform)})
+                      {formatNodeDisplay(n)}
                     </option>
                   ))}
                 </select>
               </div>
               <div>
                 <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Provider</label>
-                <input
-                  className="ui-input mono"
+                <select
+                  className="ui-select mono"
                   value={provider}
-                  onChange={(e) => setProvider(e.target.value)}
-                  placeholder="agy-acp / claude-acp / codex-acp"
-                />
+                  onChange={(e) => handleProviderChange(e.target.value)}
+                >
+                  {nodeProviders.map((p) => {
+                    const entry = catalog.find((c) => c.id === p);
+                    return (
+                      <option key={p} value={p}>
+                        {entry ? `${entry.label} (${p})` : p}
+                      </option>
+                    );
+                  })}
+                </select>
               </div>
+
               <div>
                 <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>默认 Model</label>
-                <input className="ui-input mono" value={model} onChange={(e) => setModel(e.target.value)} />
+                <input
+                  className="ui-input mono"
+                  list="create-bot-model-suggestions"
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                  placeholder={activeCatalogEntry?.defaultModel || "选择或输入模型 ID"}
+                />
+                {activeCatalogEntry && activeCatalogEntry.models.length > 0 && (
+                  <datalist id="create-bot-model-suggestions">
+                    {activeCatalogEntry.models.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </datalist>
+                )}
               </div>
+
               <div>
-                <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Effort / 权限</label>
+                <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>思考强度 / 权限上限</label>
                 <div style={{ display: "flex", gap: 6 }}>
                   <select
                     className="ui-select mono"
@@ -132,17 +243,18 @@ export function CreateBotDialog({
                     <option value="xhigh">xhigh</option>
                   </select>
                   <select
-                    className="ui-select mono"
+                    className="ui-select"
                     value={permissionPolicy}
                     onChange={(e) => setPermissionPolicy(e.target.value as "L0" | "L1" | "L2")}
                   >
-                    <option value="L0">L0</option>
-                    <option value="L1">L1</option>
-                    <option value="L2">L2</option>
+                    <option value="L0">L0 只读</option>
+                    <option value="L1">L1 读写</option>
+                    <option value="L2">L2 审批</option>
                   </select>
                 </div>
               </div>
             </div>
+
             <div>
               <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
                 默认工作目录 (homeDir)
@@ -151,9 +263,13 @@ export function CreateBotDialog({
                 className="ui-input mono"
                 value={homeDir}
                 onChange={(e) => setHomeDir(e.target.value)}
-                placeholder={suggestedRoot}
+                placeholder={suggestedHomeDir}
               />
+              <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4 }}>
+                建议为该 Bot 指定独立子目录，避免直接挂载整个用户主目录。
+              </div>
             </div>
+
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
               <Dialog.Close asChild>
                 <button type="button" className="ui-btn ui-btn-sm">
@@ -195,8 +311,80 @@ export function CreateProjectDialog({
   const [defaultBotId, setDefaultBotId] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
+  const [scanningRepos, setScanningRepos] = useState(false);
+  const [discoveredRepos, setDiscoveredRepos] = useState<GitRepoCandidate[] | null>(null);
+
   const effectiveNodeId = nodeId || nodes[0]?.id || "";
-  const selectedNode = nodes.find((n) => n.id === effectiveNodeId);
+  const selectedNode = useMemo(
+    () => nodes.find((n) => n.id === effectiveNodeId) ?? null,
+    [nodes, effectiveNodeId],
+  );
+
+  // Reset form state cleanly on close (P1-13)
+  useEffect(() => {
+    if (!open) {
+      setName("");
+      setNodeId(nodes[0]?.id ?? "");
+      setRepoPath("");
+      setDefaultBranch("main");
+      setDefaultBotId("");
+      setDiscoveredRepos(null);
+      setScanningRepos(false);
+    }
+  }, [open, nodes]);
+
+  // Clear discovered repo scan when switching target node
+  useEffect(() => {
+    setDiscoveredRepos(null);
+  }, [effectiveNodeId]);
+
+  // Group Bots by their defaultNodeId, putting the currently selected project node first (P1-13)
+  const groupedBots = useMemo(() => {
+    const groups = new Map<string, { label: string; isTargetNode: boolean; bots: BotSummary[] }>();
+    for (const bot of bots) {
+      const n = nodes.find((node) => node.id === bot.defaultNodeId);
+      const key = bot.defaultNodeId || "__other__";
+      let grp = groups.get(key);
+      if (!grp) {
+        grp = {
+          label: n ? formatNodeDisplay(n) : bot.defaultNodeId || "其他节点",
+          isTargetNode: bot.defaultNodeId === effectiveNodeId,
+          bots: [],
+        };
+        groups.set(key, grp);
+      }
+      grp.bots.push(bot);
+    }
+    return [...groups.values()].sort((a, b) => Number(b.isTargetNode) - Number(a.isTargetNode));
+  }, [bots, nodes, effectiveNodeId]);
+
+  async function handleScanNodeRepos() {
+    if (!effectiveNodeId) return;
+    setScanningRepos(true);
+    try {
+      const res = await hubFetch<{ repos: GitRepoCandidate[] }>(
+        hubUrl,
+        `/api/v1/nodes/${encodeURIComponent(effectiveNodeId)}/git-repos`,
+      );
+      setDiscoveredRepos(res.repos ?? []);
+      if ((res.repos ?? []).length === 0) {
+        toast.info("在当前节点 allowedRoots 下未扫描到 Git 仓库");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "扫描节点 Git 仓库失败");
+      setDiscoveredRepos([]);
+    } finally {
+      setScanningRepos(false);
+    }
+  }
+
+  function handleSelectCandidate(candidate: GitRepoCandidate) {
+    setName(candidate.name);
+    setRepoPath(candidate.repoPath);
+    if (candidate.defaultBranch) {
+      setDefaultBranch(candidate.defaultBranch);
+    }
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -217,8 +405,6 @@ export function CreateProjectDialog({
         }),
       });
       toast.success(`已登记项目 "${res.project.name}"`);
-      setName("");
-      setRepoPath("");
       onOpenChange(false);
       onCreated(res.project);
     } catch (err) {
@@ -236,12 +422,101 @@ export function CreateProjectDialog({
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
             <Dialog.Title style={{ margin: 0, fontSize: 16, fontWeight: 650 }}>添加 Git 项目仓库</Dialog.Title>
             <Dialog.Close asChild>
-              <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs">
+              <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" aria-label="关闭">
                 <X size={15} />
               </button>
             </Dialog.Close>
           </div>
           <form onSubmit={(e) => void handleSubmit(e)} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
+                <label style={{ fontSize: 12, fontWeight: 600 }}>所在主机节点</label>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-xs"
+                  disabled={!selectedNode || selectedNode.status !== "online" || scanningRepos}
+                  onClick={() => void handleScanNodeRepos()}
+                >
+                  {scanningRepos ? <Loader2 size={12} className="animate-spin" /> : <FolderSearch size={12} />}
+                  <span>{scanningRepos ? "扫描中..." : "扫描节点目录导入仓库"}</span>
+                </button>
+              </div>
+              <select className="ui-select" value={effectiveNodeId} onChange={(e) => setNodeId(e.target.value)}>
+                {nodes.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {formatNodeDisplay(n)} ({n.status === "online" ? "在线" : "离线"})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {discoveredRepos !== null && (
+              <div
+                style={{
+                  border: "1px solid var(--border-hairline)",
+                  borderRadius: 9,
+                  background: "var(--bg-subtle)",
+                  padding: 8,
+                  maxHeight: 150,
+                  overflowY: "auto",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 4,
+                }}
+              >
+                {discoveredRepos.length === 0 ? (
+                  <div style={{ fontSize: 12, color: "var(--text-muted)", padding: "4px 6px" }}>
+                    未在 allowedRoots 中发现 Git 仓库，可手动输入绝对路径。
+                  </div>
+                ) : (
+                  discoveredRepos.map((cand) => {
+                    const selected = repoPath === cand.repoPath;
+                    return (
+                      <button
+                        key={cand.repoPath}
+                        type="button"
+                        onClick={() => handleSelectCandidate(cand)}
+                        style={{
+                          width: "100%",
+                          border: "1px solid",
+                          borderColor: selected ? "var(--accent-primary)" : "transparent",
+                          borderRadius: 7,
+                          padding: "6px 8px",
+                          background: selected ? "var(--bg-active)" : "var(--bg-surface)",
+                          color: "var(--text-primary)",
+                          textAlign: "left",
+                          cursor: "pointer",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>{cand.name}</div>
+                          <div
+                            className="mono"
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {cand.repoPath}
+                          </div>
+                        </div>
+                        <span className="ui-badge mono" style={{ flexShrink: 0 }}>
+                          {cand.defaultBranch}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            )}
+
             <div>
               <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>项目名称</label>
               <input
@@ -252,16 +527,7 @@ export function CreateProjectDialog({
                 required
               />
             </div>
-            <div>
-              <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>所在主机节点</label>
-              <select className="ui-select" value={effectiveNodeId} onChange={(e) => setNodeId(e.target.value)}>
-                {nodes.map((n) => (
-                  <option key={n.id} value={n.id}>
-                    {n.name} ({formatPlatformShort(n.platform)} · {n.status})
-                  </option>
-                ))}
-              </select>
-            </div>
+
             <div>
               <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
                 节点本地 Git 仓库绝对路径
@@ -279,6 +545,7 @@ export function CreateProjectDialog({
                 </div>
               )}
             </div>
+
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
               <div>
                 <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>默认基线分支</label>
@@ -292,14 +559,19 @@ export function CreateProjectDialog({
                 <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>默认负责 Bot</label>
                 <select className="ui-select" value={defaultBotId} onChange={(e) => setDefaultBotId(e.target.value)}>
                   <option value="">自动匹配节点 Bot</option>
-                  {bots.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.name}
-                    </option>
+                  {groupedBots.map((grp) => (
+                    <optgroup key={grp.label} label={grp.isTargetNode ? `${grp.label}（当前节点）` : grp.label}>
+                      {grp.bots.map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name}
+                        </option>
+                      ))}
+                    </optgroup>
                   ))}
                 </select>
               </div>
             </div>
+
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
               <Dialog.Close asChild>
                 <button type="button" className="ui-btn ui-btn-sm">

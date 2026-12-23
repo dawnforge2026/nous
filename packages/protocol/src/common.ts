@@ -103,7 +103,7 @@ export const ProjectUpdateInputSchema = z.object({
 export type ProjectUpdateInput = z.infer<typeof ProjectUpdateInputSchema>;
 
 export const ProjectSessionCreateInputSchema = z.object({
-  mode: z.enum(["main_checkout", "new_worktree"]).default("new_worktree"),
+  mode: z.enum(["main_checkout", "new_worktree", "existing_worktree"]).default("new_worktree"),
   botId: z.string().trim().min(1).optional(),
   branch: z.string().trim().min(1).max(120).optional(),
   baseRef: z.string().trim().min(1).max(120).optional(),
@@ -112,4 +112,70 @@ export const ProjectSessionCreateInputSchema = z.object({
   worktreePath: z.string().trim().min(1).optional(),
 });
 export type ProjectSessionCreateInput = z.infer<typeof ProjectSessionCreateInputSchema>;
+
+export const SessionUpdateInputSchema = z.object({
+  title: z.string().max(200).nullable().optional(),
+  archived: z.boolean().optional(),
+  pinned: z.boolean().optional(),
+});
+export type SessionUpdateInput = z.infer<typeof SessionUpdateInputSchema>;
+
+export const WorktreeStatusFileSchema = z.object({
+  path: z.string().min(1),
+  origPath: z.string().min(1).optional(),
+  stagedStatus: z.string(),
+  unstagedStatus: z.string(),
+  untracked: z.boolean(),
+});
+export type WorktreeStatusFile = z.infer<typeof WorktreeStatusFileSchema>;
+
+export const WorktreeStatusSchema = z.object({
+  worktreePath: z.string().min(1),
+  branch: z.string(),
+  headOid: z.string().optional(),
+  upstream: z.string().optional(),
+  ahead: z.number().int().nonnegative(),
+  behind: z.number().int().nonnegative(),
+  stagedCount: z.number().int().nonnegative(),
+  unstagedCount: z.number().int().nonnegative(),
+  untrackedCount: z.number().int().nonnegative(),
+  clean: z.boolean(),
+  files: z.array(WorktreeStatusFileSchema),
+});
+export type WorktreeStatus = z.infer<typeof WorktreeStatusSchema>;
+
+export const WorktreeLiveDiffModeSchema = z.enum(["working_tree", "staged", "vs_base"]);
+export type WorktreeLiveDiffMode = z.infer<typeof WorktreeLiveDiffModeSchema>;
+
+export const WorktreeLiveDiffResultSchema = z.object({
+  diff: z.string(),
+  mode: WorktreeLiveDiffModeSchema,
+  baseRef: z.string().optional(),
+  truncated: z.boolean().optional(),
+});
+export type WorktreeLiveDiffResult = z.infer<typeof WorktreeLiveDiffResultSchema>;
+
+export const GitRepoCandidateSchema = z.object({
+  name: z.string().min(1),
+  repoPath: z.string().min(1),
+  defaultBranch: z.string().min(1),
+});
+export type GitRepoCandidate = z.infer<typeof GitRepoCandidateSchema>;
+
+export const ProviderModelOptionSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  contextWindowTokens: z.number().int().positive().optional(),
+});
+export type ProviderModelOption = z.infer<typeof ProviderModelOptionSchema>;
+
+export const ProviderCatalogEntrySchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  defaultModel: z.string().min(1),
+  models: z.array(ProviderModelOptionSchema),
+  availableOnNodes: z.array(z.string()).default([]),
+});
+export type ProviderCatalogEntry = z.infer<typeof ProviderCatalogEntrySchema>;
+
 

@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ClipboardPaste,
   Globe,
+  Loader2,
   MonitorPlay,
   ShieldCheck,
   Square,
   Type,
 } from "lucide-react";
 import {
+  formatNodeDisplay,
   getHubApiToken,
   hubFetch,
   isCrossOriginHub,
@@ -15,6 +18,7 @@ import {
   toWsUrl,
   type NodeSummary,
 } from "../lib/api.js";
+import { readDesktopClipboardText } from "../lib/tauri-bridge.js";
 
 interface BrowserTakeoverViewProps {
   hubUrl: string;
@@ -22,14 +26,16 @@ interface BrowserTakeoverViewProps {
 }
 
 export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps) {
-  const [nodeId, setNodeId] = useState(nodes[0]?.id ?? "");
+  const defaultReadyNode =
+    nodes.find((n) => n.status === "online" && n.capabilities?.agentBrowser) ?? nodes[0];
+  const [nodeId, setNodeId] = useState(defaultReadyNode?.id ?? "");
   const [profileId, setProfileId] = useState("work-sso");
   const [targetUrl, setTargetUrl] = useState("https://example.com");
   const [leaseId, setLeaseId] = useState<string | null>(null);
+  const [connecting, setConnecting] = useState(false);
   const [streaming, setStreaming] = useState(false);
   const [fps, setFps] = useState(0);
   const [latencyMs, setLatencyMs] = useState(0);
-  const [frameSeq, setFrameSeq] = useState(0);
   const [resolution, setResolution] = useState<{ w: number; h: number }>({ w: 1280, h: 720 });
   const [pasteText, setPasteText] = useState("");
   const [ssoHealth, setSsoHealth] = useState<{ status: string; detail?: string; currentUrl?: string } | null>(null);
@@ -44,8 +50,16 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
     windowStart: Date.now(),
   });
 
+  const selectedNode = nodes.find((n) => n.id === nodeId) ?? null;
+  const nodeOnline = selectedNode?.status === "online";
+  const browserCapable = Boolean(selectedNode?.capabilities?.agentBrowser);
+  const canStartTakeover = Boolean(nodeId && profileId.trim() && nodeOnline && browserCapable && !connecting);
+
   useEffect(() => {
-    if (!nodeId && nodes[0]) setNodeId(nodes[0].id);
+    if (!nodeId && nodes.length > 0) {
+      const preferred = nodes.find((n) => n.status === "online" && n.capabilities?.agentBrowser) ?? nodes[0]!;
+      setNodeId(preferred.id);
+    }
   }, [nodes, nodeId]);
 
   useEffect(() => {
@@ -55,66 +69,9 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
     };
   }, []);
 
-  async function handleAcquireAndOpen() {
-    if (!nodeId || !profileId.trim()) return;
-    setStatusMsg(null);
-    try {
-      const res = await hubFetch<{ lease: { leaseId: string } }>(
-        hubUrl,
-        `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/lease`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            profileId: profileId.trim(),
-            sessionId: "web-takeover",
-            initialUrl: targetUrl.trim() || "about:blank",
-          }),
-        },
-      );
-      setLeaseId(res.lease.leaseId);
-      setStatusMsg(`Tab lease acquired (${res.lease.leaseId}) on shared profile "${profileId}".`);
-    } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  async function handleReleaseLease() {
-    if (!nodeId || !leaseId) return;
-    await hubFetch(
-      hubUrl,
-      `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/lease/${encodeURIComponent(leaseId)}`,
-      { method: "DELETE" },
-    );
-    setLeaseId(null);
-    setStatusMsg("Tab lease released (host Chrome kept alive for sibling leases).");
-  }
-
-  async function handleSsoProbe() {
-    if (!nodeId || !profileId.trim() || !targetUrl.trim()) return;
-    setStatusMsg(null);
-    try {
-      const res = await hubFetch<{ health: { status: string; detail?: string; currentUrl?: string } }>(
-        hubUrl,
-        `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/sso-probe`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            profileId: profileId.trim(),
-            checkUrl: targetUrl.trim(),
-            loginUrlPattern: "login",
-          }),
-        },
-      );
-      setSsoHealth(res.health);
-    } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : String(err));
-    }
-  }
-
   function startStream() {
     if (!nodeId || !profileId.trim()) return;
     stopStream();
-    setStatusMsg(null);
 
     const wsToken = isCrossOriginHub(hubUrl) ? getHubApiToken() : null;
     const url = toWsUrl(
@@ -127,6 +84,7 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
 
     ws.onopen = () => {
       setStreaming(true);
+      setConnecting(false);
       fpsCounterRef.current = { count: 0, windowStart: Date.now() };
     };
 
@@ -145,7 +103,8 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
       }
 
       if (msg.type === "error") {
-        setStatusMsg(msg.message ?? "Browser stream error");
+        setStatusMsg(msg.message ?? "远程浏览器画面连接异常");
+        setConnecting(false);
         return;
       }
 
@@ -173,7 +132,6 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
             ws.send(JSON.stringify({ type: "ack", seq }));
           }
 
-          setFrameSeq(seq);
           if (msg.metadata?.timestampMs) {
             setLatencyMs(Math.max(1, Date.now() - msg.metadata.timestampMs));
           }
@@ -188,8 +146,13 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
       }
     };
 
+    ws.onerror = () => {
+      setConnecting(false);
+    };
+
     ws.onclose = () => {
       setStreaming(false);
+      setConnecting(false);
     };
   }
 
@@ -199,6 +162,72 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
       wsRef.current = null;
     }
     setStreaming(false);
+    setConnecting(false);
+  }
+
+  // Merged 1-click primary CTA: open target URL on node browser profile & immediately start live takeover stream (P1-16)
+  async function handleStartTakeover() {
+    if (!canStartTakeover) return;
+    setConnecting(true);
+    setStatusMsg(null);
+    try {
+      const res = await hubFetch<{ lease: { leaseId: string } }>(
+        hubUrl,
+        `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/lease`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            profileId: profileId.trim(),
+            sessionId: "web-takeover",
+            initialUrl: targetUrl.trim() || "about:blank",
+          }),
+        },
+      );
+      setLeaseId(res.lease.leaseId);
+      setStatusMsg(`已打开页面并建立远程画面连接（档案：${profileId.trim()}）。`);
+      startStream();
+    } catch (err) {
+      setConnecting(false);
+      setStatusMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleStopAndRelease() {
+    stopStream();
+    if (!nodeId || !leaseId) return;
+    try {
+      await hubFetch(
+        hubUrl,
+        `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/lease/${encodeURIComponent(leaseId)}`,
+        { method: "DELETE" },
+      );
+      setLeaseId(null);
+      setStatusMsg("已断开远程接管并释放页面标签（浏览器登录状态继续保留）。");
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleSsoProbe() {
+    if (!nodeId || !profileId.trim() || !targetUrl.trim() || !browserCapable) return;
+    setStatusMsg(null);
+    try {
+      const res = await hubFetch<{ health: { status: string; detail?: string; currentUrl?: string } }>(
+        hubUrl,
+        `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/sso-probe`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            profileId: profileId.trim(),
+            checkUrl: targetUrl.trim(),
+            loginUrlPattern: "login",
+          }),
+        },
+      );
+      setSsoHealth(res.health);
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : String(err));
+    }
   }
 
   function sendMouse(
@@ -246,17 +275,18 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
     ws.send(JSON.stringify({ type: "insert_text", text }));
   }
 
+  // Uses native Tauri desktop clipboard bridge when available, with Web fallback (P2-7)
   async function handlePasteClipboard() {
     if (pasteText) {
       sendInsertText(pasteText);
       setPasteText("");
       return;
     }
-    try {
-      const clip = await navigator.clipboard.readText();
-      if (clip) sendInsertText(clip);
-    } catch {
-      setStatusMsg("请在下方输入框粘贴文本后点击发送（浏览器剪贴板权限未开启）。");
+    const clip = await readDesktopClipboardText();
+    if (clip) {
+      sendInsertText(clip);
+    } else {
+      setStatusMsg("未能读取剪贴板（请在下方输入框粘贴文本后点击发送）。");
     }
   }
 
@@ -265,21 +295,50 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
       <div style={{ maxWidth: 1040, margin: "0 auto", display: "flex", flexDirection: "column", gap: 14 }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
           <div>
-            <h1 style={{ margin: 0, fontSize: 19, fontWeight: 650, display: "flex", alignItems: "center", gap: 8 }}>
+            <h1 style={{ margin: 0, fontSize: 19, fontWeight: 650, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <Globe size={19} color="var(--accent-primary)" />
-              <span>浏览器实时接管 (Browser Takeover)</span>
+              <span>远程浏览器接管</span>
               <span className={`ui-badge ${streaming ? "ui-badge-ok" : ""}`}>
-                {streaming ? `LIVE · ${fps} FPS · ${latencyMs}ms` : "空闲"}
+                {streaming
+                  ? `实时画面 · ${fps} FPS · ${latencyMs}ms`
+                  : connecting
+                    ? "连接中..."
+                    : "未连接"}
               </span>
             </h1>
             <p style={{ margin: "3px 0 0", fontSize: 12.5, color: "var(--text-muted)" }}>
-              单 Profile 多 Tab 租约 · 真 Ack 背压实时画布 · 原生中文 IME 与验证码一键注入。
+              直接操作远端节点的浏览器画面，快速完成企业 SSO 登录、二次验证或短信验证码输入（支持中文输入法与剪贴板直传）。
             </p>
           </div>
-          <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-            {resolution.w}×{resolution.h} · seq #{frameSeq}
-          </span>
+          {streaming && (
+            <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+              {resolution.w}×{resolution.h}
+            </span>
+          )}
         </div>
+
+        {/* Node browser capability readiness warning (P1-16) */}
+        {selectedNode && (!nodeOnline || !browserCapable) && (
+          <div
+            style={{
+              padding: "10px 14px",
+              borderRadius: 10,
+              background: "var(--status-warn-bg)",
+              color: "var(--status-warn)",
+              fontSize: 12.5,
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+            }}
+          >
+            <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+            <span>
+              {!nodeOnline
+                ? `节点「${formatNodeDisplay(selectedNode)}」当前离线，无法启动远程浏览器。`
+                : `节点「${formatNodeDisplay(selectedNode)}」尚未就绪远程浏览器引擎（agent-browser 未检测到），请切换其他就绪节点或在目标节点检查环境。`}
+            </span>
+          </div>
+        )}
 
         <div
           style={{
@@ -296,13 +355,18 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
             <select
               id="browser-node-select"
               className="ui-select"
-              style={{ width: 185 }}
+              style={{ width: 210 }}
               value={nodeId}
-              onChange={(e) => setNodeId(e.target.value)}
+              onChange={(e) => {
+                stopStream();
+                setLeaseId(null);
+                setNodeId(e.target.value);
+              }}
             >
               {nodes.map((n) => (
                 <option key={n.id} value={n.id}>
-                  {n.name} ({n.platform})
+                  {formatNodeDisplay(n)}
+                  {n.status !== "online" ? " · 离线" : n.capabilities?.agentBrowser ? "" : " · 未就绪"}
                 </option>
               ))}
             </select>
@@ -310,7 +374,8 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
               id="browser-profile-input"
               className="ui-input mono"
               style={{ width: 140 }}
-              placeholder="Profile ID"
+              placeholder="浏览器档案名"
+              title="同一档案共享登录态与 Cookie"
               value={profileId}
               onChange={(e) => setProfileId(e.target.value)}
             />
@@ -318,28 +383,40 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
               id="browser-url-input"
               className="ui-input mono"
               style={{ flex: 1, minWidth: 200 }}
-              placeholder="https://..."
+              placeholder="输入目标网址 (https://...)"
               value={targetUrl}
               onChange={(e) => setTargetUrl(e.target.value)}
             />
-            <button id="browser-lease-btn" type="button" className="ui-btn ui-btn-sm" onClick={() => void handleAcquireAndOpen()} disabled={!nodeId}>
-              打开 Tab 租约
+            <button
+              id="browser-sso-probe-btn"
+              type="button"
+              className="ui-btn ui-btn-sm"
+              onClick={() => void handleSsoProbe()}
+              disabled={!nodeId || !nodeOnline || !browserCapable}
+              title="检查该档案是否保持有效登录态"
+            >
+              <ShieldCheck size={13} /> 检查登录态
             </button>
-            {leaseId && (
-              <button type="button" className="ui-btn ui-btn-sm" onClick={() => void handleReleaseLease()}>
-                释放租约
-              </button>
-            )}
-            <button id="browser-sso-probe-btn" type="button" className="ui-btn ui-btn-sm" onClick={() => void handleSsoProbe()} disabled={!nodeId}>
-              <ShieldCheck size={13} /> SSO 探活
-            </button>
+
             {!streaming ? (
-              <button id="browser-takeover-start-btn" type="button" className="ui-btn ui-btn-primary ui-btn-sm" onClick={startStream} disabled={!nodeId}>
-                <MonitorPlay size={13} /> 开始接管
+              <button
+                id="browser-takeover-start-btn"
+                type="button"
+                className="ui-btn ui-btn-primary ui-btn-sm"
+                onClick={() => void handleStartTakeover()}
+                disabled={!canStartTakeover}
+              >
+                {connecting ? <Loader2 size={13} className="animate-spin" /> : <MonitorPlay size={13} />}
+                <span>{connecting ? "正在打开..." : "打开页面并开始接管"}</span>
               </button>
             ) : (
-              <button id="browser-takeover-stop-btn" type="button" className="ui-btn ui-btn-danger ui-btn-sm" onClick={stopStream}>
-                <Square size={13} /> 停止推流
+              <button
+                id="browser-takeover-stop-btn"
+                type="button"
+                className="ui-btn ui-btn-danger ui-btn-sm"
+                onClick={() => void handleStopAndRelease()}
+              >
+                <Square size={13} /> 结束接管
               </button>
             )}
           </div>
@@ -349,7 +426,8 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
               {statusMsg && <span className="ui-badge">{statusMsg}</span>}
               {ssoHealth && (
                 <span className={`ui-badge ${ssoHealth.status === "healthy" ? "ui-badge-ok" : "ui-badge-warn"}`}>
-                  SSO: {ssoHealth.status} {ssoHealth.detail ? `— ${ssoHealth.detail}` : ""}
+                  登录态：{ssoHealth.status === "healthy" ? "正常有效" : ssoHealth.status}
+                  {ssoHealth.detail ? ` — ${ssoHealth.detail}` : ""}
                 </span>
               )}
             </div>
@@ -362,7 +440,7 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
               id="browser-paste-input"
               className="ui-input"
               style={{ flex: 1, minWidth: 200 }}
-              placeholder="输入或粘贴中文、密码、短信验证码，一键通过 insertText 注入远端 Chrome..."
+              placeholder="输入或粘贴中文、密码、短信验证码，回车一键输入到远端网页焦点处..."
               value={pasteText}
               onChange={(e) => setPasteText(e.target.value)}
               onKeyDown={(e) => {
@@ -379,7 +457,7 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
               onClick={() => void handlePasteClipboard()}
               disabled={!streaming}
             >
-              <ClipboardPaste size={13} /> {pasteText ? "发送文本 (IME)" : "粘贴剪贴板"}
+              <ClipboardPaste size={13} /> {pasteText ? "发送文本" : "粘贴剪贴板"}
             </button>
           </div>
 
@@ -402,7 +480,18 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
                   sendInsertText(e.key);
                   e.currentTarget.value = "";
                   e.preventDefault();
-                } else if (["Enter", "Backspace", "Tab", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) {
+                } else if (
+                  [
+                    "Enter",
+                    "Backspace",
+                    "Tab",
+                    "Escape",
+                    "ArrowUp",
+                    "ArrowDown",
+                    "ArrowLeft",
+                    "ArrowRight",
+                  ].includes(e.key)
+                ) {
                   ws.send(JSON.stringify({ type: "input_keyboard", eventType: "keyDown", key: e.key, code: e.code }));
                   ws.send(JSON.stringify({ type: "input_keyboard", eventType: "keyUp", key: e.key, code: e.code }));
                   e.preventDefault();
@@ -420,9 +509,9 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
             />
             {!streaming && (
               <div style={{ position: "absolute", color: "#a1a1aa", textAlign: "center", padding: 24 }}>
-                <p style={{ margin: "0 0 6px", fontWeight: 500 }}>远端浏览器画面未启动</p>
+                <p style={{ margin: "0 0 6px", fontWeight: 500 }}>远端浏览器画面未开启</p>
                 <p style={{ margin: 0, fontSize: 12 }}>
-                  先点击「打开 Tab 租约」打开目标页面，再点击「开始接管」建立真 Ack 背压实时画布。
+                  选择就绪节点并输入目标网址，点击「打开页面并开始接管」即可直接操作远端浏览器。
                 </p>
               </div>
             )}

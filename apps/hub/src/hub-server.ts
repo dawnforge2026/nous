@@ -64,8 +64,10 @@ import {
   PtyWriteParamsSchema,
   RpcFrameSchema,
   SessionEventPushSchema,
+  SessionUpdateInputSchema,
   WorktreeCreateParamsSchema,
   WorktreeListParamsSchema,
+  WorktreeLiveDiffModeSchema,
   WorktreeRemoveParamsSchema,
   type AcpPermissionPolicy,
   type ApprovalRequest,
@@ -74,6 +76,7 @@ import {
   type CronJob,
   type McpServerConfig,
   type OutboundResponse,
+  type ProviderCatalogEntry,
   type SkillDraft,
   type WirePriority,
 } from "@nous/protocol";
@@ -222,6 +225,8 @@ export interface HubServerOptions {
   nodeMaxMissedPongs?: number;
   /** TTL after which an unresponsive online node is marked offline. Default 45_000ms. */
   nodeHeartbeatTimeoutMs?: number;
+  /** Optional override URL for `GET /api/v1/updates/latest` (defaults to GitHub Releases `latest.json`). */
+  updateManifestUrl?: string;
 }
 
 interface ConnectedNode {
@@ -250,11 +255,26 @@ interface NodeEnrollTokenRecord {
   note?: string;
 }
 
+interface CachedLatestUpdate {
+  version: string;
+  notes?: string;
+  pub_date?: string;
+  platforms?: Record<string, unknown>;
+  releaseUrl: string;
+  fetchedAt: number;
+}
+
+const DEFAULT_UPDATE_MANIFEST_URL =
+  "https://github.com/dawnforge2026/nous/releases/latest/download/latest.json";
+const DEFAULT_RELEASE_PAGE_URL = "https://github.com/dawnforge2026/nous/releases/latest";
+const UPDATE_CACHE_TTL_MS = 10 * 60_000;
+
 /**
  * Single-authority Hub server:
  * - Hono HTTP control API + HMAC-signed Artifact Store + session-scoped MCP-over-ACP HTTP gateway
  * - Outbound-only reverse WS gateway (`/ws/node`) with Ed25519 challenge-response auth + non-loopback pairing guard
- * - Real-time UI event WS (`/ws/ui`) + end-to-end real-`ack` Browser Stream proxy (`/ws/browser/:nodeId/:profileId`)
+ * - Real-time UI event WS (`/ws/ui`), end-to-end real-`ack` Browser Stream proxy (`/ws/browser/:nodeId/:profileId`),
+ *   and bidirectional interactive PTY WS proxy (`/ws/pty/:nodeId/:name`)
  * - Priority send queues (`control` > `normal` > `stream`) + 4-lane OutboxWorker with restart recovery
  * - Platform-agnostic ChannelGateway + Three-Layer KnowledgeRegistry + Multi-Bot Collaboration + HubCronScheduler
  */
@@ -279,9 +299,14 @@ export class HubServer {
   private readonly uiClients = new Set<WebSocket>();
   /** Key: `${nodeId}::${profileId}` -> set of Web PWA browser takeover sockets */
   private readonly browserClients = new Map<string, Set<WebSocket>>();
+  /** Key: `${nodeId}::${name}` -> set of interactive PTY WebSocket clients */
+  private readonly ptyClients = new Map<string, Set<WebSocket>>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
   private readonly sessionLastCwd = new Map<string, string>();
   private readonly nodeEnrollTokens = new Map<string, NodeEnrollTokenRecord>();
+  private readonly updateManifestUrl: string;
+  private cachedLatestUpdate: CachedLatestUpdate | null = null;
+  private inFlightUpdateFetch: Promise<CachedLatestUpdate> | null = null;
   private readonly trustedKeys: Map<string, string>;
   private readonly allowAutoEnroll: boolean;
   private readonly requireNodeEnrollToken: boolean;
@@ -308,6 +333,10 @@ export class HubServer {
 
   constructor(opts: HubServerOptions) {
     this.host = opts.host ?? "127.0.0.1";
+    this.updateManifestUrl =
+      opts.updateManifestUrl?.trim() ||
+      process.env.NOUS_UPDATER_ENDPOINT?.trim() ||
+      DEFAULT_UPDATE_MANIFEST_URL;
     const rawPublicBase = opts.publicBaseUrl ?? process.env.NOUS_PUBLIC_BASE_URL;
     this.configuredPublicBaseUrl = rawPublicBase?.trim()
       ? rawPublicBase.trim().replace(/\/+$/, "")
@@ -489,7 +518,9 @@ export class HubServer {
       {
         listJobs: () => this.orchestrator.listCronJobs(),
         markJobRan: (id, now) => this.orchestrator.markCronJobRan(id, now),
-        onTrigger: (job, now) => this.executeCronJob(job, now),
+        onTrigger: async (job, now) => {
+          await this.executeCronJob(job, now);
+        },
       },
       opts.cronTickMs ?? 30_000,
     );
@@ -809,6 +840,34 @@ export class HubServer {
         const maxFps = Number(fullUrl.searchParams.get("maxFps") ?? 15);
         this.wss!.handleUpgrade(req, socket, head, (ws) => {
           void this.handleBrowserProxySocket(ws, nodeId, profileId, Number.isFinite(maxFps) ? maxFps : 15);
+        });
+        return;
+      }
+
+      const ptyMatch = /^\/ws\/pty\/([^/]+)\/([^/]+)$/.exec(urlPath);
+      if (ptyMatch) {
+        const authed = this.isControlRequestAuthorized(
+          {
+            authorization: typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+            cookie: typeof req.headers.cookie === "string" ? req.headers.cookie : undefined,
+          },
+          fullUrl.searchParams.get("token"),
+        );
+        if (!authed) {
+          this.rejectUpgrade(socket, 401, "UNAUTHORIZED");
+          return;
+        }
+        const nodeId = decodeURIComponent(ptyMatch[1]!);
+        const name = decodeURIComponent(ptyMatch[2]!);
+        const colsRaw = fullUrl.searchParams.get("cols");
+        const rowsRaw = fullUrl.searchParams.get("rows");
+        const cwdParam = fullUrl.searchParams.get("cwd") ?? undefined;
+        const autoStartRaw = fullUrl.searchParams.get("autoStart");
+        const cols = colsRaw !== null && Number.isFinite(Number(colsRaw)) ? Number(colsRaw) : undefined;
+        const rows = rowsRaw !== null && Number.isFinite(Number(rowsRaw)) ? Number(rowsRaw) : undefined;
+        const autoStart = autoStartRaw === "1" || autoStartRaw === "true";
+        this.wss!.handleUpgrade(req, socket, head, (ws) => {
+          void this.handlePtyProxySocket(ws, nodeId, name, { cols, rows, cwd: cwdParam, autoStart });
         });
         return;
       }
@@ -1805,6 +1864,15 @@ export class HubServer {
         userPrompt: combinedPrompt,
         cwd,
         useSandbox: this.defaultUseSandbox,
+        eventKind: "child_report",
+        eventMeta: {
+          reports: reports.map((r) => ({
+            childSessionId: r.childSessionId,
+            botName: r.botName,
+            status: r.status,
+            summaryText: r.summaryText,
+          })),
+        },
       });
     } catch {
       // Parent may have hit token budget or been closed concurrently; skip safely
@@ -1919,10 +1987,14 @@ export class HubServer {
     }
   }
 
-  private async executeCronJob(job: CronJob, now: Date): Promise<void> {
+  private async executeCronJob(
+    job: CronJob,
+    now: Date,
+    opts?: { manual?: boolean },
+  ): Promise<{ sessionId?: string; runId?: string; compacted?: number }> {
     if (job.kind === "compaction") {
-      this.orchestrator.compactColdToolResults(30 * 24 * 60 * 60 * 1000, now.getTime());
-      return;
+      const compacted = this.orchestrator.compactColdToolResults(30 * 24 * 60 * 60 * 1000, now.getTime());
+      return { compacted };
     }
     if (job.kind === "turn" && job.prompt) {
       let sessionId = job.sessionId;
@@ -1931,20 +2003,29 @@ export class HubServer {
         const bot =
           (job.botId ? this.orchestrator.getBot(job.botId) : null) ??
           this.orchestrator.listBots()[0];
-        if (!bot) return;
-        const created = this.orchestrator.createSession({ botId: bot.id, entityKey: `cron:${job.id}` });
+        if (!bot) return {};
+        const created = this.orchestrator.createSession({
+          botId: bot.id,
+          entityKey: `cron:${job.id}`,
+          title: `定时任务 · ${job.name}`,
+          source: "cron",
+        });
         sessionId = created.id;
         cwd = cwd ?? bot.homeDir;
       }
-      this.orchestrator.submitTurn({
+      const receipt = this.orchestrator.submitTurn({
         callerId: `cron:${job.id}`,
-        requestId: `${job.id}_${Math.floor(now.getTime() / 60_000)}`,
+        requestId: opts?.manual
+          ? `${job.id}_manual_${randomUUID().slice(0, 8)}`
+          : `${job.id}_${Math.floor(now.getTime() / 60_000)}`,
         sessionId,
         cwd: cwd ?? process.cwd(),
         userPrompt: job.prompt,
         useSandbox: this.defaultUseSandbox,
       });
+      return { sessionId: receipt.sessionId, runId: receipt.runId };
     }
+    return {};
   }
 
   // ---------- Outbox Handlers ----------
@@ -2312,6 +2393,38 @@ export class HubServer {
           }
           break;
         }
+        case "pty.output": {
+          const p = frame.params as { name?: string; data?: string } | undefined;
+          if (p?.name && typeof p.data === "string") {
+            const key = `${authedNodeId}::${p.name}`;
+            const clients = this.ptyClients.get(key);
+            if (clients && clients.size > 0) {
+              const payload = JSON.stringify({ type: "output", data: p.data });
+              for (const clientWs of clients) {
+                if (clientWs.readyState === clientWs.OPEN) {
+                  clientWs.send(payload);
+                }
+              }
+            }
+          }
+          break;
+        }
+        case "pty.exit": {
+          const p = frame.params as { name?: string; exitCode?: number | null } | undefined;
+          if (p?.name) {
+            const key = `${authedNodeId}::${p.name}`;
+            const clients = this.ptyClients.get(key);
+            if (clients && clients.size > 0) {
+              const payload = JSON.stringify({ type: "exit", exitCode: p.exitCode ?? null });
+              for (const clientWs of clients) {
+                if (clientWs.readyState === clientWs.OPEN) {
+                  clientWs.send(payload);
+                }
+              }
+            }
+          }
+          break;
+        }
         default:
           break;
       }
@@ -2446,6 +2559,285 @@ export class HubServer {
     } else if (ws.readyState === ws.OPEN) {
       ws.send(JSON.stringify({ type: "stream_ready", profileId }));
     }
+  }
+
+  /**
+   * Bidirectional interactive PTY WebSocket proxy (`/ws/pty/:nodeId/:name`):
+   * streams real terminal bytes (`output`/`exit`) and forwards keyboard input (`input`) & `resize` to the Node.
+   */
+  private async handlePtyProxySocket(
+    ws: WebSocket,
+    nodeId: string,
+    name: string,
+    opts: { cols?: number; rows?: number; cwd?: string; autoStart?: boolean },
+  ): Promise<void> {
+    if (!this.isNodeConnected(nodeId)) {
+      ws.send(JSON.stringify({ type: "error", message: `Node ${nodeId} is offline` }));
+      ws.close(4004, "Node offline");
+      return;
+    }
+
+    const key = `${nodeId}::${name}`;
+    let clients = this.ptyClients.get(key);
+    if (!clients) {
+      clients = new Set<WebSocket>();
+      this.ptyClients.set(key, clients);
+    }
+    clients.add(ws);
+
+    ws.on("message", (raw) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(raw.toString("utf-8")) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if (msg.type === "ping") {
+        if (ws.readyState === ws.OPEN) {
+          ws.send(JSON.stringify({ type: "pong" }));
+        }
+        return;
+      }
+
+      if (msg.type === "input" && typeof msg.data === "string") {
+        this.sendNodeNotification(nodeId, "pty.input", { name, data: msg.data }, "control");
+        return;
+      }
+
+      if (
+        msg.type === "resize" &&
+        typeof msg.cols === "number" &&
+        typeof msg.rows === "number" &&
+        Number.isFinite(msg.cols) &&
+        Number.isFinite(msg.rows)
+      ) {
+        this.sendNodeNotification(
+          nodeId,
+          "pty.resize",
+          { name, cols: Math.trunc(msg.cols), rows: Math.trunc(msg.rows) },
+          "control",
+        );
+      }
+    });
+
+    const cleanup = () => {
+      const set = this.ptyClients.get(key);
+      if (!set) return;
+      set.delete(ws);
+      if (set.size === 0) {
+        this.ptyClients.delete(key);
+        if (this.isNodeConnected(nodeId)) {
+          this.sendNodeNotification(nodeId, "pty.detach", { name }, "control");
+        }
+      }
+    };
+
+    ws.on("close", cleanup);
+    ws.on("error", cleanup);
+
+    try {
+      const attached = await this.callNodeRpc<{
+        name: string;
+        backend: "builtin" | "herdr";
+        status: string;
+        history?: string;
+        cols?: number;
+        rows?: number;
+      }>(
+        nodeId,
+        "pty.attach",
+        {
+          name,
+          ...(opts.cols !== undefined ? { cols: opts.cols } : {}),
+          ...(opts.rows !== undefined ? { rows: opts.rows } : {}),
+          ...(opts.cwd ? { cwd: opts.cwd } : {}),
+          ...(opts.autoStart ? { autoStart: true } : {}),
+        },
+        { priority: "control", timeoutMs: 15_000 },
+      );
+      if (ws.readyState === ws.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: "ready",
+            name: attached.name,
+            nodeId,
+            backend: attached.backend,
+            history: attached.history ?? "",
+            ...(attached.cols !== undefined ? { cols: attached.cols } : {}),
+            ...(attached.rows !== undefined ? { rows: attached.rows } : {}),
+          }),
+        );
+      }
+    } catch (err) {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: "error",
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        );
+        ws.close(1011, "PTY attach failed");
+      }
+      cleanup();
+    }
+  }
+
+  private buildProviderModelCatalog(): ProviderCatalogEntry[] {
+    const builtin: ProviderCatalogEntry[] = [
+      {
+        id: "codex-acp",
+        label: "OpenAI Codex (ACP)",
+        defaultModel: "gpt-5.4",
+        models: [
+          { id: "gpt-5.4", label: "GPT-5.4", contextWindowTokens: 272_000 },
+          { id: "gpt-5.3-codex", label: "GPT-5.3 Codex", contextWindowTokens: 272_000 },
+          { id: "gpt-5-codex", label: "GPT-5 Codex", contextWindowTokens: 200_000 },
+          { id: "o3", label: "o3", contextWindowTokens: 200_000 },
+        ],
+        availableOnNodes: [],
+      },
+      {
+        id: "claude-code-acp",
+        label: "Claude Code (ACP)",
+        defaultModel: "claude-sonnet-4-6",
+        models: [
+          { id: "claude-opus-4-6", label: "Claude Opus 4.6", contextWindowTokens: 200_000 },
+          { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", contextWindowTokens: 200_000 },
+          { id: "claude-haiku-4-5", label: "Claude Haiku 4.5", contextWindowTokens: 200_000 },
+        ],
+        availableOnNodes: [],
+      },
+      {
+        id: "gemini-cli",
+        label: "Gemini CLI (ACP)",
+        defaultModel: "gemini-2.5-pro",
+        models: [
+          { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", contextWindowTokens: 1_000_000 },
+          { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", contextWindowTokens: 1_000_000 },
+        ],
+        availableOnNodes: [],
+      },
+      {
+        id: "agy-acp",
+        label: "Antigravity (ACP)",
+        defaultModel: "gemini-2.5-pro",
+        models: [
+          { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", contextWindowTokens: 1_000_000 },
+          { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", contextWindowTokens: 200_000 },
+          { id: "gpt-5.4", label: "GPT-5.4", contextWindowTokens: 272_000 },
+        ],
+        availableOnNodes: [],
+      },
+      {
+        id: "opencode",
+        label: "OpenCode (ACP)",
+        defaultModel: "claude-sonnet-4-6",
+        models: [
+          { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", contextWindowTokens: 200_000 },
+          { id: "gpt-5.4", label: "GPT-5.4", contextWindowTokens: 272_000 },
+        ],
+        availableOnNodes: [],
+      },
+    ];
+
+    const byId = new Map<string, ProviderCatalogEntry>(
+      builtin.map((p) => [p.id, { ...p, models: [...p.models], availableOnNodes: [] }]),
+    );
+
+    const ensureEntry = (providerId: string): ProviderCatalogEntry => {
+      const existing = byId.get(providerId);
+      if (existing) return existing;
+      const created: ProviderCatalogEntry = {
+        id: providerId,
+        label: providerId,
+        defaultModel: "default",
+        models: [],
+        availableOnNodes: [],
+      };
+      byId.set(providerId, created);
+      return created;
+    };
+
+    for (const node of this.orchestrator.listNodes()) {
+      for (const providerId of node.capabilities.acpProviders ?? []) {
+        const entry = ensureEntry(providerId);
+        if (!entry.availableOnNodes.includes(node.id)) {
+          entry.availableOnNodes.push(node.id);
+        }
+      }
+    }
+
+    for (const bot of this.orchestrator.listBots()) {
+      const entry = ensureEntry(bot.defaultProvider);
+      if (bot.defaultModel && !entry.models.some((m) => m.id === bot.defaultModel)) {
+        entry.models.unshift({ id: bot.defaultModel, label: bot.defaultModel });
+      }
+      if (entry.defaultModel === "default" && bot.defaultModel) {
+        entry.defaultModel = bot.defaultModel;
+      }
+    }
+
+    for (const sess of this.orchestrator.listSessions()) {
+      const entry = ensureEntry(sess.provider);
+      if (sess.model && !entry.models.some((m) => m.id === sess.model)) {
+        entry.models.push({ id: sess.model, label: sess.model });
+      }
+    }
+
+    return [...byId.values()].sort(
+      (a, b) => b.availableOnNodes.length - a.availableOnNodes.length || a.id.localeCompare(b.id),
+    );
+  }
+
+  private async fetchLatestUpdateManifest(force = false): Promise<CachedLatestUpdate & { cached: boolean }> {
+    const now = Date.now();
+    if (!force && this.cachedLatestUpdate && now - this.cachedLatestUpdate.fetchedAt < UPDATE_CACHE_TTL_MS) {
+      return { ...this.cachedLatestUpdate, cached: true };
+    }
+
+    if (!this.inFlightUpdateFetch) {
+      this.inFlightUpdateFetch = (async () => {
+        const res = await fetch(this.updateManifestUrl, {
+          headers: { accept: "application/json" },
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (!res.ok) {
+          throw new Error(`Updater manifest returned HTTP ${res.status}`);
+        }
+        const raw = (await res.json()) as {
+          version?: unknown;
+          notes?: unknown;
+          pub_date?: unknown;
+          platforms?: unknown;
+          releaseUrl?: unknown;
+        };
+        const version = typeof raw.version === "string" ? raw.version.trim() : "";
+        if (!version) {
+          throw new Error("Updater manifest is missing a valid version field");
+        }
+        const entry: CachedLatestUpdate = {
+          version,
+          ...(typeof raw.notes === "string" ? { notes: raw.notes } : {}),
+          ...(typeof raw.pub_date === "string" ? { pub_date: raw.pub_date } : {}),
+          ...(raw.platforms && typeof raw.platforms === "object" && !Array.isArray(raw.platforms)
+            ? { platforms: raw.platforms as Record<string, unknown> }
+            : {}),
+          releaseUrl:
+            typeof raw.releaseUrl === "string" && raw.releaseUrl.trim()
+              ? raw.releaseUrl.trim()
+              : DEFAULT_RELEASE_PAGE_URL,
+          fetchedAt: Date.now(),
+        };
+        this.cachedLatestUpdate = entry;
+        return entry;
+      })().finally(() => {
+        this.inFlightUpdateFetch = null;
+      });
+    }
+
+    const fresh = await this.inFlightUpdateFetch;
+    return { ...fresh, cached: false };
   }
 
   private enqueueFrame(conn: ConnectedNode, priority: WirePriority, payload: string): void {
@@ -2672,7 +3064,45 @@ export class HubServer {
       }
     });
 
-    app.get("/api/v1/sessions", (c) => c.json({ sessions: this.orchestrator.listSessions() }));
+    app.delete("/api/v1/bots/:id", (c) => {
+      const botRef = c.req.param("id");
+      const existing = this.orchestrator.getBotByNameOrId(botRef);
+      if (!existing) {
+        return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${botRef}` }, 404);
+      }
+      // Best-effort cancel any active runs on connected nodes before removing bot sessions
+      for (const s of this.orchestrator.listSessions()) {
+        if (s.botId !== existing.id) continue;
+        const active = this.orchestrator.getActiveRun(s.id);
+        if (active && this.isNodeConnected(active.nodeId)) {
+          this.sendNodeNotification(
+            active.nodeId,
+            "session.cancel",
+            { sessionId: s.id, runId: active.runId, newGeneration: active.generation + 1, reason: "bot_deleted" },
+            "control",
+          );
+        }
+      }
+      const res = this.orchestrator.deleteBot(existing.id);
+      return c.json({ deleted: res.deleted, botId: res.botId });
+    });
+
+    app.get("/api/v1/sessions/search", (c) => {
+      const q = c.req.query("q") ?? "";
+      const limit = Number(c.req.query("limit") ?? 20);
+      return c.json({ hits: this.orchestrator.searchSessionEvents(q, limit) });
+    });
+
+    app.get("/api/v1/sessions", (c) => {
+      const archivedParam = c.req.query("archived");
+      const archived =
+        archivedParam === "true" || archivedParam === "1"
+          ? true
+          : archivedParam === "false" || archivedParam === "0"
+            ? false
+            : undefined;
+      return c.json({ sessions: this.orchestrator.listSessions(archived !== undefined ? { archived } : undefined) });
+    });
 
     app.post("/api/v1/sessions", async (c) => {
       try {
@@ -2688,16 +3118,42 @@ export class HubServer {
     });
 
     app.patch("/api/v1/sessions/:id", async (c) => {
-      const sessionId = c.req.param("id");
-      const body = (await c.req.json().catch(() => ({}))) as { title?: string | null };
-      if (body.title !== undefined && body.title !== null && typeof body.title !== "string") {
-        return c.json({ error: "INVALID_TITLE", message: "title must be a string or null" }, 400);
+      try {
+        const sessionId = c.req.param("id");
+        const raw = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+        if (raw.title !== undefined && raw.title !== null && typeof raw.title !== "string") {
+          return c.json({ error: "INVALID_TITLE", message: "title must be a string or null" }, 400);
+        }
+        const parsed = SessionUpdateInputSchema.parse(raw);
+        const session = this.orchestrator.updateSession(sessionId, parsed);
+        if (!session) {
+          return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+        }
+        return c.json({ session });
+      } catch (err) {
+        if (err instanceof Error && err.name === "ZodError") {
+          return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+        }
+        throw err;
       }
-      const session = this.orchestrator.updateSessionTitle(sessionId, body.title ?? null);
-      if (!session) {
+    });
+
+    app.delete("/api/v1/sessions/:id", (c) => {
+      const sessionId = c.req.param("id");
+      const active = this.orchestrator.getActiveRun(sessionId);
+      if (active && this.isNodeConnected(active.nodeId)) {
+        this.sendNodeNotification(
+          active.nodeId,
+          "session.cancel",
+          { sessionId, runId: active.runId, newGeneration: active.generation + 1, reason: "session_deleted" },
+          "control",
+        );
+      }
+      const res = this.orchestrator.deleteSession(sessionId);
+      if (!res.deleted) {
         return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
       }
-      return c.json({ session });
+      return c.json(res);
     });
 
     app.post("/api/v1/sessions/:id/turns", async (c) => {
@@ -2758,37 +3214,52 @@ export class HubServer {
     });
 
     app.post("/api/v1/sessions/:id/steer", async (c) => {
-      const sessionId = c.req.param("id");
-      const body = (await c.req.json().catch(() => ({}))) as { text?: string };
-      const text = typeof body.text === "string" ? body.text.trim() : "";
-      if (!text) {
-        return c.json({ error: "INVALID_STEER", message: "text is required" }, 400);
-      }
-      const active = this.orchestrator.getActiveRun(sessionId);
-      if (!active) {
-        return c.json({ delivered: false, mode: "not_running" }, 409);
-      }
-      const result = await this.callNodeRpc<{ delivered: boolean; mode: string }>(
-        active.nodeId,
-        "session.steer",
-        {
-          sessionId,
-          runId: active.runId,
-          generation: active.generation,
-          text,
-        },
-        { priority: "control", timeoutMs: 10_000 },
-      );
-      if (result.delivered) {
-        this.orchestrator.recordSteerEvent({
-          sessionId,
-          runId: active.runId,
-          generation: active.generation,
-          text,
-          mode: result.mode,
+      try {
+        const sessionId = c.req.param("id");
+        const body = (await c.req.json().catch(() => ({}))) as { text?: string; artifacts?: unknown[] };
+        const reqBaseUrl = this.resolveRequestBaseUrl({
+          host: c.req.header("host"),
+          xForwardedProto: c.req.header("x-forwarded-proto"),
         });
+        const resolvedArtifacts = this.resolveTurnArtifacts(body.artifacts, reqBaseUrl);
+        const rawText = typeof body.text === "string" ? body.text.trim() : "";
+        const text = rawText || (resolvedArtifacts.length > 0 ? "[Attached files]" : "");
+        if (!text) {
+          return c.json({ error: "INVALID_STEER", message: "text or artifacts is required" }, 400);
+        }
+        const active = this.orchestrator.getActiveRun(sessionId);
+        if (!active) {
+          return c.json({ delivered: false, mode: "not_running" }, 409);
+        }
+        const result = await this.callNodeRpc<{ delivered: boolean; mode: string }>(
+          active.nodeId,
+          "session.steer",
+          {
+            sessionId,
+            runId: active.runId,
+            generation: active.generation,
+            text,
+            ...(resolvedArtifacts.length > 0 ? { artifacts: resolvedArtifacts } : {}),
+          },
+          { priority: "control", timeoutMs: 10_000 },
+        );
+        if (result.delivered) {
+          this.orchestrator.recordSteerEvent({
+            sessionId,
+            runId: active.runId,
+            generation: active.generation,
+            text,
+            mode: result.mode,
+            ...(resolvedArtifacts.length > 0 ? { artifacts: resolvedArtifacts } : {}),
+          });
+        }
+        return c.json({ ok: result.delivered, runId: active.runId, ...result });
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        throw err;
       }
-      return c.json({ ok: result.delivered, runId: active.runId, ...result });
     });
 
     app.post("/api/v1/sessions/:id/cancel", async (c) => {
@@ -2815,6 +3286,8 @@ export class HubServer {
       const rawLimit = c.req.query("limit");
       const rawAfterSeq = c.req.query("afterSeq");
       const rawTail = c.req.query("tail");
+      const includeSuperseded =
+        c.req.query("includeSuperseded") === "1" || c.req.query("includeSuperseded") === "true";
       const limit = rawLimit !== undefined ? Number(rawLimit) : undefined;
       const afterSeq = rawAfterSeq !== undefined ? Number(rawAfterSeq) : undefined;
       const tail = rawTail !== undefined ? Number(rawTail) : undefined;
@@ -2824,6 +3297,7 @@ export class HubServer {
           ...(limit !== undefined && Number.isFinite(limit) ? { limit } : {}),
           ...(afterSeq !== undefined && Number.isFinite(afterSeq) ? { afterSeq } : {}),
           ...(tail !== undefined && Number.isFinite(tail) ? { tail } : {}),
+          ...(includeSuperseded ? { includeSuperseded: true } : {}),
         }),
       });
     });
@@ -3088,6 +3562,22 @@ export class HubServer {
       }
     });
 
+    app.post("/api/v1/cron/:id/run", async (c) => {
+      const id = c.req.param("id");
+      const job = this.orchestrator.getCronJob(id);
+      if (!job) {
+        return c.json({ error: "CRON_NOT_FOUND", message: `Unknown cron job: ${id}` }, 404);
+      }
+      const now = new Date();
+      this.orchestrator.markCronJobRan(job.id, now.getTime());
+      const runInfo = await this.executeCronJob(job, now, { manual: true });
+      return c.json({
+        ok: true,
+        job: this.orchestrator.getCronJob(id),
+        ...runInfo,
+      });
+    });
+
     app.post("/api/v1/cron/tick", async (c) => {
       const triggered = await this.cron.tick(new Date());
       return c.json({ triggered });
@@ -3096,6 +3586,26 @@ export class HubServer {
     app.delete("/api/v1/cron/:id", (c) => {
       const ok = this.orchestrator.deleteCronJob(c.req.param("id"));
       return c.json({ deleted: ok });
+    });
+
+    app.get("/api/v1/providers/models", (c) => {
+      return c.json({ providers: this.buildProviderModelCatalog() });
+    });
+
+    app.get("/api/v1/updates/latest", async (c) => {
+      const force = c.req.query("force") === "1" || c.req.query("force") === "true";
+      try {
+        const latest = await this.fetchLatestUpdateManifest(force);
+        return c.json(latest);
+      } catch (err) {
+        return c.json(
+          {
+            error: "UPDATE_CHECK_FAILED",
+            message: err instanceof Error ? err.message : String(err),
+          },
+          502,
+        );
+      }
     });
 
     app.post("/api/v1/nodes/:nodeId/exec", async (c) => {
@@ -3192,9 +3702,29 @@ export class HubServer {
       const sess = this.orchestrator.getSession(sessionId);
       if (!sess) return c.json({ error: "SESSION_NOT_FOUND" }, 404);
       const worktreePath = c.req.query("worktreePath") || sess.worktreePath || "";
+      const modeParam = c.req.query("mode");
+      const baseParam = c.req.query("base") ?? undefined;
       const fromRef = c.req.query("from") ?? "";
       const toRef = c.req.query("to") ?? "";
-      if (!worktreePath || !fromRef || !toRef) {
+      if (!worktreePath) {
+        return c.json({ error: "MISSING_DIFF_PARAMS" }, 400);
+      }
+      if (modeParam || toRef === "WORKING_TREE") {
+        const mode = modeParam
+          ? WorktreeLiveDiffModeSchema.parse(modeParam)
+          : fromRef && fromRef !== "HEAD"
+            ? "vs_base"
+            : "working_tree";
+        const baseRef = baseParam || (mode === "vs_base" && fromRef ? fromRef : undefined);
+        const res = await this.callNodeRpc(
+          sess.nodeId,
+          "worktree.live_diff",
+          { worktreePath, mode, ...(baseRef ? { baseRef } : {}) },
+          { priority: "normal", timeoutMs: 20_000 },
+        );
+        return c.json(res);
+      }
+      if (!fromRef || !toRef) {
         return c.json({ error: "MISSING_DIFF_PARAMS" }, 400);
       }
       const res = await this.callNodeRpc(
@@ -3207,31 +3737,61 @@ export class HubServer {
     });
 
     app.post("/api/v1/sessions/:id/rollback", async (c) => {
-      const sessionId = c.req.param("id");
-      const sess = this.orchestrator.getSession(sessionId);
-      if (!sess) return c.json({ error: "SESSION_NOT_FOUND" }, 404);
-      const body = (await c.req.json()) as {
-        targetTurnIndex: number;
-        refName: string;
-        worktreePath?: string;
-        supportsNativeRollback?: boolean;
-      };
-      const worktreePath = body.worktreePath?.trim() || sess.worktreePath || "";
-      if (!worktreePath) {
-        return c.json({ error: "MISSING_WORKTREE_PATH", message: "worktreePath is required for rollback" }, 400);
+      try {
+        const sessionId = c.req.param("id");
+        const sess = this.orchestrator.getSession(sessionId);
+        if (!sess) return c.json({ error: "SESSION_NOT_FOUND" }, 404);
+        const body = (await c.req.json()) as {
+          targetTurnIndex: number;
+          refName?: string;
+          worktreePath?: string;
+          supportsNativeRollback?: boolean;
+        };
+        if (!Number.isInteger(body.targetTurnIndex) || body.targetTurnIndex < 0) {
+          return c.json(
+            { error: "INVALID_ROLLBACK_TARGET", message: "targetTurnIndex must be an integer >= 0" },
+            400,
+          );
+        }
+        const refName =
+          body.refName?.trim() || (body.targetTurnIndex === 0 ? "HEAD" : "");
+        if (!refName) {
+          return c.json({ error: "MISSING_REF_NAME", message: "refName is required when targetTurnIndex > 0" }, 400);
+        }
+        const worktreePath = body.worktreePath?.trim() || sess.worktreePath || "";
+        if (!worktreePath) {
+          return c.json({ error: "MISSING_WORKTREE_PATH", message: "worktreePath is required for rollback" }, 400);
+        }
+        const restored = await this.callNodeRpc<{
+          restoredFiles?: number;
+          removedExtraFiles?: string[];
+          prunedCheckpoints?: number;
+        }>(
+          sess.nodeId,
+          "worktree.restore",
+          {
+            worktreePath,
+            refName,
+            sessionId,
+            pruneAfterTurn: body.targetTurnIndex,
+          },
+          { priority: "control", timeoutMs: 30_000 },
+        );
+        const prep = this.orchestrator.prepareRollback({
+          sessionId,
+          targetTurn: body.targetTurnIndex,
+          supportsNativeRollback: body.supportsNativeRollback ?? false,
+          refName,
+          restoredFiles: restored.restoredFiles,
+          removedExtraFiles: restored.removedExtraFiles,
+        });
+        return c.json({ ok: true, restored, rollback: prep });
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        throw err;
       }
-      const restored = await this.callNodeRpc(
-        sess.nodeId,
-        "worktree.restore",
-        { worktreePath, refName: body.refName },
-        { priority: "control", timeoutMs: 30_000 },
-      );
-      const prep = this.orchestrator.prepareRollback({
-        sessionId,
-        targetTurn: body.targetTurnIndex,
-        supportsNativeRollback: body.supportsNativeRollback ?? false,
-      });
-      return c.json({ ok: true, restored, rollback: prep });
     });
 
     // ---------- Projects / Git Repositories Registry ----------
@@ -3388,13 +3948,54 @@ export class HubServer {
               branch,
               baseRef,
             },
-            { priority: "normal", timeoutMs: 30_000 },
+            { priority: "normal", timeoutMs: 120_000 },
           );
           worktreePath = created.worktreePath;
           branchName = created.branch;
           worktreeInfo = created;
+        } else if (parsed.mode === "existing_worktree") {
+          const targetPath = parsed.worktreePath?.trim();
+          if (!targetPath) {
+            return c.json(
+              { error: "MISSING_WORKTREE_PATH", message: "worktreePath is required for existing_worktree mode" },
+              400,
+            );
+          }
+          if (!isUnderRemoteRoot(node.platform, targetPath, node.allowedRoots)) {
+            return c.json(
+              {
+                error: "PATH_OUTSIDE_ALLOWED_ROOTS",
+                message: `Worktree path "${targetPath}" is outside allowedRoots for node "${node.id}".`,
+              },
+              400,
+            );
+          }
+          worktreePath = targetPath;
+          worktreeId = `wt_ext_${randomUUID().replaceAll("-", "").slice(0, 10)}`;
+          if (this.isNodeConnected(project.nodeId)) {
+            const liveStatus = await this.callNodeRpc<{ branch?: string; headOid?: string }>(
+              project.nodeId,
+              "worktree.status",
+              { worktreePath: targetPath },
+              { priority: "normal", timeoutMs: 10_000 },
+            ).catch(() => null);
+            if (liveStatus?.branch) {
+              branchName = liveStatus.branch;
+            }
+          }
         } else {
           worktreeId = `wt_main_${project.id}`;
+          if (this.isNodeConnected(project.nodeId)) {
+            const liveStatus = await this.callNodeRpc<{ branch?: string }>(
+              project.nodeId,
+              "worktree.status",
+              { worktreePath: project.repoPath },
+              { priority: "normal", timeoutMs: 10_000 },
+            ).catch(() => null);
+            if (liveStatus?.branch) {
+              branchName = liveStatus.branch;
+            }
+          }
         }
 
         const session = this.orchestrator.createSession({
@@ -3420,14 +4021,14 @@ export class HubServer {
       }
     });
 
-    // ---------- Managed Git Worktrees (Node RPC Bridge) ----------
+    // ---------- Managed Git Worktrees & Repo Discovery (Node RPC Bridge) ----------
 
     app.post("/api/v1/nodes/:nodeId/worktrees", async (c) => {
       const nodeId = c.req.param("nodeId");
       const body = WorktreeCreateParamsSchema.parse(await c.req.json());
       const res = await this.callNodeRpc(nodeId, "worktree.create", body, {
         priority: "normal",
-        timeoutMs: 30_000,
+        timeoutMs: 120_000,
       });
       return c.json(res, 201);
     });
@@ -3440,6 +4041,58 @@ export class HubServer {
         priority: "normal",
         timeoutMs: 15_000,
       });
+      return c.json(res);
+    });
+
+    app.get("/api/v1/nodes/:nodeId/worktrees/status", async (c) => {
+      const nodeId = c.req.param("nodeId");
+      const worktreePath = c.req.query("worktreePath")?.trim() ?? "";
+      if (!worktreePath) {
+        return c.json({ error: "MISSING_WORKTREE_PATH", message: "worktreePath query parameter is required" }, 400);
+      }
+      const res = await this.callNodeRpc(
+        nodeId,
+        "worktree.status",
+        { worktreePath },
+        { priority: "normal", timeoutMs: 15_000 },
+      );
+      return c.json(res);
+    });
+
+    app.get("/api/v1/nodes/:nodeId/worktrees/live-diff", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        const worktreePath = c.req.query("worktreePath")?.trim() ?? "";
+        if (!worktreePath) {
+          return c.json({ error: "MISSING_WORKTREE_PATH", message: "worktreePath query parameter is required" }, 400);
+        }
+        const mode = WorktreeLiveDiffModeSchema.parse(c.req.query("mode") ?? "working_tree");
+        const baseRef = c.req.query("base")?.trim() || undefined;
+        const res = await this.callNodeRpc(
+          nodeId,
+          "worktree.live_diff",
+          { worktreePath, mode, ...(baseRef ? { baseRef } : {}) },
+          { priority: "normal", timeoutMs: 20_000 },
+        );
+        return c.json(res);
+      } catch (err) {
+        if (err instanceof Error && err.name === "ZodError") {
+          return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+        }
+        throw err;
+      }
+    });
+
+    app.get("/api/v1/nodes/:nodeId/git-repos", async (c) => {
+      const nodeId = c.req.param("nodeId");
+      const rawDepth = c.req.query("maxDepth");
+      const maxDepth = rawDepth !== undefined && Number.isFinite(Number(rawDepth)) ? Number(rawDepth) : 2;
+      const res = await this.callNodeRpc(
+        nodeId,
+        "git.discover_repos",
+        { maxDepth },
+        { priority: "normal", timeoutMs: 20_000 },
+      );
       return c.json(res);
     });
 
