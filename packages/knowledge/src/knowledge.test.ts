@@ -333,4 +333,73 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
       ),
     ).rejects.toThrow(/Invalid bot slug/);
   });
+
+  it("PR #15 P0-3: keeps Level-1 skill index compact for 1500+ reference files, ignores AppleDouble/dotfiles, and enforces soft-cap byte budget", async () => {
+    const repoDir = makeRepoDir("nous-p03-repo");
+    const extDir = makeRepoDir("nous-p03-ext");
+
+    // 1. Skill with 1,500 reference files + macOS AppleDouble `._*` and `.DS_Store` noise
+    const hugeSkillDir = join(extDir, "huge-ref-skill");
+    const refsDir = join(hugeSkillDir, "references", "api");
+    mkdirSync(refsDir, { recursive: true });
+    mkdirSync(join(extDir, ".hidden-skill"), { recursive: true });
+    writeFileSync(
+      join(extDir, ".hidden-skill", "SKILL.md"),
+      "---\nname: hidden-skill\ndescription: must never be loaded\n---\nHidden\n",
+      "utf-8",
+    );
+    writeFileSync(join(extDir, "._ghost-skill"), "appledouble", "utf-8");
+    writeFileSync(join(extDir, ".DS_Store"), "dsstore", "utf-8");
+
+    writeFileSync(
+      join(hugeSkillDir, "SKILL.md"),
+      "---\nname: huge-ref-skill\ndescription: Large external API reference pack.\n---\n# Huge Skill\n",
+      "utf-8",
+    );
+    writeFileSync(join(hugeSkillDir, "._SKILL.md"), "appledouble", "utf-8");
+    writeFileSync(join(refsDir, "._ignored.md"), "appledouble", "utf-8");
+    writeFileSync(join(refsDir, ".DS_Store"), "dsstore", "utf-8");
+    for (let i = 0; i < 1500; i++) {
+      writeFileSync(join(refsDir, `endpoint_${String(i).padStart(4, "0")}.md`), `# Endpoint ${i}\n`, "utf-8");
+    }
+
+    const registry = new KnowledgeRegistry(repoDir, { externalSkillDirs: [extDir] });
+    await registry.init();
+
+    const compiled = registry.compileTurnContext();
+    // Hidden/AppleDouble skill directory must be ignored
+    expect(compiled.skillIndex.map((s) => s.name)).toEqual(["huge-ref-skill"]);
+    expect(compiled.skillIndex[0]?.referenceCount).toBe(1500);
+    expect(compiled.skillIndex[0]?.references).toHaveLength(1500);
+    expect(compiled.skillIndex[0]?.references?.some((r) => r.includes("._") || r.includes(".DS_Store"))).toBe(false);
+
+    // CRITICAL: Level-1 systemPromptSection must NEVER inline the 1,500 file paths!
+    expect(compiled.systemPromptSection).toContain("huge-ref-skill");
+    expect(compiled.systemPromptSection).toContain("1500 references");
+    expect(compiled.systemPromptSection).not.toContain("endpoint_0000.md");
+    expect(compiled.systemPromptSection).not.toContain("endpoint_1499.md");
+    expect(compiled.byteSize).toBeLessThan(8192);
+    expect(compiled.truncated).toBe(false);
+
+    // 2. Configurable soft-cap byte budget truncates gracefully and reports warnings
+    for (let i = 0; i < 30; i++) {
+      const sDir = join(extDir, `skill-${String(i).padStart(2, "0")}`);
+      mkdirSync(sDir, { recursive: true });
+      writeFileSync(
+        join(sDir, "SKILL.md"),
+        `---\nname: skill-${String(i).padStart(2, "0")}\ndescription: Detailed skill description number ${i} with plenty of context text.\n---\nBody ${i}\n`,
+        "utf-8",
+      );
+    }
+
+    const cappedRegistry = new KnowledgeRegistry(repoDir, {
+      externalSkillDirs: [extDir],
+      maxTurnContextBytes: 1200,
+    });
+    const capped = cappedRegistry.compileTurnContext();
+    expect(capped.truncated).toBe(true);
+    expect(capped.warnings.length).toBeGreaterThan(0);
+    expect(capped.byteSize).toBeLessThanOrEqual(1200);
+    expect(capped.systemPromptSection).toContain("omitted to stay within 1200-byte context budget");
+  });
 });

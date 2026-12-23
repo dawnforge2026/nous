@@ -53,7 +53,10 @@ export class ControlledToolGateway {
         if (p.approvalId && p.decision) {
           this.settlePendingApproval(p.approvalId, p.decision);
         }
-      } else if (evt.kind === "cancelled") {
+      } else if (
+        evt.kind === "cancelled" ||
+        (evt.kind === "job_state" && (evt.payload as { state?: string } | undefined)?.state === "cancelled")
+      ) {
         for (const pending of this.pendingApprovals.values()) {
           if (pending.sessionId === evt.sessionId) {
             this.settlePendingApproval(pending.approvalId, "reject");

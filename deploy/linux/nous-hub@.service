@@ -11,7 +11,7 @@ Environment=NODE_ENV=production
 Environment=NOUS_PROFILE=%i
 EnvironmentFile=-%h/.nous-profiles/%i/secrets/credentials.env
 ExecStart=/usr/bin/env nous hub start --profile %i
-Restart=on-failure
+Restart=always
 RestartSec=3
 TimeoutStopSec=15
 NoNewPrivileges=true

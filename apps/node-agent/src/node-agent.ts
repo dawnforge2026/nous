@@ -46,11 +46,14 @@ import {
   WorktreeListParamsSchema,
   WorktreeRemoveParamsSchema,
   WorktreeRestoreParamsSchema,
+  type AcpPermissionPolicy,
   type ActiveRunReport,
   type ApprovalDecision,
+  type McpServerConfig,
   type NodeCapabilities,
 } from "@nous/protocol";
 import { AcpProviderAdapter, type AcpServerLaunchConfig } from "@nous/provider-acp";
+import { evaluateAcpPermissionRequest } from "./acp-permission-policy.js";
 import { assertPathWithinAllowedRoots } from "./allowed-roots.js";
 import { loadOrCreateNodeIdentity, signNodeChallenge, type NodeIdentity } from "./identity.js";
 
@@ -70,12 +73,24 @@ export interface NodeAgentOptions {
   allowedRoots?: string[];
   /** Optional extra sandbox allowlists merged when a turn explicitly enables useSandbox=true. */
   sandbox?: NodeSandboxAllowlistOptions;
+  /** Default Node-level ACP permission policy (`auto_l1` | `strict_ask` | `bypass`). Defaults to `auto_l1`. */
+  acpPermissionPolicy?: AcpPermissionPolicy;
+  /** Optional additional high-risk shell command patterns triggering L2 approval under `auto_l1`. */
+  l2CommandPatterns?: string[];
+  /** Optional machine-local static MCP servers merged into every ACP turn (never shadows `nous-hub`). */
+  mcpServers?: McpServerConfig[];
   providers?: AcpServerLaunchConfig[];
   browserBridge?: BrowserBridge;
   browserOptions?: BrowserBridgeOptions;
   herdrRuntime?: HerdrPtyRuntime;
   capabilitiesOverride?: Partial<NodeCapabilities>;
   heartbeatIntervalMs?: number;
+  /** Interval for WebSocket protocol-level ping frames (default 15s; 0 disables). */
+  pingIntervalMs?: number;
+  /** Consecutive missed pongs before terminating a half-open socket to force reconnect (default 2). */
+  maxMissedPongs?: number;
+  /** TCP/WS handshake timeout in ms (default 10s). */
+  handshakeTimeoutMs?: number;
   reconnectBaseDelayMs?: number;
 }
 
@@ -87,6 +102,25 @@ interface ActiveRunState {
   abort: AbortController;
   lastEventSeq: number;
   completion?: Promise<unknown>;
+}
+
+/**
+ * Merges machine-local static MCP servers with Hub/Bot/turn MCP servers (turn/Hub wins on name collisions,
+ * and `nous-hub` can never be shadowed by a static node entry).
+ */
+export function mergeMcpServers(
+  nodeStaticServers: McpServerConfig[],
+  turnServers: McpServerConfig[],
+): McpServerConfig[] {
+  const byName = new Map<string, McpServerConfig>();
+  for (const srv of nodeStaticServers) {
+    if (srv.name === "nous-hub") continue;
+    byName.set(srv.name, srv);
+  }
+  for (const srv of turnServers) {
+    byName.set(srv.name, srv);
+  }
+  return [...byName.values()];
 }
 
 /**
@@ -124,9 +158,10 @@ export function buildTurnSandboxSpec(opts: {
  * Lightweight Node Agent daemon:
  * - Opens outbound reverse WS connection to Hub (zero inbound ports required).
  * - Authenticates via Ed25519 challenge-response and reports `activeRuns[]` on every reconnect.
+ * - Maintains bidirectional WS `ping/pong` liveness and keeps event loop ref'd across reconnects.
  * - Enforces `allowedRoots` (realpath-canonicalized) on every filesystem/exec/worktree/PTY RPC.
- * - Executes ACP turns (with L2 sync approval), `host.exec`, isolated-index Git checkpoints,
- *   `herdr-core` PTY management, and `agent-browser` tab leases + real-ack stream proxy.
+ * - Executes ACP turns (with Hub MCP exemption + permission-level-aware L0/L1/L2 approval), `host.exec`,
+ *   isolated-index Git checkpoints, `herdr-core` PTY management, and `agent-browser` tab leases + real-ack stream proxy.
  */
 export class NodeAgent {
   public readonly identity: NodeIdentity;
@@ -139,15 +174,23 @@ export class NodeAgent {
   private readonly pendingApprovals = new Map<string, (decision: ApprovalDecision) => void>();
   private readonly allowedRoots: string[];
   private readonly sandboxPolicy: NodeSandboxAllowlistOptions;
+  private readonly acpPermissionPolicy: AcpPermissionPolicy;
+  private readonly l2CommandPatterns: string[];
+  private readonly staticMcpServers: McpServerConfig[];
   private readonly name: string;
   private readonly hubWsUrl: string;
   private readonly enrollToken?: string;
   private readonly capabilitiesOverride?: Partial<NodeCapabilities>;
   private readonly heartbeatIntervalMs: number;
+  private readonly pingIntervalMs: number;
+  private readonly maxMissedPongs: number;
+  private readonly handshakeTimeoutMs: number;
   private readonly reconnectBaseDelayMs: number;
 
   private ws: WebSocket | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private pingTimer: NodeJS.Timeout | null = null;
+  private missedPongs = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempt = 0;
   private stopped = false;
@@ -164,8 +207,14 @@ export class NodeAgent {
       allowedDomains: [...(opts.sandbox?.allowedDomains ?? [])],
       allowWriteDirs: [...(opts.sandbox?.allowWriteDirs ?? [])],
     };
+    this.acpPermissionPolicy = opts.acpPermissionPolicy ?? "auto_l1";
+    this.l2CommandPatterns = [...(opts.l2CommandPatterns ?? [])];
+    this.staticMcpServers = [...(opts.mcpServers ?? [])];
     this.capabilitiesOverride = opts.capabilitiesOverride;
     this.heartbeatIntervalMs = opts.heartbeatIntervalMs ?? 10_000;
+    this.pingIntervalMs = opts.pingIntervalMs ?? 15_000;
+    this.maxMissedPongs = Math.max(1, opts.maxMissedPongs ?? 2);
+    this.handshakeTimeoutMs = opts.handshakeTimeoutMs ?? 10_000;
     this.reconnectBaseDelayMs = opts.reconnectBaseDelayMs ?? 200;
     this.browser = opts.browserBridge ?? new BrowserBridge(opts.browserOptions);
     this.pty =
@@ -233,10 +282,7 @@ export class NodeAgent {
     for (const waiter of this.readyWaiters.splice(0)) {
       waiter.reject(new Error(`NodeAgent ${this.identity.nodeId} stopped before connecting`));
     }
-    if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = null;
-    }
+    this.stopHeartbeatAndPing();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -252,8 +298,9 @@ export class NodeAgent {
     this.pendingApprovals.clear();
     await this.browser.dispose().catch(() => undefined);
     if (this.ws) {
-      this.ws.close();
+      const closing = this.ws;
       this.ws = null;
+      closing.close();
     }
     this.registered = false;
     if (completions.length > 0) {
@@ -265,18 +312,39 @@ export class NodeAgent {
     await Promise.allSettled([...this.adapters.values()].map((adapter) => adapter.dispose()));
   }
 
+  private stopHeartbeatAndPing(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    this.missedPongs = 0;
+  }
+
   private connectSocket(): void {
     if (this.stopped) return;
-    const ws = new WebSocket(
-      this.hubWsUrl,
-      this.enrollToken
+    const ws = new WebSocket(this.hubWsUrl, {
+      handshakeTimeout: this.handshakeTimeoutMs,
+      ...(this.enrollToken
         ? { headers: { authorization: `Bearer ${this.enrollToken}` } }
-        : undefined,
-    );
+        : {}),
+    });
     this.ws = ws;
     this.registered = false;
+    this.missedPongs = 0;
+
+    ws.on("pong", () => {
+      if (this.ws === ws) {
+        this.missedPongs = 0;
+      }
+    });
 
     ws.on("message", (raw) => {
+      if (this.ws !== ws) return;
+      this.missedPongs = 0;
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(raw.toString("utf-8")) as Record<string, unknown>;
@@ -289,6 +357,7 @@ export class NodeAgent {
         this.registered = true;
         this.reconnectAttempt = 0;
         this.startHeartbeat();
+        this.startPingMonitor(ws);
         for (const waiter of this.readyWaiters.splice(0)) {
           waiter.resolve();
         }
@@ -335,11 +404,10 @@ export class NodeAgent {
     });
 
     ws.on("close", (code, reasonBuf) => {
+      if (this.ws !== ws) return;
+      this.ws = null;
       this.registered = false;
-      if (this.heartbeatTimer) {
-        clearInterval(this.heartbeatTimer);
-        this.heartbeatTimer = null;
-      }
+      this.stopHeartbeatAndPing();
       if (code === 4003 && this.readyWaiters.length > 0) {
         const reason = reasonBuf.toString("utf-8") || "Node authentication or enrollment rejected";
         for (const waiter of this.readyWaiters.splice(0)) {
@@ -360,11 +428,13 @@ export class NodeAgent {
     if (this.reconnectTimer || this.stopped) return;
     const delay = Math.min(10_000, this.reconnectBaseDelayMs * 2 ** this.reconnectAttempt);
     this.reconnectAttempt++;
+    // CRITICAL: NEVER call `.unref()` on reconnectTimer! When the WS closes, reconnectTimer is the
+    // sole active handle keeping the standalone NodeAgent daemon alive until reconnect succeeds.
+    // `stop()` explicitly clears `reconnectTimer` for clean shutdown.
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connectSocket();
     }, delay);
-    this.reconnectTimer.unref?.();
   }
 
   private startHeartbeat(): void {
@@ -382,6 +452,30 @@ export class NodeAgent {
       });
     }, this.heartbeatIntervalMs);
     this.heartbeatTimer.unref?.();
+  }
+
+  private startPingMonitor(ws: WebSocket): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    this.missedPongs = 0;
+    if (this.pingIntervalMs <= 0) return;
+
+    this.pingTimer = setInterval(() => {
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+      if (this.missedPongs >= this.maxMissedPongs) {
+        ws.terminate();
+        return;
+      }
+      this.missedPongs++;
+      try {
+        ws.ping();
+      } catch {
+        ws.terminate();
+      }
+    }, this.pingIntervalMs);
+    this.pingTimer.unref?.();
   }
 
   private sendJson(payload: unknown): void {
@@ -438,6 +532,10 @@ export class NodeAgent {
           replyOk({ accepted: true, runId: parsed.runId });
 
           const isManagedWorktree = Boolean(parsed.worktreeId) && existsSync(join(parsed.cwd, ".git"));
+          const effectiveAcpPolicy: AcpPermissionPolicy =
+            parsed.acpPermissionPolicy ?? adapter.acpPermissionPolicy ?? this.acpPermissionPolicy;
+          const mergedMcpServers = mergeMcpServers(this.staticMcpServers, parsed.mcpServers);
+
           runState.completion = adapter
             .runTurn({
               runId: parsed.runId,
@@ -447,6 +545,7 @@ export class NodeAgent {
               model: parsed.model,
               effort: parsed.effort,
               nativeSessionRef: parsed.nativeSessionRef,
+              artifacts: parsed.artifacts,
               sandbox: parsed.useSandbox
                 ? buildTurnSandboxSpec({
                     cwd: parsed.cwd,
@@ -455,7 +554,7 @@ export class NodeAgent {
                     nodeSandbox: this.sandboxPolicy,
                   })
                 : null,
-              mcpServers: parsed.mcpServers,
+              mcpServers: mergedMcpServers,
               signal: abort.signal,
               onEvent: (event) => {
                 runState.lastEventSeq++;
@@ -474,14 +573,31 @@ export class NodeAgent {
                 });
               },
               onApprovalRequest: async (req) => {
+                const verdict = evaluateAcpPermissionRequest({
+                  permissionLevel: parsed.permissionLevel,
+                  policy: effectiveAcpPolicy,
+                  req,
+                  customL2Patterns: this.l2CommandPatterns,
+                });
+                if (verdict.action === "allow") {
+                  return verdict.decision;
+                }
+                if (verdict.action === "reject") {
+                  return "reject";
+                }
+
                 const approvalId = `appr_${randomUUID().slice(0, 12)}`;
                 return new Promise<ApprovalDecision>((resolveDecision) => {
-                  this.pendingApprovals.set(approvalId, resolveDecision);
+                  const settle = (decision: ApprovalDecision) => {
+                    abort.signal.removeEventListener("abort", onAbort);
+                    resolveDecision(decision);
+                  };
                   const onAbort = () => {
                     if (this.pendingApprovals.delete(approvalId)) {
-                      resolveDecision("reject");
+                      settle("reject");
                     }
                   };
+                  this.pendingApprovals.set(approvalId, settle);
                   abort.signal.addEventListener("abort", onAbort, { once: true });
 
                   this.sendJson({
@@ -497,6 +613,7 @@ export class NodeAgent {
                       level: "L2",
                       toolName: req.kind ?? "execute",
                       summary: req.title,
+                      ...(verdict.commandPreview ? { commandPreview: verdict.commandPreview } : {}),
                       rawInput: req.rawInput,
                       createdAt: Date.now(),
                     },

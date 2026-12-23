@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import {
   authenticateHubSession,
+  createDebouncedScheduler,
   defaultHubBaseUrl,
   getHubApiToken,
   HubApiError,
@@ -178,6 +179,11 @@ export function App() {
     let closed = false;
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
+    const durableRefresh = createDebouncedScheduler(() => {
+      if (closed) return;
+      setEventTick((t) => t + 1);
+      void refreshAll();
+    }, 250);
 
     const connect = () => {
       if (closed) return;
@@ -197,6 +203,7 @@ export function App() {
             event: {
               sessionId?: string;
               kind?: string;
+              payload?: { state?: string };
               delta?: { type?: string; text?: string };
               event?: { type?: string; text?: string };
             };
@@ -214,7 +221,15 @@ export function App() {
             }
           } else if (parsed.scope === "durable") {
             const sid = parsed.event?.sessionId;
-            if (sid && (parsed.event.kind === "assistant_final" || parsed.event.kind === "error" || parsed.event.kind === "cancelled")) {
+            const isTerminalCancel =
+              parsed.event.kind === "cancelled" ||
+              (parsed.event.kind === "job_state" && parsed.event.payload?.state === "cancelled");
+            if (
+              sid &&
+              (parsed.event.kind === "assistant_final" ||
+                parsed.event.kind === "error" ||
+                isTerminalCancel)
+            ) {
               setLiveTextBySession((prev) => {
                 const next = { ...prev };
                 delete next[sid];
@@ -226,8 +241,7 @@ export function App() {
                 return next;
               });
             }
-            setEventTick((t) => t + 1);
-            void refreshAll();
+            durableRefresh.schedule();
           }
         } catch {
           // ignore non-JSON frame
@@ -238,6 +252,7 @@ export function App() {
     connect();
     return () => {
       closed = true;
+      durableRefresh.cancel();
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       ws?.close();
     };

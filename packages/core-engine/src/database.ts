@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   root_session_id         TEXT NOT NULL,
   delegation_depth        INTEGER NOT NULL DEFAULT 0,
   entity_key              TEXT,
+  title                   TEXT,
   worktree_id             TEXT,
   provider                TEXT NOT NULL,
   model                   TEXT NOT NULL,
@@ -199,6 +200,7 @@ CREATE TABLE IF NOT EXISTS cron_jobs (
   id               TEXT PRIMARY KEY,
   name             TEXT NOT NULL,
   cron_expression  TEXT NOT NULL,
+  timezone         TEXT,
   kind             TEXT NOT NULL CHECK(kind IN ('turn', 'compaction', 'webhook_ping')),
   bot_id           TEXT,
   session_id       TEXT,
@@ -238,12 +240,20 @@ export class CoreDatabase {
       this.db.exec("PRAGMA synchronous = NORMAL;");
     }
     this.db.exec(CORE_SCHEMA_SQL);
-    // Idempotent schema migration for pre-v0.5.3 databases lacking jobs.permission_level
+    // Idempotent schema migrations for pre-v0.5.3 / pre-v0.5.4 databases
     const jobCols = this.db.prepare("PRAGMA table_info(jobs)").all() as Array<{ name: string }>;
     if (!jobCols.some((c) => c.name === "permission_level")) {
       this.db.exec(
         "ALTER TABLE jobs ADD COLUMN permission_level TEXT NOT NULL DEFAULT 'L1' CHECK(permission_level IN ('L0', 'L1', 'L2'));",
       );
+    }
+    const sessionCols = this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
+    if (!sessionCols.some((c) => c.name === "title")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN title TEXT;");
+    }
+    const cronCols = this.db.prepare("PRAGMA table_info(cron_jobs)").all() as Array<{ name: string }>;
+    if (!cronCols.some((c) => c.name === "timezone")) {
+      this.db.exec("ALTER TABLE cron_jobs ADD COLUMN timezone TEXT;");
     }
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

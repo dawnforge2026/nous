@@ -63,7 +63,7 @@ function listReferenceFiles(skillDir: string): string[] {
   const refsDir = join(skillDir, "references");
   if (!existsSync(refsDir) || !statSync(refsDir).isDirectory()) return [];
   return readdirSync(refsDir)
-    .filter((f) => f.endsWith(".md"))
+    .filter((f) => !f.startsWith(".") && f.endsWith(".md"))
     .sort()
     .map((f) => `references/${f}`);
 }
@@ -74,6 +74,7 @@ export function listBundledSkills(skillsDir?: string): BundledSkillSummary[] {
 
   const results: BundledSkillSummary[] = [];
   for (const entry of readdirSync(root).sort()) {
+    if (entry.startsWith(".")) continue;
     const dir = join(root, entry);
     const skillFile = join(dir, "SKILL.md");
     if (!statSync(dir).isDirectory() || !existsSync(skillFile)) continue;
@@ -163,6 +164,7 @@ function copyDirRecursive(srcDir: string, dstDir: string, force: boolean): numbe
   mkdirSync(dstDir, { recursive: true });
   let count = 0;
   for (const entry of readdirSync(srcDir)) {
+    if (entry.startsWith(".")) continue;
     const src = join(srcDir, entry);
     const dst = join(dstDir, entry);
     const st = statSync(src);

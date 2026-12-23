@@ -42,14 +42,17 @@ import {
   type BotKnowledgeTarget,
 } from "@nous/knowledge";
 import {
+  AcpPermissionPolicySchema,
   ApprovalRequestSchema,
   ApprovalResolutionSchema,
+  ArtifactRefSchema,
   BrowserActionParamsSchema,
   BrowserInputEventSchema,
   BrowserLeaseRequestSchema,
   BrowserSsoProbeParamsSchema,
   BrowserStreamFrameSchema,
   HostExecParamsSchema,
+  McpServerConfigSchema,
   NodeHeartbeatParamsSchema,
   NodeRegisterParamsSchema,
   OutboundResponseSchema,
@@ -60,7 +63,9 @@ import {
   WorktreeCreateParamsSchema,
   WorktreeListParamsSchema,
   WorktreeRemoveParamsSchema,
+  type AcpPermissionPolicy,
   type ApprovalRequest,
+  type ArtifactRef,
   type ChannelRouteRule,
   type CronJob,
   type McpServerConfig,
@@ -154,6 +159,14 @@ export interface HubServerOptions {
   defaultUseSandbox?: boolean;
   approvalTimeoutMs?: number;
   cronTickMs?: number;
+  /** Optional static Hub-level MCP servers injected into turns (never shadows `nous-hub`). */
+  mcpServers?: McpServerConfig[];
+  /** Interval for Hub -> Node WS ping frames to detect silent/half-open connections. Default 15_000ms (0 disables). */
+  nodePingIntervalMs?: number;
+  /** Consecutive missed pongs before Hub evicts a silent node socket. Default 2. */
+  nodeMaxMissedPongs?: number;
+  /** TTL after which an unresponsive online node is marked offline. Default 45_000ms. */
+  nodeHeartbeatTimeoutMs?: number;
 }
 
 interface ConnectedNode {
@@ -163,9 +176,13 @@ interface ConnectedNode {
   normalQueue: string[];
   streamQueue: string[];
   flushing: boolean;
+  missedPongs: number;
+  lastSeenAt: number;
+  lastPingSentAt: number;
 }
 
 interface PendingRpc {
+  nodeId: string;
   resolve: (result: unknown) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
@@ -202,6 +219,7 @@ export class HubServer {
   private server: ServerType | null = null;
   private wss: WebSocketServer | null = null;
   private staleTurnTimer: NodeJS.Timeout | null = null;
+  private nodeHealthTimer: NodeJS.Timeout | null = null;
   private readonly nodes = new Map<string, ConnectedNode>();
   private readonly uiClients = new Set<WebSocket>();
   /** Key: `${nodeId}::${profileId}` -> set of Web PWA browser takeover sockets */
@@ -213,6 +231,10 @@ export class HubServer {
   private readonly allowAutoEnroll: boolean;
   private readonly requireNodeEnrollToken: boolean;
   private readonly staleInflightTurnTtlMs: number;
+  private readonly nodePingIntervalMs: number;
+  private readonly nodeMaxMissedPongs: number;
+  private readonly nodeHeartbeatTimeoutMs: number;
+  private readonly staticMcpServers: McpServerConfig[];
   private readonly host: string;
   private readonly configuredPublicBaseUrl?: string;
   private readonly requestedPort: number;
@@ -239,6 +261,10 @@ export class HubServer {
     this.allowAutoEnroll = opts.allowAutoEnroll ?? true;
     this.requireNodeEnrollToken = opts.requireNodeEnrollToken ?? !isLoopbackBindHost(this.host);
     this.staleInflightTurnTtlMs = opts.staleInflightTurnTtlMs ?? 5 * 60_000;
+    this.nodePingIntervalMs = opts.nodePingIntervalMs ?? 15_000;
+    this.nodeMaxMissedPongs = Math.max(1, opts.nodeMaxMissedPongs ?? 2);
+    this.nodeHeartbeatTimeoutMs = Math.max(100, opts.nodeHeartbeatTimeoutMs ?? 45_000);
+    this.staticMcpServers = (opts.mcpServers ?? []).map((srv) => McpServerConfigSchema.parse(srv));
     this.trustedKeys = new Map(Object.entries(opts.trustedNodeKeys ?? {}));
     this.defaultBotId = opts.defaultBotId;
     this.channelRoutes = [...(opts.channelRoutes ?? [])];
@@ -330,6 +356,15 @@ export class HubServer {
           if (existing) {
             const sess = this.orchestrator.getSession(existing.sessionId);
             if (sess && sess.status !== "closed" && (!routedBot || sess.botId === routedBot.id)) {
+              if (envelope.channelMeta && Object.keys(envelope.channelMeta).length > 0) {
+                const prevChannelMeta = this.extractBindingChannelMeta(existing.meta) ?? {};
+                this.orchestrator.upsertChannelBinding(channelId, bindingKey, sess.id, {
+                  ...existing.meta,
+                  conversationKey,
+                  threadKey,
+                  channelMeta: { ...prevChannelMeta, ...envelope.channelMeta },
+                });
+              }
               const bot = this.orchestrator.getBot(sess.botId);
               return { sessionId: sess.id, cwd: this.defaultCwd ?? bot?.homeDir ?? process.cwd() };
             }
@@ -349,6 +384,7 @@ export class HubServer {
           this.orchestrator.upsertChannelBinding(channelId, bindingKey, session.id, {
             conversationKey,
             threadKey,
+            ...(envelope.channelMeta ? { channelMeta: envelope.channelMeta } : {}),
           });
           return { sessionId: session.id, cwd: this.defaultCwd ?? bot.homeDir };
         },
@@ -361,13 +397,16 @@ export class HubServer {
           attachments,
           permissionLevel,
         }) => {
+          const resolvedArtifacts = this.resolveTurnArtifacts(attachments, undefined, {
+            skipUnknown: true,
+          });
           this.orchestrator.submitTurn({
             callerId,
             requestId,
             sessionId,
             cwd,
             userPrompt,
-            artifacts: attachments,
+            artifacts: resolvedArtifacts,
             permissionLevel,
             useSandbox: this.defaultUseSandbox,
           });
@@ -540,6 +579,7 @@ export class HubServer {
     if (opts?.defaultBotId) {
       this.channelDefaultBots.set(adapter.id, opts.defaultBotId);
     }
+    adapter.hydrateBindings?.(this.orchestrator.listChannelBindingsByChannel(adapter.id));
   }
 
   public setChannelRoutes(routes: ChannelRouteRule[]): void {
@@ -721,6 +761,9 @@ export class HubServer {
       socket.destroy();
     });
 
+    for (const adapter of this.channels.listAdapters()) {
+      adapter.hydrateBindings?.(this.orchestrator.listChannelBindingsByChannel(adapter.id));
+    }
     await this.channels.startAll();
     this.outbox.start();
     this.cron.start();
@@ -732,6 +775,50 @@ export class HubServer {
       });
     }, sweepIntervalMs);
     this.staleTurnTimer.unref?.();
+
+    const healthIntervalMs =
+      this.nodePingIntervalMs > 0
+        ? Math.min(this.nodePingIntervalMs, Math.max(50, Math.floor(this.nodeHeartbeatTimeoutMs / 2)))
+        : Math.max(50, Math.floor(this.nodeHeartbeatTimeoutMs / 2));
+    this.nodeHealthTimer = setInterval(() => {
+      const now = Date.now();
+      for (const [nodeId, conn] of [...this.nodes.entries()]) {
+        if (conn.ws.readyState !== conn.ws.OPEN) {
+          this.evictDeadNode(nodeId, conn, `Node ${nodeId} socket is no longer open`);
+          continue;
+        }
+        const idleMs = now - conn.lastSeenAt;
+        if (
+          (this.nodePingIntervalMs > 0 && conn.missedPongs >= this.nodeMaxMissedPongs) ||
+          idleMs > this.nodeHeartbeatTimeoutMs
+        ) {
+          this.evictDeadNode(
+            nodeId,
+            conn,
+            `Node ${nodeId} unresponsive (missedPongs=${conn.missedPongs}, idleMs=${idleMs})`,
+          );
+          continue;
+        }
+        if (
+          this.nodePingIntervalMs > 0 &&
+          now - conn.lastPingSentAt >= Math.floor(this.nodePingIntervalMs * 0.9)
+        ) {
+          conn.missedPongs += 1;
+          conn.lastPingSentAt = now;
+          try {
+            conn.ws.ping();
+          } catch {
+            this.evictDeadNode(nodeId, conn, `Node ${nodeId} ping send failed`);
+          }
+        }
+      }
+      this.orchestrator.expireStaleOnlineNodes(
+        this.nodeHeartbeatTimeoutMs,
+        now,
+        (id) => this.nodes.has(id),
+      );
+    }, healthIntervalMs);
+    this.nodeHealthTimer.unref?.();
 
     return {
       host: this.host,
@@ -746,6 +833,10 @@ export class HubServer {
     if (this.staleTurnTimer) {
       clearInterval(this.staleTurnTimer);
       this.staleTurnTimer = null;
+    }
+    if (this.nodeHealthTimer) {
+      clearInterval(this.nodeHealthTimer);
+      this.nodeHealthTimer = null;
     }
     this.cron.stop();
     this.outbox.stop();
@@ -896,6 +987,104 @@ export class HubServer {
     }
   }
 
+  private extractBindingChannelMeta(meta: Record<string, unknown>): Record<string, unknown> | undefined {
+    return meta.channelMeta && typeof meta.channelMeta === "object" && !Array.isArray(meta.channelMeta)
+      ? (meta.channelMeta as Record<string, unknown>)
+      : undefined;
+  }
+
+  private resolveTurnArtifacts(
+    rawArtifacts: unknown[] | undefined,
+    reqBaseUrl?: string,
+    opts: { skipUnknown?: boolean } = {},
+  ): ArtifactRef[] {
+    if (!Array.isArray(rawArtifacts) || rawArtifacts.length === 0) return [];
+    const baseUrl =
+      reqBaseUrl ??
+      (this.boundPort > 0 || this.configuredPublicBaseUrl ? this.baseUrl : undefined);
+    const resolved: ArtifactRef[] = [];
+
+    for (const item of rawArtifacts) {
+      let artifactId = "";
+      let filename: string | undefined;
+      let providedUrl: string | undefined;
+      let rawObj: Record<string, unknown> | null = null;
+
+      if (typeof item === "string") {
+        artifactId = item.trim();
+      } else if (item && typeof item === "object") {
+        rawObj = item as Record<string, unknown>;
+        artifactId = typeof rawObj.artifactId === "string" ? rawObj.artifactId.trim() : "";
+        filename = typeof rawObj.filename === "string" ? rawObj.filename : undefined;
+        providedUrl = typeof rawObj.downloadUrl === "string" ? rawObj.downloadUrl : undefined;
+      }
+
+      if (!artifactId) {
+        if (opts.skipUnknown) continue;
+        throw new GuardrailError("INVALID_ARTIFACT", "Each artifact entry must include a non-empty artifactId");
+      }
+
+      const stored = this.artifacts.getMeta(artifactId);
+      if (stored) {
+        const downloadUrl =
+          providedUrl ??
+          (baseUrl
+            ? `${baseUrl}/api/v1/artifacts/${encodeURIComponent(stored.id)}?token=${encodeURIComponent(this.artifacts.signToken(stored.id))}`
+            : undefined);
+        resolved.push(
+          ArtifactRefSchema.parse({
+            artifactId: stored.id,
+            mime: stored.mimeType,
+            byteSize: stored.byteSize,
+            sha256: stored.sha256,
+            ...(filename ? { filename } : {}),
+            ...(downloadUrl ? { downloadUrl } : {}),
+          }),
+        );
+        continue;
+      }
+
+      // Allow pre-validated external ArtifactRef objects even if not backed by local ArtifactStore
+      if (rawObj) {
+        const parsedExternal = ArtifactRefSchema.safeParse(rawObj);
+        if (parsedExternal.success) {
+          resolved.push(parsedExternal.data);
+          continue;
+        }
+      }
+
+      if (opts.skipUnknown) continue;
+      throw new GuardrailError(
+        "INVALID_ARTIFACT",
+        `Unknown or incomplete artifact reference: ${artifactId}`,
+      );
+    }
+
+    return resolved;
+  }
+
+  private rejectPendingRpcsForNode(nodeId: string, reason: string): void {
+    for (const [rpcId, pending] of [...this.pendingRpcs.entries()]) {
+      if (pending.nodeId !== nodeId) continue;
+      this.pendingRpcs.delete(rpcId);
+      clearTimeout(pending.timer);
+      pending.reject(new Error(reason));
+    }
+  }
+
+  private evictDeadNode(nodeId: string, conn: ConnectedNode, reason: string): void {
+    if (this.nodes.get(nodeId) === conn) {
+      this.nodes.delete(nodeId);
+    }
+    this.orchestrator.markNodeOffline(nodeId);
+    this.rejectPendingRpcsForNode(nodeId, reason);
+    try {
+      conn.ws.terminate();
+    } catch {
+      // Ignore socket termination errors
+    }
+  }
+
   public async callNodeRpc<T = unknown>(
     nodeId: string,
     method: string,
@@ -917,6 +1106,7 @@ export class HubServer {
       }, timeoutMs);
 
       this.pendingRpcs.set(id, {
+        nodeId,
         resolve: (v) => resolveRpc(v as T),
         reject: rejectRpc,
         timer,
@@ -1214,7 +1404,7 @@ export class HubServer {
           const s = this.orchestrator.getSession(sessId);
           if (!s) return null;
           const b = this.orchestrator.getBot(s.botId);
-          const evts = this.orchestrator.listSessionEvents(s.id, 200);
+          const evts = this.orchestrator.listSessionEvents(s.id, { tail: 200 });
           const lastFinal = [...evts].reverse().find((e) => e.kind === "assistant_final");
           const lastErr = [...evts].reverse().find((e) => e.kind === "error");
           const lastSummary = lastFinal
@@ -1224,6 +1414,7 @@ export class HubServer {
               : null;
           return {
             sessionId: s.id,
+            title: s.title,
             botId: s.botId,
             botName: b?.name ?? s.botId,
             nodeId: s.nodeId,
@@ -1245,6 +1436,156 @@ export class HubServer {
           parentSessionId: ctx.sessionId,
           children: children.map((c) => summarizeSession(c.id)).filter(Boolean),
         };
+      },
+    );
+
+    // L0: List configured Bots and their default Node online status (for multi-bot discovery)
+    this.tools.registerTool(
+      {
+        name: "nous_bot_list",
+        description:
+          "Read-only list of all configured Bots (id, name, slug, defaultNodeId, nodeStatus, defaultProvider, defaultModel, defaultEffort, permissionPolicy, acpPermissionPolicy, homeDir, enabledSkills, skillPacks).",
+        level: "L0",
+        inputSchema: {
+          type: "object",
+          properties: {},
+        },
+      },
+      async () => {
+        const nodesById = new Map(this.orchestrator.listNodes().map((n) => [n.id, n]));
+        const bots = this.orchestrator.listBots().map((b) => ({
+          id: b.id,
+          name: b.name,
+          slug: b.slug,
+          defaultNodeId: b.defaultNodeId,
+          nodeStatus: nodesById.get(b.defaultNodeId)?.status ?? "unknown",
+          defaultProvider: b.defaultProvider,
+          defaultModel: b.defaultModel,
+          defaultEffort: b.defaultEffort,
+          permissionPolicy: b.permissionPolicy,
+          acpPermissionPolicy: b.acpPermissionPolicy ?? null,
+          homeDir: b.homeDir,
+          enabledSkills: b.enabledSkills,
+          skillPacks: b.skillPacks,
+        }));
+        return { bots };
+      },
+    );
+
+    // L0: List Git worktrees for a repository on the target (or session's) Node
+    this.tools.registerTool(
+      {
+        name: "nous_worktree_list",
+        description: "List managed Git worktrees for a repository on a Node (defaults to the caller session's Node).",
+        level: "L0",
+        inputSchema: {
+          type: "object",
+          properties: {
+            repoPath: { type: "string", description: "Absolute path to the Git repository on the target Node" },
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+          },
+          required: ["repoPath"],
+        },
+      },
+      async (args, ctx) => {
+        const sess = this.orchestrator.getSession(ctx.sessionId);
+        const targetNodeId =
+          typeof args.nodeId === "string" && args.nodeId.trim()
+            ? args.nodeId.trim()
+            : sess?.nodeId;
+        if (!targetNodeId) {
+          throw new Error("Unable to determine target nodeId for nous_worktree_list");
+        }
+        const params = WorktreeListParamsSchema.parse({ repoPath: String(args.repoPath ?? "") });
+        return this.callNodeRpc(targetNodeId, "worktree.list", params, {
+          priority: "normal",
+          timeoutMs: 15_000,
+        });
+      },
+    );
+
+    // L1: Create a managed Git worktree on the target (or session's) Node
+    this.tools.registerTool(
+      {
+        name: "nous_worktree_create",
+        description:
+          "Create an isolated Git worktree (with optional CoW/sparse paths) on a Node (defaults to the caller session's Node).",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            repoPath: { type: "string" },
+            worktreePath: { type: "string" },
+            branch: { type: "string" },
+            baseRef: { type: "string" },
+            sparsePaths: { type: "array", items: { type: "string" } },
+            includePaths: { type: "array", items: { type: "string" } },
+            nodeId: { type: "string" },
+          },
+          required: ["repoPath", "worktreePath", "branch"],
+        },
+      },
+      async (args, ctx) => {
+        const sess = this.orchestrator.getSession(ctx.sessionId);
+        const targetNodeId =
+          typeof args.nodeId === "string" && args.nodeId.trim()
+            ? args.nodeId.trim()
+            : sess?.nodeId;
+        if (!targetNodeId) {
+          throw new Error("Unable to determine target nodeId for nous_worktree_create");
+        }
+        const params = WorktreeCreateParamsSchema.parse({
+          repoPath: args.repoPath,
+          worktreePath: args.worktreePath,
+          branch: args.branch,
+          ...(typeof args.baseRef === "string" && args.baseRef.trim()
+            ? { baseRef: args.baseRef.trim() }
+            : {}),
+          ...(Array.isArray(args.sparsePaths) ? { sparsePaths: args.sparsePaths } : {}),
+          ...(Array.isArray(args.includePaths) ? { includePaths: args.includePaths } : {}),
+        });
+        return this.callNodeRpc(targetNodeId, "worktree.create", params, {
+          priority: "normal",
+          timeoutMs: 30_000,
+        });
+      },
+    );
+
+    // L1: Remove a managed Git worktree on the target (or session's) Node
+    this.tools.registerTool(
+      {
+        name: "nous_worktree_remove",
+        description: "Remove a managed Git worktree on a Node (defaults to the caller session's Node).",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            repoPath: { type: "string" },
+            worktreePath: { type: "string" },
+            force: { type: "boolean" },
+            nodeId: { type: "string" },
+          },
+          required: ["repoPath", "worktreePath"],
+        },
+      },
+      async (args, ctx) => {
+        const sess = this.orchestrator.getSession(ctx.sessionId);
+        const targetNodeId =
+          typeof args.nodeId === "string" && args.nodeId.trim()
+            ? args.nodeId.trim()
+            : sess?.nodeId;
+        if (!targetNodeId) {
+          throw new Error("Unable to determine target nodeId for nous_worktree_remove");
+        }
+        const params = WorktreeRemoveParamsSchema.parse({
+          repoPath: args.repoPath,
+          worktreePath: args.worktreePath,
+          force: Boolean(args.force),
+        });
+        return this.callNodeRpc(targetNodeId, "worktree.remove", params, {
+          priority: "normal",
+          timeoutMs: 30_000,
+        });
       },
     );
 
@@ -1426,12 +1767,12 @@ export class HubServer {
           if (!this.channels.getAdapter(b.channelId)) continue;
           const convKey = String(b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey);
           const threadKey = typeof b.meta.threadKey === "string" ? b.meta.threadKey : undefined;
-          this.orchestrator.enqueueChannelOutbound(
-            evt.sessionId,
-            b.channelId,
-            evt.generation,
-            buildApprovalCard(convKey, req, threadKey),
-          );
+          const channelMeta = this.extractBindingChannelMeta(b.meta);
+          const card = buildApprovalCard(convKey, req, threadKey);
+          this.orchestrator.enqueueChannelOutbound(evt.sessionId, b.channelId, evt.generation, {
+            ...card,
+            ...(channelMeta ? { channelMeta } : {}),
+          });
         }
         return;
       }
@@ -1447,10 +1788,12 @@ export class HubServer {
             if (!this.channels.getAdapter(b.channelId)) continue;
             const convKey = String(b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey);
             const threadKey = typeof b.meta.threadKey === "string" ? b.meta.threadKey : undefined;
+            const channelMeta = this.extractBindingChannelMeta(b.meta);
             this.orchestrator.enqueueChannelOutbound(evt.sessionId, b.channelId, evt.generation, {
               conversationKey: convKey,
               threadKey,
               markdown: finalText,
+              ...(channelMeta ? { channelMeta } : {}),
             });
           }
         }
@@ -1490,10 +1833,12 @@ export class HubServer {
           if (!this.channels.getAdapter(b.channelId)) continue;
           const convKey = String(b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey);
           const threadKey = typeof b.meta.threadKey === "string" ? b.meta.threadKey : undefined;
+          const channelMeta = this.extractBindingChannelMeta(b.meta);
           this.orchestrator.enqueueChannelOutbound(evt.sessionId, b.channelId, evt.generation, {
             conversationKey: convKey,
             threadKey,
             markdown: `⚠️ Turn failed: ${msg}`,
+            ...(channelMeta ? { channelMeta } : {}),
           });
         }
         this.handleChildSessionTerminalEvent(evt.sessionId, "failed", msg);
@@ -1510,12 +1855,12 @@ export class HubServer {
       if (!this.channels.getAdapter(b.channelId)) continue;
       const convKey = String(b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey);
       const threadKey = typeof b.meta.threadKey === "string" ? b.meta.threadKey : undefined;
-      this.orchestrator.enqueueChannelOutbound(
-        sessionId,
-        b.channelId,
-        generation,
-        buildSkillDraftCard(convKey, draft, threadKey),
-      );
+      const channelMeta = this.extractBindingChannelMeta(b.meta);
+      const card = buildSkillDraftCard(convKey, draft, threadKey);
+      this.orchestrator.enqueueChannelOutbound(sessionId, b.channelId, generation, {
+        ...card,
+        ...(channelMeta ? { channelMeta } : {}),
+      });
     }
   }
 
@@ -1552,30 +1897,76 @@ export class HubServer {
   private registerOutboxHandlers(): void {
     this.outbox.register("node.run_turn", async (effect) => {
       const payload = { ...(effect.payload as Record<string, unknown>) };
-      // Inject session-scoped Hub MCP server (credential-isolated!) + per-Bot L1/L2/L3-index context
+      const sess = this.orchestrator.getSession(effect.sessionId);
+      const bot = sess ? this.orchestrator.getBot(sess.botId) : null;
+
+      // Merge static MCP servers (Hub profile -> Bot -> Turn) and always inject Hub's protected `nous-hub` MCP endpoint
+      const byName = new Map<string, McpServerConfig>();
+      const addStaticMcp = (list: McpServerConfig[]) => {
+        for (const srv of list) {
+          if (srv.name === "nous-hub") continue;
+          byName.set(srv.name, srv);
+        }
+      };
+      addStaticMcp(this.staticMcpServers);
+      if (bot?.mcpServers?.length) {
+        addStaticMcp(bot.mcpServers);
+      }
+      const turnMcp = Array.isArray(payload.mcpServers)
+        ? (payload.mcpServers as McpServerConfig[])
+        : [];
+      addStaticMcp(turnMcp);
+
+      const mergedMcp = [...byName.values()];
       if (this.boundPort > 0 || this.configuredPublicBaseUrl) {
-        const existingMcp = Array.isArray(payload.mcpServers)
-          ? (payload.mcpServers as McpServerConfig[])
-          : [];
-        if (!existingMcp.some((m) => m.name === "nous-hub")) {
-          payload.mcpServers = [...existingMcp, this.buildSessionMcpConfig(effect.sessionId)];
-        }
-        const existingDomains = Array.isArray(payload.allowedDomains)
-          ? (payload.allowedDomains as string[])
-          : [];
-        let hubHostname = isWildcardBindHost(this.host) ? "127.0.0.1" : this.host;
+        mergedMcp.push(this.buildSessionMcpConfig(effect.sessionId));
+      }
+      if (mergedMcp.length > 0) {
+        payload.mcpServers = mergedMcp;
+      }
+
+      // Ensure Hub + any HTTP MCP server hostnames are present in allowedDomains
+      const existingDomains = Array.isArray(payload.allowedDomains)
+        ? [...(payload.allowedDomains as string[])]
+        : [];
+      const addAllowedHost = (urlStr: string) => {
         try {
-          hubHostname = new URL(this.baseUrl).hostname;
+          const hostname = new URL(urlStr).hostname;
+          if (hostname && !isWildcardBindHost(hostname) && !existingDomains.includes(hostname)) {
+            existingDomains.push(hostname);
+          }
         } catch {
-          // Keep normalized fallback
+          // Ignore malformed URLs
         }
-        if (hubHostname && !isWildcardBindHost(hubHostname) && !existingDomains.includes(hubHostname)) {
-          payload.allowedDomains = [...existingDomains, hubHostname];
+      };
+      if (this.boundPort > 0 || this.configuredPublicBaseUrl) {
+        addAllowedHost(this.baseUrl);
+      }
+      for (const srv of mergedMcp) {
+        if (srv.type === "http") {
+          addAllowedHost(srv.url);
         }
       }
+      if (existingDomains.length > 0) {
+        payload.allowedDomains = existingDomains;
+      }
+
+      // Refresh signed downloadUrls on any stored artifacts that lacked a reachable URL at submission time
+      if (Array.isArray(payload.artifacts) && payload.artifacts.length > 0) {
+        payload.artifacts = this.resolveTurnArtifacts(payload.artifacts, undefined, {
+          skipUnknown: true,
+        });
+      }
+
       if (!payload.systemPrompt) {
-        const target = this.resolveSessionBotTarget(effect.sessionId);
-        payload.systemPrompt = this.knowledge.compileTurnContext(target).systemPromptSection;
+        const target = this.botKnowledgeTarget(bot);
+        const compiled = this.knowledge.compileTurnContext(target);
+        if (compiled.warnings.length > 0) {
+          console.warn(
+            `[nous hub] Turn context warnings for session ${effect.sessionId}: ${compiled.warnings.join("; ")}`,
+          );
+        }
+        payload.systemPrompt = compiled.systemPromptSection;
       }
       if (typeof payload.cwd === "string" && payload.cwd) {
         this.sessionLastCwd.set(effect.sessionId, payload.cwd);
@@ -1667,7 +2058,30 @@ export class HubServer {
       }),
     );
 
+    ws.on("pong", () => {
+      if (!authedNodeId) return;
+      const conn = this.nodes.get(authedNodeId);
+      if (conn && conn.ws === ws) {
+        const now = Date.now();
+        conn.missedPongs = 0;
+        conn.lastSeenAt = now;
+        this.orchestrator.touchNodeHeartbeat(authedNodeId, now);
+      }
+    });
+
+    ws.on("error", () => {
+      // Close event cleans up node registration and pending RPCs
+    });
+
     ws.on("message", (raw) => {
+      if (authedNodeId) {
+        const activeConn = this.nodes.get(authedNodeId);
+        if (activeConn && activeConn.ws === ws) {
+          activeConn.lastSeenAt = Date.now();
+          activeConn.missedPongs = 0;
+        }
+      }
+
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(raw.toString("utf-8")) as Record<string, unknown>;
@@ -1752,6 +2166,7 @@ export class HubServer {
         if (prevConn && prevConn.ws !== ws) {
           prevConn.ws.close(4000, "Superseded by newer node connection");
         }
+        const now = Date.now();
         this.nodes.set(authedNodeId, {
           nodeId: authedNodeId,
           ws,
@@ -1759,6 +2174,9 @@ export class HubServer {
           normalQueue: [],
           streamQueue: [],
           flushing: false,
+          missedPongs: 0,
+          lastSeenAt: now,
+          lastPingSentAt: now,
         });
 
         if (frame.id !== undefined) {
@@ -1772,7 +2190,8 @@ export class HubServer {
         case "node.heartbeat": {
           const hb = NodeHeartbeatParamsSchema.safeParse(frame.params);
           if (hb.success) {
-            this.orchestrator.touchNodeHeartbeat(authedNodeId, hb.data.timestamp);
+            // Always record Hub-side monotonic wall clock so cross-machine clock skew never expires healthy nodes
+            this.orchestrator.touchNodeHeartbeat(authedNodeId);
           }
           break;
         }
@@ -1837,6 +2256,7 @@ export class HubServer {
       if (authedNodeId && this.nodes.get(authedNodeId)?.ws === ws) {
         this.nodes.delete(authedNodeId);
         this.orchestrator.markNodeOffline(authedNodeId);
+        this.rejectPendingRpcsForNode(authedNodeId, `Node ${authedNodeId} disconnected`);
       }
     });
   }
@@ -2005,7 +2425,7 @@ export class HubServer {
           c.header("Access-Control-Allow-Origin", origin);
           c.header("Access-Control-Allow-Credentials", "true");
           c.header("Vary", "Origin");
-          c.header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
+          c.header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
           c.header(
             "Access-Control-Allow-Headers",
             "content-type,authorization,idempotency-key,x-caller-id,x-session-id,x-filename",
@@ -2160,6 +2580,29 @@ export class HubServer {
         if (err instanceof GuardrailError) {
           return c.json({ error: err.code, message: err.message }, 400);
         }
+        if (err instanceof Error && err.name === "ZodError") {
+          return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+        }
+        throw err;
+      }
+    });
+
+    app.patch("/api/v1/bots/:id", async (c) => {
+      try {
+        const botRef = c.req.param("id");
+        const body = (await c.req.json()) as Parameters<CoreOrchestrator["updateBot"]>[1];
+        const bot = this.orchestrator.updateBot(botRef, body);
+        if (!bot) {
+          return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${botRef}` }, 404);
+        }
+        return c.json({ bot });
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        if (err instanceof Error && err.name === "ZodError") {
+          return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+        }
         throw err;
       }
     });
@@ -2179,6 +2622,19 @@ export class HubServer {
       }
     });
 
+    app.patch("/api/v1/sessions/:id", async (c) => {
+      const sessionId = c.req.param("id");
+      const body = (await c.req.json().catch(() => ({}))) as { title?: string | null };
+      if (body.title !== undefined && body.title !== null && typeof body.title !== "string") {
+        return c.json({ error: "INVALID_TITLE", message: "title must be a string or null" }, 400);
+      }
+      const session = this.orchestrator.updateSessionTitle(sessionId, body.title ?? null);
+      if (!session) {
+        return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+      }
+      return c.json({ session });
+    });
+
     app.post("/api/v1/sessions/:id/turns", async (c) => {
       try {
         const sessionId = c.req.param("id");
@@ -2187,10 +2643,26 @@ export class HubServer {
           cwd: string;
           systemPrompt?: string;
           permissionLevel?: "L0" | "L1" | "L2";
+          acpPermissionPolicy?: AcpPermissionPolicy;
+          artifacts?: unknown[];
+          mcpServers?: McpServerConfig[];
           useSandbox?: boolean;
         };
         const callerId = c.req.header("x-caller-id") ?? "http";
         const requestId = c.req.header("idempotency-key") ?? randomUUID();
+        const reqBaseUrl = this.resolveRequestBaseUrl({
+          host: c.req.header("host"),
+          xForwardedProto: c.req.header("x-forwarded-proto"),
+        });
+        const resolvedArtifacts = this.resolveTurnArtifacts(body.artifacts, reqBaseUrl);
+        const validatedMcpServers =
+          Array.isArray(body.mcpServers) && body.mcpServers.length > 0
+            ? body.mcpServers.map((srv) => McpServerConfigSchema.parse(srv))
+            : undefined;
+        const validatedAcpPolicy =
+          body.acpPermissionPolicy !== undefined
+            ? AcpPermissionPolicySchema.parse(body.acpPermissionPolicy)
+            : undefined;
 
         const receipt = this.orchestrator.submitTurn({
           callerId,
@@ -2199,7 +2671,10 @@ export class HubServer {
           userPrompt: body.userPrompt,
           cwd: body.cwd,
           systemPrompt: body.systemPrompt,
+          artifacts: resolvedArtifacts,
           permissionLevel: body.permissionLevel,
+          acpPermissionPolicy: validatedAcpPolicy,
+          mcpServers: validatedMcpServers,
           useSandbox: body.useSandbox ?? this.defaultUseSandbox,
         });
         return c.json(receipt, 202);
@@ -2209,6 +2684,9 @@ export class HubServer {
         }
         if (err instanceof GuardrailError) {
           return c.json({ error: err.code, message: err.message }, 400);
+        }
+        if (err instanceof Error && err.name === "ZodError") {
+          return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
         }
         throw err;
       }
@@ -2269,10 +2747,19 @@ export class HubServer {
 
     app.get("/api/v1/sessions/:id/events", (c) => {
       const sessionId = c.req.param("id");
-      const limit = Number(c.req.query("limit") ?? 100);
+      const rawLimit = c.req.query("limit");
+      const rawAfterSeq = c.req.query("afterSeq");
+      const rawTail = c.req.query("tail");
+      const limit = rawLimit !== undefined ? Number(rawLimit) : undefined;
+      const afterSeq = rawAfterSeq !== undefined ? Number(rawAfterSeq) : undefined;
+      const tail = rawTail !== undefined ? Number(rawTail) : undefined;
       return c.json({
         session: this.orchestrator.getSession(sessionId),
-        events: this.orchestrator.listSessionEvents(sessionId, limit),
+        events: this.orchestrator.listSessionEvents(sessionId, {
+          ...(limit !== undefined && Number.isFinite(limit) ? { limit } : {}),
+          ...(afterSeq !== undefined && Number.isFinite(afterSeq) ? { afterSeq } : {}),
+          ...(tail !== undefined && Number.isFinite(tail) ? { tail } : {}),
+        }),
       });
     });
 
@@ -2360,9 +2847,33 @@ export class HubServer {
     app.get("/api/v1/cron", (c) => c.json({ jobs: this.orchestrator.listCronJobs() }));
 
     app.post("/api/v1/cron", async (c) => {
-      const body = (await c.req.json()) as Parameters<CoreOrchestrator["createCronJob"]>[0];
-      const job = this.orchestrator.createCronJob(body);
-      return c.json({ job }, 201);
+      try {
+        const body = (await c.req.json()) as Parameters<CoreOrchestrator["createCronJob"]>[0];
+        const job = this.orchestrator.createCronJob(body);
+        return c.json({ job }, 201);
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        throw err;
+      }
+    });
+
+    app.patch("/api/v1/cron/:id", async (c) => {
+      try {
+        const id = c.req.param("id");
+        const body = (await c.req.json()) as Parameters<CoreOrchestrator["updateCronJob"]>[1];
+        const job = this.orchestrator.updateCronJob(id, body);
+        if (!job) {
+          return c.json({ error: "CRON_NOT_FOUND", message: `Unknown cron job: ${id}` }, 404);
+        }
+        return c.json({ job });
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        throw err;
+      }
     });
 
     app.post("/api/v1/cron/tick", async (c) => {
@@ -2377,9 +2888,11 @@ export class HubServer {
 
     app.post("/api/v1/nodes/:nodeId/exec", async (c) => {
       const nodeId = c.req.param("nodeId");
+      const raw = (await c.req.json()) as Record<string, unknown>;
       const body = HostExecParamsSchema.parse({
         execId: `exec_${randomUUID().slice(0, 8)}`,
-        ...(await c.req.json()),
+        ...raw,
+        useSandbox: typeof raw.useSandbox === "boolean" ? raw.useSandbox : this.defaultUseSandbox,
       });
       const result = await this.callNodeRpc(nodeId, "host.exec", body, {
         priority: "normal",
@@ -2456,7 +2969,7 @@ export class HubServer {
         return c.json(res);
       }
       const events = this.orchestrator
-        .listSessionEvents(sessionId, 500)
+        .listSessionEvents(sessionId, { tail: 500 })
         .filter((e) => e.kind === "checkpoint")
         .map((e) => e.payload);
       return c.json({ checkpoints: events });

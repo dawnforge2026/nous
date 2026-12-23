@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { parseUnifiedDiff, scaleCanvasPoint, toWsUrl } from "./lib/api.js";
+import {
+  createDebouncedScheduler,
+  parseUnifiedDiff,
+  scaleCanvasPoint,
+  toWsUrl,
+} from "./lib/api.js";
 import {
   buildSandboxedVisualSrcDoc,
   extractMessageSegments,
@@ -10,15 +15,35 @@ import { isNewerSemver, WEB_APP_VERSION } from "./components/UpdateBanner.js";
 
 describe("@nous/web cockpit utilities", () => {
   it("compares SemVer release tags accurately for updater notifications", () => {
-    expect(WEB_APP_VERSION).toBe("0.5.3");
-    expect(isNewerSemver("v0.5.4", "0.5.3")).toBe(true);
+    expect(WEB_APP_VERSION).toBe("0.5.4");
+    expect(isNewerSemver("v0.5.5", "0.5.4")).toBe(true);
     expect(isNewerSemver("0.6.0", "0.5.9")).toBe(true);
     expect(isNewerSemver("1.0.0", "0.9.9")).toBe(true);
-    expect(isNewerSemver("v0.5.3", "0.5.3")).toBe(false);
-    expect(isNewerSemver("0.5.2", "0.5.3")).toBe(false);
-    expect(isNewerSemver("0.5.3", "0.5.3-rc.1")).toBe(true);
-    expect(isNewerSemver("0.5.3-rc.1", "0.5.3")).toBe(false);
-    expect(isNewerSemver("not-a-version", "0.5.3")).toBe(false);
+    expect(isNewerSemver("v0.5.4", "0.5.4")).toBe(false);
+    expect(isNewerSemver("0.5.3", "0.5.4")).toBe(false);
+    expect(isNewerSemver("0.5.4", "0.5.4-rc.1")).toBe(true);
+    expect(isNewerSemver("0.5.4-rc.1", "0.5.4")).toBe(false);
+    expect(isNewerSemver("not-a-version", "0.5.4")).toBe(false);
+  });
+
+  it("PR #15 P2-3: coalesces burst WS durable refreshes via createDebouncedScheduler", async () => {
+    let calls = 0;
+    const scheduler = createDebouncedScheduler(() => {
+      calls += 1;
+    }, 35);
+
+    for (let i = 0; i < 12; i++) {
+      scheduler.schedule();
+    }
+    expect(calls).toBe(0);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(calls).toBe(1);
+
+    // Cancel suppresses pending execution cleanly
+    scheduler.schedule();
+    scheduler.cancel();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(calls).toBe(1);
   });
 
   it("scales canvas pointer coordinates accurately against frame metadata deviceWidth/deviceHeight", () => {

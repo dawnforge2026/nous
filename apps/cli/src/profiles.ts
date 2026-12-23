@@ -259,6 +259,7 @@ export function resolveNodeProviders(
     extraBinDirs: opts.extraBinDirs,
     appDataDir: profile ? `nous-${profile.profile}-agy` : undefined,
     geminiDir: profile ? join(profile.paths.rootDir, "providers", "gemini") : undefined,
+    acpPermissionPolicy: profile?.node.acpPermissionPolicy,
     customProviders: custom,
     lookupExecutable: opts.lookupExecutable,
   });
@@ -448,8 +449,8 @@ function quoteSystemdArg(arg: string): string {
 
 /**
  * Renders 3-OS production daemon definitions enforcing:
- * - Linux: `systemd --user` non-root unit with `UMask=0077`
- * - macOS: `LaunchAgent` in `Aqua` interactive session domain (Keychain & Chrome safe)
+ * - Linux: `systemd --user` non-root unit with `UMask=0077` and `Restart=always`
+ * - macOS: `LaunchAgent` in `Aqua` interactive session domain (Keychain & Chrome safe) with `KeepAlive=true`
  * - Windows: Task Scheduler `InteractiveToken` XML (NEVER Session 0 Windows Service!)
  */
 export function renderDeploymentArtifact(opts: {
@@ -545,7 +546,7 @@ Environment=NOUS_PROFILE=${profile.profile}
 EnvironmentFile=-${targetCredentialsFile}
 ExecStart=${quoteSystemdArg(nodeBin)} ${quoteSystemdArg(cliEntry)} ${cliArgs}
 WorkingDirectory=${targetRootDir}
-Restart=on-failure
+Restart=always
 RestartSec=3
 TimeoutStopSec=15
 NoNewPrivileges=true
@@ -592,10 +593,7 @@ ${argsXml}
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <dict>
-    <key>SuccessfulExit</key>
-    <false/>
-  </dict>
+  <true/>
   <key>StandardOutPath</key>
   <string>${stdoutLog}</string>
   <key>StandardErrorPath</key>

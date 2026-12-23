@@ -41,6 +41,7 @@ export const SkillIndexEntrySchema = z.object({
   path: z.string().min(1),
   source: z.enum(["bot", "global", "external"]).optional(),
   references: z.array(z.string()).optional(),
+  referenceCount: z.number().int().nonnegative().optional(),
 });
 export type SkillIndexEntry = z.infer<typeof SkillIndexEntrySchema>;
 
@@ -79,6 +80,8 @@ export const CronJobSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   cronExpr: z.string().min(1),
+  /** Optional IANA timezone (e.g. "Asia/Shanghai"); defaults to UTC when omitted. */
+  timezone: z.string().min(1).optional(),
   kind: z.enum(["turn", "compaction", "webhook_ping"]),
   botId: z.string().min(1).optional(),
   sessionId: z.string().min(1).optional(),

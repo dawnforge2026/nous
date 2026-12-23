@@ -1,29 +1,33 @@
 import { createHash, randomUUID } from "node:crypto";
-import type {
-  ActiveRunReport,
-  ApprovalDecision,
-  ApprovalRequest,
-  CanonicalTurnEvent,
-  CronJob,
-  EffortLevel,
-  McpServerConfig,
-  NodeCapabilities,
-  ObservatoryOverview,
-  ObservatoryToolStat,
-  OutboundResponse,
-  OutboxLane,
-  PermissionLevel,
-  Platform,
-  SessionStatus,
-  SkillDraft,
-  SkillDraftKind,
-  SkillDraftStatus,
+import {
+  AcpPermissionPolicySchema,
+  McpServerConfigSchema,
+  type AcpPermissionPolicy,
+  type ActiveRunReport,
+  type ApprovalDecision,
+  type ApprovalRequest,
+  type CanonicalTurnEvent,
+  type CronJob,
+  type EffortLevel,
+  type McpServerConfig,
+  type NodeCapabilities,
+  type ObservatoryOverview,
+  type ObservatoryToolStat,
+  type OutboundResponse,
+  type OutboxLane,
+  type PermissionLevel,
+  type Platform,
+  type SessionStatus,
+  type SkillDraft,
+  type SkillDraftKind,
+  type SkillDraftStatus,
 } from "@nous/protocol";
 import {
   buildCoreHandoffPrompt,
   buildDeterministicContinuityBrief,
   type HandoffTurnSummary,
 } from "./continuity.js";
+import { validateCronExpression, validateCronTimezone } from "./cron.js";
 import type { CoreDatabase } from "./database.js";
 import { CoreEventBus, type DurableEventBroadcast } from "./event-bus.js";
 
@@ -35,6 +39,12 @@ export function narrowPermissionLevel(
 ): PermissionLevel {
   if (!requested) return policyCeiling;
   return PERMISSION_RANK[requested] <= PERMISSION_RANK[policyCeiling] ? requested : policyCeiling;
+}
+
+export interface ListSessionEventsOptions {
+  limit?: number;
+  afterSeq?: number;
+  tail?: number;
 }
 
 export interface ChannelBindingRecord {
@@ -76,11 +86,13 @@ export interface BotRecord {
   defaultModel: string;
   defaultEffort: EffortLevel;
   permissionPolicy: PermissionLevel;
+  acpPermissionPolicy?: AcpPermissionPolicy;
   maxDelegationDepth: number;
   tokenBudgetPerRoot: number;
   homeDir: string;
   enabledSkills: string[];
   skillPacks: string[];
+  mcpServers: McpServerConfig[];
   updatedAt: number;
 }
 
@@ -92,6 +104,7 @@ export interface SessionRecord {
   rootSessionId: string;
   delegationDepth: number;
   entityKey: string | null;
+  title: string | null;
   worktreeId: string | null;
   provider: string;
   model: string;
@@ -264,6 +277,28 @@ export class CoreOrchestrator {
   }
 
   /**
+   * Marks any node row whose `status = 'online'` and `last_heartbeat < now - timeoutMs` as `offline`
+   * (skipping nodes actively confirmed live via `isActiveLive`).
+   */
+  public expireStaleOnlineNodes(
+    timeoutMs: number,
+    now = Date.now(),
+    isActiveLive?: (nodeId: string) => boolean,
+  ): string[] {
+    const cutoff = now - timeoutMs;
+    const staleRows = this.coreDb.db
+      .prepare("SELECT id FROM nodes WHERE status = 'online' AND last_heartbeat < ?")
+      .all(cutoff) as Array<{ id: string }>;
+    const expired: string[] = [];
+    for (const row of staleRows) {
+      if (isActiveLive?.(row.id)) continue;
+      this.markNodeOffline(row.id);
+      expired.push(row.id);
+    }
+    return expired;
+  }
+
+  /**
    * "Act only on proof" reconnect reconciliation:
    * - Runs still reported alive by the reconnecting node are kept attached (NEVER re-dispatched!).
    * - Runs previously `inflight`/`running` on this node that are ABSENT from `activeRuns` are
@@ -355,11 +390,13 @@ export class CoreOrchestrator {
     defaultModel: string;
     defaultEffort?: EffortLevel;
     permissionPolicy?: PermissionLevel;
+    acpPermissionPolicy?: AcpPermissionPolicy;
     maxDelegationDepth?: number;
     tokenBudgetPerRoot?: number;
     homeDir: string;
     enabledSkills?: string[];
     skillPacks?: string[];
+    mcpServers?: McpServerConfig[];
   }): BotRecord {
     const id = params.id ?? `bot_${randomUUID().slice(0, 8)}`;
     let slug: string;
@@ -384,10 +421,19 @@ export class CoreOrchestrator {
           ? asciiSlug
           : `bot_${createHash("sha256").update(params.name.trim() || id, "utf-8").digest("hex").slice(0, 8)}`;
     }
+    const validatedAcpPolicy =
+      params.acpPermissionPolicy !== undefined
+        ? AcpPermissionPolicySchema.parse(params.acpPermissionPolicy)
+        : undefined;
+    const validatedMcpServers = (params.mcpServers ?? []).map((srv) =>
+      McpServerConfigSchema.parse(srv),
+    );
     const now = Date.now();
     const configJson = JSON.stringify({
       slug,
       skillPacks: params.skillPacks ?? [],
+      ...(validatedAcpPolicy ? { acpPermissionPolicy: validatedAcpPolicy } : {}),
+      ...(validatedMcpServers.length > 0 ? { mcpServers: validatedMcpServers } : {}),
     });
     this.coreDb.db
       .prepare(
@@ -413,6 +459,140 @@ export class CoreOrchestrator {
         now,
       );
     return this.getBot(id)!;
+  }
+
+  public updateBot(
+    idOrName: string,
+    patch: {
+      name?: string;
+      slug?: string;
+      defaultNodeId?: string;
+      defaultProvider?: string;
+      defaultModel?: string;
+      defaultEffort?: EffortLevel;
+      permissionPolicy?: PermissionLevel;
+      acpPermissionPolicy?: AcpPermissionPolicy | null;
+      maxDelegationDepth?: number;
+      tokenBudgetPerRoot?: number;
+      homeDir?: string;
+      enabledSkills?: string[];
+      skillPacks?: string[];
+      mcpServers?: McpServerConfig[];
+    },
+  ): BotRecord | null {
+    const existing = this.getBotByNameOrId(idOrName);
+    if (!existing) return null;
+
+    let nextSlug = existing.slug;
+    if (patch.slug !== undefined) {
+      const candidate = patch.slug.trim();
+      if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(candidate)) {
+        throw new GuardrailError(
+          "INVALID_BOT_SLUG",
+          `Invalid bot slug "${patch.slug}": must match ^[a-z0-9][a-z0-9_-]{0,63}$`,
+        );
+      }
+      nextSlug = candidate;
+    }
+
+    const nextNodeId = patch.defaultNodeId?.trim() || existing.defaultNodeId;
+    if (nextNodeId !== existing.defaultNodeId && !this.getNode(nextNodeId)) {
+      throw new GuardrailError("NODE_NOT_FOUND", `Unknown node: ${nextNodeId}`);
+    }
+
+    const nextEffort = patch.defaultEffort ?? existing.defaultEffort;
+    if (!["low", "medium", "high", "xhigh"].includes(nextEffort)) {
+      throw new GuardrailError("INVALID_EFFORT", `Invalid effort level: ${String(nextEffort)}`);
+    }
+
+    const nextPerm = patch.permissionPolicy ?? existing.permissionPolicy;
+    if (!["L0", "L1", "L2"].includes(nextPerm)) {
+      throw new GuardrailError("INVALID_PERMISSION_POLICY", `Invalid permission policy: ${String(nextPerm)}`);
+    }
+
+    let nextAcpPolicy: AcpPermissionPolicy | undefined = existing.acpPermissionPolicy;
+    if (patch.acpPermissionPolicy === null) {
+      nextAcpPolicy = undefined;
+    } else if (patch.acpPermissionPolicy !== undefined) {
+      const parsed = AcpPermissionPolicySchema.safeParse(patch.acpPermissionPolicy);
+      if (!parsed.success) {
+        throw new GuardrailError(
+          "INVALID_ACP_PERMISSION_POLICY",
+          `Invalid acpPermissionPolicy: ${String(patch.acpPermissionPolicy)}`,
+        );
+      }
+      nextAcpPolicy = parsed.data;
+    }
+
+    let nextMcpServers = existing.mcpServers;
+    if (patch.mcpServers !== undefined) {
+      try {
+        nextMcpServers = patch.mcpServers.map((srv) => McpServerConfigSchema.parse(srv));
+      } catch (err) {
+        throw new GuardrailError(
+          "INVALID_MCP_SERVERS",
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+
+    const nextName = patch.name?.trim() || existing.name;
+    const nextProvider = patch.defaultProvider?.trim() || existing.defaultProvider;
+    const nextModel = patch.defaultModel?.trim() || existing.defaultModel;
+    const nextHomeDir = patch.homeDir?.trim() || existing.homeDir;
+    const nextMaxDepth =
+      typeof patch.maxDelegationDepth === "number" && Number.isFinite(patch.maxDelegationDepth)
+        ? Math.max(0, Math.min(10, Math.trunc(patch.maxDelegationDepth)))
+        : existing.maxDelegationDepth;
+    const nextBudget =
+      typeof patch.tokenBudgetPerRoot === "number" && Number.isFinite(patch.tokenBudgetPerRoot) && patch.tokenBudgetPerRoot > 0
+        ? Math.trunc(patch.tokenBudgetPerRoot)
+        : existing.tokenBudgetPerRoot;
+    const nextSkills = patch.enabledSkills ?? existing.enabledSkills;
+    const nextSkillPacks = patch.skillPacks ?? existing.skillPacks;
+    const now = Date.now();
+
+    const configJson = JSON.stringify({
+      slug: nextSlug,
+      skillPacks: nextSkillPacks,
+      ...(nextAcpPolicy ? { acpPermissionPolicy: nextAcpPolicy } : {}),
+      ...(nextMcpServers.length > 0 ? { mcpServers: nextMcpServers } : {}),
+    });
+
+    this.coreDb.db
+      .prepare(
+        `UPDATE bots SET
+           name = ?,
+           default_node_id = ?,
+           default_provider = ?,
+           default_model = ?,
+           default_effort = ?,
+           permission_policy = ?,
+           max_delegation_depth = ?,
+           token_budget_per_root = ?,
+           home_dir = ?,
+           enabled_skills = ?,
+           config_json = ?,
+           updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        nextName,
+        nextNodeId,
+        nextProvider,
+        nextModel,
+        nextEffort,
+        nextPerm,
+        nextMaxDepth,
+        nextBudget,
+        nextHomeDir,
+        JSON.stringify(nextSkills),
+        configJson,
+        now,
+        existing.id,
+      );
+
+    return this.getBot(existing.id);
   }
 
   public getBot(botId: string): BotRecord | null {
@@ -441,9 +621,14 @@ export class CoreOrchestrator {
         }
       | undefined;
     if (!row) return null;
-    let parsedCfg: { slug?: string; skillPacks?: string[] } = {};
+    let parsedCfg: {
+      slug?: string;
+      skillPacks?: string[];
+      acpPermissionPolicy?: AcpPermissionPolicy;
+      mcpServers?: McpServerConfig[];
+    } = {};
     try {
-      parsedCfg = JSON.parse(row.config_json || "{}") as { slug?: string; skillPacks?: string[] };
+      parsedCfg = JSON.parse(row.config_json || "{}") as typeof parsedCfg;
     } catch {
       parsedCfg = {};
     }
@@ -453,6 +638,16 @@ export class CoreOrchestrator {
       .replace(/[^a-z0-9_-]+/g, "-")
       .replace(/^-+|-+$/g, "")
       .slice(0, 48);
+    const acpPolicyParsed = parsedCfg.acpPermissionPolicy
+      ? AcpPermissionPolicySchema.safeParse(parsedCfg.acpPermissionPolicy)
+      : null;
+    const mcpServers: McpServerConfig[] = [];
+    if (Array.isArray(parsedCfg.mcpServers)) {
+      for (const srv of parsedCfg.mcpServers) {
+        const parsed = McpServerConfigSchema.safeParse(srv);
+        if (parsed.success) mcpServers.push(parsed.data);
+      }
+    }
     return {
       id: row.id,
       name: row.name,
@@ -466,11 +661,13 @@ export class CoreOrchestrator {
       defaultModel: row.default_model,
       defaultEffort: row.default_effort,
       permissionPolicy: row.permission_policy,
+      ...(acpPolicyParsed?.success ? { acpPermissionPolicy: acpPolicyParsed.data } : {}),
       maxDelegationDepth: row.max_delegation_depth,
       tokenBudgetPerRoot: row.token_budget_per_root,
       homeDir: row.home_dir,
       enabledSkills: JSON.parse(row.enabled_skills) as string[],
       skillPacks: Array.isArray(parsedCfg.skillPacks) ? parsedCfg.skillPacks : [],
+      mcpServers,
       updatedAt: row.updated_at,
     };
   }
@@ -499,6 +696,7 @@ export class CoreOrchestrator {
     nodeId?: string;
     parentSessionId?: string;
     entityKey?: string;
+    title?: string;
     worktreeId?: string;
     provider?: string;
     model?: string;
@@ -553,13 +751,15 @@ export class CoreOrchestrator {
       }
     }
 
+    const cleanTitle = params.title?.trim() || null;
+
     this.coreDb.db
       .prepare(
         `INSERT INTO sessions (
           id, bot_id, node_id, parent_session_id, root_session_id, delegation_depth,
-          entity_key, worktree_id, provider, model, effort, context_window_tokens,
+          entity_key, title, worktree_id, provider, model, effort, context_window_tokens,
           continuity_brief, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -569,6 +769,7 @@ export class CoreOrchestrator {
         rootSessionId,
         delegationDepth,
         params.entityKey ?? null,
+        cleanTitle,
         params.worktreeId ?? null,
         params.provider ?? bot.defaultProvider,
         params.model ?? bot.defaultModel,
@@ -580,6 +781,16 @@ export class CoreOrchestrator {
       );
 
     return this.getSession(id)!;
+  }
+
+  public updateSessionTitle(sessionId: string, title: string | null): SessionRecord | null {
+    const existing = this.getSession(sessionId);
+    if (!existing) return null;
+    const cleanTitle = title?.trim() || null;
+    this.coreDb.db
+      .prepare("UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?")
+      .run(cleanTitle, Date.now(), sessionId);
+    return this.getSession(sessionId);
   }
 
   public getSession(sessionId: string): SessionRecord | null {
@@ -736,6 +947,7 @@ export class CoreOrchestrator {
     parentJobId?: string;
     artifacts?: unknown[];
     permissionLevel?: PermissionLevel;
+    acpPermissionPolicy?: AcpPermissionPolicy;
     mcpServers?: McpServerConfig[];
     useSandbox?: boolean;
   }): {
@@ -797,6 +1009,7 @@ export class CoreOrchestrator {
 
       const bot = this.getBot(initialSess.botId)!;
       const effectivePermission = narrowPermissionLevel(params.permissionLevel, bot.permissionPolicy);
+      const effectiveAcpPermissionPolicy = params.acpPermissionPolicy ?? bot.acpPermissionPolicy;
       const rootTokens = this.getRootTreeTokenUsage(initialSess.rootSessionId);
       if (rootTokens >= bot.tokenBudgetPerRoot) {
         throw new GuardrailError(
@@ -829,7 +1042,7 @@ export class CoreOrchestrator {
           ),
         );
       } else if (rollover.level === "hard_rollover") {
-        const recentEvents = this.listSessionEvents(initialSess.id, 100);
+        const recentEvents = this.listSessionEvents(initialSess.id, { tail: 100 });
         const brief = buildDeterministicContinuityBrief({
           existingBrief: initialSess.continuityBrief,
           events: recentEvents,
@@ -841,9 +1054,9 @@ export class CoreOrchestrator {
           .prepare(
             `INSERT INTO sessions (
               id, bot_id, node_id, parent_session_id, root_session_id, delegation_depth,
-              entity_key, worktree_id, provider, model, effort, context_window_tokens,
+              entity_key, title, worktree_id, provider, model, effort, context_window_tokens,
               continuity_brief, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             nextSessionId,
@@ -853,6 +1066,7 @@ export class CoreOrchestrator {
             initialSess.rootSessionId,
             initialSess.delegationDepth,
             initialSess.entityKey,
+            initialSess.title,
             initialSess.worktreeId,
             initialSess.provider,
             initialSess.model,
@@ -899,7 +1113,7 @@ export class CoreOrchestrator {
 
       // 3. Cross-Provider / Non-Native-Rollback Handoff: when turnCount > 0 && !nativeSessionRef
       if (!rolledOverFrom && activeSess.turnCount > 0 && !activeSess.nativeSessionRef) {
-        const recentEvents = this.listSessionEvents(activeSess.id, 100);
+        const recentEvents = this.listSessionEvents(activeSess.id, { tail: 100 });
         const recentTurns: HandoffTurnSummary[] = [];
         for (const ev of recentEvents) {
           const p = (ev.payload && typeof ev.payload === "object"
@@ -1003,6 +1217,7 @@ export class CoreOrchestrator {
             userPrompt: dispatchedUserPrompt,
             artifacts: params.artifacts ?? [],
             permissionLevel: effectivePermission,
+            ...(effectiveAcpPermissionPolicy ? { acpPermissionPolicy: effectiveAcpPermissionPolicy } : {}),
             mcpServers: params.mcpServers ?? [],
             useSandbox: params.useSandbox ?? false,
           }),
@@ -1105,7 +1320,10 @@ export class CoreOrchestrator {
           );
           break;
 
-        case "usage":
+        case "usage": {
+          // Ensure canonical total-input semantics even if a legacy/custom emitter sends uncached inputTokens < cachedTokens
+          const effectiveInputTokens =
+            ev.cachedTokens > ev.inputTokens ? ev.inputTokens + ev.cachedTokens : ev.inputTokens;
           this.coreDb.db
             .prepare(
               `UPDATE sessions SET
@@ -1116,11 +1334,26 @@ export class CoreOrchestrator {
                  updated_at = ?
                WHERE id = ?`,
             )
-            .run(ev.inputTokens, ev.inputTokens, ev.cachedTokens, ev.outputTokens, now, locked.id);
+            .run(
+              effectiveInputTokens,
+              effectiveInputTokens,
+              ev.cachedTokens,
+              ev.outputTokens,
+              now,
+              locked.id,
+            );
           published.push(
-            this.appendEventInTx(locked.id, locked.turnCount, params.generation, "usage", ev, now),
+            this.appendEventInTx(
+              locked.id,
+              locked.turnCount,
+              params.generation,
+              "usage",
+              { ...ev, inputTokens: effectiveInputTokens },
+              now,
+            ),
           );
           break;
+        }
 
         case "done": {
           const needsCheckpoint = Boolean(params.worktreePath);
@@ -1559,13 +1792,19 @@ export class CoreOrchestrator {
     return stalled.map((r) => r.id);
   }
 
-  public listSessionEvents(sessionId: string, limit = 100): DurableEventBroadcast[] {
-    const rows = this.coreDb.db
-      .prepare(
-        `SELECT seq, event_id, session_id, turn_index, generation, kind, payload_json, created_at
-         FROM session_events WHERE session_id = ? ORDER BY seq ASC LIMIT ?`,
-      )
-      .all(sessionId, limit) as Array<{
+  public listSessionEvents(
+    sessionId: string,
+    limitOrOpts: number | ListSessionEventsOptions = 100,
+  ): DurableEventBroadcast[] {
+    const opts: ListSessionEventsOptions =
+      typeof limitOrOpts === "number" ? { limit: limitOrOpts } : limitOrOpts;
+
+    const clamp = (raw: number | undefined, fallback: number): number => {
+      const n = typeof raw === "number" && Number.isFinite(raw) ? Math.trunc(raw) : fallback;
+      return Math.max(1, Math.min(2000, n));
+    };
+
+    type EventRow = {
       seq: number;
       event_id: string;
       session_id: string;
@@ -1574,7 +1813,37 @@ export class CoreOrchestrator {
       kind: string;
       payload_json: string;
       created_at: number;
-    }>;
+    };
+
+    let rows: EventRow[];
+    if (opts.afterSeq !== undefined && Number.isFinite(opts.afterSeq)) {
+      const lim = clamp(opts.limit, 100);
+      rows = this.coreDb.db
+        .prepare(
+          `SELECT seq, event_id, session_id, turn_index, generation, kind, payload_json, created_at
+           FROM session_events WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?`,
+        )
+        .all(sessionId, Math.trunc(opts.afterSeq), lim) as EventRow[];
+    } else if (opts.tail !== undefined && Number.isFinite(opts.tail)) {
+      const lim = clamp(opts.tail, 100);
+      rows = (
+        this.coreDb.db
+          .prepare(
+            `SELECT seq, event_id, session_id, turn_index, generation, kind, payload_json, created_at
+             FROM session_events WHERE session_id = ? ORDER BY seq DESC LIMIT ?`,
+          )
+          .all(sessionId, lim) as EventRow[]
+      ).reverse();
+    } else {
+      const lim = clamp(opts.limit, 100);
+      rows = this.coreDb.db
+        .prepare(
+          `SELECT seq, event_id, session_id, turn_index, generation, kind, payload_json, created_at
+           FROM session_events WHERE session_id = ? ORDER BY seq ASC LIMIT ?`,
+        )
+        .all(sessionId, lim) as EventRow[];
+    }
+
     return rows.map((r) => ({
       seq: r.seq,
       eventId: r.event_id,
@@ -1740,6 +2009,19 @@ export class CoreOrchestrator {
     }));
   }
 
+  public listChannelBindingsByChannel(channelId: string): ChannelBindingRecord[] {
+    const rows = this.coreDb.db
+      .prepare("SELECT * FROM channel_bindings WHERE channel_id = ? ORDER BY updated_at DESC")
+      .all(channelId) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      channelId: String(row.channel_id),
+      externalKey: String(row.external_key),
+      sessionId: String(row.session_id),
+      meta: JSON.parse(String(row.meta_json)),
+      updatedAt: Number(row.updated_at),
+    }));
+  }
+
   public enqueueChannelOutbound(
     sessionId: string,
     channelId: string,
@@ -1868,10 +2150,28 @@ export class CoreOrchestrator {
 
   // ---------- Hub Cron Jobs ----------
 
+  private mapCronJobRow(r: Record<string, unknown>): CronJob {
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      cronExpr: String(r.cron_expression),
+      timezone: (r.timezone as string | null) ?? undefined,
+      kind: r.kind as CronJob["kind"],
+      botId: (r.bot_id as string | null) ?? undefined,
+      sessionId: (r.session_id as string | null) ?? undefined,
+      cwd: (r.cwd as string | null) ?? undefined,
+      prompt: (r.prompt as string | null) ?? undefined,
+      enabled: Number(r.enabled) === 1,
+      lastRunAt: (r.last_run_at as number | null) ?? null,
+      createdAt: Number(r.created_at),
+    };
+  }
+
   public createCronJob(params: {
     id?: string;
     name: string;
     cronExpr: string;
+    timezone?: string;
     kind: CronJob["kind"];
     botId?: string;
     sessionId?: string;
@@ -1879,18 +2179,39 @@ export class CoreOrchestrator {
     prompt?: string;
     enabled?: boolean;
   }): CronJob {
+    try {
+      validateCronExpression(params.cronExpr);
+    } catch (err) {
+      throw new GuardrailError(
+        "INVALID_CRON_EXPRESSION",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+    let normalizedTimezone: string | undefined;
+    if (params.timezone !== undefined && params.timezone.trim()) {
+      try {
+        normalizedTimezone = validateCronTimezone(params.timezone);
+      } catch (err) {
+        throw new GuardrailError(
+          "INVALID_TIMEZONE",
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+
     const id = params.id ?? `cron_${randomUUID().replaceAll("-", "").slice(0, 10)}`;
     const now = Date.now();
     const enabled = params.enabled ?? true;
     this.coreDb.db
       .prepare(
-        `INSERT INTO cron_jobs (id, name, cron_expression, kind, bot_id, session_id, cwd, prompt, enabled, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO cron_jobs (id, name, cron_expression, timezone, kind, bot_id, session_id, cwd, prompt, enabled, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         params.name,
-        params.cronExpr,
+        params.cronExpr.trim(),
+        normalizedTimezone ?? null,
         params.kind,
         params.botId ?? null,
         params.sessionId ?? null,
@@ -1902,7 +2223,8 @@ export class CoreOrchestrator {
     return {
       id,
       name: params.name,
-      cronExpr: params.cronExpr,
+      cronExpr: params.cronExpr.trim(),
+      timezone: normalizedTimezone,
       kind: params.kind,
       botId: params.botId,
       sessionId: params.sessionId,
@@ -1914,23 +2236,98 @@ export class CoreOrchestrator {
     };
   }
 
+  public getCronJob(id: string): CronJob | null {
+    const row = this.coreDb.db
+      .prepare("SELECT * FROM cron_jobs WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapCronJobRow(row) : null;
+  }
+
+  public updateCronJob(
+    id: string,
+    patch: {
+      name?: string;
+      enabled?: boolean;
+      cronExpr?: string;
+      timezone?: string | null;
+      prompt?: string | null;
+      cwd?: string | null;
+      botId?: string | null;
+      sessionId?: string | null;
+    },
+  ): CronJob | null {
+    const existing = this.getCronJob(id);
+    if (!existing) return null;
+
+    let nextCronExpr = existing.cronExpr;
+    if (patch.cronExpr !== undefined) {
+      try {
+        validateCronExpression(patch.cronExpr);
+      } catch (err) {
+        throw new GuardrailError(
+          "INVALID_CRON_EXPRESSION",
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+      nextCronExpr = patch.cronExpr.trim();
+    }
+
+    let nextTimezone: string | null = existing.timezone ?? null;
+    if (patch.timezone !== undefined) {
+      if (patch.timezone === null || patch.timezone.trim() === "") {
+        nextTimezone = null;
+      } else {
+        try {
+          nextTimezone = validateCronTimezone(patch.timezone);
+        } catch (err) {
+          throw new GuardrailError(
+            "INVALID_TIMEZONE",
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      }
+    }
+
+    const nextName = patch.name !== undefined ? patch.name.trim() || existing.name : existing.name;
+    const nextEnabled = patch.enabled !== undefined ? patch.enabled : existing.enabled;
+    const nextPrompt = patch.prompt !== undefined ? patch.prompt : (existing.prompt ?? null);
+    const nextCwd = patch.cwd !== undefined ? patch.cwd : (existing.cwd ?? null);
+    const nextBotId = patch.botId !== undefined ? patch.botId : (existing.botId ?? null);
+    const nextSessionId = patch.sessionId !== undefined ? patch.sessionId : (existing.sessionId ?? null);
+
+    this.coreDb.db
+      .prepare(
+        `UPDATE cron_jobs SET
+           name = ?,
+           cron_expression = ?,
+           timezone = ?,
+           bot_id = ?,
+           session_id = ?,
+           cwd = ?,
+           prompt = ?,
+           enabled = ?
+         WHERE id = ?`,
+      )
+      .run(
+        nextName,
+        nextCronExpr,
+        nextTimezone,
+        nextBotId,
+        nextSessionId,
+        nextCwd,
+        nextPrompt,
+        nextEnabled ? 1 : 0,
+        id,
+      );
+
+    return this.getCronJob(id);
+  }
+
   public listCronJobs(): CronJob[] {
     const rows = this.coreDb.db
       .prepare("SELECT * FROM cron_jobs ORDER BY created_at DESC")
       .all() as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      id: String(r.id),
-      name: String(r.name),
-      cronExpr: String(r.cron_expression),
-      kind: r.kind as CronJob["kind"],
-      botId: (r.bot_id as string | null) ?? undefined,
-      sessionId: (r.session_id as string | null) ?? undefined,
-      cwd: (r.cwd as string | null) ?? undefined,
-      prompt: (r.prompt as string | null) ?? undefined,
-      enabled: Number(r.enabled) === 1,
-      lastRunAt: (r.last_run_at as number | null) ?? null,
-      createdAt: Number(r.created_at),
-    }));
+    return rows.map((r) => this.mapCronJobRow(r));
   }
 
   public setCronJobEnabled(id: string, enabled: boolean): boolean {
@@ -1957,7 +2354,7 @@ export class CoreOrchestrator {
     const tokRow = this.coreDb.db
       .prepare(
         `SELECT
-           COALESCE(SUM(total_input_tokens), 0) AS inp,
+           COALESCE(SUM(CASE WHEN total_cached_tokens > total_input_tokens THEN total_input_tokens + total_cached_tokens ELSE total_input_tokens END), 0) AS inp,
            COALESCE(SUM(total_cached_tokens), 0) AS cached,
            COALESCE(SUM(total_output_tokens), 0) AS outp,
            COUNT(*) AS total_sessions
@@ -2416,6 +2813,7 @@ export class CoreOrchestrator {
       rootSessionId: String(row.root_session_id),
       delegationDepth: Number(row.delegation_depth),
       entityKey: (row.entity_key as string | null) ?? null,
+      title: (row.title as string | null) ?? null,
       worktreeId: (row.worktree_id as string | null) ?? null,
       provider: String(row.provider),
       model: String(row.model),

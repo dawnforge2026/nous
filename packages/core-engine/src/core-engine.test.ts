@@ -1,6 +1,7 @@
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ArtifactStore,
@@ -401,5 +402,118 @@ describe("@nous/core-engine", () => {
     expect(orch.getSessionEffectivePermission(groupSess.id)).toBe("L1");
 
     db.close();
+  });
+
+  it("PR #15 P1-1/P2-1/P2-3: supports afterSeq/tail event pagination, tail-based rollover brief, updateBot, session titles, and pre-v0.5.4 DB migration", () => {
+    const { db, orch, bot } = setupEngine();
+
+    // 1. updateBot updates model, effort, policy, acpPermissionPolicy, skills, and mcpServers
+    const updatedBot = orch.updateBot(bot.name, {
+      defaultModel: "gemini-2.5-pro",
+      defaultEffort: "high",
+      permissionPolicy: "L2",
+      acpPermissionPolicy: "bypass",
+      enabledSkills: ["skill-a", "skill-b"],
+      mcpServers: [{ type: "http", name: "custom-mcp", url: "http://127.0.0.1:9999/mcp", headers: [] }],
+    });
+    expect(updatedBot?.defaultModel).toBe("gemini-2.5-pro");
+    expect(updatedBot?.defaultEffort).toBe("high");
+    expect(updatedBot?.permissionPolicy).toBe("L2");
+    expect(updatedBot?.acpPermissionPolicy).toBe("bypass");
+    expect(updatedBot?.enabledSkills).toEqual(["skill-a", "skill-b"]);
+    expect(updatedBot?.mcpServers).toHaveLength(1);
+    expect(orch.updateBot("non-existent-bot", { defaultModel: "x" })).toBeNull();
+
+    // 2. Session title creation, update, and >100-event pagination (afterSeq & tail)
+    const sess = orch.createSession({
+      botId: bot.id,
+      title: "Initial Migration Run",
+      contextWindowTokens: 1000,
+    });
+    expect(sess.title).toBe("Initial Migration Run");
+    expect(orch.updateSessionTitle(sess.id, "Updated Migration Run")?.title).toBe("Updated Migration Run");
+
+    // Emit 120 turns (240+ events) to test tail & afterSeq pagination and rollover continuity brief
+    for (let i = 1; i <= 60; i++) {
+      const t = orch.submitTurn({
+        callerId: "test",
+        requestId: `page-${i}`,
+        sessionId: sess.id,
+        cwd: "/workspace",
+        userPrompt: `Step prompt #${i}`,
+      });
+      orch.ingestTurnEvent({
+        sessionId: sess.id,
+        runId: t.runId,
+        generation: t.generation,
+        event: { type: "done", finalText: `Step answer #${i}` },
+      });
+    }
+
+    const tail5 = orch.listSessionEvents(sess.id, { tail: 5 });
+    expect(tail5).toHaveLength(5);
+    // Chronological order (seq ASC)
+    for (let i = 1; i < tail5.length; i++) {
+      expect(tail5[i]!.seq).toBeGreaterThan(tail5[i - 1]!.seq);
+    }
+    expect(JSON.stringify(tail5)).toContain("Step answer #60");
+
+    // Incremental afterSeq cursor pagination
+    const cursor = tail5[1]!.seq;
+    const afterCursor = orch.listSessionEvents(sess.id, { afterSeq: cursor, limit: 10 });
+    expect(afterCursor.map((e) => e.seq)).toEqual(tail5.slice(2).map((e) => e.seq));
+
+    // 3. Hard rollover on >100-event session MUST include latest turn #60 in continuityBrief and preserve title
+    db.db.prepare("UPDATE sessions SET last_turn_input_tokens = 900 WHERE id = ?").run(sess.id);
+    const rolled = orch.submitTurn({
+      callerId: "test",
+      requestId: "rollover-latest",
+      sessionId: sess.id,
+      cwd: "/workspace",
+      userPrompt: "Continue after rollover",
+    });
+    expect(rolled.rolledOverFrom).toBe(sess.id);
+    const successor = orch.getSession(rolled.sessionId)!;
+    expect(successor.title).toBe("Updated Migration Run");
+    expect(successor.continuityBrief).toContain("Step answer #60");
+    db.close();
+
+    // 4. Pre-v0.5.4 SQLite DB migration test (tables lacking sessions.title & cron_jobs.timezone)
+    const legacyDbPath = join(tmpdir(), `nous-legacy-v053-${Date.now()}.sqlite`);
+    tempDirs.push(legacyDbPath, `${legacyDbPath}-wal`, `${legacyDbPath}-shm`);
+    const rawDb = new DatabaseSync(legacyDbPath);
+    rawDb.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '3');
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, node_id TEXT NOT NULL,
+        parent_session_id TEXT, root_session_id TEXT NOT NULL, delegation_depth INTEGER NOT NULL DEFAULT 0,
+        entity_key TEXT, worktree_id TEXT, provider TEXT NOT NULL, model TEXT NOT NULL,
+        effort TEXT NOT NULL DEFAULT 'medium', context_window_tokens INTEGER NOT NULL DEFAULT 200000,
+        last_turn_input_tokens INTEGER NOT NULL DEFAULT 0, native_session_ref TEXT,
+        generation INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'idle',
+        turn_count INTEGER NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0,
+        total_input_tokens INTEGER NOT NULL DEFAULT 0, total_cached_tokens INTEGER NOT NULL DEFAULT 0,
+        total_output_tokens INTEGER NOT NULL DEFAULT 0, continuity_brief TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE cron_jobs (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, cron_expression TEXT NOT NULL,
+        kind TEXT NOT NULL, bot_id TEXT, session_id TEXT, cwd TEXT, prompt TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1, last_run_at INTEGER, created_at INTEGER NOT NULL
+      );
+    `);
+    rawDb.close();
+
+    const migratedDb = new CoreDatabase(legacyDbPath);
+    const sessCols = (
+      migratedDb.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    const cronCols = (
+      migratedDb.db.prepare("PRAGMA table_info(cron_jobs)").all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    expect(sessCols).toContain("title");
+    expect(cronCols).toContain("timezone");
+    migratedDb.close();
   });
 });

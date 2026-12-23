@@ -44,6 +44,8 @@ export const InboundEnvelopeSchema = z.object({
       payload: z.record(z.string(), z.unknown()),
     })
     .optional(),
+  /** Opaque adapter-managed routing/reply metadata persisted in `channel_bindings.meta` across Hub restarts. */
+  channelMeta: z.record(z.string(), z.unknown()).optional(),
   timestamp: z.number().int().positive(),
 });
 export type InboundEnvelope = z.infer<typeof InboundEnvelopeSchema>;
@@ -64,5 +66,7 @@ export const OutboundResponseSchema = z.object({
   actions: z.array(OutboundActionSchema).optional(),
   editMessageId: z.string().optional(),
   isFinal: z.boolean().optional(),
+  /** Opaque adapter-managed routing/reply metadata restored from `channel_bindings.meta`. */
+  channelMeta: z.record(z.string(), z.unknown()).optional(),
 });
 export type OutboundResponse = z.infer<typeof OutboundResponseSchema>;

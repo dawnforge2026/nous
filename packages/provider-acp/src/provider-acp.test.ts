@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,6 +14,7 @@ import {
   buildCodexAcpLaunchConfig,
   buildCrossProviderHandoffPrompt,
   discoverInstalledAcpProviders,
+  normalizeAcpUsage,
   normalizeAgyAppDataDir,
   resolveDirectExecutable,
   sanitizeAgentEnv,
@@ -462,4 +465,146 @@ describe("@nous/provider-acp", () => {
       await slowConfigAdapter.dispose();
     }
   }, 30_000);
+
+  it("PR #15 P0-2/P1-2/P2-2: normalizes ACP usage across providers, wires agy bypass flag, and builds multimodal image/resource_link ContentBlocks", async () => {
+    // 1. P1-2: Usage normalization across agy-acp (Gemini), codex-acp (OpenAI), and claude-acp (Anthropic)
+    // agy-acp with explicit totalTokens = 311,573 + output 12,000 = 323,573 (inputTokens was uncached 155,396, cached 156,177)
+    const agyWithTotal = normalizeAcpUsage(
+      { inputTokens: 155_396, cachedReadTokens: 156_177, outputTokens: 12_000, totalTokens: 323_573 },
+      "agy-acp",
+    );
+    expect(agyWithTotal).toEqual({
+      inputTokens: 311_573,
+      uncachedInputTokens: 155_396,
+      cachedTokens: 156_177,
+      outputTokens: 12_000,
+    });
+
+    // agy-acp WITHOUT totalTokens: cached > input proves uncached inputTokens semantics
+    const agyWithoutTotal = normalizeAcpUsage(
+      { inputTokens: 1000, cachedTokens: 3000, outputTokens: 200 },
+      "agy-acp",
+    );
+    expect(agyWithoutTotal).toEqual({
+      inputTokens: 4000,
+      uncachedInputTokens: 1000,
+      cachedTokens: 3000,
+      outputTokens: 200,
+    });
+
+    // claude-acp (Anthropic): input_tokens is uncached, total = input + cache_read
+    const claudeUsage = normalizeAcpUsage(
+      { input_tokens: 2000, cache_read_input_tokens: 500, output_tokens: 150 },
+      "claude-acp",
+    );
+    expect(claudeUsage).toEqual({
+      inputTokens: 2500,
+      uncachedInputTokens: 2000,
+      cachedTokens: 500,
+      outputTokens: 150,
+    });
+
+    // codex-acp (OpenAI): inputTokens is already inclusive of cachedTokens
+    const codexUsage = normalizeAcpUsage(
+      { inputTokens: 10_000, cachedTokens: 6_500, outputTokens: 1_200, totalTokens: 11_200 },
+      "codex-acp",
+    );
+    expect(codexUsage).toEqual({
+      inputTokens: 10_000,
+      uncachedInputTokens: 3_500,
+      cachedTokens: 6_500,
+      outputTokens: 1_200,
+    });
+
+    // 2. P0-2: agy-acp launcher adds --dangerously-skip-permissions ONLY in bypass mode (deduplicated)
+    const agyBypass = buildAgyAcpLaunchConfig({
+      executable: "/usr/local/bin/agy",
+      acpPermissionPolicy: "bypass",
+    });
+    expect(agyBypass.args).toContain("--dangerously-skip-permissions");
+    expect(agyBypass.acpPermissionPolicy).toBe("bypass");
+
+    const agyAutoL1 = buildAgyAcpLaunchConfig({
+      executable: "/usr/local/bin/agy",
+      acpPermissionPolicy: "auto_l1",
+    });
+    expect(agyAutoL1.args).not.toContain("--dangerously-skip-permissions");
+
+    const discoveredBypass = discoverInstalledAcpProviders({
+      acpPermissionPolicy: "bypass",
+      lookupExecutable: (name) => (name === "agy" ? "/opt/bin/agy" : null),
+    });
+    expect(discoveredBypass[0]?.args).toContain("--dangerously-skip-permissions");
+
+    // 3. P2-2: Multimodal artifacts -> ACP `image` (base64 + SHA-256 verified) & `resource_link` ContentBlocks
+    const pngBytes = Buffer.from("fake-png-binary-content-for-multimodal-test");
+    const pngSha = createHash("sha256").update(pngBytes).digest("hex");
+    const pdfBytes = Buffer.from("%PDF-1.4 sample");
+    const pdfSha = createHash("sha256").update(pdfBytes).digest("hex");
+
+    const server = createServer((req, res) => {
+      if (req.url === "/img.png") {
+        res.writeHead(200, { "content-type": "image/png" });
+        res.end(pngBytes);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const addr = server.address() as { port: number };
+    const tsxCli = require.resolve("tsx/cli");
+
+    const adapter = new AcpProviderAdapter({
+      id: "mock-acp-mm",
+      command: process.execPath,
+      args: [tsxCli, MOCK_AGENT],
+    });
+    try {
+      const res = await adapter.runTurn({
+        runId: "run-mm-1",
+        cwd: process.cwd(),
+        prompt: "[INSPECT_PROMPT] Analyze this screenshot and spec.",
+        artifacts: [
+          {
+            artifactId: "art_img_1",
+            mime: "image/png",
+            byteSize: pngBytes.byteLength,
+            sha256: pngSha,
+            filename: "screenshot.png",
+            downloadUrl: `http://127.0.0.1:${addr.port}/img.png`,
+          },
+          {
+            artifactId: "art_pdf_1",
+            mime: "application/pdf",
+            byteSize: pdfBytes.byteLength,
+            sha256: pdfSha,
+            filename: "spec.pdf",
+            downloadUrl: `http://127.0.0.1:${addr.port}/spec.pdf`,
+          },
+        ],
+        onEvent: () => undefined,
+      });
+
+      const inspected = JSON.parse(res.finalText) as {
+        blocks: Array<{ type: string; mimeType?: string; dataLength?: number; name?: string }>;
+      };
+      expect(inspected.blocks.some((b) => b.type === "text")).toBe(true);
+      const imgBlock = inspected.blocks.find((b) => b.type === "image");
+      expect(imgBlock).toMatchObject({
+        type: "image",
+        mimeType: "image/png",
+        dataLength: pngBytes.toString("base64").length,
+      });
+      const pdfBlock = inspected.blocks.find((b) => b.type === "resource_link");
+      expect(pdfBlock).toMatchObject({
+        type: "resource_link",
+        name: "spec.pdf",
+        mimeType: "application/pdf",
+      });
+    } finally {
+      await adapter.dispose();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  }, 25_000);
 });

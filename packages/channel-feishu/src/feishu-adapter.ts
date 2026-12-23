@@ -640,6 +640,38 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     }
   }
 
+  public hydrateBindings(
+    bindings: Array<{ externalKey: string; meta: Record<string, unknown> }>,
+  ): void {
+    for (const b of bindings) {
+      const meta = b.meta;
+      const chatId =
+        typeof meta.conversationKey === "string" && meta.conversationKey
+          ? meta.conversationKey
+          : b.externalKey.split("::")[0];
+      const threadKey = typeof meta.threadKey === "string" ? meta.threadKey : undefined;
+      const cm =
+        meta.channelMeta && typeof meta.channelMeta === "object"
+          ? (meta.channelMeta as Record<string, unknown>)
+          : null;
+      const replyMessageId =
+        typeof cm?.replyMessageId === "string"
+          ? cm.replyMessageId
+          : typeof meta.replyMessageId === "string"
+            ? meta.replyMessageId
+            : undefined;
+      const replyInThread =
+        typeof cm?.replyInThread === "boolean"
+          ? cm.replyInThread
+          : typeof meta.replyInThread === "boolean"
+            ? meta.replyInThread
+            : false;
+      if (chatId && threadKey && replyMessageId) {
+        this.rememberThreadReplyTarget(chatId, threadKey, replyMessageId, replyInThread);
+      }
+    }
+  }
+
   private rememberThreadReplyTarget(
     chatId: string,
     threadKey: string | undefined,
@@ -663,6 +695,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
   private resolveOutboundReplyTarget(
     chatId: string,
     threadKey: string | undefined,
+    channelMeta?: Record<string, unknown>,
   ): { replyToMessageId?: string; replyInThread: boolean } {
     if (!threadKey) {
       return { replyToMessageId: undefined, replyInThread: false };
@@ -673,6 +706,19 @@ export class FeishuChannelAdapter implements ChannelAdapter {
         replyToMessageId: mapped.replyMessageId,
         replyInThread: mapped.replyInThread,
       };
+    }
+    // Restore persisted thread reply anchor from channel_bindings.meta (survives Hub restarts!)
+    if (channelMeta) {
+      const persistedId =
+        typeof channelMeta.replyMessageId === "string" ? channelMeta.replyMessageId : undefined;
+      const persistedInThread = Boolean(channelMeta.replyInThread);
+      if (persistedId && !persistedId.startsWith("omt_")) {
+        this.rememberThreadReplyTarget(chatId, threadKey, persistedId, persistedInThread);
+        return {
+          replyToMessageId: persistedId,
+          replyInThread: persistedInThread,
+        };
+      }
     }
     // Never pass Feishu topic ID (`omt_...`) as `message_id` to `im.message.reply` (triggers 230001).
     if (threadKey.startsWith("omt_")) {
@@ -702,6 +748,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     const { replyToMessageId, replyInThread } = this.resolveOutboundReplyTarget(
       res.conversationKey,
       res.threadKey,
+      res.channelMeta,
     );
 
     // Upload outbound image artifacts if bridge & transport support it
@@ -852,12 +899,18 @@ export class FeishuChannelAdapter implements ChannelAdapter {
 
     const threadKey = evt.threadId ?? evt.rootId ?? evt.parentId;
     const replyTargetMessageId = evt.rootId ?? evt.parentId ?? evt.messageId;
+    const replyInThread = Boolean(evt.threadId || evt.rootId);
     this.rememberThreadReplyTarget(
       evt.chatId,
       threadKey,
       replyTargetMessageId,
-      Boolean(evt.threadId || evt.rootId),
+      replyInThread,
     );
+
+    const channelMeta =
+      threadKey && replyTargetMessageId && !replyTargetMessageId.startsWith("omt_")
+        ? { replyMessageId: replyTargetMessageId, replyInThread }
+        : undefined;
 
     const envelope: InboundEnvelope = {
       channelId: this.id,
@@ -871,6 +924,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       },
       text,
       attachments,
+      ...(channelMeta ? { channelMeta } : {}),
       timestamp: evt.createTimeMs ?? Date.now(),
     };
 
@@ -924,6 +978,11 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       this.rememberThreadReplyTarget(evt.chatId, evt.threadId, evt.messageId, true);
     }
 
+    const cardChannelMeta =
+      evt.threadId && evt.messageId && !evt.messageId.startsWith("omt_")
+        ? { replyMessageId: evt.messageId, replyInThread: true }
+        : undefined;
+
     await this.onInbound({
       channelId: this.id,
       idempotencyKey: evt.callbackId,
@@ -940,6 +999,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
         actionId,
         payload: evt.actionValue,
       },
+      ...(cardChannelMeta ? { channelMeta: cardChannelMeta } : {}),
       timestamp: Date.now(),
     });
   }

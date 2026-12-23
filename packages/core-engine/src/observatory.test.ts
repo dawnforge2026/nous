@@ -88,4 +88,69 @@ describe("@nous/core-engine Native Observatory", () => {
 
     coreDb.close();
   });
+
+  it("PR #15 P1-2: computes accurate cacheHitRatio even for legacy pre-v0.5.4 rows where cached > input (uncached) and normalizes incoming usage events", () => {
+    const coreDb = new CoreDatabase(":memory:");
+    const orch = new CoreOrchestrator(coreDb, new CoreEventBus());
+
+    orch.upsertNode({
+      id: "node-agy",
+      name: "agy-node",
+      platform: "darwin",
+      arch: "arm64",
+      publicKey: "pk-agy",
+      capabilities: {
+        acpProviders: ["agy-acp"],
+        herdrCore: false,
+        agentBrowser: false,
+        osSandbox: "seatbelt",
+        cow: "apfs",
+      },
+      allowedRoots: [],
+      status: "online",
+    });
+    const bot = orch.createBot({
+      name: "agy-bot",
+      defaultNodeId: "node-agy",
+      defaultProvider: "agy-acp",
+      defaultModel: "gemini-2.5-pro",
+      homeDir: "/tmp",
+    });
+
+    // 1. Legacy pre-v0.5.4 session row where total_input_tokens stored uncached (155,396) < total_cached_tokens (156,177)
+    const legacySess = orch.createSession({ botId: bot.id });
+    coreDb.db
+      .prepare(
+        "UPDATE sessions SET total_input_tokens = ?, total_cached_tokens = ?, total_output_tokens = ? WHERE id = ?",
+      )
+      .run(155_396, 156_177, 12_000, legacySess.id);
+
+    const legacyOverview = orch.getObservatoryOverview();
+    expect(legacyOverview.tokens.totalInput).toBe(311_573); // 155,396 + 156,177
+    expect(legacyOverview.tokens.totalCached).toBe(156_177);
+    expect(legacyOverview.tokens.cacheHitRatio).toBeCloseTo(156_177 / 311_573, 4);
+    expect(legacyOverview.tokens.cacheHitRatio).toBeLessThan(0.55);
+
+    // 2. New turn ingesting unnormalized usage event (cachedTokens > inputTokens) normalizes inputTokens to total
+    const freshSess = orch.createSession({ botId: bot.id });
+    const turn = orch.submitTurn({
+      callerId: "test",
+      requestId: "usage-norm-1",
+      sessionId: freshSess.id,
+      cwd: "/tmp",
+      userPrompt: "Normalize usage",
+    });
+    orch.ingestTurnEvent({
+      sessionId: freshSess.id,
+      runId: turn.runId,
+      generation: turn.generation,
+      event: { type: "usage", inputTokens: 1_000, cachedTokens: 3_000, outputTokens: 200 },
+    });
+    const updatedSess = orch.getSession(freshSess.id)!;
+    expect(updatedSess.totalInputTokens).toBe(4_000);
+    expect(updatedSess.totalCachedTokens).toBe(3_000);
+    expect(updatedSess.lastTurnInputTokens).toBe(4_000);
+
+    coreDb.close();
+  });
 });

@@ -29,6 +29,7 @@ export interface SessionSummary {
   id: string;
   botId: string;
   nodeId: string;
+  title?: string | null;
   provider: string;
   model: string;
   effort: string;
@@ -40,6 +41,34 @@ export interface SessionSummary {
   totalOutputTokens: number;
   createdAt: number;
   updatedAt: number;
+}
+
+/**
+ * Coalesces rapid burst triggers (e.g. durable WS events during multi-tool turns)
+ * into a single invocation after `delayMs` of quiet, preventing HTTP refresh storms.
+ */
+export function createDebouncedScheduler(
+  fn: () => void,
+  delayMs = 250,
+): { schedule: () => void; cancel: () => void } {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return {
+    schedule() {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+      timer = setTimeout(() => {
+        timer = null;
+        fn();
+      }, delayMs);
+    },
+    cancel() {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+  };
 }
 
 export interface DurableEventRecord {

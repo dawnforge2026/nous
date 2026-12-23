@@ -1,6 +1,8 @@
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
+import { McpServerConfigSchema } from "./knowledge.js";
+import { AcpPermissionPolicySchema } from "./policy.js";
 
 export const ProfileNameSchema = z
   .string()
@@ -36,6 +38,8 @@ export const ProfileProviderConfigSchema = z.object({
   /** Optional isolated data directories (used by agy-acp launcher). */
   appDataDir: z.string().min(1).optional(),
   geminiDir: z.string().min(1).optional(),
+  /** Optional per-provider override for ACP permission handling (`auto_l1` | `strict_ask` | `bypass`). */
+  acpPermissionPolicy: AcpPermissionPolicySchema.optional(),
 });
 export type ProfileProviderConfig = z.infer<typeof ProfileProviderConfigSchema>;
 
@@ -80,6 +84,8 @@ export const NousProfileConfigSchema = z.object({
     publicBaseUrl: z.string().url().optional(),
     /** Default OS-level sandbox wrapping for ACP turns (defaults to false; ACP CLIs manage internal sandboxes and require LLM API network access). */
     defaultUseSandbox: z.boolean().default(false),
+    /** Optional static external MCP servers injected into turns alongside the Hub's built-in `nous-hub` MCP server. */
+    mcpServers: z.array(McpServerConfigSchema).default([]),
     webDistDir: z.string().min(1).optional(),
     allowedOrigins: z.array(z.string().min(1)).default([]),
   }),
@@ -92,6 +98,12 @@ export const NousProfileConfigSchema = z.object({
     allowedRoots: z.array(z.string().min(1)).default([]),
     /** Extra sandbox allowlists merged when a turn explicitly enables useSandbox=true. */
     sandbox: NodeSandboxPolicySchema.default({ allowedDomains: [], allowWriteDirs: [] }),
+    /** Default Node-level ACP permission policy (`auto_l1` | `strict_ask` | `bypass`). */
+    acpPermissionPolicy: AcpPermissionPolicySchema.default("auto_l1"),
+    /** Optional additional high-risk shell patterns that trigger L2 approval under `auto_l1`. */
+    l2CommandPatterns: z.array(z.string().min(1)).default([]),
+    /** Optional machine-local static MCP servers merged into ACP turns on this Node. */
+    mcpServers: z.array(McpServerConfigSchema).default([]),
     providers: z.array(ProfileProviderConfigSchema).default([]),
   }),
   paths: NousProfilePathsSchema,

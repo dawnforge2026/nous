@@ -51,7 +51,7 @@ export function buildDeterministicContinuityBrief(params: {
       if (txt && !isSilentNoReply(txt)) {
         turns.push(`T${evt.turnIndex} [ASSISTANT]: ${txt.slice(0, 220)}`);
       }
-    } else if (evt.kind === "tool_start" && typeof p.name === "string") {
+    } else if ((evt.kind === "tool_call" || evt.kind === "tool_start") && typeof p.name === "string") {
       toolNotes.push(`T${evt.turnIndex} tool=${p.name}`);
     }
   }
