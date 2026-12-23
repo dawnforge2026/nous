@@ -421,6 +421,7 @@ export class ChannelGateway {
           conversationKey: env.conversationKey,
           threadKey: env.threadKey,
           markdown: msg,
+          ...(env.channelMeta ? { channelMeta: env.channelMeta } : {}),
         });
       }
     }

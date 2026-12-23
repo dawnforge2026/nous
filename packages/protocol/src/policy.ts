@@ -3,6 +3,9 @@ import { z } from "zod";
 export const PermissionLevelSchema = z.enum(["L0", "L1", "L2"]);
 export type PermissionLevel = z.infer<typeof PermissionLevelSchema>;
 
+export const AcpPermissionPolicySchema = z.enum(["auto_l1", "strict_ask", "bypass"]);
+export type AcpPermissionPolicy = z.infer<typeof AcpPermissionPolicySchema>;
+
 export const ApprovalDecisionSchema = z.enum(["allow_once", "allow_session", "reject"]);
 export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
 

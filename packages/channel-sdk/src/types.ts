@@ -11,6 +11,8 @@ export interface ChannelAdapter {
   stop(): Promise<void>;
   send(res: OutboundResponse): Promise<{ externalMessageId: string }>;
   recall?(externalMessageId: string): Promise<void>;
+  /** Optional startup hook allowing adapters to restore persisted opaque `channel_bindings.meta` entries across Hub restarts. */
+  hydrateBindings?(bindings: Array<{ externalKey: string; meta: Record<string, unknown> }>): void;
 }
 
 export interface ArtifactUploadResult {

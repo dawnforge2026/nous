@@ -15,7 +15,12 @@ import {
 } from "./browser.js";
 import { CanonicalTurnEventSchema } from "./events.js";
 import { McpServerConfigSchema } from "./knowledge.js";
-import { ApprovalRequestSchema, ApprovalResolutionSchema, PermissionLevelSchema } from "./policy.js";
+import {
+  AcpPermissionPolicySchema,
+  ApprovalRequestSchema,
+  ApprovalResolutionSchema,
+  PermissionLevelSchema,
+} from "./policy.js";
 
 export const WirePrioritySchema = z.enum(["control", "normal", "stream"]);
 export type WirePriority = z.infer<typeof WirePrioritySchema>;
@@ -67,6 +72,8 @@ export const RunTurnParamsSchema = z.object({
   userPrompt: z.string(),
   artifacts: z.array(ArtifactRefSchema).default([]),
   permissionLevel: PermissionLevelSchema.default("L1"),
+  /** Optional per-Bot/per-turn ACP permission policy override (`auto_l1` | `strict_ask` | `bypass`). */
+  acpPermissionPolicy: AcpPermissionPolicySchema.optional(),
   useSandbox: z.boolean().default(false),
   allowedDomains: z.array(z.string()).default([]),
   mcpServers: z.array(McpServerConfigSchema).default([]),

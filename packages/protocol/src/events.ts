@@ -31,7 +31,10 @@ export const CanonicalTurnEventSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     type: z.literal("usage"),
+    /** Canonical total input tokens (inclusive of cachedTokens). */
     inputTokens: z.number().int().nonnegative(),
+    /** Optional uncached/incremental input tokens (inputTokens - cachedTokens). */
+    uncachedInputTokens: z.number().int().nonnegative().optional(),
     cachedTokens: z.number().int().nonnegative(),
     outputTokens: z.number().int().nonnegative(),
   }),

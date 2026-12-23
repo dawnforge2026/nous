@@ -77,17 +77,24 @@ export interface ApplyDraftResult {
   botBlueprint?: ParsedBotBlueprint;
 }
 
+export const DEFAULT_TURN_CONTEXT_SOFT_CAP_BYTES = 32 * 1024;
+
 export interface CompiledKnowledgeContext {
   soulMd: string;
   invariantsMd: string;
   invariants: InvariantEntry[];
   skillIndex: SkillIndexEntry[];
   systemPromptSection: string;
+  byteSize: number;
+  truncated: boolean;
+  warnings: string[];
 }
 
 export interface KnowledgeRegistryOptions {
   /** Optional read-only external skill directories (e.g. `~/.agents/skills`) scanned into the skill pool. */
   externalSkillDirs?: string[];
+  /** Soft byte budget for `compileTurnContext().systemPromptSection` (default 32 KB). */
+  maxTurnContextBytes?: number;
 }
 
 const SAFE_BOT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -200,10 +207,15 @@ export function parseBotBlueprintDraft(draft: SkillDraft): ParsedBotBlueprint {
 export class KnowledgeRegistry {
   public readonly rootDir: string;
   private readonly externalSkillDirs: string[];
+  private readonly maxTurnContextBytes: number;
 
   constructor(rootDir: string, opts: KnowledgeRegistryOptions = {}) {
     this.rootDir = resolve(rootDir);
     this.externalSkillDirs = (opts.externalSkillDirs ?? []).map((d) => resolve(d));
+    this.maxTurnContextBytes = Math.max(
+      1024,
+      opts.maxTurnContextBytes ?? DEFAULT_TURN_CONTEXT_SOFT_CAP_BYTES,
+    );
   }
 
   public async init(opts: { soulMd?: string; invariantsMd?: string } = {}): Promise<void> {
@@ -486,23 +498,21 @@ export class KnowledgeRegistry {
 
   /**
    * Compiles the isolated per-Bot L1 (SOUL.md) + L2 (merged INVARIANTS.md) + L3 (filtered skill index) prompt block.
+   * Level-1 Skill Index NEVER inlines `references/*.md` file paths — only emits `name`, compact `description`,
+   * and reference count (models inspect full `references[]` on demand via `nous_knowledge_load_skill`).
+   * Enforces a soft byte budget (default 32 KB) with observable warnings when exceeded.
    */
-  public compileTurnContext(target?: BotKnowledgeTarget): CompiledKnowledgeContext {
+  public compileTurnContext(
+    target?: BotKnowledgeTarget,
+    opts?: { maxBytes?: number },
+  ): CompiledKnowledgeContext {
     const soulMd = this.readSoul(target);
     const { markdown: invariantsMd, entries: invariants } = this.readInvariants(target);
     const skillIndex = this.listSkillIndex(target);
+    const maxBytes = Math.max(1024, opts?.maxBytes ?? this.maxTurnContextBytes);
+    const warnings: string[] = [];
 
-    const indexLines =
-      skillIndex.length > 0
-        ? skillIndex
-            .map((s) => {
-              const refHint = s.references?.length ? ` [refs: ${s.references.join(", ")}]` : "";
-              return `- \`${s.name}\`: ${s.description} (${s.path})${refHint}`;
-            })
-            .join("\n")
-        : "_(no skills enabled)_";
-
-    const systemPromptSection = [
+    const headerLines = [
       "## L1 · Soul",
       soulMd.trim(),
       "",
@@ -510,8 +520,65 @@ export class KnowledgeRegistry {
       invariantsMd.trim(),
       "",
       "## L3 · Available Skills (Load on Demand)",
-      indexLines,
-    ].join("\n");
+    ];
+    const headerBlock = headerLines.join("\n");
+
+    const renderedSkillLines = skillIndex.map((s) => {
+      const refCount = s.referenceCount ?? s.references?.length ?? 0;
+      const refHint =
+        refCount > 0
+          ? ` (${refCount} ${refCount === 1 ? "reference" : "references"}; load via nous_knowledge_load_skill)`
+          : "";
+      const compactDesc =
+        s.description.length > 240 ? `${s.description.slice(0, 237)}...` : s.description;
+      return `- \`${s.name}\`: ${compactDesc}${refHint}`;
+    });
+
+    let truncated = false;
+    let bodyLines: string[];
+
+    if (renderedSkillLines.length === 0) {
+      bodyLines = ["_(no skills enabled)_"];
+    } else {
+      const fullSection = `${headerBlock}\n${renderedSkillLines.join("\n")}`;
+      const fullBytes = Buffer.byteLength(fullSection, "utf-8");
+      if (fullBytes <= maxBytes) {
+        bodyLines = renderedSkillLines;
+      } else {
+        truncated = true;
+        const headerBytes = Buffer.byteLength(`${headerBlock}\n`, "utf-8");
+        const reserveFooterBytes = 160;
+        const kept: string[] = [];
+        let usedBytes = headerBytes;
+
+        for (const line of renderedSkillLines) {
+          const lineBytes = Buffer.byteLength(`${line}\n`, "utf-8");
+          if (usedBytes + lineBytes + reserveFooterBytes <= maxBytes) {
+            kept.push(line);
+            usedBytes += lineBytes;
+          } else {
+            break;
+          }
+        }
+
+        const omitted = renderedSkillLines.length - kept.length;
+        kept.push(
+          `- _(${omitted} more ${omitted === 1 ? "skill" : "skills"} omitted to stay within ${maxBytes}-byte context budget; call nous_knowledge_search to discover them)_`,
+        );
+        bodyLines = kept;
+        warnings.push(
+          `Turn context (${fullBytes} bytes) exceeded soft cap (${maxBytes} bytes); omitted ${omitted} of ${renderedSkillLines.length} skill index entries.`,
+        );
+      }
+    }
+
+    const systemPromptSection = `${headerBlock}\n${bodyLines.join("\n")}`;
+    const byteSize = Buffer.byteLength(systemPromptSection, "utf-8");
+    if (byteSize > maxBytes && !truncated) {
+      warnings.push(
+        `Turn context (${byteSize} bytes) exceeded soft cap (${maxBytes} bytes) from L1 SOUL + L2 INVARIANTS alone.`,
+      );
+    }
 
     return {
       soulMd,
@@ -519,6 +586,9 @@ export class KnowledgeRegistry {
       invariants,
       skillIndex,
       systemPromptSection,
+      byteSize,
+      truncated,
+      warnings,
     };
   }
 

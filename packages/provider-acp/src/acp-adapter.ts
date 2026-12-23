@@ -9,7 +9,9 @@ import {
   type SandboxSpec,
 } from "@nous/node-runtimes";
 import type {
+  AcpPermissionPolicy,
   ApprovalDecision,
+  ArtifactRef,
   CanonicalTurnEvent,
   EffortLevel,
   McpServerConfig,
@@ -25,6 +27,8 @@ export interface AcpServerLaunchConfig {
   extraEnv?: Record<string, string>;
   /** Provider-specific writable state/auth dirs merged when explicit OS sandboxing (`useSandbox: true`) is enabled. */
   sandboxAllowWriteDirs?: string[];
+  /** Optional provider-level ACP permission policy (`auto_l1` | `strict_ask` | `bypass`). */
+  acpPermissionPolicy?: AcpPermissionPolicy;
   /** Codex cold-start takes 10-15s; Phase 0 locked default >= 35s. */
   initializeTimeoutMs?: number;
   /** Idle timeout before a warm pooled ACP child process is evicted (default 5 min). */
@@ -49,6 +53,7 @@ export interface AcpRunTurnOptions {
   model?: string;
   effort?: EffortLevel;
   nativeSessionRef?: string;
+  artifacts?: ArtifactRef[];
   sandbox?: SandboxSpec | null;
   mcpServers?: McpServerConfig[];
   onEvent: (event: CanonicalTurnEvent) => void;
@@ -57,7 +62,10 @@ export interface AcpRunTurnOptions {
 }
 
 export interface AcpUsageMetrics {
+  /** Canonical total input tokens (inclusive of cachedTokens). */
   inputTokens: number;
+  /** Uncached/incremental input tokens (inputTokens - cachedTokens). */
+  uncachedInputTokens?: number;
   cachedTokens: number;
   outputTokens: number;
 }
@@ -102,6 +110,7 @@ interface WarmProcessEntry {
   supportsNativeSystemPrompt: boolean;
   supportsSessionResumeMethod: boolean;
   supportsSessionLoadMethod: boolean;
+  supportsImagePrompt: boolean;
   stderrBuf: string;
   knownSessions: Set<string>;
   sessionConfigOptions: Map<string, acp.SessionConfigOption[]>;
@@ -124,6 +133,8 @@ const DEFAULT_CAPABILITIES: ProviderCapabilities = {
   supportsNativeRollback: false,
   supportsMcpOverAcp: false,
 };
+
+const MAX_INLINE_IMAGE_ARTIFACT_BYTES = 10 * 1024 * 1024;
 
 export function extractHonestCapabilities(init: acp.InitializeResponse): ProviderCapabilities {
   const caps = init.agentCapabilities as Record<string, unknown> | undefined;
@@ -211,53 +222,159 @@ function computePoolKey(providerId: string, cwd: string, sandbox: SandboxSpec | 
   return `${providerId}:${digest}`;
 }
 
-function parseUsageObject(raw: unknown): AcpUsageMetrics | null {
+function readNum(obj: Record<string, unknown>, keys: string[]): number | null {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "number" && Number.isFinite(v)) {
+      return v;
+    }
+  }
+  return null;
+}
+
+/**
+ * Normalizes provider-specific ACP token usage payloads across `agy-acp` (Gemini), `codex-acp` (OpenAI),
+ * and `claude-acp` (Anthropic) into canonical Nous semantics where:
+ * - `inputTokens` = total input tokens (inclusive of cached read tokens, always `>= cachedTokens`)
+ * - `uncachedInputTokens` = non-cached incremental input tokens
+ * - `cachedTokens` = cache read tokens (`cacheHitRatio = cachedTokens / inputTokens` is exact across all providers)
+ */
+export function normalizeAcpUsage(raw: unknown, providerId?: string): AcpUsageMetrics | null {
   if (!raw || typeof raw !== "object") return null;
   const u = raw as Record<string, unknown>;
-  const inputRaw =
-    typeof u.inputTokens === "number"
-      ? u.inputTokens
-      : typeof u.input_tokens === "number"
-        ? u.input_tokens
-        : typeof u.used === "number"
-          ? u.used
-          : null;
-  const outputRaw =
-    typeof u.outputTokens === "number"
-      ? u.outputTokens
-      : typeof u.output_tokens === "number"
-        ? u.output_tokens
-        : null;
-  const cachedRaw =
-    typeof u.cachedReadTokens === "number"
-      ? u.cachedReadTokens
-      : typeof u.cachedTokens === "number"
-        ? u.cachedTokens
-        : typeof u.cached_read_tokens === "number"
-          ? u.cached_read_tokens
-          : typeof u.cached_tokens === "number"
-            ? u.cached_tokens
-            : 0;
+
+  const explicitUncached = readNum(u, ["uncachedInputTokens", "uncached_input_tokens"]);
+  const rawInput = readNum(u, ["inputTokens", "input_tokens", "used"]);
+  const inputRaw = rawInput ?? explicitUncached;
+  const outputRaw = readNum(u, ["outputTokens", "output_tokens"]);
+  const cachedReadRaw =
+    readNum(u, [
+      "cachedReadTokens",
+      "cachedTokens",
+      "cached_read_tokens",
+      "cached_tokens",
+      "cache_read_input_tokens",
+    ]) ?? 0;
+  const cachedWriteRaw =
+    readNum(u, ["cachedWriteTokens", "cached_write_tokens", "cache_creation_input_tokens"]) ?? 0;
+  const thoughtRaw = readNum(u, ["thoughtTokens", "thought_tokens", "reasoningTokens", "reasoning_tokens"]) ?? 0;
+  const totalRaw = readNum(u, ["totalTokens", "total_tokens"]);
 
   if (inputRaw === null && outputRaw === null) return null;
+
+  const input = Math.max(0, Math.trunc(inputRaw ?? 0));
+  const output = Math.max(0, Math.trunc(outputRaw ?? 0));
+  const cachedRead = Math.max(0, Math.trunc(cachedReadRaw));
+  const cachedWrite = Math.max(0, Math.trunc(cachedWriteRaw));
+  const thought = Math.max(0, Math.trunc(thoughtRaw));
+
+  let inputIsExclusive: boolean;
+  if (explicitUncached !== null && rawInput === null) {
+    inputIsExclusive = true;
+  } else if ("cache_read_input_tokens" in u || "cache_creation_input_tokens" in u) {
+    // Anthropic wire schema always reports input_tokens as uncached incremental tokens
+    inputIsExclusive = true;
+  } else if (totalRaw !== null && totalRaw > 0 && (cachedRead > 0 || cachedWrite > 0)) {
+    // Exact arithmetic check against ACP Usage.totalTokens eliminates ambiguity across providers
+    const total = Math.max(0, Math.trunc(totalRaw));
+    const exclusiveSum = input + cachedRead + cachedWrite + output + thought;
+    const inclusiveSum = input + output + thought;
+    const exclusiveDiff = Math.abs(exclusiveSum - total);
+    const inclusiveDiff = Math.abs(inclusiveSum - total);
+    if (exclusiveDiff < inclusiveDiff) {
+      inputIsExclusive = true;
+    } else if (inclusiveDiff < exclusiveDiff) {
+      inputIsExclusive = false;
+    } else {
+      inputIsExclusive = cachedRead > input || /^(?:agy|gemini|claude|anthropic)/i.test(providerId ?? "");
+    }
+  } else if (cachedRead > input) {
+    // Mathematically impossible for inclusive inputTokens to be smaller than cachedReadTokens
+    inputIsExclusive = true;
+  } else {
+    inputIsExclusive = /^(?:agy|gemini|claude|anthropic)/i.test(providerId ?? "");
+  }
+
+  const totalInput = inputIsExclusive
+    ? input + cachedRead + cachedWrite
+    : Math.max(input, cachedRead);
+  const uncachedInput = inputIsExclusive ? input : Math.max(0, totalInput - cachedRead);
+
   return {
-    inputTokens: Math.max(0, Math.trunc(inputRaw ?? 0)),
-    cachedTokens: Math.max(0, Math.trunc(cachedRaw)),
-    outputTokens: Math.max(0, Math.trunc(outputRaw ?? 0)),
+    inputTokens: totalInput,
+    uncachedInputTokens: uncachedInput,
+    cachedTokens: cachedRead,
+    outputTokens: output,
   };
 }
 
 function extractTurnUsage(
   promptRes: acp.PromptResponse,
   lastUsageUpdate: AcpUsageMetrics | null,
+  providerId?: string,
 ): AcpUsageMetrics | null {
   const asAny = promptRes as Record<string, unknown>;
-  const direct = parseUsageObject(asAny.usage);
+  const direct = normalizeAcpUsage(asAny.usage, providerId);
   if (direct) return direct;
   const meta = asAny._meta as Record<string, unknown> | undefined;
-  const metaUsage = parseUsageObject(meta?.usage ?? meta);
+  const metaUsage = normalizeAcpUsage(meta?.usage ?? meta, providerId);
   if (metaUsage) return metaUsage;
   return lastUsageUpdate;
+}
+
+/**
+ * Builds ACP `ContentBlock[]` for `session/prompt`, converting image artifacts into native
+ * ACP `image` blocks when the agent advertises `promptCapabilities.image` (fetching over the
+ * signed Hub `downloadUrl` with SHA-256 verification), and falling back to standard ACP
+ * `resource_link` blocks for non-image files or non-image-capable agents.
+ */
+async function buildPromptContentBlocks(
+  effectivePrompt: string,
+  artifacts: ArtifactRef[] | undefined,
+  supportsImagePrompt: boolean,
+): Promise<acp.ContentBlock[]> {
+  const blocks: acp.ContentBlock[] = [{ type: "text", text: effectivePrompt }];
+  if (!artifacts || artifacts.length === 0) return blocks;
+
+  for (const art of artifacts) {
+    const isImage = art.mime.toLowerCase().startsWith("image/");
+    if (
+      supportsImagePrompt &&
+      isImage &&
+      art.downloadUrl &&
+      art.byteSize <= MAX_INLINE_IMAGE_ARTIFACT_BYTES
+    ) {
+      try {
+        const res = await fetch(art.downloadUrl, { signal: AbortSignal.timeout(15_000) });
+        if (res.ok) {
+          const buf = Buffer.from(await res.arrayBuffer());
+          const actualSha = createHash("sha256").update(buf).digest("hex");
+          if (!art.sha256 || actualSha === art.sha256) {
+            blocks.push({
+              type: "image",
+              data: buf.toString("base64"),
+              mimeType: art.mime,
+              uri: art.downloadUrl,
+            });
+            continue;
+          }
+        }
+      } catch {
+        // Fall back gracefully to resource_link so transient fetch failures never abort the turn
+      }
+    }
+
+    if (art.downloadUrl) {
+      blocks.push({
+        type: "resource_link",
+        uri: art.downloadUrl,
+        name: art.filename ?? art.artifactId,
+        mimeType: art.mime,
+      });
+    }
+  }
+
+  return blocks;
 }
 
 /**
@@ -269,7 +386,8 @@ function extractTurnUsage(
  * - Full `systemPrompt` delivery (native `sessionCapabilities.systemPrompt` or first-turn fallback).
  * - Native session resume (`session/resume` / `session/load` / warm in-process reuse).
  * - `model` and `effort` delivery via ACP `session/set_config_option`.
- * - Usage metric extraction (`PromptResponse.usage`, `_meta.usage`, and `usage_update`) -> `usage` event.
+ * - Multimodal `artifacts[]` delivery (`image` / `resource_link` ContentBlocks).
+ * - Provider-normalized usage extraction (`PromptResponse.usage`, `_meta.usage`, `usage_update`) -> `usage` event.
  * - Live mid-turn `steer(runId, text)` (native `session/steer` or queued prompt follow-up).
  */
 export class AcpProviderAdapter {
@@ -299,6 +417,10 @@ export class AcpProviderAdapter {
 
   public get id(): string {
     return this.config.id;
+  }
+
+  public get acpPermissionPolicy(): AcpPermissionPolicy | undefined {
+    return this.config.acpPermissionPolicy;
   }
 
   public get sandboxAllowWriteDirs(): string[] {
@@ -491,10 +613,15 @@ export class AcpProviderAdapter {
       }
 
       try {
+        const promptBlocks = await buildPromptContentBlocks(
+          effectivePrompt,
+          opts.artifacts,
+          entry.supportsImagePrompt,
+        );
         let promptRes = await Promise.race([
           entry.conn.agent.request(acp.methods.agent.session.prompt, {
             sessionId,
-            prompt: [{ type: "text", text: effectivePrompt }],
+            prompt: promptBlocks,
           }),
           cancelGracePromise,
         ]);
@@ -515,11 +642,15 @@ export class AcpProviderAdapter {
           ]);
         }
 
-        const usage = extractTurnUsage(promptRes, turnCtx.lastUsageUpdate) ?? undefined;
+        const usage =
+          extractTurnUsage(promptRes, turnCtx.lastUsageUpdate, this.config.id) ?? undefined;
         if (usage) {
           opts.onEvent({
             type: "usage",
             inputTokens: usage.inputTokens,
+            ...(usage.uncachedInputTokens !== undefined
+              ? { uncachedInputTokens: usage.uncachedInputTokens }
+              : {}),
             cachedTokens: usage.cachedTokens,
             outputTokens: usage.outputTokens,
           });
@@ -757,6 +888,7 @@ export class AcpProviderAdapter {
       supportsNativeSystemPrompt: false,
       supportsSessionResumeMethod: false,
       supportsSessionLoadMethod: false,
+      supportsImagePrompt: false,
       stderrBuf: "",
       knownSessions: new Set(),
       sessionConfigOptions: new Map(),
@@ -850,7 +982,7 @@ export class AcpProviderAdapter {
             }
             break;
           case "usage_update": {
-            const parsed = parseUsageObject(u._meta ?? u);
+            const parsed = normalizeAcpUsage(u._meta ?? u, this.config.id);
             if (parsed) {
               turn.lastUsageUpdate = parsed;
             }
@@ -886,7 +1018,7 @@ export class AcpProviderAdapter {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
           },
-          clientInfo: { name: "nous-node-agent", version: "0.5.3" },
+          clientInfo: { name: "nous-node-agent", version: "0.5.4" },
         }),
         new Promise<never>((_, reject) => {
           initTimer = setTimeout(
@@ -914,10 +1046,12 @@ export class AcpProviderAdapter {
 
       const caps = init.agentCapabilities as Record<string, unknown> | undefined;
       const sessCaps = caps?.sessionCapabilities as Record<string, unknown> | undefined;
+      const promptCaps = caps?.promptCapabilities as Record<string, unknown> | undefined;
       entry.capabilities = extractHonestCapabilities(init);
       entry.supportsNativeSystemPrompt = Boolean(sessCaps?.systemPrompt);
       entry.supportsSessionResumeMethod = Boolean(sessCaps?.resume);
       entry.supportsSessionLoadMethod = Boolean(caps?.loadSession);
+      entry.supportsImagePrompt = Boolean(promptCaps?.image);
 
       this.pool.set(poolKey, entry);
       return entry;

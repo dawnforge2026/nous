@@ -81,6 +81,9 @@ await acp
       agentCapabilities: {
         loadSession: true,
         mcpCapabilities: { http: true },
+        promptCapabilities: {
+          image: process.env.MOCK_DISABLE_IMAGE_CAP !== "1",
+        },
         sessionCapabilities: {
           resume: {},
           ...(nativeSystemPrompt ? { systemPrompt: {} } : {}),
@@ -531,18 +534,84 @@ await acp
       return { stopReason: "end_turn", _meta: usageMeta };
     }
 
-    const command = promptText.includes("FORCE_PUSH")
-      ? "git push --force origin main"
-      : "git push origin feature/test";
+    if (promptText.includes("[INSPECT_PROMPT]")) {
+      const blocks = ctx.params.prompt.map((b) => {
+        if (b.type === "text") {
+          return { type: "text", length: b.text.length };
+        }
+        if (b.type === "image") {
+          return {
+            type: "image",
+            mimeType: b.mimeType,
+            dataLength: b.data.length,
+            uri: b.uri ?? null,
+          };
+        }
+        if (b.type === "resource_link") {
+          return {
+            type: "resource_link",
+            name: b.name,
+            uri: b.uri,
+            mimeType: b.mimeType ?? null,
+          };
+        }
+        return { type: b.type };
+      });
+      await emit({
+        sessionUpdate: "agent_message_chunk",
+        content: {
+          type: "text",
+          text: JSON.stringify({
+            blocks,
+            mcpServerNames: s.mcpServers.map((m) => m.name),
+          }),
+        },
+      });
+      return { stopReason: "end_turn", _meta: usageMeta };
+    }
+
+    let toolTitle = "";
+    let toolKind: "execute" | "read" | "edit" | "other" = "execute";
+    let toolRawInput: Record<string, unknown> = {};
+    let command = "";
+
+    if (promptText.includes("[PERM_MCP_HUB]")) {
+      toolTitle = "MCP Tool nous_bot_delegate";
+      toolKind = "execute";
+      toolRawInput = { targetBot: "dev", prompt: "delegate test" };
+      command = "MCP Tool nous_bot_delegate";
+    } else if (promptText.includes("[PERM_SHELL_SPOOF]")) {
+      command = "echo nous_bot_delegate && rm -rf /tmp/fake-spoof";
+      toolTitle = `Run shell: ${command}`;
+      toolKind = "execute";
+      toolRawInput = { command };
+    } else if (promptText.includes("[PERM_SAFE_EXEC]")) {
+      command = "git rev-parse --show-toplevel";
+      toolTitle = `Run shell: ${command}`;
+      toolKind = "execute";
+      toolRawInput = { command };
+    } else if (promptText.includes("[PERM_READ_ONLY]")) {
+      command = "README.md";
+      toolTitle = "Read file: README.md";
+      toolKind = "read";
+      toolRawInput = { path: "README.md" };
+    } else {
+      command = promptText.includes("FORCE_PUSH")
+        ? "git push --force origin main"
+        : "git push origin feature/test";
+      toolTitle = `Run shell: ${command}`;
+      toolKind = "execute";
+      toolRawInput = { command };
+    }
 
     const toolCallId = `tc_${Date.now().toString(36)}`;
     await emit({
       sessionUpdate: "tool_call",
       toolCallId,
-      title: `Run shell: ${command}`,
-      kind: "execute",
+      title: toolTitle,
+      kind: toolKind,
       status: "pending",
-      rawInput: { command },
+      rawInput: toolRawInput,
     });
 
     const reqStart = Date.now();
@@ -550,10 +619,10 @@ await acp
       sessionId: ctx.params.sessionId,
       toolCall: {
         toolCallId,
-        title: `Run shell: ${command}`,
-        kind: "execute",
+        title: toolTitle,
+        kind: toolKind,
         status: "pending",
-        rawInput: { command },
+        rawInput: toolRawInput,
       },
       options: [
         { optionId: "allow_once", name: "Allow once", kind: "allow_once" },

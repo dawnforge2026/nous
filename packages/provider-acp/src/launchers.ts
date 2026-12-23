@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { basename, posix, resolve, win32 } from "node:path";
 import { findExecutableOnPath, unwrapWindowsCommandShim } from "@nous/node-runtimes";
-import type { ProfileProviderConfig } from "@nous/protocol";
+import type { AcpPermissionPolicy, ProfileProviderConfig } from "@nous/protocol";
 import type { AcpServerLaunchConfig } from "./acp-adapter.js";
 
 export interface ResolvedCommand {
@@ -14,6 +14,7 @@ export interface AgyAcpLauncherOptions {
   executable?: string;
   appDataDir?: string;
   geminiDir?: string;
+  acpPermissionPolicy?: AcpPermissionPolicy;
   permissionArgs?: string[];
   extraArgs?: string[];
   allowlistEnvKeys?: string[];
@@ -25,6 +26,7 @@ export interface AgyAcpLauncherOptions {
 export interface StandardAcpLauncherOptions {
   id?: string;
   executable?: string;
+  acpPermissionPolicy?: AcpPermissionPolicy;
   extraArgs?: string[];
   allowlistEnvKeys?: string[];
   extraEnv?: Record<string, string>;
@@ -36,6 +38,7 @@ export interface DiscoverAcpProvidersOptions {
   extraBinDirs?: string[];
   appDataDir?: string;
   geminiDir?: string;
+  acpPermissionPolicy?: AcpPermissionPolicy;
   customProviders?: Array<AcpServerLaunchConfig | ProfileProviderConfig>;
   /** Override PATH lookup for deterministic unit testing. */
   lookupExecutable?: (name: string, extraDirs?: string[]) => string | null;
@@ -117,7 +120,7 @@ export function resolveDirectExecutable(
 
 /**
  * Builds an ACP launch config for Antigravity (`agy acp`) with optional isolated
- * `--app-data-dir` (strictly relative), `--gemini-dir`, and permission arguments.
+ * `--app-data-dir` (strictly relative), `--gemini-dir`, and permission policy / arguments.
  */
 export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpServerLaunchConfig {
   const rawBin = opts.executable ?? "agy";
@@ -139,6 +142,12 @@ export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpSe
   if (opts.extraArgs?.length) {
     args.push(...opts.extraArgs);
   }
+  if (
+    opts.acpPermissionPolicy === "bypass" &&
+    !args.includes("--dangerously-skip-permissions")
+  ) {
+    args.push("--dangerously-skip-permissions");
+  }
 
   const providerWriteDirs = [
     opts.geminiDir ? resolve(opts.geminiDir) : resolve(homedir(), ".gemini"),
@@ -152,6 +161,7 @@ export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpSe
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_AGY_ENV_ALLOWLIST,
     extraEnv: opts.extraEnv,
     sandboxAllowWriteDirs: providerWriteDirs,
+    ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
     idleTimeoutMs: opts.idleTimeoutMs,
   };
@@ -175,6 +185,7 @@ export function buildCodexAcpLaunchConfig(
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_CODEX_ENV_ALLOWLIST,
     extraEnv: opts.extraEnv,
     sandboxAllowWriteDirs: [codexHome],
+    ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
     idleTimeoutMs: opts.idleTimeoutMs,
   };
@@ -198,6 +209,7 @@ export function buildClaudeAcpLaunchConfig(
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_CLAUDE_ENV_ALLOWLIST,
     extraEnv: opts.extraEnv,
     sandboxAllowWriteDirs: [claudeDir],
+    ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
     idleTimeoutMs: opts.idleTimeoutMs,
   };
@@ -205,11 +217,13 @@ export function buildClaudeAcpLaunchConfig(
 
 function normalizeCustomProvider(
   cfg: AcpServerLaunchConfig | ProfileProviderConfig,
+  fallbackPolicy?: AcpPermissionPolicy,
 ): AcpServerLaunchConfig {
   const resolved = resolveDirectExecutable(cfg.command);
   const args = [...resolved.argsPrefix, ...(cfg.args ?? [])];
 
   const maybeAgy = cfg as ProfileProviderConfig;
+  const effectivePolicy = maybeAgy.acpPermissionPolicy ?? fallbackPolicy;
   const sandboxAllowWriteDirs: string[] = [
     ...((cfg as AcpServerLaunchConfig).sandboxAllowWriteDirs ?? []),
   ];
@@ -228,6 +242,16 @@ function normalizeCustomProvider(
       sandboxAllowWriteDirs.push(absGemini);
     }
   }
+  const cmdBase = (cfg.command.split(/[\\/]/).pop() ?? "").toLowerCase();
+  const isAgyProvider =
+    cfg.id === "agy-acp" || cmdBase === "agy" || cmdBase === "agy.exe" || cmdBase === "agy.cmd";
+  if (
+    isAgyProvider &&
+    effectivePolicy === "bypass" &&
+    !args.includes("--dangerously-skip-permissions")
+  ) {
+    args.push("--dangerously-skip-permissions");
+  }
 
   return {
     id: cfg.id,
@@ -236,6 +260,7 @@ function normalizeCustomProvider(
     allowlistEnvKeys: cfg.allowlistEnvKeys,
     extraEnv: cfg.extraEnv,
     ...(sandboxAllowWriteDirs.length > 0 ? { sandboxAllowWriteDirs } : {}),
+    ...(effectivePolicy ? { acpPermissionPolicy: effectivePolicy } : {}),
     initializeTimeoutMs: cfg.initializeTimeoutMs,
     idleTimeoutMs: cfg.idleTimeoutMs,
   };
@@ -259,24 +284,37 @@ export function discoverInstalledAcpProviders(
         executable: agyBin,
         appDataDir: opts.appDataDir,
         geminiDir: opts.geminiDir,
+        acpPermissionPolicy: opts.acpPermissionPolicy,
       }),
     );
   }
 
   const codexBin = lookup("codex-acp", opts.extraBinDirs);
   if (codexBin) {
-    byId.set("codex-acp", buildCodexAcpLaunchConfig({ executable: codexBin }));
+    byId.set(
+      "codex-acp",
+      buildCodexAcpLaunchConfig({
+        executable: codexBin,
+        acpPermissionPolicy: opts.acpPermissionPolicy,
+      }),
+    );
   }
 
   const claudeBin =
     lookup("claude-agent-acp", opts.extraBinDirs) ??
     lookup("claude-code-acp", opts.extraBinDirs);
   if (claudeBin) {
-    byId.set("claude-acp", buildClaudeAcpLaunchConfig({ executable: claudeBin }));
+    byId.set(
+      "claude-acp",
+      buildClaudeAcpLaunchConfig({
+        executable: claudeBin,
+        acpPermissionPolicy: opts.acpPermissionPolicy,
+      }),
+    );
   }
 
   for (const custom of opts.customProviders ?? []) {
-    byId.set(custom.id, normalizeCustomProvider(custom));
+    byId.set(custom.id, normalizeCustomProvider(custom, opts.acpPermissionPolicy));
   }
 
   return [...byId.values()];

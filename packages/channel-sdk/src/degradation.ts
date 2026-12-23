@@ -50,6 +50,7 @@ export function adaptOutboundForCapabilities(
       ...(isLast && response.isFinal !== undefined ? { isFinal: response.isFinal } : {}),
       artifactIds: isLast ? artifactIds : undefined,
       actions: isLast ? actions : undefined,
+      ...(response.channelMeta ? { channelMeta: response.channelMeta } : {}),
     };
   });
 }

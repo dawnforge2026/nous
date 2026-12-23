@@ -31,10 +31,13 @@ export NOUS_API_TOKEN="nous_..." # or pass --token <token>
 nous nodes enroll-token --ttl 900 --max-uses 1 --json
 nous session steer --session <sessionId> --text "Focus only on failing unit tests" --json
 
-nous bots create --name dev --node <nodeId> --provider codex-acp --model <model> --home <dir> --policy L1 --json
+nous bots create --name dev --node <nodeId> --provider codex-acp --model <model> --home <dir> --policy L1 --acp-policy auto_l1 --json
+nous bots update dev --model <newModel> --effort high --acp-policy bypass --json
+nous session update --session <sessionId> --title "Release readiness review" --json
 nous knowledge context --json
 nous drafts list --status proposed --json
 nous drafts approve <draftId> --json
 nous cron list --json
-nous cron add --name nightly-compact --expr "0 3 * * *" --kind compaction --json
+nous cron add --name morning-brief --expr "30 9 * * 1-5" --timezone Asia/Shanghai --kind turn --bot <botId> --prompt "Summarize overnight status" --json
+nous cron update <cronId> --expr "0 10 * * 1-5" --timezone Asia/Shanghai --enable --json
 ```

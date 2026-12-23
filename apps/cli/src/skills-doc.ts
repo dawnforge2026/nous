@@ -1,4 +1,4 @@
-export const CLI_VERSION = "0.5.3";
+export const CLI_VERSION = "0.5.4";
 
 export const CLI_SKILLS_MANUAL = `# Nous Agent OS CLI Skill Manual (v${CLI_VERSION})
 
@@ -24,15 +24,16 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 ## Sessions, Bots, Approvals & Execution
 
 - \`nous nodes list --json\` / \`nous nodes enroll-token [--ttl 900] [--max-uses 1] --json\` / \`nous bots list --json\`
-- \`nous bots create --name dev --node node-local --provider codex-acp --model gpt-5-codex --home ~/.nous/bots/dev --json\`
-- \`nous session create --bot <botId> --json\`
-- \`nous session send --session <sessionId> --cwd <absPath> --prompt "<text>" --request-id <id> --json\`
+- \`nous bots create --name dev --node node-local --provider codex-acp --model gpt-5-codex --home ~/.nous/bots/dev [--acp-policy auto_l1|strict_ask|bypass] --json\`
+- \`nous bots update <idOrName> [--model <model>] [--effort <effort>] [--node <nodeId>] [--policy L0|L1|L2] [--acp-policy auto_l1|strict_ask|bypass|clear] [--skills <csv>] --json\`
+- \`nous session create --bot <botId> [--title "<title>"] --json\` / \`nous session update --session <sessionId> --title "<title>" --json\`
+- \`nous session send --session <sessionId> --cwd <absPath> --prompt "<text>" [--artifact <artId...>] [--acp-policy <policy>] --request-id <id> --json\`
 - \`nous session steer --session <sessionId> --text "<instruction>" --json\`
-- \`nous session events --session <sessionId> --json\`
+- \`nous session events --session <sessionId> [--tail <n>] [--after-seq <n>] [--limit <n>] --json\`
 - \`nous session switch-model --session <sessionId> --model <model> [--provider <provider>] [--effort low|medium|high|xhigh] --json\`
 - \`nous session cancel --session <sessionId> --json\`
 - \`nous approve --approval <approvalId> --session <sessionId> --decision allow_once|allow_session|reject --json\`
-- \`nous exec --node <nodeId> --cwd <absPath> --cmd <binary> [--args "..."] [--no-sandbox] --json\`
+- \`nous exec --node <nodeId> --cwd <absPath> --cmd <binary> [--args "..."] [--sandbox|--no-sandbox] --json\`
 - Pass \`--token <token>\` or set \`NOUS_API_TOKEN\` (auto-loaded from profile \`0600 credentials.env\` when \`NOUS_PROFILE\` is set).
 
 ## Remote Browser (\`agent-browser\`), Persistent PTY (\`herdr-core\`) & Git Time Machine
@@ -51,5 +52,5 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous knowledge context [--bot <botId>] --json\` / \`nous knowledge skill <name> [--bot <botId>] [--ref <path>] --json\`
 - \`nous drafts list [--status proposed] --json\` / \`nous drafts approve|reject <draftId> --json\`
 - \`nous observatory status --json\` / \`nous observatory compact [--days 30] --json\`
-- \`nous cron list|add|tick|delete --json\`
+- \`nous cron list|add|update|tick|delete --json\` (\`add\`/\`update\` support \`--timezone <IANA>\`, e.g. \`Asia/Shanghai\`)
 `;

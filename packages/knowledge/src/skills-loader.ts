@@ -88,12 +88,26 @@ export function parseAndValidateSkillMarkdown(markdown: string): ParsedSkillDocu
   return { name, description, body, raw: markdown, frontmatter };
 }
 
+function isHiddenEntry(name: string): boolean {
+  return name.startsWith(".");
+}
+
+function safeStat(targetPath: string): ReturnType<typeof statSync> | null {
+  try {
+    return statSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
 function scanRelativeFiles(rootDir: string, currentDir: string, extFilter?: string): string[] {
   if (!existsSync(currentDir)) return [];
   const results: string[] = [];
   for (const entry of readdirSync(currentDir).sort()) {
+    if (isHiddenEntry(entry)) continue;
     const full = join(currentDir, entry);
-    const st = statSync(full);
+    const st = safeStat(full);
+    if (!st) continue;
     if (st.isDirectory()) {
       results.push(...scanRelativeFiles(rootDir, full, extFilter));
     } else if (st.isFile()) {
@@ -114,13 +128,18 @@ export function scanSkillScripts(skillDir: string): string[] {
   const scriptsDir = join(skillDir, "scripts");
   if (!existsSync(scriptsDir)) return [];
   return readdirSync(scriptsDir)
-    .filter((f) => statSync(join(scriptsDir, f)).isFile())
+    .filter((f) => {
+      if (isHiddenEntry(f)) return false;
+      const st = safeStat(join(scriptsDir, f));
+      return Boolean(st?.isFile());
+    })
     .sort();
 }
 
 /**
  * Scans a single skills directory (`<dir>/<skillName>/SKILL.md`) and returns progressive-disclosure
- * one-line index entries with their available `references/*.md` paths.
+ * one-line index entries with their available `references/*.md` counts/paths.
+ * Automatically ignores hidden dotfiles/directories (e.g. macOS AppleDouble `._*`, `.DS_Store`, `.git`).
  */
 export function listSkillsInDir(
   skillsDir: string,
@@ -128,19 +147,18 @@ export function listSkillsInDir(
   pathPrefix = "skills",
 ): SkillIndexEntry[] {
   if (!existsSync(skillsDir)) return [];
-  let st: ReturnType<typeof statSync>;
-  try {
-    st = statSync(skillsDir);
-  } catch {
-    return [];
-  }
-  if (!st.isDirectory()) return [];
+  const st = safeStat(skillsDir);
+  if (!st || !st.isDirectory()) return [];
 
   const entries: SkillIndexEntry[] = [];
   for (const dirName of readdirSync(skillsDir).sort()) {
+    if (isHiddenEntry(dirName)) continue;
     const skillDir = join(skillsDir, dirName);
+    const dirStat = safeStat(skillDir);
+    if (!dirStat?.isDirectory()) continue;
     const skillFile = join(skillDir, "SKILL.md");
-    if (!existsSync(skillFile) || !statSync(skillFile).isFile()) continue;
+    const fileStat = safeStat(skillFile);
+    if (!fileStat?.isFile()) continue;
 
     try {
       const parsed = parseAndValidateSkillMarkdown(readFileSync(skillFile, "utf-8"));
@@ -151,7 +169,7 @@ export function listSkillsInDir(
           description: parsed.description,
           path: `${pathPrefix}/${dirName}/SKILL.md`,
           source,
-          ...(references.length > 0 ? { references } : {}),
+          ...(references.length > 0 ? { references, referenceCount: references.length } : {}),
         }),
       );
     } catch {
@@ -181,7 +199,7 @@ export function loadSkillFromDir(
   // Fast path: folder name matches skillName
   const directDir = join(skillsDir, skillName);
   const directFile = join(directDir, "SKILL.md");
-  if (existsSync(directFile) && statSync(directFile).isFile()) {
+  if (safeStat(directFile)?.isFile()) {
     const parsed = parseAndValidateSkillMarkdown(readFileSync(directFile, "utf-8"));
     if (parsed.name === skillName) {
       return {
@@ -197,9 +215,10 @@ export function loadSkillFromDir(
 
   // Fallback scan in case directory name differs from frontmatter `name`
   for (const dirName of readdirSync(skillsDir).sort()) {
+    if (isHiddenEntry(dirName)) continue;
     const candidateDir = join(skillsDir, dirName);
     const candidateFile = join(candidateDir, "SKILL.md");
-    if (!existsSync(candidateFile) || !statSync(candidateFile).isFile()) continue;
+    if (!safeStat(candidateFile)?.isFile()) continue;
     try {
       const parsed = parseAndValidateSkillMarkdown(readFileSync(candidateFile, "utf-8"));
       if (parsed.name === skillName) {
@@ -228,7 +247,7 @@ export function loadSkill(knowledgeRootDir: string, skillName: string): LoadedSk
 
 /**
  * Loads an on-demand reference markdown document under `<skillDir>/references/` with strict
- * path-traversal confinement and secret-guard verification.
+ * path-traversal confinement, hidden-file filtering, and secret-guard verification.
  */
 export function loadSkillReferenceFromDir(
   skillDir: string,
@@ -251,7 +270,11 @@ export function loadSkillReferenceFromDir(
     if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
       continue;
     }
-    if (existsSync(absTarget) && statSync(absTarget).isFile()) {
+    const segments = rel.replaceAll("\\", "/").split("/");
+    if (segments.some(isHiddenEntry)) {
+      continue;
+    }
+    if (safeStat(absTarget)?.isFile()) {
       const content = readFileSync(absTarget, "utf-8");
       assertNoSecrets(content);
       return {

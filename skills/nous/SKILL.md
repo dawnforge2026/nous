@@ -23,12 +23,12 @@ Use `nous` whenever you need to dispatch AI sessions, run commands, manage persi
 nous nodes list --json
 nous bots list --json
 
-# Create an isolated session & submit an idempotent turn
-nous session create --bot <botId> --json
-nous session send --session <sessionId> --cwd <absPath> --prompt "<task>" --request-id req_001 --json
+# Create an isolated session & submit an idempotent turn (optional --title / --artifact)
+nous session create --bot <botId> [--title "<title>"] --json
+nous session send --session <sessionId> --cwd <absPath> --prompt "<task>" [--artifact <artId>] --request-id req_001 --json
 
-# Inspect events, hot-switch model, resolve L2 approval, or cancel
-nous session events --session <sessionId> --json
+# Inspect latest events (--tail / --after-seq), hot-switch model, resolve L2 approval, or cancel
+nous session events --session <sessionId> --tail 50 --json
 nous session switch-model --session <sessionId> --model <model> --effort high --json
 nous approve --approval <approvalId> --session <sessionId> --decision allow_once|allow_session|reject --json
 nous session cancel --session <sessionId> --json

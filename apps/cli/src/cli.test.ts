@@ -9,6 +9,7 @@ import {
   loadCredentialsEnvFile,
   normalizeRemotePathInput,
   renderDeploymentArtifact,
+  resolveNodeProviders,
   validateProfilesIsolation,
 } from "./profiles.js";
 import {
@@ -447,4 +448,51 @@ describe("@nous/cli", () => {
       await hubWithSandbox.hub.stop();
     }
   }, 20_000);
+
+  it("PR #15 P0-1/P0-2/P1-3/P2-1/P2-3: renders Restart=always & KeepAlive=true daemons, exposes update/tail/timezone CLI subcommands, and forwards acpPermissionPolicy to providers", () => {
+    const baseDir = join(tmpdir(), `nous-cli-pr15-${Date.now()}`);
+    dirs.push(baseDir);
+
+    // 1. P0-1: Linux systemd uses Restart=always; macOS LaunchAgent uses KeepAlive=<true/>
+    const work = initProfile({ profile: "work", baseDir });
+    const linuxNode = renderDeploymentArtifact({ profile: work.profile, os: "linux", role: "node" });
+    expect(linuxNode.content).toContain("Restart=always");
+    expect(linuxNode.content).not.toContain("Restart=on-failure");
+
+    const macNode = renderDeploymentArtifact({ profile: work.profile, os: "macos", role: "node" });
+    expect(macNode.content).toContain("<key>KeepAlive</key>\n  <true/>");
+
+    // 2. P0-2: profile.node.acpPermissionPolicy = "bypass" propagates --dangerously-skip-permissions to agy-acp
+    const bypassProfile = {
+      ...work.profile,
+      node: {
+        ...work.profile.node,
+        acpPermissionPolicy: "bypass" as const,
+      },
+    };
+    const providers = resolveNodeProviders(bypassProfile, {
+      lookupExecutable: (name) => (name === "agy" ? "/opt/bin/agy" : null),
+    });
+    expect(providers[0]?.id).toBe("agy-acp");
+    expect(providers[0]?.args).toContain("--dangerously-skip-permissions");
+
+    // 3. P1-1/P1-3/P2-1/P2-3: verify new subcommands and flags are registered in CLI + skills manual
+    const cli = buildCli();
+    const botsSub = cli.commands.find((c) => c.name() === "bots")?.commands.map((c) => c.name()) ?? [];
+    expect(botsSub).toContain("update");
+    const sessSub = cli.commands.find((c) => c.name() === "session")?.commands.map((c) => c.name()) ?? [];
+    expect(sessSub).toContain("update");
+    const cronSub = cli.commands.find((c) => c.name() === "cron")?.commands.map((c) => c.name()) ?? [];
+    expect(cronSub).toContain("update");
+
+    const execCmd = cli.commands.find((c) => c.name() === "exec");
+    const execFlags = execCmd?.options.map((o) => o.long) ?? [];
+    expect(execFlags).toContain("--sandbox");
+    expect(execFlags).toContain("--no-sandbox");
+
+    expect(CLI_VERSION).toBe("0.5.4");
+    expect(CLI_SKILLS_MANUAL).toContain("nous bots update");
+    expect(CLI_SKILLS_MANUAL).toContain("--timezone <IANA>");
+    expect(CLI_SKILLS_MANUAL).toContain("--tail <n>");
+  });
 });

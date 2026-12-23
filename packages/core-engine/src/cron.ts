@@ -46,23 +46,110 @@ function matchesField(field: string, value: number, min: number, max: number): b
   return false;
 }
 
+const DOW_MAP: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
 /**
- * Evaluates a standard 5-field UTC crontab expression (`min hour dom month dow`).
+ * Validates an IANA timezone string (e.g. `"Asia/Shanghai"`, `"America/New_York"`, `"UTC"`)
+ * using standard `Intl.DateTimeFormat` with zero external dependencies.
  */
-export function matchesCronExpression(expr: string, date: Date): boolean {
+export function validateCronTimezone(timezone: string): string {
+  const tz = timezone.trim();
+  if (!tz) {
+    throw new Error("Cron timezone must be a non-empty IANA timezone name");
+  }
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz }).format(new Date(0));
+    return tz;
+  } catch {
+    throw new Error(`Invalid IANA timezone: "${timezone}"`);
+  }
+}
+
+/**
+ * Validates a 5-field crontab expression (`min hour dom month dow`) upfront.
+ */
+export function validateCronExpression(expr: string): void {
   const fields = expr.trim().split(/\s+/);
   if (fields.length !== 5) {
     throw new Error(`Cron expression must have exactly 5 fields: got "${expr}"`);
   }
   const [minF, hourF, domF, monF, dowF] = fields as [string, string, string, string, string];
-  const dow = date.getUTCDay();
-  const dowMatch = matchesField(dowF.replaceAll("7", "0"), dow, 0, 6);
+  const bounds: Array<[string, number, number]> = [
+    [minF, 0, 59],
+    [hourF, 0, 23],
+    [domF, 1, 31],
+    [monF, 1, 12],
+    [dowF.replaceAll("7", "0"), 0, 6],
+  ];
+  for (const [field, min, max] of bounds) {
+    for (const part of field.split(",")) {
+      parseFieldValue(part.trim(), min, max);
+    }
+  }
+}
+
+function getZonedDateParts(
+  date: Date,
+  timezone?: string,
+): { minute: number; hour: number; day: number; month: number; dow: number } {
+  const tz = timezone?.trim();
+  if (!tz || tz.toUpperCase() === "UTC" || tz === "Etc/UTC") {
+    return {
+      minute: date.getUTCMinutes(),
+      hour: date.getUTCHours(),
+      day: date.getUTCDate(),
+      month: date.getUTCMonth() + 1,
+      dow: date.getUTCDay(),
+    };
+  }
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    hourCycle: "h23",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "numeric",
+    weekday: "short",
+  });
+  const parts = fmt.formatToParts(date);
+  const readPart = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((p) => p.type === type)?.value ?? "";
+  const rawHour = Number(readPart("hour"));
+  return {
+    minute: Number(readPart("minute")),
+    hour: rawHour === 24 ? 0 : rawHour,
+    day: Number(readPart("day")),
+    month: Number(readPart("month")),
+    dow: DOW_MAP[readPart("weekday")] ?? date.getUTCDay(),
+  };
+}
+
+/**
+ * Evaluates a standard 5-field crontab expression (`min hour dom month dow`) in UTC or an optional
+ * IANA timezone (e.g. `"Asia/Shanghai"`) using standard `Intl.DateTimeFormat`.
+ */
+export function matchesCronExpression(expr: string, date: Date, timezone?: string): boolean {
+  const fields = expr.trim().split(/\s+/);
+  if (fields.length !== 5) {
+    throw new Error(`Cron expression must have exactly 5 fields: got "${expr}"`);
+  }
+  const [minF, hourF, domF, monF, dowF] = fields as [string, string, string, string, string];
+  const zoned = getZonedDateParts(date, timezone);
+  const dowMatch = matchesField(dowF.replaceAll("7", "0"), zoned.dow, 0, 6);
 
   return (
-    matchesField(minF, date.getUTCMinutes(), 0, 59) &&
-    matchesField(hourF, date.getUTCHours(), 0, 23) &&
-    matchesField(domF, date.getUTCDate(), 1, 31) &&
-    matchesField(monF, date.getUTCMonth() + 1, 1, 12) &&
+    matchesField(minF, zoned.minute, 0, 59) &&
+    matchesField(hourF, zoned.hour, 0, 23) &&
+    matchesField(domF, zoned.day, 1, 31) &&
+    matchesField(monF, zoned.month, 1, 12) &&
     dowMatch
   );
 }
@@ -74,8 +161,8 @@ export interface CronSchedulerDeps {
 }
 
 /**
- * Lightweight Hub-side Cron Scheduler (zero external dependencies, evaluates 5-field UTC cron).
- * Prevents duplicate firing within the same UTC minute via persisted `lastRunAt`.
+ * Lightweight Hub-side Cron Scheduler (zero external dependencies, evaluates 5-field cron in UTC or IANA timezone).
+ * Prevents duplicate firing within the same minute via persisted `lastRunAt`.
  */
 export class HubCronScheduler {
   private timer: NodeJS.Timeout | null = null;
@@ -113,7 +200,7 @@ export class HubCronScheduler {
         if (job.lastRunAt && Math.floor(job.lastRunAt / 60_000) === minuteBucket) {
           continue;
         }
-        if (matchesCronExpression(job.cronExpr, now)) {
+        if (matchesCronExpression(job.cronExpr, now, job.timezone)) {
           this.deps.markJobRan(job.id, now.getTime());
           await this.deps.onTrigger(job, now);
           triggered.push(job.id);

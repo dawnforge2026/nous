@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUpCircle, CheckCircle2, ExternalLink, Loader2, X } from "lucide-react";
 import { isTauriDesktop, subscribeNativeCheckUpdates } from "../lib/tauri-bridge.js";
 
-export const WEB_APP_VERSION = "0.5.3";
+export const WEB_APP_VERSION = "0.5.4";
 export const RELEASES_REPO = "dawnforge2026/nous";
 const GITHUB_LATEST_RELEASE_API = `https://api.github.com/repos/${RELEASES_REPO}/releases/latest`;
 const GITHUB_RELEASES_URL = `https://github.com/${RELEASES_REPO}/releases/latest`;

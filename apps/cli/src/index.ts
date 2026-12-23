@@ -122,6 +122,7 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     externalSkillDirs: profileCfg?.knowledge.externalSkillDirs,
     nonOwnerMode: profileCfg?.channels.nonOwnerMode,
     channelRoutes: profileCfg?.channels.routes,
+    mcpServers: profileCfg?.hub.mcpServers,
     apiToken,
     hmacSecret,
     allowedOrigins: profileCfg?.hub.allowedOrigins,
@@ -191,6 +192,9 @@ export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
     keyDir: profileCfg?.paths.keysDir ?? join(defaultDataDir, "keys"),
     allowedRoots: profileCfg?.node.allowedRoots,
     sandbox: opts.sandbox ?? profileCfg?.node.sandbox,
+    acpPermissionPolicy: profileCfg?.node.acpPermissionPolicy,
+    l2CommandPatterns: profileCfg?.node.l2CommandPatterns,
+    mcpServers: profileCfg?.node.mcpServers,
     providers,
     browserBridge: new BrowserBridge({
       profilesDir: profileCfg?.paths.browserProfilesDir ?? join(defaultDataDir, "browser-profiles"),
@@ -586,6 +590,13 @@ export function buildCli(): Command {
     });
 
   const botsCmd = program.command("bots").description("Manage bots");
+  const splitCsv = (val?: string) =>
+    val !== undefined
+      ? val
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
   botsCmd.command("list").action(async () => {
     const g = program.opts<{ hub: string; json: boolean }>();
     printOut(await hubApi("/api/v1/bots"), g.json);
@@ -602,15 +613,9 @@ export function buildCli(): Command {
     .option("--skill-packs <csv>", "Comma-separated enabled skill pack names")
     .option("--effort <effort>", "low|medium|high|xhigh", "medium")
     .option("--policy <level>", "L0|L1|L2", "L1")
+    .option("--acp-policy <policy>", "auto_l1|strict_ask|bypass")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
-      const splitCsv = (val?: string) =>
-        val
-          ? val
-              .split(",")
-              .map((s) => s.trim())
-              .filter(Boolean)
-          : undefined;
       const res = await hubApi("/api/v1/bots", {
         method: "POST",
         body: JSON.stringify({
@@ -621,10 +626,56 @@ export function buildCli(): Command {
           defaultModel: opts.model,
           defaultEffort: opts.effort,
           permissionPolicy: opts.policy,
+          ...(opts.acpPolicy ? { acpPermissionPolicy: opts.acpPolicy } : {}),
           homeDir: normalizeRemotePathInput(opts.home),
           enabledSkills: splitCsv(opts.skills),
           skillPacks: splitCsv(opts.skillPacks),
         }),
+      });
+      printOut(res, g.json);
+    });
+  botsCmd
+    .command("update <idOrName>")
+    .description("Update an existing Bot's model, node, policies, skills, or homeDir without DB edits")
+    .option("--name <name>")
+    .option("--slug <slug>")
+    .option("--node <nodeId>")
+    .option("--provider <provider>")
+    .option("--model <model>")
+    .option("--effort <effort>", "low|medium|high|xhigh")
+    .option("--policy <level>", "L0|L1|L2")
+    .option("--acp-policy <policy>", "auto_l1|strict_ask|bypass|clear")
+    .option("--home <dir>")
+    .option("--skills <csv>", "Comma-separated enabled skill names (empty string clears)")
+    .option("--skill-packs <csv>", "Comma-separated enabled skill pack names (empty string clears)")
+    .option("--max-delegation-depth <n>")
+    .option("--token-budget <n>")
+    .action(async (idOrName: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const patch: Record<string, unknown> = {};
+      if (opts.name !== undefined) patch.name = opts.name;
+      if (opts.slug !== undefined) patch.slug = opts.slug;
+      if (opts.node !== undefined) patch.defaultNodeId = opts.node;
+      if (opts.provider !== undefined) patch.defaultProvider = opts.provider;
+      if (opts.model !== undefined) patch.defaultModel = opts.model;
+      if (opts.effort !== undefined) patch.defaultEffort = opts.effort;
+      if (opts.policy !== undefined) patch.permissionPolicy = opts.policy;
+      if (opts.acpPolicy !== undefined) {
+        patch.acpPermissionPolicy =
+          opts.acpPolicy === "clear" || opts.acpPolicy === "" ? null : opts.acpPolicy;
+      }
+      if (opts.home !== undefined) patch.homeDir = normalizeRemotePathInput(opts.home);
+      if (opts.skills !== undefined) patch.enabledSkills = splitCsv(opts.skills) ?? [];
+      if (opts.skillPacks !== undefined) patch.skillPacks = splitCsv(opts.skillPacks) ?? [];
+      if (opts.maxDelegationDepth !== undefined) {
+        patch.maxDelegationDepth = Number(opts.maxDelegationDepth);
+      }
+      if (opts.tokenBudget !== undefined) {
+        patch.tokenBudgetPerRoot = Number(opts.tokenBudget);
+      }
+      const res = await hubApi(`/api/v1/bots/${encodeURIComponent(idOrName)}`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
       });
       printOut(res, g.json);
     });
@@ -635,6 +686,7 @@ export function buildCli(): Command {
     .requiredOption("--bot <botId>")
     .option("--node <nodeId>")
     .option("--entity <key>")
+    .option("--title <title>", "Optional human-readable session title")
     .option("--worktree <id>", "Managed worktree ID to enable automatic per-turn checkpoints")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
@@ -645,8 +697,25 @@ export function buildCli(): Command {
             botId: opts.bot,
             nodeId: opts.node,
             entityKey: opts.entity,
+            title: opts.title,
             worktreeId: opts.worktree,
           }),
+        }),
+        g.json,
+      );
+    });
+
+  sessCmd
+    .command("update")
+    .description("Update metadata (e.g. title) on an existing session")
+    .requiredOption("--session <sessionId>")
+    .requiredOption("--title <title>", "New human-readable title (empty string clears)")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ title: opts.title === "" ? null : opts.title }),
         }),
         g.json,
       );
@@ -658,19 +727,26 @@ export function buildCli(): Command {
     .requiredOption("--cwd <dir>")
     .requiredOption("--prompt <text>")
     .option("--request-id <id>", "Idempotency key")
+    .option("--artifact <artifactIds...>", "Hub Artifact IDs to attach to this turn (e.g. images/files)")
+    .option("--acp-policy <policy>", "Optional per-turn ACP permission policy (auto_l1|strict_ask|bypass)")
     .option("--sandbox", "Enable OS sandbox for this turn")
     .option("--no-sandbox", "Disable OS sandbox for this turn")
     .action(async (opts, cmd: Command) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const explicitSandbox =
         cmd.getOptionValueSource("sandbox") === "cli" ? Boolean(opts.sandbox) : undefined;
+      const artifacts = Array.isArray(opts.artifact)
+        ? (opts.artifact as string[]).map((artifactId) => ({ artifactId }))
+        : undefined;
       printOut(
-        await hubApi(`/api/v1/sessions/${opts.session}/turns`, {
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/turns`, {
           method: "POST",
           headers: opts.requestId ? { "idempotency-key": opts.requestId, "x-caller-id": "cli" } : { "x-caller-id": "cli" },
           body: JSON.stringify({
             userPrompt: opts.prompt,
             cwd: normalizeRemotePathInput(opts.cwd),
+            ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
+            ...(opts.acpPolicy ? { acpPermissionPolicy: opts.acpPolicy } : {}),
             ...(explicitSandbox !== undefined ? { useSandbox: explicitSandbox } : {}),
           }),
         }),
@@ -681,10 +757,20 @@ export function buildCli(): Command {
   sessCmd
     .command("events")
     .requiredOption("--session <sessionId>")
-    .option("--limit <n>", "Max events", "100")
+    .option("--limit <n>", "Max events to return")
+    .option("--after-seq <n>", "Return events strictly after this seq cursor (for incremental polling)")
+    .option("--tail <n>", "Return the latest N events in chronological order")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
-      printOut(await hubApi(`/api/v1/sessions/${opts.session}/events?limit=${opts.limit}`), g.json);
+      const qs = new URLSearchParams();
+      if (opts.tail !== undefined) qs.set("tail", String(opts.tail));
+      if (opts.afterSeq !== undefined) qs.set("afterSeq", String(opts.afterSeq));
+      if (opts.limit !== undefined) qs.set("limit", String(opts.limit));
+      else if (opts.tail === undefined) qs.set("limit", "100");
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/events?${qs.toString()}`),
+        g.json,
+      );
     });
 
   sessCmd
@@ -763,17 +849,20 @@ export function buildCli(): Command {
     .requiredOption("--cwd <dir>")
     .requiredOption("--cmd <command>")
     .option("--args <args...>", "Command arguments")
-    .option("--no-sandbox", "Disable OS sandbox")
-    .action(async (opts) => {
+    .option("--sandbox", "Enable OS sandbox for this command")
+    .option("--no-sandbox", "Disable OS sandbox for this command")
+    .action(async (opts, cmd: Command) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const explicitSandbox =
+        cmd.getOptionValueSource("sandbox") === "cli" ? Boolean(opts.sandbox) : undefined;
       printOut(
-        await hubApi(`/api/v1/nodes/${opts.node}/exec`, {
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/exec`, {
           method: "POST",
           body: JSON.stringify({
             command: opts.cmd,
             args: opts.args ?? [],
             cwd: normalizeRemotePathInput(opts.cwd),
-            useSandbox: opts.sandbox,
+            ...(explicitSandbox !== undefined ? { useSandbox: explicitSandbox } : {}),
           }),
         }),
         g.json,
@@ -851,8 +940,9 @@ export function buildCli(): Command {
   cronCmd
     .command("add")
     .requiredOption("--name <name>")
-    .requiredOption("--expr <cronExpr>", "5-field UTC cron expression")
+    .requiredOption("--expr <cronExpr>", "5-field cron expression (UTC unless --timezone is specified)")
     .requiredOption("--kind <kind>", "turn|compaction|webhook_ping")
+    .option("--timezone <iana>", "Optional IANA timezone (e.g. Asia/Shanghai, America/Los_Angeles)")
     .option("--bot <botId>")
     .option("--cwd <dir>")
     .option("--prompt <text>")
@@ -864,11 +954,42 @@ export function buildCli(): Command {
           body: JSON.stringify({
             name: opts.name,
             cronExpr: opts.expr,
+            ...(opts.timezone ? { timezone: opts.timezone } : {}),
             kind: opts.kind,
             botId: opts.bot,
             cwd: opts.cwd ? normalizeRemotePathInput(opts.cwd) : undefined,
             prompt: opts.prompt,
           }),
+        }),
+        g.json,
+      );
+    });
+  cronCmd
+    .command("update <id>")
+    .description("Update an existing cron job (schedule, timezone, prompt, cwd, bot, enabled state)")
+    .option("--name <name>")
+    .option("--expr <cronExpr>", "5-field cron expression")
+    .option("--timezone <iana>", "IANA timezone (pass empty string to reset to UTC)")
+    .option("--bot <botId>")
+    .option("--cwd <dir>")
+    .option("--prompt <text>")
+    .option("--enable", "Enable the cron job")
+    .option("--disable", "Disable the cron job")
+    .action(async (id: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const patch: Record<string, unknown> = {};
+      if (opts.name !== undefined) patch.name = opts.name;
+      if (opts.expr !== undefined) patch.cronExpr = opts.expr;
+      if (opts.timezone !== undefined) patch.timezone = opts.timezone === "" ? null : opts.timezone;
+      if (opts.bot !== undefined) patch.botId = opts.bot;
+      if (opts.cwd !== undefined) patch.cwd = normalizeRemotePathInput(opts.cwd);
+      if (opts.prompt !== undefined) patch.prompt = opts.prompt;
+      if (opts.enable) patch.enabled = true;
+      if (opts.disable) patch.enabled = false;
+      printOut(
+        await hubApi(`/api/v1/cron/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: JSON.stringify(patch),
         }),
         g.json,
       );

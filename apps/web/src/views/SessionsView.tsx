@@ -89,7 +89,7 @@ export function SessionsView({
 
     void hubFetch<{ events: DurableEventRecord[] }>(
       hubUrl,
-      `/api/v1/sessions/${encodeURIComponent(activeSession.id)}/events?limit=200`,
+      `/api/v1/sessions/${encodeURIComponent(activeSession.id)}/events?tail=200`,
     )
       .then((res) => setEvents(res.events))
       .catch(() => undefined);
@@ -285,8 +285,8 @@ export function SessionsView({
                 onClick={() => onSelectSession(s.id)}
               >
                 <div className="row-flex" style={{ justifyContent: "space-between", width: "100%" }}>
-                  <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
-                    {s.id}
+                  <span className={s.title ? "" : "mono"} style={{ fontSize: 12, fontWeight: 600 }}>
+                    {s.title || s.id}
                   </span>
                   <span
                     className={`tag ${
@@ -301,6 +301,7 @@ export function SessionsView({
                   </span>
                 </div>
                 <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                  {s.title ? <span className="mono">{s.id} · </span> : null}
                   {s.model} · {s.effort} · turn {s.turnCount}
                 </div>
               </button>
@@ -318,9 +319,12 @@ export function SessionsView({
       <div className="panel" style={{ display: "flex", flexDirection: "column", minHeight: 0 }}>
         <div className="panel-header">
           <div className="row-flex">
-            <h2 className="panel-title mono">{activeSession ? activeSession.id : "Select a Session"}</h2>
+            <h2 className={`panel-title ${activeSession?.title ? "" : "mono"}`}>
+              {activeSession ? activeSession.title || activeSession.id : "Select a Session"}
+            </h2>
             {activeSession && (
               <span className="tag">
+                {activeSession.title ? `${activeSession.id} · ` : ""}
                 node:{activeSession.nodeId} · gen:{activeSession.generation}
               </span>
             )}
