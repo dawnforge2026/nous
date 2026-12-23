@@ -218,9 +218,17 @@ export async function diffCheckpoints(
   fromRef: string,
   toRef: string,
 ): Promise<string> {
-  const { stdout } = await runGit(resolve(worktreePath), ["diff", fromRef, toRef]);
+  const { stdout } = await runGit(resolve(worktreePath), [
+    "-c",
+    "core.quotePath=false",
+    "diff",
+    fromRef,
+    toRef,
+  ]);
   return stdout;
 }
+
+export const getDiffBetweenRefs = diffCheckpoints;
 
 /**
  * Restores the working tree files to the exact snapshot captured in `refName`,
@@ -268,6 +276,21 @@ export async function restoreCheckpoint(
 export async function pruneCheckpoints(worktreePath: string, sessionId: string): Promise<number> {
   const cwd = resolve(worktreePath);
   const entries = await listCheckpoints(cwd, sessionId);
+  for (const e of entries) {
+    await runGit(cwd, ["update-ref", "-d", e.refName]);
+  }
+  return entries.length;
+}
+
+export async function pruneCheckpointsAfter(
+  worktreePath: string,
+  sessionId: string,
+  targetTurnIndex: number,
+): Promise<number> {
+  const cwd = resolve(worktreePath);
+  const entries = (await listCheckpoints(cwd, sessionId)).filter(
+    (e) => e.turnIndex > targetTurnIndex,
+  );
   for (const e of entries) {
     await runGit(cwd, ["update-ref", "-d", e.refName]);
   }

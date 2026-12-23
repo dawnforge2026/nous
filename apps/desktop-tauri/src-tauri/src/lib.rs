@@ -1,16 +1,38 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
+
+use base64::Engine as _;
 use serde::Serialize;
 use serde_json::Value;
 use tauri::{
     image::Image,
-    menu::{Menu, MenuItem},
+    menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, DragDropEvent, Manager, State, WindowEvent,
+    AppHandle, DragDropEvent, LogicalSize, Manager, State, Theme, UserAttentionType,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
+use tauri_plugin_clipboard_manager::ClipboardExt;
+use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_updater::UpdaterExt;
+use tauri_plugin_window_state::StateFlags;
+use url::Url;
 
 const TRAY_ID: &str = "nous-tray";
+const KEYRING_SERVICE: &str = "dev.nous.cockpit.hub";
+pub const TRAY_ICON_SIZE: u32 = 32;
+pub const DEFAULT_WINDOW_WIDTH: f64 = 1360.0;
+pub const DEFAULT_WINDOW_HEIGHT: f64 = 860.0;
+pub const MIN_WINDOW_WIDTH: f64 = 920.0;
+pub const MIN_WINDOW_HEIGHT: f64 = 620.0;
+const WORK_AREA_MARGIN: f64 = 32.0;
+pub const MAX_DROPPED_FILE_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB
+const MAX_TRACKED_DROPPED_PATHS: usize = 256;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -37,11 +59,147 @@ pub struct DesktopRuntimeInfo {
     pub hub_url: String,
     pub updater_endpoint: Option<String>,
     pub available_profiles: Vec<LocalProfileSummary>,
+    pub overlay_titlebar: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DroppedFilePayload {
+    pub filename: String,
+    pub mime_type: String,
+    pub base64: String,
+    pub byte_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomUpdateInfo {
+    pub version: String,
+    pub current_version: String,
+    pub notes: Option<String>,
+    pub date: Option<String>,
+}
+
+/// In-memory allowlist of file paths explicitly dropped onto the desktop window.
+/// Ensures `read_dropped_file_base64` can never be abused as an arbitrary filesystem reader.
+#[derive(Default)]
+pub struct DroppedFileAllowlist {
+    paths: Mutex<HashSet<PathBuf>>,
+}
+
+impl DroppedFileAllowlist {
+    pub fn new() -> Self {
+        Self {
+            paths: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub fn record_paths(&self, dropped: &[PathBuf]) {
+        if let Ok(mut guard) = self.paths.lock() {
+            if guard.len().saturating_add(dropped.len().saturating_mul(2))
+                > MAX_TRACKED_DROPPED_PATHS
+            {
+                guard.clear();
+            }
+            for p in dropped {
+                guard.insert(p.clone());
+                if let Ok(canon) = fs::canonicalize(p) {
+                    guard.insert(canon);
+                }
+            }
+        }
+    }
+
+    pub fn is_allowed(&self, path: &Path) -> bool {
+        let Ok(guard) = self.paths.lock() else {
+            return false;
+        };
+        if guard.contains(path) {
+            return true;
+        }
+        if let Ok(canon) = fs::canonicalize(path) {
+            return guard.contains(&canon);
+        }
+        false
+    }
+
+    pub fn read_file_base64(&self, raw_path: &str) -> Result<DroppedFilePayload, String> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err("Empty file path".to_string());
+        }
+        let path = PathBuf::from(trimmed);
+        if !self.is_allowed(&path) {
+            return Err("Access denied: path was not dropped onto the Nous window".to_string());
+        }
+        let meta = fs::metadata(&path).map_err(|e| format!("Unable to stat file: {}", e))?;
+        if !meta.is_file() {
+            return Err("Dropped path is not a regular file".to_string());
+        }
+        if meta.len() > MAX_DROPPED_FILE_BYTES {
+            return Err(format!(
+                "File exceeds the 20 MiB upload limit ({} bytes)",
+                meta.len()
+            ));
+        }
+        let bytes = fs::read(&path).map_err(|e| format!("Unable to read file: {}", e))?;
+        if bytes.len() as u64 > MAX_DROPPED_FILE_BYTES {
+            return Err(format!(
+                "File exceeds the 20 MiB upload limit ({} bytes)",
+                bytes.len()
+            ));
+        }
+        let filename = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "attachment".to_string());
+        let mime_type = infer_mime_type(&path).to_string();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(DroppedFilePayload {
+            filename,
+            mime_type,
+            base64: encoded,
+            byte_size: bytes.len() as u64,
+        })
+    }
 }
 
 pub struct DesktopState {
     profile: Mutex<String>,
     hub_url: Mutex<String>,
+    dropped_files: DroppedFileAllowlist,
+    drag_hover_active: AtomicBool,
+    pending_update: Mutex<Option<tauri_plugin_updater::Update>>,
+}
+
+pub fn infer_mime_type(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("svg") => "image/svg+xml",
+        Some("bmp") => "image/bmp",
+        Some("ico") => "image/x-icon",
+        Some("pdf") => "application/pdf",
+        Some("json") => "application/json",
+        Some("md" | "markdown") => "text/markdown",
+        Some("txt" | "log") => "text/plain",
+        Some("csv") => "text/csv",
+        Some("html" | "htm") => "text/html",
+        Some("css") => "text/css",
+        Some("xml") => "application/xml",
+        Some("yaml" | "yml") => "text/yaml",
+        Some("ts" | "tsx" | "ets") => "text/typescript",
+        Some("js" | "jsx" | "mjs" | "cjs") => "text/javascript",
+        Some("rs" | "py" | "go" | "java" | "kt" | "kts" | "swift" | "sh") => "text/plain",
+        _ => "application/octet-stream",
+    }
 }
 
 pub fn is_safe_profile_name(profile: &str) -> bool {
@@ -52,6 +210,75 @@ pub fn is_safe_profile_name(profile: &str) -> bool {
     profile
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Strictly allows only `http://` and `https://` URLs with a valid host for external browser opening.
+/// Rejects `file://`, `javascript:`, `data:`, `vbscript:`, `about:`, etc.
+pub fn is_allowed_external_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
+}
+
+/// Allows internal Tauri bundle origins and the local Vite dev server inside the main WebView.
+pub fn is_internal_app_navigation_url(url: &Url) -> bool {
+    if url.as_str() == "about:blank" {
+        return true;
+    }
+    match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost"),
+        "http" | "https" => {
+            if url.host_str() == Some("tauri.localhost") {
+                return true;
+            }
+            url.scheme() == "http"
+                && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+                && url.port() == Some(5173)
+        }
+        _ => false,
+    }
+}
+
+/// Normalizes a Hub URL into a canonical keyring account key (`scheme://host[:port][path]`).
+pub fn normalize_hub_credential_key(hub_url: &str) -> Option<String> {
+    let parsed = Url::parse(hub_url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port_part = parsed.port().map(|p| format!(":{}", p)).unwrap_or_default();
+    let path = parsed.path().trim_end_matches('/');
+    Some(format!("{}://{}{}{}", parsed.scheme(), host, port_part, path))
+}
+
+/// Computes clamped logical window dimensions `(width, height)` that stay comfortably inside
+/// the monitor's usable work area (excluding Windows taskbar / macOS menu bar & Dock).
+pub fn clamp_window_size_to_work_area(
+    desired_w: f64,
+    desired_h: f64,
+    work_w: f64,
+    work_h: f64,
+    min_w: f64,
+    min_h: f64,
+) -> (f64, f64) {
+    let safe_work_w = work_w.max(1.0);
+    let safe_work_h = work_h.max(1.0);
+    let safe_max_w = (safe_work_w - WORK_AREA_MARGIN).max(1.0);
+    let safe_max_h = (safe_work_h - WORK_AREA_MARGIN).max(1.0);
+    let effective_min_w = min_w.min(safe_work_w);
+    let effective_min_h = min_h.min(safe_work_h);
+
+    let clamped_w = desired_w
+        .min(safe_max_w)
+        .max(effective_min_w)
+        .min(safe_work_w);
+    let clamped_h = desired_h
+        .min(safe_max_h)
+        .max(effective_min_h)
+        .min(safe_work_h);
+    (clamped_w.round(), clamped_h.round())
 }
 
 pub fn resolve_profiles_root_dir() -> Option<PathBuf> {
@@ -253,14 +480,14 @@ pub fn discover_local_profiles_in(profiles_root: Option<&Path>) -> Vec<LocalProf
     profiles
 }
 
-/// Generates a crisp 16x16 RGBA circular status lamp for the native OS tray / menu bar.
+/// Legacy 16x16 RGBA circular status lamp helper (kept for backward compatibility).
 pub fn render_status_lamp_rgba(status: &str) -> Vec<u8> {
     let size: usize = 16;
     let mut rgba = vec![0u8; size * size * 4];
     let (r, g, b) = match status {
-        "online" => (15u8, 118u8, 110u8),   // Emerald-teal
-        "degraded" => (180u8, 83u8, 9u8),   // Warm amber
-        _ => (185u8, 28u8, 28u8),           // Crimson offline
+        "online" => (15u8, 118u8, 110u8), // Emerald-teal
+        "degraded" => (180u8, 83u8, 9u8), // Warm amber
+        _ => (185u8, 28u8, 28u8),         // Crimson offline
     };
 
     let center = 7.5f32;
@@ -287,11 +514,139 @@ pub fn render_status_lamp_rgba(status: &str) -> Vec<u8> {
     rgba
 }
 
+fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let vx = bx - ax;
+    let vy = by - ay;
+    let wx = px - ax;
+    let wy = py - ay;
+    let len_sq = vx * vx + vy * vy;
+    let t = if len_sq > 0.0 {
+        ((wx * vx + wy * vy) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let proj_x = ax + t * vx;
+    let proj_y = ay + t * vy;
+    ((px - proj_x).powi(2) + (py - proj_y).powi(2)).sqrt()
+}
+
+fn rounded_box_sdf(px: f32, py: f32, cx: f32, cy: f32, half: f32, radius: f32) -> f32 {
+    let qx = (px - cx).abs() - (half - radius);
+    let qy = (py - cy).abs() - (half - radius);
+    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    let inside = qx.max(qy).min(0.0);
+    outside + inside - radius
+}
+
+/// Renders a crisp 32x32 high-DPI antialiased branded `N` tray icon with a bottom-right status dot.
+/// Uses 4x4 supersampling so diagonals, squircle corners, and status halo stay razor-sharp on
+/// macOS Retina, Windows 150%/200% scaling, and Linux system trays.
+pub fn render_branded_tray_icon_rgba(status: &str) -> Vec<u8> {
+    let size = TRAY_ICON_SIZE as usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    let dot_rgb: (f32, f32, f32) = match status {
+        "online" => (16.0, 185.0, 129.0),   // Emerald #10b981
+        "degraded" => (245.0, 158.0, 11.0), // Amber #f59e0b
+        _ => (239.0, 68.0, 68.0),           // Crimson #ef4444
+    };
+
+    const SUB: usize = 4;
+    let inv_samples = 1.0 / (SUB * SUB) as f32;
+
+    for y in 0..size {
+        for x in 0..size {
+            let mut acc_r = 0.0f32;
+            let mut acc_g = 0.0f32;
+            let mut acc_b = 0.0f32;
+            let mut acc_a = 0.0f32;
+
+            for sy in 0..SUB {
+                for sx in 0..SUB {
+                    let px = x as f32 + (sx as f32 + 0.5) / SUB as f32;
+                    let py = y as f32 + (sy as f32 + 0.5) / SUB as f32;
+
+                    // Bottom-right status indicator badge (drawn over squircle)
+                    let dot_dist = ((px - 25.0).powi(2) + (py - 25.0).powi(2)).sqrt();
+                    if dot_dist <= 4.1 {
+                        acc_r += dot_rgb.0;
+                        acc_g += dot_rgb.1;
+                        acc_b += dot_rgb.2;
+                        acc_a += 1.0;
+                        continue;
+                    }
+                    if dot_dist <= 5.7 {
+                        // High-contrast dark cutout halo around the status dot
+                        acc_r += 11.0;
+                        acc_g += 18.0;
+                        acc_b += 32.0;
+                        acc_a += 1.0;
+                        continue;
+                    }
+
+                    // Rounded squircle tile (centered slightly up-left to balance status dot)
+                    let sdf = rounded_box_sdf(px, py, 15.0, 15.0, 13.5, 6.2);
+                    if sdf <= 0.0 {
+                        // Subtle inner border for contrast on dark taskbars
+                        let in_border = sdf > -1.15;
+                        let in_n = {
+                            let y_ok = (7.4..=22.6).contains(&py);
+                            let left_stem = y_ok && (7.8..=10.8).contains(&px);
+                            let right_stem = y_ok && (19.2..=22.2).contains(&px);
+                            let diag = y_ok
+                                && dist_to_segment(px, py, 9.3, 8.8, 20.7, 21.2) <= 1.55;
+                            left_stem || right_stem || diag
+                        };
+
+                        if in_n {
+                            acc_r += 248.0;
+                            acc_g += 250.0;
+                            acc_b += 252.0;
+                            acc_a += 1.0;
+                        } else if in_border {
+                            acc_r += 71.0;
+                            acc_g += 85.0;
+                            acc_b += 105.0;
+                            acc_a += 1.0;
+                        } else {
+                            // Deep slate-navy vertical gradient (#0f172a -> #1e293b)
+                            let t = ((py - 1.5) / 27.0).clamp(0.0, 1.0);
+                            acc_r += 15.0 + t * 15.0;
+                            acc_g += 23.0 + t * 18.0;
+                            acc_b += 42.0 + t * 17.0;
+                            acc_a += 1.0;
+                        }
+                    }
+                }
+            }
+
+            let idx = (y * size + x) * 4;
+            if acc_a > 0.0 {
+                let coverage = (acc_a * inv_samples).clamp(0.0, 1.0);
+                rgba[idx] = (acc_r / acc_a).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 1] = (acc_g / acc_a).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 2] = (acc_b / acc_a).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 3] = (coverage * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    rgba
+}
+
 pub fn build_file_drop_dispatch_js(paths: &[String]) -> String {
     let payload = serde_json::json!({ "paths": paths });
     let serialized = serde_json::to_string(&payload).unwrap_or_else(|_| "{\"paths\":[]}".into());
     format!(
         "window.dispatchEvent(new CustomEvent('nous:file-drop', {{ detail: {} }}));",
+        serialized
+    )
+}
+
+pub fn build_drag_hover_dispatch_js(active: bool) -> String {
+    let payload = serde_json::json!({ "active": active });
+    let serialized =
+        serde_json::to_string(&payload).unwrap_or_else(|_| "{\"active\":false}".into());
+    format!(
+        "window.dispatchEvent(new CustomEvent('nous:drag-hover', {{ detail: {} }}));",
         serialized
     )
 }
@@ -308,6 +663,97 @@ pub fn build_profile_switch_dispatch_js(profile: &str, hub_url: &str) -> String 
 pub fn build_check_updates_dispatch_js() -> String {
     "window.dispatchEvent(new CustomEvent('nous:check-updates', { detail: { manual: true } }));"
         .to_string()
+}
+
+pub fn build_native_action_dispatch_js(action: &str) -> String {
+    let payload = serde_json::json!({ "action": action });
+    let serialized = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+    format!(
+        "window.dispatchEvent(new CustomEvent('nous:native-action', {{ detail: {} }}));",
+        serialized
+    )
+}
+
+pub fn build_update_progress_dispatch_js(payload: &Value) -> String {
+    let serialized = serde_json::to_string(payload).unwrap_or_else(|_| "{}".into());
+    format!(
+        "window.dispatchEvent(new CustomEvent('nous:update-progress', {{ detail: {} }}));",
+        serialized
+    )
+}
+
+fn focus_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn emit_native_action(app: &AppHandle, action: &str) {
+    focus_main_window(app);
+    if let Some(win) = app.get_webview_window("main") {
+        let js = build_native_action_dispatch_js(action);
+        let _ = win.eval(&js);
+    }
+}
+
+fn clamp_window_to_monitor_work_area(win: &WebviewWindow) {
+    if win.is_maximized().unwrap_or(false) {
+        return;
+    }
+    let monitor = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else {
+        return;
+    };
+
+    let scale = monitor.scale_factor().max(0.5);
+    let work = monitor.work_area();
+    let work_w = work.size.width as f64 / scale;
+    let work_h = work.size.height as f64 / scale;
+
+    let (cur_w, cur_h) = win
+        .inner_size()
+        .map(|s| (s.width as f64 / scale, s.height as f64 / scale))
+        .unwrap_or((DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT));
+
+    let (clamped_w, clamped_h) = clamp_window_size_to_work_area(
+        cur_w,
+        cur_h,
+        work_w,
+        work_h,
+        MIN_WINDOW_WIDTH,
+        MIN_WINDOW_HEIGHT,
+    );
+
+    let size_exceeds = cur_w > clamped_w + 1.0 || cur_h > clamped_h + 1.0;
+
+    let bounds_overflow = match (win.outer_position(), win.outer_size()) {
+        (Ok(pos), Ok(outer)) => {
+            let work_left = work.position.x;
+            let work_top = work.position.y;
+            let work_right = work_left.saturating_add(work.size.width as i32);
+            let work_bottom = work_top.saturating_add(work.size.height as i32);
+            let win_right = pos.x.saturating_add(outer.width as i32);
+            let win_bottom = pos.y.saturating_add(outer.height as i32);
+            pos.x < work_left
+                || pos.y < work_top
+                || win_right > work_right
+                || win_bottom > work_bottom
+        }
+        _ => false,
+    };
+
+    if size_exceeds {
+        let _ = win.set_size(LogicalSize::new(clamped_w, clamped_h));
+        let _ = win.center();
+    } else if bounds_overflow {
+        let _ = win.center();
+    }
 }
 
 #[tauri::command]
@@ -337,6 +783,7 @@ fn get_desktop_info(state: State<'_, DesktopState>) -> DesktopRuntimeInfo {
         hub_url,
         updater_endpoint,
         available_profiles,
+        overlay_titlebar: cfg!(target_os = "macos"),
     }
 }
 
@@ -364,7 +811,11 @@ fn get_local_profile_credentials(profile: String) -> Result<LocalProfileCredenti
 #[tauri::command]
 fn set_tray_status(app: AppHandle, status: String, tooltip: String) -> Result<(), String> {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let icon = Image::new_owned(render_status_lamp_rgba(&status), 16, 16);
+        let icon = Image::new_owned(
+            render_branded_tray_icon_rgba(&status),
+            TRAY_ICON_SIZE,
+            TRAY_ICON_SIZE,
+        );
         tray.set_icon(Some(icon)).map_err(|e| e.to_string())?;
         tray.set_tooltip(Some(tooltip)).map_err(|e| e.to_string())?;
     }
@@ -375,9 +826,11 @@ fn set_tray_status(app: AppHandle, status: String, tooltip: String) -> Result<()
 fn toggle_main_window(app: AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("main") {
         let visible = win.is_visible().unwrap_or(true);
-        if visible {
+        let minimized = win.is_minimized().unwrap_or(false);
+        if visible && !minimized {
             win.hide().map_err(|e| e.to_string())?;
         } else {
+            let _ = win.unminimize();
             win.show().map_err(|e| e.to_string())?;
             win.set_focus().map_err(|e| e.to_string())?;
         }
@@ -385,8 +838,294 @@ fn toggle_main_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !is_allowed_external_url(trimmed) {
+        return Err(format!(
+            "Refused to open URL with disallowed scheme (only http/https permitted): {}",
+            trimmed
+        ));
+    }
+    app.opener()
+        .open_url(trimmed, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_hub_credential(hub_url: String, token: String) -> Result<bool, String> {
+    let Some(key) = normalize_hub_credential_key(&hub_url) else {
+        return Err("Invalid Hub URL".to_string());
+    };
+    let clean_token = token.trim().to_string();
+    if clean_token.is_empty() {
+        return Err("Token must not be empty".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || match keyring::Entry::new(KEYRING_SERVICE, &key) {
+        Ok(entry) => match entry.set_password(&clean_token) {
+            Ok(()) => Ok(true),
+            Err(_) => Ok(false),
+        },
+        Err(_) => Ok(false),
+    })
+    .await
+    .unwrap_or(Ok(false))
+}
+
+#[tauri::command]
+async fn load_hub_credential(hub_url: String) -> Result<Option<String>, String> {
+    let Some(key) = normalize_hub_credential_key(&hub_url) else {
+        return Ok(None);
+    };
+    tauri::async_runtime::spawn_blocking(move || match keyring::Entry::new(KEYRING_SERVICE, &key) {
+        Ok(entry) => match entry.get_password() {
+            Ok(secret) if !secret.trim().is_empty() => Ok(Some(secret)),
+            Ok(_) | Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Ok(None),
+        },
+        Err(_) => Ok(None),
+    })
+    .await
+    .unwrap_or(Ok(None))
+}
+
+#[tauri::command]
+async fn delete_hub_credential(hub_url: String) -> Result<bool, String> {
+    let Some(key) = normalize_hub_credential_key(&hub_url) else {
+        return Ok(false);
+    };
+    tauri::async_runtime::spawn_blocking(move || match keyring::Entry::new(KEYRING_SERVICE, &key) {
+        Ok(entry) => match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(true),
+            Err(_) => Ok(false),
+        },
+        Err(_) => Ok(false),
+    })
+    .await
+    .unwrap_or(Ok(false))
+}
+
+#[tauri::command]
+fn set_window_theme(app: AppHandle, theme: String) -> Result<(), String> {
+    let parsed = match theme.trim().to_ascii_lowercase().as_str() {
+        "light" => Some(Theme::Light),
+        "dark" => Some(Theme::Dark),
+        _ => None,
+    };
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_theme(parsed);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_window_title(app: AppHandle, title: String) -> Result<(), String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        win.set_title(trimmed).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_badge_count(app: AppHandle, count: Option<i64>) -> Result<(), String> {
+    let normalized = count.filter(|&n| n > 0);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_badge_count(normalized);
+        #[cfg(target_os = "windows")]
+        {
+            let focused = win.is_focused().unwrap_or(false);
+            if normalized.is_some() && !focused {
+                let _ = win.request_user_attention(Some(UserAttentionType::Informational));
+            } else if normalized.is_none() {
+                let _ = win.request_user_attention(None);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = UserAttentionType::Informational;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn send_native_notification(app: AppHandle, title: String, body: String) -> Result<bool, String> {
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        return Ok(false);
+    }
+    let result = app
+        .notification()
+        .builder()
+        .title(clean_title)
+        .body(body.trim())
+        .show();
+    Ok(result.is_ok())
+}
+
+#[tauri::command]
+fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
+    Ok(app.autolaunch().is_enabled().unwrap_or(false))
+}
+
+#[tauri::command]
+fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let manager = app.autolaunch();
+    let res = if enabled {
+        manager.enable()
+    } else {
+        manager.disable()
+    };
+    res.map_err(|e| e.to_string())?;
+    Ok(manager.is_enabled().unwrap_or(enabled))
+}
+
+#[tauri::command]
+fn read_dropped_file_base64(
+    state: State<'_, DesktopState>,
+    path: String,
+) -> Result<DroppedFilePayload, String> {
+    state.dropped_files.read_file_base64(&path)
+}
+
+#[tauri::command]
+async fn check_custom_updater(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    endpoint: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<Option<CustomUpdateInfo>, String> {
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(1_000, 120_000));
+    let mut builder = app.updater_builder().timeout(timeout);
+
+    if let Some(raw_ep) = endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_allowed_external_url(raw_ep) {
+            return Err("Custom updater endpoint must be a valid http(s) URL".to_string());
+        }
+        let parsed = Url::parse(raw_ep).map_err(|e| format!("Invalid updater endpoint: {}", e))?;
+        builder = builder
+            .endpoints(vec![parsed])
+            .map_err(|e| e.to_string())?;
+    }
+
+    let updater = builder.build().map_err(|e| e.to_string())?;
+    let maybe_update = updater.check().await.map_err(|e| e.to_string())?;
+
+    if let Some(update) = maybe_update {
+        let info = CustomUpdateInfo {
+            version: update.version.clone(),
+            current_version: update.current_version.clone(),
+            notes: update.body.clone(),
+            date: update.date.map(|d| d.to_string()),
+        };
+        if let Ok(mut pending) = state.pending_update.lock() {
+            *pending = Some(update);
+        }
+        Ok(Some(info))
+    } else {
+        if let Ok(mut pending) = state.pending_update.lock() {
+            *pending = None;
+        }
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+async fn install_pending_update(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<bool, String> {
+    let maybe_update = state
+        .pending_update
+        .lock()
+        .map_err(|_| "Updater state lock poisoned".to_string())?
+        .take();
+    let Some(update) = maybe_update else {
+        return Ok(false);
+    };
+
+    let started = AtomicBool::new(false);
+    let downloaded = AtomicU64::new(0);
+    let app_for_chunk = app.clone();
+    let app_for_finish = app.clone();
+
+    update
+        .download_and_install(
+            move |chunk_length, content_length| {
+                if !started.swap(true, Ordering::SeqCst) {
+                    if let Some(win) = app_for_chunk.get_webview_window("main") {
+                        let js = build_update_progress_dispatch_js(&serde_json::json!({
+                            "event": "Started",
+                            "contentLength": content_length,
+                        }));
+                        let _ = win.eval(&js);
+                    }
+                }
+                let total_dl = downloaded
+                    .fetch_add(chunk_length as u64, Ordering::SeqCst)
+                    .saturating_add(chunk_length as u64);
+                let progress_pct = content_length
+                    .filter(|&cl| cl > 0)
+                    .map(|cl| ((total_dl.saturating_mul(100)) / cl).min(100));
+                if let Some(win) = app_for_chunk.get_webview_window("main") {
+                    let js = build_update_progress_dispatch_js(&serde_json::json!({
+                        "event": "Progress",
+                        "contentLength": content_length,
+                        "chunkLength": chunk_length,
+                        "downloadedBytes": total_dl,
+                        "progressPct": progress_pct,
+                    }));
+                    let _ = win.eval(&js);
+                }
+            },
+            move || {
+                if let Some(win) = app_for_finish.get_webview_window("main") {
+                    let js = build_update_progress_dispatch_js(&serde_json::json!({
+                        "event": "Finished",
+                        "progressPct": 100,
+                    }));
+                    let _ = win.eval(&js);
+                }
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(true)
+}
+
+#[tauri::command]
+fn relaunch_desktop_app(app: AppHandle) {
+    app.restart();
+}
+
+#[tauri::command]
+async fn read_clipboard_text(app: AppHandle) -> Result<Option<String>, String> {
+    // Run on a blocking worker thread (never the main thread) to prevent Linux X11/Wayland deadlocks.
+    tauri::async_runtime::spawn_blocking(move || match app.clipboard().read_text() {
+        Ok(text) => Ok(Some(text)),
+        Err(_) => Ok(None),
+    })
+    .await
+    .unwrap_or(Ok(None))
+}
+
+#[tauri::command]
+async fn write_clipboard_text(app: AppHandle, text: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.clipboard().write_text(text).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn switch_profile(app: &AppHandle, profile: &str) {
-    let hub_url = resolve_profile_hub_url_in(resolve_profiles_root_dir().as_deref(), profile, false);
+    let hub_url =
+        resolve_profile_hub_url_in(resolve_profiles_root_dir().as_deref(), profile, false);
     if let Some(state) = app.try_state::<DesktopState>() {
         if let Ok(mut p) = state.profile.lock() {
             *p = profile.to_string();
@@ -395,20 +1134,188 @@ fn switch_profile(app: &AppHandle, profile: &str) {
             *u = hub_url.clone();
         }
     }
+    focus_main_window(app);
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.set_focus();
         let js = build_profile_switch_dispatch_js(profile, &hub_url);
         let _ = win.eval(&js);
     }
 }
 
 fn trigger_update_check(app: &AppHandle) {
+    focus_main_window(app);
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.set_focus();
         let js = build_check_updates_dispatch_js();
         let _ = win.eval(&js);
+    }
+}
+
+fn build_tray_menu(
+    app: &tauri::App,
+    discovered_profiles: &[LocalProfileSummary],
+) -> tauri::Result<Menu<tauri::Wry>> {
+    let menu = Menu::new(app)?;
+    let show_item = MenuItem::with_id(app, "tray:show", "显示主窗口", true, None::<&str>)?;
+    menu.append(&show_item)?;
+
+    if !discovered_profiles.is_empty() {
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+        for summary in discovered_profiles {
+            let id = format!("tray:profile:{}", summary.profile);
+            let label = format!("切换本地环境：{}", summary.profile);
+            let item = MenuItem::with_id(app, id, label, true, None::<&str>)?;
+            menu.append(&item)?;
+        }
+    }
+
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    let new_session_item =
+        MenuItem::with_id(app, "tray:new_session", "新建对话", true, None::<&str>)?;
+    let settings_item =
+        MenuItem::with_id(app, "tray:settings", "打开设置...", true, None::<&str>)?;
+    let updates_item =
+        MenuItem::with_id(app, "tray:check_updates", "检查更新...", true, None::<&str>)?;
+    menu.append(&new_session_item)?;
+    menu.append(&settings_item)?;
+    menu.append(&updates_item)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+
+    let quit_item = MenuItem::with_id(app, "tray:quit", "退出 Nous", true, None::<&str>)?;
+    menu.append(&quit_item)?;
+    Ok(menu)
+}
+
+#[allow(dead_code)]
+fn build_app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
+    let app_submenu = Submenu::with_items(
+        app,
+        "Nous",
+        true,
+        &[
+            &PredefinedMenuItem::about(app, Some("关于 Nous"), None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(app, "app:settings", "设置...", true, Some("CmdOrCtrl+,"))?,
+            &MenuItem::with_id(app, "app:check_updates", "检查更新...", true, None::<&str>)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::services(app, Some("服务"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::hide(app, Some("隐藏 Nous"))?,
+            &PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?,
+            &PredefinedMenuItem::show_all(app, Some("全部显示"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::quit(app, Some("退出 Nous"))?,
+        ],
+    )?;
+
+    let file_submenu = Submenu::with_items(
+        app,
+        "文件",
+        true,
+        &[
+            &MenuItem::with_id(app, "app:new_session", "新建对话", true, Some("CmdOrCtrl+N"))?,
+            &MenuItem::with_id(
+                app,
+                "app:command_palette",
+                "快速搜索...",
+                true,
+                Some("CmdOrCtrl+K"),
+            )?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, Some("关闭窗口"))?,
+        ],
+    )?;
+
+    let edit_submenu = Submenu::with_items(
+        app,
+        "编辑",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, Some("撤销"))?,
+            &PredefinedMenuItem::redo(app, Some("重做"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, Some("剪切"))?,
+            &PredefinedMenuItem::copy(app, Some("拷贝"))?,
+            &PredefinedMenuItem::paste(app, Some("粘贴"))?,
+            &PredefinedMenuItem::select_all(app, Some("全选"))?,
+        ],
+    )?;
+
+    let view_submenu = Submenu::with_items(
+        app,
+        "视图",
+        true,
+        &[
+            &MenuItem::with_id(
+                app,
+                "app:toggle_sidebar",
+                "切换侧边栏",
+                true,
+                Some("CmdOrCtrl+B"),
+            )?,
+            &MenuItem::with_id(
+                app,
+                "app:toggle_inspector",
+                "切换右侧面板",
+                true,
+                Some("CmdOrCtrl+."),
+            )?,
+            &MenuItem::with_id(app, "app:reload_data", "刷新数据", true, Some("CmdOrCtrl+R"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::fullscreen(app, Some("进入 / 退出全屏"))?,
+        ],
+    )?;
+
+    let window_submenu = Submenu::with_items(
+        app,
+        "窗口",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, Some("最小化"))?,
+            &PredefinedMenuItem::zoom(app, Some("缩放"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(app, "app:show_main", "显示主窗口", true, None::<&str>)?,
+        ],
+    )?;
+
+    Menu::with_items(
+        app,
+        &[
+            &app_submenu,
+            &file_submenu,
+            &edit_submenu,
+            &view_submenu,
+            &window_submenu,
+        ],
+    )
+}
+
+fn dispatch_tray_menu_event(app: &AppHandle, id: &str) {
+    if let Some(profile) = id.strip_prefix("tray:profile:") {
+        if is_safe_profile_name(profile) {
+            switch_profile(app, profile);
+        }
+        return;
+    }
+    match id {
+        "tray:show" => focus_main_window(app),
+        "tray:new_session" => emit_native_action(app, "new-session"),
+        "tray:settings" => emit_native_action(app, "open-settings"),
+        "tray:check_updates" => trigger_update_check(app),
+        "tray:quit" => app.exit(0),
+        _ => {}
+    }
+}
+
+fn dispatch_app_menu_event(app: &AppHandle, id: &str) {
+    match id {
+        "app:new_session" => emit_native_action(app, "new-session"),
+        "app:settings" => emit_native_action(app, "open-settings"),
+        "app:toggle_sidebar" => emit_native_action(app, "toggle-sidebar"),
+        "app:toggle_inspector" => emit_native_action(app, "toggle-inspector"),
+        "app:command_palette" => emit_native_action(app, "open-command-palette"),
+        "app:reload_data" => emit_native_action(app, "reload-data"),
+        "app:check_updates" => trigger_update_check(app),
+        "app:show_main" => focus_main_window(app),
+        _ => {}
     }
 }
 
@@ -417,46 +1324,125 @@ pub fn run() {
     let initial_profile = std::env::var("NOUS_PROFILE").unwrap_or_else(|_| "work".to_string());
     let initial_hub_url = resolve_profile_hub_url(&initial_profile);
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
+        // Single-instance MUST be registered first so secondary launches immediately hand off & exit.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            focus_main_window(app);
+        }))
+        // Persist window size, position, and maximized state (exclude VISIBLE so tray-hidden apps reopen visibly).
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(StateFlags::all() & !StateFlags::VISIBLE)
+                .build(),
+        )
+        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .plugin(tauri_plugin_clipboard_manager::init())
         .manage(DesktopState {
             profile: Mutex::new(initial_profile),
             hub_url: Mutex::new(initial_hub_url),
+            dropped_files: DroppedFileAllowlist::new(),
+            drag_hover_active: AtomicBool::new(false),
+            pending_update: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             get_desktop_info,
             list_local_profiles,
             get_local_profile_credentials,
             set_tray_status,
-            toggle_main_window
+            toggle_main_window,
+            open_external_url,
+            save_hub_credential,
+            load_hub_credential,
+            delete_hub_credential,
+            set_window_theme,
+            set_window_title,
+            set_badge_count,
+            send_native_notification,
+            get_autostart_enabled,
+            set_autostart_enabled,
+            read_dropped_file_base64,
+            check_custom_updater,
+            install_pending_update,
+            relaunch_desktop_app,
+            read_clipboard_text,
+            write_clipboard_text
         ])
+        .on_menu_event(|app, event| {
+            let id = event.id().as_ref();
+            if id.starts_with("app:") {
+                dispatch_app_menu_event(app, id);
+            }
+        })
         .setup(|app| {
-            let show_item = MenuItem::with_id(app, "show", "Show / Hide Cockpit", true, None::<&str>)?;
-            let work_item = MenuItem::with_id(app, "profile_work", "Profile: Work", true, None::<&str>)?;
-            let home_item = MenuItem::with_id(app, "profile_home", "Profile: Home", true, None::<&str>)?;
-            let updates_item = MenuItem::with_id(app, "check_updates", "Check for Updates...", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Quit Nous", true, None::<&str>)?;
-            let menu = Menu::with_items(
-                app,
-                &[&show_item, &work_item, &home_item, &updates_item, &quit_item],
-            )?;
+            // Create the main window programmatically from tauri.conf.json so we can attach
+            // strict external-link guards (`on_new_window` + `on_navigation`) and work-area clamping.
+            let win_config = app
+                .config()
+                .app
+                .windows
+                .first()
+                .cloned()
+                .ok_or("Missing main window configuration in tauri.conf.json")?;
 
-            let lamp = Image::new_owned(render_status_lamp_rgba("degraded"), 16, 16);
-            let _tray = TrayIconBuilder::with_id(TRAY_ID)
-                .icon(lamp)
-                .tooltip("Nous Agent OS Cockpit")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        let _ = toggle_main_window(app.clone());
+            let app_for_new_win = app.handle().clone();
+            let app_for_nav = app.handle().clone();
+
+            let main_win = WebviewWindowBuilder::from_config(app.handle(), &win_config)?
+                .on_new_window(move |url, _features| {
+                    if is_allowed_external_url(url.as_str()) {
+                        let _ = app_for_new_win
+                            .opener()
+                            .open_url(url.as_str(), None::<&str>);
                     }
-                    "profile_work" => switch_profile(app, "work"),
-                    "profile_home" => switch_profile(app, "home"),
-                    "check_updates" => trigger_update_check(app),
-                    "quit" => app.exit(0),
-                    _ => {}
+                    tauri::webview::NewWindowResponse::Deny
+                })
+                .on_navigation(move |url| {
+                    if is_internal_app_navigation_url(url) {
+                        return true;
+                    }
+                    if is_allowed_external_url(url.as_str()) {
+                        let _ = app_for_nav.opener().open_url(url.as_str(), None::<&str>);
+                    }
+                    false
+                })
+                .build()?;
+
+            // Clamp initial/restored window safely inside the active monitor's usable work area
+            // (prevents Windows 1279x727 taskbar clipping and off-screen restores).
+            clamp_window_to_monitor_work_area(&main_win);
+
+            // Attach full localized macOS application menu bar (Windows/Linux keep clean frameless
+            // topbar without a light-mode native Win32/GTK menu strip).
+            #[cfg(target_os = "macos")]
+            {
+                let app_menu = build_app_menu(app)?;
+                app.set_menu(app_menu)?;
+            }
+
+            // Build localized Chinese system tray menu listing ONLY actually discovered local profiles.
+            let discovered_profiles =
+                discover_local_profiles_in(resolve_profiles_root_dir().as_deref());
+            let tray_menu = build_tray_menu(app, &discovered_profiles)?;
+            let tray_icon = Image::new_owned(
+                render_branded_tray_icon_rgba("degraded"),
+                TRAY_ICON_SIZE,
+                TRAY_ICON_SIZE,
+            );
+
+            let _tray = TrayIconBuilder::with_id(TRAY_ID)
+                .icon(tray_icon)
+                .tooltip("Nous Agent OS Cockpit")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| {
+                    dispatch_tray_menu_event(app, event.id.as_ref());
                 })
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
@@ -473,14 +1459,49 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| match event {
-            // Deliver TRUE local OS absolute file paths to the WebView on drag-and-drop
+            // Notify WebView of native OS drag hover states (deduplicated so Over doesn't spam eval).
+            WindowEvent::DragDrop(DragDropEvent::Enter { .. })
+            | WindowEvent::DragDrop(DragDropEvent::Over { .. }) => {
+                let app = window.app_handle();
+                let should_emit = app
+                    .try_state::<DesktopState>()
+                    .map(|s| !s.drag_hover_active.swap(true, Ordering::SeqCst))
+                    .unwrap_or(true);
+                if should_emit {
+                    if let Some(webview) = app.get_webview_window(window.label()) {
+                        let _ = webview.eval(&build_drag_hover_dispatch_js(true));
+                    }
+                }
+            }
+            WindowEvent::DragDrop(DragDropEvent::Leave) => {
+                let app = window.app_handle();
+                let should_emit = app
+                    .try_state::<DesktopState>()
+                    .map(|s| s.drag_hover_active.swap(false, Ordering::SeqCst))
+                    .unwrap_or(true);
+                if should_emit {
+                    if let Some(webview) = app.get_webview_window(window.label()) {
+                        let _ = webview.eval(&build_drag_hover_dispatch_js(false));
+                    }
+                }
+            }
+            // Record dropped paths in the allowlist and deliver true local OS paths to the WebView.
             WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
+                let app = window.app_handle();
+                if let Some(state) = app.try_state::<DesktopState>() {
+                    if state.drag_hover_active.swap(false, Ordering::SeqCst) {
+                        if let Some(webview) = app.get_webview_window(window.label()) {
+                            let _ = webview.eval(&build_drag_hover_dispatch_js(false));
+                        }
+                    }
+                    state.dropped_files.record_paths(paths);
+                }
                 let abs_paths: Vec<String> = paths
                     .iter()
                     .map(|p| p.to_string_lossy().into_owned())
                     .collect();
                 if !abs_paths.is_empty() {
-                    if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
+                    if let Some(webview) = app.get_webview_window(window.label()) {
                         let js = build_file_drop_dispatch_js(&abs_paths);
                         let _ = webview.eval(&js);
                     }
@@ -495,8 +1516,21 @@ pub fn run() {
             }
             _ => {}
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Nous Tauri v2 desktop cockpit");
+        .build(tauri::generate_context!())
+        .expect("error while building Nous Tauri v2 desktop cockpit");
+
+    app.run(|app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } = event
+        {
+            focus_main_window(app_handle);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (app_handle, event);
+    });
 }
 
 #[cfg(test)]
@@ -637,5 +1671,199 @@ mod tests {
         let js = build_check_updates_dispatch_js();
         assert!(js.contains("nous:check-updates"));
         assert!(js.contains("manual: true"));
+    }
+
+    #[test]
+    fn clamps_window_size_to_work_area_for_windows_laptop_and_desktop() {
+        // Windows 14" 1080p@150% laptop work area (1279x727 above taskbar)
+        let (w, h) = clamp_window_size_to_work_area(
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+            1279.0,
+            727.0,
+            MIN_WINDOW_WIDTH,
+            MIN_WINDOW_HEIGHT,
+        );
+        assert_eq!((w, h), (1247.0, 695.0));
+        assert!(w <= 1279.0 - WORK_AREA_MARGIN);
+        assert!(h <= 727.0 - WORK_AREA_MARGIN);
+        assert!(w >= MIN_WINDOW_WIDTH);
+        assert!(h >= MIN_WINDOW_HEIGHT);
+
+        // Large 1920x1040 desktop monitor retains full 1360x860 default
+        let (dw, dh) = clamp_window_size_to_work_area(
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+            1920.0,
+            1040.0,
+            MIN_WINDOW_WIDTH,
+            MIN_WINDOW_HEIGHT,
+        );
+        assert_eq!((dw, dh), (1360.0, 860.0));
+
+        // Ultra-compact 800x600 display never overflows past work area
+        let (sw, sh) = clamp_window_size_to_work_area(
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+            800.0,
+            600.0,
+            MIN_WINDOW_WIDTH,
+            MIN_WINDOW_HEIGHT,
+        );
+        assert!(sw <= 800.0);
+        assert!(sh <= 600.0);
+    }
+
+    #[test]
+    fn validates_allowed_external_urls_and_rejects_dangerous_schemes() {
+        assert!(is_allowed_external_url("https://github.com/dawnforge2026/nous"));
+        assert!(is_allowed_external_url("http://127.0.0.1:8787/health"));
+        assert!(is_allowed_external_url("  https://example.org/docs?a=1#top  "));
+
+        assert!(!is_allowed_external_url("file:///etc/passwd"));
+        assert!(!is_allowed_external_url("javascript:alert(1)"));
+        assert!(!is_allowed_external_url("data:text/html,<script>alert(1)</script>"));
+        assert!(!is_allowed_external_url("vbscript:msgbox(1)"));
+        assert!(!is_allowed_external_url("ftp://example.org/file"));
+        assert!(!is_allowed_external_url("about:blank"));
+        assert!(!is_allowed_external_url(""));
+        assert!(!is_allowed_external_url("/relative/path"));
+    }
+
+    #[test]
+    fn validates_internal_app_navigation_urls() {
+        assert!(is_internal_app_navigation_url(
+            &Url::parse("tauri://localhost/index.html").unwrap()
+        ));
+        assert!(is_internal_app_navigation_url(
+            &Url::parse("http://tauri.localhost/").unwrap()
+        ));
+        assert!(is_internal_app_navigation_url(
+            &Url::parse("https://tauri.localhost/settings").unwrap()
+        ));
+        assert!(is_internal_app_navigation_url(
+            &Url::parse("http://127.0.0.1:5173/").unwrap()
+        ));
+        assert!(is_internal_app_navigation_url(
+            &Url::parse("about:blank").unwrap()
+        ));
+
+        assert!(!is_internal_app_navigation_url(
+            &Url::parse("https://github.com/dawnforge2026/nous").unwrap()
+        ));
+        assert!(!is_internal_app_navigation_url(
+            &Url::parse("http://127.0.0.1:8787/").unwrap()
+        ));
+        assert!(!is_internal_app_navigation_url(
+            &Url::parse("file:///etc/passwd").unwrap()
+        ));
+    }
+
+    #[test]
+    fn normalizes_hub_credential_keys_consistently() {
+        assert_eq!(
+            normalize_hub_credential_key("HTTPS://Hub.Example.Test:8787/").as_deref(),
+            Some("https://hub.example.test:8787")
+        );
+        assert_eq!(
+            normalize_hub_credential_key("http://192.0.2.10:8787/api?x=1#frag").as_deref(),
+            Some("http://192.0.2.10:8787/api")
+        );
+        assert_eq!(normalize_hub_credential_key("file:///tmp/hub"), None);
+        assert_eq!(normalize_hub_credential_key("not-a-url"), None);
+    }
+
+    #[test]
+    fn renders_32x32_branded_tray_icon_with_distinct_status_dots() {
+        let online = render_branded_tray_icon_rgba("online");
+        let degraded = render_branded_tray_icon_rgba("degraded");
+        let offline = render_branded_tray_icon_rgba("offline");
+
+        let expected_len = (TRAY_ICON_SIZE * TRAY_ICON_SIZE * 4) as usize;
+        assert_eq!(online.len(), expected_len);
+        assert_eq!(degraded.len(), expected_len);
+        assert_eq!(offline.len(), expected_len);
+
+        // Outer top-left corner (0, 0) must stay transparent (rounded squircle)
+        assert_eq!(online[3], 0);
+
+        // Left vertical stem of branded white 'N' monogram at (9, 15) must be bright opaque white
+        let stem_idx = (15 * TRAY_ICON_SIZE as usize + 9) * 4;
+        assert_eq!(&online[stem_idx..stem_idx + 4], &[248, 250, 252, 255]);
+
+        // Status indicator dot center at (25, 25) must show distinct emerald/amber/crimson colors
+        let dot_idx = (25 * TRAY_ICON_SIZE as usize + 25) * 4;
+        assert_eq!(&online[dot_idx..dot_idx + 4], &[16, 185, 129, 255]);
+        assert_eq!(&degraded[dot_idx..dot_idx + 4], &[245, 158, 11, 255]);
+        assert_eq!(&offline[dot_idx..dot_idx + 4], &[239, 68, 68, 255]);
+    }
+
+    #[test]
+    fn enforces_dropped_file_allowlist_and_size_cap() {
+        let dir = make_temp_dir("drop-allowlist");
+        let allowed_file = dir.join("screenshot.png");
+        let forbidden_file = dir.join("secret.env");
+        let png_bytes = b"\x89PNG\r\n\x1a\nhello-nous";
+        fs::write(&allowed_file, png_bytes).unwrap();
+        fs::write(&forbidden_file, b"SECRET=do-not-read").unwrap();
+
+        let allowlist = DroppedFileAllowlist::new();
+        // Before any drop event, both files MUST be denied
+        assert!(allowlist
+            .read_file_base64(&allowed_file.to_string_lossy())
+            .is_err());
+        assert!(allowlist
+            .read_file_base64(&forbidden_file.to_string_lossy())
+            .is_err());
+
+        // Record ONLY allowed_file from a Drop event
+        allowlist.record_paths(std::slice::from_ref(&allowed_file));
+
+        // Non-dropped sibling file MUST STILL be denied
+        assert!(allowlist
+            .read_file_base64(&forbidden_file.to_string_lossy())
+            .is_err());
+
+        // Dropped file reads cleanly with accurate MIME type and base64 payload
+        let payload = allowlist
+            .read_file_base64(&allowed_file.to_string_lossy())
+            .expect("dropped file should be readable");
+        assert_eq!(payload.filename, "screenshot.png");
+        assert_eq!(payload.mime_type, "image/png");
+        assert_eq!(payload.byte_size, png_bytes.len() as u64);
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&payload.base64)
+                .unwrap(),
+            png_bytes
+        );
+
+        // Even if dropped, files larger than 20 MiB MUST be rejected before reading into memory
+        let huge_file = dir.join("oversized.bin");
+        {
+            let f = fs::File::create(&huge_file).unwrap();
+            f.set_len(MAX_DROPPED_FILE_BYTES + 1).unwrap();
+        }
+        allowlist.record_paths(std::slice::from_ref(&huge_file));
+        let err = allowlist
+            .read_file_base64(&huge_file.to_string_lossy())
+            .expect_err("oversized dropped file must be rejected");
+        assert!(err.contains("20 MiB"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn builds_drag_hover_and_native_action_dispatch_js() {
+        let hover_on = build_drag_hover_dispatch_js(true);
+        assert!(hover_on.contains("nous:drag-hover"));
+        assert!(hover_on.contains("\"active\":true"));
+
+        let hover_off = build_drag_hover_dispatch_js(false);
+        assert!(hover_off.contains("\"active\":false"));
+
+        let action_js = build_native_action_dispatch_js("open-settings");
+        assert!(action_js.contains("nous:native-action"));
+        assert!(action_js.contains("\"action\":\"open-settings\""));
     }
 }

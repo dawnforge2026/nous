@@ -6,9 +6,13 @@ import {
   captureCheckpoint,
   createWorktree,
   diffCheckpoints,
+  discoverGitRepos,
+  getWorktreeLiveDiff,
+  getWorktreeStatus,
   listCheckpoints,
   listWorktrees,
   pruneCheckpoints,
+  pruneCheckpointsAfter,
   removeWorktree,
   restoreCheckpoint,
   runGit,
@@ -19,7 +23,7 @@ describe("@nous/git-workspace", () => {
 
   afterEach(() => {
     for (const d of dirs.splice(0)) {
-      rmSync(d, { recursive: true, force: true });
+      rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -64,7 +68,7 @@ describe("@nous/git-workspace", () => {
 
     await removeWorktree({ repoPath: repo, worktreePath: wtDir, force: true });
     expect((await listWorktrees(repo)).length).toBe(1);
-  });
+  }, 20_000);
 
   it("captures hidden ref checkpoints without polluting real .git/index, skips oversized blobs, diffs, and restores cleanly", async () => {
     const repo = await initTempRepo();
@@ -149,7 +153,7 @@ describe("@nous/git-workspace", () => {
     expect((await listCheckpoints(repo, "sess-cp")).map((c) => c.turnIndex)).toEqual([1, 2, 3]);
     expect(await pruneCheckpoints(repo, "sess-cp")).toBe(3);
     expect(await listCheckpoints(repo, "sess-cp")).toEqual([]);
-  });
+  }, 20_000);
 
   it("captures same-size tracked edits made within the same second even after crossing a 1s boundary (racy-git)", async () => {
     const repo = await initTempRepo();
@@ -181,4 +185,117 @@ describe("@nous/git-workspace", () => {
     const blobContent = (await runGit(repo, ["show", `${cp2.refName}:app.ts`])).stdout;
     expect(blobContent).toBe("export const version = 2;\n");
   }, 15_000);
+
+  it("PR #17: reports live worktree status and live-diff without octal-escaping CJK/space filenames across modes", async () => {
+    const repo = await initTempRepo();
+
+    const cleanStatus = await getWorktreeStatus(repo);
+    expect(cleanStatus.clean).toBe(true);
+    expect(cleanStatus.branch).toBe("main");
+    expect(cleanStatus.stagedCount).toBe(0);
+    expect(cleanStatus.unstagedCount).toBe(0);
+    expect(cleanStatus.untrackedCount).toBe(0);
+
+    // Create staged CJK+space file, unstaged tracked edit, and untracked CJK+space file
+    const cjkStaged = "文档 说明.md";
+    const cjkUntracked = "新增 文件.ets";
+    writeFileSync(join(repo, cjkStaged), "# 初始文档\n");
+    await runGit(repo, ["add", cjkStaged]);
+    writeFileSync(join(repo, "app.ts"), "export const version = 42;\n");
+    writeFileSync(join(repo, cjkUntracked), "export struct Demo {}\n");
+
+    const status = await getWorktreeStatus(repo);
+    expect(status.clean).toBe(false);
+    expect(status.stagedCount).toBe(1);
+    expect(status.unstagedCount).toBe(1);
+    expect(status.untrackedCount).toBe(1);
+    expect(status.files.some((f) => f.path === cjkStaged && f.stagedStatus === "A")).toBe(true);
+    expect(status.files.some((f) => f.path === cjkUntracked && f.untracked)).toBe(true);
+
+    const stagedDiff = await getWorktreeLiveDiff(repo, { mode: "staged" });
+    expect(stagedDiff.diff).toContain(cjkStaged);
+    expect(stagedDiff.diff).not.toContain("\\346"); // never octal-escaped
+
+    const workingDiff = await getWorktreeLiveDiff(repo, { mode: "working_tree" });
+    expect(workingDiff.diff).toContain(cjkStaged);
+    expect(workingDiff.diff).toContain(cjkUntracked);
+    expect(workingDiff.diff).toContain("export const version = 42;");
+    expect(workingDiff.diff).not.toContain("\\346");
+
+    // Checkpoint diff also preserves unquoted CJK filenames
+    const cp1 = await captureCheckpoint({ worktreePath: repo, sessionId: "sess-cjk", turnIndex: 1 });
+    const cpDiff = await diffCheckpoints(repo, "HEAD", cp1.refName);
+    expect(cpDiff).toContain(cjkUntracked);
+    expect(cpDiff).not.toContain("\\346");
+
+    // Create branch commit & test vs_base against main
+    const wtDir = join(tmpdir(), `nous-wt-base-${Date.now()}`);
+    dirs.push(wtDir);
+    await createWorktree({ repoPath: repo, worktreePath: wtDir, branch: "feat/live-diff", baseRef: "main" });
+    writeFileSync(join(wtDir, "app.ts"), "export const version = 100;\n");
+    const env = {
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@nous.local",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@nous.local",
+    };
+    await runGit(wtDir, ["add", "app.ts"], env);
+    await runGit(wtDir, ["commit", "-m", "feat commit"], env);
+    const vsBase = await getWorktreeLiveDiff(wtDir, { mode: "vs_base", baseRef: "main" });
+    expect(vsBase.baseRef).toBe("main");
+    expect(vsBase.diff).toContain("+export const version = 100;");
+
+    // Turn 0 HEAD rollback + pruneCheckpointsAfter
+    const cp2 = await captureCheckpoint({ worktreePath: repo, sessionId: "sess-cjk", turnIndex: 2 });
+    expect(cp2.refName).toContain("/turn/2");
+    const restoredHead = await restoreCheckpoint(repo, "HEAD");
+    expect(restoredHead.removedExtraFiles).toContain(cjkUntracked);
+    expect(readFileSync(join(repo, "app.ts"), "utf-8").replace(/\r\n/g, "\n")).toBe(
+      "export const version = 1;\n",
+    );
+    const pruned = await pruneCheckpointsAfter(repo, "sess-cjk", 0);
+    expect(pruned).toBe(2);
+    expect(await listCheckpoints(repo, "sess-cjk")).toEqual([]);
+  }, 20_000);
+
+  it("PR #17: discovers primary Git repositories under allowedRoots up to depth 2 (excluding linked worktrees)", async () => {
+    const root = join(tmpdir(), `nous-discover-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    dirs.push(root);
+    const repoA = join(root, "alpha-repo");
+    const repoB = join(root, "group", "beta-repo");
+    const tooDeep = join(root, "a", "b", "c", "deep-repo");
+    const ignoredNodeModules = join(root, "node_modules", "ignored-repo");
+    mkdirSync(repoA, { recursive: true });
+    mkdirSync(repoB, { recursive: true });
+    mkdirSync(tooDeep, { recursive: true });
+    mkdirSync(ignoredNodeModules, { recursive: true });
+
+    const env = {
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@nous.local",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@nous.local",
+    };
+    for (const [dir, branch] of [
+      [repoA, "main"],
+      [repoB, "develop"],
+      [tooDeep, "main"],
+      [ignoredNodeModules, "main"],
+    ] as const) {
+      await runGit(dir, ["init", "-b", branch], env);
+      writeFileSync(join(dir, "README.md"), "# demo\n");
+      await runGit(dir, ["add", "README.md"], env);
+      await runGit(dir, ["commit", "-m", "init"], env);
+    }
+
+    // Create a linked worktree inside root (its .git is a file, not a directory -> must be excluded)
+    const linkedWt = join(root, "alpha-wt");
+    await createWorktree({ repoPath: repoA, worktreePath: linkedWt, branch: "feat/linked" });
+
+    const discovered = await discoverGitRepos([root], 2);
+    expect(discovered).toEqual([
+      { name: "alpha-repo", repoPath: repoA, defaultBranch: "main" },
+      { name: "beta-repo", repoPath: repoB, defaultBranch: "develop" },
+    ]);
+  }, 20_000);
 });

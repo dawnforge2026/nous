@@ -6,8 +6,12 @@ import {
   captureCheckpoint,
   createWorktree,
   diffCheckpoints,
+  discoverGitRepos,
+  getWorktreeLiveDiff,
+  getWorktreeStatus,
   listCheckpoints,
   listWorktrees,
+  pruneCheckpointsAfter,
   removeWorktree,
   restoreCheckpoint,
 } from "@nous/git-workspace";
@@ -17,8 +21,11 @@ import {
   currentPlatform,
   detectOsSandboxKind,
   findExecutableOnPath,
+  getDefaultPtyCwd,
+  getDefaultPtyShell,
   HerdrPtyRuntime,
   hostExec,
+  InteractivePtyManager,
   type BrowserBridgeOptions,
 } from "@nous/node-runtimes";
 import {
@@ -31,9 +38,14 @@ import {
   BrowserStreamInputRpcSchema,
   BrowserStreamStartParamsSchema,
   BrowserStreamStopParamsSchema,
+  GitDiscoverReposParamsSchema,
   HostExecParamsSchema,
+  PtyAttachParamsSchema,
+  PtyDetachParamsSchema,
+  PtyInputParamsSchema,
   PtyKillParamsSchema,
   PtyReadParamsSchema,
+  PtyResizeParamsSchema,
   PtyRunParamsSchema,
   PtyWriteParamsSchema,
   RunTurnParamsSchema,
@@ -44,8 +56,10 @@ import {
   WorktreeCreateParamsSchema,
   WorktreeDiffParamsSchema,
   WorktreeListParamsSchema,
+  WorktreeLiveDiffParamsSchema,
   WorktreeRemoveParamsSchema,
   WorktreeRestoreParamsSchema,
+  WorktreeStatusParamsSchema,
   type AcpPermissionPolicy,
   type ActiveRunReport,
   type ApprovalDecision,
@@ -167,6 +181,10 @@ export class NodeAgent {
   public readonly identity: NodeIdentity;
   public readonly browser: BrowserBridge;
   private readonly pty: HerdrPtyRuntime | null;
+  private readonly herdrExplicitlyInjected: boolean;
+  private readonly interactivePty = new InteractivePtyManager();
+  private readonly ptySubscriptions = new Map<string, () => void>();
+  private readonly herdrPollTimers = new Map<string, { timer: NodeJS.Timeout; lastSnapshot: string }>();
   private readonly adapters = new Map<string, AcpProviderAdapter>();
   private readonly activeRuns = new Map<string, ActiveRunState>();
   /** Highest generation established by `session.cancel` per session, fencing stale late `session.run_turn` RPCs. */
@@ -217,6 +235,7 @@ export class NodeAgent {
     this.handshakeTimeoutMs = opts.handshakeTimeoutMs ?? 10_000;
     this.reconnectBaseDelayMs = opts.reconnectBaseDelayMs ?? 200;
     this.browser = opts.browserBridge ?? new BrowserBridge(opts.browserOptions);
+    this.herdrExplicitlyInjected = Boolean(opts.herdrRuntime);
     this.pty =
       opts.herdrRuntime ??
       (findExecutableOnPath("hc") || findExecutableOnPath("herdr-core")
@@ -277,12 +296,32 @@ export class NodeAgent {
     });
   }
 
+  private detachPtyStream(name: string): void {
+    const unsub = this.ptySubscriptions.get(name);
+    if (unsub) {
+      unsub();
+      this.ptySubscriptions.delete(name);
+    }
+    const poller = this.herdrPollTimers.get(name);
+    if (poller) {
+      clearInterval(poller.timer);
+      this.herdrPollTimers.delete(name);
+    }
+  }
+
+  private detachAllPtyStreams(): void {
+    for (const name of [...this.ptySubscriptions.keys(), ...this.herdrPollTimers.keys()]) {
+      this.detachPtyStream(name);
+    }
+  }
+
   public async stop(): Promise<void> {
     this.stopped = true;
     for (const waiter of this.readyWaiters.splice(0)) {
       waiter.reject(new Error(`NodeAgent ${this.identity.nodeId} stopped before connecting`));
     }
     this.stopHeartbeatAndPing();
+    this.detachAllPtyStreams();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -297,6 +336,7 @@ export class NodeAgent {
     }
     this.pendingApprovals.clear();
     await this.browser.dispose().catch(() => undefined);
+    await this.interactivePty.dispose().catch(() => undefined);
     if (this.ws) {
       const closing = this.ws;
       this.ws = null;
@@ -408,6 +448,7 @@ export class NodeAgent {
       this.ws = null;
       this.registered = false;
       this.stopHeartbeatAndPing();
+      this.detachAllPtyStreams();
       if (code === 4003 && this.readyWaiters.length > 0) {
         const reason = reasonBuf.toString("utf-8") || "Node authentication or enrollment rejected";
         for (const waiter of this.readyWaiters.splice(0)) {
@@ -687,7 +728,16 @@ export class NodeAgent {
             replyOk({ delivered: false, mode: "not_running" });
             return;
           }
-          const steered = await adapter.steer(runState.runId, parsed.text);
+          const steerText =
+            parsed.artifacts && parsed.artifacts.length > 0
+              ? `${parsed.text}\n\n${parsed.artifacts
+                  .map(
+                    (a) =>
+                      `[Attached artifact: ${a.filename ?? a.artifactId} (${a.mime}${a.downloadUrl ? `, url=${a.downloadUrl}` : ""})]`,
+                  )
+                  .join("\n")}`
+              : parsed.text;
+          const steered = await adapter.steer(runState.runId, steerText);
           replyOk(steered);
           return;
         }
@@ -769,6 +819,32 @@ export class NodeAgent {
           return;
         }
 
+        case "worktree.status": {
+          const parsed = WorktreeStatusParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          const status = await getWorktreeStatus(parsed.worktreePath);
+          replyOk(status);
+          return;
+        }
+
+        case "worktree.live_diff": {
+          const parsed = WorktreeLiveDiffParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          const result = await getWorktreeLiveDiff(parsed.worktreePath, {
+            mode: parsed.mode,
+            baseRef: parsed.baseRef,
+          });
+          replyOk(result);
+          return;
+        }
+
+        case "git.discover_repos": {
+          const parsed = GitDiscoverReposParamsSchema.parse(params ?? {});
+          const repos = await discoverGitRepos(this.allowedRoots, parsed.maxDepth);
+          replyOk({ repos });
+          return;
+        }
+
         case "worktree.checkpoint": {
           const parsed = WorktreeCheckpointParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
@@ -797,63 +873,272 @@ export class NodeAgent {
           const parsed = WorktreeRestoreParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
           const res = await restoreCheckpoint(parsed.worktreePath, parsed.refName);
-          replyOk(res);
+          let prunedCheckpoints = 0;
+          if (parsed.sessionId && parsed.pruneAfterTurn !== undefined) {
+            prunedCheckpoints = await pruneCheckpointsAfter(
+              parsed.worktreePath,
+              parsed.sessionId,
+              parsed.pruneAfterTurn,
+            ).catch(() => 0);
+          }
+          replyOk({ ...res, prunedCheckpoints });
           return;
         }
 
-        // ---------- herdr-core PTY Terminal RPCs ----------
+        // ---------- Cross-Platform Interactive PTY & herdr-core (hc) Terminal RPCs ----------
 
         case "pty.list": {
-          if (!this.pty) {
-            replyOk({ available: false, terminals: [] });
-            return;
+          const builtinList = this.interactivePty.list().map((t) => ({
+            name: t.name,
+            address: t.address,
+            cwd: t.cwd,
+            command: t.command,
+            pid: t.pid,
+            status: t.status,
+            backend: "builtin" as const,
+          }));
+          const seenNames = new Set(builtinList.map((t) => t.name));
+          const herdrList: Array<{
+            name: string;
+            address: string;
+            cwd?: string;
+            status: string;
+            backend: "herdr";
+          }> = [];
+          if (this.pty) {
+            const raw = await this.pty.list().catch(() => []);
+            for (const t of raw) {
+              const name = t.name ?? t.address;
+              if (seenNames.has(name)) continue;
+              seenNames.add(name);
+              herdrList.push({
+                name,
+                address: t.address,
+                cwd: t.cwd,
+                status: t.status ?? t.state ?? "running",
+                backend: "herdr",
+              });
+            }
           }
-          const terminals = await this.pty.list();
-          replyOk({ available: true, terminals });
+          replyOk({
+            available: true,
+            backend: this.pty ? "herdr" : "builtin",
+            herdrAvailable: Boolean(this.pty),
+            defaultShell: getDefaultPtyShell(),
+            defaultCwd: getDefaultPtyCwd(this.allowedRoots),
+            terminals: [...builtinList, ...herdrList],
+          });
           return;
         }
 
         case "pty.run": {
           const parsed = PtyRunParamsSchema.parse(params);
-          assertPathWithinAllowedRoots(parsed.cwd, this.allowedRoots);
-          if (!this.pty) {
-            replyErr("herdr-core (hc) is not installed on this node");
+          const cwd = parsed.cwd?.trim() || getDefaultPtyCwd(this.allowedRoots);
+          assertPathWithinAllowedRoots(cwd, this.allowedRoots);
+          const command =
+            parsed.command && parsed.command.length > 0 ? parsed.command : getDefaultPtyShell();
+
+          const useHerdr =
+            parsed.mode === "herdr" ||
+            (parsed.mode === "auto" && this.herdrExplicitlyInjected && Boolean(this.pty));
+
+          if (useHerdr) {
+            if (!this.pty) {
+              replyErr("herdr-core (hc) is not installed on this node");
+              return;
+            }
+            const res = await this.pty.runBackground({ name: parsed.name, cwd, command });
+            replyOk({ ...res, name: res.name ?? parsed.name, backend: "herdr" });
             return;
           }
-          const res = await this.pty.runBackground(parsed);
-          replyOk(res);
+
+          const info = this.interactivePty.start({
+            name: parsed.name,
+            cwd,
+            command,
+            cols: parsed.cols,
+            rows: parsed.rows,
+          });
+          replyOk(info);
           return;
         }
 
         case "pty.read": {
-          if (!this.pty) {
-            replyErr("herdr-core (hc) is not installed on this node");
+          const parsed = PtyReadParamsSchema.parse(params);
+          if (this.interactivePty.has(parsed.name)) {
+            const output = this.interactivePty.read(parsed.name, parsed.lines);
+            replyOk({ name: parsed.name, output, backend: "builtin" });
             return;
           }
-          const parsed = PtyReadParamsSchema.parse(params);
-          const output = await this.pty.read(parsed.name, parsed.lines);
-          replyOk({ name: parsed.name, output });
+          if (this.pty) {
+            const output = await this.pty.read(parsed.name, parsed.lines);
+            replyOk({ name: parsed.name, output, backend: "herdr" });
+            return;
+          }
+          replyErr(`Unknown PTY terminal: ${parsed.name}`);
           return;
         }
 
         case "pty.write": {
-          if (!this.pty) {
-            replyErr("herdr-core (hc) is not installed on this node");
+          const parsed = PtyWriteParamsSchema.parse(params);
+          if (this.interactivePty.has(parsed.name)) {
+            this.interactivePty.write(parsed.name, parsed.text, parsed.enter);
+            replyOk({ ok: true, backend: "builtin" });
             return;
           }
-          const parsed = PtyWriteParamsSchema.parse(params);
-          await this.pty.send(parsed.name, parsed.text);
-          replyOk({ ok: true });
+          if (this.pty) {
+            await this.pty.send(parsed.name, parsed.text);
+            replyOk({ ok: true, backend: "herdr" });
+            return;
+          }
+          replyErr(`Unknown PTY terminal: ${parsed.name}`);
           return;
         }
 
         case "pty.kill": {
-          if (!this.pty) {
-            replyErr("herdr-core (hc) is not installed on this node");
+          const parsed = PtyKillParamsSchema.parse(params);
+          this.detachPtyStream(parsed.name);
+          if (this.interactivePty.has(parsed.name)) {
+            await this.interactivePty.kill(parsed.name);
+            replyOk({ ok: true, backend: "builtin" });
             return;
           }
-          const parsed = PtyKillParamsSchema.parse(params);
-          await this.pty.kill(parsed.name);
+          if (this.pty) {
+            await this.pty.kill(parsed.name);
+            replyOk({ ok: true, backend: "herdr" });
+            return;
+          }
+          replyOk({ ok: true });
+          return;
+        }
+
+        case "pty.attach": {
+          const parsed = PtyAttachParamsSchema.parse(params);
+          this.detachPtyStream(parsed.name);
+
+          if (!this.interactivePty.has(parsed.name) && parsed.autoStart) {
+            // Check if already present in herdr before auto-starting builtin
+            let existsInHerdr = false;
+            if (this.pty) {
+              const existing = await this.pty.list().catch(() => []);
+              existsInHerdr = existing.some((t) => (t.name ?? t.address) === parsed.name);
+            }
+            if (!existsInHerdr) {
+              const cwd = parsed.cwd?.trim() || getDefaultPtyCwd(this.allowedRoots);
+              assertPathWithinAllowedRoots(cwd, this.allowedRoots);
+              this.interactivePty.start({
+                name: parsed.name,
+                cwd,
+                command: getDefaultPtyShell(),
+                cols: parsed.cols,
+                rows: parsed.rows,
+              });
+            }
+          }
+
+          if (this.interactivePty.has(parsed.name)) {
+            if (parsed.cols && parsed.rows) {
+              this.interactivePty.resize(parsed.name, parsed.cols, parsed.rows);
+            }
+            const history = this.interactivePty.getHistory(parsed.name);
+            const info = this.interactivePty.get(parsed.name)!;
+            const unsub = this.interactivePty.subscribe(parsed.name, {
+              onData: (data) => {
+                this.sendJson({
+                  jsonrpc: "2.0",
+                  priority: "stream",
+                  method: "pty.output",
+                  params: { name: parsed.name, data },
+                });
+              },
+              onExit: (exitCode) => {
+                this.sendJson({
+                  jsonrpc: "2.0",
+                  priority: "control",
+                  method: "pty.exit",
+                  params: { name: parsed.name, exitCode },
+                });
+              },
+            });
+            this.ptySubscriptions.set(parsed.name, unsub);
+            replyOk({
+              name: parsed.name,
+              backend: "builtin",
+              status: info.status,
+              cols: info.cols,
+              rows: info.rows,
+              history,
+            });
+            return;
+          }
+
+          if (this.pty) {
+            const initial = await this.pty.read(parsed.name, 200);
+            let lastSnapshot = initial;
+            const timer = setInterval(() => {
+              if (!this.pty) return;
+              void this.pty
+                .read(parsed.name, 200)
+                .then((snap) => {
+                  if (snap === lastSnapshot) return;
+                  const delta = snap.startsWith(lastSnapshot)
+                    ? snap.slice(lastSnapshot.length)
+                    : `\x1b[2J\x1b[H${snap.replace(/\r?\n/g, "\r\n")}`;
+                  lastSnapshot = snap;
+                  if (delta) {
+                    this.sendJson({
+                      jsonrpc: "2.0",
+                      priority: "stream",
+                      method: "pty.output",
+                      params: { name: parsed.name, data: delta.replace(/\r?\n/g, "\r\n") },
+                    });
+                  }
+                })
+                .catch(() => undefined);
+            }, 600);
+            timer.unref?.();
+            this.herdrPollTimers.set(parsed.name, { timer, lastSnapshot });
+            replyOk({
+              name: parsed.name,
+              backend: "herdr",
+              status: "running",
+              history: initial.replace(/\r?\n/g, "\r\n"),
+            });
+            return;
+          }
+
+          replyErr(`Unknown PTY terminal: ${parsed.name}`);
+          return;
+        }
+
+        case "pty.detach": {
+          const parsed = PtyDetachParamsSchema.parse(params);
+          this.detachPtyStream(parsed.name);
+          replyOk({ ok: true });
+          return;
+        }
+
+        case "pty.input": {
+          const parsed = PtyInputParamsSchema.parse(params);
+          if (this.interactivePty.has(parsed.name)) {
+            this.interactivePty.writeRaw(parsed.name, parsed.data);
+            replyOk({ ok: true });
+            return;
+          }
+          if (this.pty) {
+            await this.pty.send(parsed.name, parsed.data);
+            replyOk({ ok: true });
+            return;
+          }
+          replyErr(`Unknown PTY terminal: ${parsed.name}`);
+          return;
+        }
+
+        case "pty.resize": {
+          const parsed = PtyResizeParamsSchema.parse(params);
+          if (this.interactivePty.has(parsed.name)) {
+            this.interactivePty.resize(parsed.name, parsed.cols, parsed.rows);
+          }
           replyOk({ ok: true });
           return;
         }

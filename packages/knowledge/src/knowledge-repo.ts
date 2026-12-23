@@ -1,23 +1,28 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { runGit } from "@nous/git-workspace";
-import type {
-  EffortLevel,
-  InvariantEntry,
-  KnowledgeCommitSummary,
-  KnowledgeFileKind,
-  KnowledgeFileNode,
-  KnowledgeFileReadResult,
-  KnowledgeFileScope,
-  KnowledgeFileWriteResult,
-  KnowledgeTreeResponse,
-  PermissionLevel,
-  SkillDraft,
-  SkillIndexEntry,
+import {
+  SKILL_SLUG_REGEX,
+  type EffortLevel,
+  type InvariantEntry,
+  type InvariantsBudget,
+  type KnowledgeCommitSummary,
+  type KnowledgeFileKind,
+  type KnowledgeFileNode,
+  type KnowledgeFileReadResult,
+  type KnowledgeFileScope,
+  type KnowledgeFileWriteResult,
+  type KnowledgeTreeResponse,
+  type PermissionLevel,
+  type SkillDraft,
+  type SkillIndexEntry,
 } from "@nous/protocol";
 import {
+  MAX_INVARIANTS_BYTES,
+  MAX_INVARIANTS_COUNT,
   mergeInvariantLayers,
   mergeInvariantSnippet,
   parseAndValidateInvariants,
@@ -100,11 +105,13 @@ export interface CompiledKnowledgeContext {
 export interface KnowledgeRegistryOptions {
   /** Optional read-only external skill directories (e.g. `~/.agents/skills`) scanned into the skill pool. */
   externalSkillDirs?: string[];
+  /** Auto-include `~/.agents/skills` when present (default true). */
+  includeDefaultExternalSkills?: boolean;
   /** Soft byte budget for `compileTurnContext().systemPromptSection` (default 32 KB). */
   maxTurnContextBytes?: number;
 }
 
-const SAFE_BOT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const SAFE_BOT_SLUG_RE = SKILL_SLUG_REGEX;
 
 /**
  * Validates that a bot directory slug contains only safe lowercase ASCII characters
@@ -214,11 +221,13 @@ export function parseBotBlueprintDraft(draft: SkillDraft): ParsedBotBlueprint {
 export class KnowledgeRegistry {
   public readonly rootDir: string;
   private readonly externalSkillDirs: string[];
+  private readonly includeDefaultExternalSkills: boolean;
   private readonly maxTurnContextBytes: number;
 
   constructor(rootDir: string, opts: KnowledgeRegistryOptions = {}) {
     this.rootDir = resolve(rootDir);
     this.externalSkillDirs = (opts.externalSkillDirs ?? []).map((d) => resolve(d));
+    this.includeDefaultExternalSkills = opts.includeDefaultExternalSkills ?? true;
     this.maxTurnContextBytes = Math.max(
       1024,
       opts.maxTurnContextBytes ?? DEFAULT_TURN_CONTEXT_SOFT_CAP_BYTES,
@@ -855,9 +864,77 @@ export class KnowledgeRegistry {
     return nodes.sort((a, b) => a.path.localeCompare(b.path));
   }
 
+  private getTreeExternalSkillDirs(): string[] {
+    const dirs = [...this.externalSkillDirs];
+    if (this.includeDefaultExternalSkills) {
+      const defaultAgentsSkills = resolve(join(homedir(), ".agents", "skills"));
+      if (existsSync(defaultAgentsSkills) && !dirs.includes(defaultAgentsSkills)) {
+        dirs.push(defaultAgentsSkills);
+      }
+    }
+    return dirs;
+  }
+
+  private collectExternalSkillNodes(): KnowledgeFileNode[] {
+    const byName = new Map<string, KnowledgeFileNode>();
+    for (const extDir of this.getTreeExternalSkillDirs()) {
+      if (!existsSync(extDir)) continue;
+      for (const entry of listSkillsInDir(extDir, "external", "external")) {
+        if (!SKILL_SLUG_REGEX.test(entry.name) || byName.has(entry.name)) continue;
+        const loaded = loadSkillFromDir(extDir, entry.name, "external");
+        const byteSize = loaded && existsSync(loaded.skillFile) ? statSync(loaded.skillFile).size : undefined;
+        byName.set(entry.name, {
+          path: `external/${entry.name}/SKILL.md`,
+          name: `${entry.name}/SKILL.md`,
+          kind: "skill",
+          scope: "external",
+          exists: true,
+          editable: false,
+          deletable: false,
+          ...(byteSize !== undefined ? { byteSize } : {}),
+          ...(entry.description ? { description: entry.description } : {}),
+        });
+      }
+    }
+    return [...byName.values()].sort((a, b) => a.path.localeCompare(b.path));
+  }
+
+  private computeInvariantsBudget(absPath: string): InvariantsBudget {
+    if (!existsSync(absPath)) {
+      return {
+        lineCount: 0,
+        maxLines: MAX_INVARIANTS_COUNT,
+        byteSize: 0,
+        maxBytes: MAX_INVARIANTS_BYTES,
+      };
+    }
+    const content = readFileSync(absPath, "utf-8");
+    const byteSize = Buffer.byteLength(content, "utf-8");
+    let lineCount = 0;
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (/^-\s+/.test(line)) {
+        lineCount += 1;
+      }
+    }
+    return {
+      lineCount,
+      maxLines: MAX_INVARIANTS_COUNT,
+      byteSize,
+      maxBytes: MAX_INVARIANTS_BYTES,
+    };
+  }
+
+  private parseExternalSkillPath(rawPath: string): string | null {
+    const trimmed = rawPath.trim().replaceAll("\\", "/").replace(/^\/+/, "");
+    const m = /^external\/([a-z0-9][a-z0-9_-]{0,63})\/SKILL\.md$/.exec(trimmed);
+    return m?.[1] ?? null;
+  }
+
   public listKnowledgeTree(target?: BotKnowledgeTarget): KnowledgeTreeResponse {
     const botSlug = this.resolveTargetSlug(target);
     const files: KnowledgeFileNode[] = [];
+    let botInvAbs: string | null = null;
 
     if (botSlug) {
       const botDir = this.resolveSafeBotDir(botSlug);
@@ -875,6 +952,7 @@ export class KnowledgeRegistry {
       });
 
       const invPath = join(botDir, "INVARIANTS.md");
+      botInvAbs = invPath;
       const invExists = existsSync(invPath);
       files.push({
         path: `bots/${botSlug}/INVARIANTS.md`,
@@ -910,10 +988,17 @@ export class KnowledgeRegistry {
       ...this.collectSkillFiles(join(this.rootDir, "global", "skills"), "global/skills", "global"),
     );
 
+    const externalSkills = this.collectExternalSkillNodes();
+    const globalInvariantsBudget = this.computeInvariantsBudget(globalInvAbs);
+    const invariantsBudget = botInvAbs ? this.computeInvariantsBudget(botInvAbs) : globalInvariantsBudget;
+
     return {
       ...(botSlug ? { botSlug } : {}),
       files,
       globalFiles,
+      externalSkills,
+      invariantsBudget,
+      globalInvariantsBudget,
     };
   }
 
@@ -944,6 +1029,29 @@ export class KnowledgeRegistry {
     rawPath: string,
     opts?: { target?: BotKnowledgeTarget },
   ): Promise<KnowledgeFileReadResult> {
+    const extSkillName = this.parseExternalSkillPath(rawPath);
+    if (extSkillName) {
+      for (const extDir of this.getTreeExternalSkillDirs()) {
+        const loaded = loadSkillFromDir(extDir, extSkillName, "external");
+        if (loaded) {
+          return {
+            path: `external/${extSkillName}/SKILL.md`,
+            content: loaded.raw,
+            exists: true,
+            scope: "external",
+            kind: "skill",
+            editable: false,
+            deletable: false,
+            commits: [],
+          };
+        }
+      }
+      throw new KnowledgeGuardError(
+        "KNOWLEDGE_FILE_NOT_FOUND",
+        `External skill not found: "${extSkillName}"`,
+      );
+    }
+
     const resolved = this.normalizeAndValidateKnowledgePath(rawPath, opts?.target);
     const exists = existsSync(resolved.absPath);
     let content = "";
@@ -972,6 +1080,13 @@ export class KnowledgeRegistry {
     content: string,
     opts?: { target?: BotKnowledgeTarget; commitMessage?: string; confirmGlobal?: boolean },
   ): Promise<KnowledgeFileWriteResult> {
+    if (rawPath.trim().replaceAll("\\", "/").replace(/^\/+/, "").startsWith("external/")) {
+      throw new KnowledgeGuardError(
+        "EXTERNAL_SKILL_READ_ONLY",
+        `External shared skill "${rawPath}" is read-only and cannot be edited.`,
+      );
+    }
+
     const resolved = this.normalizeAndValidateKnowledgePath(rawPath, opts?.target);
     if (resolved.scope === "global" && !opts?.confirmGlobal) {
       throw new KnowledgeGuardError(
@@ -1018,6 +1133,13 @@ export class KnowledgeRegistry {
     rawPath: string,
     opts?: { target?: BotKnowledgeTarget; confirmGlobal?: boolean },
   ): Promise<{ path: string; commitOid: string; deleted: true }> {
+    if (rawPath.trim().replaceAll("\\", "/").replace(/^\/+/, "").startsWith("external/")) {
+      throw new KnowledgeGuardError(
+        "EXTERNAL_SKILL_READ_ONLY",
+        `External shared skill "${rawPath}" is read-only and cannot be deleted.`,
+      );
+    }
+
     const resolved = this.normalizeAndValidateKnowledgePath(rawPath, opts?.target);
     if (!resolved.deletable) {
       throw new KnowledgeGuardError(

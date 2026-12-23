@@ -490,7 +490,7 @@ describe("@nous/cli", () => {
     expect(execFlags).toContain("--sandbox");
     expect(execFlags).toContain("--no-sandbox");
 
-    expect(CLI_VERSION).toBe("0.6.0");
+    expect(CLI_VERSION).toBe("0.6.1");
     expect(CLI_SKILLS_MANUAL).toContain("nous bots update");
     expect(CLI_SKILLS_MANUAL).toContain("--timezone <IANA>");
     expect(CLI_SKILLS_MANUAL).toContain("--tail <n>");

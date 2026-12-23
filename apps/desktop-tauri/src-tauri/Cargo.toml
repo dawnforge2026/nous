@@ -1,6 +1,6 @@
 [package]
 name = "nous-desktop"
-version = "0.6.0"
+version = "0.6.1"
 description = "Nous Agent OS Tauri v2 thin desktop shell (macOS / Windows / Linux)"
 authors = ["Nous Contributors"]
 edition = "2021"
@@ -17,5 +17,14 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-window-state = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-clipboard-manager = "2"
+keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "crypto-rust", "async-io"] }
+base64 = "0.23"
+url = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

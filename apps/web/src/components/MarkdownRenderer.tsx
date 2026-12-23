@@ -2,15 +2,23 @@ import { isValidElement, useMemo, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
-import { Check, Copy } from "lucide-react";
+import { toast } from "sonner";
+import { Check, Copy, Send } from "lucide-react";
 import { extractMessageSegments } from "../lib/inline-visuals.js";
-import { stabilizeStreamingMarkdown } from "../lib/chat-stream.js";
+import {
+  extractOutboundDrafts,
+  stabilizeStreamingMarkdown,
+  type OutboundDraftItem,
+} from "../lib/chat-stream.js";
+import { copyTextToClipboard } from "../lib/platform.js";
+import { isTauriDesktop, openExternalUrl } from "../lib/tauri-bridge.js";
 import { InlineVisualCard } from "./InlineVisualCard.js";
 
-interface MarkdownRendererProps {
+export interface MarkdownRendererProps {
   content: string;
   eventId: string;
   streaming?: boolean;
+  theme?: "light" | "dark";
 }
 
 function extractPlainText(node: ReactNode): string {
@@ -37,12 +45,13 @@ function CodeBlockPre({ children }: { children?: ReactNode }) {
   }
 
   async function handleCopy() {
-    try {
-      await navigator.clipboard.writeText(codeText);
+    const ok = await copyTextToClipboard(codeText);
+    if (ok) {
       setCopied(true);
+      toast.success("已复制代码");
       window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // clipboard unavailable
+    } else {
+      toast.error("复制失败，请手动选中复制");
     }
   }
 
@@ -65,22 +74,98 @@ function CodeBlockPre({ children }: { children?: ReactNode }) {
   );
 }
 
+function OutboundDraftCard({ draft }: { draft: OutboundDraftItem }) {
+  const [copied, setCopied] = useState(false);
+  const copyPayload = draft.content || JSON.stringify(draft.data, null, 2);
+
+  async function handleCopyDraft() {
+    const ok = await copyTextToClipboard(copyPayload);
+    if (ok) {
+      setCopied(true);
+      toast.success("已复制代发草稿内容");
+      window.setTimeout(() => setCopied(false), 1600);
+    } else {
+      toast.error("复制失败");
+    }
+  }
+
+  return (
+    <div className="nous-outbound-draft-card" data-testid="outbound-draft-card">
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+          <Send size={13} style={{ color: "var(--accent-teal)", flexShrink: 0 }} />
+          <strong style={{ fontSize: 12.5 }}>外发消息草稿</strong>
+          {draft.channel && <span className="ui-badge">{draft.channel}</span>}
+          {draft.target && (
+            <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis" }}>
+              → {draft.target}
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          className="ui-btn ui-btn-ghost ui-btn-xs"
+          onClick={() => void handleCopyDraft()}
+        >
+          {copied ? <Check size={11} /> : <Copy size={11} />}
+          <span>{copied ? "已复制" : "复制草稿"}</span>
+        </button>
+      </div>
+      {draft.title && (
+        <div style={{ fontWeight: 600, fontSize: 12.5, color: "var(--text-primary)" }}>{draft.title}</div>
+      )}
+      {draft.content && (
+        <div
+          style={{
+            whiteSpace: "pre-wrap",
+            color: "var(--text-secondary)",
+            background: "var(--bg-surface)",
+            border: "1px solid var(--border-hairline)",
+            borderRadius: 7,
+            padding: "7px 10px",
+            fontSize: 12.5,
+            lineHeight: 1.55,
+          }}
+        >
+          {draft.content}
+        </div>
+      )}
+    </div>
+  );
+}
+
 const REMARK_PLUGINS = [remarkGfm];
 const REHYPE_PLUGINS = [[rehypeHighlight, { detect: true, ignoreMissing: true }]] as never;
 
-export function MarkdownRenderer({ content, eventId, streaming = false }: MarkdownRendererProps) {
+export function MarkdownRenderer({
+  content,
+  eventId,
+  streaming = false,
+  theme,
+}: MarkdownRendererProps) {
+  const { cleanMarkdown, drafts } = useMemo(
+    () => extractOutboundDrafts(content),
+    [content],
+  );
+
   const segments = useMemo(() => {
     if (streaming) {
-      return [{ kind: "text" as const, content: stabilizeStreamingMarkdown(content) }];
+      return [{ kind: "text" as const, content: stabilizeStreamingMarkdown(cleanMarkdown) }];
     }
-    return extractMessageSegments(content, eventId);
-  }, [content, eventId, streaming]);
+    return extractMessageSegments(cleanMarkdown, eventId);
+  }, [cleanMarkdown, eventId, streaming]);
 
   return (
     <div className="nous-markdown">
       {segments.map((seg, idx) =>
         seg.kind === "visual" ? (
-          <InlineVisualCard key={seg.id} id={seg.id} title={seg.title} html={seg.html} />
+          <InlineVisualCard
+            key={seg.id}
+            id={seg.id}
+            title={seg.title}
+            html={seg.html}
+            theme={theme}
+          />
         ) : (
           <ReactMarkdown
             key={`${eventId}_md_${idx}`}
@@ -94,7 +179,18 @@ export function MarkdownRenderer({ content, eventId, streaming = false }: Markdo
                 </div>
               ),
               a: ({ href, children }) => (
-                <a href={href} target="_blank" rel="noopener noreferrer">
+                <a
+                  href={href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => {
+                    if (!href) return;
+                    if (isTauriDesktop() && /^https?:\/\//i.test(href)) {
+                      e.preventDefault();
+                      void openExternalUrl(href);
+                    }
+                  }}
+                >
                   {children}
                 </a>
               ),
@@ -104,6 +200,12 @@ export function MarkdownRenderer({ content, eventId, streaming = false }: Markdo
           </ReactMarkdown>
         ),
       )}
+
+      {!streaming &&
+        drafts.map((draft, i) => (
+          <OutboundDraftCard key={`${eventId}_draft_${i}`} draft={draft} />
+        ))}
+
       {streaming && <span className="nous-stream-cursor" aria-hidden="true" />}
     </div>
   );

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Command } from "cmdk";
 import {
   Activity,
@@ -6,29 +6,26 @@ import {
   FolderGit2,
   Globe,
   Inbox,
+  Loader2,
   MessageSquare,
   Moon,
+  Pin,
   Search,
   Server,
   Settings,
   Sun,
 } from "lucide-react";
 import {
+  getSessionDisplayTitle,
   hubFetch,
   type BotSummary,
   type ProjectSummary,
+  type SessionSearchHit,
   type SessionSummary,
 } from "../lib/api.js";
+import { formatShortcut, inspectorShortcutLabel } from "../lib/platform.js";
 
-interface SearchHit {
-  sessionId: string;
-  botId?: string;
-  turnIndex?: number;
-  role: string;
-  content: string;
-}
-
-interface CommandPaletteProps {
+export interface CommandPaletteProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   hubUrl: string;
@@ -37,11 +34,47 @@ interface CommandPaletteProps {
   sessions: SessionSummary[];
   theme: "light" | "dark";
   inboxCount: number;
-  onSelectSession: (sessionId: string) => void;
+  onSelectSession: (sessionId: string, turnIndex?: number) => void;
   onSelectBot: (botId: string) => void;
   onSelectProject: (projectId: string) => void;
   onNavigate: (view: "inbox" | "nodes" | "browser" | "observatory" | "settings") => void;
   onToggleTheme: () => void;
+}
+
+/**
+ * Safely renders backend FTS5 `<mark>...</mark>` snippets (or falls back to highlighting
+ * matched query substrings) without `dangerouslySetInnerHTML`.
+ */
+function renderHighlightedSnippet(snippet: string, fallbackQuery: string): ReactNode {
+  if (snippet.includes("<mark>")) {
+    const parts = snippet.split(/(<mark>[\s\S]*?<\/mark>)/gi);
+    return parts.map((part, idx) => {
+      const m = /^<mark>([\s\S]*?)<\/mark>$/i.exec(part);
+      if (m) {
+        return (
+          <mark key={idx} className="nous-mark">
+            {m[1]}
+          </mark>
+        );
+      }
+      return <span key={idx}>{part}</span>;
+    });
+  }
+
+  const trimmed = fallbackQuery.trim();
+  if (!trimmed) return snippet;
+  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(${escaped})`, "gi");
+  const parts = snippet.split(re);
+  return parts.map((part, idx) =>
+    part.toLowerCase() === trimmed.toLowerCase() ? (
+      <mark key={idx} className="nous-mark">
+        {part}
+      </mark>
+    ) : (
+      <span key={idx}>{part}</span>
+    ),
+  );
 }
 
 export function CommandPalette({
@@ -60,23 +93,41 @@ export function CommandPalette({
   onToggleTheme,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
-  const [ftsHits, setFtsHits] = useState<SearchHit[]>([]);
+  const [ftsHits, setFtsHits] = useState<SessionSearchHit[]>([]);
   const [searching, setSearching] = useState(false);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const closedBySelectionRef = useRef(false);
 
+  // Capture focus on open and restore it cleanly on Esc / backdrop dismissal (P1-14)
   useEffect(() => {
-    if (!open) {
-      setQuery("");
-      setFtsHits([]);
-      return;
+    if (open) {
+      closedBySelectionRef.current = false;
+      previousFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          onOpenChange(false);
+        }
+      };
+      window.addEventListener("keydown", onKeyDown);
+      return () => window.removeEventListener("keydown", onKeyDown);
     }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onOpenChange(false);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+
+    setQuery("");
+    setFtsHits([]);
+    setSearching(false);
+    if (!closedBySelectionRef.current && previousFocusRef.current) {
+      const el = previousFocusRef.current;
+      previousFocusRef.current = null;
+      window.requestAnimationFrame(() => {
+        if (el.isConnected) el.focus();
+      });
+    }
+    return undefined;
   }, [open, onOpenChange]);
 
-  // Live debounced Hub FTS5 Chinese / code full-text search
+  // Live debounced Hub FTS5 Chinese / code full-text search with AbortController & session dedup (P1-14)
   useEffect(() => {
     const trimmed = query.trim();
     if (!open || trimmed.length < 2) {
@@ -84,23 +135,56 @@ export function CommandPalette({
       setSearching(false);
       return;
     }
+
+    const controller = new AbortController();
     setSearching(true);
+
     const timer = window.setTimeout(() => {
-      void hubFetch<{ hits: SearchHit[] }>(
+      void hubFetch<{ hits: SessionSearchHit[] }>(
         hubUrl,
-        `/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=8`,
+        `/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=12`,
+        { signal: controller.signal },
       )
-        .then((res) => setFtsHits(res.hits ?? []))
-        .catch(() => setFtsHits([]))
-        .finally(() => setSearching(false));
-    }, 220);
-    return () => window.clearTimeout(timer);
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          const seen = new Set<string>();
+          const deduped: SessionSearchHit[] = [];
+          for (const hit of res.hits ?? []) {
+            if (!hit.sessionId || seen.has(hit.sessionId)) continue;
+            seen.add(hit.sessionId);
+            deduped.push(hit);
+          }
+          setFtsHits(deduped);
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setFtsHits([]);
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setSearching(false);
+        });
+    }, 200);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [open, query, hubUrl]);
+
+  const botNameById = useMemo(() => new Map(bots.map((b) => [b.id, b.name])), [bots]);
+  const sessionById = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
+  const recentSessions = useMemo(
+    () =>
+      sessions
+        .filter((s) => !s.archived && s.status !== "closed")
+        .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt)
+        .slice(0, 10),
+    [sessions],
+  );
 
   if (!open) return null;
 
-  const botNameById = new Map(bots.map((b) => [b.id, b.name]));
   const closeAfter = (fn: () => void) => {
+    closedBySelectionRef.current = true;
     onOpenChange(false);
     fn();
   };
@@ -114,12 +198,16 @@ export function CommandPalette({
     >
       <Command className="cmdk-dialog" label="全局命令与检索">
         <div className="cmdk-input-wrap">
-          <Search size={16} color="var(--text-muted)" />
+          {searching ? (
+            <Loader2 size={16} className="animate-spin" color="var(--accent-primary)" />
+          ) : (
+            <Search size={16} color="var(--text-muted)" />
+          )}
           <Command.Input
             className="cmdk-input"
             value={query}
             onValueChange={setQuery}
-            placeholder="跳转 Bot、项目、会话，或输入关键词进行 FTS5 中文/代码全文检索..."
+            placeholder="跳转会话、Bot、项目，或输入关键词全文检索历史消息..."
             autoFocus
           />
           <kbd
@@ -139,6 +227,140 @@ export function CommandPalette({
         <Command.List className="cmdk-list">
           <Command.Empty>{searching ? "正在检索历史会话..." : "未找到匹配项"}</Command.Empty>
 
+          {/* 1. FTS5 Full-Text Hits (prioritized immediately when typing) */}
+          {ftsHits.length > 0 && (
+            <Command.Group heading={`历史消息全文命中 (${ftsHits.length})`}>
+              {ftsHits.map((hit, idx) => {
+                const matchedSess = sessionById.get(hit.sessionId);
+                const botName = hit.botId
+                  ? botNameById.get(hit.botId)
+                  : matchedSess
+                    ? botNameById.get(matchedSess.botId)
+                    : undefined;
+                const title =
+                  hit.sessionTitle ||
+                  (matchedSess ? getSessionDisplayTitle(matchedSess, botName) : hit.sessionId);
+                const previewText = hit.snippet || hit.content.slice(0, 160);
+                return (
+                  <Command.Item
+                    key={`${hit.sessionId}_${hit.turnIndex ?? idx}`}
+                    value={`fts ${query} ${title} ${hit.sessionId} ${idx}`}
+                    onSelect={() => closeAfter(() => onSelectSession(hit.sessionId, hit.turnIndex))}
+                  >
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          fontSize: 12.5,
+                          fontWeight: 600,
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {title}
+                        </span>
+                        {botName && <span className="ui-badge">{botName}</span>}
+                        {typeof hit.turnIndex === "number" && hit.turnIndex > 0 && (
+                          <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
+                            Turn #{hit.turnIndex}
+                          </span>
+                        )}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 12,
+                          color: "var(--text-muted)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                          marginTop: 2,
+                        }}
+                      >
+                        {renderHighlightedSnippet(previewText, query)}
+                      </div>
+                    </div>
+                  </Command.Item>
+                );
+              })}
+            </Command.Group>
+          )}
+
+          {/* 2. Recent Sessions placed right at top (P1-14) */}
+          {recentSessions.length > 0 && (
+            <Command.Group heading="最近会话">
+              {recentSessions.map((sess) => {
+                const botName = botNameById.get(sess.botId);
+                const title = getSessionDisplayTitle(sess, botName);
+                return (
+                  <Command.Item
+                    key={sess.id}
+                    value={`session ${title} ${sess.firstUserPreview ?? ""} ${sess.id} ${botName ?? ""} ${sess.branchName ?? ""}`}
+                    onSelect={() => closeAfter(() => onSelectSession(sess.id))}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                      {sess.pinned ? (
+                        <Pin size={13} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                      ) : (
+                        <MessageSquare size={14} style={{ flexShrink: 0 }} />
+                      )}
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {title}
+                      </span>
+                    </span>
+                    <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
+                      {botName ?? sess.botId}
+                    </span>
+                  </Command.Item>
+                );
+              })}
+            </Command.Group>
+          )}
+
+          {/* 3. Bots */}
+          {bots.length > 0 && (
+            <Command.Group heading="Bots 军团">
+              {bots.map((bot) => (
+                <Command.Item
+                  key={bot.id}
+                  value={`bot ${bot.name} ${bot.defaultModel} ${bot.defaultNodeId}`}
+                  onSelect={() => closeAfter(() => onSelectBot(bot.id))}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <Bot size={15} />
+                    <span>{bot.name}</span>
+                  </span>
+                  <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    {bot.defaultModel}
+                  </span>
+                </Command.Item>
+              ))}
+            </Command.Group>
+          )}
+
+          {/* 4. Projects */}
+          {projects.length > 0 && (
+            <Command.Group heading="Projects 项目仓库">
+              {projects.map((proj) => (
+                <Command.Item
+                  key={proj.id}
+                  value={`project ${proj.name} ${proj.repoPath} ${proj.nodeId}`}
+                  onSelect={() => closeAfter(() => onSelectProject(proj.id))}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <FolderGit2 size={15} />
+                    <span>{proj.name}</span>
+                  </span>
+                  <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    {proj.defaultBranch} · {proj.nodeId}
+                  </span>
+                </Command.Item>
+              ))}
+            </Command.Group>
+          )}
+
+          {/* 5. Quick Navigation */}
           <Command.Group heading="快捷导航">
             <Command.Item onSelect={() => closeAfter(() => onNavigate("inbox"))}>
               <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
@@ -165,6 +387,9 @@ export function CommandPalette({
               <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
                 <Settings size={15} /> 系统设置与全局规则
               </span>
+              <kbd className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                {formatShortcut(",")}
+              </kbd>
             </Command.Item>
             <Command.Item onSelect={() => closeAfter(onToggleTheme)}>
               <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
@@ -173,98 +398,14 @@ export function CommandPalette({
               </span>
             </Command.Item>
           </Command.Group>
-
-          {bots.length > 0 && (
-            <Command.Group heading="Bots 军团">
-              {bots.map((bot) => (
-                <Command.Item
-                  key={bot.id}
-                  value={`bot ${bot.name} ${bot.defaultModel} ${bot.defaultNodeId}`}
-                  onSelect={() => closeAfter(() => onSelectBot(bot.id))}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                    <Bot size={15} />
-                    <span>{bot.name}</span>
-                  </span>
-                  <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                    {bot.defaultModel}
-                  </span>
-                </Command.Item>
-              ))}
-            </Command.Group>
-          )}
-
-          {projects.length > 0 && (
-            <Command.Group heading="Projects 项目仓库">
-              {projects.map((proj) => (
-                <Command.Item
-                  key={proj.id}
-                  value={`project ${proj.name} ${proj.repoPath} ${proj.nodeId}`}
-                  onSelect={() => closeAfter(() => onSelectProject(proj.id))}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                    <FolderGit2 size={15} />
-                    <span>{proj.name}</span>
-                  </span>
-                  <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                    {proj.defaultBranch} · {proj.nodeId}
-                  </span>
-                </Command.Item>
-              ))}
-            </Command.Group>
-          )}
-
-          {sessions.length > 0 && (
-            <Command.Group heading="最近会话">
-              {sessions.slice(0, 12).map((sess) => (
-                <Command.Item
-                  key={sess.id}
-                  value={`session ${sess.title ?? ""} ${sess.id} ${botNameById.get(sess.botId) ?? ""} ${sess.branchName ?? ""}`}
-                  onSelect={() => closeAfter(() => onSelectSession(sess.id))}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                    <MessageSquare size={14} style={{ flexShrink: 0 }} />
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {sess.title || `${botNameById.get(sess.botId) ?? "Bot"} · ${sess.id.slice(0, 10)}`}
-                    </span>
-                  </span>
-                  <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
-                    {botNameById.get(sess.botId) ?? sess.botId}
-                  </span>
-                </Command.Item>
-              ))}
-            </Command.Group>
-          )}
-
-          {ftsHits.length > 0 && (
-            <Command.Group heading="FTS5 历史全文检索命中">
-              {ftsHits.map((hit, idx) => (
-                <Command.Item
-                  key={`${hit.sessionId}_${idx}`}
-                  value={`fts ${query} ${hit.content.slice(0, 80)} ${idx}`}
-                  onSelect={() => closeAfter(() => onSelectSession(hit.sessionId))}
-                >
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
-                      {hit.role} · <span className="mono">{hit.sessionId}</span>
-                    </div>
-                    <div
-                      style={{
-                        fontSize: 12,
-                        color: "var(--text-muted)",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {hit.content.slice(0, 140)}
-                    </div>
-                  </div>
-                </Command.Item>
-              ))}
-            </Command.Group>
-          )}
         </Command.List>
+
+        <div className="cmdk-footer">
+          <span>↑↓ 选择 · Enter 打开 · Esc 关闭</span>
+          <span className="mono">
+            {formatShortcut("K")} 搜索 · {formatShortcut("B")} 侧栏 · {inspectorShortcutLabel()} 检查器
+          </span>
+        </div>
       </Command>
     </div>
   );

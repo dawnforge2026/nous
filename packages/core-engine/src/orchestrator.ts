@@ -46,9 +46,48 @@ export function narrowPermissionLevel(
   return PERMISSION_RANK[requested] <= PERMISSION_RANK[policyCeiling] ? requested : policyCeiling;
 }
 
+/**
+ * Strips protocol/bridge wrappers, HTML comments (`<!-- ... -->`), routing tags (`[TIER:*]`,
+ * `[CHILD_REPORT ...]`), execution notes, and markdown syntax to produce a clean human-readable preview.
+ * Strictly platform-agnostic (zero IM-channel or OS conditionals).
+ */
+export function cleanSessionPreviewText(raw: string): string {
+  if (!raw) return "";
+  let s = raw.replace(/\r\n/g, "\n");
+  // Remove HTML comment payloads (e.g. <!-- OUTBOUND_DRAFT {...} -->)
+  s = s.replace(/<!--[\s\S]*?-->/g, " ");
+  // Remove trailing or inline execution instruction parenthetical blocks
+  s = s.replace(/[（(]\s*执行说明\s*[:：][\s\S]*?[）)]/g, " ");
+  s = s.replace(/[（(]\s*执行说明\s*[:：][\s\S]*$/g, " ");
+  s = s.replace(/\(\s*Execution\s+(?:note|instructions?)\s*[:：][\s\S]*?\)/gi, " ");
+  s = s.replace(/(?:^|\n)\s*执行说明\s*[:：][\s\S]*$/g, "");
+  // Strip repeated leading routing / tier / child-report / channel-bridge tags
+  let prev = "";
+  while (prev !== s) {
+    prev = s;
+    s = s.replace(/^\s*\[TIER:[^\]]*\]\s*/i, "");
+    s = s.replace(/^\s*\[CHILD_REPORT[^\]]*\]\s*/i, "");
+    s = s.replace(/^\s*【来自[^】]*】\s*[:：]?\s*/u, "");
+    s = s.replace(/^\s*\[From\s+[^\]]+\]\s*[:：]?\s*/i, "");
+  }
+  // Strip markdown code fences, links, inline emphasis, and leading heading/list punctuation
+  s = s.replace(/```[a-zA-Z0-9_-]*\n?/g, " ");
+  s = s.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+  s = s
+    .split("\n")
+    .map((line) => line.replace(/^\s*(?:[#>*+-]+|\d+\.)\s+/, "").trim())
+    .filter((line) => line.length > 0)
+    .join("\n");
+  s = s.replace(/[`*_~]+/g, "");
+  return s.replace(/[ \t]+/g, " ").trim();
+}
+
 export function deriveAutoSessionTitle(prompt: string, maxChars = 36): string | null {
-  const firstLine = prompt
-    .replace(/\r\n/g, "\n")
+  if (/^\s*\[CHILD_REPORT\b/i.test(prompt)) {
+    return null;
+  }
+  const cleaned = cleanSessionPreviewText(prompt);
+  const firstLine = cleaned
     .split("\n")
     .map((line) => line.trim())
     .find((line) => line.length > 0);
@@ -59,10 +98,85 @@ export function deriveAutoSessionTitle(prompt: string, maxChars = 36): string | 
   return `${compact.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
+/**
+ * Collapses noisy raw shell commands and multi-line scripts into canonical, single-line
+ * Observatory tool categories (max 48 chars) while preserving clean tool identifiers.
+ */
+export function normalizeObservatoryToolName(rawName: string): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) return "Tool";
+
+  const hasNewline = /[\r\n]/.test(trimmed);
+  const singleLine = trimmed.replace(/\s+/g, " ").trim();
+
+  // MCP tool naming patterns: mcp__server__tool, mcp:server:tool, or nous_*
+  const mcpDouble = /^mcp__([^_]+)__(.+)$/i.exec(singleLine);
+  if (mcpDouble?.[2]) {
+    const label = `MCP: ${mcpDouble[2].trim()}`;
+    return label.length <= 48 ? label : `${label.slice(0, 47).trimEnd()}…`;
+  }
+  const mcpColon = /^mcp:([^:]+):(.+)$/i.exec(singleLine);
+  if (mcpColon?.[2]) {
+    const label = `MCP: ${mcpColon[2].trim()}`;
+    return label.length <= 48 ? label : `${label.slice(0, 47).trimEnd()}…`;
+  }
+  if (/^nous_[a-z0-9_]+$/i.test(singleLine)) {
+    const label = `MCP: ${singleLine}`;
+    return label.length <= 48 ? label : `${label.slice(0, 47).trimEnd()}…`;
+  }
+
+  // Raw multi-line scripts or shell invocations
+  if (
+    hasNewline ||
+    /^(?:bash|sh|zsh|shell|execute|exec|terminal|run_command|run_shell_command|command)$/i.test(singleLine) ||
+    /^(?:\/bin\/(?:ba|z)?sh|sh|bash|zsh|cmd(?:\.exe)?|pwsh|powershell(?:\.exe)?)\s+/i.test(singleLine) ||
+    /^(?:cd|git|pnpm|npm|yarn|npx|ls|cat|rg|grep|find|curl|wget|python3?|node|cargo|mkdir|rm|cp|mv|echo|export|set|chmod|chown|tar|ssh|scp|docker|kubectl|sed|awk|head|tail|wc|env)\s+/i.test(
+      singleLine,
+    ) ||
+    /(?:&&|\|\||\$\(|<<|;\s*\w|\|\s*\w)/.test(singleLine)
+  ) {
+    return "Shell";
+  }
+
+  if (
+    /^(?:read_file|read|view_file|readfile|file_read)$/i.test(singleLine) ||
+    /^read\s+\S+/i.test(singleLine)
+  ) {
+    return "Read File";
+  }
+
+  if (
+    /^(?:edit_file|write_file|write|edit|replace_file_content|multi_replace_file_content|apply_patch|patch|writefile|editfile)$/i.test(
+      singleLine,
+    ) ||
+    /^(?:edit|write|update)\s+\S+/i.test(singleLine)
+  ) {
+    return "Edit File";
+  }
+
+  if (/^(?:grep_search|grep|find_by_name|glob|list_dir|search_files|ripgrep)$/i.test(singleLine)) {
+    return "Search";
+  }
+
+  if (singleLine.length <= 48) return singleLine;
+  return `${singleLine.slice(0, 47).trimEnd()}…`;
+}
+
 export interface ListSessionEventsOptions {
   limit?: number;
   afterSeq?: number;
   tail?: number;
+  includeSuperseded?: boolean;
+}
+
+export interface SessionSearchHit {
+  sessionId: string;
+  botId: string;
+  sessionTitle: string | null;
+  turnIndex: number;
+  role: string;
+  snippet: string;
+  content: string;
 }
 
 export interface PendingApprovalSummary {
@@ -169,6 +283,10 @@ export interface SessionRecord {
   totalCachedTokens: number;
   totalOutputTokens: number;
   continuityBrief: string | null;
+  archived: boolean;
+  pinned: boolean;
+  firstUserPreview: string | null;
+  lastMessagePreview: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -230,7 +348,9 @@ export class CoreOrchestrator {
   constructor(
     private readonly coreDb: CoreDatabase,
     public readonly eventBus: CoreEventBus = new CoreEventBus(),
-  ) {}
+  ) {
+    this.backfillAutoSessionTitles();
+  }
 
   // ---------- Nodes & Reconnect Reconciliation ----------
 
@@ -644,6 +764,31 @@ export class CoreOrchestrator {
     return this.getBot(existing.id);
   }
 
+  public deleteBot(idOrName: string): { deleted: boolean; botId?: string; deletedSessionIds: string[] } {
+    const existing = this.getBotByNameOrId(idOrName);
+    if (!existing) return { deleted: false, deletedSessionIds: [] };
+
+    const deletedSessionIds: string[] = [];
+    this.coreDb.transaction(() => {
+      const botSessionRows = this.coreDb.db
+        .prepare("SELECT id FROM sessions WHERE bot_id = ?")
+        .all(existing.id) as Array<{ id: string }>;
+      const toDelete = this.collectDescendantSessionIds(botSessionRows.map((r) => r.id));
+      this.deleteSessionIdsInTx(toDelete);
+      deletedSessionIds.push(...toDelete);
+
+      this.coreDb.db
+        .prepare("UPDATE projects SET default_bot_id = NULL, updated_at = ? WHERE default_bot_id = ?")
+        .run(Date.now(), existing.id);
+      this.coreDb.db
+        .prepare("UPDATE cron_jobs SET bot_id = NULL, enabled = 0 WHERE bot_id = ?")
+        .run(existing.id);
+      this.coreDb.db.prepare("DELETE FROM bots WHERE id = ?").run(existing.id);
+    });
+
+    return { deleted: true, botId: existing.id, deletedSessionIds };
+  }
+
   public getBot(botId: string): BotRecord | null {
     const row = this.coreDb.db
       .prepare(
@@ -939,14 +1084,189 @@ export class CoreOrchestrator {
     return this.getSession(id)!;
   }
 
-  public updateSessionTitle(sessionId: string, title: string | null): SessionRecord | null {
+  public updateSession(
+    sessionId: string,
+    patch: { title?: string | null; archived?: boolean; pinned?: boolean },
+  ): SessionRecord | null {
     const existing = this.getSession(sessionId);
     if (!existing) return null;
-    const cleanTitle = title?.trim() || null;
+    const nextTitle =
+      patch.title === undefined ? existing.title : patch.title === null ? null : patch.title.trim() || null;
+    const nextArchived = patch.archived === undefined ? existing.archived : Boolean(patch.archived);
+    const nextPinned = patch.pinned === undefined ? existing.pinned : Boolean(patch.pinned);
     this.coreDb.db
-      .prepare("UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?")
-      .run(cleanTitle, Date.now(), sessionId);
-    return this.getSession(sessionId);
+      .prepare("UPDATE sessions SET title = ?, archived = ?, pinned = ?, updated_at = ? WHERE id = ?")
+      .run(nextTitle, nextArchived ? 1 : 0, nextPinned ? 1 : 0, Date.now(), sessionId);
+    const updated = this.getSession(sessionId);
+    return updated ? this.attachSessionPreviews([updated])[0]! : null;
+  }
+
+  public updateSessionTitle(sessionId: string, title: string | null): SessionRecord | null {
+    return this.updateSession(sessionId, { title });
+  }
+
+  private collectDescendantSessionIds(seedIds: string[]): string[] {
+    const visited = new Set<string>();
+    const queue = [...seedIds];
+    while (queue.length > 0) {
+      const id = queue.shift()!;
+      if (visited.has(id)) continue;
+      visited.add(id);
+      const children = this.coreDb.db
+        .prepare("SELECT id FROM sessions WHERE parent_session_id = ?")
+        .all(id) as Array<{ id: string }>;
+      for (const ch of children) {
+        if (!visited.has(ch.id)) queue.push(ch.id);
+      }
+    }
+    return [...visited];
+  }
+
+  private deleteSessionIdsInTx(sessionIds: string[]): void {
+    if (sessionIds.length === 0) return;
+    const delEvents = this.coreDb.db.prepare("DELETE FROM session_events WHERE session_id = ?");
+    const delJobs = this.coreDb.db.prepare("DELETE FROM jobs WHERE session_id = ?");
+    const delBindings = this.coreDb.db.prepare("DELETE FROM channel_bindings WHERE session_id = ?");
+    const delOutbox = this.coreDb.db.prepare("DELETE FROM outbox_effects WHERE session_id = ?");
+    const delFts = this.coreDb.db.prepare("DELETE FROM session_fts WHERE session_id = ?");
+    const delReports = this.coreDb.db.prepare(
+      "DELETE FROM pending_child_reports WHERE parent_session_id = ? OR child_session_id = ?",
+    );
+    const clearArtifacts = this.coreDb.db.prepare("UPDATE artifacts SET session_id = NULL WHERE session_id = ?");
+    const clearCron = this.coreDb.db.prepare("UPDATE cron_jobs SET session_id = NULL WHERE session_id = ?");
+    const delSession = this.coreDb.db.prepare("DELETE FROM sessions WHERE id = ?");
+
+    for (const id of sessionIds) {
+      delEvents.run(id);
+      delJobs.run(id);
+      delBindings.run(id);
+      delOutbox.run(id);
+      delFts.run(id);
+      delReports.run(id, id);
+      clearArtifacts.run(id);
+      clearCron.run(id);
+    }
+    for (const id of sessionIds) {
+      delSession.run(id);
+    }
+  }
+
+  public deleteSession(sessionId: string): { deleted: boolean; deletedSessionIds: string[] } {
+    const existing = this.getSession(sessionId);
+    if (!existing) return { deleted: false, deletedSessionIds: [] };
+    let deletedSessionIds: string[] = [];
+    this.coreDb.transaction(() => {
+      deletedSessionIds = this.collectDescendantSessionIds([sessionId]);
+      this.deleteSessionIdsInTx(deletedSessionIds);
+    });
+    return { deleted: true, deletedSessionIds };
+  }
+
+  /**
+   * Idempotent startup migration: backfills `sessions.title` for historical sessions
+   * where `title IS NULL` using their earliest cleaned `user_msg` event.
+   */
+  public backfillAutoSessionTitles(): number {
+    const untitled = this.coreDb.db
+      .prepare("SELECT id FROM sessions WHERE title IS NULL")
+      .all() as Array<{ id: string }>;
+    if (untitled.length === 0) return 0;
+
+    let updated = 0;
+    const findUserMsgs = this.coreDb.db.prepare(
+      `SELECT payload_json FROM session_events
+       WHERE session_id = ? AND kind = 'user_msg' AND superseded = 0
+       ORDER BY seq ASC LIMIT 5`,
+    );
+    const setTitle = this.coreDb.db.prepare("UPDATE sessions SET title = ? WHERE id = ? AND title IS NULL");
+
+    this.coreDb.transaction(() => {
+      for (const row of untitled) {
+        const events = findUserMsgs.all(row.id) as Array<{ payload_json: string }>;
+        for (const ev of events) {
+          try {
+            const payload = JSON.parse(ev.payload_json) as { text?: unknown };
+            if (typeof payload.text !== "string") continue;
+            const derived = deriveAutoSessionTitle(payload.text);
+            if (derived) {
+              setTitle.run(derived, row.id);
+              updated += 1;
+              break;
+            }
+          } catch {
+            // skip malformed payload
+          }
+        }
+      }
+    });
+
+    return updated;
+  }
+
+  private extractCleanPreviewFromEvent(kind: string, payloadJson: string, maxChars = 120): string | null {
+    try {
+      const payload = JSON.parse(payloadJson) as Record<string, unknown>;
+      const raw =
+        kind === "assistant_final"
+          ? typeof payload.finalText === "string"
+            ? payload.finalText
+            : ""
+          : typeof payload.text === "string"
+            ? payload.text
+            : "";
+      if (!raw) return null;
+      const cleaned = cleanSessionPreviewText(raw).replace(/\s+/g, " ").trim();
+      if (!cleaned) return null;
+      return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars - 1).trimEnd()}…`;
+    } catch {
+      return null;
+    }
+  }
+
+  private attachSessionPreviews(sessions: SessionRecord[]): SessionRecord[] {
+    if (sessions.length === 0) return sessions;
+
+    const firstBySession = new Map<string, string>();
+    const firstRows = this.coreDb.db
+      .prepare(
+        `SELECT e.session_id, e.kind, e.payload_json
+         FROM session_events e
+         JOIN (
+           SELECT session_id, MIN(seq) AS min_seq
+           FROM session_events
+           WHERE kind = 'user_msg' AND superseded = 0
+           GROUP BY session_id
+         ) m ON e.session_id = m.session_id AND e.seq = m.min_seq`,
+      )
+      .all() as Array<{ session_id: string; kind: string; payload_json: string }>;
+    for (const r of firstRows) {
+      const preview = this.extractCleanPreviewFromEvent(r.kind, r.payload_json, 120);
+      if (preview) firstBySession.set(r.session_id, preview);
+    }
+
+    const lastBySession = new Map<string, string>();
+    const lastRows = this.coreDb.db
+      .prepare(
+        `SELECT e.session_id, e.kind, e.payload_json
+         FROM session_events e
+         JOIN (
+           SELECT session_id, MAX(seq) AS max_seq
+           FROM session_events
+           WHERE kind IN ('user_msg', 'assistant_final', 'child_report') AND superseded = 0
+           GROUP BY session_id
+         ) m ON e.session_id = m.session_id AND e.seq = m.max_seq`,
+      )
+      .all() as Array<{ session_id: string; kind: string; payload_json: string }>;
+    for (const r of lastRows) {
+      const preview = this.extractCleanPreviewFromEvent(r.kind, r.payload_json, 120);
+      if (preview) lastBySession.set(r.session_id, preview);
+    }
+
+    return sessions.map((s) => ({
+      ...s,
+      firstUserPreview: firstBySession.get(s.id) ?? null,
+      lastMessagePreview: lastBySession.get(s.id) ?? firstBySession.get(s.id) ?? null,
+    }));
   }
 
   public getSession(sessionId: string): SessionRecord | null {
@@ -957,11 +1277,16 @@ export class CoreOrchestrator {
     return this.mapSessionRow(row);
   }
 
-  public listSessions(): SessionRecord[] {
-    const rows = this.coreDb.db
-      .prepare("SELECT * FROM sessions ORDER BY updated_at DESC")
-      .all() as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapSessionRow(r));
+  public listSessions(opts?: { archived?: boolean }): SessionRecord[] {
+    const rows =
+      opts?.archived === undefined
+        ? (this.coreDb.db
+            .prepare("SELECT * FROM sessions ORDER BY pinned DESC, updated_at DESC")
+            .all() as Array<Record<string, unknown>>)
+        : (this.coreDb.db
+            .prepare("SELECT * FROM sessions WHERE archived = ? ORDER BY pinned DESC, updated_at DESC")
+            .all(opts.archived ? 1 : 0) as Array<Record<string, unknown>>);
+    return this.attachSessionPreviews(rows.map((r) => this.mapSessionRow(r)));
   }
 
   public listChildSessions(parentSessionId: string): SessionRecord[] {
@@ -1106,6 +1431,8 @@ export class CoreOrchestrator {
     acpPermissionPolicy?: AcpPermissionPolicy;
     mcpServers?: McpServerConfig[];
     useSandbox?: boolean;
+    eventKind?: "user_msg" | "child_report";
+    eventMeta?: Record<string, unknown>;
   }): {
     deduplicated: boolean;
     sessionId: string;
@@ -1280,7 +1607,7 @@ export class CoreOrchestrator {
           const p = (ev.payload && typeof ev.payload === "object"
             ? ev.payload
             : {}) as Record<string, unknown>;
-          if (ev.kind === "user_msg" && typeof p.text === "string") {
+          if ((ev.kind === "user_msg" || ev.kind === "child_report") && typeof p.text === "string") {
             recentTurns.push({ turnIndex: ev.turnIndex, role: "user", text: p.text });
           } else if (ev.kind === "assistant_final" && typeof p.finalText === "string") {
             recentTurns.push({ turnIndex: ev.turnIndex, role: "assistant", text: p.finalText });
@@ -1313,9 +1640,13 @@ export class CoreOrchestrator {
       const jobId = `job_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
       const effectId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
       const effectiveCwd = params.cwd?.trim() || activeSess.worktreePath || bot.homeDir;
-      const autoTitle = !activeSess.title ? deriveAutoSessionTitle(params.userPrompt) : null;
+      const eventKind = params.eventKind ?? "user_msg";
+      const autoTitle =
+        !activeSess.title && eventKind !== "child_report"
+          ? deriveAutoSessionTitle(params.userPrompt)
+          : null;
 
-      // Update session projection (auto-fill readable title on first turn when unset)
+      // Update session projection (auto-fill readable title on first human turn when unset)
       this.coreDb.db
         .prepare(
           `UPDATE sessions SET status = 'running', turn_count = ?, title = COALESCE(title, ?), updated_at = ? WHERE id = ?`,
@@ -1340,14 +1671,15 @@ export class CoreOrchestrator {
           now,
         );
 
-      // Append durable user_msg event + index in FTS5 (stores original raw user prompt)
+      // Append durable prompt event (`user_msg` or `child_report`) + index in FTS5
       published.push(
         this.appendEventInTx(
           activeSess.id,
           nextTurn,
           activeSess.generation,
-          "user_msg",
+          eventKind,
           {
+            ...(params.eventMeta ?? {}),
             text: params.userPrompt,
             permissionLevel: effectivePermission,
             ...(params.artifacts && params.artifacts.length > 0 ? { artifacts: params.artifacts } : {}),
@@ -1355,7 +1687,13 @@ export class CoreOrchestrator {
           now,
         ),
       );
-      this.indexFtsInTx(activeSess.id, activeSess.botId, nextTurn, "user", params.userPrompt);
+      this.indexFtsInTx(
+        activeSess.id,
+        activeSess.botId,
+        nextTurn,
+        eventKind === "child_report" ? "child_report" : "user",
+        params.userPrompt,
+      );
 
       // Enqueue outbox effect in 'turn' lane
       this.coreDb.db
@@ -1768,23 +2106,62 @@ export class CoreOrchestrator {
   }
 
   /**
-   * Prepare session state for "Edit from here" rollback to turn N.
-   * If provider cannot rollback natively, clears native_session_ref to prevent conversation/filesystem split-brain.
+   * Prepare session state for "Edit from here" rollback to turn N (including 0 for HEAD baseline).
+   * Marks post-rollback events as superseded, removes their FTS5 entries, records a durable `rollback`
+   * event, and increments generation so subsequent turns never collide with rolled-back turn indices.
    */
   public prepareRollback(params: {
     sessionId: string;
     targetTurn: number;
     supportsNativeRollback: boolean;
+    refName?: string;
+    restoredFiles?: number;
+    removedExtraFiles?: string[];
   }): SessionRecord {
     const sess = this.getSession(params.sessionId);
     if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
     if (sess.status === "checkpointing") {
       throw new GuardrailError("CHECKPOINT_IN_PROGRESS", "Wait for active checkpoint barrier before rollback");
     }
+    if (!Number.isInteger(params.targetTurn) || params.targetTurn < 0) {
+      throw new GuardrailError(
+        "INVALID_ROLLBACK_TARGET",
+        `targetTurn must be an integer >= 0 (got ${String(params.targetTurn)})`,
+      );
+    }
     const nextGen = sess.generation + 1;
     const now = Date.now();
+    let published: DurableEventBroadcast | null = null;
 
     this.coreDb.transaction(() => {
+      // Mark superseded events after targetTurn so continuing from a rolled-back turn never collides
+      this.coreDb.db
+        .prepare(
+          `UPDATE session_events SET superseded = 1
+           WHERE session_id = ? AND turn_index > ? AND superseded = 0`,
+        )
+        .run(sess.id, params.targetTurn);
+
+      // Remove rolled-back turns from FTS5 index
+      this.coreDb.db
+        .prepare("DELETE FROM session_fts WHERE session_id = ? AND turn_index > ?")
+        .run(sess.id, params.targetTurn);
+
+      // Cancel any in-flight jobs and retire stale queued turn effects
+      this.coreDb.db
+        .prepare(
+          `UPDATE jobs SET state = 'cancelled', error_text = 'rollback', finished_at = ?
+           WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval')`,
+        )
+        .run(now, sess.id);
+
+      this.coreDb.db
+        .prepare(
+          `UPDATE outbox_effects SET status = 'retired', last_error = 'rollback', updated_at = ?
+           WHERE session_id = ? AND effect_type = 'node.run_turn' AND status IN ('pending', 'inflight')`,
+        )
+        .run(now, sess.id);
+
       this.coreDb.db
         .prepare(
           `UPDATE sessions SET
@@ -1796,7 +2173,27 @@ export class CoreOrchestrator {
            WHERE id = ?`,
         )
         .run(params.targetTurn, nextGen, params.supportsNativeRollback ? 1 : 0, now, sess.id);
+
+      published = this.appendEventInTx(
+        sess.id,
+        params.targetTurn,
+        nextGen,
+        "rollback",
+        {
+          targetTurnIndex: params.targetTurn,
+          previousTurnCount: sess.turnCount,
+          refName: params.refName ?? (params.targetTurn === 0 ? "HEAD" : undefined),
+          ...(params.restoredFiles !== undefined ? { restoredFiles: params.restoredFiles } : {}),
+          ...(params.removedExtraFiles !== undefined ? { removedExtraFiles: params.removedExtraFiles } : {}),
+          supportsNativeRollback: params.supportsNativeRollback,
+        },
+        now,
+      );
     });
+
+    if (published) {
+      this.eventBus.emitDurable(published);
+    }
 
     return this.getSession(sess.id)!;
   }
@@ -1920,6 +2317,7 @@ export class CoreOrchestrator {
     generation: number;
     text: string;
     mode: string;
+    artifacts?: unknown[];
   }): DurableEventBroadcast | null {
     const sess = this.getSession(params.sessionId);
     if (!sess) return null;
@@ -1931,7 +2329,12 @@ export class CoreOrchestrator {
         sess.turnCount,
         params.generation,
         "user_steer",
-        { runId: params.runId, text: params.text, mode: params.mode },
+        {
+          runId: params.runId,
+          text: params.text,
+          mode: params.mode,
+          ...(params.artifacts && params.artifacts.length > 0 ? { artifacts: params.artifacts } : {}),
+        },
         now,
       );
     });
@@ -1972,6 +2375,8 @@ export class CoreOrchestrator {
       return Math.max(1, Math.min(2000, n));
     };
 
+    const supersededFilter = opts.includeSuperseded ? "" : " AND superseded = 0";
+
     type EventRow = {
       seq: number;
       event_id: string;
@@ -1989,7 +2394,7 @@ export class CoreOrchestrator {
       rows = this.coreDb.db
         .prepare(
           `SELECT seq, event_id, session_id, turn_index, generation, kind, payload_json, created_at
-           FROM session_events WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?`,
+           FROM session_events WHERE session_id = ? AND seq > ?${supersededFilter} ORDER BY seq ASC LIMIT ?`,
         )
         .all(sessionId, Math.trunc(opts.afterSeq), lim) as EventRow[];
     } else if (opts.tail !== undefined && Number.isFinite(opts.tail)) {
@@ -1998,7 +2403,7 @@ export class CoreOrchestrator {
         this.coreDb.db
           .prepare(
             `SELECT seq, event_id, session_id, turn_index, generation, kind, payload_json, created_at
-             FROM session_events WHERE session_id = ? ORDER BY seq DESC LIMIT ?`,
+             FROM session_events WHERE session_id = ?${supersededFilter} ORDER BY seq DESC LIMIT ?`,
           )
           .all(sessionId, lim) as EventRow[]
       ).reverse();
@@ -2007,7 +2412,7 @@ export class CoreOrchestrator {
       rows = this.coreDb.db
         .prepare(
           `SELECT seq, event_id, session_id, turn_index, generation, kind, payload_json, created_at
-           FROM session_events WHERE session_id = ? ORDER BY seq ASC LIMIT ?`,
+           FROM session_events WHERE session_id = ?${supersededFilter} ORDER BY seq ASC LIMIT ?`,
         )
         .all(sessionId, lim) as EventRow[];
     }
@@ -2024,50 +2429,97 @@ export class CoreOrchestrator {
     }));
   }
 
+  private buildFallbackSnippet(content: string, needle: string, radius = 60): string {
+    const compact = content.replace(/\s+/g, " ").trim();
+    const idx = compact.toLowerCase().indexOf(needle.toLowerCase());
+    if (idx < 0) {
+      return compact.length <= radius * 2 ? compact : `${compact.slice(0, radius * 2 - 1)}…`;
+    }
+    const start = Math.max(0, idx - radius);
+    const end = Math.min(compact.length, idx + needle.length + radius);
+    const prefix = start > 0 ? "…" : "";
+    const suffix = end < compact.length ? "…" : "";
+    const before = compact.slice(start, idx);
+    const matched = compact.slice(idx, idx + needle.length);
+    const after = compact.slice(idx + needle.length, end);
+    return `${prefix}${before}<mark>${matched}</mark>${after}${suffix}`;
+  }
+
   /**
-   * Bilingual Chinese + code search using FTS5 trigram (>=3 chars) with automatic LIKE fallback (1-2 chars).
+   * Bilingual Chinese + code search using SQLite FTS5 `snippet()` (trigram >=3 chars) with
+   * automatic LIKE fallback (1-2 chars), deduplicating by sessionId (keeping best match per session).
    */
-  public searchHistory(
-    query: string,
-    limit = 20,
-  ): Array<{ sessionId: string; botId: string; turnIndex: number; role: string; content: string }> {
+  public searchHistory(query: string, limit = 20): SessionSearchHit[] {
     const trimmed = query.trim();
     if (!trimmed) return [];
+    const safeLimit = Math.max(1, Math.min(100, Math.trunc(limit) || 20));
+    const fetchLimit = Math.max(safeLimit * 6, 100);
 
-    const rows =
+    type RawSearchRow = {
+      session_id: string;
+      bot_id: string;
+      turn_index: number;
+      role: string;
+      content: string;
+      snippet: string | null;
+      session_title: string | null;
+    };
+
+    const rows: RawSearchRow[] =
       trimmed.length >= 3
         ? (this.coreDb.db
             .prepare(
-              `SELECT session_id, bot_id, turn_index, role, content
-               FROM session_fts WHERE session_fts MATCH ? LIMIT ?`,
+              `SELECT session_fts.session_id, session_fts.bot_id, session_fts.turn_index,
+                      session_fts.role, session_fts.content,
+                      snippet(session_fts, 4, '<mark>', '</mark>', '…', 20) AS snippet,
+                      s.title AS session_title
+               FROM session_fts
+               JOIN sessions s ON s.id = session_fts.session_id
+               WHERE session_fts MATCH ?
+               ORDER BY bm25(session_fts) ASC
+               LIMIT ?`,
             )
-            .all(`"${trimmed.replaceAll('"', '""')}"`, limit) as Array<{
-            session_id: string;
-            bot_id: string;
-            turn_index: number;
-            role: string;
-            content: string;
-          }>)
+            .all(`"${trimmed.replaceAll('"', '""')}"`, fetchLimit) as RawSearchRow[])
         : (this.coreDb.db
             .prepare(
-              `SELECT session_id, bot_id, turn_index, role, content
-               FROM session_fts WHERE content LIKE ? LIMIT ?`,
+              `SELECT session_fts.session_id, session_fts.bot_id, session_fts.turn_index,
+                      session_fts.role, session_fts.content,
+                      NULL AS snippet,
+                      s.title AS session_title
+               FROM session_fts
+               JOIN sessions s ON s.id = session_fts.session_id
+               WHERE session_fts.content LIKE ?
+               ORDER BY s.updated_at DESC
+               LIMIT ?`,
             )
-            .all(`%${trimmed}%`, limit) as Array<{
-            session_id: string;
-            bot_id: string;
-            turn_index: number;
-            role: string;
-            content: string;
-          }>);
+            .all(`%${trimmed}%`, fetchLimit) as RawSearchRow[]);
 
-    return rows.map((r) => ({
-      sessionId: r.session_id,
-      botId: r.bot_id,
-      turnIndex: r.turn_index,
-      role: r.role,
-      content: r.content,
-    }));
+    const deduped: SessionSearchHit[] = [];
+    const seenSessions = new Set<string>();
+    for (const r of rows) {
+      if (seenSessions.has(r.session_id)) continue;
+      seenSessions.add(r.session_id);
+      const rawSnippet =
+        typeof r.snippet === "string" && r.snippet.trim().length > 0
+          ? r.snippet.replace(/\s+/g, " ").trim()
+          : this.buildFallbackSnippet(r.content, trimmed);
+      deduped.push({
+        sessionId: r.session_id,
+        botId: r.bot_id,
+        sessionTitle: r.session_title ?? null,
+        turnIndex: Number(r.turn_index),
+        role: r.role,
+        snippet: rawSnippet,
+        content: r.content,
+      });
+      if (deduped.length >= safeLimit) break;
+    }
+
+    return deduped;
+  }
+
+  public searchSessionEvents(query: string, limit = 20): SessionSearchHit[] {
+    return this.searchHistory(query, limit);
   }
 
   /**
@@ -2586,7 +3038,8 @@ export class CoreOrchestrator {
     for (const r of toolResRows) {
       try {
         const p = JSON.parse(r.payload_json) as { callId?: string; isError?: boolean; durationMs?: number };
-        const name = (p.callId ? callNames.get(p.callId) : undefined) ?? "tool";
+        const rawName = (p.callId ? callNames.get(p.callId) : undefined) ?? "tool";
+        const name = normalizeObservatoryToolName(rawName);
         const dur = Number(r.duration_ms ?? p.durationMs ?? 0);
         const cur = toolBuckets.get(name) ?? { calls: 0, errors: 0, totalMs: 0, maxMs: 0 };
         cur.calls += 1;
@@ -3087,6 +3540,10 @@ export class CoreOrchestrator {
       totalCachedTokens: Number(row.total_cached_tokens),
       totalOutputTokens: Number(row.total_output_tokens),
       continuityBrief: (row.continuity_brief as string | null) ?? null,
+      archived: Boolean(row.archived),
+      pinned: Boolean(row.pinned),
+      firstUserPreview: null,
+      lastMessagePreview: null,
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
     };

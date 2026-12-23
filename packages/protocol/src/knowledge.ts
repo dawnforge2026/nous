@@ -93,7 +93,9 @@ export const CronJobSchema = z.object({
 });
 export type CronJob = z.infer<typeof CronJobSchema>;
 
-export const KnowledgeFileScopeSchema = z.enum(["bot", "global"]);
+export const SKILL_SLUG_REGEX = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+export const KnowledgeFileScopeSchema = z.enum(["bot", "global", "external"]);
 export type KnowledgeFileScope = z.infer<typeof KnowledgeFileScopeSchema>;
 
 export const KnowledgeFileKindSchema = z.enum(["soul", "invariants", "skill", "reference"]);
@@ -108,6 +110,7 @@ export const KnowledgeFileNodeSchema = z.object({
   editable: z.boolean(),
   deletable: z.boolean(),
   byteSize: z.number().int().nonnegative().optional(),
+  description: z.string().optional(),
 });
 export type KnowledgeFileNode = z.infer<typeof KnowledgeFileNodeSchema>;
 
@@ -119,10 +122,21 @@ export const KnowledgeCommitSummarySchema = z.object({
 });
 export type KnowledgeCommitSummary = z.infer<typeof KnowledgeCommitSummarySchema>;
 
+export const InvariantsBudgetSchema = z.object({
+  lineCount: z.number().int().nonnegative(),
+  maxLines: z.number().int().positive(),
+  byteSize: z.number().int().nonnegative(),
+  maxBytes: z.number().int().positive(),
+});
+export type InvariantsBudget = z.infer<typeof InvariantsBudgetSchema>;
+
 export const KnowledgeTreeResponseSchema = z.object({
   botSlug: z.string().min(1).optional(),
   files: z.array(KnowledgeFileNodeSchema),
   globalFiles: z.array(KnowledgeFileNodeSchema),
+  externalSkills: z.array(KnowledgeFileNodeSchema).default([]),
+  invariantsBudget: InvariantsBudgetSchema.optional(),
+  globalInvariantsBudget: InvariantsBudgetSchema.optional(),
 });
 export type KnowledgeTreeResponse = z.infer<typeof KnowledgeTreeResponseSchema>;
 
@@ -153,4 +167,5 @@ export const KnowledgeFileWriteResultSchema = z.object({
   changed: z.boolean(),
 });
 export type KnowledgeFileWriteResult = z.infer<typeof KnowledgeFileWriteResultSchema>;
+
 

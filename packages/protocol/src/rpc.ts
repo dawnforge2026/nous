@@ -5,6 +5,7 @@ import {
   EffortLevelSchema,
   NodeCapabilitiesSchema,
   PlatformSchema,
+  WorktreeLiveDiffModeSchema,
 } from "./common.js";
 import {
   BrowserActionParamsSchema,
@@ -85,6 +86,7 @@ export const SessionSteerParamsSchema = z.object({
   runId: z.string().min(1),
   generation: z.number().int().positive(),
   text: z.string().min(1),
+  artifacts: z.array(ArtifactRefSchema).optional(),
 });
 export type SessionSteerParams = z.infer<typeof SessionSteerParamsSchema>;
 
@@ -184,13 +186,35 @@ export type WorktreeDiffParams = z.infer<typeof WorktreeDiffParamsSchema>;
 export const WorktreeRestoreParamsSchema = z.object({
   worktreePath: z.string().min(1),
   refName: z.string().min(1),
+  sessionId: z.string().min(1).optional(),
+  pruneAfterTurn: z.number().int().nonnegative().optional(),
 });
 export type WorktreeRestoreParams = z.infer<typeof WorktreeRestoreParamsSchema>;
 
+export const WorktreeStatusParamsSchema = z.object({
+  worktreePath: z.string().min(1),
+});
+export type WorktreeStatusParams = z.infer<typeof WorktreeStatusParamsSchema>;
+
+export const WorktreeLiveDiffParamsSchema = z.object({
+  worktreePath: z.string().min(1),
+  mode: WorktreeLiveDiffModeSchema.default("working_tree"),
+  baseRef: z.string().min(1).optional(),
+});
+export type WorktreeLiveDiffParams = z.infer<typeof WorktreeLiveDiffParamsSchema>;
+
+export const GitDiscoverReposParamsSchema = z.object({
+  maxDepth: z.number().int().min(0).max(4).default(2),
+});
+export type GitDiscoverReposParams = z.infer<typeof GitDiscoverReposParamsSchema>;
+
 export const PtyRunParamsSchema = z.object({
   name: z.string().min(1),
-  cwd: z.string().min(1),
-  command: z.array(z.string().min(1)).min(1),
+  cwd: z.string().optional(),
+  command: z.array(z.string().min(1)).optional(),
+  cols: z.number().int().min(10).max(500).optional(),
+  rows: z.number().int().min(5).max(200).optional(),
+  mode: z.enum(["auto", "interactive", "herdr"]).default("auto"),
 });
 export type PtyRunParams = z.infer<typeof PtyRunParamsSchema>;
 
@@ -211,6 +235,33 @@ export const PtyKillParamsSchema = z.object({
   name: z.string().min(1),
 });
 export type PtyKillParams = z.infer<typeof PtyKillParamsSchema>;
+
+export const PtyAttachParamsSchema = z.object({
+  name: z.string().min(1),
+  cols: z.number().int().min(10).max(500).optional(),
+  rows: z.number().int().min(5).max(200).optional(),
+  cwd: z.string().optional(),
+  autoStart: z.boolean().optional(),
+});
+export type PtyAttachParams = z.infer<typeof PtyAttachParamsSchema>;
+
+export const PtyDetachParamsSchema = z.object({
+  name: z.string().min(1),
+});
+export type PtyDetachParams = z.infer<typeof PtyDetachParamsSchema>;
+
+export const PtyInputParamsSchema = z.object({
+  name: z.string().min(1),
+  data: z.string(),
+});
+export type PtyInputParams = z.infer<typeof PtyInputParamsSchema>;
+
+export const PtyResizeParamsSchema = z.object({
+  name: z.string().min(1),
+  cols: z.number().int().min(10).max(500),
+  rows: z.number().int().min(5).max(200),
+});
+export type PtyResizeParams = z.infer<typeof PtyResizeParamsSchema>;
 
 export const RpcFrameSchema = z.object({
   jsonrpc: z.literal("2.0"),
@@ -234,14 +285,21 @@ export const RpcMethodSchemas = {
   "worktree.create": WorktreeCreateParamsSchema,
   "worktree.remove": WorktreeRemoveParamsSchema,
   "worktree.list": WorktreeListParamsSchema,
+  "worktree.status": WorktreeStatusParamsSchema,
+  "worktree.live_diff": WorktreeLiveDiffParamsSchema,
   "worktree.checkpoint": WorktreeCheckpointParamsSchema,
   "worktree.checkpoints": WorktreeCheckpointsListParamsSchema,
   "worktree.diff": WorktreeDiffParamsSchema,
   "worktree.restore": WorktreeRestoreParamsSchema,
+  "git.discover_repos": GitDiscoverReposParamsSchema,
   "pty.run": PtyRunParamsSchema,
   "pty.read": PtyReadParamsSchema,
   "pty.write": PtyWriteParamsSchema,
   "pty.kill": PtyKillParamsSchema,
+  "pty.attach": PtyAttachParamsSchema,
+  "pty.detach": PtyDetachParamsSchema,
+  "pty.input": PtyInputParamsSchema,
+  "pty.resize": PtyResizeParamsSchema,
   "browser.acquire": BrowserLeaseRequestSchema,
   "browser.action": BrowserActionParamsSchema,
   "browser.release": BrowserReleaseParamsSchema,

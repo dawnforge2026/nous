@@ -55,36 +55,57 @@ export function extractMessageSegments(markdown: string, keyPrefix = "vis"): Mes
 
 /**
  * Strips any attacker-supplied CSP override `<meta>` or `<base>` tags and wraps HTML
- * inside an isolated zero-network `srcDoc` document with bounded auto-resize reporting.
+ * inside an isolated zero-network `srcDoc` document with bounded auto-resize reporting
+ * and app-theme-synchronized color variables (prevents invisible light text on light bg in P2-3).
  */
-export function buildSandboxedVisualSrcDoc(rawHtml: string, cardId: string): string {
+export function buildSandboxedVisualSrcDoc(
+  rawHtml: string,
+  cardId: string,
+  theme: "light" | "dark" = "light",
+): string {
   // Neutralize any attempt to inject another CSP meta tag or base tag
   const sanitized = rawHtml
     .replace(/<meta[^>]*http-equiv\s*=\s*["']?content-security-policy["']?[^>]*>/gi, "")
     .replace(/<base\b[^>]*>/gi, "");
 
+  const isDark = theme === "dark";
+  const bg = isDark ? "#13161c" : "#ffffff";
+  const fg = isDark ? "#eceef2" : "#111827";
+  const muted = isDark ? "#a1a8b8" : "#4b5563";
+  const border = isDark ? "rgba(255, 255, 255, 0.12)" : "#e5e7eb";
+  const surface = isDark ? "#181c24" : "#f8fafc";
+  const accent = isDark ? "#60a5fa" : "#1d4ed8";
+
   const safeIdJson = JSON.stringify(cardId);
   return `<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="${theme}">
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="${INLINE_VISUAL_CSP}" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <style>
-    :root { color-scheme: light dark; }
+    :root {
+      color-scheme: ${theme};
+      --bg: ${bg};
+      --bg-surface: ${surface};
+      --fg: ${fg};
+      --muted: ${muted};
+      --border: ${border};
+      --accent: ${accent};
+    }
     * { box-sizing: border-box; }
-    body {
+    html, body {
       margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--fg);
+    }
+    body {
       padding: 14px;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
       font-size: 13px;
       line-height: 1.5;
-      background: transparent;
-      color: #1c1917;
       overflow-x: auto;
-    }
-    @media (prefers-color-scheme: dark) {
-      body { color: #e7e5e4; }
     }
   </style>
 </head>

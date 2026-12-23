@@ -13,17 +13,35 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
   it("wraps apps/web/dist with zero rewrite, enables native drag-drop, and configures 3-OS icons", () => {
     const conf = JSON.parse(readFileSync(join(TAURI_DIR, "tauri.conf.json"), "utf-8")) as {
       productName: string;
+      mainBinaryName?: string;
       identifier: string;
       build: { frontendDist: string; devUrl: string };
       app: {
-        windows: Array<{ dragDropEnabled?: boolean; label: string }>;
+        windows: Array<{
+          dragDropEnabled?: boolean;
+          label: string;
+          create?: boolean;
+          titleBarStyle?: string;
+          hiddenTitle?: boolean;
+          zoomHotkeysEnabled?: boolean;
+          preventOverflow?: boolean;
+        }>;
         security: { csp: string };
       };
       bundle: {
         active: boolean;
         targets: string;
         createUpdaterArtifacts?: boolean;
+        publisher?: string;
+        copyright?: string;
         icon: string[];
+        windows?: {
+          nsis?: {
+            languages?: string[];
+            installMode?: string;
+            displayLanguageSelector?: boolean;
+          };
+        };
       };
       plugins?: {
         updater?: {
@@ -34,12 +52,23 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     };
 
     expect(conf.productName).toBe("Nous");
+    expect(conf.mainBinaryName).toBe("Nous");
     expect(conf.identifier).toBe("dev.nous.cockpit");
     expect(conf.build.frontendDist).toBe("../../web/dist");
     expect(conf.app.windows[0]?.dragDropEnabled).toBe(true);
+    expect(conf.app.windows[0]?.create).toBe(false);
+    expect(conf.app.windows[0]?.titleBarStyle).toBe("Overlay");
+    expect(conf.app.windows[0]?.hiddenTitle).toBe(true);
+    expect(conf.app.windows[0]?.zoomHotkeysEnabled).toBe(true);
+    expect(conf.app.windows[0]?.preventOverflow).toBe(true);
     expect(conf.bundle.active).toBe(true);
     expect(conf.bundle.targets).toBe("all");
     expect(conf.bundle.createUpdaterArtifacts).toBe(true);
+    expect(conf.bundle.publisher).toBe("Nous");
+    expect(conf.bundle.copyright).toContain("Nous");
+    expect(conf.bundle.windows?.nsis?.languages).toEqual(["SimpChinese", "English"]);
+    expect(conf.bundle.windows?.nsis?.installMode).toBe("currentUser");
+    expect(conf.bundle.windows?.nsis?.displayLanguageSelector).toBe(false);
     expect(conf.app.security.csp).toContain("default-src 'self'");
     expect(conf.app.security.csp).toContain("connect-src 'self' http: https: ws: wss:");
     expect(conf.app.security.csp).toContain("img-src 'self' http: https: data: blob:");
@@ -54,12 +83,30 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
       expect(existsSync(resolve(TAURI_DIR, relIcon))).toBe(true);
     }
 
-    // Verify least-privilege capability manifest exists and grants updater + process restart
+    // Verify least-privilege capability manifest exists and grants updater, process restart,
+    // http/https-only opener, overlay drag, zoom, notification, autostart, and text clipboard
     const capPath = join(TAURI_DIR, "capabilities", "default.json");
     expect(existsSync(capPath)).toBe(true);
-    const caps = JSON.parse(readFileSync(capPath, "utf-8")) as { permissions: string[] };
+    const caps = JSON.parse(readFileSync(capPath, "utf-8")) as {
+      permissions: Array<string | { identifier: string; allow?: Array<{ url?: string }> }>;
+    };
     expect(caps.permissions).toContain("updater:default");
     expect(caps.permissions).toContain("process:allow-restart");
+    expect(caps.permissions).toContain("core:window:allow-start-dragging");
+    expect(caps.permissions).toContain("core:webview:allow-set-webview-zoom");
+    expect(caps.permissions).toContain("notification:default");
+    expect(caps.permissions).toContain("autostart:default");
+    expect(caps.permissions).toContain("clipboard-manager:allow-read-text");
+    expect(caps.permissions).toContain("clipboard-manager:allow-write-text");
+
+    const openerPerm = caps.permissions.find(
+      (p): p is { identifier: string; allow?: Array<{ url?: string }> } =>
+        typeof p === "object" && p !== null && p.identifier === "opener:allow-open-url",
+    );
+    expect(openerPerm).toBeDefined();
+    const allowedUrls = (openerPerm?.allow ?? []).map((entry) => entry.url);
+    expect(allowedUrls).toEqual(["http://*", "https://*"]);
+    expect(caps.permissions).not.toContain("opener:default");
   });
 
   it("generates a valid Tauri v2 latest.json updater manifest across all 4 desktop platforms", () => {

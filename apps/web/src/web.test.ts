@@ -2,6 +2,8 @@ import { DiffFile } from "@git-diff-view/react";
 import { describe, expect, it } from "vitest";
 import {
   createDebouncedScheduler,
+  formatNodeDisplay,
+  getSessionDisplayTitle,
   isInsecureRemoteHttp,
   parseUnifiedDiff,
   scaleCanvasPoint,
@@ -9,7 +11,13 @@ import {
 } from "./lib/api.js";
 import {
   buildConversationTimeline,
+  computeCacheHitPercent,
   createRafDeltaBatcher,
+  describeToolCall,
+  extractOutboundDrafts,
+  formatToolPayload,
+  parseChannelMessage,
+  parseChildReport,
   splitUnifiedDiffByFile,
   stabilizeStreamingMarkdown,
 } from "./lib/chat-stream.js";
@@ -19,19 +27,27 @@ import {
   INLINE_VISUAL_CSP,
   INLINE_VISUAL_SANDBOX,
 } from "./lib/inline-visuals.js";
+import {
+  classifyHubNetwork,
+  formatShortcut,
+  inspectorShortcutLabel,
+} from "./lib/platform.js";
+import { SKILL_SLUG_RE } from "./components/BotKnowledgeEditor.js";
+import { shouldAutoCollapseDiffFile } from "./components/DiffViewerPanel.js";
 import { isNewerSemver, WEB_APP_VERSION } from "./components/UpdateBanner.js";
+import { describeCronExpression, parseMaxDelegationDepth } from "./views/BotHubView.js";
 
 describe("@nous/web cockpit utilities", () => {
   it("compares SemVer release tags accurately for updater notifications", () => {
-    expect(WEB_APP_VERSION).toBe("0.6.0");
-    expect(isNewerSemver("v0.6.1", "0.6.0")).toBe(true);
-    expect(isNewerSemver("0.7.0", "0.6.0")).toBe(true);
+    expect(WEB_APP_VERSION).toBe("0.6.1");
+    expect(isNewerSemver("v0.6.2", "0.6.1")).toBe(true);
+    expect(isNewerSemver("0.7.0", "0.6.1")).toBe(true);
     expect(isNewerSemver("1.0.0", "0.9.9")).toBe(true);
-    expect(isNewerSemver("v0.6.0", "0.6.0")).toBe(false);
-    expect(isNewerSemver("0.5.4", "0.6.0")).toBe(false);
-    expect(isNewerSemver("0.6.0", "0.6.0-rc.1")).toBe(true);
-    expect(isNewerSemver("0.6.0-rc.1", "0.6.0")).toBe(false);
-    expect(isNewerSemver("not-a-version", "0.6.0")).toBe(false);
+    expect(isNewerSemver("v0.6.1", "0.6.1")).toBe(false);
+    expect(isNewerSemver("0.6.0", "0.6.1")).toBe(false);
+    expect(isNewerSemver("0.6.1", "0.6.1-rc.1")).toBe(true);
+    expect(isNewerSemver("0.6.1-rc.1", "0.6.1")).toBe(false);
+    expect(isNewerSemver("not-a-version", "0.6.1")).toBe(false);
   });
 
   it("PR #15 P2-3: coalesces burst WS durable refreshes via createDebouncedScheduler", async () => {
@@ -263,12 +279,467 @@ describe("@nous/web cockpit utilities", () => {
     expect(segs[1]?.kind).toBe("visual");
     if (segs[1]?.kind === "visual") {
       expect(segs[1].title).toBe("Latency Breakdown");
-      const doc = buildSandboxedVisualSrcDoc(segs[1].html, segs[1].id);
+      const doc = buildSandboxedVisualSrcDoc(segs[1].html, segs[1].id, "dark");
       expect(doc).toContain(`content="${INLINE_VISUAL_CSP}"`);
       expect(doc).not.toContain("default-src *");
       expect(doc).not.toContain("evil.example.com");
       expect(doc).toContain("nous-visual-resize");
+      expect(doc).toContain("color-scheme: dark");
     }
     expect(segs[2]).toEqual({ kind: "text", content: "Conclusion after chart." });
+  });
+
+  // =========================================================================
+  // PR #17 DoD Unit Tests
+  // =========================================================================
+
+  it("PR #17 P0-11: buildConversationTimeline clears zombie running tools and pending approvals on cancelled", () => {
+    const turns = buildConversationTimeline([
+      {
+        seq: 1,
+        eventId: "ev1",
+        sessionId: "sess_cancel",
+        turnIndex: 1,
+        generation: 1,
+        kind: "user_msg",
+        payload: { text: "Deploy changes", permissionLevel: "L2" },
+        createdAt: 1000,
+      },
+      {
+        seq: 2,
+        eventId: "ev2",
+        sessionId: "sess_cancel",
+        turnIndex: 1,
+        generation: 1,
+        kind: "tool_call",
+        payload: { callId: "call_git", name: "run_command", input: { command: "git push origin main" } },
+        createdAt: 1010,
+      },
+      {
+        seq: 3,
+        eventId: "ev3",
+        sessionId: "sess_cancel",
+        turnIndex: 1,
+        generation: 1,
+        kind: "approval_req",
+        payload: {
+          approvalId: "appr_1",
+          toolName: "run_command",
+          summary: "Push to remote",
+          commandPreview: "git push origin main",
+          level: "L2",
+        },
+        createdAt: 1020,
+      },
+      {
+        seq: 4,
+        eventId: "ev4",
+        sessionId: "sess_cancel",
+        turnIndex: 1,
+        generation: 1,
+        kind: "job_state",
+        payload: { state: "cancelled", reason: "user_cancelled" },
+        createdAt: 1200,
+      },
+    ]);
+
+    expect(turns).toHaveLength(1);
+    expect(turns[0]?.cancelled).toBe(true);
+    expect(turns[0]?.tools[0]?.status).toBe("cancelled");
+    expect(turns[0]?.approvals[0]?.resolvedDecision).toBe("cancelled");
+    expect(turns[0]?.approvals[0]?.cancelled).toBe(true);
+  });
+
+  it("PR #17 P0-09: buildConversationTimeline handles rollback truncation, Turn 0 HEAD rollback, and generation superseding", () => {
+    const turns = buildConversationTimeline([
+      {
+        seq: 1,
+        eventId: "r1",
+        sessionId: "sess_rb",
+        turnIndex: 1,
+        generation: 1,
+        kind: "user_msg",
+        payload: { text: "Turn 1 prompt", permissionLevel: "L1" },
+        createdAt: 100,
+      },
+      {
+        seq: 2,
+        eventId: "r2",
+        sessionId: "sess_rb",
+        turnIndex: 1,
+        generation: 1,
+        kind: "assistant_final",
+        payload: { finalText: "Turn 1 answer" },
+        createdAt: 200,
+      },
+      {
+        seq: 3,
+        eventId: "r3",
+        sessionId: "sess_rb",
+        turnIndex: 2,
+        generation: 1,
+        kind: "user_msg",
+        payload: { text: "Old Turn 2 prompt", permissionLevel: "L1" },
+        createdAt: 300,
+      },
+      {
+        seq: 4,
+        eventId: "r4",
+        sessionId: "sess_rb",
+        turnIndex: 2,
+        generation: 1,
+        kind: "assistant_final",
+        payload: { finalText: "Old Turn 2 answer" },
+        createdAt: 400,
+      },
+      {
+        seq: 5,
+        eventId: "r5",
+        sessionId: "sess_rb",
+        turnIndex: 1,
+        generation: 2,
+        kind: "rollback",
+        payload: { targetTurnIndex: 1, refName: "refs/agentos/checkpoints/sess_rb/turn/1" },
+        createdAt: 500,
+      },
+      {
+        seq: 6,
+        eventId: "r6",
+        sessionId: "sess_rb",
+        turnIndex: 2,
+        generation: 2,
+        kind: "user_msg",
+        payload: { text: "New Turn 2 edited prompt", permissionLevel: "L1" },
+        createdAt: 600,
+      },
+      {
+        seq: 7,
+        eventId: "r7",
+        sessionId: "sess_rb",
+        turnIndex: 2,
+        generation: 2,
+        kind: "assistant_final",
+        payload: { finalText: "New Turn 2 fresh answer" },
+        createdAt: 700,
+      },
+    ]);
+
+    expect(turns).toHaveLength(2);
+    expect(turns[0]?.userEvent?.text).toBe("Turn 1 prompt");
+    expect(turns[1]?.userEvent?.text).toBe("New Turn 2 edited prompt");
+    expect(turns[1]?.assistantFinal?.finalText).toBe("New Turn 2 fresh answer");
+
+    // Turn 0 (HEAD) rollback wipes all turns cleanly
+    const wiped = buildConversationTimeline([
+      {
+        seq: 1,
+        eventId: "z1",
+        sessionId: "sess_rb0",
+        turnIndex: 1,
+        generation: 1,
+        kind: "user_msg",
+        payload: { text: "First turn", permissionLevel: "L1" },
+        createdAt: 100,
+      },
+      {
+        seq: 2,
+        eventId: "z2",
+        sessionId: "sess_rb0",
+        turnIndex: 0,
+        generation: 2,
+        kind: "rollback",
+        payload: { targetTurnIndex: 0, refName: "HEAD" },
+        createdAt: 200,
+      },
+    ]);
+    expect(wiped).toHaveLength(0);
+  });
+
+  it("PR #17 P0-11: buildConversationTimeline supports structured child_report durable events", () => {
+    const turns = buildConversationTimeline([
+      {
+        seq: 1,
+        eventId: "cr1",
+        sessionId: "sess_root",
+        turnIndex: 2,
+        generation: 1,
+        kind: "child_report",
+        payload: {
+          reports: [
+            {
+              childSessionId: "sess_sub_1",
+              botName: "WorkerBot",
+              status: "completed",
+              summaryText: "## Audit Summary\n- All checks passed",
+            },
+          ],
+        },
+        createdAt: 2000,
+      },
+    ]);
+    expect(turns).toHaveLength(1);
+    expect(turns[0]?.userEvent).toBeUndefined();
+    expect(turns[0]?.childReports).toHaveLength(1);
+    expect(turns[0]?.childReports[0]).toMatchObject({
+      botName: "WorkerBot",
+      childSessionId: "sess_sub_1",
+      status: "completed",
+      body: "## Audit Summary\n- All checks passed",
+    });
+  });
+
+  it("PR #17 P0-11: computeCacheHitPercent clamps safely when cachedTokens > inputTokens (fixes 470% bug)", () => {
+    // Regression case: cachedTokens=14775, inputTokens=3146 used to display 470%
+    expect(computeCacheHitPercent(3146, 14775)).toBe(82);
+    expect(computeCacheHitPercent(3146, 14775)).toBeLessThanOrEqual(100);
+    // Standard inclusive provider reporting (cached <= input)
+    expect(computeCacheHitPercent(10000, 7500)).toBe(75);
+    expect(computeCacheHitPercent(5000, 5000)).toBe(100);
+    // Edge boundaries
+    expect(computeCacheHitPercent(0, 1200)).toBe(100);
+    expect(computeCacheHitPercent(1000, 0)).toBe(0);
+    expect(computeCacheHitPercent(0, 0)).toBe(0);
+    expect(computeCacheHitPercent(Number.NaN, 500)).toBe(100);
+    expect(computeCacheHitPercent(1000, -5)).toBe(0);
+  });
+
+  it("PR #17 P0-11: parses wrapped channel messages, [CHILD_REPORT] blocks, and OUTBOUND_DRAFT markers", () => {
+    const wrapped =
+      "[TIER:L1]\n【来自主人飞书私聊 · chat_123】\n请检查今天构建是否全部通过\n（执行说明：若需回复群聊请使用 OUTBOUND_DRAFT 格式输出）";
+    const parsedMsg = parseChannelMessage(wrapped);
+    expect(parsedMsg.isWrapped).toBe(true);
+    expect(parsedMsg.channelLabel).toBe("飞书私聊");
+    expect(parsedMsg.body).toBe("请检查今天构建是否全部通过");
+    expect(parsedMsg.bridgeContext).toContain("执行说明");
+
+    const plain = parseChannelMessage("Run unit tests across packages");
+    expect(plain.isWrapped).toBe(false);
+    expect(plain.body).toBe("Run unit tests across packages");
+
+    const rawChildReport =
+      "[CHILD_REPORT from WorkerBot (session=sess_worker9, status=completed)]\n### 结果\n- 全部 14 项通过";
+    const parsedReport = parseChildReport(rawChildReport);
+    expect(parsedReport.isChildReport).toBe(true);
+    expect(parsedReport.reports).toHaveLength(1);
+    expect(parsedReport.reports[0]).toMatchObject({
+      botName: "WorkerBot",
+      childSessionId: "sess_worker9",
+      status: "completed",
+      body: "### 结果\n- 全部 14 项通过",
+    });
+
+    const withDraft = [
+      "已完成检查，建议同步发布通知。",
+      '<!-- OUTBOUND_DRAFT {"channel":"feishu","target":"Release Group","title":"v0.7.0 发布","content":"全部流水线已通过。"} -->',
+    ].join("\n\n");
+    const extracted = extractOutboundDrafts(withDraft);
+    expect(extracted.cleanMarkdown).toBe("已完成检查，建议同步发布通知。");
+    expect(extracted.drafts).toHaveLength(1);
+    expect(extracted.drafts[0]).toMatchObject({
+      channel: "feishu",
+      target: "Release Group",
+      title: "v0.7.0 发布",
+      content: "全部流水线已通过。",
+    });
+  });
+
+  it("PR #17 P1-08: describeToolCall separates file reads of nous_bot_delegate.json from real MCP delegation and unwraps Arguments", () => {
+    // Reading a file whose filename contains `nous_bot_delegate.json` MUST be classified as `read`, NOT `delegate`
+    const fileRead = describeToolCall("Read nous_bot_delegate.json", {
+      path: "/workspace/schemas/nous_bot_delegate.json",
+    });
+    expect(fileRead.category).toBe("read");
+    expect(fileRead.label).toBe("读取与检索");
+
+    const viewCall = describeToolCall("view_file", {
+      filePath: "configs/nous_bot_delegate.json",
+    });
+    expect(viewCall.category).toBe("read");
+
+    // Real MCP delegation call with nested JSON string `Arguments`
+    const realDelegate = describeToolCall("mcp__nous__nous_bot_delegate", {
+      Arguments: JSON.stringify({
+        targetBot: "ReviewBot",
+        task: "Verify cross-platform diff viewer layout",
+      }),
+    });
+    expect(realDelegate.category).toBe("delegate");
+    expect(realDelegate.label).toBe("跨机委派 · ReviewBot");
+    expect(realDelegate.detail).toContain("Verify cross-platform diff viewer layout");
+
+    // Pretty-printing compressed JSON tool output
+    expect(formatToolPayload('{"ok":true,"count":2}')).toBe('{\n  "ok": true,\n  "count": 2\n}');
+  });
+
+  it("PR #17 P1-13: splitUnifiedDiffByFile handles .ets, spaces, CJK, renames, and binary files + DiffFile compatibility", () => {
+    const complexDiff = [
+      "diff --git a/entry/src/main/ets/pages/Index Page.ets b/entry/src/main/ets/pages/Index Page.ets",
+      "--- a/entry/src/main/ets/pages/Index Page.ets",
+      "+++ b/entry/src/main/ets/pages/Index Page.ets",
+      "@@ -1,2 +1,3 @@",
+      " @Entry",
+      "-@Component struct Index {}",
+      "+@Component struct Index { build() {} }",
+      "+// ArkTS test",
+      "diff --git a/docs/设计说明.md b/docs/设计说明.md",
+      "--- a/docs/设计说明.md",
+      "+++ b/docs/设计说明.md",
+      "@@ -1 +1,2 @@",
+      " # 概览",
+      "+新增中文行",
+      "diff --git a/src/old name.kts b/src/new name.kts",
+      "similarity index 90%",
+      "rename from src/old name.kts",
+      "rename to src/new name.kts",
+      "--- a/src/old name.kts",
+      "+++ b/src/new name.kts",
+      "@@ -1 +1 @@",
+      "-val oldVal = 1",
+      "+val newVal = 2",
+      "diff --git a/assets/logo.png b/assets/logo.png",
+      "Binary files a/assets/logo.png and b/assets/logo.png differ",
+    ].join("\n");
+
+    const parsed = splitUnifiedDiffByFile(complexDiff);
+    expect(parsed).toHaveLength(4);
+
+    // 1. HarmonyOS .ets with space in path
+    expect(parsed[0]).toMatchObject({
+      fileName: "entry/src/main/ets/pages/Index Page.ets",
+      fileLang: "typescript",
+      additions: 2,
+      deletions: 1,
+    });
+    const etsDiffFile = new DiffFile(
+      parsed[0]!.fileName,
+      "",
+      parsed[0]!.fileName,
+      "",
+      parsed[0]!.hunks,
+      parsed[0]!.fileLang,
+      parsed[0]!.fileLang,
+    );
+    etsDiffFile.initRaw();
+    etsDiffFile.buildSplitDiffLines();
+    etsDiffFile.buildUnifiedDiffLines();
+    expect(etsDiffFile.splitLineLength).toBeGreaterThan(0);
+    expect(etsDiffFile.unifiedLineLength).toBeGreaterThan(0);
+
+    // 2. CJK filename
+    expect(parsed[1]).toMatchObject({
+      fileName: "docs/设计说明.md",
+      fileLang: "markdown",
+      additions: 1,
+      deletions: 0,
+    });
+
+    // 3. Renamed .kts file with spaces
+    expect(parsed[2]).toMatchObject({
+      oldFileName: "src/old name.kts",
+      fileName: "src/new name.kts",
+      isRenamed: true,
+      fileLang: "kotlin",
+      additions: 1,
+      deletions: 1,
+    });
+
+    // 4. Binary file
+    expect(parsed[3]).toMatchObject({
+      fileName: "assets/logo.png",
+      isBinary: true,
+      hunks: [],
+    });
+
+    // Auto-collapse lockfiles & huge diffs (> 400 lines), keep normal/binary files open
+    expect(
+      shouldAutoCollapseDiffFile({
+        fileName: "pnpm-lock.yaml",
+        fileLang: "yaml",
+        additions: 10,
+        deletions: 2,
+        lineCount: 15,
+        hunks: ["@@ -1 +1 @@"],
+      }),
+    ).toBe(true);
+    expect(
+      shouldAutoCollapseDiffFile({
+        fileName: "src/huge.ts",
+        fileLang: "typescript",
+        additions: 450,
+        deletions: 10,
+        lineCount: 465,
+        hunks: ["@@ -1 +1 @@"],
+      }),
+    ).toBe(true);
+    expect(shouldAutoCollapseDiffFile(parsed[0]!)).toBe(false);
+    expect(shouldAutoCollapseDiffFile(parsed[3]!)).toBe(false);
+  });
+
+  it("PR #17 P1-02/P1-04: classifies RFC1918/Tailscale CGNAT vs public HTTP and formats cross-OS shortcuts", () => {
+    expect(classifyHubNetwork("http://localhost:8787")).toBe("local");
+    expect(classifyHubNetwork("http://127.0.0.1:8787")).toBe("local");
+    expect(classifyHubNetwork("http://10.20.30.40:8787")).toBe("private_lan");
+    expect(classifyHubNetwork("http://172.16.5.4:8787")).toBe("private_lan");
+    expect(classifyHubNetwork("http://192.168.1.50:8787")).toBe("private_lan");
+    expect(classifyHubNetwork("http://100.64.12.34:8787")).toBe("private_lan");
+    expect(classifyHubNetwork("http://100.127.0.1:8787")).toBe("private_lan");
+    expect(classifyHubNetwork("https://hub.example.com")).toBe("https");
+    expect(classifyHubNetwork("http://198.51.100.42:8787")).toBe("public_http");
+    expect(classifyHubNetwork("http://hub.example.com")).toBe("public_http");
+
+    expect(isInsecureRemoteHttp("http://10.20.30.40:8787")).toBe(false);
+    expect(isInsecureRemoteHttp("http://100.64.12.34:8787")).toBe(false);
+    expect(isInsecureRemoteHttp("http://198.51.100.42:8787")).toBe(true);
+
+    expect(formatShortcut("K", { isMac: true })).toBe("⌘K");
+    expect(formatShortcut("K", { isMac: false })).toBe("Ctrl+K");
+    expect(formatShortcut("V", { isMac: false })).toBe("Ctrl+V");
+    expect(inspectorShortcutLabel(true)).toBe("⌘.");
+    expect(inspectorShortcutLabel(false)).toBe("Ctrl+\\");
+  });
+
+  it("PR #17 P1-10/P1-11/P2-9: parses maxDelegationDepth=0, validates skill slugs, formats Cron & node/session labels", () => {
+    // Regression: Number("0") || 3 used to drop 0 to 3!
+    expect(parseMaxDelegationDepth("0")).toBe(0);
+    expect(parseMaxDelegationDepth(0)).toBe(0);
+    expect(parseMaxDelegationDepth("4")).toBe(4);
+    expect(parseMaxDelegationDepth("")).toBe(3);
+    expect(parseMaxDelegationDepth("invalid")).toBe(3);
+    expect(parseMaxDelegationDepth("-2")).toBe(0);
+    expect(parseMaxDelegationDepth("99")).toBe(10);
+
+    // Skill slug regex strictly matches backend
+    expect(SKILL_SLUG_RE.test("release-checklist")).toBe(true);
+    expect(SKILL_SLUG_RE.test("v2_audit")).toBe(true);
+    expect(SKILL_SLUG_RE.test("_leading_underscore")).toBe(false);
+    expect(SKILL_SLUG_RE.test("UpperCase")).toBe(false);
+    expect(SKILL_SLUG_RE.test("bad/slash")).toBe(false);
+
+    // Human-readable Chinese cron schedules
+    expect(describeCronExpression("30 9 * * 1-5")).toBe("工作日 09:30");
+    expect(describeCronExpression("0 8 * * *")).toBe("每天 08:00");
+    expect(describeCronExpression("*/15 * * * *")).toBe("每 15 分钟");
+
+    // Node display avoids double parentheses (P2-9)
+    expect(formatNodeDisplay({ id: "dev_mac", name: "MacBook Pro (dev_mac)", platform: "darwin" })).toBe(
+      "MacBook Pro · macOS",
+    );
+    expect(formatNodeDisplay({ id: "dev_win", name: "Workstation (Win)", platform: "win32" })).toBe(
+      "Workstation · Windows",
+    );
+
+    // Session display title uses cleaned firstUserPreview instead of misleading "新对话"
+    expect(
+      getSessionDisplayTitle(
+        {
+          id: "sess_abc12345",
+          title: null,
+          firstUserPreview: "排查构建流水线缓存未命中问题",
+          branchName: null,
+          turnCount: 3,
+        },
+        "DevBot",
+      ),
+    ).toBe("排查构建流水线缓存未命中问题");
   });
 });

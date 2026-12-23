@@ -5,9 +5,11 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ArtifactStore,
+  cleanSessionPreviewText,
   CoreDatabase,
   CoreEventBus,
   CoreOrchestrator,
+  deriveAutoSessionTitle,
   GuardrailError,
   IdempotencyConflictError,
   OutboxWorker,
@@ -312,10 +314,14 @@ describe("@nous/core-engine", () => {
 
     expect(orch.getSession(sess.id)?.nativeSessionRef).toBe("native-sess-xyz");
 
-    // Bilingual FTS5 trigram + 2-char fallback
-    expect(orch.searchHistory("飞书卡片")).toHaveLength(2);
+    // Bilingual FTS5 trigram + 2-char fallback (deduplicated to 1 best match per session with <mark> snippet)
+    const ftsCn = orch.searchHistory("飞书卡片");
+    expect(ftsCn).toHaveLength(1);
+    expect(ftsCn[0]?.snippet).toContain("<mark>");
     expect(orch.searchHistory("EventSink")).toHaveLength(1);
-    expect(orch.searchHistory("飞书")).toHaveLength(2);
+    const fts2Char = orch.searchHistory("飞书");
+    expect(fts2Char).toHaveLength(1);
+    expect(fts2Char[0]?.snippet).toContain("<mark>飞书</mark>");
 
     // Non-native rollback MUST clear nativeSessionRef to prevent split-brain
     const rolled = orch.prepareRollback({
@@ -615,6 +621,157 @@ describe("@nous/core-engine", () => {
 
     expect(orch.deleteProject(proj.id)).toBe(true);
     expect(orch.listProjects()).toHaveLength(0);
+    db.close();
+  });
+
+  it("PR #17: strips protocol wrappers in deriveAutoSessionTitle/previews, backfills untitled sessions, supports archive/pin/delete, child_report, FTS5 snippet dedup, and turn-0/superseded rollback", () => {
+    // 1. Wrapper stripping
+    expect(
+      deriveAutoSessionTitle(
+        "[TIER:fast] 【来自主人私聊 · 发送者=Alice】\n## 帮我排查 **CI 构建失败** 原因\n（执行说明：若需外发请附带 <!-- OUTBOUND_DRAFT {\"x\":1} -->）",
+      ),
+    ).toBe("帮我排查 CI 构建失败 原因");
+    expect(deriveAutoSessionTitle("[CHILD_REPORT from worker (session=s1, status=succeeded)]\nDone")).toBeNull();
+    expect(
+      cleanSessionPreviewText("结果已完成 <!-- OUTBOUND_DRAFT {\"draft\":true} -->"),
+    ).toBe("结果已完成");
+
+    const { db, orch, bot } = setupEngine();
+
+    // 2. Startup backfill for legacy untitled sessions
+    const legacy = orch.createSession({ botId: bot.id });
+    orch.submitTurn({
+      callerId: "test",
+      requestId: "pr17-leg-1",
+      sessionId: legacy.id,
+      userPrompt: "【来自群聊】排查内存泄漏问题（执行说明：不要泄露密钥）",
+    });
+    // Simulate legacy pre-v0.6.1 DB row where title was NULL
+    db.db.prepare("UPDATE sessions SET title = NULL WHERE id = ?").run(legacy.id);
+    expect(orch.getSession(legacy.id)?.title).toBeNull();
+    const backfilled = orch.backfillAutoSessionTitles();
+    expect(backfilled).toBe(1);
+    expect(orch.getSession(legacy.id)?.title).toBe("排查内存泄漏问题");
+    // Idempotent second run
+    expect(orch.backfillAutoSessionTitles()).toBe(0);
+
+    // 3. Clean previews + child_report event kind + archive/pin sorting
+    const s2 = orch.createSession({ botId: bot.id });
+    const t1 = orch.submitTurn({
+      callerId: "test",
+      requestId: "pr17-s2-1",
+      sessionId: s2.id,
+      userPrompt: "[TIER:pro] 请优化检索性能并添加去重",
+    });
+    orch.ingestTurnEvent({
+      sessionId: s2.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: {
+        type: "done",
+        finalText: "检索性能已优化完成 <!-- OUTBOUND_DRAFT {\"channel\":\"demo\"} -->",
+      },
+    });
+    const t2 = orch.submitTurn({
+      callerId: "hub:child_wakeup",
+      requestId: "pr17-s2-child",
+      sessionId: s2.id,
+      userPrompt: "[CHILD_REPORT from helper (session=s_child, status=succeeded)]\n子任务检索性能压测通过",
+      eventKind: "child_report",
+      eventMeta: {
+        reports: [{ childSessionId: "s_child", botName: "helper", status: "succeeded", summaryText: "子任务检索性能压测通过" }],
+      },
+    });
+    orch.ingestTurnEvent({
+      sessionId: s2.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: { type: "done", finalText: "已汇总检索性能压测报告" },
+    });
+
+    const eventsS2 = orch.listSessionEvents(s2.id);
+    expect(eventsS2.some((e) => e.kind === "child_report")).toBe(true);
+
+    // Pin legacy so it sorts first, archive s2
+    orch.updateSession(legacy.id, { pinned: true });
+    orch.updateSession(s2.id, { archived: true });
+    const allSessions = orch.listSessions();
+    expect(allSessions[0]?.id).toBe(legacy.id);
+    expect(allSessions[0]?.pinned).toBe(true);
+    expect(allSessions[0]?.firstUserPreview).toBe("排查内存泄漏问题");
+    const s2Listed = allSessions.find((s) => s.id === s2.id)!;
+    expect(s2Listed.archived).toBe(true);
+    expect(s2Listed.firstUserPreview).toBe("请优化检索性能并添加去重");
+    expect(s2Listed.lastMessagePreview).toBe("已汇总检索性能压测报告");
+    expect(orch.listSessions({ archived: false }).map((s) => s.id)).toEqual([legacy.id]);
+    expect(orch.listSessions({ archived: true }).map((s) => s.id)).toEqual([s2.id]);
+
+    // 4. FTS5 search with snippet() + dedup by sessionId + turnIndex + sessionTitle
+    // s2 has 3 indexed messages containing "检索性能" — search MUST deduplicate to 1 hit for s2!
+    const hits = orch.searchSessionEvents("检索性能", 20);
+    expect(hits).toHaveLength(1);
+    expect(hits[0]).toMatchObject({
+      sessionId: s2.id,
+      sessionTitle: "请优化检索性能并添加去重",
+    });
+    expect(hits[0]?.snippet).toContain("<mark>");
+    expect(hits[0]?.turnIndex).toBeGreaterThanOrEqual(1);
+
+    // 5. Rollback to turn 1 -> superseded events hidden, continuing never collides; rollback to turn 0 (HEAD)
+    const rb1 = orch.prepareRollback({
+      sessionId: s2.id,
+      targetTurn: 1,
+      supportsNativeRollback: false,
+      refName: "refs/agentos/checkpoints/s2/turn/1",
+      restoredFiles: 4,
+    });
+    expect(rb1.turnCount).toBe(1);
+    const afterRb1 = orch.listSessionEvents(s2.id);
+    expect(afterRb1.some((e) => e.turnIndex === 2)).toBe(false);
+    expect(afterRb1.some((e) => e.kind === "rollback" && e.turnIndex === 1)).toBe(true);
+
+    // Continue from turn 1 -> creates new turn 2 cleanly without colliding with old turn 2!
+    const t2New = orch.submitTurn({
+      callerId: "test",
+      requestId: "pr17-s2-new-t2",
+      sessionId: s2.id,
+      userPrompt: "全新分支第2轮提问",
+    });
+    expect(t2New.turnIndex).toBe(2);
+    const afterContinue = orch.listSessionEvents(s2.id);
+    const turn2Prompts = afterContinue.filter(
+      (e) => e.turnIndex === 2 && (e.kind === "user_msg" || e.kind === "child_report"),
+    );
+    expect(turn2Prompts).toHaveLength(1);
+    expect((turn2Prompts[0]?.payload as { text: string }).text).toBe("全新分支第2轮提问");
+
+    // Rollback to turn 0 (HEAD baseline)
+    const rb0 = orch.prepareRollback({
+      sessionId: s2.id,
+      targetTurn: 0,
+      supportsNativeRollback: false,
+      refName: "HEAD",
+    });
+    expect(rb0.turnCount).toBe(0);
+    const afterRb0 = orch.listSessionEvents(s2.id);
+    expect(afterRb0.filter((e) => e.turnIndex > 0)).toHaveLength(0);
+    expect(afterRb0.some((e) => e.kind === "rollback" && e.turnIndex === 0)).toBe(true);
+
+    // 6. Delete session cascades child delegation sessions cleanly
+    const childSess = orch.createSession({ botId: bot.id, parentSessionId: s2.id });
+    const delRes = orch.deleteSession(s2.id);
+    expect(delRes.deleted).toBe(true);
+    expect(delRes.deletedSessionIds).toContain(s2.id);
+    expect(delRes.deletedSessionIds).toContain(childSess.id);
+    expect(orch.getSession(s2.id)).toBeNull();
+    expect(orch.getSession(childSess.id)).toBeNull();
+
+    // 7. Delete bot cascades cleanly
+    const delBot = orch.deleteBot(bot.id);
+    expect(delBot.deleted).toBe(true);
+    expect(orch.getBot(bot.id)).toBeNull();
+    expect(orch.getSession(legacy.id)).toBeNull();
+
     db.close();
   });
 });

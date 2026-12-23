@@ -1,19 +1,37 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowUpCircle, CheckCircle2, ExternalLink, Loader2, X } from "lucide-react";
-import { isTauriDesktop, subscribeNativeCheckUpdates } from "../lib/tauri-bridge.js";
+import { toast } from "sonner";
+import { ArrowUpCircle, ExternalLink, Loader2, X } from "lucide-react";
+import { hubFetch, type LatestUpdateFeedResponse } from "../lib/api.js";
+import {
+  checkCustomUpdater,
+  installPendingUpdate,
+  isTauriDesktop,
+  openExternalUrl,
+  relaunchDesktopApp,
+  subscribeNativeCheckUpdates,
+  subscribeNativeUpdateProgress,
+} from "../lib/tauri-bridge.js";
 
-export const WEB_APP_VERSION = "0.6.0";
+export const WEB_APP_VERSION = "0.6.1";
 export const RELEASES_REPO = "dawnforge2026/nous";
-const GITHUB_LATEST_RELEASE_API = `https://api.github.com/repos/${RELEASES_REPO}/releases/latest`;
 const GITHUB_RELEASES_URL = `https://github.com/${RELEASES_REPO}/releases/latest`;
 
-function isPrivateOrNotFoundUpdateError(err: unknown): boolean {
+function formatChineseUpdateError(err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err ?? "");
-  return /\b404\b|not found|valid release json|status code 404|private/i.test(msg);
+  if (/\b404\b|not found|valid release json|status code 404|private/i.test(msg)) {
+    return "未找到发布清单（仓库私有或未发布版本），可配置 NOUS_UPDATER_ENDPOINT 内网镜像。";
+  }
+  if (/timeout|timed out|abort/i.test(msg)) {
+    return "检查更新超时，请检查网络或代理设置后重试。";
+  }
+  if (/\b403\b|rate limit/i.test(msg)) {
+    return "更新服务请求受限，请稍后再试。";
+  }
+  if (/failed to fetch|network|connection/i.test(msg)) {
+    return "无法连接更新服务，请检查网络连通性。";
+  }
+  return msg || "无法连接更新服务";
 }
-
-const PRIVATE_REPO_UPDATE_NOTICE =
-  "Release feed returned 404 (repository is private or unreachable). Set NOUS_UPDATER_ENDPOINT to an internal manifest mirror, or install updates manually.";
 
 interface ParsedSemver {
   major: number;
@@ -36,7 +54,7 @@ function parseSemver(raw: string): ParsedSemver | null {
 
 /**
  * Returns true if `latest` is strictly newer than `current` under SemVer rules.
- * Accepts optional leading `v` (e.g. `v0.5.2` vs `0.5.1`).
+ * Accepts optional leading `v` (e.g. `v0.6.2` vs `0.6.1`).
  */
 export function isNewerSemver(latest: string, current: string): boolean {
   const a = parseSemver(latest);
@@ -45,42 +63,25 @@ export function isNewerSemver(latest: string, current: string): boolean {
   if (a.major !== b.major) return a.major > b.major;
   if (a.minor !== b.minor) return a.minor > b.minor;
   if (a.patch !== b.patch) return a.patch > b.patch;
-  // Release version is newer than pre-release of the same core version
   if (!a.prerelease && b.prerelease) return true;
   if (a.prerelease && !b.prerelease) return false;
   return a.prerelease > b.prerelease;
 }
 
-type TauriUpdateHandle = {
-  version: string;
-  body?: string | null;
-  downloadAndInstall: (
-    onEvent?: (event: {
-      event: string;
-      data?: { contentLength?: number; chunkLength?: number };
-    }) => void,
-  ) => Promise<void>;
-};
-
-type UpdatePhase =
-  | "idle"
-  | "checking"
-  | "up-to-date"
-  | "available"
-  | "downloading"
-  | "installing"
-  | "error";
+type UpdatePhase = "idle" | "available" | "downloading" | "installing";
 
 interface AvailableUpdateInfo {
   version: string;
   notes?: string;
   url?: string;
-  nativeHandle?: TauriUpdateHandle;
+  canNativeInstall: boolean;
 }
 
 export interface UpdateBannerProps {
   /** Incrementing this counter triggers an explicit user-initiated update check. */
   checkRequestTick: number;
+  /** Active Hub URL used on Web to proxy update checks via `/api/v1/updates/latest`. */
+  hubUrl?: string;
   /** Current desktop/web version string for comparison. */
   currentVersion?: string;
   /** Optional custom updater manifest URL (e.g. from `NOUS_UPDATER_ENDPOINT` for intranet mirrors). */
@@ -102,166 +103,225 @@ function resolveConfiguredUpdaterEndpoint(propEndpoint?: string | null): string 
 
 export function UpdateBanner({
   checkRequestTick,
+  hubUrl,
   currentVersion = WEB_APP_VERSION,
   updaterEndpoint,
 }: UpdateBannerProps) {
   const [phase, setPhase] = useState<UpdatePhase>("idle");
   const [updateInfo, setUpdateInfo] = useState<AvailableUpdateInfo | null>(null);
   const [progressPct, setProgressPct] = useState<number | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [dismissedVersion, setDismissedVersion] = useState<string | null>(null);
+
   const inFlightRef = useRef(false);
+  const checkEpochRef = useRef(0);
+  const lastHandledTickRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  const cancelActiveCheck = useCallback(() => {
+    checkEpochRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    inFlightRef.current = false;
+  }, []);
 
   const runCheck = useCallback(
     async (manual: boolean) => {
       if (inFlightRef.current) return;
       inFlightRef.current = true;
+      const myEpoch = ++checkEpochRef.current;
+
+      let loadingToastId: string | number | undefined;
       if (manual) {
         setDismissedVersion(null);
-        setErrorMessage(null);
-        setPhase("checking");
+        loadingToastId = toast.loading("正在检查 Nous 更新…", {
+          action: {
+            label: "取消",
+            onClick: () => {
+              cancelActiveCheck();
+              if (loadingToastId !== undefined) toast.dismiss(loadingToastId);
+              toast.info("已取消检查更新");
+            },
+          },
+        });
       }
+
+      const dismissLoadingToast = () => {
+        if (loadingToastId !== undefined) {
+          toast.dismiss(loadingToastId);
+          loadingToastId = undefined;
+        }
+      };
 
       const customEndpoint = resolveConfiguredUpdaterEndpoint(updaterEndpoint);
 
       try {
-        if (isTauriDesktop() && !customEndpoint) {
-          const { check } = await import("@tauri-apps/plugin-updater");
-          const update = (await check()) as TauriUpdateHandle | null;
-          if (update && update.version) {
+        if (isTauriDesktop()) {
+          // Unified Tauri updater path supporting default endpoint AND custom intranet mirror + 10s timeout
+          const info = await checkCustomUpdater(customEndpoint, 10_000);
+          if (checkEpochRef.current !== myEpoch) return;
+          dismissLoadingToast();
+          if (info && info.version && isNewerSemver(info.version, currentVersion)) {
             setUpdateInfo({
-              version: update.version,
-              notes: update.body ?? undefined,
-              nativeHandle: update,
+              version: info.version.replace(/^v/i, ""),
+              notes: info.notes ?? undefined,
+              url: GITHUB_RELEASES_URL,
+              canNativeInstall: true,
             });
             setPhase("available");
           } else {
             setUpdateInfo(null);
-            setPhase(manual ? "up-to-date" : "idle");
+            setPhase("idle");
+            if (manual) {
+              toast.success(`Nous v${currentVersion} 已是最新版本`);
+            }
           }
           return;
         }
 
-        // Custom intranet mirror (`latest.json`) OR standard Web / PWA fallback (GitHub Releases API)
-        const targetUrl = customEndpoint ?? GITHUB_LATEST_RELEASE_API;
+        // Web Console path: ALWAYS go through Hub `/api/v1/updates/latest` (or explicit custom mirror),
+        // NEVER hit rate-limited `api.github.com` directly from browser!
         const controller = new AbortController();
-        const timer = window.setTimeout(() => controller.abort(), 5000);
+        abortControllerRef.current = controller;
+        const timer = window.setTimeout(() => controller.abort(), 10_000);
         try {
-          const resp = await fetch(targetUrl, {
-            headers: customEndpoint ? { accept: "application/json" } : { accept: "application/vnd.github+json" },
-            signal: controller.signal,
-          });
-          if (!resp.ok) {
+          let latestRaw = "";
+          let notes: string | undefined;
+          let releaseUrl = GITHUB_RELEASES_URL;
+
+          if (customEndpoint) {
+            const resp = await fetch(customEndpoint, {
+              headers: { accept: "application/json" },
+              signal: controller.signal,
+            });
+            if (!resp.ok) {
+              throw new Error(`HTTP ${resp.status}`);
+            }
+            const data = (await resp.json()) as {
+              version?: string;
+              notes?: string;
+              releaseUrl?: string;
+            };
+            latestRaw = data.version ?? "";
+            notes = data.notes;
+            releaseUrl = data.releaseUrl ?? customEndpoint;
+          } else if (hubUrl) {
+            const query = manual ? "?force=1" : "";
+            const data = await hubFetch<LatestUpdateFeedResponse>(
+              hubUrl,
+              `/api/v1/updates/latest${query}`,
+              { signal: controller.signal },
+            );
+            latestRaw = data.version ?? "";
+            notes = data.notes;
+            releaseUrl = data.releaseUrl ?? GITHUB_RELEASES_URL;
+          } else {
             if (manual) {
-              setErrorMessage(
-                resp.status === 404
-                  ? PRIVATE_REPO_UPDATE_NOTICE
-                  : `Release check failed (HTTP ${resp.status})`,
-              );
-              setPhase("error");
+              dismissLoadingToast();
+              toast.info(`当前版本 Nous v${currentVersion}，连接 Hub 后可检查更新`);
             }
             return;
           }
-          const data = (await resp.json()) as {
-            version?: string;
-            notes?: string;
-            tag_name?: string;
-            html_url?: string;
-            body?: string;
-          };
-          const latestRaw = data.version ?? data.tag_name ?? "";
+
+          if (checkEpochRef.current !== myEpoch) return;
+          dismissLoadingToast();
+
           if (latestRaw && isNewerSemver(latestRaw, currentVersion)) {
             setUpdateInfo({
               version: latestRaw.replace(/^v/i, ""),
-              notes: data.notes ?? data.body?.split("\n").find((l) => l.trim().length > 0),
-              url: data.html_url ?? customEndpoint ?? GITHUB_RELEASES_URL,
+              notes: notes?.split("\n").find((l) => l.trim().length > 0),
+              url: releaseUrl,
+              canNativeInstall: false,
             });
             setPhase("available");
           } else {
             setUpdateInfo(null);
-            setPhase(manual ? "up-to-date" : "idle");
+            setPhase("idle");
+            if (manual) {
+              toast.success(`Nous v${currentVersion} 已是最新版本`);
+            }
           }
         } finally {
           window.clearTimeout(timer);
+          if (abortControllerRef.current === controller) {
+            abortControllerRef.current = null;
+          }
         }
       } catch (err) {
+        if (checkEpochRef.current !== myEpoch) return;
+        dismissLoadingToast();
         if (manual) {
-          setErrorMessage(
-            isPrivateOrNotFoundUpdateError(err)
-              ? PRIVATE_REPO_UPDATE_NOTICE
-              : err instanceof Error
-                ? err.message
-                : "Unable to reach update server",
-          );
-          setPhase("error");
+          toast.error(`检查更新失败：${formatChineseUpdateError(err)}`);
         }
       } finally {
-        inFlightRef.current = false;
+        if (checkEpochRef.current === myEpoch) {
+          inFlightRef.current = false;
+        }
       }
     },
-    [currentVersion, updaterEndpoint],
+    [cancelActiveCheck, currentVersion, hubUrl, updaterEndpoint],
   );
 
-  // Silent non-blocking startup check 2.5s after mount
+  // Silent non-blocking startup check once (3s after mount)
+  const startupCheckedRef = useRef(false);
   useEffect(() => {
+    if (startupCheckedRef.current) return;
+    startupCheckedRef.current = true;
     const timer = window.setTimeout(() => {
       void runCheck(false);
-    }, 2500);
+    }, 3000);
     return () => window.clearTimeout(timer);
   }, [runCheck]);
 
-  // Manual check triggered from topbar button
+  // Manual check triggered from Settings / menu — deduplicated via lastHandledTickRef (P0-15)
   useEffect(() => {
-    if (checkRequestTick > 0) {
+    if (checkRequestTick > 0 && checkRequestTick !== lastHandledTickRef.current) {
+      lastHandledTickRef.current = checkRequestTick;
       void runCheck(true);
     }
   }, [checkRequestTick, runCheck]);
 
-  // Manual check triggered from native Tauri system tray ("Check for Updates...")
+  // Manual check triggered from native Tauri system tray / menu bar
   useEffect(() => {
     return subscribeNativeCheckUpdates(() => {
       void runCheck(true);
     });
   }, [runCheck]);
 
-  // Auto-hide transient "up-to-date" toast after 4s
+  // Subscribe to native Tauri updater download progress events
   useEffect(() => {
-    if (phase !== "up-to-date") return;
-    const timer = window.setTimeout(() => setPhase("idle"), 4000);
-    return () => window.clearTimeout(timer);
-  }, [phase]);
+    return subscribeNativeUpdateProgress((prog) => {
+      if (prog.event === "Started") {
+        setProgressPct(0);
+      } else if (prog.event === "Progress" && typeof prog.progressPct === "number") {
+        setProgressPct(Math.max(0, Math.min(100, Math.round(prog.progressPct))));
+      } else if (prog.event === "Finished") {
+        setProgressPct(100);
+      }
+    });
+  }, []);
 
   async function handleDownloadAndRestart() {
-    const handle = updateInfo?.nativeHandle;
-    if (!handle) return;
-    setErrorMessage(null);
+    if (!updateInfo?.canNativeInstall) return;
     setProgressPct(0);
     setPhase("downloading");
-
-    let totalBytes = 0;
-    let downloadedBytes = 0;
     try {
-      await handle.downloadAndInstall((evt) => {
-        if (evt.event === "Started") {
-          totalBytes = evt.data?.contentLength ?? 0;
-        } else if (evt.event === "Progress") {
-          downloadedBytes += evt.data?.chunkLength ?? 0;
-          if (totalBytes > 0) {
-            setProgressPct(Math.min(100, Math.round((downloadedBytes / totalBytes) * 100)));
-          }
-        } else if (evt.event === "Finished") {
-          setProgressPct(100);
-        }
-      });
+      const installed = await installPendingUpdate();
+      if (!installed) {
+        throw new Error("未找到可安装的更新包，请重新检查更新");
+      }
       setPhase("installing");
-      const { relaunch } = await import("@tauri-apps/plugin-process");
-      await relaunch();
+      const relaunched = await relaunchDesktopApp();
+      if (!relaunched) {
+        const { relaunch } = await import("@tauri-apps/plugin-process");
+        await relaunch();
+      }
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Update installation failed");
-      setPhase("error");
+      setPhase("available");
+      toast.error(`安装更新失败：${formatChineseUpdateError(err)}`);
     }
   }
 
+  // Only render top banner when a newer version is available or actively downloading/installing
   if (phase === "idle") return null;
   if (phase === "available" && updateInfo && dismissedVersion === updateInfo.version) return null;
 
@@ -274,32 +334,14 @@ export function UpdateBanner({
         alignItems: "center",
         justifyContent: "space-between",
         gap: 12,
-        padding: "8px 20px",
+        padding: "7px 16px",
         borderBottom: "1px solid var(--border-hairline)",
-        background:
-          phase === "error"
-            ? "var(--status-danger-bg)"
-            : phase === "up-to-date"
-              ? "var(--status-ok-bg)"
-              : "var(--accent-soft)",
+        background: "var(--accent-soft)",
         fontSize: 12.5,
+        flexShrink: 0,
       }}
     >
       <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-        {phase === "checking" && (
-          <>
-            <Loader2 size={14} className="animate-spin" />
-            <span>正在检查 Nous 更新…</span>
-          </>
-        )}
-
-        {phase === "up-to-date" && (
-          <>
-            <CheckCircle2 size={14} style={{ color: "var(--status-ok)" }} />
-            <span>Nous v{currentVersion} 已是最新版本。</span>
-          </>
-        )}
-
         {phase === "available" && updateInfo && (
           <>
             <ArrowUpCircle size={15} style={{ color: "var(--accent-primary)", flexShrink: 0 }} />
@@ -312,7 +354,7 @@ export function UpdateBanner({
 
         {phase === "downloading" && updateInfo && (
           <>
-            <Loader2 size={14} className="animate-spin" style={{ color: "var(--accent-primary)" }} />
+            <Loader2 size={14} className="animate-spin" style={{ color: "var(--accent-primary)", flexShrink: 0 }} />
             <span>
               正在下载 Nous v{updateInfo.version}
               {progressPct !== null ? ` (${progressPct}%)` : "…"}
@@ -330,7 +372,7 @@ export function UpdateBanner({
                 style={{
                   width: `${progressPct ?? 15}%`,
                   height: "100%",
-                  background: "var(--accent-primary)",
+                  background: "var(--accent-btn-bg)",
                   transition: "width 150ms ease",
                 }}
               />
@@ -340,20 +382,14 @@ export function UpdateBanner({
 
         {phase === "installing" && (
           <>
-            <Loader2 size={14} className="animate-spin" style={{ color: "var(--accent-primary)" }} />
+            <Loader2 size={14} className="animate-spin" style={{ color: "var(--accent-primary)", flexShrink: 0 }} />
             <span>签名校验通过 · 正在重启 Nous 完成更新…</span>
           </>
-        )}
-
-        {phase === "error" && (
-          <span style={{ color: "var(--status-danger)" }}>
-            检查更新失败：{errorMessage ?? "未知错误"}
-          </span>
         )}
       </div>
 
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-        {phase === "available" && updateInfo?.nativeHandle && (
+        {phase === "available" && updateInfo?.canNativeInstall && (
           <button
             id="update-install-btn"
             type="button"
@@ -364,27 +400,33 @@ export function UpdateBanner({
           </button>
         )}
 
-        {phase === "available" && !updateInfo?.nativeHandle && updateInfo?.url && (
+        {phase === "available" && !updateInfo?.canNativeInstall && updateInfo?.url && (
           <a
             id="update-release-link"
             href={updateInfo.url}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             className="ui-btn ui-btn-primary ui-btn-xs"
             style={{ textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 4 }}
+            onClick={(e) => {
+              if (isTauriDesktop() && updateInfo.url) {
+                e.preventDefault();
+                void openExternalUrl(updateInfo.url);
+              }
+            }}
           >
             查看发布页 <ExternalLink size={12} />
           </a>
         )}
 
-        {(phase === "available" || phase === "error" || phase === "up-to-date") && (
+        {phase === "available" && (
           <button
             id="update-dismiss-btn"
             type="button"
             className="ui-btn ui-btn-xs"
             aria-label="关闭更新提示"
             onClick={() => {
-              if (phase === "available" && updateInfo) {
+              if (updateInfo) {
                 setDismissedVersion(updateInfo.version);
               }
               setPhase("idle");

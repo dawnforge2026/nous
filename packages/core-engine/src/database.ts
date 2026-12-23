@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -71,6 +71,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   total_cached_tokens     INTEGER NOT NULL DEFAULT 0,
   total_output_tokens     INTEGER NOT NULL DEFAULT 0,
   continuity_brief        TEXT,
+  archived                INTEGER NOT NULL DEFAULT 0,
+  pinned                  INTEGER NOT NULL DEFAULT 0,
   created_at              INTEGER NOT NULL,
   updated_at              INTEGER NOT NULL
 );
@@ -87,6 +89,7 @@ CREATE TABLE IF NOT EXISTS session_events (
   kind            TEXT NOT NULL,
   payload_json    TEXT NOT NULL,
   duration_ms     INTEGER,
+  superseded      INTEGER NOT NULL DEFAULT 0,
   created_at      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_session_seq ON session_events(session_id, seq);
@@ -279,6 +282,16 @@ export class CoreDatabase {
     }
     if (!sessionCols.some((c) => c.name === "branch_name")) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN branch_name TEXT;");
+    }
+    if (!sessionCols.some((c) => c.name === "archived")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!sessionCols.some((c) => c.name === "pinned")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;");
+    }
+    const eventCols = this.db.prepare("PRAGMA table_info(session_events)").all() as Array<{ name: string }>;
+    if (!eventCols.some((c) => c.name === "superseded")) {
+      this.db.exec("ALTER TABLE session_events ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0;");
     }
     const cronCols = this.db.prepare("PRAGMA table_info(cron_jobs)").all() as Array<{ name: string }>;
     if (!cronCols.some((c) => c.name === "timezone")) {

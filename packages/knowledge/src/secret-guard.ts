@@ -10,7 +10,8 @@ export class KnowledgeGuardError extends Error {
       | "INVALID_KNOWLEDGE_PATH"
       | "GLOBAL_EDIT_CONFIRM_REQUIRED"
       | "PROTECTED_KNOWLEDGE_FILE"
-      | "KNOWLEDGE_FILE_NOT_FOUND",
+      | "KNOWLEDGE_FILE_NOT_FOUND"
+      | "EXTERNAL_SKILL_READ_ONLY",
     message: string,
   ) {
     super(message);

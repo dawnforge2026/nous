@@ -474,4 +474,75 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
     expect(afterRevert.exists).toBe(true);
     expect(afterRevert.content).toContain("Fast Lint");
   });
+
+  it("PR #17: exposes read-only externalSkills and invariantsBudget in listKnowledgeTree and enforces strict skill slug regex", async () => {
+    const repoDir = makeRepoDir("nous-pr17-know");
+    const extDir = makeRepoDir("nous-pr17-ext");
+    mkdirSync(join(extDir, "shared-ops"), { recursive: true });
+    writeFileSync(
+      join(extDir, "shared-ops", "SKILL.md"),
+      "---\nname: shared-ops\ndescription: Shared external operations skill\n---\n# Shared Ops\n",
+      "utf-8",
+    );
+
+    const registry = new KnowledgeRegistry(repoDir, {
+      externalSkillDirs: [extDir],
+      includeDefaultExternalSkills: false,
+    });
+    await registry.init();
+    const target = { slug: "dev-bot", name: "Dev Bot" };
+    registry.ensureBotKnowledgeDir("dev-bot", {
+      invariantsMd:
+        "# INVARIANTS\n\n- [inv-1] (verified_at: 2026-12-23) First rule.\n- [inv-2] (verified_at: 2026-12-23) Second rule.\n",
+    });
+
+    const tree = registry.listKnowledgeTree(target);
+    expect(tree.externalSkills).toEqual([
+      expect.objectContaining({
+        path: "external/shared-ops/SKILL.md",
+        name: "shared-ops/SKILL.md",
+        kind: "skill",
+        scope: "external",
+        exists: true,
+        editable: false,
+        deletable: false,
+        description: "Shared external operations skill",
+      }),
+    ]);
+    expect(tree.invariantsBudget).toMatchObject({
+      lineCount: 2,
+      maxLines: 30,
+      maxBytes: 4096,
+    });
+    expect(tree.invariantsBudget!.byteSize).toBeGreaterThan(20);
+    expect(tree.globalInvariantsBudget).toMatchObject({
+      lineCount: 1,
+      maxLines: 30,
+      maxBytes: 4096,
+    });
+
+    // External skills can be read read-only, never edited or deleted
+    const extRead = await registry.readKnowledgeFile("external/shared-ops/SKILL.md", { target });
+    expect(extRead.scope).toBe("external");
+    expect(extRead.editable).toBe(false);
+    expect(extRead.deletable).toBe(false);
+    expect(extRead.content).toContain("# Shared Ops");
+
+    await expect(
+      registry.writeKnowledgeFile("external/shared-ops/SKILL.md", "---\nname: shared-ops\ndescription: edit\n---\n", {
+        target,
+      }),
+    ).rejects.toThrow(/read-only/i);
+
+    await expect(
+      registry.deleteKnowledgeFile("external/shared-ops/SKILL.md", { target }),
+    ).rejects.toThrow(/read-only/i);
+
+    // Leading underscore skill slug is rejected consistently
+    await expect(
+      registry.writeKnowledgeFile("skills/_bad_slug/SKILL.md", "---\nname: _bad_slug\ndescription: bad\n---\n", {
+        target,
+      }),
+    ).rejects.toThrow(/outside|INVALID_KNOWLEDGE_PATH/i);
+  });
 });

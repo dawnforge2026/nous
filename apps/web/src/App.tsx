@@ -1,40 +1,60 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import * as Popover from "@radix-ui/react-popover";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { Toaster, toast } from "sonner";
 import {
   Activity,
   AlertTriangle,
+  Archive,
+  Bookmark,
+  Check,
   ChevronDown,
   ChevronRight,
   FolderGit2,
   GitBranch,
   Globe,
   Inbox,
+  LogOut,
   Menu,
+  MessageSquare,
   Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Pencil,
+  Pin,
+  PinOff,
   Plus,
   RefreshCw,
   Search,
   Server,
   Settings,
   Sun,
+  Trash2,
+  Wifi,
   X,
 } from "lucide-react";
 import {
   authenticateHubSession,
   createDebouncedScheduler,
   defaultHubBaseUrl,
+  deriveHubDisplayName,
   formatPlatformShort,
   getHubApiToken,
+  getSessionDisplayTitle,
   HubApiError,
   hubFetch,
   isCrossOriginHub,
-  isInsecureRemoteHttp,
+  loadPanelSizePrefs,
   loadPersistedHubUrl,
-  loadPersistedTheme,
+  loadPersistedThemePreference,
+  loadSavedHubs,
   logoutHubSession,
+  removeSavedHub,
+  resolveEffectiveTheme,
+  savePanelSizePrefs,
   savePersistedHubUrl,
-  savePersistedTheme,
+  savePersistedThemePreference,
+  saveSavedHub,
   toWsUrl,
   type BotSummary,
   type CronJobRecord,
@@ -42,20 +62,37 @@ import {
   type NodeSummary,
   type ObservatoryOverview,
   type ProjectSummary,
+  type ResolvedTheme,
+  type SavedHubBookmark,
   type SessionSummary,
   type SkillDraftRecord,
+  type ThemePreference,
 } from "./lib/api.js";
 import { createRafDeltaBatcher } from "./lib/chat-stream.js";
+import {
+  classifyHubNetwork,
+  formatShortcut,
+  inspectorShortcutLabel,
+  isInspectorShortcutEvent,
+} from "./lib/platform.js";
 import {
   getDesktopRuntimeInfo,
   getLocalProfileCredentials,
   isTauriDesktop,
+  loadHubCredential,
+  saveHubCredential,
+  sendNativeNotification,
+  setBadgeCount,
+  setWindowTheme,
+  setWindowTitle,
+  subscribeNativeAction,
   subscribeNativeProfileSwitch,
   syncTrayStatus,
   type DesktopRuntimeInfo,
   type LocalProfileSummary,
 } from "./lib/tauri-bridge.js";
 import { CommandPalette } from "./components/CommandPalette.js";
+import { ConfirmProvider, useConfirm } from "./components/ConfirmDialog.js";
 import { ConnectHubScreen } from "./components/ConnectHubScreen.js";
 import { ConversationStage } from "./components/ConversationStage.js";
 import { CreateBotDialog, CreateProjectDialog } from "./components/CreateEntityModals.js";
@@ -81,18 +118,47 @@ type MainRoute =
 
 type ConnectionState = "booting" | "connected" | "auth_required" | "connection_error";
 
+export interface InspectorOpenContext {
+  fromRef?: string;
+  toRef?: string;
+  turnIndex?: number;
+  childSessionId?: string;
+  nodeId?: string;
+  worktreePath?: string;
+  diffMode?: "working_tree" | "staged" | "vs_base" | "checkpoint";
+}
+
 export function App() {
-  const [theme, setTheme] = useState<"light" | "dark">(loadPersistedTheme);
+  return (
+    <ConfirmProvider>
+      <AppShell />
+    </ConfirmProvider>
+  );
+}
+
+function AppShell() {
+  const confirm = useConfirm();
+
+  // Theme preference ("light" | "dark" | "system") + live resolved effective theme
+  const [themePref, setThemePref] = useState<ThemePreference>(loadPersistedThemePreference);
+  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
+    resolveEffectiveTheme(loadPersistedThemePreference()),
+  );
+
+  // Hub connection & desktop profile state
   const [hubUrl, setHubUrl] = useState<string>(defaultHubBaseUrl);
   const [activeProfile, setActiveProfile] = useState<string>("work");
   const [desktopInfo, setDesktopInfo] = useState<DesktopRuntimeInfo | null>(null);
   const [localProfiles, setLocalProfiles] = useState<LocalProfileSummary[]>([]);
+  const [savedHubs, setSavedHubs] = useState<SavedHubBookmark[]>(loadSavedHubs);
+  const [isFirstTimeSetup, setIsFirstTimeSetup] = useState(false);
 
   const [connState, setConnState] = useState<ConnectionState>("booting");
   const [connError, setConnError] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [authEpoch, setAuthEpoch] = useState(0);
+  const [httpWarningDismissedFor, setHttpWarningDismissedFor] = useState<string | null>(null);
 
   // Core domain state
   const [nodes, setNodes] = useState<NodeSummary[]>([]);
@@ -110,26 +176,44 @@ export function App() {
   const [eventTick, setEventTick] = useState(0);
   const [updateCheckTick, setUpdateCheckTick] = useState(0);
 
-  // Navigation & Workbench layout
+  // Navigation, Sidebar trees & Workbench layout
   const [route, setRoute] = useState<MainRoute>({ kind: "inbox" });
+  const [lastBotSubTab, setLastBotSubTab] = useState<BotHubSubTab>("chats");
+  const [highlightTurnIndex, setHighlightTurnIndex] = useState<number | null>(null);
+
+  const [recentExpanded, setRecentExpanded] = useState(true);
   const [botsExpanded, setBotsExpanded] = useState(true);
   const [projectsExpanded, setProjectsExpanded] = useState(true);
+  const [expandedBotIds, setExpandedBotIds] = useState<Record<string, boolean>>({});
   const [expandedProjectIds, setExpandedProjectIds] = useState<Record<string, boolean>>({});
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+
   const [sidebarHidden, setSidebarHidden] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
-  const [isMobileViewport, setIsMobileViewport] = useState(
-    () => typeof window !== "undefined" && window.innerWidth < 900,
+  const [hubSwitcherOpen, setHubSwitcherOpen] = useState(false);
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1440,
   );
+  const savedPanelSizes = useMemo(() => loadPanelSizePrefs(), []);
+
+  const isMobileViewport = viewportWidth < 900;
+  const isNarrowDesktop = !isMobileViewport && viewportWidth < 1160;
+  const isMacOverlay = Boolean(desktopInfo?.overlayTitlebar);
 
   // Right Inspector drawer
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorMaximized, setInspectorMaximized] = useState(false);
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("diff");
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("info");
   const [inspectorDiffRange, setInspectorDiffRange] = useState<{
     fromRef?: string;
     toRef?: string;
     turnIndex?: number;
   } | null>(null);
+  const [inspectorWorktreePath, setInspectorWorktreePath] = useState<string | null>(null);
+  const [inspectorDiffMode, setInspectorDiffMode] = useState<
+    "working_tree" | "staged" | "vs_base" | "checkpoint" | undefined
+  >(undefined);
   const [inspectorChildSessionId, setInspectorChildSessionId] = useState<string | null>(null);
   const [inspectorTerminalNodeId, setInspectorTerminalNodeId] = useState<string | undefined>(undefined);
 
@@ -142,20 +226,124 @@ export function App() {
   const connStateRef = useRef(connState);
   connStateRef.current = connState;
 
-  // Apply & persist Light (default) / Dark theme
+  // Resolve & apply light/dark/system theme + sync OS window titlebar theme (P1-01, P1-05)
   useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
-    savePersistedTheme(theme);
-    const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute("content", theme === "dark" ? "#0B0D10" : "#FFFFFF");
-  }, [theme]);
+    const sync = () => {
+      const next = resolveEffectiveTheme(themePref);
+      setResolvedTheme(next);
+      document.documentElement.setAttribute("data-theme", next);
+      const meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) meta.setAttribute("content", next === "dark" ? "#0B0D10" : "#F8FAFC");
+    };
+    sync();
+    savePersistedThemePreference(themePref);
+    void setWindowTheme(themePref);
 
-  // Responsive mobile viewport listener
+    if (themePref !== "system" || typeof window.matchMedia !== "function") return undefined;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => sync();
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, [themePref]);
+
+  const toggleLightDarkTheme = useCallback(() => {
+    setThemePref((prev) => {
+      const effective = resolveEffectiveTheme(prev);
+      return effective === "light" ? "dark" : "light";
+    });
+  }, []);
+
+  // Responsive viewport listener
   useEffect(() => {
-    const onResize = () => setIsMobileViewport(window.innerWidth < 900);
+    const onResize = () => setViewportWidth(window.innerWidth);
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
+
+  // Domain-scoped refresh helpers (P2-5: avoid hammering all 8 endpoints on single-entity mutations)
+  const refreshSessions = useCallback(
+    async (targetUrl?: string) => {
+      const base = (targetUrl ?? hubUrl).replace(/\/$/, "");
+      try {
+        const res = await hubFetch<{ sessions: SessionSummary[] }>(base, "/api/v1/sessions");
+        setSessions(res.sessions);
+      } catch {
+        // ignore transient refresh failure
+      }
+    },
+    [hubUrl],
+  );
+
+  const refreshInbox = useCallback(
+    async (targetUrl?: string) => {
+      const base = (targetUrl ?? hubUrl).replace(/\/$/, "");
+      try {
+        const res = await hubFetch<InboxPayload>(base, "/api/v1/inbox");
+        setInbox(res);
+      } catch {
+        // ignore
+      }
+    },
+    [hubUrl],
+  );
+
+  const refreshNodes = useCallback(
+    async (targetUrl?: string) => {
+      const base = (targetUrl ?? hubUrl).replace(/\/$/, "");
+      try {
+        const res = await hubFetch<{ nodes: NodeSummary[] }>(base, "/api/v1/nodes");
+        setNodes(res.nodes);
+      } catch {
+        // ignore
+      }
+    },
+    [hubUrl],
+  );
+
+  const refreshBots = useCallback(
+    async (targetUrl?: string) => {
+      const base = (targetUrl ?? hubUrl).replace(/\/$/, "");
+      try {
+        const res = await hubFetch<{ bots: BotSummary[] }>(base, "/api/v1/bots");
+        setBots(res.bots);
+      } catch {
+        // ignore
+      }
+    },
+    [hubUrl],
+  );
+
+  const refreshProjects = useCallback(
+    async (targetUrl?: string) => {
+      const base = (targetUrl ?? hubUrl).replace(/\/$/, "");
+      try {
+        const res = await hubFetch<{ projects: ProjectSummary[] }>(base, "/api/v1/projects");
+        setProjects(res.projects);
+      } catch {
+        // ignore
+      }
+    },
+    [hubUrl],
+  );
+
+  const refreshObservatory = useCallback(
+    async (targetUrl?: string) => {
+      const base = (targetUrl ?? hubUrl).replace(/\/$/, "");
+      try {
+        const [oRes, dRes, cRes] = await Promise.all([
+          hubFetch<ObservatoryOverview>(base, "/api/v1/observatory"),
+          hubFetch<{ drafts: SkillDraftRecord[] }>(base, "/api/v1/drafts"),
+          hubFetch<{ jobs: CronJobRecord[] }>(base, "/api/v1/cron"),
+        ]);
+        setOverview(oRes);
+        setDrafts(dRes.drafts);
+        setCronJobs(cRes.jobs);
+      } catch {
+        // ignore
+      }
+    },
+    [hubUrl],
+  );
 
   const refreshAll = useCallback(
     async (targetUrl?: string): Promise<"connected" | "auth_required" | "connection_error"> => {
@@ -185,14 +373,15 @@ export function App() {
         setCronJobs(cRes.jobs);
         setConnState("connected");
         setConnError(null);
+        setIsFirstTimeSetup(false);
 
-        // On first successful load, land intelligently: Needs You if pending items > 0, else latest session, else first Bot
         if (!hasInitialRoutedRef.current) {
           hasInitialRoutedRef.current = true;
-          if ((iRes.pendingApprovals.length + iRes.pendingDrafts.length) > 0) {
+          const activeNonArchived = sRes.sessions.filter((s) => !s.archived && s.status !== "closed");
+          if (iRes.pendingApprovals.length + iRes.pendingDrafts.length > 0) {
             setRoute({ kind: "inbox" });
-          } else if (sRes.sessions[0]) {
-            setRoute({ kind: "session", sessionId: sRes.sessions[0].id });
+          } else if (activeNonArchived[0]) {
+            setRoute({ kind: "session", sessionId: activeNonArchived[0].id });
           } else if (bRes.bots[0]) {
             setRoute({ kind: "bot", botId: bRes.bots[0].id, subTab: "chats" });
           } else {
@@ -220,7 +409,7 @@ export function App() {
     [hubUrl],
   );
 
-  // Zero-config Tauri cold-start auto-discovery & automatic local profile auth
+  // Zero-config Tauri cold-start auto-discovery + OS Keychain auto-auth (P0-04, P1-03)
   useEffect(() => {
     let cancelled = false;
     async function boot() {
@@ -234,17 +423,38 @@ export function App() {
         setLocalProfiles(discovered);
 
         const savedCustomUrl = loadPersistedHubUrl();
+        const existingBookmarks = loadSavedHubs();
         const resolvedUrl = savedCustomUrl || info.hubUrl;
         if (resolvedUrl && resolvedUrl !== hubUrl) {
           setHubUrl(resolvedUrl);
         }
 
-        // First probe Hub directly (works if Hub has no auth or cookie is already valid)
+        const firstRun =
+          discovered.length === 0 && existingBookmarks.length === 0 && !savedCustomUrl;
+
+        // First probe Hub directly
         const firstStatus = await refreshAll(resolvedUrl);
         if (cancelled || firstStatus === "connected") return;
 
-        // If 401 and local credentials.env exists for active (or matching) profile, auto-authenticate silently!
+        if (firstStatus === "connection_error" && firstRun) {
+          setIsFirstTimeSetup(true);
+          return;
+        }
+
+        // If 401: try OS Keychain / Credential Manager FIRST (P0-04), then local credentials.env profile!
         if (firstStatus === "auth_required") {
+          const keychainToken = await loadHubCredential(resolvedUrl);
+          if (!cancelled && keychainToken) {
+            try {
+              await authenticateHubSession(resolvedUrl, keychainToken);
+              setAuthEpoch((n) => n + 1);
+              const afterKeychain = await refreshAll(resolvedUrl);
+              if (afterKeychain === "connected") return;
+            } catch {
+              // Saved credential may be stale; fall through cleanly
+            }
+          }
+
           const matchingProf =
             discovered.find((p) => p.hubUrl === resolvedUrl && p.hasToken) ??
             discovered.find((p) => p.profile === info.profile && p.hasToken) ??
@@ -274,32 +484,193 @@ export function App() {
     };
   }, []);
 
-  // Native Tauri Tray profile switching
+  // Native Tauri Tray profile switching — verify connectivity BEFORE overwriting persisted Hub URL (P1-03)
   useEffect(() => {
     return subscribeNativeProfileSwitch(({ profile, hubUrl: nextHub }) => {
-      setActiveProfile(profile);
-      setHubUrl(nextHub);
-      savePersistedHubUrl(nextHub);
       void (async () => {
         const creds = await getLocalProfileCredentials(profile);
-        if (creds?.apiToken) {
+        const token = creds?.apiToken ?? (await loadHubCredential(nextHub));
+        if (token) {
           try {
-            await authenticateHubSession(nextHub, creds.apiToken);
+            await authenticateHubSession(nextHub, token);
           } catch {
-            // ignore
+            // proceed to probe so user gets clean auth prompt if invalid
           }
         }
-        setAuthEpoch((n) => n + 1);
-        await refreshAll(nextHub);
+        const status = await refreshAll(nextHub);
+        if (status === "connected") {
+          setActiveProfile(profile);
+          setHubUrl(nextHub);
+          savePersistedHubUrl(nextHub);
+          setAuthEpoch((n) => n + 1);
+          toast.success(`已切换到 ${profile} Profile`);
+        } else {
+          toast.error(`无法切换到 ${profile} Profile（${nextHub} 不可达或需认证），已保留原连接`);
+        }
       })();
     });
   }, [refreshAll]);
 
-  // Global Keyboard Shortcuts: Cmd+K (Command Palette), Cmd+B (Sidebar), Cmd+. (Inspector), Cmd+R (Soft sync)
+  // Derived active context
+  const activeSession = useMemo(
+    () => (route.kind === "session" ? sessions.find((s) => s.id === route.sessionId) ?? null : null),
+    [route, sessions],
+  );
+  const activeBot = useMemo(() => {
+    if (route.kind === "bot") return bots.find((b) => b.id === route.botId) ?? null;
+    if (activeSession) return bots.find((b) => b.id === activeSession.botId) ?? null;
+    return null;
+  }, [route, bots, activeSession]);
+  const activeNode = useMemo(() => {
+    const nid = inspectorTerminalNodeId ?? activeSession?.nodeId ?? activeBot?.defaultNodeId;
+    return nid ? nodes.find((n) => n.id === nid) ?? null : null;
+  }, [inspectorTerminalNodeId, activeSession, activeBot, nodes]);
+  const activeProject = useMemo(() => {
+    if (route.kind === "project") return projects.find((p) => p.id === route.projectId) ?? null;
+    if (activeSession?.projectId) return projects.find((p) => p.id === activeSession.projectId) ?? null;
+    return null;
+  }, [route, projects, activeSession]);
+
+  const childSessionsForActive = useMemo(
+    () => (activeSession ? sessions.filter((s) => s.parentSessionId === activeSession.id) : []),
+    [activeSession, sessions],
+  );
+
+  const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
+  const inboxBadgeCount = inbox?.totalCount ?? 0;
+
+  // Dynamic OS Window Title synced to active route (P1-01)
+  useEffect(() => {
+    if (connState !== "connected") {
+      void setWindowTitle("连接到 Hub — Nous");
+      return;
+    }
+    let pageTitle = "Nous";
+    if (route.kind === "inbox") {
+      pageTitle = inboxBadgeCount > 0 ? `待你处理 (${inboxBadgeCount}) — Nous` : "待你处理 — Nous";
+    } else if (route.kind === "session" && activeSession) {
+      const botName = botById.get(activeSession.botId)?.name;
+      pageTitle = `${getSessionDisplayTitle(activeSession, botName)} — Nous`;
+    } else if (route.kind === "bot" && activeBot) {
+      pageTitle = `${activeBot.name} — Nous`;
+    } else if (route.kind === "project" && activeProject) {
+      pageTitle = `${activeProject.name} — Nous`;
+    } else if (route.kind === "nodes") {
+      pageTitle = "主机与节点 — Nous";
+    } else if (route.kind === "browser") {
+      pageTitle = "浏览器接管 — Nous";
+    } else if (route.kind === "observatory") {
+      pageTitle = "运行观测与定时任务 — Nous";
+    } else if (route.kind === "settings") {
+      pageTitle = "系统设置 — Nous";
+    }
+    void setWindowTitle(pageTitle);
+  }, [connState, route, inboxBadgeCount, activeSession, activeBot, activeProject, botById]);
+
+  // Sync macOS Dock / Windows Taskbar badge count (P1-05)
+  useEffect(() => {
+    void setBadgeCount(connState === "connected" && inboxBadgeCount > 0 ? inboxBadgeCount : null);
+  }, [connState, inboxBadgeCount]);
+
+  // Create new session helper
+  const handleCreateSessionForBot = useCallback(
+    async (botId: string) => {
+      try {
+        const res = await hubFetch<{ session: SessionSummary }>(hubUrl, "/api/v1/sessions", {
+          method: "POST",
+          body: JSON.stringify({
+            botId,
+            source: isTauriDesktop() ? "desktop" : "web",
+          }),
+        });
+        setHighlightTurnIndex(null);
+        setRoute({ kind: "session", sessionId: res.session.id });
+        setMobileDrawerOpen(false);
+        await refreshSessions();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "创建会话失败");
+      }
+    },
+    [hubUrl, refreshSessions],
+  );
+
+  // Smart Inspector toggle: choose useful default tab based on active view (P1-06)
+  const toggleInspectorSmart = useCallback(() => {
+    setInspectorOpen((prev) => {
+      if (prev) {
+        setInspectorMaximized(false);
+        return false;
+      }
+      if (route.kind === "project") {
+        setInspectorTab("diff");
+        setInspectorDiffMode("working_tree");
+        setInspectorWorktreePath(activeProject?.repoPath ?? null);
+      } else if (route.kind === "session") {
+        if (activeSession?.worktreePath) {
+          setInspectorTab("diff");
+        } else {
+          setInspectorTab("info");
+        }
+      } else {
+        setInspectorTab("info");
+      }
+      return true;
+    });
+  }, [route.kind, activeProject, activeSession]);
+
+  // Native menu bar action handler (`nous:native-action`, P1-03)
+  useEffect(() => {
+    return subscribeNativeAction((action) => {
+      if (action === "open-command-palette") {
+        setCmdkOpen((v) => !v);
+      } else if (action === "open-settings") {
+        setRoute({ kind: "settings" });
+        setMobileDrawerOpen(false);
+      } else if (action === "toggle-sidebar") {
+        if (isMobileViewport) {
+          setMobileDrawerOpen((v) => !v);
+        } else {
+          setSidebarHidden((v) => !v);
+        }
+      } else if (action === "toggle-inspector") {
+        toggleInspectorSmart();
+      } else if (action === "new-session") {
+        const targetBotId = activeBot?.id ?? bots[0]?.id;
+        if (targetBotId) {
+          void handleCreateSessionForBot(targetBotId);
+        } else {
+          setCreateBotOpen(true);
+        }
+      } else if (action === "reload-data") {
+        void refreshAll().then((st) => {
+          if (st === "connected") toast.success("已同步最新数据");
+        });
+      }
+    });
+  }, [isMobileViewport, toggleInspectorSmart, activeBot, bots, handleCreateSessionForBot, refreshAll]);
+
+  // Global Platform Keyboard Shortcuts (P1-02):
+  // Cmd/Ctrl+K (Palette), Cmd/Ctrl+B (Sidebar), Cmd+. (Mac) / Ctrl+\ or Ctrl+Shift+I (Win/Linux) (Inspector),
+  // Cmd/Ctrl+, (Settings), Cmd/Ctrl+N (New Session), Cmd/Ctrl+R (Desktop soft sync), Escape (close overlay Inspector)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && isNarrowDesktop && inspectorOpen) {
+        e.preventDefault();
+        setInspectorOpen(false);
+        setInspectorMaximized(false);
+        return;
+      }
+
+      if (isInspectorShortcutEvent(e)) {
+        e.preventDefault();
+        toggleInspectorSmart();
+        return;
+      }
+
       if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
       const key = e.key.toLowerCase();
+
       if (key === "k") {
         e.preventDefault();
         setCmdkOpen((v) => !v);
@@ -310,29 +681,62 @@ export function App() {
         } else {
           setSidebarHidden((v) => !v);
         }
-      } else if (e.key === ".") {
+      } else if (e.key === ",") {
         e.preventDefault();
-        setInspectorOpen((v) => !v);
+        setRoute({ kind: "settings" });
+        setMobileDrawerOpen(false);
+      } else if (key === "n" && !e.shiftKey) {
+        const tag = (document.activeElement?.tagName ?? "").toLowerCase();
+        if (tag === "input" || tag === "textarea") return;
+        e.preventDefault();
+        const targetBotId = activeBot?.id ?? bots[0]?.id;
+        if (targetBotId) {
+          void handleCreateSessionForBot(targetBotId);
+        } else {
+          setCreateBotOpen(true);
+        }
       } else if (isTauriDesktop() && key === "r") {
         e.preventDefault();
-        void refreshAll();
+        void refreshAll().then((st) => {
+          if (st === "connected") toast.success("已同步最新数据");
+        });
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [refreshAll, isMobileViewport]);
+  }, [
+    refreshAll,
+    isMobileViewport,
+    isNarrowDesktop,
+    inspectorOpen,
+    toggleInspectorSmart,
+    activeBot,
+    bots,
+    handleCreateSessionForBot,
+  ]);
 
-  // Live Hub /ws/ui subscription with 60fps rAF delta coalescing & 250ms debounced durable refresh
+  // Live Hub /ws/ui subscription with 60fps rAF delta coalescing & domain-scoped durable refresh (P2-5)
   useEffect(() => {
     if (connState !== "connected") return;
     let closed = false;
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
 
+    const pendingScopes = new Set<"sessions" | "inbox" | "nodes" | "observatory" | "all">();
     const durableRefresh = createDebouncedScheduler(() => {
       if (closed) return;
       setEventTick((t) => t + 1);
-      void refreshAll();
+      const scopes = new Set(pendingScopes);
+      pendingScopes.clear();
+
+      if (scopes.has("all")) {
+        void refreshAll();
+        return;
+      }
+      if (scopes.has("sessions")) void refreshSessions();
+      if (scopes.has("inbox")) void refreshInbox();
+      if (scopes.has("nodes")) void refreshNodes();
+      if (scopes.has("observatory")) void refreshObservatory();
     }, 250);
 
     const deltaBatcher = createRafDeltaBatcher<{ sessionId: string; kind: "text" | "thinking"; text: string }>(
@@ -386,7 +790,7 @@ export function App() {
             event: {
               sessionId?: string;
               kind?: string;
-              payload?: { state?: string; toolName?: string };
+              payload?: { state?: string; toolName?: string; summary?: string };
               delta?: { type?: string; text?: string };
               event?: { type?: string; text?: string };
             };
@@ -421,12 +825,32 @@ export function App() {
               });
             }
             if (kind === "approval_req") {
+              const summary = parsed.event.payload?.summary || parsed.event.payload?.toolName || "高危操作";
               toast.warning("有新的 L2 操作等待你的审批", {
+                description: String(summary).slice(0, 90),
                 action: {
                   label: "立即查看",
                   onClick: () => setRoute(sid ? { kind: "session", sessionId: sid } : { kind: "inbox" }),
                 },
               });
+              // Native OS notification when running in desktop or backgrounded tab (P1-05)
+              if (isTauriDesktop() || document.hidden) {
+                void sendNativeNotification("Nous · 待你审批 (L2)", String(summary).slice(0, 120));
+              }
+              pendingScopes.add("inbox");
+              pendingScopes.add("sessions");
+            } else if (kind === "approval_res") {
+              pendingScopes.add("inbox");
+              pendingScopes.add("sessions");
+            } else if (kind === "assistant_final" || kind === "error" || isTerminalCancel) {
+              pendingScopes.add("sessions");
+              pendingScopes.add("inbox");
+              pendingScopes.add("observatory");
+            } else if (kind === "tool_call" || kind === "tool_result" || kind === "checkpoint" || kind === "user_msg" || kind === "steer" || kind === "rollback" || kind === "child_report") {
+              pendingScopes.add("sessions");
+            } else {
+              pendingScopes.add("sessions");
+              pendingScopes.add("inbox");
             }
             durableRefresh.schedule();
           }
@@ -444,7 +868,7 @@ export function App() {
       if (reconnectTimer !== null) clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, [hubUrl, connState, authEpoch, refreshAll]);
+  }, [hubUrl, connState, authEpoch, refreshAll, refreshSessions, refreshInbox, refreshNodes, refreshObservatory]);
 
   // Sync Tauri tray lamp
   const onlineNodes = nodes.filter((n) => n.status === "online").length;
@@ -454,16 +878,30 @@ export function App() {
     void syncTrayStatus(status, tooltip);
   }, [wsConnected, onlineNodes, nodes.length, activeProfile]);
 
-  // Handlers for ConnectHubScreen & Settings
-  async function handleSubmitAuth(targetUrl: string, token: string) {
+  // Auth & Hub Switcher handlers
+  async function handleSubmitAuth(
+    targetUrl: string,
+    token: string,
+    opts: { rememberCredential: boolean; label?: string },
+  ) {
     setConnecting(true);
     setConnError(null);
     try {
-      savePersistedHubUrl(targetUrl);
-      setHubUrl(targetUrl);
       await authenticateHubSession(targetUrl, token);
-      setAuthEpoch((n) => n + 1);
-      await refreshAll(targetUrl);
+      const status = await refreshAll(targetUrl);
+      if (status === "connected") {
+        savePersistedHubUrl(targetUrl);
+        setHubUrl(targetUrl);
+        setAuthEpoch((n) => n + 1);
+        const updated = saveSavedHub({
+          name: opts.label || deriveHubDisplayName(targetUrl),
+          hubUrl: targetUrl,
+        });
+        setSavedHubs(updated);
+        if (isTauriDesktop() && opts.rememberCredential) {
+          await saveHubCredential(targetUrl, token);
+        }
+      }
     } catch (err) {
       setConnError(err instanceof Error ? err.message : "认证失败");
     } finally {
@@ -471,13 +909,33 @@ export function App() {
     }
   }
 
-  async function handleRetryConnection(targetUrl: string) {
+  async function handleRetryConnection(targetUrl: string, opts?: { label?: string }) {
     setConnecting(true);
     setConnError(null);
-    savePersistedHubUrl(targetUrl);
-    setHubUrl(targetUrl);
+    setIsFirstTimeSetup(false);
     try {
-      await refreshAll(targetUrl);
+      // Also check OS keychain before probing if desktop
+      if (isTauriDesktop()) {
+        const savedToken = await loadHubCredential(targetUrl);
+        if (savedToken) {
+          try {
+            await authenticateHubSession(targetUrl, savedToken);
+          } catch {
+            // fall through
+          }
+        }
+      }
+      const status = await refreshAll(targetUrl);
+      if (status === "connected") {
+        savePersistedHubUrl(targetUrl);
+        setHubUrl(targetUrl);
+        setAuthEpoch((n) => n + 1);
+        const updated = saveSavedHub({
+          name: opts?.label || deriveHubDisplayName(targetUrl),
+          hubUrl: targetUrl,
+        });
+        setSavedHubs(updated);
+      }
     } finally {
       setConnecting(false);
     }
@@ -487,81 +945,144 @@ export function App() {
     setConnecting(true);
     setConnError(null);
     try {
-      setActiveProfile(profileSummary.profile);
-      savePersistedHubUrl(profileSummary.hubUrl);
-      setHubUrl(profileSummary.hubUrl);
       const creds = await getLocalProfileCredentials(profileSummary.profile);
       if (creds?.apiToken) {
         await authenticateHubSession(profileSummary.hubUrl, creds.apiToken);
-        setAuthEpoch((n) => n + 1);
       }
-      await refreshAll(profileSummary.hubUrl);
-      toast.success(`已切换到本机 ${profileSummary.profile} Profile`);
+      const status = await refreshAll(profileSummary.hubUrl);
+      if (status === "connected") {
+        setActiveProfile(profileSummary.profile);
+        savePersistedHubUrl(profileSummary.hubUrl);
+        setHubUrl(profileSummary.hubUrl);
+        setAuthEpoch((n) => n + 1);
+        setHubSwitcherOpen(false);
+        toast.success(`已切换到本机 ${profileSummary.profile} Profile`);
+      } else {
+        toast.error(`切换 ${profileSummary.profile} 失败，请检查该 Profile 的 Hub 状态`);
+      }
     } catch (err) {
       setConnError(err instanceof Error ? err.message : "连接本机 Profile 失败");
+      toast.error(err instanceof Error ? err.message : "连接本机 Profile 失败");
+    } finally {
+      setConnecting(false);
+    }
+  }
+
+  async function handleConnectSavedHub(bookmark: SavedHubBookmark) {
+    setConnecting(true);
+    setConnError(null);
+    setHubSwitcherOpen(false);
+    try {
+      if (isTauriDesktop()) {
+        const savedToken = await loadHubCredential(bookmark.hubUrl);
+        if (savedToken) {
+          try {
+            await authenticateHubSession(bookmark.hubUrl, savedToken);
+          } catch {
+            // token may have rotated
+          }
+        }
+      }
+      setHubUrl(bookmark.hubUrl);
+      savePersistedHubUrl(bookmark.hubUrl);
+      setAuthEpoch((n) => n + 1);
+      const status = await refreshAll(bookmark.hubUrl);
+      if (status === "connected") {
+        setSavedHubs(saveSavedHub({ ...bookmark, lastConnectedAt: Date.now() }));
+        if (bookmark.profile) setActiveProfile(bookmark.profile);
+        toast.success(`已切换到 ${bookmark.name}`);
+      }
     } finally {
       setConnecting(false);
     }
   }
 
   async function handleDisconnect() {
+    setHubSwitcherOpen(false);
     await logoutHubSession(hubUrl);
     setConnState("auth_required");
     setConnError("已主动断开连接，可切换 Hub 地址或重新登录。");
   }
 
-  async function handleCreateSessionForBot(botId: string) {
+  // Sidebar Session quick-action mutations (P0-10)
+  async function handleTogglePinSession(sess: SessionSummary) {
     try {
-      const res = await hubFetch<{ session: SessionSummary }>(hubUrl, "/api/v1/sessions", {
-        method: "POST",
-        body: JSON.stringify({
-          botId,
-          source: isTauriDesktop() ? "desktop" : "web",
-        }),
+      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(sess.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ pinned: !sess.pinned }),
       });
-      setRoute({ kind: "session", sessionId: res.session.id });
-      setMobileDrawerOpen(false);
-      await refreshAll();
+      await refreshSessions();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "创建会话失败");
+      toast.error(err instanceof Error ? err.message : "更新置顶状态失败");
     }
   }
 
-  // Derived active context
-  const activeSession = useMemo(
-    () => (route.kind === "session" ? sessions.find((s) => s.id === route.sessionId) ?? null : null),
-    [route, sessions],
-  );
-  const activeBot = useMemo(() => {
-    if (route.kind === "bot") return bots.find((b) => b.id === route.botId) ?? null;
-    if (activeSession) return bots.find((b) => b.id === activeSession.botId) ?? null;
-    return null;
-  }, [route, bots, activeSession]);
-  const activeNode = useMemo(() => {
-    const nid = inspectorTerminalNodeId ?? activeSession?.nodeId ?? activeBot?.defaultNodeId;
-    return nid ? nodes.find((n) => n.id === nid) ?? null : null;
-  }, [inspectorTerminalNodeId, activeSession, activeBot, nodes]);
-  const activeProject = useMemo(() => {
-    if (route.kind === "project") return projects.find((p) => p.id === route.projectId) ?? null;
-    if (activeSession?.projectId) return projects.find((p) => p.id === activeSession.projectId) ?? null;
-    return null;
-  }, [route, projects, activeSession]);
+  async function handleArchiveSession(sess: SessionSummary) {
+    try {
+      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(sess.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ archived: !sess.archived }),
+      });
+      toast.success(sess.archived ? "已取消归档" : "已归档会话");
+      if (!sess.archived && route.kind === "session" && route.sessionId === sess.id) {
+        setRoute({ kind: "inbox" });
+      }
+      await refreshSessions();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "归档会话失败");
+    }
+  }
 
-  const childSessionsForActive = useMemo(
-    () => (activeSession ? sessions.filter((s) => s.parentSessionId === activeSession.id) : []),
-    [activeSession, sessions],
-  );
+  async function handleCommitRenameSession(sess: SessionSummary) {
+    const nextTitle = renameDraft.trim();
+    setRenamingSessionId(null);
+    if (!nextTitle || nextTitle === (sess.title ?? "")) return;
+    try {
+      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(sess.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ title: nextTitle }),
+      });
+      await refreshSessions();
+      toast.success("已重命名会话");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "重命名失败");
+    }
+  }
 
-  const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
-  const inboxBadgeCount = inbox?.totalCount ?? 0;
+  async function handleDeleteSession(sess: SessionSummary) {
+    const botName = botById.get(sess.botId)?.name;
+    const title = getSessionDisplayTitle(sess, botName);
+    const ok = await confirm({
+      title: `永久删除会话「${title}」？`,
+      description: "删除后将清除该会话及其历史消息记录，操作不可恢复。",
+      confirmLabel: "永久删除",
+      variant: "danger",
+    });
+    if (!ok) return;
+    try {
+      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(sess.id)}`, {
+        method: "DELETE",
+      });
+      toast.success("已删除会话");
+      if (route.kind === "session" && route.sessionId === sess.id) {
+        setRoute({ kind: "inbox" });
+      }
+      await refreshSessions();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "删除会话失败");
+    }
+  }
 
-  function openInspector(
-    tab: InspectorTab,
-    ctx?: { fromRef?: string; toRef?: string; turnIndex?: number; childSessionId?: string; nodeId?: string },
-  ) {
+  function openInspector(tab: InspectorTab, ctx?: InspectorOpenContext) {
     setInspectorTab(tab);
     if (ctx?.fromRef || ctx?.toRef) {
       setInspectorDiffRange({ fromRef: ctx.fromRef, toRef: ctx.toRef, turnIndex: ctx.turnIndex });
+    }
+    if (ctx?.worktreePath !== undefined) {
+      setInspectorWorktreePath(ctx.worktreePath);
+    }
+    if (ctx?.diffMode !== undefined) {
+      setInspectorDiffMode(ctx.diffMode);
     }
     if (ctx?.childSessionId) {
       setInspectorChildSessionId(ctx.childSessionId);
@@ -571,6 +1092,18 @@ export function App() {
     }
     setInspectorOpen(true);
   }
+
+  // Recent & active non-archived sessions sorted with pinned first
+  const visibleSessions = useMemo(
+    () =>
+      sessions
+        .filter((s) => !s.archived && s.status !== "closed")
+        .sort(
+          (a, b) =>
+            Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt,
+        ),
+    [sessions],
+  );
 
   // Booting splash
   if (connState === "booting") {
@@ -594,20 +1127,22 @@ export function App() {
     );
   }
 
-  // Clean Connect / Auth Onboarding Screen (NEVER falsely shows 0/0 nodes or empty bots!)
+  // Clean Connect / Auth Onboarding Screen
   if (connState === "auth_required" || connState === "connection_error") {
     return (
       <>
-        <Toaster position="bottom-right" theme={theme} richColors />
+        <Toaster position="bottom-right" theme={resolvedTheme} richColors />
         <ConnectHubScreen
           hubUrl={hubUrl}
           mode={connState}
           errorDetail={connError}
           connecting={connecting}
-          theme={theme}
+          theme={resolvedTheme}
           isDesktop={isTauriDesktop()}
+          isFirstTimeSetup={isFirstTimeSetup}
           localProfiles={localProfiles}
-          onToggleTheme={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+          savedHubs={savedHubs}
+          onToggleTheme={toggleLightDarkTheme}
           onChangeHubUrl={(u) => {
             savePersistedHubUrl(u);
             setHubUrl(u);
@@ -615,15 +1150,168 @@ export function App() {
           onSubmitAuth={handleSubmitAuth}
           onRetryConnection={handleRetryConnection}
           onConnectLocalProfile={handleConnectLocalProfile}
+          onConnectSavedHub={handleConnectSavedHub}
+          onRemoveSavedHub={(id) => setSavedHubs(removeSavedHub(id))}
         />
       </>
     );
   }
 
   const navigateAndCloseDrawer = (next: MainRoute) => {
+    if (next.kind !== "session") {
+      setHighlightTurnIndex(null);
+    }
     setRoute(next);
     setMobileDrawerOpen(false);
   };
+
+  const renderSessionRow = (sess: SessionSummary, opts?: { showBotBadge?: boolean; indent?: number }) => {
+    const active = route.kind === "session" && route.sessionId === sess.id;
+    const botName = botById.get(sess.botId)?.name;
+    const title = getSessionDisplayTitle(sess, botName);
+    const isRenaming = renamingSessionId === sess.id;
+    const dotClass =
+      sess.status === "awaiting_approval"
+        ? "warn"
+        : sess.status === "running"
+          ? "running"
+          : sess.status === "failed" || sess.status === "error"
+            ? "danger"
+            : "offline";
+
+    return (
+      <div
+        key={sess.id}
+        className="sidebar-session-row"
+        data-active={active}
+        style={{ paddingLeft: opts?.indent ?? 0 }}
+      >
+        {isRenaming ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleCommitRenameSession(sess);
+            }}
+            style={{ flex: 1, padding: "2px 4px", display: "flex", gap: 4 }}
+          >
+            <input
+              autoFocus
+              className="ui-input"
+              style={{ height: 24, padding: "2px 6px", fontSize: 12 }}
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              onBlur={() => void handleCommitRenameSession(sess)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.stopPropagation();
+                  setRenamingSessionId(null);
+                }
+              }}
+            />
+          </form>
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={() => navigateAndCloseDrawer({ kind: "session", sessionId: sess.id })}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                border: "none",
+                background: "transparent",
+                padding: "5px 6px 5px 8px",
+                color: active ? "var(--accent-primary)" : "var(--text-secondary)",
+                fontWeight: active ? 600 : 450,
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 12,
+                cursor: "pointer",
+                textAlign: "left",
+              }}
+              title={title}
+            >
+              {sess.pinned ? (
+                <Pin size={11} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+              ) : sess.status === "running" || sess.status === "awaiting_approval" ? (
+                <span className={`status-dot ${dotClass}`} />
+              ) : (
+                <MessageSquare size={11} style={{ flexShrink: 0, opacity: 0.7 }} />
+              )}
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }}>
+                {title}
+              </span>
+              {opts?.showBotBadge && botName && (
+                <span style={{ fontSize: 10.5, color: "var(--text-faint)", flexShrink: 0 }}>
+                  {botName}
+                </span>
+              )}
+            </button>
+
+            <div className="sidebar-row-actions">
+              <button
+                type="button"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                style={{ height: 20, width: 20, padding: 0 }}
+                title="重命名"
+                aria-label="重命名会话"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setRenamingSessionId(sess.id);
+                  setRenameDraft(sess.title || sess.firstUserPreview || "");
+                }}
+              >
+                <Pencil size={11} />
+              </button>
+              <button
+                type="button"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                style={{ height: 20, width: 20, padding: 0 }}
+                title={sess.pinned ? "取消置顶" : "置顶"}
+                aria-label={sess.pinned ? "取消置顶" : "置顶会话"}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleTogglePinSession(sess);
+                }}
+              >
+                {sess.pinned ? <PinOff size={11} /> : <Pin size={11} />}
+              </button>
+              <button
+                type="button"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                style={{ height: 20, width: 20, padding: 0 }}
+                title="归档"
+                aria-label="归档会话"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleArchiveSession(sess);
+                }}
+              >
+                <Archive size={11} />
+              </button>
+              <button
+                type="button"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                style={{ height: 20, width: 20, padding: 0, color: "var(--status-danger)" }}
+                title="删除"
+                aria-label="删除会话"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleDeleteSession(sess);
+                }}
+              >
+                <Trash2 size={11} />
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    );
+  };
+
+  const hubNetworkKind = classifyHubNetwork(hubUrl);
+  const showPublicHttpWarning =
+    hubNetworkKind === "public_http" && httpWarningDismissedFor !== hubUrl;
 
   // Reusable Left Sidebar content (used in desktop Resizable Panel AND mobile drawer)
   const sidebarContent = (
@@ -637,57 +1325,204 @@ export function App() {
         minWidth: 0,
       }}
     >
-      {/* Top Brand + Theme Toggle */}
+      {/* Top 48px Brand + Multi-Hub Switcher Popover + Theme/Collapse controls (P1-01, P1-03) */}
       <div
+        className="nous-topbar"
+        data-tauri-drag-region={isMacOverlay ? "" : undefined}
         style={{
-          height: 52,
-          padding: "0 12px",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          borderBottom: "1px solid var(--border-hairline)",
-          flexShrink: 0,
+          paddingLeft: isMacOverlay && !isMobileViewport ? 74 : 10,
+          paddingRight: 8,
+          gap: 4,
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-          <div
-            style={{
-              width: 24,
-              height: 24,
-              borderRadius: 7,
-              background: "var(--accent-primary)",
-              color: "#fff",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              fontWeight: 700,
-              fontSize: 13,
-              flexShrink: 0,
-            }}
-          >
-            N
-          </div>
-          <span style={{ fontWeight: 700, fontSize: 14.5, letterSpacing: "-0.02em" }}>Nous</span>
-          <span className="ui-badge mono" style={{ fontSize: 10.5 }}>
-            {activeProfile}
-          </span>
-        </div>
+        <Popover.Root open={hubSwitcherOpen} onOpenChange={setHubSwitcherOpen}>
+          <Popover.Trigger asChild>
+            <button
+              type="button"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                minWidth: 0,
+                border: "none",
+                background: "transparent",
+                padding: "3px 4px",
+                borderRadius: 7,
+                cursor: "pointer",
+                color: "var(--text-primary)",
+              }}
+              title={`当前 Hub：${hubUrl}（点击切换环境）`}
+            >
+              <div
+                style={{
+                  width: 22,
+                  height: 22,
+                  borderRadius: 6,
+                  background: "var(--accent-btn-bg)",
+                  color: "var(--accent-btn-fg)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  fontWeight: 700,
+                  fontSize: 12,
+                  flexShrink: 0,
+                }}
+              >
+                N
+              </div>
+              <span style={{ fontWeight: 700, fontSize: 14, letterSpacing: "-0.02em", flexShrink: 0 }}>
+                Nous
+              </span>
+              <span
+                className="ui-badge mono"
+                style={{
+                  fontSize: 10.5,
+                  flexShrink: 0,
+                  maxWidth: 76,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                }}
+              >
+                {activeProfile}
+              </span>
+              <ChevronDown size={12} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+            </button>
+          </Popover.Trigger>
+          <Popover.Portal>
+            <Popover.Content
+              className="radix-menu"
+              sideOffset={6}
+              align="start"
+              style={{ width: 272, padding: 8, display: "flex", flexDirection: "column", gap: 8 }}
+            >
+              <div style={{ padding: "4px 6px", borderBottom: "1px solid var(--border-hairline)" }}>
+                <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <span>当前连接的 Hub</span>
+                  {hubNetworkKind === "private_lan" && (
+                    <span className="ui-badge" style={{ fontSize: 10 }}>
+                      <Wifi size={10} style={{ color: "var(--accent-teal)" }} /> 局域网直连
+                    </span>
+                  )}
+                </div>
+                <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, wordBreak: "break-all" }}>
+                  {hubUrl}
+                </div>
+              </div>
+
+              {isTauriDesktop() && localProfiles.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <div style={{ fontSize: 10.5, fontWeight: 600, color: "var(--text-muted)", padding: "0 6px" }}>
+                    本机 Profile
+                  </div>
+                  {localProfiles.map((prof) => {
+                    const isCurrent = prof.profile === activeProfile && prof.hubUrl === hubUrl;
+                    return (
+                      <button
+                        key={prof.profile}
+                        type="button"
+                        className="radix-menu-item"
+                        style={{ border: "none", background: isCurrent ? "var(--bg-active)" : "transparent", width: "100%", textAlign: "left" }}
+                        onClick={() => void handleConnectLocalProfile(prof)}
+                      >
+                        <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          <strong>{prof.profile}</strong>{" "}
+                          <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {prof.hubUrl}
+                          </span>
+                        </span>
+                        {isCurrent && <Check size={12} color="var(--accent-primary)" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {savedHubs.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <div style={{ fontSize: 10.5, fontWeight: 600, color: "var(--text-muted)", padding: "0 6px" }}>
+                    已保存 Hub 环境
+                  </div>
+                  {savedHubs.map((bm) => {
+                    const isCurrent = bm.hubUrl === hubUrl;
+                    return (
+                      <button
+                        key={bm.id}
+                        type="button"
+                        className="radix-menu-item"
+                        style={{ border: "none", background: isCurrent ? "var(--bg-active)" : "transparent", width: "100%", textAlign: "left" }}
+                        onClick={() => void handleConnectSavedHub(bm)}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                          <Bookmark size={11} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {bm.name}
+                          </span>
+                        </span>
+                        {isCurrent && <Check size={12} color="var(--accent-primary)" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div style={{ borderTop: "1px solid var(--border-hairline)", paddingTop: 6, display: "flex", flexDirection: "column", gap: 2 }}>
+                <button
+                  type="button"
+                  className="radix-menu-item"
+                  style={{ border: "none", background: "transparent", width: "100%" }}
+                  onClick={() => {
+                    setHubSwitcherOpen(false);
+                    navigateAndCloseDrawer({ kind: "settings" });
+                  }}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <Settings size={12} /> 管理 Hub 环境与设置
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="radix-menu-item"
+                  style={{ border: "none", background: "transparent", width: "100%", color: "var(--status-danger)" }}
+                  onClick={() => void handleDisconnect()}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <LogOut size={12} /> 断开连接 / 切换账号
+                  </span>
+                </button>
+              </div>
+            </Popover.Content>
+          </Popover.Portal>
+        </Popover.Root>
 
         <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
-          <button
-            type="button"
-            className="ui-btn ui-btn-ghost ui-btn-xs"
-            onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
-            title="切换浅色 / 深色主题"
-          >
-            {theme === "light" ? <Moon size={14} /> : <Sun size={14} />}
-          </button>
+          {/* Hide duplicate theme button inside mobile drawer (already in mobile top header, P2-4) */}
+          {!isMobileViewport && (
+            <>
+              <button
+                type="button"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                onClick={toggleLightDarkTheme}
+                title="切换浅色 / 深色主题"
+              >
+                {resolvedTheme === "light" ? <Moon size={14} /> : <Sun size={14} />}
+              </button>
+              <button
+                type="button"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                onClick={() => setSidebarHidden(true)}
+                title={`折叠侧边栏 (${formatShortcut("B")})`}
+                aria-label="折叠侧边栏"
+              >
+                <PanelLeftClose size={14} />
+              </button>
+            </>
+          )}
           {isMobileViewport && (
             <button
               type="button"
               className="ui-btn ui-btn-ghost ui-btn-xs"
               onClick={() => setMobileDrawerOpen(false)}
+              aria-label="关闭菜单"
             >
               <X size={15} />
             </button>
@@ -695,7 +1530,7 @@ export function App() {
         </div>
       </div>
 
-      {/* Cmd+K Search Trigger */}
+      {/* Platform-Aware Search Trigger (hide shortcut badge on mobile, P1-02, P2-4) */}
       <div style={{ padding: "10px 10px 6px", flexShrink: 0 }}>
         <button
           id="cmdk-trigger-btn"
@@ -720,9 +1555,11 @@ export function App() {
             <Search size={13} />
             <span>搜索 / 快捷命令...</span>
           </span>
-          <kbd className="mono" style={{ fontSize: 10.5, opacity: 0.75 }}>
-            ⌘K
-          </kbd>
+          {!isMobileViewport && (
+            <kbd className="mono" style={{ fontSize: 10.5, opacity: 0.75 }}>
+              {formatShortcut("K")}
+            </kbd>
+          )}
         </button>
       </div>
 
@@ -732,21 +1569,10 @@ export function App() {
         <button
           id="nav-inbox"
           type="button"
+          className="sidebar-nav-item"
+          data-active={route.kind === "inbox"}
+          style={{ padding: "7px 10px" }}
           onClick={() => navigateAndCloseDrawer({ kind: "inbox" })}
-          style={{
-            width: "100%",
-            border: "none",
-            borderRadius: 8,
-            padding: "7px 10px",
-            background: route.kind === "inbox" ? "var(--bg-active)" : "transparent",
-            color: route.kind === "inbox" ? "var(--accent-primary)" : "var(--text-primary)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            fontSize: 13,
-            fontWeight: route.kind === "inbox" ? 600 : 500,
-            cursor: "pointer",
-          }}
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
             <Inbox size={15} />
@@ -755,7 +1581,50 @@ export function App() {
           {inboxBadgeCount > 0 && <span className="ui-badge ui-badge-danger">{inboxBadgeCount}</span>}
         </button>
 
-        {/* BOTS 军团 Section */}
+        {/* Collapsible 最近会话 Section (P0-10) */}
+        {visibleSessions.length > 0 && (
+          <div>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                padding: "2px 6px 4px",
+                fontSize: 11,
+                fontWeight: 650,
+                color: "var(--text-muted)",
+                letterSpacing: "0.03em",
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setRecentExpanded((v) => !v)}
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  padding: 0,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  color: "inherit",
+                  fontWeight: "inherit",
+                  fontSize: "inherit",
+                  cursor: "pointer",
+                }}
+              >
+                {recentExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                <span>最近会话 ({Math.min(visibleSessions.length, 6)})</span>
+              </button>
+            </div>
+            {recentExpanded && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 1 }}>
+                {visibleSessions.slice(0, 6).map((sess) => renderSessionRow(sess, { showBotBadge: true }))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* BOTS 军团 Section with expandable per-Bot top-5 sessions (P0-10, P1-09, P1-15) */}
         <div>
           <div
             style={{
@@ -803,12 +1672,12 @@ export function App() {
             <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
               {bots.map((bot) => {
                 const bNode = nodeById.get(bot.defaultNodeId);
-                const botSess = sessions.filter((s) => s.botId === bot.id && s.status !== "closed");
+                const botSess = visibleSessions.filter((s) => s.botId === bot.id);
                 const runningCount = botSess.filter((s) => s.status === "running").length;
                 const waitingCount = botSess.filter((s) => s.status === "awaiting_approval").length;
-                const isSelected =
-                  (route.kind === "bot" && route.botId === bot.id) ||
-                  (route.kind === "session" && activeSession?.botId === bot.id);
+                const isBotRoute = route.kind === "bot" && route.botId === bot.id;
+                const isActiveSessionBot = route.kind === "session" && activeSession?.botId === bot.id;
+                const isExpanded = expandedBotIds[bot.id] ?? isActiveSessionBot;
                 const dotClass =
                   waitingCount > 0
                     ? "warn"
@@ -819,49 +1688,105 @@ export function App() {
                         : "offline";
 
                 return (
-                  <button
-                    key={bot.id}
-                    type="button"
-                    onClick={() => navigateAndCloseDrawer({ kind: "bot", botId: bot.id, subTab: "chats" })}
-                    style={{
-                      width: "100%",
-                      border: "none",
-                      borderRadius: 8,
-                      padding: "6px 9px",
-                      background: isSelected ? "var(--bg-active)" : "transparent",
-                      color: isSelected ? "var(--accent-primary)" : "var(--text-primary)",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 6,
-                      fontSize: 13,
-                      fontWeight: isSelected ? 600 : 450,
-                      cursor: "pointer",
-                      textAlign: "left",
-                    }}
-                  >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-                      <span className={`status-dot ${dotClass}`} />
-                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {bot.name}
-                      </span>
-                    </span>
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                      {bNode && (
-                        <span style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
-                          {formatPlatformShort(bNode.platform)}
-                        </span>
-                      )}
-                      {botSess.length > 0 && (
-                        <span
-                          className={`ui-badge ${waitingCount > 0 ? "ui-badge-warn" : runningCount > 0 ? "ui-badge-accent" : ""}`}
-                          style={{ padding: "0 5px", fontSize: 10.5 }}
+                  <div key={bot.id}>
+                    <div
+                      className="sidebar-session-row"
+                      data-active={isBotRoute}
+                      style={{ alignItems: "center" }}
+                    >
+                      {botSess.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedBotIds((prev) => ({ ...prev, [bot.id]: !isExpanded }))
+                          }
+                          aria-label={isExpanded ? `收起 ${bot.name} 会话` : `展开 ${bot.name} 会话`}
+                          style={{
+                            border: "none",
+                            background: "transparent",
+                            padding: "6px 2px 6px 5px",
+                            cursor: "pointer",
+                            color: "var(--text-faint)",
+                            display: "inline-flex",
+                            flexShrink: 0,
+                          }}
                         >
-                          {botSess.length}
-                        </span>
+                          {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                        </button>
+                      ) : (
+                        <span style={{ width: 14, flexShrink: 0 }} />
                       )}
-                    </span>
-                  </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          // Preserve current subTab when switching between Bots inside BotHub (P1-09)
+                          const nextSubTab = route.kind === "bot" ? lastBotSubTab : "chats";
+                          navigateAndCloseDrawer({ kind: "bot", botId: bot.id, subTab: nextSubTab });
+                        }}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          border: "none",
+                          background: "transparent",
+                          padding: "6px 6px 6px 3px",
+                          color: isBotRoute || isActiveSessionBot ? "var(--accent-primary)" : "var(--text-primary)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 6,
+                          fontSize: 13,
+                          fontWeight: isBotRoute ? 600 : isActiveSessionBot ? 550 : 450,
+                          cursor: "pointer",
+                          textAlign: "left",
+                        }}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                          <span className={`status-dot ${dotClass}`} />
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {bot.name}
+                          </span>
+                        </span>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                          {bNode && (
+                            <span style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
+                              {formatPlatformShort(bNode.platform)}
+                            </span>
+                          )}
+                          {botSess.length > 0 && (
+                            <span
+                              className={`ui-badge ${waitingCount > 0 ? "ui-badge-warn" : runningCount > 0 ? "ui-badge-accent" : ""}`}
+                              style={{ padding: "0 5px", fontSize: 10.5 }}
+                            >
+                              {botSess.length}
+                            </span>
+                          )}
+                        </span>
+                      </button>
+
+                      <div className="sidebar-row-actions">
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          style={{ height: 20, width: 20, padding: 0 }}
+                          title={`与 ${bot.name} 新建对话`}
+                          aria-label={`与 ${bot.name} 新建对话`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleCreateSessionForBot(bot.id);
+                          }}
+                        >
+                          <Plus size={12} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {isExpanded && botSess.length > 0 && (
+                      <div style={{ paddingLeft: 14, display: "flex", flexDirection: "column", gap: 1, marginTop: 1 }}>
+                        {botSess.slice(0, 5).map((bs) => renderSessionRow(bs))}
+                      </div>
+                    )}
+                  </div>
                 );
               })}
 
@@ -879,7 +1804,7 @@ export function App() {
           )}
         </div>
 
-        {/* PROJECTS 项目 Section */}
+        {/* PROJECTS 项目 Section (P1-15: no dead chevron on empty projects, show nodeOnline & session count) */}
         <div>
           <div
             style={{
@@ -926,37 +1851,41 @@ export function App() {
           {projectsExpanded && (
             <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
               {projects.map((proj) => {
-                const projSess = sessions.filter((s) => s.projectId === proj.id && s.status !== "closed");
+                const projSess = visibleSessions.filter((s) => s.projectId === proj.id);
                 const isProjActive = route.kind === "project" && route.projectId === proj.id;
                 const isExpanded = expandedProjectIds[proj.id] ?? projSess.length > 0;
                 const pNode = nodeById.get(proj.nodeId);
+                const nodeOnline = proj.nodeOnline ?? pNode?.status === "online";
+                const sessionCount = proj.activeSessionCount ?? projSess.length;
 
                 return (
                   <div key={proj.id}>
                     <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        borderRadius: 8,
-                        background: isProjActive ? "var(--bg-active)" : "transparent",
-                      }}
+                      className="sidebar-session-row"
+                      data-active={isProjActive}
+                      style={{ alignItems: "center" }}
                     >
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedProjectIds((prev) => ({ ...prev, [proj.id]: !isExpanded }))
-                        }
-                        style={{
-                          border: "none",
-                          background: "transparent",
-                          padding: "6px 2px 6px 6px",
-                          cursor: "pointer",
-                          color: "var(--text-faint)",
-                          display: "inline-flex",
-                        }}
-                      >
-                        {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                      </button>
+                      {projSess.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedProjectIds((prev) => ({ ...prev, [proj.id]: !isExpanded }))
+                          }
+                          style={{
+                            border: "none",
+                            background: "transparent",
+                            padding: "6px 2px 6px 5px",
+                            cursor: "pointer",
+                            color: "var(--text-faint)",
+                            display: "inline-flex",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                        </button>
+                      ) : (
+                        <span style={{ width: 14, flexShrink: 0 }} />
+                      )}
                       <button
                         type="button"
                         onClick={() => navigateAndCloseDrawer({ kind: "project", projectId: proj.id })}
@@ -978,49 +1907,49 @@ export function App() {
                         }}
                       >
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                          <FolderGit2 size={13} color="var(--accent-teal)" style={{ flexShrink: 0 }} />
+                          <FolderGit2
+                            size={13}
+                            color={nodeOnline ? "var(--accent-teal)" : "var(--text-faint)"}
+                            style={{ flexShrink: 0 }}
+                          />
                           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                             {proj.name}
                           </span>
                         </span>
-                        {pNode && (
-                          <span style={{ fontSize: 10.5, color: "var(--text-faint)", flexShrink: 0 }}>
-                            {formatPlatformShort(pNode.platform)}
-                          </span>
-                        )}
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                          {pNode && (
+                            <span style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
+                              {formatPlatformShort(pNode.platform)}
+                            </span>
+                          )}
+                          {sessionCount > 0 && (
+                            <span className="ui-badge" style={{ padding: "0 5px", fontSize: 10.5 }}>
+                              {sessionCount}
+                            </span>
+                          )}
+                        </span>
                       </button>
                     </div>
 
                     {isExpanded && projSess.length > 0 && (
-                      <div style={{ paddingLeft: 20, display: "flex", flexDirection: "column", gap: 1, marginTop: 1 }}>
+                      <div style={{ paddingLeft: 18, display: "flex", flexDirection: "column", gap: 1, marginTop: 1 }}>
                         {projSess.slice(0, 6).map((ps) => {
                           const active = route.kind === "session" && route.sessionId === ps.id;
                           return (
                             <button
                               key={ps.id}
                               type="button"
+                              className="sidebar-nav-item"
+                              data-active={active}
+                              style={{ padding: "5px 8px", fontSize: 12, justifyContent: "flex-start" }}
                               onClick={() => navigateAndCloseDrawer({ kind: "session", sessionId: ps.id })}
-                              style={{
-                                width: "100%",
-                                border: "none",
-                                borderRadius: 7,
-                                padding: "5px 8px",
-                                background: active ? "var(--bg-active)" : "transparent",
-                                color: active ? "var(--accent-primary)" : "var(--text-secondary)",
-                                display: "flex",
-                                alignItems: "center",
-                                gap: 6,
-                                fontSize: 12,
-                                cursor: "pointer",
-                                textAlign: "left",
-                              }}
                             >
                               <GitBranch size={11} style={{ flexShrink: 0 }} />
                               <span
                                 className="mono"
                                 style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
                               >
-                                {ps.branchName || ps.title || ps.id.slice(0, 8)}
+                                {ps.branchName || getSessionDisplayTitle(ps)}
                               </span>
                             </button>
                           );
@@ -1055,24 +1984,43 @@ export function App() {
           flexShrink: 0,
         }}
       >
-        {isInsecureRemoteHttp(hubUrl) && (
+        {/* P1-04: Dismissible warning ONLY for public_http — ZERO permanent orange bar for RFC1918 LAN / Tailscale */}
+        {showPublicHttpWarning && (
           <div
             style={{
-              padding: "4px 8px",
+              padding: "4px 6px 4px 8px",
               borderRadius: 7,
               background: "var(--status-warn-bg)",
               color: "var(--status-warn)",
               fontSize: 11,
               display: "flex",
               alignItems: "center",
+              justifyContent: "space-between",
               gap: 5,
             }}
-            title="当前为远端明文 HTTP 连接；跨公网建议启用 Tailscale 或 HTTPS 反代"
+            title="当前为公网明文 HTTP 连接；建议启用 HTTPS 反代或 Tailscale"
           >
-            <AlertTriangle size={11} style={{ flexShrink: 0 }} />
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              明文 HTTP 连接
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+              <AlertTriangle size={11} style={{ flexShrink: 0 }} />
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                公网明文 HTTP
+              </span>
             </span>
+            <button
+              type="button"
+              aria-label="关闭明文警告"
+              onClick={() => setHttpWarningDismissedFor(hubUrl)}
+              style={{
+                border: "none",
+                background: "transparent",
+                color: "inherit",
+                cursor: "pointer",
+                padding: 1,
+                display: "inline-flex",
+              }}
+            >
+              <X size={11} />
+            </button>
           </div>
         )}
 
@@ -1116,9 +2064,16 @@ export function App() {
               background: route.kind === "nodes" ? "var(--bg-active)" : undefined,
               color: route.kind === "nodes" ? "var(--accent-primary)" : undefined,
             }}
+            title={
+              hubNetworkKind === "private_lan"
+                ? `局域网直连 · ${hubUrl}`
+                : `Hub 地址 · ${hubUrl}`
+            }
             onClick={() => navigateAndCloseDrawer({ kind: "nodes" })}
           >
-            <span className={`status-dot ${wsConnected && onlineNodes > 0 ? "online" : wsConnected ? "warn" : "danger"}`} />
+            <span
+              className={`status-dot ${wsConnected && onlineNodes > 0 ? "online" : wsConnected ? "warn" : "danger"}`}
+            />
             <Server size={12} />
             <span>
               {onlineNodes}/{nodes.length} 节点在线
@@ -1134,7 +2089,7 @@ export function App() {
               color: route.kind === "settings" ? "var(--accent-primary)" : undefined,
             }}
             onClick={() => navigateAndCloseDrawer({ kind: "settings" })}
-            title="系统设置与全局规则"
+            title={`系统设置与全局规则 (${formatShortcut(",")})`}
           >
             <Settings size={13} />
           </button>
@@ -1145,20 +2100,22 @@ export function App() {
 
   // Center Stage renderer
   const centerStage = (
-    <main style={{ height: "100%", width: "100%", display: "flex", flexDirection: "column", minWidth: 0, overflow: "hidden" }}>
-      {/* Mobile Header Bar */}
+    <main
+      style={{
+        height: "100%",
+        width: "100%",
+        display: "flex",
+        flexDirection: "column",
+        minWidth: 0,
+        overflow: "hidden",
+        background: "var(--bg-canvas)",
+      }}
+    >
+      {/* Mobile Header Bar (48px unified height) */}
       {isMobileViewport && (
         <div
-          style={{
-            height: 46,
-            padding: "0 12px",
-            borderBottom: "1px solid var(--border-hairline)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            background: "var(--bg-sidebar)",
-            flexShrink: 0,
-          }}
+          className="nous-topbar"
+          style={{ background: "var(--bg-sidebar)" }}
         >
           <button
             type="button"
@@ -1169,26 +2126,25 @@ export function App() {
             <span style={{ fontWeight: 650 }}>Nous</span>
           </button>
           <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-            <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" onClick={() => setCmdkOpen(true)}>
+            <button
+              type="button"
+              className="ui-btn ui-btn-ghost ui-btn-xs"
+              onClick={() => setCmdkOpen(true)}
+              aria-label="搜索"
+            >
               <Search size={14} />
             </button>
             <button
               type="button"
               className="ui-btn ui-btn-ghost ui-btn-xs"
-              onClick={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+              onClick={toggleLightDarkTheme}
+              aria-label="切换主题"
             >
-              {theme === "light" ? <Moon size={14} /> : <Sun size={14} />}
+              {resolvedTheme === "light" ? <Moon size={14} /> : <Sun size={14} />}
             </button>
           </div>
         </div>
       )}
-
-      {/* Optional Auto-Update Banner */}
-      <UpdateBanner
-        checkRequestTick={updateCheckTick}
-        currentVersion={desktopInfo?.tauriVersion}
-        updaterEndpoint={desktopInfo?.updaterEndpoint}
-      />
 
       {/* Active Route View */}
       <div style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
@@ -1197,15 +2153,29 @@ export function App() {
             hubUrl={hubUrl}
             inbox={inbox}
             bots={bots}
-            onOpenSession={(sid) => setRoute({ kind: "session", sessionId: sid })}
+            sessions={visibleSessions}
+            theme={resolvedTheme}
+            onOpenSession={(sid) => {
+              setHighlightTurnIndex(null);
+              setRoute({ kind: "session", sessionId: sid });
+            }}
             onOpenNodes={() => setRoute({ kind: "nodes" })}
-            onRefresh={() => void refreshAll()}
+            onOpenObservatory={() => setRoute({ kind: "observatory" })}
+            onCreateNewChat={
+              bots[0] ? () => void handleCreateSessionForBot(bots[0]!.id) : undefined
+            }
+            onRefresh={() => {
+              void refreshInbox();
+              void refreshSessions();
+            }}
           />
         )}
 
         {route.kind === "session" && activeSession && (
           <ConversationStage
+            key={activeSession.id}
             hubUrl={hubUrl}
+            theme={resolvedTheme}
             session={activeSession}
             bot={activeBot}
             node={nodeById.get(activeSession.nodeId) ?? null}
@@ -1216,10 +2186,47 @@ export function App() {
             liveText={liveTextBySession[activeSession.id] ?? ""}
             liveThinking={liveThinkingBySession[activeSession.id] ?? ""}
             eventTick={eventTick}
-            onRefresh={() => void refreshAll()}
-            onOpenInspector={(tab, ctx) => openInspector(tab, ctx)}
-            onCreateNewSessionForBot={(bid) => void handleCreateSessionForBot(bid)}
+            highlightTurnIndex={highlightTurnIndex}
+            onClearHighlightTurn={() => setHighlightTurnIndex(null)}
+            onOpenBot={(bid: string, subTab?: BotHubSubTab) => {
+              const targetTab = subTab ?? "chats";
+              setLastBotSubTab(targetTab);
+              setRoute({ kind: "bot", botId: bid, subTab: targetTab });
+            }}
+            onOpenSession={(sid: string) => {
+              setHighlightTurnIndex(null);
+              setRoute({ kind: "session", sessionId: sid });
+            }}
+            onRefresh={() => {
+              void refreshSessions();
+              void refreshInbox();
+            }}
+            onOpenInspector={(tab: InspectorTab, ctx?: InspectorOpenContext) => openInspector(tab, ctx)}
+            onCreateNewSessionForBot={(bid: string) => void handleCreateSessionForBot(bid)}
           />
+        )}
+
+        {route.kind === "session" && !activeSession && (
+          <div
+            style={{
+              height: "100%",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 10,
+              color: "var(--text-muted)",
+            }}
+          >
+            <div>该会话已删除或已归档</div>
+            <button
+              type="button"
+              className="ui-btn ui-btn-sm"
+              onClick={() => setRoute({ kind: "inbox" })}
+            >
+              返回待你处理
+            </button>
+          </div>
         )}
 
         {route.kind === "bot" && activeBot && (
@@ -1229,24 +2236,53 @@ export function App() {
             nodes={nodes}
             sessions={sessions}
             cronJobs={cronJobs}
-            theme={theme}
-            initialTab={route.subTab}
-            onOpenSession={(sid) => setRoute({ kind: "session", sessionId: sid })}
+            theme={resolvedTheme}
+            initialTab={route.subTab ?? lastBotSubTab}
+            onSubTabChange={(nextTab: BotHubSubTab) => {
+              setLastBotSubTab(nextTab);
+              setRoute((prev) =>
+                prev.kind === "bot" ? { ...prev, subTab: nextTab } : prev,
+              );
+            }}
+            onBotDeleted={() => {
+              setRoute({ kind: "inbox" });
+              void refreshAll();
+            }}
+            onOpenSession={(sid: string) => {
+              setHighlightTurnIndex(null);
+              setRoute({ kind: "session", sessionId: sid });
+            }}
             onCreateSession={handleCreateSessionForBot}
-            onRefresh={() => void refreshAll()}
+            onRefresh={() => {
+              void refreshBots();
+              void refreshSessions();
+              void refreshObservatory();
+            }}
           />
         )}
 
         {route.kind === "project" && activeProject && (
           <ProjectView
+            key={activeProject.id}
             hubUrl={hubUrl}
+            theme={resolvedTheme}
             project={activeProject}
             nodes={nodes}
             bots={bots}
             sessions={sessions}
-            onOpenSession={(sid) => setRoute({ kind: "session", sessionId: sid })}
-            onProjectDeleted={() => setRoute({ kind: "inbox" })}
-            onRefresh={() => void refreshAll()}
+            onOpenSession={(sid: string) => {
+              setHighlightTurnIndex(null);
+              setRoute({ kind: "session", sessionId: sid });
+            }}
+            onOpenInspector={(tab: InspectorTab, ctx?: InspectorOpenContext) => openInspector(tab, ctx)}
+            onProjectDeleted={() => {
+              setRoute({ kind: "inbox" });
+              void refreshProjects();
+            }}
+            onRefresh={() => {
+              void refreshProjects();
+              void refreshSessions();
+            }}
           />
         )}
 
@@ -1256,6 +2292,8 @@ export function App() {
             nodes={nodes}
             projects={projects}
             onOpenTerminalForNode={(nid) => openInspector("terminal", { nodeId: nid })}
+            onOpenProject={(pid) => setRoute({ kind: "project", projectId: pid })}
+            onRefreshNodes={() => void refreshNodes()}
           />
         )}
 
@@ -1268,7 +2306,10 @@ export function App() {
             drafts={drafts}
             cronJobs={cronJobs}
             bots={bots}
-            onRefresh={() => void refreshAll()}
+            onRefresh={() => {
+              void refreshObservatory();
+              void refreshInbox();
+            }}
           />
         )}
 
@@ -1276,16 +2317,22 @@ export function App() {
           <SettingsView
             hubUrl={hubUrl}
             activeProfile={activeProfile}
-            theme={theme}
+            themePreference={themePref}
+            resolvedTheme={resolvedTheme}
             isDesktop={isTauriDesktop()}
             localProfiles={localProfiles}
-            onChangeTheme={setTheme}
+            savedHubs={savedHubs}
+            onChangeThemePreference={setThemePref}
             onUpdateHubUrl={(u) => {
               savePersistedHubUrl(u);
               setHubUrl(u);
+              setSavedHubs(saveSavedHub({ name: deriveHubDisplayName(u), hubUrl: u }));
               void refreshAll(u);
             }}
             onConnectLocalProfile={handleConnectLocalProfile}
+            onConnectSavedHub={handleConnectSavedHub}
+            onSaveHubBookmark={(name, url) => setSavedHubs(saveSavedHub({ name, hubUrl: url }))}
+            onRemoveHubBookmark={(id) => setSavedHubs(removeSavedHub(id))}
             onDisconnect={handleDisconnect}
             onCheckUpdates={() => setUpdateCheckTick((t) => t + 1)}
           />
@@ -1297,7 +2344,7 @@ export function App() {
   const rightInspectorEl = (
     <RightInspector
       hubUrl={hubUrl}
-      theme={theme}
+      theme={resolvedTheme}
       tab={inspectorTab}
       onChangeTab={setInspectorTab}
       maximized={inspectorMaximized}
@@ -1309,85 +2356,245 @@ export function App() {
       session={activeSession}
       bot={activeBot}
       node={activeNode}
+      project={activeProject}
       nodes={nodes}
       bots={bots}
+      eventTick={eventTick}
       childSessions={childSessionsForActive}
       activeChildSessionId={inspectorChildSessionId}
       onSelectChildSession={setInspectorChildSessionId}
       onPromoteChildToMain={(sid) => {
+        setHighlightTurnIndex(null);
         setRoute({ kind: "session", sessionId: sid });
         setInspectorOpen(false);
       }}
       initialDiffRange={inspectorDiffRange}
+      initialWorktreePath={inspectorWorktreePath}
+      initialDiffMode={inspectorDiffMode}
       onEditBotKnowledge={(bid) => {
+        setLastBotSubTab("knowledge");
         setRoute({ kind: "bot", botId: bid, subTab: "knowledge" });
         setInspectorOpen(false);
       }}
-      onRefresh={() => void refreshAll()}
+      onRefresh={() => {
+        void refreshSessions();
+        void refreshInbox();
+      }}
     />
   );
 
-  return (
-    <div style={{ height: "100%", width: "100%", overflow: "hidden", position: "relative" }}>
-      <Toaster position="bottom-right" theme={theme} richColors />
-
-      {/* Desktop 3-Pane Resizable Workbench vs Mobile Drawer Layout */}
-      {isMobileViewport ? (
-        <div style={{ height: "100%", width: "100%", display: "flex", flexDirection: "column" }}>
-          {inspectorOpen ? rightInspectorEl : centerStage}
-          {mobileDrawerOpen && (
-            <div
+  // Persistent slim left rail when desktop sidebar is hidden via Cmd/Ctrl+B (P1-02)
+  const collapsedSidebarRail = !isMobileViewport && sidebarHidden && !inspectorMaximized && (
+    <div
+      style={{
+        width: 44,
+        flexShrink: 0,
+        height: "100%",
+        background: "var(--bg-sidebar)",
+        borderRight: "1px solid var(--border-hairline)",
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        justifyContent: "space-between",
+        paddingTop: isMacOverlay ? 42 : 10,
+        paddingBottom: 10,
+        gap: 8,
+      }}
+    >
+      <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6 }}>
+        <button
+          id="sidebar-expand-btn"
+          type="button"
+          className="ui-btn ui-btn-ghost ui-btn-xs"
+          style={{ width: 30, height: 30, padding: 0 }}
+          onClick={() => setSidebarHidden(false)}
+          title={`展开侧边栏 (${formatShortcut("B")})`}
+          aria-label="展开侧边栏"
+        >
+          <PanelLeftOpen size={15} />
+        </button>
+        <button
+          type="button"
+          className="ui-btn ui-btn-ghost ui-btn-xs"
+          style={{ width: 30, height: 30, padding: 0 }}
+          onClick={() => setCmdkOpen(true)}
+          title={`搜索 / 快捷命令 (${formatShortcut("K")})`}
+          aria-label="搜索"
+        >
+          <Search size={14} />
+        </button>
+        <button
+          type="button"
+          className="ui-btn ui-btn-ghost ui-btn-xs"
+          style={{
+            width: 30,
+            height: 30,
+            padding: 0,
+            position: "relative",
+            background: route.kind === "inbox" ? "var(--bg-active)" : undefined,
+            color: route.kind === "inbox" ? "var(--accent-primary)" : undefined,
+          }}
+          onClick={() => navigateAndCloseDrawer({ kind: "inbox" })}
+          title="待你处理"
+          aria-label="待你处理"
+        >
+          <Inbox size={14} />
+          {inboxBadgeCount > 0 && (
+            <span
               style={{
-                position: "fixed",
-                inset: 0,
-                zIndex: 50,
-                background: "rgba(15, 23, 42, 0.4)",
-                display: "flex",
+                position: "absolute",
+                top: 4,
+                right: 4,
+                width: 6,
+                height: 6,
+                borderRadius: 999,
+                background: "var(--status-danger)",
               }}
-              onClick={(e) => {
-                if (e.target === e.currentTarget) setMobileDrawerOpen(false);
-              }}
-            >
-              <div style={{ width: "min(280px, 84vw)", height: "100%", boxShadow: "var(--shadow-md)" }}>
-                {sidebarContent}
-              </div>
-            </div>
+            />
           )}
-        </div>
-      ) : (
-        <Group orientation="horizontal" style={{ height: "100%", width: "100%" }}>
-          {!sidebarHidden && !inspectorMaximized && (
-            <>
-              <Panel id="sidebar" defaultSize={256} minSize={205} maxSize={360}>
-                {sidebarContent}
-              </Panel>
-              <Separator className="cockpit-separator" />
-            </>
-          )}
+        </button>
+      </div>
 
-          {!inspectorMaximized && (
-            <Panel id="center" minSize={380}>
-              {centerStage}
-            </Panel>
-          )}
+      <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6 }}>
+        <button
+          type="button"
+          className="ui-btn ui-btn-ghost ui-btn-xs"
+          style={{ width: 30, height: 30, padding: 0 }}
+          onClick={toggleInspectorSmart}
+          title={`检查器 (${inspectorShortcutLabel()})`}
+          aria-label="切换右侧检查器"
+        >
+          <GitBranch size={14} />
+        </button>
+        <button
+          type="button"
+          className="ui-btn ui-btn-ghost ui-btn-xs"
+          style={{ width: 30, height: 30, padding: 0 }}
+          onClick={() => navigateAndCloseDrawer({ kind: "settings" })}
+          title={`系统设置 (${formatShortcut(",")})`}
+          aria-label="系统设置"
+        >
+          <Settings size={14} />
+        </button>
+      </div>
+    </div>
+  );
 
-          {inspectorOpen && (
-            <>
-              {!inspectorMaximized && <Separator className="cockpit-separator" />}
-              <Panel
-                id="inspector"
-                defaultSize={inspectorMaximized ? "100%" : 460}
-                minSize={320}
-                maxSize={inspectorMaximized ? "100%" : "68%"}
+  return (
+    <div
+      style={{
+        height: "100%",
+        width: "100%",
+        overflow: "hidden",
+        position: "relative",
+        display: "flex",
+        flexDirection: "column",
+      }}
+    >
+      <Toaster position="bottom-right" theme={resolvedTheme} richColors />
+
+      {/* Hoisted UpdateBanner OUTSIDE responsive branch so resizing NEVER remounts it (P0-15) */}
+      <UpdateBanner
+        checkRequestTick={updateCheckTick}
+        hubUrl={hubUrl}
+        currentVersion={desktopInfo?.tauriVersion}
+        updaterEndpoint={desktopInfo?.updaterEndpoint}
+      />
+
+      {/* Main Workbench Area */}
+      <div style={{ flex: 1, minHeight: 0, width: "100%", display: "flex", overflow: "hidden", position: "relative" }}>
+        {isMobileViewport ? (
+          <div style={{ height: "100%", width: "100%", display: "flex", flexDirection: "column" }}>
+            {inspectorOpen ? rightInspectorEl : centerStage}
+            {mobileDrawerOpen && (
+              <div
+                style={{
+                  position: "fixed",
+                  inset: 0,
+                  zIndex: 50,
+                  background: "rgba(15, 23, 42, 0.42)",
+                  display: "flex",
+                }}
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) setMobileDrawerOpen(false);
+                }}
               >
-                {rightInspectorEl}
-              </Panel>
-            </>
-          )}
-        </Group>
-      )}
+                <div style={{ width: "min(288px, 84vw)", height: "100%", boxShadow: "var(--shadow-md)" }}>
+                  {sidebarContent}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+          <>
+            {collapsedSidebarRail}
+            <Group orientation="horizontal" style={{ height: "100%", flex: 1, minWidth: 0 }}>
+              {!sidebarHidden && !inspectorMaximized && (
+                <>
+                  <Panel
+                    id="sidebar"
+                    defaultSize={Math.max(isMacOverlay ? 248 : 228, savedPanelSizes.sidebarPx ?? 256)}
+                    minSize={isMacOverlay ? 248 : 228}
+                    maxSize={360}
+                    onResize={(s) => {
+                      if (s.inPixels >= 224) {
+                        savePanelSizePrefs({ sidebarPx: Math.round(s.inPixels) });
+                      }
+                    }}
+                  >
+                    {sidebarContent}
+                  </Panel>
+                  <Separator className="cockpit-separator" />
+                </>
+              )}
 
-      {/* Cmd+K Global Command Palette */}
+              {!inspectorMaximized && (
+                <Panel id="center" minSize={isNarrowDesktop ? 360 : 480}>
+                  {centerStage}
+                </Panel>
+              )}
+
+              {/* Wide desktop (>= 1160px) docked Inspector panel */}
+              {inspectorOpen && (!isNarrowDesktop || inspectorMaximized) && (
+                <>
+                  {!inspectorMaximized && <Separator className="cockpit-separator" />}
+                  <Panel
+                    id="inspector"
+                    defaultSize={inspectorMaximized ? "100%" : (savedPanelSizes.inspectorPx ?? 460)}
+                    minSize={320}
+                    maxSize={inspectorMaximized ? "100%" : "62%"}
+                    onResize={(s) => {
+                      if (!inspectorMaximized && s.inPixels >= 320) {
+                        savePanelSizePrefs({ inspectorPx: Math.round(s.inPixels) });
+                      }
+                    }}
+                  >
+                    {rightInspectorEl}
+                  </Panel>
+                </>
+              )}
+            </Group>
+
+            {/* Narrow desktop (900px..1159px, e.g. 920×620 macOS min window) overlay Inspector drawer (P0-05) */}
+            {inspectorOpen && isNarrowDesktop && !inspectorMaximized && (
+              <>
+                <div
+                  className="nous-inspector-backdrop"
+                  onClick={() => {
+                    setInspectorOpen(false);
+                    setInspectorMaximized(false);
+                  }}
+                />
+                <div className="nous-inspector-overlay" role="dialog" aria-label="右侧检查器">
+                  {rightInspectorEl}
+                </div>
+              </>
+            )}
+          </>
+        )}
+      </div>
+
+      {/* Global Command Palette */}
       <CommandPalette
         open={cmdkOpen}
         onOpenChange={setCmdkOpen}
@@ -1395,13 +2602,22 @@ export function App() {
         bots={bots}
         projects={projects}
         sessions={sessions}
-        theme={theme}
+        theme={resolvedTheme}
         inboxCount={inboxBadgeCount}
-        onSelectSession={(sid) => navigateAndCloseDrawer({ kind: "session", sessionId: sid })}
-        onSelectBot={(bid) => navigateAndCloseDrawer({ kind: "bot", botId: bid, subTab: "chats" })}
+        onSelectSession={(sid, turnIndex) => {
+          setHighlightTurnIndex(typeof turnIndex === "number" ? turnIndex : null);
+          navigateAndCloseDrawer({ kind: "session", sessionId: sid });
+        }}
+        onSelectBot={(bid) =>
+          navigateAndCloseDrawer({
+            kind: "bot",
+            botId: bid,
+            subTab: route.kind === "bot" ? lastBotSubTab : "chats",
+          })
+        }
         onSelectProject={(pid) => navigateAndCloseDrawer({ kind: "project", projectId: pid })}
         onNavigate={(view) => navigateAndCloseDrawer({ kind: view })}
-        onToggleTheme={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+        onToggleTheme={toggleLightDarkTheme}
       />
 
       {/* Creation Modals */}
@@ -1411,7 +2627,8 @@ export function App() {
         hubUrl={hubUrl}
         nodes={nodes}
         onCreated={(bot) => {
-          void refreshAll();
+          void refreshBots();
+          setLastBotSubTab("chats");
           setRoute({ kind: "bot", botId: bot.id, subTab: "chats" });
         }}
       />
@@ -1422,7 +2639,7 @@ export function App() {
         nodes={nodes}
         bots={bots}
         onCreated={(proj) => {
-          void refreshAll();
+          void refreshProjects();
           setRoute({ kind: "project", projectId: proj.id });
         }}
       />

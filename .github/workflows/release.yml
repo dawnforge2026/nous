@@ -97,13 +97,66 @@ jobs:
             pnpm --filter @nous/desktop-tauri exec tauri build --target "$target" --bundles "${{ matrix.bundles }}"
           done
 
+      - name: Configure optional Windows Authenticode signing
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_SIGN_CERT_BASE64: ${{ secrets.WINDOWS_SIGN_CERT_BASE64 }}
+          WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
+          WINDOWS_SIGN_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGN_TIMESTAMP_URL }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_BASE64)) {
+            Write-Host "WINDOWS_SIGN_CERT_BASE64 not configured; building unsigned Windows installers."
+            exit 0
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "nous-codesign.pfx"
+          $confPath = Join-Path $env:RUNNER_TEMP "tauri.windows-sign.conf.json"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGN_CERT_BASE64.Trim()))
+          try {
+            if ([string]::IsNullOrEmpty($env:WINDOWS_SIGN_CERT_PASSWORD)) {
+              $imported = @(Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My)
+            } else {
+              $securePwd = ConvertTo-SecureString -String $env:WINDOWS_SIGN_CERT_PASSWORD -AsPlainText -Force
+              $imported = @(Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $securePwd)
+            }
+          } finally {
+            Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+          $cert = $imported | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
+          if (-not $cert) { $cert = $imported | Select-Object -First 1 }
+          if (-not $cert -or [string]::IsNullOrWhiteSpace($cert.Thumbprint)) {
+            throw "Failed to resolve Authenticode signing certificate thumbprint from WINDOWS_SIGN_CERT_BASE64."
+          }
+          $timestampUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_TIMESTAMP_URL)) { "http://timestamp.digicert.com" } else { $env:WINDOWS_SIGN_TIMESTAMP_URL.Trim() }
+          $signConfig = @{ bundle = @{ windows = @{ certificateThumbprint = $cert.Thumbprint; digestAlgorithm = "sha256"; timestampUrl = $timestampUrl; tsp = $true } } } | ConvertTo-Json -Depth 5
+          Set-Content -LiteralPath $confPath -Value $signConfig -Encoding utf8NoBOM
+          "NOUS_WINDOWS_SIGN_CONFIG=$confPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
+          "NOUS_WINDOWS_SIGN_THUMBPRINT=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
+          Write-Host "Configured Windows Authenticode signing via CurrentUser certificate store."
+
       - name: Build Tauri v2 desktop installers (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
-        run: pnpm --filter @nous/desktop-tauri exec tauri build --target ${{ matrix.rust_targets }} --bundles ${{ matrix.bundles }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:NOUS_WINDOWS_SIGN_CONFIG) -and (Test-Path -LiteralPath $env:NOUS_WINDOWS_SIGN_CONFIG)) {
+            pnpm --filter @nous/desktop-tauri exec tauri build --target ${{ matrix.rust_targets }} --bundles ${{ matrix.bundles }} --config "$env:NOUS_WINDOWS_SIGN_CONFIG"
+          } else {
+            pnpm --filter @nous/desktop-tauri exec tauri build --target ${{ matrix.rust_targets }} --bundles ${{ matrix.bundles }}
+          }
+
+      - name: Cleanup optional Windows Authenticode signing state
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:NOUS_WINDOWS_SIGN_CONFIG)) {
+            Remove-Item -LiteralPath $env:NOUS_WINDOWS_SIGN_CONFIG -Force -ErrorAction SilentlyContinue
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:NOUS_WINDOWS_SIGN_THUMBPRINT)) {
+            Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($env:NOUS_WINDOWS_SIGN_THUMBPRINT)" -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Collect desktop artifacts (Unix)
         if: runner.os != 'Windows'
