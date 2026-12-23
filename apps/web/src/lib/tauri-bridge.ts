@@ -6,12 +6,25 @@
 
 export type TrayLampStatus = "online" | "degraded" | "offline";
 
+export interface LocalProfileSummary {
+  profile: string;
+  hubUrl: string;
+  hasToken: boolean;
+}
+
+export interface LocalProfileCredentials {
+  profile: string;
+  hubUrl: string;
+  apiToken: string | null;
+}
+
 export interface DesktopRuntimeInfo {
   platform: string;
   profile: string;
   tauriVersion: string;
   hubUrl: string;
   updaterEndpoint?: string | null;
+  availableProfiles?: LocalProfileSummary[];
 }
 
 interface TauriInternals {
@@ -33,6 +46,26 @@ export async function getDesktopRuntimeInfo(): Promise<DesktopRuntimeInfo | null
   if (!internals?.invoke) return null;
   try {
     return await internals.invoke<DesktopRuntimeInfo>("get_desktop_info");
+  } catch {
+    return null;
+  }
+}
+
+export async function listLocalProfiles(): Promise<LocalProfileSummary[]> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return [];
+  try {
+    return await internals.invoke<LocalProfileSummary[]>("list_local_profiles");
+  } catch {
+    return [];
+  }
+}
+
+export async function getLocalProfileCredentials(profile: string): Promise<LocalProfileCredentials | null> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return null;
+  try {
+    return await internals.invoke<LocalProfileCredentials>("get_local_profile_credentials", { profile });
   } catch {
     return null;
   }

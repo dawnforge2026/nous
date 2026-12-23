@@ -6,7 +6,11 @@ export class KnowledgeGuardError extends Error {
       | "INVARIANT_MISSING_VERIFIED_AT"
       | "INVALID_SKILL_FRONTMATTER"
       | "INVALID_SKILL_NAME"
-      | "SECRET_DETECTED",
+      | "SECRET_DETECTED"
+      | "INVALID_KNOWLEDGE_PATH"
+      | "GLOBAL_EDIT_CONFIRM_REQUIRED"
+      | "PROTECTED_KNOWLEDGE_FILE"
+      | "KNOWLEDGE_FILE_NOT_FOUND",
     message: string,
   ) {
     super(message);

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { Command } from "commander";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -897,6 +898,167 @@ export function buildCli(): Command {
       if (opts.ref) params.set("reference", opts.ref);
       const qs = params.toString() ? `?${params.toString()}` : "";
       printOut(await hubApi(`/api/v1/knowledge/skills/${encodeURIComponent(name)}${qs}`), g.json);
+    });
+  knowledgeCmd
+    .command("tree")
+    .option("--bot <botId>", "List editable knowledge tree for a specific Bot (or global when omitted)")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const path = opts.bot
+        ? `/api/v1/bots/${encodeURIComponent(opts.bot)}/knowledge/tree`
+        : "/api/v1/knowledge/tree";
+      printOut(await hubApi(path), g.json);
+    });
+  knowledgeCmd
+    .command("read")
+    .option("--bot <botId>", "Read knowledge file scoped to a specific Bot")
+    .requiredOption("--path <relPath>", "Relative markdown path (e.g. SOUL.md, bots/<slug>/SOUL.md, global/INVARIANTS.md)")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const base = opts.bot
+        ? `/api/v1/bots/${encodeURIComponent(opts.bot)}/knowledge/file`
+        : "/api/v1/knowledge/file";
+      printOut(await hubApi(`${base}?path=${encodeURIComponent(opts.path)}`), g.json);
+    });
+  knowledgeCmd
+    .command("write")
+    .option("--bot <botId>", "Write knowledge file scoped to a specific Bot")
+    .requiredOption("--path <relPath>", "Relative markdown path")
+    .option("--content <markdown>", "Inline markdown content")
+    .option("--file <absPath>", "Read markdown content from a local file")
+    .option("--message <commitMsg>", "Optional Git commit message")
+    .option("--confirm-global", "Explicitly confirm editing a global knowledge file", false)
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const content =
+        typeof opts.file === "string" ? readFileSync(opts.file, "utf-8") : String(opts.content ?? "");
+      const base = opts.bot
+        ? `/api/v1/bots/${encodeURIComponent(opts.bot)}/knowledge/file`
+        : "/api/v1/knowledge/file";
+      printOut(
+        await hubApi(base, {
+          method: "PUT",
+          body: JSON.stringify({
+            path: opts.path,
+            content,
+            ...(opts.message ? { commitMessage: opts.message } : {}),
+            ...(opts.confirmGlobal ? { confirmGlobal: true } : {}),
+          }),
+        }),
+        g.json,
+      );
+    });
+  knowledgeCmd
+    .command("delete")
+    .option("--bot <botId>", "Delete skill file scoped to a specific Bot")
+    .requiredOption("--path <relPath>", "Relative markdown path under skills/")
+    .option("--confirm-global", "Explicitly confirm deleting a global skill file", false)
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const base = opts.bot
+        ? `/api/v1/bots/${encodeURIComponent(opts.bot)}/knowledge/file`
+        : "/api/v1/knowledge/file";
+      const qs = new URLSearchParams({
+        path: opts.path,
+        ...(opts.confirmGlobal ? { confirmGlobal: "true" } : {}),
+      }).toString();
+      printOut(await hubApi(`${base}?${qs}`, { method: "DELETE" }), g.json);
+    });
+  knowledgeCmd
+    .command("revert <commitOid>")
+    .action(async (commitOid: string) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi("/api/v1/knowledge/revert", {
+          method: "POST",
+          body: JSON.stringify({ commitOid }),
+        }),
+        g.json,
+      );
+    });
+
+  program
+    .command("inbox")
+    .description("View unified Needs You inbox (L2 approvals, knowledge drafts, offline nodes, failed jobs)")
+    .action(async () => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(await hubApi("/api/v1/inbox"), g.json);
+    });
+
+  const projectsCmd = program.command("projects").description("Manage registered Git projects and one-click worktree sessions");
+  projectsCmd.command("list").action(async () => {
+    const g = program.opts<{ hub: string; json: boolean }>();
+    printOut(await hubApi("/api/v1/projects"), g.json);
+  });
+  projectsCmd
+    .command("add")
+    .requiredOption("--name <name>", "Project display name")
+    .requiredOption("--node <nodeId>", "Node hosting the repository")
+    .requiredOption("--repo <absPath>", "Absolute Git repository path on target node")
+    .option("--branch <branch>", "Default base branch", "main")
+    .option("--bot <botId>", "Default Bot ID for this project")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi("/api/v1/projects", {
+          method: "POST",
+          body: JSON.stringify({
+            name: opts.name,
+            nodeId: opts.node,
+            repoPath: normalizeRemotePathInput(opts.repo),
+            defaultBranch: opts.branch,
+            ...(opts.bot ? { defaultBotId: opts.bot } : {}),
+          }),
+        }),
+        g.json,
+      );
+    });
+  projectsCmd
+    .command("update <projectId>")
+    .option("--name <name>")
+    .option("--branch <branch>")
+    .option("--bot <botId>")
+    .action(async (projectId: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/projects/${encodeURIComponent(projectId)}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            ...(opts.name ? { name: opts.name } : {}),
+            ...(opts.branch ? { defaultBranch: opts.branch } : {}),
+            ...(opts.bot !== undefined ? { defaultBotId: opts.bot || null } : {}),
+          }),
+        }),
+        g.json,
+      );
+    });
+  projectsCmd.command("delete <projectId>").action(async (projectId: string) => {
+    const g = program.opts<{ hub: string; json: boolean }>();
+    printOut(await hubApi(`/api/v1/projects/${encodeURIComponent(projectId)}`, { method: "DELETE" }), g.json);
+  });
+  projectsCmd
+    .command("session <projectId>")
+    .option("--mode <mode>", "new_worktree|main_checkout", "new_worktree")
+    .option("--bot <botId>", "Bot ID override")
+    .option("--branch <branch>", "Branch name for new worktree")
+    .option("--base <ref>", "Base branch/ref")
+    .option("--title <title>", "Human-readable session title")
+    .action(async (projectId: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/projects/${encodeURIComponent(projectId)}/sessions`, {
+          method: "POST",
+          body: JSON.stringify({
+            mode: opts.mode,
+            ...(opts.bot ? { botId: opts.bot } : {}),
+            ...(opts.branch ? { branch: opts.branch } : {}),
+            ...(opts.base ? { baseRef: opts.base } : {}),
+            ...(opts.title ? { title: opts.title } : {}),
+            source: "cli",
+          }),
+        }),
+        g.json,
+      );
     });
 
   const draftsCmd = program.command("drafts").description("Review and promote self-distilled knowledge drafts");

@@ -1,4 +1,4 @@
-export const CLI_VERSION = "0.5.4";
+export const CLI_VERSION = "0.6.0";
 
 export const CLI_SKILLS_MANUAL = `# Nous Agent OS CLI Skill Manual (v${CLI_VERSION})
 
@@ -21,13 +21,17 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous all-in-one --profile home --web-dist apps/web/dist [--public-base-url <url>]\` — Start Hub + local Node Agent + Web PWA together.
 - \`nous hub start --profile work --web-dist apps/web/dist [--public-base-url <url>]\` / \`nous node start --profile work [--enroll-token <token>]\`.
 
-## Sessions, Bots, Approvals & Execution
+## Sessions, Bots, Projects, Inbox & Execution
 
+- \`nous inbox --json\` — Unified Needs You inbox (pending L2 approvals, proposed knowledge drafts, offline nodes, failed jobs).
 - \`nous nodes list --json\` / \`nous nodes enroll-token [--ttl 900] [--max-uses 1] --json\` / \`nous bots list --json\`
 - \`nous bots create --name dev --node node-local --provider codex-acp --model gpt-5-codex --home ~/.nous/bots/dev [--acp-policy auto_l1|strict_ask|bypass] --json\`
 - \`nous bots update <idOrName> [--model <model>] [--effort <effort>] [--node <nodeId>] [--policy L0|L1|L2] [--acp-policy auto_l1|strict_ask|bypass|clear] [--skills <csv>] --json\`
+- \`nous projects list --json\` / \`nous projects add --name <name> --node <nodeId> --repo <absPath> [--branch main] [--bot <botId>] --json\`
+- \`nous projects update <projectId> [--name <name>] [--branch <branch>] [--bot <botId>] --json\` / \`nous projects delete <projectId> --json\`
+- \`nous projects session <projectId> [--mode new_worktree|main_checkout] [--bot <botId>] [--branch <branch>] [--title "<title>"] --json\`
 - \`nous session create --bot <botId> [--title "<title>"] --json\` / \`nous session update --session <sessionId> --title "<title>" --json\`
-- \`nous session send --session <sessionId> --cwd <absPath> --prompt "<text>" [--artifact <artId...>] [--acp-policy <policy>] --request-id <id> --json\`
+- \`nous session send --session <sessionId> [--cwd <absPath>] --prompt "<text>" [--artifact <artId...>] [--acp-policy <policy>] --request-id <id> --json\`
 - \`nous session steer --session <sessionId> --text "<instruction>" --json\`
 - \`nous session events --session <sessionId> [--tail <n>] [--after-seq <n>] [--limit <n>] --json\`
 - \`nous session switch-model --session <sessionId> --model <model> [--provider <provider>] [--effort low|medium|high|xhigh] --json\`
@@ -44,12 +48,15 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous browser release --node <nodeId> --lease <leaseId> --json\`
 - \`nous pty list|run|read|write|kill --node <nodeId> ... --json\`
 - \`nous worktree create|list|remove --node <nodeId> --repo <absPath> ... --json\`
-- \`nous timemachine checkpoints|diff|rollback --session <sessionId> --worktree <dir> ... --json\`
+- \`nous timemachine checkpoints|diff|rollback --session <sessionId> [--worktree <dir>] ... --json\`
 
 ## Knowledge, FTS5 Search, Observatory & Cron
 
 - \`nous search "<query>" --json\` — Bilingual Chinese + code FTS5 trigram search.
 - \`nous knowledge context [--bot <botId>] --json\` / \`nous knowledge skill <name> [--bot <botId>] [--ref <path>] --json\`
+- \`nous knowledge tree [--bot <botId>] --json\` / \`nous knowledge read [--bot <botId>] --path <relPath> --json\`
+- \`nous knowledge write [--bot <botId>] --path <relPath> --content "<md>"|--file <absPath> [--confirm-global] --json\`
+- \`nous knowledge delete [--bot <botId>] --path <relPath> [--confirm-global] --json\` / \`nous knowledge revert <commitOid> --json\`
 - \`nous drafts list [--status proposed] --json\` / \`nous drafts approve|reject <draftId> --json\`
 - \`nous observatory status --json\` / \`nous observatory compact [--days 30] --json\`
 - \`nous cron list|add|update|tick|delete --json\` (\`add\`/\`update\` support \`--timezone <IANA>\`, e.g. \`Asia/Shanghai\`)

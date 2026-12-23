@@ -1,10 +1,18 @@
+import { DiffFile } from "@git-diff-view/react";
 import { describe, expect, it } from "vitest";
 import {
   createDebouncedScheduler,
+  isInsecureRemoteHttp,
   parseUnifiedDiff,
   scaleCanvasPoint,
   toWsUrl,
 } from "./lib/api.js";
+import {
+  buildConversationTimeline,
+  createRafDeltaBatcher,
+  splitUnifiedDiffByFile,
+  stabilizeStreamingMarkdown,
+} from "./lib/chat-stream.js";
 import {
   buildSandboxedVisualSrcDoc,
   extractMessageSegments,
@@ -15,15 +23,15 @@ import { isNewerSemver, WEB_APP_VERSION } from "./components/UpdateBanner.js";
 
 describe("@nous/web cockpit utilities", () => {
   it("compares SemVer release tags accurately for updater notifications", () => {
-    expect(WEB_APP_VERSION).toBe("0.5.4");
-    expect(isNewerSemver("v0.5.5", "0.5.4")).toBe(true);
-    expect(isNewerSemver("0.6.0", "0.5.9")).toBe(true);
+    expect(WEB_APP_VERSION).toBe("0.6.0");
+    expect(isNewerSemver("v0.6.1", "0.6.0")).toBe(true);
+    expect(isNewerSemver("0.7.0", "0.6.0")).toBe(true);
     expect(isNewerSemver("1.0.0", "0.9.9")).toBe(true);
-    expect(isNewerSemver("v0.5.4", "0.5.4")).toBe(false);
-    expect(isNewerSemver("0.5.3", "0.5.4")).toBe(false);
-    expect(isNewerSemver("0.5.4", "0.5.4-rc.1")).toBe(true);
-    expect(isNewerSemver("0.5.4-rc.1", "0.5.4")).toBe(false);
-    expect(isNewerSemver("not-a-version", "0.5.4")).toBe(false);
+    expect(isNewerSemver("v0.6.0", "0.6.0")).toBe(false);
+    expect(isNewerSemver("0.5.4", "0.6.0")).toBe(false);
+    expect(isNewerSemver("0.6.0", "0.6.0-rc.1")).toBe(true);
+    expect(isNewerSemver("0.6.0-rc.1", "0.6.0")).toBe(false);
+    expect(isNewerSemver("not-a-version", "0.6.0")).toBe(false);
   });
 
   it("PR #15 P2-3: coalesces burst WS durable refreshes via createDebouncedScheduler", async () => {
@@ -39,15 +47,162 @@ describe("@nous/web cockpit utilities", () => {
     await new Promise((r) => setTimeout(r, 60));
     expect(calls).toBe(1);
 
-    // Cancel suppresses pending execution cleanly
     scheduler.schedule();
     scheduler.cancel();
     await new Promise((r) => setTimeout(r, 60));
     expect(calls).toBe(1);
   });
 
+  it("PR #16: stabilizes streaming code fences, groups conversation timelines, splits multi-file diffs, and coalesces deltas", async () => {
+    // 1. Streaming unclosed code fence stabilization
+    expect(stabilizeStreamingMarkdown("Here is code:\n```ts\nconst x = 1;")).toBe(
+      "Here is code:\n```ts\nconst x = 1;\n```",
+    );
+    expect(stabilizeStreamingMarkdown("```ts\nconst x = 1;\n```")).toBe("```ts\nconst x = 1;\n```");
+
+    // 2. Remote plaintext HTTP detector
+    expect(isInsecureRemoteHttp("http://127.0.0.1:8787")).toBe(false);
+    expect(isInsecureRemoteHttp("http://localhost:8787")).toBe(false);
+    expect(isInsecureRemoteHttp("https://hub.example.test")).toBe(false);
+    expect(isInsecureRemoteHttp("http://192.0.2.10:8790")).toBe(true);
+
+    // 3. Conversation timeline grouping (paired tool calls + persisted thinking + checkpoint numstat + child delegation)
+    const turns = buildConversationTimeline(
+      [
+        {
+          seq: 1,
+          eventId: "e1",
+          sessionId: "sess_parent",
+          turnIndex: 1,
+          generation: 1,
+          kind: "user_msg",
+          payload: { text: "Check repo status", permissionLevel: "L1" },
+          createdAt: 1000,
+        },
+        {
+          seq: 2,
+          eventId: "e2",
+          sessionId: "sess_parent",
+          turnIndex: 1,
+          generation: 1,
+          kind: "tool_call",
+          payload: { callId: "c1", name: "nous_bot_delegate", input: { targetBot: "worker", task: "inspect" } },
+          createdAt: 1010,
+        },
+        {
+          seq: 3,
+          eventId: "e3",
+          sessionId: "sess_parent",
+          turnIndex: 1,
+          generation: 1,
+          kind: "tool_result",
+          payload: { callId: "c1", output: "Spawned sess_child1", isError: false, durationMs: 120 },
+          createdAt: 1130,
+        },
+        {
+          seq: 4,
+          eventId: "e4",
+          sessionId: "sess_parent",
+          turnIndex: 1,
+          generation: 1,
+          kind: "assistant_final",
+          payload: { finalText: "All checks passed.", thinkingText: "Analyzed delegate output", thinkingDurationMs: 1400 },
+          createdAt: 1200,
+        },
+        {
+          seq: 5,
+          eventId: "e5",
+          sessionId: "sess_parent",
+          turnIndex: 1,
+          generation: 1,
+          kind: "checkpoint",
+          payload: {
+            turnIndex: 1,
+            refName: "refs/agentos/checkpoints/sess_parent/turn/1",
+            commitOid: "abcdef123456",
+            prevRefName: "HEAD",
+            filesChanged: 2,
+            additions: 14,
+            deletions: 3,
+          },
+          createdAt: 1250,
+        },
+      ],
+      [
+        {
+          id: "sess_child1",
+          botId: "bot_worker",
+          nodeId: "node-2",
+          parentSessionId: "sess_parent",
+          provider: "agy-acp",
+          model: "gemini-2.5-pro",
+          effort: "medium",
+          generation: 1,
+          status: "idle",
+          turnCount: 1,
+          totalInputTokens: 100,
+          totalCachedTokens: 50,
+          totalOutputTokens: 40,
+          createdAt: 1050,
+          updatedAt: 1120,
+        },
+      ],
+    );
+
+    expect(turns).toHaveLength(1);
+    expect(turns[0]?.tools).toHaveLength(1);
+    expect(turns[0]?.tools[0]?.category).toBe("delegate");
+    expect(turns[0]?.tools[0]?.durationMs).toBe(120);
+    expect(turns[0]?.delegations).toHaveLength(1);
+    expect(turns[0]?.thinkingText).toBe("Analyzed delegate output");
+    expect(turns[0]?.checkpoint?.filesChanged).toBe(2);
+    expect(turns[0]?.checkpoint?.additions).toBe(14);
+
+    // 4. Multi-file unified diff splitter
+    const multiDiff = [
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -1,2 +1,2 @@",
+      "-const a = 1;",
+      "+const a = 2;",
+      " export { a };",
+      "diff --git a/README.md b/README.md",
+      "--- a/README.md",
+      "+++ b/README.md",
+      "@@ -1 +1,2 @@",
+      " # Title",
+      "+Added line",
+    ].join("\n");
+    const split = splitUnifiedDiffByFile(multiDiff);
+    expect(split).toHaveLength(2);
+    expect(split[0]).toMatchObject({ fileName: "src/a.ts", fileLang: "typescript", additions: 1, deletions: 1 });
+    expect(split[1]).toMatchObject({ fileName: "README.md", fileLang: "markdown", additions: 1, deletions: 0 });
+    const df = new DiffFile(
+      split[0]!.fileName,
+      "",
+      split[0]!.fileName,
+      "",
+      split[0]!.hunks,
+      split[0]!.fileLang,
+      split[0]!.fileLang,
+    );
+    df.initRaw();
+    df.buildSplitDiffLines();
+    df.buildUnifiedDiffLines();
+    expect(df.splitLineLength).toBeGreaterThan(0);
+    expect(df.unifiedLineLength).toBeGreaterThan(0);
+
+    // 5. rAF delta batcher
+    const flushed: string[][] = [];
+    const batcher = createRafDeltaBatcher<string>((items) => flushed.push(items));
+    batcher.push("a");
+    batcher.push("b");
+    batcher.flushNow();
+    expect(flushed).toEqual([["a", "b"]]);
+  });
+
   it("scales canvas pointer coordinates accurately against frame metadata deviceWidth/deviceHeight", () => {
-    // Example from Phase 0 Spike 3: 1280x633 frame rendered into a 640x316.5 CSS box
     const pt = scaleCanvasPoint({
       clientX: 420,
       clientY: 258.25,
@@ -86,7 +241,6 @@ describe("@nous/web cockpit utilities", () => {
   });
 
   it("enforces strict Inline Visuals sandbox=allow-scripts (NO allow-same-origin) and zero-network CSP", () => {
-    // Non-negotiable security red line (§3.2 / §4.2)
     expect(INLINE_VISUAL_SANDBOX).toBe("allow-scripts");
     expect(INLINE_VISUAL_SANDBOX).not.toContain("allow-same-origin");
     expect(INLINE_VISUAL_CSP).toBe(
@@ -111,7 +265,6 @@ describe("@nous/web cockpit utilities", () => {
       expect(segs[1].title).toBe("Latency Breakdown");
       const doc = buildSandboxedVisualSrcDoc(segs[1].html, segs[1].id);
       expect(doc).toContain(`content="${INLINE_VISUAL_CSP}"`);
-      // Attacker CSP override & <base> MUST be stripped!
       expect(doc).not.toContain("default-src *");
       expect(doc).not.toContain("evil.example.com");
       expect(doc).toContain("nous-visual-resize");

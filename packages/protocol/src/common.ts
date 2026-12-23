@@ -70,3 +70,46 @@ export const ArtifactRefSchema = z.object({
   downloadUrl: z.string().url().optional(),
 });
 export type ArtifactRef = z.infer<typeof ArtifactRefSchema>;
+
+export const SessionSourceSchema = z.string().min(1).max(32);
+export type SessionSource = z.infer<typeof SessionSourceSchema>;
+
+export const ProjectRecordSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  nodeId: z.string().min(1),
+  repoPath: z.string().min(1),
+  defaultBranch: z.string().min(1).default("main"),
+  defaultBotId: z.string().nullable().optional(),
+  createdAt: z.number().int().positive(),
+  updatedAt: z.number().int().positive(),
+});
+export type ProjectRecord = z.infer<typeof ProjectRecordSchema>;
+
+export const ProjectCreateInputSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  nodeId: z.string().trim().min(1),
+  repoPath: z.string().trim().min(1),
+  defaultBranch: z.string().trim().min(1).max(120).default("main"),
+  defaultBotId: z.string().trim().min(1).nullable().optional(),
+});
+export type ProjectCreateInput = z.infer<typeof ProjectCreateInputSchema>;
+
+export const ProjectUpdateInputSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  defaultBranch: z.string().trim().min(1).max(120).optional(),
+  defaultBotId: z.string().trim().min(1).nullable().optional(),
+});
+export type ProjectUpdateInput = z.infer<typeof ProjectUpdateInputSchema>;
+
+export const ProjectSessionCreateInputSchema = z.object({
+  mode: z.enum(["main_checkout", "new_worktree"]).default("new_worktree"),
+  botId: z.string().trim().min(1).optional(),
+  branch: z.string().trim().min(1).max(120).optional(),
+  baseRef: z.string().trim().min(1).max(120).optional(),
+  title: z.string().trim().min(1).max(120).optional(),
+  source: SessionSourceSchema.optional(),
+  worktreePath: z.string().trim().min(1).optional(),
+});
+export type ProjectSessionCreateInput = z.infer<typeof ProjectSessionCreateInputSchema>;
+

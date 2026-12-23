@@ -261,29 +261,42 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
   }
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div className="panel">
-        <div className="panel-header">
-          <div className="row-flex">
-            <Globe size={15} />
-            <h2 className="panel-title">Browser Takeover · vercel-labs/agent-browser Stream (Real End-to-End Ack)</h2>
+    <div style={{ height: "100%", overflowY: "auto", padding: "22px 26px" }}>
+      <div style={{ maxWidth: 1040, margin: "0 auto", display: "flex", flexDirection: "column", gap: 14 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+          <div>
+            <h1 style={{ margin: 0, fontSize: 19, fontWeight: 650, display: "flex", alignItems: "center", gap: 8 }}>
+              <Globe size={19} color="var(--accent-primary)" />
+              <span>浏览器实时接管 (Browser Takeover)</span>
+              <span className={`ui-badge ${streaming ? "ui-badge-ok" : ""}`}>
+                {streaming ? `LIVE · ${fps} FPS · ${latencyMs}ms` : "空闲"}
+              </span>
+            </h1>
+            <p style={{ margin: "3px 0 0", fontSize: 12.5, color: "var(--text-muted)" }}>
+              单 Profile 多 Tab 租约 · 真 Ack 背压实时画布 · 原生中文 IME 与验证码一键注入。
+            </p>
           </div>
-          <div className="row-flex">
-            <span className={`tag ${streaming ? "ok" : ""}`}>
-              {streaming ? `LIVE · ${fps} FPS · ${latencyMs}ms · #${frameSeq}` : "Idle"}
-            </span>
-            <span className="tag mono">
-              {resolution.w}×{resolution.h}
-            </span>
-          </div>
+          <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+            {resolution.w}×{resolution.h} · seq #{frameSeq}
+          </span>
         </div>
 
-        <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div className="row-flex">
+        <div
+          style={{
+            border: "1px solid var(--border-hairline)",
+            borderRadius: 12,
+            padding: 14,
+            background: "var(--bg-surface)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 12,
+          }}
+        >
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
             <select
               id="browser-node-select"
-              className="select"
-              style={{ width: 190 }}
+              className="ui-select"
+              style={{ width: 185 }}
               value={nodeId}
               onChange={(e) => setNodeId(e.target.value)}
             >
@@ -295,47 +308,47 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
             </select>
             <input
               id="browser-profile-input"
-              className="input mono"
-              style={{ width: 150 }}
+              className="ui-input mono"
+              style={{ width: 140 }}
               placeholder="Profile ID"
               value={profileId}
               onChange={(e) => setProfileId(e.target.value)}
             />
             <input
               id="browser-url-input"
-              className="input mono"
-              style={{ flex: 1 }}
+              className="ui-input mono"
+              style={{ flex: 1, minWidth: 200 }}
               placeholder="https://..."
               value={targetUrl}
               onChange={(e) => setTargetUrl(e.target.value)}
             />
-            <button id="browser-lease-btn" className="btn btn-sm" onClick={() => void handleAcquireAndOpen()} disabled={!nodeId}>
-              Open Tab Lease
+            <button id="browser-lease-btn" type="button" className="ui-btn ui-btn-sm" onClick={() => void handleAcquireAndOpen()} disabled={!nodeId}>
+              打开 Tab 租约
             </button>
             {leaseId && (
-              <button className="btn btn-sm" onClick={() => void handleReleaseLease()}>
-                Release Tab
+              <button type="button" className="ui-btn ui-btn-sm" onClick={() => void handleReleaseLease()}>
+                释放租约
               </button>
             )}
-            <button id="browser-sso-probe-btn" className="btn btn-sm" onClick={() => void handleSsoProbe()} disabled={!nodeId}>
-              <ShieldCheck size={13} /> SSO Probe
+            <button id="browser-sso-probe-btn" type="button" className="ui-btn ui-btn-sm" onClick={() => void handleSsoProbe()} disabled={!nodeId}>
+              <ShieldCheck size={13} /> SSO 探活
             </button>
             {!streaming ? (
-              <button id="browser-takeover-start-btn" className="btn btn-primary btn-sm" onClick={startStream} disabled={!nodeId}>
-                <MonitorPlay size={13} /> Start Takeover
+              <button id="browser-takeover-start-btn" type="button" className="ui-btn ui-btn-primary ui-btn-sm" onClick={startStream} disabled={!nodeId}>
+                <MonitorPlay size={13} /> 开始接管
               </button>
             ) : (
-              <button id="browser-takeover-stop-btn" className="btn btn-danger btn-sm" onClick={stopStream}>
-                <Square size={13} /> Stop Stream
+              <button id="browser-takeover-stop-btn" type="button" className="ui-btn ui-btn-danger ui-btn-sm" onClick={stopStream}>
+                <Square size={13} /> 停止推流
               </button>
             )}
           </div>
 
           {(statusMsg || ssoHealth) && (
-            <div className="row-flex">
-              {statusMsg && <span className="tag">{statusMsg}</span>}
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+              {statusMsg && <span className="ui-badge">{statusMsg}</span>}
               {ssoHealth && (
-                <span className={`tag ${ssoHealth.status === "healthy" ? "ok" : "warn"}`}>
+                <span className={`ui-badge ${ssoHealth.status === "healthy" ? "ui-badge-ok" : "ui-badge-warn"}`}>
                   SSO: {ssoHealth.status} {ssoHealth.detail ? `— ${ssoHealth.detail}` : ""}
                 </span>
               )}
@@ -343,12 +356,12 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
           )}
 
           {/* Chinese IME & One-Click Clipboard / OTP Paste Bar */}
-          <div className="row-flex">
+          <div className="ime-helper-bar">
             <Type size={14} color="var(--text-muted)" />
             <input
               id="browser-paste-input"
-              className="input"
-              style={{ flex: 1 }}
+              className="ui-input"
+              style={{ flex: 1, minWidth: 200 }}
               placeholder="输入或粘贴中文、密码、短信验证码，一键通过 insertText 注入远端 Chrome..."
               value={pasteText}
               onChange={(e) => setPasteText(e.target.value)}
@@ -361,20 +374,21 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
             />
             <button
               id="browser-send-text-btn"
-              className="btn btn-primary btn-sm"
+              type="button"
+              className="ui-btn ui-btn-primary ui-btn-sm"
               onClick={() => void handlePasteClipboard()}
               disabled={!streaming}
             >
-              <ClipboardPaste size={13} /> {pasteText ? "Send Text (IME)" : "Paste Clipboard"}
+              <ClipboardPaste size={13} /> {pasteText ? "发送文本 (IME)" : "粘贴剪贴板"}
             </button>
           </div>
 
           {/* Live Canvas Stage with Hidden Chinese IME Trap */}
-          <div className="takeover-stage">
+          <div className="browser-canvas-wrap">
             <input
               ref={imeInputRef}
               aria-label="Hidden Chinese IME bridge"
-              className="ime-trap"
+              style={{ position: "absolute", opacity: 0, width: 1, height: 1, pointerEvents: "none" }}
               onCompositionEnd={(e) => {
                 const text = e.currentTarget.value;
                 if (text) sendInsertText(text);
@@ -398,7 +412,7 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
             <canvas
               ref={canvasRef}
               id="browser-takeover-canvas"
-              className="takeover-canvas"
+              className="browser-canvas"
               onMouseDown={(e) => sendMouse("mousePressed", e)}
               onMouseUp={(e) => sendMouse("mouseReleased", e)}
               onWheel={(e) => sendMouse("mouseWheel", e)}
@@ -408,7 +422,7 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
               <div style={{ position: "absolute", color: "#a1a1aa", textAlign: "center", padding: 24 }}>
                 <p style={{ margin: "0 0 6px", fontWeight: 500 }}>远端浏览器画面未启动</p>
                 <p style={{ margin: 0, fontSize: 12 }}>
-                  先点击 Open Tab Lease 打开页面，再点击 Start Takeover 建立真 Ack 背压实时画布。
+                  先点击「打开 Tab 租约」打开目标页面，再点击「开始接管」建立真 Ack 背压实时画布。
                 </p>
               </div>
             )}

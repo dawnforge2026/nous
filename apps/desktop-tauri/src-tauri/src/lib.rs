@@ -1,5 +1,8 @@
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use serde::Serialize;
+use serde_json::Value;
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem},
@@ -9,6 +12,22 @@ use tauri::{
 
 const TRAY_ID: &str = "nous-tray";
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalProfileSummary {
+    pub profile: String,
+    pub hub_url: String,
+    pub has_token: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalProfileCredentials {
+    pub profile: String,
+    pub hub_url: String,
+    pub api_token: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopRuntimeInfo {
@@ -17,6 +36,7 @@ pub struct DesktopRuntimeInfo {
     pub tauri_version: String,
     pub hub_url: String,
     pub updater_endpoint: Option<String>,
+    pub available_profiles: Vec<LocalProfileSummary>,
 }
 
 pub struct DesktopState {
@@ -24,17 +44,213 @@ pub struct DesktopState {
     hub_url: Mutex<String>,
 }
 
-pub fn resolve_profile_hub_url(profile: &str) -> String {
-    if let Ok(explicit) = std::env::var("NOUS_HUB_URL") {
+pub fn is_safe_profile_name(profile: &str) -> bool {
+    let len = profile.len();
+    if len == 0 || len > 64 {
+        return false;
+    }
+    profile
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn resolve_profiles_root_dir() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("NOUS_PROFILES_DIR") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
-            return trimmed.to_string();
+            return Some(PathBuf::from(trimmed));
         }
     }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join(".nous-profiles"));
+        }
+    }
+    if let Ok(user_profile) = std::env::var("USERPROFILE") {
+        let trimmed = user_profile.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join(".nous-profiles"));
+        }
+    }
+    None
+}
+
+pub fn ws_url_to_http_base(ws_url: &str) -> Option<String> {
+    let trimmed = ws_url.trim();
+    let converted = if let Some(rest) = trimmed.strip_prefix("wss://") {
+        format!("https://{}", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("ws://") {
+        format!("http://{}", rest)
+    } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        trimmed.to_string()
+    } else {
+        return None;
+    };
+
+    let without_query = converted.split('?').next().unwrap_or(&converted);
+    let stripped = without_query
+        .trim_end_matches('/')
+        .strip_suffix("/ws/node")
+        .unwrap_or(without_query.trim_end_matches('/'))
+        .trim_end_matches('/');
+
+    if stripped.len() <= "http://".len() {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
+pub fn parse_hub_url_from_profile_json(raw_json: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(raw_json).ok()?;
+    if let Some(public_base) = parsed
+        .pointer("/hub/publicBaseUrl")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+    {
+        return Some(public_base.trim_end_matches('/').to_string());
+    }
+
+    if let Some(hub_ws) = parsed
+        .pointer("/node/hubWsUrl")
+        .and_then(|v| v.as_str())
+        .and_then(ws_url_to_http_base)
+    {
+        return Some(hub_ws);
+    }
+
+    if let Some(port) = parsed.pointer("/hub/port").and_then(|v| v.as_u64()) {
+        if (1..=65535).contains(&port) {
+            return Some(format!("http://127.0.0.1:{}", port));
+        }
+    }
+
+    None
+}
+
+pub fn default_profile_fallback_hub_url(profile: &str) -> String {
     match profile {
         "home" => "http://127.0.0.1:8788".to_string(),
         _ => "http://127.0.0.1:8787".to_string(),
     }
+}
+
+pub fn resolve_profile_hub_url_in(
+    profiles_root: Option<&Path>,
+    profile: &str,
+    allow_env_override: bool,
+) -> String {
+    if allow_env_override {
+        if let Ok(explicit) = std::env::var("NOUS_HUB_URL") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return trimmed.trim_end_matches('/').to_string();
+            }
+        }
+    }
+
+    if is_safe_profile_name(profile) {
+        if let Some(root) = profiles_root {
+            let profile_json_path = root.join(profile).join("profile.json");
+            if let Ok(raw) = fs::read_to_string(&profile_json_path) {
+                if let Some(url) = parse_hub_url_from_profile_json(&raw) {
+                    return url;
+                }
+            }
+        }
+    }
+
+    default_profile_fallback_hub_url(profile)
+}
+
+pub fn resolve_profile_hub_url(profile: &str) -> String {
+    resolve_profile_hub_url_in(resolve_profiles_root_dir().as_deref(), profile, true)
+}
+
+pub fn parse_env_value(raw_env: &str, key: &str) -> Option<String> {
+    for raw_line in raw_env.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(stripped) = line.strip_prefix("export ") {
+            line = stripped.trim();
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if k.trim() != key {
+            continue;
+        }
+        let mut val = v.trim();
+        if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+        {
+            val = &val[1..val.len() - 1];
+        }
+        let clean = val.trim();
+        if !clean.is_empty() {
+            return Some(clean.to_string());
+        }
+    }
+    None
+}
+
+pub fn read_profile_api_token_in(profiles_root: Option<&Path>, profile: &str) -> Option<String> {
+    if !is_safe_profile_name(profile) {
+        return None;
+    }
+    let root = profiles_root?;
+    let creds_path = root.join(profile).join("secrets").join("credentials.env");
+    let raw = fs::read_to_string(creds_path).ok()?;
+    parse_env_value(&raw, "NOUS_API_TOKEN")
+}
+
+pub fn discover_local_profiles_in(profiles_root: Option<&Path>) -> Vec<LocalProfileSummary> {
+    let Some(root) = profiles_root else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+
+    let mut profiles = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_safe_profile_name(&name) {
+            continue;
+        }
+        let profile_json = entry.path().join("profile.json");
+        if !profile_json.is_file() {
+            continue;
+        }
+        let hub_url = resolve_profile_hub_url_in(Some(root), &name, false);
+        let has_token = read_profile_api_token_in(Some(root), &name).is_some();
+        profiles.push(LocalProfileSummary {
+            profile: name,
+            hub_url,
+            has_token,
+        });
+    }
+
+    profiles.sort_by(|a, b| {
+        let rank = |p: &str| match p {
+            "work" => 0,
+            "home" => 1,
+            _ => 2,
+        };
+        rank(&a.profile)
+            .cmp(&rank(&b.profile))
+            .then_with(|| a.profile.cmp(&b.profile))
+    });
+    profiles
 }
 
 /// Generates a crisp 16x16 RGBA circular status lamp for the native OS tray / menu bar.
@@ -112,13 +328,37 @@ fn get_desktop_info(state: State<'_, DesktopState>) -> DesktopRuntimeInfo {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let available_profiles = discover_local_profiles_in(resolve_profiles_root_dir().as_deref());
+
     DesktopRuntimeInfo {
         platform: std::env::consts::OS.to_string(),
         profile,
         tauri_version: env!("CARGO_PKG_VERSION").to_string(),
         hub_url,
         updater_endpoint,
+        available_profiles,
     }
+}
+
+#[tauri::command]
+fn list_local_profiles() -> Vec<LocalProfileSummary> {
+    discover_local_profiles_in(resolve_profiles_root_dir().as_deref())
+}
+
+#[tauri::command]
+fn get_local_profile_credentials(profile: String) -> Result<LocalProfileCredentials, String> {
+    let clean = profile.trim().to_string();
+    if !is_safe_profile_name(&clean) {
+        return Err(format!("Invalid profile name: {}", profile));
+    }
+    let root = resolve_profiles_root_dir();
+    let hub_url = resolve_profile_hub_url_in(root.as_deref(), &clean, false);
+    let api_token = read_profile_api_token_in(root.as_deref(), &clean);
+    Ok(LocalProfileCredentials {
+        profile: clean,
+        hub_url,
+        api_token,
+    })
 }
 
 #[tauri::command]
@@ -146,10 +386,7 @@ fn toggle_main_window(app: AppHandle) -> Result<(), String> {
 }
 
 fn switch_profile(app: &AppHandle, profile: &str) {
-    let hub_url = match profile {
-        "home" => "http://127.0.0.1:8788".to_string(),
-        _ => "http://127.0.0.1:8787".to_string(),
-    };
+    let hub_url = resolve_profile_hub_url_in(resolve_profiles_root_dir().as_deref(), profile, false);
     if let Some(state) = app.try_state::<DesktopState>() {
         if let Ok(mut p) = state.profile.lock() {
             *p = profile.to_string();
@@ -189,13 +426,15 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_desktop_info,
+            list_local_profiles,
+            get_local_profile_credentials,
             set_tray_status,
             toggle_main_window
         ])
         .setup(|app| {
             let show_item = MenuItem::with_id(app, "show", "Show / Hide Cockpit", true, None::<&str>)?;
-            let work_item = MenuItem::with_id(app, "profile_work", "Profile: Work (8787)", true, None::<&str>)?;
-            let home_item = MenuItem::with_id(app, "profile_home", "Profile: Home (8788)", true, None::<&str>)?;
+            let work_item = MenuItem::with_id(app, "profile_work", "Profile: Work", true, None::<&str>)?;
+            let home_item = MenuItem::with_id(app, "profile_home", "Profile: Home", true, None::<&str>)?;
             let updates_item = MenuItem::with_id(app, "check_updates", "Check for Updates...", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit Nous", true, None::<&str>)?;
             let menu = Menu::with_items(
@@ -263,12 +502,108 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("nous-tauri-test-{}-{}", label, nanos));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
-    fn resolves_distinct_work_and_home_ports() {
-        std::env::remove_var("NOUS_HUB_URL");
-        assert_eq!(resolve_profile_hub_url("work"), "http://127.0.0.1:8787");
-        assert_eq!(resolve_profile_hub_url("home"), "http://127.0.0.1:8788");
+    fn resolves_distinct_work_and_home_ports_without_profile_files() {
+        let empty = make_temp_dir("empty");
+        assert_eq!(
+            resolve_profile_hub_url_in(Some(&empty), "work", false),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            resolve_profile_hub_url_in(Some(&empty), "home", false),
+            "http://127.0.0.1:8788"
+        );
+        let _ = fs::remove_dir_all(empty);
+    }
+
+    #[test]
+    fn parses_hub_url_priority_from_profile_json() {
+        let public_url = r#"{"hub":{"publicBaseUrl":"https://hub.example.test/","port":8790},"node":{"hubWsUrl":"ws://192.0.2.10:8790/ws/node"}}"#;
+        assert_eq!(
+            parse_hub_url_from_profile_json(public_url).as_deref(),
+            Some("https://hub.example.test")
+        );
+
+        let ws_only = r#"{"node":{"hubWsUrl":"ws://192.0.2.10:8790/ws/node"}}"#;
+        assert_eq!(
+            parse_hub_url_from_profile_json(ws_only).as_deref(),
+            Some("http://192.0.2.10:8790")
+        );
+
+        let wss_only = r#"{"node":{"hubWsUrl":"wss://mesh.example.test:8443/ws/node?foo=1"}}"#;
+        assert_eq!(
+            parse_hub_url_from_profile_json(wss_only).as_deref(),
+            Some("https://mesh.example.test:8443")
+        );
+
+        let port_only = r#"{"hub":{"port":9100}}"#;
+        assert_eq!(
+            parse_hub_url_from_profile_json(port_only).as_deref(),
+            Some("http://127.0.0.1:9100")
+        );
+    }
+
+    #[test]
+    fn discovers_local_profiles_and_reads_credentials_safely() {
+        let root = make_temp_dir("profiles");
+        let work_dir = root.join("work");
+        fs::create_dir_all(work_dir.join("secrets")).unwrap();
+        fs::write(
+            work_dir.join("profile.json"),
+            r#"{"node":{"hubWsUrl":"ws://192.0.2.20:8790/ws/node"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            work_dir.join("secrets").join("credentials.env"),
+            "# comment\nexport NOUS_API_TOKEN=\"tok_work_secret_123\"\n",
+        )
+        .unwrap();
+
+        let home_dir = root.join("home");
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::write(home_dir.join("profile.json"), r#"{"hub":{"port":8788}}"#).unwrap();
+
+        let discovered = discover_local_profiles_in(Some(&root));
+        assert_eq!(discovered.len(), 2);
+        assert_eq!(discovered[0].profile, "work");
+        assert_eq!(discovered[0].hub_url, "http://192.0.2.20:8790");
+        assert!(discovered[0].has_token);
+        assert_eq!(discovered[1].profile, "home");
+        assert_eq!(discovered[1].hub_url, "http://127.0.0.1:8788");
+        assert!(!discovered[1].has_token);
+
+        assert_eq!(
+            read_profile_api_token_in(Some(&root), "work").as_deref(),
+            Some("tok_work_secret_123")
+        );
+        // Reject path traversal profile names
+        assert!(!is_safe_profile_name("../etc"));
+        assert!(!is_safe_profile_name("work/sub"));
+        assert_eq!(read_profile_api_token_in(Some(&root), "../work"), None);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn info_plist_enables_arbitrary_loads_without_local_networking_override() {
+        let plist_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Info.plist");
+        let plist = fs::read_to_string(&plist_path).expect("Info.plist must exist");
+        assert!(plist.contains("NSAppTransportSecurity"));
+        assert!(plist.contains("NSAllowsArbitraryLoads"));
+        // Apple ATS silently ignores NSAllowsArbitraryLoads when NSAllowsLocalNetworking is also set!
+        assert!(!plist.contains("NSAllowsLocalNetworking"));
     }
 
     #[test]
@@ -279,7 +614,6 @@ mod tests {
         assert_eq!(online.len(), 16 * 16 * 4);
         assert_eq!(degraded.len(), 16 * 16 * 4);
         assert_eq!(offline.len(), 16 * 16 * 4);
-        // Center pixel (8, 8)
         let center = (8 * 16 + 8) * 4;
         assert_eq!(&online[center..center + 4], &[15, 118, 110, 255]);
         assert_eq!(&degraded[center..center + 4], &[180, 83, 9, 255]);

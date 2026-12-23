@@ -34,7 +34,12 @@ nous session steer --session <sessionId> --text "Focus only on failing unit test
 nous bots create --name dev --node <nodeId> --provider codex-acp --model <model> --home <dir> --policy L1 --acp-policy auto_l1 --json
 nous bots update dev --model <newModel> --effort high --acp-policy bypass --json
 nous session update --session <sessionId> --title "Release readiness review" --json
+nous inbox --json
 nous knowledge context --json
+nous knowledge tree --bot <botId> --json
+nous knowledge read --bot <botId> --path SOUL.md --json
+nous knowledge write --bot <botId> --path SOUL.md --file ./SOUL.md --json
+nous knowledge revert <commitOid> --json
 nous drafts list --status proposed --json
 nous drafts approve <draftId> --json
 nous cron list --json

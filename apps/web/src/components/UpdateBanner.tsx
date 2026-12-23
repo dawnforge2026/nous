@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUpCircle, CheckCircle2, ExternalLink, Loader2, X } from "lucide-react";
 import { isTauriDesktop, subscribeNativeCheckUpdates } from "../lib/tauri-bridge.js";
 
-export const WEB_APP_VERSION = "0.5.4";
+export const WEB_APP_VERSION = "0.6.0";
 export const RELEASES_REPO = "dawnforge2026/nous";
 const GITHUB_LATEST_RELEASE_API = `https://api.github.com/repos/${RELEASES_REPO}/releases/latest`;
 const GITHUB_RELEASES_URL = `https://github.com/${RELEASES_REPO}/releases/latest`;
@@ -281,22 +281,22 @@ export function UpdateBanner({
             ? "var(--status-danger-bg)"
             : phase === "up-to-date"
               ? "var(--status-ok-bg)"
-              : "var(--accent-primary-soft)",
+              : "var(--accent-soft)",
         fontSize: 12.5,
       }}
     >
       <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
         {phase === "checking" && (
           <>
-            <Loader2 size={14} />
-            <span>Checking for Nous updates…</span>
+            <Loader2 size={14} className="animate-spin" />
+            <span>正在检查 Nous 更新…</span>
           </>
         )}
 
         {phase === "up-to-date" && (
           <>
             <CheckCircle2 size={14} style={{ color: "var(--status-ok)" }} />
-            <span>Nous v{currentVersion} is up to date.</span>
+            <span>Nous v{currentVersion} 已是最新版本。</span>
           </>
         )}
 
@@ -304,7 +304,7 @@ export function UpdateBanner({
           <>
             <ArrowUpCircle size={15} style={{ color: "var(--accent-primary)", flexShrink: 0 }} />
             <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              <strong>Nous v{updateInfo.version}</strong> is available
+              <strong>发现新版本 Nous v{updateInfo.version}</strong>
               {updateInfo.notes ? ` — ${updateInfo.notes.slice(0, 120)}` : ""}
             </span>
           </>
@@ -312,9 +312,9 @@ export function UpdateBanner({
 
         {phase === "downloading" && updateInfo && (
           <>
-            <Loader2 size={14} style={{ color: "var(--accent-primary)" }} />
+            <Loader2 size={14} className="animate-spin" style={{ color: "var(--accent-primary)" }} />
             <span>
-              Downloading Nous v{updateInfo.version}
+              正在下载 Nous v{updateInfo.version}
               {progressPct !== null ? ` (${progressPct}%)` : "…"}
             </span>
             <div
@@ -340,14 +340,14 @@ export function UpdateBanner({
 
         {phase === "installing" && (
           <>
-            <Loader2 size={14} style={{ color: "var(--accent-primary)" }} />
-            <span>Verified signature · restarting Nous to finish update…</span>
+            <Loader2 size={14} className="animate-spin" style={{ color: "var(--accent-primary)" }} />
+            <span>签名校验通过 · 正在重启 Nous 完成更新…</span>
           </>
         )}
 
         {phase === "error" && (
           <span style={{ color: "var(--status-danger)" }}>
-            Update check failed: {errorMessage ?? "Unknown error"}
+            检查更新失败：{errorMessage ?? "未知错误"}
           </span>
         )}
       </div>
@@ -356,10 +356,11 @@ export function UpdateBanner({
         {phase === "available" && updateInfo?.nativeHandle && (
           <button
             id="update-install-btn"
-            className="btn btn-primary btn-sm"
+            type="button"
+            className="ui-btn ui-btn-primary ui-btn-xs"
             onClick={() => void handleDownloadAndRestart()}
           >
-            Download &amp; Restart
+            下载并重启
           </button>
         )}
 
@@ -369,18 +370,19 @@ export function UpdateBanner({
             href={updateInfo.url}
             target="_blank"
             rel="noreferrer"
-            className="btn btn-primary btn-sm"
+            className="ui-btn ui-btn-primary ui-btn-xs"
             style={{ textDecoration: "none", display: "inline-flex", alignItems: "center", gap: 4 }}
           >
-            View Release <ExternalLink size={12} />
+            查看发布页 <ExternalLink size={12} />
           </a>
         )}
 
         {(phase === "available" || phase === "error" || phase === "up-to-date") && (
           <button
             id="update-dismiss-btn"
-            className="btn btn-sm"
-            aria-label="Dismiss update banner"
+            type="button"
+            className="ui-btn ui-btn-xs"
+            aria-label="关闭更新提示"
             onClick={() => {
               if (phase === "available" && updateInfo) {
                 setDismissedVersion(updateInfo.version);

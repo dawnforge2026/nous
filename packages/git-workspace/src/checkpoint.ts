@@ -18,6 +18,10 @@ export interface CaptureCheckpointResult {
   refName: string;
   treeOid: string;
   commitOid: string;
+  prevRefName?: string;
+  filesChanged: number;
+  additions: number;
+  deletions: number;
   skippedUnchanged: boolean;
   skippedOversizedFiles: Array<{ path: string; bytes: number }>;
 }
@@ -121,6 +125,10 @@ export async function captureCheckpoint(
           refName,
           treeOid,
           commitOid: prevCommitOid,
+          ...(prevRef ? { prevRefName: prevRef } : {}),
+          filesChanged: 0,
+          additions: 0,
+          deletions: 0,
           skippedUnchanged: true,
           skippedOversizedFiles,
         };
@@ -129,6 +137,7 @@ export async function captureCheckpoint(
 
     const headOid = await resolveOptionalRef(cwd, "HEAD");
     const parentOid = prevCommitOid ?? headOid;
+    const prevRefName = prevCommitOid && prevRef ? prevRef : headOid ? "HEAD" : undefined;
     const commitArgs = ["commit-tree", treeOid];
     if (parentOid) {
       commitArgs.push("-p", parentOid);
@@ -146,10 +155,32 @@ export async function captureCheckpoint(
 
     await runGit(cwd, ["update-ref", refName, commitOid]);
 
+    let filesChanged = 0;
+    let additions = 0;
+    let deletions = 0;
+    if (parentOid) {
+      const { stdout: numstatRaw } = await runGit(cwd, ["diff", "--numstat", parentOid, commitOid]).catch(() => ({
+        stdout: "",
+      }));
+      for (const line of numstatRaw.split(/\r?\n/).filter(Boolean)) {
+        const parts = line.split("\t");
+        if (parts.length < 3) continue;
+        filesChanged += 1;
+        const add = Number(parts[0]);
+        const del = Number(parts[1]);
+        if (Number.isFinite(add)) additions += add;
+        if (Number.isFinite(del)) deletions += del;
+      }
+    }
+
     return {
       refName,
       treeOid,
       commitOid,
+      ...(prevRefName ? { prevRefName } : {}),
+      filesChanged,
+      additions,
+      deletions,
       skippedUnchanged: false,
       skippedOversizedFiles,
     };

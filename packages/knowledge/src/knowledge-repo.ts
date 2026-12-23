@@ -1,11 +1,18 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { runGit } from "@nous/git-workspace";
 import type {
   EffortLevel,
   InvariantEntry,
+  KnowledgeCommitSummary,
+  KnowledgeFileKind,
+  KnowledgeFileNode,
+  KnowledgeFileReadResult,
+  KnowledgeFileScope,
+  KnowledgeFileWriteResult,
+  KnowledgeTreeResponse,
   PermissionLevel,
   SkillDraft,
   SkillIndexEntry,
@@ -15,7 +22,7 @@ import {
   mergeInvariantSnippet,
   parseAndValidateInvariants,
 } from "./invariants.js";
-import { assertNoSecrets } from "./secret-guard.js";
+import { assertNoSecrets, KnowledgeGuardError } from "./secret-guard.js";
 import {
   listSkillsInDir,
   loadSkillFromDir,
@@ -683,7 +690,11 @@ export class KnowledgeRegistry {
   }
 
   public async revertCommit(commitOid: string): Promise<string> {
-    await runGit(this.rootDir, ["revert", "--no-edit", commitOid], GIT_AUTHOR_ENV);
+    const clean = commitOid.trim();
+    if (!/^[0-9a-f]{7,40}$/i.test(clean)) {
+      throw new KnowledgeGuardError("INVALID_KNOWLEDGE_PATH", `Invalid commit SHA: "${commitOid}"`);
+    }
+    await runGit(this.rootDir, ["revert", "--no-edit", clean], GIT_AUTHOR_ENV);
     return (await runGit(this.rootDir, ["rev-parse", "HEAD"])).stdout.trim();
   }
 
@@ -696,6 +707,360 @@ export class KnowledgeRegistry {
         const sp = line.indexOf(" ");
         return { oid: line.slice(0, sp), subject: line.slice(sp + 1) };
       });
+  }
+
+  // ---------- Direct-Edit Knowledge CRUD (Cockpit UI / REST / CLI) ----------
+
+  private resolveTargetSlug(target?: BotKnowledgeTarget): string | null {
+    if (!target) return null;
+    const raw = target.slug ?? (target.name ? toBotSlug(target.name) : target.botId ? toBotSlug(target.botId) : null);
+    return raw ? assertSafeBotSlug(raw) : null;
+  }
+
+  private normalizeAndValidateKnowledgePath(
+    rawPath: string,
+    target?: BotKnowledgeTarget,
+  ): {
+    relPath: string;
+    absPath: string;
+    scope: KnowledgeFileScope;
+    kind: KnowledgeFileKind;
+    deletable: boolean;
+  } {
+    const trimmed = rawPath.trim().replaceAll("\\", "/").replace(/^\/+/, "");
+    if (!trimmed || trimmed.includes("\0") || !trimmed.endsWith(".md")) {
+      throw new KnowledgeGuardError(
+        "INVALID_KNOWLEDGE_PATH",
+        `Knowledge path must be a non-empty .md relative path: "${rawPath}"`,
+      );
+    }
+
+    const botSlug = this.resolveTargetSlug(target);
+    let candidate = trimmed;
+
+    // Support concise bot-relative shorthand paths (SOUL.md, INVARIANTS.md, skills/...)
+    if (botSlug && !candidate.startsWith("bots/") && !candidate.startsWith("global/") && candidate !== "INVARIANTS.md") {
+      candidate = `bots/${botSlug}/${candidate}`;
+    }
+
+    const segments = candidate.split("/").filter(Boolean);
+    if (
+      segments.length === 0 ||
+      segments.some((seg) => seg === "." || seg === ".." || seg.startsWith("."))
+    ) {
+      throw new KnowledgeGuardError(
+        "INVALID_KNOWLEDGE_PATH",
+        `Unsafe or hidden segment in knowledge path: "${rawPath}"`,
+      );
+    }
+
+    const normalizedRel = segments.join("/");
+    let scope: KnowledgeFileScope;
+    let kind: KnowledgeFileKind;
+    let deletable = false;
+
+    if (normalizedRel === "global/INVARIANTS.md" || normalizedRel === "INVARIANTS.md") {
+      scope = "global";
+      kind = "invariants";
+      deletable = false;
+    } else if (/^global\/skills\/[a-z0-9][a-z0-9_-]{0,63}\/SKILL\.md$/.test(normalizedRel)) {
+      scope = "global";
+      kind = "skill";
+      deletable = true;
+    } else if (/^global\/skills\/[a-z0-9][a-z0-9_-]{0,63}\/references\/[^/]+\.md$/.test(normalizedRel)) {
+      scope = "global";
+      kind = "reference";
+      deletable = true;
+    } else if (botSlug && normalizedRel === `bots/${botSlug}/SOUL.md`) {
+      scope = "bot";
+      kind = "soul";
+      deletable = false;
+    } else if (botSlug && normalizedRel === `bots/${botSlug}/INVARIANTS.md`) {
+      scope = "bot";
+      kind = "invariants";
+      deletable = false;
+    } else if (
+      botSlug &&
+      new RegExp(`^bots/${botSlug}/skills/[a-z0-9][a-z0-9_-]{0,63}/SKILL\\.md$`).test(normalizedRel)
+    ) {
+      scope = "bot";
+      kind = "skill";
+      deletable = true;
+    } else if (
+      botSlug &&
+      new RegExp(`^bots/${botSlug}/skills/[a-z0-9][a-z0-9_-]{0,63}/references/[^/]+\\.md$`).test(normalizedRel)
+    ) {
+      scope = "bot";
+      kind = "reference";
+      deletable = true;
+    } else {
+      throw new KnowledgeGuardError(
+        "INVALID_KNOWLEDGE_PATH",
+        `Knowledge path "${rawPath}" is outside the permitted Bot/Global markdown locations.`,
+      );
+    }
+
+    const absPath = resolve(this.rootDir, ...segments);
+    const relCheck = relative(this.rootDir, absPath);
+    if (!relCheck || relCheck.startsWith("..") || isAbsolute(relCheck)) {
+      throw new KnowledgeGuardError(
+        "INVALID_KNOWLEDGE_PATH",
+        `Knowledge path "${rawPath}" escapes repository root.`,
+      );
+    }
+
+    return { relPath: normalizedRel, absPath, scope, kind, deletable };
+  }
+
+  private collectSkillFiles(baseDir: string, relPrefix: string, scope: KnowledgeFileScope): KnowledgeFileNode[] {
+    if (!existsSync(baseDir)) return [];
+    const nodes: KnowledgeFileNode[] = [];
+    for (const entry of readdirSync(baseDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+      if (!SAFE_BOT_SLUG_RE.test(entry.name)) continue;
+      const skillDir = join(baseDir, entry.name);
+      const skillMd = join(skillDir, "SKILL.md");
+      if (existsSync(skillMd)) {
+        const st = statSync(skillMd);
+        nodes.push({
+          path: `${relPrefix}/${entry.name}/SKILL.md`,
+          name: `${entry.name}/SKILL.md`,
+          kind: "skill",
+          scope,
+          exists: true,
+          editable: true,
+          deletable: true,
+          byteSize: st.size,
+        });
+      }
+      const refsDir = join(skillDir, "references");
+      if (existsSync(refsDir)) {
+        for (const refEnt of readdirSync(refsDir, { withFileTypes: true })) {
+          if (!refEnt.isFile() || refEnt.name.startsWith(".") || !refEnt.name.endsWith(".md")) continue;
+          const refPath = join(refsDir, refEnt.name);
+          const st = statSync(refPath);
+          nodes.push({
+            path: `${relPrefix}/${entry.name}/references/${refEnt.name}`,
+            name: `${entry.name}/references/${refEnt.name}`,
+            kind: "reference",
+            scope,
+            exists: true,
+            editable: true,
+            deletable: true,
+            byteSize: st.size,
+          });
+        }
+      }
+    }
+    return nodes.sort((a, b) => a.path.localeCompare(b.path));
+  }
+
+  public listKnowledgeTree(target?: BotKnowledgeTarget): KnowledgeTreeResponse {
+    const botSlug = this.resolveTargetSlug(target);
+    const files: KnowledgeFileNode[] = [];
+
+    if (botSlug) {
+      const botDir = this.resolveSafeBotDir(botSlug);
+      const soulPath = join(botDir, "SOUL.md");
+      const soulExists = existsSync(soulPath);
+      files.push({
+        path: `bots/${botSlug}/SOUL.md`,
+        name: "SOUL.md",
+        kind: "soul",
+        scope: "bot",
+        exists: soulExists,
+        editable: true,
+        deletable: false,
+        ...(soulExists ? { byteSize: statSync(soulPath).size } : {}),
+      });
+
+      const invPath = join(botDir, "INVARIANTS.md");
+      const invExists = existsSync(invPath);
+      files.push({
+        path: `bots/${botSlug}/INVARIANTS.md`,
+        name: "INVARIANTS.md",
+        kind: "invariants",
+        scope: "bot",
+        exists: invExists,
+        editable: true,
+        deletable: false,
+        ...(invExists ? { byteSize: statSync(invPath).size } : {}),
+      });
+
+      files.push(...this.collectSkillFiles(join(botDir, "skills"), `bots/${botSlug}/skills`, "bot"));
+    }
+
+    const globalFiles: KnowledgeFileNode[] = [];
+    const globalInvAbs = this.globalInvariantsPath();
+    const globalInvRel = globalInvAbs.endsWith(join("global", "INVARIANTS.md"))
+      ? "global/INVARIANTS.md"
+      : "INVARIANTS.md";
+    const globalInvExists = existsSync(globalInvAbs);
+    globalFiles.push({
+      path: globalInvRel,
+      name: globalInvRel,
+      kind: "invariants",
+      scope: "global",
+      exists: globalInvExists,
+      editable: true,
+      deletable: false,
+      ...(globalInvExists ? { byteSize: statSync(globalInvAbs).size } : {}),
+    });
+    globalFiles.push(
+      ...this.collectSkillFiles(join(this.rootDir, "global", "skills"), "global/skills", "global"),
+    );
+
+    return {
+      ...(botSlug ? { botSlug } : {}),
+      files,
+      globalFiles,
+    };
+  }
+
+  private async logFileCommits(relPath: string, limit = 5): Promise<KnowledgeCommitSummary[]> {
+    if (!existsSync(join(this.rootDir, ".git"))) return [];
+    try {
+      const { stdout } = await runGit(this.rootDir, [
+        "log",
+        `-${limit}`,
+        "--format=%H%x1f%h%x1f%aI%x1f%s",
+        "--",
+        relPath,
+      ]);
+      return stdout
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => {
+          const [oid = "", shortOid = "", authoredAt = "", subject = ""] = line.split("\x1f");
+          return { oid, shortOid, authoredAt, subject };
+        })
+        .filter((c) => c.oid.length >= 7);
+    } catch {
+      return [];
+    }
+  }
+
+  public async readKnowledgeFile(
+    rawPath: string,
+    opts?: { target?: BotKnowledgeTarget },
+  ): Promise<KnowledgeFileReadResult> {
+    const resolved = this.normalizeAndValidateKnowledgePath(rawPath, opts?.target);
+    const exists = existsSync(resolved.absPath);
+    let content = "";
+    if (exists) {
+      content = readFileSync(resolved.absPath, "utf-8");
+    } else if (resolved.kind === "soul") {
+      content = DEFAULT_SOUL_MD;
+    } else if (resolved.kind === "invariants") {
+      content = "# INVARIANTS\n\n";
+    }
+    const commits = await this.logFileCommits(resolved.relPath, 5);
+    return {
+      path: resolved.relPath,
+      content,
+      exists,
+      scope: resolved.scope,
+      kind: resolved.kind,
+      editable: true,
+      deletable: resolved.deletable,
+      commits,
+    };
+  }
+
+  public async writeKnowledgeFile(
+    rawPath: string,
+    content: string,
+    opts?: { target?: BotKnowledgeTarget; commitMessage?: string; confirmGlobal?: boolean },
+  ): Promise<KnowledgeFileWriteResult> {
+    const resolved = this.normalizeAndValidateKnowledgePath(rawPath, opts?.target);
+    if (resolved.scope === "global" && !opts?.confirmGlobal) {
+      throw new KnowledgeGuardError(
+        "GLOBAL_EDIT_CONFIRM_REQUIRED",
+        `Editing global knowledge file "${resolved.relPath}" requires explicit confirmation (confirmGlobal: true).`,
+      );
+    }
+
+    assertNoSecrets(content);
+    if (resolved.kind === "invariants") {
+      parseAndValidateInvariants(content);
+    } else if (resolved.kind === "skill") {
+      parseAndValidateSkillMarkdown(content);
+    }
+
+    const normalizedContent = content.endsWith("\n") ? content : `${content}\n`;
+    mkdirSync(dirname(resolved.absPath), { recursive: true });
+    writeFileSync(resolved.absPath, normalizedContent, "utf-8");
+
+    if (!existsSync(join(this.rootDir, ".git"))) {
+      await this.init();
+    }
+
+    await runGit(this.rootDir, ["add", "--", resolved.relPath], GIT_AUTHOR_ENV);
+    const status = (await runGit(this.rootDir, ["status", "--porcelain", "--", resolved.relPath])).stdout.trim();
+    const changed = status.length > 0;
+    if (changed) {
+      const msg =
+        opts?.commitMessage?.trim() ||
+        `knowledge(${resolved.scope}): update ${resolved.relPath}`;
+      await runGit(this.rootDir, ["commit", "-m", msg, "--", resolved.relPath], GIT_AUTHOR_ENV);
+    }
+
+    const commitOid = (await runGit(this.rootDir, ["rev-parse", "HEAD"])).stdout.trim();
+    return {
+      path: resolved.relPath,
+      commitOid,
+      byteSize: Buffer.byteLength(normalizedContent, "utf-8"),
+      changed,
+    };
+  }
+
+  public async deleteKnowledgeFile(
+    rawPath: string,
+    opts?: { target?: BotKnowledgeTarget; confirmGlobal?: boolean },
+  ): Promise<{ path: string; commitOid: string; deleted: true }> {
+    const resolved = this.normalizeAndValidateKnowledgePath(rawPath, opts?.target);
+    if (!resolved.deletable) {
+      throw new KnowledgeGuardError(
+        "PROTECTED_KNOWLEDGE_FILE",
+        `Core knowledge file "${resolved.relPath}" cannot be deleted.`,
+      );
+    }
+    if (resolved.scope === "global" && !opts?.confirmGlobal) {
+      throw new KnowledgeGuardError(
+        "GLOBAL_EDIT_CONFIRM_REQUIRED",
+        `Deleting global knowledge file "${resolved.relPath}" requires explicit confirmation (confirmGlobal: true).`,
+      );
+    }
+    if (!existsSync(resolved.absPath)) {
+      throw new KnowledgeGuardError(
+        "KNOWLEDGE_FILE_NOT_FOUND",
+        `Knowledge file not found: "${resolved.relPath}"`,
+      );
+    }
+
+    rmSync(resolved.absPath, { force: true });
+    // Prune empty skill parent directory if empty
+    const parent = dirname(resolved.absPath);
+    try {
+      if (existsSync(parent) && readdirSync(parent).length === 0) {
+        rmSync(parent, { recursive: true, force: true });
+      }
+    } catch {
+      // ignore non-empty dir
+    }
+
+    await runGit(this.rootDir, ["add", "-A", "--", resolved.relPath], GIT_AUTHOR_ENV);
+    const status = (await runGit(this.rootDir, ["status", "--porcelain", "--", resolved.relPath])).stdout.trim();
+    if (status) {
+      await runGit(
+        this.rootDir,
+        ["commit", "-m", `knowledge(${resolved.scope}): delete ${resolved.relPath}`, "--", resolved.relPath],
+        GIT_AUTHOR_ENV,
+      );
+    }
+
+    const commitOid = (await runGit(this.rootDir, ["rev-parse", "HEAD"])).stdout.trim();
+    return { path: resolved.relPath, commitOid, deleted: true };
   }
 }
 
