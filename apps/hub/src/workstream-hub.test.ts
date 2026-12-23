@@ -6,6 +6,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { generateEd25519KeyPair, signChallenge } from "./auth.js";
 import { HubServer } from "./hub-server.js";
 
+const HOST_PLATFORM =
+  process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
+
 interface MockRpcCall {
   method: string;
   params: Record<string, unknown>;
@@ -64,7 +67,7 @@ describe("v0.7.0 Workstreams & Multi-Bot Hub Control Plane", () => {
               params: {
                 nodeId: opts.nodeId,
                 name: opts.nodeId,
-                platform: "linux",
+                platform: HOST_PLATFORM,
                 arch: "x64",
                 publicKey: publicKeyPem,
                 challengeSignature: sig,
@@ -728,7 +731,7 @@ describe("v0.7.0 Workstreams & Multi-Bot Hub Control Plane", () => {
     hub.orchestrator.upsertNode({
       id: "node-k",
       name: "Node K",
-      platform: "linux",
+      platform: HOST_PLATFORM,
       arch: "x64",
       publicKey: "pk-k",
       capabilities: { acpProviders: ["mock-acp"], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
@@ -849,7 +852,7 @@ describe("v0.7.0 Workstreams & Multi-Bot Hub Control Plane", () => {
     hub.orchestrator.upsertNode({
       id: "node-b",
       name: "Node B",
-      platform: "linux",
+      platform: HOST_PLATFORM,
       arch: "x64",
       publicKey: "pk-b",
       capabilities: { acpProviders: ["mock-acp"], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
@@ -1132,7 +1135,7 @@ describe("v0.7.0 Workstreams & Multi-Bot Hub Control Plane", () => {
     hub.orchestrator.upsertNode({
       id: "node-1",
       name: "Node 1",
-      platform: "linux",
+      platform: HOST_PLATFORM,
       arch: "x64",
       publicKey: "pk-1",
       capabilities: { acpProviders: ["mock-acp"], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
@@ -1142,7 +1145,7 @@ describe("v0.7.0 Workstreams & Multi-Bot Hub Control Plane", () => {
     hub.orchestrator.upsertNode({
       id: "node-2",
       name: "Node 2",
-      platform: "linux",
+      platform: HOST_PLATFORM,
       arch: "x64",
       publicKey: "pk-2",
       capabilities: { acpProviders: ["mock-acp"], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },

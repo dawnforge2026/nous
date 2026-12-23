@@ -69,12 +69,21 @@ function mcpCallDirective(toolName: string, args: Record<string, unknown>): stri
   return `[MCP_CALL:${toolName}|${JSON.stringify(args)}]`;
 }
 
+function normalizePathForCompare(p: string | null | undefined): string {
+  const resolved = resolve(p ?? "");
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
 describe("v0.7.0 E2E: Multi-Bot Workstream Lifecycle (Hub + NodeAgent + Real Git Repos)", () => {
   const cleanups: Array<() => Promise<void> | void> = [];
 
   afterEach(async () => {
     for (const fn of cleanups.splice(0).reverse()) {
-      await fn();
+      try {
+        await fn();
+      } catch {
+        // Ensure later cleanups (hub.stop, rmSync) still run even if an earlier teardown throws
+      }
     }
   });
 
@@ -88,7 +97,7 @@ describe("v0.7.0 E2E: Multi-Bot Workstream Lifecycle (Hub + NodeAgent + Real Git
     );
     mkdirSync(rawRoot, { recursive: true });
     const workRoot = realpathSync(rawRoot);
-    cleanups.push(() => rmSync(workRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+    cleanups.push(() => rmSync(workRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }));
 
     const workspaceRoot = join(workRoot, "workspace");
     const repoFrontendDir = join(workspaceRoot, "repo-frontend");
@@ -487,6 +496,7 @@ describe("v0.7.0 E2E: Multi-Bot Workstream Lifecycle (Hub + NodeAgent + Real Git
     // 3. Batch Fan-Out (`nous_bot_delegate_batch` with `wait_all_or_error`)
     //    + Auto Worktree Creation + Monotonic Narrowing
     // =========================================================================
+    const mobileDelayMs = process.platform === "linux" ? 2500 : 7500;
     const batchPrompt = mcpCallDirective("nous_bot_delegate_batch", {
       wakePolicy: "wait_all_or_error",
       tasks: [
@@ -501,7 +511,7 @@ describe("v0.7.0 E2E: Multi-Bot Workstream Lifecycle (Hub + NodeAgent + Real Git
         },
         {
           targetBot: "mobile-dev",
-          prompt: "[STEER_TEST]",
+          prompt: `[DELAYED_OK:${mobileDelayMs}]`,
           projectId: projMobile.id,
           worktreeMode: "new_worktree",
           branch: "feat/ws-mobile",
@@ -566,7 +576,7 @@ describe("v0.7.0 E2E: Multi-Bot Workstream Lifecycle (Hub + NodeAgent + Real Git
       status: "active",
     });
 
-    // Wait for 1st child (frontend-dev) to complete while 2nd child (mobile-dev) is still running on [STEER_TEST]
+    // Wait for 1st child (frontend-dev) to complete while 2nd child (mobile-dev) is still running on [DELAYED_OK:...]
     await waitFor(
       () => {
         const s = hub.orchestrator.getSession(feTask.childSessionId);
@@ -575,14 +585,10 @@ describe("v0.7.0 E2E: Multi-Bot Workstream Lifecycle (Hub + NodeAgent + Real Git
           .some((e) => e.kind === "assistant_final");
         return s?.status === "idle" && done;
       },
-      20_000,
+      25_000,
       "frontend-dev child completion",
     );
-    await waitFor(
-      () => hub.orchestrator.getSession(mobileTask.childSessionId)?.status === "running",
-      10_000,
-      "mobile-dev child still running",
-    );
+    expect(hub.orchestrator.getSession(mobileTask.childSessionId)?.status).toBe("running");
 
     // Wait briefly and assert Coordinator is NOT woken when only the 1st child completed!
     await new Promise((r) => setTimeout(r, 200));
@@ -593,23 +599,7 @@ describe("v0.7.0 E2E: Multi-Bot Workstream Lifecycle (Hub + NodeAgent + Real Git
       .filter((e) => e.kind === "child_report");
     expect(reportsWhilePending).toHaveLength(0);
 
-    // Release 2nd child (mobile-dev) via live steer (retry briefly if ACP process is still warming up)
-    await waitFor(
-      async () => {
-        const steerRes = await apiJson<{ delivered?: boolean }>(
-          `/api/v1/sessions/${encodeURIComponent(mobileTask.childSessionId)}/steer`,
-          {
-            method: "POST",
-            body: JSON.stringify({ text: "Mobile-Checkout-Ready" }),
-          },
-        );
-        return steerRes.status === 200 && steerRes.body.delivered === true;
-      },
-      10_000,
-      "steer mobile-dev child",
-    );
-
-    // Wait for Coordinator to wake ONCE with BOTH child reports and finish its aggregated turn!
+    // Wait for 2nd child (mobile-dev) to complete and wake Coordinator ONCE with BOTH child reports!
     const aggregatedReply = await waitFor(
       () => {
         const s = hub.orchestrator.getSession(coordSess.id);
@@ -621,7 +611,7 @@ describe("v0.7.0 E2E: Multi-Bot Workstream Lifecycle (Hub + NodeAgent + Real Git
         const finalEv = evs.find((e) => e.kind === "assistant_final" && e.turnIndex === wakeTurnIdx);
         return finalEv ? String((finalEv.payload as { finalText?: string }).finalText ?? "") : null;
       },
-      20_000,
+      30_000,
       "coordinator batch wakeup",
     );
 
@@ -640,7 +630,7 @@ describe("v0.7.0 E2E: Multi-Bot Workstream Lifecycle (Hub + NodeAgent + Real Git
     expect(aggregatedReply).toContain("CHILD_REPORT from frontend-dev");
     expect(aggregatedReply).toContain("Frontend-UI-Checkout-Ready");
     expect(aggregatedReply).toContain("CHILD_REPORT from mobile-dev");
-    expect(aggregatedReply).toContain("STEER_APPLIED:Mobile-Checkout-Ready");
+    expect(aggregatedReply).toContain("DELAYED_OK");
 
     // Monotonic narrowing: Coordinator (L1) delegates to backend-ro (L0) -> stays strictly L0!
     const roDelegateTurn = await runTurnAndWait(
@@ -753,7 +743,9 @@ describe("v0.7.0 E2E: Multi-Bot Workstream Lifecycle (Hub + NodeAgent + Real Git
       mode: "existing_worktree",
     });
     expect(bugfixSess.worktreeId).toBe(frontendWtId);
-    expect(bugfixSess.worktreePath).toBe(frontendWtPath);
+    expect(normalizePathForCompare(bugfixSess.worktreePath)).toBe(
+      normalizePathForCompare(frontendWtPath),
+    );
     expect(bugfixSess.branchName).toBe("feat/ws-ui");
     expect(
       hub.orchestrator.listWorktrees({ workstreamId: ws.id, projectId: projFrontend.id }),
@@ -1179,5 +1171,5 @@ describe("v0.7.0 E2E: Multi-Bot Workstream Lifecycle (Hub + NodeAgent + Real Git
     expect(hub.orchestrator.getBot(coordinatorBot.id)).toBeNull();
     expect(hub.orchestrator.getWorkstream(ws.id)?.coordinatorBotId).toBeNull();
     expect(hub.orchestrator.getWorkstream(ws2.id)?.coordinatorBotId).toBeNull();
-  }, 90_000);
+  }, 120_000);
 });

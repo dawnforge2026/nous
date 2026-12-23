@@ -661,8 +661,13 @@ describe("@nous/cli", () => {
       started.hub.orchestrator.upsertNode({
         id: "node-cli-test",
         name: "CLI Test Node",
-        platform: "linux",
-        arch: "x64",
+        platform:
+          process.platform === "win32"
+            ? "win32"
+            : process.platform === "darwin"
+              ? "darwin"
+              : "linux",
+        arch: process.arch === "arm64" ? "arm64" : "x64",
         publicKey: "pub-cli-test",
         capabilities: {
           acpProviders: ["codex-acp"],
