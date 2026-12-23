@@ -12,7 +12,7 @@ import {
   subscribeNativeUpdateProgress,
 } from "../lib/tauri-bridge.js";
 
-export const WEB_APP_VERSION = "0.6.1";
+export const WEB_APP_VERSION = "0.7.0";
 export const RELEASES_REPO = "dawnforge2026/nous";
 const GITHUB_RELEASES_URL = `https://github.com/${RELEASES_REPO}/releases/latest`;
 

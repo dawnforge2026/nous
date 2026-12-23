@@ -24,12 +24,16 @@ import {
 import {
   formatCompactNumber,
   formatNodeDisplay,
+  formatPermissionBadge,
   formatRelativeTime,
   getSessionDisplayTitle,
   hubFetch,
+  normalizePermissionCapability,
   type BotSummary,
   type CronJobRecord,
   type NodeSummary,
+  type PermissionCapability,
+  type ProjectSummary,
   type ProviderCatalogEntry,
   type SessionSummary,
 } from "../lib/api.js";
@@ -93,6 +97,7 @@ interface BotHubViewProps {
   hubUrl: string;
   bot: BotSummary;
   nodes: NodeSummary[];
+  projects?: ProjectSummary[];
   sessions: SessionSummary[];
   cronJobs: CronJobRecord[];
   theme: "light" | "dark";
@@ -131,16 +136,16 @@ function sessionStatusMeta(status: string): { dotClass: string; label?: string }
   return { dotClass: "offline" };
 }
 
-const PERMISSION_HELP: Record<string, string> = {
-  L0: "L0（仅只读）：仅允许读取与检索代码/文档，禁止修改文件、运行写命令或对外发消息。",
-  L1: "L1（本地开发 · 推荐）：允许在授权工作目录读写文件与执行常规构建测试，禁止高危越界操作。",
-  L2: "L2（完整能力 + 审批）：可发起高危系统或外部写操作，执行前须由主人人工审批确认。",
+const PERMISSION_HELP: Record<PermissionCapability, string> = {
+  L0: "L0（只读）：仅允许读取与检索，硬拒绝一切写文件、Shell 执行、L1/L2 工具及事项写操作（优先级高于 bypass）。",
+  L1: "L1（可读写 · 高危必审）：允许本地读写开发、建 Worktree 与多 Bot 委派；遇到任何 L2 高危命令或外部写操作一律强制弹主人审批。",
 };
 
 export function BotHubView({
   hubUrl,
   bot,
   nodes,
+  projects = [],
   sessions,
   cronJobs,
   theme,
@@ -162,12 +167,16 @@ export function BotHubView({
 
   // Bot Settings form state
   const [name, setName] = useState(bot.name);
+  const [description, setDescription] = useState(bot.description ?? "");
+  const [defaultProjectId, setDefaultProjectId] = useState(bot.defaultProjectId ?? "");
   const [defaultNodeId, setDefaultNodeId] = useState(bot.defaultNodeId);
   const [defaultProvider, setDefaultProvider] = useState(bot.defaultProvider);
   const [defaultModel, setDefaultModel] = useState(bot.defaultModel);
   const [customModelMode, setCustomModelMode] = useState(false);
   const [defaultEffort, setDefaultEffort] = useState(bot.defaultEffort);
-  const [permissionPolicy, setPermissionPolicy] = useState(bot.permissionPolicy);
+  const [permissionPolicy, setPermissionPolicy] = useState<PermissionCapability>(() =>
+    normalizePermissionCapability(bot.permissionPolicy),
+  );
   const [acpPermissionPolicy, setAcpPermissionPolicy] = useState<"auto_l1" | "strict_ask" | "bypass">(
     bot.acpPermissionPolicy ?? "auto_l1",
   );
@@ -216,12 +225,14 @@ export function BotHubView({
 
   useEffect(() => {
     setName(bot.name);
+    setDescription(bot.description ?? "");
+    setDefaultProjectId(bot.defaultProjectId ?? "");
     setDefaultNodeId(bot.defaultNodeId);
     setDefaultProvider(bot.defaultProvider);
     setDefaultModel(bot.defaultModel);
     setCustomModelMode(false);
     setDefaultEffort(bot.defaultEffort);
-    setPermissionPolicy(bot.permissionPolicy);
+    setPermissionPolicy(normalizePermissionCapability(bot.permissionPolicy));
     setAcpPermissionPolicy(bot.acpPermissionPolicy ?? "auto_l1");
     setHomeDir(bot.homeDir);
     setEnabledSkillsText((bot.enabledSkills ?? []).join(", "));
@@ -366,6 +377,8 @@ export function BotHubView({
         method: "PATCH",
         body: JSON.stringify({
           name: name.trim() || bot.name,
+          description: description.trim(),
+          defaultProjectId: defaultProjectId || null,
           defaultNodeId,
           defaultProvider: defaultProvider.trim(),
           defaultModel: defaultModel.trim(),
@@ -567,11 +580,21 @@ export function BotHubView({
                   <span className={`status-dot ${botNode?.status === "online" ? "online" : "offline"}`} />
                   {botNode ? formatNodeDisplay(botNode) : bot.defaultNodeId}
                 </span>
-                <span className="ui-badge mono">{bot.permissionPolicy}</span>
+                <span
+                  className={`ui-badge mono ${formatPermissionBadge(bot.permissionPolicy).level === "L0" ? "ui-badge-warn" : ""}`}
+                  title={formatPermissionBadge(bot.permissionPolicy).fullLabel}
+                >
+                  {formatPermissionBadge(bot.permissionPolicy).shortLabel}
+                </span>
               </div>
               <div className="mono" style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
                 {bot.defaultProvider} / {bot.defaultModel} · {bot.defaultEffort}
               </div>
+              {bot.description && (
+                <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>
+                  {bot.description}
+                </div>
+              )}
             </div>
           </div>
 
@@ -1027,9 +1050,39 @@ export function BotHubView({
               </div>
               <div>
                 <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                  默认工作目录 (homeDir)
+                  职责描述（可选，供多 Bot 委派发现）
                 </label>
-                <input className="ui-input mono" value={homeDir} onChange={(e) => setHomeDir(e.target.value)} />
+                <input
+                  className="ui-input"
+                  placeholder="例如：专注后端架构审阅与只读问题排查（留空时自动提取 SOUL.md 首段）"
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                />
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
+                <div>
+                  <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                    默认工作目录 (homeDir)
+                  </label>
+                  <input className="ui-input mono" value={homeDir} onChange={(e) => setHomeDir(e.target.value)} />
+                </div>
+                <div>
+                  <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                    默认关联项目仓库（可选）
+                  </label>
+                  <select
+                    className="ui-select"
+                    value={defaultProjectId}
+                    onChange={(e) => setDefaultProjectId(e.target.value)}
+                  >
+                    <option value="">不绑定默认项目</option>
+                    {projects.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.defaultBranch} · {p.nodeId})
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             </section>
 
@@ -1135,25 +1188,36 @@ export function BotHubView({
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
                 <div>
                   <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                    权限上限 (L0 / L1 / L2)
+                    Bot 能力上限
                   </label>
                   <select
                     className="ui-select"
                     value={permissionPolicy}
-                    onChange={(e) => setPermissionPolicy(e.target.value)}
+                    onChange={(e) => setPermissionPolicy(e.target.value as PermissionCapability)}
                   >
-                    <option value="L0">L0 · 仅只读</option>
-                    <option value="L1">L1 · 本地开发（推荐）</option>
-                    <option value="L2">L2 · 完整权限（高危审批）</option>
+                    <option value="L0">L0 · 只读（禁止写文件/执行命令）</option>
+                    <option value="L1">L1 · 可读写（高危操作强制审批）</option>
                   </select>
                   <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4, lineHeight: 1.45 }}>
-                    {PERMISSION_HELP[permissionPolicy] ?? PERMISSION_HELP.L1}
+                    {PERMISSION_HELP[permissionPolicy]}
                   </div>
+                  {bot.permissionPolicy?.trim().toUpperCase() === "L2" && (
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: "var(--accent-primary)",
+                        marginTop: 4,
+                        lineHeight: 1.45,
+                      }}
+                    >
+                      该 Bot 历史记录为 L2，已按现行二态权限收敛展示为 L1 可读写（L2 高危操作仍一律强制审批）。
+                    </div>
+                  )}
                 </div>
 
                 <div>
                   <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                    ACP 工具审批策略
+                    本地 ACP 工具审批策略
                   </label>
                   <select
                     className="ui-select"
@@ -1163,9 +1227,12 @@ export function BotHubView({
                     }
                   >
                     <option value="auto_l1">auto_l1 · 常规放行 / 高危审批（推荐）</option>
-                    <option value="strict_ask">strict_ask · 每次写操作均人工确认</option>
-                    <option value="bypass">bypass · 全自动放行（仅限隔离沙箱）</option>
+                    <option value="strict_ask">strict_ask · 每次本地写操作均人工确认</option>
+                    <option value="bypass">bypass · 本地工具免审（仅限隔离沙箱）</option>
                   </select>
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4, lineHeight: 1.45 }}>
+                    仅控制节点本地 ACP 工具弹窗频率；L0 只读硬限制与 Hub 侧外部 L2 高危工具永远不受 bypass 影响。
+                  </div>
                 </div>
 
                 <div>

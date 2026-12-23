@@ -1,15 +1,28 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   AcpPermissionPolicySchema,
+  CowStrategySchema,
+  DelegationWakePolicySchema,
   McpServerConfigSchema,
   ProjectCreateInputSchema,
   ProjectUpdateInputSchema,
+  SessionContextModeSchema,
+  WORKSTREAM_BRIEF_MAX_BYTES,
+  WORKSTREAM_CLOSURE_MAX_BYTES,
+  WORKSTREAM_DOC_MAX_BYTES,
+  WorkstreamCreateInputSchema,
+  WorkstreamDocSlugSchema,
+  WorkstreamDocUpsertInputSchema,
+  WorkstreamUpdateInputSchema,
+  WorktreeRecordStatusSchema,
   type AcpPermissionPolicy,
   type ActiveRunReport,
   type ApprovalDecision,
   type ApprovalRequest,
   type CanonicalTurnEvent,
+  type CowStrategy,
   type CronJob,
+  type DelegationWakePolicy,
   type EffortLevel,
   type McpServerConfig,
   type NodeCapabilities,
@@ -22,10 +35,21 @@ import {
   type ProjectCreateInput,
   type ProjectRecord,
   type ProjectUpdateInput,
+  type SessionContextMode,
   type SessionStatus,
   type SkillDraft,
   type SkillDraftKind,
   type SkillDraftStatus,
+  type WorkstreamCreateInput,
+  type WorkstreamDoc,
+  type WorkstreamDocSummary,
+  type WorkstreamDocUpsertInput,
+  type WorkstreamRecord,
+  type WorkstreamSearchHit,
+  type WorkstreamStatus,
+  type WorkstreamUpdateInput,
+  type WorktreeRecord,
+  type WorktreeRecordStatus,
 } from "@nous/protocol";
 import {
   buildCoreHandoffPrompt,
@@ -221,8 +245,28 @@ export interface PendingChildReport {
   botName: string;
   status: string;
   summaryText: string;
+  batchId?: string | null;
   createdAt: number;
 }
+
+export interface DelegationBatchRecord {
+  id: string;
+  parentSessionId: string;
+  workstreamId: string | null;
+  wakePolicy: DelegationWakePolicy;
+  expectedSessions: string[];
+  completedSessions: string[];
+  status: "open" | "flushed" | "cancelled";
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type WorkstreamSummaryRecord = WorkstreamRecord & {
+  activeSessionCount: number;
+  totalSessionCount: number;
+  activeWorktreeCount: number;
+  docCount: number;
+};
 
 export interface NodeRecord {
   id: string;
@@ -240,6 +284,8 @@ export interface BotRecord {
   id: string;
   name: string;
   slug: string;
+  description?: string;
+  defaultProjectId?: string | null;
   defaultNodeId: string;
   defaultProvider: string;
   defaultModel: string;
@@ -266,6 +312,9 @@ export interface SessionRecord {
   title: string | null;
   source: string | null;
   projectId: string | null;
+  workstreamId: string | null;
+  stageTag: string | null;
+  contextMode: SessionContextMode;
   worktreeId: string | null;
   worktreePath: string | null;
   branchName: string | null;
@@ -337,6 +386,14 @@ export class GuardrailError extends Error {
 
 function sha256Json(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+function utf8ByteLength(text: string): number {
+  return Buffer.byteLength(text, "utf8");
+}
+
+function escapeSqlLike(value: string): string {
+  return value.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
 }
 
 /**
@@ -554,6 +611,8 @@ export class CoreOrchestrator {
     id?: string;
     name: string;
     slug?: string;
+    description?: string;
+    defaultProjectId?: string | null;
     defaultNodeId: string;
     defaultProvider: string;
     defaultModel: string;
@@ -597,12 +656,22 @@ export class CoreOrchestrator {
     const validatedMcpServers = (params.mcpServers ?? []).map((srv) =>
       McpServerConfigSchema.parse(srv),
     );
+    const normalizedDescription =
+      typeof params.description === "string" && params.description.trim().length > 0
+        ? params.description.trim()
+        : undefined;
+    const normalizedDefaultProjectId =
+      typeof params.defaultProjectId === "string" && params.defaultProjectId.trim().length > 0
+        ? params.defaultProjectId.trim()
+        : null;
     const now = Date.now();
     const configJson = JSON.stringify({
       slug,
       skillPacks: params.skillPacks ?? [],
       ...(validatedAcpPolicy ? { acpPermissionPolicy: validatedAcpPolicy } : {}),
       ...(validatedMcpServers.length > 0 ? { mcpServers: validatedMcpServers } : {}),
+      ...(normalizedDescription ? { description: normalizedDescription } : {}),
+      ...(normalizedDefaultProjectId ? { defaultProjectId: normalizedDefaultProjectId } : {}),
     });
     this.coreDb.db
       .prepare(
@@ -635,6 +704,8 @@ export class CoreOrchestrator {
     patch: {
       name?: string;
       slug?: string;
+      description?: string | null;
+      defaultProjectId?: string | null;
       defaultNodeId?: string;
       defaultProvider?: string;
       defaultModel?: string;
@@ -705,6 +776,22 @@ export class CoreOrchestrator {
       }
     }
 
+    let nextDescription: string | undefined = existing.description;
+    if (patch.description === null) {
+      nextDescription = undefined;
+    } else if (patch.description !== undefined) {
+      const trimmed = patch.description.trim();
+      nextDescription = trimmed.length > 0 ? trimmed : undefined;
+    }
+
+    let nextDefaultProjectId: string | null = existing.defaultProjectId ?? null;
+    if (patch.defaultProjectId === null) {
+      nextDefaultProjectId = null;
+    } else if (patch.defaultProjectId !== undefined) {
+      const trimmed = patch.defaultProjectId.trim();
+      nextDefaultProjectId = trimmed.length > 0 ? trimmed : null;
+    }
+
     const nextName = patch.name?.trim() || existing.name;
     const nextProvider = patch.defaultProvider?.trim() || existing.defaultProvider;
     const nextModel = patch.defaultModel?.trim() || existing.defaultModel;
@@ -726,6 +813,8 @@ export class CoreOrchestrator {
       skillPacks: nextSkillPacks,
       ...(nextAcpPolicy ? { acpPermissionPolicy: nextAcpPolicy } : {}),
       ...(nextMcpServers.length > 0 ? { mcpServers: nextMcpServers } : {}),
+      ...(nextDescription ? { description: nextDescription } : {}),
+      ...(nextDefaultProjectId ? { defaultProjectId: nextDefaultProjectId } : {}),
     });
 
     this.coreDb.db
@@ -777,9 +866,13 @@ export class CoreOrchestrator {
       this.deleteSessionIdsInTx(toDelete);
       deletedSessionIds.push(...toDelete);
 
+      const now = Date.now();
       this.coreDb.db
         .prepare("UPDATE projects SET default_bot_id = NULL, updated_at = ? WHERE default_bot_id = ?")
-        .run(Date.now(), existing.id);
+        .run(now, existing.id);
+      this.coreDb.db
+        .prepare("UPDATE workstreams SET coordinator_bot_id = NULL, updated_at = ? WHERE coordinator_bot_id = ?")
+        .run(now, existing.id);
       this.coreDb.db
         .prepare("UPDATE cron_jobs SET bot_id = NULL, enabled = 0 WHERE bot_id = ?")
         .run(existing.id);
@@ -820,6 +913,8 @@ export class CoreOrchestrator {
       skillPacks?: string[];
       acpPermissionPolicy?: AcpPermissionPolicy;
       mcpServers?: McpServerConfig[];
+      description?: string;
+      defaultProjectId?: string | null;
     } = {};
     try {
       parsedCfg = JSON.parse(row.config_json || "{}") as typeof parsedCfg;
@@ -842,6 +937,14 @@ export class CoreOrchestrator {
         if (parsed.success) mcpServers.push(parsed.data);
       }
     }
+    const description =
+      typeof parsedCfg.description === "string" && parsedCfg.description.trim().length > 0
+        ? parsedCfg.description.trim()
+        : undefined;
+    const defaultProjectId =
+      typeof parsedCfg.defaultProjectId === "string" && parsedCfg.defaultProjectId.trim().length > 0
+        ? parsedCfg.defaultProjectId.trim()
+        : null;
     return {
       id: row.id,
       name: row.name,
@@ -850,6 +953,8 @@ export class CoreOrchestrator {
         (fallbackSlug.length >= 2
           ? fallbackSlug
           : `bot_${createHash("sha256").update(row.name, "utf-8").digest("hex").slice(0, 8)}`),
+      ...(description ? { description } : {}),
+      defaultProjectId,
       defaultNodeId: row.default_node_id,
       defaultProvider: row.default_provider,
       defaultModel: row.default_model,
@@ -979,6 +1084,704 @@ export class CoreOrchestrator {
     };
   }
 
+  // ---------- Workstreams, Docs & FTS5 ----------
+
+  private mapWorkstreamRow(row: Record<string, unknown>): WorkstreamRecord {
+    let tags: string[] = [];
+    try {
+      const parsed = JSON.parse(String(row.tags_json ?? "[]"));
+      if (Array.isArray(parsed)) {
+        tags = parsed.filter((t): t is string => typeof t === "string");
+      }
+    } catch {
+      tags = [];
+    }
+    return {
+      id: String(row.id),
+      title: String(row.title),
+      status: row.status as WorkstreamStatus,
+      coordinatorBotId: (row.coordinator_bot_id as string | null) ?? null,
+      briefMd: String(row.brief_md ?? ""),
+      closureSummary: (row.closure_summary as string | null) ?? null,
+      tags,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+      archivedAt: row.archived_at !== null && row.archived_at !== undefined ? Number(row.archived_at) : null,
+    };
+  }
+
+  private mapWorkstreamDocRow(row: Record<string, unknown>): WorkstreamDoc {
+    const contentMd = String(row.content_md ?? "");
+    return {
+      id: String(row.id),
+      workstreamId: String(row.workstream_id),
+      slug: String(row.slug),
+      title: String(row.title),
+      authorBotId: (row.author_bot_id as string | null) ?? null,
+      byteSize: utf8ByteLength(contentMd),
+      updatedAt: Number(row.updated_at),
+      contentMd,
+    };
+  }
+
+  private reindexWorkstreamFtsInTx(ws: {
+    id: string;
+    title: string;
+    briefMd: string;
+    closureSummary: string | null;
+  }): void {
+    this.coreDb.db.prepare("DELETE FROM workstream_fts WHERE workstream_id = ?").run(ws.id);
+    this.coreDb.db
+      .prepare(
+        "INSERT INTO workstream_fts (workstream_id, title, brief_md, closure_summary) VALUES (?, ?, ?, ?)",
+      )
+      .run(ws.id, ws.title, ws.briefMd, ws.closureSummary ?? "");
+  }
+
+  public createWorkstream(raw: WorkstreamCreateInput): WorkstreamRecord {
+    const parsed = WorkstreamCreateInputSchema.parse(raw);
+    const briefMd = parsed.briefMd ?? "";
+    if (utf8ByteLength(briefMd) > WORKSTREAM_BRIEF_MAX_BYTES) {
+      throw new GuardrailError(
+        "WORKSTREAM_BRIEF_TOO_LARGE",
+        `briefMd must not exceed ${WORKSTREAM_BRIEF_MAX_BYTES} bytes`,
+      );
+    }
+
+    let coordinatorBotId: string | null = null;
+    if (parsed.coordinatorBotId) {
+      const bot = this.getBotByNameOrId(parsed.coordinatorBotId);
+      if (!bot) {
+        throw new GuardrailError("BOT_NOT_FOUND", `Unknown coordinator bot: ${parsed.coordinatorBotId}`);
+      }
+      coordinatorBotId = bot.id;
+    }
+
+    const tags = [...new Set(parsed.tags ?? [])];
+    const id = `ws_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const now = Date.now();
+
+    this.coreDb.transaction(() => {
+      this.coreDb.db
+        .prepare(
+          `INSERT INTO workstreams (
+             id, title, status, coordinator_bot_id, brief_md, closure_summary,
+             tags_json, created_at, updated_at, archived_at
+           ) VALUES (?, ?, 'active', ?, ?, NULL, ?, ?, ?, NULL)`,
+        )
+        .run(id, parsed.title, coordinatorBotId, briefMd, JSON.stringify(tags), now, now);
+      this.reindexWorkstreamFtsInTx({
+        id,
+        title: parsed.title,
+        briefMd,
+        closureSummary: null,
+      });
+    });
+
+    return this.getWorkstream(id)!;
+  }
+
+  public getWorkstream(id: string): WorkstreamRecord | null {
+    const row = this.coreDb.db
+      .prepare("SELECT * FROM workstreams WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return this.mapWorkstreamRow(row);
+  }
+
+  public listWorkstreams(opts?: {
+    status?: "active" | "archived" | "all";
+  }): Array<
+    WorkstreamRecord & {
+      activeSessionCount: number;
+      totalSessionCount: number;
+      activeWorktreeCount: number;
+      docCount: number;
+    }
+  > {
+    const statusFilter = opts?.status && opts.status !== "all" ? opts.status : null;
+    const whereClause = statusFilter ? "WHERE w.status = ?" : "";
+    const sql = `SELECT
+        w.*,
+        (SELECT COUNT(*) FROM sessions s WHERE s.workstream_id = w.id AND s.archived = 0 AND s.status != 'closed') AS active_session_count,
+        (SELECT COUNT(*) FROM sessions s WHERE s.workstream_id = w.id) AS total_session_count,
+        (SELECT COUNT(*) FROM worktrees wt WHERE wt.workstream_id = w.id AND wt.status = 'active') AS active_worktree_count,
+        (SELECT COUNT(*) FROM workstream_docs d WHERE d.workstream_id = w.id) AS doc_count
+      FROM workstreams w
+      ${whereClause}
+      ORDER BY CASE WHEN w.status = 'active' THEN 0 ELSE 1 END ASC, w.updated_at DESC`;
+
+    const rows = (
+      statusFilter
+        ? this.coreDb.db.prepare(sql).all(statusFilter)
+        : this.coreDb.db.prepare(sql).all()
+    ) as Array<Record<string, unknown>>;
+
+    return rows.map((row) => ({
+      ...this.mapWorkstreamRow(row),
+      activeSessionCount: Number(row.active_session_count ?? 0),
+      totalSessionCount: Number(row.total_session_count ?? 0),
+      activeWorktreeCount: Number(row.active_worktree_count ?? 0),
+      docCount: Number(row.doc_count ?? 0),
+    }));
+  }
+
+  public updateWorkstream(id: string, raw: WorkstreamUpdateInput): WorkstreamRecord | null {
+    const existing = this.getWorkstream(id);
+    if (!existing) return null;
+    if (existing.status === "archived") {
+      throw new GuardrailError(
+        "WORKSTREAM_ARCHIVED",
+        `Workstream ${id} is archived; reopen it before modifying`,
+      );
+    }
+    const patch = WorkstreamUpdateInputSchema.parse(raw);
+
+    if (patch.briefMd !== undefined && utf8ByteLength(patch.briefMd) > WORKSTREAM_BRIEF_MAX_BYTES) {
+      throw new GuardrailError(
+        "WORKSTREAM_BRIEF_TOO_LARGE",
+        `briefMd must not exceed ${WORKSTREAM_BRIEF_MAX_BYTES} bytes`,
+      );
+    }
+
+    let nextCoordinatorBotId: string | null = existing.coordinatorBotId ?? null;
+    if (patch.coordinatorBotId === null) {
+      nextCoordinatorBotId = null;
+    } else if (patch.coordinatorBotId !== undefined) {
+      const bot = this.getBotByNameOrId(patch.coordinatorBotId);
+      if (!bot) {
+        throw new GuardrailError("BOT_NOT_FOUND", `Unknown coordinator bot: ${patch.coordinatorBotId}`);
+      }
+      nextCoordinatorBotId = bot.id;
+    }
+
+    const nextTitle = patch.title ?? existing.title;
+    const nextBriefMd = patch.briefMd ?? existing.briefMd;
+    const nextTags = patch.tags !== undefined ? [...new Set(patch.tags)] : existing.tags;
+    const now = Date.now();
+
+    this.coreDb.transaction(() => {
+      this.coreDb.db
+        .prepare(
+          `UPDATE workstreams SET
+             title = ?,
+             coordinator_bot_id = ?,
+             brief_md = ?,
+             tags_json = ?,
+             updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(nextTitle, nextCoordinatorBotId, nextBriefMd, JSON.stringify(nextTags), now, id);
+      this.reindexWorkstreamFtsInTx({
+        id,
+        title: nextTitle,
+        briefMd: nextBriefMd,
+        closureSummary: existing.closureSummary ?? null,
+      });
+    });
+
+    return this.getWorkstream(id);
+  }
+
+  public archiveWorkstream(
+    id: string,
+    opts?: { closureSummary?: string; closeSessions?: boolean },
+  ): { workstream: WorkstreamRecord; archivedSessionIds: string[] } | null {
+    const existing = this.getWorkstream(id);
+    if (!existing) return null;
+
+    if (
+      opts?.closureSummary !== undefined &&
+      utf8ByteLength(opts.closureSummary) > WORKSTREAM_CLOSURE_MAX_BYTES
+    ) {
+      throw new GuardrailError(
+        "WORKSTREAM_CLOSURE_TOO_LARGE",
+        `closureSummary must not exceed ${WORKSTREAM_CLOSURE_MAX_BYTES} bytes`,
+      );
+    }
+
+    const nextClosureSummary =
+      opts?.closureSummary !== undefined ? opts.closureSummary : (existing.closureSummary ?? null);
+    const closeSessions = opts?.closeSessions !== false;
+    const now = Date.now();
+    const archivedSessionIds: string[] = [];
+
+    this.coreDb.transaction(() => {
+      this.coreDb.db
+        .prepare(
+          `UPDATE workstreams SET
+             status = 'archived',
+             closure_summary = ?,
+             archived_at = ?,
+             updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(nextClosureSummary, now, now, id);
+
+      this.reindexWorkstreamFtsInTx({
+        id,
+        title: existing.title,
+        briefMd: existing.briefMd,
+        closureSummary: nextClosureSummary,
+      });
+
+      if (closeSessions) {
+        const rows = this.coreDb.db
+          .prepare("SELECT id FROM sessions WHERE workstream_id = ? AND archived = 0")
+          .all(id) as Array<{ id: string }>;
+        for (const r of rows) {
+          archivedSessionIds.push(r.id);
+        }
+        if (archivedSessionIds.length > 0) {
+          this.coreDb.db
+            .prepare(
+              `UPDATE sessions SET
+                 archived = 1,
+                 status = CASE WHEN status IN ('idle', 'paused', 'interrupted_unknown') THEN 'closed' ELSE status END,
+                 updated_at = ?
+               WHERE workstream_id = ? AND archived = 0`,
+            )
+            .run(now, id);
+        }
+      }
+    });
+
+    return { workstream: this.getWorkstream(id)!, archivedSessionIds };
+  }
+
+  public reopenWorkstream(
+    id: string,
+    opts?: { restoreSessions?: boolean },
+  ): { workstream: WorkstreamRecord; restoredSessionIds: string[] } | null {
+    const existing = this.getWorkstream(id);
+    if (!existing) return null;
+
+    const restoreSessions = Boolean(opts?.restoreSessions);
+    const now = Date.now();
+    const restoredSessionIds: string[] = [];
+
+    this.coreDb.transaction(() => {
+      this.coreDb.db
+        .prepare(
+          `UPDATE workstreams SET
+             status = 'active',
+             archived_at = NULL,
+             updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(now, id);
+
+      this.reindexWorkstreamFtsInTx({
+        id,
+        title: existing.title,
+        briefMd: existing.briefMd,
+        closureSummary: existing.closureSummary ?? null,
+      });
+
+      if (restoreSessions) {
+        const rows = this.coreDb.db
+          .prepare("SELECT id FROM sessions WHERE workstream_id = ? AND archived = 1")
+          .all(id) as Array<{ id: string }>;
+        for (const r of rows) {
+          restoredSessionIds.push(r.id);
+        }
+        if (restoredSessionIds.length > 0) {
+          this.coreDb.db
+            .prepare(
+              `UPDATE sessions SET
+                 archived = 0,
+                 status = CASE
+                   WHEN status = 'closed' AND NOT EXISTS (
+                     SELECT 1 FROM session_events e WHERE e.session_id = sessions.id AND e.kind = 'session_rolled_over'
+                   ) THEN 'idle'
+                   ELSE status
+                 END,
+                 updated_at = ?
+               WHERE workstream_id = ? AND archived = 1`,
+            )
+            .run(now, id);
+        }
+      }
+    });
+
+    return { workstream: this.getWorkstream(id)!, restoredSessionIds };
+  }
+
+  public deleteWorkstream(id: string): boolean {
+    return this.coreDb.transaction(() => {
+      const now = Date.now();
+      this.coreDb.db
+        .prepare("UPDATE sessions SET workstream_id = NULL, updated_at = ? WHERE workstream_id = ?")
+        .run(now, id);
+      this.coreDb.db
+        .prepare("UPDATE worktrees SET workstream_id = NULL WHERE workstream_id = ?")
+        .run(id);
+      this.coreDb.db
+        .prepare("UPDATE delegation_batches SET workstream_id = NULL, updated_at = ? WHERE workstream_id = ?")
+        .run(now, id);
+      this.coreDb.db.prepare("DELETE FROM workstream_fts WHERE workstream_id = ?").run(id);
+      const info = this.coreDb.db.prepare("DELETE FROM workstreams WHERE id = ?").run(id);
+      return Number(info.changes) > 0;
+    });
+  }
+
+  public upsertWorkstreamDoc(
+    workstreamId: string,
+    slug: string,
+    raw: WorkstreamDocUpsertInput,
+  ): WorkstreamDoc {
+    const ws = this.getWorkstream(workstreamId);
+    if (!ws) {
+      throw new GuardrailError("WORKSTREAM_NOT_FOUND", `Unknown workstream: ${workstreamId}`);
+    }
+    if (ws.status === "archived") {
+      throw new GuardrailError(
+        "WORKSTREAM_ARCHIVED",
+        `Workstream ${workstreamId} is archived; reopen it before editing documents`,
+      );
+    }
+    const validSlug = WorkstreamDocSlugSchema.parse(slug);
+    const parsed = WorkstreamDocUpsertInputSchema.parse(raw);
+    if (utf8ByteLength(parsed.contentMd) > WORKSTREAM_DOC_MAX_BYTES) {
+      throw new GuardrailError(
+        "WORKSTREAM_DOC_TOO_LARGE",
+        `contentMd must not exceed ${WORKSTREAM_DOC_MAX_BYTES} bytes`,
+      );
+    }
+
+    const id = `wsdoc_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const now = Date.now();
+    this.coreDb.transaction(() => {
+      this.coreDb.db
+        .prepare(
+          `INSERT INTO workstream_docs (id, workstream_id, slug, title, content_md, author_bot_id, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(workstream_id, slug) DO UPDATE SET
+             title = excluded.title,
+             content_md = excluded.content_md,
+             author_bot_id = excluded.author_bot_id,
+             updated_at = excluded.updated_at`,
+        )
+        .run(id, workstreamId, validSlug, parsed.title, parsed.contentMd, parsed.authorBotId ?? null, now);
+      this.coreDb.db
+        .prepare("UPDATE workstreams SET updated_at = ? WHERE id = ?")
+        .run(now, workstreamId);
+    });
+
+    return this.getWorkstreamDoc(workstreamId, validSlug)!;
+  }
+
+  public getWorkstreamDoc(workstreamId: string, slug: string): WorkstreamDoc | null {
+    const row = this.coreDb.db
+      .prepare("SELECT * FROM workstream_docs WHERE workstream_id = ? AND slug = ?")
+      .get(workstreamId, slug) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return this.mapWorkstreamDocRow(row);
+  }
+
+  public listWorkstreamDocs(workstreamId: string): WorkstreamDocSummary[] {
+    const rows = this.coreDb.db
+      .prepare(
+        `SELECT id, workstream_id, slug, title, author_bot_id,
+                LENGTH(CAST(content_md AS BLOB)) AS byte_size,
+                updated_at
+         FROM workstream_docs
+         WHERE workstream_id = ?
+         ORDER BY updated_at DESC, slug ASC`,
+      )
+      .all(workstreamId) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      workstreamId: String(row.workstream_id),
+      slug: String(row.slug),
+      title: String(row.title),
+      authorBotId: (row.author_bot_id as string | null) ?? null,
+      byteSize: Number(row.byte_size ?? 0),
+      updatedAt: Number(row.updated_at),
+    }));
+  }
+
+  public deleteWorkstreamDoc(workstreamId: string, slug: string): boolean {
+    const ws = this.getWorkstream(workstreamId);
+    if (ws && ws.status === "archived") {
+      throw new GuardrailError(
+        "WORKSTREAM_ARCHIVED",
+        `Workstream ${workstreamId} is archived; reopen it before deleting documents`,
+      );
+    }
+    const info = this.coreDb.db
+      .prepare("DELETE FROM workstream_docs WHERE workstream_id = ? AND slug = ?")
+      .run(workstreamId, slug);
+    const deleted = Number(info.changes) > 0;
+    if (deleted) {
+      this.coreDb.db
+        .prepare("UPDATE workstreams SET updated_at = ? WHERE id = ?")
+        .run(Date.now(), workstreamId);
+    }
+    return deleted;
+  }
+
+  public searchWorkstreams(
+    query: string,
+    opts?: { limit?: number; status?: "active" | "archived" | "all" },
+  ): WorkstreamSearchHit[] {
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+    const safeLimit = Math.max(1, Math.min(100, Math.trunc(opts?.limit ?? 20) || 20));
+    const statusFilter = opts?.status && opts.status !== "all" ? opts.status : null;
+
+    type RawWsSearchRow = {
+      id: string;
+      title: string;
+      status: WorkstreamStatus;
+      brief_md: string;
+      closure_summary: string | null;
+      archived_at: number | null;
+      updated_at: number;
+    };
+
+    let rows: RawWsSearchRow[];
+    if (trimmed.length >= 3) {
+      const ftsQuery = `"${trimmed.replaceAll('"', '""')}"`;
+      if (statusFilter) {
+        rows = this.coreDb.db
+          .prepare(
+            `SELECT w.id, w.title, w.status, w.brief_md, w.closure_summary, w.archived_at, w.updated_at
+             FROM workstream_fts
+             JOIN workstreams w ON w.id = workstream_fts.workstream_id
+             WHERE workstream_fts MATCH ? AND w.status = ?
+             ORDER BY bm25(workstream_fts) ASC, w.updated_at DESC
+             LIMIT ?`,
+          )
+          .all(ftsQuery, statusFilter, safeLimit) as RawWsSearchRow[];
+      } else {
+        rows = this.coreDb.db
+          .prepare(
+            `SELECT w.id, w.title, w.status, w.brief_md, w.closure_summary, w.archived_at, w.updated_at
+             FROM workstream_fts
+             JOIN workstreams w ON w.id = workstream_fts.workstream_id
+             WHERE workstream_fts MATCH ?
+             ORDER BY bm25(workstream_fts) ASC, w.updated_at DESC
+             LIMIT ?`,
+          )
+          .all(ftsQuery, safeLimit) as RawWsSearchRow[];
+      }
+    } else {
+      const likePattern = `%${escapeSqlLike(trimmed)}%`;
+      if (statusFilter) {
+        rows = this.coreDb.db
+          .prepare(
+            `SELECT w.id, w.title, w.status, w.brief_md, w.closure_summary, w.archived_at, w.updated_at
+             FROM workstreams w
+             WHERE (w.title LIKE ? ESCAPE '\\' OR w.brief_md LIKE ? ESCAPE '\\' OR COALESCE(w.closure_summary, '') LIKE ? ESCAPE '\\')
+               AND w.status = ?
+             ORDER BY w.updated_at DESC
+             LIMIT ?`,
+          )
+          .all(likePattern, likePattern, likePattern, statusFilter, safeLimit) as RawWsSearchRow[];
+      } else {
+        rows = this.coreDb.db
+          .prepare(
+            `SELECT w.id, w.title, w.status, w.brief_md, w.closure_summary, w.archived_at, w.updated_at
+             FROM workstreams w
+             WHERE w.title LIKE ? ESCAPE '\\' OR w.brief_md LIKE ? ESCAPE '\\' OR COALESCE(w.closure_summary, '') LIKE ? ESCAPE '\\'
+             ORDER BY w.updated_at DESC
+             LIMIT ?`,
+          )
+          .all(likePattern, likePattern, likePattern, safeLimit) as RawWsSearchRow[];
+      }
+    }
+
+    const seen = new Set<string>();
+    const out: WorkstreamSearchHit[] = [];
+    for (const r of rows) {
+      if (seen.has(r.id)) continue;
+      seen.add(r.id);
+      out.push({
+        workstreamId: String(r.id),
+        title: String(r.title),
+        status: r.status,
+        briefMd: String(r.brief_md ?? ""),
+        closureSummary: r.closure_summary ?? null,
+        archivedAt: r.archived_at !== null && r.archived_at !== undefined ? Number(r.archived_at) : null,
+        updatedAt: Number(r.updated_at),
+      });
+    }
+    return out;
+  }
+
+  // ---------- Worktree Ledger ----------
+
+  private mapWorktreeRow(row: Record<string, unknown>): WorktreeRecord {
+    return {
+      id: String(row.id),
+      nodeId: String(row.node_id),
+      projectId: (row.project_id as string | null) ?? null,
+      workstreamId: (row.workstream_id as string | null) ?? null,
+      repoPath: String(row.repo_path),
+      worktreePath: String(row.worktree_path),
+      branch: String(row.branch),
+      baseRef: String(row.base_ref ?? ""),
+      cowStrategy: row.cow_strategy as CowStrategy,
+      status: row.status as WorktreeRecordStatus,
+      lastUsedAt: Number(row.last_used_at),
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  public recordWorktree(params: {
+    id?: string;
+    nodeId: string;
+    projectId?: string | null;
+    workstreamId?: string | null;
+    repoPath: string;
+    worktreePath: string;
+    branch: string;
+    baseRef: string;
+    cowStrategy?: CowStrategy;
+    status?: WorktreeRecordStatus;
+  }): WorktreeRecord {
+    const cowStrategy = CowStrategySchema.parse(params.cowStrategy ?? "none");
+    const status = WorktreeRecordStatusSchema.parse(params.status ?? "active");
+    const now = Date.now();
+
+    const recordId = this.coreDb.transaction(() => {
+      let existingRow: Record<string, unknown> | undefined;
+      if (params.id) {
+        existingRow = this.coreDb.db
+          .prepare("SELECT * FROM worktrees WHERE id = ?")
+          .get(params.id) as Record<string, unknown> | undefined;
+      }
+      if (!existingRow) {
+        existingRow = this.coreDb.db
+          .prepare(
+            `SELECT * FROM worktrees
+             WHERE node_id = ? AND worktree_path = ? AND status = 'active'
+             ORDER BY last_used_at DESC LIMIT 1`,
+          )
+          .get(params.nodeId, params.worktreePath) as Record<string, unknown> | undefined;
+      }
+
+      if (existingRow) {
+        const existingId = String(existingRow.id);
+        const nextProjectId =
+          params.projectId !== undefined ? params.projectId : ((existingRow.project_id as string | null) ?? null);
+        const nextWorkstreamId =
+          params.workstreamId !== undefined
+            ? params.workstreamId
+            : ((existingRow.workstream_id as string | null) ?? null);
+        const nextCow =
+          params.cowStrategy !== undefined ? cowStrategy : (existingRow.cow_strategy as CowStrategy);
+        const nextStatus =
+          params.status !== undefined ? status : (existingRow.status as WorktreeRecordStatus);
+        this.coreDb.db
+          .prepare(
+            `UPDATE worktrees SET
+               node_id = ?,
+               project_id = ?,
+               workstream_id = ?,
+               repo_path = ?,
+               worktree_path = ?,
+               branch = ?,
+               base_ref = ?,
+               cow_strategy = ?,
+               status = ?,
+               last_used_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            params.nodeId,
+            nextProjectId,
+            nextWorkstreamId,
+            params.repoPath,
+            params.worktreePath,
+            params.branch,
+            params.baseRef,
+            nextCow,
+            nextStatus,
+            now,
+            existingId,
+          );
+        return existingId;
+      }
+
+      const id = params.id ?? `wt_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      this.coreDb.db
+        .prepare(
+          `INSERT INTO worktrees (
+             id, node_id, project_id, workstream_id, repo_path, worktree_path,
+             branch, base_ref, cow_strategy, status, last_used_at, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          params.nodeId,
+          params.projectId ?? null,
+          params.workstreamId ?? null,
+          params.repoPath,
+          params.worktreePath,
+          params.branch,
+          params.baseRef,
+          cowStrategy,
+          status,
+          now,
+          now,
+        );
+      return id;
+    });
+
+    return this.getWorktree(recordId)!;
+  }
+
+  public getWorktree(id: string): WorktreeRecord | null {
+    const row = this.coreDb.db
+      .prepare("SELECT * FROM worktrees WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return this.mapWorktreeRow(row);
+  }
+
+  public listWorktrees(opts?: {
+    workstreamId?: string;
+    projectId?: string;
+    nodeId?: string;
+    status?: WorktreeRecordStatus | "all";
+  }): WorktreeRecord[] {
+    const conditions: string[] = [];
+    const args: Array<string> = [];
+    if (opts?.workstreamId) {
+      conditions.push("workstream_id = ?");
+      args.push(opts.workstreamId);
+    }
+    if (opts?.projectId) {
+      conditions.push("project_id = ?");
+      args.push(opts.projectId);
+    }
+    if (opts?.nodeId) {
+      conditions.push("node_id = ?");
+      args.push(opts.nodeId);
+    }
+    if (opts?.status && opts.status !== "all") {
+      conditions.push("status = ?");
+      args.push(opts.status);
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const rows = this.coreDb.db
+      .prepare(`SELECT * FROM worktrees ${whereClause} ORDER BY last_used_at DESC, created_at DESC`)
+      .all(...args) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapWorktreeRow(r));
+  }
+
+  public markWorktreeStatus(id: string, status: WorktreeRecordStatus): WorktreeRecord | null {
+    const validStatus = WorktreeRecordStatusSchema.parse(status);
+    const existing = this.getWorktree(id);
+    if (!existing) return null;
+    this.coreDb.db
+      .prepare("UPDATE worktrees SET status = ?, last_used_at = ? WHERE id = ?")
+      .run(validStatus, Date.now(), id);
+    return this.getWorktree(id);
+  }
+
   // ---------- Sessions & Guardrails ----------
 
   public createSession(params: {
@@ -990,6 +1793,9 @@ export class CoreOrchestrator {
     title?: string;
     source?: string;
     projectId?: string;
+    workstreamId?: string | null;
+    stageTag?: string | null;
+    contextMode?: SessionContextMode;
     worktreeId?: string;
     worktreePath?: string;
     branchName?: string;
@@ -1001,6 +1807,23 @@ export class CoreOrchestrator {
   }): SessionRecord {
     const bot = this.getBot(params.botId);
     if (!bot) throw new GuardrailError("BOT_NOT_FOUND", `Unknown bot: ${params.botId}`);
+
+    const cleanWorkstreamId = params.workstreamId?.trim() || null;
+    if (cleanWorkstreamId) {
+      const ws = this.getWorkstream(cleanWorkstreamId);
+      if (!ws) {
+        throw new GuardrailError("WORKSTREAM_NOT_FOUND", `Unknown workstream: ${cleanWorkstreamId}`);
+      }
+      if (ws.status === "archived") {
+        throw new GuardrailError(
+          "WORKSTREAM_ARCHIVED",
+          `Workstream ${cleanWorkstreamId} is archived; reopen it before creating sessions`,
+        );
+      }
+    }
+    const cleanStageTag = params.stageTag?.trim() || null;
+    const contextMode: SessionContextMode =
+      params.contextMode !== undefined ? SessionContextModeSchema.parse(params.contextMode) : "standard";
 
     const id = params.id ?? `sess_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const now = Date.now();
@@ -1053,10 +1876,11 @@ export class CoreOrchestrator {
       .prepare(
         `INSERT INTO sessions (
           id, bot_id, node_id, parent_session_id, root_session_id, delegation_depth,
-          entity_key, title, source, project_id, worktree_id, worktree_path, branch_name,
+          entity_key, title, source, project_id, workstream_id, stage_tag, context_mode,
+          worktree_id, worktree_path, branch_name,
           provider, model, effort, context_window_tokens,
           continuity_brief, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -1069,6 +1893,9 @@ export class CoreOrchestrator {
         cleanTitle,
         cleanSource,
         params.projectId ?? null,
+        cleanWorkstreamId,
+        cleanStageTag,
+        contextMode,
         params.worktreeId ?? null,
         params.worktreePath ?? null,
         params.branchName ?? null,
@@ -1086,7 +1913,14 @@ export class CoreOrchestrator {
 
   public updateSession(
     sessionId: string,
-    patch: { title?: string | null; archived?: boolean; pinned?: boolean },
+    patch: {
+      title?: string | null;
+      archived?: boolean;
+      pinned?: boolean;
+      workstreamId?: string | null;
+      stageTag?: string | null;
+      contextMode?: SessionContextMode;
+    },
   ): SessionRecord | null {
     const existing = this.getSession(sessionId);
     if (!existing) return null;
@@ -1094,9 +1928,56 @@ export class CoreOrchestrator {
       patch.title === undefined ? existing.title : patch.title === null ? null : patch.title.trim() || null;
     const nextArchived = patch.archived === undefined ? existing.archived : Boolean(patch.archived);
     const nextPinned = patch.pinned === undefined ? existing.pinned : Boolean(patch.pinned);
+
+    let nextWorkstreamId: string | null = existing.workstreamId;
+    if (patch.workstreamId === null) {
+      nextWorkstreamId = null;
+    } else if (patch.workstreamId !== undefined) {
+      const trimmed = patch.workstreamId.trim();
+      if (!trimmed) {
+        nextWorkstreamId = null;
+      } else {
+        const ws = this.getWorkstream(trimmed);
+        if (!ws) {
+          throw new GuardrailError("WORKSTREAM_NOT_FOUND", `Unknown workstream: ${trimmed}`);
+        }
+        if (ws.status === "archived" && existing.workstreamId !== ws.id) {
+          throw new GuardrailError(
+            "WORKSTREAM_ARCHIVED",
+            `Workstream ${ws.id} is archived; reopen it before attaching sessions`,
+          );
+        }
+        nextWorkstreamId = ws.id;
+      }
+    }
+
+    const nextStageTag =
+      patch.stageTag === undefined
+        ? existing.stageTag
+        : patch.stageTag === null
+          ? null
+          : patch.stageTag.trim() || null;
+    const nextContextMode: SessionContextMode =
+      patch.contextMode === undefined
+        ? existing.contextMode
+        : SessionContextModeSchema.parse(patch.contextMode);
+
     this.coreDb.db
-      .prepare("UPDATE sessions SET title = ?, archived = ?, pinned = ?, updated_at = ? WHERE id = ?")
-      .run(nextTitle, nextArchived ? 1 : 0, nextPinned ? 1 : 0, Date.now(), sessionId);
+      .prepare(
+        `UPDATE sessions
+         SET title = ?, archived = ?, pinned = ?, workstream_id = ?, stage_tag = ?, context_mode = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        nextTitle,
+        nextArchived ? 1 : 0,
+        nextPinned ? 1 : 0,
+        nextWorkstreamId,
+        nextStageTag,
+        nextContextMode,
+        Date.now(),
+        sessionId,
+      );
     const updated = this.getSession(sessionId);
     return updated ? this.attachSessionPreviews([updated])[0]! : null;
   }
@@ -1132,6 +2013,7 @@ export class CoreOrchestrator {
     const delReports = this.coreDb.db.prepare(
       "DELETE FROM pending_child_reports WHERE parent_session_id = ? OR child_session_id = ?",
     );
+    const delBatches = this.coreDb.db.prepare("DELETE FROM delegation_batches WHERE parent_session_id = ?");
     const clearArtifacts = this.coreDb.db.prepare("UPDATE artifacts SET session_id = NULL WHERE session_id = ?");
     const clearCron = this.coreDb.db.prepare("UPDATE cron_jobs SET session_id = NULL WHERE session_id = ?");
     const delSession = this.coreDb.db.prepare("DELETE FROM sessions WHERE id = ?");
@@ -1143,6 +2025,7 @@ export class CoreOrchestrator {
       delOutbox.run(id);
       delFts.run(id);
       delReports.run(id, id);
+      delBatches.run(id);
       clearArtifacts.run(id);
       clearCron.run(id);
     }
@@ -1277,15 +2160,36 @@ export class CoreOrchestrator {
     return this.mapSessionRow(row);
   }
 
-  public listSessions(opts?: { archived?: boolean }): SessionRecord[] {
-    const rows =
-      opts?.archived === undefined
-        ? (this.coreDb.db
-            .prepare("SELECT * FROM sessions ORDER BY pinned DESC, updated_at DESC")
-            .all() as Array<Record<string, unknown>>)
-        : (this.coreDb.db
-            .prepare("SELECT * FROM sessions WHERE archived = ? ORDER BY pinned DESC, updated_at DESC")
-            .all(opts.archived ? 1 : 0) as Array<Record<string, unknown>>);
+  public listSessions(opts?: {
+    archived?: boolean;
+    workstreamId?: string;
+    botId?: string;
+  }): SessionRecord[] {
+    const conditions: string[] = [];
+    const args: Array<string | number> = [];
+    if (opts?.archived !== undefined) {
+      conditions.push("archived = ?");
+      args.push(opts.archived ? 1 : 0);
+    }
+    if (opts?.workstreamId !== undefined) {
+      conditions.push("workstream_id = ?");
+      args.push(opts.workstreamId);
+    }
+    if (opts?.botId !== undefined) {
+      conditions.push("bot_id = ?");
+      args.push(opts.botId);
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const rows = this.coreDb.db
+      .prepare(`SELECT * FROM sessions ${whereClause} ORDER BY pinned DESC, updated_at DESC`)
+      .all(...args) as Array<Record<string, unknown>>;
+    return this.attachSessionPreviews(rows.map((r) => this.mapSessionRow(r)));
+  }
+
+  public listSessionsByWorkstream(workstreamId: string): SessionRecord[] {
+    const rows = this.coreDb.db
+      .prepare("SELECT * FROM sessions WHERE workstream_id = ? ORDER BY pinned DESC, updated_at DESC")
+      .all(workstreamId) as Array<Record<string, unknown>>;
     return this.attachSessionPreviews(rows.map((r) => this.mapSessionRow(r)));
   }
 
@@ -1303,19 +2207,162 @@ export class CoreOrchestrator {
     return rows.map((r) => this.mapSessionRow(r));
   }
 
+  // ---------- Delegation Batches & Pending Child Reports ----------
+
+  private mapDelegationBatchRow(row: Record<string, unknown>): DelegationBatchRecord {
+    const parseStringArray = (raw: unknown): string[] => {
+      try {
+        const parsed = JSON.parse(String(raw ?? "[]"));
+        return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+      } catch {
+        return [];
+      }
+    };
+    return {
+      id: String(row.id),
+      parentSessionId: String(row.parent_session_id),
+      workstreamId: (row.workstream_id as string | null) ?? null,
+      wakePolicy: row.wake_policy as DelegationWakePolicy,
+      expectedSessions: parseStringArray(row.expected_sessions),
+      completedSessions: parseStringArray(row.completed_sessions),
+      status: row.status as "open" | "flushed" | "cancelled",
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  public createDelegationBatch(params: {
+    parentSessionId: string;
+    workstreamId?: string | null;
+    wakePolicy: DelegationWakePolicy;
+    expectedSessions: string[];
+  }): DelegationBatchRecord {
+    const wakePolicy = DelegationWakePolicySchema.parse(params.wakePolicy);
+    const expected = [...new Set(params.expectedSessions.map((s) => s.trim()).filter(Boolean))];
+    const id = `batch_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const now = Date.now();
+    this.coreDb.db
+      .prepare(
+        `INSERT INTO delegation_batches (
+           id, parent_session_id, workstream_id, wake_policy,
+           expected_sessions, completed_sessions, status, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, '[]', 'open', ?, ?)`,
+      )
+      .run(
+        id,
+        params.parentSessionId,
+        params.workstreamId ?? null,
+        wakePolicy,
+        JSON.stringify(expected),
+        now,
+        now,
+      );
+    return this.getDelegationBatch(id)!;
+  }
+
+  public getDelegationBatch(batchId: string): DelegationBatchRecord | null {
+    const row = this.coreDb.db
+      .prepare("SELECT * FROM delegation_batches WHERE id = ?")
+      .get(batchId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return this.mapDelegationBatchRow(row);
+  }
+
+  public findOpenBatchForChild(childSessionId: string): DelegationBatchRecord | null {
+    const rows = this.coreDb.db
+      .prepare("SELECT * FROM delegation_batches WHERE status = 'open' ORDER BY created_at DESC")
+      .all() as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const batch = this.mapDelegationBatchRow(row);
+      if (batch.expectedSessions.includes(childSessionId)) {
+        return batch;
+      }
+    }
+    return null;
+  }
+
+  public recordBatchChildCompletion(
+    batchId: string,
+    childSessionId: string,
+    childStatus: "succeeded" | "failed",
+  ): { batch: DelegationBatchRecord; shouldWakeParent: boolean } {
+    return this.coreDb.transaction(() => {
+      const existing = this.getDelegationBatch(batchId);
+      if (!existing) {
+        throw new GuardrailError("DELEGATION_BATCH_NOT_FOUND", `Unknown delegation batch: ${batchId}`);
+      }
+      if (existing.status === "cancelled") {
+        return { batch: existing, shouldWakeParent: false };
+      }
+
+      const alreadyCompleted = existing.completedSessions.includes(childSessionId);
+      const nextCompleted = alreadyCompleted
+        ? existing.completedSessions
+        : [...existing.completedSessions, childSessionId];
+      const now = Date.now();
+
+      if (existing.status === "flushed") {
+        if (!alreadyCompleted) {
+          this.coreDb.db
+            .prepare("UPDATE delegation_batches SET completed_sessions = ?, updated_at = ? WHERE id = ?")
+            .run(JSON.stringify(nextCompleted), now, batchId);
+        }
+        return {
+          batch: this.getDelegationBatch(batchId)!,
+          shouldWakeParent: !alreadyCompleted,
+        };
+      }
+
+      const allCompleted = existing.expectedSessions.every((sid) => nextCompleted.includes(sid));
+      let shouldWakeParent = false;
+      if (existing.wakePolicy === "immediate") {
+        shouldWakeParent = true;
+      } else if (existing.wakePolicy === "wait_all") {
+        shouldWakeParent = allCompleted;
+      } else if (existing.wakePolicy === "wait_all_or_error") {
+        shouldWakeParent = childStatus === "failed" || allCompleted;
+      }
+
+      const nextStatus: "open" | "flushed" = shouldWakeParent ? "flushed" : "open";
+      this.coreDb.db
+        .prepare(
+          "UPDATE delegation_batches SET completed_sessions = ?, status = ?, updated_at = ? WHERE id = ?",
+        )
+        .run(JSON.stringify(nextCompleted), nextStatus, now, batchId);
+
+      return {
+        batch: this.getDelegationBatch(batchId)!,
+        shouldWakeParent,
+      };
+    });
+  }
+
+  public hasPendingUnreadyBatch(parentSessionId: string): boolean {
+    const row = this.coreDb.db
+      .prepare(
+        `SELECT 1 FROM delegation_batches
+         WHERE parent_session_id = ? AND status = 'open'
+         LIMIT 1`,
+      )
+      .get(parentSessionId);
+    return Boolean(row);
+  }
+
   public enqueuePendingChildReport(params: {
     parentSessionId: string;
     childSessionId: string;
     botName: string;
     status: string;
     summaryText: string;
+    batchId?: string | null;
   }): PendingChildReport {
     const id = `crep_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const now = Date.now();
+    const batchId = params.batchId ?? null;
     this.coreDb.db
       .prepare(
-        `INSERT INTO pending_child_reports (id, parent_session_id, child_session_id, bot_name, status, summary_text, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO pending_child_reports (id, parent_session_id, child_session_id, bot_name, status, summary_text, batch_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -1324,6 +2371,7 @@ export class CoreOrchestrator {
         params.botName,
         params.status,
         params.summaryText,
+        batchId,
         now,
       );
     return {
@@ -1333,36 +2381,56 @@ export class CoreOrchestrator {
       botName: params.botName,
       status: params.status,
       summaryText: params.summaryText,
+      batchId,
       createdAt: now,
     };
   }
 
-  public drainPendingChildReports(parentSessionId: string): PendingChildReport[] {
+  public drainPendingChildReports(
+    parentSessionId: string,
+    opts?: { readyOnly?: boolean },
+  ): PendingChildReport[] {
     return this.coreDb.transaction(() => {
-      const rows = this.coreDb.db
-        .prepare(
-          `SELECT id, parent_session_id, child_session_id, bot_name, status, summary_text, created_at
-           FROM pending_child_reports
-           WHERE parent_session_id = ? AND consumed_at IS NULL
-           ORDER BY created_at ASC`,
-        )
-        .all(parentSessionId) as Array<{
+      type ReportRow = {
         id: string;
         parent_session_id: string;
         child_session_id: string;
         bot_name: string;
         status: string;
         summary_text: string;
+        batch_id: string | null;
         created_at: number;
-      }>;
+      };
+
+      const rows: ReportRow[] = opts?.readyOnly
+        ? (this.coreDb.db
+            .prepare(
+              `SELECT r.id, r.parent_session_id, r.child_session_id, r.bot_name, r.status, r.summary_text, r.batch_id, r.created_at
+               FROM pending_child_reports r
+               LEFT JOIN delegation_batches b ON b.id = r.batch_id
+               WHERE r.parent_session_id = ?
+                 AND r.consumed_at IS NULL
+                 AND (r.batch_id IS NULL OR b.status IS NULL OR b.status = 'flushed')
+               ORDER BY r.created_at ASC`,
+            )
+            .all(parentSessionId) as ReportRow[])
+        : (this.coreDb.db
+            .prepare(
+              `SELECT id, parent_session_id, child_session_id, bot_name, status, summary_text, batch_id, created_at
+               FROM pending_child_reports
+               WHERE parent_session_id = ? AND consumed_at IS NULL
+               ORDER BY created_at ASC`,
+            )
+            .all(parentSessionId) as ReportRow[]);
+
       if (rows.length === 0) return [];
       const now = Date.now();
-      this.coreDb.db
-        .prepare(
-          `UPDATE pending_child_reports SET consumed_at = ?
-           WHERE parent_session_id = ? AND consumed_at IS NULL`,
-        )
-        .run(now, parentSessionId);
+      const markConsumed = this.coreDb.db.prepare(
+        "UPDATE pending_child_reports SET consumed_at = ? WHERE id = ?",
+      );
+      for (const r of rows) {
+        markConsumed.run(now, r.id);
+      }
       return rows.map((r) => ({
         id: r.id,
         parentSessionId: r.parent_session_id,
@@ -1370,6 +2438,7 @@ export class CoreOrchestrator {
         botName: r.bot_name,
         status: r.status,
         summaryText: r.summary_text,
+        batchId: r.batch_id ?? null,
         createdAt: r.created_at,
       }));
     });
@@ -1537,10 +2606,11 @@ export class CoreOrchestrator {
           .prepare(
             `INSERT INTO sessions (
               id, bot_id, node_id, parent_session_id, root_session_id, delegation_depth,
-              entity_key, title, source, project_id, worktree_id, worktree_path, branch_name,
+              entity_key, title, source, project_id, workstream_id, stage_tag, context_mode,
+              worktree_id, worktree_path, branch_name,
               provider, model, effort, context_window_tokens,
               continuity_brief, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             nextSessionId,
@@ -1553,6 +2623,9 @@ export class CoreOrchestrator {
             initialSess.title,
             initialSess.source,
             initialSess.projectId,
+            initialSess.workstreamId,
+            initialSess.stageTag,
+            initialSess.contextMode,
             initialSess.worktreeId,
             initialSess.worktreePath,
             initialSess.branchName,
@@ -1569,6 +2642,62 @@ export class CoreOrchestrator {
         this.coreDb.db
           .prepare("UPDATE channel_bindings SET session_id = ?, updated_at = ? WHERE session_id = ?")
           .run(nextSessionId, now, initialSess.id);
+
+        // Migrate unconsumed child reports & open delegation batches if this rolled-over session is a parent
+        this.coreDb.db
+          .prepare(
+            `UPDATE pending_child_reports SET parent_session_id = ?
+             WHERE parent_session_id = ? AND consumed_at IS NULL`,
+          )
+          .run(nextSessionId, initialSess.id);
+        this.coreDb.db
+          .prepare(
+            `UPDATE delegation_batches SET parent_session_id = ?, updated_at = ?
+             WHERE parent_session_id = ? AND status = 'open'`,
+          )
+          .run(nextSessionId, now, initialSess.id);
+
+        // Rewrite expected/completed session IDs in any open delegation batch if this rolled-over session is a batch child
+        const openBatches = this.coreDb.db
+          .prepare("SELECT id, expected_sessions, completed_sessions FROM delegation_batches WHERE status = 'open'")
+          .all() as Array<{ id: string; expected_sessions: string; completed_sessions: string }>;
+        if (openBatches.length > 0) {
+          const updateBatchSessions = this.coreDb.db.prepare(
+            "UPDATE delegation_batches SET expected_sessions = ?, completed_sessions = ?, updated_at = ? WHERE id = ?",
+          );
+          for (const b of openBatches) {
+            let expected: string[] = [];
+            let completed: string[] = [];
+            try {
+              const parsed = JSON.parse(b.expected_sessions);
+              if (Array.isArray(parsed)) expected = parsed.filter((x): x is string => typeof x === "string");
+            } catch {
+              expected = [];
+            }
+            try {
+              const parsed = JSON.parse(b.completed_sessions);
+              if (Array.isArray(parsed)) completed = parsed.filter((x): x is string => typeof x === "string");
+            } catch {
+              completed = [];
+            }
+            const hasInExpected = expected.includes(initialSess.id);
+            const hasInCompleted = completed.includes(initialSess.id);
+            if (hasInExpected || hasInCompleted) {
+              const nextExpected = hasInExpected
+                ? [...new Set(expected.map((sid) => (sid === initialSess.id ? nextSessionId : sid)))]
+                : expected;
+              const nextCompleted = hasInCompleted
+                ? [...new Set(completed.map((sid) => (sid === initialSess.id ? nextSessionId : sid)))]
+                : completed;
+              updateBatchSessions.run(
+                JSON.stringify(nextExpected),
+                JSON.stringify(nextCompleted),
+                now,
+                b.id,
+              );
+            }
+          }
+        }
 
         // Close old session & record rollover audit event
         this.coreDb.db
@@ -2255,6 +3384,13 @@ export class CoreOrchestrator {
           )
           .run(reason, now, s.id);
 
+        this.coreDb.db
+          .prepare(
+            `UPDATE delegation_batches SET status = 'cancelled', updated_at = ?
+             WHERE parent_session_id = ? AND status = 'open'`,
+          )
+          .run(now, s.id);
+
         // Emit high-priority 'control' lane cancel effect
         const effId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
         this.coreDb.db
@@ -2449,7 +3585,11 @@ export class CoreOrchestrator {
    * Bilingual Chinese + code search using SQLite FTS5 `snippet()` (trigram >=3 chars) with
    * automatic LIKE fallback (1-2 chars), deduplicating by sessionId (keeping best match per session).
    */
-  public searchHistory(query: string, limit = 20): SessionSearchHit[] {
+  public searchHistory(
+    query: string,
+    limit = 20,
+    opts?: { botId?: string; workstreamId?: string; includeArchived?: boolean },
+  ): SessionSearchHit[] {
     const trimmed = query.trim();
     if (!trimmed) return [];
     const safeLimit = Math.max(1, Math.min(100, Math.trunc(limit) || 20));
@@ -2465,6 +3605,21 @@ export class CoreOrchestrator {
       session_title: string | null;
     };
 
+    const extraConditions: string[] = [];
+    const extraParams: Array<string | number> = [];
+    if (opts?.botId) {
+      extraConditions.push("s.bot_id = ?");
+      extraParams.push(opts.botId);
+    }
+    if (opts?.workstreamId) {
+      extraConditions.push("s.workstream_id = ?");
+      extraParams.push(opts.workstreamId);
+    }
+    if (opts?.includeArchived === false) {
+      extraConditions.push("s.archived = 0");
+    }
+    const extraWhereSql = extraConditions.length > 0 ? ` AND ${extraConditions.join(" AND ")}` : "";
+
     const rows: RawSearchRow[] =
       trimmed.length >= 3
         ? (this.coreDb.db
@@ -2475,11 +3630,11 @@ export class CoreOrchestrator {
                       s.title AS session_title
                FROM session_fts
                JOIN sessions s ON s.id = session_fts.session_id
-               WHERE session_fts MATCH ?
+               WHERE session_fts MATCH ?${extraWhereSql}
                ORDER BY bm25(session_fts) ASC
                LIMIT ?`,
             )
-            .all(`"${trimmed.replaceAll('"', '""')}"`, fetchLimit) as RawSearchRow[])
+            .all(`"${trimmed.replaceAll('"', '""')}"`, ...extraParams, fetchLimit) as RawSearchRow[])
         : (this.coreDb.db
             .prepare(
               `SELECT session_fts.session_id, session_fts.bot_id, session_fts.turn_index,
@@ -2488,11 +3643,11 @@ export class CoreOrchestrator {
                       s.title AS session_title
                FROM session_fts
                JOIN sessions s ON s.id = session_fts.session_id
-               WHERE session_fts.content LIKE ?
+               WHERE session_fts.content LIKE ? ESCAPE '\\'${extraWhereSql}
                ORDER BY s.updated_at DESC
                LIMIT ?`,
             )
-            .all(`%${trimmed}%`, fetchLimit) as RawSearchRow[]);
+            .all(`%${escapeSqlLike(trimmed)}%`, ...extraParams, fetchLimit) as RawSearchRow[]);
 
     const deduped: SessionSearchHit[] = [];
     const seenSessions = new Set<string>();
@@ -2518,8 +3673,12 @@ export class CoreOrchestrator {
     return deduped;
   }
 
-  public searchSessionEvents(query: string, limit = 20): SessionSearchHit[] {
-    return this.searchHistory(query, limit);
+  public searchSessionEvents(
+    query: string,
+    limit = 20,
+    opts?: { botId?: string; workstreamId?: string; includeArchived?: boolean },
+  ): SessionSearchHit[] {
+    return this.searchHistory(query, limit, opts);
   }
 
   /**
@@ -3523,6 +4682,9 @@ export class CoreOrchestrator {
       title: (row.title as string | null) ?? null,
       source: (row.source as string | null) ?? null,
       projectId: (row.project_id as string | null) ?? null,
+      workstreamId: (row.workstream_id as string | null) ?? null,
+      stageTag: (row.stage_tag as string | null) ?? null,
+      contextMode: row.context_mode === "minimal" ? "minimal" : "standard",
       worktreeId: (row.worktree_id as string | null) ?? null,
       worktreePath: (row.worktree_path as string | null) ?? null,
       branchName: (row.branch_name as string | null) ?? null,

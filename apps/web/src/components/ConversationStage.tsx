@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import * as Popover from "@radix-ui/react-popover";
 import { toast } from "sonner";
 import {
   ArrowDown,
@@ -18,11 +19,13 @@ import {
   GitCompare,
   Globe,
   Info,
+  Layers,
   Loader2,
   MessageSquareShare,
   OctagonX,
   Paperclip,
   Pencil,
+  Plus,
   RefreshCw,
   RotateCcw,
   Settings,
@@ -37,17 +40,23 @@ import {
 import {
   formatCompactNumber,
   formatNodeDisplay,
+  formatPermissionBadge,
   getSessionDisplayTitle,
   hubFetch,
   isCrossOriginHub,
+  normalizePermissionCapability,
   uploadArtifact,
+  WORKSTREAM_STAGE_PRESETS,
   type BotSummary,
   type DurableEventRecord,
   type NodeSummary,
+  type PermissionCapability,
   type ProjectSummary,
   type ProviderCatalogEntry,
+  type SessionContextMode,
   type SessionSummary,
   type UploadedArtifactRef,
+  type WorkstreamSummary,
 } from "../lib/api.js";
 import {
   buildConversationTimeline,
@@ -91,6 +100,7 @@ interface ConversationStageProps {
   project: ProjectSummary | null;
   bots: BotSummary[];
   nodes: NodeSummary[];
+  workstreams?: WorkstreamSummary[];
   childSessions: SessionSummary[];
   liveText: string;
   liveThinking: string;
@@ -99,6 +109,8 @@ interface ConversationStageProps {
   onClearHighlightTurn?: () => void;
   onOpenBot?: (botId: string, subTab?: BotHubSubTab) => void;
   onOpenSession?: (sessionId: string) => void;
+  onOpenWorkstream?: (workstreamId: string) => void;
+  onPromoteToWorkstream?: (session: SessionSummary) => void;
   onRefresh: () => void;
   onOpenInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
   onCreateNewSessionForBot: (botId: string) => void;
@@ -113,7 +125,7 @@ interface PendingAttachment {
   localPath?: string;
 }
 
-const PERMISSION_RANK: Record<string, number> = { L0: 0, L1: 1, L2: 2 };
+const PERMISSION_RANK: Record<PermissionCapability, number> = { L0: 0, L1: 1 };
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|ico|heic|avif)$/i;
 
 const SLASH_COMMANDS = [
@@ -624,6 +636,7 @@ export function ConversationStage({
   project,
   bots,
   nodes,
+  workstreams = [],
   childSessions,
   liveText,
   liveThinking,
@@ -632,6 +645,8 @@ export function ConversationStage({
   onClearHighlightTurn,
   onOpenBot,
   onOpenSession,
+  onOpenWorkstream,
+  onPromoteToWorkstream,
   onRefresh,
   onOpenInspector,
   onCreateNewSessionForBot,
@@ -642,8 +657,8 @@ export function ConversationStage({
   const [loadingEvents, setLoadingEvents] = useState(true);
   const [prompt, setPromptState] = useState("");
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
-  const [permissionLevel, setPermissionLevel] = useState<"L0" | "L1" | "L2">(
-    (bot?.permissionPolicy as "L0" | "L1" | "L2") ?? "L1",
+  const [permissionLevel, setPermissionLevel] = useState<PermissionCapability>(() =>
+    normalizePermissionCapability(bot?.permissionPolicy),
   );
   const [optimisticMsg, setOptimisticMsg] = useState<{ text: string; createdAt: number } | null>(null);
   const [sending, setSending] = useState(false);
@@ -658,6 +673,15 @@ export function ConversationStage({
   const [dragHoverActive, setDragHoverActive] = useState(false);
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
   const [flashedTurn, setFlashedTurn] = useState<number | null>(null);
+
+  // Workstream attachment popover state
+  const [wsPopoverOpen, setWsPopoverOpen] = useState(false);
+  const [wsDraftId, setWsDraftId] = useState(session.workstreamId ?? "");
+  const [wsDraftStageTag, setWsDraftStageTag] = useState(session.stageTag ?? "");
+  const [wsDraftContextMode, setWsDraftContextMode] = useState<SessionContextMode>(
+    session.contextMode ?? "standard",
+  );
+  const [savingWsLink, setSavingWsLink] = useState(false);
 
   // Inline Edit-from-Here state
   const [editingTurn, setEditingTurn] = useState<{ turnIndex: number; text: string } | null>(null);
@@ -718,14 +742,24 @@ export function ConversationStage({
   useEffect(() => {
     setTitleDraft(session.title ?? "");
     setCustomModelInput(session.model);
-    if (bot?.permissionPolicy === "L0" || bot?.permissionPolicy === "L1" || bot?.permissionPolicy === "L2") {
-      setPermissionLevel((prev) => {
-        const ceiling = PERMISSION_RANK[bot.permissionPolicy] ?? 2;
-        const curr = PERMISSION_RANK[prev] ?? 1;
-        return curr > ceiling ? (bot.permissionPolicy as "L0" | "L1" | "L2") : prev;
-      });
-    }
-  }, [session.id, session.title, session.model, bot?.permissionPolicy]);
+    setWsDraftId(session.workstreamId ?? "");
+    setWsDraftStageTag(session.stageTag ?? "");
+    setWsDraftContextMode(session.contextMode ?? "standard");
+    const botCap = normalizePermissionCapability(bot?.permissionPolicy);
+    setPermissionLevel((prev) => {
+      const ceiling = PERMISSION_RANK[botCap];
+      const curr = PERMISSION_RANK[prev];
+      return curr > ceiling ? botCap : prev;
+    });
+  }, [
+    session.id,
+    session.title,
+    session.model,
+    session.workstreamId,
+    session.stageTag,
+    session.contextMode,
+    bot?.permissionPolicy,
+  ]);
 
   // Reset per-session scroll & loading state on session change
   useEffect(() => {
@@ -1062,6 +1096,52 @@ export function ConversationStage({
     }
   }
 
+  async function handleSaveWorkstreamLink() {
+    setSavingWsLink(true);
+    try {
+      const nextWsId = wsDraftId.trim() || null;
+      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(session.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          workstreamId: nextWsId,
+          stageTag: nextWsId ? wsDraftStageTag.trim() || null : null,
+          contextMode: wsDraftContextMode,
+        }),
+      });
+      setWsPopoverOpen(false);
+      toast.success(nextWsId ? "已更新会话所属事项" : "已移出事项（恢复为自由会话）");
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "更新事项归属失败");
+    } finally {
+      setSavingWsLink(false);
+    }
+  }
+
+  async function handleDetachWorkstream() {
+    setSavingWsLink(true);
+    try {
+      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(session.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          workstreamId: null,
+          stageTag: null,
+          contextMode: "standard",
+        }),
+      });
+      setWsDraftId("");
+      setWsDraftStageTag("");
+      setWsDraftContextMode("standard");
+      setWsPopoverOpen(false);
+      toast.success("已移出当前事项");
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "移出事项失败");
+    } finally {
+      setSavingWsLink(false);
+    }
+  }
+
   async function handleSwitchModel(nextModel: string, nextEffort?: string) {
     const m = nextModel.trim();
     if (!m) return;
@@ -1318,8 +1398,21 @@ export function ConversationStage({
     setSlashActiveIdx(0);
   }, [prompt]);
 
-  const botPermissionCeiling = PERMISSION_RANK[bot?.permissionPolicy ?? "L2"] ?? 2;
+  const botCapability = normalizePermissionCapability(bot?.permissionPolicy);
+  const botPermissionCeiling = PERMISSION_RANK[botCapability];
+  const botPermissionBadge = formatPermissionBadge(bot?.permissionPolicy);
   const pasteShortcutLabel = formatShortcut("V");
+  const linkedWorkstream = useMemo(
+    () => (session.workstreamId ? workstreams.find((w) => w.id === session.workstreamId) ?? null : null),
+    [session.workstreamId, workstreams],
+  );
+  const selectableWorkstreams = useMemo(
+    () =>
+      workstreams.filter(
+        (w) => w.status === "active" || w.id === session.workstreamId,
+      ),
+    [workstreams, session.workstreamId],
+  );
 
   return (
     <div
@@ -1535,6 +1628,41 @@ export function ConversationStage({
                 </button>
               )}
 
+              {session.workstreamId && (
+                <button
+                  type="button"
+                  className="ui-badge ui-badge-accent"
+                  style={{
+                    border: "none",
+                    cursor: onOpenWorkstream ? "pointer" : "default",
+                    maxWidth: 168,
+                    overflow: "hidden",
+                    flexShrink: 0,
+                  }}
+                  title={`所属事项：${linkedWorkstream?.title ?? session.workstreamId}（点击打开事项视图）`}
+                  onClick={() => onOpenWorkstream?.(session.workstreamId!)}
+                >
+                  <Layers size={10} style={{ flexShrink: 0 }} />
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {linkedWorkstream?.title ?? session.workstreamId}
+                  </span>
+                </button>
+              )}
+              {session.stageTag && (
+                <span className="ui-badge" style={{ flexShrink: 0 }}>
+                  {session.stageTag}
+                </span>
+              )}
+              {session.contextMode === "minimal" && (
+                <span
+                  className="ui-badge ui-badge-warn"
+                  style={{ flexShrink: 0 }}
+                  title="极简独立视角：仅注入事项目标首段与按需文档目录"
+                >
+                  minimal
+                </span>
+              )}
+
               {isRunning && (
                 <span className="ui-badge ui-badge-accent mono" style={{ flexShrink: 0 }}>
                   执行中{runningElapsedMs > 0 ? ` · ${formatDurationMs(runningElapsedMs)}` : ""}
@@ -1630,8 +1758,155 @@ export function ConversationStage({
           </div>
         </div>
 
-        {/* Right Inspector Context Toggles */}
+        {/* Right Inspector Context Toggles + Workstream Link Popover */}
         <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+          <Popover.Root
+            open={wsPopoverOpen}
+            onOpenChange={(nextOpen) => {
+              if (nextOpen) {
+                setWsDraftId(session.workstreamId ?? "");
+                setWsDraftStageTag(session.stageTag ?? "");
+                setWsDraftContextMode(session.contextMode ?? "standard");
+              }
+              setWsPopoverOpen(nextOpen);
+            }}
+          >
+            <Popover.Trigger asChild>
+              <button
+                type="button"
+                className="ui-btn ui-btn-ghost ui-btn-sm"
+                title={session.workstreamId ? "调整所属事项 / 阶段标签 / 上下文模式" : "归入或升级为工作流事项"}
+              >
+                <Layers size={14} color={session.workstreamId ? "var(--accent-primary)" : undefined} />
+                <span className="hidden sm:inline">{session.workstreamId ? "事项" : "归入事项"}</span>
+              </button>
+            </Popover.Trigger>
+            <Popover.Portal>
+              <Popover.Content
+                className="radix-menu"
+                side="bottom"
+                align="end"
+                sideOffset={6}
+                style={{ width: 296, padding: 12, display: "flex", flexDirection: "column", gap: 10 }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <strong style={{ fontSize: 12.5 }}>会话所属事项设置</strong>
+                  {session.workstreamId && (
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      style={{ color: "var(--status-danger)", height: 20 }}
+                      disabled={savingWsLink}
+                      onClick={() => void handleDetachWorkstream()}
+                    >
+                      移出事项
+                    </button>
+                  )}
+                </div>
+
+                <div>
+                  <label style={{ display: "block", fontSize: 11, fontWeight: 600, color: "var(--text-muted)", marginBottom: 4 }}>
+                    关联事项 (Workstream)
+                  </label>
+                  <select
+                    className="ui-select"
+                    value={wsDraftId}
+                    onChange={(e) => setWsDraftId(e.target.value)}
+                  >
+                    <option value="">不归属事项（自由会话）</option>
+                    {selectableWorkstreams.map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.title}
+                        {w.status === "archived" ? "（已归档）" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {wsDraftId && (
+                  <>
+                    <div>
+                      <label style={{ display: "block", fontSize: 11, fontWeight: 600, color: "var(--text-muted)", marginBottom: 4 }}>
+                        阶段标签（可选）
+                      </label>
+                      <input
+                        className="ui-input"
+                        style={{ height: 30, fontSize: 12 }}
+                        placeholder="如：调研 / 方案 / 开发 / 修Bug / Review"
+                        value={wsDraftStageTag}
+                        onChange={(e) => setWsDraftStageTag(e.target.value)}
+                      />
+                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 5 }}>
+                        {WORKSTREAM_STAGE_PRESETS.map((tag) => (
+                          <button
+                            key={tag}
+                            type="button"
+                            className={`ui-btn ui-btn-xs ${wsDraftStageTag === tag ? "ui-btn-primary" : ""}`}
+                            style={{ height: 20, fontSize: 10.5, padding: "0 6px" }}
+                            onClick={() => setWsDraftStageTag(tag)}
+                          >
+                            {tag}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <label style={{ display: "block", fontSize: 11, fontWeight: 600, color: "var(--text-muted)", marginBottom: 4 }}>
+                        上下文注入模式
+                      </label>
+                      <div className="nous-segmented" style={{ width: "100%", display: "grid", gridTemplateColumns: "1fr 1fr" }}>
+                        <button
+                          type="button"
+                          className="nous-segmented-item"
+                          data-active={wsDraftContextMode === "standard"}
+                          style={{ height: 24, fontSize: 11.5 }}
+                          onClick={() => setWsDraftContextMode("standard")}
+                        >
+                          standard 标准
+                        </button>
+                        <button
+                          type="button"
+                          className="nous-segmented-item"
+                          data-active={wsDraftContextMode === "minimal"}
+                          style={{ height: 24, fontSize: 11.5 }}
+                          onClick={() => setWsDraftContextMode("minimal")}
+                        >
+                          minimal 极简
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                )}
+
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, paddingTop: 4, borderTop: "1px solid var(--border-hairline)" }}>
+                  {onPromoteToWorkstream ? (
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      onClick={() => {
+                        setWsPopoverOpen(false);
+                        onPromoteToWorkstream(session);
+                      }}
+                    >
+                      <Plus size={12} /> 升级为新事项
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-primary ui-btn-xs"
+                    disabled={savingWsLink}
+                    onClick={() => void handleSaveWorkstreamLink()}
+                  >
+                    {savingWsLink ? "保存中..." : "保存归属"}
+                  </button>
+                </div>
+              </Popover.Content>
+            </Popover.Portal>
+          </Popover.Root>
+
           {(session.worktreePath || project?.repoPath) && (
             <button
               type="button"
@@ -2785,15 +3060,15 @@ export function ConversationStage({
                   </DropdownMenu.Portal>
                 </DropdownMenu.Root>
 
-                {/* Permission Selector — respects bot.permissionPolicy ceiling (P1-07) */}
+                {/* Permission Selector — Plan B 2-state respecting bot.permissionPolicy ceiling (P1-07) */}
                 <DropdownMenu.Root>
                   <DropdownMenu.Trigger asChild>
                     <button
                       type="button"
                       className="ui-btn ui-btn-ghost ui-btn-xs mono"
-                      title={`本次发送权限档位（当前 Bot 上限：${bot?.permissionPolicy ?? "L2"}）`}
+                      title={`本次发送权限档位（当前 Bot 上限：${botPermissionBadge.shortLabel}）`}
                     >
-                      <span>{permissionLevel}</span>
+                      <span>{permissionLevel === "L0" ? "L0 只读" : "L1 可读写"}</span>
                       <ChevronDown size={11} />
                     </button>
                   </DropdownMenu.Trigger>
@@ -2801,12 +3076,11 @@ export function ConversationStage({
                     <DropdownMenu.Content className="radix-menu" side="top" align="start" sideOffset={6}>
                       {(
                         [
-                          ["L0", "L0 · 仅只读"],
-                          ["L1", "L1 · 本地开发执行"],
-                          ["L2", "L2 · 高危审批放行"],
+                          ["L0", "L0 · 只读（禁止写文件/执行命令）"],
+                          ["L1", "L1 · 可读写（高危操作强制审批）"],
                         ] as const
                       ).map(([lvl, label]) => {
-                        const exceedsCeiling = (PERMISSION_RANK[lvl] ?? 0) > botPermissionCeiling;
+                        const exceedsCeiling = PERMISSION_RANK[lvl] > botPermissionCeiling;
                         return (
                           <DropdownMenu.Item
                             key={lvl}
@@ -2821,7 +3095,7 @@ export function ConversationStage({
                               {label}
                               {exceedsCeiling && (
                                 <span style={{ fontSize: 10.5, color: "var(--text-muted)", marginLeft: 6 }}>
-                                  (超出 Bot 上限 {bot?.permissionPolicy})
+                                  (超出 Bot 上限 {botPermissionBadge.shortLabel})
                                 </span>
                               )}
                             </span>

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { WorktreeStatusSchema } from "@nous/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   captureCheckpoint,
@@ -297,5 +298,103 @@ describe("@nous/git-workspace", () => {
       { name: "alpha-repo", repoPath: repoA, defaultBranch: "main" },
       { name: "beta-repo", repoPath: repoB, defaultBranch: "develop" },
     ]);
+  }, 20_000);
+
+  it("v0.7.0: getWorktreeStatus handles missing directories gracefully and reports dirty, unmerged aheadOfBase, and mergedIntoBase states", async () => {
+    const repo = await initTempRepo();
+    const env = {
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@nous.local",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@nous.local",
+    };
+
+    // 1. Missing directory returns exists: false without throwing
+    const missingPath = join(tmpdir(), `nous-missing-wt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    const missingStatus = await getWorktreeStatus(missingPath, { repoPath: repo, baseRef: "main" });
+    expect(WorktreeStatusSchema.parse(missingStatus)).toEqual({
+      worktreePath: resolve(missingPath),
+      branch: "",
+      exists: false,
+      ahead: 0,
+      behind: 0,
+      stagedCount: 0,
+      unstagedCount: 0,
+      untrackedCount: 0,
+      clean: true,
+      files: [],
+    });
+
+    // 2. Fresh linked worktree branched from main: exists: true, clean, aheadOfBase: 0, mergedIntoBase: true
+    const wtDir = join(tmpdir(), `nous-wt-health-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    dirs.push(wtDir);
+    await createWorktree({ repoPath: repo, worktreePath: wtDir, branch: "feat/health", baseRef: "main" });
+
+    const freshStatus = WorktreeStatusSchema.parse(
+      await getWorktreeStatus(wtDir, { repoPath: repo, baseRef: "main" }),
+    );
+    expect(freshStatus.exists).toBe(true);
+    expect(freshStatus.clean).toBe(true);
+    expect(freshStatus.branch).toBe("feat/health");
+    expect(freshStatus.aheadOfBase).toBe(0);
+    expect(freshStatus.mergedIntoBase).toBe(true);
+
+    // 3. Dirty worktree (unstaged edit + untracked file)
+    writeFileSync(join(wtDir, "app.ts"), "export const version = 2;\n");
+    writeFileSync(join(wtDir, "notes.txt"), "wip\n");
+    const dirtyStatus = WorktreeStatusSchema.parse(
+      await getWorktreeStatus(wtDir, { repoPath: repo, baseRef: "main" }),
+    );
+    expect(dirtyStatus.exists).toBe(true);
+    expect(dirtyStatus.clean).toBe(false);
+    expect(dirtyStatus.unstagedCount).toBe(1);
+    expect(dirtyStatus.untrackedCount).toBe(1);
+    expect(dirtyStatus.aheadOfBase).toBe(0);
+    expect(dirtyStatus.mergedIntoBase).toBe(true);
+
+    // 4. Commit two unmerged commits -> aheadOfBase: 2, mergedIntoBase: false
+    await runGit(wtDir, ["add", "app.ts"], env);
+    await runGit(wtDir, ["commit", "-m", "commit 1"], env);
+    await runGit(wtDir, ["add", "notes.txt"], env);
+    await runGit(wtDir, ["commit", "-m", "commit 2"], env);
+
+    const unmergedStatus = WorktreeStatusSchema.parse(
+      await getWorktreeStatus(wtDir, { repoPath: repo, baseRef: "main" }),
+    );
+    expect(unmergedStatus.exists).toBe(true);
+    expect(unmergedStatus.clean).toBe(true);
+    expect(unmergedStatus.aheadOfBase).toBe(2);
+    expect(unmergedStatus.mergedIntoBase).toBe(false);
+
+    // Works identically when repoPath is omitted (uses worktree cwd)
+    const unmergedWithoutRepo = await getWorktreeStatus(wtDir, { baseRef: "main" });
+    expect(unmergedWithoutRepo.aheadOfBase).toBe(2);
+    expect(unmergedWithoutRepo.mergedIntoBase).toBe(false);
+
+    // 5. Merge branch into main (non-FF merge commit) -> aheadOfBase: 0, mergedIntoBase: true
+    await runGit(repo, ["merge", "--no-ff", "feat/health", "-m", "merge feat/health"], env);
+    const mergedStatus = WorktreeStatusSchema.parse(
+      await getWorktreeStatus(wtDir, { repoPath: repo, baseRef: "main" }),
+    );
+    expect(mergedStatus.exists).toBe(true);
+    expect(mergedStatus.clean).toBe(true);
+    expect(mergedStatus.aheadOfBase).toBe(0);
+    expect(mergedStatus.mergedIntoBase).toBe(true);
+
+    // 6. Non-existent baseRef or flag-like baseRef never throws and leaves base fields undefined
+    const unknownRefStatus = WorktreeStatusSchema.parse(
+      await getWorktreeStatus(wtDir, { repoPath: repo, baseRef: "refs/heads/does-not-exist" }),
+    );
+    expect(unknownRefStatus.exists).toBe(true);
+    expect(unknownRefStatus.clean).toBe(true);
+    expect(unknownRefStatus.aheadOfBase).toBeUndefined();
+    expect(unknownRefStatus.mergedIntoBase).toBeUndefined();
+
+    const flagRefStatus = WorktreeStatusSchema.parse(
+      await getWorktreeStatus(wtDir, { repoPath: repo, baseRef: "--all" }),
+    );
+    expect(flagRefStatus.exists).toBe(true);
+    expect(flagRefStatus.aheadOfBase).toBeUndefined();
+    expect(flagRefStatus.mergedIntoBase).toBeUndefined();
   }, 20_000);
 });

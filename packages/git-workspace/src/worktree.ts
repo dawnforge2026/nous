@@ -177,12 +177,39 @@ function splitLeadingSpaces(line: string, count: number): string[] {
   return out;
 }
 
+export interface GetWorktreeStatusOptions {
+  repoPath?: string;
+  baseRef?: string;
+}
+
 /**
  * Inspects real-time Git status for a worktree/checkout using `-c core.quotePath=false`
  * and `--porcelain=v2 --branch -z` so CJK & space-containing filenames are never octal-escaped.
+ *
+ * When `worktreePath` no longer exists on disk, returns a graceful `exists: false` status
+ * instead of throwing. When `opts.baseRef` is provided and resolves in Git, also computes
+ * `aheadOfBase` and `mergedIntoBase` without throwing if the ref is absent.
  */
-export async function getWorktreeStatus(worktreePath: string): Promise<WorktreeStatus> {
+export async function getWorktreeStatus(
+  worktreePath: string,
+  opts?: GetWorktreeStatusOptions,
+): Promise<WorktreeStatus> {
   const cwd = resolve(worktreePath);
+  if (!existsSync(cwd)) {
+    return {
+      worktreePath: cwd,
+      branch: "",
+      exists: false,
+      ahead: 0,
+      behind: 0,
+      stagedCount: 0,
+      unstagedCount: 0,
+      untrackedCount: 0,
+      clean: true,
+      files: [],
+    };
+  }
+
   const { stdout } = await runGit(cwd, [
     "-c",
     "core.quotePath=false",
@@ -304,13 +331,60 @@ export async function getWorktreeStatus(worktreePath: string): Promise<WorktreeS
     }
   }
 
+  let aheadOfBase: number | undefined;
+  let mergedIntoBase: boolean | undefined;
+  const baseRef = opts?.baseRef?.trim();
+  if (baseRef && !baseRef.startsWith("-") && headOid) {
+    const requestedRepo = opts?.repoPath?.trim() ? resolve(opts.repoPath) : undefined;
+    const baseCheckCwd = requestedRepo && existsSync(requestedRepo) ? requestedRepo : cwd;
+    try {
+      const { stdout: baseOidRaw } = await runGit(baseCheckCwd, [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        `${baseRef}^{commit}`,
+      ]);
+      const baseOid = baseOidRaw.trim();
+      if (baseOid) {
+        try {
+          const { stdout: countRaw } = await runGit(baseCheckCwd, [
+            "rev-list",
+            "--count",
+            `${baseOid}..${headOid}`,
+          ]);
+          const parsedCount = Number.parseInt(countRaw.trim(), 10);
+          if (Number.isFinite(parsedCount) && parsedCount >= 0) {
+            aheadOfBase = parsedCount;
+          }
+        } catch {
+          // ignore if commit range cannot be computed
+        }
+
+        try {
+          await runGit(baseCheckCwd, ["merge-base", "--is-ancestor", headOid, baseOid]);
+          mergedIntoBase = true;
+        } catch (err) {
+          const exitCode = (err as { code?: number | string })?.code;
+          if (exitCode === 1) {
+            mergedIntoBase = false;
+          }
+        }
+      }
+    } catch {
+      // baseRef does not exist or cannot be resolved — never throw
+    }
+  }
+
   return {
     worktreePath: cwd,
     branch,
+    exists: true,
     ...(headOid ? { headOid } : {}),
     ...(upstream ? { upstream } : {}),
     ahead,
     behind,
+    ...(aheadOfBase !== undefined ? { aheadOfBase } : {}),
+    ...(mergedIntoBase !== undefined ? { mergedIntoBase } : {}),
     stagedCount,
     unstagedCount,
     untrackedCount,

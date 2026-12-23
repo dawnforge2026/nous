@@ -102,6 +102,9 @@ export const ProjectUpdateInputSchema = z.object({
 });
 export type ProjectUpdateInput = z.infer<typeof ProjectUpdateInputSchema>;
 
+export const SessionContextModeSchema = z.enum(["standard", "minimal"]);
+export type SessionContextMode = z.infer<typeof SessionContextModeSchema>;
+
 export const ProjectSessionCreateInputSchema = z.object({
   mode: z.enum(["main_checkout", "new_worktree", "existing_worktree"]).default("new_worktree"),
   botId: z.string().trim().min(1).optional(),
@@ -110,6 +113,9 @@ export const ProjectSessionCreateInputSchema = z.object({
   title: z.string().trim().min(1).max(120).optional(),
   source: SessionSourceSchema.optional(),
   worktreePath: z.string().trim().min(1).optional(),
+  workstreamId: z.string().trim().min(1).optional(),
+  stageTag: z.string().trim().min(1).max(64).optional(),
+  contextMode: SessionContextModeSchema.default("standard"),
 });
 export type ProjectSessionCreateInput = z.infer<typeof ProjectSessionCreateInputSchema>;
 
@@ -117,6 +123,9 @@ export const SessionUpdateInputSchema = z.object({
   title: z.string().max(200).nullable().optional(),
   archived: z.boolean().optional(),
   pinned: z.boolean().optional(),
+  workstreamId: z.string().trim().min(1).nullable().optional(),
+  stageTag: z.string().max(64).nullable().optional(),
+  contextMode: SessionContextModeSchema.optional(),
 });
 export type SessionUpdateInput = z.infer<typeof SessionUpdateInputSchema>;
 
@@ -132,10 +141,13 @@ export type WorktreeStatusFile = z.infer<typeof WorktreeStatusFileSchema>;
 export const WorktreeStatusSchema = z.object({
   worktreePath: z.string().min(1),
   branch: z.string(),
+  exists: z.boolean().optional(),
   headOid: z.string().optional(),
   upstream: z.string().optional(),
   ahead: z.number().int().nonnegative(),
   behind: z.number().int().nonnegative(),
+  aheadOfBase: z.number().int().nonnegative().optional(),
+  mergedIntoBase: z.boolean().optional(),
   stagedCount: z.number().int().nonnegative(),
   unstagedCount: z.number().int().nonnegative(),
   untrackedCount: z.number().int().nonnegative(),

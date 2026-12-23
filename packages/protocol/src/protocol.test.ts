@@ -6,16 +6,40 @@ import {
   buildDefaultProfileConfig,
   CanonicalTurnEventSchema,
   CronJobSchema,
+  DelegationWakePolicySchema,
+  DraftApprovalScopeSchema,
   ensureProfilesPhysicallyIsolated,
   InboundEnvelopeSchema,
   InvariantEntrySchema,
   McpServerConfigSchema,
   NodeRegisterParamsSchema,
   PolicyConfigSchema,
+  ProjectSessionCreateInputSchema,
   ProviderCapabilitiesSchema,
   RpcMethodSchemas,
   RunTurnParamsSchema,
+  SessionContextModeSchema,
+  SessionUpdateInputSchema,
   SkillDraftSchema,
+  WORKSTREAM_BRIEF_MAX_BYTES,
+  WORKSTREAM_CLOSURE_MAX_BYTES,
+  WORKSTREAM_DOC_MAX_BYTES,
+  WorkstreamArchiveInputSchema,
+  WorkstreamArchivePreviewSchema,
+  WorkstreamCreateInputSchema,
+  WorkstreamDocSchema,
+  WorkstreamDocSlugSchema,
+  WorkstreamDocSummarySchema,
+  WorkstreamDocUpsertInputSchema,
+  WorkstreamRecordSchema,
+  WorkstreamSearchHitSchema,
+  WorkstreamSessionCreateInputSchema,
+  WorkstreamStatusSchema,
+  WorkstreamUpdateInputSchema,
+  WorkstreamWorktreeHealthSchema,
+  WorktreeRecordSchema,
+  WorktreeStatusParamsSchema,
+  WorktreeStatusSchema,
 } from "./index.js";
 
 describe("@nous/protocol schemas", () => {
@@ -208,5 +232,254 @@ describe("@nous/protocol schemas", () => {
       },
     });
     expect(parsedManifest.standaloneBinaries["herdr-core"]?.version).toBe("0.1.23");
+  });
+
+  it("validates v0.7.0 workstream constants, enums, slugs, and UTF-8 byte limits", () => {
+    expect(WORKSTREAM_BRIEF_MAX_BYTES).toBe(8 * 1024);
+    expect(WORKSTREAM_DOC_MAX_BYTES).toBe(64 * 1024);
+    expect(WORKSTREAM_CLOSURE_MAX_BYTES).toBe(8 * 1024);
+
+    expect(WorkstreamStatusSchema.parse("active")).toBe("active");
+    expect(WorkstreamStatusSchema.parse("archived")).toBe("archived");
+    expect(() => WorkstreamStatusSchema.parse("closed")).toThrow();
+
+    expect(SessionContextModeSchema.parse("standard")).toBe("standard");
+    expect(SessionContextModeSchema.parse("minimal")).toBe("minimal");
+    expect(() => SessionContextModeSchema.parse("full")).toThrow();
+
+    expect(DelegationWakePolicySchema.parse("immediate")).toBe("immediate");
+    expect(DelegationWakePolicySchema.parse("wait_all")).toBe("wait_all");
+    expect(DelegationWakePolicySchema.parse("wait_all_or_error")).toBe("wait_all_or_error");
+    expect(() => DelegationWakePolicySchema.parse("manual")).toThrow();
+
+    expect(DraftApprovalScopeSchema.parse("bot")).toBe("bot");
+    expect(DraftApprovalScopeSchema.parse("global")).toBe("global");
+    expect(() => DraftApprovalScopeSchema.parse("workstream")).toThrow();
+
+    expect(WorkstreamDocSlugSchema.parse("prd-v1")).toBe("prd-v1");
+    expect(WorkstreamDocSlugSchema.parse("api_contract_2")).toBe("api_contract_2");
+    expect(() => WorkstreamDocSlugSchema.parse("PRD")).toThrow();
+    expect(() => WorkstreamDocSlugSchema.parse("-leading-dash")).toThrow();
+    expect(() => WorkstreamDocSlugSchema.parse("../escape")).toThrow();
+    expect(() => WorkstreamDocSlugSchema.parse("a".repeat(65))).toThrow();
+
+    // Multi-byte UTF-8 enforcement: 2730 CJK chars = 8190 bytes (<= 8192); 2731 CJK chars = 8193 bytes (> 8192)
+    const okCjkBrief = "事".repeat(2730);
+    const overCjkBrief = "事".repeat(2731);
+    expect(WorkstreamCreateInputSchema.parse({ title: "Payment Rewrite", briefMd: okCjkBrief }).briefMd).toBe(
+      okCjkBrief,
+    );
+    expect(() => WorkstreamCreateInputSchema.parse({ title: "Payment Rewrite", briefMd: overCjkBrief })).toThrow();
+    expect(() => WorkstreamUpdateInputSchema.parse({ briefMd: overCjkBrief })).toThrow();
+
+    const overDoc = "a".repeat(WORKSTREAM_DOC_MAX_BYTES + 1);
+    expect(() =>
+      WorkstreamDocUpsertInputSchema.parse({ slug: "prd", title: "PRD", contentMd: overDoc }),
+    ).toThrow();
+
+    const overClosure = "结".repeat(2731);
+    expect(() => WorkstreamArchiveInputSchema.parse({ closureSummary: overClosure })).toThrow();
+  });
+
+  it("validates workstream records, docs, sessions, worktree health, archive preview, and search hits", () => {
+    const now = Date.now();
+    const record = WorkstreamRecordSchema.parse({
+      id: "ws_01",
+      title: "Checkout v2",
+      status: "active",
+      coordinatorBotId: null,
+      briefMd: "# Goal\nShip checkout v2",
+      closureSummary: null,
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null,
+    });
+    expect(record.tags).toEqual([]);
+    expect(record.coordinatorBotId).toBeNull();
+
+    const createMinimal = WorkstreamCreateInputSchema.parse({ title: "  Auth Migration  " });
+    expect(createMinimal.title).toBe("Auth Migration");
+
+    const updateClear = WorkstreamUpdateInputSchema.parse({
+      coordinatorBotId: null,
+      tags: ["auth", "backend"],
+    });
+    expect(updateClear.coordinatorBotId).toBeNull();
+    expect(updateClear.tags).toEqual(["auth", "backend"]);
+
+    const summary = WorkstreamDocSummarySchema.parse({
+      id: "doc_1",
+      workstreamId: "ws_01",
+      slug: "api-contract",
+      title: "API Contract",
+      authorBotId: "bot_coord",
+      byteSize: 512,
+      updatedAt: now,
+    });
+    expect(summary.slug).toBe("api-contract");
+
+    const fullDoc = WorkstreamDocSchema.parse({
+      ...summary,
+      contentMd: "## Endpoints\nGET /v2/checkout",
+    });
+    expect(fullDoc.contentMd).toContain("/v2/checkout");
+
+    const upsert = WorkstreamDocUpsertInputSchema.parse({
+      title: "Design Doc",
+      contentMd: "# Design",
+      authorBotId: null,
+    });
+    expect(upsert.slug).toBeUndefined();
+
+    const wsSession = WorkstreamSessionCreateInputSchema.parse({
+      botId: "bot_fe",
+      title: "Independent Review",
+      stageTag: "review",
+      contextMode: "minimal",
+      projectId: "proj_1",
+      mode: "existing_worktree",
+      worktreePath: "/workspace/.nous-worktrees/checkout",
+      source: "web",
+    });
+    expect(wsSession.contextMode).toBe("minimal");
+    expect(wsSession.mode).toBe("existing_worktree");
+
+    const wtRecord = WorktreeRecordSchema.parse({
+      id: "wt_1",
+      nodeId: "node_1",
+      projectId: "proj_1",
+      workstreamId: "ws_01",
+      repoPath: "/workspace/repo",
+      worktreePath: "/workspace/.nous-worktrees/checkout",
+      branch: "feat/checkout",
+      baseRef: "main",
+      cowStrategy: "reflink",
+      status: "active",
+      lastUsedAt: now,
+      createdAt: now,
+    });
+
+    const health = WorkstreamWorktreeHealthSchema.parse({
+      worktree: wtRecord,
+      nodeOnline: true,
+      status: {
+        worktreePath: wtRecord.worktreePath,
+        branch: wtRecord.branch,
+        exists: true,
+        headOid: "a".repeat(40),
+        ahead: 0,
+        behind: 0,
+        aheadOfBase: 2,
+        mergedIntoBase: false,
+        stagedCount: 0,
+        unstagedCount: 0,
+        untrackedCount: 0,
+        clean: true,
+        files: [],
+      },
+      safeToRemove: false,
+      warning: "2 commits not merged into main",
+    });
+    expect(health.status?.aheadOfBase).toBe(2);
+    expect(health.status?.mergedIntoBase).toBe(false);
+
+    const archiveDefaults = WorkstreamArchiveInputSchema.parse({});
+    expect(archiveDefaults.closeSessions).toBe(true);
+    expect(archiveDefaults.cancelRunningSessions).toBe(false);
+    expect(archiveDefaults.removeWorktreeIds).toBeUndefined();
+    expect(archiveDefaults.forceWorktreeIds).toBeUndefined();
+
+    const archiveCustom = WorkstreamArchiveInputSchema.parse({
+      closureSummary: "Shipped PR #42",
+      closeSessions: true,
+      cancelRunningSessions: true,
+      removeWorktreeIds: ["wt_1"],
+      forceWorktreeIds: ["wt_1"],
+    });
+    expect(archiveCustom.removeWorktreeIds).toEqual(["wt_1"]);
+
+    const preview = WorkstreamArchivePreviewSchema.parse({
+      workstream: record,
+      activeSessionCount: 2,
+      runningSessionCount: 0,
+      totalSessionCount: 3,
+      worktrees: [health],
+      suggestedClosureSummary: "## Checkout v2\n- 3 sessions",
+    });
+    expect(preview.worktrees).toHaveLength(1);
+
+    const hit = WorkstreamSearchHitSchema.parse({
+      workstreamId: "ws_01",
+      title: "Checkout v2",
+      status: "archived",
+      briefMd: "# Goal",
+      closureSummary: "Shipped PR #42",
+      archivedAt: now,
+      updatedAt: now,
+    });
+    expect(hit.status).toBe("archived");
+  });
+
+  it("keeps v0.6.1 common and RPC schemas backward compatible while supporting v0.7.0 extensions", () => {
+    // ProjectSessionCreateInputSchema: v0.6.1 empty payload gets defaults; v0.7.0 adds workstream fields
+    const legacyProjectSession = ProjectSessionCreateInputSchema.parse({});
+    expect(legacyProjectSession.mode).toBe("new_worktree");
+    expect(legacyProjectSession.contextMode).toBe("standard");
+
+    const wsProjectSession = ProjectSessionCreateInputSchema.parse({
+      mode: "existing_worktree",
+      workstreamId: "ws_01",
+      stageTag: "bugfix",
+      contextMode: "minimal",
+    });
+    expect(wsProjectSession.workstreamId).toBe("ws_01");
+    expect(wsProjectSession.stageTag).toBe("bugfix");
+    expect(wsProjectSession.contextMode).toBe("minimal");
+
+    // SessionUpdateInputSchema: v0.6.1 payload works; v0.7.0 adds nullable workstreamId/stageTag + contextMode
+    expect(SessionUpdateInputSchema.parse({ archived: true, pinned: false })).toEqual({
+      archived: true,
+      pinned: false,
+    });
+    const wsUpdate = SessionUpdateInputSchema.parse({
+      workstreamId: null,
+      stageTag: null,
+      contextMode: "minimal",
+    });
+    expect(wsUpdate.workstreamId).toBeNull();
+    expect(wsUpdate.stageTag).toBeNull();
+    expect(wsUpdate.contextMode).toBe("minimal");
+
+    // WorktreeStatusSchema: v0.6.1 payload without new optional fields still passes
+    const legacyStatus = WorktreeStatusSchema.parse({
+      worktreePath: "/workspace/repo",
+      branch: "main",
+      ahead: 0,
+      behind: 0,
+      stagedCount: 0,
+      unstagedCount: 0,
+      untrackedCount: 0,
+      clean: true,
+      files: [],
+    });
+    expect(legacyStatus.exists).toBeUndefined();
+    expect(legacyStatus.aheadOfBase).toBeUndefined();
+    expect(legacyStatus.mergedIntoBase).toBeUndefined();
+
+    // WorktreeStatusParamsSchema: v0.6.1 worktreePath-only call & v0.7.0 extended call
+    expect(WorktreeStatusParamsSchema.parse({ worktreePath: "/workspace/wt" })).toEqual({
+      worktreePath: "/workspace/wt",
+    });
+    expect(
+      RpcMethodSchemas["worktree.status"].parse({
+        worktreePath: "/workspace/wt",
+        repoPath: "/workspace/repo",
+        baseRef: "main",
+      }),
+    ).toEqual({
+      worktreePath: "/workspace/wt",
+      repoPath: "/workspace/repo",
+      baseRef: "main",
+    });
   });
 });

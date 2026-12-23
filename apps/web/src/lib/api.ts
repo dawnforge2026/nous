@@ -24,6 +24,8 @@ export interface BotSummary {
   id: string;
   name: string;
   slug?: string;
+  description?: string;
+  defaultProjectId?: string | null;
   defaultNodeId: string;
   defaultProvider: string;
   defaultModel: string;
@@ -38,6 +40,8 @@ export interface BotSummary {
   mcpServers?: Array<{ type: string; name: string; url?: string; command?: string; args?: string[] }>;
   updatedAt?: number;
 }
+
+export type SessionContextMode = "standard" | "minimal";
 
 export interface SessionSummary {
   id: string;
@@ -56,6 +60,9 @@ export interface SessionSummary {
   worktreeId?: string | null;
   worktreePath?: string | null;
   branchName?: string | null;
+  workstreamId?: string | null;
+  stageTag?: string | null;
+  contextMode?: SessionContextMode;
   provider: string;
   model: string;
   effort: string;
@@ -99,13 +106,110 @@ export interface WorktreeStatus {
   headOid?: string;
   upstream?: string;
   detached?: boolean;
+  exists?: boolean;
   ahead: number;
   behind: number;
+  aheadOfBase?: number;
+  mergedIntoBase?: boolean;
   stagedCount: number;
   unstagedCount: number;
   untrackedCount: number;
   clean: boolean;
   files: WorktreeStatusFile[];
+}
+
+export type WorkstreamStatus = "active" | "archived";
+export type WorktreeRecordStatus = "active" | "archived" | "cleaned";
+
+export interface WorkstreamRecord {
+  id: string;
+  title: string;
+  status: WorkstreamStatus;
+  coordinatorBotId?: string | null;
+  briefMd: string;
+  closureSummary?: string | null;
+  tags: string[];
+  createdAt: number;
+  updatedAt: number;
+  archivedAt?: number | null;
+}
+
+export interface WorkstreamSummary extends WorkstreamRecord {
+  activeSessionCount: number;
+  totalSessionCount: number;
+  activeWorktreeCount: number;
+  docCount: number;
+}
+
+export interface WorkstreamDocSummary {
+  id: string;
+  workstreamId: string;
+  slug: string;
+  title: string;
+  authorBotId?: string | null;
+  byteSize: number;
+  updatedAt: number;
+}
+
+export interface WorkstreamDoc extends WorkstreamDocSummary {
+  contentMd: string;
+}
+
+export interface WorktreeRecord {
+  id: string;
+  nodeId: string;
+  projectId?: string | null;
+  workstreamId?: string | null;
+  repoPath: string;
+  worktreePath: string;
+  branch: string;
+  baseRef: string;
+  cowStrategy: "apfs" | "reflink" | "none" | string;
+  status: WorktreeRecordStatus;
+  lastUsedAt: number;
+  createdAt: number;
+}
+
+export interface WorkstreamWorktreeHealth {
+  worktree: WorktreeRecord;
+  nodeOnline: boolean;
+  status?: WorktreeStatus;
+  safeToRemove: boolean;
+  warning?: string;
+  error?: string;
+}
+
+export interface WorkstreamArchivePreview {
+  workstream: WorkstreamRecord;
+  activeSessionCount: number;
+  runningSessionCount: number;
+  totalSessionCount: number;
+  worktrees: WorkstreamWorktreeHealth[];
+  suggestedClosureSummary: string;
+}
+
+export interface WorkstreamArchiveResult {
+  workstream: WorkstreamRecord;
+  archivedSessionIds: string[];
+  removedWorktreeIds: string[];
+  failedWorktrees: Array<{ worktreeId: string; worktreePath?: string; error: string }>;
+}
+
+export interface WorkstreamDetailResponse {
+  workstream: WorkstreamRecord;
+  docs: WorkstreamDocSummary[];
+  sessions: SessionSummary[];
+  worktrees: WorktreeRecord[];
+}
+
+export interface WorkstreamSearchHit {
+  workstreamId: string;
+  title: string;
+  status: WorkstreamStatus;
+  briefMd: string;
+  closureSummary?: string | null;
+  archivedAt?: number | null;
+  updatedAt: number;
 }
 
 export interface WorktreeLiveDiffResponse {
@@ -189,6 +293,9 @@ export interface SkillDraftRecord {
   id: string;
   kind: "skill" | "invariant" | "bot_blueprint";
   sourceSession: string;
+  sourceBotId?: string | null;
+  sourceBotName?: string | null;
+  sourceBotSlug?: string | null;
   title: string;
   contentMd: string;
   status: "proposed" | "approved" | "rejected" | "applied";
@@ -872,3 +979,247 @@ export function formatCompactNumber(n: number): string {
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
   return String(n);
 }
+
+// =========================================================================
+// Workstream & Plan B 2-State Permission Helpers
+// =========================================================================
+
+export const WORKSTREAM_BRIEF_MAX_BYTES = 8 * 1024;
+export const WORKSTREAM_DOC_MAX_BYTES = 64 * 1024;
+export const WORKSTREAM_CLOSURE_MAX_BYTES = 8 * 1024;
+export const WORKSTREAM_DOC_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+export const WORKSTREAM_STAGE_PRESETS = ["调研", "方案", "开发", "修Bug", "Review", "测试"] as const;
+
+const utf8TextEncoder = new TextEncoder();
+
+export function utf8ByteLength(text: string): number {
+  return utf8TextEncoder.encode(text).byteLength;
+}
+
+export function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+export type PermissionCapability = "L0" | "L1";
+
+/**
+ * Plan B 2-state permission capability normalization:
+ * - `"L0"` stays read-only (`"L0"`).
+ * - `"L1"` and legacy `"L2"` both converge to `"L1"` (read/write, L2 high-risk always requires approval).
+ */
+export function normalizePermissionCapability(policy?: string | null): PermissionCapability {
+  return policy?.trim().toUpperCase() === "L0" ? "L0" : "L1";
+}
+
+export function formatPermissionBadge(policy?: string | null): {
+  level: PermissionCapability;
+  shortLabel: string;
+  fullLabel: string;
+  isLegacyL2: boolean;
+} {
+  const raw = policy?.trim().toUpperCase() ?? "L1";
+  if (raw === "L0") {
+    return {
+      level: "L0",
+      shortLabel: "L0 只读",
+      fullLabel: "L0 · 只读（禁止写文件/执行命令）",
+      isLegacyL2: false,
+    };
+  }
+  return {
+    level: "L1",
+    shortLabel: "L1 可读写",
+    fullLabel: "L1 · 可读写（高危操作强制审批）",
+    isLegacyL2: raw === "L2",
+  };
+}
+
+export function parseWorkstreamTags(raw: string): string[] {
+  const seen = new Set<string>();
+  const tags: string[] = [];
+  for (const part of raw.split(/[,，\n]+/)) {
+    const clean = part.trim().slice(0, 64);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    tags.push(clean);
+    if (tags.length >= 32) break;
+  }
+  return tags;
+}
+
+export function suggestDocSlug(title: string): string {
+  const normalized = title
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^[^a-z0-9]+/, "")
+    .replace(/-+/g, "-")
+    .replace(/-$/, "")
+    .slice(0, 64);
+  if (normalized && WORKSTREAM_DOC_SLUG_RE.test(normalized)) {
+    return normalized;
+  }
+  return `doc-${Date.now().toString(36).slice(-4)}`;
+}
+
+export type WorktreeHealthKind = "clean" | "dirty" | "unmerged" | "offline" | "missing" | "cleaned";
+
+export interface WorktreeHealthDisplay {
+  kind: WorktreeHealthKind;
+  label: string;
+  badgeClass: string;
+  requiresForce: boolean;
+  canRemove: boolean;
+  detail: string;
+}
+
+export function classifyWorktreeHealth(item: WorkstreamWorktreeHealth): WorktreeHealthDisplay {
+  if (item.worktree.status === "cleaned") {
+    return {
+      kind: "cleaned",
+      label: "已清理",
+      badgeClass: "",
+      requiresForce: false,
+      canRemove: false,
+      detail: "该 Worktree 已从磁盘清理",
+    };
+  }
+  if (!item.nodeOnline) {
+    return {
+      kind: "offline",
+      label: "节点离线",
+      badgeClass: "ui-badge-warn",
+      requiresForce: false,
+      canRemove: false,
+      detail: item.warning || item.error || "目标节点当前离线，无法探测 Git 状态或清理目录",
+    };
+  }
+  if (item.error) {
+    return {
+      kind: "offline",
+      label: "状态异常",
+      badgeClass: "ui-badge-danger",
+      requiresForce: true,
+      canRemove: true,
+      detail: item.error,
+    };
+  }
+  const st = item.status;
+  if (st?.exists === false) {
+    return {
+      kind: "missing",
+      label: "目录已不存在",
+      badgeClass: "",
+      requiresForce: false,
+      canRemove: true,
+      detail: "磁盘目录已移除，归档可同步清理台账记录",
+    };
+  }
+  if (st && !st.clean) {
+    const dirtyTotal = st.stagedCount + st.unstagedCount + st.untrackedCount;
+    return {
+      kind: "dirty",
+      label: `未提交改动 (${dirtyTotal})`,
+      badgeClass: "ui-badge-danger",
+      requiresForce: true,
+      canRemove: true,
+      detail:
+        item.warning ||
+        `存在 ${dirtyTotal} 处未提交改动（已暂存 ${st.stagedCount} · 未暂存 ${st.unstagedCount} · 未跟踪 ${st.untrackedCount}），强制删除将永久丢弃！`,
+    };
+  }
+  if (
+    st &&
+    (st.mergedIntoBase === false ||
+      (typeof st.aheadOfBase === "number" && st.aheadOfBase > 0))
+  ) {
+    const aheadCount = st.aheadOfBase ?? st.ahead;
+    return {
+      kind: "unmerged",
+      label: aheadCount > 0 ? `未合入 (${aheadCount} 提交)` : "未合入基线",
+      badgeClass: "ui-badge-danger",
+      requiresForce: true,
+      canRemove: true,
+      detail:
+        item.warning ||
+        `当前分支相对 ${item.worktree.baseRef || "基线"} 仍有未合入提交，删除目录前请确认代码已合入或推送。`,
+    };
+  }
+  if (!item.safeToRemove) {
+    return {
+      kind: "unmerged",
+      label: "需强制确认",
+      badgeClass: "ui-badge-danger",
+      requiresForce: true,
+      canRemove: true,
+      detail: item.warning || "该 Worktree 未通过安全检查，删除需显式确认。",
+    };
+  }
+  return {
+    kind: "clean",
+    label: "干净可回收",
+    badgeClass: "ui-badge-ok",
+    requiresForce: false,
+    canRemove: true,
+    detail: "工作区干净且无未合入风险，可安全回收。",
+  };
+}
+
+export interface DraftReviewResponse {
+  status?: string;
+  commitOid?: string;
+  appliedScope?: "bot" | "global";
+  targetBotSlug?: string | null;
+  error?: string;
+}
+
+export function formatDraftReviewFeedback(params: {
+  approve: boolean;
+  requestedScope?: "bot" | "global";
+  res?: DraftReviewResponse;
+}): { variant: "success" | "warning"; message: string } {
+  if (!params.approve) {
+    return { variant: "success", message: "已驳回知识提案" };
+  }
+  const oidSuffix = params.res?.commitOid ? ` (${params.res.commitOid.slice(0, 7)})` : "";
+  const effectiveScope = params.res?.appliedScope ?? params.requestedScope;
+  if (params.requestedScope === "bot" && params.res?.appliedScope === "global") {
+    return {
+      variant: "warning",
+      message: `来源 Bot 或会话已不存在，提案已自动回退归入全局知识库${oidSuffix}`,
+    };
+  }
+  if (effectiveScope === "global") {
+    return {
+      variant: "success",
+      message: `提案已批准并提升至全局知识库${oidSuffix}`,
+    };
+  }
+  if (effectiveScope === "bot") {
+    const botHint = params.res?.targetBotSlug ? ` (${params.res.targetBotSlug})` : "";
+    return {
+      variant: "success",
+      message: `提案已批准并归入该 Bot 私有库${botHint}${oidSuffix}`,
+    };
+  }
+  if (params.res?.commitOid) {
+    return {
+      variant: "success",
+      message: `提案已批准并提交知识仓 Git${oidSuffix}`,
+    };
+  }
+  if (params.res?.status) {
+    return {
+      variant: "success",
+      message: `提案状态：${params.res.status}`,
+    };
+  }
+  return {
+    variant: "success",
+    message: "提案已批准并提交知识仓 Git",
+  };
+}
+
+

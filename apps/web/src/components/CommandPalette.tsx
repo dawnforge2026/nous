@@ -2,14 +2,17 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Command } from "cmdk";
 import {
   Activity,
+  Archive,
   Bot,
   FolderGit2,
   Globe,
   Inbox,
+  Layers,
   Loader2,
   MessageSquare,
   Moon,
   Pin,
+  Plus,
   Search,
   Server,
   Settings,
@@ -22,6 +25,8 @@ import {
   type ProjectSummary,
   type SessionSearchHit,
   type SessionSummary,
+  type WorkstreamSearchHit,
+  type WorkstreamSummary,
 } from "../lib/api.js";
 import { formatShortcut, inspectorShortcutLabel } from "../lib/platform.js";
 
@@ -32,11 +37,14 @@ export interface CommandPaletteProps {
   bots: BotSummary[];
   projects: ProjectSummary[];
   sessions: SessionSummary[];
+  workstreams?: WorkstreamSummary[];
   theme: "light" | "dark";
   inboxCount: number;
   onSelectSession: (sessionId: string, turnIndex?: number) => void;
   onSelectBot: (botId: string) => void;
   onSelectProject: (projectId: string) => void;
+  onSelectWorkstream?: (workstreamId: string) => void;
+  onCreateWorkstream?: () => void;
   onNavigate: (view: "inbox" | "nodes" | "browser" | "observatory" | "settings") => void;
   onToggleTheme: () => void;
 }
@@ -84,16 +92,20 @@ export function CommandPalette({
   bots,
   projects,
   sessions,
+  workstreams = [],
   theme,
   inboxCount,
   onSelectSession,
   onSelectBot,
   onSelectProject,
+  onSelectWorkstream,
+  onCreateWorkstream,
   onNavigate,
   onToggleTheme,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [ftsHits, setFtsHits] = useState<SessionSearchHit[]>([]);
+  const [wsHits, setWsHits] = useState<WorkstreamSearchHit[]>([]);
   const [searching, setSearching] = useState(false);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const closedBySelectionRef = useRef(false);
@@ -116,6 +128,7 @@ export function CommandPalette({
 
     setQuery("");
     setFtsHits([]);
+    setWsHits([]);
     setSearching(false);
     if (!closedBySelectionRef.current && previousFocusRef.current) {
       const el = previousFocusRef.current;
@@ -127,11 +140,12 @@ export function CommandPalette({
     return undefined;
   }, [open, onOpenChange]);
 
-  // Live debounced Hub FTS5 Chinese / code full-text search with AbortController & session dedup (P1-14)
+  // Live debounced Hub FTS5 Chinese / code full-text search across sessions AND workstreams (two-hop cold search)
   useEffect(() => {
     const trimmed = query.trim();
     if (!open || trimmed.length < 2) {
       setFtsHits([]);
+      setWsHits([]);
       setSearching(false);
       return;
     }
@@ -140,24 +154,29 @@ export function CommandPalette({
     setSearching(true);
 
     const timer = window.setTimeout(() => {
-      void hubFetch<{ hits: SessionSearchHit[] }>(
-        hubUrl,
-        `/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=12`,
-        { signal: controller.signal },
-      )
-        .then((res) => {
+      void Promise.all([
+        hubFetch<{ hits: SessionSearchHit[] }>(
+          hubUrl,
+          `/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=12`,
+          { signal: controller.signal },
+        ).catch(() => ({ hits: [] as SessionSearchHit[] })),
+        hubFetch<{ hits: WorkstreamSearchHit[] }>(
+          hubUrl,
+          `/api/v1/workstreams/search?q=${encodeURIComponent(trimmed)}&limit=6&status=all`,
+          { signal: controller.signal },
+        ).catch(() => ({ hits: [] as WorkstreamSearchHit[] })),
+      ])
+        .then(([sessRes, wsRes]) => {
           if (controller.signal.aborted) return;
           const seen = new Set<string>();
           const deduped: SessionSearchHit[] = [];
-          for (const hit of res.hits ?? []) {
+          for (const hit of sessRes.hits ?? []) {
             if (!hit.sessionId || seen.has(hit.sessionId)) continue;
             seen.add(hit.sessionId);
             deduped.push(hit);
           }
           setFtsHits(deduped);
-        })
-        .catch(() => {
-          if (!controller.signal.aborted) setFtsHits([]);
+          setWsHits(wsRes.hits ?? []);
         })
         .finally(() => {
           if (!controller.signal.aborted) setSearching(false);
@@ -179,6 +198,14 @@ export function CommandPalette({
         .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt)
         .slice(0, 10),
     [sessions],
+  );
+  const sortedWorkstreams = useMemo(
+    () =>
+      [...workstreams].sort((a, b) => {
+        if (a.status !== b.status) return a.status === "active" ? -1 : 1;
+        return b.updatedAt - a.updatedAt;
+      }),
+    [workstreams],
   );
 
   if (!open) return null;
@@ -207,7 +234,7 @@ export function CommandPalette({
             className="cmdk-input"
             value={query}
             onValueChange={setQuery}
-            placeholder="跳转会话、Bot、项目，或输入关键词全文检索历史消息..."
+            placeholder="跳转事项、会话、Bot、项目，或输入关键词全文检索..."
             autoFocus
           />
           <kbd
@@ -225,7 +252,53 @@ export function CommandPalette({
         </div>
 
         <Command.List className="cmdk-list">
-          <Command.Empty>{searching ? "正在检索历史会话..." : "未找到匹配项"}</Command.Empty>
+          <Command.Empty>{searching ? "正在检索事项与历史会话..." : "未找到匹配项"}</Command.Empty>
+
+          {/* 0. Workstream FTS5 Cold/Active Search Hits */}
+          {wsHits.length > 0 && onSelectWorkstream && (
+            <Command.Group heading={`事项全文命中 (${wsHits.length})`}>
+              {wsHits.map((hit) => {
+                const preview = (hit.closureSummary || hit.briefMd || "").replace(/\s+/g, " ").slice(0, 140);
+                return (
+                  <Command.Item
+                    key={`ws_fts_${hit.workstreamId}`}
+                    value={`wsfts ${query} ${hit.title} ${hit.workstreamId}`}
+                    onSelect={() => closeAfter(() => onSelectWorkstream(hit.workstreamId))}
+                  >
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600 }}>
+                        {hit.status === "archived" ? (
+                          <Archive size={13} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                        ) : (
+                          <Layers size={13} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                        )}
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {hit.title}
+                        </span>
+                        <span className={`ui-badge ${hit.status === "active" ? "ui-badge-ok" : ""}`}>
+                          {hit.status === "active" ? "进行中" : "已归档"}
+                        </span>
+                      </div>
+                      {preview && (
+                        <div
+                          style={{
+                            fontSize: 12,
+                            color: "var(--text-muted)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                            marginTop: 2,
+                          }}
+                        >
+                          {renderHighlightedSnippet(preview, query)}
+                        </div>
+                      )}
+                    </div>
+                  </Command.Item>
+                );
+              })}
+            </Command.Group>
+          )}
 
           {/* 1. FTS5 Full-Text Hits (prioritized immediately when typing) */}
           {ftsHits.length > 0 && (
@@ -287,7 +360,40 @@ export function CommandPalette({
             </Command.Group>
           )}
 
-          {/* 2. Recent Sessions placed right at top (P1-14) */}
+          {/* 2. Workstreams */}
+          {sortedWorkstreams.length > 0 && onSelectWorkstream && (
+            <Command.Group heading="工作流 / 事项 (Workstreams)">
+              {sortedWorkstreams.slice(0, 12).map((ws) => (
+                <Command.Item
+                  key={ws.id}
+                  value={`workstream 事项 ${ws.title} ${(ws.tags ?? []).join(" ")} ${ws.status} ${ws.id}`}
+                  onSelect={() => closeAfter(() => onSelectWorkstream(ws.id))}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                    {ws.status === "archived" ? (
+                      <Archive size={14} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                    ) : (
+                      <Layers size={14} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                    )}
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {ws.title}
+                    </span>
+                  </span>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                    {ws.status === "archived" ? (
+                      <span className="ui-badge">已归档</span>
+                    ) : (
+                      <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {ws.activeSessionCount} 会话
+                      </span>
+                    )}
+                  </span>
+                </Command.Item>
+              ))}
+            </Command.Group>
+          )}
+
+          {/* 3. Recent Sessions */}
           {recentSessions.length > 0 && (
             <Command.Group heading="最近会话">
               {recentSessions.map((sess) => {
@@ -318,13 +424,13 @@ export function CommandPalette({
             </Command.Group>
           )}
 
-          {/* 3. Bots */}
+          {/* 4. Bots */}
           {bots.length > 0 && (
             <Command.Group heading="Bots 军团">
               {bots.map((bot) => (
                 <Command.Item
                   key={bot.id}
-                  value={`bot ${bot.name} ${bot.defaultModel} ${bot.defaultNodeId}`}
+                  value={`bot ${bot.name} ${bot.description ?? ""} ${bot.defaultModel} ${bot.defaultNodeId}`}
                   onSelect={() => closeAfter(() => onSelectBot(bot.id))}
                 >
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
@@ -339,7 +445,7 @@ export function CommandPalette({
             </Command.Group>
           )}
 
-          {/* 4. Projects */}
+          {/* 5. Projects */}
           {projects.length > 0 && (
             <Command.Group heading="Projects 项目仓库">
               {projects.map((proj) => (
@@ -360,8 +466,18 @@ export function CommandPalette({
             </Command.Group>
           )}
 
-          {/* 5. Quick Navigation */}
+          {/* 6. Quick Navigation */}
           <Command.Group heading="快捷导航">
+            {onCreateWorkstream && (
+              <Command.Item
+                value="create new workstream 新建工作流 事项"
+                onSelect={() => closeAfter(onCreateWorkstream)}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <Plus size={15} color="var(--accent-primary)" /> 新建工作流 / 事项
+                </span>
+              </Command.Item>
+            )}
             <Command.Item onSelect={() => closeAfter(() => onNavigate("inbox"))}>
               <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
                 <Inbox size={15} /> 待你处理 (Needs You)

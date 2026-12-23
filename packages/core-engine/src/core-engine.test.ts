@@ -2,6 +2,11 @@ import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import {
+  WORKSTREAM_BRIEF_MAX_BYTES,
+  WORKSTREAM_CLOSURE_MAX_BYTES,
+  WORKSTREAM_DOC_MAX_BYTES,
+} from "@nous/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ArtifactStore,
@@ -13,6 +18,7 @@ import {
   GuardrailError,
   IdempotencyConflictError,
   OutboxWorker,
+  SCHEMA_VERSION,
 } from "./index.js";
 
 function setupEngine() {
@@ -771,6 +777,670 @@ describe("@nous/core-engine", () => {
     expect(delBot.deleted).toBe(true);
     expect(orch.getBot(bot.id)).toBeNull();
     expect(orch.getSession(legacy.id)).toBeNull();
+
+    db.close();
+  });
+
+  it("v0.7.0: idempotently migrates pre-v7 SQLite DB to schema v7 with workstreams, docs, FTS5, batches, and indexes", () => {
+    const legacyV6Path = join(tmpdir(), `nous-legacy-v6-${Date.now()}.sqlite`);
+    tempDirs.push(legacyV6Path, `${legacyV6Path}-wal`, `${legacyV6Path}-shm`);
+    const rawDb = new DatabaseSync(legacyV6Path);
+    rawDb.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '6');
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, node_id TEXT NOT NULL,
+        parent_session_id TEXT, root_session_id TEXT NOT NULL, delegation_depth INTEGER NOT NULL DEFAULT 0,
+        entity_key TEXT, title TEXT, source TEXT, project_id TEXT,
+        worktree_id TEXT, worktree_path TEXT, branch_name TEXT,
+        provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL DEFAULT 'medium',
+        context_window_tokens INTEGER NOT NULL DEFAULT 200000, last_turn_input_tokens INTEGER NOT NULL DEFAULT 0,
+        native_session_ref TEXT, generation INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'idle',
+        turn_count INTEGER NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0,
+        total_input_tokens INTEGER NOT NULL DEFAULT 0, total_cached_tokens INTEGER NOT NULL DEFAULT 0,
+        total_output_tokens INTEGER NOT NULL DEFAULT 0, continuity_brief TEXT,
+        archived INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE worktrees (
+        id TEXT PRIMARY KEY, node_id TEXT NOT NULL, repo_path TEXT NOT NULL,
+        worktree_path TEXT NOT NULL, branch TEXT NOT NULL, base_ref TEXT NOT NULL,
+        cow_strategy TEXT NOT NULL DEFAULT 'none', status TEXT NOT NULL DEFAULT 'active',
+        last_used_at INTEGER NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE pending_child_reports (
+        id TEXT PRIMARY KEY, parent_session_id TEXT NOT NULL, child_session_id TEXT NOT NULL,
+        bot_name TEXT NOT NULL, status TEXT NOT NULL, summary_text TEXT NOT NULL,
+        created_at INTEGER NOT NULL, consumed_at INTEGER
+      );
+    `);
+    rawDb.close();
+
+    const migrated = new CoreDatabase(legacyV6Path);
+    const meta = migrated.db
+      .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+      .get() as { value: string };
+    expect(meta.value).toBe(String(SCHEMA_VERSION));
+    expect(SCHEMA_VERSION).toBe(7);
+
+    const sessionCols = (
+      migrated.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    expect(sessionCols).toContain("workstream_id");
+    expect(sessionCols).toContain("stage_tag");
+    expect(sessionCols).toContain("context_mode");
+
+    const worktreeCols = (
+      migrated.db.prepare("PRAGMA table_info(worktrees)").all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    expect(worktreeCols).toContain("workstream_id");
+    expect(worktreeCols).toContain("project_id");
+
+    const reportCols = (
+      migrated.db.prepare("PRAGMA table_info(pending_child_reports)").all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    expect(reportCols).toContain("batch_id");
+
+    const tables = (
+      migrated.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>
+    ).map((t) => t.name);
+    expect(tables).toContain("workstreams");
+    expect(tables).toContain("workstream_docs");
+    expect(tables).toContain("workstream_fts");
+    expect(tables).toContain("delegation_batches");
+
+    const indexes = (
+      migrated.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as Array<{ name: string }>
+    ).map((i) => i.name);
+    expect(indexes).toContain("idx_workstreams_status");
+    expect(indexes).toContain("idx_sessions_workstream");
+    expect(indexes).toContain("idx_worktrees_workstream");
+    expect(indexes).toContain("idx_delegation_batches_parent");
+    migrated.close();
+
+    // Opening a second time must be completely idempotent
+    const reopened = new CoreDatabase(legacyV6Path);
+    const meta2 = reopened.db
+      .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+      .get() as { value: string };
+    expect(meta2.value).toBe("7");
+    reopened.close();
+  });
+
+  it("v0.7.0: supports Workstream CRUD, 8KiB brief cap, Docs CRUD + 64KiB cap, bilingual FTS5 search, archive/reopen, and deleteBot coordinator cleanup", () => {
+    const { db, orch, bot } = setupEngine();
+
+    // Bot description & defaultProjectId persistence in config_json
+    const coordBot = orch.createBot({
+      id: "bot-coord",
+      name: "coordinator-bot",
+      description: "负责跨端需求拆解与验收",
+      defaultProjectId: "proj_future_1",
+      defaultNodeId: "node-1",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5-codex",
+      homeDir: "/home/test/.nous/bots/coord",
+    });
+    expect(coordBot.description).toBe("负责跨端需求拆解与验收");
+    expect(coordBot.defaultProjectId).toBe("proj_future_1");
+
+    const updatedCoord = orch.updateBot(coordBot.id, {
+      description: "主控协调者",
+      defaultProjectId: null,
+    });
+    expect(updatedCoord?.description).toBe("主控协调者");
+    expect(updatedCoord?.defaultProjectId).toBeNull();
+
+    // Reject unknown coordinatorBotId and oversized briefMd (> 8 KiB UTF-8)
+    expect(() =>
+      orch.createWorkstream({ title: "Invalid Coord", coordinatorBotId: "bot-missing" }),
+    ).toThrow(GuardrailError);
+    // 2800 Chinese chars = 8400 UTF-8 bytes > 8192 bytes even though .length < 8192!
+    expect(() =>
+      orch.createWorkstream({ title: "Too Large Brief", briefMd: "中".repeat(2800) }),
+    ).toThrow(/8192/);
+
+    // Create two workstreams
+    const ws1 = orch.createWorkstream({
+      title: "支付网关重构 PaymentGateway",
+      coordinatorBotId: coordBot.id,
+      briefMd: "## 目标\n统一 iOS / Android / Web 的 CheckoutFlow 契约。",
+      tags: ["payment", "cross-platform", "payment"],
+    });
+    expect(ws1.id.startsWith("ws_")).toBe(true);
+    expect(ws1.status).toBe("active");
+    expect(ws1.coordinatorBotId).toBe(coordBot.id);
+    expect(ws1.tags).toEqual(["payment", "cross-platform"]);
+    expect(ws1.archivedAt).toBeNull();
+
+    const ws2 = orch.createWorkstream({
+      title: "冷启动性能优化",
+      briefMd: "将首屏 TTI 压低至 300ms 以内。",
+      tags: ["perf"],
+    });
+
+    // Update workstream + 8KiB brief cap enforcement
+    expect(() =>
+      orch.updateWorkstream(ws1.id, { briefMd: "a".repeat(WORKSTREAM_BRIEF_MAX_BYTES + 1) }),
+    ).toThrow(/8192/);
+    const ws1Updated = orch.updateWorkstream(ws1.id, {
+      briefMd: "## 目标\n统一 iOS / Android / Web 的 CheckoutFlow 契约与回调验签。",
+    })!;
+    expect(ws1Updated.briefMd).toContain("回调验签");
+
+    // Docs CRUD + 64KiB cap + invalid slug + UTF-8 byteSize
+    expect(() =>
+      orch.upsertWorkstreamDoc(ws1.id, "Bad Slug!", { title: "Bad", contentMd: "hello" }),
+    ).toThrow();
+    expect(() =>
+      orch.upsertWorkstreamDoc(ws1.id, "api-spec", {
+        title: "Huge Doc",
+        contentMd: "x".repeat(WORKSTREAM_DOC_MAX_BYTES + 1),
+      }),
+    ).toThrow(/65536/);
+
+    const doc1 = orch.upsertWorkstreamDoc(ws1.id, "api-contract", {
+      title: "后端支付接口契约",
+      contentMd: "POST /v2/checkout — 返回签名票据",
+      authorBotId: coordBot.id,
+    });
+    expect(doc1.slug).toBe("api-contract");
+    expect(doc1.byteSize).toBe(Buffer.byteLength(doc1.contentMd, "utf8"));
+
+    // Upsert preserves doc id and updates content
+    const doc1v2 = orch.upsertWorkstreamDoc(ws1.id, "api-contract", {
+      title: "后端支付接口契约 v2",
+      contentMd: "POST /v2/checkout — 返回签名票据与幂等键",
+      authorBotId: coordBot.id,
+    });
+    expect(doc1v2.id).toBe(doc1.id);
+    expect(doc1v2.title).toBe("后端支付接口契约 v2");
+
+    const docSummaries = orch.listWorkstreamDocs(ws1.id);
+    expect(docSummaries).toHaveLength(1);
+    expect(docSummaries[0]?.byteSize).toBe(Buffer.byteLength(doc1v2.contentMd, "utf8"));
+    expect(orch.getWorkstreamDoc(ws1.id, "api-contract")?.contentMd).toBe(doc1v2.contentMd);
+
+    // Attach sessions (one idle, one running) and active worktree to ws1
+    const sIdle = orch.createSession({ botId: bot.id, workstreamId: ws1.id, stageTag: "impl" });
+    const sRunning = orch.createSession({ botId: bot.id, workstreamId: ws1.id, stageTag: "review", contextMode: "minimal" });
+    orch.submitTurn({
+      callerId: "test",
+      requestId: "ws-running-1",
+      sessionId: sRunning.id,
+      userPrompt: "Review checkout diff",
+    });
+    const wt = orch.recordWorktree({
+      nodeId: "node-1",
+      workstreamId: ws1.id,
+      repoPath: "/workspace/payment-repo",
+      worktreePath: "/workspace/.nous-worktrees/ws1-pay",
+      branch: "feat/pay-v2",
+      baseRef: "main",
+      cowStrategy: "reflink",
+    });
+
+    // listWorkstreams counts
+    const listedBefore = orch.listWorkstreams();
+    const ws1Summary = listedBefore.find((w) => w.id === ws1.id)!;
+    expect(ws1Summary.activeSessionCount).toBe(2);
+    expect(ws1Summary.totalSessionCount).toBe(2);
+    expect(ws1Summary.activeWorktreeCount).toBe(1);
+    expect(ws1Summary.docCount).toBe(1);
+
+    // Archive ws1: closureSummary cap check, sets archived=1 & closes idle (keeps running running!)
+    expect(() =>
+      orch.archiveWorkstream(ws1.id, { closureSummary: "z".repeat(WORKSTREAM_CLOSURE_MAX_BYTES + 1) }),
+    ).toThrow(GuardrailError);
+
+    const archivedRes = orch.archiveWorkstream(ws1.id, {
+      closureSummary: "已完成支付网关迁移，Webhook 验签灰度上线 100%。",
+      closeSessions: true,
+    })!;
+    expect(archivedRes.workstream.status).toBe("archived");
+    expect(archivedRes.workstream.archivedAt).not.toBeNull();
+    expect(archivedRes.archivedSessionIds.sort()).toEqual([sIdle.id, sRunning.id].sort());
+    expect(orch.getSession(sIdle.id)?.archived).toBe(true);
+    expect(orch.getSession(sIdle.id)?.status).toBe("closed");
+    expect(orch.getSession(sRunning.id)?.archived).toBe(true);
+    expect(orch.getSession(sRunning.id)?.status).toBe("running");
+
+    // listWorkstreams orders active first, then archived; supports status filter
+    const allAfterArchive = orch.listWorkstreams();
+    expect(allAfterArchive[0]?.id).toBe(ws2.id);
+    expect(allAfterArchive[1]?.id).toBe(ws1.id);
+    expect(orch.listWorkstreams({ status: "active" }).map((w) => w.id)).toEqual([ws2.id]);
+    expect(orch.listWorkstreams({ status: "archived" }).map((w) => w.id)).toEqual([ws1.id]);
+
+    // workstream_fts bilingual search (>=3 chars trigram + 1-2 chars LIKE + status filter + closure_summary cold search)
+    expect(orch.searchWorkstreams("PaymentGateway")).toHaveLength(1);
+    expect(orch.searchWorkstreams("灰度上线")).toHaveLength(1);
+    expect(orch.searchWorkstreams("灰度上线", { status: "archived" })[0]?.workstreamId).toBe(ws1.id);
+    expect(orch.searchWorkstreams("灰度上线", { status: "active" })).toHaveLength(0);
+    // 2-char Chinese LIKE fallback
+    expect(orch.searchWorkstreams("支付", { status: "archived" })[0]?.workstreamId).toBe(ws1.id);
+    expect(orch.searchWorkstreams("冷启", { status: "active" })[0]?.workstreamId).toBe(ws2.id);
+
+    // Reopen ws1 with restoreSessions: true
+    const reopenedRes = orch.reopenWorkstream(ws1.id, { restoreSessions: true })!;
+    expect(reopenedRes.workstream.status).toBe("active");
+    expect(reopenedRes.workstream.archivedAt).toBeNull();
+    expect(reopenedRes.restoredSessionIds.sort()).toEqual([sIdle.id, sRunning.id].sort());
+    expect(orch.getSession(sIdle.id)?.archived).toBe(false);
+    expect(orch.getSession(sIdle.id)?.status).toBe("idle");
+
+    // deleteBot MUST NOT fail on FK and MUST null workstreams.coordinator_bot_id
+    const delCoord = orch.deleteBot(coordBot.id);
+    expect(delCoord.deleted).toBe(true);
+    expect(orch.getWorkstream(ws1.id)?.coordinatorBotId).toBeNull();
+
+    // deleteWorkstream detaches sessions & worktrees, removes FTS entry, cascades workstream_docs
+    expect(orch.deleteWorkstream(ws1.id)).toBe(true);
+    expect(orch.getWorkstream(ws1.id)).toBeNull();
+    expect(orch.getWorkstreamDoc(ws1.id, "api-contract")).toBeNull();
+    expect(orch.listWorkstreamDocs(ws1.id)).toHaveLength(0);
+    expect(orch.getSession(sIdle.id)?.workstreamId).toBeNull();
+    expect(orch.getWorktree(wt.id)?.workstreamId).toBeNull();
+    expect(orch.searchWorkstreams("PaymentGateway")).toHaveLength(0);
+
+    // deleteWorkstreamDoc standalone check
+    orch.upsertWorkstreamDoc(ws2.id, "plan", { title: "Perf Plan", contentMd: "Step 1" });
+    expect(orch.deleteWorkstreamDoc(ws2.id, "plan")).toBe(true);
+    expect(orch.deleteWorkstreamDoc(ws2.id, "plan")).toBe(false);
+
+    db.close();
+  });
+
+  it("v0.7.0: binds sessions to workstreams, preserves metadata across Auto-Rollover, manages worktrees ledger, and scopes searchHistory", () => {
+    const { db, orch, bot } = setupEngine();
+
+    const bot2 = orch.createBot({
+      id: "bot-ios",
+      name: "ios-bot",
+      defaultNodeId: "node-1",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5-codex",
+      homeDir: "/home/test/.nous/bots/ios",
+    });
+
+    const wsA = orch.createWorkstream({ title: "Workstream Alpha" });
+    const wsB = orch.createWorkstream({ title: "Workstream Beta" });
+
+    // Unknown workstream rejected on createSession & updateSession
+    expect(() => orch.createSession({ botId: bot.id, workstreamId: "ws_missing" })).toThrow(GuardrailError);
+
+    const sA = orch.createSession({
+      botId: bot.id,
+      workstreamId: wsA.id,
+      stageTag: "design",
+      contextMode: "minimal",
+      contextWindowTokens: 1000,
+      title: "Alpha Design",
+    });
+    expect(sA.workstreamId).toBe(wsA.id);
+    expect(sA.stageTag).toBe("design");
+    expect(sA.contextMode).toBe("minimal");
+
+    // Free session attached/detached via updateSession
+    const sFree = orch.createSession({ botId: bot2.id, title: "iOS Beta Session" });
+    expect(sFree.workstreamId).toBeNull();
+    expect(sFree.contextMode).toBe("standard");
+    expect(() => orch.updateSession(sFree.id, { workstreamId: "ws_missing" })).toThrow(GuardrailError);
+
+    const attached = orch.updateSession(sFree.id, {
+      workstreamId: wsB.id,
+      stageTag: "ios-impl",
+      contextMode: "standard",
+    })!;
+    expect(attached.workstreamId).toBe(wsB.id);
+    expect(attached.stageTag).toBe("ios-impl");
+
+    expect(orch.listSessions({ workstreamId: wsA.id }).map((s) => s.id)).toEqual([sA.id]);
+    expect(orch.listSessions({ botId: bot2.id }).map((s) => s.id)).toEqual([sFree.id]);
+    expect(orch.listSessionsByWorkstream(wsB.id).map((s) => s.id)).toEqual([sFree.id]);
+
+    // Auto-Rollover MUST inherit workstreamId, stageTag, and contextMode!
+    const t1 = orch.submitTurn({
+      callerId: "test",
+      requestId: "roll-ws-1",
+      sessionId: sA.id,
+      userPrompt: "排查 SharedTokenKeyword 在 Alpha 事项的异常",
+    });
+    orch.ingestTurnEvent({
+      sessionId: sA.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: "已定位 SharedTokenKeyword 根因" },
+    });
+    db.db.prepare("UPDATE sessions SET last_turn_input_tokens = 900 WHERE id = ?").run(sA.id);
+    const rolled = orch.submitTurn({
+      callerId: "test",
+      requestId: "roll-ws-2",
+      sessionId: sA.id,
+      userPrompt: "继续实施修复",
+    });
+    expect(rolled.rolledOverFrom).toBe(sA.id);
+    const successor = orch.getSession(rolled.sessionId)!;
+    expect(successor.workstreamId).toBe(wsA.id);
+    expect(successor.stageTag).toBe("design");
+    expect(successor.contextMode).toBe("minimal");
+
+    // Index matching keyword in bot2 / wsB session as well
+    const tB = orch.submitTurn({
+      callerId: "test",
+      requestId: "wsb-turn-1",
+      sessionId: sFree.id,
+      userPrompt: "同步检查 SharedTokenKeyword 与 验签 逻辑",
+    });
+    orch.ingestTurnEvent({
+      sessionId: sFree.id,
+      runId: tB.runId,
+      generation: tB.generation,
+      event: { type: "done", finalText: "iOS 端 验签 完成" },
+    });
+
+    // Archive sA so we can verify includeArchived filtering
+    orch.updateSession(sA.id, { archived: true });
+
+    // Unscoped search finds both sessions (default includeArchived: true)
+    expect(orch.searchHistory("SharedTokenKeyword").map((h) => h.sessionId).sort()).toEqual(
+      [sA.id, sFree.id].sort(),
+    );
+    // Scoped by botId
+    expect(orch.searchHistory("SharedTokenKeyword", 20, { botId: bot.id }).map((h) => h.sessionId)).toEqual([sA.id]);
+    expect(orch.searchHistory("SharedTokenKeyword", 20, { botId: bot2.id }).map((h) => h.sessionId)).toEqual([
+      sFree.id,
+    ]);
+    // Scoped by workstreamId
+    expect(orch.searchHistory("SharedTokenKeyword", 20, { workstreamId: wsA.id }).map((h) => h.sessionId)).toEqual([
+      sA.id,
+    ]);
+    expect(orch.searchHistory("SharedTokenKeyword", 20, { workstreamId: wsB.id }).map((h) => h.sessionId)).toEqual([
+      sFree.id,
+    ]);
+    // includeArchived: false hides archived sA
+    expect(orch.searchHistory("SharedTokenKeyword", 20, { includeArchived: false }).map((h) => h.sessionId)).toEqual([
+      sFree.id,
+    ]);
+    // 2-char LIKE fallback respects scope filters too
+    expect(orch.searchHistory("验签", 20, { botId: bot2.id }).map((h) => h.sessionId)).toEqual([sFree.id]);
+    expect(orch.searchHistory("验签", 20, { botId: bot.id })).toHaveLength(0);
+
+    // Worktrees ledger upsert (by active (node_id, worktree_path) and by id) + filtering + markWorktreeStatus
+    const proj = orch.createProject({
+      name: "app-repo",
+      nodeId: "node-1",
+      repoPath: "/workspace/app-repo",
+      defaultBranch: "main",
+    });
+    const wt1 = orch.recordWorktree({
+      nodeId: "node-1",
+      projectId: proj.id,
+      workstreamId: wsA.id,
+      repoPath: "/workspace/app-repo",
+      worktreePath: "/workspace/.nous-worktrees/feat-a",
+      branch: "feat/a",
+      baseRef: "main",
+      cowStrategy: "reflink",
+    });
+    // Re-attaching the same active (node_id, worktree_path) updates existing row rather than duplicating
+    const wt1Reattached = orch.recordWorktree({
+      nodeId: "node-1",
+      workstreamId: wsB.id,
+      repoPath: "/workspace/app-repo",
+      worktreePath: "/workspace/.nous-worktrees/feat-a",
+      branch: "feat/a-v2",
+      baseRef: "main",
+    });
+    expect(wt1Reattached.id).toBe(wt1.id);
+    expect(wt1Reattached.workstreamId).toBe(wsB.id);
+    expect(wt1Reattached.projectId).toBe(proj.id);
+    expect(wt1Reattached.branch).toBe("feat/a-v2");
+    expect(wt1Reattached.cowStrategy).toBe("reflink");
+    expect(orch.listWorktrees()).toHaveLength(1);
+
+    const wt2 = orch.recordWorktree({
+      nodeId: "node-1",
+      workstreamId: wsA.id,
+      repoPath: "/workspace/api-repo",
+      worktreePath: "/workspace/.nous-worktrees/feat-api",
+      branch: "feat/api",
+      baseRef: "main",
+    });
+    expect(orch.listWorktrees({ workstreamId: wsA.id }).map((w) => w.id)).toEqual([wt2.id]);
+    expect(orch.listWorktrees({ projectId: proj.id }).map((w) => w.id)).toEqual([wt1.id]);
+
+    const cleaned = orch.markWorktreeStatus(wt2.id, "cleaned")!;
+    expect(cleaned.status).toBe("cleaned");
+    expect(orch.listWorktrees({ status: "active" }).map((w) => w.id)).toEqual([wt1.id]);
+    expect(orch.listWorktrees({ status: "cleaned" }).map((w) => w.id)).toEqual([wt2.id]);
+    expect(orch.listWorktrees({ status: "all" })).toHaveLength(2);
+
+    db.close();
+  });
+
+  it("v0.7.0: runs delegation_batches wake policies (wait_all, wait_all_or_error, immediate), readyOnly report draining, and cancelSessionTree cancellation", () => {
+    const { db, orch, bot } = setupEngine();
+
+    const parent = orch.createSession({ botId: bot.id, title: "Coordinator" });
+    const child1 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "c1" });
+    const child2 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "c2" });
+    const childSolo = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "solo" });
+
+    // 1. wait_all policy: waits until ALL expected sessions finish; non-batch reports are NEVER blocked!
+    const batchAll = orch.createDelegationBatch({
+      parentSessionId: parent.id,
+      wakePolicy: "wait_all",
+      expectedSessions: [child1.id, child2.id],
+    });
+    expect(batchAll.status).toBe("open");
+    expect(orch.hasPendingUnreadyBatch(parent.id)).toBe(true);
+    expect(orch.findOpenBatchForChild(child1.id)?.id).toBe(batchAll.id);
+
+    // Child 1 completes + queues batch report
+    orch.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId: child1.id,
+      botName: "worker-1",
+      status: "succeeded",
+      summaryText: "Child 1 done",
+      batchId: batchAll.id,
+    });
+    const r1 = orch.recordBatchChildCompletion(batchAll.id, child1.id, "succeeded");
+    expect(r1.shouldWakeParent).toBe(false);
+    expect(r1.batch.status).toBe("open");
+    expect(r1.batch.completedSessions).toEqual([child1.id]);
+
+    // Unrelated solo child queues a non-batch report -> readyOnly drain MUST deliver solo report while keeping open batch report!
+    orch.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId: childSolo.id,
+      botName: "solo-bot",
+      status: "succeeded",
+      summaryText: "Solo done",
+    });
+    const drainedEarly = orch.drainPendingChildReports(parent.id, { readyOnly: true });
+    expect(drainedEarly).toHaveLength(1);
+    expect(drainedEarly[0]?.childSessionId).toBe(childSolo.id);
+    expect(drainedEarly[0]?.batchId).toBeNull();
+
+    // Child 2 completes -> batch flushes and wakes parent; readyOnly drain now delivers BOTH child1 & child2 reports!
+    orch.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId: child2.id,
+      botName: "worker-2",
+      status: "succeeded",
+      summaryText: "Child 2 done",
+      batchId: batchAll.id,
+    });
+    const r2 = orch.recordBatchChildCompletion(batchAll.id, child2.id, "succeeded");
+    expect(r2.shouldWakeParent).toBe(true);
+    expect(r2.batch.status).toBe("flushed");
+    expect(r2.batch.completedSessions).toEqual([child1.id, child2.id]);
+    expect(orch.hasPendingUnreadyBatch(parent.id)).toBe(false);
+    expect(orch.findOpenBatchForChild(child1.id)).toBeNull();
+
+    const drainedFlushed = orch.drainPendingChildReports(parent.id, { readyOnly: true });
+    expect(drainedFlushed.map((r) => r.childSessionId)).toEqual([child1.id, child2.id]);
+    expect(drainedFlushed.every((r) => r.batchId === batchAll.id)).toBe(true);
+
+    // 2. wait_all_or_error policy: wakes immediately on first failure
+    const batchOrErr = orch.createDelegationBatch({
+      parentSessionId: parent.id,
+      wakePolicy: "wait_all_or_error",
+      expectedSessions: [child1.id, child2.id],
+    });
+    const errRes = orch.recordBatchChildCompletion(batchOrErr.id, child1.id, "failed");
+    expect(errRes.shouldWakeParent).toBe(true);
+    expect(errRes.batch.status).toBe("flushed");
+
+    // 3. immediate policy: wakes on first completion
+    const batchImm = orch.createDelegationBatch({
+      parentSessionId: parent.id,
+      wakePolicy: "immediate",
+      expectedSessions: [child1.id, child2.id],
+    });
+    const immRes = orch.recordBatchChildCompletion(batchImm.id, child1.id, "succeeded");
+    expect(immRes.shouldWakeParent).toBe(true);
+    expect(immRes.batch.status).toBe("flushed");
+
+    // 4. cancelSessionTree cancels open delegation_batches on cancelled parents, and readyOnly ignores cancelled batch reports
+    const batchOpen = orch.createDelegationBatch({
+      parentSessionId: parent.id,
+      wakePolicy: "wait_all",
+      expectedSessions: [child1.id, child2.id],
+    });
+    orch.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId: child1.id,
+      botName: "worker-1",
+      status: "succeeded",
+      summaryText: "Stale before cancel",
+      batchId: batchOpen.id,
+    });
+    expect(orch.hasPendingUnreadyBatch(parent.id)).toBe(true);
+
+    orch.cancelSessionTree(parent.id, "abort_all");
+    expect(orch.getDelegationBatch(batchOpen.id)?.status).toBe("cancelled");
+    expect(orch.hasPendingUnreadyBatch(parent.id)).toBe(false);
+    expect(orch.findOpenBatchForChild(child1.id)).toBeNull();
+    expect(orch.recordBatchChildCompletion(batchOpen.id, child2.id, "succeeded").shouldWakeParent).toBe(false);
+    expect(orch.drainPendingChildReports(parent.id, { readyOnly: true })).toHaveLength(0);
+
+    db.close();
+  });
+
+  it("v0.7.0 hardening: blocks mutations/bindings on archived workstreams and migrates pending reports & open delegation batches across parent and child Auto-Rollover", () => {
+    const { db, orch, bot } = setupEngine();
+
+    // 1. Archived workstream immutability guards
+    const ws = orch.createWorkstream({ title: "Frozen Spec", briefMd: "v1" });
+    orch.upsertWorkstreamDoc(ws.id, "spec", { title: "Spec", contentMd: "Initial" });
+    const boundSess = orch.createSession({ botId: bot.id, workstreamId: ws.id, title: "Bound" });
+    const otherSess = orch.createSession({ botId: bot.id, title: "Other" });
+
+    orch.archiveWorkstream(ws.id, { closureSummary: "Shipped" });
+
+    const expectArchivedErr = (fn: () => unknown) => {
+      try {
+        fn();
+        expect.unreachable("Expected WORKSTREAM_ARCHIVED GuardrailError");
+      } catch (err) {
+        expect(err).toBeInstanceOf(GuardrailError);
+        expect((err as GuardrailError).code).toBe("WORKSTREAM_ARCHIVED");
+      }
+    };
+
+    expectArchivedErr(() => orch.updateWorkstream(ws.id, { title: "Mutated" }));
+    expectArchivedErr(() => orch.upsertWorkstreamDoc(ws.id, "spec", { title: "Spec v2", contentMd: "Edit" }));
+    expectArchivedErr(() => orch.deleteWorkstreamDoc(ws.id, "spec"));
+    expectArchivedErr(() => orch.createSession({ botId: bot.id, workstreamId: ws.id }));
+    expectArchivedErr(() => orch.updateSession(otherSess.id, { workstreamId: ws.id }));
+
+    // Existing bound session can still update title or detach cleanly
+    expect(orch.updateSession(boundSess.id, { title: "Bound Renamed" })?.title).toBe("Bound Renamed");
+    expect(orch.updateSession(boundSess.id, { workstreamId: null })?.workstreamId).toBeNull();
+
+    // Reopening restores mutability
+    orch.reopenWorkstream(ws.id);
+    expect(orch.updateWorkstream(ws.id, { title: "Reopened Spec" })?.title).toBe("Reopened Spec");
+    expect(orch.deleteWorkstreamDoc(ws.id, "spec")).toBe(true);
+
+    // 2. Delegation batch + Auto-Rollover race protection (both parent rollover & child rollover)
+    const p1 = orch.createSession({ botId: bot.id, contextWindowTokens: 1000, title: "Parent" });
+    const c1 = orch.createSession({ botId: bot.id, parentSessionId: p1.id, entityKey: "c1", contextWindowTokens: 1000 });
+    const c2 = orch.createSession({ botId: bot.id, parentSessionId: p1.id, entityKey: "c2", contextWindowTokens: 1000 });
+
+    const batch = orch.createDelegationBatch({
+      parentSessionId: p1.id,
+      wakePolicy: "wait_all",
+      expectedSessions: [c1.id, c2.id],
+    });
+
+    // C1 finishes and queues a report on P1 while batch is still waiting for C2
+    orch.enqueuePendingChildReport({
+      parentSessionId: p1.id,
+      childSessionId: c1.id,
+      botName: "worker-1",
+      status: "succeeded",
+      summaryText: "C1 finished before parent rollover",
+      batchId: batch.id,
+    });
+    const rC1 = orch.recordBatchChildCompletion(batch.id, c1.id, "succeeded");
+    expect(rC1.shouldWakeParent).toBe(false);
+
+    // Parent P1 hits hard_rollover -> P2 while batch is open and C1's report is unconsumed
+    db.db.prepare("UPDATE sessions SET last_turn_input_tokens = 900 WHERE id = ?").run(p1.id);
+    const parentRolled = orch.submitTurn({
+      callerId: "test",
+      requestId: "parent-rollover-batch",
+      sessionId: p1.id,
+      userPrompt: "Continue parent work while children run",
+    });
+    expect(parentRolled.rolledOverFrom).toBe(p1.id);
+    const p2Id = parentRolled.sessionId;
+
+    expect(orch.getDelegationBatch(batch.id)?.parentSessionId).toBe(p2Id);
+    expect(orch.hasPendingUnreadyBatch(p2Id)).toBe(true);
+    expect(orch.hasPendingUnreadyBatch(p1.id)).toBe(false);
+    // C1's report is still held behind open batch (not prematurely drained, not left on P1)
+    expect(orch.drainPendingChildReports(p1.id)).toHaveLength(0);
+    expect(orch.drainPendingChildReports(p2Id, { readyOnly: true })).toHaveLength(0);
+
+    // Child C2 hits hard_rollover -> C2_next before finishing
+    db.db.prepare("UPDATE sessions SET last_turn_input_tokens = 900 WHERE id = ?").run(c2.id);
+    const childRolled = orch.submitTurn({
+      callerId: "test",
+      requestId: "child-rollover-batch",
+      sessionId: c2.id,
+      userPrompt: "Continue C2 task",
+    });
+    expect(childRolled.rolledOverFrom).toBe(c2.id);
+    const c2NextId = childRolled.sessionId;
+
+    // Open batch expectedSessions MUST have rewritten C2 -> C2_next
+    expect(orch.findOpenBatchForChild(c2.id)).toBeNull();
+    const openForNext = orch.findOpenBatchForChild(c2NextId);
+    expect(openForNext?.id).toBe(batch.id);
+    expect(openForNext?.expectedSessions).toEqual([c1.id, c2NextId]);
+
+    // C2_next finishes -> queues report on P2 and completes batch -> P2 drains BOTH C1 and C2_next reports!
+    orch.enqueuePendingChildReport({
+      parentSessionId: p2Id,
+      childSessionId: c2NextId,
+      botName: "worker-2",
+      status: "succeeded",
+      summaryText: "C2_next finished after child rollover",
+      batchId: batch.id,
+    });
+    const rC2 = orch.recordBatchChildCompletion(batch.id, c2NextId, "succeeded");
+    expect(rC2.shouldWakeParent).toBe(true);
+    expect(rC2.batch.status).toBe("flushed");
+
+    const drained = orch.drainPendingChildReports(p2Id, { readyOnly: true });
+    expect(drained.map((r) => r.childSessionId)).toEqual([c1.id, c2NextId]);
+    expect(drained[0]?.summaryText).toBe("C1 finished before parent rollover");
+    expect(drained[1]?.summaryText).toBe("C2_next finished after child rollover");
 
     db.close();
   });

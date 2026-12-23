@@ -33,16 +33,20 @@ nous nodes repos --node <nodeId> --depth 2 --json
 nous providers models --json
 nous updates latest --json
 
-nous bots create --name dev --node <nodeId> --provider codex-acp --model <model> --home <dir> --policy L1 --acp-policy auto_l1 --json
-nous bots update dev --model <newModel> --effort high --acp-policy bypass --json
+# Plan B Permissions: Bot capability is two-state (`L0` hard read-only vs `L1` read/write with mandatory Owner approval on L2; legacy `L2` maps to `L1`).
+# `--acp-policy bypass` relaxes local ACP prompts only — it NEVER overrides `L0` read-only limits or Hub `L2` tools, and delegation narrows permissions monotonically.
+nous bots create --name dev --node <nodeId> --provider codex-acp --model <model> --home <dir> \
+  --description "Backend specialist" --default-project <projectId> --policy L1 --acp-policy auto_l1 --json
+nous bots update dev --description "Lead backend engineer" --default-project <projectId|clear> --model <newModel> --effort high --acp-policy bypass --json
 nous bots delete <botId> --json
 
 nous session list --active --json
 nous session update --session <sessionId> --title "Release readiness review" --pin --json
+nous session update --session <sessionId> --workstream <workstreamId|clear> --stage review --context-mode minimal --json
 nous session update --session <sessionId> --archive --json
 nous session delete --session <sessionId> --json
 nous session steer --session <sessionId> --text "Focus only on failing unit tests" [--artifact <artId>] --json
-nous search "query" --json
+nous search "query" [--bot <botId>] [--workstream <workstreamId>] [--no-archived] --json
 
 nous inbox --json
 nous knowledge context --json
@@ -51,9 +55,43 @@ nous knowledge read --bot <botId> --path SOUL.md --json
 nous knowledge write --bot <botId> --path SOUL.md --file ./SOUL.md --json
 nous knowledge revert <commitOid> --json
 nous drafts list --status proposed --json
-nous drafts approve <draftId> --json
+# Skill/invariant drafts default to `--scope bot` (writes into the source Bot's private knowledge repo); pass `--scope global` to promote globally.
+nous drafts approve <draftId> [--scope bot|global] --json
+nous drafts reject <draftId> --json
 nous cron list --json
 nous cron add --name morning-brief --expr "30 9 * * 1-5" --timezone Asia/Shanghai --kind turn --bot <botId> --prompt "Summarize overnight status" --json
 nous cron update <cronId> --expr "0 10 * * 1-5" --timezone Asia/Shanghai --enable --json
 nous cron run <cronId> --json
 ```
+
+## Workstreams (Multi-Bot Workflows, On-Demand Docs & Cold Archiving)
+```bash
+# List, create, inspect, update, search, and delete workstreams
+nous workstreams list [--status active|archived|all] --json
+nous workstreams create --title "Auth v2 Migration" --coordinator <botId> \
+  [--brief "# Goals\n..." | --brief-file ./brief.md] --tags auth,backend --json
+nous workstreams get <workstreamId> --json
+nous workstreams update <workstreamId> [--title "<title>"] [--coordinator <botId|clear>] \
+  [--brief "<md>" | --brief-file ./brief.md] [--tags <csv>] --json
+nous workstreams search "Auth v2" [--status active|archived|all] [--limit 20] --json
+nous workstreams delete <workstreamId> --json
+
+# Launch staged sessions (use --context-mode minimal for independent review; --mode existing_worktree to reuse tracked worktree)
+nous workstreams session <workstreamId> --bot <botId> --title "Implementation" --stage dev \
+  --context-mode standard --project <projectId> --mode new_worktree --branch feat/auth-v2 --base-ref main --json
+nous workstreams session <workstreamId> --bot <reviewerBotId> --title "Independent Review" --stage review \
+  --context-mode minimal --project <projectId> --mode existing_worktree [--worktree-path <absPath>] --json
+
+# Manage on-demand workstream docs (<= 64 KiB each, loaded on demand to keep prompts lean)
+nous workstreams doc list <workstreamId> --json
+nous workstreams doc write <workstreamId> api-contract --title "API Contract" [--content "<md>" | --file ./api.md] --json
+nous workstreams doc read <workstreamId> api-contract --json
+nous workstreams doc delete <workstreamId> api-contract --json
+
+# Safe cold archiving (probes live Git cleanliness/merge status across linked worktrees) & reopening
+nous workstreams archive-preview <workstreamId> --json
+nous workstreams archive <workstreamId> [--summary "<md>" | --summary-file ./closure.md] \
+  [--keep-sessions] [--cancel-running] [--remove-worktrees <wtId1,wtId2>] [--force-worktrees <wtId2>] --json
+nous workstreams reopen <workstreamId> [--restore-sessions] --json
+```
+

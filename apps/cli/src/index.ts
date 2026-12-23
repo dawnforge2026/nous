@@ -622,11 +622,13 @@ export function buildCli(): Command {
     .requiredOption("--model <model>")
     .requiredOption("--home <dir>")
     .option("--slug <slug>", "Optional isolated knowledge directory slug (bots/<slug>)")
+    .option("--description <text>", "Optional role description shown in Bot discovery")
+    .option("--default-project <projectId>", "Optional default Project ID (or `clear`) for worktree delegation")
     .option("--skills <csv>", "Comma-separated enabled skill names")
     .option("--skill-packs <csv>", "Comma-separated enabled skill pack names")
     .option("--effort <effort>", "low|medium|high|xhigh", "medium")
-    .option("--policy <level>", "L0|L1|L2", "L1")
-    .option("--acp-policy <policy>", "auto_l1|strict_ask|bypass")
+    .option("--policy <level>", "L0|L1 (Plan B: L0 read-only; L1 read/write with L2 approval; legacy L2 maps to L1)", "L1")
+    .option("--acp-policy <policy>", "auto_l1|strict_ask|bypass (local ACP only; never overrides L0 or Hub L2)")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const res = await hubApi("/api/v1/bots", {
@@ -634,6 +636,15 @@ export function buildCli(): Command {
         body: JSON.stringify({
           name: opts.name,
           slug: opts.slug,
+          ...(opts.description !== undefined ? { description: opts.description } : {}),
+          ...(opts.defaultProject !== undefined
+            ? {
+                defaultProjectId:
+                  opts.defaultProject === "clear" || opts.defaultProject === ""
+                    ? null
+                    : opts.defaultProject,
+              }
+            : {}),
           defaultNodeId: opts.node,
           defaultProvider: opts.provider,
           defaultModel: opts.model,
@@ -649,15 +660,17 @@ export function buildCli(): Command {
     });
   botsCmd
     .command("update <idOrName>")
-    .description("Update an existing Bot's model, node, policies, skills, or homeDir without DB edits")
+    .description("Update an existing Bot's model, node, description, default project, policies, skills, or homeDir without DB edits")
     .option("--name <name>")
     .option("--slug <slug>")
+    .option("--description <text>", "Role description shown in Bot discovery (empty string clears)")
+    .option("--default-project <projectId>", "Default Project ID (or `clear` to unset)")
     .option("--node <nodeId>")
     .option("--provider <provider>")
     .option("--model <model>")
     .option("--effort <effort>", "low|medium|high|xhigh")
-    .option("--policy <level>", "L0|L1|L2")
-    .option("--acp-policy <policy>", "auto_l1|strict_ask|bypass|clear")
+    .option("--policy <level>", "L0|L1 (Plan B: L0 read-only; L1 read/write with L2 approval; legacy L2 maps to L1)")
+    .option("--acp-policy <policy>", "auto_l1|strict_ask|bypass|clear (local ACP only; never overrides L0 or Hub L2)")
     .option("--home <dir>")
     .option("--skills <csv>", "Comma-separated enabled skill names (empty string clears)")
     .option("--skill-packs <csv>", "Comma-separated enabled skill pack names (empty string clears)")
@@ -668,6 +681,13 @@ export function buildCli(): Command {
       const patch: Record<string, unknown> = {};
       if (opts.name !== undefined) patch.name = opts.name;
       if (opts.slug !== undefined) patch.slug = opts.slug;
+      if (opts.description !== undefined) {
+        patch.description = opts.description === "" ? null : opts.description;
+      }
+      if (opts.defaultProject !== undefined) {
+        patch.defaultProjectId =
+          opts.defaultProject === "clear" || opts.defaultProject === "" ? null : opts.defaultProject;
+      }
       if (opts.node !== undefined) patch.defaultNodeId = opts.node;
       if (opts.provider !== undefined) patch.defaultProvider = opts.provider;
       if (opts.model !== undefined) patch.defaultModel = opts.model;
@@ -718,6 +738,9 @@ export function buildCli(): Command {
     .option("--entity <key>")
     .option("--title <title>", "Optional human-readable session title")
     .option("--worktree <id>", "Managed worktree ID to enable automatic per-turn checkpoints")
+    .option("--workstream <workstreamId>", "Optional Workstream ID to bind this session to")
+    .option("--stage <tag>", "Optional stage tag within the Workstream")
+    .option("--context-mode <mode>", "Workstream context injection mode: standard|minimal")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
@@ -729,6 +752,9 @@ export function buildCli(): Command {
             entityKey: opts.entity,
             title: opts.title,
             worktreeId: opts.worktree,
+            ...(opts.workstream ? { workstreamId: opts.workstream } : {}),
+            ...(opts.stage ? { stageTag: opts.stage } : {}),
+            ...(opts.contextMode ? { contextMode: opts.contextMode } : {}),
           }),
         }),
         g.json,
@@ -737,13 +763,16 @@ export function buildCli(): Command {
 
   sessCmd
     .command("update")
-    .description("Update metadata (title, archive, pin) on an existing session")
+    .description("Update metadata (title, archive, pin, workstream, stage, context-mode) on an existing session")
     .requiredOption("--session <sessionId>")
     .option("--title <title>", "New human-readable title (empty string clears)")
     .option("--archive", "Mark session as archived")
     .option("--unarchive", "Restore session from archive")
     .option("--pin", "Pin session to top")
     .option("--unpin", "Unpin session")
+    .option("--workstream <workstreamId>", "Attach session to a workstream ID (or `clear` to detach)")
+    .option("--stage <tag>", "Stage tag within the workstream (or `clear` to unset)")
+    .option("--context-mode <mode>", "Workstream context injection mode: standard|minimal")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const patch: Record<string, unknown> = {};
@@ -752,6 +781,15 @@ export function buildCli(): Command {
       if (opts.unarchive) patch.archived = false;
       if (opts.pin) patch.pinned = true;
       if (opts.unpin) patch.pinned = false;
+      if (opts.workstream !== undefined) {
+        patch.workstreamId = opts.workstream === "clear" || opts.workstream === "" ? null : opts.workstream;
+      }
+      if (opts.stage !== undefined) {
+        patch.stageTag = opts.stage === "clear" || opts.stage === "" ? null : opts.stage;
+      }
+      if (opts.contextMode !== undefined) {
+        patch.contextMode = opts.contextMode;
+      }
       printOut(
         await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}`, {
           method: "PATCH",
@@ -933,9 +971,18 @@ export function buildCli(): Command {
   program
     .command("search <query>")
     .description("Search bilingual Chinese + code history via FTS5 trigram")
-    .action(async (query: string) => {
+    .option("--bot <botId>", "Filter hits to sessions owned by a specific Bot")
+    .option("--workstream <workstreamId>", "Filter hits to sessions belonging to a specific Workstream")
+    .option("--no-archived", "Exclude archived sessions from search results")
+    .option("--limit <n>", "Max hits to return")
+    .action(async (query: string, opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
-      printOut(await hubApi(`/api/v1/search?q=${encodeURIComponent(query)}`), g.json);
+      const params = new URLSearchParams({ q: query });
+      if (opts.bot) params.set("botId", opts.bot);
+      if (opts.workstream) params.set("workstreamId", opts.workstream);
+      if (opts.archived === false) params.set("includeArchived", "false");
+      if (opts.limit !== undefined) params.set("limit", String(Number(opts.limit)));
+      printOut(await hubApi(`/api/v1/search?${params.toString()}`), g.json);
     });
 
   const knowledgeCmd = program.command("knowledge").description("Inspect three-layer knowledge registry");
@@ -1104,6 +1151,9 @@ export function buildCli(): Command {
     .option("--base <ref>", "Base branch/ref")
     .option("--worktree <dir>", "Existing or custom target worktree path")
     .option("--title <title>", "Human-readable session title")
+    .option("--workstream <workstreamId>", "Optional Workstream ID to bind this session to")
+    .option("--stage <tag>", "Optional stage tag within the Workstream")
+    .option("--context-mode <mode>", "Workstream context injection mode: standard|minimal")
     .action(async (projectId: string, opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
@@ -1116,8 +1166,272 @@ export function buildCli(): Command {
             ...(opts.base ? { baseRef: opts.base } : {}),
             ...(opts.worktree ? { worktreePath: normalizeRemotePathInput(opts.worktree) } : {}),
             ...(opts.title ? { title: opts.title } : {}),
+            ...(opts.workstream ? { workstreamId: opts.workstream } : {}),
+            ...(opts.stage ? { stageTag: opts.stage } : {}),
+            ...(opts.contextMode ? { contextMode: opts.contextMode } : {}),
             source: "cli",
           }),
+        }),
+        g.json,
+      );
+    });
+
+  const workstreamsCmd = program
+    .command("workstreams")
+    .alias("workstream")
+    .description("Manage multi-Bot workstreams, shared briefs, on-demand docs, staged sessions, and cold archiving");
+  workstreamsCmd
+    .command("list")
+    .description("List workstreams with active session, doc, and worktree counts")
+    .option("--status <status>", "Filter by active|archived|all")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const qs = opts.status ? `?status=${encodeURIComponent(opts.status)}` : "";
+      printOut(await hubApi(`/api/v1/workstreams${qs}`), g.json);
+    });
+  workstreamsCmd
+    .command("create")
+    .description("Create a new workstream")
+    .requiredOption("--title <title>", "Workstream title")
+    .option("--coordinator <botId>", "Optional coordinator Bot ID (enforces single-writer brief/docs)")
+    .option("--brief <md>", "Optional initial shared contract markdown (<= 8 KiB)")
+    .option("--brief-file <path>", "Optional local file path to read initial brief markdown")
+    .option("--tags <csv>", "Optional comma-separated tags")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const body: Record<string, unknown> = { title: opts.title };
+      if (opts.coordinator !== undefined) {
+        body.coordinatorBotId =
+          opts.coordinator === "clear" || opts.coordinator === "" ? null : opts.coordinator;
+      }
+      if (typeof opts.briefFile === "string") {
+        body.briefMd = readFileSync(opts.briefFile, "utf-8");
+      } else if (opts.brief !== undefined) {
+        body.briefMd = String(opts.brief);
+      }
+      if (opts.tags !== undefined) {
+        body.tags = splitCsv(opts.tags) ?? [];
+      }
+      printOut(
+        await hubApi("/api/v1/workstreams", {
+          method: "POST",
+          body: JSON.stringify(body),
+        }),
+        g.json,
+      );
+    });
+  workstreamsCmd
+    .command("get <workstreamId>")
+    .description("Inspect a workstream, its docs index, sessions, and tracked worktrees")
+    .action(async (workstreamId: string) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(await hubApi(`/api/v1/workstreams/${encodeURIComponent(workstreamId)}`), g.json);
+    });
+  workstreamsCmd
+    .command("update <workstreamId>")
+    .description("Update workstream title, coordinator Bot, shared brief, or tags")
+    .option("--title <title>", "New workstream title")
+    .option("--coordinator <botId>", "Coordinator Bot ID (or `clear` to unset)")
+    .option("--brief <md>", "Updated shared contract markdown (<= 8 KiB)")
+    .option("--brief-file <path>", "Read updated brief markdown from a local file")
+    .option("--tags <csv>", "Comma-separated tags (empty string clears)")
+    .action(async (workstreamId: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const patch: Record<string, unknown> = {};
+      if (opts.title !== undefined) patch.title = opts.title;
+      if (opts.coordinator !== undefined) {
+        patch.coordinatorBotId =
+          opts.coordinator === "clear" || opts.coordinator === "" ? null : opts.coordinator;
+      }
+      if (typeof opts.briefFile === "string") {
+        patch.briefMd = readFileSync(opts.briefFile, "utf-8");
+      } else if (opts.brief !== undefined) {
+        patch.briefMd = String(opts.brief);
+      }
+      if (opts.tags !== undefined) {
+        patch.tags = splitCsv(opts.tags) ?? [];
+      }
+      printOut(
+        await hubApi(`/api/v1/workstreams/${encodeURIComponent(workstreamId)}`, {
+          method: "PATCH",
+          body: JSON.stringify(patch),
+        }),
+        g.json,
+      );
+    });
+  workstreamsCmd
+    .command("delete <workstreamId>")
+    .description("Delete a workstream record (detaches sessions/worktrees without removing files on disk)")
+    .action(async (workstreamId: string) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/workstreams/${encodeURIComponent(workstreamId)}`, { method: "DELETE" }),
+        g.json,
+      );
+    });
+  workstreamsCmd
+    .command("search <query>")
+    .description("Search active/archived workstreams (titles, briefs, closure summaries) via FTS5")
+    .option("--status <status>", "Filter by active|archived|all")
+    .option("--limit <n>", "Max hits to return")
+    .action(async (query: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const params = new URLSearchParams({ q: query });
+      if (opts.status) params.set("status", String(opts.status));
+      if (opts.limit !== undefined) params.set("limit", String(Number(opts.limit)));
+      printOut(await hubApi(`/api/v1/workstreams/search?${params.toString()}`), g.json);
+    });
+  workstreamsCmd
+    .command("session <workstreamId>")
+    .description("Create a staged session bound to a workstream (optionally provisioning or reusing a project worktree)")
+    .option("--bot <botId>", "Target Bot ID (defaults to workstream coordinator or project default Bot)")
+    .option("--title <title>", "Human-readable session title")
+    .option("--stage <tag>", "Stage tag (e.g. research, dev, bugfix, review)")
+    .option("--context-mode <mode>", "Workstream context injection mode: standard|minimal")
+    .option("--project <projectId>", "Optional Project ID for worktree provisioning")
+    .option("--mode <mode>", "Worktree mode: new_worktree|existing_worktree|main_checkout")
+    .option("--branch <branch>", "Branch name for new_worktree")
+    .option("--base-ref <ref>", "Base branch/ref for new_worktree")
+    .option("--worktree-path <path>", "Existing or custom target worktree path")
+    .action(async (workstreamId: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/workstreams/${encodeURIComponent(workstreamId)}/sessions`, {
+          method: "POST",
+          body: JSON.stringify({
+            ...(opts.bot ? { botId: opts.bot } : {}),
+            ...(opts.title ? { title: opts.title } : {}),
+            ...(opts.stage ? { stageTag: opts.stage } : {}),
+            ...(opts.contextMode ? { contextMode: opts.contextMode } : {}),
+            ...(opts.project ? { projectId: opts.project } : {}),
+            ...(opts.mode ? { mode: opts.mode } : {}),
+            ...(opts.branch ? { branch: opts.branch } : {}),
+            ...(opts.baseRef ? { baseRef: opts.baseRef } : {}),
+            ...(opts.worktreePath ? { worktreePath: normalizeRemotePathInput(opts.worktreePath) } : {}),
+            source: "cli",
+          }),
+        }),
+        g.json,
+      );
+    });
+
+  const workstreamDocCmd = workstreamsCmd
+    .command("doc")
+    .alias("docs")
+    .description("Manage on-demand workstream documents (<= 64 KiB each)");
+  workstreamDocCmd
+    .command("list <workstreamId>")
+    .description("List on-demand documents in a workstream")
+    .action(async (workstreamId: string) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(await hubApi(`/api/v1/workstreams/${encodeURIComponent(workstreamId)}/docs`), g.json);
+    });
+  workstreamDocCmd
+    .command("read <workstreamId> <slug>")
+    .description("Read an on-demand workstream document by slug")
+    .action(async (workstreamId: string, slug: string) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(
+          `/api/v1/workstreams/${encodeURIComponent(workstreamId)}/docs/${encodeURIComponent(slug)}`,
+        ),
+        g.json,
+      );
+    });
+  workstreamDocCmd
+    .command("write <workstreamId> <slug>")
+    .description("Create or update an on-demand workstream document")
+    .requiredOption("--title <title>", "Document title")
+    .option("--content <md>", "Inline markdown content (<= 64 KiB)")
+    .option("--file <path>", "Read markdown content from a local file")
+    .action(async (workstreamId: string, slug: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const contentMd =
+        typeof opts.file === "string" ? readFileSync(opts.file, "utf-8") : String(opts.content ?? "");
+      printOut(
+        await hubApi(
+          `/api/v1/workstreams/${encodeURIComponent(workstreamId)}/docs/${encodeURIComponent(slug)}`,
+          {
+            method: "PUT",
+            body: JSON.stringify({
+              title: opts.title,
+              contentMd,
+            }),
+          },
+        ),
+        g.json,
+      );
+    });
+  workstreamDocCmd
+    .command("delete <workstreamId> <slug>")
+    .description("Delete an on-demand workstream document")
+    .action(async (workstreamId: string, slug: string) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(
+          `/api/v1/workstreams/${encodeURIComponent(workstreamId)}/docs/${encodeURIComponent(slug)}`,
+          { method: "DELETE" },
+        ),
+        g.json,
+      );
+    });
+
+  workstreamsCmd
+    .command("archive-preview <workstreamId>")
+    .description("Preview closure summary and live Git worktree health before archiving")
+    .action(async (workstreamId: string) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/workstreams/${encodeURIComponent(workstreamId)}/archive-preview`),
+        g.json,
+      );
+    });
+  workstreamsCmd
+    .command("archive <workstreamId>")
+    .description("Freeze brief, archive sessions, index closure summary, and safely reclaim selected worktrees")
+    .option("--summary <md>", "Custom closure summary markdown (<= 8 KiB)")
+    .option("--summary-file <path>", "Read closure summary markdown from a local file")
+    .option("--keep-sessions", "Keep workstream sessions unarchived instead of archiving them", false)
+    .option("--cancel-running", "Cancel any currently running sessions in this workstream", false)
+    .option("--remove-worktrees <csv>", "Comma-separated worktree IDs to remove")
+    .option("--force-worktrees <csv>", "Comma-separated worktree IDs explicitly confirmed for forced removal even if dirty/unmerged")
+    .action(async (workstreamId: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const body: Record<string, unknown> = {
+        closeSessions: !opts.keepSessions,
+        cancelRunningSessions: Boolean(opts.cancelRunning),
+      };
+      if (typeof opts.summaryFile === "string") {
+        body.closureSummary = readFileSync(opts.summaryFile, "utf-8");
+      } else if (opts.summary !== undefined) {
+        body.closureSummary = String(opts.summary);
+      }
+      const removeWorktreeIds = splitCsv(opts.removeWorktrees);
+      if (removeWorktreeIds && removeWorktreeIds.length > 0) {
+        body.removeWorktreeIds = removeWorktreeIds;
+      }
+      const forceWorktreeIds = splitCsv(opts.forceWorktrees);
+      if (forceWorktreeIds && forceWorktreeIds.length > 0) {
+        body.forceWorktreeIds = forceWorktreeIds;
+      }
+      printOut(
+        await hubApi(`/api/v1/workstreams/${encodeURIComponent(workstreamId)}/archive`, {
+          method: "POST",
+          body: JSON.stringify(body),
+        }),
+        g.json,
+      );
+    });
+  workstreamsCmd
+    .command("reopen <workstreamId>")
+    .description("Reopen an archived workstream (optionally restoring archived sessions)")
+    .option("--restore-sessions", "Also unarchive sessions belonging to this workstream", false)
+    .action(async (workstreamId: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/workstreams/${encodeURIComponent(workstreamId)}/reopen`, {
+          method: "POST",
+          body: JSON.stringify({ restoreSessions: Boolean(opts.restoreSessions) }),
         }),
         g.json,
       );
@@ -1134,13 +1448,18 @@ export function buildCli(): Command {
     });
   draftsCmd
     .command("approve <draftId>")
+    .option("--scope <scope>", "Target scope for skill/invariant drafts: bot|global (defaults to bot-private)")
     .option("--remove-invariants <ids...>", "Optional old invariant IDs to prune when promoting an invariant")
     .action(async (draftId: string, opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
         await hubApi(`/api/v1/drafts/${encodeURIComponent(draftId)}/review`, {
           method: "POST",
-          body: JSON.stringify({ approve: true, removeInvariantIds: opts.removeInvariants }),
+          body: JSON.stringify({
+            approve: true,
+            ...(opts.scope ? { scope: opts.scope } : {}),
+            ...(opts.removeInvariants ? { removeInvariantIds: opts.removeInvariants } : {}),
+          }),
         }),
         g.json,
       );
@@ -1364,9 +1683,16 @@ export function buildCli(): Command {
     .description("Inspect live Git branch, ahead/behind, and dirty file counts for a worktree")
     .requiredOption("--node <nodeId>")
     .requiredOption("--worktree <dir>", "Absolute path of the worktree")
+    .option("--repo <dir>", "Optional base Git repository path for merge-base inspection")
+    .option("--base <ref>", "Optional base branch/ref for aheadOfBase/mergedIntoBase checks")
     .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();
-      const qs = new URLSearchParams({ worktreePath: normalizeRemotePathInput(opts.worktree) }).toString();
+      const params: Record<string, string> = {
+        worktreePath: normalizeRemotePathInput(opts.worktree),
+      };
+      if (opts.repo) params.repoPath = normalizeRemotePathInput(opts.repo);
+      if (opts.base) params.baseRef = opts.base;
+      const qs = new URLSearchParams(params).toString();
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/worktrees/status?${qs}`),
         g.json,

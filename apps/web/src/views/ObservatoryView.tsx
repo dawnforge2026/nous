@@ -3,8 +3,10 @@ import { toast } from "sonner";
 import {
   Activity,
   Archive,
+  Bot,
   Check,
   Clock,
+  Globe,
   Pause,
   Play,
   RefreshCw,
@@ -14,10 +16,12 @@ import {
 } from "lucide-react";
 import {
   formatCompactNumber,
+  formatDraftReviewFeedback,
   formatRelativeTime,
   hubFetch,
   type BotSummary,
   type CronJobRecord,
+  type DraftReviewResponse,
   type ObservatoryOverview,
   type SkillDraftRecord,
 } from "../lib/api.js";
@@ -48,24 +52,27 @@ export function ObservatoryView({
   const [expandedCronPrompts, setExpandedCronPrompts] = useState<Record<string, boolean>>({});
   const botById = new Map(bots.map((b) => [b.id, b]));
 
-  async function handleReviewDraft(draftId: string, approve: boolean) {
+  async function handleReviewDraft(
+    draftId: string,
+    approve: boolean,
+    scope?: "bot" | "global",
+  ) {
     setBusy(true);
     try {
-      const res = await hubFetch<{ status: string; commitOid?: string; error?: string }>(
+      const res = await hubFetch<DraftReviewResponse>(
         hubUrl,
         `/api/v1/drafts/${encodeURIComponent(draftId)}/review`,
         {
           method: "POST",
-          body: JSON.stringify({ approve }),
+          body: JSON.stringify({ approve, ...(scope ? { scope } : {}) }),
         },
       );
-      toast.success(
-        approve
-          ? res.commitOid
-            ? `提案已批准并提交知识仓 (${res.commitOid.slice(0, 7)})`
-            : `提案状态：${res.status}`
-          : "已驳回提案",
-      );
+      const feedback = formatDraftReviewFeedback({ approve, requestedScope: scope, res });
+      if (feedback.variant === "warning") {
+        toast.warning(feedback.message);
+      } else {
+        toast.success(feedback.message);
+      }
       onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "审核失败");
@@ -501,65 +508,100 @@ export function ObservatoryView({
               暂无提案。Agent 解决复杂问题输出 <code className="mono" style={{ fontSize: 12 }}>## Friction</code> 后将自动蒸馏至此。
             </div>
           ) : (
-            drafts.map((d) => (
-              <div
-                key={d.id}
-                style={{
-                  border: "1px solid var(--border-hairline)",
-                  borderRadius: 10,
-                  padding: 12,
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 8,
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <strong style={{ fontSize: 13 }}>{d.title}</strong>
-                    <span className="ui-badge">{d.kind}</span>
-                    <span
-                      className={`ui-badge ${d.status === "applied" ? "ui-badge-ok" : d.status === "proposed" ? "ui-badge-warn" : ""}`}
-                    >
-                      {d.status}
-                    </span>
-                  </div>
-                  {d.status === "proposed" && (
-                    <div style={{ display: "flex", gap: 6 }}>
-                      <button
-                        type="button"
-                        className="ui-btn ui-btn-primary ui-btn-xs"
-                        disabled={busy}
-                        onClick={() => void handleReviewDraft(d.id, true)}
-                      >
-                        <Check size={12} /> 批准提交
-                      </button>
-                      <button
-                        type="button"
-                        className="ui-btn ui-btn-danger ui-btn-xs"
-                        disabled={busy}
-                        onClick={() => void handleReviewDraft(d.id, false)}
-                      >
-                        <X size={12} /> 驳回
-                      </button>
-                    </div>
-                  )}
-                </div>
-                <pre
-                  className="mono"
+            drafts.map((d) => {
+              const sourceBotLabel =
+                d.sourceBotName ||
+                (d.sourceBotId ? botById.get(d.sourceBotId)?.name : undefined) ||
+                d.sourceBotSlug ||
+                null;
+              const isScopedKnowledgeDraft = d.kind === "skill" || d.kind === "invariant";
+
+              return (
+                <div
+                  key={d.id}
                   style={{
-                    margin: 0,
-                    padding: 10,
-                    borderRadius: 8,
-                    background: "var(--bg-code)",
-                    fontSize: 12,
-                    overflowX: "auto",
-                    whiteSpace: "pre-wrap",
+                    border: "1px solid var(--border-hairline)",
+                    borderRadius: 10,
+                    padding: 12,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
                   }}
                 >
-                  {d.contentMd}
-                </pre>
-              </div>
-            ))
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <strong style={{ fontSize: 13 }}>{d.title}</strong>
+                      <span className="ui-badge">{d.kind}</span>
+                      {sourceBotLabel && (
+                        <span className="ui-badge">
+                          <Bot size={10} /> {sourceBotLabel}
+                        </span>
+                      )}
+                      <span
+                        className={`ui-badge ${d.status === "applied" ? "ui-badge-ok" : d.status === "proposed" ? "ui-badge-warn" : ""}`}
+                      >
+                        {d.status}
+                      </span>
+                    </div>
+                    {d.status === "proposed" && (
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        {isScopedKnowledgeDraft ? (
+                          <>
+                            <button
+                              type="button"
+                              className="ui-btn ui-btn-primary ui-btn-xs"
+                              disabled={busy}
+                              onClick={() => void handleReviewDraft(d.id, true, "bot")}
+                            >
+                              <Check size={12} /> 批准归入该 Bot 私有库
+                            </button>
+                            <button
+                              type="button"
+                              className="ui-btn ui-btn-xs"
+                              disabled={busy}
+                              onClick={() => void handleReviewDraft(d.id, true, "global")}
+                            >
+                              <Globe size={12} /> 提升为全局
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn-primary ui-btn-xs"
+                            disabled={busy}
+                            onClick={() => void handleReviewDraft(d.id, true)}
+                          >
+                            <Check size={12} /> 批准提交
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-danger ui-btn-xs"
+                          disabled={busy}
+                          onClick={() => void handleReviewDraft(d.id, false)}
+                        >
+                          <X size={12} /> 驳回
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <pre
+                    className="mono"
+                    style={{
+                      margin: 0,
+                      padding: 10,
+                      borderRadius: 8,
+                      background: "var(--bg-code)",
+                      fontSize: 12,
+                      overflowX: "auto",
+                      whiteSpace: "pre-wrap",
+                    }}
+                  >
+                    {d.contentMd}
+                  </pre>
+                </div>
+              );
+            })
           )}
         </section>
       </div>

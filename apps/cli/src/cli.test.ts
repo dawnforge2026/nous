@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildCli, startAllInOneRuntime, startHubRuntime } from "./index.js";
 import {
   buildConfiguredChannelAdapters,
@@ -490,9 +490,595 @@ describe("@nous/cli", () => {
     expect(execFlags).toContain("--sandbox");
     expect(execFlags).toContain("--no-sandbox");
 
-    expect(CLI_VERSION).toBe("0.6.1");
+    expect(CLI_VERSION).toBe("0.7.0");
     expect(CLI_SKILLS_MANUAL).toContain("nous bots update");
     expect(CLI_SKILLS_MANUAL).toContain("--timezone <IANA>");
     expect(CLI_SKILLS_MANUAL).toContain("--tail <n>");
   });
+
+  it("Phase 3.1: registers workstreams command group, enhanced bot/session/search/draft flags, schema metadata, and bundled docs", async () => {
+    const cli = buildCli();
+    const topNames = cli.commands.map((c) => c.name());
+    expect(topNames).toContain("workstreams");
+
+    const wsCmd = cli.commands.find((c) => c.name() === "workstreams");
+    expect(wsCmd?.aliases()).toContain("workstream");
+    const wsSubNames = wsCmd?.commands.map((c) => c.name()) ?? [];
+    for (const sub of [
+      "list",
+      "create",
+      "get",
+      "update",
+      "delete",
+      "search",
+      "session",
+      "doc",
+      "archive-preview",
+      "archive",
+      "reopen",
+    ]) {
+      expect(wsSubNames).toContain(sub);
+    }
+
+    const docSubNames =
+      wsCmd?.commands.find((c) => c.name() === "doc")?.commands.map((c) => c.name()) ?? [];
+    expect(docSubNames).toEqual(expect.arrayContaining(["list", "read", "write", "delete"]));
+
+    const optLongs = (cmd: { options: ReadonlyArray<{ long?: string }> } | undefined) =>
+      cmd?.options.map((o) => o.long) ?? [];
+
+    expect(optLongs(wsCmd?.commands.find((c) => c.name() === "list"))).toContain("--status");
+    expect(optLongs(wsCmd?.commands.find((c) => c.name() === "create"))).toEqual(
+      expect.arrayContaining(["--title", "--coordinator", "--brief", "--brief-file", "--tags"]),
+    );
+    expect(optLongs(wsCmd?.commands.find((c) => c.name() === "update"))).toEqual(
+      expect.arrayContaining(["--title", "--coordinator", "--brief", "--brief-file", "--tags"]),
+    );
+    expect(optLongs(wsCmd?.commands.find((c) => c.name() === "search"))).toEqual(
+      expect.arrayContaining(["--status", "--limit"]),
+    );
+    expect(optLongs(wsCmd?.commands.find((c) => c.name() === "session"))).toEqual(
+      expect.arrayContaining([
+        "--bot",
+        "--title",
+        "--stage",
+        "--context-mode",
+        "--project",
+        "--mode",
+        "--branch",
+        "--base-ref",
+        "--worktree-path",
+      ]),
+    );
+    expect(
+      optLongs(
+        wsCmd?.commands
+          .find((c) => c.name() === "doc")
+          ?.commands.find((c) => c.name() === "write"),
+      ),
+    ).toEqual(expect.arrayContaining(["--title", "--content", "--file"]));
+    expect(optLongs(wsCmd?.commands.find((c) => c.name() === "archive"))).toEqual(
+      expect.arrayContaining([
+        "--summary",
+        "--summary-file",
+        "--keep-sessions",
+        "--cancel-running",
+        "--remove-worktrees",
+        "--force-worktrees",
+      ]),
+    );
+    expect(optLongs(wsCmd?.commands.find((c) => c.name() === "reopen"))).toContain(
+      "--restore-sessions",
+    );
+
+    const botsCmd = cli.commands.find((c) => c.name() === "bots");
+    expect(optLongs(botsCmd?.commands.find((c) => c.name() === "create"))).toEqual(
+      expect.arrayContaining(["--description", "--default-project"]),
+    );
+    expect(optLongs(botsCmd?.commands.find((c) => c.name() === "update"))).toEqual(
+      expect.arrayContaining(["--description", "--default-project"]),
+    );
+
+    const draftsCmd = cli.commands.find((c) => c.name() === "drafts");
+    expect(optLongs(draftsCmd?.commands.find((c) => c.name() === "approve"))).toContain("--scope");
+
+    const sessCmd = cli.commands.find((c) => c.name() === "session");
+    expect(optLongs(sessCmd?.commands.find((c) => c.name() === "update"))).toEqual(
+      expect.arrayContaining(["--workstream", "--stage", "--context-mode"]),
+    );
+
+    const searchCmd = cli.commands.find((c) => c.name() === "search");
+    expect(optLongs(searchCmd)).toEqual(
+      expect.arrayContaining(["--bot", "--workstream", "--no-archived", "--limit"]),
+    );
+
+    // `nous schema` lists `workstreams`
+    const schemaLines: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+      schemaLines.push(String(msg ?? ""));
+    });
+    try {
+      await buildCli().parseAsync(["node", "nous", "schema"]);
+    } finally {
+      logSpy.mockRestore();
+    }
+    const schemaOut = JSON.parse(schemaLines.join("\n")) as { commands: string[] };
+    expect(schemaOut.commands).toContain("workstreams");
+
+    // Bundled CLI manual & ops skill reference stay in sync
+    expect(CLI_SKILLS_MANUAL).toContain("nous workstreams list");
+    expect(CLI_SKILLS_MANUAL).toContain("nous workstreams doc write");
+    expect(CLI_SKILLS_MANUAL).toContain("nous workstreams archive-preview");
+    expect(CLI_SKILLS_MANUAL).toContain("nous drafts approve <draftId> [--scope bot|global]");
+    expect(CLI_SKILLS_MANUAL).toContain("--default-project");
+    expect(CLI_SKILLS_MANUAL).toContain("Plan B Permissions");
+
+    const opsRef = readBundledSkill("nous/ops");
+    expect(opsRef?.markdown).toContain("nous workstreams create");
+    expect(opsRef?.markdown).toContain("nous workstreams archive-preview");
+    expect(opsRef?.markdown).toContain("nous drafts approve <draftId> [--scope bot|global]");
+    expect(opsRef?.markdown).toContain("Plan B Permissions");
+  });
+
+  it("Phase 3.1: executes workstreams lifecycle, bots/session/search enhancements, and drafts approve --scope against an in-process HubServer", async () => {
+    const baseDir = join(tmpdir(), `nous-cli-workstreams-${Date.now()}`);
+    dirs.push(baseDir);
+
+    const work = initProfile({ profile: "work", baseDir });
+    const creds = loadCredentialsEnvFile(work.profile.paths.credentialsFile);
+    const token = creds.NOUS_API_TOKEN!;
+
+    const started = await startHubRuntime({
+      profile: "work",
+      profilesRoot: baseDir,
+      port: 0,
+    });
+
+    const runCliJson = async <T = Record<string, unknown>>(args: string[]): Promise<T> => {
+      const captured: string[] = [];
+      const spy = vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+        captured.push(String(msg ?? ""));
+      });
+      try {
+        await buildCli().parseAsync([
+          "node",
+          "nous",
+          "--hub",
+          started.info.baseUrl,
+          "--token",
+          token,
+          ...args,
+          "--json",
+        ]);
+      } finally {
+        spy.mockRestore();
+      }
+      return JSON.parse(captured.join("\n")) as T;
+    };
+
+    try {
+      // Seed node + project in Hub
+      started.hub.orchestrator.upsertNode({
+        id: "node-cli-test",
+        name: "CLI Test Node",
+        platform:
+          process.platform === "win32"
+            ? "win32"
+            : process.platform === "darwin"
+              ? "darwin"
+              : "linux",
+        arch: process.arch === "arm64" ? "arm64" : "x64",
+        publicKey: "pub-cli-test",
+        capabilities: {
+          acpProviders: ["codex-acp"],
+          herdrCore: false,
+          agentBrowser: false,
+          osSandbox: "none",
+          cow: "none",
+        },
+        allowedRoots: [baseDir],
+        status: "online",
+      });
+
+      const projRes = await runCliJson<{ project: { id: string } }>([
+        "projects",
+        "add",
+        "--name",
+        "core-repo",
+        "--node",
+        "node-cli-test",
+        "--repo",
+        join(baseDir, "repo-a"),
+      ]);
+      const projectId = projRes.project.id;
+
+      // 1. Bots create/update with --description and --default-project
+      const bot1Res = await runCliJson<{
+        bot: { id: string; slug: string; description?: string; defaultProjectId?: string | null };
+      }>([
+        "bots",
+        "create",
+        "--name",
+        "coord-bot",
+        "--slug",
+        "coord-bot",
+        "--node",
+        "node-cli-test",
+        "--provider",
+        "codex-acp",
+        "--model",
+        "gpt-5.4",
+        "--home",
+        join(baseDir, "bots", "coord"),
+        "--description",
+        "Coordinates multi-repo workstreams",
+        "--default-project",
+        projectId,
+        "--policy",
+        "L1",
+      ]);
+      expect(bot1Res.bot.description).toBe("Coordinates multi-repo workstreams");
+      expect(bot1Res.bot.defaultProjectId).toBe(projectId);
+
+      const bot1Updated = await runCliJson<{
+        bot: { id: string; description?: string; defaultProjectId?: string | null };
+      }>([
+        "bots",
+        "update",
+        bot1Res.bot.id,
+        "--description",
+        "Lead coordinator",
+        "--default-project",
+        "clear",
+      ]);
+      expect(bot1Updated.bot.description).toBe("Lead coordinator");
+      expect(bot1Updated.bot.defaultProjectId ?? null).toBeNull();
+
+      const bot2Res = await runCliJson<{ bot: { id: string } }>([
+        "bots",
+        "create",
+        "--name",
+        "review-bot",
+        "--slug",
+        "review-bot",
+        "--node",
+        "node-cli-test",
+        "--provider",
+        "codex-acp",
+        "--model",
+        "gpt-5.4",
+        "--home",
+        join(baseDir, "bots", "review"),
+        "--policy",
+        "L0",
+      ]);
+
+      // 2. Workstreams create (via --brief-file), list, get, update
+      const briefFile = join(baseDir, "brief.md");
+      writeFileSync(briefFile, "# Goals\nShip v0.7.0 workstream CLI cleanly.", "utf-8");
+
+      const createdWs = await runCliJson<{
+        workstream: {
+          id: string;
+          title: string;
+          coordinatorBotId?: string | null;
+          briefMd: string;
+          tags: string[];
+          status: string;
+        };
+      }>([
+        "workstreams",
+        "create",
+        "--title",
+        "CLI Parity Rollout",
+        "--coordinator",
+        bot1Res.bot.id,
+        "--brief-file",
+        briefFile,
+        "--tags",
+        "cli,workstreams",
+      ]);
+      const wsId = createdWs.workstream.id;
+      expect(createdWs.workstream.title).toBe("CLI Parity Rollout");
+      expect(createdWs.workstream.coordinatorBotId).toBe(bot1Res.bot.id);
+      expect(createdWs.workstream.briefMd).toContain("Ship v0.7.0 workstream CLI cleanly.");
+      expect(createdWs.workstream.tags).toEqual(["cli", "workstreams"]);
+
+      const listedActive = await runCliJson<{ workstreams: Array<{ id: string }> }>([
+        "workstreams",
+        "list",
+        "--status",
+        "active",
+      ]);
+      expect(listedActive.workstreams.map((w) => w.id)).toContain(wsId);
+
+      const updatedWs = await runCliJson<{
+        workstream: { title: string; coordinatorBotId?: string | null; tags: string[] };
+      }>([
+        "workstreams",
+        "update",
+        wsId,
+        "--title",
+        "CLI Parity Rollout v2",
+        "--tags",
+        "cli,docs",
+      ]);
+      expect(updatedWs.workstream.title).toBe("CLI Parity Rollout v2");
+      expect(updatedWs.workstream.tags).toEqual(["cli", "docs"]);
+
+      // 3. Workstream docs write (--file), list, read, delete
+      const docFile = join(baseDir, "api-contract.md");
+      writeFileSync(docFile, "## Endpoints\n- GET /api/v1/workstreams\n", "utf-8");
+
+      const docWrite = await runCliJson<{ doc: { slug: string; title: string; contentMd: string } }>([
+        "workstreams",
+        "doc",
+        "write",
+        wsId,
+        "api-contract",
+        "--title",
+        "API Contract",
+        "--file",
+        docFile,
+      ]);
+      expect(docWrite.doc.slug).toBe("api-contract");
+      expect(docWrite.doc.contentMd).toContain("GET /api/v1/workstreams");
+
+      const docList = await runCliJson<{ docs: Array<{ slug: string }> }>([
+        "workstreams",
+        "doc",
+        "list",
+        wsId,
+      ]);
+      expect(docList.docs.map((d) => d.slug)).toEqual(["api-contract"]);
+
+      const docRead = await runCliJson<{ doc: { slug: string; title: string } }>([
+        "workstreams",
+        "doc",
+        "read",
+        wsId,
+        "api-contract",
+      ]);
+      expect(docRead.doc.title).toBe("API Contract");
+
+      // 4. Staged session creation + session update (--workstream / --stage / --context-mode)
+      const wsSess = await runCliJson<{
+        session: {
+          id: string;
+          botId: string;
+          workstreamId?: string | null;
+          stageTag?: string | null;
+          contextMode?: string;
+        };
+      }>([
+        "workstreams",
+        "session",
+        wsId,
+        "--bot",
+        bot1Res.bot.id,
+        "--title",
+        "Review Stage",
+        "--stage",
+        "review",
+        "--context-mode",
+        "minimal",
+      ]);
+      const sess1Id = wsSess.session.id;
+      expect(wsSess.session.workstreamId).toBe(wsId);
+      expect(wsSess.session.stageTag).toBe("review");
+      expect(wsSess.session.contextMode).toBe("minimal");
+
+      const sessUpdated = await runCliJson<{
+        session: { workstreamId?: string | null; stageTag?: string | null; contextMode?: string };
+      }>([
+        "session",
+        "update",
+        "--session",
+        sess1Id,
+        "--stage",
+        "bugfix",
+        "--context-mode",
+        "standard",
+      ]);
+      expect(sessUpdated.session.stageTag).toBe("bugfix");
+      expect(sessUpdated.session.contextMode).toBe("standard");
+
+      const sessCleared = await runCliJson<{
+        session: { workstreamId?: string | null; stageTag?: string | null };
+      }>([
+        "session",
+        "update",
+        "--session",
+        sess1Id,
+        "--workstream",
+        "clear",
+        "--stage",
+        "clear",
+      ]);
+      expect(sessCleared.session.workstreamId ?? null).toBeNull();
+      expect(sessCleared.session.stageTag ?? null).toBeNull();
+
+      // Re-attach session to workstream for archive/search checks
+      await runCliJson([
+        "session",
+        "update",
+        "--session",
+        sess1Id,
+        "--workstream",
+        wsId,
+        "--stage",
+        "dev",
+      ]);
+
+      const wsDetail = await runCliJson<{
+        workstream: { id: string };
+        docs: Array<{ slug: string }>;
+        sessions: Array<{ id: string }>;
+      }>(["workstreams", "get", wsId]);
+      expect(wsDetail.docs.map((d) => d.slug)).toEqual(["api-contract"]);
+      expect(wsDetail.sessions.map((s) => s.id)).toContain(sess1Id);
+
+      // 5. Scoped `nous search` (--bot, --workstream, --no-archived)
+      const freeSess = await runCliJson<{ session: { id: string } }>([
+        "session",
+        "create",
+        "--bot",
+        bot2Res.bot.id,
+        "--title",
+        "Standalone Review",
+      ]);
+      const t1 = started.hub.orchestrator.submitTurn({
+        callerId: "cli-test",
+        requestId: "req-search-1",
+        sessionId: sess1Id,
+        userPrompt: "Investigate QuantumMarkerToken inside workstream",
+      });
+      started.hub.orchestrator.ingestTurnEvent({
+        sessionId: sess1Id,
+        runId: t1.runId,
+        generation: t1.generation,
+        event: { type: "done", finalText: "Resolved QuantumMarkerToken" },
+      });
+      const t2 = started.hub.orchestrator.submitTurn({
+        callerId: "cli-test",
+        requestId: "req-search-2",
+        sessionId: freeSess.session.id,
+        userPrompt: "Check QuantumMarkerToken in standalone bot2",
+      });
+      started.hub.orchestrator.ingestTurnEvent({
+        sessionId: freeSess.session.id,
+        runId: t2.runId,
+        generation: t2.generation,
+        event: { type: "done", finalText: "Confirmed QuantumMarkerToken" },
+      });
+
+      const searchByBot = await runCliJson<{ hits: Array<{ sessionId: string }> }>([
+        "search",
+        "QuantumMarkerToken",
+        "--bot",
+        bot1Res.bot.id,
+      ]);
+      expect(searchByBot.hits.map((h) => h.sessionId)).toEqual([sess1Id]);
+
+      const searchByWs = await runCliJson<{ hits: Array<{ sessionId: string }> }>([
+        "search",
+        "QuantumMarkerToken",
+        "--workstream",
+        wsId,
+      ]);
+      expect(searchByWs.hits.map((h) => h.sessionId)).toEqual([sess1Id]);
+
+      // 6. Archive preview -> archive -> cold search -> --no-archived search -> reopen -> doc delete -> ws delete
+      const preview = await runCliJson<{
+        activeSessionCount: number;
+        suggestedClosureSummary: string;
+      }>(["workstreams", "archive-preview", wsId]);
+      expect(preview.activeSessionCount).toBe(1);
+      expect(preview.suggestedClosureSummary).toContain("CLI Parity Rollout v2");
+
+      const archived = await runCliJson<{
+        workstream: { status: string; closureSummary?: string | null };
+        archivedSessionIds: string[];
+      }>([
+        "workstreams",
+        "archive",
+        wsId,
+        "--summary",
+        "ClosureSnapshotAlpha completed with full CLI coverage",
+      ]);
+      expect(archived.workstream.status).toBe("archived");
+      expect(archived.archivedSessionIds).toContain(sess1Id);
+
+      // Archived session excluded when --no-archived is passed
+      const searchNoArchived = await runCliJson<{ hits: Array<{ sessionId: string }> }>([
+        "search",
+        "QuantumMarkerToken",
+        "--no-archived",
+      ]);
+      expect(searchNoArchived.hits.map((h) => h.sessionId)).toEqual([freeSess.session.id]);
+
+      const wsSearch = await runCliJson<{ hits: Array<{ workstreamId: string; status: string }> }>([
+        "workstreams",
+        "search",
+        "ClosureSnapshotAlpha",
+        "--status",
+        "archived",
+        "--limit",
+        "5",
+      ]);
+      expect(wsSearch.hits).toHaveLength(1);
+      expect(wsSearch.hits[0]?.workstreamId).toBe(wsId);
+
+      const reopened = await runCliJson<{
+        workstream: { status: string };
+        restoredSessionIds: string[];
+      }>(["workstreams", "reopen", wsId, "--restore-sessions"]);
+      expect(reopened.workstream.status).toBe("active");
+      expect(reopened.restoredSessionIds).toContain(sess1Id);
+
+      // 7. `nous drafts approve` default bot-private scope vs explicit `--scope global`
+      const createDraft = async (name: string) => {
+        const res = await fetch(`${started.info.baseUrl}/api/v1/drafts`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            kind: "skill",
+            sourceSession: sess1Id,
+            title: `Promote ${name}`,
+            contentMd: `---\nname: ${name}\ndescription: Skill ${name} created by CLI test\n---\n\n# ${name}\n\nFollow standard checks.\n`,
+          }),
+        });
+        expect(res.status).toBe(201);
+        const body = (await res.json()) as { draft: { id: string } };
+        return body.draft.id;
+      };
+
+      const botDraftId = await createDraft("cli-private-skill");
+      const botApproved = await runCliJson<{
+        status: string;
+        appliedScope?: string;
+        targetBotSlug?: string | null;
+      }>(["drafts", "approve", botDraftId]);
+      expect(botApproved.status).toBe("applied");
+      expect(botApproved.appliedScope).toBe("bot");
+      expect(botApproved.targetBotSlug).toBe("coord-bot");
+      expect(
+        existsSync(
+          join(work.profile.paths.knowledgeDir, "bots", "coord-bot", "skills", "cli-private-skill", "SKILL.md"),
+        ),
+      ).toBe(true);
+      expect(
+        existsSync(join(work.profile.paths.knowledgeDir, "global", "skills", "cli-private-skill", "SKILL.md")),
+      ).toBe(false);
+
+      const globalDraftId = await createDraft("cli-global-skill");
+      const globalApproved = await runCliJson<{
+        status: string;
+        appliedScope?: string;
+      }>(["drafts", "approve", globalDraftId, "--scope", "global"]);
+      expect(globalApproved.status).toBe("applied");
+      expect(globalApproved.appliedScope).toBe("global");
+      expect(
+        existsSync(join(work.profile.paths.knowledgeDir, "global", "skills", "cli-global-skill", "SKILL.md")),
+      ).toBe(true);
+
+      // Clean up doc & workstream via CLI
+      const docDel = await runCliJson<{ deleted: boolean }>([
+        "workstreams",
+        "doc",
+        "delete",
+        wsId,
+        "api-contract",
+      ]);
+      expect(docDel.deleted).toBe(true);
+
+      const wsDel = await runCliJson<{ deleted: boolean }>(["workstreams", "delete", wsId]);
+      expect(wsDel.deleted).toBe(true);
+    } finally {
+      await started.hub.stop();
+    }
+  }, 20_000);
 });
