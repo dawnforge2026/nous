@@ -15,15 +15,24 @@ interface PtyInfo {
 interface TerminalViewProps {
   hubUrl: string;
   nodes: NodeSummary[];
+  defaultNodeId?: string;
+  defaultCwd?: string;
+  compact?: boolean;
 }
 
-export function TerminalView({ hubUrl, nodes }: TerminalViewProps) {
-  const [nodeId, setNodeId] = useState(nodes[0]?.id ?? "");
+export function TerminalView({
+  hubUrl,
+  nodes,
+  defaultNodeId,
+  defaultCwd,
+  compact = false,
+}: TerminalViewProps) {
+  const [nodeId, setNodeId] = useState(defaultNodeId || nodes[0]?.id || "");
   const [terminals, setTerminals] = useState<PtyInfo[]>([]);
   const [activeName, setActiveName] = useState("");
   const [available, setAvailable] = useState(true);
   const [newName, setNewName] = useState("dev-shell");
-  const [newCwd, setNewCwd] = useState("/tmp");
+  const [newCwd, setNewCwd] = useState(defaultCwd || "/tmp");
   const [newCmd, setNewCmd] = useState("sh");
   const [cmdInput, setCmdInput] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
@@ -34,8 +43,16 @@ export function TerminalView({ hubUrl, nodes }: TerminalViewProps) {
   const lastRenderedRef = useRef<string>("");
 
   useEffect(() => {
-    if (!nodeId && nodes[0]) setNodeId(nodes[0].id);
-  }, [nodes, nodeId]);
+    if (defaultNodeId) {
+      setNodeId(defaultNodeId);
+    } else if (!nodeId && nodes[0]) {
+      setNodeId(nodes[0].id);
+    }
+  }, [defaultNodeId, nodes, nodeId]);
+
+  useEffect(() => {
+    if (defaultCwd) setNewCwd(defaultCwd);
+  }, [defaultCwd]);
 
   useEffect(() => {
     const el = termContainerRef.current;
@@ -43,33 +60,39 @@ export function TerminalView({ hubUrl, nodes }: TerminalViewProps) {
     const term = new Terminal({
       cursorBlink: true,
       fontFamily: '"JetBrains Mono", ui-monospace, monospace',
-      fontSize: 13,
+      fontSize: compact ? 12 : 13,
       lineHeight: 1.35,
       theme: {
-        background: "#0d0e11",
+        background: "#0b0d10",
         foreground: "#e4e4e7",
-        cursor: "#3b82f6",
-        selectionBackground: "rgba(59,130,246,0.3)",
+        cursor: "#4f8cff",
+        selectionBackground: "rgba(79, 140, 255, 0.3)",
       },
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(el);
     fit.fit();
-    term.writeln("\x1b[90mNous Live Terminal · Connected to herdr-core (hc) bridge\x1b[0m");
+    term.writeln("\x1b[90mNous 持久终端 · 已桥接节点 herdr-core (hc)\x1b[0m");
 
     xtermRef.current = term;
     fitRef.current = fit;
 
-    const onResize = () => fit.fit();
-    window.addEventListener("resize", onResize);
+    const ro = new ResizeObserver(() => {
+      try {
+        fit.fit();
+      } catch {
+        // ignore layout resize race
+      }
+    });
+    ro.observe(el);
     return () => {
-      window.removeEventListener("resize", onResize);
+      ro.disconnect();
       term.dispose();
       xtermRef.current = null;
       fitRef.current = null;
     };
-  }, []);
+  }, [compact]);
 
   async function refreshList() {
     if (!nodeId) return;
@@ -102,7 +125,7 @@ export function TerminalView({ hubUrl, nodes }: TerminalViewProps) {
         xtermRef.current.write(res.output.replace(/\r?\n/g, "\r\n"));
       }
     } catch {
-      // ignore transient read errors while polling
+      // ignore transient poll errors
     }
   }
 
@@ -169,104 +192,118 @@ export function TerminalView({ hubUrl, nodes }: TerminalViewProps) {
   }
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div className="panel">
-        <div className="panel-header">
-          <div className="row-flex">
-            <TerminalIcon size={15} />
-            <h2 className="panel-title">Live Terminal · herdr-core (hc) Persistent PTY</h2>
-            <span className={`tag ${available ? "ok" : "warn"}`}>
-              {available ? "hc ready" : "hc not installed on node"}
-            </span>
-          </div>
-          <div className="row-flex">
-            <select
-              id="pty-node-select"
-              className="select"
-              style={{ width: 200 }}
-              value={nodeId}
-              onChange={(e) => setNodeId(e.target.value)}
-            >
-              {nodes.map((n) => (
-                <option key={n.id} value={n.id}>
-                  {n.name} ({n.platform})
-                </option>
-              ))}
-            </select>
-            <button className="btn btn-sm" onClick={() => void refreshList()}>
-              <RefreshCw size={13} /> Refresh
-            </button>
-          </div>
+    <div style={{ display: "flex", flexDirection: "column", gap: 10, height: "100%" }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <TerminalIcon size={14} />
+          <strong style={{ fontSize: 13 }}>节点持久终端</strong>
+          <span className={`ui-badge ${available ? "ui-badge-ok" : "ui-badge-warn"}`}>
+            {available ? "hc 就绪" : "未安装 hc"}
+          </span>
         </div>
-        <div className="panel-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div className="row-flex">
-            <input
-              className="input mono"
-              style={{ width: 150 }}
-              placeholder="session name"
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-            />
-            <input
-              className="input mono"
-              style={{ flex: 1 }}
-              placeholder="cwd"
-              value={newCwd}
-              onChange={(e) => setNewCwd(e.target.value)}
-            />
-            <input
-              className="input mono"
-              style={{ flex: 1 }}
-              placeholder="command (e.g. sh -c 'pnpm dev')"
-              value={newCmd}
-              onChange={(e) => setNewCmd(e.target.value)}
-            />
-            <button id="pty-spawn-btn" className="btn btn-primary btn-sm" onClick={() => void handleSpawn()} disabled={!nodeId}>
-              <Play size={13} /> Launch PTY
-            </button>
-          </div>
-
-          {notice && <div className="tag warn">{notice}</div>}
-
-          <div className="row-flex">
-            {terminals.map((t) => (
-              <div key={t.name} className="row-flex" style={{ gap: 4 }}>
-                <button
-                  className={`btn btn-sm ${t.name === activeName ? "btn-primary" : ""}`}
-                  onClick={() => setActiveName(t.name)}
-                >
-                  <span className="mono">{t.name}</span>
-                  {t.status && <span style={{ opacity: 0.8 }}>({t.status})</span>}
-                </button>
-                <button
-                  className="btn btn-danger btn-sm"
-                  aria-label={`Kill ${t.name}`}
-                  onClick={() => void handleKill(t.name)}
-                >
-                  <Square size={11} />
-                </button>
-              </div>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <select
+            id="pty-node-select"
+            className="ui-select"
+            style={{ width: 150, padding: "4px 8px", fontSize: 12 }}
+            value={nodeId}
+            onChange={(e) => setNodeId(e.target.value)}
+          >
+            {nodes.map((n) => (
+              <option key={n.id} value={n.id}>
+                {n.name} ({n.platform})
+              </option>
             ))}
-          </div>
-
-          <div ref={termContainerRef} className="xterm-shell" />
-
-          <div className="row-flex">
-            <input
-              id="pty-stdin-input"
-              className="input mono"
-              style={{ flex: 1 }}
-              placeholder={activeName ? `Send command to ${activeName}...` : "Select or launch a terminal first"}
-              value={cmdInput}
-              onChange={(e) => setCmdInput(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && void handleWrite()}
-              disabled={!activeName}
-            />
-            <button className="btn btn-primary btn-sm" onClick={() => void handleWrite()} disabled={!activeName}>
-              <Send size={13} /> Send
-            </button>
-          </div>
+          </select>
+          <button type="button" className="ui-btn ui-btn-xs" onClick={() => void refreshList()}>
+            <RefreshCw size={12} />
+          </button>
         </div>
+      </div>
+
+      {/* Spawn Row */}
+      <div style={{ display: "grid", gridTemplateColumns: compact ? "1fr 1fr" : "130px 1fr 1fr auto", gap: 6 }}>
+        <input
+          className="ui-input mono"
+          style={{ fontSize: 12, padding: "5px 8px" }}
+          placeholder="终端名"
+          value={newName}
+          onChange={(e) => setNewName(e.target.value)}
+        />
+        <input
+          className="ui-input mono"
+          style={{ fontSize: 12, padding: "5px 8px" }}
+          placeholder="工作目录 cwd"
+          value={newCwd}
+          onChange={(e) => setNewCwd(e.target.value)}
+        />
+        <input
+          className="ui-input mono"
+          style={{ fontSize: 12, padding: "5px 8px" }}
+          placeholder="启动命令 (如 sh)"
+          value={newCmd}
+          onChange={(e) => setNewCmd(e.target.value)}
+        />
+        <button
+          id="pty-spawn-btn"
+          type="button"
+          className="ui-btn ui-btn-primary ui-btn-sm"
+          onClick={() => void handleSpawn()}
+          disabled={!nodeId}
+        >
+          <Play size={12} />
+          <span>启动 PTY</span>
+        </button>
+      </div>
+
+      {notice && <div className="ui-badge ui-badge-warn">{notice}</div>}
+
+      {terminals.length > 0 && (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+          {terminals.map((t) => (
+            <div key={t.name} style={{ display: "inline-flex", gap: 3 }}>
+              <button
+                type="button"
+                className={`ui-btn ui-btn-xs ${t.name === activeName ? "ui-btn-primary" : ""}`}
+                onClick={() => setActiveName(t.name)}
+              >
+                <span className="mono">{t.name}</span>
+              </button>
+              <button
+                type="button"
+                className="ui-btn ui-btn-danger ui-btn-xs"
+                aria-label={`停止 ${t.name}`}
+                onClick={() => void handleKill(t.name)}
+              >
+                <Square size={10} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div ref={termContainerRef} className="xterm-container" style={{ flex: 1, minHeight: compact ? 280 : 360 }} />
+
+      <div style={{ display: "flex", gap: 6 }}>
+        <input
+          id="pty-stdin-input"
+          className="ui-input mono"
+          style={{ flex: 1, fontSize: 12 }}
+          placeholder={activeName ? `向 ${activeName} 发送命令...` : "先选择或启动一个终端"}
+          value={cmdInput}
+          onChange={(e) => setCmdInput(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && void handleWrite()}
+          disabled={!activeName}
+        />
+        <button
+          type="button"
+          className="ui-btn ui-btn-primary ui-btn-sm"
+          onClick={() => void handleWrite()}
+          disabled={!activeName}
+        >
+          <Send size={12} />
+          <span>发送</span>
+        </button>
       </div>
     </div>
   );

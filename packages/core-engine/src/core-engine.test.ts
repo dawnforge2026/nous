@@ -513,7 +513,108 @@ describe("@nous/core-engine", () => {
       migratedDb.db.prepare("PRAGMA table_info(cron_jobs)").all() as Array<{ name: string }>
     ).map((c) => c.name);
     expect(sessCols).toContain("title");
+    expect(sessCols).toContain("source");
+    expect(sessCols).toContain("project_id");
+    expect(sessCols).toContain("worktree_path");
+    expect(sessCols).toContain("branch_name");
     expect(cronCols).toContain("timezone");
     migratedDb.close();
+  });
+
+  it("PR #16: supports Projects CRUD, auto-derived session titles, worktree metadata, and unified Inbox queries", () => {
+    const db = new CoreDatabase(":memory:");
+    const orch = new CoreOrchestrator(db);
+
+    orch.upsertNode({
+      id: "node-1",
+      name: "Dev Machine",
+      platform: "darwin",
+      arch: "arm64",
+      publicKey: "pk-1",
+      capabilities: { acpProviders: ["agy-acp"], herdrCore: true, agentBrowser: true, osSandbox: "seatbelt", cow: "apfs" },
+      allowedRoots: ["/workspace"],
+    });
+    const bot = orch.createBot({
+      name: "Builder",
+      defaultNodeId: "node-1",
+      defaultProvider: "agy-acp",
+      defaultModel: "gemini-2.5-pro",
+      homeDir: "/workspace",
+    });
+
+    // Projects CRUD
+    const proj = orch.createProject({
+      name: "demo-repo",
+      nodeId: "node-1",
+      repoPath: "/workspace/demo-repo",
+      defaultBranch: "dev",
+      defaultBotId: bot.id,
+    });
+    expect(proj.id.startsWith("proj_")).toBe(true);
+    expect(orch.listProjects()).toHaveLength(1);
+
+    const updatedProj = orch.updateProject(proj.id, { defaultBranch: "main" });
+    expect(updatedProj?.defaultBranch).toBe("main");
+
+    // Session with project & worktree metadata + auto-derived title on first turn
+    const sess = orch.createSession({
+      botId: bot.id,
+      projectId: proj.id,
+      worktreeId: "wt_1",
+      worktreePath: "/workspace/.nous-worktrees/demo-feat",
+      branchName: "feat/cockpit",
+      source: "desktop",
+    });
+    expect(sess.title).toBeNull();
+    expect(sess.source).toBe("desktop");
+    expect(sess.projectId).toBe(proj.id);
+    expect(sess.worktreePath).toBe("/workspace/.nous-worktrees/demo-feat");
+
+    const turn = orch.submitTurn({
+      callerId: "cockpit",
+      requestId: "auto-title-1",
+      sessionId: sess.id,
+      userPrompt: "请帮我检查快照上传逻辑并修复回归问题\n附带日志如下",
+    });
+    const afterTurn = orch.getSession(sess.id)!;
+    expect(afterTurn.title).toBe("请帮我检查快照上传逻辑并修复回归问题");
+
+    // Pending approval appears in Needs You inbox and disappears once resolved
+    orch.recordApprovalRequest({
+      approvalId: "appr_inbox_1",
+      sessionId: sess.id,
+      runId: turn.runId,
+      generation: turn.generation,
+      source: "acp_permission_request",
+      level: "L2",
+      toolName: "execute",
+      summary: "Run git push",
+      commandPreview: "git push origin feat/cockpit",
+      createdAt: Date.now(),
+    });
+    expect(orch.listPendingApprovals()).toHaveLength(1);
+    expect(orch.listPendingApprovals()[0]?.commandPreview).toBe("git push origin feat/cockpit");
+
+    orch.resolveApproval({
+      approvalId: "appr_inbox_1",
+      sessionId: sess.id,
+      decision: "allow_once",
+      resolvedBy: "owner",
+    });
+    expect(orch.listPendingApprovals()).toHaveLength(0);
+
+    // Failed job appears in listRecentFailedJobs
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: turn.runId,
+      generation: turn.generation,
+      event: { type: "error", code: "TEST_FAIL", message: "Simulated error", retryable: false },
+    });
+    expect(orch.listRecentFailedJobs()).toHaveLength(1);
+    expect(orch.listRecentFailedJobs()[0]?.errorText).toBe("Simulated error");
+
+    expect(orch.deleteProject(proj.id)).toBe(true);
+    expect(orch.listProjects()).toHaveLength(0);
+    db.close();
   });
 });

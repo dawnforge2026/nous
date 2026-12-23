@@ -50,12 +50,20 @@ export const CanonicalTurnEventSchema = z.discriminatedUnion("type", [
     turnIndex: z.number().int().nonnegative(),
     refName: z.string().min(1),
     commitOid: z.string().min(7),
+    prevRefName: z.string().min(1).optional(),
+    filesChanged: z.number().int().nonnegative().optional(),
+    additions: z.number().int().nonnegative().optional(),
+    deletions: z.number().int().nonnegative().optional(),
+    skippedUnchanged: z.boolean().optional(),
   }),
   z.object({
     type: z.literal("done"),
     finalText: z.string(),
     nativeSessionRef: z.string().optional(),
     artifacts: z.array(ArtifactRefSchema).optional(),
+    /** Optional capped final reasoning summary persisted once at turn completion (never chunk-by-chunk). */
+    thinkingText: z.string().max(16_384).optional(),
+    thinkingDurationMs: z.number().int().nonnegative().optional(),
   }),
   z.object({
     type: z.literal("error"),

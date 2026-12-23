@@ -535,6 +535,10 @@ export class NodeAgent {
           const effectiveAcpPolicy: AcpPermissionPolicy =
             parsed.acpPermissionPolicy ?? adapter.acpPermissionPolicy ?? this.acpPermissionPolicy;
           const mergedMcpServers = mergeMcpServers(this.staticMcpServers, parsed.mcpServers);
+          const MAX_THINKING_CHARS = 16_384;
+          let thinkingBuf = "";
+          let thinkingStartedAt: number | null = null;
+          let thinkingEndedAt: number | null = null;
 
           runState.completion = adapter
             .runTurn({
@@ -558,17 +562,39 @@ export class NodeAgent {
               signal: abort.signal,
               onEvent: (event) => {
                 runState.lastEventSeq++;
+                let outboundEvent = event;
+                if (event.type === "thinking_delta" && event.text) {
+                  const nowTs = Date.now();
+                  if (thinkingStartedAt === null) thinkingStartedAt = nowTs;
+                  thinkingEndedAt = nowTs;
+                  if (thinkingBuf.length < MAX_THINKING_CHARS) {
+                    thinkingBuf += event.text.slice(0, MAX_THINKING_CHARS - thinkingBuf.length);
+                  }
+                } else if (event.type === "done") {
+                  const trimmedThinking = thinkingBuf.trim();
+                  if (trimmedThinking && event.thinkingText === undefined) {
+                    const durationMs =
+                      thinkingStartedAt !== null && thinkingEndedAt !== null
+                        ? Math.max(0, thinkingEndedAt - thinkingStartedAt)
+                        : undefined;
+                    outboundEvent = {
+                      ...event,
+                      thinkingText: trimmedThinking.slice(0, MAX_THINKING_CHARS),
+                      ...(durationMs !== undefined ? { thinkingDurationMs: durationMs } : {}),
+                    };
+                  }
+                }
                 this.sendJson({
                   jsonrpc: "2.0",
-                  priority: event.type === "done" || event.type === "error" ? "normal" : "stream",
+                  priority: outboundEvent.type === "done" || outboundEvent.type === "error" ? "normal" : "stream",
                   method: "session.event",
                   params: {
                     sessionId: parsed.sessionId,
                     runId: parsed.runId,
                     generation: parsed.generation,
                     seq: runState.lastEventSeq,
-                    event,
-                    ...(event.type === "done" && isManagedWorktree ? { worktreePath: parsed.cwd } : {}),
+                    event: outboundEvent,
+                    ...(outboundEvent.type === "done" && isManagedWorktree ? { worktreePath: parsed.cwd } : {}),
                   },
                 });
               },

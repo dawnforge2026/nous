@@ -41,29 +41,41 @@ export function InlineVisualCard({ id, title, html }: InlineVisualCardProps) {
   return (
     <div className="visual-card" data-testid="inline-visual-card">
       <div className="visual-card-header">
-        <div className="row-flex">
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <ShieldCheck size={14} color="var(--status-ok)" />
           <strong style={{ fontSize: 12.5 }}>{title}</strong>
-          <span className="tag ok" title="sandbox='allow-scripts' without allow-same-origin; zero-network CSP">
-            sandbox · zero-net
+          <span className="ui-badge ui-badge-ok" title="sandbox='allow-scripts' without allow-same-origin; zero-network CSP">
+            沙箱 · 零网络
           </span>
         </div>
         <button
           type="button"
-          className="btn btn-sm"
+          className="ui-btn ui-btn-xs"
           onClick={() => setShowSource((s) => !s)}
         >
-          <Code2 size={13} /> {showSource ? "Preview" : "HTML"}
+          <Code2 size={12} /> {showSource ? "预览" : "HTML"}
         </button>
       </div>
 
       {showSource ? (
-        <pre className="visual-card-source mono">{html}</pre>
+        <pre
+          className="mono"
+          style={{
+            margin: 0,
+            padding: 12,
+            fontSize: 12,
+            overflowX: "auto",
+            background: "var(--bg-code)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          {html}
+        </pre>
       ) : (
         <iframe
           ref={iframeRef}
           title={title}
-          className="visual-card-frame"
+          className="visual-card-iframe"
           style={{ height }}
           sandbox={INLINE_VISUAL_SANDBOX}
           referrerPolicy="no-referrer"

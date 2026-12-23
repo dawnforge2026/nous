@@ -1,6 +1,6 @@
 [package]
 name = "nous-desktop"
-version = "0.5.4"
+version = "0.6.0"
 description = "Nous Agent OS Tauri v2 thin desktop shell (macOS / Windows / Linux)"
 authors = ["Nous Contributors"]
 edition = "2021"

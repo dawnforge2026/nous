@@ -1018,7 +1018,7 @@ export class AcpProviderAdapter {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
           },
-          clientInfo: { name: "nous-node-agent", version: "0.5.4" },
+          clientInfo: { name: "nous-node-agent", version: "0.6.0" },
         }),
         new Promise<never>((_, reject) => {
           initTimer = setTimeout(

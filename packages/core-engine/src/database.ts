@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -51,7 +51,11 @@ CREATE TABLE IF NOT EXISTS sessions (
   delegation_depth        INTEGER NOT NULL DEFAULT 0,
   entity_key              TEXT,
   title                   TEXT,
+  source                  TEXT,
+  project_id              TEXT,
   worktree_id             TEXT,
+  worktree_path           TEXT,
+  branch_name             TEXT,
   provider                TEXT NOT NULL,
   model                   TEXT NOT NULL,
   effort                  TEXT NOT NULL,
@@ -223,6 +227,19 @@ CREATE TABLE IF NOT EXISTS pending_child_reports (
   consumed_at       INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_pending_child_reports_parent ON pending_child_reports(parent_session_id, consumed_at);
+
+-- 15. 项目 / Git 仓库注册表（Projects & Worktrees 一等公民）
+CREATE TABLE IF NOT EXISTS projects (
+  id              TEXT PRIMARY KEY,
+  name            TEXT NOT NULL,
+  node_id         TEXT NOT NULL REFERENCES nodes(id),
+  repo_path       TEXT NOT NULL,
+  default_branch  TEXT NOT NULL DEFAULT 'main',
+  default_bot_id  TEXT,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_projects_node ON projects(node_id);
 `;
 
 export class CoreDatabase {
@@ -240,7 +257,7 @@ export class CoreDatabase {
       this.db.exec("PRAGMA synchronous = NORMAL;");
     }
     this.db.exec(CORE_SCHEMA_SQL);
-    // Idempotent schema migrations for pre-v0.5.3 / pre-v0.5.4 databases
+    // Idempotent schema migrations for pre-v0.6.0 databases
     const jobCols = this.db.prepare("PRAGMA table_info(jobs)").all() as Array<{ name: string }>;
     if (!jobCols.some((c) => c.name === "permission_level")) {
       this.db.exec(
@@ -250,6 +267,18 @@ export class CoreDatabase {
     const sessionCols = this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
     if (!sessionCols.some((c) => c.name === "title")) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN title TEXT;");
+    }
+    if (!sessionCols.some((c) => c.name === "source")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN source TEXT;");
+    }
+    if (!sessionCols.some((c) => c.name === "project_id")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN project_id TEXT;");
+    }
+    if (!sessionCols.some((c) => c.name === "worktree_path")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN worktree_path TEXT;");
+    }
+    if (!sessionCols.some((c) => c.name === "branch_name")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN branch_name TEXT;");
     }
     const cronCols = this.db.prepare("PRAGMA table_info(cron_jobs)").all() as Array<{ name: string }>;
     if (!cronCols.some((c) => c.name === "timezone")) {

@@ -402,4 +402,76 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
     expect(capped.byteSize).toBeLessThanOrEqual(1200);
     expect(capped.systemPromptSection).toContain("omitted to stay within 1200-byte context budget");
   });
+
+  it("PR #16: supports direct-edit Bot & Global knowledge CRUD with Secret Guard, path containment, global double-confirm, and Git revert", async () => {
+    const repoDir = join(tmpdir(), `nous-know-crud-${Date.now()}`);
+    dirs.push(repoDir);
+    const registry = new KnowledgeRegistry(repoDir);
+    await registry.init();
+
+    const target = { slug: "dev-bot", name: "Dev Bot" };
+    const initialTree = registry.listKnowledgeTree(target);
+    expect(initialTree.botSlug).toBe("dev-bot");
+    expect(initialTree.files.map((f) => f.path)).toEqual([
+      "bots/dev-bot/SOUL.md",
+      "bots/dev-bot/INVARIANTS.md",
+    ]);
+    expect(initialTree.globalFiles.some((f) => f.path === "global/INVARIANTS.md")).toBe(true);
+
+    // 1. Write Bot SOUL.md via shorthand path -> auto Git commit
+    const soulWrite = await registry.writeKnowledgeFile("SOUL.md", "# Dev Bot\n\nFocused on clean PRs.\n", {
+      target,
+    });
+    expect(soulWrite.path).toBe("bots/dev-bot/SOUL.md");
+    expect(soulWrite.changed).toBe(true);
+    expect(soulWrite.commitOid.length).toBeGreaterThanOrEqual(7);
+
+    const soulRead = await registry.readKnowledgeFile("SOUL.md", { target });
+    expect(soulRead.exists).toBe(true);
+    expect(soulRead.content).toContain("Focused on clean PRs.");
+    expect(soulRead.commits.length).toBeGreaterThanOrEqual(1);
+
+    // 2. Secret Guard blocks potential secrets in direct edits
+    await expect(
+      registry.writeKnowledgeFile("SOUL.md", "API_KEY=sk-1234567890abcdef12345678\n", { target }),
+    ).rejects.toThrow(/SECRET_DETECTED|potential secret/i);
+
+    // 3. Path traversal & cross-bot escape are rejected
+    await expect(
+      registry.readKnowledgeFile("../../etc/passwd.md", { target }),
+    ).rejects.toThrow(/outside|Unsafe/i);
+    await expect(
+      registry.readKnowledgeFile("bots/other-bot/SOUL.md", { target }),
+    ).rejects.toThrow(/outside/i);
+
+    // 4. Global INVARIANTS.md requires explicit confirmGlobal=true
+    const newGlobalInv =
+      "# INVARIANTS\n\n- [inv-no-secrets] (verified_at: 2026-12-23) Never store secrets.\n- [inv-clean] (verified_at: 2026-12-23) Keep repos generic.\n";
+    await expect(
+      registry.writeKnowledgeFile("global/INVARIANTS.md", newGlobalInv, { target }),
+    ).rejects.toThrow(/confirmGlobal/i);
+
+    const globalWrite = await registry.writeKnowledgeFile("global/INVARIANTS.md", newGlobalInv, {
+      target,
+      confirmGlobal: true,
+    });
+    expect(globalWrite.changed).toBe(true);
+
+    // 5. Create & delete Bot private SKILL.md, while protecting SOUL.md from deletion
+    const skillMd = "---\nname: fast-lint\ndescription: Run fast repository lint checks\n---\n\n# Fast Lint\n";
+    const skillWrite = await registry.writeKnowledgeFile("skills/fast-lint/SKILL.md", skillMd, { target });
+    expect(skillWrite.path).toBe("bots/dev-bot/skills/fast-lint/SKILL.md");
+
+    await expect(registry.deleteKnowledgeFile("SOUL.md", { target })).rejects.toThrow(/cannot be deleted/i);
+
+    const delRes = await registry.deleteKnowledgeFile("skills/fast-lint/SKILL.md", { target });
+    expect(delRes.deleted).toBe(true);
+
+    // 6. One-click revert restores deleted skill commit cleanly
+    const revertedOid = await registry.revertCommit(delRes.commitOid);
+    expect(revertedOid).not.toBe(delRes.commitOid);
+    const afterRevert = await registry.readKnowledgeFile("skills/fast-lint/SKILL.md", { target });
+    expect(afterRevert.exists).toBe(true);
+    expect(afterRevert.content).toContain("Fast Lint");
+  });
 });

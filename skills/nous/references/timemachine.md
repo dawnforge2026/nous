@@ -2,6 +2,16 @@
 
 Nous captures a Hidden Git Ref (`refs/agentos/checkpoints/<sessionId>/turn/<n>`) after each turn using an isolated temporary `GIT_INDEX_FILE` — zero pollution to the user's staging area. Automatic per-turn checkpoints run **only** on sessions explicitly bound to a managed worktree (`worktreeId`), never blindly on arbitrary `.git` directories.
 
+## Projects & One-Click Worktree Sessions
+```bash
+# Register a Git repository hosted on a connected node
+nous projects add --name my-repo --node <nodeId> --repo <absRepoPath> --branch main --bot <botId> --json
+nous projects list --json
+
+# Create an isolated worktree + bound session in a single call (auto-captures per-turn Diff checkpoints)
+nous projects session <projectId> --mode new_worktree --branch feat/fix --title "Fix regression" --json
+```
+
 ## Managed Worktree Commands
 ```bash
 # Create an isolated Git worktree on a target node

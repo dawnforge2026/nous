@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   AcpPermissionPolicySchema,
   McpServerConfigSchema,
+  ProjectCreateInputSchema,
+  ProjectUpdateInputSchema,
   type AcpPermissionPolicy,
   type ActiveRunReport,
   type ApprovalDecision,
@@ -17,6 +19,9 @@ import {
   type OutboxLane,
   type PermissionLevel,
   type Platform,
+  type ProjectCreateInput,
+  type ProjectRecord,
+  type ProjectUpdateInput,
   type SessionStatus,
   type SkillDraft,
   type SkillDraftKind,
@@ -41,10 +46,50 @@ export function narrowPermissionLevel(
   return PERMISSION_RANK[requested] <= PERMISSION_RANK[policyCeiling] ? requested : policyCeiling;
 }
 
+export function deriveAutoSessionTitle(prompt: string, maxChars = 36): string | null {
+  const firstLine = prompt
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) return null;
+  const compact = firstLine.replace(/\s+/g, " ").trim();
+  if (!compact) return null;
+  if (compact.length <= maxChars) return compact;
+  return `${compact.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
 export interface ListSessionEventsOptions {
   limit?: number;
   afterSeq?: number;
   tail?: number;
+}
+
+export interface PendingApprovalSummary {
+  approvalId: string;
+  sessionId: string;
+  botId: string;
+  nodeId: string;
+  sessionTitle: string | null;
+  toolName: string;
+  summary: string;
+  commandPreview?: string;
+  level: string;
+  source?: string;
+  rawInput?: unknown;
+  createdAt: number;
+}
+
+export interface FailedJobSummary {
+  jobId: string;
+  runId: string;
+  sessionId: string;
+  botId: string;
+  nodeId: string;
+  sessionTitle: string | null;
+  errorText: string | null;
+  finishedAt: number | null;
+  createdAt: number;
 }
 
 export interface ChannelBindingRecord {
@@ -105,7 +150,11 @@ export interface SessionRecord {
   delegationDepth: number;
   entityKey: string | null;
   title: string | null;
+  source: string | null;
+  projectId: string | null;
   worktreeId: string | null;
+  worktreePath: string | null;
+  branchName: string | null;
   provider: string;
   model: string;
   effort: EffortLevel;
@@ -688,6 +737,103 @@ export class CoreOrchestrator {
     return rows.map((r) => this.getBot(r.id)!);
   }
 
+  // ---------- Projects / Git Repositories ----------
+
+  public createProject(raw: ProjectCreateInput): ProjectRecord {
+    const parsed = ProjectCreateInputSchema.parse(raw);
+    const node = this.getNode(parsed.nodeId);
+    if (!node) {
+      throw new GuardrailError("NODE_NOT_FOUND", `Unknown node: ${parsed.nodeId}`);
+    }
+    if (parsed.defaultBotId) {
+      const bot = this.getBot(parsed.defaultBotId);
+      if (!bot) {
+        throw new GuardrailError("BOT_NOT_FOUND", `Unknown default bot: ${parsed.defaultBotId}`);
+      }
+    }
+    const id = `proj_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const now = Date.now();
+    this.coreDb.db
+      .prepare(
+        `INSERT INTO projects (id, name, node_id, repo_path, default_branch, default_bot_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        parsed.name,
+        parsed.nodeId,
+        parsed.repoPath,
+        parsed.defaultBranch,
+        parsed.defaultBotId ?? null,
+        now,
+        now,
+      );
+    return this.getProject(id)!;
+  }
+
+  public getProject(id: string): ProjectRecord | null {
+    const row = this.coreDb.db
+      .prepare("SELECT * FROM projects WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return this.mapProjectRow(row);
+  }
+
+  public listProjects(): ProjectRecord[] {
+    const rows = this.coreDb.db
+      .prepare("SELECT * FROM projects ORDER BY updated_at DESC, name ASC")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapProjectRow(r));
+  }
+
+  public updateProject(id: string, raw: ProjectUpdateInput): ProjectRecord | null {
+    const existing = this.getProject(id);
+    if (!existing) return null;
+    const patch = ProjectUpdateInputSchema.parse(raw);
+    if (patch.defaultBotId) {
+      const bot = this.getBot(patch.defaultBotId);
+      if (!bot) {
+        throw new GuardrailError("BOT_NOT_FOUND", `Unknown default bot: ${patch.defaultBotId}`);
+      }
+    }
+    const now = Date.now();
+    this.coreDb.db
+      .prepare(
+        `UPDATE projects SET
+           name = ?,
+           default_branch = ?,
+           default_bot_id = ?,
+           updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.name ?? existing.name,
+        patch.defaultBranch ?? existing.defaultBranch,
+        patch.defaultBotId !== undefined ? patch.defaultBotId : existing.defaultBotId ?? null,
+        now,
+        id,
+      );
+    return this.getProject(id);
+  }
+
+  public deleteProject(id: string): boolean {
+    const info = this.coreDb.db.prepare("DELETE FROM projects WHERE id = ?").run(id);
+    return Number(info.changes) > 0;
+  }
+
+  private mapProjectRow(row: Record<string, unknown>): ProjectRecord {
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      nodeId: String(row.node_id),
+      repoPath: String(row.repo_path),
+      defaultBranch: String(row.default_branch ?? "main"),
+      defaultBotId: (row.default_bot_id as string | null) ?? null,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
   // ---------- Sessions & Guardrails ----------
 
   public createSession(params: {
@@ -697,7 +843,11 @@ export class CoreOrchestrator {
     parentSessionId?: string;
     entityKey?: string;
     title?: string;
+    source?: string;
+    projectId?: string;
     worktreeId?: string;
+    worktreePath?: string;
+    branchName?: string;
     provider?: string;
     model?: string;
     effort?: EffortLevel;
@@ -752,14 +902,16 @@ export class CoreOrchestrator {
     }
 
     const cleanTitle = params.title?.trim() || null;
+    const cleanSource = params.source?.trim() || (params.parentSessionId ? "delegation" : null);
 
     this.coreDb.db
       .prepare(
         `INSERT INTO sessions (
           id, bot_id, node_id, parent_session_id, root_session_id, delegation_depth,
-          entity_key, title, worktree_id, provider, model, effort, context_window_tokens,
+          entity_key, title, source, project_id, worktree_id, worktree_path, branch_name,
+          provider, model, effort, context_window_tokens,
           continuity_brief, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -770,7 +922,11 @@ export class CoreOrchestrator {
         delegationDepth,
         params.entityKey ?? null,
         cleanTitle,
+        cleanSource,
+        params.projectId ?? null,
         params.worktreeId ?? null,
+        params.worktreePath ?? null,
+        params.branchName ?? null,
         params.provider ?? bot.defaultProvider,
         params.model ?? bot.defaultModel,
         params.effort ?? bot.defaultEffort,
@@ -942,7 +1098,7 @@ export class CoreOrchestrator {
     requestId: string;
     sessionId: string;
     userPrompt: string;
-    cwd: string;
+    cwd?: string;
     systemPrompt?: string;
     parentJobId?: string;
     artifacts?: unknown[];
@@ -963,7 +1119,7 @@ export class CoreOrchestrator {
     const payloadHash = sha256Json({
       sessionId: params.sessionId,
       userPrompt: params.userPrompt,
-      cwd: params.cwd,
+      cwd: params.cwd ?? "",
     });
 
     const published: DurableEventBroadcast[] = [];
@@ -1054,9 +1210,10 @@ export class CoreOrchestrator {
           .prepare(
             `INSERT INTO sessions (
               id, bot_id, node_id, parent_session_id, root_session_id, delegation_depth,
-              entity_key, title, worktree_id, provider, model, effort, context_window_tokens,
+              entity_key, title, source, project_id, worktree_id, worktree_path, branch_name,
+              provider, model, effort, context_window_tokens,
               continuity_brief, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             nextSessionId,
@@ -1067,7 +1224,11 @@ export class CoreOrchestrator {
             initialSess.delegationDepth,
             initialSess.entityKey,
             initialSess.title,
+            initialSess.source,
+            initialSess.projectId,
             initialSess.worktreeId,
+            initialSess.worktreePath,
+            initialSess.branchName,
             initialSess.provider,
             initialSess.model,
             initialSess.effort,
@@ -1151,13 +1312,15 @@ export class CoreOrchestrator {
       const runId = `run_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
       const jobId = `job_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
       const effectId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      const effectiveCwd = params.cwd?.trim() || activeSess.worktreePath || bot.homeDir;
+      const autoTitle = !activeSess.title ? deriveAutoSessionTitle(params.userPrompt) : null;
 
-      // Update session projection
+      // Update session projection (auto-fill readable title on first turn when unset)
       this.coreDb.db
         .prepare(
-          `UPDATE sessions SET status = 'running', turn_count = ?, updated_at = ? WHERE id = ?`,
+          `UPDATE sessions SET status = 'running', turn_count = ?, title = COALESCE(title, ?), updated_at = ? WHERE id = ?`,
         )
-        .run(nextTurn, now, activeSess.id);
+        .run(nextTurn, autoTitle, now, activeSess.id);
 
       // Insert job projection (bound to its own turn permission_level so queued turns cannot escalate in-flight turns)
       this.coreDb.db
@@ -1184,7 +1347,11 @@ export class CoreOrchestrator {
           nextTurn,
           activeSess.generation,
           "user_msg",
-          { text: params.userPrompt, permissionLevel: effectivePermission },
+          {
+            text: params.userPrompt,
+            permissionLevel: effectivePermission,
+            ...(params.artifacts && params.artifacts.length > 0 ? { artifacts: params.artifacts } : {}),
+          },
           now,
         ),
       );
@@ -1211,7 +1378,7 @@ export class CoreOrchestrator {
             model: activeSess.model,
             effort: activeSess.effort,
             nativeSessionRef: activeSess.nativeSessionRef ?? undefined,
-            cwd: params.cwd,
+            cwd: effectiveCwd,
             worktreeId: activeSess.worktreeId ?? undefined,
             systemPrompt: params.systemPrompt,
             userPrompt: dispatchedUserPrompt,
@@ -1356,7 +1523,8 @@ export class CoreOrchestrator {
         }
 
         case "done": {
-          const needsCheckpoint = Boolean(params.worktreePath);
+          const checkpointWorktreePath = params.worktreePath ?? locked.worktreePath ?? undefined;
+          const needsCheckpoint = Boolean(checkpointWorktreePath);
           const nextStatus: SessionStatus = needsCheckpoint ? "checkpointing" : "idle";
           const nextJobState = needsCheckpoint ? "checkpointing" : "succeeded";
 
@@ -1388,7 +1556,7 @@ export class CoreOrchestrator {
             this.indexFtsInTx(locked.id, locked.botId, locked.turnCount, "assistant", ev.finalText);
           }
 
-          if (needsCheckpoint && params.worktreePath) {
+          if (needsCheckpoint && checkpointWorktreePath) {
             const effId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
             this.coreDb.db
               .prepare(
@@ -1404,7 +1572,7 @@ export class CoreOrchestrator {
                 JSON.stringify({
                   sessionId: locked.id,
                   runId: params.runId,
-                  worktreePath: params.worktreePath,
+                  worktreePath: checkpointWorktreePath,
                   turnIndex: locked.turnCount,
                 }),
                 now,
@@ -2804,6 +2972,92 @@ export class CoreOrchestrator {
       .run(sessionId, botId, turnIndex, role, content);
   }
 
+  /**
+   * Lists unresolved L2 approval requests across all non-closed sessions for the Needs You inbox.
+   */
+  public listPendingApprovals(limit = 50): PendingApprovalSummary[] {
+    const reqRows = this.coreDb.db
+      .prepare(
+        `SELECT e.session_id, e.payload_json, e.created_at, s.bot_id, s.node_id, s.title, s.status, s.generation, e.generation AS ev_generation
+         FROM session_events e
+         JOIN sessions s ON s.id = e.session_id
+         WHERE e.kind = 'approval_req' AND s.status != 'closed'
+         ORDER BY e.seq DESC
+         LIMIT ?`,
+      )
+      .all(Math.max(limit * 3, 100)) as Array<Record<string, unknown>>;
+
+    if (reqRows.length === 0) return [];
+
+    const resRows = this.coreDb.db
+      .prepare("SELECT payload_json FROM session_events WHERE kind = 'approval_res'")
+      .all() as Array<{ payload_json: string }>;
+    const resolvedIds = new Set<string>();
+    for (const r of resRows) {
+      try {
+        const p = JSON.parse(r.payload_json) as { approvalId?: string };
+        if (p.approvalId) resolvedIds.add(p.approvalId);
+      } catch {
+        // ignore malformed json
+      }
+    }
+
+    const out: PendingApprovalSummary[] = [];
+    const seen = new Set<string>();
+    for (const row of reqRows) {
+      // Ignore approvals superseded by a newer generation (e.g. cancelled/rolled back)
+      if (Number(row.ev_generation) < Number(row.generation)) continue;
+      try {
+        const p = JSON.parse(String(row.payload_json)) as Record<string, unknown>;
+        const approvalId = String(p.approvalId ?? "");
+        if (!approvalId || resolvedIds.has(approvalId) || seen.has(approvalId)) continue;
+        seen.add(approvalId);
+        out.push({
+          approvalId,
+          sessionId: String(row.session_id),
+          botId: String(row.bot_id),
+          nodeId: String(row.node_id),
+          sessionTitle: (row.title as string | null) ?? null,
+          toolName: String(p.toolName ?? "tool"),
+          summary: String(p.summary ?? ""),
+          ...(typeof p.commandPreview === "string" ? { commandPreview: p.commandPreview } : {}),
+          level: String(p.level ?? "L2"),
+          ...(typeof p.source === "string" ? { source: p.source } : {}),
+          ...(p.rawInput !== undefined ? { rawInput: p.rawInput } : {}),
+          createdAt: Number(row.created_at),
+        });
+        if (out.length >= limit) break;
+      } catch {
+        // ignore malformed json
+      }
+    }
+    return out;
+  }
+
+  public listRecentFailedJobs(limit = 20): FailedJobSummary[] {
+    const rows = this.coreDb.db
+      .prepare(
+        `SELECT j.id AS job_id, j.run_id, j.session_id, j.node_id, j.error_text, j.finished_at, j.created_at, s.bot_id, s.title
+         FROM jobs j
+         JOIN sessions s ON s.id = j.session_id
+         WHERE j.state IN ('failed', 'stalled', 'interrupted_unknown')
+         ORDER BY COALESCE(j.finished_at, j.created_at) DESC
+         LIMIT ?`,
+      )
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      jobId: String(r.job_id),
+      runId: String(r.run_id),
+      sessionId: String(r.session_id),
+      botId: String(r.bot_id),
+      nodeId: String(r.node_id),
+      sessionTitle: (r.title as string | null) ?? null,
+      errorText: (r.error_text as string | null) ?? null,
+      finishedAt: r.finished_at !== null && r.finished_at !== undefined ? Number(r.finished_at) : null,
+      createdAt: Number(r.created_at),
+    }));
+  }
+
   private mapSessionRow(row: Record<string, unknown>): SessionRecord {
     return {
       id: String(row.id),
@@ -2814,7 +3068,11 @@ export class CoreOrchestrator {
       delegationDepth: Number(row.delegation_depth),
       entityKey: (row.entity_key as string | null) ?? null,
       title: (row.title as string | null) ?? null,
+      source: (row.source as string | null) ?? null,
+      projectId: (row.project_id as string | null) ?? null,
       worktreeId: (row.worktree_id as string | null) ?? null,
+      worktreePath: (row.worktree_path as string | null) ?? null,
+      branchName: (row.branch_name as string | null) ?? null,
       provider: String(row.provider),
       model: String(row.model),
       effort: row.effort as EffortLevel,

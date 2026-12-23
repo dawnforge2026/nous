@@ -92,3 +92,65 @@ export const CronJobSchema = z.object({
   createdAt: z.number().int().positive(),
 });
 export type CronJob = z.infer<typeof CronJobSchema>;
+
+export const KnowledgeFileScopeSchema = z.enum(["bot", "global"]);
+export type KnowledgeFileScope = z.infer<typeof KnowledgeFileScopeSchema>;
+
+export const KnowledgeFileKindSchema = z.enum(["soul", "invariants", "skill", "reference"]);
+export type KnowledgeFileKind = z.infer<typeof KnowledgeFileKindSchema>;
+
+export const KnowledgeFileNodeSchema = z.object({
+  path: z.string().min(1),
+  name: z.string().min(1),
+  kind: KnowledgeFileKindSchema,
+  scope: KnowledgeFileScopeSchema,
+  exists: z.boolean(),
+  editable: z.boolean(),
+  deletable: z.boolean(),
+  byteSize: z.number().int().nonnegative().optional(),
+});
+export type KnowledgeFileNode = z.infer<typeof KnowledgeFileNodeSchema>;
+
+export const KnowledgeCommitSummarySchema = z.object({
+  oid: z.string().min(7),
+  shortOid: z.string().min(7),
+  subject: z.string(),
+  authoredAt: z.string().optional(),
+});
+export type KnowledgeCommitSummary = z.infer<typeof KnowledgeCommitSummarySchema>;
+
+export const KnowledgeTreeResponseSchema = z.object({
+  botSlug: z.string().min(1).optional(),
+  files: z.array(KnowledgeFileNodeSchema),
+  globalFiles: z.array(KnowledgeFileNodeSchema),
+});
+export type KnowledgeTreeResponse = z.infer<typeof KnowledgeTreeResponseSchema>;
+
+export const KnowledgeFileReadResultSchema = z.object({
+  path: z.string().min(1),
+  content: z.string(),
+  exists: z.boolean(),
+  scope: KnowledgeFileScopeSchema,
+  kind: KnowledgeFileKindSchema,
+  editable: z.boolean(),
+  deletable: z.boolean(),
+  commits: z.array(KnowledgeCommitSummarySchema),
+});
+export type KnowledgeFileReadResult = z.infer<typeof KnowledgeFileReadResultSchema>;
+
+export const KnowledgeFileWriteInputSchema = z.object({
+  path: z.string().min(1),
+  content: z.string(),
+  commitMessage: z.string().max(200).optional(),
+  confirmGlobal: z.boolean().optional(),
+});
+export type KnowledgeFileWriteInput = z.infer<typeof KnowledgeFileWriteInputSchema>;
+
+export const KnowledgeFileWriteResultSchema = z.object({
+  path: z.string().min(1),
+  commitOid: z.string().min(7),
+  byteSize: z.number().int().nonnegative(),
+  changed: z.boolean(),
+});
+export type KnowledgeFileWriteResult = z.infer<typeof KnowledgeFileWriteResultSchema>;
+

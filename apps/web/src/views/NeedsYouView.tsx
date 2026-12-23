@@ -1,0 +1,368 @@
+import { useState } from "react";
+import { toast } from "sonner";
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  CheckCircle2,
+  Inbox,
+  ServerOff,
+  ShieldAlert,
+  Sparkles,
+  XCircle,
+} from "lucide-react";
+import {
+  formatPlatformShort,
+  formatRelativeTime,
+  hubFetch,
+  type BotSummary,
+  type InboxPayload,
+} from "../lib/api.js";
+import { MarkdownRenderer } from "../components/MarkdownRenderer.js";
+
+interface NeedsYouViewProps {
+  hubUrl: string;
+  inbox: InboxPayload | null;
+  bots: BotSummary[];
+  onOpenSession: (sessionId: string) => void;
+  onOpenNodes: () => void;
+  onRefresh: () => void;
+}
+
+export function NeedsYouView({
+  hubUrl,
+  inbox,
+  bots,
+  onOpenSession,
+  onOpenNodes,
+  onRefresh,
+}: NeedsYouViewProps) {
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const botById = new Map(bots.map((b) => [b.id, b]));
+
+  async function handleResolveApproval(
+    approvalId: string,
+    sessionId: string,
+    decision: "allow_once" | "allow_session" | "reject",
+  ) {
+    setBusyId(approvalId);
+    try {
+      await hubFetch(hubUrl, `/api/v1/approvals/${encodeURIComponent(approvalId)}/resolve`, {
+        method: "POST",
+        body: JSON.stringify({ sessionId, decision, resolvedBy: "owner-cockpit" }),
+      });
+      toast.success(decision === "reject" ? "已拒绝操作" : "已批准操作");
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "审批处理失败");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleReviewDraft(draftId: string, approve: boolean) {
+    setBusyId(draftId);
+    try {
+      await hubFetch(hubUrl, `/api/v1/drafts/${encodeURIComponent(draftId)}/review`, {
+        method: "POST",
+        body: JSON.stringify({ approve }),
+      });
+      toast.success(approve ? "提案已批准并提交知识仓 Git" : "已驳回知识提案");
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "审核提案失败");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  const approvals = inbox?.pendingApprovals ?? [];
+  const drafts = inbox?.pendingDrafts ?? [];
+  const offlineNodes = inbox?.offlineNodes ?? [];
+  const failedJobs = inbox?.failedJobs ?? [];
+  const allClear = approvals.length === 0 && drafts.length === 0 && offlineNodes.length === 0 && failedJobs.length === 0;
+
+  return (
+    <div style={{ height: "100%", overflowY: "auto", padding: "24px 28px" }}>
+      <div style={{ maxWidth: 860, margin: "0 auto", display: "flex", flexDirection: "column", gap: 24 }}>
+        {/* Header */}
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+          <div>
+            <h1 style={{ margin: 0, fontSize: 20, fontWeight: 650, letterSpacing: "-0.02em", display: "flex", alignItems: "center", gap: 9 }}>
+              <Inbox size={20} color="var(--accent-primary)" />
+              <span>待你处理 (Needs You)</span>
+            </h1>
+            <p style={{ margin: "4px 0 0", fontSize: 13, color: "var(--text-muted)" }}>
+              统一聚合全部节点的 L2 高危审批、Agent 自沉淀知识提案、离线节点与异常任务。
+            </p>
+          </div>
+          <span className={`ui-badge ${(inbox?.totalCount ?? 0) > 0 ? "ui-badge-warn" : "ui-badge-ok"}`}>
+            {(inbox?.totalCount ?? 0) > 0 ? `${inbox?.totalCount} 项待处理` : "全部已清空"}
+          </span>
+        </div>
+
+        {allClear && (
+          <div
+            style={{
+              padding: "48px 24px",
+              borderRadius: 14,
+              border: "1px solid var(--border-hairline)",
+              background: "var(--bg-sidebar)",
+              textAlign: "center",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 10,
+            }}
+          >
+            <CheckCircle2 size={32} color="var(--status-ok)" />
+            <div style={{ fontSize: 15, fontWeight: 600 }}>当前没有需要你介入的事项</div>
+            <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
+              所有在线节点运行正常，无待审 L2 命令或待审知识提案。
+            </div>
+          </div>
+        )}
+
+        {/* Section 1: Pending L2 Approvals */}
+        {approvals.length > 0 && (
+          <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ fontSize: 13, fontWeight: 650, display: "flex", alignItems: "center", gap: 7 }}>
+              <ShieldAlert size={15} color="var(--status-warn)" />
+              <span>L2 高危审批 ({approvals.length})</span>
+            </div>
+            {approvals.map((item) => (
+              <div
+                key={item.approvalId}
+                style={{
+                  border: "1px solid var(--status-warn)",
+                  borderRadius: 12,
+                  padding: 15,
+                  background: "var(--status-warn-bg)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <strong style={{ fontSize: 13.5 }}>{item.toolName}</strong>
+                    <span className="ui-badge">{botById.get(item.botId)?.name ?? item.botId}</span>
+                    <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                      {item.nodeId} · {formatRelativeTime(item.createdAt)}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    onClick={() => onOpenSession(item.sessionId)}
+                  >
+                    <span>进入会话</span>
+                    <ArrowUpRight size={12} />
+                  </button>
+                </div>
+
+                {item.summary && <div style={{ fontSize: 13 }}>{item.summary}</div>}
+                {item.commandPreview && (
+                  <pre
+                    className="mono"
+                    style={{
+                      margin: 0,
+                      padding: "8px 11px",
+                      borderRadius: 8,
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-hairline)",
+                      fontSize: 12,
+                      overflowX: "auto",
+                    }}
+                  >
+                    {item.commandPreview}
+                  </pre>
+                )}
+
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-primary ui-btn-sm"
+                    disabled={busyId === item.approvalId}
+                    onClick={() => void handleResolveApproval(item.approvalId, item.sessionId, "allow_once")}
+                  >
+                    仅本次允许
+                  </button>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-sm"
+                    disabled={busyId === item.approvalId}
+                    onClick={() => void handleResolveApproval(item.approvalId, item.sessionId, "allow_session")}
+                  >
+                    本会话允许
+                  </button>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-danger ui-btn-sm"
+                    disabled={busyId === item.approvalId}
+                    onClick={() => void handleResolveApproval(item.approvalId, item.sessionId, "reject")}
+                  >
+                    拒绝
+                  </button>
+                </div>
+              </div>
+            ))}
+          </section>
+        )}
+
+        {/* Section 2: Knowledge Evolution Drafts */}
+        {drafts.length > 0 && (
+          <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ fontSize: 13, fontWeight: 650, display: "flex", alignItems: "center", gap: 7 }}>
+              <Sparkles size={15} color="var(--accent-primary)" />
+              <span>知识自进化提案 ({drafts.length})</span>
+            </div>
+            {drafts.map((draft) => (
+              <div
+                key={draft.id}
+                style={{
+                  border: "1px solid var(--border-hairline)",
+                  borderRadius: 12,
+                  padding: 15,
+                  background: "var(--bg-surface)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <span className="ui-badge ui-badge-accent">{draft.kind}</span>
+                    <strong style={{ fontSize: 13.5 }}>{draft.title}</strong>
+                  </div>
+                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    {formatRelativeTime(draft.createdAt)}
+                  </span>
+                </div>
+
+                <div
+                  style={{
+                    maxHeight: 240,
+                    overflowY: "auto",
+                    padding: 12,
+                    borderRadius: 9,
+                    background: "var(--bg-sidebar)",
+                    border: "1px solid var(--border-hairline)",
+                  }}
+                >
+                  <MarkdownRenderer content={draft.contentMd} eventId={`draft_${draft.id}`} />
+                </div>
+
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-primary ui-btn-sm"
+                    disabled={busyId === draft.id}
+                    onClick={() => void handleReviewDraft(draft.id, true)}
+                  >
+                    <CheckCircle2 size={13} />
+                    <span>批准并提交 Git</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-danger ui-btn-sm"
+                    disabled={busyId === draft.id}
+                    onClick={() => void handleReviewDraft(draft.id, false)}
+                  >
+                    <XCircle size={13} />
+                    <span>驳回</span>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </section>
+        )}
+
+        {/* Section 3: Offline Nodes */}
+        {offlineNodes.length > 0 && (
+          <section style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div style={{ fontSize: 13, fontWeight: 650, display: "flex", alignItems: "center", gap: 7 }}>
+              <ServerOff size={15} color="var(--status-danger)" />
+              <span>离线节点告警 ({offlineNodes.length})</span>
+            </div>
+            {offlineNodes.map((n) => (
+              <div
+                key={n.id}
+                style={{
+                  border: "1px solid var(--border-hairline)",
+                  borderRadius: 10,
+                  padding: "10px 14px",
+                  background: "var(--bg-surface)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                }}
+              >
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 13 }}>
+                    {n.name} <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>({n.id})</span>
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                    {formatPlatformShort(n.platform)} / {n.arch} · 最后心跳 {formatRelativeTime(n.lastHeartbeat)}
+                  </div>
+                </div>
+                <button type="button" className="ui-btn ui-btn-xs" onClick={onOpenNodes}>
+                  查看节点
+                </button>
+              </div>
+            ))}
+          </section>
+        )}
+
+        {/* Section 4: Recent Failed Jobs */}
+        {failedJobs.length > 0 && (
+          <section style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div style={{ fontSize: 13, fontWeight: 650, display: "flex", alignItems: "center", gap: 7 }}>
+              <AlertTriangle size={15} color="var(--status-danger)" />
+              <span>近期异常任务 ({failedJobs.length})</span>
+            </div>
+            {failedJobs.slice(0, 8).map((job) => (
+              <div
+                key={job.jobId}
+                style={{
+                  border: "1px solid var(--border-hairline)",
+                  borderRadius: 10,
+                  padding: "10px 14px",
+                  background: "var(--bg-surface)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 600, fontSize: 13 }}>
+                    {botById.get(job.botId)?.name ?? job.botId} · {job.sessionTitle || job.sessionId}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color: "var(--status-danger)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {job.errorText || "执行异常中断"}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-xs"
+                  onClick={() => onOpenSession(job.sessionId)}
+                >
+                  打开会话
+                </button>
+              </div>
+            ))}
+          </section>
+        )}
+      </div>
+    </div>
+  );
+}

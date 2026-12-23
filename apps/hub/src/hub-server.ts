@@ -52,10 +52,14 @@ import {
   BrowserSsoProbeParamsSchema,
   BrowserStreamFrameSchema,
   HostExecParamsSchema,
+  KnowledgeFileWriteInputSchema,
   McpServerConfigSchema,
   NodeHeartbeatParamsSchema,
   NodeRegisterParamsSchema,
   OutboundResponseSchema,
+  ProjectCreateInputSchema,
+  ProjectSessionCreateInputSchema,
+  ProjectUpdateInputSchema,
   PtyRunParamsSchema,
   PtyWriteParamsSchema,
   RpcFrameSchema,
@@ -97,6 +101,57 @@ const STATIC_MIME: Record<string, string> = {
   ".ico": "image/x-icon",
   ".woff2": "font/woff2",
 };
+
+function normalizeRemotePath(platform: string, p: string): string {
+  const trimmed = p.trim();
+  if (platform === "win32") {
+    return trimmed.replaceAll("/", "\\").replace(/\\+$/, "");
+  }
+  const clean = trimmed.replace(/\/+$/, "");
+  return clean || "/";
+}
+
+function dirnameRemotePath(platform: string, p: string): string {
+  const norm = normalizeRemotePath(platform, p);
+  const sepChar = platform === "win32" ? "\\" : "/";
+  const idx = norm.lastIndexOf(sepChar);
+  if (idx <= 0) return platform === "win32" ? norm : "/";
+  return norm.slice(0, idx);
+}
+
+function joinRemotePath(platform: string, ...parts: string[]): string {
+  const sepChar = platform === "win32" ? "\\" : "/";
+  return parts
+    .map((part, idx) => {
+      const p = platform === "win32" ? part.replaceAll("/", "\\") : part.replaceAll("\\", "/");
+      if (idx === 0) return p.replace(/[\\/]+$/, "");
+      return p.replace(/^[\\/]+|[\\/]+$/g, "");
+    })
+    .filter((p) => p.length > 0)
+    .join(sepChar);
+}
+
+function isUnderRemoteRoot(platform: string, candidate: string, roots: string[]): boolean {
+  if (roots.length === 0) return true;
+  const sepChar = platform === "win32" ? "\\" : "/";
+  const normCand = normalizeRemotePath(platform, candidate);
+  const cmpCand = platform === "win32" ? normCand.toLowerCase() : normCand;
+  return roots.some((root) => {
+    const normRoot = normalizeRemotePath(platform, root);
+    const cmpRoot = platform === "win32" ? normRoot.toLowerCase() : normRoot;
+    return cmpCand === cmpRoot || cmpCand.startsWith(`${cmpRoot}${sepChar}`);
+  });
+}
+
+function slugifyBranchSegment(input: string): string {
+  const clean = input
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return clean || `wt-${Date.now().toString(36)}`;
+}
 
 export function isWildcardBindHost(host: string): boolean {
   const h = host.trim().toLowerCase();
@@ -2008,6 +2063,11 @@ export class HubServer {
       const cp = await this.callNodeRpc<{
         refName: string;
         commitOid: string;
+        prevRefName?: string;
+        filesChanged?: number;
+        additions?: number;
+        deletions?: number;
+        skippedUnchanged?: boolean;
       }>(
         effect.target,
         "worktree.checkpoint",
@@ -2028,6 +2088,11 @@ export class HubServer {
           turnIndex: payload.turnIndex,
           refName: cp.refName,
           commitOid: cp.commitOid,
+          ...(cp.prevRefName ? { prevRefName: cp.prevRefName } : {}),
+          ...(typeof cp.filesChanged === "number" ? { filesChanged: cp.filesChanged } : {}),
+          ...(typeof cp.additions === "number" ? { additions: cp.additions } : {}),
+          ...(typeof cp.deletions === "number" ? { deletions: cp.deletions } : {}),
+          ...(typeof cp.skippedUnchanged === "boolean" ? { skippedUnchanged: cp.skippedUnchanged } : {}),
         },
       });
       return {};
@@ -2640,7 +2705,7 @@ export class HubServer {
         const sessionId = c.req.param("id");
         const body = (await c.req.json()) as {
           userPrompt: string;
-          cwd: string;
+          cwd?: string;
           systemPrompt?: string;
           permissionLevel?: "L0" | "L1" | "L2";
           acpPermissionPolicy?: AcpPermissionPolicy;
@@ -2806,6 +2871,153 @@ export class HubServer {
       return c.json({ skill });
     });
 
+    // Direct-edit Knowledge CRUD (Bot & Global)
+    const handleKnowledgeError = (err: unknown) => {
+      if (err instanceof KnowledgeGuardError) {
+        const status = err.code === "KNOWLEDGE_FILE_NOT_FOUND" ? 404 : 400;
+        return { status, body: { error: err.code, message: err.message } } as const;
+      }
+      if (err instanceof Error && err.name === "ZodError") {
+        return { status: 400, body: { error: "VALIDATION_ERROR", message: err.message } } as const;
+      }
+      return null;
+    };
+
+    app.get("/api/v1/bots/:id/knowledge/tree", (c) => {
+      const botRef = c.req.param("id");
+      const bot = this.orchestrator.getBotByNameOrId(botRef);
+      if (!bot) return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${botRef}` }, 404);
+      const target = this.botKnowledgeTarget(bot);
+      return c.json(this.knowledge.listKnowledgeTree(target));
+    });
+
+    app.get("/api/v1/bots/:id/knowledge/file", async (c) => {
+      const botRef = c.req.param("id");
+      const bot = this.orchestrator.getBotByNameOrId(botRef);
+      if (!bot) return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${botRef}` }, 404);
+      const filePath = c.req.query("path") ?? "";
+      try {
+        const res = await this.knowledge.readKnowledgeFile(filePath, {
+          target: this.botKnowledgeTarget(bot),
+        });
+        return c.json(res);
+      } catch (err) {
+        const mapped = handleKnowledgeError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.put("/api/v1/bots/:id/knowledge/file", async (c) => {
+      const botRef = c.req.param("id");
+      const bot = this.orchestrator.getBotByNameOrId(botRef);
+      if (!bot) return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${botRef}` }, 404);
+      try {
+        const body = KnowledgeFileWriteInputSchema.parse(await c.req.json());
+        const res = await this.knowledge.writeKnowledgeFile(body.path, body.content, {
+          target: this.botKnowledgeTarget(bot),
+          commitMessage: body.commitMessage,
+          confirmGlobal: body.confirmGlobal,
+        });
+        return c.json(res);
+      } catch (err) {
+        const mapped = handleKnowledgeError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.delete("/api/v1/bots/:id/knowledge/file", async (c) => {
+      const botRef = c.req.param("id");
+      const bot = this.orchestrator.getBotByNameOrId(botRef);
+      if (!bot) return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${botRef}` }, 404);
+      const filePath = c.req.query("path") ?? "";
+      const confirmGlobal = c.req.query("confirmGlobal") === "true";
+      try {
+        const res = await this.knowledge.deleteKnowledgeFile(filePath, {
+          target: this.botKnowledgeTarget(bot),
+          confirmGlobal,
+        });
+        return c.json(res);
+      } catch (err) {
+        const mapped = handleKnowledgeError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.get("/api/v1/knowledge/tree", (c) => {
+      return c.json(this.knowledge.listKnowledgeTree());
+    });
+
+    app.get("/api/v1/knowledge/file", async (c) => {
+      const filePath = c.req.query("path") ?? "";
+      try {
+        const res = await this.knowledge.readKnowledgeFile(filePath);
+        return c.json(res);
+      } catch (err) {
+        const mapped = handleKnowledgeError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.put("/api/v1/knowledge/file", async (c) => {
+      try {
+        const body = KnowledgeFileWriteInputSchema.parse(await c.req.json());
+        const res = await this.knowledge.writeKnowledgeFile(body.path, body.content, {
+          commitMessage: body.commitMessage,
+          confirmGlobal: body.confirmGlobal,
+        });
+        return c.json(res);
+      } catch (err) {
+        const mapped = handleKnowledgeError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.delete("/api/v1/knowledge/file", async (c) => {
+      const filePath = c.req.query("path") ?? "";
+      const confirmGlobal = c.req.query("confirmGlobal") === "true";
+      try {
+        const res = await this.knowledge.deleteKnowledgeFile(filePath, { confirmGlobal });
+        return c.json(res);
+      } catch (err) {
+        const mapped = handleKnowledgeError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/knowledge/revert", async (c) => {
+      try {
+        const body = (await c.req.json()) as { commitOid?: string };
+        const commitOid = await this.knowledge.revertCommit(String(body.commitOid ?? ""));
+        return c.json({ ok: true, commitOid });
+      } catch (err) {
+        const mapped = handleKnowledgeError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    // Unified "Needs You" Inbox (L2 approvals + knowledge drafts + offline nodes + failed jobs)
+    app.get("/api/v1/inbox", (c) => {
+      const pendingApprovals = this.orchestrator.listPendingApprovals(50);
+      const pendingDrafts = this.orchestrator.listSkillDrafts("proposed");
+      const offlineNodes = this.orchestrator.listNodes().filter((n) => n.status !== "online");
+      const failedJobs = this.orchestrator.listRecentFailedJobs(15);
+      return c.json({
+        generatedAt: Date.now(),
+        pendingApprovals,
+        pendingDrafts,
+        offlineNodes,
+        failedJobs,
+        totalCount: pendingApprovals.length + pendingDrafts.length + offlineNodes.length,
+      });
+    });
+
     app.get("/api/v1/drafts", (c) => {
       const status = c.req.query("status") as SkillDraft["status"] | undefined;
       return c.json({ drafts: this.orchestrator.listSkillDrafts(status) });
@@ -2958,7 +3170,7 @@ export class HubServer {
       const sessionId = c.req.param("id");
       const sess = this.orchestrator.getSession(sessionId);
       if (!sess) return c.json({ error: "SESSION_NOT_FOUND" }, 404);
-      const worktreePath = c.req.query("worktreePath");
+      const worktreePath = c.req.query("worktreePath") || sess.worktreePath || undefined;
       if (worktreePath && this.isNodeConnected(sess.nodeId)) {
         const res = await this.callNodeRpc(
           sess.nodeId,
@@ -2979,7 +3191,7 @@ export class HubServer {
       const sessionId = c.req.param("id");
       const sess = this.orchestrator.getSession(sessionId);
       if (!sess) return c.json({ error: "SESSION_NOT_FOUND" }, 404);
-      const worktreePath = c.req.query("worktreePath") ?? "";
+      const worktreePath = c.req.query("worktreePath") || sess.worktreePath || "";
       const fromRef = c.req.query("from") ?? "";
       const toRef = c.req.query("to") ?? "";
       if (!worktreePath || !fromRef || !toRef) {
@@ -3001,13 +3213,17 @@ export class HubServer {
       const body = (await c.req.json()) as {
         targetTurnIndex: number;
         refName: string;
-        worktreePath: string;
+        worktreePath?: string;
         supportsNativeRollback?: boolean;
       };
+      const worktreePath = body.worktreePath?.trim() || sess.worktreePath || "";
+      if (!worktreePath) {
+        return c.json({ error: "MISSING_WORKTREE_PATH", message: "worktreePath is required for rollback" }, 400);
+      }
       const restored = await this.callNodeRpc(
         sess.nodeId,
         "worktree.restore",
-        { worktreePath: body.worktreePath, refName: body.refName },
+        { worktreePath, refName: body.refName },
         { priority: "control", timeoutMs: 30_000 },
       );
       const prep = this.orchestrator.prepareRollback({
@@ -3016,6 +3232,192 @@ export class HubServer {
         supportsNativeRollback: body.supportsNativeRollback ?? false,
       });
       return c.json({ ok: true, restored, rollback: prep });
+    });
+
+    // ---------- Projects / Git Repositories Registry ----------
+
+    app.get("/api/v1/projects", (c) => {
+      const nodesById = new Map(this.orchestrator.listNodes().map((n) => [n.id, n]));
+      const sessions = this.orchestrator.listSessions();
+      const projects = this.orchestrator.listProjects().map((proj) => {
+        const node = nodesById.get(proj.nodeId);
+        const projSessions = sessions.filter((s) => s.projectId === proj.id && s.status !== "closed");
+        return {
+          ...proj,
+          nodeName: node?.name ?? proj.nodeId,
+          nodePlatform: node?.platform ?? "linux",
+          nodeOnline: node?.status === "online",
+          activeSessionCount: projSessions.length,
+        };
+      });
+      return c.json({ projects });
+    });
+
+    app.post("/api/v1/projects", async (c) => {
+      try {
+        const parsed = ProjectCreateInputSchema.parse(await c.req.json());
+        const node = this.orchestrator.getNode(parsed.nodeId);
+        if (!node) {
+          return c.json({ error: "NODE_NOT_FOUND", message: `Unknown node: ${parsed.nodeId}` }, 404);
+        }
+        if (!isUnderRemoteRoot(node.platform, parsed.repoPath, node.allowedRoots)) {
+          return c.json(
+            {
+              error: "PATH_OUTSIDE_ALLOWED_ROOTS",
+              message: `Repository path "${parsed.repoPath}" is outside allowedRoots for node "${node.id}".`,
+            },
+            400,
+          );
+        }
+        if (this.isNodeConnected(node.id)) {
+          try {
+            await this.callNodeRpc(
+              node.id,
+              "worktree.list",
+              { repoPath: parsed.repoPath },
+              { priority: "normal", timeoutMs: 10_000 },
+            );
+          } catch (err) {
+            return c.json(
+              {
+                error: "INVALID_GIT_REPO",
+                message: `Failed to verify Git repository on node "${node.id}": ${err instanceof Error ? err.message : String(err)}`,
+              },
+              400,
+            );
+          }
+        }
+        const project = this.orchestrator.createProject(parsed);
+        return c.json({ project }, 201);
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        if (err instanceof Error && err.name === "ZodError") {
+          return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+        }
+        throw err;
+      }
+    });
+
+    app.patch("/api/v1/projects/:id", async (c) => {
+      try {
+        const id = c.req.param("id");
+        const patch = ProjectUpdateInputSchema.parse(await c.req.json());
+        const project = this.orchestrator.updateProject(id, patch);
+        if (!project) {
+          return c.json({ error: "PROJECT_NOT_FOUND", message: `Unknown project: ${id}` }, 404);
+        }
+        return c.json({ project });
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        if (err instanceof Error && err.name === "ZodError") {
+          return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+        }
+        throw err;
+      }
+    });
+
+    app.delete("/api/v1/projects/:id", (c) => {
+      const deleted = this.orchestrator.deleteProject(c.req.param("id"));
+      if (!deleted) return c.json({ error: "PROJECT_NOT_FOUND" }, 404);
+      return c.json({ deleted: true });
+    });
+
+    app.post("/api/v1/projects/:id/sessions", async (c) => {
+      try {
+        const projectId = c.req.param("id");
+        const project = this.orchestrator.getProject(projectId);
+        if (!project) {
+          return c.json({ error: "PROJECT_NOT_FOUND", message: `Unknown project: ${projectId}` }, 404);
+        }
+        const node = this.orchestrator.getNode(project.nodeId);
+        if (!node) {
+          return c.json({ error: "NODE_NOT_FOUND", message: `Unknown node: ${project.nodeId}` }, 404);
+        }
+        const parsed = ProjectSessionCreateInputSchema.parse(await c.req.json().catch(() => ({})));
+        const botId =
+          parsed.botId ||
+          project.defaultBotId ||
+          this.orchestrator.listBots().find((b) => b.defaultNodeId === project.nodeId)?.id ||
+          this.orchestrator.listBots()[0]?.id;
+        if (!botId) {
+          return c.json({ error: "BOT_NOT_FOUND", message: "No bot configured for project session" }, 400);
+        }
+
+        let worktreeId = `wt_${randomUUID().replaceAll("-", "").slice(0, 10)}`;
+        let worktreePath = project.repoPath;
+        let branchName = parsed.branch ?? project.defaultBranch;
+        let worktreeInfo: Record<string, unknown> | undefined;
+
+        if (parsed.mode === "new_worktree") {
+          if (!this.isNodeConnected(project.nodeId)) {
+            return c.json(
+              { error: "NODE_OFFLINE", message: `Target node "${project.nodeId}" is offline; cannot create worktree.` },
+              503,
+            );
+          }
+          const branch =
+            parsed.branch?.trim() ||
+            `nous/${slugifyBranchSegment(parsed.title ?? "thread")}-${randomUUID().slice(0, 6)}`;
+          const baseRef = parsed.baseRef?.trim() || project.defaultBranch;
+          let targetWorktreePath = parsed.worktreePath?.trim();
+          if (!targetWorktreePath) {
+            const parentDir = dirnameRemotePath(node.platform, project.repoPath);
+            const wtFolder = `${slugifyBranchSegment(project.name)}-${slugifyBranchSegment(branch)}`;
+            if (isUnderRemoteRoot(node.platform, parentDir, node.allowedRoots)) {
+              targetWorktreePath = joinRemotePath(node.platform, parentDir, ".nous-worktrees", wtFolder);
+            } else {
+              targetWorktreePath = joinRemotePath(node.platform, project.repoPath, ".nous-worktrees", wtFolder);
+            }
+          }
+          const created = await this.callNodeRpc<{
+            worktreePath: string;
+            branch: string;
+            headOid: string;
+            cowStrategy: string;
+            copiedIncludes: string[];
+          }>(
+            project.nodeId,
+            "worktree.create",
+            {
+              repoPath: project.repoPath,
+              worktreePath: targetWorktreePath,
+              branch,
+              baseRef,
+            },
+            { priority: "normal", timeoutMs: 30_000 },
+          );
+          worktreePath = created.worktreePath;
+          branchName = created.branch;
+          worktreeInfo = created;
+        } else {
+          worktreeId = `wt_main_${project.id}`;
+        }
+
+        const session = this.orchestrator.createSession({
+          botId,
+          nodeId: project.nodeId,
+          projectId: project.id,
+          worktreeId,
+          worktreePath,
+          branchName,
+          title: parsed.title ?? `${project.name} · ${branchName}`,
+          source: parsed.source ?? "desktop",
+        });
+
+        return c.json({ session, project, ...(worktreeInfo ? { worktree: worktreeInfo } : {}) }, 201);
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        if (err instanceof Error && err.name === "ZodError") {
+          return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+        }
+        throw err;
+      }
     });
 
     // ---------- Managed Git Worktrees (Node RPC Bridge) ----------

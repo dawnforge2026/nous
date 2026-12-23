@@ -87,6 +87,9 @@ describe("@nous/git-workspace", () => {
 
     expect(cp1.skippedUnchanged).toBe(false);
     expect(cp1.skippedOversizedFiles).toEqual([{ path: "huge.bin", bytes: 2048 }]);
+    expect(cp1.prevRefName).toBe("HEAD");
+    expect(cp1.filesChanged).toBeGreaterThanOrEqual(3);
+    expect(cp1.additions).toBeGreaterThanOrEqual(3);
 
     // User's real staged index MUST be untouched!
     const staged = (await runGit(repo, ["diff", "--cached", "--name-only"])).stdout
@@ -111,6 +114,9 @@ describe("@nous/git-workspace", () => {
     });
     expect(cp2.skippedUnchanged).toBe(true);
     expect(cp2.commitOid).toBe(cp1.commitOid);
+    expect(cp2.filesChanged).toBe(0);
+    expect(cp2.additions).toBe(0);
+    expect(cp2.deletions).toBe(0);
 
     // Turn 3: Agent breaks app.ts, deletes new-a.ts, creates extra-turn3.ts
     rmSync(join(repo, "huge.bin"), { force: true });
@@ -123,6 +129,10 @@ describe("@nous/git-workspace", () => {
       sessionId: "sess-cp",
       turnIndex: 3,
     });
+    expect(cp3.prevRefName).toBe(cp2.refName);
+    expect(cp3.filesChanged).toBe(3);
+    expect(cp3.additions).toBe(2);
+    expect(cp3.deletions).toBe(2);
 
     const diff = await diffCheckpoints(repo, cp1.refName, cp3.refName);
     expect(diff).toContain("-export const version = 2;");
