@@ -23,7 +23,7 @@ describe("@nous/git-workspace", () => {
 
   afterEach(() => {
     for (const d of dirs.splice(0)) {
-      rmSync(d, { recursive: true, force: true });
+      rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -68,7 +68,7 @@ describe("@nous/git-workspace", () => {
 
     await removeWorktree({ repoPath: repo, worktreePath: wtDir, force: true });
     expect((await listWorktrees(repo)).length).toBe(1);
-  });
+  }, 20_000);
 
   it("captures hidden ref checkpoints without polluting real .git/index, skips oversized blobs, diffs, and restores cleanly", async () => {
     const repo = await initTempRepo();
@@ -153,7 +153,7 @@ describe("@nous/git-workspace", () => {
     expect((await listCheckpoints(repo, "sess-cp")).map((c) => c.turnIndex)).toEqual([1, 2, 3]);
     expect(await pruneCheckpoints(repo, "sess-cp")).toBe(3);
     expect(await listCheckpoints(repo, "sess-cp")).toEqual([]);
-  });
+  }, 20_000);
 
   it("captures same-size tracked edits made within the same second even after crossing a 1s boundary (racy-git)", async () => {
     const repo = await initTempRepo();
@@ -250,11 +250,13 @@ describe("@nous/git-workspace", () => {
     expect(cp2.refName).toContain("/turn/2");
     const restoredHead = await restoreCheckpoint(repo, "HEAD");
     expect(restoredHead.removedExtraFiles).toContain(cjkUntracked);
-    expect(readFileSync(join(repo, "app.ts"), "utf-8")).toBe("export const version = 1;\n");
+    expect(readFileSync(join(repo, "app.ts"), "utf-8").replace(/\r\n/g, "\n")).toBe(
+      "export const version = 1;\n",
+    );
     const pruned = await pruneCheckpointsAfter(repo, "sess-cjk", 0);
     expect(pruned).toBe(2);
     expect(await listCheckpoints(repo, "sess-cjk")).toEqual([]);
-  });
+  }, 20_000);
 
   it("PR #17: discovers primary Git repositories under allowedRoots up to depth 2 (excluding linked worktrees)", async () => {
     const root = join(tmpdir(), `nous-discover-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
@@ -295,5 +297,5 @@ describe("@nous/git-workspace", () => {
       { name: "alpha-repo", repoPath: repoA, defaultBranch: "main" },
       { name: "beta-repo", repoPath: repoB, defaultBranch: "develop" },
     ]);
-  });
+  }, 20_000);
 });

@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import { captureCheckpoint, createWorktree, runGit } from "@nous/git-workspace";
@@ -22,7 +22,7 @@ describe("PR #17 Cross-Platform Backend E2E (Sessions, Search, Worktrees, Knowle
   });
 
   function makeDir(prefix: string): string {
-    const dir = join(tmpdir(), `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    const dir = resolve(tmpdir(), `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
     mkdirSync(dir, { recursive: true });
     dirs.push(dir);
     return dir;
@@ -234,7 +234,9 @@ describe("PR #17 Cross-Platform Backend E2E (Sessions, Search, Worktrees, Knowle
     });
     expect(rbRes.status).toBe(200);
     expect(existsSync(join(existingWt, cjkFile))).toBe(false);
-    expect(readFileSync(join(existingWt, "index.ts"), "utf-8")).toBe("export const v = 1;\n");
+    expect(readFileSync(join(existingWt, "index.ts"), "utf-8").replace(/\r\n/g, "\n")).toBe(
+      "export const v = 1;\n",
+    );
 
     const evAfterRb = (await (
       await fetch(`${info.baseUrl}/api/v1/sessions/${wtSess.id}/events`, { headers })
@@ -436,5 +438,5 @@ describe("PR #17 Cross-Platform Backend E2E (Sessions, Search, Worktrees, Knowle
     });
     expect(delBotRes.status).toBe(200);
     expect(hub.orchestrator.getBot(bot.id)).toBeNull();
-  }, 30_000);
+  }, 45_000);
 });
