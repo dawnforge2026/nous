@@ -51,9 +51,11 @@ import {
 } from "../lib/api.js";
 import { copyTextToClipboard, macDragRegionProps } from "../lib/platform.js";
 import {
+  filterActiveFoldedChains,
   foldRolloverChains,
   getSessionStatusMeta,
   stripMarkdownSummary,
+  type FoldedSessionChain,
 } from "../lib/rollover-chains.js";
 import { BotKnowledgeEditor } from "../components/BotKnowledgeEditor.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
@@ -285,7 +287,6 @@ export function BotHubView({
   onRefresh,
 }: BotHubViewProps) {
   const confirm = useConfirm();
-  // macDragRegionProps attaches data-tauri-drag-region ONLY on macOS Overlay titlebar (never on Windows).
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
 
   const knowledgeDirtyRef = useRef(false);
@@ -558,9 +559,21 @@ export function BotHubView({
   const activeSessions = useMemo(() => allBotSessions.filter((s) => !s.archived), [allBotSessions]);
   const archivedSessions = useMemo(() => allBotSessions.filter((s) => s.archived), [allBotSessions]);
 
-  // Fold rollover chains [S1 -> S2 -> ... -> Sk] into 1 logical session item (PR-A-P0-3)
-  const foldedActiveChains = useMemo(() => foldRolloverChains(activeSessions), [activeSessions]);
+  // Fold rollover chains [S1 -> S2 -> ... -> Sk] into 1 logical session item & drop orphaned closed predecessors (PR-A-P0-3 / FE-P1-5)
+  const foldedActiveChains = useMemo(
+    () => filterActiveFoldedChains(foldRolloverChains(activeSessions)),
+    [activeSessions],
+  );
   const foldedAllChains = useMemo(() => foldRolloverChains(allBotSessions), [allBotSessions]);
+  const fullChainIdsBySessionId = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const chain of foldedAllChains) {
+      for (const id of chain.allIds) {
+        map.set(id, chain.allIds);
+      }
+    }
+    return map;
+  }, [foldedAllChains]);
   const visibleChains = showArchived ? foldedAllChains : foldedActiveChains;
 
   const botCrons = useMemo(() => cronJobs.filter((j) => j.botId === bot.id), [cronJobs, bot.id]);
@@ -743,35 +756,90 @@ export function BotHubView({
     }
   }
 
-  async function handleToggleArchiveSession(e: React.MouseEvent, sess: SessionSummary) {
+  async function handleToggleArchiveSession(
+    e: React.MouseEvent,
+    chain: FoldedSessionChain<SessionSummary>,
+  ) {
     e.stopPropagation();
+    const sess = chain.latest;
+    const nextArchived = !sess.archived;
+    const rawIds = fullChainIdsBySessionId.get(sess.id) ?? chain.allIds;
+    const targetIds = [...new Set(rawIds.length > 0 ? rawIds : [sess.id])];
     try {
-      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(sess.id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ archived: !sess.archived }),
-      });
-      toast.success(sess.archived ? "已恢复会话" : "已归档会话");
+      const results = await Promise.allSettled(
+        targetIds.map((id) =>
+          hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ archived: nextArchived }),
+          }),
+        ),
+      );
+      const failures = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+      if (failures.length === targetIds.length) {
+        throw failures[0]!.reason;
+      }
+      if (failures.length > 0) {
+        toast.warning(
+          nextArchived
+            ? `已归档 ${targetIds.length - failures.length}/${targetIds.length} 段会话`
+            : `已恢复 ${targetIds.length - failures.length}/${targetIds.length} 段会话`,
+        );
+      } else {
+        const suffix = targetIds.length > 1 ? `（共 ${targetIds.length} 段滚新历史）` : "";
+        toast.success(nextArchived ? `已归档会话${suffix}` : `已恢复会话${suffix}`);
+      }
       onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "归档操作失败");
     }
   }
 
-  async function handleDeleteSession(e: React.MouseEvent, sess: SessionSummary) {
+  async function handleDeleteSession(
+    e: React.MouseEvent,
+    chain: FoldedSessionChain<SessionSummary>,
+  ) {
     e.stopPropagation();
+    const sess = chain.latest;
+    const rawIds = fullChainIdsBySessionId.get(sess.id) ?? chain.allIds;
+    const targetIds = [...new Set(rawIds.length > 0 ? rawIds : [sess.id])];
     const ok = await confirm({
-      title: "永久删除该会话？",
-      description: "将从 Hub 数据库删除此会话及其消息历史（不会删除代码仓库文件）。此操作不可撤销。",
+      title:
+        targetIds.length > 1
+          ? `永久删除该会话（含 ${targetIds.length} 段滚新历史）？`
+          : "永久删除该会话？",
+      description:
+        targetIds.length > 1
+          ? "将从 Hub 数据库级联删除该滚新链的全部历史分段及其消息记录（不会删除代码仓库文件）。此操作不可撤销。"
+          : "将从 Hub 数据库删除此会话及其消息历史（不会删除代码仓库文件）。此操作不可撤销。",
       detail: `${getSessionDisplayTitle(sess, bot.name)} (${sess.id})`,
       confirmLabel: "确认删除",
       variant: "danger",
     });
     if (!ok) return;
     try {
-      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(sess.id)}`, {
-        method: "DELETE",
-      });
-      toast.success("已删除会话");
+      // Delete tail-to-root so successor pointers clear cleanly without resurrecting prior segments
+      let deletedCount = 0;
+      let lastError: unknown = null;
+      for (const id of [...targetIds].reverse()) {
+        try {
+          await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(id)}`, {
+            method: "DELETE",
+          });
+          deletedCount += 1;
+        } catch (err) {
+          lastError = err;
+        }
+      }
+      if (deletedCount === 0 && lastError) {
+        throw lastError;
+      }
+      if (deletedCount < targetIds.length) {
+        toast.warning(`已删除 ${deletedCount}/${targetIds.length} 段会话`);
+      } else {
+        toast.success(
+          targetIds.length > 1 ? `已删除会话（共 ${targetIds.length} 段滚新历史）` : "已删除会话",
+        );
+      }
       onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "删除会话失败");
@@ -1020,7 +1088,7 @@ export function BotHubView({
 
   return (
     <div style={{ height: "100%", display: "flex", flexDirection: "column", minWidth: 0 }}>
-      {/* Unified 48px .nous-topbar aligned with sidebar 48px divider (PR-C-1, PR-A-P0-6) */}
+      {/* Unified 48px .nous-topbar aligned with sidebar 48px divider (PR-C-1, PR-A-P0-6, FE-P1-3) */}
       <header
         className="nous-topbar"
         {...dragProps}
@@ -1030,17 +1098,7 @@ export function BotHubView({
           flexWrap: "nowrap",
         }}
       >
-        <div
-          {...dragProps}
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            minWidth: 0,
-            flex: 1,
-            height: "100%",
-          }}
-        >
+        <div {...dragProps} className="nous-topbar-title-block">
           <div
             style={{
               width: 26,
@@ -1060,35 +1118,28 @@ export function BotHubView({
           </div>
           <h1
             {...dragProps}
+            className="nous-topbar-title"
             title={bot.name}
-            style={{
-              margin: 0,
-              fontSize: "var(--font-size-md)",
-              fontWeight: 650,
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-              minWidth: 0,
-            }}
+            style={{ fontSize: "var(--font-size-md)", fontWeight: 650 }}
           >
             {bot.name}
           </h1>
           <span
-            className={`ui-badge ${botNode?.status === "online" ? "ui-badge-ok" : "ui-badge-danger"}`}
+            className={`ui-badge ${botNode?.status === "online" ? "ui-badge-ok" : "ui-badge-danger"} nous-topbar-secondary-badge`}
             style={{ flexShrink: 0 }}
           >
             <span className={`status-dot ${botNode?.status === "online" ? "online" : "offline"}`} />
             <span>{botNode ? formatNodeDisplay(botNode) : bot.defaultNodeId}</span>
           </span>
           <span
-            className={`ui-badge mono ${formatPermissionBadge(bot.permissionPolicy).level === "L0" ? "ui-badge-warn" : ""}`}
+            className={`ui-badge mono ${formatPermissionBadge(bot.permissionPolicy).level === "L0" ? "ui-badge-warn" : ""} nous-topbar-secondary-badge`}
             style={{ flexShrink: 0 }}
             title={formatPermissionBadge(bot.permissionPolicy).fullLabel}
           >
             {formatPermissionBadge(bot.permissionPolicy).shortLabel}
           </span>
           <span
-            className="mono"
+            className="mono nous-topbar-secondary-badge"
             title={`${bot.defaultProvider} / ${bot.defaultModel} · ${bot.defaultEffort}`}
             style={{
               fontSize: 11.5,
@@ -1102,39 +1153,54 @@ export function BotHubView({
           >
             {bot.defaultProvider}/{bot.defaultModel}
           </span>
-          <div {...dragProps} style={{ flex: "1 1 0px", alignSelf: "stretch" }} />
+          <div {...dragProps} className="nous-topbar-drag-spacer" />
         </div>
 
         {/* Non-wrapping header action buttons so `+ 新建会话` NEVER drops to a second row */}
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 6,
-            flexShrink: 0,
-            flexWrap: "nowrap",
-          }}
-        >
+        <div className="nous-topbar-actions">
           <button
             type="button"
             className="ui-btn ui-btn-sm"
             onClick={openPromptPreview}
             title="编译后完整 System Prompt 预览 (L1 SOUL + L2 INVARIANTS + L3 Skill 索引)"
+            aria-label="System Prompt 预览"
           >
             <FileCode2 size={13} />
-            <span>System Prompt 预览</span>
+            <span className="nous-topbar-btn-label">System Prompt 预览</span>
           </button>
           <button
             type="button"
             className="ui-btn ui-btn-primary ui-btn-sm"
             disabled={creatingSession}
             onClick={() => void handleStartChat()}
+            title="新建会话"
+            aria-label="新建会话"
           >
             <Plus size={14} />
-            <span>{creatingSession ? "创建中..." : "新建会话"}</span>
+            <span className="nous-topbar-btn-label">{creatingSession ? "创建中..." : "新建会话"}</span>
           </button>
         </div>
       </header>
+
+      {/* Mobile-only compact meta strip for node, permission & model badges (<= 640px) */}
+      <div className="nous-mobile-meta-strip">
+        <span className={`ui-badge ${botNode?.status === "online" ? "ui-badge-ok" : "ui-badge-danger"}`}>
+          <span className={`status-dot ${botNode?.status === "online" ? "online" : "offline"}`} />
+          <span>{botNode ? formatNodeDisplay(botNode) : bot.defaultNodeId}</span>
+        </span>
+        <span
+          className={`ui-badge mono ${formatPermissionBadge(bot.permissionPolicy).level === "L0" ? "ui-badge-warn" : ""}`}
+          title={formatPermissionBadge(bot.permissionPolicy).fullLabel}
+        >
+          {formatPermissionBadge(bot.permissionPolicy).shortLabel}
+        </span>
+        <span
+          className="ui-badge mono"
+          title={`${bot.defaultProvider} / ${bot.defaultModel} · ${bot.defaultEffort}`}
+        >
+          {bot.defaultProvider}/{bot.defaultModel}
+        </span>
+      </div>
 
       {/* Compact Sub-header with optional Bot Description + Smooth Horizontal-Scroll Radix Tabs */}
       <div
@@ -1375,7 +1441,7 @@ export function BotHubView({
                       <button
                         type="button"
                         className="ui-btn ui-btn-ghost ui-btn-xs"
-                        onClick={(e) => void handleToggleArchiveSession(e, sess)}
+                        onClick={(e) => void handleToggleArchiveSession(e, chain)}
                         title={sess.archived ? "恢复归档会话" : "归档会话"}
                         aria-label={sess.archived ? "恢复归档会话" : "归档会话"}
                       >
@@ -1384,7 +1450,7 @@ export function BotHubView({
                       <button
                         type="button"
                         className="ui-btn ui-btn-danger-ghost ui-btn-xs"
-                        onClick={(e) => void handleDeleteSession(e, sess)}
+                        onClick={(e) => void handleDeleteSession(e, chain)}
                         title="删除会话"
                         aria-label="删除会话"
                       >

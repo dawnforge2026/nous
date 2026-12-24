@@ -534,8 +534,14 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
                     placeholder="如：接口协议草案"
                     value={docTitleInput}
                     onChange={(e) => setDocTitleInput(e.target.value)}
+                    aria-invalid={!isArchived && docTitleInput.trim().length === 0}
                     required
                   />
+                  {!isArchived && docTitleInput.trim().length === 0 && (
+                    <div style={{ fontSize: 11, color: "var(--status-warn)", marginTop: 3 }}>
+                      请先填写文档标题后再保存
+                    </div>
+                  )}
                 </div>
                 <div>
                   <label style={{ display: "block", fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
@@ -611,12 +617,15 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
               </div>
 
               {!isArchived && (
-                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <span style={{ fontSize: 11.5, color: "var(--status-warn)" }}>
+                    {docTitleInput.trim().length === 0 ? "需填写文档标题后才可保存。" : ""}
+                  </span>
                   <button
                     type="submit"
                     className="ui-btn ui-btn-primary ui-btn-sm"
-                    disabled={savingDoc || isOverLimit || (!creatingNewDoc && !docDirty)}
-                    title={`保存按需文档 (${formatShortcut("S")})`}
+                    disabled={savingDoc || isOverLimit || docTitleInput.trim().length === 0 || (!creatingNewDoc && !docDirty)}
+                    title={docTitleInput.trim().length === 0 ? "请先填写文档标题" : `保存按需文档 (${formatShortcut("S")})`}
                   >
                     <Save size={13} />
                     <span>{savingDoc ? "保存中..." : "保存文档"}</span>

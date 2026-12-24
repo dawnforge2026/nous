@@ -61,6 +61,13 @@ export function localizeConnectError(
   const msg = raw?.trim();
   if (!msg) return null;
   if (
+    /valid\s+hub\s+api\s+bearer\s+token|bearer\s+token\s+or\s+session\s+cookie\s+required|session\s+cookie\s+required/i.test(
+      msg,
+    )
+  ) {
+    return "当前 Hub 已启用 Token 保护，请输入 NOUS_API_TOKEN 或一键使用本机 Profile 登录。";
+  }
+  if (
     /\b401\b|unauthorized|invalid\s+(?:api\s+)?token|bad\s+credentials|authentication\s+required|auth\s+failed|token\s+expired|missing\s+(?:api\s+)?token/i.test(
       msg,
     )
@@ -101,7 +108,6 @@ export function ConnectHubScreen({
   onRemoveSavedHub,
 }: ConnectHubScreenProps) {
   const effectiveMacOverlay = isMacOverlay ?? (isDesktop && isMacOS());
-  // macDragRegionProps attaches data-tauri-drag-region ONLY on macOS Overlay titlebar (never on Windows).
   const dragProps = macDragRegionProps(effectiveMacOverlay);
   const storeName = credentialStoreName();
 

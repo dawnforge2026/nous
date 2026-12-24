@@ -614,6 +614,18 @@ export function buildCli(): Command {
       );
     });
   nodesCmd
+    .command("dismiss-offline <nodeId>")
+    .description("Dismiss an offline node alert from the Needs You inbox until it reconnects and goes offline again")
+    .action(async (nodeId: string) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/dismiss-offline`, {
+          method: "POST",
+        }),
+        g.json,
+      );
+    });
+  nodesCmd
     .command("files-tree")
     .description("List read-only directory entries inside a repository on a connected node")
     .requiredOption("--node <nodeId>")

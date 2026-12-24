@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import * as Popover from "@radix-ui/react-popover";
+import hljs from "highlight.js/lib/core";
+import hljsBash from "highlight.js/lib/languages/bash";
+import hljsJavascript from "highlight.js/lib/languages/javascript";
+import hljsJson from "highlight.js/lib/languages/json";
+import hljsPowershell from "highlight.js/lib/languages/powershell";
+import hljsPython from "highlight.js/lib/languages/python";
+import hljsSql from "highlight.js/lib/languages/sql";
+import hljsTypescript from "highlight.js/lib/languages/typescript";
 import { toast } from "sonner";
 import {
   ArrowDown,
@@ -102,6 +110,14 @@ import { MarkdownRenderer } from "./MarkdownRenderer.js";
 import type { InspectorDiffMode, InspectorTab } from "./RightInspector.js";
 import { SessionPlanBar } from "./SessionPlanBar.js";
 
+hljs.registerLanguage("bash", hljsBash);
+hljs.registerLanguage("json", hljsJson);
+hljs.registerLanguage("powershell", hljsPowershell);
+hljs.registerLanguage("sql", hljsSql);
+hljs.registerLanguage("python", hljsPython);
+hljs.registerLanguage("javascript", hljsJavascript);
+hljs.registerLanguage("typescript", hljsTypescript);
+
 export interface InspectorOpenContext {
   fromRef?: string;
   toRef?: string;
@@ -139,6 +155,10 @@ export interface ConversationStageProps {
   liveText: string;
   liveThinking: string;
   eventTick: number;
+  /** Session ID associated with the latest durable WS `eventTick` (isolates reloads to active session — FE-P1-1). */
+  lastEventSessionId?: string | null;
+  /** Incremented ONLY when `/ws/ui` reconnects after a disconnect (FE-P1-1). */
+  reconnectTick?: number;
   highlightTurnIndex?: number | null;
   /** Optional left clearance (px) for macOS Overlay traffic lights when sidebar is collapsed. */
   topBarLeftInset?: number;
@@ -172,6 +192,70 @@ export interface ConversationStageProps {
   onRefresh: () => void;
   onOpenInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
   onCreateNewSessionForBot: (botId: string) => void;
+}
+
+/**
+ * Pure decision helper determining whether `<ConversationStage>` should issue
+ * `GET /api/v1/sessions/:id/events?tail=300` (FE-P1-1).
+ * Eliminates idle 10s polling storms when only node heartbeats or other sessions fire.
+ */
+export function shouldReloadConversationEvents(opts: {
+  targetChanged: boolean;
+  eventTickChanged: boolean;
+  reconnectTickChanged: boolean;
+  activeStreamSessionId: string;
+  lastEventSessionId?: string | null;
+}): boolean {
+  if (opts.targetChanged) return true;
+  if (opts.reconnectTickChanged) return true;
+  if (!opts.eventTickChanged) return false;
+  if (opts.lastEventSessionId !== undefined) {
+    return opts.lastEventSessionId === opts.activeStreamSessionId;
+  }
+  return true;
+}
+
+/**
+ * Filters `childSessions` for inline「跨机委派」cards so rollover successors belonging to the
+ * SAME rollover chain (`rolledOverTo`, `rolloverSegments`, `chainGenerationIds`, `edgeKind === "rollover"`,
+ * or shared `logicalLaneId`) are NEVER mislabelled as cross-machine delegations (FE-P1-5).
+ */
+export function filterDelegationChildSessions(
+  childSessions: readonly SessionSummary[],
+  opts: {
+    session: Pick<SessionSummary, "id" | "rolledOverTo" | "logicalLaneId">;
+    activeStreamSessionId?: string;
+    rolloverSegments?: readonly Pick<SessionSummary, "id" | "rolledOverTo" | "logicalLaneId">[];
+    chainGenerationIds?: readonly string[];
+  },
+): SessionSummary[] {
+  const excludedIds = new Set<string>([opts.session.id]);
+  if (opts.activeStreamSessionId) excludedIds.add(opts.activeStreamSessionId);
+  const directNext = opts.session.rolledOverTo?.trim();
+  if (directNext) excludedIds.add(directNext);
+
+  const laneIds = new Set<string>();
+  const primaryLane = opts.session.logicalLaneId?.trim();
+  if (primaryLane) laneIds.add(primaryLane);
+
+  for (const seg of opts.rolloverSegments ?? []) {
+    if (seg.id) excludedIds.add(seg.id);
+    const segNext = seg.rolledOverTo?.trim();
+    if (segNext) excludedIds.add(segNext);
+    const segLane = seg.logicalLaneId?.trim();
+    if (segLane) laneIds.add(segLane);
+  }
+  for (const gid of opts.chainGenerationIds ?? []) {
+    if (gid) excludedIds.add(gid);
+  }
+
+  return childSessions.filter((child) => {
+    if (excludedIds.has(child.id)) return false;
+    if (child.edgeKind === "rollover") return false;
+    const childLane = child.logicalLaneId?.trim();
+    if (childLane && laneIds.has(childLane)) return false;
+    return true;
+  });
 }
 
 interface PendingAttachment {
@@ -735,8 +819,17 @@ function truncateMarkdownSafely(
 const HEARTBEAT_STATUS_RE = /^(?:progress|heartbeat|running|working|status_update|pending|in_progress)$/i;
 const HEARTBEAT_LINE_RE =
   /^(?:[-*]\s*)?(?:\[(?:进度|心跳|progress|heartbeat|状态更新|中间汇报)\]|\[\d{2}:\d{2}(?::\d{2})?\]\s*(?:进度|心跳|状态|正在|已耗时)|(?:进度更新|过程心跳|心跳日志)\s*[:：]|(?:⏱|⏳)\s*)/i;
+const CHINESE_PROGRESS_LINE_RE =
+  /^\s*(?:[-*]\s*)?(?:正在|已开始|等待|拉取中|编译中|执行中|排查中|同步中|检查中)/;
+const CHINESE_PROGRESS_MAX_LEN = 120;
 
-interface GroupedChildReport {
+function isChineseProgressLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.length >= CHINESE_PROGRESS_MAX_LEN) return false;
+  return CHINESE_PROGRESS_LINE_RE.test(line);
+}
+
+export interface GroupedChildReport {
   key: string;
   eventId: string;
   botName: string;
@@ -747,20 +840,40 @@ interface GroupedChildReport {
   createdAt?: number;
 }
 
-function extractBodyHeartbeats(body: string): { finalBody: string; heartbeats: string[] } {
+interface ParsedBodyBlock {
+  lines: string[];
+  isCodeFence: boolean;
+  isHeading: boolean;
+}
+
+export function extractBodyHeartbeats(body: string): { finalBody: string; heartbeats: string[] } {
   const normalized = body.replace(/\r\n/g, "\n").trim();
   if (!normalized) return { finalBody: "", heartbeats: [] };
 
-  const lines = normalized.split("\n");
+  // Pass 1: Extract explicit heartbeat sections & tagged progress lines (fence-aware)
+  const rawLines = normalized.split("\n");
   const heartbeats: string[] = [];
-  const kept: string[] = [];
+  const pass1Lines: string[] = [];
   let inCodeFence = false;
+  let openFenceChar: "`" | "~" | null = null;
+  let openFenceLen = 0;
   let inHeartbeatSection = false;
 
-  for (const line of lines) {
+  for (const line of rawLines) {
     const trimmed = line.trim();
-    if (/^(`{3,}|~{3,})/.test(trimmed)) {
-      inCodeFence = !inCodeFence;
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      const ch = marker[0] as "`" | "~";
+      if (!inCodeFence) {
+        inCodeFence = true;
+        openFenceChar = ch;
+        openFenceLen = marker.length;
+      } else if (ch === openFenceChar && marker.length >= openFenceLen && trimmed === marker) {
+        inCodeFence = false;
+        openFenceChar = null;
+        openFenceLen = 0;
+      }
     }
     if (!inCodeFence) {
       if (/^#{1,4}\s*(?:过程心跳|心跳日志|过程日志|中间进度|progress\s+log)/i.test(trimmed)) {
@@ -779,10 +892,142 @@ function extractBodyHeartbeats(body: string): { finalBody: string; heartbeats: s
         continue;
       }
     }
-    kept.push(line);
+    pass1Lines.push(line);
   }
 
-  const finalBody = kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  // Pass 2: Partition remaining content into fence-aware blocks and fold Chinese progress lines / blocks
+  // when followed by subsequent paragraphs or conclusions (FE-P1-5).
+  const blocks: ParsedBodyBlock[] = [];
+  let currLines: string[] = [];
+  let currIsCode = false;
+  let blockFenceChar: "`" | "~" | null = null;
+  let blockFenceLen = 0;
+
+  const flushBlock = () => {
+    if (currLines.length === 0) return;
+    const firstNonEmpty = currLines.find((l) => l.trim().length > 0)?.trim() ?? "";
+    blocks.push({
+      lines: currLines,
+      isCodeFence: currIsCode,
+      isHeading: !currIsCode && /^#{1,6}\s+/.test(firstNonEmpty),
+    });
+    currLines = [];
+    currIsCode = false;
+  };
+
+  for (const line of pass1Lines) {
+    const trimmed = line.trim();
+    if (blockFenceChar !== null) {
+      currLines.push(line);
+      const closeMatch = /^(`{3,}|~{3,})$/.exec(trimmed);
+      if (closeMatch && closeMatch[1]![0] === blockFenceChar && closeMatch[1]!.length >= blockFenceLen) {
+        blockFenceChar = null;
+        blockFenceLen = 0;
+        flushBlock();
+      }
+      continue;
+    }
+
+    const openMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (openMatch) {
+      flushBlock();
+      currIsCode = true;
+      blockFenceChar = openMatch[1]![0] as "`" | "~";
+      blockFenceLen = openMatch[1]!.length;
+      currLines.push(line);
+      continue;
+    }
+
+    if (!trimmed || /^[-*_]{3,}$/.test(trimmed)) {
+      flushBlock();
+      continue;
+    }
+
+    if (/^#{1,6}\s+/.test(trimmed)) {
+      flushBlock();
+      currLines.push(line);
+      continue;
+    }
+
+    currLines.push(line);
+  }
+  flushBlock();
+
+  const keptBlocks: ParsedBodyBlock[] = [];
+  let seenHeading = false;
+
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i]!;
+    const hasFollowingBlock = i < blocks.length - 1;
+    const nonEmptyLines = block.lines.filter((l) => l.trim().length > 0);
+
+    if (!block.isCodeFence && !block.isHeading && !seenHeading && nonEmptyLines.length > 0) {
+      const allLinesAreChineseProgress = nonEmptyLines.every((l) => isChineseProgressLine(l));
+
+      if (allLinesAreChineseProgress) {
+        if (hasFollowingBlock) {
+          for (const l of nonEmptyLines) {
+            heartbeats.push(l.trim());
+          }
+          continue;
+        }
+        // Sole/final block consisting purely of multiple Chinese progress lines: keep last as preview
+        if (nonEmptyLines.length > 1) {
+          for (let j = 0; j < nonEmptyLines.length - 1; j++) {
+            heartbeats.push(nonEmptyLines[j]!.trim());
+          }
+          keptBlocks.push({
+            lines: [nonEmptyLines[nonEmptyLines.length - 1]!],
+            isCodeFence: false,
+            isHeading: false,
+          });
+          continue;
+        }
+      } else if (
+        hasFollowingBlock &&
+        nonEmptyLines.length <= 3 &&
+        isChineseProgressLine(nonEmptyLines[0]!) &&
+        nonEmptyLines.every((l) => l.trim().length < CHINESE_PROGRESS_MAX_LEN)
+      ) {
+        // Short multi-line progress update block preceding a later block/conclusion
+        heartbeats.push(nonEmptyLines.map((l) => l.trim()).join(" "));
+        continue;
+      } else {
+        // Leading contiguous Chinese progress lines directly followed by conclusion lines in the same block
+        let leadCount = 0;
+        while (leadCount < block.lines.length && isChineseProgressLine(block.lines[leadCount]!)) {
+          leadCount += 1;
+        }
+        if (leadCount > 0 && leadCount < block.lines.length) {
+          for (let j = 0; j < leadCount; j++) {
+            heartbeats.push(block.lines[j]!.trim());
+          }
+          const tailLines = block.lines.slice(leadCount);
+          const firstTail = tailLines.find((l) => l.trim().length > 0)?.trim() ?? "";
+          const tailIsHeading = /^#{1,6}\s+/.test(firstTail);
+          if (tailIsHeading) seenHeading = true;
+          keptBlocks.push({
+            lines: tailLines,
+            isCodeFence: false,
+            isHeading: tailIsHeading,
+          });
+          continue;
+        }
+      }
+    }
+
+    if (block.isHeading) {
+      seenHeading = true;
+    }
+    keptBlocks.push(block);
+  }
+
+  const finalBody = keptBlocks
+    .map((b) => b.lines.join("\n"))
+    .join("\n\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
   // Never drop everything if the entire body consisted only of heartbeat lines
   if (!finalBody && heartbeats.length > 0) {
     return { finalBody: heartbeats[heartbeats.length - 1]!, heartbeats: heartbeats.slice(0, -1) };
@@ -790,7 +1035,7 @@ function extractBodyHeartbeats(body: string): { finalBody: string; heartbeats: s
   return { finalBody, heartbeats };
 }
 
-function groupChildReportsForTurn(
+export function groupChildReportsForTurn(
   reports: Array<Pick<TurnChildReportItem, "botName" | "childSessionId" | "status" | "body" | "eventId"> & { createdAt?: number }>,
 ): GroupedChildReport[] {
   const groups = new Map<string, GroupedChildReport & { hasFinal: boolean }>();
@@ -798,7 +1043,7 @@ function groupChildReportsForTurn(
 
   for (let i = 0; i < reports.length; i++) {
     const rep = reports[i]!;
-    const key = rep.childSessionId ? `sess:${rep.childSessionId}` : `bot:${rep.botName}:${i}`;
+    const key = rep.childSessionId ? `sess:${rep.childSessionId}` : `bot:${rep.botName}`;
     const isHeartbeatStatus = Boolean(rep.status && HEARTBEAT_STATUS_RE.test(rep.status.trim()));
     const extracted = extractBodyHeartbeats(rep.body || "");
 
@@ -1234,10 +1479,107 @@ function CollapsibleUserMessageBody({
   );
 }
 
+export interface HighlightedCodeToken {
+  text: string;
+  className?: string;
+}
+
+function decodeHljsHtmlEntities(text: string): string {
+  return text.replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|(amp|lt|gt|quot|apos));/g, (m, hex, dec, named) => {
+    if (hex) return String.fromCodePoint(parseInt(hex, 16));
+    if (dec) return String.fromCodePoint(parseInt(dec, 10));
+    if (named === "amp") return "&";
+    if (named === "lt") return "<";
+    if (named === "gt") return ">";
+    if (named === "quot") return '"';
+    if (named === "apos") return "'";
+    return m;
+  });
+}
+
+function inferApprovalCommandLanguage(rawCmd: string, toolName?: string): string {
+  const trimmed = rawCmd.trim();
+  const lowerTool = (toolName ?? "").toLowerCase();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    return "json";
+  }
+  if (
+    /powershell|pwsh/i.test(lowerTool) ||
+    /(?:^|\s)(?:pwsh|powershell(?:\.exe)?|Get-|Set-|Remove-Item|Invoke-)/m.test(trimmed)
+  ) {
+    return "powershell";
+  }
+  if (/^\s*(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|WITH)\b/i.test(trimmed)) {
+    return "sql";
+  }
+  if (
+    /^\s*(?:#!.*python|import\s+\w+|from\s+\w+\s+import|def\s+\w+\s*\()/m.test(trimmed)
+  ) {
+    return "python";
+  }
+  if (/^\s*(?:const|let|var|function|import\s+.*from|export\s+)/m.test(trimmed)) {
+    return "typescript";
+  }
+  return "bash";
+}
+
 /**
- * Structured L2 Approval Card (PR-B-3 #5):
+ * Syntax-highlights an L2 approval command block via `highlight.js` and converts the HTML output
+ * into per-line React token arrays (ZERO `dangerouslySetInnerHTML`, strict line-count parity).
+ */
+export function highlightApprovalCommandLines(
+  rawCmd: string,
+  toolName?: string,
+): HighlightedCodeToken[][] {
+  if (!rawCmd) return [];
+  const rawLines = rawCmd.split("\n");
+  const plainFallback = (): HighlightedCodeToken[][] =>
+    rawLines.map((line) => (line ? [{ text: line }] : []));
+
+  if (rawCmd.length > 20_000 || rawLines.length > 400) {
+    return plainFallback();
+  }
+
+  try {
+    const language = inferApprovalCommandLanguage(rawCmd, toolName);
+    const highlightedHtml = hljs.highlight(rawCmd, { language, ignoreIllegals: true }).value;
+    const tokenRe = /<span\s+class="([^"]*)">|<\/span>|([^<]+)/g;
+    const classStack: string[] = [];
+    const lines: HighlightedCodeToken[][] = [[]];
+    let match: RegExpExecArray | null;
+
+    while ((match = tokenRe.exec(highlightedHtml)) !== null) {
+      if (match[1] !== undefined) {
+        const safeClass = match[1].replace(/[^a-zA-Z0-9 _-]/g, "").trim();
+        classStack.push(safeClass);
+      } else if (match[0] === "</span>") {
+        classStack.pop();
+      } else if (match[2] !== undefined) {
+        const decoded = decodeHljsHtmlEntities(match[2]);
+        const activeClass = classStack.length > 0 ? classStack[classStack.length - 1] : "";
+        const parts = decoded.split("\n");
+        for (let i = 0; i < parts.length; i++) {
+          if (i > 0) lines.push([]);
+          const part = parts[i]!;
+          if (part.length > 0) {
+            lines[lines.length - 1]!.push(
+              activeClass ? { text: part, className: activeClass } : { text: part },
+            );
+          }
+        }
+      }
+    }
+
+    return lines.length === rawLines.length ? lines : plainFallback();
+  } catch {
+    return plainFallback();
+  }
+}
+
+/**
+ * Structured L2 Approval Card (PR-B-3 #5, P2):
  * - Clear Chinese summary + `matchedRule` badge
- * - Monospace command viewer (collapsible > 10 lines) highlighting `matchedSnippet` line with `▶`
+ * - Syntax-highlighted monospace command viewer (collapsible > 10 lines) highlighting `matchedSnippet` line with `▶`
  * - Zero duplicate bottom `commandPreview`
  */
 function StructuredApprovalCard({
@@ -1260,7 +1602,7 @@ function StructuredApprovalCard({
           ? "已拒绝"
           : approval.resolvedDecision;
 
-  const { summaryText, commandLines, matchedLineSet, firstMatchedIdx } = useMemo(() => {
+  const { summaryText, commandLines, highlightedLines, matchedLineSet, firstMatchedIdx } = useMemo(() => {
     const rawCmd = (approval.commandPreview ?? approval.matchedSnippet ?? "").replace(/\r\n/g, "\n").trim();
     let cleanSummary = (approval.summary ?? "").replace(/\r\n/g, "\n").trim();
 
@@ -1282,6 +1624,7 @@ function StructuredApprovalCard({
     }
 
     const lines = rawCmd ? rawCmd.split("\n") : [];
+    const highlighted = rawCmd ? highlightApprovalCommandLines(rawCmd, approval.toolName) : [];
     const snippet = (approval.matchedSnippet ?? "").trim();
     const matched = new Set<number>();
     if (snippet && lines.length > 0) {
@@ -1301,6 +1644,7 @@ function StructuredApprovalCard({
     return {
       summaryText: cleanSummary,
       commandLines: lines,
+      highlightedLines: highlighted,
       matchedLineSet: matched,
       firstMatchedIdx: firstMatched,
     };
@@ -1396,17 +1740,19 @@ function StructuredApprovalCard({
             </div>
           )}
           <div
-            className="mono"
+            className="mono hljs"
             style={{
               padding: "6px 0",
               fontSize: 12,
               lineHeight: 1.55,
               overflowX: "auto",
+              background: "transparent",
             }}
           >
             {commandLines.slice(visibleRange.start, visibleRange.end).map((line, offset) => {
               const lineIdx = visibleRange.start + offset;
               const isHit = matchedLineSet.has(lineIdx);
+              const tokens = highlightedLines[lineIdx];
               return (
                 <div
                   key={lineIdx}
@@ -1448,12 +1794,22 @@ function StructuredApprovalCard({
                     style={{
                       whiteSpace: "pre-wrap",
                       wordBreak: "break-all",
-                      color: isHit ? "var(--text-primary)" : "var(--text-secondary)",
+                      color: isHit ? "var(--text-primary)" : "var(--hljs-text, var(--text-secondary))",
                       fontWeight: isHit ? 600 : 400,
                       flex: 1,
                     }}
                   >
-                    {line || " "}
+                    {tokens && tokens.length > 0
+                      ? tokens.map((tok, tokIdx) =>
+                          tok.className ? (
+                            <span key={tokIdx} className={tok.className}>
+                              {tok.text}
+                            </span>
+                          ) : (
+                            tok.text
+                          ),
+                        )
+                      : line || " "}
                   </span>
                 </div>
               );
@@ -1830,6 +2186,8 @@ export function ConversationStage({
   liveText,
   liveThinking,
   eventTick,
+  lastEventSessionId,
+  reconnectTick,
   highlightTurnIndex = null,
   topBarLeftInset = 0,
   isMacOverlay = false,
@@ -1936,8 +2294,8 @@ export function ConversationStage({
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
   const [flashedTurn, setFlashedTurn] = useState<number | null>(null);
 
-  // Workstream attachment popover state
-  const [wsPopoverOpen, setWsPopoverOpen] = useState(false);
+  // Workstream attachment dialog state (controlled Radix Dialog working cleanly on desktop & 390x844 mobile — FE-P1-2)
+  const [workstreamModalOpen, setWorkstreamModalOpen] = useState(false);
   const [wsDraftId, setWsDraftId] = useState(session.workstreamId ?? "");
   const [wsDraftStageTag, setWsDraftStageTag] = useState(session.stageTag ?? "");
   const [wsDraftContextMode, setWsDraftContextMode] = useState<SessionContextMode>(
@@ -1945,6 +2303,14 @@ export function ConversationStage({
   );
   const [wsIncludeSubtree, setWsIncludeSubtree] = useState(true);
   const [savingWsLink, setSavingWsLink] = useState(false);
+
+  const openWorkstreamModal = useCallback(() => {
+    setWsDraftId(session.workstreamId ?? "");
+    setWsDraftStageTag(session.stageTag ?? "");
+    setWsDraftContextMode(session.contextMode ?? "standard");
+    setWsIncludeSubtree(true);
+    setWorkstreamModalOpen(true);
+  }, [session.workstreamId, session.stageTag, session.contextMode]);
 
   // Inline Edit-from-Here state
   const [editingTurn, setEditingTurn] = useState<{ turnIndex: number; text: string } | null>(null);
@@ -2392,13 +2758,57 @@ export function ConversationStage({
     return priorChainGenerations.filter((g) => !loadedIds.has(g.sessionId));
   }, [priorChainGenerations, loadedPriorSegments]);
 
-  // Load durable events for active stream session (preserving any earlier paginated pages across eventTick refreshes)
+  // Scoped durable events reload for active stream session (FE-P1-1):
+  // ONLY refetches on target switch, matching `lastEventSessionId === activeStreamSessionId`, or WS `reconnectTick`.
+  const eventsFetchAbortRef = useRef<AbortController | null>(null);
+  const lastFetchedTargetRef = useRef<{ hubUrl: string; sessionId: string } | null>(null);
+  const lastSeenEventTickRef = useRef<number>(eventTick);
+  const lastSeenReconnectTickRef = useRef<number | undefined>(reconnectTick);
+
   useEffect(() => {
+    return () => {
+      eventsFetchAbortRef.current?.abort();
+      eventsFetchAbortRef.current = null;
+      lastFetchedTargetRef.current = null;
+    };
+  }, [hubUrl, activeStreamSessionId]);
+
+  useEffect(() => {
+    const prevTarget = lastFetchedTargetRef.current;
+    const targetChanged =
+      !prevTarget ||
+      prevTarget.hubUrl !== hubUrl ||
+      prevTarget.sessionId !== activeStreamSessionId;
+    const eventTickChanged = lastSeenEventTickRef.current !== eventTick;
+    const reconnectTickChanged =
+      reconnectTick !== undefined && lastSeenReconnectTickRef.current !== reconnectTick;
+
+    lastSeenEventTickRef.current = eventTick;
+    lastSeenReconnectTickRef.current = reconnectTick;
+
+    if (
+      !shouldReloadConversationEvents({
+        targetChanged,
+        eventTickChanged,
+        reconnectTickChanged,
+        activeStreamSessionId,
+        lastEventSessionId,
+      })
+    ) {
+      return;
+    }
+
+    lastFetchedTargetRef.current = { hubUrl, sessionId: activeStreamSessionId };
+    eventsFetchAbortRef.current?.abort();
     const controller = new AbortController();
+    eventsFetchAbortRef.current = controller;
     const targetId = activeStreamSessionId;
     void fetchSessionEvents(hubUrl, targetId, { tail: 300, signal: controller.signal })
       .then((res) => {
         if (controller.signal.aborted || activeStreamSessionIdRef.current !== targetId) return;
+        if (eventsFetchAbortRef.current === controller) {
+          eventsFetchAbortRef.current = null;
+        }
         const incoming = res.events ?? [];
         setEvents((prev) => {
           if (!loadedEarlierRef.current || prev.length === 0 || incoming.length === 0) {
@@ -2425,14 +2835,14 @@ export function ConversationStage({
         });
       })
       .catch(() => {
+        if (eventsFetchAbortRef.current === controller) {
+          eventsFetchAbortRef.current = null;
+        }
         if (!controller.signal.aborted && activeStreamSessionIdRef.current === targetId) {
           setLoadingEvents(false);
         }
       });
-    return () => {
-      controller.abort();
-    };
-  }, [hubUrl, activeStreamSessionId, eventTick]);
+  }, [hubUrl, activeStreamSessionId, eventTick, lastEventSessionId, reconnectTick]);
 
   // Upward lazy-loading of the next contiguous prior generation (Gen#K) with exact scroll preservation (§4.2 #1)
   const handleLoadPriorGeneration = useCallback(
@@ -2604,9 +3014,21 @@ export function ConversationStage({
     return () => window.clearInterval(timer);
   }, [isRunning]);
 
+  // Exclude any session belonging to the SAME rollover chain from inline「跨机委派」cards (FE-P1-5)
+  const delegationChildSessions = useMemo(
+    () =>
+      filterDelegationChildSessions(childSessions, {
+        session,
+        activeStreamSessionId,
+        rolloverSegments,
+        chainGenerationIds: rolloverChain?.generations.map((g) => g.sessionId),
+      }),
+    [childSessions, session, activeStreamSessionId, rolloverSegments, rolloverChain],
+  );
+
   const turns = useMemo(
-    () => buildConversationTimeline(events, childSessions),
-    [events, childSessions],
+    () => buildConversationTimeline(events, delegationChildSessions),
+    [events, delegationChildSessions],
   );
 
   const eventsByTurn = useMemo(() => {
@@ -2622,7 +3044,7 @@ export function ConversationStage({
   // Pre-build structured timelines for stitched prior generations
   const priorSegmentTimelines = useMemo(() => {
     return loadedPriorSegments.map((seg) => {
-      const segTurns = buildConversationTimeline(seg.events, childSessions);
+      const segTurns = buildConversationTimeline(seg.events, delegationChildSessions);
       const segEventsByTurn = new Map<number, DurableEventRecord[]>();
       for (const evt of seg.events) {
         const list = segEventsByTurn.get(evt.turnIndex);
@@ -2631,13 +3053,13 @@ export function ConversationStage({
       }
       return { seg, turns: segTurns, eventsByTurn: segEventsByTurn };
     });
-  }, [loadedPriorSegments, childSessions]);
+  }, [loadedPriorSegments, delegationChildSessions]);
 
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const childSessionById = useMemo(
-    () => new Map(childSessions.map((cs) => [cs.id, cs])),
-    [childSessions],
+    () => new Map(delegationChildSessions.map((cs) => [cs.id, cs])),
+    [delegationChildSessions],
   );
 
   // Determine whether live streaming attaches inside the last open turn shell (zero stream-end jump!)
@@ -2965,7 +3387,7 @@ export function ConversationStage({
             contextMode: wsDraftContextMode,
           }),
         });
-        setWsPopoverOpen(false);
+        setWorkstreamModalOpen(false);
         const boundCount = bindRes.updatedSessionIds?.length ?? 1;
         toast.success(
           wsIncludeSubtree && boundCount > 1
@@ -2981,7 +3403,7 @@ export function ConversationStage({
             contextMode: wsDraftContextMode,
           }),
         });
-        setWsPopoverOpen(false);
+        setWorkstreamModalOpen(false);
         toast.success("已移出需求（恢复为临时对话）");
       }
       onRefresh();
@@ -3006,7 +3428,7 @@ export function ConversationStage({
       setWsDraftId("");
       setWsDraftStageTag("");
       setWsDraftContextMode("standard");
-      setWsPopoverOpen(false);
+      setWorkstreamModalOpen(false);
       toast.success("已移出当前需求");
       onRefresh();
     } catch (err) {
@@ -3763,8 +4185,7 @@ export function ConversationStage({
                   isCancelled={Boolean(
                     block.approval.cancelled ||
                       block.approval.resolvedDecision === "cancelled" ||
-                      turn.cancelled ||
-                      (isCurrentSegment && session.status === "cancelled"),
+                      turn.cancelled,
                   )}
                   onResolve={(id, decision) => void handleResolveApproval(id, decision)}
                 />
@@ -4555,9 +4976,19 @@ export function ConversationStage({
             </DropdownMenu.Root>
           )}
 
-          {/* Workstream Link Popover (with `同时归入其全部子会话` checkbox — PR-B-2) */}
-          <Popover.Root
-            open={wsPopoverOpen}
+          {/* Workstream Link Button & Controlled Dialog (desktop + 390x844 mobile safe — FE-P1-2) */}
+          <button
+            type="button"
+            className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
+            title={session.workstreamId ? "调整所属需求 / 阶段标签 / 上下文模式" : "归入或升级为需求"}
+            onClick={openWorkstreamModal}
+          >
+            <Layers size={14} color={session.workstreamId ? "var(--accent-primary)" : undefined} />
+            <span className="hidden sm:inline">{session.workstreamId ? "需求" : "归入需求"}</span>
+          </button>
+
+          <Dialog.Root
+            open={workstreamModalOpen}
             onOpenChange={(nextOpen) => {
               if (nextOpen) {
                 setWsDraftId(session.workstreamId ?? "");
@@ -4565,44 +4996,50 @@ export function ConversationStage({
                 setWsDraftContextMode(session.contextMode ?? "standard");
                 setWsIncludeSubtree(true);
               }
-              setWsPopoverOpen(nextOpen);
+              setWorkstreamModalOpen(nextOpen);
             }}
           >
-            <Popover.Trigger asChild>
-              <button
-                type="button"
-                className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
-                title={session.workstreamId ? "调整所属需求 / 阶段标签 / 上下文模式" : "归入或升级为需求"}
+            <Dialog.Portal>
+              <Dialog.Overlay className="radix-overlay" />
+              <Dialog.Content
+                className="radix-content"
+                data-testid="workstream-link-dialog"
+                style={{ maxWidth: 420, padding: 18, display: "flex", flexDirection: "column", gap: 12 }}
               >
-                <Layers size={14} color={session.workstreamId ? "var(--accent-primary)" : undefined} />
-                <span className="hidden sm:inline">{session.workstreamId ? "需求" : "归入需求"}</span>
-              </button>
-            </Popover.Trigger>
-            <Popover.Portal>
-              <Popover.Content
-                className="radix-menu"
-                side="bottom"
-                align="end"
-                sideOffset={6}
-                style={{ width: 304, padding: 12, display: "flex", flexDirection: "column", gap: 10 }}
-              >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                  <strong style={{ fontSize: 12.5 }}>会话所属需求设置</strong>
-                  {session.workstreamId && (
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-ghost ui-btn-xs"
-                      style={{ color: "var(--status-danger)", height: 20 }}
-                      disabled={savingWsLink}
-                      onClick={() => void handleDetachWorkstream()}
-                    >
-                      移出需求
-                    </button>
-                  )}
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <Dialog.Title style={{ margin: 0, fontSize: 15, fontWeight: 650 }}>
+                    会话所属需求设置
+                  </Dialog.Title>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    {session.workstreamId && (
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        style={{ color: "var(--status-danger)", height: 24 }}
+                        disabled={savingWsLink}
+                        onClick={() => void handleDetachWorkstream()}
+                      >
+                        移出需求
+                      </button>
+                    )}
+                    <Dialog.Close asChild>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        aria-label="关闭"
+                      >
+                        <X size={15} />
+                      </button>
+                    </Dialog.Close>
+                  </div>
                 </div>
 
+                <Dialog.Description style={{ margin: 0, fontSize: 12, color: "var(--text-muted)" }}>
+                  调整当前会话的关联需求、阶段标签与上下文注入模式。
+                </Dialog.Description>
+
                 <div>
-                  <label style={{ display: "block", fontSize: 11, fontWeight: 600, color: "var(--text-muted)", marginBottom: 4 }}>
+                  <label style={{ display: "block", fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)", marginBottom: 4 }}>
                     关联需求 (Workstream)
                   </label>
                   <select
@@ -4627,10 +5064,10 @@ export function ConversationStage({
                         display: "flex",
                         alignItems: "center",
                         gap: 7,
-                        fontSize: 12,
+                        fontSize: 12.5,
                         color: "var(--text-primary)",
                         cursor: "pointer",
-                        padding: "4px 6px",
+                        padding: "6px 8px",
                         borderRadius: 6,
                         background: "var(--bg-subtle)",
                       }}
@@ -4642,28 +5079,30 @@ export function ConversationStage({
                       />
                       <span>
                         同时归入其全部子会话
-                        {childSessions.length > 0 ? `（含 ${childSessions.length} 个子会话）` : ""}
+                        {delegationChildSessions.length > 0
+                          ? `（含 ${delegationChildSessions.length} 个子会话）`
+                          : ""}
                       </span>
                     </label>
 
                     <div>
-                      <label style={{ display: "block", fontSize: 11, fontWeight: 600, color: "var(--text-muted)", marginBottom: 4 }}>
+                      <label style={{ display: "block", fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)", marginBottom: 4 }}>
                         阶段标签（可选）
                       </label>
                       <input
                         className="ui-input"
-                        style={{ height: 30, fontSize: 12 }}
+                        style={{ height: 32, fontSize: 12.5 }}
                         placeholder="如：调研 / 方案 / 开发 / 修Bug / Review"
                         value={wsDraftStageTag}
                         onChange={(e) => setWsDraftStageTag(e.target.value)}
                       />
-                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 5 }}>
+                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 6 }}>
                         {WORKSTREAM_STAGE_PRESETS.map((tag) => (
                           <button
                             key={tag}
                             type="button"
                             className={`ui-btn ui-btn-xs ${wsDraftStageTag === tag ? "ui-btn-primary" : ""}`}
-                            style={{ height: 20, fontSize: 10.5, padding: "0 6px" }}
+                            style={{ height: 22, fontSize: 11, padding: "0 7px" }}
                             onClick={() => setWsDraftStageTag(tag)}
                           >
                             {tag}
@@ -4673,7 +5112,7 @@ export function ConversationStage({
                     </div>
 
                     <div>
-                      <label style={{ display: "block", fontSize: 11, fontWeight: 600, color: "var(--text-muted)", marginBottom: 4 }}>
+                      <label style={{ display: "block", fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)", marginBottom: 4 }}>
                         上下文注入模式
                       </label>
                       <div className="nous-segmented" style={{ width: "100%", display: "grid", gridTemplateColumns: "1fr 1fr" }}>
@@ -4681,7 +5120,7 @@ export function ConversationStage({
                           type="button"
                           className="nous-segmented-item"
                           data-active={wsDraftContextMode === "standard"}
-                          style={{ height: 24, fontSize: 11.5 }}
+                          style={{ height: 28, fontSize: 12 }}
                           onClick={() => setWsDraftContextMode("standard")}
                         >
                           标准共享背景
@@ -4690,7 +5129,7 @@ export function ConversationStage({
                           type="button"
                           className="nous-segmented-item"
                           data-active={wsDraftContextMode === "minimal"}
-                          style={{ height: 24, fontSize: 11.5 }}
+                          style={{ height: 28, fontSize: 12 }}
                           onClick={() => setWsDraftContextMode("minimal")}
                         >
                           极简独立视角
@@ -4700,33 +5139,50 @@ export function ConversationStage({
                   </>
                 )}
 
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, paddingTop: 4, borderTop: "1px solid var(--border-hairline)" }}>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    paddingTop: 8,
+                    borderTop: "1px solid var(--border-hairline)",
+                    flexWrap: "wrap",
+                  }}
+                >
                   {onPromoteToWorkstream ? (
                     <button
                       type="button"
-                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      className="ui-btn ui-btn-ghost ui-btn-sm"
                       onClick={() => {
-                        setWsPopoverOpen(false);
+                        setWorkstreamModalOpen(false);
                         onPromoteToWorkstream(session);
                       }}
                     >
-                      <Plus size={12} /> 升级为新需求
+                      <Plus size={13} /> 升级为新需求
                     </button>
                   ) : (
                     <span />
                   )}
-                  <button
-                    type="button"
-                    className="ui-btn ui-btn-primary ui-btn-xs"
-                    disabled={savingWsLink}
-                    onClick={() => void handleSaveWorkstreamLink()}
-                  >
-                    {savingWsLink ? "保存中..." : "保存归属"}
-                  </button>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <Dialog.Close asChild>
+                      <button type="button" className="ui-btn ui-btn-ghost ui-btn-sm" disabled={savingWsLink}>
+                        取消
+                      </button>
+                    </Dialog.Close>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-primary ui-btn-sm"
+                      disabled={savingWsLink}
+                      onClick={() => void handleSaveWorkstreamLink()}
+                    >
+                      {savingWsLink ? "保存中..." : "保存归属"}
+                    </button>
+                  </div>
                 </div>
-              </Popover.Content>
-            </Popover.Portal>
-          </Popover.Root>
+              </Dialog.Content>
+            </Dialog.Portal>
+          </Dialog.Root>
 
           {/* Hide duplicate Diff / 终端 / 速览 buttons in middle topbar when RightInspector is open (PR-C-2) */}
           {!inspectorOpen && (
@@ -4794,7 +5250,7 @@ export function ConversationStage({
                     setWsDraftStageTag(session.stageTag ?? "");
                     setWsDraftContextMode(session.contextMode ?? "standard");
                     setWsIncludeSubtree(true);
-                    setWsPopoverOpen(true);
+                    requestAnimationFrame(() => setWorkstreamModalOpen(true));
                   }}
                 >
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>

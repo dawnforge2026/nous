@@ -35,6 +35,7 @@ export NOUS_API_TOKEN="nous_..." # or pass --token <token>
 nous nodes list --json
 nous nodes enroll-token --ttl 900 --max-uses 1 --json
 nous nodes repos --node <nodeId> --depth 2 --json
+nous nodes dismiss-offline <offlineNodeId> --json
 nous nodes delete <offlineNodeId> [--force] --json
 nous nodes files-tree --node <nodeId> --cwd <absPath> [--path <relPath>] --json
 nous nodes files-content --node <nodeId> --cwd <absPath> --path <relPath> --json

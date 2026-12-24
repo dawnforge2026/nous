@@ -90,7 +90,11 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
     () => archivePreview?.suggestedClosureSummary ?? "",
   );
   const [closureEdited, setClosureEdited] = useState(false);
-  const [generatingClosure, setGeneratingClosure] = useState(false);
+  const [generatingMode, setGeneratingMode] = useState<"deterministic" | "bot" | null>(null);
+  const [closureGenNotice, setClosureGenNotice] = useState<{
+    kind: "bot" | "deterministic" | "fallback";
+    message: string;
+  } | null>(null);
   const [suggestedDrafts, setSuggestedDrafts] = useState<WorkstreamClosureDraftCandidate[]>([]);
   const [selectedDraftIndices, setSelectedDraftIndices] = useState<Set<number>>(() => new Set());
   const [submittedDraftIndices, setSubmittedDraftIndices] = useState<Set<number>>(() => new Set());
@@ -100,6 +104,8 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
   const [archiving, setArchiving] = useState(false);
   const [reopenRestoreSessions, setReopenRestoreSessions] = useState(true);
   const [deletingWorkstream, setDeletingWorkstream] = useState(false);
+
+  const generatingClosure = generatingMode !== null;
 
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const closureBytes = useMemo(() => utf8ByteLength(closureSummaryDraft), [closureSummaryDraft]);
@@ -119,26 +125,56 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
     );
   }, [archivePreview, closureEdited]);
 
-  async function handleGenerateClosureSummary() {
-    if (isArchived || generatingClosure) return;
-    setGeneratingClosure(true);
+  async function handleGenerateClosureSummary(requestedMode: "deterministic" | "bot") {
+    if (isArchived || generatingMode !== null) return;
+    setGeneratingMode(requestedMode);
     try {
-      const res = await generateWorkstreamClosureSummary(hubUrl, workstream.id);
+      const res = await generateWorkstreamClosureSummary(hubUrl, workstream.id, { mode: requestedMode });
       setClosureSummaryDraft(res.closureSummary);
       setClosureEdited(true);
       const nextDrafts = res.suggestedDrafts ?? [];
       setSuggestedDrafts(nextDrafts);
       setSelectedDraftIndices(new Set(nextDrafts.map((_, idx) => idx)));
       setSubmittedDraftIndices(new Set());
-      toast.success(
-        nextDrafts.length > 0
-          ? `已生成结项总结，并提炼出 ${nextDrafts.length} 条可沉淀知识提案`
-          : "已生成结构化结项总结",
-      );
+
+      if (res.usedBotCoordinator === true) {
+        setClosureGenNotice({
+          kind: "bot",
+          message: "本次结项总结已由主控 Bot 深度生成，请审阅并按需补充后再归档。",
+        });
+        toast.success(
+          nextDrafts.length > 0
+            ? `主控 Bot 已深度生成结项总结，并提炼出 ${nextDrafts.length} 条可沉淀知识提案`
+            : "主控 Bot 已深度生成结项总结",
+        );
+      } else if (requestedMode === "bot") {
+        const reason = res.fallbackReason?.trim() || res.note?.trim();
+        setClosureGenNotice({
+          kind: "fallback",
+          message: reason
+            ? `未能调用主控 Bot（${reason}），已自动回退为本地结构化草稿，请审阅补充。`
+            : "未能调用主控 Bot（当前无在线主控节点或已降级），已回退为本地结构化草稿供参考与补充。",
+        });
+        toast.info(
+          nextDrafts.length > 0
+            ? `未调用主控 Bot，已回退生成本地草稿与 ${nextDrafts.length} 条候选提案`
+            : "未调用主控 Bot，已回退生成本地结构化草稿",
+        );
+      } else {
+        setClosureGenNotice({
+          kind: "deterministic",
+          message: "已由 Hub 本地即时汇总结构化草稿（未调用模型或主控 Bot），可直接编辑补充。",
+        });
+        toast.success(
+          nextDrafts.length > 0
+            ? `已本地生成结构化草稿，并整理出 ${nextDrafts.length} 条候选知识提案`
+            : "已本地即时生成结构化结项草稿",
+        );
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "生成结项总结失败");
     } finally {
-      setGeneratingClosure(false);
+      setGeneratingMode(null);
     }
   }
 
@@ -577,16 +613,36 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
           >
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
               <strong style={{ fontSize: 13.5 }}>结项快照 (Closure Summary · 写入冷检索索引)</strong>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-xs"
+                  disabled={generatingClosure}
+                  onClick={() => void handleGenerateClosureSummary("deterministic")}
+                  title="直接基于 Hub 本地数据（共享背景、按需文档与会话终版结论）即时生成结构化草稿，不调用模型"
+                >
+                  {generatingMode === "deterministic" ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : (
+                    <FileText size={12} />
+                  )}
+                  <span>
+                    {generatingMode === "deterministic" ? "本地汇总中..." : "本地即时生成结构化草稿"}
+                  </span>
+                </button>
                 <button
                   type="button"
                   className="ui-btn ui-btn-primary ui-btn-xs"
                   disabled={generatingClosure}
-                  onClick={() => void handleGenerateClosureSummary()}
-                  title="自动读取需求背景、按需文档与各会话终版结论，生成结构化结项总结并提炼知识提案"
+                  onClick={() => void handleGenerateClosureSummary("bot")}
+                  title="请求在线主控 Bot 深度总结结项快照与知识提案；若无在线主控 Bot 则诚实提示并回退本地草稿"
                 >
-                  {generatingClosure ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
-                  <span>{generatingClosure ? "生成总结中..." : "✨ 让主控 Bot 生成结项总结"}</span>
+                  {generatingMode === "bot" ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : (
+                    <Sparkles size={12} />
+                  )}
+                  <span>{generatingMode === "bot" ? "主控 Bot 总结中..." : "✨ 让主控 Bot 深度总结"}</span>
                 </button>
                 {archivePreview && (
                   <button
@@ -595,6 +651,7 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
                     onClick={() => {
                       setClosureSummaryDraft(archivePreview.suggestedClosureSummary);
                       setClosureEdited(false);
+                      setClosureGenNotice(null);
                     }}
                   >
                     重置为自动摘要
@@ -614,6 +671,40 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
                 )}
               </div>
             </div>
+
+            {closureGenNotice && (
+              <div
+                role="status"
+                data-testid="closure-summary-source-notice"
+                style={{
+                  padding: "7px 10px",
+                  borderRadius: "var(--radius-sm, 6px)",
+                  fontSize: 12,
+                  lineHeight: 1.5,
+                  border: `1px solid ${
+                    closureGenNotice.kind === "bot"
+                      ? "var(--status-ok)"
+                      : closureGenNotice.kind === "fallback"
+                        ? "var(--status-warn)"
+                        : "var(--border-hairline)"
+                  }`,
+                  background:
+                    closureGenNotice.kind === "bot"
+                      ? "var(--status-ok-bg)"
+                      : closureGenNotice.kind === "fallback"
+                        ? "var(--status-warn-bg)"
+                        : "var(--bg-subtle)",
+                  color:
+                    closureGenNotice.kind === "bot"
+                      ? "var(--status-ok)"
+                      : closureGenNotice.kind === "fallback"
+                        ? "var(--status-warn)"
+                        : "var(--text-secondary)",
+                }}
+              >
+                {closureGenNotice.message}
+              </div>
+            )}
 
             <WorkstreamMarkdownEditor
               value={closureSummaryDraft}

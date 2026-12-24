@@ -37,17 +37,14 @@ export interface WorkstreamViewProps {
   nodes: NodeSummary[];
   projects: ProjectSummary[];
   theme: "light" | "dark";
-  /** Optional left clearance (px) for macOS Overlay traffic lights when sidebar is collapsed. */
   topBarLeftInset?: number;
-  /** Optional WS event tick for throttled (~1200ms) live background sync (PR-A-P0-8). */
   eventTick?: number;
-  /** Enables Tauri window drag regions ONLY on macOS Overlay titlebars (PR-A-P0-6). */
+  workstreamEventTick?: number;
+  lastEventWorkstreamId?: string | null;
+  reconnectTick?: number;
   isMacOverlay?: boolean;
-  /** Optional global pending L2 approvals for workstream-level jump pills (PR-B-2). */
   pendingApprovals?: PendingApprovalRecord[];
-  /** Optional callback to navigate to the NeedsYou inbox (PR-B-2). */
   onNavigateNeedsYou?: () => void;
-  /** Optional back button callback to return to WorkstreamListView (PR-B-2 / PR-C-1). */
   onBackToList?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
   onOpenSession: (sessionId: string) => void;
@@ -60,9 +57,9 @@ export interface WorkstreamViewProps {
 
 export function WorkstreamView({
   hubUrl, workstreamId, workstreamSummary, bots, nodes, projects, theme,
-  topBarLeftInset = 0, eventTick, isMacOverlay = false, pendingApprovals,
-  onNavigateNeedsYou, onBackToList, onDirtyChange, onOpenSession, onOpenBot, onOpenProject,
-  onOpenInspector, onDeleted, onRefresh,
+  topBarLeftInset = 0, eventTick, workstreamEventTick, lastEventWorkstreamId, reconnectTick,
+  isMacOverlay = false, pendingApprovals, onNavigateNeedsYou, onBackToList, onDirtyChange,
+  onOpenSession, onOpenBot, onOpenProject, onOpenInspector, onDeleted, onRefresh,
 }: WorkstreamViewProps) {
   const confirm = useConfirm();
   const [subTab, setSubTab] = useState<WorkstreamSubTab>("brief");
@@ -80,9 +77,7 @@ export function WorkstreamView({
   const onDirtyChangeRef = useRef(onDirtyChange);
   onDirtyChangeRef.current = onDirtyChange;
 
-  useEffect(() => {
-    onDirtyChangeRef.current?.(briefDirty || docDirty);
-  }, [briefDirty, docDirty]);
+  useEffect(() => { onDirtyChangeRef.current?.(briefDirty || docDirty); }, [briefDirty, docDirty]);
   useEffect(() => () => { onDirtyChangeRef.current?.(false); }, []);
 
   const handleWorkstreamReset = useCallback(() => {
@@ -96,8 +91,9 @@ export function WorkstreamView({
   }, []);
 
   const data = useWorkstreamData({
-    hubUrl, workstreamId, workstreamStatusFallback: workstreamSummary?.status,
-    subTab, eventTick, confirm, onRefresh, onWorkstreamReset: handleWorkstreamReset,
+    hubUrl, workstreamId, workstreamStatusFallback: workstreamSummary?.status, subTab,
+    eventTick, workstreamEventTick, lastEventWorkstreamId, reconnectTick,
+    confirm, onRefresh, onWorkstreamReset: handleWorkstreamReset,
   });
 
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
@@ -137,9 +133,7 @@ export function WorkstreamView({
         const title =
           docDirtyRef.current && briefDirtyRef.current
             ? "当前共享背景与按需文档有未保存修改"
-            : docDirtyRef.current
-              ? "当前按需文档有未保存修改"
-              : "当前需求共享背景有未保存修改";
+            : docDirtyRef.current ? "当前按需文档有未保存修改" : "当前需求共享背景有未保存修改";
         confirmingRef.current = true;
         try {
           const ok = await confirm({
@@ -170,12 +164,7 @@ export function WorkstreamView({
         (wt.projectId ? projectById.get(wt.projectId) : null) ??
         projects.find((p) => p.repoPath === wt.repoPath && p.nodeId === wt.nodeId) ??
         null;
-      const botId = selectBotForWorktreeReuse({
-        worktree: wt,
-        matchedProject: matchedProj,
-        bots,
-        coordinatorBotId: ws?.coordinatorBotId ?? null,
-      });
+      const botId = selectBotForWorktreeReuse({ worktree: wt, matchedProject: matchedProj, bots, coordinatorBotId: ws?.coordinatorBotId ?? null });
       setPendingReuseIntent({ nonce: ++reuseNonceRef.current, worktree: wt, projectId: matchedProj?.id ?? "", botId });
       setSubTab("sessions");
     },
@@ -183,11 +172,8 @@ export function WorkstreamView({
   );
 
   const handleJumpPendingApprovals = useCallback(() => {
-    if (onNavigateNeedsYou) {
-      onNavigateNeedsYou();
-    } else if (workstreamPendingApprovals[0]) {
-      onOpenSession(workstreamPendingApprovals[0].sessionId);
-    }
+    if (onNavigateNeedsYou) onNavigateNeedsYou();
+    else if (workstreamPendingApprovals[0]) onOpenSession(workstreamPendingApprovals[0].sessionId);
   }, [onNavigateNeedsYou, workstreamPendingApprovals, onOpenSession]);
 
   if (data.loadingDetail && !ws) {
@@ -202,12 +188,7 @@ export function WorkstreamView({
 
   if (data.detailError && !ws) {
     return (
-      <div
-        style={{
-          height: "100%", display: "flex", flexDirection: "column", alignItems: "center",
-          justifyContent: "center", gap: 10, color: "var(--text-muted)", padding: 24,
-        }}
-      >
+      <div style={{ height: "100%", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 10, color: "var(--text-muted)", padding: 24 }}>
         <AlertTriangle size={24} color="var(--status-danger)" />
         <div style={{ fontSize: 14, color: "var(--text-primary)", fontWeight: 600 }}>无法加载需求详情</div>
         <div style={{ fontSize: 12.5 }}>{data.detailError}</div>
@@ -228,68 +209,65 @@ export function WorkstreamView({
     { id: "archive", label: isArchived ? "归档快照与恢复" : "结项归档", icon: Archive },
   ] as const;
 
+  const renderMetaBadges = (secondaryClass: string) => (
+    <>
+      <span className={`ui-badge ${isArchived ? "" : "ui-badge-ok"} ${secondaryClass}`} style={{ flexShrink: 0 }}>
+        {isArchived ? "已归档" : "进行中"}
+      </span>
+      {!isArchived ? (
+        <select aria-label="需求推进阶段" className={`ui-select ${secondaryClass}`} value={currentPhase} disabled={data.updatingPhase} onChange={(e) => void data.handleUpdatePhase(e.target.value as WorkstreamPhase)} style={{ width: "auto", height: 24, padding: "0 24px 0 8px", fontSize: 11.5, fontWeight: 550, borderRadius: 999, flexShrink: 0 }}>
+          {WORKSTREAM_PHASE_ORDER.map((phaseKey) => (
+            <option key={phaseKey} value={phaseKey}>{WORKSTREAM_PHASE_LABELS[phaseKey]}</option>
+          ))}
+        </select>
+      ) : (
+        <span className={`ui-badge ${workstreamPhaseBadgeClass(currentPhase)} ${secondaryClass}`} style={{ flexShrink: 0 }}>
+          {WORKSTREAM_PHASE_LABELS[currentPhase]}
+        </span>
+      )}
+      {coordinatorBot && (
+        <button type="button" className={`ui-badge ui-badge-accent ${secondaryClass}`} style={{ border: "none", cursor: "pointer", flexShrink: 0 }} title={`负责人 Bot：${coordinatorBot.name}（点击查看 Bot）`} onClick={() => onOpenBot(coordinatorBot.id)}>
+          <Bot size={11} /><span>负责人 · {coordinatorBot.name}</span>
+        </button>
+      )}
+      {workstreamPendingApprovals.length > 0 && (
+        <button type="button" className={`ui-badge ui-badge-warn ${secondaryClass}`} style={{ border: "none", cursor: "pointer", flexShrink: 0, fontVariantNumeric: "tabular-nums" }} onClick={handleJumpPendingApprovals} title="本需求存在待你处理的 L2 高危审批，点击跳转">
+          <ShieldAlert size={11} /><span>待你审批 ({workstreamPendingApprovals.length})</span>
+        </button>
+      )}
+    </>
+  );
+
   return (
     <div style={{ height: "100%", display: "flex", flexDirection: "column", minWidth: 0 }}>
-      {/* Unified 48px .nous-topbar with macOS-only drag region (PR-A-P0-6) */}
-      <header
-        className="nous-topbar"
-        {...dragProps}
-        style={{ padding: `0 16px 0 ${Math.max(16, topBarLeftInset)}px`, background: "var(--bg-canvas)" }}
-      >
-        <div {...dragProps} style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1, height: "100%" }}>
+      {/* Unified 48px .nous-topbar with macOS-only drag region (PR-A-P0-6 / FE-P1-3) */}
+      <header className="nous-topbar" {...dragProps} style={{ padding: `0 16px 0 ${Math.max(16, topBarLeftInset)}px`, background: "var(--bg-canvas)" }}>
+        <div {...dragProps} className="nous-topbar-title-block">
           {onBackToList && (
-            <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" onClick={onBackToList} style={{ flexShrink: 0, gap: 4 }} title="返回需求总览与归档库">
-              <ArrowLeft size={13} /><span>需求列表</span>
+            <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" onClick={onBackToList} style={{ flexShrink: 0, gap: 4 }} title="返回需求总览与归档库" aria-label="返回需求列表">
+              <ArrowLeft size={13} /><span className="nous-topbar-btn-label">需求列表</span>
             </button>
           )}
           <Layers size={16} color={isArchived ? "var(--text-muted)" : "var(--accent-primary)"} style={{ flexShrink: 0 }} />
-          <h1 {...dragProps} title={ws.title} style={{ margin: 0, fontSize: 14.5, fontWeight: 650, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
+          <h1 {...dragProps} className="nous-topbar-title" title={ws.title} style={{ fontSize: 14.5, fontWeight: 650 }}>
             {ws.title}
           </h1>
-          <span className={`ui-badge ${isArchived ? "" : "ui-badge-ok"}`} style={{ flexShrink: 0 }}>
-            {isArchived ? "已归档" : "进行中"}
-          </span>
-          {!isArchived ? (
-            <select
-              aria-label="需求推进阶段"
-              className="ui-select"
-              value={currentPhase}
-              disabled={data.updatingPhase}
-              onChange={(e) => void data.handleUpdatePhase(e.target.value as WorkstreamPhase)}
-              style={{ width: "auto", height: 24, padding: "0 24px 0 8px", fontSize: 11.5, fontWeight: 550, borderRadius: 999, flexShrink: 0 }}
-            >
-              {WORKSTREAM_PHASE_ORDER.map((phaseKey) => (
-                <option key={phaseKey} value={phaseKey}>{WORKSTREAM_PHASE_LABELS[phaseKey]}</option>
-              ))}
-            </select>
-          ) : (
-            <span className={`ui-badge ${workstreamPhaseBadgeClass(currentPhase)}`} style={{ flexShrink: 0 }}>
-              {WORKSTREAM_PHASE_LABELS[currentPhase]}
-            </span>
-          )}
-          {coordinatorBot && (
-            <button type="button" className="ui-badge ui-badge-accent" style={{ border: "none", cursor: "pointer", flexShrink: 0 }} title={`负责人 Bot：${coordinatorBot.name}（点击查看 Bot）`} onClick={() => onOpenBot(coordinatorBot.id)}>
-              <Bot size={11} /><span>负责人 · {coordinatorBot.name}</span>
-            </button>
-          )}
-          {workstreamPendingApprovals.length > 0 && (
-            <button type="button" className="ui-badge ui-badge-warn" style={{ border: "none", cursor: "pointer", flexShrink: 0, fontVariantNumeric: "tabular-nums" }} onClick={handleJumpPendingApprovals} title="本需求存在待你处理的 L2 高危审批，点击跳转">
-              <ShieldAlert size={11} /><span>待你审批 ({workstreamPendingApprovals.length})</span>
-            </button>
-          )}
-          <div {...dragProps} style={{ flex: "1 1 0px", alignSelf: "stretch" }} />
+          {renderMetaBadges("nous-topbar-secondary-badge")}
+          <div {...dragProps} className="nous-topbar-drag-spacer" />
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+        <div className="nous-topbar-actions">
           {!isArchived && (
-            <button type="button" className="ui-btn ui-btn-primary ui-btn-sm" onClick={() => void handleTabChange("sessions").then((ok) => ok && setPendingOpenComposer(true))}>
-              <Plus size={14} /><span>新建阶段会话</span>
+            <button type="button" className="ui-btn ui-btn-primary ui-btn-sm" title="新建阶段会话" aria-label="新建阶段会话" onClick={() => void handleTabChange("sessions").then((ok) => ok && setPendingOpenComposer(true))}>
+              <Plus size={14} /><span className="nous-topbar-btn-label">新建阶段会话</span>
             </button>
           )}
           {!isArchived ? (
             <button
               type="button"
               className="ui-btn ui-btn-sm"
+              title="结项归档"
+              aria-label="结项归档"
               onClick={() => {
                 const alreadyArchive = subTab === "archive";
                 void handleTabChange("archive").then((ok) => {
@@ -297,15 +275,18 @@ export function WorkstreamView({
                 });
               }}
             >
-              <Archive size={13} /><span>归档</span>
+              <Archive size={13} /><span className="nous-topbar-btn-label">归档</span>
             </button>
           ) : (
-            <button type="button" className="ui-btn ui-btn-primary ui-btn-sm" disabled={data.reopening} onClick={() => void handleReopen(true)}>
-              <ArchiveRestore size={13} /><span>{data.reopening ? "激活中..." : "重新打开"}</span>
+            <button type="button" className="ui-btn ui-btn-primary ui-btn-sm" disabled={data.reopening} title="重新打开" aria-label="重新打开" onClick={() => void handleReopen(true)}>
+              <ArchiveRestore size={13} /><span className="nous-topbar-btn-label">{data.reopening ? "激活中..." : "重新打开"}</span>
             </button>
           )}
         </div>
       </header>
+
+      {/* Mobile-only compact meta strip (<= 640px) */}
+      <div className="nous-mobile-meta-strip">{renderMetaBadges("")}</div>
 
       {/* Sub-tabs bar: manual activation prevents Radix triple-popup; scrollable on mobile (PR-A-P0-2 / PR-C-2) */}
       <div className="nous-scroll-tabs-wrap" style={{ padding: "0 16px", borderBottom: "1px solid var(--border-hairline)", background: "var(--bg-canvas)", flexShrink: 0 }}>
@@ -363,7 +344,12 @@ export function WorkstreamView({
 
         {subTab === "trace" && (
           <div style={{ maxWidth: 1200, margin: "0 auto" }}>
-            <WorkstreamTraceTab key={ws.id} hubUrl={hubUrl} workstreamId={ws.id} eventTick={eventTick} onOpenSession={onOpenSession} />
+            <WorkstreamTraceTab
+              key={ws.id} hubUrl={hubUrl} workstreamId={ws.id}
+              eventTick={eventTick} workstreamEventTick={workstreamEventTick}
+              lastEventWorkstreamId={lastEventWorkstreamId} reconnectTick={reconnectTick}
+              onOpenSession={onOpenSession}
+            />
           </div>
         )}
 

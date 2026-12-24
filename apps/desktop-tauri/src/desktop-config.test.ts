@@ -79,8 +79,15 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     const hooksNsh = readFileSync(hooksPath, "utf-8");
     expect(hooksNsh).toContain("!macro NSIS_HOOK_PREINSTALL");
     expect(hooksNsh).toContain("nous-desktop.exe");
-    expect(hooksNsh).toContain("taskkill");
-    expect(hooksNsh).toContain("Delete");
+    expect(hooksNsh).toContain('"$SYSDIR\\taskkill.exe"');
+    expect(hooksNsh).toContain("Sleep 300");
+    expect(hooksNsh).toContain('Delete "$INSTDIR\\nous-desktop.exe"');
+    expect(hooksNsh.indexOf("Sleep 300")).toBeGreaterThan(
+      hooksNsh.indexOf('"$SYSDIR\\taskkill.exe"'),
+    );
+    expect(hooksNsh.indexOf('Delete "$INSTDIR\\nous-desktop.exe"')).toBeGreaterThan(
+      hooksNsh.indexOf("Sleep 300"),
+    );
 
     expect(conf.app.security.csp).toContain("default-src 'self'");
     expect(conf.app.security.csp).toContain("connect-src 'self' http: https: ws: wss:");
@@ -256,5 +263,14 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
 
     // Windows unsigned fallback must emit a GitHub Actions ::warning annotation
     expect(releaseYml).toContain('Write-Host "::warning title=Windows Signing Skipped::');
+  });
+
+  it("routes macOS Cmd+Q through custom app:quit and registers QuitGuardState + confirm_quit_ack", () => {
+    const libRs = readFileSync(join(TAURI_DIR, "src", "lib.rs"), "utf-8");
+    expect(libRs).not.toContain("PredefinedMenuItem::quit");
+    expect(libRs).toContain('MenuItem::with_id(app, "app:quit", "退出 Nous", true, Some("CmdOrCtrl+Q"))');
+    expect(libRs).toContain('"app:quit" => request_app_quit(app)');
+    expect(libRs).toContain("fn confirm_quit_ack(");
+    expect(libRs).toContain(".manage(QuitGuardState::new())");
   });
 });

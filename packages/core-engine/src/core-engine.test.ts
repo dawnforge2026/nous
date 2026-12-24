@@ -3196,13 +3196,13 @@ describe("@nous/core-engine", () => {
       .run(JSON.stringify({ successorSessionId: "s_g3", reason: "window >= 80%" }), now - 1500);
     rawDb.close();
 
-    // First open migrates v8 -> v9
+    // First open migrates v8 -> v9+
     const migrated = new CoreDatabase(legacyV8Path);
-    expect(SCHEMA_VERSION).toBe(9);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(9);
     const meta = migrated.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get() as {
       value: string;
     };
-    expect(meta.value).toBe("9");
+    expect(meta.value).toBe(String(SCHEMA_VERSION));
 
     // Verify idx_sessions_logical_lane_id exists
     const idxRow = migrated.db
@@ -3933,5 +3933,467 @@ describe("@nous/core-engine", () => {
     expect(wsTrace.rootSessionIds).toContain(rootOther.id);
 
     db.close();
+  });
+
+  it("v0.7.2 [BE-P0-5]: strips NUL/control chars, falls back smoothly from FTS5 errors to LIKE, and generates boundary-aware snippets", () => {
+    const { db, orch, bot } = setupEngine();
+
+    const ws = orch.createWorkstream({
+      title: "Telemetry Pipeline Refactor",
+      briefMd: "Investigate foobar metrics and authentication_controller_service throughput cleanly.",
+    });
+    orch.upsertWorkstreamDoc(ws.id, "design", {
+      title: "Design Notes",
+      contentMd: "Ensure foobar and quoted \"alpha\" syntax never crashes search.",
+    });
+
+    const sess = orch.createSession({ botId: bot.id, workstreamId: ws.id, title: "Search hardening" });
+    const t1 = orch.submitTurn({
+      callerId: "test",
+      requestId: "bep05-1",
+      sessionId: sess.id,
+      userPrompt:
+        "Please inspect supercalifragilistic_identifier_token around foobar and verify boundary_safe_context_window slicing behavior.",
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: {
+        type: "done",
+        finalText:
+          "Verified supercalifragilistic_identifier_token alongside foobar and quoted \"alpha\" handling cleanly.",
+      },
+    });
+
+    // 1. NUL bytes and C0 control chars NEVER throw across searchWorkstreams, searchHistory, searchSessionEvents
+    const wsNul = orch.searchWorkstreams("foo\0bar");
+    expect(wsNul).toHaveLength(1);
+    expect(wsNul[0]?.workstreamId).toBe(ws.id);
+
+    const histNul = orch.searchHistory("foo\0bar");
+    expect(histNul).toHaveLength(1);
+    expect(histNul[0]?.sessionId).toBe(sess.id);
+    expect(histNul[0]?.snippet).toContain("<mark>foobar</mark>");
+
+    const evtNul = orch.searchSessionEvents("foo\x00\x01\x07\x1fbar");
+    expect(evtNul).toHaveLength(1);
+    expect(evtNul[0]?.sessionId).toBe(sess.id);
+
+    // Pure control-char queries return empty arrays cleanly
+    expect(orch.searchWorkstreams("\0\x01\x08\x1f")).toEqual([]);
+    expect(orch.searchHistory("\0\x02\x0b\x0c")).toEqual([]);
+    expect(orch.searchSessionEvents("\0")).toEqual([]);
+
+    // 2. Malformed FTS5 syntax / unbalanced quotes NEVER throw
+    expect(() => orch.searchWorkstreams('""" OR NOT (')).not.toThrow();
+    expect(() => orch.searchHistory('""" OR NOT (')).not.toThrow();
+    expect(() => orch.searchSessionEvents('foo"bar AND NEAR/')).not.toThrow();
+    expect(orch.searchHistory('"alpha"')).toHaveLength(1);
+    expect(orch.searchWorkstreams('"alpha"')).toHaveLength(1);
+
+    // 3. Boundary-aware snippet generation in searchHistory avoids mid-word slicing
+    const boundaryHits = orch.searchHistory("foobar");
+    expect(boundaryHits).toHaveLength(1);
+    const snippet = boundaryHits[0]!.snippet;
+    // Must not slice supercalifragilistic_identifier_token in half if included
+    if (snippet.includes("identifier_token")) {
+      expect(snippet).toContain("supercalifragilistic_identifier_token");
+    }
+
+    db.close();
+  });
+
+  it("v0.7.2 [BE-P1-4]: cleanSessionPreviewText strips closed/unclosed visual blocks and preserves underscores & path tildes", () => {
+    // 1. Closed nous-visual and html-visual blocks become [可视化卡片] without leaking HTML
+    const withClosedVisual = [
+      "构建指标汇总：",
+      "```nous-visual",
+      "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body><div>Chart</div></body></html>",
+      "```",
+      "请查看详情。",
+    ].join("\n");
+    const cleanedClosed = cleanSessionPreviewText(withClosedVisual);
+    expect(cleanedClosed).toContain("[可视化卡片]");
+    expect(cleanedClosed).not.toContain("DOCTYPE");
+    expect(cleanedClosed).not.toContain("<html>");
+    expect(cleanedClosed).toContain("构建指标汇总");
+
+    // 2. Unclosed trailing html-visual / nous-visual blocks are stripped too
+    const withUnclosedVisual = "分析完成：\n```html-visual\n<!DOCTYPE html><html><body><div>Streaming...";
+    const cleanedUnclosed = cleanSessionPreviewText(withUnclosedVisual);
+    expect(cleanedUnclosed).toContain("[可视化卡片]");
+    expect(cleanedUnclosed).not.toContain("DOCTYPE");
+    expect(cleanedUnclosed).not.toContain("Streaming");
+
+    // 3. Intra-word underscores and path tildes are strictly preserved while markdown formatting is stripped
+    const cleanedIdentifiers = cleanSessionPreviewText(
+      "已更新 `feature_build_1a2b3c` 与 **nous_bot_delegate**，二进制位于 `~/.local/bin/nous`，_斜体_ 和 ~~旧方案~~ 已清理。",
+    );
+    expect(cleanedIdentifiers).toContain("feature_build_1a2b3c");
+    expect(cleanedIdentifiers).toContain("nous_bot_delegate");
+    expect(cleanedIdentifiers).toContain("~/.local/bin/nous");
+    expect(cleanedIdentifiers).toContain("斜体");
+    expect(cleanedIdentifiers).toContain("旧方案");
+    expect(cleanedIdentifiers).not.toContain("**");
+    expect(cleanedIdentifiers).not.toContain("~~");
+    expect(cleanedIdentifiers).not.toContain("`");
+  });
+
+  it("v0.7.2 [BE-P0-3]: bindSessionToWorkstream with includeSubtree on non-root binds ONLY target + descendants, leaving parent & siblings untouched", () => {
+    const { db, orch, bot } = setupEngine();
+    const wsOriginal = orch.createWorkstream({ title: "Original Workstream" });
+    const wsTarget = orch.createWorkstream({ title: "Target Workstream" });
+
+    // Tree: root -> childA -> grandChildA1, and root -> siblingB
+    const root = orch.createSession({ botId: bot.id, workstreamId: wsOriginal.id, title: "Root" });
+    const childA = orch.createSession({
+      botId: bot.id,
+      parentSessionId: root.id,
+      workstreamId: wsOriginal.id,
+      title: "Child A",
+    });
+    const grandChildA1 = orch.createSession({
+      botId: bot.id,
+      parentSessionId: childA.id,
+      workstreamId: wsOriginal.id,
+      title: "Grandchild A1",
+    });
+    const siblingB = orch.createSession({
+      botId: bot.id,
+      parentSessionId: root.id,
+      workstreamId: wsOriginal.id,
+      title: "Sibling B",
+    });
+
+    // 1. Non-root includeSubtree: true binds ONLY childA + grandChildA1, NEVER touching root or siblingB!
+    const nonRootRes = orch.bindSessionToWorkstream(childA.id, wsTarget.id, { includeSubtree: true });
+    expect(nonRootRes.updatedSessionIds.sort()).toEqual([childA.id, grandChildA1.id].sort());
+    expect(orch.getSession(childA.id)?.workstreamId).toBe(wsTarget.id);
+    expect(orch.getSession(grandChildA1.id)?.workstreamId).toBe(wsTarget.id);
+    expect(orch.getSession(root.id)?.workstreamId).toBe(wsOriginal.id);
+    expect(orch.getSession(siblingB.id)?.workstreamId).toBe(wsOriginal.id);
+
+    // 2. Root includeSubtree: true covers the entire root_session_id tree
+    const rootRes = orch.bindSessionToWorkstream(root.id, wsOriginal.id, { includeSubtree: true });
+    expect(rootRes.updatedSessionIds.sort()).toEqual([root.id, childA.id, grandChildA1.id, siblingB.id].sort());
+    expect(orch.getSession(childA.id)?.workstreamId).toBe(wsOriginal.id);
+    expect(orch.getSession(grandChildA1.id)?.workstreamId).toBe(wsOriginal.id);
+
+    db.close();
+  });
+
+  it("v0.7.2 [BE-P1-1]: prepareRollback restores usage tokens (preventing 600% Turn 0 false rollover) and rollover persists turn 0 carriedPlan", () => {
+    const { db, orch, bot } = setupEngine();
+    orch.updateBot(bot.id, { tokenBudgetPerRoot: 0 });
+
+    // Part A: prepareRollback resets/restores last_turn_input_tokens, last_turn_context_tokens, peak_context_tokens
+    const sess = orch.createSession({ botId: bot.id, contextWindowTokens: 200_000 });
+    const t1 = orch.submitTurn({ callerId: "test", requestId: "p11-t1", sessionId: sess.id, userPrompt: "Turn 1" });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "usage", inputTokens: 120_000, cachedTokens: 90_000, outputTokens: 2_000, peakContextTokens: 45_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: "Turn 1 complete" },
+    });
+
+    const t2 = orch.submitTurn({ callerId: "test", requestId: "p11-t2", sessionId: sess.id, userPrompt: "Turn 2" });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: {
+        type: "usage",
+        inputTokens: 1_200_000,
+        cachedTokens: 1_100_000,
+        outputTokens: 5_000,
+        peakContextTokens: 140_000,
+      },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: { type: "done", finalText: "Turn 2 complete" },
+    });
+
+    // Roll back to Turn 1 -> restores Turn 1's usage (120k input, 45k context)
+    const atTurn1 = orch.prepareRollback({ sessionId: sess.id, targetTurn: 1, supportsNativeRollback: false });
+    expect(atTurn1.lastTurnInputTokens).toBe(120_000);
+    expect(atTurn1.lastTurnContextTokens).toBe(45_000);
+    expect(atTurn1.peakContextTokens).toBe(45_000);
+    expect(orch.assessRollover(sess.id).level).toBe("ok");
+    expect(orch.assessRollover(sess.id).windowRatio).toBeCloseTo(45_000 / 200_000, 4);
+
+    // Roll back to Turn 0 -> resets ALL usage token fields to 0 (NEVER 600% rollover!)
+    const atTurn0 = orch.prepareRollback({ sessionId: sess.id, targetTurn: 0, supportsNativeRollback: false });
+    expect(atTurn0.lastTurnInputTokens).toBe(0);
+    expect(atTurn0.lastTurnContextTokens).toBe(0);
+    expect(atTurn0.peakContextTokens).toBe(0);
+    expect(orch.assessRollover(sess.id)).toMatchObject({ level: "ok", windowRatio: 0 });
+
+    // Part B: rolloverSessionInTx writes turn_index = 0 plan_update for carriedPlan so Turn 0 rollback restores it
+    const sRoll = orch.createSession({ botId: bot.id, contextWindowTokens: 100_000 });
+    const rt1 = orch.submitTurn({ callerId: "test", requestId: "p11-ro1", sessionId: sRoll.id, userPrompt: "Start plan" });
+    orch.ingestTurnEvent({
+      sessionId: sRoll.id,
+      runId: rt1.runId,
+      generation: rt1.generation,
+      event: {
+        type: "plan_update",
+        planId: "plan-carry",
+        entries: [
+          { content: "Done item", status: "completed", priority: "low" },
+          { content: "Carried unfinished step", status: "in_progress", priority: "high" },
+        ],
+        source: "acp",
+      },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sRoll.id,
+      runId: rt1.runId,
+      generation: rt1.generation,
+      event: { type: "usage", inputTokens: 90_000, cachedTokens: 10_000, outputTokens: 2_000, peakContextTokens: 85_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sRoll.id,
+      runId: rt1.runId,
+      generation: rt1.generation,
+      event: { type: "done", finalText: "Triggered rollover next turn" },
+    });
+
+    // Next turn triggers hard_rollover into successor session
+    const rt2 = orch.submitTurn({ callerId: "test", requestId: "p11-ro2", sessionId: sRoll.id, userPrompt: "Continue" });
+    expect(rt2.rolledOverFrom).toBe(sRoll.id);
+    const succId = rt2.sessionId;
+    expect(orch.getSession(succId)?.latestPlan?.entries.map((e) => e.content)).toEqual(["Carried unfinished step"]);
+
+    // Turn 1 of successor overwrites/clears the plan
+    orch.ingestTurnEvent({
+      sessionId: succId,
+      runId: rt2.runId,
+      generation: rt2.generation,
+      event: { type: "plan_update", entries: [], removed: true },
+    });
+    orch.ingestTurnEvent({
+      sessionId: succId,
+      runId: rt2.runId,
+      generation: rt2.generation,
+      event: { type: "done", finalText: "Cleared plan on turn 1" },
+    });
+    expect(orch.getSession(succId)?.latestPlan).toBeNull();
+
+    // Rolling successor back to Turn 0 MUST restore the carried plan (NOT null!)
+    const rolledSucc = orch.prepareRollback({ sessionId: succId, targetTurn: 0, supportsNativeRollback: false });
+    expect(rolledSucc.latestPlan).not.toBeNull();
+    expect(rolledSucc.latestPlan?.planId).toBe("plan-carry");
+    expect(rolledSucc.latestPlan?.entries.map((e) => e.content)).toEqual(["Carried unfinished step"]);
+
+    db.close();
+  });
+
+  it("v0.7.2 [BE-P1-5 #1]: closes archived session on turn done (and after checkpoint) instead of reverting to idle", () => {
+    const { db, orch, bot } = setupEngine();
+    const ws = orch.createWorkstream({ title: "Closing Workstream" });
+
+    // 1. Non-worktree session archived while running -> done closes it directly
+    const s1 = orch.createSession({ botId: bot.id, workstreamId: ws.id, title: "Coordinator turn" });
+    const t1 = orch.submitTurn({ callerId: "test", requestId: "p15-1", sessionId: s1.id, userPrompt: "Archive workstream" });
+    expect(orch.getSession(s1.id)?.status).toBe("running");
+
+    orch.archiveWorkstream(ws.id, { closeSessions: true });
+    expect(orch.getSession(s1.id)?.archived).toBe(true);
+    expect(orch.getSession(s1.id)?.status).toBe("running");
+
+    orch.ingestTurnEvent({
+      sessionId: s1.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: "Archived cleanly." },
+    });
+    expect(orch.getSession(s1.id)?.status).toBe("closed");
+
+    // 2. Worktree session archived while running -> done enters checkpointing, checkpoint finishes to closed
+    const s2 = orch.createSession({
+      botId: bot.id,
+      worktreePath: "/tmp/wt-archived",
+      title: "Worktree turn",
+    });
+    const t2 = orch.submitTurn({ callerId: "test", requestId: "p15-2", sessionId: s2.id, userPrompt: "Finish work" });
+    orch.updateSession(s2.id, { archived: true });
+    orch.ingestTurnEvent({
+      sessionId: s2.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: { type: "done", finalText: "Work done." },
+    });
+    expect(orch.getSession(s2.id)?.status).toBe("checkpointing");
+    orch.ingestTurnEvent({
+      sessionId: s2.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: {
+        type: "checkpoint",
+        turnIndex: t2.turnIndex,
+        refName: `refs/agentos/checkpoints/${s2.id}/turn/1`,
+        commitOid: "abcdef1234567",
+      },
+    });
+    expect(orch.getSession(s2.id)?.status).toBe("closed");
+
+    db.close();
+  });
+
+  it("v0.7.2 [FE-P1-6 #3 & P2]: migrates v9->v10 offline_dismissed_at, supports dismissOfflineNode lifecycle, and keeps rolled_over_to clean", () => {
+    // 1. v9 -> v10 migration + rolled_over_to backfill hygiene (superseded = 1 and self-loops ignored!)
+    const dbPath = join(tmpdir(), `nous-v10-mig-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.db`);
+    tempDirs.push(dbPath, `${dbPath}-wal`, `${dbPath}-shm`);
+    const now = Date.now();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '9');
+      CREATE TABLE nodes (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, arch TEXT NOT NULL,
+        public_key TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'offline', capabilities TEXT NOT NULL DEFAULT '{}',
+        allowed_roots TEXT NOT NULL DEFAULT '[]', last_heartbeat INTEGER NOT NULL,
+        cpu_load_pct REAL, memory_used_mb REAL, agent_version TEXT, meta_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE TABLE bots (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, default_node_id TEXT NOT NULL,
+        default_provider TEXT NOT NULL, default_model TEXT NOT NULL, default_effort TEXT NOT NULL DEFAULT 'medium',
+        permission_policy TEXT NOT NULL DEFAULT 'L1', max_delegation_depth INTEGER NOT NULL DEFAULT 3,
+        token_budget_per_root INTEGER NOT NULL DEFAULT 10000000, home_dir TEXT NOT NULL,
+        enabled_skills TEXT NOT NULL DEFAULT '[]', config_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, node_id TEXT NOT NULL,
+        parent_session_id TEXT, root_session_id TEXT NOT NULL, edge_kind TEXT NOT NULL DEFAULT 'root',
+        logical_lane_id TEXT, delegation_depth INTEGER NOT NULL DEFAULT 0,
+        entity_key TEXT, title TEXT, source TEXT, project_id TEXT, workstream_id TEXT, stage_tag TEXT,
+        context_mode TEXT NOT NULL DEFAULT 'standard', worktree_id TEXT, worktree_path TEXT, branch_name TEXT,
+        provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL DEFAULT 'medium',
+        context_window_tokens INTEGER NOT NULL DEFAULT 200000, last_turn_input_tokens INTEGER NOT NULL DEFAULT 0,
+        last_turn_context_tokens INTEGER, peak_context_tokens INTEGER NOT NULL DEFAULT 0,
+        native_session_ref TEXT, generation INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'idle',
+        turn_count INTEGER NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0,
+        total_input_tokens INTEGER NOT NULL DEFAULT 0, total_cached_tokens INTEGER NOT NULL DEFAULT 0,
+        total_output_tokens INTEGER NOT NULL DEFAULT 0, continuity_brief TEXT, rolled_over_to TEXT,
+        latest_plan_json TEXT, archived INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE session_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL,
+        turn_index INTEGER NOT NULL, generation INTEGER NOT NULL, kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL, duration_ms INTEGER, superseded INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+      );
+    `);
+    raw
+      .prepare("INSERT INTO nodes (id, name, platform, arch, public_key, status, last_heartbeat) VALUES ('n-off', 'Backup Node', 'linux', 'x64', 'pk', 'offline', ?)")
+      .run(now - 60_000);
+    raw
+      .prepare("INSERT INTO bots (id, name, default_node_id, default_provider, default_model, home_dir, updated_at) VALUES ('b1', 'Bot1', 'n-off', 'codex-acp', 'gpt-5', '/tmp', ?)")
+      .run(now);
+    const insSess = raw.prepare(
+      "INSERT INTO sessions (id, bot_id, node_id, parent_session_id, root_session_id, logical_lane_id, provider, model, status, created_at, updated_at) VALUES (?, 'b1', 'n-off', ?, ?, ?, 'codex-acp', 'gpt-5', 'closed', ?, ?)",
+    );
+    insSess.run("s_superseded", null, "s_superseded", "s_superseded", now - 3000, now - 3000);
+    insSess.run("s_selfloop", null, "s_selfloop", "s_selfloop", now - 2000, now - 2000);
+    insSess.run("s_valid_prev", null, "s_valid_prev", "s_valid_prev", now - 1000, now - 1000);
+    insSess.run("s_valid_next", "s_valid_prev", "s_valid_prev", "s_valid_prev", now - 500, now - 500);
+
+    const insEvt = raw.prepare(
+      "INSERT INTO session_events (event_id, session_id, turn_index, generation, kind, payload_json, superseded, created_at) VALUES (?, ?, 1, 1, 'session_rolled_over', ?, ?, ?)",
+    );
+    // Superseded rollover event MUST NOT backfill rolled_over_to
+    insEvt.run("ev_sup", "s_superseded", JSON.stringify({ successorSessionId: "s_valid_next" }), 1, now - 2900);
+    // Self-loop rollover event MUST NOT backfill rolled_over_to
+    insEvt.run("ev_self", "s_selfloop", JSON.stringify({ successorSessionId: "s_selfloop" }), 0, now - 1900);
+    // Valid rollover event DOES backfill
+    insEvt.run("ev_ok", "s_valid_prev", JSON.stringify({ successorSessionId: "s_valid_next" }), 0, now - 900);
+    raw.close();
+
+    const migrated = new CoreDatabase(dbPath);
+    expect(SCHEMA_VERSION).toBe(10);
+    const meta = migrated.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get() as {
+      value: string;
+    };
+    expect(meta.value).toBe("10");
+    const orch = new CoreOrchestrator(migrated, new CoreEventBus());
+
+    // Verify rolled_over_to backfill hygiene
+    expect(orch.getSession("s_superseded")?.rolledOverTo).toBeNull();
+    expect(orch.getSession("s_selfloop")?.rolledOverTo).toBeNull();
+    expect(orch.getSession("s_valid_prev")?.rolledOverTo).toBe("s_valid_next");
+
+    // Deleting rollover successor clears dangling rolled_over_to on predecessor
+    const delRes = orch.deleteSession("s_valid_next");
+    expect(delRes.deleted).toBe(true);
+    expect(orch.getSession("s_valid_prev")?.rolledOverTo).toBeNull();
+
+    // 2. Offline node dismiss lifecycle
+    // Offline node initially appears in listOfflineNodesForInbox
+    expect(orch.listOfflineNodesForInbox().map((n) => n.id)).toEqual(["n-off"]);
+
+    // Unknown node throws NODE_NOT_FOUND
+    expect(() => orch.dismissOfflineNode("missing-node")).toThrow(GuardrailError);
+    try {
+      orch.dismissOfflineNode("missing-node");
+    } catch (err) {
+      expect((err as GuardrailError).code).toBe("NODE_NOT_FOUND");
+    }
+
+    // Dismissing offline node hides it from inbox while keeping it in listNodes() with offlineDismissedAt
+    const dismissed = orch.dismissOfflineNode("n-off", now + 100);
+    expect(dismissed).toEqual({ nodeId: "n-off", dismissedAt: now + 100 });
+    expect(orch.getNode("n-off")?.offlineDismissedAt).toBe(now + 100);
+    expect(orch.listOfflineNodesForInbox()).toEqual([]);
+    expect(orch.listNodes().map((n) => n.id)).toEqual(["n-off"]);
+
+    // Reconnecting online via upsertNode clears offlineDismissedAt automatically; dismissing online node throws NODE_ONLINE
+    const backOnline = orch.upsertNode({
+      id: "n-off",
+      name: "Backup Node",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pk",
+      capabilities: { acpProviders: [], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+      status: "online",
+    });
+    expect(backOnline.status).toBe("online");
+    expect(backOnline.offlineDismissedAt).toBeNull();
+    try {
+      orch.dismissOfflineNode("n-off");
+      expect.unreachable("should have thrown NODE_ONLINE");
+    } catch (err) {
+      expect(err).toBeInstanceOf(GuardrailError);
+      expect((err as GuardrailError).code).toBe("NODE_ONLINE");
+    }
+
+    // Going offline again re-surfaces it in listOfflineNodesForInbox
+    orch.markNodeOffline("n-off");
+    expect(orch.listOfflineNodesForInbox().map((n) => n.id)).toEqual(["n-off"]);
+
+    // Dismiss again and verify touchNodeHeartbeat ALSO clears offlineDismissedAt when coming online
+    orch.dismissOfflineNode("n-off", now + 200);
+    expect(orch.listOfflineNodesForInbox()).toEqual([]);
+    orch.touchNodeHeartbeat("n-off", now + 300);
+    expect(orch.getNode("n-off")?.offlineDismissedAt).toBeNull();
+    orch.markNodeOffline("n-off");
+    expect(orch.listOfflineNodesForInbox().map((n) => n.id)).toEqual(["n-off"]);
+
+    migrated.close();
+
+    // Reopening DB preserves cleared rolled_over_to (does NOT re-populate dangling pointer to deleted s_valid_next!)
+    const reopened = new CoreDatabase(dbPath);
+    const orch2 = new CoreOrchestrator(reopened, new CoreEventBus());
+    expect(orch2.getSession("s_valid_prev")?.rolledOverTo).toBeNull();
+    reopened.close();
   });
 });

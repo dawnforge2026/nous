@@ -1190,4 +1190,80 @@ describe("@nous/protocol schemas", () => {
     expect(fullObs.filters?.range).toBe("7d");
     expect(fullObs.toolLatencyByCategory[1]?.category).toBe("approval_wait");
   });
+
+  it("v0.7.2 pre-merge polish: enforces PlanEntry/PlanSnapshot/PlanUpdate length caps and NodeRecord.offlineDismissedAt", () => {
+    const now = Date.now();
+
+    // Exact max boundary values succeed
+    const maxEntry = PlanEntrySchema.parse({
+      content: "c".repeat(512),
+      status: "in_progress",
+      activeForm: "a".repeat(256),
+    });
+    expect(maxEntry.content).toHaveLength(512);
+    expect(maxEntry.activeForm).toHaveLength(256);
+
+    const maxSnap = SessionPlanSnapshotSchema.parse({
+      planId: "p".repeat(128),
+      entries: [maxEntry],
+      turnIndex: 0,
+      updatedAt: now,
+    });
+    expect(maxSnap.planId).toHaveLength(128);
+
+    const maxEvt = CanonicalTurnEventSchema.parse({
+      type: "plan_update",
+      planId: "p".repeat(128),
+      entries: [maxEntry],
+    });
+    expect(maxEvt.type).toBe("plan_update");
+
+    // Exceeding bounds fails cleanly
+    expect(() => PlanEntrySchema.parse({ content: "c".repeat(513), status: "pending" })).toThrow();
+    expect(() =>
+      PlanEntrySchema.parse({ content: "ok", status: "pending", activeForm: "a".repeat(257) }),
+    ).toThrow();
+    expect(() =>
+      SessionPlanSnapshotSchema.parse({
+        planId: "p".repeat(129),
+        entries: [{ content: "ok", status: "pending" }],
+        turnIndex: 0,
+        updatedAt: now,
+      }),
+    ).toThrow();
+    expect(() =>
+      CanonicalTurnEventSchema.parse({
+        type: "plan_update",
+        planId: "p".repeat(129),
+        entries: [{ content: "ok", status: "pending" }],
+      }),
+    ).toThrow();
+
+    // NodeRecordSchema.offlineDismissedAt accepts positive int, null, or omitted
+    const dismissedNode = NodeRecordSchema.parse({
+      id: "node-offline-1",
+      name: "Backup Node",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pk",
+      status: "offline",
+      capabilities: {},
+      lastHeartbeat: now - 60_000,
+      offlineDismissedAt: now,
+    });
+    expect(dismissedNode.offlineDismissedAt).toBe(now);
+
+    const nullDismissedNode = NodeRecordSchema.parse({
+      id: "node-online-1",
+      name: "Primary Node",
+      platform: "darwin",
+      arch: "arm64",
+      publicKey: "pk",
+      status: "online",
+      capabilities: {},
+      lastHeartbeat: now,
+      offlineDismissedAt: null,
+    });
+    expect(nullDismissedNode.offlineDismissedAt).toBeNull();
+  });
 });

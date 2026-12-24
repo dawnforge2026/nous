@@ -54,7 +54,7 @@ export interface SettingsViewProps {
   localProfiles: LocalProfileSummary[];
   savedHubs: SavedHubBookmark[];
   onChangeThemePreference: (pref: ThemePreference) => void;
-  onUpdateHubUrl: (url: string) => void | Promise<void>;
+  onUpdateHubUrl?: (url: string) => void | boolean | Promise<void | boolean>;
   onConnectLocalProfile: (profile: LocalProfileSummary) => Promise<void>;
   onConnectSavedHub: (bookmark: SavedHubBookmark) => Promise<void>;
   onSaveHubBookmark: (name: string, hubUrl: string) => void;
@@ -85,7 +85,6 @@ export function SettingsView({
   onKnowledgeDirtyChange,
 }: SettingsViewProps) {
   const confirm = useConfirm();
-  // macDragRegionProps attaches data-tauri-drag-region ONLY on macOS Overlay titlebar (never on Windows).
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
 
   const knowledgeDirtyRef = useRef(false);
@@ -187,8 +186,15 @@ export function SettingsView({
       setProbingHubUrl(false);
     }
 
-    await onUpdateHubUrl(clean);
-    toast.success("已验证并切换 Hub 连接地址");
+    if (!onUpdateHubUrl) return;
+    try {
+      const updated = await onUpdateHubUrl(clean);
+      if (updated !== false) {
+        toast.success("已验证并切换 Hub 连接地址");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "切换 Hub 连接地址失败");
+    }
   }
 
   function handleSaveUpdaterEndpoint(e: React.FormEvent) {
@@ -261,7 +267,7 @@ export function SettingsView({
 
   return (
     <div style={{ height: "100%", display: "flex", flexDirection: "column", minWidth: 0 }}>
-      {/* Unified 48px .nous-topbar aligned with sidebar 48px divider (PR-C-1, PR-A-P0-6) */}
+      {/* Unified 48px .nous-topbar aligned with sidebar 48px divider (PR-C-1, PR-A-P0-6, FE-P1-3) */}
       <header
         className="nous-topbar"
         {...dragProps}
@@ -271,41 +277,50 @@ export function SettingsView({
           flexWrap: "nowrap",
         }}
       >
-        <div
-          {...dragProps}
-          style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1, height: "100%" }}
-        >
+        <div {...dragProps} className="nous-topbar-title-block">
           <Settings size={17} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
           <h1
             {...dragProps}
-            style={{
-              margin: 0,
-              fontSize: "var(--font-size-md)",
-              fontWeight: 650,
-              whiteSpace: "nowrap",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-            }}
+            className="nous-topbar-title"
+            style={{ fontSize: "var(--font-size-md)", fontWeight: 650 }}
           >
             系统设置与全局规则
           </h1>
-          <span className="ui-badge mono" style={{ flexShrink: 0 }}>
+          <span className="ui-badge mono nous-topbar-secondary-badge" style={{ flexShrink: 0 }}>
             {activeProfile}
           </span>
-          <div {...dragProps} style={{ flex: "1 1 0px", alignSelf: "stretch" }} />
+          <div {...dragProps} className="nous-topbar-drag-spacer" />
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          <button type="button" className="ui-btn ui-btn-xs" onClick={onCheckUpdates}>
+        <div className="nous-topbar-actions">
+          <button
+            type="button"
+            className="ui-btn ui-btn-xs"
+            onClick={onCheckUpdates}
+            title={`检查更新 (v${WEB_APP_VERSION})`}
+            aria-label={`检查更新 (v${WEB_APP_VERSION})`}
+          >
             <Download size={12} />
-            <span>检查更新 (v{WEB_APP_VERSION})</span>
+            <span className="nous-topbar-btn-label">检查更新 (v{WEB_APP_VERSION})</span>
           </button>
-          <button type="button" className="ui-btn ui-btn-danger-ghost ui-btn-xs" onClick={() => void onDisconnect()}>
+          <button
+            type="button"
+            className="ui-btn ui-btn-danger-ghost ui-btn-xs"
+            onClick={() => void onDisconnect()}
+            title="断开 / 重新登录"
+            aria-label="断开 / 重新登录"
+          >
             <LogOut size={12} />
-            <span>断开 / 重新登录</span>
+            <span className="nous-topbar-btn-label">断开 / 重新登录</span>
           </button>
         </div>
       </header>
+
+      {/* Mobile-only compact meta strip (<= 640px) */}
+      <div className="nous-mobile-meta-strip">
+        <span className="ui-badge mono">{activeProfile}</span>
+        <span className="ui-badge mono">v{WEB_APP_VERSION}</span>
+      </div>
 
       {/* 2 Sub-Tabs: 连接与外观 / 全局硬约束 (INVARIANTS.md) — eliminates 480px nested scroll trap (PR-C-6) */}
       <div

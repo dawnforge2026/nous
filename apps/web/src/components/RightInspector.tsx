@@ -3734,8 +3734,13 @@ export function RightInspector({
   const lastParentPulseAtRef = useRef(0);
   const parentPulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // Reset stale event-referenced child IDs when switching sessions/Hubs while on another tab
   useEffect(() => {
-    if (!session || !lastEventSessionId || !chainIds.has(lastEventSessionId)) return;
+    setEventReferencedChildIds([]);
+  }, [session?.id, hubUrl]);
+
+  useEffect(() => {
+    if (activeTab !== "child" || !session || !lastEventSessionId || !chainIds.has(lastEventSessionId)) return;
     const now = Date.now();
     const elapsed = now - lastParentPulseAtRef.current;
     if (elapsed >= 2500) {
@@ -3748,7 +3753,7 @@ export function RightInspector({
         setParentEventPulse((p) => p + 1);
       }, 2500 - elapsed);
     }
-  }, [session?.id, eventTick, lastEventSessionId, chainIds]);
+  }, [activeTab, session?.id, eventTick, lastEventSessionId, chainIds]);
 
   useEffect(() => {
     return () => {
@@ -3757,12 +3762,17 @@ export function RightInspector({
         parentPulseTimerRef.current = null;
       }
     };
-  }, [session?.id]);
+  }, [session?.id, activeTab]);
 
   // Fetch & cache parent session durable events to discover event-referenced childSessionIds
+  // Strictly gated to `activeTab === "child"` so Diff/Files/Terminal/Info never trigger 5x concurrent tail=200 bursts (P2)
   useEffect(() => {
     if (!session) {
       setEventReferencedChildIds([]);
+      setParentEventsLoading(false);
+      return;
+    }
+    if (activeTab !== "child") {
       setParentEventsLoading(false);
       return;
     }
@@ -3824,11 +3834,11 @@ export function RightInspector({
     return () => {
       ac.abort();
     };
-  }, [hubUrl, session?.id, session?.turnCount, chainSessionKey, parentEventPulse]);
+  }, [activeTab, hubUrl, session?.id, session?.turnCount, chainSessionKey, parentEventPulse]);
 
   // Resolve any event-referenced childSessionIds missing from childSessions & allSessions via GET /api/v1/sessions/:id
   useEffect(() => {
-    if (eventReferencedChildIds.length === 0) return;
+    if (activeTab !== "child" || eventReferencedChildIds.length === 0) return;
     const knownIds = new Set<string>();
     for (const cs of childSessions) knownIds.add(cs.id);
     for (const s of allSessions ?? []) knownIds.add(s.id);
@@ -3868,7 +3878,7 @@ export function RightInspector({
     return () => {
       ac.abort();
     };
-  }, [hubUrl, eventReferencedChildIds, childSessions, allSessions, fetchedChildSessionsById]);
+  }, [activeTab, hubUrl, eventReferencedChildIds, childSessions, allSessions, fetchedChildSessionsById]);
 
   const aggregatedChildSessions = useMemo(() => {
     const byId = new Map<string, SessionSummary>();
@@ -3876,12 +3886,18 @@ export function RightInspector({
     for (const s of allSessions ?? []) {
       allById.set(s.id, s);
     }
+    const activeLaneId = session?.logicalLaneId?.trim() || null;
+    const isSameRolloverChain = (candidate: SessionSummary): boolean =>
+      chainIds.has(candidate.id) ||
+      candidate.id === session?.rolledOverTo ||
+      candidate.edgeKind === "rollover" ||
+      Boolean(activeLaneId && candidate.logicalLaneId?.trim() === activeLaneId);
 
     // (c) Event-referenced child session IDs (prefer live summary from allSessions when available)
     for (const cid of eventReferencedChildIds) {
       if (chainIds.has(cid)) continue;
       const resolved = allById.get(cid) ?? fetchedChildSessionsById[cid];
-      if (resolved) {
+      if (resolved && !isSameRolloverChain(resolved)) {
         byId.set(resolved.id, resolved);
       }
     }
@@ -3889,7 +3905,7 @@ export function RightInspector({
     // (b) Rollover-chain parentSessionId matches from allSessions
     if (session && allSessions) {
       for (const s of allSessions) {
-        if (s.parentSessionId && chainIds.has(s.parentSessionId) && !chainIds.has(s.id)) {
+        if (s.parentSessionId && chainIds.has(s.parentSessionId) && !isSameRolloverChain(s)) {
           byId.set(s.id, s);
         }
       }
@@ -3897,7 +3913,7 @@ export function RightInspector({
 
     // (a) Explicitly passed childSessions prop (highest freshness priority)
     for (const cs of childSessions) {
-      if (!chainIds.has(cs.id)) {
+      if (!isSameRolloverChain(cs)) {
         byId.set(cs.id, cs);
       }
     }

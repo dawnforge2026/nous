@@ -6,9 +6,18 @@ import { join } from "node:path";
 import WebSocket from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ChannelAdapter } from "@nous/channel-sdk";
+import { assertNoSecrets } from "@nous/knowledge";
 import type { OutboundResponse } from "@nous/protocol";
 import { generateEd25519KeyPair, signChallenge } from "./auth.js";
-import { HUB_VERSION, HubServer } from "./hub-server.js";
+import {
+  compareSemver,
+  HUB_VERSION,
+  HubServer,
+  isDisallowedUpdateIp,
+  isUnderRemoteRoot,
+  normalizeRemotePath,
+  parseSafeUpdateEndpointUrl,
+} from "./hub-server.js";
 
 const HOST_PLATFORM =
   process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
@@ -222,23 +231,12 @@ describe("v0.7.2 HubServer hardening, Plan Bar, Workstream v2, Repo Files & Obse
     const repoDir = join(allowedRoot, "repo-a");
     mkdirSync(repoDir, { recursive: true });
 
-    // Local mock updater server (healthy + broken endpoints)
-    let updaterMode: "ok" | "error" = "ok";
-    const mockUpdater = createServer((req, res) => {
-      if (req.url === "/latest.json" && updaterMode === "ok") {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            version: "0.7.9",
-            notes: "Test mirror release",
-            pub_date: "2026-12-24T00:00:00Z",
-            releaseUrl: "https://example.invalid/releases/v0.7.9",
-          }),
-        );
-        return;
-      }
-      res.writeHead(503, { "content-type": "text/plain" });
-      res.end("upstream unavailable");
+    // Local loopback server (must NEVER be hit by /api/v1/updates/latest SSRF attempts)
+    let loopbackUpdaterHits = 0;
+    const mockUpdater = createServer((_req, res) => {
+      loopbackUpdaterHits += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ version: "9.9.9" }));
     });
     await new Promise<void>((resolve) => mockUpdater.listen(0, "127.0.0.1", resolve));
     const updaterPort = (mockUpdater.address() as AddressInfo).port;
@@ -254,7 +252,23 @@ describe("v0.7.2 HubServer hardening, Plan Bar, Workstream v2, Repo Files & Obse
       knowledgeDir: join(dir, "knowledge"),
       port: 0,
       outboxPollMs: 25,
-      updateManifestUrl: `http://127.0.0.1:${updaterPort}/broken.json`,
+      updateManifestUrl: "https://releases.example.test/broken.json",
+      updateDnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      updateFetch: (async (input: string | URL | Request) => {
+        const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (u === "https://releases.example.test/latest.json") {
+          return new Response(
+            JSON.stringify({
+              version: "0.7.9",
+              notes: "Test mirror release",
+              pub_date: "2026-12-24T00:00:00Z",
+              releaseUrl: "https://example.invalid/releases/v0.7.9",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("upstream unavailable", { status: 503 });
+      }) as typeof fetch,
     });
     cleanups.push(() => hub.stop());
 
@@ -514,7 +528,7 @@ describe("v0.7.2 HubServer hardening, Plan Bar, Workstream v2, Repo Files & Obse
     expect(offlineUpd.currentVersion).toBe(HUB_VERSION);
     expect(offlineUpd.latestVersion).toBeNull();
 
-    const mirrorUrl = `http://127.0.0.1:${updaterPort}/latest.json`;
+    const mirrorUrl = "https://releases.example.test/latest.json";
     const mirrorRes = await fetch(
       `${info.baseUrl}/api/v1/updates/latest?force=1&endpoint=${encodeURIComponent(mirrorUrl)}`,
       { headers },
@@ -532,6 +546,16 @@ describe("v0.7.2 HubServer hardening, Plan Bar, Workstream v2, Repo Files & Obse
     expect(mirrorJson.version).toBe("0.7.9");
     expect(mirrorJson.latestVersion).toBe("0.7.9");
     expect(mirrorJson.currentVersion).toBe(HUB_VERSION);
+
+    const loopbackSsrfRes = await fetch(
+      `${info.baseUrl}/api/v1/updates/latest?force=1&endpoint=${encodeURIComponent(`http://127.0.0.1:${updaterPort}/latest.json`)}`,
+      { headers },
+    );
+    expect(loopbackSsrfRes.status).toBe(400);
+    expect(((await loopbackSsrfRes.json()) as { error: string }).error).toBe(
+      "INVALID_UPDATER_ENDPOINT",
+    );
+    expect(loopbackUpdaterHits).toBe(0);
 
     const badEndpointRes = await fetch(
       `${info.baseUrl}/api/v1/updates/latest?endpoint=${encodeURIComponent("file:///etc/passwd")}`,
@@ -768,13 +792,16 @@ describe("v0.7.2 HubServer hardening, Plan Bar, Workstream v2, Repo Files & Obse
     });
     expect(workerBOwnDoc.isError).toBe(false);
 
-    // Coordinator CAN still update Worker A's doc
+    // Coordinator CAN still update Worker A's doc and preserves Worker A as original author
     const coordManageDoc = await callMcpTool(info.baseUrl, hub, rootSess.id, "nous_workstream_write_doc", {
       slug: "api-plan",
       title: "API Plan (Final)",
       contentMd: "Finalized endpoint contract and pagination cursors.\n- 注意: always validate beforeSeq as integer.",
     });
     expect(coordManageDoc.isError).toBe(false);
+    expect((coordManageDoc.data as { doc: { authorBotId: string | null } }).doc.authorBotId).toBe(
+      workerABot.id,
+    );
 
     // 4. REST PATCH /api/v1/workstreams/:id phase update & POST /generate-closure-summary
     const patchPhaseRes = await fetch(`${info.baseUrl}/api/v1/workstreams/${wsId}`, {
@@ -797,15 +824,19 @@ describe("v0.7.2 HubServer hardening, Plan Bar, Workstream v2, Repo Files & Obse
     );
     expect(genClosureRes.status).toBe(200);
     const closureJson = (await genClosureRes.json()) as {
+      mode: string;
+      usedBotCoordinator: boolean;
       closureSummary: string;
       suggestedDrafts: Array<{ title: string; summary: string; contentMd: string; targetScope: string }>;
     };
+    expect(closureJson.mode).toBe("deterministic");
+    expect(closureJson.usedBotCoordinator).toBe(false);
     expect(closureJson.closureSummary).toContain("## 最终方案");
     expect(closureJson.closureSummary).toContain("## 关键拍板");
     expect(closureJson.closureSummary).toContain("## 踩坑与可复用结论");
     expect(closureJson.suggestedDrafts.length).toBeGreaterThan(0);
 
-    // 5. nous_workstream_archive: rejects when another session is running unless forceRunning=true
+    // 5. nous_workstream_archive: rejects when another session is running unless forceRunning=true (L2 gated!)
     hub.orchestrator.submitTurn({
       callerId: "test",
       requestId: "child-running-1",
@@ -830,16 +861,33 @@ describe("v0.7.2 HubServer hardening, Plan Bar, Workstream v2, Repo Files & Obse
     const secretArchive = await callMcpTool(info.baseUrl, hub, rootSess.id, "nous_workstream_archive", {
       workstreamId: wsId,
       closureSummary: "apiKey: sk-1234567890abcdef1234567890abcdef",
-      forceRunning: true,
     });
     expect(secretArchive.isError).toBe(true);
     expect(secretArchive.text).toMatch(/secret/i);
 
-    const forcedArchive = await callMcpTool(info.baseUrl, hub, rootSess.id, "nous_workstream_archive", {
+    const forceArchiveApprPromise = ui.waitFor(
+      (f) => f.scope === "durable" && f.event.kind === "approval_req" && f.event.sessionId === rootSess.id,
+    );
+    const forcedArchivePromise = callMcpTool(info.baseUrl, hub, rootSess.id, "nous_workstream_archive", {
       workstreamId: wsId,
       closureSummary: closureJson.closureSummary,
       forceRunning: true,
     });
+    const forceArchiveApprFrame = await forceArchiveApprPromise;
+    const forceApprovalId = String(
+      (forceArchiveApprFrame.event.payload as { approvalId?: string }).approvalId ?? "",
+    );
+    expect(forceApprovalId).toBeTruthy();
+    const resolveForceRes = await fetch(
+      `${info.baseUrl}/api/v1/approvals/${encodeURIComponent(forceApprovalId)}/resolve`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sessionId: rootSess.id, decision: "allow_once", resolvedBy: "owner" }),
+      },
+    );
+    expect(resolveForceRes.status).toBe(200);
+    const forcedArchive = await forcedArchivePromise;
     expect(forcedArchive.isError).toBe(false);
     expect((forcedArchive.data as { workstream: { status: string } }).workstream.status).toBe("archived");
 
@@ -1699,5 +1747,979 @@ describe("v0.7.2 HubServer hardening, Plan Bar, Workstream v2, Repo Files & Obse
       expect(obs.toolLatencyByCategory.some((c) => c.category === "delegate")).toBe(true);
       expect(obs.toolLatencyByCategory.some((c) => c.category === "approval_wait")).toBe(true);
     }
+  });
+
+  it("[BE-P0-2 & BE-P1-6 #2] hardens isUnderRemoteRoot, blocks empty-allowedRoots & .git cwd reads, maps SENSITIVE_FILE_BLOCKED to 403, and maps invalid/unknown git refs to 400", async () => {
+    // 1. Cross-OS isUnderRemoteRoot & normalizeRemotePath unit coverage
+    expect(normalizeRemotePath("linux", "/workspace/repo/../etc/passwd")).toBe("/workspace/etc/passwd");
+    expect(normalizeRemotePath("linux", "/workspace/../../etc/passwd")).toBe("/etc/passwd");
+    expect(normalizeRemotePath("win32", "C:/work/repo/../secret")).toBe("C:\\work\\secret");
+    expect(isUnderRemoteRoot("linux", "/workspace/../etc/passwd", ["/workspace"])).toBe(false);
+    expect(isUnderRemoteRoot("linux", "/workspace/repo", ["/"])).toBe(true);
+    expect(isUnderRemoteRoot("linux", "relative/path", ["/"])).toBe(false);
+    expect(isUnderRemoteRoot("linux", "/workspace2/repo", ["/workspace"])).toBe(false);
+    expect(isUnderRemoteRoot("win32", "C:\\work\\..\\Windows\\System32", ["C:\\work"])).toBe(false);
+    expect(isUnderRemoteRoot("win32", "C:\\work\\repo", ["C:\\"])).toBe(true);
+    expect(isUnderRemoteRoot("win32", "D:\\work\\repo", ["C:\\"])).toBe(false);
+
+    const dir = makeDir("nous-v072-p02");
+    const repoPath = join(dir, "registered-repo");
+    const unregisteredPath = join(dir, "unregistered-dir");
+    mkdirSync(repoPath, { recursive: true });
+    mkdirSync(unregisteredPath, { recursive: true });
+
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      knowledgeDir: join(dir, "knowledge"),
+      port: 0,
+      outboxPollMs: 25,
+    });
+    cleanups.push(() => hub.stop());
+    const info = await hub.start();
+    const headers = {
+      authorization: `Bearer ${hub.apiToken}`,
+      "content-type": "application/json",
+    };
+
+    // Connect node with EMPTY allowedRoots to verify fail-closed repo-files boundary!
+    const emptyRootsNode = await connectMockNode({
+      wsUrl: info.localWsNodeUrl,
+      nodeId: "node-empty-roots",
+      allowedRoots: [],
+      onRpc: (method, params) => {
+        if (method === "repo.list_files") {
+          return {
+            repoRoot: String(params.repoRoot),
+            path: String(params.relPath ?? ""),
+            entries: [{ name: "README.md", path: "README.md", kind: "file", size: 12 }],
+            truncated: false,
+          };
+        }
+        if (method === "repo.read_file") {
+          if (String(params.relPath) === ".env") {
+            throw new Error(
+              'SENSITIVE_FILE_BLOCKED: Reading sensitive credential file ".env" is not allowed',
+            );
+          }
+          return {
+            repoRoot: String(params.repoRoot),
+            path: String(params.relPath),
+            size: 12,
+            binary: false,
+            truncated: false,
+            content: "hello\n",
+          };
+        }
+        if (method === "worktree.live_diff") {
+          if (String(params.baseRef) === "nonexistent-branch") {
+            throw new Error("fatal: ambiguous argument 'nonexistent-branch': unknown revision or path not in the working tree.");
+          }
+          return { mode: String(params.mode), diff: "", truncated: false, byteLength: 0 };
+        }
+        return { ok: true };
+      },
+    });
+
+    // Empty allowedRoots + no registered project/worktree/session -> MUST reject arbitrary filesystem read!
+    const arbitraryTreeRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node-empty-roots/files/tree?cwd=${encodeURIComponent(unregisteredPath)}`,
+      { headers },
+    );
+    expect(arbitraryTreeRes.status).toBe(400);
+    expect(((await arbitraryTreeRes.json()) as { error: string }).error).toBe(
+      "PATH_OUTSIDE_ALLOWED_ROOTS",
+    );
+    expect(emptyRootsNode.calls).toHaveLength(0);
+
+    // Register a project on node-empty-roots -> registered repoPath is allowed, sibling unregisteredPath stays blocked
+    hub.orchestrator.createProject({
+      name: "Demo Project",
+      nodeId: "node-empty-roots",
+      repoPath,
+      defaultBranch: "main",
+    });
+
+    const allowedTreeRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node-empty-roots/files/tree?cwd=${encodeURIComponent(repoPath)}`,
+      { headers },
+    );
+    expect(allowedTreeRes.status).toBe(200);
+
+    const siblingTreeRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node-empty-roots/files/tree?cwd=${encodeURIComponent(unregisteredPath)}`,
+      { headers },
+    );
+    expect(siblingTreeRes.status).toBe(400);
+    expect(((await siblingTreeRes.json()) as { error: string }).error).toBe(
+      "PATH_OUTSIDE_ALLOWED_ROOTS",
+    );
+
+    // Upfront .git cwd segment rejection (never forwarded to node RPC)
+    const rpcCountBeforeGit = emptyRootsNode.calls.length;
+    const gitCwdRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node-empty-roots/files/content?cwd=${encodeURIComponent(join(repoPath, ".git"))}&path=config`,
+      { headers },
+    );
+    expect(gitCwdRes.status).toBe(400);
+    expect(((await gitCwdRes.json()) as { error: string }).error).toBe("INVALID_PATH");
+    expect(emptyRootsNode.calls.length).toBe(rpcCountBeforeGit);
+
+    // SENSITIVE_FILE_BLOCKED from node RPC maps to HTTP 403
+    const envReadRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node-empty-roots/files/content?cwd=${encodeURIComponent(repoPath)}&path=.env`,
+      { headers },
+    );
+    expect(envReadRes.status).toBe(403);
+    expect(((await envReadRes.json()) as { error: string }).error).toBe("SENSITIVE_FILE_BLOCKED");
+
+    // [BE-P1-6 #2] baseRef upfront validation (400 INVALID_GIT_REF) & git revision error 400 mapping
+    const bot = hub.orchestrator.createBot({
+      name: "diff-bot",
+      defaultNodeId: "node-empty-roots",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-m1",
+      homeDir: repoPath,
+    });
+    const sess = hub.orchestrator.createSession({
+      botId: bot.id,
+      nodeId: "node-empty-roots",
+      worktreePath: repoPath,
+    });
+
+    const rpcBeforeBadRef = emptyRootsNode.calls.length;
+    const flagLiveDiffRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node-empty-roots/worktrees/live-diff?worktreePath=${encodeURIComponent(repoPath)}&mode=vs_base&base=${encodeURIComponent("--output=/tmp/evil")}`,
+      { headers },
+    );
+    expect(flagLiveDiffRes.status).toBe(400);
+    expect(((await flagLiveDiffRes.json()) as { error: string }).error).toBe("INVALID_GIT_REF");
+
+    const rangeSessDiffRes = await fetch(
+      `${info.baseUrl}/api/v1/sessions/${sess.id}/diff?mode=vs_base&base=${encodeURIComponent("main..HEAD")}`,
+      { headers },
+    );
+    expect(rangeSessDiffRes.status).toBe(400);
+    expect(((await rangeSessDiffRes.json()) as { error: string }).error).toBe("INVALID_GIT_REF");
+    expect(emptyRootsNode.calls.length).toBe(rpcBeforeBadRef);
+
+    const unknownRevRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node-empty-roots/worktrees/live-diff?worktreePath=${encodeURIComponent(repoPath)}&mode=vs_base&base=nonexistent-branch`,
+      { headers },
+    );
+    expect(unknownRevRes.status).toBe(400);
+    expect(((await unknownRevRes.json()) as { error: string }).error).toBe("INVALID_GIT_REF");
+  });
+
+  it("[BE-P0-3] blocks unrelated L1 self-bind, child includeSubtree parent/sibling hijack, and L0/non-owner session rebinding into sensitive workstreams", async () => {
+    const dir = makeDir("nous-v072-p03");
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      knowledgeDir: join(dir, "knowledge"),
+      port: 0,
+      outboxPollMs: 25,
+      nonOwnerMode: "read_only_l0",
+    });
+    cleanups.push(() => hub.stop());
+    const info = await hub.start();
+
+    await connectMockNode({
+      wsUrl: info.localWsNodeUrl,
+      nodeId: "node-p03",
+      allowedRoots: [dir],
+    });
+
+    const coordBot = hub.orchestrator.createBot({
+      name: "coord-p03",
+      defaultNodeId: "node-p03",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-m1",
+      homeDir: dir,
+      permissionPolicy: "L1",
+    });
+    const childBot = hub.orchestrator.createBot({
+      name: "child-p03",
+      defaultNodeId: "node-p03",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-m1",
+      homeDir: dir,
+      permissionPolicy: "L1",
+    });
+    const siblingBot = hub.orchestrator.createBot({
+      name: "sibling-p03",
+      defaultNodeId: "node-p03",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-m1",
+      homeDir: dir,
+      permissionPolicy: "L1",
+    });
+    const intruderBot = hub.orchestrator.createBot({
+      name: "intruder-p03",
+      defaultNodeId: "node-p03",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-m1",
+      homeDir: dir,
+      permissionPolicy: "L1",
+    });
+
+    // Workstream with coordinatorBotId set AND workstream with coordinatorBotId === null
+    const sensitiveWs = hub.orchestrator.createWorkstream({
+      title: "Sensitive Roadmap",
+      briefMd: "Private architecture milestones.",
+      coordinatorBotId: coordBot.id,
+    });
+    const unassignedWs = hub.orchestrator.createWorkstream({
+      title: "Human Unassigned Workstream",
+      briefMd: "Owned by human UI.",
+      coordinatorBotId: null,
+    });
+
+    // Tree 1: parent -> child -> grandchild, plus sibling
+    const parentSess = hub.orchestrator.createSession({
+      botId: coordBot.id,
+      workstreamId: sensitiveWs.id,
+      title: "Parent Coordinator",
+    });
+    const childSess = hub.orchestrator.createSession({
+      botId: childBot.id,
+      parentSessionId: parentSess.id,
+      workstreamId: sensitiveWs.id,
+      title: "Child Worker",
+    });
+    const grandchildSess = hub.orchestrator.createSession({
+      botId: childBot.id,
+      parentSessionId: childSess.id,
+      workstreamId: sensitiveWs.id,
+      title: "Grandchild Worker",
+    });
+    const siblingSess = hub.orchestrator.createSession({
+      botId: siblingBot.id,
+      parentSessionId: parentSess.id,
+      workstreamId: sensitiveWs.id,
+      title: "Sibling Worker",
+    });
+    const intruderSess = hub.orchestrator.createSession({
+      botId: intruderBot.id,
+      title: "Unrelated Intruder",
+    });
+
+    // (a) Unrelated L1 bot attempting to self-bind into someone else's workstream (both assigned & null coordinator) -> REJECTED!
+    const selfBindAssigned = await callMcpTool(
+      info.baseUrl,
+      hub,
+      intruderSess.id,
+      "nous_workstream_bind_session",
+      { workstreamId: sensitiveWs.id },
+    );
+    expect(selfBindAssigned.isError).toBe(true);
+    expect(selfBindAssigned.text).toContain("FORBIDDEN_WORKSTREAM_ACCESS");
+    expect(hub.orchestrator.getSession(intruderSess.id)?.workstreamId).toBeNull();
+
+    const selfBindUnassigned = await callMcpTool(
+      info.baseUrl,
+      hub,
+      intruderSess.id,
+      "nous_workstream_bind_session",
+      { workstreamId: unassignedWs.id },
+    );
+    expect(selfBindUnassigned.isError).toBe(true);
+    expect(selfBindUnassigned.text).toContain("FORBIDDEN_WORKSTREAM_ACCESS");
+    expect(hub.orchestrator.getSession(intruderSess.id)?.workstreamId).toBeNull();
+
+    // (b) Child bot trying to hijack parent coordinator & sibling sessions via includeSubtree: true!
+    // Child creates a separate workstream with bindCurrentSession: true, includeSubtree: true
+    const childCreateWs = await callMcpTool(
+      info.baseUrl,
+      hub,
+      childSess.id,
+      "nous_workstream_create",
+      { title: "Child Side Quest", bindCurrentSession: true, includeSubtree: true },
+    );
+    expect(childCreateWs.isError).toBe(false);
+    const sideWsId = (childCreateWs.data as { workstream: { id: string }; boundSessionIds: string[] }).workstream.id;
+    const childBoundIds = (childCreateWs.data as { boundSessionIds: string[] }).boundSessionIds;
+    // ONLY child & grandchild moved; parent & sibling MUST remain untouched on sensitiveWs!
+    expect(childBoundIds).toContain(childSess.id);
+    expect(childBoundIds).toContain(grandchildSess.id);
+    expect(childBoundIds).not.toContain(parentSess.id);
+    expect(childBoundIds).not.toContain(siblingSess.id);
+    expect(hub.orchestrator.getSession(parentSess.id)?.workstreamId).toBe(sensitiveWs.id);
+    expect(hub.orchestrator.getSession(siblingSess.id)?.workstreamId).toBe(sensitiveWs.id);
+
+    // Child explicitly calling nous_workstream_bind_session targeting parentSess or siblingSess -> REJECTED!
+    const hijackParent = await callMcpTool(
+      info.baseUrl,
+      hub,
+      childSess.id,
+      "nous_workstream_bind_session",
+      { workstreamId: sideWsId, sessionId: parentSess.id, includeSubtree: true },
+    );
+    expect(hijackParent.isError).toBe(true);
+    expect(hijackParent.text).toContain("FORBIDDEN_SESSION_ACCESS");
+
+    const hijackSibling = await callMcpTool(
+      info.baseUrl,
+      hub,
+      childSess.id,
+      "nous_workstream_bind_session",
+      { workstreamId: sideWsId, sessionId: siblingSess.id, includeSubtree: true },
+    );
+    expect(hijackSibling.isError).toBe(true);
+    expect(hijackSibling.text).toContain("FORBIDDEN_SESSION_ACCESS");
+    expect(hub.orchestrator.getSession(parentSess.id)?.workstreamId).toBe(sensitiveWs.id);
+    expect(hub.orchestrator.getSession(siblingSess.id)?.workstreamId).toBe(sensitiveWs.id);
+
+    // Child calling nous_workstream_bind_session on ITSELF with includeSubtree: true only touches child + grandchild
+    const rebindSelfSubtree = await callMcpTool(
+      info.baseUrl,
+      hub,
+      childSess.id,
+      "nous_workstream_bind_session",
+      { workstreamId: sideWsId, includeSubtree: true },
+    );
+    expect(rebindSelfSubtree.isError).toBe(false);
+    const selfUpdated = (rebindSelfSubtree.data as { updatedSessionIds: string[] }).updatedSessionIds;
+    expect(selfUpdated).not.toContain(parentSess.id);
+    expect(selfUpdated).not.toContain(siblingSess.id);
+    expect(hub.orchestrator.getSession(parentSess.id)?.workstreamId).toBe(sensitiveWs.id);
+    expect(hub.orchestrator.getSession(siblingSess.id)?.workstreamId).toBe(sensitiveWs.id);
+
+    // (c) L1 session trying to rebind a same-Bot L0 non-owner session into sensitiveWs -> REJECTED with FORBIDDEN_L0_REBIND!
+    const sameBotL0Sess = hub.orchestrator.createSession({
+      botId: coordBot.id,
+      title: "Same-Bot Non-Owner Group Chat",
+    });
+    hub.orchestrator.submitTurn({
+      callerId: "channel:mock-chat",
+      requestId: "l0-non-owner-req-1",
+      sessionId: sameBotL0Sess.id,
+      cwd: dir,
+      userPrompt: "Guest question",
+      permissionLevel: "L0",
+    });
+
+    const rebindL0 = await callMcpTool(
+      info.baseUrl,
+      hub,
+      parentSess.id,
+      "nous_workstream_bind_session",
+      { workstreamId: sensitiveWs.id, sessionId: sameBotL0Sess.id },
+    );
+    expect(rebindL0.isError).toBe(true);
+    expect(rebindL0.text).toContain("FORBIDDEN_L0_REBIND");
+    expect(hub.orchestrator.getSession(sameBotL0Sess.id)?.workstreamId).toBeNull();
+
+    // Even a same-Bot L1 session in a DIFFERENT root tree cannot be cross-tree bound anymore (isSameBot removed)
+    const sameBotOtherTreeSess = hub.orchestrator.createSession({
+      botId: coordBot.id,
+      title: "Separate Tree Same Bot",
+    });
+    const crossTreeSameBot = await callMcpTool(
+      info.baseUrl,
+      hub,
+      parentSess.id,
+      "nous_workstream_bind_session",
+      { workstreamId: sensitiveWs.id, sessionId: sameBotOtherTreeSess.id },
+    );
+    expect(crossTreeSameBot.isError).toBe(true);
+    expect(crossTreeSameBot.text).toContain("FORBIDDEN_SESSION_ACCESS");
+    expect(hub.orchestrator.getSession(sameBotOtherTreeSess.id)?.workstreamId).toBeNull();
+  });
+
+  it("[BE-P0-4] blocks SSRF endpoints/DNS/redirects, enforces 16-entry LRU cache bound, and computes real semver availability", async () => {
+    // Pure helper checks
+    expect(compareSemver("0.7.9", HUB_VERSION)).toBeGreaterThan(0);
+    expect(compareSemver(HUB_VERSION, HUB_VERSION)).toBe(0);
+    expect(compareSemver(`v${HUB_VERSION}`, HUB_VERSION)).toBe(0);
+    expect(compareSemver("0.7.1", HUB_VERSION)).toBeLessThan(0);
+    expect(compareSemver("0.7.2-rc.1", HUB_VERSION)).toBeLessThan(0);
+    expect(compareSemver("0.10.0", HUB_VERSION)).toBeGreaterThan(0);
+
+    expect(isDisallowedUpdateIp("127.0.0.1")).toBe(true);
+    expect(isDisallowedUpdateIp("169.254.169.254")).toBe(true);
+    expect(isDisallowedUpdateIp("0.0.0.0")).toBe(true);
+    expect(isDisallowedUpdateIp("::1")).toBe(true);
+    expect(isDisallowedUpdateIp("::")).toBe(true);
+    expect(isDisallowedUpdateIp("fe80::1")).toBe(true);
+    expect(isDisallowedUpdateIp("fd00:ec2::254")).toBe(true);
+    expect(isDisallowedUpdateIp("::ffff:127.0.0.1")).toBe(true);
+    expect(isDisallowedUpdateIp("::ffff:169.254.169.254")).toBe(true);
+    expect(isDisallowedUpdateIp("::ffff:0.0.0.0")).toBe(true);
+    expect(isDisallowedUpdateIp("93.184.216.34")).toBe(false);
+    expect(isDisallowedUpdateIp("192.0.2.1")).toBe(false);
+    expect(() => parseSafeUpdateEndpointUrl("http://metadata.google.internal/computeMetadata/v1/")).toThrow(
+      /INVALID_UPDATER_ENDPOINT|disallowed/i,
+    );
+
+    const dir = makeDir("nous-v072-p04");
+    const fetchedUrls: string[] = [];
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      knowledgeDir: join(dir, "knowledge"),
+      port: 0,
+      outboxPollMs: 25,
+      updateDnsLookup: async (hostname) => {
+        if (hostname === "rebind-loopback.example.test") {
+          return [{ address: "127.0.0.1", family: 4 }];
+        }
+        if (hostname === "rebind-imds.example.test") {
+          return [{ address: "169.254.169.254", family: 4 }];
+        }
+        return [{ address: "93.184.216.34", family: 4 }];
+      },
+      updateFetch: (async (input: string | URL | Request) => {
+        const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        fetchedUrls.push(u);
+        if (u.includes("/redirect-loopback")) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "http://127.0.0.1:9999/secret.json" },
+          });
+        }
+        if (u.includes("/same-version")) {
+          return new Response(JSON.stringify({ version: HUB_VERSION }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (u.includes("/older-version")) {
+          return new Response(JSON.stringify({ version: "0.7.1" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ version: "0.8.0", notes: "New release" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as typeof fetch,
+    });
+    cleanups.push(() => hub.stop());
+    const info = await hub.start();
+    const headers = { authorization: `Bearer ${hub.apiToken}` };
+
+    // 1. Direct & DNS & Redirect SSRF payloads MUST return HTTP 400 INVALID_UPDATER_ENDPOINT
+    const ssrfUrls = [
+      "http://169.254.169.254/latest/meta-data/",
+      "http://127.0.0.1:8080/latest.json",
+      "http://localhost:8080/latest.json",
+      "http://sub.localhost/latest.json",
+      "http://[::1]:8080/latest.json",
+      "http://[::ffff:127.0.0.1]/latest.json",
+      "http://[fd00:ec2::254]/latest/meta-data/",
+      "http://0.0.0.0/latest.json",
+      "http://metadata.google.internal/computeMetadata/v1/",
+      "http://metadata.goog/",
+      "http://instance-data/",
+      "https://rebind-loopback.example.test/latest.json",
+      "https://rebind-imds.example.test/latest.json",
+      "https://mirror.example.test/redirect-loopback",
+    ];
+    for (const bad of ssrfUrls) {
+      const res = await fetch(
+        `${info.baseUrl}/api/v1/updates/latest?force=1&endpoint=${encodeURIComponent(bad)}`,
+        { headers },
+      );
+      expect(res.status, `Expected 400 for ${bad}`).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toBe("INVALID_UPDATER_ENDPOINT");
+    }
+    expect(fetchedUrls.some((u) => u.includes("127.0.0.1") || u.includes("169.254.169.254"))).toBe(
+      false,
+    );
+
+    // 2. Real semver: same or older version -> available: false; newer -> available: true
+    const sameRes = await fetch(
+      `${info.baseUrl}/api/v1/updates/latest?force=1&endpoint=${encodeURIComponent("https://mirror.example.test/same-version")}`,
+      { headers },
+    );
+    expect(sameRes.status).toBe(200);
+    expect(((await sameRes.json()) as { available: boolean }).available).toBe(false);
+
+    const olderRes = await fetch(
+      `${info.baseUrl}/api/v1/updates/latest?force=1&endpoint=${encodeURIComponent("https://mirror.example.test/older-version")}`,
+      { headers },
+    );
+    expect(olderRes.status).toBe(200);
+    expect(((await olderRes.json()) as { available: boolean }).available).toBe(false);
+
+    // 3. Bounded 16-entry LRU cache: 20 distinct endpoints cap cache size at 16 and evict oldest
+    for (let i = 1; i <= 20; i += 1) {
+      const ep = `https://mirror.example.test/cache-entry-${i}.json`;
+      const res = await fetch(
+        `${info.baseUrl}/api/v1/updates/latest?endpoint=${encodeURIComponent(ep)}`,
+        { headers },
+      );
+      expect(res.status).toBe(200);
+    }
+    expect(hub.getUpdateCacheSize()).toBe(16);
+
+    // Entry 20 should be a cache hit (no extra fetch), entry 1 was evicted (triggers new fetch)
+    const countBeforeHit = fetchedUrls.length;
+    const hit20 = await fetch(
+      `${info.baseUrl}/api/v1/updates/latest?endpoint=${encodeURIComponent("https://mirror.example.test/cache-entry-20.json")}`,
+      { headers },
+    );
+    expect(((await hit20.json()) as { cached: boolean }).cached).toBe(true);
+    expect(fetchedUrls.length).toBe(countBeforeHit);
+
+    const miss1 = await fetch(
+      `${info.baseUrl}/api/v1/updates/latest?endpoint=${encodeURIComponent("https://mirror.example.test/cache-entry-1.json")}`,
+      { headers },
+    );
+    expect(((await miss1.json()) as { cached: boolean }).cached).toBe(false);
+    expect(fetchedUrls.length).toBe(countBeforeHit + 1);
+    expect(hub.getUpdateCacheSize()).toBe(16);
+  });
+
+  it("[BE-P1-3, BE-P1-4, BE-P1-5] unifies secret redaction across approvals & closure, protects human-authored docs, gates forceRunning L2, and runs honest bot closure synthesis", async () => {
+    const dir = makeDir("nous-v072-p13-15");
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      knowledgeDir: join(dir, "knowledge"),
+      port: 0,
+      outboxPollMs: 25,
+      closureSynthesisTimeoutMs: 5000,
+    });
+    cleanups.push(() => hub.stop());
+
+    const channelDeliveries: OutboundResponse[] = [];
+    const mockAdapter: ChannelAdapter = {
+      id: "mock-im-redact",
+      capabilities: {
+        streamingEdit: false,
+        richCards: true,
+        interactiveButtons: true,
+        threads: true,
+        attachments: false,
+        recall: false,
+        maxMessageBytes: 16_384,
+      },
+      start: async () => {},
+      stop: async () => {},
+      send: async (response) => {
+        channelDeliveries.push(response);
+        return { externalMessageId: `msg_${channelDeliveries.length}` };
+      },
+    };
+    hub.registerChannel(mockAdapter);
+
+    const info = await hub.start();
+    const headers = {
+      authorization: `Bearer ${hub.apiToken}`,
+      "content-type": "application/json",
+    };
+    const ui = await connectUiSocket(info.baseUrl, hub.apiToken);
+
+    let synthNodeWs: WebSocket | null = null;
+    const node = await connectMockNode({
+      wsUrl: info.localWsNodeUrl,
+      nodeId: "node-p15",
+      allowedRoots: [dir],
+      onRpc: (method, params) => {
+        if (method === "session.run_turn" && String(params.runId).startsWith("ephem_closure_")) {
+          // Simulate read-only coordinator Bot emitting a synthesized closure summary
+          expect(params.permissionLevel).toBe("L0");
+          expect(params.mcpServers).toEqual([]);
+          setTimeout(() => {
+            synthNodeWs?.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                priority: "normal",
+                method: "session.event",
+                params: {
+                  sessionId: String(params.sessionId),
+                  runId: String(params.runId),
+                  generation: 1,
+                  seq: 1,
+                  event: {
+                    type: "done",
+                    finalText:
+                      "## 最终方案\n- 主控 Bot 深度总结：已完成全部模块收口。\n\n## 关键拍板\n- 严格启用 L0 只读总结通道。\n\n## 踩坑与可复用结论\n- 凭据 ghu_1234567890abcdef 已自动脱敏。",
+                  },
+                },
+              }),
+            );
+          }, 15);
+          return { accepted: true, runId: String(params.runId) };
+        }
+        return { ok: true };
+      },
+    });
+    synthNodeWs = node.ws;
+
+    const coordBot = hub.orchestrator.createBot({
+      name: "coord-p15",
+      defaultNodeId: "node-p15",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-m1",
+      homeDir: dir,
+      permissionPolicy: "L1",
+    });
+    const workerBot = hub.orchestrator.createBot({
+      name: "worker-p15",
+      defaultNodeId: "node-p15",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-m1",
+      homeDir: dir,
+      permissionPolicy: "L1",
+    });
+
+    const ws = hub.orchestrator.createWorkstream({
+      title: "Redaction & Closure Verification",
+      briefMd: "# Scope\nVerify doc ownership and closure synthesis.",
+      coordinatorBotId: coordBot.id,
+    });
+    const coordSess = hub.orchestrator.createSession({ botId: coordBot.id, workstreamId: ws.id });
+    const workerSess = hub.orchestrator.createSession({ botId: workerBot.id, workstreamId: ws.id });
+    hub.orchestrator.upsertChannelBinding("mock-im-redact", "chat-redact", coordSess.id, {
+      conversationKey: "chat-redact",
+    });
+
+    // 1. [BE-P1-3] Node policy.approval_request & closure synthesis redact ghu_, 15-char ghp_, Telegram token, and truncated PEM
+    const ghu = "ghu_1234567890abcdef";
+    const ghp15 = "ghp_1234567890abcde";
+    const tg = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
+    const truncPem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw";
+
+    const apprUiPromise = ui.waitFor(
+      (f) => f.scope === "durable" && f.event.kind === "approval_req" && f.event.sessionId === coordSess.id,
+    );
+    node.ws.send(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        priority: "control",
+        method: "policy.approval_request",
+        params: {
+          approvalId: "appr_redact_node_1",
+          sessionId: coordSess.id,
+          runId: "run_redact_1",
+          generation: 1,
+          source: "acp_permission_request",
+          level: "L2",
+          toolName: "execute",
+          summary: `Push with ${ghu} and ${ghp15}`,
+          commandPreview: `curl -H "${tg}" && echo "${truncPem}"`,
+          matchedRule: "git_force_push",
+          matchedSnippet: `export A=${ghu} B=${ghp15} C=${tg} D=${truncPem}`,
+          rawInput: { cmd: `${ghu} ${ghp15} ${tg} ${truncPem}` },
+          createdAt: Date.now(),
+        },
+      }),
+    );
+    await apprUiPromise;
+    await new Promise((r) => setTimeout(r, 80));
+
+    const persistedAppr = hub.orchestrator.listPendingApprovals(20).find((a) => a.approvalId === "appr_redact_node_1");
+    expect(persistedAppr).toBeDefined();
+    const persistedJson = JSON.stringify(persistedAppr);
+    for (const secret of [ghu, ghp15, tg, "BEGIN PRIVATE KEY"]) {
+      expect(persistedJson).not.toContain(secret);
+    }
+    expect(channelDeliveries.length).toBeGreaterThanOrEqual(1);
+    const imMarkdown = channelDeliveries.map((d) => d.markdown).join("\n");
+    for (const secret of [ghu, ghp15, tg, "BEGIN PRIVATE KEY"]) {
+      expect(imMarkdown).not.toContain(secret);
+    }
+
+    // Record a session assistant_final containing all 4 secret shapes and verify closure synthesis redacts them cleanly
+    const tRec = hub.orchestrator.submitTurn({
+      callerId: "test",
+      requestId: "redact-closure-turn-1",
+      sessionId: workerSess.id,
+      cwd: dir,
+      userPrompt: "Summarize diagnostics",
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: workerSess.id,
+      runId: tRec.runId,
+      generation: tRec.generation,
+      event: {
+        type: "done",
+        finalText: `Completed run with leaks ${ghu} ${ghp15} ${tg} ${truncPem}`,
+      },
+    });
+
+    const detClosureRes = await fetch(
+      `${info.baseUrl}/api/v1/workstreams/${ws.id}/generate-closure-summary`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "deterministic" }),
+      },
+    );
+    expect(detClosureRes.status).toBe(200);
+    const detClosure = (await detClosureRes.json()) as {
+      mode: string;
+      usedBotCoordinator: boolean;
+      closureSummary: string;
+    };
+    expect(detClosure.mode).toBe("deterministic");
+    expect(detClosure.usedBotCoordinator).toBe(false);
+    expect(() => assertNoSecrets(detClosure.closureSummary)).not.toThrow();
+    for (const secret of [ghu, ghp15, tg, "BEGIN PRIVATE KEY"]) {
+      expect(detClosure.closureSummary).not.toContain(secret);
+    }
+
+    // 2. [BE-P1-4] Human-created doc (authorBotId === null) cannot be overwritten by participating non-coordinator Bot
+    const humanDocRes = await fetch(`${info.baseUrl}/api/v1/workstreams/${ws.id}/docs/human-spec`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ title: "Human Spec", contentMd: "Authoritative human requirements." }),
+    });
+    expect(humanDocRes.status).toBe(200);
+    expect(((await humanDocRes.json()) as { doc: { authorBotId: string | null } }).doc.authorBotId).toBeNull();
+
+    const workerHijackHuman = await callMcpTool(
+      info.baseUrl,
+      hub,
+      workerSess.id,
+      "nous_workstream_write_doc",
+      {
+        workstreamId: ws.id,
+        slug: "human-spec",
+        title: "Hijacked",
+        contentMd: "Should fail",
+      },
+    );
+    expect(workerHijackHuman.isError).toBe(true);
+    expect(workerHijackHuman.text).toContain("DOC_OWNED_BY_ANOTHER_BOT");
+
+    // Coordinator CAN edit human-spec and preserves authorBotId === null
+    const coordEditHuman = await callMcpTool(
+      info.baseUrl,
+      hub,
+      coordSess.id,
+      "nous_workstream_write_doc",
+      {
+        workstreamId: ws.id,
+        slug: "human-spec",
+        title: "Human Spec (Annotated)",
+        contentMd: "Authoritative human requirements + coordinator notes.",
+      },
+    );
+    expect(coordEditHuman.isError).toBe(false);
+    expect((coordEditHuman.data as { doc: { authorBotId: string | null } }).doc.authorBotId).toBeNull();
+
+    // Coordinator editing worker's doc preserves workerBot.id so worker can still edit afterwards
+    const workerWriteOwn = await callMcpTool(
+      info.baseUrl,
+      hub,
+      workerSess.id,
+      "nous_workstream_write_doc",
+      {
+        workstreamId: ws.id,
+        slug: "worker-notes",
+        title: "Worker Notes",
+        contentMd: "Initial notes",
+      },
+    );
+    expect(workerWriteOwn.isError).toBe(false);
+
+    const coordPolishWorker = await callMcpTool(
+      info.baseUrl,
+      hub,
+      coordSess.id,
+      "nous_workstream_write_doc",
+      {
+        workstreamId: ws.id,
+        slug: "worker-notes",
+        title: "Worker Notes (Polished)",
+        contentMd: "Polished by coordinator",
+      },
+    );
+    expect(coordPolishWorker.isError).toBe(false);
+    expect((coordPolishWorker.data as { doc: { authorBotId: string | null } }).doc.authorBotId).toBe(
+      workerBot.id,
+    );
+
+    const workerReEditOwn = await callMcpTool(
+      info.baseUrl,
+      hub,
+      workerSess.id,
+      "nous_workstream_write_doc",
+      {
+        workstreamId: ws.id,
+        slug: "worker-notes",
+        title: "Worker Notes v2",
+        contentMd: "Worker can still update its own doc!",
+      },
+    );
+    expect(workerReEditOwn.isError).toBe(false);
+
+    // 3. [BE-P1-5] Honest generate-closure-summary mode: "bot" (online coordinator -> usedBotCoordinator: true; no online coordinator -> explicit fallbackReason)
+    const sessionCountBefore = hub.orchestrator.listSessions().length;
+    const botClosureRes = await fetch(
+      `${info.baseUrl}/api/v1/workstreams/${ws.id}/generate-closure-summary`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "bot" }),
+      },
+    );
+    expect(botClosureRes.status).toBe(200);
+    const botClosure = (await botClosureRes.json()) as {
+      mode: string;
+      usedBotCoordinator: boolean;
+      fallbackReason: string | null;
+      closureSummary: string;
+    };
+    expect(botClosure.mode).toBe("bot");
+    expect(botClosure.usedBotCoordinator).toBe(true);
+    expect(botClosure.fallbackReason).toBeNull();
+    expect(botClosure.closureSummary).toContain("主控 Bot 深度总结");
+    expect(botClosure.closureSummary).not.toContain(ghu);
+    expect(hub.orchestrator.listSessions().length).toBe(sessionCountBefore); // Zero ephemeral session pollution!
+
+    // Workstream without coordinator -> mode: "bot" explicitly reports fallbackReason: "no_online_coordinator"
+    const wsNoCoord = hub.orchestrator.createWorkstream({
+      title: "No Coordinator WS",
+      briefMd: "Manual workstream",
+      coordinatorBotId: null,
+    });
+    const fallbackRes = await fetch(
+      `${info.baseUrl}/api/v1/workstreams/${wsNoCoord.id}/generate-closure-summary`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "bot" }),
+      },
+    );
+    expect(fallbackRes.status).toBe(200);
+    const fallbackJson = (await fallbackRes.json()) as {
+      mode: string;
+      usedBotCoordinator: boolean;
+      fallbackReason: string | null;
+      closureSummary: string;
+    };
+    expect(fallbackJson.mode).toBe("bot");
+    expect(fallbackJson.usedBotCoordinator).toBe(false);
+    expect(fallbackJson.fallbackReason).toBe("no_online_coordinator");
+    expect(fallbackJson.closureSummary).toContain("## 最终方案");
+
+    // 4. [BE-P1-5] nous_workstream_archive forceRunning non-boolean bypass ("true" / 1) escalates to L2 AND fails strict boolean check
+    const seenForceApprovalIds = new Set<string>();
+    for (const badForce of ["true", 1] as unknown[]) {
+      const apprP = ui.waitFor((f) => {
+        if (f.scope !== "durable" || f.event.kind !== "approval_req" || f.event.sessionId !== coordSess.id) {
+          return false;
+        }
+        const payload = f.event.payload as { toolName?: string; approvalId?: string };
+        return (
+          payload.toolName === "nous_workstream_archive" &&
+          typeof payload.approvalId === "string" &&
+          !seenForceApprovalIds.has(payload.approvalId)
+        );
+      });
+      const callP = callMcpTool(info.baseUrl, hub, coordSess.id, "nous_workstream_archive", {
+        workstreamId: ws.id,
+        forceRunning: badForce,
+      });
+      const frame = await apprP;
+      const aid = String((frame.event.payload as { approvalId?: string }).approvalId ?? "");
+      seenForceApprovalIds.add(aid);
+      hub.orchestrator.resolveApproval({
+        approvalId: aid,
+        sessionId: coordSess.id,
+        decision: "allow_once",
+        resolvedBy: "owner",
+        dispatchToNode: false,
+      });
+      const outcome = await callP;
+      expect(outcome.isError).toBe(true);
+      expect(outcome.text).toContain("INVALID_ARGUMENT");
+    }
+  });
+
+  it("[FE-P1-6 #3] supports POST /api/v1/nodes/:id/dismiss-offline, excludes dismissed offline nodes from inbox, and re-surfaces after reconnect/disconnect", async () => {
+    const dir = makeDir("nous-v072-dismiss-offline");
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      knowledgeDir: join(dir, "knowledge"),
+      port: 0,
+      outboxPollMs: 25,
+    });
+    cleanups.push(() => hub.stop());
+    const info = await hub.start();
+    const headers = { authorization: `Bearer ${hub.apiToken}` };
+    const ui = await connectUiSocket(info.baseUrl, hub.apiToken);
+
+    // 404 on unknown node
+    const missingRes = await fetch(`${info.baseUrl}/api/v1/nodes/unknown-node/dismiss-offline`, {
+      method: "POST",
+      headers,
+    });
+    expect(missingRes.status).toBe(404);
+    expect(((await missingRes.json()) as { error: string }).error).toBe("NODE_NOT_FOUND");
+
+    // Connect node -> 409 NODE_ONLINE while online
+    const onlineNode = await connectMockNode({
+      wsUrl: info.localWsNodeUrl,
+      nodeId: "node-spare-box",
+      allowedRoots: [dir],
+    });
+    const onlineRes = await fetch(`${info.baseUrl}/api/v1/nodes/node-spare-box/dismiss-offline`, {
+      method: "POST",
+      headers,
+    });
+    expect(onlineRes.status).toBe(409);
+    expect(((await onlineRes.json()) as { error: string }).error).toBe("NODE_ONLINE");
+
+    // Disconnect -> appears in /api/v1/inbox and /api/v1/needs-you
+    onlineNode.ws.terminate();
+    await new Promise((r) => setTimeout(r, 80));
+
+    const inboxBefore = (await (await fetch(`${info.baseUrl}/api/v1/inbox`, { headers })).json()) as {
+      offlineNodes: Array<{ id: string }>;
+      totalCount: number;
+    };
+    expect(inboxBefore.offlineNodes.map((n) => n.id)).toContain("node-spare-box");
+    expect(inboxBefore.totalCount).toBe(1);
+
+    // Dismiss offline alert -> 200, broadcasts node_status & inbox_updated, removes from inbox & needs-you
+    const inboxEventPromise = ui.waitFor(
+      (f) => f.scope === "durable" && f.event.kind === "inbox_updated",
+    );
+    const dismissRes = await fetch(`${info.baseUrl}/api/v1/nodes/node-spare-box/dismiss-offline`, {
+      method: "POST",
+      headers,
+    });
+    expect(dismissRes.status).toBe(200);
+    const dismissJson = (await dismissRes.json()) as {
+      ok: boolean;
+      nodeId: string;
+      dismissedAt: number;
+    };
+    expect(dismissJson.ok).toBe(true);
+    expect(dismissJson.nodeId).toBe("node-spare-box");
+    expect(dismissJson.dismissedAt).toBeGreaterThan(0);
+    await inboxEventPromise;
+
+    const inboxAfter = (await (await fetch(`${info.baseUrl}/api/v1/inbox`, { headers })).json()) as {
+      offlineNodes: Array<{ id: string }>;
+      totalCount: number;
+    };
+    expect(inboxAfter.offlineNodes).toEqual([]);
+    expect(inboxAfter.totalCount).toBe(0);
+
+    const needsYouAfter = (await (
+      await fetch(`${info.baseUrl}/api/v1/needs-you`, { headers })
+    ).json()) as { offlineNodes: Array<{ id: string }>; totalCount: number };
+    expect(needsYouAfter.offlineNodes).toEqual([]);
+    expect(needsYouAfter.totalCount).toBe(0);
+
+    // Reconnect and later disconnect -> re-surfaces in inbox automatically!
+    const reconnected = await connectMockNode({
+      wsUrl: info.localWsNodeUrl,
+      nodeId: "node-spare-box",
+      allowedRoots: [dir],
+      keyPair: onlineNode.keyPair,
+    });
+    reconnected.ws.terminate();
+    await new Promise((r) => setTimeout(r, 80));
+
+    const inboxResurfaced = (await (
+      await fetch(`${info.baseUrl}/api/v1/inbox`, { headers })
+    ).json()) as { offlineNodes: Array<{ id: string }>; totalCount: number };
+    expect(inboxResurfaced.offlineNodes.map((n) => n.id)).toContain("node-spare-box");
+    expect(inboxResurfaced.totalCount).toBe(1);
   });
 });

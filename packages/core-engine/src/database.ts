@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -12,19 +12,20 @@ CREATE TABLE IF NOT EXISTS schema_meta (
 
 -- 1. 节点注册表（Linux / macOS / Windows 执行机）
 CREATE TABLE IF NOT EXISTS nodes (
-  id              TEXT PRIMARY KEY,
-  name            TEXT NOT NULL,
-  platform        TEXT NOT NULL CHECK(platform IN ('linux', 'darwin', 'win32')),
-  arch            TEXT NOT NULL,
-  public_key      TEXT NOT NULL,
-  status          TEXT NOT NULL DEFAULT 'offline' CHECK(status IN ('online', 'offline', 'draining')),
-  capabilities    TEXT NOT NULL DEFAULT '{}',
-  allowed_roots   TEXT NOT NULL DEFAULT '[]',
-  last_heartbeat  INTEGER NOT NULL,
-  cpu_load_pct    REAL,
-  memory_used_mb  REAL,
-  agent_version   TEXT,
-  meta_json       TEXT NOT NULL DEFAULT '{}'
+  id                   TEXT PRIMARY KEY,
+  name                 TEXT NOT NULL,
+  platform             TEXT NOT NULL CHECK(platform IN ('linux', 'darwin', 'win32')),
+  arch                 TEXT NOT NULL,
+  public_key           TEXT NOT NULL,
+  status               TEXT NOT NULL DEFAULT 'offline' CHECK(status IN ('online', 'offline', 'draining')),
+  capabilities         TEXT NOT NULL DEFAULT '{}',
+  allowed_roots        TEXT NOT NULL DEFAULT '[]',
+  last_heartbeat       INTEGER NOT NULL,
+  cpu_load_pct         REAL,
+  memory_used_mb       REAL,
+  agent_version        TEXT,
+  offline_dismissed_at INTEGER,
+  meta_json            TEXT NOT NULL DEFAULT '{}'
 );
 
 -- 2. 常驻 Bot 注册表（声明式角色配置）
@@ -348,6 +349,9 @@ export class CoreDatabase {
     if (!nodeCols.some((c) => c.name === "agent_version")) {
       this.db.exec("ALTER TABLE nodes ADD COLUMN agent_version TEXT;");
     }
+    if (!nodeCols.some((c) => c.name === "offline_dismissed_at")) {
+      this.db.exec("ALTER TABLE nodes ADD COLUMN offline_dismissed_at INTEGER;");
+    }
     const jobCols = this.db.prepare("PRAGMA table_info(jobs)").all() as Array<{ name: string }>;
     if (!jobCols.some((c) => c.name === "permission_level")) {
       this.db.exec(
@@ -458,7 +462,7 @@ export class CoreDatabase {
         `SELECT e.session_id, e.payload_json
          FROM session_events e
          JOIN sessions s ON s.id = e.session_id
-         WHERE e.kind = 'session_rolled_over' AND s.rolled_over_to IS NULL
+         WHERE e.kind = 'session_rolled_over' AND e.superseded = 0 AND s.rolled_over_to IS NULL
          ORDER BY e.seq ASC`,
       )
       .all() as Array<{ session_id: string; payload_json: string }>;
@@ -467,8 +471,10 @@ export class CoreDatabase {
       for (const ev of rolloverEvents) {
         try {
           const parsed = JSON.parse(ev.payload_json) as { successorSessionId?: unknown };
-          if (typeof parsed.successorSessionId === "string" && parsed.successorSessionId.trim().length > 0) {
-            successorBySession.set(ev.session_id, parsed.successorSessionId.trim());
+          const successorId =
+            typeof parsed.successorSessionId === "string" ? parsed.successorSessionId.trim() : "";
+          if (successorId.length > 0 && successorId !== ev.session_id) {
+            successorBySession.set(ev.session_id, successorId);
           }
         } catch {
           // skip malformed legacy payload
@@ -477,10 +483,14 @@ export class CoreDatabase {
       if (successorBySession.size > 0) {
         this.transaction(() => {
           const stmt = this.db.prepare(
-            "UPDATE sessions SET rolled_over_to = ? WHERE id = ? AND rolled_over_to IS NULL",
+            `UPDATE sessions
+             SET rolled_over_to = ?
+             WHERE id = ?
+               AND rolled_over_to IS NULL
+               AND EXISTS (SELECT 1 FROM sessions WHERE id = ?)`,
           );
           for (const [sessionId, successorId] of successorBySession) {
-            stmt.run(successorId, sessionId);
+            stmt.run(successorId, sessionId, successorId);
           }
         });
       }
@@ -562,7 +572,7 @@ export class CoreDatabase {
           .prepare(
             `SELECT session_id, payload_json
              FROM session_events
-             WHERE kind = 'session_rolled_over'
+             WHERE kind = 'session_rolled_over' AND superseded = 0
              ORDER BY seq ASC`,
           )
           .all() as Array<{ session_id: string; payload_json: string }>;

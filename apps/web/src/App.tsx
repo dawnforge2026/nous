@@ -88,6 +88,7 @@ import {
   macDragRegionProps,
 } from "./lib/platform.js";
 import {
+  filterActiveFoldedChains,
   foldRolloverChains,
   formatRolloverBadge,
   getSessionStatusMeta,
@@ -95,6 +96,7 @@ import {
 } from "./lib/rollover-chains.js";
 import {
   confirmAppQuit,
+  confirmQuitAck,
   getDesktopRuntimeInfo,
   getLocalProfileCredentials,
   isTauriDesktop,
@@ -331,6 +333,150 @@ export function resolveLogicalLaneKey(
   return chain?.rootId || session.id;
 }
 
+export type UiWsRefreshScope =
+  | "sessions"
+  | "workstreams"
+  | "inbox"
+  | "nodes"
+  | "projects"
+  | "observatory"
+  | "all";
+
+export interface UiWsDurableEventClassification {
+  scopes: UiWsRefreshScope[];
+  incrementEventTick: boolean;
+  incrementWorkstreamEventTick: boolean;
+  workstreamId: string | null;
+}
+
+/**
+ * Classifies durable `/ws/ui` frames so node heartbeats (`node_status` / `node_heartbeat` /
+ * `node_deleted`) NEVER pollute session-level `eventTick` or trigger idle 10s polling storms,
+ * while workstream events route cleanly to `workstreamEventTick` + `lastEventWorkstreamId` (FE-P1-1).
+ */
+export function classifyDurableWsEvent(event: {
+  kind?: string;
+  sessionId?: string;
+  workstreamId?: string | null;
+  payload?: {
+    state?: string;
+    workstreamId?: string | null;
+  };
+}): UiWsDurableEventClassification {
+  const kind = event.kind;
+  const rawWsId = event.workstreamId ?? event.payload?.workstreamId ?? null;
+  const explicitWsId = typeof rawWsId === "string" && rawWsId.trim().length > 0 ? rawWsId.trim() : null;
+  const hasExplicitWsField =
+    event.workstreamId !== undefined || event.payload?.workstreamId !== undefined;
+  const isTerminalCancel =
+    kind === "cancelled" || (kind === "job_state" && event.payload?.state === "cancelled");
+
+  if (kind === "node_status" || kind === "node_heartbeat") {
+    return {
+      scopes: ["nodes"],
+      incrementEventTick: false,
+      incrementWorkstreamEventTick: false,
+      workstreamId: null,
+    };
+  }
+  if (kind === "node_deleted") {
+    return {
+      scopes: ["nodes", "projects", "sessions", "inbox"],
+      incrementEventTick: false,
+      incrementWorkstreamEventTick: false,
+      workstreamId: null,
+    };
+  }
+  if (kind === "workstream_updated") {
+    return {
+      scopes: ["workstreams", "sessions"],
+      incrementEventTick: false,
+      incrementWorkstreamEventTick: true,
+      workstreamId: explicitWsId,
+    };
+  }
+  if (kind === "plan_update") {
+    return {
+      scopes: ["sessions"],
+      incrementEventTick: true,
+      incrementWorkstreamEventTick: false,
+      workstreamId: null,
+    };
+  }
+  if (kind === "session_rolled_over") {
+    return {
+      scopes: ["sessions", "workstreams", "observatory"],
+      incrementEventTick: true,
+      incrementWorkstreamEventTick: hasExplicitWsField,
+      workstreamId: explicitWsId,
+    };
+  }
+  if (kind === "session_deleted") {
+    return {
+      scopes: ["sessions", "inbox", "workstreams"],
+      incrementEventTick: true,
+      incrementWorkstreamEventTick: hasExplicitWsField,
+      workstreamId: explicitWsId,
+    };
+  }
+  if (kind === "approvals_updated" || kind === "approval_req" || kind === "approval_res") {
+    return {
+      scopes: ["inbox", "sessions"],
+      incrementEventTick: true,
+      incrementWorkstreamEventTick: false,
+      workstreamId: null,
+    };
+  }
+  if (kind === "jobs_updated" || kind === "draft_proposed") {
+    return {
+      scopes: ["inbox", "sessions", "observatory"],
+      incrementEventTick: Boolean(event.sessionId),
+      incrementWorkstreamEventTick: false,
+      workstreamId: null,
+    };
+  }
+  if (kind === "assistant_final" || kind === "error" || isTerminalCancel) {
+    return {
+      scopes: ["sessions", "workstreams", "inbox", "observatory"],
+      incrementEventTick: true,
+      incrementWorkstreamEventTick: hasExplicitWsField,
+      workstreamId: explicitWsId,
+    };
+  }
+  if (
+    kind === "tool_call" ||
+    kind === "tool_result" ||
+    kind === "checkpoint" ||
+    kind === "user_msg" ||
+    kind === "steer" ||
+    kind === "rollback" ||
+    kind === "child_report" ||
+    kind === "usage" ||
+    kind === "turn_done"
+  ) {
+    return {
+      scopes: ["sessions"],
+      incrementEventTick: true,
+      incrementWorkstreamEventTick: false,
+      workstreamId: null,
+    };
+  }
+  if (hasExplicitWsField) {
+    return {
+      scopes: ["sessions", "workstreams", "inbox"],
+      incrementEventTick: Boolean(event.sessionId),
+      incrementWorkstreamEventTick: true,
+      workstreamId: explicitWsId,
+    };
+  }
+  return {
+    scopes: ["sessions", "inbox"],
+    incrementEventTick: Boolean(event.sessionId),
+    incrementWorkstreamEventTick: false,
+    workstreamId: null,
+  };
+}
+
 export function App() {
   return (
     <ConfirmProvider>
@@ -383,6 +529,9 @@ function AppShell() {
   const [liveRolloverEvent, setLiveRolloverEvent] = useState<LiveRolloverEvent | null>(null);
   const [eventTick, setEventTick] = useState(0);
   const [lastEventSessionId, setLastEventSessionId] = useState<string | null>(null);
+  const [workstreamEventTick, setWorkstreamEventTick] = useState(0);
+  const [lastEventWorkstreamId, setLastEventWorkstreamId] = useState<string | null>(null);
+  const [reconnectTick, setReconnectTick] = useState(0);
   const [sessionCheckpointTickBySession, setSessionCheckpointTickBySession] = useState<
     Record<string, number>
   >({});
@@ -470,6 +619,8 @@ function AppShell() {
   const routeRef = useRef(route);
   routeRef.current = route;
   const sessionInspectorOpenPrefRef = useRef(false);
+  const inspectorOpenRef = useRef(inspectorOpen);
+  inspectorOpenRef.current = inspectorOpen;
   const inspectorChildSessionIdRef = useRef(inspectorChildSessionId);
   inspectorChildSessionIdRef.current = inspectorChildSessionId;
   const manualWsReconnectRef = useRef<(() => void) | null>(null);
@@ -910,11 +1061,11 @@ function AppShell() {
     void refreshNodes();
   }, [refreshNodes]);
 
-  // Atomic Hub URL update handler for SettingsView: probes with isolated explicitToken BEFORE committing (PR-A-P0-8)
+  // Atomic Hub URL update handler for SettingsView: probes with isolated explicitToken BEFORE committing (PR-A-P0-8, FE-P1-6)
   const handleUpdateHubUrl = useCallback(
-    async (u: string) => {
+    async (u: string): Promise<boolean> => {
       const target = u.trim().replace(/\/$/, "");
-      if (!target) return;
+      if (!target) return false;
       const wasConnected = connStateRef.current === "connected";
       const isSameHub = target === hubUrlRef.current.replace(/\/$/, "");
 
@@ -944,6 +1095,9 @@ function AppShell() {
           setAuthEpoch((n) => n + 1);
         },
       });
+      if (status === "connected") {
+        return true;
+      }
       if (status === "auth_required") {
         toast.error(
           `目标 Hub (${target}) 需要新的 API Token，已保留当前在线连接；如需切换请先断开连接后重新登录`,
@@ -951,6 +1105,7 @@ function AppShell() {
       } else if (status === "connection_error") {
         toast.error(`无法连接到 ${target}，已保留当前 Hub 连接与登录态`);
       }
+      return false;
     },
     [refreshAll],
   );
@@ -1110,8 +1265,17 @@ function AppShell() {
     return null;
   }, [route, projects, activeSession]);
 
-  // Rollover chain folding across all sessions for ConversationStage predecessor switcher & RightInspector child union (PR-A-P0-3, PR-C-4)
+  // Rollover chain folding across all sessions for ConversationStage predecessor switcher, cascading archive/delete & RightInspector child union (PR-A-P0-3, PR-C-4, FE-P1-5)
   const allFoldedChains = useMemo(() => foldRolloverChains(sessions), [sessions]);
+  const fullChainIdsBySessionId = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const chain of allFoldedChains) {
+      for (const id of chain.allIds) {
+        map.set(id, chain.allIds);
+      }
+    }
+    return map;
+  }, [allFoldedChains]);
   const activeRolloverChain = useMemo(() => {
     if (!activeSession) return null;
     return allFoldedChains.find((c) => c.allIds.includes(activeSession.id)) ?? null;
@@ -1132,7 +1296,16 @@ function AppShell() {
   const childSessionsForActive = useMemo(() => {
     if (!activeSession) return [];
     const chainIdSet = new Set(activeRolloverChainIds ?? [activeSession.id]);
-    return sessions.filter((s) => s.parentSessionId && chainIdSet.has(s.parentSessionId));
+    const directNext = activeSession.rolledOverTo?.trim();
+    if (directNext) chainIdSet.add(directNext);
+    const activeLaneId = activeSession.logicalLaneId?.trim() || null;
+    return sessions.filter((s) => {
+      if (!s.parentSessionId || !chainIdSet.has(s.parentSessionId)) return false;
+      if (chainIdSet.has(s.id)) return false;
+      if (s.edgeKind === "rollover") return false;
+      if (activeLaneId && s.logicalLaneId?.trim() === activeLaneId) return false;
+      return true;
+    });
   }, [activeSession, activeRolloverChainIds, sessions]);
 
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
@@ -1433,6 +1606,8 @@ function AppShell() {
           if (st === "connected") toast.success("已同步最新数据");
         });
       } else if (action === "quit-requested") {
+        // Immediately ACK receipt so Rust's 1500ms fail-safe watchdog stands down while user decides (DESKTOP-P1-1)
+        void confirmQuitAck();
         if (quitConfirmingRef.current) return;
         if (!hasUnsavedDrafts()) {
           void confirmAppQuit();
@@ -1584,28 +1759,77 @@ function AppShell() {
     let hasOpenedOnce = false;
     let reconnectAttempt = 0;
 
-    const pendingScopes = new Set<
-      "sessions" | "workstreams" | "inbox" | "nodes" | "projects" | "observatory" | "all"
-    >();
+    const pendingScopes = new Set<UiWsRefreshScope>();
     const pendingEventSessionIds = new Set<string>();
     let latestEventSessionIdInBatch: string | null = null;
+    let hasSessionEventTickInBatch = false;
+
+    const pendingEventWorkstreamIds = new Set<string>();
+    let latestEventWorkstreamIdInBatch: string | null = null;
+    let hasWorkstreamEventTickInBatch = false;
+    let hasWildcardWorkstreamInBatch = false;
 
     const durableRefresh = createDebouncedScheduler(() => {
       if (closed) return;
-      const inspectedChildId = inspectorChildSessionIdRef.current;
-      const currentRouteSessionId =
-        routeRef.current.kind === "session" ? routeRef.current.sessionId : null;
-      const resolvedEventSid =
-        inspectedChildId && pendingEventSessionIds.has(inspectedChildId)
-          ? inspectedChildId
-          : currentRouteSessionId && pendingEventSessionIds.has(currentRouteSessionId)
-            ? currentRouteSessionId
-            : latestEventSessionIdInBatch;
-      pendingEventSessionIds.clear();
-      latestEventSessionIdInBatch = null;
 
-      setLastEventSessionId(resolvedEventSid);
-      setEventTick((t) => t + 1);
+      if (hasSessionEventTickInBatch) {
+        const activeInspectedChildId = inspectorOpenRef.current
+          ? inspectorChildSessionIdRef.current
+          : null;
+        const currentRouteSessionId =
+          routeRef.current.kind === "session" ? routeRef.current.sessionId : null;
+        const routeHit = Boolean(
+          currentRouteSessionId && pendingEventSessionIds.has(currentRouteSessionId),
+        );
+        const childHit = Boolean(
+          activeInspectedChildId &&
+            activeInspectedChildId !== currentRouteSessionId &&
+            pendingEventSessionIds.has(activeInspectedChildId),
+        );
+        const resolvedEventSid = routeHit
+          ? currentRouteSessionId
+          : childHit
+            ? activeInspectedChildId
+            : latestEventSessionIdInBatch;
+        pendingEventSessionIds.clear();
+        latestEventSessionIdInBatch = null;
+        hasSessionEventTickInBatch = false;
+
+        if (routeHit && childHit && activeInspectedChildId) {
+          pendingEventSessionIds.add(activeInspectedChildId);
+          latestEventSessionIdInBatch = activeInspectedChildId;
+          hasSessionEventTickInBatch = true;
+          durableRefresh.schedule();
+        }
+
+        setLastEventSessionId(resolvedEventSid);
+        setEventTick((t) => t + 1);
+      } else {
+        pendingEventSessionIds.clear();
+        latestEventSessionIdInBatch = null;
+      }
+
+      if (hasWorkstreamEventTickInBatch) {
+        const currentRouteWorkstreamId =
+          routeRef.current.kind === "workstream" ? routeRef.current.workstreamId : null;
+        const resolvedWsId = hasWildcardWorkstreamInBatch
+          ? null
+          : currentRouteWorkstreamId && pendingEventWorkstreamIds.has(currentRouteWorkstreamId)
+            ? currentRouteWorkstreamId
+            : latestEventWorkstreamIdInBatch;
+        pendingEventWorkstreamIds.clear();
+        latestEventWorkstreamIdInBatch = null;
+        hasWorkstreamEventTickInBatch = false;
+        hasWildcardWorkstreamInBatch = false;
+
+        setLastEventWorkstreamId(resolvedWsId);
+        setWorkstreamEventTick((t) => t + 1);
+      } else {
+        pendingEventWorkstreamIds.clear();
+        latestEventWorkstreamIdInBatch = null;
+        hasWildcardWorkstreamInBatch = false;
+      }
+
       const scopes = new Set(pendingScopes);
       pendingScopes.clear();
 
@@ -1692,6 +1916,7 @@ function AppShell() {
         setShowWsReconnectBanner(false);
         if (wasReconnect) {
           setLiveStepUsageBySession({});
+          setReconnectTick((t) => t + 1);
           void refreshAll();
         }
       };
@@ -1722,6 +1947,7 @@ function AppShell() {
             scope: string;
             event: {
               sessionId?: string;
+              workstreamId?: string | null;
               rootSessionId?: string;
               turnIndex?: number;
               createdAt?: number;
@@ -1729,6 +1955,7 @@ function AppShell() {
               kind?: string;
               payload?: {
                 state?: string;
+                workstreamId?: string | null;
                 toolName?: string;
                 summary?: string;
                 removed?: boolean;
@@ -1786,9 +2013,26 @@ function AppShell() {
           } else if (parsed.scope === "durable") {
             const sid = parsed.event?.sessionId;
             const kind = parsed.event?.kind;
-            if (sid) {
-              pendingEventSessionIds.add(sid);
-              latestEventSessionIdInBatch = sid;
+            const classification = classifyDurableWsEvent(parsed.event ?? {});
+
+            for (const scope of classification.scopes) {
+              pendingScopes.add(scope);
+            }
+            if (classification.incrementEventTick) {
+              hasSessionEventTickInBatch = true;
+              if (sid) {
+                pendingEventSessionIds.add(sid);
+                latestEventSessionIdInBatch = sid;
+              }
+            }
+            if (classification.incrementWorkstreamEventTick) {
+              hasWorkstreamEventTickInBatch = true;
+              if (classification.workstreamId) {
+                pendingEventWorkstreamIds.add(classification.workstreamId);
+                latestEventWorkstreamIdInBatch = classification.workstreamId;
+              } else {
+                hasWildcardWorkstreamInBatch = true;
+              }
             }
 
             // Immediate zero-debounce in-place update for live Plan Bar & sidebar progress (PR-B-1)
@@ -1818,7 +2062,6 @@ function AppShell() {
                 });
                 return changed ? next : prev;
               });
-              pendingScopes.add("sessions");
               durableRefresh.schedule();
               return;
             }
@@ -1881,35 +2124,11 @@ function AppShell() {
                   timestamp: parsed.event.createdAt ?? Date.now(),
                 });
               }
-              pendingScopes.add("sessions");
-              pendingScopes.add("workstreams");
-              pendingScopes.add("observatory");
               durableRefresh.schedule();
               return;
             }
 
-            if (kind === "node_status" || kind === "node_heartbeat") {
-              pendingScopes.add("nodes");
-            } else if (kind === "node_deleted") {
-              pendingScopes.add("nodes");
-              pendingScopes.add("projects");
-              pendingScopes.add("sessions");
-              pendingScopes.add("inbox");
-            } else if (kind === "workstream_updated") {
-              pendingScopes.add("workstreams");
-              pendingScopes.add("sessions");
-            } else if (kind === "session_deleted") {
-              pendingScopes.add("sessions");
-              pendingScopes.add("inbox");
-              pendingScopes.add("workstreams");
-            } else if (kind === "approvals_updated") {
-              pendingScopes.add("inbox");
-              pendingScopes.add("sessions");
-            } else if (kind === "jobs_updated" || kind === "draft_proposed") {
-              pendingScopes.add("inbox");
-              pendingScopes.add("sessions");
-              pendingScopes.add("observatory");
-            } else if (kind === "approval_req") {
+            if (kind === "approval_req") {
               const summary = parsed.event.payload?.summary || parsed.event.payload?.toolName || "高危操作";
               toast.warning("有新的 L2 操作等待你的审批", {
                 description: String(summary).slice(0, 90),
@@ -1925,37 +2144,11 @@ function AppShell() {
               if (isTauriDesktop() || document.hidden) {
                 void sendNativeNotification("Nous · 待你审批 (L2)", String(summary).slice(0, 120));
               }
-              pendingScopes.add("inbox");
-              pendingScopes.add("sessions");
-            } else if (kind === "approval_res") {
-              pendingScopes.add("inbox");
-              pendingScopes.add("sessions");
-            } else if (kind === "assistant_final" || kind === "error" || isTerminalCancel) {
-              pendingScopes.add("sessions");
-              pendingScopes.add("workstreams");
-              pendingScopes.add("inbox");
-              pendingScopes.add("observatory");
-            } else if (
-              kind === "tool_call" ||
-              kind === "tool_result" ||
-              kind === "checkpoint" ||
-              kind === "user_msg" ||
-              kind === "steer" ||
-              kind === "rollback" ||
-              kind === "child_report" ||
-              kind === "usage" ||
-              kind === "turn_done"
-            ) {
-              if (sid && (kind === "checkpoint" || kind === "rollback")) {
-                setSessionCheckpointTickBySession((prev) => ({
-                  ...prev,
-                  [sid]: (prev[sid] ?? 0) + 1,
-                }));
-              }
-              pendingScopes.add("sessions");
-            } else {
-              pendingScopes.add("sessions");
-              pendingScopes.add("inbox");
+            } else if (sid && (kind === "checkpoint" || kind === "rollback")) {
+              setSessionCheckpointTickBySession((prev) => ({
+                ...prev,
+                [sid]: (prev[sid] ?? 0) + 1,
+              }));
             }
             durableRefresh.schedule();
           }
@@ -2237,14 +2430,34 @@ function AppShell() {
     }
   }
 
-  async function handleArchiveSession(sess: SessionSummary) {
+  async function handleArchiveSession(sess: SessionSummary, chainAllIds?: readonly string[]) {
+    const nextArchived = !sess.archived;
+    const rawIds = fullChainIdsBySessionId.get(sess.id) ?? chainAllIds ?? [sess.id];
+    const targetIds = [...new Set(rawIds.length > 0 ? rawIds : [sess.id])];
     try {
-      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(sess.id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ archived: !sess.archived }),
-      });
-      toast.success(sess.archived ? "已取消归档" : "已归档会话");
-      if (!sess.archived && route.kind === "session" && route.sessionId === sess.id) {
+      const results = await Promise.allSettled(
+        targetIds.map((id) =>
+          hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ archived: nextArchived }),
+          }),
+        ),
+      );
+      const failures = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+      if (failures.length === targetIds.length) {
+        throw failures[0]!.reason;
+      }
+      if (failures.length > 0) {
+        toast.warning(
+          nextArchived
+            ? `已归档 ${targetIds.length - failures.length}/${targetIds.length} 段会话`
+            : `已取消归档 ${targetIds.length - failures.length}/${targetIds.length} 段会话`,
+        );
+      } else {
+        const suffix = targetIds.length > 1 ? `（共 ${targetIds.length} 段滚新历史）` : "";
+        toast.success(nextArchived ? `已归档会话${suffix}` : `已取消归档${suffix}`);
+      }
+      if (nextArchived && route.kind === "session" && targetIds.includes(route.sessionId)) {
         void navigateGuarded({ kind: "inbox" });
       }
       await refreshSessions();
@@ -2269,22 +2482,49 @@ function AppShell() {
     }
   }
 
-  async function handleDeleteSession(sess: SessionSummary) {
+  async function handleDeleteSession(sess: SessionSummary, chainAllIds?: readonly string[]) {
     const botName = botById.get(sess.botId)?.name;
     const title = getSessionDisplayTitle(sess, botName);
+    const rawIds = fullChainIdsBySessionId.get(sess.id) ?? chainAllIds ?? [sess.id];
+    const targetIds = [...new Set(rawIds.length > 0 ? rawIds : [sess.id])];
     const ok = await confirm({
-      title: `永久删除会话「${title}」？`,
-      description: "删除后将清除该会话及其历史消息记录，操作不可恢复。",
+      title:
+        targetIds.length > 1
+          ? `永久删除会话「${title}」（含 ${targetIds.length} 段滚新历史）？`
+          : `永久删除会话「${title}」？`,
+      description:
+        targetIds.length > 1
+          ? `删除后将一并清除该滚新链的全部 ${targetIds.length} 段历史消息记录，操作不可恢复。`
+          : "删除后将清除该会话及其历史消息记录，操作不可恢复。",
       confirmLabel: "永久删除",
       variant: "danger",
     });
     if (!ok) return;
     try {
-      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(sess.id)}`, {
-        method: "DELETE",
-      });
-      toast.success("已删除会话");
-      if (route.kind === "session" && route.sessionId === sess.id) {
+      // Delete tail-to-root so successor pointers clear cleanly without resurrecting prior segments (FE-P1-5)
+      let deletedCount = 0;
+      let lastError: unknown = null;
+      for (const id of [...targetIds].reverse()) {
+        try {
+          await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(id)}`, {
+            method: "DELETE",
+          });
+          deletedCount += 1;
+        } catch (err) {
+          lastError = err;
+        }
+      }
+      if (deletedCount === 0 && lastError) {
+        throw lastError;
+      }
+      if (deletedCount < targetIds.length) {
+        toast.warning(`已删除 ${deletedCount}/${targetIds.length} 段会话`);
+      } else {
+        toast.success(
+          targetIds.length > 1 ? `已删除会话（共 ${targetIds.length} 段滚新历史）` : "已删除会话",
+        );
+      }
+      if (route.kind === "session" && targetIds.includes(route.sessionId)) {
         void navigateGuarded({ kind: "inbox" });
       }
       await refreshSessions();
@@ -2320,7 +2560,7 @@ function AppShell() {
     openInspectorPanel();
   }
 
-  // Non-archived sessions folded along `rolledOverTo` chains (matching BotHub's session count 100%, PR-A-P0-3, PR-C-3)
+  // Non-archived sessions folded along `rolledOverTo` chains (matching BotHub's session count 100%, PR-A-P0-3, PR-C-3, FE-P1-5)
   const nonArchivedSessions = useMemo(
     () =>
       sessions
@@ -2332,7 +2572,7 @@ function AppShell() {
     [sessions],
   );
   const foldedNonArchivedChains = useMemo(
-    () => foldRolloverChains(nonArchivedSessions),
+    () => filterActiveFoldedChains(foldRolloverChains(nonArchivedSessions)),
     [nonArchivedSessions],
   );
   // Unbound ("临时对话") chains: strictly `workstreamId == null` and non-closed tail
@@ -2624,7 +2864,7 @@ function AppShell() {
                 aria-label="归档会话"
                 onClick={(e) => {
                   e.stopPropagation();
-                  void handleArchiveSession(sess);
+                  void handleArchiveSession(sess, chain.allIds);
                 }}
               >
                 <Archive size={11} />
@@ -2637,7 +2877,7 @@ function AppShell() {
                 aria-label="删除会话"
                 onClick={(e) => {
                   e.stopPropagation();
-                  void handleDeleteSession(sess);
+                  void handleDeleteSession(sess, chain.allIds);
                 }}
               >
                 <Trash2 size={11} />
@@ -3030,7 +3270,7 @@ function AppShell() {
             <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
               {activeWorkstreams.map((ws) => {
                 const wsRawSessions = nonArchivedSessions.filter((s) => s.workstreamId === ws.id);
-                const wsChains = foldRolloverChains(wsRawSessions);
+                const wsChains = filterActiveFoldedChains(foldRolloverChains(wsRawSessions));
                 const wsPendingApprovals = pendingApprovalsByWorkstreamId.get(ws.id) ?? 0;
                 const isWsActive = route.kind === "workstream" && route.workstreamId === ws.id;
                 const isActiveSessionWs =
@@ -3603,8 +3843,8 @@ function AppShell() {
           {projectsExpanded && (
             <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
               {projects.map((proj) => {
-                const projChains = foldRolloverChains(
-                  nonArchivedSessions.filter((s) => s.projectId === proj.id),
+                const projChains = filterActiveFoldedChains(
+                  foldRolloverChains(nonArchivedSessions.filter((s) => s.projectId === proj.id)),
                 );
                 const isProjActive = route.kind === "project" && route.projectId === proj.id;
                 const isExpanded = expandedProjectIds[proj.id] ?? false;
@@ -4063,6 +4303,9 @@ function AppShell() {
             theme={resolvedTheme}
             topBarLeftInset={centerTopBarLeftInset}
             eventTick={eventTick}
+            workstreamEventTick={workstreamEventTick}
+            lastEventWorkstreamId={lastEventWorkstreamId}
+            reconnectTick={reconnectTick}
             isMacOverlay={isMacOverlay}
             pendingApprovals={inbox?.pendingApprovals}
             onNavigateNeedsYou={() => navigateAndCloseDrawer({ kind: "inbox" })}
@@ -4110,6 +4353,8 @@ function AppShell() {
             liveStepUsage={activeSession ? liveStepUsageBySession[activeSession.id] ?? null : null}
             liveRolloverEvent={liveRolloverEvent}
             eventTick={eventTick}
+            lastEventSessionId={lastEventSessionId}
+            reconnectTick={reconnectTick}
             highlightTurnIndex={highlightTurnIndex}
             topBarLeftInset={centerTopBarLeftInset}
             isMacOverlay={isMacOverlay}

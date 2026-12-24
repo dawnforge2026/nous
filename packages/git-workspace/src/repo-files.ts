@@ -53,6 +53,50 @@ export interface ReadRepoFileOptions {
   maxBytes?: number;
 }
 
+export class RepoFileError extends Error {
+  constructor(
+    public readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "RepoFileError";
+  }
+}
+
+const ALLOWED_ENV_TEMPLATE_NAMES = new Set([
+  ".env.example",
+  ".env.sample",
+  ".env.template",
+]);
+
+const SENSITIVE_EXACT_BASENAMES = new Set([
+  ".env",
+  ".npmrc",
+  ".netrc",
+  "credentials.env",
+  ".htpasswd",
+]);
+
+const SENSITIVE_EXTENSIONS = [".pem", ".key", ".p12", ".pfx", ".jks"] as const;
+
+const SENSITIVE_PREFIXES = ["id_rsa", "id_ed25519", "id_ecdsa"] as const;
+
+/**
+ * Checks whether the file's basename (case-insensitive) matches a high-risk credential/key file
+ * that must be blocked from arbitrary repository reads by default.
+ */
+export function isSensitiveRepoFile(filePath: string): boolean {
+  const segments = filePath.split(/[\\/]+/).filter(Boolean);
+  const name = (segments[segments.length - 1] ?? "").toLowerCase();
+  if (!name) return false;
+  if (ALLOWED_ENV_TEMPLATE_NAMES.has(name)) return false;
+  if (SENSITIVE_EXACT_BASENAMES.has(name)) return true;
+  if (name.startsWith(".env.")) return true;
+  if (SENSITIVE_EXTENSIONS.some((ext) => name.endsWith(ext))) return true;
+  if (SENSITIVE_PREFIXES.some((prefix) => name.startsWith(prefix))) return true;
+  return false;
+}
+
 function safeLstat(p: string): Stats | null {
   try {
     return lstatSync(p);
@@ -84,9 +128,15 @@ function isGitMetadataTarget(realRoot: string, realTarget: string): boolean {
 
 function resolveRealRepoRoot(repoRoot: string): string {
   if (typeof repoRoot !== "string" || !repoRoot.trim() || repoRoot.includes("\0")) {
-    throw new Error("Invalid repoRoot: must be a non-empty path without NUL bytes");
+    throw new RepoFileError("INVALID_PATH", "Invalid repoRoot: must be a non-empty path without NUL bytes");
   }
   const absRoot = resolve(repoRoot);
+  if (hasGitSegment(absRoot)) {
+    throw new RepoFileError(
+      "INVALID_PATH",
+      `Access to ".git" metadata is not allowed as repository root: "${repoRoot}"`,
+    );
+  }
   const rootStat = safeLstat(absRoot);
   if (!rootStat) {
     throw new Error(`Repository root not found: "${repoRoot}"`);
@@ -96,6 +146,12 @@ function resolveRealRepoRoot(repoRoot: string): string {
     realRoot = realpathSync(absRoot);
   } catch {
     throw new Error(`Repository root cannot be resolved: "${repoRoot}"`);
+  }
+  if (hasGitSegment(realRoot)) {
+    throw new RepoFileError(
+      "INVALID_PATH",
+      `Access to ".git" metadata is not allowed as repository root: "${repoRoot}"`,
+    );
   }
   const realRootStat = safeLstat(realRoot);
   if (!realRootStat || !realRootStat.isDirectory()) {
@@ -341,6 +397,12 @@ export function readRepoFile(
     relPath,
     false,
   );
+  if (isSensitiveRepoFile(normalizedRel) || isSensitiveRepoFile(realTarget)) {
+    throw new RepoFileError(
+      "SENSITIVE_FILE_BLOCKED",
+      `SENSITIVE_FILE_BLOCKED: Reading sensitive credential file "${normalizedRel}" is not allowed`,
+    );
+  }
   if (!targetStat.isFile()) {
     throw new Error(`Path "${normalizedRel}" is not a regular file`);
   }

@@ -72,7 +72,7 @@ export type TurnUsageEvent = z.infer<typeof TurnUsageEventSchema>;
 
 export const PlanUpdateEventSchema = z.object({
   type: z.literal("plan_update"),
-  planId: z.string().optional(),
+  planId: z.string().max(128).optional(),
   entries: z.array(PlanEntrySchema).max(64),
   markdown: z.string().max(16_384).optional(),
   removed: z.boolean().optional(),

@@ -1,6 +1,21 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import type { CoreEventBus, CoreOrchestrator } from "@nous/core-engine";
+import { redactSecrets } from "@nous/knowledge";
 import type { ApprovalDecision, ControlledToolSpec, PermissionLevel } from "@nous/protocol";
+
+function redactUnknownSecrets(value: unknown, depth = 0): unknown {
+  if (depth > 8 || value === null || value === undefined) return value;
+  if (typeof value === "string") return redactSecrets(value);
+  if (Array.isArray(value)) return value.map((item) => redactUnknownSecrets(item, depth + 1));
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactUnknownSecrets(v, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
 
 export interface ControlledToolExecutionContext {
   sessionId: string;
@@ -188,15 +203,21 @@ export class ControlledToolGateway {
         approvalId = `hub_appr_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
         const details: ControlledToolSummary = registered.summarize?.(args) ?? {
           summary: `Execute Hub-controlled L2 tool ${toolName}`,
-          commandPreview: JSON.stringify(args).slice(0, 400),
+          commandPreview: redactSecrets(JSON.stringify(args)).slice(0, 400),
           matchedRule: `hub_tool:${toolName}`,
         };
+        const safeSummary = redactSecrets(details.summary);
+        const safeCommandPreview =
+          typeof details.commandPreview === "string"
+            ? redactSecrets(details.commandPreview).slice(0, 400)
+            : undefined;
         const matchedRule = details.matchedRule?.trim() || `hub_tool:${toolName}`;
         const rawSnippet = details.matchedSnippet ?? details.commandPreview;
         const matchedSnippet =
           typeof rawSnippet === "string" && rawSnippet.trim().length > 0
-            ? rawSnippet.trim().slice(0, 240)
+            ? redactSecrets(rawSnippet.trim()).slice(0, 240)
             : undefined;
+        const safeRawInput = redactUnknownSecrets(args);
 
         const decision = await new Promise<ApprovalDecision>((resolve) => {
           const timer = setTimeout(() => {
@@ -220,11 +241,11 @@ export class ControlledToolGateway {
             source: "hub_controlled_tool",
             level: "L2",
             toolName,
-            summary: details.summary,
-            commandPreview: details.commandPreview,
+            summary: safeSummary,
+            ...(safeCommandPreview !== undefined ? { commandPreview: safeCommandPreview } : {}),
             matchedRule,
             ...(matchedSnippet ? { matchedSnippet } : {}),
-            rawInput: args,
+            rawInput: safeRawInput,
             createdAt: Date.now(),
           });
         });

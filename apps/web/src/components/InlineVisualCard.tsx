@@ -17,7 +17,7 @@ export interface InlineVisualCardProps {
   theme?: "light" | "dark";
 }
 
-const MIN_HEIGHT = 120;
+const MIN_HEIGHT = 80;
 const MAX_HEIGHT = 680;
 
 function readDocumentTheme(): "light" | "dark" {
@@ -34,7 +34,7 @@ function readDocumentTheme(): "light" | "dark" {
  */
 export function InlineVisualCard({ id, title, html, theme }: InlineVisualCardProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  const [height, setHeight] = useState(220);
+  const [height, setHeight] = useState(120);
   const [showSource, setShowSource] = useState(false);
   const [observedTheme, setObservedTheme] = useState<"light" | "dark">(readDocumentTheme);
   const isDesktop = isTauriDesktop();
@@ -98,9 +98,15 @@ export function InlineVisualCard({ id, title, html, theme }: InlineVisualCardPro
     const onMessage = (evt: MessageEvent) => {
       if (!iframeRef.current || evt.source !== iframeRef.current.contentWindow) return;
       const data = evt.data as { type?: string; id?: string; height?: number } | null;
-      if (data?.type === "nous-visual-resize" && data.id === id && typeof data.height === "number") {
-        const clamped = Math.max(MIN_HEIGHT, Math.min(MAX_HEIGHT, Math.ceil(data.height) + 12));
-        setHeight(clamped);
+      if (
+        data?.type === "nous-visual-resize" &&
+        data.id === id &&
+        typeof data.height === "number" &&
+        Number.isFinite(data.height) &&
+        data.height > 0
+      ) {
+        const clamped = Math.max(MIN_HEIGHT, Math.min(MAX_HEIGHT, Math.ceil(data.height) + 2));
+        setHeight((prev) => (prev === clamped ? prev : clamped));
       }
     };
     window.addEventListener("message", onMessage);

@@ -1344,6 +1344,7 @@ describe("@nous/cli", () => {
 
     try {
       expect(CLI_VERSION).toBe("0.7.2");
+      expect(CLI_SKILLS_MANUAL).toContain("nous nodes dismiss-offline");
       expect(CLI_SKILLS_MANUAL).toContain("nous nodes delete");
       expect(CLI_SKILLS_MANUAL).toContain("nous workstreams bind");
       expect(CLI_SKILLS_MANUAL).toContain("nous workstreams trace");
@@ -1351,6 +1352,7 @@ describe("@nous/cli", () => {
       expect(CLI_SKILLS_MANUAL).toContain("nous session rollover-chain");
       expect(CLI_SKILLS_MANUAL).toContain("nous observatory [--range today|24h|7d|30d|all]");
       const opsRef = readBundledSkill("nous/ops");
+      expect(opsRef?.markdown).toContain("nous nodes dismiss-offline");
       expect(opsRef?.markdown).toContain("nous nodes delete");
       expect(opsRef?.markdown).toContain("nous workstreams bind");
       expect(opsRef?.markdown).toContain("nous workstreams trace");
@@ -1508,6 +1510,36 @@ describe("@nous/cli", () => {
       ]);
       expect(dismissed.ok).toBe(true);
       expect(dismissed.dismissedCount).toBe(1);
+
+      // 4b. Nodes dismiss-offline <offlineNodeId> + inbox filtering
+      const inboxWithOffline = await runCliJson<{
+        offlineNodes: Array<{ id: string }>;
+        totalCount: number;
+      }>(["inbox"]);
+      expect(inboxWithOffline.offlineNodes.map((n) => n.id)).toContain("node-v072-stale");
+
+      await expect(runCliJson(["nodes", "dismiss-offline", "node-v072-main"])).rejects.toThrow(
+        /NODE_ONLINE/,
+      );
+      await expect(runCliJson(["nodes", "dismiss-offline", "node-missing-404"])).rejects.toThrow(
+        /NODE_NOT_FOUND/,
+      );
+
+      const dismissedOffline = await runCliJson<{
+        ok: boolean;
+        nodeId: string;
+        dismissedAt: number;
+      }>(["nodes", "dismiss-offline", "node-v072-stale"]);
+      expect(dismissedOffline.ok).toBe(true);
+      expect(dismissedOffline.nodeId).toBe("node-v072-stale");
+      expect(dismissedOffline.dismissedAt).toBeGreaterThan(0);
+
+      const inboxAfterDismiss = await runCliJson<{
+        offlineNodes: Array<{ id: string }>;
+        totalCount: number;
+      }>(["inbox"]);
+      expect(inboxAfterDismiss.offlineNodes.map((n) => n.id)).not.toContain("node-v072-stale");
+      expect(inboxAfterDismiss.totalCount).toBe(inboxWithOffline.totalCount - 1);
 
       // 5. Nodes delete <offlineNodeId> [--force]
       const staleSess = started.hub.orchestrator.createSession({

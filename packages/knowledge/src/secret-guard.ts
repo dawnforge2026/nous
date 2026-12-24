@@ -19,16 +19,52 @@ export class KnowledgeGuardError extends Error {
   }
 }
 
-const SECRET_PATTERNS: Array<{ label: string; regex: RegExp }> = [
-  { label: "GitHub token", regex: /\bgh[pousr]_[A-Za-z0-9]{12,}\b/ },
-  { label: "API key (sk-)", regex: /\bsk-[A-Za-z0-9_-]{16,}\b/ },
-  { label: "Slack token", regex: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/ },
-  { label: "AWS access key", regex: /\bAKIA[0-9A-Z]{16}\b/ },
-  { label: "PEM private key", regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
-  { label: "Telegram bot token", regex: /\b\d{8,12}:[A-Za-z0-9_-]{30,}\b/ },
+interface SecretPattern {
+  label: string;
+  regex: RegExp;
+  replacement?: string;
+}
+
+const SECRET_PATTERNS: SecretPattern[] = [
+  {
+    label: "PEM private key",
+    regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/,
+    replacement: "[REDACTED_SECRET]",
+  },
+  {
+    label: "GitHub token",
+    regex: /\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,})\b/,
+  },
+  {
+    label: "Nous API token",
+    regex: /\bnous_(?:enroll_)?[a-f0-9]{16,}\b/i,
+  },
+  {
+    label: "API key (sk-)",
+    regex: /\bsk-(?:ant-[A-Za-z0-9_-]{12,}|[A-Za-z0-9_-]{16,})\b/,
+  },
+  {
+    label: "Slack token",
+    regex: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
+  },
+  {
+    label: "AWS access key",
+    regex: /\bAKIA[0-9A-Z]{16}\b/,
+  },
+  {
+    label: "Telegram bot token",
+    regex: /\b\d{7,12}:[A-Za-z0-9_-]{30,}\b/,
+  },
+  {
+    label: "Bearer token",
+    regex: /\b(Bearer\s+)(?!\[REDACTED\b)[A-Za-z0-9._~+/-]{12,}=*/i,
+    replacement: "$1[REDACTED_SECRET]",
+  },
   {
     label: "Explicit secret assignment",
-    regex: /\b(?:APP_SECRET|BOT_TOKEN|API_KEY|AUTH_TOKEN|PRIVATE_KEY)\s*[:=]\s*["']?[A-Za-z0-9_\-.]{12,}/i,
+    regex:
+      /(?<!\b(?:const|let|var)\s+)\b((?:[A-Z0-9_]*_)?(?:app_secret|bot_token|api[_-]?key|auth_token|access_token|refresh_token|private_key|client_secret|password|passwd|secret|token)["']?\s*[:=]\s*["']?)(?!\[REDACTED\b)(?![^\s"'`]*\.\.\.)(?!<)(?!\$\{)(?!\$[A-Z_])(?![A-Za-z_][A-Za-z0-9_.]*\()([A-Za-z0-9_\-.+/@!$%^&*:=]{8,})(["']?)/i,
+    replacement: "$1[REDACTED_SECRET]$3",
   },
 ];
 
@@ -49,9 +85,9 @@ export function assertNoSecrets(content: string): void {
 
 export function redactSecrets(content: string): string {
   let out = content;
-  for (const { regex } of SECRET_PATTERNS) {
+  for (const { regex, replacement } of SECRET_PATTERNS) {
     const globalRegex = new RegExp(regex.source, regex.flags.includes("g") ? regex.flags : `${regex.flags}g`);
-    out = out.replace(globalRegex, "[REDACTED_SECRET]");
+    out = out.replace(globalRegex, replacement ?? "[REDACTED_SECRET]");
   }
   return out;
 }

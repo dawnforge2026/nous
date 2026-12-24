@@ -4,8 +4,9 @@
 ; WebView2 `EBWebView` data-directory lock.
 
 !macro NSIS_HOOK_PREINSTALL
-  nsExec::ExecToLog 'taskkill /F /IM nous-desktop.exe /T'
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM nous-desktop.exe /T'
   Pop $0
+  Sleep 300
   Delete "$INSTDIR\nous-desktop.exe"
   ClearErrors
 !macroend

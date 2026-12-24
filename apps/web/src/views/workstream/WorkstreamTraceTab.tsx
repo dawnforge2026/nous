@@ -32,6 +32,9 @@ export interface WorkstreamTraceTabProps {
   hubUrl: string;
   workstreamId: string;
   eventTick?: number;
+  workstreamEventTick?: number;
+  lastEventWorkstreamId?: string | null;
+  reconnectTick?: number;
   onOpenSession: (sessionId: string) => void;
 }
 
@@ -89,6 +92,9 @@ export function WorkstreamTraceTab({
   hubUrl,
   workstreamId,
   eventTick,
+  workstreamEventTick,
+  lastEventWorkstreamId,
+  reconnectTick,
   onOpenSession,
 }: WorkstreamTraceTabProps) {
   const [trace, setTrace] = useState<TaskTraceResponse | null>(null);
@@ -102,6 +108,8 @@ export function WorkstreamTraceTab({
   const reqSeqRef = useRef(0);
   const lastSyncAtRef = useRef(0);
   const lastEventTickRef = useRef<number | undefined>(eventTick);
+  const lastWorkstreamTickRef = useRef<number | undefined>(workstreamEventTick);
+  const lastReconnectTickRef = useRef<number | undefined>(reconnectTick);
   const throttleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const loadTrace = useCallback(
@@ -147,6 +155,8 @@ export function WorkstreamTraceTab({
       throttleTimerRef.current = null;
     }
     lastEventTickRef.current = eventTick;
+    lastWorkstreamTickRef.current = workstreamEventTick;
+    lastReconnectTickRef.current = reconnectTick;
     setTrace(null);
     setSelectedBotId(null);
     void loadTrace({ silent: false });
@@ -162,12 +172,29 @@ export function WorkstreamTraceTab({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workstreamId, loadTrace]);
 
-  // Throttled silent refresh on live WS eventTick
+  // Throttled silent refresh scoped to matching workstreamEventTick / reconnectTick (FE-P1-1)
   useEffect(() => {
-    if (eventTick === undefined) return;
-    if (lastEventTickRef.current === eventTick) return;
-    lastEventTickRef.current = eventTick;
+    let shouldRefresh = false;
 
+    if (reconnectTick !== undefined && lastReconnectTickRef.current !== reconnectTick) {
+      lastReconnectTickRef.current = reconnectTick;
+      shouldRefresh = true;
+    }
+
+    if (workstreamEventTick !== undefined) {
+      if (lastWorkstreamTickRef.current !== workstreamEventTick) {
+        lastWorkstreamTickRef.current = workstreamEventTick;
+        if (lastEventWorkstreamId == null || lastEventWorkstreamId === workstreamId) {
+          shouldRefresh = true;
+        }
+      }
+      lastEventTickRef.current = eventTick;
+    } else if (eventTick !== undefined && lastEventTickRef.current !== eventTick) {
+      lastEventTickRef.current = eventTick;
+      shouldRefresh = true;
+    }
+
+    if (!shouldRefresh) return;
     if (throttleTimerRef.current !== null) return;
     const elapsed = Date.now() - lastSyncAtRef.current;
     const delay = elapsed >= TRACE_TICK_THROTTLE_MS ? 180 : TRACE_TICK_THROTTLE_MS - elapsed;
@@ -175,7 +202,7 @@ export function WorkstreamTraceTab({
       throttleTimerRef.current = null;
       void loadTrace({ silent: true });
     }, delay);
-  }, [eventTick, loadTrace]);
+  }, [workstreamEventTick, lastEventWorkstreamId, reconnectTick, eventTick, workstreamId, loadTrace]);
 
   const selectedBotIndex = useMemo(() => {
     if (!trace || trace.bots.length === 0) return -1;

@@ -73,7 +73,7 @@ import {
   type WirePriority,
 } from "@nous/protocol";
 import { AcpProviderAdapter, type AcpServerLaunchConfig } from "@nous/provider-acp";
-import { evaluateAcpPermissionRequest } from "./acp-permission-policy.js";
+import { evaluateAcpPermissionRequest, redactPolicySnippet } from "./acp-permission-policy.js";
 import { assertPathWithinAllowedRoots } from "./allowed-roots.js";
 import { loadOrCreateNodeIdentity, signNodeChallenge, type NodeIdentity } from "./identity.js";
 
@@ -839,7 +839,7 @@ export class NodeAgent {
                       source: "acp_permission_request",
                       level: "L2",
                       toolName: req.kind ?? "execute",
-                      summary: req.title,
+                      summary: redactPolicySnippet(req.title),
                       ...(verdict.commandPreview ? { commandPreview: verdict.commandPreview } : {}),
                       ...(verdict.matchedRule ? { matchedRule: verdict.matchedRule } : {}),
                       ...(verdict.matchedSnippet ? { matchedSnippet: verdict.matchedSnippet } : {}),

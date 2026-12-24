@@ -11,6 +11,7 @@ export interface NodeSummary {
   arch: string;
   status: string;
   lastHeartbeat: number;
+  offlineDismissedAt?: number | null;
   allowedRoots?: string[];
   cpuLoadPct?: number | null;
   memoryUsedMb?: number | null;
@@ -273,9 +274,14 @@ export interface WorkstreamClosureDraftCandidate {
 }
 
 export interface GenerateWorkstreamClosureSummaryResponse {
+  workstreamId?: string;
   closureSummary: string;
   suggestedDrafts?: WorkstreamClosureDraftCandidate[];
-  mode?: string;
+  mode?: "deterministic" | "bot" | string;
+  usedBotCoordinator?: boolean;
+  fallbackReason?: string | null;
+  note?: string | null;
+  generatedAt?: number;
 }
 
 export interface BindSessionToWorkstreamResponse {
@@ -1714,6 +1720,17 @@ export async function dismissFailedJobs(
       method: "POST",
       body: JSON.stringify(Array.isArray(jobIds) ? { jobIds } : {}),
     },
+  );
+}
+
+export async function dismissOfflineNode(
+  hubUrl: string,
+  nodeId: string,
+): Promise<{ ok?: boolean; nodeId?: string; dismissedAt?: number }> {
+  return await hubFetch<{ ok?: boolean; nodeId?: string; dismissedAt?: number }>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/dismiss-offline`,
+    { method: "POST" },
   );
 }
 

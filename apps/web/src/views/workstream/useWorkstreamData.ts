@@ -38,11 +38,28 @@ export interface UseWorkstreamDataOptions {
   workstreamId: string;
   workstreamStatusFallback?: WorkstreamRecord["status"];
   subTab: WorkstreamSubTab;
-  /** Optional WS event counter for throttled (~1200ms) silent background refresh (PR-A-P0-8). */
+  /** Legacy global WS event counter fallback (used only when `workstreamEventTick` is undefined). */
   eventTick?: number;
+  /** Workstream-scoped WS event counter isolating Workstream refreshes from node heartbeats (FE-P1-1). */
+  workstreamEventTick?: number;
+  /** Target workstreamId carried by the latest workstream WS event (`null`/undefined triggers refresh). */
+  lastEventWorkstreamId?: string | null;
+  /** Incremented whenever the UI WebSocket reconnects so stale views reconcile cleanly (FE-P1-1). */
+  reconnectTick?: number;
   confirm: ConfirmFn;
   onRefresh: () => void;
   onWorkstreamReset?: () => void;
+}
+
+/**
+ * Pure decision helper determining whether a background refresh should run for `workstreamId`
+ * given workstream-scoped event ticks (FE-P1-1).
+ */
+export function shouldRefreshWorkstreamForEvent(
+  workstreamId: string,
+  lastEventWorkstreamId?: string | null,
+): boolean {
+  return lastEventWorkstreamId == null || lastEventWorkstreamId === workstreamId;
 }
 
 export function useWorkstreamData({
@@ -51,6 +68,9 @@ export function useWorkstreamData({
   workstreamStatusFallback,
   subTab,
   eventTick,
+  workstreamEventTick,
+  lastEventWorkstreamId,
+  reconnectTick,
   confirm,
   onRefresh,
   onWorkstreamReset,
@@ -75,8 +95,10 @@ export function useWorkstreamData({
   const onWorkstreamResetRef = useRef(onWorkstreamReset);
   onWorkstreamResetRef.current = onWorkstreamReset;
 
-  // Scoped per-workstreamId eventTick throttle state (PR-A-P0-8)
+  // Scoped per-workstreamId eventTick / workstreamEventTick / reconnectTick throttle state (PR-A-P0-8 / FE-P1-1)
   const lastSeenEventTickRef = useRef<number | undefined>(eventTick);
+  const lastSeenWorkstreamTickRef = useRef<number | undefined>(workstreamEventTick);
+  const lastSeenReconnectTickRef = useRef<number | undefined>(reconnectTick);
   const lastBackgroundSyncAtRef = useRef<number>(0);
   const throttleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -158,6 +180,23 @@ export function useWorkstreamData({
     }
   }, [hubUrl, workstreamId]);
 
+  const scheduleBackgroundRefresh = useCallback(() => {
+    if (throttleTimerRef.current !== null) {
+      return;
+    }
+    const elapsed = Date.now() - lastBackgroundSyncAtRef.current;
+    const delay =
+      elapsed >= EVENT_TICK_THROTTLE_MS
+        ? EVENT_TICK_LEADING_COALESCE_MS
+        : Math.max(EVENT_TICK_LEADING_COALESCE_MS, EVENT_TICK_THROTTLE_MS - elapsed);
+
+    throttleTimerRef.current = setTimeout(() => {
+      throttleTimerRef.current = null;
+      lastBackgroundSyncAtRef.current = Date.now();
+      void loadDetail({ preserveBriefDraft: true, silent: true });
+    }, delay);
+  }, [loadDetail]);
+
   // Reset cleanly on workstream switch
   useEffect(() => {
     previewReqSeqRef.current += 1;
@@ -167,6 +206,8 @@ export function useWorkstreamData({
     }
     lastBackgroundSyncAtRef.current = Date.now();
     lastSeenEventTickRef.current = eventTick;
+    lastSeenWorkstreamTickRef.current = workstreamEventTick;
+    lastSeenReconnectTickRef.current = reconnectTick;
     setDetail(null);
     setDetailError(null);
     setArchivePreview(null);
@@ -183,33 +224,45 @@ export function useWorkstreamData({
         throttleTimerRef.current = null;
       }
     };
-    // Intentionally omit `eventTick` here so live ticks never reset local tabs or drafts!
+    // Intentionally omit tick props here so live ticks never reset local tabs or drafts!
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workstreamId, loadDetail]);
 
-  // Subscribe to live WS `eventTick` with ~1200ms throttling scoped per `workstreamId` (PR-A-P0-8).
-  // Coalesces 60fps streaming bursts into at most 1 silent background refresh every 1200ms
-  // without flashing skeletons or wiping unsaved editor drafts.
+  // Subscribe to workstream-scoped WS events (FE-P1-1) with graceful fallback to legacy `eventTick`.
+  // Stops unrelated node heartbeats and other-workstream events from triggering redundant refetches!
   useEffect(() => {
-    if (eventTick === undefined) return;
-    if (lastSeenEventTickRef.current === eventTick) return;
-    lastSeenEventTickRef.current = eventTick;
+    let shouldRefresh = false;
 
-    if (throttleTimerRef.current !== null) {
-      return;
+    if (reconnectTick !== undefined && lastSeenReconnectTickRef.current !== reconnectTick) {
+      lastSeenReconnectTickRef.current = reconnectTick;
+      shouldRefresh = true;
     }
-    const elapsed = Date.now() - lastBackgroundSyncAtRef.current;
-    const delay =
-      elapsed >= EVENT_TICK_THROTTLE_MS
-        ? EVENT_TICK_LEADING_COALESCE_MS
-        : Math.max(EVENT_TICK_LEADING_COALESCE_MS, EVENT_TICK_THROTTLE_MS - elapsed);
 
-    throttleTimerRef.current = setTimeout(() => {
-      throttleTimerRef.current = null;
-      lastBackgroundSyncAtRef.current = Date.now();
-      void loadDetail({ preserveBriefDraft: true, silent: true });
-    }, delay);
-  }, [eventTick, workstreamId, loadDetail]);
+    if (workstreamEventTick !== undefined) {
+      if (lastSeenWorkstreamTickRef.current !== workstreamEventTick) {
+        lastSeenWorkstreamTickRef.current = workstreamEventTick;
+        if (shouldRefreshWorkstreamForEvent(workstreamId, lastEventWorkstreamId)) {
+          shouldRefresh = true;
+        }
+      }
+      // Keep legacy ref synced without triggering refresh when scoped tick is wired
+      lastSeenEventTickRef.current = eventTick;
+    } else if (eventTick !== undefined && lastSeenEventTickRef.current !== eventTick) {
+      lastSeenEventTickRef.current = eventTick;
+      shouldRefresh = true;
+    }
+
+    if (shouldRefresh) {
+      scheduleBackgroundRefresh();
+    }
+  }, [
+    workstreamEventTick,
+    lastEventWorkstreamId,
+    reconnectTick,
+    eventTick,
+    workstreamId,
+    scheduleBackgroundRefresh,
+  ]);
 
   // Auto-load archive preview once when entering worktrees/archive tab (NEVER loop on previewError!)
   useEffect(() => {

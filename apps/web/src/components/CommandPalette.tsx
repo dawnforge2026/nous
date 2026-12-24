@@ -359,7 +359,9 @@ export function CommandPalette({
   );
 
   const wsItemValue = (hit: WorkstreamSearchHit) =>
-    `wsfts ${query} ${hit.title} ${hit.matchDocTitle ?? ""} ${hit.matchDocSlug ?? ""} ${hit.workstreamId}`;
+    `${query.trim()} wsfts ${hit.title} ${hit.matchDocTitle ?? ""} ${hit.matchDocSlug ?? ""} ${hit.workstreamId}`
+      .replace(/\s+/g, " ")
+      .trim();
 
   const ftsItemValue = (hit: SessionSearchHit, idx: number) => {
     const matchedSess = sessionById.get(hit.sessionId);
@@ -371,19 +373,31 @@ export function CommandPalette({
     const title =
       hit.sessionTitle ||
       (matchedSess ? getSessionDisplayTitle(matchedSess, botName) : hit.sessionId);
-    return `fts ${query} ${title} ${hit.sessionId} ${idx}`;
+    return `${query.trim()} fts ${title} ${hit.sessionId} ${idx}`.replace(/\s+/g, " ").trim();
   };
 
-  // When async FTS results arrive, snap selected item back to index 0 unless user already navigated with arrows (PR-C-6)
+  // When async FTS results arrive (or query changes), snap selected item to visual index 0
+  // after cmdk finishes score-sorting in the DOM, unless the user already navigated with arrows.
   useEffect(() => {
-    if (!open || userNavigatedRef.current) return;
-    if (wsHits.length > 0 && onSelectWorkstream) {
-      setSelectedValue(wsItemValue(wsHits[0]!));
-    } else if (ftsHits.length > 0) {
-      setSelectedValue(ftsItemValue(ftsHits[0]!, 0));
-    }
+    if (!open || userNavigatedRef.current) return undefined;
+    const rafId = window.requestAnimationFrame(() => {
+      if (userNavigatedRef.current) return;
+      const firstItem = dialogRef.current?.querySelector<HTMLElement>(
+        '[cmdk-item]:not([aria-disabled="true"])',
+      );
+      const firstVal = firstItem?.getAttribute("data-value");
+      if (firstVal) {
+        setSelectedValue(firstVal);
+        firstItem?.scrollIntoView({ block: "nearest" });
+      } else if (wsHits.length > 0 && onSelectWorkstream) {
+        setSelectedValue(wsItemValue(wsHits[0]!));
+      } else if (ftsHits.length > 0) {
+        setSelectedValue(ftsItemValue(ftsHits[0]!, 0));
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, wsHits, ftsHits, onSelectWorkstream]);
+  }, [open, query, wsHits, ftsHits, onSelectWorkstream]);
 
   if (!open) return null;
 

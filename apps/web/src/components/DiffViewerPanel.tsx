@@ -91,6 +91,17 @@ export function shouldDisableSyntaxHighlightByDefault(file: UnifiedDiffFile): bo
   return changedLines > LARGE_DIFF_SINGLE_FILE_HIGHLIGHT_LIMIT;
 }
 
+/**
+ * Formats an accurate large-diff guard banner message depending on whether file #1
+ * was auto-expanded (`defaultExpandedCount > 0`) or all files were collapsed (`0`).
+ */
+export function formatLargeDiffBannerText(fileCount: number, defaultExpandedCount: number): string {
+  if (defaultExpandedCount > 0) {
+    return `大变更性能保护已启用：默认仅展开首个文件，其余按需点击渲染（共 ${fileCount} 个文件）。`;
+  }
+  return `大变更性能保护已启用：默认全部折叠，点击文件名按需渲染（共 ${fileCount} 个文件）。`;
+}
+
 export interface DiffViewerPanelProps {
   rawDiff: string;
   theme: "light" | "dark";
@@ -418,9 +429,7 @@ export function DiffViewerPanel({
             flexShrink: 0,
           }}
         >
-          <span>
-            大变更性能保护已启用：默认折叠文件清单，点击任意文件行按需渲染（共 {files.length} 个文件）。
-          </span>
+          <span>{formatLargeDiffBannerText(files.length, defaultExpandedKeys.size)}</span>
         </div>
       )}
 

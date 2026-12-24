@@ -1,10 +1,11 @@
 import { serve, type ServerType } from "@hono/node-server";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
-import type { AddressInfo } from "node:net";
+import { isIP, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { extname, join, normalize, resolve, sep } from "node:path";
+import { extname, join, normalize, posix, resolve, sep, win32 } from "node:path";
 import { Hono } from "hono";
 import { WebSocketServer, type WebSocket } from "ws";
 import { z } from "zod";
@@ -34,6 +35,7 @@ import {
   type AffectedBatchParent,
   type BotRecord,
   type ContinuityBriefGenerator,
+  type NodeRecord,
   type OutboxRetryableError,
   type SessionRecord,
 } from "@nous/core-engine";
@@ -45,6 +47,7 @@ import {
   hasExplicitFrictionHeading,
   KnowledgeGuardError,
   KnowledgeRegistry,
+  redactSecrets,
   type BotKnowledgeTarget,
 } from "@nous/knowledge";
 import {
@@ -146,20 +149,30 @@ const STATIC_MIME: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
-function normalizeRemotePath(platform: string, p: string): string {
+export function normalizeRemotePath(platform: string, p: string): string {
   const trimmed = p.trim();
+  if (!trimmed) return "";
   if (platform === "win32") {
-    return trimmed.replaceAll("/", "\\").replace(/\\+$/, "");
+    const norm = win32.normalize(trimmed.replaceAll("/", "\\"));
+    if (/^[a-zA-Z]:\\$/.test(norm)) return norm;
+    const stripped = norm.replace(/\\+$/, "");
+    return stripped || "\\";
   }
-  const clean = trimmed.replace(/\/+$/, "");
-  return clean || "/";
+  const norm = posix.normalize(trimmed);
+  if (norm === "/") return "/";
+  const stripped = norm.replace(/\/+$/, "");
+  return stripped || "/";
 }
 
 function dirnameRemotePath(platform: string, p: string): string {
   const norm = normalizeRemotePath(platform, p);
   const sepChar = platform === "win32" ? "\\" : "/";
+  if (platform === "win32" && /^[a-zA-Z]:\\$/.test(norm)) return norm;
   const idx = norm.lastIndexOf(sepChar);
   if (idx <= 0) return platform === "win32" ? norm : "/";
+  if (platform === "win32" && idx === 2 && /^[a-zA-Z]:\\/.test(norm)) {
+    return `${norm.slice(0, 2)}\\`;
+  }
   return norm.slice(0, idx);
 }
 
@@ -175,15 +188,34 @@ function joinRemotePath(platform: string, ...parts: string[]): string {
     .join(sepChar);
 }
 
-function isUnderRemoteRoot(platform: string, candidate: string, roots: string[]): boolean {
+export function hasGitPathSegment(p: string): boolean {
+  return p
+    .split(/[\\/]+/)
+    .filter(Boolean)
+    .some((seg) => seg.toLowerCase() === ".git");
+}
+
+export function isUnderRemoteRoot(platform: string, candidate: string, roots: string[]): boolean {
+  if (!candidate || candidate.includes("\0")) return false;
   if (roots.length === 0) return true;
-  const sepChar = platform === "win32" ? "\\" : "/";
   const normCand = normalizeRemotePath(platform, candidate);
+  if (!normCand) return false;
   const cmpCand = platform === "win32" ? normCand.toLowerCase() : normCand;
   return roots.some((root) => {
+    if (!root || root.includes("\0")) return false;
     const normRoot = normalizeRemotePath(platform, root);
+    if (!normRoot) return false;
     const cmpRoot = platform === "win32" ? normRoot.toLowerCase() : normRoot;
-    return cmpCand === cmpRoot || cmpCand.startsWith(`${cmpRoot}${sepChar}`);
+    if (platform === "win32") {
+      if (cmpRoot.endsWith("\\")) {
+        return cmpCand === cmpRoot || cmpCand.startsWith(cmpRoot);
+      }
+      return cmpCand === cmpRoot || cmpCand.startsWith(`${cmpRoot}\\`);
+    }
+    if (cmpRoot === "/") {
+      return cmpCand.startsWith("/");
+    }
+    return cmpCand === cmpRoot || cmpCand.startsWith(`${cmpRoot}/`);
   });
 }
 
@@ -434,6 +466,19 @@ export interface HubServerOptions {
   maxArtifactUploadBytes?: number;
   /** Optional override URL for `GET /api/v1/updates/latest` (defaults to GitHub Releases `latest.json`). */
   updateManifestUrl?: string;
+  /** Optional DNS lookup resolver for `/api/v1/updates/latest` SSRF validation (defaults to `dns.promises.lookup`). */
+  updateDnsLookup?: (hostname: string) => Promise<Array<{ address: string; family?: number }>>;
+  /** Optional fetch implementation for `/api/v1/updates/latest` (defaults to global `fetch`). */
+  updateFetch?: typeof fetch;
+  /** Optional timeout (ms) for read-only coordinator closure synthesis turns. Default 25_000ms. */
+  closureSynthesisTimeoutMs?: number;
+  /** Optional custom async workstream closure synthesizer for `mode: "bot"` (primarily for deterministic testing). */
+  generateWorkstreamClosureSummary?: (ctx: {
+    workstream: WorkstreamRecord;
+    coordinatorBot: BotRecord;
+    deterministicSummary: string;
+    prompt: string;
+  }) => Promise<string | null>;
   /** Optional async Fast-Tier Continuity Brief generator invoked outside SQLite tx before rollover. */
   generateContinuityBrief?: ContinuityBriefGenerator;
 }
@@ -479,6 +524,8 @@ const DEFAULT_UPDATE_MANIFEST_URL =
   "https://github.com/dawnforge2026/nous/releases/latest/download/latest.json";
 const DEFAULT_RELEASE_PAGE_URL = "https://github.com/dawnforge2026/nous/releases/latest";
 const UPDATE_CACHE_TTL_MS = 10 * 60_000;
+const UPDATE_CACHE_MAX_ENTRIES = 16;
+const UPDATE_MAX_REDIRECTS = 3;
 
 const SubmitTurnRequestSchema = z.object({
   userPrompt: z.string().trim().min(1, "userPrompt must be a non-empty string"),
@@ -519,16 +566,60 @@ function isPathPlatformCompatible(platform: string, candidate: string): boolean 
   return true;
 }
 
+function assertSafeGitRef(ref: string, label = "git ref"): string {
+  if (typeof ref !== "string") {
+    throw new GuardrailError("INVALID_GIT_REF", `Invalid ${label}: expected a string`);
+  }
+  const trimmed = ref.trim();
+  if (!trimmed) {
+    throw new GuardrailError("INVALID_GIT_REF", `Invalid ${label}: must not be empty`);
+  }
+  if (ref !== trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new GuardrailError(
+      "INVALID_GIT_REF",
+      `Invalid ${label}: must not contain whitespace, newlines, or control characters`,
+    );
+  }
+  if (trimmed.startsWith("-")) {
+    throw new GuardrailError(
+      "INVALID_GIT_REF",
+      `Invalid ${label} "${trimmed}": must not start with "-"`,
+    );
+  }
+  if (
+    trimmed.includes("..") ||
+    trimmed.includes(":") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("@{") ||
+    trimmed.includes("//") ||
+    trimmed.startsWith("/") ||
+    trimmed.endsWith("/") ||
+    trimmed.endsWith(".lock")
+  ) {
+    throw new GuardrailError(
+      "INVALID_GIT_REF",
+      `Invalid ${label} "${trimmed}": contains disallowed ref syntax or traversal pattern`,
+    );
+  }
+  return trimmed;
+}
+
 function classifyNodeFsRpcError(
   err: unknown,
   opts?: { notFoundCode?: string },
-): { status: 400 | 404 | 503; body: { error: string; message: string } } | null {
+): { status: 400 | 403 | 404 | 503; body: { error: string; message: string } } | null {
   if (err instanceof NodeNotConnectedError) {
     return { status: 503, body: { error: "NODE_OFFLINE", message: err.message } };
   }
   if (err instanceof GuardrailError) {
-    const status: 400 | 404 | 503 =
-      err.code === "NODE_OFFLINE" ? 503 : err.code.endsWith("_NOT_FOUND") ? 404 : 400;
+    const status: 400 | 403 | 404 | 503 =
+      err.code === "NODE_OFFLINE"
+        ? 503
+        : err.code === "SENSITIVE_FILE_BLOCKED"
+          ? 403
+          : err.code.endsWith("_NOT_FOUND")
+            ? 404
+            : 400;
     return { status, body: { error: err.code, message: err.message } };
   }
   if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
@@ -536,6 +627,17 @@ function classifyNodeFsRpcError(
   }
   if (err instanceof Error) {
     const msg = err.message;
+    const errCode = (err as { code?: unknown }).code;
+    if (errCode === "SENSITIVE_FILE_BLOCKED" || /\bSENSITIVE_FILE_BLOCKED\b/i.test(msg)) {
+      return { status: 403, body: { error: "SENSITIVE_FILE_BLOCKED", message: msg } };
+    }
+    if (
+      /invalid\s+(?:baseRef|fromRef|toRef|git\s+ref|refName|branch)|unknown\s+revision|bad\s+revision|ambiguous\s+argument/i.test(
+        msg,
+      )
+    ) {
+      return { status: 400, body: { error: "INVALID_GIT_REF", message: msg } };
+    }
     if (/outside\s+allowed\s*roots|allowedRoots|PATH_OUTSIDE_ALLOWED_ROOTS/i.test(msg)) {
       return { status: 400, body: { error: "PATH_OUTSIDE_ALLOWED_ROOTS", message: msg } };
     }
@@ -560,13 +662,42 @@ function classifyNodeFsRpcError(
   return null;
 }
 
+function redactUnknownSecrets(value: unknown, depth = 0): unknown {
+  if (depth > 8 || value === null || value === undefined) return value;
+  if (typeof value === "string") return redactSecrets(value);
+  if (Array.isArray(value)) return value.map((item) => redactUnknownSecrets(item, depth + 1));
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactUnknownSecrets(v, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+function sanitizeApprovalRequestForPersistence(req: ApprovalRequest): ApprovalRequest {
+  return {
+    ...req,
+    summary: redactSecrets(req.summary),
+    ...(typeof req.commandPreview === "string"
+      ? { commandPreview: redactSecrets(req.commandPreview) }
+      : {}),
+    ...(typeof req.matchedSnippet === "string"
+      ? { matchedSnippet: redactSecrets(req.matchedSnippet) }
+      : {}),
+    ...(req.rawInput !== undefined ? { rawInput: redactUnknownSecrets(req.rawInput) } : {}),
+  };
+}
+
 function enrichApprovalCardMarkdown(card: OutboundResponse, req: ApprovalRequest): OutboundResponse {
+  const safeBaseMarkdown = redactSecrets(card.markdown);
   const extraLines: string[] = [];
   if (typeof req.matchedRule === "string" && req.matchedRule.trim().length > 0) {
     extraLines.push(`- **Matched Rule**: \`${req.matchedRule.trim().replace(/`/g, "'").slice(0, 120)}\``);
   }
   if (typeof req.matchedSnippet === "string" && req.matchedSnippet.trim().length > 0) {
-    const cleanSnippet = req.matchedSnippet
+    const cleanSnippet = redactSecrets(req.matchedSnippet)
       .replace(/[\r\n]+/g, " ")
       .replace(/\s+/g, " ")
       .replace(/`/g, "'")
@@ -576,21 +707,144 @@ function enrichApprovalCardMarkdown(card: OutboundResponse, req: ApprovalRequest
       extraLines.push(`- **Trigger Line**: \`${cleanSnippet}\``);
     }
   }
-  if (extraLines.length === 0) return card;
+  if (extraLines.length === 0) {
+    return {
+      ...card,
+      markdown: safeBaseMarkdown,
+    };
+  }
 
   const extraBlock = extraLines.join("\n");
-  const fenceIdx = card.markdown.indexOf("\n```");
+  const fenceIdx = safeBaseMarkdown.indexOf("\n```");
   const enrichedMarkdown =
     fenceIdx >= 0
-      ? `${card.markdown.slice(0, fenceIdx)}\n${extraBlock}${card.markdown.slice(fenceIdx)}`
-      : `${card.markdown}\n${extraBlock}`;
+      ? `${safeBaseMarkdown.slice(0, fenceIdx)}\n${extraBlock}${safeBaseMarkdown.slice(fenceIdx)}`
+      : `${safeBaseMarkdown}\n${extraBlock}`;
   return {
     ...card,
-    markdown: enrichedMarkdown,
+    markdown: redactSecrets(enrichedMarkdown),
   };
 }
 
-function parseSafeUpdateEndpointUrl(raw?: string): string | null {
+function parseIpv4Octets(ip: string): [number, number, number, number] | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
+}
+
+function isDisallowedIpv4Octets(a: number, b: number): boolean {
+  // 0.0.0.0/8 (unspecified), 127.0.0.0/8 (loopback), 169.254.0.0/16 (link-local & cloud IMDS)
+  return a === 0 || a === 127 || (a === 169 && b === 254);
+}
+
+function parseIpv6Words(rawIp: string): number[] | null {
+  const noZone = rawIp.split("%")[0]?.trim().toLowerCase() ?? "";
+  if (!noZone) return null;
+  let normalized = noZone;
+  if (normalized.includes(".")) {
+    const lastColon = normalized.lastIndexOf(":");
+    if (lastColon < 0) return null;
+    const v4 = parseIpv4Octets(normalized.slice(lastColon + 1));
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = normalized.split("::");
+  if (halves.length > 2) return null;
+  let groups: string[];
+  if (halves.length === 2) {
+    const left = halves[0] ? halves[0].split(":") : [];
+    const right = halves[1] ? halves[1].split(":") : [];
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    groups = [...left, ...Array<string>(missing).fill("0"), ...right];
+  } else {
+    groups = normalized.split(":");
+    if (groups.length !== 8) return null;
+  }
+  const words: number[] = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    words.push(parseInt(g, 16));
+  }
+  return words;
+}
+
+export function isDisallowedUpdateIp(rawIp: string): boolean {
+  const stripped = rawIp.trim().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  const family = isIP(stripped);
+  if (family === 4) {
+    const octets = parseIpv4Octets(stripped);
+    return !octets || isDisallowedIpv4Octets(octets[0], octets[1]);
+  }
+  if (family === 6) {
+    const w = parseIpv6Words(stripped);
+    if (!w) return true;
+    const allZero = w.every((x) => x === 0);
+    if (allZero) return true; // :: unspecified
+    const isLoopback = w.slice(0, 7).every((x) => x === 0) && w[7] === 1;
+    if (isLoopback) return true; // ::1 loopback
+    if ((w[0]! & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    // AWS EC2 IPv6 IMDS fd00:ec2::254
+    if (
+      w[0] === 0xfd00 &&
+      w[1] === 0x0ec2 &&
+      w[2] === 0 &&
+      w[3] === 0 &&
+      w[4] === 0 &&
+      w[5] === 0 &&
+      w[6] === 0 &&
+      w[7] === 0x0254
+    ) {
+      return true;
+    }
+    // IPv4-mapped IPv6 (::ffff:0:0/96) & IPv4-compatible IPv6 (::a.b.c.d) & NAT64 (64:ff9b::/96)
+    const isV4Mapped = w.slice(0, 5).every((x) => x === 0) && w[5] === 0xffff;
+    const isV4Compat = w.slice(0, 6).every((x) => x === 0) && (w[6]! !== 0 || w[7]! > 1);
+    const isNat64 = w[0] === 0x0064 && w[1] === 0xff9b && w.slice(2, 6).every((x) => x === 0);
+    if (isV4Mapped || isV4Compat || isNat64) {
+      const a = (w[6]! >> 8) & 0xff;
+      const b = w[6]! & 0xff;
+      if (isDisallowedIpv4Octets(a, b)) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function isDisallowedUpdateHostname(rawHostname: string): boolean {
+  const host = rawHostname
+    .trim()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "")
+    .toLowerCase();
+  if (!host) return true;
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (
+    host === "metadata" ||
+    host === "metadata.google.internal" ||
+    host.endsWith(".metadata.google.internal") ||
+    host === "metadata.goog" ||
+    host.endsWith(".metadata.goog") ||
+    host === "metadata.azure.internal" ||
+    host === "instance-data" ||
+    host.startsWith("instance-data.") ||
+    host.endsWith(".instance-data")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function parseSafeUpdateEndpointUrl(raw?: string): string | null {
   if (!raw || !raw.trim()) return null;
   let parsed: URL;
   try {
@@ -613,7 +867,67 @@ function parseSafeUpdateEndpointUrl(raw?: string): string | null {
       "Updater endpoint URL must not embed credentials",
     );
   }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
+  if (isDisallowedUpdateHostname(hostname)) {
+    throw new GuardrailError(
+      "INVALID_UPDATER_ENDPOINT",
+      `Updater endpoint host "${parsed.hostname}" is disallowed (loopback/metadata SSRF protection)`,
+    );
+  }
+  if (isIP(hostname) !== 0 && isDisallowedUpdateIp(hostname)) {
+    throw new GuardrailError(
+      "INVALID_UPDATER_ENDPOINT",
+      `Updater endpoint IP "${hostname}" is disallowed (loopback/link-local/unspecified SSRF protection)`,
+    );
+  }
   return parsed.toString();
+}
+
+export function compareSemver(a: string, b: string): number {
+  const parse = (raw: string): { core: [number, number, number]; pre: string[] } => {
+    const clean = raw.trim().replace(/^v/i, "").split("+")[0] ?? "";
+    const dashIdx = clean.indexOf("-");
+    const corePart = dashIdx >= 0 ? clean.slice(0, dashIdx) : clean;
+    const prePart = dashIdx >= 0 ? clean.slice(dashIdx + 1) : "";
+    const nums = corePart.split(".").map((seg) => {
+      const m = /^\d+/.exec(seg.trim());
+      return m ? Number(m[0]) : 0;
+    });
+    return {
+      core: [nums[0] ?? 0, nums[1] ?? 0, nums[2] ?? 0],
+      pre: prePart ? prePart.split(".").filter(Boolean) : [],
+    };
+  };
+
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < 3; i += 1) {
+    if (pa.core[i]! !== pb.core[i]!) {
+      return pa.core[i]! > pb.core[i]! ? 1 : -1;
+    }
+  }
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i += 1) {
+    const ia = pa.pre[i];
+    const ib = pb.pre[i];
+    if (ia === undefined) return -1;
+    if (ib === undefined) return 1;
+    const na = /^\d+$/.test(ia) ? Number(ia) : null;
+    const nb = /^\d+$/.test(ib) ? Number(ib) : null;
+    if (na !== null && nb !== null) {
+      if (na !== nb) return na > nb ? 1 : -1;
+    } else if (na !== null) {
+      return -1;
+    } else if (nb !== null) {
+      return 1;
+    } else if (ia !== ib) {
+      return ia > ib ? 1 : -1;
+    }
+  }
+  return 0;
 }
 
 function parseObservatoryQuery(
@@ -722,19 +1036,7 @@ function extractDelegationLinkageFromRaw(
 }
 
 function sanitizeTextForClosure(text: string): string {
-  try {
-    assertNoSecrets(text);
-    return text;
-  } catch {
-    return text
-      .replace(/-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]")
-      .replace(/\b(?:sk-[a-zA-Z0-9_-]{16,}|ghp_[a-zA-Z0-9]{20,}|gho_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,}|xox[baprs]-[a-zA-Z0-9-]{10,}|AKIA[0-9A-Z]{16}|nous_[a-f0-9]{24,})\b/g, "[REDACTED_TOKEN]")
-      .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]{16,}=*/gi, "$1[REDACTED]")
-      .replace(
-        /((?:api[_-]?key|secret|token|password|passwd|credential)\s*[:=]\s*["']?)([^\s"'`]{8,})(["']?)/gi,
-        "$1[REDACTED]$3",
-      );
-  }
+  return redactSecrets(text);
 }
 
 export interface SuggestedWorkstreamDraft {
@@ -790,6 +1092,17 @@ export class HubServer {
   private readonly childReportFlushInFlight = new Set<string>();
   private readonly nodeEnrollTokens = new Map<string, NodeEnrollTokenRecord>();
   private readonly updateManifestUrl: string;
+  private readonly configuredLoopbackUpdateUrl: string | null;
+  private readonly updateDnsLookup: (
+    hostname: string,
+  ) => Promise<Array<{ address: string; family?: number }>>;
+  private readonly updateFetch: typeof fetch;
+  private readonly closureSynthesisTimeoutMs: number;
+  private readonly generateWorkstreamClosureSummary?: HubServerOptions["generateWorkstreamClosureSummary"];
+  private readonly ephemeralRunResolvers = new Map<
+    string,
+    { resolve: (text: string) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
+  >();
   private readonly cachedLatestUpdates = new Map<string, CachedLatestUpdate>();
   private readonly inFlightUpdateFetches = new Map<string, Promise<CachedLatestUpdate>>();
   private readonly trustedKeys: Map<string, string>;
@@ -825,6 +1138,31 @@ export class HubServer {
       opts.updateManifestUrl?.trim() ||
       process.env.NOUS_UPDATER_ENDPOINT?.trim() ||
       DEFAULT_UPDATE_MANIFEST_URL;
+    this.configuredLoopbackUpdateUrl = (() => {
+      const explicit = opts.updateManifestUrl?.trim();
+      if (!explicit) return null;
+      try {
+        const parsed = new URL(explicit);
+        if ((parsed.protocol === "http:" || parsed.protocol === "https:") && !parsed.username && !parsed.password) {
+          const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+          if (host === "127.0.0.1" || host === "::1" || host === "localhost") {
+            return parsed.toString();
+          }
+        }
+      } catch {
+        // Invalid URL handled at fetch time
+      }
+      return null;
+    })();
+    this.updateDnsLookup =
+      opts.updateDnsLookup ??
+      (async (hostname: string) => {
+        const res = await dnsLookup(hostname, { all: true, verbatim: true });
+        return res.map((r) => ({ address: r.address, family: r.family }));
+      });
+    this.updateFetch = opts.updateFetch ?? fetch;
+    this.closureSynthesisTimeoutMs = Math.max(200, opts.closureSynthesisTimeoutMs ?? 25_000);
+    this.generateWorkstreamClosureSummary = opts.generateWorkstreamClosureSummary;
     const rawPublicBase = opts.publicBaseUrl ?? process.env.NOUS_PUBLIC_BASE_URL;
     this.configuredPublicBaseUrl = rawPublicBase?.trim()
       ? rawPublicBase.trim().replace(/\/+$/, "")
@@ -940,13 +1278,21 @@ export class HubServer {
           if (existing) {
             const sess = this.orchestrator.getSession(existing.sessionId);
             if (sess && sess.status !== "closed" && (!routedBot || sess.botId === routedBot.id)) {
-              if (envelope.channelMeta && Object.keys(envelope.channelMeta).length > 0) {
+              const hasNonOwnerTraffic =
+                Boolean(existing.meta.hasNonOwnerTraffic) || !envelope.sender.isOwner;
+              if (
+                (envelope.channelMeta && Object.keys(envelope.channelMeta).length > 0) ||
+                (!envelope.sender.isOwner && !existing.meta.hasNonOwnerTraffic)
+              ) {
                 const prevChannelMeta = this.extractBindingChannelMeta(existing.meta) ?? {};
                 this.orchestrator.upsertChannelBinding(channelId, bindingKey, sess.id, {
                   ...existing.meta,
                   conversationKey,
                   threadKey,
-                  channelMeta: { ...prevChannelMeta, ...envelope.channelMeta },
+                  ...(hasNonOwnerTraffic ? { hasNonOwnerTraffic: true } : {}),
+                  ...(envelope.channelMeta
+                    ? { channelMeta: { ...prevChannelMeta, ...envelope.channelMeta } }
+                    : {}),
                 });
               }
               const bot = this.orchestrator.getBot(sess.botId);
@@ -968,6 +1314,7 @@ export class HubServer {
           this.orchestrator.upsertChannelBinding(channelId, bindingKey, session.id, {
             conversationKey,
             threadKey,
+            ...(!envelope.sender.isOwner ? { hasNonOwnerTraffic: true } : {}),
             ...(envelope.channelMeta ? { channelMeta: envelope.channelMeta } : {}),
           });
           return { sessionId: session.id, cwd: this.defaultCwd ?? bot.homeDir };
@@ -1539,6 +1886,12 @@ export class HubServer {
     }
     this.pendingRpcs.clear();
 
+    for (const e of this.ephemeralRunResolvers.values()) {
+      clearTimeout(e.timer);
+      e.reject(new Error("Hub shutting down"));
+    }
+    this.ephemeralRunResolvers.clear();
+
     for (const conn of this.nodes.values()) {
       conn.ws.close();
     }
@@ -2105,19 +2458,93 @@ export class HubServer {
     const existingDoc = this.orchestrator.getWorkstreamDoc(ws.id, slug);
     if (
       existingDoc &&
-      existingDoc.authorBotId &&
-      existingDoc.authorBotId !== callerSess.botId &&
-      !isCoordinator
+      !isCoordinator &&
+      existingDoc.authorBotId !== callerSess.botId
     ) {
-      const ownerBot = this.orchestrator.getBot(existingDoc.authorBotId);
-      const ownerLabel = ownerBot
-        ? `${ownerBot.name} (${ownerBot.id})`
-        : existingDoc.authorBotId;
+      const ownerLabel = existingDoc.authorBotId
+        ? (() => {
+            const ownerBot = this.orchestrator.getBot(existingDoc.authorBotId);
+            return ownerBot
+              ? `Bot ${ownerBot.name} (${ownerBot.id})`
+              : `Bot ${existingDoc.authorBotId}`;
+          })()
+        : "Human Owner";
       throw new Error(
-        `DOC_OWNED_BY_ANOTHER_BOT: Document "${slug}" in workstream "${ws.title}" is owned by Bot ${ownerLabel}. Choose a distinct slug for your document or ask the author/coordinator Bot to update it.`,
+        `DOC_OWNED_BY_ANOTHER_BOT: Document "${slug}" in workstream "${ws.title}" is owned by ${ownerLabel}. Choose a distinct slug for your document or ask the author/coordinator Bot to update it.`,
       );
     }
     return { callerSess, ws, existingDoc };
+  }
+
+  private isReadOnlyOrNonOwnerSession(sessionId: string): boolean {
+    if (this.orchestrator.getSessionEffectivePermission(sessionId) === "L0") {
+      return true;
+    }
+    const sess = this.orchestrator.getSession(sessionId);
+    if (!sess) return false;
+    if (
+      typeof sess.source === "string" &&
+      /(?:^|[:/_-])(?:non[_-]?owner|guest|external[_-]?l0)(?:$|[:/_-])/i.test(sess.source)
+    ) {
+      return true;
+    }
+    const bindings = this.orchestrator.listChannelBindingsBySession(sessionId);
+    if (bindings.some((b) => Boolean(b.meta.hasNonOwnerTraffic))) {
+      return true;
+    }
+    return false;
+  }
+
+  private isSessionSelfOrDescendant(ancestorId: string, target: SessionRecord): boolean {
+    if (target.id === ancestorId) return true;
+    const visited = new Set<string>([target.id]);
+    let currentParentId = target.parentSessionId;
+    while (currentParentId) {
+      if (currentParentId === ancestorId) return true;
+      if (visited.has(currentParentId)) break;
+      visited.add(currentParentId);
+      const parent = this.orchestrator.getSession(currentParentId);
+      if (!parent) break;
+      currentParentId = parent.parentSessionId;
+    }
+    return false;
+  }
+
+  private isAllowedRepoFilesCwd(node: NodeRecord, cwd: string): boolean {
+    if (!isPathPlatformCompatible(node.platform, cwd)) {
+      return false;
+    }
+    if (node.allowedRoots.length > 0) {
+      return isUnderRemoteRoot(node.platform, cwd, node.allowedRoots);
+    }
+    // Fail-closed when allowedRoots is empty: never allow arbitrary filesystem reads.
+    // Permit only paths under a registered project repoPath, registered non-cleaned worktree,
+    // or active session worktreePath/cwd on this node.
+    const knownRoots: string[] = [];
+    for (const project of this.orchestrator.listProjects()) {
+      if (project.nodeId === node.id && project.repoPath.trim()) {
+        knownRoots.push(project.repoPath);
+      }
+    }
+    for (const wt of this.orchestrator.listWorktrees()) {
+      if (wt.nodeId === node.id && wt.status !== "cleaned" && wt.worktreePath.trim()) {
+        knownRoots.push(wt.worktreePath);
+      }
+    }
+    for (const sess of this.orchestrator.listSessions()) {
+      if (sess.nodeId !== node.id || sess.archived || sess.status === "closed") continue;
+      if (sess.worktreePath?.trim()) {
+        knownRoots.push(sess.worktreePath);
+      }
+      const lastCwd = this.sessionLastCwd.get(sess.id);
+      if (lastCwd?.trim()) {
+        knownRoots.push(lastCwd);
+      }
+    }
+    if (knownRoots.length === 0) {
+      return false;
+    }
+    return isUnderRemoteRoot(node.platform, cwd, knownRoots);
   }
 
   private async probeWorktreeHealth(wt: WorktreeRecord): Promise<WorkstreamWorktreeHealth> {
@@ -2286,7 +2713,10 @@ export class HubServer {
       );
     }
 
-    return truncateToUtf8Bytes(sections.join("\n\n"), WORKSTREAM_CLOSURE_MAX_BYTES);
+    return truncateToUtf8Bytes(
+      sanitizeTextForClosure(sections.join("\n\n")),
+      WORKSTREAM_CLOSURE_MAX_BYTES,
+    );
   }
 
   private buildWorkstreamClosureReport(ws: WorkstreamRecord): {
@@ -2516,6 +2946,198 @@ export class HubServer {
     };
   }
 
+  private async runCoordinatorClosureSynthesis(
+    workstream: WorkstreamRecord,
+    deterministicReport: {
+      closureSummary: string;
+      suggestedDrafts: SuggestedWorkstreamDraft[];
+      sources: { docCount: number; sessionCount: number; worktreeCount: number };
+    },
+  ): Promise<{
+    closureSummary: string;
+    usedBotCoordinator: boolean;
+    fallbackReason: string | null;
+    note?: string;
+  }> {
+    const coordBot = workstream.coordinatorBotId
+      ? this.orchestrator.getBot(workstream.coordinatorBotId)
+      : null;
+    if (!coordBot) {
+      return {
+        closureSummary: deterministicReport.closureSummary,
+        usedBotCoordinator: false,
+        fallbackReason: "no_online_coordinator",
+        note: "Workstream has no coordinator Bot assigned.",
+      };
+    }
+
+    const prompt = [
+      `请基于以下需求「${sanitizeTextForClosure(workstream.title)}」的本地汇总信息，提炼一份精炼、准确、可直接写入冷检索索引的结项总结（Markdown）。`,
+      "要求：",
+      "1. 严格保留三个二级标题：`## 最终方案`、`## 关键拍板`、`## 踩坑与可复用结论`；",
+      "2. 不要编造未出现的事实，不要执行任何写操作，不要包含任何密钥/Token/凭据；",
+      "3. 直接输出结项总结正文。",
+      "",
+      "--- 本地结构化草稿 ---",
+      deterministicReport.closureSummary,
+    ].join("\n");
+
+    if (this.generateWorkstreamClosureSummary) {
+      try {
+        const synthesized = await this.generateWorkstreamClosureSummary({
+          workstream,
+          coordinatorBot: coordBot,
+          deterministicSummary: deterministicReport.closureSummary,
+          prompt,
+        });
+        const trimmed = typeof synthesized === "string" ? synthesized.trim() : "";
+        if (trimmed && !isSilentNoReply(trimmed)) {
+          return {
+            closureSummary: truncateToUtf8Bytes(
+              sanitizeTextForClosure(trimmed),
+              WORKSTREAM_CLOSURE_MAX_BYTES,
+            ),
+            usedBotCoordinator: true,
+            fallbackReason: null,
+          };
+        }
+        return {
+          closureSummary: deterministicReport.closureSummary,
+          usedBotCoordinator: false,
+          fallbackReason: "coordinator_empty_output",
+          note: "Coordinator Bot returned empty closure synthesis output.",
+        };
+      } catch (err) {
+        return {
+          closureSummary: deterministicReport.closureSummary,
+          usedBotCoordinator: false,
+          fallbackReason: "coordinator_synthesis_failed",
+          note: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+
+    const node = this.orchestrator.getNode(coordBot.defaultNodeId);
+    if (!node || !this.isNodeConnected(coordBot.defaultNodeId)) {
+      return {
+        closureSummary: deterministicReport.closureSummary,
+        usedBotCoordinator: false,
+        fallbackReason: "no_online_coordinator",
+        note: `Coordinator Bot "${coordBot.name}" node "${coordBot.defaultNodeId}" is offline.`,
+      };
+    }
+    if (
+      node.capabilities.acpProviders.length > 0 &&
+      !node.capabilities.acpProviders.includes(coordBot.defaultProvider)
+    ) {
+      return {
+        closureSummary: deterministicReport.closureSummary,
+        usedBotCoordinator: false,
+        fallbackReason: "no_online_coordinator",
+        note: `Provider "${coordBot.defaultProvider}" is unavailable on node "${node.id}".`,
+      };
+    }
+
+    let cwd = coordBot.homeDir || this.defaultCwd || node.allowedRoots[0] || "";
+    if (
+      node.allowedRoots.length > 0 &&
+      (!cwd || !isUnderRemoteRoot(node.platform, cwd, node.allowedRoots))
+    ) {
+      cwd = node.allowedRoots[0]!;
+    }
+    if (!cwd) {
+      return {
+        closureSummary: deterministicReport.closureSummary,
+        usedBotCoordinator: false,
+        fallbackReason: "no_online_coordinator",
+        note: `Coordinator Bot "${coordBot.name}" has no valid working directory on node "${node.id}".`,
+      };
+    }
+
+    const runId = `ephem_closure_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const ephemeralSessionId = `ephem_ws_${workstream.id}_${runId.slice(-6)}`;
+    const completion = new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.ephemeralRunResolvers.delete(runId);
+        if (this.isNodeConnected(node.id)) {
+          this.sendNodeNotification(
+            node.id,
+            "session.cancel",
+            {
+              sessionId: ephemeralSessionId,
+              runId,
+              newGeneration: 2,
+              reason: "closure_synthesis_timeout",
+            },
+            "control",
+          );
+        }
+        reject(new Error(`Coordinator synthesis timed out after ${this.closureSynthesisTimeoutMs}ms`));
+      }, this.closureSynthesisTimeoutMs);
+      timer.unref?.();
+      this.ephemeralRunResolvers.set(runId, { resolve, reject, timer });
+    });
+    completion.catch(() => undefined);
+
+    try {
+      await this.callNodeRpc(
+        node.id,
+        "session.run_turn",
+        {
+          runId,
+          sessionId: ephemeralSessionId,
+          generation: 1,
+          provider: coordBot.defaultProvider,
+          model: coordBot.defaultModel,
+          effort: "low",
+          cwd,
+          systemPrompt:
+            "You are a read-only Nous Workstream closure synthesizer. Output concise Markdown with sections `## 最终方案`, `## 关键拍板`, `## 踩坑与可复用结论`. Do NOT run tools, edit files, or include any secrets.",
+          userPrompt: prompt,
+          artifacts: [],
+          permissionLevel: "L0",
+          acpPermissionPolicy: "strict_ask",
+          useSandbox: this.defaultUseSandbox,
+          allowedDomains: [],
+          mcpServers: [],
+        },
+        { priority: "normal", timeoutMs: Math.min(10_000, this.closureSynthesisTimeoutMs) },
+      );
+      const rawText = await completion;
+      const trimmed = rawText.trim();
+      if (!trimmed || isSilentNoReply(trimmed)) {
+        return {
+          closureSummary: deterministicReport.closureSummary,
+          usedBotCoordinator: false,
+          fallbackReason: "coordinator_empty_output",
+          note: "Coordinator Bot returned empty closure synthesis output.",
+        };
+      }
+      return {
+        closureSummary: truncateToUtf8Bytes(
+          sanitizeTextForClosure(trimmed),
+          WORKSTREAM_CLOSURE_MAX_BYTES,
+        ),
+        usedBotCoordinator: true,
+        fallbackReason: null,
+      };
+    } catch (err) {
+      const pending = this.ephemeralRunResolvers.get(runId);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.ephemeralRunResolvers.delete(runId);
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      const isTimeout = /timed out/i.test(message);
+      return {
+        closureSummary: deterministicReport.closureSummary,
+        usedBotCoordinator: false,
+        fallbackReason: isTimeout ? "coordinator_synthesis_timeout" : "coordinator_synthesis_failed",
+        note: message,
+      };
+    }
+  }
+
   private broadcastWorkstreamUpdate(
     workstreamId: string,
     action: string,
@@ -2544,6 +3166,8 @@ export class HubServer {
       cpuLoadPct?: number | null;
       memoryUsedMb?: number | null;
       agentVersion?: string | null;
+      action?: string;
+      offlineDismissedAt?: number | null;
     },
   ): void {
     this.broadcastUi({
@@ -2557,6 +3181,10 @@ export class HubServer {
           ...(extra?.cpuLoadPct !== undefined ? { cpuLoadPct: extra.cpuLoadPct } : {}),
           ...(extra?.memoryUsedMb !== undefined ? { memoryUsedMb: extra.memoryUsedMb } : {}),
           ...(extra?.agentVersion !== undefined ? { agentVersion: extra.agentVersion } : {}),
+          ...(extra?.action !== undefined ? { action: extra.action } : {}),
+          ...(extra?.offlineDismissedAt !== undefined
+            ? { offlineDismissedAt: extra.offlineDismissedAt }
+            : {}),
         },
         createdAt: Date.now(),
       },
@@ -4348,9 +4976,15 @@ export class HubServer {
           assertNoSecrets(tag);
         }
 
-        const workstream = this.orchestrator.createWorkstream(parsed);
         const bindCurrentSession = args.bindCurrentSession !== false;
         const includeSubtree = args.includeSubtree !== false;
+        if (bindCurrentSession && this.isReadOnlyOrNonOwnerSession(caller.id)) {
+          throw new Error(
+            `FORBIDDEN_L0_REBIND: Session "${caller.id}" is an L0 / non-owner read-only session and cannot be bound to a workstream via MCP.`,
+          );
+        }
+
+        const workstream = this.orchestrator.createWorkstream(parsed);
         let boundSessionIds: string[] = [];
         if (bindCurrentSession) {
           const bindRes = this.orchestrator.bindSessionToWorkstream(caller.id, workstream.id, {
@@ -4363,12 +4997,12 @@ export class HubServer {
       },
     );
 
-    // L1: Bind a session (and optionally its full delegation/rollover subtree) to an active Workstream
+    // L1: Bind a session (and optionally its delegation/rollover subtree) to an active Workstream
     this.tools.registerTool(
       {
         name: "nous_workstream_bind_session",
         description:
-          "Bind a session (defaults to caller's session) and optionally its entire rootSessionId delegation/rollover subtree to an active Workstream.",
+          "Bind a session (defaults to caller's session) and optionally its delegation/rollover subtree to an active Workstream. Enforces workstream authorization, subtree isolation, and L0/non-owner protection.",
         level: "L1",
         inputSchema: {
           type: "object",
@@ -4409,18 +5043,61 @@ export class HubServer {
           throw new Error(`SESSION_NOT_FOUND: Unknown session ${targetSessionId}`);
         }
 
-        const isSameTree = target.rootSessionId === caller.rootSessionId;
-        const isSameBot = target.botId === caller.botId;
-        const isCoordSweepingOwnWorkstream =
-          Boolean(ws.coordinatorBotId && caller.botId === ws.coordinatorBotId) &&
-          target.workstreamId === ws.id;
-        if (!isSameTree && !isSameBot && !isCoordSweepingOwnWorkstream) {
+        // 1. Target Workstream authorization:
+        // Allow ONLY when caller is the coordinator Bot, caller is already bound to `ws`,
+        // or `ws.coordinatorBotId === null` AND caller's active session tree is already bound to `ws`.
+        const isCoordinator = Boolean(ws.coordinatorBotId && caller.botId === ws.coordinatorBotId);
+        const isCallerBound = caller.workstreamId === ws.id;
+        const isSameActiveTreeInUnassignedWs =
+          ws.coordinatorBotId === null &&
+          target.rootSessionId === caller.rootSessionId &&
+          this.orchestrator
+            .listSessionsByWorkstream(ws.id)
+            .some(
+              (s) =>
+                s.rootSessionId === caller.rootSessionId &&
+                !s.archived &&
+                s.status !== "closed",
+            );
+        if (!isCoordinator && !isCallerBound && !isSameActiveTreeInUnassignedWs) {
           throw new Error(
-            `FORBIDDEN_SESSION_ACCESS: Caller session "${caller.id}" cannot bind unrelated session "${target.id}" from another bot or session tree.`,
+            `FORBIDDEN_WORKSTREAM_ACCESS: Caller session "${caller.id}" is not authorized to bind sessions into workstream "${ws.title}" (${ws.id}).`,
           );
         }
 
+        // 2. Strictly forbid rebinding any L0 / non-owner external channel session into a different workstream
+        if (this.isReadOnlyOrNonOwnerSession(target.id) && target.workstreamId !== ws.id) {
+          throw new Error(
+            `FORBIDDEN_L0_REBIND: Session "${target.id}" is an L0 / non-owner read-only session and cannot be rebound into workstream "${ws.id}" via MCP.`,
+          );
+        }
+
+        // 3. Session tree containment (cross-tree `isSameBot` is strictly disallowed):
+        // Caller may only bind itself or descendants within its own root session tree
+        // (or sweep a session already bound to `ws` when caller is the coordinator).
+        const isSameTree = target.rootSessionId === caller.rootSessionId;
+        const isTargetSelfOrDescendant = this.isSessionSelfOrDescendant(caller.id, target);
+        const isCoordSweepingOwnWorkstream = isCoordinator && target.workstreamId === ws.id;
+        if ((!isSameTree || !isTargetSelfOrDescendant) && !isCoordSweepingOwnWorkstream) {
+          throw new Error(
+            `FORBIDDEN_SESSION_ACCESS: Caller session "${caller.id}" cannot bind session "${target.id}" outside its own session subtree.`,
+          );
+        }
+
+        // 4. Full root-tree `includeSubtree: true` is permitted only when caller is the root session
+        // or the workstream coordinator; non-root targets bind only their own descendants.
         const includeSubtree = args.includeSubtree !== false;
+        if (
+          includeSubtree &&
+          target.id === target.rootSessionId &&
+          caller.id !== target.rootSessionId &&
+          !isCoordinator
+        ) {
+          throw new Error(
+            `FORBIDDEN_SESSION_ACCESS: Only the root session or workstream coordinator can bind the full root session tree "${target.rootSessionId}".`,
+          );
+        }
+
         const bindRes = this.orchestrator.bindSessionToWorkstream(target.id, ws.id, {
           includeSubtree,
         });
@@ -4488,7 +5165,7 @@ export class HubServer {
       {
         name: "nous_workstream_write_doc",
         description:
-          "Create or update an on-demand Workstream Markdown document (`slug`, `title`, `contentMd` <= 64 KiB, zero secrets). Any L1+ Bot bound to the active Workstream can author its own docs; existing docs owned by another Bot cannot be overwritten except by their author or the coordinator Bot.",
+          "Create or update an on-demand Workstream Markdown document (`slug`, `title`, `contentMd` <= 64 KiB, zero secrets). Any L1+ Bot bound to the active Workstream can author its own docs; existing docs owned by another Bot or Human Owner cannot be overwritten except by their author or the coordinator Bot.",
         level: "L1",
         inputSchema: {
           type: "object",
@@ -4503,7 +5180,7 @@ export class HubServer {
       },
       async (args, ctx) => {
         const slug = WorkstreamDocSlugSchema.parse(String(args.slug ?? "").trim());
-        const { ws } = this.resolveWorkstreamForDocWriteMcp(
+        const { ws, existingDoc } = this.resolveWorkstreamForDocWriteMcp(
           ctx.sessionId,
           slug,
           typeof args.workstreamId === "string" ? args.workstreamId : undefined,
@@ -4519,22 +5196,26 @@ export class HubServer {
         assertNoSecrets(title);
         assertNoSecrets(contentMd);
 
+        const preservedAuthorBotId = existingDoc ? existingDoc.authorBotId : ctx.botId;
         const doc = this.orchestrator.upsertWorkstreamDoc(ws.id, slug, {
           title,
           contentMd,
-          authorBotId: ctx.botId,
+          authorBotId: preservedAuthorBotId,
         });
-        this.broadcastWorkstreamUpdate(ws.id, "doc_written", { slug, authorBotId: ctx.botId });
+        this.broadcastWorkstreamUpdate(ws.id, "doc_written", {
+          slug,
+          authorBotId: preservedAuthorBotId,
+        });
         return { doc };
       },
     );
 
-    // L1: Archive an active Workstream with closure summary (rejects if other sessions are still running unless forceRunning=true)
+    // L1 (escalates to L2 when `forceRunning` is truthy): Archive an active Workstream with closure summary
     this.tools.registerTool(
       {
         name: "nous_workstream_archive",
         description:
-          "Archive an active Workstream with an optional `closureSummary` (<= 8 KiB, zero secrets). Rejects if other sessions in the Workstream are still running unless `forceRunning: true` is passed.",
+          "Archive an active Workstream with an optional `closureSummary` (<= 8 KiB, zero secrets). Rejects if other sessions in the Workstream are still running unless `forceRunning: true` is passed (which requires L2 Owner approval).",
         level: "L1",
         inputSchema: {
           type: "object",
@@ -4546,6 +5227,9 @@ export class HubServer {
         },
       },
       async (args, ctx) => {
+        if (args.forceRunning !== undefined && typeof args.forceRunning !== "boolean") {
+          throw new Error("INVALID_ARGUMENT: forceRunning must be a boolean");
+        }
         const caller = this.orchestrator.getSession(ctx.sessionId);
         if (!caller) {
           throw new Error(`SESSION_NOT_FOUND: ${ctx.sessionId}`);
@@ -4648,6 +5332,15 @@ export class HubServer {
           workstream: archived.workstream,
           archivedSessionIds: archived.archivedSessionIds,
         };
+      },
+      (args) => ({
+        summary: `Force-archive workstream ${String(args.workstreamId ?? "(current)")} and cancel active sessions`,
+        commandPreview: `nous_workstream_archive(workstreamId=${String(args.workstreamId ?? "current")}, forceRunning=${String(args.forceRunning)})`,
+        matchedRule: "hub_tool:nous_workstream_archive:force_running",
+        matchedSnippet: `forceRunning=${String(args.forceRunning)} workstreamId=${String(args.workstreamId ?? "current")}`,
+      }),
+      {
+        resolveLevel: (args) => (Boolean(args.forceRunning) ? "L2" : "L1"),
       },
     );
 
@@ -5766,6 +6459,19 @@ export class HubServer {
         case "session.event": {
           const push = SessionEventPushSchema.safeParse(frame.params);
           if (push.success) {
+            const ephem = this.ephemeralRunResolvers.get(push.data.runId);
+            if (ephem) {
+              if (push.data.event.type === "done") {
+                clearTimeout(ephem.timer);
+                this.ephemeralRunResolvers.delete(push.data.runId);
+                ephem.resolve(push.data.event.finalText);
+              } else if (push.data.event.type === "error") {
+                clearTimeout(ephem.timer);
+                this.ephemeralRunResolvers.delete(push.data.runId);
+                ephem.reject(new Error(push.data.event.message));
+              }
+              break;
+            }
             const worktreePath = (frame.params as { worktreePath?: string } | undefined)?.worktreePath;
             const enrichedEvent = this.enrichIncomingTurnEvent(push.data.sessionId, push.data.event);
             this.orchestrator.ingestTurnEvent({
@@ -5781,7 +6487,7 @@ export class HubServer {
         case "policy.approval_request": {
           const req = ApprovalRequestSchema.safeParse(frame.params);
           if (req.success) {
-            this.orchestrator.recordApprovalRequest(req.data);
+            this.orchestrator.recordApprovalRequest(sanitizeApprovalRequestForPersistence(req.data));
           }
           break;
         }
@@ -6225,6 +6931,45 @@ export class HubServer {
     );
   }
 
+  public getUpdateCacheSize(): number {
+    return this.cachedLatestUpdates.size;
+  }
+
+  private async assertSafeUpdateEndpointUrl(rawUrl: string): Promise<string> {
+    const safeUrl = parseSafeUpdateEndpointUrl(rawUrl);
+    if (!safeUrl) {
+      throw new GuardrailError(
+        "INVALID_UPDATER_ENDPOINT",
+        "Updater endpoint URL must be a valid http(s) URL",
+      );
+    }
+    const parsed = new URL(safeUrl);
+    const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
+    if (isIP(hostname) === 0) {
+      let records: Array<{ address: string; family?: number }>;
+      try {
+        records = await this.updateDnsLookup(hostname);
+      } catch (err) {
+        // Offline / unresolvable DNS degrades to offline_or_unreachable instead of 400
+        throw new Error(
+          `Failed to resolve updater host "${hostname}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (records.length === 0) {
+        throw new Error(`Updater host "${hostname}" resolved to no IP addresses`);
+      }
+      for (const rec of records) {
+        if (isDisallowedUpdateIp(rec.address)) {
+          throw new GuardrailError(
+            "INVALID_UPDATER_ENDPOINT",
+            `Updater endpoint host "${hostname}" resolved to disallowed IP "${rec.address}" (SSRF protection)`,
+          );
+        }
+      }
+    }
+    return safeUrl;
+  }
+
   private async fetchLatestUpdateManifest(
     force = false,
     overrideUrl?: string | null,
@@ -6233,18 +6978,57 @@ export class HubServer {
     const now = Date.now();
     const cached = this.cachedLatestUpdates.get(targetUrl);
     if (!force && cached && now - cached.fetchedAt < UPDATE_CACHE_TTL_MS) {
+      // Refresh LRU recency on hit
+      this.cachedLatestUpdates.delete(targetUrl);
+      this.cachedLatestUpdates.set(targetUrl, cached);
       return { ...cached, cached: true };
     }
 
     let inFlight = this.inFlightUpdateFetches.get(targetUrl);
     if (!inFlight) {
       inFlight = (async () => {
-        const res = await fetch(targetUrl, {
-          headers: { accept: "application/json" },
-          signal: AbortSignal.timeout(8_000),
-        });
-        if (!res.ok) {
-          throw new Error(`Updater manifest returned HTTP ${res.status}`);
+        const isExplicitConfiguredLoopback =
+          !overrideUrl?.trim() &&
+          this.configuredLoopbackUpdateUrl !== null &&
+          targetUrl === this.configuredLoopbackUpdateUrl;
+        let currentUrl = isExplicitConfiguredLoopback
+          ? targetUrl
+          : await this.assertSafeUpdateEndpointUrl(targetUrl);
+        let res: Response | null = null;
+        for (let hop = 0; hop <= UPDATE_MAX_REDIRECTS; hop += 1) {
+          res = await this.updateFetch(currentUrl, {
+            headers: { accept: "application/json" },
+            redirect: "manual",
+            signal: AbortSignal.timeout(8_000),
+          });
+          if (res.status >= 300 && res.status < 400) {
+            const location = res.headers.get("location")?.trim();
+            if (!location) {
+              throw new Error(
+                `Updater manifest returned redirect HTTP ${res.status} without Location header`,
+              );
+            }
+            if (hop >= UPDATE_MAX_REDIRECTS) {
+              throw new Error(
+                `Updater manifest exceeded maximum redirects (${UPDATE_MAX_REDIRECTS})`,
+              );
+            }
+            let nextUrl: string;
+            try {
+              nextUrl = new URL(location, currentUrl).toString();
+            } catch {
+              throw new GuardrailError(
+                "INVALID_UPDATER_ENDPOINT",
+                `Updater redirect Location "${location}" is not a valid URL`,
+              );
+            }
+            currentUrl = await this.assertSafeUpdateEndpointUrl(nextUrl);
+            continue;
+          }
+          break;
+        }
+        if (!res || !res.ok) {
+          throw new Error(`Updater manifest returned HTTP ${res?.status ?? "unknown"}`);
         }
         const raw = (await res.json()) as {
           version?: unknown;
@@ -6270,6 +7054,15 @@ export class HubServer {
               : DEFAULT_RELEASE_PAGE_URL,
           fetchedAt: Date.now(),
         };
+        if (this.cachedLatestUpdates.has(targetUrl)) {
+          this.cachedLatestUpdates.delete(targetUrl);
+        } else {
+          while (this.cachedLatestUpdates.size >= UPDATE_CACHE_MAX_ENTRIES) {
+            const oldestKey = this.cachedLatestUpdates.keys().next().value;
+            if (oldestKey === undefined) break;
+            this.cachedLatestUpdates.delete(oldestKey);
+          }
+        }
         this.cachedLatestUpdates.set(targetUrl, entry);
         return entry;
       })().finally(() => {
@@ -6554,6 +7347,53 @@ export class HubServer {
             err.code === "NODE_ONLINE" || err.code === "NODE_IN_USE"
               ? 409
               : err.code.endsWith("_NOT_FOUND")
+                ? 404
+                : 400;
+          return c.json({ error: err.code, message: err.message }, status);
+        }
+        throw err;
+      }
+    });
+    app.post("/api/v1/nodes/:id/dismiss-offline", (c) => {
+      try {
+        const nodeId = c.req.param("id");
+        if (this.isNodeConnected(nodeId)) {
+          return c.json(
+            {
+              error: "NODE_ONLINE",
+              message: `Node "${nodeId}" is currently online and cannot be dismissed as offline`,
+            },
+            409,
+          );
+        }
+        const dismissed = this.orchestrator.dismissOfflineNode(nodeId);
+        this.broadcastNodeStatus(nodeId, "offline", {
+          action: "dismiss_offline",
+          offlineDismissedAt: dismissed.dismissedAt,
+        });
+        this.broadcastUi({
+          scope: "durable",
+          event: {
+            kind: "inbox_updated",
+            payload: {
+              action: "dismiss_offline_node",
+              nodeId,
+              dismissedAt: dismissed.dismissedAt,
+            },
+            createdAt: Date.now(),
+          },
+        });
+        return c.json({
+          ok: true,
+          nodeId: dismissed.nodeId,
+          dismissedAt: dismissed.dismissedAt,
+        });
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          const status =
+            err.code === "NODE_ONLINE"
+              ? 409
+              : err.code === "NODE_NOT_FOUND"
                 ? 404
                 : 400;
           return c.json({ error: err.code, message: err.message }, status);
@@ -7253,7 +8093,7 @@ export class HubServer {
       const pendingDrafts = this.orchestrator
         .listSkillDrafts("proposed")
         .map((d) => this.enrichDraftWithSourceBot(d));
-      const offlineNodes = this.orchestrator.listNodes().filter((n) => n.status !== "online");
+      const offlineNodes = this.orchestrator.listOfflineNodesForInbox();
       const failedJobs = this.orchestrator.listActiveFailedJobs(200);
       return {
         generatedAt: Date.now(),
@@ -7496,12 +8336,15 @@ export class HubServer {
         const latest = await this.fetchLatestUpdateManifest(force, endpointUrl);
         return c.json({
           ...latest,
-          available: true,
+          available: compareSemver(latest.version, HUB_VERSION) > 0,
           checkFailed: false,
           currentVersion: HUB_VERSION,
           latestVersion: latest.version,
         });
       } catch (err) {
+        if (err instanceof GuardrailError && err.code === "INVALID_UPDATER_ENDPOINT") {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
         return c.json(
           {
             available: false,
@@ -7730,7 +8573,7 @@ export class HubServer {
         if (!sess) return c.json({ error: "SESSION_NOT_FOUND" }, 404);
         const worktreePath = (c.req.query("worktreePath") || sess.worktreePath || "").trim();
         const modeParam = c.req.query("mode");
-        const baseParam = c.req.query("base") ?? undefined;
+        const baseParam = c.req.query("base") ?? c.req.query("baseRef") ?? undefined;
         const fromRef = c.req.query("from") ?? "";
         const toRef = c.req.query("to") ?? "";
         if (!worktreePath) {
@@ -7758,7 +8601,11 @@ export class HubServer {
             : fromRef && fromRef !== "HEAD"
               ? "vs_base"
               : "working_tree";
-          const baseRef = baseParam || (mode === "vs_base" && fromRef ? fromRef : undefined);
+          const rawBaseRef = baseParam || (mode === "vs_base" && fromRef ? fromRef : undefined);
+          const baseRef =
+            rawBaseRef !== undefined && rawBaseRef !== ""
+              ? assertSafeGitRef(rawBaseRef, "baseRef")
+              : undefined;
           const res = await this.callNodeRpc<WorktreeLiveDiffResult>(
             sess.nodeId,
             "worktree.live_diff",
@@ -7773,10 +8620,12 @@ export class HubServer {
         if (!fromRef || !toRef) {
           return c.json({ error: "MISSING_DIFF_PARAMS" }, 400);
         }
+        const safeFromRef = assertSafeGitRef(fromRef, "fromRef");
+        const safeToRef = assertSafeGitRef(toRef, "toRef");
         const res = await this.callNodeRpc(
           sess.nodeId,
           "worktree.diff",
-          { worktreePath, fromRef, toRef },
+          { worktreePath, fromRef: safeFromRef, toRef: safeToRef },
           { priority: "normal", timeoutMs: 15_000 },
         );
         return c.json(res);
@@ -8413,11 +9262,26 @@ export class HubServer {
       const body = (await c.req.json().catch(() => ({}))) as { mode?: string };
       const mode = body.mode === "bot" ? "bot" : "deterministic";
       const report = this.buildWorkstreamClosureReport(workstream);
+      if (mode === "deterministic") {
+        return c.json({
+          workstreamId: workstream.id,
+          mode: "deterministic",
+          usedBotCoordinator: false,
+          fallbackReason: null,
+          closureSummary: report.closureSummary,
+          suggestedDrafts: report.suggestedDrafts,
+          sources: report.sources,
+          generatedAt: Date.now(),
+        });
+      }
+      const synthesized = await this.runCoordinatorClosureSynthesis(workstream, report);
       return c.json({
         workstreamId: workstream.id,
-        mode,
-        usedBotCoordinator: false,
-        closureSummary: report.closureSummary,
+        mode: "bot",
+        usedBotCoordinator: synthesized.usedBotCoordinator,
+        fallbackReason: synthesized.fallbackReason,
+        ...(synthesized.note ? { note: synthesized.note } : {}),
+        closureSummary: synthesized.closureSummary,
         suggestedDrafts: report.suggestedDrafts,
         sources: report.sources,
         generatedAt: Date.now(),
@@ -8700,7 +9564,11 @@ export class HubServer {
           );
         }
         const mode = WorktreeLiveDiffModeSchema.parse(c.req.query("mode") ?? "working_tree");
-        const baseRef = c.req.query("base")?.trim() || undefined;
+        const rawBase = c.req.query("base") ?? c.req.query("baseRef");
+        const baseRef =
+          rawBase !== undefined && rawBase !== ""
+            ? assertSafeGitRef(rawBase, "baseRef")
+            : undefined;
         const res = await this.callNodeRpc<WorktreeLiveDiffResult>(
           nodeId,
           "worktree.live_diff",
@@ -8729,10 +9597,16 @@ export class HubServer {
         if (!cwd) {
           return c.json({ error: "MISSING_CWD", message: "cwd query parameter is required" }, 400);
         }
-        if (
-          !isPathPlatformCompatible(node.platform, cwd) ||
-          (node.allowedRoots.length > 0 && !isUnderRemoteRoot(node.platform, cwd, node.allowedRoots))
-        ) {
+        if (hasGitPathSegment(cwd) || hasGitPathSegment(normalizeRemotePath(node.platform, cwd))) {
+          return c.json(
+            {
+              error: "INVALID_PATH",
+              message: `Directory "${cwd}" contains a disallowed .git path segment.`,
+            },
+            400,
+          );
+        }
+        if (!this.isAllowedRepoFilesCwd(node, cwd)) {
           return c.json(
             {
               error: "PATH_OUTSIDE_ALLOWED_ROOTS",
@@ -8777,10 +9651,16 @@ export class HubServer {
         if (!cwd) {
           return c.json({ error: "MISSING_CWD", message: "cwd query parameter is required" }, 400);
         }
-        if (
-          !isPathPlatformCompatible(node.platform, cwd) ||
-          (node.allowedRoots.length > 0 && !isUnderRemoteRoot(node.platform, cwd, node.allowedRoots))
-        ) {
+        if (hasGitPathSegment(cwd) || hasGitPathSegment(normalizeRemotePath(node.platform, cwd))) {
+          return c.json(
+            {
+              error: "INVALID_PATH",
+              message: `Directory "${cwd}" contains a disallowed .git path segment.`,
+            },
+            400,
+          );
+        }
+        if (!this.isAllowedRepoFilesCwd(node, cwd)) {
           return c.json(
             {
               error: "PATH_OUTSIDE_ALLOWED_ROOTS",

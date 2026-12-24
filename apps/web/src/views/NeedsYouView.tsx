@@ -4,6 +4,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowUpRight,
+  BellOff,
   Bot,
   Check,
   CheckCheck,
@@ -25,6 +26,7 @@ import {
 import {
   dismissFailedJob,
   dismissFailedJobs,
+  dismissOfflineNode,
   formatDraftReviewFeedback,
   formatNodeDisplay,
   formatRelativeTime,
@@ -34,6 +36,7 @@ import {
   type BotSummary,
   type DraftReviewResponse,
   type InboxPayload,
+  type NodeSummary,
   type SessionSummary,
 } from "../lib/api.js";
 import { macDragRegionProps } from "../lib/platform.js";
@@ -82,7 +85,6 @@ export function NeedsYouView({
   onRefreshInbox,
   onRefresh,
 }: NeedsYouViewProps) {
-  // macDragRegionProps attaches data-tauri-drag-region ONLY on macOS Overlay titlebar (never on Windows).
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
 
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -186,6 +188,19 @@ export function NeedsYouView({
     }
   }
 
+  async function handleDismissOfflineNode(node: NodeSummary) {
+    setBusyId(`offline:${node.id}`);
+    try {
+      await dismissOfflineNode(hubUrl, node.id);
+      toast.info(`已忽略节点「${formatNodeDisplay(node)}」的离线提醒（直至下次上线后再次离线）`);
+      triggerInboxRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "忽略离线提醒失败");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   const approvals = inbox?.pendingApprovals ?? [];
   const drafts = inbox?.pendingDrafts ?? [];
   const offlineNodes = inbox?.offlineNodes ?? [];
@@ -215,7 +230,7 @@ export function NeedsYouView({
 
   return (
     <div style={{ height: "100%", display: "flex", flexDirection: "column", minWidth: 0 }}>
-      {/* Unified 48px .nous-topbar aligned with sidebar 48px divider (PR-C-1, PR-A-P0-6) */}
+      {/* Unified 48px .nous-topbar aligned with sidebar 48px divider (PR-C-1, PR-A-P0-6, FE-P1-3) */}
       <header
         className="nous-topbar"
         {...dragProps}
@@ -225,39 +240,39 @@ export function NeedsYouView({
           flexWrap: "nowrap",
         }}
       >
-        <div
-          {...dragProps}
-          style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1, height: "100%" }}
-        >
+        <div {...dragProps} className="nous-topbar-title-block">
           <Inbox size={17} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
           <h1
             {...dragProps}
+            className="nous-topbar-title"
             style={{
-              margin: 0,
               fontSize: "var(--font-size-md)",
               fontWeight: 650,
               letterSpacing: "-0.015em",
-              whiteSpace: "nowrap",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
             }}
           >
             待你处理 (Needs You)
           </h1>
           <span
-            className={`ui-badge ${(inbox?.totalCount ?? 0) > 0 ? "ui-badge-warn" : "ui-badge-ok"}`}
+            className={`ui-badge ${(inbox?.totalCount ?? 0) > 0 ? "ui-badge-warn" : "ui-badge-ok"} nous-topbar-secondary-badge`}
             style={{ flexShrink: 0 }}
           >
             {(inbox?.totalCount ?? 0) > 0 ? `${inbox?.totalCount} 项待处理` : "全部已清空"}
           </span>
-          <div {...dragProps} style={{ flex: "1 1 0px", alignSelf: "stretch" }} />
+          <div {...dragProps} className="nous-topbar-drag-spacer" />
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+        <div className="nous-topbar-actions">
           {effectiveBotsCount === 0 && onCreateBot && (
-            <button type="button" className="ui-btn ui-btn-primary ui-btn-sm" onClick={onCreateBot}>
+            <button
+              type="button"
+              className="ui-btn ui-btn-primary ui-btn-sm"
+              onClick={onCreateBot}
+              title="创建第一个 Bot"
+              aria-label="创建第一个 Bot"
+            >
               <Plus size={14} />
-              <span>创建第一个 Bot</span>
+              <span className="nous-topbar-btn-label">创建第一个 Bot</span>
             </button>
           )}
           <button
@@ -265,12 +280,20 @@ export function NeedsYouView({
             className="ui-btn ui-btn-ghost ui-btn-sm"
             onClick={triggerInboxRefresh}
             title="刷新待办收件箱"
+            aria-label="刷新待办收件箱"
           >
             <RefreshCw size={13} />
-            <span>刷新</span>
+            <span className="nous-topbar-btn-label">刷新</span>
           </button>
         </div>
       </header>
+
+      {/* Mobile-only compact meta strip (<= 640px) */}
+      <div className="nous-mobile-meta-strip">
+        <span className={`ui-badge ${(inbox?.totalCount ?? 0) > 0 ? "ui-badge-warn" : "ui-badge-ok"}`}>
+          {(inbox?.totalCount ?? 0) > 0 ? `${inbox?.totalCount} 项待处理` : "全部已清空"}
+        </span>
+      </div>
 
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "18px 24px 28px" }}>
         <div style={{ maxWidth: 880, margin: "0 auto", display: "flex", flexDirection: "column", gap: 18 }}>
@@ -744,17 +767,30 @@ export function NeedsYouView({
                     alignItems: "center",
                     justifyContent: "space-between",
                     gap: 10,
+                    flexWrap: "wrap",
                   }}
                 >
-                  <div style={{ minWidth: 0 }}>
+                  <div style={{ minWidth: 0, flex: "1 1 200px" }}>
                     <div style={{ fontWeight: 600, fontSize: 13 }}>{formatNodeDisplay(n)}</div>
                     <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
                       <span className="mono">{n.id}</span> · {n.arch} · 最后心跳 {formatRelativeTime(n.lastHeartbeat)}
                     </div>
                   </div>
-                  <button type="button" className="ui-btn ui-btn-xs" onClick={onOpenNodes}>
-                    查看节点
-                  </button>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      disabled={busyId === `offline:${n.id}`}
+                      onClick={() => void handleDismissOfflineNode(n)}
+                      title="直至该节点下次上线后再次离线"
+                    >
+                      <BellOff size={12} />
+                      <span>{busyId === `offline:${n.id}` ? "处理中..." : "忽略此离线提醒"}</span>
+                    </button>
+                    <button type="button" className="ui-btn ui-btn-xs" onClick={onOpenNodes}>
+                      查看节点
+                    </button>
+                  </div>
                 </div>
               ))}
             </section>

@@ -579,9 +579,12 @@ describe("v0.7.2 Multi-Component E2E Suite (Hub + NodeAgent + Real ACP + Real Gi
     );
 
     await waitFor(
-      () => hub.orchestrator.getSession(receipt.sessionId)?.status === "idle",
+      () => {
+        const st = hub.orchestrator.getSession(receipt.sessionId)?.status;
+        return st === "idle" || st === "closed";
+      },
       15_000,
-      `session ${receipt.sessionId} idle after turn ${receipt.turnIndex}`,
+      `session ${receipt.sessionId} idle/closed after turn ${receipt.turnIndex}`,
     );
 
     return { receipt, finalText };
@@ -1273,11 +1276,28 @@ describe("v0.7.2 Multi-Component E2E Suite (Hub + NodeAgent + Real ACP + Real Gi
     expect(createdPayload.boundSessionIds).toContain(coordSess.id);
     await wsCreatedPromise;
 
-    // 2. Coordinator binds the entire delegation subtree via `nous_workstream_bind_session`
-    const bindTurn = await runTurnAndWait(
+    // 2. Coordinator cross-tree bind of another root session is blocked (`[BE-P0-3]` removed cross-tree isSameBot),
+    // while `subtreeRootSess` (coordinator bot owning its own subtree) binds its entire delegation subtree cleanly!
+    const crossTreeBindTurn = await runTurnAndWait(
       hub,
       hubInfo.baseUrl,
       coordSess.id,
+      mcpCallDirective("nous_workstream_bind_session", {
+        workstreamId: wsId,
+        sessionId: subtreeRootSess.id,
+        includeSubtree: true,
+      }),
+      workspaceDir,
+    );
+    const crossTreeMcp = parseMcpOutputs(crossTreeBindTurn.finalText);
+    expect(crossTreeMcp).toHaveLength(1);
+    expect(crossTreeMcp[0]?.status).toBe("ERR");
+    expect(crossTreeMcp[0]?.rawText).toContain("FORBIDDEN_SESSION_ACCESS");
+
+    const bindTurn = await runTurnAndWait(
+      hub,
+      hubInfo.baseUrl,
+      subtreeRootSess.id,
       mcpCallDirective("nous_workstream_bind_session", {
         workstreamId: wsId,
         sessionId: subtreeRootSess.id,
@@ -1452,6 +1472,7 @@ describe("v0.7.2 Multi-Component E2E Suite (Hub + NodeAgent + Real ACP + Real Gi
         subtreeLeafSess.id,
       ]),
     );
+    expect(hub.orchestrator.getSession(coordSess.id)?.status).toBe("closed");
 
     const archivedClosureRes = await fetch(
       `${hubInfo.baseUrl}/api/v1/workstreams/search?status=archived&q=${encodeURIComponent("踩坑与可复用结论")}`,
@@ -1483,7 +1504,7 @@ describe("v0.7.2 Multi-Component E2E Suite (Hub + NodeAgent + Real ACP + Real Gi
     });
   }, 60_000);
 
-  it("[PR-C-4 & PR-C-6] serves read-only repo files while blocking traversal/.git, exposes node telemetry & offline delete, paginates events via beforeSeq, and degrades offline /updates/latest to HTTP 200", async () => {
+  it("[PR-C-4 & PR-C-6] serves read-only repo files while blocking traversal/.git/.env, exposes node telemetry & offline delete, paginates events via beforeSeq, and enforces SSRF 400 + offline 200 on /updates/latest", async () => {
     const workRoot = makeWorkRoot("nous-e2e-v072-files-ops");
     const workspaceRoot = join(workRoot, "workspace");
     const repoDir = join(workspaceRoot, "sample-repo");
@@ -1491,6 +1512,8 @@ describe("v0.7.2 Multi-Component E2E Suite (Hub + NodeAgent + Real ACP + Real Gi
     await initTempGitRepo(repoDir, "sample-repo");
     writeFileSync(join(repoDir, "src", "index.ts"), 'export const release = "v0.7.2";\n', "utf-8");
     writeFileSync(join(repoDir, "src", "nested", "util.ts"), "export const ok = true;\n", "utf-8");
+    writeFileSync(join(repoDir, ".env"), "API_KEY=super-secret-value\n", "utf-8");
+    writeFileSync(join(repoDir, ".env.example"), "API_KEY=replace-me\n", "utf-8");
     writeFileSync(join(workRoot, "outside.txt"), "top-secret-outside-repo\n", "utf-8");
     const mockAcpPath = writeV072MockAcpServer(workRoot);
 
@@ -1502,6 +1525,9 @@ describe("v0.7.2 Multi-Component E2E Suite (Hub + NodeAgent + Real ACP + Real Gi
       outboxPollMs: 20,
       defaultCwd: workspaceRoot,
       defaultUseSandbox: false,
+      updateFetch: (async () => {
+        throw new Error("EHOSTUNREACH: unreachable test endpoint");
+      }) as typeof fetch,
     });
     const hubInfo = await hub.start();
     cleanups.push(() => hub.stop());
@@ -1604,6 +1630,25 @@ describe("v0.7.2 Multi-Component E2E Suite (Hub + NodeAgent + Real ACP + Real Gi
     );
     expect(gitTreeRes.status).toBe(400);
 
+    const gitCwdRes = await fetch(
+      `${hubInfo.baseUrl}/api/v1/nodes/node-v072-ops/files/content?cwd=${encodeURIComponent(join(repoDir, ".git"))}&path=config`,
+      { headers },
+    );
+    expect(gitCwdRes.status).toBe(400);
+
+    const dotEnvRes = await fetch(
+      `${hubInfo.baseUrl}/api/v1/nodes/node-v072-ops/files/content?cwd=${encodeURIComponent(repoDir)}&path=${encodeURIComponent(".env")}`,
+      { headers },
+    );
+    expect(dotEnvRes.status).toBe(403);
+    expect(((await dotEnvRes.json()) as { error: string }).error).toBe("SENSITIVE_FILE_BLOCKED");
+
+    const dotEnvExampleRes = await fetch(
+      `${hubInfo.baseUrl}/api/v1/nodes/node-v072-ops/files/content?cwd=${encodeURIComponent(repoDir)}&path=${encodeURIComponent(".env.example")}`,
+      { headers },
+    );
+    expect(dotEnvExampleRes.status).toBe(200);
+
     const outsideRootRes = await fetch(
       `${hubInfo.baseUrl}/api/v1/nodes/node-v072-ops/files/tree?cwd=${encodeURIComponent(workRoot)}`,
       { headers },
@@ -1704,9 +1749,18 @@ describe("v0.7.2 Multi-Component E2E Suite (Hub + NodeAgent + Real ACP + Real Gi
     expect(hasMore).toBe(false);
     expect(collected.map((e) => e.seq)).toEqual(fullEvents.map((e) => e.seq));
 
-    // 4. Graceful offline degradation for `/api/v1/updates/latest` (HTTP 200, NEVER 502!)
-    const offlineUpdateRes = await fetch(
+    // 4. SSRF protection (`400 INVALID_UPDATER_ENDPOINT` on loopback) + graceful offline degradation (`200` on unreachable public/TEST-NET endpoint)
+    const ssrfUpdateRes = await fetch(
       `${hubInfo.baseUrl}/api/v1/updates/latest?force=1&endpoint=${encodeURIComponent("http://127.0.0.1:1/unreachable.json")}`,
+      { headers },
+    );
+    expect(ssrfUpdateRes.status).toBe(400);
+    expect(((await ssrfUpdateRes.json()) as { error: string }).error).toBe(
+      "INVALID_UPDATER_ENDPOINT",
+    );
+
+    const offlineUpdateRes = await fetch(
+      `${hubInfo.baseUrl}/api/v1/updates/latest?force=1&endpoint=${encodeURIComponent("https://192.0.2.1/latest.json")}`,
       { headers },
     );
     expect(offlineUpdateRes.status).toBe(200);

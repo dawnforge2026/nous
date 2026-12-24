@@ -7,6 +7,7 @@ import {
   deleteNode,
   dismissFailedJob,
   dismissFailedJobs,
+  dismissOfflineNode,
   fetchLatestUpdate,
   fetchObservatory,
   fetchRepoFile,
@@ -18,10 +19,15 @@ import {
   type SessionPlanSnapshot,
 } from "./api.js";
 import { buildConversationTimeline, type UnifiedDiffFile } from "./chat-stream.js";
-import { INLINE_VISUAL_CSP, INLINE_VISUAL_SANDBOX } from "./inline-visuals.js";
+import {
+  buildSandboxedVisualSrcDoc,
+  INLINE_VISUAL_CSP,
+  INLINE_VISUAL_SANDBOX,
+} from "./inline-visuals.js";
 import { credentialStoreName, macDragRegionProps } from "./platform.js";
 import {
   extractQuickReplyOptions,
+  filterActiveFoldedChains,
   foldRolloverChains,
   formatDurationHuman,
   formatRelativeTime,
@@ -33,6 +39,7 @@ import {
 import {
   checkDesktopUpdate,
   confirmAppQuit,
+  confirmQuitAck,
   installDesktopUpdate,
   registerInlineVisual,
   setWindowThemeChrome,
@@ -47,6 +54,7 @@ import {
 import { localizeConnectError } from "../components/ConnectHubScreen.js";
 import {
   computeDefaultExpandedFileKeys,
+  formatLargeDiffBannerText,
   isLargeDiff,
   shouldDisableSyntaxHighlightByDefault,
 } from "../components/DiffViewerPanel.js";
@@ -462,5 +470,140 @@ describe("Nous v0.7.2 Wave 2 Web Core Utilities & Shared Components", () => {
     expect(confirmSrc).toContain("onCloseAutoFocus");
     expect(confirmSrc).toContain("autoFocus={isDanger}");
     expect(confirmSrc).toContain("autoFocus={!isDanger}");
+  });
+
+  it("[FE-P1-5 #1] filterActiveFoldedChains drops orphaned closed rollover predecessors while keeping active and standalone closed sessions", () => {
+    const activeList = [
+      { id: "s1_orphan", status: "closed", rolledOverTo: "s2_archived", createdAt: 10, updatedAt: 20 },
+      { id: "c1", status: "closed", rolledOverTo: "c2", createdAt: 30, updatedAt: 40 },
+      { id: "c2", status: "idle", rolledOverTo: null, createdAt: 50, updatedAt: 60 },
+      { id: "standalone_closed", status: "closed", rolledOverTo: null, createdAt: 70, updatedAt: 80 },
+    ];
+    const folded = foldRolloverChains(activeList);
+    expect(folded.map((c) => c.latest.id)).toEqual(["s1_orphan", "c2", "standalone_closed"]);
+
+    const filtered = filterActiveFoldedChains(folded);
+    expect(filtered.map((c) => c.latest.id)).toEqual(["c2", "standalone_closed"]);
+    expect(filtered[0]?.allIds).toEqual(["c1", "c2"]);
+  });
+
+  it("[FE-P1-6 #1] extractQuickReplyOptions strictly parses standalone last non-empty line, ignores fences/inline backticks, and rejects >80-char options", () => {
+    // 1. Standalone last line with trailing blank lines & whitespace -> parsed cleanly
+    const valid = extractQuickReplyOptions("请选择下一步：\n\n  [OPTIONS: 继续 | 取消]   \n\n");
+    expect(valid.options).toEqual(["继续", "取消"]);
+    expect(valid.cleanedMarkdown).toBe("请选择下一步：");
+
+    // 2. [OPTIONS: ...] NOT on last non-empty line -> rejected
+    const midMsg = "[OPTIONS: A | B]\n\n补充说明：上面只是示例。";
+    expect(extractQuickReplyOptions(midMsg)).toEqual({ cleanedMarkdown: midMsg, options: [] });
+
+    // 3. Mixed prose + [OPTIONS: ...] on last line -> rejected
+    const mixed = "请回复 [OPTIONS: A | B]";
+    expect(extractQuickReplyOptions(mixed)).toEqual({ cleanedMarkdown: mixed, options: [] });
+
+    // 4. Wrapped in inline backticks -> rejected
+    const inlineCode = "`[OPTIONS: A | B]`";
+    expect(extractQuickReplyOptions(inlineCode)).toEqual({ cleanedMarkdown: inlineCode, options: [] });
+
+    // 5. Inside unclosed backtick fence -> rejected
+    const unclosedBacktick = "示例：\n```md\n[OPTIONS: A | B]";
+    expect(extractQuickReplyOptions(unclosedBacktick)).toEqual({
+      cleanedMarkdown: unclosedBacktick,
+      options: [],
+    });
+
+    // 6. Inside closed & unclosed tilde (~~~) fences -> rejected
+    const closedTilde = "~~~md\n[OPTIONS: A | B]\n~~~";
+    expect(extractQuickReplyOptions(closedTilde)).toEqual({
+      cleanedMarkdown: closedTilde,
+      options: [],
+    });
+    const unclosedTilde = "~~~md\n[OPTIONS: A | B]";
+    expect(extractQuickReplyOptions(unclosedTilde)).toEqual({
+      cleanedMarkdown: unclosedTilde,
+      options: [],
+    });
+
+    // 7. Reject if ANY individual option exceeds 80 chars; accept exact 80-char option
+    const tooLong = `请选择：\n[OPTIONS: 正常选项 | ${"x".repeat(81)}]`;
+    expect(extractQuickReplyOptions(tooLong)).toEqual({ cleanedMarkdown: tooLong, options: [] });
+
+    const exact80 = `请选择：\n[OPTIONS: ${"a".repeat(80)} | B]`;
+    expect(extractQuickReplyOptions(exact80).options).toEqual(["a".repeat(80), "B"]);
+  });
+
+  it("[FE-P1-6 #3 & DESKTOP-P1-1] dismissOfflineNode REST helper and confirmQuitAck Tauri command invoke exact endpoints", async () => {
+    const requests: Array<{ url: string; method: string }> = [];
+    const g = globalThis as unknown as {
+      fetch?: typeof fetch;
+      window?: { __TAURI_INTERNALS__?: { invoke?: (cmd: string) => Promise<unknown> } };
+    };
+    const prevFetch = g.fetch;
+    const prevWindow = g.window;
+    const invokedCmds: string[] = [];
+
+    g.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push({ url: String(input), method: init?.method ?? "GET" });
+      return new Response(JSON.stringify({ ok: true, nodeId: "node_standby", dismissedAt: 1234 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    g.window = {
+      __TAURI_INTERNALS__: {
+        invoke: async (cmd: string) => {
+          invokedCmds.push(cmd);
+          return undefined;
+        },
+      },
+    };
+
+    try {
+      const res = await dismissOfflineNode("http://127.0.0.1:8787", "node_standby");
+      expect(res.ok).toBe(true);
+      expect(requests).toEqual([
+        { url: "http://127.0.0.1:8787/api/v1/nodes/node_standby/dismiss-offline", method: "POST" },
+      ]);
+
+      await confirmQuitAck();
+      expect(invokedCmds).toEqual(["confirm_quit_ack"]);
+    } finally {
+      g.fetch = prevFetch;
+      if (prevWindow === undefined) delete g.window;
+      else g.window = prevWindow;
+    }
+  });
+
+  it("[P2 real-device polish] InlineVisualCard tight height, ConnectHubScreen initial auth hint, and DiffViewerPanel banner text", () => {
+    // 1. InlineVisualCard srcDoc measures body.getBoundingClientRect().height without scrollHeight feedback loop
+    const srcDoc = buildSandboxedVisualSrcDoc("<div>hello</div>", "card_1", "light");
+    expect(srcDoc).toContain("height: auto;");
+    expect(srcDoc).toContain("min-height: 0;");
+    expect(srcDoc).toContain("getBoundingClientRect()");
+    expect(srcDoc).not.toContain("documentElement.scrollHeight");
+    expect(srcDoc).toContain(INLINE_VISUAL_CSP);
+
+    const libDir = dirname(fileURLToPath(import.meta.url));
+    const visualSrc = readFileSync(join(libDir, "..", "components", "InlineVisualCard.tsx"), "utf8");
+    expect(visualSrc).toContain("const MIN_HEIGHT = 80;");
+    expect(visualSrc).toContain("Math.ceil(data.height) + 2");
+    expect(visualSrc).not.toContain("Math.ceil(data.height) + 12");
+
+    // 2. ConnectHubScreen localizes initial unsubmitted Hub 401 guidance into Chinese
+    const localized = localizeConnectError(
+      "Valid Hub API Bearer token or session cookie required",
+      "auth_required",
+    );
+    expect(localized).toContain("NOUS_API_TOKEN");
+    expect(localized).not.toContain("Bearer token");
+
+    // 3. DiffViewerPanel large-diff banner accurately reflects whether file #1 is expanded or all collapsed
+    expect(formatLargeDiffBannerText(25, 1)).toContain(
+      "默认仅展开首个文件，其余按需点击渲染（共 25 个文件）",
+    );
+    expect(formatLargeDiffBannerText(2, 0)).toContain(
+      "默认全部折叠，点击文件名按需渲染（共 2 个文件）",
+    );
   });
 });

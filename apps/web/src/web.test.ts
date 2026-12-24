@@ -34,6 +34,7 @@ import {
   WORKSTREAM_CLOSURE_MAX_BYTES,
   WORKSTREAM_DOC_MAX_BYTES,
   WORKSTREAM_DOC_SLUG_RE,
+  type SessionSummary,
   type WorkstreamWorktreeHealth,
 } from "./lib/api.js";
 import {
@@ -64,6 +65,13 @@ import { saveHubCredential, setAutostartEnabled } from "./lib/tauri-bridge.js";
 import { SKILL_SLUG_RE } from "./components/BotKnowledgeEditor.js";
 import { parseHighlightedSnippetSegments } from "./components/CommandPalette.js";
 import { ConfirmQueueController } from "./components/ConfirmDialog.js";
+import {
+  extractBodyHeartbeats,
+  filterDelegationChildSessions,
+  groupChildReportsForTurn,
+  highlightApprovalCommandLines,
+  shouldReloadConversationEvents,
+} from "./components/ConversationStage.js";
 import { shouldAutoCollapseDiffFile } from "./components/DiffViewerPanel.js";
 import {
   isNewerSemver,
@@ -82,6 +90,7 @@ import {
   OBSERVATORY_TIME_RANGES,
 } from "./views/ObservatoryView.js";
 import {
+  classifyDurableWsEvent,
   hashToRoute,
   nextWsReconnectDelayMs,
   resolveLogicalLaneKey,
@@ -1368,13 +1377,13 @@ describe("@nous/web cockpit utilities", () => {
     ]);
   });
 
-  it("PR #19 FE-NEW-P1-5: ConnectHubScreen uses in-flow drag strip (no fixed overlay) and all 7 non-chat views include drag regions", () => {
+  it("PR #19 FE-NEW-P1-5: ConnectHubScreen uses in-flow drag strip (no fixed overlay) and all 7 non-chat views use macDragRegionProps", () => {
     const srcRoot = dirname(fileURLToPath(import.meta.url));
     const connectSrc = readFileSync(join(srcRoot, "components", "ConnectHubScreen.tsx"), "utf8");
     expect(connectSrc).not.toContain('position: "fixed"');
     expect(connectSrc).toContain('flexDirection: "column"');
     expect(connectSrc).toContain('margin: "auto"');
-    expect(connectSrc).toContain("data-tauri-drag-region");
+    expect(connectSrc).toContain("macDragRegionProps");
 
     const sevenViews = [
       "NeedsYouView.tsx",
@@ -1387,9 +1396,7 @@ describe("@nous/web cockpit utilities", () => {
     ];
     for (const viewFile of sevenViews) {
       const content = readFileSync(join(srcRoot, "views", viewFile), "utf8");
-      expect(content, `${viewFile} should contain data-tauri-drag-region`).toContain(
-        "data-tauri-drag-region",
-      );
+      expect(content, `${viewFile} should use macDragRegionProps`).toContain("macDragRegionProps");
     }
   });
 
@@ -1800,6 +1807,313 @@ describe("@nous/web cockpit utilities", () => {
     expect(obsSrc).not.toContain("byState.awaiting_approval");
     expect(obsSrc).not.toContain("canonicalizeObservatoryTool");
     expect(obsSrc).not.toMatch(/nous_bot_delegate|jira|confluence|gitlab|dingtalk/i);
+  });
+
+  // =========================================================================
+  // v0.7.2 Pre-Merge Polish Wave 2 Regression Tests (App / Stage / Inspector)
+  // =========================================================================
+
+  it("v0.7.2 FE-P1-1: node_status/node_heartbeat/node_deleted never increment eventTick; ConversationStage reloads only on matching session or reconnectTick", () => {
+    // 1. Node heartbeats & deletions NEVER increment eventTick or workstreamEventTick
+    for (const kind of ["node_status", "node_heartbeat"] as const) {
+      const cls = classifyDurableWsEvent({ kind });
+      expect(cls.scopes).toEqual(["nodes"]);
+      expect(cls.incrementEventTick).toBe(false);
+      expect(cls.incrementWorkstreamEventTick).toBe(false);
+    }
+    const deletedNodeCls = classifyDurableWsEvent({ kind: "node_deleted" });
+    expect(deletedNodeCls.scopes).toContain("nodes");
+    expect(deletedNodeCls.incrementEventTick).toBe(false);
+    expect(deletedNodeCls.incrementWorkstreamEventTick).toBe(false);
+
+    // 2. workstream_updated routes strictly to workstreamEventTick with workstreamId (never session eventTick)
+    const wsCls = classifyDurableWsEvent({
+      kind: "workstream_updated",
+      workstreamId: "ws_release_v1",
+      payload: { workstreamId: "ws_release_v1" },
+    });
+    expect(wsCls.incrementEventTick).toBe(false);
+    expect(wsCls.incrementWorkstreamEventTick).toBe(true);
+    expect(wsCls.workstreamId).toBe("ws_release_v1");
+
+    // 3. Session durable events increment session eventTick without polluting workstreamEventTick
+    const toolCls = classifyDurableWsEvent({ kind: "tool_call", sessionId: "sess_alpha" });
+    expect(toolCls.incrementEventTick).toBe(true);
+    expect(toolCls.incrementWorkstreamEventTick).toBe(false);
+
+    // 4. ConversationStage reload gate blocks unrelated sessions & idle ticks, allows matching session & reconnectTick
+    expect(
+      shouldReloadConversationEvents({
+        targetChanged: true,
+        eventTickChanged: false,
+        reconnectTickChanged: false,
+        activeStreamSessionId: "sess_alpha",
+        lastEventSessionId: null,
+      }),
+    ).toBe(true);
+    expect(
+      shouldReloadConversationEvents({
+        targetChanged: false,
+        eventTickChanged: true,
+        reconnectTickChanged: false,
+        activeStreamSessionId: "sess_alpha",
+        lastEventSessionId: "sess_other",
+      }),
+    ).toBe(false);
+    expect(
+      shouldReloadConversationEvents({
+        targetChanged: false,
+        eventTickChanged: true,
+        reconnectTickChanged: false,
+        activeStreamSessionId: "sess_alpha",
+        lastEventSessionId: null,
+      }),
+    ).toBe(false);
+    expect(
+      shouldReloadConversationEvents({
+        targetChanged: false,
+        eventTickChanged: true,
+        reconnectTickChanged: false,
+        activeStreamSessionId: "sess_alpha",
+        lastEventSessionId: "sess_alpha",
+      }),
+    ).toBe(true);
+    expect(
+      shouldReloadConversationEvents({
+        targetChanged: false,
+        eventTickChanged: false,
+        reconnectTickChanged: true,
+        activeStreamSessionId: "sess_alpha",
+        lastEventSessionId: "sess_other",
+      }),
+    ).toBe(true);
+
+    // 5. App.tsx wires workstreamEventTick/lastEventWorkstreamId/reconnectTick to WorkstreamView & lastEventSessionId/reconnectTick to ConversationStage
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const appSrc = readFileSync(join(srcRoot, "App.tsx"), "utf8");
+    expect(appSrc).toContain("workstreamEventTick={workstreamEventTick}");
+    expect(appSrc).toContain("lastEventWorkstreamId={lastEventWorkstreamId}");
+    expect(appSrc).toContain("reconnectTick={reconnectTick}");
+    expect(appSrc).toContain("lastEventSessionId={lastEventSessionId}");
+    expect(appSrc).toContain("classifyDurableWsEvent(");
+  });
+
+  it("v0.7.2 FE-P1-5: extractBodyHeartbeats folds Chinese progress lines (<120 chars) and coalesced progress blocks while preserving final conclusion", () => {
+    // 1. Five real Chinese progress lines before a conclusion heading -> all 5 folded, conclusion preserved
+    const chineseReport = [
+      "正在拉取远端分支最新提交...",
+      "正在等待构建队列就绪...",
+      "- 已开始执行全量类型检查与单元测试",
+      "* 排查中：核对异常超时重试逻辑",
+      "同步中：更新本地构建缓存",
+      "",
+      "### 最终结论",
+      "已完成全部修复，回归测试全部通过。",
+    ].join("\n");
+    const res1 = extractBodyHeartbeats(chineseReport);
+    expect(res1.heartbeats).toEqual([
+      "正在拉取远端分支最新提交...",
+      "正在等待构建队列就绪...",
+      "- 已开始执行全量类型检查与单元测试",
+      "* 排查中：核对异常超时重试逻辑",
+      "同步中：更新本地构建缓存",
+    ]);
+    expect(res1.finalBody).toBe("### 最终结论\n已完成全部修复，回归测试全部通过。");
+
+    // 2. All remaining progress prefixes (等待 / 拉取中 / 编译中 / 执行中 / 检查中) fold cleanly
+    const prefixReport = [
+      "等待上游构建产物发布...",
+      "拉取中：下载目标版本源码包",
+      "编译中：构建核心协议模块",
+      "执行中：运行多机集成测试",
+      "检查中：校验构建产物完整性",
+      "全部 40 项检查通过，可直接合入。",
+    ].join("\n");
+    const res2 = extractBodyHeartbeats(prefixReport);
+    expect(res2.heartbeats).toHaveLength(5);
+    expect(res2.finalBody).toBe("全部 40 项检查通过，可直接合入。");
+
+    // 3. Long Chinese paragraph (>= 120 chars) starting with 正在 is NOT falsely folded
+    const longLine = `正在${"分析核心调度状态机在多节点并发故障切换场景下的事务一致性与幂等重试表现".repeat(4)}，详细报告如下。`;
+    expect(longLine.length).toBeGreaterThanOrEqual(120);
+    const res3 = extractBodyHeartbeats(`${longLine}\n\n补充说明：无额外风险。`);
+    expect(res3.heartbeats).toEqual([]);
+    expect(res3.finalBody).toContain(longLine);
+
+    // 4. Single lone Chinese progress line without following content is never dropped
+    const res4 = extractBodyHeartbeats("正在拉取代码仓库...");
+    expect(res4.heartbeats).toEqual([]);
+    expect(res4.finalBody).toBe("正在拉取代码仓库...");
+
+    // 5. Bullets inside a structured conclusion heading & code blocks are NOT falsely folded
+    const structuredConclusion = [
+      "### 排查结论",
+      "已修复核心问题，后续注意事项：",
+      "",
+      "- 排查中发现两处边界条件已顺手补齐",
+      "- 等待远端节点自动升级后验证",
+      "",
+      "```bash",
+      "正在执行中的示例日志",
+      "```",
+    ].join("\n");
+    const res5 = extractBodyHeartbeats(structuredConclusion);
+    expect(res5.heartbeats).toEqual([]);
+    expect(res5.finalBody).toContain("- 排查中发现两处边界条件已顺手补齐");
+    expect(res5.finalBody).toContain("正在执行中的示例日志");
+
+    // 6. Coalesced multi-report blocks via groupChildReportsForTurn keep ONLY final conclusion block in finalBody
+    const grouped = groupChildReportsForTurn([
+      {
+        eventId: "ev_1",
+        botName: "WorkerBot",
+        childSessionId: "sess_child_1",
+        status: "running",
+        body: "正在拉取代码仓库...",
+      },
+      {
+        eventId: "ev_2",
+        botName: "WorkerBot",
+        childSessionId: "sess_child_1",
+        status: "completed",
+        body: "编译中：构建核心包",
+      },
+      {
+        eventId: "ev_3",
+        botName: "WorkerBot",
+        childSessionId: "sess_child_1",
+        status: "completed",
+        body: "检查中：核对回归断言\n\n### 终版结论\n修复已验证通过。",
+      },
+    ]);
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0]!.finalBody).toBe("### 终版结论\n修复已验证通过。");
+    expect(grouped[0]!.heartbeats).toEqual([
+      "正在拉取代码仓库...",
+      "编译中：构建核心包",
+      "检查中：核对回归断言",
+    ]);
+  });
+
+  it("v0.7.2 FE-P1-5: filterDelegationChildSessions excludes same-chain rollover successors while keeping genuine delegations", () => {
+    const mkSession = (overrides: Partial<SessionSummary>): SessionSummary => ({
+      id: "sess_base",
+      botId: "bot_coord",
+      nodeId: "node_a",
+      provider: "claude",
+      model: "claude-sonnet",
+      effort: "medium",
+      generation: 1,
+      status: "idle",
+      turnCount: 3,
+      totalInputTokens: 1000,
+      totalCachedTokens: 0,
+      totalOutputTokens: 200,
+      createdAt: 1000,
+      updatedAt: 2000,
+      ...overrides,
+    });
+
+    const gen1 = mkSession({
+      id: "sess_gen1",
+      rolledOverTo: "sess_gen2",
+      logicalLaneId: "lane_main",
+      status: "closed",
+    });
+    const gen2DirectNext = mkSession({
+      id: "sess_gen2",
+      parentSessionId: "sess_gen1",
+      logicalLaneId: "lane_main",
+    });
+    const gen3ViaEdgeKind = mkSession({
+      id: "sess_gen3",
+      parentSessionId: "sess_gen2",
+      edgeKind: "rollover",
+    });
+    const gen4ViaSegments = mkSession({
+      id: "sess_gen4",
+      parentSessionId: "sess_gen3",
+    });
+    const gen5ViaLane = mkSession({
+      id: "sess_gen5",
+      parentSessionId: "sess_gen1",
+      logicalLaneId: "lane_main",
+    });
+    const realDelegation = mkSession({
+      id: "sess_delegate_worker",
+      botId: "bot_worker",
+      nodeId: "node_b",
+      parentSessionId: "sess_gen1",
+      edgeKind: "delegation",
+      logicalLaneId: "lane_worker_1",
+    });
+
+    const filtered = filterDelegationChildSessions(
+      [gen2DirectNext, gen3ViaEdgeKind, gen4ViaSegments, gen5ViaLane, realDelegation],
+      {
+        session: gen1,
+        activeStreamSessionId: gen1.id,
+        rolloverSegments: [gen1, gen2DirectNext],
+        chainGenerationIds: ["sess_gen1", "sess_gen2", "sess_gen4"],
+      },
+    );
+    expect(filtered.map((s) => s.id)).toEqual(["sess_delegate_worker"]);
+  });
+
+  it("v0.7.2 FE-P1-2 / FE-P1-5 / FE-P1-6 / DESKTOP-P1-1 / P2: verifies Dialog workstream picker, quit ACK handshake, Hub URL boolean return, approval hljs highlighting, and RightInspector child-tab gating", () => {
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const appSrc = readFileSync(join(srcRoot, "App.tsx"), "utf8");
+    const stageSrc = readFileSync(join(srcRoot, "components", "ConversationStage.tsx"), "utf8");
+    const inspectorSrc = readFileSync(join(srcRoot, "components", "RightInspector.tsx"), "utf8");
+
+    // 1. DESKTOP-P1-1: confirmQuitAck() called immediately on "quit-requested" BEFORE hasUnsavedDrafts / confirmAppQuit
+    const quitBranchStart = appSrc.indexOf('action === "quit-requested"');
+    const quitAckPos = appSrc.indexOf("confirmQuitAck()", quitBranchStart);
+    const hasDraftsPos = appSrc.indexOf("hasUnsavedDrafts()", quitBranchStart);
+    const confirmQuitPos = appSrc.indexOf("confirmAppQuit()", quitBranchStart);
+    expect(quitBranchStart).toBeGreaterThan(-1);
+    expect(quitAckPos).toBeGreaterThan(quitBranchStart);
+    expect(quitAckPos).toBeLessThan(hasDraftsPos);
+    expect(quitAckPos).toBeLessThan(confirmQuitPos);
+
+    // 2. FE-P1-6 #2: handleUpdateHubUrl explicitly returns Promise<boolean> (true on connected, false otherwise)
+    const hubUrlStart = appSrc.indexOf("const handleUpdateHubUrl = useCallback(");
+    const hubUrlSlice = appSrc.slice(hubUrlStart, hubUrlStart + 1800);
+    expect(hubUrlSlice).toContain("): Promise<boolean> =>");
+    expect(hubUrlSlice).toContain('if (status === "connected")');
+    expect(hubUrlSlice).toContain("return true;");
+    expect(hubUrlSlice).toContain("return false;");
+
+    // 3. FE-P1-5 #1: App.tsx uses filterActiveFoldedChains and cascades archive/delete across rollover chain allIds
+    expect(appSrc).toContain("filterActiveFoldedChains(");
+    expect(appSrc).toContain("handleArchiveSession(sess, chain.allIds)");
+    expect(appSrc).toContain("handleDeleteSession(sess, chain.allIds)");
+
+    // 4. FE-P1-2: ConversationStage uses controlled Radix Dialog + rAF from mobile overflow DropdownMenu (no Popover)
+    expect(stageSrc).toContain("@radix-ui/react-dialog");
+    expect(stageSrc).not.toContain("@radix-ui/react-popover");
+    expect(stageSrc).toContain("<Dialog.Root");
+    expect(stageSrc).toContain("requestAnimationFrame(() => setWorkstreamModalOpen(true))");
+    expect(stageSrc).toContain("同时归入其全部子会话");
+    expect(stageSrc).toContain("bindSessionToWorkstream(");
+
+    // 5. P2 ConversationStage: dead session.status === "cancelled" branch removed + hljs command highlighting works safely
+    expect(stageSrc).not.toContain('session.status === "cancelled"');
+    const bashTokens = highlightApprovalCommandLines(
+      'git push --force origin "main"\nrm -rf /tmp/demo\necho "<img src=x onerror=alert(1)>"',
+      "shell",
+    );
+    expect(bashTokens).toHaveLength(3);
+    expect(bashTokens.flat().some((t) => Boolean(t.className && t.className.includes("hljs-")))).toBe(true);
+    // Raw HTML payload stays plain decoded text tokens (zero HTML injection)
+    const line3Text = bashTokens[2]!.map((t) => t.text).join("");
+    expect(line3Text).toBe('echo "<img src=x onerror=alert(1)>"');
+
+    // 6. P2 RightInspector: rollover-segment delegation tail=200 fetch is strictly gated on activeTab === "child"
+    const tail200Idx = inspectorSrc.indexOf("tail: 200");
+    expect(tail200Idx).toBeGreaterThan(-1);
+    const effectWindow = inspectorSrc.slice(Math.max(0, tail200Idx - 1400), tail200Idx);
+    expect(effectWindow).toContain('if (activeTab !== "child")');
   });
 });
 

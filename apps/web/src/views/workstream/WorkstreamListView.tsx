@@ -120,32 +120,25 @@ export const WorkstreamListView = memo(function WorkstreamListView({
           background: "var(--bg-canvas)",
         }}
       >
-        <div
-          {...dragProps}
-          style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1, height: "100%" }}
-        >
+        <div {...dragProps} className="nous-topbar-title-block">
           <Layers size={16} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
           <h1
             {...dragProps}
-            style={{
-              margin: 0,
-              fontSize: 15,
-              fontWeight: 650,
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-              minWidth: 0,
-            }}
+            className="nous-topbar-title"
+            style={{ fontSize: 15, fontWeight: 650 }}
           >
             需求总览 & 归档库
           </h1>
-          <span className="ui-badge" style={{ flexShrink: 0, fontVariantNumeric: "tabular-nums" }}>
+          <span
+            className="ui-badge nous-topbar-secondary-badge"
+            style={{ flexShrink: 0, fontVariantNumeric: "tabular-nums" }}
+          >
             进行中 {statusCounts.active} · 已归档 {statusCounts.archived}
           </span>
           {totalPendingApprovals > 0 && (
             <button
               type="button"
-              className="ui-badge ui-badge-warn"
+              className="ui-badge ui-badge-warn nous-topbar-secondary-badge"
               style={{ border: "none", cursor: "pointer", flexShrink: 0, fontVariantNumeric: "tabular-nums" }}
               onClick={() => {
                 if (onNavigateNeedsYou) {
@@ -162,10 +155,10 @@ export const WorkstreamListView = memo(function WorkstreamListView({
               <span>待你审批 ({totalPendingApprovals})</span>
             </button>
           )}
-          <div {...dragProps} style={{ flex: "1 1 0px", alignSelf: "stretch" }} />
+          <div {...dragProps} className="nous-topbar-drag-spacer" />
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+        <div className="nous-topbar-actions">
           {onRefresh && (
             <button
               type="button"
@@ -175,7 +168,7 @@ export const WorkstreamListView = memo(function WorkstreamListView({
               aria-label="刷新需求列表"
             >
               <RefreshCw size={13} />
-              <span>刷新</span>
+              <span className="nous-topbar-btn-label">刷新</span>
             </button>
           )}
           {onCreateWorkstream && (
@@ -183,13 +176,42 @@ export const WorkstreamListView = memo(function WorkstreamListView({
               type="button"
               className="ui-btn ui-btn-primary ui-btn-sm"
               onClick={onCreateWorkstream}
+              title="新建需求"
+              aria-label="新建需求"
             >
               <Plus size={14} />
-              <span>新建需求</span>
+              <span className="nous-topbar-btn-label">新建需求</span>
             </button>
           )}
         </div>
       </header>
+
+      {/* Mobile-only compact meta strip for secondary counts & pending approvals (<= 640px) */}
+      <div className="nous-mobile-meta-strip">
+        <span className="ui-badge" style={{ fontVariantNumeric: "tabular-nums" }}>
+          进行中 {statusCounts.active} · 已归档 {statusCounts.archived}
+        </span>
+        {totalPendingApprovals > 0 && (
+          <button
+            type="button"
+            className="ui-badge ui-badge-warn"
+            style={{ border: "none", cursor: "pointer", fontVariantNumeric: "tabular-nums" }}
+            onClick={() => {
+              if (onNavigateNeedsYou) {
+                onNavigateNeedsYou();
+              } else {
+                const awaiting = workstreams.find(
+                  (ws) => (metricsByWorkstreamId.get(ws.id)?.pendingApprovalCount ?? 0) > 0,
+                );
+                if (awaiting) onOpenWorkstream(awaiting.id);
+              }
+            }}
+          >
+            <ShieldAlert size={11} />
+            <span>待你审批 ({totalPendingApprovals})</span>
+          </button>
+        )}
+      </div>
 
       {/* Body */}
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "18px 20px 28px" }}>
@@ -426,43 +448,43 @@ export const WorkstreamListView = memo(function WorkstreamListView({
                           {ws.title}
                         </strong>
                       </div>
-                      <span className={`ui-badge ${isArchived ? "" : "ui-badge-ok"}`} style={{ flexShrink: 0 }}>
-                        {isArchived ? "已归档" : "进行中"}
+                      <span
+                        className={`ui-badge ${isArchived ? "" : workstreamPhaseBadgeClass(phase)}`}
+                        style={{ flexShrink: 0 }}
+                      >
+                        {isArchived ? "已归档" : WORKSTREAM_PHASE_LABELS[phase]}
                       </span>
                     </div>
 
-                    {/* Phase + Coordinator + Pending Approval pills */}
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      {!isArchived && (
-                        <span className={`ui-badge ${workstreamPhaseBadgeClass(phase)}`}>
-                          {WORKSTREAM_PHASE_LABELS[phase]}
-                        </span>
-                      )}
-                      {coordinator && (
-                        <span className="ui-badge ui-badge-accent">
-                          <Bot size={10} />
-                          <span>负责人 · {coordinator.name}</span>
-                        </span>
-                      )}
-                      {metrics.pendingApprovalCount > 0 && (
-                        <button
-                          type="button"
-                          className="ui-badge ui-badge-warn"
-                          style={{ border: "none", cursor: "pointer", fontVariantNumeric: "tabular-nums" }}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (onNavigateNeedsYou) {
-                              onNavigateNeedsYou();
-                            } else {
-                              onOpenWorkstream(ws.id);
-                            }
-                          }}
-                        >
-                          <ShieldAlert size={10} />
-                          <span>待你审批 ({metrics.pendingApprovalCount})</span>
-                        </button>
-                      )}
-                    </div>
+                    {/* Coordinator + Pending Approval pills */}
+                    {(coordinator || metrics.pendingApprovalCount > 0) && (
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        {coordinator && (
+                          <span className="ui-badge ui-badge-accent">
+                            <Bot size={10} />
+                            <span>负责人 · {coordinator.name}</span>
+                          </span>
+                        )}
+                        {metrics.pendingApprovalCount > 0 && (
+                          <button
+                            type="button"
+                            className="ui-badge ui-badge-warn"
+                            style={{ border: "none", cursor: "pointer", fontVariantNumeric: "tabular-nums" }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (onNavigateNeedsYou) {
+                                onNavigateNeedsYou();
+                              } else {
+                                onOpenWorkstream(ws.id);
+                              }
+                            }}
+                          >
+                            <ShieldAlert size={10} />
+                            <span>待你审批 ({metrics.pendingApprovalCount})</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
 
                     {/* Brief / Closure Summary Snippet */}
                     <div

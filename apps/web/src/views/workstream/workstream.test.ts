@@ -774,6 +774,34 @@ describe("Workstream v2 helpers (PR-A-P0-3 & PR-B-2)", () => {
     expect(stageSource).toContain("performSeamlessRolloverHandoff");
     expect(stageSource).toContain("focusBotId: child.botId");
   });
+
+  it("[v0.7.2 pre-merge polish] verifies FE-P1-1 scoped workstream ticks, FE-P1-3 mobile topbar, BE-P1-5 honest closure summary, and P2 docs/list polish", async () => {
+    const { shouldRefreshWorkstreamForEvent } = await import("./useWorkstreamData.js");
+    expect(shouldRefreshWorkstreamForEvent("ws_alpha", "ws_alpha")).toBe(true);
+    expect(shouldRefreshWorkstreamForEvent("ws_alpha", null)).toBe(true);
+    expect(shouldRefreshWorkstreamForEvent("ws_alpha", undefined)).toBe(true);
+    expect(shouldRefreshWorkstreamForEvent("ws_alpha", "ws_beta")).toBe(false);
+
+    const workstreamDir = dirname(fileURLToPath(import.meta.url));
+    const viewSource = readFileSync(join(workstreamDir, "..", "WorkstreamView.tsx"), "utf8");
+    const archiveSource = readFileSync(join(workstreamDir, "WorkstreamArchiveTab.tsx"), "utf8");
+    const docsSource = readFileSync(join(workstreamDir, "WorkstreamDocsPanel.tsx"), "utf8");
+    const listSource = readFileSync(join(workstreamDir, "WorkstreamListView.tsx"), "utf8");
+
+    expect(viewSource.split("\n").length).toBeLessThan(400);
+    expect(viewSource).toContain("workstreamEventTick?: number");
+    expect(viewSource).toContain("lastEventWorkstreamId?: string | null");
+    expect(viewSource).toContain("reconnectTick?: number");
+    expect(viewSource).toContain("nous-topbar-title-block");
+    expect(viewSource).toContain("nous-mobile-meta-strip");
+
+    expect(archiveSource).toContain("本地即时生成结构化草稿");
+    expect(archiveSource).toContain("✨ 让主控 Bot 深度总结");
+    expect(archiveSource).toContain("res.usedBotCoordinator");
+
+    expect(docsSource).toContain("docTitleInput.trim().length === 0");
+    expect(listSource).toContain("nous-topbar-title-block");
+  });
 });
 
 

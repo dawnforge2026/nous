@@ -56,7 +56,6 @@ export function NodesView({
   onRefreshNodes,
 }: NodesViewProps) {
   const confirm = useConfirm();
-  // macDragRegionProps attaches data-tauri-drag-region ONLY on macOS Overlay titlebar (never on Windows).
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
 
   const [minting, setMinting] = useState(false);
@@ -157,7 +156,7 @@ export function NodesView({
 
   return (
     <div style={{ height: "100%", display: "flex", flexDirection: "column", minWidth: 0 }}>
-      {/* Unified 48px .nous-topbar aligned with sidebar 48px divider (PR-C-1, PR-A-P0-6) */}
+      {/* Unified 48px .nous-topbar aligned with sidebar 48px divider (PR-C-1, PR-A-P0-6, FE-P1-3) */}
       <header
         className="nous-topbar"
         {...dragProps}
@@ -167,55 +166,60 @@ export function NodesView({
           flexWrap: "nowrap",
         }}
       >
-        <div
-          {...dragProps}
-          style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1, height: "100%" }}
-        >
+        <div {...dragProps} className="nous-topbar-title-block">
           <Server size={17} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
           <h1
             {...dragProps}
-            style={{
-              margin: 0,
-              fontSize: "var(--font-size-md)",
-              fontWeight: 650,
-              whiteSpace: "nowrap",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-            }}
+            className="nous-topbar-title"
+            style={{ fontSize: "var(--font-size-md)", fontWeight: 650 }}
           >
             主机与执行节点
           </h1>
-          <span className={`ui-badge ${onlineCount > 0 ? "ui-badge-ok" : ""}`} style={{ flexShrink: 0 }}>
+          <span
+            className={`ui-badge ${onlineCount > 0 ? "ui-badge-ok" : ""} nous-topbar-secondary-badge`}
+            style={{ flexShrink: 0 }}
+          >
             {onlineCount}/{nodes.length} 在线
           </span>
-          <div {...dragProps} style={{ flex: "1 1 0px", alignSelf: "stretch" }} />
+          <div {...dragProps} className="nous-topbar-drag-spacer" />
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+        <div className="nous-topbar-actions">
           {onRefreshNodes && (
             <button
               type="button"
               className="ui-btn ui-btn-sm"
+              title="刷新节点状态"
+              aria-label="刷新节点状态"
               onClick={() => {
                 onRefreshNodes();
                 toast.success("已刷新节点状态");
               }}
             >
               <RefreshCw size={13} />
-              <span>刷新</span>
+              <span className="nous-topbar-btn-label">刷新</span>
             </button>
           )}
           <button
             type="button"
             className="ui-btn ui-btn-primary ui-btn-sm"
             disabled={minting}
+            title="生成新节点配对 Token"
+            aria-label="生成新节点配对 Token"
             onClick={() => void handleMintEnrollToken()}
           >
             <KeyRound size={14} />
-            <span>{minting ? "生成中..." : "生成新节点配对 Token"}</span>
+            <span className="nous-topbar-btn-label">{minting ? "生成中..." : "生成新节点配对 Token"}</span>
           </button>
         </div>
       </header>
+
+      {/* Mobile-only compact meta strip (<= 640px) */}
+      <div className="nous-mobile-meta-strip">
+        <span className={`ui-badge ${onlineCount > 0 ? "ui-badge-ok" : ""}`}>
+          {onlineCount}/{nodes.length} 在线
+        </span>
+      </div>
 
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "18px 24px 28px" }}>
         <div style={{ maxWidth: 960, margin: "0 auto", display: "flex", flexDirection: "column", gap: 18 }}>

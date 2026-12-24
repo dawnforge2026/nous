@@ -73,10 +73,100 @@ const ALLOWED_RM_SHORT_FLAG_RE = /^-[rfRvdiI]+$/;
 const ALLOWED_RM_LONG_FLAGS = new Set(["--recursive", "--force", "--verbose", "--dir"]);
 const SAFE_TMP_PATH_SEGMENT_RE = /^[A-Za-z0-9._@+:-]+$/;
 
+const POLICY_SECRET_PATTERNS: ReadonlyArray<{
+  regex: RegExp;
+  replacement: string;
+}> = [
+  // Full PEM private key blocks (single-line or multi-line)
+  {
+    regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    replacement: "[REDACTED_SECRET]",
+  },
+  // Truncated PEM private key headers/blocks (missing END delimiter)
+  {
+    regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[A-Za-z0-9+/=\s\\-]*/g,
+    replacement: "[REDACTED_SECRET]",
+  },
+  // GitHub tokens (ghp_/gho_/ghu_/ghs_/ghr_ 12+ chars and fine-grained github_pat_)
+  {
+    regex: /\bgh[pousr]_[A-Za-z0-9_]{12,}\b/g,
+    replacement: "[REDACTED_SECRET]",
+  },
+  {
+    regex: /\bgithub_pat_[A-Za-z0-9_]{12,}\b/g,
+    replacement: "[REDACTED_SECRET]",
+  },
+  // Telegram bot tokens (bare or Telegram Bot API `/bot<token>` URL form)
+  {
+    regex: /(?<![A-Za-z0-9_])(bot)?\d{8,12}:[A-Za-z0-9_-]{30,}\b/g,
+    replacement: "$1[REDACTED_SECRET]",
+  },
+  // OpenAI / Anthropic API keys (sk-)
+  {
+    regex: /\bsk-[A-Za-z0-9_-]{16,}\b/g,
+    replacement: "[REDACTED_SECRET]",
+  },
+  // Slack tokens
+  {
+    regex: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+    replacement: "[REDACTED_SECRET]",
+  },
+  // AWS access keys
+  {
+    regex: /\bAKIA[0-9A-Z]{16}\b/g,
+    replacement: "[REDACTED_SECRET]",
+  },
+  // Nous Hub hex API tokens
+  {
+    regex: /\bnous_[a-f0-9]{16,}\b/g,
+    replacement: "[REDACTED_SECRET]",
+  },
+  // URL embedded credentials (https://user:pass@host)
+  {
+    regex: /(https?:\/\/[^/\s:@]+:)(?!\[REDACTED)([^@\s]+)(@)/gi,
+    replacement: "$1[REDACTED_SECRET]$3",
+  },
+  // Bearer / Authorization Token headers
+  {
+    regex: /\b(Bearer\s+)(?!\$|\[REDACTED)[A-Za-z0-9._~+/-]{8,}=*/gi,
+    replacement: "$1[REDACTED_SECRET]",
+  },
+  {
+    regex: /\b(Authorization\s*:\s*Token\s+)(?!\$|\[REDACTED)[A-Za-z0-9._~+/-]{8,}=*/gi,
+    replacement: "$1[REDACTED_SECRET]",
+  },
+  // Explicit credential assignments (password, token, secret, api_key, etc.)
+  {
+    regex:
+      /((?:[A-Z0-9_-]*[_-])?(?:api[_-]?key|app[_-]?secret|bot[_-]?token|auth[_-]?token|access[_-]?token|private[_-]?key|secret|token|password|passwd|credential)\s*[:=]\s*["']?)(?!\$|\[REDACTED)([^\s"'`;&|]{6,})(["']?)/gi,
+    replacement: "$1[REDACTED_SECRET]$3",
+  },
+];
+
+/**
+ * Redacts credentials and private key material before surfacing command snippets or previews
+ * in L2 approval records, logs, or IM notifications.
+ */
+export function redactPolicySnippet(text: string): string {
+  let out = text;
+  for (const { regex, replacement } of POLICY_SECRET_PATTERNS) {
+    out = out.replace(regex, replacement);
+  }
+  return out;
+}
+
 function asRecord(val: unknown): Record<string, unknown> | null {
   return val && typeof val === "object" && !Array.isArray(val)
     ? (val as Record<string, unknown>)
     : null;
+}
+
+function quoteArgvToken(arg: string): string {
+  if (arg.length === 0) return "''";
+  if (!/[\s"'\\;&|<>`$(){}[\]*?~!\r\n#]/.test(arg)) {
+    return arg;
+  }
+  return `'${arg.replace(/'/g, "'\"'\"'")}'`;
 }
 
 function hasShellCommandInput(rawInput: unknown): boolean {
@@ -86,6 +176,14 @@ function hasShellCommandInput(rawInput: unknown): boolean {
     if (typeof obj[k] === "string" && obj[k].trim().length > 0) {
       return true;
     }
+  }
+  if (
+    Array.isArray(obj.argv) &&
+    obj.argv.length > 0 &&
+    obj.argv.every((x) => typeof x === "string") &&
+    obj.argv.join(" ").trim().length > 0
+  ) {
+    return true;
   }
   return false;
 }
@@ -100,7 +198,7 @@ function extractFullAcpCommand(req: AcpPermissionPromptInput): string | undefine
       }
     }
     if (Array.isArray(obj.argv) && obj.argv.every((x) => typeof x === "string")) {
-      const joined = obj.argv.join(" ").trim();
+      const joined = obj.argv.map(quoteArgvToken).join(" ").trim();
       if (joined) return joined;
     }
   }
@@ -114,7 +212,7 @@ function extractFullAcpCommand(req: AcpPermissionPromptInput): string | undefine
 
 export function extractAcpCommandPreview(req: AcpPermissionPromptInput): string | undefined {
   const full = extractFullAcpCommand(req);
-  return full ? full.slice(0, 400) : undefined;
+  return full ? redactPolicySnippet(full).slice(0, 400) : undefined;
 }
 
 /**
@@ -123,7 +221,7 @@ export function extractAcpCommandPreview(req: AcpPermissionPromptInput): string 
  * Hub's `ControlledToolGateway` already enforces authoritative L0/L1/L2 policy and credential isolation,
  * so Node-side ACP MUST exempt these calls to avoid double-blocking and delegation deadlocks.
  *
- * Security: Never matches shell execution commands (`rawInput.command`, etc.) that merely contain
+ * Security: Never matches shell execution commands (`rawInput.command`, `rawInput.argv`, etc.) that merely contain
  * a `nous_*` substring in their shell arguments.
  */
 export function isNousHubMcpToolCall(req: AcpPermissionPromptInput): boolean {
@@ -182,14 +280,33 @@ function isReadOnlyAcpTool(req: AcpPermissionPromptInput): boolean {
 }
 
 function formatMatchedSnippet(rawLine: string, matchIndex = 0, matchLength = 0): string | undefined {
-  const collapsed = rawLine.trim();
+  const redactedLine = redactPolicySnippet(rawLine);
+  const collapsed = redactedLine.trim();
   if (!collapsed) return undefined;
   if (collapsed.length <= MAX_MATCHED_SNIPPET_CHARS) {
     return collapsed;
   }
-  const leadTrim = rawLine.length - rawLine.trimStart().length;
-  const relStart = Math.max(0, matchIndex - leadTrim);
-  const relEnd = Math.min(collapsed.length, relStart + Math.max(1, matchLength));
+  let effectiveIndex = matchIndex;
+  let effectiveLength = matchLength;
+  if (redactedLine !== rawLine) {
+    const redactedPrefix = redactPolicySnippet(rawLine.slice(0, matchIndex));
+    const redactedMatch =
+      matchLength > 0 ? redactPolicySnippet(rawLine.slice(matchIndex, matchIndex + matchLength)) : "";
+    effectiveIndex = redactedPrefix.length;
+    effectiveLength = redactedMatch.length;
+    if (redactedMatch) {
+      const foundIdx = redactedLine.indexOf(redactedMatch, Math.max(0, effectiveIndex - 32));
+      if (foundIdx >= 0) {
+        effectiveIndex = foundIdx;
+      } else {
+        const anyIdx = redactedLine.indexOf(redactedMatch);
+        if (anyIdx >= 0) effectiveIndex = anyIdx;
+      }
+    }
+  }
+  const leadTrim = redactedLine.length - redactedLine.trimStart().length;
+  const relStart = Math.max(0, effectiveIndex - leadTrim);
+  const relEnd = Math.min(collapsed.length, relStart + Math.max(1, effectiveLength));
   const targetLen = MAX_MATCHED_SNIPPET_CHARS - 2; // room for leading/trailing ellipsis
   let start = Math.max(0, Math.floor((relStart + relEnd) / 2 - targetLen / 2));
   if (start + targetLen > collapsed.length) {
@@ -204,15 +321,15 @@ function formatMatchedSnippet(rawLine: string, matchIndex = 0, matchLength = 0):
 /**
  * Returns `true` ONLY when `target` is a strictly safe subdirectory path beneath `/tmp/`:
  * - Starts with `/tmp/` followed by at least one non-empty path segment (e.g. `/tmp/build-dir`, `/tmp/a/b`)
- * - Rejects `/tmp`, `/tmp/`, `/tmp///`, `/tmp/.`, `/tmp/./`, any `.` or `..` path segment,
+ * - Rejects any trailing `/` (blocks symlink directory traversal such as `/tmp/ok/`),
+ *   `/tmp`, `/tmp/`, `/tmp///`, `/tmp/.`, `/tmp/./`, any `.` or `..` path segment,
  *   empty internal segments (`//`), wildcards/globs, variable/command expansions, quotes, and escapes.
  */
 export function isSafeTmpSubdirTarget(target: string): boolean {
+  if (target.endsWith("/")) return false;
   if (!target.startsWith("/tmp/")) return false;
   if (/(^|\/)\.\.?(\/|$)/.test(target)) return false;
-  const withoutTrailing = target.replace(/\/+$/, "");
-  if (!withoutTrailing.startsWith("/tmp/")) return false;
-  const rest = withoutTrailing.slice("/tmp/".length);
+  const rest = target.slice("/tmp/".length);
   if (rest.length === 0) return false;
   const segments = rest.split("/");
   if (segments.length === 0) return false;
@@ -223,7 +340,7 @@ export function isSafeTmpSubdirTarget(target: string): boolean {
   return true;
 }
 
-function hasRecursiveForceRm(segment: string): boolean {
+function hasRecursiveForceRmDirect(segment: string): boolean {
   if (RECURSIVE_FORCE_RM_FAST_RE.test(segment)) {
     return true;
   }
@@ -235,6 +352,22 @@ function hasRecursiveForceRm(segment: string): boolean {
   const hasForce =
     /(?:^|[\s"'`])(?:-[a-zA-Z]*f[a-zA-Z]*|--force)(?=[\s"'`;|&)]|$)/.test(tail);
   return hasRecursive && hasForce;
+}
+
+function hasRecursiveForceRm(segment: string): boolean {
+  if (hasRecursiveForceRmDirect(segment)) {
+    return true;
+  }
+  // Catch obfuscated shell quoting/escaping such as `r"m" -rf /var/data`, `rm -""rf /var/data`, or `r\m -rf /var/data`
+  if (/['"\\]/.test(segment)) {
+    const deobfuscated = segment
+      .replace(/['"]/g, "")
+      .replace(/\\([A-Za-z-])/g, "$1");
+    if (deobfuscated !== segment && hasRecursiveForceRmDirect(deobfuscated)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -281,6 +414,220 @@ function isSafeRmTmpSubdirSegment(segment: string): boolean {
   return targets.every((t) => isSafeTmpSubdirTarget(t));
 }
 
+function joinBackslashContinuations(text: string): string {
+  // Only join an odd trailing backslash before newline (even backslashes escape the backslash itself)
+  return text.replace(/(?<!\\)((?:\\\\)*)\\\r?\n/g, "$1 ");
+}
+
+function spliceBackslashContinuations(text: string): string {
+  // POSIX shell splicing removes `\<newline>` completely (catches `r\\\nm -rf /var/data`)
+  return text.replace(/(?<!\\)((?:\\\\)*)\\\r?\n/g, "$1");
+}
+
+interface ShellSegmentSplit {
+  segments: string[];
+  hasUnclosedQuote: boolean;
+}
+
+/**
+ * Character-by-character quote-aware shell segment splitter.
+ * Tracks `'...'`, `"..."`, and `\` escapes outside single quotes (and inside double quotes)
+ * so operators inside quoted arguments (e.g. `rm -r "a && b" -f /var/data`) never split the command.
+ */
+function splitShellSegments(line: string): ShellSegmentSplit {
+  const segments: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (quote === "'") {
+      current += ch;
+      if (ch === "'") {
+        quote = null;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      current += ch;
+      if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (ch === "\\") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /[\s;&|]/.test(line[i - 1]!))) {
+      // Unquoted shell comment runs to end of line; keep text for meta inspection without quote tracking
+      current += line.slice(i);
+      break;
+    }
+    if ((ch === "&" && line[i + 1] === "&") || (ch === "|" && line[i + 1] === "|")) {
+      segments.push(current);
+      current = "";
+      i += 1;
+      continue;
+    }
+    if (ch === ";" || ch === "|" || ch === "&") {
+      segments.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+
+  segments.push(current);
+  return {
+    segments,
+    hasUnclosedQuote: quote !== null,
+  };
+}
+
+interface LogicalLineEntry {
+  text: string;
+  isHeredocBody: boolean;
+}
+
+function splitShellLogicalLines(text: string): {
+  lines: LogicalLineEntry[];
+  hasUnclosedQuote: boolean;
+} {
+  const lines: LogicalLineEntry[] = [];
+  const pendingHeredocs: Array<{ delimiter: string; stripTabs: boolean }> = [];
+  let activeHeredoc: { delimiter: string; stripTabs: boolean } | null = null;
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  let inComment = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+
+    if (activeHeredoc) {
+      const nlIdx = text.indexOf("\n", i);
+      const endIdx = nlIdx >= 0 ? nlIdx : text.length;
+      const rawBodyLine = text.slice(i, endIdx).replace(/\r$/, "");
+      const cmpLine = activeHeredoc.stripTabs ? rawBodyLine.replace(/^\t+/, "") : rawBodyLine;
+      if (cmpLine === activeHeredoc.delimiter) {
+        activeHeredoc = pendingHeredocs.shift() ?? null;
+      } else {
+        lines.push({ text: rawBodyLine, isHeredocBody: true });
+      }
+      if (nlIdx < 0) break;
+      i = nlIdx;
+      continue;
+    }
+
+    if (inComment) {
+      if (ch === "\r" && text[i + 1] === "\n") {
+        lines.push({ text: current, isHeredocBody: false });
+        current = "";
+        inComment = false;
+        activeHeredoc = pendingHeredocs.shift() ?? null;
+        i += 1;
+        continue;
+      }
+      if (ch === "\n") {
+        lines.push({ text: current, isHeredocBody: false });
+        current = "";
+        inComment = false;
+        activeHeredoc = pendingHeredocs.shift() ?? null;
+        continue;
+      }
+      current += ch;
+      continue;
+    }
+
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (quote === "'") {
+      current += ch;
+      if (ch === "'") {
+        quote = null;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      current += ch;
+      if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        quote = null;
+      }
+      continue;
+    }
+
+    if (ch === "\\") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "#" && (current.length === 0 || /[\s;&|]/.test(current[current.length - 1]!))) {
+      current += ch;
+      inComment = true;
+      continue;
+    }
+    if (ch === "<" && text[i + 1] === "<" && text[i + 2] !== "<" && text[i - 1] !== "<") {
+      const rest = text.slice(i + 2);
+      const hdMatch = /^(-?)\s*(?:'([^'\r\n]+)'|"([^"\r\n]+)"|([A-Za-z0-9_.-]+))/.exec(rest);
+      if (hdMatch) {
+        const delim = hdMatch[2] ?? hdMatch[3] ?? hdMatch[4];
+        if (delim) {
+          pendingHeredocs.push({ delimiter: delim, stripTabs: hdMatch[1] === "-" });
+        }
+      }
+    }
+    if (ch === "\r" && text[i + 1] === "\n") {
+      lines.push({ text: current, isHeredocBody: false });
+      current = "";
+      activeHeredoc = pendingHeredocs.shift() ?? null;
+      i += 1;
+      continue;
+    }
+    if (ch === "\n") {
+      lines.push({ text: current, isHeredocBody: false });
+      current = "";
+      activeHeredoc = pendingHeredocs.shift() ?? null;
+      continue;
+    }
+    current += ch;
+  }
+
+  if (current.length > 0) {
+    lines.push({ text: current, isHeredocBody: false });
+  }
+
+  return {
+    lines,
+    hasUnclosedQuote: quote !== null,
+  };
+}
+
 interface L2PatternMatch {
   matchedRule: string;
   matchedSnippet?: string;
@@ -312,14 +659,16 @@ function matchCustomPatternOnText(text: string, rawPattern: string): { index: nu
   return null;
 }
 
-function findHighRiskL2MatchInText(
-  text: string,
+function scanNormalizedTextForL2(
+  normalizedText: string,
   customPatterns: string[] | undefined,
+  opts: { isShellContext: boolean },
 ): L2PatternMatch | null {
-  const lines = text.split(/\r?\n/);
+  const { lines, hasUnclosedQuote: hasScriptUnclosedQuote } = splitShellLogicalLines(normalizedText);
 
-  // 1. Line-by-line scan for built-in rules & segment-aware recursive-force `rm`
-  for (const line of lines) {
+  // 1. Logical-line scan for built-in rules, quote-aware segment recursive-force `rm`, & custom patterns
+  for (const entry of lines) {
+    const line = entry.text;
     if (!line.trim()) continue;
 
     // Built-in line rules (evaluated before splitting so pipes like `curl ... | sh` stay intact)
@@ -333,15 +682,31 @@ function findHighRiskL2MatchInText(
       }
     }
 
-    // Segment-aware recursive-force `rm` check (`&&`, `||`, `;`, `|`, `&`)
-    const segments = line.split(/&&|\|\||[;|&]/);
-    for (const seg of segments) {
+    // Quote-aware segment recursive-force `rm` check (`&&`, `||`, `;`, `|`, `&`)
+    const split = splitShellSegments(line);
+    for (const seg of split.segments) {
       const trimmedSeg = seg.trim();
       if (!trimmedSeg) continue;
       if (hasRecursiveForceRm(trimmedSeg) && !isSafeRmTmpSubdirSegment(trimmedSeg)) {
         return {
           matchedRule: "rm_recursive_force",
           matchedSnippet: formatMatchedSnippet(trimmedSeg),
+        };
+      }
+    }
+
+    // Fail-closed on unclosed quotes inside a shell command line (or any line invoking `rm`)
+    if (split.hasUnclosedQuote) {
+      if (/\brm\b/i.test(line)) {
+        return {
+          matchedRule: "rm_recursive_force",
+          matchedSnippet: formatMatchedSnippet(line),
+        };
+      }
+      if (opts.isShellContext && !entry.isHeredocBody) {
+        return {
+          matchedRule: "unclosed_shell_quote",
+          matchedSnippet: formatMatchedSnippet(line),
         };
       }
     }
@@ -360,16 +725,54 @@ function findHighRiskL2MatchInText(
     }
   }
 
+  // Fail-closed if an unclosed quote spanned across the script
+  if (hasScriptUnclosedQuote) {
+    if (/\brm\b/i.test(normalizedText)) {
+      return {
+        matchedRule: "rm_recursive_force",
+        matchedSnippet: formatMatchedSnippet(normalizedText.replace(/\r?\n/g, " ")),
+      };
+    }
+    if (opts.isShellContext) {
+      return {
+        matchedRule: "unclosed_shell_quote",
+        matchedSnippet: formatMatchedSnippet(normalizedText.replace(/\r?\n/g, " ")),
+      };
+    }
+  }
+
   // 2. Fallback multi-line custom pattern check (e.g. a custom regex spanning newlines)
   for (const pat of customPatterns ?? []) {
     const clean = pat.trim();
     if (!clean) continue;
-    const m = matchCustomPatternOnText(text, clean);
+    const m = matchCustomPatternOnText(normalizedText, clean);
     if (m) {
       return {
         matchedRule: `custom_l2_pattern:${clean.slice(0, 100)}`,
-        matchedSnippet: formatMatchedSnippet(text.replace(/\r?\n/g, " "), m.index, m.length),
+        matchedSnippet: formatMatchedSnippet(normalizedText.replace(/\r?\n/g, " "), m.index, m.length),
       };
+    }
+  }
+
+  return null;
+}
+
+function findHighRiskL2MatchInText(
+  text: string,
+  customPatterns: string[] | undefined,
+  opts: { isShellContext: boolean },
+): L2PatternMatch | null {
+  const joined = joinBackslashContinuations(text);
+  const joinedMatch = scanNormalizedTextForL2(joined, customPatterns, opts);
+  if (joinedMatch) return joinedMatch;
+
+  // Also inspect POSIX line-splicing (`\<newline>` removed completely) when continuations were present,
+  // catching token-split bypasses like `r\\\nm -rf /var/data` or `gi\\\nt push`
+  if (joined !== text) {
+    const spliced = spliceBackslashContinuations(text);
+    if (spliced !== joined) {
+      const splicedMatch = scanNormalizedTextForL2(spliced, customPatterns, opts);
+      if (splicedMatch) return splicedMatch;
     }
   }
 
@@ -382,7 +785,7 @@ function findHighRiskL2Match(
   customPatterns: string[] | undefined,
 ): L2PatternMatch | null {
   if (fullCommand && fullCommand.trim()) {
-    const cmdMatch = findHighRiskL2MatchInText(fullCommand, customPatterns);
+    const cmdMatch = findHighRiskL2MatchInText(fullCommand, customPatterns, { isShellContext: true });
     if (cmdMatch) return cmdMatch;
   }
 
@@ -401,7 +804,7 @@ function findHighRiskL2Match(
   }
   if (!residualTitle) return null;
 
-  return findHighRiskL2MatchInText(residualTitle, customPatterns);
+  return findHighRiskL2MatchInText(residualTitle, customPatterns, { isShellContext: false });
 }
 
 /**
@@ -418,7 +821,7 @@ export function evaluateAcpPermissionRequest(
 ): AcpPermissionVerdict {
   const { permissionLevel, policy, req, customL2Patterns } = input;
   const fullCommand = extractFullAcpCommand(req);
-  const commandPreview = fullCommand ? fullCommand.slice(0, 400) : undefined;
+  const commandPreview = fullCommand ? redactPolicySnippet(fullCommand).slice(0, 400) : undefined;
 
   // 1. Hub-hosted MCP tools (`nous_bot_delegate`, `nous_session_status`, `nous_knowledge_*`, etc.)
   // are always allowed at Node ACP layer because Hub's ControlledToolGateway enforces L0/L1/L2 + secrets.

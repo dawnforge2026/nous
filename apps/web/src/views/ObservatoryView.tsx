@@ -213,7 +213,6 @@ export function ObservatoryView({
   onRefresh,
 }: ObservatoryViewProps) {
   const confirm = useConfirm();
-  // macDragRegionProps attaches data-tauri-drag-region ONLY on macOS Overlay titlebar (never on Windows).
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
 
   const [subTab, setSubTab] = useState<ObservatorySubTab>("usage");
@@ -483,7 +482,7 @@ export function ObservatoryView({
 
   return (
     <div style={{ height: "100%", display: "flex", flexDirection: "column", minWidth: 0 }}>
-      {/* Unified 48px .nous-topbar with Global Time-Window Selector */}
+      {/* Unified 48px .nous-topbar with Global Time-Window Selector (FE-P1-3) */}
       <header
         className="nous-topbar"
         {...dragProps}
@@ -493,35 +492,19 @@ export function ObservatoryView({
           flexWrap: "nowrap",
         }}
       >
-        <div
-          {...dragProps}
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            minWidth: 0,
-            flex: 1,
-            height: "100%",
-          }}
-        >
+        <div {...dragProps} className="nous-topbar-title-block">
           <Activity size={17} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
           <h1
             {...dragProps}
-            style={{
-              margin: 0,
-              fontSize: "var(--font-size-md)",
-              fontWeight: 650,
-              whiteSpace: "nowrap",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-            }}
+            className="nous-topbar-title"
+            style={{ fontSize: "var(--font-size-md)", fontWeight: 650 }}
           >
             运行观测
           </h1>
-          <div {...dragProps} style={{ flex: "1 1 0px", alignSelf: "stretch" }} />
+          <div {...dragProps} className="nous-topbar-drag-spacer" />
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+        <div className="nous-topbar-actions">
           <div
             className="nous-segmented"
             role="radiogroup"
@@ -549,9 +532,10 @@ export function ObservatoryView({
             onClick={() => void handleManualRefresh()}
             disabled={loadingWindow}
             title="刷新观测遥测数据"
+            aria-label="刷新观测遥测数据"
           >
             <RefreshCw size={13} className={loadingWindow ? "animate-spin" : ""} />
-            <span>刷新</span>
+            <span className="nous-topbar-btn-label">刷新</span>
           </button>
         </div>
       </header>

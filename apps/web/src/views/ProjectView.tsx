@@ -28,7 +28,11 @@ import {
   type WorktreeStatus,
 } from "../lib/api.js";
 import { macDragRegionProps } from "../lib/platform.js";
-import { foldRolloverChains, getSessionStatusMeta } from "../lib/rollover-chains.js";
+import {
+  filterActiveFoldedChains,
+  foldRolloverChains,
+  getSessionStatusMeta,
+} from "../lib/rollover-chains.js";
 import { isTauriDesktop } from "../lib/tauri-bridge.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 import type { InspectorOpenContext } from "../components/ConversationStage.js";
@@ -94,7 +98,6 @@ export function ProjectView({
   onRefresh,
 }: ProjectViewProps) {
   const confirm = useConfirm();
-  // macDragRegionProps attaches data-tauri-drag-region ONLY on macOS Overlay titlebar (never on Windows).
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
 
   const [mode, setMode] = useState<"new_worktree" | "main_checkout">("new_worktree");
@@ -144,7 +147,7 @@ export function ProjectView({
     [sessions, project.id],
   );
   const foldedProjectSessions = useMemo(
-    () => foldRolloverChains(projectSessions),
+    () => filterActiveFoldedChains(foldRolloverChains(projectSessions)),
     [projectSessions],
   );
 
@@ -433,7 +436,7 @@ export function ProjectView({
 
   return (
     <div style={{ height: "100%", display: "flex", flexDirection: "column", minWidth: 0 }}>
-      {/* Unified 48px .nous-topbar aligned with sidebar divider (PR-C-1, PR-A-P0-6) */}
+      {/* Unified 48px .nous-topbar aligned with sidebar divider (PR-C-1, PR-A-P0-6, FE-P1-3) */}
       <header
         className="nous-topbar"
         {...dragProps}
@@ -443,44 +446,36 @@ export function ProjectView({
           flexWrap: "nowrap",
         }}
       >
-        <div
-          {...dragProps}
-          style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1, height: "100%" }}
-        >
+        <div {...dragProps} className="nous-topbar-title-block">
           <FolderGit2 size={17} color="var(--accent-teal)" style={{ flexShrink: 0 }} />
           <h1
             {...dragProps}
+            className="nous-topbar-title"
             title={project.name}
-            style={{
-              margin: 0,
-              fontSize: "var(--font-size-md)",
-              fontWeight: 650,
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-              minWidth: 0,
-            }}
+            style={{ fontSize: "var(--font-size-md)", fontWeight: 650 }}
           >
             {project.name}
           </h1>
           <span
-            className={`ui-badge ${node?.status === "online" ? "ui-badge-ok" : "ui-badge-danger"}`}
+            className={`ui-badge ${node?.status === "online" ? "ui-badge-ok" : "ui-badge-danger"} nous-topbar-secondary-badge`}
             style={{ flexShrink: 0 }}
           >
             <span className={`status-dot ${node?.status === "online" ? "online" : "offline"}`} />
             {node ? formatNodeDisplay(node) : project.nodeId}
           </span>
-          <span className="ui-badge mono" style={{ flexShrink: 0 }}>
+          <span className="ui-badge mono nous-topbar-secondary-badge" style={{ flexShrink: 0 }}>
             <GitBranch size={11} /> {mainStatus?.branch || project.defaultBranch}
           </span>
-          <div {...dragProps} style={{ flex: "1 1 0px", alignSelf: "stretch" }} />
+          <div {...dragProps} className="nous-topbar-drag-spacer" />
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+        <div className="nous-topbar-actions">
           {onOpenInspector && (
             <button
               type="button"
               className="ui-btn ui-btn-sm"
+              title="在右侧抽屉打开 Diff"
+              aria-label="抽屉 Diff"
               onClick={() =>
                 onOpenInspector("diff", {
                   nodeId: project.nodeId,
@@ -491,7 +486,7 @@ export function ProjectView({
               disabled={node?.status !== "online"}
             >
               <GitCompare size={13} />
-              <span>抽屉 Diff</span>
+              <span className="nous-topbar-btn-label">抽屉 Diff</span>
             </button>
           )}
           <button
@@ -499,12 +494,24 @@ export function ProjectView({
             className="ui-btn ui-btn-danger-ghost ui-btn-sm"
             onClick={() => void handleRemoveProject()}
             title="仅移除数据库注册，不删除磁盘代码"
+            aria-label="移除注册"
           >
             <Trash2 size={13} />
-            <span>移除注册</span>
+            <span className="nous-topbar-btn-label">移除注册</span>
           </button>
         </div>
       </header>
+
+      {/* Mobile-only compact meta strip for node & branch badges (<= 640px) */}
+      <div className="nous-mobile-meta-strip">
+        <span className={`ui-badge ${node?.status === "online" ? "ui-badge-ok" : "ui-badge-danger"}`}>
+          <span className={`status-dot ${node?.status === "online" ? "online" : "offline"}`} />
+          {node ? formatNodeDisplay(node) : project.nodeId}
+        </span>
+        <span className="ui-badge mono">
+          <GitBranch size={11} /> {mainStatus?.branch || project.defaultBranch}
+        </span>
+      </div>
 
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "18px 24px 28px" }}>
         <div style={{ maxWidth: 920, margin: "0 auto", display: "flex", flexDirection: "column", gap: 20 }}>

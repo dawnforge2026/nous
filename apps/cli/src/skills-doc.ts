@@ -25,7 +25,7 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 
 - \`nous inbox --json\` — Unified Needs You inbox (pending L2 approvals with \`matchedRule\`/\`matchedSnippet\`, proposed knowledge drafts with source Bot, offline nodes, active failed jobs).
 - \`nous approvals list [--session <sessionId>] [--limit 50] --json\` / \`nous jobs dismiss <jobId> --json\` / \`nous jobs dismiss-failed [--ids <csv>] --json\`
-- \`nous nodes list --json\` / \`nous nodes repos --node <nodeId> [--depth 2] --json\` / \`nous nodes enroll-token [--ttl 900] [--max-uses 1] --json\` / \`nous nodes delete <nodeId> [--force] --json\`
+- \`nous nodes list --json\` / \`nous nodes repos --node <nodeId> [--depth 2] --json\` / \`nous nodes enroll-token [--ttl 900] [--max-uses 1] --json\` / \`nous nodes dismiss-offline <nodeId> --json\` / \`nous nodes delete <nodeId> [--force] --json\`
 - \`nous nodes files-tree --node <nodeId> --cwd <absPath> [--path <relPath>] --json\` / \`nous nodes files-content --node <nodeId> --cwd <absPath> --path <relPath> --json\`
 - \`nous bots list --json\`
 - \`nous bots create --name dev --node node-local --provider codex-acp --model gpt-5.4 --home ~/.nous/bots/dev [--description "<role>"] [--default-project <projectId>] [--policy L0|L1] [--acp-policy auto_l1|strict_ask|bypass] [--token-budget <n>] --json\`

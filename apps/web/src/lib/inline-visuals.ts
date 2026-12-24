@@ -97,10 +97,13 @@ export function buildSandboxedVisualSrcDoc(
     html, body {
       margin: 0;
       padding: 0;
+      height: auto;
+      min-height: 0;
       background: var(--bg);
       color: var(--fg);
     }
     body {
+      display: flow-root;
       padding: 14px;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
       font-size: 13px;
@@ -115,11 +118,14 @@ ${sanitized}
 (function(){
   var id = ${safeIdJson};
   function report(){
-    var h = Math.max(document.documentElement.scrollHeight || 0, document.body.scrollHeight || 0);
-    window.parent.postMessage({ type: "nous-visual-resize", id: id, height: h }, "*");
+    var rect = document.body ? document.body.getBoundingClientRect() : null;
+    var h = rect ? Math.ceil(rect.height) : 0;
+    if (h > 0) {
+      window.parent.postMessage({ type: "nous-visual-resize", id: id, height: h }, "*");
+    }
   }
   window.addEventListener("load", report);
-  if (typeof ResizeObserver !== "undefined") {
+  if (typeof ResizeObserver !== "undefined" && document.body) {
     new ResizeObserver(report).observe(document.body);
   }
   setTimeout(report, 60);

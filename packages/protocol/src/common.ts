@@ -199,10 +199,10 @@ export const PlanEntryPrioritySchema = z.enum(["high", "medium", "low"]);
 export type PlanEntryPriority = z.infer<typeof PlanEntryPrioritySchema>;
 
 export const PlanEntrySchema = z.object({
-  content: z.string().min(1),
+  content: z.string().min(1).max(512),
   status: PlanEntryStatusSchema,
   priority: PlanEntryPrioritySchema.default("medium"),
-  activeForm: z.string().optional(),
+  activeForm: z.string().max(256).optional(),
 });
 export type PlanEntry = z.infer<typeof PlanEntrySchema>;
 
@@ -210,7 +210,7 @@ export const SessionPlanSourceSchema = z.enum(["acp", "tool"]);
 export type SessionPlanSource = z.infer<typeof SessionPlanSourceSchema>;
 
 export const SessionPlanSnapshotSchema = z.object({
-  planId: z.string().optional(),
+  planId: z.string().max(128).optional(),
   entries: z.array(PlanEntrySchema).max(64),
   markdown: z.string().max(16_384).optional(),
   source: SessionPlanSourceSchema.default("acp"),
@@ -235,6 +235,7 @@ export const NodeRecordSchema = z.object({
   cpuLoadPct: z.number().min(0).max(100).nullable().optional(),
   memoryUsedMb: z.number().nonnegative().nullable().optional(),
   agentVersion: z.string().nullable().optional(),
+  offlineDismissedAt: z.number().int().positive().nullable().optional(),
 });
 export type NodeRecordDto = z.infer<typeof NodeRecordSchema>;
 

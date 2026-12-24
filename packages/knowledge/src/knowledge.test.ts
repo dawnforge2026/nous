@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  assertNoSecrets,
   distillSkillDraftFromFriction,
   extractFrictionEntries,
   findSimilarSkillOrDraft,
@@ -10,10 +11,15 @@ import {
   KnowledgeGuardError,
   KnowledgeRegistry,
   KnowledgeRepository,
+  listSkillsInDir,
+  loadSkillFromDir,
+  loadSkillReferenceFromDir,
   MAX_INVARIANTS_BYTES,
   MAX_INVARIANTS_COUNT,
   parseAndValidateInvariants,
   parseAndValidateSkillMarkdown,
+  redactSecrets,
+  scanSkillScripts,
   toBotSlug,
 } from "./index.js";
 
@@ -937,5 +943,154 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
       await expect(initReg.init()).rejects.toThrow(KnowledgeGuardError);
       expect(existsSync(outsideInitSoul)).toBe(false);
     }
+  });
+
+  it("v0.7.2 [BE-P1-3]: redactSecrets covers all GitHub/Telegram/Bearer/nous_/sk-/assignment/full-and-truncated PEM shapes and aligns with assertNoSecrets", () => {
+    const samples: Array<{ name: string; input: string; leakNeedle: string }> = [
+      { name: "ghp 12-char", input: "Use ghp_1234567890ab to push", leakNeedle: "ghp_1234567890ab" },
+      { name: "gho 12-char", input: "Token gho_abcdef123456 ok", leakNeedle: "gho_abcdef123456" },
+      { name: "ghu 14-char", input: "User ghu_AbCdEf01234567", leakNeedle: "ghu_AbCdEf01234567" },
+      { name: "ghs 16-char", input: "Server ghs_1234567890abcdef", leakNeedle: "ghs_1234567890abcdef" },
+      { name: "ghr 12-char", input: "Refresh ghr_9876543210xy", leakNeedle: "ghr_9876543210xy" },
+      {
+        name: "github_pat",
+        input: "Fine grained github_pat_11ABCDEF1234567890_xyz",
+        leakNeedle: "github_pat_11ABCDEF1234567890_xyz",
+      },
+      {
+        name: "telegram 7-digit",
+        input: "TG 1234567:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx done",
+        leakNeedle: "1234567:AAH",
+      },
+      {
+        name: "telegram 10-digit",
+        input: "TG 1234567890:BB_0123456789abcdef0123456789abcd",
+        leakNeedle: "1234567890:BB_",
+      },
+      {
+        name: "Bearer header",
+        input: "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload_signature_123=",
+        leakNeedle: "eyJhbGciOiJIUzI1NiJ9",
+      },
+      {
+        name: "nous API token",
+        input: "NOUS_API_TOKEN=nous_0123456789abcdef0123456789abcdef",
+        leakNeedle: "nous_0123456789abcdef",
+      },
+      {
+        name: "nous enroll token",
+        input: "Enroll nous_enroll_fedcba9876543210fedcba9876543210",
+        leakNeedle: "nous_enroll_fedcba9876543210",
+      },
+      {
+        name: "OpenAI sk- key",
+        input: "Key sk-proj_abcdef0123456789abcdef",
+        leakNeedle: "sk-proj_abcdef0123456789abcdef",
+      },
+      {
+        name: "Anthropic sk-ant- key",
+        input: "Key sk-ant-api03-abcdef1234567890",
+        leakNeedle: "sk-ant-api03-abcdef1234567890",
+      },
+      {
+        name: "password assignment",
+        input: "DB password=mySuperSecretPassword123",
+        leakNeedle: "mySuperSecretPassword123",
+      },
+      {
+        name: "token assignment",
+        input: 'config token="tok_live_secret_98765"',
+        leakNeedle: "tok_live_secret_98765",
+      },
+      {
+        name: "secret assignment",
+        input: "client_secret: super_secret_val_99",
+        leakNeedle: "super_secret_val_99",
+      },
+      {
+        name: "api_key assignment",
+        input: 'json {"api_key": "ak_live_9876543210"}',
+        leakNeedle: "ak_live_9876543210",
+      },
+      {
+        name: "full PEM block",
+        input:
+          "prefix\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAsecretbody\n-----END RSA PRIVATE KEY-----\nsuffix",
+        leakNeedle: "MIIEpAIBAAKCAQEAsecretbody",
+      },
+      {
+        name: "truncated PEM block with digits",
+        input: "leaked: -----BEGIN PKCS8 PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw...",
+        leakNeedle: "MIIEvQIBADANBgkqhkiG9w0",
+      },
+    ];
+
+    for (const s of samples) {
+      expect(() => assertNoSecrets(s.input), `assertNoSecrets should reject ${s.name}`).toThrow(KnowledgeGuardError);
+      const redacted = redactSecrets(s.input);
+      expect(redacted, `redactSecrets should remove needle for ${s.name}`).not.toContain(s.leakNeedle);
+      expect(redacted, `redactSecrets should include redaction marker for ${s.name}`).toContain("[REDACTED_SECRET]");
+      expect(() => assertNoSecrets(redacted), `assertNoSecrets(redactSecrets(${s.name})) must not throw`).not.toThrow();
+    }
+
+    // Combined multi-secret payload redacts cleanly and passes assertNoSecrets
+    const combined = samples.map((s) => `${s.name}: ${s.input}`).join("\n");
+    const redactedCombined = redactSecrets(combined);
+    expect(() => assertNoSecrets(redactedCombined)).not.toThrow();
+
+    // Benign technical documentation & tool identifiers MUST NOT false-positive
+    const safeDocs = [
+      'export NOUS_API_TOKEN="nous_..." # or pass --token <token>',
+      "Call nous_bot_delegate and nous_knowledge_load_skill on demand.",
+      "const token = extractBearerToken(req.headers.authorization);",
+      "Authorization: Bearer <token>",
+    ];
+    for (const doc of safeDocs) {
+      expect(() => assertNoSecrets(doc)).not.toThrow();
+      expect(redactSecrets(doc)).toBe(doc);
+    }
+  });
+
+  it("v0.7.2 [P2]: skills-loader uses safeLstat so missing paths and dangling symlinks fail safely while valid skills load", () => {
+    const baseDir = makeRepoDir("nous-v072-skills-safelstat");
+    const skillsDir = join(baseDir, "skills");
+    const missingDir = join(baseDir, "does-not-exist");
+    const danglingSkillsDir = join(baseDir, "dangling-skills");
+    mkdirSync(join(skillsDir, "demo-skill", "references"), { recursive: true });
+    mkdirSync(join(skillsDir, "demo-skill", "scripts"), { recursive: true });
+
+    writeFileSync(
+      join(skillsDir, "demo-skill", "SKILL.md"),
+      "---\nname: demo-skill\ndescription: Demo skill for safeLstat test\n---\n# Demo\n",
+      "utf-8",
+    );
+    writeFileSync(join(skillsDir, "demo-skill", "references", "guide.md"), "# Guide\nSafe content.\n", "utf-8");
+    writeFileSync(join(skillsDir, "demo-skill", "scripts", "check.sh"), "#!/bin/sh\necho ok\n", "utf-8");
+
+    // Missing directories return empty/null cleanly
+    expect(listSkillsInDir(missingDir)).toEqual([]);
+    expect(loadSkillFromDir(missingDir, "demo-skill")).toBeNull();
+    expect(scanSkillScripts(missingDir)).toEqual([]);
+    expect(loadSkillReferenceFromDir(missingDir, "demo-skill", "guide.md")).toBeNull();
+
+    // Dangling skills root symlink returns empty/null cleanly
+    try {
+      symlinkSync(join(baseDir, "nonexistent-target"), danglingSkillsDir, "dir");
+      expect(listSkillsInDir(danglingSkillsDir)).toEqual([]);
+      expect(loadSkillFromDir(danglingSkillsDir, "demo-skill")).toBeNull();
+    } catch (err) {
+      if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") {
+        throw err;
+      }
+    }
+
+    // Valid skill + scripts + references load cleanly
+    const listed = listSkillsInDir(skillsDir, "external", "external");
+    expect(listed.map((s) => s.name)).toEqual(["demo-skill"]);
+    const loaded = loadSkillFromDir(skillsDir, "demo-skill", "external");
+    expect(loaded?.scripts).toEqual(["check.sh"]);
+    expect(loaded?.references).toEqual(["references/guide.md"]);
+    const ref = loadSkillReferenceFromDir(loaded!.skillDir, "demo-skill", "guide");
+    expect(ref?.content).toContain("Safe content.");
   });
 });

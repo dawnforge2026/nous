@@ -66,8 +66,10 @@ function isPathStrictlyInside(realRoot: string, candidatePath: string): boolean 
 function isGitMetadataPath(realRoot: string, candidatePath: string): boolean {
   const rel = relative(realRoot, candidatePath);
   if (!rel || rel === "." || rel.startsWith("..") || isAbsolute(rel)) return false;
-  const firstSegment = rel.split(/[\\/]+/)[0] ?? "";
-  return firstSegment.toLowerCase() === ".git";
+  return rel
+    .split(/[\\/]+/)
+    .filter(Boolean)
+    .some((seg) => seg.toLowerCase() === ".git");
 }
 
 /**
@@ -134,8 +136,8 @@ function containsAnySymlink(dirPath: string): boolean {
   return false;
 }
 
-function containsUnsafeNestedSymlink(dirPath: string, realRepo: string): boolean {
-  const stack: string[] = [dirPath];
+function containsUnsafeNestedSymlink(realSrc: string, realRepo: string): boolean {
+  const stack: string[] = [realSrc];
   while (stack.length > 0) {
     const current = stack.pop()!;
     let entries;
@@ -145,6 +147,9 @@ function containsUnsafeNestedSymlink(dirPath: string, realRepo: string): boolean
       return true; // Fail closed if directory cannot be inspected
     }
     for (const ent of entries) {
+      if (ent.name.toLowerCase() === ".git") {
+        return true; // Never copy nested .git metadata directories/files
+      }
       const child = join(current, ent.name);
       let st: Stats | null;
       try {
@@ -156,7 +161,12 @@ function containsUnsafeNestedSymlink(dirPath: string, realRepo: string): boolean
       if (st.isSymbolicLink()) {
         try {
           const resolved = realpathSync(child);
-          if (!isPathStrictlyInside(realRepo, resolved) || isGitMetadataPath(realRepo, resolved)) {
+          if (
+            !isPathStrictlyInside(realSrc, resolved) ||
+            !isPathStrictlyInside(realRepo, resolved) ||
+            isGitMetadataPath(realRepo, resolved) ||
+            isGitMetadataPath(realSrc, resolved)
+          ) {
             return true;
           }
         } catch {
@@ -211,7 +221,8 @@ async function copyWithCow(
   if (!srcStat || srcStat.isSymbolicLink()) {
     throw new Error(`Refusing to copy missing or symbolic link source: ${src}`);
   }
-  if (srcStat.isDirectory() && containsUnsafeNestedSymlink(src, realRepo)) {
+  const realSrc = realpathSync(src);
+  if (srcStat.isDirectory() && containsUnsafeNestedSymlink(realSrc, realRepo)) {
     throw new Error(`Refusing to copy directory containing unsafe or dangling nested symlink: ${src}`);
   }
   const dstStat = safeLstat(dst);
@@ -235,11 +246,18 @@ async function copyWithCow(
       try {
         const entryDstStat = safeLstat(entryDst);
         if (entryDstStat?.isSymbolicLink()) return false;
+        if (basename(entrySrc).toLowerCase() === ".git") return false;
         const entrySrcStat = safeLstat(entrySrc);
         if (!entrySrcStat) return false;
         if (entrySrcStat.isSymbolicLink()) {
           const resolvedSrc = realpathSync(entrySrc);
-          if (!isPathStrictlyInside(realRepo, resolvedSrc) || isGitMetadataPath(realRepo, resolvedSrc)) {
+          const boundaryRoot = srcStat.isDirectory() ? realSrc : realRepo;
+          if (
+            !isPathStrictlyInside(boundaryRoot, resolvedSrc) ||
+            !isPathStrictlyInside(realRepo, resolvedSrc) ||
+            isGitMetadataPath(realRepo, resolvedSrc) ||
+            (srcStat.isDirectory() && isGitMetadataPath(realSrc, resolvedSrc))
+          ) {
             return false;
           }
         }
@@ -719,22 +737,30 @@ export async function getWorktreeLiveDiff(
   if (mode === "staged") {
     diff = (await runGit(cwd, ["-c", "core.quotePath=false", "diff", "--cached", "--"])).stdout;
   } else if (mode === "vs_base") {
+    const hasHead = await resolveOptionalGitRef(cwd, "HEAD");
     if (!resolvedBaseRef) {
       if (await resolveOptionalGitRef(cwd, "main")) resolvedBaseRef = "main";
       else if (await resolveOptionalGitRef(cwd, "master")) resolvedBaseRef = "master";
       else resolvedBaseRef = "HEAD";
     }
-    let diffTarget = resolvedBaseRef;
-    try {
-      const mb = (await runGit(cwd, ["merge-base", resolvedBaseRef, "HEAD"])).stdout.trim();
-      if (/^[0-9a-f]{7,64}$/i.test(mb)) {
-        mergeBaseOid = mb;
-        diffTarget = mb;
+    if (!hasHead && !(await resolveOptionalGitRef(cwd, resolvedBaseRef))) {
+      // Brand-new repo with unborn HEAD (0 commits) — return empty diff gracefully
+      diff = "";
+    } else {
+      let diffTarget = resolvedBaseRef;
+      if (hasHead) {
+        try {
+          const mb = (await runGit(cwd, ["merge-base", resolvedBaseRef, "HEAD"])).stdout.trim();
+          if (/^[0-9a-f]{7,64}$/i.test(mb)) {
+            mergeBaseOid = mb;
+            diffTarget = mb;
+          }
+        } catch {
+          // Unrelated histories — fall back cleanly to resolvedBaseRef
+        }
       }
-    } catch {
-      // Unrelated histories or unborn HEAD — fall back cleanly to resolvedBaseRef
+      diff = (await runGit(cwd, ["-c", "core.quotePath=false", "diff", diffTarget, "--"])).stdout;
     }
-    diff = (await runGit(cwd, ["-c", "core.quotePath=false", "diff", diffTarget, "--"])).stdout;
   } else {
     const hasHead = await resolveOptionalGitRef(cwd, "HEAD");
     diff = (

@@ -58,7 +58,6 @@ export function BrowserTakeoverView({
   isMacOverlay = false,
   topBarLeftInset = 0,
 }: BrowserTakeoverViewProps) {
-  // macDragRegionProps attaches data-tauri-drag-region ONLY on macOS Overlay titlebar (never on Windows).
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
 
   const defaultReadyNode = nodes.find((n) => isBrowserReadyNode(n)) ?? nodes[0];
@@ -219,12 +218,30 @@ export function BrowserTakeoverView({
     setConnecting(false);
   }
 
-  // Merged 1-click primary CTA: open target URL on node browser profile & immediately start live takeover stream (P1-16)
+  // Merged 1-click primary CTA: release any residual lease, open target URL on node browser profile & start live takeover stream (P1-16 / P2)
   async function handleStartTakeover() {
     if (!canStartTakeover) return;
+    stopStream();
     setConnecting(true);
     setStatusMsg(null);
     try {
+      const residual =
+        activeLeaseRef.current ??
+        (leaseId && nodeId ? { hubUrl, nodeId, leaseId } : null);
+      if (residual) {
+        activeLeaseRef.current = null;
+        setLeaseId(null);
+        try {
+          await hubFetch(
+            residual.hubUrl,
+            `/api/v1/nodes/${encodeURIComponent(residual.nodeId)}/browser/lease/${encodeURIComponent(residual.leaseId)}`,
+            { method: "DELETE" },
+          );
+        } catch {
+          // Best-effort cleanup of stale/expired lease before opening a fresh lease
+        }
+      }
+
       const res = await hubFetch<{ lease: { leaseId: string } }>(
         hubUrl,
         `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/lease`,
@@ -364,7 +381,7 @@ export function BrowserTakeoverView({
 
   return (
     <div style={{ height: "100%", display: "flex", flexDirection: "column", minWidth: 0 }}>
-      {/* Unified 48px .nous-topbar aligned with sidebar 48px divider (PR-C-1, PR-A-P0-6) */}
+      {/* Unified 48px .nous-topbar aligned with sidebar 48px divider (PR-C-1, PR-A-P0-6, FE-P1-3) */}
       <header
         className="nous-topbar"
         {...dragProps}
@@ -374,40 +391,53 @@ export function BrowserTakeoverView({
           flexWrap: "nowrap",
         }}
       >
-        <div
-          {...dragProps}
-          style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1, height: "100%" }}
-        >
+        <div {...dragProps} className="nous-topbar-title-block">
           <Globe size={17} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
           <h1
             {...dragProps}
-            style={{
-              margin: 0,
-              fontSize: "var(--font-size-md)",
-              fontWeight: 650,
-              whiteSpace: "nowrap",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-            }}
+            className="nous-topbar-title"
+            style={{ fontSize: "var(--font-size-md)", fontWeight: 650 }}
           >
             远程浏览器接管
           </h1>
-          <span className={`ui-badge ${streaming ? "ui-badge-ok" : ""}`} style={{ flexShrink: 0 }}>
+          <span
+            className={`ui-badge ${streaming ? "ui-badge-ok" : ""} nous-topbar-secondary-badge`}
+            style={{ flexShrink: 0 }}
+          >
             {streaming
               ? `实时画面 · ${fps} FPS · ${latencyMs}ms`
               : connecting
                 ? "连接中..."
                 : "未连接"}
           </span>
-          <div {...dragProps} style={{ flex: "1 1 0px", alignSelf: "stretch" }} />
+          <div {...dragProps} className="nous-topbar-drag-spacer" />
         </div>
 
         {streaming && (
-          <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)", flexShrink: 0 }}>
+          <span
+            className="mono nous-topbar-secondary-badge"
+            style={{ fontSize: 11.5, color: "var(--text-muted)", flexShrink: 0 }}
+          >
             {resolution.w}×{resolution.h}
           </span>
         )}
       </header>
+
+      {/* Mobile-only compact meta strip (<= 640px) */}
+      <div className="nous-mobile-meta-strip">
+        <span className={`ui-badge ${streaming ? "ui-badge-ok" : ""}`}>
+          {streaming
+            ? `实时画面 · ${fps} FPS · ${latencyMs}ms`
+            : connecting
+              ? "连接中..."
+              : "未连接"}
+        </span>
+        {streaming && (
+          <span className="ui-badge mono">
+            {resolution.w}×{resolution.h}
+          </span>
+        )}
+      </div>
 
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "18px 24px 28px" }}>
         <div style={{ maxWidth: 1040, margin: "0 auto", display: "flex", flexDirection: "column", gap: 14 }}>

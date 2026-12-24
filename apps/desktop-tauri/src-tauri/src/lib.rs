@@ -42,6 +42,7 @@ pub const INLINE_VISUAL_CSP: &str =
     "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;";
 pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 pub const DWMWA_CAPTION_COLOR: u32 = 35;
+pub const QUIT_ACK_TIMEOUT_MS: u64 = 1_500;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -454,6 +455,71 @@ pub struct DesktopState {
     drag_hover_active: AtomicBool,
     is_quitting: AtomicBool,
     pending_update: Mutex<Option<PendingUpdate>>,
+}
+
+#[derive(Debug, Default)]
+struct QuitGuardInner {
+    pending_id: u64,
+    acked: bool,
+}
+
+/// Thread-safe state tracking pending quit-request generations and WebView ACK receipts.
+/// When a quit is requested via tray or macOS `Cmd+Q`, a 1.5s fallback watchdog exits cleanly
+/// if the WebView is frozen/blank and never sends `confirm_quit_ack`; once ACKed, the watchdog
+/// stands down so the user can interact with the unsaved-draft confirmation dialog safely.
+#[derive(Default)]
+pub struct QuitGuardState {
+    inner: Mutex<QuitGuardInner>,
+}
+
+impl QuitGuardState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Starts a new quit-request generation, resetting `acked = false`.
+    /// Returns the monotonically increasing non-zero `pending_id`.
+    pub fn begin_request(&self) -> u64 {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next = guard.pending_id.wrapping_add(1);
+        guard.pending_id = if next == 0 { 1 } else { next };
+        guard.acked = false;
+        guard.pending_id
+    }
+
+    /// Records that the frontend WebView acknowledged the active quit request.
+    pub fn ack(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.acked = true;
+    }
+
+    /// Returns `true` only when `request_id` still matches the active quit generation,
+    /// has not been acknowledged by the frontend, and the app is not already quitting.
+    pub fn should_trigger_fallback(&self, request_id: u64, is_quitting: bool) -> bool {
+        if request_id == 0 || is_quitting {
+            return false;
+        }
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.pending_id == request_id && !guard.acked
+    }
+
+    /// Returns `(pending_id, acked)` for diagnostics and unit tests.
+    pub fn snapshot(&self) -> (u64, bool) {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (guard.pending_id, guard.acked)
+    }
 }
 
 pub fn infer_mime_type(path: &Path) -> &'static str {
@@ -1475,7 +1541,18 @@ fn unregister_inline_visual(
 }
 
 #[tauri::command]
-fn confirm_app_quit(app: AppHandle, state: State<'_, DesktopState>) {
+fn confirm_quit_ack(state: State<'_, QuitGuardState>) -> Result<(), String> {
+    state.ack();
+    Ok(())
+}
+
+#[tauri::command]
+fn confirm_app_quit(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    quit_guard: State<'_, QuitGuardState>,
+) {
+    quit_guard.ack();
     state.is_quitting.store(true, Ordering::SeqCst);
     app.exit(0);
 }
@@ -1857,7 +1934,7 @@ fn build_app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
             &PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?,
             &PredefinedMenuItem::show_all(app, Some("全部显示"))?,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::quit(app, Some("退出 Nous"))?,
+            &MenuItem::with_id(app, "app:quit", "退出 Nous", true, Some("CmdOrCtrl+Q"))?,
         ],
     )?;
 
@@ -1944,12 +2021,48 @@ fn build_app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
 }
 
 fn request_app_quit(app: &AppHandle) {
+    if app
+        .try_state::<DesktopState>()
+        .is_some_and(|s| s.is_quitting.load(Ordering::SeqCst))
+    {
+        app.exit(0);
+        return;
+    }
     if let Some(win) = app.get_webview_window("main") {
         focus_window_and_webview(&win);
+        let request_id = app
+            .try_state::<QuitGuardState>()
+            .map(|guard| guard.begin_request());
         let js = build_native_action_dispatch_js("quit-requested");
         if win.eval(&js).is_ok() {
+            if let Some(pending_id) = request_id {
+                let app_handle = app.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(QUIT_ACK_TIMEOUT_MS));
+                    let already_quitting = app_handle
+                        .try_state::<DesktopState>()
+                        .is_some_and(|s| s.is_quitting.load(Ordering::SeqCst));
+                    let should_fallback = app_handle
+                        .try_state::<QuitGuardState>()
+                        .is_some_and(|g| g.should_trigger_fallback(pending_id, already_quitting));
+                    if should_fallback {
+                        let already_started_exit = app_handle
+                            .try_state::<DesktopState>()
+                            .is_some_and(|s| s.is_quitting.swap(true, Ordering::SeqCst));
+                        if !already_started_exit {
+                            if let Some(guard) = app_handle.try_state::<QuitGuardState>() {
+                                guard.ack();
+                            }
+                            app_handle.exit(0);
+                        }
+                    }
+                });
+            }
             return;
         }
+    }
+    if let Some(guard) = app.try_state::<QuitGuardState>() {
+        guard.ack();
     }
     if let Some(state) = app.try_state::<DesktopState>() {
         state.is_quitting.store(true, Ordering::SeqCst);
@@ -1984,6 +2097,7 @@ fn dispatch_app_menu_event(app: &AppHandle, id: &str) {
         "app:reload_data" => emit_native_action(app, "reload-data"),
         "app:check_updates" => trigger_update_check(app),
         "app:show_main" => focus_main_window(app),
+        "app:quit" => request_app_quit(app),
         _ => {}
     }
 }
@@ -2032,6 +2146,7 @@ pub fn run() {
             is_quitting: AtomicBool::new(false),
             pending_update: Mutex::new(None),
         })
+        .manage(QuitGuardState::new())
         .invoke_handler(tauri::generate_handler![
             get_desktop_info,
             list_local_profiles,
@@ -2046,6 +2161,7 @@ pub fn run() {
             set_window_theme_chrome,
             register_inline_visual,
             unregister_inline_visual,
+            confirm_quit_ack,
             confirm_app_quit,
             set_window_title,
             set_badge_count,
@@ -3044,5 +3160,90 @@ mod tests {
                 bad
             );
         }
+    }
+
+    #[test]
+    fn quit_guard_state_tracks_generations_ack_and_stale_timers() {
+        let guard = QuitGuardState::new();
+        assert_eq!(guard.snapshot(), (0, false));
+        // Before any quit request, neither 0 nor arbitrary IDs may trigger fallback
+        assert!(!guard.should_trigger_fallback(0, false));
+        assert!(!guard.should_trigger_fallback(1, false));
+
+        // Begin request #1: unacked request should trigger fallback unless already quitting
+        let id1 = guard.begin_request();
+        assert_eq!(id1, 1);
+        assert_eq!(guard.snapshot(), (1, false));
+        assert!(guard.should_trigger_fallback(id1, false));
+        assert!(!guard.should_trigger_fallback(id1, true));
+
+        // Frontend ACK suppresses fallback so user can review unsaved-draft dialog
+        guard.ack();
+        assert_eq!(guard.snapshot(), (1, true));
+        assert!(!guard.should_trigger_fallback(id1, false));
+
+        // Subsequent quit request resets acked = false and invalidates stale id1 watchdog
+        let id2 = guard.begin_request();
+        assert_eq!(id2, 2);
+        assert_eq!(guard.snapshot(), (2, false));
+        assert!(!guard.should_trigger_fallback(id1, false));
+        assert!(guard.should_trigger_fallback(id2, false));
+        assert!(!guard.should_trigger_fallback(id2, true));
+
+        // Confirming/acking id2 suppresses fallback for id2 as well
+        guard.ack();
+        assert_eq!(guard.snapshot(), (2, true));
+        assert!(!guard.should_trigger_fallback(id2, false));
+        assert!(!guard.should_trigger_fallback(id1, false));
+    }
+
+    #[test]
+    fn quit_guard_state_is_thread_safe_across_watchdog_and_ack() {
+        use std::sync::{mpsc, Arc};
+
+        let guard = Arc::new(QuitGuardState::new());
+
+        // Case 1: unacked request triggers fallback on watchdog thread
+        let id1 = guard.begin_request();
+        let g1 = Arc::clone(&guard);
+        let fallback_1 = std::thread::spawn(move || g1.should_trigger_fallback(id1, false))
+            .join()
+            .expect("watchdog thread should join cleanly");
+        assert!(fallback_1);
+
+        // Case 2: ACK sent before watchdog evaluates suppresses fallback
+        let (tx_ready, rx_ready) = mpsc::channel();
+        let (tx_go, rx_go) = mpsc::channel();
+        let g2 = Arc::clone(&guard);
+        let handle_ack = std::thread::spawn(move || {
+            tx_ready.send(()).unwrap();
+            rx_go.recv().unwrap();
+            g2.should_trigger_fallback(id1, false)
+        });
+        rx_ready.recv().unwrap();
+        guard.ack();
+        tx_go.send(()).unwrap();
+        assert!(!handle_ack.join().expect("ack watchdog thread should join"));
+
+        // Case 3: superseded generation ignores stale earlier timer while newer request stays active
+        let stale_id = guard.begin_request();
+        let (tx_stale_go, rx_stale_go) = mpsc::channel();
+        let g3 = Arc::clone(&guard);
+        let handle_stale = std::thread::spawn(move || {
+            rx_stale_go.recv().unwrap();
+            g3.should_trigger_fallback(stale_id, false)
+        });
+        let fresh_id = guard.begin_request();
+        assert!(fresh_id > stale_id);
+        tx_stale_go.send(()).unwrap();
+        assert!(!handle_stale
+            .join()
+            .expect("stale watchdog thread should join"));
+        assert!(guard.should_trigger_fallback(fresh_id, false));
+    }
+
+    #[test]
+    fn quit_guard_watchdog_timeout_is_1500ms() {
+        assert_eq!(QUIT_ACK_TIMEOUT_MS, 1_500);
     }
 }

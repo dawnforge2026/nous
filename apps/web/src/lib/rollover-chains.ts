@@ -118,6 +118,7 @@ export function getSessionStatusMeta(status?: string | null): SessionStatusMeta 
 
 export interface RolloverChainableSession {
   id: string;
+  status?: string;
   rolledOverTo?: string | null;
   logicalLaneId?: string | null;
   updatedAt?: number;
@@ -344,6 +345,19 @@ export function foldRolloverChains<T extends RolloverChainableSession>(
 
   chains.sort((a, b) => a.orderIndex - b.orderIndex);
   return chains.map((item) => item.chain);
+}
+
+/**
+ * Excludes orphaned rollover predecessors (`status === "closed" && Boolean(rolledOverTo)`)
+ * whose successor segment is absent from an active session list (e.g. tail archived/deleted),
+ * preventing old generations `S1..S(k-1)` from resurrecting as zombie sessions (FE-P1-5).
+ */
+export function filterActiveFoldedChains<T extends RolloverChainableSession>(
+  chains: readonly FoldedSessionChain<T>[],
+): FoldedSessionChain<T>[] {
+  return chains.filter(
+    (chain) => !(chain.latest.status === "closed" && Boolean(chain.latest.rolledOverTo?.trim())),
+  );
 }
 
 // =========================================================================
@@ -743,48 +757,98 @@ export interface ExtractedQuickReplyOptions {
   options: string[];
 }
 
-const OPTIONS_DIRECTIVE_RE = /\[OPTIONS\s*[:：]\s*([^\]\r\n]+)\]/gi;
+const MAX_QUICK_REPLY_OPTION_LENGTH = 80;
+const STANDALONE_OPTIONS_LINE_RE = /^\[OPTIONS\s*[:：]\s*([^\]\r\n]+)\]$/i;
 
 /**
- * Extracts `[OPTIONS: A | B | C]` quick-reply directives from assistant Markdown
- * (ignoring anything inside fenced code blocks) and returns both the cleaned Markdown
- * and the deduplicated list of clickable option labels.
+ * Extracts `[OPTIONS: A | B | C]` quick-reply directives strictly from the last non-empty
+ * standalone line of assistant Markdown (after trimming trailing whitespace).
+ * - Ignores anything inside fenced code blocks (both ```` ``` ```` and `~~~`, including unclosed fences).
+ * - Ignores directives wrapped in inline backticks (`` `[OPTIONS: ...]` ``) or mixed with prose.
+ * - Rejects parsing completely if any individual option exceeds 80 characters.
  */
 export function extractQuickReplyOptions(markdown: string): ExtractedQuickReplyOptions {
   if (!markdown || !/\[OPTIONS\s*[:：]/i.test(markdown)) {
     return { cleanedMarkdown: markdown, options: [] };
   }
 
-  // Split by fenced code blocks so `[OPTIONS: ...]` inside code examples is never touched.
-  const parts = markdown.split(/(```[\s\S]*?```)/g);
-  const collected: string[] = [];
-  const seen = new Set<string>();
+  const rawLines = markdown.split(/\r?\n/);
+  let lastNonEmptyIdx = -1;
+  for (let i = rawLines.length - 1; i >= 0; i--) {
+    if (rawLines[i]!.trim().length > 0) {
+      lastNonEmptyIdx = i;
+      break;
+    }
+  }
+  if (lastNonEmptyIdx < 0) {
+    return { cleanedMarkdown: markdown, options: [] };
+  }
 
-  const cleanedParts = parts.map((part, idx) => {
-    // Odd indices are fenced code blocks
-    if (idx % 2 === 1) return part;
-    return part.replace(OPTIONS_DIRECTIVE_RE, (fullMatch, inner: string) => {
-      const candidates = inner
-        .split(/[|｜]/)
-        .map((item) => item.trim())
-        .filter((item) => item.length > 0);
-      if (candidates.length === 0) return fullMatch;
-      for (const opt of candidates) {
-        if (!seen.has(opt) && collected.length < 12) {
-          seen.add(opt);
-          collected.push(opt);
+  // Track CommonMark fenced code blocks (``` and ~~~, including unclosed fences) up to lastNonEmptyIdx.
+  let openFenceChar: "`" | "~" | null = null;
+  let openFenceLen = 0;
+  for (let i = 0; i <= lastNonEmptyIdx; i++) {
+    const line = rawLines[i]!;
+    if (openFenceChar === null) {
+      const openMatch = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (openMatch) {
+        const marker = openMatch[1]!;
+        const info = openMatch[2] ?? "";
+        const ch = marker[0] as "`" | "~";
+        // Per CommonMark, backtick fence info strings cannot contain backticks (else inline code span).
+        if (ch === "~" || !info.includes("`")) {
+          openFenceChar = ch;
+          openFenceLen = marker.length;
+          if (i === lastNonEmptyIdx) {
+            return { cleanedMarkdown: markdown, options: [] };
+          }
+          continue;
         }
       }
-      return "";
-    });
-  });
+    } else {
+      if (i === lastNonEmptyIdx) {
+        return { cleanedMarkdown: markdown, options: [] };
+      }
+      const closeRe = new RegExp(`^[ \\t]{0,3}${openFenceChar}{${openFenceLen},}[ \\t]*$`);
+      if (closeRe.test(line)) {
+        openFenceChar = null;
+        openFenceLen = 0;
+      }
+    }
+  }
 
+  const lastLineTrimmed = rawLines[lastNonEmptyIdx]!.trim();
+  const standaloneMatch = STANDALONE_OPTIONS_LINE_RE.exec(lastLineTrimmed);
+  if (!standaloneMatch) {
+    return { cleanedMarkdown: markdown, options: [] };
+  }
+
+  const candidates = standaloneMatch[1]!
+    .split(/[|｜]/)
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  if (
+    candidates.length === 0 ||
+    candidates.some((opt) => opt.length > MAX_QUICK_REPLY_OPTION_LENGTH)
+  ) {
+    return { cleanedMarkdown: markdown, options: [] };
+  }
+
+  const collected: string[] = [];
+  const seen = new Set<string>();
+  for (const opt of candidates) {
+    if (!seen.has(opt) && collected.length < 12) {
+      seen.add(opt);
+      collected.push(opt);
+    }
+  }
   if (collected.length === 0) {
     return { cleanedMarkdown: markdown, options: [] };
   }
 
-  const cleanedMarkdown = cleanedParts
-    .join("")
+  const cleanedMarkdown = rawLines
+    .slice(0, lastNonEmptyIdx)
+    .join("\n")
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trimEnd();

@@ -114,6 +114,9 @@ export function narrowPermissionLevel(
 export function cleanSessionPreviewText(raw: string): string {
   if (!raw) return "";
   let s = raw.replace(/\r\n/g, "\n");
+  // Strip fenced inline visual blocks (closed and unclosed trailing) BEFORE generic cleanup
+  s = s.replace(/```\s*(?:nous-visual|html-visual)[^\n]*\n[\s\S]*?```/gi, "[可视化卡片]");
+  s = s.replace(/```\s*(?:nous-visual|html-visual)[\s\S]*$/gi, "[可视化卡片]");
   // Remove HTML comment payloads (e.g. <!-- OUTBOUND_DRAFT {...} -->)
   s = s.replace(/<!--[\s\S]*?-->/g, " ");
   // Remove machine card wrapper tags (`<card title="...">` / `</card>`)
@@ -152,7 +155,15 @@ export function cleanSessionPreviewText(raw: string): string {
     })
     .filter((line) => line.length > 0)
     .join("\n");
-  s = s.replace(/[`*_~]+/g, "");
+  // Word-boundary-safe inline markdown cleanup: strip backticks and paired emphasis markers
+  // while strictly preserving intra-word underscores (e.g. feature_build_1a2b3c) and path tildes (~/.local/bin/nous).
+  s = s.replace(/`+/g, "");
+  s = s.replace(/\*\*\*([^*\n]+)\*\*\*/g, "$1");
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "$1");
+  s = s.replace(/\*(?!\s)([^*\n]+?)(?<!\s)\*/g, "$1");
+  s = s.replace(/~~([^~\n]+)~~/g, "$1");
+  s = s.replace(/(?<!\w)__([^_\n]+)__(?!\w)/g, "$1");
+  s = s.replace(/(?<!\w)_([^_\n]+)_(?!\w)/g, "$1");
   return s.replace(/[ \t]+/g, " ").trim();
 }
 
@@ -452,6 +463,7 @@ export interface NodeRecord {
   cpuLoadPct?: number | null;
   memoryUsedMb?: number | null;
   agentVersion?: string | null;
+  offlineDismissedAt?: number | null;
 }
 
 export interface BotRecord {
@@ -590,6 +602,10 @@ function escapeSqlLike(value: string): string {
   return value.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
 }
 
+function sanitizeSearchQuery(raw: string): string {
+  return raw.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "").trim();
+}
+
 function computePercentile(sortedAsc: number[], p: number): number {
   if (sortedAsc.length === 0) return 0;
   if (sortedAsc.length === 1) return sortedAsc[0]!;
@@ -650,9 +666,9 @@ export class CoreOrchestrator {
       .prepare(
         `INSERT INTO nodes (
            id, name, platform, arch, public_key, status, capabilities, allowed_roots,
-           last_heartbeat, cpu_load_pct, memory_used_mb, agent_version, meta_json
+           last_heartbeat, cpu_load_pct, memory_used_mb, agent_version, offline_dismissed_at, meta_json
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '{}')
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            platform = excluded.platform,
@@ -664,7 +680,8 @@ export class CoreOrchestrator {
            last_heartbeat = excluded.last_heartbeat,
            cpu_load_pct = COALESCE(excluded.cpu_load_pct, nodes.cpu_load_pct),
            memory_used_mb = COALESCE(excluded.memory_used_mb, nodes.memory_used_mb),
-           agent_version = COALESCE(excluded.agent_version, nodes.agent_version)`,
+           agent_version = COALESCE(excluded.agent_version, nodes.agent_version),
+           offline_dismissed_at = CASE WHEN excluded.status = 'online' THEN NULL ELSE nodes.offline_dismissed_at END`,
       )
       .run(
         params.id,
@@ -687,7 +704,7 @@ export class CoreOrchestrator {
     const row = this.coreDb.db
       .prepare(
         `SELECT id, name, platform, arch, public_key, status, capabilities, allowed_roots,
-                last_heartbeat, cpu_load_pct, memory_used_mb, agent_version
+                last_heartbeat, cpu_load_pct, memory_used_mb, agent_version, offline_dismissed_at
          FROM nodes WHERE id = ?`,
       )
       .get(nodeId) as
@@ -704,6 +721,7 @@ export class CoreOrchestrator {
           cpu_load_pct: number | null;
           memory_used_mb: number | null;
           agent_version: string | null;
+          offline_dismissed_at: number | null;
         }
       | undefined;
     if (!row) return null;
@@ -721,12 +739,49 @@ export class CoreOrchestrator {
       memoryUsedMb:
         row.memory_used_mb !== null && row.memory_used_mb !== undefined ? Number(row.memory_used_mb) : null,
       agentVersion: row.agent_version ?? null,
+      offlineDismissedAt:
+        row.offline_dismissed_at !== null && row.offline_dismissed_at !== undefined
+          ? Number(row.offline_dismissed_at)
+          : null,
     };
   }
 
   public listNodes(): NodeRecord[] {
     const rows = this.coreDb.db.prepare("SELECT id FROM nodes ORDER BY id").all() as Array<{ id: string }>;
     return rows.map((r) => this.getNode(r.id)!);
+  }
+
+  /**
+   * Lists non-online nodes that have NOT been dismissed from the Needs You inbox.
+   * Once a dismissed node reconnects online (`status = 'online'`), its dismissal clears automatically
+   * so any future offline transition will surface again.
+   */
+  public listOfflineNodesForInbox(): NodeRecord[] {
+    const rows = this.coreDb.db
+      .prepare("SELECT id FROM nodes WHERE status != 'online' AND offline_dismissed_at IS NULL ORDER BY id")
+      .all() as Array<{ id: string }>;
+    return rows.map((r) => this.getNode(r.id)!);
+  }
+
+  /**
+   * Dismisses an offline/draining node from the Needs You inbox until it transitions back online
+   * and later goes offline again.
+   */
+  public dismissOfflineNode(nodeId: string, now = Date.now()): { nodeId: string; dismissedAt: number } {
+    const existing = this.getNode(nodeId);
+    if (!existing) {
+      throw new GuardrailError("NODE_NOT_FOUND", `Unknown node: "${nodeId}"`);
+    }
+    if (existing.status === "online") {
+      throw new GuardrailError(
+        "NODE_ONLINE",
+        `Cannot dismiss online node "${nodeId}"; only offline nodes can be dismissed`,
+      );
+    }
+    this.coreDb.db
+      .prepare("UPDATE nodes SET offline_dismissed_at = ? WHERE id = ?")
+      .run(now, nodeId);
+    return { nodeId: existing.id, dismissedAt: now };
   }
 
   public markNodeOffline(nodeId: string): void {
@@ -767,7 +822,8 @@ export class CoreOrchestrator {
            last_heartbeat = ?,
            cpu_load_pct = COALESCE(?, cpu_load_pct),
            memory_used_mb = COALESCE(?, memory_used_mb),
-           agent_version = COALESCE(?, agent_version)
+           agent_version = COALESCE(?, agent_version),
+           offline_dismissed_at = NULL
          WHERE id = ?`,
       )
       .run(now, cpuLoadPct, memoryUsedMb, agentVersion, nodeId);
@@ -2059,7 +2115,7 @@ export class CoreOrchestrator {
     query: string,
     opts?: { limit?: number; status?: "active" | "archived" | "all" },
   ): WorkstreamSearchHit[] {
-    const trimmed = query.trim();
+    const trimmed = sanitizeSearchQuery(query);
     if (!trimmed) return [];
     const tokens = [...new Set(trimmed.split(/\s+/).filter(Boolean))].slice(0, 16);
     if (tokens.length === 0) return [];
@@ -2094,64 +2150,7 @@ export class CoreOrchestrator {
       rank: number;
     };
 
-    const useFts = tokens.every((tok) => [...tok].length >= 3);
-    let wsRows: RawWsSearchRow[];
-    let docRows: RawWsDocSearchRow[];
-
-    if (useFts) {
-      const ftsQuery = tokens.map((tok) => `"${tok.replaceAll('"', '""')}"`).join(" AND ");
-      if (statusFilter) {
-        wsRows = this.coreDb.db
-          .prepare(
-            `SELECT w.id, w.title, w.status, w.phase, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
-                    bm25(workstream_fts) AS rank
-             FROM workstream_fts
-             JOIN workstreams w ON w.id = workstream_fts.workstream_id
-             WHERE workstream_fts MATCH ? AND w.status = ?
-             ORDER BY bm25(workstream_fts) ASC, w.updated_at DESC
-             LIMIT ?`,
-          )
-          .all(ftsQuery, statusFilter, fetchLimit) as RawWsSearchRow[];
-        docRows = this.coreDb.db
-          .prepare(
-            `SELECT w.id, w.title, w.status, w.phase, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
-                    d.slug AS doc_slug, d.title AS doc_title, d.content_md AS doc_content_md,
-                    bm25(workstream_docs_fts) AS rank
-             FROM workstream_docs_fts
-             JOIN workstream_docs d ON d.id = workstream_docs_fts.doc_id
-             JOIN workstreams w ON w.id = d.workstream_id
-             WHERE workstream_docs_fts MATCH ? AND w.status = ?
-             ORDER BY bm25(workstream_docs_fts) ASC, d.updated_at DESC
-             LIMIT ?`,
-          )
-          .all(ftsQuery, statusFilter, fetchLimit) as RawWsDocSearchRow[];
-      } else {
-        wsRows = this.coreDb.db
-          .prepare(
-            `SELECT w.id, w.title, w.status, w.phase, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
-                    bm25(workstream_fts) AS rank
-             FROM workstream_fts
-             JOIN workstreams w ON w.id = workstream_fts.workstream_id
-             WHERE workstream_fts MATCH ?
-             ORDER BY bm25(workstream_fts) ASC, w.updated_at DESC
-             LIMIT ?`,
-          )
-          .all(ftsQuery, fetchLimit) as RawWsSearchRow[];
-        docRows = this.coreDb.db
-          .prepare(
-            `SELECT w.id, w.title, w.status, w.phase, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
-                    d.slug AS doc_slug, d.title AS doc_title, d.content_md AS doc_content_md,
-                    bm25(workstream_docs_fts) AS rank
-             FROM workstream_docs_fts
-             JOIN workstream_docs d ON d.id = workstream_docs_fts.doc_id
-             JOIN workstreams w ON w.id = d.workstream_id
-             WHERE workstream_docs_fts MATCH ?
-             ORDER BY bm25(workstream_docs_fts) ASC, d.updated_at DESC
-             LIMIT ?`,
-          )
-          .all(ftsQuery, fetchLimit) as RawWsDocSearchRow[];
-      }
-    } else {
+    const runLikeSearch = (): { wsRows: RawWsSearchRow[]; docRows: RawWsDocSearchRow[] } => {
       const wsWhereParts: string[] = [];
       const wsArgs: Array<string | number> = [];
       for (const tok of tokens) {
@@ -2166,7 +2165,7 @@ export class CoreOrchestrator {
         wsArgs.push(statusFilter);
       }
       wsArgs.push(fetchLimit);
-      wsRows = this.coreDb.db
+      const fallbackWsRows = this.coreDb.db
         .prepare(
           `SELECT w.id, w.title, w.status, w.phase, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
                   -1.0 AS rank
@@ -2191,7 +2190,7 @@ export class CoreOrchestrator {
         docArgs.push(statusFilter);
       }
       docArgs.push(fetchLimit);
-      docRows = this.coreDb.db
+      const fallbackDocRows = this.coreDb.db
         .prepare(
           `SELECT w.id, w.title, w.status, w.phase, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
                   d.slug AS doc_slug, d.title AS doc_title, d.content_md AS doc_content_md,
@@ -2203,6 +2202,79 @@ export class CoreOrchestrator {
            LIMIT ?`,
         )
         .all(...docArgs) as RawWsDocSearchRow[];
+
+      return { wsRows: fallbackWsRows, docRows: fallbackDocRows };
+    };
+
+    const useFts = tokens.every((tok) => [...tok].length >= 3);
+    let wsRows: RawWsSearchRow[] = [];
+    let docRows: RawWsDocSearchRow[] = [];
+    let ftsSucceeded = false;
+
+    if (useFts) {
+      try {
+        const ftsQuery = tokens.map((tok) => `"${tok.replaceAll('"', '""')}"`).join(" AND ");
+        if (statusFilter) {
+          wsRows = this.coreDb.db
+            .prepare(
+              `SELECT w.id, w.title, w.status, w.phase, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
+                      bm25(workstream_fts) AS rank
+               FROM workstream_fts
+               JOIN workstreams w ON w.id = workstream_fts.workstream_id
+               WHERE workstream_fts MATCH ? AND w.status = ?
+               ORDER BY bm25(workstream_fts) ASC, w.updated_at DESC
+               LIMIT ?`,
+            )
+            .all(ftsQuery, statusFilter, fetchLimit) as RawWsSearchRow[];
+          docRows = this.coreDb.db
+            .prepare(
+              `SELECT w.id, w.title, w.status, w.phase, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
+                      d.slug AS doc_slug, d.title AS doc_title, d.content_md AS doc_content_md,
+                      bm25(workstream_docs_fts) AS rank
+               FROM workstream_docs_fts
+               JOIN workstream_docs d ON d.id = workstream_docs_fts.doc_id
+               JOIN workstreams w ON w.id = d.workstream_id
+               WHERE workstream_docs_fts MATCH ? AND w.status = ?
+               ORDER BY bm25(workstream_docs_fts) ASC, d.updated_at DESC
+               LIMIT ?`,
+            )
+            .all(ftsQuery, statusFilter, fetchLimit) as RawWsDocSearchRow[];
+        } else {
+          wsRows = this.coreDb.db
+            .prepare(
+              `SELECT w.id, w.title, w.status, w.phase, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
+                      bm25(workstream_fts) AS rank
+               FROM workstream_fts
+               JOIN workstreams w ON w.id = workstream_fts.workstream_id
+               WHERE workstream_fts MATCH ?
+               ORDER BY bm25(workstream_fts) ASC, w.updated_at DESC
+               LIMIT ?`,
+            )
+            .all(ftsQuery, fetchLimit) as RawWsSearchRow[];
+          docRows = this.coreDb.db
+            .prepare(
+              `SELECT w.id, w.title, w.status, w.phase, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
+                      d.slug AS doc_slug, d.title AS doc_title, d.content_md AS doc_content_md,
+                      bm25(workstream_docs_fts) AS rank
+               FROM workstream_docs_fts
+               JOIN workstream_docs d ON d.id = workstream_docs_fts.doc_id
+               JOIN workstreams w ON w.id = d.workstream_id
+               WHERE workstream_docs_fts MATCH ?
+               ORDER BY bm25(workstream_docs_fts) ASC, d.updated_at DESC
+               LIMIT ?`,
+            )
+            .all(ftsQuery, fetchLimit) as RawWsDocSearchRow[];
+        }
+        ftsSucceeded = true;
+      } catch {
+        ftsSucceeded = false;
+      }
+    }
+
+    if (!ftsSucceeded) {
+      const fallback = runLikeSearch();
+      wsRows = fallback.wsRows;
+      docRows = fallback.docRows;
     }
 
     const countTokenHits = (text: string): number => {
@@ -2704,8 +2776,11 @@ export class CoreOrchestrator {
   }
 
   /**
-   * Binds a session (or its entire `root_session_id` delegation/rollover tree when `includeSubtree: true`)
-   * to a workstream (or unbinds when `workstreamId === null`).
+   * Binds a session (or its subtree when `includeSubtree: true`) to a workstream
+   * (or unbinds when `workstreamId === null`).
+   * - When `sessionId === existing.rootSessionId`, `includeSubtree: true` covers the entire `root_session_id` tree.
+   * - When `sessionId !== existing.rootSessionId` (non-root), `includeSubtree: true` covers ONLY `sessionId`
+   *   and its descendants (`collectDescendantSessionIds([sessionId])`), never touching parent or sibling sessions.
    */
   public bindSessionToWorkstream(
     sessionId: string,
@@ -2736,15 +2811,33 @@ export class CoreOrchestrator {
     const updatedSessionIds: string[] = [];
     const now = Date.now();
     this.coreDb.transaction(() => {
-      const targetRows: Array<{ id: string; worktree_id: string | null }> = opts?.includeSubtree
-        ? (this.coreDb.db
+      let targetRows: Array<{ id: string; worktree_id: string | null }>;
+      if (opts?.includeSubtree) {
+        if (existing.id === existing.rootSessionId) {
+          targetRows = this.coreDb.db
             .prepare(
               `SELECT id, worktree_id FROM sessions
                WHERE root_session_id = ?
                ORDER BY created_at ASC`,
             )
-            .all(existing.rootSessionId) as Array<{ id: string; worktree_id: string | null }>)
-        : [{ id: existing.id, worktree_id: existing.worktreeId }];
+            .all(existing.rootSessionId) as Array<{ id: string; worktree_id: string | null }>;
+        } else {
+          const descendantIds = this.collectDescendantSessionIds([existing.id]);
+          const placeholders = descendantIds.map(() => "?").join(", ");
+          targetRows =
+            descendantIds.length > 0
+              ? (this.coreDb.db
+                  .prepare(
+                    `SELECT id, worktree_id FROM sessions
+                     WHERE id IN (${placeholders})
+                     ORDER BY created_at ASC`,
+                  )
+                  .all(...descendantIds) as Array<{ id: string; worktree_id: string | null }>)
+              : [{ id: existing.id, worktree_id: existing.worktreeId }];
+        }
+      } else {
+        targetRows = [{ id: existing.id, worktree_id: existing.worktreeId }];
+      }
 
       const updSession = this.coreDb.db.prepare(
         "UPDATE sessions SET workstream_id = ?, updated_at = ? WHERE id = ?",
@@ -2806,6 +2899,9 @@ export class CoreOrchestrator {
     const delBatches = this.coreDb.db.prepare("DELETE FROM delegation_batches WHERE parent_session_id = ?");
     const clearArtifacts = this.coreDb.db.prepare("UPDATE artifacts SET session_id = NULL WHERE session_id = ?");
     const clearCron = this.coreDb.db.prepare("UPDATE cron_jobs SET session_id = NULL WHERE session_id = ?");
+    const clearRolledOverTo = this.coreDb.db.prepare(
+      "UPDATE sessions SET rolled_over_to = NULL WHERE rolled_over_to = ?",
+    );
     const delSession = this.coreDb.db.prepare("DELETE FROM sessions WHERE id = ?");
 
     for (const id of sessionIds) {
@@ -2818,6 +2914,7 @@ export class CoreOrchestrator {
       delBatches.run(id);
       clearArtifacts.run(id);
       clearCron.run(id);
+      clearRolledOverTo.run(id);
     }
     for (const id of sessionIds) {
       delSession.run(id);
@@ -3570,6 +3667,7 @@ export class CoreOrchestrator {
     successor: SessionRecord;
     brief: string;
     event: DurableEventBroadcast;
+    carriedPlanEvent?: DurableEventBroadcast;
     newRootSessionId?: string;
   } {
     const { initialSess, reason, newRoot, now, precomputedBrief } = params;
@@ -3580,8 +3678,12 @@ export class CoreOrchestrator {
       const unfinished = initialSess.latestPlan.entries.filter((entry) => entry.status !== "completed");
       if (unfinished.length > 0) {
         carriedPlan = {
-          ...(initialSess.latestPlan.planId ? { planId: initialSess.latestPlan.planId } : {}),
-          entries: unfinished.map((entry) => ({ ...entry })),
+          ...(initialSess.latestPlan.planId ? { planId: initialSess.latestPlan.planId.slice(0, 128) } : {}),
+          entries: unfinished.slice(0, 64).map((entry) => ({
+            ...entry,
+            content: entry.content.slice(0, 512),
+            ...(entry.activeForm ? { activeForm: entry.activeForm.slice(0, 256) } : {}),
+          })),
           source: initialSess.latestPlan.source,
           turnIndex: 0,
           updatedAt: now,
@@ -3642,6 +3744,25 @@ export class CoreOrchestrator {
         now,
         now,
       );
+
+    // Record carriedPlan durably at turn_index = 0 so rolling back to Turn 0 restores it instead of null
+    let carriedPlanEvent: DurableEventBroadcast | undefined;
+    if (carriedPlan) {
+      carriedPlanEvent = this.appendEventInTx(
+        nextSessionId,
+        0,
+        1,
+        "plan_update",
+        {
+          type: "plan_update",
+          ...(carriedPlan.planId ? { planId: carriedPlan.planId } : {}),
+          entries: carriedPlan.entries,
+          source: carriedPlan.source,
+          snapshot: carriedPlan,
+        },
+        now,
+      );
+    }
 
     // Migrate channel_bindings atomically from old session to successor session
     this.coreDb.db
@@ -3735,6 +3856,7 @@ export class CoreOrchestrator {
       successor: this.getSession(nextSessionId)!,
       brief,
       event,
+      ...(carriedPlanEvent ? { carriedPlanEvent } : {}),
       ...(newRoot ? { newRootSessionId: nextSessionId } : {}),
     };
   }
@@ -3861,6 +3983,7 @@ export class CoreOrchestrator {
           precomputedBrief: params.precomputedContinuityBrief,
         });
         published.push(rolled.event);
+        if (rolled.carriedPlanEvent) published.push(rolled.carriedPlanEvent);
         activeSess = rolled.successor;
         rolledOverFrom = initialSess.id;
         rolloverReason = reason;
@@ -3899,6 +4022,7 @@ export class CoreOrchestrator {
             precomputedBrief: params.precomputedContinuityBrief,
           });
           published.push(rolled.event);
+          if (rolled.carriedPlanEvent) published.push(rolled.carriedPlanEvent);
           activeSess = rolled.successor;
           rolledOverFrom = initialSess.id;
           rolloverReason = reason;
@@ -4319,18 +4443,22 @@ export class CoreOrchestrator {
             typeof ev.markdown === "string" && ev.markdown.trim().length > 0
               ? ev.markdown.slice(0, 16_384)
               : undefined;
+          const normalizedPlanId =
+            typeof ev.planId === "string" && ev.planId.trim().length > 0
+              ? ev.planId.trim().slice(0, 128)
+              : undefined;
           const normalizedEntries = ev.entries.slice(0, 64).map((entry) => ({
-            content: entry.content,
+            content: entry.content.slice(0, 512),
             status: entry.status,
             priority: entry.priority ?? "medium",
-            ...(entry.activeForm ? { activeForm: entry.activeForm } : {}),
+            ...(entry.activeForm ? { activeForm: entry.activeForm.slice(0, 256) } : {}),
           }));
           const source = ev.source ?? "acp";
           const shouldClear = ev.removed === true || (normalizedEntries.length === 0 && !trimmedMarkdown);
           const snapshot: SessionPlanSnapshot | null = shouldClear
             ? null
             : {
-                ...(ev.planId ? { planId: ev.planId } : {}),
+                ...(normalizedPlanId ? { planId: normalizedPlanId } : {}),
                 entries: normalizedEntries,
                 ...(trimmedMarkdown ? { markdown: trimmedMarkdown } : {}),
                 source,
@@ -4348,6 +4476,7 @@ export class CoreOrchestrator {
               "plan_update",
               {
                 ...ev,
+                ...(normalizedPlanId ? { planId: normalizedPlanId } : {}),
                 entries: normalizedEntries,
                 ...(trimmedMarkdown ? { markdown: trimmedMarkdown } : {}),
                 source,
@@ -4362,7 +4491,11 @@ export class CoreOrchestrator {
         case "done": {
           const checkpointWorktreePath = params.worktreePath ?? locked.worktreePath ?? undefined;
           const needsCheckpoint = Boolean(checkpointWorktreePath);
-          const nextStatus: SessionStatus = needsCheckpoint ? "checkpointing" : "idle";
+          const nextStatus: SessionStatus = needsCheckpoint
+            ? "checkpointing"
+            : locked.archived
+              ? "closed"
+              : "idle";
           const nextJobState = needsCheckpoint ? "checkpointing" : "succeeded";
 
           this.coreDb.db
@@ -4422,7 +4555,12 @@ export class CoreOrchestrator {
 
         case "checkpoint":
           this.coreDb.db
-            .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ? AND status = 'checkpointing'")
+            .prepare(
+              `UPDATE sessions
+               SET status = CASE WHEN archived = 1 THEN 'closed' ELSE 'idle' END,
+                   updated_at = ?
+               WHERE id = ? AND status = 'checkpointing'`,
+            )
             .run(now, locked.id);
           this.coreDb.db
             .prepare("UPDATE jobs SET state = 'succeeded', finished_at = ? WHERE run_id = ? AND state = 'checkpointing'")
@@ -4434,7 +4572,12 @@ export class CoreOrchestrator {
 
         case "error":
           this.coreDb.db
-            .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?")
+            .prepare(
+              `UPDATE sessions
+               SET status = CASE WHEN archived = 1 THEN 'closed' ELSE 'idle' END,
+                   updated_at = ?
+               WHERE id = ?`,
+            )
             .run(now, locked.id);
           this.liveStepUsageBySession.delete(locked.id);
           this.coreDb.db
@@ -4716,6 +4859,52 @@ export class CoreOrchestrator {
         }
       }
 
+      // Restore last_turn_input_tokens, last_turn_context_tokens, and peak_context_tokens
+      // from the last non-superseded usage event at or before targetTurn (resetting to 0 if none, e.g. Turn 0).
+      const lastUsageRow = this.coreDb.db
+        .prepare(
+          `SELECT payload_json
+           FROM session_events
+           WHERE session_id = ? AND turn_index <= ? AND superseded = 0 AND kind = 'usage'
+           ORDER BY seq DESC LIMIT 1`,
+        )
+        .get(sess.id, params.targetTurn) as { payload_json: string } | undefined;
+
+      let restoredInputTokens = 0;
+      let restoredContextTokens = 0;
+      if (lastUsageRow) {
+        try {
+          const p = JSON.parse(lastUsageRow.payload_json) as {
+            peakContextTokens?: unknown;
+            inputTokens?: unknown;
+            cachedTokens?: unknown;
+            outputTokens?: unknown;
+          };
+          const rawInput =
+            typeof p.inputTokens === "number" && Number.isFinite(p.inputTokens)
+              ? Math.max(0, Math.trunc(p.inputTokens))
+              : 0;
+          const cached =
+            typeof p.cachedTokens === "number" && Number.isFinite(p.cachedTokens)
+              ? Math.max(0, Math.trunc(p.cachedTokens))
+              : 0;
+          const output =
+            typeof p.outputTokens === "number" && Number.isFinite(p.outputTokens)
+              ? Math.max(0, Math.trunc(p.outputTokens))
+              : 0;
+          const effectiveInput = cached > rawInput ? rawInput + cached : rawInput;
+          restoredInputTokens = effectiveInput;
+          if (typeof p.peakContextTokens === "number" && Number.isFinite(p.peakContextTokens)) {
+            restoredContextTokens = Math.max(0, Math.trunc(p.peakContextTokens));
+          } else {
+            restoredContextTokens = Math.max(0, Math.trunc(Math.max(0, effectiveInput - cached) + output));
+          }
+        } catch {
+          restoredInputTokens = 0;
+          restoredContextTokens = 0;
+        }
+      }
+
       this.coreDb.db
         .prepare(
           `UPDATE sessions SET
@@ -4724,8 +4913,9 @@ export class CoreOrchestrator {
              status = 'idle',
              native_session_ref = CASE WHEN ? THEN native_session_ref ELSE NULL END,
              latest_plan_json = ?,
-             last_turn_context_tokens = NULL,
-             peak_context_tokens = 0,
+             last_turn_input_tokens = ?,
+             last_turn_context_tokens = ?,
+             peak_context_tokens = ?,
              updated_at = ?
            WHERE id = ?`,
         )
@@ -4734,6 +4924,9 @@ export class CoreOrchestrator {
           nextGen,
           params.supportsNativeRollback ? 1 : 0,
           restoredPlanJson,
+          restoredInputTokens,
+          restoredContextTokens,
+          restoredContextTokens,
           now,
           sess.id,
         );
@@ -5191,13 +5384,10 @@ export class CoreOrchestrator {
     return `${prefix}${slice}${suffix}`;
   }
 
-  private buildFallbackSnippet(content: string, needle: string, radius = 60): string {
-    return this.buildBoundaryAwareSnippet(content, needle ? [needle] : [], radius);
-  }
-
   /**
-   * Bilingual Chinese + code search using SQLite FTS5 `snippet()` (trigram >=3 chars) with
-   * automatic LIKE fallback (1-2 chars), deduplicating by sessionId (keeping best match per session).
+   * Bilingual Chinese + code search using SQLite FTS5 (trigram >=3 chars) with automatic
+   * parameterized LIKE fallback (short queries or FTS5 syntax errors) and boundary-aware snippets,
+   * deduplicating by sessionId (keeping best match per session).
    */
   public searchHistory(
     query: string,
@@ -5209,7 +5399,7 @@ export class CoreOrchestrator {
       includeArchived?: boolean;
     },
   ): SessionSearchHit[] {
-    const trimmed = query.trim();
+    const trimmed = sanitizeSearchQuery(query);
     if (!trimmed) return [];
     const safeLimit = Math.max(1, Math.min(100, Math.trunc(limit) || 20));
     const fetchLimit = Math.max(safeLimit * 6, 100);
@@ -5220,7 +5410,6 @@ export class CoreOrchestrator {
       turn_index: number;
       role: string;
       content: string;
-      snippet: string | null;
       session_title: string | null;
     };
 
@@ -5243,44 +5432,49 @@ export class CoreOrchestrator {
     }
     const extraWhereSql = extraConditions.length > 0 ? ` AND ${extraConditions.join(" AND ")}` : "";
 
-    const rows: RawSearchRow[] =
-      trimmed.length >= 3
-        ? (this.coreDb.db
-            .prepare(
-              `SELECT session_fts.session_id, session_fts.bot_id, session_fts.turn_index,
-                      session_fts.role, session_fts.content,
-                      snippet(session_fts, 4, '<mark>', '</mark>', '…', 20) AS snippet,
-                      s.title AS session_title
-               FROM session_fts
-               JOIN sessions s ON s.id = session_fts.session_id
-               WHERE session_fts MATCH ?${extraWhereSql}
-               ORDER BY bm25(session_fts) ASC
-               LIMIT ?`,
-            )
-            .all(`"${trimmed.replaceAll('"', '""')}"`, ...extraParams, fetchLimit) as RawSearchRow[])
-        : (this.coreDb.db
-            .prepare(
-              `SELECT session_fts.session_id, session_fts.bot_id, session_fts.turn_index,
-                      session_fts.role, session_fts.content,
-                      NULL AS snippet,
-                      s.title AS session_title
-               FROM session_fts
-               JOIN sessions s ON s.id = session_fts.session_id
-               WHERE session_fts.content LIKE ? ESCAPE '\\'${extraWhereSql}
-               ORDER BY s.updated_at DESC
-               LIMIT ?`,
-            )
-            .all(`%${escapeSqlLike(trimmed)}%`, ...extraParams, fetchLimit) as RawSearchRow[]);
+    const runLikeSearch = (): RawSearchRow[] =>
+      this.coreDb.db
+        .prepare(
+          `SELECT session_fts.session_id, session_fts.bot_id, session_fts.turn_index,
+                  session_fts.role, session_fts.content,
+                  s.title AS session_title
+           FROM session_fts
+           JOIN sessions s ON s.id = session_fts.session_id
+           WHERE session_fts.content LIKE ? ESCAPE '\\'${extraWhereSql}
+           ORDER BY s.updated_at DESC
+           LIMIT ?`,
+        )
+        .all(`%${escapeSqlLike(trimmed)}%`, ...extraParams, fetchLimit) as RawSearchRow[];
 
+    let rows: RawSearchRow[];
+    if ([...trimmed].length >= 3) {
+      try {
+        rows = this.coreDb.db
+          .prepare(
+            `SELECT session_fts.session_id, session_fts.bot_id, session_fts.turn_index,
+                    session_fts.role, session_fts.content,
+                    s.title AS session_title
+             FROM session_fts
+             JOIN sessions s ON s.id = session_fts.session_id
+             WHERE session_fts MATCH ?${extraWhereSql}
+             ORDER BY bm25(session_fts) ASC
+             LIMIT ?`,
+          )
+          .all(`"${trimmed.replaceAll('"', '""')}"`, ...extraParams, fetchLimit) as RawSearchRow[];
+      } catch {
+        rows = runLikeSearch();
+      }
+    } else {
+      rows = runLikeSearch();
+    }
+
+    const snippetTokens = [trimmed, ...trimmed.split(/\s+/).filter(Boolean)].slice(0, 16);
     const deduped: SessionSearchHit[] = [];
     const seenSessions = new Set<string>();
     for (const r of rows) {
       if (seenSessions.has(r.session_id)) continue;
       seenSessions.add(r.session_id);
-      const rawSnippet =
-        typeof r.snippet === "string" && r.snippet.trim().length > 0
-          ? r.snippet.replace(/\s+/g, " ").trim()
-          : this.buildFallbackSnippet(r.content, trimmed);
+      const rawSnippet = this.buildBoundaryAwareSnippet(r.content, snippetTokens);
       deduped.push({
         sessionId: r.session_id,
         botId: r.bot_id,
@@ -5306,7 +5500,7 @@ export class CoreOrchestrator {
       includeArchived?: boolean;
     },
   ): SessionSearchHit[] {
-    return this.searchHistory(query, limit, opts);
+    return this.searchHistory(sanitizeSearchQuery(query), limit, opts);
   }
 
   /**
@@ -7528,7 +7722,12 @@ export class CoreOrchestrator {
               .get(sess.id);
             if (!otherActive) {
               this.coreDb.db
-                .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?")
+                .prepare(
+                  `UPDATE sessions
+                   SET status = CASE WHEN archived = 1 THEN 'closed' ELSE 'idle' END,
+                       updated_at = ?
+                   WHERE id = ?`,
+                )
                 .run(now, sess.id);
               this.liveStepUsageBySession.delete(sess.id);
             }
@@ -7557,7 +7756,12 @@ export class CoreOrchestrator {
               .run(now, row.run_id);
           }
           const unlockInfo = this.coreDb.db
-            .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ? AND status = 'checkpointing'")
+            .prepare(
+              `UPDATE sessions
+               SET status = CASE WHEN archived = 1 THEN 'closed' ELSE 'idle' END,
+                   updated_at = ?
+               WHERE id = ? AND status = 'checkpointing'`,
+            )
             .run(now, row.session_id);
           if (Number(unlockInfo.changes) > 0) {
             unlockedCheckpointSessionId = row.session_id;
@@ -7570,7 +7774,7 @@ export class CoreOrchestrator {
                 "job_state",
                 {
                   runId: row.run_id ?? undefined,
-                  state: "idle",
+                  state: sess?.status ?? "idle",
                   reason: "checkpoint_failed_unlocked",
                   error,
                 },
@@ -7683,7 +7887,12 @@ export class CoreOrchestrator {
                 .run(now, row.run_id);
             }
             const unlockInfo = this.coreDb.db
-              .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ? AND status = 'checkpointing'")
+              .prepare(
+                `UPDATE sessions
+                 SET status = CASE WHEN archived = 1 THEN 'closed' ELSE 'idle' END,
+                     updated_at = ?
+                 WHERE id = ? AND status = 'checkpointing'`,
+              )
               .run(now, row.session_id);
             if (Number(unlockInfo.changes) > 0) {
               unlockedCheckpointSessionIds.push(row.session_id);
@@ -7696,7 +7905,7 @@ export class CoreOrchestrator {
                   "job_state",
                   {
                     runId: row.run_id ?? undefined,
-                    state: "idle",
+                    state: sess?.status ?? "idle",
                     reason: "checkpoint_failed_unlocked",
                     error: deadMsg,
                   },

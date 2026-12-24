@@ -327,6 +327,21 @@ export async function confirmAppQuit(): Promise<void> {
 }
 
 /**
+ * Acknowledges receipt of a native `quit-requested` event so the Rust quit-guard
+ * watchdog does not force-exit while the unsaved-draft dialog is shown (DESKTOP-P1-1).
+ * No-op outside Tauri desktop.
+ */
+export async function confirmQuitAck(): Promise<void> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return;
+  try {
+    await internals.invoke("confirm_quit_ack");
+  } catch {
+    // Ignore if unavailable
+  }
+}
+
+/**
  * Updates the native OS window title (and falls back to `document.title` on Web).
  */
 export async function setWindowTitle(title: string): Promise<void> {
