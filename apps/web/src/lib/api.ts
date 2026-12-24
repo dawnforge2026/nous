@@ -208,6 +208,7 @@ export interface WorkstreamSearchHit {
   status: WorkstreamStatus;
   briefMd: string;
   closureSummary?: string | null;
+  snippet?: string;
   archivedAt?: number | null;
   updatedAt: number;
 }
@@ -809,12 +810,27 @@ export function parseUnifiedDiff(rawDiff: string): DiffLine[] {
   return result;
 }
 
+export interface AuthenticateHubSessionOptions {
+  /**
+   * Whether to persist the verified token into global in-memory/sessionStorage state.
+   * Defaults to `true`. Pass `false` when probing a candidate Hub so the active Hub's
+   * token is never overwritten before the switch succeeds.
+   */
+  persistToken?: boolean;
+}
+
 /**
  * Exchanges a Hub API token for an HttpOnly SameSite=Strict session cookie.
  * Keeps token in session memory only when talking cross-origin (e.g. Tauri desktop / dev server).
+ * Returns the resolved cross-origin Bearer token (or `null` for same-origin cookie sessions).
  */
-export async function authenticateHubSession(baseUrl: string, token: string): Promise<void> {
+export async function authenticateHubSession(
+  baseUrl: string,
+  token: string,
+  opts?: AuthenticateHubSessionOptions,
+): Promise<string | null> {
   const clean = token.trim();
+  const persistToken = opts?.persistToken ?? true;
   const res = await fetch(`${baseUrl.replace(/\/$/, "")}/api/v1/auth/session`, {
     method: "POST",
     credentials: "include",
@@ -827,11 +843,11 @@ export async function authenticateHubSession(baseUrl: string, token: string): Pr
       res.status === 401 ? "API Token 无效，请核对后重试" : `认证失败 (HTTP ${res.status})`,
     );
   }
-  if (isCrossOriginHub(baseUrl)) {
-    setHubApiToken(clean);
-  } else {
-    setHubApiToken(null);
+  const resolvedToken = isCrossOriginHub(baseUrl) ? clean : null;
+  if (persistToken) {
+    setHubApiToken(resolvedToken);
   }
+  return resolvedToken;
 }
 
 export async function logoutHubSession(baseUrl: string): Promise<void> {
@@ -879,20 +895,32 @@ export async function uploadArtifact(
   };
 }
 
+export interface HubFetchInit extends RequestInit {
+  /**
+   * Explicit Bearer token override for isolated cross-Hub probing.
+   * - `undefined`: uses the active global `getHubApiToken()`.
+   * - `null`: explicitly omits the `Authorization` header (never leaks global token).
+   * - `string`: sends this exact token verbatim without mutating global token state.
+   */
+  explicitToken?: string | null;
+}
+
 export async function hubFetch<T>(
   baseUrl: string,
   path: string,
-  init?: RequestInit,
+  init?: HubFetchInit,
 ): Promise<T> {
-  const token = getHubApiToken();
-  const hasBody = init?.body !== undefined && init?.body !== null;
+  const { explicitToken, ...fetchInit } = init ?? {};
+  const token =
+    explicitToken !== undefined ? explicitToken?.trim() || null : getHubApiToken();
+  const hasBody = fetchInit.body !== undefined && fetchInit.body !== null;
   const res = await fetch(`${baseUrl.replace(/\/$/, "")}${path}`, {
-    ...init,
+    ...fetchInit,
     credentials: "include",
     headers: {
       ...(hasBody ? { "content-type": "application/json" } : {}),
       ...(token ? { authorization: `Bearer ${token}` } : {}),
-      ...(init?.headers ?? {}),
+      ...(fetchInit.headers ?? {}),
     },
   });
   const text = await res.text();

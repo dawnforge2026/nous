@@ -93,44 +93,51 @@ export function ConnectHubScreen({
 
   return (
     <div
-      data-tauri-drag-region=""
       style={{
-        position: "relative",
         height: "100%",
         width: "100%",
         display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
+        flexDirection: "column",
         background: "var(--bg-canvas)",
-        padding: "42px 20px 20px",
-        overflowY: "auto",
+        overflow: "hidden",
       }}
     >
-      {/* Persistent top drag strip so the window is always draggable on the login screen (including macOS Overlay) */}
+      {/* In-flow top drag strip so macOS Overlay titlebar is always draggable without overlapping scrolled buttons */}
       <div
         data-tauri-drag-region=""
         style={{
-          position: "fixed",
-          top: 0,
-          left: 0,
-          right: 0,
-          height: 38,
-          zIndex: 10,
+          height: 36,
+          flexShrink: 0,
+          width: "100%",
         }}
       />
       <div
+        data-tauri-drag-region=""
         style={{
-          width: "min(500px, 100%)",
-          background: "var(--bg-surface)",
-          border: "1px solid var(--border-hairline)",
-          borderRadius: 16,
-          padding: 26,
-          boxShadow: "var(--shadow-md)",
+          flex: 1,
+          minHeight: 0,
+          width: "100%",
+          overflowY: "auto",
           display: "flex",
           flexDirection: "column",
-          gap: 16,
+          padding: "8px 20px 24px",
         }}
       >
+        <div
+          style={{
+            width: "min(500px, 100%)",
+            margin: "auto",
+            flexShrink: 0,
+            background: "var(--bg-surface)",
+            border: "1px solid var(--border-hairline)",
+            borderRadius: 16,
+            padding: 26,
+            boxShadow: "var(--shadow-md)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 16,
+          }}
+        >
         {/* Top bar */}
         <div
           data-tauri-drag-region=""
@@ -527,6 +534,7 @@ export function ConnectHubScreen({
               : "地址自动记忆，凭据仅通过 HttpOnly 会话 Cookie 鉴权"}
           </span>
           <span className="mono">v{WEB_APP_VERSION}</span>
+        </div>
         </div>
       </div>
     </div>

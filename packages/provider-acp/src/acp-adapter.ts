@@ -218,10 +218,109 @@ function toAcpMcpServers(mcpServers: McpServerConfig[] | undefined): acp.McpServ
   return out;
 }
 
-const CLI_BYPASS_FLAGS = new Set([
+const SINGLE_CLI_BYPASS_FLAGS = [
   "--dangerously-skip-permissions",
   "--allow-dangerously-skip-permissions",
-]);
+  "--dangerously-bypass-approvals-and-sandbox",
+  "--yolo",
+  "--full-auto",
+] as const;
+
+const PAIRED_CLI_BYPASS_FLAGS: ReadonlyArray<{ flag: string; bypassValue: string }> = [
+  { flag: "--permission-mode", bypassValue: "bypasspermissions" },
+  { flag: "--ask-for-approval", bypassValue: "never" },
+  { flag: "-a", bypassValue: "never" },
+];
+
+function isSingleBypassArg(arg: string): boolean {
+  for (const flag of SINGLE_CLI_BYPASS_FLAGS) {
+    if (arg === flag || arg.startsWith(`${flag}=`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isPairedBypassEqualsArg(arg: string): boolean {
+  for (const { flag, bypassValue } of PAIRED_CLI_BYPASS_FLAGS) {
+    if (arg.startsWith(`${flag}=`) && arg.slice(flag.length + 1).toLowerCase() === bypassValue) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isPairedBypassPair(arg: string, nextArg: string | undefined): boolean {
+  if (nextArg === undefined) return false;
+  const lowerNext = nextArg.toLowerCase();
+  for (const { flag, bypassValue } of PAIRED_CLI_BYPASS_FLAGS) {
+    if (arg === flag && lowerNext === bypassValue) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Deduplicates CLI bypass arguments while preserving 2-token pairs (e.g. `["--ask-for-approval", "never"]`)
+ * as atomic units so paired values are never orphaned or dropped.
+ */
+export function mergeCliBypassArgs(...lists: Array<readonly string[] | undefined>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const list of lists) {
+    if (!list) continue;
+    for (let i = 0; i < list.length; i++) {
+      const arg = list[i]!;
+      const next = list[i + 1];
+      if (isPairedBypassPair(arg, next)) {
+        const key = `${arg}\0${next!.toLowerCase()}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(arg, next!);
+        }
+        i += 1;
+        continue;
+      }
+      if (!seen.has(arg)) {
+        seen.add(arg);
+        out.push(arg);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Strips all single-token, `=value`, and 2-token paired CLI permission/sandbox bypass flags from `args`,
+ * preserving non-bypass flags verbatim. Extracted bypass flags are only re-attached by
+ * `resolveEffectiveSpawnArgs` inside isolated non-`L0` `bypass` pools.
+ */
+export function stripCliBypassFlags(args: readonly string[]): {
+  cleanArgs: string[];
+  extractedBypassArgs: string[];
+} {
+  const cleanArgs: string[] = [];
+  const rawBypassArgs: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (isSingleBypassArg(arg) || isPairedBypassEqualsArg(arg)) {
+      rawBypassArgs.push(arg);
+      continue;
+    }
+    const next = args[i + 1];
+    if (isPairedBypassPair(arg, next)) {
+      rawBypassArgs.push(arg, next!);
+      i += 1;
+      continue;
+    }
+    cleanArgs.push(arg);
+  }
+  return {
+    cleanArgs,
+    extractedBypassArgs: mergeCliBypassArgs(rawBypassArgs),
+  };
+}
 
 export function isAgyAcpConfig(config: Pick<AcpServerLaunchConfig, "id" | "command">): boolean {
   const cmdBase = (config.command.split(/[\\/]/).pop() ?? "").toLowerCase();
@@ -270,7 +369,7 @@ export function computePoolKey(
 /**
  * Resolves the exact CLI args used to spawn an ACP worker for `(permissionLevel, effectiveAcpPolicy)`.
  * Hard-enforces:
- * - Any CLI bypass flags (`--dangerously-skip-permissions`) present in `config.args` are ALWAYS stripped first.
+ * - Any CLI bypass flags present in `config.args` are ALWAYS stripped first (single, `=value`, and paired forms).
  * - CLI bypass flags are ONLY appended when `permissionLevel` is explicitly non-`L0` (`"L1"` or `"L2"`)
  *   AND `effectiveAcpPolicy === "bypass"`.
  */
@@ -279,7 +378,7 @@ export function resolveEffectiveSpawnArgs(
   permissionLevel: PermissionLevel | undefined,
   effectiveAcpPolicy: AcpPermissionPolicy,
 ): string[] {
-  const baseArgs = (config.args ?? []).filter((arg) => !CLI_BYPASS_FLAGS.has(arg));
+  const { cleanArgs: baseArgs, extractedBypassArgs } = stripCliBypassFlags(config.args ?? []);
   const allowCliBypass =
     permissionLevel !== undefined &&
     permissionLevel !== "L0" &&
@@ -289,17 +388,13 @@ export function resolveEffectiveSpawnArgs(
   }
   const bypassArgs =
     config.cliBypassArgs && config.cliBypassArgs.length > 0
-      ? config.cliBypassArgs
-      : isAgyAcpConfig(config)
-        ? ["--dangerously-skip-permissions"]
-        : [];
-  const out = [...baseArgs];
-  for (const flag of bypassArgs) {
-    if (!out.includes(flag)) {
-      out.push(flag);
-    }
-  }
-  return out;
+      ? mergeCliBypassArgs(config.cliBypassArgs, extractedBypassArgs)
+      : extractedBypassArgs.length > 0
+        ? extractedBypassArgs
+        : isAgyAcpConfig(config)
+          ? ["--dangerously-skip-permissions"]
+          : [];
+  return [...baseArgs, ...bypassArgs];
 }
 
 function readNum(obj: Record<string, unknown>, keys: string[]): number | null {

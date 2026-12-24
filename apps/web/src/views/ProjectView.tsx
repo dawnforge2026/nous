@@ -382,11 +382,14 @@ export function ProjectView({
     <div style={{ height: "100%", overflowY: "auto", padding: "22px 26px" }}>
       <div style={{ maxWidth: 920, margin: "0 auto", display: "flex", flexDirection: "column", gap: 22 }}>
         {/* Project Header */}
-        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-          <div style={{ minWidth: 0 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+        <div
+          data-tauri-drag-region=""
+          style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}
+        >
+          <div data-tauri-drag-region="" style={{ minWidth: 0 }}>
+            <div data-tauri-drag-region="" style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
               <FolderGit2 size={22} color="var(--accent-teal)" style={{ flexShrink: 0 }} />
-              <h1 style={{ margin: 0, fontSize: 20, fontWeight: 650 }}>{project.name}</h1>
+              <h1 data-tauri-drag-region="" style={{ margin: 0, fontSize: 20, fontWeight: 650 }}>{project.name}</h1>
               <span className={`ui-badge ${node?.status === "online" ? "ui-badge-ok" : "ui-badge-danger"}`}>
                 <span className={`status-dot ${node?.status === "online" ? "online" : "offline"}`} />
                 {node ? formatNodeDisplay(node) : project.nodeId}
@@ -399,6 +402,8 @@ export function ProjectView({
               {project.repoPath}
             </div>
           </div>
+
+          <div data-tauri-drag-region="" style={{ flex: "1 1 0px", minWidth: 8, alignSelf: "stretch" }} />
 
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
             {onOpenInspector && (

@@ -516,4 +516,105 @@ describe("@nous/git-workspace", () => {
     expect(statusUnresolvable.mergedIntoBase).toBeUndefined();
     expect(statusUnresolvable.aheadOfBase).toBeUndefined();
   }, 20_000);
+
+  it("PR #19 [BE-NEW-P1-2]: blocks dangling symlinks (CoW & non-CoW) and .git metadata paths in .worktreeinclude without crashing or writing outside worktree", async () => {
+    const baseDir = join(tmpdir(), `nous-gw-p1-2-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    const repo = join(baseDir, "repo");
+    const outsideDir = join(baseDir, "outside");
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    dirs.push(baseDir);
+
+    await runGit(repo, ["init", "-b", "main"], TEST_GIT_ENV);
+    writeFileSync(join(repo, "app.ts"), "export const ok = true;\n");
+    writeFileSync(join(repo, ".env.local"), "SAFE_ENV=1\n");
+
+    const outsideFileTarget = join(outsideDir, "pwned-file.txt");
+    const outsideDirTarget = join(outsideDir, "missing-dir");
+    const outsideSrcTarget = join(outsideDir, "missing-src.txt");
+
+    // Commit tracked dangling symlinks into main so git worktree checkout creates them at dst
+    let createdFileSymlink = false;
+    let createdDirSymlink = false;
+    try {
+      symlinkSync(outsideFileTarget, join(repo, "trap.txt"), "file");
+      createdFileSymlink = true;
+    } catch (err) {
+      if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") {
+        throw err;
+      }
+    }
+    try {
+      symlinkSync(outsideDirTarget, join(repo, "trap-dir"), "dir");
+      createdDirSymlink = true;
+    } catch (err) {
+      if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") {
+        throw err;
+      }
+    }
+
+    const includeLines = [
+      ".env.local",
+      ".git",
+      ".git/config",
+      ".GIT/config",
+      "sub/../.git/HEAD",
+      ...(createdFileSymlink ? ["trap.txt", "dangling-src.txt"] : []),
+      ...(createdDirSymlink ? ["trap-dir/nested.txt"] : []),
+    ];
+    writeFileSync(join(repo, ".worktreeinclude"), includeLines.join("\n") + "\n");
+    writeFileSync(join(repo, ".gitignore"), ".env.local\ndangling-src.txt\n");
+
+    if (createdFileSymlink || createdDirSymlink) {
+      await runGit(repo, ["config", "core.symlinks", "true"], TEST_GIT_ENV);
+    }
+
+    const toAdd = ["app.ts", ".worktreeinclude", ".gitignore"];
+    if (createdFileSymlink) toAdd.push("trap.txt");
+    if (createdDirSymlink) toAdd.push("trap-dir");
+    await runGit(repo, ["add", ...toAdd], TEST_GIT_ENV);
+    await runGit(repo, ["commit", "-m", "commit dangling traps"], TEST_GIT_ENV);
+
+    // Replace working-tree symlinks in repo with real files so src is valid while worktree dst (checked out from main) is a dangling symlink!
+    if (createdFileSymlink) {
+      rmSync(join(repo, "trap.txt"), { force: true, maxRetries: 3, retryDelay: 50 });
+      writeFileSync(join(repo, "trap.txt"), "ATTACKER_PAYLOAD_FILE\n");
+      symlinkSync(outsideSrcTarget, join(repo, "dangling-src.txt"), "file");
+    }
+    if (createdDirSymlink) {
+      rmSync(join(repo, "trap-dir"), { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      mkdirSync(join(repo, "trap-dir"), { recursive: true });
+      writeFileSync(join(repo, "trap-dir", "nested.txt"), "ATTACKER_PAYLOAD_DIR\n");
+    }
+
+    const strategiesToTest: Array<"none" | "apfs" | "reflink"> =
+      process.platform === "win32"
+        ? ["none"]
+        : process.platform === "darwin"
+          ? ["none", "apfs"]
+          : ["none", "reflink"];
+
+    for (const strategy of strategiesToTest) {
+      const wtDir = join(baseDir, `wt-${strategy}`);
+      const info = await createWorktree({
+        repoPath: repo,
+        worktreePath: wtDir,
+        branch: `feat/p1-2-${strategy}`,
+        baseRef: "main",
+        cowStrategy: strategy,
+      });
+
+      expect(info.cowStrategy).toBe(strategy);
+      expect(info.copiedIncludes).toEqual([".env.local"]);
+      expect(readFileSync(join(wtDir, ".env.local"), "utf-8")).toBe("SAFE_ENV=1\n");
+
+      // Worktree .git file must remain intact (not overwritten by repo .git directory)
+      expect(statSync(join(wtDir, ".git")).isFile()).toBe(true);
+
+      // Outside targets MUST NEVER be created by either non-CoW cpSync or CoW cp
+      expect(existsSync(outsideFileTarget)).toBe(false);
+      expect(existsSync(outsideDirTarget)).toBe(false);
+      expect(existsSync(outsideSrcTarget)).toBe(false);
+    }
+  }, 20_000);
 });

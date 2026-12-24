@@ -92,9 +92,12 @@ export function NodesView({
     <div style={{ height: "100%", overflowY: "auto", padding: "24px 28px" }}>
       <div style={{ maxWidth: 960, margin: "0 auto", display: "flex", flexDirection: "column", gap: 20 }}>
         {/* Header */}
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-          <div>
-            <h1 style={{ margin: 0, fontSize: 20, fontWeight: 650, display: "flex", alignItems: "center", gap: 9 }}>
+        <div
+          data-tauri-drag-region=""
+          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}
+        >
+          <div data-tauri-drag-region="">
+            <h1 data-tauri-drag-region="" style={{ margin: 0, fontSize: 20, fontWeight: 650, display: "flex", alignItems: "center", gap: 9 }}>
               <Server size={20} color="var(--accent-primary)" />
               <span>主机与执行节点 ({onlineCount}/{nodes.length} 在线)</span>
             </h1>

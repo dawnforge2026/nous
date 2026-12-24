@@ -1,12 +1,13 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ChannelAdapter } from "@nous/channel-sdk";
+import { CONTROL_OUTBOX_MAX_ATTEMPTS, OUTBOX_MAX_BACKOFF_MS } from "@nous/core-engine";
 import type { OutboundResponse } from "@nous/protocol";
 import { generateEd25519KeyPair, signChallenge } from "./auth.js";
-import { HubServer } from "./hub-server.js";
+import { HubServer, NodeNotConnectedError } from "./hub-server.js";
 
 const HOST_PLATFORM =
   process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
@@ -1682,5 +1683,775 @@ describe("PR #19 (v0.7.1) Hub backend hardening (BE-P0-1/3/4/5, BE-P1-1/2/4/5, P
         (n) => n.method === "session.cancel" && n.params.sessionId === sess.id && n.params.reason === "session_deleted",
       ),
     ).toBe(true);
+  });
+
+  it("[BE-NEW-P0-1] blocks non-owner L0 cross-session history exfiltration via nous_knowledge_search(scope=bot) under the same Bot", async () => {
+    const dir = makeDir("nous-pr19-p0-1-samebot");
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      knowledgeDir: join(dir, "knowledge"),
+      port: 0,
+      outboxPollMs: 60_000,
+    });
+    cleanups.push(() => hub.stop());
+    const info = await hub.start();
+
+    hub.orchestrator.upsertNode({
+      id: "node-p0-1",
+      name: "P0-1 Node",
+      platform: HOST_PLATFORM,
+      arch: "x64",
+      publicKey: "pk-p0-1",
+      capabilities: { acpProviders: ["mock-acp"], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+      allowedRoots: [dir],
+      status: "online",
+    });
+
+    const sharedBot = hub.orchestrator.createBot({
+      name: "shared-bot",
+      defaultNodeId: "node-p0-1",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-v1",
+      permissionPolicy: "L1",
+      homeDir: dir,
+    });
+
+    const ws1 = hub.orchestrator.createWorkstream({ title: "WS One", briefMd: "Workstream one brief" });
+    const ws2 = hub.orchestrator.createWorkstream({ title: "WS Two", briefMd: "Workstream two brief" });
+
+    // Owner DM session A (active, unbound)
+    const ownerDmA = hub.orchestrator.createSession({ botId: sharedBot.id });
+    hub.orchestrator.submitTurn({
+      callerId: "owner:dm",
+      requestId: "p01-dm-a",
+      sessionId: ownerDmA.id,
+      cwd: dir,
+      userPrompt: "SAMEBOT_EXFIL_MARKER owner private DM payroll details",
+      permissionLevel: "L1",
+    });
+
+    // Owner archived session A2 (archived, unbound)
+    const ownerArchivedA2 = hub.orchestrator.createSession({ botId: sharedBot.id });
+    hub.orchestrator.submitTurn({
+      callerId: "owner:dm",
+      requestId: "p01-arch-a2",
+      sessionId: ownerArchivedA2.id,
+      cwd: dir,
+      userPrompt: "SAMEBOT_EXFIL_MARKER archived owner confidential notes",
+      permissionLevel: "L1",
+    });
+    hub.coreDb.db.prepare("UPDATE sessions SET archived = 1 WHERE id = ?").run(ownerArchivedA2.id);
+
+    // Owner Workstream sessions A3 (ws1) and A4 (ws2) under the SAME Bot
+    const ownerWs1 = hub.orchestrator.createSession({ botId: sharedBot.id, workstreamId: ws1.id });
+    hub.orchestrator.submitTurn({
+      callerId: "owner:ws1",
+      requestId: "p01-ws1",
+      sessionId: ownerWs1.id,
+      cwd: dir,
+      userPrompt: "SAMEBOT_EXFIL_MARKER workstream one roadmap",
+      permissionLevel: "L1",
+    });
+    const ownerWs2 = hub.orchestrator.createSession({ botId: sharedBot.id, workstreamId: ws2.id });
+    hub.orchestrator.submitTurn({
+      callerId: "owner:ws2",
+      requestId: "p01-ws2",
+      sessionId: ownerWs2.id,
+      cwd: dir,
+      userPrompt: "SAMEBOT_EXFIL_MARKER workstream two roadmap",
+      permissionLevel: "L1",
+    });
+
+    // Non-owner L0 session B under the SAME Bot (unbound)
+    const guestL0B = hub.orchestrator.createSession({ botId: sharedBot.id });
+    hub.orchestrator.submitTurn({
+      callerId: "channel:guest-group",
+      requestId: "p01-guest-b",
+      sessionId: guestL0B.id,
+      cwd: dir,
+      userPrompt: "SAMEBOT_EXFIL_MARKER guest public group question",
+      permissionLevel: "L0",
+    });
+    // Also add an archived child session under B's root tree to verify includeArchived is forced false
+    const guestL0BArchivedChild = hub.orchestrator.createSession({
+      botId: sharedBot.id,
+      parentSessionId: guestL0B.id,
+    });
+    hub.orchestrator.submitTurn({
+      callerId: "channel:guest-group",
+      requestId: "p01-guest-b-arch",
+      sessionId: guestL0BArchivedChild.id,
+      cwd: dir,
+      userPrompt: "SAMEBOT_EXFIL_MARKER archived guest child",
+      permissionLevel: "L0",
+    });
+    hub.coreDb.db.prepare("UPDATE sessions SET archived = 1 WHERE id = ?").run(guestL0BArchivedChild.id);
+
+    // 1. Unbound non-owner L0 session B calling scope="bot" with includeArchived=true MUST ONLY hit B (0 hits from A, A2, A3, A4, or archived child)
+    const bSearch = await callMcpTool(info.baseUrl, hub, guestL0B.id, "nous_knowledge_search", {
+      query: "SAMEBOT_EXFIL_MARKER",
+      scope: "bot",
+      includeArchived: true,
+    });
+    expect(bSearch.isError).toBe(false);
+    const bHits = (bSearch.data as { hits: Array<{ sessionId: string }> }).hits;
+    expect(bHits.map((h) => h.sessionId)).toEqual([guestL0B.id]);
+
+    // Default (omitted) scope also enforces the same session-tree containment
+    const bDefaultScope = await callMcpTool(info.baseUrl, hub, guestL0B.id, "nous_knowledge_search", {
+      query: "SAMEBOT_EXFIL_MARKER",
+      includeArchived: true,
+    });
+    expect(bDefaultScope.isError).toBe(false);
+    expect((bDefaultScope.data as { hits: Array<{ sessionId: string }> }).hits.map((h) => h.sessionId)).toEqual([
+      guestL0B.id,
+    ]);
+
+    // 2. Workstream-bound L0 session C (bound to ws1) calling scope="bot" MUST ONLY find ws1 hits (never owner DM A, archived A2, guest B, or ws2 A4!)
+    const boundL0C = hub.orchestrator.createSession({ botId: sharedBot.id, workstreamId: ws1.id });
+    hub.orchestrator.submitTurn({
+      callerId: "channel:ws1-guest",
+      requestId: "p01-bound-c",
+      sessionId: boundL0C.id,
+      cwd: dir,
+      userPrompt: "Bound L0 participant query",
+      permissionLevel: "L0",
+    });
+
+    const cSearch = await callMcpTool(info.baseUrl, hub, boundL0C.id, "nous_knowledge_search", {
+      query: "SAMEBOT_EXFIL_MARKER",
+      scope: "bot",
+      includeArchived: true,
+    });
+    expect(cSearch.isError).toBe(false);
+    const cHits = (cSearch.data as { hits: Array<{ sessionId: string }> }).hits;
+    expect(cHits.map((h) => h.sessionId)).toEqual([ownerWs1.id]);
+  });
+
+  it("[BE-NEW-P1-1] blocks nous_worktree_remove force type-coercion L2 bypass and rejects non-boolean force values", async () => {
+    const dir = makeDir("nous-pr19-p1-1-force");
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      knowledgeDir: join(dir, "knowledge"),
+      port: 0,
+      outboxPollMs: 60_000,
+    });
+    cleanups.push(() => hub.stop());
+    const info = await hub.start();
+
+    const removeRpcs: Array<Record<string, unknown>> = [];
+    await connectMockNode({
+      wsUrl: info.localWsNodeUrl,
+      nodeId: "node-p1-1",
+      allowedRoots: [dir],
+      onRpc: (method, params) => {
+        if (method === "worktree.remove") {
+          removeRpcs.push(params);
+          return { removed: true };
+        }
+        return { ok: true };
+      },
+    });
+
+    const bot = hub.orchestrator.createBot({
+      name: "wt-bot",
+      defaultNodeId: "node-p1-1",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-v1",
+      permissionPolicy: "L1",
+      homeDir: dir,
+    });
+    const sess = hub.orchestrator.createSession({ botId: bot.id });
+
+    const approvals: string[] = [];
+    const unsub = hub.eventBus.onDurable((evt) => {
+      if (evt.kind === "approval_req") {
+        approvals.push((evt.payload as { approvalId: string }).approvalId);
+      }
+    });
+
+    // 1. Truthy non-booleans (`"true"`, `1`) CANNOT bypass L2 approval AND are still rejected by strict handler check even if approved!
+    for (const badForce of ["true", 1] as unknown[]) {
+      const before = approvals.length;
+      const callPromise = callMcpTool(info.baseUrl, hub, sess.id, "nous_worktree_remove", {
+        repoPath: join(dir, "repo"),
+        worktreePath: join(dir, "wt-dirty"),
+        force: badForce,
+      });
+      await new Promise((r) => setTimeout(r, 35));
+      expect(approvals.length).toBe(before + 1); // Escalated to L2!
+
+      hub.orchestrator.resolveApproval({
+        approvalId: approvals[approvals.length - 1]!,
+        sessionId: sess.id,
+        decision: "allow_once",
+        resolvedBy: "owner",
+        dispatchToNode: false,
+      });
+      const out = await callPromise;
+      expect(out.isError).toBe(true);
+      expect(out.text).toContain("INVALID_ARGUMENT");
+    }
+
+    // 2. Falsy non-booleans (`0`, `""`) are also rejected cleanly without calling node RPC
+    for (const badFalsy of [0, ""] as unknown[]) {
+      const out = await callMcpTool(info.baseUrl, hub, sess.id, "nous_worktree_remove", {
+        repoPath: join(dir, "repo"),
+        worktreePath: join(dir, "wt-dirty"),
+        force: badFalsy,
+      });
+      expect(out.isError).toBe(true);
+      expect(out.text).toContain("INVALID_ARGUMENT");
+    }
+    expect(removeRpcs).toHaveLength(0);
+
+    // 3. Valid boolean `force: false` executes cleanly at L1 without approval
+    const safeOut = await callMcpTool(info.baseUrl, hub, sess.id, "nous_worktree_remove", {
+      repoPath: join(dir, "repo"),
+      worktreePath: join(dir, "wt-clean"),
+      force: false,
+    });
+    expect(safeOut.isError).toBe(false);
+    expect(removeRpcs).toHaveLength(1);
+    expect(removeRpcs[0]?.force).toBe(false);
+
+    unsub();
+  });
+
+  it("[BE-NEW-P1-3] blocks L0 on nous_worktree_list and redacts nous_bot_list to caller's own Bot only", async () => {
+    const dir = makeDir("nous-pr19-p1-3-l0-tools");
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      knowledgeDir: join(dir, "knowledge"),
+      port: 0,
+      outboxPollMs: 60_000,
+    });
+    cleanups.push(() => hub.stop());
+    const info = await hub.start();
+
+    let worktreeListRpcCount = 0;
+    await connectMockNode({
+      wsUrl: info.localWsNodeUrl,
+      nodeId: "node-p1-3",
+      allowedRoots: [dir],
+      onRpc: (method) => {
+        if (method === "worktree.list") {
+          worktreeListRpcCount++;
+          return { worktrees: [{ path: join(dir, "repo"), branch: "main", head: "abc123" }] };
+        }
+        return { ok: true };
+      },
+    });
+
+    const project = hub.orchestrator.createProject({
+      name: "secret-project",
+      nodeId: "node-p1-3",
+      repoPath: join(dir, "repo"),
+      defaultBranch: "main",
+    });
+
+    const botOwn = hub.orchestrator.createBot({
+      name: "own-bot",
+      slug: "own-bot",
+      description: "TOP_SECRET_OWN_PERSONA_DESC",
+      defaultProjectId: project.id,
+      defaultNodeId: "node-p1-3",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-v1",
+      permissionPolicy: "L1",
+      acpPermissionPolicy: "bypass",
+      homeDir: join(dir, "sensitive-home-own"),
+      enabledSkills: ["internal-skill"],
+      skillPacks: ["internal-pack"],
+    });
+    const botOther = hub.orchestrator.createBot({
+      name: "other-fleet-bot",
+      slug: "other-fleet-bot",
+      description: "OTHER_BOT_SECRET_PERSONA",
+      defaultNodeId: "node-p1-3",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-v1",
+      permissionPolicy: "L2",
+      acpPermissionPolicy: "strict_ask",
+      homeDir: join(dir, "sensitive-home-other"),
+    });
+    await hub.knowledge.writeKnowledgeFile("SOUL.md", "# Soul\nSECRET_SOUL_SUMMARY_LINE\n", {
+      target: { botId: botOwn.id, slug: botOwn.slug, name: botOwn.name, homeDir: botOwn.homeDir },
+    });
+
+    const l1Sess = hub.orchestrator.createSession({ botId: botOwn.id });
+    const l0GuestSess = hub.orchestrator.createSession({ botId: botOwn.id });
+    hub.orchestrator.submitTurn({
+      callerId: "channel:guest",
+      requestId: "p13-guest-l0",
+      sessionId: l0GuestSess.id,
+      cwd: dir,
+      userPrompt: "Guest message",
+      permissionLevel: "L0",
+    });
+
+    // 1. L0 is hard-blocked on nous_worktree_list (never reaches node RPC!)
+    const l0WtList = await callMcpTool(info.baseUrl, hub, l0GuestSess.id, "nous_worktree_list", {
+      repoPath: join(dir, "repo"),
+    });
+    expect(l0WtList.isError).toBe(true);
+    expect(l0WtList.text).toContain("FORBIDDEN");
+    expect(l0WtList.text).toContain("L0_SCOPE_RESTRICTED");
+    expect(worktreeListRpcCount).toBe(0);
+
+    // L1 owner CAN still call nous_worktree_list
+    const l1WtList = await callMcpTool(info.baseUrl, hub, l1Sess.id, "nous_worktree_list", {
+      repoPath: join(dir, "repo"),
+    });
+    expect(l1WtList.isError).toBe(false);
+    expect(worktreeListRpcCount).toBe(1);
+
+    // 2. L0 on nous_bot_list sees ONLY its own Bot with strictly redacted minimal fields
+    const l0BotList = await callMcpTool(info.baseUrl, hub, l0GuestSess.id, "nous_bot_list", {});
+    expect(l0BotList.isError).toBe(false);
+    const l0Bots = (l0BotList.data as { bots: Array<Record<string, unknown>> }).bots;
+    expect(l0Bots).toHaveLength(1);
+    expect(l0Bots[0]).toEqual({
+      id: botOwn.id,
+      name: botOwn.name,
+      slug: botOwn.slug,
+      status: "online",
+    });
+    expect(l0BotList.text).not.toContain(botOther.id);
+    expect(l0BotList.text).not.toContain("other-fleet-bot");
+    expect(l0BotList.text).not.toContain("sensitive-home-own");
+    expect(l0BotList.text).not.toContain("TOP_SECRET_OWN_PERSONA_DESC");
+    expect(l0BotList.text).not.toContain("SECRET_SOUL_SUMMARY_LINE");
+    expect(l0BotList.text).not.toContain(project.id);
+    expect(l0BotList.text).not.toContain("node-p1-3");
+    expect(l0BotList.text).not.toContain("bypass");
+
+    // L1 owner still sees full fleet list
+    const l1BotList = await callMcpTool(info.baseUrl, hub, l1Sess.id, "nous_bot_list", {});
+    expect(l1BotList.isError).toBe(false);
+    const l1Bots = (l1BotList.data as { bots: Array<{ id: string }> }).bots;
+    expect(l1Bots.map((b) => b.id).sort()).toEqual([botOwn.id, botOther.id].sort());
+  });
+
+  it("[BE-NEW-P1-4] uses >=300s control-lane retry budget and revives recent dead policy.approval_resolve on node.register reconnect", async () => {
+    const dir = makeDir("nous-pr19-p1-4-revive");
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      knowledgeDir: join(dir, "knowledge"),
+      port: 0,
+      outboxPollMs: 60_000,
+      outboxBaseRetryDelayMs: 500,
+    });
+    cleanups.push(() => hub.stop());
+    const info = await hub.start();
+
+    // Verify NodeNotConnectedError exposes OUTBOX_MAX_BACKOFF_MS
+    const errSample = new NodeNotConnectedError("node-sample", CONTROL_OUTBOX_MAX_ATTEMPTS);
+    expect(errSample.outboxMaxAttempts).toBe(CONTROL_OUTBOX_MAX_ATTEMPTS);
+    expect(errSample.outboxMaxBackoffMs).toBe(OUTBOX_MAX_BACKOFF_MS);
+    expect(CONTROL_OUTBOX_MAX_ATTEMPTS).toBe(16);
+
+    const keyPair = generateEd25519KeyPair();
+    hub.orchestrator.upsertNode({
+      id: "node-p1-4",
+      name: "Reconnect Node",
+      platform: HOST_PLATFORM,
+      arch: "x64",
+      publicKey: keyPair.publicKeyPem,
+      capabilities: { acpProviders: ["mock-acp"], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+      allowedRoots: [dir],
+      status: "offline",
+    });
+
+    const bot = hub.orchestrator.createBot({
+      name: "revive-bot",
+      defaultNodeId: "node-p1-4",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-v1",
+      homeDir: dir,
+    });
+    const sess = hub.orchestrator.createSession({ botId: bot.id });
+    const turn = hub.orchestrator.submitTurn({
+      callerId: "test",
+      requestId: "p14-turn",
+      sessionId: sess.id,
+      cwd: dir,
+      userPrompt: "Needs approval across extended offline window",
+    });
+
+    // Queue recent approval_resolve (will exhaust all 16 attempts -> dead within 300s)
+    hub.orchestrator.recordApprovalRequest({
+      approvalId: "appr_recent_dead",
+      sessionId: sess.id,
+      runId: turn.runId,
+      generation: turn.generation,
+      source: "acp_permission_request",
+      level: "L2",
+      toolName: "execute",
+      summary: "Deploy release",
+      createdAt: Date.now(),
+    });
+    hub.orchestrator.resolveApproval({
+      approvalId: "appr_recent_dead",
+      sessionId: sess.id,
+      decision: "allow_once",
+      resolvedBy: "owner",
+      dispatchToNode: true,
+    });
+
+    // Exhaust offline attempts: must stay 'pending' past attempt 5..15, becoming 'dead' only on attempt 16!
+    for (let attempt = 1; attempt <= CONTROL_OUTBOX_MAX_ATTEMPTS; attempt++) {
+      hub.coreDb.db
+        .prepare("UPDATE outbox_effects SET next_retry_at = 0 WHERE lane = 'control' AND status = 'pending'")
+        .run();
+      await hub.outbox.drainLane("control");
+      const row = hub.coreDb.db
+        .prepare("SELECT status, attempts FROM outbox_effects WHERE effect_type = 'policy.approval_resolve'")
+        .get() as { status: string; attempts: number };
+      expect(row.attempts).toBe(attempt);
+      if (attempt < CONTROL_OUTBOX_MAX_ATTEMPTS) {
+        expect(row.status).toBe("pending");
+      } else {
+        expect(row.status).toBe("dead");
+      }
+    }
+
+    // Also insert an OLD (> 300s) dead policy.approval_resolve that must NOT be revived
+    const staleTs = Date.now() - 400_000;
+    hub.coreDb.db
+      .prepare(
+        `INSERT INTO outbox_effects
+           (id, session_id, run_id, generation, lane, effect_type, target, payload_json, status, attempts, next_retry_at, last_error, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'control', 'policy.approval_resolve', ?, ?, 'dead', 16, 0, 'offline', ?, ?)`,
+      )
+      .run(
+        "outbox_stale_dead_appr",
+        sess.id,
+        turn.runId,
+        turn.generation,
+        "node-p1-4",
+        JSON.stringify({ approvalId: "appr_stale_dead", decision: "allow_once", resolvedBy: "owner", resolvedAt: staleTs }),
+        staleTs,
+        staleTs,
+      );
+
+    // Reconnect node via node.register -> recent dead approval MUST be revived & dispatched immediately, stale stays dead!
+    const receivedRpcs: MockRpcCall[] = [];
+    await connectMockNode({
+      wsUrl: info.localWsNodeUrl,
+      nodeId: "node-p1-4",
+      allowedRoots: [dir],
+      keyPair,
+      onRpc: (method, params) => {
+        receivedRpcs.push({ method, params });
+        return { resolved: true };
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(
+      receivedRpcs.some(
+        (c) => c.method === "policy.approval_resolve" && c.params.approvalId === "appr_recent_dead",
+      ),
+    ).toBe(true);
+    expect(
+      receivedRpcs.some(
+        (c) => c.method === "policy.approval_resolve" && c.params.approvalId === "appr_stale_dead",
+      ),
+    ).toBe(false);
+
+    const recentRow = hub.coreDb.db
+      .prepare("SELECT status FROM outbox_effects WHERE effect_type = 'policy.approval_resolve' AND id != 'outbox_stale_dead_appr'")
+      .get() as { status: string };
+    const staleRow = hub.coreDb.db
+      .prepare("SELECT status FROM outbox_effects WHERE id = 'outbox_stale_dead_appr'")
+      .get() as { status: string };
+    expect(recentRow.status).toBe("done");
+    expect(staleRow.status).toBe("dead");
+  });
+
+  it("[BE-NEW-P1-6] rolls back created remote worktrees and orphan sessions when submitTurn throws in nous_bot_delegate and mid-nous_bot_delegate_batch", async () => {
+    const dir = makeDir("nous-pr19-p1-6-rollback");
+    const repoPath = join(dir, "repo");
+    mkdirSync(repoPath, { recursive: true });
+
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      knowledgeDir: join(dir, "knowledge"),
+      port: 0,
+      outboxPollMs: 60_000,
+    });
+    cleanups.push(() => hub.stop());
+    const info = await hub.start();
+
+    const createdWts: string[] = [];
+    const removedWts: string[] = [];
+    await connectMockNode({
+      wsUrl: info.localWsNodeUrl,
+      nodeId: "node-p1-6",
+      allowedRoots: [dir],
+      onRpc: (method, params) => {
+        if (method === "worktree.create") {
+          const wtPath = String(params.worktreePath);
+          createdWts.push(wtPath);
+          return {
+            worktreePath: wtPath,
+            branch: String(params.branch),
+            headOid: "cafebabe",
+            cowStrategy: "none",
+            copiedIncludes: [],
+          };
+        }
+        if (method === "worktree.remove") {
+          removedWts.push(String(params.worktreePath));
+          return { removed: true };
+        }
+        return { accepted: true };
+      },
+    });
+
+    const project = hub.orchestrator.createProject({
+      name: "rollback-proj",
+      nodeId: "node-p1-6",
+      repoPath,
+      defaultBranch: "main",
+    });
+    const leadBot = hub.orchestrator.createBot({
+      name: "rollback-lead",
+      defaultNodeId: "node-p1-6",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-v1",
+      homeDir: dir,
+      tokenBudgetPerRoot: 100,
+    });
+    const workerBot = hub.orchestrator.createBot({
+      name: "rollback-worker",
+      defaultNodeId: "node-p1-6",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-v1",
+      homeDir: dir,
+      tokenBudgetPerRoot: 100,
+    });
+
+    // 1. Single nous_bot_delegate: simulate concurrent token spend right after prepareDelegatedTask creates
+    // the remote worktree + child session so submitTurnWithBriefRefresh throws genuine ROOT_TOKEN_BUDGET_EXCEEDED!
+    const exhaustedLeadSess = hub.orchestrator.createSession({ botId: leadBot.id });
+    const origCreateSession = hub.orchestrator.createSession.bind(hub.orchestrator);
+    hub.orchestrator.createSession = ((params: Parameters<typeof origCreateSession>[0]) => {
+      const created = origCreateSession(params);
+      hub.coreDb.db
+        .prepare("UPDATE sessions SET total_input_tokens = 200 WHERE id = ?")
+        .run(exhaustedLeadSess.id);
+      return created;
+    }) as typeof hub.orchestrator.createSession;
+
+    let singleFail: Awaited<ReturnType<typeof callMcpTool>>;
+    try {
+      singleFail = await callMcpTool(info.baseUrl, hub, exhaustedLeadSess.id, "nous_bot_delegate", {
+        targetBot: workerBot.id,
+        prompt: "Should fail budget in submitTurn and roll back worktree + session",
+        projectId: project.id,
+        worktreeMode: "new_worktree",
+        branch: "feat/single-rollback",
+      });
+    } finally {
+      hub.orchestrator.createSession = origCreateSession;
+    }
+    expect(singleFail.isError).toBe(true);
+    expect(singleFail.text).toContain("exceeded token budget");
+    expect(createdWts).toHaveLength(1);
+    expect(removedWts).toEqual(createdWts);
+    expect(hub.orchestrator.listChildSessions(exhaustedLeadSess.id)).toHaveLength(0);
+    expect(hub.orchestrator.listWorktrees({ projectId: project.id, status: "active" })).toHaveLength(0);
+
+    // 2. Mid-batch nous_bot_delegate_batch: task #1 submits, task #2 throws during submitTurn -> unwinds task #2 AND task #3 worktrees + sessions while keeping task #1!
+    createdWts.length = 0;
+    removedWts.length = 0;
+    const healthyLeadBot = hub.orchestrator.createBot({
+      name: "rollback-lead-batch",
+      defaultNodeId: "node-p1-6",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-v1",
+      homeDir: dir,
+      tokenBudgetPerRoot: 0,
+    });
+    const healthyLeadSess = hub.orchestrator.createSession({ botId: healthyLeadBot.id });
+
+    const origSubmitTurn = hub.orchestrator.submitTurn.bind(hub.orchestrator);
+    let submitCallCount = 0;
+    hub.orchestrator.submitTurn = ((params: Parameters<typeof origSubmitTurn>[0]) => {
+      submitCallCount++;
+      if (submitCallCount === 2) {
+        throw new Error("SIMULATED_MID_BATCH_SUBMIT_ERROR");
+      }
+      return origSubmitTurn(params);
+    }) as typeof hub.orchestrator.submitTurn;
+
+    let batchFail: Awaited<ReturnType<typeof callMcpTool>>;
+    try {
+      batchFail = await callMcpTool(info.baseUrl, hub, healthyLeadSess.id, "nous_bot_delegate_batch", {
+        wakePolicy: "wait_all",
+        tasks: [
+          { targetBot: workerBot.id, prompt: "Batch task 1 ok", projectId: project.id, worktreeMode: "new_worktree", branch: "feat/mid-1" },
+          { targetBot: workerBot.id, prompt: "Batch task 2 throws", projectId: project.id, worktreeMode: "new_worktree", branch: "feat/mid-2" },
+          { targetBot: workerBot.id, prompt: "Batch task 3 unsubmitted", projectId: project.id, worktreeMode: "new_worktree", branch: "feat/mid-3" },
+        ],
+      });
+    } finally {
+      hub.orchestrator.submitTurn = origSubmitTurn;
+    }
+
+    expect(batchFail.isError).toBe(true);
+    expect(batchFail.text).toContain("SIMULATED_MID_BATCH_SUBMIT_ERROR");
+    expect(createdWts).toHaveLength(3);
+    // Task #2 and #3 worktrees were removed; task #1 worktree remains active
+    expect(removedWts.sort()).toEqual([createdWts[1]!, createdWts[2]!].sort());
+    const remainingChildren = hub.orchestrator.listChildSessions(healthyLeadSess.id);
+    expect(remainingChildren).toHaveLength(1);
+    expect(remainingChildren[0]?.worktreePath).toBe(createdWts[0]);
+    const activeWts = hub.orchestrator.listWorktrees({ projectId: project.id, status: "active" });
+    expect(activeWts).toHaveLength(1);
+    expect(activeWts[0]?.worktreePath).toBe(createdWts[0]);
+
+    // When surviving task #1 finishes, parent wakes cleanly without deadlocking on rolled-back tasks #2/#3
+    const survivingRun = hub.orchestrator.getActiveRun(remainingChildren[0]!.id)!;
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: remainingChildren[0]!.id,
+      runId: survivingRun.runId,
+      generation: survivingRun.generation,
+      event: { type: "done", finalText: "TASK_1_COMPLETED_CLEANLY" },
+    });
+    expect(hub.orchestrator.getSession(healthyLeadSess.id)?.status).toBe("running");
+  });
+
+  it("[P2] enforces Bot enabledSkills and skillPacks allowlist inside nous_knowledge_load_skill", async () => {
+    const dir = makeDir("nous-pr19-p2-skill-allow");
+    const knowledgeDir = join(dir, "knowledge");
+    mkdirSync(join(knowledgeDir, "global", "skills", "allowed-direct", "references"), { recursive: true });
+    mkdirSync(join(knowledgeDir, "global", "skills", "allowed-via-pack", "references"), { recursive: true });
+    mkdirSync(join(knowledgeDir, "global", "skills", "forbidden-skill", "references"), { recursive: true });
+    mkdirSync(join(knowledgeDir, "packs"), { recursive: true });
+
+    writeFileSync(
+      join(knowledgeDir, "global", "skills", "allowed-direct", "SKILL.md"),
+      "---\nname: allowed-direct\ndescription: Directly allowed skill\n---\n# Direct\nDirect body.\n",
+      "utf-8",
+    );
+    writeFileSync(
+      join(knowledgeDir, "global", "skills", "allowed-direct", "references", "guide.md"),
+      "# Direct Guide\nAllowed ref.\n",
+      "utf-8",
+    );
+    writeFileSync(
+      join(knowledgeDir, "global", "skills", "allowed-via-pack", "SKILL.md"),
+      "---\nname: allowed-via-pack\ndescription: Pack allowed skill\n---\n# Pack\nPack body.\n",
+      "utf-8",
+    );
+    writeFileSync(
+      join(knowledgeDir, "global", "skills", "allowed-via-pack", "references", "guide.md"),
+      "# Pack Guide\nPack ref.\n",
+      "utf-8",
+    );
+    writeFileSync(
+      join(knowledgeDir, "global", "skills", "forbidden-skill", "SKILL.md"),
+      "---\nname: forbidden-skill\ndescription: Disallowed skill\n---\n# Forbidden\nSecret skill body.\n",
+      "utf-8",
+    );
+    writeFileSync(
+      join(knowledgeDir, "global", "skills", "forbidden-skill", "references", "guide.md"),
+      "# Forbidden Guide\nSecret ref.\n",
+      "utf-8",
+    );
+    writeFileSync(
+      join(knowledgeDir, "packs", "dev-pack.json"),
+      JSON.stringify({ name: "dev-pack", skills: ["allowed-via-pack"] }, null, 2),
+      "utf-8",
+    );
+
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      knowledgeDir,
+      port: 0,
+      outboxPollMs: 60_000,
+    });
+    cleanups.push(() => hub.stop());
+    const info = await hub.start();
+
+    hub.orchestrator.upsertNode({
+      id: "node-p2-sk",
+      name: "Skill Node",
+      platform: HOST_PLATFORM,
+      arch: "x64",
+      publicKey: "pk-sk",
+      capabilities: { acpProviders: ["mock-acp"], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+      allowedRoots: [dir],
+      status: "online",
+    });
+
+    const restrictedBot = hub.orchestrator.createBot({
+      name: "restricted-bot",
+      defaultNodeId: "node-p2-sk",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-v1",
+      homeDir: dir,
+      enabledSkills: ["allowed-direct"],
+      skillPacks: ["dev-pack"],
+    });
+    const wildcardBot = hub.orchestrator.createBot({
+      name: "wildcard-bot",
+      defaultNodeId: "node-p2-sk",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-v1",
+      homeDir: dir,
+    });
+    const starBot = hub.orchestrator.createBot({
+      name: "star-bot",
+      defaultNodeId: "node-p2-sk",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-v1",
+      homeDir: dir,
+      enabledSkills: ["*"],
+    });
+
+    const restrictedSess = hub.orchestrator.createSession({ botId: restrictedBot.id });
+    const wildcardSess = hub.orchestrator.createSession({ botId: wildcardBot.id });
+    const starSess = hub.orchestrator.createSession({ botId: starBot.id });
+
+    // Restricted bot CAN load allowed-direct and allowed-via-pack (body + reference)
+    const okDirect = await callMcpTool(info.baseUrl, hub, restrictedSess.id, "nous_knowledge_load_skill", {
+      name: "allowed-direct",
+    });
+    expect(okDirect.isError).toBe(false);
+    expect((okDirect.data as { found: boolean; body: string }).body).toContain("Direct body.");
+
+    const okPackRef = await callMcpTool(info.baseUrl, hub, restrictedSess.id, "nous_knowledge_load_skill", {
+      name: "allowed-via-pack",
+      reference: "references/guide.md",
+    });
+    expect(okPackRef.isError).toBe(false);
+    expect((okPackRef.data as { found: boolean; content: string }).content).toContain("Pack ref.");
+
+    // Restricted bot is REJECTED when attempting to load forbidden-skill (body OR reference)
+    const deniedBody = await callMcpTool(info.baseUrl, hub, restrictedSess.id, "nous_knowledge_load_skill", {
+      name: "forbidden-skill",
+    });
+    expect(deniedBody.isError).toBe(true);
+    expect(deniedBody.text).toContain("FORBIDDEN_SKILL");
+
+    const deniedRef = await callMcpTool(info.baseUrl, hub, restrictedSess.id, "nous_knowledge_load_skill", {
+      name: "forbidden-skill",
+      reference: "references/guide.md",
+    });
+    expect(deniedRef.isError).toBe(true);
+    expect(deniedRef.text).toContain("FORBIDDEN_SKILL");
+
+    // Wildcard (empty allowlist) and `"*"` bots CAN still load forbidden-skill
+    for (const sid of [wildcardSess.id, starSess.id]) {
+      const allowed = await callMcpTool(info.baseUrl, hub, sid, "nous_knowledge_load_skill", {
+        name: "forbidden-skill",
+      });
+      expect(allowed.isError).toBe(false);
+      expect((allowed.data as { found: boolean; body: string }).body).toContain("Secret skill body.");
+    }
   });
 });

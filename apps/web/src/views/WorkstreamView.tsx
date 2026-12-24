@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
 import {
   AlertTriangle, Archive, ArchiveRestore, Bot, FileText, GitBranch, Layers, MessageSquare, Plus, RefreshCw,
@@ -31,6 +31,7 @@ export interface WorkstreamViewProps {
   theme: "light" | "dark";
   /** Optional left clearance (px) for macOS Overlay traffic lights when sidebar is collapsed. */
   topBarLeftInset?: number;
+  onDirtyChange?: (dirty: boolean) => void;
   onOpenSession: (sessionId: string) => void;
   onOpenBot: (botId: string) => void;
   onOpenProject: (projectId: string) => void;
@@ -40,46 +41,43 @@ export interface WorkstreamViewProps {
 }
 
 export function WorkstreamView({
-  hubUrl,
-  workstreamId,
-  workstreamSummary,
-  bots,
-  nodes,
-  projects,
-  theme,
-  topBarLeftInset = 0,
-  onOpenSession,
-  onOpenBot,
-  onOpenProject,
-  onOpenInspector,
-  onDeleted,
-  onRefresh,
+  hubUrl, workstreamId, workstreamSummary, bots, nodes, projects, theme,
+  topBarLeftInset = 0, onDirtyChange, onOpenSession, onOpenBot, onOpenProject,
+  onOpenInspector, onDeleted, onRefresh,
 }: WorkstreamViewProps) {
   const confirm = useConfirm();
   const [subTab, setSubTab] = useState<WorkstreamSubTab>("brief");
   const [pendingOpenComposer, setPendingOpenComposer] = useState(false);
   const [pendingReuseIntent, setPendingReuseIntent] = useState<WorkstreamReuseWorktreeIntent | null>(null);
+  const [briefDirty, setBriefDirty] = useState(false);
+  const [docDirty, setDocDirty] = useState(false);
 
   const reuseNonceRef = useRef(0);
   const briefDirtyRef = useRef(false);
   const docDirtyRef = useRef(false);
+  briefDirtyRef.current = briefDirty;
+  docDirtyRef.current = docDirty;
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
+
+  useEffect(() => {
+    onDirtyChangeRef.current?.(briefDirty || docDirty);
+  }, [briefDirty, docDirty]);
+  useEffect(() => () => { onDirtyChangeRef.current?.(false); }, []);
 
   const handleWorkstreamReset = useCallback(() => {
     briefDirtyRef.current = false;
     docDirtyRef.current = false;
+    setBriefDirty(false);
+    setDocDirty(false);
     setSubTab("brief");
     setPendingOpenComposer(false);
     setPendingReuseIntent(null);
   }, []);
 
   const data = useWorkstreamData({
-    hubUrl,
-    workstreamId,
-    workstreamStatusFallback: workstreamSummary?.status,
-    subTab,
-    confirm,
-    onRefresh,
-    onWorkstreamReset: handleWorkstreamReset,
+    hubUrl, workstreamId, workstreamStatusFallback: workstreamSummary?.status,
+    subTab, confirm, onRefresh, onWorkstreamReset: handleWorkstreamReset,
   });
 
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
@@ -92,8 +90,8 @@ export function WorkstreamView({
   const sessions = data.detail?.sessions ?? [];
   const worktrees = data.detail?.worktrees ?? [];
 
-  const handleBriefDirtyChange = useCallback((dirty: boolean) => { briefDirtyRef.current = dirty; }, []);
-  const handleDocDirtyChange = useCallback((dirty: boolean) => { docDirtyRef.current = dirty; }, []);
+  const handleBriefDirtyChange = useCallback((dirty: boolean) => { briefDirtyRef.current = dirty; setBriefDirty(dirty); }, []);
+  const handleDocDirtyChange = useCallback((dirty: boolean) => { docDirtyRef.current = dirty; setDocDirty(dirty); }, []);
   const handleConsumeOpenComposer = useCallback(() => setPendingOpenComposer(false), []);
   const handleConsumeReuseIntent = useCallback(() => setPendingReuseIntent(null), []);
   const handleRefreshPreview = useCallback(() => void data.loadArchivePreview(), [data.loadArchivePreview]);
@@ -122,6 +120,8 @@ export function WorkstreamView({
         if (!ok) return false;
         briefDirtyRef.current = false;
         docDirtyRef.current = false;
+        setBriefDirty(false);
+        setDocDirty(false);
       }
       setSubTab(nextTab);
       return true;
@@ -190,13 +190,7 @@ export function WorkstreamView({
       <header
         className="nous-topbar"
         data-tauri-drag-region=""
-        style={{
-          paddingTop: 0,
-          paddingBottom: 0,
-          paddingRight: 16,
-          paddingLeft: Math.max(16, topBarLeftInset),
-          background: "var(--bg-canvas)",
-        }}
+        style={{ padding: `0 16px 0 ${Math.max(16, topBarLeftInset)}px`, background: "var(--bg-canvas)" }}
       >
         <div
           data-tauri-drag-region=""
@@ -238,18 +232,21 @@ export function WorkstreamView({
               className="ui-btn ui-btn-primary ui-btn-sm"
               onClick={() => void requestSubTabChange("sessions").then((ok) => ok && setPendingOpenComposer(true))}
             >
-              <Plus size={14} />
-              <span>新建阶段会话</span>
+              <Plus size={14} /><span>新建阶段会话</span>
             </button>
           )}
           {!isArchived ? (
             <button
               type="button"
               className="ui-btn ui-btn-sm"
-              onClick={() => void requestSubTabChange("archive").then((ok) => ok && void data.loadArchivePreview())}
+              onClick={() => {
+                const alreadyArchive = subTab === "archive";
+                void requestSubTabChange("archive").then((ok) => {
+                  if (ok && (alreadyArchive || data.previewError) && !data.loadingPreview) void data.loadArchivePreview();
+                });
+              }}
             >
-              <Archive size={13} />
-              <span>归档</span>
+              <Archive size={13} /><span>归档</span>
             </button>
           ) : (
             <button
@@ -258,8 +255,7 @@ export function WorkstreamView({
               disabled={data.reopening}
               onClick={() => void handleReopen(true)}
             >
-              <ArchiveRestore size={13} />
-              <span>{data.reopening ? "激活中..." : "重新打开"}</span>
+              <ArchiveRestore size={13} /><span>{data.reopening ? "激活中..." : "重新打开"}</span>
             </button>
           )}
         </div>

@@ -35,6 +35,7 @@ import {
   buildConversationTimeline,
   formatToolPayload,
   parseChannelMessage,
+  resolveCheckpointDiffRefs,
   type ToolExecutionStep,
 } from "../lib/chat-stream.js";
 import { TerminalView } from "../views/TerminalView.js";
@@ -339,6 +340,11 @@ export function RightInspector({
   const [rollingBack, setRollingBack] = useState(false);
   const diffReqSeqRef = useRef(0);
   const loadedDiffTargetRef = useRef<string>("");
+  const fromRefRef = useRef(fromRef);
+  fromRefRef.current = fromRef;
+  const toRefRef = useRef(toRef);
+  toRefRef.current = toRef;
+  const prevInitialDiffRangeRef = useRef(initialDiffRange);
 
   // Child session state
   const [childEvents, setChildEvents] = useState<DurableEventRecord[]>([]);
@@ -504,6 +510,9 @@ export function RightInspector({
       return;
     }
 
+    const initialRangeChanged = prevInitialDiffRangeRef.current !== initialDiffRange;
+    prevInitialDiffRangeRef.current = initialDiffRange;
+
     void hubFetch<{ checkpoints: CheckpointItem[] }>(
       hubUrl,
       `/api/v1/sessions/${encodeURIComponent(session.id)}/checkpoints`,
@@ -512,12 +521,16 @@ export function RightInspector({
         if (cancelled) return;
         const list = (res.checkpoints ?? []).filter((c) => Boolean(c.refName));
         setCheckpoints(list);
-        const targetTo = initialDiffRange?.toRef || list[list.length - 1]?.refName || "WORKING_TREE";
-        const targetFrom =
-          initialDiffRange?.fromRef ||
-          (list.length >= 2 ? list[list.length - 2]!.refName : "HEAD");
-        setFromRef(targetFrom);
-        setToRef(targetTo);
+        const { fromRef: targetFrom, toRef: targetTo } = resolveCheckpointDiffRefs({
+          checkpoints: list,
+          silent,
+          currentFromRef: fromRefRef.current,
+          currentToRef: toRefRef.current,
+          initialDiffRange,
+          initialRangeChanged,
+        });
+        setFromRef((prev) => (prev === targetFrom ? prev : targetFrom));
+        setToRef((prev) => (prev === targetTo ? prev : targetTo));
         if (targetFrom && targetTo && session.worktreePath) {
           void loadCheckpointDiff(session.id, targetFrom, targetTo, session.worktreePath, { silent });
         } else {

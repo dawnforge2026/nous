@@ -160,8 +160,8 @@ export function SettingsView({
   return (
     <div style={{ height: "100%", overflowY: "auto", padding: "24px 28px" }}>
       <div style={{ maxWidth: 920, margin: "0 auto", display: "flex", flexDirection: "column", gap: 22 }}>
-        <div>
-          <h1 style={{ margin: 0, fontSize: 20, fontWeight: 650, letterSpacing: "-0.02em" }}>
+        <div data-tauri-drag-region="">
+          <h1 data-tauri-drag-region="" style={{ margin: 0, fontSize: 20, fontWeight: 650, letterSpacing: "-0.02em" }}>
             系统设置与全局规则
           </h1>
           <p style={{ margin: "4px 0 0", fontSize: 13, color: "var(--text-muted)" }}>

@@ -33,6 +33,7 @@ pub const MIN_WINDOW_HEIGHT: f64 = 620.0;
 const WORK_AREA_MARGIN: f64 = 32.0;
 const MAX_REASONABLE_CHROME_W: f64 = 120.0;
 const MAX_REASONABLE_CHROME_H: f64 = 160.0;
+const WINDOWS_DWM_BORDER_TOLERANCE_LOGICAL: f64 = 10.0;
 pub const MAX_DROPPED_FILE_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB
 const MAX_TRACKED_DROPPED_PATHS: usize = 256;
 
@@ -375,6 +376,45 @@ pub fn center_position_in_work_area(
         work_x.saturating_add(offset_x),
         work_y.saturating_add(offset_y),
     )
+}
+
+/// Logical pixel tolerance for OS-drawn invisible window borders (e.g. Windows 10/11's ~7px DWM
+/// invisible resize/shadow frame on left/right/bottom edges) so windows snapped or docked against
+/// a screen edge are not force-centered on restart.
+pub fn default_bounds_overflow_tolerance_logical_for_os(os: &str) -> f64 {
+    match os {
+        "windows" => WINDOWS_DWM_BORDER_TOLERANCE_LOGICAL,
+        _ => 0.0,
+    }
+}
+
+/// Checks whether a window's physical outer bounds overflow the monitor's usable work area.
+/// Applies `edge_tolerance_phys` (scaled from logical px) to the left, right, and bottom edges
+/// where Windows DWM places its invisible resize shadow, while keeping the top edge strict so
+/// the titlebar cannot drift above the visible work area.
+pub fn window_bounds_overflow_work_area(
+    pos_x: i32,
+    pos_y: i32,
+    outer_w: u32,
+    outer_h: u32,
+    work_x: i32,
+    work_y: i32,
+    work_w: u32,
+    work_h: u32,
+    edge_tolerance_phys: i32,
+) -> bool {
+    let tol = edge_tolerance_phys.max(0);
+    let work_left = work_x.saturating_sub(tol);
+    let work_top = work_y;
+    let work_right = work_x
+        .saturating_add(i32::try_from(work_w).unwrap_or(i32::MAX))
+        .saturating_add(tol);
+    let work_bottom = work_y
+        .saturating_add(i32::try_from(work_h).unwrap_or(i32::MAX))
+        .saturating_add(tol);
+    let win_right = pos_x.saturating_add(i32::try_from(outer_w).unwrap_or(i32::MAX));
+    let win_bottom = pos_y.saturating_add(i32::try_from(outer_h).unwrap_or(i32::MAX));
+    pos_x < work_left || pos_y < work_top || win_right > work_right || win_bottom > work_bottom
 }
 
 pub fn resolve_profiles_root_dir() -> Option<PathBuf> {
@@ -849,19 +889,21 @@ fn clamp_window_to_monitor_work_area(win: &WebviewWindow) {
         (cur_outer_w_phys, cur_outer_h_phys)
     };
 
+    let edge_tol_logical = default_bounds_overflow_tolerance_logical_for_os(std::env::consts::OS);
+    let edge_tol_phys = (edge_tol_logical * scale).ceil().max(0.0) as i32;
+
     let bounds_overflow = match win.outer_position() {
-        Ok(pos) => {
-            let work_left = work.position.x;
-            let work_top = work.position.y;
-            let work_right = work_left.saturating_add(work.size.width as i32);
-            let work_bottom = work_top.saturating_add(work.size.height as i32);
-            let win_right = pos.x.saturating_add(eff_outer_w_phys as i32);
-            let win_bottom = pos.y.saturating_add(eff_outer_h_phys as i32);
-            pos.x < work_left
-                || pos.y < work_top
-                || win_right > work_right
-                || win_bottom > work_bottom
-        }
+        Ok(pos) => window_bounds_overflow_work_area(
+            pos.x,
+            pos.y,
+            eff_outer_w_phys,
+            eff_outer_h_phys,
+            work.position.x,
+            work.position.y,
+            work.size.width,
+            work.size.height,
+            edge_tol_phys,
+        ),
         _ => false,
     };
 
@@ -2017,6 +2059,79 @@ mod tests {
         assert_eq!((sx, sy), (-1920 + 280, 50 + 85));
         assert!(sy >= 50);
         assert!(sy + 860 <= 50 + 1030);
+    }
+
+    #[test]
+    fn tolerates_windows_dwm_edge_shadow_without_forcing_recenter() {
+        let win_tol_logical = default_bounds_overflow_tolerance_logical_for_os("windows");
+        assert_eq!(win_tol_logical, 10.0);
+        assert_eq!(default_bounds_overflow_tolerance_logical_for_os("macos"), 0.0);
+        assert_eq!(default_bounds_overflow_tolerance_logical_for_os("linux"), 0.0);
+
+        let win_tol_1x = (win_tol_logical * 1.0).ceil() as i32;
+        assert_eq!(win_tol_1x, 10);
+
+        // Windows 10/11 ~7px invisible DWM border at left/right/bottom edges must stay in place
+        assert!(!window_bounds_overflow_work_area(
+            -7, 0, 1360, 860, 0, 0, 1920, 1040, win_tol_1x
+        ));
+        assert!(!window_bounds_overflow_work_area(
+            567, 0, 1360, 860, 0, 0, 1920, 1040, win_tol_1x
+        ));
+        assert!(!window_bounds_overflow_work_area(
+            100, 187, 1360, 860, 0, 0, 1920, 1040, win_tol_1x
+        ));
+        assert!(!window_bounds_overflow_work_area(
+            -10, 0, 1360, 860, 0, 0, 1920, 1040, win_tol_1x
+        ));
+
+        // Truly off-screen windows (-50px or past 10px tolerance) must trigger recenter/clamp
+        assert!(window_bounds_overflow_work_area(
+            -50, 100, 1360, 860, 0, 0, 1920, 1040, win_tol_1x
+        ));
+        assert!(window_bounds_overflow_work_area(
+            -11, 0, 1360, 860, 0, 0, 1920, 1040, win_tol_1x
+        ));
+        assert!(window_bounds_overflow_work_area(
+            610, 100, 1360, 860, 0, 0, 1920, 1040, win_tol_1x
+        ));
+        assert!(window_bounds_overflow_work_area(
+            100, 230, 1360, 860, 0, 0, 1920, 1040, win_tol_1x
+        ));
+        // Top edge stays strict so the titlebar cannot drift above the visible work area
+        assert!(window_bounds_overflow_work_area(
+            100, -7, 1360, 860, 0, 0, 1920, 1040, win_tol_1x
+        ));
+
+        // Centering an off-screen (-50px) window lands strictly inside work area
+        let (cx, cy) = center_position_in_work_area(0, 0, 1920, 1040, 1360, 860);
+        assert_eq!((cx, cy), (280, 90));
+        assert!(!window_bounds_overflow_work_area(
+            cx, cy, 1360, 860, 0, 0, 1920, 1040, win_tol_1x
+        ));
+
+        // Windows 150% DPI scales the 10px logical tolerance to 15px physical (~11px DWM shadow)
+        let win_tol_150 = (win_tol_logical * 1.5).ceil() as i32;
+        assert_eq!(win_tol_150, 15);
+        assert!(!window_bounds_overflow_work_area(
+            -11, 0, 1360, 860, 0, 0, 1920, 1008, win_tol_150
+        ));
+        assert!(window_bounds_overflow_work_area(
+            -50, 0, 1360, 860, 0, 0, 1920, 1008, win_tol_150
+        ));
+
+        // Secondary monitor with negative X origin respects the same 10px Windows tolerance
+        assert!(!window_bounds_overflow_work_area(
+            -1927, 0, 1360, 860, -1920, 0, 1920, 1040, win_tol_1x
+        ));
+        assert!(window_bounds_overflow_work_area(
+            -1970, 0, 1360, 860, -1920, 0, 1920, 1040, win_tol_1x
+        ));
+
+        // Non-Windows platforms keep strict zero edge tolerance
+        assert!(window_bounds_overflow_work_area(
+            -7, 0, 1360, 860, 0, 0, 1920, 1040, 0
+        ));
     }
 
     #[test]

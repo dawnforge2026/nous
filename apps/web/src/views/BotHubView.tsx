@@ -577,6 +577,7 @@ export function BotHubView({
     <div style={{ height: "100%", display: "flex", flexDirection: "column", minWidth: 0 }}>
       {/* Bot Top Header */}
       <header
+        data-tauri-drag-region=""
         style={{
           padding: "14px 24px 0",
           borderBottom: "1px solid var(--border-hairline)",
@@ -584,8 +585,11 @@ export function BotHubView({
           flexShrink: 0,
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+        <div
+          data-tauri-drag-region=""
+          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}
+        >
+          <div data-tauri-drag-region="" style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
             <div
               style={{
                 width: 40,
@@ -603,9 +607,9 @@ export function BotHubView({
             >
               {bot.name.slice(0, 1).toUpperCase()}
             </div>
-            <div style={{ minWidth: 0 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <h1 style={{ margin: 0, fontSize: 18, fontWeight: 650 }}>{bot.name}</h1>
+            <div data-tauri-drag-region="" style={{ minWidth: 0 }}>
+              <div data-tauri-drag-region="" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <h1 data-tauri-drag-region="" style={{ margin: 0, fontSize: 18, fontWeight: 650 }}>{bot.name}</h1>
                 <span className={`ui-badge ${botNode?.status === "online" ? "ui-badge-ok" : "ui-badge-danger"}`}>
                   <span className={`status-dot ${botNode?.status === "online" ? "online" : "offline"}`} />
                   {botNode ? formatNodeDisplay(botNode) : bot.defaultNodeId}
@@ -627,6 +631,8 @@ export function BotHubView({
               )}
             </div>
           </div>
+
+          <div data-tauri-drag-region="" style={{ flex: "1 1 0px", minWidth: 8, alignSelf: "stretch" }} />
 
           <button
             type="button"

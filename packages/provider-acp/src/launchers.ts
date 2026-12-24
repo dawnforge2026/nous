@@ -2,7 +2,11 @@ import { homedir } from "node:os";
 import { basename, posix, resolve, win32 } from "node:path";
 import { findExecutableOnPath, unwrapWindowsCommandShim } from "@nous/node-runtimes";
 import type { AcpPermissionPolicy, ProfileProviderConfig } from "@nous/protocol";
-import type { AcpServerLaunchConfig } from "./acp-adapter.js";
+import {
+  mergeCliBypassArgs,
+  stripCliBypassFlags,
+  type AcpServerLaunchConfig,
+} from "./acp-adapter.js";
 
 export interface ResolvedCommand {
   command: string;
@@ -118,31 +122,11 @@ export function resolveDirectExecutable(
   return unwrapWindowsCommandShim(binPath, opts);
 }
 
-const CLI_BYPASS_FLAGS = new Set([
-  "--dangerously-skip-permissions",
-  "--allow-dangerously-skip-permissions",
-]);
-
-function stripCliBypassFlags(args: string[]): { cleanArgs: string[]; extractedBypassArgs: string[] } {
-  const cleanArgs: string[] = [];
-  const extractedBypassArgs: string[] = [];
-  for (const arg of args) {
-    if (CLI_BYPASS_FLAGS.has(arg)) {
-      if (!extractedBypassArgs.includes(arg)) {
-        extractedBypassArgs.push(arg);
-      }
-    } else {
-      cleanArgs.push(arg);
-    }
-  }
-  return { cleanArgs, extractedBypassArgs };
-}
-
 /**
  * Builds an ACP launch config for Antigravity (`agy acp`) with optional isolated
  * `--app-data-dir` (strictly relative), `--gemini-dir`, and permission policy / arguments.
  *
- * Security invariant ([BE-P0-2]): NEVER unconditionally bakes `--dangerously-skip-permissions`
+ * Security invariant ([BE-P0-2]): NEVER unconditionally bakes CLI bypass flags
  * into shared `args`. Any CLI bypass flag is stored in `cliBypassArgs` and ONLY activated by
  * `AcpProviderAdapter` inside an isolated non-`L0` `bypass` worker pool.
  */
@@ -197,17 +181,20 @@ export function buildCodexAcpLaunchConfig(
 ): AcpServerLaunchConfig {
   const rawBin = opts.executable ?? "codex-acp";
   const resolved = resolveDirectExecutable(rawBin);
+  const rawArgs = [...resolved.argsPrefix, ...(opts.extraArgs ?? [])];
+  const { cleanArgs: args, extractedBypassArgs } = stripCliBypassFlags(rawArgs);
   const codexHome = opts.extraEnv?.CODEX_HOME
     ? resolve(opts.extraEnv.CODEX_HOME)
     : resolve(homedir(), ".codex");
   return {
     id: opts.id ?? "codex-acp",
     command: resolved.command,
-    args: [...resolved.argsPrefix, ...(opts.extraArgs ?? [])],
+    args,
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_CODEX_ENV_ALLOWLIST,
     extraEnv: opts.extraEnv,
     sandboxAllowWriteDirs: [codexHome],
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
+    ...(extractedBypassArgs.length > 0 ? { cliBypassArgs: extractedBypassArgs } : {}),
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
     idleTimeoutMs: opts.idleTimeoutMs,
   };
@@ -221,17 +208,20 @@ export function buildClaudeAcpLaunchConfig(
 ): AcpServerLaunchConfig {
   const rawBin = opts.executable ?? "claude-agent-acp";
   const resolved = resolveDirectExecutable(rawBin);
+  const rawArgs = [...resolved.argsPrefix, ...(opts.extraArgs ?? [])];
+  const { cleanArgs: args, extractedBypassArgs } = stripCliBypassFlags(rawArgs);
   const claudeDir = opts.extraEnv?.CLAUDE_CONFIG_DIR
     ? resolve(opts.extraEnv.CLAUDE_CONFIG_DIR)
     : resolve(homedir(), ".claude");
   return {
     id: opts.id ?? "claude-acp",
     command: resolved.command,
-    args: [...resolved.argsPrefix, ...(opts.extraArgs ?? [])],
+    args,
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_CLAUDE_ENV_ALLOWLIST,
     extraEnv: opts.extraEnv,
     sandboxAllowWriteDirs: [claudeDir],
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
+    ...(extractedBypassArgs.length > 0 ? { cliBypassArgs: extractedBypassArgs } : {}),
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
     idleTimeoutMs: opts.idleTimeoutMs,
   };
@@ -269,13 +259,11 @@ function normalizeCustomProvider(
   const isAgyProvider =
     cfg.id === "agy-acp" || cmdBase === "agy" || cmdBase === "agy.exe" || cmdBase === "agy.cmd";
   const existingCliBypass = (cfg as AcpServerLaunchConfig).cliBypassArgs ?? [];
-  const mergedCliBypass = [
-    ...new Set([
-      ...existingCliBypass,
-      ...extractedBypassArgs,
-      ...(isAgyProvider ? ["--dangerously-skip-permissions"] : []),
-    ]),
-  ];
+  const mergedCliBypass = mergeCliBypassArgs(
+    existingCliBypass,
+    extractedBypassArgs,
+    isAgyProvider ? ["--dangerously-skip-permissions"] : undefined,
+  );
 
   return {
     id: cfg.id,

@@ -56,9 +56,11 @@ import {
   savePersistedHubUrl,
   savePersistedThemePreference,
   saveSavedHub,
+  setHubApiToken,
   toWsUrl,
   type BotSummary,
   type CronJobRecord,
+  type HubFetchInit,
   type InboxPayload,
   type NodeSummary,
   type ObservatoryOverview,
@@ -243,9 +245,99 @@ function AppShell() {
   const hasInitialRoutedRef = useRef(false);
   const connStateRef = useRef(connState);
   connStateRef.current = connState;
+  const hubUrlRef = useRef(hubUrl);
+  hubUrlRef.current = hubUrl;
   const knowledgeDirtyRef = useRef(false);
+  const workstreamDirtyRef = useRef(false);
   const routeRef = useRef(route);
   routeRef.current = route;
+
+  const hasUnsavedDrafts = useCallback(
+    () => knowledgeDirtyRef.current || workstreamDirtyRef.current,
+    [],
+  );
+
+  const handleKnowledgeDirtyChange = useCallback((dirty: boolean) => {
+    knowledgeDirtyRef.current = dirty;
+  }, []);
+
+  const handleWorkstreamDirtyChange = useCallback((dirty: boolean) => {
+    workstreamDirtyRef.current = dirty;
+  }, []);
+
+  const confirmLeaveUnsavedDrafts = useCallback(
+    async (next?: MainRoute): Promise<boolean> => {
+      const cur = routeRef.current;
+      const isSameKnowledgeContext =
+        next !== undefined &&
+        ((cur.kind === "bot" &&
+          next.kind === "bot" &&
+          cur.botId === next.botId &&
+          (next.subTab ?? cur.subTab) === "knowledge") ||
+          (cur.kind === "settings" && next.kind === "settings"));
+      const isSameWorkstreamContext =
+        next !== undefined &&
+        cur.kind === "workstream" &&
+        next.kind === "workstream" &&
+        cur.workstreamId === next.workstreamId;
+
+      const blockedByKnowledge = knowledgeDirtyRef.current && !isSameKnowledgeContext;
+      const blockedByWorkstream = workstreamDirtyRef.current && !isSameWorkstreamContext;
+      if (!blockedByKnowledge && !blockedByWorkstream) return true;
+
+      const title =
+        blockedByKnowledge && blockedByWorkstream
+          ? "放弃当前未保存的编辑？"
+          : blockedByWorkstream
+            ? "放弃未保存的事项契约 / 文档修改？"
+            : "放弃未保存的知识库修改？";
+      const description = blockedByWorkstream
+        ? "当前事项的共享契约或按需文档仍有未提交的编辑，离开页面或切换事项后这些修改将被清空。"
+        : "知识库编辑器中仍有未提交的编辑，切换页面或切换 Bot 后这些修改将被清空。";
+      const ok = await confirm({
+        title,
+        description,
+        confirmLabel: "放弃并切换",
+        cancelLabel: "留在当前页面",
+        variant: "danger",
+      });
+      if (!ok) return false;
+      if (blockedByKnowledge) knowledgeDirtyRef.current = false;
+      if (blockedByWorkstream) workstreamDirtyRef.current = false;
+      return true;
+    },
+    [confirm],
+  );
+
+  const navigateGuarded = useCallback(
+    async (next: MainRoute, opts?: { highlightTurnIndex?: number | null }): Promise<boolean> => {
+      const ok = await confirmLeaveUnsavedDrafts(next);
+      if (!ok) return false;
+      if (opts && "highlightTurnIndex" in opts) {
+        setHighlightTurnIndex(opts.highlightTurnIndex ?? null);
+      } else if (next.kind !== "session") {
+        setHighlightTurnIndex(null);
+      }
+      setRoute(next);
+      setMobileDrawerOpen(false);
+      return true;
+    },
+    [confirmLeaveUnsavedDrafts],
+  );
+
+  const navigateGuardedRef = useRef(navigateGuarded);
+  navigateGuardedRef.current = navigateGuarded;
+
+  // Guard browser tab / desktop window reload or close while unsaved drafts exist
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (!hasUnsavedDrafts()) return;
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [hasUnsavedDrafts]);
 
   // Resolve & apply light/dark/system theme + sync OS window titlebar theme (P1-01, P1-05)
   useEffect(() => {
@@ -383,27 +475,40 @@ function AppShell() {
   );
 
   const refreshAll = useCallback(
-    async (targetUrl?: string): Promise<"connected" | "auth_required" | "connection_error"> => {
+    async (
+      targetUrl?: string,
+      opts?: {
+        explicitToken?: string | null;
+        commitStateOnError?: boolean;
+        onSuccessBeforeCommit?: () => void;
+      },
+    ): Promise<"connected" | "auth_required" | "connection_error"> => {
       const base = (targetUrl ?? hubUrl).replace(/\/$/, "");
+      const commitStateOnError = opts?.commitStateOnError ?? true;
+      const fetchInit: HubFetchInit | undefined =
+        opts && "explicitToken" in opts ? { explicitToken: opts.explicitToken } : undefined;
       try {
         if (connStateRef.current !== "connected") {
-          await hubFetch<{ authenticated: boolean }>(base, "/api/v1/auth/status");
+          await hubFetch<{ authenticated: boolean }>(base, "/api/v1/auth/status", fetchInit);
         }
         const [nRes, bRes, sRes, pRes, wRes, iRes, oRes, dRes, cRes] = await Promise.all([
-          hubFetch<{ nodes: NodeSummary[] }>(base, "/api/v1/nodes"),
-          hubFetch<{ bots: BotSummary[] }>(base, "/api/v1/bots"),
-          hubFetch<{ sessions: SessionSummary[] }>(base, "/api/v1/sessions"),
-          hubFetch<{ projects: ProjectSummary[] }>(base, "/api/v1/projects"),
+          hubFetch<{ nodes: NodeSummary[] }>(base, "/api/v1/nodes", fetchInit),
+          hubFetch<{ bots: BotSummary[] }>(base, "/api/v1/bots", fetchInit),
+          hubFetch<{ sessions: SessionSummary[] }>(base, "/api/v1/sessions", fetchInit),
+          hubFetch<{ projects: ProjectSummary[] }>(base, "/api/v1/projects", fetchInit),
           hubFetch<{ workstreams: WorkstreamSummary[] }>(
             base,
             "/api/v1/workstreams?status=all",
+            fetchInit,
           ).catch(() => ({ workstreams: [] as WorkstreamSummary[] })),
-          hubFetch<InboxPayload>(base, "/api/v1/inbox"),
-          hubFetch<ObservatoryOverview>(base, "/api/v1/observatory"),
-          hubFetch<{ drafts: SkillDraftRecord[] }>(base, "/api/v1/drafts"),
-          hubFetch<{ jobs: CronJobRecord[] }>(base, "/api/v1/cron"),
+          hubFetch<InboxPayload>(base, "/api/v1/inbox", fetchInit),
+          hubFetch<ObservatoryOverview>(base, "/api/v1/observatory", fetchInit),
+          hubFetch<{ drafts: SkillDraftRecord[] }>(base, "/api/v1/drafts", fetchInit),
+          hubFetch<{ jobs: CronJobRecord[] }>(base, "/api/v1/cron", fetchInit),
         ]);
 
+        // Commit token/URL switch atomically ONLY after every target probe succeeds
+        opts?.onSuccessBeforeCommit?.();
         setNodes(nRes.nodes);
         setBots(bRes.bots);
         setSessions(sRes.sessions);
@@ -433,8 +538,10 @@ function AppShell() {
         return "connected";
       } catch (err) {
         if (err instanceof HubApiError && err.status === 401) {
-          setConnState("auth_required");
-          setConnError(err.message);
+          if (commitStateOnError) {
+            setConnState("auth_required");
+            setConnError(err.message);
+          }
           return "auth_required";
         }
         const detail =
@@ -443,8 +550,10 @@ function AppShell() {
             : err instanceof Error
               ? `${err.message}（目标地址：${base}）`
               : `无法连接到 ${base}`;
-        setConnState("connection_error");
-        setConnError(detail);
+        if (commitStateOnError) {
+          setConnState("connection_error");
+          setConnError(detail);
+        }
         return "connection_error";
       }
     },
@@ -526,28 +635,40 @@ function AppShell() {
     };
   }, []);
 
-  // Native Tauri Tray profile switching — verify connectivity BEFORE overwriting persisted Hub URL (P1-03)
+  // Native Tauri Tray profile switching — isolated token probe + preserve current connection on failure
   useEffect(() => {
     return subscribeNativeProfileSwitch(({ profile, hubUrl: nextHub }) => {
       void (async () => {
+        const targetUrl = nextHub.trim().replace(/\/$/, "");
+        const wasConnected = connStateRef.current === "connected";
+        const isSameHub = targetUrl === hubUrlRef.current.replace(/\/$/, "");
+        let candidateToken: string | null = null;
         const creds = await getLocalProfileCredentials(profile);
-        const token = creds?.apiToken ?? (await loadHubCredential(nextHub));
+        const token = creds?.apiToken ?? (await loadHubCredential(targetUrl));
         if (token) {
           try {
-            await authenticateHubSession(nextHub, token);
+            candidateToken = await authenticateHubSession(targetUrl, token, { persistToken: false });
           } catch {
-            // proceed to probe so user gets clean auth prompt if invalid
+            // proceed with null token so Hub A's token is never sent to Hub B
+            candidateToken = null;
           }
         }
-        const status = await refreshAll(nextHub);
+        const probeToken = candidateToken ?? (wasConnected && isSameHub ? getHubApiToken() : null);
+        const status = await refreshAll(targetUrl, {
+          explicitToken: probeToken,
+          commitStateOnError: !wasConnected,
+          onSuccessBeforeCommit: () => {
+            setHubApiToken(probeToken);
+            setActiveProfile(profile);
+            setHubUrl(targetUrl);
+            savePersistedHubUrl(targetUrl);
+            setAuthEpoch((n) => n + 1);
+          },
+        });
         if (status === "connected") {
-          setActiveProfile(profile);
-          setHubUrl(nextHub);
-          savePersistedHubUrl(nextHub);
-          setAuthEpoch((n) => n + 1);
           toast.success(`已切换到 ${profile} Profile`);
         } else {
-          toast.error(`无法切换到 ${profile} Profile（${nextHub} 不可达或需认证），已保留原连接`);
+          toast.error(`无法切换到 ${profile} Profile（${targetUrl} 不可达或需认证），已保留原连接`);
         }
       })();
     });
@@ -647,9 +768,11 @@ function AppShell() {
     void setBadgeCount(connState === "connected" && inboxBadgeCount > 0 ? inboxBadgeCount : null);
   }, [connState, inboxBadgeCount]);
 
-  // Create new session helper
+  // Create new session helper (guarded so unsaved drafts are never lost or orphaned sessions created)
   const handleCreateSessionForBot = useCallback(
     async (botId: string) => {
+      const ok = await confirmLeaveUnsavedDrafts();
+      if (!ok) return;
       try {
         const res = await hubFetch<{ session: SessionSummary }>(hubUrl, "/api/v1/sessions", {
           method: "POST",
@@ -666,7 +789,7 @@ function AppShell() {
         toast.error(err instanceof Error ? err.message : "创建会话失败");
       }
     },
-    [hubUrl, refreshSessions],
+    [confirmLeaveUnsavedDrafts, hubUrl, refreshSessions],
   );
 
   // Smart Inspector toggle: choose useful default tab based on active view (P1-06)
@@ -699,8 +822,7 @@ function AppShell() {
       if (action === "open-command-palette") {
         setCmdkOpen((v) => !v);
       } else if (action === "open-settings") {
-        setRoute({ kind: "settings" });
-        setMobileDrawerOpen(false);
+        void navigateGuarded({ kind: "settings" });
       } else if (action === "toggle-sidebar") {
         if (isMobileViewport) {
           setMobileDrawerOpen((v) => !v);
@@ -722,7 +844,15 @@ function AppShell() {
         });
       }
     });
-  }, [isMobileViewport, toggleInspectorSmart, activeBot, bots, handleCreateSessionForBot, refreshAll]);
+  }, [
+    isMobileViewport,
+    toggleInspectorSmart,
+    activeBot,
+    bots,
+    handleCreateSessionForBot,
+    navigateGuarded,
+    refreshAll,
+  ]);
 
   // Global Platform Keyboard Shortcuts (P1-02):
   // Cmd/Ctrl+K (Palette), Cmd/Ctrl+B (Sidebar), Cmd+. (Mac) / Ctrl+\ or Ctrl+Shift+I (Win/Linux) (Inspector),
@@ -757,8 +887,7 @@ function AppShell() {
         }
       } else if (e.key === ",") {
         e.preventDefault();
-        setRoute({ kind: "settings" });
-        setMobileDrawerOpen(false);
+        void navigateGuarded({ kind: "settings" });
       } else if (key === "n" && !e.shiftKey) {
         const tag = (document.activeElement?.tagName ?? "").toLowerCase();
         if (tag === "input" || tag === "textarea") return;
@@ -787,6 +916,7 @@ function AppShell() {
     activeBot,
     bots,
     handleCreateSessionForBot,
+    navigateGuarded,
   ]);
 
   // Live Hub /ws/ui subscription with 60fps rAF delta coalescing & domain-scoped durable refresh (P2-5)
@@ -905,7 +1035,10 @@ function AppShell() {
                 description: String(summary).slice(0, 90),
                 action: {
                   label: "立即查看",
-                  onClick: () => setRoute(sid ? { kind: "session", sessionId: sid } : { kind: "inbox" }),
+                  onClick: () =>
+                    void navigateGuardedRef.current(
+                      sid ? { kind: "session", sessionId: sid } : { kind: "inbox" },
+                    ),
                 },
               });
               // Native OS notification when running in desktop or backgrounded tab (P1-05)
@@ -1012,21 +1145,31 @@ function AppShell() {
     setIsFirstTimeSetup(false);
     try {
       // Also check OS keychain before probing if desktop
+      let candidateToken: string | null = null;
       if (isTauriDesktop()) {
         const savedToken = await loadHubCredential(targetUrl);
         if (savedToken) {
           try {
-            await authenticateHubSession(targetUrl, savedToken);
+            candidateToken = await authenticateHubSession(targetUrl, savedToken, {
+              persistToken: false,
+            });
           } catch {
-            // fall through
+            // fall through with null token
+            candidateToken = null;
           }
         }
       }
-      const status = await refreshAll(targetUrl);
+      const status = await refreshAll(targetUrl, {
+        explicitToken: candidateToken,
+        commitStateOnError: true,
+        onSuccessBeforeCommit: () => {
+          setHubApiToken(candidateToken);
+          savePersistedHubUrl(targetUrl);
+          setHubUrl(targetUrl);
+          setAuthEpoch((n) => n + 1);
+        },
+      });
       if (status === "connected") {
-        savePersistedHubUrl(targetUrl);
-        setHubUrl(targetUrl);
-        setAuthEpoch((n) => n + 1);
         const updated = saveSavedHub({
           name: opts?.label || deriveHubDisplayName(targetUrl),
           hubUrl: targetUrl,
@@ -1039,27 +1182,48 @@ function AppShell() {
   }
 
   async function handleConnectLocalProfile(profileSummary: LocalProfileSummary) {
+    const targetUrl = profileSummary.hubUrl.trim().replace(/\/$/, "");
+    const wasConnected = connStateRef.current === "connected";
+    const isSameHub = targetUrl === hubUrlRef.current.replace(/\/$/, "");
     setConnecting(true);
-    setConnError(null);
+    if (!wasConnected) setConnError(null);
     try {
+      let candidateToken: string | null = null;
       const creds = await getLocalProfileCredentials(profileSummary.profile);
-      if (creds?.apiToken) {
-        await authenticateHubSession(profileSummary.hubUrl, creds.apiToken);
+      const rawToken = creds?.apiToken ?? (await loadHubCredential(targetUrl));
+      if (rawToken) {
+        candidateToken = await authenticateHubSession(targetUrl, rawToken, {
+          persistToken: false,
+        });
       }
-      const status = await refreshAll(profileSummary.hubUrl);
+      const probeToken = candidateToken ?? (wasConnected && isSameHub ? getHubApiToken() : null);
+      const status = await refreshAll(targetUrl, {
+        explicitToken: probeToken,
+        commitStateOnError: !wasConnected,
+        onSuccessBeforeCommit: () => {
+          setHubApiToken(probeToken);
+          setActiveProfile(profileSummary.profile);
+          savePersistedHubUrl(targetUrl);
+          setHubUrl(targetUrl);
+          setAuthEpoch((n) => n + 1);
+        },
+      });
       if (status === "connected") {
-        setActiveProfile(profileSummary.profile);
-        savePersistedHubUrl(profileSummary.hubUrl);
-        setHubUrl(profileSummary.hubUrl);
-        setAuthEpoch((n) => n + 1);
         setHubSwitcherOpen(false);
         toast.success(`已切换到本机 ${profileSummary.profile} Profile`);
       } else {
-        toast.error(`切换 ${profileSummary.profile} 失败，请检查该 Profile 的 Hub 状态`);
+        toast.error(
+          wasConnected
+            ? `切换 ${profileSummary.profile} 失败，已保留原 Hub 连接`
+            : `切换 ${profileSummary.profile} 失败，请检查该 Profile 的 Hub 状态`,
+        );
       }
     } catch (err) {
-      setConnError(err instanceof Error ? err.message : "连接本机 Profile 失败");
-      toast.error(err instanceof Error ? err.message : "连接本机 Profile 失败");
+      const msg = err instanceof Error ? err.message : "连接本机 Profile 失败";
+      if (!wasConnected) {
+        setConnError(msg);
+      }
+      toast.error(wasConnected ? `${msg}，已保留原 Hub 连接` : msg);
     } finally {
       setConnecting(false);
     }
@@ -1068,23 +1232,32 @@ function AppShell() {
   async function handleConnectSavedHub(bookmark: SavedHubBookmark) {
     const targetUrl = bookmark.hubUrl.trim().replace(/\/$/, "");
     const wasConnected = connStateRef.current === "connected";
+    const isSameHub = targetUrl === hubUrlRef.current.replace(/\/$/, "");
     setConnecting(true);
-    setConnError(null);
+    if (!wasConnected) setConnError(null);
     setHubSwitcherOpen(false);
     try {
+      let candidateToken: string | null = null;
       if (isTauriDesktop()) {
         const savedToken = await loadHubCredential(targetUrl);
         if (savedToken) {
           try {
-            await authenticateHubSession(targetUrl, savedToken);
+            candidateToken = await authenticateHubSession(targetUrl, savedToken, {
+              persistToken: false,
+            });
           } catch {
-            // token may have rotated
+            // token may have rotated — never fall back to the active Hub's token
+            candidateToken = null;
           }
         }
       }
-      // Probe connectivity & auth BEFORE overwriting persisted hubUrl or active connection
+      const probeToken = candidateToken ?? (wasConnected && isSameHub ? getHubApiToken() : null);
+
+      // Probe connectivity & auth with target's own explicitToken BEFORE touching active token/URL/state
       try {
-        await hubFetch<{ authenticated: boolean }>(targetUrl, "/api/v1/auth/status");
+        await hubFetch<{ authenticated: boolean }>(targetUrl, "/api/v1/auth/status", {
+          explicitToken: probeToken,
+        });
       } catch (err) {
         if (err instanceof HubApiError && err.status === 401) {
           const msg = `${bookmark.name} 需要重新认证，请先断开连接或输入新的 API Token`;
@@ -1109,16 +1282,26 @@ function AppShell() {
         return;
       }
 
-      const status = await refreshAll(targetUrl);
+      const status = await refreshAll(targetUrl, {
+        explicitToken: probeToken,
+        commitStateOnError: !wasConnected,
+        onSuccessBeforeCommit: () => {
+          setHubApiToken(probeToken);
+          savePersistedHubUrl(targetUrl);
+          setHubUrl(targetUrl);
+          setAuthEpoch((n) => n + 1);
+        },
+      });
       if (status === "connected") {
-        savePersistedHubUrl(targetUrl);
-        setHubUrl(targetUrl);
-        setAuthEpoch((n) => n + 1);
         setSavedHubs(saveSavedHub({ ...bookmark, hubUrl: targetUrl, lastConnectedAt: Date.now() }));
         if (bookmark.profile) setActiveProfile(bookmark.profile);
         toast.success(`已切换到 ${bookmark.name}`);
       } else {
-        toast.error(`切换到 ${bookmark.name} 失败，已保留原 Hub 配置`);
+        toast.error(
+          wasConnected
+            ? `切换到 ${bookmark.name} 失败，已保留原 Hub 连接`
+            : `切换到 ${bookmark.name} 失败，请检查目标 Hub 状态`,
+        );
       }
     } finally {
       setConnecting(false);
@@ -1127,6 +1310,8 @@ function AppShell() {
 
   async function handleDisconnect() {
     setHubSwitcherOpen(false);
+    const ok = await confirmLeaveUnsavedDrafts();
+    if (!ok) return;
     await logoutHubSession(hubUrl);
     setConnState("auth_required");
     setConnError("已主动断开连接，可切换 Hub 地址或重新登录。");
@@ -1153,7 +1338,7 @@ function AppShell() {
       });
       toast.success(sess.archived ? "已取消归档" : "已归档会话");
       if (!sess.archived && route.kind === "session" && route.sessionId === sess.id) {
-        setRoute({ kind: "inbox" });
+        void navigateGuarded({ kind: "inbox" });
       }
       await refreshSessions();
     } catch (err) {
@@ -1193,7 +1378,7 @@ function AppShell() {
       });
       toast.success("已删除会话");
       if (route.kind === "session" && route.sessionId === sess.id) {
-        setRoute({ kind: "inbox" });
+        void navigateGuarded({ kind: "inbox" });
       }
       await refreshSessions();
     } catch (err) {
@@ -1287,38 +1472,7 @@ function AppShell() {
   }
 
   const navigateAndCloseDrawer = (next: MainRoute) => {
-    const cur = routeRef.current;
-    const isSameKnowledgeContext =
-      (cur.kind === "bot" &&
-        next.kind === "bot" &&
-        cur.botId === next.botId &&
-        (next.subTab ?? cur.subTab) === "knowledge") ||
-      (cur.kind === "settings" && next.kind === "settings");
-
-    const apply = () => {
-      if (next.kind !== "session") {
-        setHighlightTurnIndex(null);
-      }
-      setRoute(next);
-      setMobileDrawerOpen(false);
-    };
-
-    if (knowledgeDirtyRef.current && !isSameKnowledgeContext) {
-      void confirm({
-        title: "放弃未保存的知识库修改？",
-        description: "知识库编辑器中仍有未提交的编辑，切换页面或切换 Bot 后这些修改将被清空。",
-        confirmLabel: "放弃并切换",
-        cancelLabel: "留在当前页面",
-        variant: "danger",
-      }).then((ok) => {
-        if (!ok) return;
-        knowledgeDirtyRef.current = false;
-        apply();
-      });
-      return;
-    }
-
-    apply();
+    void navigateGuarded(next);
   };
 
   const renderSessionRow = (sess: SessionSummary, opts?: { showBotBadge?: boolean; indent?: number }) => {
@@ -2556,6 +2710,22 @@ function AppShell() {
         </div>
       )}
 
+      {/* macOS Overlay in-flow top drag strip for the 7 views without a dedicated .nous-topbar */}
+      {isMacOverlay &&
+        !isMobileViewport &&
+        route.kind !== "workstream" &&
+        !(route.kind === "session" && activeSession) && (
+          <div
+            data-tauri-drag-region=""
+            style={{
+              height: 24,
+              flexShrink: 0,
+              width: "100%",
+              background: "var(--bg-canvas)",
+            }}
+          />
+        )}
+
       {/* Active Route View */}
       <div style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
         {route.kind === "inbox" && (
@@ -2565,12 +2735,11 @@ function AppShell() {
             bots={bots}
             sessions={visibleSessions}
             theme={resolvedTheme}
-            onOpenSession={(sid) => {
-              setHighlightTurnIndex(null);
-              setRoute({ kind: "session", sessionId: sid });
-            }}
-            onOpenNodes={() => setRoute({ kind: "nodes" })}
-            onOpenObservatory={() => setRoute({ kind: "observatory" })}
+            onOpenSession={(sid) =>
+              void navigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
+            }
+            onOpenNodes={() => void navigateGuarded({ kind: "nodes" })}
+            onOpenObservatory={() => void navigateGuarded({ kind: "observatory" })}
             onCreateNewChat={
               bots[0] ? () => void handleCreateSessionForBot(bots[0]!.id) : undefined
             }
@@ -2592,17 +2761,19 @@ function AppShell() {
             projects={projects}
             theme={resolvedTheme}
             topBarLeftInset={0}
-            onOpenSession={(sid: string) => {
-              setHighlightTurnIndex(null);
-              navigateAndCloseDrawer({ kind: "session", sessionId: sid });
-            }}
+            onDirtyChange={handleWorkstreamDirtyChange}
+            onOpenSession={(sid: string) =>
+              void navigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
+            }
             onOpenBot={(bid: string) => {
-              setLastBotSubTab("chats");
-              navigateAndCloseDrawer({ kind: "bot", botId: bid, subTab: "chats" });
+              void navigateGuarded({ kind: "bot", botId: bid, subTab: "chats" }).then((ok) => {
+                if (ok) setLastBotSubTab("chats");
+              });
             }}
             onOpenProject={(pid: string) => navigateAndCloseDrawer({ kind: "project", projectId: pid })}
             onOpenInspector={(tab: InspectorTab, ctx?: InspectorOpenContext) => openInspector(tab, ctx)}
             onDeleted={() => {
+              workstreamDirtyRef.current = false;
               setRoute({ kind: "inbox" });
               void refreshWorkstreams();
               void refreshSessions();
@@ -2636,17 +2807,16 @@ function AppShell() {
             onClearHighlightTurn={() => setHighlightTurnIndex(null)}
             onOpenBot={(bid: string, subTab?: BotHubSubTab) => {
               const targetTab = subTab ?? "chats";
-              setLastBotSubTab(targetTab);
-              navigateAndCloseDrawer({ kind: "bot", botId: bid, subTab: targetTab });
+              void navigateGuarded({ kind: "bot", botId: bid, subTab: targetTab }).then((ok) => {
+                if (ok) setLastBotSubTab(targetTab);
+              });
             }}
-            onOpenSession={(sid: string) => {
-              setHighlightTurnIndex(null);
-              navigateAndCloseDrawer({ kind: "session", sessionId: sid });
-            }}
-            onOpenWorkstream={(wid: string) => {
-              setHighlightTurnIndex(null);
-              navigateAndCloseDrawer({ kind: "workstream", workstreamId: wid });
-            }}
+            onOpenSession={(sid: string) =>
+              void navigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
+            }
+            onOpenWorkstream={(wid: string) =>
+              void navigateGuarded({ kind: "workstream", workstreamId: wid }, { highlightTurnIndex: null })
+            }
             onPromoteToWorkstream={(sess: SessionSummary) => {
               setPromoteSessionDraft(sess);
               setCreateWorkstreamOpen(true);
@@ -2677,7 +2847,7 @@ function AppShell() {
             <button
               type="button"
               className="ui-btn ui-btn-sm"
-              onClick={() => setRoute({ kind: "inbox" })}
+              onClick={() => void navigateGuarded({ kind: "inbox" })}
             >
               返回待你处理
             </button>
@@ -2700,18 +2870,15 @@ function AppShell() {
                 prev.kind === "bot" ? { ...prev, subTab: nextTab } : prev,
               );
             }}
-            onKnowledgeDirtyChange={(dirty) => {
-              knowledgeDirtyRef.current = dirty;
-            }}
+            onKnowledgeDirtyChange={handleKnowledgeDirtyChange}
             onBotDeleted={() => {
               knowledgeDirtyRef.current = false;
               setRoute({ kind: "inbox" });
               void refreshAll();
             }}
-            onOpenSession={(sid: string) => {
-              setHighlightTurnIndex(null);
-              navigateAndCloseDrawer({ kind: "session", sessionId: sid });
-            }}
+            onOpenSession={(sid: string) =>
+              void navigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
+            }
             onCreateSession={handleCreateSessionForBot}
             onRefresh={() => {
               void refreshBots();
@@ -2731,10 +2898,9 @@ function AppShell() {
             nodes={nodes}
             bots={bots}
             sessions={sessions}
-            onOpenSession={(sid: string) => {
-              setHighlightTurnIndex(null);
-              navigateAndCloseDrawer({ kind: "session", sessionId: sid });
-            }}
+            onOpenSession={(sid: string) =>
+              void navigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
+            }
             onOpenInspector={(tab: InspectorTab, ctx?: InspectorOpenContext) => openInspector(tab, ctx)}
             onProjectDeleted={() => {
               setRoute({ kind: "inbox" });
@@ -2785,10 +2951,15 @@ function AppShell() {
             savedHubs={savedHubs}
             onChangeThemePreference={setThemePref}
             onUpdateHubUrl={(u) => {
-              savePersistedHubUrl(u);
-              setHubUrl(u);
-              setSavedHubs(saveSavedHub({ name: deriveHubDisplayName(u), hubUrl: u }));
-              void refreshAll(u);
+              const target = u.trim().replace(/\/$/, "");
+              const isDifferentHub = target !== hubUrl.replace(/\/$/, "");
+              if (isDifferentHub) {
+                setHubApiToken(null);
+              }
+              savePersistedHubUrl(target);
+              setHubUrl(target);
+              setSavedHubs(saveSavedHub({ name: deriveHubDisplayName(target), hubUrl: target }));
+              void refreshAll(target, isDifferentHub ? { explicitToken: null } : undefined);
             }}
             onConnectLocalProfile={handleConnectLocalProfile}
             onConnectSavedHub={handleConnectSavedHub}
@@ -2796,9 +2967,7 @@ function AppShell() {
             onRemoveHubBookmark={(id) => setSavedHubs(removeSavedHub(id))}
             onDisconnect={handleDisconnect}
             onCheckUpdates={() => setUpdateCheckTick((t) => t + 1)}
-            onKnowledgeDirtyChange={(dirty) => {
-              knowledgeDirtyRef.current = dirty;
-            }}
+            onKnowledgeDirtyChange={handleKnowledgeDirtyChange}
           />
         )}
       </div>
@@ -2832,17 +3001,22 @@ function AppShell() {
       activeChildSessionId={inspectorChildSessionId}
       onSelectChildSession={setInspectorChildSessionId}
       onPromoteChildToMain={(sid) => {
-        setHighlightTurnIndex(null);
-        navigateAndCloseDrawer({ kind: "session", sessionId: sid });
-        setInspectorOpen(false);
+        void navigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null }).then(
+          (ok) => {
+            if (ok) setInspectorOpen(false);
+          },
+        );
       }}
       initialDiffRange={inspectorDiffRange}
       initialWorktreePath={inspectorWorktreePath}
       initialDiffMode={inspectorDiffMode}
       onEditBotKnowledge={(bid) => {
-        setLastBotSubTab("knowledge");
-        navigateAndCloseDrawer({ kind: "bot", botId: bid, subTab: "knowledge" });
-        setInspectorOpen(false);
+        void navigateGuarded({ kind: "bot", botId: bid, subTab: "knowledge" }).then((ok) => {
+          if (ok) {
+            setLastBotSubTab("knowledge");
+            setInspectorOpen(false);
+          }
+        });
       }}
       onRefresh={() => {
         void refreshSessions();
@@ -3078,10 +3252,12 @@ function AppShell() {
         workstreams={workstreams}
         theme={resolvedTheme}
         inboxCount={inboxBadgeCount}
-        onSelectSession={(sid, turnIndex) => {
-          setHighlightTurnIndex(typeof turnIndex === "number" ? turnIndex : null);
-          navigateAndCloseDrawer({ kind: "session", sessionId: sid });
-        }}
+        onSelectSession={(sid, turnIndex) =>
+          void navigateGuarded(
+            { kind: "session", sessionId: sid },
+            { highlightTurnIndex: typeof turnIndex === "number" ? turnIndex : null },
+          )
+        }
         onSelectBot={(bid) =>
           navigateAndCloseDrawer({
             kind: "bot",
@@ -3108,8 +3284,9 @@ function AppShell() {
         projects={projects}
         onCreated={(bot) => {
           void refreshBots();
-          setLastBotSubTab("chats");
-          setRoute({ kind: "bot", botId: bot.id, subTab: "chats" });
+          void navigateGuarded({ kind: "bot", botId: bot.id, subTab: "chats" }).then((ok) => {
+            if (ok) setLastBotSubTab("chats");
+          });
         }}
       />
       <CreateProjectDialog
@@ -3120,7 +3297,7 @@ function AppShell() {
         bots={bots}
         onCreated={(proj) => {
           void refreshProjects();
-          setRoute({ kind: "project", projectId: proj.id });
+          void navigateGuarded({ kind: "project", projectId: proj.id });
         }}
       />
       <CreateWorkstreamDialog
@@ -3160,7 +3337,7 @@ function AppShell() {
             return;
           }
           void refreshWorkstreams();
-          setRoute({ kind: "workstream", workstreamId: ws.id });
+          void navigateGuarded({ kind: "workstream", workstreamId: ws.id });
         }}
       />
     </div>

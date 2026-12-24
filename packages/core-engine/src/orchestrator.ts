@@ -565,7 +565,7 @@ export class CoreOrchestrator {
         .prepare(
           `SELECT id, run_id, session_id, generation, state
            FROM jobs
-           WHERE node_id = ? AND state IN ('running', 'waiting_approval')`,
+           WHERE node_id = ? AND state IN ('running', 'waiting_approval', 'stalled')`,
         )
         .all(nodeId) as Array<{
         id: string;
@@ -587,9 +587,15 @@ export class CoreOrchestrator {
           sess.generation === job.generation
         ) {
           reattachedRunIds.push(job.run_id);
-          this.coreDb.db
-            .prepare("UPDATE jobs SET last_activity_at = ? WHERE id = ?")
-            .run(now, job.id);
+          if (job.state === "stalled") {
+            this.coreDb.db
+              .prepare("UPDATE jobs SET state = 'running', last_activity_at = ? WHERE id = ?")
+              .run(now, job.id);
+          } else {
+            this.coreDb.db
+              .prepare("UPDATE jobs SET last_activity_at = ? WHERE id = ?")
+              .run(now, job.id);
+          }
         } else {
           retiredRunIds.push(job.run_id);
           this.coreDb.db
@@ -650,6 +656,7 @@ export class CoreOrchestrator {
             (job.state === "cancelled" ||
               job.state === "failed" ||
               job.state === "succeeded" ||
+              job.state === "stalled" ||
               job.state === "interrupted_unknown"),
         );
         const isStaleJobGen = Boolean(job && live.generation < job.generation);
@@ -2687,12 +2694,32 @@ export class CoreOrchestrator {
       summary_text: string;
       batch_id: string | null;
       created_at: number;
+      batch_wake_policy?: string | null;
+      batch_status?: string | null;
+      batch_expected_sessions?: string | null;
+      batch_completed_sessions?: string | null;
     };
+
+    const parseSessionList = (raw: string | null | undefined): string[] => {
+      if (!raw) return [];
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+      } catch {
+        return [];
+      }
+    };
+
+    const FAILURE_REPORT_STATUSES = new Set(["failed", "error", "cancelled"]);
 
     const rows: ReportRow[] = opts?.readyOnly
       ? (this.coreDb.db
           .prepare(
-            `SELECT r.id, r.parent_session_id, r.child_session_id, r.bot_name, r.status, r.summary_text, r.batch_id, r.created_at
+            `SELECT r.id, r.parent_session_id, r.child_session_id, r.bot_name, r.status, r.summary_text, r.batch_id, r.created_at,
+                    b.wake_policy AS batch_wake_policy,
+                    b.status AS batch_status,
+                    b.expected_sessions AS batch_expected_sessions,
+                    b.completed_sessions AS batch_completed_sessions
              FROM pending_child_reports r
              LEFT JOIN delegation_batches b ON b.id = r.batch_id
              WHERE r.parent_session_id = ?
@@ -2710,7 +2737,26 @@ export class CoreOrchestrator {
           )
           .all(parentSessionId) as ReportRow[]);
 
-    return rows.map((r) => ({
+    const filteredRows = opts?.readyOnly
+      ? rows.filter((r) => {
+          if (
+            r.batch_id !== null &&
+            r.batch_status === "flushed" &&
+            r.batch_wake_policy === "wait_all_or_error"
+          ) {
+            const expected = parseSessionList(r.batch_expected_sessions);
+            const completed = parseSessionList(r.batch_completed_sessions);
+            const allCompleted =
+              expected.length === 0 || expected.every((sid) => completed.includes(sid));
+            if (!allCompleted) {
+              return FAILURE_REPORT_STATUSES.has(r.status.toLowerCase());
+            }
+          }
+          return true;
+        })
+      : rows;
+
+    return filteredRows.map((r) => ({
       id: r.id,
       parentSessionId: r.parent_session_id,
       childSessionId: r.child_session_id,
@@ -3756,7 +3802,7 @@ export class CoreOrchestrator {
         this.coreDb.db
           .prepare(
             `UPDATE jobs SET state = 'cancelled', error_text = ?, finished_at = ?
-             WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval')`,
+             WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval', 'stalled')`,
           )
           .run(reason, now, s.id);
 
@@ -3770,7 +3816,7 @@ export class CoreOrchestrator {
         this.coreDb.db
           .prepare(
             `UPDATE delegation_batches SET status = 'cancelled', updated_at = ?
-             WHERE parent_session_id = ? AND status = 'open'`,
+             WHERE parent_session_id = ? AND status IN ('open', 'flushed')`,
           )
           .run(now, s.id);
 
@@ -4030,7 +4076,12 @@ export class CoreOrchestrator {
   public searchHistory(
     query: string,
     limit = 20,
-    opts?: { botId?: string; workstreamId?: string; includeArchived?: boolean },
+    opts?: {
+      botId?: string;
+      workstreamId?: string;
+      rootSessionId?: string;
+      includeArchived?: boolean;
+    },
   ): SessionSearchHit[] {
     const trimmed = query.trim();
     if (!trimmed) return [];
@@ -4049,13 +4100,17 @@ export class CoreOrchestrator {
 
     const extraConditions: string[] = [];
     const extraParams: Array<string | number> = [];
-    if (opts?.botId) {
+    if (opts?.botId !== undefined) {
       extraConditions.push("s.bot_id = ?");
       extraParams.push(opts.botId);
     }
-    if (opts?.workstreamId) {
+    if (opts?.workstreamId !== undefined) {
       extraConditions.push("s.workstream_id = ?");
       extraParams.push(opts.workstreamId);
+    }
+    if (opts?.rootSessionId !== undefined) {
+      extraConditions.push("s.root_session_id = ?");
+      extraParams.push(opts.rootSessionId);
     }
     if (opts?.includeArchived === false) {
       extraConditions.push("s.archived = 0");
@@ -4118,7 +4173,12 @@ export class CoreOrchestrator {
   public searchSessionEvents(
     query: string,
     limit = 20,
-    opts?: { botId?: string; workstreamId?: string; includeArchived?: boolean },
+    opts?: {
+      botId?: string;
+      workstreamId?: string;
+      rootSessionId?: string;
+      includeArchived?: boolean;
+    },
   ): SessionSearchHit[] {
     return this.searchHistory(query, limit, opts);
   }
@@ -4777,6 +4837,7 @@ export class CoreOrchestrator {
     retryable: boolean,
     maxAttempts = 5,
     baseBackoffMs = 500,
+    maxBackoffMs = 30_000,
   ): { deadLettered: boolean; unlockedCheckpointSessionId?: string } {
     const now = Date.now();
     const published: DurableEventBroadcast[] = [];
@@ -4882,7 +4943,11 @@ export class CoreOrchestrator {
         return;
       }
 
-      const backoffMs = Math.min(30_000, Math.max(10, baseBackoffMs) * 2 ** Math.max(0, row.attempts - 1));
+      const effectiveCapMs = Math.max(10, Math.min(30_000, maxBackoffMs));
+      const backoffMs = Math.min(
+        effectiveCapMs,
+        Math.max(10, baseBackoffMs) * 2 ** Math.max(0, row.attempts - 1),
+      );
       this.coreDb.db
         .prepare(
           "UPDATE outbox_effects SET status = 'pending', next_retry_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
@@ -4898,6 +4963,32 @@ export class CoreOrchestrator {
       deadLettered,
       ...(unlockedCheckpointSessionId ? { unlockedCheckpointSessionId } : {}),
     };
+  }
+
+  /**
+   * Revives recently dead-lettered control-lane effects (`policy.approval_resolve`, `node.cancel`)
+   * targeting `targetNodeId` back to `status = 'pending'` for immediate delivery on `node.register` reconnect.
+   * Effects older than `withinMs` (by creation or last update) are never revived to prevent flapping loops.
+   */
+  public reviveRecentDeadControlEffects(
+    targetNodeId: string,
+    withinMs = 300_000,
+    now = Date.now(),
+  ): number {
+    const cutoff = now - Math.max(0, withinMs);
+    const info = this.coreDb.db
+      .prepare(
+        `UPDATE outbox_effects
+         SET status = 'pending', attempts = 0, next_retry_at = ?, updated_at = ?
+         WHERE target = ?
+           AND lane = 'control'
+           AND status = 'dead'
+           AND effect_type IN ('policy.approval_resolve', 'node.cancel')
+           AND created_at >= ?
+           AND updated_at >= ?`,
+      )
+      .run(now, now, targetNodeId, cutoff, cutoff);
+    return Number(info.changes);
   }
 
   /**

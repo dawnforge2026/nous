@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { DiffModeEnum, DiffView } from "@git-diff-view/react";
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronRight,
   Columns2,
@@ -138,7 +139,7 @@ export function DiffViewerPanel({
     );
   }
 
-  if (error) {
+  if (error && files.length === 0) {
     return (
       <div
         style={{
@@ -168,6 +169,29 @@ export function DiffViewerPanel({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
+      {/* Subtle inline warning when a silent background refresh fails while existing Diff stays rendered */}
+      {error && (
+        <div
+          role="status"
+          style={{
+            padding: "6px 12px",
+            borderBottom: "1px solid var(--border-hairline)",
+            background: "var(--status-warn-bg)",
+            color: "var(--status-warn)",
+            fontSize: 12,
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            flexShrink: 0,
+          }}
+        >
+          <AlertTriangle size={13} style={{ flexShrink: 0 }} />
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            后台刷新失败（已保留上次 Diff）：{error}
+          </span>
+        </div>
+      )}
+
       {/* Toolbar */}
       <div
         style={{

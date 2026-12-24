@@ -171,4 +171,39 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("enforces CI and Release workflow signing, notarization, pwsh quoting, and pnpm version invariants", () => {
+    const rootPkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf-8")) as {
+      packageManager?: string;
+    };
+    expect(rootPkg.packageManager).toMatch(/^pnpm@\d+\.\d+\.\d+/);
+
+    const ciYml = readFileSync(join(REPO_ROOT, ".github", "workflows", "ci.yml"), "utf-8");
+    const releaseYml = readFileSync(join(REPO_ROOT, ".github", "workflows", "release.yml"), "utf-8");
+
+    // pnpm/action-setup must read the single source of truth from root packageManager without redundant version:
+    expect(ciYml).toContain("uses: pnpm/action-setup@v6");
+    expect(ciYml).not.toMatch(/pnpm\/action-setup@v6\s*\n\s*with:\s*\n\s*version:/);
+    expect(releaseYml).toContain("uses: pnpm/action-setup@v6");
+    expect(releaseYml).not.toMatch(/pnpm\/action-setup@v6\s*\n\s*with:\s*\n\s*version:/);
+
+    // Tauri updater signing key password must be forwarded from secrets (never hardcoded empty string)
+    expect(releaseYml).not.toContain('TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""');
+    const passwordMatches = releaseYml.match(
+      /TAURI_SIGNING_PRIVATE_KEY_PASSWORD:\s*\$\{\{\s*secrets\.TAURI_SIGNING_PRIVATE_KEY_PASSWORD\s*\}\}/g,
+    );
+    expect(passwordMatches?.length).toBe(2);
+
+    // macOS build-time notarization guard must NOT require APPLE_SIGNING_IDENTITY (Tauri auto-discovers from .p12)
+    expect(releaseYml).not.toContain('[ -z "${APPLE_SIGNING_IDENTITY:-}" ]');
+    expect(releaseYml).toContain('if [ -z "${APPLE_CERTIFICATE:-}" ]');
+
+    // Windows pwsh build must quote --bundles so PowerShell does not split comma-separated values into an array
+    expect(releaseYml).not.toMatch(/--bundles \$\{\{\s*matrix\.bundles\s*\}\}/);
+    const quotedBundlesMatches = releaseYml.match(/--bundles "\$\{\{\s*matrix\.bundles\s*\}\}"/g);
+    expect(quotedBundlesMatches?.length).toBe(3);
+
+    // Windows unsigned fallback must emit a GitHub Actions ::warning annotation
+    expect(releaseYml).toContain('Write-Host "::warning title=Windows Signing Skipped::');
+  });
 });

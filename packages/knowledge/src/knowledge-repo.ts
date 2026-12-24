@@ -8,6 +8,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  type Stats,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -57,6 +58,17 @@ const GIT_INTERNAL_ENV: Record<string, string> = {
   GIT_CONFIG_GLOBAL: GIT_NULL_CONFIG,
   GIT_CONFIG_NOSYSTEM: "1",
 };
+
+function safeLstat(p: string): Stats | null {
+  try {
+    return lstatSync(p);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+}
 
 const DEFAULT_SOUL_MD = `# SOUL
 
@@ -292,52 +304,101 @@ export class KnowledgeRegistry {
   }
 
   private assertRealPathContained(absPath: string, rawPath: string): void {
+    let rootStat: Stats | null;
+    try {
+      rootStat = safeLstat(this.rootDir);
+    } catch {
+      throw new KnowledgeGuardError(
+        "INVALID_KNOWLEDGE_PATH",
+        `Knowledge path "${rawPath}" resolves against an unreadable repository root.`,
+      );
+    }
+    if (rootStat === null) {
+      return;
+    }
+
     let realRoot: string;
     try {
       realRoot = realpathSync(this.rootDir);
     } catch {
-      return;
+      throw new KnowledgeGuardError(
+        "INVALID_KNOWLEDGE_PATH",
+        `Knowledge path "${rawPath}" resolves against a broken repository root symlink.`,
+      );
     }
-    // Check deepest existing path (file itself if present, else deepest existing ancestor)
-    let cursor = absPath;
-    while (!existsSync(cursor)) {
-      const parent = dirname(cursor);
-      if (parent === cursor) break;
-      cursor = parent;
+
+    const logicalRoot = resolve(this.rootDir);
+    const relFromLogical = relative(logicalRoot, resolve(absPath));
+    if (
+      !relFromLogical ||
+      relFromLogical === "." ||
+      relFromLogical.startsWith("..") ||
+      isAbsolute(relFromLogical)
+    ) {
+      throw new KnowledgeGuardError(
+        "INVALID_KNOWLEDGE_PATH",
+        `Knowledge path "${rawPath}" escapes repository root.`,
+      );
     }
-    if (!existsSync(cursor)) return;
-    let realCursor: string;
+
+    const canonicalTarget = resolve(realRoot, relFromLogical);
+    const relFromReal = relative(realRoot, canonicalTarget);
+    if (
+      !relFromReal ||
+      relFromReal === "." ||
+      relFromReal.startsWith("..") ||
+      isAbsolute(relFromReal)
+    ) {
+      throw new KnowledgeGuardError(
+        "INVALID_KNOWLEDGE_PATH",
+        `Knowledge path "${rawPath}" escapes repository root.`,
+      );
+    }
+
+    const segments = relFromReal.split(/[\\/]+/).filter(Boolean);
+    let cursor = realRoot;
+    let deepestExisting = realRoot;
+    for (const seg of segments) {
+      cursor = join(cursor, seg);
+      let st: Stats | null;
+      try {
+        st = safeLstat(cursor);
+      } catch {
+        throw new KnowledgeGuardError(
+          "INVALID_KNOWLEDGE_PATH",
+          `Knowledge path "${rawPath}" contains an unreadable or invalid path segment.`,
+        );
+      }
+      if (st === null) {
+        break;
+      }
+      if (st.isSymbolicLink()) {
+        throw new KnowledgeGuardError(
+          "INVALID_KNOWLEDGE_PATH",
+          `Knowledge path "${rawPath}" contains a symlink and escapes repository root containment.`,
+        );
+      }
+      deepestExisting = cursor;
+    }
+
+    let realDeepest: string;
     try {
-      realCursor = realpathSync(cursor);
+      realDeepest = realpathSync(deepestExisting);
     } catch {
       throw new KnowledgeGuardError(
         "INVALID_KNOWLEDGE_PATH",
         `Knowledge path "${rawPath}" resolves to an unreadable or broken symlink.`,
       );
     }
-    const rel = relative(realRoot, realCursor);
-    if ((cursor === absPath && (!rel || rel === ".")) || rel.startsWith("..") || isAbsolute(rel)) {
+    const relDeepest = relative(realRoot, realDeepest);
+    if (
+      (deepestExisting === canonicalTarget && (!relDeepest || relDeepest === ".")) ||
+      relDeepest.startsWith("..") ||
+      isAbsolute(relDeepest)
+    ) {
       throw new KnowledgeGuardError(
         "INVALID_KNOWLEDGE_PATH",
         `Knowledge path "${rawPath}" escapes repository root via symlink.`,
-      );
-    }
-    try {
-      if (existsSync(absPath) && lstatSync(absPath).isSymbolicLink()) {
-        const realTarget = realpathSync(absPath);
-        const relTarget = relative(realRoot, realTarget);
-        if (!relTarget || relTarget === "." || relTarget.startsWith("..") || isAbsolute(relTarget)) {
-          throw new KnowledgeGuardError(
-            "INVALID_KNOWLEDGE_PATH",
-            `Knowledge path "${rawPath}" escapes repository root via symlink.`,
-          );
-        }
-      }
-    } catch (err) {
-      if (err instanceof KnowledgeGuardError) throw err;
-      throw new KnowledgeGuardError(
-        "INVALID_KNOWLEDGE_PATH",
-        `Knowledge path "${rawPath}" contains an invalid symlink.`,
       );
     }
   }

@@ -154,9 +154,12 @@ export function ObservatoryView({
     <div style={{ height: "100%", overflowY: "auto", padding: "22px 24px" }}>
       <div style={{ maxWidth: 960, margin: "0 auto", display: "flex", flexDirection: "column", gap: 20 }}>
         {/* Header */}
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-          <div>
-            <h1 style={{ margin: 0, fontSize: 20, fontWeight: 650, display: "flex", alignItems: "center", gap: 8 }}>
+        <div
+          data-tauri-drag-region=""
+          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}
+        >
+          <div data-tauri-drag-region="">
+            <h1 data-tauri-drag-region="" style={{ margin: 0, fontSize: 20, fontWeight: 650, display: "flex", alignItems: "center", gap: 8 }}>
               <Activity size={20} color="var(--accent-primary)" />
               <span>观测统计与全局定时任务</span>
             </h1>

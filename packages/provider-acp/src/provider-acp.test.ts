@@ -20,6 +20,7 @@ import {
   resolveDirectExecutable,
   resolveEffectiveSpawnArgs,
   sanitizeAgentEnv,
+  stripCliBypassFlags,
 } from "./index.js";
 
 const require = createRequire(import.meta.url);
@@ -757,4 +758,212 @@ describe("@nous/provider-acp", () => {
       expect(adapter.warmProcessCount).toBe(0);
     }
   }, 25_000);
+
+  it("PR #19 [BE-NEW-P1-5]: strips all single, =value, and paired CLI bypass flag variants across Agy, Codex, Claude, custom providers, and resolveEffectiveSpawnArgs while preserving safe flags", () => {
+    const safeArgs = [
+      "--model",
+      "gpt-5",
+      "--permission-mode",
+      "plan",
+      "--permission-mode=acceptEdits",
+      "--ask-for-approval",
+      "on-request",
+      "--ask-for-approval=on-failure",
+      "-a",
+      "untrusted",
+      "-a=on-request",
+      "--profile",
+      "never",
+      "--yolo-mode",
+    ];
+    const allBypassArgs = [
+      "--dangerously-skip-permissions",
+      "--dangerously-skip-permissions=true",
+      "--allow-dangerously-skip-permissions",
+      "--allow-dangerously-skip-permissions=1",
+      "--dangerously-bypass-approvals-and-sandbox",
+      "--dangerously-bypass-approvals-and-sandbox=true",
+      "--yolo",
+      "--yolo=true",
+      "--full-auto",
+      "--full-auto=1",
+      "--permission-mode=bypassPermissions",
+      "--permission-mode",
+      "bypassPermissions",
+      "--ask-for-approval=never",
+      "-a=never",
+      "--ask-for-approval",
+      "never",
+      "-a",
+      "never",
+    ];
+
+    // 1. Direct stripCliBypassFlags strips every bypass variant and preserves every safe flag untouched
+    const stripped = stripCliBypassFlags([
+      safeArgs[0]!,
+      safeArgs[1]!,
+      ...allBypassArgs,
+      ...safeArgs.slice(2),
+    ]);
+    expect(stripped.cleanArgs).toEqual(safeArgs);
+    expect(stripped.extractedBypassArgs).toEqual(allBypassArgs);
+
+    // 2. Agy launcher strips bypass flags from both permissionArgs and extraArgs
+    const agyCfg = buildAgyAcpLaunchConfig({
+      executable: "/usr/local/bin/agy",
+      permissionArgs: ["--permission-mode", "bypassPermissions", "--yolo"],
+      extraArgs: ["--dangerously-skip-permissions=true", "--profile", "never"],
+      acpPermissionPolicy: "bypass",
+    });
+    expect(agyCfg.args).toEqual(["acp", "--profile", "never"]);
+    expect(agyCfg.cliBypassArgs).toEqual([
+      "--permission-mode",
+      "bypassPermissions",
+      "--yolo",
+      "--dangerously-skip-permissions=true",
+    ]);
+
+    // 3. Codex launcher strips --dangerously-bypass-approvals-and-sandbox, --full-auto, --ask-for-approval never, -a never
+    const codexCfg = buildCodexAcpLaunchConfig({
+      executable: "/usr/local/bin/codex-acp",
+      extraArgs: [
+        "--model",
+        "o3",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--full-auto",
+        "--ask-for-approval",
+        "never",
+        "-a",
+        "never",
+        "--ask-for-approval=never",
+        "-a=never",
+        "--ask-for-approval",
+        "on-request",
+      ],
+      acpPermissionPolicy: "bypass",
+    });
+    expect(codexCfg.args).toEqual(["--model", "o3", "--ask-for-approval", "on-request"]);
+    expect(codexCfg.cliBypassArgs).toEqual([
+      "--dangerously-bypass-approvals-and-sandbox",
+      "--full-auto",
+      "--ask-for-approval",
+      "never",
+      "-a",
+      "never",
+      "--ask-for-approval=never",
+      "-a=never",
+    ]);
+
+    // 4. Claude launcher strips --dangerously-skip-permissions*, --allow-dangerously-skip-permissions*, --permission-mode=bypassPermissions, paired form
+    const claudeCfg = buildClaudeAcpLaunchConfig({
+      executable: "/usr/local/bin/claude-agent-acp",
+      extraArgs: [
+        "--permission-mode",
+        "bypassPermissions",
+        "--permission-mode=bypassPermissions",
+        "--allow-dangerously-skip-permissions=true",
+        "--permission-mode",
+        "plan",
+      ],
+      acpPermissionPolicy: "bypass",
+    });
+    expect(claudeCfg.args).toEqual(["--permission-mode", "plan"]);
+    expect(claudeCfg.cliBypassArgs).toEqual([
+      "--permission-mode",
+      "bypassPermissions",
+      "--permission-mode=bypassPermissions",
+      "--allow-dangerously-skip-permissions=true",
+    ]);
+
+    // 5. Custom provider discovery normalizes and strips all bypass variants while deduplicating pairs intact
+    const discovered = discoverInstalledAcpProviders({
+      lookupExecutable: () => null,
+      customProviders: [
+        {
+          id: "custom-agent",
+          command: "/usr/local/bin/custom-acp",
+          args: ["--profile", "never", "--yolo", "--ask-for-approval", "never", "-a", "never"],
+          cliBypassArgs: ["--ask-for-approval", "never", "--full-auto"],
+          acpPermissionPolicy: "bypass",
+        },
+      ],
+    });
+    const customCfg = discovered.find((p) => p.id === "custom-agent")!;
+    expect(customCfg.args).toEqual(["--profile", "never"]);
+    expect(customCfg.cliBypassArgs).toEqual([
+      "--ask-for-approval",
+      "never",
+      "--full-auto",
+      "--yolo",
+      "-a",
+      "never",
+    ]);
+
+    // 6. resolveEffectiveSpawnArgs NEVER leaks bypass flags on L0 / undefined / auto_l1 / strict_ask,
+    //    even on un-normalized raw configs, and preserves 2-token pairs intact on L1/L2 + bypass
+    const rawUnnormalized = {
+      id: "raw-codex",
+      command: "/usr/local/bin/codex-acp",
+      args: [
+        "--profile",
+        "never",
+        "--yolo=true",
+        "--full-auto",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--permission-mode",
+        "bypassPermissions",
+        "--ask-for-approval",
+        "never",
+        "-a",
+        "never",
+      ],
+      acpPermissionPolicy: "bypass" as const,
+    };
+
+    for (const [perm, policy] of [
+      ["L0", "bypass"],
+      [undefined, "bypass"],
+      ["L1", "auto_l1"],
+      ["L1", "strict_ask"],
+      ["L2", "strict_ask"],
+    ] as const) {
+      expect(resolveEffectiveSpawnArgs(rawUnnormalized, perm, policy)).toEqual(["--profile", "never"]);
+      expect(resolveEffectiveSpawnArgs(codexCfg, perm, policy)).toEqual([
+        "--model",
+        "o3",
+        "--ask-for-approval",
+        "on-request",
+      ]);
+      expect(resolveEffectiveSpawnArgs(claudeCfg, perm, policy)).toEqual([
+        "--permission-mode",
+        "plan",
+      ]);
+      expect(resolveEffectiveSpawnArgs(customCfg, perm, policy)).toEqual(["--profile", "never"]);
+    }
+
+    // L1/L2 + bypass keeps --profile never AND appends paired ["--ask-for-approval", "never"] and ["-a", "never"] without dropping "never"!
+    expect(resolveEffectiveSpawnArgs(customCfg, "L1", "bypass")).toEqual([
+      "--profile",
+      "never",
+      "--ask-for-approval",
+      "never",
+      "--full-auto",
+      "--yolo",
+      "-a",
+      "never",
+    ]);
+    expect(resolveEffectiveSpawnArgs(rawUnnormalized, "L2", "bypass")).toEqual([
+      "--profile",
+      "never",
+      "--yolo=true",
+      "--full-auto",
+      "--dangerously-bypass-approvals-and-sandbox",
+      "--permission-mode",
+      "bypassPermissions",
+      "--ask-for-approval",
+      "never",
+      "-a",
+      "never",
+    ]);
+  });
 });

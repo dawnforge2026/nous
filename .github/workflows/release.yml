@@ -38,8 +38,6 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: pnpm/action-setup@v6
-        with:
-          version: 12.21.0
 
       - uses: actions/setup-node@v7
         with:
@@ -82,7 +80,7 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -97,8 +95,11 @@ jobs:
               unset "$var"
             fi
           done
-          # Avoid triggering notarization inside tauri build when no Developer ID certificate is configured.
-          if [ -z "${APPLE_CERTIFICATE:-}" ] || [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
+          # Avoid triggering notarization inside tauri build when no Developer ID certificate is configured
+          # or notarization credentials are incomplete. APPLE_SIGNING_IDENTITY is intentionally optional:
+          # when APPLE_CERTIFICATE is set, Tauri auto-discovers the signing identity from the .p12 and
+          # notarizes + staples Nous.app BEFORE packaging and signing the Nous.app.tar.gz updater bundle.
+          if [ -z "${APPLE_CERTIFICATE:-}" ] || [ -z "${APPLE_ID:-}" ] || [ -z "${APPLE_PASSWORD:-}" ] || [ -z "${APPLE_TEAM_ID:-}" ]; then
             unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
           fi
           for target in ${{ matrix.rust_targets }}; do
@@ -133,11 +134,13 @@ jobs:
             fi
 
             if ! codesign -dv --verbose=2 "$APP_PATH" 2>&1 | grep -q "Developer ID Application"; then
-              echo "::warning title=macOS Notarization Skipped::${APP_PATH} is not signed with a Developer ID Application certificate (configure APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, and APPLE_SIGNING_IDENTITY); skipping Apple notarization."
+              echo "::warning title=macOS Notarization Skipped::${APP_PATH} is not signed with a Developer ID Application certificate (configure APPLE_CERTIFICATE and APPLE_CERTIFICATE_PASSWORD; APPLE_SIGNING_IDENTITY is optional); skipping Apple notarization."
               continue
             fi
 
-            if ! xcrun stapler validate "$APP_PATH" >/dev/null 2>&1; then
+            if xcrun stapler validate "$APP_PATH" >/dev/null 2>&1; then
+              echo "=== macOS app bundle already notarized and stapled: $APP_PATH ==="
+            else
               echo "=== Notarizing macOS app bundle for target: $target ==="
               NOTARY_ZIP="${RUNNER_TEMP}/Nous_${target}_notary.zip"
               ditto -c -k --keepParent "$APP_PATH" "$NOTARY_ZIP"
@@ -149,10 +152,14 @@ jobs:
 
             shopt -s nullglob
             for dmg in "${BUNDLE_DIR}"/dmg/*.dmg; do
-              echo "=== Notarizing macOS DMG: $dmg ==="
-              xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
-              xcrun stapler staple "$dmg"
-              xcrun stapler validate "$dmg"
+              if xcrun stapler validate "$dmg" >/dev/null 2>&1; then
+                echo "=== macOS DMG already notarized and stapled: $dmg ==="
+              else
+                echo "=== Notarizing macOS DMG: $dmg ==="
+                xcrun notarytool submit "$dmg" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+                xcrun stapler staple "$dmg"
+                xcrun stapler validate "$dmg"
+              fi
             done
             shopt -u nullglob
           done
@@ -166,7 +173,7 @@ jobs:
           WINDOWS_SIGN_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGN_TIMESTAMP_URL }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_BASE64)) {
-            Write-Host "WINDOWS_SIGN_CERT_BASE64 not configured; building unsigned Windows installers."
+            Write-Host "::warning title=Windows Signing Skipped::WINDOWS_SIGN_CERT_BASE64 is not configured; Windows installers will be built and published without Authenticode signing."
             exit 0
           }
           $pfxPath = Join-Path $env:RUNNER_TEMP "nous-codesign.pfx"
@@ -199,12 +206,12 @@ jobs:
         shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           if (-not [string]::IsNullOrWhiteSpace($env:NOUS_WINDOWS_SIGN_CONFIG) -and (Test-Path -LiteralPath $env:NOUS_WINDOWS_SIGN_CONFIG)) {
-            pnpm --filter @nous/desktop-tauri exec tauri build --target ${{ matrix.rust_targets }} --bundles ${{ matrix.bundles }} --config "$env:NOUS_WINDOWS_SIGN_CONFIG"
+            pnpm --filter @nous/desktop-tauri exec tauri build --target "${{ matrix.rust_targets }}" --bundles "${{ matrix.bundles }}" --config "$env:NOUS_WINDOWS_SIGN_CONFIG"
           } else {
-            pnpm --filter @nous/desktop-tauri exec tauri build --target ${{ matrix.rust_targets }} --bundles ${{ matrix.bundles }}
+            pnpm --filter @nous/desktop-tauri exec tauri build --target "${{ matrix.rust_targets }}" --bundles "${{ matrix.bundles }}"
           }
 
       - name: Cleanup optional Windows Authenticode signing state
@@ -270,8 +277,6 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: pnpm/action-setup@v6
-        with:
-          version: 12.21.0
 
       - uses: actions/setup-node@v7
         with:

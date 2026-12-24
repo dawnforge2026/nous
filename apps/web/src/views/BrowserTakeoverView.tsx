@@ -293,9 +293,12 @@ export function BrowserTakeoverView({ hubUrl, nodes }: BrowserTakeoverViewProps)
   return (
     <div style={{ height: "100%", overflowY: "auto", padding: "22px 26px" }}>
       <div style={{ maxWidth: 1040, margin: "0 auto", display: "flex", flexDirection: "column", gap: 14 }}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
-          <div>
-            <h1 style={{ margin: 0, fontSize: 19, fontWeight: 650, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <div
+          data-tauri-drag-region=""
+          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}
+        >
+          <div data-tauri-drag-region="">
+            <h1 data-tauri-drag-region="" style={{ margin: 0, fontSize: 19, fontWeight: 650, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <Globe size={19} color="var(--accent-primary)" />
               <span>远程浏览器接管</span>
               <span className={`ui-badge ${streaming ? "ui-badge-ok" : ""}`}>

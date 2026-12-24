@@ -694,4 +694,84 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
     expect(writeRes.changed).toBe(true);
     expect(writeRes.commitOid.length).toBeGreaterThanOrEqual(7);
   });
+
+  it("PR #19 [BE-NEW-P1-2]: rejects dangling file and directory symlinks in writeKnowledgeFile without creating outside targets", async () => {
+    const repoDir = makeRepoDir("nous-pr19-dangling-know");
+    const outsideDir = makeRepoDir("nous-pr19-dangling-outside");
+    mkdirSync(outsideDir, { recursive: true });
+
+    const registry = new KnowledgeRegistry(repoDir, {
+      includeDefaultExternalSkills: false,
+    });
+    await registry.init();
+
+    const target = { slug: "dangling-bot", name: "Dangling Bot" };
+    const botDir = join(repoDir, "bots", "dangling-bot");
+    mkdirSync(join(botDir, "skills"), { recursive: true });
+
+    // 1. Dangling file symlink pointing outside repo root (existsSync returns false!)
+    const outsideSoul = join(outsideDir, "pwned-soul.md");
+    let createdFileSymlink = false;
+    try {
+      symlinkSync(outsideSoul, join(botDir, "SOUL.md"), "file");
+      createdFileSymlink = true;
+    } catch (err) {
+      if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") {
+        throw err;
+      }
+    }
+
+    if (createdFileSymlink) {
+      expect(existsSync(join(botDir, "SOUL.md"))).toBe(false); // Confirms dangling symlink!
+      await expect(
+        registry.writeKnowledgeFile("SOUL.md", "# Pwned\nShould never write outside.\n", { target }),
+      ).rejects.toThrow(KnowledgeGuardError);
+      expect(existsSync(outsideSoul)).toBe(false);
+
+      await expect(registry.readKnowledgeFile("SOUL.md", { target })).rejects.toThrow(
+        KnowledgeGuardError,
+      );
+      await expect(registry.deleteKnowledgeFile("SOUL.md", { target })).rejects.toThrow(
+        KnowledgeGuardError,
+      );
+    }
+
+    // 2. Dangling directory symlink as parent of a target SKILL.md
+    const outsideMissingSkillDir = join(outsideDir, "missing-skill-dir");
+    let createdDanglingDirSymlink = false;
+    try {
+      symlinkSync(outsideMissingSkillDir, join(botDir, "skills", "trap-skill"), "dir");
+      createdDanglingDirSymlink = true;
+    } catch (err) {
+      if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") {
+        throw err;
+      }
+    }
+    if (createdDanglingDirSymlink) {
+      expect(existsSync(join(botDir, "skills", "trap-skill"))).toBe(false);
+      await expect(
+        registry.writeKnowledgeFile(
+          "skills/trap-skill/SKILL.md",
+          "---\nname: trap-skill\ndescription: Must be rejected\n---\n# Trap\n",
+          { target },
+        ),
+      ).rejects.toThrow(KnowledgeGuardError);
+      expect(existsSync(outsideMissingSkillDir)).toBe(false);
+    }
+
+    // 3. Directory junction / symlink parent pointing to an existing outside dir (works on Windows without elevation too!)
+    const junctionOutside = join(outsideDir, "junction-target");
+    mkdirSync(junctionOutside, { recursive: true });
+    symlinkSync(
+      junctionOutside,
+      join(repoDir, "bots", "junction-bot"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    await expect(
+      registry.writeKnowledgeFile("SOUL.md", "# Should not escape via parent symlink\n", {
+        target: { slug: "junction-bot", name: "Junction Bot" },
+      }),
+    ).rejects.toThrow(KnowledgeGuardError);
+    expect(existsSync(join(junctionOutside, "SOUL.md"))).toBe(false);
+  });
 });

@@ -152,7 +152,17 @@ export class ControlledToolGateway {
     }
 
     const sessionPerm = this.orchestrator.getSessionEffectivePermission(sessionId);
-    const effectiveLevel = registered.resolveLevel?.(args) ?? registered.spec.level;
+    let effectiveLevel: PermissionLevel = registered.spec.level;
+    if (registered.resolveLevel) {
+      try {
+        const resolved = registered.resolveLevel(args);
+        if (PERM_RANK[resolved] > PERM_RANK[effectiveLevel]) {
+          effectiveLevel = resolved;
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
 
     // Hard L0 ceiling (e.g., non-owner group messages) CANNOT invoke L1 or L2 tools
     if (sessionPerm === "L0" && PERM_RANK[effectiveLevel] > 0) {

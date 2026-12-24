@@ -1113,3 +1113,50 @@ export function splitUnifiedDiffByFile(rawDiff: string): UnifiedDiffFile[] {
 
   return files;
 }
+
+/**
+ * Resolves checkpoint diff `fromRef` / `toRef` after fetching the checkpoint list.
+ * During silent background refreshes (without a new explicit `initialDiffRange`),
+ * preserves the user's currently selected refs as long as they still exist in the
+ * refreshed checkpoint list.
+ */
+export function resolveCheckpointDiffRefs(params: {
+  checkpoints: ReadonlyArray<{ refName: string }>;
+  silent: boolean;
+  currentFromRef: string;
+  currentToRef: string;
+  initialDiffRange?: { fromRef?: string; toRef?: string } | null;
+  initialRangeChanged: boolean;
+}): { fromRef: string; toRef: string } {
+  const {
+    checkpoints,
+    silent,
+    currentFromRef,
+    currentToRef,
+    initialDiffRange,
+    initialRangeChanged,
+  } = params;
+  const validFromRefs = new Set<string>(["HEAD", ...checkpoints.map((c) => c.refName)]);
+  const validToRefs = new Set<string>([
+    "WORKING_TREE",
+    "HEAD",
+    ...checkpoints.map((c) => c.refName),
+  ]);
+
+  const defaultTo = checkpoints[checkpoints.length - 1]?.refName || "WORKING_TREE";
+  const defaultFrom =
+    checkpoints.length >= 2 ? checkpoints[checkpoints.length - 2]!.refName : "HEAD";
+
+  if (silent && !initialRangeChanged) {
+    return {
+      fromRef: currentFromRef && validFromRefs.has(currentFromRef) ? currentFromRef : defaultFrom,
+      toRef: currentToRef && validToRefs.has(currentToRef) ? currentToRef : defaultTo,
+    };
+  }
+
+  return {
+    fromRef: initialDiffRange?.fromRef || defaultFrom,
+    toRef: initialDiffRange?.toRef || defaultTo,
+  };
+}
+

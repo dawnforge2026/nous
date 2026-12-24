@@ -328,7 +328,11 @@ export function BotKnowledgeEditor({
   const confirm = useConfirm();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const loadSeqRef = useRef(0);
+  const treeSeqRef = useRef(0);
   const botSwitchPromptSeqRef = useRef(0);
+  const lastPromptedBotIdRef = useRef<string | null | undefined>(undefined);
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
 
   const [activeBotId, setActiveBotId] = useState<string | null>(botId);
   const [containerWidth, setContainerWidth] = useState<number>(960);
@@ -358,31 +362,38 @@ export function BotKnowledgeEditor({
   const isGlobalMode = !activeBotId;
   const isReadOnly = Boolean(fileMeta && (!fileMeta.editable || fileMeta.scope === "external"));
   const isDirty = !loadingFile && Boolean(fileMeta) && !isReadOnly && content !== savedContent;
-  const isDirtyRef = useRef(isDirty);
-  isDirtyRef.current = isDirty;
   const selectedPathRef = useRef(selectedPath);
   selectedPathRef.current = selectedPath;
   const isEditingGlobalFile = fileMeta?.scope === "global";
 
   // Notify parent views (BotHubView / SettingsView / App) whenever unsaved-edits state changes
   useEffect(() => {
-    onDirtyChange?.(isDirty);
-  }, [isDirty, onDirtyChange]);
+    onDirtyChangeRef.current?.(isDirty);
+  }, [isDirty]);
 
   useEffect(() => {
     return () => {
-      onDirtyChange?.(false);
+      onDirtyChangeRef.current?.(false);
     };
-  }, [onDirtyChange]);
+  }, []);
 
-  // Guard direct botId / global-mode prop transitions if mounted without a changing key while dirty
+  // Guard direct botId / global-mode prop transitions if mounted without a changing key while dirty,
+  // and automatically re-sync to parent `botId` once a deferred dirty draft is saved or reverted.
   useEffect(() => {
-    if (botId === activeBotId) return;
-    if (!isDirtyRef.current) {
+    if (botId === activeBotId) {
+      lastPromptedBotIdRef.current = undefined;
+      return;
+    }
+    if (!isDirty) {
+      lastPromptedBotIdRef.current = undefined;
       setActiveBotId(botId);
       setSelectedPath("");
       return;
     }
+    if (lastPromptedBotIdRef.current === botId) {
+      return;
+    }
+    lastPromptedBotIdRef.current = botId;
     const seq = ++botSwitchPromptSeqRef.current;
     void confirm({
       title: "放弃未保存的知识库修改？",
@@ -394,11 +405,12 @@ export function BotKnowledgeEditor({
     }).then((ok) => {
       if (seq !== botSwitchPromptSeqRef.current) return;
       if (ok) {
+        lastPromptedBotIdRef.current = undefined;
         setActiveBotId(botId);
         setSelectedPath("");
       }
     });
-  }, [botId, activeBotId, confirm]);
+  }, [botId, activeBotId, isDirty, confirm]);
 
   const canSave = Boolean(
     !saving &&
@@ -425,12 +437,14 @@ export function BotKnowledgeEditor({
   }, []);
 
   const loadTree = useCallback(async () => {
+    const seq = ++treeSeqRef.current;
     setTreeLoading(true);
     try {
       const endpoint = activeBotId
         ? `/api/v1/bots/${encodeURIComponent(activeBotId)}/knowledge/tree`
         : "/api/v1/knowledge/tree";
       const res = await hubFetch<KnowledgeTreeResponse>(hubUrl, endpoint);
+      if (seq !== treeSeqRef.current) return;
       setTree(res);
       setSelectedPath((prev) => {
         const allPaths = [
@@ -444,9 +458,12 @@ export function BotKnowledgeEditor({
           : res.files[0]?.path ?? res.globalFiles[0]?.path ?? res.externalSkills?.[0]?.path ?? "";
       });
     } catch (err) {
+      if (seq !== treeSeqRef.current) return;
       setErrorBanner(err instanceof Error ? err.message : "加载知识目录失败");
     } finally {
-      setTreeLoading(false);
+      if (seq === treeSeqRef.current) {
+        setTreeLoading(false);
+      }
     }
   }, [hubUrl, activeBotId, isGlobalMode]);
 
@@ -562,8 +579,10 @@ export function BotKnowledgeEditor({
           ? `已保存并自动提交 Git (${res.commitOid.slice(0, 7)})，下一轮立即生效`
           : "文件内容无变化",
       );
-      await loadTree();
-      await loadFile(selectedPath);
+      if (botId === activeBotId) {
+        await loadTree();
+        await loadFile(selectedPath);
+      }
     } catch (err) {
       // Secret Guard & validation errors display cleanly in the top banner ONLY (P2-6)
       const msg =
@@ -579,6 +598,7 @@ export function BotKnowledgeEditor({
     isEditingGlobalFile,
     confirmGlobalChecked,
     isDirty,
+    botId,
     activeBotId,
     hubUrl,
     selectedPath,

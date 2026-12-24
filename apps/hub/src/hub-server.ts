@@ -19,6 +19,7 @@ import {
 import { WebhookChannelAdapter } from "@nous/channel-webhook";
 import {
   ArtifactStore,
+  CONTROL_OUTBOX_MAX_ATTEMPTS,
   CoreDatabase,
   CoreEventBus,
   CoreOrchestrator,
@@ -26,6 +27,7 @@ import {
   HubCronScheduler,
   IdempotencyConflictError,
   isSilentNoReply,
+  OUTBOX_MAX_BACKOFF_MS,
   OutboxWorker,
   type AffectedBatchParent,
   type BotRecord,
@@ -359,6 +361,7 @@ export class NodeNotConnectedError extends Error implements OutboxRetryableError
   constructor(
     public readonly nodeId: string,
     public readonly outboxMaxAttempts = 3,
+    public readonly outboxMaxBackoffMs = OUTBOX_MAX_BACKOFF_MS,
   ) {
     super(`Node ${nodeId} is not connected`);
     this.name = "NodeNotConnectedError";
@@ -1273,6 +1276,28 @@ export class HubServer {
     const sess = this.orchestrator.getSession(sessionId);
     if (!sess) return undefined;
     return this.botKnowledgeTarget(this.orchestrator.getBot(sess.botId));
+  }
+
+  /**
+   * Mirrors `KnowledgeRegistry.listSkillIndex` per-Bot allowlist rules (`enabledSkills` + `skillPacks`,
+   * with legacy/wildcard fallback when both are empty or `"*"` is included).
+   */
+  private isSkillAllowedForBotTarget(skillName: string, target?: BotKnowledgeTarget): boolean {
+    if (!target) return true;
+    const enabled = target.enabledSkills ?? [];
+    const packs = target.skillPacks ?? [];
+    if ((enabled.length === 0 && packs.length === 0) || enabled.includes("*")) {
+      return true;
+    }
+    if (enabled.includes(skillName)) {
+      return true;
+    }
+    for (const pack of packs) {
+      if (this.knowledge.readSkillPack(pack).includes(skillName)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private enrichDraftWithSourceBot(draft: SkillDraft): EnrichedSkillDraft {
@@ -2397,6 +2422,48 @@ export class HubServer {
     };
   }
 
+  /**
+   * [BE-NEW-P1-6] Best-effort cleanup for a prepared delegated task whose turn submission
+   * or sibling preparation failed: removes any newly created remote worktree (and marks its
+   * SQLite ledger row cleaned) and deletes any newly created orphan child session.
+   */
+  private async rollbackPreparedTask(prepared: {
+    childSess: SessionRecord;
+    createdNewSession: boolean;
+    createdNewWorktree?: {
+      nodeId: string;
+      repoPath: string;
+      worktreePath: string;
+      worktreeId: string;
+    };
+  }): Promise<void> {
+    if (prepared.createdNewWorktree) {
+      await this.callNodeRpc(
+        prepared.createdNewWorktree.nodeId,
+        "worktree.remove",
+        {
+          repoPath: prepared.createdNewWorktree.repoPath,
+          worktreePath: prepared.createdNewWorktree.worktreePath,
+          force: true,
+        },
+        { priority: "normal", timeoutMs: 15_000 },
+      ).catch(() => undefined);
+      try {
+        this.orchestrator.markWorktreeStatus(prepared.createdNewWorktree.worktreeId, "cleaned");
+      } catch {
+        // Ignore secondary worktree ledger cleanup error during rollback
+      }
+    }
+    if (prepared.createdNewSession) {
+      try {
+        this.orchestrator.deleteSession(prepared.childSess.id);
+      } catch {
+        // Ignore secondary session cleanup error during rollback
+      }
+      this.cleanupDeletedSessionMemory(prepared.childSess.id);
+    }
+  }
+
   private extractBindingChannelMeta(meta: Record<string, unknown>): Record<string, unknown> | undefined {
     return meta.channelMeta && typeof meta.channelMeta === "object" && !Array.isArray(meta.channelMeta)
       ? (meta.channelMeta as Record<string, unknown>)
@@ -2653,15 +2720,28 @@ export class HubServer {
             ...(explicitWorkstreamId ? { workstreamId: explicitWorkstreamId } : {}),
             includeArchived,
           });
+        } else if (ctx.permissionLevel === "L0") {
+          // [BE-NEW-P0-1] Strict L0 scope="bot" containment:
+          // - Unbound L0 sessions may ONLY search their own non-archived root session tree (never owner DMs / workstreams / archived history)
+          // - Workstream-bound L0 sessions are strictly locked to their own Bot + bound workstream
+          if (!callerSess.workstreamId) {
+            hits = this.orchestrator.searchHistory(query, limit, {
+              botId: callerSess.botId,
+              rootSessionId: callerSess.rootSessionId,
+              includeArchived: false,
+            });
+          } else {
+            hits = this.orchestrator.searchHistory(query, limit, {
+              botId: callerSess.botId,
+              workstreamId: callerSess.workstreamId,
+              includeArchived,
+            });
+          }
         } else {
-          const targetBotId = ctx.permissionLevel === "L0" ? callerSess.botId : explicitBotId ?? callerSess.botId;
-          const targetWsId =
-            ctx.permissionLevel === "L0"
-              ? explicitWorkstreamId ?? callerSess.workstreamId ?? undefined
-              : explicitWorkstreamId;
+          const targetBotId = explicitBotId ?? callerSess.botId;
           hits = this.orchestrator.searchHistory(query, limit, {
             ...(targetBotId ? { botId: targetBotId } : {}),
-            ...(targetWsId ? { workstreamId: targetWsId } : {}),
+            ...(explicitWorkstreamId ? { workstreamId: explicitWorkstreamId } : {}),
             includeArchived,
           });
         }
@@ -2694,9 +2774,14 @@ export class HubServer {
         },
       },
       async (args, ctx) => {
-        const name = String(args.name ?? "");
+        const name = String(args.name ?? "").trim();
         const refPath = typeof args.reference === "string" ? args.reference.trim() : "";
         const target = this.resolveSessionBotTarget(ctx.sessionId);
+        if (!this.isSkillAllowedForBotTarget(name, target)) {
+          throw new Error(
+            `FORBIDDEN_SKILL: Skill "${name}" is not enabled for this Bot's skill allowlist.`,
+          );
+        }
         if (refPath) {
           const ref = this.knowledge.loadSkillReference(name, refPath, target);
           if (!ref) return { found: false, name, reference: refPath };
@@ -2780,15 +2865,21 @@ export class HubServer {
           useSandbox: typeof args.useSandbox === "boolean" ? args.useSandbox : undefined,
         });
 
-        const receipt = this.submitTurnWithBriefRefresh({
-          callerId: `delegate:${ctx.sessionId}`,
-          requestId: `del_${randomUUID().slice(0, 12)}`,
-          sessionId: prepared.childSess.id,
-          userPrompt: prepared.prompt,
-          cwd: prepared.cwd,
-          permissionLevel: ctx.permissionLevel,
-          useSandbox: prepared.useSandbox,
-        });
+        let receipt;
+        try {
+          receipt = this.submitTurnWithBriefRefresh({
+            callerId: `delegate:${ctx.sessionId}`,
+            requestId: `del_${randomUUID().slice(0, 12)}`,
+            sessionId: prepared.childSess.id,
+            userPrompt: prepared.prompt,
+            cwd: prepared.cwd,
+            permissionLevel: ctx.permissionLevel,
+            useSandbox: prepared.useSandbox,
+          });
+        } catch (err) {
+          await this.rollbackPreparedTask(prepared);
+          throw err;
+        }
 
         return {
           childSessionId: receipt.sessionId,
@@ -2911,23 +3002,7 @@ export class HubServer {
           }
         } catch (err) {
           for (const created of [...preparedList].reverse()) {
-            if (created.createdNewWorktree) {
-              await this.callNodeRpc(
-                created.createdNewWorktree.nodeId,
-                "worktree.remove",
-                {
-                  repoPath: created.createdNewWorktree.repoPath,
-                  worktreePath: created.createdNewWorktree.worktreePath,
-                  force: true,
-                },
-                { priority: "normal", timeoutMs: 15_000 },
-              ).catch(() => undefined);
-              this.orchestrator.markWorktreeStatus(created.createdNewWorktree.worktreeId, "cleaned");
-            }
-            if (created.createdNewSession) {
-              this.orchestrator.deleteSession(created.childSess.id);
-              this.cleanupDeletedSessionMemory(created.childSess.id);
-            }
+            await this.rollbackPreparedTask(created);
           }
           throw err;
         }
@@ -2974,37 +3049,23 @@ export class HubServer {
               .prepare("UPDATE delegation_batches SET status = 'cancelled', updated_at = ? WHERE id = ?")
               .run(Date.now(), batch.id);
             for (const created of [...preparedList].reverse()) {
-              if (created.createdNewWorktree) {
-                await this.callNodeRpc(
-                  created.createdNewWorktree.nodeId,
-                  "worktree.remove",
-                  {
-                    repoPath: created.createdNewWorktree.repoPath,
-                    worktreePath: created.createdNewWorktree.worktreePath,
-                    force: true,
-                  },
-                  { priority: "normal", timeoutMs: 15_000 },
-                ).catch(() => undefined);
-                this.orchestrator.markWorktreeStatus(created.createdNewWorktree.worktreeId, "cleaned");
-              }
-              if (created.createdNewSession) {
-                this.orchestrator.deleteSession(created.childSess.id);
-                this.cleanupDeletedSessionMemory(created.childSess.id);
-              }
+              await this.rollbackPreparedTask(created);
             }
           } else {
             let shouldWake = false;
-            for (let k = tasksOut.length; k < preparedList.length; k++) {
+            for (let k = preparedList.length - 1; k >= tasksOut.length; k--) {
+              const unsubmitted = preparedList[k]!;
               try {
                 const res = this.orchestrator.recordBatchChildCompletion(
                   batch.id,
-                  preparedList[k]!.childSess.id,
+                  unsubmitted.childSess.id,
                   "failed",
                 );
                 if (res.shouldWakeParent) shouldWake = true;
               } catch {
                 // Ignore secondary bookkeeping error during unwind
               }
+              await this.rollbackPreparedTask(unsubmitted);
             }
             if (shouldWake) {
               this.flushQueuedChildReportsIfIdle(ctx.sessionId);
@@ -3225,8 +3286,26 @@ export class HubServer {
           properties: {},
         },
       },
-      async () => {
+      async (_args, ctx) => {
         const nodesById = new Map(this.orchestrator.listNodes().map((n) => [n.id, n]));
+        // [BE-NEW-P1-3] Strict L0 isolation: return ONLY caller's own Bot with minimal redacted fields
+        if (ctx.permissionLevel === "L0") {
+          const caller = this.orchestrator.getSession(ctx.sessionId);
+          const ownBot = caller ? this.orchestrator.getBot(caller.botId) : null;
+          if (!ownBot) {
+            return { bots: [] };
+          }
+          return {
+            bots: [
+              {
+                id: ownBot.id,
+                name: ownBot.name,
+                slug: ownBot.slug,
+                status: nodesById.get(ownBot.defaultNodeId)?.status ?? "unknown",
+              },
+            ],
+          };
+        }
         const bots = this.orchestrator.listBots().map((b) => {
           let description: string | null = b.description?.trim() || null;
           if (!description) {
@@ -3499,6 +3578,11 @@ export class HubServer {
         },
       },
       async (args, ctx) => {
+        if (ctx.permissionLevel === "L0") {
+          throw new Error(
+            "FORBIDDEN_BY_L0_POLICY (L0_SCOPE_RESTRICTED): nous_worktree_list is blocked in L0 read-only sessions.",
+          );
+        }
         const sess = this.orchestrator.getSession(ctx.sessionId);
         const targetNodeId =
           typeof args.nodeId === "string" && args.nodeId.trim()
@@ -3628,6 +3712,9 @@ export class HubServer {
         },
       },
       async (args, ctx) => {
+        if (args.force !== undefined && typeof args.force !== "boolean") {
+          throw new Error("INVALID_ARGUMENT: `force` must be a boolean");
+        }
         const sess = this.orchestrator.getSession(ctx.sessionId);
         const targetNodeId =
           typeof args.nodeId === "string" && args.nodeId.trim()
@@ -3639,7 +3726,7 @@ export class HubServer {
         const params = WorktreeRemoveParamsSchema.parse({
           repoPath: args.repoPath,
           worktreePath: args.worktreePath,
-          force: Boolean(args.force),
+          force: args.force === true,
         });
         const removed = await this.callNodeRpc<Record<string, unknown>>(
           targetNodeId,
@@ -3676,7 +3763,7 @@ export class HubServer {
         commandPreview: `git worktree remove --force ${String(args.worktreePath ?? "")}`,
       }),
       {
-        resolveLevel: (args) => (args.force === true ? "L2" : "L1"),
+        resolveLevel: (args) => (Boolean(args.force) ? "L2" : "L1"),
       },
     );
 
@@ -4242,26 +4329,56 @@ export class HubServer {
     });
 
     this.outbox.register("node.cancel", async (effect) => {
-      // [BE-P1-2] Throw NodeNotConnectedError so Outbox retries cleanly instead of silently dropping cancel
+      // [BE-P1-2 / BE-NEW-P1-4] Throw NodeNotConnectedError with >=300s control-lane retry budget
       if (!this.isNodeConnected(effect.target)) {
-        throw new NodeNotConnectedError(effect.target, 5);
+        throw new NodeNotConnectedError(
+          effect.target,
+          CONTROL_OUTBOX_MAX_ATTEMPTS,
+          OUTBOX_MAX_BACKOFF_MS,
+        );
       }
-      await this.callNodeRpc(effect.target, "session.cancel", effect.payload, {
-        priority: "control",
-        timeoutMs: 10_000,
-      });
+      try {
+        await this.callNodeRpc(effect.target, "session.cancel", effect.payload, {
+          priority: "control",
+          timeoutMs: 10_000,
+        });
+      } catch (err) {
+        if (err instanceof NodeNotConnectedError) {
+          throw new NodeNotConnectedError(
+            effect.target,
+            CONTROL_OUTBOX_MAX_ATTEMPTS,
+            OUTBOX_MAX_BACKOFF_MS,
+          );
+        }
+        throw err;
+      }
       return {};
     });
 
     this.outbox.register("policy.approval_resolve", async (effect) => {
-      // [BE-P1-2] Throw NodeNotConnectedError so Outbox retries cleanly instead of silently dropping approval
+      // [BE-P1-2 / BE-NEW-P1-4] Throw NodeNotConnectedError with >=300s control-lane retry budget
       if (!this.isNodeConnected(effect.target)) {
-        throw new NodeNotConnectedError(effect.target, 5);
+        throw new NodeNotConnectedError(
+          effect.target,
+          CONTROL_OUTBOX_MAX_ATTEMPTS,
+          OUTBOX_MAX_BACKOFF_MS,
+        );
       }
-      await this.callNodeRpc(effect.target, "policy.approval_resolve", effect.payload, {
-        priority: "control",
-        timeoutMs: 10_000,
-      });
+      try {
+        await this.callNodeRpc(effect.target, "policy.approval_resolve", effect.payload, {
+          priority: "control",
+          timeoutMs: 10_000,
+        });
+      } catch (err) {
+        if (err instanceof NodeNotConnectedError) {
+          throw new NodeNotConnectedError(
+            effect.target,
+            CONTROL_OUTBOX_MAX_ATTEMPTS,
+            OUTBOX_MAX_BACKOFF_MS,
+          );
+        }
+        throw err;
+      }
       return {};
     });
 
@@ -4474,6 +4591,9 @@ export class HubServer {
             { priority: "control", timeoutMs: 10_000 },
           ).catch(() => undefined);
         }
+
+        // [BE-NEW-P1-4] Revive recently dead-lettered control-lane effects (<=300s) before releasing backoff & draining
+        this.orchestrator.reviveRecentDeadControlEffects(authedNodeId, 300_000, now);
 
         // Immediately release backoff on queued control-lane outbox effects (node.cancel, policy.approval_resolve) for this node
         this.coreDb.db

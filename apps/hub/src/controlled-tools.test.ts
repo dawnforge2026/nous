@@ -203,4 +203,109 @@ describe("@nous/hub ControlledToolGateway (MCP-over-ACP L2 isolation)", () => {
     gateway.dispose();
     coreDb.close();
   });
+
+  it("[BE-NEW-P1-1] prevents resolveLevel level downgrade and escalates truthy non-boolean force to L2", async () => {
+    const hostPlatform =
+      process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
+    const coreDb = new CoreDatabase(":memory:");
+    const bus = new CoreEventBus();
+    const orch = new CoreOrchestrator(coreDb, bus);
+
+    orch.upsertNode({
+      id: "n-p1-1",
+      name: "N-P1-1",
+      platform: hostPlatform,
+      arch: "x64",
+      publicKey: "pk",
+      capabilities: { acpProviders: [], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+      allowedRoots: [],
+    });
+    const bot = orch.createBot({
+      name: "dev-p1-1",
+      defaultNodeId: "n-p1-1",
+      defaultProvider: "mock",
+      defaultModel: "m1",
+      homeDir: "/tmp",
+      permissionPolicy: "L1",
+    });
+    const sess = orch.createSession({ botId: bot.id });
+    const gateway = new ControlledToolGateway(orch, bus, "hub-secret-p1-1", 5000);
+
+    let runs = 0;
+    gateway.registerTool(
+      {
+        name: "strict_rm",
+        description: "Strict boolean force check with Boolean(force) L2 escalation",
+        level: "L1",
+        inputSchema: { type: "object", properties: { force: { type: "boolean" } } },
+      },
+      async (args) => {
+        if (args.force !== undefined && typeof args.force !== "boolean") {
+          throw new Error("INVALID_ARGUMENT: `force` must be a boolean");
+        }
+        runs++;
+        return { forced: args.force === true };
+      },
+      () => ({ summary: "Force remove" }),
+      { resolveLevel: (args) => (Boolean(args.force) ? "L2" : "L1") },
+    );
+
+    // Also verify a tool with spec.level="L2" cannot be downgraded to L1 by resolveLevel
+    gateway.registerTool(
+      {
+        name: "always_l2",
+        description: "Spec L2 must never downgrade",
+        level: "L2",
+        inputSchema: { type: "object", properties: {} },
+      },
+      async () => ({ ok: true }),
+      () => ({ summary: "Always L2" }),
+      { resolveLevel: () => "L1" },
+    );
+
+    const approvals: string[] = [];
+    const unsub = bus.onDurable((evt) => {
+      if (evt.kind === "approval_req") {
+        approvals.push((evt.payload as { approvalId: string }).approvalId);
+      }
+    });
+
+    // force: "true" and force: 1 MUST escalate to L2 AND fail strict boolean validation even if approved
+    for (const badForce of ["true", 1] as unknown[]) {
+      const prevLen = approvals.length;
+      const pending = gateway.invokeTool(sess.id, "strict_rm", { force: badForce });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(approvals.length).toBe(prevLen + 1);
+      orch.resolveApproval({
+        approvalId: approvals[approvals.length - 1]!,
+        sessionId: sess.id,
+        decision: "allow_once",
+        resolvedBy: "owner",
+        dispatchToNode: false,
+      });
+      const res = await pending;
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain("INVALID_ARGUMENT");
+    }
+    expect(runs).toBe(0);
+
+    // always_l2 cannot be downgraded to L1 by resolveLevel returning "L1"
+    const l2Pending = gateway.invokeTool(sess.id, "always_l2", {});
+    await new Promise((r) => setTimeout(r, 20));
+    expect(approvals.length).toBe(3);
+    orch.resolveApproval({
+      approvalId: approvals[2]!,
+      sessionId: sess.id,
+      decision: "reject",
+      resolvedBy: "owner",
+      dispatchToNode: false,
+    });
+    const l2Res = await l2Pending;
+    expect(l2Res.ok).toBe(false);
+    expect(l2Res.error).toContain("L2_APPROVAL_REJECTED");
+
+    unsub();
+    gateway.dispose();
+    coreDb.close();
+  });
 });
