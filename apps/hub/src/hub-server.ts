@@ -111,8 +111,10 @@ import {
   type ProviderCatalogEntry,
   type RepoListFilesResult,
   type RepoReadFileResult,
+  type RolloverChainResponse,
   type SessionContextMode,
   type SkillDraft,
+  type TaskTraceResponse,
   type ToolCategory,
   type WirePriority,
   type WorkstreamArchivePreview,
@@ -481,6 +483,8 @@ export interface HubServerOptions {
   }) => Promise<string | null>;
   /** Optional async Fast-Tier Continuity Brief generator invoked outside SQLite tx before rollover. */
   generateContinuityBrief?: ContinuityBriefGenerator;
+  /** Optional timeout (ms) for async Fast-Tier Continuity Brief generator before deterministic fallback. Default 8_000ms. */
+  continuityBriefTimeoutMs?: number;
 }
 
 interface ConnectedNode {
@@ -739,9 +743,15 @@ function parseIpv4Octets(ip: string): [number, number, number, number] | null {
   return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
 }
 
-function isDisallowedIpv4Octets(a: number, b: number): boolean {
-  // 0.0.0.0/8 (unspecified), 127.0.0.0/8 (loopback), 169.254.0.0/16 (link-local & cloud IMDS)
-  return a === 0 || a === 127 || (a === 169 && b === 254);
+function isDisallowedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
+  // 0.0.0.0/8 (unspecified), 127.0.0.0/8 (loopback), 169.254.0.0/16 (link-local & cloud IMDS),
+  // 100.100.100.200 (Alibaba Cloud IMDS)
+  return (
+    a === 0 ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 100 && b === 100 && c === 100 && d === 200)
+  );
 }
 
 function parseIpv6Words(rawIp: string): number[] | null {
@@ -783,7 +793,7 @@ export function isDisallowedUpdateIp(rawIp: string): boolean {
   const family = isIP(stripped);
   if (family === 4) {
     const octets = parseIpv4Octets(stripped);
-    return !octets || isDisallowedIpv4Octets(octets[0], octets[1]);
+    return !octets || isDisallowedIpv4Octets(octets[0], octets[1], octets[2], octets[3]);
   }
   if (family === 6) {
     const w = parseIpv6Words(stripped);
@@ -806,6 +816,9 @@ export function isDisallowedUpdateIp(rawIp: string): boolean {
     ) {
       return true;
     }
+    // IPv4-translated IPv6 (::ffff:0:0:0/96, RFC 2765 — deprecated non-global SIIT prefix)
+    const isV4Translated = w.slice(0, 4).every((x) => x === 0) && w[4] === 0xffff && w[5] === 0;
+    if (isV4Translated) return true;
     // IPv4-mapped IPv6 (::ffff:0:0/96) & IPv4-compatible IPv6 (::a.b.c.d) & NAT64 (64:ff9b::/96)
     const isV4Mapped = w.slice(0, 5).every((x) => x === 0) && w[5] === 0xffff;
     const isV4Compat = w.slice(0, 6).every((x) => x === 0) && (w[6]! !== 0 || w[7]! > 1);
@@ -813,7 +826,9 @@ export function isDisallowedUpdateIp(rawIp: string): boolean {
     if (isV4Mapped || isV4Compat || isNat64) {
       const a = (w[6]! >> 8) & 0xff;
       const b = w[6]! & 0xff;
-      if (isDisallowedIpv4Octets(a, b)) return true;
+      const c = (w[7]! >> 8) & 0xff;
+      const d = w[7]! & 0xff;
+      if (isDisallowedIpv4Octets(a, b, c, d)) return true;
     }
     return false;
   }
@@ -1215,13 +1230,15 @@ export class HubServer {
 
     this.coreDb = new CoreDatabase(opts.dbPath);
     this.eventBus = new CoreEventBus();
-    this.orchestrator = new CoreOrchestrator(
-      this.coreDb,
-      this.eventBus,
-      opts.generateContinuityBrief
+    this.orchestrator = new CoreOrchestrator(this.coreDb, this.eventBus, {
+      ...(opts.generateContinuityBrief
         ? { generateContinuityBrief: opts.generateContinuityBrief }
-        : undefined,
-    );
+        : {}),
+      ...(opts.continuityBriefTimeoutMs !== undefined
+        ? { continuityBriefTimeoutMs: opts.continuityBriefTimeoutMs }
+        : {}),
+      redactSecrets,
+    });
     this.outbox = new OutboxWorker(this.orchestrator, {
       pollIntervalMs: opts.outboxPollMs ?? 30,
       baseRetryDelayMs: opts.outboxBaseRetryDelayMs ?? 500,
@@ -1386,14 +1403,49 @@ export class HubServer {
     });
     this.unsubscribeUiDurable = this.eventBus.onDurable((evt) => {
       if (evt.kind === "session_rolled_over") {
+        const enrichedPayload = this.enrichRolloverEventPayload(evt.sessionId, evt.payload);
+        const wsId =
+          typeof enrichedPayload.workstreamId === "string" && enrichedPayload.workstreamId
+            ? enrichedPayload.workstreamId
+            : (this.orchestrator.getSession(evt.sessionId)?.workstreamId ?? undefined);
         this.broadcastUi({
           scope: "durable",
           event: {
             ...evt,
-            payload: this.enrichRolloverEventPayload(evt.sessionId, evt.payload),
+            ...(wsId ? { workstreamId: wsId } : {}),
+            payload: wsId ? { ...enrichedPayload, workstreamId: wsId } : enrichedPayload,
           },
         });
         return;
+      }
+      const isWorkstreamRefreshKind =
+        evt.kind === "assistant_final" ||
+        evt.kind === "usage" ||
+        evt.kind === "plan_update" ||
+        evt.kind === "error" ||
+        evt.kind === "cancelled" ||
+        (evt.kind === "job_state" &&
+          typeof evt.payload === "object" &&
+          evt.payload !== null &&
+          !Array.isArray(evt.payload) &&
+          (evt.payload as { state?: unknown }).state === "cancelled");
+      if (isWorkstreamRefreshKind) {
+        const wsId = this.orchestrator.getSession(evt.sessionId)?.workstreamId;
+        if (wsId) {
+          const payloadWithWs =
+            evt.payload && typeof evt.payload === "object" && !Array.isArray(evt.payload)
+              ? { ...(evt.payload as Record<string, unknown>), workstreamId: wsId }
+              : evt.payload;
+          this.broadcastUi({
+            scope: "durable",
+            event: {
+              ...evt,
+              workstreamId: wsId,
+              payload: payloadWithWs,
+            },
+          });
+          return;
+        }
       }
       this.broadcastUi({ scope: "durable", event: evt });
     });
@@ -2415,6 +2467,11 @@ export class HubServer {
         `WORKSTREAM_SINGLE_WRITER_VIOLATION: Workstream "${ws.title}" (${ws.id}) is coordinated by Bot ${coordLabel}. Only the coordinator Bot (or human via REST/UI) can modify briefMd. Report your proposed brief updates back to the coordinator Bot instead.`,
       );
     }
+    if (!ws.coordinatorBotId && callerSess.workstreamId !== ws.id) {
+      throw new Error(
+        `WORKSTREAM_NOT_BOUND: Session ${callerSess.id} is not bound to workstream ${ws.id}.`,
+      );
+    }
     return { callerSess, ws };
   }
 
@@ -2510,16 +2567,20 @@ export class HubServer {
     return false;
   }
 
-  private isAllowedRepoFilesCwd(node: NodeRecord, cwd: string): boolean {
+  private resolveAllowedRepoFilesRoots(
+    node: NodeRecord,
+    cwd: string,
+  ): { allowed: boolean; baseRoots?: string[] } {
     if (!isPathPlatformCompatible(node.platform, cwd)) {
-      return false;
+      return { allowed: false };
     }
     if (node.allowedRoots.length > 0) {
-      return isUnderRemoteRoot(node.platform, cwd, node.allowedRoots);
+      return { allowed: isUnderRemoteRoot(node.platform, cwd, node.allowedRoots) };
     }
     // Fail-closed when allowedRoots is empty: never allow arbitrary filesystem reads.
     // Permit only paths under a registered project repoPath, registered non-cleaned worktree,
-    // or active session worktreePath/cwd on this node.
+    // or active session worktreePath/cwd on this node — and return the matched base roots so
+    // NodeAgent / repo-files enforces canonical realpathSync containment against symlink escapes.
     const knownRoots: string[] = [];
     for (const project of this.orchestrator.listProjects()) {
       if (project.nodeId === node.id && project.repoPath.trim()) {
@@ -2542,9 +2603,23 @@ export class HubServer {
       }
     }
     if (knownRoots.length === 0) {
-      return false;
+      return { allowed: false };
     }
-    return isUnderRemoteRoot(node.platform, cwd, knownRoots);
+    const matchedRoots: string[] = [];
+    const seen = new Set<string>();
+    for (const root of knownRoots) {
+      if (!isUnderRemoteRoot(node.platform, cwd, [root])) continue;
+      const norm = normalizeRemotePath(node.platform, root);
+      const dedupeKey = node.platform === "win32" ? norm.toLowerCase() : norm;
+      if (norm && !seen.has(dedupeKey)) {
+        seen.add(dedupeKey);
+        matchedRoots.push(norm);
+      }
+    }
+    if (matchedRoots.length === 0) {
+      return { allowed: false };
+    }
+    return { allowed: true, baseRoots: matchedRoots };
   }
 
   private async probeWorktreeHealth(wt: WorktreeRecord): Promise<WorkstreamWorktreeHealth> {
@@ -3251,10 +3326,18 @@ export class HubServer {
         : typeof raw.reason === "string" && raw.reason.trim().length > 0
           ? raw.reason.trim()
           : "hard_rollover";
-    const continuityBrief =
+    const rawContinuityBrief =
       typeof raw.continuityBrief === "string"
         ? raw.continuityBrief
         : (successorSess?.continuityBrief ?? fromSess?.continuityBrief ?? "");
+    const continuityBrief = rawContinuityBrief ? redactSecrets(rawContinuityBrief) : "";
+    const workstreamId =
+      (typeof raw.workstreamId === "string" && raw.workstreamId.trim().length > 0
+        ? raw.workstreamId.trim()
+        : undefined) ??
+      successorSess?.workstreamId ??
+      fromSess?.workstreamId ??
+      undefined;
 
     return {
       ...raw,
@@ -3266,29 +3349,65 @@ export class HubServer {
       continuityBrief,
       rolloverCount,
       rootSessionId,
+      ...(workstreamId ? { workstreamId } : {}),
+    };
+  }
+
+  private redactSessionContinuityBrief(session: SessionRecord): SessionRecord {
+    if (!session.continuityBrief) return session;
+    const redacted = redactSecrets(session.continuityBrief);
+    if (redacted === session.continuityBrief) return session;
+    return { ...session, continuityBrief: redacted };
+  }
+
+  private redactRolloverChainContinuityBriefs(
+    chain: RolloverChainResponse,
+  ): RolloverChainResponse {
+    return {
+      ...chain,
+      generations: chain.generations.map((g) =>
+        g.continuityBrief
+          ? { ...g, continuityBrief: redactSecrets(g.continuityBrief) }
+          : g,
+      ),
+    };
+  }
+
+  private redactTaskTraceContinuityBriefs(trace: TaskTraceResponse): TaskTraceResponse {
+    return {
+      ...trace,
+      bots: trace.bots.map((bot) => ({
+        ...bot,
+        sessions: bot.sessions.map((sess) =>
+          sess.continuityBrief
+            ? { ...sess, continuityBrief: redactSecrets(sess.continuityBrief) }
+            : sess,
+        ),
+      })),
     };
   }
 
   private mergeLiveSessionUsage(session: SessionRecord): SessionRecord {
-    const live = this.orchestrator.getLiveStepUsage(session.id);
-    if (!live) return session;
+    const safeSession = this.redactSessionContinuityBrief(session);
+    const live = this.orchestrator.getLiveStepUsage(safeSession.id);
+    if (!live) return safeSession;
     const basePeak =
-      session.peakContextTokens > 0
-        ? session.peakContextTokens
-        : Math.max(0, session.lastTurnContextTokens ?? 0);
+      safeSession.peakContextTokens > 0
+        ? safeSession.peakContextTokens
+        : Math.max(0, safeSession.lastTurnContextTokens ?? 0);
     const mergedPeak = Math.max(
       basePeak,
       live.currentContextTokens,
       live.peakContextTokens ?? 0,
     );
     return {
-      ...session,
-      totalInputTokens: session.totalInputTokens + live.inputTokens,
-      totalCachedTokens: session.totalCachedTokens + live.cachedTokens,
-      totalOutputTokens: session.totalOutputTokens + live.outputTokens,
-      lastTurnInputTokens: live.inputTokens > 0 ? live.inputTokens : session.lastTurnInputTokens,
+      ...safeSession,
+      totalInputTokens: safeSession.totalInputTokens + live.inputTokens,
+      totalCachedTokens: safeSession.totalCachedTokens + live.cachedTokens,
+      totalOutputTokens: safeSession.totalOutputTokens + live.outputTokens,
+      lastTurnInputTokens: live.inputTokens > 0 ? live.inputTokens : safeSession.lastTurnInputTokens,
       lastTurnContextTokens:
-        live.currentContextTokens > 0 ? live.currentContextTokens : session.lastTurnContextTokens,
+        live.currentContextTokens > 0 ? live.currentContextTokens : safeSession.lastTurnContextTokens,
       peakContextTokens: mergedPeak,
     };
   }
@@ -4626,7 +4745,9 @@ export class HubServer {
           jobId: receipt.jobId,
           ...(receipt.rolledOverFrom ? { rolledOverFrom: receipt.rolledOverFrom } : {}),
           ...(receipt.rolloverReason ? { rolloverReason: receipt.rolloverReason } : {}),
-          ...(receipt.continuityBrief ? { continuityBrief: receipt.continuityBrief } : {}),
+          ...(receipt.continuityBrief
+            ? { continuityBrief: redactSecrets(receipt.continuityBrief) }
+            : {}),
         };
       },
     );
@@ -7536,7 +7657,11 @@ export class HubServer {
     app.get("/api/v1/sessions/:id/rollover-chain", (c) => {
       try {
         const sessionId = c.req.param("id");
-        return c.json(this.orchestrator.getSessionRolloverChain(sessionId));
+        return c.json(
+          this.redactRolloverChainContinuityBriefs(
+            this.orchestrator.getSessionRolloverChain(sessionId),
+          ),
+        );
       } catch (err) {
         if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
           return c.json({ error: err.code, message: err.message }, 404);
@@ -7776,7 +7901,10 @@ export class HubServer {
             body.mcpServers && body.mcpServers.length > 0 ? body.mcpServers : undefined,
           useSandbox: body.useSandbox ?? this.defaultUseSandbox,
         });
-        return c.json(receipt, 202);
+        const safeReceipt = receipt.continuityBrief
+          ? { ...receipt, continuityBrief: redactSecrets(receipt.continuityBrief) }
+          : receipt;
+        return c.json(safeReceipt, 202);
       } catch (err) {
         if (err instanceof IdempotencyConflictError) {
           return c.json({ error: "IDEMPOTENCY_CONFLICT", message: err.message }, 409);
@@ -7895,9 +8023,30 @@ export class HubServer {
               includeSuperseded,
             }) > 0
           : false;
+      const rawSession = this.orchestrator.getSession(sessionId);
+      const safeSession = rawSession ? this.redactSessionContinuityBrief(rawSession) : null;
+      const safeEvents = events.map((ev) => {
+        if (
+          ev.kind === "session_rolled_over" &&
+          ev.payload &&
+          typeof ev.payload === "object" &&
+          !Array.isArray(ev.payload) &&
+          typeof (ev.payload as { continuityBrief?: unknown }).continuityBrief === "string"
+        ) {
+          const p = ev.payload as Record<string, unknown>;
+          return {
+            ...ev,
+            payload: {
+              ...p,
+              continuityBrief: redactSecrets(String(p.continuityBrief)),
+            },
+          };
+        }
+        return ev;
+      });
       return c.json({
-        session: this.orchestrator.getSession(sessionId),
-        events,
+        session: safeSession,
+        events: safeEvents,
         hasMore,
       });
     });
@@ -8499,7 +8648,9 @@ export class HubServer {
     app.get("/api/v1/traces/:rootSessionId", (c) => {
       try {
         const rootSessionId = c.req.param("rootSessionId");
-        return c.json(this.orchestrator.getTaskTrace(rootSessionId));
+        return c.json(
+          this.redactTaskTraceContinuityBriefs(this.orchestrator.getTaskTrace(rootSessionId)),
+        );
       } catch (err) {
         if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
           return c.json({ error: err.code, message: err.message }, 404);
@@ -8959,7 +9110,7 @@ export class HubServer {
     app.get("/api/v1/workstreams/:id/trace", (c) => {
       try {
         const id = c.req.param("id");
-        return c.json(this.orchestrator.getWorkstreamTrace(id));
+        return c.json(this.redactTaskTraceContinuityBriefs(this.orchestrator.getWorkstreamTrace(id)));
       } catch (err) {
         if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
           return c.json({ error: err.code, message: err.message }, 404);
@@ -9606,7 +9757,8 @@ export class HubServer {
             400,
           );
         }
-        if (!this.isAllowedRepoFilesCwd(node, cwd)) {
+        const rootCheck = this.resolveAllowedRepoFilesRoots(node, cwd);
+        if (!rootCheck.allowed) {
           return c.json(
             {
               error: "PATH_OUTSIDE_ALLOWED_ROOTS",
@@ -9625,6 +9777,7 @@ export class HubServer {
           repoRoot: cwd,
           relPath,
           ...(maxEntries !== undefined ? { maxEntries } : {}),
+          ...(rootCheck.baseRoots ? { allowedBaseRoots: rootCheck.baseRoots } : {}),
         });
         const res = await this.callNodeRpc<RepoListFilesResult>(
           nodeId,
@@ -9660,7 +9813,8 @@ export class HubServer {
             400,
           );
         }
-        if (!this.isAllowedRepoFilesCwd(node, cwd)) {
+        const rootCheck = this.resolveAllowedRepoFilesRoots(node, cwd);
+        if (!rootCheck.allowed) {
           return c.json(
             {
               error: "PATH_OUTSIDE_ALLOWED_ROOTS",
@@ -9680,6 +9834,7 @@ export class HubServer {
           repoRoot: cwd,
           relPath,
           ...(maxBytes !== undefined ? { maxBytes } : {}),
+          ...(rootCheck.baseRoots ? { allowedBaseRoots: rootCheck.baseRoots } : {}),
         });
         const res = await this.callNodeRpc<RepoReadFileResult>(
           nodeId,

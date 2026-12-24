@@ -318,6 +318,21 @@ export interface LiveRolloverEvent {
 }
 
 /**
+ * Pure route-transition retention policy for `liveRolloverEvent` (FE-R2-P1-1).
+ * Only retains a pending live rollover event when navigating to its destination `toSessionId`;
+ * navigating back to `fromSessionId` (e.g. inspecting Gen#1 via「历史前序」) or any other route
+ * ALWAYS clears the event so it can never re-trigger and bounce the user forward.
+ */
+export function retainLiveRolloverOnRouteChange(
+  prevEv: LiveRolloverEvent | null,
+  routeKind: MainRoute["kind"],
+  routeSessionId: string | null,
+): LiveRolloverEvent | null {
+  if (!prevEv || routeKind !== "session" || !routeSessionId) return null;
+  return prevEv.toSessionId === routeSessionId ? prevEv : null;
+}
+
+/**
  * Resolves the stable React key for a session's logical rollover lane so `<ConversationStage>`
  * NEVER unmounts or flashes blank when a session rolls over from Gen#N to Gen#(N+1) (§4.3).
  */
@@ -795,11 +810,7 @@ function AppShell() {
     setInspectorDiffMode(undefined);
     setInspectorChildSessionId(null);
     setLiveRolloverEvent((prevEv) =>
-      prevEv &&
-      route.kind === "session" &&
-      (prevEv.toSessionId === routeSessionId || prevEv.fromSessionId === routeSessionId)
-        ? prevEv
-        : null,
+      retainLiveRolloverOnRouteChange(prevEv, route.kind, routeSessionId),
     );
 
     if (route.kind !== "session") {
@@ -1526,6 +1537,11 @@ function AppShell() {
         prev?.sessionId === prevSessionId
           ? { sessionId: nextSessionId, section: prev.section }
           : prev,
+      );
+      setLiveRolloverEvent((prevEv) =>
+        prevEv && (prevEv.toSessionId === nextSessionId || prevEv.fromSessionId === prevSessionId)
+          ? null
+          : prevEv,
       );
 
       const nextRoute: MainRoute = { kind: "session", sessionId: nextSessionId };
@@ -4352,6 +4368,7 @@ function AppShell() {
             liveThinking={liveThinkingBySession[activeSession.id] ?? ""}
             liveStepUsage={activeSession ? liveStepUsageBySession[activeSession.id] ?? null : null}
             liveRolloverEvent={liveRolloverEvent}
+            onConsumeLiveRollover={() => setLiveRolloverEvent(null)}
             eventTick={eventTick}
             lastEventSessionId={lastEventSessionId}
             reconnectTick={reconnectTick}

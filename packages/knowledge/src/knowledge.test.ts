@@ -1051,6 +1051,80 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
     }
   });
 
+  it("v0.7.2 [BE-R2-P1-1]: catches and cleanly redacts Telegram /bot<token> URLs and URL-embedded credentials without false positives", () => {
+    const cases: Array<{
+      name: string;
+      input: string;
+      leakNeedles: string[];
+      preservedSubstrings: string[];
+    }> = [
+      {
+        name: "Telegram Bot API /bot<token> URL",
+        input: "curl -s https://api.telegram.org/bot123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/getMe",
+        leakNeedles: ["123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"],
+        preservedSubstrings: ["https://api.telegram.org/bot[REDACTED_SECRET]/getMe"],
+      },
+      {
+        name: "Telegram Bot API /file/bot<token> URL (7-digit)",
+        input: "https://api.telegram.org/file/bot1234567:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxx-/photos/a.jpg",
+        leakNeedles: ["1234567:AAH", "xxxxxxxxxxxx-"],
+        preservedSubstrings: ["https://api.telegram.org/file/bot[REDACTED_SECRET]/photos/a.jpg"],
+      },
+      {
+        name: "HTTPS URL embedded git credentials",
+        input: "git clone https://git:secretPass123@github.com/org/repo.git",
+        leakNeedles: ["secretPass123"],
+        preservedSubstrings: ["https://[REDACTED_SECRET]@github.com/org/repo.git"],
+      },
+      {
+        name: "HTTP URL embedded credentials with port and colon in password",
+        input: "Request failed: http://admin:pass:word99@127.0.0.1:8080/v1/status",
+        leakNeedles: ["pass:word99"],
+        preservedSubstrings: ["http://[REDACTED_SECRET]@127.0.0.1:8080/v1/status"],
+      },
+      {
+        name: "JSON-embedded URL credentials",
+        input: '{"remote":"https://deployer:topSecret456@git.example.com/team/app.git"}',
+        leakNeedles: ["topSecret456"],
+        preservedSubstrings: ['{"remote":"https://[REDACTED_SECRET]@git.example.com/team/app.git"}'],
+      },
+      {
+        name: "URL with embedded GitHub token",
+        input: "https://x-access-token:ghs_serverToken1234@github.com/org/repo.git",
+        leakNeedles: ["ghs_serverToken1234"],
+        preservedSubstrings: ["@github.com/org/repo.git", "[REDACTED_SECRET]"],
+      },
+    ];
+
+    for (const tc of cases) {
+      expect(() => assertNoSecrets(tc.input), `assertNoSecrets should reject ${tc.name}`).toThrow(
+        KnowledgeGuardError,
+      );
+      const redacted = redactSecrets(tc.input);
+      for (const needle of tc.leakNeedles) {
+        expect(redacted, `redactSecrets should strip ${needle} for ${tc.name}`).not.toContain(needle);
+      }
+      for (const kept of tc.preservedSubstrings) {
+        expect(redacted, `redactSecrets should preserve ${kept} for ${tc.name}`).toContain(kept);
+      }
+      expect(() => assertNoSecrets(redacted), `assertNoSecrets(redactSecrets(${tc.name})) must pass`).not.toThrow();
+      expect(redactSecrets(redacted), `redactSecrets should be idempotent for ${tc.name}`).toBe(redacted);
+    }
+
+    // Benign URLs (ports, emails in path or adjacent JSON fields, already-redacted markers) MUST NOT false-positive
+    const safeUrls = [
+      "https://github.com/org/repo.git",
+      "https://example.com:8080/users/alice@example.com",
+      '{"url":"https://example.com:8080","email":"alice@example.com"}',
+      "https://git:[REDACTED_SECRET]@github.com/org/repo.git",
+      "https://api.telegram.org/bot[REDACTED_SECRET]/getMe",
+    ];
+    for (const safe of safeUrls) {
+      expect(() => assertNoSecrets(safe), `should not false-positive on ${safe}`).not.toThrow();
+      expect(redactSecrets(safe)).toBe(safe);
+    }
+  });
+
   it("v0.7.2 [P2]: skills-loader uses safeLstat so missing paths and dangling symlinks fail safely while valid skills load", () => {
     const baseDir = makeRepoDir("nous-v072-skills-safelstat");
     const skillsDir = join(baseDir, "skills");

@@ -609,4 +609,93 @@ describe("@nous/core-engine Native Observatory", () => {
 
     coreDb.close();
   });
+
+  it("v0.7.2 [BE-R2-P1-3]: uses idx_events_kind_created and fetches latest approval pairs DESC so >5,000 historical approvals never drop newest L2 waits", () => {
+    const coreDb = new CoreDatabase(":memory:");
+    const orch = new CoreOrchestrator(coreDb, new CoreEventBus());
+
+    // 1. Verify idx_events_kind_created exists and is selected by SQLite query planner
+    const planRows = coreDb.db
+      .prepare(
+        "EXPLAIN QUERY PLAN SELECT session_id, payload_json FROM session_events WHERE kind = 'usage' AND created_at >= 1000",
+      )
+      .all() as Array<{ detail?: string }>;
+    expect(planRows.some((r) => String(r.detail ?? "").includes("idx_events_kind_created"))).toBe(true);
+
+    orch.upsertNode({
+      id: "node-obs-desc",
+      name: "Obs Node",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pk-desc",
+      capabilities: { acpProviders: ["codex-acp"], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+      allowedRoots: ["/tmp"],
+      status: "online",
+    });
+    const bot = orch.createBot({
+      id: "bot-obs-desc",
+      name: "obs-desc-bot",
+      defaultNodeId: "node-obs-desc",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      homeDir: "/tmp",
+    });
+    const sess = orch.createSession({ botId: bot.id, title: "Heavy Approval History" });
+
+    const now = Date.UTC(2026, 11, 24, 14, 0, 0);
+    const twoDaysAgo = now - 2 * 86_400_000;
+
+    // Insert 2,600 historical approval pairs (= 5,200 rows > LIMIT 5000) with 1,000ms wait each,
+    // followed by 200 latest approval pairs today with 25,000ms wait each.
+    coreDb.transaction(() => {
+      const insEvt = coreDb.db.prepare(
+        `INSERT INTO session_events (event_id, session_id, turn_index, generation, kind, payload_json, superseded, created_at)
+         VALUES (?, ?, 1, 1, ?, ?, 0, ?)`,
+      );
+      for (let i = 0; i < 2600; i++) {
+        const aid = `old_apr_${i}`;
+        const tReq = twoDaysAgo + i * 10;
+        const tRes = tReq + 1_000;
+        insEvt.run(`ev_req_${aid}`, sess.id, "approval_req", JSON.stringify({ approvalId: aid, createdAt: tReq }), tReq);
+        insEvt.run(
+          `ev_res_${aid}`,
+          sess.id,
+          "approval_res",
+          JSON.stringify({ approvalId: aid, resolvedAt: tRes, decision: "allow_once" }),
+          tRes,
+        );
+      }
+      for (let i = 0; i < 200; i++) {
+        const aid = `new_apr_${i}`;
+        const tReq = now - 600_000 + i * 100;
+        const tRes = tReq + 25_000;
+        insEvt.run(`ev_req_${aid}`, sess.id, "approval_req", JSON.stringify({ approvalId: aid, createdAt: tReq }), tReq);
+        insEvt.run(
+          `ev_res_${aid}`,
+          sess.id,
+          "approval_res",
+          JSON.stringify({ approvalId: aid, resolvedAt: tRes, decision: "allow_once" }),
+          tRes,
+        );
+      }
+    });
+
+    // Range "all": DESC LIMIT 5000 captures latest 2,500 pairs (including all 200 newest 25,000ms approvals -> p95 === 25,000!)
+    const obsAll = ObservatoryOverviewSchema.parse(orch.getObservatoryOverview({ range: "all", now }));
+    const apprAll = obsAll.toolLatencyByCategory.find((c) => c.category === "approval_wait");
+    expect(apprAll).toBeDefined();
+    expect(apprAll?.calls).toBe(2500);
+    expect(apprAll?.p50Ms).toBe(1_000);
+    expect(apprAll?.p95Ms).toBe(25_000);
+
+    // Range "today": sinceMs filters directly to the 200 latest pairs (exact 25,000ms)
+    const obsToday = ObservatoryOverviewSchema.parse(orch.getObservatoryOverview({ range: "today", now }));
+    const apprToday = obsToday.toolLatencyByCategory.find((c) => c.category === "approval_wait");
+    expect(apprToday).toBeDefined();
+    expect(apprToday?.calls).toBe(200);
+    expect(apprToday?.p50Ms).toBe(25_000);
+    expect(apprToday?.p95Ms).toBe(25_000);
+
+    coreDb.close();
+  });
 });

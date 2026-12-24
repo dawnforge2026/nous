@@ -53,7 +53,13 @@ const SECRET_PATTERNS: SecretPattern[] = [
   },
   {
     label: "Telegram bot token",
-    regex: /\b\d{7,12}:[A-Za-z0-9_-]{30,}\b/,
+    regex: /(?<![A-Za-z0-9_])(bot)?\d{7,12}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])/,
+    replacement: "$1[REDACTED_SECRET]",
+  },
+  {
+    label: "URL embedded credentials",
+    regex: /\b(https?:\/\/)[^\s/@:"'`<>{}]+:(?!\[REDACTED(?:_[A-Z0-9]+)?\]@)[^\s/@"'`<>{}]+(@[^\s/"'`<>{}]+)/i,
+    replacement: "$1[REDACTED_SECRET]$2",
   },
   {
     label: "Bearer token",

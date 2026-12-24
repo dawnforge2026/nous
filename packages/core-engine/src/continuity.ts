@@ -33,6 +33,103 @@ export interface ContinuityBriefContext {
 
 export type ContinuityBriefGenerator = (ctx: ContinuityBriefContext) => Promise<string | null>;
 
+export const DEFAULT_CONTINUITY_BRIEF_TIMEOUT_MS = 8_000;
+
+export interface ContinuityBriefBuildOptions {
+  redact?: (text: string) => string;
+}
+
+export interface ResolveContinuityBriefOptions {
+  timeoutMs?: number;
+  redact?: (text: string) => string;
+}
+
+interface ContinuitySecretRule {
+  regex: RegExp;
+  replacement?: string;
+  replacer?: (match: string, ...groups: string[]) => string;
+}
+
+const CONTINUITY_SECRET_RULES: ContinuitySecretRule[] = [
+  // Full PEM private key blocks
+  {
+    regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    replacement: "[REDACTED_SECRET]",
+  },
+  // Truncated PEM private key headers/blocks (missing END delimiter; stops before blank lines or markdown headings/list items)
+  {
+    regex:
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[A-Za-z0-9+/= \t\\-]*(?:\r?\n(?![ \t]*(?:##|- |\* ))[A-Za-z0-9+/= \t\\-]+)*/g,
+    replacement: "[REDACTED_SECRET]",
+  },
+  // GitHub tokens (ghp_/gho_/ghu_/ghs_/ghr_ 12+ chars and fine-grained github_pat_)
+  {
+    regex: /\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,})\b/g,
+    replacement: "[REDACTED_SECRET]",
+  },
+  // Bot API tokens (bare or `/bot<token>` URL form)
+  {
+    regex: /(?<![A-Za-z0-9_])(bot)?\d{7,12}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])/g,
+    replacer: (_match, prefix) => `${prefix ?? ""}[REDACTED_SECRET]`,
+  },
+  // URL embedded credentials (https://user:pass@host or scheme://user:pass@host)
+  {
+    regex: /([a-z][a-z0-9+.-]*:\/\/[^/\s:@]*:)(?!\[REDACTED)([^/@?#\s]+)(@)/gi,
+    replacement: "$1[REDACTED_SECRET]$3",
+  },
+  // Nous API tokens
+  {
+    regex: /\bnous_(?:enroll_)?[a-f0-9]{16,}\b/gi,
+    replacement: "[REDACTED_SECRET]",
+  },
+  // OpenAI / Anthropic API keys (sk-)
+  {
+    regex: /\bsk-(?:ant-[A-Za-z0-9_-]{12,}|[A-Za-z0-9_-]{16,})\b/g,
+    replacement: "[REDACTED_SECRET]",
+  },
+  // Slack tokens
+  {
+    regex: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+    replacement: "[REDACTED_SECRET]",
+  },
+  // AWS access keys
+  {
+    regex: /\bAKIA[0-9A-Z]{16}\b/g,
+    replacement: "[REDACTED_SECRET]",
+  },
+  // Bearer / Authorization Token headers
+  {
+    regex: /\b(Bearer\s+)(?!\[REDACTED\b)[A-Za-z0-9._~+/-]{8,}=*/gi,
+    replacement: "$1[REDACTED_SECRET]",
+  },
+  {
+    regex: /\b(Authorization\s*:\s*Token\s+)(?!\[REDACTED\b)[A-Za-z0-9._~+/-]{8,}=*/gi,
+    replacement: "$1[REDACTED_SECRET]",
+  },
+  // Explicit secret assignments (password / token / secret / api_key / etc.)
+  {
+    regex:
+      /(?<!\b(?:const|let|var)\s+)\b((?:[A-Z0-9_]*_)?(?:app_secret|bot_token|api[_-]?key|auth_token|access_token|refresh_token|private_key|client_secret|password|passwd|secret|token)["']?\s*[:=]\s*["']?)(?!\[REDACTED\b)(?![^\s"'`]*\.\.\.)(?!<)(?!\$\{)(?!\$[A-Z_])(?![A-Za-z_][A-Za-z0-9_.]*\()([A-Za-z0-9_\-.+/@!$%^&*:=]{8,})(["']?)/gi,
+    replacement: "$1[REDACTED_SECRET]$3",
+  },
+];
+
+/**
+ * Redacts credentials, tokens, URL-embedded passwords, and full/truncated PEM private keys
+ * so Continuity Briefs and rollover audit events never persist or broadcast plaintext secrets.
+ */
+export function redactContinuitySecrets(text: string): string {
+  if (!text) return text;
+  let out = text;
+  for (const rule of CONTINUITY_SECRET_RULES) {
+    rule.regex.lastIndex = 0;
+    out = rule.replacer
+      ? out.replace(rule.regex, (...args) => rule.replacer!(String(args[0]), ...(args.slice(1, -2) as string[])))
+      : out.replace(rule.regex, rule.replacement ?? "[REDACTED_SECRET]");
+  }
+  return out;
+}
+
 /**
  * Resolves the provider/model-aware default context window size in tokens when no explicit
  * `contextWindowTokens` override is supplied.
@@ -166,9 +263,19 @@ function extractSectionFromBrief(brief: string, heading: string): string {
  * and — when bound to a Workstream — incorporates Workstream `briefMd` and the last 2 full turn
  * conclusions without destructive mid-sentence truncation.
  */
-export function buildDeterministicContinuityBrief(params: ContinuityBriefContext): string {
+export function buildDeterministicContinuityBrief(
+  params: ContinuityBriefContext,
+  opts?: ContinuityBriefBuildOptions,
+): string {
   const maxChars = Math.max(200, params.maxChars ?? 1500);
   const events = params.events.slice(-60);
+  const redact = (value: string): string => {
+    let out = redactContinuitySecrets(value);
+    if (opts?.redact) {
+      out = opts.redact(out);
+    }
+    return out;
+  };
 
   const userMessages: Array<{ turnIndex: number; text: string }> = [];
   const assistantConclusions: Array<{ turnIndex: number; text: string }> = [];
@@ -184,14 +291,14 @@ export function buildDeterministicContinuityBrief(params: ContinuityBriefContext
       : {}) as Record<string, unknown>;
 
     if ((evt.kind === "user_msg" || evt.kind === "child_report") && typeof p.text === "string") {
-      const cleaned = normalizeWhitespace(p.text);
+      const cleaned = normalizeWhitespace(redact(p.text));
       if (cleaned) {
         userMessages.push({ turnIndex: evt.turnIndex, text: cleaned });
         extractFilePathsFromText(cleaned, filePaths);
         extractIdentifiersFromText(cleaned, identifiers);
       }
     } else if (evt.kind === "assistant_final" && typeof p.finalText === "string") {
-      const cleaned = normalizeWhitespace(p.finalText);
+      const cleaned = normalizeWhitespace(redact(p.finalText));
       if (cleaned && !isSilentNoReply(cleaned)) {
         assistantConclusions.push({ turnIndex: evt.turnIndex, text: cleaned });
         extractFilePathsFromText(cleaned, filePaths);
@@ -199,13 +306,13 @@ export function buildDeterministicContinuityBrief(params: ContinuityBriefContext
       }
     } else if (evt.kind === "tool_call" || evt.kind === "tool_start") {
       if (typeof p.name === "string" && p.name.trim()) {
-        const shortTool = p.name.split(/\r?\n/)[0]!.trim().slice(0, 64);
+        const shortTool = redact(p.name).split(/\r?\n/)[0]!.trim().slice(0, 64);
         if (shortTool) toolNames.add(shortTool);
       }
       extractPathsFromToolInput(p.input, filePaths);
     } else if (evt.kind === "tool_result" || evt.kind === "tool_end") {
       if (p.isError === true) {
-        const rawOut = typeof p.output === "string" ? normalizeWhitespace(p.output) : "tool_error";
+        const rawOut = typeof p.output === "string" ? normalizeWhitespace(redact(p.output)) : "tool_error";
         extractFilePathsFromText(rawOut, filePaths);
         extractIdentifiersFromText(rawOut, identifiers);
         const firstErrLines = rawOut
@@ -216,12 +323,12 @@ export function buildDeterministicContinuityBrief(params: ContinuityBriefContext
         blockers.push(`T${evt.turnIndex} ToolError: ${clipClean(firstErrLines || "tool execution failed", 220)}`);
       }
     } else if (evt.kind === "error") {
-      const code = typeof p.code === "string" ? p.code : "ERROR";
-      const message = typeof p.message === "string" ? normalizeWhitespace(p.message) : "unknown error";
+      const code = typeof p.code === "string" ? redact(p.code) : "ERROR";
+      const message = typeof p.message === "string" ? normalizeWhitespace(redact(p.message)) : "unknown error";
       extractFilePathsFromText(message, filePaths);
       blockers.push(`T${evt.turnIndex} [${code}]: ${clipClean(message, 220)}`);
     } else if (evt.kind === "approval_res" && p.decision === "reject") {
-      const reason = typeof p.reason === "string" && p.reason.trim() ? `: ${p.reason.trim()}` : "";
+      const reason = typeof p.reason === "string" && p.reason.trim() ? `: ${redact(p.reason.trim())}` : "";
       blockers.push(`T${evt.turnIndex} L2 approval rejected${reason}`);
     } else if (evt.kind === "checkpoint" && typeof p.commitOid === "string") {
       const shortOid = p.commitOid.slice(0, 8);
@@ -230,36 +337,42 @@ export function buildDeterministicContinuityBrief(params: ContinuityBriefContext
     }
   }
 
-  if (params.workstreamBriefMd) {
-    extractFilePathsFromText(params.workstreamBriefMd, filePaths);
-    extractIdentifiersFromText(params.workstreamBriefMd, identifiers);
+  const safeWorkstreamTitle = params.workstreamTitle?.trim() ? redact(params.workstreamTitle.trim()) : "";
+  const safeWorkstreamBriefMd = params.workstreamBriefMd?.trim() ? redact(params.workstreamBriefMd) : "";
+  const safeTitle = params.title?.trim() ? redact(params.title.trim()) : "";
+  const safeExistingBrief = params.existingBrief?.trim() ? redact(params.existingBrief) : "";
+  const safeRolloverReason = params.rolloverReason?.trim() ? redact(params.rolloverReason.trim()) : "";
+
+  if (safeWorkstreamBriefMd) {
+    extractFilePathsFromText(safeWorkstreamBriefMd, filePaths);
+    extractIdentifiersFromText(safeWorkstreamBriefMd, identifiers);
   }
-  if (params.title) {
-    extractIdentifiersFromText(params.title, identifiers);
+  if (safeTitle) {
+    extractIdentifiersFromText(safeTitle, identifiers);
   }
 
   // --- Section 1: ## 当前目标 ---
   const goalLines: string[] = [];
-  if (params.workstreamTitle?.trim() || params.workstreamBriefMd?.trim()) {
-    const wsLabel = params.workstreamTitle?.trim() ? `Workstream「${params.workstreamTitle.trim()}」` : "Workstream";
-    if (params.workstreamBriefMd?.trim()) {
-      goalLines.push(`- ${wsLabel}: ${normalizeWhitespace(params.workstreamBriefMd)}`);
+  if (safeWorkstreamTitle || safeWorkstreamBriefMd) {
+    const wsLabel = safeWorkstreamTitle ? `Workstream「${safeWorkstreamTitle}」` : "Workstream";
+    if (safeWorkstreamBriefMd) {
+      goalLines.push(`- ${wsLabel}: ${normalizeWhitespace(safeWorkstreamBriefMd)}`);
     } else {
       goalLines.push(`- ${wsLabel}`);
     }
   }
-  if (params.title?.trim()) {
-    goalLines.push(`- 会话主题: ${params.title.trim()}`);
+  if (safeTitle) {
+    goalLines.push(`- 会话主题: ${safeTitle}`);
   }
   const latestUser = userMessages[userMessages.length - 1];
   const firstUser = userMessages[0];
   if (latestUser) {
     goalLines.push(`- 最新需求 (T${latestUser.turnIndex}): ${latestUser.text}`);
-  } else if (params.existingBrief?.trim()) {
-    const priorGoal = extractSectionFromBrief(params.existingBrief, "当前目标");
-    goalLines.push(`- 承接目标: ${priorGoal || normalizeWhitespace(params.existingBrief)}`);
+  } else if (safeExistingBrief) {
+    const priorGoal = extractSectionFromBrief(safeExistingBrief, "当前目标");
+    goalLines.push(`- 承接目标: ${priorGoal || normalizeWhitespace(safeExistingBrief)}`);
   }
-  if (firstUser && latestUser && firstUser.turnIndex !== latestUser.turnIndex && !params.workstreamBriefMd?.trim()) {
+  if (firstUser && latestUser && firstUser.turnIndex !== latestUser.turnIndex && !safeWorkstreamBriefMd) {
     goalLines.push(`- 初始目标 (T${firstUser.turnIndex}): ${clipClean(firstUser.text, 160)}`);
   }
   if (goalLines.length === 0) {
@@ -273,7 +386,7 @@ export function buildDeterministicContinuityBrief(params: ContinuityBriefContext
     progressLines.push(`- T${item.turnIndex} 结论: ${item.text}`);
   }
   if (filePaths.size > 0) {
-    progressLines.push(`- 关键文件: ${[...filePaths].slice(0, 10).join(", ")}`);
+    progressLines.push(`- 关键文件: ${[...filePaths].slice(0, 10).map((p) => redact(p)).join(", ")}`);
   }
   if (identifiers.size > 0) {
     progressLines.push(`- 关联标识: ${[...identifiers].slice(0, 10).join(", ")}`);
@@ -284,8 +397,8 @@ export function buildDeterministicContinuityBrief(params: ContinuityBriefContext
   if (progressLines.length === 0 && toolNames.size > 0) {
     progressLines.push(`- 已执行工具: ${[...toolNames].slice(0, 8).join(", ")}`);
   }
-  if (progressLines.length === 0 && params.existingBrief?.trim()) {
-    const priorProgress = extractSectionFromBrief(params.existingBrief, "已完成改动与产物");
+  if (progressLines.length === 0 && safeExistingBrief) {
+    const priorProgress = extractSectionFromBrief(safeExistingBrief, "已完成改动与产物");
     if (priorProgress) progressLines.push(priorProgress);
   }
   if (progressLines.length === 0) {
@@ -301,8 +414,8 @@ export function buildDeterministicContinuityBrief(params: ContinuityBriefContext
   } else {
     blockerLines.push("- 无显式报错或阻塞。");
   }
-  if (params.rolloverReason?.trim()) {
-    blockerLines.push(`- 滚新触发: ${params.rolloverReason.trim()}`);
+  if (safeRolloverReason) {
+    blockerLines.push(`- 滚新触发: ${safeRolloverReason}`);
   }
 
   // --- Section 4: ## 下一步动作 ---
@@ -312,7 +425,7 @@ export function buildDeterministicContinuityBrief(params: ContinuityBriefContext
   if (unfinishedPlanEntries.length > 0) {
     nextLines.push("Unfinished Plan Steps:");
     for (const entry of unfinishedPlanEntries.slice(0, 10)) {
-      nextLines.push(`- [${entry.status === "in_progress" ? "~" : " "}] ${entry.content.trim()}`);
+      nextLines.push(`- [${entry.status === "in_progress" ? "~" : " "}] ${redact(entry.content.trim())}`);
     }
     if (unfinishedPlanEntries.length > 10) {
       nextLines.push(`- ... (+${unfinishedPlanEntries.length - 10} more)`);
@@ -336,7 +449,7 @@ export function buildDeterministicContinuityBrief(params: ContinuityBriefContext
   const fullBodies = rawSections.map((s) => s.body);
   const fullText = renderAll(fullBodies);
   if (fullText.length <= maxChars) {
-    return fullText;
+    return redact(fullText);
   }
 
   // Smart section-aware budget allocation so ALL 4 headings, key paths/identifiers,
@@ -412,31 +525,64 @@ export function buildDeterministicContinuityBrief(params: ContinuityBriefContext
     return clipClean(rawBody, budget);
   });
 
-  const result = renderAll(trimmedBodies);
+  const result = redact(renderAll(trimmedBodies));
   return result.length <= maxChars ? result : clipClean(result, maxChars);
 }
 
 /**
- * Resolves a Continuity Brief by invoking the optional async Fast-Tier `generator` hook first,
- * falling back cleanly to `buildDeterministicContinuityBrief` if the hook is unset, throws, or
- * returns an empty/null string.
+ * Resolves a Continuity Brief by invoking the optional async Fast-Tier `generator` hook first
+ * (guarded by a timeout circuit breaker, default 8,000ms), redacting secrets from BOTH generated
+ * and deterministic outputs, and falling back cleanly to `buildDeterministicContinuityBrief` if
+ * the hook is unset, times out, throws, or returns an empty/null string.
  */
 export async function resolveContinuityBrief(
   ctx: ContinuityBriefContext,
   generator?: ContinuityBriefGenerator,
+  opts?: ResolveContinuityBriefOptions,
 ): Promise<string> {
   const maxChars = Math.max(200, ctx.maxChars ?? 1500);
+  const applyRedaction = (value: string): string => {
+    let out = redactContinuitySecrets(value);
+    if (opts?.redact) {
+      out = opts.redact(out);
+    }
+    return out;
+  };
+
   if (generator) {
+    const timeoutMs =
+      typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+        ? opts.timeoutMs
+        : DEFAULT_CONTINUITY_BRIEF_TIMEOUT_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const generated = await generator(ctx);
+      const genPromise = Promise.resolve().then(() => generator(ctx));
+      // Prevent unhandled rejection if generator rejects after timeout wins Promise.race
+      genPromise.catch(() => {});
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Continuity brief generator timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        if (typeof timer.unref === "function") {
+          timer.unref();
+        }
+      });
+      const generated = await Promise.race([genPromise, timeoutPromise]);
       if (typeof generated === "string" && generated.trim().length > 0) {
-        return clipClean(generated.trim(), maxChars);
+        return clipClean(applyRedaction(generated.trim()), maxChars);
       }
-    } catch {
-      // Fall through cleanly to deterministic structured handoff brief
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[nous/core-engine] Continuity brief generator failed (${ctx.sessionId ?? "unknown"}): ${redactContinuitySecrets(errMsg)}; falling back to deterministic brief`,
+      );
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
     }
   }
-  return buildDeterministicContinuityBrief(ctx);
+  return applyRedaction(buildDeterministicContinuityBrief(ctx, { redact: opts?.redact }));
 }
 
 /**

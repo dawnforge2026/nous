@@ -172,6 +172,8 @@ export interface ConversationStageProps {
   liveStepUsage?: LiveStepUsage | null;
   /** Optional live WS `session_rolled_over` frame triggering seamless in-place rollover handoff. */
   liveRolloverEvent?: LiveRolloverEvent | null;
+  /** Optional callback invoked immediately once `liveRolloverEvent` is consumed so it cannot re-fire on back-navigation. */
+  onConsumeLiveRollover?: () => void;
   /** Optional callback invoked on seamless in-place rollover without unmounting or wiping history. */
   onSeamlessSessionRollover?: (
     nextSessionId: string,
@@ -192,6 +194,51 @@ export interface ConversationStageProps {
   onRefresh: () => void;
   onOpenInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
   onCreateNewSessionForBot: (botId: string) => void;
+}
+
+export type SessionPropSyncAction = "preserve_stitched" | "clean_reset";
+
+/**
+ * Pure decision helper for syncing `session.id` prop changes in `<ConversationStage>` (FE-R2-P1-1).
+ * In-place seamless rollover handoff is strictly driven by `sendTurnPrompt` receipt or an unconsumed
+ * `liveRolloverEvent`; manual `session.id` navigation (including jumping `Gen#1 -> Gen#3` via「回到最新段」)
+ * MUST ALWAYS perform a clean reset and load the true `rolloverChain` instead of fabricating a fake
+ * rollover divider skipping intermediate generations.
+ */
+export function resolveSessionPropSyncAction(
+  incomingSessionId: string,
+  activeStreamSessionId: string,
+): SessionPropSyncAction {
+  return incomingSessionId === activeStreamSessionId ? "preserve_stitched" : "clean_reset";
+}
+
+export type LiveRolloverConsumptionDecision =
+  | { action: "ignore" }
+  | { action: "consume_only" }
+  | { action: "handoff_and_consume"; key: string };
+
+/**
+ * Pure decision helper for consuming `liveRolloverEvent` inside `<ConversationStage>` (FE-R2-P1-1).
+ * Ensures every matching or already-applied rollover event is cleared via `onConsumeLiveRollover` so
+ * navigating back to `Gen#1` right after live rollover never bounces the user forward again.
+ */
+export function evaluateLiveRolloverEvent(params: {
+  event: LiveRolloverEvent | null;
+  activeStreamSessionId: string;
+  lastProcessedKey: string;
+}): LiveRolloverConsumptionDecision {
+  const { event, activeStreamSessionId, lastProcessedKey } = params;
+  if (!event || !event.fromSessionId || !event.toSessionId) {
+    return { action: "ignore" };
+  }
+  const key = `${event.fromSessionId}->${event.toSessionId}`;
+  if (lastProcessedKey === key || event.toSessionId === activeStreamSessionId) {
+    return { action: "consume_only" };
+  }
+  if (event.fromSessionId !== activeStreamSessionId) {
+    return { action: "ignore" };
+  }
+  return { action: "handoff_and_consume", key };
 }
 
 /**
@@ -2195,6 +2242,7 @@ export function ConversationStage({
   rolloverSegments,
   liveStepUsage = null,
   liveRolloverEvent = null,
+  onConsumeLiveRollover,
   onSeamlessSessionRollover,
   onOpenFile,
   onClearHighlightTurn,
@@ -2623,32 +2671,18 @@ export function ConversationStage({
 
   // Sync `session.id` prop changes:
   // - Same as `activeStreamSessionId` (post in-place rollover parent catch-up): preserve stitched history!
-  // - Forward rollover inside the SAME `logicalLaneId`: perform seamless in-place handoff!
-  // - Different session / explicit older segment navigation: full clean reset.
+  // - Any other `session.id` change (manual navigation, predecessor inspection, or「回到最新段」jumping Gen#1 -> Gen#3):
+  //   always perform a clean reset and load the true `rolloverChain` (FE-R2-P1-1).
+  //   In-place rollover MUST ONLY trigger from `sendTurnPrompt` receipt or an unconsumed `liveRolloverEvent`.
   useEffect(() => {
-    if (session.id === activeStreamSessionIdRef.current) {
-      if (session.logicalLaneId?.trim()) {
-        streamLaneIdRef.current = session.logicalLaneId.trim();
-      }
-      return;
-    }
-
     const incomingLane = session.logicalLaneId?.trim();
-    const sameLane = Boolean(incomingLane && incomingLane === streamLaneIdRef.current);
-    const isForwardRolloverInSameLane =
-      sameLane &&
-      !session.rolledOverTo &&
-      (session.parentSessionId === activeStreamSessionIdRef.current ||
-        session.edgeKind === "rollover" ||
-        rolloverChainRef.current?.generations.some((g) => g.sessionId === session.id));
-
-    if (isForwardRolloverInSameLane) {
-      performSeamlessRolloverHandoff({
-        fromSessionId: activeStreamSessionIdRef.current,
-        toSessionId: session.id,
-        logicalLaneId: incomingLane,
-        notifyParent: false,
-      });
+    if (
+      resolveSessionPropSyncAction(session.id, activeStreamSessionIdRef.current) ===
+      "preserve_stitched"
+    ) {
+      if (incomingLane) {
+        streamLaneIdRef.current = incomingLane;
+      }
       return;
     }
 
@@ -2675,23 +2709,23 @@ export function ConversationStage({
     clearAllAttachments();
     setEditingTurn(null);
     setShowScrollBottomBtn(false);
-  }, [
-    session.id,
-    session.logicalLaneId,
-    session.rolledOverTo,
-    session.parentSessionId,
-    session.edgeKind,
-    clearAllAttachments,
-    performSeamlessRolloverHandoff,
-  ]);
+  }, [session.id, session.logicalLaneId, clearAllAttachments]);
 
   // React to live `/ws/ui` `session_rolled_over` events (e.g. IM bridge triggered background rollover)
   useEffect(() => {
+    const decision = evaluateLiveRolloverEvent({
+      event: liveRolloverEvent,
+      activeStreamSessionId: activeStreamSessionIdRef.current,
+      lastProcessedKey: lastProcessedLiveRolloverKeyRef.current,
+    });
+    if (decision.action === "ignore") return;
+    if (decision.action === "consume_only") {
+      onConsumeLiveRollover?.();
+      return;
+    }
     if (!liveRolloverEvent) return;
-    const key = `${liveRolloverEvent.fromSessionId}->${liveRolloverEvent.toSessionId}`;
-    if (lastProcessedLiveRolloverKeyRef.current === key) return;
-    if (liveRolloverEvent.fromSessionId !== activeStreamSessionIdRef.current) return;
-    lastProcessedLiveRolloverKeyRef.current = key;
+    lastProcessedLiveRolloverKeyRef.current = decision.key;
+    onConsumeLiveRollover?.();
     performSeamlessRolloverHandoff({
       fromSessionId: liveRolloverEvent.fromSessionId,
       toSessionId: liveRolloverEvent.toSessionId,
@@ -2702,7 +2736,7 @@ export function ConversationStage({
       timestamp: liveRolloverEvent.timestamp ?? Date.now(),
       notifyParent: true,
     });
-  }, [liveRolloverEvent, performSeamlessRolloverHandoff]);
+  }, [liveRolloverEvent, onConsumeLiveRollover, performSeamlessRolloverHandoff]);
 
   // Fetch full rollover chain `[Gen#1 .. Gen#N]` for the active stream session (§4.2)
   useEffect(() => {
@@ -2971,29 +3005,46 @@ export function ConversationStage({
     }
   }, [events, loadedPriorSegments]);
 
-  // Context window single-step water-level calculation (§4.2 #3)
+  // Context window single-step water-level calculation (§4.2 #3, P2 #1)
   const contextWaterLevel = useMemo(() => {
-    const liveMatches =
-      liveStepUsage && (!liveStepUsage.sessionId || liveStepUsage.sessionId === activeStreamSessionId)
-        ? liveStepUsage.currentContextTokens
-        : undefined;
+    const hasLiveStep = Boolean(
+      liveStepUsage && (!liveStepUsage.sessionId || liveStepUsage.sessionId === activeStreamSessionId),
+    );
+    const liveMatches = hasLiveStep ? liveStepUsage!.currentContextTokens : undefined;
+    const isSameSession = activeStreamSessionId === session.id;
     const peak =
       liveMatches ??
-      (activeStreamSessionId === session.id
+      (isSameSession
         ? (session.peakContextTokens ?? session.lastTurnContextTokens ?? currentChainGen?.peakContextTokens ?? 0)
         : (currentChainGen?.peakContextTokens ?? 0));
     const windowTokens =
       session.contextWindowTokens ?? currentChainGen?.contextWindowTokens ?? 200_000;
-    return computeContextWaterLevel(peak, windowTokens);
+    const totalInputTokens = hasLiveStep
+      ? 0
+      : isSameSession
+        ? (session.totalInputTokens ?? currentChainGen?.tokens.grossInput ?? 0)
+        : (currentChainGen?.tokens.grossInput ?? 0);
+    const lastTurnInputTokens = hasLiveStep
+      ? 0
+      : isSameSession
+        ? (session.lastTurnInputTokens ?? 0)
+        : 0;
+    return computeContextWaterLevel(peak, windowTokens, {
+      totalInputTokens,
+      lastTurnInputTokens,
+    });
   }, [
     liveStepUsage,
     activeStreamSessionId,
     session.id,
     session.peakContextTokens,
     session.lastTurnContextTokens,
+    session.lastTurnInputTokens,
+    session.totalInputTokens,
     session.contextWindowTokens,
     currentChainGen?.peakContextTokens,
     currentChainGen?.contextWindowTokens,
+    currentChainGen?.tokens.grossInput,
   ]);
 
   // Single live running stopwatch rendered strictly in the active Assistant Message Shell header (PR-B-3 #1)
@@ -3513,6 +3564,7 @@ export function ConversationStage({
     if (res?.sessionId && res.sessionId !== targetSessionId) {
       const fromId = res.rolledOverFrom || targetSessionId;
       lastProcessedLiveRolloverKeyRef.current = `${fromId}->${res.sessionId}`;
+      onConsumeLiveRollover?.();
       toast.info("上下文已达滚新阈值，已原地无感续接新章节");
       performSeamlessRolloverHandoff({
         fromSessionId: fromId,
@@ -4719,7 +4771,10 @@ export function ConversationStage({
                     display: "inline-flex",
                     alignItems: "center",
                     gap: 5,
+                    flex: "0 1 auto",
+                    minWidth: 0,
                     maxWidth: "100%",
+                    overflow: "hidden",
                     color: "var(--text-primary)",
                     fontSize: 13.5,
                     fontWeight: 600,
@@ -4859,18 +4914,22 @@ export function ConversationStage({
 
         {/* Right Topbar Actions: Context Water-Level Bar, Rollover Predecessor Dropdown, Workstream Popover, Context Toggles, and Mobile Overflow Menu */}
         <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-          {/* Context Window Water-Level Bar (§4.2 #3: green <65%, amber 65..79%, red >=80%) */}
+          {/* Context Window Water-Level Bar (§4.2 #3: green <65%, amber 65..79%, red >=80%; P2 #1: legacy unknown -> --) */}
           <div
             data-testid="context-water-level"
-            data-level={contextWaterLevel.level}
+            data-level={contextWaterLevel.unknown ? "unknown" : contextWaterLevel.level}
             className="nous-chat-topbar-secondary"
-            title={`上下文单步峰值水位：${contextWaterLevel.peak.toLocaleString()} / ${contextWaterLevel.window.toLocaleString()} tokens (${contextWaterLevel.pct}%)${
-              contextWaterLevel.level === "critical"
-                ? " · 已达滚新水位阈值，下一轮将自动续接新章节"
-                : contextWaterLevel.level === "warn"
-                  ? " · 达到 65% 上下文预警水位"
-                  : ""
-            }`}
+            title={
+              contextWaterLevel.unknown
+                ? `历史会话暂无单步峰值记录（窗口上限 ${contextWaterLevel.window.toLocaleString()} tokens）`
+                : `上下文单步峰值水位：${contextWaterLevel.peak.toLocaleString()} / ${contextWaterLevel.window.toLocaleString()} tokens (${contextWaterLevel.pct}%)${
+                    contextWaterLevel.level === "critical"
+                      ? " · 已达滚新水位阈值，下一轮将自动续接新章节"
+                      : contextWaterLevel.level === "warn"
+                        ? " · 达到 65% 上下文预警水位"
+                        : ""
+                  }`
+            }
             style={{
               display: "inline-flex",
               alignItems: "center",
@@ -4886,15 +4945,22 @@ export function ConversationStage({
               className="nous-water-level-bar"
               role="progressbar"
               aria-label="上下文窗口水位"
-              aria-valuenow={contextWaterLevel.pct}
+              aria-valuenow={contextWaterLevel.unknown ? undefined : contextWaterLevel.pct}
+              aria-valuetext={
+                contextWaterLevel.unknown
+                  ? "历史会话暂无单步峰值记录"
+                  : `${contextWaterLevel.pct}%`
+              }
               aria-valuemin={0}
               aria-valuemax={100}
             >
               <div
                 className={`nous-water-level-fill ${contextWaterLevel.level}`}
-                data-level={contextWaterLevel.level}
+                data-level={contextWaterLevel.unknown ? "unknown" : contextWaterLevel.level}
                 style={{
-                  width: `${Math.max(contextWaterLevel.peak > 0 ? 4 : 0, contextWaterLevel.pct)}%`,
+                  width: contextWaterLevel.unknown
+                    ? "0%"
+                    : `${Math.max(contextWaterLevel.peak > 0 ? 4 : 0, contextWaterLevel.pct)}%`,
                 }}
               />
             </div>
@@ -4903,8 +4969,9 @@ export function ConversationStage({
               style={{
                 fontSize: 10.5,
                 fontWeight: 600,
-                color:
-                  contextWaterLevel.level === "critical"
+                color: contextWaterLevel.unknown
+                  ? "var(--text-muted)"
+                  : contextWaterLevel.level === "critical"
                     ? "var(--status-danger)"
                     : contextWaterLevel.level === "warn"
                       ? "var(--status-warn)"
@@ -4912,7 +4979,7 @@ export function ConversationStage({
                 fontVariantNumeric: "tabular-nums",
               }}
             >
-              {contextWaterLevel.pct}%
+              {contextWaterLevel.unknown ? "--" : `${contextWaterLevel.pct}%`}
             </span>
           </div>
 

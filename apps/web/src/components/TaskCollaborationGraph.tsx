@@ -92,23 +92,34 @@ function formatEdgeNativeTooltip(edge: TaskTraceEdge, fromName: string, toName: 
   return [header, ...lines].join("\n");
 }
 
+export const COLLAB_EXPANDED_MIN_WIDTH = 520;
+
 /**
  * Pure deterministic layout engine placing host groups, Bot cards, and delegation/report Bezier paths.
- * - `compact`: stacks host boxes vertically inside narrow panes (~300-420px) with zero horizontal overflow.
- * - `expanded`: arranges host boxes left-to-right as a wide cross-host DAG.
+ * - `compact`: stacks host boxes vertically inside narrow panes (~280-519px) with zero horizontal overflow.
+ * - `expanded`: arranges host boxes left-to-right as a wide cross-host DAG; automatically falls back to
+ *   vertical-stacked `compact` layout whenever measured `containerWidth < 520` so cards never overflow.
  */
 export function computeCollaborationGraphLayout(
   trace: TaskTraceResponse,
   mode: "compact" | "expanded",
   containerWidth?: number,
 ): CollaborationGraphLayout {
-  const defaultWidth = mode === "compact" ? 360 : 660;
-  const minWidth = mode === "compact" ? 280 : 520;
+  const effectiveMode: "compact" | "expanded" =
+    mode === "expanded" &&
+    typeof containerWidth === "number" &&
+    Number.isFinite(containerWidth) &&
+    containerWidth > 0 &&
+    containerWidth < COLLAB_EXPANDED_MIN_WIDTH
+      ? "compact"
+      : mode;
+  const defaultWidth = effectiveMode === "compact" ? 360 : 660;
+  const minWidth = effectiveMode === "compact" ? 280 : COLLAB_EXPANDED_MIN_WIDTH;
   const width = Math.max(minWidth, Math.round(containerWidth ?? defaultWidth));
 
   if (trace.bots.length === 0) {
     return {
-      mode,
+      mode: effectiveMode,
       width,
       height: 88,
       hosts: [],
@@ -141,13 +152,13 @@ export function computeCollaborationGraphLayout(
   const hosts: CollaborationHostBoxLayout[] = [];
   const nodes: CollaborationBotNodeLayout[] = [];
 
-  if (mode === "compact") {
+  if (effectiveMode === "compact") {
     const outerPad = 4;
     const hostW = Math.max(240, width - outerPad * 2);
     const hostPadX = 10;
-    const hostHeaderH = 30;
+    const hostHeaderH = 38;
     const hostPadBottom = 10;
-    const hostGapY = 42;
+    const hostGapY = 48;
     const cardH = 74;
     const cardGapX = 10;
     const cardGapY = 26;
@@ -199,9 +210,9 @@ export function computeCollaborationGraphLayout(
     }
 
     const totalHeight = Math.max(96, cursorY - hostGapY + outerPad);
-    const edges = computeEdgeLayouts(trace.edges, nodes);
+    const edges = computeEdgeLayouts(trace.edges, nodes, hosts);
     return {
-      mode,
+      mode: effectiveMode,
       width,
       height: totalHeight,
       hosts,
@@ -264,9 +275,9 @@ export function computeCollaborationGraphLayout(
     });
 
     const totalHeight = hostH + outerPad * 2;
-    const edges = computeEdgeLayouts(trace.edges, nodes);
+    const edges = computeEdgeLayouts(trace.edges, nodes, hosts);
     return {
-      mode,
+      mode: effectiveMode,
       width,
       height: totalHeight,
       hosts,
@@ -334,9 +345,9 @@ export function computeCollaborationGraphLayout(
   }
 
   const totalHeight = Math.max(120, cursorY - hostGapY + outerPad);
-  const edges = computeEdgeLayouts(trace.edges, nodes);
+  const edges = computeEdgeLayouts(trace.edges, nodes, hosts);
   return {
-    mode,
+    mode: effectiveMode,
     width,
     height: totalHeight,
     hosts,
@@ -345,13 +356,31 @@ export function computeCollaborationGraphLayout(
   };
 }
 
+/**
+ * Conservatively estimates the right X edge of `.nous-trace-host-header` pill inside `host`
+ * (`left: 8px`, 10px server icon + 5px gap + 14px horizontal padding + label glyphs).
+ */
+export function estimateHostHeaderPillRight(host: CollaborationHostBoxLayout): number {
+  let textPx = 0;
+  for (const ch of host.label) {
+    textPx += ch.charCodeAt(0) > 0x2e7f ? 11.5 : 7.0;
+  }
+  const pillWidth = Math.min(Math.max(48, host.width - 16), Math.ceil(textPx + 34));
+  return host.x + 8 + pillWidth;
+}
+
 function computeEdgeLayouts(
   rawEdges: readonly TaskTraceEdge[],
   nodes: readonly CollaborationBotNodeLayout[],
+  hosts: readonly CollaborationHostBoxLayout[],
 ): CollaborationEdgeLayout[] {
   const nodeByBotId = new Map<string, CollaborationBotNodeLayout>();
   for (const n of nodes) {
     nodeByBotId.set(n.bot.botId, n);
+  }
+  const hostById = new Map<string, CollaborationHostBoxLayout>();
+  for (const h of hosts) {
+    hostById.set(h.hostId, h);
   }
 
   const pairSet = new Set<string>();
@@ -459,21 +488,108 @@ function computeEdgeLayouts(
       const y1 = goingDown ? from.y + from.height : from.y;
       const y2 = goingDown ? to.y : to.y + to.height;
       const xShift = hasReverse ? (goingDown ? -12 : 12) : hasReport ? -6 : 0;
-      const x1 = fromCx + xShift;
-      const x2 = toCx + xShift;
+      let x1 = fromCx + xShift;
+      let x2 = toCx + xShift;
+      let c1x = x1;
+      let c2x = x2;
       const midY = (y1 + y2) / 2;
+      let c1y = midY;
+      let c2y = midY;
 
-      const delegationPath = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${x1.toFixed(1)} ${midY.toFixed(1)}, ${x2.toFixed(1)} ${midY.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
-      const tBadge = 0.56;
-      const badgeX = evalCubicBezier(x1, x1, x2, x2, tBadge);
-      const badgeY = evalCubicBezier(y1, midY, midY, y2, tBadge);
+      const isCrossHost = from.hostId !== to.hostId;
+      const targetHost = isCrossHost
+        ? hostById.get(goingDown ? to.hostId : from.hostId)
+        : undefined;
+      const entryNode = goingDown ? to : from;
+      let headerClearanceX: number | null = null;
+
+      if (targetHost && entryNode.y - targetHost.y <= 52) {
+        const pillRight = estimateHostHeaderPillRight(targetHost);
+        const clearanceX = pillRight + 10;
+        const cardLeftSafe = entryNode.x + 14;
+        const cardRightSafe = entryNode.x + entryNode.width - 14;
+        const baseEntryX = goingDown ? x2 : x1;
+
+        if (baseEntryX < clearanceX) {
+          headerClearanceX = clearanceX;
+          if (cardRightSafe >= clearanceX) {
+            const shifted = Math.min(cardRightSafe, Math.max(cardLeftSafe, clearanceX + 2));
+            if (goingDown) {
+              x2 = hasReport ? Math.max(clearanceX, shifted - 5) : shifted;
+              c2x = x2;
+              if (x1 < clearanceX) {
+                c1x = Math.max(x1, clearanceX);
+              }
+            } else {
+              x1 = hasReport ? Math.max(clearanceX, shifted - 5) : shifted;
+              c1x = x1;
+              if (x2 < clearanceX) {
+                c2x = Math.max(x2, clearanceX);
+              }
+            }
+          } else {
+            const edgeAnchor = Math.max(cardLeftSafe, cardRightSafe);
+            const bowX = Math.min(
+              targetHost.x + targetHost.width - 6,
+              Math.max(edgeAnchor, Math.min(entryNode.x + entryNode.width + 18, clearanceX + 4)),
+            );
+            if (goingDown) {
+              x2 = hasReport ? Math.max(cardLeftSafe, edgeAnchor - 4) : edgeAnchor;
+              c2x = bowX;
+              if (x1 < bowX) {
+                c1x = Math.max(x1, bowX);
+              }
+            } else {
+              x1 = hasReport ? Math.max(cardLeftSafe, edgeAnchor - 4) : edgeAnchor;
+              c1x = bowX;
+              if (x2 < bowX) {
+                c2x = Math.max(x2, bowX);
+              }
+            }
+          }
+        }
+
+        if (goingDown) {
+          const fromHost = hostById.get(from.hostId);
+          const gapTop = fromHost ? fromHost.y + fromHost.height : y1;
+          const gapBottom = targetHost.y;
+          const gapMid = gapBottom > gapTop ? (gapTop + gapBottom) / 2 : midY;
+          c1y = gapMid;
+          c2y = c2x > x2 + 1 ? targetHost.y + 28 : Math.min(gapBottom - 2, (gapMid + gapBottom) / 2);
+        } else {
+          const toHost = hostById.get(to.hostId);
+          const gapTop = toHost ? toHost.y + toHost.height : y2;
+          const gapBottom = targetHost.y;
+          const gapMid = gapBottom > gapTop ? (gapTop + gapBottom) / 2 : midY;
+          c1y = c1x > x1 + 1 ? targetHost.y + 28 : Math.min(gapBottom - 2, (gapMid + gapBottom) / 2);
+          c2y = gapMid;
+        }
+      }
+
+      const delegationPath = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+      const tBadge = targetHost ? (goingDown ? 0.46 : 0.54) : 0.56;
+      const badgeX = evalCubicBezier(x1, c1x, c2x, x2, tBadge);
+      const badgeY = evalCubicBezier(y1, c1y, c2y, y2, tBadge);
 
       let reportPath: string | null = null;
       if (hasReport) {
         const rxShift = hasReverse ? (goingDown ? 12 : -12) : 7;
-        const rx1 = toCx + rxShift;
-        const rx2 = fromCx + rxShift;
-        reportPath = `M ${rx1.toFixed(1)} ${y2.toFixed(1)} C ${rx1.toFixed(1)} ${midY.toFixed(1)}, ${rx2.toFixed(1)} ${midY.toFixed(1)}, ${rx2.toFixed(1)} ${y1.toFixed(1)}`;
+        let rx1 = toCx + rxShift;
+        let rx2 = fromCx + rxShift;
+        let rc1x = rx1;
+        let rc2x = rx2;
+        if (headerClearanceX !== null) {
+          if (goingDown) {
+            rx1 = Math.min(to.x + to.width - 8, Math.max(rx1, x2 + 10));
+            rc1x = Math.max(rx1, c2x + 6);
+            rc2x = rx2 < headerClearanceX ? Math.max(rx2, headerClearanceX + 6) : rx2;
+          } else {
+            rx2 = Math.min(from.x + from.width - 8, Math.max(rx2, x1 + 10));
+            rc2x = Math.max(rx2, c1x + 6);
+            rc1x = rx1 < headerClearanceX ? Math.max(rx1, headerClearanceX + 6) : rx1;
+          }
+        }
+        reportPath = `M ${rx1.toFixed(1)} ${y2.toFixed(1)} C ${rc1x.toFixed(1)} ${c2y.toFixed(1)}, ${rc2x.toFixed(1)} ${c1y.toFixed(1)}, ${rx2.toFixed(1)} ${y1.toFixed(1)}`;
       }
 
       layouts.push({
@@ -541,9 +657,17 @@ export function TaskCollaborationGraph({
     setHoveredEdgeId(null);
   }, [trace.rootSessionId]);
 
+  const effectiveMode: "compact" | "expanded" =
+    mode === "expanded" &&
+    typeof measuredWidth === "number" &&
+    measuredWidth > 0 &&
+    measuredWidth < COLLAB_EXPANDED_MIN_WIDTH
+      ? "compact"
+      : mode;
+
   const layout = useMemo(
-    () => computeCollaborationGraphLayout(trace, mode, measuredWidth),
-    [trace, mode, measuredWidth],
+    () => computeCollaborationGraphLayout(trace, effectiveMode, measuredWidth),
+    [trace, effectiveMode, measuredWidth],
   );
 
   const openEdgeId = pinnedEdgeId ?? hoveredEdgeId;
@@ -610,52 +734,59 @@ export function TaskCollaborationGraph({
         <span>↻=滚新</span>
       </div>
 
-      {/* Measured topology stage */}
-      <div
-        ref={containerRef}
-        style={{
-          position: "relative",
-          width: "100%",
-          minWidth: 0,
-          height: layout.height,
-          overflow: "visible",
-        }}
-      >
-        {/* Layer 1: Dashed host grouping containers */}
-        {layout.hosts.map((host) => (
+      {/* Measured topology wrapper: ResizeObserver tracks outer viewport width; overflowX: auto prevents bleed */}
+      <div style={{ position: "relative", width: "100%", minWidth: 0 }}>
+        <div
+          ref={containerRef}
+          style={{
+            width: "100%",
+            minWidth: 0,
+            overflowX: "auto",
+          }}
+        >
           <div
-            key={host.hostId}
-            className="nous-trace-host-box"
             style={{
-              left: host.x,
-              top: host.y,
-              width: host.width,
-              height: host.height,
+              position: "relative",
+              width: layout.width,
+              height: layout.height,
+              margin: "0 auto",
             }}
           >
-            <div className="nous-trace-host-header" title={host.label}>
-              <Server size={10} style={{ flexShrink: 0, opacity: 0.8 }} />
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{host.label}</span>
-            </div>
-          </div>
-        ))}
+            {/* Layer 1: Dashed host grouping containers */}
+            {layout.hosts.map((host) => (
+              <div
+                key={host.hostId}
+                className="nous-trace-host-box"
+                style={{
+                  left: host.x,
+                  top: host.y,
+                  width: host.width,
+                  height: host.height,
+                }}
+              >
+                <div className="nous-trace-host-header" title={host.label}>
+                  <Server size={10} style={{ flexShrink: 0, opacity: 0.8 }} />
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{host.label}</span>
+                </div>
+              </div>
+            ))}
 
-        {/* Layer 2: Delegation (solid blue) & report-back (dashed green) SVG edges */}
-        <svg
-          width={layout.width}
-          height={layout.height}
-          viewBox={`0 0 ${layout.width} ${layout.height}`}
-          style={{
-            position: "absolute",
-            inset: 0,
-            width: layout.width,
-            height: layout.height,
-            maxWidth: "100%",
-            pointerEvents: "none",
-            overflow: "visible",
-          }}
-          aria-hidden="true"
-        >
+            {/* Layer 2: Delegation (solid blue) & report-back (dashed green) SVG edges (strict 1:1 coordinates) */}
+            <svg
+              width={layout.width}
+              height={layout.height}
+              viewBox={`0 0 ${layout.width} ${layout.height}`}
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                width: layout.width,
+                height: layout.height,
+                pointerEvents: "none",
+                overflow: "visible",
+              }}
+              aria-hidden="true"
+            >
           <defs>
             <marker
               id={blueArrowId}
@@ -941,6 +1072,8 @@ export function TaskCollaborationGraph({
             </button>
           );
         })}
+          </div>
+        </div>
 
         {/* Floating round-detail popover for hovered/clicked `×N` badge */}
         {openEdgeLayout && (
@@ -949,7 +1082,10 @@ export function TaskCollaborationGraph({
             style={{
               left: Math.max(
                 8,
-                Math.min(openEdgeLayout.badgeX - 130, Math.max(8, layout.width - 304)),
+                Math.min(
+                  openEdgeLayout.badgeX - (containerRef.current?.scrollLeft ?? 0) - 130,
+                  Math.max(8, (measuredWidth ?? layout.width) - 304),
+                ),
               ),
               top:
                 openEdgeLayout.badgeY > layout.height * 0.55

@@ -36,6 +36,12 @@ export interface ListRepoDirectoryOptions {
   skipNames?: string[];
   /** Include `node_modules` when `skipNames` is not explicitly specified (default `false`). */
   includeNodeModules?: boolean;
+  /**
+   * Optional list of allowed base root directories. When provided, the canonical `realpathSync(repoRoot)`
+   * MUST equal or lie strictly inside at least one resolved base root (blocking symlink escapes out of
+   * registered project/worktree directories even when node `allowedRoots` is empty).
+   */
+  allowedBaseRoots?: string[];
 }
 
 export interface RepoFileContent {
@@ -51,6 +57,11 @@ export interface RepoFileContent {
 export interface ReadRepoFileOptions {
   /** Maximum UTF-8 bytes returned before truncating (default `256 * 1024`, i.e. 256 KiB). */
   maxBytes?: number;
+  /**
+   * Optional list of allowed base root directories. When provided, the canonical `realpathSync(repoRoot)`
+   * MUST equal or lie strictly inside at least one resolved base root.
+   */
+  allowedBaseRoots?: string[];
 }
 
 export class RepoFileError extends Error {
@@ -113,6 +124,47 @@ function isPathStrictlyInside(realRoot: string, candidatePath: string): boolean 
   return rel !== "" && rel !== "." && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
+function isPathEqualOrInside(realBase: string, candidateReal: string): boolean {
+  const cmpBase = process.platform === "win32" ? realBase.toLowerCase() : realBase;
+  const cmpCand = process.platform === "win32" ? candidateReal.toLowerCase() : candidateReal;
+  const rel = relative(cmpBase, cmpCand);
+  return (
+    rel === "" ||
+    rel === "." ||
+    (!rel.startsWith("..") && !isAbsolute(rel) && !/^[a-zA-Z]:/.test(rel))
+  );
+}
+
+function assertRealRootWithinAllowedBaseRoots(
+  repoRoot: string,
+  realRoot: string,
+  allowedBaseRoots: string[],
+): void {
+  for (const rawBase of allowedBaseRoots) {
+    if (typeof rawBase !== "string" || !rawBase.trim() || rawBase.includes("\0")) {
+      continue;
+    }
+    const absBase = resolve(rawBase);
+    let realBase: string;
+    try {
+      realBase = realpathSync(absBase);
+    } catch {
+      continue;
+    }
+    const baseStat = safeLstat(realBase);
+    if (!baseStat || !baseStat.isDirectory()) {
+      continue;
+    }
+    if (isPathEqualOrInside(realBase, realRoot)) {
+      return;
+    }
+  }
+  throw new RepoFileError(
+    "PATH_OUTSIDE_ALLOWED_ROOTS",
+    `PATH_OUTSIDE_ALLOWED_ROOTS: Repository root "${repoRoot}" resolves outside allowed base roots`,
+  );
+}
+
 function hasGitSegment(relPath: string): boolean {
   return relPath
     .split(/[\\/]+/)
@@ -126,7 +178,7 @@ function isGitMetadataTarget(realRoot: string, realTarget: string): boolean {
   return hasGitSegment(rel);
 }
 
-function resolveRealRepoRoot(repoRoot: string): string {
+function resolveRealRepoRoot(repoRoot: string, allowedBaseRoots?: string[]): string {
   if (typeof repoRoot !== "string" || !repoRoot.trim() || repoRoot.includes("\0")) {
     throw new RepoFileError("INVALID_PATH", "Invalid repoRoot: must be a non-empty path without NUL bytes");
   }
@@ -156,6 +208,9 @@ function resolveRealRepoRoot(repoRoot: string): string {
   const realRootStat = safeLstat(realRoot);
   if (!realRootStat || !realRootStat.isDirectory()) {
     throw new Error(`Repository root is not a directory: "${repoRoot}"`);
+  }
+  if (allowedBaseRoots !== undefined) {
+    assertRealRootWithinAllowedBaseRoots(repoRoot, realRoot, allowedBaseRoots);
   }
   return realRoot;
 }
@@ -211,8 +266,9 @@ function resolveContainedRepoTarget(
   repoRoot: string,
   rawRelPath: string | undefined,
   allowEmpty: boolean,
+  allowedBaseRoots?: string[],
 ): { realRoot: string; normalizedRel: string; realTarget: string; targetStat: Stats } {
-  const realRoot = resolveRealRepoRoot(repoRoot);
+  const realRoot = resolveRealRepoRoot(repoRoot, allowedBaseRoots);
   const { normalizedRel, segments } = normalizeRelativeRepoPath(rawRelPath, allowEmpty);
 
   if (segments.length === 0) {
@@ -306,6 +362,7 @@ export function listRepoDirectory(
     repoRoot,
     relPath,
     true,
+    opts?.allowedBaseRoots,
   );
   if (!targetStat.isDirectory()) {
     throw new Error(`Path "${normalizedRel || "."}" is not a directory`);
@@ -396,6 +453,7 @@ export function readRepoFile(
     repoRoot,
     relPath,
     false,
+    opts?.allowedBaseRoots,
   );
   if (isSensitiveRepoFile(normalizedRel) || isSensitiveRepoFile(realTarget)) {
     throw new RepoFileError(

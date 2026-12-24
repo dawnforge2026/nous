@@ -26,7 +26,11 @@ import {
   type TokenMetricMode,
 } from "../../lib/rollover-chains.js";
 import { TaskCollaborationGraph } from "../../components/TaskCollaborationGraph.js";
-import { getBotVizColor, TokenFinOpsSankey } from "../../components/TokenFinOpsSankey.js";
+import {
+  computeTokenSankeyFlowTotal,
+  getBotVizColor,
+  TokenFinOpsSankey,
+} from "../../components/TokenFinOpsSankey.js";
 
 export interface WorkstreamTraceTabProps {
   hubUrl: string;
@@ -408,9 +412,12 @@ export function WorkstreamTraceTab({
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
             <strong style={{ fontSize: 13.5 }}>
               Token 成本流向 · {TOKEN_METRIC_LABELS[metric]}
+              <span style={{ fontSize: 11, fontWeight: 400, color: "var(--text-muted)", marginLeft: 5 }}>
+                (含模型输出)
+              </span>
             </strong>
             <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-              总计 {formatTokenCompact(getTokenMetricValue(trace.summary.tokens, metric))}
+              总计 {formatTokenCompact(computeTokenSankeyFlowTotal(trace, metric))}
             </span>
           </div>
           <TokenFinOpsSankey

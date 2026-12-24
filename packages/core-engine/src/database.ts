@@ -1,8 +1,9 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { resolveDefaultContextWindowTokens } from "./continuity.js";
 
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 11;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -107,6 +108,7 @@ CREATE TABLE IF NOT EXISTS session_events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_session_seq ON session_events(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_created ON session_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_events_kind_created ON session_events(kind, created_at);
 
 -- 5. 多泳道事务型发件箱
 CREATE TABLE IF NOT EXISTS outbox_effects (
@@ -457,42 +459,44 @@ export class CoreDatabase {
     const prevSchemaVersion = prevVersionRow ? Number.parseInt(prevVersionRow.value, 10) || 0 : 0;
 
     // Idempotent v8 backfill #1: populate sessions.rolled_over_to from historical session_rolled_over events
-    const rolloverEvents = this.db
-      .prepare(
-        `SELECT e.session_id, e.payload_json
-         FROM session_events e
-         JOIN sessions s ON s.id = e.session_id
-         WHERE e.kind = 'session_rolled_over' AND e.superseded = 0 AND s.rolled_over_to IS NULL
-         ORDER BY e.seq ASC`,
-      )
-      .all() as Array<{ session_id: string; payload_json: string }>;
-    if (rolloverEvents.length > 0) {
-      const successorBySession = new Map<string, string>();
-      for (const ev of rolloverEvents) {
-        try {
-          const parsed = JSON.parse(ev.payload_json) as { successorSessionId?: unknown };
-          const successorId =
-            typeof parsed.successorSessionId === "string" ? parsed.successorSessionId.trim() : "";
-          if (successorId.length > 0 && successorId !== ev.session_id) {
-            successorBySession.set(ev.session_id, successorId);
+    if (prevSchemaVersion < 8) {
+      const rolloverEvents = this.db
+        .prepare(
+          `SELECT e.session_id, e.payload_json
+           FROM session_events e
+           JOIN sessions s ON s.id = e.session_id
+           WHERE e.kind = 'session_rolled_over' AND e.superseded = 0 AND s.rolled_over_to IS NULL
+           ORDER BY e.seq ASC`,
+        )
+        .all() as Array<{ session_id: string; payload_json: string }>;
+      if (rolloverEvents.length > 0) {
+        const successorBySession = new Map<string, string>();
+        for (const ev of rolloverEvents) {
+          try {
+            const parsed = JSON.parse(ev.payload_json) as { successorSessionId?: unknown };
+            const successorId =
+              typeof parsed.successorSessionId === "string" ? parsed.successorSessionId.trim() : "";
+            if (successorId.length > 0 && successorId !== ev.session_id) {
+              successorBySession.set(ev.session_id, successorId);
+            }
+          } catch {
+            // skip malformed legacy payload
           }
-        } catch {
-          // skip malformed legacy payload
         }
-      }
-      if (successorBySession.size > 0) {
-        this.transaction(() => {
-          const stmt = this.db.prepare(
-            `UPDATE sessions
-             SET rolled_over_to = ?
-             WHERE id = ?
-               AND rolled_over_to IS NULL
-               AND EXISTS (SELECT 1 FROM sessions WHERE id = ?)`,
-          );
-          for (const [sessionId, successorId] of successorBySession) {
-            stmt.run(successorId, sessionId, successorId);
-          }
-        });
+        if (successorBySession.size > 0) {
+          this.transaction(() => {
+            const stmt = this.db.prepare(
+              `UPDATE sessions
+               SET rolled_over_to = ?
+               WHERE id = ?
+                 AND rolled_over_to IS NULL
+                 AND EXISTS (SELECT 1 FROM sessions WHERE id = ?)`,
+            );
+            for (const [sessionId, successorId] of successorBySession) {
+              stmt.run(successorId, sessionId, successorId);
+            }
+          });
+        }
       }
     }
 
@@ -556,6 +560,7 @@ export class CoreDatabase {
         const sessionById = new Map(allSessions.map((s) => [s.id, s]));
         const rolloverTargets = new Set<string>();
         const rolloverPrevByNext = new Map<string, string>();
+        const rolloverTargetBySource = new Map<string, string>();
 
         for (const s of allSessions) {
           const target = s.rolled_over_to?.trim();
@@ -583,8 +588,11 @@ export class CoreDatabase {
               typeof parsed.successorSessionId === "string" ? parsed.successorSessionId.trim() : "";
             if (target && target !== ev.session_id && sessionById.has(target)) {
               rolloverTargets.add(target);
-              if (!rolloverPrevByNext.has(target) && sessionById.has(ev.session_id)) {
-                rolloverPrevByNext.set(target, ev.session_id);
+              if (sessionById.has(ev.session_id)) {
+                rolloverTargetBySource.set(ev.session_id, target);
+                if (!rolloverPrevByNext.has(target)) {
+                  rolloverPrevByNext.set(target, ev.session_id);
+                }
               }
             }
           } catch {
@@ -621,7 +629,7 @@ export class CoreDatabase {
 
         this.transaction(() => {
           const updSession = this.db.prepare(
-            "UPDATE sessions SET edge_kind = ?, logical_lane_id = ? WHERE id = ?",
+            "UPDATE sessions SET edge_kind = ?, logical_lane_id = ?, rolled_over_to = ? WHERE id = ?",
           );
           for (const s of allSessions) {
             const expectedEdgeKind: "root" | "delegation" | "rollover" = rolloverTargets.has(s.id)
@@ -630,11 +638,62 @@ export class CoreDatabase {
                 ? "delegation"
                 : "root";
             const expectedLaneId = resolveLogicalLaneId(s.id);
-            if (s.edge_kind !== expectedEdgeKind || s.logical_lane_id !== expectedLaneId) {
-              updSession.run(expectedEdgeKind, expectedLaneId, s.id);
+            const expectedRolledOverTo = s.rolled_over_to ?? rolloverTargetBySource.get(s.id) ?? null;
+            if (
+              s.edge_kind !== expectedEdgeKind ||
+              s.logical_lane_id !== expectedLaneId ||
+              s.rolled_over_to !== expectedRolledOverTo
+            ) {
+              updSession.run(expectedEdgeKind, expectedLaneId, expectedRolledOverTo, s.id);
             }
           }
         });
+      }
+    }
+
+    // Idempotent v11 backfill: upgrade active legacy sessions still pinned to default 200,000
+    // whose provider/model resolves to Gemini (1,000,000) or Codex/GPT-5 (272,000).
+    if (prevSchemaVersion < 11) {
+      const legacyWindowRows = this.db
+        .prepare(
+          `SELECT s.id, s.provider, s.model, b.default_provider, b.default_model
+           FROM sessions s
+           LEFT JOIN bots b ON b.id = s.bot_id
+           WHERE s.archived = 0
+             AND s.context_window_tokens = 200000`,
+        )
+        .all() as Array<{
+        id: string;
+        provider: string;
+        model: string;
+        default_provider: string | null;
+        default_model: string | null;
+      }>;
+      if (legacyWindowRows.length > 0) {
+        const updates: Array<{ id: string; windowTokens: number }> = [];
+        for (const row of legacyWindowRows) {
+          const rawProvider = row.provider.trim();
+          const rawModel = row.model.trim();
+          const effectiveProvider = rawProvider || row.default_provider?.trim() || "";
+          const effectiveModel =
+            rawModel && rawModel.toLowerCase() !== "default"
+              ? rawModel
+              : (row.default_model?.trim() || rawModel);
+          const resolvedWindow = resolveDefaultContextWindowTokens(effectiveProvider, effectiveModel);
+          if (resolvedWindow !== 200_000) {
+            updates.push({ id: row.id, windowTokens: resolvedWindow });
+          }
+        }
+        if (updates.length > 0) {
+          this.transaction(() => {
+            const updWindow = this.db.prepare(
+              "UPDATE sessions SET context_window_tokens = ? WHERE id = ? AND archived = 0 AND context_window_tokens = 200000",
+            );
+            for (const item of updates) {
+              updWindow.run(item.windowTokens, item.id);
+            }
+          });
+        }
       }
     }
 

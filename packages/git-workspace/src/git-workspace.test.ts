@@ -1172,4 +1172,60 @@ describe("@nous/git-workspace", () => {
       expect(safeExistsLstat(join(wtDir, "nested-repo", ".git", "config"))).toBe(false);
     }
   }, 20_000);
+
+  it("v0.7.2 [R2-P2-4]: allowedBaseRoots blocks symlinked repoRoot escapes, sibling prefix escapes, and empty base roots", () => {
+    const baseDir = join(
+      tmpdir(),
+      `nous-gw-r2-baseroots-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    );
+    const projectDir = join(baseDir, "project");
+    const subDir = join(projectDir, "packages", "app");
+    const siblingDir = join(baseDir, "project-evil");
+    const outsideDir = join(baseDir, "outside");
+    mkdirSync(subDir, { recursive: true });
+    mkdirSync(siblingDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    dirs.push(baseDir);
+
+    writeFileSync(join(projectDir, "README.md"), "# Project\n");
+    writeFileSync(join(subDir, "index.ts"), "export const ok = 1;\n");
+    writeFileSync(join(siblingDir, "leak.txt"), "SIBLING_LEAK\n");
+    writeFileSync(join(outsideDir, "secret.txt"), "OUTSIDE_SECRET\n");
+
+    // Symlink/junction INSIDE projectDir pointing OUTSIDE projectDir (simulates cwd=<project>/escape-link)
+    const escapeLink = join(projectDir, "escape-link");
+    symlinkSync(outsideDir, escapeLink, process.platform === "win32" ? "junction" : "dir");
+
+    // Intra-project symlink/junction staying INSIDE projectDir -> allowed
+    const internalLink = join(projectDir, "app-alias");
+    symlinkSync(subDir, internalLink, process.platform === "win32" ? "junction" : "dir");
+
+    // 1. Exact project root, real subdirectory, and intra-project symlink all succeed
+    expect(listRepoDirectory(projectDir, "", { allowedBaseRoots: [projectDir] }).entries.length).toBeGreaterThan(0);
+    expect(readRepoFile(subDir, "index.ts", { allowedBaseRoots: [projectDir] }).content).toBe(
+      "export const ok = 1;\n",
+    );
+    expect(readRepoFile(internalLink, "index.ts", { allowedBaseRoots: [projectDir] }).content).toBe(
+      "export const ok = 1;\n",
+    );
+
+    // 2. Symlink inside registered project pointing outside MUST fail with PATH_OUTSIDE_ALLOWED_ROOTS
+    for (const run of [
+      () => listRepoDirectory(escapeLink, "", { allowedBaseRoots: [projectDir] }),
+      () => readRepoFile(escapeLink, "secret.txt", { allowedBaseRoots: [projectDir] }),
+      () => listRepoDirectory(siblingDir, "", { allowedBaseRoots: [projectDir] }),
+      () => readRepoFile(siblingDir, "leak.txt", { allowedBaseRoots: [projectDir] }),
+      () => listRepoDirectory(projectDir, "", { allowedBaseRoots: [] }),
+      () => readRepoFile(projectDir, "README.md", { allowedBaseRoots: [] }),
+    ]) {
+      let caught: unknown;
+      try {
+        run();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(RepoFileError);
+      expect((caught as RepoFileError).code).toBe("PATH_OUTSIDE_ALLOWED_ROOTS");
+    }
+  });
 });

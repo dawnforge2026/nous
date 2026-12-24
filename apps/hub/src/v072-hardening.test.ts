@@ -2722,4 +2722,396 @@ describe("v0.7.2 HubServer hardening, Plan Bar, Workstream v2, Repo Files & Obse
     expect(inboxResurfaced.offlineNodes.map((n) => n.id)).toContain("node-spare-box");
     expect(inboxResurfaced.totalCount).toBe(1);
   });
+
+  it("[R2-P0-2, R2-P0-3, R2-P2-3, R2-P2-4] blocks unbound brief edits on coordinatorless workstreams, redacts continuity briefs end-to-end & on legacy rows, broadcasts workstreamId on durable events, and hardens SSRF + empty-allowedRoots repo-files", async () => {
+    const dir = makeDir("nous-v072-r2-hub");
+    const repoPath = join(dir, "registered-repo");
+    mkdirSync(join(repoPath, "subdir"), { recursive: true });
+
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      knowledgeDir: join(dir, "knowledge"),
+      port: 0,
+      outboxPollMs: 25,
+      updateDnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      updateFetch: (async () =>
+        new Response(JSON.stringify({ version: HUB_VERSION }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch,
+    });
+    cleanups.push(() => hub.stop());
+    const info = await hub.start();
+    const headers = {
+      authorization: `Bearer ${hub.apiToken}`,
+      "content-type": "application/json",
+    };
+    const ui = await connectUiSocket(info.baseUrl, hub.apiToken);
+
+    const node = await connectMockNode({
+      wsUrl: info.localWsNodeUrl,
+      nodeId: "node-r2-empty",
+      allowedRoots: [],
+      onRpc: (method, params) => {
+        if (method === "repo.list_files" || method === "repo.read_file") {
+          const baseRoots = params.allowedBaseRoots as string[] | undefined;
+          if (String(params.repoRoot).endsWith("escape-link") && Array.isArray(baseRoots) && baseRoots.length > 0) {
+            throw new Error(
+              `PATH_OUTSIDE_ALLOWED_ROOTS: Repository root "${String(params.repoRoot)}" resolves outside allowed base roots`,
+            );
+          }
+          if (method === "repo.list_files") {
+            return {
+              relPath: String(params.relPath ?? ""),
+              entries: [{ name: "README.md", path: "README.md", kind: "file", size: 8 }],
+              truncated: false,
+            };
+          }
+          return {
+            path: String(params.relPath),
+            size: 8,
+            binary: false,
+            truncated: false,
+            content: "# Demo\n",
+          };
+        }
+        return { accepted: true, runId: String(params.runId ?? "run_ok") };
+      },
+    });
+
+    const botA = hub.orchestrator.createBot({
+      name: "r2-worker-a",
+      defaultNodeId: "node-r2-empty",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-m1",
+      homeDir: repoPath,
+      permissionPolicy: "L1",
+    });
+    const botB = hub.orchestrator.createBot({
+      name: "r2-worker-b",
+      defaultNodeId: "node-r2-empty",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-m1",
+      homeDir: repoPath,
+      permissionPolicy: "L1",
+    });
+
+    // 1. [R2-P0-2] Coordinatorless workstream (coordinatorBotId: null):
+    //    unbound L1 bot fails with WORKSTREAM_NOT_BOUND; bound L1 bot succeeds!
+    const wsNoCoord = hub.orchestrator.createWorkstream({
+      title: "Coordinatorless Roadmap",
+      briefMd: "# Original Brief\nDo not hijack.",
+      phase: "planning",
+      coordinatorBotId: null,
+    });
+    const boundSess = hub.orchestrator.createSession({
+      botId: botA.id,
+      workstreamId: wsNoCoord.id,
+      title: "Bound Worker",
+    });
+    const unboundSess = hub.orchestrator.createSession({
+      botId: botB.id,
+      title: "Unbound Outsider",
+    });
+
+    const hijackRes = await callMcpTool(
+      info.baseUrl,
+      hub,
+      unboundSess.id,
+      "nous_workstream_update_brief",
+      {
+        workstreamId: wsNoCoord.id,
+        title: "Hijacked Title",
+        phase: "in_progress",
+        briefMd: "Injected malicious brief",
+      },
+    );
+    expect(hijackRes.isError).toBe(true);
+    expect(hijackRes.text).toContain("WORKSTREAM_NOT_BOUND");
+    const afterHijack = hub.orchestrator.getWorkstream(wsNoCoord.id);
+    expect(afterHijack?.title).toBe("Coordinatorless Roadmap");
+    expect(afterHijack?.briefMd).toBe("# Original Brief\nDo not hijack.");
+    expect(afterHijack?.phase).toBe("planning");
+
+    const boundUpdateRes = await callMcpTool(
+      info.baseUrl,
+      hub,
+      boundSess.id,
+      "nous_workstream_update_brief",
+      {
+        workstreamId: wsNoCoord.id,
+        phase: "in_progress",
+        briefMd: "# Updated Brief\nAuthorized participant update.",
+      },
+    );
+    expect(boundUpdateRes.isError).toBe(false);
+    const afterBoundUpdate = hub.orchestrator.getWorkstream(wsNoCoord.id);
+    expect(afterBoundUpdate?.phase).toBe("in_progress");
+    expect(afterBoundUpdate?.briefMd).toContain("Authorized participant update.");
+
+    // 2. [R2-P0-3 & R2-P2-3] Bound session durable WS broadcasts carry workstreamId,
+    //    unbound session omits workstreamId, and rollover continuity briefs redact all secret shapes!
+    const bearerSecret = "sk-live-secret9876543210abcdef";
+    const ghpSecret = "ghp_1234567890abcdefghij123456";
+    const tgSecret = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
+    const urlSecret = "secretPass12345";
+
+    const boundUsageP = ui.waitFor(
+      (f) => f.scope === "durable" && f.event.kind === "usage" && f.event.sessionId === boundSess.id,
+    );
+    const boundFinalP = ui.waitFor(
+      (f) => f.scope === "durable" && f.event.kind === "assistant_final" && f.event.sessionId === boundSess.id,
+    );
+    const boundPlanP = ui.waitFor(
+      (f) => f.scope === "durable" && f.event.kind === "plan_update" && f.event.sessionId === boundSess.id,
+    );
+
+    const t1 = hub.orchestrator.submitTurn({
+      callerId: "test",
+      requestId: "r2-bound-turn-1",
+      sessionId: boundSess.id,
+      cwd: repoPath,
+      userPrompt: "Run diagnostic and prepare rollover",
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: boundSess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: {
+        type: "plan_update",
+        planId: "p-r2",
+        source: "acp",
+        entries: [{ content: "Audit", status: "in_progress", priority: "high" }],
+      },
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: boundSess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: {
+        type: "tool_end",
+        callId: "tc-err-1",
+        isError: true,
+        durationMs: 12,
+        output: `Auth failed: Authorization: Bearer ${bearerSecret}; token=${ghpSecret}; https://api.telegram.org/bot${tgSecret}/getMe; https://git:${urlSecret}@github.com/org/repo.git`,
+      },
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: boundSess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: {
+        type: "usage",
+        inputTokens: 195_000,
+        cachedTokens: 150_000,
+        outputTokens: 1_500,
+        peakContextTokens: 190_000,
+      },
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: boundSess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: {
+        type: "done",
+        finalText: "Diagnostic completed with error details captured.",
+      },
+    });
+
+    const [boundUsageFrame, boundFinalFrame, boundPlanFrame] = await Promise.all([
+      boundUsageP,
+      boundFinalP,
+      boundPlanP,
+    ]);
+    for (const frame of [boundUsageFrame, boundFinalFrame, boundPlanFrame]) {
+      expect(frame.event.workstreamId).toBe(wsNoCoord.id);
+      expect((frame.event.payload as { workstreamId?: string }).workstreamId).toBe(wsNoCoord.id);
+    }
+
+    // Unbound session durable broadcasts MUST omit workstreamId (never trigger wildcard workstream refresh!)
+    const unboundUsageP = ui.waitFor(
+      (f) => f.scope === "durable" && f.event.kind === "usage" && f.event.sessionId === unboundSess.id,
+    );
+    const unboundFinalP = ui.waitFor(
+      (f) => f.scope === "durable" && f.event.kind === "assistant_final" && f.event.sessionId === unboundSess.id,
+    );
+    const tu = hub.orchestrator.submitTurn({
+      callerId: "test",
+      requestId: "r2-unbound-turn-1",
+      sessionId: unboundSess.id,
+      cwd: repoPath,
+      userPrompt: "Unbound ping",
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: unboundSess.id,
+      runId: tu.runId,
+      generation: tu.generation,
+      event: { type: "usage", inputTokens: 1000, cachedTokens: 0, outputTokens: 100 },
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: unboundSess.id,
+      runId: tu.runId,
+      generation: tu.generation,
+      event: { type: "done", finalText: "Pong" },
+    });
+    const [unboundUsageFrame, unboundFinalFrame] = await Promise.all([unboundUsageP, unboundFinalP]);
+    expect(unboundUsageFrame.event.workstreamId).toBeUndefined();
+    expect((unboundUsageFrame.event.payload as { workstreamId?: unknown }).workstreamId).toBeUndefined();
+    expect(unboundFinalFrame.event.workstreamId).toBeUndefined();
+    expect((unboundFinalFrame.event.payload as { workstreamId?: unknown }).workstreamId).toBeUndefined();
+
+    // Trigger rollover via POST /api/v1/sessions/:id/turns -> verify continuityBrief redaction + workstreamId on session_rolled_over!
+    const rolloverFrameP = ui.waitFor(
+      (f) => f.scope === "durable" && f.event.kind === "session_rolled_over" && f.event.sessionId === boundSess.id,
+    );
+    const turn2Res = await fetch(`${info.baseUrl}/api/v1/sessions/${boundSess.id}/turns`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ userPrompt: "Continue after rollover", cwd: repoPath }),
+    });
+    expect(turn2Res.status).toBe(202);
+    const turn2Receipt = (await turn2Res.json()) as {
+      sessionId: string;
+      rolledOverFrom?: string;
+      continuityBrief?: string;
+    };
+    expect(turn2Receipt.rolledOverFrom).toBe(boundSess.id);
+    expect(turn2Receipt.continuityBrief).toBeTruthy();
+
+    const rolloverFrame = await rolloverFrameP;
+    expect(rolloverFrame.event.workstreamId).toBe(wsNoCoord.id);
+    const roPayload = rolloverFrame.event.payload as {
+      workstreamId?: string;
+      continuityBrief?: string;
+      toSessionId?: string;
+    };
+    expect(roPayload.workstreamId).toBe(wsNoCoord.id);
+    expect(roPayload.toSessionId).toBe(turn2Receipt.sessionId);
+
+    const leakedSecrets = [bearerSecret, ghpSecret, tgSecret, urlSecret];
+    for (const secret of leakedSecrets) {
+      expect(turn2Receipt.continuityBrief ?? "").not.toContain(secret);
+      expect(roPayload.continuityBrief ?? "").not.toContain(secret);
+      expect(hub.orchestrator.getSession(turn2Receipt.sessionId)?.continuityBrief ?? "").not.toContain(
+        secret,
+      );
+    }
+
+    // Simulate a legacy pre-fix DB row with unredacted secrets in sessions.continuity_brief and session_rolled_over event
+    const legacyBrief = `Legacy brief leak: Authorization: Bearer ${bearerSecret} ${ghpSecret} https://api.telegram.org/bot${tgSecret}/getMe https://git:${urlSecret}@github.com/org/repo.git`;
+    hub.coreDb.db
+      .prepare("UPDATE sessions SET continuity_brief = ? WHERE id = ?")
+      .run(legacyBrief, turn2Receipt.sessionId);
+    hub.coreDb.db
+      .prepare(
+        "UPDATE session_events SET payload_json = ? WHERE session_id = ? AND kind = 'session_rolled_over'",
+      )
+      .run(
+        JSON.stringify({
+          fromSessionId: boundSess.id,
+          toSessionId: turn2Receipt.sessionId,
+          continuityBrief: legacyBrief,
+        }),
+        boundSess.id,
+      );
+
+    const [sessApiRes, chainApiRes, eventsApiRes, traceApiRes, wsTraceApiRes] = await Promise.all([
+      fetch(`${info.baseUrl}/api/v1/sessions/${turn2Receipt.sessionId}`, { headers }),
+      fetch(`${info.baseUrl}/api/v1/sessions/${turn2Receipt.sessionId}/rollover-chain`, { headers }),
+      fetch(`${info.baseUrl}/api/v1/sessions/${boundSess.id}/events`, { headers }),
+      fetch(`${info.baseUrl}/api/v1/traces/${boundSess.id}`, { headers }),
+      fetch(`${info.baseUrl}/api/v1/workstreams/${wsNoCoord.id}/trace`, { headers }),
+    ]);
+    for (const res of [sessApiRes, chainApiRes, traceApiRes, wsTraceApiRes]) {
+      expect(res.status).toBe(200);
+      const bodyText = await res.text();
+      expect(bodyText).toContain("[REDACTED_SECRET]");
+      for (const secret of leakedSecrets) {
+        expect(bodyText).not.toContain(secret);
+      }
+    }
+    expect(eventsApiRes.status).toBe(200);
+    const eventsJson = (await eventsApiRes.json()) as {
+      session: { continuityBrief?: string | null } | null;
+      events: Array<{ kind: string; payload?: { continuityBrief?: string } }>;
+    };
+    const roEventBrief =
+      eventsJson.events.find((e) => e.kind === "session_rolled_over")?.payload?.continuityBrief ?? "";
+    expect(roEventBrief).toContain("[REDACTED_SECRET]");
+    expect(eventsJson.session?.continuityBrief ?? "").toContain("[REDACTED_SECRET]");
+    for (const secret of leakedSecrets) {
+      expect(roEventBrief).not.toContain(secret);
+      expect(eventsJson.session?.continuityBrief ?? "").not.toContain(secret);
+    }
+
+    // 3. [R2-P2-4] Additional SSRF IPs (Alibaba Cloud IMDS 100.100.100.200 & IPv4-translated ::ffff:0:0:0/96)
+    for (const badIp of [
+      "100.100.100.200",
+      "::ffff:100.100.100.200",
+      "64:ff9b::100.100.100.200",
+      "::ffff:0:127.0.0.1",
+      "::ffff:0:169.254.169.254",
+      "::ffff:0:100.100.100.200",
+      "::ffff:0:0.0.0.0",
+      "::ffff:0:7f00:1",
+    ]) {
+      expect(isDisallowedUpdateIp(badIp), `Expected ${badIp} to be disallowed`).toBe(true);
+    }
+    expect(isDisallowedUpdateIp("100.100.100.201")).toBe(false);
+
+    for (const badUrl of [
+      "http://100.100.100.200/latest/meta-data/",
+      "http://[::ffff:100.100.100.200]/latest/meta-data/",
+      "http://[::ffff:0:127.0.0.1]/latest.json",
+      "http://[::ffff:0:169.254.169.254]/latest/meta-data/",
+      "http://[::ffff:0:100.100.100.200]/latest/meta-data/",
+    ]) {
+      const res = await fetch(
+        `${info.baseUrl}/api/v1/updates/latest?force=1&endpoint=${encodeURIComponent(badUrl)}`,
+        { headers },
+      );
+      expect(res.status, `Expected 400 for ${badUrl}`).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toBe("INVALID_UPDATER_ENDPOINT");
+    }
+
+    // 4. [R2-P2-4] Empty allowedRoots passes matched project allowedBaseRoots on RPC & rejects symlink escape
+    hub.orchestrator.createProject({
+      name: "R2 Demo Repo",
+      nodeId: "node-r2-empty",
+      repoPath,
+      defaultBranch: "main",
+    });
+
+    const subCwd = join(repoPath, "subdir");
+    const okTreeRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node-r2-empty/files/tree?cwd=${encodeURIComponent(subCwd)}`,
+      { headers },
+    );
+    expect(okTreeRes.status).toBe(200);
+    const listCall = [...node.calls].reverse().find((c) => c.method === "repo.list_files");
+    expect(listCall?.params.allowedBaseRoots).toEqual([normalizeRemotePath(HOST_PLATFORM, repoPath)]);
+
+    const okContentRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node-r2-empty/files/content?cwd=${encodeURIComponent(subCwd)}&path=README.md`,
+      { headers },
+    );
+    expect(okContentRes.status).toBe(200);
+    const readCall = [...node.calls].reverse().find((c) => c.method === "repo.read_file");
+    expect(readCall?.params.allowedBaseRoots).toEqual([normalizeRemotePath(HOST_PLATFORM, repoPath)]);
+
+    const escapeCwd = join(repoPath, "escape-link");
+    const escapeTreeRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node-r2-empty/files/tree?cwd=${encodeURIComponent(escapeCwd)}`,
+      { headers },
+    );
+    expect(escapeTreeRes.status).toBe(400);
+    expect(((await escapeTreeRes.json()) as { error: string }).error).toBe("PATH_OUTSIDE_ALLOWED_ROOTS");
+
+    const escapeContentRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node-r2-empty/files/content?cwd=${encodeURIComponent(escapeCwd)}&path=secret.txt`,
+      { headers },
+    );
+    expect(escapeContentRes.status).toBe(400);
+    expect(((await escapeContentRes.json()) as { error: string }).error).toBe("PATH_OUTSIDE_ALLOWED_ROOTS");
+  });
 });

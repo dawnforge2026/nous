@@ -61,18 +61,25 @@ import {
   formatShortcut,
   inspectorShortcutLabel,
 } from "./lib/platform.js";
+import {
+  computeContextWaterLevel,
+  extractQuickReplyOptions,
+} from "./lib/rollover-chains.js";
 import { saveHubCredential, setAutostartEnabled } from "./lib/tauri-bridge.js";
 import { SKILL_SLUG_RE } from "./components/BotKnowledgeEditor.js";
 import { parseHighlightedSnippetSegments } from "./components/CommandPalette.js";
 import { ConfirmQueueController } from "./components/ConfirmDialog.js";
 import {
+  evaluateLiveRolloverEvent,
   extractBodyHeartbeats,
   filterDelegationChildSessions,
   groupChildReportsForTurn,
   highlightApprovalCommandLines,
+  resolveSessionPropSyncAction,
   shouldReloadConversationEvents,
 } from "./components/ConversationStage.js";
 import { shouldAutoCollapseDiffFile } from "./components/DiffViewerPanel.js";
+import { resolveTraceAbortRecovery } from "./components/RightInspector.js";
 import {
   isNewerSemver,
   scheduleStartupUpdateCheck,
@@ -94,9 +101,11 @@ import {
   hashToRoute,
   nextWsReconnectDelayMs,
   resolveLogicalLaneKey,
+  retainLiveRolloverOnRouteChange,
   routeToHash,
   WS_BACKOFF_BASE_MS,
   WS_BACKOFF_MAX_MS,
+  type LiveRolloverEvent,
   type MainRoute,
 } from "./App.js";
 
@@ -2115,6 +2124,200 @@ describe("@nous/web cockpit utilities", () => {
     const effectWindow = inspectorSrc.slice(Math.max(0, tail200Idx - 1400), tail200Idx);
     expect(effectWindow).toContain('if (activeTab !== "child")');
   });
+
+  // =========================================================================
+  // v0.7.2 R2 Final Fix Regression Tests (FE-R2-P1-1 / P1-2 / P1-3 / P2)
+  // =========================================================================
+
+  it("v0.7.2 FE-R2-P1-1: consuming liveRolloverEvent and navigating back to Gen#1 clears event and never bounces back to Gen#2", () => {
+    const liveEv: LiveRolloverEvent = {
+      fromSessionId: "sess_gen1",
+      toSessionId: "sess_gen2",
+      logicalLaneId: "lane_alpha",
+      generationIndex: 2,
+      rolloverReason: "context_threshold",
+      timestamp: 10_000,
+    };
+
+    // 1. Live rollover arriving while viewing Gen#1 triggers handoff AND immediate consumption
+    let pendingLiveEvent: LiveRolloverEvent | null = liveEv;
+    let activeStreamSessionId = "sess_gen1";
+    let lastProcessedKey = "";
+    const consume = () => {
+      pendingLiveEvent = null;
+    };
+
+    const step1 = evaluateLiveRolloverEvent({
+      event: pendingLiveEvent,
+      activeStreamSessionId,
+      lastProcessedKey,
+    });
+    expect(step1).toEqual({ action: "handoff_and_consume", key: "sess_gen1->sess_gen2" });
+    lastProcessedKey = step1.action === "handoff_and_consume" ? step1.key : lastProcessedKey;
+    consume();
+    activeStreamSessionId = liveEv.toSessionId;
+
+    expect(pendingLiveEvent).toBeNull();
+    // Parent route catch-up to Gen#2 preserves stitched history
+    expect(resolveSessionPropSyncAction("sess_gen2", activeStreamSessionId)).toBe("preserve_stitched");
+
+    // 2. Route retention policy: ONLY retain when routeSessionId === toSessionId, NEVER for fromSessionId
+    expect(retainLiveRolloverOnRouteChange(liveEv, "session", "sess_gen2")).toEqual(liveEv);
+    expect(retainLiveRolloverOnRouteChange(liveEv, "session", "sess_gen1")).toBeNull();
+    expect(retainLiveRolloverOnRouteChange(liveEv, "session", "sess_other")).toBeNull();
+    expect(retainLiveRolloverOnRouteChange(liveEv, "inbox", null)).toBeNull();
+
+    // 3. User switches back to Gen#1 via「历史前序」-> clean reset + stays on Gen#1 without bouncing to Gen#2
+    pendingLiveEvent = retainLiveRolloverOnRouteChange(pendingLiveEvent, "session", "sess_gen1");
+    expect(pendingLiveEvent).toBeNull();
+    expect(resolveSessionPropSyncAction("sess_gen1", activeStreamSessionId)).toBe("clean_reset");
+    activeStreamSessionId = "sess_gen1";
+    lastProcessedKey = "";
+
+    const afterBackNav = evaluateLiveRolloverEvent({
+      event: pendingLiveEvent,
+      activeStreamSessionId,
+      lastProcessedKey,
+    });
+    expect(afterBackNav).toEqual({ action: "ignore" });
+    expect(activeStreamSessionId).toBe("sess_gen1");
+
+    // 4. Duplicate WS session_rolled_over arriving after sendTurnPrompt already moved to Gen#2 is consumed cleanly
+    const dupAfterTurnReceipt = evaluateLiveRolloverEvent({
+      event: liveEv,
+      activeStreamSessionId: "sess_gen2",
+      lastProcessedKey: "sess_gen1->sess_gen2",
+    });
+    expect(dupAfterTurnReceipt).toEqual({ action: "consume_only" });
+
+    // 5. Verify App.tsx and ConversationStage.tsx wiring
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const appSrc = readFileSync(join(srcRoot, "App.tsx"), "utf8");
+    const stageSrc = readFileSync(join(srcRoot, "components", "ConversationStage.tsx"), "utf8");
+    expect(appSrc).toContain("onConsumeLiveRollover={() => setLiveRolloverEvent(null)}");
+    expect(appSrc).toContain("retainLiveRolloverOnRouteChange(prevEv, route.kind, routeSessionId)");
+    expect(appSrc).not.toContain("prevEv.fromSessionId === routeSessionId");
+    expect(stageSrc).toContain("onConsumeLiveRollover?: () => void;");
+    expect(stageSrc).toContain("onConsumeLiveRollover?.();");
+  });
+
+  it("v0.7.2 FE-R2-P1-1: jumping Gen#1 -> Gen#3 via「回到最新段」performs clean reset and never fabricates a fake sess_1 -> sess_3 divider skipping Gen#2", () => {
+    // Jumping from Gen#1 to Gen#3 (or any other segment in the same lane) MUST cleanly reset state
+    // so ConversationStage fetches the true rolloverChain [Gen#1, Gen#2, Gen#3] instead of calling
+    // performSeamlessRolloverHandoff({ fromSessionId: "sess_1", toSessionId: "sess_3" }).
+    expect(resolveSessionPropSyncAction("sess_3", "sess_1")).toBe("clean_reset");
+    expect(resolveSessionPropSyncAction("sess_2", "sess_1")).toBe("clean_reset");
+    expect(resolveSessionPropSyncAction("sess_1", "sess_3")).toBe("clean_reset");
+    // Only exact post-rollover catch-up where activeStreamSessionId already equals incoming session.id preserves stitched history
+    expect(resolveSessionPropSyncAction("sess_3", "sess_3")).toBe("preserve_stitched");
+
+    // Verify the buggy `isForwardRolloverInSameLane` heuristic has been completely removed
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const stageSrc = readFileSync(join(srcRoot, "components", "ConversationStage.tsx"), "utf8");
+    expect(stageSrc).not.toContain("isForwardRolloverInSameLane");
+    expect(stageSrc).toContain("resolveSessionPropSyncAction(session.id, activeStreamSessionIdRef.current)");
+  });
+
+  it("v0.7.2 FE-R2-P1-3: aborting RightInspector trace load before completion resets loadedTraceRoot & loading so switching back retries cleanly", () => {
+    // 1. User enters「委派协作」tab (loadedTraceRoot="sess_root", completedTraceRoot=null) and quickly switches away
+    //    before /api/v1/traces/sess_root completes -> MUST clear loadedTraceRoot & traceLoading!
+    const abortedInitial = resolveTraceAbortRecovery({
+      abortedRootId: "sess_root",
+      loadedTraceRoot: "sess_root",
+      completedTraceRoot: null,
+      hasActiveReplacementFetch: false,
+    });
+    expect(abortedInitial).toEqual({
+      nextLoadedTraceRoot: null,
+      shouldResetLoading: true,
+      shouldResetRefreshing: true,
+    });
+
+    // When user switches back to「委派协作」, loadedTraceRoot (null) !== "sess_root" -> triggers fresh initial load!
+    expect(abortedInitial.nextLoadedTraceRoot !== "sess_root").toBe(true);
+
+    // 2. If user already switched back and started a replacement fetch before the old request's `.finally()` fires,
+    //    stale abort recovery MUST NOT clobber the active replacement fetch!
+    const staleFinallyWithReplacement = resolveTraceAbortRecovery({
+      abortedRootId: "sess_root",
+      loadedTraceRoot: "sess_root",
+      completedTraceRoot: null,
+      hasActiveReplacementFetch: true,
+    });
+    expect(staleFinallyWithReplacement).toEqual({
+      nextLoadedTraceRoot: "sess_root",
+      shouldResetLoading: false,
+      shouldResetRefreshing: false,
+    });
+
+    // 3. Aborting a background refresh after trace already completed preserves loadedTraceRoot & clears refreshing spinner
+    const abortedBackgroundRefresh = resolveTraceAbortRecovery({
+      abortedRootId: "sess_root",
+      loadedTraceRoot: "sess_root",
+      completedTraceRoot: "sess_root",
+      hasActiveReplacementFetch: false,
+    });
+    expect(abortedBackgroundRefresh).toEqual({
+      nextLoadedTraceRoot: "sess_root",
+      shouldResetLoading: false,
+      shouldResetRefreshing: true,
+    });
+
+    // 4. Verify RightInspector.tsx wires resolveTraceAbortRecovery in BOTH ac.signal.aborted and tab cleanup
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const inspectorSrc = readFileSync(join(srcRoot, "components", "RightInspector.tsx"), "utf8");
+    const recoveryCalls = inspectorSrc.match(/resolveTraceAbortRecovery\(/g) ?? [];
+    expect(recoveryCalls.length).toBeGreaterThanOrEqual(2);
+    expect(inspectorSrc).toContain("if (ac.signal.aborted)");
+    expect(inspectorSrc).toContain("completedTraceRootRef.current = rootId;");
+  });
+
+  it("v0.7.2 FE-R2-P1-2 / FE-R2-P1-4 / P2 Visual: responsive RightInspector maximized grids, unified Sankey total, stripped [OPTIONS:], legacy -- water-level, and compact topbar title", () => {
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const stageSrc = readFileSync(join(srcRoot, "components", "ConversationStage.tsx"), "utf8");
+    const inspectorSrc = readFileSync(join(srcRoot, "components", "RightInspector.tsx"), "utf8");
+
+    // 1. FE-R2-P1-2: RightInspector maximized upper & lower grids use responsive wrapping (never fixed 2-col overlap at 1024x680)
+    const responsiveGridMatches =
+      inspectorSrc.match(/repeat\(auto-fit, minmax\(min\(100%, 420px\), 1fr\)\)/g) ?? [];
+    expect(responsiveGridMatches.length).toBeGreaterThanOrEqual(2);
+    expect(inspectorSrc).not.toContain('gridTemplateColumns: "minmax(0, 1.05fr) minmax(0, 1.15fr)"');
+    expect(inspectorSrc).not.toContain('gridTemplateColumns: "minmax(320px, 0.92fr) minmax(0, 1.35fr)"');
+
+    // 2. FE-R2-P1-4: RightInspector maximized Sankey card top-right total matches computeTokenSankeyFlowTotal with (含模型输出)
+    expect(inspectorSrc).toContain("computeTokenSankeyFlowTotal(trace, metric)");
+    expect(inspectorSrc).toContain("(含模型输出)");
+
+    // 3. P2 #2 (RightInspector): delegation execution stream strips trailing [OPTIONS: ...] via extractQuickReplyOptions
+    expect(inspectorSrc).toContain("extractQuickReplyOptions(t.assistantFinal.finalText)");
+    const previewCleaned = extractQuickReplyOptions(
+      "子任务排查完成，所有测试已通过。\n\n[OPTIONS: 合并分支 | 继续补充用例]",
+    );
+    expect(previewCleaned.cleanedMarkdown).toBe("子任务排查完成，所有测试已通过。");
+    expect(previewCleaned.options).toEqual(["合并分支", "继续补充用例"]);
+
+    // 4. P2 #1 (ConversationStage): legacy migrated sessions with peak=0 & historical tokens show `--` + tooltip
+    const legacyUnknown = computeContextWaterLevel(0, 200_000, {
+      totalInputTokens: 420_000,
+      lastTurnInputTokens: 0,
+    });
+    expect(legacyUnknown.unknown).toBe(true);
+    const brandNew = computeContextWaterLevel(0, 200_000, {
+      totalInputTokens: 0,
+      lastTurnInputTokens: 0,
+    });
+    expect(brandNew.unknown).toBe(false);
+    expect(stageSrc).toContain('contextWaterLevel.unknown ? "--" : `${contextWaterLevel.pct}%`');
+    expect(stageSrc).toContain("历史会话暂无单步峰值记录");
+
+    // 5. P2 #2 (ConversationStage): topbar title button hugs text cleanly without stretching gap before ↻N rollover badge
+    const titleBtnIdx = stageSrc.indexOf('className="nous-chat-topbar-title"');
+    expect(titleBtnIdx).toBeGreaterThan(-1);
+    const titleBtnSlice = stageSrc.slice(titleBtnIdx, titleBtnIdx + 650);
+    expect(titleBtnSlice).toContain('flex: "0 1 auto"');
+    expect(titleBtnSlice).toContain("minWidth: 0");
+  });
 });
+
 
 

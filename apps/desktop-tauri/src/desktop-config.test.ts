@@ -35,6 +35,9 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
         publisher?: string;
         copyright?: string;
         icon: string[];
+        macOS?: {
+          minimumSystemVersion?: string;
+        };
         windows?: {
           nsis?: {
             languages?: string[];
@@ -68,6 +71,7 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(conf.bundle.createUpdaterArtifacts).toBe(true);
     expect(conf.bundle.publisher).toBe("Nous");
     expect(conf.bundle.copyright).toContain("Nous");
+    expect(conf.bundle.macOS?.minimumSystemVersion).toBe("13.3");
     expect(conf.bundle.windows?.nsis?.languages).toEqual(["SimpChinese", "English"]);
     expect(conf.bundle.windows?.nsis?.installMode).toBe("currentUser");
     expect(conf.bundle.windows?.nsis?.displayLanguageSelector).toBe(false);

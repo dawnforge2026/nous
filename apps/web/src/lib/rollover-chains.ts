@@ -418,16 +418,25 @@ export interface ContextWaterLevel {
   level: "normal" | "warn" | "critical";
   peak: number;
   window: number;
+  unknown: boolean;
+}
+
+export interface ContextWaterLevelOptions {
+  totalInputTokens?: number | null;
+  lastTurnInputTokens?: number | null;
 }
 
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 200_000;
 
 /**
  * Computes single-step context occupancy water-level (`normal` < 65%, `warn` 65..79%, `critical` >= 80%).
+ * Returns `unknown: true` for legacy migrated sessions that accumulated historical input tokens
+ * (`totalInputTokens > 0` or `lastTurnInputTokens > 0`) without a recorded `peakContextTokens`.
  */
 export function computeContextWaterLevel(
   peakContextTokens: number | null | undefined,
   contextWindowTokens: number | null | undefined,
+  opts?: ContextWaterLevelOptions,
 ): ContextWaterLevel {
   const peak =
     typeof peakContextTokens === "number" && Number.isFinite(peakContextTokens) && peakContextTokens > 0
@@ -439,11 +448,20 @@ export function computeContextWaterLevel(
     contextWindowTokens > 0
       ? Math.round(contextWindowTokens)
       : DEFAULT_CONTEXT_WINDOW_TOKENS;
+  const totalIn =
+    typeof opts?.totalInputTokens === "number" && Number.isFinite(opts.totalInputTokens)
+      ? opts.totalInputTokens
+      : 0;
+  const lastTurnIn =
+    typeof opts?.lastTurnInputTokens === "number" && Number.isFinite(opts.lastTurnInputTokens)
+      ? opts.lastTurnInputTokens
+      : 0;
+  const unknown = peak <= 0 && (totalIn > 0 || lastTurnIn > 0);
   const rawPct = window > 0 ? (peak / window) * 100 : 0;
   const pct = Math.min(100, Math.max(0, Math.round(rawPct)));
   const level: ContextWaterLevel["level"] =
     pct >= 80 ? "critical" : pct >= 65 ? "warn" : "normal";
-  return { pct, level, peak, window };
+  return { pct, level, peak, window, unknown };
 }
 
 function buildTokenQuadrant(
@@ -464,6 +482,33 @@ function buildTokenQuadrant(
     output,
     weightedCostUnits,
   };
+}
+
+export function addTokenQuadrants(base: TokenQuadrant, delta: TokenQuadrant): TokenQuadrant {
+  const grossInput = Math.max(0, Math.trunc(base.grossInput) + Math.trunc(delta.grossInput));
+  const cachedInput = Math.max(0, Math.trunc(base.cachedInput) + Math.trunc(delta.cachedInput));
+  const normalizedGross = cachedInput > grossInput ? cachedInput : grossInput;
+  const uncachedInput = Math.max(0, normalizedGross - cachedInput);
+  const output = Math.max(0, Math.trunc(base.output) + Math.trunc(delta.output));
+  const weightedCostUnits = Math.round(uncachedInput * 1.0 + cachedInput * 0.1 + output * 4.0);
+  return {
+    grossInput: normalizedGross,
+    cachedInput,
+    uncachedInput,
+    output,
+    weightedCostUnits,
+  };
+}
+
+function tokenQuadrantsEqual(a: TokenQuadrant | undefined, b: TokenQuadrant | undefined): boolean {
+  if (!a || !b) return a === b;
+  return (
+    a.grossInput === b.grossInput &&
+    a.cachedInput === b.cachedInput &&
+    a.uncachedInput === b.uncachedInput &&
+    a.output === b.output &&
+    a.weightedCostUnits === b.weightedCostUnits
+  );
 }
 
 function sumTokenQuadrants(items: readonly TokenQuadrant[]): TokenQuadrant {
@@ -491,7 +536,8 @@ function sumTokenQuadrants(items: readonly TokenQuadrant[]): TokenQuadrant {
 /**
  * Pure immutable overlay merging live WS `step_usage` updates into a fetched `TaskTraceResponse`
  * so running child/root sessions tick up in real time on session, bot, and summary levels.
- * Avoids double-counting when a session already carries `hasLiveUsage: true` from the Hub.
+ * Preserves the immutable `persistedTokens` baseline and overlays `newLiveQuadrant` via
+ * `addTokenQuadrants(base, newLiveQuadrant)` so Turn 2+ sessions never freeze or double-count.
  */
 export function mergeLiveStepUsageIntoTrace(
   trace: TaskTraceResponse,
@@ -507,33 +553,39 @@ export function mergeLiveStepUsageIntoTrace(
       const live = liveBySession[sess.sessionId];
       if (!live || sess.status === "closed") return sess;
 
-      const liveIn = Math.max(0, Math.trunc(Number.isFinite(live.inputTokens) ? live.inputTokens : 0));
-      const liveCached = Math.max(
-        0,
-        Math.trunc(Number.isFinite(live.cachedTokens) ? live.cachedTokens : 0),
-      );
-      const liveGross = liveCached > liveIn ? liveIn + liveCached : liveIn;
-      const liveOut = Math.max(
-        0,
-        Math.trunc(Number.isFinite(live.outputTokens) ? live.outputTokens : 0),
+      const newLiveQuadrant = buildTokenQuadrant(
+        live.inputTokens,
+        live.cachedTokens,
+        live.outputTokens,
       );
       const liveCtx = Math.max(
         0,
         Math.trunc(Number.isFinite(live.currentContextTokens) ? live.currentContextTokens : 0),
       );
 
+      let baseTokens: TokenQuadrant | undefined = sess.persistedTokens;
+      if (!baseTokens) {
+        if (!sess.hasLiveUsage) {
+          baseTokens = sess.tokens;
+        } else if (sess.liveTokens) {
+          baseTokens = buildTokenQuadrant(
+            Math.max(0, sess.tokens.grossInput - sess.liveTokens.grossInput),
+            Math.max(0, sess.tokens.cachedInput - sess.liveTokens.cachedInput),
+            Math.max(0, sess.tokens.output - sess.liveTokens.output),
+          );
+        }
+      }
+
       let nextTokens: TokenQuadrant;
-      if (sess.hasLiveUsage) {
-        const mergedCached = Math.max(sess.tokens.cachedInput, liveCached);
-        const mergedGross = Math.max(sess.tokens.grossInput, liveGross, mergedCached);
-        const mergedOut = Math.max(sess.tokens.output, liveOut);
-        nextTokens = buildTokenQuadrant(mergedGross, mergedCached, mergedOut);
+      if (baseTokens) {
+        nextTokens = addTokenQuadrants(baseTokens, newLiveQuadrant);
       } else {
-        nextTokens = buildTokenQuadrant(
-          sess.tokens.grossInput + liveGross,
-          sess.tokens.cachedInput + liveCached,
-          sess.tokens.output + liveOut,
-        );
+        // Legacy fallback when an older Hub already merged unknown live usage into `sess.tokens`
+        // without supplying `persistedTokens` or `liveTokens`.
+        const mergedCached = Math.max(sess.tokens.cachedInput, newLiveQuadrant.cachedInput);
+        const mergedGross = Math.max(sess.tokens.grossInput, newLiveQuadrant.grossInput, mergedCached);
+        const mergedOut = Math.max(sess.tokens.output, newLiveQuadrant.output);
+        nextTokens = buildTokenQuadrant(mergedGross, mergedCached, mergedOut);
       }
 
       const nextPeak = Math.max(sess.peakContextTokens, liveCtx);
@@ -546,13 +598,11 @@ export function mergeLiveStepUsageIntoTrace(
 
       const changed =
         !sess.hasLiveUsage ||
+        !tokenQuadrantsEqual(sess.liveTokens, newLiveQuadrant) ||
+        (baseTokens !== undefined && !tokenQuadrantsEqual(sess.persistedTokens, baseTokens)) ||
         nextPeak !== sess.peakContextTokens ||
         nextStepCount !== sess.stepCount ||
-        nextTokens.grossInput !== sess.tokens.grossInput ||
-        nextTokens.cachedInput !== sess.tokens.cachedInput ||
-        nextTokens.uncachedInput !== sess.tokens.uncachedInput ||
-        nextTokens.output !== sess.tokens.output ||
-        nextTokens.weightedCostUnits !== sess.tokens.weightedCostUnits;
+        !tokenQuadrantsEqual(nextTokens, sess.tokens);
 
       if (!changed) return sess;
 
@@ -560,6 +610,8 @@ export function mergeLiveStepUsageIntoTrace(
       anyChanged = true;
       return {
         ...sess,
+        ...(baseTokens ? { persistedTokens: baseTokens } : {}),
+        liveTokens: newLiveQuadrant,
         tokens: nextTokens,
         peakContextTokens: nextPeak,
         stepCount: nextStepCount,

@@ -43,6 +43,8 @@ export interface AcpServerLaunchConfig {
    * NEVER injected into shared or `L0` processes.
    */
   cliBypassArgs?: string[];
+  /** Optional hint that this ACP provider emits cumulative running-total `usage_update` payloads. */
+  explicitCumulative?: boolean;
   /** Codex cold-start takes 10-15s; Phase 0 locked default >= 35s. */
   initializeTimeoutMs?: number;
   /** Idle timeout before a warm pooled ACP child process is evicted (default 5 min). */
@@ -543,8 +545,15 @@ function parseUsageUpdateNotification(
   const directUsage = normalizeAcpUsage(u, providerId);
 
   const explicitPeakFromMeta = metaObj ? readNum(metaObj, EXPLICIT_PEAK_CONTEXT_KEYS) : null;
+  const metaHasPositiveTokens = Boolean(
+    metaUsage && (metaUsage.inputTokens > 0 || metaUsage.outputTokens > 0),
+  );
   const explicitPeakFromUsed =
-    typeof u.used === "number" && Number.isFinite(u.used) && u.used >= 0 ? Math.trunc(u.used) : null;
+    typeof u.used === "number" &&
+    Number.isFinite(u.used) &&
+    (metaHasPositiveTokens ? u.used > 0 : u.used >= 0)
+      ? Math.trunc(u.used)
+      : null;
   const explicitPeakContext =
     explicitPeakFromMeta !== null
       ? Math.max(0, Math.trunc(explicitPeakFromMeta))
@@ -604,7 +613,10 @@ function detectCumulativeUsageUpdates(
   if (usageUpdates.length < 2 || !isMonotonic) {
     return { isMonotonic, isCumulative: false };
   }
-  const isCumulative = usageUpdates.some((u, i) => {
+  const hasExplicitPeak = usageUpdates.some(
+    (u, i) => i > 0 && u.peakContextTokens !== undefined && u.peakContextTokens > 0,
+  );
+  const provedByPeakOrCache = usageUpdates.some((u, i) => {
     if (i === 0) return false;
     const prev = usageUpdates[i - 1]!;
     // Proof A: explicit single-call context occupancy is present
@@ -621,7 +633,47 @@ function detectCumulativeUsageUpdates(
       u.cachedTokens > (prev.inputTokens + prev.outputTokens) * 1.1
     );
   });
-  return { isMonotonic, isCumulative };
+  if (provedByPeakOrCache) {
+    return { isMonotonic, isCumulative: true };
+  }
+
+  // Proof C: cold-cache Turn 1 cumulative streams without explicit `used` / `_meta.cumulative`
+  // (when step 1 has cached=0, sum_{j=2..k} cached_j <= I_{k-1}, making Proof B mathematically false).
+  // Require 3+ updates with strictly increasing input & output, non-decreasing cached tokens
+  // bounded by each step's input delta, non-decreasing step input deltas (convex running totals),
+  // and at least one strictly growing step delta after step 2 (distinguishing cumulative
+  // [10k, 22k, 36k] with deltas [10k, 12k, 14k] from per-step [10k, 30k, 50k] with [10k, 20k, 20k]).
+  if (!hasExplicitPeak && usageUpdates.length >= 3 && usageUpdates[0]!.inputTokens > 0) {
+    let prevDeltaIn = usageUpdates[0]!.inputTokens;
+    let fitsCumulativeTotals = true;
+    let hasLaterStrictGrowth = false;
+    for (let i = 1; i < usageUpdates.length; i++) {
+      const prev = usageUpdates[i - 1]!;
+      const cur = usageUpdates[i]!;
+      const deltaIn = cur.inputTokens - prev.inputTokens;
+      const deltaOut = cur.outputTokens - prev.outputTokens;
+      const deltaCached = cur.cachedTokens - prev.cachedTokens;
+      if (
+        deltaIn <= 0 ||
+        deltaOut <= 0 ||
+        deltaCached < 0 ||
+        deltaCached > deltaIn ||
+        deltaIn < prevDeltaIn
+      ) {
+        fitsCumulativeTotals = false;
+        break;
+      }
+      if (i >= 2 && deltaIn > prevDeltaIn) {
+        hasLaterStrictGrowth = true;
+      }
+      prevDeltaIn = deltaIn;
+    }
+    if (fitsCumulativeTotals && hasLaterStrictGrowth) {
+      return { isMonotonic, isCumulative: true };
+    }
+  }
+
+  return { isMonotonic, isCumulative: false };
 }
 
 /**
@@ -1552,7 +1604,7 @@ export class AcpProviderAdapter {
         peakContextTokens: null,
         stepUsageCount: 0,
         roundToolCallIds: new Set(),
-        explicitCumulative: false,
+        explicitCumulative: Boolean(this.config.explicitCumulative),
         priorRoundUsage: null,
         queuedSteers: [],
       };
@@ -1619,7 +1671,7 @@ export class AcpProviderAdapter {
           turnCtx.lastUsageUpdate = null;
           turnCtx.peakContextTokens = null;
           turnCtx.roundToolCallIds.clear();
-          turnCtx.explicitCumulative = false;
+          turnCtx.explicitCumulative = Boolean(this.config.explicitCumulative);
 
           const nextSteer = turnCtx.queuedSteers.shift()!;
           promptRes = await Promise.race([

@@ -219,6 +219,7 @@ export const RepoListFilesParamsSchema = z.object({
   repoRoot: z.string().min(1),
   relPath: z.string().default(""),
   maxEntries: z.number().int().positive().max(2000).optional(),
+  allowedBaseRoots: z.array(z.string().min(1)).max(128).optional(),
 });
 export type RepoListFilesParams = z.infer<typeof RepoListFilesParamsSchema>;
 
@@ -226,6 +227,7 @@ export const RepoReadFileParamsSchema = z.object({
   repoRoot: z.string().min(1),
   relPath: z.string().min(1),
   maxBytes: z.number().int().positive().max(2 * 1024 * 1024).optional(),
+  allowedBaseRoots: z.array(z.string().min(1)).max(128).optional(),
 });
 export type RepoReadFileParams = z.infer<typeof RepoReadFileParamsSchema>;
 

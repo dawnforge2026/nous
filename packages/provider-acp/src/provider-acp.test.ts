@@ -2094,4 +2094,218 @@ rl.on("line", (line) => {
       await adapter.dispose();
     }
   }, 25_000);
+
+  it("v0.7.2 [BE-R2-P1-5]: detects cold-cache Turn 1 cumulative usage streams without used/_meta.cumulative and honors explicitCumulative provider config", async () => {
+    // 1. Cold-cache Turn 1 cumulative stream [10k/out 100, 22k/out 250, 36k/out 420] without promptUsage/used/_meta.cumulative:
+    //    MUST resolve to 36k total input (NOT 68k double-counted!) and peakContextTokens = max(10_100, 12_150, 14_170) = 14_170.
+    const coldStep1 = { inputTokens: 10_000, uncachedInputTokens: 10_000, cachedTokens: 0, outputTokens: 100 };
+    const coldStep2 = { inputTokens: 22_000, uncachedInputTokens: 22_000, cachedTokens: 0, outputTokens: 250 };
+    const coldStep3 = { inputTokens: 36_000, uncachedInputTokens: 36_000, cachedTokens: 0, outputTokens: 420 };
+
+    expect(
+      resolveTurnUsageMetrics({
+        promptUsage: null,
+        usageUpdates: [coldStep1, coldStep2, coldStep3],
+      }),
+    ).toEqual({
+      inputTokens: 36_000,
+      uncachedInputTokens: 36_000,
+      cachedTokens: 0,
+      outputTokens: 420,
+      peakContextTokens: 14_170,
+    });
+
+    // Live step_usage at step 3 also recognizes cumulative running totals (36k, NOT 68k)
+    expect(
+      buildLiveStepUsageEvent({
+        parsed: coldStep3,
+        prevUpdate: coldStep2,
+        usageUpdates: [coldStep1, coldStep2, coldStep3],
+        explicitPeakContext: null,
+        stepIndex: 3,
+      }),
+    ).toEqual({
+      type: "step_usage",
+      inputTokens: 36_000,
+      cachedTokens: 0,
+      uncachedInputTokens: 36_000,
+      outputTokens: 420,
+      currentContextTokens: 14_170,
+      stepIndex: 3,
+    });
+
+    // 2. Turn 1 cold-start (cached=0 on step 1) with warming cache on steps 2 & 3 (where Proof B is mathematically impossible):
+    //    [10k/cached 0/out 100, 22k/cached 9k/out 250, 36k/cached 20k/out 420] -> cumulative 36k (NOT 68k!)
+    const warmingCumulative = resolveTurnUsageMetrics({
+      promptUsage: null,
+      usageUpdates: [
+        { inputTokens: 10_000, uncachedInputTokens: 10_000, cachedTokens: 0, outputTokens: 100 },
+        { inputTokens: 22_000, uncachedInputTokens: 13_000, cachedTokens: 9_000, outputTokens: 250 },
+        { inputTokens: 36_000, uncachedInputTokens: 16_000, cachedTokens: 20_000, outputTokens: 420 },
+      ],
+    });
+    expect(warmingCumulative).toEqual({
+      inputTokens: 36_000,
+      uncachedInputTokens: 16_000,
+      cachedTokens: 20_000,
+      outputTokens: 420,
+      peakContextTokens: 14_170,
+    });
+
+    // 3. When explicit `used` (peakContextTokens) matches each update's inputTokens, Proof C MUST NOT override authoritative per-step `used`
+    const explicitUsedPerStep = resolveTurnUsageMetrics({
+      promptUsage: null,
+      usageUpdates: [
+        { inputTokens: 10_000, uncachedInputTokens: 10_000, cachedTokens: 0, outputTokens: 100, peakContextTokens: 10_100 },
+        { inputTokens: 22_000, uncachedInputTokens: 22_000, cachedTokens: 0, outputTokens: 250, peakContextTokens: 22_250 },
+        { inputTokens: 36_000, uncachedInputTokens: 36_000, cachedTokens: 0, outputTokens: 420, peakContextTokens: 36_420 },
+      ],
+    });
+    expect(explicitUsedPerStep).toEqual({
+      inputTokens: 68_000,
+      uncachedInputTokens: 68_000,
+      cachedTokens: 0,
+      outputTokens: 770,
+      peakContextTokens: 36_420,
+    });
+
+    // 4. Real stdio ACP integration test: auto-detected 3-step cold-cache cumulative AND config.explicitCumulative=true on 2-step stream
+    const dir = join(
+      tmpdir(),
+      `nous-acp-cold-cumulative-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    );
+    tempDirs.push(dir);
+    mkdirSync(dir, { recursive: true });
+    const mockServerPath = join(dir, "cold-cumulative-mock-acp.mjs");
+    writeFileSync(
+      mockServerPath,
+      `import { createInterface } from "node:readline";
+let sessSeq = 0;
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const notifyUpdate = (sessionId, update) =>
+  send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: msg.params?.protocolVersion ?? 1, agentCapabilities: { loadSession: false } },
+    });
+    return;
+  }
+  if (msg.method === "session/new") {
+    sessSeq += 1;
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "cc-sess-" + sessSeq } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    const text = msg.params.prompt?.[0]?.text ?? "";
+    if (text === "COLD_CUMULATIVE_3_STEP") {
+      notifyUpdate(sid, { sessionUpdate: "usage_update", used: 0, size: 200000, _meta: { inputTokens: 10000, cachedTokens: 0, outputTokens: 100 } });
+      notifyUpdate(sid, { sessionUpdate: "usage_update", used: 0, size: 200000, _meta: { inputTokens: 22000, cachedTokens: 0, outputTokens: 250 } });
+      notifyUpdate(sid, { sessionUpdate: "usage_update", used: 0, size: 200000, _meta: { inputTokens: 36000, cachedTokens: 0, outputTokens: 420 } });
+      notifyUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "cold-3-done" } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    if (text === "COLD_CUMULATIVE_2_STEP") {
+      notifyUpdate(sid, { sessionUpdate: "usage_update", used: 0, size: 200000, _meta: { inputTokens: 10000, cachedTokens: 0, outputTokens: 100 } });
+      notifyUpdate(sid, { sessionUpdate: "usage_update", used: 0, size: 200000, _meta: { inputTokens: 22000, cachedTokens: 0, outputTokens: 250 } });
+      notifyUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "cold-2-done" } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+      "utf-8",
+    );
+
+    const autoAdapter = new AcpProviderAdapter({
+      id: "codex-acp",
+      command: process.execPath,
+      args: [mockServerPath],
+      idleTimeoutMs: 60_000,
+    });
+    const explicitAdapter = new AcpProviderAdapter({
+      id: "codex-acp",
+      command: process.execPath,
+      args: [mockServerPath],
+      explicitCumulative: true,
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      const autoEvents: CanonicalTurnEvent[] = [];
+      const autoRes = await autoAdapter.runTurn({
+        runId: "run-cold-3",
+        cwd: dir,
+        prompt: "COLD_CUMULATIVE_3_STEP",
+        onEvent: (e) => autoEvents.push(e),
+      });
+      expect(autoRes.usage).toEqual({
+        inputTokens: 36_000,
+        uncachedInputTokens: 36_000,
+        cachedTokens: 0,
+        outputTokens: 420,
+        peakContextTokens: 14_170,
+      });
+      const autoStepUsages = autoEvents.filter((e) => e.type === "step_usage");
+      expect(autoStepUsages).toHaveLength(3);
+      expect(autoStepUsages[2]).toEqual({
+        type: "step_usage",
+        inputTokens: 36_000,
+        cachedTokens: 0,
+        uncachedInputTokens: 36_000,
+        outputTokens: 420,
+        currentContextTokens: 14_170,
+        stepIndex: 3,
+      });
+
+      const explicitEvents: CanonicalTurnEvent[] = [];
+      const explicitRes = await explicitAdapter.runTurn({
+        runId: "run-cold-2-explicit",
+        cwd: dir,
+        prompt: "COLD_CUMULATIVE_2_STEP",
+        onEvent: (e) => explicitEvents.push(e),
+      });
+      expect(explicitRes.usage).toEqual({
+        inputTokens: 22_000,
+        uncachedInputTokens: 22_000,
+        cachedTokens: 0,
+        outputTokens: 250,
+        peakContextTokens: 12_150,
+      });
+      const explicitStepUsages = explicitEvents.filter((e) => e.type === "step_usage");
+      expect(explicitStepUsages).toEqual([
+        {
+          type: "step_usage",
+          inputTokens: 10_000,
+          cachedTokens: 0,
+          uncachedInputTokens: 10_000,
+          outputTokens: 100,
+          currentContextTokens: 10_100,
+          stepIndex: 1,
+        },
+        {
+          type: "step_usage",
+          inputTokens: 22_000,
+          cachedTokens: 0,
+          uncachedInputTokens: 22_000,
+          outputTokens: 250,
+          currentContextTokens: 12_150,
+          stepIndex: 2,
+        },
+      ]);
+    } finally {
+      await autoAdapter.dispose();
+      await explicitAdapter.dispose();
+    }
+  }, 25_000);
 });

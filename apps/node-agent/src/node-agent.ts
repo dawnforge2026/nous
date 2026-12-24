@@ -1030,6 +1030,9 @@ export class NodeAgent {
           assertPathWithinAllowedRoots(parsed.repoRoot, this.allowedRoots);
           const listing = listRepoDirectory(parsed.repoRoot, parsed.relPath, {
             ...(parsed.maxEntries !== undefined ? { maxEntries: parsed.maxEntries } : {}),
+            ...(parsed.allowedBaseRoots !== undefined
+              ? { allowedBaseRoots: parsed.allowedBaseRoots }
+              : {}),
           });
           replyOk(listing);
           return;
@@ -1040,6 +1043,9 @@ export class NodeAgent {
           assertPathWithinAllowedRoots(parsed.repoRoot, this.allowedRoots);
           const file = readRepoFile(parsed.repoRoot, parsed.relPath, {
             ...(parsed.maxBytes !== undefined ? { maxBytes: parsed.maxBytes } : {}),
+            ...(parsed.allowedBaseRoots !== undefined
+              ? { allowedBaseRoots: parsed.allowedBaseRoots }
+              : {}),
           });
           replyOk(file);
           return;

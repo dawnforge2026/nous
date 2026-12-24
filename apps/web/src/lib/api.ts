@@ -595,6 +595,8 @@ export interface TaskTraceSession {
   rolloverReason?: string | null;
   continuityBrief?: string | null;
   tokens: TokenQuadrant;
+  persistedTokens?: TokenQuadrant;
+  liveTokens?: TokenQuadrant;
   llmMs: number;
   toolMs: number;
   approvalWaitMs: number;

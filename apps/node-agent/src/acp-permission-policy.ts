@@ -44,10 +44,19 @@ interface HighRiskL2Rule {
  * Default high-risk command rules that require synchronous Owner L2 approval under `auto_l1`.
  * Recursive-force `rm` (`rm_recursive_force`) is evaluated via dedicated segment-aware `/tmp/<subdir>` validation below.
  */
+const GIT_OPT_ARG_SRC = `(?:[^\\s"'\`;&|]|"[^"\\r\\n]*"|'[^'\\r\\n]*')+`;
+const GIT_GLOBAL_OPTS_SRC = `(?:\\s+(?:(?:-[Cc]|--(?:git-dir|work-tree|namespace|config-env|super-prefix|attr-source))\\s+${GIT_OPT_ARG_SRC}|(?:-[Cc]${GIT_OPT_ARG_SRC}|--(?:git-dir|work-tree|namespace|config-env|super-prefix|exec-path|attr-source)=${GIT_OPT_ARG_SRC})|(?:-[pP]|--(?:no-pager|paginate|bare|no-replace-objects|no-lazy-fetch|no-optional-locks|no-advice|exec-path|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs))))*`;
+
 const DEFAULT_HIGH_RISK_L2_RULES: readonly HighRiskL2Rule[] = [
-  { id: "git_push", pattern: /\bgit\s+push\b/i },
-  { id: "git_reset_hard", pattern: /\bgit\s+reset\s+--hard\b/i },
-  { id: "git_clean_force", pattern: /\bgit\s+clean\s+-[a-z]*f/i },
+  { id: "git_push", pattern: new RegExp(`\\bgit${GIT_GLOBAL_OPTS_SRC}\\s+push\\b`, "i") },
+  {
+    id: "git_reset_hard",
+    pattern: new RegExp(`\\bgit${GIT_GLOBAL_OPTS_SRC}\\s+reset(?:\\s+-[a-z]+)*\\s+--hard\\b`, "i"),
+  },
+  {
+    id: "git_clean_force",
+    pattern: new RegExp(`\\bgit${GIT_GLOBAL_OPTS_SRC}\\s+clean\\s+(?:-[a-z]*f|--force\\b)`, "i"),
+  },
   { id: "powershell_remove_item_force", pattern: /\b(?:remove-item|ri)\b.*(?:-recurse|-force)/i },
   { id: "windows_rmdir_s", pattern: /\brmdir\s+\/s\b/i },
   { id: "privilege_escalation", pattern: /(?:^|[;&|]\s*)(?:sudo|doas)\s+/i },
@@ -56,7 +65,11 @@ const DEFAULT_HIGH_RISK_L2_RULES: readonly HighRiskL2Rule[] = [
     pattern: /\b(?:mkfs(?:\.[a-z0-9]+)?|dd\s+if=|shutdown\b|reboot\b|halt\b|poweroff\b)/i,
   },
   { id: "chmod_recursive_777", pattern: /\bchmod\s+-R\s+777\b/i },
-  { id: "remote_script_pipe_shell", pattern: /\b(?:curl|wget)\b[^|]*\|\s*(?:ba|z|da|k)?sh\b/i },
+  {
+    id: "remote_script_pipe_shell",
+    pattern:
+      /\b(?:curl|wget)\b(?:[^;&\r\n|"']|\|(?!\|)|"[^"\r\n]*"|'[^'\r\n]*')*(?<!\|)\|(?!\|)\s*(?:(?:\/[a-z0-9._-]+)+\/)?(?:ba|z|da|k)?sh\b/i,
+  },
   { id: "sql_destructive_ddl", pattern: /\b(?:drop\s+(?:table|database)|truncate\s+table)\b/i },
 ];
 
@@ -348,9 +361,9 @@ function hasRecursiveForceRmDirect(segment: string): boolean {
   if (!rmMatch) return false;
   const tail = segment.slice(rmMatch.index + rmMatch[0].length);
   const hasRecursive =
-    /(?:^|[\s"'`])(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?=[\s"'`;|&)]|$)/.test(tail);
+    /(?:^|[\s"'`])(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?=[\s"'`;|&<>)]|$)/.test(tail);
   const hasForce =
-    /(?:^|[\s"'`])(?:-[a-zA-Z]*f[a-zA-Z]*|--force)(?=[\s"'`;|&)]|$)/.test(tail);
+    /(?:^|[\s"'`])(?:-[a-zA-Z]*f[a-zA-Z]*|--force)(?=[\s"'`;|&<>)]|$)/.test(tail);
   return hasRecursive && hasForce;
 }
 
@@ -364,6 +377,27 @@ function hasRecursiveForceRm(segment: string): boolean {
       .replace(/['"]/g, "")
       .replace(/\\([A-Za-z-])/g, "$1");
     if (deobfuscated !== segment && hasRecursiveForceRmDirect(deobfuscated)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const IFS_EXPANSION_RE = /(?:\$IFS\b|\$\{IFS[^}]*\})/;
+const IFS_HIGH_RISK_VERB_RE = /\b(?:rm|git|sudo|doas|curl|wget|dd|mkfs|chmod|chown)\b/i;
+
+function hasIfsObfuscatedHighRiskCommand(segment: string): boolean {
+  if (!IFS_EXPANSION_RE.test(segment)) {
+    return false;
+  }
+  if (IFS_HIGH_RISK_VERB_RE.test(segment)) {
+    return true;
+  }
+  if (/['"\\]/.test(segment)) {
+    const deobfuscated = segment
+      .replace(/['"]/g, "")
+      .replace(/\\([A-Za-z-])/g, "$1");
+    if (deobfuscated !== segment && IFS_HIGH_RISK_VERB_RE.test(deobfuscated)) {
       return true;
     }
   }
@@ -682,7 +716,7 @@ function scanNormalizedTextForL2(
       }
     }
 
-    // Quote-aware segment recursive-force `rm` check (`&&`, `||`, `;`, `|`, `&`)
+    // Quote-aware segment checks (`&&`, `||`, `;`, `|`, `&`): recursive-force `rm` and `$IFS` obfuscation
     const split = splitShellSegments(line);
     for (const seg of split.segments) {
       const trimmedSeg = seg.trim();
@@ -690,6 +724,12 @@ function scanNormalizedTextForL2(
       if (hasRecursiveForceRm(trimmedSeg) && !isSafeRmTmpSubdirSegment(trimmedSeg)) {
         return {
           matchedRule: "rm_recursive_force",
+          matchedSnippet: formatMatchedSnippet(trimmedSeg),
+        };
+      }
+      if (hasIfsObfuscatedHighRiskCommand(trimmedSeg)) {
+        return {
+          matchedRule: "ifs_obfuscated_high_risk_cmd",
           matchedSnippet: formatMatchedSnippet(trimmedSeg),
         };
       }

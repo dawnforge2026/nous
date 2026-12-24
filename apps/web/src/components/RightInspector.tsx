@@ -78,6 +78,7 @@ import {
 } from "../lib/chat-stream.js";
 import { copyTextToClipboard, macDragRegionProps } from "../lib/platform.js";
 import {
+  extractQuickReplyOptions,
   foldRolloverChains,
   formatDurationHuman,
   formatRolloverBadge,
@@ -92,10 +93,61 @@ import {
 import { DiffViewerPanel } from "./DiffViewerPanel.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 import { TaskCollaborationGraph } from "./TaskCollaborationGraph.js";
-import { getBotVizColor, TokenFinOpsSankey } from "./TokenFinOpsSankey.js";
+import {
+  computeTokenSankeyFlowTotal,
+  getBotVizColor,
+  TokenFinOpsSankey,
+} from "./TokenFinOpsSankey.js";
 
 export type InspectorTab = "diff" | "child" | "terminal" | "files" | "info";
 export type InspectorDiffMode = "working_tree" | "staged" | "vs_base" | "checkpoint";
+
+export interface TraceAbortRecoveryInput {
+  abortedRootId: string | null;
+  loadedTraceRoot: string | null;
+  completedTraceRoot: string | null;
+  hasActiveReplacementFetch: boolean;
+}
+
+export interface TraceAbortRecoveryResult {
+  nextLoadedTraceRoot: string | null;
+  shouldResetLoading: boolean;
+  shouldResetRefreshing: boolean;
+}
+
+/**
+ * Pure abort-recovery helper for `<RightInspector>` task-trace fetches (FE-R2-P1-3).
+ * When an initial trace fetch for `rootId` is aborted before completing (e.g. quick tab switch away
+ * from「委派协作」before `/api/v1/traces/:root` resolves), resets `loadedTraceRoot` to `null` and
+ * clears `traceLoading` / `traceRefreshing` so switching back retries cleanly instead of sticking
+ * on a skeleton.
+ */
+export function resolveTraceAbortRecovery(
+  input: TraceAbortRecoveryInput,
+): TraceAbortRecoveryResult {
+  const { abortedRootId, loadedTraceRoot, completedTraceRoot, hasActiveReplacementFetch } = input;
+  if (hasActiveReplacementFetch) {
+    return {
+      nextLoadedTraceRoot: loadedTraceRoot,
+      shouldResetLoading: false,
+      shouldResetRefreshing: false,
+    };
+  }
+  const targetRoot = abortedRootId ?? loadedTraceRoot;
+  const completedForTarget = Boolean(targetRoot && completedTraceRoot === targetRoot);
+  if (targetRoot && loadedTraceRoot === targetRoot && !completedForTarget) {
+    return {
+      nextLoadedTraceRoot: null,
+      shouldResetLoading: true,
+      shouldResetRefreshing: true,
+    };
+  }
+  return {
+    nextLoadedTraceRoot: loadedTraceRoot,
+    shouldResetLoading: !completedForTarget,
+    shouldResetRefreshing: true,
+  };
+}
 
 interface CheckpointItem {
   turnIndex: number;
@@ -2417,6 +2469,9 @@ function InspectorChildSessionStream({
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       {turns.map((t) => {
         const parsedUser = t.userEvent ? parseChannelMessage(t.userEvent.text) : null;
+        const cleanedAssistantMarkdown = t.assistantFinal
+          ? extractQuickReplyOptions(t.assistantFinal.finalText).cleanedMarkdown
+          : "";
         return (
           <div
             key={`${sessionId ?? "none"}:${t.turnIndex}`}
@@ -2440,9 +2495,9 @@ function InspectorChildSessionStream({
               <ChildThinkingCompact text={t.thinkingText} durationMs={t.thinkingDurationMs} />
             )}
             <ChildTurnToolsCompact tools={t.tools} />
-            {t.assistantFinal && (
+            {t.assistantFinal && cleanedAssistantMarkdown && (
               <MarkdownRenderer
-                content={t.assistantFinal.finalText}
+                content={cleanedAssistantMarkdown}
                 eventId={`child_${t.assistantFinal.eventId}`}
                 theme={theme}
                 onFileClick={onOpenFile}
@@ -2523,6 +2578,11 @@ function InspectorCollaborationPanel({
     const matched = trace.anomalies.filter((a) => a.botId === selectedBot.botId);
     return matched.length > 0 ? matched : [];
   }, [trace.anomalies, selectedBot]);
+
+  const sankeyFlowTotal = useMemo(
+    () => computeTokenSankeyFlowTotal(trace, metric),
+    [trace, metric],
+  );
 
   const activeTokens = selectedSession?.tokens ?? selectedBot?.tokens ?? trace.summary.tokens;
   const activeCacheHitPct = computeCacheHitPercent(activeTokens.grossInput, activeTokens.cachedInput);
@@ -2695,7 +2755,7 @@ function InspectorCollaborationPanel({
           <div
             style={{
               display: "grid",
-              gridTemplateColumns: "minmax(0, 1.05fr) minmax(0, 1.15fr)",
+              gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 420px), 1fr))",
               gap: 14,
               alignItems: "start",
             }}
@@ -2745,9 +2805,12 @@ function InspectorCollaborationPanel({
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-primary)" }}>
                   Token 成本流向 · {TOKEN_METRIC_LABELS[metric]}
+                  <span style={{ fontSize: 11, fontWeight: 400, color: "var(--text-muted)", marginLeft: 5 }}>
+                    (含模型输出)
+                  </span>
                 </span>
                 <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                  总计 {formatTokenCompact(getTokenMetricValue(trace.summary.tokens, metric))}
+                  总计 {formatTokenCompact(sankeyFlowTotal)}
                 </span>
               </div>
               <TokenFinOpsSankey
@@ -2765,7 +2828,7 @@ function InspectorCollaborationPanel({
             <div
               style={{
                 display: "grid",
-                gridTemplateColumns: "minmax(320px, 0.92fr) minmax(0, 1.35fr)",
+                gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 420px), 1fr))",
                 gap: 14,
                 alignItems: "start",
                 flex: 1,
@@ -3938,6 +4001,9 @@ export function RightInspector({
   const [selectedTraceSessionId, setSelectedTraceSessionId] = useState<string | null>(null);
 
   const loadedTraceRootRef = useRef<string | null>(null);
+  const completedTraceRootRef = useRef<string | null>(null);
+  const rawTraceRef = useRef<TaskTraceResponse | null>(null);
+  rawTraceRef.current = rawTrace;
   const traceAbortRef = useRef<AbortController | null>(null);
   const traceThrottleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastTraceFetchAtRef = useRef<number>(0);
@@ -3956,6 +4022,8 @@ export function RightInspector({
     traceAbortRef.current?.abort();
     traceAbortRef.current = null;
     loadedTraceRootRef.current = null;
+    completedTraceRootRef.current = null;
+    rawTraceRef.current = null;
     setRawTrace(null);
     setTraceError(null);
     setTraceLoading(false);
@@ -3982,6 +4050,8 @@ export function RightInspector({
       void fetchTaskTrace(hubUrl, rootId, { signal: ac.signal })
         .then((res) => {
           if (!ac.signal.aborted && loadedTraceRootRef.current === rootId) {
+            completedTraceRootRef.current = rootId;
+            rawTraceRef.current = res;
             setRawTrace(res);
             setTraceError(null);
           }
@@ -3992,7 +4062,32 @@ export function RightInspector({
           }
         })
         .finally(() => {
-          if (!ac.signal.aborted && loadedTraceRootRef.current === rootId) {
+          if (ac.signal.aborted) {
+            const hasActiveReplacementFetch =
+              traceAbortRef.current !== null && traceAbortRef.current !== ac;
+            if (traceAbortRef.current === ac) {
+              traceAbortRef.current = null;
+            }
+            const completedRoot =
+              completedTraceRootRef.current === rootId ||
+              rawTraceRef.current?.rootSessionId === rootId
+                ? rootId
+                : null;
+            const recovery = resolveTraceAbortRecovery({
+              abortedRootId: rootId,
+              loadedTraceRoot: loadedTraceRootRef.current,
+              completedTraceRoot: completedRoot,
+              hasActiveReplacementFetch,
+            });
+            loadedTraceRootRef.current = recovery.nextLoadedTraceRoot;
+            if (recovery.shouldResetLoading) setTraceLoading(false);
+            if (recovery.shouldResetRefreshing) setTraceRefreshing(false);
+            return;
+          }
+          if (traceAbortRef.current === ac) {
+            traceAbortRef.current = null;
+          }
+          if (loadedTraceRootRef.current === rootId) {
             setTraceLoading(false);
             setTraceRefreshing(false);
           }
@@ -4021,24 +4116,42 @@ export function RightInspector({
     return ids;
   }, [session?.id, traceRootId, chainSessionIdList, aggregatedChildSessions, rawTrace]);
 
-  // Cleanup trace request & timer on unmount or leaving child tab
+  // Cleanup trace request & timer on unmount or leaving child tab (FE-R2-P1-3)
   useEffect(() => {
-    if (activeTab !== "child" || !traceRootId) {
+    const abortAndRecover = () => {
       if (traceThrottleTimerRef.current !== null) {
         clearTimeout(traceThrottleTimerRef.current);
         traceThrottleTimerRef.current = null;
       }
+      const hadInFlight = traceAbortRef.current !== null;
       traceAbortRef.current?.abort();
       traceAbortRef.current = null;
+      const targetRoot = loadedTraceRootRef.current ?? traceRootId;
+      const completedRoot =
+        targetRoot &&
+        (completedTraceRootRef.current === targetRoot ||
+          rawTraceRef.current?.rootSessionId === targetRoot)
+          ? targetRoot
+          : null;
+      if (hadInFlight || (targetRoot && completedRoot !== targetRoot)) {
+        const recovery = resolveTraceAbortRecovery({
+          abortedRootId: targetRoot,
+          loadedTraceRoot: loadedTraceRootRef.current,
+          completedTraceRoot: completedRoot,
+          hasActiveReplacementFetch: false,
+        });
+        loadedTraceRootRef.current = recovery.nextLoadedTraceRoot;
+        if (recovery.shouldResetLoading) setTraceLoading(false);
+        if (recovery.shouldResetRefreshing) setTraceRefreshing(false);
+      }
+    };
+
+    if (activeTab !== "child" || !traceRootId) {
+      abortAndRecover();
       return;
     }
     return () => {
-      if (traceThrottleTimerRef.current !== null) {
-        clearTimeout(traceThrottleTimerRef.current);
-        traceThrottleTimerRef.current = null;
-      }
-      traceAbortRef.current?.abort();
-      traceAbortRef.current = null;
+      abortAndRecover();
     };
   }, [activeTab, traceRootId, hubUrl]);
 

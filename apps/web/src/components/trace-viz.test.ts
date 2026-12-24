@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   fetchObservatory,
@@ -17,8 +18,18 @@ import {
   mergeLiveStepUsageIntoTrace,
   TOKEN_METRIC_LABELS,
 } from "../lib/rollover-chains.js";
-import { computeCollaborationGraphLayout } from "./TaskCollaborationGraph.js";
-import { BOT_VIZ_PALETTE, computeTokenSankeyLayout } from "./TokenFinOpsSankey.js";
+import {
+  COLLAB_EXPANDED_MIN_WIDTH,
+  computeCollaborationGraphLayout,
+  estimateHostHeaderPillRight,
+} from "./TaskCollaborationGraph.js";
+import {
+  BOT_VIZ_PALETTE,
+  computeTokenSankeyFlowTotal,
+  computeTokenSankeyLayout,
+  SANKEY_BUCKET_LABEL_MIN_STEP,
+  SANKEY_BUCKET_MIN_GAP,
+} from "./TokenFinOpsSankey.js";
 
 function makeQuadrant(inputTokens: number, cachedTokens: number, outputTokens: number): TokenQuadrant {
   const grossInput = cachedTokens > inputTokens ? inputTokens + cachedTokens : inputTokens;
@@ -364,49 +375,86 @@ describe("v0.7.2b trace-viz helpers & layout engines", () => {
     expect(getTokenMetricValue(q, "weighted")).toBe(2_878_743);
   });
 
-  it("computeContextWaterLevel classifies normal (<65), warn (65..79), and critical (>=80)", () => {
+  it("computeContextWaterLevel classifies normal (<65), warn (65..79), critical (>=80), and legacy unknown", () => {
     expect(computeContextWaterLevel(0, 200_000)).toEqual({
       pct: 0,
       level: "normal",
       peak: 0,
       window: 200_000,
+      unknown: false,
     });
     expect(computeContextWaterLevel(128_000, 200_000)).toEqual({
       pct: 64,
       level: "normal",
       peak: 128_000,
       window: 200_000,
+      unknown: false,
     });
     expect(computeContextWaterLevel(130_000, 200_000)).toEqual({
       pct: 65,
       level: "warn",
       peak: 130_000,
       window: 200_000,
+      unknown: false,
     });
     expect(computeContextWaterLevel(158_000, 200_000)).toEqual({
       pct: 79,
       level: "warn",
       peak: 158_000,
       window: 200_000,
+      unknown: false,
     });
     expect(computeContextWaterLevel(160_000, 200_000)).toEqual({
       pct: 80,
       level: "critical",
       peak: 160_000,
       window: 200_000,
+      unknown: false,
     });
     expect(computeContextWaterLevel(240_000, 200_000)).toEqual({
       pct: 100,
       level: "critical",
       peak: 240_000,
       window: 200_000,
+      unknown: false,
     });
-    // Graceful null/undefined fallback
+    // Graceful null/undefined fallback (brand-new session with 0 historical tokens -> not unknown)
     expect(computeContextWaterLevel(null, undefined)).toEqual({
       pct: 0,
       level: "normal",
       peak: 0,
       window: 200_000,
+      unknown: false,
+    });
+    // Legacy migrated session with historical totalInputTokens > 0 but no peakContextTokens -> unknown: true
+    expect(
+      computeContextWaterLevel(0, 200_000, { totalInputTokens: 1_250_000, lastTurnInputTokens: 0 }),
+    ).toEqual({
+      pct: 0,
+      level: "normal",
+      peak: 0,
+      window: 200_000,
+      unknown: true,
+    });
+    // Legacy migrated session with lastTurnInputTokens > 0 and null peak -> unknown: true
+    expect(
+      computeContextWaterLevel(null, 200_000, { lastTurnInputTokens: 48_000 }),
+    ).toEqual({
+      pct: 0,
+      level: "normal",
+      peak: 0,
+      window: 200_000,
+      unknown: true,
+    });
+    // Recorded session with positive peak + positive totalInputTokens -> unknown: false
+    expect(
+      computeContextWaterLevel(64_000, 200_000, { totalInputTokens: 1_250_000 }),
+    ).toEqual({
+      pct: 32,
+      level: "normal",
+      peak: 64_000,
+      window: 200_000,
+      unknown: false,
     });
   });
 
@@ -659,5 +707,190 @@ describe("v0.7.2b trace-viz helpers & layout engines", () => {
     } finally {
       g.fetch = prevFetch;
     }
+  });
+
+  it("BE-R2-P1-5: mergeLiveStepUsageIntoTrace ticks Turn 2+ running session from persistedTokens without freezing", () => {
+    const trace = makeSampleTrace();
+    const persisted = makeQuadrant(100_000, 80_000, 2_000);
+    const initialLive = makeQuadrant(5_000, 4_000, 100);
+    const initialCombined = makeQuadrant(105_000, 84_000, 2_100);
+
+    // Hub trace for Turn 2 running session already carries persistedTokens + liveTokens + hasLiveUsage: true
+    const runningSess = trace.bots[1]!.sessions[0]!;
+    runningSess.persistedTokens = persisted;
+    runningSess.liveTokens = initialLive;
+    runningSess.tokens = initialCombined;
+    runningSess.hasLiveUsage = true;
+    runningSess.stepCount = 2;
+    runningSess.peakContextTokens = 90_000;
+    trace.bots[1]!.tokens = initialCombined;
+    trace.bots[1]!.stepCount = 2;
+
+    const makeLive = (inputTokens: number, cachedTokens: number, outputTokens: number, stepIndex: number): Record<string, LiveStepUsage> => ({
+      sess_child_a: {
+        sessionId: "sess_child_a",
+        rootSessionId: "sess_root_1",
+        inputTokens,
+        cachedTokens,
+        uncachedInputTokens: inputTokens - cachedTokens,
+        outputTokens,
+        currentContextTokens: inputTokens,
+        stepIndex,
+        updatedAt: 1_760_000_200_000 + stepIndex * 1000,
+      },
+    });
+
+    // Identical 5k tick returns exact reference (no redundant re-render)
+    const tick1Same = mergeLiveStepUsageIntoTrace(trace, makeLive(5_000, 4_000, 100, 2));
+    expect(tick1Same).toBe(trace);
+    expect(tick1Same.bots[1]!.sessions[0]!.tokens.grossInput).toBe(105_000);
+
+    // Turn 2 live updates 5k -> 12k -> 20k must tick displayed tokens 105k -> 112k -> 120k (never freeze at 105k!)
+    const tick2FromHub = mergeLiveStepUsageIntoTrace(trace, makeLive(12_000, 10_000, 400, 3));
+    const sess2 = tick2FromHub.bots[1]!.sessions[0]!;
+    expect(sess2.persistedTokens).toEqual(persisted);
+    expect(sess2.liveTokens).toEqual(makeQuadrant(12_000, 10_000, 400));
+    expect(sess2.tokens.grossInput).toBe(112_000);
+    expect(sess2.tokens.cachedInput).toBe(90_000);
+    expect(sess2.tokens.uncachedInput).toBe(22_000);
+    expect(sess2.tokens.output).toBe(2_400);
+    expect(tick2FromHub.bots[1]!.tokens.grossInput).toBe(112_000);
+    expect(tick2FromHub.summary.tokens.grossInput).toBe(
+      tick2FromHub.bots.reduce((sum, b) => sum + b.tokens.grossInput, 0),
+    );
+
+    // Chaining subsequent 20k tick on tick2FromHub also ticks cleanly to 120k without double-counting
+    const tick3Chained = mergeLiveStepUsageIntoTrace(tick2FromHub, makeLive(20_000, 16_000, 800, 4));
+    const sess3 = tick3Chained.bots[1]!.sessions[0]!;
+    expect(sess3.persistedTokens).toEqual(persisted);
+    expect(sess3.liveTokens).toEqual(makeQuadrant(20_000, 16_000, 800));
+    expect(sess3.tokens.grossInput).toBe(120_000);
+    expect(sess3.tokens.cachedInput).toBe(96_000);
+    expect(sess3.tokens.uncachedInput).toBe(24_000);
+    expect(sess3.tokens.output).toBe(2_800);
+    expect(tick3Chained.bots[1]!.tokens.grossInput).toBe(120_000);
+    expect(tick3Chained.summary.tokens.grossInput).toBe(
+      tick3Chained.bots.reduce((sum, b) => sum + b.tokens.grossInput, 0),
+    );
+  });
+
+  it("FE-R2-P1-4 & P2 Visual: TokenFinOpsSankey unifies SVG Bot node & chip percentages and enforces >=18px right-column spacing", () => {
+    const trace = makeSampleTrace();
+    // Skew output tokens differently per Bot so input-only share != flow share (reproduces 31% vs 30% & 1.4M vs 1.6M)
+    trace.bots[0]!.tokens = makeQuadrant(4_200_000, 3_780_000, 95_000); // uncached 420k, output 95k
+    trace.bots[1]!.tokens = makeQuadrant(3_800_000, 3_450_000, 62_000); // uncached 350k, output 62k
+    trace.bots[2]!.tokens = makeQuadrant(6_000_000, 5_370_000, 43_000); // uncached 630k, output 43k
+    trace.summary.tokens = {
+      grossInput: trace.bots.reduce((s, b) => s + b.tokens.grossInput, 0),
+      cachedInput: trace.bots.reduce((s, b) => s + b.tokens.cachedInput, 0),
+      uncachedInput: trace.bots.reduce((s, b) => s + b.tokens.uncachedInput, 0),
+      output: trace.bots.reduce((s, b) => s + b.tokens.output, 0),
+      weightedCostUnits: trace.bots.reduce((s, b) => s + b.tokens.weightedCostUnits, 0),
+    };
+
+    for (const metric of ["gross", "uncached", "weighted"] as const) {
+      const layout = computeTokenSankeyLayout(trace, metric);
+      expect(computeTokenSankeyFlowTotal(trace, metric)).toBe(layout.totalValue);
+
+      const rootNode = layout.nodes.find((n) => n.layer === 0);
+      const botNodes = layout.nodes.filter((n) => n.layer === 1);
+      expect(rootNode?.value).toBe(layout.totalValue);
+      expect(botNodes).toHaveLength(trace.bots.length);
+
+      for (const botNode of botNodes) {
+        const chip = layout.botShares.find((s) => s.botId === botNode.botId);
+        expect(chip).toBeDefined();
+        expect(chip!.flowValue).toBe(botNode.value);
+        expect(chip!.value).toBe(botNode.value);
+        expect(chip!.flowShare).toBeCloseTo(botNode.share, 12);
+        expect(chip!.share).toBeCloseTo(botNode.share, 12);
+        // Rounded integer percentage displayed on SVG Bot node and bottom legend chip MUST be 100% identical
+        expect(Math.round(chip!.flowShare * 100)).toBe(Math.round(botNode.share * 100));
+        expect(Math.round(chip!.share * 100)).toBe(Math.round(botNode.share * 100));
+      }
+    }
+
+    // Extreme cache-heavy workload (97% cached, 2% uncached, 1% output): verify >=18px right-column separation
+    const cacheHeavy = makeSampleTrace();
+    cacheHeavy.bots[0]!.tokens = makeQuadrant(10_000_000, 9_800_000, 50_000);
+    cacheHeavy.bots[1]!.tokens = makeQuadrant(5_000_000, 4_900_000, 30_000);
+    cacheHeavy.bots[2]!.tokens = makeQuadrant(5_000_000, 4_900_000, 20_000);
+    const heavyLayout = computeTokenSankeyLayout(cacheHeavy, "gross");
+    const bucketNodes = heavyLayout.nodes.filter((n) => n.layer === 2);
+    expect(bucketNodes.map((b) => b.bucketKey)).toEqual(["cached", "uncached", "output"]);
+
+    for (let i = 1; i < bucketNodes.length; i++) {
+      const prev = bucketNodes[i - 1]!;
+      const curr = bucketNodes[i]!;
+      // Physical bar vertical gap >= 18px
+      expect(curr.y - (prev.y + prev.height)).toBeGreaterThanOrEqual(SANKEY_BUCKET_MIN_GAP);
+      // 2-line label center-to-center step >= 46px (>= 20px whitespace between labels, never 1px touching)
+      expect(curr.labelY - prev.labelY).toBeGreaterThanOrEqual(SANKEY_BUCKET_LABEL_MIN_STEP);
+    }
+  });
+
+  it("FE-R2-P1-2 & P2 Visual: TaskCollaborationGraph stacks cleanly <520px, avoids SVG scaling mismatch, and clears host headers", () => {
+    const trace = makeSampleTrace();
+    // Use realistic host label to verify vertical arc clearance over host header pill
+    trace.bots[1]!.nodeName = "Ubuntu DevBox";
+    trace.bots[2]!.nodeName = "Ubuntu DevBox";
+
+    // Narrow maximized left column (443px < 520px at 1024x680) auto-switches to vertical-stacked layout
+    expect(COLLAB_EXPANDED_MIN_WIDTH).toBe(520);
+    const narrowExpanded = computeCollaborationGraphLayout(trace, "expanded", 443);
+    expect(narrowExpanded.mode).toBe("compact");
+    expect(narrowExpanded.width).toBe(443);
+    expect(narrowExpanded.hosts).toHaveLength(2);
+    expect(narrowExpanded.hosts[0]!.y).toBeLessThan(narrowExpanded.hosts[1]!.y);
+    for (const h of narrowExpanded.hosts) {
+      expect(h.x).toBeGreaterThanOrEqual(0);
+      expect(h.x + h.width).toBeLessThanOrEqual(443);
+    }
+    for (const n of narrowExpanded.nodes) {
+      expect(n.x).toBeGreaterThanOrEqual(0);
+      expect(n.x + n.width).toBeLessThanOrEqual(443);
+    }
+
+    // Verify blue delegation & green report arcs never cross Host 1's header pill band in vertical-stacked layouts
+    const parseCubic = (d: string) => {
+      const m = /^M\s*([-\d.]+)\s+([-\d.]+)\s+C\s*([-\d.]+)\s+([-\d.]+),\s*([-\d.]+)\s+([-\d.]+),\s*([-\d.]+)\s+([-\d.]+)$/.exec(
+        d.trim(),
+      );
+      expect(m).not.toBeNull();
+      return m!.slice(1).map(Number) as [number, number, number, number, number, number, number, number];
+    };
+    const evalCubic = (p0: number, p1: number, p2: number, p3: number, t: number) => {
+      const u = 1 - t;
+      return u * u * u * p0 + 3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t * p3;
+    };
+
+    for (const testWidth of [360, 443]) {
+      const layout = computeCollaborationGraphLayout(trace, "expanded", testWidth);
+      const targetHost = layout.hosts[1]!;
+      const pillRight = estimateHostHeaderPillRight(targetHost);
+      const pillTop = targetHost.y + 4;
+      const pillBottom = targetHost.y + 27;
+
+      for (const edge of layout.edges) {
+        for (const pathStr of [edge.delegationPath, edge.reportPath].filter((p): p is string => Boolean(p))) {
+          const [x0, y0, c1x, c1y, c2x, c2y, x3, y3] = parseCubic(pathStr);
+          for (let step = 0; step <= 40; step++) {
+            const t = step / 40;
+            const px = evalCubic(x0, c1x, c2x, x3, t);
+            const py = evalCubic(y0, c1y, c2y, y3, t);
+            if (py >= pillTop && py <= pillBottom) {
+              expect(px).toBeGreaterThan(pillRight);
+            }
+          }
+        }
+      }
+    }
+
+    // Verify component keeps strict 1:1 SVG-to-HTML coordinates (no maxWidth: "100%" on <svg>) and overflowX: "auto"
+    const source = readFileSync(new URL("./TaskCollaborationGraph.tsx", import.meta.url), "utf8");
+    const svgMatch = /<svg[\s\S]*?<defs>/m.exec(source);
+    expect(svgMatch).not.toBeNull();
+    expect(svgMatch![0]).not.toContain('maxWidth: "100%"');
+    expect(source).toContain('overflowX: "auto"');
   });
 });

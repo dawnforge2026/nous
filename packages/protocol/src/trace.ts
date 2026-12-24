@@ -61,6 +61,8 @@ export const TaskTraceSessionSchema = z.object({
   rolloverReason: z.string().nullable().optional(),
   continuityBrief: z.string().nullable().optional(),
   tokens: TokenQuadrantSchema,
+  persistedTokens: TokenQuadrantSchema.optional(),
+  liveTokens: TokenQuadrantSchema.optional(),
   llmMs: z.number().int().nonnegative(),
   toolMs: z.number().int().nonnegative(),
   approvalWaitMs: z.number().int().nonnegative(),
