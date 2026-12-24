@@ -17,13 +17,18 @@ permissions:
 jobs:
   build-desktop:
     name: Desktop Installer (${{ matrix.label }})
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - label: macos
+          - label: macos-arm64
             os: macos-15-intel
-            rust_targets: aarch64-apple-darwin x86_64-apple-darwin
+            rust_targets: aarch64-apple-darwin
+            bundles: dmg,app
+          - label: macos-x64
+            os: macos-15-intel
+            rust_targets: x86_64-apple-darwin
             bundles: dmg,app
           - label: windows-x64
             os: windows-latest
@@ -79,6 +84,8 @@ jobs:
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
+          CARGO_INCREMENTAL: "0"
+          TAURI_BUNDLER_DMG_IGNORE_CI: "false"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
