@@ -50,6 +50,8 @@ interface BotKnowledgeEditorProps {
   /** When set, opens Bot-scoped knowledge tree & editor. When null, opens Global Knowledge editor (Settings). */
   botId: string | null;
   theme: "light" | "dark";
+  /** Optional callback invoked whenever the unsaved-edits dirty flag changes. */
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 type ViewMode = "edit" | "split" | "preview";
@@ -317,11 +319,18 @@ function formatCommitTime(authoredAt?: string): string {
   return `${m}-${d} ${hh}:${mm}`;
 }
 
-export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorProps) {
+export function BotKnowledgeEditor({
+  hubUrl,
+  botId,
+  theme,
+  onDirtyChange,
+}: BotKnowledgeEditorProps) {
   const confirm = useConfirm();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const loadSeqRef = useRef(0);
+  const botSwitchPromptSeqRef = useRef(0);
 
+  const [activeBotId, setActiveBotId] = useState<string | null>(botId);
   const [containerWidth, setContainerWidth] = useState<number>(960);
   const [tree, setTree] = useState<KnowledgeTreeResponse | null>(null);
   const [treeLoading, setTreeLoading] = useState(true);
@@ -346,10 +355,50 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
   const canSplit = containerWidth >= 880;
   const effectiveViewMode: ViewMode = viewMode === "split" && !canSplit ? "edit" : viewMode;
 
-  const isGlobalMode = !botId;
+  const isGlobalMode = !activeBotId;
   const isReadOnly = Boolean(fileMeta && (!fileMeta.editable || fileMeta.scope === "external"));
   const isDirty = !loadingFile && Boolean(fileMeta) && !isReadOnly && content !== savedContent;
+  const isDirtyRef = useRef(isDirty);
+  isDirtyRef.current = isDirty;
+  const selectedPathRef = useRef(selectedPath);
+  selectedPathRef.current = selectedPath;
   const isEditingGlobalFile = fileMeta?.scope === "global";
+
+  // Notify parent views (BotHubView / SettingsView / App) whenever unsaved-edits state changes
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
+
+  // Guard direct botId / global-mode prop transitions if mounted without a changing key while dirty
+  useEffect(() => {
+    if (botId === activeBotId) return;
+    if (!isDirtyRef.current) {
+      setActiveBotId(botId);
+      setSelectedPath("");
+      return;
+    }
+    const seq = ++botSwitchPromptSeqRef.current;
+    void confirm({
+      title: "放弃未保存的知识库修改？",
+      description: "当前知识文件仍有未提交的修改，切换 Bot 或编辑模式后这些编辑将被清空。",
+      detail: selectedPathRef.current || undefined,
+      confirmLabel: "放弃并切换",
+      cancelLabel: "留在当前文件",
+      variant: "danger",
+    }).then((ok) => {
+      if (seq !== botSwitchPromptSeqRef.current) return;
+      if (ok) {
+        setActiveBotId(botId);
+        setSelectedPath("");
+      }
+    });
+  }, [botId, activeBotId, confirm]);
 
   const canSave = Boolean(
     !saving &&
@@ -378,8 +427,8 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
   const loadTree = useCallback(async () => {
     setTreeLoading(true);
     try {
-      const endpoint = botId
-        ? `/api/v1/bots/${encodeURIComponent(botId)}/knowledge/tree`
+      const endpoint = activeBotId
+        ? `/api/v1/bots/${encodeURIComponent(activeBotId)}/knowledge/tree`
         : "/api/v1/knowledge/tree";
       const res = await hubFetch<KnowledgeTreeResponse>(hubUrl, endpoint);
       setTree(res);
@@ -399,7 +448,7 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
     } finally {
       setTreeLoading(false);
     }
-  }, [hubUrl, botId, isGlobalMode]);
+  }, [hubUrl, activeBotId, isGlobalMode]);
 
   useEffect(() => {
     void loadTree();
@@ -422,8 +471,8 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
       setErrorBanner(null);
       setConfirmGlobalChecked(false);
       try {
-        const endpoint = botId
-          ? `/api/v1/bots/${encodeURIComponent(botId)}/knowledge/file?path=${encodeURIComponent(relPath)}`
+        const endpoint = activeBotId
+          ? `/api/v1/bots/${encodeURIComponent(activeBotId)}/knowledge/file?path=${encodeURIComponent(relPath)}`
           : `/api/v1/knowledge/file?path=${encodeURIComponent(relPath)}`;
         const res = await hubFetch<KnowledgeFileReadResult>(hubUrl, endpoint);
         if (seq !== loadSeqRef.current) return;
@@ -439,7 +488,7 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
         }
       }
     },
-    [hubUrl, botId],
+    [hubUrl, activeBotId],
   );
 
   useEffect(() => {
@@ -471,6 +520,21 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
     [selectedPath, isDirty, confirm],
   );
 
+  const handleOpenNewSkill = useCallback(async () => {
+    if (isDirty) {
+      const ok = await confirm({
+        title: "放弃未保存的修改并新建 Skill？",
+        description: "当前知识文件仍有未提交的修改，新建并打开 Skill 后这些编辑将被清空。",
+        detail: selectedPath,
+        confirmLabel: "继续新建",
+        cancelLabel: "留在当前文件",
+        variant: "danger",
+      });
+      if (!ok) return;
+    }
+    setNewSkillOpen(true);
+  }, [isDirty, selectedPath, confirm]);
+
   const handleSave = useCallback(async () => {
     if (!canSave) {
       if (!loadingFile && fileMeta && isEditingGlobalFile && !confirmGlobalChecked && isDirty) {
@@ -481,8 +545,8 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
     setSaving(true);
     setErrorBanner(null);
     try {
-      const endpoint = botId
-        ? `/api/v1/bots/${encodeURIComponent(botId)}/knowledge/file`
+      const endpoint = activeBotId
+        ? `/api/v1/bots/${encodeURIComponent(activeBotId)}/knowledge/file`
         : "/api/v1/knowledge/file";
       const res = await hubFetch<KnowledgeFileWriteResult>(hubUrl, endpoint, {
         method: "PUT",
@@ -515,7 +579,7 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
     isEditingGlobalFile,
     confirmGlobalChecked,
     isDirty,
-    botId,
+    activeBotId,
     hubUrl,
     selectedPath,
     content,
@@ -553,21 +617,21 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
     }
     const safeName = trimmedSkillSlug;
     const targetRel =
-      botId && tree?.botSlug
+      activeBotId && tree?.botSlug
         ? `bots/${tree.botSlug}/skills/${safeName}/SKILL.md`
         : `global/skills/${safeName}/SKILL.md`;
     const starter = `---\nname: ${safeName}\ndescription: ${newSkillDesc.trim() || `${safeName} skill instructions`}\n---\n\n# ${safeName}\n\n## 使用时机\n\n- 描述何时加载此技能\n\n## 执行步骤\n\n1. \n`;
     setCreatingSkill(true);
     try {
-      const endpoint = botId
-        ? `/api/v1/bots/${encodeURIComponent(botId)}/knowledge/file`
+      const endpoint = activeBotId
+        ? `/api/v1/bots/${encodeURIComponent(activeBotId)}/knowledge/file`
         : "/api/v1/knowledge/file";
       await hubFetch(hubUrl, endpoint, {
         method: "PUT",
         body: JSON.stringify({
           path: targetRel,
           content: starter,
-          confirmGlobal: !botId ? true : undefined,
+          confirmGlobal: !activeBotId ? true : undefined,
         }),
       });
       setNewSkillOpen(false);
@@ -594,8 +658,8 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
     });
     if (!ok) return;
     try {
-      const endpoint = botId
-        ? `/api/v1/bots/${encodeURIComponent(botId)}/knowledge/file?path=${encodeURIComponent(selectedPath)}${isEditingGlobalFile ? "&confirmGlobal=true" : ""}`
+      const endpoint = activeBotId
+        ? `/api/v1/bots/${encodeURIComponent(activeBotId)}/knowledge/file?path=${encodeURIComponent(selectedPath)}${isEditingGlobalFile ? "&confirmGlobal=true" : ""}`
         : `/api/v1/knowledge/file?path=${encodeURIComponent(selectedPath)}&confirmGlobal=true`;
       await hubFetch(hubUrl, endpoint, { method: "DELETE" });
       toast.success(`已删除 ${selectedPath}`);
@@ -779,7 +843,7 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
           <button
             type="button"
             className="ui-btn ui-btn-xs"
-            onClick={() => setNewSkillOpen(true)}
+            onClick={() => void handleOpenNewSkill()}
             title="新建 Skill"
             style={{ flexShrink: 0 }}
           >
@@ -829,7 +893,7 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
                     <button
                       type="button"
                       className="ui-btn ui-btn-ghost ui-btn-xs"
-                      onClick={() => setNewSkillOpen(true)}
+                      onClick={() => void handleOpenNewSkill()}
                       title="新建 Bot 专属 Skill"
                     >
                       <Plus size={12} />
@@ -860,7 +924,7 @@ export function BotKnowledgeEditor({ hubUrl, botId, theme }: BotKnowledgeEditorP
                     <button
                       type="button"
                       className="ui-btn ui-btn-ghost ui-btn-xs"
-                      onClick={() => setNewSkillOpen(true)}
+                      onClick={() => void handleOpenNewSkill()}
                       title="新建全局共享 Skill"
                     >
                       <Plus size={12} />

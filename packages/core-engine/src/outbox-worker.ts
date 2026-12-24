@@ -20,6 +20,8 @@ export interface OutboxWorkerOptions {
   pollIntervalMs?: number;
   baseRetryDelayMs?: number;
   lanes?: OutboxLane[];
+  /** Optional hook invoked when a dead-lettered `git.checkpoint` unlocks a session back to `idle`. */
+  onCheckpointUnlocked?: (sessionId: string) => void;
 }
 
 const DEFAULT_LANES: OutboxLane[] = ["control", "turn", "checkpoint", "channel"];
@@ -37,6 +39,7 @@ export class OutboxWorker {
   private readonly pollIntervalMs: number;
   private readonly baseRetryDelayMs: number;
   private readonly lanes: OutboxLane[];
+  private readonly onCheckpointUnlocked?: (sessionId: string) => void;
 
   constructor(
     private readonly orchestrator: CoreOrchestrator,
@@ -45,6 +48,7 @@ export class OutboxWorker {
     this.pollIntervalMs = opts.pollIntervalMs ?? 50;
     this.baseRetryDelayMs = opts.baseRetryDelayMs ?? 500;
     this.lanes = opts.lanes ?? DEFAULT_LANES;
+    this.onCheckpointUnlocked = opts.onCheckpointUnlocked;
   }
 
   public register(effectType: string, handler: OutboxHandler): void {
@@ -86,13 +90,16 @@ export class OutboxWorker {
           processed++;
           const handler = this.handlers.get(effect.effectType);
           if (!handler) {
-            this.orchestrator.markOutboxFailed(
+            const failRes = this.orchestrator.markOutboxFailed(
               effect.id,
               `No handler registered for effect_type=${effect.effectType}`,
               false,
               1,
               this.baseRetryDelayMs,
             );
+            if (failRes.unlockedCheckpointSessionId) {
+              this.onCheckpointUnlocked?.(failRes.unlockedCheckpointSessionId);
+            }
             return;
           }
           try {
@@ -115,13 +122,16 @@ export class OutboxWorker {
                   ? 3
                   : 5;
             const message = err instanceof Error ? err.message : String(err);
-            this.orchestrator.markOutboxFailed(
+            const failRes = this.orchestrator.markOutboxFailed(
               effect.id,
               message,
               retryable,
               maxAttempts,
               this.baseRetryDelayMs,
             );
+            if (failRes.unlockedCheckpointSessionId) {
+              this.onCheckpointUnlocked?.(failRes.unlockedCheckpointSessionId);
+            }
           }
         }),
       );

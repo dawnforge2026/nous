@@ -610,6 +610,17 @@ export function buildCli(): Command {
           .map((s) => s.trim())
           .filter(Boolean)
       : undefined;
+  const parseTokenBudgetOption = (raw: string): number => {
+    const trimmed = String(raw).trim();
+    if (!trimmed) {
+      throw new Error(`Invalid --token-budget "${raw}": must be a non-negative integer (0 = unlimited).`);
+    }
+    const value = Number(trimmed);
+    if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
+      throw new Error(`Invalid --token-budget "${raw}": must be a non-negative integer (0 = unlimited).`);
+    }
+    return value;
+  };
   botsCmd.command("list").action(async () => {
     const g = program.opts<{ hub: string; json: boolean }>();
     printOut(await hubApi("/api/v1/bots"), g.json);
@@ -629,8 +640,14 @@ export function buildCli(): Command {
     .option("--effort <effort>", "low|medium|high|xhigh", "medium")
     .option("--policy <level>", "L0|L1 (Plan B: L0 read-only; L1 read/write with L2 approval; legacy L2 maps to L1)", "L1")
     .option("--acp-policy <policy>", "auto_l1|strict_ask|bypass (local ACP only; never overrides L0 or Hub L2)")
+    .option(
+      "--token-budget <n>",
+      "Cache-weighted effective root-tree token budget (default 10000000; 0 = unlimited; cached tokens billed at 0.1x)",
+    )
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const tokenBudgetPerRoot =
+        opts.tokenBudget !== undefined ? parseTokenBudgetOption(String(opts.tokenBudget)) : undefined;
       const res = await hubApi("/api/v1/bots", {
         method: "POST",
         body: JSON.stringify({
@@ -651,6 +668,7 @@ export function buildCli(): Command {
           defaultEffort: opts.effort,
           permissionPolicy: opts.policy,
           ...(opts.acpPolicy ? { acpPermissionPolicy: opts.acpPolicy } : {}),
+          ...(tokenBudgetPerRoot !== undefined ? { tokenBudgetPerRoot } : {}),
           homeDir: normalizeRemotePathInput(opts.home),
           enabledSkills: splitCsv(opts.skills),
           skillPacks: splitCsv(opts.skillPacks),
@@ -675,7 +693,10 @@ export function buildCli(): Command {
     .option("--skills <csv>", "Comma-separated enabled skill names (empty string clears)")
     .option("--skill-packs <csv>", "Comma-separated enabled skill pack names (empty string clears)")
     .option("--max-delegation-depth <n>")
-    .option("--token-budget <n>")
+    .option(
+      "--token-budget <n>",
+      "Cache-weighted effective root-tree token budget (default 10000000; 0 = unlimited; cached tokens billed at 0.1x)",
+    )
     .action(async (idOrName: string, opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const patch: Record<string, unknown> = {};
@@ -704,7 +725,7 @@ export function buildCli(): Command {
         patch.maxDelegationDepth = Number(opts.maxDelegationDepth);
       }
       if (opts.tokenBudget !== undefined) {
-        patch.tokenBudgetPerRoot = Number(opts.tokenBudget);
+        patch.tokenBudgetPerRoot = parseTokenBudgetOption(String(opts.tokenBudget));
       }
       const res = await hubApi(`/api/v1/bots/${encodeURIComponent(idOrName)}`, {
         method: "PATCH",
@@ -819,6 +840,11 @@ export function buildCli(): Command {
     .option("--request-id <id>", "Idempotency key")
     .option("--artifact <artifactIds...>", "Hub Artifact IDs to attach to this turn (e.g. images/files)")
     .option("--acp-policy <policy>", "Optional per-turn ACP permission policy (auto_l1|strict_ask|bypass)")
+    .option(
+      "--allow-new-root",
+      "Rotate to a fresh root session when ROOT_TOKEN_BUDGET_EXCEEDED (preserves unconsumed child reports and IM bindings)",
+      false,
+    )
     .option("--sandbox", "Enable OS sandbox for this turn")
     .option("--no-sandbox", "Disable OS sandbox for this turn")
     .action(async (opts, cmd: Command) => {
@@ -837,6 +863,7 @@ export function buildCli(): Command {
             cwd: normalizeRemotePathInput(opts.cwd),
             ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
             ...(opts.acpPolicy ? { acpPermissionPolicy: opts.acpPolicy } : {}),
+            ...(opts.allowNewRoot ? { allowNewRootOnBudgetExceeded: true } : {}),
             ...(explicitSandbox !== undefined ? { useSandbox: explicitSandbox } : {}),
           }),
         }),

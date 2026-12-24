@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
 import { toast } from "sonner";
@@ -41,6 +41,20 @@ import { BotKnowledgeEditor } from "../components/BotKnowledgeEditor.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 
 export type BotHubSubTab = "chats" | "knowledge" | "cron" | "settings";
+
+export const DEFAULT_TOKEN_BUDGET_PER_ROOT = 10_000_000;
+
+/**
+ * Safely parses `tokenBudgetPerRoot` preserving `0` (= unlimited) and rejecting negative/invalid numbers.
+ * Empty string returns `undefined` so unchanged/default behavior is preserved.
+ */
+export function parseTokenBudgetPerRoot(raw: string | number): number | undefined {
+  const trimmed = typeof raw === "string" ? raw.trim() : String(raw);
+  if (trimmed === "") return undefined;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) return undefined;
+  return Math.floor(parsed);
+}
 
 /**
  * Safely parses `maxDelegationDepth` preserving `0` (disables delegation) without
@@ -103,6 +117,7 @@ interface BotHubViewProps {
   theme: "light" | "dark";
   initialTab?: BotHubSubTab;
   onSubTabChange?: (tab: BotHubSubTab) => void;
+  onKnowledgeDirtyChange?: (dirty: boolean) => void;
   onBotDeleted?: () => void;
   onOpenSession: (sessionId: string) => void;
   onCreateSession: (botId: string) => Promise<void>;
@@ -151,12 +166,14 @@ export function BotHubView({
   theme,
   initialTab = "chats",
   onSubTabChange,
+  onKnowledgeDirtyChange,
   onBotDeleted,
   onOpenSession,
   onCreateSession,
   onRefresh,
 }: BotHubViewProps) {
   const confirm = useConfirm();
+  const knowledgeDirtyRef = useRef(false);
 
   const [subTab, setSubTab] = useState<BotHubSubTab>(initialTab);
   const [creatingSession, setCreatingSession] = useState(false);
@@ -187,7 +204,7 @@ export function BotHubView({
   const [tokenBudgetPerRoot, setTokenBudgetPerRoot] = useState(
     bot.tokenBudgetPerRoot !== undefined && bot.tokenBudgetPerRoot !== null
       ? String(bot.tokenBudgetPerRoot)
-      : "",
+      : String(DEFAULT_TOKEN_BUDGET_PER_ROOT),
   );
   const [savingSettings, setSavingSettings] = useState(false);
   const [deletingBot, setDeletingBot] = useState(false);
@@ -241,7 +258,7 @@ export function BotHubView({
     setTokenBudgetPerRoot(
       bot.tokenBudgetPerRoot !== undefined && bot.tokenBudgetPerRoot !== null
         ? String(bot.tokenBudgetPerRoot)
-        : "",
+        : String(DEFAULT_TOKEN_BUDGET_PER_ROOT),
     );
   }, [bot]);
 
@@ -289,7 +306,20 @@ export function BotHubView({
     return list;
   }, [providerCatalog, defaultProvider, defaultModel]);
 
-  function handleChangeSubTab(next: BotHubSubTab) {
+  async function handleChangeSubTab(next: BotHubSubTab) {
+    if (next === subTab) return;
+    if (subTab === "knowledge" && knowledgeDirtyRef.current) {
+      const ok = await confirm({
+        title: "放弃未保存的知识库修改？",
+        description: "当前 Bot 知识文件仍有未提交的编辑，切换标签页后这些编辑将被清空。",
+        confirmLabel: "放弃并切换",
+        cancelLabel: "留在当前页面",
+        variant: "danger",
+      });
+      if (!ok) return;
+      knowledgeDirtyRef.current = false;
+      onKnowledgeDirtyChange?.(false);
+    }
     setSubTab(next);
     onSubTabChange?.(next);
   }
@@ -354,6 +384,13 @@ export function BotHubView({
 
   async function handleSaveSettings(e: React.FormEvent) {
     e.preventDefault();
+    const trimmedBudget = tokenBudgetPerRoot.trim();
+    const parsedBudget = parseTokenBudgetPerRoot(trimmedBudget);
+    if (trimmedBudget !== "" && parsedBudget === undefined) {
+      toast.error("根任务 Token 预算必须为非负整数（填 0 表示无上限）");
+      return;
+    }
+
     setSavingSettings(true);
     try {
       const enabledSkills = enabledSkillsText
@@ -365,13 +402,6 @@ export function BotHubView({
         .map((s) => s.trim())
         .filter(Boolean);
       const parsedDepth = parseMaxDelegationDepth(maxDelegationDepth, 3);
-      const trimmedBudget = tokenBudgetPerRoot.trim();
-      const parsedBudget =
-        trimmedBudget === ""
-          ? undefined
-          : Number.isFinite(Number(trimmedBudget)) && Number(trimmedBudget) > 0
-            ? Math.floor(Number(trimmedBudget))
-            : undefined;
 
       await hubFetch(hubUrl, `/api/v1/bots/${encodeURIComponent(bot.id)}`, {
         method: "PATCH",
@@ -610,7 +640,7 @@ export function BotHubView({
         </div>
 
         {/* Sub-tabs */}
-        <Tabs.Root value={subTab} onValueChange={(v) => handleChangeSubTab(v as BotHubSubTab)}>
+        <Tabs.Root value={subTab} onValueChange={(v) => void handleChangeSubTab(v as BotHubSubTab)}>
           <Tabs.List style={{ display: "flex", gap: 4, marginTop: 12, overflowX: "auto" }}>
             {(
               [
@@ -838,7 +868,16 @@ export function BotHubView({
 
         {subTab === "knowledge" && (
           <div style={{ flex: 1, minHeight: 0, height: "100%" }}>
-            <BotKnowledgeEditor key={bot.id} hubUrl={hubUrl} botId={bot.id} theme={theme} />
+            <BotKnowledgeEditor
+              key={bot.id}
+              hubUrl={hubUrl}
+              botId={bot.id}
+              theme={theme}
+              onDirtyChange={(dirty) => {
+                knowledgeDirtyRef.current = dirty;
+                onKnowledgeDirtyChange?.(dirty);
+              }}
+            />
           </div>
         )}
 
@@ -1253,18 +1292,26 @@ export function BotHubView({
                 </div>
 
                 <div>
-                  <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                    根任务 Token 预算 (tokenBudgetPerRoot)
+                  <label
+                    htmlFor="bot-token-budget-input"
+                    style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}
+                  >
+                    根任务有效 Token 预算 (tokenBudgetPerRoot)
                   </label>
                   <input
+                    id="bot-token-budget-input"
                     type="number"
-                    min={1000}
-                    step={10000}
+                    min={0}
+                    step={100000}
                     className="ui-input mono"
-                    placeholder="例如：500000（留空使用系统默认）"
+                    placeholder="默认 10000000（填 0 表示无上限 / unlimited）"
                     value={tokenBudgetPerRoot}
                     onChange={(e) => setTokenBudgetPerRoot(e.target.value)}
                   />
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4, lineHeight: 1.45 }}>
+                    系统默认 <code className="mono">10000000</code>（缓存命中按 10% 折算）；填{" "}
+                    <code className="mono">0</code> 表示无上限（unlimited）。
+                  </div>
                 </div>
               </div>
             </section>

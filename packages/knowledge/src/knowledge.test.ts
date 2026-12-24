@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -220,7 +220,7 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
 
   it("extracts explicit ## Friction blocks only, deduplicates similar proposals, promotes with Git commit, and supports git revert", async () => {
     const dir = makeRepoDir();
-    const repo = new KnowledgeRepository(dir);
+    const repo = new KnowledgeRepository(dir, { includeDefaultExternalSkills: false });
     await repo.init();
 
     // Ordinary prose mentioning "Friction" without explicit `## Friction` heading MUST NOT trigger
@@ -363,7 +363,10 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
       writeFileSync(join(refsDir, `endpoint_${String(i).padStart(4, "0")}.md`), `# Endpoint ${i}\n`, "utf-8");
     }
 
-    const registry = new KnowledgeRegistry(repoDir, { externalSkillDirs: [extDir] });
+    const registry = new KnowledgeRegistry(repoDir, {
+      externalSkillDirs: [extDir],
+      includeDefaultExternalSkills: false,
+    });
     await registry.init();
 
     const compiled = registry.compileTurnContext();
@@ -394,6 +397,7 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
 
     const cappedRegistry = new KnowledgeRegistry(repoDir, {
       externalSkillDirs: [extDir],
+      includeDefaultExternalSkills: false,
       maxTurnContextBytes: 1200,
     });
     const capped = cappedRegistry.compileTurnContext();
@@ -544,5 +548,150 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
         target,
       }),
     ).rejects.toThrow(/outside|INVALID_KNOWLEDGE_PATH/i);
+  });
+
+  it("PR #19 [BE-P1-6]: unifies default external skill dir across UI tree & runtime loaders, blocks symlink escapes, and isolates knowledge git commits from host hooks", async () => {
+    const repoDir = makeRepoDir("nous-pr19-know");
+    const explicitExtDir = makeRepoDir("nous-pr19-ext-explicit");
+    const defaultAgentsDir = makeRepoDir("nous-pr19-default-agents");
+    const outsideSecretDir = makeRepoDir("nous-pr19-outside-secret");
+
+    mkdirSync(join(defaultAgentsDir, "default-only-skill", "references"), { recursive: true });
+    mkdirSync(join(defaultAgentsDir, "collision-skill"), { recursive: true });
+    mkdirSync(join(explicitExtDir, "collision-skill"), { recursive: true });
+    mkdirSync(outsideSecretDir, { recursive: true });
+
+    writeFileSync(join(outsideSecretDir, "secret.md"), "# Outside Secret\nDO_NOT_LEAK\n", "utf-8");
+    writeFileSync(
+      join(outsideSecretDir, "SKILL.md"),
+      "---\nname: escaped-skill\ndescription: Outside skill that must never load\n---\nSECRET_BODY\n",
+      "utf-8",
+    );
+
+    // Default external skill (simulating ~/.agents/skills)
+    writeFileSync(
+      join(defaultAgentsDir, "default-only-skill", "SKILL.md"),
+      "---\nname: default-only-skill\ndescription: Discovered from default agents dir\n---\n# Default Skill Body\n",
+      "utf-8",
+    );
+    writeFileSync(
+      join(defaultAgentsDir, "default-only-skill", "references", "guide.md"),
+      "# Safe Reference Guide\nAll good.\n",
+      "utf-8",
+    );
+    writeFileSync(
+      join(defaultAgentsDir, "collision-skill", "SKILL.md"),
+      "---\nname: collision-skill\ndescription: Default dir version\n---\nDefault body\n",
+      "utf-8",
+    );
+    writeFileSync(
+      join(explicitExtDir, "collision-skill", "SKILL.md"),
+      "---\nname: collision-skill\ndescription: Explicit dir version wins\n---\nExplicit body\n",
+      "utf-8",
+    );
+
+    // Plant escaping symlinks inside references/ and skills/
+    symlinkSync(
+      outsideSecretDir,
+      join(defaultAgentsDir, "default-only-skill", "references", "escaped-dir"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    symlinkSync(
+      outsideSecretDir,
+      join(defaultAgentsDir, "escaped-skill"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    let createdFileSymlink = false;
+    try {
+      symlinkSync(
+        join(outsideSecretDir, "secret.md"),
+        join(defaultAgentsDir, "default-only-skill", "references", "leak.md"),
+        "file",
+      );
+      createdFileSymlink = true;
+    } catch (err) {
+      if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") {
+        throw err;
+      }
+    }
+
+    const registry = new KnowledgeRegistry(repoDir, {
+      externalSkillDirs: [explicitExtDir],
+      includeDefaultExternalSkills: true,
+      defaultExternalSkillsDir: defaultAgentsDir,
+    });
+    await registry.init();
+
+    // 1. Unified discovery: default-only-skill is visible identically across listKnowledgeTree,
+    //    listSkillIndex, loadSkill, loadSkillReference, and readKnowledgeFile!
+    const tree = registry.listKnowledgeTree();
+    const index = registry.listSkillIndex();
+    expect(tree.externalSkills.map((s) => s.name)).toEqual([
+      "collision-skill/SKILL.md",
+      "default-only-skill/SKILL.md",
+    ]);
+    expect(index.map((s) => s.name)).toEqual(["collision-skill", "default-only-skill"]);
+    expect(index.find((s) => s.name === "collision-skill")?.description).toBe("Explicit dir version wins");
+    expect(tree.externalSkills.find((s) => s.path === "external/collision-skill/SKILL.md")?.description).toBe(
+      "Explicit dir version wins",
+    );
+
+    const loadedDefault = registry.loadSkill("default-only-skill");
+    expect(loadedDefault?.body).toContain("# Default Skill Body");
+    expect(loadedDefault?.references).toEqual(["references/guide.md"]);
+
+    const loadedGuide = registry.loadSkillReference("default-only-skill", "references/guide.md");
+    expect(loadedGuide?.content).toContain("Safe Reference Guide");
+
+    const extRead = await registry.readKnowledgeFile("external/default-only-skill/SKILL.md");
+    expect(extRead.content).toContain("# Default Skill Body");
+
+    // 2. Symlink escapes inside skills/ and references/ are strictly blocked everywhere
+    expect(registry.loadSkill("escaped-skill")).toBeNull();
+    expect(registry.loadSkillReference("default-only-skill", "references/escaped-dir/secret.md")).toBeNull();
+    if (createdFileSymlink) {
+      expect(registry.loadSkillReference("default-only-skill", "references/leak.md")).toBeNull();
+    }
+
+    // Also block symlink escape inside managed bot knowledge repo on readKnowledgeFile
+    const target = { slug: "sec-bot", name: "Sec Bot" };
+    const botRefsDir = join(repoDir, "bots", "sec-bot", "skills", "demo", "references");
+    mkdirSync(botRefsDir, { recursive: true });
+    writeFileSync(
+      join(repoDir, "bots", "sec-bot", "skills", "demo", "SKILL.md"),
+      "---\nname: demo\ndescription: Demo skill\n---\n# Demo\n",
+      "utf-8",
+    );
+    if (createdFileSymlink) {
+      symlinkSync(join(outsideSecretDir, "secret.md"), join(botRefsDir, "escape.md"), "file");
+      await expect(
+        registry.readKnowledgeFile("skills/demo/references/escape.md", { target }),
+      ).rejects.toThrow(/escapes repository root|INVALID_KNOWLEDGE_PATH/i);
+    }
+    // Escaping references/ directory symlink in managed repo is also blocked
+    const botRefsEscapeSkill = join(repoDir, "bots", "sec-bot", "skills", "bad-refs");
+    mkdirSync(botRefsEscapeSkill, { recursive: true });
+    symlinkSync(
+      outsideSecretDir,
+      join(botRefsEscapeSkill, "references"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    await expect(
+      registry.readKnowledgeFile("skills/bad-refs/references/secret.md", { target }),
+    ).rejects.toThrow(/escapes repository root|INVALID_KNOWLEDGE_PATH/i);
+
+    // 3. Internal Knowledge Git commits bypass hooks (-c core.hooksPath=) so failing host/repo hooks never block commits
+    const hooksDir = join(repoDir, ".git", "hooks");
+    mkdirSync(hooksDir, { recursive: true });
+    const preCommitHook = join(hooksDir, "pre-commit");
+    writeFileSync(preCommitHook, "#!/bin/sh\necho 'hook should be bypassed' >&2\nexit 1\n", "utf-8");
+    if (process.platform !== "win32") {
+      chmodSync(preCommitHook, 0o755);
+    }
+    const writeRes = await registry.writeKnowledgeFile("SOUL.md", "# Sec Bot\nHook-safe commit.\n", {
+      target,
+    });
+    expect(writeRes.changed).toBe(true);
+    expect(writeRes.commitOid.length).toBeGreaterThanOrEqual(7);
   });
 });

@@ -184,6 +184,9 @@ function AppShell() {
   const [liveTextBySession, setLiveTextBySession] = useState<Record<string, string>>({});
   const [liveThinkingBySession, setLiveThinkingBySession] = useState<Record<string, string>>({});
   const [eventTick, setEventTick] = useState(0);
+  const [sessionCheckpointTickBySession, setSessionCheckpointTickBySession] = useState<
+    Record<string, number>
+  >({});
   const [updateCheckTick, setUpdateCheckTick] = useState(0);
 
   // Navigation, Sidebar trees & Workbench layout
@@ -196,6 +199,7 @@ function AppShell() {
   const [recentExpanded, setRecentExpanded] = useState(true);
   const [botsExpanded, setBotsExpanded] = useState(true);
   const [projectsExpanded, setProjectsExpanded] = useState(true);
+  const [expandedWorkstreamIds, setExpandedWorkstreamIds] = useState<Record<string, boolean>>({});
   const [expandedBotIds, setExpandedBotIds] = useState<Record<string, boolean>>({});
   const [expandedProjectIds, setExpandedProjectIds] = useState<Record<string, boolean>>({});
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
@@ -239,6 +243,9 @@ function AppShell() {
   const hasInitialRoutedRef = useRef(false);
   const connStateRef = useRef(connState);
   connStateRef.current = connState;
+  const knowledgeDirtyRef = useRef(false);
+  const routeRef = useRef(route);
+  routeRef.current = route;
 
   // Resolve & apply light/dark/system theme + sync OS window titlebar theme (P1-01, P1-05)
   useEffect(() => {
@@ -916,6 +923,12 @@ function AppShell() {
               pendingScopes.add("inbox");
               pendingScopes.add("observatory");
             } else if (kind === "tool_call" || kind === "tool_result" || kind === "checkpoint" || kind === "user_msg" || kind === "steer" || kind === "rollback" || kind === "child_report") {
+              if (sid && (kind === "checkpoint" || kind === "rollback")) {
+                setSessionCheckpointTickBySession((prev) => ({
+                  ...prev,
+                  [sid]: (prev[sid] ?? 0) + 1,
+                }));
+              }
               pendingScopes.add("sessions");
             } else {
               pendingScopes.add("sessions");
@@ -978,7 +991,12 @@ function AppShell() {
         });
         setSavedHubs(updated);
         if (isTauriDesktop() && opts.rememberCredential) {
-          await saveHubCredential(targetUrl, token);
+          const credRes = await saveHubCredential(targetUrl, token);
+          if (!credRes.ok) {
+            toast.error(
+              `已连接 Hub，但保存凭据到系统钥匙串失败：${credRes.error ?? "请检查系统凭据权限或解锁钥匙串"}`,
+            );
+          }
         }
       }
     } catch (err) {
@@ -1048,28 +1066,59 @@ function AppShell() {
   }
 
   async function handleConnectSavedHub(bookmark: SavedHubBookmark) {
+    const targetUrl = bookmark.hubUrl.trim().replace(/\/$/, "");
+    const wasConnected = connStateRef.current === "connected";
     setConnecting(true);
     setConnError(null);
     setHubSwitcherOpen(false);
     try {
       if (isTauriDesktop()) {
-        const savedToken = await loadHubCredential(bookmark.hubUrl);
+        const savedToken = await loadHubCredential(targetUrl);
         if (savedToken) {
           try {
-            await authenticateHubSession(bookmark.hubUrl, savedToken);
+            await authenticateHubSession(targetUrl, savedToken);
           } catch {
             // token may have rotated
           }
         }
       }
-      setHubUrl(bookmark.hubUrl);
-      savePersistedHubUrl(bookmark.hubUrl);
-      setAuthEpoch((n) => n + 1);
-      const status = await refreshAll(bookmark.hubUrl);
+      // Probe connectivity & auth BEFORE overwriting persisted hubUrl or active connection
+      try {
+        await hubFetch<{ authenticated: boolean }>(targetUrl, "/api/v1/auth/status");
+      } catch (err) {
+        if (err instanceof HubApiError && err.status === 401) {
+          const msg = `${bookmark.name} 需要重新认证，请先断开连接或输入新的 API Token`;
+          if (!wasConnected) {
+            setConnState("auth_required");
+            setConnError(err.message || msg);
+          }
+          toast.error(msg);
+          return;
+        }
+        const detail =
+          err instanceof HubApiError
+            ? `Hub 返回 HTTP ${err.status}: ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : `无法访问 ${targetUrl}`;
+        if (!wasConnected) {
+          setConnState("connection_error");
+          setConnError(`${detail}（目标地址：${targetUrl}）`);
+        }
+        toast.error(`无法连接到 ${bookmark.name}：${detail}`);
+        return;
+      }
+
+      const status = await refreshAll(targetUrl);
       if (status === "connected") {
-        setSavedHubs(saveSavedHub({ ...bookmark, lastConnectedAt: Date.now() }));
+        savePersistedHubUrl(targetUrl);
+        setHubUrl(targetUrl);
+        setAuthEpoch((n) => n + 1);
+        setSavedHubs(saveSavedHub({ ...bookmark, hubUrl: targetUrl, lastConnectedAt: Date.now() }));
         if (bookmark.profile) setActiveProfile(bookmark.profile);
         toast.success(`已切换到 ${bookmark.name}`);
+      } else {
+        toast.error(`切换到 ${bookmark.name} 失败，已保留原 Hub 配置`);
       }
     } finally {
       setConnecting(false);
@@ -1188,6 +1237,7 @@ function AppShell() {
   if (connState === "booting") {
     return (
       <div
+        data-tauri-drag-region={isMacOverlay ? "" : undefined}
         style={{
           height: "100%",
           width: "100%",
@@ -1237,11 +1287,38 @@ function AppShell() {
   }
 
   const navigateAndCloseDrawer = (next: MainRoute) => {
-    if (next.kind !== "session") {
-      setHighlightTurnIndex(null);
+    const cur = routeRef.current;
+    const isSameKnowledgeContext =
+      (cur.kind === "bot" &&
+        next.kind === "bot" &&
+        cur.botId === next.botId &&
+        (next.subTab ?? cur.subTab) === "knowledge") ||
+      (cur.kind === "settings" && next.kind === "settings");
+
+    const apply = () => {
+      if (next.kind !== "session") {
+        setHighlightTurnIndex(null);
+      }
+      setRoute(next);
+      setMobileDrawerOpen(false);
+    };
+
+    if (knowledgeDirtyRef.current && !isSameKnowledgeContext) {
+      void confirm({
+        title: "放弃未保存的知识库修改？",
+        description: "知识库编辑器中仍有未提交的编辑，切换页面或切换 Bot 后这些修改将被清空。",
+        confirmLabel: "放弃并切换",
+        cancelLabel: "留在当前页面",
+        variant: "danger",
+      }).then((ok) => {
+        if (!ok) return;
+        knowledgeDirtyRef.current = false;
+        apply();
+      });
+      return;
     }
-    setRoute(next);
-    setMobileDrawerOpen(false);
+
+    apply();
   };
 
   const renderSessionRow = (sess: SessionSummary, opts?: { showBotBadge?: boolean; indent?: number }) => {
@@ -1409,7 +1486,7 @@ function AppShell() {
         className="nous-topbar"
         data-tauri-drag-region={isMacOverlay ? "" : undefined}
         style={{
-          paddingLeft: isMacOverlay && !isMobileViewport ? 74 : 10,
+          paddingLeft: isMacOverlay ? 74 : 10,
           paddingRight: 8,
           gap: 4,
         }}
@@ -1712,35 +1789,135 @@ function AppShell() {
           {workstreamsExpanded && (
             <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
               {activeWorkstreams.map((ws) => {
+                const wsSess = visibleSessions.filter((s) => s.workstreamId === ws.id);
                 const isWsActive = route.kind === "workstream" && route.workstreamId === ws.id;
+                const isActiveSessionWs = route.kind === "session" && activeSession?.workstreamId === ws.id;
+                const isExpanded = expandedWorkstreamIds[ws.id] ?? isActiveSessionWs;
+                const sessionCount = wsSess.length || ws.activeSessionCount;
+
                 return (
-                  <button
-                    key={ws.id}
-                    type="button"
-                    className="sidebar-nav-item"
-                    data-active={isWsActive}
-                    style={{ padding: "6px 8px" }}
-                    onClick={() => navigateAndCloseDrawer({ kind: "workstream", workstreamId: ws.id })}
-                    title={ws.title}
-                  >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-                      <Layers
-                        size={13}
-                        color={isWsActive ? "var(--accent-primary)" : "var(--text-muted)"}
-                        style={{ flexShrink: 0 }}
-                      />
-                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {ws.title}
-                      </span>
-                    </span>
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                      {ws.activeSessionCount > 0 && (
-                        <span className="ui-badge" style={{ padding: "0 5px", fontSize: 10.5 }}>
-                          {ws.activeSessionCount}
-                        </span>
+                  <div key={ws.id}>
+                    <div
+                      className="sidebar-session-row"
+                      data-active={isWsActive}
+                      style={{ alignItems: "center" }}
+                    >
+                      {wsSess.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedWorkstreamIds((prev) => ({ ...prev, [ws.id]: !isExpanded }))
+                          }
+                          aria-label={isExpanded ? `收起 ${ws.title} 阶段会话` : `展开 ${ws.title} 阶段会话`}
+                          style={{
+                            border: "none",
+                            background: "transparent",
+                            padding: "6px 2px 6px 5px",
+                            cursor: "pointer",
+                            color: "var(--text-faint)",
+                            display: "inline-flex",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                        </button>
+                      ) : (
+                        <span style={{ width: 14, flexShrink: 0 }} />
                       )}
-                    </span>
-                  </button>
+                      <button
+                        type="button"
+                        onClick={() => navigateAndCloseDrawer({ kind: "workstream", workstreamId: ws.id })}
+                        title={ws.title}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          border: "none",
+                          background: "transparent",
+                          padding: "6px 8px 6px 3px",
+                          color: isWsActive || isActiveSessionWs ? "var(--accent-primary)" : "var(--text-primary)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 6,
+                          fontSize: 13,
+                          fontWeight: isWsActive ? 600 : isActiveSessionWs ? 550 : 450,
+                          cursor: "pointer",
+                          textAlign: "left",
+                        }}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                          <Layers
+                            size={13}
+                            color={isWsActive || isActiveSessionWs ? "var(--accent-primary)" : "var(--text-muted)"}
+                            style={{ flexShrink: 0 }}
+                          />
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {ws.title}
+                          </span>
+                        </span>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                          {sessionCount > 0 && (
+                            <span className="ui-badge" style={{ padding: "0 5px", fontSize: 10.5 }}>
+                              {sessionCount}
+                            </span>
+                          )}
+                        </span>
+                      </button>
+                    </div>
+
+                    {isExpanded && wsSess.length > 0 && (
+                      <div style={{ paddingLeft: 18, display: "flex", flexDirection: "column", gap: 1, marginTop: 1 }}>
+                        {wsSess.slice(0, 8).map((ss) => {
+                          const active = route.kind === "session" && route.sessionId === ss.id;
+                          const dotClass =
+                            ss.status === "awaiting_approval"
+                              ? "warn"
+                              : ss.status === "running"
+                                ? "running"
+                                : ss.status === "failed" || ss.status === "error"
+                                  ? "danger"
+                                  : "offline";
+                          const botName = botById.get(ss.botId)?.name;
+                          return (
+                            <button
+                              key={ss.id}
+                              type="button"
+                              className="sidebar-nav-item"
+                              data-active={active}
+                              style={{ padding: "5px 8px", fontSize: 12, justifyContent: "space-between", gap: 6 }}
+                              onClick={() => navigateAndCloseDrawer({ kind: "session", sessionId: ss.id })}
+                              title={getSessionDisplayTitle(ss, botName)}
+                            >
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                                <span className={`status-dot ${dotClass}`} style={{ flexShrink: 0 }} />
+                                {ss.stageTag && (
+                                  <span
+                                    className="ui-badge"
+                                    style={{ padding: "0 4px", fontSize: 10, flexShrink: 0 }}
+                                  >
+                                    {ss.stageTag}
+                                  </span>
+                                )}
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                  {getSessionDisplayTitle(ss, botName)}
+                                </span>
+                              </span>
+                            </button>
+                          );
+                        })}
+                        {wsSess.length > 8 && (
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn-ghost ui-btn-xs"
+                            style={{ justifyContent: "flex-start", fontSize: 11, color: "var(--text-muted)" }}
+                            onClick={() => navigateAndCloseDrawer({ kind: "workstream", workstreamId: ws.id })}
+                          >
+                            查看全部 {wsSess.length} 个阶段会话…
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 );
               })}
 
@@ -2081,7 +2258,7 @@ function AppShell() {
               {projects.map((proj) => {
                 const projSess = visibleSessions.filter((s) => s.projectId === proj.id);
                 const isProjActive = route.kind === "project" && route.projectId === proj.id;
-                const isExpanded = expandedProjectIds[proj.id] ?? projSess.length > 0;
+                const isExpanded = expandedProjectIds[proj.id] ?? false;
                 const pNode = nodeById.get(proj.nodeId);
                 const nodeOnline = proj.nodeOnline ?? pNode?.status === "online";
                 const sessionCount = proj.activeSessionCount ?? projSess.length;
@@ -2343,7 +2520,11 @@ function AppShell() {
       {isMobileViewport && (
         <div
           className="nous-topbar"
-          style={{ background: "var(--bg-sidebar)" }}
+          data-tauri-drag-region={isMacOverlay ? "" : undefined}
+          style={{
+            background: "var(--bg-sidebar)",
+            paddingLeft: isMacOverlay ? 76 : undefined,
+          }}
         >
           <button
             type="button"
@@ -2353,6 +2534,7 @@ function AppShell() {
             <Menu size={16} />
             <span style={{ fontWeight: 650 }}>Nous</span>
           </button>
+          <div data-tauri-drag-region={isMacOverlay ? "" : undefined} style={{ flex: 1, alignSelf: "stretch" }} />
           <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
             <button
               type="button"
@@ -2409,15 +2591,16 @@ function AppShell() {
             nodes={nodes}
             projects={projects}
             theme={resolvedTheme}
+            topBarLeftInset={0}
             onOpenSession={(sid: string) => {
               setHighlightTurnIndex(null);
-              setRoute({ kind: "session", sessionId: sid });
+              navigateAndCloseDrawer({ kind: "session", sessionId: sid });
             }}
             onOpenBot={(bid: string) => {
               setLastBotSubTab("chats");
-              setRoute({ kind: "bot", botId: bid, subTab: "chats" });
+              navigateAndCloseDrawer({ kind: "bot", botId: bid, subTab: "chats" });
             }}
-            onOpenProject={(pid: string) => setRoute({ kind: "project", projectId: pid })}
+            onOpenProject={(pid: string) => navigateAndCloseDrawer({ kind: "project", projectId: pid })}
             onOpenInspector={(tab: InspectorTab, ctx?: InspectorOpenContext) => openInspector(tab, ctx)}
             onDeleted={() => {
               setRoute({ kind: "inbox" });
@@ -2449,19 +2632,20 @@ function AppShell() {
             liveThinking={liveThinkingBySession[activeSession.id] ?? ""}
             eventTick={eventTick}
             highlightTurnIndex={highlightTurnIndex}
+            topBarLeftInset={0}
             onClearHighlightTurn={() => setHighlightTurnIndex(null)}
             onOpenBot={(bid: string, subTab?: BotHubSubTab) => {
               const targetTab = subTab ?? "chats";
               setLastBotSubTab(targetTab);
-              setRoute({ kind: "bot", botId: bid, subTab: targetTab });
+              navigateAndCloseDrawer({ kind: "bot", botId: bid, subTab: targetTab });
             }}
             onOpenSession={(sid: string) => {
               setHighlightTurnIndex(null);
-              setRoute({ kind: "session", sessionId: sid });
+              navigateAndCloseDrawer({ kind: "session", sessionId: sid });
             }}
             onOpenWorkstream={(wid: string) => {
               setHighlightTurnIndex(null);
-              setRoute({ kind: "workstream", workstreamId: wid });
+              navigateAndCloseDrawer({ kind: "workstream", workstreamId: wid });
             }}
             onPromoteToWorkstream={(sess: SessionSummary) => {
               setPromoteSessionDraft(sess);
@@ -2516,13 +2700,17 @@ function AppShell() {
                 prev.kind === "bot" ? { ...prev, subTab: nextTab } : prev,
               );
             }}
+            onKnowledgeDirtyChange={(dirty) => {
+              knowledgeDirtyRef.current = dirty;
+            }}
             onBotDeleted={() => {
+              knowledgeDirtyRef.current = false;
               setRoute({ kind: "inbox" });
               void refreshAll();
             }}
             onOpenSession={(sid: string) => {
               setHighlightTurnIndex(null);
-              setRoute({ kind: "session", sessionId: sid });
+              navigateAndCloseDrawer({ kind: "session", sessionId: sid });
             }}
             onCreateSession={handleCreateSessionForBot}
             onRefresh={() => {
@@ -2545,7 +2733,7 @@ function AppShell() {
             sessions={sessions}
             onOpenSession={(sid: string) => {
               setHighlightTurnIndex(null);
-              setRoute({ kind: "session", sessionId: sid });
+              navigateAndCloseDrawer({ kind: "session", sessionId: sid });
             }}
             onOpenInspector={(tab: InspectorTab, ctx?: InspectorOpenContext) => openInspector(tab, ctx)}
             onProjectDeleted={() => {
@@ -2565,7 +2753,7 @@ function AppShell() {
             nodes={nodes}
             projects={projects}
             onOpenTerminalForNode={(nid) => openInspector("terminal", { nodeId: nid })}
-            onOpenProject={(pid) => setRoute({ kind: "project", projectId: pid })}
+            onOpenProject={(pid) => navigateAndCloseDrawer({ kind: "project", projectId: pid })}
             onRefreshNodes={() => void refreshNodes()}
           />
         )}
@@ -2608,6 +2796,9 @@ function AppShell() {
             onRemoveHubBookmark={(id) => setSavedHubs(removeSavedHub(id))}
             onDisconnect={handleDisconnect}
             onCheckUpdates={() => setUpdateCheckTick((t) => t + 1)}
+            onKnowledgeDirtyChange={(dirty) => {
+              knowledgeDirtyRef.current = dirty;
+            }}
           />
         )}
       </div>
@@ -2633,12 +2824,16 @@ function AppShell() {
       nodes={nodes}
       bots={bots}
       eventTick={eventTick}
+      sessionCheckpointTick={
+        activeSession ? (sessionCheckpointTickBySession[activeSession.id] ?? 0) : 0
+      }
+      topBarLeftInset={isMacOverlay && (inspectorMaximized || isMobileViewport) ? 76 : 0}
       childSessions={childSessionsForActive}
       activeChildSessionId={inspectorChildSessionId}
       onSelectChildSession={setInspectorChildSessionId}
       onPromoteChildToMain={(sid) => {
         setHighlightTurnIndex(null);
-        setRoute({ kind: "session", sessionId: sid });
+        navigateAndCloseDrawer({ kind: "session", sessionId: sid });
         setInspectorOpen(false);
       }}
       initialDiffRange={inspectorDiffRange}
@@ -2646,7 +2841,7 @@ function AppShell() {
       initialDiffMode={inspectorDiffMode}
       onEditBotKnowledge={(bid) => {
         setLastBotSubTab("knowledge");
-        setRoute({ kind: "bot", botId: bid, subTab: "knowledge" });
+        navigateAndCloseDrawer({ kind: "bot", botId: bid, subTab: "knowledge" });
         setInspectorOpen(false);
       }}
       onRefresh={() => {
@@ -2656,11 +2851,12 @@ function AppShell() {
     />
   );
 
-  // Persistent slim left rail when desktop sidebar is hidden via Cmd/Ctrl+B (P1-02)
+  // Persistent slim left rail when desktop sidebar is hidden via Cmd/Ctrl+B (P1-02, FE-P0-6: 76px on macOS Overlay clears traffic lights)
   const collapsedSidebarRail = !isMobileViewport && sidebarHidden && !inspectorMaximized && (
     <div
+      data-tauri-drag-region={isMacOverlay ? "" : undefined}
       style={{
-        width: 44,
+        width: isMacOverlay ? 76 : 44,
         flexShrink: 0,
         height: "100%",
         background: "var(--bg-sidebar)",
@@ -2669,12 +2865,15 @@ function AppShell() {
         flexDirection: "column",
         alignItems: "center",
         justifyContent: "space-between",
-        paddingTop: isMacOverlay ? 42 : 10,
+        paddingTop: isMacOverlay ? 0 : 10,
         paddingBottom: 10,
         gap: 8,
       }}
     >
-      <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6 }}>
+      <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6, width: "100%" }}>
+        {isMacOverlay && (
+          <div data-tauri-drag-region="" style={{ height: 42, width: "100%", flexShrink: 0 }} />
+        )}
         <button
           id="sidebar-expand-btn"
           type="button"
@@ -2766,12 +2965,13 @@ function AppShell() {
     >
       <Toaster position="bottom-right" theme={resolvedTheme} richColors />
 
-      {/* Hoisted UpdateBanner OUTSIDE responsive branch so resizing NEVER remounts it (P0-15) */}
+      {/* Hoisted UpdateBanner OUTSIDE responsive branch so resizing NEVER remounts it (P0-15, FE-P0-6 leftInset clearance) */}
       <UpdateBanner
         checkRequestTick={updateCheckTick}
         hubUrl={hubUrl}
         currentVersion={desktopInfo?.tauriVersion}
         updaterEndpoint={desktopInfo?.updaterEndpoint}
+        leftInset={isMacOverlay ? 76 : 0}
       />
 
       {/* Main Workbench Area */}

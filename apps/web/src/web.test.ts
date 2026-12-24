@@ -48,22 +48,33 @@ import {
   formatShortcut,
   inspectorShortcutLabel,
 } from "./lib/platform.js";
+import { saveHubCredential, setAutostartEnabled } from "./lib/tauri-bridge.js";
 import { SKILL_SLUG_RE } from "./components/BotKnowledgeEditor.js";
+import { ConfirmQueueController } from "./components/ConfirmDialog.js";
 import { shouldAutoCollapseDiffFile } from "./components/DiffViewerPanel.js";
-import { isNewerSemver, WEB_APP_VERSION } from "./components/UpdateBanner.js";
-import { describeCronExpression, parseMaxDelegationDepth } from "./views/BotHubView.js";
+import {
+  isNewerSemver,
+  scheduleStartupUpdateCheck,
+  WEB_APP_VERSION,
+} from "./components/UpdateBanner.js";
+import {
+  DEFAULT_TOKEN_BUDGET_PER_ROOT,
+  describeCronExpression,
+  parseMaxDelegationDepth,
+  parseTokenBudgetPerRoot,
+} from "./views/BotHubView.js";
 
 describe("@nous/web cockpit utilities", () => {
   it("compares SemVer release tags accurately for updater notifications", () => {
-    expect(WEB_APP_VERSION).toBe("0.7.0");
-    expect(isNewerSemver("v0.7.1", "0.7.0")).toBe(true);
-    expect(isNewerSemver("0.8.0", "0.7.0")).toBe(true);
+    expect(WEB_APP_VERSION).toBe("0.7.1");
+    expect(isNewerSemver("v0.7.2", "0.7.1")).toBe(true);
+    expect(isNewerSemver("0.8.0", "0.7.1")).toBe(true);
     expect(isNewerSemver("1.0.0", "0.9.9")).toBe(true);
-    expect(isNewerSemver("v0.7.0", "0.7.0")).toBe(false);
-    expect(isNewerSemver("0.6.1", "0.7.0")).toBe(false);
-    expect(isNewerSemver("0.7.0", "0.7.0-rc.1")).toBe(true);
-    expect(isNewerSemver("0.7.0-rc.1", "0.7.0")).toBe(false);
-    expect(isNewerSemver("not-a-version", "0.7.0")).toBe(false);
+    expect(isNewerSemver("v0.7.1", "0.7.1")).toBe(false);
+    expect(isNewerSemver("0.7.0", "0.7.1")).toBe(false);
+    expect(isNewerSemver("0.7.1", "0.7.1-rc.1")).toBe(true);
+    expect(isNewerSemver("0.7.1-rc.1", "0.7.1")).toBe(false);
+    expect(isNewerSemver("not-a-version", "0.7.1")).toBe(false);
   });
 
   it("PR #15 P2-3: coalesces burst WS durable refreshes via createDebouncedScheduler", async () => {
@@ -986,5 +997,237 @@ describe("@nous/web cockpit utilities", () => {
       message: "已驳回知识提案",
     });
   });
+
+  // =========================================================================
+  // PR #19 (v0.7.1) Web & Desktop UX Hardening Regression Tests
+  // =========================================================================
+
+  it("PR #19 FE-P0-3 / FE-P1-5: setAutostartEnabled(false) returns { ok: true, enabled: false } and surfaces errors cleanly (plus saveHubCredential errors)", async () => {
+    const g = globalThis as unknown as {
+      window?: {
+        __TAURI_INTERNALS__?: {
+          invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+        };
+      };
+    };
+    const prevWindow = g.window;
+
+    try {
+      // 1. Non-Tauri environment returns { ok: false }
+      delete g.window;
+      const nonTauri = await setAutostartEnabled(false);
+      expect(nonTauri.ok).toBe(false);
+      expect(nonTauri.enabled).toBe(true);
+      expect(nonTauri.error).toBeTruthy();
+
+      const nonTauriCred = await saveHubCredential("http://127.0.0.1:8787", "tok_test");
+      expect(nonTauriCred.ok).toBe(false);
+      expect(nonTauriCred.error).toBeTruthy();
+
+      // 2. Tauri invoke resolves `false` when disabling autostart -> MUST be { ok: true, enabled: false }
+      g.window = {
+        __TAURI_INTERNALS__: {
+          invoke: async (cmd: string, args?: Record<string, unknown>) => {
+            if (cmd === "set_autostart_enabled") {
+              return Boolean(args?.enabled);
+            }
+            if (cmd === "save_hub_credential") {
+              return true;
+            }
+            throw new Error(`unexpected cmd: ${cmd}`);
+          },
+        },
+      };
+
+      expect(await setAutostartEnabled(false)).toEqual({ ok: true, enabled: false });
+      expect(await setAutostartEnabled(true)).toEqual({ ok: true, enabled: true });
+      expect(await saveHubCredential("http://127.0.0.1:8787", "tok_ok")).toEqual({ ok: true });
+
+      // 3. Tauri invoke rejects with OS permission / keyring error -> { ok: false, error }
+      g.window = {
+        __TAURI_INTERNALS__: {
+          invoke: async (cmd: string) => {
+            if (cmd === "set_autostart_enabled") {
+              throw new Error("Permission denied modifying Login Items");
+            }
+            if (cmd === "save_hub_credential") {
+              throw new Error("OS keyring locked");
+            }
+            return null;
+          },
+        },
+      };
+
+      const errDisable = await setAutostartEnabled(false);
+      expect(errDisable).toEqual({
+        ok: false,
+        enabled: true,
+        error: "Permission denied modifying Login Items",
+      });
+
+      const errEnable = await setAutostartEnabled(true);
+      expect(errEnable).toEqual({
+        ok: false,
+        enabled: false,
+        error: "Permission denied modifying Login Items",
+      });
+
+      const errCred = await saveHubCredential("http://127.0.0.1:8787", "tok_fail");
+      expect(errCred).toEqual({
+        ok: false,
+        error: "OS keyring locked",
+      });
+    } finally {
+      if (prevWindow === undefined) {
+        delete g.window;
+      } else {
+        g.window = prevWindow;
+      }
+    }
+  });
+
+  it("PR #19 FE-P0-5: enforces ZERO `nous-segmented-item active` class mistakes across apps/web/src", () => {
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const walk = (dir: string): string[] => {
+      const files: string[] = [];
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          files.push(...walk(full));
+        } else if (/\.(?:ts|tsx)$/.test(entry.name) && !entry.name.endsWith(".test.ts")) {
+          files.push(full);
+        }
+      }
+      return files;
+    };
+
+    const violations: string[] = [];
+    // Matches either literal `nous-segmented-item active` or template `nous-segmented-item ${... ? "active" : ""}`
+    const badSegmentedRe = /nous-segmented-item[^"\n`]*\bactive\b/;
+    for (const file of walk(srcRoot)) {
+      const stripped = readFileSync(file, "utf8")
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/\/\/.*$/gm, "");
+      if (badSegmentedRe.test(stripped)) {
+        violations.push(file);
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it("PR #19 FE-P1-5: ConfirmDialog queue enforces single-settle idempotency and never swallows queued dialogs", async () => {
+    const ctrl = new ConfirmQueueController<{ title: string }>();
+
+    const p1 = ctrl.enqueue({ title: "Dialog 1" });
+    const p2 = ctrl.enqueue({ title: "Dialog 2" });
+    const p3 = ctrl.enqueue({ title: "Dialog 3" });
+
+    const firstId = ctrl.active!.id;
+    expect(ctrl.active?.options.title).toBe("Dialog 1");
+
+    // First settle dismisses Dialog 1 and advances active to Dialog 2
+    expect(ctrl.settle(false, firstId)).toBe(true);
+    expect(ctrl.active?.options.title).toBe("Dialog 2");
+    const secondId = ctrl.active!.id;
+    expect(secondId).not.toBe(firstId);
+
+    // Duplicate settle with Dialog 1's ID (e.g. Dialog.Close + onOpenChange) MUST be a no-op and MUST NOT swallow Dialog 2!
+    expect(ctrl.settle(false, firstId)).toBe(false);
+    expect(ctrl.settle(true, firstId)).toBe(false);
+    expect(ctrl.active?.options.title).toBe("Dialog 2");
+
+    // Settle Dialog 2 as accepted -> advances to Dialog 3
+    expect(ctrl.settle(true, secondId)).toBe(true);
+    expect(ctrl.active?.options.title).toBe("Dialog 3");
+    const thirdId = ctrl.active!.id;
+
+    // Duplicate settle for Dialog 2 is ignored
+    expect(ctrl.settle(false, secondId)).toBe(false);
+    expect(ctrl.active?.options.title).toBe("Dialog 3");
+
+    // Settle Dialog 3 -> queue empty
+    expect(ctrl.settle(false, thirdId)).toBe(true);
+    expect(ctrl.active).toBeNull();
+    expect(ctrl.settle(false)).toBe(false);
+
+    expect(await Promise.all([p1, p2, p3])).toEqual([false, true, false]);
+  });
+
+  it("PR #19 FE-P1-1: UpdateBanner startup timer survives early cancellation/remount and fires once with latest callback", () => {
+    const alreadyCheckedRef = { current: false };
+    let scheduledFn: (() => void) | null = null;
+    let clearedCount = 0;
+    let activeHandle = 0;
+
+    const fakeSetTimer = (fn: () => void, ms: number) => {
+      expect(ms).toBe(3000);
+      scheduledFn = fn;
+      activeHandle += 1;
+      return activeHandle as unknown as ReturnType<typeof setTimeout>;
+    };
+    const fakeClearTimer = () => {
+      clearedCount += 1;
+      scheduledFn = null;
+    };
+
+    const calls: string[] = [];
+    let currentTag = "initial";
+
+    // Mount 1 (e.g. React StrictMode first effect run) cancelled before 3s fires
+    const cleanup1 = scheduleStartupUpdateCheck({
+      alreadyCheckedRef,
+      trigger: () => calls.push(currentTag),
+      delayMs: 3000,
+      setTimer: fakeSetTimer,
+      clearTimer: fakeClearTimer,
+    });
+    expect(alreadyCheckedRef.current).toBe(false);
+    cleanup1();
+    expect(clearedCount).toBe(1);
+    expect(alreadyCheckedRef.current).toBe(false);
+
+    // Mount 2 (real mount) updates tag before timer fires -> fires once with latest tag
+    currentTag = "settled-desktop-info";
+    const cleanup2 = scheduleStartupUpdateCheck({
+      alreadyCheckedRef,
+      trigger: () => calls.push(currentTag),
+      delayMs: 3000,
+      setTimer: fakeSetTimer,
+      clearTimer: fakeClearTimer,
+    });
+    expect(scheduledFn).not.toBeNull();
+    expect(alreadyCheckedRef.current).toBe(false);
+
+    // Fire timer after 3s
+    scheduledFn!();
+    expect(alreadyCheckedRef.current).toBe(true);
+    expect(calls).toEqual(["settled-desktop-info"]);
+
+    // Subsequent mount/re-schedule after startup check already ran is a no-op
+    scheduledFn = null;
+    scheduleStartupUpdateCheck({
+      alreadyCheckedRef,
+      trigger: () => calls.push("should-not-run"),
+      delayMs: 3000,
+      setTimer: fakeSetTimer,
+      clearTimer: fakeClearTimer,
+    });
+    expect(scheduledFn).toBeNull();
+    expect(calls).toEqual(["settled-desktop-info"]);
+    cleanup2();
+  });
+
+  it("PR #19 FE-P1-5: parseTokenBudgetPerRoot preserves 0 (unlimited), defaults to 10M, and rejects negative/invalid values", () => {
+    expect(DEFAULT_TOKEN_BUDGET_PER_ROOT).toBe(10_000_000);
+    expect(parseTokenBudgetPerRoot("0")).toBe(0);
+    expect(parseTokenBudgetPerRoot(0)).toBe(0);
+    expect(parseTokenBudgetPerRoot("10000000")).toBe(10_000_000);
+    expect(parseTokenBudgetPerRoot("250000.9")).toBe(250_000);
+    expect(parseTokenBudgetPerRoot("")).toBeUndefined();
+    expect(parseTokenBudgetPerRoot("   ")).toBeUndefined();
+    expect(parseTokenBudgetPerRoot("-1")).toBeUndefined();
+    expect(parseTokenBudgetPerRoot("not-a-number")).toBeUndefined();
+  });
 });
+
 

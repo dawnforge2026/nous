@@ -1,5 +1,15 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
@@ -37,11 +47,15 @@ import {
   type LoadedSkillReference,
 } from "./skills-loader.js";
 
-const GIT_AUTHOR_ENV = {
+const GIT_NULL_CONFIG = process.platform === "win32" ? "NUL" : "/dev/null";
+
+const GIT_INTERNAL_ENV: Record<string, string> = {
   GIT_AUTHOR_NAME: "Nous Knowledge",
   GIT_AUTHOR_EMAIL: "knowledge@nous.local",
   GIT_COMMITTER_NAME: "Nous Knowledge",
   GIT_COMMITTER_EMAIL: "knowledge@nous.local",
+  GIT_CONFIG_GLOBAL: GIT_NULL_CONFIG,
+  GIT_CONFIG_NOSYSTEM: "1",
 };
 
 const DEFAULT_SOUL_MD = `# SOUL
@@ -107,6 +121,8 @@ export interface KnowledgeRegistryOptions {
   externalSkillDirs?: string[];
   /** Auto-include `~/.agents/skills` when present (default true). */
   includeDefaultExternalSkills?: boolean;
+  /** Optional override for the default external skills directory (`~/.agents/skills`), mainly for deterministic tests. */
+  defaultExternalSkillsDir?: string;
   /** Soft byte budget for `compileTurnContext().systemPromptSection` (default 32 KB). */
   maxTurnContextBytes?: number;
 }
@@ -222,16 +238,108 @@ export class KnowledgeRegistry {
   public readonly rootDir: string;
   private readonly externalSkillDirs: string[];
   private readonly includeDefaultExternalSkills: boolean;
+  private readonly defaultExternalSkillsDir?: string;
   private readonly maxTurnContextBytes: number;
 
   constructor(rootDir: string, opts: KnowledgeRegistryOptions = {}) {
     this.rootDir = resolve(rootDir);
     this.externalSkillDirs = (opts.externalSkillDirs ?? []).map((d) => resolve(d));
     this.includeDefaultExternalSkills = opts.includeDefaultExternalSkills ?? true;
+    this.defaultExternalSkillsDir = opts.defaultExternalSkillsDir
+      ? resolve(opts.defaultExternalSkillsDir)
+      : undefined;
     this.maxTurnContextBytes = Math.max(
       1024,
       opts.maxTurnContextBytes ?? DEFAULT_TURN_CONTEXT_SOFT_CAP_BYTES,
     );
+  }
+
+  /**
+   * Executes internal Knowledge Git commands isolated from host global/system hooks and GPG signing
+   * so enterprise hooks can never block or stall Knowledge commits or tests.
+   */
+  private runKnowledgeGit(args: string[]) {
+    return runGit(
+      this.rootDir,
+      ["-c", "core.hooksPath=", "-c", "commit.gpgsign=false", ...args],
+      GIT_INTERNAL_ENV,
+    );
+  }
+
+  /**
+   * Single unified external skill directory resolver used identically by `listKnowledgeTree`,
+   * `listSkillIndex`, `loadSkill`, `loadSkillReference`, and `readKnowledgeFile`.
+   */
+  public resolveExternalSkillDirs(): string[] {
+    const dirs: string[] = [];
+    const seen = new Set<string>();
+    for (const dir of this.externalSkillDirs) {
+      const abs = resolve(dir);
+      if (!seen.has(abs)) {
+        seen.add(abs);
+        dirs.push(abs);
+      }
+    }
+    if (this.includeDefaultExternalSkills) {
+      const defaultDir =
+        this.defaultExternalSkillsDir ?? resolve(join(homedir(), ".agents", "skills"));
+      if (existsSync(defaultDir) && !seen.has(defaultDir)) {
+        seen.add(defaultDir);
+        dirs.push(defaultDir);
+      }
+    }
+    return dirs;
+  }
+
+  private assertRealPathContained(absPath: string, rawPath: string): void {
+    let realRoot: string;
+    try {
+      realRoot = realpathSync(this.rootDir);
+    } catch {
+      return;
+    }
+    // Check deepest existing path (file itself if present, else deepest existing ancestor)
+    let cursor = absPath;
+    while (!existsSync(cursor)) {
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+    if (!existsSync(cursor)) return;
+    let realCursor: string;
+    try {
+      realCursor = realpathSync(cursor);
+    } catch {
+      throw new KnowledgeGuardError(
+        "INVALID_KNOWLEDGE_PATH",
+        `Knowledge path "${rawPath}" resolves to an unreadable or broken symlink.`,
+      );
+    }
+    const rel = relative(realRoot, realCursor);
+    if ((cursor === absPath && (!rel || rel === ".")) || rel.startsWith("..") || isAbsolute(rel)) {
+      throw new KnowledgeGuardError(
+        "INVALID_KNOWLEDGE_PATH",
+        `Knowledge path "${rawPath}" escapes repository root via symlink.`,
+      );
+    }
+    try {
+      if (existsSync(absPath) && lstatSync(absPath).isSymbolicLink()) {
+        const realTarget = realpathSync(absPath);
+        const relTarget = relative(realRoot, realTarget);
+        if (!relTarget || relTarget === "." || relTarget.startsWith("..") || isAbsolute(relTarget)) {
+          throw new KnowledgeGuardError(
+            "INVALID_KNOWLEDGE_PATH",
+            `Knowledge path "${rawPath}" escapes repository root via symlink.`,
+          );
+        }
+      }
+    } catch (err) {
+      if (err instanceof KnowledgeGuardError) throw err;
+      throw new KnowledgeGuardError(
+        "INVALID_KNOWLEDGE_PATH",
+        `Knowledge path "${rawPath}" contains an invalid symlink.`,
+      );
+    }
   }
 
   public async init(opts: { soulMd?: string; invariantsMd?: string } = {}): Promise<void> {
@@ -243,7 +351,7 @@ export class KnowledgeRegistry {
 
     const isGitRepo = existsSync(join(this.rootDir, ".git"));
     if (!isGitRepo) {
-      await runGit(this.rootDir, ["init", "-b", "main"], GIT_AUTHOR_ENV);
+      await this.runKnowledgeGit(["init", "-b", "main"]);
     }
 
     const toStage: string[] = [];
@@ -269,14 +377,14 @@ export class KnowledgeRegistry {
 
     if (!isGitRepo || toStage.length > 0) {
       const addList = toStage.length > 0 ? toStage : ["SOUL.md"];
-      await runGit(this.rootDir, ["add", ...addList], GIT_AUTHOR_ENV);
-      const status = (await runGit(this.rootDir, ["status", "--porcelain"])).stdout.trim();
+      await this.runKnowledgeGit(["add", "--", ...addList]);
+      const status = (await this.runKnowledgeGit(["status", "--porcelain"])).stdout.trim();
       if (status) {
-        await runGit(
-          this.rootDir,
-          ["commit", "-m", "chore(knowledge): initialize three-layer knowledge registry"],
-          GIT_AUTHOR_ENV,
-        );
+        await this.runKnowledgeGit([
+          "commit",
+          "-m",
+          "chore(knowledge): initialize three-layer knowledge registry",
+        ]);
       }
     }
   }
@@ -429,10 +537,12 @@ export class KnowledgeRegistry {
   public listSkillIndex(target?: BotKnowledgeTarget): SkillIndexEntry[] {
     const byName = new Map<string, SkillIndexEntry>();
 
-    // Layer 3 (lowest precedence): External read-only skill dirs
-    for (const extDir of this.externalSkillDirs) {
+    // Layer 3 (lowest precedence): External read-only skill dirs (explicit dirs take precedence over default)
+    for (const extDir of this.resolveExternalSkillDirs()) {
       for (const entry of listSkillsInDir(extDir, "external", "external")) {
-        byName.set(entry.name, entry);
+        if (!byName.has(entry.name)) {
+          byName.set(entry.name, entry);
+        }
       }
     }
 
@@ -491,7 +601,7 @@ export class KnowledgeRegistry {
     const globalLegacy = loadSkillFromDir(join(this.rootDir, "skills"), skillName, "global");
     if (globalLegacy) return globalLegacy;
 
-    for (const extDir of this.externalSkillDirs) {
+    for (const extDir of this.resolveExternalSkillDirs()) {
       const extSkill = loadSkillFromDir(extDir, skillName, "external");
       if (extSkill) return extSkill;
     }
@@ -684,17 +794,17 @@ export class KnowledgeRegistry {
       }
     }
 
-    await runGit(this.rootDir, ["add", "--", ...filesToStage], GIT_AUTHOR_ENV);
-    const status = (await runGit(this.rootDir, ["status", "--porcelain"])).stdout.trim();
+    await this.runKnowledgeGit(["add", "--", ...filesToStage]);
+    const status = (await this.runKnowledgeGit(["status", "--porcelain"])).stdout.trim();
     if (status) {
-      await runGit(
-        this.rootDir,
-        ["commit", "-m", `knowledge(${draft.kind}): apply draft ${draft.id} (${draft.title})`],
-        GIT_AUTHOR_ENV,
-      );
+      await this.runKnowledgeGit([
+        "commit",
+        "-m",
+        `knowledge(${draft.kind}): apply draft ${draft.id} (${draft.title})`,
+      ]);
     }
 
-    const commitOid = (await runGit(this.rootDir, ["rev-parse", "HEAD"])).stdout.trim();
+    const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
     return { filePath, relativePath, commitOid, ...(botBlueprint ? { botBlueprint } : {}) };
   }
 
@@ -703,12 +813,12 @@ export class KnowledgeRegistry {
     if (!/^[0-9a-f]{7,40}$/i.test(clean)) {
       throw new KnowledgeGuardError("INVALID_KNOWLEDGE_PATH", `Invalid commit SHA: "${commitOid}"`);
     }
-    await runGit(this.rootDir, ["revert", "--no-edit", clean], GIT_AUTHOR_ENV);
-    return (await runGit(this.rootDir, ["rev-parse", "HEAD"])).stdout.trim();
+    await this.runKnowledgeGit(["revert", "--no-edit", clean]);
+    return (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
   }
 
   public async logCommits(limit = 10): Promise<Array<{ oid: string; subject: string }>> {
-    const { stdout } = await runGit(this.rootDir, ["log", `-${limit}`, "--format=%H %s"]);
+    const { stdout } = await this.runKnowledgeGit(["log", `-${limit}`, "--format=%H %s"]);
     return stdout
       .split(/\r?\n/)
       .filter(Boolean)
@@ -823,61 +933,96 @@ export class KnowledgeRegistry {
 
   private collectSkillFiles(baseDir: string, relPrefix: string, scope: KnowledgeFileScope): KnowledgeFileNode[] {
     if (!existsSync(baseDir)) return [];
+    let realRoot: string;
+    let realBaseDir: string;
+    try {
+      realRoot = realpathSync(this.rootDir);
+      realBaseDir = realpathSync(baseDir);
+    } catch {
+      return [];
+    }
+    const baseRel = relative(realRoot, realBaseDir);
+    if (!baseRel || baseRel === "." || baseRel.startsWith("..") || isAbsolute(baseRel)) {
+      return [];
+    }
+
+    const isInside = (parentReal: string, candidate: string): string | null => {
+      try {
+        const realCand = realpathSync(candidate);
+        const rel = relative(parentReal, realCand);
+        if (!rel || rel === "." || rel.startsWith("..") || isAbsolute(rel)) return null;
+        return realCand;
+      } catch {
+        return null;
+      }
+    };
+
     const nodes: KnowledgeFileNode[] = [];
     for (const entry of readdirSync(baseDir, { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+      if (entry.name.startsWith(".")) continue;
       if (!SAFE_BOT_SLUG_RE.test(entry.name)) continue;
       const skillDir = join(baseDir, entry.name);
+      const realSkillDir = isInside(realBaseDir, skillDir);
+      if (!realSkillDir) continue;
+      try {
+        if (!statSync(realSkillDir).isDirectory()) continue;
+      } catch {
+        continue;
+      }
       const skillMd = join(skillDir, "SKILL.md");
-      if (existsSync(skillMd)) {
-        const st = statSync(skillMd);
-        nodes.push({
-          path: `${relPrefix}/${entry.name}/SKILL.md`,
-          name: `${entry.name}/SKILL.md`,
-          kind: "skill",
-          scope,
-          exists: true,
-          editable: true,
-          deletable: true,
-          byteSize: st.size,
-        });
+      const realSkillMd = isInside(realSkillDir, skillMd);
+      if (realSkillMd) {
+        try {
+          const st = statSync(realSkillMd);
+          if (st.isFile()) {
+            nodes.push({
+              path: `${relPrefix}/${entry.name}/SKILL.md`,
+              name: `${entry.name}/SKILL.md`,
+              kind: "skill",
+              scope,
+              exists: true,
+              editable: true,
+              deletable: true,
+              byteSize: st.size,
+            });
+          }
+        } catch {
+          // ignore
+        }
       }
       const refsDir = join(skillDir, "references");
-      if (existsSync(refsDir)) {
+      const realRefsDir = isInside(realSkillDir, refsDir);
+      if (realRefsDir) {
         for (const refEnt of readdirSync(refsDir, { withFileTypes: true })) {
-          if (!refEnt.isFile() || refEnt.name.startsWith(".") || !refEnt.name.endsWith(".md")) continue;
+          if (refEnt.name.startsWith(".") || !refEnt.name.endsWith(".md")) continue;
           const refPath = join(refsDir, refEnt.name);
-          const st = statSync(refPath);
-          nodes.push({
-            path: `${relPrefix}/${entry.name}/references/${refEnt.name}`,
-            name: `${entry.name}/references/${refEnt.name}`,
-            kind: "reference",
-            scope,
-            exists: true,
-            editable: true,
-            deletable: true,
-            byteSize: st.size,
-          });
+          const realRefPath = isInside(realRefsDir, refPath);
+          if (!realRefPath) continue;
+          try {
+            const st = statSync(realRefPath);
+            if (!st.isFile()) continue;
+            nodes.push({
+              path: `${relPrefix}/${entry.name}/references/${refEnt.name}`,
+              name: `${entry.name}/references/${refEnt.name}`,
+              kind: "reference",
+              scope,
+              exists: true,
+              editable: true,
+              deletable: true,
+              byteSize: st.size,
+            });
+          } catch {
+            // ignore
+          }
         }
       }
     }
     return nodes.sort((a, b) => a.path.localeCompare(b.path));
   }
 
-  private getTreeExternalSkillDirs(): string[] {
-    const dirs = [...this.externalSkillDirs];
-    if (this.includeDefaultExternalSkills) {
-      const defaultAgentsSkills = resolve(join(homedir(), ".agents", "skills"));
-      if (existsSync(defaultAgentsSkills) && !dirs.includes(defaultAgentsSkills)) {
-        dirs.push(defaultAgentsSkills);
-      }
-    }
-    return dirs;
-  }
-
   private collectExternalSkillNodes(): KnowledgeFileNode[] {
     const byName = new Map<string, KnowledgeFileNode>();
-    for (const extDir of this.getTreeExternalSkillDirs()) {
+    for (const extDir of this.resolveExternalSkillDirs()) {
       if (!existsSync(extDir)) continue;
       for (const entry of listSkillsInDir(extDir, "external", "external")) {
         if (!SKILL_SLUG_REGEX.test(entry.name) || byName.has(entry.name)) continue;
@@ -1005,7 +1150,7 @@ export class KnowledgeRegistry {
   private async logFileCommits(relPath: string, limit = 5): Promise<KnowledgeCommitSummary[]> {
     if (!existsSync(join(this.rootDir, ".git"))) return [];
     try {
-      const { stdout } = await runGit(this.rootDir, [
+      const { stdout } = await this.runKnowledgeGit([
         "log",
         `-${limit}`,
         "--format=%H%x1f%h%x1f%aI%x1f%s",
@@ -1031,7 +1176,7 @@ export class KnowledgeRegistry {
   ): Promise<KnowledgeFileReadResult> {
     const extSkillName = this.parseExternalSkillPath(rawPath);
     if (extSkillName) {
-      for (const extDir of this.getTreeExternalSkillDirs()) {
+      for (const extDir of this.resolveExternalSkillDirs()) {
         const loaded = loadSkillFromDir(extDir, extSkillName, "external");
         if (loaded) {
           return {
@@ -1053,6 +1198,7 @@ export class KnowledgeRegistry {
     }
 
     const resolved = this.normalizeAndValidateKnowledgePath(rawPath, opts?.target);
+    this.assertRealPathContained(resolved.absPath, rawPath);
     const exists = existsSync(resolved.absPath);
     let content = "";
     if (exists) {
@@ -1088,6 +1234,7 @@ export class KnowledgeRegistry {
     }
 
     const resolved = this.normalizeAndValidateKnowledgePath(rawPath, opts?.target);
+    this.assertRealPathContained(resolved.absPath, rawPath);
     if (resolved.scope === "global" && !opts?.confirmGlobal) {
       throw new KnowledgeGuardError(
         "GLOBAL_EDIT_CONFIRM_REQUIRED",
@@ -1104,23 +1251,24 @@ export class KnowledgeRegistry {
 
     const normalizedContent = content.endsWith("\n") ? content : `${content}\n`;
     mkdirSync(dirname(resolved.absPath), { recursive: true });
+    this.assertRealPathContained(resolved.absPath, rawPath);
     writeFileSync(resolved.absPath, normalizedContent, "utf-8");
 
     if (!existsSync(join(this.rootDir, ".git"))) {
       await this.init();
     }
 
-    await runGit(this.rootDir, ["add", "--", resolved.relPath], GIT_AUTHOR_ENV);
-    const status = (await runGit(this.rootDir, ["status", "--porcelain", "--", resolved.relPath])).stdout.trim();
+    await this.runKnowledgeGit(["add", "--", resolved.relPath]);
+    const status = (await this.runKnowledgeGit(["status", "--porcelain", "--", resolved.relPath])).stdout.trim();
     const changed = status.length > 0;
     if (changed) {
       const msg =
         opts?.commitMessage?.trim() ||
         `knowledge(${resolved.scope}): update ${resolved.relPath}`;
-      await runGit(this.rootDir, ["commit", "-m", msg, "--", resolved.relPath], GIT_AUTHOR_ENV);
+      await this.runKnowledgeGit(["commit", "-m", msg, "--", resolved.relPath]);
     }
 
-    const commitOid = (await runGit(this.rootDir, ["rev-parse", "HEAD"])).stdout.trim();
+    const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
     return {
       path: resolved.relPath,
       commitOid,
@@ -1141,6 +1289,7 @@ export class KnowledgeRegistry {
     }
 
     const resolved = this.normalizeAndValidateKnowledgePath(rawPath, opts?.target);
+    this.assertRealPathContained(resolved.absPath, rawPath);
     if (!resolved.deletable) {
       throw new KnowledgeGuardError(
         "PROTECTED_KNOWLEDGE_FILE",
@@ -1171,17 +1320,19 @@ export class KnowledgeRegistry {
       // ignore non-empty dir
     }
 
-    await runGit(this.rootDir, ["add", "-A", "--", resolved.relPath], GIT_AUTHOR_ENV);
-    const status = (await runGit(this.rootDir, ["status", "--porcelain", "--", resolved.relPath])).stdout.trim();
+    await this.runKnowledgeGit(["add", "-A", "--", resolved.relPath]);
+    const status = (await this.runKnowledgeGit(["status", "--porcelain", "--", resolved.relPath])).stdout.trim();
     if (status) {
-      await runGit(
-        this.rootDir,
-        ["commit", "-m", `knowledge(${resolved.scope}): delete ${resolved.relPath}`, "--", resolved.relPath],
-        GIT_AUTHOR_ENV,
-      );
+      await this.runKnowledgeGit([
+        "commit",
+        "-m",
+        `knowledge(${resolved.scope}): delete ${resolved.relPath}`,
+        "--",
+        resolved.relPath,
+      ]);
     }
 
-    const commitOid = (await runGit(this.rootDir, ["rev-parse", "HEAD"])).stdout.trim();
+    const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
     return { path: resolved.relPath, commitOid, deleted: true };
   }
 }

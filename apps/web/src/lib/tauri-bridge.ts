@@ -150,23 +150,37 @@ export async function openExternalUrl(url: string): Promise<boolean> {
   return false;
 }
 
+export interface SaveHubCredentialResult {
+  ok: boolean;
+  error?: string;
+}
+
 /**
  * Stores a Hub API token in the OS native credential store (Keychain / Credential Manager / Secret Service).
- * Returns `false` on Web or if the OS keyring is unavailable (e.g. headless Linux).
+ * Returns `{ ok: true }` on success or `{ ok: false, error }` on validation, non-Tauri, or OS keyring failure.
  */
-export async function saveHubCredential(hubUrl: string, token: string): Promise<boolean> {
+export async function saveHubCredential(hubUrl: string, token: string): Promise<SaveHubCredentialResult> {
   const internals = getTauriInternals();
-  if (!internals?.invoke) return false;
+  if (!internals?.invoke) {
+    return { ok: false, error: "当前环境不支持操作系统凭据存储" };
+  }
   const normalizedUrl = hubUrl.trim();
   const normalizedToken = token.trim();
-  if (!normalizedUrl || !normalizedToken) return false;
+  if (!normalizedUrl || !normalizedToken) {
+    return { ok: false, error: "Hub 地址与 API Token 不能为空" };
+  }
   try {
-    return await internals.invoke<boolean>("save_hub_credential", {
+    const saved = await internals.invoke<boolean>("save_hub_credential", {
       hubUrl: normalizedUrl,
       token: normalizedToken,
     });
-  } catch {
-    return false;
+    if (!saved) {
+      return { ok: false, error: "写入系统钥匙串未返回确认结果，请检查系统凭据权限" };
+    }
+    return { ok: true };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err ?? "写入系统钥匙串失败");
+    return { ok: false, error };
   }
 }
 
@@ -279,16 +293,27 @@ export async function getAutostartEnabled(): Promise<boolean> {
   }
 }
 
+export interface AutostartToggleResult {
+  ok: boolean;
+  enabled: boolean;
+  error?: string;
+}
+
 /**
- * Enables or disables launch-at-login autostart on Tauri desktop, returning the resulting state.
+ * Enables or disables launch-at-login autostart on Tauri desktop, returning `{ ok, enabled, error }`.
+ * Resolves `{ ok: true, enabled: false }` when disabling succeeds cleanly (never misinterprets `false` as failure).
  */
-export async function setAutostartEnabled(enabled: boolean): Promise<boolean> {
+export async function setAutostartEnabled(enabled: boolean): Promise<AutostartToggleResult> {
   const internals = getTauriInternals();
-  if (!internals?.invoke) return false;
+  if (!internals?.invoke) {
+    return { ok: false, enabled: !enabled, error: "当前不在桌面客户端环境中" };
+  }
   try {
-    return await internals.invoke<boolean>("set_autostart_enabled", { enabled });
-  } catch {
-    return false;
+    const result = await internals.invoke<boolean>("set_autostart_enabled", { enabled });
+    return { ok: true, enabled: Boolean(result) };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err ?? "无法更改开机自启设置");
+    return { ok: false, enabled: !enabled, error };
   }
 }
 

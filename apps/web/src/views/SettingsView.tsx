@@ -47,6 +47,7 @@ export interface SettingsViewProps {
   onRemoveHubBookmark: (idOrUrl: string) => void;
   onDisconnect: () => Promise<void>;
   onCheckUpdates: () => void;
+  onKnowledgeDirtyChange?: (dirty: boolean) => void;
 }
 
 export function SettingsView({
@@ -65,6 +66,7 @@ export function SettingsView({
   onRemoveHubBookmark,
   onDisconnect,
   onCheckUpdates,
+  onKnowledgeDirtyChange,
 }: SettingsViewProps) {
   const confirm = useConfirm();
   const [urlDraft, setUrlDraft] = useState(hubUrl);
@@ -140,12 +142,15 @@ export function SettingsView({
     setAutostartBusy(true);
     try {
       const next = !autostart;
-      const ok = await setAutostartEnabled(next);
-      if (ok) {
-        setAutostart(next);
+      const res = await setAutostartEnabled(next);
+      if (res.ok && res.enabled === next) {
+        setAutostart(res.enabled);
         toast.success(next ? "已开启开机自启动" : "已关闭开机自启动");
       } else {
-        toast.error("无法更改开机自启设置，请检查系统权限");
+        if (res.ok) {
+          setAutostart(res.enabled);
+        }
+        toast.error(res.error || "无法更改开机自启设置，请检查系统权限");
       }
     } finally {
       setAutostartBusy(false);
@@ -464,7 +469,12 @@ export function SettingsView({
             此区域的规则会注入所有 Bot 的系统提示词，保存前需显式勾选二次确认，并通过 Secret Guard 与硬容量校验后自动提交 Git。
           </div>
           <div style={{ height: 480 }}>
-            <BotKnowledgeEditor hubUrl={hubUrl} botId={null} theme={resolvedTheme} />
+            <BotKnowledgeEditor
+              hubUrl={hubUrl}
+              botId={null}
+              theme={resolvedTheme}
+              onDirtyChange={onKnowledgeDirtyChange}
+            />
           </div>
         </section>
       </div>

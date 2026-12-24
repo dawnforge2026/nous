@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS bots (
   default_effort        TEXT NOT NULL DEFAULT 'medium',
   permission_policy     TEXT NOT NULL DEFAULT 'L1' CHECK(permission_policy IN ('L0', 'L1', 'L2')),
   max_delegation_depth  INTEGER NOT NULL DEFAULT 3,
-  token_budget_per_root INTEGER NOT NULL DEFAULT 2000000,
+  token_budget_per_root INTEGER NOT NULL DEFAULT 10000000,
   home_dir              TEXT NOT NULL,
   enabled_skills        TEXT NOT NULL DEFAULT '[]',
   config_json           TEXT NOT NULL DEFAULT '{}',

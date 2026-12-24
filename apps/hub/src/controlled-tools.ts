@@ -6,6 +6,8 @@ export interface ControlledToolExecutionContext {
   sessionId: string;
   approvalId?: string;
   permissionLevel: PermissionLevel;
+  /** True when the caller session's effective permission is locked to L0 read-only. */
+  isReadOnlyL0: boolean;
 }
 
 export type ControlledToolHandler = (
@@ -17,6 +19,7 @@ interface RegisteredTool {
   spec: ControlledToolSpec;
   handler: ControlledToolHandler;
   summarize?: (args: Record<string, unknown>) => { summary: string; commandPreview?: string };
+  resolveLevel?: (args: Record<string, unknown>) => PermissionLevel;
 }
 
 interface PendingHubApproval {
@@ -73,14 +76,34 @@ export class ControlledToolGateway {
       pending.resolve("reject");
     }
     this.pendingApprovals.clear();
+    this.sessionAllowedL2.clear();
+  }
+
+  /**
+   * Releases per-session cached L2 allow_session entries and rejects any pending Hub approvals
+   * belonging to a deleted or closed session.
+   */
+  public clearSessionState(sessionId: string): void {
+    const prefix = `${sessionId}:`;
+    for (const key of [...this.sessionAllowedL2]) {
+      if (key.startsWith(prefix)) {
+        this.sessionAllowedL2.delete(key);
+      }
+    }
+    for (const pending of [...this.pendingApprovals.values()]) {
+      if (pending.sessionId === sessionId) {
+        this.settlePendingApproval(pending.approvalId, "reject");
+      }
+    }
   }
 
   public registerTool(
     spec: ControlledToolSpec,
     handler: ControlledToolHandler,
     summarize?: (args: Record<string, unknown>) => { summary: string; commandPreview?: string },
+    opts?: { resolveLevel?: (args: Record<string, unknown>) => PermissionLevel },
   ): void {
-    this.tools.set(spec.name, { spec, handler, summarize });
+    this.tools.set(spec.name, { spec, handler, summarize, resolveLevel: opts?.resolveLevel });
   }
 
   public listTools(): ControlledToolSpec[] {
@@ -129,18 +152,19 @@ export class ControlledToolGateway {
     }
 
     const sessionPerm = this.orchestrator.getSessionEffectivePermission(sessionId);
+    const effectiveLevel = registered.resolveLevel?.(args) ?? registered.spec.level;
 
     // Hard L0 ceiling (e.g., non-owner group messages) CANNOT invoke L1 or L2 tools
-    if (sessionPerm === "L0" && PERM_RANK[registered.spec.level] > 0) {
+    if (sessionPerm === "L0" && PERM_RANK[effectiveLevel] > 0) {
       return {
         ok: false,
-        error: `FORBIDDEN_BY_L0_POLICY: Tool "${toolName}" (${registered.spec.level}) is blocked in L0 read-only session`,
+        error: `FORBIDDEN_BY_L0_POLICY: Tool "${toolName}" (${effectiveLevel}) is blocked in L0 read-only session`,
       };
     }
 
     let approvalId: string | undefined;
 
-    if (registered.spec.level === "L2") {
+    if (effectiveLevel === "L2") {
       const sessionKey = `${sessionId}:${toolName}`;
       if (!this.sessionAllowedL2.has(sessionKey)) {
         approvalId = `hub_appr_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
@@ -196,6 +220,7 @@ export class ControlledToolGateway {
         sessionId,
         approvalId,
         permissionLevel: sessionPerm,
+        isReadOnlyL0: sessionPerm === "L0",
       });
       return { ok: true, result, approvalId };
     } catch (err) {

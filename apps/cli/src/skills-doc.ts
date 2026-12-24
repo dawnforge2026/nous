@@ -1,4 +1,4 @@
-export const CLI_VERSION = "0.7.0";
+export const CLI_VERSION = "0.7.1";
 
 export const CLI_SKILLS_MANUAL = `# Nous Agent OS CLI Skill Manual (v${CLI_VERSION})
 
@@ -25,17 +25,18 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 
 - \`nous inbox --json\` — Unified Needs You inbox (pending L2 approvals, proposed knowledge drafts with source Bot, offline nodes, failed jobs).
 - \`nous nodes list --json\` / \`nous nodes repos --node <nodeId> [--depth 2] --json\` / \`nous nodes enroll-token [--ttl 900] [--max-uses 1] --json\` / \`nous bots list --json\`
-- \`nous bots create --name dev --node node-local --provider codex-acp --model gpt-5.4 --home ~/.nous/bots/dev [--description "<role>"] [--default-project <projectId>] [--policy L0|L1] [--acp-policy auto_l1|strict_ask|bypass] --json\`
-- \`nous bots update <idOrName> [--description "<role>"] [--default-project <projectId|clear>] [--model <model>] [--effort <effort>] [--node <nodeId>] [--policy L0|L1] [--acp-policy auto_l1|strict_ask|bypass|clear] [--skills <csv>] --json\`
+- \`nous bots create --name dev --node node-local --provider codex-acp --model gpt-5.4 --home ~/.nous/bots/dev [--description "<role>"] [--default-project <projectId>] [--policy L0|L1] [--acp-policy auto_l1|strict_ask|bypass] [--token-budget <n>] --json\`
+- \`nous bots update <idOrName> [--description "<role>"] [--default-project <projectId|clear>] [--model <model>] [--effort <effort>] [--node <nodeId>] [--policy L0|L1] [--acp-policy auto_l1|strict_ask|bypass|clear] [--token-budget <n>] [--skills <csv>] --json\`
 - \`nous bots delete <idOrName> --json\`
 - **Plan B Permissions**: Bot capability is two-state (\`L0\` hard read-only vs \`L1\` read/write with mandatory Owner approval on all \`L2\` high-risk actions; legacy \`L2\` behaves identically to \`L1\`). Local \`--acp-policy bypass\` never overrides \`L0\` read-only bounds or Hub \`L2\` tools, and delegations monotonically narrow permissions.
+- **Root Token Budget & Recovery**: Bots default to \`--token-budget 10000000\` (\`0 = unlimited\`) using cache-weighted effective token billing where cached prompt tokens count at \`0.1x\`. When a session tree hits \`ROOT_TOKEN_BUDGET_EXCEEDED\`, pass \`nous session send ... --allow-new-root\` to rotate cleanly to a fresh root session while preserving unconsumed child reports and IM channel bindings.
 - \`nous providers models --json\` / \`nous updates latest [--force] --json\`
 - \`nous projects list --json\` / \`nous projects add --name <name> --node <nodeId> --repo <absPath> [--branch main] [--bot <botId>] --json\`
 - \`nous projects update <projectId> [--name <name>] [--branch <branch>] [--bot <botId>] --json\` / \`nous projects delete <projectId> --json\`
 - \`nous projects session <projectId> [--mode new_worktree|main_checkout|existing_worktree] [--worktree <absPath>] [--bot <botId>] [--branch <branch>] [--title "<title>"] [--workstream <workstreamId>] [--stage <tag>] [--context-mode standard|minimal] --json\`
 - \`nous session list [--active|--archived] --json\` / \`nous session create --bot <botId> [--title "<title>"] [--workstream <workstreamId>] [--stage <tag>] [--context-mode standard|minimal] --json\`
 - \`nous session update --session <sessionId> [--title "<title>"] [--archive|--unarchive] [--pin|--unpin] [--workstream <workstreamId|clear>] [--stage <tag|clear>] [--context-mode standard|minimal] --json\` / \`nous session delete --session <sessionId> --json\`
-- \`nous session send --session <sessionId> [--cwd <absPath>] --prompt "<text>" [--artifact <artId...>] [--acp-policy <policy>] --request-id <id> --json\`
+- \`nous session send --session <sessionId> [--cwd <absPath>] --prompt "<text>" [--artifact <artId...>] [--acp-policy <policy>] [--allow-new-root] --request-id <id> --json\`
 - \`nous session steer --session <sessionId> [--text "<instruction>"] [--artifact <artId...>] --json\`
 - \`nous session events --session <sessionId> [--tail <n>] [--after-seq <n>] [--limit <n>] [--include-superseded] --json\`
 - \`nous session switch-model --session <sessionId> --model <model> [--provider <provider>] [--effort low|medium|high|xhigh] --json\`

@@ -42,7 +42,7 @@ export const PolicyConfigSchema = z.object({
   defaultLevel: PermissionLevelSchema.default("L1"),
   nonOwnerMode: z.enum(["ignore", "read_only_l0"]).default("ignore"),
   maxDelegationDepth: z.number().int().min(0).max(10).default(3),
-  tokenBudgetPerRoot: z.number().int().positive().default(2_000_000),
+  tokenBudgetPerRoot: z.number().int().nonnegative().default(10_000_000),
   allowedDomains: z.array(z.string()).default([]),
   l2CommandPatterns: z
     .array(z.string())

@@ -6,6 +6,7 @@ import {
   Columns2,
   FileCode2,
   ListTree,
+  Loader2,
   RotateCcw,
   Rows2,
   WrapText,
@@ -28,6 +29,8 @@ interface DiffViewerPanelProps {
   rawDiff: string;
   theme: "light" | "dark";
   loading?: boolean;
+  /** True during silent background refreshes: keeps current diff & scroll intact and shows a subtle inline spinner. */
+  refreshing?: boolean;
   error?: string | null;
   emptyMessage?: string;
   targetTurnIndex?: number | null;
@@ -40,6 +43,7 @@ export function DiffViewerPanel({
   rawDiff,
   theme,
   loading = false,
+  refreshing = false,
   error = null,
   emptyMessage,
   targetTurnIndex = null,
@@ -64,10 +68,23 @@ export function DiffViewerPanel({
     [files],
   );
 
-  // Reset collapse overrides when diff content changes
+  // Prune stale collapse overrides only when files are removed/cleared, preserving user collapse state across silent updates
   useEffect(() => {
-    setExpandedOverrides({});
-  }, [rawDiff]);
+    if (files.length === 0) {
+      setExpandedOverrides((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      return;
+    }
+    const validKeys = new Set(files.map((f, idx) => `${f.fileName}_${idx}`));
+    setExpandedOverrides((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((k) => validKeys.has(k))) return prev;
+      const next: Record<string, boolean> = {};
+      for (const k of keys) {
+        if (validKeys.has(k)) next[k] = prev[k]!;
+      }
+      return next;
+    });
+  }, [files]);
 
   const isFileExpanded = (file: UnifiedDiffFile, key: string): boolean => {
     if (key in expandedOverrides) return Boolean(expandedOverrides[key]);
@@ -110,7 +127,8 @@ export function DiffViewerPanel({
     await onRollback();
   }
 
-  if (loading) {
+  // Only show full skeleton on initial load when no diff content is currently displayed
+  if (loading && !rawDiff) {
     return (
       <div style={{ padding: 16, display: "flex", flexDirection: "column", gap: 10 }}>
         <div className="nous-skeleton" style={{ height: 22, width: "45%" }} />
@@ -146,6 +164,7 @@ export function DiffViewerPanel({
   }
 
   const allExpanded = files.every((f, idx) => isFileExpanded(f, `${f.fileName}_${idx}`));
+  const showInlineRefreshSpinner = refreshing || (loading && Boolean(rawDiff));
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
@@ -170,6 +189,14 @@ export function DiffViewerPanel({
           <span className="mono" style={{ color: "var(--status-danger)", fontWeight: 600 }}>
             -{totals.deletions}
           </span>
+          {showInlineRefreshSpinner && (
+            <Loader2
+              size={12}
+              className="animate-spin"
+              style={{ color: "var(--text-muted)" }}
+              aria-label="后台刷新 Diff 中"
+            />
+          )}
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>

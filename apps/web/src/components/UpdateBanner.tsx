@@ -12,7 +12,7 @@ import {
   subscribeNativeUpdateProgress,
 } from "../lib/tauri-bridge.js";
 
-export const WEB_APP_VERSION = "0.7.0";
+export const WEB_APP_VERSION = "0.7.1";
 export const RELEASES_REPO = "dawnforge2026/nous";
 const GITHUB_RELEASES_URL = `https://github.com/${RELEASES_REPO}/releases/latest`;
 
@@ -86,6 +86,30 @@ export interface UpdateBannerProps {
   currentVersion?: string;
   /** Optional custom updater manifest URL (e.g. from `NOUS_UPDATER_ENDPOINT` for intranet mirrors). */
   updaterEndpoint?: string | null;
+  /** Optional left clearance (px) so macOS Overlay traffic lights never overlap banner text. */
+  leftInset?: number;
+}
+
+/**
+ * Schedules a one-shot startup update check without short-circuiting if React StrictMode
+ * or early prop changes unmount/cancel before the timer actually fires.
+ */
+export function scheduleStartupUpdateCheck(opts: {
+  alreadyCheckedRef: { current: boolean };
+  trigger: () => void;
+  delayMs?: number;
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
+}): () => void {
+  if (opts.alreadyCheckedRef.current) return () => undefined;
+  const setTimer = opts.setTimer ?? ((fn, ms) => globalThis.setTimeout(fn, ms));
+  const clearTimer = opts.clearTimer ?? ((handle) => globalThis.clearTimeout(handle));
+  const timer = setTimer(() => {
+    if (opts.alreadyCheckedRef.current) return;
+    opts.alreadyCheckedRef.current = true;
+    opts.trigger();
+  }, opts.delayMs ?? 3000);
+  return () => clearTimer(timer);
 }
 
 function resolveConfiguredUpdaterEndpoint(propEndpoint?: string | null): string | null {
@@ -106,6 +130,7 @@ export function UpdateBanner({
   hubUrl,
   currentVersion = WEB_APP_VERSION,
   updaterEndpoint,
+  leftInset = 0,
 }: UpdateBannerProps) {
   const [phase, setPhase] = useState<UpdatePhase>("idle");
   const [updateInfo, setUpdateInfo] = useState<AvailableUpdateInfo | null>(null);
@@ -261,16 +286,21 @@ export function UpdateBanner({
     [cancelActiveCheck, currentVersion, hubUrl, updaterEndpoint],
   );
 
+  // Keep latest runCheck in ref so the 3s startup timer is NEVER cancelled when props settle after mount
+  const runCheckRef = useRef(runCheck);
+  runCheckRef.current = runCheck;
+
   // Silent non-blocking startup check once (3s after mount)
   const startupCheckedRef = useRef(false);
   useEffect(() => {
-    if (startupCheckedRef.current) return;
-    startupCheckedRef.current = true;
-    const timer = window.setTimeout(() => {
-      void runCheck(false);
-    }, 3000);
-    return () => window.clearTimeout(timer);
-  }, [runCheck]);
+    return scheduleStartupUpdateCheck({
+      alreadyCheckedRef: startupCheckedRef,
+      trigger: () => {
+        void runCheckRef.current(false);
+      },
+      delayMs: 3000,
+    });
+  }, []);
 
   // Manual check triggered from Settings / menu — deduplicated via lastHandledTickRef (P0-15)
   useEffect(() => {
@@ -329,12 +359,16 @@ export function UpdateBanner({
     <div
       id="update-banner"
       role="status"
+      data-tauri-drag-region={leftInset > 0 ? "" : undefined}
       style={{
         display: "flex",
         alignItems: "center",
         justifyContent: "space-between",
         gap: 12,
-        padding: "7px 16px",
+        paddingTop: 7,
+        paddingBottom: 7,
+        paddingRight: 16,
+        paddingLeft: Math.max(16, leftInset),
         borderBottom: "1px solid var(--border-hairline)",
         background: "var(--accent-soft)",
         fontSize: 12.5,

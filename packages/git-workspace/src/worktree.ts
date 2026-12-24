@@ -1,15 +1,18 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import type {
   CowStrategy,
@@ -19,7 +22,7 @@ import type {
   WorktreeStatus,
   WorktreeStatusFile,
 } from "@nous/protocol";
-import { runGit } from "./git-exec.js";
+import { assertSafeGitRef, runGit } from "./git-exec.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -41,14 +44,35 @@ export interface WorktreeInfo {
   copiedIncludes: string[];
 }
 
+function isPathStrictlyInside(realRoot: string, candidatePath: string): boolean {
+  const rel = relative(realRoot, candidatePath);
+  return rel !== "" && rel !== "." && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function isTargetAncestorWithinRoot(realRoot: string, targetPath: string): boolean {
+  let cursor = targetPath;
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor);
+    if (parent === cursor) return false;
+    cursor = parent;
+  }
+  try {
+    const realCursor = realpathSync(cursor);
+    return realCursor === realRoot || isPathStrictlyInside(realRoot, realCursor);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Empirically probes whether the target directory supports zero-copy CoW cloning.
  */
 export async function detectCowStrategy(dir: string): Promise<CowStrategy> {
   if (process.platform === "win32") return "none";
   mkdirSync(dir, { recursive: true });
-  const src = join(dir, `.nous-cow-src-${Date.now()}`);
-  const dst = join(dir, `.nous-cow-dst-${Date.now()}`);
+  const probeId = randomUUID();
+  const src = join(dir, `.nous-cow-src-${probeId}`);
+  const dst = join(dir, `.nous-cow-dst-${probeId}`);
   try {
     writeFileSync(src, "cow-probe");
     if (process.platform === "darwin") {
@@ -91,6 +115,12 @@ function readWorktreeInclude(repoPath: string): string[] {
 }
 
 export async function createWorktree(opts: CreateWorktreeOptions): Promise<WorktreeInfo> {
+  const safeBranch = assertSafeGitRef(opts.branch, "branch");
+  const safeBaseRef =
+    opts.baseRef !== undefined && opts.baseRef !== ""
+      ? assertSafeGitRef(opts.baseRef, "baseRef")
+      : undefined;
+
   const repoPath = resolve(opts.repoPath);
   const worktreePath = resolve(opts.worktreePath);
   mkdirSync(dirname(worktreePath), { recursive: true });
@@ -99,13 +129,13 @@ export async function createWorktree(opts: CreateWorktreeOptions): Promise<Workt
     await runGit(repoPath, ["config", "core.longpaths", "true"]).catch(() => undefined);
   }
 
-  const args = ["worktree", "add", "-b", opts.branch, worktreePath];
-  if (opts.baseRef) args.push(opts.baseRef);
+  const args = ["worktree", "add", "-b", safeBranch, "--", worktreePath];
+  if (safeBaseRef) args.push(safeBaseRef);
   await runGit(repoPath, args);
 
   if (opts.sparsePaths && opts.sparsePaths.length > 0) {
     await runGit(worktreePath, ["sparse-checkout", "init", "--cone"]);
-    await runGit(worktreePath, ["sparse-checkout", "set", ...opts.sparsePaths]);
+    await runGit(worktreePath, ["sparse-checkout", "set", "--", ...opts.sparsePaths]);
   }
 
   const cowStrategy = await detectCowStrategy(dirname(worktreePath));
@@ -114,20 +144,40 @@ export async function createWorktree(opts: CreateWorktreeOptions): Promise<Workt
     ...(opts.includePaths ?? []),
   ]);
 
+  const realRepo = realpathSync(repoPath);
+  const realWorktree = realpathSync(worktreePath);
   const copiedIncludes: string[] = [];
-  for (const rel of includeSet) {
-    const src = resolve(repoPath, rel);
-    const dst = resolve(worktreePath, rel);
-    if (!src.startsWith(repoPath) || !dst.startsWith(worktreePath)) continue;
+  for (const rawRel of includeSet) {
+    const trimmedRel = rawRel.trim();
+    if (!trimmedRel || trimmedRel.includes("\0") || isAbsolute(trimmedRel)) continue;
+
+    const src = resolve(realRepo, trimmedRel);
+    const dst = resolve(realWorktree, trimmedRel);
+    if (!isPathStrictlyInside(realRepo, src) || !isPathStrictlyInside(realWorktree, dst)) continue;
     if (!existsSync(src)) continue;
-    await copyWithCow(src, dst, cowStrategy);
-    copiedIncludes.push(rel);
+
+    let realSrc: string;
+    try {
+      realSrc = realpathSync(src);
+    } catch {
+      continue;
+    }
+    if (!isPathStrictlyInside(realRepo, realSrc)) continue;
+    if (!isTargetAncestorWithinRoot(realWorktree, dst)) continue;
+    try {
+      if (existsSync(dst) && lstatSync(dst).isSymbolicLink()) continue;
+    } catch {
+      continue;
+    }
+
+    await copyWithCow(realSrc, dst, cowStrategy);
+    copiedIncludes.push(rawRel);
   }
 
   const headOid = (await runGit(worktreePath, ["rev-parse", "HEAD"])).stdout.trim();
   return {
     worktreePath,
-    branch: opts.branch,
+    branch: safeBranch,
     headOid,
     cowStrategy,
     copiedIncludes,
@@ -141,7 +191,7 @@ export async function removeWorktree(params: {
 }): Promise<void> {
   const args = ["worktree", "remove"];
   if (params.force) args.push("--force");
-  args.push(resolve(params.worktreePath));
+  args.push("--", resolve(params.worktreePath));
   await runGit(resolve(params.repoPath), args);
 }
 
@@ -187,13 +237,19 @@ export interface GetWorktreeStatusOptions {
  * and `--porcelain=v2 --branch -z` so CJK & space-containing filenames are never octal-escaped.
  *
  * When `worktreePath` no longer exists on disk, returns a graceful `exists: false` status
- * instead of throwing. When `opts.baseRef` is provided and resolves in Git, also computes
- * `aheadOfBase` and `mergedIntoBase` without throwing if the ref is absent.
+ * instead of throwing. When `opts.baseRef` is provided, it is strictly validated against
+ * flag injection; if syntactically valid but unresolvable in Git, `aheadOfBase` and
+ * `mergedIntoBase` remain `undefined` (never `0`) so callers fail closed.
  */
 export async function getWorktreeStatus(
   worktreePath: string,
   opts?: GetWorktreeStatusOptions,
 ): Promise<WorktreeStatus> {
+  const safeBaseRef =
+    opts?.baseRef !== undefined && opts.baseRef !== ""
+      ? assertSafeGitRef(opts.baseRef, "baseRef")
+      : undefined;
+
   const cwd = resolve(worktreePath);
   if (!existsSync(cwd)) {
     return {
@@ -333,8 +389,7 @@ export async function getWorktreeStatus(
 
   let aheadOfBase: number | undefined;
   let mergedIntoBase: boolean | undefined;
-  const baseRef = opts?.baseRef?.trim();
-  if (baseRef && !baseRef.startsWith("-") && headOid) {
+  if (safeBaseRef && headOid) {
     const requestedRepo = opts?.repoPath?.trim() ? resolve(opts.repoPath) : undefined;
     const baseCheckCwd = requestedRepo && existsSync(requestedRepo) ? requestedRepo : cwd;
     try {
@@ -342,7 +397,7 @@ export async function getWorktreeStatus(
         "rev-parse",
         "--verify",
         "--quiet",
-        `${baseRef}^{commit}`,
+        `${safeBaseRef}^{commit}`,
       ]);
       const baseOid = baseOidRaw.trim();
       if (baseOid) {
@@ -371,7 +426,7 @@ export async function getWorktreeStatus(
         }
       }
     } catch {
-      // baseRef does not exist or cannot be resolved — never throw
+      // baseRef does not exist or cannot be resolved — leave aheadOfBase & mergedIntoBase undefined (fail-closed)
     }
   }
 
@@ -478,25 +533,28 @@ export async function getWorktreeLiveDiff(
   const mode: WorktreeLiveDiffMode = opts.mode ?? "working_tree";
   const maxDiffBytes = opts.maxDiffBytes ?? 4 * 1024 * 1024;
   let diff = "";
-  let resolvedBaseRef: string | undefined = opts.baseRef?.trim() || undefined;
+  let resolvedBaseRef: string | undefined =
+    opts.baseRef !== undefined && opts.baseRef !== ""
+      ? assertSafeGitRef(opts.baseRef, "baseRef")
+      : undefined;
 
   if (mode === "staged") {
-    diff = (await runGit(cwd, ["-c", "core.quotePath=false", "diff", "--cached"])).stdout;
+    diff = (await runGit(cwd, ["-c", "core.quotePath=false", "diff", "--cached", "--"])).stdout;
   } else if (mode === "vs_base") {
     if (!resolvedBaseRef) {
       if (await resolveOptionalGitRef(cwd, "main")) resolvedBaseRef = "main";
       else if (await resolveOptionalGitRef(cwd, "master")) resolvedBaseRef = "master";
       else resolvedBaseRef = "HEAD";
     }
-    diff = (await runGit(cwd, ["-c", "core.quotePath=false", "diff", resolvedBaseRef])).stdout;
+    diff = (await runGit(cwd, ["-c", "core.quotePath=false", "diff", resolvedBaseRef, "--"])).stdout;
   } else {
     const hasHead = await resolveOptionalGitRef(cwd, "HEAD");
     diff = (
       await runGit(
         cwd,
         hasHead
-          ? ["-c", "core.quotePath=false", "diff", "HEAD"]
-          : ["-c", "core.quotePath=false", "diff", "--cached"],
+          ? ["-c", "core.quotePath=false", "diff", "HEAD", "--"]
+          : ["-c", "core.quotePath=false", "diff", "--cached", "--"],
       )
     ).stdout;
 

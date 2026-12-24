@@ -12,8 +12,8 @@ use tauri::{
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, DragDropEvent, LogicalSize, Manager, State, Theme, UserAttentionType,
-    WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, DragDropEvent, LogicalSize, Manager, PhysicalPosition, State, Theme,
+    UserAttentionType, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -31,6 +31,8 @@ pub const DEFAULT_WINDOW_HEIGHT: f64 = 860.0;
 pub const MIN_WINDOW_WIDTH: f64 = 920.0;
 pub const MIN_WINDOW_HEIGHT: f64 = 620.0;
 const WORK_AREA_MARGIN: f64 = 32.0;
+const MAX_REASONABLE_CHROME_W: f64 = 120.0;
+const MAX_REASONABLE_CHROME_H: f64 = 160.0;
 pub const MAX_DROPPED_FILE_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB
 const MAX_TRACKED_DROPPED_PATHS: usize = 256;
 
@@ -222,9 +224,13 @@ pub fn is_allowed_external_url(raw: &str) -> bool {
     matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
 }
 
-/// Allows internal Tauri bundle origins and the local Vite dev server inside the main WebView.
-pub fn is_internal_app_navigation_url(url: &Url) -> bool {
-    if url.as_str() == "about:blank" {
+/// Pure origin-allowlist check parameterized by `allow_dev_server` so unit tests can verify both
+/// release (`allow_dev_server = false`) and debug (`allow_dev_server = true`) enforcement.
+pub fn is_internal_app_navigation_url_with_dev(url: &Url, allow_dev_server: bool) -> bool {
+    if url.scheme() == "about"
+        && matches!(url.path(), "blank" | "srcdoc")
+        && url.query().is_none()
+    {
         return true;
     }
     match url.scheme() {
@@ -233,11 +239,26 @@ pub fn is_internal_app_navigation_url(url: &Url) -> bool {
             if url.host_str() == Some("tauri.localhost") {
                 return true;
             }
-            url.scheme() == "http"
+            allow_dev_server
+                && url.scheme() == "http"
                 && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
                 && url.port() == Some(5173)
         }
         _ => false,
+    }
+}
+
+/// Allows internal Tauri bundle origins (plus `about:blank` / `about:srcdoc` for sandboxed
+/// `InlineVisualCard` iframes) inside the main WebView. Local Vite dev server origins
+/// (`http://localhost:5173` / `http://127.0.0.1:5173`) are allowed ONLY in debug builds.
+pub fn is_internal_app_navigation_url(url: &Url) -> bool {
+    #[cfg(debug_assertions)]
+    {
+        is_internal_app_navigation_url_with_dev(url, true)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        is_internal_app_navigation_url_with_dev(url, false)
     }
 }
 
@@ -253,8 +274,77 @@ pub fn normalize_hub_credential_key(hub_url: &str) -> Option<String> {
     Some(format!("{}://{}{}{}", parsed.scheme(), host, port_part, path))
 }
 
+/// Conservative logical non-client window chrome `(width, height)` fallback used when the OS
+/// has not yet finalized outer frame geometry immediately after `WebviewWindowBuilder::build()`.
+/// - macOS uses `titleBarStyle: "Overlay"`, where inner == outer (`0x0` chrome).
+/// - Windows adds a native DWM titlebar (~32px) + bottom/side resize borders (~16px W, ~40px H).
+/// - Linux desktop environments typically add a top titlebar (~32px) outside the WebView rect.
+pub fn default_fallback_chrome_logical_for_os(os: &str) -> (f64, f64) {
+    match os {
+        "windows" => (16.0, 40.0),
+        "linux" => (0.0, 32.0),
+        _ => (0.0, 0.0),
+    }
+}
+
+/// Computes logical non-client window chrome `(chrome_w, chrome_h)` from physical
+/// `(outer_size, inner_size)` and `scale_factor`, falling back to `fallback_chrome` when
+/// measurements are unavailable, unsettled (`outer <= inner`), or outside sane bounds.
+pub fn compute_non_client_chrome_logical(
+    outer_phys: Option<(u32, u32)>,
+    inner_phys: Option<(u32, u32)>,
+    scale: f64,
+    fallback_chrome: (f64, f64),
+) -> (f64, f64) {
+    let safe_scale = scale.max(0.5);
+    if let (Some((ow, oh)), Some((iw, ih))) = (outer_phys, inner_phys) {
+        let measured_w = ow.saturating_sub(iw) as f64 / safe_scale;
+        let measured_h = oh.saturating_sub(ih) as f64 / safe_scale;
+        if measured_h > 0.0
+            && measured_h <= MAX_REASONABLE_CHROME_H
+            && measured_w <= MAX_REASONABLE_CHROME_W
+        {
+            return (measured_w, measured_h);
+        }
+    }
+    (fallback_chrome.0.max(0.0), fallback_chrome.1.max(0.0))
+}
+
+/// Computes clamped logical *inner* (client-area) window dimensions `(width, height)` so that the
+/// complete outer window (`inner + non-client chrome`) stays comfortably inside the monitor's
+/// usable work area (excluding Windows taskbar / macOS menu bar & Dock).
+pub fn clamp_window_size_to_work_area_with_chrome(
+    desired_w: f64,
+    desired_h: f64,
+    work_w: f64,
+    work_h: f64,
+    min_w: f64,
+    min_h: f64,
+    chrome_w: f64,
+    chrome_h: f64,
+) -> (f64, f64) {
+    let safe_chrome_w = chrome_w.max(0.0);
+    let safe_chrome_h = chrome_h.max(0.0);
+    let avail_inner_w = (work_w - safe_chrome_w).max(1.0);
+    let avail_inner_h = (work_h - safe_chrome_h).max(1.0);
+    let safe_max_w = (avail_inner_w - WORK_AREA_MARGIN).max(1.0);
+    let safe_max_h = (avail_inner_h - WORK_AREA_MARGIN).max(1.0);
+    let effective_min_w = min_w.min(avail_inner_w);
+    let effective_min_h = min_h.min(avail_inner_h);
+
+    let clamped_w = desired_w
+        .min(safe_max_w)
+        .max(effective_min_w)
+        .min(avail_inner_w);
+    let clamped_h = desired_h
+        .min(safe_max_h)
+        .max(effective_min_h)
+        .min(avail_inner_h);
+    (clamped_w.floor().max(1.0), clamped_h.floor().max(1.0))
+}
+
 /// Computes clamped logical window dimensions `(width, height)` that stay comfortably inside
-/// the monitor's usable work area (excluding Windows taskbar / macOS menu bar & Dock).
+/// the monitor's usable work area assuming zero non-client chrome (e.g. macOS Overlay titlebar).
 pub fn clamp_window_size_to_work_area(
     desired_w: f64,
     desired_h: f64,
@@ -263,22 +353,28 @@ pub fn clamp_window_size_to_work_area(
     min_w: f64,
     min_h: f64,
 ) -> (f64, f64) {
-    let safe_work_w = work_w.max(1.0);
-    let safe_work_h = work_h.max(1.0);
-    let safe_max_w = (safe_work_w - WORK_AREA_MARGIN).max(1.0);
-    let safe_max_h = (safe_work_h - WORK_AREA_MARGIN).max(1.0);
-    let effective_min_w = min_w.min(safe_work_w);
-    let effective_min_h = min_h.min(safe_work_h);
+    clamp_window_size_to_work_area_with_chrome(
+        desired_w, desired_h, work_w, work_h, min_w, min_h, 0.0, 0.0,
+    )
+}
 
-    let clamped_w = desired_w
-        .min(safe_max_w)
-        .max(effective_min_w)
-        .min(safe_work_w);
-    let clamped_h = desired_h
-        .min(safe_max_h)
-        .max(effective_min_h)
-        .min(safe_work_h);
-    (clamped_w.round(), clamped_h.round())
+/// Computes a centered physical outer top-left position `(x, y)` strictly inside `monitor.work_area()`,
+/// preventing bottom taskbar / top menu bar overlap (unlike `Window::center()` which may center on
+/// the full monitor bounds).
+pub fn center_position_in_work_area(
+    work_x: i32,
+    work_y: i32,
+    work_w: u32,
+    work_h: u32,
+    outer_w: u32,
+    outer_h: u32,
+) -> (i32, i32) {
+    let offset_x = i32::try_from(work_w.saturating_sub(outer_w) / 2).unwrap_or(i32::MAX);
+    let offset_y = i32::try_from(work_h.saturating_sub(outer_h) / 2).unwrap_or(i32::MAX);
+    (
+        work_x.saturating_add(offset_x),
+        work_y.saturating_add(offset_y),
+    )
 }
 
 pub fn resolve_profiles_root_dir() -> Option<PathBuf> {
@@ -716,30 +812,51 @@ fn clamp_window_to_monitor_work_area(win: &WebviewWindow) {
     let work_w = work.size.width as f64 / scale;
     let work_h = work.size.height as f64 / scale;
 
-    let (cur_w, cur_h) = win
-        .inner_size()
-        .map(|s| (s.width as f64 / scale, s.height as f64 / scale))
+    let inner_phys = win.inner_size().ok().map(|s| (s.width, s.height));
+    let outer_phys = win.outer_size().ok().map(|s| (s.width, s.height));
+
+    let (cur_w, cur_h) = inner_phys
+        .map(|(w, h)| (w as f64 / scale, h as f64 / scale))
         .unwrap_or((DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT));
 
-    let (clamped_w, clamped_h) = clamp_window_size_to_work_area(
+    let fallback_chrome = default_fallback_chrome_logical_for_os(std::env::consts::OS);
+    let (chrome_w, chrome_h) =
+        compute_non_client_chrome_logical(outer_phys, inner_phys, scale, fallback_chrome);
+
+    let (clamped_w, clamped_h) = clamp_window_size_to_work_area_with_chrome(
         cur_w,
         cur_h,
         work_w,
         work_h,
         MIN_WINDOW_WIDTH,
         MIN_WINDOW_HEIGHT,
+        chrome_w,
+        chrome_h,
     );
 
     let size_exceeds = cur_w > clamped_w + 1.0 || cur_h > clamped_h + 1.0;
 
-    let bounds_overflow = match (win.outer_position(), win.outer_size()) {
-        (Ok(pos), Ok(outer)) => {
+    let cur_outer_w_phys = ((cur_w + chrome_w) * scale).ceil().max(1.0) as u32;
+    let cur_outer_h_phys = ((cur_h + chrome_h) * scale).ceil().max(1.0) as u32;
+    let (eff_outer_w_phys, eff_outer_h_phys) = if size_exceeds {
+        (
+            ((clamped_w + chrome_w) * scale).ceil().max(1.0) as u32,
+            ((clamped_h + chrome_h) * scale).ceil().max(1.0) as u32,
+        )
+    } else if let Some((ow, oh)) = outer_phys {
+        (ow.max(cur_outer_w_phys), oh.max(cur_outer_h_phys))
+    } else {
+        (cur_outer_w_phys, cur_outer_h_phys)
+    };
+
+    let bounds_overflow = match win.outer_position() {
+        Ok(pos) => {
             let work_left = work.position.x;
             let work_top = work.position.y;
             let work_right = work_left.saturating_add(work.size.width as i32);
             let work_bottom = work_top.saturating_add(work.size.height as i32);
-            let win_right = pos.x.saturating_add(outer.width as i32);
-            let win_bottom = pos.y.saturating_add(outer.height as i32);
+            let win_right = pos.x.saturating_add(eff_outer_w_phys as i32);
+            let win_bottom = pos.y.saturating_add(eff_outer_h_phys as i32);
             pos.x < work_left
                 || pos.y < work_top
                 || win_right > work_right
@@ -749,10 +866,32 @@ fn clamp_window_to_monitor_work_area(win: &WebviewWindow) {
     };
 
     if size_exceeds {
+        if clamped_w < MIN_WINDOW_WIDTH || clamped_h < MIN_WINDOW_HEIGHT {
+            let _ = win.set_min_size(Some(LogicalSize::new(
+                clamped_w.min(MIN_WINDOW_WIDTH),
+                clamped_h.min(MIN_WINDOW_HEIGHT),
+            )));
+        }
         let _ = win.set_size(LogicalSize::new(clamped_w, clamped_h));
-        let _ = win.center();
+        let (target_x, target_y) = center_position_in_work_area(
+            work.position.x,
+            work.position.y,
+            work.size.width,
+            work.size.height,
+            eff_outer_w_phys,
+            eff_outer_h_phys,
+        );
+        let _ = win.set_position(PhysicalPosition::new(target_x, target_y));
     } else if bounds_overflow {
-        let _ = win.center();
+        let (target_x, target_y) = center_position_in_work_area(
+            work.position.x,
+            work.position.y,
+            work.size.width,
+            work.size.height,
+            eff_outer_w_phys,
+            eff_outer_h_phys,
+        );
+        let _ = win.set_position(PhysicalPosition::new(target_x, target_y));
     }
 }
 
@@ -852,24 +991,53 @@ fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-async fn save_hub_credential(hub_url: String, token: String) -> Result<bool, String> {
-    let Some(key) = normalize_hub_credential_key(&hub_url) else {
-        return Err("Invalid Hub URL".to_string());
+/// Validates and normalizes `save_hub_credential` inputs without touching the OS keyring.
+pub fn validate_save_hub_credential_inputs(
+    hub_url: &str,
+    token: &str,
+) -> Result<(String, String), String> {
+    let Some(key) = normalize_hub_credential_key(hub_url) else {
+        return Err("Invalid Hub URL: expected http:// or https://".to_string());
     };
     let clean_token = token.trim().to_string();
     if clean_token.is_empty() {
-        return Err("Token must not be empty".to_string());
+        return Err("API token must not be empty".to_string());
     }
-    tauri::async_runtime::spawn_blocking(move || match keyring::Entry::new(KEYRING_SERVICE, &key) {
-        Ok(entry) => match entry.set_password(&clean_token) {
-            Ok(()) => Ok(true),
-            Err(_) => Ok(false),
-        },
-        Err(_) => Ok(false),
+    Ok((key, clean_token))
+}
+
+/// Formats an actionable OS keyring save failure message without ever including secret values.
+pub fn format_keyring_save_error(stage: &str, detail: &str) -> String {
+    let clean_detail = detail.trim();
+    if clean_detail.is_empty() {
+        format!(
+            "Failed to {} OS credential store (check Keychain / Credential Manager / Secret Service permissions or unlock keyring)",
+            stage
+        )
+    } else {
+        format!(
+            "Failed to {} OS credential store (check Keychain / Credential Manager / Secret Service permissions or unlock keyring): {}",
+            stage, clean_detail
+        )
+    }
+}
+
+/// Persists a Hub API token in the native OS credential store.
+/// Returns `Ok(true)` on success and `Err(actionable_message)` on validation or keyring failure
+/// so the Web UI can display a clear error toast.
+#[tauri::command]
+async fn save_hub_credential(hub_url: String, token: String) -> Result<bool, String> {
+    let (key, clean_token) = validate_save_hub_credential_inputs(&hub_url, &token)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, &key)
+            .map_err(|e| format_keyring_save_error("access", &e.to_string()))?;
+        entry
+            .set_password(&clean_token)
+            .map_err(|e| format_keyring_save_error("save Hub API token in", &e.to_string()))?;
+        Ok(true)
     })
     .await
-    .unwrap_or(Ok(false))
+    .map_err(|e| format_keyring_save_error("complete background save to", &e.to_string()))?
 }
 
 #[tauri::command]
@@ -972,6 +1140,9 @@ fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
     Ok(app.autolaunch().is_enabled().unwrap_or(false))
 }
 
+/// Enables (`enabled == true`) or disables (`enabled == false`) OS launch-at-login autostart.
+/// Returns `Ok(resulting_enabled_state)` (i.e. `Ok(false)` after cleanly disabling and `Ok(true)`
+/// after enabling) and returns `Err(message)` only on real OS/permission failure.
 #[tauri::command]
 fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> {
     let manager = app.autolaunch();
@@ -1675,7 +1846,7 @@ mod tests {
 
     #[test]
     fn clamps_window_size_to_work_area_for_windows_laptop_and_desktop() {
-        // Windows 14" 1080p@150% laptop work area (1279x727 above taskbar)
+        // Zero-chrome (macOS Overlay titlebar) clamping on 1279x727 work area
         let (w, h) = clamp_window_size_to_work_area(
             DEFAULT_WINDOW_WIDTH,
             DEFAULT_WINDOW_HEIGHT,
@@ -1715,6 +1886,140 @@ mod tests {
     }
 
     #[test]
+    fn computes_non_client_chrome_from_outer_minus_inner_with_os_fallbacks() {
+        let win_fallback = default_fallback_chrome_logical_for_os("windows");
+        assert_eq!(win_fallback, (16.0, 40.0));
+        assert_eq!(default_fallback_chrome_logical_for_os("macos"), (0.0, 0.0));
+        assert_eq!(default_fallback_chrome_logical_for_os("linux"), (0.0, 32.0));
+
+        // Settled Windows 150% DPI window: outer (2064x1349) - inner (2040x1290) = 24x59 phys = 16x39.33 logical
+        let (cw, ch) = compute_non_client_chrome_logical(
+            Some((2064, 1349)),
+            Some((2040, 1290)),
+            1.5,
+            win_fallback,
+        );
+        assert!((cw - 16.0).abs() < 0.01);
+        assert!((ch - (59.0 / 1.5)).abs() < 0.01);
+
+        // Unsettled Windows cold-start where outer == inner falls back conservatively to (16, 40)
+        assert_eq!(
+            compute_non_client_chrome_logical(
+                Some((2040, 1290)),
+                Some((2040, 1290)),
+                1.5,
+                win_fallback,
+            ),
+            (16.0, 40.0)
+        );
+        assert_eq!(
+            compute_non_client_chrome_logical(None, Some((2040, 1290)), 1.5, win_fallback),
+            (16.0, 40.0)
+        );
+
+        // macOS Overlay titlebar reports outer == inner and keeps zero chrome
+        assert_eq!(
+            compute_non_client_chrome_logical(
+                Some((2720, 1720)),
+                Some((2720, 1720)),
+                2.0,
+                default_fallback_chrome_logical_for_os("macos"),
+            ),
+            (0.0, 0.0)
+        );
+
+        // Transient absurd delta above sanity cap falls back safely instead of collapsing window
+        assert_eq!(
+            compute_non_client_chrome_logical(
+                Some((2500, 2000)),
+                Some((1000, 500)),
+                1.0,
+                win_fallback,
+            ),
+            (16.0, 40.0)
+        );
+    }
+
+    #[test]
+    fn clamps_windows_inner_size_with_non_client_chrome_and_centers_in_work_area() {
+        // Windows 14" laptop 1279x727 work area with real DWM chrome (16x40 logical px)
+        let (inner_w, inner_h) = clamp_window_size_to_work_area_with_chrome(
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+            1279.0,
+            727.0,
+            MIN_WINDOW_WIDTH,
+            MIN_WINDOW_HEIGHT,
+            16.0,
+            40.0,
+        );
+        assert_eq!((inner_w, inner_h), (1231.0, 655.0));
+        assert!(inner_w + 16.0 <= 1279.0 - WORK_AREA_MARGIN);
+        assert!(inner_h + 40.0 <= 727.0 - WORK_AREA_MARGIN);
+        assert!(inner_w >= MIN_WINDOW_WIDTH);
+        assert!(inner_h >= MIN_WINDOW_HEIGHT);
+
+        // Windows 1024x768 screen with 48px taskbar (work area 1024x720) + 16x40 chrome
+        let (w1024, h1024) = clamp_window_size_to_work_area_with_chrome(
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+            1024.0,
+            720.0,
+            MIN_WINDOW_WIDTH,
+            MIN_WINDOW_HEIGHT,
+            16.0,
+            40.0,
+        );
+        assert_eq!((w1024, h1024), (976.0, 648.0));
+        assert!(w1024 + 16.0 <= 1024.0);
+        assert!(h1024 + 40.0 <= 720.0);
+
+        // Tight 1280x672 work area (1080p@150% with 48px taskbar): outer height stays <= 672
+        let (wtight, htight) = clamp_window_size_to_work_area_with_chrome(
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+            1280.0,
+            672.0,
+            MIN_WINDOW_WIDTH,
+            MIN_WINDOW_HEIGHT,
+            16.0,
+            40.0,
+        );
+        assert!(wtight + 16.0 <= 1280.0);
+        assert_eq!(htight, MIN_WINDOW_HEIGHT);
+        assert!(htight + 40.0 <= 672.0);
+
+        // Ultra-compact 800x600 work area with Windows chrome never overflows taskbar
+        let (wsmall, hsmall) = clamp_window_size_to_work_area_with_chrome(
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+            800.0,
+            600.0,
+            MIN_WINDOW_WIDTH,
+            MIN_WINDOW_HEIGHT,
+            16.0,
+            40.0,
+        );
+        assert!(wsmall + 16.0 <= 800.0);
+        assert!(hsmall + 40.0 <= 600.0);
+
+        // Centering strictly inside work area keeps bottom above taskbar (1279x727 @ 1.5x = 1919x1091 phys)
+        let outer_w_phys = ((inner_w + 16.0) * 1.5).ceil() as u32;
+        let outer_h_phys = ((inner_h + 40.0) * 1.5).ceil() as u32;
+        let (px, py) = center_position_in_work_area(0, 0, 1919, 1091, outer_w_phys, outer_h_phys);
+        assert!(px >= 0);
+        assert!(py >= 0);
+        assert!(px + outer_w_phys as i32 <= 1919);
+        assert!(py + outer_h_phys as i32 <= 1091);
+
+        // Secondary monitor with negative X and top menu bar offset (Y = 50)
+        let (sx, sy) = center_position_in_work_area(-1920, 50, 1920, 1030, 1360, 860);
+        assert_eq!((sx, sy), (-1920 + 280, 50 + 85));
+        assert!(sy >= 50);
+        assert!(sy + 860 <= 50 + 1030);
+    }
+
+    #[test]
     fn validates_allowed_external_urls_and_rejects_dangerous_schemes() {
         assert!(is_allowed_external_url("https://github.com/dawnforge2026/nous"));
         assert!(is_allowed_external_url("http://127.0.0.1:8787/health"));
@@ -1732,31 +2037,57 @@ mod tests {
 
     #[test]
     fn validates_internal_app_navigation_urls() {
-        assert!(is_internal_app_navigation_url(
-            &Url::parse("tauri://localhost/index.html").unwrap()
-        ));
-        assert!(is_internal_app_navigation_url(
-            &Url::parse("http://tauri.localhost/").unwrap()
-        ));
-        assert!(is_internal_app_navigation_url(
-            &Url::parse("https://tauri.localhost/settings").unwrap()
-        ));
-        assert!(is_internal_app_navigation_url(
-            &Url::parse("http://127.0.0.1:5173/").unwrap()
-        ));
-        assert!(is_internal_app_navigation_url(
-            &Url::parse("about:blank").unwrap()
-        ));
+        let tauri_url = Url::parse("tauri://localhost/index.html").unwrap();
+        let http_tauri = Url::parse("http://tauri.localhost/").unwrap();
+        let https_tauri = Url::parse("https://tauri.localhost/settings").unwrap();
+        let about_blank = Url::parse("about:blank").unwrap();
+        let about_srcdoc = Url::parse("about:srcdoc").unwrap();
+        let about_srcdoc_anchor = Url::parse("about:srcdoc#chart").unwrap();
+        let vite_ip = Url::parse("http://127.0.0.1:5173/").unwrap();
+        let vite_host = Url::parse("http://localhost:5173/workspace").unwrap();
 
-        assert!(!is_internal_app_navigation_url(
-            &Url::parse("https://github.com/dawnforge2026/nous").unwrap()
-        ));
-        assert!(!is_internal_app_navigation_url(
-            &Url::parse("http://127.0.0.1:8787/").unwrap()
-        ));
-        assert!(!is_internal_app_navigation_url(
-            &Url::parse("file:///etc/passwd").unwrap()
-        ));
+        // Always allowed in both release (allow_dev_server = false) and debug (true)
+        for url in [
+            &tauri_url,
+            &http_tauri,
+            &https_tauri,
+            &about_blank,
+            &about_srcdoc,
+            &about_srcdoc_anchor,
+        ] {
+            assert!(is_internal_app_navigation_url_with_dev(url, false));
+            assert!(is_internal_app_navigation_url_with_dev(url, true));
+            assert!(is_internal_app_navigation_url(url));
+        }
+
+        // Local Vite dev server MUST be blocked in release mode and allowed only in debug mode
+        assert!(!is_internal_app_navigation_url_with_dev(&vite_ip, false));
+        assert!(!is_internal_app_navigation_url_with_dev(&vite_host, false));
+        assert!(is_internal_app_navigation_url_with_dev(&vite_ip, true));
+        assert!(is_internal_app_navigation_url_with_dev(&vite_host, true));
+        assert_eq!(
+            is_internal_app_navigation_url(&vite_ip),
+            cfg!(debug_assertions)
+        );
+        assert_eq!(
+            is_internal_app_navigation_url(&vite_host),
+            cfg!(debug_assertions)
+        );
+
+        // External / dangerous / unsupported origins are always rejected
+        for blocked in [
+            "https://github.com/dawnforge2026/nous",
+            "http://127.0.0.1:8787/",
+            "https://localhost:5173/",
+            "file:///etc/passwd",
+            "about:preferences",
+            "about:srcdoc?x=1",
+        ] {
+            let parsed = Url::parse(blocked).unwrap();
+            assert!(!is_internal_app_navigation_url_with_dev(&parsed, false));
+            assert!(!is_internal_app_navigation_url_with_dev(&parsed, true));
+            assert!(!is_internal_app_navigation_url(&parsed));
+        }
     }
 
     #[test]
@@ -1771,6 +2102,29 @@ mod tests {
         );
         assert_eq!(normalize_hub_credential_key("file:///tmp/hub"), None);
         assert_eq!(normalize_hub_credential_key("not-a-url"), None);
+    }
+
+    #[test]
+    fn validates_save_hub_credential_inputs_and_formats_actionable_errors() {
+        let (key, token) =
+            validate_save_hub_credential_inputs("HTTPS://Hub.Example.Test:8787/", "  tok_abc  ")
+                .expect("valid inputs should pass");
+        assert_eq!(key, "https://hub.example.test:8787");
+        assert_eq!(token, "tok_abc");
+
+        let bad_url = validate_save_hub_credential_inputs("file:///tmp/hub", "tok_secret_xyz")
+            .expect_err("non-http(s) hub URL must fail");
+        assert!(bad_url.contains("Invalid Hub URL"));
+        assert!(!bad_url.contains("tok_secret_xyz"));
+
+        let empty_tok = validate_save_hub_credential_inputs("http://127.0.0.1:8787", "   ")
+            .expect_err("empty token must fail");
+        assert!(empty_tok.contains("must not be empty"));
+
+        let err_msg = format_keyring_save_error("save Hub API token in", "keychain locked");
+        assert!(err_msg.contains("OS credential store"));
+        assert!(err_msg.contains("keychain locked"));
+        assert!(err_msg.contains("unlock keyring"));
     }
 
     #[test]

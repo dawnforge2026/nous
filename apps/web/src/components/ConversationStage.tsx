@@ -106,6 +106,8 @@ interface ConversationStageProps {
   liveThinking: string;
   eventTick: number;
   highlightTurnIndex?: number | null;
+  /** Optional left clearance (px) for macOS Overlay traffic lights when sidebar is collapsed. */
+  topBarLeftInset?: number;
   onClearHighlightTurn?: () => void;
   onOpenBot?: (botId: string, subTab?: BotHubSubTab) => void;
   onOpenSession?: (sessionId: string) => void;
@@ -123,6 +125,16 @@ interface PendingAttachment {
   previewUrl?: string;
   artifact?: UploadedArtifactRef;
   localPath?: string;
+}
+
+function revokeAttachmentPreviewUrl(url?: string): void {
+  if (url && url.startsWith("blob:") && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore already-revoked blob URLs
+    }
+  }
 }
 
 const PERMISSION_RANK: Record<PermissionCapability, number> = { L0: 0, L1: 1 };
@@ -642,6 +654,7 @@ export function ConversationStage({
   liveThinking,
   eventTick,
   highlightTurnIndex = null,
+  topBarLeftInset = 0,
   onClearHighlightTurn,
   onOpenBot,
   onOpenSession,
@@ -657,6 +670,40 @@ export function ConversationStage({
   const [loadingEvents, setLoadingEvents] = useState(true);
   const [prompt, setPromptState] = useState("");
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const activeBlobUrlsRef = useRef<Set<string>>(new Set());
+
+  const clearAllAttachments = useCallback(() => {
+    setAttachments((prev) => {
+      for (const att of prev) {
+        if (att.previewUrl) {
+          activeBlobUrlsRef.current.delete(att.previewUrl);
+          revokeAttachmentPreviewUrl(att.previewUrl);
+        }
+      }
+      return [];
+    });
+  }, []);
+
+  const removeAttachmentById = useCallback((id: string) => {
+    setAttachments((prev) => {
+      const target = prev.find((x) => x.id === id);
+      if (target?.previewUrl) {
+        activeBlobUrlsRef.current.delete(target.previewUrl);
+        revokeAttachmentPreviewUrl(target.previewUrl);
+      }
+      return prev.filter((x) => x.id !== id);
+    });
+  }, []);
+
+  useEffect(() => {
+    const urls = activeBlobUrlsRef.current;
+    return () => {
+      for (const url of urls) {
+        revokeAttachmentPreviewUrl(url);
+      }
+      urls.clear();
+    };
+  }, []);
   const [permissionLevel, setPermissionLevel] = useState<PermissionCapability>(() =>
     normalizePermissionCapability(bot?.permissionPolicy),
   );
@@ -768,10 +815,10 @@ export function ConversationStage({
     setLoadingEvents(true);
     setEvents([]);
     setOptimisticMsg(null);
-    setAttachments([]);
+    clearAllAttachments();
     setEditingTurn(null);
     setShowScrollBottomBtn(false);
-  }, [session.id]);
+  }, [session.id, clearAllAttachments]);
 
   // Load durable events for active session
   useEffect(() => {
@@ -1049,6 +1096,9 @@ export function ConversationStage({
           sessionId: session.id,
         });
         const previewUrl = file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined;
+        if (previewUrl) {
+          activeBlobUrlsRef.current.add(previewUrl);
+        }
         setAttachments((prev) => [
           ...prev,
           {
@@ -1239,7 +1289,7 @@ export function ConversationStage({
         );
         if (res.ok) {
           setPromptProgrammatically("");
-          setAttachments([]);
+          clearAllAttachments();
           toast.success(
             artifactRefs.length > 0
               ? `已发送运行中实时纠偏指令（附带 ${artifactRefs.length} 个附件）`
@@ -1251,7 +1301,7 @@ export function ConversationStage({
       }
 
       setPromptProgrammatically("");
-      setAttachments([]);
+      clearAllAttachments();
       await sendTurnPrompt(composedText, artifactRefs);
     } catch (err) {
       setOptimisticMsg(null);
@@ -1471,13 +1521,17 @@ export function ConversationStage({
         </div>
       )}
 
-      {/* Unified 48px Contextual Header (P1-01, P1-06, P1-09) */}
+      {/* Unified 48px Contextual Header (P1-01, P1-06, P1-09, FE-P0-6 drag region + clearance) */}
       <header
         className="nous-topbar"
+        data-tauri-drag-region=""
         style={{
           height: "var(--topbar-height, 48px)",
           minHeight: "var(--topbar-height, 48px)",
-          padding: "0 14px",
+          paddingTop: 0,
+          paddingBottom: 0,
+          paddingRight: 14,
+          paddingLeft: Math.max(14, topBarLeftInset),
           borderBottom: "1px solid var(--border-hairline)",
           display: "flex",
           alignItems: "center",
@@ -1486,7 +1540,10 @@ export function ConversationStage({
           flexShrink: 0,
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+        <div
+          data-tauri-drag-region=""
+          style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1, height: "100%" }}
+        >
           {/* Parent Session Breadcrumb when viewing child delegation (P1-06) */}
           {session.parentSessionId && onOpenSession && (
             <button
@@ -1582,8 +1639,8 @@ export function ConversationStage({
             </div>
           )}
 
-          <div style={{ minWidth: 0, flex: 1, overflow: "hidden" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+          <div data-tauri-drag-region="" style={{ minWidth: 0, flex: 1, overflow: "hidden" }}>
+            <div data-tauri-drag-region="" style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
               {editingTitle ? (
                 <input
                   className="ui-input"
@@ -1635,32 +1692,19 @@ export function ConversationStage({
                   style={{
                     border: "none",
                     cursor: onOpenWorkstream ? "pointer" : "default",
-                    maxWidth: 168,
+                    maxWidth: 196,
                     overflow: "hidden",
                     flexShrink: 0,
                   }}
-                  title={`所属事项：${linkedWorkstream?.title ?? session.workstreamId}（点击打开事项视图）`}
+                  title={`所属事项：${linkedWorkstream?.title ?? session.workstreamId}${session.stageTag ? ` · 阶段：${session.stageTag}` : ""}${session.contextMode === "minimal" ? "（极简独立视角）" : ""}（点击打开事项视图）`}
                   onClick={() => onOpenWorkstream?.(session.workstreamId!)}
                 >
                   <Layers size={10} style={{ flexShrink: 0 }} />
                   <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                     {linkedWorkstream?.title ?? session.workstreamId}
+                    {session.stageTag ? ` · ${session.stageTag}` : ""}
                   </span>
                 </button>
-              )}
-              {session.stageTag && (
-                <span className="ui-badge" style={{ flexShrink: 0 }}>
-                  {session.stageTag}
-                </span>
-              )}
-              {session.contextMode === "minimal" && (
-                <span
-                  className="ui-badge ui-badge-warn"
-                  style={{ flexShrink: 0 }}
-                  title="极简独立视角：仅注入事项目标首段与按需文档目录"
-                >
-                  minimal
-                </span>
               )}
 
               {isRunning && (
@@ -1673,11 +1717,7 @@ export function ConversationStage({
                   待审批
                 </span>
               )}
-              {session.status === "cancelled" && (
-                <span className="ui-badge" style={{ flexShrink: 0 }}>
-                  已中止
-                </span>
-              )}
+              <div data-tauri-drag-region="" style={{ flex: "1 1 0px", minWidth: 12, alignSelf: "stretch" }} />
             </div>
 
             <div
@@ -2839,7 +2879,7 @@ export function ConversationStage({
                     </span>
                     <button
                       type="button"
-                      onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
+                      onClick={() => removeAttachmentById(att.id)}
                       aria-label={`移除附件 ${att.label}`}
                       style={{
                         border: "none",

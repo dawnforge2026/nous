@@ -15,6 +15,7 @@ import type {
   CanonicalTurnEvent,
   EffortLevel,
   McpServerConfig,
+  PermissionLevel,
   ProviderCapabilities,
 } from "@nous/protocol";
 import { sanitizeAgentEnv } from "./env-sanitizer.js";
@@ -29,6 +30,12 @@ export interface AcpServerLaunchConfig {
   sandboxAllowWriteDirs?: string[];
   /** Optional provider-level ACP permission policy (`auto_l1` | `strict_ask` | `bypass`). */
   acpPermissionPolicy?: AcpPermissionPolicy;
+  /**
+   * Optional CLI bypass flags (e.g. `--dangerously-skip-permissions`) injected ONLY into an
+   * isolated non-`L0` warm process pool when `effectiveAcpPolicy === "bypass"`.
+   * NEVER injected into shared or `L0` processes.
+   */
+  cliBypassArgs?: string[];
   /** Codex cold-start takes 10-15s; Phase 0 locked default >= 35s. */
   initializeTimeoutMs?: number;
   /** Idle timeout before a warm pooled ACP child process is evicted (default 5 min). */
@@ -50,9 +57,15 @@ export interface AcpRunTurnOptions {
   cwd: string;
   prompt: string;
   systemPrompt?: string;
+  /** Compact incremental context refresh (e.g. updated Workstream briefMd) prepended on Turn 2+ warm resume. */
+  systemContextUpdate?: string;
   model?: string;
   effort?: EffortLevel;
   nativeSessionRef?: string;
+  /** Turn permission level (`L0` | `L1` | `L2`) used to isolate warm ACP pools and hard-block CLI bypass for `L0`. */
+  permissionLevel?: PermissionLevel;
+  /** Optional per-turn ACP permission policy override (`auto_l1` | `strict_ask` | `bypass`). */
+  acpPermissionPolicy?: AcpPermissionPolicy;
   artifacts?: ArtifactRef[];
   sandbox?: SandboxSpec | null;
   mcpServers?: McpServerConfig[];
@@ -205,8 +218,40 @@ function toAcpMcpServers(mcpServers: McpServerConfig[] | undefined): acp.McpServ
   return out;
 }
 
-function computePoolKey(providerId: string, cwd: string, sandbox: SandboxSpec | null | undefined): string {
+const CLI_BYPASS_FLAGS = new Set([
+  "--dangerously-skip-permissions",
+  "--allow-dangerously-skip-permissions",
+]);
+
+export function isAgyAcpConfig(config: Pick<AcpServerLaunchConfig, "id" | "command">): boolean {
+  const cmdBase = (config.command.split(/[\\/]/).pop() ?? "").toLowerCase();
+  return (
+    config.id === "agy-acp" ||
+    cmdBase === "agy" ||
+    cmdBase === "agy.exe" ||
+    cmdBase === "agy.cmd"
+  );
+}
+
+/**
+ * Computes the warm ACP child process pool key, strictly partitioning processes by
+ * `(providerId, cwd, sandbox, permissionLevel, effectiveAcpPolicy)` so `L0` read-only
+ * sessions can NEVER share a warm process with `L1`/`L2` or CLI-bypass workers.
+ */
+export function computePoolKey(
+  providerId: string,
+  cwd: string,
+  sandbox: SandboxSpec | null | undefined,
+  permissionLevel?: PermissionLevel,
+  acpPermissionPolicy: AcpPermissionPolicy = "auto_l1",
+): string {
   const normCwd = resolve(cwd);
+  const permBucket = permissionLevel ?? "unspecified";
+  // Fail-closed: L0 and unspecified permission levels can never land in a bypass bucket.
+  const effectivePolicy: AcpPermissionPolicy =
+    (permBucket === "L0" || permBucket === "unspecified") && acpPermissionPolicy === "bypass"
+      ? "strict_ask"
+      : acpPermissionPolicy;
   const sandboxSig = sandbox
     ? JSON.stringify({
         allowWriteDirs: [...sandbox.allowWriteDirs].map((d) => resolve(d)).sort(),
@@ -216,10 +261,45 @@ function computePoolKey(providerId: string, cwd: string, sandbox: SandboxSpec | 
       })
     : "unsandboxed";
   const digest = createHash("sha256")
-    .update(`${providerId}\0${normCwd}\0${sandboxSig}`)
+    .update(`${providerId}\0${normCwd}\0${sandboxSig}\0${permBucket}\0${effectivePolicy}`)
     .digest("hex")
     .slice(0, 16);
   return `${providerId}:${digest}`;
+}
+
+/**
+ * Resolves the exact CLI args used to spawn an ACP worker for `(permissionLevel, effectiveAcpPolicy)`.
+ * Hard-enforces:
+ * - Any CLI bypass flags (`--dangerously-skip-permissions`) present in `config.args` are ALWAYS stripped first.
+ * - CLI bypass flags are ONLY appended when `permissionLevel` is explicitly non-`L0` (`"L1"` or `"L2"`)
+ *   AND `effectiveAcpPolicy === "bypass"`.
+ */
+export function resolveEffectiveSpawnArgs(
+  config: AcpServerLaunchConfig,
+  permissionLevel: PermissionLevel | undefined,
+  effectiveAcpPolicy: AcpPermissionPolicy,
+): string[] {
+  const baseArgs = (config.args ?? []).filter((arg) => !CLI_BYPASS_FLAGS.has(arg));
+  const allowCliBypass =
+    permissionLevel !== undefined &&
+    permissionLevel !== "L0" &&
+    effectiveAcpPolicy === "bypass";
+  if (!allowCliBypass) {
+    return baseArgs;
+  }
+  const bypassArgs =
+    config.cliBypassArgs && config.cliBypassArgs.length > 0
+      ? config.cliBypassArgs
+      : isAgyAcpConfig(config)
+        ? ["--dangerously-skip-permissions"]
+        : [];
+  const out = [...baseArgs];
+  for (const flag of bypassArgs) {
+    if (!out.includes(flag)) {
+      out.push(flag);
+    }
+  }
+  return out;
 }
 
 function readNum(obj: Record<string, unknown>, keys: string[]): number | null {
@@ -502,8 +582,21 @@ export class AcpProviderAdapter {
       };
     }
 
-    const poolKey = computePoolKey(this.config.id, opts.cwd, opts.sandbox);
-    const entry = await this.acquireWarmProcess(poolKey, opts);
+    const effectiveAcpPolicy: AcpPermissionPolicy =
+      opts.acpPermissionPolicy ?? this.config.acpPermissionPolicy ?? "auto_l1";
+    const poolKey = computePoolKey(
+      this.config.id,
+      opts.cwd,
+      opts.sandbox,
+      opts.permissionLevel,
+      effectiveAcpPolicy,
+    );
+    const spawnArgs = resolveEffectiveSpawnArgs(
+      this.config,
+      opts.permissionLevel,
+      effectiveAcpPolicy,
+    );
+    const entry = await this.acquireWarmProcess(poolKey, opts, spawnArgs);
     if (opts.signal?.aborted) {
       return {
         stopReason: "cancelled",
@@ -559,7 +652,10 @@ export class AcpProviderAdapter {
         };
       }
 
-      // Prepare prompt text: if agent lacks native systemPrompt support, prepend once on first turn
+      // Prepare prompt text:
+      // - On a fresh session lacking native systemPrompt support, prepend `<system_instructions>` once.
+      // - On a resumed warm session (`nativeSessionRef` present & resumed) with `systemContextUpdate`,
+      //   prepend a compact `[SYSTEM_CONTEXT_UPDATE]` block so updated Workstream briefMd reaches Turn 2+.
       let effectivePrompt = opts.prompt;
       if (
         opts.systemPrompt?.trim() &&
@@ -568,6 +664,8 @@ export class AcpProviderAdapter {
       ) {
         effectivePrompt = `<system_instructions>\n${opts.systemPrompt.trim()}\n</system_instructions>\n\n${opts.prompt}`;
         entry.systemPromptAppliedSessions.add(sessionId);
+      } else if (resumed && opts.nativeSessionRef && opts.systemContextUpdate?.trim()) {
+        effectivePrompt = `[SYSTEM_CONTEXT_UPDATE]\n${opts.systemContextUpdate.trim()}\n[/SYSTEM_CONTEXT_UPDATE]\n\n${opts.prompt}`;
       }
 
       const turnCtx: ActiveTurnContext = {
@@ -733,6 +831,7 @@ export class AcpProviderAdapter {
   private async acquireWarmProcess(
     poolKey: string,
     opts: AcpRunTurnOptions,
+    spawnArgs: string[],
   ): Promise<WarmProcessEntry> {
     const existing = this.pool.get(poolKey);
     if (
@@ -771,6 +870,7 @@ export class AcpProviderAdapter {
         poolKey,
         opts.cwd,
         opts.sandbox,
+        spawnArgs,
         abortController.signal,
       ).finally(() => {
         if (this.pendingSpawns.get(poolKey) === record) {
@@ -825,6 +925,7 @@ export class AcpProviderAdapter {
     poolKey: string,
     cwd: string,
     sandbox: SandboxSpec | null | undefined,
+    spawnArgs: string[],
     spawnAbortSignal: AbortSignal,
   ): Promise<WarmProcessEntry> {
     // Enforce max warm pool size by evicting oldest idle entry
@@ -849,10 +950,10 @@ export class AcpProviderAdapter {
     });
 
     const prepared = sandbox
-      ? prepareSandboxedCommand(this.config.command, this.config.args ?? [], sandbox)
+      ? prepareSandboxedCommand(this.config.command, spawnArgs, sandbox)
       : {
           executable: this.config.command,
-          args: this.config.args ?? [],
+          args: spawnArgs,
           cleanup: () => undefined,
           sandboxed: false,
         };
@@ -1018,7 +1119,7 @@ export class AcpProviderAdapter {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
           },
-          clientInfo: { name: "nous-node-agent", version: "0.7.0" },
+          clientInfo: { name: "nous-node-agent", version: "0.7.1" },
         }),
         new Promise<never>((_, reject) => {
           initTimer = setTimeout(

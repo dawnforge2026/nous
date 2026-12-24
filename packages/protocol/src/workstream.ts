@@ -178,5 +178,6 @@ export const WorkstreamSearchHitSchema = z.object({
   closureSummary: z.string().nullable().optional(),
   archivedAt: z.number().int().positive().nullable().optional(),
   updatedAt: z.number().int().positive(),
+  snippet: z.string().optional(),
 });
 export type WorkstreamSearchHit = z.infer<typeof WorkstreamSearchHitSchema>;

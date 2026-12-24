@@ -87,7 +87,7 @@ export function TerminalView({
     }
   }, [defaultCwd]);
 
-  // Reset per-node transient state when switching nodes
+  // Reset per-node transient state ONLY when nodeId actually changes
   useEffect(() => {
     setActiveName("");
     setTerminals([]);
@@ -96,6 +96,9 @@ export function TerminalView({
     setHerdrAvailable(null);
     setNotice(null);
     setWsConnected(false);
+  }, [nodeId]);
+
+  useEffect(() => {
     if (!cmdDirtyRef.current) {
       setNewCmd(defaultShellForPlatform(selectedNode?.platform));
     }
@@ -167,7 +170,6 @@ export function TerminalView({
   const refreshList = useCallback(async () => {
     if (!nodeId) return;
     const seq = ++listReqSeqRef.current;
-    setAvailable(null);
     setNotice(null);
     try {
       const res = await hubFetch<PtyListResponse>(

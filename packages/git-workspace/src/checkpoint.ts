@@ -2,9 +2,10 @@ import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { runGit } from "./git-exec.js";
+import { assertSafeGitRef, runGit } from "./git-exec.js";
 
 const CHECKPOINT_REF_PREFIX = "refs/agentos/checkpoints";
+const SAFE_CHECKPOINT_REF_RE = /^refs\/agentos\/checkpoints\/[A-Za-z0-9._/-]+$/;
 const DEFAULT_MAX_UNTRACKED_BYTES = 10 * 1024 * 1024; // 10 MiB
 
 export interface CaptureCheckpointOptions {
@@ -32,8 +33,37 @@ export interface CheckpointEntry {
   commitOid: string;
 }
 
+function assertSafeCheckpointSessionId(sessionId: string): string {
+  const safe = assertSafeGitRef(sessionId, "sessionId");
+  if (safe.includes("/") || !/^[A-Za-z0-9._-]+$/.test(safe)) {
+    throw new Error(`Invalid checkpoint sessionId "${sessionId}": must contain only [A-Za-z0-9._-]`);
+  }
+  return safe;
+}
+
+export function assertSafeCheckpointRestoreRef(refName: string): string {
+  const safeRef = assertSafeGitRef(refName, "refName");
+  if (safeRef === "HEAD") {
+    return safeRef;
+  }
+  if (
+    !safeRef.startsWith(`${CHECKPOINT_REF_PREFIX}/`) ||
+    !SAFE_CHECKPOINT_REF_RE.test(safeRef) ||
+    /[~^]/.test(safeRef)
+  ) {
+    throw new Error(
+      `Invalid restoreCheckpoint refName "${refName}": only "HEAD" or "${CHECKPOINT_REF_PREFIX}/..." refs are allowed`,
+    );
+  }
+  return safeRef;
+}
+
 export function checkpointRefName(sessionId: string, turnIndex: number): string {
-  return `${CHECKPOINT_REF_PREFIX}/${sessionId}/turn/${turnIndex}`;
+  const safeSession = assertSafeCheckpointSessionId(sessionId);
+  if (!Number.isInteger(turnIndex) || turnIndex < 0) {
+    throw new Error(`Invalid checkpoint turnIndex: ${turnIndex}`);
+  }
+  return `${CHECKPOINT_REF_PREFIX}/${safeSession}/turn/${turnIndex}`;
 }
 
 async function resolveOptionalRef(cwd: string, ref: string): Promise<string | null> {
@@ -54,6 +84,7 @@ async function resolveOptionalRef(cwd: string, ref: string): Promise<string | nu
 export async function captureCheckpoint(
   opts: CaptureCheckpointOptions,
 ): Promise<CaptureCheckpointResult> {
+  const safeSessionId = assertSafeCheckpointSessionId(opts.sessionId);
   const cwd = resolve(opts.worktreePath);
   const maxBytes = opts.maxUntrackedFileBytes ?? DEFAULT_MAX_UNTRACKED_BYTES;
   const tmpIndex = join(tmpdir(), `nous-git-idx-${randomUUID()}`);
@@ -111,10 +142,10 @@ export async function captureCheckpoint(
 
     // 4. Write tree & check deduplication against previous turn
     const treeOid = (await runGit(cwd, ["write-tree"], indexEnv)).stdout.trim();
-    const refName = checkpointRefName(opts.sessionId, opts.turnIndex);
+    const refName = checkpointRefName(safeSessionId, opts.turnIndex);
 
     const prevRef =
-      opts.turnIndex > 1 ? checkpointRefName(opts.sessionId, opts.turnIndex - 1) : null;
+      opts.turnIndex > 1 ? checkpointRefName(safeSessionId, opts.turnIndex - 1) : null;
     const prevCommitOid = prevRef ? await resolveOptionalRef(cwd, prevRef) : null;
 
     if (prevCommitOid) {
@@ -142,7 +173,7 @@ export async function captureCheckpoint(
     if (parentOid) {
       commitArgs.push("-p", parentOid);
     }
-    commitArgs.push("-m", `nous checkpoint session=${opts.sessionId} turn=${opts.turnIndex}`);
+    commitArgs.push("-m", `nous checkpoint session=${safeSessionId} turn=${opts.turnIndex}`);
 
     const commitOid = (
       await runGit(cwd, commitArgs, {
@@ -159,7 +190,7 @@ export async function captureCheckpoint(
     let additions = 0;
     let deletions = 0;
     if (parentOid) {
-      const { stdout: numstatRaw } = await runGit(cwd, ["diff", "--numstat", parentOid, commitOid]).catch(() => ({
+      const { stdout: numstatRaw } = await runGit(cwd, ["diff", "--numstat", parentOid, commitOid, "--"]).catch(() => ({
         stdout: "",
       }));
       for (const line of numstatRaw.split(/\r?\n/).filter(Boolean)) {
@@ -193,8 +224,9 @@ export async function listCheckpoints(
   worktreePath: string,
   sessionId: string,
 ): Promise<CheckpointEntry[]> {
+  const safeSessionId = assertSafeCheckpointSessionId(sessionId);
   const cwd = resolve(worktreePath);
-  const prefix = `${CHECKPOINT_REF_PREFIX}/${sessionId}/turn/`;
+  const prefix = `${CHECKPOINT_REF_PREFIX}/${safeSessionId}/turn/`;
   const { stdout } = await runGit(cwd, [
     "for-each-ref",
     "--format=%(refname) %(objectname)",
@@ -218,12 +250,15 @@ export async function diffCheckpoints(
   fromRef: string,
   toRef: string,
 ): Promise<string> {
+  const safeFrom = assertSafeGitRef(fromRef, "fromRef");
+  const safeTo = assertSafeGitRef(toRef, "toRef");
   const { stdout } = await runGit(resolve(worktreePath), [
     "-c",
     "core.quotePath=false",
     "diff",
-    fromRef,
-    toRef,
+    safeFrom,
+    safeTo,
+    "--",
   ]);
   return stdout;
 }
@@ -234,16 +269,27 @@ export const getDiffBetweenRefs = diffCheckpoints;
  * Restores the working tree files to the exact snapshot captured in `refName`,
  * using an isolated temp index so HEAD and the user's real `.git/index` stay intact,
  * and cleans up any non-ignored files created after that snapshot.
+ *
+ * Strictly whitelists `HEAD` and `refs/agentos/checkpoints/...` refs to prevent arbitrary
+ * ref checkout or Git flag injection.
  */
 export async function restoreCheckpoint(
   worktreePath: string,
   refName: string,
 ): Promise<{ restoredFiles: number; removedExtraFiles: string[] }> {
+  const safeRef = assertSafeCheckpointRestoreRef(refName);
   const cwd = resolve(worktreePath);
   const tmpIndex = join(tmpdir(), `nous-git-restore-${randomUUID()}`);
 
   try {
-    const { stdout: targetFilesRaw } = await runGit(cwd, ["ls-tree", "-r", "--name-only", "-z", refName]);
+    const { stdout: targetFilesRaw } = await runGit(cwd, [
+      "ls-tree",
+      "-r",
+      "--name-only",
+      "-z",
+      safeRef,
+      "--",
+    ]);
     const targetFiles = new Set(targetFilesRaw.split("\0").filter(Boolean));
 
     // Find current tracked + untracked (non-ignored) files to remove extras created after snapshot
@@ -264,7 +310,7 @@ export async function restoreCheckpoint(
     }
 
     const indexEnv = { GIT_INDEX_FILE: tmpIndex };
-    await runGit(cwd, ["read-tree", refName], indexEnv);
+    await runGit(cwd, ["read-tree", safeRef], indexEnv);
     await runGit(cwd, ["checkout-index", "-a", "-f"], indexEnv);
 
     return { restoredFiles: targetFiles.size, removedExtraFiles };
@@ -274,8 +320,9 @@ export async function restoreCheckpoint(
 }
 
 export async function pruneCheckpoints(worktreePath: string, sessionId: string): Promise<number> {
+  const safeSessionId = assertSafeCheckpointSessionId(sessionId);
   const cwd = resolve(worktreePath);
-  const entries = await listCheckpoints(cwd, sessionId);
+  const entries = await listCheckpoints(cwd, safeSessionId);
   for (const e of entries) {
     await runGit(cwd, ["update-ref", "-d", e.refName]);
   }
@@ -287,8 +334,9 @@ export async function pruneCheckpointsAfter(
   sessionId: string,
   targetTurnIndex: number,
 ): Promise<number> {
+  const safeSessionId = assertSafeCheckpointSessionId(sessionId);
   const cwd = resolve(worktreePath);
-  const entries = (await listCheckpoints(cwd, sessionId)).filter(
+  const entries = (await listCheckpoints(cwd, safeSessionId)).filter(
     (e) => e.turnIndex > targetTurnIndex,
   );
   for (const e of entries) {

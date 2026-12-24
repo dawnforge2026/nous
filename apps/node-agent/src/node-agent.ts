@@ -106,7 +106,12 @@ export interface NodeAgentOptions {
   /** TCP/WS handshake timeout in ms (default 10s). */
   handshakeTimeoutMs?: number;
   reconnectBaseDelayMs?: number;
+  /** Timeout in ms for pending ACP approval requests before auto-denying (default 310s, aligned with Hub 300s + grace). */
+  approvalTimeoutMs?: number;
 }
+
+const DEFAULT_APPROVAL_TIMEOUT_MS = 310_000;
+const MAX_FENCED_GENERATIONS = 1024;
 
 interface ActiveRunState {
   runId: string;
@@ -116,6 +121,12 @@ interface ActiveRunState {
   abort: AbortController;
   lastEventSeq: number;
   completion?: Promise<unknown>;
+}
+
+interface PendingApprovalEntry {
+  runId: string;
+  settle: (decision: ApprovalDecision) => void;
+  timer: NodeJS.Timeout;
 }
 
 /**
@@ -189,7 +200,7 @@ export class NodeAgent {
   private readonly activeRuns = new Map<string, ActiveRunState>();
   /** Highest generation established by `session.cancel` per session, fencing stale late `session.run_turn` RPCs. */
   private readonly fencedGenerations = new Map<string, number>();
-  private readonly pendingApprovals = new Map<string, (decision: ApprovalDecision) => void>();
+  private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
   private readonly allowedRoots: string[];
   private readonly sandboxPolicy: NodeSandboxAllowlistOptions;
   private readonly acpPermissionPolicy: AcpPermissionPolicy;
@@ -204,6 +215,7 @@ export class NodeAgent {
   private readonly maxMissedPongs: number;
   private readonly handshakeTimeoutMs: number;
   private readonly reconnectBaseDelayMs: number;
+  private readonly approvalTimeoutMs: number;
 
   private ws: WebSocket | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
@@ -234,6 +246,7 @@ export class NodeAgent {
     this.maxMissedPongs = Math.max(1, opts.maxMissedPongs ?? 2);
     this.handshakeTimeoutMs = opts.handshakeTimeoutMs ?? 10_000;
     this.reconnectBaseDelayMs = opts.reconnectBaseDelayMs ?? 200;
+    this.approvalTimeoutMs = Math.max(50, opts.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS);
     this.browser = opts.browserBridge ?? new BrowserBridge(opts.browserOptions);
     this.herdrExplicitlyInjected = Boolean(opts.herdrRuntime);
     this.pty =
@@ -315,6 +328,15 @@ export class NodeAgent {
     }
   }
 
+  private rejectPendingApprovals(predicate?: (entry: PendingApprovalEntry) => boolean): void {
+    for (const [approvalId, entry] of [...this.pendingApprovals.entries()]) {
+      if (predicate && !predicate(entry)) continue;
+      this.pendingApprovals.delete(approvalId);
+      clearTimeout(entry.timer);
+      entry.settle("reject");
+    }
+  }
+
   public async stop(): Promise<void> {
     this.stopped = true;
     for (const waiter of this.readyWaiters.splice(0)) {
@@ -331,10 +353,8 @@ export class NodeAgent {
       run.abort.abort();
       if (run.completion) completions.push(run.completion);
     }
-    for (const resolveApproval of this.pendingApprovals.values()) {
-      resolveApproval("reject");
-    }
-    this.pendingApprovals.clear();
+    this.rejectPendingApprovals();
+    this.fencedGenerations.clear();
     await this.browser.dispose().catch(() => undefined);
     await this.interactivePty.dispose().catch(() => undefined);
     if (this.ws) {
@@ -396,6 +416,25 @@ export class NodeAgent {
       if (msg.id === "register-handshake" && "result" in msg) {
         this.registered = true;
         this.reconnectAttempt = 0;
+        const reconcile = (
+          msg.result as
+            | {
+                reconcile?: {
+                  retiredRunIds?: string[];
+                  staleRunsToCancel?: Array<{ runId: string }>;
+                };
+              }
+            | undefined
+        )?.reconcile;
+        if (reconcile) {
+          const deadRuns = new Set<string>([
+            ...(reconcile.retiredRunIds ?? []),
+            ...(reconcile.staleRunsToCancel?.map((s) => s.runId) ?? []),
+          ]);
+          if (deadRuns.size > 0) {
+            this.rejectPendingApprovals((entry) => deadRuns.has(entry.runId));
+          }
+        }
         this.startHeartbeat();
         this.startPingMonitor(ws);
         for (const waiter of this.readyWaiters.splice(0)) {
@@ -449,13 +488,19 @@ export class NodeAgent {
       this.registered = false;
       this.stopHeartbeatAndPing();
       this.detachAllPtyStreams();
-      if (code === 4003 && this.readyWaiters.length > 0) {
-        const reason = reasonBuf.toString("utf-8") || "Node authentication or enrollment rejected";
-        for (const waiter of this.readyWaiters.splice(0)) {
-          waiter.reject(new Error(`NodeAgent ${this.identity.nodeId} rejected (4003): ${reason}`));
+      if (code === 4003) {
+        // Fatal auth/enrollment rejection: cannot recover pending approvals on this link
+        this.rejectPendingApprovals();
+        if (this.readyWaiters.length > 0) {
+          const reason = reasonBuf.toString("utf-8") || "Node authentication or enrollment rejected";
+          for (const waiter of this.readyWaiters.splice(0)) {
+            waiter.reject(new Error(`NodeAgent ${this.identity.nodeId} rejected (4003): ${reason}`));
+          }
         }
       }
-      if (!this.stopped) {
+      if (this.stopped) {
+        this.rejectPendingApprovals();
+      } else {
         this.scheduleReconnect();
       }
     });
@@ -587,9 +632,12 @@ export class NodeAgent {
               cwd: parsed.cwd,
               prompt: parsed.userPrompt,
               systemPrompt: parsed.systemPrompt,
+              systemContextUpdate: parsed.systemContextUpdate,
               model: parsed.model,
               effort: parsed.effort,
               nativeSessionRef: parsed.nativeSessionRef,
+              permissionLevel: parsed.permissionLevel,
+              acpPermissionPolicy: effectiveAcpPolicy,
               artifacts: parsed.artifacts,
               sandbox: parsed.useSandbox
                 ? buildTurnSandboxSpec({
@@ -655,7 +703,11 @@ export class NodeAgent {
 
                 const approvalId = `appr_${randomUUID().slice(0, 12)}`;
                 return new Promise<ApprovalDecision>((resolveDecision) => {
+                  let settled = false;
                   const settle = (decision: ApprovalDecision) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
                     abort.signal.removeEventListener("abort", onAbort);
                     resolveDecision(decision);
                   };
@@ -664,7 +716,18 @@ export class NodeAgent {
                       settle("reject");
                     }
                   };
-                  this.pendingApprovals.set(approvalId, settle);
+                  const timer = setTimeout(() => {
+                    if (this.pendingApprovals.delete(approvalId)) {
+                      settle("reject");
+                    }
+                  }, this.approvalTimeoutMs);
+                  timer.unref?.();
+
+                  this.pendingApprovals.set(approvalId, {
+                    runId: parsed.runId,
+                    settle,
+                    timer,
+                  });
                   abort.signal.addEventListener("abort", onAbort, { once: true });
 
                   this.sendJson({
@@ -709,6 +772,7 @@ export class NodeAgent {
               });
             })
             .finally(() => {
+              this.rejectPendingApprovals((entry) => entry.runId === parsed.runId);
               this.activeRuns.delete(parsed.runId);
             });
           return;
@@ -744,10 +808,6 @@ export class NodeAgent {
 
         case "session.cancel": {
           const parsed = SessionCancelParamsSchema.parse(params);
-          const prevFence = this.fencedGenerations.get(parsed.sessionId) ?? 0;
-          if (parsed.newGeneration > prevFence) {
-            this.fencedGenerations.set(parsed.sessionId, parsed.newGeneration);
-          }
           let cancelled = 0;
           for (const run of this.activeRuns.values()) {
             if (
@@ -759,18 +819,33 @@ export class NodeAgent {
               cancelled++;
             }
           }
+          if (parsed.reason === "session_deleted" || parsed.reason === "bot_deleted") {
+            this.fencedGenerations.delete(parsed.sessionId);
+          } else {
+            const prevFence = this.fencedGenerations.get(parsed.sessionId) ?? 0;
+            if (parsed.newGeneration > prevFence) {
+              this.fencedGenerations.delete(parsed.sessionId);
+              this.fencedGenerations.set(parsed.sessionId, parsed.newGeneration);
+              while (this.fencedGenerations.size > MAX_FENCED_GENERATIONS) {
+                const oldestKey = this.fencedGenerations.keys().next().value;
+                if (oldestKey === undefined) break;
+                this.fencedGenerations.delete(oldestKey);
+              }
+            }
+          }
           replyOk({ cancelled });
           return;
         }
 
         case "policy.approval_resolve": {
           const parsed = ApprovalResolutionSchema.parse(params);
-          const resolver = this.pendingApprovals.get(parsed.approvalId);
-          if (resolver) {
+          const pending = this.pendingApprovals.get(parsed.approvalId);
+          if (pending) {
             this.pendingApprovals.delete(parsed.approvalId);
-            resolver(parsed.decision);
+            clearTimeout(pending.timer);
+            pending.settle(parsed.decision);
           }
-          replyOk({ resolved: Boolean(resolver) });
+          replyOk({ resolved: Boolean(pending) });
           return;
         }
 

@@ -13,9 +13,13 @@ import {
   HerdrPtyRuntime,
   hostExec,
   InteractivePtyManager,
+  isProcessAlive,
+  MAX_PTY_BUFFER_BYTES,
   resolveManifestTargetKey,
   runDoctor,
+  sliceTrailingUtf8Bytes,
   syncManifestDependencies,
+  Utf8ByteRingBuffer,
 } from "./index.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -317,4 +321,150 @@ describe("@nous/node-runtimes", () => {
       await mgr.dispose();
     }
   }, 15_000);
+
+  it("PR #19 [BE-P1-5]: decodes split multi-byte UTF-8 CJK chunks without U+FFFD, enforces byte-accurate 256KiB ring buffer, evicts exited sessions, and kills Unix PTY child process groups", async () => {
+    // 1. Byte-accurate 256 KiB ring buffer on 3-byte CJK & 4-byte emoji characters
+    expect(MAX_PTY_BUFFER_BYTES).toBe(256 * 1024);
+    expect(sliceTrailingUtf8Bytes("中🚀文", 5)).toBe("文"); // skips 3 continuation bytes of 🚀 cleanly
+    expect(sliceTrailingUtf8Bytes("中🚀文", 7)).toBe("🚀文"); // exact 4 + 3 = 7 bytes
+
+    const ring = new Utf8ByteRingBuffer(MAX_PTY_BUFFER_BYTES);
+    const cjkChunk = "中文测试🚀".repeat(500); // 16 UTF-8 bytes * 500 = 8000 bytes per chunk
+    for (let i = 0; i < 45; i++) {
+      ring.push(`[${String(i).padStart(2, "0")}]${cjkChunk}\n`);
+    }
+    const text = ring.toString();
+    const byteLen = Buffer.byteLength(text, "utf8");
+    expect(byteLen).toBeLessThanOrEqual(MAX_PTY_BUFFER_BYTES);
+    expect(byteLen).toBeGreaterThan(MAX_PTY_BUFFER_BYTES - 16);
+    expect(ring.byteLength).toBe(byteLen);
+    expect(text).not.toContain("\uFFFD");
+    expect(text).toContain("[44]中文测试🚀");
+    expect(text).not.toContain("[00]中文测试🚀");
+
+    // Single oversized chunk (> maxBytes) also trims cleanly on UTF-8 boundary
+    const smallRing = new Utf8ByteRingBuffer(17);
+    smallRing.push("你好世界和平🚀终");
+    const smallText = smallRing.toString();
+    expect(Buffer.byteLength(smallText, "utf8")).toBeLessThanOrEqual(17);
+    expect(smallText).not.toContain("\uFFFD");
+    expect(smallText.endsWith("🚀终")).toBe(true);
+
+    // 2. Real InteractivePtyManager streaming split multi-byte UTF-8 CJK + emoji bytes across chunks
+    const mgr = new InteractivePtyManager({ maxExitedSessions: 2, exitedSessionTtlMs: 60_000 });
+    try {
+      let streamed = "";
+      let exited = false;
+      const splitScript = [
+        "const buf = Buffer.from('CJK_START:你好世界🚀测试:CJK_END\\n', 'utf8');",
+        "let i = 0;",
+        "const timer = setInterval(() => {",
+        "  if (i >= buf.length) { clearInterval(timer); process.exit(0); return; }",
+        "  process.stdout.write(buf.subarray(i, i + 1));",
+        "  i += 1;",
+        "}, 4);",
+      ].join(" ");
+
+      mgr.start({
+        name: "utf8-split",
+        cwd: tmpdir(),
+        command: [process.execPath, "-e", splitScript],
+      });
+      mgr.subscribe("utf8-split", {
+        onData: (chunk) => {
+          streamed += chunk;
+        },
+        onExit: () => {
+          exited = true;
+        },
+      });
+
+      const utf8Deadline = Date.now() + 8000;
+      while (Date.now() < utf8Deadline && !exited) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      expect(exited).toBe(true);
+      expect(streamed).toContain("CJK_START:你好世界🚀测试:CJK_END");
+      expect(streamed).not.toContain("\uFFFD");
+      const history = mgr.getHistory("utf8-split");
+      expect(history).toContain("CJK_START:你好世界🚀测试:CJK_END");
+      expect(history).not.toContain("\uFFFD");
+
+      // 3. Exited PTY session eviction caps retained exited sessions at maxExitedSessions (2)
+      for (const name of ["short-1", "short-2", "short-3"]) {
+        let done = false;
+        mgr.start({
+          name,
+          cwd: tmpdir(),
+          command: [process.execPath, "-e", `console.log(${JSON.stringify(name)})`],
+        });
+        mgr.subscribe(name, {
+          onData: () => undefined,
+          onExit: () => {
+            done = true;
+          },
+        });
+        const d = Date.now() + 5000;
+        while (Date.now() < d && !done) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        expect(done).toBe(true);
+        // Ensure distinct exitedAt timestamps
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const remaining = mgr.list().map((s) => s.name);
+      expect(remaining.length).toBeLessThanOrEqual(2);
+      expect(remaining).toContain("short-3");
+      expect(remaining).not.toContain("utf8-split");
+
+      // 4. Unix PTY bridge SIGTERM/EOF kills the entire spawned child process group (zero orphan escape!)
+      if (process.platform !== "win32") {
+        let pgOutput = "";
+        const pgInfo = mgr.start({
+          name: "pg-cleanup",
+          cwd: tmpdir(),
+          command: ["/bin/sh"],
+        });
+        expect(pgInfo.isRealPty).toBe(true);
+        mgr.subscribe("pg-cleanup", {
+          onData: (chunk) => {
+            pgOutput += chunk;
+          },
+        });
+
+        mgr.write("pg-cleanup", "sleep 60 & echo BG_PID=$!");
+        let bgPid = 0;
+        const pidDeadline = Date.now() + 5000;
+        while (Date.now() < pidDeadline) {
+          const m = /BG_PID=(\d+)/.exec(pgOutput);
+          if (m?.[1]) {
+            bgPid = Number(m[1]);
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        expect(bgPid).toBeGreaterThan(0);
+        expect(isProcessAlive(bgPid)).toBe(true);
+
+        try {
+          await mgr.kill("pg-cleanup");
+          const deadDeadline = Date.now() + 2000;
+          while (Date.now() < deadDeadline && isProcessAlive(bgPid)) {
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          expect(isProcessAlive(bgPid)).toBe(false);
+        } finally {
+          if (isProcessAlive(bgPid)) {
+            try {
+              process.kill(bgPid, "SIGKILL");
+            } catch {
+              // already exited
+            }
+          }
+        }
+      }
+    } finally {
+      await mgr.dispose();
+    }
+  }, 25_000);
 });

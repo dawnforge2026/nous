@@ -93,17 +93,31 @@ export function ConnectHubScreen({
 
   return (
     <div
+      data-tauri-drag-region=""
       style={{
+        position: "relative",
         height: "100%",
         width: "100%",
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
         background: "var(--bg-canvas)",
-        padding: 20,
+        padding: "42px 20px 20px",
         overflowY: "auto",
       }}
     >
+      {/* Persistent top drag strip so the window is always draggable on the login screen (including macOS Overlay) */}
+      <div
+        data-tauri-drag-region=""
+        style={{
+          position: "fixed",
+          top: 0,
+          left: 0,
+          right: 0,
+          height: 38,
+          zIndex: 10,
+        }}
+      />
       <div
         style={{
           width: "min(500px, 100%)",
@@ -118,7 +132,10 @@ export function ConnectHubScreen({
         }}
       >
         {/* Top bar */}
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+        <div
+          data-tauri-drag-region=""
+          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+        >
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <div
               style={{

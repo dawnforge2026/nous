@@ -13,10 +13,12 @@ import {
   buildClaudeAcpLaunchConfig,
   buildCodexAcpLaunchConfig,
   buildCrossProviderHandoffPrompt,
+  computePoolKey,
   discoverInstalledAcpProviders,
   normalizeAcpUsage,
   normalizeAgyAppDataDir,
   resolveDirectExecutable,
+  resolveEffectiveSpawnArgs,
   sanitizeAgentEnv,
 } from "./index.js";
 
@@ -516,13 +518,15 @@ describe("@nous/provider-acp", () => {
       outputTokens: 1_200,
     });
 
-    // 2. P0-2: agy-acp launcher adds --dangerously-skip-permissions ONLY in bypass mode (deduplicated)
+    // 2. [BE-P0-2] agy-acp launcher NEVER bakes --dangerously-skip-permissions into shared args;
+    //    it preserves acpPermissionPolicy and defers CLI bypass strictly to isolated non-L0 pools
     const agyBypass = buildAgyAcpLaunchConfig({
       executable: "/usr/local/bin/agy",
       acpPermissionPolicy: "bypass",
     });
-    expect(agyBypass.args).toContain("--dangerously-skip-permissions");
+    expect(agyBypass.args).not.toContain("--dangerously-skip-permissions");
     expect(agyBypass.acpPermissionPolicy).toBe("bypass");
+    expect(agyBypass.cliBypassArgs).toContain("--dangerously-skip-permissions");
 
     const agyAutoL1 = buildAgyAcpLaunchConfig({
       executable: "/usr/local/bin/agy",
@@ -534,7 +538,9 @@ describe("@nous/provider-acp", () => {
       acpPermissionPolicy: "bypass",
       lookupExecutable: (name) => (name === "agy" ? "/opt/bin/agy" : null),
     });
-    expect(discoveredBypass[0]?.args).toContain("--dangerously-skip-permissions");
+    expect(discoveredBypass[0]?.args).not.toContain("--dangerously-skip-permissions");
+    expect(discoveredBypass[0]?.acpPermissionPolicy).toBe("bypass");
+    expect(discoveredBypass[0]?.cliBypassArgs).toContain("--dangerously-skip-permissions");
 
     // 3. P2-2: Multimodal artifacts -> ACP `image` (base64 + SHA-256 verified) & `resource_link` ContentBlocks
     const pngBytes = Buffer.from("fake-png-binary-content-for-multimodal-test");
@@ -605,6 +611,150 @@ describe("@nous/provider-acp", () => {
     } finally {
       await adapter.dispose();
       await new Promise<void>((r) => server.close(() => r()));
+    }
+  }, 25_000);
+
+  it("PR #19 [BE-P0-2]: isolates L0 warm pool from L1+bypass, never injects --dangerously-skip-permissions for L0, and refreshes systemContextUpdate on Turn 2+ resume", async () => {
+    const cwd = process.cwd();
+
+    // 1. Pool key strictly separates L0 from L1+bypass and L1+auto_l1 from L1+bypass
+    const keyL0Bypass = computePoolKey("agy-acp", cwd, null, "L0", "bypass");
+    const keyL0Strict = computePoolKey("agy-acp", cwd, null, "L0", "strict_ask");
+    const keyL1Bypass = computePoolKey("agy-acp", cwd, null, "L1", "bypass");
+    const keyL1Auto = computePoolKey("agy-acp", cwd, null, "L1", "auto_l1");
+    const keyL2Bypass = computePoolKey("agy-acp", cwd, null, "L2", "bypass");
+    const keyUnspecifiedBypass = computePoolKey("agy-acp", cwd, null, undefined, "bypass");
+
+    expect(keyL0Bypass).not.toBe(keyL1Bypass);
+    expect(keyL0Bypass).not.toBe(keyL2Bypass);
+    expect(keyL0Bypass).toBe(keyL0Strict); // L0 clamps bypass -> strict_ask
+    expect(keyL1Auto).not.toBe(keyL1Bypass);
+    expect(keyUnspecifiedBypass).not.toBe(keyL1Bypass);
+
+    // 2. Spawn args NEVER inject --dangerously-skip-permissions for L0, unspecified, or non-bypass;
+    //    even if a legacy/manual config passes it inside args, it is stripped for L0!
+    const agyBypassCfg = buildAgyAcpLaunchConfig({
+      executable: "/usr/local/bin/agy",
+      acpPermissionPolicy: "bypass",
+      extraArgs: ["--dangerously-skip-permissions"],
+    });
+    expect(agyBypassCfg.args).not.toContain("--dangerously-skip-permissions");
+
+    const rawLegacyCfg = {
+      id: "agy-acp",
+      command: "/usr/local/bin/agy",
+      args: ["acp", "--dangerously-skip-permissions"],
+      acpPermissionPolicy: "bypass" as const,
+    };
+
+    expect(resolveEffectiveSpawnArgs(agyBypassCfg, "L0", "bypass")).not.toContain(
+      "--dangerously-skip-permissions",
+    );
+    expect(resolveEffectiveSpawnArgs(rawLegacyCfg, "L0", "bypass")).not.toContain(
+      "--dangerously-skip-permissions",
+    );
+    expect(resolveEffectiveSpawnArgs(agyBypassCfg, undefined, "bypass")).not.toContain(
+      "--dangerously-skip-permissions",
+    );
+    expect(resolveEffectiveSpawnArgs(agyBypassCfg, "L1", "auto_l1")).not.toContain(
+      "--dangerously-skip-permissions",
+    );
+    expect(resolveEffectiveSpawnArgs(agyBypassCfg, "L1", "strict_ask")).not.toContain(
+      "--dangerously-skip-permissions",
+    );
+    expect(resolveEffectiveSpawnArgs(agyBypassCfg, "L1", "bypass")).toContain(
+      "--dangerously-skip-permissions",
+    );
+    expect(resolveEffectiveSpawnArgs(agyBypassCfg, "L2", "bypass")).toContain(
+      "--dangerously-skip-permissions",
+    );
+
+    // 3. Real warm-pool PID isolation + Turn 2+ [SYSTEM_CONTEXT_UPDATE] delivery
+    const tsxCli = require.resolve("tsx/cli");
+    const adapter = new AcpProviderAdapter({
+      id: "mock-acp-isolation",
+      command: process.execPath,
+      args: [tsxCli, MOCK_AGENT],
+      acpPermissionPolicy: "bypass",
+      cliBypassArgs: ["--dangerously-skip-permissions"],
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      const l0Turn1 = await adapter.runTurn({
+        runId: "run-l0-1",
+        cwd,
+        prompt: "[ECHO_PROMPT] Read-only turn 1",
+        systemPrompt: "Base read-only instructions.",
+        systemContextUpdate: "Should not be prepended on fresh turn 1",
+        permissionLevel: "L0",
+        acpPermissionPolicy: "bypass",
+        onEvent: () => undefined,
+      });
+      expect(l0Turn1.resumed).toBe(false);
+      expect(l0Turn1.finalText).toContain("<system_instructions>");
+      expect(l0Turn1.finalText).not.toContain("[SYSTEM_CONTEXT_UPDATE]");
+
+      const l1BypassTurn1 = await adapter.runTurn({
+        runId: "run-l1-bypass-1",
+        cwd,
+        prompt: "[ECHO_PROMPT] L1 bypass turn 1",
+        permissionLevel: "L1",
+        acpPermissionPolicy: "bypass",
+        onEvent: () => undefined,
+      });
+      // L0 and L1+bypass MUST NEVER share the same warm child PID
+      expect(l0Turn1.pid).toBeTypeOf("number");
+      expect(l1BypassTurn1.pid).toBeTypeOf("number");
+      expect(l0Turn1.pid).not.toBe(l1BypassTurn1.pid);
+      expect(adapter.warmProcessCount).toBe(2);
+
+      // Turn 2 on L0 reuses the isolated L0 PID and prepends [SYSTEM_CONTEXT_UPDATE] on resume
+      const l0Turn2 = await adapter.runTurn({
+        runId: "run-l0-2",
+        cwd,
+        prompt: "[ECHO_PROMPT] Follow-up question",
+        nativeSessionRef: l0Turn1.sessionId,
+        permissionLevel: "L0",
+        acpPermissionPolicy: "bypass",
+        systemContextUpdate: "Workstream brief v2: target p99 < 120ms.",
+        onEvent: () => undefined,
+      });
+      expect(l0Turn2.resumed).toBe(true);
+      expect(l0Turn2.pid).toBe(l0Turn1.pid);
+      expect(l0Turn2.finalText).toBe(
+        "[SYSTEM_CONTEXT_UPDATE]\nWorkstream brief v2: target p99 < 120ms.\n[/SYSTEM_CONTEXT_UPDATE]\n\n[ECHO_PROMPT] Follow-up question",
+      );
+
+      // Turn 3 on L0 without systemContextUpdate sends the raw prompt cleanly
+      const l0Turn3 = await adapter.runTurn({
+        runId: "run-l0-3",
+        cwd,
+        prompt: "[ECHO_PROMPT] Plain follow-up",
+        nativeSessionRef: l0Turn1.sessionId,
+        permissionLevel: "L0",
+        acpPermissionPolicy: "bypass",
+        onEvent: () => undefined,
+      });
+      expect(l0Turn3.resumed).toBe(true);
+      expect(l0Turn3.pid).toBe(l0Turn1.pid);
+      expect(l0Turn3.finalText).toBe("[ECHO_PROMPT] Plain follow-up");
+
+      // Turn 2 on L1+bypass reuses the isolated L1+bypass PID
+      const l1BypassTurn2 = await adapter.runTurn({
+        runId: "run-l1-bypass-2",
+        cwd,
+        prompt: "[ECHO_PROMPT] L1 bypass turn 2",
+        nativeSessionRef: l1BypassTurn1.sessionId,
+        permissionLevel: "L1",
+        acpPermissionPolicy: "bypass",
+        onEvent: () => undefined,
+      });
+      expect(l1BypassTurn2.resumed).toBe(true);
+      expect(l1BypassTurn2.pid).toBe(l1BypassTurn1.pid);
+    } finally {
+      await adapter.dispose();
+      expect(adapter.warmProcessCount).toBe(0);
     }
   }, 25_000);
 });

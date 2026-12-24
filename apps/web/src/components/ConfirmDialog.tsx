@@ -22,8 +22,61 @@ export interface ConfirmOptions {
 export type ConfirmFn = (options: ConfirmOptions) => Promise<boolean>;
 
 interface PendingConfirm {
+  id: number;
   options: ConfirmOptions;
   resolve: (accepted: boolean) => void;
+  settled: boolean;
+}
+
+/**
+ * Pure FIFO confirmation queue controller with strict single-settle idempotency.
+ * Ensures closing a dialog (e.g. via Escape, overlay click, Cancel, or Dialog.Close)
+ * can NEVER double-settle or accidentally dismiss the next queued confirmation dialog.
+ */
+export class ConfirmQueueController<TOptions = ConfirmOptions> {
+  private nextId = 0;
+  private queue: Array<{
+    id: number;
+    options: TOptions;
+    resolve: (accepted: boolean) => void;
+    settled: boolean;
+  }> = [];
+  private current: {
+    id: number;
+    options: TOptions;
+    resolve: (accepted: boolean) => void;
+    settled: boolean;
+  } | null = null;
+
+  get active() {
+    return this.current;
+  }
+
+  enqueue(options: TOptions): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      const entry = {
+        id: ++this.nextId,
+        options,
+        resolve,
+        settled: false,
+      };
+      if (!this.current) {
+        this.current = entry;
+      } else {
+        this.queue.push(entry);
+      }
+    });
+  }
+
+  settle(accepted: boolean, expectedId?: number): boolean {
+    const entry = this.current;
+    if (!entry || entry.settled) return false;
+    if (expectedId !== undefined && entry.id !== expectedId) return false;
+    entry.settled = true;
+    this.current = this.queue.shift() ?? null;
+    entry.resolve(accepted);
+    return true;
+  }
 }
 
 const ConfirmContext = createContext<ConfirmFn | null>(null);
@@ -33,34 +86,25 @@ const ConfirmContext = createContext<ConfirmFn | null>(null);
  * (which silently return `false` in macOS WKWebView and expose ugly `tauri.localhost` dialogs on Windows).
  */
 export function ConfirmProvider({ children }: { children: ReactNode }) {
-  const queueRef = useRef<PendingConfirm[]>([]);
+  const controllerRef = useRef<ConfirmQueueController<ConfirmOptions> | null>(null);
+  if (!controllerRef.current) {
+    controllerRef.current = new ConfirmQueueController<ConfirmOptions>();
+  }
   const [active, setActive] = useState<PendingConfirm | null>(null);
 
-  const advanceQueue = useCallback(() => {
-    const next = queueRef.current.shift() ?? null;
-    setActive(next);
-  }, []);
-
   const confirm = useCallback<ConfirmFn>((options) => {
-    return new Promise<boolean>((resolve) => {
-      const entry: PendingConfirm = { options, resolve };
-      setActive((current) => {
-        if (!current) return entry;
-        queueRef.current.push(entry);
-        return current;
-      });
-    });
+    const ctrl = controllerRef.current!;
+    const promise = ctrl.enqueue(options);
+    setActive(ctrl.active);
+    return promise;
   }, []);
 
-  const settle = useCallback(
-    (accepted: boolean) => {
-      if (!active) return;
-      const resolver = active.resolve;
-      advanceQueue();
-      resolver(accepted);
-    },
-    [active, advanceQueue],
-  );
+  const settle = useCallback((accepted: boolean, expectedId?: number) => {
+    const ctrl = controllerRef.current!;
+    if (ctrl.settle(accepted, expectedId)) {
+      setActive(ctrl.active);
+    }
+  }, []);
 
   const isDanger = active?.options.variant === "danger";
 
@@ -70,7 +114,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
       <Dialog.Root
         open={Boolean(active)}
         onOpenChange={(open) => {
-          if (!open) settle(false);
+          if (!open && active) settle(false, active.id);
         }}
       >
         <Dialog.Portal>
@@ -108,7 +152,6 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
                       type="button"
                       className="ui-btn ui-btn-ghost ui-btn-xs"
                       aria-label="关闭确认框"
-                      onClick={() => settle(false)}
                     >
                       <X size={15} />
                     </button>
@@ -151,7 +194,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
                   <button
                     type="button"
                     className="ui-btn ui-btn-sm"
-                    onClick={() => settle(false)}
+                    onClick={() => settle(false, active.id)}
                   >
                     {active.options.cancelLabel ?? "取消"}
                   </button>
@@ -159,7 +202,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
                     type="button"
                     autoFocus
                     className={`ui-btn ui-btn-sm ${isDanger ? "ui-btn-danger-solid" : "ui-btn-primary"}`}
-                    onClick={() => settle(true)}
+                    onClick={() => settle(true, active.id)}
                   >
                     {active.options.confirmLabel ?? (isDanger ? "确认删除" : "确认")}
                   </button>
