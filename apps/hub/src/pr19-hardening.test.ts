@@ -1607,7 +1607,10 @@ describe("PR #19 (v0.7.1) Hub backend hardening (BE-P0-1/3/4/5, BE-P1-1/2/4/5, P
     });
     expect(t3Res.status).toBe(202);
     const t3 = (await t3Res.json()) as { runId: string; generation: number };
-    await new Promise((r) => setTimeout(r, 80));
+    const dispatchDeadline = Date.now() + 2_000;
+    while (dispatchedRunTurns.length < 3 && Date.now() < dispatchDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
     expect(dispatchedRunTurns).toHaveLength(3);
     expect(String(dispatchedRunTurns[2]?.systemContextUpdate)).toContain("Updated Brief V2 — switch to cursor pagination");
 

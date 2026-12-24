@@ -2453,7 +2453,7 @@ dependencies = [
 
 [[package]]
 name = "nous-desktop"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "base64 0.23.1",
  "keyring",
@@ -2470,6 +2470,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tauri-plugin-window-state",
  "url",
+ "uuid",
 ]
 
 [[package]]

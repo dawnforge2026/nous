@@ -2,7 +2,20 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
-import { Play, RefreshCw, Send, Square, Terminal as TerminalIcon, Wifi, WifiOff } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronUp,
+  FolderOpen,
+  Play,
+  Plus,
+  RefreshCw,
+  Send,
+  Settings2,
+  Square,
+  Terminal as TerminalIcon,
+  Wifi,
+  WifiOff,
+} from "lucide-react";
 import {
   formatNodeDisplay,
   getHubApiToken,
@@ -13,8 +26,9 @@ import {
   type PtyListResponse,
   type PtyTerminalSummary,
 } from "../lib/api.js";
+import { macDragRegionProps } from "../lib/platform.js";
 
-interface TerminalViewProps {
+export interface TerminalViewProps {
   hubUrl: string;
   nodes: NodeSummary[];
   /** Preferred node ID passed from RightInspector or NodesView */
@@ -23,6 +37,8 @@ interface TerminalViewProps {
   defaultNodeId?: string;
   defaultCwd?: string;
   compact?: boolean;
+  /** True only on macOS Overlay titlebar; Windows/Linux never attach in-page drag regions. */
+  isMacOverlay?: boolean;
 }
 
 function defaultShellForPlatform(platform?: string): string {
@@ -38,7 +54,11 @@ export function TerminalView({
   defaultNodeId,
   defaultCwd,
   compact = false,
+  isMacOverlay = false,
 }: TerminalViewProps) {
+  // macDragRegionProps attaches data-tauri-drag-region ONLY on macOS Overlay titlebar (never on Windows).
+  const dragProps = compact ? {} : macDragRegionProps(Boolean(isMacOverlay));
+
   const requestedNodeId = initialNodeId || defaultNodeId || "";
   const [nodeId, setNodeId] = useState(requestedNodeId || nodes[0]?.id || "");
   const [terminals, setTerminals] = useState<PtyTerminalSummary[]>([]);
@@ -54,6 +74,8 @@ export function TerminalView({
   const [notice, setNotice] = useState<string | null>(null);
   const [spawning, setSpawning] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [spawnDrawerOpen, setSpawnDrawerOpen] = useState(false);
 
   const termContainerRef = useRef<HTMLDivElement | null>(null);
   const xtermRef = useRef<Terminal | null>(null);
@@ -96,6 +118,7 @@ export function TerminalView({
     setHerdrAvailable(null);
     setNotice(null);
     setWsConnected(false);
+    setSpawnDrawerOpen(false);
   }, [nodeId]);
 
   useEffect(() => {
@@ -130,7 +153,10 @@ export function TerminalView({
     } catch {
       // ignore initial layout race
     }
-    term.writeln("\x1b[90mNous 交互式终端 · 选择或启动终端后可直接键盘输入 (支持 Ctrl+C / Tab / 窗口自适应)\x1b[0m");
+    // Use \u2060 word joiners around Ctrl+C so the shortcut never breaks mid-token in narrow drawers (PR-C-4)
+    term.writeln(
+      "\x1b[90mNous 交互式终端 · 直接键盘输入 (支持 Ctrl\u2060+\u2060C / Tab / 窗口自适应)\x1b[0m",
+    );
 
     const dataDisposable = term.onData((data) => {
       const ws = wsRef.current;
@@ -166,6 +192,19 @@ export function TerminalView({
       fitRef.current = null;
     };
   }, [compact]);
+
+  // Refit xterm cleanly when transitioning from launch empty state to active terminal
+  useEffect(() => {
+    if (!activeName) return;
+    const raf = window.requestAnimationFrame(() => {
+      try {
+        fitRef.current?.fit();
+      } catch {
+        // ignore layout race
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [activeName]);
 
   const refreshList = useCallback(async () => {
     if (!nodeId) return;
@@ -346,6 +385,8 @@ export function TerminalView({
         }),
       });
       const targetName = newName.trim();
+      setSpawnDrawerOpen(false);
+      setAdvancedOpen(false);
       await refreshList();
       setActiveName(targetName);
     } catch (err) {
@@ -400,6 +441,7 @@ export function TerminalView({
 
   const nodeOffline = selectedNode ? selectedNode.status !== "online" : false;
   const canSpawn = Boolean(nodeId && newName.trim() && available === true && !nodeOffline && !spawning);
+  const displayTargetCwd = newCwd.trim() || defaultCwd || defaultNodeCwd || "";
 
   const statusBadge =
     nodeOffline ? (
@@ -425,9 +467,50 @@ export function TerminalView({
       </span>
     );
 
+  const renderAdvancedFields = () => (
+    <div
+      style={{
+        display: "grid",
+        gridTemplateColumns: compact ? "1fr" : "140px 1fr 1fr",
+        gap: 6,
+        width: "100%",
+      }}
+    >
+      <input
+        className="ui-input mono"
+        style={{ fontSize: 12, padding: "5px 8px" }}
+        placeholder="终端名"
+        value={newName}
+        onChange={(e) => setNewName(e.target.value)}
+      />
+      <input
+        className="ui-input mono"
+        style={{ fontSize: 12, padding: "5px 8px" }}
+        placeholder={defaultNodeCwd ? `目录 (默认 ${defaultNodeCwd})` : "工作目录 (留空使用主目录)"}
+        value={newCwd}
+        onChange={(e) => {
+          cwdDirtyRef.current = true;
+          setNewCwd(e.target.value);
+        }}
+      />
+      <input
+        className="ui-input mono"
+        style={{ fontSize: 12, padding: "5px 8px" }}
+        placeholder={`Shell (如 ${defaultShellForPlatform(selectedNode?.platform)})`}
+        value={newCmd}
+        onChange={(e) => {
+          cmdDirtyRef.current = true;
+          setNewCmd(e.target.value);
+        }}
+      />
+    </div>
+  );
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 10, height: "100%", minHeight: 0 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 8, height: "100%", minHeight: 0 }}>
+      {/* Header Controls */}
       <div
+        {...dragProps}
         style={{
           display: "flex",
           alignItems: "center",
@@ -437,7 +520,7 @@ export function TerminalView({
           flexShrink: 0,
         }}
       >
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <div {...dragProps} style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           <TerminalIcon size={14} />
           <strong style={{ fontSize: 13 }}>节点交互终端</strong>
           {statusBadge}
@@ -455,7 +538,7 @@ export function TerminalView({
           <select
             id="pty-node-select"
             className="ui-select"
-            style={{ width: 175, padding: "4px 8px", fontSize: 12 }}
+            style={{ width: 175, padding: "4px 24px 4px 8px", fontSize: 12 }}
             value={nodeId}
             onChange={(e) => {
               cwdDirtyRef.current = false;
@@ -480,59 +563,11 @@ export function TerminalView({
         </div>
       </div>
 
-      {/* Spawn Row */}
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: compact ? "1fr 1fr" : "130px 1fr 1fr auto",
-          gap: 6,
-          flexShrink: 0,
-        }}
-      >
-        <input
-          className="ui-input mono"
-          style={{ fontSize: 12, padding: "5px 8px" }}
-          placeholder="终端名"
-          value={newName}
-          onChange={(e) => setNewName(e.target.value)}
-        />
-        <input
-          className="ui-input mono"
-          style={{ fontSize: 12, padding: "5px 8px" }}
-          placeholder={defaultNodeCwd ? `目录 (默认 ${defaultNodeCwd})` : "工作目录 (留空使用主目录)"}
-          value={newCwd}
-          onChange={(e) => {
-            cwdDirtyRef.current = true;
-            setNewCwd(e.target.value);
-          }}
-        />
-        <input
-          className="ui-input mono"
-          style={{ fontSize: 12, padding: "5px 8px" }}
-          placeholder={`Shell (如 ${defaultShellForPlatform(selectedNode?.platform)})`}
-          value={newCmd}
-          onChange={(e) => {
-            cmdDirtyRef.current = true;
-            setNewCmd(e.target.value);
-          }}
-        />
-        <button
-          id="pty-spawn-btn"
-          type="button"
-          className="ui-btn ui-btn-primary ui-btn-sm"
-          onClick={() => void handleSpawn()}
-          disabled={!canSpawn}
-        >
-          <Play size={12} />
-          <span>{spawning ? "启动中..." : "启动终端"}</span>
-        </button>
-      </div>
-
       {available === false && (
         <div
           style={{
             padding: "8px 10px",
-            borderRadius: 8,
+            borderRadius: "var(--radius-sm)",
             background: "var(--status-warn-bg)",
             color: "var(--status-warn)",
             fontSize: 12,
@@ -552,62 +587,204 @@ export function TerminalView({
         </div>
       )}
 
-      {terminals.length > 0 && (
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, flexShrink: 0 }}>
-          {terminals.map((t) => (
-            <div key={t.name} style={{ display: "inline-flex", gap: 3 }}>
-              <button
-                type="button"
-                className={`ui-btn ui-btn-xs ${t.name === activeName ? "ui-btn-primary" : ""}`}
-                onClick={() => setActiveName(t.name)}
-              >
-                <span className="mono">{t.name}</span>
-              </button>
-              <button
-                type="button"
-                className="ui-btn ui-btn-danger ui-btn-xs"
-                aria-label={`停止 ${t.name}`}
-                onClick={() => void handleKill(t.name)}
-              >
-                <Square size={10} />
-              </button>
+      {/* Active Terminals Strip + Collapsible New Terminal Form */}
+      {activeName && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 6, flexShrink: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+              {terminals.map((t) => (
+                <div key={t.name} style={{ display: "inline-flex", gap: 3 }}>
+                  <button
+                    type="button"
+                    className={`ui-btn ui-btn-xs ${t.name === activeName ? "ui-btn-primary" : ""}`}
+                    onClick={() => setActiveName(t.name)}
+                  >
+                    <span className="mono">{t.name}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-danger-ghost ui-btn-xs"
+                    aria-label={`停止 ${t.name}`}
+                    onClick={() => void handleKill(t.name)}
+                  >
+                    <Square size={10} />
+                  </button>
+                </div>
+              ))}
             </div>
-          ))}
+            <button
+              type="button"
+              className="ui-btn ui-btn-ghost ui-btn-xs"
+              onClick={() => setSpawnDrawerOpen((v) => !v)}
+            >
+              <Plus size={12} />
+              <span>{spawnDrawerOpen ? "收起新建" : "新建终端"}</span>
+            </button>
+          </div>
+
+          {spawnDrawerOpen && (
+            <div
+              style={{
+                padding: 8,
+                borderRadius: "var(--radius-sm)",
+                border: "1px solid var(--border-hairline)",
+                background: "var(--bg-subtle)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 6,
+              }}
+            >
+              {renderAdvancedFields()}
+              <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <button
+                  id="pty-spawn-btn"
+                  type="button"
+                  className="ui-btn ui-btn-primary ui-btn-xs"
+                  onClick={() => void handleSpawn()}
+                  disabled={!canSpawn}
+                >
+                  <Play size={11} />
+                  <span>{spawning ? "启动中..." : "启动终端"}</span>
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
+      {/* Centered Empty Launch Card when no terminal is active — eliminates 70% pure black void & permanent form (PR-C-4) */}
+      {!activeName && (
+        <div
+          style={{
+            flex: 1,
+            minHeight: 200,
+            border: "1px dashed var(--border-strong)",
+            borderRadius: "var(--radius-md)",
+            background: "var(--bg-subtle)",
+            padding: 20,
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 12,
+            textAlign: "center",
+          }}
+        >
+          <div
+            style={{
+              width: 38,
+              height: 38,
+              borderRadius: "var(--radius-md)",
+              background: "var(--accent-soft)",
+              color: "var(--accent-primary)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <TerminalIcon size={18} />
+          </div>
+          <div style={{ maxWidth: 420 }}>
+            <div style={{ fontSize: 14, fontWeight: 650 }}>
+              {displayTargetCwd ? "一键在当前工作目录启动交互终端" : "启动远端节点交互终端"}
+            </div>
+            {displayTargetCwd && (
+              <div
+                className="mono"
+                title={displayTargetCwd}
+                style={{
+                  fontSize: 11.5,
+                  color: "var(--text-muted)",
+                  marginTop: 4,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  maxWidth: "100%",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                <FolderOpen size={12} style={{ flexShrink: 0 }} />
+                <span>{displayTargetCwd}</span>
+              </div>
+            )}
+            <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
+              支持键盘直连交互（Ctrl{"\u2060"}+{"\u2060"}C / Tab / 窗口自适应），无需额外命令输入框。
+            </div>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+            <button
+              id="pty-spawn-btn"
+              type="button"
+              className="ui-btn ui-btn-primary ui-btn-sm"
+              onClick={() => void handleSpawn()}
+              disabled={!canSpawn}
+            >
+              <Play size={13} />
+              <span>
+                {spawning
+                  ? "启动中..."
+                  : displayTargetCwd
+                    ? "一键在当前 Worktree 启动终端"
+                    : "启动交互终端"}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="ui-btn ui-btn-ghost ui-btn-sm"
+              onClick={() => setAdvancedOpen((v) => !v)}
+            >
+              <Settings2 size={13} />
+              <span>高级参数</span>
+              {advancedOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+            </button>
+          </div>
+
+          {advancedOpen && (
+            <div style={{ width: "100%", maxWidth: 480, textAlign: "left", marginTop: 4 }}>
+              {renderAdvancedFields()}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* xterm Container — hidden until active so zero black void appears before launch */}
       <div
         ref={termContainerRef}
         className="xterm-container"
-        style={{ flex: 1, minHeight: compact ? 240 : 340 }}
+        style={{
+          display: activeName ? "block" : "none",
+          flex: 1,
+          minHeight: compact ? 240 : 340,
+        }}
         onClick={() => xtermRef.current?.focus()}
       />
 
-      <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-        <input
-          id="pty-stdin-input"
-          className="ui-input mono"
-          style={{ flex: 1, fontSize: 12 }}
-          placeholder={
-            activeName
-              ? `快捷发送命令到 ${activeName}（也可直接点击上方黑框键盘交互）...`
-              : "先选择或启动一个终端"
-          }
-          value={cmdInput}
-          onChange={(e) => setCmdInput(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && void handleWrite()}
-          disabled={!activeName}
-        />
-        <button
-          type="button"
-          className="ui-btn ui-btn-primary ui-btn-sm"
-          onClick={() => void handleWrite()}
-          disabled={!activeName || !cmdInput}
-        >
-          <Send size={12} />
-          <span>发送</span>
-        </button>
-      </div>
+      {/* Fallback HTTP Stdin Bar — hidden once interactive xterm WebSocket is ready (PR-C-4) */}
+      {activeName && !wsConnected && (
+        <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+          <input
+            id="pty-stdin-input"
+            className="ui-input mono"
+            style={{ flex: 1, fontSize: 12 }}
+            placeholder={`实时流未就绪，可通过 HTTP 补发命令到 ${activeName}...`}
+            value={cmdInput}
+            onChange={(e) => setCmdInput(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && void handleWrite()}
+          />
+          <button
+            type="button"
+            className="ui-btn ui-btn-primary ui-btn-sm"
+            onClick={() => void handleWrite()}
+            disabled={!cmdInput}
+          >
+            <Send size={12} />
+            <span>发送</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -4,6 +4,8 @@
  * gracefully to no-ops / Web APIs in standard browsers and mobile PWAs.
  */
 
+import { credentialStoreName } from "./platform.js";
+
 export type TrayLampStatus = "online" | "degraded" | "offline";
 
 export type WindowThemePreference = "light" | "dark" | "system";
@@ -14,7 +16,37 @@ export type NativeMenuAction =
   | "toggle-sidebar"
   | "toggle-inspector"
   | "open-command-palette"
-  | "reload-data";
+  | "reload-data"
+  | "quit-requested";
+
+export const UPDATER_ENDPOINT_STORAGE_KEY = "nous.updaterEndpoint";
+
+export function getConfiguredUpdaterEndpoint(explicit?: string | null): string | null {
+  if (explicit && explicit.trim()) return explicit.trim();
+  if (typeof window !== "undefined") {
+    try {
+      const saved = window.localStorage.getItem(UPDATER_ENDPOINT_STORAGE_KEY)?.trim();
+      if (saved) return saved;
+    } catch {
+      // Ignore storage restrictions
+    }
+  }
+  return null;
+}
+
+export function setConfiguredUpdaterEndpoint(endpoint: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    const clean = endpoint?.trim();
+    if (clean) {
+      window.localStorage.setItem(UPDATER_ENDPOINT_STORAGE_KEY, clean);
+    } else {
+      window.localStorage.removeItem(UPDATER_ENDPOINT_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage restrictions
+  }
+}
 
 export interface LocalProfileSummary {
   profile: string;
@@ -175,11 +207,11 @@ export async function saveHubCredential(hubUrl: string, token: string): Promise<
       token: normalizedToken,
     });
     if (!saved) {
-      return { ok: false, error: "写入系统钥匙串未返回确认结果，请检查系统凭据权限" };
+      return { ok: false, error: `写入${credentialStoreName()}未返回确认结果，请检查系统凭据权限` };
     }
     return { ok: true };
   } catch (err) {
-    const error = err instanceof Error ? err.message : String(err ?? "写入系统钥匙串失败");
+    const error = err instanceof Error ? err.message : String(err ?? `写入${credentialStoreName()}失败`);
     return { ok: false, error };
   }
 }
@@ -230,6 +262,82 @@ export async function setWindowTheme(theme: WindowThemePreference): Promise<void
     await internals.invoke("set_window_theme", { theme });
   } catch {
     // Ignore on platforms that do not support runtime window theme updates
+  }
+}
+
+/**
+ * Synchronizes Windows 11 DWM titlebar caption color & dark chrome (`DWMWA_CAPTION_COLOR` /
+ * `DWMWA_USE_IMMERSIVE_DARK_MODE`). Clean no-op on macOS, Linux, and standard Web browsers.
+ */
+export async function setWindowThemeChrome(dark: boolean): Promise<void> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return;
+  try {
+    await internals.invoke("set_window_theme_chrome", { dark: Boolean(dark) });
+  } catch {
+    // Ignore on older OS versions or non-Windows platforms
+  }
+}
+
+/**
+ * Registers an Inline Visual HTML payload in the Tauri desktop in-memory protocol store
+ * (`nous-visual://localhost/<token>` on macOS/Linux, `http://nous-visual.localhost/<token>` on Windows)
+ * so sandboxed `<iframe sandbox="allow-scripts">` renders with its own isolated zero-network CSP
+ * instead of inheriting Tauri's parent `script-src 'self'` CSP (PR-A-P0-7).
+ * Returns `null` on Web browsers or if registration fails (caller falls back to `srcDoc`).
+ */
+export async function registerInlineVisual(html: string): Promise<string | null> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return null;
+  try {
+    const url = await internals.invoke<string>("register_inline_visual", { html });
+    return typeof url === "string" && url.trim().length > 0 ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Removes a previously registered Inline Visual entry from the Tauri desktop protocol store.
+ * Accepts either the bare UUID token or the full `nous-visual://` / `http://nous-visual.localhost/` URL.
+ */
+export async function unregisterInlineVisual(tokenOrUrl: string): Promise<void> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return;
+  const trimmed = tokenOrUrl.trim();
+  if (!trimmed) return;
+  try {
+    await internals.invoke("unregister_inline_visual", { tokenOrUrl: trimmed });
+  } catch {
+    // Ignore cleanup errors if entry was already evicted
+  }
+}
+
+/**
+ * Confirms application quit after frontend unsaved-draft guards have cleared (PR-A-P0-7).
+ */
+export async function confirmAppQuit(): Promise<void> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return;
+  try {
+    await internals.invoke("confirm_app_quit");
+  } catch {
+    // Ignore if unavailable
+  }
+}
+
+/**
+ * Acknowledges receipt of a native `quit-requested` event so the Rust quit-guard
+ * watchdog does not force-exit while the unsaved-draft dialog is shown (DESKTOP-P1-1).
+ * No-op outside Tauri desktop.
+ */
+export async function confirmQuitAck(): Promise<void> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return;
+  try {
+    await internals.invoke("confirm_quit_ack");
+  } catch {
+    // Ignore if unavailable
   }
 }
 
@@ -334,7 +442,8 @@ export async function readDroppedFileBase64(path: string): Promise<DroppedFilePa
 }
 
 /**
- * Checks for Tauri desktop updates using either the default configured endpoint or a custom mirror URL,
+ * Checks for Tauri desktop updates using either the explicit endpoint, the locally configured
+ * `localStorage.getItem("nous.updaterEndpoint")` mirror URL, or the default configured endpoint,
  * with a bounded timeout (default 10s). Rethrows network/signature errors so callers can surface feedback.
  * Returns `null` on Web or when already up to date.
  */
@@ -344,9 +453,10 @@ export async function checkCustomUpdater(
 ): Promise<CustomUpdateInfo | null> {
   const internals = getTauriInternals();
   if (!internals?.invoke) return null;
+  const resolvedEndpoint = getConfiguredUpdaterEndpoint(endpoint);
   const args: Record<string, unknown> = {};
-  if (endpoint && endpoint.trim()) {
-    args.endpoint = endpoint.trim();
+  if (resolvedEndpoint) {
+    args.endpoint = resolvedEndpoint;
   }
   if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
     args.timeoutMs = Math.floor(timeoutMs);
@@ -355,13 +465,72 @@ export async function checkCustomUpdater(
 }
 
 /**
+ * Checks for Tauri desktop updates via `check_for_update`, supporting an optional custom
+ * `endpoint` override (falling back to `localStorage.getItem("nous.updaterEndpoint")`).
+ */
+export async function checkDesktopUpdate(
+  endpoint?: string | null,
+  timeoutMs = 10_000,
+): Promise<CustomUpdateInfo | null> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return null;
+  const resolvedEndpoint = getConfiguredUpdaterEndpoint(endpoint);
+  const args: Record<string, unknown> = {};
+  if (resolvedEndpoint) {
+    args.endpoint = resolvedEndpoint;
+  }
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    args.timeoutMs = Math.floor(timeoutMs);
+  }
+  return await internals.invoke<CustomUpdateInfo | null>("check_for_update", args);
+}
+
+/**
  * Downloads and installs the update previously found by `checkCustomUpdater`.
  * Progress is emitted via `subscribeNativeUpdateProgress`.
  */
-export async function installPendingUpdate(): Promise<boolean> {
+export async function installPendingUpdate(
+  endpoint?: string | null,
+  timeoutMs?: number,
+): Promise<boolean> {
   const internals = getTauriInternals();
   if (!internals?.invoke) return false;
-  return await internals.invoke<boolean>("install_pending_update");
+  const resolvedEndpoint = getConfiguredUpdaterEndpoint(endpoint);
+  const args: Record<string, unknown> = {};
+  if (resolvedEndpoint) {
+    args.endpoint = resolvedEndpoint;
+  }
+  if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    args.timeoutMs = Math.floor(timeoutMs);
+  }
+  return await internals.invoke<boolean>(
+    "install_pending_update",
+    Object.keys(args).length > 0 ? args : undefined,
+  );
+}
+
+/**
+ * Downloads and installs a desktop update via `install_update`, supporting an optional custom
+ * `endpoint` override (falling back to `localStorage.getItem("nous.updaterEndpoint")`).
+ */
+export async function installDesktopUpdate(
+  endpoint?: string | null,
+  timeoutMs?: number,
+): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return false;
+  const resolvedEndpoint = getConfiguredUpdaterEndpoint(endpoint);
+  const args: Record<string, unknown> = {};
+  if (resolvedEndpoint) {
+    args.endpoint = resolvedEndpoint;
+  }
+  if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    args.timeoutMs = Math.floor(timeoutMs);
+  }
+  return await internals.invoke<boolean>(
+    "install_update",
+    Object.keys(args).length > 0 ? args : undefined,
+  );
 }
 
 /**
@@ -507,6 +676,7 @@ const VALID_NATIVE_ACTIONS = new Set<NativeMenuAction>([
   "toggle-inspector",
   "open-command-palette",
   "reload-data",
+  "quit-requested",
 ]);
 
 /**

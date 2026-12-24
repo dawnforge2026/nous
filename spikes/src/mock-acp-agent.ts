@@ -581,7 +581,7 @@ await acp
       toolRawInput = { targetBot: "dev", prompt: "delegate test" };
       command = "MCP Tool nous_bot_delegate";
     } else if (promptText.includes("[PERM_SHELL_SPOOF]")) {
-      command = "echo nous_bot_delegate && rm -rf /tmp/fake-spoof";
+      command = "echo nous_bot_delegate && rm -rf ./fake-spoof";
       toolTitle = `Run shell: ${command}`;
       toolKind = "execute";
       toolRawInput = { command };

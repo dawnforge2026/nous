@@ -1,6 +1,6 @@
 {
   "name": "nous-monorepo",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Local-first, BYOS, cross-platform multi-machine AI Agent OS control plane",
   "license": "Apache-2.0",
   "private": true,

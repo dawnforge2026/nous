@@ -1,23 +1,36 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { Bot, GitBranch, MessageSquarePlus, Plus, X } from "lucide-react";
+import {
+  Bot,
+  CheckCircle2,
+  GitBranch,
+  Layers,
+  ListChecks,
+  Loader2,
+  MessageSquarePlus,
+  Plus,
+  ShieldAlert,
+  X,
+} from "lucide-react";
 import {
   formatCompactNumber,
-  formatRelativeTime,
   getSessionDisplayTitle,
   hubFetch,
   WORKSTREAM_STAGE_PRESETS,
   type BotSummary,
   type NodeSummary,
+  type PendingApprovalRecord,
   type ProjectSummary,
   type SessionContextMode,
   type SessionSummary,
   type WorktreeRecord,
 } from "../../lib/api.js";
+import { formatRelativeTime } from "../../lib/rollover-chains.js";
 import { isTauriDesktop } from "../../lib/tauri-bridge.js";
 import {
-  sessionStatusMeta,
+  buildWorkstreamLogicalTasks,
   type LiveProjectWorktreeEntry,
+  type WorkstreamLogicalTask,
   type WorkstreamReuseWorktreeIntent,
 } from "./helpers.js";
 
@@ -31,12 +44,22 @@ export interface WorkstreamSessionsTabProps {
   bots: BotSummary[];
   nodes: NodeSummary[];
   projects: ProjectSummary[];
+  /** Optional global pending approvals list for chain-level L2 jump badges (PR-B-2). */
+  pendingApprovals?: PendingApprovalRecord[];
+  /** Optional jump handler to NeedsYou inbox when clicking an approval badge. */
+  onNavigateNeedsYou?: () => void;
   pendingOpenComposer?: boolean;
   onConsumeOpenComposer?: () => void;
   pendingReuseIntent?: WorkstreamReuseWorktreeIntent | null;
   onConsumeReuseIntent?: () => void;
   onOpenSession: (sessionId: string) => void;
   onRefresh: () => void;
+}
+
+function botAvatarInitial(name: string): string {
+  const clean = name.trim();
+  if (!clean) return "B";
+  return [...clean][0]!.toUpperCase();
 }
 
 export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
@@ -49,6 +72,8 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
   bots,
   nodes,
   projects,
+  pendingApprovals,
+  onNavigateNeedsYou,
   pendingOpenComposer,
   onConsumeOpenComposer,
   pendingReuseIntent,
@@ -157,11 +182,33 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
     };
   }, [hubUrl, newSessionFormOpen, selectedSessionProject, sessWorktreeMode, nodeById]);
 
+  // Fold rollover chains `[S1 -> S2 -> ... -> Sk]` into 1 logical task entry each (PR-A-P0-3 & PR-B-2)
+  const logicalTasks = useMemo<WorkstreamLogicalTask[]>(
+    () => buildWorkstreamLogicalTasks(sessions, pendingApprovals),
+    [sessions, pendingApprovals],
+  );
+
+  const overviewSummary = useMemo(() => {
+    let running = 0;
+    let awaitingApprovals = 0;
+    let activePlanCount = 0;
+    for (const task of logicalTasks) {
+      if (task.latest.status === "running" || task.latest.status === "checkpointing") {
+        running += 1;
+      }
+      awaitingApprovals += task.pendingApprovals.length;
+      if (task.planSummary && !task.planSummary.allCompleted) {
+        activePlanCount += 1;
+      }
+    }
+    return { running, awaitingApprovals, activePlanCount };
+  }, [logicalTasks]);
+
   const stageStats = useMemo(() => {
     const counts = new Map<string, number>();
     let untagged = 0;
-    for (const s of sessions) {
-      const tag = s.stageTag?.trim();
+    for (const task of logicalTasks) {
+      const tag = task.stageTag?.trim();
       if (tag) {
         counts.set(tag, (counts.get(tag) ?? 0) + 1);
       } else {
@@ -169,14 +216,13 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
       }
     }
     return { tags: [...counts.entries()], untagged };
-  }, [sessions]);
+  }, [logicalTasks]);
 
-  const filteredSessions = useMemo(() => {
-    const sorted = [...sessions].sort((a, b) => b.updatedAt - a.updatedAt);
-    if (stageFilter === "__all__") return sorted;
-    if (stageFilter === "__untagged__") return sorted.filter((s) => !s.stageTag?.trim());
-    return sorted.filter((s) => s.stageTag?.trim() === stageFilter);
-  }, [sessions, stageFilter]);
+  const filteredTasks = useMemo(() => {
+    if (stageFilter === "__all__") return logicalTasks;
+    if (stageFilter === "__untagged__") return logicalTasks.filter((t) => !t.stageTag?.trim());
+    return logicalTasks.filter((t) => t.stageTag?.trim() === stageFilter);
+  }, [logicalTasks, stageFilter]);
 
   const existingWorktreeChoices = useMemo(() => {
     if (!selectedSessionProject) return [] as Array<{ path: string; label: string; fromWorkstream: boolean }>;
@@ -192,7 +238,7 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
           seen.add(wt.worktreePath);
           out.push({
             path: wt.worktreePath,
-            label: `${wt.branch} · 本事项记录 (${wt.worktreePath})`,
+            label: `${wt.branch} · 本需求记录 (${wt.worktreePath})`,
             fromWorkstream: true,
           });
         }
@@ -219,6 +265,17 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
       if (chosenBot?.defaultProjectId && projectById.has(chosenBot.defaultProjectId)) {
         setSessProjectId(chosenBot.defaultProjectId);
       }
+    }
+  }
+
+  function handleJumpApproval(task: WorkstreamLogicalTask, e: React.MouseEvent) {
+    e.stopPropagation();
+    if (onNavigateNeedsYou) {
+      onNavigateNeedsYou();
+    } else if (task.pendingApprovals[0]) {
+      onOpenSession(task.pendingApprovals[0].sessionId);
+    } else {
+      onOpenSession(task.latest.id);
     }
   }
 
@@ -262,7 +319,7 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
           body: JSON.stringify(body),
         },
       );
-      toast.success("已创建事项阶段会话");
+      toast.success("已创建需求阶段会话");
       setSessTitle("");
       setSessBranch("");
       setNewSessionFormOpen(false);
@@ -276,7 +333,250 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
   }
 
   return (
-    <div style={{ maxWidth: 920, margin: "0 auto", display: "flex", flexDirection: "column", gap: 14 }}>
+    <div style={{ maxWidth: 960, margin: "0 auto", display: "flex", flexDirection: "column", gap: 14 }}>
+      {/* Multi-End Logical Task Overview Cards (PR-B-2) */}
+      {logicalTasks.length > 0 && (
+        <section
+          aria-label="多端逻辑任务总览"
+          style={{
+            border: "1px solid var(--border-hairline)",
+            borderRadius: "var(--radius-md, 10px)",
+            padding: 14,
+            background: "var(--bg-surface)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 10,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+              <Layers size={15} color="var(--accent-primary)" />
+              <strong style={{ fontSize: 13.5 }}>多端逻辑任务总览 ({logicalTasks.length})</strong>
+              {overviewSummary.running > 0 && (
+                <span className="ui-badge ui-badge-accent" style={{ fontVariantNumeric: "tabular-nums" }}>
+                  执行中 {overviewSummary.running}
+                </span>
+              )}
+              {overviewSummary.awaitingApprovals > 0 && (
+                <button
+                  type="button"
+                  className="ui-badge ui-badge-warn"
+                  style={{ border: "none", cursor: "pointer", fontVariantNumeric: "tabular-nums" }}
+                  onClick={() => {
+                    if (onNavigateNeedsYou) {
+                      onNavigateNeedsYou();
+                    } else {
+                      const first = logicalTasks.find((t) => t.pendingApprovals.length > 0);
+                      if (first) onOpenSession(first.pendingApprovals[0]?.sessionId ?? first.latest.id);
+                    }
+                  }}
+                >
+                  <ShieldAlert size={11} />
+                  <span>待你审批 ({overviewSummary.awaitingApprovals})</span>
+                </button>
+              )}
+            </div>
+            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+              已按滚新链自动折叠为逻辑任务 · 点击直达最新对话段
+            </span>
+          </div>
+
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 260px), 1fr))",
+              gap: 10,
+            }}
+          >
+            {logicalTasks.map((task) => {
+              const sBot = botById.get(task.latest.botId);
+              const botName = sBot?.name ?? task.latest.botId;
+              const titleText = getSessionDisplayTitle(task.latest, sBot?.name);
+              const plan = task.planSummary;
+              const activeStep = plan?.currentEntry
+                ? plan.currentEntry.activeForm?.trim() || plan.currentEntry.content
+                : "";
+
+              return (
+                <div
+                  key={`overview_${task.chain.rootId}`}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onOpenSession(task.latest.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onOpenSession(task.latest.id);
+                    }
+                  }}
+                  style={{
+                    border: `1px solid ${task.pendingApprovals.length > 0 ? "var(--status-warn)" : "var(--border-hairline)"}`,
+                    borderRadius: "var(--radius-md, 10px)",
+                    padding: "10px 12px",
+                    background: task.pendingApprovals.length > 0 ? "var(--status-warn-bg)" : "var(--bg-subtle)",
+                    opacity: task.latest.archived || task.statusMeta.isTerminal ? 0.78 : 1,
+                    cursor: "pointer",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 7,
+                    minWidth: 0,
+                  }}
+                >
+                  {/* Top row: Bot avatar + name + stage + latest status */}
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          width: 22,
+                          height: 22,
+                          borderRadius: 999,
+                          background: "var(--accent-soft)",
+                          color: "var(--accent-primary)",
+                          fontSize: 11,
+                          fontWeight: 700,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          flexShrink: 0,
+                        }}
+                      >
+                        {botAvatarInitial(botName)}
+                      </span>
+                      <span
+                        style={{
+                          fontSize: 12.5,
+                          fontWeight: 600,
+                          color: "var(--text-primary)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={botName}
+                      >
+                        {botName}
+                      </span>
+                      {task.stageTag && (
+                        <span className="ui-badge ui-badge-accent" style={{ flexShrink: 0 }}>
+                          {task.stageTag}
+                        </span>
+                      )}
+                    </div>
+                    <span className={`ui-badge ${task.statusMeta.badgeClass}`} style={{ flexShrink: 0 }}>
+                      <span className={`status-dot ${task.statusMeta.dotClass}`} />
+                      <span>{task.statusMeta.shortLabel}</span>
+                    </span>
+                  </div>
+
+                  {/* Logical task title */}
+                  <div
+                    title={titleText}
+                    style={{
+                      fontSize: 12.5,
+                      color: "var(--text-secondary)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {titleText}
+                  </div>
+
+                  {/* Micro Plan Bar progress (PR-B-1 + PR-B-2) */}
+                  {plan && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                        <span
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 4,
+                            fontSize: 11,
+                            color: plan.allCompleted ? "var(--status-ok)" : "var(--text-secondary)",
+                            minWidth: 0,
+                          }}
+                        >
+                          {plan.allCompleted ? (
+                            <CheckCircle2 size={11} style={{ flexShrink: 0 }} />
+                          ) : task.latest.status === "running" || plan.inProgress > 0 ? (
+                            <Loader2 size={11} className="animate-spin" style={{ color: "var(--accent-primary)", flexShrink: 0 }} />
+                          ) : (
+                            <ListChecks size={11} style={{ flexShrink: 0 }} />
+                          )}
+                          <span className="mono" style={{ fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>
+                            {plan.badgeText}
+                          </span>
+                          {activeStep && !plan.allCompleted && (
+                            <span
+                              title={activeStep}
+                              style={{
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                                color: "var(--text-muted)",
+                              }}
+                            >
+                              · {activeStep}
+                            </span>
+                          )}
+                        </span>
+                        <div className="nous-plan-progress-track" style={{ width: 52 }} aria-hidden="true">
+                          <div
+                            className="nous-plan-progress-fill"
+                            style={{
+                              width: `${plan.pct}%`,
+                              background: plan.allCompleted ? "var(--status-ok)" : "var(--accent-primary)",
+                            }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Footer: branch + segment count + approval jump pill + relative time */}
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap", marginTop: "auto" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0, flexWrap: "wrap" }}>
+                      {task.branchName && (
+                        <span
+                          className="ui-badge mono"
+                          title={task.branchName}
+                          style={{ maxWidth: 140, overflow: "hidden", textOverflow: "ellipsis" }}
+                        >
+                          <GitBranch size={10} style={{ flexShrink: 0 }} />
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{task.branchName}</span>
+                        </span>
+                      )}
+                      {task.segmentCount > 1 && (
+                        <span
+                          className="ui-badge"
+                          title={`已折叠 ${task.segmentCount} 段滚新会话`}
+                          style={{ fontVariantNumeric: "tabular-nums" }}
+                        >
+                          {task.segmentCount} 段
+                        </span>
+                      )}
+                      {task.pendingApprovals.length > 0 && (
+                        <button
+                          type="button"
+                          className="ui-badge ui-badge-warn"
+                          style={{ border: "none", cursor: "pointer", fontVariantNumeric: "tabular-nums" }}
+                          onClick={(e) => handleJumpApproval(task, e)}
+                        >
+                          <ShieldAlert size={10} />
+                          <span>待你审批 ({task.pendingApprovals.length})</span>
+                        </button>
+                      )}
+                    </div>
+                    <span style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
+                      {formatRelativeTime(task.latest.updatedAt)}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
       {/* Inline New Staged Session Composer */}
       {!isArchived && (newSessionFormOpen || sessions.length === 0) && (
         <form
@@ -503,7 +803,7 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
             className={`ui-btn ui-btn-xs ${stageFilter === "__all__" ? "ui-btn-primary" : ""}`}
             onClick={() => setStageFilter("__all__")}
           >
-            全部 ({sessions.length})
+            全部 ({logicalTasks.length})
           </button>
           {stageStats.tags.map(([tag, count]) => (
             <button
@@ -537,12 +837,12 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
         )}
       </div>
 
-      {/* Session Cards */}
-      {filteredSessions.length === 0 ? (
+      {/* Folded Logical Session Cards */}
+      {filteredTasks.length === 0 ? (
         <div
           style={{
             padding: "36px 20px",
-            borderRadius: 12,
+            borderRadius: "var(--radius-md, 10px)",
             border: "1px dashed var(--border-strong)",
             textAlign: "center",
             color: "var(--text-muted)",
@@ -553,13 +853,16 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
         </div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          {filteredSessions.map((sess) => {
+          {filteredTasks.map((task) => {
+            const sess = task.latest;
             const sBot = botById.get(sess.botId);
-            const statusInfo = sessionStatusMeta(sess.status);
+            const statusInfo = task.statusMeta;
             const titleText = getSessionDisplayTitle(sess, sBot?.name);
+            const plan = task.planSummary;
+
             return (
               <div
-                key={sess.id}
+                key={task.chain.rootId}
                 role="button"
                 tabIndex={0}
                 onClick={() => onOpenSession(sess.id)}
@@ -570,11 +873,11 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
                   }
                 }}
                 style={{
-                  border: "1px solid var(--border-hairline)",
-                  borderRadius: 11,
+                  border: `1px solid ${task.pendingApprovals.length > 0 ? "var(--status-warn)" : "var(--border-hairline)"}`,
+                  borderRadius: "var(--radius-md, 10px)",
                   padding: "11px 14px",
                   background: "var(--bg-surface)",
-                  opacity: sess.archived ? 0.68 : 1,
+                  opacity: sess.archived || statusInfo.isTerminal ? 0.72 : 1,
                   cursor: "pointer",
                   display: "flex",
                   alignItems: "center",
@@ -598,25 +901,52 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
                     <span className="ui-badge">
                       <Bot size={10} /> {sBot?.name ?? sess.botId}
                     </span>
-                    {sess.stageTag && (
-                      <span className="ui-badge ui-badge-accent">{sess.stageTag}</span>
+                    {task.stageTag && (
+                      <span className="ui-badge ui-badge-accent">{task.stageTag}</span>
+                    )}
+                    {task.segmentCount > 1 && (
+                      <span
+                        className="ui-badge"
+                        title={`该逻辑任务包含 ${task.segmentCount} 段滚新会话，点击打开最新段`}
+                        style={{ fontVariantNumeric: "tabular-nums" }}
+                      >
+                        {task.segmentCount} 段
+                      </span>
+                    )}
+                    {plan && (
+                      <span
+                        className={`ui-badge mono ${plan.allCompleted ? "ui-badge-ok" : "ui-badge-accent"}`}
+                        title={`微步骤进度：已完成 ${plan.completed}/${plan.total}`}
+                        style={{ fontVariantNumeric: "tabular-nums" }}
+                      >
+                        <ListChecks size={10} /> {plan.badgeText}
+                      </span>
                     )}
                     {sess.contextMode === "minimal" && (
                       <span className="ui-badge ui-badge-warn">minimal</span>
                     )}
-                    {sess.branchName && (
+                    {task.branchName && (
                       <span className="ui-badge mono">
-                        <GitBranch size={10} /> {sess.branchName}
+                        <GitBranch size={10} /> {task.branchName}
                       </span>
                     )}
-                    {statusInfo.label && (
-                      <span className={`ui-badge ${statusInfo.badgeClass ?? ""}`}>{statusInfo.label}</span>
+                    <span className={`ui-badge ${statusInfo.badgeClass}`}>{statusInfo.label}</span>
+                    {task.pendingApprovals.length > 0 && (
+                      <button
+                        type="button"
+                        className="ui-badge ui-badge-warn"
+                        style={{ border: "none", cursor: "pointer", fontVariantNumeric: "tabular-nums" }}
+                        onClick={(e) => handleJumpApproval(task, e)}
+                      >
+                        <ShieldAlert size={10} />
+                        <span>待你审批 ({task.pendingApprovals.length})</span>
+                      </button>
                     )}
                     {sess.archived && <span className="ui-badge">已归档</span>}
                   </div>
                   <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4 }}>
-                    {sess.turnCount} 轮 ·{" "}
-                    {formatCompactNumber(sess.totalInputTokens + sess.totalOutputTokens)} tokens ·{" "}
+                    {task.totalTurns} 轮 ·{" "}
+                    {formatCompactNumber(task.totalTokens)} tokens ·{" "}
                     <span className="mono">{sess.model}</span> · {formatRelativeTime(sess.updatedAt)}
                   </div>
                 </div>

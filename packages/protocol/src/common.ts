@@ -163,9 +163,250 @@ export const WorktreeLiveDiffResultSchema = z.object({
   diff: z.string(),
   mode: WorktreeLiveDiffModeSchema,
   baseRef: z.string().optional(),
+  mergeBaseOid: z.string().min(7).optional(),
   truncated: z.boolean().optional(),
 });
 export type WorktreeLiveDiffResult = z.infer<typeof WorktreeLiveDiffResultSchema>;
+
+export const RepoFileEntrySchema = z.object({
+  name: z.string().min(1),
+  path: z.string().min(1),
+  kind: z.enum(["dir", "file"]),
+  size: z.number().int().nonnegative().optional(),
+});
+export type RepoFileEntry = z.infer<typeof RepoFileEntrySchema>;
+
+export const RepoListFilesResultSchema = z.object({
+  relPath: z.string(),
+  entries: z.array(RepoFileEntrySchema),
+  truncated: z.boolean(),
+});
+export type RepoListFilesResult = z.infer<typeof RepoListFilesResultSchema>;
+
+export const RepoReadFileResultSchema = z.object({
+  path: z.string().min(1),
+  size: z.number().int().nonnegative(),
+  binary: z.boolean(),
+  truncated: z.boolean(),
+  content: z.string(),
+});
+export type RepoReadFileResult = z.infer<typeof RepoReadFileResultSchema>;
+
+export const PlanEntryStatusSchema = z.enum(["pending", "in_progress", "completed"]);
+export type PlanEntryStatus = z.infer<typeof PlanEntryStatusSchema>;
+
+export const PlanEntryPrioritySchema = z.enum(["high", "medium", "low"]);
+export type PlanEntryPriority = z.infer<typeof PlanEntryPrioritySchema>;
+
+export const PlanEntrySchema = z.object({
+  content: z.string().min(1).max(512),
+  status: PlanEntryStatusSchema,
+  priority: PlanEntryPrioritySchema.default("medium"),
+  activeForm: z.string().max(256).optional(),
+});
+export type PlanEntry = z.infer<typeof PlanEntrySchema>;
+
+export const SessionPlanSourceSchema = z.enum(["acp", "tool"]);
+export type SessionPlanSource = z.infer<typeof SessionPlanSourceSchema>;
+
+export const SessionPlanSnapshotSchema = z.object({
+  planId: z.string().max(128).optional(),
+  entries: z.array(PlanEntrySchema).max(64),
+  markdown: z.string().max(16_384).optional(),
+  source: SessionPlanSourceSchema.default("acp"),
+  turnIndex: z.number().int().nonnegative(),
+  updatedAt: z.number().int().positive(),
+});
+export type SessionPlanSnapshot = z.infer<typeof SessionPlanSnapshotSchema>;
+
+export const NodeStatusSchema = z.enum(["online", "offline", "draining"]);
+export type NodeStatus = z.infer<typeof NodeStatusSchema>;
+
+export const NodeRecordSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  platform: PlatformSchema,
+  arch: ArchSchema,
+  publicKey: z.string(),
+  status: NodeStatusSchema,
+  capabilities: NodeCapabilitiesSchema,
+  allowedRoots: z.array(z.string()).default([]),
+  lastHeartbeat: z.number().int().nonnegative(),
+  cpuLoadPct: z.number().min(0).max(100).nullable().optional(),
+  memoryUsedMb: z.number().nonnegative().nullable().optional(),
+  agentVersion: z.string().nullable().optional(),
+  offlineDismissedAt: z.number().int().positive().nullable().optional(),
+});
+export type NodeRecordDto = z.infer<typeof NodeRecordSchema>;
+
+export const SessionEdgeKindSchema = z.enum(["root", "delegation", "rollover"]);
+export type SessionEdgeKind = z.infer<typeof SessionEdgeKindSchema>;
+
+export const ToolCategorySchema = z.enum([
+  "shell",
+  "file_read",
+  "file_edit",
+  "mcp",
+  "delegate",
+  "browser",
+  "other",
+]);
+export type ToolCategory = z.infer<typeof ToolCategorySchema>;
+
+export const ObservatoryLatencyCategorySchema = z.enum([
+  "shell",
+  "file_read",
+  "file_edit",
+  "mcp",
+  "delegate",
+  "browser",
+  "approval_wait",
+  "other",
+]);
+export type ObservatoryLatencyCategory = z.infer<typeof ObservatoryLatencyCategorySchema>;
+
+export const ObservatoryRangeSchema = z.enum(["today", "24h", "7d", "30d", "all"]);
+export type ObservatoryRange = z.infer<typeof ObservatoryRangeSchema>;
+
+/**
+ * Pure, zero-dependency generic protocol classifier mapping raw tool identifiers or command previews
+ * into normalized protocol categories (`shell | file_read | file_edit | mcp | delegate | browser | other`).
+ * Strictly business-agnostic — never embeds application or domain-specific tool names.
+ */
+export function classifyToolCategory(toolName: string): ToolCategory {
+  const trimmed = toolName.trim();
+  if (!trimmed) return "other";
+
+  const hasNewline = /[\r\n]/.test(trimmed);
+  const singleLine = trimmed.replace(/\s+/g, " ").trim();
+  const lower = singleLine.toLowerCase();
+
+  // 1. Cross-bot / subagent delegation tools (check before generic MCP so hub delegate tools map here)
+  if (
+    /(?:^|[:/__])(?:nous_bot_delegate(?:_batch)?|bot_delegate|delegate_task|delegate|spawn_subagent|invoke_subagent|subagent)$/i.test(
+      singleLine,
+    ) ||
+    /^mcp__(?:[^_]+)__(?:.*delegate.*|.*subagent.*)$/i.test(singleLine) ||
+    /^mcp:(?:[^:]+):(?:.*delegate.*|.*subagent.*)$/i.test(singleLine)
+  ) {
+    return "delegate";
+  }
+
+  // 2. Browser automation tools (check before generic MCP so hub browser tools map here)
+  if (
+    /(?:^|[:/__])(?:nous_browser_[a-z0-9_]+|browser_[a-z0-9_]+|agent_browser[a-z0-9_]*|playwright[a-z0-9_]*|puppeteer[a-z0-9_]*|cdp_[a-z0-9_]+|open_browser_url|read_browser_page|capture_browser_screenshot)$/i.test(
+      singleLine,
+    ) ||
+    /^mcp__(?:[^_]+)__(?:.*browser.*|.*playwright.*|.*puppeteer.*)$/i.test(singleLine) ||
+    /^mcp:(?:[^:]+):(?:.*browser.*|.*playwright.*|.*puppeteer.*)$/i.test(singleLine)
+  ) {
+    return "browser";
+  }
+
+  // 3. Generic MCP & Hub controlled tools
+  if (
+    /^mcp__([^_]+)__(.+)$/i.test(singleLine) ||
+    /^mcp:([^:]+):(.+)$/i.test(singleLine) ||
+    /^nous_[a-z0-9_]+$/i.test(singleLine) ||
+    /^(?:nous-hub|mcp)[/:](.+)$/i.test(singleLine)
+  ) {
+    return "mcp";
+  }
+
+  // 4. Shell / terminal execution & multi-line command scripts
+  if (
+    hasNewline ||
+    /^(?:bash|sh|zsh|shell|execute|exec|terminal|run_command|run_shell_command|command|command_status|send_command_input|pty)$/i.test(
+      singleLine,
+    ) ||
+    /^(?:terminal|shell|run|exec|execute|command)\s*[:：]\s*\S+/i.test(singleLine) ||
+    /^(?:\/bin\/(?:ba|z)?sh|sh|bash|zsh|cmd(?:\.exe)?|pwsh|powershell(?:\.exe)?|terminal|shell|run|exec|execute)\s+/i.test(
+      singleLine,
+    ) ||
+    /^(?:cd|git|pnpm|npm|yarn|npx|ls|cat|rg|grep|find|curl|wget|python3?|node|cargo|mkdir|rm|cp|mv|echo|export|set|chmod|chown|tar|ssh|scp|docker|kubectl|sed|awk|head|tail|wc|env|make|cmake|go|rustc|pytest|vitest|jest)\s+/i.test(
+      singleLine,
+    ) ||
+    /^git_[a-z0-9_]+$/i.test(singleLine) ||
+    /(?:&&|\|\||\$\(|<<|;\s*\w|\|\s*\w)/.test(singleLine)
+  ) {
+    return "shell";
+  }
+
+  // 5. File mutation / editing tools
+  if (
+    /^(?:edit_file|write_file|write|edit|replace_file_content|multi_replace_file_content|apply_patch|patch|writefile|editfile|write_to_file|create_file|delete_file|remove_file|rename_file|move_file|notebook_edit|str_replace(?:_editor)?|insert_text_file)$/i.test(
+      singleLine,
+    ) ||
+    /^(?:edit|write|update|create|modify|patch|delete|remove)(?:\s*[:：]|\s+)\S+/i.test(singleLine)
+  ) {
+    return "file_edit";
+  }
+
+  // 6. File inspection, search, glob, directory listing, and raw file paths
+  if (
+    /^(?:read_file|read|view_file|readfile|file_read|view_file_outline|view_code_item|grep_search|grep|find_by_name|glob|list_dir|search_files|ripgrep|find_files|search|file|fs|filesystem)$/i.test(
+      singleLine,
+    ) ||
+    /^(?:read|view|open|inspect|file|grep|glob|find|search|ripgrep|list_dir|list)(?:\s*[:：]|\s+)\S+/i.test(
+      singleLine,
+    ) ||
+    /^(?:\/|\.{1,2}\/|[a-zA-Z]:\\)\S+/.test(singleLine) ||
+    /^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+\.[a-zA-Z0-9]{1,10}(?::\d+(?:-\d+)?)?$/.test(singleLine) ||
+    lower.startsWith("read file") ||
+    lower.startsWith("search")
+  ) {
+    return "file_read";
+  }
+
+  return "other";
+}
+
+export const SessionRecordSchema = z.object({
+  id: z.string().min(1),
+  botId: z.string().min(1),
+  nodeId: z.string().min(1),
+  parentSessionId: z.string().nullable(),
+  rootSessionId: z.string().min(1),
+  edgeKind: SessionEdgeKindSchema.default("root"),
+  logicalLaneId: z.string().min(1).nullable().optional(),
+  delegationDepth: z.number().int().nonnegative(),
+  entityKey: z.string().nullable(),
+  title: z.string().nullable(),
+  source: z.string().nullable(),
+  projectId: z.string().nullable(),
+  workstreamId: z.string().nullable(),
+  stageTag: z.string().nullable(),
+  contextMode: SessionContextModeSchema,
+  worktreeId: z.string().nullable(),
+  worktreePath: z.string().nullable(),
+  branchName: z.string().nullable(),
+  provider: z.string().min(1),
+  model: z.string().min(1),
+  effort: EffortLevelSchema,
+  contextWindowTokens: z.number().int().positive(),
+  lastTurnInputTokens: z.number().int().nonnegative(),
+  lastTurnContextTokens: z.number().int().nonnegative().nullable().optional(),
+  peakContextTokens: z.number().int().nonnegative().default(0),
+  nativeSessionRef: z.string().nullable(),
+  generation: z.number().int().positive(),
+  status: SessionStatusSchema,
+  turnCount: z.number().int().nonnegative(),
+  stepCount: z.number().int().nonnegative(),
+  totalInputTokens: z.number().int().nonnegative(),
+  totalCachedTokens: z.number().int().nonnegative(),
+  totalOutputTokens: z.number().int().nonnegative(),
+  continuityBrief: z.string().nullable(),
+  rolledOverTo: z.string().nullable().optional(),
+  latestPlan: SessionPlanSnapshotSchema.nullable().optional(),
+  archived: z.boolean(),
+  pinned: z.boolean(),
+  firstUserPreview: z.string().nullable(),
+  lastMessagePreview: z.string().nullable(),
+  createdAt: z.number().int().positive(),
+  updatedAt: z.number().int().positive(),
+});
+export const SessionSummarySchema = SessionRecordSchema;
+export type SessionSummaryDto = z.infer<typeof SessionSummarySchema>;
 
 export const GitRepoCandidateSchema = z.object({
   name: z.string().min(1),
@@ -189,5 +430,3 @@ export const ProviderCatalogEntrySchema = z.object({
   availableOnNodes: z.array(z.string()).default([]),
 });
 export type ProviderCatalogEntry = z.infer<typeof ProviderCatalogEntrySchema>;
-
-

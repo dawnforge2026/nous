@@ -24,6 +24,9 @@ function utf8ByteLength(text: string): number {
 export const WorkstreamStatusSchema = z.enum(["active", "archived"]);
 export type WorkstreamStatus = z.infer<typeof WorkstreamStatusSchema>;
 
+export const WorkstreamPhaseSchema = z.enum(["planning", "in_progress", "verifying", "ready_to_archive"]);
+export type WorkstreamPhase = z.infer<typeof WorkstreamPhaseSchema>;
+
 export const DelegationWakePolicySchema = z.enum(["immediate", "wait_all", "wait_all_or_error"]);
 export type DelegationWakePolicy = z.infer<typeof DelegationWakePolicySchema>;
 
@@ -39,6 +42,7 @@ export const WorkstreamRecordSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
   status: WorkstreamStatusSchema,
+  phase: WorkstreamPhaseSchema.default("in_progress"),
   coordinatorBotId: z.string().min(1).nullable().optional(),
   briefMd: z.string(),
   closureSummary: z.string().nullable().optional(),
@@ -49,8 +53,17 @@ export const WorkstreamRecordSchema = z.object({
 });
 export type WorkstreamRecord = z.infer<typeof WorkstreamRecordSchema>;
 
+export const WorkstreamSummarySchema = WorkstreamRecordSchema.extend({
+  activeSessionCount: z.number().int().nonnegative(),
+  totalSessionCount: z.number().int().nonnegative(),
+  activeWorktreeCount: z.number().int().nonnegative(),
+  docCount: z.number().int().nonnegative(),
+});
+export type WorkstreamSummary = z.infer<typeof WorkstreamSummarySchema>;
+
 export const WorkstreamCreateInputSchema = z.object({
   title: z.string().trim().min(1).max(200),
+  phase: WorkstreamPhaseSchema.optional(),
   coordinatorBotId: z.string().trim().min(1).nullable().optional(),
   briefMd: z
     .string()
@@ -64,6 +77,7 @@ export type WorkstreamCreateInput = z.infer<typeof WorkstreamCreateInputSchema>;
 
 export const WorkstreamUpdateInputSchema = z.object({
   title: z.string().trim().min(1).max(200).optional(),
+  phase: WorkstreamPhaseSchema.optional(),
   coordinatorBotId: z.string().trim().min(1).nullable().optional(),
   briefMd: z
     .string()
@@ -170,14 +184,21 @@ export const WorkstreamArchivePreviewSchema = z.object({
 });
 export type WorkstreamArchivePreview = z.infer<typeof WorkstreamArchivePreviewSchema>;
 
+export const WorkstreamSearchMatchSourceSchema = z.enum(["title", "brief", "doc", "closure"]);
+export type WorkstreamSearchMatchSource = z.infer<typeof WorkstreamSearchMatchSourceSchema>;
+
 export const WorkstreamSearchHitSchema = z.object({
   workstreamId: z.string().min(1),
   title: z.string().min(1),
   status: WorkstreamStatusSchema,
+  phase: WorkstreamPhaseSchema.optional(),
   briefMd: z.string(),
   closureSummary: z.string().nullable().optional(),
   archivedAt: z.number().int().positive().nullable().optional(),
   updatedAt: z.number().int().positive(),
   snippet: z.string().optional(),
+  matchSource: WorkstreamSearchMatchSourceSchema.optional(),
+  matchDocSlug: z.string().min(1).optional(),
+  matchDocTitle: z.string().min(1).optional(),
 });
 export type WorkstreamSearchHit = z.infer<typeof WorkstreamSearchHitSchema>;

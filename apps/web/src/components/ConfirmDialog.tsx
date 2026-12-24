@@ -2,6 +2,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useRef,
   useState,
   type ReactNode,
@@ -91,6 +92,8 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
     controllerRef.current = new ConfirmQueueController<ConfirmOptions>();
   }
   const [active, setActive] = useState<PendingConfirm | null>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const confirmBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const confirm = useCallback<ConfirmFn>((options) => {
     const ctrl = controllerRef.current!;
@@ -108,6 +111,20 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
 
   const isDanger = active?.options.variant === "danger";
 
+  // Keep safe button focus whenever the active confirmation changes (including queued advances):
+  // danger confirmations MUST default focus to Cancel, never the red destructive button (PR-A-P2 #4).
+  useEffect(() => {
+    if (!active) return;
+    const frame = window.requestAnimationFrame(() => {
+      if (active.options.variant === "danger") {
+        cancelBtnRef.current?.focus();
+      } else {
+        confirmBtnRef.current?.focus();
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [active]);
+
   return (
     <ConfirmContext.Provider value={confirm}>
       {children}
@@ -123,6 +140,19 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
             className="radix-content"
             style={{ zIndex: 91, width: "min(440px, calc(100vw - 24px))", padding: 20 }}
             aria-describedby={active?.options.description ? "nous-confirm-desc" : undefined}
+            onOpenAutoFocus={(e) => {
+              e.preventDefault();
+              if (isDanger) {
+                cancelBtnRef.current?.focus();
+              } else {
+                confirmBtnRef.current?.focus();
+              }
+            }}
+            onCloseAutoFocus={(e) => {
+              // Prevent Radix Dialog from returning focus back onto an inactive Tabs.Trigger
+              // and re-triggering dirty-state confirmation dialogs (PR-A-P0-2).
+              e.preventDefault();
+            }}
           >
             {active && (
               <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -132,7 +162,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
                       style={{
                         width: 32,
                         height: 32,
-                        borderRadius: 9,
+                        borderRadius: "var(--radius-md)",
                         flexShrink: 0,
                         display: "flex",
                         alignItems: "center",
@@ -143,7 +173,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
                     >
                       {isDanger ? <AlertTriangle size={17} /> : <HelpCircle size={17} />}
                     </div>
-                    <Dialog.Title style={{ margin: 0, fontSize: 15.5, fontWeight: 650, lineHeight: 1.35 }}>
+                    <Dialog.Title style={{ margin: 0, fontSize: 15, fontWeight: 650, lineHeight: 1.35 }}>
                       {active.options.title}
                     </Dialog.Title>
                   </div>
@@ -178,7 +208,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
                     className="mono"
                     style={{
                       padding: "8px 10px",
-                      borderRadius: 8,
+                      borderRadius: "var(--radius-sm)",
                       border: "1px solid var(--border-hairline)",
                       background: "var(--bg-subtle)",
                       fontSize: 12,
@@ -192,15 +222,18 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
 
                 <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
                   <button
+                    ref={cancelBtnRef}
                     type="button"
+                    autoFocus={isDanger}
                     className="ui-btn ui-btn-sm"
                     onClick={() => settle(false, active.id)}
                   >
                     {active.options.cancelLabel ?? "取消"}
                   </button>
                   <button
+                    ref={confirmBtnRef}
                     type="button"
-                    autoFocus
+                    autoFocus={!isDanger}
                     className={`ui-btn ui-btn-sm ${isDanger ? "ui-btn-danger-solid" : "ui-btn-primary"}`}
                     onClick={() => settle(true, active.id)}
                   >

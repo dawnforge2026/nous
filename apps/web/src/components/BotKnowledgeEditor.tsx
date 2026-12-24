@@ -15,8 +15,12 @@ import { toast } from "sonner";
 import {
   AlertTriangle,
   BookMarked,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Columns2,
   Eye,
+  FileCode2,
   FileText,
   GitCommitHorizontal,
   History,
@@ -24,6 +28,7 @@ import {
   Plus,
   RotateCcw,
   Save,
+  Search,
   ShieldAlert,
   Sparkles,
   Trash2,
@@ -45,13 +50,27 @@ import { MarkdownRenderer } from "./MarkdownRenderer.js";
 
 export const SKILL_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
-interface BotKnowledgeEditorProps {
+function extractSkillSlugFromNode(node: KnowledgeFileNode): string | null {
+  const m =
+    /^external\/([^/]+)\/SKILL\.md$/i.exec(node.path) ??
+    /^global\/skills\/([^/]+)\/SKILL\.md$/i.exec(node.path) ??
+    /^bots\/[^/]+\/skills\/([^/]+)\/SKILL\.md$/i.exec(node.path);
+  return m?.[1] ?? null;
+}
+
+export interface BotKnowledgeEditorProps {
   hubUrl: string;
   /** When set, opens Bot-scoped knowledge tree & editor. When null, opens Global Knowledge editor (Settings). */
   botId: string | null;
   theme: "light" | "dark";
   /** Optional callback invoked whenever the unsaved-edits dirty flag changes. */
   onDirtyChange?: (dirty: boolean) => void;
+  /** Optional Bot skill allowlist for immediate enabled-skill badges in the external skills tree. */
+  enabledSkills?: string[];
+  /** Optional Bot skill packs for enabled-skill resolution. */
+  skillPacks?: string[];
+  /** Optional callback to open the Compiled System Prompt Preview drawer from the toolbar. */
+  onOpenPromptPreview?: () => void;
 }
 
 type ViewMode = "edit" | "split" | "preview";
@@ -324,6 +343,9 @@ export function BotKnowledgeEditor({
   botId,
   theme,
   onDirtyChange,
+  enabledSkills,
+  skillPacks,
+  onOpenPromptPreview,
 }: BotKnowledgeEditorProps) {
   const confirm = useConfirm();
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -348,6 +370,11 @@ export function BotKnowledgeEditor({
   const [loadingFile, setLoadingFile] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [confirmGlobalChecked, setConfirmGlobalChecked] = useState(false);
+
+  // External read-only skills filter + active Bot skill index + collapsible commit history footer (PR-C-5)
+  const [extSkillQuery, setExtSkillQuery] = useState("");
+  const [compiledSkillNames, setCompiledSkillNames] = useState<Set<string> | null>(null);
+  const [commitsExpanded, setCommitsExpanded] = useState(false);
 
   // Create Skill modal state
   const [newSkillOpen, setNewSkillOpen] = useState(false);
@@ -377,6 +404,50 @@ export function BotKnowledgeEditor({
     };
   }, []);
 
+  // Load compiled active skill names for current Bot so external read-only skills display accurate「当前 Bot 已启用」badges
+  const enabledSkillsKey = (enabledSkills ?? []).join("\u0000");
+  const skillPacksKey = (skillPacks ?? []).join("\u0000");
+  useEffect(() => {
+    if (!activeBotId) {
+      setCompiledSkillNames(null);
+      return;
+    }
+    let cancelled = false;
+    void hubFetch<{ skillIndex?: Array<{ name: string }> }>(
+      hubUrl,
+      `/api/v1/knowledge/context?botId=${encodeURIComponent(activeBotId)}`,
+    )
+      .then((res) => {
+        if (!cancelled) {
+          setCompiledSkillNames(new Set((res.skillIndex ?? []).map((s) => s.name)));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setCompiledSkillNames(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hubUrl, activeBotId, enabledSkillsKey, skillPacksKey]);
+
+  const isSkillEnabledForBot = useCallback(
+    (node: KnowledgeFileNode): boolean => {
+      if (!activeBotId) return false;
+      const slug = extractSkillSlugFromNode(node);
+      if (!slug) return false;
+      if (compiledSkillNames !== null) {
+        return compiledSkillNames.has(slug);
+      }
+      const explicitSkills = enabledSkills ?? [];
+      const explicitPacks = skillPacks ?? [];
+      if ((explicitSkills.length === 0 && explicitPacks.length === 0) || explicitSkills.includes("*")) {
+        return true;
+      }
+      return explicitSkills.includes(slug);
+    },
+    [activeBotId, compiledSkillNames, enabledSkills, skillPacks],
+  );
+
   // Guard direct botId / global-mode prop transitions if mounted without a changing key while dirty,
   // and automatically re-sync to parent `botId` once a deferred dirty draft is saved or reverted.
   useEffect(() => {
@@ -399,8 +470,8 @@ export function BotKnowledgeEditor({
       title: "放弃未保存的知识库修改？",
       description: "当前知识文件仍有未提交的修改，切换 Bot 或编辑模式后这些编辑将被清空。",
       detail: selectedPathRef.current || undefined,
-      confirmLabel: "放弃并切换",
-      cancelLabel: "留在当前文件",
+      confirmLabel: "放弃修改并切换",
+      cancelLabel: "留在当前页",
       variant: "danger",
     }).then((ok) => {
       if (seq !== botSwitchPromptSeqRef.current) return;
@@ -436,36 +507,41 @@ export function BotKnowledgeEditor({
     return () => ro.disconnect();
   }, []);
 
-  const loadTree = useCallback(async () => {
-    const seq = ++treeSeqRef.current;
-    setTreeLoading(true);
-    try {
-      const endpoint = activeBotId
-        ? `/api/v1/bots/${encodeURIComponent(activeBotId)}/knowledge/tree`
-        : "/api/v1/knowledge/tree";
-      const res = await hubFetch<KnowledgeTreeResponse>(hubUrl, endpoint);
-      if (seq !== treeSeqRef.current) return;
-      setTree(res);
-      setSelectedPath((prev) => {
-        const allPaths = [
-          ...res.files.map((f) => f.path),
-          ...res.globalFiles.map((f) => f.path),
-          ...(res.externalSkills ?? []).map((f) => f.path),
-        ];
-        if (prev && allPaths.includes(prev)) return prev;
-        return isGlobalMode
-          ? res.globalFiles[0]?.path ?? res.externalSkills?.[0]?.path ?? ""
-          : res.files[0]?.path ?? res.globalFiles[0]?.path ?? res.externalSkills?.[0]?.path ?? "";
-      });
-    } catch (err) {
-      if (seq !== treeSeqRef.current) return;
-      setErrorBanner(err instanceof Error ? err.message : "加载知识目录失败");
-    } finally {
-      if (seq === treeSeqRef.current) {
-        setTreeLoading(false);
+  const loadTree = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const seq = ++treeSeqRef.current;
+      if (!opts?.silent) {
+        setTreeLoading(true);
       }
-    }
-  }, [hubUrl, activeBotId, isGlobalMode]);
+      try {
+        const endpoint = activeBotId
+          ? `/api/v1/bots/${encodeURIComponent(activeBotId)}/knowledge/tree`
+          : "/api/v1/knowledge/tree";
+        const res = await hubFetch<KnowledgeTreeResponse>(hubUrl, endpoint);
+        if (seq !== treeSeqRef.current) return;
+        setTree(res);
+        setSelectedPath((prev) => {
+          const allPaths = [
+            ...res.files.map((f) => f.path),
+            ...res.globalFiles.map((f) => f.path),
+            ...(res.externalSkills ?? []).map((f) => f.path),
+          ];
+          if (prev && allPaths.includes(prev)) return prev;
+          return isGlobalMode
+            ? res.globalFiles[0]?.path ?? res.externalSkills?.[0]?.path ?? ""
+            : res.files[0]?.path ?? res.globalFiles[0]?.path ?? res.externalSkills?.[0]?.path ?? "";
+        });
+      } catch (err) {
+        if (seq !== treeSeqRef.current) return;
+        setErrorBanner(err instanceof Error ? err.message : "加载知识目录失败");
+      } finally {
+        if (seq === treeSeqRef.current && !opts?.silent) {
+          setTreeLoading(false);
+        }
+      }
+    },
+    [hubUrl, activeBotId, isGlobalMode],
+  );
 
   useEffect(() => {
     void loadTree();
@@ -526,8 +602,8 @@ export function BotKnowledgeEditor({
           title: "放弃未保存的修改？",
           description: "当前知识文件仍有未提交的修改，切换文件后这些编辑将被清空。",
           detail: selectedPath,
-          confirmLabel: "放弃并切换",
-          cancelLabel: "留在当前文件",
+          confirmLabel: "放弃修改并切换",
+          cancelLabel: "留在当前页",
           variant: "danger",
         });
         if (!ok) return;
@@ -543,8 +619,8 @@ export function BotKnowledgeEditor({
         title: "放弃未保存的修改并新建 Skill？",
         description: "当前知识文件仍有未提交的修改，新建并打开 Skill 后这些编辑将被清空。",
         detail: selectedPath,
-        confirmLabel: "继续新建",
-        cancelLabel: "留在当前文件",
+        confirmLabel: "放弃修改并切换",
+        cancelLabel: "留在当前页",
         variant: "danger",
       });
       if (!ok) return;
@@ -559,6 +635,9 @@ export function BotKnowledgeEditor({
       }
       return;
     }
+    const savedPath = selectedPath;
+    const savedText = content;
+    const seqAtSave = loadSeqRef.current;
     setSaving(true);
     setErrorBanner(null);
     try {
@@ -568,20 +647,67 @@ export function BotKnowledgeEditor({
       const res = await hubFetch<KnowledgeFileWriteResult>(hubUrl, endpoint, {
         method: "PUT",
         body: JSON.stringify({
-          path: selectedPath,
-          content,
+          path: savedPath,
+          content: savedText,
           confirmGlobal: isEditingGlobalFile ? confirmGlobalChecked : undefined,
         }),
       });
-      setSavedContent(content);
+      // Update clean baseline & fileMeta IN PLACE without clearing `content` or calling `loadFile`
+      // so CodeMirror scroll position and cursor line stay 100% still (PR-C-5).
+      setSavedContent(savedText);
+      if (isEditingGlobalFile) {
+        setConfirmGlobalChecked(false);
+      }
+      setFileMeta((prev) => {
+        if (!prev || prev.path !== savedPath) return prev;
+        const optimisticCommit: KnowledgeCommitSummary | null =
+          res.changed && res.commitOid
+            ? {
+                oid: res.commitOid,
+                shortOid: res.commitOid.slice(0, 7),
+                subject: `Update ${savedPath}`,
+                authoredAt: new Date().toISOString(),
+              }
+            : null;
+        const nextCommits =
+          optimisticCommit && !prev.commits.some((c) => c.oid === optimisticCommit.oid)
+            ? [optimisticCommit, ...prev.commits].slice(0, 8)
+            : prev.commits;
+        return {
+          ...prev,
+          exists: true,
+          commits: nextCommits,
+        };
+      });
       toast.success(
         res.changed
           ? `已保存并自动提交 Git (${res.commitOid.slice(0, 7)})，下一轮立即生效`
           : "文件内容无变化",
       );
       if (botId === activeBotId) {
-        await loadTree();
-        await loadFile(selectedPath);
+        // Silently sync sidebar budgets & exact Git commit subjects without disturbing editor state
+        void loadTree({ silent: true });
+        if (res.changed) {
+          const readEndpoint = activeBotId
+            ? `/api/v1/bots/${encodeURIComponent(activeBotId)}/knowledge/file?path=${encodeURIComponent(savedPath)}`
+            : `/api/v1/knowledge/file?path=${encodeURIComponent(savedPath)}`;
+          void hubFetch<KnowledgeFileReadResult>(hubUrl, readEndpoint)
+            .then((fresh) => {
+              if (seqAtSave !== loadSeqRef.current || selectedPathRef.current !== savedPath) return;
+              setFileMeta((prev) =>
+                prev && prev.path === savedPath
+                  ? {
+                      ...prev,
+                      exists: fresh.exists,
+                      editable: fresh.editable,
+                      deletable: fresh.deletable,
+                      commits: fresh.commits,
+                    }
+                  : prev,
+              );
+            })
+            .catch(() => undefined);
+        }
       }
     } catch (err) {
       // Secret Guard & validation errors display cleanly in the top banner ONLY (P2-6)
@@ -604,7 +730,6 @@ export function BotKnowledgeEditor({
     selectedPath,
     content,
     loadTree,
-    loadFile,
   ]);
 
   // Cmd/Ctrl+S keyboard shortcut inside editor (strictly gated by canSave)
@@ -749,50 +874,99 @@ export function BotKnowledgeEditor({
   }, [fileMeta, selectedPath, tree?.invariantsBudget, tree?.globalInvariantsBudget, content, byteCount]);
 
   const externalSkills = tree?.externalSkills ?? [];
+  const filteredExternalSkills = useMemo(() => {
+    const q = extSkillQuery.trim().toLowerCase();
+    if (!q) return externalSkills;
+    return externalSkills.filter((f) => {
+      const slug = extractSkillSlugFromNode(f)?.toLowerCase() ?? "";
+      return (
+        f.name.toLowerCase().includes(q) ||
+        f.path.toLowerCase().includes(q) ||
+        slug.includes(q) ||
+        (f.description?.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [externalSkills, extSkillQuery]);
+
+  const selectedExternalEnabled = useMemo(() => {
+    if (!activeBotId || !selectedPath) return false;
+    const matched = externalSkills.find((f) => f.path === selectedPath);
+    return matched ? isSkillEnabledForBot(matched) : false;
+  }, [activeBotId, selectedPath, externalSkills, isSkillEnabledForBot]);
 
   const renderTreeItem = (node: KnowledgeFileNode) => {
     const active = node.path === selectedPath;
     const isExt = node.scope === "external";
+    const enabledForBot = isExt && isSkillEnabledForBot(node);
     return (
       <button
         key={node.path}
         type="button"
         onClick={() => void handleSelectPath(node.path)}
-        title={node.description ? `${node.name} — ${node.description}` : node.path}
+        title={
+          [
+            node.description ? `${node.name} — ${node.description}` : node.path,
+            enabledForBot ? "当前 Bot 已启用" : "",
+          ]
+            .filter(Boolean)
+            .join(" · ")
+        }
         style={{
           width: "100%",
           border: "none",
           background: active ? "var(--bg-active)" : "transparent",
           color: active ? "var(--accent-primary)" : "var(--text-primary)",
-          borderRadius: 7,
+          borderRadius: "var(--radius-sm)",
           padding: "6px 8px",
           display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 6,
+          flexDirection: "column",
+          alignItems: "stretch",
+          gap: 3,
           cursor: "pointer",
           fontSize: 12.5,
           textAlign: "left",
           fontWeight: active ? 600 : 400,
         }}
       >
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-          {isExt ? (
-            <BookMarked size={12} style={{ flexShrink: 0, color: "var(--accent-teal)" }} />
-          ) : node.scope === "global" ? (
-            <Lock size={12} style={{ flexShrink: 0 }} />
-          ) : (
-            <FileText size={13} style={{ flexShrink: 0 }} />
-          )}
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            {node.name}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 6,
+            width: "100%",
+            minWidth: 0,
+          }}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+            {isExt ? (
+              <BookMarked size={12} style={{ flexShrink: 0, color: "var(--accent-teal)" }} />
+            ) : node.scope === "global" ? (
+              <Lock size={12} style={{ flexShrink: 0 }} />
+            ) : (
+              <FileText size={13} style={{ flexShrink: 0 }} />
+            )}
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {node.name}
+            </span>
           </span>
-        </span>
-        {isExt ? (
-          <span style={{ fontSize: 10, color: "var(--text-faint)", flexShrink: 0 }}>只读</span>
-        ) : !node.exists ? (
-          <span style={{ fontSize: 10.5, color: "var(--text-faint)", flexShrink: 0 }}>未建</span>
-        ) : null}
+          {isExt ? (
+            <span style={{ fontSize: 10, color: "var(--text-faint)", flexShrink: 0 }}>只读</span>
+          ) : !node.exists ? (
+            <span style={{ fontSize: 10.5, color: "var(--text-faint)", flexShrink: 0 }}>未建</span>
+          ) : null}
+        </div>
+        {enabledForBot && (
+          <div style={{ paddingLeft: 18 }}>
+            <span
+              className="ui-badge ui-badge-ok"
+              style={{ fontSize: 10, padding: "1px 6px", lineHeight: 1.35 }}
+            >
+              <CheckCircle2 size={10} />
+              <span>当前 Bot 已启用</span>
+            </span>
+          </div>
+        )}
       </button>
     );
   };
@@ -806,7 +980,7 @@ export function BotKnowledgeEditor({
         height: "100%",
         minHeight: 0,
         border: "1px solid var(--border-hairline)",
-        borderRadius: 12,
+        borderRadius: "var(--radius-md)",
         overflow: "hidden",
         background: "var(--bg-surface)",
       }}
@@ -854,7 +1028,7 @@ export function BotKnowledgeEditor({
               <optgroup label="外部共享技能 (只读)">
                 {externalSkills.map((f) => (
                   <option key={f.path} value={f.path}>
-                    [外部只读] {f.name}
+                    [外部只读{isSkillEnabledForBot(f) ? " · 当前 Bot 已启用" : ""}] {f.name}
                   </option>
                 ))}
               </optgroup>
@@ -875,7 +1049,7 @@ export function BotKnowledgeEditor({
         /* Desktop Left File Tree */
         <aside
           style={{
-            width: 224,
+            width: 236,
             flexShrink: 0,
             borderRight: "1px solid var(--border-hairline)",
             background: "var(--bg-sidebar)",
@@ -972,11 +1146,66 @@ export function BotKnowledgeEditor({
                   >
                     <span>外部共享技能 (只读)</span>
                     <span className="mono" style={{ fontSize: 10.5 }}>
-                      {externalSkills.length}
+                      {extSkillQuery.trim()
+                        ? `${filteredExternalSkills.length}/${externalSkills.length}`
+                        : externalSkills.length}
                     </span>
                   </div>
+                  <div style={{ position: "relative", marginBottom: 6 }}>
+                    <Search
+                      size={12}
+                      style={{
+                        position: "absolute",
+                        left: 8,
+                        top: "50%",
+                        transform: "translateY(-50%)",
+                        color: "var(--text-faint)",
+                        pointerEvents: "none",
+                      }}
+                    />
+                    <input
+                      type="search"
+                      aria-label="搜索外部共享技能文件名"
+                      className="ui-input"
+                      style={{
+                        fontSize: 11.5,
+                        padding: "4px 24px 4px 24px",
+                        height: 27,
+                      }}
+                      placeholder="按文件名搜索技能..."
+                      value={extSkillQuery}
+                      onChange={(e) => setExtSkillQuery(e.target.value)}
+                    />
+                    {extSkillQuery && (
+                      <button
+                        type="button"
+                        aria-label="清空技能搜索"
+                        onClick={() => setExtSkillQuery("")}
+                        style={{
+                          position: "absolute",
+                          right: 4,
+                          top: "50%",
+                          transform: "translateY(-50%)",
+                          border: "none",
+                          background: "transparent",
+                          color: "var(--text-faint)",
+                          cursor: "pointer",
+                          padding: 2,
+                          display: "inline-flex",
+                        }}
+                      >
+                        <X size={11} />
+                      </button>
+                    )}
+                  </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                    {externalSkills.map(renderTreeItem)}
+                    {filteredExternalSkills.length > 0 ? (
+                      filteredExternalSkills.map(renderTreeItem)
+                    ) : (
+                      <div style={{ fontSize: 11.5, color: "var(--text-faint)", padding: "6px 8px" }}>
+                        未匹配到外部技能
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -990,7 +1219,7 @@ export function BotKnowledgeEditor({
         {/* Toolbar */}
         <div
           style={{
-            padding: "8px 12px",
+            padding: "7px 12px",
             borderBottom: "1px solid var(--border-hairline)",
             display: "flex",
             alignItems: "center",
@@ -1020,6 +1249,12 @@ export function BotKnowledgeEditor({
             {isDirty && <span className="ui-badge ui-badge-warn">未保存</span>}
             {isEditingGlobalFile && <span className="ui-badge ui-badge-danger">全局生效</span>}
             {isReadOnly && <span className="ui-badge">只读</span>}
+            {selectedExternalEnabled && (
+              <span className="ui-badge ui-badge-ok">
+                <CheckCircle2 size={10} />
+                <span>当前 Bot 已启用</span>
+              </span>
+            )}
             {invariantsBudgetInfo ? (
               <span
                 className={`ui-badge mono ${
@@ -1042,6 +1277,18 @@ export function BotKnowledgeEditor({
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            {onOpenPromptPreview && !isGlobalMode && (
+              <button
+                type="button"
+                className="ui-btn ui-btn-xs"
+                onClick={onOpenPromptPreview}
+                title="预览最终注入模型的编译后完整 System Prompt (L1 + L2 + L3)"
+              >
+                <FileCode2 size={12} />
+                <span>编译后 Prompt</span>
+              </button>
+            )}
+
             <button
               type="button"
               className={`ui-btn ui-btn-xs ${wrapLines ? "ui-btn-ok" : ""}`}
@@ -1076,7 +1323,7 @@ export function BotKnowledgeEditor({
             {!isReadOnly && fileMeta?.deletable && fileMeta.exists && (
               <button
                 type="button"
-                className="ui-btn ui-btn-danger ui-btn-xs"
+                className="ui-btn ui-btn-danger-ghost ui-btn-xs"
                 onClick={() => void handleDeleteCurrent()}
               >
                 <Trash2 size={12} />
@@ -1141,13 +1388,23 @@ export function BotKnowledgeEditor({
               borderBottom: "1px solid var(--border-hairline)",
               display: "flex",
               alignItems: "center",
-              gap: 6,
+              justifyContent: "space-between",
+              gap: 8,
+              flexWrap: "wrap",
               fontSize: 12,
               flexShrink: 0,
             }}
           >
-            <BookMarked size={13} style={{ flexShrink: 0 }} />
-            <span>此文件来自宿主外部共享技能目录（只读展示，不支持在线修改或删除）。</span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <BookMarked size={13} style={{ flexShrink: 0 }} />
+              <span>此文件来自宿主外部共享技能目录（只读展示，不支持在线修改或删除）。</span>
+            </span>
+            {selectedExternalEnabled && (
+              <span className="ui-badge ui-badge-ok">
+                <CheckCircle2 size={10} />
+                <span>当前 Bot 已启用</span>
+              </span>
+            )}
           </div>
         )}
 
@@ -1270,102 +1527,150 @@ export function BotKnowledgeEditor({
           )}
         </div>
 
-        {/* Git Commit History Footer (hidden for external read-only skills) */}
+        {/* Default-Collapsed Single-Line Git Commit History Footer — maximizes CodeMirror vertical height (PR-C-5) */}
         {!isReadOnly && (
           <div
             style={{
               borderTop: "1px solid var(--border-hairline)",
               background: "var(--bg-sidebar)",
-              padding: "8px 12px",
-              maxHeight: 132,
-              overflowY: "auto",
               flexShrink: 0,
             }}
           >
-            <div
+            <button
+              type="button"
+              aria-expanded={commitsExpanded}
+              onClick={() => setCommitsExpanded((v) => !v)}
               style={{
+                width: "100%",
+                border: "none",
+                background: "transparent",
+                padding: "6px 12px",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "space-between",
-                flexWrap: "wrap",
-                gap: "4px 10px",
+                gap: 8,
                 fontSize: 11.5,
                 color: "var(--text-muted)",
-                marginBottom: 5,
+                cursor: "pointer",
+                textAlign: "left",
               }}
             >
               <span
                 style={{
                   display: "inline-flex",
                   alignItems: "center",
-                  gap: 5,
-                  fontWeight: 600,
-                  whiteSpace: "nowrap",
+                  gap: 6,
+                  minWidth: 0,
+                  overflow: "hidden",
                 }}
               >
-                <History size={12} />
-                <span>最近 Git 提交 · Secret Guard</span>
-              </span>
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 4, whiteSpace: "nowrap" }}>
-                <Sparkles size={11} /> 下一轮自动生效
-              </span>
-            </div>
-            {fileMeta?.commits && fileMeta.commits.length > 0 ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                {fileMeta.commits.map((c) => (
-                  <div
-                    key={c.oid}
+                {commitsExpanded ? (
+                  <ChevronDown size={13} style={{ flexShrink: 0 }} />
+                ) : (
+                  <ChevronUp size={13} style={{ flexShrink: 0 }} />
+                )}
+                <History size={12} style={{ flexShrink: 0 }} />
+                <span style={{ fontWeight: 600, whiteSpace: "nowrap" }}>
+                  最近 Git 提交 · Secret Guard
+                </span>
+                <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)", whiteSpace: "nowrap" }}>
+                  ({fileMeta?.commits?.length ?? 0} 条)
+                </span>
+                {!commitsExpanded && fileMeta?.commits?.[0] && (
+                  <span
+                    className="mono"
                     style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      fontSize: 12,
+                      fontSize: 11,
+                      color: "var(--text-faint)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
                     }}
                   >
-                    <span
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 6,
-                        minWidth: 0,
-                        overflow: "hidden",
-                      }}
-                    >
-                      <GitCommitHorizontal size={13} color="var(--text-faint)" style={{ flexShrink: 0 }} />
-                      <span className="mono" style={{ fontSize: 11, color: "var(--accent-primary)", flexShrink: 0 }}>
-                        {c.shortOid}
-                      </span>
-                      <span
-                        title={c.subject}
-                        style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                    · {fileMeta.commits[0].shortOid} {formatCommitTime(fileMeta.commits[0].authoredAt)}
+                  </span>
+                )}
+              </span>
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  whiteSpace: "nowrap",
+                  flexShrink: 0,
+                }}
+              >
+                <Sparkles size={11} /> 下一轮自动生效
+              </span>
+            </button>
+
+            {commitsExpanded && (
+              <div
+                style={{
+                  padding: "4px 12px 9px",
+                  maxHeight: 148,
+                  overflowY: "auto",
+                  borderTop: "1px solid var(--border-hairline)",
+                }}
+              >
+                {fileMeta?.commits && fileMeta.commits.length > 0 ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    {fileMeta.commits.map((c) => (
+                      <div
+                        key={c.oid}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          fontSize: 12,
+                        }}
                       >
-                        {c.subject}
-                      </span>
-                      {c.authoredAt && (
                         <span
-                          className="mono"
-                          title={c.authoredAt}
-                          style={{ fontSize: 10.5, color: "var(--text-faint)", flexShrink: 0 }}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6,
+                            minWidth: 0,
+                            overflow: "hidden",
+                          }}
                         >
-                          · {formatCommitTime(c.authoredAt)}
+                          <GitCommitHorizontal size={13} color="var(--text-faint)" style={{ flexShrink: 0 }} />
+                          <span className="mono" style={{ fontSize: 11, color: "var(--accent-primary)", flexShrink: 0 }}>
+                            {c.shortOid}
+                          </span>
+                          <span
+                            title={c.subject}
+                            style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                          >
+                            {c.subject}
+                          </span>
+                          {c.authoredAt && (
+                            <span
+                              className="mono"
+                              title={c.authoredAt}
+                              style={{ fontSize: 10.5, color: "var(--text-faint)", flexShrink: 0 }}
+                            >
+                              · {formatCommitTime(c.authoredAt)}
+                            </span>
+                          )}
                         </span>
-                      )}
-                    </span>
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-ghost ui-btn-xs"
-                      onClick={() => void handleRevertCommit(c)}
-                      style={{ flexShrink: 0 }}
-                    >
-                      <RotateCcw size={11} />
-                      <span>还原</span>
-                    </button>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          onClick={() => void handleRevertCommit(c)}
+                          style={{ flexShrink: 0 }}
+                        >
+                          <RotateCcw size={11} />
+                          <span>还原</span>
+                        </button>
+                      </div>
+                    ))}
                   </div>
-                ))}
+                ) : (
+                  <div style={{ fontSize: 11.5, color: "var(--text-faint)" }}>尚无针对该文件的提交记录</div>
+                )}
               </div>
-            ) : (
-              <div style={{ fontSize: 11.5, color: "var(--text-faint)" }}>尚无针对该文件的提交记录</div>
             )}
           </div>
         )}

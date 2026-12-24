@@ -1,18 +1,23 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   AcpPermissionPolicySchema,
+  classifyToolCategory,
+  computeTokenQuadrant,
   CowStrategySchema,
   DelegationWakePolicySchema,
   McpServerConfigSchema,
   ProjectCreateInputSchema,
   ProjectUpdateInputSchema,
   SessionContextModeSchema,
+  SessionPlanSnapshotSchema,
+  ToolCategorySchema,
   WORKSTREAM_BRIEF_MAX_BYTES,
   WORKSTREAM_CLOSURE_MAX_BYTES,
   WORKSTREAM_DOC_MAX_BYTES,
   WorkstreamCreateInputSchema,
   WorkstreamDocSlugSchema,
   WorkstreamDocUpsertInputSchema,
+  WorkstreamPhaseSchema,
   WorkstreamUpdateInputSchema,
   WorktreeRecordStatusSchema,
   type AcpPermissionPolicy,
@@ -26,7 +31,13 @@ import {
   type EffortLevel,
   type McpServerConfig,
   type NodeCapabilities,
+  type ObservatoryBotUsage,
+  type ObservatoryCategoryLatency,
+  type ObservatoryDailyUsage,
+  type ObservatoryLatencyCategory,
   type ObservatoryOverview,
+  type ObservatoryRange,
+  type ObservatoryRecentRun,
   type ObservatoryToolStat,
   type OutboundResponse,
   type OutboxLane,
@@ -35,17 +46,31 @@ import {
   type ProjectCreateInput,
   type ProjectRecord,
   type ProjectUpdateInput,
+  type RolloverChainGeneration,
+  type RolloverChainResponse,
   type SessionContextMode,
+  type SessionEdgeKind,
+  type SessionPlanSnapshot,
   type SessionStatus,
   type SkillDraft,
   type SkillDraftKind,
   type SkillDraftStatus,
+  type TaskTraceAnomaly,
+  type TaskTraceBot,
+  type TaskTraceEdge,
+  type TaskTraceEdgeRound,
+  type TaskTraceResponse,
+  type TaskTraceSession,
+  type TokenQuadrant,
+  type ToolCategory,
   type WorkstreamCreateInput,
   type WorkstreamDoc,
   type WorkstreamDocSummary,
   type WorkstreamDocUpsertInput,
+  type WorkstreamPhase,
   type WorkstreamRecord,
   type WorkstreamSearchHit,
+  type WorkstreamSearchMatchSource,
   type WorkstreamStatus,
   type WorkstreamUpdateInput,
   type WorktreeRecord,
@@ -54,11 +79,22 @@ import {
 import {
   buildCoreHandoffPrompt,
   buildDeterministicContinuityBrief,
+  redactContinuitySecrets,
+  resolveContinuityBrief,
+  resolveDefaultContextWindowTokens,
+  type ContinuityBriefContext,
+  type ContinuityBriefGenerator,
   type HandoffTurnSummary,
 } from "./continuity.js";
 import { validateCronExpression, validateCronTimezone } from "./cron.js";
 import type { CoreDatabase } from "./database.js";
 import { CoreEventBus, type DurableEventBroadcast } from "./event-bus.js";
+
+/**
+ * Default reconnect revival window for dead-lettered control-lane effects (`policy.approval_resolve`,
+ * `node.cancel`): strictly covers NodeAgent's 310_000ms approval wait timeout.
+ */
+export const DEFAULT_CONTROL_REVIVAL_WINDOW_MS = 315_000;
 
 const PERMISSION_RANK: Record<PermissionLevel, number> = { L0: 0, L1: 1, L2: 2 };
 
@@ -71,60 +107,108 @@ export function narrowPermissionLevel(
 }
 
 /**
- * Strips protocol/bridge wrappers, HTML comments (`<!-- ... -->`), routing tags (`[TIER:*]`,
- * `[CHILD_REPORT ...]`), execution notes, and markdown syntax to produce a clean human-readable preview.
+ * Strips protocol/bridge wrappers, `<card ...>` tags, HTML comments (`<!-- ... -->`), routing tags
+ * (`[TIER:*]`, `[turn:...]`, `[CHILD_REPORT ...]`), execution notes, and markdown syntax to produce
+ * a clean human-readable preview.
  * Strictly platform-agnostic (zero IM-channel or OS conditionals).
  */
 export function cleanSessionPreviewText(raw: string): string {
   if (!raw) return "";
   let s = raw.replace(/\r\n/g, "\n");
+  // Strip fenced inline visual blocks (closed and unclosed trailing) BEFORE generic cleanup
+  s = s.replace(/```\s*(?:nous-visual|html-visual)[^\n]*\n[\s\S]*?```/gi, "[可视化卡片]");
+  s = s.replace(/```\s*(?:nous-visual|html-visual)[\s\S]*$/gi, "[可视化卡片]");
   // Remove HTML comment payloads (e.g. <!-- OUTBOUND_DRAFT {...} -->)
   s = s.replace(/<!--[\s\S]*?-->/g, " ");
+  // Remove machine card wrapper tags (`<card title="...">` / `</card>`)
+  s = s.replace(/<\/?card\b[^>]*>/gi, " ");
   // Remove trailing or inline execution instruction parenthetical blocks
   s = s.replace(/[（(]\s*执行说明\s*[:：][\s\S]*?[）)]/g, " ");
   s = s.replace(/[（(]\s*执行说明\s*[:：][\s\S]*$/g, " ");
   s = s.replace(/\(\s*Execution\s+(?:note|instructions?)\s*[:：][\s\S]*?\)/gi, " ");
   s = s.replace(/(?:^|\n)\s*执行说明\s*[:：][\s\S]*$/g, "");
-  // Strip repeated leading routing / tier / child-report / channel-bridge tags
+  // Strip repeated leading routing / tier / turn / child-report / bridge header tags
   let prev = "";
   while (prev !== s) {
     prev = s;
     s = s.replace(/^\s*\[TIER:[^\]]*\]\s*/i, "");
+    s = s.replace(/^\s*\[turn:[^\]]*\]\s*/i, "");
     s = s.replace(/^\s*\[CHILD_REPORT[^\]]*\]\s*/i, "");
     s = s.replace(/^\s*【来自[^】]*】\s*[:：]?\s*/u, "");
     s = s.replace(/^\s*\[From\s+[^\]]+\]\s*[:：]?\s*/i, "");
   }
+  // Also strip inline machine markers (`[TIER:*]`, `[turn:*]`) that appeared mid-prefix after tags
+  s = s.replace(/\[(?:TIER|turn):[^\]]*\]/gi, " ");
   // Strip markdown code fences, links, inline emphasis, and leading heading/list punctuation
   s = s.replace(/```[a-zA-Z0-9_-]*\n?/g, " ");
   s = s.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
   s = s
     .split("\n")
-    .map((line) => line.replace(/^\s*(?:[#>*+-]+|\d+\.)\s+/, "").trim())
+    .map((line) => {
+      let l = line.trim();
+      if (/^\[OPTIONS\s*[:：][^\]\n]*\]$/i.test(l)) {
+        return "";
+      }
+      let lp = "";
+      while (lp !== l) {
+        lp = l;
+        l = l.replace(/^\s*【来自[^】]*】\s*[:：]?\s*/u, "");
+        l = l.replace(/^\s*(?:[#>*+-]+|\d+\.)\s+/, "");
+      }
+      return l.trim();
+    })
     .filter((line) => line.length > 0)
     .join("\n");
-  s = s.replace(/[`*_~]+/g, "");
+  // Word-boundary-safe inline markdown cleanup: strip backticks and paired emphasis markers
+  // while strictly preserving intra-word underscores (e.g. feature_build_1a2b3c) and path tildes (~/.local/bin/nous).
+  s = s.replace(/`+/g, "");
+  s = s.replace(/\*\*\*([^*\n]+)\*\*\*/g, "$1");
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "$1");
+  s = s.replace(/\*(?!\s)([^*\n]+?)(?<!\s)\*/g, "$1");
+  s = s.replace(/~~([^~\n]+)~~/g, "$1");
+  s = s.replace(/(?<!\w)__([^_\n]+)__(?!\w)/g, "$1");
+  s = s.replace(/(?<!\w)_([^_\n]+)_(?!\w)/g, "$1");
   return s.replace(/[ \t]+/g, " ").trim();
+}
+
+/**
+ * Sanitizes a raw prompt or title candidate by stripping machine wrappers (`<card title="...">`,
+ * `[TIER:*]`, `[turn:...]`, `【来自...】` bridge headers, HTML comments, markdown syntax) into a
+ * single readable line. Falls back to `<card title="...">` attribute when card inner body is empty.
+ */
+export function sanitizeSessionTitle(raw: string, maxChars?: number): string {
+  if (!raw) return "";
+  const cardTitleMatch = /<card\b[^>]*\btitle\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(raw);
+  const fallbackCardTitle = (cardTitleMatch?.[1] ?? cardTitleMatch?.[2] ?? "").trim();
+
+  const cleaned = cleanSessionPreviewText(raw);
+  const firstLine = cleaned
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  let compact = firstLine ? firstLine.replace(/\s+/g, " ").trim() : "";
+
+  if (!compact && fallbackCardTitle) {
+    compact = cleanSessionPreviewText(fallbackCardTitle).replace(/\s+/g, " ").trim();
+  }
+  if (!compact) return "";
+  if (typeof maxChars === "number" && Number.isFinite(maxChars) && maxChars > 0 && compact.length > maxChars) {
+    return `${compact.slice(0, Math.max(1, Math.trunc(maxChars) - 1)).trimEnd()}…`;
+  }
+  return compact;
 }
 
 export function deriveAutoSessionTitle(prompt: string, maxChars = 36): string | null {
   if (/^\s*\[CHILD_REPORT\b/i.test(prompt)) {
     return null;
   }
-  const cleaned = cleanSessionPreviewText(prompt);
-  const firstLine = cleaned
-    .split("\n")
-    .map((line) => line.trim())
-    .find((line) => line.length > 0);
-  if (!firstLine) return null;
-  const compact = firstLine.replace(/\s+/g, " ").trim();
-  if (!compact) return null;
-  if (compact.length <= maxChars) return compact;
-  return `${compact.slice(0, maxChars - 1).trimEnd()}…`;
+  const compact = sanitizeSessionTitle(prompt, maxChars);
+  return compact || null;
 }
 
 /**
- * Collapses noisy raw shell commands and multi-line scripts into canonical, single-line
- * Observatory tool categories (max 48 chars) while preserving clean tool identifiers.
+ * Collapses noisy raw shell commands, raw file paths, and multi-line scripts into canonical,
+ * single-line Observatory tool categories (max 48 chars) while preserving clean tool identifiers.
  */
 export function normalizeObservatoryToolName(rawName: string): string {
   const trimmed = rawName.trim();
@@ -148,12 +232,20 @@ export function normalizeObservatoryToolName(rawName: string): string {
     const label = `MCP: ${singleLine}`;
     return label.length <= 48 ? label : `${label.slice(0, 47).trimEnd()}…`;
   }
+  const mcpSlash = /^(?:nous-hub|mcp)[/:](.+)$/i.exec(singleLine);
+  if (mcpSlash?.[1]) {
+    const label = `MCP: ${mcpSlash[1].trim()}`;
+    return label.length <= 48 ? label : `${label.slice(0, 47).trimEnd()}…`;
+  }
 
   // Raw multi-line scripts or shell invocations
   if (
     hasNewline ||
     /^(?:bash|sh|zsh|shell|execute|exec|terminal|run_command|run_shell_command|command)$/i.test(singleLine) ||
-    /^(?:\/bin\/(?:ba|z)?sh|sh|bash|zsh|cmd(?:\.exe)?|pwsh|powershell(?:\.exe)?)\s+/i.test(singleLine) ||
+    /^(?:terminal|shell|run|exec|execute|command)\s*[:：]\s*\S+/i.test(singleLine) ||
+    /^(?:\/bin\/(?:ba|z)?sh|sh|bash|zsh|cmd(?:\.exe)?|pwsh|powershell(?:\.exe)?|terminal|shell|run|exec|execute)\s+/i.test(
+      singleLine,
+    ) ||
     /^(?:cd|git|pnpm|npm|yarn|npx|ls|cat|rg|grep|find|curl|wget|python3?|node|cargo|mkdir|rm|cp|mv|echo|export|set|chmod|chown|tar|ssh|scp|docker|kubectl|sed|awk|head|tail|wc|env)\s+/i.test(
       singleLine,
     ) ||
@@ -163,22 +255,35 @@ export function normalizeObservatoryToolName(rawName: string): string {
   }
 
   if (
-    /^(?:read_file|read|view_file|readfile|file_read)$/i.test(singleLine) ||
-    /^read\s+\S+/i.test(singleLine)
+    /^(?:read_file|read|view_file|readfile|file_read|view_file_outline|view_code_item)$/i.test(singleLine) ||
+    /^(?:read|view|open|inspect)(?:\s*[:：]|\s+)\S+/i.test(singleLine)
   ) {
     return "Read File";
   }
 
   if (
-    /^(?:edit_file|write_file|write|edit|replace_file_content|multi_replace_file_content|apply_patch|patch|writefile|editfile)$/i.test(
+    /^(?:edit_file|write_file|write|edit|replace_file_content|multi_replace_file_content|apply_patch|patch|writefile|editfile|write_to_file|create_file|delete_file)$/i.test(
       singleLine,
     ) ||
-    /^(?:edit|write|update)\s+\S+/i.test(singleLine)
+    /^(?:edit|write|update|create|modify|patch|delete|remove)(?:\s*[:：]|\s+)\S+/i.test(singleLine)
   ) {
     return "Edit File";
   }
 
-  if (/^(?:grep_search|grep|find_by_name|glob|list_dir|search_files|ripgrep)$/i.test(singleLine)) {
+  // Generic `File <path>` / `File: <path>` or raw filesystem paths (POSIX / relative / Windows)
+  if (
+    /^(?:file|fs|filesystem)$/i.test(singleLine) ||
+    /^file(?:\s*[:：]|\s+)\S+/i.test(singleLine) ||
+    /^(?:\/|\.{1,2}\/|[a-zA-Z]:\\)\S+/.test(singleLine) ||
+    /^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+\.[a-zA-Z0-9]{1,10}(?::\d+(?:-\d+)?)?$/.test(singleLine)
+  ) {
+    return "File";
+  }
+
+  if (
+    /^(?:grep_search|grep|find_by_name|glob|list_dir|search_files|ripgrep|find_files|search)$/i.test(singleLine) ||
+    /^(?:grep|glob|find|search|ripgrep|list_dir|list)(?:\s*[:：]|\s+)\S+/i.test(singleLine)
+  ) {
     return "Search";
   }
 
@@ -186,11 +291,91 @@ export function normalizeObservatoryToolName(rawName: string): string {
   return `${singleLine.slice(0, 47).trimEnd()}…`;
 }
 
+export function classifyObservatoryToolCategory(normalizedName: string): string {
+  if (normalizedName === "Shell") return "Shell";
+  if (normalizedName === "File" || normalizedName === "Read File" || normalizedName === "Edit File") {
+    return "File";
+  }
+  if (normalizedName === "Search") return "Search";
+  if (normalizedName.startsWith("MCP:")) return "MCP";
+  return "Other";
+}
+
 export interface ListSessionEventsOptions {
   limit?: number;
   afterSeq?: number;
+  beforeSeq?: number;
   tail?: number;
   includeSuperseded?: boolean;
+}
+
+export interface ObservatoryQueryOptions {
+  range?: ObservatoryRange;
+  rangeHours?: number;
+  botId?: string;
+  now?: number;
+}
+
+export interface LiveStepUsage {
+  sessionId: string;
+  rootSessionId?: string;
+  runId?: string;
+  generation?: number;
+  inputTokens: number;
+  cachedTokens: number;
+  uncachedInputTokens: number;
+  outputTokens: number;
+  currentContextTokens: number;
+  peakContextTokens?: number;
+  turnIndex?: number;
+  stepIndex?: number;
+  updatedAt?: number;
+}
+
+export interface CoreOrchestratorOptions {
+  generateContinuityBrief?: ContinuityBriefGenerator;
+  continuityBriefTimeoutMs?: number;
+  redactSecrets?: (text: string) => string;
+}
+
+export interface SubmitTurnParams {
+  callerId: string;
+  requestId: string;
+  sessionId: string;
+  userPrompt: string;
+  cwd?: string;
+  systemPrompt?: string;
+  systemContextUpdate?: string;
+  allowNewRootOnBudgetExceeded?: boolean;
+  precomputedContinuityBrief?: string;
+  parentJobId?: string;
+  artifacts?: unknown[];
+  permissionLevel?: PermissionLevel;
+  acpPermissionPolicy?: AcpPermissionPolicy;
+  mcpServers?: McpServerConfig[];
+  useSandbox?: boolean;
+  eventKind?: "user_msg" | "child_report";
+  eventMeta?: Record<string, unknown>;
+}
+
+export interface SubmitTurnResult {
+  deduplicated: boolean;
+  sessionId: string;
+  rolledOverFrom?: string;
+  rolloverReason?: string;
+  continuityBrief?: string;
+  newRootSessionId?: string;
+  handoffInjected?: boolean;
+  runId: string;
+  jobId: string;
+  turnIndex: number;
+  generation: number;
+}
+
+export interface NodeTelemetryUpdate {
+  cpuLoadPct?: number | null;
+  memoryUsedMb?: number | null;
+  agentVersion?: string | null;
 }
 
 export interface SessionSearchHit {
@@ -212,6 +397,8 @@ export interface PendingApprovalSummary {
   toolName: string;
   summary: string;
   commandPreview?: string;
+  matchedRule?: string;
+  matchedSnippet?: string;
   level: string;
   source?: string;
   rawInput?: unknown;
@@ -226,6 +413,7 @@ export interface FailedJobSummary {
   nodeId: string;
   sessionTitle: string | null;
   errorText: string | null;
+  dismissedAt: number | null;
   finishedAt: number | null;
   createdAt: number;
 }
@@ -278,6 +466,10 @@ export interface NodeRecord {
   capabilities: NodeCapabilities;
   allowedRoots: string[];
   lastHeartbeat: number;
+  cpuLoadPct?: number | null;
+  memoryUsedMb?: number | null;
+  agentVersion?: string | null;
+  offlineDismissedAt?: number | null;
 }
 
 export interface BotRecord {
@@ -307,6 +499,8 @@ export interface SessionRecord {
   nodeId: string;
   parentSessionId: string | null;
   rootSessionId: string;
+  edgeKind: SessionEdgeKind;
+  logicalLaneId: string;
   delegationDepth: number;
   entityKey: string | null;
   title: string | null;
@@ -323,6 +517,8 @@ export interface SessionRecord {
   effort: EffortLevel;
   contextWindowTokens: number;
   lastTurnInputTokens: number;
+  lastTurnContextTokens: number | null;
+  peakContextTokens: number;
   nativeSessionRef: string | null;
   generation: number;
   status: SessionStatus;
@@ -332,6 +528,8 @@ export interface SessionRecord {
   totalCachedTokens: number;
   totalOutputTokens: number;
   continuityBrief: string | null;
+  rolledOverTo: string | null;
+  latestPlan: SessionPlanSnapshot | null;
   archived: boolean;
   pinned: boolean;
   firstUserPreview: string | null;
@@ -410,15 +608,32 @@ function escapeSqlLike(value: string): string {
   return value.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
 }
 
+function sanitizeSearchQuery(raw: string): string {
+  return raw.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "").trim();
+}
+
+function computePercentile(sortedAsc: number[], p: number): number {
+  if (sortedAsc.length === 0) return 0;
+  if (sortedAsc.length === 1) return sortedAsc[0]!;
+  const idx = Math.ceil(p * sortedAsc.length) - 1;
+  return sortedAsc[Math.max(0, Math.min(sortedAsc.length - 1, idx))]!;
+}
+
 /**
  * Hub Orchestrator + EventSink:
  * - Single SQLite WAL transaction commits events, projections, command receipts, and outbox effects.
  * - Enforces generation fencing, idempotency, delegation/cycle/budget guardrails, and reconnect reconciliation.
  */
 export class CoreOrchestrator {
+  private readonly liveStepUsageBySession = new Map<
+    string,
+    LiveStepUsage & { peakContextTokens: number; updatedAt: number }
+  >();
+
   constructor(
     private readonly coreDb: CoreDatabase,
     public readonly eventBus: CoreEventBus = new CoreEventBus(),
+    private readonly options: CoreOrchestratorOptions = {},
   ) {
     this.backfillAutoSessionTitles();
   }
@@ -434,14 +649,32 @@ export class CoreOrchestrator {
     capabilities: NodeCapabilities;
     allowedRoots?: string[];
     status?: "online" | "offline" | "draining";
+    cpuLoadPct?: number | null;
+    memoryUsedMb?: number | null;
+    agentVersion?: string | null;
   }): NodeRecord {
     const now = Date.now();
     const status = params.status ?? "online";
     const allowedRoots = params.allowedRoots ?? [];
+    const cpuLoadPct =
+      typeof params.cpuLoadPct === "number" && Number.isFinite(params.cpuLoadPct)
+        ? Math.max(0, Math.min(100, params.cpuLoadPct))
+        : null;
+    const memoryUsedMb =
+      typeof params.memoryUsedMb === "number" && Number.isFinite(params.memoryUsedMb)
+        ? Math.max(0, params.memoryUsedMb)
+        : null;
+    const agentVersion =
+      typeof params.agentVersion === "string" && params.agentVersion.trim().length > 0
+        ? params.agentVersion.trim().slice(0, 64)
+        : null;
     this.coreDb.db
       .prepare(
-        `INSERT INTO nodes (id, name, platform, arch, public_key, status, capabilities, allowed_roots, last_heartbeat, meta_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')
+        `INSERT INTO nodes (
+           id, name, platform, arch, public_key, status, capabilities, allowed_roots,
+           last_heartbeat, cpu_load_pct, memory_used_mb, agent_version, offline_dismissed_at, meta_json
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '{}')
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            platform = excluded.platform,
@@ -450,7 +683,11 @@ export class CoreOrchestrator {
            status = excluded.status,
            capabilities = excluded.capabilities,
            allowed_roots = excluded.allowed_roots,
-           last_heartbeat = excluded.last_heartbeat`,
+           last_heartbeat = excluded.last_heartbeat,
+           cpu_load_pct = COALESCE(excluded.cpu_load_pct, nodes.cpu_load_pct),
+           memory_used_mb = COALESCE(excluded.memory_used_mb, nodes.memory_used_mb),
+           agent_version = COALESCE(excluded.agent_version, nodes.agent_version),
+           offline_dismissed_at = CASE WHEN excluded.status = 'online' THEN NULL ELSE nodes.offline_dismissed_at END`,
       )
       .run(
         params.id,
@@ -462,6 +699,9 @@ export class CoreOrchestrator {
         JSON.stringify(params.capabilities),
         JSON.stringify(allowedRoots),
         now,
+        cpuLoadPct,
+        memoryUsedMb,
+        agentVersion,
       );
     return this.getNode(params.id)!;
   }
@@ -469,7 +709,8 @@ export class CoreOrchestrator {
   public getNode(nodeId: string): NodeRecord | null {
     const row = this.coreDb.db
       .prepare(
-        `SELECT id, name, platform, arch, public_key, status, capabilities, allowed_roots, last_heartbeat
+        `SELECT id, name, platform, arch, public_key, status, capabilities, allowed_roots,
+                last_heartbeat, cpu_load_pct, memory_used_mb, agent_version, offline_dismissed_at
          FROM nodes WHERE id = ?`,
       )
       .get(nodeId) as
@@ -483,6 +724,10 @@ export class CoreOrchestrator {
           capabilities: string;
           allowed_roots: string;
           last_heartbeat: number;
+          cpu_load_pct: number | null;
+          memory_used_mb: number | null;
+          agent_version: string | null;
+          offline_dismissed_at: number | null;
         }
       | undefined;
     if (!row) return null;
@@ -496,6 +741,14 @@ export class CoreOrchestrator {
       capabilities: JSON.parse(row.capabilities) as NodeCapabilities,
       allowedRoots: JSON.parse(row.allowed_roots) as string[],
       lastHeartbeat: row.last_heartbeat,
+      cpuLoadPct: row.cpu_load_pct !== null && row.cpu_load_pct !== undefined ? Number(row.cpu_load_pct) : null,
+      memoryUsedMb:
+        row.memory_used_mb !== null && row.memory_used_mb !== undefined ? Number(row.memory_used_mb) : null,
+      agentVersion: row.agent_version ?? null,
+      offlineDismissedAt:
+        row.offline_dismissed_at !== null && row.offline_dismissed_at !== undefined
+          ? Number(row.offline_dismissed_at)
+          : null,
     };
   }
 
@@ -504,16 +757,191 @@ export class CoreOrchestrator {
     return rows.map((r) => this.getNode(r.id)!);
   }
 
+  /**
+   * Lists non-online nodes that have NOT been dismissed from the Needs You inbox.
+   * Once a dismissed node reconnects online (`status = 'online'`), its dismissal clears automatically
+   * so any future offline transition will surface again.
+   */
+  public listOfflineNodesForInbox(): NodeRecord[] {
+    const rows = this.coreDb.db
+      .prepare("SELECT id FROM nodes WHERE status != 'online' AND offline_dismissed_at IS NULL ORDER BY id")
+      .all() as Array<{ id: string }>;
+    return rows.map((r) => this.getNode(r.id)!);
+  }
+
+  /**
+   * Dismisses an offline/draining node from the Needs You inbox until it transitions back online
+   * and later goes offline again.
+   */
+  public dismissOfflineNode(nodeId: string, now = Date.now()): { nodeId: string; dismissedAt: number } {
+    const existing = this.getNode(nodeId);
+    if (!existing) {
+      throw new GuardrailError("NODE_NOT_FOUND", `Unknown node: "${nodeId}"`);
+    }
+    if (existing.status === "online") {
+      throw new GuardrailError(
+        "NODE_ONLINE",
+        `Cannot dismiss online node "${nodeId}"; only offline nodes can be dismissed`,
+      );
+    }
+    this.coreDb.db
+      .prepare("UPDATE nodes SET offline_dismissed_at = ? WHERE id = ?")
+      .run(now, nodeId);
+    return { nodeId: existing.id, dismissedAt: now };
+  }
+
   public markNodeOffline(nodeId: string): void {
     this.coreDb.db
       .prepare("UPDATE nodes SET status = 'offline' WHERE id = ?")
       .run(nodeId);
   }
 
-  public touchNodeHeartbeat(nodeId: string, now = Date.now()): void {
+  public touchNodeHeartbeat(
+    nodeId: string,
+    nowOrTelemetry: number | (NodeTelemetryUpdate & { now?: number }) = Date.now(),
+    telemetryArg?: NodeTelemetryUpdate,
+  ): void {
+    const now =
+      typeof nowOrTelemetry === "number"
+        ? nowOrTelemetry
+        : (nowOrTelemetry?.now ?? Date.now());
+    const telemetry: NodeTelemetryUpdate | undefined =
+      typeof nowOrTelemetry === "number" ? telemetryArg : nowOrTelemetry;
+
+    const cpuLoadPct =
+      typeof telemetry?.cpuLoadPct === "number" && Number.isFinite(telemetry.cpuLoadPct)
+        ? Math.max(0, Math.min(100, telemetry.cpuLoadPct))
+        : null;
+    const memoryUsedMb =
+      typeof telemetry?.memoryUsedMb === "number" && Number.isFinite(telemetry.memoryUsedMb)
+        ? Math.max(0, telemetry.memoryUsedMb)
+        : null;
+    const agentVersion =
+      typeof telemetry?.agentVersion === "string" && telemetry.agentVersion.trim().length > 0
+        ? telemetry.agentVersion.trim().slice(0, 64)
+        : null;
+
     this.coreDb.db
-      .prepare("UPDATE nodes SET status = 'online', last_heartbeat = ? WHERE id = ?")
-      .run(now, nodeId);
+      .prepare(
+        `UPDATE nodes SET
+           status = 'online',
+           last_heartbeat = ?,
+           cpu_load_pct = COALESCE(?, cpu_load_pct),
+           memory_used_mb = COALESCE(?, memory_used_mb),
+           agent_version = COALESCE(?, agent_version),
+           offline_dismissed_at = NULL
+         WHERE id = ?`,
+      )
+      .run(now, cpuLoadPct, memoryUsedMb, agentVersion, nodeId);
+  }
+
+  public recordNodeHeartbeat(
+    nodeId: string,
+    telemetry?: NodeTelemetryUpdate & { now?: number },
+  ): void {
+    this.touchNodeHeartbeat(nodeId, telemetry?.now ?? Date.now(), telemetry);
+  }
+
+  /**
+   * Deletes an obsolete offline node record.
+   * Rejects online nodes with `GuardrailError("NODE_ONLINE", ...)`.
+   * Rejects nodes still referenced by bots, projects, or sessions with `GuardrailError("NODE_IN_USE", ...)`
+   * unless `force: true` is passed to cascade-remove referencing projects/sessions (bots must still be reassigned first).
+   */
+  public deleteNode(
+    nodeId: string,
+    opts?: { force?: boolean },
+  ): {
+    deleted: boolean;
+    deletedSessionIds: string[];
+    deletedProjectIds: string[];
+    affectedBatchParents: AffectedBatchParent[];
+  } {
+    const existing = this.getNode(nodeId);
+    if (!existing) {
+      return { deleted: false, deletedSessionIds: [], deletedProjectIds: [], affectedBatchParents: [] };
+    }
+    if (existing.status === "online") {
+      throw new GuardrailError(
+        "NODE_ONLINE",
+        `Cannot delete online node "${nodeId}"; disconnect or mark it offline first`,
+      );
+    }
+
+    const deletedSessionIds: string[] = [];
+    const deletedProjectIds: string[] = [];
+    const rawAffectedParents: AffectedBatchParent[] = [];
+
+    this.coreDb.transaction(() => {
+      const botCount = Number(
+        (
+          this.coreDb.db
+            .prepare("SELECT COUNT(*) AS cnt FROM bots WHERE default_node_id = ?")
+            .get(nodeId) as { cnt: number }
+        ).cnt ?? 0,
+      );
+      const projectRows = this.coreDb.db
+        .prepare("SELECT id FROM projects WHERE node_id = ?")
+        .all(nodeId) as Array<{ id: string }>;
+      const sessionRows = this.coreDb.db
+        .prepare("SELECT id FROM sessions WHERE node_id = ?")
+        .all(nodeId) as Array<{ id: string }>;
+
+      if (botCount > 0) {
+        throw new GuardrailError(
+          "NODE_IN_USE",
+          `Cannot delete node "${nodeId}": ${botCount} bot(s) still use it as default_node_id`,
+        );
+      }
+
+      if (!opts?.force && (projectRows.length > 0 || sessionRows.length > 0)) {
+        const parts: string[] = [];
+        if (projectRows.length > 0) parts.push(`${projectRows.length} project(s)`);
+        if (sessionRows.length > 0) parts.push(`${sessionRows.length} session(s)`);
+        throw new GuardrailError(
+          "NODE_IN_USE",
+          `Cannot delete node "${nodeId}": still referenced by ${parts.join(" and ")}`,
+        );
+      }
+
+      if (sessionRows.length > 0) {
+        const toDelete = this.collectDescendantSessionIds(sessionRows.map((r) => r.id));
+        const deletedSet = new Set(toDelete);
+        const botNameBySessionId = new Map<string, string>();
+        for (const sid of toDelete) {
+          const s = this.getSession(sid);
+          const b = s ? this.getBot(s.botId) : null;
+          botNameBySessionId.set(sid, b?.name ?? s?.botId ?? "child-bot");
+        }
+        this.deleteSessionIdsInTx(toDelete);
+        deletedSessionIds.push(...toDelete);
+        for (const sid of toDelete) {
+          rawAffectedParents.push(
+            ...this.advanceOpenBatchesForDisruptedChildInTx(sid, "deleted (node removed)", {
+              excludeParentIds: deletedSet,
+              botNameHint: botNameBySessionId.get(sid),
+            }),
+          );
+        }
+      }
+
+      if (projectRows.length > 0) {
+        for (const pr of projectRows) {
+          deletedProjectIds.push(pr.id);
+        }
+        this.coreDb.db.prepare("DELETE FROM projects WHERE node_id = ?").run(nodeId);
+      }
+
+      this.coreDb.db.prepare("DELETE FROM worktrees WHERE node_id = ?").run(nodeId);
+      this.coreDb.db.prepare("DELETE FROM nodes WHERE id = ?").run(nodeId);
+    });
+
+    return {
+      deleted: true,
+      deletedSessionIds,
+      deletedProjectIds,
+      affectedBatchParents: this.mergeAffectedBatchParents(rawAffectedParents),
+    };
   }
 
   /**
@@ -613,6 +1041,7 @@ export class CoreOrchestrator {
                WHERE id = ? AND generation = ? AND status IN ('running', 'awaiting_approval')`,
             )
             .run(now, job.session_id, job.generation);
+          this.liveStepUsageBySession.delete(job.session_id);
 
           const refreshedSess = this.getSession(job.session_id);
           if (refreshedSess) {
@@ -1224,10 +1653,13 @@ export class CoreOrchestrator {
     } catch {
       tags = [];
     }
+    const parsedPhase = WorkstreamPhaseSchema.safeParse(row.phase);
+    const phase: WorkstreamPhase = parsedPhase.success ? parsedPhase.data : "in_progress";
     return {
       id: String(row.id),
       title: String(row.title),
       status: row.status as WorkstreamStatus,
+      phase,
       coordinatorBotId: (row.coordinator_bot_id as string | null) ?? null,
       briefMd: String(row.brief_md ?? ""),
       closureSummary: (row.closure_summary as string | null) ?? null,
@@ -1266,6 +1698,21 @@ export class CoreOrchestrator {
       .run(ws.id, ws.title, ws.briefMd, ws.closureSummary ?? "");
   }
 
+  private reindexWorkstreamDocFtsInTx(doc: {
+    id: string;
+    workstreamId: string;
+    slug: string;
+    title: string;
+    contentMd: string;
+  }): void {
+    this.coreDb.db.prepare("DELETE FROM workstream_docs_fts WHERE doc_id = ?").run(doc.id);
+    this.coreDb.db
+      .prepare(
+        "INSERT INTO workstream_docs_fts (doc_id, workstream_id, slug, title, content_md) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run(doc.id, doc.workstreamId, doc.slug, doc.title, doc.contentMd);
+  }
+
   public createWorkstream(raw: WorkstreamCreateInput): WorkstreamRecord {
     const parsed = WorkstreamCreateInputSchema.parse(raw);
     const briefMd = parsed.briefMd ?? "";
@@ -1285,6 +1732,7 @@ export class CoreOrchestrator {
       coordinatorBotId = bot.id;
     }
 
+    const phase: WorkstreamPhase = parsed.phase ?? "in_progress";
     const tags = [...new Set(parsed.tags ?? [])];
     const id = `ws_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const now = Date.now();
@@ -1293,11 +1741,11 @@ export class CoreOrchestrator {
       this.coreDb.db
         .prepare(
           `INSERT INTO workstreams (
-             id, title, status, coordinator_bot_id, brief_md, closure_summary,
+             id, title, status, phase, coordinator_bot_id, brief_md, closure_summary,
              tags_json, created_at, updated_at, archived_at
-           ) VALUES (?, ?, 'active', ?, ?, NULL, ?, ?, ?, NULL)`,
+           ) VALUES (?, ?, 'active', ?, ?, ?, NULL, ?, ?, ?, NULL)`,
         )
-        .run(id, parsed.title, coordinatorBotId, briefMd, JSON.stringify(tags), now, now);
+        .run(id, parsed.title, phase, coordinatorBotId, briefMd, JSON.stringify(tags), now, now);
       this.reindexWorkstreamFtsInTx({
         id,
         title: parsed.title,
@@ -1384,6 +1832,7 @@ export class CoreOrchestrator {
     }
 
     const nextTitle = patch.title ?? existing.title;
+    const nextPhase: WorkstreamPhase = patch.phase ?? existing.phase;
     const nextBriefMd = patch.briefMd ?? existing.briefMd;
     const nextTags = patch.tags !== undefined ? [...new Set(patch.tags)] : existing.tags;
     const now = Date.now();
@@ -1393,13 +1842,14 @@ export class CoreOrchestrator {
         .prepare(
           `UPDATE workstreams SET
              title = ?,
+             phase = ?,
              coordinator_bot_id = ?,
              brief_md = ?,
              tags_json = ?,
              updated_at = ?
            WHERE id = ?`,
         )
-        .run(nextTitle, nextCoordinatorBotId, nextBriefMd, JSON.stringify(nextTags), now, id);
+        .run(nextTitle, nextPhase, nextCoordinatorBotId, nextBriefMd, JSON.stringify(nextTags), now, id);
       this.reindexWorkstreamFtsInTx({
         id,
         title: nextTitle,
@@ -1519,7 +1969,7 @@ export class CoreOrchestrator {
               `UPDATE sessions SET
                  archived = 0,
                  status = CASE
-                   WHEN status = 'closed' AND NOT EXISTS (
+                   WHEN status = 'closed' AND rolled_over_to IS NULL AND NOT EXISTS (
                      SELECT 1 FROM session_events e WHERE e.session_id = sessions.id AND e.kind = 'session_rolled_over'
                    ) THEN 'idle'
                    ELSE status
@@ -1547,6 +1997,7 @@ export class CoreOrchestrator {
       this.coreDb.db
         .prepare("UPDATE delegation_batches SET workstream_id = NULL, updated_at = ? WHERE workstream_id = ?")
         .run(now, id);
+      this.coreDb.db.prepare("DELETE FROM workstream_docs_fts WHERE workstream_id = ?").run(id);
       this.coreDb.db.prepare("DELETE FROM workstream_fts WHERE workstream_id = ?").run(id);
       const info = this.coreDb.db.prepare("DELETE FROM workstreams WHERE id = ?").run(id);
       return Number(info.changes) > 0;
@@ -1591,6 +2042,16 @@ export class CoreOrchestrator {
              updated_at = excluded.updated_at`,
         )
         .run(id, workstreamId, validSlug, parsed.title, parsed.contentMd, parsed.authorBotId ?? null, now);
+      const actualRow = this.coreDb.db
+        .prepare("SELECT id FROM workstream_docs WHERE workstream_id = ? AND slug = ?")
+        .get(workstreamId, validSlug) as { id: string } | undefined;
+      this.reindexWorkstreamDocFtsInTx({
+        id: actualRow?.id ?? id,
+        workstreamId,
+        slug: validSlug,
+        title: parsed.title,
+        contentMd: parsed.contentMd,
+      });
       this.coreDb.db
         .prepare("UPDATE workstreams SET updated_at = ? WHERE id = ?")
         .run(now, workstreamId);
@@ -1637,131 +2098,296 @@ export class CoreOrchestrator {
         `Workstream ${workstreamId} is archived; reopen it before deleting documents`,
       );
     }
-    const info = this.coreDb.db
-      .prepare("DELETE FROM workstream_docs WHERE workstream_id = ? AND slug = ?")
-      .run(workstreamId, slug);
-    const deleted = Number(info.changes) > 0;
-    if (deleted) {
-      this.coreDb.db
-        .prepare("UPDATE workstreams SET updated_at = ? WHERE id = ?")
-        .run(Date.now(), workstreamId);
-    }
-    return deleted;
+    return this.coreDb.transaction(() => {
+      const existingDoc = this.coreDb.db
+        .prepare("SELECT id FROM workstream_docs WHERE workstream_id = ? AND slug = ?")
+        .get(workstreamId, slug) as { id: string } | undefined;
+      if (!existingDoc) return false;
+      this.coreDb.db.prepare("DELETE FROM workstream_docs_fts WHERE doc_id = ?").run(existingDoc.id);
+      const info = this.coreDb.db
+        .prepare("DELETE FROM workstream_docs WHERE id = ?")
+        .run(existingDoc.id);
+      const deleted = Number(info.changes) > 0;
+      if (deleted) {
+        this.coreDb.db
+          .prepare("UPDATE workstreams SET updated_at = ? WHERE id = ?")
+          .run(Date.now(), workstreamId);
+      }
+      return deleted;
+    });
   }
 
   public searchWorkstreams(
     query: string,
     opts?: { limit?: number; status?: "active" | "archived" | "all" },
   ): WorkstreamSearchHit[] {
-    const trimmed = query.trim();
+    const trimmed = sanitizeSearchQuery(query);
     if (!trimmed) return [];
     const tokens = [...new Set(trimmed.split(/\s+/).filter(Boolean))].slice(0, 16);
     if (tokens.length === 0) return [];
     const safeLimit = Math.max(1, Math.min(100, Math.trunc(opts?.limit ?? 20) || 20));
+    const fetchLimit = Math.max(safeLimit * 2, 40);
     const statusFilter = opts?.status && opts.status !== "all" ? opts.status : null;
 
     type RawWsSearchRow = {
       id: string;
       title: string;
       status: WorkstreamStatus;
+      phase: string | null;
       brief_md: string;
       closure_summary: string | null;
       archived_at: number | null;
       updated_at: number;
-      snippet: string | null;
+      rank: number;
     };
 
-    const useFts = tokens.every((tok) => [...tok].length >= 3);
-    let rows: RawWsSearchRow[];
-    if (useFts) {
-      const ftsQuery = tokens.map((tok) => `"${tok.replaceAll('"', '""')}"`).join(" AND ");
-      if (statusFilter) {
-        rows = this.coreDb.db
-          .prepare(
-            `SELECT w.id, w.title, w.status, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
-                    snippet(workstream_fts, -1, '<mark>', '</mark>', '…', 20) AS snippet
-             FROM workstream_fts
-             JOIN workstreams w ON w.id = workstream_fts.workstream_id
-             WHERE workstream_fts MATCH ? AND w.status = ?
-             ORDER BY bm25(workstream_fts) ASC, w.updated_at DESC
-             LIMIT ?`,
-          )
-          .all(ftsQuery, statusFilter, safeLimit) as RawWsSearchRow[];
-      } else {
-        rows = this.coreDb.db
-          .prepare(
-            `SELECT w.id, w.title, w.status, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
-                    snippet(workstream_fts, -1, '<mark>', '</mark>', '…', 20) AS snippet
-             FROM workstream_fts
-             JOIN workstreams w ON w.id = workstream_fts.workstream_id
-             WHERE workstream_fts MATCH ?
-             ORDER BY bm25(workstream_fts) ASC, w.updated_at DESC
-             LIMIT ?`,
-          )
-          .all(ftsQuery, safeLimit) as RawWsSearchRow[];
-      }
-    } else {
-      const whereParts: string[] = [];
-      const args: Array<string | number> = [];
+    type RawWsDocSearchRow = {
+      id: string;
+      title: string;
+      status: WorkstreamStatus;
+      phase: string | null;
+      brief_md: string;
+      closure_summary: string | null;
+      archived_at: number | null;
+      updated_at: number;
+      doc_slug: string;
+      doc_title: string;
+      doc_content_md: string;
+      rank: number;
+    };
+
+    const runLikeSearch = (): { wsRows: RawWsSearchRow[]; docRows: RawWsDocSearchRow[] } => {
+      const wsWhereParts: string[] = [];
+      const wsArgs: Array<string | number> = [];
       for (const tok of tokens) {
         const likePattern = `%${escapeSqlLike(tok)}%`;
-        whereParts.push(
+        wsWhereParts.push(
           "(w.title LIKE ? ESCAPE '\\' OR w.brief_md LIKE ? ESCAPE '\\' OR COALESCE(w.closure_summary, '') LIKE ? ESCAPE '\\')",
         );
-        args.push(likePattern, likePattern, likePattern);
+        wsArgs.push(likePattern, likePattern, likePattern);
       }
       if (statusFilter) {
-        whereParts.push("w.status = ?");
-        args.push(statusFilter);
+        wsWhereParts.push("w.status = ?");
+        wsArgs.push(statusFilter);
       }
-      args.push(safeLimit);
-      rows = this.coreDb.db
+      wsArgs.push(fetchLimit);
+      const fallbackWsRows = this.coreDb.db
         .prepare(
-          `SELECT w.id, w.title, w.status, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
-                  NULL AS snippet
+          `SELECT w.id, w.title, w.status, w.phase, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
+                  -1.0 AS rank
            FROM workstreams w
-           WHERE ${whereParts.join(" AND ")}
+           WHERE ${wsWhereParts.join(" AND ")}
            ORDER BY w.updated_at DESC
            LIMIT ?`,
         )
-        .all(...args) as RawWsSearchRow[];
-    }
+        .all(...wsArgs) as RawWsSearchRow[];
 
-    const pickFallbackSnippet = (r: RawWsSearchRow): string => {
-      const fields = [String(r.brief_md ?? ""), String(r.closure_summary ?? ""), String(r.title ?? "")];
+      const docWhereParts: string[] = [];
+      const docArgs: Array<string | number> = [];
       for (const tok of tokens) {
-        const lowerTok = tok.toLowerCase();
-        for (const f of fields) {
-          if (f && f.toLowerCase().includes(lowerTok)) {
-            return this.buildFallbackSnippet(f, tok);
-          }
-        }
+        const likePattern = `%${escapeSqlLike(tok)}%`;
+        docWhereParts.push(
+          "(d.slug LIKE ? ESCAPE '\\' OR d.title LIKE ? ESCAPE '\\' OR d.content_md LIKE ? ESCAPE '\\')",
+        );
+        docArgs.push(likePattern, likePattern, likePattern);
       }
-      const primary = String(r.brief_md || r.closure_summary || r.title || "");
-      return this.buildFallbackSnippet(primary, tokens[0] ?? trimmed);
+      if (statusFilter) {
+        docWhereParts.push("w.status = ?");
+        docArgs.push(statusFilter);
+      }
+      docArgs.push(fetchLimit);
+      const fallbackDocRows = this.coreDb.db
+        .prepare(
+          `SELECT w.id, w.title, w.status, w.phase, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
+                  d.slug AS doc_slug, d.title AS doc_title, d.content_md AS doc_content_md,
+                  0.0 AS rank
+           FROM workstream_docs d
+           JOIN workstreams w ON w.id = d.workstream_id
+           WHERE ${docWhereParts.join(" AND ")}
+           ORDER BY d.updated_at DESC
+           LIMIT ?`,
+        )
+        .all(...docArgs) as RawWsDocSearchRow[];
+
+      return { wsRows: fallbackWsRows, docRows: fallbackDocRows };
     };
 
-    const seen = new Set<string>();
-    const out: WorkstreamSearchHit[] = [];
-    for (const r of rows) {
-      if (seen.has(r.id)) continue;
-      seen.add(r.id);
-      const cleanSnippet =
-        typeof r.snippet === "string" && r.snippet.trim().length > 0
-          ? r.snippet.replace(/\s+/g, " ").trim()
-          : pickFallbackSnippet(r);
-      out.push({
+    const useFts = tokens.every((tok) => [...tok].length >= 3);
+    let wsRows: RawWsSearchRow[] = [];
+    let docRows: RawWsDocSearchRow[] = [];
+    let ftsSucceeded = false;
+
+    if (useFts) {
+      try {
+        const ftsQuery = tokens.map((tok) => `"${tok.replaceAll('"', '""')}"`).join(" AND ");
+        if (statusFilter) {
+          wsRows = this.coreDb.db
+            .prepare(
+              `SELECT w.id, w.title, w.status, w.phase, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
+                      bm25(workstream_fts) AS rank
+               FROM workstream_fts
+               JOIN workstreams w ON w.id = workstream_fts.workstream_id
+               WHERE workstream_fts MATCH ? AND w.status = ?
+               ORDER BY bm25(workstream_fts) ASC, w.updated_at DESC
+               LIMIT ?`,
+            )
+            .all(ftsQuery, statusFilter, fetchLimit) as RawWsSearchRow[];
+          docRows = this.coreDb.db
+            .prepare(
+              `SELECT w.id, w.title, w.status, w.phase, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
+                      d.slug AS doc_slug, d.title AS doc_title, d.content_md AS doc_content_md,
+                      bm25(workstream_docs_fts) AS rank
+               FROM workstream_docs_fts
+               JOIN workstream_docs d ON d.id = workstream_docs_fts.doc_id
+               JOIN workstreams w ON w.id = d.workstream_id
+               WHERE workstream_docs_fts MATCH ? AND w.status = ?
+               ORDER BY bm25(workstream_docs_fts) ASC, d.updated_at DESC
+               LIMIT ?`,
+            )
+            .all(ftsQuery, statusFilter, fetchLimit) as RawWsDocSearchRow[];
+        } else {
+          wsRows = this.coreDb.db
+            .prepare(
+              `SELECT w.id, w.title, w.status, w.phase, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
+                      bm25(workstream_fts) AS rank
+               FROM workstream_fts
+               JOIN workstreams w ON w.id = workstream_fts.workstream_id
+               WHERE workstream_fts MATCH ?
+               ORDER BY bm25(workstream_fts) ASC, w.updated_at DESC
+               LIMIT ?`,
+            )
+            .all(ftsQuery, fetchLimit) as RawWsSearchRow[];
+          docRows = this.coreDb.db
+            .prepare(
+              `SELECT w.id, w.title, w.status, w.phase, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
+                      d.slug AS doc_slug, d.title AS doc_title, d.content_md AS doc_content_md,
+                      bm25(workstream_docs_fts) AS rank
+               FROM workstream_docs_fts
+               JOIN workstream_docs d ON d.id = workstream_docs_fts.doc_id
+               JOIN workstreams w ON w.id = d.workstream_id
+               WHERE workstream_docs_fts MATCH ?
+               ORDER BY bm25(workstream_docs_fts) ASC, d.updated_at DESC
+               LIMIT ?`,
+            )
+            .all(ftsQuery, fetchLimit) as RawWsDocSearchRow[];
+        }
+        ftsSucceeded = true;
+      } catch {
+        ftsSucceeded = false;
+      }
+    }
+
+    if (!ftsSucceeded) {
+      const fallback = runLikeSearch();
+      wsRows = fallback.wsRows;
+      docRows = fallback.docRows;
+    }
+
+    const countTokenHits = (text: string): number => {
+      if (!text) return 0;
+      const lower = text.toLowerCase();
+      let hits = 0;
+      for (const tok of tokens) {
+        if (lower.includes(tok.toLowerCase())) hits += 1;
+      }
+      return hits;
+    };
+
+    const parsePhase = (raw: string | null): WorkstreamPhase => {
+      const parsed = WorkstreamPhaseSchema.safeParse(raw);
+      return parsed.success ? parsed.data : "in_progress";
+    };
+
+    type RankedHit = { rank: number; updatedAt: number; hit: WorkstreamSearchHit };
+    const bestByWorkstream = new Map<string, RankedHit>();
+
+    for (const r of wsRows) {
+      const titleText = String(r.title ?? "");
+      const briefText = String(r.brief_md ?? "");
+      const closureText = String(r.closure_summary ?? "");
+
+      const candidates: Array<{ source: WorkstreamSearchMatchSource; text: string; hits: number }> = [
+        { source: "title", text: titleText, hits: countTokenHits(titleText) },
+        { source: "brief", text: briefText, hits: countTokenHits(briefText) },
+        { source: "closure", text: closureText, hits: countTokenHits(closureText) },
+      ];
+      // Pick the field matching the most tokens; prefer brief/closure for rich snippet when title ties with partial hit
+      candidates.sort((a, b) => {
+        if (b.hits !== a.hits) return b.hits - a.hits;
+        const prio: Record<WorkstreamSearchMatchSource, number> = {
+          title: 0,
+          brief: 1,
+          closure: 2,
+          doc: 3,
+        };
+        return prio[a.source] - prio[b.source];
+      });
+      const winner = candidates[0]!;
+      const snippetSource =
+        winner.hits > 0
+          ? winner.text
+          : briefText || closureText || titleText;
+      const snippet = this.buildBoundaryAwareSnippet(snippetSource, tokens);
+      const hit: WorkstreamSearchHit = {
         workstreamId: String(r.id),
-        title: String(r.title),
+        title: titleText,
         status: r.status,
+        phase: parsePhase(r.phase),
+        briefMd: briefText,
+        closureSummary: r.closure_summary ?? null,
+        archivedAt: r.archived_at !== null && r.archived_at !== undefined ? Number(r.archived_at) : null,
+        updatedAt: Number(r.updated_at),
+        matchSource: winner.source,
+        ...(snippet ? { snippet } : {}),
+      };
+      const rank = Number.isFinite(Number(r.rank)) ? Number(r.rank) : 0;
+      const existing = bestByWorkstream.get(hit.workstreamId);
+      if (!existing || rank < existing.rank) {
+        bestByWorkstream.set(hit.workstreamId, { rank, updatedAt: hit.updatedAt, hit });
+      }
+    }
+
+    for (const r of docRows) {
+      const docContent = String(r.doc_content_md ?? "");
+      const docTitle = String(r.doc_title ?? "");
+      const docSlug = String(r.doc_slug ?? "");
+      const contentHits = countTokenHits(docContent);
+      const titleHits = countTokenHits(docTitle);
+      const snippetText =
+        contentHits >= titleHits && contentHits > 0
+          ? docContent
+          : titleHits > 0
+            ? docTitle
+            : docContent || docTitle || docSlug;
+      const snippet = this.buildBoundaryAwareSnippet(snippetText, tokens);
+      const hit: WorkstreamSearchHit = {
+        workstreamId: String(r.id),
+        title: String(r.title ?? ""),
+        status: r.status,
+        phase: parsePhase(r.phase),
         briefMd: String(r.brief_md ?? ""),
         closureSummary: r.closure_summary ?? null,
         archivedAt: r.archived_at !== null && r.archived_at !== undefined ? Number(r.archived_at) : null,
         updatedAt: Number(r.updated_at),
-        ...(cleanSnippet ? { snippet: cleanSnippet } : {}),
-      });
+        matchSource: "doc",
+        ...(docSlug ? { matchDocSlug: docSlug } : {}),
+        ...(docTitle ? { matchDocTitle: docTitle } : {}),
+        ...(snippet ? { snippet } : {}),
+      };
+      const rank = Number.isFinite(Number(r.rank)) ? Number(r.rank) : 0;
+      const existing = bestByWorkstream.get(hit.workstreamId);
+      if (!existing || rank < existing.rank) {
+        bestByWorkstream.set(hit.workstreamId, { rank, updatedAt: hit.updatedAt, hit });
+      }
     }
-    return out;
+
+    return [...bestByWorkstream.values()]
+      .sort((a, b) => {
+        if (a.rank !== b.rank) return a.rank - b.rank;
+        return b.updatedAt - a.updatedAt;
+      })
+      .slice(0, safeLimit)
+      .map((entry) => entry.hit);
   }
 
   // ---------- Worktree Ledger ----------
@@ -2027,16 +2653,26 @@ export class CoreOrchestrator {
 
     const cleanTitle = params.title?.trim() || null;
     const cleanSource = params.source?.trim() || (params.parentSessionId ? "delegation" : null);
+    const edgeKind: SessionEdgeKind = params.parentSessionId ? "delegation" : "root";
+    const logicalLaneId = id;
+    const resolvedProvider = params.provider ?? bot.defaultProvider;
+    const resolvedModel = params.model ?? bot.defaultModel;
+    const resolvedContextWindowTokens =
+      typeof params.contextWindowTokens === "number" &&
+      Number.isFinite(params.contextWindowTokens) &&
+      params.contextWindowTokens > 0
+        ? Math.trunc(params.contextWindowTokens)
+        : resolveDefaultContextWindowTokens(resolvedProvider, resolvedModel);
 
     this.coreDb.db
       .prepare(
         `INSERT INTO sessions (
-          id, bot_id, node_id, parent_session_id, root_session_id, delegation_depth,
+          id, bot_id, node_id, parent_session_id, root_session_id, edge_kind, logical_lane_id, delegation_depth,
           entity_key, title, source, project_id, workstream_id, stage_tag, context_mode,
           worktree_id, worktree_path, branch_name,
-          provider, model, effort, context_window_tokens,
+          provider, model, effort, context_window_tokens, peak_context_tokens,
           continuity_brief, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -2044,6 +2680,8 @@ export class CoreOrchestrator {
         params.nodeId ?? bot.defaultNodeId,
         params.parentSessionId ?? null,
         rootSessionId,
+        edgeKind,
+        logicalLaneId,
         delegationDepth,
         params.entityKey ?? null,
         cleanTitle,
@@ -2055,10 +2693,11 @@ export class CoreOrchestrator {
         params.worktreeId ?? null,
         params.worktreePath ?? null,
         params.branchName ?? null,
-        params.provider ?? bot.defaultProvider,
-        params.model ?? bot.defaultModel,
+        resolvedProvider,
+        resolvedModel,
         params.effort ?? bot.defaultEffort,
-        params.contextWindowTokens ?? 200_000,
+        resolvedContextWindowTokens,
+        0,
         params.continuityBrief ?? null,
         now,
         now,
@@ -2142,6 +2781,154 @@ export class CoreOrchestrator {
     return this.updateSession(sessionId, { title });
   }
 
+  /**
+   * Binds a session (or its subtree when `includeSubtree: true`) to a workstream
+   * (or unbinds when `workstreamId === null`).
+   * - When `sessionId === existing.rootSessionId`, `includeSubtree: true` covers the entire `root_session_id` tree.
+   * - When `sessionId !== existing.rootSessionId` (non-root), `includeSubtree: true` covers ONLY `sessionId`
+   *   and its descendants (`collectDescendantSessionIds([sessionId])`), never touching parent or sibling sessions.
+   */
+  public bindSessionToWorkstream(
+    sessionId: string,
+    workstreamId: string | null,
+    opts?: { includeSubtree?: boolean },
+  ): { updatedSessionIds: string[] } {
+    const existing = this.getSession(sessionId);
+    if (!existing) {
+      throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${sessionId}`);
+    }
+
+    let targetWorkstreamId: string | null = null;
+    if (workstreamId !== null && workstreamId.trim().length > 0) {
+      const trimmed = workstreamId.trim();
+      const ws = this.getWorkstream(trimmed);
+      if (!ws) {
+        throw new GuardrailError("WORKSTREAM_NOT_FOUND", `Unknown workstream: ${trimmed}`);
+      }
+      if (ws.status === "archived") {
+        throw new GuardrailError(
+          "WORKSTREAM_ARCHIVED",
+          `Workstream ${ws.id} is archived; reopen it before attaching sessions`,
+        );
+      }
+      targetWorkstreamId = ws.id;
+    }
+
+    const updatedSessionIds: string[] = [];
+    const now = Date.now();
+    this.coreDb.transaction(() => {
+      let targetRows: Array<{ id: string; worktree_id: string | null }>;
+      if (opts?.includeSubtree) {
+        if (existing.id === existing.rootSessionId) {
+          targetRows = this.coreDb.db
+            .prepare(
+              `SELECT id, worktree_id FROM sessions
+               WHERE root_session_id = ?
+               ORDER BY created_at ASC`,
+            )
+            .all(existing.rootSessionId) as Array<{ id: string; worktree_id: string | null }>;
+        } else {
+          const descendantIds = this.collectDescendantSessionIds([existing.id]);
+          const placeholders = descendantIds.map(() => "?").join(", ");
+          targetRows =
+            descendantIds.length > 0
+              ? (this.coreDb.db
+                  .prepare(
+                    `SELECT id, worktree_id FROM sessions
+                     WHERE id IN (${placeholders})
+                     ORDER BY created_at ASC`,
+                  )
+                  .all(...descendantIds) as Array<{ id: string; worktree_id: string | null }>)
+              : [{ id: existing.id, worktree_id: existing.worktreeId }];
+        }
+        if (targetWorkstreamId !== null) {
+          targetRows = targetRows.filter(
+            (row) => row.id === existing.id || !this.isReadOnlyOrNonOwnerSession(row.id),
+          );
+        }
+      } else {
+        targetRows = [{ id: existing.id, worktree_id: existing.worktreeId }];
+      }
+
+      const updExplicitSession = this.coreDb.db.prepare(
+        "UPDATE sessions SET workstream_id = ?, updated_at = ? WHERE id = ?",
+      );
+      const updDescendantSession = this.coreDb.db.prepare(
+        "UPDATE sessions SET workstream_id = ?, updated_at = ? WHERE id = ? AND (workstream_id IS NULL OR workstream_id = ? OR workstream_id = ?)",
+      );
+      const updBatch = this.coreDb.db.prepare(
+        `UPDATE delegation_batches SET workstream_id = ?, updated_at = ?
+         WHERE parent_session_id = ? AND status IN ('open', 'flushed')`,
+      );
+      const updWorktree = this.coreDb.db.prepare(
+        "UPDATE worktrees SET workstream_id = ?, last_used_at = ? WHERE id = ? AND workstream_id IS NULL",
+      );
+
+      for (const row of targetRows) {
+        if (row.id === existing.id) {
+          updExplicitSession.run(targetWorkstreamId, now, row.id);
+        } else {
+          const res = updDescendantSession.run(
+            targetWorkstreamId,
+            now,
+            row.id,
+            existing.workstreamId,
+            targetWorkstreamId,
+          );
+          if (res.changes === 0) {
+            continue;
+          }
+        }
+        updBatch.run(targetWorkstreamId, now, row.id);
+        if (targetWorkstreamId && row.worktree_id) {
+          updWorktree.run(targetWorkstreamId, now, row.worktree_id);
+        }
+        updatedSessionIds.push(row.id);
+      }
+
+      if (targetWorkstreamId) {
+        this.coreDb.db
+          .prepare("UPDATE workstreams SET updated_at = ? WHERE id = ?")
+          .run(now, targetWorkstreamId);
+      }
+    });
+
+    return { updatedSessionIds };
+  }
+
+  /**
+   * Unified platform-agnostic check for read-only L0 or non-owner/guest sessions.
+   * Reused by both `bindSessionToWorkstream(includeSubtree: true)` and Hub MCP guards.
+   */
+  public isReadOnlyOrNonOwnerSession(sessionId: string): boolean {
+    if (this.getSessionEffectivePermission(sessionId) === "L0") {
+      return true;
+    }
+    const latestJob = this.coreDb.db
+      .prepare(
+        `SELECT permission_level FROM jobs
+         WHERE session_id = ?
+         ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      )
+      .get(sessionId) as { permission_level?: PermissionLevel } | undefined;
+    if (latestJob?.permission_level === "L0") {
+      return true;
+    }
+    const sess = this.getSession(sessionId);
+    if (!sess) return false;
+    if (
+      typeof sess.source === "string" &&
+      /(?:^|[:/_-])(?:non[_-]?owner|guest|external[_-]?l0)(?:$|[:/_-])/i.test(sess.source)
+    ) {
+      return true;
+    }
+    const bindings = this.listChannelBindingsBySession(sessionId);
+    if (bindings.some((b) => Boolean(b.meta.hasNonOwnerTraffic))) {
+      return true;
+    }
+    return false;
+  }
+
   private collectDescendantSessionIds(seedIds: string[]): string[] {
     const visited = new Set<string>();
     const queue = [...seedIds];
@@ -2172,6 +2959,9 @@ export class CoreOrchestrator {
     const delBatches = this.coreDb.db.prepare("DELETE FROM delegation_batches WHERE parent_session_id = ?");
     const clearArtifacts = this.coreDb.db.prepare("UPDATE artifacts SET session_id = NULL WHERE session_id = ?");
     const clearCron = this.coreDb.db.prepare("UPDATE cron_jobs SET session_id = NULL WHERE session_id = ?");
+    const clearRolledOverTo = this.coreDb.db.prepare(
+      "UPDATE sessions SET rolled_over_to = NULL WHERE rolled_over_to = ?",
+    );
     const delSession = this.coreDb.db.prepare("DELETE FROM sessions WHERE id = ?");
 
     for (const id of sessionIds) {
@@ -2184,9 +2974,11 @@ export class CoreOrchestrator {
       delBatches.run(id);
       clearArtifacts.run(id);
       clearCron.run(id);
+      clearRolledOverTo.run(id);
     }
     for (const id of sessionIds) {
       delSession.run(id);
+      this.liveStepUsageBySession.delete(id);
     }
   }
 
@@ -2216,6 +3008,9 @@ export class CoreOrchestrator {
         );
       }
     });
+    for (const id of deletedSessionIds) {
+      this.liveStepUsageBySession.delete(id);
+    }
     return {
       deleted: true,
       deletedSessionIds,
@@ -2460,9 +3255,11 @@ export class CoreOrchestrator {
   }
 
   /**
-   * Matches both `'open'` and `'flushed'` batches for a delegated child session
-   * (preferring `'open'` first, then incomplete `'flushed'`, newest first) so post-error
-   * sibling completions under `wait_all_or_error` still record into `completed_sessions`.
+   * Matches active `'open'` and incomplete `'flushed'` batches for a delegated child session
+   * (preferring `'open'` first, newest first) ONLY when `childSessionId` is still pending
+   * (i.e. present in `expectedSessions` and NOT yet in `completedSessions`), so post-error
+   * sibling completions under `wait_all_or_error` still record while follow-up turns or
+   * retries on already-completed children never get swallowed by historical flushed batches.
    */
   public findBatchForChild(childSessionId: string): DelegationBatchRecord | null {
     const rows = this.coreDb.db
@@ -2472,15 +3269,13 @@ export class CoreOrchestrator {
          ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END ASC, created_at DESC, rowid DESC`,
       )
       .all() as Array<Record<string, unknown>>;
-    let fallbackFlushed: DelegationBatchRecord | null = null;
     for (const row of rows) {
       const batch = this.mapDelegationBatchRow(row);
       if (!batch.expectedSessions.includes(childSessionId)) continue;
-      if (batch.status === "open") return batch;
-      if (!batch.completedSessions.includes(childSessionId)) return batch;
-      if (!fallbackFlushed) fallbackFlushed = batch;
+      if (batch.completedSessions.includes(childSessionId)) continue;
+      return batch;
     }
-    return fallbackFlushed;
+    return null;
   }
 
   private recordBatchChildCompletionInTx(
@@ -2813,11 +3608,56 @@ export class CoreOrchestrator {
     return row.total;
   }
 
+  private resolveRolloverContextTokens(sess: SessionRecord): number {
+    if (sess.peakContextTokens > 0) {
+      return sess.peakContextTokens;
+    }
+    if (sess.lastTurnContextTokens !== null && sess.lastTurnContextTokens !== undefined) {
+      return Math.max(0, sess.lastTurnContextTokens);
+    }
+    // Pre-v8 compatibility: inspect latest non-superseded usage event so pre-v8 sessions never divide
+    // cumulative multi-tool gross input (including prompt cache) by context_window_tokens.
+    const latestUsage = this.coreDb.db
+      .prepare(
+        `SELECT payload_json FROM session_events
+         WHERE session_id = ? AND kind = 'usage' AND superseded = 0
+         ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(sess.id) as { payload_json: string } | undefined;
+    if (latestUsage) {
+      try {
+        const p = JSON.parse(latestUsage.payload_json) as {
+          peakContextTokens?: unknown;
+          inputTokens?: unknown;
+          cachedTokens?: unknown;
+          outputTokens?: unknown;
+        };
+        if (typeof p.peakContextTokens === "number" && Number.isFinite(p.peakContextTokens)) {
+          return Math.max(0, Math.trunc(p.peakContextTokens));
+        }
+        const rawInput = typeof p.inputTokens === "number" && Number.isFinite(p.inputTokens) ? p.inputTokens : 0;
+        const cached = typeof p.cachedTokens === "number" && Number.isFinite(p.cachedTokens) ? p.cachedTokens : 0;
+        const output = typeof p.outputTokens === "number" && Number.isFinite(p.outputTokens) ? p.outputTokens : 0;
+        const effectiveInput = cached > rawInput ? rawInput + cached : rawInput;
+        return Math.max(0, Math.trunc(Math.max(0, effectiveInput - cached) + output));
+      } catch {
+        // Fall through to legacy column if malformed
+      }
+    }
+    return Math.max(0, sess.lastTurnInputTokens);
+  }
+
+  private resolveEffectiveContextWindowTokens(sess: SessionRecord): number {
+    if (sess.contextWindowTokens > 0) return sess.contextWindowTokens;
+    return resolveDefaultContextWindowTokens(sess.provider, sess.model);
+  }
+
   public assessRollover(sessionId: string): RolloverAssessment {
     const sess = this.getSession(sessionId);
     if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${sessionId}`);
-    const windowRatio =
-      sess.contextWindowTokens > 0 ? sess.lastTurnInputTokens / sess.contextWindowTokens : 0;
+    const contextTokens = this.resolveRolloverContextTokens(sess);
+    const effectiveWindow = this.resolveEffectiveContextWindowTokens(sess);
+    const windowRatio = effectiveWindow > 0 ? contextTokens / effectiveWindow : 0;
 
     if (windowRatio >= 0.8 || sess.stepCount >= 250) {
       return {
@@ -2844,39 +3684,114 @@ export class CoreOrchestrator {
     return { level: "ok", windowRatio, stepCount: sess.stepCount };
   }
 
+  private buildContinuityBriefContext(
+    sess: SessionRecord,
+    opts?: { reason?: string; maxChars?: number },
+  ): ContinuityBriefContext {
+    const recentEvents = this.listSessionEvents(sess.id, { tail: 100 });
+    const workstream = sess.workstreamId ? this.getWorkstream(sess.workstreamId) : null;
+    return {
+      sessionId: sess.id,
+      title: sess.title,
+      existingBrief: sess.continuityBrief,
+      rolloverReason: opts?.reason ?? null,
+      workstreamTitle: workstream?.title ?? null,
+      workstreamBriefMd: workstream?.briefMd ?? null,
+      latestPlan: sess.latestPlan,
+      events: recentEvents,
+      maxChars: opts?.maxChars ?? 1500,
+    };
+  }
+
+  private redactContinuityText(text: string): string {
+    let out = redactContinuitySecrets(text);
+    if (this.options.redactSecrets) {
+      out = this.options.redactSecrets(out);
+    }
+    return out;
+  }
+
+  /**
+   * Generates a structured Continuity Brief for an upcoming rollover, invoking the optional
+   * async Fast-Tier `options.generateContinuityBrief` hook (with timeout circuit breaker) when
+   * configured, redacting all secrets, and cleanly falling back to the deterministic structured
+   * 4-section brief on timeout, error, or empty output.
+   */
+  public async prepareContinuityBrief(
+    sessionId: string,
+    opts?: { reason?: string; maxChars?: number },
+  ): Promise<string> {
+    const sess = this.getSession(sessionId);
+    if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${sessionId}`);
+    const ctx = this.buildContinuityBriefContext(sess, opts);
+    return await resolveContinuityBrief(ctx, this.options.generateContinuityBrief, {
+      timeoutMs: this.options.continuityBriefTimeoutMs,
+      redact: this.options.redactSecrets,
+    });
+  }
+
   private rolloverSessionInTx(params: {
     initialSess: SessionRecord;
     reason: string;
     newRoot: boolean;
     now: number;
+    precomputedBrief?: string;
   }): {
     successor: SessionRecord;
     brief: string;
     event: DurableEventBroadcast;
+    carriedPlanEvent?: DurableEventBroadcast;
     newRootSessionId?: string;
   } {
-    const { initialSess, reason, newRoot, now } = params;
-    const recentEvents = this.listSessionEvents(initialSess.id, { tail: 100 });
-    const brief = buildDeterministicContinuityBrief({
-      existingBrief: initialSess.continuityBrief,
-      events: recentEvents,
-      maxChars: 1500,
-    });
+    const { initialSess, reason, newRoot, now, precomputedBrief } = params;
+
+    // Carry unfinished micro-plan entries into successor session
+    let carriedPlan: SessionPlanSnapshot | null = null;
+    if (initialSess.latestPlan && initialSess.latestPlan.entries.length > 0) {
+      const unfinished = initialSess.latestPlan.entries.filter((entry) => entry.status !== "completed");
+      if (unfinished.length > 0) {
+        carriedPlan = {
+          ...(initialSess.latestPlan.planId ? { planId: initialSess.latestPlan.planId.slice(0, 128) } : {}),
+          entries: unfinished.slice(0, 64).map((entry) => ({
+            ...entry,
+            content: entry.content.slice(0, 512),
+            ...(entry.activeForm ? { activeForm: entry.activeForm.slice(0, 256) } : {}),
+          })),
+          source: initialSess.latestPlan.source,
+          turnIndex: 0,
+          updatedAt: now,
+        };
+      }
+    }
+
+    const cleanPrecomputed =
+      typeof precomputedBrief === "string" && precomputedBrief.trim().length > 0
+        ? this.redactContinuityText(precomputedBrief.trim()).slice(0, 1500)
+        : undefined;
+    const brief =
+      cleanPrecomputed ??
+      this.redactContinuityText(
+        buildDeterministicContinuityBrief(
+          this.buildContinuityBriefContext(initialSess, { reason, maxChars: 1500 }),
+          { redact: this.options.redactSecrets },
+        ),
+      );
 
     const nextSessionId = `sess_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const nextParentSessionId = newRoot ? null : initialSess.id;
     const nextRootSessionId = newRoot ? nextSessionId : initialSess.rootSessionId;
     const nextDelegationDepth = newRoot ? 0 : initialSess.delegationDepth;
+    const nextLogicalLaneId = initialSess.logicalLaneId || initialSess.id;
 
     this.coreDb.db
       .prepare(
         `INSERT INTO sessions (
-          id, bot_id, node_id, parent_session_id, root_session_id, delegation_depth,
+          id, bot_id, node_id, parent_session_id, root_session_id, edge_kind, logical_lane_id, delegation_depth,
           entity_key, title, source, project_id, workstream_id, stage_tag, context_mode,
           worktree_id, worktree_path, branch_name,
-          provider, model, effort, context_window_tokens,
-          continuity_brief, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          provider, model, effort, context_window_tokens, peak_context_tokens,
+          continuity_brief, latest_plan_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         nextSessionId,
@@ -2884,6 +3799,8 @@ export class CoreOrchestrator {
         initialSess.nodeId,
         nextParentSessionId,
         nextRootSessionId,
+        "rollover",
+        nextLogicalLaneId,
         nextDelegationDepth,
         initialSess.entityKey,
         initialSess.title,
@@ -2899,10 +3816,31 @@ export class CoreOrchestrator {
         initialSess.model,
         initialSess.effort,
         initialSess.contextWindowTokens,
+        0,
         brief,
+        carriedPlan ? JSON.stringify(carriedPlan) : null,
         now,
         now,
       );
+
+    // Record carriedPlan durably at turn_index = 0 so rolling back to Turn 0 restores it instead of null
+    let carriedPlanEvent: DurableEventBroadcast | undefined;
+    if (carriedPlan) {
+      carriedPlanEvent = this.appendEventInTx(
+        nextSessionId,
+        0,
+        1,
+        "plan_update",
+        {
+          type: "plan_update",
+          ...(carriedPlan.planId ? { planId: carriedPlan.planId } : {}),
+          entries: carriedPlan.entries,
+          source: carriedPlan.source,
+          snapshot: carriedPlan,
+        },
+        now,
+      );
+    }
 
     // Migrate channel_bindings atomically from old session to successor session
     this.coreDb.db
@@ -2923,7 +3861,9 @@ export class CoreOrchestrator {
       )
       .run(nextSessionId, now, initialSess.id);
 
-    // Rewrite expected/completed session IDs in any open/flushed delegation batch if this rolled-over session is a batch child
+    // Rewrite pending expected session IDs in any open/flushed delegation batch if this rolled-over
+    // session is still an UNCOMPLETED batch child; skip any batch where initialSess.id already completed
+    // so historical completed batch slots are never mutated.
     const activeBatches = this.coreDb.db
       .prepare(
         "SELECT id, expected_sessions, completed_sessions FROM delegation_batches WHERE status IN ('open', 'flushed')",
@@ -2931,7 +3871,7 @@ export class CoreOrchestrator {
       .all() as Array<{ id: string; expected_sessions: string; completed_sessions: string }>;
     if (activeBatches.length > 0) {
       const updateBatchSessions = this.coreDb.db.prepare(
-        "UPDATE delegation_batches SET expected_sessions = ?, completed_sessions = ?, updated_at = ? WHERE id = ?",
+        "UPDATE delegation_batches SET expected_sessions = ?, updated_at = ? WHERE id = ?",
       );
       for (const b of activeBatches) {
         let expected: string[] = [];
@@ -2948,29 +3888,20 @@ export class CoreOrchestrator {
         } catch {
           completed = [];
         }
-        const hasInExpected = expected.includes(initialSess.id);
-        const hasInCompleted = completed.includes(initialSess.id);
-        if (hasInExpected || hasInCompleted) {
-          const nextExpected = hasInExpected
-            ? [...new Set(expected.map((sid) => (sid === initialSess.id ? nextSessionId : sid)))]
-            : expected;
-          const nextCompleted = hasInCompleted
-            ? [...new Set(completed.map((sid) => (sid === initialSess.id ? nextSessionId : sid)))]
-            : completed;
-          updateBatchSessions.run(
-            JSON.stringify(nextExpected),
-            JSON.stringify(nextCompleted),
-            now,
-            b.id,
-          );
-        }
+        if (completed.includes(initialSess.id)) continue;
+        if (!expected.includes(initialSess.id)) continue;
+        const nextExpected = [...new Set(expected.map((sid) => (sid === initialSess.id ? nextSessionId : sid)))];
+        updateBatchSessions.run(JSON.stringify(nextExpected), now, b.id);
       }
     }
 
-    // Close old session & record rollover audit event
+    // Close old session, link rolled_over_to pointer & record rollover audit event
     this.coreDb.db
-      .prepare("UPDATE sessions SET status = 'closed', continuity_brief = ?, updated_at = ? WHERE id = ?")
-      .run(brief, now, initialSess.id);
+      .prepare(
+        "UPDATE sessions SET status = 'closed', rolled_over_to = ?, continuity_brief = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(nextSessionId, brief, now, initialSess.id);
+    this.liveStepUsageBySession.delete(initialSess.id);
 
     const event = this.appendEventInTx(
       initialSess.id,
@@ -2979,8 +3910,11 @@ export class CoreOrchestrator {
       "session_rolled_over",
       {
         successorSessionId: nextSessionId,
+        fromSessionId: initialSess.id,
+        logicalLaneId: nextLogicalLaneId,
         ...(newRoot ? { newRootSessionId: nextSessionId } : {}),
         reason,
+        rolloverReason: reason,
         continuityBrief: brief,
       },
       now,
@@ -2990,40 +3924,47 @@ export class CoreOrchestrator {
       successor: this.getSession(nextSessionId)!,
       brief,
       event,
+      ...(carriedPlanEvent ? { carriedPlanEvent } : {}),
       ...(newRoot ? { newRootSessionId: nextSessionId } : {}),
     };
   }
 
   // ---------- Idempotent Turn Submission (EventSink) ----------
 
-  public submitTurn(params: {
-    callerId: string;
-    requestId: string;
-    sessionId: string;
-    userPrompt: string;
-    cwd?: string;
-    systemPrompt?: string;
-    systemContextUpdate?: string;
-    allowNewRootOnBudgetExceeded?: boolean;
-    parentJobId?: string;
-    artifacts?: unknown[];
-    permissionLevel?: PermissionLevel;
-    acpPermissionPolicy?: AcpPermissionPolicy;
-    mcpServers?: McpServerConfig[];
-    useSandbox?: boolean;
-    eventKind?: "user_msg" | "child_report";
-    eventMeta?: Record<string, unknown>;
-  }): {
-    deduplicated: boolean;
-    sessionId: string;
-    rolledOverFrom?: string;
-    newRootSessionId?: string;
-    handoffInjected?: boolean;
-    runId: string;
-    jobId: string;
-    turnIndex: number;
-    generation: number;
-  } {
+  /**
+   * Async wrapper around `submitTurn` that invokes the optional Fast-Tier `generateContinuityBrief`
+   * hook outside the SQLite transaction whenever a rollover is about to occur.
+   */
+  public async submitTurnAsync(params: SubmitTurnParams): Promise<SubmitTurnResult> {
+    let precomputedContinuityBrief = params.precomputedContinuityBrief;
+    if (!precomputedContinuityBrief && this.options.generateContinuityBrief) {
+      const initialSess = this.getSession(params.sessionId);
+      if (initialSess && initialSess.status !== "closed") {
+        const bot = this.getBot(initialSess.botId);
+        const rootTokens =
+          bot && bot.tokenBudgetPerRoot > 0 ? this.getRootTreeTokenUsage(initialSess.rootSessionId) : 0;
+        const budgetExceeded = Boolean(bot && bot.tokenBudgetPerRoot > 0 && rootTokens >= bot.tokenBudgetPerRoot);
+        if (budgetExceeded && params.allowNewRootOnBudgetExceeded === true) {
+          precomputedContinuityBrief = await this.prepareContinuityBrief(initialSess.id, {
+            reason: "budget_new_root",
+          });
+        } else if (!budgetExceeded) {
+          const rollover = this.assessRollover(initialSess.id);
+          if (rollover.level === "hard_rollover") {
+            precomputedContinuityBrief = await this.prepareContinuityBrief(initialSess.id, {
+              reason: rollover.reason ?? "hard_rollover",
+            });
+          }
+        }
+      }
+    }
+    return this.submitTurn({
+      ...params,
+      ...(precomputedContinuityBrief ? { precomputedContinuityBrief } : {}),
+    });
+  }
+
+  public submitTurn(params: SubmitTurnParams): SubmitTurnResult {
     const payloadHash = sha256Json({
       sessionId: params.sessionId,
       userPrompt: params.userPrompt,
@@ -3047,6 +3988,8 @@ export class CoreOrchestrator {
         const saved = JSON.parse(existing.receipt_json ?? "{}") as {
           sessionId?: string;
           rolledOverFrom?: string;
+          rolloverReason?: string;
+          continuityBrief?: string;
           newRootSessionId?: string;
           handoffInjected?: boolean;
           runId: string;
@@ -3058,6 +4001,8 @@ export class CoreOrchestrator {
           deduplicated: true,
           sessionId: saved.sessionId ?? params.sessionId,
           ...(saved.rolledOverFrom ? { rolledOverFrom: saved.rolledOverFrom } : {}),
+          ...(saved.rolloverReason ? { rolloverReason: saved.rolloverReason } : {}),
+          ...(saved.continuityBrief ? { continuityBrief: saved.continuityBrief } : {}),
           ...(saved.newRootSessionId ? { newRootSessionId: saved.newRootSessionId } : {}),
           ...(saved.handoffInjected ? { handoffInjected: saved.handoffInjected } : {}),
           runId: saved.runId,
@@ -3089,21 +4034,28 @@ export class CoreOrchestrator {
       const now = Date.now();
       let activeSess = initialSess;
       let rolledOverFrom: string | undefined;
+      let rolloverReason: string | undefined;
+      let continuityBrief: string | undefined;
       let newRootSessionId: string | undefined;
       let handoffInjected = false;
       let dispatchedUserPrompt = params.userPrompt;
 
       // 2. Budget-triggered fresh-root rollover (when explicitly allowed) OR normal Auto-Rollover
       if (budgetExceeded && params.allowNewRootOnBudgetExceeded === true) {
+        const reason = "budget_new_root";
         const rolled = this.rolloverSessionInTx({
           initialSess,
-          reason: "budget_new_root",
+          reason,
           newRoot: true,
           now,
+          precomputedBrief: params.precomputedContinuityBrief,
         });
         published.push(rolled.event);
+        if (rolled.carriedPlanEvent) published.push(rolled.carriedPlanEvent);
         activeSess = rolled.successor;
         rolledOverFrom = initialSess.id;
+        rolloverReason = reason;
+        continuityBrief = rolled.brief;
         newRootSessionId = rolled.newRootSessionId;
         dispatchedUserPrompt = buildCoreHandoffPrompt({
           continuityBrief: rolled.brief,
@@ -3129,15 +4081,20 @@ export class CoreOrchestrator {
             ),
           );
         } else if (rollover.level === "hard_rollover") {
+          const reason = rollover.reason ?? "hard_rollover";
           const rolled = this.rolloverSessionInTx({
             initialSess,
-            reason: rollover.reason ?? "hard_rollover",
+            reason,
             newRoot: false,
             now,
+            precomputedBrief: params.precomputedContinuityBrief,
           });
           published.push(rolled.event);
+          if (rolled.carriedPlanEvent) published.push(rolled.carriedPlanEvent);
           activeSess = rolled.successor;
           rolledOverFrom = initialSess.id;
+          rolloverReason = reason;
+          continuityBrief = rolled.brief;
           dispatchedUserPrompt = buildCoreHandoffPrompt({
             continuityBrief: rolled.brief,
             recentTurns: [],
@@ -3286,6 +4243,8 @@ export class CoreOrchestrator {
       const receipt = {
         sessionId: activeSess.id,
         ...(rolledOverFrom ? { rolledOverFrom } : {}),
+        ...(rolloverReason ? { rolloverReason } : {}),
+        ...(continuityBrief ? { continuityBrief } : {}),
         ...(newRootSessionId ? { newRootSessionId } : {}),
         ...(handoffInjected ? { handoffInjected } : {}),
         runId,
@@ -3310,6 +4269,95 @@ export class CoreOrchestrator {
     return result;
   }
 
+  // ---------- Ephemeral In-Memory Live Step Usage (Hot Path — Zero SQLite Writes) ----------
+
+  /**
+   * Records in-memory mid-turn `step_usage` for a running session and emits it over the ephemeral
+   * EventBus hot path (NEVER writes a row to SQLite `session_events`).
+   */
+  public recordLiveStepUsage(
+    sessionId: string,
+    usage: Omit<LiveStepUsage, "sessionId"> & { sessionId?: string },
+  ): LiveStepUsage | null {
+    const sess = this.getSession(sessionId);
+    if (!sess) return null;
+    if (usage.generation !== undefined && usage.generation < sess.generation) {
+      return null;
+    }
+
+    const now = usage.updatedAt ?? Date.now();
+    const rawIn = Math.max(0, Math.trunc(Number.isFinite(usage.inputTokens) ? usage.inputTokens : 0));
+    const cachedTokens = Math.max(0, Math.trunc(Number.isFinite(usage.cachedTokens) ? usage.cachedTokens : 0));
+    const inputTokens = cachedTokens > rawIn ? rawIn + cachedTokens : rawIn;
+    const uncachedInputTokens = Math.max(
+      0,
+      Number.isFinite(usage.uncachedInputTokens)
+        ? Math.trunc(usage.uncachedInputTokens)
+        : inputTokens - cachedTokens,
+    );
+    const outputTokens = Math.max(0, Math.trunc(Number.isFinite(usage.outputTokens) ? usage.outputTokens : 0));
+    const currentContextTokens = Math.max(
+      0,
+      Math.trunc(Number.isFinite(usage.currentContextTokens) ? usage.currentContextTokens : 0),
+    );
+
+    const prev = this.liveStepUsageBySession.get(sessionId);
+    const sameRun = prev && (!usage.runId || !prev.runId || prev.runId === usage.runId);
+    const peakContextTokens = Math.max(
+      sameRun ? prev.peakContextTokens : 0,
+      usage.peakContextTokens !== undefined && Number.isFinite(usage.peakContextTokens)
+        ? Math.max(0, Math.trunc(usage.peakContextTokens))
+        : 0,
+      currentContextTokens,
+    );
+
+    const entry: LiveStepUsage & { peakContextTokens: number; updatedAt: number } = {
+      sessionId,
+      rootSessionId: usage.rootSessionId ?? sess.rootSessionId,
+      runId: usage.runId ?? prev?.runId ?? "",
+      generation: usage.generation ?? sess.generation,
+      inputTokens,
+      cachedTokens,
+      uncachedInputTokens,
+      outputTokens,
+      currentContextTokens,
+      peakContextTokens,
+      ...(usage.turnIndex !== undefined ? { turnIndex: usage.turnIndex } : {}),
+      ...(usage.stepIndex !== undefined ? { stepIndex: usage.stepIndex } : {}),
+      updatedAt: now,
+    };
+    this.liveStepUsageBySession.set(sessionId, entry);
+
+    this.eventBus.emitDelta({
+      sessionId,
+      rootSessionId: sess.rootSessionId,
+      runId: entry.runId ?? "",
+      generation: entry.generation ?? sess.generation,
+      delta: {
+        type: "step_usage",
+        inputTokens,
+        cachedTokens,
+        uncachedInputTokens,
+        outputTokens,
+        currentContextTokens,
+        ...(entry.turnIndex !== undefined ? { turnIndex: entry.turnIndex } : {}),
+        ...(entry.stepIndex !== undefined ? { stepIndex: entry.stepIndex } : {}),
+      },
+      timestamp: now,
+    });
+
+    return { ...entry };
+  }
+
+  public getLiveStepUsage(sessionId: string): LiveStepUsage | null {
+    const entry = this.liveStepUsageBySession.get(sessionId);
+    return entry ? { ...entry } : null;
+  }
+
+  public clearLiveStepUsage(sessionId: string): void {
+    this.liveStepUsageBySession.delete(sessionId);
+  }
+
   // ---------- Event Ingestion with Generation Fencing & Hot/Cold Split ----------
 
   public ingestTurnEvent(params: {
@@ -3329,18 +4377,35 @@ export class CoreOrchestrator {
 
     const now = Date.now();
 
-    // Hot path: ephemeral deltas NEVER write to SQLite!
+    // Hot path: ephemeral deltas & live step_usage NEVER write to SQLite session_events!
     if (CoreEventBus.isEphemeralDelta(params.event)) {
       this.coreDb.db
         .prepare("UPDATE jobs SET last_activity_at = ?, state = CASE WHEN state = 'queued' THEN 'running' ELSE state END WHERE run_id = ?")
         .run(now, params.runId);
-      this.eventBus.emitDelta({
-        sessionId: params.sessionId,
-        runId: params.runId,
-        generation: params.generation,
-        delta: params.event,
-        timestamp: now,
-      });
+      if (params.event.type === "step_usage") {
+        this.recordLiveStepUsage(params.sessionId, {
+          rootSessionId: sess.rootSessionId,
+          runId: params.runId,
+          generation: params.generation,
+          inputTokens: params.event.inputTokens,
+          cachedTokens: params.event.cachedTokens,
+          uncachedInputTokens: params.event.uncachedInputTokens,
+          outputTokens: params.event.outputTokens,
+          currentContextTokens: params.event.currentContextTokens,
+          turnIndex: params.event.turnIndex ?? sess.turnCount,
+          stepIndex: params.event.stepIndex,
+          updatedAt: now,
+        });
+      } else {
+        this.eventBus.emitDelta({
+          sessionId: params.sessionId,
+          rootSessionId: sess.rootSessionId,
+          runId: params.runId,
+          generation: params.generation,
+          delta: params.event,
+          timestamp: now,
+        });
+      }
       return { accepted: true };
     }
 
@@ -3356,14 +4421,23 @@ export class CoreOrchestrator {
 
       const ev = params.event;
       switch (ev.type) {
-        case "tool_start":
+        case "tool_start": {
+          const toolCategory: ToolCategory = ev.toolCategory ?? classifyToolCategory(ev.name);
           this.coreDb.db
             .prepare("UPDATE sessions SET step_count = step_count + 1, updated_at = ? WHERE id = ?")
             .run(now, locked.id);
           published.push(
-            this.appendEventInTx(locked.id, locked.turnCount, params.generation, "tool_call", ev, now),
+            this.appendEventInTx(
+              locked.id,
+              locked.turnCount,
+              params.generation,
+              "tool_call",
+              { ...ev, toolCategory },
+              now,
+            ),
           );
           break;
+        }
 
         case "tool_end":
           published.push(
@@ -3383,10 +4457,24 @@ export class CoreOrchestrator {
           // Ensure canonical total-input semantics even if a legacy/custom emitter sends uncached inputTokens < cachedTokens
           const effectiveInputTokens =
             ev.cachedTokens > ev.inputTokens ? ev.inputTokens + ev.cachedTokens : ev.inputTokens;
+          const liveSnapshot = this.liveStepUsageBySession.get(locked.id);
+          const livePeak =
+            liveSnapshot && (!liveSnapshot.runId || liveSnapshot.runId === params.runId) && liveSnapshot.peakContextTokens > 0
+              ? liveSnapshot.peakContextTokens
+              : undefined;
+          // Single-call context occupancy for rollover assessment (never divide cumulative cached gross input by window)
+          const contextOccupancyTokens =
+            typeof ev.peakContextTokens === "number" && Number.isFinite(ev.peakContextTokens)
+              ? Math.max(0, Math.trunc(ev.peakContextTokens))
+              : livePeak !== undefined
+                ? livePeak
+                : Math.max(0, effectiveInputTokens - ev.cachedTokens) + ev.outputTokens;
           this.coreDb.db
             .prepare(
               `UPDATE sessions SET
                  last_turn_input_tokens = ?,
+                 last_turn_context_tokens = ?,
+                 peak_context_tokens = ?,
                  total_input_tokens = total_input_tokens + ?,
                  total_cached_tokens = total_cached_tokens + ?,
                  total_output_tokens = total_output_tokens + ?,
@@ -3395,19 +4483,73 @@ export class CoreOrchestrator {
             )
             .run(
               effectiveInputTokens,
+              contextOccupancyTokens,
+              contextOccupancyTokens,
               effectiveInputTokens,
               ev.cachedTokens,
               ev.outputTokens,
               now,
               locked.id,
             );
+          // Clear in-memory live step usage now that durable turn usage is committed (prevents double-counting)
+          this.liveStepUsageBySession.delete(locked.id);
           published.push(
             this.appendEventInTx(
               locked.id,
               locked.turnCount,
               params.generation,
               "usage",
-              { ...ev, inputTokens: effectiveInputTokens },
+              { ...ev, inputTokens: effectiveInputTokens, peakContextTokens: contextOccupancyTokens },
+              now,
+            ),
+          );
+          break;
+        }
+
+        case "plan_update": {
+          const trimmedMarkdown =
+            typeof ev.markdown === "string" && ev.markdown.trim().length > 0
+              ? ev.markdown.slice(0, 16_384)
+              : undefined;
+          const normalizedPlanId =
+            typeof ev.planId === "string" && ev.planId.trim().length > 0
+              ? ev.planId.trim().slice(0, 128)
+              : undefined;
+          const normalizedEntries = ev.entries.slice(0, 64).map((entry) => ({
+            content: entry.content.slice(0, 512),
+            status: entry.status,
+            priority: entry.priority ?? "medium",
+            ...(entry.activeForm ? { activeForm: entry.activeForm.slice(0, 256) } : {}),
+          }));
+          const source = ev.source ?? "acp";
+          const shouldClear = ev.removed === true || (normalizedEntries.length === 0 && !trimmedMarkdown);
+          const snapshot: SessionPlanSnapshot | null = shouldClear
+            ? null
+            : {
+                ...(normalizedPlanId ? { planId: normalizedPlanId } : {}),
+                entries: normalizedEntries,
+                ...(trimmedMarkdown ? { markdown: trimmedMarkdown } : {}),
+                source,
+                turnIndex: locked.turnCount,
+                updatedAt: now,
+              };
+          this.coreDb.db
+            .prepare("UPDATE sessions SET latest_plan_json = ?, updated_at = ? WHERE id = ?")
+            .run(snapshot ? JSON.stringify(snapshot) : null, now, locked.id);
+          published.push(
+            this.appendEventInTx(
+              locked.id,
+              locked.turnCount,
+              params.generation,
+              "plan_update",
+              {
+                ...ev,
+                ...(normalizedPlanId ? { planId: normalizedPlanId } : {}),
+                entries: normalizedEntries,
+                ...(trimmedMarkdown ? { markdown: trimmedMarkdown } : {}),
+                source,
+                snapshot,
+              },
               now,
             ),
           );
@@ -3417,7 +4559,11 @@ export class CoreOrchestrator {
         case "done": {
           const checkpointWorktreePath = params.worktreePath ?? locked.worktreePath ?? undefined;
           const needsCheckpoint = Boolean(checkpointWorktreePath);
-          const nextStatus: SessionStatus = needsCheckpoint ? "checkpointing" : "idle";
+          const nextStatus: SessionStatus = needsCheckpoint
+            ? "checkpointing"
+            : locked.archived
+              ? "closed"
+              : "idle";
           const nextJobState = needsCheckpoint ? "checkpointing" : "succeeded";
 
           this.coreDb.db
@@ -3429,6 +4575,7 @@ export class CoreOrchestrator {
                WHERE id = ?`,
             )
             .run(nextStatus, ev.nativeSessionRef ?? null, now, locked.id);
+          this.liveStepUsageBySession.delete(locked.id);
 
           this.coreDb.db
             .prepare(
@@ -3476,7 +4623,12 @@ export class CoreOrchestrator {
 
         case "checkpoint":
           this.coreDb.db
-            .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ? AND status = 'checkpointing'")
+            .prepare(
+              `UPDATE sessions
+               SET status = CASE WHEN archived = 1 THEN 'closed' ELSE 'idle' END,
+                   updated_at = ?
+               WHERE id = ? AND status = 'checkpointing'`,
+            )
             .run(now, locked.id);
           this.coreDb.db
             .prepare("UPDATE jobs SET state = 'succeeded', finished_at = ? WHERE run_id = ? AND state = 'checkpointing'")
@@ -3488,8 +4640,14 @@ export class CoreOrchestrator {
 
         case "error":
           this.coreDb.db
-            .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?")
+            .prepare(
+              `UPDATE sessions
+               SET status = CASE WHEN archived = 1 THEN 'closed' ELSE 'idle' END,
+                   updated_at = ?
+               WHERE id = ?`,
+            )
             .run(now, locked.id);
+          this.liveStepUsageBySession.delete(locked.id);
           this.coreDb.db
             .prepare("UPDATE jobs SET state = 'failed', error_text = ?, finished_at = ? WHERE run_id = ?")
             .run(ev.message, now, params.runId);
@@ -3610,6 +4768,15 @@ export class CoreOrchestrator {
     if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
     const nextProvider = params.provider ?? sess.provider;
     const providerChanged = nextProvider !== sess.provider;
+    const modelChanged = params.model !== sess.model;
+    const resolvedContextWindow =
+      typeof params.contextWindowTokens === "number" &&
+      Number.isFinite(params.contextWindowTokens) &&
+      params.contextWindowTokens > 0
+        ? Math.trunc(params.contextWindowTokens)
+        : providerChanged || modelChanged
+          ? resolveDefaultContextWindowTokens(nextProvider, params.model)
+          : null;
     const nextGen = sess.generation + 1;
     const now = Date.now();
     let published: DurableEventBroadcast | null = null;
@@ -3632,7 +4799,7 @@ export class CoreOrchestrator {
           nextProvider,
           params.model,
           params.effort ?? sess.effort,
-          params.contextWindowTokens ?? null,
+          resolvedContextWindow,
           providerChanged ? 1 : 0,
           nextGen,
           now,
@@ -3716,6 +4883,96 @@ export class CoreOrchestrator {
         )
         .run(now, sess.id);
 
+      // Restore latest_plan_json from the last non-superseded plan_update at or before targetTurn
+      const lastPlanRow = this.coreDb.db
+        .prepare(
+          `SELECT turn_index, payload_json, created_at
+           FROM session_events
+           WHERE session_id = ? AND turn_index <= ? AND superseded = 0 AND kind = 'plan_update'
+           ORDER BY seq DESC LIMIT 1`,
+        )
+        .get(sess.id, params.targetTurn) as
+        | { turn_index: number; payload_json: string; created_at: number }
+        | undefined;
+
+      let restoredPlanJson: string | null = null;
+      if (lastPlanRow) {
+        try {
+          const payload = JSON.parse(lastPlanRow.payload_json) as Record<string, unknown>;
+          if (payload.removed !== true) {
+            const candidate =
+              payload.snapshot && typeof payload.snapshot === "object"
+                ? payload.snapshot
+                : {
+                    ...(typeof payload.planId === "string" ? { planId: payload.planId } : {}),
+                    entries: Array.isArray(payload.entries) ? payload.entries : [],
+                    ...(typeof payload.markdown === "string" && payload.markdown.trim().length > 0
+                      ? { markdown: payload.markdown.slice(0, 16_384) }
+                      : {}),
+                    source: payload.source === "tool" ? "tool" : "acp",
+                    turnIndex: Number(lastPlanRow.turn_index),
+                    updatedAt: Number(lastPlanRow.created_at),
+                  };
+            const parsedPlan = SessionPlanSnapshotSchema.safeParse(candidate);
+            if (
+              parsedPlan.success &&
+              (parsedPlan.data.entries.length > 0 ||
+                (parsedPlan.data.markdown && parsedPlan.data.markdown.trim().length > 0))
+            ) {
+              restoredPlanJson = JSON.stringify(parsedPlan.data);
+            }
+          }
+        } catch {
+          restoredPlanJson = null;
+        }
+      }
+
+      // Restore last_turn_input_tokens, last_turn_context_tokens, and peak_context_tokens
+      // from the last non-superseded usage event at or before targetTurn (resetting to 0 if none, e.g. Turn 0).
+      const lastUsageRow = this.coreDb.db
+        .prepare(
+          `SELECT payload_json
+           FROM session_events
+           WHERE session_id = ? AND turn_index <= ? AND superseded = 0 AND kind = 'usage'
+           ORDER BY seq DESC LIMIT 1`,
+        )
+        .get(sess.id, params.targetTurn) as { payload_json: string } | undefined;
+
+      let restoredInputTokens = 0;
+      let restoredContextTokens = 0;
+      if (lastUsageRow) {
+        try {
+          const p = JSON.parse(lastUsageRow.payload_json) as {
+            peakContextTokens?: unknown;
+            inputTokens?: unknown;
+            cachedTokens?: unknown;
+            outputTokens?: unknown;
+          };
+          const rawInput =
+            typeof p.inputTokens === "number" && Number.isFinite(p.inputTokens)
+              ? Math.max(0, Math.trunc(p.inputTokens))
+              : 0;
+          const cached =
+            typeof p.cachedTokens === "number" && Number.isFinite(p.cachedTokens)
+              ? Math.max(0, Math.trunc(p.cachedTokens))
+              : 0;
+          const output =
+            typeof p.outputTokens === "number" && Number.isFinite(p.outputTokens)
+              ? Math.max(0, Math.trunc(p.outputTokens))
+              : 0;
+          const effectiveInput = cached > rawInput ? rawInput + cached : rawInput;
+          restoredInputTokens = effectiveInput;
+          if (typeof p.peakContextTokens === "number" && Number.isFinite(p.peakContextTokens)) {
+            restoredContextTokens = Math.max(0, Math.trunc(p.peakContextTokens));
+          } else {
+            restoredContextTokens = Math.max(0, Math.trunc(Math.max(0, effectiveInput - cached) + output));
+          }
+        } catch {
+          restoredInputTokens = 0;
+          restoredContextTokens = 0;
+        }
+      }
+
       this.coreDb.db
         .prepare(
           `UPDATE sessions SET
@@ -3723,10 +4980,25 @@ export class CoreOrchestrator {
              generation = ?,
              status = 'idle',
              native_session_ref = CASE WHEN ? THEN native_session_ref ELSE NULL END,
+             latest_plan_json = ?,
+             last_turn_input_tokens = ?,
+             last_turn_context_tokens = ?,
+             peak_context_tokens = ?,
              updated_at = ?
            WHERE id = ?`,
         )
-        .run(params.targetTurn, nextGen, params.supportsNativeRollback ? 1 : 0, now, sess.id);
+        .run(
+          params.targetTurn,
+          nextGen,
+          params.supportsNativeRollback ? 1 : 0,
+          restoredPlanJson,
+          restoredInputTokens,
+          restoredContextTokens,
+          restoredContextTokens,
+          now,
+          sess.id,
+        );
+      this.liveStepUsageBySession.delete(sess.id);
 
       published = this.appendEventInTx(
         sess.id,
@@ -3798,6 +5070,7 @@ export class CoreOrchestrator {
         this.coreDb.db
           .prepare("UPDATE sessions SET generation = ?, status = 'idle', updated_at = ? WHERE id = ?")
           .run(nextGen, now, s.id);
+        this.liveStepUsageBySession.delete(s.id);
 
         this.coreDb.db
           .prepare(
@@ -3990,9 +5263,24 @@ export class CoreOrchestrator {
   public listSessionEvents(
     sessionId: string,
     limitOrOpts: number | ListSessionEventsOptions = 100,
+    beforeSeqArg?: number,
   ): DurableEventBroadcast[] {
     const opts: ListSessionEventsOptions =
-      typeof limitOrOpts === "number" ? { limit: limitOrOpts } : limitOrOpts;
+      typeof limitOrOpts === "number"
+        ? {
+            limit: limitOrOpts,
+            ...(beforeSeqArg !== undefined && Number.isFinite(beforeSeqArg)
+              ? { beforeSeq: beforeSeqArg }
+              : {}),
+          }
+        : {
+            ...limitOrOpts,
+            ...(limitOrOpts.beforeSeq === undefined &&
+            beforeSeqArg !== undefined &&
+            Number.isFinite(beforeSeqArg)
+              ? { beforeSeq: beforeSeqArg }
+              : {}),
+          };
 
     const clamp = (raw: number | undefined, fallback: number): number => {
       const n = typeof raw === "number" && Number.isFinite(raw) ? Math.trunc(raw) : fallback;
@@ -4013,7 +5301,17 @@ export class CoreOrchestrator {
     };
 
     let rows: EventRow[];
-    if (opts.afterSeq !== undefined && Number.isFinite(opts.afterSeq)) {
+    if (opts.beforeSeq !== undefined && Number.isFinite(opts.beforeSeq)) {
+      const lim = clamp(opts.limit ?? opts.tail, 100);
+      rows = (
+        this.coreDb.db
+          .prepare(
+            `SELECT seq, event_id, session_id, turn_index, generation, kind, payload_json, created_at
+             FROM session_events WHERE session_id = ? AND seq < ?${supersededFilter} ORDER BY seq DESC LIMIT ?`,
+          )
+          .all(sessionId, Math.trunc(opts.beforeSeq), lim) as EventRow[]
+      ).reverse();
+    } else if (opts.afterSeq !== undefined && Number.isFinite(opts.afterSeq)) {
       const lim = clamp(opts.limit, 100);
       rows = this.coreDb.db
         .prepare(
@@ -4053,25 +5351,111 @@ export class CoreOrchestrator {
     }));
   }
 
-  private buildFallbackSnippet(content: string, needle: string, radius = 60): string {
+  public countSessionEventsBefore(
+    sessionId: string,
+    beforeSeq: number,
+    opts?: { includeSuperseded?: boolean },
+  ): number {
+    if (!Number.isFinite(beforeSeq)) return 0;
+    const supersededFilter = opts?.includeSuperseded ? "" : " AND superseded = 0";
+    const row = this.coreDb.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM session_events
+         WHERE session_id = ? AND seq < ?${supersededFilter}`,
+      )
+      .get(sessionId, Math.trunc(beforeSeq)) as { cnt: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  private buildBoundaryAwareSnippet(content: string, tokens: string[], radius = 64): string {
     const compact = content.replace(/\s+/g, " ").trim();
-    const idx = compact.toLowerCase().indexOf(needle.toLowerCase());
-    if (idx < 0) {
-      return compact.length <= radius * 2 ? compact : `${compact.slice(0, radius * 2 - 1)}…`;
+    if (!compact) return "";
+
+    const cleanTokens = [...new Set(tokens.map((t) => t.trim()).filter(Boolean))].sort(
+      (a, b) => b.length - a.length,
+    );
+    const isAsciiWord = (ch: string | undefined): boolean => Boolean(ch && /[A-Za-z0-9_-]/.test(ch));
+    const isCjk = (ch: string | undefined): boolean =>
+      Boolean(ch && /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(ch));
+    const isBoundary = (ch: string | undefined): boolean =>
+      Boolean(ch && /[\s，。！？；：、,.!?;:()（）【】[\]《》「」『』—/|]/.test(ch));
+
+    const lowerCompact = compact.toLowerCase();
+    let bestIdx = -1;
+    let bestLen = 0;
+    for (const tok of cleanTokens) {
+      const idx = lowerCompact.indexOf(tok.toLowerCase());
+      if (idx >= 0 && (bestIdx < 0 || idx < bestIdx)) {
+        bestIdx = idx;
+        bestLen = tok.length;
+      }
     }
-    const start = Math.max(0, idx - radius);
-    const end = Math.min(compact.length, idx + needle.length + radius);
+
+    let start: number;
+    let end: number;
+    if (bestIdx < 0) {
+      start = 0;
+      end = Math.min(compact.length, radius * 2);
+      if (end < compact.length && isAsciiWord(compact[end - 1]) && isAsciiWord(compact[end])) {
+        const limit = Math.min(compact.length, end + 32);
+        while (end < limit && isAsciiWord(compact[end])) end += 1;
+      }
+    } else {
+      start = Math.max(0, bestIdx - radius);
+      end = Math.min(compact.length, bestIdx + bestLen + radius);
+
+      // Expand start left so we NEVER slice inside an ASCII word/identifier
+      if (start > 0 && isAsciiWord(compact[start - 1]) && isAsciiWord(compact[start])) {
+        const floor = Math.max(0, start - 32);
+        while (start > floor && isAsciiWord(compact[start - 1])) start -= 1;
+      } else if (start > 0 && isCjk(compact[start])) {
+        // For CJK text, snap outward (up to 16 chars left) to a natural punctuation/whitespace boundary
+        const floor = Math.max(0, start - 16);
+        let found = -1;
+        for (let i = start - 1; i >= floor; i -= 1) {
+          if (isBoundary(compact[i])) {
+            found = i + 1;
+            break;
+          }
+        }
+        if (found >= 0) {
+          start = found;
+        }
+      }
+
+      // Expand end right so we NEVER slice inside an ASCII word/identifier
+      if (end < compact.length && isAsciiWord(compact[end - 1]) && isAsciiWord(compact[end])) {
+        const ceil = Math.min(compact.length, end + 32);
+        while (end < ceil && isAsciiWord(compact[end])) end += 1;
+      } else if (end < compact.length && isCjk(compact[end - 1])) {
+        // For CJK text, expand up to 16 chars right to reach natural punctuation/whitespace
+        const ceil = Math.min(compact.length, end + 16);
+        for (let i = end; i < ceil; i += 1) {
+          if (isBoundary(compact[i])) {
+            end = compact[i] === " " ? i : i + 1;
+            break;
+          }
+        }
+      }
+    }
+
     const prefix = start > 0 ? "…" : "";
     const suffix = end < compact.length ? "…" : "";
-    const before = compact.slice(start, idx);
-    const matched = compact.slice(idx, idx + needle.length);
-    const after = compact.slice(idx + needle.length, end);
-    return `${prefix}${before}<mark>${matched}</mark>${after}${suffix}`;
+    let slice = compact.slice(start, end).trim();
+
+    if (cleanTokens.length > 0 && bestIdx >= 0) {
+      const escaped = cleanTokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+      const highlightRe = new RegExp(escaped.join("|"), "gi");
+      slice = slice.replace(highlightRe, (m) => `<mark>${m}</mark>`);
+    }
+
+    return `${prefix}${slice}${suffix}`;
   }
 
   /**
-   * Bilingual Chinese + code search using SQLite FTS5 `snippet()` (trigram >=3 chars) with
-   * automatic LIKE fallback (1-2 chars), deduplicating by sessionId (keeping best match per session).
+   * Bilingual Chinese + code search using SQLite FTS5 (trigram >=3 chars) with automatic
+   * parameterized LIKE fallback (short queries or FTS5 syntax errors) and boundary-aware snippets,
+   * deduplicating by sessionId (keeping best match per session).
    */
   public searchHistory(
     query: string,
@@ -4083,7 +5467,7 @@ export class CoreOrchestrator {
       includeArchived?: boolean;
     },
   ): SessionSearchHit[] {
-    const trimmed = query.trim();
+    const trimmed = sanitizeSearchQuery(query);
     if (!trimmed) return [];
     const safeLimit = Math.max(1, Math.min(100, Math.trunc(limit) || 20));
     const fetchLimit = Math.max(safeLimit * 6, 100);
@@ -4094,7 +5478,6 @@ export class CoreOrchestrator {
       turn_index: number;
       role: string;
       content: string;
-      snippet: string | null;
       session_title: string | null;
     };
 
@@ -4117,44 +5500,49 @@ export class CoreOrchestrator {
     }
     const extraWhereSql = extraConditions.length > 0 ? ` AND ${extraConditions.join(" AND ")}` : "";
 
-    const rows: RawSearchRow[] =
-      trimmed.length >= 3
-        ? (this.coreDb.db
-            .prepare(
-              `SELECT session_fts.session_id, session_fts.bot_id, session_fts.turn_index,
-                      session_fts.role, session_fts.content,
-                      snippet(session_fts, 4, '<mark>', '</mark>', '…', 20) AS snippet,
-                      s.title AS session_title
-               FROM session_fts
-               JOIN sessions s ON s.id = session_fts.session_id
-               WHERE session_fts MATCH ?${extraWhereSql}
-               ORDER BY bm25(session_fts) ASC
-               LIMIT ?`,
-            )
-            .all(`"${trimmed.replaceAll('"', '""')}"`, ...extraParams, fetchLimit) as RawSearchRow[])
-        : (this.coreDb.db
-            .prepare(
-              `SELECT session_fts.session_id, session_fts.bot_id, session_fts.turn_index,
-                      session_fts.role, session_fts.content,
-                      NULL AS snippet,
-                      s.title AS session_title
-               FROM session_fts
-               JOIN sessions s ON s.id = session_fts.session_id
-               WHERE session_fts.content LIKE ? ESCAPE '\\'${extraWhereSql}
-               ORDER BY s.updated_at DESC
-               LIMIT ?`,
-            )
-            .all(`%${escapeSqlLike(trimmed)}%`, ...extraParams, fetchLimit) as RawSearchRow[]);
+    const runLikeSearch = (): RawSearchRow[] =>
+      this.coreDb.db
+        .prepare(
+          `SELECT session_fts.session_id, session_fts.bot_id, session_fts.turn_index,
+                  session_fts.role, session_fts.content,
+                  s.title AS session_title
+           FROM session_fts
+           JOIN sessions s ON s.id = session_fts.session_id
+           WHERE session_fts.content LIKE ? ESCAPE '\\'${extraWhereSql}
+           ORDER BY s.updated_at DESC
+           LIMIT ?`,
+        )
+        .all(`%${escapeSqlLike(trimmed)}%`, ...extraParams, fetchLimit) as RawSearchRow[];
 
+    let rows: RawSearchRow[];
+    if ([...trimmed].length >= 3) {
+      try {
+        rows = this.coreDb.db
+          .prepare(
+            `SELECT session_fts.session_id, session_fts.bot_id, session_fts.turn_index,
+                    session_fts.role, session_fts.content,
+                    s.title AS session_title
+             FROM session_fts
+             JOIN sessions s ON s.id = session_fts.session_id
+             WHERE session_fts MATCH ?${extraWhereSql}
+             ORDER BY bm25(session_fts) ASC
+             LIMIT ?`,
+          )
+          .all(`"${trimmed.replaceAll('"', '""')}"`, ...extraParams, fetchLimit) as RawSearchRow[];
+      } catch {
+        rows = runLikeSearch();
+      }
+    } else {
+      rows = runLikeSearch();
+    }
+
+    const snippetTokens = [trimmed, ...trimmed.split(/\s+/).filter(Boolean)].slice(0, 16);
     const deduped: SessionSearchHit[] = [];
     const seenSessions = new Set<string>();
     for (const r of rows) {
       if (seenSessions.has(r.session_id)) continue;
       seenSessions.add(r.session_id);
-      const rawSnippet =
-        typeof r.snippet === "string" && r.snippet.trim().length > 0
-          ? r.snippet.replace(/\s+/g, " ").trim()
-          : this.buildFallbackSnippet(r.content, trimmed);
+      const rawSnippet = this.buildBoundaryAwareSnippet(r.content, snippetTokens);
       deduped.push({
         sessionId: r.session_id,
         botId: r.bot_id,
@@ -4180,7 +5568,7 @@ export class CoreOrchestrator {
       includeArchived?: boolean;
     },
   ): SessionSearchHit[] {
-    return this.searchHistory(query, limit, opts);
+    return this.searchHistory(sanitizeSearchQuery(query), limit, opts);
   }
 
   /**
@@ -4627,37 +6015,1270 @@ export class CoreOrchestrator {
     return Number(info.changes) > 0;
   }
 
+  // ---------- Task Trace, Workstream Trace & Rollover Chain Queries ----------
+
+  private orderLaneSessions(laneSessions: SessionRecord[]): SessionRecord[] {
+    if (laneSessions.length <= 1) return [...laneSessions];
+    const byId = new Map(laneSessions.map((s) => [s.id, s]));
+    const incoming = new Map<string, number>();
+    for (const s of laneSessions) incoming.set(s.id, 0);
+    for (const s of laneSessions) {
+      const nextId = s.rolledOverTo?.trim();
+      if (nextId && nextId !== s.id && byId.has(nextId)) {
+        incoming.set(nextId, (incoming.get(nextId) ?? 0) + 1);
+      }
+    }
+
+    const sortByTime = (a: SessionRecord, b: SessionRecord) =>
+      a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id);
+
+    const heads = laneSessions.filter((s) => (incoming.get(s.id) ?? 0) === 0).sort(sortByTime);
+    const ordered: SessionRecord[] = [];
+    const visited = new Set<string>();
+
+    const walkFrom = (start: SessionRecord): void => {
+      let cur: SessionRecord | undefined = start;
+      while (cur && !visited.has(cur.id)) {
+        visited.add(cur.id);
+        ordered.push(cur);
+        const nextId: string | undefined = cur.rolledOverTo?.trim();
+        cur = nextId && nextId !== cur.id ? byId.get(nextId) : undefined;
+      }
+    };
+
+    for (const head of heads) walkFrom(head);
+    const remaining = laneSessions.filter((s) => !visited.has(s.id)).sort(sortByTime);
+    for (const rem of remaining) walkFrom(rem);
+    return ordered;
+  }
+
+  /**
+   * Returns the complete ordered rollover generation chain (`Gen#1 .. Gen#N`) for any session
+   * in a logical lane, enriched with per-generation token quadrants, peak context occupancy,
+   * rollover reason, and Continuity Brief.
+   */
+  public getSessionRolloverChain(sessionId: string): RolloverChainResponse {
+    const current = this.getSession(sessionId);
+    if (!current) {
+      throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${sessionId}`);
+    }
+
+    const logicalLaneId = current.logicalLaneId || current.id;
+    const rows = this.coreDb.db
+      .prepare(
+        `SELECT * FROM sessions
+         WHERE logical_lane_id = ? OR id = ?
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .all(logicalLaneId, logicalLaneId) as Array<Record<string, unknown>>;
+
+    const laneMap = new Map<string, SessionRecord>();
+    for (const row of rows) {
+      const s = this.mapSessionRow(row);
+      laneMap.set(s.id, s);
+    }
+    if (!laneMap.has(current.id)) {
+      laneMap.set(current.id, current);
+    }
+
+    // Cycle-safely pull any linked rollover predecessor/successor if a legacy row lacked logical_lane_id
+    const queue = [...laneMap.keys()];
+    while (queue.length > 0) {
+      const id = queue.shift()!;
+      const sess = laneMap.get(id)!;
+      const nextId = sess.rolledOverTo?.trim();
+      if (nextId && !laneMap.has(nextId)) {
+        const nextSess = this.getSession(nextId);
+        if (nextSess) {
+          laneMap.set(nextSess.id, nextSess);
+          queue.push(nextSess.id);
+        }
+      }
+      const prevRows = this.coreDb.db
+        .prepare("SELECT * FROM sessions WHERE rolled_over_to = ?")
+        .all(id) as Array<Record<string, unknown>>;
+      for (const prevRow of prevRows) {
+        const prevSess = this.mapSessionRow(prevRow);
+        if (!laneMap.has(prevSess.id)) {
+          laneMap.set(prevSess.id, prevSess);
+          queue.push(prevSess.id);
+        }
+      }
+    }
+
+    const ordered = this.orderLaneSessions([...laneMap.values()]);
+    const ids = ordered.map((s) => s.id);
+    const placeholders = ids.map(() => "?").join(", ");
+    const rolloverMetaBySession = new Map<
+      string,
+      { reason: string | null; continuityBrief: string | null; createdAt: number }
+    >();
+
+    if (ids.length > 0) {
+      const roRows = this.coreDb.db
+        .prepare(
+          `SELECT session_id, payload_json, created_at
+           FROM session_events
+           WHERE session_id IN (${placeholders}) AND kind = 'session_rolled_over' AND superseded = 0
+           ORDER BY seq DESC`,
+        )
+        .all(...ids) as Array<{ session_id: string; payload_json: string; created_at: number }>;
+      for (const r of roRows) {
+        if (rolloverMetaBySession.has(r.session_id)) continue;
+        try {
+          const p = JSON.parse(r.payload_json) as {
+            rolloverReason?: unknown;
+            reason?: unknown;
+            continuityBrief?: unknown;
+          };
+          const reason =
+            typeof p.rolloverReason === "string" && p.rolloverReason.trim().length > 0
+              ? p.rolloverReason.trim()
+              : typeof p.reason === "string" && p.reason.trim().length > 0
+                ? p.reason.trim()
+                : null;
+          const continuityBrief =
+            typeof p.continuityBrief === "string" && p.continuityBrief.trim().length > 0
+              ? p.continuityBrief
+              : null;
+          rolloverMetaBySession.set(r.session_id, {
+            reason,
+            continuityBrief,
+            createdAt: Number(r.created_at),
+          });
+        } catch {
+          rolloverMetaBySession.set(r.session_id, {
+            reason: null,
+            continuityBrief: null,
+            createdAt: Number(r.created_at),
+          });
+        }
+      }
+    }
+
+    const generations: RolloverChainGeneration[] = ordered.map((s, idx) => {
+      const live = this.liveStepUsageBySession.get(s.id);
+      const tokens = computeTokenQuadrant({
+        inputTokens: s.totalInputTokens + (live?.inputTokens ?? 0),
+        cachedTokens: s.totalCachedTokens + (live?.cachedTokens ?? 0),
+        outputTokens: s.totalOutputTokens + (live?.outputTokens ?? 0),
+      });
+      const basePeak = s.peakContextTokens > 0 ? s.peakContextTokens : Math.max(0, s.lastTurnContextTokens ?? 0);
+      const peakContextTokens = Math.max(basePeak, live?.currentContextTokens ?? 0, live?.peakContextTokens ?? 0);
+      const roMeta = rolloverMetaBySession.get(s.id);
+      return {
+        generationIndex: idx + 1,
+        sessionId: s.id,
+        botId: s.botId,
+        nodeId: s.nodeId,
+        edgeKind: s.edgeKind,
+        title: s.title,
+        status: s.status,
+        provider: s.provider,
+        model: s.model,
+        turnCount: s.turnCount,
+        stepCount: s.stepCount,
+        tokens,
+        peakContextTokens,
+        contextWindowTokens: this.resolveEffectiveContextWindowTokens(s),
+        rolledOverTo: s.rolledOverTo,
+        rolloverReason: roMeta?.reason ?? null,
+        continuityBrief: roMeta?.continuityBrief ?? s.continuityBrief ?? null,
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt,
+        closedAt: roMeta?.createdAt ?? (s.status === "closed" ? s.updatedAt : null),
+      };
+    });
+
+    return {
+      logicalLaneId: ordered[0]?.logicalLaneId || logicalLaneId,
+      currentSessionId: current.id,
+      latestSessionId: generations[generations.length - 1]?.sessionId ?? current.id,
+      rolloverCount: Math.max(0, generations.length - 1),
+      generations,
+    };
+  }
+
+  private resolveEffectiveSessionStatus(sessions: TaskTraceSession[]): SessionStatus {
+    const priority: SessionStatus[] = [
+      "awaiting_approval",
+      "running",
+      "checkpointing",
+      "interrupted_unknown",
+      "paused",
+      "idle",
+      "closed",
+    ];
+    for (const p of priority) {
+      if (sessions.some((s) => s.status === p)) return p;
+    }
+    return sessions[sessions.length - 1]?.status ?? "idle";
+  }
+
+  private buildTraceForSessions(params: {
+    rootSessionId: string;
+    workstreamId?: string;
+    rootSessionIds?: string[];
+    sessions: SessionRecord[];
+    now?: number;
+  }): TaskTraceResponse {
+    const now = params.now ?? Date.now();
+    const zeroTokens: TokenQuadrant = {
+      grossInput: 0,
+      cachedInput: 0,
+      uncachedInput: 0,
+      output: 0,
+      weightedCostUnits: 0,
+    };
+
+    if (params.sessions.length === 0) {
+      return {
+        rootSessionId: params.rootSessionId,
+        ...(params.workstreamId ? { workstreamId: params.workstreamId } : {}),
+        ...(params.rootSessionIds ? { rootSessionIds: params.rootSessionIds } : {}),
+        generatedAt: now,
+        summary: {
+          botCount: 0,
+          sessionCount: 0,
+          delegationCount: 0,
+          rolloverCount: 0,
+          stepCount: 0,
+          llmMs: 0,
+          toolMs: 0,
+          approvalWaitMs: 0,
+          tokens: zeroTokens,
+        },
+        bots: [],
+        edges: [],
+        anomalies: [],
+      };
+    }
+
+    const sessions = [...params.sessions].sort((a, b) =>
+      a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id),
+    );
+    const sessionById = new Map(sessions.map((s) => [s.id, s]));
+    const sessionIds = sessions.map((s) => s.id);
+    const placeholders = sessionIds.map(() => "?").join(", ");
+
+    // Assign generationIndex per logical lane using rollover chain ordering
+    const sessionsByLane = new Map<string, SessionRecord[]>();
+    for (const s of sessions) {
+      const laneId = s.logicalLaneId || s.id;
+      const list = sessionsByLane.get(laneId) ?? [];
+      list.push(s);
+      sessionsByLane.set(laneId, list);
+    }
+    const genIndexBySessionId = new Map<string, number>();
+    const orderedLaneSessions = new Map<string, SessionRecord[]>();
+    for (const [laneId, laneList] of sessionsByLane) {
+      const ordered = this.orderLaneSessions(laneList);
+      orderedLaneSessions.set(laneId, ordered);
+      ordered.forEach((s, idx) => genIndexBySessionId.set(s.id, idx + 1));
+    }
+
+    // Load durable events across all sessions in the trace (skip payload_json on large unused kinds like assistant_final)
+    const eventRows = this.coreDb.db
+      .prepare(
+        `SELECT session_id, seq, turn_index, kind,
+                CASE WHEN kind IN ('tool_call', 'tool_result', 'approval_req', 'approval_res', 'session_rolled_over', 'user_msg', 'child_report', 'error')
+                     THEN payload_json ELSE '' END AS payload_json,
+                duration_ms, created_at
+         FROM session_events
+         WHERE session_id IN (${placeholders}) AND superseded = 0
+         ORDER BY seq ASC`,
+      )
+      .all(...sessionIds) as Array<{
+      session_id: string;
+      seq: number;
+      turn_index: number;
+      kind: string;
+      payload_json: string;
+      duration_ms: number | null;
+      created_at: number;
+    }>;
+
+    const toolMsBySession = new Map<string, number>();
+    const approvalWaitMsBySession = new Map<string, number>();
+    const pendingApprovalWaitMsBySession = new Map<string, number>();
+    const approvalFirstReqTsBySession = new Map<string, number>();
+    const pendingApprovalReqs = new Map<
+      string,
+      { sessionId: string; reqSeq: number; createdAt: number; resolved: boolean }
+    >();
+    const resolvedApprovalSpansBySession = new Map<
+      string,
+      Array<{ reqSeq: number; resSeq: number; startTs: number; endTs: number; waitMs: number }>
+    >();
+    const completedToolSpansBySession = new Map<
+      string,
+      Array<{ startSeq: number | null; endSeq: number; startTs: number; endTs: number; dur: number }>
+    >();
+    const toolCallMeta = new Map<string, { category: ToolCategory; name: string; startSeq: number; startTs: number }>();
+    const rolloverMetaBySession = new Map<
+      string,
+      { reason: string | null; continuityBrief: string | null; closedAt: number }
+    >();
+    const userMsgsBySession = new Map<
+      string,
+      Array<{ turnIndex: number; text: string; createdAt: number }>
+    >();
+    const assistantFinalCountBySession = new Map<string, number>();
+    const childReportCountByChildSession = new Map<string, number>();
+    const sessionsWithErrorEvent = new Set<string>();
+    const anomalies: TaskTraceAnomaly[] = [];
+
+    for (const ev of eventRows) {
+      const sess = sessionById.get(ev.session_id);
+      if (!sess) continue;
+      if (ev.kind === "assistant_final") {
+        assistantFinalCountBySession.set(
+          ev.session_id,
+          (assistantFinalCountBySession.get(ev.session_id) ?? 0) + 1,
+        );
+        continue;
+      }
+      if (
+        ev.kind !== "tool_call" &&
+        ev.kind !== "tool_result" &&
+        ev.kind !== "approval_req" &&
+        ev.kind !== "approval_res" &&
+        ev.kind !== "session_rolled_over" &&
+        ev.kind !== "user_msg" &&
+        ev.kind !== "child_report" &&
+        ev.kind !== "error"
+      ) {
+        continue;
+      }
+
+      let payload: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(ev.payload_json);
+        if (parsed && typeof parsed === "object") {
+          payload = parsed as Record<string, unknown>;
+        }
+      } catch {
+        payload = {};
+      }
+
+      if (ev.kind === "tool_call") {
+        const callId = typeof payload.callId === "string" ? payload.callId : undefined;
+        const name = typeof payload.name === "string" ? payload.name : "tool";
+        const parsedCat = ToolCategorySchema.safeParse(payload.toolCategory);
+        const category: ToolCategory = parsedCat.success ? parsedCat.data : classifyToolCategory(name);
+        if (callId) {
+          toolCallMeta.set(`${ev.session_id}::${callId}`, {
+            category,
+            name,
+            startSeq: Number(ev.seq),
+            startTs: Number(ev.created_at),
+          });
+        }
+      } else if (ev.kind === "tool_result") {
+        const rawDur = ev.duration_ms ?? (typeof payload.durationMs === "number" ? payload.durationMs : 0);
+        const dur = Math.max(0, Math.round(Number.isFinite(rawDur) ? rawDur : 0));
+        toolMsBySession.set(ev.session_id, (toolMsBySession.get(ev.session_id) ?? 0) + dur);
+        const callId = typeof payload.callId === "string" ? payload.callId : undefined;
+        const meta = callId ? toolCallMeta.get(`${ev.session_id}::${callId}`) : undefined;
+        if (dur > 0) {
+          const endTs = Number(ev.created_at);
+          const startTs = meta ? Math.min(meta.startTs, endTs - dur) : endTs - dur;
+          const spans = completedToolSpansBySession.get(ev.session_id) ?? [];
+          spans.push({
+            startSeq: meta ? meta.startSeq : null,
+            endSeq: Number(ev.seq),
+            startTs,
+            endTs,
+            dur,
+          });
+          completedToolSpansBySession.set(ev.session_id, spans);
+        }
+        if (dur >= 120_000) {
+          const parsedCat = ToolCategorySchema.safeParse(payload.toolCategory);
+          anomalies.push({
+            code: "LONG_TOOL_RUN",
+            sessionId: ev.session_id,
+            botId: sess.botId,
+            durationMs: dur,
+            toolCategory: parsedCat.success ? parsedCat.data : (meta?.category ?? "other"),
+            timestamp: Number(ev.created_at),
+          });
+        }
+      } else if (ev.kind === "approval_req") {
+        const approvalId =
+          typeof payload.approvalId === "string" && payload.approvalId.trim().length > 0
+            ? payload.approvalId.trim()
+            : `seq_${ev.seq}`;
+        const reqTs =
+          typeof payload.createdAt === "number" && Number.isFinite(payload.createdAt)
+            ? payload.createdAt
+            : Number(ev.created_at);
+        pendingApprovalReqs.set(`${ev.session_id}::${approvalId}`, {
+          sessionId: ev.session_id,
+          reqSeq: Number(ev.seq),
+          createdAt: reqTs,
+          resolved: false,
+        });
+        if (!approvalFirstReqTsBySession.has(ev.session_id)) {
+          approvalFirstReqTsBySession.set(ev.session_id, reqTs);
+        }
+      } else if (ev.kind === "approval_res") {
+        const approvalId =
+          typeof payload.approvalId === "string" && payload.approvalId.trim().length > 0
+            ? payload.approvalId.trim()
+            : "";
+        const resTs =
+          typeof payload.resolvedAt === "number" && Number.isFinite(payload.resolvedAt)
+            ? payload.resolvedAt
+            : Number(ev.created_at);
+        const key = `${ev.session_id}::${approvalId}`;
+        const req = pendingApprovalReqs.get(key);
+        if (req && !req.resolved) {
+          req.resolved = true;
+          const waitMs = Math.max(0, Math.round(resTs - req.createdAt));
+          approvalWaitMsBySession.set(
+            ev.session_id,
+            (approvalWaitMsBySession.get(ev.session_id) ?? 0) + waitMs,
+          );
+          const spans = resolvedApprovalSpansBySession.get(ev.session_id) ?? [];
+          spans.push({
+            reqSeq: req.reqSeq,
+            resSeq: Number(ev.seq),
+            startTs: req.createdAt,
+            endTs: resTs,
+            waitMs,
+          });
+          resolvedApprovalSpansBySession.set(ev.session_id, spans);
+        }
+      } else if (ev.kind === "session_rolled_over") {
+        const reason =
+          typeof payload.rolloverReason === "string" && payload.rolloverReason.trim().length > 0
+            ? payload.rolloverReason.trim()
+            : typeof payload.reason === "string" && payload.reason.trim().length > 0
+              ? payload.reason.trim()
+              : null;
+        const continuityBrief =
+          typeof payload.continuityBrief === "string" && payload.continuityBrief.trim().length > 0
+            ? payload.continuityBrief
+            : null;
+        rolloverMetaBySession.set(ev.session_id, {
+          reason,
+          continuityBrief,
+          closedAt: Number(ev.created_at),
+        });
+      } else if (ev.kind === "user_msg") {
+        const text = typeof payload.text === "string" ? payload.text : "";
+        const list = userMsgsBySession.get(ev.session_id) ?? [];
+        list.push({ turnIndex: Number(ev.turn_index), text, createdAt: Number(ev.created_at) });
+        userMsgsBySession.set(ev.session_id, list);
+      } else if (ev.kind === "child_report") {
+        if (typeof payload.childSessionId === "string" && payload.childSessionId.trim()) {
+          const cid = payload.childSessionId.trim();
+          childReportCountByChildSession.set(cid, (childReportCountByChildSession.get(cid) ?? 0) + 1);
+        }
+        if (Array.isArray(payload.reports)) {
+          for (const rep of payload.reports) {
+            if (rep && typeof rep === "object" && typeof (rep as { childSessionId?: unknown }).childSessionId === "string") {
+              const cid = String((rep as { childSessionId: string }).childSessionId).trim();
+              if (cid) {
+                childReportCountByChildSession.set(
+                  cid,
+                  (childReportCountByChildSession.get(cid) ?? 0) + 1,
+                );
+              }
+            }
+          }
+        }
+      } else if (ev.kind === "error") {
+        sessionsWithErrorEvent.add(ev.session_id);
+        const msg =
+          typeof payload.message === "string" && payload.message.trim().length > 0
+            ? payload.message.trim()
+            : typeof payload.code === "string"
+              ? payload.code
+              : "session_error";
+        anomalies.push({
+          code: "SESSION_ERROR",
+          sessionId: ev.session_id,
+          botId: sess.botId,
+          message: msg.slice(0, 240),
+          timestamp: Number(ev.created_at),
+        });
+      }
+    }
+
+    // Account for still-pending approvals on sessions currently awaiting approval
+    for (const req of pendingApprovalReqs.values()) {
+      if (req.resolved) continue;
+      const sess = sessionById.get(req.sessionId);
+      if (sess?.status === "awaiting_approval") {
+        const waitMs = Math.max(0, Math.round(now - req.createdAt));
+        approvalWaitMsBySession.set(
+          req.sessionId,
+          (approvalWaitMsBySession.get(req.sessionId) ?? 0) + waitMs,
+        );
+        pendingApprovalWaitMsBySession.set(
+          req.sessionId,
+          (pendingApprovalWaitMsBySession.get(req.sessionId) ?? 0) + waitMs,
+        );
+      }
+    }
+
+    // Emit L2_APPROVAL_WAIT anomalies (>= 30s)
+    for (const [sid, waitMs] of approvalWaitMsBySession) {
+      if (waitMs >= 30_000) {
+        const sess = sessionById.get(sid)!;
+        anomalies.push({
+          code: "L2_APPROVAL_WAIT",
+          sessionId: sid,
+          botId: sess.botId,
+          waitMs,
+          ...(approvalFirstReqTsBySession.has(sid) ? { timestamp: approvalFirstReqTsBySession.get(sid) } : {}),
+        });
+      }
+    }
+
+    // Load jobs for wall-clock LLM duration attribution and failed-job anomaly detection
+    const jobRows = this.coreDb.db
+      .prepare(
+        `SELECT session_id, state, error_text, created_at, finished_at, last_activity_at
+         FROM jobs
+         WHERE session_id IN (${placeholders})`,
+      )
+      .all(...sessionIds) as Array<{
+      session_id: string;
+      state: string;
+      error_text: string | null;
+      created_at: number;
+      finished_at: number | null;
+      last_activity_at: number;
+    }>;
+
+    const totalJobMsBySession = new Map<string, number>();
+    for (const job of jobRows) {
+      const isActive =
+        job.state === "queued" ||
+        job.state === "running" ||
+        job.state === "waiting_approval" ||
+        job.state === "checkpointing";
+      const endMs = job.finished_at ?? (isActive ? now : job.last_activity_at);
+      const elapsed = Math.max(0, Math.round(Number(endMs) - Number(job.created_at)));
+      totalJobMsBySession.set(job.session_id, (totalJobMsBySession.get(job.session_id) ?? 0) + elapsed);
+
+      if (job.state === "failed" && !sessionsWithErrorEvent.has(job.session_id)) {
+        sessionsWithErrorEvent.add(job.session_id);
+        const sess = sessionById.get(job.session_id);
+        if (sess) {
+          anomalies.push({
+            code: "SESSION_ERROR",
+            sessionId: job.session_id,
+            botId: sess.botId,
+            message: (job.error_text ?? "job_failed").slice(0, 240),
+            timestamp: Number(job.finished_at ?? job.last_activity_at ?? job.created_at),
+          });
+        }
+      }
+    }
+
+    // Load pending_child_reports rows for child sessions in this trace (both consumed and unconsumed)
+    const pendingReportsByChildSession = new Map<string, number>();
+    const reportRows = this.coreDb.db
+      .prepare(
+        `SELECT child_session_id, COUNT(*) AS cnt
+         FROM pending_child_reports
+         WHERE child_session_id IN (${placeholders})
+         GROUP BY child_session_id`,
+      )
+      .all(...sessionIds) as Array<{ child_session_id: string; cnt: number }>;
+    for (const r of reportRows) {
+      pendingReportsByChildSession.set(String(r.child_session_id), Number(r.cnt));
+    }
+
+    // Build per-session trace items (exposing separated persistedTokens & liveTokens alongside combined tokens)
+    const traceSessions: TaskTraceSession[] = sessions.map((s) => {
+      const live = this.liveStepUsageBySession.get(s.id);
+      const persistedTokens = computeTokenQuadrant({
+        inputTokens: s.totalInputTokens,
+        cachedTokens: s.totalCachedTokens,
+        outputTokens: s.totalOutputTokens,
+      });
+      const liveTokens = live
+        ? computeTokenQuadrant({
+            inputTokens: live.inputTokens,
+            cachedTokens: live.cachedTokens,
+            outputTokens: live.outputTokens,
+          })
+        : undefined;
+      const tokens = liveTokens
+        ? computeTokenQuadrant({
+            inputTokens: persistedTokens.grossInput + liveTokens.grossInput,
+            cachedTokens: persistedTokens.cachedInput + liveTokens.cachedInput,
+            outputTokens: persistedTokens.output + liveTokens.output,
+          })
+        : persistedTokens;
+      const basePeak = s.peakContextTokens > 0 ? s.peakContextTokens : Math.max(0, s.lastTurnContextTokens ?? 0);
+      const peakContextTokens = Math.max(basePeak, live?.currentContextTokens ?? 0, live?.peakContextTokens ?? 0);
+      const toolMs = toolMsBySession.get(s.id) ?? 0;
+      const approvalWaitMs = approvalWaitMsBySession.get(s.id) ?? 0;
+      const totalJobMs = totalJobMsBySession.get(s.id) ?? 0;
+
+      // Avoid double-subtracting approvalWaitMs that is already contained within completed tool durations
+      let uncontainedApprovalWaitMs = pendingApprovalWaitMsBySession.get(s.id) ?? 0;
+      const resolvedApprovals = resolvedApprovalSpansBySession.get(s.id) ?? [];
+      const toolSpans = completedToolSpansBySession.get(s.id) ?? [];
+      for (const ap of resolvedApprovals) {
+        if (ap.waitMs <= 0) continue;
+        const bracketing = toolSpans.filter(
+          (sp) =>
+            sp.dur > 0 &&
+            sp.endSeq > ap.reqSeq &&
+            (sp.startSeq !== null
+              ? sp.startSeq < ap.resSeq
+              : ap.startTs >= sp.startTs && ap.endTs <= sp.endTs),
+        );
+        if (bracketing.length === 0) {
+          uncontainedApprovalWaitMs += ap.waitMs;
+          continue;
+        }
+        const intervals = bracketing
+          .map((sp) => [Math.max(ap.startTs, sp.startTs), Math.min(ap.endTs, sp.endTs)] as const)
+          .filter(([a, b]) => b > a)
+          .sort((x, y) => x[0] - y[0]);
+        let overlapMs = 0;
+        let curStart = -1;
+        let curEnd = -1;
+        for (const [a, b] of intervals) {
+          if (curEnd < 0) {
+            curStart = a;
+            curEnd = b;
+          } else if (a <= curEnd) {
+            curEnd = Math.max(curEnd, b);
+          } else {
+            overlapMs += curEnd - curStart;
+            curStart = a;
+            curEnd = b;
+          }
+        }
+        if (curEnd > curStart) {
+          overlapMs += curEnd - curStart;
+        }
+        const maxToolDur = bracketing.reduce((sum, sp) => sum + sp.dur, 0);
+        const containedMs = Math.min(ap.waitMs, Math.round(overlapMs), maxToolDur);
+        uncontainedApprovalWaitMs += Math.max(0, ap.waitMs - containedMs);
+      }
+
+      const llmMs = Math.max(0, totalJobMs - toolMs - uncontainedApprovalWaitMs);
+      const roMeta = rolloverMetaBySession.get(s.id);
+
+      return {
+        sessionId: s.id,
+        botId: s.botId,
+        nodeId: s.nodeId,
+        parentSessionId: s.parentSessionId,
+        rootSessionId: s.rootSessionId,
+        logicalLaneId: s.logicalLaneId || s.id,
+        edgeKind: s.edgeKind,
+        generationIndex: genIndexBySessionId.get(s.id) ?? 1,
+        title: s.title,
+        ...(s.stageTag ? { stageTag: s.stageTag } : { stageTag: null }),
+        status: s.status,
+        provider: s.provider,
+        model: s.model,
+        turnCount: s.turnCount,
+        stepCount: s.stepCount,
+        peakContextTokens,
+        contextWindowTokens: this.resolveEffectiveContextWindowTokens(s),
+        rolledOverTo: s.rolledOverTo,
+        rolloverReason: roMeta?.reason ?? null,
+        continuityBrief: roMeta?.continuityBrief ?? s.continuityBrief ?? null,
+        tokens,
+        persistedTokens,
+        ...(liveTokens ? { liveTokens } : {}),
+        llmMs,
+        toolMs,
+        approvalWaitMs,
+        ...(live ? { hasLiveUsage: true } : {}),
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt,
+        closedAt: roMeta?.closedAt ?? (s.status === "closed" ? s.updatedAt : null),
+      };
+    });
+
+    // Aggregate by bot
+    const botRecordCache = new Map<string, BotRecord | null>();
+    const nodeRecordCache = new Map<string, NodeRecord | null>();
+    const sessionsByBot = new Map<string, TaskTraceSession[]>();
+    for (const ts of traceSessions) {
+      const list = sessionsByBot.get(ts.botId) ?? [];
+      list.push(ts);
+      sessionsByBot.set(ts.botId, list);
+    }
+
+    const rootSess = sessionById.get(params.rootSessionId) ?? sessions[0]!;
+    const rootBotId = rootSess.botId;
+
+    const bots: TaskTraceBot[] = [...sessionsByBot.entries()]
+      .map(([botId, botSessions]) => {
+        const sortedSessions = [...botSessions].sort((a, b) =>
+          a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.sessionId.localeCompare(b.sessionId),
+        );
+        let botRec = botRecordCache.get(botId);
+        if (botRec === undefined) {
+          botRec = this.getBot(botId);
+          botRecordCache.set(botId, botRec);
+        }
+        const latestSession =
+          [...sortedSessions].reverse().find((s) => s.status !== "closed") ??
+          sortedSessions[sortedSessions.length - 1]!;
+        let nodeRec = nodeRecordCache.get(latestSession.nodeId);
+        if (nodeRec === undefined) {
+          nodeRec = this.getNode(latestSession.nodeId);
+          nodeRecordCache.set(latestSession.nodeId, nodeRec);
+        }
+
+        let grossInput = 0;
+        let cachedInput = 0;
+        let uncachedInput = 0;
+        let output = 0;
+        let weightedCostUnits = 0;
+        let stepCount = 0;
+        let llmMs = 0;
+        let toolMs = 0;
+        let approvalWaitMs = 0;
+        let rolloverCount = 0;
+
+        for (const s of sortedSessions) {
+          grossInput += s.tokens.grossInput;
+          cachedInput += s.tokens.cachedInput;
+          uncachedInput += s.tokens.uncachedInput;
+          output += s.tokens.output;
+          weightedCostUnits += s.tokens.weightedCostUnits;
+          stepCount += s.stepCount;
+          llmMs += s.llmMs;
+          toolMs += s.toolMs;
+          approvalWaitMs += s.approvalWaitMs;
+          if (s.edgeKind === "rollover") rolloverCount += 1;
+        }
+
+        if (rolloverCount >= 2) {
+          anomalies.push({
+            code: "HIGH_ROLLOVER",
+            sessionId: latestSession.sessionId,
+            botId,
+            rolloverCount,
+          });
+        }
+
+        return {
+          botId,
+          name: botRec?.name ?? botId,
+          ...(botRec?.slug ? { slug: botRec.slug } : {}),
+          nodeId: latestSession.nodeId,
+          ...(nodeRec?.name ? { nodeName: nodeRec.name } : {}),
+          status: this.resolveEffectiveSessionStatus(sortedSessions),
+          sessionCount: sortedSessions.length,
+          rolloverCount,
+          stepCount,
+          llmMs,
+          toolMs,
+          approvalWaitMs,
+          peakContextTokens: latestSession.peakContextTokens,
+          contextWindowTokens: latestSession.contextWindowTokens,
+          tokens: {
+            grossInput,
+            cachedInput,
+            uncachedInput,
+            output,
+            weightedCostUnits,
+          },
+          sessions: sortedSessions,
+        };
+      })
+      .sort((a, b) => {
+        if (a.botId === rootBotId && b.botId !== rootBotId) return -1;
+        if (b.botId === rootBotId && a.botId !== rootBotId) return 1;
+        const aStart = a.sessions[0]?.createdAt ?? 0;
+        const bStart = b.sessions[0]?.createdAt ?? 0;
+        return aStart !== bStart ? aStart - bStart : a.botId.localeCompare(b.botId);
+      });
+
+    // Build delegation edges (excluding same-bot rollovers; counting continuation sessions & follow-up turns)
+    const edgeBuckets = new Map<
+      string,
+      {
+        fromBotId: string;
+        toBotId: string;
+        rounds: TaskTraceEdgeRound[];
+        childLaneSessionIds: Set<string>;
+      }
+    >();
+
+    for (const s of sessions) {
+      if (s.edgeKind !== "delegation" || !s.parentSessionId) continue;
+      const parent = sessionById.get(s.parentSessionId) ?? this.getSession(s.parentSessionId);
+      if (!parent) continue;
+
+      const pairKey = `${parent.botId}->${s.botId}`;
+      let bucket = edgeBuckets.get(pairKey);
+      if (!bucket) {
+        bucket = {
+          fromBotId: parent.botId,
+          toBotId: s.botId,
+          rounds: [],
+          childLaneSessionIds: new Set<string>(),
+        };
+        edgeBuckets.set(pairKey, bucket);
+      }
+
+      const laneId = s.logicalLaneId || s.id;
+      const laneSessions = orderedLaneSessions.get(laneId) ?? [s];
+      for (const ls of laneSessions) {
+        bucket.childLaneSessionIds.add(ls.id);
+      }
+
+      const laneTurns: Array<{
+        sessionId: string;
+        status: SessionStatus;
+        title: string | null;
+        createdAt: number;
+      }> = [];
+      for (const ls of laneSessions) {
+        const msgs = userMsgsBySession.get(ls.id) ?? [];
+        for (const msg of msgs) {
+          laneTurns.push({
+            sessionId: ls.id,
+            status: ls.status,
+            title: deriveAutoSessionTitle(msg.text, 64) ?? ls.title,
+            createdAt: msg.createdAt,
+          });
+        }
+      }
+
+      if (laneTurns.length > 0) {
+        for (const turn of laneTurns) {
+          const isContinuation = bucket.rounds.length > 0;
+          bucket.rounds.push({
+            roundIndex: bucket.rounds.length + 1,
+            sessionId: turn.sessionId,
+            fromSessionId: s.parentSessionId,
+            title: turn.title,
+            isContinuation,
+            createdAt: turn.createdAt,
+            status: turn.status,
+          });
+        }
+      } else {
+        const isContinuation = bucket.rounds.length > 0;
+        bucket.rounds.push({
+          roundIndex: bucket.rounds.length + 1,
+          sessionId: s.id,
+          fromSessionId: s.parentSessionId,
+          title: s.title,
+          isContinuation,
+          createdAt: s.createdAt,
+          status: s.status,
+        });
+      }
+    }
+
+    const edges: TaskTraceEdge[] = [...edgeBuckets.values()].map((b) => {
+      let pendingReports = 0;
+      let childReportEvents = 0;
+      let assistantFinals = 0;
+      for (const cid of b.childLaneSessionIds) {
+        pendingReports += pendingReportsByChildSession.get(cid) ?? 0;
+        childReportEvents += childReportCountByChildSession.get(cid) ?? 0;
+        assistantFinals += assistantFinalCountBySession.get(cid) ?? 0;
+      }
+      const explicitReports = Math.max(pendingReports, childReportEvents);
+      const reportCount = explicitReports > 0 ? explicitReports : assistantFinals;
+      return {
+        fromBotId: b.fromBotId,
+        toBotId: b.toBotId,
+        kind: "delegation" as const,
+        roundCount: b.rounds.length,
+        reportCount,
+        rounds: b.rounds,
+      };
+    });
+
+    // Summary rollups
+    let totalGross = 0;
+    let totalCached = 0;
+    let totalUncached = 0;
+    let totalOutput = 0;
+    let totalWeighted = 0;
+    let totalSteps = 0;
+    let totalLlmMs = 0;
+    let totalToolMs = 0;
+    let totalApprovalWaitMs = 0;
+    let totalRollovers = 0;
+
+    for (const s of traceSessions) {
+      totalGross += s.tokens.grossInput;
+      totalCached += s.tokens.cachedInput;
+      totalUncached += s.tokens.uncachedInput;
+      totalOutput += s.tokens.output;
+      totalWeighted += s.tokens.weightedCostUnits;
+      totalSteps += s.stepCount;
+      totalLlmMs += s.llmMs;
+      totalToolMs += s.toolMs;
+      totalApprovalWaitMs += s.approvalWaitMs;
+      if (s.edgeKind === "rollover") totalRollovers += 1;
+    }
+
+    const delegationCount = edges.reduce((sum, e) => sum + e.roundCount, 0);
+
+    return {
+      rootSessionId: params.rootSessionId,
+      ...(params.workstreamId ? { workstreamId: params.workstreamId } : {}),
+      ...(params.rootSessionIds ? { rootSessionIds: params.rootSessionIds } : {}),
+      generatedAt: now,
+      summary: {
+        botCount: bots.length,
+        sessionCount: traceSessions.length,
+        delegationCount,
+        rolloverCount: totalRollovers,
+        stepCount: totalSteps,
+        llmMs: totalLlmMs,
+        toolMs: totalToolMs,
+        approvalWaitMs: totalApprovalWaitMs,
+        tokens: {
+          grossInput: totalGross,
+          cachedInput: totalCached,
+          uncachedInput: totalUncached,
+          output: totalOutput,
+          weightedCostUnits: totalWeighted,
+        },
+      },
+      bots,
+      edges,
+      anomalies,
+    };
+  }
+
+  /**
+   * Full-tree multi-bot collaboration & FinOps trace for a task tree.
+   * Accepts any session ID (root, delegated child, or rollover generation) and resolves its root tree.
+   */
+  public getTaskTrace(rootSessionId: string): TaskTraceResponse {
+    const seed = this.getSession(rootSessionId);
+    if (!seed) {
+      throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${rootSessionId}`);
+    }
+    const resolvedRootId = seed.rootSessionId;
+    const rows = this.coreDb.db
+      .prepare("SELECT * FROM sessions WHERE root_session_id = ? ORDER BY created_at ASC, id ASC")
+      .all(resolvedRootId) as Array<Record<string, unknown>>;
+    const sessions = rows.map((r) => this.mapSessionRow(r));
+    return this.buildTraceForSessions({
+      rootSessionId: resolvedRootId,
+      workstreamId: seed.workstreamId ?? undefined,
+      sessions,
+    });
+  }
+
+  /**
+   * Aggregates all sessions (and their full root trees) belonging to a Workstream into
+   * the exact same `TaskTraceResponse` shape so collaboration graph & FinOps Sankey reuse zero-effort.
+   */
+  public getWorkstreamTrace(workstreamId: string): TaskTraceResponse {
+    const ws = this.getWorkstream(workstreamId);
+    if (!ws) {
+      throw new GuardrailError("WORKSTREAM_NOT_FOUND", `Unknown workstream: ${workstreamId}`);
+    }
+    const rootRows = this.coreDb.db
+      .prepare(
+        `SELECT DISTINCT root_session_id
+         FROM sessions
+         WHERE workstream_id = ?
+         ORDER BY created_at ASC`,
+      )
+      .all(ws.id) as Array<{ root_session_id: string }>;
+    const rootIds = rootRows.map((r) => String(r.root_session_id));
+
+    let sessions: SessionRecord[] = [];
+    if (rootIds.length > 0) {
+      const placeholders = rootIds.map(() => "?").join(", ");
+      const rows = this.coreDb.db
+        .prepare(
+          `SELECT * FROM sessions
+           WHERE workstream_id = ? OR root_session_id IN (${placeholders})
+           ORDER BY created_at ASC, id ASC`,
+        )
+        .all(ws.id, ...rootIds) as Array<Record<string, unknown>>;
+      const dedup = new Map<string, SessionRecord>();
+      for (const row of rows) {
+        const mapped = this.mapSessionRow(row);
+        dedup.set(mapped.id, mapped);
+      }
+      sessions = [...dedup.values()];
+    }
+
+    return this.buildTraceForSessions({
+      rootSessionId: rootIds[0] ?? ws.id,
+      workstreamId: ws.id,
+      rootSessionIds: rootIds,
+      sessions,
+    });
+  }
+
+  private resolveObservatoryWindow(opts: ObservatoryQueryOptions | undefined, now: number): {
+    range?: ObservatoryRange;
+    rangeHours?: number;
+    sinceMs?: number;
+  } {
+    if (typeof opts?.rangeHours === "number" && Number.isFinite(opts.rangeHours) && opts.rangeHours > 0) {
+      return {
+        ...(opts.range ? { range: opts.range } : {}),
+        rangeHours: opts.rangeHours,
+        sinceMs: now - Math.round(opts.rangeHours * 3_600_000),
+      };
+    }
+    const range = opts?.range;
+    if (!range || range === "all") {
+      return range ? { range } : {};
+    }
+    if (range === "today") {
+      const d = new Date(now);
+      const startOfUtcDay = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+      const elapsedHours = Math.max(1 / 60, (now - startOfUtcDay) / 3_600_000);
+      return {
+        range: "today",
+        rangeHours: Number(elapsedHours.toFixed(2)),
+        sinceMs: startOfUtcDay,
+      };
+    }
+    if (range === "24h") {
+      return { range: "24h", rangeHours: 24, sinceMs: now - 24 * 3_600_000 };
+    }
+    if (range === "7d") {
+      return { range: "7d", rangeHours: 168, sinceMs: now - 168 * 3_600_000 };
+    }
+    if (range === "30d") {
+      return { range: "30d", rangeHours: 720, sinceMs: now - 720 * 3_600_000 };
+    }
+    return {};
+  }
+
   /**
    * Native Observatory overview reading directly from Hub SQLite event/session/job/node tables
    * (zero external log scrapers or crawlers).
+   * Supports optional time-range (`range: today|24h|7d|30d|all` or `rangeHours`) and `botId` filtering,
+   * while exposing `dailyUsage[]`, `byBot[]`, `recentRuns[]`, and generic `toolLatencyByCategory[]`.
    */
-  public getObservatoryOverview(): ObservatoryOverview {
-    const tokRow = this.coreDb.db
+  public getObservatoryOverview(opts?: ObservatoryQueryOptions): ObservatoryOverview {
+    const now = opts?.now ?? Date.now();
+    const { range, rangeHours, sinceMs } = this.resolveObservatoryWindow(opts, now);
+    const rawBotRef = typeof opts?.botId === "string" && opts.botId.trim().length > 0 ? opts.botId.trim() : undefined;
+    const resolvedBot = rawBotRef ? this.getBotByNameOrId(rawBotRef) : null;
+    const botId = resolvedBot ? resolvedBot.id : rawBotRef;
+
+    let totalInput = 0;
+    let totalCached = 0;
+    let totalOutput = 0;
+
+    // Daily usage accumulation (YYYY-MM-DD UTC)
+    const dailyMap = new Map<
+      string,
+      {
+        grossInput: number;
+        cachedInput: number;
+        uncachedInput: number;
+        output: number;
+        steps: number;
+        sessionIds: Set<string>;
+      }
+    >();
+    const ensureDay = (ts: number) => {
+      const date = new Date(ts).toISOString().slice(0, 10);
+      let entry = dailyMap.get(date);
+      if (!entry) {
+        entry = { grossInput: 0, cachedInput: 0, uncachedInput: 0, output: 0, steps: 0, sessionIds: new Set() };
+        dailyMap.set(date, entry);
+      }
+      return entry;
+    };
+
+    // Per-bot usage accumulation
+    const botAggMap = new Map<
+      string,
+      {
+        grossInput: number;
+        cachedInput: number;
+        output: number;
+        sessionIds: Set<string>;
+      }
+    >();
+    const ensureBotAgg = (bid: string) => {
+      let entry = botAggMap.get(bid);
+      if (!entry) {
+        entry = { grossInput: 0, cachedInput: 0, output: 0, sessionIds: new Set() };
+        botAggMap.set(bid, entry);
+      }
+      return entry;
+    };
+
+    // Always inspect usage events within window for dailyUsage (and for filtered tokens/byBot)
+    const usageConditions = ["e.kind = 'usage'", "e.superseded = 0"];
+    const usageArgs: Array<string | number> = [];
+    if (sinceMs !== undefined) {
+      usageConditions.push("e.created_at >= ?");
+      usageArgs.push(sinceMs);
+    }
+    if (botId) {
+      usageConditions.push("s.bot_id = ?");
+      usageArgs.push(botId);
+    }
+    const usageRows = this.coreDb.db
       .prepare(
-        `SELECT
-           COALESCE(SUM(CASE WHEN total_cached_tokens > total_input_tokens THEN total_input_tokens + total_cached_tokens ELSE total_input_tokens END), 0) AS inp,
-           COALESCE(SUM(total_cached_tokens), 0) AS cached,
-           COALESCE(SUM(total_output_tokens), 0) AS outp,
-           COUNT(*) AS total_sessions
-         FROM sessions`,
+        `SELECT e.session_id, e.payload_json, e.created_at, s.bot_id
+         FROM session_events e
+         JOIN sessions s ON s.id = e.session_id
+         WHERE ${usageConditions.join(" AND ")}`,
       )
-      .get() as { inp: number; cached: number; outp: number; total_sessions: number };
+      .all(...usageArgs) as Array<{
+      session_id: string;
+      payload_json: string;
+      created_at: number;
+      bot_id: string;
+    }>;
 
-    const totalInput = Number(tokRow.inp ?? 0);
-    const totalCached = Number(tokRow.cached ?? 0);
-    const totalOutput = Number(tokRow.outp ?? 0);
+    const sessionsWithUsageEvents = new Set<string>();
+    for (const r of usageRows) {
+      try {
+        const p = JSON.parse(r.payload_json) as {
+          inputTokens?: number;
+          cachedTokens?: number;
+          outputTokens?: number;
+        };
+        const q = computeTokenQuadrant({
+          inputTokens: typeof p.inputTokens === "number" ? p.inputTokens : 0,
+          cachedTokens: typeof p.cachedTokens === "number" ? p.cachedTokens : 0,
+          outputTokens: typeof p.outputTokens === "number" ? p.outputTokens : 0,
+        });
+        sessionsWithUsageEvents.add(r.session_id);
+        const day = ensureDay(Number(r.created_at));
+        day.grossInput += q.grossInput;
+        day.cachedInput += q.cachedInput;
+        day.uncachedInput += q.uncachedInput;
+        day.output += q.output;
+        day.sessionIds.add(r.session_id);
 
-    const sessStatusRows = this.coreDb.db
-      .prepare("SELECT status, COUNT(*) AS cnt FROM sessions GROUP BY status")
-      .all() as Array<{ status: string; cnt: number }>;
-    const sessionsByStatus: Record<string, number> = {};
-    for (const r of sessStatusRows) {
-      sessionsByStatus[String(r.status)] = Number(r.cnt);
+        if (sinceMs !== undefined) {
+          totalInput += q.grossInput;
+          totalCached += q.cachedInput;
+          totalOutput += q.output;
+          const b = ensureBotAgg(r.bot_id);
+          b.grossInput += q.grossInput;
+          b.cachedInput += q.cachedInput;
+          b.output += q.output;
+          b.sessionIds.add(r.session_id);
+        }
+      } catch {
+        // ignore malformed row
+      }
     }
 
+    if (sinceMs === undefined) {
+      const tokSql = botId
+        ? `SELECT id, bot_id, total_input_tokens, total_cached_tokens, total_output_tokens, updated_at
+           FROM sessions WHERE bot_id = ?`
+        : `SELECT id, bot_id, total_input_tokens, total_cached_tokens, total_output_tokens, updated_at
+           FROM sessions`;
+      const sessTokRows = (
+        botId ? this.coreDb.db.prepare(tokSql).all(botId) : this.coreDb.db.prepare(tokSql).all()
+      ) as Array<{
+        id: string;
+        bot_id: string;
+        total_input_tokens: number;
+        total_cached_tokens: number;
+        total_output_tokens: number;
+        updated_at: number;
+      }>;
+      for (const s of sessTokRows) {
+        const q = computeTokenQuadrant({
+          inputTokens: Number(s.total_input_tokens ?? 0),
+          cachedTokens: Number(s.total_cached_tokens ?? 0),
+          outputTokens: Number(s.total_output_tokens ?? 0),
+        });
+        totalInput += q.grossInput;
+        totalCached += q.cachedInput;
+        totalOutput += q.output;
+        const b = ensureBotAgg(s.bot_id);
+        b.grossInput += q.grossInput;
+        b.cachedInput += q.cachedInput;
+        b.output += q.output;
+        b.sessionIds.add(s.id);
+
+        // Preserve legacy rows that hold token totals without matching session_events rows
+        if (!sessionsWithUsageEvents.has(s.id) && (q.grossInput > 0 || q.output > 0)) {
+          const day = ensureDay(Number(s.updated_at));
+          day.grossInput += q.grossInput;
+          day.cachedInput += q.cachedInput;
+          day.uncachedInput += q.uncachedInput;
+          day.output += q.output;
+          day.sessionIds.add(s.id);
+        }
+      }
+    }
+
+    const sessConditions: string[] = [];
+    const sessArgs: Array<string | number> = [];
+    if (botId) {
+      sessConditions.push("bot_id = ?");
+      sessArgs.push(botId);
+    }
+    if (sinceMs !== undefined) {
+      sessConditions.push("updated_at >= ?");
+      sessArgs.push(sinceMs);
+    }
+    const sessWhere = sessConditions.length > 0 ? `WHERE ${sessConditions.join(" AND ")}` : "";
+    const activeWindowSessions = this.coreDb.db
+      .prepare(`SELECT id, bot_id, status, root_session_id, updated_at FROM sessions ${sessWhere}`)
+      .all(...sessArgs) as Array<{
+      id: string;
+      bot_id: string;
+      status: string;
+      root_session_id: string;
+      updated_at: number;
+    }>;
+
+    const sessionsByStatus: Record<string, number> = {};
+    let totalSessions = 0;
+    const qualifyingRootIds = new Map<string, number>();
+    for (const s of activeWindowSessions) {
+      sessionsByStatus[s.status] = (sessionsByStatus[s.status] ?? 0) + 1;
+      totalSessions += 1;
+      if (sinceMs !== undefined) {
+        ensureBotAgg(s.bot_id).sessionIds.add(s.id);
+      }
+      const prevUpdated = qualifyingRootIds.get(s.root_session_id) ?? 0;
+      if (Number(s.updated_at) > prevUpdated) {
+        qualifyingRootIds.set(s.root_session_id, Number(s.updated_at));
+      }
+    }
+
+    const jobConditions: string[] = [];
+    const jobArgs: Array<string | number> = [];
+    if (botId) {
+      jobConditions.push("s.bot_id = ?");
+      jobArgs.push(botId);
+    }
+    if (sinceMs !== undefined) {
+      jobConditions.push("j.created_at >= ?");
+      jobArgs.push(sinceMs);
+    }
+    const jobWhere = jobConditions.length > 0 ? `WHERE ${jobConditions.join(" AND ")}` : "";
     const jobStateRows = this.coreDb.db
-      .prepare("SELECT state, COUNT(*) AS cnt FROM jobs GROUP BY state")
-      .all() as Array<{ state: string; cnt: number }>;
+      .prepare(
+        `SELECT j.state, COUNT(*) AS cnt
+         FROM jobs j
+         JOIN sessions s ON s.id = j.session_id
+         ${jobWhere}
+         GROUP BY j.state`,
+      )
+      .all(...jobArgs) as Array<{ state: string; cnt: number }>;
     const jobsByState: Record<string, number> = {};
     let totalJobs = 0;
     for (const r of jobStateRows) {
@@ -4666,9 +7287,26 @@ export class CoreOrchestrator {
       totalJobs += c;
     }
 
+    const draftConditions: string[] = [];
+    const draftArgs: Array<string | number> = [];
+    if (botId) {
+      draftConditions.push("s.bot_id = ?");
+      draftArgs.push(botId);
+    }
+    if (sinceMs !== undefined) {
+      draftConditions.push("d.created_at >= ?");
+      draftArgs.push(sinceMs);
+    }
+    const draftWhere = draftConditions.length > 0 ? `WHERE ${draftConditions.join(" AND ")}` : "";
     const draftRows = this.coreDb.db
-      .prepare("SELECT status, COUNT(*) AS cnt FROM skill_drafts GROUP BY status")
-      .all() as Array<{ status: string; cnt: number }>;
+      .prepare(
+        `SELECT d.status, COUNT(*) AS cnt
+         FROM skill_drafts d
+         LEFT JOIN sessions s ON s.id = d.source_session
+         ${draftWhere}
+         GROUP BY d.status`,
+      )
+      .all(...draftArgs) as Array<{ status: string; cnt: number }>;
     const draftCounts = { proposed: 0, applied: 0, rejected: 0 };
     for (const r of draftRows) {
       if (r.status === "proposed") draftCounts.proposed = Number(r.cnt);
@@ -4676,30 +7314,103 @@ export class CoreOrchestrator {
       else if (r.status === "rejected") draftCounts.rejected = Number(r.cnt);
     }
 
-    // Build tool call duration breakdown by pairing tool_call names with tool_result durations
+    // Build tool call duration breakdown + generic protocol category P50/P95 latency & daily step counts
+    const toolCallConditions = ["e.kind = 'tool_call'", "e.superseded = 0"];
+    const toolCallArgs: Array<string | number> = [];
+    if (botId) {
+      toolCallConditions.push("s.bot_id = ?");
+      toolCallArgs.push(botId);
+    }
+    if (sinceMs !== undefined) {
+      // Look slightly before sinceMs so long-running tools finishing inside window still resolve their name
+      toolCallConditions.push("e.created_at >= ?");
+      toolCallArgs.push(sinceMs - 3_600_000);
+    }
     const callNames = new Map<string, string>();
+    const callCategories = new Map<string, ToolCategory>();
     const toolCallRows = this.coreDb.db
-      .prepare("SELECT payload_json FROM session_events WHERE kind = 'tool_call' ORDER BY seq DESC LIMIT 1000")
-      .all() as Array<{ payload_json: string }>;
+      .prepare(
+        `SELECT e.session_id, e.payload_json, e.created_at
+         FROM session_events e
+         JOIN sessions s ON s.id = e.session_id
+         WHERE ${toolCallConditions.join(" AND ")}
+         ORDER BY e.seq DESC
+         LIMIT 10000`,
+      )
+      .all(...toolCallArgs) as Array<{ session_id: string; payload_json: string; created_at: number }>;
     for (const r of toolCallRows) {
+      if (sinceMs === undefined || Number(r.created_at) >= sinceMs) {
+        const day = ensureDay(Number(r.created_at));
+        day.steps += 1;
+        day.sessionIds.add(r.session_id);
+      }
       try {
-        const p = JSON.parse(r.payload_json) as { callId?: string; name?: string };
-        if (p.callId && p.name) callNames.set(p.callId, p.name);
+        const p = JSON.parse(r.payload_json) as {
+          callId?: string;
+          name?: string;
+          toolCategory?: unknown;
+        };
+        if (p.callId && p.name) {
+          callNames.set(`${r.session_id}::${p.callId}`, p.name);
+          callNames.set(p.callId, p.name);
+          const parsedCat = ToolCategorySchema.safeParse(p.toolCategory);
+          const cat: ToolCategory = parsedCat.success ? parsedCat.data : classifyToolCategory(p.name);
+          callCategories.set(`${r.session_id}::${p.callId}`, cat);
+          callCategories.set(p.callId, cat);
+        }
       } catch {
         // ignore malformed row
       }
     }
 
+    const toolResConditions = ["e.kind = 'tool_result'", "e.superseded = 0"];
+    const toolResArgs: Array<string | number> = [];
+    if (botId) {
+      toolResConditions.push("s.bot_id = ?");
+      toolResArgs.push(botId);
+    }
+    if (sinceMs !== undefined) {
+      toolResConditions.push("e.created_at >= ?");
+      toolResArgs.push(sinceMs);
+    }
     const toolBuckets = new Map<string, { calls: number; errors: number; totalMs: number; maxMs: number }>();
+    const categoryBuckets = new Map<
+      ObservatoryLatencyCategory,
+      { durations: number[]; errors: number; totalMs: number }
+    >();
+    const recordCategorySample = (cat: ObservatoryLatencyCategory, durMs: number, isError: boolean) => {
+      let b = categoryBuckets.get(cat);
+      if (!b) {
+        b = { durations: [], errors: 0, totalMs: 0 };
+        categoryBuckets.set(cat, b);
+      }
+      const cleanDur = Math.max(0, Math.round(Number.isFinite(durMs) ? durMs : 0));
+      b.durations.push(cleanDur);
+      b.totalMs += cleanDur;
+      if (isError) b.errors += 1;
+    };
+
     const toolResRows = this.coreDb.db
       .prepare(
-        "SELECT payload_json, duration_ms FROM session_events WHERE kind = 'tool_result' ORDER BY seq DESC LIMIT 1000",
+        `SELECT e.session_id, e.payload_json, e.duration_ms
+         FROM session_events e
+         JOIN sessions s ON s.id = e.session_id
+         WHERE ${toolResConditions.join(" AND ")}
+         ORDER BY e.seq DESC
+         LIMIT 10000`,
       )
-      .all() as Array<{ payload_json: string; duration_ms: number | null }>;
+      .all(...toolResArgs) as Array<{ session_id: string; payload_json: string; duration_ms: number | null }>;
     for (const r of toolResRows) {
       try {
-        const p = JSON.parse(r.payload_json) as { callId?: string; isError?: boolean; durationMs?: number };
-        const rawName = (p.callId ? callNames.get(p.callId) : undefined) ?? "tool";
+        const p = JSON.parse(r.payload_json) as {
+          callId?: string;
+          isError?: boolean;
+          durationMs?: number;
+          toolCategory?: unknown;
+        };
+        const rawName =
+          (p.callId ? (callNames.get(`${r.session_id}::${p.callId}`) ?? callNames.get(p.callId)) : undefined) ??
+          "tool";
         const name = normalizeObservatoryToolName(rawName);
         const dur = Number(r.duration_ms ?? p.durationMs ?? 0);
         const cur = toolBuckets.get(name) ?? { calls: 0, errors: 0, totalMs: 0, maxMs: 0 };
@@ -4708,20 +7419,302 @@ export class CoreOrchestrator {
         cur.totalMs += dur;
         if (dur > cur.maxMs) cur.maxMs = dur;
         toolBuckets.set(name, cur);
+
+        const parsedResCat = ToolCategorySchema.safeParse(p.toolCategory);
+        const cat: ObservatoryLatencyCategory = parsedResCat.success
+          ? parsedResCat.data
+          : ((p.callId
+              ? (callCategories.get(`${r.session_id}::${p.callId}`) ?? callCategories.get(p.callId))
+              : undefined) ?? classifyToolCategory(rawName));
+        recordCategorySample(cat, dur, Boolean(p.isError));
       } catch {
         // ignore
+      }
+    }
+
+    // Include `approval_wait` latency dimension from approval_req <-> approval_res pairs
+    const apprConditions = ["e.kind IN ('approval_req', 'approval_res')", "e.superseded = 0"];
+    const apprArgs: Array<string | number> = [];
+    if (botId) {
+      apprConditions.push("s.bot_id = ?");
+      apprArgs.push(botId);
+    }
+    if (sinceMs !== undefined) {
+      apprConditions.push("e.created_at >= ?");
+      apprArgs.push(sinceMs - 3_600_000);
+    }
+    const apprRows = this.coreDb.db
+      .prepare(
+        `SELECT e.session_id, e.seq, e.kind, e.payload_json, e.created_at, s.status
+         FROM session_events e
+         JOIN sessions s ON s.id = e.session_id
+         WHERE ${apprConditions.join(" AND ")}
+         ORDER BY e.seq DESC
+         LIMIT 5000`,
+      )
+      .all(...apprArgs) as Array<{
+      session_id: string;
+      seq: number;
+      kind: string;
+      payload_json: string;
+      created_at: number;
+      status: string;
+    }>;
+    apprRows.reverse();
+    const obsApprovalReqs = new Map<
+      string,
+      { createdAt: number; status: string; resolved: boolean }
+    >();
+    for (const r of apprRows) {
+      try {
+        const p = JSON.parse(r.payload_json) as {
+          approvalId?: string;
+          createdAt?: number;
+          resolvedAt?: number;
+          decision?: string;
+        };
+        const aid = typeof p.approvalId === "string" && p.approvalId.trim() ? p.approvalId.trim() : `seq_${r.seq}`;
+        const key = `${r.session_id}::${aid}`;
+        if (r.kind === "approval_req") {
+          const reqTs = typeof p.createdAt === "number" && Number.isFinite(p.createdAt) ? p.createdAt : Number(r.created_at);
+          obsApprovalReqs.set(key, { createdAt: reqTs, status: r.status, resolved: false });
+        } else if (r.kind === "approval_res") {
+          const req = obsApprovalReqs.get(key);
+          const resTs = typeof p.resolvedAt === "number" && Number.isFinite(p.resolvedAt) ? p.resolvedAt : Number(r.created_at);
+          if (req && !req.resolved) {
+            req.resolved = true;
+            if (sinceMs === undefined || resTs >= sinceMs) {
+              recordCategorySample("approval_wait", Math.max(0, resTs - req.createdAt), p.decision === "reject");
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    for (const req of obsApprovalReqs.values()) {
+      if (!req.resolved && req.status === "awaiting_approval" && (sinceMs === undefined || req.createdAt >= sinceMs)) {
+        recordCategorySample("approval_wait", Math.max(0, now - req.createdAt), false);
       }
     }
 
     const toolStats: ObservatoryToolStat[] = [...toolBuckets.entries()]
       .map(([toolName, b]) => ({
         toolName,
+        category: classifyObservatoryToolCategory(toolName),
         calls: b.calls,
         errors: b.errors,
         avgDurationMs: b.calls > 0 ? Math.round(b.totalMs / b.calls) : 0,
         maxDurationMs: b.maxMs,
       }))
       .sort((a, b) => b.calls - a.calls);
+
+    const toolLatencyByCategory: ObservatoryCategoryLatency[] = [...categoryBuckets.entries()]
+      .map(([category, b]) => {
+        const sorted = [...b.durations].sort((a, c) => a - c);
+        const calls = sorted.length;
+        return {
+          category,
+          calls,
+          p50Ms: computePercentile(sorted, 0.5),
+          p95Ms: computePercentile(sorted, 0.95),
+          avgMs: calls > 0 ? Math.round(b.totalMs / calls) : 0,
+          errorRate: calls > 0 ? Number((b.errors / calls).toFixed(4)) : 0,
+        };
+      })
+      .sort((a, b) => (b.calls !== a.calls ? b.calls - a.calls : b.p95Ms - a.p95Ms));
+
+    const dailyUsage: ObservatoryDailyUsage[] = [...dailyMap.entries()]
+      .map(([date, d]) => ({
+        date,
+        uncachedInput: d.uncachedInput,
+        cachedInput: d.cachedInput,
+        output: d.output,
+        grossInput: d.grossInput,
+        steps: d.steps,
+        sessions: d.sessionIds.size,
+      }))
+      .sort((a, b) => a.date.localeCompare(b.date));
+
+    const botCache = new Map<string, BotRecord | null>();
+    const getBotCached = (id: string): BotRecord | null => {
+      if (!botCache.has(id)) botCache.set(id, this.getBot(id));
+      return botCache.get(id) ?? null;
+    };
+
+    const byBot: ObservatoryBotUsage[] = [...botAggMap.entries()]
+      .map(([bid, b]) => {
+        const botRec = getBotCached(bid);
+        const q = computeTokenQuadrant({
+          inputTokens: b.grossInput,
+          cachedTokens: b.cachedInput,
+          outputTokens: b.output,
+        });
+        return {
+          botId: bid,
+          name: botRec?.name ?? bid,
+          slug: botRec?.slug ?? bid,
+          sessionCount: b.sessionIds.size,
+          uncachedInput: q.uncachedInput,
+          cachedInput: q.cachedInput,
+          output: q.output,
+          grossInput: q.grossInput,
+          cacheHitRatio: q.grossInput > 0 ? Math.min(1, q.cachedInput / q.grossInput) : 0,
+          weightedCostUnits: q.weightedCostUnits,
+        };
+      })
+      .sort((a, b) =>
+        b.uncachedInput !== a.uncachedInput
+          ? b.uncachedInput - a.uncachedInput
+          : b.weightedCostUnits - a.weightedCostUnits,
+      );
+
+    // Recent runs grouped by root_session_id (most recent 50 task trees matching window/bot filters)
+    const topRootIds = [...qualifyingRootIds.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 50)
+      .map(([rid]) => rid);
+    const recentRuns: ObservatoryRecentRun[] = [];
+    if (topRootIds.length > 0) {
+      const rootPlaceholders = topRootIds.map(() => "?").join(", ");
+      const treeRows = this.coreDb.db
+        .prepare(
+          `SELECT * FROM sessions
+           WHERE root_session_id IN (${rootPlaceholders})
+           ORDER BY created_at ASC, id ASC`,
+        )
+        .all(...topRootIds) as Array<Record<string, unknown>>;
+      const treeSessions = treeRows.map((r) => this.mapSessionRow(r));
+      const allTreeSessionIds = treeSessions.map((s) => s.id);
+      const treeSessPlaceholders = allTreeSessionIds.map(() => "?").join(", ");
+      const treeJobRows =
+        allTreeSessionIds.length > 0
+          ? (this.coreDb.db
+              .prepare(
+                `SELECT session_id, state, created_at
+                 FROM jobs
+                 WHERE session_id IN (${treeSessPlaceholders})
+                 ORDER BY created_at DESC`,
+              )
+              .all(...allTreeSessionIds) as Array<{ session_id: string; state: string; created_at: number }>)
+          : [];
+      const jobStatesBySession = new Map<string, string[]>();
+      for (const jr of treeJobRows) {
+        const list = jobStatesBySession.get(jr.session_id) ?? [];
+        list.push(jr.state);
+        jobStatesBySession.set(jr.session_id, list);
+      }
+
+      const sessionsByRoot = new Map<string, SessionRecord[]>();
+      for (const s of treeSessions) {
+        const list = sessionsByRoot.get(s.rootSessionId) ?? [];
+        list.push(s);
+        sessionsByRoot.set(s.rootSessionId, list);
+      }
+
+      for (const rootId of topRootIds) {
+        const group = sessionsByRoot.get(rootId);
+        if (!group || group.length === 0) continue;
+        const rootSess = group.find((s) => s.id === rootId) ?? group[0]!;
+        const latestSess = [...group].sort((a, b) => {
+          if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
+          if (a.status !== "closed" && b.status === "closed") return -1;
+          if (b.status !== "closed" && a.status === "closed") return 1;
+          return b.createdAt - a.createdAt;
+        })[0]!;
+
+        const seenBots = new Map<string, { botId: string; name: string }>();
+        // Root bot first
+        seenBots.set(rootSess.botId, {
+          botId: rootSess.botId,
+          name: getBotCached(rootSess.botId)?.name ?? rootSess.botId,
+        });
+        let delegationCount = 0;
+        let rolloverCount = 0;
+        let stepCount = 0;
+        let grossInput = 0;
+        let cachedInput = 0;
+        let uncachedInput = 0;
+        let output = 0;
+        let startedAt = group[0]!.createdAt;
+        let updatedAt = group[0]!.updatedAt;
+        let hasActiveRunning = false;
+        let hasAwaitingApproval = false;
+        let hasFailedJob = false;
+        let hasCancelledJob = false;
+        let hasInterrupted = false;
+
+        for (const s of group) {
+          if (!seenBots.has(s.botId)) {
+            seenBots.set(s.botId, {
+              botId: s.botId,
+              name: getBotCached(s.botId)?.name ?? s.botId,
+            });
+          }
+          if (s.edgeKind === "delegation") delegationCount += 1;
+          if (s.edgeKind === "rollover") rolloverCount += 1;
+          stepCount += s.stepCount;
+          if (s.createdAt < startedAt) startedAt = s.createdAt;
+          if (s.updatedAt > updatedAt) updatedAt = s.updatedAt;
+          if (s.status === "running" || s.status === "checkpointing") hasActiveRunning = true;
+          if (s.status === "awaiting_approval") hasAwaitingApproval = true;
+          if (s.status === "interrupted_unknown") hasInterrupted = true;
+
+          const states = jobStatesBySession.get(s.id) ?? [];
+          for (const st of states) {
+            if (st === "failed" || st === "stalled") hasFailedJob = true;
+            else if (st === "cancelled") hasCancelledJob = true;
+            else if (st === "interrupted_unknown") hasInterrupted = true;
+          }
+
+          const live = this.liveStepUsageBySession.get(s.id);
+          const q = computeTokenQuadrant({
+            inputTokens: s.totalInputTokens + (live?.inputTokens ?? 0),
+            cachedTokens: s.totalCachedTokens + (live?.cachedTokens ?? 0),
+            outputTokens: s.totalOutputTokens + (live?.outputTokens ?? 0),
+          });
+          grossInput += q.grossInput;
+          cachedInput += q.cachedInput;
+          uncachedInput += q.uncachedInput;
+          output += q.output;
+        }
+
+        const isAbnormal = hasFailedJob || hasCancelledJob || hasInterrupted;
+        const status = hasAwaitingApproval
+          ? "awaiting_approval"
+          : hasActiveRunning
+            ? "running"
+            : hasFailedJob
+              ? "failed"
+              : hasInterrupted
+                ? "interrupted_unknown"
+                : hasCancelledJob
+                  ? "cancelled"
+                  : latestSess.status;
+
+        recentRuns.push({
+          rootSessionId: rootId,
+          latestSessionId: latestSess.id,
+          title: rootSess.title ?? latestSess.title ?? null,
+          status,
+          bots: [...seenBots.values()],
+          sessionCount: group.length,
+          delegationCount,
+          rolloverCount,
+          stepCount,
+          uncachedInput,
+          cachedInput,
+          output,
+          cacheHitRatio: grossInput > 0 ? Math.min(1, cachedInput / grossInput) : 0,
+          hasDelegation: delegationCount > 0 || seenBots.size > 1,
+          hasRollover: rolloverCount > 0,
+          isAbnormal,
+          startedAt,
+          updatedAt,
+        });
+      }
+      recentRuns.sort((a, b) => b.updatedAt - a.updatedAt);
+    }
 
     const nodes = this.listNodes().map((n) => ({
       id: n.id,
@@ -4731,18 +7724,39 @@ export class CoreOrchestrator {
       status: n.status,
       lastHeartbeat: n.lastHeartbeat,
       capabilities: n.capabilities,
+      cpuLoadPct: n.cpuLoadPct ?? null,
+      memoryUsedMb: n.memoryUsedMb ?? null,
+      agentVersion: n.agentVersion ?? null,
     }));
 
+    const totalQuadrant = computeTokenQuadrant({
+      inputTokens: totalInput,
+      cachedTokens: totalCached,
+      outputTokens: totalOutput,
+    });
+
+    const hasFilters = range !== undefined || rangeHours !== undefined || botId !== undefined;
     return {
-      generatedAt: Date.now(),
+      generatedAt: now,
+      ...(hasFilters
+        ? {
+            filters: {
+              ...(range !== undefined ? { range } : {}),
+              ...(rangeHours !== undefined ? { rangeHours } : {}),
+              ...(botId !== undefined ? { botId } : {}),
+            },
+          }
+        : {}),
       tokens: {
-        totalInput,
-        totalCached,
-        totalOutput,
-        cacheHitRatio: totalInput > 0 ? Math.min(1, totalCached / totalInput) : 0,
+        totalInput: totalQuadrant.grossInput,
+        totalCached: totalQuadrant.cachedInput,
+        totalOutput: totalQuadrant.output,
+        cacheHitRatio: totalQuadrant.grossInput > 0 ? Math.min(1, totalQuadrant.cachedInput / totalQuadrant.grossInput) : 0,
+        uncachedInput: totalQuadrant.uncachedInput,
+        weightedCostUnits: totalQuadrant.weightedCostUnits,
       },
       sessions: {
-        total: Number(tokRow.total_sessions ?? 0),
+        total: totalSessions,
         byStatus: sessionsByStatus,
       },
       jobs: {
@@ -4752,7 +7766,15 @@ export class CoreOrchestrator {
       drafts: draftCounts,
       toolStats,
       nodes,
+      dailyUsage,
+      byBot,
+      recentRuns,
+      toolLatencyByCategory,
     };
+  }
+
+  public getObservatoryStats(opts?: ObservatoryQueryOptions): ObservatoryOverview {
+    return this.getObservatoryOverview(opts);
   }
 
   private mapSkillDraftRow(row: Record<string, unknown>): SkillDraft {
@@ -4890,8 +7912,14 @@ export class CoreOrchestrator {
               .get(sess.id);
             if (!otherActive) {
               this.coreDb.db
-                .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?")
+                .prepare(
+                  `UPDATE sessions
+                   SET status = CASE WHEN archived = 1 THEN 'closed' ELSE 'idle' END,
+                       updated_at = ?
+                   WHERE id = ?`,
+                )
                 .run(now, sess.id);
+              this.liveStepUsageBySession.delete(sess.id);
             }
             published.push(
               this.appendEventInTx(
@@ -4918,7 +7946,12 @@ export class CoreOrchestrator {
               .run(now, row.run_id);
           }
           const unlockInfo = this.coreDb.db
-            .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ? AND status = 'checkpointing'")
+            .prepare(
+              `UPDATE sessions
+               SET status = CASE WHEN archived = 1 THEN 'closed' ELSE 'idle' END,
+                   updated_at = ?
+               WHERE id = ? AND status = 'checkpointing'`,
+            )
             .run(now, row.session_id);
           if (Number(unlockInfo.changes) > 0) {
             unlockedCheckpointSessionId = row.session_id;
@@ -4931,7 +7964,7 @@ export class CoreOrchestrator {
                 "job_state",
                 {
                   runId: row.run_id ?? undefined,
-                  state: "idle",
+                  state: sess?.status ?? "idle",
                   reason: "checkpoint_failed_unlocked",
                   error,
                 },
@@ -4968,11 +8001,12 @@ export class CoreOrchestrator {
   /**
    * Revives recently dead-lettered control-lane effects (`policy.approval_resolve`, `node.cancel`)
    * targeting `targetNodeId` back to `status = 'pending'` for immediate delivery on `node.register` reconnect.
+   * Default window is 315_000ms to strictly cover NodeAgent's 310_000ms approval wait timeout.
    * Effects older than `withinMs` (by creation or last update) are never revived to prevent flapping loops.
    */
   public reviveRecentDeadControlEffects(
     targetNodeId: string,
-    withinMs = 300_000,
+    withinMs = DEFAULT_CONTROL_REVIVAL_WINDOW_MS,
     now = Date.now(),
   ): number {
     const cutoff = now - Math.max(0, withinMs);
@@ -5043,7 +8077,12 @@ export class CoreOrchestrator {
                 .run(now, row.run_id);
             }
             const unlockInfo = this.coreDb.db
-              .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ? AND status = 'checkpointing'")
+              .prepare(
+                `UPDATE sessions
+                 SET status = CASE WHEN archived = 1 THEN 'closed' ELSE 'idle' END,
+                     updated_at = ?
+                 WHERE id = ? AND status = 'checkpointing'`,
+              )
               .run(now, row.session_id);
             if (Number(unlockInfo.changes) > 0) {
               unlockedCheckpointSessionIds.push(row.session_id);
@@ -5056,7 +8095,7 @@ export class CoreOrchestrator {
                   "job_state",
                   {
                     runId: row.run_id ?? undefined,
-                    state: "idle",
+                    state: sess?.status ?? "idle",
                     reason: "checkpoint_failed_unlocked",
                     error: deadMsg,
                   },
@@ -5181,7 +8220,7 @@ export class CoreOrchestrator {
         `SELECT e.session_id, e.payload_json, e.created_at, s.bot_id, s.node_id, s.title, s.status, s.generation, e.generation AS ev_generation
          FROM session_events e
          JOIN sessions s ON s.id = e.session_id
-         WHERE e.kind = 'approval_req' AND s.status != 'closed'
+         WHERE e.kind = 'approval_req' AND e.superseded = 0 AND s.status != 'closed'
          ORDER BY e.seq DESC
          LIMIT ?`,
       )
@@ -5221,6 +8260,12 @@ export class CoreOrchestrator {
           toolName: String(p.toolName ?? "tool"),
           summary: String(p.summary ?? ""),
           ...(typeof p.commandPreview === "string" ? { commandPreview: p.commandPreview } : {}),
+          ...(typeof p.matchedRule === "string" && p.matchedRule.trim().length > 0
+            ? { matchedRule: p.matchedRule }
+            : {}),
+          ...(typeof p.matchedSnippet === "string" && p.matchedSnippet.trim().length > 0
+            ? { matchedSnippet: p.matchedSnippet }
+            : {}),
           level: String(p.level ?? "L2"),
           ...(typeof p.source === "string" ? { source: p.source } : {}),
           ...(p.rawInput !== undefined ? { rawInput: p.rawInput } : {}),
@@ -5234,13 +8279,54 @@ export class CoreOrchestrator {
     return out;
   }
 
-  public listRecentFailedJobs(limit = 20): FailedJobSummary[] {
+  public dismissJob(jobId: string, now = Date.now()): boolean {
+    const info = this.coreDb.db
+      .prepare("UPDATE jobs SET dismissed_at = COALESCE(dismissed_at, ?) WHERE id = ?")
+      .run(now, jobId);
+    return Number(info.changes) > 0;
+  }
+
+  public dismissFailedJobs(jobIds?: string[], now = Date.now()): number {
+    if (jobIds !== undefined) {
+      const uniqueIds = [...new Set(jobIds.map((id) => id.trim()).filter(Boolean))];
+      if (uniqueIds.length === 0) return 0;
+      return this.coreDb.transaction(() => {
+        const stmt = this.coreDb.db.prepare(
+          `UPDATE jobs SET dismissed_at = ?
+           WHERE id = ?
+             AND state IN ('failed', 'stalled', 'interrupted_unknown')
+             AND dismissed_at IS NULL`,
+        );
+        let dismissed = 0;
+        for (const id of uniqueIds) {
+          const info = stmt.run(now, id);
+          dismissed += Number(info.changes);
+        }
+        return dismissed;
+      });
+    }
+    const info = this.coreDb.db
+      .prepare(
+        `UPDATE jobs SET dismissed_at = ?
+         WHERE state IN ('failed', 'stalled', 'interrupted_unknown')
+           AND dismissed_at IS NULL`,
+      )
+      .run(now);
+    return Number(info.changes);
+  }
+
+  public listRecentFailedJobs(
+    limit = 20,
+    opts?: { includeDismissed?: boolean },
+  ): FailedJobSummary[] {
+    const dismissedFilter = opts?.includeDismissed ? "" : " AND j.dismissed_at IS NULL";
     const rows = this.coreDb.db
       .prepare(
-        `SELECT j.id AS job_id, j.run_id, j.session_id, j.node_id, j.error_text, j.finished_at, j.created_at, s.bot_id, s.title
+        `SELECT j.id AS job_id, j.run_id, j.session_id, j.node_id, j.error_text,
+                j.dismissed_at, j.finished_at, j.created_at, s.bot_id, s.title
          FROM jobs j
          JOIN sessions s ON s.id = j.session_id
-         WHERE j.state IN ('failed', 'stalled', 'interrupted_unknown')
+         WHERE j.state IN ('failed', 'stalled', 'interrupted_unknown')${dismissedFilter}
          ORDER BY COALESCE(j.finished_at, j.created_at) DESC
          LIMIT ?`,
       )
@@ -5253,18 +8339,38 @@ export class CoreOrchestrator {
       nodeId: String(r.node_id),
       sessionTitle: (r.title as string | null) ?? null,
       errorText: (r.error_text as string | null) ?? null,
+      dismissedAt: r.dismissed_at !== null && r.dismissed_at !== undefined ? Number(r.dismissed_at) : null,
       finishedAt: r.finished_at !== null && r.finished_at !== undefined ? Number(r.finished_at) : null,
       createdAt: Number(r.created_at),
     }));
   }
 
+  public listActiveFailedJobs(limit = 20): FailedJobSummary[] {
+    return this.listRecentFailedJobs(limit, { includeDismissed: false });
+  }
+
   private mapSessionRow(row: Record<string, unknown>): SessionRecord {
+    let latestPlan: SessionPlanSnapshot | null = null;
+    if (typeof row.latest_plan_json === "string" && row.latest_plan_json.trim().length > 0) {
+      try {
+        const parsed = SessionPlanSnapshotSchema.safeParse(JSON.parse(row.latest_plan_json));
+        if (parsed.success) latestPlan = parsed.data;
+      } catch {
+        latestPlan = null;
+      }
+    }
     return {
       id: String(row.id),
       botId: String(row.bot_id),
       nodeId: String(row.node_id),
       parentSessionId: (row.parent_session_id as string | null) ?? null,
       rootSessionId: String(row.root_session_id),
+      edgeKind:
+        row.edge_kind === "delegation" || row.edge_kind === "rollover" ? row.edge_kind : "root",
+      logicalLaneId:
+        typeof row.logical_lane_id === "string" && row.logical_lane_id.trim().length > 0
+          ? row.logical_lane_id.trim()
+          : String(row.id),
       delegationDepth: Number(row.delegation_depth),
       entityKey: (row.entity_key as string | null) ?? null,
       title: (row.title as string | null) ?? null,
@@ -5281,6 +8387,11 @@ export class CoreOrchestrator {
       effort: row.effort as EffortLevel,
       contextWindowTokens: Number(row.context_window_tokens),
       lastTurnInputTokens: Number(row.last_turn_input_tokens),
+      lastTurnContextTokens:
+        row.last_turn_context_tokens !== null && row.last_turn_context_tokens !== undefined
+          ? Number(row.last_turn_context_tokens)
+          : null,
+      peakContextTokens: Number(row.peak_context_tokens ?? 0),
       nativeSessionRef: (row.native_session_ref as string | null) ?? null,
       generation: Number(row.generation),
       status: row.status as SessionStatus,
@@ -5290,6 +8401,8 @@ export class CoreOrchestrator {
       totalCachedTokens: Number(row.total_cached_tokens),
       totalOutputTokens: Number(row.total_output_tokens),
       continuityBrief: (row.continuity_brief as string | null) ?? null,
+      rolledOverTo: (row.rolled_over_to as string | null) ?? null,
+      latestPlan,
       archived: Boolean(row.archived),
       pinned: Boolean(row.pinned),
       firstUserPreview: null,

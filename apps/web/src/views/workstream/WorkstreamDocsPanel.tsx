@@ -1,6 +1,6 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { FilePlus2, FileText, Save, Trash2, X } from "lucide-react";
+import { AlertTriangle, Bot, Eye, FilePlus2, FileText, Pencil, Save, Trash2, User, X } from "lucide-react";
 import {
   formatByteSize,
   formatRelativeTime,
@@ -9,17 +9,21 @@ import {
   utf8ByteLength,
   WORKSTREAM_DOC_MAX_BYTES,
   WORKSTREAM_DOC_SLUG_RE,
+  type BotSummary,
   type WorkstreamDoc,
   type WorkstreamDocSummary,
 } from "../../lib/api.js";
+import { formatShortcut } from "../../lib/platform.js";
 import { useConfirm } from "../../components/ConfirmDialog.js";
-import { MarkdownRenderer } from "../../components/MarkdownRenderer.js";
-import { byteMeterColor } from "./helpers.js";
+import { resolveDocAuthorLabel } from "./helpers.js";
+import { WorkstreamMarkdownEditor } from "./WorkstreamMarkdownEditor.js";
 
 export interface WorkstreamDocsPanelProps {
   hubUrl: string;
   workstreamId: string;
   docs: WorkstreamDocSummary[];
+  /** Optional bot directory for resolving `doc.authorBotId` into human-readable attribution badges. */
+  bots?: BotSummary[];
   isArchived: boolean;
   theme: "light" | "dark";
   onDocSaved: (doc: WorkstreamDoc) => void;
@@ -31,12 +35,16 @@ interface LoadedDocBaseline {
   slug: string;
   title: string;
   contentMd: string;
+  authorBotId?: string | null;
 }
+
+const DOC_WARN_THRESHOLD = Math.floor(WORKSTREAM_DOC_MAX_BYTES * 0.8);
 
 export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
   hubUrl,
   workstreamId,
   docs,
+  bots = [],
   isArchived,
   theme,
   onDocSaved,
@@ -59,7 +67,15 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
   const docReqSeqRef = useRef(0);
   const lastReportedDirtyRef = useRef(false);
 
+  const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
   const docBytes = useMemo(() => utf8ByteLength(docContentInput), [docContentInput]);
+  const isOverLimit = docBytes > WORKSTREAM_DOC_MAX_BYTES;
+  const isNearLimit = !isOverLimit && docBytes >= DOC_WARN_THRESHOLD;
+
+  const selectedDocSummary = useMemo(
+    () => (selectedDocSlug ? docs.find((d) => d.slug === selectedDocSlug) ?? null : null),
+    [docs, selectedDocSlug],
+  );
 
   const docDirty = useMemo(() => {
     if (isArchived) return false;
@@ -101,7 +117,7 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
     };
   }, [onDocDirtyChange]);
 
-  // Reset cleanly if workstreamId changes
+  // Reset cleanly if workstreamId or archive status changes
   useEffect(() => {
     docReqSeqRef.current += 1;
     setSelectedDocSlug(null);
@@ -118,13 +134,13 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
   async function confirmDiscardDocChanges(actionLabel: string): Promise<boolean> {
     if (!docDirty) return true;
     return confirm({
-      title: "放弃当前按需文档的未保存修改？",
-      description: `当前文档有尚未保存的编辑内容，${actionLabel}将丢失这些修改。`,
+      title: "当前按需文档有未保存修改",
+      description: `当前文档有尚未保存的编辑内容，${actionLabel}将放弃这些修改。`,
       detail: creatingNewDoc
         ? docTitleInput.trim() || docSlugInput.trim() || "新建按需文档"
         : selectedDocSlug ?? undefined,
-      confirmLabel: "放弃修改并继续",
-      cancelLabel: "继续编辑",
+      confirmLabel: "放弃修改并切换",
+      cancelLabel: "留在当前页",
       variant: "danger",
     });
   }
@@ -158,6 +174,7 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
         slug: res.doc.slug,
         title: res.doc.title,
         contentMd: res.doc.contentMd,
+        authorBotId: res.doc.authorBotId ?? null,
       });
     } catch (err) {
       if (seq !== docReqSeqRef.current) return;
@@ -199,61 +216,86 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
     setLoadedDocBaseline(null);
   }
 
-  async function handleSaveDoc(e: React.FormEvent) {
-    e.preventDefault();
-    if (isArchived) return;
-    const title = docTitleInput.trim();
-    if (!title) {
-      toast.error("请填写文档标题");
-      return;
-    }
-    const slug = (creatingNewDoc ? docSlugInput.trim() || suggestDocSlug(title) : selectedDocSlug ?? "").toLowerCase();
-    if (!WORKSTREAM_DOC_SLUG_RE.test(slug)) {
-      toast.error("文档 Slug 仅支持小写字母、数字、中划线与下划线，且需以字母或数字开头");
-      return;
-    }
-    if (docBytes > WORKSTREAM_DOC_MAX_BYTES) {
-      toast.error(`按需文档超过 ${WORKSTREAM_DOC_MAX_BYTES} B (64 KB) 上限`);
-      return;
-    }
+  const handleSaveDoc = useCallback(
+    async (e?: React.FormEvent) => {
+      e?.preventDefault();
+      if (isArchived || savingDoc || loadingDoc) return;
+      if (!creatingNewDoc && !docDirty) return;
+      const title = docTitleInput.trim();
+      if (!title) {
+        toast.error("请填写文档标题");
+        return;
+      }
+      const slug = (
+        creatingNewDoc ? docSlugInput.trim() || suggestDocSlug(title) : selectedDocSlug ?? ""
+      ).toLowerCase();
+      if (!WORKSTREAM_DOC_SLUG_RE.test(slug)) {
+        toast.error("文档标识仅支持小写字母、数字、中划线与下划线，且需以字母或数字开头");
+        return;
+      }
+      if (docBytes > WORKSTREAM_DOC_MAX_BYTES) {
+        toast.error("按需文档超出 64 KB 上限");
+        return;
+      }
 
-    setSavingDoc(true);
-    try {
-      const res = await hubFetch<{ doc: WorkstreamDoc }>(
-        hubUrl,
-        `/api/v1/workstreams/${encodeURIComponent(workstreamId)}/docs/${encodeURIComponent(slug)}`,
-        {
-          method: "PUT",
-          body: JSON.stringify({
-            title,
-            contentMd: docContentInput,
-          }),
-        },
-      );
-      toast.success(`已保存文档「${res.doc.title}」`);
-      setCreatingNewDoc(false);
-      setSelectedDocSlug(res.doc.slug);
-      setDocSlugInput(res.doc.slug);
-      setDocTitleInput(res.doc.title);
-      setDocContentInput(res.doc.contentMd);
-      setLoadedDocBaseline({
-        slug: res.doc.slug,
-        title: res.doc.title,
-        contentMd: res.doc.contentMd,
-      });
-      onDocSaved(res.doc);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "保存文档失败");
-    } finally {
-      setSavingDoc(false);
-    }
-  }
+      setSavingDoc(true);
+      try {
+        const res = await hubFetch<{ doc: WorkstreamDoc }>(
+          hubUrl,
+          `/api/v1/workstreams/${encodeURIComponent(workstreamId)}/docs/${encodeURIComponent(slug)}`,
+          {
+            method: "PUT",
+            body: JSON.stringify({
+              title,
+              contentMd: docContentInput,
+            }),
+          },
+        );
+        toast.success(`已保存文档「${res.doc.title}」`);
+        setCreatingNewDoc(false);
+        setSelectedDocSlug(res.doc.slug);
+        setDocSlugInput(res.doc.slug);
+        setDocTitleInput(res.doc.title);
+        setDocContentInput(res.doc.contentMd);
+        setLoadedDocBaseline({
+          slug: res.doc.slug,
+          title: res.doc.title,
+          contentMd: res.doc.contentMd,
+          authorBotId: res.doc.authorBotId ?? null,
+        });
+        onDocSaved(res.doc);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "保存文档失败");
+      } finally {
+        setSavingDoc(false);
+      }
+    },
+    [
+      isArchived,
+      savingDoc,
+      loadingDoc,
+      creatingNewDoc,
+      docDirty,
+      docTitleInput,
+      docSlugInput,
+      selectedDocSlug,
+      docBytes,
+      hubUrl,
+      workstreamId,
+      docContentInput,
+      onDocSaved,
+    ],
+  );
+
+  const handleShortcutSave = useCallback(() => {
+    void handleSaveDoc();
+  }, [handleSaveDoc]);
 
   async function handleDeleteDoc(docSummary: WorkstreamDocSummary) {
     const ok = await confirm({
       title: `删除按需文档「${docSummary.title}」？`,
-      description: "删除后该文档将从本事项中永久移除，不可撤销。",
-      detail: `slug: ${docSummary.slug} · ${formatByteSize(docSummary.byteSize)}`,
+      description: "删除后该文档将从本需求中永久移除，不可撤销。",
+      detail: `${docSummary.slug} · ${formatByteSize(docSummary.byteSize)}`,
       confirmLabel: "确认删除",
       variant: "danger",
     });
@@ -285,11 +327,17 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
     }
   }
 
+  const activeDocAuthor = useMemo(() => {
+    if (creatingNewDoc) return null;
+    const botId = loadedDocBaseline?.authorBotId ?? selectedDocSummary?.authorBotId;
+    return resolveDocAuthorLabel(botId, botById);
+  }, [creatingNewDoc, loadedDocBaseline?.authorBotId, selectedDocSummary?.authorBotId, botById]);
+
   return (
     <div
       style={{
         border: "1px solid var(--border-hairline)",
-        borderRadius: 12,
+        borderRadius: "var(--radius-md, 10px)",
         padding: 16,
         background: "var(--bg-surface)",
         display: "flex",
@@ -313,7 +361,7 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
       </div>
 
       <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
-        按需文档仅向会话暴露目录（slug / title / 大小），Bot 通过 <code className="mono">nous_workstream_read_doc</code> 按需读取，避免膨胀 Prompt。单篇上限 64 KB。
+        用于存放详细方案、接口约定、验收清单等长文档；参与本需求的 Bot 可协同维护并按需调阅，且自动纳入全文检索。
       </div>
 
       {/* Docs List */}
@@ -321,25 +369,26 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
         <div
           style={{
             padding: "20px 14px",
-            borderRadius: 10,
+            borderRadius: "var(--radius-md, 10px)",
             border: "1px dashed var(--border-strong)",
             textAlign: "center",
             fontSize: 12.5,
             color: "var(--text-muted)",
           }}
         >
-          暂无按需文档（可用于存放方案设计、API 契约、排查日志等大段材料）。
+          暂无按需文档（可用于存放方案设计、接口约定、排查日志等详细材料）。
         </div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
           {docs.map((doc) => {
             const isSelected = !creatingNewDoc && selectedDocSlug === doc.slug;
+            const author = resolveDocAuthorLabel(doc.authorBotId, botById);
             return (
               <div
                 key={doc.id}
                 style={{
                   border: `1px solid ${isSelected ? "var(--accent-primary)" : "var(--border-hairline)"}`,
-                  borderRadius: 9,
+                  borderRadius: "var(--radius-sm, 6px)",
                   background: isSelected ? "var(--bg-active)" : "var(--bg-subtle)",
                   padding: "8px 10px",
                   display: "flex",
@@ -362,10 +411,34 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
                     color: "var(--text-primary)",
                   }}
                 >
-                  <div style={{ fontSize: 13, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {doc.title}
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
+                    <span
+                      style={{
+                        fontSize: 13,
+                        fontWeight: 600,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {doc.title}
+                    </span>
+                    <span className={`ui-badge ${author.isBot ? "ui-badge-accent" : ""}`}>
+                      {author.isBot ? <Bot size={10} /> : <User size={10} />}
+                      <span>{author.label}</span>
+                    </span>
                   </div>
-                  <div style={{ fontSize: 11.5, color: "var(--text-muted)", display: "flex", alignItems: "center", gap: 6, marginTop: 2, flexWrap: "wrap" }}>
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      color: "var(--text-muted)",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      marginTop: 3,
+                      flexWrap: "wrap",
+                    }}
+                  >
                     <span className="mono">{doc.slug}</span>
                     <span>·</span>
                     <span className="mono">{formatByteSize(doc.byteSize)}</span>
@@ -376,11 +449,12 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
                 {!isArchived && (
                   <button
                     type="button"
-                    className="ui-btn ui-btn-danger ui-btn-xs"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
                     disabled={deletingDocSlug === doc.slug}
                     onClick={() => void handleDeleteDoc(doc)}
                     title="删除文档"
                     aria-label={`删除文档 ${doc.title}`}
+                    style={{ color: "var(--text-muted)" }}
                   >
                     <Trash2 size={12} />
                   </button>
@@ -391,7 +465,7 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
         </div>
       )}
 
-      {/* Inline Doc Editor */}
+      {/* Inline CodeMirror Doc Editor */}
       {(creatingNewDoc || selectedDocSlug) && (
         <form
           onSubmit={(e) => void handleSaveDoc(e)}
@@ -403,10 +477,18 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
             gap: 10,
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <strong style={{ fontSize: 13 }}>
-              {creatingNewDoc ? "新建按需文档" : `编辑文档：${selectedDocSlug}`}
-            </strong>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
+              <strong style={{ fontSize: 13 }}>
+                {creatingNewDoc ? "新建按需文档" : `文档：${selectedDocSlug}`}
+              </strong>
+              {activeDocAuthor && (
+                <span className={`ui-badge ${activeDocAuthor.isBot ? "ui-badge-accent" : ""}`}>
+                  {activeDocAuthor.isBot ? <Bot size={10} /> : <User size={10} />}
+                  <span>{activeDocAuthor.label}</span>
+                </span>
+              )}
+            </div>
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
               <div className="nous-segmented">
                 <button
@@ -416,7 +498,7 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
                   style={{ height: 22, padding: "0 7px", fontSize: 11 }}
                   onClick={() => setDocPreviewMode(false)}
                 >
-                  编辑
+                  <Pencil size={10} /> 编辑
                 </button>
                 <button
                   type="button"
@@ -425,7 +507,7 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
                   style={{ height: 22, padding: "0 7px", fontSize: 11 }}
                   onClick={() => setDocPreviewMode(true)}
                 >
-                  预览
+                  <Eye size={10} /> 预览
                 </button>
               </div>
               <button
@@ -440,7 +522,7 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
           </div>
 
           {loadingDoc ? (
-            <div className="nous-skeleton" style={{ height: 180 }} />
+            <div className="nous-skeleton" style={{ height: 220 }} />
           ) : (
             <>
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 160px), 1fr))", gap: 8 }}>
@@ -452,12 +534,18 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
                     placeholder="如：接口协议草案"
                     value={docTitleInput}
                     onChange={(e) => setDocTitleInput(e.target.value)}
+                    aria-invalid={!isArchived && docTitleInput.trim().length === 0}
                     required
                   />
+                  {!isArchived && docTitleInput.trim().length === 0 && (
+                    <div style={{ fontSize: 11, color: "var(--status-warn)", marginTop: 3 }}>
+                      请先填写文档标题后再保存
+                    </div>
+                  )}
                 </div>
                 <div>
                   <label style={{ display: "block", fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
-                    文档 Slug (唯一标识)
+                    文档标识（Slug）
                   </label>
                   <input
                     className="ui-input mono"
@@ -470,74 +558,74 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
               </div>
 
               <div>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 6 }}>
                   <label style={{ fontSize: 11.5, fontWeight: 600 }}>文档正文 (Markdown)</label>
-                  <span
-                    className="mono"
-                    style={{
-                      fontSize: 11.5,
-                      fontWeight: 600,
-                      color: byteMeterColor(docBytes, WORKSTREAM_DOC_MAX_BYTES),
-                    }}
-                  >
-                    {docBytes} / {WORKSTREAM_DOC_MAX_BYTES} B ({formatByteSize(docBytes)} / 64 KB)
-                  </span>
-                </div>
-                <div
-                  style={{
-                    height: 4,
-                    borderRadius: 999,
-                    background: "var(--bg-subtle)",
-                    overflow: "hidden",
-                    marginBottom: 8,
-                  }}
-                >
-                  <div
-                    style={{
-                      height: "100%",
-                      width: `${Math.min(100, Math.round((docBytes / WORKSTREAM_DOC_MAX_BYTES) * 100))}%`,
-                      background: byteMeterColor(docBytes, WORKSTREAM_DOC_MAX_BYTES),
-                    }}
-                  />
+                  {!isArchived && (
+                    <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                      {formatShortcut("S")} 保存
+                    </span>
+                  )}
                 </div>
 
-                {docPreviewMode ? (
+                <WorkstreamMarkdownEditor
+                  key={creatingNewDoc ? "__new_doc__" : selectedDocSlug ?? "__doc__"}
+                  value={docContentInput}
+                  onChange={setDocContentInput}
+                  theme={theme}
+                  readOnly={isArchived}
+                  previewMode={docPreviewMode}
+                  onPreviewModeChange={setDocPreviewMode}
+                  height={260}
+                  minPreviewHeight={180}
+                  maxPreviewHeight={380}
+                  previewEventId={`ws_doc_${selectedDocSlug ?? "new"}`}
+                  previewEmptyText="暂无文档内容。"
+                  placeholder="输入详细设计文档、需求说明、接口定义或评审清单..."
+                  onSave={handleShortcutSave}
+                />
+
+                {isNearLimit && (
                   <div
                     style={{
-                      minHeight: 180,
-                      maxHeight: 380,
-                      overflowY: "auto",
-                      padding: 12,
-                      borderRadius: 9,
-                      border: "1px solid var(--border-hairline)",
-                      background: "var(--bg-subtle)",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 5,
+                      fontSize: 11.5,
+                      color: "var(--status-warn)",
+                      marginTop: 6,
                     }}
                   >
-                    <MarkdownRenderer
-                      content={docContentInput || "*暂无内容*"}
-                      eventId={`ws_doc_${selectedDocSlug ?? "new"}`}
-                      theme={theme}
-                    />
+                    <AlertTriangle size={12} style={{ flexShrink: 0 }} />
+                    <span>篇幅接近 64 KB 上限（当前 {formatByteSize(docBytes)}）。</span>
                   </div>
-                ) : (
-                  <textarea
-                    className="ui-textarea mono"
-                    rows={10}
-                    disabled={isArchived}
-                    value={docContentInput}
-                    onChange={(e) => setDocContentInput(e.target.value)}
-                    placeholder="输入详细设计文档、需求说明、接口定义或评审清单..."
-                    style={{ fontSize: 12.5, lineHeight: 1.55, resize: "vertical" }}
-                  />
+                )}
+                {isOverLimit && (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 5,
+                      fontSize: 11.5,
+                      color: "var(--status-danger)",
+                      marginTop: 6,
+                    }}
+                  >
+                    <AlertTriangle size={12} style={{ flexShrink: 0 }} />
+                    <span>已超出 64 KB 上限（当前 {formatByteSize(docBytes)}），请精简或拆分为多篇文档。</span>
+                  </div>
                 )}
               </div>
 
               {!isArchived && (
-                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <span style={{ fontSize: 11.5, color: "var(--status-warn)" }}>
+                    {docTitleInput.trim().length === 0 ? "需填写文档标题后才可保存。" : ""}
+                  </span>
                   <button
                     type="submit"
                     className="ui-btn ui-btn-primary ui-btn-sm"
-                    disabled={savingDoc || docBytes > WORKSTREAM_DOC_MAX_BYTES || (!creatingNewDoc && !docDirty)}
+                    disabled={savingDoc || isOverLimit || docTitleInput.trim().length === 0 || (!creatingNewDoc && !docDirty)}
+                    title={docTitleInput.trim().length === 0 ? "请先填写文档标题" : `保存按需文档 (${formatShortcut("S")})`}
                   >
                     <Save size={13} />
                     <span>{savingDoc ? "保存中..." : "保存文档"}</span>
@@ -551,3 +639,4 @@ export const WorkstreamDocsPanel = memo(function WorkstreamDocsPanel({
     </div>
   );
 });
+

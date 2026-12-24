@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import {
-  existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -67,6 +66,15 @@ function safeLstat(p: string): Stats | null {
       return null;
     }
     throw err;
+  }
+}
+
+function safeStatDir(p: string): Stats | null {
+  try {
+    const st = statSync(p);
+    return st.isDirectory() ? st : null;
+  } catch {
+    return null;
   }
 }
 
@@ -295,7 +303,7 @@ export class KnowledgeRegistry {
     if (this.includeDefaultExternalSkills) {
       const defaultDir =
         this.defaultExternalSkillsDir ?? resolve(join(homedir(), ".agents", "skills"));
-      if (existsSync(defaultDir) && !seen.has(defaultDir)) {
+      if (safeStatDir(defaultDir) && !seen.has(defaultDir)) {
         seen.add(defaultDir);
         dirs.push(defaultDir);
       }
@@ -403,21 +411,55 @@ export class KnowledgeRegistry {
     }
   }
 
+  private isInsideLogicalRoot(absPath: string): boolean {
+    const rel = relative(this.rootDir, resolve(absPath));
+    return Boolean(rel && rel !== "." && !rel.startsWith("..") && !isAbsolute(rel));
+  }
+
+  private statContainedFile(absPath: string, rawPath: string): Stats | null {
+    try {
+      this.assertRealPathContained(absPath, rawPath);
+      const st = safeLstat(absPath);
+      if (!st || st.isSymbolicLink() || !st.isFile()) return null;
+      return st;
+    } catch {
+      return null;
+    }
+  }
+
+  private hasManagedGitDir(): boolean {
+    try {
+      const gitStat = safeLstat(join(this.rootDir, ".git"));
+      return gitStat !== null && !gitStat.isSymbolicLink();
+    } catch {
+      return false;
+    }
+  }
+
   public async init(opts: { soulMd?: string; invariantsMd?: string } = {}): Promise<void> {
     mkdirSync(this.rootDir, { recursive: true });
-    mkdirSync(join(this.rootDir, "global", "skills"), { recursive: true });
-    mkdirSync(join(this.rootDir, "skills"), { recursive: true });
-    mkdirSync(join(this.rootDir, "packs"), { recursive: true });
-    mkdirSync(join(this.rootDir, "bots"), { recursive: true });
+    for (const sub of ["global", "global/skills", "skills", "packs", "bots"]) {
+      const subAbs = join(this.rootDir, sub);
+      this.assertRealPathContained(subAbs, sub);
+      mkdirSync(subAbs, { recursive: true });
+    }
 
-    const isGitRepo = existsSync(join(this.rootDir, ".git"));
+    const gitStat = safeLstat(join(this.rootDir, ".git"));
+    if (gitStat?.isSymbolicLink()) {
+      throw new KnowledgeGuardError(
+        "INVALID_KNOWLEDGE_PATH",
+        'Knowledge repository ".git" cannot be a symbolic link.',
+      );
+    }
+    const isGitRepo = gitStat !== null;
     if (!isGitRepo) {
       await this.runKnowledgeGit(["init", "-b", "main"]);
     }
 
     const toStage: string[] = [];
     const soulPath = join(this.rootDir, "SOUL.md");
-    if (!existsSync(soulPath)) {
+    this.assertRealPathContained(soulPath, "SOUL.md");
+    if (safeLstat(soulPath) === null) {
       const content = opts.soulMd ?? DEFAULT_SOUL_MD;
       assertNoSecrets(content);
       writeFileSync(soulPath, content, "utf-8");
@@ -426,12 +468,16 @@ export class KnowledgeRegistry {
 
     const legacyInvPath = join(this.rootDir, "INVARIANTS.md");
     const globalInvPath = join(this.rootDir, "global", "INVARIANTS.md");
-    if (!existsSync(globalInvPath) && !existsSync(legacyInvPath)) {
+    this.assertRealPathContained(globalInvPath, "global/INVARIANTS.md");
+    this.assertRealPathContained(legacyInvPath, "INVARIANTS.md");
+    const hasGlobalInv = safeLstat(globalInvPath) !== null;
+    const hasLegacyInv = safeLstat(legacyInvPath) !== null;
+    if (!hasGlobalInv && !hasLegacyInv) {
       const content = opts.invariantsMd ?? DEFAULT_INVARIANTS_MD;
       parseAndValidateInvariants(content);
       writeFileSync(globalInvPath, content, "utf-8");
       toStage.push("global/INVARIANTS.md");
-    } else if (!existsSync(globalInvPath) && existsSync(legacyInvPath)) {
+    } else if (!hasGlobalInv && hasLegacyInv) {
       // Keep legacy INVARIANTS.md untouched for backward compatibility; readGlobalInvariants reads either
       if (!isGitRepo) toStage.push("INVARIANTS.md");
     }
@@ -473,20 +519,28 @@ export class KnowledgeRegistry {
     slug: string,
     opts: { soulMd?: string; invariantsMd?: string } = {},
   ): string {
-    const botDir = this.getBotKnowledgeDir(slug);
-    mkdirSync(join(botDir, "skills"), { recursive: true });
+    const safeSlug = assertSafeBotSlug(slug);
+    const botDir = this.resolveSafeBotDir(safeSlug);
+    const skillsDir = join(botDir, "skills");
+    this.assertRealPathContained(botDir, `bots/${safeSlug}`);
+    this.assertRealPathContained(skillsDir, `bots/${safeSlug}/skills`);
+    mkdirSync(skillsDir, { recursive: true });
     if (opts.soulMd !== undefined) {
       assertNoSecrets(opts.soulMd);
+      const soulPath = join(botDir, "SOUL.md");
+      this.assertRealPathContained(soulPath, `bots/${safeSlug}/SOUL.md`);
       writeFileSync(
-        join(botDir, "SOUL.md"),
+        soulPath,
         opts.soulMd.endsWith("\n") ? opts.soulMd : `${opts.soulMd}\n`,
         "utf-8",
       );
     }
     if (opts.invariantsMd !== undefined) {
       parseAndValidateInvariants(opts.invariantsMd);
+      const invPath = join(botDir, "INVARIANTS.md");
+      this.assertRealPathContained(invPath, `bots/${safeSlug}/INVARIANTS.md`);
       writeFileSync(
-        join(botDir, "INVARIANTS.md"),
+        invPath,
         opts.invariantsMd.endsWith("\n") ? opts.invariantsMd : `${opts.invariantsMd}\n`,
         "utf-8",
       );
@@ -496,19 +550,35 @@ export class KnowledgeRegistry {
 
   public writeSkillPack(packName: string, skills: string[]): string {
     const safePack = toBotSlug(packName);
+    const packRel = `packs/${safePack}.json`;
     const packPath = join(this.rootDir, "packs", `${safePack}.json`);
+    this.assertRealPathContained(packPath, packRel);
     mkdirSync(dirname(packPath), { recursive: true });
+    this.assertRealPathContained(packPath, packRel);
     writeFileSync(packPath, `${JSON.stringify({ name: safePack, skills }, null, 2)}\n`, "utf-8");
     return packPath;
   }
 
   public readSkillPack(packName: string): string[] {
-    const candidates = [
-      join(this.rootDir, "packs", `${packName}.json`),
-      join(this.rootDir, "packs", `${toBotSlug(packName)}.json`),
-    ];
-    for (const p of candidates) {
-      if (!existsSync(p)) continue;
+    const packsRoot = resolve(this.rootDir, "packs");
+    const slugPack = toBotSlug(packName);
+    const rawNames = [packName, slugPack];
+    const seen = new Set<string>();
+    for (const candidateName of rawNames) {
+      if (
+        !candidateName ||
+        candidateName.includes("/") ||
+        candidateName.includes("\\") ||
+        candidateName.includes("..") ||
+        candidateName.includes("\0")
+      ) {
+        continue;
+      }
+      const p = resolve(packsRoot, `${candidateName}.json`);
+      if (seen.has(p)) continue;
+      seen.add(p);
+      const st = this.statContainedFile(p, `packs/${candidateName}.json`);
+      if (!st) continue;
       try {
         const parsed = JSON.parse(readFileSync(p, "utf-8")) as unknown;
         if (Array.isArray(parsed)) {
@@ -543,21 +613,48 @@ export class KnowledgeRegistry {
   public readSoul(target?: BotKnowledgeTarget): string {
     for (const dir of this.resolveBotDirs(target)) {
       const p = join(dir, "SOUL.md");
-      if (existsSync(p)) {
-        const content = readFileSync(p, "utf-8");
-        assertNoSecrets(content);
-        return content;
+      if (this.isInsideLogicalRoot(p)) {
+        this.assertRealPathContained(p, relative(this.rootDir, p).replaceAll("\\", "/"));
+        const st = safeLstat(p);
+        if (st?.isFile()) {
+          const content = readFileSync(p, "utf-8");
+          assertNoSecrets(content);
+          return content;
+        }
+      } else {
+        const st = safeLstat(p);
+        if (st && !st.isSymbolicLink() && st.isFile()) {
+          const content = readFileSync(p, "utf-8");
+          assertNoSecrets(content);
+          return content;
+        }
       }
     }
     const rootSoul = join(this.rootDir, "SOUL.md");
-    return existsSync(rootSoul) ? readFileSync(rootSoul, "utf-8") : DEFAULT_SOUL_MD;
+    this.assertRealPathContained(rootSoul, "SOUL.md");
+    const rootSoulStat = safeLstat(rootSoul);
+    return rootSoulStat?.isFile() ? readFileSync(rootSoul, "utf-8") : DEFAULT_SOUL_MD;
   }
 
   private globalInvariantsPath(): string {
-    const layered = join(this.rootDir, "global", "INVARIANTS.md");
-    if (existsSync(layered)) return layered;
+    const globalDir = join(this.rootDir, "global");
+    const layered = join(globalDir, "INVARIANTS.md");
+    try {
+      if (safeLstat(globalDir)?.isSymbolicLink()) return layered;
+    } catch {
+      return layered;
+    }
+    try {
+      if (safeLstat(layered) !== null) return layered;
+    } catch {
+      return layered;
+    }
     const legacy = join(this.rootDir, "INVARIANTS.md");
-    if (existsSync(legacy)) return legacy;
+    try {
+      if (safeLstat(legacy) !== null) return legacy;
+    } catch {
+      return legacy;
+    }
     return layered;
   }
 
@@ -567,15 +664,30 @@ export class KnowledgeRegistry {
     byteSize: number;
   } {
     const globalPath = this.globalInvariantsPath();
-    const globalMd = existsSync(globalPath) ? readFileSync(globalPath, "utf-8") : DEFAULT_INVARIANTS_MD;
+    const globalRel = globalPath.endsWith(join("global", "INVARIANTS.md"))
+      ? "global/INVARIANTS.md"
+      : "INVARIANTS.md";
+    this.assertRealPathContained(globalPath, globalRel);
+    const globalStat = safeLstat(globalPath);
+    const globalMd = globalStat?.isFile() ? readFileSync(globalPath, "utf-8") : DEFAULT_INVARIANTS_MD;
     const globalParsed = parseAndValidateInvariants(globalMd);
 
     let botEntries: InvariantEntry[] = [];
     for (const dir of this.resolveBotDirs(target)) {
       const p = join(dir, "INVARIANTS.md");
-      if (existsSync(p)) {
-        botEntries = parseAndValidateInvariants(readFileSync(p, "utf-8")).entries;
-        break;
+      if (this.isInsideLogicalRoot(p)) {
+        this.assertRealPathContained(p, relative(this.rootDir, p).replaceAll("\\", "/"));
+        const st = safeLstat(p);
+        if (st?.isFile()) {
+          botEntries = parseAndValidateInvariants(readFileSync(p, "utf-8")).entries;
+          break;
+        }
+      } else {
+        const st = safeLstat(p);
+        if (st && !st.isSymbolicLink() && st.isFile()) {
+          botEntries = parseAndValidateInvariants(readFileSync(p, "utf-8")).entries;
+          break;
+        }
       }
     }
 
@@ -799,23 +911,29 @@ export class KnowledgeRegistry {
         const safeSlug = assertSafeBotSlug(opts.targetBotSlug);
         const botDir = this.resolveSafeBotDir(safeSlug);
         const botInvPath = join(botDir, "INVARIANTS.md");
-        const existing = existsSync(botInvPath) ? readFileSync(botInvPath, "utf-8") : "# INVARIANTS\n\n";
-        const merged = mergeInvariantSnippet(existing, draft.contentMd, opts.removeInvariantIds);
         relativePath = `bots/${safeSlug}/INVARIANTS.md`;
         filePath = botInvPath;
+        this.assertRealPathContained(filePath, relativePath);
+        const existingStat = safeLstat(botInvPath);
+        const existing = existingStat?.isFile() ? readFileSync(botInvPath, "utf-8") : "# INVARIANTS\n\n";
+        const merged = mergeInvariantSnippet(existing, draft.contentMd, opts.removeInvariantIds);
         mkdirSync(dirname(filePath), { recursive: true });
+        this.assertRealPathContained(filePath, relativePath);
         writeFileSync(filePath, merged.markdown, "utf-8");
       } else {
         const targetInvPath = this.globalInvariantsPath();
-        const existing = existsSync(targetInvPath)
-          ? readFileSync(targetInvPath, "utf-8")
-          : DEFAULT_INVARIANTS_MD;
-        const merged = mergeInvariantSnippet(existing, draft.contentMd, opts.removeInvariantIds);
         relativePath = targetInvPath.endsWith(join("global", "INVARIANTS.md"))
           ? "global/INVARIANTS.md"
           : "INVARIANTS.md";
         filePath = targetInvPath;
+        this.assertRealPathContained(filePath, relativePath);
+        const existingStat = safeLstat(targetInvPath);
+        const existing = existingStat?.isFile()
+          ? readFileSync(targetInvPath, "utf-8")
+          : DEFAULT_INVARIANTS_MD;
+        const merged = mergeInvariantSnippet(existing, draft.contentMd, opts.removeInvariantIds);
         mkdirSync(dirname(filePath), { recursive: true });
+        this.assertRealPathContained(filePath, relativePath);
         writeFileSync(filePath, merged.markdown, "utf-8");
       }
       filesToStage.push(relativePath);
@@ -830,7 +948,9 @@ export class KnowledgeRegistry {
         relativePath = `global/skills/${parsed.name}/SKILL.md`;
         filePath = join(this.rootDir, "global", "skills", parsed.name, "SKILL.md");
       }
+      this.assertRealPathContained(filePath, relativePath);
       mkdirSync(dirname(filePath), { recursive: true });
+      this.assertRealPathContained(filePath, relativePath);
       writeFileSync(
         filePath,
         draft.contentMd.endsWith("\n") ? draft.contentMd : `${draft.contentMd}\n`,
@@ -841,16 +961,24 @@ export class KnowledgeRegistry {
       botBlueprint = parseBotBlueprintDraft(draft);
       const safeSlug = assertSafeBotSlug(botBlueprint.slug);
       const botDir = this.resolveSafeBotDir(safeSlug);
-      mkdirSync(join(botDir, "skills"), { recursive: true });
       relativePath = `bots/${safeSlug}/SOUL.md`;
       filePath = join(botDir, "SOUL.md");
+      this.assertRealPathContained(join(botDir, "skills"), `bots/${safeSlug}/skills`);
+      this.assertRealPathContained(filePath, relativePath);
+      if (botBlueprint.invariantsMd) {
+        parseAndValidateInvariants(botBlueprint.invariantsMd);
+        this.assertRealPathContained(join(botDir, "INVARIANTS.md"), `bots/${safeSlug}/INVARIANTS.md`);
+      }
+      mkdirSync(join(botDir, "skills"), { recursive: true });
+      this.assertRealPathContained(filePath, relativePath);
       writeFileSync(filePath, botBlueprint.soulMd, "utf-8");
       filesToStage.push(relativePath);
 
       if (botBlueprint.invariantsMd) {
-        parseAndValidateInvariants(botBlueprint.invariantsMd);
         const botInvRel = `bots/${safeSlug}/INVARIANTS.md`;
-        writeFileSync(join(botDir, "INVARIANTS.md"), botBlueprint.invariantsMd, "utf-8");
+        const botInvAbs = join(botDir, "INVARIANTS.md");
+        this.assertRealPathContained(botInvAbs, botInvRel);
+        writeFileSync(botInvAbs, botBlueprint.invariantsMd, "utf-8");
         filesToStage.push(botInvRel);
       }
     }
@@ -993,7 +1121,19 @@ export class KnowledgeRegistry {
   }
 
   private collectSkillFiles(baseDir: string, relPrefix: string, scope: KnowledgeFileScope): KnowledgeFileNode[] {
-    if (!existsSync(baseDir)) return [];
+    try {
+      this.assertRealPathContained(baseDir, relPrefix);
+    } catch {
+      return [];
+    }
+    let baseStat: Stats | null;
+    try {
+      baseStat = safeLstat(baseDir);
+    } catch {
+      return [];
+    }
+    if (!baseStat || baseStat.isSymbolicLink() || !baseStat.isDirectory()) return [];
+
     let realRoot: string;
     let realBaseDir: string;
     try {
@@ -1023,26 +1163,46 @@ export class KnowledgeRegistry {
       if (entry.name.startsWith(".")) continue;
       if (!SAFE_BOT_SLUG_RE.test(entry.name)) continue;
       const skillDir = join(realBaseDir, entry.name);
+      let skillDirLstat: Stats | null;
+      try {
+        skillDirLstat = safeLstat(skillDir);
+      } catch {
+        continue;
+      }
+      if (!skillDirLstat) continue;
+
       let realSkillDir: string | null;
-      if (!entry.isSymbolicLink() && entry.isDirectory()) {
+      if (!skillDirLstat.isSymbolicLink() && skillDirLstat.isDirectory()) {
         realSkillDir = skillDir;
-      } else if (!entry.isSymbolicLink() && entry.isFile()) {
+      } else if (!skillDirLstat.isSymbolicLink()) {
         continue;
       } else {
         realSkillDir = isInside(realBaseDir, skillDir);
         if (!realSkillDir) continue;
         try {
-          if (!statSync(realSkillDir).isDirectory()) continue;
+          if (!safeLstat(realSkillDir)?.isDirectory()) continue;
         } catch {
           continue;
         }
       }
+
       const skillMd = join(realSkillDir, "SKILL.md");
-      const realSkillMd = isInside(realSkillDir, skillMd);
+      let skillMdLstat: Stats | null;
+      try {
+        skillMdLstat = safeLstat(skillMd);
+      } catch {
+        skillMdLstat = null;
+      }
+      const realSkillMd =
+        skillMdLstat && !skillMdLstat.isSymbolicLink() && skillMdLstat.isFile()
+          ? skillMd
+          : skillMdLstat?.isSymbolicLink()
+            ? isInside(realSkillDir, skillMd)
+            : null;
       if (realSkillMd) {
         try {
-          const st = statSync(realSkillMd);
-          if (st.isFile()) {
+          const st = safeLstat(realSkillMd);
+          if (st?.isFile()) {
             nodes.push({
               path: `${relPrefix}/${entry.name}/SKILL.md`,
               name: `${entry.name}/SKILL.md`,
@@ -1058,24 +1218,50 @@ export class KnowledgeRegistry {
           // ignore
         }
       }
+
       const refsDir = join(realSkillDir, "references");
-      const realRefsDir = isInside(realSkillDir, refsDir);
+      let refsDirLstat: Stats | null;
+      try {
+        refsDirLstat = safeLstat(refsDir);
+      } catch {
+        refsDirLstat = null;
+      }
+      const realRefsDir =
+        refsDirLstat && !refsDirLstat.isSymbolicLink() && refsDirLstat.isDirectory()
+          ? refsDir
+          : refsDirLstat?.isSymbolicLink()
+            ? isInside(realSkillDir, refsDir)
+            : null;
       if (realRefsDir) {
+        let realRefsStat: Stats | null;
+        try {
+          realRefsStat = safeLstat(realRefsDir);
+        } catch {
+          realRefsStat = null;
+        }
+        if (!realRefsStat?.isDirectory()) continue;
         for (const refEnt of readdirSync(realRefsDir, { withFileTypes: true })) {
           if (refEnt.name.startsWith(".") || !refEnt.name.endsWith(".md")) continue;
           const refPath = join(realRefsDir, refEnt.name);
+          let refLstat: Stats | null;
+          try {
+            refLstat = safeLstat(refPath);
+          } catch {
+            continue;
+          }
+          if (!refLstat) continue;
           let realRefPath: string | null;
-          if (!refEnt.isSymbolicLink() && refEnt.isFile()) {
+          if (!refLstat.isSymbolicLink() && refLstat.isFile()) {
             realRefPath = refPath;
-          } else if (!refEnt.isSymbolicLink() && refEnt.isDirectory()) {
+          } else if (!refLstat.isSymbolicLink()) {
             continue;
           } else {
             realRefPath = isInside(realRefsDir, refPath);
           }
           if (!realRefPath) continue;
           try {
-            const st = statSync(realRefPath);
-            if (!st.isFile()) continue;
+            const st = safeLstat(realRefPath);
+            if (!st?.isFile()) continue;
             nodes.push({
               path: `${relPrefix}/${entry.name}/references/${refEnt.name}`,
               name: `${entry.name}/references/${refEnt.name}`,
@@ -1098,11 +1284,19 @@ export class KnowledgeRegistry {
   private collectExternalSkillNodes(): KnowledgeFileNode[] {
     const byName = new Map<string, KnowledgeFileNode>();
     for (const extDir of this.resolveExternalSkillDirs()) {
-      if (!existsSync(extDir)) continue;
+      if (!safeStatDir(extDir)) continue;
       for (const entry of listSkillsInDir(extDir, "external", "external")) {
         if (!SKILL_SLUG_REGEX.test(entry.name) || byName.has(entry.name)) continue;
         const loaded = loadSkillFromDir(extDir, entry.name, "external");
-        const byteSize = loaded && existsSync(loaded.skillFile) ? statSync(loaded.skillFile).size : undefined;
+        let byteSize: number | undefined;
+        if (loaded) {
+          try {
+            const st = safeLstat(loaded.skillFile);
+            if (st?.isFile()) byteSize = st.size;
+          } catch {
+            // ignore stat errors on external file
+          }
+        }
         byName.set(entry.name, {
           path: `external/${entry.name}/SKILL.md`,
           name: `${entry.name}/SKILL.md`,
@@ -1119,8 +1313,9 @@ export class KnowledgeRegistry {
     return [...byName.values()].sort((a, b) => a.path.localeCompare(b.path));
   }
 
-  private computeInvariantsBudget(absPath: string): InvariantsBudget {
-    if (!existsSync(absPath)) {
+  private computeInvariantsBudget(absPath: string, rawPath: string): InvariantsBudget {
+    const st = this.statContainedFile(absPath, rawPath);
+    if (!st) {
       return {
         lineCount: 0,
         maxLines: MAX_INVARIANTS_COUNT,
@@ -1155,34 +1350,38 @@ export class KnowledgeRegistry {
     const botSlug = this.resolveTargetSlug(target);
     const files: KnowledgeFileNode[] = [];
     let botInvAbs: string | null = null;
+    let botInvRel: string | null = null;
 
     if (botSlug) {
       const botDir = this.resolveSafeBotDir(botSlug);
+      const soulRel = `bots/${botSlug}/SOUL.md`;
       const soulPath = join(botDir, "SOUL.md");
-      const soulExists = existsSync(soulPath);
+      const soulStat = this.statContainedFile(soulPath, soulRel);
       files.push({
-        path: `bots/${botSlug}/SOUL.md`,
+        path: soulRel,
         name: "SOUL.md",
         kind: "soul",
         scope: "bot",
-        exists: soulExists,
+        exists: soulStat !== null,
         editable: true,
         deletable: false,
-        ...(soulExists ? { byteSize: statSync(soulPath).size } : {}),
+        ...(soulStat ? { byteSize: soulStat.size } : {}),
       });
 
+      const invRel = `bots/${botSlug}/INVARIANTS.md`;
       const invPath = join(botDir, "INVARIANTS.md");
       botInvAbs = invPath;
-      const invExists = existsSync(invPath);
+      botInvRel = invRel;
+      const invStat = this.statContainedFile(invPath, invRel);
       files.push({
-        path: `bots/${botSlug}/INVARIANTS.md`,
+        path: invRel,
         name: "INVARIANTS.md",
         kind: "invariants",
         scope: "bot",
-        exists: invExists,
+        exists: invStat !== null,
         editable: true,
         deletable: false,
-        ...(invExists ? { byteSize: statSync(invPath).size } : {}),
+        ...(invStat ? { byteSize: invStat.size } : {}),
       });
 
       files.push(...this.collectSkillFiles(join(botDir, "skills"), `bots/${botSlug}/skills`, "bot"));
@@ -1193,24 +1392,27 @@ export class KnowledgeRegistry {
     const globalInvRel = globalInvAbs.endsWith(join("global", "INVARIANTS.md"))
       ? "global/INVARIANTS.md"
       : "INVARIANTS.md";
-    const globalInvExists = existsSync(globalInvAbs);
+    const globalInvStat = this.statContainedFile(globalInvAbs, globalInvRel);
     globalFiles.push({
       path: globalInvRel,
       name: globalInvRel,
       kind: "invariants",
       scope: "global",
-      exists: globalInvExists,
+      exists: globalInvStat !== null,
       editable: true,
       deletable: false,
-      ...(globalInvExists ? { byteSize: statSync(globalInvAbs).size } : {}),
+      ...(globalInvStat ? { byteSize: globalInvStat.size } : {}),
     });
     globalFiles.push(
       ...this.collectSkillFiles(join(this.rootDir, "global", "skills"), "global/skills", "global"),
     );
 
     const externalSkills = this.collectExternalSkillNodes();
-    const globalInvariantsBudget = this.computeInvariantsBudget(globalInvAbs);
-    const invariantsBudget = botInvAbs ? this.computeInvariantsBudget(botInvAbs) : globalInvariantsBudget;
+    const globalInvariantsBudget = this.computeInvariantsBudget(globalInvAbs, globalInvRel);
+    const invariantsBudget =
+      botInvAbs && botInvRel
+        ? this.computeInvariantsBudget(botInvAbs, botInvRel)
+        : globalInvariantsBudget;
 
     return {
       ...(botSlug ? { botSlug } : {}),
@@ -1223,7 +1425,7 @@ export class KnowledgeRegistry {
   }
 
   private async logFileCommits(relPath: string, limit = 5): Promise<KnowledgeCommitSummary[]> {
-    if (!existsSync(join(this.rootDir, ".git"))) return [];
+    if (!this.hasManagedGitDir()) return [];
     try {
       const { stdout } = await this.runKnowledgeGit([
         "log",
@@ -1274,7 +1476,8 @@ export class KnowledgeRegistry {
 
     const resolved = this.normalizeAndValidateKnowledgePath(rawPath, opts?.target);
     this.assertRealPathContained(resolved.absPath, rawPath);
-    const exists = existsSync(resolved.absPath);
+    const fileStat = safeLstat(resolved.absPath);
+    const exists = fileStat !== null && fileStat.isFile();
     let content = "";
     if (exists) {
       content = readFileSync(resolved.absPath, "utf-8");
@@ -1329,7 +1532,7 @@ export class KnowledgeRegistry {
     this.assertRealPathContained(resolved.absPath, rawPath);
     writeFileSync(resolved.absPath, normalizedContent, "utf-8");
 
-    if (!existsSync(join(this.rootDir, ".git"))) {
+    if (!this.hasManagedGitDir()) {
       await this.init();
     }
 
@@ -1377,7 +1580,8 @@ export class KnowledgeRegistry {
         `Deleting global knowledge file "${resolved.relPath}" requires explicit confirmation (confirmGlobal: true).`,
       );
     }
-    if (!existsSync(resolved.absPath)) {
+    const fileStat = safeLstat(resolved.absPath);
+    if (!fileStat || !fileStat.isFile()) {
       throw new KnowledgeGuardError(
         "KNOWLEDGE_FILE_NOT_FOUND",
         `Knowledge file not found: "${resolved.relPath}"`,
@@ -1388,7 +1592,13 @@ export class KnowledgeRegistry {
     // Prune empty skill parent directory if empty
     const parent = dirname(resolved.absPath);
     try {
-      if (existsSync(parent) && readdirSync(parent).length === 0) {
+      const parentStat = safeLstat(parent);
+      if (
+        parentStat &&
+        !parentStat.isSymbolicLink() &&
+        parentStat.isDirectory() &&
+        readdirSync(parent).length === 0
+      ) {
         rmSync(parent, { recursive: true, force: true });
       }
     } catch {

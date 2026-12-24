@@ -2,7 +2,14 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DiffFile } from "@git-diff-view/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+vi.hoisted(() => {
+  // `@xterm/addon-fit` UMD bundle references `self` at module evaluation time (browser global missing in Node Vitest).
+  if (typeof globalThis.self === "undefined") {
+    (globalThis as unknown as Record<string, unknown>).self = globalThis;
+  }
+});
 import {
   authenticateHubSession,
   classifyWorktreeHealth,
@@ -27,6 +34,7 @@ import {
   WORKSTREAM_CLOSURE_MAX_BYTES,
   WORKSTREAM_DOC_MAX_BYTES,
   WORKSTREAM_DOC_SLUG_RE,
+  type SessionSummary,
   type WorkstreamWorktreeHealth,
 } from "./lib/api.js";
 import {
@@ -53,11 +61,25 @@ import {
   formatShortcut,
   inspectorShortcutLabel,
 } from "./lib/platform.js";
+import {
+  computeContextWaterLevel,
+  extractQuickReplyOptions,
+} from "./lib/rollover-chains.js";
 import { saveHubCredential, setAutostartEnabled } from "./lib/tauri-bridge.js";
 import { SKILL_SLUG_RE } from "./components/BotKnowledgeEditor.js";
 import { parseHighlightedSnippetSegments } from "./components/CommandPalette.js";
 import { ConfirmQueueController } from "./components/ConfirmDialog.js";
+import {
+  evaluateLiveRolloverEvent,
+  extractBodyHeartbeats,
+  filterDelegationChildSessions,
+  groupChildReportsForTurn,
+  highlightApprovalCommandLines,
+  resolveSessionPropSyncAction,
+  shouldReloadConversationEvents,
+} from "./components/ConversationStage.js";
 import { shouldAutoCollapseDiffFile } from "./components/DiffViewerPanel.js";
+import { resolveTraceAbortRecovery } from "./components/RightInspector.js";
 import {
   isNewerSemver,
   scheduleStartupUpdateCheck,
@@ -69,18 +91,35 @@ import {
   parseMaxDelegationDepth,
   parseTokenBudgetPerRoot,
 } from "./views/BotHubView.js";
+import {
+  filterObservatoryRecentRuns,
+  OBSERVATORY_CATEGORY_META,
+  OBSERVATORY_TIME_RANGES,
+} from "./views/ObservatoryView.js";
+import {
+  classifyDurableWsEvent,
+  hashToRoute,
+  nextWsReconnectDelayMs,
+  resolveLogicalLaneKey,
+  retainLiveRolloverOnRouteChange,
+  routeToHash,
+  WS_BACKOFF_BASE_MS,
+  WS_BACKOFF_MAX_MS,
+  type LiveRolloverEvent,
+  type MainRoute,
+} from "./App.js";
 
 describe("@nous/web cockpit utilities", () => {
   it("compares SemVer release tags accurately for updater notifications", () => {
-    expect(WEB_APP_VERSION).toBe("0.7.1");
-    expect(isNewerSemver("v0.7.2", "0.7.1")).toBe(true);
-    expect(isNewerSemver("0.8.0", "0.7.1")).toBe(true);
+    expect(WEB_APP_VERSION).toBe("0.7.2");
+    expect(isNewerSemver("v0.7.3", "0.7.2")).toBe(true);
+    expect(isNewerSemver("0.8.0", "0.7.2")).toBe(true);
     expect(isNewerSemver("1.0.0", "0.9.9")).toBe(true);
-    expect(isNewerSemver("v0.7.1", "0.7.1")).toBe(false);
-    expect(isNewerSemver("0.7.0", "0.7.1")).toBe(false);
-    expect(isNewerSemver("0.7.1", "0.7.1-rc.1")).toBe(true);
-    expect(isNewerSemver("0.7.1-rc.1", "0.7.1")).toBe(false);
-    expect(isNewerSemver("not-a-version", "0.7.1")).toBe(false);
+    expect(isNewerSemver("v0.7.2", "0.7.2")).toBe(false);
+    expect(isNewerSemver("0.7.1", "0.7.2")).toBe(false);
+    expect(isNewerSemver("0.7.2", "0.7.2-rc.1")).toBe(true);
+    expect(isNewerSemver("0.7.2-rc.1", "0.7.2")).toBe(false);
+    expect(isNewerSemver("not-a-version", "0.7.2")).toBe(false);
   });
 
   it("PR #15 P2-3: coalesces burst WS durable refreshes via createDebouncedScheduler", async () => {
@@ -1347,13 +1386,13 @@ describe("@nous/web cockpit utilities", () => {
     ]);
   });
 
-  it("PR #19 FE-NEW-P1-5: ConnectHubScreen uses in-flow drag strip (no fixed overlay) and all 7 non-chat views include drag regions", () => {
+  it("PR #19 FE-NEW-P1-5: ConnectHubScreen uses in-flow drag strip (no fixed overlay) and all 7 non-chat views use macDragRegionProps", () => {
     const srcRoot = dirname(fileURLToPath(import.meta.url));
     const connectSrc = readFileSync(join(srcRoot, "components", "ConnectHubScreen.tsx"), "utf8");
     expect(connectSrc).not.toContain('position: "fixed"');
     expect(connectSrc).toContain('flexDirection: "column"');
     expect(connectSrc).toContain('margin: "auto"');
-    expect(connectSrc).toContain("data-tauri-drag-region");
+    expect(connectSrc).toContain("macDragRegionProps");
 
     const sevenViews = [
       "NeedsYouView.tsx",
@@ -1366,9 +1405,7 @@ describe("@nous/web cockpit utilities", () => {
     ];
     for (const viewFile of sevenViews) {
       const content = readFileSync(join(srcRoot, "views", viewFile), "utf8");
-      expect(content, `${viewFile} should contain data-tauri-drag-region`).toContain(
-        "data-tauri-drag-region",
-      );
+      expect(content, `${viewFile} should use macDragRegionProps`).toContain("macDragRegionProps");
     }
   });
 
@@ -1457,6 +1494,879 @@ describe("@nous/web cockpit utilities", () => {
       toRef: "refs/agentos/checkpoints/s1/turn/2",
     });
   });
+
+  // =========================================================================
+  // v0.7.2 Wave 4 App Integration & Hardening Regression Tests
+  // =========================================================================
+
+  it("v0.7.2 PR-B-2 / PR-C-1: routeToHash and hashToRoute round-trip all cockpit routes and reject invalid hashes", () => {
+    const cases: Array<{ route: MainRoute; hash: string }> = [
+      { route: { kind: "inbox" }, hash: "#/needs-you" },
+      { route: { kind: "workstreams" }, hash: "#/workstreams" },
+      { route: { kind: "workstream", workstreamId: "ws_alpha_1" }, hash: "#/workstreams/ws_alpha_1" },
+      {
+        route: { kind: "workstream", workstreamId: "ws/with spaces & 需求" },
+        hash: "#/workstreams/ws%2Fwith%20spaces%20%26%20%E9%9C%80%E6%B1%82",
+      },
+      { route: { kind: "session", sessionId: "sess_12345" }, hash: "#/session/sess_12345" },
+      { route: { kind: "bot", botId: "bot_dev" }, hash: "#/bot/bot_dev" },
+      { route: { kind: "bot", botId: "bot_dev", subTab: "knowledge" }, hash: "#/bot/bot_dev?tab=knowledge" },
+      { route: { kind: "bot", botId: "bot_dev", subTab: "cron" }, hash: "#/bot/bot_dev?tab=cron" },
+      { route: { kind: "bot", botId: "bot_dev", subTab: "settings" }, hash: "#/bot/bot_dev?tab=settings" },
+      { route: { kind: "project", projectId: "proj_main" }, hash: "#/project/proj_main" },
+      { route: { kind: "nodes" }, hash: "#/nodes" },
+      { route: { kind: "browser" }, hash: "#/browser" },
+      { route: { kind: "observatory" }, hash: "#/observatory" },
+      { route: { kind: "settings" }, hash: "#/settings" },
+    ];
+
+    for (const { route, hash } of cases) {
+      expect(routeToHash(route)).toBe(hash);
+      expect(hashToRoute(hash)).toEqual(route);
+    }
+
+    // Default bot chats subTab serializes concisely without redundant query param
+    expect(routeToHash({ kind: "bot", botId: "bot_dev", subTab: "chats" })).toBe("#/bot/bot_dev");
+    // Tolerates trailing slashes & legacy #/inbox alias
+    expect(hashToRoute("#/nodes/")).toEqual({ kind: "nodes" });
+    expect(hashToRoute("#/workstreams/")).toEqual({ kind: "workstreams" });
+    expect(hashToRoute("#/inbox")).toEqual({ kind: "inbox" });
+    // Ignores unknown bot subTab query safely
+    expect(hashToRoute("#/bot/bot_dev?tab=unknown")).toEqual({ kind: "bot", botId: "bot_dev" });
+
+    // Rejects empty, unknown, missing-id, or malformed percent-encoded hashes
+    expect(hashToRoute("")).toBeNull();
+    expect(hashToRoute("#")).toBeNull();
+    expect(hashToRoute("#/")).toBeNull();
+    expect(hashToRoute("#/unknown")).toBeNull();
+    expect(hashToRoute("#/session/")).toBeNull();
+    expect(hashToRoute("#/bot/")).toBeNull();
+    expect(hashToRoute("#/project/")).toBeNull();
+    expect(hashToRoute("#/session/%E0%A4%A")).toBeNull();
+    expect(hashToRoute("#/a/b/c")).toBeNull();
+    expect(hashToRoute("plain-string")).toBeNull();
+  });
+
+  it("v0.7.2 PR-A-P0-8: nextWsReconnectDelayMs enforces capped exponential backoff (1s -> 2s -> 4s -> 8s -> 15s)", () => {
+    expect(WS_BACKOFF_BASE_MS).toBe(1000);
+    expect(WS_BACKOFF_MAX_MS).toBe(15000);
+    expect(nextWsReconnectDelayMs(0)).toBe(1000);
+    expect(nextWsReconnectDelayMs(1)).toBe(2000);
+    expect(nextWsReconnectDelayMs(2)).toBe(4000);
+    expect(nextWsReconnectDelayMs(3)).toBe(8000);
+    expect(nextWsReconnectDelayMs(4)).toBe(15000);
+    expect(nextWsReconnectDelayMs(8)).toBe(15000);
+    // Negative / non-finite attempts clamp safely to base delay
+    expect(nextWsReconnectDelayMs(-3)).toBe(1000);
+    expect(nextWsReconnectDelayMs(Number.NaN)).toBe(1000);
+  });
+
+  it("v0.7.2 PR-A-P0-6 / PR-C-7: enforces ZERO hardcoded 钥匙串, ZERO hardcoded data-tauri-drag-region=\"\", and macDragRegionProps adoption across apps/web/src", () => {
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const walk = (dir: string): string[] => {
+      const files: string[] = [];
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          files.push(...walk(full));
+        } else if (/\.(?:ts|tsx)$/.test(entry.name) && !entry.name.endsWith(".test.ts")) {
+          files.push(full);
+        }
+      }
+      return files;
+    };
+
+    const hardcodedKeychainViolations: string[] = [];
+    const hardcodedDragRegionViolations: string[] = [];
+    const nativeDialogViolations: string[] = [];
+    const nativeDialogRe = /\bwindow\.(?:confirm|alert|prompt)\s*\(/;
+    const hardcodedDragAttrRe = /data-tauri-drag-region\s*=\s*(?:""|\{)/;
+
+    for (const file of walk(srcRoot)) {
+      const rel = file.slice(srcRoot.length + 1).replace(/\\/g, "/");
+      const raw = readFileSync(file, "utf8");
+      const stripped = raw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+
+      if (nativeDialogRe.test(stripped)) {
+        nativeDialogViolations.push(rel);
+      }
+      if (rel !== "lib/platform.ts" && stripped.includes("钥匙串")) {
+        hardcodedKeychainViolations.push(rel);
+      }
+      if (rel !== "lib/platform.ts" && hardcodedDragAttrRe.test(stripped)) {
+        hardcodedDragRegionViolations.push(rel);
+      }
+    }
+
+    expect(nativeDialogViolations).toEqual([]);
+    expect(hardcodedKeychainViolations).toEqual([]);
+    expect(hardcodedDragRegionViolations).toEqual([]);
+
+    // Verify App.tsx wires macDragRegionProps, credentialStoreName, setWindowThemeChrome, confirmAppQuit,
+    // PanelRight (collapsed rail inspector icon), WorkstreamListView, rollover folding, and plan badges
+    const appSrc = readFileSync(join(srcRoot, "App.tsx"), "utf8");
+    expect(appSrc).toContain("macDragRegionProps(isMacOverlay)");
+    expect(appSrc).toContain("credentialStoreName()");
+    expect(appSrc).toContain("setWindowThemeChrome(");
+    expect(appSrc).toContain("confirmAppQuit()");
+    expect(appSrc).toContain("<WorkstreamListView");
+    expect(appSrc).toContain("<PanelRight");
+    expect(appSrc).toContain("foldRolloverChains(");
+    expect(appSrc).toContain("getSessionStatusMeta(");
+    expect(appSrc).toContain("summarizeSessionPlan(");
+    expect(appSrc).toContain("nous-sidebar-scroll-fade");
+  });
+
+  it("v0.7.2 architecture invariants: InlineVisualCard sandbox/CSP, BrowserTakeoverView strict real-ack, and zero MEMORY.md views", () => {
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+
+    // 1. InlineVisualCard strictly uses sandbox={INLINE_VISUAL_SANDBOX} ("allow-scripts", NEVER "allow-same-origin") on every <iframe>
+    const visualCardSrc = readFileSync(join(srcRoot, "components", "InlineVisualCard.tsx"), "utf8");
+    const visualCardCode = visualCardSrc.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+    const iframeTags = visualCardCode.match(/<iframe\b[\s\S]*?\/>/g) ?? [];
+    expect(iframeTags.length).toBeGreaterThanOrEqual(2);
+    for (const tag of iframeTags) {
+      expect(tag).toContain("sandbox={INLINE_VISUAL_SANDBOX}");
+      expect(tag).not.toContain("allow-same-origin");
+    }
+    expect(visualCardCode).not.toMatch(/sandbox\s*=\s*["'][^"']*allow-same-origin/i);
+    expect(INLINE_VISUAL_SANDBOX).toBe("allow-scripts");
+    expect(INLINE_VISUAL_CSP).toBe(
+      "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;",
+    );
+
+    // 2. BrowserTakeoverView sends real ack ONLY after drawImage() completes, releases leases with keepalive, and wires onMouseMove
+    const browserSrc = readFileSync(join(srcRoot, "views", "BrowserTakeoverView.tsx"), "utf8");
+    const drawIdx = browserSrc.indexOf("drawImage(");
+    const ackIdx = browserSrc.indexOf('type: "ack"');
+    expect(drawIdx).toBeGreaterThan(-1);
+    expect(ackIdx).toBeGreaterThan(drawIdx);
+    // Ensure there is strictly one ack send site (inside img.onload after drawImage) — no fabricated synthetic acks!
+    expect(browserSrc.match(/type:\s*["']ack["']/g)).toHaveLength(1);
+    expect(browserSrc).toContain("keepalive: true");
+    expect(browserSrc).toContain("onMouseMove=");
+
+    // 3. Zero MEMORY.md editor views in BotHubView / BotKnowledgeEditor
+    const botHubSrc = readFileSync(join(srcRoot, "views", "BotHubView.tsx"), "utf8");
+    const knowledgeEditorSrc = readFileSync(join(srcRoot, "components", "BotKnowledgeEditor.tsx"), "utf8");
+    expect(botHubSrc).not.toContain("MEMORY.md");
+    expect(knowledgeEditorSrc).not.toContain("MEMORY.md");
+  });
+
+  // =========================================================================
+  // v0.7.2b Seamless Rollover, Live Step Usage & Minimalist Observatory Tests
+  // =========================================================================
+
+  it("v0.7.2b §4.3: resolveLogicalLaneKey stays strictly invariant across rollover generations (zero ConversationStage remount)", () => {
+    // 1. Explicit logicalLaneId stays identical from Gen#1 -> Gen#2 -> Gen#3
+    const gen1 = { id: "sess_gen1", logicalLaneId: "lane_alpha" };
+    const gen2 = { id: "sess_gen2", logicalLaneId: "lane_alpha" };
+    const gen3 = { id: "sess_gen3", logicalLaneId: "lane_alpha" };
+    expect(resolveLogicalLaneKey(gen1)).toBe("lane_alpha");
+    expect(resolveLogicalLaneKey(gen2)).toBe("lane_alpha");
+    expect(resolveLogicalLaneKey(gen3)).toBe("lane_alpha");
+
+    // 2. Legacy Gen#1 without logicalLaneId -> Gen#2 inheriting logicalLaneId = Gen#1.id stays invariant!
+    const legacyGen1 = { id: "sess_root_legacy", logicalLaneId: null };
+    const legacyGen2 = { id: "sess_next_legacy", logicalLaneId: "sess_root_legacy" };
+    const chain = { logicalLaneId: "sess_root_legacy", rootId: "sess_root_legacy" };
+    expect(resolveLogicalLaneKey(legacyGen1, chain)).toBe("sess_root_legacy");
+    expect(resolveLogicalLaneKey(legacyGen2, chain)).toBe("sess_root_legacy");
+    expect(resolveLogicalLaneKey(legacyGen1, null)).toBe("sess_root_legacy");
+    expect(resolveLogicalLaneKey(null)).toBe("");
+  });
+
+  it("v0.7.2b §5: ObservatoryView time windows, generic protocol categories, and Recent Runs filters stay objective & generic", () => {
+    expect(OBSERVATORY_TIME_RANGES.map((r) => r.id)).toEqual(["today", "7d", "30d"]);
+    expect(Object.keys(OBSERVATORY_CATEGORY_META).sort()).toEqual([
+      "approval_wait",
+      "browser",
+      "delegate",
+      "file_edit",
+      "file_read",
+      "mcp",
+      "other",
+      "shell",
+    ]);
+
+    const runs = [
+      {
+        rootSessionId: "sess_r1",
+        latestSessionId: "sess_r1_g2",
+        title: "Cross-host build",
+        status: "idle",
+        bots: [
+          { botId: "bot_a", name: "Coordinator" },
+          { botId: "bot_b", name: "Worker" },
+        ],
+        sessionCount: 4,
+        delegationCount: 2,
+        rolloverCount: 1,
+        stepCount: 42,
+        uncachedInput: 120_000,
+        cachedInput: 880_000,
+        output: 18_000,
+        cacheHitRatio: 0.88,
+        hasDelegation: true,
+        hasRollover: true,
+        isAbnormal: false,
+        startedAt: 1_000,
+        updatedAt: 2_000,
+      },
+      {
+        rootSessionId: "sess_r2",
+        latestSessionId: "sess_r2",
+        title: "Single bot diagnostic",
+        status: "cancelled",
+        bots: [{ botId: "bot_a", name: "Coordinator" }],
+        sessionCount: 1,
+        delegationCount: 0,
+        rolloverCount: 0,
+        stepCount: 8,
+        uncachedInput: 15_000,
+        cachedInput: 45_000,
+        output: 2_000,
+        cacheHitRatio: 0.75,
+        hasDelegation: false,
+        hasRollover: false,
+        isAbnormal: true,
+        startedAt: 3_000,
+        updatedAt: 4_000,
+      },
+    ];
+
+    expect(filterObservatoryRecentRuns(runs, { filter: "all" }).map((r) => r.rootSessionId)).toEqual([
+      "sess_r1",
+      "sess_r2",
+    ]);
+    expect(
+      filterObservatoryRecentRuns(runs, { filter: "delegation" }).map((r) => r.rootSessionId),
+    ).toEqual(["sess_r1"]);
+    expect(
+      filterObservatoryRecentRuns(runs, { filter: "rollover" }).map((r) => r.rootSessionId),
+    ).toEqual(["sess_r1"]);
+    expect(
+      filterObservatoryRecentRuns(runs, { filter: "abnormal" }).map((r) => r.rootSessionId),
+    ).toEqual(["sess_r2"]);
+    expect(
+      filterObservatoryRecentRuns(runs, { filter: "all", botId: "bot_b" }).map((r) => r.rootSessionId),
+    ).toEqual(["sess_r1"]);
+    expect(
+      filterObservatoryRecentRuns(runs, { filter: "abnormal", botId: "bot_b" }),
+    ).toEqual([]);
+  });
+
+  it("v0.7.2b §3/§4/§5/§6.4: enforces App.tsx lane-keyed ConversationStage, step_usage & rollover WS wiring, ObservatoryView generic purity, and zero 切为主会话 legacy copy", () => {
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const walk = (dir: string): string[] => {
+      const files: string[] = [];
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          files.push(...walk(full));
+        } else if (/\.(?:ts|tsx)$/.test(entry.name) && !entry.name.endsWith(".test.ts")) {
+          files.push(full);
+        }
+      }
+      return files;
+    };
+
+    // 1. Zero legacy "切为主会话" copy anywhere in non-test web source files
+    const legacyPromoteViolations: string[] = [];
+    for (const file of walk(srcRoot)) {
+      const rel = file.slice(srcRoot.length + 1).replace(/\\/g, "/");
+      const stripped = readFileSync(file, "utf8")
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/\/\/.*$/gm, "");
+      if (stripped.includes("切为主会话")) {
+        legacyPromoteViolations.push(rel);
+      }
+    }
+    expect(legacyPromoteViolations).toEqual([]);
+
+    // 2. App.tsx seamless rollover, live step_usage, sidebar ↻N badge, and Observatory trace drill-down wiring
+    const appSrc = readFileSync(join(srcRoot, "App.tsx"), "utf8");
+    expect(appSrc).toContain("key={activeLogicalLaneKey}");
+    expect(appSrc).not.toContain("key={activeSession.id}");
+    expect(appSrc).toContain("liveStepUsage={");
+    expect(appSrc).toContain("liveRolloverEvent={liveRolloverEvent}");
+    expect(appSrc).toContain("onSeamlessSessionRollover={handleSeamlessSessionRollover}");
+    expect(appSrc).toContain("liveStepUsageBySession={liveStepUsageBySession}");
+    expect(appSrc).toContain("initialFocusBotId={inspectorFocusBotId}");
+    expect(appSrc).toContain("onClearInitialFocusBotId={handleClearInitialFocusBotId}");
+    expect(appSrc).toContain("onOpenSessionWithTrace={");
+    expect(appSrc).toContain('inner?.type === "step_usage"');
+    expect(appSrc).toContain('kind === "session_rolled_over"');
+    expect(appSrc).toContain("formatRolloverBadge(");
+
+    // 3. ObservatoryView.tsx minimalist generic telemetry & zero business tool hardcoding
+    const obsSrc = readFileSync(join(srcRoot, "views", "ObservatoryView.tsx"), "utf8");
+    expect(obsSrc).toContain("macDragRegionProps(");
+    expect(obsSrc).toContain("fetchObservatory(");
+    expect(obsSrc).toContain("onOpenSessionWithTrace");
+    expect(obsSrc).toContain("busyDraftId");
+    expect(obsSrc).toContain("MarkdownRenderer");
+    expect(obsSrc).toContain("formatRolloverBadge(");
+    expect(obsSrc).toContain("formatTokenCompact(");
+    expect(obsSrc).toContain("formatDurationHuman(");
+    expect(obsSrc).toContain("用量与运行");
+    expect(obsSrc).toContain("最近任务运行记录");
+    expect(obsSrc).toContain("协议层通用工具类别延迟");
+    expect(obsSrc).toContain("byState.waiting_approval");
+    expect(obsSrc).not.toContain("byState.awaiting_approval");
+    expect(obsSrc).not.toContain("canonicalizeObservatoryTool");
+    expect(obsSrc).not.toMatch(/nous_bot_delegate|jira|confluence|gitlab|dingtalk/i);
+  });
+
+  // =========================================================================
+  // v0.7.2 Pre-Merge Polish Wave 2 Regression Tests (App / Stage / Inspector)
+  // =========================================================================
+
+  it("v0.7.2 FE-P1-1: node_status/node_heartbeat/node_deleted never increment eventTick; ConversationStage reloads only on matching session or reconnectTick", () => {
+    // 1. Node heartbeats & deletions NEVER increment eventTick or workstreamEventTick
+    for (const kind of ["node_status", "node_heartbeat"] as const) {
+      const cls = classifyDurableWsEvent({ kind });
+      expect(cls.scopes).toEqual(["nodes"]);
+      expect(cls.incrementEventTick).toBe(false);
+      expect(cls.incrementWorkstreamEventTick).toBe(false);
+    }
+    const deletedNodeCls = classifyDurableWsEvent({ kind: "node_deleted" });
+    expect(deletedNodeCls.scopes).toContain("nodes");
+    expect(deletedNodeCls.incrementEventTick).toBe(false);
+    expect(deletedNodeCls.incrementWorkstreamEventTick).toBe(false);
+
+    // 2. workstream_updated routes strictly to workstreamEventTick with workstreamId (never session eventTick)
+    const wsCls = classifyDurableWsEvent({
+      kind: "workstream_updated",
+      workstreamId: "ws_release_v1",
+      payload: { workstreamId: "ws_release_v1" },
+    });
+    expect(wsCls.incrementEventTick).toBe(false);
+    expect(wsCls.incrementWorkstreamEventTick).toBe(true);
+    expect(wsCls.workstreamId).toBe("ws_release_v1");
+
+    // 3. Session durable events increment session eventTick without polluting workstreamEventTick
+    const toolCls = classifyDurableWsEvent({ kind: "tool_call", sessionId: "sess_alpha" });
+    expect(toolCls.incrementEventTick).toBe(true);
+    expect(toolCls.incrementWorkstreamEventTick).toBe(false);
+
+    // 4. ConversationStage reload gate blocks unrelated sessions & idle ticks, allows matching session & reconnectTick
+    expect(
+      shouldReloadConversationEvents({
+        targetChanged: true,
+        eventTickChanged: false,
+        reconnectTickChanged: false,
+        activeStreamSessionId: "sess_alpha",
+        lastEventSessionId: null,
+      }),
+    ).toBe(true);
+    expect(
+      shouldReloadConversationEvents({
+        targetChanged: false,
+        eventTickChanged: true,
+        reconnectTickChanged: false,
+        activeStreamSessionId: "sess_alpha",
+        lastEventSessionId: "sess_other",
+      }),
+    ).toBe(false);
+    expect(
+      shouldReloadConversationEvents({
+        targetChanged: false,
+        eventTickChanged: true,
+        reconnectTickChanged: false,
+        activeStreamSessionId: "sess_alpha",
+        lastEventSessionId: null,
+      }),
+    ).toBe(false);
+    expect(
+      shouldReloadConversationEvents({
+        targetChanged: false,
+        eventTickChanged: true,
+        reconnectTickChanged: false,
+        activeStreamSessionId: "sess_alpha",
+        lastEventSessionId: "sess_alpha",
+      }),
+    ).toBe(true);
+    expect(
+      shouldReloadConversationEvents({
+        targetChanged: false,
+        eventTickChanged: false,
+        reconnectTickChanged: true,
+        activeStreamSessionId: "sess_alpha",
+        lastEventSessionId: "sess_other",
+      }),
+    ).toBe(true);
+
+    // 5. App.tsx wires workstreamEventTick/lastEventWorkstreamId/reconnectTick to WorkstreamView & lastEventSessionId/reconnectTick to ConversationStage
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const appSrc = readFileSync(join(srcRoot, "App.tsx"), "utf8");
+    expect(appSrc).toContain("workstreamEventTick={workstreamEventTick}");
+    expect(appSrc).toContain("lastEventWorkstreamId={lastEventWorkstreamId}");
+    expect(appSrc).toContain("reconnectTick={reconnectTick}");
+    expect(appSrc).toContain("lastEventSessionId={lastEventSessionId}");
+    expect(appSrc).toContain("classifyDurableWsEvent(");
+  });
+
+  it("v0.7.2 FE-P1-5: extractBodyHeartbeats folds Chinese progress lines (<120 chars) and coalesced progress blocks while preserving final conclusion", () => {
+    // 1. Five real Chinese progress lines before a conclusion heading -> all 5 folded, conclusion preserved
+    const chineseReport = [
+      "正在拉取远端分支最新提交...",
+      "正在等待构建队列就绪...",
+      "- 已开始执行全量类型检查与单元测试",
+      "* 排查中：核对异常超时重试逻辑",
+      "同步中：更新本地构建缓存",
+      "",
+      "### 最终结论",
+      "已完成全部修复，回归测试全部通过。",
+    ].join("\n");
+    const res1 = extractBodyHeartbeats(chineseReport);
+    expect(res1.heartbeats).toEqual([
+      "正在拉取远端分支最新提交...",
+      "正在等待构建队列就绪...",
+      "- 已开始执行全量类型检查与单元测试",
+      "* 排查中：核对异常超时重试逻辑",
+      "同步中：更新本地构建缓存",
+    ]);
+    expect(res1.finalBody).toBe("### 最终结论\n已完成全部修复，回归测试全部通过。");
+
+    // 2. All remaining progress prefixes (等待 / 拉取中 / 编译中 / 执行中 / 检查中) fold cleanly
+    const prefixReport = [
+      "等待上游构建产物发布...",
+      "拉取中：下载目标版本源码包",
+      "编译中：构建核心协议模块",
+      "执行中：运行多机集成测试",
+      "检查中：校验构建产物完整性",
+      "全部 40 项检查通过，可直接合入。",
+    ].join("\n");
+    const res2 = extractBodyHeartbeats(prefixReport);
+    expect(res2.heartbeats).toHaveLength(5);
+    expect(res2.finalBody).toBe("全部 40 项检查通过，可直接合入。");
+
+    // 3. Long Chinese paragraph (>= 120 chars) starting with 正在 is NOT falsely folded
+    const longLine = `正在${"分析核心调度状态机在多节点并发故障切换场景下的事务一致性与幂等重试表现".repeat(4)}，详细报告如下。`;
+    expect(longLine.length).toBeGreaterThanOrEqual(120);
+    const res3 = extractBodyHeartbeats(`${longLine}\n\n补充说明：无额外风险。`);
+    expect(res3.heartbeats).toEqual([]);
+    expect(res3.finalBody).toContain(longLine);
+
+    // 4. Single lone Chinese progress line without following content is never dropped
+    const res4 = extractBodyHeartbeats("正在拉取代码仓库...");
+    expect(res4.heartbeats).toEqual([]);
+    expect(res4.finalBody).toBe("正在拉取代码仓库...");
+
+    // 5. Bullets inside a structured conclusion heading & code blocks are NOT falsely folded
+    const structuredConclusion = [
+      "### 排查结论",
+      "已修复核心问题，后续注意事项：",
+      "",
+      "- 排查中发现两处边界条件已顺手补齐",
+      "- 等待远端节点自动升级后验证",
+      "",
+      "```bash",
+      "正在执行中的示例日志",
+      "```",
+    ].join("\n");
+    const res5 = extractBodyHeartbeats(structuredConclusion);
+    expect(res5.heartbeats).toEqual([]);
+    expect(res5.finalBody).toContain("- 排查中发现两处边界条件已顺手补齐");
+    expect(res5.finalBody).toContain("正在执行中的示例日志");
+
+    // 6. Coalesced multi-report blocks via groupChildReportsForTurn keep ONLY final conclusion block in finalBody
+    const grouped = groupChildReportsForTurn([
+      {
+        eventId: "ev_1",
+        botName: "WorkerBot",
+        childSessionId: "sess_child_1",
+        status: "running",
+        body: "正在拉取代码仓库...",
+      },
+      {
+        eventId: "ev_2",
+        botName: "WorkerBot",
+        childSessionId: "sess_child_1",
+        status: "completed",
+        body: "编译中：构建核心包",
+      },
+      {
+        eventId: "ev_3",
+        botName: "WorkerBot",
+        childSessionId: "sess_child_1",
+        status: "completed",
+        body: "检查中：核对回归断言\n\n### 终版结论\n修复已验证通过。",
+      },
+    ]);
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0]!.finalBody).toBe("### 终版结论\n修复已验证通过。");
+    expect(grouped[0]!.heartbeats).toEqual([
+      "正在拉取代码仓库...",
+      "编译中：构建核心包",
+      "检查中：核对回归断言",
+    ]);
+  });
+
+  it("v0.7.2 FE-P1-5: filterDelegationChildSessions excludes same-chain rollover successors while keeping genuine delegations", () => {
+    const mkSession = (overrides: Partial<SessionSummary>): SessionSummary => ({
+      id: "sess_base",
+      botId: "bot_coord",
+      nodeId: "node_a",
+      provider: "claude",
+      model: "claude-sonnet",
+      effort: "medium",
+      generation: 1,
+      status: "idle",
+      turnCount: 3,
+      totalInputTokens: 1000,
+      totalCachedTokens: 0,
+      totalOutputTokens: 200,
+      createdAt: 1000,
+      updatedAt: 2000,
+      ...overrides,
+    });
+
+    const gen1 = mkSession({
+      id: "sess_gen1",
+      rolledOverTo: "sess_gen2",
+      logicalLaneId: "lane_main",
+      status: "closed",
+    });
+    const gen2DirectNext = mkSession({
+      id: "sess_gen2",
+      parentSessionId: "sess_gen1",
+      logicalLaneId: "lane_main",
+    });
+    const gen3ViaEdgeKind = mkSession({
+      id: "sess_gen3",
+      parentSessionId: "sess_gen2",
+      edgeKind: "rollover",
+    });
+    const gen4ViaSegments = mkSession({
+      id: "sess_gen4",
+      parentSessionId: "sess_gen3",
+    });
+    const gen5ViaLane = mkSession({
+      id: "sess_gen5",
+      parentSessionId: "sess_gen1",
+      logicalLaneId: "lane_main",
+    });
+    const realDelegation = mkSession({
+      id: "sess_delegate_worker",
+      botId: "bot_worker",
+      nodeId: "node_b",
+      parentSessionId: "sess_gen1",
+      edgeKind: "delegation",
+      logicalLaneId: "lane_worker_1",
+    });
+
+    const filtered = filterDelegationChildSessions(
+      [gen2DirectNext, gen3ViaEdgeKind, gen4ViaSegments, gen5ViaLane, realDelegation],
+      {
+        session: gen1,
+        activeStreamSessionId: gen1.id,
+        rolloverSegments: [gen1, gen2DirectNext],
+        chainGenerationIds: ["sess_gen1", "sess_gen2", "sess_gen4"],
+      },
+    );
+    expect(filtered.map((s) => s.id)).toEqual(["sess_delegate_worker"]);
+  });
+
+  it("v0.7.2 FE-P1-2 / FE-P1-5 / FE-P1-6 / DESKTOP-P1-1 / P2: verifies Dialog workstream picker, quit ACK handshake, Hub URL boolean return, approval hljs highlighting, and RightInspector child-tab gating", () => {
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const appSrc = readFileSync(join(srcRoot, "App.tsx"), "utf8");
+    const stageSrc = readFileSync(join(srcRoot, "components", "ConversationStage.tsx"), "utf8");
+    const inspectorSrc = readFileSync(join(srcRoot, "components", "RightInspector.tsx"), "utf8");
+
+    // 1. DESKTOP-P1-1: confirmQuitAck() called immediately on "quit-requested" BEFORE hasUnsavedDrafts / confirmAppQuit
+    const quitBranchStart = appSrc.indexOf('action === "quit-requested"');
+    const quitAckPos = appSrc.indexOf("confirmQuitAck()", quitBranchStart);
+    const hasDraftsPos = appSrc.indexOf("hasUnsavedDrafts()", quitBranchStart);
+    const confirmQuitPos = appSrc.indexOf("confirmAppQuit()", quitBranchStart);
+    expect(quitBranchStart).toBeGreaterThan(-1);
+    expect(quitAckPos).toBeGreaterThan(quitBranchStart);
+    expect(quitAckPos).toBeLessThan(hasDraftsPos);
+    expect(quitAckPos).toBeLessThan(confirmQuitPos);
+
+    // 2. FE-P1-6 #2: handleUpdateHubUrl explicitly returns Promise<boolean> (true on connected, false otherwise)
+    const hubUrlStart = appSrc.indexOf("const handleUpdateHubUrl = useCallback(");
+    const hubUrlSlice = appSrc.slice(hubUrlStart, hubUrlStart + 1800);
+    expect(hubUrlSlice).toContain("): Promise<boolean> =>");
+    expect(hubUrlSlice).toContain('if (status === "connected")');
+    expect(hubUrlSlice).toContain("return true;");
+    expect(hubUrlSlice).toContain("return false;");
+
+    // 3. FE-P1-5 #1: App.tsx uses filterActiveFoldedChains and cascades archive/delete across rollover chain allIds
+    expect(appSrc).toContain("filterActiveFoldedChains(");
+    expect(appSrc).toContain("handleArchiveSession(sess, chain.allIds)");
+    expect(appSrc).toContain("handleDeleteSession(sess, chain.allIds)");
+
+    // 4. FE-P1-2: ConversationStage uses controlled Radix Dialog + rAF from mobile overflow DropdownMenu (no Popover)
+    expect(stageSrc).toContain("@radix-ui/react-dialog");
+    expect(stageSrc).not.toContain("@radix-ui/react-popover");
+    expect(stageSrc).toContain("<Dialog.Root");
+    expect(stageSrc).toContain("requestAnimationFrame(() => setWorkstreamModalOpen(true))");
+    expect(stageSrc).toContain("同时归入其全部子会话");
+    expect(stageSrc).toContain("bindSessionToWorkstream(");
+
+    // 5. P2 ConversationStage: dead session.status === "cancelled" branch removed + hljs command highlighting works safely
+    expect(stageSrc).not.toContain('session.status === "cancelled"');
+    const bashTokens = highlightApprovalCommandLines(
+      'git push --force origin "main"\nrm -rf /tmp/demo\necho "<img src=x onerror=alert(1)>"',
+      "shell",
+    );
+    expect(bashTokens).toHaveLength(3);
+    expect(bashTokens.flat().some((t) => Boolean(t.className && t.className.includes("hljs-")))).toBe(true);
+    // Raw HTML payload stays plain decoded text tokens (zero HTML injection)
+    const line3Text = bashTokens[2]!.map((t) => t.text).join("");
+    expect(line3Text).toBe('echo "<img src=x onerror=alert(1)>"');
+
+    // 6. P2 RightInspector: rollover-segment delegation tail=200 fetch is strictly gated on activeTab === "child"
+    const tail200Idx = inspectorSrc.indexOf("tail: 200");
+    expect(tail200Idx).toBeGreaterThan(-1);
+    const effectWindow = inspectorSrc.slice(Math.max(0, tail200Idx - 1400), tail200Idx);
+    expect(effectWindow).toContain('if (activeTab !== "child")');
+  });
+
+  // =========================================================================
+  // v0.7.2 R2 Final Fix Regression Tests (FE-R2-P1-1 / P1-2 / P1-3 / P2)
+  // =========================================================================
+
+  it("v0.7.2 FE-R2-P1-1: consuming liveRolloverEvent and navigating back to Gen#1 clears event and never bounces back to Gen#2", () => {
+    const liveEv: LiveRolloverEvent = {
+      fromSessionId: "sess_gen1",
+      toSessionId: "sess_gen2",
+      logicalLaneId: "lane_alpha",
+      generationIndex: 2,
+      rolloverReason: "context_threshold",
+      timestamp: 10_000,
+    };
+
+    // 1. Live rollover arriving while viewing Gen#1 triggers handoff AND immediate consumption
+    let pendingLiveEvent: LiveRolloverEvent | null = liveEv;
+    let activeStreamSessionId = "sess_gen1";
+    let lastProcessedKey = "";
+    const consume = () => {
+      pendingLiveEvent = null;
+    };
+
+    const step1 = evaluateLiveRolloverEvent({
+      event: pendingLiveEvent,
+      activeStreamSessionId,
+      lastProcessedKey,
+    });
+    expect(step1).toEqual({ action: "handoff_and_consume", key: "sess_gen1->sess_gen2" });
+    lastProcessedKey = step1.action === "handoff_and_consume" ? step1.key : lastProcessedKey;
+    consume();
+    activeStreamSessionId = liveEv.toSessionId;
+
+    expect(pendingLiveEvent).toBeNull();
+    // Parent route catch-up to Gen#2 preserves stitched history
+    expect(resolveSessionPropSyncAction("sess_gen2", activeStreamSessionId)).toBe("preserve_stitched");
+
+    // 2. Route retention policy: ONLY retain when routeSessionId === toSessionId, NEVER for fromSessionId
+    expect(retainLiveRolloverOnRouteChange(liveEv, "session", "sess_gen2")).toEqual(liveEv);
+    expect(retainLiveRolloverOnRouteChange(liveEv, "session", "sess_gen1")).toBeNull();
+    expect(retainLiveRolloverOnRouteChange(liveEv, "session", "sess_other")).toBeNull();
+    expect(retainLiveRolloverOnRouteChange(liveEv, "inbox", null)).toBeNull();
+
+    // 3. User switches back to Gen#1 via「历史前序」-> clean reset + stays on Gen#1 without bouncing to Gen#2
+    pendingLiveEvent = retainLiveRolloverOnRouteChange(pendingLiveEvent, "session", "sess_gen1");
+    expect(pendingLiveEvent).toBeNull();
+    expect(resolveSessionPropSyncAction("sess_gen1", activeStreamSessionId)).toBe("clean_reset");
+    activeStreamSessionId = "sess_gen1";
+    lastProcessedKey = "";
+
+    const afterBackNav = evaluateLiveRolloverEvent({
+      event: pendingLiveEvent,
+      activeStreamSessionId,
+      lastProcessedKey,
+    });
+    expect(afterBackNav).toEqual({ action: "ignore" });
+    expect(activeStreamSessionId).toBe("sess_gen1");
+
+    // 4. Duplicate WS session_rolled_over arriving after sendTurnPrompt already moved to Gen#2 is consumed cleanly
+    const dupAfterTurnReceipt = evaluateLiveRolloverEvent({
+      event: liveEv,
+      activeStreamSessionId: "sess_gen2",
+      lastProcessedKey: "sess_gen1->sess_gen2",
+    });
+    expect(dupAfterTurnReceipt).toEqual({ action: "consume_only" });
+
+    // 5. Verify App.tsx and ConversationStage.tsx wiring
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const appSrc = readFileSync(join(srcRoot, "App.tsx"), "utf8");
+    const stageSrc = readFileSync(join(srcRoot, "components", "ConversationStage.tsx"), "utf8");
+    expect(appSrc).toContain("const handleConsumeLiveRollover = useCallback(");
+    expect(appSrc).toContain("onConsumeLiveRollover={handleConsumeLiveRollover}");
+    expect(appSrc).toContain("retainLiveRolloverOnRouteChange(prevEv, route.kind, routeSessionId)");
+    expect(appSrc).not.toContain("prevEv.fromSessionId === routeSessionId");
+    expect(stageSrc).toContain("onConsumeLiveRollover?: () => void;");
+    expect(stageSrc).toContain("onConsumeLiveRollover?.();");
+  });
+
+  it("v0.7.2 FE-R2-P1-1: jumping Gen#1 -> Gen#3 via「回到最新段」performs clean reset and never fabricates a fake sess_1 -> sess_3 divider skipping Gen#2", () => {
+    // Jumping from Gen#1 to Gen#3 (or any other segment in the same lane) MUST cleanly reset state
+    // so ConversationStage fetches the true rolloverChain [Gen#1, Gen#2, Gen#3] instead of calling
+    // performSeamlessRolloverHandoff({ fromSessionId: "sess_1", toSessionId: "sess_3" }).
+    expect(resolveSessionPropSyncAction("sess_3", "sess_1")).toBe("clean_reset");
+    expect(resolveSessionPropSyncAction("sess_2", "sess_1")).toBe("clean_reset");
+    expect(resolveSessionPropSyncAction("sess_1", "sess_3")).toBe("clean_reset");
+    // Only exact post-rollover catch-up where activeStreamSessionId already equals incoming session.id preserves stitched history
+    expect(resolveSessionPropSyncAction("sess_3", "sess_3")).toBe("preserve_stitched");
+
+    // Verify the buggy `isForwardRolloverInSameLane` heuristic has been completely removed
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const stageSrc = readFileSync(join(srcRoot, "components", "ConversationStage.tsx"), "utf8");
+    expect(stageSrc).not.toContain("isForwardRolloverInSameLane");
+    expect(stageSrc).toContain("resolveSessionPropSyncAction(session.id, activeStreamSessionIdRef.current)");
+  });
+
+  it("v0.7.2 FE-R2-P1-3: aborting RightInspector trace load before completion resets loadedTraceRoot & loading so switching back retries cleanly", () => {
+    // 1. User enters「委派协作」tab (loadedTraceRoot="sess_root", completedTraceRoot=null) and quickly switches away
+    //    before /api/v1/traces/sess_root completes -> MUST clear loadedTraceRoot & traceLoading!
+    const abortedInitial = resolveTraceAbortRecovery({
+      abortedRootId: "sess_root",
+      loadedTraceRoot: "sess_root",
+      completedTraceRoot: null,
+      hasActiveReplacementFetch: false,
+    });
+    expect(abortedInitial).toEqual({
+      nextLoadedTraceRoot: null,
+      shouldResetLoading: true,
+      shouldResetRefreshing: true,
+    });
+
+    // When user switches back to「委派协作」, loadedTraceRoot (null) !== "sess_root" -> triggers fresh initial load!
+    expect(abortedInitial.nextLoadedTraceRoot !== "sess_root").toBe(true);
+
+    // 2. If user already switched back and started a replacement fetch before the old request's `.finally()` fires,
+    //    stale abort recovery MUST NOT clobber the active replacement fetch!
+    const staleFinallyWithReplacement = resolveTraceAbortRecovery({
+      abortedRootId: "sess_root",
+      loadedTraceRoot: "sess_root",
+      completedTraceRoot: null,
+      hasActiveReplacementFetch: true,
+    });
+    expect(staleFinallyWithReplacement).toEqual({
+      nextLoadedTraceRoot: "sess_root",
+      shouldResetLoading: false,
+      shouldResetRefreshing: false,
+    });
+
+    // 3. Aborting a background refresh after trace already completed preserves loadedTraceRoot & clears refreshing spinner
+    const abortedBackgroundRefresh = resolveTraceAbortRecovery({
+      abortedRootId: "sess_root",
+      loadedTraceRoot: "sess_root",
+      completedTraceRoot: "sess_root",
+      hasActiveReplacementFetch: false,
+    });
+    expect(abortedBackgroundRefresh).toEqual({
+      nextLoadedTraceRoot: "sess_root",
+      shouldResetLoading: false,
+      shouldResetRefreshing: true,
+    });
+
+    // 4. Verify RightInspector.tsx wires resolveTraceAbortRecovery in BOTH ac.signal.aborted and tab cleanup
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const inspectorSrc = readFileSync(join(srcRoot, "components", "RightInspector.tsx"), "utf8");
+    const recoveryCalls = inspectorSrc.match(/resolveTraceAbortRecovery\(/g) ?? [];
+    expect(recoveryCalls.length).toBeGreaterThanOrEqual(2);
+    expect(inspectorSrc).toContain("if (ac.signal.aborted)");
+    expect(inspectorSrc).toContain("completedTraceRootRef.current = rootId;");
+  });
+
+  it("v0.7.2 FE-R2-P1-2 / FE-R2-P1-4 / P2 Visual: responsive RightInspector maximized grids, unified Sankey total, stripped [OPTIONS:], legacy -- water-level, and compact topbar title", () => {
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const stageSrc = readFileSync(join(srcRoot, "components", "ConversationStage.tsx"), "utf8");
+    const inspectorSrc = readFileSync(join(srcRoot, "components", "RightInspector.tsx"), "utf8");
+
+    // 1. FE-R2-P1-2: RightInspector maximized upper & lower grids use responsive wrapping (never fixed 2-col overlap at 1024x680)
+    const responsiveGridMatches =
+      inspectorSrc.match(/repeat\(auto-fit, minmax\(min\(100%, 420px\), 1fr\)\)/g) ?? [];
+    expect(responsiveGridMatches.length).toBeGreaterThanOrEqual(2);
+    expect(inspectorSrc).not.toContain('gridTemplateColumns: "minmax(0, 1.05fr) minmax(0, 1.15fr)"');
+    expect(inspectorSrc).not.toContain('gridTemplateColumns: "minmax(320px, 0.92fr) minmax(0, 1.35fr)"');
+
+    // 2. FE-R2-P1-4: RightInspector maximized Sankey card top-right total matches computeTokenSankeyFlowTotal with (含模型输出)
+    expect(inspectorSrc).toContain("computeTokenSankeyFlowTotal(trace, metric)");
+    expect(inspectorSrc).toContain("(含模型输出)");
+
+    // 3. P2 #2 (RightInspector): delegation execution stream strips trailing [OPTIONS: ...] via extractQuickReplyOptions
+    expect(inspectorSrc).toContain("extractQuickReplyOptions(t.assistantFinal.finalText)");
+    const previewCleaned = extractQuickReplyOptions(
+      "子任务排查完成，所有测试已通过。\n\n[OPTIONS: 合并分支 | 继续补充用例]",
+    );
+    expect(previewCleaned.cleanedMarkdown).toBe("子任务排查完成，所有测试已通过。");
+    expect(previewCleaned.options).toEqual(["合并分支", "继续补充用例"]);
+
+    // 4. P2 #1 (ConversationStage): legacy migrated sessions with peak=0 & historical tokens show `--` + tooltip
+    const legacyUnknown = computeContextWaterLevel(0, 200_000, {
+      totalInputTokens: 420_000,
+      lastTurnInputTokens: 0,
+    });
+    expect(legacyUnknown.unknown).toBe(true);
+    const brandNew = computeContextWaterLevel(0, 200_000, {
+      totalInputTokens: 0,
+      lastTurnInputTokens: 0,
+    });
+    expect(brandNew.unknown).toBe(false);
+    expect(stageSrc).toContain('contextWaterLevel.unknown ? "--" : `${contextWaterLevel.pct}%`');
+    expect(stageSrc).toContain("历史会话暂无单步峰值记录");
+
+    // 5. P2 #2 (ConversationStage): topbar title button hugs text cleanly without stretching gap before ↻N rollover badge
+    const titleBtnIdx = stageSrc.indexOf('className="nous-chat-topbar-title"');
+    expect(titleBtnIdx).toBeGreaterThan(-1);
+    const titleBtnSlice = stageSrc.slice(titleBtnIdx, titleBtnIdx + 650);
+    expect(titleBtnSlice).toContain('flex: "0 1 auto"');
+    expect(titleBtnSlice).toContain("minWidth: 0");
+  });
+
+  it("v0.7.2 [R3-P1-2]: classifyDurableWsEvent forwards workstreamId and triggers workstream refresh on usage and plan_update", () => {
+    const usageBound = classifyDurableWsEvent({
+      kind: "usage",
+      sessionId: "sess_1",
+      workstreamId: "ws_1",
+    });
+    expect(usageBound).toEqual({
+      scopes: ["sessions", "workstreams", "observatory"],
+      incrementEventTick: true,
+      incrementWorkstreamEventTick: true,
+      workstreamId: "ws_1",
+    });
+
+    const usageUnbound = classifyDurableWsEvent({
+      kind: "usage",
+      sessionId: "sess_1",
+    });
+    expect(usageUnbound).toEqual({
+      scopes: ["sessions", "observatory"],
+      incrementEventTick: true,
+      incrementWorkstreamEventTick: false,
+      workstreamId: null,
+    });
+
+    const planBound = classifyDurableWsEvent({
+      kind: "plan_update",
+      sessionId: "sess_1",
+      workstreamId: "ws_1",
+    });
+    expect(planBound).toEqual({
+      scopes: ["sessions", "workstreams"],
+      incrementEventTick: true,
+      incrementWorkstreamEventTick: true,
+      workstreamId: "ws_1",
+    });
+
+    const planUnbound = classifyDurableWsEvent({
+      kind: "plan_update",
+      sessionId: "sess_1",
+    });
+    expect(planUnbound).toEqual({
+      scopes: ["sessions"],
+      incrementEventTick: true,
+      incrementWorkstreamEventTick: false,
+      workstreamId: null,
+    });
+  });
 });
+
 
 

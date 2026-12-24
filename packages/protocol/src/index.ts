@@ -6,4 +6,5 @@ export * from "./knowledge.js";
 export * from "./browser.js";
 export * from "./profile.js";
 export * from "./workstream.js";
+export * from "./trace.js";
 export * from "./rpc.js";

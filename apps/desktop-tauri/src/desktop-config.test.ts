@@ -35,16 +35,21 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
         publisher?: string;
         copyright?: string;
         icon: string[];
+        macOS?: {
+          minimumSystemVersion?: string;
+        };
         windows?: {
           nsis?: {
             languages?: string[];
             installMode?: string;
             displayLanguageSelector?: boolean;
+            installerHooks?: string;
           };
         };
       };
       plugins?: {
         updater?: {
+          dangerousInsecureTransportProtocol?: boolean;
           pubkey?: string;
           endpoints?: string[];
         };
@@ -66,13 +71,36 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(conf.bundle.createUpdaterArtifacts).toBe(true);
     expect(conf.bundle.publisher).toBe("Nous");
     expect(conf.bundle.copyright).toContain("Nous");
+    expect(conf.bundle.macOS?.minimumSystemVersion).toBe("13.3");
     expect(conf.bundle.windows?.nsis?.languages).toEqual(["SimpChinese", "English"]);
     expect(conf.bundle.windows?.nsis?.installMode).toBe("currentUser");
     expect(conf.bundle.windows?.nsis?.displayLanguageSelector).toBe(false);
+    expect(conf.bundle.windows?.nsis?.installerHooks).toBe("./nsis/hooks.nsh");
+
+    // Verify Windows NSIS preinstall hook exists and terminates/removes legacy nous-desktop.exe
+    const hooksPath = resolve(TAURI_DIR, conf.bundle.windows?.nsis?.installerHooks ?? "");
+    expect(existsSync(hooksPath)).toBe(true);
+    const hooksNsh = readFileSync(hooksPath, "utf-8");
+    expect(hooksNsh).toContain("!macro NSIS_HOOK_PREINSTALL");
+    expect(hooksNsh).toContain("nous-desktop.exe");
+    expect(hooksNsh).toContain('"$SYSDIR\\taskkill.exe"');
+    expect(hooksNsh).toContain("Sleep 300");
+    expect(hooksNsh).toContain('Delete "$INSTDIR\\nous-desktop.exe"');
+    expect(hooksNsh.indexOf("Sleep 300")).toBeGreaterThan(
+      hooksNsh.indexOf('"$SYSDIR\\taskkill.exe"'),
+    );
+    expect(hooksNsh.indexOf('Delete "$INSTDIR\\nous-desktop.exe"')).toBeGreaterThan(
+      hooksNsh.indexOf("Sleep 300"),
+    );
+
     expect(conf.app.security.csp).toContain("default-src 'self'");
     expect(conf.app.security.csp).toContain("connect-src 'self' http: https: ws: wss:");
     expect(conf.app.security.csp).toContain("img-src 'self' http: https: data: blob:");
+    // Parent window MUST keep strict script-src 'self' (never unsafe-inline)
     expect(conf.app.security.csp).toContain("script-src 'self';");
+    expect(conf.app.security.csp).toContain(
+      "frame-src 'self' data: about: blob: nous-visual: http://nous-visual.localhost https://nous-visual.localhost;",
+    );
     expect(conf.plugins?.updater?.pubkey?.length ?? 0).toBeGreaterThan(40);
     expect(conf.plugins?.updater?.endpoints).toContain(
       "https://github.com/dawnforge2026/nous/releases/latest/download/latest.json",
@@ -82,6 +110,40 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     for (const relIcon of conf.bundle.icon) {
       expect(existsSync(resolve(TAURI_DIR, relIcon))).toBe(true);
     }
+
+    // Verify Windows icon.ico is a valid multi-size ICO matching the brand 256x256 PNG
+    const icoBuf = readFileSync(join(TAURI_DIR, "icons", "icon.ico"));
+    expect(icoBuf.readUInt16LE(0)).toBe(0); // reserved
+    expect(icoBuf.readUInt16LE(2)).toBe(1); // type = ICO
+    const icoCount = icoBuf.readUInt16LE(4);
+    expect(icoCount).toBeGreaterThanOrEqual(6);
+    const icoSizes: number[] = [];
+    let frame256: Buffer | null = null;
+    for (let i = 0; i < icoCount; i += 1) {
+      const off = 6 + i * 16;
+      const w = icoBuf.readUInt8(off) || 256;
+      const h = icoBuf.readUInt8(off + 1) || 256;
+      const bpp = icoBuf.readUInt16LE(off + 6);
+      const size = icoBuf.readUInt32LE(off + 8);
+      const imgOff = icoBuf.readUInt32LE(off + 12);
+      expect(w).toBe(h);
+      expect(bpp).toBe(32);
+      expect(imgOff + size).toBeLessThanOrEqual(icoBuf.length);
+      const frame = icoBuf.subarray(imgOff, imgOff + size);
+      // PNG-in-ICO magic header (\x89PNG\r\n\x1a\n)
+      expect(frame.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(
+        true,
+      );
+      icoSizes.push(w);
+      if (w === 256) {
+        frame256 = frame;
+      }
+    }
+    for (const requiredSize of [16, 32, 48, 64, 128, 256]) {
+      expect(icoSizes).toContain(requiredSize);
+    }
+    const brand256 = readFileSync(join(TAURI_DIR, "icons", "128x128@2x.png"));
+    expect(frame256?.equals(brand256)).toBe(true);
 
     // Verify least-privilege capability manifest exists and grants updater, process restart,
     // http/https-only opener, overlay drag, zoom, notification, autostart, and text clipboard
@@ -205,5 +267,14 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
 
     // Windows unsigned fallback must emit a GitHub Actions ::warning annotation
     expect(releaseYml).toContain('Write-Host "::warning title=Windows Signing Skipped::');
+  });
+
+  it("routes macOS Cmd+Q through custom app:quit and registers QuitGuardState + confirm_quit_ack", () => {
+    const libRs = readFileSync(join(TAURI_DIR, "src", "lib.rs"), "utf-8");
+    expect(libRs).not.toContain("PredefinedMenuItem::quit");
+    expect(libRs).toContain('MenuItem::with_id(app, "app:quit", "退出 Nous", true, Some("CmdOrCtrl+Q"))');
+    expect(libRs).toContain('"app:quit" => request_app_quit(app)');
+    expect(libRs).toContain("fn confirm_quit_ack(");
+    expect(libRs).toContain(".manage(QuitGuardState::new())");
   });
 });

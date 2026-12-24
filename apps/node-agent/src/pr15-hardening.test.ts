@@ -112,7 +112,14 @@ describe("PR #15 Multi-Component NodeAgent + Hub + Feishu E2E Hardening", () => 
     ).toBe("ask_l2");
     expect(
       evaluateAcpPermissionRequest({
-        req: { title: "Run shell: rm -rf /tmp/foo", kind: "execute", rawInput: { command: "rm -rf /tmp/foo" } },
+        req: { title: "Run shell: rm -rf ./dist", kind: "execute", rawInput: { command: "rm -rf ./dist" } },
+        permissionLevel: "L1",
+        policy: "auto_l1",
+      }).action,
+    ).toBe("ask_l2");
+    expect(
+      evaluateAcpPermissionRequest({
+        req: { title: "Run shell: rm -rf /tmp/*", kind: "execute", rawInput: { command: "rm -rf /tmp/*" } },
         permissionLevel: "L1",
         policy: "auto_l1",
       }).action,

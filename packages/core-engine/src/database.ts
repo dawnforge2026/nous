@@ -1,8 +1,9 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { resolveDefaultContextWindowTokens } from "./continuity.js";
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 11;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -12,16 +13,20 @@ CREATE TABLE IF NOT EXISTS schema_meta (
 
 -- 1. 节点注册表（Linux / macOS / Windows 执行机）
 CREATE TABLE IF NOT EXISTS nodes (
-  id              TEXT PRIMARY KEY,
-  name            TEXT NOT NULL,
-  platform        TEXT NOT NULL CHECK(platform IN ('linux', 'darwin', 'win32')),
-  arch            TEXT NOT NULL,
-  public_key      TEXT NOT NULL,
-  status          TEXT NOT NULL DEFAULT 'offline' CHECK(status IN ('online', 'offline', 'draining')),
-  capabilities    TEXT NOT NULL DEFAULT '{}',
-  allowed_roots   TEXT NOT NULL DEFAULT '[]',
-  last_heartbeat  INTEGER NOT NULL,
-  meta_json       TEXT NOT NULL DEFAULT '{}'
+  id                   TEXT PRIMARY KEY,
+  name                 TEXT NOT NULL,
+  platform             TEXT NOT NULL CHECK(platform IN ('linux', 'darwin', 'win32')),
+  arch                 TEXT NOT NULL,
+  public_key           TEXT NOT NULL,
+  status               TEXT NOT NULL DEFAULT 'offline' CHECK(status IN ('online', 'offline', 'draining')),
+  capabilities         TEXT NOT NULL DEFAULT '{}',
+  allowed_roots        TEXT NOT NULL DEFAULT '[]',
+  last_heartbeat       INTEGER NOT NULL,
+  cpu_load_pct         REAL,
+  memory_used_mb       REAL,
+  agent_version        TEXT,
+  offline_dismissed_at INTEGER,
+  meta_json            TEXT NOT NULL DEFAULT '{}'
 );
 
 -- 2. 常驻 Bot 注册表（声明式角色配置）
@@ -43,41 +48,47 @@ CREATE TABLE IF NOT EXISTS bots (
 
 -- 3. 会话主表
 CREATE TABLE IF NOT EXISTS sessions (
-  id                      TEXT PRIMARY KEY,
-  bot_id                  TEXT NOT NULL REFERENCES bots(id),
-  node_id                 TEXT NOT NULL REFERENCES nodes(id),
-  parent_session_id       TEXT,
-  root_session_id         TEXT NOT NULL,
-  delegation_depth        INTEGER NOT NULL DEFAULT 0,
-  entity_key              TEXT,
-  title                   TEXT,
-  source                  TEXT,
-  project_id              TEXT,
-  workstream_id           TEXT,
-  stage_tag               TEXT,
-  context_mode            TEXT NOT NULL DEFAULT 'standard' CHECK(context_mode IN ('standard', 'minimal')),
-  worktree_id             TEXT,
-  worktree_path           TEXT,
-  branch_name             TEXT,
-  provider                TEXT NOT NULL,
-  model                   TEXT NOT NULL,
-  effort                  TEXT NOT NULL,
-  context_window_tokens   INTEGER NOT NULL DEFAULT 200000,
-  last_turn_input_tokens  INTEGER NOT NULL DEFAULT 0,
-  native_session_ref      TEXT,
-  generation              INTEGER NOT NULL DEFAULT 1,
-  status                  TEXT NOT NULL DEFAULT 'idle'
+  id                       TEXT PRIMARY KEY,
+  bot_id                   TEXT NOT NULL REFERENCES bots(id),
+  node_id                  TEXT NOT NULL REFERENCES nodes(id),
+  parent_session_id        TEXT,
+  root_session_id          TEXT NOT NULL,
+  edge_kind                TEXT NOT NULL DEFAULT 'root' CHECK(edge_kind IN ('root', 'delegation', 'rollover')),
+  logical_lane_id          TEXT,
+  delegation_depth         INTEGER NOT NULL DEFAULT 0,
+  entity_key               TEXT,
+  title                    TEXT,
+  source                   TEXT,
+  project_id               TEXT,
+  workstream_id            TEXT,
+  stage_tag                TEXT,
+  context_mode             TEXT NOT NULL DEFAULT 'standard' CHECK(context_mode IN ('standard', 'minimal')),
+  worktree_id              TEXT,
+  worktree_path            TEXT,
+  branch_name              TEXT,
+  provider                 TEXT NOT NULL,
+  model                    TEXT NOT NULL,
+  effort                   TEXT NOT NULL,
+  context_window_tokens    INTEGER NOT NULL DEFAULT 200000,
+  last_turn_input_tokens   INTEGER NOT NULL DEFAULT 0,
+  last_turn_context_tokens INTEGER,
+  peak_context_tokens      INTEGER NOT NULL DEFAULT 0,
+  native_session_ref       TEXT,
+  generation               INTEGER NOT NULL DEFAULT 1,
+  status                   TEXT NOT NULL DEFAULT 'idle'
     CHECK(status IN ('idle', 'running', 'awaiting_approval', 'checkpointing', 'paused', 'interrupted_unknown', 'closed')),
-  turn_count              INTEGER NOT NULL DEFAULT 0,
-  step_count              INTEGER NOT NULL DEFAULT 0,
-  total_input_tokens      INTEGER NOT NULL DEFAULT 0,
-  total_cached_tokens     INTEGER NOT NULL DEFAULT 0,
-  total_output_tokens     INTEGER NOT NULL DEFAULT 0,
-  continuity_brief        TEXT,
-  archived                INTEGER NOT NULL DEFAULT 0,
-  pinned                  INTEGER NOT NULL DEFAULT 0,
-  created_at              INTEGER NOT NULL,
-  updated_at              INTEGER NOT NULL
+  turn_count               INTEGER NOT NULL DEFAULT 0,
+  step_count               INTEGER NOT NULL DEFAULT 0,
+  total_input_tokens       INTEGER NOT NULL DEFAULT 0,
+  total_cached_tokens      INTEGER NOT NULL DEFAULT 0,
+  total_output_tokens      INTEGER NOT NULL DEFAULT 0,
+  continuity_brief         TEXT,
+  rolled_over_to           TEXT,
+  latest_plan_json         TEXT,
+  archived                 INTEGER NOT NULL DEFAULT 0,
+  pinned                   INTEGER NOT NULL DEFAULT 0,
+  created_at               INTEGER NOT NULL,
+  updated_at               INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_root ON sessions(root_session_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
@@ -97,6 +108,7 @@ CREATE TABLE IF NOT EXISTS session_events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_session_seq ON session_events(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_created ON session_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_events_kind_created ON session_events(kind, created_at);
 
 -- 5. 多泳道事务型发件箱
 CREATE TABLE IF NOT EXISTS outbox_effects (
@@ -142,6 +154,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   state            TEXT NOT NULL CHECK(state IN ('queued', 'running', 'waiting_approval', 'checkpointing', 'succeeded', 'failed', 'cancelled', 'stalled', 'interrupted_unknown')),
   last_activity_at INTEGER NOT NULL,
   error_text       TEXT,
+  dismissed_at     INTEGER,
   created_at       INTEGER NOT NULL,
   finished_at      INTEGER
 );
@@ -255,6 +268,7 @@ CREATE TABLE IF NOT EXISTS workstreams (
   id                 TEXT PRIMARY KEY,
   title              TEXT NOT NULL,
   status             TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'archived')),
+  phase              TEXT NOT NULL DEFAULT 'in_progress' CHECK(phase IN ('planning', 'in_progress', 'verifying', 'ready_to_archive')),
   coordinator_bot_id TEXT,
   brief_md           TEXT NOT NULL DEFAULT '',
   closure_summary    TEXT,
@@ -299,6 +313,16 @@ CREATE TABLE IF NOT EXISTS delegation_batches (
   updated_at         INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_delegation_batches_parent ON delegation_batches(parent_session_id, status);
+
+-- 20. Workstream 按需文档全文检索虚拟表（trigram 支持中英文与代码标识符检索）
+CREATE VIRTUAL TABLE IF NOT EXISTS workstream_docs_fts USING fts5(
+  doc_id UNINDEXED,
+  workstream_id UNINDEXED,
+  slug,
+  title,
+  content_md,
+  tokenize = 'trigram'
+);
 `;
 
 export class CoreDatabase {
@@ -316,12 +340,28 @@ export class CoreDatabase {
       this.db.exec("PRAGMA synchronous = NORMAL;");
     }
     this.db.exec(CORE_SCHEMA_SQL);
-    // Idempotent schema migrations for pre-v0.7.0 databases
+    // Idempotent schema migrations for pre-v0.7.2 databases
+    const nodeCols = this.db.prepare("PRAGMA table_info(nodes)").all() as Array<{ name: string }>;
+    if (!nodeCols.some((c) => c.name === "cpu_load_pct")) {
+      this.db.exec("ALTER TABLE nodes ADD COLUMN cpu_load_pct REAL;");
+    }
+    if (!nodeCols.some((c) => c.name === "memory_used_mb")) {
+      this.db.exec("ALTER TABLE nodes ADD COLUMN memory_used_mb REAL;");
+    }
+    if (!nodeCols.some((c) => c.name === "agent_version")) {
+      this.db.exec("ALTER TABLE nodes ADD COLUMN agent_version TEXT;");
+    }
+    if (!nodeCols.some((c) => c.name === "offline_dismissed_at")) {
+      this.db.exec("ALTER TABLE nodes ADD COLUMN offline_dismissed_at INTEGER;");
+    }
     const jobCols = this.db.prepare("PRAGMA table_info(jobs)").all() as Array<{ name: string }>;
     if (!jobCols.some((c) => c.name === "permission_level")) {
       this.db.exec(
         "ALTER TABLE jobs ADD COLUMN permission_level TEXT NOT NULL DEFAULT 'L1' CHECK(permission_level IN ('L0', 'L1', 'L2'));",
       );
+    }
+    if (!jobCols.some((c) => c.name === "dismissed_at")) {
+      this.db.exec("ALTER TABLE jobs ADD COLUMN dismissed_at INTEGER;");
     }
     const sessionCols = this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
     if (!sessionCols.some((c) => c.name === "title")) {
@@ -350,11 +390,31 @@ export class CoreDatabase {
     if (!sessionCols.some((c) => c.name === "branch_name")) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN branch_name TEXT;");
     }
+    if (!sessionCols.some((c) => c.name === "last_turn_context_tokens")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN last_turn_context_tokens INTEGER;");
+    }
+    if (!sessionCols.some((c) => c.name === "rolled_over_to")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN rolled_over_to TEXT;");
+    }
+    if (!sessionCols.some((c) => c.name === "latest_plan_json")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN latest_plan_json TEXT;");
+    }
     if (!sessionCols.some((c) => c.name === "archived")) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;");
     }
     if (!sessionCols.some((c) => c.name === "pinned")) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!sessionCols.some((c) => c.name === "edge_kind")) {
+      this.db.exec(
+        "ALTER TABLE sessions ADD COLUMN edge_kind TEXT NOT NULL DEFAULT 'root' CHECK(edge_kind IN ('root', 'delegation', 'rollover'));",
+      );
+    }
+    if (!sessionCols.some((c) => c.name === "logical_lane_id")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN logical_lane_id TEXT;");
+    }
+    if (!sessionCols.some((c) => c.name === "peak_context_tokens")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN peak_context_tokens INTEGER NOT NULL DEFAULT 0;");
     }
     const worktreeCols = this.db.prepare("PRAGMA table_info(worktrees)").all() as Array<{ name: string }>;
     if (!worktreeCols.some((c) => c.name === "workstream_id")) {
@@ -375,10 +435,268 @@ export class CoreDatabase {
     if (!cronCols.some((c) => c.name === "timezone")) {
       this.db.exec("ALTER TABLE cron_jobs ADD COLUMN timezone TEXT;");
     }
-    // Create indexes on migrated columns AFTER ALTER TABLE checks so pre-v7 DBs upgrade cleanly
+    const workstreamCols = this.db.prepare("PRAGMA table_info(workstreams)").all() as Array<{ name: string }>;
+    if (!workstreamCols.some((c) => c.name === "phase")) {
+      this.db.exec(
+        "ALTER TABLE workstreams ADD COLUMN phase TEXT NOT NULL DEFAULT 'in_progress' CHECK(phase IN ('planning', 'in_progress', 'verifying', 'ready_to_archive'));",
+      );
+    }
+    const wsDocCols = this.db.prepare("PRAGMA table_info(workstream_docs)").all() as Array<{ name: string }>;
+    if (!wsDocCols.some((c) => c.name === "author_bot_id")) {
+      this.db.exec("ALTER TABLE workstream_docs ADD COLUMN author_bot_id TEXT;");
+    }
+    // Create indexes on migrated columns AFTER ALTER TABLE checks so pre-v8/v9 DBs upgrade cleanly
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_workstream ON sessions(workstream_id);");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_rolled_over_to ON sessions(rolled_over_to);");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_logical_lane_id ON sessions(logical_lane_id);");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_worktrees_workstream ON worktrees(workstream_id);");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_pending_child_reports_batch ON pending_child_reports(batch_id);");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_state_dismissed ON jobs(state, dismissed_at);");
+
+    const prevVersionRow = this.db
+      .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+      .get() as { value: string } | undefined;
+    const prevSchemaVersion = prevVersionRow ? Number.parseInt(prevVersionRow.value, 10) || 0 : 0;
+
+    // Idempotent v8 backfill #1: populate sessions.rolled_over_to from historical session_rolled_over events
+    if (prevSchemaVersion < 8) {
+      const rolloverEvents = this.db
+        .prepare(
+          `SELECT e.session_id, e.payload_json
+           FROM session_events e
+           JOIN sessions s ON s.id = e.session_id
+           WHERE e.kind = 'session_rolled_over' AND e.superseded = 0 AND s.rolled_over_to IS NULL
+           ORDER BY e.seq ASC`,
+        )
+        .all() as Array<{ session_id: string; payload_json: string }>;
+      if (rolloverEvents.length > 0) {
+        const successorBySession = new Map<string, string>();
+        for (const ev of rolloverEvents) {
+          try {
+            const parsed = JSON.parse(ev.payload_json) as { successorSessionId?: unknown };
+            const successorId =
+              typeof parsed.successorSessionId === "string" ? parsed.successorSessionId.trim() : "";
+            if (successorId.length > 0 && successorId !== ev.session_id) {
+              successorBySession.set(ev.session_id, successorId);
+            }
+          } catch {
+            // skip malformed legacy payload
+          }
+        }
+        if (successorBySession.size > 0) {
+          this.transaction(() => {
+            const stmt = this.db.prepare(
+              `UPDATE sessions
+               SET rolled_over_to = ?
+               WHERE id = ?
+                 AND rolled_over_to IS NULL
+                 AND EXISTS (SELECT 1 FROM sessions WHERE id = ?)`,
+            );
+            for (const [sessionId, successorId] of successorBySession) {
+              stmt.run(successorId, sessionId, successorId);
+            }
+          });
+        }
+      }
+    }
+
+    // Idempotent v8 backfill #2: index existing workstream_docs into workstream_docs_fts
+    const unindexedDocs = this.db
+      .prepare(
+        `SELECT d.id, d.workstream_id, d.slug, d.title, d.content_md
+         FROM workstream_docs d
+         WHERE NOT EXISTS (
+           SELECT 1 FROM workstream_docs_fts f WHERE f.doc_id = d.id
+         )`,
+      )
+      .all() as Array<{
+      id: string;
+      workstream_id: string;
+      slug: string;
+      title: string;
+      content_md: string;
+    }>;
+    if (unindexedDocs.length > 0) {
+      this.transaction(() => {
+        const insDocFts = this.db.prepare(
+          "INSERT INTO workstream_docs_fts (doc_id, workstream_id, slug, title, content_md) VALUES (?, ?, ?, ?, ?)",
+        );
+        for (const doc of unindexedDocs) {
+          insDocFts.run(doc.id, doc.workstream_id, doc.slug, doc.title, doc.content_md);
+        }
+      });
+    }
+
+    // Idempotent v9 backfill #1: peak_context_tokens = COALESCE(last_turn_context_tokens, 0)
+    this.db.exec(
+      `UPDATE sessions
+       SET peak_context_tokens = COALESCE(last_turn_context_tokens, 0)
+       WHERE peak_context_tokens = 0
+         AND last_turn_context_tokens IS NOT NULL
+         AND last_turn_context_tokens > 0;`,
+    );
+
+    // Idempotent v9 backfill #2: edge_kind ('root' | 'delegation' | 'rollover') & cycle-safe logical_lane_id
+    const hasUnbackfilledLane = Boolean(
+      this.db.prepare("SELECT 1 FROM sessions WHERE logical_lane_id IS NULL LIMIT 1").get(),
+    );
+    if (prevSchemaVersion < 9 || hasUnbackfilledLane) {
+      const allSessions = this.db
+        .prepare(
+          `SELECT id, parent_session_id, rolled_over_to, edge_kind, logical_lane_id, created_at
+           FROM sessions
+           ORDER BY created_at ASC, id ASC`,
+        )
+        .all() as Array<{
+        id: string;
+        parent_session_id: string | null;
+        rolled_over_to: string | null;
+        edge_kind: string;
+        logical_lane_id: string | null;
+        created_at: number;
+      }>;
+
+      if (allSessions.length > 0) {
+        const sessionById = new Map(allSessions.map((s) => [s.id, s]));
+        const rolloverTargets = new Set<string>();
+        const rolloverPrevByNext = new Map<string, string>();
+        const rolloverTargetBySource = new Map<string, string>();
+
+        for (const s of allSessions) {
+          const target = s.rolled_over_to?.trim();
+          if (target && target !== s.id && sessionById.has(target)) {
+            rolloverTargets.add(target);
+            if (!rolloverPrevByNext.has(target)) {
+              rolloverPrevByNext.set(target, s.id);
+            }
+          }
+        }
+
+        // Also inspect historical session_rolled_over events in case a successor pointer was only recorded in events
+        const allRolloverEvts = this.db
+          .prepare(
+            `SELECT session_id, payload_json
+             FROM session_events
+             WHERE kind = 'session_rolled_over' AND superseded = 0
+             ORDER BY seq ASC`,
+          )
+          .all() as Array<{ session_id: string; payload_json: string }>;
+        for (const ev of allRolloverEvts) {
+          try {
+            const parsed = JSON.parse(ev.payload_json) as { successorSessionId?: unknown };
+            const target =
+              typeof parsed.successorSessionId === "string" ? parsed.successorSessionId.trim() : "";
+            if (target && target !== ev.session_id && sessionById.has(target)) {
+              rolloverTargets.add(target);
+              if (sessionById.has(ev.session_id)) {
+                rolloverTargetBySource.set(ev.session_id, target);
+                if (!rolloverPrevByNext.has(target)) {
+                  rolloverPrevByNext.set(target, ev.session_id);
+                }
+              }
+            }
+          } catch {
+            // skip malformed legacy payload
+          }
+        }
+
+        const resolveLogicalLaneId = (startId: string): string => {
+          let cur = startId;
+          const visited = new Set<string>([cur]);
+          while (true) {
+            const prev = rolloverPrevByNext.get(cur);
+            if (!prev || !sessionById.has(prev) || visited.has(prev)) {
+              break;
+            }
+            visited.add(prev);
+            cur = prev;
+          }
+          // Cycle-safe deterministic tie-breaker if corrupted rollover pointers form a loop
+          const cycleBack = rolloverPrevByNext.get(cur);
+          if (cycleBack && visited.has(cycleBack)) {
+            let best = cur;
+            for (const cid of visited) {
+              const a = sessionById.get(cid)!;
+              const b = sessionById.get(best)!;
+              if (a.created_at < b.created_at || (a.created_at === b.created_at && cid < best)) {
+                best = cid;
+              }
+            }
+            return best;
+          }
+          return cur;
+        };
+
+        this.transaction(() => {
+          const updSession = this.db.prepare(
+            "UPDATE sessions SET edge_kind = ?, logical_lane_id = ?, rolled_over_to = ? WHERE id = ?",
+          );
+          for (const s of allSessions) {
+            const expectedEdgeKind: "root" | "delegation" | "rollover" = rolloverTargets.has(s.id)
+              ? "rollover"
+              : s.parent_session_id && s.parent_session_id.trim().length > 0
+                ? "delegation"
+                : "root";
+            const expectedLaneId = resolveLogicalLaneId(s.id);
+            const expectedRolledOverTo = s.rolled_over_to ?? rolloverTargetBySource.get(s.id) ?? null;
+            if (
+              s.edge_kind !== expectedEdgeKind ||
+              s.logical_lane_id !== expectedLaneId ||
+              s.rolled_over_to !== expectedRolledOverTo
+            ) {
+              updSession.run(expectedEdgeKind, expectedLaneId, expectedRolledOverTo, s.id);
+            }
+          }
+        });
+      }
+    }
+
+    // Idempotent v11 backfill: upgrade active legacy sessions still pinned to default 200,000
+    // whose provider/model resolves to Gemini (1,000,000) or Codex/GPT-5 (272,000).
+    if (prevSchemaVersion < 11) {
+      const legacyWindowRows = this.db
+        .prepare(
+          `SELECT s.id, s.provider, s.model, b.default_provider, b.default_model
+           FROM sessions s
+           LEFT JOIN bots b ON b.id = s.bot_id
+           WHERE s.archived = 0
+             AND s.context_window_tokens = 200000`,
+        )
+        .all() as Array<{
+        id: string;
+        provider: string;
+        model: string;
+        default_provider: string | null;
+        default_model: string | null;
+      }>;
+      if (legacyWindowRows.length > 0) {
+        const updates: Array<{ id: string; windowTokens: number }> = [];
+        for (const row of legacyWindowRows) {
+          const rawProvider = row.provider.trim();
+          const rawModel = row.model.trim();
+          const effectiveProvider = rawProvider || row.default_provider?.trim() || "";
+          const effectiveModel =
+            rawModel && rawModel.toLowerCase() !== "default"
+              ? rawModel
+              : (row.default_model?.trim() || rawModel);
+          const resolvedWindow = resolveDefaultContextWindowTokens(effectiveProvider, effectiveModel);
+          if (resolvedWindow !== 200_000) {
+            updates.push({ id: row.id, windowTokens: resolvedWindow });
+          }
+        }
+        if (updates.length > 0) {
+          this.transaction(() => {
+            const updWindow = this.db.prepare(
+              "UPDATE sessions SET context_window_tokens = ? WHERE id = ? AND archived = 0 AND context_window_tokens = 200000",
+            );
+            for (const item of updates) {
+              updWindow.run(item.windowTokens, item.id);
+            }
+          });
+        }
+      }
+    }
+
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")
       .run(String(SCHEMA_VERSION));

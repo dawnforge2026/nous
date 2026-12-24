@@ -19,6 +19,40 @@ export function isMacOS(platformOverride?: string): boolean {
 }
 
 /**
+ * Detects Windows safely in browser, WebView2, and Node/Vitest environments.
+ */
+export function isWindowsOS(platformOverride?: string): boolean {
+  if (typeof platformOverride === "string") {
+    return /win/i.test(platformOverride);
+  }
+  if (typeof navigator === "undefined") return false;
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+  const raw = nav.userAgentData?.platform || nav.platform || nav.userAgent || "";
+  return /win/i.test(raw);
+}
+
+/**
+ * Returns the localized native OS credential store name for user-facing copy:
+ * - Windows: `"Windows 凭据管理器"`
+ * - macOS: `"macOS 钥匙串"`
+ * - Linux / other: `"系统密钥环"`
+ */
+export function credentialStoreName(platformOverride?: string): string {
+  if (isWindowsOS(platformOverride)) return "Windows 凭据管理器";
+  if (isMacOS(platformOverride)) return "macOS 钥匙串";
+  return "系统密钥环";
+}
+
+/**
+ * Returns `{ "data-tauri-drag-region": "" }` ONLY when running inside a macOS Overlay titlebar.
+ * Windows and Linux retain native OS titlebars and MUST NEVER attach page drag regions,
+ * preventing accidental window dragging when selecting page headings (PR-A-P0-6).
+ */
+export function macDragRegionProps(isMacOverlay: boolean): Record<string, string> {
+  return isMacOverlay ? { "data-tauri-drag-region": "" } : {};
+}
+
+/**
  * Returns `"⌘"` on macOS and `"Ctrl"` on Windows/Linux.
  */
 export function modKeyLabel(macOverride?: boolean): "⌘" | "Ctrl" {

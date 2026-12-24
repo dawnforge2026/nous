@@ -308,4 +308,102 @@ describe("@nous/hub ControlledToolGateway (MCP-over-ACP L2 isolation)", () => {
     gateway.dispose();
     coreDb.close();
   });
+
+  it("[BE-P1-3] redacts ghu_, 15-char ghp_, Telegram bot tokens, and truncated PEM headers before persisting L2 approval requests", async () => {
+    const hostPlatform =
+      process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
+    const coreDb = new CoreDatabase(":memory:");
+    const bus = new CoreEventBus();
+    const orch = new CoreOrchestrator(coreDb, bus);
+
+    orch.upsertNode({
+      id: "n-redact",
+      name: "N-Redact",
+      platform: hostPlatform,
+      arch: "x64",
+      publicKey: "pk",
+      capabilities: { acpProviders: [], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+      allowedRoots: [],
+    });
+    const bot = orch.createBot({
+      name: "dev-redact",
+      defaultNodeId: "n-redact",
+      defaultProvider: "mock",
+      defaultModel: "m1",
+      homeDir: "/tmp",
+      permissionPolicy: "L1",
+    });
+    const sess = orch.createSession({ botId: bot.id });
+    const gateway = new ControlledToolGateway(orch, bus, "hub-secret-redact", 5000);
+
+    const ghuToken = "ghu_1234567890abcdef";
+    const shortGhpToken = "ghp_1234567890abcde";
+    const telegramToken = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
+    const truncatedPem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtrunc";
+
+    let handlerSawRaw = "";
+    gateway.registerTool(
+      {
+        name: "sensitive_tool",
+        description: "L2 tool with secret arguments",
+        level: "L2",
+        inputSchema: { type: "object", properties: { cmd: { type: "string" } } },
+      },
+      async (args) => {
+        handlerSawRaw = String(args.cmd ?? "");
+        return { ok: true };
+      },
+      (args) => ({
+        summary: `Run ${String(args.cmd)}`,
+        commandPreview: `preview ${String(args.cmd)}`,
+        matchedRule: "hub_tool:sensitive_tool",
+        matchedSnippet: `snippet ${String(args.cmd)}`,
+      }),
+    );
+
+    const pendingPayloads: Array<Record<string, unknown>> = [];
+    const unsub = bus.onDurable((evt) => {
+      if (evt.kind === "approval_req") {
+        pendingPayloads.push(evt.payload as Record<string, unknown>);
+      }
+    });
+
+    const combined = `${ghuToken} ${shortGhpToken} ${telegramToken} ${truncatedPem}`;
+    const callPromise = gateway.invokeTool(sess.id, "sensitive_tool", {
+      cmd: combined,
+      nested: { pem: truncatedPem },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pendingPayloads).toHaveLength(1);
+
+    const persistedStr = JSON.stringify(pendingPayloads[0]);
+    expect(persistedStr).not.toContain(ghuToken);
+    expect(persistedStr).not.toContain(shortGhpToken);
+    expect(persistedStr).not.toContain(telegramToken);
+    expect(persistedStr).not.toContain("BEGIN RSA PRIVATE KEY");
+    expect(persistedStr).toContain("[REDACTED_SECRET]");
+
+    const dbApprovals = orch.listPendingApprovals(10);
+    const dbStr = JSON.stringify(dbApprovals);
+    expect(dbStr).not.toContain(ghuToken);
+    expect(dbStr).not.toContain(shortGhpToken);
+    expect(dbStr).not.toContain(telegramToken);
+    expect(dbStr).not.toContain("BEGIN RSA PRIVATE KEY");
+
+    orch.resolveApproval({
+      approvalId: String(pendingPayloads[0]!.approvalId),
+      sessionId: sess.id,
+      decision: "allow_once",
+      resolvedBy: "owner",
+      dispatchToNode: false,
+    });
+    const res = await callPromise;
+    expect(res.ok).toBe(true);
+    // Handler still receives original args unmodified
+    expect(handlerSawRaw).toBe(combined);
+
+    unsub();
+    gateway.dispose();
+    coreDb.close();
+  });
 });

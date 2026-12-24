@@ -1,6 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import * as Popover from "@radix-ui/react-popover";
+import hljs from "highlight.js/lib/core";
+import hljsBash from "highlight.js/lib/languages/bash";
+import hljsJavascript from "highlight.js/lib/languages/javascript";
+import hljsJson from "highlight.js/lib/languages/json";
+import hljsPowershell from "highlight.js/lib/languages/powershell";
+import hljsPython from "highlight.js/lib/languages/python";
+import hljsSql from "highlight.js/lib/languages/sql";
+import hljsTypescript from "highlight.js/lib/languages/typescript";
 import { toast } from "sonner";
 import {
   ArrowDown,
@@ -13,15 +21,17 @@ import {
   ChevronRight,
   Clock,
   Copy,
-  FileCode2,
+  FileText,
   FolderGit2,
   GitBranch,
   GitCompare,
   Globe,
+  History,
   Info,
   Layers,
   Loader2,
   MessageSquareShare,
+  MoreHorizontal,
   OctagonX,
   Paperclip,
   Pencil,
@@ -38,6 +48,9 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  bindSessionToWorkstream,
+  fetchSessionEvents,
+  fetchSessionRolloverChain,
   formatCompactNumber,
   formatNodeDisplay,
   formatPermissionBadge,
@@ -49,27 +62,42 @@ import {
   WORKSTREAM_STAGE_PRESETS,
   type BotSummary,
   type DurableEventRecord,
+  type LiveStepUsage,
   type NodeSummary,
   type PermissionCapability,
   type ProjectSummary,
   type ProviderCatalogEntry,
+  type RolloverChainGeneration,
+  type RolloverChainResponse,
   type SessionContextMode,
   type SessionSummary,
+  type TokenQuadrant,
   type UploadedArtifactRef,
   type WorkstreamSummary,
 } from "../lib/api.js";
 import {
   buildConversationTimeline,
   computeCacheHitPercent,
+  extractQuickReplyOptions,
+  formatDurationHuman,
+  formatRelativeTime,
   formatToolPayload,
+  getSessionStatusMeta,
   parseChannelMessage,
   parseChildReport,
   type CheckpointSummary,
   type ConversationTurn,
+  type ParsedChannelMessage,
   type ToolExecutionStep,
+  type TurnApprovalItem,
   type TurnChildReportItem,
 } from "../lib/chat-stream.js";
-import { copyTextToClipboard, formatShortcut } from "../lib/platform.js";
+import {
+  computeContextWaterLevel,
+  formatRolloverBadge,
+  formatTokenCompact,
+} from "../lib/rollover-chains.js";
+import { copyTextToClipboard, formatShortcut, macDragRegionProps } from "../lib/platform.js";
 import {
   getDesktopRuntimeInfo,
   readDroppedFileBase64,
@@ -80,18 +108,40 @@ import type { BotHubSubTab } from "../views/BotHubView.js";
 import { useConfirm } from "./ConfirmDialog.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 import type { InspectorDiffMode, InspectorTab } from "./RightInspector.js";
+import { SessionPlanBar } from "./SessionPlanBar.js";
+
+hljs.registerLanguage("bash", hljsBash);
+hljs.registerLanguage("json", hljsJson);
+hljs.registerLanguage("powershell", hljsPowershell);
+hljs.registerLanguage("sql", hljsSql);
+hljs.registerLanguage("python", hljsPython);
+hljs.registerLanguage("javascript", hljsJavascript);
+hljs.registerLanguage("typescript", hljsTypescript);
 
 export interface InspectorOpenContext {
   fromRef?: string;
   toRef?: string;
   turnIndex?: number;
   childSessionId?: string;
+  focusBotId?: string;
   nodeId?: string;
   worktreePath?: string;
   diffMode?: InspectorDiffMode;
+  filePath?: string;
 }
 
-interface ConversationStageProps {
+export interface LiveRolloverEvent {
+  fromSessionId: string;
+  toSessionId: string;
+  logicalLaneId?: string;
+  generationIndex?: number;
+  rolloverReason?: string | null;
+  continuityBrief?: string | null;
+  rolloverCount?: number;
+  timestamp?: number;
+}
+
+export interface ConversationStageProps {
   hubUrl: string;
   theme?: "light" | "dark";
   session: SessionSummary;
@@ -105,9 +155,37 @@ interface ConversationStageProps {
   liveText: string;
   liveThinking: string;
   eventTick: number;
+  /** Session ID associated with the latest durable WS `eventTick` (isolates reloads to active session — FE-P1-1). */
+  lastEventSessionId?: string | null;
+  /** Incremented ONLY when `/ws/ui` reconnects after a disconnect (FE-P1-1). */
+  reconnectTick?: number;
   highlightTurnIndex?: number | null;
   /** Optional left clearance (px) for macOS Overlay traffic lights when sidebar is collapsed. */
   topBarLeftInset?: number;
+  /** Optional macOS Overlay titlebar flag controlling `data-tauri-drag-region` (never attached on Windows). */
+  isMacOverlay?: boolean;
+  /** Optional RightInspector open flag; hides duplicate Diff/终端/速览 buttons in middle topbar when true. */
+  inspectorOpen?: boolean;
+  /** Optional ordered rollover chain segments `[S1 ... Sk]` for predecessor dropdown & read-only banner. */
+  rolloverSegments?: SessionSummary[];
+  /** Optional live WS `step_usage` for this session driving real-time topbar context water-level bar. */
+  liveStepUsage?: LiveStepUsage | null;
+  /** Optional live WS `session_rolled_over` frame triggering seamless in-place rollover handoff. */
+  liveRolloverEvent?: LiveRolloverEvent | null;
+  /** Optional callback invoked immediately once `liveRolloverEvent` is consumed so it cannot re-fire on back-navigation. */
+  onConsumeLiveRollover?: () => void;
+  /** Optional callback invoked on seamless in-place rollover without unmounting or wiping history. */
+  onSeamlessSessionRollover?: (
+    nextSessionId: string,
+    prevSessionId: string,
+    meta?: {
+      rolloverReason?: string | null;
+      continuityBrief?: string | null;
+      logicalLaneId?: string;
+    },
+  ) => void;
+  /** Optional handler invoked when clicking a repository file path inside Markdown content. */
+  onOpenFile?: (filePath: string) => void;
   onClearHighlightTurn?: () => void;
   onOpenBot?: (botId: string, subTab?: BotHubSubTab) => void;
   onOpenSession?: (sessionId: string) => void;
@@ -116,6 +194,115 @@ interface ConversationStageProps {
   onRefresh: () => void;
   onOpenInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
   onCreateNewSessionForBot: (botId: string) => void;
+}
+
+export type SessionPropSyncAction = "preserve_stitched" | "clean_reset";
+
+/**
+ * Pure decision helper for syncing `session.id` prop changes in `<ConversationStage>` (FE-R2-P1-1).
+ * In-place seamless rollover handoff is strictly driven by `sendTurnPrompt` receipt or an unconsumed
+ * `liveRolloverEvent`; manual `session.id` navigation (including jumping `Gen#1 -> Gen#3` via「回到最新段」)
+ * MUST ALWAYS perform a clean reset and load the true `rolloverChain` instead of fabricating a fake
+ * rollover divider skipping intermediate generations.
+ */
+export function resolveSessionPropSyncAction(
+  incomingSessionId: string,
+  activeStreamSessionId: string,
+): SessionPropSyncAction {
+  return incomingSessionId === activeStreamSessionId ? "preserve_stitched" : "clean_reset";
+}
+
+export type LiveRolloverConsumptionDecision =
+  | { action: "ignore" }
+  | { action: "consume_only" }
+  | { action: "handoff_and_consume"; key: string };
+
+/**
+ * Pure decision helper for consuming `liveRolloverEvent` inside `<ConversationStage>` (FE-R2-P1-1).
+ * Ensures every matching or already-applied rollover event is cleared via `onConsumeLiveRollover` so
+ * navigating back to `Gen#1` right after live rollover never bounces the user forward again.
+ */
+export function evaluateLiveRolloverEvent(params: {
+  event: LiveRolloverEvent | null;
+  activeStreamSessionId: string;
+  lastProcessedKey: string;
+}): LiveRolloverConsumptionDecision {
+  const { event, activeStreamSessionId, lastProcessedKey } = params;
+  if (!event || !event.fromSessionId || !event.toSessionId) {
+    return { action: "ignore" };
+  }
+  const key = `${event.fromSessionId}->${event.toSessionId}`;
+  if (lastProcessedKey === key || event.toSessionId === activeStreamSessionId) {
+    return { action: "consume_only" };
+  }
+  if (event.fromSessionId !== activeStreamSessionId) {
+    return { action: "ignore" };
+  }
+  return { action: "handoff_and_consume", key };
+}
+
+/**
+ * Pure decision helper determining whether `<ConversationStage>` should issue
+ * `GET /api/v1/sessions/:id/events?tail=300` (FE-P1-1).
+ * Eliminates idle 10s polling storms when only node heartbeats or other sessions fire.
+ */
+export function shouldReloadConversationEvents(opts: {
+  targetChanged: boolean;
+  eventTickChanged: boolean;
+  reconnectTickChanged: boolean;
+  activeStreamSessionId: string;
+  lastEventSessionId?: string | null;
+}): boolean {
+  if (opts.targetChanged) return true;
+  if (opts.reconnectTickChanged) return true;
+  if (!opts.eventTickChanged) return false;
+  if (opts.lastEventSessionId !== undefined) {
+    return opts.lastEventSessionId === opts.activeStreamSessionId;
+  }
+  return true;
+}
+
+/**
+ * Filters `childSessions` for inline「跨机委派」cards so rollover successors belonging to the
+ * SAME rollover chain (`rolledOverTo`, `rolloverSegments`, `chainGenerationIds`, `edgeKind === "rollover"`,
+ * or shared `logicalLaneId`) are NEVER mislabelled as cross-machine delegations (FE-P1-5).
+ */
+export function filterDelegationChildSessions(
+  childSessions: readonly SessionSummary[],
+  opts: {
+    session: Pick<SessionSummary, "id" | "rolledOverTo" | "logicalLaneId">;
+    activeStreamSessionId?: string;
+    rolloverSegments?: readonly Pick<SessionSummary, "id" | "rolledOverTo" | "logicalLaneId">[];
+    chainGenerationIds?: readonly string[];
+  },
+): SessionSummary[] {
+  const excludedIds = new Set<string>([opts.session.id]);
+  if (opts.activeStreamSessionId) excludedIds.add(opts.activeStreamSessionId);
+  const directNext = opts.session.rolledOverTo?.trim();
+  if (directNext) excludedIds.add(directNext);
+
+  const laneIds = new Set<string>();
+  const primaryLane = opts.session.logicalLaneId?.trim();
+  if (primaryLane) laneIds.add(primaryLane);
+
+  for (const seg of opts.rolloverSegments ?? []) {
+    if (seg.id) excludedIds.add(seg.id);
+    const segNext = seg.rolledOverTo?.trim();
+    if (segNext) excludedIds.add(segNext);
+    const segLane = seg.logicalLaneId?.trim();
+    if (segLane) laneIds.add(segLane);
+  }
+  for (const gid of opts.chainGenerationIds ?? []) {
+    if (gid) excludedIds.add(gid);
+  }
+
+  return childSessions.filter((child) => {
+    if (excludedIds.has(child.id)) return false;
+    if (child.edgeKind === "rollover") return false;
+    const childLane = child.logicalLaneId?.trim();
+    if (childLane && laneIds.has(childLane)) return false;
+    return true;
+  });
 }
 
 interface PendingAttachment {
@@ -143,6 +330,7 @@ const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|ico|heic|avif)$/i;
 const SLASH_COMMANDS = [
   { cmd: "/new", desc: "为当前 Bot 开启新会话" },
   { cmd: "/diff", desc: "在右侧打开代码 Diff 抽屉" },
+  { cmd: "/files", desc: "在右侧打开仓库文件浏览器" },
   { cmd: "/terminal", desc: "在右侧打开节点交互终端" },
   { cmd: "/info", desc: "查看 Bot 知识速览与会话信息" },
 ] as const;
@@ -165,22 +353,70 @@ function formatClockTime(ts?: number): string {
   return `${hh}:${mm}:${ss}`;
 }
 
-function formatDurationMs(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return "";
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  const sec = ms / 1000;
-  if (sec < 60) return `${sec.toFixed(1)}s`;
-  const m = Math.floor(sec / 60);
-  const rem = Math.round(sec % 60);
-  return `${m}m ${rem}s`;
+/**
+ * Cleans relative traversal paths (`../../../.nous-profiles/.../foo.ts`) and long deep absolute paths
+ * into friendly short basenames for tool cards while preserving full text in tooltips (PR-B-3 #6).
+ */
+function cleanToolDisplayPath(text: string): string {
+  if (!text) return "";
+  let cleaned = text.replace(/(?:\.\.[\\/]){1,}[^\s"'`,;)\]}]+/g, (match) => {
+    const parts = match.replace(/\\/g, "/").split("/").filter((seg) => seg && seg !== "." && seg !== "..");
+    if (parts.length === 0) return match;
+    return parts.length >= 2 ? `${parts[parts.length - 2]}/${parts[parts.length - 1]}` : parts[parts.length - 1]!;
+  });
+  cleaned = cleaned.replace(/(?:\/[^\s"'`,;)\]}]+){4,}/g, (match) => {
+    const parts = match.split("/").filter(Boolean);
+    if (parts.length < 4) return match;
+    if (parts.some((p) => p.startsWith(".nous-") || p === "worktrees" || p === "Users" || p === "home")) {
+      return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+    }
+    return match;
+  });
+  return cleaned;
+}
+
+/**
+ * Aggregates tool steps into concise category counts, e.g. `Read ×4 · Shell ×6 · MCP ×3` (PR-B-3 #6).
+ */
+function summarizeToolsByCategory(tools: ToolExecutionStep[]): string {
+  const counts = new Map<string, number>();
+  for (const step of tools) {
+    let bucket: string;
+    switch (step.category) {
+      case "read":
+        bucket = "Read";
+        break;
+      case "edit":
+        bucket = "Edit";
+        break;
+      case "exec":
+        bucket = "Shell";
+        break;
+      case "delegate":
+        bucket = "Delegate";
+        break;
+      case "browser":
+        bucket = "Browser";
+        break;
+      case "knowledge":
+        bucket = "Knowledge";
+        break;
+      default: {
+        const lower = step.name.toLowerCase();
+        bucket = lower.startsWith("mcp") || lower.startsWith("nous_") || lower.includes("__") ? "MCP" : "Tool";
+        break;
+      }
+    }
+    counts.set(bucket, (counts.get(bucket) ?? 0) + 1);
+  }
+  return [...counts.entries()].map(([cat, count]) => `${cat} ×${count}`).join(" · ");
 }
 
 function ToolCategoryIcon({ category }: { category: ToolExecutionStep["category"] }) {
   switch (category) {
     case "read":
-      return <BookOpen size={13} style={{ flexShrink: 0 }} />;
     case "edit":
-      return <FileCode2 size={13} style={{ flexShrink: 0 }} />;
+      return <FileText size={13} style={{ flexShrink: 0 }} />;
     case "exec":
       return <Terminal size={13} style={{ flexShrink: 0 }} />;
     case "delegate":
@@ -204,7 +440,7 @@ function ToolTimelineGroup({ tools }: { tools: ToolExecutionStep[] }) {
   const runningStep = tools.find((t) => t.status === "running");
   const cancelledCount = tools.filter((t) => t.status === "cancelled").length;
   const errorCount = tools.filter((t) => t.status === "error").length;
-  const distinctNames = [...new Set(tools.map((t) => t.label || t.name))].slice(0, 3).join(", ");
+  const categorySummary = summarizeToolsByCategory(tools);
 
   return (
     <div
@@ -245,12 +481,7 @@ function ToolTimelineGroup({ tools }: { tools: ToolExecutionStep[] }) {
           }}
         >
           {runningStep ? (
-            <Loader2
-              size={13}
-              className="animate-spin"
-              color="var(--accent-primary)"
-              style={{ flexShrink: 0 }}
-            />
+            <span className="status-dot running" style={{ flexShrink: 0 }} />
           ) : cancelledCount > 0 ? (
             <OctagonX size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />
           ) : (
@@ -269,10 +500,10 @@ function ToolTimelineGroup({ tools }: { tools: ToolExecutionStep[] }) {
             }}
           >
             {runningStep
-              ? `正在执行 · ${runningStep.label}`
+              ? `执行中 · ${cleanToolDisplayPath(runningStep.label)}`
               : cancelledCount > 0
-                ? `已中止 (${tools.length} 步工具)`
-                : `已执行 ${tools.length} 步工具${totalMs > 0 ? ` · ${(totalMs / 1000).toFixed(totalMs >= 1000 ? 1 : 2)}s` : ""}`}
+                ? `已中止 (${tools.length} 步)`
+                : `${tools.length} 步工具${totalMs > 0 ? ` · ${formatDurationHuman(totalMs)}` : ""}`}
           </span>
           <span
             className="mono"
@@ -285,8 +516,9 @@ function ToolTimelineGroup({ tools }: { tools: ToolExecutionStep[] }) {
               textOverflow: "ellipsis",
               whiteSpace: "nowrap",
             }}
+            title={categorySummary}
           >
-            [{distinctNames}]
+            {categorySummary}
           </span>
           {errorCount > 0 && (
             <span className="ui-badge ui-badge-danger" style={{ flexShrink: 0, whiteSpace: "nowrap" }}>
@@ -320,6 +552,7 @@ function ToolTimelineGroup({ tools }: { tools: ToolExecutionStep[] }) {
             const isCancelled = step.status === "cancelled";
             const formattedInput = step.input !== undefined ? formatToolPayload(step.input) : "";
             const formattedOutput = step.output !== undefined ? formatToolPayload(step.output) : "";
+            const cleanDetail = step.detail ? cleanToolDisplayPath(step.detail) : "";
             return (
               <div
                 key={step.id}
@@ -360,11 +593,12 @@ function ToolTimelineGroup({ tools }: { tools: ToolExecutionStep[] }) {
                   >
                     <ToolCategoryIcon category={step.category} />
                     <span style={{ fontWeight: 500, flexShrink: 0, whiteSpace: "nowrap" }}>
-                      {step.label}
+                      {cleanToolDisplayPath(step.label)}
                     </span>
-                    {step.detail && (
+                    {cleanDetail && (
                       <span
                         className="mono"
+                        title={step.detail}
                         style={{
                           fontSize: 11,
                           color: "var(--text-muted)",
@@ -375,7 +609,7 @@ function ToolTimelineGroup({ tools }: { tools: ToolExecutionStep[] }) {
                           whiteSpace: "nowrap",
                         }}
                       >
-                        {step.detail}
+                        {cleanDetail}
                       </span>
                     )}
                   </span>
@@ -388,11 +622,12 @@ function ToolTimelineGroup({ tools }: { tools: ToolExecutionStep[] }) {
                       whiteSpace: "nowrap",
                     }}
                   >
-                    {step.durationMs !== undefined && (
+                    {step.durationMs !== undefined && step.durationMs > 0 && (
                       <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {step.durationMs}ms
+                        {formatDurationHuman(step.durationMs)}
                       </span>
                     )}
+                    {step.status === "running" && <span className="status-dot running" />}
                     {isCancelled && <span className="ui-badge">已中止</span>}
                     {step.isError && <span className="ui-badge ui-badge-danger">error</span>}
                     {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
@@ -472,9 +707,10 @@ function ThinkingBlock({
     if (live) setOpen(true);
   }, [live]);
 
+  // Single stopwatch lives in the Assistant Turn Shell header; avoid duplicate live timers here (PR-B-3 #1)
   const label = live
-    ? `正在深度思考${durationMs ? ` · ${(durationMs / 1000).toFixed(1)}s` : ""}`
-    : `思考过程${durationMs ? ` · ${(durationMs / 1000).toFixed(1)}s` : ""}`;
+    ? "正在深度思考…"
+    : `思考过程${durationMs && durationMs > 0 ? ` · ${formatDurationHuman(durationMs)}` : ""}`;
 
   return (
     <div
@@ -530,22 +766,438 @@ function ThinkingBlock({
   );
 }
 
+/**
+ * Safely truncates Markdown preview without leaving unclosed triple-backtick fences,
+ * broken inline backticks, or mid-sentence hard cuts (PR-B-3 #3).
+ */
+function truncateMarkdownSafely(
+  md: string,
+  maxChars = 640,
+  maxLines = 12,
+): { preview: string; truncated: boolean } {
+  const normalized = md.replace(/\r\n/g, "\n").trim();
+  if (!normalized) return { preview: "", truncated: false };
+  const allLines = normalized.split("\n");
+  if (normalized.length <= maxChars && allLines.length <= maxLines) {
+    return { preview: normalized, truncated: false };
+  }
+
+  const kept: string[] = [];
+  let charCount = 0;
+  let openFenceMarker: string | null = null;
+
+  for (let i = 0; i < allLines.length; i++) {
+    const line = allLines[i]!;
+    const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
+
+    if (kept.length >= maxLines || (charCount > 0 && charCount + line.length + 1 > maxChars)) {
+      if (kept.length === 0) {
+        // First line alone exceeds maxChars: break at sentence or word boundary
+        let slice = line.slice(0, maxChars);
+        const punctIdx = Math.max(
+          slice.lastIndexOf("。"),
+          slice.lastIndexOf("！"),
+          slice.lastIndexOf("？"),
+          slice.lastIndexOf("；"),
+          slice.lastIndexOf(". "),
+          slice.lastIndexOf("\n"),
+        );
+        if (punctIdx >= Math.floor(maxChars * 0.45)) {
+          slice = slice.slice(0, punctIdx + 1);
+        } else {
+          const spaceIdx = slice.lastIndexOf(" ");
+          if (spaceIdx >= Math.floor(maxChars * 0.6)) {
+            slice = slice.slice(0, spaceIdx);
+          }
+        }
+        // Avoid dangling unclosed inline backtick
+        const tickCount = (slice.match(/`/g) ?? []).length;
+        if (tickCount % 2 === 1) {
+          const lastTick = slice.lastIndexOf("`");
+          if (lastTick >= 0) slice = slice.slice(0, lastTick);
+        }
+        kept.push(slice.trimEnd());
+      }
+      break;
+    }
+
+    if (fenceMatch) {
+      const marker = fenceMatch[1]![0]!.repeat(fenceMatch[1]!.length);
+      if (openFenceMarker === null) {
+        openFenceMarker = marker;
+      } else if (line.trim().startsWith(openFenceMarker[0]!.repeat(3))) {
+        openFenceMarker = null;
+      }
+    }
+
+    kept.push(line);
+    charCount += line.length + 1;
+  }
+
+  // Trim trailing empty lines or bare heading/fence opener left dangling at the cut edge
+  while (kept.length > 1) {
+    const last = kept[kept.length - 1]!.trim();
+    if (!last || /^#{1,6}\s*$/.test(last)) {
+      kept.pop();
+    } else if (/^(`{3,}|~{3,})/.test(last) && openFenceMarker !== null) {
+      kept.pop();
+      openFenceMarker = null;
+    } else {
+      break;
+    }
+  }
+
+  let preview = kept.join("\n").trimEnd();
+  if (openFenceMarker !== null) {
+    preview = `${preview}\n${openFenceMarker}`;
+  } else {
+    // Ensure last prose line doesn't end with an unclosed inline backtick
+    const lastNl = preview.lastIndexOf("\n");
+    const tailLine = preview.slice(lastNl + 1);
+    if ((tailLine.match(/`/g) ?? []).length % 2 === 1) {
+      const idx = preview.lastIndexOf("`");
+      if (idx > lastNl) preview = preview.slice(0, idx).trimEnd();
+    }
+  }
+
+  return { preview, truncated: true };
+}
+
+const HEARTBEAT_STATUS_RE = /^(?:progress|heartbeat|running|working|status_update|pending|in_progress)$/i;
+const HEARTBEAT_LINE_RE =
+  /^(?:[-*]\s*)?(?:\[(?:进度|心跳|progress|heartbeat|状态更新|中间汇报)\]|\[\d{2}:\d{2}(?::\d{2})?\]\s*(?:进度|心跳|状态|正在|已耗时)|(?:进度更新|过程心跳|心跳日志)\s*[:：]|(?:⏱|⏳)\s*)/i;
+const CHINESE_PROGRESS_LINE_RE =
+  /^\s*(?:[-*]\s*)?(?:正在|已开始|等待|拉取中|编译中|执行中|排查中|同步中|检查中)/;
+const CHINESE_PROGRESS_MAX_LEN = 120;
+
+function isChineseProgressLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.length >= CHINESE_PROGRESS_MAX_LEN) return false;
+  return CHINESE_PROGRESS_LINE_RE.test(line);
+}
+
+export interface GroupedChildReport {
+  key: string;
+  eventId: string;
+  botName: string;
+  childSessionId?: string;
+  status?: string;
+  finalBody: string;
+  heartbeats: string[];
+  createdAt?: number;
+}
+
+interface ParsedBodyBlock {
+  lines: string[];
+  isCodeFence: boolean;
+  isHeading: boolean;
+}
+
+export function extractBodyHeartbeats(body: string): { finalBody: string; heartbeats: string[] } {
+  const normalized = body.replace(/\r\n/g, "\n").trim();
+  if (!normalized) return { finalBody: "", heartbeats: [] };
+
+  // Pass 1: Extract explicit heartbeat sections & tagged progress lines (fence-aware)
+  const rawLines = normalized.split("\n");
+  const heartbeats: string[] = [];
+  const pass1Lines: string[] = [];
+  let inCodeFence = false;
+  let openFenceChar: "`" | "~" | null = null;
+  let openFenceLen = 0;
+  let inHeartbeatSection = false;
+
+  for (const line of rawLines) {
+    const trimmed = line.trim();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      const ch = marker[0] as "`" | "~";
+      if (!inCodeFence) {
+        inCodeFence = true;
+        openFenceChar = ch;
+        openFenceLen = marker.length;
+      } else if (ch === openFenceChar && marker.length >= openFenceLen && trimmed === marker) {
+        inCodeFence = false;
+        openFenceChar = null;
+        openFenceLen = 0;
+      }
+    }
+    if (!inCodeFence) {
+      if (/^#{1,4}\s*(?:过程心跳|心跳日志|过程日志|中间进度|progress\s+log)/i.test(trimmed)) {
+        inHeartbeatSection = true;
+        continue;
+      }
+      if (inHeartbeatSection && /^#{1,4}\s+/.test(trimmed)) {
+        inHeartbeatSection = false;
+      }
+      if (inHeartbeatSection) {
+        if (trimmed) heartbeats.push(trimmed);
+        continue;
+      }
+      if (HEARTBEAT_LINE_RE.test(trimmed)) {
+        heartbeats.push(trimmed);
+        continue;
+      }
+    }
+    pass1Lines.push(line);
+  }
+
+  // Pass 2: Partition remaining content into fence-aware blocks and fold Chinese progress lines / blocks
+  // when followed by subsequent paragraphs or conclusions (FE-P1-5).
+  const blocks: ParsedBodyBlock[] = [];
+  let currLines: string[] = [];
+  let currIsCode = false;
+  let blockFenceChar: "`" | "~" | null = null;
+  let blockFenceLen = 0;
+
+  const flushBlock = () => {
+    if (currLines.length === 0) return;
+    const firstNonEmpty = currLines.find((l) => l.trim().length > 0)?.trim() ?? "";
+    blocks.push({
+      lines: currLines,
+      isCodeFence: currIsCode,
+      isHeading: !currIsCode && /^#{1,6}\s+/.test(firstNonEmpty),
+    });
+    currLines = [];
+    currIsCode = false;
+  };
+
+  for (const line of pass1Lines) {
+    const trimmed = line.trim();
+    if (blockFenceChar !== null) {
+      currLines.push(line);
+      const closeMatch = /^(`{3,}|~{3,})$/.exec(trimmed);
+      if (closeMatch && closeMatch[1]![0] === blockFenceChar && closeMatch[1]!.length >= blockFenceLen) {
+        blockFenceChar = null;
+        blockFenceLen = 0;
+        flushBlock();
+      }
+      continue;
+    }
+
+    const openMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (openMatch) {
+      flushBlock();
+      currIsCode = true;
+      blockFenceChar = openMatch[1]![0] as "`" | "~";
+      blockFenceLen = openMatch[1]!.length;
+      currLines.push(line);
+      continue;
+    }
+
+    if (!trimmed || /^[-*_]{3,}$/.test(trimmed)) {
+      flushBlock();
+      continue;
+    }
+
+    if (/^#{1,6}\s+/.test(trimmed)) {
+      flushBlock();
+      currLines.push(line);
+      continue;
+    }
+
+    currLines.push(line);
+  }
+  flushBlock();
+
+  const keptBlocks: ParsedBodyBlock[] = [];
+  let seenHeading = false;
+
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i]!;
+    const hasFollowingBlock = i < blocks.length - 1;
+    const nonEmptyLines = block.lines.filter((l) => l.trim().length > 0);
+
+    if (!block.isCodeFence && !block.isHeading && !seenHeading && nonEmptyLines.length > 0) {
+      const allLinesAreChineseProgress = nonEmptyLines.every((l) => isChineseProgressLine(l));
+
+      if (allLinesAreChineseProgress) {
+        if (hasFollowingBlock) {
+          for (const l of nonEmptyLines) {
+            heartbeats.push(l.trim());
+          }
+          continue;
+        }
+        // Sole/final block consisting purely of multiple Chinese progress lines: keep last as preview
+        if (nonEmptyLines.length > 1) {
+          for (let j = 0; j < nonEmptyLines.length - 1; j++) {
+            heartbeats.push(nonEmptyLines[j]!.trim());
+          }
+          keptBlocks.push({
+            lines: [nonEmptyLines[nonEmptyLines.length - 1]!],
+            isCodeFence: false,
+            isHeading: false,
+          });
+          continue;
+        }
+      } else if (
+        hasFollowingBlock &&
+        nonEmptyLines.length <= 3 &&
+        isChineseProgressLine(nonEmptyLines[0]!) &&
+        nonEmptyLines.every((l) => l.trim().length < CHINESE_PROGRESS_MAX_LEN)
+      ) {
+        // Short multi-line progress update block preceding a later block/conclusion
+        heartbeats.push(nonEmptyLines.map((l) => l.trim()).join(" "));
+        continue;
+      } else {
+        // Leading contiguous Chinese progress lines directly followed by conclusion lines in the same block
+        let leadCount = 0;
+        while (leadCount < block.lines.length && isChineseProgressLine(block.lines[leadCount]!)) {
+          leadCount += 1;
+        }
+        if (leadCount > 0 && leadCount < block.lines.length) {
+          for (let j = 0; j < leadCount; j++) {
+            heartbeats.push(block.lines[j]!.trim());
+          }
+          const tailLines = block.lines.slice(leadCount);
+          const firstTail = tailLines.find((l) => l.trim().length > 0)?.trim() ?? "";
+          const tailIsHeading = /^#{1,6}\s+/.test(firstTail);
+          if (tailIsHeading) seenHeading = true;
+          keptBlocks.push({
+            lines: tailLines,
+            isCodeFence: false,
+            isHeading: tailIsHeading,
+          });
+          continue;
+        }
+      }
+    }
+
+    if (block.isHeading) {
+      seenHeading = true;
+    }
+    keptBlocks.push(block);
+  }
+
+  const finalBody = keptBlocks
+    .map((b) => b.lines.join("\n"))
+    .join("\n\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  // Never drop everything if the entire body consisted only of heartbeat lines
+  if (!finalBody && heartbeats.length > 0) {
+    return { finalBody: heartbeats[heartbeats.length - 1]!, heartbeats: heartbeats.slice(0, -1) };
+  }
+  return { finalBody, heartbeats };
+}
+
+export function groupChildReportsForTurn(
+  reports: Array<Pick<TurnChildReportItem, "botName" | "childSessionId" | "status" | "body" | "eventId"> & { createdAt?: number }>,
+): GroupedChildReport[] {
+  const groups = new Map<string, GroupedChildReport & { hasFinal: boolean }>();
+  const order: string[] = [];
+
+  for (let i = 0; i < reports.length; i++) {
+    const rep = reports[i]!;
+    const key = rep.childSessionId ? `sess:${rep.childSessionId}` : `bot:${rep.botName}`;
+    const isHeartbeatStatus = Boolean(rep.status && HEARTBEAT_STATUS_RE.test(rep.status.trim()));
+    const extracted = extractBodyHeartbeats(rep.body || "");
+
+    const existing = groups.get(key);
+    if (!existing) {
+      order.push(key);
+      groups.set(key, {
+        key,
+        eventId: rep.eventId,
+        botName: rep.botName,
+        childSessionId: rep.childSessionId,
+        status: rep.status,
+        finalBody: isHeartbeatStatus ? "" : extracted.finalBody,
+        hasFinal: !isHeartbeatStatus && Boolean(extracted.finalBody),
+        heartbeats: isHeartbeatStatus
+          ? [...extracted.heartbeats, ...(extracted.finalBody ? [extracted.finalBody] : [])]
+          : extracted.heartbeats,
+        createdAt: rep.createdAt,
+      });
+    } else if (!isHeartbeatStatus) {
+      if (existing.hasFinal && existing.finalBody) {
+        existing.heartbeats.push(existing.finalBody);
+      }
+      existing.finalBody = extracted.finalBody;
+      existing.hasFinal = Boolean(extracted.finalBody);
+      existing.heartbeats.push(...extracted.heartbeats);
+      existing.status = rep.status ?? existing.status;
+      existing.eventId = rep.eventId;
+      existing.createdAt = rep.createdAt ?? existing.createdAt;
+    } else {
+      existing.heartbeats.push(...extracted.heartbeats);
+      if (extracted.finalBody) existing.heartbeats.push(extracted.finalBody);
+      if (!existing.status && rep.status) existing.status = rep.status;
+    }
+  }
+
+  return order.map((k) => {
+    const { hasFinal: _hasFinal, ...group } = groups.get(k)!;
+    if (!group.finalBody && group.heartbeats.length > 0) {
+      return {
+        ...group,
+        finalBody: group.heartbeats[group.heartbeats.length - 1]!,
+        heartbeats: group.heartbeats.slice(0, -1),
+      };
+    }
+    return group;
+  });
+}
+
+function getChildReportStatusDisplay(status?: string): { label: string; badgeClass: string } | null {
+  const raw = status?.trim();
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  if (lower === "succeeded" || lower === "completed" || lower === "ok" || lower === "success" || lower === "done") {
+    return { label: "已完成", badgeClass: "ui-badge-ok" };
+  }
+  if (lower === "failed" || lower === "error" || lower === "timeout") {
+    return { label: "执行失败", badgeClass: "ui-badge-danger" };
+  }
+  if (lower === "cancelled" || lower === "canceled") {
+    return { label: "已中止", badgeClass: "" };
+  }
+  if (HEARTBEAT_STATUS_RE.test(lower)) {
+    return { label: "执行中", badgeClass: "ui-badge-accent" };
+  }
+  return { label: raw, badgeClass: "" };
+}
+
 function ChildReportCard({
   report,
+  childSession,
   theme,
   onOpenChildSession,
+  onOpenFile,
 }: {
-  report: Pick<TurnChildReportItem, "botName" | "childSessionId" | "status" | "body" | "eventId">;
+  report: GroupedChildReport;
+  childSession?: SessionSummary;
   theme: "light" | "dark";
   onOpenChildSession?: (childSessionId: string) => void;
+  onOpenFile?: (filePath: string) => void;
 }) {
+  const [heartbeatsOpen, setHeartbeatsOpen] = useState(false);
+  const [expandedInline, setExpandedInline] = useState(false);
+
+  const statusDisplay = getChildReportStatusDisplay(report.status);
+  const durationMs = useMemo(() => {
+    if (!childSession) return 0;
+    const endTs = Math.max(childSession.updatedAt || 0, report.createdAt || 0);
+    return endTs > childSession.createdAt ? endTs - childSession.createdAt : 0;
+  }, [childSession, report.createdAt]);
+
+  const { preview, truncated } = useMemo(
+    () => truncateMarkdownSafely(report.finalBody || "_（无正文内容）_"),
+    [report.finalBody],
+  );
+
+  const renderedMarkdown = expandedInline ? report.finalBody || "_（无正文内容）_" : preview;
+  const showFade = truncated && !expandedInline;
+
   return (
     <div
       data-testid="child-report-card"
+      data-status={report.status ?? ""}
       style={{
         border: "1px solid var(--border-hairline)",
         borderLeft: "3px solid var(--accent-teal)",
-        borderRadius: 11,
+        borderRadius: 10,
         padding: "10px 14px",
         background: "var(--bg-surface)",
         boxShadow: "var(--shadow-xs)",
@@ -563,34 +1215,787 @@ function ChildReportCard({
           flexWrap: "wrap",
         }}
       >
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600 }}>
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600, flexWrap: "wrap" }}>
           <MessageSquareShare size={14} color="var(--accent-teal)" style={{ flexShrink: 0 }} />
           <span>子 Bot 协作回报 · {report.botName}</span>
-          {report.status && (
-            <span className={`ui-badge ${report.status === "completed" || report.status === "ok" ? "ui-badge-ok" : ""}`}>
-              {report.status}
+          {statusDisplay && (
+            <span className={`ui-badge ${statusDisplay.badgeClass}`} title={report.status}>
+              {statusDisplay.label}
+            </span>
+          )}
+          {durationMs > 0 && (
+            <span className="mono" style={{ fontSize: 11, fontWeight: 400, color: "var(--text-muted)" }}>
+              · {formatDurationHuman(durationMs)}
             </span>
           )}
         </span>
-        {report.childSessionId && onOpenChildSession && (
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          {report.childSessionId && onOpenChildSession && (
+            <button
+              type="button"
+              className="ui-btn ui-btn-ghost ui-btn-xs"
+              onClick={() => onOpenChildSession(report.childSessionId!)}
+            >
+              查看子会话全文
+            </button>
+          )}
+        </div>
+      </div>
+
+      {report.heartbeats.length > 0 && (
+        <div
+          style={{
+            border: "1px solid var(--border-hairline)",
+            borderRadius: 8,
+            background: "var(--bg-subtle)",
+            overflow: "hidden",
+          }}
+        >
+          <button
+            type="button"
+            data-testid="child-report-heartbeats-toggle"
+            onClick={() => setHeartbeatsOpen((v) => !v)}
+            style={{
+              width: "100%",
+              border: "none",
+              background: "transparent",
+              padding: "5px 10px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 6,
+              cursor: "pointer",
+              fontSize: 11.5,
+              color: "var(--text-muted)",
+            }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <Clock size={11} />
+              <span>过程心跳日志 ({report.heartbeats.length} 条)</span>
+            </span>
+            {heartbeatsOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          </button>
+          {heartbeatsOpen && (
+            <div
+              style={{
+                borderTop: "1px solid var(--border-hairline)",
+                padding: "7px 10px",
+                maxHeight: 200,
+                overflowY: "auto",
+                display: "flex",
+                flexDirection: "column",
+                gap: 4,
+                fontSize: 11.5,
+                color: "var(--text-secondary)",
+              }}
+            >
+              {report.heartbeats.map((hb, idx) => (
+                <div key={idx} className="mono" style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+                  {hb}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div style={{ position: "relative", fontSize: 13 }}>
+        <MarkdownRenderer
+          content={renderedMarkdown}
+          eventId={`cr_${report.eventId}_${report.botName}`}
+          theme={theme}
+          onFileClick={onOpenFile}
+        />
+        {showFade && (
+          <div
+            aria-hidden="true"
+            style={{
+              position: "absolute",
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: 44,
+              background: "linear-gradient(to top, var(--bg-surface) 18%, transparent)",
+              pointerEvents: "none",
+            }}
+          />
+        )}
+      </div>
+
+      {truncated && (
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          {report.childSessionId && onOpenChildSession && (
+            <button
+              type="button"
+              className="ui-btn ui-btn-xs"
+              onClick={() => onOpenChildSession(report.childSessionId!)}
+            >
+              查看子会话全文
+            </button>
+          )}
           <button
             type="button"
             className="ui-btn ui-btn-ghost ui-btn-xs"
-            onClick={() => onOpenChildSession(report.childSessionId!)}
+            onClick={() => setExpandedInline((v) => !v)}
           >
-            查看子会话
+            {expandedInline ? "收起摘要" : "在此展开完整回报"}
           </button>
-        )}
-      </div>
-      <div style={{ fontSize: 13 }}>
-        <MarkdownRenderer
-          content={report.body || "_（无正文内容）_"}
-          eventId={`cr_${report.eventId}_${report.botName}`}
-          theme={theme}
-        />
-      </div>
+        </div>
+      )}
     </div>
   );
+}
+
+interface UserBubbleClassification {
+  kind: "delegation" | "channel" | "human";
+  badgeLabel?: string;
+}
+
+/**
+ * Accurately distinguishes Bot delegations (`来自 <BotName> 的委派`) from IM channel bridges
+ * (`飞书通道桥接`, `Telegram 通道桥接`, `Webhook 通道桥接`), preventing false channel-bridge labels (PR-B-3 #2).
+ */
+function classifyUserBubbleSource(
+  rawText: string,
+  parsedChannel: ParsedChannelMessage,
+  session: SessionSummary,
+  bots: BotSummary[],
+  turnIndex: number,
+): UserBubbleClassification {
+  const headerInfo = parsedChannel.senderInfo ?? "";
+  const combinedHead = `${headerInfo}\n${rawText.slice(0, 320)}`;
+  const sourceLower = (session.source ?? "").trim().toLowerCase();
+
+  const isExplicitFeishu =
+    /飞书/i.test(headerInfo) ||
+    /^【[^】]*飞书[^】]*】/.test(rawText.trim()) ||
+    sourceLower.includes("feishu") ||
+    sourceLower.includes("lark");
+  const isExplicitTelegram =
+    /telegram/i.test(headerInfo) ||
+    /^【[^】]*telegram[^】]*】/i.test(rawText.trim()) ||
+    sourceLower.includes("telegram");
+  const isExplicitWebhook =
+    /webhook/i.test(headerInfo) ||
+    /^【[^】]*webhook[^】]*】/i.test(rawText.trim()) ||
+    sourceLower.includes("webhook");
+
+  if (isExplicitFeishu) {
+    return { kind: "channel", badgeLabel: "飞书通道桥接" };
+  }
+  if (isExplicitTelegram) {
+    return { kind: "channel", badgeLabel: "Telegram 通道桥接" };
+  }
+  if (isExplicitWebhook) {
+    return { kind: "channel", badgeLabel: "Webhook 通道桥接" };
+  }
+
+  // Detect explicit Bot delegation headers or known Bot names in senderInfo
+  const delegatePrefixMatch =
+    /(?:【来自\s*(?:Bot\s*)?([^】·•（(\n]+?)\s*(?:[·•]\s*)?(?:的委派|委派|转交|（Bot）|\(Bot\)|】)|\[DELEGAT(?:ED|ION)\s+(?:from|by)\s+([^\]]+)\]|\[From\s+Bot\s+([^\]]+)\])/i.exec(
+      combinedHead,
+    );
+  if (delegatePrefixMatch) {
+    const rawFrom = (delegatePrefixMatch[1] ?? delegatePrefixMatch[2] ?? delegatePrefixMatch[3] ?? "").trim();
+    const cleanName = rawFrom.replace(/^(?:Bot|机器人)\s*/i, "").replace(/的委派$/, "").trim();
+    if (cleanName && !/主人|用户|owner/i.test(cleanName)) {
+      return { kind: "delegation", badgeLabel: `来自 ${cleanName} 的委派` };
+    }
+  }
+
+  if (headerInfo) {
+    const matchedBot = bots.find(
+      (b) =>
+        (b.name && headerInfo.includes(b.name)) ||
+        (b.slug && headerInfo.toLowerCase().includes(b.slug.toLowerCase())) ||
+        headerInfo.includes(b.id),
+    );
+    if (matchedBot) {
+      return { kind: "delegation", badgeLabel: `来自 ${matchedBot.name} 的委派` };
+    }
+  }
+
+  // Child delegation sessions (parentSessionId set) or delegation source
+  const isDelegationSession =
+    Boolean(session.parentSessionId) ||
+    sourceLower === "delegation" ||
+    sourceLower === "bot_delegation" ||
+    sourceLower === "subagent" ||
+    sourceLower.startsWith("delegate");
+  if (isDelegationSession && (turnIndex <= 1 || parsedChannel.isWrapped)) {
+    const fallbackSender = headerInfo
+      .replace(/^来自\s*/, "")
+      .replace(/\s*(?:的委派|委派|转交).*$/, "")
+      .trim();
+    const botLabel =
+      fallbackSender && !/主人|用户|通道/i.test(fallbackSender) ? fallbackSender : "主控 Bot";
+    return { kind: "delegation", badgeLabel: `来自 ${botLabel} 的委派` };
+  }
+
+  if (parsedChannel.isWrapped && parsedChannel.channelLabel && parsedChannel.channelLabel !== "通道桥接") {
+    return { kind: "channel", badgeLabel: parsedChannel.channelLabel };
+  }
+
+  return { kind: "human" };
+}
+
+function CollapsibleUserMessageBody({
+  body,
+  eventId,
+  theme,
+  renderAsMarkdown,
+  defaultCollapsedIfLong,
+  onOpenFile,
+}: {
+  body: string;
+  eventId: string;
+  theme: "light" | "dark";
+  renderAsMarkdown: boolean;
+  defaultCollapsedIfLong: boolean;
+  onOpenFile?: (filePath: string) => void;
+}) {
+  const lineCount = useMemo(() => {
+    const lines = body.replace(/\r\n/g, "\n").split("\n");
+    let visualLines = 0;
+    for (const line of lines) {
+      visualLines += Math.max(1, Math.ceil(line.length / 72));
+    }
+    return visualLines;
+  }, [body]);
+
+  const isLong = lineCount > 8;
+  const [expanded, setExpanded] = useState(!defaultCollapsedIfLong || !isLong);
+
+  const shouldCollapse = defaultCollapsedIfLong && isLong && !expanded;
+
+  return (
+    <div>
+      <div
+        style={
+          shouldCollapse
+            ? {
+                position: "relative",
+                maxHeight: 204,
+                overflow: "hidden",
+              }
+            : undefined
+        }
+      >
+        {renderAsMarkdown ? (
+          <div style={{ fontSize: 13.5 }}>
+            <MarkdownRenderer
+              content={body}
+              eventId={`u_md_${eventId}`}
+              theme={theme}
+              onFileClick={onOpenFile}
+            />
+          </div>
+        ) : (
+          <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: 14, lineHeight: 1.65 }}>
+            {body}
+          </div>
+        )}
+        {shouldCollapse && (
+          <div
+            aria-hidden="true"
+            style={{
+              position: "absolute",
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: 48,
+              background: "linear-gradient(to top, var(--bg-user-bubble) 22%, transparent)",
+              pointerEvents: "none",
+            }}
+          />
+        )}
+      </div>
+      {defaultCollapsedIfLong && isLong && (
+        <button
+          type="button"
+          data-testid="expand-user-instruction-btn"
+          className="ui-btn ui-btn-ghost ui-btn-xs"
+          style={{ marginTop: 6, paddingLeft: 4, paddingRight: 8 }}
+          onClick={() => setExpanded((v) => !v)}
+        >
+          {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          <span>{expanded ? "收起完整指令" : "展开完整指令"}</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
+export interface HighlightedCodeToken {
+  text: string;
+  className?: string;
+}
+
+function decodeHljsHtmlEntities(text: string): string {
+  return text.replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|(amp|lt|gt|quot|apos));/g, (m, hex, dec, named) => {
+    if (hex) return String.fromCodePoint(parseInt(hex, 16));
+    if (dec) return String.fromCodePoint(parseInt(dec, 10));
+    if (named === "amp") return "&";
+    if (named === "lt") return "<";
+    if (named === "gt") return ">";
+    if (named === "quot") return '"';
+    if (named === "apos") return "'";
+    return m;
+  });
+}
+
+function inferApprovalCommandLanguage(rawCmd: string, toolName?: string): string {
+  const trimmed = rawCmd.trim();
+  const lowerTool = (toolName ?? "").toLowerCase();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    return "json";
+  }
+  if (
+    /powershell|pwsh/i.test(lowerTool) ||
+    /(?:^|\s)(?:pwsh|powershell(?:\.exe)?|Get-|Set-|Remove-Item|Invoke-)/m.test(trimmed)
+  ) {
+    return "powershell";
+  }
+  if (/^\s*(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|WITH)\b/i.test(trimmed)) {
+    return "sql";
+  }
+  if (
+    /^\s*(?:#!.*python|import\s+\w+|from\s+\w+\s+import|def\s+\w+\s*\()/m.test(trimmed)
+  ) {
+    return "python";
+  }
+  if (/^\s*(?:const|let|var|function|import\s+.*from|export\s+)/m.test(trimmed)) {
+    return "typescript";
+  }
+  return "bash";
+}
+
+/**
+ * Syntax-highlights an L2 approval command block via `highlight.js` and converts the HTML output
+ * into per-line React token arrays (ZERO `dangerouslySetInnerHTML`, strict line-count parity).
+ */
+export function highlightApprovalCommandLines(
+  rawCmd: string,
+  toolName?: string,
+): HighlightedCodeToken[][] {
+  if (!rawCmd) return [];
+  const rawLines = rawCmd.split("\n");
+  const plainFallback = (): HighlightedCodeToken[][] =>
+    rawLines.map((line) => (line ? [{ text: line }] : []));
+
+  if (rawCmd.length > 20_000 || rawLines.length > 400) {
+    return plainFallback();
+  }
+
+  try {
+    const language = inferApprovalCommandLanguage(rawCmd, toolName);
+    const highlightedHtml = hljs.highlight(rawCmd, { language, ignoreIllegals: true }).value;
+    const tokenRe = /<span\s+class="([^"]*)">|<\/span>|([^<]+)/g;
+    const classStack: string[] = [];
+    const lines: HighlightedCodeToken[][] = [[]];
+    let match: RegExpExecArray | null;
+
+    while ((match = tokenRe.exec(highlightedHtml)) !== null) {
+      if (match[1] !== undefined) {
+        const safeClass = match[1].replace(/[^a-zA-Z0-9 _-]/g, "").trim();
+        classStack.push(safeClass);
+      } else if (match[0] === "</span>") {
+        classStack.pop();
+      } else if (match[2] !== undefined) {
+        const decoded = decodeHljsHtmlEntities(match[2]);
+        const activeClass = classStack.length > 0 ? classStack[classStack.length - 1] : "";
+        const parts = decoded.split("\n");
+        for (let i = 0; i < parts.length; i++) {
+          if (i > 0) lines.push([]);
+          const part = parts[i]!;
+          if (part.length > 0) {
+            lines[lines.length - 1]!.push(
+              activeClass ? { text: part, className: activeClass } : { text: part },
+            );
+          }
+        }
+      }
+    }
+
+    return lines.length === rawLines.length ? lines : plainFallback();
+  } catch {
+    return plainFallback();
+  }
+}
+
+/**
+ * Structured L2 Approval Card (PR-B-3 #5, P2):
+ * - Clear Chinese summary + `matchedRule` badge
+ * - Syntax-highlighted monospace command viewer (collapsible > 10 lines) highlighting `matchedSnippet` line with `▶`
+ * - Zero duplicate bottom `commandPreview`
+ */
+function StructuredApprovalCard({
+  approval,
+  isCancelled,
+  onResolve,
+}: {
+  approval: TurnApprovalItem;
+  isCancelled: boolean;
+  onResolve: (approvalId: string, decision: "allow_once" | "allow_session" | "reject") => void;
+}) {
+  const isPending = !approval.resolvedDecision && !isCancelled;
+  const decisionLabel = isCancelled
+    ? "已中止（失效）"
+    : approval.resolvedDecision === "allow_once"
+      ? "已允许（本次）"
+      : approval.resolvedDecision === "allow_session"
+        ? "已允许（本会话）"
+        : approval.resolvedDecision === "reject"
+          ? "已拒绝"
+          : approval.resolvedDecision;
+
+  const { summaryText, commandLines, highlightedLines, matchedLineSet, firstMatchedIdx } = useMemo(() => {
+    const rawCmd = (approval.commandPreview ?? approval.matchedSnippet ?? "").replace(/\r\n/g, "\n").trim();
+    let cleanSummary = (approval.summary ?? "").replace(/\r\n/g, "\n").trim();
+
+    // Remove duplicate command content embedded in summary so command is shown strictly once
+    if (rawCmd && cleanSummary) {
+      if (cleanSummary === rawCmd) {
+        cleanSummary = `请求执行高危操作（${approval.toolName}），请确认后放行。`;
+      } else if (cleanSummary.includes(rawCmd)) {
+        const stripped = cleanSummary.replace(rawCmd, "").replace(/[:：\-\s]+$/g, "").trim();
+        cleanSummary = stripped || `请求执行高危操作（${approval.toolName}），请确认后放行。`;
+      } else {
+        const firstCmdLine = rawCmd.split("\n")[0]?.trim() ?? "";
+        if (firstCmdLine.length >= 16 && cleanSummary.includes(firstCmdLine)) {
+          const idx = cleanSummary.indexOf(firstCmdLine);
+          const before = cleanSummary.slice(0, idx).replace(/[:：\-\s]+$/g, "").trim();
+          cleanSummary = before || `请求执行高危操作（${approval.toolName}），请确认后放行。`;
+        }
+      }
+    }
+
+    const lines = rawCmd ? rawCmd.split("\n") : [];
+    const highlighted = rawCmd ? highlightApprovalCommandLines(rawCmd, approval.toolName) : [];
+    const snippet = (approval.matchedSnippet ?? "").trim();
+    const matched = new Set<number>();
+    if (snippet && lines.length > 0) {
+      const snippetLines = snippet.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const lowerSnippet = snippet.toLowerCase();
+      lines.forEach((line, idx) => {
+        const lowerLine = line.toLowerCase();
+        if (
+          lowerLine.includes(lowerSnippet) ||
+          snippetLines.some((sl) => sl.length >= 3 && lowerLine.includes(sl.toLowerCase()))
+        ) {
+          matched.add(idx);
+        }
+      });
+    }
+    const firstMatched = matched.size > 0 ? Math.min(...matched) : -1;
+    return {
+      summaryText: cleanSummary,
+      commandLines: lines,
+      highlightedLines: highlighted,
+      matchedLineSet: matched,
+      firstMatchedIdx: firstMatched,
+    };
+  }, [approval.commandPreview, approval.summary, approval.matchedSnippet, approval.toolName]);
+
+  const isLongCommand = commandLines.length > 10;
+  const [cmdExpanded, setCmdExpanded] = useState(!isLongCommand);
+
+  const visibleRange = useMemo(() => {
+    if (cmdExpanded || !isLongCommand) {
+      return { start: 0, end: commandLines.length };
+    }
+    // When collapsed, center window around matchedSnippet line so culprit line is immediately visible
+    if (firstMatchedIdx >= 0) {
+      const start = Math.max(0, firstMatchedIdx - 3);
+      const end = Math.min(commandLines.length, start + 8);
+      return { start, end };
+    }
+    return { start: 0, end: 8 };
+  }, [cmdExpanded, isLongCommand, commandLines.length, firstMatchedIdx]);
+
+  return (
+    <div
+      data-testid="approval-card"
+      data-cancelled={isCancelled ? "true" : "false"}
+      style={{
+        border: `1px solid ${isPending ? "var(--status-warn)" : "var(--border-hairline)"}`,
+        borderRadius: 10,
+        padding: "11px 14px",
+        background: isPending ? "var(--status-warn-bg)" : "var(--bg-subtle)",
+        opacity: isCancelled ? 0.72 : 1,
+        display: "flex",
+        flexDirection: "column",
+        gap: 8,
+      }}
+    >
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 7, fontWeight: 600, fontSize: 13, flexWrap: "wrap" }}>
+          <ShieldAlert
+            size={15}
+            color={isPending ? "var(--status-warn)" : "var(--text-muted)"}
+            style={{ flexShrink: 0 }}
+          />
+          <span>L2 人工审批 · {approval.toolName}</span>
+          {approval.matchedRule && (
+            <span className="ui-badge ui-badge-warn mono" title="命中的高危拦截规则">
+              {approval.matchedRule}
+            </span>
+          )}
+        </span>
+        {isPending ? (
+          <span className="ui-badge ui-badge-warn">等待确认</span>
+        ) : (
+          <span className="ui-badge">{decisionLabel}</span>
+        )}
+      </div>
+
+      {summaryText && (
+        <div
+          style={{
+            fontSize: 12.5,
+            lineHeight: 1.55,
+            color: isCancelled ? "var(--text-muted)" : "var(--text-primary)",
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+          }}
+        >
+          {summaryText}
+        </div>
+      )}
+
+      {commandLines.length > 0 && (
+        <div
+          style={{
+            borderRadius: 8,
+            background: "var(--bg-surface)",
+            border: "1px solid var(--border-hairline)",
+            overflow: "hidden",
+          }}
+        >
+          {visibleRange.start > 0 && (
+            <div
+              className="mono"
+              style={{
+                padding: "3px 10px",
+                fontSize: 11,
+                color: "var(--text-faint)",
+                borderBottom: "1px solid var(--border-hairline)",
+                background: "var(--bg-subtle)",
+              }}
+            >
+              … 已折叠前 {visibleRange.start} 行 …
+            </div>
+          )}
+          <div
+            className="mono hljs"
+            style={{
+              padding: "6px 0",
+              fontSize: 12,
+              lineHeight: 1.55,
+              overflowX: "auto",
+              background: "transparent",
+            }}
+          >
+            {commandLines.slice(visibleRange.start, visibleRange.end).map((line, offset) => {
+              const lineIdx = visibleRange.start + offset;
+              const isHit = matchedLineSet.has(lineIdx);
+              const tokens = highlightedLines[lineIdx];
+              return (
+                <div
+                  key={lineIdx}
+                  data-matched-snippet={isHit ? "true" : undefined}
+                  style={{
+                    display: "flex",
+                    alignItems: "flex-start",
+                    padding: "1px 10px",
+                    background: isHit ? "color-mix(in srgb, var(--status-danger) 14%, transparent)" : undefined,
+                    borderLeft: isHit ? "3px solid var(--status-danger)" : "3px solid transparent",
+                  }}
+                >
+                  <span
+                    style={{
+                      width: 16,
+                      flexShrink: 0,
+                      color: isHit ? "var(--status-danger)" : "transparent",
+                      fontWeight: 700,
+                      userSelect: "none",
+                    }}
+                  >
+                    {isHit ? "▶" : " "}
+                  </span>
+                  <span
+                    style={{
+                      width: 28,
+                      flexShrink: 0,
+                      color: isHit ? "var(--status-danger)" : "var(--text-faint)",
+                      fontSize: 11,
+                      textAlign: "right",
+                      paddingRight: 10,
+                      userSelect: "none",
+                      fontVariantNumeric: "tabular-nums",
+                    }}
+                  >
+                    {lineIdx + 1}
+                  </span>
+                  <span
+                    style={{
+                      whiteSpace: "pre-wrap",
+                      wordBreak: "break-all",
+                      color: isHit ? "var(--text-primary)" : "var(--hljs-text, var(--text-secondary))",
+                      fontWeight: isHit ? 600 : 400,
+                      flex: 1,
+                    }}
+                  >
+                    {tokens && tokens.length > 0
+                      ? tokens.map((tok, tokIdx) =>
+                          tok.className ? (
+                            <span key={tokIdx} className={tok.className}>
+                              {tok.text}
+                            </span>
+                          ) : (
+                            tok.text
+                          ),
+                        )
+                      : line || " "}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+          {isLongCommand && (
+            <button
+              type="button"
+              onClick={() => setCmdExpanded((v) => !v)}
+              style={{
+                width: "100%",
+                border: "none",
+                borderTop: "1px solid var(--border-hairline)",
+                background: "var(--bg-subtle)",
+                padding: "5px 10px",
+                cursor: "pointer",
+                fontSize: 11.5,
+                color: "var(--text-secondary)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 5,
+              }}
+            >
+              {cmdExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              <span>{cmdExpanded ? "收起命令" : `展开完整命令 (共 ${commandLines.length} 行)`}</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {isPending && (
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="ui-btn ui-btn-primary ui-btn-sm"
+            onClick={() => onResolve(approval.approvalId, "allow_once")}
+          >
+            仅本次允许
+          </button>
+          <button
+            type="button"
+            className="ui-btn ui-btn-sm"
+            onClick={() => onResolve(approval.approvalId, "allow_session")}
+          >
+            本会话允许
+          </button>
+          <button
+            type="button"
+            className="ui-btn ui-btn-danger ui-btn-sm"
+            onClick={() => onResolve(approval.approvalId, "reject")}
+          >
+            拒绝
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+type TurnChronologicalBlock =
+  | { kind: "tools"; key: string; tools: ToolExecutionStep[] }
+  | { kind: "approval"; key: string; approval: TurnApprovalItem };
+
+/**
+ * Interleaves tool execution batches and L2 approval cards in real chronological `seq` order
+ * within a turn's unified Assistant Message Shell (PR-B-3 #1).
+ */
+function buildChronologicalWorkBlocks(
+  turn: ConversationTurn,
+  turnEvents: DurableEventRecord[],
+): TurnChronologicalBlock[] {
+  if (turn.tools.length === 0 && turn.approvals.length === 0) return [];
+  if (turn.approvals.length === 0) {
+    return [{ kind: "tools", key: `tools_${turn.turnIndex}_0`, tools: turn.tools }];
+  }
+
+  const seqByEventId = new Map<string, number>();
+  const seqByApprovalId = new Map<string, number>();
+  for (const evt of turnEvents) {
+    seqByEventId.set(evt.eventId, evt.seq);
+    if (evt.kind === "approval_req") {
+      const aid = String(evt.payload?.approvalId ?? "");
+      if (aid && !seqByApprovalId.has(aid)) seqByApprovalId.set(aid, evt.seq);
+    }
+  }
+
+  type TaggedItem =
+    | { kind: "tool"; seq: number; order: number; step: ToolExecutionStep }
+    | { kind: "approval"; seq: number; order: number; approval: TurnApprovalItem };
+
+  const items: TaggedItem[] = [];
+  turn.tools.forEach((step, idx) => {
+    items.push({
+      kind: "tool",
+      seq: seqByEventId.get(step.id) ?? idx,
+      order: idx,
+      step,
+    });
+  });
+  turn.approvals.forEach((approval, idx) => {
+    items.push({
+      kind: "approval",
+      seq: seqByApprovalId.get(approval.approvalId) ?? (turn.tools.length + idx),
+      order: turn.tools.length + idx,
+      approval,
+    });
+  });
+
+  items.sort((a, b) => a.seq - b.seq || a.order - b.order);
+
+  const blocks: TurnChronologicalBlock[] = [];
+  let pendingTools: ToolExecutionStep[] = [];
+
+  const flushTools = () => {
+    if (pendingTools.length > 0) {
+      blocks.push({
+        kind: "tools",
+        key: `tools_${turn.turnIndex}_${blocks.length}`,
+        tools: pendingTools,
+      });
+      pendingTools = [];
+    }
+  };
+
+  for (const item of items) {
+    if (item.kind === "tool") {
+      pendingTools.push(item.step);
+    } else {
+      flushTools();
+      blocks.push({
+        kind: "approval",
+        key: `appr_${item.approval.approvalId}`,
+        approval: item.approval,
+      });
+    }
+  }
+  flushTools();
+  return blocks;
 }
 
 function ChannelBridgeContextToggle({ context }: { context: string }) {
@@ -639,6 +2044,181 @@ function ChannelBridgeContextToggle({ context }: { context: string }) {
   );
 }
 
+function formatShortHM(ts?: number | null): string {
+  if (!ts || !Number.isFinite(ts)) return "";
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function shortSessionTag(sessionId: string): string {
+  const clean = sessionId.trim();
+  if (clean.length <= 10) return clean;
+  return clean.slice(0, 9);
+}
+
+interface LoadedPriorSegment {
+  sessionId: string;
+  generationIndex: number;
+  events: DurableEventRecord[];
+  generation: RolloverChainGeneration;
+}
+
+interface InPlaceRolloverTransition {
+  fromSessionId: string;
+  toSessionId: string;
+  toGenerationIndex: number;
+  rolloverReason: string | null;
+  continuityBrief: string | null;
+  timestamp: number;
+  isJustNow: boolean;
+  priorMetrics?: {
+    turnCount: number;
+    stepCount: number;
+    tokens: TokenQuadrant;
+  };
+}
+
+function RolloverChapterDivider({
+  fromSessionId,
+  toSessionId,
+  toGenerationIndex,
+  timestamp,
+  isJustNow = false,
+  rolloverReason,
+  continuityBrief,
+  priorMetrics,
+  theme,
+  onOpenFile,
+}: {
+  fromSessionId: string;
+  toSessionId: string;
+  toGenerationIndex: number;
+  timestamp?: number | null;
+  isJustNow?: boolean;
+  rolloverReason?: string | null;
+  continuityBrief?: string | null;
+  priorMetrics?: {
+    turnCount?: number;
+    stepCount?: number;
+    tokens?: TokenQuadrant;
+  } | null;
+  theme: "light" | "dark";
+  onOpenFile?: (filePath: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const clockLabel = formatShortHM(timestamp);
+  const fromShort = shortSessionTag(fromSessionId);
+  const toShort = shortSessionTag(toSessionId);
+  const cacheHitPct = priorMetrics?.tokens
+    ? computeCacheHitPercent(priorMetrics.tokens.grossInput, priorMetrics.tokens.cachedInput)
+    : 0;
+
+  return (
+    <div style={{ width: "100%" }} data-testid="rollover-chapter-divider">
+      <div className="nous-rollover-divider">
+        <button
+          type="button"
+          className="nous-rollover-divider-btn"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          title={`滚新交接 (${fromSessionId} → ${toSessionId}) · 点击展开/收起交接简报`}
+        >
+          <Zap size={12} style={{ color: "var(--status-warn)", flexShrink: 0 }} />
+          <span>
+            {isJustNow
+              ? `刚刚 · 已自动滚新开启 Gen#${toGenerationIndex}`
+              : `${clockLabel ? `${clockLabel} ` : ""}已滚新至 Gen#${toGenerationIndex}`}
+          </span>
+          <span className="mono" style={{ opacity: 0.78 }}>
+            ({fromShort} → {toShort})
+          </span>
+          <span style={{ color: "var(--accent-primary)", fontWeight: 600 }}>
+            · {open ? "收起交接简报 ▲" : "查看交接简报 ▼"}
+          </span>
+        </button>
+      </div>
+
+      {open && (
+        <div className="nous-rollover-brief-card" data-testid="rollover-brief-card">
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              flexWrap: "wrap",
+            }}
+          >
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                fontWeight: 600,
+                fontSize: 12,
+                color: "var(--text-primary)",
+              }}
+            >
+              <Zap size={12} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+              <span>滚新交接简报 (Continuity Brief)</span>
+            </span>
+            {rolloverReason && (
+              <span className="ui-badge ui-badge-warn" title={rolloverReason}>
+                {rolloverReason}
+              </span>
+            )}
+          </div>
+
+          {priorMetrics && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                flexWrap: "wrap",
+                fontSize: 11.5,
+                color: "var(--text-secondary)",
+              }}
+            >
+              <span className="ui-badge">前代结算</span>
+              {typeof priorMetrics.stepCount === "number" && priorMetrics.stepCount > 0 && (
+                <span className="mono">{priorMetrics.stepCount} 步</span>
+              )}
+              {typeof priorMetrics.turnCount === "number" && (
+                <span className="mono">{priorMetrics.turnCount} 轮</span>
+              )}
+              {priorMetrics.tokens && (
+                <>
+                  <span className="mono">毛输入 {formatTokenCompact(priorMetrics.tokens.grossInput)}</span>
+                  <span className="mono">净新增 {formatTokenCompact(priorMetrics.tokens.uncachedInput)}</span>
+                  <span className="mono">缓存命中 {cacheHitPct}%</span>
+                </>
+              )}
+            </div>
+          )}
+
+          <div style={{ borderTop: "1px solid var(--border-hairline)", paddingTop: 8, fontSize: 12.5 }}>
+            {continuityBrief && continuityBrief.trim() ? (
+              <MarkdownRenderer
+                content={continuityBrief}
+                eventId={`rollover_brief_${fromSessionId}_${toSessionId}`}
+                theme={theme}
+                onFileClick={onOpenFile}
+              />
+            ) : (
+              <div style={{ color: "var(--text-muted)", fontSize: 12 }}>
+                该次滚新未记录结构化交接简报正文。
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function ConversationStage({
   hubUrl,
   theme = "light",
@@ -653,8 +2233,18 @@ export function ConversationStage({
   liveText,
   liveThinking,
   eventTick,
+  lastEventSessionId,
+  reconnectTick,
   highlightTurnIndex = null,
   topBarLeftInset = 0,
+  isMacOverlay = false,
+  inspectorOpen = false,
+  rolloverSegments,
+  liveStepUsage = null,
+  liveRolloverEvent = null,
+  onConsumeLiveRollover,
+  onSeamlessSessionRollover,
+  onOpenFile,
   onClearHighlightTurn,
   onOpenBot,
   onOpenSession,
@@ -666,8 +2256,40 @@ export function ConversationStage({
 }: ConversationStageProps) {
   const confirm = useConfirm();
 
+  // Seamless continuous rollover stream identity & multi-generation stitching (§4.2, §4.3)
+  const [activeStreamSessionId, setActiveStreamSessionId] = useState<string>(session.id);
+  const activeStreamSessionIdRef = useRef<string>(session.id);
+  const streamLaneIdRef = useRef<string>(session.logicalLaneId?.trim() || session.id);
+  const [rolloverChain, setRolloverChain] = useState<RolloverChainResponse | null>(null);
+  const rolloverChainRef = useRef<RolloverChainResponse | null>(null);
+  rolloverChainRef.current = rolloverChain;
+
+  const [loadedPriorSegments, setLoadedPriorSegments] = useState<LoadedPriorSegment[]>([]);
+  const loadedPriorSegmentsRef = useRef<LoadedPriorSegment[]>([]);
+  loadedPriorSegmentsRef.current = loadedPriorSegments;
+
+  const [inPlaceTransitions, setInPlaceTransitions] = useState<
+    Record<string, InPlaceRolloverTransition>
+  >({});
+  const [loadingPriorGen, setLoadingPriorGen] = useState(false);
+  const loadingPriorGenRef = useRef(false);
+  const autoPreloadedForSessionRef = useRef<string | null>(null);
+  const autoTopLoadCooldownAtRef = useRef<number>(0);
+  const lastProcessedLiveRolloverKeyRef = useRef<string>("");
+
   const [events, setEvents] = useState<DurableEventRecord[]>([]);
+  const eventsRef = useRef<DurableEventRecord[]>(events);
+  eventsRef.current = events;
   const [loadingEvents, setLoadingEvents] = useState(true);
+  const [hasMoreEvents, setHasMoreEvents] = useState(false);
+  const [loadingEarlierEvents, setLoadingEarlierEvents] = useState(false);
+  const loadedEarlierRef = useRef(false);
+  const prependAnchorRef = useRef<{
+    prevScrollHeight: number;
+    prevScrollTop: number;
+    stickToBottom?: boolean;
+  } | null>(null);
+
   const [prompt, setPromptState] = useState("");
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const activeBlobUrlsRef = useRef<Set<string>>(new Set());
@@ -714,21 +2336,29 @@ export function ConversationStage({
   const [customModelInput, setCustomModelInput] = useState(session.model);
   const [providerCatalog, setProviderCatalog] = useState<ProviderCatalogEntry[]>([]);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [thinkingElapsedMs, setThinkingElapsedMs] = useState<number>(0);
   const [runningElapsedMs, setRunningElapsedMs] = useState<number>(0);
   const [rollingBackTurn, setRollingBackTurn] = useState<number | null>(null);
   const [dragHoverActive, setDragHoverActive] = useState(false);
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
   const [flashedTurn, setFlashedTurn] = useState<number | null>(null);
 
-  // Workstream attachment popover state
-  const [wsPopoverOpen, setWsPopoverOpen] = useState(false);
+  // Workstream attachment dialog state (controlled Radix Dialog working cleanly on desktop & 390x844 mobile — FE-P1-2)
+  const [workstreamModalOpen, setWorkstreamModalOpen] = useState(false);
   const [wsDraftId, setWsDraftId] = useState(session.workstreamId ?? "");
   const [wsDraftStageTag, setWsDraftStageTag] = useState(session.stageTag ?? "");
   const [wsDraftContextMode, setWsDraftContextMode] = useState<SessionContextMode>(
     session.contextMode ?? "standard",
   );
+  const [wsIncludeSubtree, setWsIncludeSubtree] = useState(true);
   const [savingWsLink, setSavingWsLink] = useState(false);
+
+  const openWorkstreamModal = useCallback(() => {
+    setWsDraftId(session.workstreamId ?? "");
+    setWsDraftStageTag(session.stageTag ?? "");
+    setWsDraftContextMode(session.contextMode ?? "standard");
+    setWsIncludeSubtree(true);
+    setWorkstreamModalOpen(true);
+  }, [session.workstreamId, session.stageTag, session.contextMode]);
 
   // Inline Edit-from-Here state
   const [editingTurn, setEditingTurn] = useState<{ turnIndex: number; text: string } | null>(null);
@@ -741,12 +2371,55 @@ export function ConversationStage({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const thinkingStartRef = useRef<number | null>(null);
   const runningStartRef = useRef<number | null>(null);
   const desktopPlatformRef = useRef<string | null>(null);
 
-  const isRunning = session.status === "running" || session.status === "checkpointing";
+  const isRunning =
+    session.status === "running" ||
+    session.status === "checkpointing" ||
+    (activeStreamSessionId !== session.id && Boolean(optimisticMsg || liveText || liveThinking));
   const effectiveCwd = session.worktreePath || project?.repoPath || bot?.homeDir || "";
+  const dragProps = useMemo(() => macDragRegionProps(Boolean(isMacOverlay)), [isMacOverlay]);
+  const sessionStatusMeta = useMemo(() => getSessionStatusMeta(session.status), [session.status]);
+
+  const handleOpenFile = useCallback(
+    (filePath: string) => {
+      if (onOpenFile) {
+        onOpenFile(filePath);
+      } else {
+        onOpenInspector("files", { filePath });
+      }
+    },
+    [onOpenFile, onOpenInspector],
+  );
+
+  // Rollover segment awareness for predecessor dropdown & read-only banner (PR-A-P0-3)
+  const rolloverChainInfo = useMemo(() => {
+    const segments = rolloverSegments && rolloverSegments.length > 1 ? rolloverSegments : [];
+    const currentIdx = segments.findIndex((s) => s.id === activeStreamSessionId);
+    const latestSegment = segments.length > 0 ? segments[segments.length - 1]! : null;
+    const latestFromChain = rolloverChain?.latestSessionId ?? null;
+    const isViewingOlderSegment = Boolean(
+      (latestFromChain && latestFromChain !== activeStreamSessionId) ||
+        (latestSegment && latestSegment.id !== activeStreamSessionId && !latestFromChain) ||
+        (activeStreamSessionId === session.id && Boolean(session.rolledOverTo)),
+    );
+    const targetLatestSessionId =
+      latestFromChain && latestFromChain !== activeStreamSessionId
+        ? latestFromChain
+        : latestSegment && latestSegment.id !== activeStreamSessionId
+          ? latestSegment.id
+          : activeStreamSessionId === session.id
+            ? session.rolledOverTo ?? null
+            : null;
+    return {
+      segments,
+      currentIdx,
+      latestSegment,
+      isViewingOlderSegment,
+      targetLatestSessionId,
+    };
+  }, [rolloverSegments, rolloverChain?.latestSessionId, activeStreamSessionId, session.id, session.rolledOverTo]);
 
   // Programmatic textarea value setter that avoids overwriting during normal typing (preserves macOS WKWebView Cmd+Z undo stack — P1-02)
   const setPromptProgrammatically = useCallback((nextVal: string) => {
@@ -765,6 +2438,194 @@ export function ConversationStage({
     el.style.height = "auto";
     el.style.height = `${Math.min(200, Math.max(44, el.scrollHeight))}px`;
   }, []);
+
+  // Seamless in-place rollover handoff (freezes old generation into stitched history, inserts live divider,
+  // switches active stream target WITHOUT wiping onscreen messages or flashing blank — PR-A-P0-3 / §4.3)
+  const performSeamlessRolloverHandoff = useCallback(
+    (params: {
+      fromSessionId: string;
+      toSessionId: string;
+      rolloverReason?: string | null;
+      continuityBrief?: string | null;
+      logicalLaneId?: string;
+      generationIndex?: number;
+      timestamp?: number;
+      notifyParent: boolean;
+    }) => {
+      const { fromSessionId, toSessionId } = params;
+      if (!toSessionId || fromSessionId === toSessionId) return;
+      if (activeStreamSessionIdRef.current !== fromSessionId) return;
+
+      const ts = params.timestamp ?? Date.now();
+      const currentEventsSnapshot = eventsRef.current;
+      const prevChain = rolloverChainRef.current;
+      const existingFromGen = prevChain?.generations.find((g) => g.sessionId === fromSessionId);
+      const prevGenIndex =
+        existingFromGen?.generationIndex ??
+        (loadedPriorSegmentsRef.current.length > 0
+          ? loadedPriorSegmentsRef.current[loadedPriorSegmentsRef.current.length - 1]!.generationIndex + 1
+          : 1);
+      const nextGenIndex =
+        typeof params.generationIndex === "number" && params.generationIndex > prevGenIndex
+          ? params.generationIndex
+          : prevGenIndex + 1;
+
+      const uncachedFallback = Math.max(0, session.totalInputTokens - session.totalCachedTokens);
+      const frozenTokens: TokenQuadrant = existingFromGen?.tokens ?? {
+        grossInput: session.totalInputTokens,
+        cachedInput: session.totalCachedTokens,
+        uncachedInput: uncachedFallback,
+        output: session.totalOutputTokens,
+        weightedCostUnits: Math.round(
+          uncachedFallback * 1.0 + session.totalCachedTokens * 0.1 + session.totalOutputTokens * 4.0,
+        ),
+      };
+
+      const frozenGen: RolloverChainGeneration = existingFromGen
+        ? {
+            ...existingFromGen,
+            status: "closed",
+            rolledOverTo: toSessionId,
+            rolloverReason: params.rolloverReason ?? existingFromGen.rolloverReason,
+            continuityBrief: params.continuityBrief ?? existingFromGen.continuityBrief,
+            closedAt: ts,
+          }
+        : {
+            generationIndex: prevGenIndex,
+            sessionId: fromSessionId,
+            botId: session.botId,
+            nodeId: session.nodeId,
+            edgeKind: prevGenIndex === 1 ? "root" : "rollover",
+            title: session.title ?? null,
+            status: "closed",
+            provider: session.provider,
+            model: session.model,
+            turnCount: session.turnCount,
+            stepCount: session.stepCount ?? 0,
+            tokens: frozenTokens,
+            peakContextTokens: session.peakContextTokens ?? session.lastTurnContextTokens ?? 0,
+            contextWindowTokens: session.contextWindowTokens ?? 200_000,
+            rolledOverTo: toSessionId,
+            rolloverReason: params.rolloverReason ?? null,
+            continuityBrief: params.continuityBrief ?? null,
+            createdAt: session.createdAt,
+            updatedAt: ts,
+            closedAt: ts,
+          };
+
+      setLoadedPriorSegments((prev) => {
+        if (prev.some((seg) => seg.sessionId === fromSessionId)) {
+          return prev.map((seg) =>
+            seg.sessionId === fromSessionId
+              ? {
+                  ...seg,
+                  events: currentEventsSnapshot.length > 0 ? currentEventsSnapshot : seg.events,
+                  generation: frozenGen,
+                }
+              : seg,
+          );
+        }
+        return [
+          ...prev,
+          {
+            sessionId: fromSessionId,
+            generationIndex: prevGenIndex,
+            events: currentEventsSnapshot,
+            generation: frozenGen,
+          },
+        ].sort((a, b) => a.generationIndex - b.generationIndex);
+      });
+
+      const transitionKey = `${fromSessionId}->${toSessionId}`;
+      setInPlaceTransitions((prev) => ({
+        ...prev,
+        [transitionKey]: {
+          fromSessionId,
+          toSessionId,
+          toGenerationIndex: nextGenIndex,
+          rolloverReason: params.rolloverReason ?? null,
+          continuityBrief: params.continuityBrief ?? null,
+          timestamp: ts,
+          isJustNow: true,
+          priorMetrics: {
+            turnCount: frozenGen.turnCount,
+            stepCount: frozenGen.stepCount,
+            tokens: frozenGen.tokens,
+          },
+        },
+      }));
+
+      const resolvedLaneId =
+        params.logicalLaneId?.trim() ||
+        prevChain?.logicalLaneId ||
+        session.logicalLaneId?.trim() ||
+        streamLaneIdRef.current ||
+        fromSessionId;
+      streamLaneIdRef.current = resolvedLaneId;
+
+      const nextGenStub: RolloverChainGeneration = {
+        generationIndex: nextGenIndex,
+        sessionId: toSessionId,
+        botId: session.botId,
+        nodeId: session.nodeId,
+        edgeKind: "rollover",
+        title: session.title ?? null,
+        status: "running",
+        provider: session.provider,
+        model: session.model,
+        turnCount: 0,
+        stepCount: 0,
+        tokens: { grossInput: 0, cachedInput: 0, uncachedInput: 0, output: 0, weightedCostUnits: 0 },
+        peakContextTokens: 0,
+        contextWindowTokens: session.contextWindowTokens ?? 200_000,
+        rolledOverTo: null,
+        rolloverReason: null,
+        continuityBrief: params.continuityBrief ?? null,
+        createdAt: ts,
+        updatedAt: ts,
+        closedAt: null,
+      };
+
+      setRolloverChain((prev) => {
+        const baseGens = prev?.generations ? [...prev.generations] : [frozenGen];
+        const updatedGens = baseGens.map((g) => (g.sessionId === fromSessionId ? frozenGen : g));
+        if (!updatedGens.some((g) => g.sessionId === toSessionId)) {
+          updatedGens.push(nextGenStub);
+        }
+        return {
+          logicalLaneId: resolvedLaneId,
+          currentSessionId: toSessionId,
+          latestSessionId: toSessionId,
+          rolloverCount: Math.max(0, updatedGens.length - 1),
+          generations: updatedGens,
+        };
+      });
+
+      // Switch active stream target in-place WITHOUT wiping onscreen prior history or showing blank skeleton
+      activeStreamSessionIdRef.current = toSessionId;
+      autoPreloadedForSessionRef.current = toSessionId;
+      loadedEarlierRef.current = false;
+      setHasMoreEvents(false);
+      setLoadingEvents(false);
+      setActiveStreamSessionId(toSessionId);
+      setEvents([]);
+      userAtBottomRef.current = true;
+
+      if (params.notifyParent) {
+        if (onSeamlessSessionRollover) {
+          onSeamlessSessionRollover(toSessionId, fromSessionId, {
+            rolloverReason: params.rolloverReason ?? null,
+            continuityBrief: params.continuityBrief ?? null,
+            logicalLaneId: resolvedLaneId,
+          });
+        } else {
+          onOpenSession?.(toSessionId);
+        }
+      }
+      onRefresh();
+    },
+    [session, onSeamlessSessionRollover, onOpenSession, onRefresh],
+  );
 
   // Cache desktop platform for smart cross-node drag-drop detection (P0-05)
   useEffect(() => {
@@ -808,64 +2669,385 @@ export function ConversationStage({
     bot?.permissionPolicy,
   ]);
 
-  // Reset per-session scroll & loading state on session change
+  // Sync `session.id` prop changes:
+  // - Same as `activeStreamSessionId` (post in-place rollover parent catch-up): preserve stitched history!
+  // - Any other `session.id` change (manual navigation, predecessor inspection, or「回到最新段」jumping Gen#1 -> Gen#3):
+  //   always perform a clean reset and load the true `rolloverChain` (FE-R2-P1-1).
+  //   In-place rollover MUST ONLY trigger from `sendTurnPrompt` receipt or an unconsumed `liveRolloverEvent`.
   useEffect(() => {
+    const incomingLane = session.logicalLaneId?.trim();
+    if (
+      resolveSessionPropSyncAction(session.id, activeStreamSessionIdRef.current) ===
+      "preserve_stitched"
+    ) {
+      if (incomingLane) {
+        streamLaneIdRef.current = incomingLane;
+      }
+      return;
+    }
+
+    activeStreamSessionIdRef.current = session.id;
+    streamLaneIdRef.current = incomingLane || session.id;
+    setActiveStreamSessionId(session.id);
+    setRolloverChain(null);
+    setLoadedPriorSegments([]);
+    setInPlaceTransitions({});
+    setLoadingPriorGen(false);
+    loadingPriorGenRef.current = false;
+    autoPreloadedForSessionRef.current = null;
+    lastProcessedLiveRolloverKeyRef.current = "";
+
     initialScrollDoneRef.current = false;
     userAtBottomRef.current = true;
+    loadedEarlierRef.current = false;
+    prependAnchorRef.current = null;
     setLoadingEvents(true);
+    setHasMoreEvents(false);
+    setLoadingEarlierEvents(false);
     setEvents([]);
     setOptimisticMsg(null);
     clearAllAttachments();
     setEditingTurn(null);
     setShowScrollBottomBtn(false);
-  }, [session.id, clearAllAttachments]);
+  }, [session.id, session.logicalLaneId, clearAllAttachments]);
 
-  // Load durable events for active session
+  // React to live `/ws/ui` `session_rolled_over` events (e.g. IM bridge triggered background rollover)
   useEffect(() => {
-    let cancelled = false;
-    void hubFetch<{ events: DurableEventRecord[] }>(
-      hubUrl,
-      `/api/v1/sessions/${encodeURIComponent(session.id)}/events?tail=300`,
-    )
+    const decision = evaluateLiveRolloverEvent({
+      event: liveRolloverEvent,
+      activeStreamSessionId: activeStreamSessionIdRef.current,
+      lastProcessedKey: lastProcessedLiveRolloverKeyRef.current,
+    });
+    if (decision.action === "ignore") return;
+    if (decision.action === "consume_only") {
+      onConsumeLiveRollover?.();
+      return;
+    }
+    if (!liveRolloverEvent) return;
+    lastProcessedLiveRolloverKeyRef.current = decision.key;
+    onConsumeLiveRollover?.();
+    performSeamlessRolloverHandoff({
+      fromSessionId: liveRolloverEvent.fromSessionId,
+      toSessionId: liveRolloverEvent.toSessionId,
+      logicalLaneId: liveRolloverEvent.logicalLaneId,
+      generationIndex: liveRolloverEvent.generationIndex,
+      rolloverReason: liveRolloverEvent.rolloverReason ?? null,
+      continuityBrief: liveRolloverEvent.continuityBrief ?? null,
+      timestamp: liveRolloverEvent.timestamp ?? Date.now(),
+      notifyParent: true,
+    });
+  }, [liveRolloverEvent, onConsumeLiveRollover, performSeamlessRolloverHandoff]);
+
+  // Fetch full rollover chain `[Gen#1 .. Gen#N]` for the active stream session (§4.2)
+  useEffect(() => {
+    const controller = new AbortController();
+    const targetId = activeStreamSessionId;
+    void fetchSessionRolloverChain(hubUrl, targetId, { signal: controller.signal })
       .then((res) => {
-        if (cancelled) return;
-        setEvents(res.events ?? []);
+        if (controller.signal.aborted || activeStreamSessionIdRef.current !== targetId) return;
+        setRolloverChain(res);
+        if (res.logicalLaneId) {
+          streamLaneIdRef.current = res.logicalLaneId;
+        }
+        // Keep metadata on any already-loaded prior segments synced with fresh chain data
+        if (res.generations.length > 0) {
+          const genById = new Map(res.generations.map((g) => [g.sessionId, g]));
+          setLoadedPriorSegments((prev) =>
+            prev.length === 0
+              ? prev
+              : prev.map((seg) => {
+                  const fresh = genById.get(seg.sessionId);
+                  return fresh ? { ...seg, generationIndex: fresh.generationIndex, generation: fresh } : seg;
+                }),
+          );
+        }
+      })
+      .catch(() => {
+        // Older Hub or transient network error — degrade cleanly without breaking chat stream
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [hubUrl, activeStreamSessionId, rolloverSegments?.length]);
+
+  // Derived rollover chain generations strictly prior to `activeStreamSessionId`
+  const currentChainGenIdx = useMemo(() => {
+    if (!rolloverChain) return -1;
+    return rolloverChain.generations.findIndex((g) => g.sessionId === activeStreamSessionId);
+  }, [rolloverChain, activeStreamSessionId]);
+
+  const currentChainGen =
+    rolloverChain && currentChainGenIdx >= 0
+      ? (rolloverChain.generations[currentChainGenIdx] ?? null)
+      : null;
+
+  const priorChainGenerations = useMemo(() => {
+    if (!rolloverChain || currentChainGenIdx <= 0) return [];
+    return rolloverChain.generations.slice(0, currentChainGenIdx);
+  }, [rolloverChain, currentChainGenIdx]);
+
+  const unloadedPriorGenerations = useMemo(() => {
+    if (priorChainGenerations.length === 0) return [];
+    const loadedIds = new Set(loadedPriorSegments.map((s) => s.sessionId));
+    return priorChainGenerations.filter((g) => !loadedIds.has(g.sessionId));
+  }, [priorChainGenerations, loadedPriorSegments]);
+
+  // Scoped durable events reload for active stream session (FE-P1-1):
+  // ONLY refetches on target switch, matching `lastEventSessionId === activeStreamSessionId`, or WS `reconnectTick`.
+  const eventsFetchAbortRef = useRef<AbortController | null>(null);
+  const lastFetchedTargetRef = useRef<{ hubUrl: string; sessionId: string } | null>(null);
+  const lastSeenEventTickRef = useRef<number>(eventTick);
+  const lastSeenReconnectTickRef = useRef<number | undefined>(reconnectTick);
+
+  useEffect(() => {
+    return () => {
+      eventsFetchAbortRef.current?.abort();
+      eventsFetchAbortRef.current = null;
+      lastFetchedTargetRef.current = null;
+    };
+  }, [hubUrl, activeStreamSessionId]);
+
+  useEffect(() => {
+    const prevTarget = lastFetchedTargetRef.current;
+    const targetChanged =
+      !prevTarget ||
+      prevTarget.hubUrl !== hubUrl ||
+      prevTarget.sessionId !== activeStreamSessionId;
+    const eventTickChanged = lastSeenEventTickRef.current !== eventTick;
+    const reconnectTickChanged =
+      reconnectTick !== undefined && lastSeenReconnectTickRef.current !== reconnectTick;
+
+    lastSeenEventTickRef.current = eventTick;
+    lastSeenReconnectTickRef.current = reconnectTick;
+
+    if (
+      !shouldReloadConversationEvents({
+        targetChanged,
+        eventTickChanged,
+        reconnectTickChanged,
+        activeStreamSessionId,
+        lastEventSessionId,
+      })
+    ) {
+      return;
+    }
+
+    lastFetchedTargetRef.current = { hubUrl, sessionId: activeStreamSessionId };
+    eventsFetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    eventsFetchAbortRef.current = controller;
+    const targetId = activeStreamSessionId;
+    void fetchSessionEvents(hubUrl, targetId, { tail: 300, signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted || activeStreamSessionIdRef.current !== targetId) return;
+        if (eventsFetchAbortRef.current === controller) {
+          eventsFetchAbortRef.current = null;
+        }
+        const incoming = res.events ?? [];
+        setEvents((prev) => {
+          if (!loadedEarlierRef.current || prev.length === 0 || incoming.length === 0) {
+            return incoming;
+          }
+          const incomingMinSeq = incoming[0]!.seq;
+          const preservedOlder = prev.filter((e) => e.seq < incomingMinSeq);
+          if (preservedOlder.length === 0) return incoming;
+          const bySeq = new Map<number, DurableEventRecord>();
+          for (const e of preservedOlder) bySeq.set(e.seq, e);
+          for (const e of incoming) bySeq.set(e.seq, e);
+          return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+        });
+        if (!loadedEarlierRef.current) {
+          setHasMoreEvents(Boolean(res.hasMore));
+        }
         setLoadingEvents(false);
         setOptimisticMsg((curr) => {
           if (!curr) return null;
-          const matched = (res.events ?? []).some(
+          const matched = incoming.some(
             (e) => e.kind === "user_msg" && String(e.payload.text ?? "").trim() === curr.text.trim(),
           );
           return matched ? null : curr;
         });
       })
       .catch(() => {
-        if (!cancelled) setLoadingEvents(false);
+        if (eventsFetchAbortRef.current === controller) {
+          eventsFetchAbortRef.current = null;
+        }
+        if (!controller.signal.aborted && activeStreamSessionIdRef.current === targetId) {
+          setLoadingEvents(false);
+        }
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [hubUrl, session.id, eventTick]);
+  }, [hubUrl, activeStreamSessionId, eventTick, lastEventSessionId, reconnectTick]);
 
-  // Live thinking timer
+  // Upward lazy-loading of the next contiguous prior generation (Gen#K) with exact scroll preservation (§4.2 #1)
+  const handleLoadPriorGeneration = useCallback(
+    async (opts?: { silentAuto?: boolean; tail?: number }) => {
+      if (loadingPriorGenRef.current) return;
+      const chain = rolloverChainRef.current;
+      if (!chain) return;
+      const curIdx = chain.generations.findIndex((g) => g.sessionId === activeStreamSessionIdRef.current);
+      if (curIdx <= 0) return;
+      const loadedIds = new Set(loadedPriorSegmentsRef.current.map((s) => s.sessionId));
+      const remaining = chain.generations.slice(0, curIdx).filter((g) => !loadedIds.has(g.sessionId));
+      const targetGen = remaining[remaining.length - 1];
+      if (!targetGen) return;
+
+      const streamSessionSnapshot = activeStreamSessionIdRef.current;
+      loadingPriorGenRef.current = true;
+      setLoadingPriorGen(true);
+      try {
+        const res = await fetchSessionEvents(hubUrl, targetGen.sessionId, {
+          tail: opts?.tail ?? 300,
+        });
+        if (activeStreamSessionIdRef.current !== streamSessionSnapshot) return;
+        const container = scrollContainerRef.current;
+        if (container) {
+          prependAnchorRef.current = {
+            prevScrollHeight: container.scrollHeight,
+            prevScrollTop: container.scrollTop,
+            stickToBottom: Boolean(opts?.silentAuto && userAtBottomRef.current),
+          };
+        }
+        setLoadedPriorSegments((prev) => {
+          if (prev.some((seg) => seg.sessionId === targetGen.sessionId)) return prev;
+          return [
+            ...prev,
+            {
+              sessionId: targetGen.sessionId,
+              generationIndex: targetGen.generationIndex,
+              events: res.events ?? [],
+              generation: targetGen,
+            },
+          ].sort((a, b) => a.generationIndex - b.generationIndex);
+        });
+      } catch (err) {
+        prependAnchorRef.current = null;
+        if (!opts?.silentAuto) {
+          toast.error(err instanceof Error ? err.message : "加载更早的历史章节失败");
+        }
+      } finally {
+        loadingPriorGenRef.current = false;
+        setLoadingPriorGen(false);
+      }
+    },
+    [hubUrl],
+  );
+
+  // Auto-preload the immediately adjacent prior generation's tail once when opening a rolled-over session (§4.2 #1)
   useEffect(() => {
-    if (!liveThinking) {
-      thinkingStartRef.current = null;
-      setThinkingElapsedMs(0);
+    if (
+      loadingEvents ||
+      rolloverChainInfo.isViewingOlderSegment ||
+      unloadedPriorGenerations.length === 0 ||
+      loadedPriorSegments.length > 0 ||
+      autoPreloadedForSessionRef.current === activeStreamSessionId
+    ) {
       return;
     }
-    if (thinkingStartRef.current === null) {
-      thinkingStartRef.current = Date.now();
-    }
-    const timer = window.setInterval(() => {
-      if (thinkingStartRef.current !== null) {
-        setThinkingElapsedMs(Date.now() - thinkingStartRef.current);
-      }
-    }, 200);
-    return () => window.clearInterval(timer);
-  }, [liveThinking]);
+    autoPreloadedForSessionRef.current = activeStreamSessionId;
+    void handleLoadPriorGeneration({ silentAuto: true, tail: 150 });
+  }, [
+    loadingEvents,
+    rolloverChainInfo.isViewingOlderSegment,
+    unloadedPriorGenerations.length,
+    loadedPriorSegments.length,
+    activeStreamSessionId,
+    handleLoadPriorGeneration,
+  ]);
 
-  // Live running elapsed stopwatch (P1-07)
+  // Upward pagination handler preserving scroll position when prepending earlier messages (PR-B-3 #7)
+  const handleLoadEarlierEvents = useCallback(async () => {
+    if (loadingEarlierEvents || !hasMoreEvents || events.length === 0) return;
+    const earliestSeq = events[0]!.seq;
+    const container = scrollContainerRef.current;
+    setLoadingEarlierEvents(true);
+    try {
+      const res = await fetchSessionEvents(hubUrl, activeStreamSessionIdRef.current, {
+        beforeSeq: earliestSeq,
+        tail: 200,
+      });
+      const older = res.events ?? [];
+      if (container) {
+        prependAnchorRef.current = {
+          prevScrollHeight: container.scrollHeight,
+          prevScrollTop: container.scrollTop,
+        };
+      }
+      loadedEarlierRef.current = true;
+      setEvents((prev) => {
+        if (older.length === 0) return prev;
+        const bySeq = new Map<number, DurableEventRecord>();
+        for (const e of older) bySeq.set(e.seq, e);
+        for (const e of prev) bySeq.set(e.seq, e);
+        return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+      });
+      setHasMoreEvents(Boolean(res.hasMore) && older.length > 0);
+    } catch (err) {
+      prependAnchorRef.current = null;
+      toast.error(err instanceof Error ? err.message : "加载更早消息失败");
+    } finally {
+      setLoadingEarlierEvents(false);
+    }
+  }, [events, hasMoreEvents, hubUrl, loadingEarlierEvents]);
+
+  // Restore scroll offset immediately after older events or prior chapters are prepended so reading never jumps
+  useLayoutEffect(() => {
+    const anchor = prependAnchorRef.current;
+    const container = scrollContainerRef.current;
+    if (!anchor || !container) return;
+    prependAnchorRef.current = null;
+    if (anchor.stickToBottom) {
+      container.scrollTop = container.scrollHeight;
+      return;
+    }
+    const delta = container.scrollHeight - anchor.prevScrollHeight;
+    if (delta > 0) {
+      container.scrollTop = anchor.prevScrollTop + delta;
+    }
+  }, [events, loadedPriorSegments]);
+
+  // Context window single-step water-level calculation (§4.2 #3, P2 #1)
+  const contextWaterLevel = useMemo(() => {
+    const hasLiveStep = Boolean(
+      liveStepUsage && (!liveStepUsage.sessionId || liveStepUsage.sessionId === activeStreamSessionId),
+    );
+    const liveMatches = hasLiveStep ? liveStepUsage!.currentContextTokens : undefined;
+    const isSameSession = activeStreamSessionId === session.id;
+    const peak =
+      liveMatches ??
+      (isSameSession
+        ? (session.peakContextTokens ?? session.lastTurnContextTokens ?? currentChainGen?.peakContextTokens ?? 0)
+        : (currentChainGen?.peakContextTokens ?? 0));
+    const windowTokens =
+      session.contextWindowTokens ?? currentChainGen?.contextWindowTokens ?? 200_000;
+    const totalInputTokens = hasLiveStep
+      ? 0
+      : isSameSession
+        ? (session.totalInputTokens ?? currentChainGen?.tokens.grossInput ?? 0)
+        : (currentChainGen?.tokens.grossInput ?? 0);
+    const lastTurnInputTokens = hasLiveStep
+      ? 0
+      : isSameSession
+        ? (session.lastTurnInputTokens ?? 0)
+        : 0;
+    return computeContextWaterLevel(peak, windowTokens, {
+      totalInputTokens,
+      lastTurnInputTokens,
+    });
+  }, [
+    liveStepUsage,
+    activeStreamSessionId,
+    session.id,
+    session.peakContextTokens,
+    session.lastTurnContextTokens,
+    session.lastTurnInputTokens,
+    session.totalInputTokens,
+    session.contextWindowTokens,
+    currentChainGen?.peakContextTokens,
+    currentChainGen?.contextWindowTokens,
+    currentChainGen?.tokens.grossInput,
+  ]);
+
+  // Single live running stopwatch rendered strictly in the active Assistant Message Shell header (PR-B-3 #1)
   useEffect(() => {
     if (!isRunning) {
       runningStartRef.current = null;
@@ -879,17 +3061,75 @@ export function ConversationStage({
       if (runningStartRef.current !== null) {
         setRunningElapsedMs(Date.now() - runningStartRef.current);
       }
-    }, 200);
+    }, 250);
     return () => window.clearInterval(timer);
   }, [isRunning]);
 
-  const turns = useMemo(
-    () => buildConversationTimeline(events, childSessions),
-    [events, childSessions],
+  // Exclude any session belonging to the SAME rollover chain from inline「跨机委派」cards (FE-P1-5)
+  const delegationChildSessions = useMemo(
+    () =>
+      filterDelegationChildSessions(childSessions, {
+        session,
+        activeStreamSessionId,
+        rolloverSegments,
+        chainGenerationIds: rolloverChain?.generations.map((g) => g.sessionId),
+      }),
+    [childSessions, session, activeStreamSessionId, rolloverSegments, rolloverChain],
   );
+
+  const turns = useMemo(
+    () => buildConversationTimeline(events, delegationChildSessions),
+    [events, delegationChildSessions],
+  );
+
+  const eventsByTurn = useMemo(() => {
+    const map = new Map<number, DurableEventRecord[]>();
+    for (const evt of events) {
+      const list = map.get(evt.turnIndex);
+      if (list) list.push(evt);
+      else map.set(evt.turnIndex, [evt]);
+    }
+    return map;
+  }, [events]);
+
+  // Pre-build structured timelines for stitched prior generations
+  const priorSegmentTimelines = useMemo(() => {
+    return loadedPriorSegments.map((seg) => {
+      const segTurns = buildConversationTimeline(seg.events, delegationChildSessions);
+      const segEventsByTurn = new Map<number, DurableEventRecord[]>();
+      for (const evt of seg.events) {
+        const list = segEventsByTurn.get(evt.turnIndex);
+        if (list) list.push(evt);
+        else segEventsByTurn.set(evt.turnIndex, [evt]);
+      }
+      return { seg, turns: segTurns, eventsByTurn: segEventsByTurn };
+    });
+  }, [loadedPriorSegments, delegationChildSessions]);
 
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const childSessionById = useMemo(
+    () => new Map(delegationChildSessions.map((cs) => [cs.id, cs])),
+    [delegationChildSessions],
+  );
+
+  // Determine whether live streaming attaches inside the last open turn shell (zero stream-end jump!)
+  const hasLiveStream = Boolean(liveThinking || liveText || isRunning);
+  const lastTurn = turns.length > 0 ? turns[turns.length - 1]! : null;
+  const liveAttachesToLastTurn = Boolean(
+    hasLiveStream &&
+      !optimisticMsg &&
+      lastTurn &&
+      !lastTurn.assistantFinal &&
+      !lastTurn.error &&
+      !lastTurn.cancelled,
+  );
+  const latestFinalTurnIndex = useMemo(() => {
+    for (let i = turns.length - 1; i >= 0; i--) {
+      if (turns[i]!.assistantFinal) return turns[i]!.turnIndex;
+    }
+    return null;
+  }, [turns]);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
     const el = scrollContainerRef.current;
@@ -907,9 +3147,26 @@ export function ConversationStage({
     userAtBottomRef.current = atBottom;
     const canScroll = el.scrollHeight > el.clientHeight + 80;
     setShowScrollBottomBtn(!atBottom && canScroll);
-  }, []);
 
-  // Initial scroll placement once events load (1-turn idle aligns TOP; multi-turn aligns BOTTOM — P0-12)
+    // Auto-trigger loading next prior generation when user scrolls near the top (§4.2 #1)
+    if (
+      initialScrollDoneRef.current &&
+      canScroll &&
+      el.scrollTop <= 72 &&
+      !hasMoreEvents &&
+      !loadingEarlierEvents &&
+      !loadingPriorGenRef.current &&
+      unloadedPriorGenerations.length > 0
+    ) {
+      const now = Date.now();
+      if (now - autoTopLoadCooldownAtRef.current >= 650) {
+        autoTopLoadCooldownAtRef.current = now;
+        void handleLoadPriorGeneration();
+      }
+    }
+  }, [hasMoreEvents, loadingEarlierEvents, unloadedPriorGenerations.length, handleLoadPriorGeneration]);
+
+  // Initial scroll placement once events load: smoothly anchor completed long sessions to latest conclusion at bottom (PR-B-3 #2)
   useEffect(() => {
     if (loadingEvents || initialScrollDoneRef.current) return;
     initialScrollDoneRef.current = true;
@@ -920,20 +3177,34 @@ export function ConversationStage({
       return; // handled by highlight effect below
     }
 
-    if (!isRunning && turns.length <= 1) {
+    if (turns.length === 0 && loadedPriorSegments.length === 0) {
       el.scrollTop = 0;
       userAtBottomRef.current = true;
       setShowScrollBottomBtn(false);
-    } else {
-      window.requestAnimationFrame(() => {
-        const container = scrollContainerRef.current;
-        if (!container) return;
-        container.scrollTop = container.scrollHeight;
-        userAtBottomRef.current = true;
-        setShowScrollBottomBtn(false);
-      });
+      return;
     }
-  }, [loadingEvents, isRunning, turns.length, highlightTurnIndex]);
+
+    const hasConclusionOrMultiple =
+      isRunning ||
+      turns.length > 1 ||
+      loadedPriorSegments.length > 0 ||
+      turns.some((t) => Boolean(t.assistantFinal || t.error));
+
+    window.requestAnimationFrame(() => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      const overflows = container.scrollHeight > container.clientHeight + 60;
+      if (hasConclusionOrMultiple && overflows) {
+        container.scrollTo({ top: container.scrollHeight, behavior: "smooth" });
+      } else if (hasConclusionOrMultiple) {
+        container.scrollTop = container.scrollHeight;
+      } else {
+        container.scrollTop = 0;
+      }
+      userAtBottomRef.current = true;
+      setShowScrollBottomBtn(false);
+    });
+  }, [loadingEvents, isRunning, turns, loadedPriorSegments.length, highlightTurnIndex]);
 
   // Jump & highlight target turn when navigated from CommandPalette search (P1-14)
   useEffect(() => {
@@ -988,7 +3259,7 @@ export function ConversationStage({
                 const blob = base64ToBlob(payload.base64, payload.mimeType);
                 const uploaded = await uploadArtifact(hubUrl, blob, {
                   filename: payload.filename || filename,
-                  sessionId: session.id,
+                  sessionId: activeStreamSessionIdRef.current,
                 });
                 const previewUrl = payload.mimeType.startsWith("image/")
                   ? `data:${payload.mimeType};base64,${payload.base64}`
@@ -1041,7 +3312,7 @@ export function ConversationStage({
       unsubHover();
       unsubDrop();
     };
-  }, [hubUrl, session.id, node?.platform]);
+  }, [hubUrl, activeStreamSessionId, node?.platform]);
 
   const modelGroups = useMemo(() => {
     const primary: Array<{ id: string; label: string; contextWindowTokens?: number }> = [];
@@ -1093,7 +3364,7 @@ export function ConversationStage({
       try {
         const uploaded = await uploadArtifact(hubUrl, file, {
           filename: file.name,
-          sessionId: session.id,
+          sessionId: activeStreamSessionIdRef.current,
         });
         const previewUrl = file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined;
         if (previewUrl) {
@@ -1136,7 +3407,7 @@ export function ConversationStage({
     const trimmed = titleDraft.trim();
     if (trimmed === (session.title ?? "")) return;
     try {
-      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(session.id)}`, {
+      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}`, {
         method: "PATCH",
         body: JSON.stringify({ title: trimmed || null }),
       });
@@ -1148,21 +3419,47 @@ export function ConversationStage({
 
   async function handleSaveWorkstreamLink() {
     setSavingWsLink(true);
+    const targetSessionId = activeStreamSessionIdRef.current;
     try {
       const nextWsId = wsDraftId.trim() || null;
-      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(session.id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({
-          workstreamId: nextWsId,
-          stageTag: nextWsId ? wsDraftStageTag.trim() || null : null,
-          contextMode: wsDraftContextMode,
-        }),
-      });
-      setWsPopoverOpen(false);
-      toast.success(nextWsId ? "已更新会话所属事项" : "已移出事项（恢复为自由会话）");
+      if (nextWsId) {
+        const bindRes = await bindSessionToWorkstream(
+          hubUrl,
+          nextWsId,
+          targetSessionId,
+          wsIncludeSubtree,
+        );
+        // Also persist stageTag & contextMode on the current session
+        await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(targetSessionId)}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            workstreamId: nextWsId,
+            stageTag: wsDraftStageTag.trim() || null,
+            contextMode: wsDraftContextMode,
+          }),
+        });
+        setWorkstreamModalOpen(false);
+        const boundCount = bindRes.updatedSessionIds?.length ?? 1;
+        toast.success(
+          wsIncludeSubtree && boundCount > 1
+            ? `已将当前会话及 ${boundCount - 1} 个子会话归入需求`
+            : "已更新会话所属需求",
+        );
+      } else {
+        await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(targetSessionId)}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            workstreamId: null,
+            stageTag: null,
+            contextMode: wsDraftContextMode,
+          }),
+        });
+        setWorkstreamModalOpen(false);
+        toast.success("已移出需求（恢复为临时对话）");
+      }
       onRefresh();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "更新事项归属失败");
+      toast.error(err instanceof Error ? err.message : "更新需求归属失败");
     } finally {
       setSavingWsLink(false);
     }
@@ -1171,7 +3468,7 @@ export function ConversationStage({
   async function handleDetachWorkstream() {
     setSavingWsLink(true);
     try {
-      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(session.id)}`, {
+      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}`, {
         method: "PATCH",
         body: JSON.stringify({
           workstreamId: null,
@@ -1182,11 +3479,11 @@ export function ConversationStage({
       setWsDraftId("");
       setWsDraftStageTag("");
       setWsDraftContextMode("standard");
-      setWsPopoverOpen(false);
-      toast.success("已移出当前事项");
+      setWorkstreamModalOpen(false);
+      toast.success("已移出当前需求");
       onRefresh();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "移出事项失败");
+      toast.error(err instanceof Error ? err.message : "移出需求失败");
     } finally {
       setSavingWsLink(false);
     }
@@ -1196,7 +3493,7 @@ export function ConversationStage({
     const m = nextModel.trim();
     if (!m) return;
     try {
-      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(session.id)}/switch-model`, {
+      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}/switch-model`, {
         method: "POST",
         body: JSON.stringify({ model: m, effort: nextEffort ?? session.effort }),
       });
@@ -1220,6 +3517,11 @@ export function ConversationStage({
         onOpenInspector("diff");
         return true;
       }
+      if (clean === "/files" || clean === "/file") {
+        setPromptProgrammatically("");
+        onOpenInspector("files");
+        return true;
+      }
       if (clean === "/terminal" || clean === "/term") {
         setPromptProgrammatically("");
         onOpenInspector("terminal");
@@ -1236,9 +3538,17 @@ export function ConversationStage({
   );
 
   async function sendTurnPrompt(textToSend: string, artifactRefs: UploadedArtifactRef[] = []) {
+    const targetSessionId = activeStreamSessionIdRef.current;
     setOptimisticMsg({ text: textToSend, createdAt: Date.now() });
     userAtBottomRef.current = true;
-    await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(session.id)}/turns`, {
+    const res = await hubFetch<{
+      sessionId?: string;
+      rolledOverFrom?: string;
+      rolloverReason?: string | null;
+      continuityBrief?: string | null;
+      turnIndex?: number;
+      runId?: string;
+    }>(hubUrl, `/api/v1/sessions/${encodeURIComponent(targetSessionId)}/turns`, {
       method: "POST",
       headers: {
         "x-caller-id": "nous-cockpit",
@@ -1251,7 +3561,37 @@ export function ConversationStage({
         ...(artifactRefs.length > 0 ? { artifacts: artifactRefs } : {}),
       }),
     });
+    if (res?.sessionId && res.sessionId !== targetSessionId) {
+      const fromId = res.rolledOverFrom || targetSessionId;
+      lastProcessedLiveRolloverKeyRef.current = `${fromId}->${res.sessionId}`;
+      onConsumeLiveRollover?.();
+      toast.info("上下文已达滚新阈值，已原地无感续接新章节");
+      performSeamlessRolloverHandoff({
+        fromSessionId: fromId,
+        toSessionId: res.sessionId,
+        rolloverReason: res.rolloverReason ?? null,
+        continuityBrief: res.continuityBrief ?? null,
+        logicalLaneId: session.logicalLaneId ?? rolloverChainRef.current?.logicalLaneId ?? undefined,
+        timestamp: Date.now(),
+        notifyParent: true,
+      });
+      return;
+    }
     onRefresh();
+  }
+
+  async function handleQuickReply(optionText: string) {
+    const clean = optionText.trim();
+    if (!clean || sending || isRunning) return;
+    setSending(true);
+    try {
+      await sendTurnPrompt(clean);
+    } catch (err) {
+      setOptimisticMsg(null);
+      toast.error(err instanceof Error ? err.message : "快捷回复发送失败");
+    } finally {
+      setSending(false);
+    }
   }
 
   async function handleSendOrSteer() {
@@ -1278,7 +3618,7 @@ export function ConversationStage({
         // Running-state smart switch: Live Steer (now cleanly forwards artifactRefs too — P1-07!)
         const res = await hubFetch<{ ok: boolean; mode?: string }>(
           hubUrl,
-          `/api/v1/sessions/${encodeURIComponent(session.id)}/steer`,
+          `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}/steer`,
           {
             method: "POST",
             body: JSON.stringify({
@@ -1314,7 +3654,7 @@ export function ConversationStage({
 
   async function handleCancel() {
     try {
-      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(session.id)}/cancel`, {
+      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}/cancel`, {
         method: "POST",
         body: JSON.stringify({ reason: "cockpit_user_cancelled" }),
       });
@@ -1333,7 +3673,7 @@ export function ConversationStage({
       await hubFetch(hubUrl, `/api/v1/approvals/${encodeURIComponent(approvalId)}/resolve`, {
         method: "POST",
         body: JSON.stringify({
-          sessionId: session.id,
+          sessionId: activeStreamSessionIdRef.current,
           decision,
           resolvedBy: "owner-cockpit",
         }),
@@ -1366,7 +3706,7 @@ export function ConversationStage({
 
     setRollingBackTurn(cp.turnIndex);
     try {
-      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(session.id)}/rollback`, {
+      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}/rollback`, {
         method: "POST",
         body: JSON.stringify({
           targetTurnIndex: cp.turnIndex,
@@ -1409,7 +3749,7 @@ export function ConversationStage({
     setSending(true);
     setEditingTurn(null);
     try {
-      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(session.id)}/rollback`, {
+      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}/rollback`, {
         method: "POST",
         body: JSON.stringify({
           targetTurnIndex,
@@ -1463,6 +3803,766 @@ export function ConversationStage({
       ),
     [workstreams, session.workstreamId],
   );
+
+  const effectiveRolloverCount = Math.max(
+    rolloverChain?.rolloverCount ?? 0,
+    rolloverChainInfo.segments.length > 1 ? rolloverChainInfo.segments.length - 1 : 0,
+  );
+  const rolloverBadgeLabel = formatRolloverBadge(effectiveRolloverCount);
+
+  const unloadedPriorAnchorLabel = useMemo(() => {
+    if (unloadedPriorGenerations.length === 0) return "";
+    const first = unloadedPriorGenerations[0]!;
+    const last = unloadedPriorGenerations[unloadedPriorGenerations.length - 1]!;
+    const startClock = formatShortHM(first.createdAt);
+    const endClock = formatShortHM(last.closedAt ?? last.updatedAt);
+    const timeRange =
+      startClock && endClock && startClock !== endClock
+        ? `${startClock}–${endClock}`
+        : startClock || endClock;
+    const genRange =
+      unloadedPriorGenerations.length === 1
+        ? `Gen#${first.generationIndex}`
+        : `Gen#${first.generationIndex} ~ Gen#${last.generationIndex}`;
+    return timeRange
+      ? `↑ 展开加载更早的历史章节（${genRange} · ${timeRange}）`
+      : `↑ 展开加载更早的历史章节（${genRange}）`;
+  }, [unloadedPriorGenerations]);
+
+  const resolveBotIdForChildReport = useCallback(
+    (rep: GroupedChildReport): string | undefined => {
+      if (rep.childSessionId) {
+        const matchedSess = childSessionById.get(rep.childSessionId);
+        if (matchedSess?.botId) return matchedSess.botId;
+      }
+      const byName = bots.find(
+        (b) => b.name === rep.botName || b.slug === rep.botName || b.id === rep.botName,
+      );
+      return byName?.id;
+    },
+    [childSessionById, bots],
+  );
+
+  const resolveRolloverDividerMeta = (
+    fromGen: RolloverChainGeneration,
+    toSessionId: string,
+    toGenIndex: number,
+    toGen?: RolloverChainGeneration | null,
+  ) => {
+    const key = `${fromGen.sessionId}->${toSessionId}`;
+    const liveTrans = inPlaceTransitions[key];
+    return {
+      fromSessionId: fromGen.sessionId,
+      toSessionId,
+      toGenerationIndex: liveTrans?.toGenerationIndex ?? toGen?.generationIndex ?? toGenIndex,
+      timestamp: liveTrans?.timestamp ?? fromGen.closedAt ?? toGen?.createdAt ?? fromGen.updatedAt,
+      isJustNow: Boolean(liveTrans?.isJustNow),
+      rolloverReason: liveTrans?.rolloverReason ?? fromGen.rolloverReason ?? toGen?.rolloverReason ?? null,
+      continuityBrief:
+        liveTrans?.continuityBrief ?? fromGen.continuityBrief ?? toGen?.continuityBrief ?? null,
+      priorMetrics: liveTrans?.priorMetrics ?? {
+        turnCount: fromGen.turnCount,
+        stepCount: fromGen.stepCount,
+        tokens: fromGen.tokens,
+      },
+    };
+  };
+
+  const renderTurnBlock = (
+    turn: ConversationTurn,
+    turnEvents: DurableEventRecord[],
+    opts: { segmentSessionId: string; readOnly: boolean; isCurrentSegment: boolean },
+  ) => {
+    const { segmentSessionId, readOnly, isCurrentSegment } = opts;
+    const userRawText = turn.userEvent?.text ?? "";
+    const legacyChildReport = turn.userEvent ? parseChildReport(userRawText) : null;
+    const parsedChannel =
+      turn.userEvent && !legacyChildReport?.isChildReport
+        ? parseChannelMessage(userRawText)
+        : null;
+    const bubbleSource =
+      turn.userEvent && parsedChannel
+        ? classifyUserBubbleSource(userRawText, parsedChannel, session, bots, turn.turnIndex)
+        : null;
+
+    const groupedChildReports = groupChildReportsForTurn([
+      ...turn.childReports,
+      ...(turn.userEvent && legacyChildReport?.isChildReport
+        ? legacyChildReport.reports.map((rep, idx) => ({
+            eventId: `${turn.userEvent!.eventId}_legacy_${idx}`,
+            botName: rep.botName,
+            childSessionId: rep.childSessionId,
+            status: rep.status,
+            body: rep.body,
+            createdAt: turn.userEvent!.createdAt,
+          }))
+        : []),
+    ]);
+
+    const turnDurationMs =
+      turn.userEvent && turn.assistantFinal
+        ? Math.max(0, turn.assistantFinal.createdAt - turn.userEvent.createdAt)
+        : 0;
+    const cacheHitPct = turn.usage
+      ? computeCacheHitPercent(turn.usage.inputTokens, turn.usage.cachedTokens)
+      : 0;
+    const isHighlighted = isCurrentSegment && flashedTurn === turn.turnIndex;
+    const isEditingThisTurn =
+      isCurrentSegment && !readOnly && editingTurn?.turnIndex === turn.turnIndex;
+    const isStreamingThisTurn =
+      isCurrentSegment && liveAttachesToLastTurn && turn.turnIndex === lastTurn?.turnIndex;
+
+    const chronologicalBlocks = buildChronologicalWorkBlocks(turn, turnEvents);
+    const extractedFinal = turn.assistantFinal
+      ? extractQuickReplyOptions(turn.assistantFinal.finalText)
+      : null;
+    const showQuickReplies = Boolean(
+      isCurrentSegment &&
+        !readOnly &&
+        extractedFinal &&
+        extractedFinal.options.length > 0 &&
+        turn.turnIndex === latestFinalTurnIndex &&
+        !isRunning,
+    );
+
+    const hasAssistantShell = Boolean(
+      turn.thinkingText ||
+        turn.tools.length > 0 ||
+        turn.delegations.length > 0 ||
+        turn.approvals.length > 0 ||
+        turn.assistantFinal ||
+        turn.error ||
+        turn.cancelled ||
+        isStreamingThisTurn,
+    );
+
+    const assistantHeaderTime =
+      turn.assistantFinal?.createdAt ??
+      turnEvents.find((e) => e.kind !== "user_msg" && e.kind !== "child_report")?.createdAt;
+
+    const shouldRenderUserAsMarkdown = Boolean(
+      bubbleSource &&
+        (bubbleSource.kind === "delegation" ||
+          bubbleSource.kind === "channel" ||
+          (parsedChannel &&
+            /(?:^|\n)(?:#{1,6}\s+|```|[-*]\s+|\d+\.\s+)|\*\*[^*]+\*\*/.test(parsedChannel.body))),
+    );
+    const shouldCollapseUserBubble = Boolean(
+      bubbleSource && (bubbleSource.kind === "delegation" || bubbleSource.kind === "channel"),
+    );
+
+    const copyPrefix = `${segmentSessionId}_`;
+
+    return (
+      <div
+        key={`${segmentSessionId}:${turn.turnIndex}`}
+        data-turn-index={isCurrentSegment ? turn.turnIndex : undefined}
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          gap: 10,
+          borderRadius: 12,
+          padding: isHighlighted ? 8 : 0,
+          background: isHighlighted ? "var(--accent-soft)" : undefined,
+          transition: "background-color 300ms ease",
+        }}
+      >
+        {/* Grouped Child Report Cards (final summary + collapsible heartbeats + safe Markdown truncation — PR-B-3 #3) */}
+        {groupedChildReports.map((rep) => {
+          const focusBotId = resolveBotIdForChildReport(rep);
+          return (
+            <ChildReportCard
+              key={rep.key}
+              report={rep}
+              childSession={rep.childSessionId ? childSessionById.get(rep.childSessionId) : undefined}
+              theme={theme}
+              onOpenChildSession={(cid) =>
+                onOpenInspector("child", {
+                  childSessionId: cid,
+                  ...(focusBotId ? { focusBotId } : {}),
+                })
+              }
+              onOpenFile={handleOpenFile}
+            />
+          );
+        })}
+
+        {/* Human / Delegation / Channel-Bridge User Bubble (PR-B-3 #2) */}
+        {turn.userEvent && parsedChannel && !legacyChildReport?.isChildReport ? (
+          <div
+            data-testid="user-message-bubble"
+            data-source-kind={bubbleSource?.kind ?? "human"}
+            style={{
+              alignSelf: "flex-end",
+              maxWidth: "88%",
+              minWidth: isEditingThisTurn ? "min(520px, 88%)" : undefined,
+              background: "var(--bg-user-bubble)",
+              border: "1px solid var(--border-hairline)",
+              borderRadius: "14px 14px 4px 14px",
+              padding: "10px 14px",
+            }}
+          >
+            {bubbleSource?.badgeLabel && (
+              <div style={{ marginBottom: 6, display: "flex", alignItems: "center", gap: 6 }}>
+                <span
+                  className={`ui-badge ${bubbleSource.kind === "delegation" ? "ui-badge-accent" : ""}`}
+                  style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                >
+                  {bubbleSource.kind === "delegation" ? (
+                    <Sparkles size={11} />
+                  ) : (
+                    <MessageSquareShare size={11} />
+                  )}
+                  <span>{bubbleSource.badgeLabel}</span>
+                </span>
+              </div>
+            )}
+
+            {isEditingThisTurn ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <textarea
+                  className="ui-textarea"
+                  rows={3}
+                  value={editingTurn.text}
+                  onChange={(e) =>
+                    setEditingTurn({ turnIndex: turn.turnIndex, text: e.target.value })
+                  }
+                  autoFocus
+                />
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-xs"
+                    onClick={() => setEditingTurn(null)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-primary ui-btn-xs"
+                    disabled={!editingTurn.text.trim() || sending}
+                    onClick={() =>
+                      void handleRollbackAndResend(
+                        turn.turnIndex,
+                        editingTurn.text,
+                        "编辑重发",
+                      )
+                    }
+                  >
+                    回退并重发
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <CollapsibleUserMessageBody
+                  body={parsedChannel.body}
+                  eventId={turn.userEvent.eventId}
+                  theme={theme}
+                  renderAsMarkdown={shouldRenderUserAsMarkdown}
+                  defaultCollapsedIfLong={shouldCollapseUserBubble}
+                  onOpenFile={handleOpenFile}
+                />
+                {parsedChannel.bridgeContext && (
+                  <ChannelBridgeContextToggle context={parsedChannel.bridgeContext} />
+                )}
+              </>
+            )}
+
+            {turn.userEvent.artifacts.length > 0 && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
+                {turn.userEvent.artifacts.map((art) => (
+                  <span key={art.artifactId} className="ui-badge">
+                    <Paperclip size={11} />
+                    {art.filename || art.mime}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div
+              style={{
+                marginTop: 6,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "flex-end",
+                gap: 8,
+                fontSize: 11,
+                color: "var(--text-faint)",
+                flexWrap: "wrap",
+              }}
+            >
+              <span>第 {turn.turnIndex} 轮</span>
+              <span className="mono">{turn.userEvent.permissionLevel}</span>
+              {turn.userEvent.createdAt > 0 && (
+                <span className="mono">{formatClockTime(turn.userEvent.createdAt)}</span>
+              )}
+              <button
+                type="button"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                style={{ height: 20, padding: "0 5px", fontSize: 11 }}
+                onClick={() =>
+                  void handleCopyText(`${copyPrefix}u_${turn.turnIndex}`, parsedChannel.body)
+                }
+                title="复制提问"
+              >
+                {copiedKey === `${copyPrefix}u_${turn.turnIndex}` ? (
+                  <Check size={11} />
+                ) : (
+                  <Copy size={11} />
+                )}
+              </button>
+              {!readOnly && !isRunning && !isEditingThisTurn && (
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  style={{ height: 20, padding: "0 5px", fontSize: 11 }}
+                  onClick={() =>
+                    setEditingTurn({ turnIndex: turn.turnIndex, text: parsedChannel.body })
+                  }
+                  title="从此轮编辑并重发 (Edit from Here)"
+                >
+                  <Pencil size={11} />
+                  <span>编辑重发</span>
+                </button>
+              )}
+            </div>
+          </div>
+        ) : null}
+
+        {/* Live Steer Interjections */}
+        {turn.steers.map((st) => (
+          <div
+            key={st.eventId}
+            style={{
+              alignSelf: "flex-end",
+              maxWidth: "80%",
+              padding: "6px 11px",
+              borderRadius: 10,
+              background: "var(--accent-soft)",
+              color: "var(--accent-primary)",
+              fontSize: 12.5,
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+            }}
+          >
+            <Zap size={12} style={{ flexShrink: 0 }} />
+            <span>中途纠偏：{st.text}</span>
+          </div>
+        ))}
+
+        {/* Unified Assistant Message Shell: Header FIRST, then chronological Thinking -> Tools/Approvals -> Delegations -> Text (PR-B-3 #1) */}
+        {hasAssistantShell && (
+          <div
+            data-testid="assistant-turn-shell"
+            data-streaming={isStreamingThisTurn ? "true" : "false"}
+            style={{ display: "flex", flexDirection: "column", gap: 9 }}
+          >
+            {/* Fixed Top Shell Header with SINGLE live indicator & SINGLE stopwatch */}
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 7,
+                fontSize: 12,
+                color: "var(--text-muted)",
+              }}
+            >
+              <span
+                style={{
+                  width: 20,
+                  height: 20,
+                  borderRadius: 6,
+                  background: "var(--accent-soft)",
+                  color: "var(--accent-primary)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  fontSize: 11,
+                  fontWeight: 700,
+                  flexShrink: 0,
+                }}
+              >
+                {(bot?.name ?? "N").slice(0, 1).toUpperCase()}
+              </span>
+              <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                {bot?.name ?? session.botId}
+              </span>
+              {assistantHeaderTime && assistantHeaderTime > 0 && (
+                <span className="mono" style={{ fontSize: 11 }}>
+                  {formatClockTime(assistantHeaderTime)}
+                </span>
+              )}
+              {isStreamingThisTurn ? (
+                <span
+                  data-testid="single-live-stopwatch"
+                  className="mono"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 5,
+                    fontSize: 11,
+                    color: "var(--accent-primary)",
+                    fontVariantNumeric: "tabular-nums",
+                  }}
+                >
+                  <Loader2 size={12} className="animate-spin" style={{ flexShrink: 0 }} />
+                  <span>
+                    {runningElapsedMs > 0 ? formatDurationHuman(runningElapsedMs) : "执行中…"}
+                  </span>
+                </span>
+              ) : turnDurationMs > 0 ? (
+                <span className="mono" style={{ fontSize: 11, fontVariantNumeric: "tabular-nums" }}>
+                  · 耗时 {formatDurationHuman(turnDurationMs)}
+                </span>
+              ) : null}
+            </div>
+
+            {/* 1. Thinking Block (live or persisted) */}
+            {isStreamingThisTurn && liveThinking ? (
+              <ThinkingBlock text={liveThinking} live={true} />
+            ) : turn.thinkingText ? (
+              <ThinkingBlock text={turn.thinkingText} durationMs={turn.thinkingDurationMs} />
+            ) : null}
+
+            {/* 2. Chronologically Interleaved Tool Groups & Structured L2 Approval Cards */}
+            {chronologicalBlocks.map((block) =>
+              block.kind === "tools" ? (
+                <ToolTimelineGroup key={block.key} tools={block.tools} />
+              ) : (
+                <StructuredApprovalCard
+                  key={block.key}
+                  approval={block.approval}
+                  isCancelled={Boolean(
+                    block.approval.cancelled ||
+                      block.approval.resolvedDecision === "cancelled" ||
+                      turn.cancelled,
+                  )}
+                  onResolve={(id, decision) => void handleResolveApproval(id, decision)}
+                />
+              ),
+            )}
+
+            {/* 3. Inline Cross-Bot Delegation Sub-Cards (opens RightInspector 委派协作 focused on Bot + session) */}
+            {turn.delegations.map((child) => {
+              const childBot = botById.get(child.botId);
+              const childNode = nodeById.get(child.nodeId);
+              const childMeta = getSessionStatusMeta(child.status);
+              return (
+                <div
+                  key={child.id}
+                  style={{
+                    border: "1px solid var(--border-hairline)",
+                    borderRadius: 10,
+                    padding: "10px 13px",
+                    background: "var(--bg-surface)",
+                    boxShadow: "var(--shadow-xs)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 7,
+                        fontSize: 13,
+                        fontWeight: 600,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <span className={`status-dot ${childMeta.dotClass}`} />
+                      <Sparkles size={13} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+                      <span style={{ whiteSpace: "nowrap" }}>
+                        跨机委派 · {childBot?.name ?? child.botId}
+                      </span>
+                      <span className={`ui-badge ${childMeta.badgeClass}`}>
+                        {childMeta.shortLabel}
+                      </span>
+                      <span className="ui-badge">
+                        {childNode ? formatNodeDisplay(childNode) : child.nodeId}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 3 }}>
+                      {getSessionDisplayTitle(child, childBot?.name)} · {child.turnCount} 轮 ·{" "}
+                      {formatCompactNumber(child.totalInputTokens + child.totalOutputTokens)} tokens
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-xs"
+                    style={{ flexShrink: 0 }}
+                    onClick={() =>
+                      onOpenInspector("child", {
+                        childSessionId: child.id,
+                        focusBotId: child.botId,
+                      })
+                    }
+                  >
+                    查看子会话全文
+                  </button>
+                </div>
+              );
+            })}
+
+            {/* 4. Assistant Text (live streaming OR persisted final Markdown with Quick Reply pills) */}
+            {isStreamingThisTurn ? (
+              liveText ? (
+                <MarkdownRenderer
+                  content={liveText}
+                  eventId={`live_${activeStreamSessionId}`}
+                  streaming={true}
+                  theme={theme}
+                  onFileClick={handleOpenFile}
+                />
+              ) : (
+                !liveThinking &&
+                chronologicalBlocks.length === 0 && (
+                  <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
+                    {bot?.name ?? "Agent"} 正在处理任务…
+                  </div>
+                )
+              )
+            ) : turn.assistantFinal && extractedFinal ? (
+              <>
+                <MarkdownRenderer
+                  content={extractedFinal.cleanedMarkdown}
+                  eventId={turn.assistantFinal.eventId}
+                  theme={theme}
+                  onFileClick={handleOpenFile}
+                />
+
+                {/* Native Quick Reply Pills stripped from trailing `[OPTIONS: A | B | C]` (PR-B-3 #4) */}
+                {showQuickReplies && (
+                  <div className="nous-quick-reply-bar" data-testid="quick-reply-bar">
+                    {extractedFinal.options.map((opt) => (
+                      <button
+                        key={opt}
+                        type="button"
+                        data-testid="quick-reply-pill"
+                        className="nous-quick-reply-pill"
+                        disabled={sending || isRunning}
+                        onClick={() => void handleQuickReply(opt)}
+                      >
+                        <span>{opt}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {/* Inline Per-Turn Diff Bar (Codex / T3 Code style) */}
+                {turn.checkpoint && (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      flexWrap: "wrap",
+                      padding: "7px 12px",
+                      borderRadius: 10,
+                      border: "1px solid var(--border-hairline)",
+                      background: "var(--bg-subtle)",
+                      fontSize: 12,
+                    }}
+                  >
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <FolderGit2 size={14} color="var(--accent-teal)" style={{ flexShrink: 0 }} />
+                      {turn.checkpoint.skippedUnchanged || turn.checkpoint.filesChanged === 0 ? (
+                        <span style={{ color: "var(--text-secondary)" }}>
+                          第 {turn.checkpoint.turnIndex} 轮快照已保存（无代码变动）
+                        </span>
+                      ) : (
+                        <>
+                          <span style={{ fontWeight: 500 }}>
+                            {turn.checkpoint.filesChanged !== undefined
+                              ? `变更 ${turn.checkpoint.filesChanged} 个文件`
+                              : `第 ${turn.checkpoint.turnIndex} 轮代码快照`}
+                          </span>
+                          {turn.checkpoint.additions !== undefined && (
+                            <span className="mono" style={{ color: "var(--status-ok)", fontWeight: 600 }}>
+                              +{turn.checkpoint.additions}
+                            </span>
+                          )}
+                          {turn.checkpoint.deletions !== undefined && (
+                            <span className="mono" style={{ color: "var(--status-danger)", fontWeight: 600 }}>
+                              -{turn.checkpoint.deletions}
+                            </span>
+                          )}
+                        </>
+                      )}
+                      <span className="mono" style={{ fontSize: 11, color: "var(--text-faint)" }}>
+                        {turn.checkpoint.commitOid.slice(0, 7)}
+                      </span>
+                    </div>
+
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-xs"
+                        onClick={() =>
+                          onOpenInspector("diff", {
+                            fromRef: turn.checkpoint!.prevRefName ?? "HEAD",
+                            toRef: turn.checkpoint!.refName,
+                            turnIndex: turn.checkpoint!.turnIndex,
+                            diffMode: "checkpoint",
+                          })
+                        }
+                      >
+                        <GitCompare size={12} />
+                        <span>查看 Diff</span>
+                      </button>
+                      {!readOnly && (
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-xs"
+                          disabled={rollingBackTurn === turn.checkpoint.turnIndex}
+                          onClick={() => void handleInlineRollback(turn.checkpoint!)}
+                        >
+                          <RotateCcw size={12} />
+                          <span>
+                            {rollingBackTurn === turn.checkpoint.turnIndex ? "回滚中..." : "从此轮回滚"}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Subtle Turn Telemetry, Copy & Retry Bar */}
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    fontSize: 11.5,
+                    color: "var(--text-faint)",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    onClick={() =>
+                      void handleCopyText(
+                        `${copyPrefix}a_${turn.turnIndex}`,
+                        extractedFinal.cleanedMarkdown,
+                      )
+                    }
+                  >
+                    {copiedKey === `${copyPrefix}a_${turn.turnIndex}` ? (
+                      <Check size={12} />
+                    ) : (
+                      <Copy size={12} />
+                    )}
+                    <span>
+                      {copiedKey === `${copyPrefix}a_${turn.turnIndex}` ? "已复制" : "复制"}
+                    </span>
+                  </button>
+
+                  {!readOnly && !isRunning && parsedChannel && (
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      disabled={sending}
+                      onClick={() =>
+                        void handleRollbackAndResend(turn.turnIndex, parsedChannel.body, "重试")
+                      }
+                      title="回退本轮并重新生成回复"
+                    >
+                      <RefreshCw size={11} />
+                      <span>重试</span>
+                    </button>
+                  )}
+
+                  {turn.usage && (
+                    <span className="mono" data-testid="turn-usage-telemetry">
+                      {formatCompactNumber(turn.usage.inputTokens)} in ·{" "}
+                      {formatCompactNumber(turn.usage.outputTokens)} out
+                      {cacheHitPct > 0 ? ` · 缓存 ${cacheHitPct}%` : ""}
+                    </span>
+                  )}
+                </div>
+              </>
+            ) : null}
+
+            {/* Cancelled Turn Notice (when no final text & no error) */}
+            {turn.cancelled && !turn.assistantFinal && !turn.error && (
+              <div
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 8,
+                  padding: "7px 11px",
+                  borderRadius: 10,
+                  background: "var(--bg-subtle)",
+                  border: "1px solid var(--border-hairline)",
+                  color: "var(--text-muted)",
+                  fontSize: 12.5,
+                  alignSelf: "flex-start",
+                }}
+              >
+                <OctagonX size={13} />
+                <span>本轮执行已中止</span>
+                {!readOnly && !isRunning && parsedChannel && (
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    onClick={() =>
+                      void handleRollbackAndResend(turn.turnIndex, parsedChannel.body, "重试")
+                    }
+                  >
+                    <RefreshCw size={11} />
+                    <span>重新执行</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Turn Error */}
+            {turn.error && (
+              <div
+                style={{
+                  padding: "10px 13px",
+                  borderRadius: 10,
+                  background: "var(--status-danger-bg)",
+                  color: "var(--status-danger)",
+                  fontSize: 12.5,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  flexWrap: "wrap",
+                }}
+              >
+                <span>
+                  <strong>执行异常 ({turn.error.code})：</strong>
+                  {turn.error.message}
+                </span>
+                {!readOnly && !isRunning && parsedChannel && (
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-xs"
+                    onClick={() =>
+                      void handleRollbackAndResend(turn.turnIndex, parsedChannel.body, "重试")
+                    }
+                  >
+                    <RefreshCw size={11} />
+                    <span>重试</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div
@@ -1521,10 +4621,10 @@ export function ConversationStage({
         </div>
       )}
 
-      {/* Unified 48px Contextual Header (P1-01, P1-06, P1-09, FE-P0-6 drag region + clearance) */}
+      {/* Unified 48px Contextual Header — container-query adaptive, Windows drag-safe (PR-A-P0-6, PR-C-2) */}
       <header
-        className="nous-topbar"
-        data-tauri-drag-region=""
+        className="nous-topbar nous-chat-topbar-container"
+        {...dragProps}
         style={{
           height: "var(--topbar-height, 48px)",
           minHeight: "var(--topbar-height, 48px)",
@@ -1536,25 +4636,25 @@ export function ConversationStage({
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: 10,
+          gap: 8,
           flexShrink: 0,
         }}
       >
         <div
-          data-tauri-drag-region=""
+          {...dragProps}
           style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1, height: "100%" }}
         >
           {/* Parent Session Breadcrumb when viewing child delegation (P1-06) */}
           {session.parentSessionId && onOpenSession && (
             <button
               type="button"
-              className="ui-btn ui-btn-ghost ui-btn-xs"
+              className="ui-btn ui-btn-ghost ui-btn-xs nous-touch-target"
               onClick={() => onOpenSession(session.parentSessionId!)}
               title="返回发起委派的父会话"
               style={{ flexShrink: 0 }}
             >
               <ArrowLeft size={13} />
-              <span>返回父会话</span>
+              <span className="hidden sm:inline">返回父会话</span>
             </button>
           )}
 
@@ -1639,8 +4739,8 @@ export function ConversationStage({
             </div>
           )}
 
-          <div data-tauri-drag-region="" style={{ minWidth: 0, flex: 1, overflow: "hidden" }}>
-            <div data-tauri-drag-region="" style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+          <div {...dragProps} style={{ minWidth: 140, flex: "1 1 140px", overflow: "hidden" }}>
+            <div {...dragProps} style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
               {editingTitle ? (
                 <input
                   className="ui-input"
@@ -1660,8 +4760,9 @@ export function ConversationStage({
               ) : (
                 <button
                   type="button"
+                  className="nous-chat-topbar-title"
                   onClick={() => setEditingTitle(true)}
-                  title="点击重命名会话"
+                  title={`${displayTitle}（点击重命名会话）`}
                   style={{
                     border: "none",
                     background: "transparent",
@@ -1670,15 +4771,18 @@ export function ConversationStage({
                     display: "inline-flex",
                     alignItems: "center",
                     gap: 5,
+                    flex: "0 1 auto",
                     minWidth: 0,
                     maxWidth: "100%",
+                    overflow: "hidden",
                     color: "var(--text-primary)",
                     fontSize: 13.5,
                     fontWeight: 600,
                     lineHeight: 1.25,
+                    textAlign: "left",
                   }}
                 >
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
                     {displayTitle}
                   </span>
                   <Pencil size={11} color="var(--text-faint)" style={{ flexShrink: 0 }} />
@@ -1688,15 +4792,15 @@ export function ConversationStage({
               {session.workstreamId && (
                 <button
                   type="button"
-                  className="ui-badge ui-badge-accent"
+                  className="ui-badge ui-badge-accent nous-chat-topbar-meta"
                   style={{
                     border: "none",
                     cursor: onOpenWorkstream ? "pointer" : "default",
-                    maxWidth: 196,
+                    maxWidth: 176,
                     overflow: "hidden",
                     flexShrink: 0,
                   }}
-                  title={`所属事项：${linkedWorkstream?.title ?? session.workstreamId}${session.stageTag ? ` · 阶段：${session.stageTag}` : ""}${session.contextMode === "minimal" ? "（极简独立视角）" : ""}（点击打开事项视图）`}
+                  title={`所属需求：${linkedWorkstream?.title ?? session.workstreamId}${session.stageTag ? ` · 阶段：${session.stageTag}` : ""}${session.contextMode === "minimal" ? "（极简独立视角）" : ""}（点击打开需求视图）`}
                   onClick={() => onOpenWorkstream?.(session.workstreamId!)}
                 >
                   <Layers size={10} style={{ flexShrink: 0 }} />
@@ -1707,20 +4811,30 @@ export function ConversationStage({
                 </button>
               )}
 
-              {isRunning && (
-                <span className="ui-badge ui-badge-accent mono" style={{ flexShrink: 0 }}>
-                  执行中{runningElapsedMs > 0 ? ` · ${formatDurationMs(runningElapsedMs)}` : ""}
+              {/* Calm status pill aligned with SessionStatusSchema — single live stopwatch stays in assistant shell */}
+              {session.status !== "idle" && (
+                <span
+                  className={`ui-badge ${sessionStatusMeta.badgeClass}`}
+                  style={{ flexShrink: 0, display: "inline-flex", alignItems: "center", gap: 4 }}
+                >
+                  <span className={`status-dot ${sessionStatusMeta.dotClass}`} style={{ width: 6, height: 6 }} />
+                  <span>{sessionStatusMeta.shortLabel}</span>
                 </span>
               )}
-              {session.status === "awaiting_approval" && (
-                <span className="ui-badge ui-badge-warn" style={{ flexShrink: 0 }}>
-                  待审批
+              {rolloverBadgeLabel && (
+                <span
+                  className="ui-badge mono nous-chat-topbar-meta"
+                  style={{ flexShrink: 0 }}
+                  title={`该逻辑对话已自动上下文滚新 ${effectiveRolloverCount} 次`}
+                >
+                  {rolloverBadgeLabel}
                 </span>
               )}
-              <div data-tauri-drag-region="" style={{ flex: "1 1 0px", minWidth: 12, alignSelf: "stretch" }} />
+              <div {...dragProps} style={{ flex: "1 1 0px", minWidth: 8, alignSelf: "stretch" }} />
             </div>
 
             <div
+              className="nous-chat-topbar-meta"
               style={{
                 display: "flex",
                 alignItems: "center",
@@ -1798,62 +4912,209 @@ export function ConversationStage({
           </div>
         </div>
 
-        {/* Right Inspector Context Toggles + Workstream Link Popover */}
+        {/* Right Topbar Actions: Context Water-Level Bar, Rollover Predecessor Dropdown, Workstream Popover, Context Toggles, and Mobile Overflow Menu */}
         <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-          <Popover.Root
-            open={wsPopoverOpen}
+          {/* Context Window Water-Level Bar (§4.2 #3: green <65%, amber 65..79%, red >=80%; P2 #1: legacy unknown -> --) */}
+          <div
+            data-testid="context-water-level"
+            data-level={contextWaterLevel.unknown ? "unknown" : contextWaterLevel.level}
+            className="nous-chat-topbar-secondary"
+            title={
+              contextWaterLevel.unknown
+                ? `历史会话暂无单步峰值记录（窗口上限 ${contextWaterLevel.window.toLocaleString()} tokens）`
+                : `上下文单步峰值水位：${contextWaterLevel.peak.toLocaleString()} / ${contextWaterLevel.window.toLocaleString()} tokens (${contextWaterLevel.pct}%)${
+                    contextWaterLevel.level === "critical"
+                      ? " · 已达滚新水位阈值，下一轮将自动续接新章节"
+                      : contextWaterLevel.level === "warn"
+                        ? " · 达到 65% 上下文预警水位"
+                        : ""
+                  }`
+            }
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              padding: "3px 8px",
+              borderRadius: 999,
+              border: "1px solid var(--border-hairline)",
+              background: "var(--bg-subtle)",
+              flexShrink: 0,
+            }}
+          >
+            <div
+              className="nous-water-level-bar"
+              role="progressbar"
+              aria-label="上下文窗口水位"
+              aria-valuenow={contextWaterLevel.unknown ? undefined : contextWaterLevel.pct}
+              aria-valuetext={
+                contextWaterLevel.unknown
+                  ? "历史会话暂无单步峰值记录"
+                  : `${contextWaterLevel.pct}%`
+              }
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
+              <div
+                className={`nous-water-level-fill ${contextWaterLevel.level}`}
+                data-level={contextWaterLevel.unknown ? "unknown" : contextWaterLevel.level}
+                style={{
+                  width: contextWaterLevel.unknown
+                    ? "0%"
+                    : `${Math.max(contextWaterLevel.peak > 0 ? 4 : 0, contextWaterLevel.pct)}%`,
+                }}
+              />
+            </div>
+            <span
+              className="mono"
+              style={{
+                fontSize: 10.5,
+                fontWeight: 600,
+                color: contextWaterLevel.unknown
+                  ? "var(--text-muted)"
+                  : contextWaterLevel.level === "critical"
+                    ? "var(--status-danger)"
+                    : contextWaterLevel.level === "warn"
+                      ? "var(--status-warn)"
+                      : "var(--text-secondary)",
+                fontVariantNumeric: "tabular-nums",
+              }}
+            >
+              {contextWaterLevel.unknown ? "--" : `${contextWaterLevel.pct}%`}
+            </span>
+          </div>
+
+          {/* Rollover Predecessor Dropdown (`历史前序 (k-1 段)`) — PR-A-P0-3 */}
+          {rolloverChainInfo.segments.length > 1 && onOpenSession && (
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <button
+                  type="button"
+                  data-testid="rollover-segments-trigger"
+                  className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
+                  title="切换查看该滚新链上的历史前序段"
+                >
+                  <History size={13} />
+                  <span>
+                    {rolloverChainInfo.isViewingOlderSegment && rolloverChainInfo.currentIdx >= 0
+                      ? `第 ${rolloverChainInfo.currentIdx + 1}/${rolloverChainInfo.segments.length} 段`
+                      : `历史前序 (${rolloverChainInfo.segments.length - 1} 段)`}
+                  </span>
+                  <ChevronDown size={11} />
+                </button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content
+                  className="radix-menu"
+                  side="bottom"
+                  align="end"
+                  sideOffset={6}
+                  style={{ minWidth: 240, maxHeight: 300, overflowY: "auto" }}
+                >
+                  <div style={{ padding: "5px 8px", fontSize: 11, fontWeight: 600, color: "var(--text-muted)" }}>
+                    上下文滚新分段（共 {rolloverChainInfo.segments.length} 段）
+                  </div>
+                  {rolloverChainInfo.segments.map((seg, idx) => {
+                    const isLatest = idx === rolloverChainInfo.segments.length - 1;
+                    const isCurrent = seg.id === activeStreamSessionId;
+                    const meta = getSessionStatusMeta(seg.status);
+                    return (
+                      <DropdownMenu.Item
+                        key={seg.id}
+                        className="radix-menu-item"
+                        onSelect={() => {
+                          if (!isCurrent) onOpenSession(seg.id);
+                        }}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                          <span className={`status-dot ${meta.dotClass}`} style={{ flexShrink: 0 }} />
+                          <span style={{ fontWeight: isCurrent ? 600 : 400 }}>
+                            第 {idx + 1} 段{isLatest ? " · 最新" : ""}
+                          </span>
+                          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {seg.turnCount} 轮 · {formatRelativeTime(seg.updatedAt)}
+                          </span>
+                        </span>
+                        {isCurrent && <Check size={12} color="var(--accent-primary)" />}
+                      </DropdownMenu.Item>
+                    );
+                  })}
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
+          )}
+
+          {/* Workstream Link Button & Controlled Dialog (desktop + 390x844 mobile safe — FE-P1-2) */}
+          <button
+            type="button"
+            className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
+            title={session.workstreamId ? "调整所属需求 / 阶段标签 / 上下文模式" : "归入或升级为需求"}
+            onClick={openWorkstreamModal}
+          >
+            <Layers size={14} color={session.workstreamId ? "var(--accent-primary)" : undefined} />
+            <span className="hidden sm:inline">{session.workstreamId ? "需求" : "归入需求"}</span>
+          </button>
+
+          <Dialog.Root
+            open={workstreamModalOpen}
             onOpenChange={(nextOpen) => {
               if (nextOpen) {
                 setWsDraftId(session.workstreamId ?? "");
                 setWsDraftStageTag(session.stageTag ?? "");
                 setWsDraftContextMode(session.contextMode ?? "standard");
+                setWsIncludeSubtree(true);
               }
-              setWsPopoverOpen(nextOpen);
+              setWorkstreamModalOpen(nextOpen);
             }}
           >
-            <Popover.Trigger asChild>
-              <button
-                type="button"
-                className="ui-btn ui-btn-ghost ui-btn-sm"
-                title={session.workstreamId ? "调整所属事项 / 阶段标签 / 上下文模式" : "归入或升级为工作流事项"}
+            <Dialog.Portal>
+              <Dialog.Overlay className="radix-overlay" />
+              <Dialog.Content
+                className="radix-content"
+                data-testid="workstream-link-dialog"
+                style={{ maxWidth: 420, padding: 18, display: "flex", flexDirection: "column", gap: 12 }}
               >
-                <Layers size={14} color={session.workstreamId ? "var(--accent-primary)" : undefined} />
-                <span className="hidden sm:inline">{session.workstreamId ? "事项" : "归入事项"}</span>
-              </button>
-            </Popover.Trigger>
-            <Popover.Portal>
-              <Popover.Content
-                className="radix-menu"
-                side="bottom"
-                align="end"
-                sideOffset={6}
-                style={{ width: 296, padding: 12, display: "flex", flexDirection: "column", gap: 10 }}
-              >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                  <strong style={{ fontSize: 12.5 }}>会话所属事项设置</strong>
-                  {session.workstreamId && (
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-ghost ui-btn-xs"
-                      style={{ color: "var(--status-danger)", height: 20 }}
-                      disabled={savingWsLink}
-                      onClick={() => void handleDetachWorkstream()}
-                    >
-                      移出事项
-                    </button>
-                  )}
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <Dialog.Title style={{ margin: 0, fontSize: 15, fontWeight: 650 }}>
+                    会话所属需求设置
+                  </Dialog.Title>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    {session.workstreamId && (
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        style={{ color: "var(--status-danger)", height: 24 }}
+                        disabled={savingWsLink}
+                        onClick={() => void handleDetachWorkstream()}
+                      >
+                        移出需求
+                      </button>
+                    )}
+                    <Dialog.Close asChild>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        aria-label="关闭"
+                      >
+                        <X size={15} />
+                      </button>
+                    </Dialog.Close>
+                  </div>
                 </div>
 
+                <Dialog.Description style={{ margin: 0, fontSize: 12, color: "var(--text-muted)" }}>
+                  调整当前会话的关联需求、阶段标签与上下文注入模式。
+                </Dialog.Description>
+
                 <div>
-                  <label style={{ display: "block", fontSize: 11, fontWeight: 600, color: "var(--text-muted)", marginBottom: 4 }}>
-                    关联事项 (Workstream)
+                  <label style={{ display: "block", fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)", marginBottom: 4 }}>
+                    关联需求 (Workstream)
                   </label>
                   <select
                     className="ui-select"
                     value={wsDraftId}
                     onChange={(e) => setWsDraftId(e.target.value)}
                   >
-                    <option value="">不归属事项（自由会话）</option>
+                    <option value="">不归属需求（临时对话）</option>
                     {selectableWorkstreams.map((w) => (
                       <option key={w.id} value={w.id}>
                         {w.title}
@@ -1865,24 +5126,50 @@ export function ConversationStage({
 
                 {wsDraftId && (
                   <>
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 7,
+                        fontSize: 12.5,
+                        color: "var(--text-primary)",
+                        cursor: "pointer",
+                        padding: "6px 8px",
+                        borderRadius: 6,
+                        background: "var(--bg-subtle)",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={wsIncludeSubtree}
+                        onChange={(e) => setWsIncludeSubtree(e.target.checked)}
+                      />
+                      <span>
+                        同时归入其全部子会话
+                        {delegationChildSessions.length > 0
+                          ? `（含 ${delegationChildSessions.length} 个子会话）`
+                          : ""}
+                      </span>
+                    </label>
+
                     <div>
-                      <label style={{ display: "block", fontSize: 11, fontWeight: 600, color: "var(--text-muted)", marginBottom: 4 }}>
+                      <label style={{ display: "block", fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)", marginBottom: 4 }}>
                         阶段标签（可选）
                       </label>
                       <input
                         className="ui-input"
-                        style={{ height: 30, fontSize: 12 }}
+                        style={{ height: 32, fontSize: 12.5 }}
                         placeholder="如：调研 / 方案 / 开发 / 修Bug / Review"
                         value={wsDraftStageTag}
                         onChange={(e) => setWsDraftStageTag(e.target.value)}
                       />
-                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 5 }}>
+                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 6 }}>
                         {WORKSTREAM_STAGE_PRESETS.map((tag) => (
                           <button
                             key={tag}
                             type="button"
                             className={`ui-btn ui-btn-xs ${wsDraftStageTag === tag ? "ui-btn-primary" : ""}`}
-                            style={{ height: 20, fontSize: 10.5, padding: "0 6px" }}
+                            style={{ height: 22, fontSize: 11, padding: "0 7px" }}
                             onClick={() => setWsDraftStageTag(tag)}
                           >
                             {tag}
@@ -1892,7 +5179,7 @@ export function ConversationStage({
                     </div>
 
                     <div>
-                      <label style={{ display: "block", fontSize: 11, fontWeight: 600, color: "var(--text-muted)", marginBottom: 4 }}>
+                      <label style={{ display: "block", fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)", marginBottom: 4 }}>
                         上下文注入模式
                       </label>
                       <div className="nous-segmented" style={{ width: "100%", display: "grid", gridTemplateColumns: "1fr 1fr" }}>
@@ -1900,95 +5187,365 @@ export function ConversationStage({
                           type="button"
                           className="nous-segmented-item"
                           data-active={wsDraftContextMode === "standard"}
-                          style={{ height: 24, fontSize: 11.5 }}
+                          style={{ height: 28, fontSize: 12 }}
                           onClick={() => setWsDraftContextMode("standard")}
                         >
-                          standard 标准
+                          标准共享背景
                         </button>
                         <button
                           type="button"
                           className="nous-segmented-item"
                           data-active={wsDraftContextMode === "minimal"}
-                          style={{ height: 24, fontSize: 11.5 }}
+                          style={{ height: 28, fontSize: 12 }}
                           onClick={() => setWsDraftContextMode("minimal")}
                         >
-                          minimal 极简
+                          极简独立视角
                         </button>
                       </div>
                     </div>
                   </>
                 )}
 
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, paddingTop: 4, borderTop: "1px solid var(--border-hairline)" }}>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    paddingTop: 8,
+                    borderTop: "1px solid var(--border-hairline)",
+                    flexWrap: "wrap",
+                  }}
+                >
                   {onPromoteToWorkstream ? (
                     <button
                       type="button"
-                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      className="ui-btn ui-btn-ghost ui-btn-sm"
                       onClick={() => {
-                        setWsPopoverOpen(false);
+                        setWorkstreamModalOpen(false);
                         onPromoteToWorkstream(session);
                       }}
                     >
-                      <Plus size={12} /> 升级为新事项
+                      <Plus size={13} /> 升级为新需求
                     </button>
                   ) : (
                     <span />
                   )}
-                  <button
-                    type="button"
-                    className="ui-btn ui-btn-primary ui-btn-xs"
-                    disabled={savingWsLink}
-                    onClick={() => void handleSaveWorkstreamLink()}
-                  >
-                    {savingWsLink ? "保存中..." : "保存归属"}
-                  </button>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <Dialog.Close asChild>
+                      <button type="button" className="ui-btn ui-btn-ghost ui-btn-sm" disabled={savingWsLink}>
+                        取消
+                      </button>
+                    </Dialog.Close>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-primary ui-btn-sm"
+                      disabled={savingWsLink}
+                      onClick={() => void handleSaveWorkstreamLink()}
+                    >
+                      {savingWsLink ? "保存中..." : "保存归属"}
+                    </button>
+                  </div>
                 </div>
-              </Popover.Content>
-            </Popover.Portal>
-          </Popover.Root>
+              </Dialog.Content>
+            </Dialog.Portal>
+          </Dialog.Root>
 
-          {(session.worktreePath || project?.repoPath) && (
-            <button
-              type="button"
-              className="ui-btn ui-btn-ghost ui-btn-sm"
-              onClick={() => onOpenInspector("diff")}
-              title="查看工作区实时 Diff 与时光机"
-            >
-              <GitCompare size={14} />
-              <span className="hidden sm:inline">Diff</span>
-            </button>
+          {/* Hide duplicate Diff / 终端 / 速览 buttons in middle topbar when RightInspector is open (PR-C-2) */}
+          {!inspectorOpen && (
+            <>
+              {(session.worktreePath || project?.repoPath) && (
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
+                  onClick={() => onOpenInspector("diff")}
+                  title="查看工作区实时 Diff 与时光机"
+                >
+                  <GitCompare size={14} />
+                  <span className="hidden sm:inline">Diff</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
+                onClick={() => onOpenInspector("terminal", { nodeId: session.nodeId })}
+                title="打开当前节点交互终端"
+              >
+                <Terminal size={14} />
+                <span className="hidden sm:inline">终端</span>
+              </button>
+              <button
+                type="button"
+                className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
+                onClick={() => onOpenInspector("info")}
+                title="查看当前 Bot 知识速览与会话详情"
+              >
+                <Info size={14} />
+                <span className="hidden sm:inline">速览</span>
+              </button>
+            </>
           )}
-          <button
-            type="button"
-            className="ui-btn ui-btn-ghost ui-btn-sm"
-            onClick={() => onOpenInspector("terminal", { nodeId: session.nodeId })}
-            title="打开当前节点交互终端"
-          >
-            <Terminal size={14} />
-            <span className="hidden sm:inline">终端</span>
-          </button>
-          <button
-            type="button"
-            className="ui-btn ui-btn-ghost ui-btn-sm"
-            onClick={() => onOpenInspector("info")}
-            title="查看当前 Bot 知识速览与会话详情"
-          >
-            <Info size={14} />
-            <span className="hidden sm:inline">速览</span>
-          </button>
+
+          {/* Responsive Overflow Menu (`⋯`) for narrow containers & mobile <640px with >=36px touch targets (PR-C-2) */}
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger asChild>
+              <button
+                type="button"
+                data-testid="chat-topbar-overflow-btn"
+                className="ui-btn ui-btn-ghost ui-btn-sm nous-touch-target"
+                aria-label="更多会话操作"
+                title="更多操作"
+                style={{ padding: "0 7px" }}
+              >
+                <MoreHorizontal size={15} />
+              </button>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content className="radix-menu" side="bottom" align="end" sideOffset={6}>
+                <DropdownMenu.Item
+                  className="radix-menu-item nous-touch-target"
+                  onSelect={() => setEditingTitle(true)}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <Pencil size={13} /> 重命名会话
+                  </span>
+                </DropdownMenu.Item>
+                <DropdownMenu.Item
+                  className="radix-menu-item nous-touch-target"
+                  onSelect={() => {
+                    setWsDraftId(session.workstreamId ?? "");
+                    setWsDraftStageTag(session.stageTag ?? "");
+                    setWsDraftContextMode(session.contextMode ?? "standard");
+                    setWsIncludeSubtree(true);
+                    requestAnimationFrame(() => setWorkstreamModalOpen(true));
+                  }}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <Layers size={13} /> {session.workstreamId ? "调整所属需求" : "归入需求"}
+                  </span>
+                </DropdownMenu.Item>
+                {(session.worktreePath || project?.repoPath) && (
+                  <>
+                    <DropdownMenu.Item
+                      className="radix-menu-item nous-touch-target"
+                      onSelect={() => onOpenInspector("diff")}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <GitCompare size={13} /> 查看代码 Diff
+                      </span>
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Item
+                      className="radix-menu-item nous-touch-target"
+                      onSelect={() => onOpenInspector("files")}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <FileText size={13} /> 浏览仓库文件
+                      </span>
+                    </DropdownMenu.Item>
+                  </>
+                )}
+                <DropdownMenu.Item
+                  className="radix-menu-item nous-touch-target"
+                  onSelect={() => onOpenInspector("terminal", { nodeId: session.nodeId })}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <Terminal size={13} /> 打开交互终端
+                  </span>
+                </DropdownMenu.Item>
+                <DropdownMenu.Item
+                  className="radix-menu-item nous-touch-target"
+                  onSelect={() => onOpenInspector("info")}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <Info size={13} /> Bot 知识速览
+                  </span>
+                </DropdownMenu.Item>
+                {rolloverChainInfo.segments.length > 1 && onOpenSession && (
+                  <>
+                    <div
+                      style={{
+                        borderTop: "1px solid var(--border-hairline)",
+                        margin: "4px 0",
+                        padding: "5px 8px 2px",
+                        fontSize: 10.5,
+                        color: "var(--text-muted)",
+                      }}
+                    >
+                      历史前序分段
+                    </div>
+                    {rolloverChainInfo.segments.map((seg, idx) => (
+                      <DropdownMenu.Item
+                        key={seg.id}
+                        className="radix-menu-item nous-touch-target"
+                        onSelect={() => {
+                          if (seg.id !== activeStreamSessionId) onOpenSession(seg.id);
+                        }}
+                      >
+                        <span>
+                          第 {idx + 1} 段{idx === rolloverChainInfo.segments.length - 1 ? " · 最新" : ""}
+                        </span>
+                        {seg.id === activeStreamSessionId && <Check size={12} color="var(--accent-primary)" />}
+                      </DropdownMenu.Item>
+                    ))}
+                  </>
+                )}
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
         </div>
       </header>
+
+      {/* Read-only Historical Rollover Segment Banner (PR-A-P0-3) */}
+      {rolloverChainInfo.isViewingOlderSegment && (
+        <div
+          data-testid="rollover-historical-banner"
+          style={{
+            padding: "7px 14px",
+            background: "var(--accent-soft)",
+            borderBottom: "1px solid var(--border-hairline)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            flexWrap: "wrap",
+            fontSize: 12.5,
+            color: "var(--text-primary)",
+            flexShrink: 0,
+          }}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <History size={14} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+            <span>
+              正在只读回看滚新前的历史段
+              {rolloverChainInfo.currentIdx >= 0 && rolloverChainInfo.segments.length > 1
+                ? `（第 ${rolloverChainInfo.currentIdx + 1} / ${rolloverChainInfo.segments.length} 段）`
+                : ""}
+              ，该段已自动封存并续接至最新段。
+            </span>
+          </span>
+          {rolloverChainInfo.targetLatestSessionId && onOpenSession && (
+            <button
+              type="button"
+              className="ui-btn ui-btn-primary ui-btn-xs"
+              onClick={() => onOpenSession(rolloverChainInfo.targetLatestSessionId!)}
+            >
+              回到最新段
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Scrollable Conversation Stream — Zero Scroll Hijack on Historical Expand (P0-12) */}
       <div style={{ flex: 1, minHeight: 0, position: "relative" }}>
         <div
           ref={scrollContainerRef}
           onScroll={handleContainerScroll}
-          style={{ height: "100%", overflowY: "auto", padding: "22px 16px 28px" }}
+          style={{ height: "100%", overflowY: "auto", padding: "22px 16px 32px" }}
         >
           <div style={{ maxWidth: 780, margin: "0 auto", display: "flex", flexDirection: "column", gap: 22 }}>
-            {/* Loading Skeleton (prevents welcome screen flash — P2-5) */}
-            {loadingEvents && events.length === 0 ? (
+            {/* Top Lazy-Load Anchor for Earlier Rollover Chapters (§4.2 #1) */}
+            {unloadedPriorGenerations.length > 0 && (
+              <div style={{ display: "flex", justifyContent: "center" }}>
+                <button
+                  type="button"
+                  data-testid="load-prior-rollover-gen-btn"
+                  className="ui-btn ui-btn-sm"
+                  disabled={loadingPriorGen}
+                  onClick={() => void handleLoadPriorGeneration()}
+                  style={{ borderRadius: 999 }}
+                >
+                  {loadingPriorGen ? (
+                    <Loader2 size={13} className="animate-spin" />
+                  ) : (
+                    <History size={13} />
+                  )}
+                  <span>
+                    {loadingPriorGen ? "正在加载更早的历史章节..." : unloadedPriorAnchorLabel}
+                  </span>
+                </button>
+              </div>
+            )}
+
+            {/* When prior generations exist on the chain but haven't been expanded yet, still show the divider for the current generation */}
+            {priorSegmentTimelines.length === 0 && priorChainGenerations.length > 0 && (() => {
+              const immediatePrev = priorChainGenerations[priorChainGenerations.length - 1]!;
+              const dividerProps = resolveRolloverDividerMeta(
+                immediatePrev,
+                activeStreamSessionId,
+                currentChainGen?.generationIndex ?? immediatePrev.generationIndex + 1,
+                currentChainGen,
+              );
+              return (
+                <RolloverChapterDivider
+                  key={`div:${dividerProps.fromSessionId}->${dividerProps.toSessionId}`}
+                  {...dividerProps}
+                  theme={theme}
+                  onOpenFile={handleOpenFile}
+                />
+              );
+            })()}
+
+            {/* Stitched Prior Rollover Chapters + Inline Chapter Dividers (§4.2 #1, #2 & §4.3) */}
+            {priorSegmentTimelines.map((item, idx) => {
+              const nextSeg = priorSegmentTimelines[idx + 1]?.seg ?? null;
+              const nextSessionId = nextSeg ? nextSeg.sessionId : activeStreamSessionId;
+              const nextGen = nextSeg ? nextSeg.generation : currentChainGen;
+              const nextGenIndex = nextSeg
+                ? nextSeg.generationIndex
+                : (currentChainGen?.generationIndex ?? item.seg.generationIndex + 1);
+              const dividerProps = resolveRolloverDividerMeta(
+                item.seg.generation,
+                nextSessionId,
+                nextGenIndex,
+                nextGen,
+              );
+              return (
+                <div
+                  key={`prior_seg:${item.seg.sessionId}`}
+                  data-testid="prior-rollover-segment"
+                  data-generation-index={item.seg.generationIndex}
+                  style={{ display: "flex", flexDirection: "column", gap: 22 }}
+                >
+                  {item.turns.map((t) =>
+                    renderTurnBlock(t, item.eventsByTurn.get(t.turnIndex) ?? [], {
+                      segmentSessionId: item.seg.sessionId,
+                      readOnly: true,
+                      isCurrentSegment: false,
+                    }),
+                  )}
+                  <RolloverChapterDivider
+                    key={`div:${dividerProps.fromSessionId}->${dividerProps.toSessionId}`}
+                    {...dividerProps}
+                    theme={theme}
+                    onOpenFile={handleOpenFile}
+                  />
+                </div>
+              );
+            })}
+
+            {/* Intra-Session Upward Pagination Trigger when active generation exceeds initial tail window (PR-B-3 #7) */}
+            {hasMoreEvents && !loadingEvents && (
+              <div style={{ display: "flex", justifyContent: "center" }}>
+                <button
+                  type="button"
+                  data-testid="load-earlier-events-btn"
+                  className="ui-btn ui-btn-sm"
+                  disabled={loadingEarlierEvents}
+                  onClick={() => void handleLoadEarlierEvents()}
+                  style={{ borderRadius: 999 }}
+                >
+                  {loadingEarlierEvents ? (
+                    <Loader2 size={13} className="animate-spin" />
+                  ) : (
+                    <History size={13} />
+                  )}
+                  <span>{loadingEarlierEvents ? "正在加载更早消息..." : "加载更早消息"}</span>
+                </button>
+              </div>
+            )}
+
+            {/* Loading Skeleton (prevents welcome screen flash — P2-5; skipped if prior segments already stitched!) */}
+            {loadingEvents && events.length === 0 && loadedPriorSegments.length === 0 ? (
               <div style={{ display: "flex", flexDirection: "column", gap: 16, paddingTop: 12 }}>
                 <div style={{ alignSelf: "flex-end", width: "58%" }}>
                   <div className="nous-skeleton" style={{ height: 48, borderRadius: 12 }} />
@@ -2000,7 +5557,11 @@ export function ConversationStage({
                   <div className="nous-skeleton" style={{ height: 16, width: "70%" }} />
                 </div>
               </div>
-            ) : turns.length === 0 && !optimisticMsg && !liveText && !liveThinking ? (
+            ) : turns.length === 0 &&
+              loadedPriorSegments.length === 0 &&
+              !optimisticMsg &&
+              !liveText &&
+              !liveThinking ? (
               /* Empty state welcome */
               <div
                 style={{
@@ -2058,616 +5619,14 @@ export function ConversationStage({
               </div>
             ) : null}
 
-            {/* Structured Turns (key isolated by session.id + turnIndex — P1-06) */}
-            {turns.map((turn: ConversationTurn) => {
-              const userRawText = turn.userEvent?.text ?? "";
-              const legacyChildReport = turn.userEvent ? parseChildReport(userRawText) : null;
-              const parsedChannel =
-                turn.userEvent && !legacyChildReport?.isChildReport
-                  ? parseChannelMessage(userRawText)
-                  : null;
-              const turnDurationMs =
-                turn.userEvent && turn.assistantFinal
-                  ? Math.max(0, turn.assistantFinal.createdAt - turn.userEvent.createdAt)
-                  : 0;
-              const cacheHitPct = turn.usage
-                ? computeCacheHitPercent(turn.usage.inputTokens, turn.usage.cachedTokens)
-                : 0;
-              const isHighlighted = flashedTurn === turn.turnIndex;
-              const isEditingThisTurn = editingTurn?.turnIndex === turn.turnIndex;
-
-              return (
-                <div
-                  key={`${session.id}:${turn.turnIndex}`}
-                  data-turn-index={turn.turnIndex}
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 10,
-                    borderRadius: 12,
-                    padding: isHighlighted ? 8 : 0,
-                    background: isHighlighted ? "var(--accent-soft)" : undefined,
-                    transition: "background-color 300ms ease",
-                  }}
-                >
-                  {/* Structured Child Report Events (new backend `child_report` kind — P0-11) */}
-                  {turn.childReports.map((cr, idx) => (
-                    <ChildReportCard
-                      key={`${cr.eventId}_${idx}`}
-                      report={cr}
-                      theme={theme}
-                      onOpenChildSession={(cid) => onOpenInspector("child", { childSessionId: cid })}
-                    />
-                  ))}
-
-                  {/* Historical `[CHILD_REPORT from ...]` previously stored as `user_msg` (P0-11) */}
-                  {turn.userEvent && legacyChildReport?.isChildReport ? (
-                    legacyChildReport.reports.map((rep, idx) => (
-                      <ChildReportCard
-                        key={`${turn.userEvent!.eventId}_legacy_${idx}`}
-                        report={{
-                          eventId: `${turn.userEvent!.eventId}_${idx}`,
-                          botName: rep.botName,
-                          childSessionId: rep.childSessionId,
-                          status: rep.status,
-                          body: rep.body,
-                        }}
-                        theme={theme}
-                        onOpenChildSession={(cid) => onOpenInspector("child", { childSessionId: cid })}
-                      />
-                    ))
-                  ) : turn.userEvent && parsedChannel ? (
-                    /* Clean Human User Bubble */
-                    <div
-                      style={{
-                        alignSelf: "flex-end",
-                        maxWidth: "88%",
-                        minWidth: isEditingThisTurn ? "min(520px, 88%)" : undefined,
-                        background: "var(--bg-user-bubble)",
-                        border: "1px solid var(--border-hairline)",
-                        borderRadius: "14px 14px 4px 14px",
-                        padding: "10px 14px",
-                      }}
-                    >
-                      {parsedChannel.isWrapped && parsedChannel.channelLabel && (
-                        <div style={{ marginBottom: 6, display: "flex", alignItems: "center", gap: 6 }}>
-                          <span className="ui-badge ui-badge-accent">{parsedChannel.channelLabel}</span>
-                        </div>
-                      )}
-
-                      {isEditingThisTurn ? (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                          <textarea
-                            className="ui-textarea"
-                            rows={3}
-                            value={editingTurn.text}
-                            onChange={(e) =>
-                              setEditingTurn({ turnIndex: turn.turnIndex, text: e.target.value })
-                            }
-                            autoFocus
-                          />
-                          <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-                            <button
-                              type="button"
-                              className="ui-btn ui-btn-xs"
-                              onClick={() => setEditingTurn(null)}
-                            >
-                              取消
-                            </button>
-                            <button
-                              type="button"
-                              className="ui-btn ui-btn-primary ui-btn-xs"
-                              disabled={!editingTurn.text.trim() || sending}
-                              onClick={() =>
-                                void handleRollbackAndResend(
-                                  turn.turnIndex,
-                                  editingTurn.text,
-                                  "编辑重发",
-                                )
-                              }
-                            >
-                              回退并重发
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        <>
-                          <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: 14, lineHeight: 1.6 }}>
-                            {parsedChannel.body}
-                          </div>
-                          {parsedChannel.bridgeContext && (
-                            <ChannelBridgeContextToggle context={parsedChannel.bridgeContext} />
-                          )}
-                        </>
-                      )}
-
-                      {turn.userEvent.artifacts.length > 0 && (
-                        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
-                          {turn.userEvent.artifacts.map((art) => (
-                            <span key={art.artifactId} className="ui-badge">
-                              <Paperclip size={11} />
-                              {art.filename || art.mime}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-
-                      <div
-                        style={{
-                          marginTop: 6,
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "flex-end",
-                          gap: 8,
-                          fontSize: 11,
-                          color: "var(--text-faint)",
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        <span>第 {turn.turnIndex} 轮</span>
-                        <span className="mono">{turn.userEvent.permissionLevel}</span>
-                        {turn.userEvent.createdAt > 0 && (
-                          <span className="mono">{formatClockTime(turn.userEvent.createdAt)}</span>
-                        )}
-                        <button
-                          type="button"
-                          className="ui-btn ui-btn-ghost ui-btn-xs"
-                          style={{ height: 20, padding: "0 5px", fontSize: 11 }}
-                          onClick={() => void handleCopyText(`u_${turn.turnIndex}`, parsedChannel.body)}
-                          title="复制提问"
-                        >
-                          {copiedKey === `u_${turn.turnIndex}` ? <Check size={11} /> : <Copy size={11} />}
-                        </button>
-                        {!isRunning && !isEditingThisTurn && (
-                          <button
-                            type="button"
-                            className="ui-btn ui-btn-ghost ui-btn-xs"
-                            style={{ height: 20, padding: "0 5px", fontSize: 11 }}
-                            onClick={() =>
-                              setEditingTurn({ turnIndex: turn.turnIndex, text: parsedChannel.body })
-                            }
-                            title="从此轮编辑并重发 (Edit from Here)"
-                          >
-                            <Pencil size={11} />
-                            <span>编辑重发</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ) : null}
-
-                  {/* Live Steer Interjections */}
-                  {turn.steers.map((st) => (
-                    <div
-                      key={st.eventId}
-                      style={{
-                        alignSelf: "flex-end",
-                        maxWidth: "80%",
-                        padding: "6px 11px",
-                        borderRadius: 10,
-                        background: "var(--accent-soft)",
-                        color: "var(--accent-primary)",
-                        fontSize: 12.5,
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 6,
-                      }}
-                    >
-                      <Zap size={12} style={{ flexShrink: 0 }} />
-                      <span>中途纠偏：{st.text}</span>
-                    </div>
-                  ))}
-
-                  {/* Persisted Collapsible Thinking */}
-                  {turn.thinkingText && (
-                    <ThinkingBlock text={turn.thinkingText} durationMs={turn.thinkingDurationMs} />
-                  )}
-
-                  {/* Grouped Tool Execution Timeline */}
-                  <ToolTimelineGroup tools={turn.tools} />
-
-                  {/* Inline Cross-Bot Delegation Sub-Cards */}
-                  {turn.delegations.map((child) => {
-                    const childBot = botById.get(child.botId);
-                    const childNode = nodeById.get(child.nodeId);
-                    const dotClass =
-                      child.status === "running"
-                        ? "running"
-                        : child.status === "awaiting_approval"
-                          ? "warn"
-                          : child.status === "cancelled" || child.status === "failed"
-                            ? "offline"
-                            : "online";
-                    return (
-                      <div
-                        key={child.id}
-                        style={{
-                          border: "1px solid var(--border-hairline)",
-                          borderRadius: 11,
-                          padding: "10px 13px",
-                          background: "var(--bg-surface)",
-                          boxShadow: "var(--shadow-xs)",
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 10,
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              gap: 7,
-                              fontSize: 13,
-                              fontWeight: 600,
-                              flexWrap: "wrap",
-                            }}
-                          >
-                            <span className={`status-dot ${dotClass}`} />
-                            <Sparkles size={13} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
-                            <span style={{ whiteSpace: "nowrap" }}>
-                              跨机委派 · {childBot?.name ?? child.botId}
-                            </span>
-                            <span className="ui-badge">
-                              {childNode ? formatNodeDisplay(childNode) : child.nodeId}
-                            </span>
-                          </div>
-                          <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 3 }}>
-                            {getSessionDisplayTitle(child, childBot?.name)} · {child.turnCount} 轮 ·{" "}
-                            {formatCompactNumber(child.totalInputTokens + child.totalOutputTokens)} tokens
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          className="ui-btn ui-btn-xs"
-                          style={{ flexShrink: 0 }}
-                          onClick={() => onOpenInspector("child", { childSessionId: child.id })}
-                        >
-                          查看子会话
-                        </button>
-                      </div>
-                    );
-                  })}
-
-                  {/* Inline L2 Approval Cards (strictly disabled & muted when cancelled — P0-11) */}
-                  {turn.approvals.map((appr) => {
-                    const isCancelled = Boolean(
-                      appr.cancelled ||
-                        appr.resolvedDecision === "cancelled" ||
-                        turn.cancelled ||
-                        session.status === "cancelled",
-                    );
-                    const isPending = !appr.resolvedDecision && !isCancelled;
-                    const decisionLabel = isCancelled
-                      ? "已中止（失效）"
-                      : appr.resolvedDecision === "allow_once"
-                        ? "已允许（本次）"
-                        : appr.resolvedDecision === "allow_session"
-                          ? "已允许（本会话）"
-                          : appr.resolvedDecision === "reject"
-                            ? "已拒绝"
-                            : appr.resolvedDecision;
-
-                    return (
-                      <div
-                        key={appr.approvalId}
-                        data-testid="approval-card"
-                        data-cancelled={isCancelled ? "true" : "false"}
-                        style={{
-                          border: `1px solid ${isPending ? "var(--status-warn)" : "var(--border-hairline)"}`,
-                          borderRadius: 11,
-                          padding: "11px 14px",
-                          background: isPending ? "var(--status-warn-bg)" : "var(--bg-subtle)",
-                          opacity: isCancelled ? 0.72 : 1,
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 8,
-                        }}
-                      >
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                          <span style={{ display: "inline-flex", alignItems: "center", gap: 7, fontWeight: 600, fontSize: 13 }}>
-                            <ShieldAlert
-                              size={15}
-                              color={isPending ? "var(--status-warn)" : "var(--text-muted)"}
-                              style={{ flexShrink: 0 }}
-                            />
-                            <span>L2 人工审批 · {appr.toolName}</span>
-                          </span>
-                          {isPending ? (
-                            <span className="ui-badge ui-badge-warn">等待确认</span>
-                          ) : (
-                            <span className="ui-badge">{decisionLabel}</span>
-                          )}
-                        </div>
-                        {appr.summary && (
-                          <div style={{ fontSize: 12.5, color: isCancelled ? "var(--text-muted)" : "var(--text-primary)" }}>
-                            {appr.summary}
-                          </div>
-                        )}
-                        {appr.commandPreview && (
-                          <pre
-                            className="mono"
-                            style={{
-                              margin: 0,
-                              padding: "7px 10px",
-                              borderRadius: 7,
-                              background: "var(--bg-surface)",
-                              border: "1px solid var(--border-hairline)",
-                              fontSize: 12,
-                              overflowX: "auto",
-                            }}
-                          >
-                            {appr.commandPreview}
-                          </pre>
-                        )}
-                        {isPending && (
-                          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                            <button
-                              type="button"
-                              className="ui-btn ui-btn-primary ui-btn-sm"
-                              onClick={() => void handleResolveApproval(appr.approvalId, "allow_once")}
-                            >
-                              仅本次允许
-                            </button>
-                            <button
-                              type="button"
-                              className="ui-btn ui-btn-sm"
-                              onClick={() => void handleResolveApproval(appr.approvalId, "allow_session")}
-                            >
-                              本会话允许
-                            </button>
-                            <button
-                              type="button"
-                              className="ui-btn ui-btn-danger ui-btn-sm"
-                              onClick={() => void handleResolveApproval(appr.approvalId, "reject")}
-                            >
-                              拒绝
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-
-                  {/* Assistant Final Markdown Response with Bot Identity, Timestamps, Retry & Telemetry (P1-07) */}
-                  {turn.assistantFinal && (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, color: "var(--text-muted)" }}>
-                        <span
-                          style={{
-                            width: 20,
-                            height: 20,
-                            borderRadius: 6,
-                            background: "var(--accent-soft)",
-                            color: "var(--accent-primary)",
-                            display: "inline-flex",
-                            alignItems: "center",
-                            justifyContent: "center",
-                            fontSize: 11,
-                            fontWeight: 700,
-                            flexShrink: 0,
-                          }}
-                        >
-                          {(bot?.name ?? "N").slice(0, 1).toUpperCase()}
-                        </span>
-                        <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
-                          {bot?.name ?? session.botId}
-                        </span>
-                        {turn.assistantFinal.createdAt > 0 && (
-                          <span className="mono" style={{ fontSize: 11 }}>
-                            {formatClockTime(turn.assistantFinal.createdAt)}
-                          </span>
-                        )}
-                        {turnDurationMs > 0 && (
-                          <span className="mono" style={{ fontSize: 11 }}>
-                            · 耗时 {formatDurationMs(turnDurationMs)}
-                          </span>
-                        )}
-                      </div>
-
-                      <MarkdownRenderer
-                        content={turn.assistantFinal.finalText}
-                        eventId={turn.assistantFinal.eventId}
-                        theme={theme}
-                      />
-
-                      {/* Inline Per-Turn Diff Bar (Codex / T3 Code style) */}
-                      {turn.checkpoint && (
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 10,
-                            flexWrap: "wrap",
-                            padding: "7px 12px",
-                            borderRadius: 9,
-                            border: "1px solid var(--border-hairline)",
-                            background: "var(--bg-subtle)",
-                            fontSize: 12,
-                          }}
-                        >
-                          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                            <FolderGit2 size={14} color="var(--accent-teal)" style={{ flexShrink: 0 }} />
-                            {turn.checkpoint.skippedUnchanged || turn.checkpoint.filesChanged === 0 ? (
-                              <span style={{ color: "var(--text-secondary)" }}>
-                                第 {turn.checkpoint.turnIndex} 轮快照已保存（无代码变动）
-                              </span>
-                            ) : (
-                              <>
-                                <span style={{ fontWeight: 500 }}>
-                                  {turn.checkpoint.filesChanged !== undefined
-                                    ? `变更 ${turn.checkpoint.filesChanged} 个文件`
-                                    : `第 ${turn.checkpoint.turnIndex} 轮代码快照`}
-                                </span>
-                                {turn.checkpoint.additions !== undefined && (
-                                  <span className="mono" style={{ color: "var(--status-ok)", fontWeight: 600 }}>
-                                    +{turn.checkpoint.additions}
-                                  </span>
-                                )}
-                                {turn.checkpoint.deletions !== undefined && (
-                                  <span className="mono" style={{ color: "var(--status-danger)", fontWeight: 600 }}>
-                                    -{turn.checkpoint.deletions}
-                                  </span>
-                                )}
-                              </>
-                            )}
-                            <span className="mono" style={{ fontSize: 11, color: "var(--text-faint)" }}>
-                              {turn.checkpoint.commitOid.slice(0, 7)}
-                            </span>
-                          </div>
-
-                          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                            <button
-                              type="button"
-                              className="ui-btn ui-btn-xs"
-                              onClick={() =>
-                                onOpenInspector("diff", {
-                                  fromRef: turn.checkpoint!.prevRefName ?? "HEAD",
-                                  toRef: turn.checkpoint!.refName,
-                                  turnIndex: turn.checkpoint!.turnIndex,
-                                  diffMode: "checkpoint",
-                                })
-                              }
-                            >
-                              <GitCompare size={12} />
-                              <span>查看 Diff</span>
-                            </button>
-                            <button
-                              type="button"
-                              className="ui-btn ui-btn-xs"
-                              disabled={rollingBackTurn === turn.checkpoint.turnIndex}
-                              onClick={() => void handleInlineRollback(turn.checkpoint!)}
-                            >
-                              <RotateCcw size={12} />
-                              <span>
-                                {rollingBackTurn === turn.checkpoint.turnIndex ? "回滚中..." : "从此轮回滚"}
-                              </span>
-                            </button>
-                          </div>
-                        </div>
-                      )}
-
-                      {/* Subtle Turn Telemetry, Copy & Retry Bar */}
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 8,
-                          fontSize: 11.5,
-                          color: "var(--text-faint)",
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        <button
-                          type="button"
-                          className="ui-btn ui-btn-ghost ui-btn-xs"
-                          onClick={() =>
-                            void handleCopyText(`a_${turn.turnIndex}`, turn.assistantFinal!.finalText)
-                          }
-                        >
-                          {copiedKey === `a_${turn.turnIndex}` ? <Check size={12} /> : <Copy size={12} />}
-                          <span>{copiedKey === `a_${turn.turnIndex}` ? "已复制" : "复制"}</span>
-                        </button>
-
-                        {!isRunning && parsedChannel && (
-                          <button
-                            type="button"
-                            className="ui-btn ui-btn-ghost ui-btn-xs"
-                            disabled={sending}
-                            onClick={() =>
-                              void handleRollbackAndResend(turn.turnIndex, parsedChannel.body, "重试")
-                            }
-                            title="回退本轮并重新生成回复"
-                          >
-                            <RefreshCw size={11} />
-                            <span>重试</span>
-                          </button>
-                        )}
-
-                        {turn.usage && (
-                          <span className="mono" data-testid="turn-usage-telemetry">
-                            {formatCompactNumber(turn.usage.inputTokens)} in ·{" "}
-                            {formatCompactNumber(turn.usage.outputTokens)} out
-                            {cacheHitPct > 0 ? ` · 缓存 ${cacheHitPct}%` : ""}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Cancelled Turn Notice (when no final text & no error) */}
-                  {turn.cancelled && !turn.assistantFinal && !turn.error && (
-                    <div
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 8,
-                        padding: "7px 11px",
-                        borderRadius: 9,
-                        background: "var(--bg-subtle)",
-                        border: "1px solid var(--border-hairline)",
-                        color: "var(--text-muted)",
-                        fontSize: 12.5,
-                        alignSelf: "flex-start",
-                      }}
-                    >
-                      <OctagonX size={13} />
-                      <span>本轮执行已中止</span>
-                      {!isRunning && parsedChannel && (
-                        <button
-                          type="button"
-                          className="ui-btn ui-btn-ghost ui-btn-xs"
-                          onClick={() =>
-                            void handleRollbackAndResend(turn.turnIndex, parsedChannel.body, "重试")
-                          }
-                        >
-                          <RefreshCw size={11} />
-                          <span>重新执行</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Turn Error */}
-                  {turn.error && (
-                    <div
-                      style={{
-                        padding: "10px 13px",
-                        borderRadius: 10,
-                        background: "var(--status-danger-bg)",
-                        color: "var(--status-danger)",
-                        fontSize: 12.5,
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 10,
-                        flexWrap: "wrap",
-                      }}
-                    >
-                      <span>
-                        <strong>执行异常 ({turn.error.code})：</strong>
-                        {turn.error.message}
-                      </span>
-                      {!isRunning && parsedChannel && (
-                        <button
-                          type="button"
-                          className="ui-btn ui-btn-xs"
-                          onClick={() =>
-                            void handleRollbackAndResend(turn.turnIndex, parsedChannel.body, "重试")
-                          }
-                        >
-                          <RefreshCw size={11} />
-                          <span>重试</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+            {/* Active Generation Structured Turns (key isolated by activeStreamSessionId + turnIndex — P1-06) */}
+            {turns.map((turn: ConversationTurn) =>
+              renderTurnBlock(turn, eventsByTurn.get(turn.turnIndex) ?? [], {
+                segmentSessionId: activeStreamSessionId,
+                readOnly: rolloverChainInfo.isViewingOlderSegment,
+                isCurrentSegment: true,
+              }),
+            )}
 
             {/* Optimistic User Bubble */}
             {optimisticMsg && (
@@ -2691,9 +5650,13 @@ export function ConversationStage({
               </div>
             )}
 
-            {/* Live Streaming Output */}
-            {(liveThinking || liveText || isRunning) && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {/* Standalone Live Streaming Shell ONLY when live turn isn't yet persisted in `turns` (zero duplicate shell!) */}
+            {hasLiveStream && !liveAttachesToLastTurn && (
+              <div
+                data-testid="assistant-turn-shell"
+                data-streaming="true"
+                style={{ display: "flex", flexDirection: "column", gap: 9 }}
+              >
                 <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, color: "var(--text-muted)" }}>
                   <span
                     style={{
@@ -2715,35 +5678,37 @@ export function ConversationStage({
                   <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
                     {bot?.name ?? "Agent"}
                   </span>
-                  {runningElapsedMs > 0 && (
-                    <span className="mono" style={{ fontSize: 11 }}>
-                      已用时 {formatDurationMs(runningElapsedMs)}
+                  <span
+                    data-testid="single-live-stopwatch"
+                    className="mono"
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 5,
+                      fontSize: 11,
+                      color: "var(--accent-primary)",
+                      fontVariantNumeric: "tabular-nums",
+                    }}
+                  >
+                    <Loader2 size={12} className="animate-spin" style={{ flexShrink: 0 }} />
+                    <span>
+                      {runningElapsedMs > 0 ? formatDurationHuman(runningElapsedMs) : "执行中…"}
                     </span>
-                  )}
+                  </span>
                 </div>
-                {liveThinking && (
-                  <ThinkingBlock text={liveThinking} durationMs={thinkingElapsedMs} live={true} />
-                )}
+                {liveThinking && <ThinkingBlock text={liveThinking} live={true} />}
                 {liveText ? (
                   <MarkdownRenderer
                     content={liveText}
-                    eventId={`live_${session.id}`}
+                    eventId={`live_${activeStreamSessionId}`}
                     streaming={true}
                     theme={theme}
+                    onFileClick={handleOpenFile}
                   />
                 ) : (
                   !liveThinking && (
-                    <div
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 8,
-                        color: "var(--text-muted)",
-                        fontSize: 13,
-                      }}
-                    >
-                      <Loader2 size={14} className="animate-spin" color="var(--accent-primary)" />
-                      <span>{bot?.name ?? "Agent"} 正在处理任务…</span>
+                    <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
+                      {bot?.name ?? "Agent"} 正在处理任务…
                     </div>
                   )
                 )}
@@ -2752,7 +5717,7 @@ export function ConversationStage({
           </div>
         </div>
 
-        {/* Floating Scroll-to-Bottom Button with soft frosted gradient backdrop (P2-4) */}
+        {/* Floating Scroll-to-Bottom Button with soft frosted bottom gradient fade (PR-B-3 #6) */}
         {showScrollBottomBtn && (
           <div
             style={{
@@ -2760,10 +5725,11 @@ export function ConversationStage({
               left: 0,
               right: 0,
               bottom: 0,
-              padding: "22px 0 10px",
+              padding: "28px 0 12px",
               display: "flex",
               justifyContent: "center",
-              background: "linear-gradient(to top, var(--bg-canvas) 45%, transparent)",
+              background:
+                "linear-gradient(to top, var(--bg-canvas) 48%, color-mix(in srgb, var(--bg-canvas) 75%, transparent) 78%, transparent)",
               pointerEvents: "none",
               zIndex: 10,
             }}
@@ -2785,8 +5751,11 @@ export function ConversationStage({
         )}
       </div>
 
-      {/* Floating Pill Smart Composer */}
-      <div style={{ padding: "8px 16px 14px", flexShrink: 0 }}>
+      {/* Sticky Micro-Level SessionPlanBar directly above the Composer (PR-B-1) */}
+      <SessionPlanBar plan={session.latestPlan} sessionStatus={session.status} />
+
+      {/* Floating Pill Smart Composer — container-query compact layout (PR-C-2) */}
+      <div className="nous-composer-container" style={{ padding: "8px 16px 14px", flexShrink: 0 }}>
         <div style={{ maxWidth: 780, margin: "0 auto", position: "relative" }}>
           {/* Slash Command Keyboard-Navigable Menu (P1-08) */}
           {showSlashHints && (
@@ -2854,7 +5823,7 @@ export function ConversationStage({
                       alignItems: "center",
                       gap: 6,
                       padding: "3px 8px",
-                      borderRadius: 8,
+                      borderRadius: 6,
                       border: "1px solid var(--border-hairline)",
                       background: "var(--bg-subtle)",
                       fontSize: 12,
@@ -2903,6 +5872,7 @@ export function ConversationStage({
               id="turn-prompt-input"
               rows={1}
               defaultValue=""
+              disabled={rolloverChainInfo.isViewingOlderSegment}
               onChange={(e) => {
                 setPromptState(e.target.value);
                 syncTextareaHeight();
@@ -2947,9 +5917,11 @@ export function ConversationStage({
                 }
               }}
               placeholder={
-                isRunning
-                  ? "任务运行中 · 输入内容回车可直接中途插话纠偏 (Live Steer)..."
-                  : `输入指令、${pasteShortcutLabel} 粘贴截图或拖拽文件（Enter 发送，Shift+Enter 换行）...`
+                rolloverChainInfo.isViewingOlderSegment
+                  ? "当前为只读历史分段，请点击上方「回到最新段」继续对话..."
+                  : isRunning
+                    ? "任务运行中 · 输入内容回车可直接中途插话纠偏 (Live Steer)..."
+                    : `输入指令、${pasteShortcutLabel} 粘贴截图或拖拽文件（Enter 发送，Shift+Enter 换行）...`
               }
               style={{
                 width: "100%",
@@ -2965,9 +5937,27 @@ export function ConversationStage({
               }}
             />
 
-            {/* Compact Control Bar */}
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+            {/* Compact Control Bar — keeps `停止 + 中途纠偏` single-line right-aligned down to 480px width (PR-C-2) */}
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+                flexWrap: "nowrap",
+                minWidth: 0,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 3,
+                  minWidth: 0,
+                  flex: "1 1 auto",
+                  overflow: "hidden",
+                }}
+              >
                 {/* Upload file / image */}
                 <input
                   ref={fileInputRef}
@@ -2983,9 +5973,11 @@ export function ConversationStage({
                 />
                 <button
                   type="button"
-                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  className="ui-btn ui-btn-ghost ui-btn-xs nous-touch-target"
+                  disabled={rolloverChainInfo.isViewingOlderSegment}
                   onClick={() => fileInputRef.current?.click()}
                   title={`上传截图或附件（支持 ${pasteShortcutLabel} 直接粘贴）`}
+                  style={{ flexShrink: 0 }}
                 >
                   <Paperclip size={13} />
                 </button>
@@ -2993,9 +5985,16 @@ export function ConversationStage({
                 {/* Real Provider Model Selector (P1-08) */}
                 <DropdownMenu.Root>
                   <DropdownMenu.Trigger asChild>
-                    <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs mono" title="热切换当前会话模型">
-                      <span>{session.model}</span>
-                      <ChevronDown size={11} />
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs mono"
+                      title={`热切换当前会话模型 (${session.model})`}
+                      style={{ minWidth: 0, maxWidth: 168 }}
+                    >
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {session.model}
+                      </span>
+                      <ChevronDown size={11} style={{ flexShrink: 0 }} />
                     </button>
                   </DropdownMenu.Trigger>
                   <DropdownMenu.Portal>
@@ -3079,7 +6078,12 @@ export function ConversationStage({
                 {/* Effort Selector */}
                 <DropdownMenu.Root>
                   <DropdownMenu.Trigger asChild>
-                    <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" title="推理强度 Effort">
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      title="推理强度 Effort"
+                      style={{ flexShrink: 0 }}
+                    >
                       <span className="mono">{session.effort}</span>
                       <ChevronDown size={11} />
                     </button>
@@ -3107,8 +6111,9 @@ export function ConversationStage({
                       type="button"
                       className="ui-btn ui-btn-ghost ui-btn-xs mono"
                       title={`本次发送权限档位（当前 Bot 上限：${botPermissionBadge.shortLabel}）`}
+                      style={{ flexShrink: 0 }}
                     >
-                      <span>{permissionLevel === "L0" ? "L0 只读" : "L1 可读写"}</span>
+                      <span>{permissionLevel === "L0" ? "L0" : "L1"}</span>
                       <ChevronDown size={11} />
                     </button>
                   </DropdownMenu.Trigger>
@@ -3148,13 +6153,17 @@ export function ConversationStage({
                 </DropdownMenu.Root>
               </div>
 
-              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <div
+                className="nous-composer-actions"
+                style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, whiteSpace: "nowrap" }}
+              >
                 {isRunning && (
                   <button
                     type="button"
-                    className="ui-btn ui-btn-danger ui-btn-sm"
+                    className="ui-btn ui-btn-danger ui-btn-sm nous-touch-target"
                     onClick={() => void handleCancel()}
                     title="原子中止当前会话及子任务"
+                    style={{ whiteSpace: "nowrap" }}
                   >
                     <OctagonX size={14} />
                     <span>停止</span>
@@ -3164,9 +6173,14 @@ export function ConversationStage({
                 <button
                   id="send-turn-btn"
                   type="button"
-                  className="ui-btn ui-btn-primary ui-btn-sm"
-                  disabled={sending || (!prompt.trim() && attachments.length === 0)}
+                  className="ui-btn ui-btn-primary ui-btn-sm nous-touch-target"
+                  disabled={
+                    rolloverChainInfo.isViewingOlderSegment ||
+                    sending ||
+                    (!prompt.trim() && attachments.length === 0)
+                  }
                   onClick={() => void handleSendOrSteer()}
+                  style={{ whiteSpace: "nowrap" }}
                 >
                   {isRunning ? <Zap size={13} /> : <ArrowUp size={14} />}
                   <span>{isRunning ? "中途纠偏" : "发送"}</span>

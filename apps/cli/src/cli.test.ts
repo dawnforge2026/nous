@@ -50,6 +50,7 @@ describe("@nous/cli", () => {
       "knowledge",
       "drafts",
       "cron",
+      "traces",
       "observatory",
       "timemachine",
       "worktree",
@@ -493,7 +494,7 @@ describe("@nous/cli", () => {
     expect(execFlags).toContain("--sandbox");
     expect(execFlags).toContain("--no-sandbox");
 
-    expect(CLI_VERSION).toBe("0.7.1");
+    expect(CLI_VERSION).toBe("0.7.2");
     expect(CLI_SKILLS_MANUAL).toContain("nous bots update");
     expect(CLI_SKILLS_MANUAL).toContain("--timezone <IANA>");
     expect(CLI_SKILLS_MANUAL).toContain("--tail <n>");
@@ -1305,5 +1306,335 @@ describe("@nous/cli", () => {
       await started.hub.stop();
     }
   }, 20_000);
+
+  it("supports v0.7.2 CLI commands (nodes delete, workstreams phase/bind/generate-closure, observatory filters, jobs dismiss, approvals list, session get/before-seq) and skills docs parity", async () => {
+    const HOST_PLATFORM =
+      process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
+    const baseDir = join(tmpdir(), `nous-cli-v072-${Date.now()}`);
+    dirs.push(baseDir);
+
+    const started = await startHubRuntime({
+      dbPath: join(baseDir, "hub.sqlite"),
+      port: 0,
+    });
+
+    const runCliJson = async <T = unknown>(args: string[]): Promise<T> => {
+      const cli = buildCli();
+      cli.exitOverride();
+      const captured: string[] = [];
+      const logSpy = vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+        captured.push(String(msg ?? ""));
+      });
+      try {
+        await cli.parseAsync([
+          "node",
+          "nous",
+          "--hub",
+          started.info.baseUrl,
+          "--token",
+          started.hub.apiToken,
+          "--json",
+          ...args,
+        ]);
+      } finally {
+        logSpy.mockRestore();
+      }
+      return JSON.parse(captured.join("\n")) as T;
+    };
+
+    try {
+      expect(CLI_VERSION).toBe("0.7.2");
+      expect(CLI_SKILLS_MANUAL).toContain("nous nodes dismiss-offline");
+      expect(CLI_SKILLS_MANUAL).toContain("nous nodes delete");
+      expect(CLI_SKILLS_MANUAL).toContain("nous workstreams bind");
+      expect(CLI_SKILLS_MANUAL).toContain("nous workstreams trace");
+      expect(CLI_SKILLS_MANUAL).toContain("nous traces get");
+      expect(CLI_SKILLS_MANUAL).toContain("nous session rollover-chain");
+      expect(CLI_SKILLS_MANUAL).toContain("nous observatory [--range today|24h|7d|30d|all]");
+      const opsRef = readBundledSkill("nous/ops");
+      expect(opsRef?.markdown).toContain("nous nodes dismiss-offline");
+      expect(opsRef?.markdown).toContain("nous nodes delete");
+      expect(opsRef?.markdown).toContain("nous workstreams bind");
+      expect(opsRef?.markdown).toContain("nous workstreams trace");
+      expect(opsRef?.markdown).toContain("nous traces get");
+      expect(opsRef?.markdown).toContain("nous session rollover-chain");
+      expect(opsRef?.markdown).toContain("nous observatory --range 7d");
+      expect(opsRef?.markdown).toContain("today|24h|7d|30d|all");
+
+      started.hub.orchestrator.upsertNode({
+        id: "node-v072-main",
+        name: "Main Node",
+        platform: HOST_PLATFORM,
+        arch: process.arch === "arm64" ? "arm64" : "x64",
+        publicKey: "pub-main",
+        capabilities: {
+          acpProviders: ["codex-acp"],
+          herdrCore: false,
+          agentBrowser: false,
+          osSandbox: "none",
+          cow: "none",
+        },
+        allowedRoots: [baseDir],
+        status: "online",
+      });
+      started.hub.orchestrator.upsertNode({
+        id: "node-v072-stale",
+        name: "Stale Offline Node",
+        platform: HOST_PLATFORM,
+        arch: "x64",
+        publicKey: "pub-stale",
+        capabilities: {
+          acpProviders: [],
+          herdrCore: false,
+          agentBrowser: false,
+          osSandbox: "none",
+          cow: "none",
+        },
+        allowedRoots: [baseDir],
+        status: "offline",
+      });
+
+      const bot = started.hub.orchestrator.createBot({
+        name: "cli-lead-bot",
+        defaultNodeId: "node-v072-main",
+        defaultProvider: "codex-acp",
+        defaultModel: "gpt-5.4",
+        homeDir: baseDir,
+      });
+
+      // 1. Workstreams create/update with --phase, bind --include-subtree, and generate-closure
+      const createdWs = await runCliJson<{
+        workstream: { id: string; phase: string; title: string };
+      }>([
+        "workstreams",
+        "create",
+        "--title",
+        "v0.7.2 CLI Verification",
+        "--phase",
+        "planning",
+        "--coordinator",
+        bot.id,
+        "--brief",
+        "# Goals\n- Verify CLI phase & bind",
+      ]);
+      expect(createdWs.workstream.phase).toBe("planning");
+
+      const updatedWs = await runCliJson<{ workstream: { phase: string } }>([
+        "workstreams",
+        "update",
+        createdWs.workstream.id,
+        "--phase",
+        "verifying",
+      ]);
+      expect(updatedWs.workstream.phase).toBe("verifying");
+
+      const parentSess = started.hub.orchestrator.createSession({ botId: bot.id, title: "Parent" });
+      const childSess = started.hub.orchestrator.createSession({
+        botId: bot.id,
+        parentSessionId: parentSess.id,
+        title: "Child",
+      });
+
+      const bound = await runCliJson<{ workstreamId: string; updatedSessionIds: string[] }>([
+        "workstreams",
+        "bind",
+        createdWs.workstream.id,
+        parentSess.id,
+        "--include-subtree",
+      ]);
+      expect(bound.workstreamId).toBe(createdWs.workstream.id);
+      expect(bound.updatedSessionIds).toContain(parentSess.id);
+      expect(bound.updatedSessionIds).toContain(childSess.id);
+
+      const closure = await runCliJson<{
+        closureSummary: string;
+        suggestedDrafts: unknown[];
+      }>(["workstreams", "generate-closure", createdWs.workstream.id]);
+      expect(closure.closureSummary).toContain("## 最终方案");
+
+      // 2. Session get & before-seq pagination
+      const sessInfo = await runCliJson<{ session: { id: string; latestPlan: unknown } }>([
+        "session",
+        "get",
+        "--session",
+        parentSess.id,
+      ]);
+      expect(sessInfo.session.id).toBe(parentSess.id);
+      expect("latestPlan" in sessInfo.session).toBe(true);
+
+      const evsPage = await runCliJson<{ events: unknown[]; hasMore: boolean }>([
+        "session",
+        "events",
+        "--session",
+        parentSess.id,
+        "--before-seq",
+        "999",
+        "--limit",
+        "10",
+      ]);
+      expect(evsPage.hasMore).toBe(false);
+
+      // 3. Observatory direct & status subcommand with --range and --bot
+      const obsDirect = await runCliJson<{
+        filters?: { rangeHours?: number; botId?: string };
+      }>(["observatory", "--range", "7d", "--bot", bot.id]);
+      expect(obsDirect.filters?.rangeHours).toBe(168);
+      expect(obsDirect.filters?.botId).toBe(bot.id);
+
+      const obsStatus = await runCliJson<{
+        filters?: { rangeHours?: number; botId?: string };
+      }>(["observatory", "status", "--range", "24h", "--bot", bot.id]);
+      expect(obsStatus.filters?.rangeHours).toBe(24);
+      expect(obsStatus.filters?.botId).toBe(bot.id);
+
+      // 4. Approvals list & jobs dismiss-failed
+      const apprList = await runCliJson<{ approvals: unknown[] }>(["approvals", "list"]);
+      expect(Array.isArray(apprList.approvals)).toBe(true);
+
+      const rec = started.hub.orchestrator.submitTurn({
+        callerId: "cli-test",
+        requestId: "cli-fail-1",
+        sessionId: parentSess.id,
+        cwd: baseDir,
+        userPrompt: "fail test",
+      });
+      started.hub.orchestrator.ingestTurnEvent({
+        sessionId: parentSess.id,
+        runId: rec.runId,
+        generation: rec.generation,
+        event: { type: "error", code: "ERR", message: "boom", retryable: false },
+      });
+      const dismissed = await runCliJson<{ ok: boolean; dismissedCount: number }>([
+        "jobs",
+        "dismiss-failed",
+      ]);
+      expect(dismissed.ok).toBe(true);
+      expect(dismissed.dismissedCount).toBe(1);
+
+      // 4b. Nodes dismiss-offline <offlineNodeId> + inbox filtering
+      const inboxWithOffline = await runCliJson<{
+        offlineNodes: Array<{ id: string }>;
+        totalCount: number;
+      }>(["inbox"]);
+      expect(inboxWithOffline.offlineNodes.map((n) => n.id)).toContain("node-v072-stale");
+
+      await expect(runCliJson(["nodes", "dismiss-offline", "node-v072-main"])).rejects.toThrow(
+        /NODE_ONLINE/,
+      );
+      await expect(runCliJson(["nodes", "dismiss-offline", "node-missing-404"])).rejects.toThrow(
+        /NODE_NOT_FOUND/,
+      );
+
+      const dismissedOffline = await runCliJson<{
+        ok: boolean;
+        nodeId: string;
+        dismissedAt: number;
+      }>(["nodes", "dismiss-offline", "node-v072-stale"]);
+      expect(dismissedOffline.ok).toBe(true);
+      expect(dismissedOffline.nodeId).toBe("node-v072-stale");
+      expect(dismissedOffline.dismissedAt).toBeGreaterThan(0);
+
+      const inboxAfterDismiss = await runCliJson<{
+        offlineNodes: Array<{ id: string }>;
+        totalCount: number;
+      }>(["inbox"]);
+      expect(inboxAfterDismiss.offlineNodes.map((n) => n.id)).not.toContain("node-v072-stale");
+      expect(inboxAfterDismiss.totalCount).toBe(inboxWithOffline.totalCount - 1);
+
+      // 5. Nodes delete <offlineNodeId> [--force]
+      const staleSess = started.hub.orchestrator.createSession({
+        botId: bot.id,
+        nodeId: "node-v072-stale",
+      });
+      expect(staleSess.nodeId).toBe("node-v072-stale");
+
+      await expect(runCliJson(["nodes", "delete", "node-v072-stale"])).rejects.toThrow(/NODE_IN_USE/);
+
+      const deletedNode = await runCliJson<{
+        deleted: boolean;
+        nodeId: string;
+        deletedSessionIds: string[];
+      }>(["nodes", "delete", "node-v072-stale", "--force"]);
+      expect(deletedNode.deleted).toBe(true);
+      expect(deletedNode.nodeId).toBe("node-v072-stale");
+      expect(deletedNode.deletedSessionIds).toContain(staleSess.id);
+
+      // 6. Wave 2a CLI commands: traces get, workstreams trace, session rollover-chain, observatory --range today|all
+      const traceOut = await runCliJson<{
+        rootSessionId: string;
+        summary: { sessionCount: number; botCount: number };
+      }>(["traces", "get", parentSess.id]);
+      expect(traceOut.rootSessionId).toBe(parentSess.id);
+      expect(traceOut.summary.sessionCount).toBeGreaterThanOrEqual(2);
+      expect(traceOut.summary.botCount).toBe(1);
+
+      const wsTraceOut = await runCliJson<{
+        workstreamId: string;
+        summary: { sessionCount: number };
+      }>(["workstreams", "trace", createdWs.workstream.id]);
+      expect(wsTraceOut.workstreamId).toBe(createdWs.workstream.id);
+      expect(wsTraceOut.summary.sessionCount).toBeGreaterThanOrEqual(2);
+
+      // Trigger a rollover on parentSess so rollover-chain returns 2 generations
+      started.hub.coreDb.db
+        .prepare("UPDATE sessions SET peak_context_tokens = 250000 WHERE id = ?")
+        .run(parentSess.id);
+      const rolledCli = await runCliJson<{
+        sessionId: string;
+        rolledOverFrom?: string;
+        rolloverReason?: string;
+        continuityBrief?: string;
+      }>([
+        "session",
+        "send",
+        "--session",
+        parentSess.id,
+        "--cwd",
+        baseDir,
+        "--prompt",
+        "Continue on next generation",
+        "--request-id",
+        "req-cli-rollover-chain-1",
+      ]);
+      expect(rolledCli.rolledOverFrom).toBe(parentSess.id);
+      expect(rolledCli.rolloverReason).toBeTruthy();
+      expect(rolledCli.continuityBrief).toBeTruthy();
+
+      const chainOut = await runCliJson<{
+        logicalLaneId: string;
+        latestSessionId: string;
+        rolloverCount: number;
+        generations: Array<{ sessionId: string; generationIndex: number }>;
+      }>(["session", "rollover-chain", rolledCli.sessionId]);
+      expect(chainOut.logicalLaneId).toBe(parentSess.id);
+      expect(chainOut.latestSessionId).toBe(rolledCli.sessionId);
+      expect(chainOut.rolloverCount).toBe(1);
+      expect(chainOut.generations).toHaveLength(2);
+
+      const obsToday = await runCliJson<{
+        filters?: { range?: string };
+        dailyUsage: unknown[];
+        byBot: unknown[];
+        recentRuns: unknown[];
+        toolLatencyByCategory: unknown[];
+      }>(["observatory", "--range", "today"]);
+      expect(obsToday.filters?.range).toBe("today");
+      expect(Array.isArray(obsToday.dailyUsage)).toBe(true);
+      expect(Array.isArray(obsToday.byBot)).toBe(true);
+      expect(Array.isArray(obsToday.recentRuns)).toBe(true);
+      expect(Array.isArray(obsToday.toolLatencyByCategory)).toBe(true);
+
+      const obsAll = await runCliJson<{ filters?: { range?: string } }>([
+        "observatory",
+        "status",
+        "--range",
+        "all",
+      ]);
+      expect(obsAll.filters?.range).toBe("all");
+    } finally {
+      await started.hub.stop();
+    }
+  }, 20_000);
 });
+
 

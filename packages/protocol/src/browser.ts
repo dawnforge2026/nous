@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { NodeCapabilitiesSchema, PlatformSchema } from "./common.js";
+import {
+  NodeCapabilitiesSchema,
+  ObservatoryLatencyCategorySchema,
+  ObservatoryRangeSchema,
+  PlatformSchema,
+} from "./common.js";
 
 export const BrowserTabLeaseSchema = z.object({
   leaseId: z.string().min(1),
@@ -101,6 +106,7 @@ export type BrowserStreamStartParams = z.infer<typeof BrowserStreamStartParamsSc
 
 export const ObservatoryToolStatSchema = z.object({
   toolName: z.string(),
+  category: z.string().optional(),
   calls: z.number().int().nonnegative(),
   errors: z.number().int().nonnegative(),
   avgDurationMs: z.number().nonnegative(),
@@ -108,13 +114,86 @@ export const ObservatoryToolStatSchema = z.object({
 });
 export type ObservatoryToolStat = z.infer<typeof ObservatoryToolStatSchema>;
 
+export const ObservatoryQueryFilterSchema = z.object({
+  range: ObservatoryRangeSchema.optional(),
+  rangeHours: z.number().positive().optional(),
+  botId: z.string().min(1).optional(),
+});
+export type ObservatoryQueryFilter = z.infer<typeof ObservatoryQueryFilterSchema>;
+
+export const ObservatoryDailyUsageSchema = z.object({
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  uncachedInput: z.number().int().nonnegative(),
+  cachedInput: z.number().int().nonnegative(),
+  output: z.number().int().nonnegative(),
+  grossInput: z.number().int().nonnegative(),
+  steps: z.number().int().nonnegative(),
+  sessions: z.number().int().nonnegative(),
+});
+export type ObservatoryDailyUsage = z.infer<typeof ObservatoryDailyUsageSchema>;
+
+export const ObservatoryBotUsageSchema = z.object({
+  botId: z.string().min(1),
+  name: z.string().min(1),
+  slug: z.string().min(1),
+  sessionCount: z.number().int().nonnegative(),
+  uncachedInput: z.number().int().nonnegative(),
+  cachedInput: z.number().int().nonnegative(),
+  output: z.number().int().nonnegative(),
+  grossInput: z.number().int().nonnegative(),
+  cacheHitRatio: z.number().min(0).max(1),
+  weightedCostUnits: z.number().int().nonnegative(),
+});
+export type ObservatoryBotUsage = z.infer<typeof ObservatoryBotUsageSchema>;
+
+export const ObservatoryRecentRunBotSchema = z.object({
+  botId: z.string().min(1),
+  name: z.string().min(1),
+});
+export type ObservatoryRecentRunBot = z.infer<typeof ObservatoryRecentRunBotSchema>;
+
+export const ObservatoryRecentRunSchema = z.object({
+  rootSessionId: z.string().min(1),
+  latestSessionId: z.string().min(1),
+  title: z.string().nullable(),
+  status: z.string().min(1),
+  bots: z.array(ObservatoryRecentRunBotSchema),
+  sessionCount: z.number().int().nonnegative(),
+  delegationCount: z.number().int().nonnegative(),
+  rolloverCount: z.number().int().nonnegative(),
+  stepCount: z.number().int().nonnegative(),
+  uncachedInput: z.number().int().nonnegative(),
+  cachedInput: z.number().int().nonnegative(),
+  output: z.number().int().nonnegative(),
+  cacheHitRatio: z.number().min(0).max(1),
+  hasDelegation: z.boolean(),
+  hasRollover: z.boolean(),
+  isAbnormal: z.boolean(),
+  startedAt: z.number().int().positive(),
+  updatedAt: z.number().int().positive(),
+});
+export type ObservatoryRecentRun = z.infer<typeof ObservatoryRecentRunSchema>;
+
+export const ObservatoryCategoryLatencySchema = z.object({
+  category: ObservatoryLatencyCategorySchema,
+  calls: z.number().int().nonnegative(),
+  p50Ms: z.number().nonnegative(),
+  p95Ms: z.number().nonnegative(),
+  avgMs: z.number().nonnegative(),
+  errorRate: z.number().min(0).max(1),
+});
+export type ObservatoryCategoryLatency = z.infer<typeof ObservatoryCategoryLatencySchema>;
+
 export const ObservatoryOverviewSchema = z.object({
   generatedAt: z.number().int().positive(),
+  filters: ObservatoryQueryFilterSchema.optional(),
   tokens: z.object({
     totalInput: z.number().int().nonnegative(),
     totalCached: z.number().int().nonnegative(),
     totalOutput: z.number().int().nonnegative(),
     cacheHitRatio: z.number().min(0).max(1),
+    uncachedInput: z.number().int().nonnegative().optional(),
+    weightedCostUnits: z.number().int().nonnegative().optional(),
   }),
   sessions: z.object({
     total: z.number().int().nonnegative(),
@@ -139,7 +218,16 @@ export const ObservatoryOverviewSchema = z.object({
       status: z.string(),
       lastHeartbeat: z.number().int().nonnegative(),
       capabilities: NodeCapabilitiesSchema,
+      cpuLoadPct: z.number().min(0).max(100).nullable().optional(),
+      memoryUsedMb: z.number().nonnegative().nullable().optional(),
+      agentVersion: z.string().nullable().optional(),
     }),
   ),
+  dailyUsage: z.array(ObservatoryDailyUsageSchema).default([]),
+  byBot: z.array(ObservatoryBotUsageSchema).default([]),
+  recentRuns: z.array(ObservatoryRecentRunSchema).default([]),
+  toolLatencyByCategory: z.array(ObservatoryCategoryLatencySchema).default([]),
 });
 export type ObservatoryOverview = z.infer<typeof ObservatoryOverviewSchema>;
+export const ObservatorySummarySchema = ObservatoryOverviewSchema;
+export type ObservatorySummary = ObservatoryOverview;

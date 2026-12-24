@@ -1,26 +1,50 @@
 import { describe, expect, it } from "vitest";
 import {
+  ApprovalRecordSchema,
   ApprovalRequestSchema,
   assertProfilesPhysicallyIsolated,
   BinaryManifestSchema,
   buildDefaultProfileConfig,
   CanonicalTurnEventSchema,
+  classifyToolCategory,
+  computeTokenQuadrant,
   CronJobSchema,
   DelegationWakePolicySchema,
   DraftApprovalScopeSchema,
   ensureProfilesPhysicallyIsolated,
+  EphemeralDeltaEventSchema,
   InboundEnvelopeSchema,
   InvariantEntrySchema,
   McpServerConfigSchema,
+  NodeHeartbeatParamsSchema,
+  NodeRecordSchema,
   NodeRegisterParamsSchema,
+  ObservatoryLatencyCategorySchema,
+  ObservatoryOverviewSchema,
+  ObservatoryRangeSchema,
+  PlanEntryPrioritySchema,
+  PlanEntrySchema,
+  PlanEntryStatusSchema,
   PolicyConfigSchema,
   ProjectSessionCreateInputSchema,
   ProviderCapabilitiesSchema,
+  RepoListFilesResultSchema,
+  RepoReadFileResultSchema,
+  RolloverChainResponseSchema,
   RpcMethodSchemas,
   RunTurnParamsSchema,
   SessionContextModeSchema,
+  SessionEdgeKindSchema,
+  SessionPlanSnapshotSchema,
+  SessionSummarySchema,
   SessionUpdateInputSchema,
   SkillDraftSchema,
+  StepUsageEventSchema,
+  TaskTraceResponseSchema,
+  TokenQuadrantSchema,
+  ToolCallEventSchema,
+  ToolCategorySchema,
+  ToolResultEventSchema,
   WORKSTREAM_BRIEF_MAX_BYTES,
   WORKSTREAM_CLOSURE_MAX_BYTES,
   WORKSTREAM_DOC_MAX_BYTES,
@@ -31,12 +55,15 @@ import {
   WorkstreamDocSlugSchema,
   WorkstreamDocSummarySchema,
   WorkstreamDocUpsertInputSchema,
+  WorkstreamPhaseSchema,
   WorkstreamRecordSchema,
   WorkstreamSearchHitSchema,
   WorkstreamSessionCreateInputSchema,
   WorkstreamStatusSchema,
+  WorkstreamSummarySchema,
   WorkstreamUpdateInputSchema,
   WorkstreamWorktreeHealthSchema,
+  WorktreeLiveDiffResultSchema,
   WorktreeRecordSchema,
   WorktreeStatusParamsSchema,
   WorktreeStatusSchema,
@@ -527,5 +554,716 @@ describe("@nous/protocol schemas", () => {
       snippet: "Refactor <mark>Checkout</mark> flow",
     });
     expect(hitWithSnippet.snippet).toBe("Refactor <mark>Checkout</mark> flow");
+  });
+
+  it("v0.7.2: validates Plan Bar schemas, peakContextTokens usage, structured L2 approval fields, WorkstreamPhase, Node telemetry, mergeBaseOid, and repo file RPCs", () => {
+    const now = Date.now();
+
+    // 1. Plan Bar schemas & durable plan_update event
+    expect(PlanEntryStatusSchema.parse("in_progress")).toBe("in_progress");
+    expect(PlanEntryPrioritySchema.parse("high")).toBe("high");
+    const entry = PlanEntrySchema.parse({ content: "Run full unit suite", status: "in_progress" });
+    expect(entry.priority).toBe("medium");
+
+    const snapshot = SessionPlanSnapshotSchema.parse({
+      planId: "plan-1",
+      entries: [entry, { content: "Verify CI", status: "pending", priority: "high", activeForm: "Verifying CI" }],
+      markdown: "- [~] Run full unit suite\n- [ ] Verify CI",
+      turnIndex: 2,
+      updatedAt: now,
+    });
+    expect(snapshot.source).toBe("acp");
+    expect(snapshot.entries).toHaveLength(2);
+    expect(() =>
+      SessionPlanSnapshotSchema.parse({
+        entries: Array.from({ length: 65 }, (_, i) => ({ content: `Step ${i}`, status: "pending" })),
+        turnIndex: 0,
+        updatedAt: now,
+      }),
+    ).toThrow();
+
+    const planEvent = CanonicalTurnEventSchema.parse({
+      type: "plan_update",
+      planId: "plan-1",
+      entries: [entry],
+      source: "tool",
+    });
+    expect(planEvent.type).toBe("plan_update");
+
+    // 2. Usage peakContextTokens
+    const usageEvt = CanonicalTurnEventSchema.parse({
+      type: "usage",
+      inputTokens: 1_050_000,
+      cachedTokens: 980_000,
+      outputTokens: 12_000,
+      peakContextTokens: 86_400,
+    });
+    expect(usageEvt.type).toBe("usage");
+    if (usageEvt.type === "usage") {
+      expect(usageEvt.peakContextTokens).toBe(86_400);
+    }
+
+    // 3. Structured L2 approval trigger fields
+    const apprReq = ApprovalRequestSchema.parse({
+      approvalId: "appr-v072",
+      sessionId: "sess-1",
+      runId: "run-1",
+      generation: 1,
+      source: "acp_permission_request",
+      level: "L2",
+      toolName: "bash",
+      summary: "Run destructive cleanup",
+      commandPreview: "rm -rf /var/app/cache",
+      matchedRule: "rm -rf",
+      matchedSnippet: "rm -rf /var/app/cache",
+      createdAt: now,
+    });
+    expect(apprReq.matchedRule).toBe("rm -rf");
+    expect(apprReq.matchedSnippet).toBe("rm -rf /var/app/cache");
+
+    const apprRec = ApprovalRecordSchema.parse({
+      approvalId: "appr-v072",
+      sessionId: "sess-1",
+      botId: "bot-1",
+      nodeId: "node-1",
+      sessionTitle: "Cleanup task",
+      toolName: "bash",
+      summary: "Run destructive cleanup",
+      matchedRule: "rm -rf",
+      matchedSnippet: "rm -rf /var/app/cache",
+      level: "L2",
+      createdAt: now,
+    });
+    expect(apprRec.matchedRule).toBe("rm -rf");
+
+    // 4. WorkstreamPhase, WorkstreamSummary, and WorkstreamSearchHit doc match metadata
+    expect(WorkstreamPhaseSchema.parse("planning")).toBe("planning");
+    expect(WorkstreamPhaseSchema.parse("verifying")).toBe("verifying");
+    expect(WorkstreamPhaseSchema.parse("ready_to_archive")).toBe("ready_to_archive");
+    expect(() => WorkstreamPhaseSchema.parse("done")).toThrow();
+
+    const wsRec = WorkstreamRecordSchema.parse({
+      id: "ws_v072",
+      title: "Dual-Layer Taskbar",
+      status: "active",
+      briefMd: "# Brief",
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(wsRec.phase).toBe("in_progress");
+
+    const wsSummary = WorkstreamSummarySchema.parse({
+      ...wsRec,
+      phase: "verifying",
+      activeSessionCount: 2,
+      totalSessionCount: 4,
+      activeWorktreeCount: 1,
+      docCount: 3,
+    });
+    expect(wsSummary.phase).toBe("verifying");
+    expect(wsSummary.docCount).toBe(3);
+
+    expect(WorkstreamCreateInputSchema.parse({ title: "New Feat", phase: "planning" }).phase).toBe("planning");
+    expect(WorkstreamUpdateInputSchema.parse({ phase: "ready_to_archive" }).phase).toBe("ready_to_archive");
+
+    const docHit = WorkstreamSearchHitSchema.parse({
+      workstreamId: "ws_v072",
+      title: "Dual-Layer Taskbar",
+      status: "active",
+      phase: "in_progress",
+      briefMd: "# Brief",
+      updatedAt: now,
+      snippet: "Updated <mark>contract</mark> endpoint",
+      matchSource: "doc",
+      matchDocSlug: "api-contract",
+      matchDocTitle: "API Contract",
+    });
+    expect(docHit.matchSource).toBe("doc");
+    expect(docHit.matchDocSlug).toBe("api-contract");
+
+    // 5. Node telemetry & SessionSummary (rolledOverTo, latestPlan)
+    const reg = NodeRegisterParamsSchema.parse({
+      nodeId: "node-1",
+      name: "Workstation",
+      platform: "linux",
+      arch: "x64",
+      capabilities: {},
+      challengeSignature: "sig",
+      agentVersion: "0.7.2",
+    });
+    expect(reg.agentVersion).toBe("0.7.2");
+
+    const hb = NodeHeartbeatParamsSchema.parse({
+      nodeId: "node-1",
+      timestamp: now,
+      cpuLoadPct: 37.5,
+      memoryUsedMb: 4096,
+      agentVersion: "0.7.2",
+    });
+    expect(hb.agentVersion).toBe("0.7.2");
+
+    const nodeRec = NodeRecordSchema.parse({
+      id: "node-1",
+      name: "Workstation",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pk",
+      status: "online",
+      capabilities: {},
+      lastHeartbeat: now,
+      cpuLoadPct: 37.5,
+      memoryUsedMb: 4096,
+      agentVersion: "0.7.2",
+    });
+    expect(nodeRec.cpuLoadPct).toBe(37.5);
+
+    const sessRec = SessionSummarySchema.parse({
+      id: "sess_1",
+      botId: "bot_1",
+      nodeId: "node-1",
+      parentSessionId: null,
+      rootSessionId: "sess_1",
+      delegationDepth: 0,
+      entityKey: null,
+      title: "Demo",
+      source: "web",
+      projectId: null,
+      workstreamId: "ws_v072",
+      stageTag: null,
+      contextMode: "standard",
+      worktreeId: null,
+      worktreePath: null,
+      branchName: null,
+      provider: "codex-acp",
+      model: "gpt-5-codex",
+      effort: "medium",
+      contextWindowTokens: 200_000,
+      lastTurnInputTokens: 120_000,
+      lastTurnContextTokens: 45_000,
+      nativeSessionRef: null,
+      generation: 1,
+      status: "closed",
+      turnCount: 3,
+      stepCount: 5,
+      totalInputTokens: 120_000,
+      totalCachedTokens: 80_000,
+      totalOutputTokens: 5_000,
+      continuityBrief: "Summary",
+      rolledOverTo: "sess_2",
+      latestPlan: snapshot,
+      archived: false,
+      pinned: false,
+      firstUserPreview: "Hello",
+      lastMessagePreview: "World",
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(sessRec.rolledOverTo).toBe("sess_2");
+    expect(sessRec.latestPlan?.entries).toHaveLength(2);
+
+    // 6. WorktreeLiveDiffResult.mergeBaseOid & repo.list_files / repo.read_file RPCs
+    const liveDiff = WorktreeLiveDiffResultSchema.parse({
+      diff: "diff --git a/x.ts b/x.ts",
+      mode: "vs_base",
+      baseRef: "main",
+      mergeBaseOid: "abcdef1234567890",
+    });
+    expect(liveDiff.mergeBaseOid).toBe("abcdef1234567890");
+
+    const listParams = RpcMethodSchemas["repo.list_files"].parse({ repoRoot: "/workspace/repo" });
+    expect(listParams.relPath).toBe("");
+    const readParams = RpcMethodSchemas["repo.read_file"].parse({
+      repoRoot: "/workspace/repo",
+      relPath: "src/index.ts",
+      maxBytes: 65_536,
+    });
+    expect(readParams.relPath).toBe("src/index.ts");
+
+    const listRes = RepoListFilesResultSchema.parse({
+      relPath: "src",
+      entries: [{ name: "index.ts", path: "src/index.ts", kind: "file", size: 512 }],
+      truncated: false,
+    });
+    expect(listRes.entries[0]?.kind).toBe("file");
+
+    const readRes = RepoReadFileResultSchema.parse({
+      path: "src/index.ts",
+      size: 12,
+      binary: false,
+      truncated: false,
+      content: "export {};\n",
+    });
+    expect(readRes.binary).toBe(false);
+
+    // 7. Observatory filters & node telemetry
+    const obs = ObservatoryOverviewSchema.parse({
+      generatedAt: now,
+      filters: { rangeHours: 168, botId: "bot_1" },
+      tokens: { totalInput: 100, totalCached: 50, totalOutput: 20, cacheHitRatio: 0.5 },
+      sessions: { total: 1, byStatus: { idle: 1 } },
+      jobs: { total: 1, byState: { succeeded: 1 } },
+      drafts: { proposed: 0, applied: 0, rejected: 0 },
+      toolStats: [{ toolName: "File", category: "File", calls: 3, errors: 0, avgDurationMs: 12, maxDurationMs: 25 }],
+      nodes: [
+        {
+          id: "node-1",
+          name: "Workstation",
+          platform: "linux",
+          arch: "x64",
+          status: "online",
+          lastHeartbeat: now,
+          capabilities: {},
+          cpuLoadPct: 22.4,
+          memoryUsedMb: 2048,
+          agentVersion: "0.7.2",
+        },
+      ],
+    });
+    expect(obs.filters?.rangeHours).toBe(168);
+    expect(obs.nodes[0]?.agentVersion).toBe("0.7.2");
+    expect(obs.dailyUsage).toEqual([]);
+    expect(obs.byBot).toEqual([]);
+    expect(obs.recentRuns).toEqual([]);
+    expect(obs.toolLatencyByCategory).toEqual([]);
+  });
+
+  it("validates v0.7.2b delegation trace, rollover chain, step_usage, tool category classifier, and Observatory extensions", () => {
+    const now = Date.now();
+
+    // 1. Edge kinds, tool categories, latency categories, and range enum
+    expect(SessionEdgeKindSchema.options).toEqual(["root", "delegation", "rollover"]);
+    expect(ToolCategorySchema.options).toEqual([
+      "shell",
+      "file_read",
+      "file_edit",
+      "mcp",
+      "delegate",
+      "browser",
+      "other",
+    ]);
+    expect(ObservatoryLatencyCategorySchema.options).toEqual([
+      "shell",
+      "file_read",
+      "file_edit",
+      "mcp",
+      "delegate",
+      "browser",
+      "approval_wait",
+      "other",
+    ]);
+    expect(ObservatoryRangeSchema.options).toEqual(["today", "24h", "7d", "30d", "all"]);
+
+    // 2. Pure generic protocol tool classifier
+    expect(classifyToolCategory("bash -lc 'pnpm test\ngit status'")).toBe("shell");
+    expect(classifyToolCategory("Terminal: cargo test")).toBe("shell");
+    expect(classifyToolCategory("git_diff")).toBe("shell");
+    expect(classifyToolCategory("read_file")).toBe("file_read");
+    expect(classifyToolCategory("grep_search")).toBe("file_read");
+    expect(classifyToolCategory("src/components/App.tsx")).toBe("file_read");
+    expect(classifyToolCategory("replace_file_content")).toBe("file_edit");
+    expect(classifyToolCategory("write_to_file")).toBe("file_edit");
+    expect(classifyToolCategory("mcp__nous-hub__nous_bot_delegate")).toBe("delegate");
+    expect(classifyToolCategory("nous_bot_delegate_batch")).toBe("delegate");
+    expect(classifyToolCategory("mcp__nous-hub__nous_browser_action")).toBe("browser");
+    expect(classifyToolCategory("nous_browser_open")).toBe("browser");
+    expect(classifyToolCategory("mcp__nous-hub__nous_workstream_update")).toBe("mcp");
+    expect(classifyToolCategory("nous_knowledge_search")).toBe("mcp");
+    expect(classifyToolCategory("custom_metric_probe")).toBe("other");
+    expect(classifyToolCategory("")).toBe("other");
+
+    // 3. TokenQuadrant & weighted cost computation (including legacy cached > input normalization)
+    const q = computeTokenQuadrant({
+      inputTokens: 1_000_000,
+      cachedTokens: 900_000,
+      outputTokens: 20_000,
+    });
+    expect(TokenQuadrantSchema.parse(q)).toEqual({
+      grossInput: 1_000_000,
+      cachedInput: 900_000,
+      uncachedInput: 100_000,
+      output: 20_000,
+      weightedCostUnits: 270_000, // 100k*1.0 + 900k*0.1 + 20k*4.0
+    });
+    const legacyQ = computeTokenQuadrant({
+      inputTokens: 10_000,
+      cachedTokens: 40_000,
+      outputTokens: 500,
+    });
+    expect(legacyQ.grossInput).toBe(50_000);
+    expect(legacyQ.uncachedInput).toBe(10_000);
+
+    // 4. StepUsageEventSchema (ephemeral + canonical) and extended ToolCall/ToolResult schemas
+    const stepEvt = StepUsageEventSchema.parse({
+      type: "step_usage",
+      inputTokens: 25_000,
+      cachedTokens: 20_000,
+      uncachedInputTokens: 5_000,
+      outputTokens: 800,
+      currentContextTokens: 25_800,
+      turnIndex: 2,
+      stepIndex: 4,
+    });
+    expect(EphemeralDeltaEventSchema.parse(stepEvt).type).toBe("step_usage");
+    expect(CanonicalTurnEventSchema.parse(stepEvt).type).toBe("step_usage");
+
+    const toolStart = ToolCallEventSchema.parse({
+      type: "tool_start",
+      callId: "call_del_1",
+      name: "mcp__nous-hub__nous_bot_delegate",
+      input: { targetBot: "worker-a" },
+      toolCategory: "delegate",
+      delegatedSessionId: "sess_child_1",
+      batchId: "batch_1",
+    });
+    expect(CanonicalTurnEventSchema.parse(toolStart).type).toBe("tool_start");
+
+    const toolEnd = ToolResultEventSchema.parse({
+      type: "tool_end",
+      callId: "call_del_1",
+      output: "Delegated",
+      isError: false,
+      durationMs: 320,
+      toolCategory: "delegate",
+      delegatedSessionId: "sess_child_1",
+      batchId: "batch_1",
+    });
+    expect(CanonicalTurnEventSchema.parse(toolEnd).type).toBe("tool_end");
+
+    // 5. SessionRecordSchema edgeKind / logicalLaneId / peakContextTokens
+    const sess = SessionSummarySchema.parse({
+      id: "sess_gen2",
+      botId: "bot_coord",
+      nodeId: "node-primary",
+      parentSessionId: "sess_gen1",
+      rootSessionId: "sess_gen1",
+      edgeKind: "rollover",
+      logicalLaneId: "sess_gen1",
+      delegationDepth: 0,
+      entityKey: null,
+      title: "Feature rollout",
+      source: "web",
+      projectId: null,
+      workstreamId: "ws_1",
+      stageTag: null,
+      contextMode: "standard",
+      worktreeId: null,
+      worktreePath: null,
+      branchName: null,
+      provider: "gemini-acp",
+      model: "gemini-2.5-pro",
+      effort: "medium",
+      contextWindowTokens: 1_000_000,
+      lastTurnInputTokens: 200_000,
+      lastTurnContextTokens: 80_000,
+      peakContextTokens: 80_000,
+      nativeSessionRef: null,
+      generation: 1,
+      status: "idle",
+      turnCount: 2,
+      stepCount: 8,
+      totalInputTokens: 200_000,
+      totalCachedTokens: 150_000,
+      totalOutputTokens: 4_000,
+      continuityBrief: "## 当前目标\nContinue",
+      rolledOverTo: null,
+      archived: false,
+      pinned: false,
+      firstUserPreview: null,
+      lastMessagePreview: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(sess.edgeKind).toBe("rollover");
+    expect(sess.logicalLaneId).toBe("sess_gen1");
+    expect(sess.peakContextTokens).toBe(80_000);
+
+    // 6. TaskTraceResponseSchema & RolloverChainResponseSchema
+    const trace = TaskTraceResponseSchema.parse({
+      rootSessionId: "sess_root",
+      workstreamId: "ws_1",
+      generatedAt: now,
+      summary: {
+        botCount: 2,
+        sessionCount: 3,
+        delegationCount: 2,
+        rolloverCount: 1,
+        stepCount: 14,
+        llmMs: 12_000,
+        toolMs: 8_000,
+        approvalWaitMs: 35_000,
+        tokens: q,
+      },
+      bots: [
+        {
+          botId: "bot_coord",
+          name: "coordinator",
+          slug: "coordinator",
+          nodeId: "node-primary",
+          nodeName: "Primary Node",
+          status: "idle",
+          sessionCount: 2,
+          rolloverCount: 1,
+          stepCount: 10,
+          llmMs: 8_000,
+          toolMs: 5_000,
+          approvalWaitMs: 0,
+          peakContextTokens: 80_000,
+          contextWindowTokens: 272_000,
+          tokens: q,
+          sessions: [
+            {
+              sessionId: "sess_root",
+              botId: "bot_coord",
+              nodeId: "node-primary",
+              parentSessionId: null,
+              rootSessionId: "sess_root",
+              logicalLaneId: "sess_root",
+              edgeKind: "root",
+              generationIndex: 1,
+              title: "Root task",
+              status: "closed",
+              provider: "codex-acp",
+              model: "gpt-5.4",
+              turnCount: 3,
+              stepCount: 10,
+              peakContextTokens: 220_000,
+              contextWindowTokens: 272_000,
+              rolledOverTo: "sess_root_g2",
+              rolloverReason: "Context window ratio 80.9% >= 80%",
+              continuityBrief: "## 当前目标\nShip feature",
+              tokens: q,
+              llmMs: 8_000,
+              toolMs: 5_000,
+              approvalWaitMs: 0,
+              createdAt: now - 60_000,
+              updatedAt: now - 30_000,
+              closedAt: now - 30_000,
+            },
+          ],
+        },
+      ],
+      edges: [
+        {
+          fromBotId: "bot_coord",
+          toBotId: "bot_worker",
+          kind: "delegation",
+          roundCount: 2,
+          reportCount: 2,
+          rounds: [
+            {
+              roundIndex: 1,
+              sessionId: "sess_child_1",
+              fromSessionId: "sess_root",
+              title: "Initial build",
+              isContinuation: false,
+              createdAt: now - 50_000,
+              status: "idle",
+            },
+            {
+              roundIndex: 2,
+              sessionId: "sess_child_1",
+              fromSessionId: "sess_root",
+              title: "Follow-up fix",
+              isContinuation: true,
+              createdAt: now - 20_000,
+              status: "idle",
+            },
+          ],
+        },
+      ],
+      anomalies: [
+        {
+          code: "L2_APPROVAL_WAIT",
+          sessionId: "sess_child_1",
+          botId: "bot_worker",
+          waitMs: 35_000,
+        },
+      ],
+    });
+    expect(trace.edges[0]?.rounds[1]?.isContinuation).toBe(true);
+    expect(trace.anomalies[0]?.code).toBe("L2_APPROVAL_WAIT");
+
+    const chain = RolloverChainResponseSchema.parse({
+      logicalLaneId: "sess_root",
+      currentSessionId: "sess_root",
+      latestSessionId: "sess_root_g2",
+      rolloverCount: 1,
+      generations: [
+        {
+          generationIndex: 1,
+          sessionId: "sess_root",
+          botId: "bot_coord",
+          nodeId: "node-primary",
+          edgeKind: "root",
+          title: "Root task",
+          status: "closed",
+          provider: "codex-acp",
+          model: "gpt-5.4",
+          turnCount: 3,
+          stepCount: 10,
+          tokens: q,
+          peakContextTokens: 220_000,
+          contextWindowTokens: 272_000,
+          rolledOverTo: "sess_root_g2",
+          rolloverReason: "Context window ratio 80.9% >= 80%",
+          continuityBrief: "## 当前目标\nShip feature",
+          createdAt: now - 60_000,
+          updatedAt: now - 30_000,
+          closedAt: now - 30_000,
+        },
+      ],
+    });
+    expect(chain.rolloverCount).toBe(1);
+
+    // 7. Extended ObservatoryOverviewSchema with range, dailyUsage, byBot, recentRuns, toolLatencyByCategory
+    const fullObs = ObservatoryOverviewSchema.parse({
+      generatedAt: now,
+      filters: { range: "7d", rangeHours: 168 },
+      tokens: {
+        totalInput: 1_000_000,
+        totalCached: 900_000,
+        totalOutput: 20_000,
+        cacheHitRatio: 0.9,
+        uncachedInput: 100_000,
+        weightedCostUnits: 270_000,
+      },
+      sessions: { total: 3, byStatus: { idle: 2, closed: 1 } },
+      jobs: { total: 4, byState: { succeeded: 4 } },
+      drafts: { proposed: 0, applied: 0, rejected: 0 },
+      toolStats: [],
+      nodes: [],
+      dailyUsage: [
+        {
+          date: "2026-12-24",
+          uncachedInput: 100_000,
+          cachedInput: 900_000,
+          output: 20_000,
+          grossInput: 1_000_000,
+          steps: 14,
+          sessions: 3,
+        },
+      ],
+      byBot: [
+        {
+          botId: "bot_coord",
+          name: "coordinator",
+          slug: "coordinator",
+          sessionCount: 2,
+          uncachedInput: 60_000,
+          cachedInput: 540_000,
+          output: 12_000,
+          grossInput: 600_000,
+          cacheHitRatio: 0.9,
+          weightedCostUnits: 162_000,
+        },
+      ],
+      recentRuns: [
+        {
+          rootSessionId: "sess_root",
+          latestSessionId: "sess_root_g2",
+          title: "Root task",
+          status: "idle",
+          bots: [
+            { botId: "bot_coord", name: "coordinator" },
+            { botId: "bot_worker", name: "worker" },
+          ],
+          sessionCount: 3,
+          delegationCount: 1,
+          rolloverCount: 1,
+          stepCount: 14,
+          uncachedInput: 100_000,
+          cachedInput: 900_000,
+          output: 20_000,
+          cacheHitRatio: 0.9,
+          hasDelegation: true,
+          hasRollover: true,
+          isAbnormal: false,
+          startedAt: now - 60_000,
+          updatedAt: now,
+        },
+      ],
+      toolLatencyByCategory: [
+        { category: "shell", calls: 10, p50Ms: 120, p95Ms: 850, avgMs: 240, errorRate: 0.1 },
+        { category: "approval_wait", calls: 1, p50Ms: 35_000, p95Ms: 35_000, avgMs: 35_000, errorRate: 0 },
+      ],
+    });
+    expect(fullObs.filters?.range).toBe("7d");
+    expect(fullObs.toolLatencyByCategory[1]?.category).toBe("approval_wait");
+  });
+
+  it("v0.7.2 pre-merge polish: enforces PlanEntry/PlanSnapshot/PlanUpdate length caps and NodeRecord.offlineDismissedAt", () => {
+    const now = Date.now();
+
+    // Exact max boundary values succeed
+    const maxEntry = PlanEntrySchema.parse({
+      content: "c".repeat(512),
+      status: "in_progress",
+      activeForm: "a".repeat(256),
+    });
+    expect(maxEntry.content).toHaveLength(512);
+    expect(maxEntry.activeForm).toHaveLength(256);
+
+    const maxSnap = SessionPlanSnapshotSchema.parse({
+      planId: "p".repeat(128),
+      entries: [maxEntry],
+      turnIndex: 0,
+      updatedAt: now,
+    });
+    expect(maxSnap.planId).toHaveLength(128);
+
+    const maxEvt = CanonicalTurnEventSchema.parse({
+      type: "plan_update",
+      planId: "p".repeat(128),
+      entries: [maxEntry],
+    });
+    expect(maxEvt.type).toBe("plan_update");
+
+    // Exceeding bounds fails cleanly
+    expect(() => PlanEntrySchema.parse({ content: "c".repeat(513), status: "pending" })).toThrow();
+    expect(() =>
+      PlanEntrySchema.parse({ content: "ok", status: "pending", activeForm: "a".repeat(257) }),
+    ).toThrow();
+    expect(() =>
+      SessionPlanSnapshotSchema.parse({
+        planId: "p".repeat(129),
+        entries: [{ content: "ok", status: "pending" }],
+        turnIndex: 0,
+        updatedAt: now,
+      }),
+    ).toThrow();
+    expect(() =>
+      CanonicalTurnEventSchema.parse({
+        type: "plan_update",
+        planId: "p".repeat(129),
+        entries: [{ content: "ok", status: "pending" }],
+      }),
+    ).toThrow();
+
+    // NodeRecordSchema.offlineDismissedAt accepts positive int, null, or omitted
+    const dismissedNode = NodeRecordSchema.parse({
+      id: "node-offline-1",
+      name: "Backup Node",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pk",
+      status: "offline",
+      capabilities: {},
+      lastHeartbeat: now - 60_000,
+      offlineDismissedAt: now,
+    });
+    expect(dismissedNode.offlineDismissedAt).toBe(now);
+
+    const nullDismissedNode = NodeRecordSchema.parse({
+      id: "node-online-1",
+      name: "Primary Node",
+      platform: "darwin",
+      arch: "arm64",
+      publicKey: "pk",
+      status: "online",
+      capabilities: {},
+      lastHeartbeat: now,
+      offlineDismissedAt: null,
+    });
+    expect(nullDismissedNode.offlineDismissedAt).toBeNull();
   });
 });

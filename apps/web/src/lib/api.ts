@@ -1,4 +1,5 @@
 import { classifyHubNetwork } from "./platform.js";
+import { formatRelativeTime as formatRelativeTimeCore, sanitizeSessionTitle } from "./rollover-chains.js";
 
 export type ThemePreference = "light" | "dark" | "system";
 export type ResolvedTheme = "light" | "dark";
@@ -10,7 +11,11 @@ export interface NodeSummary {
   arch: string;
   status: string;
   lastHeartbeat: number;
+  offlineDismissedAt?: number | null;
   allowedRoots?: string[];
+  cpuLoadPct?: number | null;
+  memoryUsedMb?: number | null;
+  agentVersion?: string | null;
   capabilities: {
     acpProviders: string[];
     herdrCore: boolean;
@@ -19,6 +24,8 @@ export interface NodeSummary {
     cow: string;
   };
 }
+
+export type NodeRecord = NodeSummary;
 
 export interface BotSummary {
   id: string;
@@ -43,12 +50,37 @@ export interface BotSummary {
 
 export type SessionContextMode = "standard" | "minimal";
 
+export type PlanEntryStatus = "pending" | "in_progress" | "completed";
+export type PlanEntryPriority = "high" | "medium" | "low";
+
+export interface PlanEntry {
+  content: string;
+  status: PlanEntryStatus;
+  priority?: PlanEntryPriority;
+  activeForm?: string;
+}
+
+export type SessionPlanSource = "acp" | "tool";
+
+export interface SessionPlanSnapshot {
+  planId?: string;
+  entries: PlanEntry[];
+  markdown?: string;
+  source?: SessionPlanSource;
+  turnIndex: number;
+  updatedAt: number;
+}
+
+export type SessionEdgeKind = "root" | "delegation" | "rollover";
+
 export interface SessionSummary {
   id: string;
   botId: string;
   nodeId: string;
   parentSessionId?: string | null;
   rootSessionId?: string;
+  edgeKind?: SessionEdgeKind;
+  logicalLaneId?: string | null;
   delegationDepth?: number;
   title?: string | null;
   archived?: boolean;
@@ -66,6 +98,12 @@ export interface SessionSummary {
   provider: string;
   model: string;
   effort: string;
+  contextWindowTokens?: number;
+  lastTurnInputTokens?: number;
+  lastTurnContextTokens?: number | null;
+  peakContextTokens?: number;
+  rolledOverTo?: string | null;
+  latestPlan?: SessionPlanSnapshot | null;
   generation: number;
   status: string;
   turnCount: number;
@@ -119,12 +157,22 @@ export interface WorktreeStatus {
 }
 
 export type WorkstreamStatus = "active" | "archived";
+export type WorkstreamPhase = "planning" | "in_progress" | "verifying" | "ready_to_archive";
+export type WorkstreamSearchMatchSource = "title" | "brief" | "doc" | "closure";
 export type WorktreeRecordStatus = "active" | "archived" | "cleaned";
+
+export const WORKSTREAM_PHASE_LABELS: Record<WorkstreamPhase, string> = {
+  planning: "规划中",
+  in_progress: "进行中",
+  verifying: "联调验收中",
+  ready_to_archive: "待归档",
+};
 
 export interface WorkstreamRecord {
   id: string;
   title: string;
   status: WorkstreamStatus;
+  phase?: WorkstreamPhase;
   coordinatorBotId?: string | null;
   briefMd: string;
   closureSummary?: string | null;
@@ -206,18 +254,71 @@ export interface WorkstreamSearchHit {
   workstreamId: string;
   title: string;
   status: WorkstreamStatus;
+  phase?: WorkstreamPhase;
   briefMd: string;
   closureSummary?: string | null;
   snippet?: string;
+  matchSource?: WorkstreamSearchMatchSource;
+  matchDocSlug?: string;
+  matchDocTitle?: string;
   archivedAt?: number | null;
   updatedAt: number;
+}
+
+export interface WorkstreamClosureDraftCandidate {
+  title: string;
+  summary?: string;
+  contentMd: string;
+  targetScope?: "bot" | "global";
+  kind?: "skill" | "invariant";
+}
+
+export interface GenerateWorkstreamClosureSummaryResponse {
+  workstreamId?: string;
+  closureSummary: string;
+  suggestedDrafts?: WorkstreamClosureDraftCandidate[];
+  mode?: "deterministic" | "bot" | string;
+  usedBotCoordinator?: boolean;
+  fallbackReason?: string | null;
+  note?: string | null;
+  generatedAt?: number;
+}
+
+export interface BindSessionToWorkstreamResponse {
+  ok?: boolean;
+  workstreamId?: string;
+  updatedSessionIds: string[];
 }
 
 export interface WorktreeLiveDiffResponse {
   diff: string;
   mode: "working_tree" | "staged" | "vs_base";
   baseRef?: string;
+  mergeBaseOid?: string;
   truncated?: boolean;
+}
+
+export type WorktreeLiveDiffResult = WorktreeLiveDiffResponse;
+
+export interface RepoFileEntry {
+  name: string;
+  path: string;
+  kind: "dir" | "file";
+  size?: number;
+}
+
+export interface RepoDirListing {
+  relPath: string;
+  entries: RepoFileEntry[];
+  truncated: boolean;
+}
+
+export interface RepoFileContent {
+  path: string;
+  size: number;
+  binary: boolean;
+  truncated: boolean;
+  content: string;
 }
 
 export interface GitRepoCandidate {
@@ -241,7 +342,12 @@ export interface ProviderCatalogEntry {
 }
 
 export interface LatestUpdateFeedResponse {
-  version: string;
+  version?: string;
+  available?: boolean;
+  checkFailed?: boolean;
+  reason?: string;
+  currentVersion?: string;
+  latestVersion?: string | null;
   notes?: string;
   pub_date?: string;
   platforms?: Record<string, unknown>;
@@ -290,6 +396,11 @@ export interface DurableEventRecord {
   createdAt: number;
 }
 
+export interface SessionEventsResponse {
+  events: DurableEventRecord[];
+  hasMore?: boolean;
+}
+
 export interface SkillDraftRecord {
   id: string;
   kind: "skill" | "invariant" | "bot_blueprint";
@@ -313,11 +424,15 @@ export interface PendingApprovalRecord {
   toolName: string;
   summary: string;
   commandPreview?: string;
+  matchedRule?: string;
+  matchedSnippet?: string;
   level: string;
   source?: string;
   rawInput?: unknown;
   createdAt: number;
 }
+
+export type ApprovalRecord = PendingApprovalRecord;
 
 export interface FailedJobRecord {
   jobId: string;
@@ -423,25 +538,279 @@ export interface UploadedArtifactRef {
   downloadUrl?: string;
 }
 
+export type ToolCategory =
+  | "shell"
+  | "file_read"
+  | "file_edit"
+  | "mcp"
+  | "delegate"
+  | "browser"
+  | "other";
+
+export type ObservatoryLatencyCategory = ToolCategory | "approval_wait";
+
+export type ObservatoryRange = "today" | "24h" | "7d" | "30d" | "all";
+export type ObservatoryRangePreset = ObservatoryRange;
+
+export interface TokenQuadrant {
+  grossInput: number;
+  cachedInput: number;
+  uncachedInput: number;
+  output: number;
+  weightedCostUnits: number;
+}
+
+export interface LiveStepUsage {
+  sessionId: string;
+  rootSessionId?: string;
+  inputTokens: number;
+  cachedTokens: number;
+  uncachedInputTokens: number;
+  outputTokens: number;
+  currentContextTokens: number;
+  turnIndex?: number;
+  stepIndex?: number;
+  updatedAt: number;
+}
+
+export interface TaskTraceSession {
+  sessionId: string;
+  botId: string;
+  nodeId: string;
+  parentSessionId: string | null;
+  rootSessionId: string;
+  logicalLaneId: string;
+  edgeKind: SessionEdgeKind;
+  generationIndex: number;
+  title: string | null;
+  stageTag?: string | null;
+  status: string;
+  provider: string;
+  model: string;
+  turnCount: number;
+  stepCount: number;
+  peakContextTokens: number;
+  contextWindowTokens: number;
+  rolledOverTo: string | null;
+  rolloverReason?: string | null;
+  continuityBrief?: string | null;
+  tokens: TokenQuadrant;
+  persistedTokens?: TokenQuadrant;
+  liveTokens?: TokenQuadrant;
+  llmMs: number;
+  toolMs: number;
+  approvalWaitMs: number;
+  hasLiveUsage?: boolean;
+  createdAt: number;
+  updatedAt: number;
+  closedAt?: number | null;
+}
+
+export interface TaskTraceBot {
+  botId: string;
+  name: string;
+  slug?: string;
+  nodeId: string;
+  nodeName?: string;
+  status: string;
+  sessionCount: number;
+  rolloverCount: number;
+  stepCount: number;
+  llmMs: number;
+  toolMs: number;
+  approvalWaitMs: number;
+  peakContextTokens: number;
+  contextWindowTokens: number;
+  tokens: TokenQuadrant;
+  sessions: TaskTraceSession[];
+}
+
+export interface TaskTraceEdgeRound {
+  roundIndex: number;
+  sessionId: string;
+  fromSessionId: string;
+  title: string | null;
+  isContinuation: boolean;
+  createdAt: number;
+  status: string;
+}
+
+export interface TaskTraceEdge {
+  fromBotId: string;
+  toBotId: string;
+  kind: "delegation";
+  roundCount: number;
+  reportCount: number;
+  rounds: TaskTraceEdgeRound[];
+}
+
+export type TaskTraceAnomalyCode =
+  | "L2_APPROVAL_WAIT"
+  | "HIGH_ROLLOVER"
+  | "LONG_TOOL_RUN"
+  | "SESSION_ERROR";
+
+export interface TaskTraceAnomaly {
+  code: TaskTraceAnomalyCode;
+  sessionId: string;
+  botId: string;
+  waitMs?: number;
+  durationMs?: number;
+  rolloverCount?: number;
+  toolCategory?: ToolCategory;
+  message?: string;
+  timestamp?: number;
+}
+
+export interface TaskTraceSummary {
+  botCount: number;
+  sessionCount: number;
+  delegationCount: number;
+  rolloverCount: number;
+  stepCount: number;
+  llmMs: number;
+  toolMs: number;
+  approvalWaitMs: number;
+  tokens: TokenQuadrant;
+}
+
+export interface TaskTraceResponse {
+  rootSessionId: string;
+  workstreamId?: string;
+  rootSessionIds?: string[];
+  generatedAt: number;
+  summary: TaskTraceSummary;
+  bots: TaskTraceBot[];
+  edges: TaskTraceEdge[];
+  anomalies: TaskTraceAnomaly[];
+}
+
+export interface RolloverChainGeneration {
+  generationIndex: number;
+  sessionId: string;
+  botId: string;
+  nodeId: string;
+  edgeKind: SessionEdgeKind;
+  title: string | null;
+  status: string;
+  provider: string;
+  model: string;
+  turnCount: number;
+  stepCount: number;
+  tokens: TokenQuadrant;
+  peakContextTokens: number;
+  contextWindowTokens: number;
+  rolledOverTo: string | null;
+  rolloverReason: string | null;
+  continuityBrief: string | null;
+  createdAt: number;
+  updatedAt: number;
+  closedAt: number | null;
+}
+
+export interface RolloverChainResponse {
+  logicalLaneId: string;
+  currentSessionId: string;
+  latestSessionId: string;
+  rolloverCount: number;
+  generations: RolloverChainGeneration[];
+}
+
+export interface ObservatoryDailyUsage {
+  date: string;
+  uncachedInput: number;
+  cachedInput: number;
+  output: number;
+  grossInput: number;
+  steps: number;
+  sessions: number;
+}
+
+export interface ObservatoryBotUsage {
+  botId: string;
+  name: string;
+  slug: string;
+  sessionCount: number;
+  uncachedInput: number;
+  cachedInput: number;
+  output: number;
+  grossInput: number;
+  cacheHitRatio: number;
+  weightedCostUnits: number;
+}
+
+export interface ObservatoryRecentRunBot {
+  botId: string;
+  name: string;
+}
+
+export interface ObservatoryRecentRun {
+  rootSessionId: string;
+  latestSessionId: string;
+  title: string | null;
+  status: string;
+  bots: ObservatoryRecentRunBot[];
+  sessionCount: number;
+  delegationCount: number;
+  rolloverCount: number;
+  stepCount: number;
+  uncachedInput: number;
+  cachedInput: number;
+  output: number;
+  cacheHitRatio: number;
+  hasDelegation: boolean;
+  hasRollover: boolean;
+  isAbnormal: boolean;
+  startedAt: number;
+  updatedAt: number;
+}
+
+export interface ObservatoryCategoryLatency {
+  category: ObservatoryLatencyCategory;
+  calls: number;
+  p50Ms: number;
+  p95Ms: number;
+  avgMs: number;
+  errorRate: number;
+}
+
+export interface ObservatoryQueryFilter {
+  range?: ObservatoryRange;
+  rangeHours?: number;
+  botId?: string;
+}
+
 export interface ObservatoryOverview {
   generatedAt: number;
+  filters?: {
+    range?: ObservatoryRange;
+    rangeHours?: number;
+    botId?: string;
+  };
   tokens: {
     totalInput: number;
     totalCached: number;
     totalOutput: number;
     cacheHitRatio: number;
+    uncachedInput?: number;
+    weightedCostUnits?: number;
   };
   sessions: { total: number; byStatus: Record<string, number> };
   jobs: { total: number; byState: Record<string, number> };
   drafts: { proposed: number; applied: number; rejected: number };
   toolStats: Array<{
     toolName: string;
+    category?: string;
     calls: number;
     errors: number;
     avgDurationMs: number;
     maxDurationMs: number;
   }>;
   nodes: NodeSummary[];
+  dailyUsage?: ObservatoryDailyUsage[];
+  byBot?: ObservatoryBotUsage[];
+  recentRuns?: ObservatoryRecentRun[];
+  toolLatencyByCategory?: ObservatoryCategoryLatency[];
 }
 
 export interface DiffLine {
@@ -983,23 +1352,25 @@ export function getSessionDisplayTitle(
   session: Pick<SessionSummary, "id" | "title" | "firstUserPreview" | "branchName" | "turnCount">,
   botName?: string,
 ): string {
-  const title = session.title?.trim();
-  if (title) return title;
-  const preview = session.firstUserPreview?.trim();
-  if (preview) {
-    return preview.length > 42 ? `${preview.slice(0, 42)}…` : preview;
+  const rawTitle = session.title?.trim();
+  if (rawTitle) {
+    const cleaned = sanitizeSessionTitle(rawTitle);
+    if (cleaned) return cleaned;
+  }
+  const rawPreview = session.firstUserPreview?.trim();
+  if (rawPreview) {
+    const cleaned = sanitizeSessionTitle(rawPreview);
+    if (cleaned) {
+      return cleaned.length > 42 ? `${cleaned.slice(0, 42)}…` : cleaned;
+    }
   }
   if (session.branchName?.trim()) return session.branchName.trim();
   if (session.turnCount === 0) return botName ? `${botName} · 新对话` : "新对话";
   return botName ? `${botName} · ${session.id.slice(0, 8)}` : session.id.slice(0, 12);
 }
 
-export function formatRelativeTime(ts: number): string {
-  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 45) return "刚刚";
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
-  return `${Math.floor(diffSec / 86400)} 天前`;
+export function formatRelativeTime(ts: number, now?: number): string {
+  return formatRelativeTimeCore(ts, now);
 }
 
 export function formatCompactNumber(n: number): string {
@@ -1249,5 +1620,239 @@ export function formatDraftReviewFeedback(params: {
     message: "提案已批准并提交知识仓 Git",
   };
 }
+
+// =========================================================================
+// v0.7.2 Typed Hub REST Client Helpers
+// =========================================================================
+
+export async function fetchSessionEvents(
+  hubUrl: string,
+  sessionId: string,
+  opts?: { tail?: number; beforeSeq?: number; signal?: AbortSignal },
+): Promise<SessionEventsResponse> {
+  const qs = new URLSearchParams();
+  if (typeof opts?.tail === "number" && Number.isFinite(opts.tail) && opts.tail > 0) {
+    qs.set("tail", String(Math.floor(opts.tail)));
+  }
+  if (typeof opts?.beforeSeq === "number" && Number.isFinite(opts.beforeSeq) && opts.beforeSeq > 0) {
+    qs.set("beforeSeq", String(Math.floor(opts.beforeSeq)));
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<SessionEventsResponse>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/events${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function fetchRepoTree(
+  hubUrl: string,
+  nodeId: string,
+  cwd: string,
+  path?: string,
+  opts?: { maxEntries?: number; signal?: AbortSignal },
+): Promise<RepoDirListing> {
+  const qs = new URLSearchParams();
+  qs.set("cwd", cwd);
+  if (path && path.trim()) {
+    qs.set("path", path.trim());
+  }
+  if (typeof opts?.maxEntries === "number" && Number.isFinite(opts.maxEntries) && opts.maxEntries > 0) {
+    qs.set("maxEntries", String(Math.floor(opts.maxEntries)));
+  }
+  return await hubFetch<RepoDirListing>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/files/tree?${qs.toString()}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function fetchRepoFile(
+  hubUrl: string,
+  nodeId: string,
+  cwd: string,
+  path: string,
+  opts?: { maxBytes?: number; signal?: AbortSignal },
+): Promise<RepoFileContent> {
+  const qs = new URLSearchParams();
+  qs.set("cwd", cwd);
+  qs.set("path", path);
+  if (typeof opts?.maxBytes === "number" && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0) {
+    qs.set("maxBytes", String(Math.floor(opts.maxBytes)));
+  }
+  return await hubFetch<RepoFileContent>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/files/content?${qs.toString()}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function deleteNode(
+  hubUrl: string,
+  nodeId: string,
+  force?: boolean,
+): Promise<{ ok?: boolean; deleted?: boolean; nodeId?: string }> {
+  const suffix = force ? "?force=true" : "";
+  return await hubFetch<{ ok?: boolean; deleted?: boolean; nodeId?: string }>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}${suffix}`,
+    { method: "DELETE" },
+  );
+}
+
+export async function dismissFailedJob(
+  hubUrl: string,
+  jobId: string,
+): Promise<{ ok?: boolean; dismissed?: boolean; jobId?: string }> {
+  return await hubFetch<{ ok?: boolean; dismissed?: boolean; jobId?: string }>(
+    hubUrl,
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/dismiss`,
+    { method: "POST" },
+  );
+}
+
+export async function dismissFailedJobs(
+  hubUrl: string,
+  jobIds?: string[],
+): Promise<{ ok?: boolean; dismissedCount?: number }> {
+  return await hubFetch<{ ok?: boolean; dismissedCount?: number }>(
+    hubUrl,
+    "/api/v1/jobs/dismiss-failed",
+    {
+      method: "POST",
+      body: JSON.stringify(Array.isArray(jobIds) ? { jobIds } : {}),
+    },
+  );
+}
+
+export async function dismissOfflineNode(
+  hubUrl: string,
+  nodeId: string,
+): Promise<{ ok?: boolean; nodeId?: string; dismissedAt?: number }> {
+  return await hubFetch<{ ok?: boolean; nodeId?: string; dismissedAt?: number }>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/dismiss-offline`,
+    { method: "POST" },
+  );
+}
+
+export async function generateWorkstreamClosureSummary(
+  hubUrl: string,
+  workstreamId: string,
+  opts?: { mode?: "auto" | "bot" | "deterministic" },
+): Promise<GenerateWorkstreamClosureSummaryResponse> {
+  return await hubFetch<GenerateWorkstreamClosureSummaryResponse>(
+    hubUrl,
+    `/api/v1/workstreams/${encodeURIComponent(workstreamId)}/generate-closure-summary`,
+    {
+      method: "POST",
+      body: JSON.stringify(opts ?? {}),
+    },
+  );
+}
+
+export async function bindSessionToWorkstream(
+  hubUrl: string,
+  workstreamId: string,
+  sessionId: string,
+  includeSubtree?: boolean,
+): Promise<BindSessionToWorkstreamResponse> {
+  return await hubFetch<BindSessionToWorkstreamResponse>(
+    hubUrl,
+    `/api/v1/workstreams/${encodeURIComponent(workstreamId)}/sessions/bind`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        sessionId,
+        ...(includeSubtree !== undefined ? { includeSubtree } : {}),
+      }),
+    },
+  );
+}
+
+export async function fetchTaskTrace(
+  hubUrl: string,
+  rootSessionId: string,
+  opts?: { signal?: AbortSignal },
+): Promise<TaskTraceResponse> {
+  return await hubFetch<TaskTraceResponse>(
+    hubUrl,
+    `/api/v1/traces/${encodeURIComponent(rootSessionId)}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function fetchWorkstreamTrace(
+  hubUrl: string,
+  workstreamId: string,
+  opts?: { signal?: AbortSignal },
+): Promise<TaskTraceResponse> {
+  return await hubFetch<TaskTraceResponse>(
+    hubUrl,
+    `/api/v1/workstreams/${encodeURIComponent(workstreamId)}/trace`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function fetchSessionRolloverChain(
+  hubUrl: string,
+  sessionId: string,
+  opts?: { signal?: AbortSignal },
+): Promise<RolloverChainResponse> {
+  return await hubFetch<RolloverChainResponse>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/rollover-chain`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function fetchObservatory(
+  hubUrl: string,
+  opts?: {
+    range?: ObservatoryRange;
+    rangeHours?: number;
+    botId?: string;
+    signal?: AbortSignal;
+  },
+): Promise<ObservatoryOverview> {
+  const qs = new URLSearchParams();
+  if (opts?.range && opts.range !== "all") {
+    qs.set("range", opts.range);
+  }
+  if (typeof opts?.rangeHours === "number" && Number.isFinite(opts.rangeHours) && opts.rangeHours > 0) {
+    qs.set("rangeHours", String(opts.rangeHours));
+  }
+  if (opts?.botId && opts.botId.trim()) {
+    qs.set("botId", opts.botId.trim());
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<ObservatoryOverview>(
+    hubUrl,
+    `/api/v1/observatory${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function fetchLatestUpdate(
+  hubUrl: string,
+  endpoint?: string | null,
+  opts?: { force?: boolean; signal?: AbortSignal },
+): Promise<LatestUpdateFeedResponse> {
+  const qs = new URLSearchParams();
+  if (opts?.force) {
+    qs.set("force", "1");
+  }
+  if (endpoint && endpoint.trim()) {
+    qs.set("endpoint", endpoint.trim());
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<LatestUpdateFeedResponse>(
+    hubUrl,
+    `/api/v1/updates/latest${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+
 
 

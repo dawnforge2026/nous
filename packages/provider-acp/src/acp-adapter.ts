@@ -8,15 +8,22 @@ import {
   prepareSandboxedCommand,
   type SandboxSpec,
 } from "@nous/node-runtimes";
-import type {
-  AcpPermissionPolicy,
-  ApprovalDecision,
-  ArtifactRef,
-  CanonicalTurnEvent,
-  EffortLevel,
-  McpServerConfig,
-  PermissionLevel,
-  ProviderCapabilities,
+import {
+  classifyToolCategory,
+  type AcpPermissionPolicy,
+  type ApprovalDecision,
+  type ArtifactRef,
+  type CanonicalTurnEvent,
+  type EffortLevel,
+  type McpServerConfig,
+  type PermissionLevel,
+  type PlanEntry,
+  type PlanEntryPriority,
+  type PlanEntryStatus,
+  type PlanUpdateEvent,
+  type ProviderCapabilities,
+  type StepUsageEvent,
+  type ToolCategory,
 } from "@nous/protocol";
 import { sanitizeAgentEnv } from "./env-sanitizer.js";
 
@@ -36,6 +43,8 @@ export interface AcpServerLaunchConfig {
    * NEVER injected into shared or `L0` processes.
    */
   cliBypassArgs?: string[];
+  /** Optional hint that this ACP provider emits cumulative running-total `usage_update` payloads. */
+  explicitCumulative?: boolean;
   /** Codex cold-start takes 10-15s; Phase 0 locked default >= 35s. */
   initializeTimeoutMs?: number;
   /** Idle timeout before a warm pooled ACP child process is evicted (default 5 min). */
@@ -81,6 +90,8 @@ export interface AcpUsageMetrics {
   uncachedInputTokens?: number;
   cachedTokens: number;
   outputTokens: number;
+  /** Peak single-call context occupancy tokens observed during the turn (never cumulative multi-step sum). */
+  peakContextTokens?: number;
 }
 
 export interface AcpTurnResult {
@@ -107,7 +118,16 @@ interface ActiveTurnContext {
   onApprovalRequest?: (req: AcpApprovalPrompt) => Promise<ApprovalDecision>;
   textChunks: string[];
   toolStartTimes: Map<string, number>;
+  toolNamesByCallId: Map<string, { name?: string; title?: string; toolCategory?: ToolCategory }>;
+  lastToolPlanSignatureByCallId: Map<string, string>;
+  hasNativePlan: boolean;
+  usageUpdates: AcpUsageMetrics[];
   lastUsageUpdate: AcpUsageMetrics | null;
+  peakContextTokens: number | null;
+  stepUsageCount: number;
+  roundToolCallIds: Set<string>;
+  explicitCumulative: boolean;
+  priorRoundUsage: AcpUsageMetrics | null;
   queuedSteers: string[];
 }
 
@@ -292,32 +312,47 @@ export function mergeCliBypassArgs(...lists: Array<readonly string[] | undefined
 }
 
 /**
- * Strips all single-token, `=value`, and 2-token paired CLI permission/sandbox bypass flags from `args`,
- * preserving non-bypass flags verbatim. Extracted bypass flags are only re-attached by
- * `resolveEffectiveSpawnArgs` inside isolated non-`L0` `bypass` pools.
+ * Strips all single-token, `=value`, and 2-token paired CLI permission/sandbox bypass flags from `args`
+ * using a bounded fixed-point loop so adversarial interleaved/nested sequences
+ * (e.g. `["--permission-mode", "--yolo", "bypassPermissions"]`) cannot collapse into a surviving
+ * bypass flag after a single pass. Preserves non-bypass flags verbatim. Extracted bypass flags are
+ * only re-attached by `resolveEffectiveSpawnArgs` inside isolated non-`L0` `bypass` pools.
  */
 export function stripCliBypassFlags(args: readonly string[]): {
   cleanArgs: string[];
   extractedBypassArgs: string[];
 } {
-  const cleanArgs: string[] = [];
+  let current = [...args];
   const rawBypassArgs: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
-    if (isSingleBypassArg(arg) || isPairedBypassEqualsArg(arg)) {
-      rawBypassArgs.push(arg);
-      continue;
+  const maxPasses = Math.min(64, Math.max(8, current.length));
+
+  for (let pass = 0; pass < maxPasses; pass++) {
+    const nextClean: string[] = [];
+    let changed = false;
+
+    for (let i = 0; i < current.length; i++) {
+      const arg = current[i]!;
+      if (isSingleBypassArg(arg) || isPairedBypassEqualsArg(arg)) {
+        rawBypassArgs.push(arg);
+        changed = true;
+        continue;
+      }
+      const next = current[i + 1];
+      if (isPairedBypassPair(arg, next)) {
+        rawBypassArgs.push(arg, next!);
+        i += 1;
+        changed = true;
+        continue;
+      }
+      nextClean.push(arg);
     }
-    const next = args[i + 1];
-    if (isPairedBypassPair(arg, next)) {
-      rawBypassArgs.push(arg, next!);
-      i += 1;
-      continue;
-    }
-    cleanArgs.push(arg);
+
+    current = nextClean;
+    if (!changed) break;
   }
+
   return {
-    cleanArgs,
+    cleanArgs: current,
     extractedBypassArgs: mergeCliBypassArgs(rawBypassArgs),
   };
 }
@@ -407,12 +442,25 @@ function readNum(obj: Record<string, unknown>, keys: string[]): number | null {
   return null;
 }
 
+const EXPLICIT_PEAK_CONTEXT_KEYS = [
+  "peakContextTokens",
+  "peak_context_tokens",
+  "contextTokens",
+  "context_tokens",
+  "lastCallContextTokens",
+  "last_call_context_tokens",
+  "currentContextTokens",
+  "current_context_tokens",
+  "used",
+];
+
 /**
  * Normalizes provider-specific ACP token usage payloads across `agy-acp` (Gemini), `codex-acp` (OpenAI),
  * and `claude-acp` (Anthropic) into canonical Nous semantics where:
  * - `inputTokens` = total input tokens (inclusive of cached read tokens, always `>= cachedTokens`)
  * - `uncachedInputTokens` = non-cached incremental input tokens
  * - `cachedTokens` = cache read tokens (`cacheHitRatio = cachedTokens / inputTokens` is exact across all providers)
+ * - `peakContextTokens` = optional explicit single-call context occupancy when reported (`used` / `contextTokens` / `peakContextTokens`)
  */
 export function normalizeAcpUsage(raw: unknown, providerId?: string): AcpUsageMetrics | null {
   if (!raw || typeof raw !== "object") return null;
@@ -434,6 +482,7 @@ export function normalizeAcpUsage(raw: unknown, providerId?: string): AcpUsageMe
     readNum(u, ["cachedWriteTokens", "cached_write_tokens", "cache_creation_input_tokens"]) ?? 0;
   const thoughtRaw = readNum(u, ["thoughtTokens", "thought_tokens", "reasoningTokens", "reasoning_tokens"]) ?? 0;
   const totalRaw = readNum(u, ["totalTokens", "total_tokens"]);
+  const explicitPeakRaw = readNum(u, EXPLICIT_PEAK_CONTEXT_KEYS);
 
   if (inputRaw === null && outputRaw === null) return null;
 
@@ -480,21 +529,798 @@ export function normalizeAcpUsage(raw: unknown, providerId?: string): AcpUsageMe
     uncachedInputTokens: uncachedInput,
     cachedTokens: cachedRead,
     outputTokens: output,
+    ...(explicitPeakRaw !== null ? { peakContextTokens: Math.max(0, Math.trunc(explicitPeakRaw)) } : {}),
   };
 }
 
-function extractTurnUsage(
+function parseUsageUpdateNotification(
+  u: acp.UsageUpdate,
+  providerId?: string,
+): { usage: AcpUsageMetrics | null; explicitPeakContext: number | null } {
+  const metaObj =
+    u._meta && typeof u._meta === "object" && !Array.isArray(u._meta)
+      ? (u._meta as Record<string, unknown>)
+      : null;
+  const metaUsage = metaObj ? normalizeAcpUsage(metaObj, providerId) : null;
+  const directUsage = normalizeAcpUsage(u, providerId);
+
+  const explicitPeakFromMeta = metaObj ? readNum(metaObj, EXPLICIT_PEAK_CONTEXT_KEYS) : null;
+  const metaHasPositiveTokens = Boolean(
+    metaUsage && (metaUsage.inputTokens > 0 || metaUsage.outputTokens > 0),
+  );
+  const explicitPeakFromUsed =
+    typeof u.used === "number" &&
+    Number.isFinite(u.used) &&
+    (metaHasPositiveTokens ? u.used > 0 : u.used >= 0)
+      ? Math.trunc(u.used)
+      : null;
+  const explicitPeakContext =
+    explicitPeakFromMeta !== null
+      ? Math.max(0, Math.trunc(explicitPeakFromMeta))
+      : explicitPeakFromUsed;
+
+  const baseUsage = metaUsage ?? directUsage;
+  if (!baseUsage) {
+    return { usage: null, explicitPeakContext };
+  }
+  return {
+    usage:
+      explicitPeakContext !== null
+        ? { ...baseUsage, peakContextTokens: explicitPeakContext }
+        : baseUsage,
+    explicitPeakContext,
+  };
+}
+
+function sumUsageMetrics(updates: readonly AcpUsageMetrics[]): AcpUsageMetrics {
+  let inputTokens = 0;
+  let uncachedInputTokens = 0;
+  let cachedTokens = 0;
+  let outputTokens = 0;
+  let hasUncached = false;
+  for (const u of updates) {
+    inputTokens += u.inputTokens;
+    cachedTokens += u.cachedTokens;
+    outputTokens += u.outputTokens;
+    if (u.uncachedInputTokens !== undefined) {
+      hasUncached = true;
+      uncachedInputTokens += u.uncachedInputTokens;
+    } else {
+      uncachedInputTokens += Math.max(0, u.inputTokens - u.cachedTokens);
+    }
+  }
+  return {
+    inputTokens,
+    ...(hasUncached ? { uncachedInputTokens } : {}),
+    cachedTokens,
+    outputTokens,
+  };
+}
+
+function detectCumulativeUsageUpdates(
+  usageUpdates: readonly AcpUsageMetrics[],
+  explicitCumulative?: boolean,
+): { isMonotonic: boolean; isCumulative: boolean } {
+  const isMonotonic = usageUpdates.every(
+    (u, i) =>
+      i === 0 ||
+      (u.inputTokens >= usageUpdates[i - 1]!.inputTokens &&
+        u.outputTokens >= usageUpdates[i - 1]!.outputTokens),
+  );
+  if (explicitCumulative) {
+    return { isMonotonic, isCumulative: true };
+  }
+  if (usageUpdates.length < 2 || !isMonotonic) {
+    return { isMonotonic, isCumulative: false };
+  }
+  const hasExplicitPeak = usageUpdates.some(
+    (u, i) => i > 0 && u.peakContextTokens !== undefined && u.peakContextTokens > 0,
+  );
+  const provedByPeakOrCache = usageUpdates.some((u, i) => {
+    if (i === 0) return false;
+    const prev = usageUpdates[i - 1]!;
+    // Proof A: explicit single-call context occupancy is present
+    if (u.peakContextTokens !== undefined && u.peakContextTokens > 0) {
+      return u.inputTokens > u.peakContextTokens * 1.25;
+    }
+    // Proof B: without explicit peakContextTokens, a single step CANNOT read more cached tokens
+    // than the previous step's entire prompt + output context (10% margin for rounding).
+    // A 2-step per-step turn that grows from 10k -> 30k (e.g. reading a 20k file) has
+    // cachedTokens <= prev.inputTokens + prev.outputTokens and stays per-step.
+    return (
+      prev.inputTokens > 0 &&
+      u.inputTokens >= prev.inputTokens * 1.5 &&
+      u.cachedTokens > (prev.inputTokens + prev.outputTokens) * 1.1
+    );
+  });
+  if (provedByPeakOrCache) {
+    return { isMonotonic, isCumulative: true };
+  }
+
+  // Proof C: cold-cache Turn 1 cumulative streams without explicit `used` / `_meta.cumulative`
+  // (when step 1 has cached=0, sum_{j=2..k} cached_j <= I_{k-1}, making Proof B mathematically false).
+  // Require 3+ updates with strictly increasing input & output, non-decreasing cached tokens
+  // bounded by each step's input delta, non-decreasing step input deltas (convex running totals),
+  // and at least one strictly growing step delta after step 2 (distinguishing cumulative
+  // [10k, 22k, 36k] with deltas [10k, 12k, 14k] from per-step [10k, 30k, 50k] with [10k, 20k, 20k]).
+  if (!hasExplicitPeak && usageUpdates.length >= 3 && usageUpdates[0]!.inputTokens > 0) {
+    let prevDeltaIn = usageUpdates[0]!.inputTokens;
+    let fitsCumulativeTotals = true;
+    let hasLaterStrictGrowth = false;
+    for (let i = 1; i < usageUpdates.length; i++) {
+      const prev = usageUpdates[i - 1]!;
+      const cur = usageUpdates[i]!;
+      const deltaIn = cur.inputTokens - prev.inputTokens;
+      const deltaOut = cur.outputTokens - prev.outputTokens;
+      const deltaCached = cur.cachedTokens - prev.cachedTokens;
+      if (
+        deltaIn <= 0 ||
+        deltaOut <= 0 ||
+        deltaCached < 0 ||
+        deltaCached > deltaIn ||
+        deltaIn < prevDeltaIn
+      ) {
+        fitsCumulativeTotals = false;
+        break;
+      }
+      if (i >= 2 && deltaIn > prevDeltaIn) {
+        hasLaterStrictGrowth = true;
+      }
+      prevDeltaIn = deltaIn;
+    }
+    if (fitsCumulativeTotals && hasLaterStrictGrowth) {
+      return { isMonotonic, isCumulative: true };
+    }
+  }
+
+  return { isMonotonic, isCumulative: false };
+}
+
+/**
+ * Combines resolved per-round usage metrics across a queued `steer` follow-up loop:
+ * - Sums cumulative billing totals (`inputTokens`, `uncachedInputTokens`, `cachedTokens`, `outputTokens`)
+ * - Takes `Math.max` for single-call `peakContextTokens`
+ */
+export function mergeTurnUsageRounds(
+  rounds: readonly AcpUsageMetrics[],
+): AcpUsageMetrics | null {
+  if (rounds.length === 0) return null;
+  if (rounds.length === 1) return rounds[0]!;
+  let inputTokens = 0;
+  let uncachedInputTokens = 0;
+  let cachedTokens = 0;
+  let outputTokens = 0;
+  let hasUncached = false;
+  let peakContextTokens: number | undefined;
+
+  for (const r of rounds) {
+    inputTokens += r.inputTokens;
+    cachedTokens += r.cachedTokens;
+    outputTokens += r.outputTokens;
+    if (r.uncachedInputTokens !== undefined) {
+      hasUncached = true;
+      uncachedInputTokens += r.uncachedInputTokens;
+    } else {
+      uncachedInputTokens += Math.max(0, r.inputTokens - r.cachedTokens);
+    }
+    if (r.peakContextTokens !== undefined) {
+      peakContextTokens =
+        peakContextTokens === undefined
+          ? r.peakContextTokens
+          : Math.max(peakContextTokens, r.peakContextTokens);
+    }
+  }
+
+  return {
+    inputTokens: Math.max(0, Math.trunc(inputTokens)),
+    ...(hasUncached ? { uncachedInputTokens: Math.max(0, Math.trunc(uncachedInputTokens)) } : {}),
+    cachedTokens: Math.max(0, Math.trunc(cachedTokens)),
+    outputTokens: Math.max(0, Math.trunc(outputTokens)),
+    ...(peakContextTokens !== undefined
+      ? { peakContextTokens: Math.max(0, Math.trunc(peakContextTokens)) }
+      : {}),
+  };
+}
+
+/**
+ * Resolves final turn usage combining cumulative turn billing totals (`inputTokens`, `cachedTokens`,
+ * `outputTokens`) with single-call peak context occupancy (`peakContextTokens`) so multi-step
+ * tool-calling turns never inflate rollover ratio by dividing multi-step cached gross input by the
+ * context window, while single-step high-cache turns preserve full `inputTokens + outputTokens`.
+ */
+export function resolveTurnUsageMetrics(opts: {
+  promptUsage: AcpUsageMetrics | null;
+  usageUpdates: readonly AcpUsageMetrics[];
+  explicitPeakContext?: number | null;
+  toolCalls?: number;
+  explicitCumulative?: boolean;
+}): AcpUsageMetrics | null {
+  const { promptUsage, usageUpdates } = opts;
+
+  let explicitPeak: number | null =
+    typeof opts.explicitPeakContext === "number" &&
+    Number.isFinite(opts.explicitPeakContext) &&
+    opts.explicitPeakContext >= 0
+      ? Math.trunc(opts.explicitPeakContext)
+      : null;
+
+  const absorbExplicitPeak = (val: number | undefined) => {
+    if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+      const t = Math.trunc(val);
+      explicitPeak = explicitPeak === null ? t : Math.max(explicitPeak, t);
+    }
+  };
+  absorbExplicitPeak(promptUsage?.peakContextTokens);
+  for (const u of usageUpdates) {
+    absorbExplicitPeak(u.peakContextTokens);
+  }
+
+  const { isMonotonic, isCumulative: looksCumulativeWithoutPrompt } =
+    detectCumulativeUsageUpdates(usageUpdates, opts.explicitCumulative);
+  const isPureContextSnapshots =
+    usageUpdates.length > 0 &&
+    usageUpdates.every(
+      (u) =>
+        u.peakContextTokens !== undefined &&
+        u.peakContextTokens === u.inputTokens &&
+        u.cachedTokens === 0 &&
+        u.outputTokens === 0,
+    );
+
+  let totals: AcpUsageMetrics | null = promptUsage;
+  if (!totals) {
+    if (usageUpdates.length === 0) return null;
+    if (usageUpdates.length === 1 || isPureContextSnapshots || looksCumulativeWithoutPrompt) {
+      totals = usageUpdates[usageUpdates.length - 1]!;
+    } else {
+      totals = sumUsageMetrics(usageUpdates);
+    }
+  }
+
+  let peakContextTokens: number;
+  if (explicitPeak !== null) {
+    peakContextTokens = explicitPeak;
+  } else if (
+    usageUpdates.length >= 2 ||
+    (usageUpdates.length === 1 && promptUsage && promptUsage.inputTokens > usageUpdates[0]!.inputTokens)
+  ) {
+    const sumInputs = usageUpdates.reduce((acc, u) => acc + u.inputTokens, 0);
+    const lastUpdate = usageUpdates[usageUpdates.length - 1]!;
+    const isPerStep = promptUsage
+      ? !opts.explicitCumulative &&
+        (!isMonotonic ||
+          (usageUpdates.length >= 2 &&
+            sumInputs > lastUpdate.inputTokens &&
+            Math.abs(promptUsage.inputTokens - sumInputs) <
+              Math.abs(promptUsage.inputTokens - lastUpdate.inputTokens)))
+      : !looksCumulativeWithoutPrompt;
+
+    if (isPerStep) {
+      peakContextTokens = Math.max(
+        0,
+        ...usageUpdates.map((u) => u.inputTokens + u.outputTokens),
+      );
+    } else {
+      const seq: AcpUsageMetrics[] = [...usageUpdates];
+      if (promptUsage && promptUsage.inputTokens > lastUpdate.inputTokens) {
+        seq.push(promptUsage);
+      }
+      let peak = seq[0]!.inputTokens + seq[0]!.outputTokens;
+      for (let i = 1; i < seq.length; i++) {
+        const deltaIn = Math.max(0, seq[i]!.inputTokens - seq[i - 1]!.inputTokens);
+        const deltaOut = Math.max(0, seq[i]!.outputTokens - seq[i - 1]!.outputTokens);
+        peak = Math.max(peak, deltaIn + deltaOut);
+      }
+      peakContextTokens = peak;
+    }
+  } else if (opts.toolCalls === 0 || usageUpdates.length === 1) {
+    // Single-step call (`toolCalls === 0` or only 1 `usage_update`) without explicit `used`/`contextTokens`:
+    // prompt cache still consumes the context window, so NEVER subtract `cachedTokens`!
+    peakContextTokens = totals.inputTokens + totals.outputTokens;
+  } else {
+    // Multi-step end-of-turn cumulative usage without per-step deltas or explicit context occupancy:
+    // keep conservative uncached estimate, floored by pigeonhole per-step average when toolCalls > 0.
+    const uncachedEstimate = Math.max(0, totals.inputTokens - totals.cachedTokens) + totals.outputTokens;
+    const perStepFloor =
+      typeof opts.toolCalls === "number" && opts.toolCalls > 0
+        ? Math.ceil((totals.inputTokens + totals.outputTokens) / (opts.toolCalls + 1))
+        : 0;
+    peakContextTokens = Math.max(uncachedEstimate, perStepFloor);
+  }
+
+  return {
+    inputTokens: totals.inputTokens,
+    ...(totals.uncachedInputTokens !== undefined
+      ? { uncachedInputTokens: totals.uncachedInputTokens }
+      : {}),
+    cachedTokens: totals.cachedTokens,
+    outputTokens: totals.outputTokens,
+    peakContextTokens: Math.max(0, Math.trunc(peakContextTokens)),
+  };
+}
+
+/**
+ * Resolves a normalized protocol `ToolCategory` from ACP `tool_call` / `tool_call_update` name & title.
+ * Prefers `name` (canonical tool identifier) and falls back to `title` (often command preview) when `name` is generic.
+ */
+export function resolveAcpToolCategory(
+  name?: string | null,
+  title?: string | null,
+): ToolCategory {
+  if (typeof name === "string" && name.trim().length > 0) {
+    const byName = classifyToolCategory(name);
+    if (byName !== "other") return byName;
+  }
+  if (typeof title === "string" && title.trim().length > 0) {
+    const byTitle = classifyToolCategory(title);
+    if (byTitle !== "other") return byTitle;
+  }
+  return classifyToolCategory(name ?? title ?? "");
+}
+
+function tryParseJsonRecord(raw: unknown): Record<string, unknown> | null {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return null;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      return tryParseJsonRecord(parsed);
+    } catch {
+      return null;
+    }
+  }
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        if (rec.type === "text" && typeof rec.text === "string") {
+          const inner = tryParseJsonRecord(rec.text);
+          if (inner) return inner;
+        }
+      }
+    }
+    return null;
+  }
+  if (typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    if (Array.isArray(rec.content)) {
+      const inner = tryParseJsonRecord(rec.content);
+      if (inner) return inner;
+    }
+    return rec;
+  }
+  return null;
+}
+
+function extractDelegationMetaFromToolInput(
+  rawInput: unknown,
+): { delegatedSessionId?: string; batchId?: string } {
+  const rec = tryParseJsonRecord(rawInput);
+  if (!rec) return {};
+  const delegatedSessionId =
+    typeof rec.delegatedSessionId === "string" && rec.delegatedSessionId.trim().length > 0
+      ? rec.delegatedSessionId.trim()
+      : typeof rec.targetSessionId === "string" && rec.targetSessionId.trim().length > 0
+        ? rec.targetSessionId.trim()
+        : undefined;
+  const batchId =
+    typeof rec.batchId === "string" && rec.batchId.trim().length > 0 ? rec.batchId.trim() : undefined;
+  return {
+    ...(delegatedSessionId ? { delegatedSessionId } : {}),
+    ...(batchId ? { batchId } : {}),
+  };
+}
+
+function extractDelegationMetaFromToolOutput(
+  rawOutput: unknown,
+): { delegatedSessionId?: string; batchId?: string } {
+  const rec = tryParseJsonRecord(rawOutput);
+  if (!rec) return {};
+  let delegatedSessionId =
+    typeof rec.delegatedSessionId === "string" && rec.delegatedSessionId.trim().length > 0
+      ? rec.delegatedSessionId.trim()
+      : typeof rec.childSessionId === "string" && rec.childSessionId.trim().length > 0
+        ? rec.childSessionId.trim()
+        : undefined;
+  if (!delegatedSessionId && Array.isArray(rec.tasks)) {
+    for (const t of rec.tasks) {
+      if (t && typeof t === "object" && !Array.isArray(t)) {
+        const taskRec = t as Record<string, unknown>;
+        const sid =
+          typeof taskRec.delegatedSessionId === "string" && taskRec.delegatedSessionId.trim().length > 0
+            ? taskRec.delegatedSessionId.trim()
+            : typeof taskRec.childSessionId === "string" && taskRec.childSessionId.trim().length > 0
+              ? taskRec.childSessionId.trim()
+              : undefined;
+        if (sid) {
+          delegatedSessionId = sid;
+          break;
+        }
+      }
+    }
+  }
+  const batchId =
+    typeof rec.batchId === "string" && rec.batchId.trim().length > 0 ? rec.batchId.trim() : undefined;
+  return {
+    ...(delegatedSessionId ? { delegatedSessionId } : {}),
+    ...(batchId ? { batchId } : {}),
+  };
+}
+
+/**
+ * Computes an ephemeral streaming `step_usage` event from an incoming intermediate ACP `usage_update`,
+ * keeping running turn totals (`inputTokens`, `cachedTokens`, `uncachedInputTokens`, `outputTokens`)
+ * and single-call context occupancy (`currentContextTokens`) accurate across pure-context, per-step,
+ * and cumulative ACP provider reporting modes.
+ */
+export function buildLiveStepUsageEvent(opts: {
+  parsed: AcpUsageMetrics;
+  prevUpdate: AcpUsageMetrics | null;
+  usageUpdates: readonly AcpUsageMetrics[];
+  explicitPeakContext: number | null;
+  stepIndex: number;
+  explicitCumulative?: boolean;
+  priorRoundUsage?: AcpUsageMetrics | null;
+}): StepUsageEvent {
+  const {
+    parsed,
+    prevUpdate,
+    usageUpdates,
+    explicitPeakContext,
+    stepIndex,
+    explicitCumulative,
+    priorRoundUsage,
+  } = opts;
+
+  const { isCumulative: looksCumulative } = detectCumulativeUsageUpdates(
+    usageUpdates,
+    explicitCumulative,
+  );
+  const isPureContextSnapshots =
+    usageUpdates.length > 0 &&
+    usageUpdates.every(
+      (u) =>
+        u.peakContextTokens !== undefined &&
+        u.peakContextTokens === u.inputTokens &&
+        u.cachedTokens === 0 &&
+        u.outputTokens === 0,
+    );
+
+  let totals: AcpUsageMetrics;
+  if (usageUpdates.length <= 1 || isPureContextSnapshots || looksCumulative) {
+    totals = parsed;
+  } else {
+    totals = sumUsageMetrics(usageUpdates);
+  }
+
+  let currentContextTokens: number;
+  if (explicitPeakContext !== null) {
+    currentContextTokens = explicitPeakContext;
+  } else if (looksCumulative && prevUpdate) {
+    const deltaIn = Math.max(0, parsed.inputTokens - prevUpdate.inputTokens);
+    const deltaOut = Math.max(0, parsed.outputTokens - prevUpdate.outputTokens);
+    currentContextTokens = deltaIn + deltaOut;
+  } else {
+    currentContextTokens = parsed.inputTokens + parsed.outputTokens;
+  }
+
+  const priorIn = priorRoundUsage ? priorRoundUsage.inputTokens : 0;
+  const priorCached = priorRoundUsage ? priorRoundUsage.cachedTokens : 0;
+  const priorUncached = priorRoundUsage
+    ? (priorRoundUsage.uncachedInputTokens ?? Math.max(0, priorRoundUsage.inputTokens - priorRoundUsage.cachedTokens))
+    : 0;
+  const priorOut = priorRoundUsage ? priorRoundUsage.outputTokens : 0;
+
+  const roundInput = Math.max(0, Math.trunc(totals.inputTokens));
+  const roundCached = Math.max(0, Math.trunc(totals.cachedTokens));
+  const roundUncached = Math.max(
+    0,
+    Math.trunc(totals.uncachedInputTokens ?? Math.max(0, roundInput - roundCached)),
+  );
+  const roundOutput = Math.max(0, Math.trunc(totals.outputTokens));
+
+  return {
+    type: "step_usage",
+    inputTokens: priorIn + roundInput,
+    cachedTokens: priorCached + roundCached,
+    uncachedInputTokens: priorUncached + roundUncached,
+    outputTokens: priorOut + roundOutput,
+    currentContextTokens: Math.max(0, Math.trunc(currentContextTokens)),
+    stepIndex: Math.max(0, Math.trunc(stepIndex)),
+  };
+}
+
+function extractPromptResponseUsage(
   promptRes: acp.PromptResponse,
-  lastUsageUpdate: AcpUsageMetrics | null,
   providerId?: string,
 ): AcpUsageMetrics | null {
   const asAny = promptRes as Record<string, unknown>;
   const direct = normalizeAcpUsage(asAny.usage, providerId);
   if (direct) return direct;
   const meta = asAny._meta as Record<string, unknown> | undefined;
-  const metaUsage = normalizeAcpUsage(meta?.usage ?? meta, providerId);
-  if (metaUsage) return metaUsage;
-  return lastUsageUpdate;
+  return normalizeAcpUsage(meta?.usage ?? meta, providerId);
+}
+
+function extractTurnUsage(
+  promptRes: acp.PromptResponse,
+  turnCtx: Pick<
+    ActiveTurnContext,
+    "usageUpdates" | "peakContextTokens" | "roundToolCallIds" | "explicitCumulative"
+  >,
+  providerId?: string,
+): AcpUsageMetrics | null {
+  const promptUsage = extractPromptResponseUsage(promptRes, providerId);
+  return resolveTurnUsageMetrics({
+    promptUsage,
+    usageUpdates: turnCtx.usageUpdates,
+    explicitPeakContext: turnCtx.peakContextTokens,
+    toolCalls: turnCtx.roundToolCallIds.size,
+    explicitCumulative: turnCtx.explicitCumulative,
+  });
+}
+
+const MAX_PLAN_ENTRIES = 64;
+const MAX_PLAN_ENTRY_CONTENT_CHARS = 512;
+const MAX_PLAN_ENTRY_ACTIVE_FORM_CHARS = 256;
+const MAX_PLAN_ID_CHARS = 128;
+const MAX_PLAN_MARKDOWN_CHARS = 16_384;
+
+function truncateBoundedText(raw: string, maxChars: number): string {
+  const trimmed = raw.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  return trimmed.slice(0, maxChars).trimEnd();
+}
+
+/**
+ * Normalizes and caps an optional ACP `planId` to `<= 128` characters to match `@nous/protocol`.
+ */
+export function normalizePlanId(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const bounded = truncateBoundedText(raw, MAX_PLAN_ID_CHARS);
+  return bounded.length > 0 ? bounded : undefined;
+}
+
+function normalizePlanStatus(
+  raw: unknown,
+  opts?: { skipSkipped?: boolean },
+): PlanEntryStatus | "skip" {
+  if (typeof raw !== "string") return "pending";
+  const norm = raw.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (norm === "completed" || norm === "done" || norm === "complete" || norm === "finished") {
+    return "completed";
+  }
+  if (
+    norm === "in_progress" ||
+    norm === "inprogress" ||
+    norm === "running" ||
+    norm === "active" ||
+    norm === "working"
+  ) {
+    return "in_progress";
+  }
+  if (opts?.skipSkipped && (norm === "skipped" || norm === "cancelled" || norm === "canceled")) {
+    return "skip";
+  }
+  if (norm === "pending" || norm === "todo" || norm === "not_started" || norm === "queued" || norm === "open") {
+    return "pending";
+  }
+  // Map `failed` or unknown statuses cleanly to `pending` so PlanEntryStatusSchema stays strictly valid.
+  return "pending";
+}
+
+function normalizePlanPriority(raw: unknown): PlanEntryPriority {
+  if (typeof raw !== "string") return "medium";
+  const norm = raw.trim().toLowerCase();
+  if (norm === "high" || norm === "p0" || norm === "p1" || norm === "critical" || norm === "urgent") {
+    return "high";
+  }
+  if (norm === "low" || norm === "p3" || norm === "minor") {
+    return "low";
+  }
+  return "medium";
+}
+
+/**
+ * Normalizes raw ACP or tool plan entries into strictly valid `@nous/protocol` `PlanEntry[]`
+ * (capped at 64 entries, `content <= 512` chars, `activeForm <= 256` chars, normalized status & priority).
+ */
+export function normalizePlanEntries(
+  rawEntries: unknown,
+  opts?: { skipSkipped?: boolean },
+): PlanEntry[] {
+  if (!Array.isArray(rawEntries)) return [];
+  const entries: PlanEntry[] = [];
+  for (const item of rawEntries) {
+    if (entries.length >= MAX_PLAN_ENTRIES) break;
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const rawContent =
+      typeof rec.content === "string"
+        ? rec.content
+        : typeof rec.task === "string"
+          ? rec.task
+          : typeof rec.step === "string"
+            ? rec.step
+            : typeof rec.title === "string"
+              ? rec.title
+              : typeof rec.description === "string"
+                ? rec.description
+                : "";
+    const content = truncateBoundedText(rawContent, MAX_PLAN_ENTRY_CONTENT_CHARS);
+    if (!content) continue;
+
+    const status = normalizePlanStatus(rec.status, opts);
+    if (status === "skip") continue;
+
+    const priority = normalizePlanPriority(rec.priority);
+    const rawActiveForm =
+      typeof rec.activeForm === "string"
+        ? rec.activeForm
+        : typeof rec.active_form === "string"
+          ? rec.active_form
+          : "";
+    const activeForm = truncateBoundedText(rawActiveForm, MAX_PLAN_ENTRY_ACTIVE_FORM_CHARS);
+
+    entries.push({
+      content,
+      status,
+      priority,
+      ...(activeForm ? { activeForm } : {}),
+    });
+  }
+  return entries;
+}
+
+/**
+ * Extracts normalized checklist entries from Markdown plans (`plan_update` with `plan.type === "markdown"`).
+ * Supports standard GFM checkboxes (`- [ ]`, `- [x]`, `- [X]`), in-progress markers (`- [~]`, `- [-]`,
+ * `- [/]`, `- [>]`, `- [in_progress]`, or inline `[in_progress]`/`(in_progress)`/`🔄`), and skips fenced code blocks.
+ */
+export function parseMarkdownPlanEntries(markdown: string): PlanEntry[] {
+  if (!markdown || typeof markdown !== "string") return [];
+  const entries: PlanEntry[] = [];
+  const lines = markdown.split(/\r?\n/);
+  let inFence = false;
+  let fenceChar = "";
+
+  for (const line of lines) {
+    if (entries.length >= MAX_PLAN_ENTRIES) break;
+    const trimmed = line.trim();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const ch = fenceMatch[1]![0]!;
+      if (!inFence) {
+        inFence = true;
+        fenceChar = ch;
+      } else if (ch === fenceChar) {
+        inFence = false;
+        fenceChar = "";
+      }
+      continue;
+    }
+    if (inFence) continue;
+
+    const m =
+      /^\s*(?:[-*+]|\d+[.)])\s+\[([^\]]+)\]\s+(.+?)\s*$/.exec(line);
+    if (!m) continue;
+
+    const marker = m[1]!.trim().toLowerCase();
+    let content = m[2]!.trim();
+    if (!content) continue;
+
+    let status: PlanEntryStatus;
+    if (marker === "x") {
+      status = "completed";
+    } else if (
+      marker === "~" ||
+      marker === "-" ||
+      marker === "/" ||
+      marker === ">" ||
+      marker === "•" ||
+      marker === "in_progress" ||
+      marker === "in-progress" ||
+      marker === "active"
+    ) {
+      status = "in_progress";
+    } else if (marker === "") {
+      // Unchecked `[ ]` box — check for inline in_progress markers
+      if (
+        /^(?:\[in[_ -]?progress\]|\(in[_ -]?progress\)|🔄)\s*/i.test(content) ||
+        /\s*(?:\[in[_ -]?progress\]|\(in[_ -]?progress\))$/i.test(content)
+      ) {
+        status = "in_progress";
+        content = content
+          .replace(/^(?:\[in[_ -]?progress\]|\(in[_ -]?progress\)|🔄)\s*/i, "")
+          .replace(/\s*(?:\[in[_ -]?progress\]|\(in[_ -]?progress\))$/i, "")
+          .trim();
+      } else {
+        status = "pending";
+      }
+    } else {
+      continue;
+    }
+
+    content = truncateBoundedText(content, MAX_PLAN_ENTRY_CONTENT_CHARS);
+    if (!content) continue;
+    entries.push({
+      content,
+      status,
+      priority: "medium",
+    });
+  }
+
+  return entries;
+}
+
+function parseRawToolInputObject(rawInput: unknown): Record<string, unknown> | null {
+  if (rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)) {
+    return rawInput as Record<string, unknown>;
+  }
+  if (typeof rawInput === "string" && rawInput.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(rawInput) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Fallback plan extractor for ACP agents that do not emit native `plan` / `plan_update` notifications
+ * and instead report task checklists via tool calls (`TodoWrite`, `write_todos`, Codex `update_plan`,
+ * or Antigravity `update_steps`).
+ */
+export function extractPlanUpdateFromToolCall(tool: {
+  name?: string | null;
+  title?: string | null;
+  rawInput?: unknown;
+}): PlanUpdateEvent | null {
+  const input = parseRawToolInputObject(tool.rawInput);
+  if (!input) return null;
+
+  const candidates = [tool.name, tool.title]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => v.trim());
+  if (candidates.length === 0) return null;
+
+  const matchesTool = (re: RegExp) => candidates.some((c) => re.test(c));
+
+  // 1. Claude Code / Gemini CLI: TodoWrite / write_todos
+  if (
+    matchesTool(/(?:^|__|[:/\s])(?:todowrite|todo_write|write_todos)(?:\b|$)/i) &&
+    Array.isArray(input.todos)
+  ) {
+    const entries = normalizePlanEntries(input.todos);
+    return { type: "plan_update", entries, source: "tool" };
+  }
+
+  // 2. Codex: update_plan
+  if (matchesTool(/(?:^|__|[:/\s])update_plan(?:\b|$)/i)) {
+    const rawList = Array.isArray(input.plan)
+      ? input.plan
+      : Array.isArray(input.entries)
+        ? input.entries
+        : Array.isArray(input.steps)
+          ? input.steps
+          : null;
+    if (rawList) {
+      const entries = normalizePlanEntries(rawList);
+      return { type: "plan_update", entries, source: "tool" };
+    }
+  }
+
+  // 3. Antigravity: update_steps
+  if (matchesTool(/(?:^|__|[:/\s])update_steps(?:\b|$)/i) && Array.isArray(input.steps)) {
+    const entries = normalizePlanEntries(input.steps, { skipSkipped: true });
+    return { type: "plan_update", entries, source: "tool" };
+  }
+
+  return null;
 }
 
 /**
@@ -770,7 +1596,16 @@ export class AcpProviderAdapter {
         onApprovalRequest: opts.onApprovalRequest,
         textChunks: [],
         toolStartTimes: new Map(),
+        toolNamesByCallId: new Map(),
+        lastToolPlanSignatureByCallId: new Map(),
+        hasNativePlan: false,
+        usageUpdates: [],
         lastUsageUpdate: null,
+        peakContextTokens: null,
+        stepUsageCount: 0,
+        roundToolCallIds: new Set(),
+        explicitCumulative: Boolean(this.config.explicitCumulative),
+        priorRoundUsage: null,
         queuedSteers: [],
       };
 
@@ -811,6 +1646,7 @@ export class AcpProviderAdapter {
           opts.artifacts,
           entry.supportsImagePrompt,
         );
+        const roundUsages: AcpUsageMetrics[] = [];
         let promptRes = await Promise.race([
           entry.conn.agent.request(acp.methods.agent.session.prompt, {
             sessionId,
@@ -819,12 +1655,24 @@ export class AcpProviderAdapter {
           cancelGracePromise,
         ]);
 
-        // Drain any non-native queued steers seamlessly before finishing the turn
+        // Drain any non-native queued steers seamlessly before finishing the turn,
+        // explicitly accumulating billing totals across every prompt round and taking max peakContextTokens.
         while (
           turnCtx.queuedSteers.length > 0 &&
           promptRes.stopReason !== "cancelled" &&
           !opts.signal?.aborted
         ) {
+          const roundUsage = extractTurnUsage(promptRes, turnCtx, this.config.id);
+          if (roundUsage) {
+            roundUsages.push(roundUsage);
+            turnCtx.priorRoundUsage = mergeTurnUsageRounds(roundUsages);
+          }
+          turnCtx.usageUpdates = [];
+          turnCtx.lastUsageUpdate = null;
+          turnCtx.peakContextTokens = null;
+          turnCtx.roundToolCallIds.clear();
+          turnCtx.explicitCumulative = Boolean(this.config.explicitCumulative);
+
           const nextSteer = turnCtx.queuedSteers.shift()!;
           promptRes = await Promise.race([
             entry.conn.agent.request(acp.methods.agent.session.prompt, {
@@ -835,8 +1683,11 @@ export class AcpProviderAdapter {
           ]);
         }
 
-        const usage =
-          extractTurnUsage(promptRes, turnCtx.lastUsageUpdate, this.config.id) ?? undefined;
+        const finalRoundUsage = extractTurnUsage(promptRes, turnCtx, this.config.id);
+        if (finalRoundUsage) {
+          roundUsages.push(finalRoundUsage);
+        }
+        const usage = mergeTurnUsageRounds(roundUsages) ?? undefined;
         if (usage) {
           opts.onEvent({
             type: "usage",
@@ -846,6 +1697,9 @@ export class AcpProviderAdapter {
               : {}),
             cachedTokens: usage.cachedTokens,
             outputTokens: usage.outputTokens,
+            ...(usage.peakContextTokens !== undefined
+              ? { peakContextTokens: usage.peakContextTokens }
+              : {}),
           });
         }
 
@@ -1141,6 +1995,21 @@ export class AcpProviderAdapter {
         const turn = entry.activeTurnsBySession.get(sessionId);
         if (!turn) return;
 
+        const emitFallbackPlanIfApplicable = (
+          toolCallId: string,
+          name: string | null | undefined,
+          title: string | null | undefined,
+          rawInput: unknown,
+        ) => {
+          if (turn.hasNativePlan || rawInput === undefined || rawInput === null) return;
+          const planEvent = extractPlanUpdateFromToolCall({ name, title, rawInput });
+          if (!planEvent) return;
+          const sig = JSON.stringify(planEvent.entries);
+          if (turn.lastToolPlanSignatureByCallId.get(toolCallId) === sig) return;
+          turn.lastToolPlanSignatureByCallId.set(toolCallId, sig);
+          turn.onEvent(planEvent);
+        };
+
         switch (u.sessionUpdate) {
           case "agent_message_chunk":
             if (u.content.type === "text") {
@@ -1153,18 +2022,107 @@ export class AcpProviderAdapter {
               turn.onEvent({ type: "thinking_delta", text: u.content.text });
             }
             break;
-          case "tool_call":
+          case "plan": {
+            turn.hasNativePlan = true;
+            const entries = normalizePlanEntries(u.entries);
+            turn.onEvent({
+              type: "plan_update",
+              entries,
+              source: "acp",
+            });
+            break;
+          }
+          case "plan_update": {
+            turn.hasNativePlan = true;
+            const plan = u.plan;
+            if (!plan) break;
+            const planId = normalizePlanId(plan.planId);
+            if (plan.type === "items") {
+              const entries = normalizePlanEntries(plan.entries);
+              turn.onEvent({
+                type: "plan_update",
+                ...(planId ? { planId } : {}),
+                entries,
+                source: "acp",
+              });
+            } else if (plan.type === "markdown") {
+              const rawPlanRec = plan as Record<string, unknown>;
+              const rawMd =
+                typeof plan.content === "string"
+                  ? plan.content
+                  : typeof rawPlanRec.markdown === "string"
+                    ? rawPlanRec.markdown
+                    : "";
+              const markdown =
+                rawMd.trim().length > 0 ? rawMd.slice(0, MAX_PLAN_MARKDOWN_CHARS) : undefined;
+              const entries = parseMarkdownPlanEntries(rawMd);
+              turn.onEvent({
+                type: "plan_update",
+                ...(planId ? { planId } : {}),
+                entries,
+                ...(markdown ? { markdown } : {}),
+                source: "acp",
+              });
+            }
+            break;
+          }
+          case "plan_removed": {
+            turn.hasNativePlan = true;
+            const planId = normalizePlanId(u.planId);
+            turn.onEvent({
+              type: "plan_update",
+              ...(planId ? { planId } : {}),
+              entries: [],
+              removed: true,
+              source: "acp",
+            });
+            break;
+          }
+          case "tool_call": {
+            const toolCategory = resolveAcpToolCategory(u.name, u.title);
+            const delegationInputMeta =
+              toolCategory === "delegate" ? extractDelegationMetaFromToolInput(u.rawInput) : {};
+            turn.roundToolCallIds.add(u.toolCallId);
             turn.toolStartTimes.set(u.toolCallId, Date.now());
+            turn.toolNamesByCallId.set(u.toolCallId, {
+              ...(u.name ? { name: u.name } : {}),
+              ...(u.title ? { title: u.title } : {}),
+              toolCategory,
+            });
             turn.onEvent({
               type: "tool_start",
               callId: u.toolCallId,
-              name: u.title ?? "tool",
+              name: u.title ?? u.name ?? "tool",
               input: u.rawInput ?? {},
+              toolCategory,
+              ...(delegationInputMeta.delegatedSessionId
+                ? { delegatedSessionId: delegationInputMeta.delegatedSessionId }
+                : {}),
+              ...(delegationInputMeta.batchId ? { batchId: delegationInputMeta.batchId } : {}),
             });
+            emitFallbackPlanIfApplicable(u.toolCallId, u.name, u.title, u.rawInput);
             break;
-          case "tool_call_update":
+          }
+          case "tool_call_update": {
+            turn.roundToolCallIds.add(u.toolCallId);
+            const prevMeta = turn.toolNamesByCallId.get(u.toolCallId);
+            const effName = u.name ?? prevMeta?.name;
+            const effTitle = u.title ?? prevMeta?.title;
+            const resolvedCategory = resolveAcpToolCategory(effName, effTitle);
+            const effCategory: ToolCategory =
+              resolvedCategory !== "other" ? resolvedCategory : (prevMeta?.toolCategory ?? "other");
+            if (effName || effTitle || effCategory !== "other") {
+              turn.toolNamesByCallId.set(u.toolCallId, {
+                ...(effName ? { name: effName } : {}),
+                ...(effTitle ? { title: effTitle } : {}),
+                toolCategory: effCategory,
+              });
+            }
+            emitFallbackPlanIfApplicable(u.toolCallId, effName, effTitle, u.rawInput);
             if (u.status === "completed" || u.status === "failed") {
               const started = turn.toolStartTimes.get(u.toolCallId) ?? Date.now();
+              const delegationOutputMeta =
+                effCategory === "delegate" ? extractDelegationMetaFromToolOutput(u.rawOutput) : {};
               turn.onEvent({
                 type: "tool_end",
                 callId: u.toolCallId,
@@ -1174,13 +2132,75 @@ export class AcpProviderAdapter {
                     : JSON.stringify(u.rawOutput ?? {}),
                 isError: u.status === "failed",
                 durationMs: Math.max(0, Date.now() - started),
+                toolCategory: effCategory,
+                ...(delegationOutputMeta.delegatedSessionId
+                  ? { delegatedSessionId: delegationOutputMeta.delegatedSessionId }
+                  : {}),
+                ...(delegationOutputMeta.batchId ? { batchId: delegationOutputMeta.batchId } : {}),
               });
             }
             break;
+          }
           case "usage_update": {
-            const parsed = normalizeAcpUsage(u._meta ?? u, this.config.id);
+            const { usage: parsed, explicitPeakContext } = parseUsageUpdateNotification(
+              u,
+              this.config.id,
+            );
+            if (explicitPeakContext !== null) {
+              turn.peakContextTokens =
+                turn.peakContextTokens === null
+                  ? explicitPeakContext
+                  : Math.max(turn.peakContextTokens, explicitPeakContext);
+            }
             if (parsed) {
+              const prevUpdate = turn.lastUsageUpdate;
+              turn.usageUpdates.push(parsed);
               turn.lastUsageUpdate = parsed;
+              turn.stepUsageCount += 1;
+              const metaObj =
+                u._meta && typeof u._meta === "object" && !Array.isArray(u._meta)
+                  ? (u._meta as Record<string, unknown>)
+                  : null;
+              if (metaObj?.cumulative === true || metaObj?.mode === "cumulative") {
+                turn.explicitCumulative = true;
+              }
+              turn.onEvent(
+                buildLiveStepUsageEvent({
+                  parsed,
+                  prevUpdate,
+                  usageUpdates: turn.usageUpdates,
+                  explicitPeakContext,
+                  stepIndex: turn.stepUsageCount,
+                  explicitCumulative: turn.explicitCumulative,
+                  priorRoundUsage: turn.priorRoundUsage,
+                }),
+              );
+            } else if (explicitPeakContext !== null) {
+              turn.stepUsageCount += 1;
+              const resolved = resolveTurnUsageMetrics({
+                promptUsage: null,
+                usageUpdates: turn.usageUpdates,
+                explicitPeakContext: turn.peakContextTokens,
+                toolCalls: turn.roundToolCallIds.size,
+                explicitCumulative: turn.explicitCumulative,
+              });
+              const combined = mergeTurnUsageRounds(
+                [turn.priorRoundUsage, resolved].filter((x): x is AcpUsageMetrics => x !== null),
+              );
+              const inputTokens = combined?.inputTokens ?? 0;
+              const cachedTokens = combined?.cachedTokens ?? 0;
+              const uncachedInputTokens =
+                combined?.uncachedInputTokens ?? Math.max(0, inputTokens - cachedTokens);
+              const outputTokens = combined?.outputTokens ?? 0;
+              turn.onEvent({
+                type: "step_usage",
+                inputTokens,
+                cachedTokens,
+                uncachedInputTokens,
+                outputTokens,
+                currentContextTokens: explicitPeakContext,
+                stepIndex: turn.stepUsageCount,
+              });
             }
             break;
           }
@@ -1213,8 +2233,9 @@ export class AcpProviderAdapter {
           clientCapabilities: {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
+            plan: {},
           },
-          clientInfo: { name: "nous-node-agent", version: "0.7.1" },
+          clientInfo: { name: "nous-node-agent", version: "0.7.2" },
         }),
         new Promise<never>((_, reject) => {
           initTimer = setTimeout(

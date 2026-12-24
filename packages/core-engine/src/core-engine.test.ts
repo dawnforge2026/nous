@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  RolloverChainResponseSchema,
+  TaskTraceResponseSchema,
   WORKSTREAM_BRIEF_MAX_BYTES,
   WORKSTREAM_CLOSURE_MAX_BYTES,
   WORKSTREAM_DOC_MAX_BYTES,
@@ -10,16 +12,22 @@ import {
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ArtifactStore,
+  buildDeterministicContinuityBrief,
   cleanSessionPreviewText,
   CONTROL_OUTBOX_MAX_ATTEMPTS,
   CoreDatabase,
   CoreEventBus,
   CoreOrchestrator,
+  DEFAULT_CONTROL_REVIVAL_WINDOW_MS,
   deriveAutoSessionTitle,
   GuardrailError,
   IdempotencyConflictError,
   OUTBOX_MAX_BACKOFF_MS,
   OutboxWorker,
+  redactContinuitySecrets,
+  resolveContinuityBrief,
+  resolveDefaultContextWindowTokens,
+  sanitizeSessionTitle,
   SCHEMA_VERSION,
 } from "./index.js";
 
@@ -107,7 +115,11 @@ describe("@nous/core-engine", () => {
     const { db, bus, orch, bot } = setupEngine();
     const sess = orch.createSession({ botId: bot.id });
     const deltas: string[] = [];
-    bus.onDelta((d) => deltas.push(d.delta.text));
+    bus.onDelta((d) => {
+      if (d.delta.type === "text_delta" || d.delta.type === "thinking_delta") {
+        deltas.push(d.delta.text);
+      }
+    });
 
     const { runId, generation } = orch.submitTurn({
       callerId: "cli",
@@ -252,7 +264,12 @@ describe("@nous/core-engine", () => {
     ).toThrow(GuardrailError);
 
     // Depth limit (bot.maxDelegationDepth = 2)
-    const child1 = orch.createSession({ botId: bot.id, parentSessionId: root.id, entityKey: "SUB-1" });
+    const child1 = orch.createSession({
+      botId: bot.id,
+      parentSessionId: root.id,
+      entityKey: "SUB-1",
+      contextWindowTokens: 200_000,
+    });
     const child2 = orch.createSession({ botId: bot.id, parentSessionId: child1.id, entityKey: "SUB-2" });
     expect(child2.delegationDepth).toBe(2);
     expect(() =>
@@ -823,7 +840,7 @@ describe("@nous/core-engine", () => {
       .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
       .get() as { value: string };
     expect(meta.value).toBe(String(SCHEMA_VERSION));
-    expect(SCHEMA_VERSION).toBe(7);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(7);
 
     const sessionCols = (
       migrated.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>
@@ -865,7 +882,7 @@ describe("@nous/core-engine", () => {
     const meta2 = reopened.db
       .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
       .get() as { value: string };
-    expect(meta2.value).toBe("7");
+    expect(meta2.value).toBe(String(SCHEMA_VERSION));
     reopened.close();
   });
 
@@ -2488,6 +2505,2700 @@ describe("@nous/core-engine", () => {
     expect(stateByRun.get(tMissing.runId)).toBe("interrupted_unknown");
     expect(stateByRun.get(tClosed.runId)).toBe("interrupted_unknown");
     expect(orch.getSession(sMissingChild.id)?.status).toBe("interrupted_unknown");
+
+    db.close();
+  });
+
+  it("v0.7.2 [DB v8]: migrates pre-v8 DB idempotently and backfills sessions.rolled_over_to & workstream_docs_fts", () => {
+    const legacyV7Path = join(tmpdir(), `nous-legacy-v7-${Date.now()}.sqlite`);
+    tempDirs.push(legacyV7Path, `${legacyV7Path}-wal`, `${legacyV7Path}-shm`);
+    const now = Date.now();
+    const rawDb = new DatabaseSync(legacyV7Path);
+    rawDb.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '7');
+      CREATE TABLE nodes (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, arch TEXT NOT NULL,
+        public_key TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'offline', capabilities TEXT NOT NULL DEFAULT '{}',
+        allowed_roots TEXT NOT NULL DEFAULT '[]', last_heartbeat INTEGER NOT NULL, meta_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE TABLE bots (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, default_node_id TEXT NOT NULL,
+        default_provider TEXT NOT NULL, default_model TEXT NOT NULL, default_effort TEXT NOT NULL DEFAULT 'medium',
+        permission_policy TEXT NOT NULL DEFAULT 'L1', max_delegation_depth INTEGER NOT NULL DEFAULT 3,
+        token_budget_per_root INTEGER NOT NULL DEFAULT 10000000, home_dir TEXT NOT NULL,
+        enabled_skills TEXT NOT NULL DEFAULT '[]', config_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, node_id TEXT NOT NULL,
+        parent_session_id TEXT, root_session_id TEXT NOT NULL, delegation_depth INTEGER NOT NULL DEFAULT 0,
+        entity_key TEXT, title TEXT, source TEXT, project_id TEXT, workstream_id TEXT, stage_tag TEXT,
+        context_mode TEXT NOT NULL DEFAULT 'standard', worktree_id TEXT, worktree_path TEXT, branch_name TEXT,
+        provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL DEFAULT 'medium',
+        context_window_tokens INTEGER NOT NULL DEFAULT 200000, last_turn_input_tokens INTEGER NOT NULL DEFAULT 0,
+        native_session_ref TEXT, generation INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'idle',
+        turn_count INTEGER NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0,
+        total_input_tokens INTEGER NOT NULL DEFAULT 0, total_cached_tokens INTEGER NOT NULL DEFAULT 0,
+        total_output_tokens INTEGER NOT NULL DEFAULT 0, continuity_brief TEXT,
+        archived INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE session_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL,
+        turn_index INTEGER NOT NULL, generation INTEGER NOT NULL, kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL, duration_ms INTEGER, superseded INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE jobs (
+        id TEXT PRIMARY KEY, run_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL, parent_job_id TEXT,
+        node_id TEXT NOT NULL, generation INTEGER NOT NULL, permission_level TEXT NOT NULL DEFAULT 'L1',
+        state TEXT NOT NULL, last_activity_at INTEGER NOT NULL, error_text TEXT,
+        created_at INTEGER NOT NULL, finished_at INTEGER
+      );
+      CREATE TABLE workstreams (
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+        coordinator_bot_id TEXT, brief_md TEXT NOT NULL DEFAULT '', closure_summary TEXT,
+        tags_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, archived_at INTEGER
+      );
+      CREATE TABLE workstream_docs (
+        id TEXT PRIMARY KEY, workstream_id TEXT NOT NULL, slug TEXT NOT NULL, title TEXT NOT NULL,
+        content_md TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, UNIQUE(workstream_id, slug)
+      );
+    `);
+    rawDb
+      .prepare("INSERT INTO nodes (id, name, platform, arch, public_key, status, last_heartbeat) VALUES ('n1', 'Node1', 'linux', 'x64', 'pk', 'offline', ?)")
+      .run(now);
+    rawDb
+      .prepare("INSERT INTO bots (id, name, default_node_id, default_provider, default_model, home_dir, updated_at) VALUES ('b1', 'Bot1', 'n1', 'codex-acp', 'gpt-5', '/tmp', ?)")
+      .run(now);
+    rawDb
+      .prepare("INSERT INTO sessions (id, bot_id, node_id, root_session_id, provider, model, status, created_at, updated_at) VALUES ('s_old', 'b1', 'n1', 's_old', 'codex-acp', 'gpt-5', 'closed', ?, ?)")
+      .run(now, now);
+    rawDb
+      .prepare("INSERT INTO sessions (id, bot_id, node_id, parent_session_id, root_session_id, provider, model, status, created_at, updated_at) VALUES ('s_new', 'b1', 'n1', 's_old', 's_old', 'codex-acp', 'gpt-5', 'idle', ?, ?)")
+      .run(now, now);
+    rawDb
+      .prepare("INSERT INTO session_events (event_id, session_id, turn_index, generation, kind, payload_json, created_at) VALUES ('evt_ro_1', 's_old', 3, 1, 'session_rolled_over', ?, ?)")
+      .run(JSON.stringify({ successorSessionId: "s_new", reason: "window" }), now);
+    rawDb
+      .prepare("INSERT INTO workstreams (id, title, status, brief_md, created_at, updated_at) VALUES ('ws_legacy', 'Legacy Initiative', 'active', 'Initial brief', ?, ?)")
+      .run(now, now);
+    rawDb
+      .prepare("INSERT INTO workstream_docs (id, workstream_id, slug, title, content_md, updated_at) VALUES ('doc_legacy_1', 'ws_legacy', 'architecture-rfc', 'Architecture RFC', 'Uses QuantumCacheCoordinator for deduplication.', ?)")
+      .run(now);
+    rawDb.close();
+
+    // First migration from v7 upgrades cleanly through v8 and v9
+    const migrated = new CoreDatabase(legacyV7Path);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(8);
+    const meta = migrated.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get() as {
+      value: string;
+    };
+    expect(meta.value).toBe(String(SCHEMA_VERSION));
+
+    const orch = new CoreOrchestrator(migrated, new CoreEventBus());
+    expect(orch.getSession("s_old")?.rolledOverTo).toBe("s_new");
+    expect(orch.getSession("s_new")?.rolledOverTo).toBeNull();
+    expect(orch.getWorkstream("ws_legacy")?.phase).toBe("in_progress");
+
+    // Backfilled workstream_docs_fts is immediately searchable!
+    const hits = orch.searchWorkstreams("QuantumCacheCoordinator");
+    expect(hits).toHaveLength(1);
+    expect(hits[0]?.workstreamId).toBe("ws_legacy");
+    expect(hits[0]?.matchSource).toBe("doc");
+    expect(hits[0]?.matchDocSlug).toBe("architecture-rfc");
+    migrated.close();
+
+    // Second open must be 100% idempotent (no duplicate workstream_docs_fts entries)
+    const reopened = new CoreDatabase(legacyV7Path);
+    const ftsCount = (
+      reopened.db.prepare("SELECT COUNT(*) AS cnt FROM workstream_docs_fts WHERE doc_id = 'doc_legacy_1'").get() as {
+        cnt: number;
+      }
+    ).cnt;
+    expect(ftsCount).toBe(1);
+    reopened.close();
+  });
+
+  it("v0.7.2 [PR-A-P0-3]: assesses rollover using peakContextTokens or conservative uncached fallback (never 526% cached gross input) and chains rolled_over_to", () => {
+    const { db, orch, bot } = setupEngine();
+    orch.updateBot(bot.id, { tokenBudgetPerRoot: 10_000_000 });
+    const s1 = orch.createSession({ botId: bot.id, title: "Multi-tool session", contextWindowTokens: 200_000 });
+
+    const t1 = orch.submitTurn({
+      callerId: "test",
+      requestId: "ro-acc-1",
+      sessionId: s1.id,
+      userPrompt: "Run multi-tool analysis",
+    });
+
+    // Cumulative multi-tool gross input = 1,052,000 (980,000 cached + 72,000 uncached), output = 12,000, NO peakContextTokens
+    // Conservative fallback = (1_052_000 - 980_000) + 12_000 = 84_000 / 200_000 = 42% -> MUST be "ok" (NOT 526% hard_rollover!)
+    orch.ingestTurnEvent({
+      sessionId: s1.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "usage", inputTokens: 1_052_000, cachedTokens: 980_000, outputTokens: 12_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: s1.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: "Step 1 complete" },
+    });
+
+    const a1 = orch.assessRollover(s1.id);
+    expect(a1.level).toBe("ok");
+    expect(a1.windowRatio).toBeCloseTo(84_000 / 200_000, 4);
+
+    // Billing/budget accounting remains completely intact
+    const s1After = orch.getSession(s1.id)!;
+    expect(s1After.totalInputTokens).toBe(1_052_000);
+    expect(s1After.totalCachedTokens).toBe(980_000);
+    expect(s1After.totalOutputTokens).toBe(12_000);
+    expect(s1After.lastTurnContextTokens).toBe(84_000);
+
+    // Provider supplies explicit peakContextTokens = 90_000 despite high gross input -> 45% -> ok
+    const t2 = orch.submitTurn({
+      callerId: "test",
+      requestId: "ro-acc-2",
+      sessionId: s1.id,
+      userPrompt: "Step 2",
+    });
+    expect(t2.rolledOverFrom).toBeUndefined();
+    orch.ingestTurnEvent({
+      sessionId: s1.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: {
+        type: "usage",
+        inputTokens: 1_400_000,
+        cachedTokens: 900_000,
+        outputTokens: 10_000,
+        peakContextTokens: 90_000,
+      },
+    });
+    orch.ingestTurnEvent({
+      sessionId: s1.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: { type: "done", finalText: "Step 2 complete" },
+    });
+    expect(orch.assessRollover(s1.id).level).toBe("ok");
+    expect(orch.assessRollover(s1.id).windowRatio).toBeCloseTo(0.45, 4);
+
+    // Provider supplies peakContextTokens = 166_000 (83% >= 80%) -> triggers hard_rollover and links rolled_over_to!
+    const t3 = orch.submitTurn({
+      callerId: "test",
+      requestId: "ro-acc-3",
+      sessionId: s1.id,
+      userPrompt: "Step 3",
+    });
+    orch.ingestTurnEvent({
+      sessionId: s1.id,
+      runId: t3.runId,
+      generation: t3.generation,
+      event: {
+        type: "usage",
+        inputTokens: 300_000,
+        cachedTokens: 250_000,
+        outputTokens: 5_000,
+        peakContextTokens: 166_000,
+      },
+    });
+    orch.ingestTurnEvent({
+      sessionId: s1.id,
+      runId: t3.runId,
+      generation: t3.generation,
+      event: { type: "done", finalText: "Step 3 complete" },
+    });
+    expect(orch.assessRollover(s1.id).level).toBe("hard_rollover");
+
+    const t4 = orch.submitTurn({
+      callerId: "test",
+      requestId: "ro-acc-4",
+      sessionId: s1.id,
+      userPrompt: "Step 4 rolls over",
+    });
+    expect(t4.rolledOverFrom).toBe(s1.id);
+    const s1Closed = orch.getSession(s1.id)!;
+    const s2 = orch.getSession(t4.sessionId)!;
+    expect(s1Closed.status).toBe("closed");
+    expect(s1Closed.rolledOverTo).toBe(s2.id);
+    expect(s2.rolledOverTo).toBeNull();
+
+    db.close();
+  });
+
+  it("v0.7.2 [PR-A-P0-9 & PR-A-P2]: persists structured L2 matchedRule/matchedSnippet and aligns control revival window to 315s", () => {
+    const { db, orch, bot } = setupEngine();
+    const sess = orch.createSession({ botId: bot.id, title: "Approval & Revival" });
+    const turn = orch.submitTurn({
+      callerId: "test",
+      requestId: "appr-struct-1",
+      sessionId: sess.id,
+      userPrompt: "Clean cache dir",
+    });
+
+    const accepted = orch.recordApprovalRequest({
+      approvalId: "appr_struct_1",
+      sessionId: sess.id,
+      runId: turn.runId,
+      generation: turn.generation,
+      source: "acp_permission_request",
+      level: "L2",
+      toolName: "bash",
+      summary: "Delete directory outside /tmp",
+      commandPreview: "echo start\nrm -rf /var/app/cache\necho end",
+      matchedRule: "rm -rf",
+      matchedSnippet: "rm -rf /var/app/cache",
+      createdAt: Date.now(),
+    });
+    expect(accepted).toBe(true);
+
+    const pending = orch.listPendingApprovals(10);
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).toMatchObject({
+      approvalId: "appr_struct_1",
+      matchedRule: "rm -rf",
+      matchedSnippet: "rm -rf /var/app/cache",
+    });
+
+    // Control revival default window is 315_000ms (strictly covers NodeAgent 310_000ms timeout)
+    expect(DEFAULT_CONTROL_REVIVAL_WINDOW_MS).toBe(315_000);
+    const now = Date.now();
+    const insDead = db.db.prepare(
+      `INSERT INTO outbox_effects (id, lane, session_id, generation, effect_type, target, payload_json, status, attempts, next_retry_at, last_error, created_at, updated_at)
+       VALUES (?, 'control', ?, 1, 'policy.approval_resolve', 'node-1', '{}', 'dead', 16, 0, 'offline', ?, ?)`,
+    );
+    insDead.run("eff_310s", sess.id, now - 310_000, now - 305_000);
+    insDead.run("eff_320s", sess.id, now - 320_000, now - 318_000);
+
+    const revived = orch.reviveRecentDeadControlEffects("node-1", undefined, now);
+    expect(revived).toBe(1);
+    const rows = db.db
+      .prepare("SELECT id, status FROM outbox_effects WHERE id IN ('eff_310s', 'eff_320s')")
+      .all() as Array<{ id: string; status: string }>;
+    const byId = new Map(rows.map((r) => [r.id, r.status]));
+    expect(byId.get("eff_310s")).toBe("pending");
+    expect(byId.get("eff_320s")).toBe("dead");
+
+    db.close();
+  });
+
+  it("v0.7.2 [PR-B-1]: persists durable plan_update events, inherits unfinished entries across rollover, and restores plan snapshot on rollback", () => {
+    const { db, bus, orch, bot } = setupEngine();
+    const durableKinds: string[] = [];
+    bus.onDurable((evt) => durableKinds.push(evt.kind));
+
+    const sess = orch.createSession({ botId: bot.id, title: "Plan Bar Session", contextWindowTokens: 1000 });
+
+    // Turn 1: emit plan_update with 3 steps
+    const t1 = orch.submitTurn({
+      callerId: "test",
+      requestId: "plan-t1",
+      sessionId: sess.id,
+      userPrompt: "Build feature X",
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: {
+        type: "plan_update",
+        planId: "p-main",
+        source: "acp",
+        entries: [
+          { content: "Design schema", status: "completed", priority: "high" },
+          { content: "Implement handler", status: "in_progress", priority: "high", activeForm: "Implementing handler" },
+          { content: "Write regression tests", status: "pending", priority: "medium" },
+        ],
+      },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: "Handler in progress" },
+    });
+
+    expect(durableKinds).toContain("plan_update");
+    const afterT1 = orch.getSession(sess.id)!;
+    expect(afterT1.latestPlan?.planId).toBe("p-main");
+    expect(afterT1.latestPlan?.turnIndex).toBe(1);
+    expect(afterT1.latestPlan?.entries).toHaveLength(3);
+
+    // Turn 2: update plan to mark step 2 completed, then rollback to turn 1 -> restores Turn 1's snapshot!
+    const t2 = orch.submitTurn({
+      callerId: "test",
+      requestId: "plan-t2",
+      sessionId: sess.id,
+      userPrompt: "Finish handler",
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: {
+        type: "plan_update",
+        planId: "p-main",
+        source: "acp",
+        entries: [
+          { content: "Design schema", status: "completed", priority: "high" },
+          { content: "Implement handler", status: "completed", priority: "high" },
+          { content: "Write regression tests", status: "in_progress", priority: "medium" },
+        ],
+      },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: { type: "done", finalText: "Now testing" },
+    });
+    expect(orch.getSession(sess.id)?.latestPlan?.entries[1]?.status).toBe("completed");
+
+    // Rollback to turn 1 -> latestPlan restores Turn 1's plan (step 2 back to in_progress)
+    const rolledBackT1 = orch.prepareRollback({
+      sessionId: sess.id,
+      targetTurn: 1,
+      supportsNativeRollback: false,
+    });
+    expect(rolledBackT1.latestPlan?.turnIndex).toBe(1);
+    expect(rolledBackT1.latestPlan?.entries[1]?.status).toBe("in_progress");
+
+    // Trigger hard rollover -> successor inherits ONLY unfinished entries (2 of 3) with turnIndex = 0 and summary in continuityBrief!
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: rolledBackT1.generation,
+      event: { type: "usage", inputTokens: 900, cachedTokens: 0, outputTokens: 10, peakContextTokens: 900 },
+    });
+    const rolled = orch.submitTurn({
+      callerId: "test",
+      requestId: "plan-rollover",
+      sessionId: sess.id,
+      userPrompt: "Continue in fresh segment",
+    });
+    expect(rolled.rolledOverFrom).toBe(sess.id);
+    const successor = orch.getSession(rolled.sessionId)!;
+    expect(successor.latestPlan?.turnIndex).toBe(0);
+    expect(successor.latestPlan?.entries.map((e) => e.content)).toEqual([
+      "Implement handler",
+      "Write regression tests",
+    ]);
+    expect(successor.continuityBrief).toContain("Unfinished Plan Steps:");
+    expect(successor.continuityBrief).toContain("Implement handler");
+
+    // Emitting plan_update with removed: true clears latestPlan to null
+    orch.ingestTurnEvent({
+      sessionId: successor.id,
+      runId: rolled.runId,
+      generation: rolled.generation,
+      event: { type: "plan_update", planId: "p-main", entries: [], removed: true },
+    });
+    expect(orch.getSession(successor.id)?.latestPlan).toBeNull();
+
+    // Rollback to turn 0 clears latestPlan to null
+    const fresh = orch.createSession({ botId: bot.id });
+    const ft = orch.submitTurn({ callerId: "test", requestId: "plan-t0", sessionId: fresh.id, userPrompt: "Go" });
+    orch.ingestTurnEvent({
+      sessionId: fresh.id,
+      runId: ft.runId,
+      generation: ft.generation,
+      event: { type: "plan_update", entries: [{ content: "One", status: "pending", priority: "low" }] },
+    });
+    expect(orch.getSession(fresh.id)?.latestPlan?.entries).toHaveLength(1);
+    const rb0 = orch.prepareRollback({ sessionId: fresh.id, targetTurn: 0, supportsNativeRollback: false });
+    expect(rb0.latestPlan).toBeNull();
+
+    db.close();
+  });
+
+  it("v0.7.2 [PR-B-2 & PR-B-3 #7]: supports Workstream phase, workstream_docs_fts sync & boundary snippets, subtree binding, and beforeSeq pagination", () => {
+    const { db, orch, bot } = setupEngine();
+
+    // 1. Workstream phase CRUD
+    const ws = orch.createWorkstream({
+      title: "Unified Auth Platform",
+      phase: "planning",
+      briefMd: "Consolidate session tokens and rate limiters across services.",
+    });
+    expect(ws.phase).toBe("planning");
+    const wsUpdated = orch.updateWorkstream(ws.id, { phase: "verifying" })!;
+    expect(wsUpdated.phase).toBe("verifying");
+
+    // 2. workstream_docs FTS5 sync (insert, ON CONFLICT update, delete) + English/CJK boundary-aware snippets
+    const doc = orch.upsertWorkstreamDoc(ws.id, "token-spec", {
+      title: "Token Specification",
+      authorBotId: bot.id,
+      contentMd:
+        "The authentication middleware validates refreshable credentials automatically across distributed gateways. " +
+        "在多端联调阶段，所有客户端必须校验签发时间，并且严格遵循幂等契约约定。",
+    });
+    expect(doc.authorBotId).toBe(bot.id);
+
+    // Search hits doc via FTS5 (>=3 chars) and does NOT slice English words mid-word
+    const enHits = orch.searchWorkstreams("validates");
+    expect(enHits).toHaveLength(1);
+    expect(enHits[0]?.workstreamId).toBe(ws.id);
+    expect(enHits[0]?.matchSource).toBe("doc");
+    expect(enHits[0]?.matchDocSlug).toBe("token-spec");
+    expect(enHits[0]?.matchDocTitle).toBe("Token Specification");
+    expect(enHits[0]?.phase).toBe("verifying");
+    expect(enHits[0]?.snippet).toContain("<mark>validates</mark>");
+    expect(enHits[0]?.snippet).toContain("authentication");
+    expect(enHits[0]?.snippet).toContain("middleware");
+
+    // 2-char CJK LIKE fallback hits workstream_docs as well!
+    const cjkLikeHits = orch.searchWorkstreams("契约");
+    expect(cjkLikeHits).toHaveLength(1);
+    expect(cjkLikeHits[0]?.matchSource).toBe("doc");
+    expect(cjkLikeHits[0]?.snippet).toContain("<mark>契约</mark>");
+
+    // Updating the same slug replaces FTS5 entry cleanly (old unique token no longer hits!)
+    orch.upsertWorkstreamDoc(ws.id, "token-spec", {
+      title: "Token Specification v2",
+      authorBotId: bot.id,
+      contentMd: "Replaced content with EphemeralNonceVerifier protocol.",
+    });
+    expect(orch.searchWorkstreams("validates")).toHaveLength(0);
+    const updatedHits = orch.searchWorkstreams("EphemeralNonceVerifier");
+    expect(updatedHits).toHaveLength(1);
+    expect(updatedHits[0]?.matchDocTitle).toBe("Token Specification v2");
+
+    // Deleting doc removes it from workstream_docs_fts
+    expect(orch.deleteWorkstreamDoc(ws.id, "token-spec")).toBe(true);
+    expect(orch.searchWorkstreams("EphemeralNonceVerifier")).toHaveLength(0);
+
+    // 3. bindSessionToWorkstream (single & full root_session_id subtree)
+    const rootSess = orch.createSession({ botId: bot.id, title: "Root Coordinator" });
+    const childSess = orch.createSession({ botId: bot.id, parentSessionId: rootSess.id, title: "Child Worker" });
+    const grandChild = orch.createSession({ botId: bot.id, parentSessionId: childSess.id, title: "Leaf Worker" });
+    const batch = orch.createDelegationBatch({
+      parentSessionId: rootSess.id,
+      wakePolicy: "wait_all",
+      expectedSessions: [childSess.id],
+    });
+
+    // Single-session bind only updates target
+    const singleBind = orch.bindSessionToWorkstream(rootSess.id, ws.id, { includeSubtree: false });
+    expect(singleBind.updatedSessionIds).toEqual([rootSess.id]);
+    expect(orch.getSession(childSess.id)?.workstreamId).toBeNull();
+
+    // Subtree bind updates root + child + grandchild + open batch!
+    const treeBind = orch.bindSessionToWorkstream(rootSess.id, ws.id, { includeSubtree: true });
+    expect(treeBind.updatedSessionIds).toEqual([rootSess.id, childSess.id, grandChild.id]);
+    expect(orch.getSession(childSess.id)?.workstreamId).toBe(ws.id);
+    expect(orch.getSession(grandChild.id)?.workstreamId).toBe(ws.id);
+    expect(orch.getDelegationBatch(batch.id)?.workstreamId).toBe(ws.id);
+
+    // Unbind full subtree with null
+    const unbind = orch.bindSessionToWorkstream(rootSess.id, null, { includeSubtree: true });
+    expect(unbind.updatedSessionIds).toHaveLength(3);
+    expect(orch.getSession(grandChild.id)?.workstreamId).toBeNull();
+
+    // 4. beforeSeq cursor pagination + countSessionEventsBefore
+    const pageSess = orch.createSession({ botId: bot.id, title: "Long History" });
+    for (let i = 1; i <= 6; i++) {
+      const t = orch.submitTurn({
+        callerId: "test",
+        requestId: `pg-${i}`,
+        sessionId: pageSess.id,
+        userPrompt: `Turn ${i}`,
+      });
+      orch.ingestTurnEvent({
+        sessionId: pageSess.id,
+        runId: t.runId,
+        generation: t.generation,
+        event: { type: "done", finalText: `Reply ${i}`, nativeSessionRef: "nat-page-1" },
+      });
+    }
+    const allEvts = orch.listSessionEvents(pageSess.id, 100);
+    expect(allEvts).toHaveLength(12);
+
+    const latestPage = orch.listSessionEvents(pageSess.id, { tail: 4 });
+    expect(latestPage.map((e) => e.seq)).toEqual(allEvts.slice(8, 12).map((e) => e.seq));
+    expect(orch.countSessionEventsBefore(pageSess.id, latestPage[0]!.seq)).toBe(8);
+
+    const prevPage1 = orch.listSessionEvents(pageSess.id, { beforeSeq: latestPage[0]!.seq, limit: 5 });
+    expect(prevPage1.map((e) => e.seq)).toEqual(allEvts.slice(3, 8).map((e) => e.seq));
+    expect(orch.countSessionEventsBefore(pageSess.id, prevPage1[0]!.seq)).toBe(3);
+
+    // Positional 3-arg overload works identically
+    const prevPage2 = orch.listSessionEvents(pageSess.id, 5, prevPage1[0]!.seq);
+    expect(prevPage2.map((e) => e.seq)).toEqual(allEvts.slice(0, 3).map((e) => e.seq));
+    expect(orch.countSessionEventsBefore(pageSess.id, prevPage2[0]!.seq)).toBe(0);
+
+    db.close();
+  });
+
+  it("v0.7.2 [PR-C-3 & PR-C-6]: sanitizes machine-wrapped session titles, persists node telemetry, enforces safe deleteNode, and supports job dismissal", () => {
+    // 1. sanitizeSessionTitle strips <card title="...">, [TIER:*], [turn:...], 【来自...】
+    expect(
+      sanitizeSessionTitle('<card title="Build Alert">[TIER:fast] [turn:3] 【来自外部通道】修复接口超时问题</card>'),
+    ).toBe("修复接口超时问题");
+    expect(sanitizeSessionTitle('<card title="发布通知"></card>')).toBe("发布通知");
+    expect(sanitizeSessionTitle("[turn:12] [TIER:L1] ## Investigate flaky **CI** test")).toBe(
+      "Investigate flaky CI test",
+    );
+    expect(
+      deriveAutoSessionTitle('<card title="Task">[turn:1] 【来自群聊】排查构建缓存命中率下降问题</card>'),
+    ).toBe("排查构建缓存命中率下降问题");
+
+    const { db, orch, bot } = setupEngine();
+
+    // 2. Node telemetry persisted on upsertNode & recordNodeHeartbeat / touchNodeHeartbeat
+    const n2 = orch.upsertNode({
+      id: "node-edge-2",
+      name: "Edge Node",
+      platform: "linux",
+      arch: "arm64",
+      publicKey: "pk-edge",
+      capabilities: { acpProviders: ["codex-acp"], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+      status: "online",
+      agentVersion: "0.7.2",
+    });
+    expect(n2.agentVersion).toBe("0.7.2");
+    expect(n2.cpuLoadPct).toBeNull();
+
+    orch.recordNodeHeartbeat("node-edge-2", { cpuLoadPct: 42.5, memoryUsedMb: 3072, agentVersion: "0.7.2" });
+    const n2After = orch.getNode("node-edge-2")!;
+    expect(n2After.cpuLoadPct).toBeCloseTo(42.5, 2);
+    expect(n2After.memoryUsedMb).toBe(3072);
+    expect(n2After.agentVersion).toBe("0.7.2");
+
+    // 3. deleteNode rejects online nodes with NODE_ONLINE, deletes clean offline nodes
+    expect(() => orch.deleteNode("node-edge-2")).toThrow(GuardrailError);
+    try {
+      orch.deleteNode("node-edge-2");
+    } catch (err) {
+      expect((err as GuardrailError).code).toBe("NODE_ONLINE");
+    }
+
+    orch.markNodeOffline("node-edge-2");
+    const delRes = orch.deleteNode("node-edge-2");
+    expect(delRes.deleted).toBe(true);
+    expect(orch.getNode("node-edge-2")).toBeNull();
+
+    // Node still referenced by a bot throws NODE_IN_USE even when offline
+    orch.markNodeOffline("node-1");
+    expect(() => orch.deleteNode("node-1")).toThrow(GuardrailError);
+    try {
+      orch.deleteNode("node-1");
+    } catch (err) {
+      expect((err as GuardrailError).code).toBe("NODE_IN_USE");
+    }
+
+    // 4. Job dismiss excludes dismissed jobs from NeedsYou / listActiveFailedJobs while preserving history
+    const sess = orch.createSession({ botId: bot.id, title: "Job Dismiss Test" });
+    const t1 = orch.submitTurn({ callerId: "test", requestId: "jd-1", sessionId: sess.id, userPrompt: "Fail 1" });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "error", code: "E1", message: "Timeout 1", retryable: false },
+    });
+    const t2 = orch.submitTurn({ callerId: "test", requestId: "jd-2", sessionId: sess.id, userPrompt: "Fail 2" });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: { type: "error", code: "E2", message: "Timeout 2", retryable: false },
+    });
+
+    expect(orch.listActiveFailedJobs(20)).toHaveLength(2);
+    expect(orch.dismissJob(t1.jobId)).toBe(true);
+    expect(orch.listActiveFailedJobs(20).map((j) => j.jobId)).toEqual([t2.jobId]);
+    // Full history remains queryable!
+    const allFailed = orch.listRecentFailedJobs(20, { includeDismissed: true });
+    expect(allFailed).toHaveLength(2);
+    expect(allFailed.find((j) => j.jobId === t1.jobId)?.dismissedAt).not.toBeNull();
+
+    // Bulk dismiss remaining failed jobs
+    expect(orch.dismissFailedJobs()).toBe(1);
+    expect(orch.listActiveFailedJobs(20)).toHaveLength(0);
+    expect(orch.listRecentFailedJobs(20, { includeDismissed: true })).toHaveLength(2);
+
+    db.close();
+  });
+
+  it("v0.7.2b [DB v9]: idempotently migrates v8 DB, backfills edge_kind, cycle-safe logical_lane_id, and peak_context_tokens", () => {
+    const legacyV8Path = join(tmpdir(), `nous-legacy-v8-${Date.now()}.sqlite`);
+    tempDirs.push(legacyV8Path, `${legacyV8Path}-wal`, `${legacyV8Path}-shm`);
+    const now = Date.now();
+    const rawDb = new DatabaseSync(legacyV8Path);
+    rawDb.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '8');
+      CREATE TABLE nodes (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, arch TEXT NOT NULL,
+        public_key TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'offline', capabilities TEXT NOT NULL DEFAULT '{}',
+        allowed_roots TEXT NOT NULL DEFAULT '[]', last_heartbeat INTEGER NOT NULL,
+        cpu_load_pct REAL, memory_used_mb REAL, agent_version TEXT, meta_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE TABLE bots (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, default_node_id TEXT NOT NULL,
+        default_provider TEXT NOT NULL, default_model TEXT NOT NULL, default_effort TEXT NOT NULL DEFAULT 'medium',
+        permission_policy TEXT NOT NULL DEFAULT 'L1', max_delegation_depth INTEGER NOT NULL DEFAULT 3,
+        token_budget_per_root INTEGER NOT NULL DEFAULT 10000000, home_dir TEXT NOT NULL,
+        enabled_skills TEXT NOT NULL DEFAULT '[]', config_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, node_id TEXT NOT NULL,
+        parent_session_id TEXT, root_session_id TEXT NOT NULL, delegation_depth INTEGER NOT NULL DEFAULT 0,
+        entity_key TEXT, title TEXT, source TEXT, project_id TEXT, workstream_id TEXT, stage_tag TEXT,
+        context_mode TEXT NOT NULL DEFAULT 'standard', worktree_id TEXT, worktree_path TEXT, branch_name TEXT,
+        provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL DEFAULT 'medium',
+        context_window_tokens INTEGER NOT NULL DEFAULT 200000, last_turn_input_tokens INTEGER NOT NULL DEFAULT 0,
+        last_turn_context_tokens INTEGER, native_session_ref TEXT, generation INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'idle', turn_count INTEGER NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0,
+        total_input_tokens INTEGER NOT NULL DEFAULT 0, total_cached_tokens INTEGER NOT NULL DEFAULT 0,
+        total_output_tokens INTEGER NOT NULL DEFAULT 0, continuity_brief TEXT, rolled_over_to TEXT,
+        latest_plan_json TEXT, archived INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE session_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL,
+        turn_index INTEGER NOT NULL, generation INTEGER NOT NULL, kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL, duration_ms INTEGER, superseded INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+      );
+    `);
+
+    rawDb
+      .prepare("INSERT INTO nodes (id, name, platform, arch, public_key, status, last_heartbeat) VALUES ('n1', 'Primary', 'linux', 'x64', 'pk', 'online', ?)")
+      .run(now);
+    rawDb
+      .prepare("INSERT INTO bots (id, name, default_node_id, default_provider, default_model, home_dir, updated_at) VALUES ('b_coord', 'coordinator', 'n1', 'codex-acp', 'gpt-5.4', '/tmp', ?)")
+      .run(now);
+    rawDb
+      .prepare("INSERT INTO bots (id, name, default_node_id, default_provider, default_model, home_dir, updated_at) VALUES ('b_work', 'worker', 'n1', 'claude-acp', 'claude-sonnet-4-6', '/tmp', ?)")
+      .run(now);
+
+    const insSess = rawDb.prepare(
+      `INSERT INTO sessions (id, bot_id, node_id, parent_session_id, root_session_id, provider, model, status, last_turn_context_tokens, rolled_over_to, created_at, updated_at)
+       VALUES (?, ?, 'n1', ?, ?, 'codex-acp', 'gpt-5.4', ?, ?, ?, ?, ?)`,
+    );
+    // 3-gen rollover chain: s_g1 -> s_g2 (via rolled_over_to) -> s_g3 (via session_rolled_over event only!)
+    insSess.run("s_g1", "b_coord", null, "s_g1", "closed", 180_000, "s_g2", now - 3000, now - 2500);
+    insSess.run("s_g2", "b_coord", "s_g1", "s_g1", "closed", 165_000, null, now - 2000, now - 1500);
+    insSess.run("s_g3", "b_coord", "s_g2", "s_g1", "idle", 42_000, null, now - 1000, now - 500);
+    // Delegated child + its rollover
+    insSess.run("s_del1", "b_work", "s_g1", "s_g1", "closed", 170_000, "s_del2", now - 2400, now - 1800);
+    insSess.run("s_del2", "b_work", "s_del1", "s_g1", "idle", 31_000, null, now - 1700, now - 900);
+    // Standalone root
+    insSess.run("s_solo", "b_coord", null, "s_solo", "idle", null, null, now - 500, now - 100);
+    // Corrupted rollover cycle: s_cyc1 <-> s_cyc2 (must not infinite loop!)
+    insSess.run("s_cyc1", "b_coord", null, "s_cyc1", "closed", 50_000, "s_cyc2", now - 4000, now - 3900);
+    insSess.run("s_cyc2", "b_coord", "s_cyc1", "s_cyc1", "closed", 55_000, "s_cyc1", now - 3800, now - 3700);
+
+    rawDb
+      .prepare(
+        "INSERT INTO session_events (event_id, session_id, turn_index, generation, kind, payload_json, created_at) VALUES ('ev_ro_g2', 's_g2', 2, 1, 'session_rolled_over', ?, ?)",
+      )
+      .run(JSON.stringify({ successorSessionId: "s_g3", reason: "window >= 80%" }), now - 1500);
+    rawDb.close();
+
+    // First open migrates v8 -> v9+
+    const migrated = new CoreDatabase(legacyV8Path);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(9);
+    const meta = migrated.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get() as {
+      value: string;
+    };
+    expect(meta.value).toBe(String(SCHEMA_VERSION));
+
+    // Verify idx_sessions_logical_lane_id exists
+    const idxRow = migrated.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_sessions_logical_lane_id'")
+      .get() as { name?: string } | undefined;
+    expect(idxRow?.name).toBe("idx_sessions_logical_lane_id");
+
+    const orch = new CoreOrchestrator(migrated, new CoreEventBus());
+    expect(orch.getSession("s_g1")).toMatchObject({
+      edgeKind: "root",
+      logicalLaneId: "s_g1",
+      peakContextTokens: 180_000,
+    });
+    expect(orch.getSession("s_g2")).toMatchObject({
+      edgeKind: "rollover",
+      logicalLaneId: "s_g1",
+      peakContextTokens: 165_000,
+      rolledOverTo: "s_g3",
+    });
+    expect(orch.getSession("s_g3")).toMatchObject({
+      edgeKind: "rollover",
+      logicalLaneId: "s_g1",
+      peakContextTokens: 42_000,
+    });
+    expect(orch.getSession("s_del1")).toMatchObject({
+      edgeKind: "delegation",
+      logicalLaneId: "s_del1",
+      peakContextTokens: 170_000,
+    });
+    expect(orch.getSession("s_del2")).toMatchObject({
+      edgeKind: "rollover",
+      logicalLaneId: "s_del1",
+      peakContextTokens: 31_000,
+    });
+    expect(orch.getSession("s_solo")).toMatchObject({
+      edgeKind: "root",
+      logicalLaneId: "s_solo",
+      peakContextTokens: 0,
+    });
+    // Cycle-safe convergence on earliest node s_cyc1
+    expect(orch.getSession("s_cyc1")?.logicalLaneId).toBe("s_cyc1");
+    expect(orch.getSession("s_cyc2")?.logicalLaneId).toBe("s_cyc1");
+    migrated.close();
+
+    // Second open is 100% idempotent
+    const reopened = new CoreDatabase(legacyV8Path);
+    const orch2 = new CoreOrchestrator(reopened, new CoreEventBus());
+    expect(orch2.getSession("s_g3")?.logicalLaneId).toBe("s_g1");
+    expect(orch2.getSession("s_del2")?.edgeKind).toBe("rollover");
+    reopened.close();
+  });
+
+  it("v0.7.2b [Rollover Engine]: resolves provider-aware context windows, tracks peak_context_tokens, and returns continuityBrief + rolloverReason on receipt", () => {
+    // 1. Provider/model default context windows
+    expect(resolveDefaultContextWindowTokens("gemini-acp", "gemini-2.5-pro")).toBe(1_000_000);
+    expect(resolveDefaultContextWindowTokens("agy-acp", "gemini-2.5-flash")).toBe(1_000_000);
+    expect(resolveDefaultContextWindowTokens("agy-acp", "custom-alias")).toBe(1_000_000);
+    expect(resolveDefaultContextWindowTokens("agy-acp", "claude-sonnet-4-6")).toBe(200_000);
+    expect(resolveDefaultContextWindowTokens("claude-acp", "claude-opus-4-6")).toBe(200_000);
+    expect(resolveDefaultContextWindowTokens("codex-acp", "gpt-5.4")).toBe(272_000);
+    expect(resolveDefaultContextWindowTokens("codex-acp", "o3")).toBe(272_000);
+    expect(resolveDefaultContextWindowTokens("codex-acp", "o4-mini")).toBe(272_000);
+    expect(resolveDefaultContextWindowTokens("custom-acp", "unknown-model")).toBe(200_000);
+
+    const { db, bus, orch, bot } = setupEngine();
+    orch.updateBot(bot.id, { tokenBudgetPerRoot: 0 });
+
+    // Gemini session automatically gets 1,000,000 context window; explicit override still wins
+    const gemSess = orch.createSession({
+      botId: bot.id,
+      provider: "gemini-acp",
+      model: "gemini-2.5-pro",
+      title: "Large context task",
+    });
+    expect(gemSess.contextWindowTokens).toBe(1_000_000);
+    expect(gemSess.edgeKind).toBe("root");
+    expect(gemSess.logicalLaneId).toBe(gemSess.id);
+
+    const overrideSess = orch.createSession({
+      botId: bot.id,
+      provider: "gemini-acp",
+      model: "gemini-2.5-pro",
+      contextWindowTokens: 120_000,
+    });
+    expect(overrideSess.contextWindowTokens).toBe(120_000);
+
+    // 250k peak context on 1M Gemini window = 25% -> ok (NOT false rollover!)
+    const t1 = orch.submitTurn({
+      callerId: "web",
+      requestId: "gem-t1",
+      sessionId: gemSess.id,
+      userPrompt: "Inspect packages/core-engine/src/orchestrator.ts for PR #77",
+    });
+    orch.ingestTurnEvent({
+      sessionId: gemSess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: {
+        type: "usage",
+        inputTokens: 4_500_000,
+        cachedTokens: 4_100_000,
+        outputTokens: 15_000,
+        peakContextTokens: 250_000,
+      },
+    });
+    orch.ingestTurnEvent({
+      sessionId: gemSess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: "Inspected orchestrator.ts cleanly." },
+    });
+    expect(orch.getSession(gemSess.id)?.peakContextTokens).toBe(250_000);
+    expect(orch.assessRollover(gemSess.id).level).toBe("ok");
+    expect(orch.assessRollover(gemSess.id).windowRatio).toBeCloseTo(0.25, 4);
+
+    // Bump peak context to 820k (82% >= 80%) -> triggers hard_rollover on next submitTurn
+    const t2 = orch.submitTurn({
+      callerId: "web",
+      requestId: "gem-t2",
+      sessionId: gemSess.id,
+      userPrompt: "Deep audit across modules",
+    });
+    orch.ingestTurnEvent({
+      sessionId: gemSess.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: {
+        type: "usage",
+        inputTokens: 900_000,
+        cachedTokens: 600_000,
+        outputTokens: 8_000,
+        peakContextTokens: 820_000,
+      },
+    });
+    orch.ingestTurnEvent({
+      sessionId: gemSess.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: { type: "done", finalText: "Completed audit of packages/core-engine/src/database.ts." },
+    });
+
+    const rolloverBroadcasts: Array<{ kind: string; payload: unknown }> = [];
+    const unsub = bus.onDurable((evt) => {
+      if (evt.kind === "session_rolled_over") rolloverBroadcasts.push(evt);
+    });
+
+    const t3 = orch.submitTurn({
+      callerId: "web",
+      requestId: "gem-t3",
+      sessionId: gemSess.id,
+      userPrompt: "Apply fixes now",
+    });
+    unsub();
+
+    expect(t3.rolledOverFrom).toBe(gemSess.id);
+    expect(t3.sessionId).not.toBe(gemSess.id);
+    expect(t3.rolloverReason).toContain("82.0%");
+    expect(t3.continuityBrief).toContain("## 当前目标");
+    expect(t3.continuityBrief).toContain("## 已完成改动与产物");
+    expect(t3.continuityBrief).toContain("## 阻塞与未决风险");
+    expect(t3.continuityBrief).toContain("## 下一步动作");
+
+    // Idempotent retry returns the exact same receipt including continuityBrief & rolloverReason
+    const t3Retry = orch.submitTurn({
+      callerId: "web",
+      requestId: "gem-t3",
+      sessionId: gemSess.id,
+      userPrompt: "Apply fixes now",
+    });
+    expect(t3Retry.deduplicated).toBe(true);
+    expect(t3Retry.sessionId).toBe(t3.sessionId);
+    expect(t3Retry.rolloverReason).toBe(t3.rolloverReason);
+    expect(t3Retry.continuityBrief).toBe(t3.continuityBrief);
+
+    // Successor session metadata and durable broadcast verified
+    const successor = orch.getSession(t3.sessionId)!;
+    expect(successor.edgeKind).toBe("rollover");
+    expect(successor.logicalLaneId).toBe(gemSess.id);
+    expect(successor.peakContextTokens).toBe(0);
+    expect(rolloverBroadcasts).toHaveLength(1);
+    expect(rolloverBroadcasts[0]?.payload).toMatchObject({
+      successorSessionId: successor.id,
+      rolloverReason: t3.rolloverReason,
+      continuityBrief: t3.continuityBrief,
+    });
+
+    db.close();
+  });
+
+  it("v0.7.2b [Continuity Brief]: produces structured 4-section brief with Workstream briefMd, full paths, errors, unfinished plan, and supports async Fast-Tier hook with fallback", async () => {
+    // 1. Direct deterministic brief quality check (preserves full paths, PR IDs, last 2 conclusions, errors, unfinished plan, <= 1500 chars)
+    const longConclusion1 =
+      "Updated packages/core-engine/src/database.ts to bump schema version to v9 and backfill logical_lane_id cleanly for PR #108 and ISSUE-404 without dropping historical rows. Verified idempotent reopening across legacy fixtures.";
+    const longConclusion2 =
+      "Implemented packages/core-engine/src/orchestrator.ts trace aggregation and validated weighted cost accounting across multi-bot delegations; remaining test verification pending on apps/web/src/components/RightInspector.tsx.";
+    const brief = buildDeterministicContinuityBrief({
+      title: "Delegation & Rollover Upgrade",
+      workstreamTitle: "Platform Telemetry v0.7.2",
+      workstreamBriefMd: "Deliver objective delegation graph, continuous rollover stream, and generic Observatory metrics.",
+      rolloverReason: "Context window ratio 83.5% >= 80%",
+      latestPlan: {
+        entries: [
+          { content: "Migrate SQLite to v9", status: "completed", priority: "high" },
+          { content: "Wire TaskCollaborationGraph in RightInspector", status: "in_progress", priority: "high" },
+          { content: "Add E2E rollover verification", status: "pending", priority: "medium" },
+        ],
+        source: "acp",
+        turnIndex: 2,
+        updatedAt: Date.now(),
+      },
+      events: [
+        { turnIndex: 1, kind: "user_msg", payload: { text: "Upgrade schema and rollover brief for PR #108" } },
+        {
+          turnIndex: 1,
+          kind: "tool_call",
+          payload: { name: "replace_file_content", input: { TargetFile: "packages/core-engine/src/database.ts" } },
+        },
+        { turnIndex: 1, kind: "assistant_final", payload: { finalText: longConclusion1 } },
+        {
+          turnIndex: 2,
+          kind: "tool_result",
+          payload: { isError: true, output: "TypeError: Cannot read properties of undefined in packages/protocol/src/trace.ts:42" },
+        },
+        { turnIndex: 2, kind: "assistant_final", payload: { finalText: longConclusion2 } },
+      ],
+    });
+
+    expect(brief.length).toBeLessThanOrEqual(1500);
+    expect(brief).toContain("## 当前目标");
+    expect(brief).toContain("## 已完成改动与产物");
+    expect(brief).toContain("## 阻塞与未决风险");
+    expect(brief).toContain("## 下一步动作");
+    expect(brief).toContain("Platform Telemetry v0.7.2");
+    expect(brief).toContain("packages/core-engine/src/database.ts");
+    expect(brief).toContain("packages/core-engine/src/orchestrator.ts");
+    expect(brief).toContain("PR #108");
+    expect(brief).toContain("ISSUE-404");
+    expect(brief).toContain("TypeError: Cannot read properties of undefined");
+    expect(brief).toContain("Unfinished Plan Steps:");
+    expect(brief).toContain("Wire TaskCollaborationGraph in RightInspector");
+    expect(brief).not.toContain("Migrate SQLite to v9"); // completed step omitted from unfinished list
+
+    // 2. Async Fast-Tier generator hook on CoreOrchestratorOptions + clean fallback when hook fails
+    const db = new CoreDatabase(":memory:");
+    const bus = new CoreEventBus();
+    let hookMode: "succeed" | "fail" = "succeed";
+    let hookCalls = 0;
+    const orch = new CoreOrchestrator(db, bus, {
+      generateContinuityBrief: async (ctx) => {
+        hookCalls += 1;
+        if (hookMode === "fail") throw new Error("fast_tier_unavailable");
+        return `## 当前目标\nFast-Tier Summary for ${ctx.workstreamTitle ?? "session"}\n\n## 已完成改动与产物\n- Preserved ${ctx.events.length} events\n\n## 阻塞与未决风险\n- None\n\n## 下一步动作\n- Continue`;
+      },
+    });
+    orch.upsertNode({
+      id: "n-fast",
+      name: "Fast Node",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pk",
+      capabilities: { acpProviders: ["codex-acp"], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+    });
+    const bot = orch.createBot({
+      id: "bot-fast",
+      name: "fast-bot",
+      defaultNodeId: "n-fast",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      homeDir: "/tmp",
+      tokenBudgetPerRoot: 0,
+    });
+    const ws = orch.createWorkstream({
+      title: "Workstream Handoff",
+      briefMd: "Keep shared workstream context crisp across rollovers.",
+    });
+
+    const s1 = orch.createSession({
+      botId: bot.id,
+      workstreamId: ws.id,
+      contextWindowTokens: 100_000,
+    });
+    const t1 = orch.submitTurn({ callerId: "test", requestId: "ft-1", sessionId: s1.id, userPrompt: "First step" });
+    orch.ingestTurnEvent({
+      sessionId: s1.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "usage", inputTokens: 120_000, cachedTokens: 30_000, outputTokens: 2_000, peakContextTokens: 85_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: s1.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: "First step done." },
+    });
+
+    // Fast-Tier hook succeeds
+    const t2 = await orch.submitTurnAsync({
+      callerId: "test",
+      requestId: "ft-2",
+      sessionId: s1.id,
+      userPrompt: "Second step",
+    });
+    expect(hookCalls).toBe(1);
+    expect(t2.rolledOverFrom).toBe(s1.id);
+    expect(t2.continuityBrief).toContain("Fast-Tier Summary for Workstream Handoff");
+
+    // Trigger another rollover while Fast-Tier hook throws -> falls back cleanly to deterministic 4-section brief
+    orch.ingestTurnEvent({
+      sessionId: t2.sessionId,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: { type: "usage", inputTokens: 95_000, cachedTokens: 10_000, outputTokens: 1_000, peakContextTokens: 88_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: t2.sessionId,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: { type: "done", finalText: "Second step completed cleanly." },
+    });
+
+    hookMode = "fail";
+    const t3 = await orch.submitTurnAsync({
+      callerId: "test",
+      requestId: "ft-3",
+      sessionId: t2.sessionId,
+      userPrompt: "Third step",
+    });
+    expect(hookCalls).toBe(2);
+    expect(t3.rolledOverFrom).toBe(t2.sessionId);
+    expect(t3.continuityBrief).toContain("## 当前目标");
+    expect(t3.continuityBrief).toContain("Workstream Handoff");
+    expect(t3.continuityBrief).toContain("Second step completed cleanly.");
+
+    db.close();
+  });
+
+  it("v0.7.2b [Live Step Usage]: tracks step_usage strictly in-memory with zero SQLite writes, merges into live trace, and clears on completion/cancel/delete", () => {
+    const { db, bus, orch, bot } = setupEngine();
+    orch.updateBot(bot.id, { tokenBudgetPerRoot: 0 });
+    const sess = orch.createSession({ botId: bot.id, title: "Live telemetry test" });
+    const receivedStepDeltas: Array<{ sessionId: string; rootSessionId?: string; currentContextTokens: number }> = [];
+    const unsub = bus.onDelta((msg) => {
+      if (msg.delta.type === "step_usage") {
+        receivedStepDeltas.push({
+          sessionId: msg.sessionId,
+          rootSessionId: msg.rootSessionId,
+          currentContextTokens: msg.delta.currentContextTokens,
+        });
+      }
+    });
+
+    const turn = orch.submitTurn({
+      callerId: "web",
+      requestId: "live-1",
+      sessionId: sess.id,
+      userPrompt: "Run multi-step build",
+    });
+
+    // Stream live step_usage via ingestTurnEvent
+    const res1 = orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: turn.runId,
+      generation: turn.generation,
+      event: {
+        type: "step_usage",
+        inputTokens: 45_000,
+        cachedTokens: 35_000,
+        uncachedInputTokens: 10_000,
+        outputTokens: 600,
+        currentContextTokens: 45_600,
+        stepIndex: 1,
+      },
+    });
+    expect(res1.accepted).toBe(true);
+    expect(receivedStepDeltas).toHaveLength(1);
+    expect(receivedStepDeltas[0]).toMatchObject({
+      sessionId: sess.id,
+      rootSessionId: sess.id,
+      currentContextTokens: 45_600,
+    });
+
+    // Zero step_usage rows persisted to SQLite session_events!
+    const stepRows = db.db
+      .prepare("SELECT COUNT(*) AS cnt FROM session_events WHERE session_id = ? AND kind = 'step_usage'")
+      .get(sess.id) as { cnt: number };
+    expect(stepRows.cnt).toBe(0);
+
+    // Live query returns current step usage AND getTaskTrace merges it live
+    const live = orch.getLiveStepUsage(sess.id);
+    expect(live).toMatchObject({
+      sessionId: sess.id,
+      inputTokens: 45_000,
+      cachedTokens: 35_000,
+      uncachedInputTokens: 10_000,
+      outputTokens: 600,
+      currentContextTokens: 45_600,
+    });
+    const liveTrace = orch.getTaskTrace(sess.id);
+    expect(liveTrace.summary.tokens.grossInput).toBe(45_000);
+    expect(liveTrace.summary.tokens.uncachedInput).toBe(10_000);
+    expect(liveTrace.bots[0]?.sessions[0]?.hasLiveUsage).toBe(true);
+    expect(liveTrace.bots[0]?.sessions[0]?.peakContextTokens).toBe(45_600);
+
+    // Durable usage event adopts live peakContextTokens fallback & clears live entry to prevent double-counting
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: turn.runId,
+      generation: turn.generation,
+      event: { type: "usage", inputTokens: 60_000, cachedTokens: 45_000, outputTokens: 1_200 },
+    });
+    expect(orch.getLiveStepUsage(sess.id)).toBeNull();
+    expect(orch.getSession(sess.id)?.peakContextTokens).toBe(45_600);
+    expect(orch.getTaskTrace(sess.id).summary.tokens.grossInput).toBe(60_000);
+
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: turn.runId,
+      generation: turn.generation,
+      event: { type: "done", finalText: "Done" },
+    });
+
+    // recordLiveStepUsage also clears on cancelSessionTree & deleteSession
+    const turn2 = orch.submitTurn({ callerId: "web", requestId: "live-2", sessionId: sess.id, userPrompt: "Cancel me" });
+    orch.recordLiveStepUsage(sess.id, {
+      runId: turn2.runId,
+      generation: turn2.generation,
+      inputTokens: 12_000,
+      cachedTokens: 8_000,
+      uncachedInputTokens: 4_000,
+      outputTokens: 200,
+      currentContextTokens: 12_200,
+    });
+    expect(orch.getLiveStepUsage(sess.id)).not.toBeNull();
+    orch.cancelSessionTree(sess.id, "user_cancelled");
+    expect(orch.getLiveStepUsage(sess.id)).toBeNull();
+
+    // Stale generation step_usage is ignored
+    const stale = orch.recordLiveStepUsage(sess.id, {
+      runId: turn2.runId,
+      generation: turn2.generation,
+      inputTokens: 5_000,
+      cachedTokens: 0,
+      uncachedInputTokens: 5_000,
+      outputTokens: 100,
+      currentContextTokens: 5_100,
+    });
+    expect(stale).toBeNull();
+
+    // deleteSession clears live usage
+    const sessDel = orch.createSession({ botId: bot.id });
+    orch.recordLiveStepUsage(sessDel.id, {
+      inputTokens: 1_000,
+      cachedTokens: 0,
+      uncachedInputTokens: 1_000,
+      outputTokens: 50,
+      currentContextTokens: 1_050,
+    });
+    expect(orch.getLiveStepUsage(sessDel.id)).not.toBeNull();
+    orch.deleteSession(sessDel.id);
+    expect(orch.getLiveStepUsage(sessDel.id)).toBeNull();
+
+    unsub();
+    db.close();
+  });
+
+  it("v0.7.2b [TaskTrace, WorkstreamTrace & RolloverChain]: aggregates cross-node bots, delegation continuations, duration breakdown, anomalies, and rollover generations", () => {
+    const { db, orch } = setupEngine();
+    orch.upsertNode({
+      id: "node-2",
+      name: "Secondary Worker Node",
+      platform: "darwin",
+      arch: "arm64",
+      publicKey: "pk-node-2",
+      capabilities: { acpProviders: ["claude-acp", "codex-acp"], herdrCore: true, agentBrowser: false, osSandbox: "seatbelt", cow: "apfs" },
+    });
+
+    const botCoord = orch.createBot({
+      id: "bot-coord",
+      name: "coordinator-bot",
+      defaultNodeId: "node-1",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      homeDir: "/tmp",
+      tokenBudgetPerRoot: 0,
+    });
+    const botWorkerA = orch.createBot({
+      id: "bot-worker-a",
+      name: "backend-worker",
+      defaultNodeId: "node-2",
+      defaultProvider: "claude-acp",
+      defaultModel: "claude-sonnet-4-6",
+      homeDir: "/tmp",
+      tokenBudgetPerRoot: 0,
+    });
+    const botWorkerB = orch.createBot({
+      id: "bot-worker-b",
+      name: "frontend-worker",
+      defaultNodeId: "node-2",
+      defaultProvider: "gemini-acp",
+      defaultModel: "gemini-2.5-pro",
+      homeDir: "/tmp",
+      tokenBudgetPerRoot: 0,
+    });
+
+    const ws = orch.createWorkstream({
+      title: "Cross-Machine Feature Delivery",
+      briefMd: "Coordinate backend and frontend workers.",
+    });
+
+    // Coordinator root session with 2 rollovers (Gen#1 -> Gen#2 -> Gen#3 => HIGH_ROLLOVER anomaly!)
+    const root1 = orch.createSession({
+      botId: botCoord.id,
+      workstreamId: ws.id,
+      title: "Ship telemetry feature",
+      contextWindowTokens: 100_000,
+    });
+    const rt1 = orch.submitTurn({ callerId: "cli", requestId: "tr-r1", sessionId: root1.id, userPrompt: "Plan work" });
+    orch.ingestTurnEvent({
+      sessionId: root1.id,
+      runId: rt1.runId,
+      generation: rt1.generation,
+      event: { type: "usage", inputTokens: 200_000, cachedTokens: 150_000, outputTokens: 4_000, peakContextTokens: 85_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: root1.id,
+      runId: rt1.runId,
+      generation: rt1.generation,
+      event: { type: "done", finalText: "Plan ready." },
+    });
+
+    // Rollover #1 -> Gen#2
+    const rt2 = orch.submitTurn({ callerId: "cli", requestId: "tr-r2", sessionId: root1.id, userPrompt: "Coordinate phase 2" });
+    const root2Id = rt2.sessionId;
+    orch.ingestTurnEvent({
+      sessionId: root2Id,
+      runId: rt2.runId,
+      generation: rt2.generation,
+      event: { type: "usage", inputTokens: 150_000, cachedTokens: 100_000, outputTokens: 3_000, peakContextTokens: 86_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: root2Id,
+      runId: rt2.runId,
+      generation: rt2.generation,
+      event: { type: "done", finalText: "Phase 2 ready." },
+    });
+
+    // Rollover #2 -> Gen#3
+    const rt3 = orch.submitTurn({ callerId: "cli", requestId: "tr-r3", sessionId: root2Id, userPrompt: "Coordinate phase 3" });
+    const root3Id = rt3.sessionId;
+    orch.ingestTurnEvent({
+      sessionId: root3Id,
+      runId: rt3.runId,
+      generation: rt3.generation,
+      event: { type: "usage", inputTokens: 50_000, cachedTokens: 40_000, outputTokens: 1_000, peakContextTokens: 30_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: root3Id,
+      runId: rt3.runId,
+      generation: rt3.generation,
+      event: { type: "done", finalText: "All done." },
+    });
+
+    // Delegation 1 -> botWorkerA (2 turns on same session = round 1 + continuation round 2; + L2 approval wait 45s + long tool 130s)
+    const childA1 = orch.createSession({
+      botId: botWorkerA.id,
+      parentSessionId: root1.id,
+      workstreamId: ws.id,
+      title: "Backend API implementation",
+    });
+    const ca1t1 = orch.submitTurn({
+      callerId: "hub",
+      requestId: "tr-ca1-t1",
+      sessionId: childA1.id,
+      userPrompt: "Implement trace endpoint",
+    });
+    // Simulate L2 approval wait of 45,000 ms
+    const apprStart = Date.now() - 45_000;
+    orch.recordApprovalRequest({
+      approvalId: "appr_trace_1",
+      sessionId: childA1.id,
+      runId: ca1t1.runId,
+      generation: ca1t1.generation,
+      source: "acp_permission_request",
+      level: "L2",
+      toolName: "bash",
+      summary: "Run migration script",
+      createdAt: apprStart,
+    });
+    orch.resolveApproval({
+      approvalId: "appr_trace_1",
+      sessionId: childA1.id,
+      decision: "allow_once",
+      resolvedBy: "owner",
+      dispatchToNode: false,
+    });
+    orch.ingestTurnEvent({
+      sessionId: childA1.id,
+      runId: ca1t1.runId,
+      generation: ca1t1.generation,
+      event: { type: "tool_start", callId: "long_sh", name: "bash -lc 'cargo test'", input: {} },
+    });
+    orch.ingestTurnEvent({
+      sessionId: childA1.id,
+      runId: ca1t1.runId,
+      generation: ca1t1.generation,
+      event: { type: "tool_end", callId: "long_sh", output: "ok", isError: false, durationMs: 130_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: childA1.id,
+      runId: ca1t1.runId,
+      generation: ca1t1.generation,
+      event: { type: "usage", inputTokens: 300_000, cachedTokens: 270_000, outputTokens: 5_000, peakContextTokens: 60_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: childA1.id,
+      runId: ca1t1.runId,
+      generation: ca1t1.generation,
+      event: { type: "done", finalText: "API implemented." },
+    });
+    orch.enqueuePendingChildReport({
+      parentSessionId: root3Id,
+      childSessionId: childA1.id,
+      botName: botWorkerA.name,
+      status: "completed",
+      summaryText: "API ready",
+    });
+
+    // Continuation turn 2 on same childA1 session
+    const ca1t2 = orch.submitTurn({
+      callerId: "hub",
+      requestId: "tr-ca1-t2",
+      sessionId: childA1.id,
+      userPrompt: "Add pagination to trace endpoint",
+    });
+    orch.ingestTurnEvent({
+      sessionId: childA1.id,
+      runId: ca1t2.runId,
+      generation: ca1t2.generation,
+      event: { type: "done", finalText: "Pagination added." },
+    });
+    orch.enqueuePendingChildReport({
+      parentSessionId: root3Id,
+      childSessionId: childA1.id,
+      botName: botWorkerA.name,
+      status: "completed",
+      summaryText: "Pagination ready",
+    });
+
+    // Delegation 2 -> botWorkerB (currently running with live step_usage!)
+    const childB1 = orch.createSession({
+      botId: botWorkerB.id,
+      parentSessionId: root2Id,
+      workstreamId: ws.id,
+      title: "Frontend visualization",
+    });
+    const cb1t1 = orch.submitTurn({
+      callerId: "hub",
+      requestId: "tr-cb1-t1",
+      sessionId: childB1.id,
+      userPrompt: "Build collaboration graph",
+    });
+    orch.ingestTurnEvent({
+      sessionId: childB1.id,
+      runId: cb1t1.runId,
+      generation: cb1t1.generation,
+      event: {
+        type: "step_usage",
+        inputTokens: 20_000,
+        cachedTokens: 15_000,
+        uncachedInputTokens: 5_000,
+        outputTokens: 500,
+        currentContextTokens: 20_500,
+      },
+    });
+
+    // Calling getTaskTrace with ANY child or rollover session ID resolves root1!
+    const trace = TaskTraceResponseSchema.parse(orch.getTaskTrace(childA1.id));
+    expect(trace.rootSessionId).toBe(root1.id);
+    expect(trace.workstreamId).toBe(ws.id);
+    expect(trace.summary.botCount).toBe(3);
+    expect(trace.summary.sessionCount).toBe(5); // root1 + root2 + root3 + childA1 + childB1
+    expect(trace.summary.rolloverCount).toBe(2); // ONLY root2 & root3!
+    expect(trace.summary.delegationCount).toBe(3); // 2 rounds to workerA + 1 round to workerB (rollovers NOT counted!)
+    // Total gross input: 200k + 150k + 50k + 300k + 20k(live) = 720k
+    expect(trace.summary.tokens.grossInput).toBe(720_000);
+    expect(trace.summary.tokens.cachedInput).toBe(575_000);
+    expect(trace.summary.tokens.uncachedInput).toBe(145_000);
+    expect(trace.summary.tokens.output).toBe(13_500);
+    expect(trace.summary.toolMs).toBe(130_000);
+    expect(trace.summary.approvalWaitMs).toBeGreaterThanOrEqual(44_000);
+
+    // Edges: rollovers excluded; workerA edge has 2 rounds (round 1 isContinuation=false, round 2 isContinuation=true) & 2 reports
+    expect(trace.edges).toHaveLength(2);
+    const edgeA = trace.edges.find((e) => e.toBotId === botWorkerA.id)!;
+    expect(edgeA.fromBotId).toBe(botCoord.id);
+    expect(edgeA.roundCount).toBe(2);
+    expect(edgeA.reportCount).toBe(2);
+    expect(edgeA.rounds[0]?.isContinuation).toBe(false);
+    expect(edgeA.rounds[1]?.isContinuation).toBe(true);
+
+    // Objective anomalies detected: L2_APPROVAL_WAIT, LONG_TOOL_RUN, HIGH_ROLLOVER
+    const codes = new Set(trace.anomalies.map((a) => a.code));
+    expect(codes.has("L2_APPROVAL_WAIT")).toBe(true);
+    expect(codes.has("LONG_TOOL_RUN")).toBe(true);
+    expect(codes.has("HIGH_ROLLOVER")).toBe(true);
+
+    // Rollover chain query from middle generation returns [Gen#1, Gen#2, Gen#3] in exact order
+    const chain = RolloverChainResponseSchema.parse(orch.getSessionRolloverChain(root2Id));
+    expect(chain.logicalLaneId).toBe(root1.id);
+    expect(chain.currentSessionId).toBe(root2Id);
+    expect(chain.latestSessionId).toBe(root3Id);
+    expect(chain.rolloverCount).toBe(2);
+    expect(chain.generations.map((g) => g.sessionId)).toEqual([root1.id, root2Id, root3Id]);
+    expect(chain.generations.map((g) => g.generationIndex)).toEqual([1, 2, 3]);
+    expect(chain.generations[0]?.rolloverReason).toContain("85.0%");
+    expect(chain.generations[0]?.continuityBrief).toContain("## 当前目标");
+
+    // Workstream trace aggregates across multiple distinct root task trees!
+    const rootOther = orch.createSession({
+      botId: botCoord.id,
+      workstreamId: ws.id,
+      title: "Second root task in same workstream",
+    });
+    const wsTrace = TaskTraceResponseSchema.parse(orch.getWorkstreamTrace(ws.id));
+    expect(wsTrace.workstreamId).toBe(ws.id);
+    expect(wsTrace.summary.sessionCount).toBe(6);
+    expect(wsTrace.rootSessionIds).toContain(root1.id);
+    expect(wsTrace.rootSessionIds).toContain(rootOther.id);
+
+    db.close();
+  });
+
+  it("v0.7.2 [BE-P0-5]: strips NUL/control chars, falls back smoothly from FTS5 errors to LIKE, and generates boundary-aware snippets", () => {
+    const { db, orch, bot } = setupEngine();
+
+    const ws = orch.createWorkstream({
+      title: "Telemetry Pipeline Refactor",
+      briefMd: "Investigate foobar metrics and authentication_controller_service throughput cleanly.",
+    });
+    orch.upsertWorkstreamDoc(ws.id, "design", {
+      title: "Design Notes",
+      contentMd: "Ensure foobar and quoted \"alpha\" syntax never crashes search.",
+    });
+
+    const sess = orch.createSession({ botId: bot.id, workstreamId: ws.id, title: "Search hardening" });
+    const t1 = orch.submitTurn({
+      callerId: "test",
+      requestId: "bep05-1",
+      sessionId: sess.id,
+      userPrompt:
+        "Please inspect supercalifragilistic_identifier_token around foobar and verify boundary_safe_context_window slicing behavior.",
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: {
+        type: "done",
+        finalText:
+          "Verified supercalifragilistic_identifier_token alongside foobar and quoted \"alpha\" handling cleanly.",
+      },
+    });
+
+    // 1. NUL bytes and C0 control chars NEVER throw across searchWorkstreams, searchHistory, searchSessionEvents
+    const wsNul = orch.searchWorkstreams("foo\0bar");
+    expect(wsNul).toHaveLength(1);
+    expect(wsNul[0]?.workstreamId).toBe(ws.id);
+
+    const histNul = orch.searchHistory("foo\0bar");
+    expect(histNul).toHaveLength(1);
+    expect(histNul[0]?.sessionId).toBe(sess.id);
+    expect(histNul[0]?.snippet).toContain("<mark>foobar</mark>");
+
+    const evtNul = orch.searchSessionEvents("foo\x00\x01\x07\x1fbar");
+    expect(evtNul).toHaveLength(1);
+    expect(evtNul[0]?.sessionId).toBe(sess.id);
+
+    // Pure control-char queries return empty arrays cleanly
+    expect(orch.searchWorkstreams("\0\x01\x08\x1f")).toEqual([]);
+    expect(orch.searchHistory("\0\x02\x0b\x0c")).toEqual([]);
+    expect(orch.searchSessionEvents("\0")).toEqual([]);
+
+    // 2. Malformed FTS5 syntax / unbalanced quotes NEVER throw
+    expect(() => orch.searchWorkstreams('""" OR NOT (')).not.toThrow();
+    expect(() => orch.searchHistory('""" OR NOT (')).not.toThrow();
+    expect(() => orch.searchSessionEvents('foo"bar AND NEAR/')).not.toThrow();
+    expect(orch.searchHistory('"alpha"')).toHaveLength(1);
+    expect(orch.searchWorkstreams('"alpha"')).toHaveLength(1);
+
+    // 3. Boundary-aware snippet generation in searchHistory avoids mid-word slicing
+    const boundaryHits = orch.searchHistory("foobar");
+    expect(boundaryHits).toHaveLength(1);
+    const snippet = boundaryHits[0]!.snippet;
+    // Must not slice supercalifragilistic_identifier_token in half if included
+    if (snippet.includes("identifier_token")) {
+      expect(snippet).toContain("supercalifragilistic_identifier_token");
+    }
+
+    db.close();
+  });
+
+  it("v0.7.2 [BE-P1-4]: cleanSessionPreviewText strips closed/unclosed visual blocks and preserves underscores & path tildes", () => {
+    // 1. Closed nous-visual and html-visual blocks become [可视化卡片] without leaking HTML
+    const withClosedVisual = [
+      "构建指标汇总：",
+      "```nous-visual",
+      "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body><div>Chart</div></body></html>",
+      "```",
+      "请查看详情。",
+    ].join("\n");
+    const cleanedClosed = cleanSessionPreviewText(withClosedVisual);
+    expect(cleanedClosed).toContain("[可视化卡片]");
+    expect(cleanedClosed).not.toContain("DOCTYPE");
+    expect(cleanedClosed).not.toContain("<html>");
+    expect(cleanedClosed).toContain("构建指标汇总");
+
+    // 2. Unclosed trailing html-visual / nous-visual blocks are stripped too
+    const withUnclosedVisual = "分析完成：\n```html-visual\n<!DOCTYPE html><html><body><div>Streaming...";
+    const cleanedUnclosed = cleanSessionPreviewText(withUnclosedVisual);
+    expect(cleanedUnclosed).toContain("[可视化卡片]");
+    expect(cleanedUnclosed).not.toContain("DOCTYPE");
+    expect(cleanedUnclosed).not.toContain("Streaming");
+
+    // 3. Intra-word underscores and path tildes are strictly preserved while markdown formatting is stripped
+    const cleanedIdentifiers = cleanSessionPreviewText(
+      "已更新 `feature_build_1a2b3c` 与 **nous_bot_delegate**，二进制位于 `~/.local/bin/nous`，_斜体_ 和 ~~旧方案~~ 已清理。",
+    );
+    expect(cleanedIdentifiers).toContain("feature_build_1a2b3c");
+    expect(cleanedIdentifiers).toContain("nous_bot_delegate");
+    expect(cleanedIdentifiers).toContain("~/.local/bin/nous");
+    expect(cleanedIdentifiers).toContain("斜体");
+    expect(cleanedIdentifiers).toContain("旧方案");
+    expect(cleanedIdentifiers).not.toContain("**");
+    expect(cleanedIdentifiers).not.toContain("~~");
+    expect(cleanedIdentifiers).not.toContain("`");
+  });
+
+  it("v0.7.2 [BE-P0-3]: bindSessionToWorkstream with includeSubtree on non-root binds ONLY target + descendants, leaving parent & siblings untouched", () => {
+    const { db, orch, bot } = setupEngine();
+    const wsOriginal = orch.createWorkstream({ title: "Original Workstream" });
+    const wsTarget = orch.createWorkstream({ title: "Target Workstream" });
+
+    // Tree: root -> childA -> grandChildA1, and root -> siblingB
+    const root = orch.createSession({ botId: bot.id, workstreamId: wsOriginal.id, title: "Root" });
+    const childA = orch.createSession({
+      botId: bot.id,
+      parentSessionId: root.id,
+      workstreamId: wsOriginal.id,
+      title: "Child A",
+    });
+    const grandChildA1 = orch.createSession({
+      botId: bot.id,
+      parentSessionId: childA.id,
+      workstreamId: wsOriginal.id,
+      title: "Grandchild A1",
+    });
+    const siblingB = orch.createSession({
+      botId: bot.id,
+      parentSessionId: root.id,
+      workstreamId: wsOriginal.id,
+      title: "Sibling B",
+    });
+
+    // 1. Non-root includeSubtree: true binds ONLY childA + grandChildA1, NEVER touching root or siblingB!
+    const nonRootRes = orch.bindSessionToWorkstream(childA.id, wsTarget.id, { includeSubtree: true });
+    expect(nonRootRes.updatedSessionIds.sort()).toEqual([childA.id, grandChildA1.id].sort());
+    expect(orch.getSession(childA.id)?.workstreamId).toBe(wsTarget.id);
+    expect(orch.getSession(grandChildA1.id)?.workstreamId).toBe(wsTarget.id);
+    expect(orch.getSession(root.id)?.workstreamId).toBe(wsOriginal.id);
+    expect(orch.getSession(siblingB.id)?.workstreamId).toBe(wsOriginal.id);
+
+    // 2. Root includeSubtree: true covers unbound and same-workstream descendants of root,
+    //    while NOT silently overwriting childA / grandChildA1 already moved to wsTarget (R3-P1-3).
+    const siblingUnbound = orch.createSession({
+      botId: bot.id,
+      parentSessionId: root.id,
+      title: "Unbound Sibling C",
+    });
+    const wsThird = orch.createWorkstream({ title: "Third Workstream" });
+    const rootRes = orch.bindSessionToWorkstream(root.id, wsThird.id, { includeSubtree: true });
+    expect(rootRes.updatedSessionIds.sort()).toEqual([root.id, siblingB.id, siblingUnbound.id].sort());
+    expect(orch.getSession(root.id)?.workstreamId).toBe(wsThird.id);
+    expect(orch.getSession(siblingB.id)?.workstreamId).toBe(wsThird.id);
+    expect(orch.getSession(siblingUnbound.id)?.workstreamId).toBe(wsThird.id);
+    expect(orch.getSession(childA.id)?.workstreamId).toBe(wsTarget.id);
+    expect(orch.getSession(grandChildA1.id)?.workstreamId).toBe(wsTarget.id);
+
+    db.close();
+  });
+
+  it("v0.7.2 [BE-P1-1]: prepareRollback restores usage tokens (preventing 600% Turn 0 false rollover) and rollover persists turn 0 carriedPlan", () => {
+    const { db, orch, bot } = setupEngine();
+    orch.updateBot(bot.id, { tokenBudgetPerRoot: 0 });
+
+    // Part A: prepareRollback resets/restores last_turn_input_tokens, last_turn_context_tokens, peak_context_tokens
+    const sess = orch.createSession({ botId: bot.id, contextWindowTokens: 200_000 });
+    const t1 = orch.submitTurn({ callerId: "test", requestId: "p11-t1", sessionId: sess.id, userPrompt: "Turn 1" });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "usage", inputTokens: 120_000, cachedTokens: 90_000, outputTokens: 2_000, peakContextTokens: 45_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: "Turn 1 complete" },
+    });
+
+    const t2 = orch.submitTurn({ callerId: "test", requestId: "p11-t2", sessionId: sess.id, userPrompt: "Turn 2" });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: {
+        type: "usage",
+        inputTokens: 1_200_000,
+        cachedTokens: 1_100_000,
+        outputTokens: 5_000,
+        peakContextTokens: 140_000,
+      },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: { type: "done", finalText: "Turn 2 complete" },
+    });
+
+    // Roll back to Turn 1 -> restores Turn 1's usage (120k input, 45k context)
+    const atTurn1 = orch.prepareRollback({ sessionId: sess.id, targetTurn: 1, supportsNativeRollback: false });
+    expect(atTurn1.lastTurnInputTokens).toBe(120_000);
+    expect(atTurn1.lastTurnContextTokens).toBe(45_000);
+    expect(atTurn1.peakContextTokens).toBe(45_000);
+    expect(orch.assessRollover(sess.id).level).toBe("ok");
+    expect(orch.assessRollover(sess.id).windowRatio).toBeCloseTo(45_000 / 200_000, 4);
+
+    // Roll back to Turn 0 -> resets ALL usage token fields to 0 (NEVER 600% rollover!)
+    const atTurn0 = orch.prepareRollback({ sessionId: sess.id, targetTurn: 0, supportsNativeRollback: false });
+    expect(atTurn0.lastTurnInputTokens).toBe(0);
+    expect(atTurn0.lastTurnContextTokens).toBe(0);
+    expect(atTurn0.peakContextTokens).toBe(0);
+    expect(orch.assessRollover(sess.id)).toMatchObject({ level: "ok", windowRatio: 0 });
+
+    // Part B: rolloverSessionInTx writes turn_index = 0 plan_update for carriedPlan so Turn 0 rollback restores it
+    const sRoll = orch.createSession({ botId: bot.id, contextWindowTokens: 100_000 });
+    const rt1 = orch.submitTurn({ callerId: "test", requestId: "p11-ro1", sessionId: sRoll.id, userPrompt: "Start plan" });
+    orch.ingestTurnEvent({
+      sessionId: sRoll.id,
+      runId: rt1.runId,
+      generation: rt1.generation,
+      event: {
+        type: "plan_update",
+        planId: "plan-carry",
+        entries: [
+          { content: "Done item", status: "completed", priority: "low" },
+          { content: "Carried unfinished step", status: "in_progress", priority: "high" },
+        ],
+        source: "acp",
+      },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sRoll.id,
+      runId: rt1.runId,
+      generation: rt1.generation,
+      event: { type: "usage", inputTokens: 90_000, cachedTokens: 10_000, outputTokens: 2_000, peakContextTokens: 85_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sRoll.id,
+      runId: rt1.runId,
+      generation: rt1.generation,
+      event: { type: "done", finalText: "Triggered rollover next turn" },
+    });
+
+    // Next turn triggers hard_rollover into successor session
+    const rt2 = orch.submitTurn({ callerId: "test", requestId: "p11-ro2", sessionId: sRoll.id, userPrompt: "Continue" });
+    expect(rt2.rolledOverFrom).toBe(sRoll.id);
+    const succId = rt2.sessionId;
+    expect(orch.getSession(succId)?.latestPlan?.entries.map((e) => e.content)).toEqual(["Carried unfinished step"]);
+
+    // Turn 1 of successor overwrites/clears the plan
+    orch.ingestTurnEvent({
+      sessionId: succId,
+      runId: rt2.runId,
+      generation: rt2.generation,
+      event: { type: "plan_update", entries: [], removed: true },
+    });
+    orch.ingestTurnEvent({
+      sessionId: succId,
+      runId: rt2.runId,
+      generation: rt2.generation,
+      event: { type: "done", finalText: "Cleared plan on turn 1" },
+    });
+    expect(orch.getSession(succId)?.latestPlan).toBeNull();
+
+    // Rolling successor back to Turn 0 MUST restore the carried plan (NOT null!)
+    const rolledSucc = orch.prepareRollback({ sessionId: succId, targetTurn: 0, supportsNativeRollback: false });
+    expect(rolledSucc.latestPlan).not.toBeNull();
+    expect(rolledSucc.latestPlan?.planId).toBe("plan-carry");
+    expect(rolledSucc.latestPlan?.entries.map((e) => e.content)).toEqual(["Carried unfinished step"]);
+
+    db.close();
+  });
+
+  it("v0.7.2 [BE-P1-5 #1]: closes archived session on turn done (and after checkpoint) instead of reverting to idle", () => {
+    const { db, orch, bot } = setupEngine();
+    const ws = orch.createWorkstream({ title: "Closing Workstream" });
+
+    // 1. Non-worktree session archived while running -> done closes it directly
+    const s1 = orch.createSession({ botId: bot.id, workstreamId: ws.id, title: "Coordinator turn" });
+    const t1 = orch.submitTurn({ callerId: "test", requestId: "p15-1", sessionId: s1.id, userPrompt: "Archive workstream" });
+    expect(orch.getSession(s1.id)?.status).toBe("running");
+
+    orch.archiveWorkstream(ws.id, { closeSessions: true });
+    expect(orch.getSession(s1.id)?.archived).toBe(true);
+    expect(orch.getSession(s1.id)?.status).toBe("running");
+
+    orch.ingestTurnEvent({
+      sessionId: s1.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: "Archived cleanly." },
+    });
+    expect(orch.getSession(s1.id)?.status).toBe("closed");
+
+    // 2. Worktree session archived while running -> done enters checkpointing, checkpoint finishes to closed
+    const s2 = orch.createSession({
+      botId: bot.id,
+      worktreePath: "/tmp/wt-archived",
+      title: "Worktree turn",
+    });
+    const t2 = orch.submitTurn({ callerId: "test", requestId: "p15-2", sessionId: s2.id, userPrompt: "Finish work" });
+    orch.updateSession(s2.id, { archived: true });
+    orch.ingestTurnEvent({
+      sessionId: s2.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: { type: "done", finalText: "Work done." },
+    });
+    expect(orch.getSession(s2.id)?.status).toBe("checkpointing");
+    orch.ingestTurnEvent({
+      sessionId: s2.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: {
+        type: "checkpoint",
+        turnIndex: t2.turnIndex,
+        refName: `refs/agentos/checkpoints/${s2.id}/turn/1`,
+        commitOid: "abcdef1234567",
+      },
+    });
+    expect(orch.getSession(s2.id)?.status).toBe("closed");
+
+    db.close();
+  });
+
+  it("v0.7.2 [FE-P1-6 #3 & P2]: migrates v9->v10 offline_dismissed_at, supports dismissOfflineNode lifecycle, and keeps rolled_over_to clean", () => {
+    // 1. v9 -> v10 migration + rolled_over_to backfill hygiene (superseded = 1 and self-loops ignored!)
+    const dbPath = join(tmpdir(), `nous-v10-mig-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.db`);
+    tempDirs.push(dbPath, `${dbPath}-wal`, `${dbPath}-shm`);
+    const now = Date.now();
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '7');
+      CREATE TABLE nodes (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, arch TEXT NOT NULL,
+        public_key TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'offline', capabilities TEXT NOT NULL DEFAULT '{}',
+        allowed_roots TEXT NOT NULL DEFAULT '[]', last_heartbeat INTEGER NOT NULL,
+        cpu_load_pct REAL, memory_used_mb REAL, agent_version TEXT, meta_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE TABLE bots (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, default_node_id TEXT NOT NULL,
+        default_provider TEXT NOT NULL, default_model TEXT NOT NULL, default_effort TEXT NOT NULL DEFAULT 'medium',
+        permission_policy TEXT NOT NULL DEFAULT 'L1', max_delegation_depth INTEGER NOT NULL DEFAULT 3,
+        token_budget_per_root INTEGER NOT NULL DEFAULT 10000000, home_dir TEXT NOT NULL,
+        enabled_skills TEXT NOT NULL DEFAULT '[]', config_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, node_id TEXT NOT NULL,
+        parent_session_id TEXT, root_session_id TEXT NOT NULL, edge_kind TEXT NOT NULL DEFAULT 'root',
+        logical_lane_id TEXT, delegation_depth INTEGER NOT NULL DEFAULT 0,
+        entity_key TEXT, title TEXT, source TEXT, project_id TEXT, workstream_id TEXT, stage_tag TEXT,
+        context_mode TEXT NOT NULL DEFAULT 'standard', worktree_id TEXT, worktree_path TEXT, branch_name TEXT,
+        provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL DEFAULT 'medium',
+        context_window_tokens INTEGER NOT NULL DEFAULT 200000, last_turn_input_tokens INTEGER NOT NULL DEFAULT 0,
+        last_turn_context_tokens INTEGER, peak_context_tokens INTEGER NOT NULL DEFAULT 0,
+        native_session_ref TEXT, generation INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'idle',
+        turn_count INTEGER NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0,
+        total_input_tokens INTEGER NOT NULL DEFAULT 0, total_cached_tokens INTEGER NOT NULL DEFAULT 0,
+        total_output_tokens INTEGER NOT NULL DEFAULT 0, continuity_brief TEXT, rolled_over_to TEXT,
+        latest_plan_json TEXT, archived INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE session_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL,
+        turn_index INTEGER NOT NULL, generation INTEGER NOT NULL, kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL, duration_ms INTEGER, superseded INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+      );
+    `);
+    raw
+      .prepare("INSERT INTO nodes (id, name, platform, arch, public_key, status, last_heartbeat) VALUES ('n-off', 'Backup Node', 'linux', 'x64', 'pk', 'offline', ?)")
+      .run(now - 60_000);
+    raw
+      .prepare("INSERT INTO bots (id, name, default_node_id, default_provider, default_model, home_dir, updated_at) VALUES ('b1', 'Bot1', 'n-off', 'codex-acp', 'gpt-5', '/tmp', ?)")
+      .run(now);
+    const insSess = raw.prepare(
+      "INSERT INTO sessions (id, bot_id, node_id, parent_session_id, root_session_id, logical_lane_id, provider, model, status, created_at, updated_at) VALUES (?, 'b1', 'n-off', ?, ?, ?, 'codex-acp', 'gpt-5', 'closed', ?, ?)",
+    );
+    insSess.run("s_superseded", null, "s_superseded", "s_superseded", now - 3000, now - 3000);
+    insSess.run("s_selfloop", null, "s_selfloop", "s_selfloop", now - 2000, now - 2000);
+    insSess.run("s_valid_prev", null, "s_valid_prev", "s_valid_prev", now - 1000, now - 1000);
+    insSess.run("s_valid_next", "s_valid_prev", "s_valid_prev", "s_valid_prev", now - 500, now - 500);
+
+    const insEvt = raw.prepare(
+      "INSERT INTO session_events (event_id, session_id, turn_index, generation, kind, payload_json, superseded, created_at) VALUES (?, ?, 1, 1, 'session_rolled_over', ?, ?, ?)",
+    );
+    // Superseded rollover event MUST NOT backfill rolled_over_to
+    insEvt.run("ev_sup", "s_superseded", JSON.stringify({ successorSessionId: "s_valid_next" }), 1, now - 2900);
+    // Self-loop rollover event MUST NOT backfill rolled_over_to
+    insEvt.run("ev_self", "s_selfloop", JSON.stringify({ successorSessionId: "s_selfloop" }), 0, now - 1900);
+    // Valid rollover event DOES backfill
+    insEvt.run("ev_ok", "s_valid_prev", JSON.stringify({ successorSessionId: "s_valid_next" }), 0, now - 900);
+    raw.close();
+
+    const migrated = new CoreDatabase(dbPath);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(10);
+    const meta = migrated.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get() as {
+      value: string;
+    };
+    expect(meta.value).toBe(String(SCHEMA_VERSION));
+    const orch = new CoreOrchestrator(migrated, new CoreEventBus());
+
+    // Verify rolled_over_to backfill hygiene
+    expect(orch.getSession("s_superseded")?.rolledOverTo).toBeNull();
+    expect(orch.getSession("s_selfloop")?.rolledOverTo).toBeNull();
+    expect(orch.getSession("s_valid_prev")?.rolledOverTo).toBe("s_valid_next");
+
+    // Deleting rollover successor clears dangling rolled_over_to on predecessor
+    const delRes = orch.deleteSession("s_valid_next");
+    expect(delRes.deleted).toBe(true);
+    expect(orch.getSession("s_valid_prev")?.rolledOverTo).toBeNull();
+
+    // 2. Offline node dismiss lifecycle
+    // Offline node initially appears in listOfflineNodesForInbox
+    expect(orch.listOfflineNodesForInbox().map((n) => n.id)).toEqual(["n-off"]);
+
+    // Unknown node throws NODE_NOT_FOUND
+    expect(() => orch.dismissOfflineNode("missing-node")).toThrow(GuardrailError);
+    try {
+      orch.dismissOfflineNode("missing-node");
+    } catch (err) {
+      expect((err as GuardrailError).code).toBe("NODE_NOT_FOUND");
+    }
+
+    // Dismissing offline node hides it from inbox while keeping it in listNodes() with offlineDismissedAt
+    const dismissed = orch.dismissOfflineNode("n-off", now + 100);
+    expect(dismissed).toEqual({ nodeId: "n-off", dismissedAt: now + 100 });
+    expect(orch.getNode("n-off")?.offlineDismissedAt).toBe(now + 100);
+    expect(orch.listOfflineNodesForInbox()).toEqual([]);
+    expect(orch.listNodes().map((n) => n.id)).toEqual(["n-off"]);
+
+    // Reconnecting online via upsertNode clears offlineDismissedAt automatically; dismissing online node throws NODE_ONLINE
+    const backOnline = orch.upsertNode({
+      id: "n-off",
+      name: "Backup Node",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pk",
+      capabilities: { acpProviders: [], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+      status: "online",
+    });
+    expect(backOnline.status).toBe("online");
+    expect(backOnline.offlineDismissedAt).toBeNull();
+    try {
+      orch.dismissOfflineNode("n-off");
+      expect.unreachable("should have thrown NODE_ONLINE");
+    } catch (err) {
+      expect(err).toBeInstanceOf(GuardrailError);
+      expect((err as GuardrailError).code).toBe("NODE_ONLINE");
+    }
+
+    // Going offline again re-surfaces it in listOfflineNodesForInbox
+    orch.markNodeOffline("n-off");
+    expect(orch.listOfflineNodesForInbox().map((n) => n.id)).toEqual(["n-off"]);
+
+    // Dismiss again and verify touchNodeHeartbeat ALSO clears offlineDismissedAt when coming online
+    orch.dismissOfflineNode("n-off", now + 200);
+    expect(orch.listOfflineNodesForInbox()).toEqual([]);
+    orch.touchNodeHeartbeat("n-off", now + 300);
+    expect(orch.getNode("n-off")?.offlineDismissedAt).toBeNull();
+    orch.markNodeOffline("n-off");
+    expect(orch.listOfflineNodesForInbox().map((n) => n.id)).toEqual(["n-off"]);
+
+    migrated.close();
+
+    // Reopening DB preserves cleared rolled_over_to (does NOT re-populate dangling pointer to deleted s_valid_next!)
+    const reopened = new CoreDatabase(dbPath);
+    const orch2 = new CoreOrchestrator(reopened, new CoreEventBus());
+    expect(orch2.getSession("s_valid_prev")?.rolledOverTo).toBeNull();
+    reopened.close();
+  });
+
+  it("v0.7.2 [R2-P0-1]: deletes fallbackFlushed in findBatchForChild and preserves completed batch slots on rollover so re-dispatched/retried children always wake parent", () => {
+    const { db, orch, bot } = setupEngine();
+    orch.updateBot(bot.id, { tokenBudgetPerRoot: 0 });
+
+    const parent = orch.createSession({ botId: bot.id, title: "Batch Coordinator" });
+
+    // (a) Batch completes ('flushed') -> re-dispatch c1 completes new turn -> findBatchForChild(c1) returns null & parent wakes up
+    const c1 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "r2-c1", contextWindowTokens: 100_000 });
+    const c2 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "r2-c2" });
+    const batchDone = orch.createDelegationBatch({
+      parentSessionId: parent.id,
+      wakePolicy: "wait_all",
+      expectedSessions: [c1.id, c2.id],
+    });
+    expect(orch.findBatchForChild(c1.id)?.id).toBe(batchDone.id);
+    expect(orch.recordBatchChildCompletion(batchDone.id, c1.id, "succeeded").shouldWakeParent).toBe(false);
+    // Even while batch is still 'open' waiting on c2, c1 already completed its slot -> findBatchForChild(c1) returns null!
+    expect(orch.findBatchForChild(c1.id)).toBeNull();
+    expect(orch.findBatchForChild(c2.id)?.id).toBe(batchDone.id);
+
+    expect(orch.recordBatchChildCompletion(batchDone.id, c2.id, "succeeded").shouldWakeParent).toBe(true);
+    expect(orch.getDelegationBatch(batchDone.id)?.status).toBe("flushed");
+
+    // Re-dispatch c1 after batch completes: findBatchForChild MUST return null, report enqueues with batchId: null and wakes parent immediately
+    const batchForRedispatchedC1 = orch.findBatchForChild(c1.id);
+    expect(batchForRedispatchedC1).toBeNull();
+    const followUpRep = orch.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId: c1.id,
+      botName: bot.name,
+      status: "succeeded",
+      summaryText: "Follow-up task completed",
+      batchId: batchForRedispatchedC1?.id ?? null,
+    });
+    expect(followUpRep.batchId).toBeNull();
+    const readyFollowUp = orch.drainPendingChildReports(parent.id, { readyOnly: true });
+    expect(readyFollowUp.map((r) => r.id)).toEqual([followUpRep.id]);
+
+    // (b) c1 rolls over to c1_gen2 AFTER batch completes -> historical batch slots are NOT mutated and c1_gen2 wakes parent
+    const c1Turn1 = orch.submitTurn({
+      callerId: "hub",
+      requestId: "r2p01-c1-t1",
+      sessionId: c1.id,
+      userPrompt: "Fill context",
+    });
+    orch.ingestTurnEvent({
+      sessionId: c1.id,
+      runId: c1Turn1.runId,
+      generation: c1Turn1.generation,
+      event: { type: "usage", inputTokens: 90_000, cachedTokens: 5_000, outputTokens: 2_000, peakContextTokens: 88_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: c1.id,
+      runId: c1Turn1.runId,
+      generation: c1Turn1.generation,
+      event: { type: "done", finalText: "Context near limit" },
+    });
+    const c1Rollover = orch.submitTurn({
+      callerId: "hub",
+      requestId: "r2p01-c1-t2",
+      sessionId: c1.id,
+      userPrompt: "Continue after rollover",
+    });
+    expect(c1Rollover.rolledOverFrom).toBe(c1.id);
+    const c1Gen2Id = c1Rollover.sessionId;
+    expect(c1Gen2Id).not.toBe(c1.id);
+
+    // Completed batch MUST still reference c1.id (NOT mutated to c1Gen2Id)
+    const historicBatch = orch.getDelegationBatch(batchDone.id)!;
+    expect(historicBatch.expectedSessions).toEqual([c1.id, c2.id]);
+    expect(historicBatch.completedSessions).toEqual([c1.id, c2.id]);
+    expect(orch.findBatchForChild(c1Gen2Id)).toBeNull();
+
+    // Enqueue report from c1_gen2 -> wakes parent immediately
+    const gen2Rep = orch.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId: c1Gen2Id,
+      botName: bot.name,
+      status: "succeeded",
+      summaryText: "Gen2 follow-up complete",
+      batchId: orch.findBatchForChild(c1Gen2Id)?.id ?? null,
+    });
+    expect(gen2Rep.batchId).toBeNull();
+    expect(orch.drainPendingChildReports(parent.id, { readyOnly: true }).map((r) => r.id)).toEqual([gen2Rep.id]);
+
+    // Positive companion: an UNCOMPLETED child rolling over inside an active batch STILL migrates its expected slot
+    const u1 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "r2-u1", contextWindowTokens: 100_000 });
+    const u2 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "r2-u2" });
+    const openBatch = orch.createDelegationBatch({
+      parentSessionId: parent.id,
+      wakePolicy: "wait_all",
+      expectedSessions: [u1.id, u2.id],
+    });
+    const u1t1 = orch.submitTurn({ callerId: "hub", requestId: "r2p01-u1-t1", sessionId: u1.id, userPrompt: "Work" });
+    orch.ingestTurnEvent({
+      sessionId: u1.id,
+      runId: u1t1.runId,
+      generation: u1t1.generation,
+      event: { type: "usage", inputTokens: 90_000, cachedTokens: 5_000, outputTokens: 1_000, peakContextTokens: 86_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: u1.id,
+      runId: u1t1.runId,
+      generation: u1t1.generation,
+      event: { type: "done", finalText: "Rolling over mid-batch" },
+    });
+    const u1Roll = orch.submitTurn({ callerId: "hub", requestId: "r2p01-u1-t2", sessionId: u1.id, userPrompt: "Finish" });
+    expect(u1Roll.rolledOverFrom).toBe(u1.id);
+    expect(orch.getDelegationBatch(openBatch.id)?.expectedSessions).toEqual([u1Roll.sessionId, u2.id]);
+    expect(orch.findBatchForChild(u1Roll.sessionId)?.id).toBe(openBatch.id);
+
+    // (c) wait_all_or_error: r1 fails (early wakeup), r1 retried and succeeds while r2 still pending -> wakes parent immediately without being held by old batch!
+    const r1 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "r2-r1" });
+    const r2 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "r2-r2" });
+    const batchErr = orch.createDelegationBatch({
+      parentSessionId: parent.id,
+      wakePolicy: "wait_all_or_error",
+      expectedSessions: [r1.id, r2.id],
+    });
+
+    // r1 fails -> early flush wakes parent
+    const r1FailRep = orch.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId: r1.id,
+      botName: bot.name,
+      status: "failed",
+      summaryText: "r1 failed first attempt",
+      batchId: batchErr.id,
+    });
+    const failStep = orch.recordBatchChildCompletion(batchErr.id, r1.id, "failed");
+    expect(failStep.shouldWakeParent).toBe(true);
+    expect(failStep.batch.status).toBe("flushed");
+    expect(orch.drainPendingChildReports(parent.id, { readyOnly: true }).map((r) => r.id)).toEqual([r1FailRep.id]);
+
+    // r1 retried and succeeds while r2 is still pending -> findBatchForChild(r1) MUST be null so retry is NOT held by batchErr!
+    const batchForRetriedR1 = orch.findBatchForChild(r1.id);
+    expect(batchForRetriedR1).toBeNull();
+    const r1RetryRep = orch.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId: r1.id,
+      botName: bot.name,
+      status: "succeeded",
+      summaryText: "r1 retry succeeded",
+      batchId: batchForRetriedR1?.id ?? null,
+    });
+    expect(r1RetryRep.batchId).toBeNull();
+    expect(orch.peekPendingChildReports(parent.id, { readyOnly: true }).map((r) => r.id)).toEqual([r1RetryRep.id]);
+    orch.drainPendingChildReports(parent.id, { readyOnly: true });
+
+    // Meanwhile r2 (still uncompleted in batchErr) STILL matches batchErr and wakes parent when it completes
+    expect(orch.findBatchForChild(r2.id)?.id).toBe(batchErr.id);
+    const r2Rep = orch.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId: r2.id,
+      botName: bot.name,
+      status: "succeeded",
+      summaryText: "r2 completed",
+      batchId: batchErr.id,
+    });
+    const r2Step = orch.recordBatchChildCompletion(batchErr.id, r2.id, "succeeded");
+    expect(r2Step.shouldWakeParent).toBe(true);
+    expect(orch.drainPendingChildReports(parent.id, { readyOnly: true }).map((r) => r.id)).toEqual([r2Rep.id]);
+
+    db.close();
+  });
+
+  it("v0.7.2 [R2-P0-2 #2]: bindSessionToWorkstream with includeSubtree excludes L0 read-only descendants while still binding L1 descendants and explicit target", () => {
+    const { db, orch, bot } = setupEngine();
+    const botL0 = orch.createBot({
+      id: "bot-readonly-l0",
+      name: "readonly-bot",
+      defaultNodeId: "node-1",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5-codex",
+      permissionPolicy: "L0",
+      homeDir: "/home/test/.nous/bots/ro",
+    });
+    const ws = orch.createWorkstream({ title: "Sensitive Workstream" });
+
+    const root = orch.createSession({ botId: bot.id, title: "Owner Root" });
+    const childL1 = orch.createSession({ botId: bot.id, parentSessionId: root.id, title: "L1 Child" });
+    const childL0NonOwner = orch.createSession({ botId: bot.id, parentSessionId: root.id, title: "Non-owner L0 Turn" });
+    const childL0Bot = orch.createSession({ botId: botL0.id, parentSessionId: childL1.id, title: "L0 Policy Grandchild" });
+    const childL0JobOnly = orch.createSession({ botId: bot.id, parentSessionId: childL1.id, title: "L0 Job Child" });
+
+    // Turn on childL0NonOwner runs at L0 (e.g. non-owner IM message)
+    const l0Turn = orch.submitTurn({
+      callerId: "im-guest",
+      requestId: "r2p02-l0-1",
+      sessionId: childL0NonOwner.id,
+      userPrompt: "Guest question",
+      permissionLevel: "L0",
+    });
+    orch.ingestTurnEvent({
+      sessionId: childL0NonOwner.id,
+      runId: l0Turn.runId,
+      generation: l0Turn.generation,
+      event: { type: "done", finalText: "Read-only reply" },
+    });
+
+    // Job-only L0 (child_report eventKind without user_msg)
+    const l0JobTurn = orch.submitTurn({
+      callerId: "hub",
+      requestId: "r2p02-l0-2",
+      sessionId: childL0JobOnly.id,
+      userPrompt: "[CHILD_REPORT] read-only",
+      permissionLevel: "L0",
+      eventKind: "child_report",
+    });
+    orch.ingestTurnEvent({
+      sessionId: childL0JobOnly.id,
+      runId: l0JobTurn.runId,
+      generation: l0JobTurn.generation,
+      event: { type: "done", finalText: "Done" },
+    });
+
+    // 1. Root subtree bind MUST include root & childL1, and EXCLUDE all 3 L0 descendants!
+    const rootRes = orch.bindSessionToWorkstream(root.id, ws.id, { includeSubtree: true });
+    expect(rootRes.updatedSessionIds.sort()).toEqual([root.id, childL1.id].sort());
+    expect(orch.getSession(root.id)?.workstreamId).toBe(ws.id);
+    expect(orch.getSession(childL1.id)?.workstreamId).toBe(ws.id);
+    expect(orch.getSession(childL0NonOwner.id)?.workstreamId).toBeNull();
+    expect(orch.getSession(childL0Bot.id)?.workstreamId).toBeNull();
+    expect(orch.getSession(childL0JobOnly.id)?.workstreamId).toBeNull();
+
+    // 2. Non-root subtree bind on childL1 ALSO excludes L0 descendants
+    const ws2 = orch.createWorkstream({ title: "Second Sensitive Workstream" });
+    const subRes = orch.bindSessionToWorkstream(childL1.id, ws2.id, { includeSubtree: true });
+    expect(subRes.updatedSessionIds).toEqual([childL1.id]);
+    expect(orch.getSession(childL0Bot.id)?.workstreamId).toBeNull();
+    expect(orch.getSession(childL0JobOnly.id)?.workstreamId).toBeNull();
+
+    // 3. Explicit target session itself IS allowed even when L0, while its own L0 descendants remain excluded
+    const grandL0 = orch.createSession({ botId: botL0.id, parentSessionId: childL0NonOwner.id, title: "Nested L0" });
+    const explicitRes = orch.bindSessionToWorkstream(childL0NonOwner.id, ws2.id, { includeSubtree: true });
+    expect(explicitRes.updatedSessionIds).toEqual([childL0NonOwner.id]);
+    expect(orch.getSession(childL0NonOwner.id)?.workstreamId).toBe(ws2.id);
+    expect(orch.getSession(grandL0.id)?.workstreamId).toBeNull();
+
+    db.close();
+  });
+
+  it("v0.7.2 [R2-P0-3 & BE-R2-P1-6]: redacts secrets in Continuity Brief (deterministic + async + rollover event) and enforces timeout circuit breaker", async () => {
+    const db = new CoreDatabase(":memory:");
+    const bus = new CoreEventBus();
+    const customRedactedTokens: string[] = [];
+    const orch = new CoreOrchestrator(db, bus, {
+      redactSecrets: (text) => {
+        if (text.includes("CUSTOM_CORP_SECRET_999")) {
+          customRedactedTokens.push("matched");
+        }
+        return text.replaceAll("CUSTOM_CORP_SECRET_999", "[REDACTED_CUSTOM]");
+      },
+    });
+    orch.upsertNode({
+      id: "node-1",
+      name: "Linux Node",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pub_ed25519_test",
+      capabilities: { acpProviders: ["codex-acp"], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+      allowedRoots: ["/workspace"],
+    });
+    const bot = orch.createBot({
+      id: "bot-sec",
+      name: "sec-bot",
+      defaultNodeId: "node-1",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5-codex",
+      tokenBudgetPerRoot: 0,
+      homeDir: "/tmp",
+    });
+
+    const ghToken = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456";
+    const ghPat = "github_pat_11ABCDEFG1234567890_secretTokenVal";
+    const bearerSecret = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.superSecretPayload";
+    const skKey = "sk-ant-api03-secretValue1234567890abcdef";
+    const tgToken = "123456789:AAH_abcdefghijklmnopqrstuvwxyz12345";
+    const urlPass = "s3cr3tGitPass99";
+    const nousTok = "nous_0123456789abcdef0123456789abcdef";
+    const pemLine = "MIIEowIBAAKCAQEAtokenSecretBodyLine12345";
+
+    // Unit check on redactContinuitySecrets directly (including truncated PEM & non-secret URL port/email preservation)
+    const directRedacted = redactContinuitySecrets(
+      [
+        `Header: Authorization: Bearer ${bearerSecret}`,
+        `GitHub: ${ghToken} and ${ghPat}`,
+        `Telegram: https://api.telegram.org/bot${tgToken}/getMe`,
+        `GitURL: https://git:${urlPass}@github.com/org/repo.git`,
+        `SafeURL: https://example.com:8443/user?email=dev@example.com`,
+        `Nous: ${nousTok} / ${skKey}`,
+        `PEM:\n-----BEGIN RSA PRIVATE KEY-----\n${pemLine}\n\n## 下一步动作\n- keep this section`,
+      ].join("\n"),
+    );
+    for (const secret of [bearerSecret, ghToken, ghPat, tgToken, urlPass, nousTok, skKey, pemLine]) {
+      expect(directRedacted).not.toContain(secret);
+    }
+    expect(directRedacted).toContain("https://api.telegram.org/bot[REDACTED_SECRET]/getMe");
+    expect(directRedacted).toContain("https://git:[REDACTED_SECRET]@github.com/org/repo.git");
+    expect(directRedacted).toContain("https://example.com:8443/user?email=dev@example.com");
+    expect(directRedacted).toContain("## 下一步动作\n- keep this section");
+
+    // (a) Full rollover path with secrets in tool_end(isError) and error events
+    const sess = orch.createSession({ botId: bot.id, title: "Deploy check", contextWindowTokens: 100_000 });
+    const t1 = orch.submitTurn({
+      callerId: "test",
+      requestId: "r2p03-t1",
+      sessionId: sess.id,
+      userPrompt: "Inspect webhook failure",
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: {
+        type: "tool_end",
+        callId: "c-err",
+        isError: true,
+        durationMs: 120,
+        output: `curl failed: Authorization: Bearer ${bearerSecret} token=${ghToken} url=https://api.telegram.org/bot${tgToken}/getMe repo=https://user:${urlPass}@github.com/org/repo.git custom=CUSTOM_CORP_SECRET_999`,
+      },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: {
+        type: "usage",
+        inputTokens: 90_000,
+        cachedTokens: 5_000,
+        outputTokens: 1_000,
+        peakContextTokens: 86_000,
+      },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: `Checked failure with ${skKey}` },
+    });
+
+    const t2 = orch.submitTurn({
+      callerId: "test",
+      requestId: "r2p03-t2",
+      sessionId: sess.id,
+      userPrompt: "Continue debugging",
+    });
+    expect(t2.rolledOverFrom).toBe(sess.id);
+    const succSess = orch.getSession(t2.sessionId)!;
+    const oldSess = orch.getSession(sess.id)!;
+    const rolloverEv = orch.listSessionEvents(sess.id).find((e) => e.kind === "session_rolled_over")!;
+    const rolloverEvBrief = String((rolloverEv.payload as { continuityBrief?: string }).continuityBrief ?? "");
+
+    for (const surface of [t2.continuityBrief ?? "", succSess.continuityBrief ?? "", oldSess.continuityBrief ?? "", rolloverEvBrief]) {
+      expect(surface).toContain("## 阻塞与未决风险");
+      expect(surface).toContain("[REDACTED_SECRET]");
+      expect(surface).toContain("[REDACTED_CUSTOM]");
+      for (const secret of [bearerSecret, ghToken, tgToken, urlPass, skKey, "CUSTOM_CORP_SECRET_999"]) {
+        expect(surface).not.toContain(secret);
+      }
+    }
+    expect(customRedactedTokens.length).toBeGreaterThan(0);
+
+    // Async generator output is ALSO redacted before returning / persisting
+    const asyncRedactedBrief = await resolveContinuityBrief(
+      {
+        sessionId: sess.id,
+        events: [],
+      },
+      async () => `## 当前目标\n- Leak check Bearer ${bearerSecret} ${ghToken} https://user:${urlPass}@host/repo`,
+    );
+    expect(asyncRedactedBrief).toContain("[REDACTED_SECRET]");
+    expect(asyncRedactedBrief).not.toContain(bearerSecret);
+    expect(asyncRedactedBrief).not.toContain(ghToken);
+    expect(asyncRedactedBrief).not.toContain(urlPass);
+
+    // (b) Hanging generator times out cleanly (50ms) and falls back to deterministic 4-section brief
+    let resolveHanging: ((v: string | null) => void) | undefined;
+    const hangingGenerator = () =>
+      new Promise<string | null>((resolve) => {
+        resolveHanging = resolve;
+      });
+    const t0 = Date.now();
+    const timedOutBrief = await resolveContinuityBrief(
+      {
+        sessionId: "sess_hang_test",
+        title: "Timeout resilience test",
+        events: [{ turnIndex: 1, kind: "user_msg", payload: { text: "Verify timeout fallback" } }],
+      },
+      hangingGenerator,
+      { timeoutMs: 50 },
+    );
+    const elapsedMs = Date.now() - t0;
+    expect(elapsedMs).toBeLessThan(1500);
+    expect(timedOutBrief).toContain("## 当前目标");
+    expect(timedOutBrief).toContain("Verify timeout fallback");
+    expect(timedOutBrief).toContain("## 下一步动作");
+    // Resolve dangling promise cleanly so Vitest exits without leaks
+    resolveHanging?.(null);
+
+    // Also verify CoreOrchestrator honors continuityBriefTimeoutMs via prepareContinuityBrief
+    const orchTimed = new CoreOrchestrator(db, bus, {
+      continuityBriefTimeoutMs: 50,
+      generateContinuityBrief: () => new Promise<string | null>(() => {}),
+    });
+    const preparedFallback = await orchTimed.prepareContinuityBrief(sess.id, { reason: "timeout_test" });
+    expect(preparedFallback).toContain("## 当前目标");
+    expect(preparedFallback).not.toContain(ghToken);
+
+    db.close();
+  });
+
+  it("v0.7.2 [BE-R2-P1-4 & BE-R2-P1-3]: DB v11 migrates active legacy Gemini/Codex context_window_tokens, creates idx_events_kind_created, and gates v8 rolled_over_to backfill", () => {
+    const dbPath = join(tmpdir(), `nous-v11-mig-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.db`);
+    tempDirs.push(dbPath, `${dbPath}-wal`, `${dbPath}-shm`);
+    const now = Date.now();
+
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '10');
+      CREATE TABLE nodes (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, arch TEXT NOT NULL,
+        public_key TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'online', capabilities TEXT NOT NULL DEFAULT '{}',
+        allowed_roots TEXT NOT NULL DEFAULT '[]', last_heartbeat INTEGER NOT NULL,
+        cpu_load_pct REAL, memory_used_mb REAL, agent_version TEXT, offline_dismissed_at INTEGER,
+        meta_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE TABLE bots (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, default_node_id TEXT NOT NULL,
+        default_provider TEXT NOT NULL, default_model TEXT NOT NULL, default_effort TEXT NOT NULL DEFAULT 'medium',
+        permission_policy TEXT NOT NULL DEFAULT 'L1', max_delegation_depth INTEGER NOT NULL DEFAULT 3,
+        token_budget_per_root INTEGER NOT NULL DEFAULT 10000000, home_dir TEXT NOT NULL,
+        enabled_skills TEXT NOT NULL DEFAULT '[]', config_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, node_id TEXT NOT NULL,
+        parent_session_id TEXT, root_session_id TEXT NOT NULL, edge_kind TEXT NOT NULL DEFAULT 'root',
+        logical_lane_id TEXT, delegation_depth INTEGER NOT NULL DEFAULT 0,
+        entity_key TEXT, title TEXT, source TEXT, project_id TEXT, workstream_id TEXT, stage_tag TEXT,
+        context_mode TEXT NOT NULL DEFAULT 'standard', worktree_id TEXT, worktree_path TEXT, branch_name TEXT,
+        provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL DEFAULT 'medium',
+        context_window_tokens INTEGER NOT NULL DEFAULT 200000, last_turn_input_tokens INTEGER NOT NULL DEFAULT 0,
+        last_turn_context_tokens INTEGER, peak_context_tokens INTEGER NOT NULL DEFAULT 0,
+        native_session_ref TEXT, generation INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'idle',
+        turn_count INTEGER NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0,
+        total_input_tokens INTEGER NOT NULL DEFAULT 0, total_cached_tokens INTEGER NOT NULL DEFAULT 0,
+        total_output_tokens INTEGER NOT NULL DEFAULT 0, continuity_brief TEXT, rolled_over_to TEXT,
+        latest_plan_json TEXT, archived INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE session_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL,
+        turn_index INTEGER NOT NULL, generation INTEGER NOT NULL, kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL, duration_ms INTEGER, superseded INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+      );
+    `);
+    raw
+      .prepare("INSERT INTO nodes (id, name, platform, arch, public_key, status, last_heartbeat) VALUES ('n1', 'Node1', 'linux', 'x64', 'pk', 'online', ?)")
+      .run(now);
+    const insBot = raw.prepare(
+      "INSERT INTO bots (id, name, default_node_id, default_provider, default_model, home_dir, updated_at) VALUES (?, ?, 'n1', ?, ?, '/tmp', ?)",
+    );
+    insBot.run("b_gem", "GemBot", "gemini-acp", "gemini-2.5-pro", now);
+    insBot.run("b_codex", "CodexBot", "codex-acp", "gpt-5.4", now);
+    insBot.run("b_claude", "ClaudeBot", "claude-acp", "claude-sonnet-4-6", now);
+
+    const insSess = raw.prepare(
+      `INSERT INTO sessions (id, bot_id, node_id, root_session_id, logical_lane_id, provider, model, context_window_tokens, archived, created_at, updated_at)
+       VALUES (?, ?, 'n1', ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    insSess.run("s_gem_active", "b_gem", "s_gem_active", "s_gem_active", "gemini-acp", "gemini-2.5-pro", 200_000, 0, now, now);
+    insSess.run("s_agy_gem", "b_gem", "s_agy_gem", "s_agy_gem", "agy-acp", "gemini-2.5-flash", 200_000, 0, now, now);
+    insSess.run("s_agy_claude", "b_claude", "s_agy_claude", "s_agy_claude", "agy-acp", "claude-sonnet-4-6", 200_000, 0, now, now);
+    insSess.run("s_codex_active", "b_codex", "s_codex_active", "s_codex_active", "codex-acp", "gpt-5.4", 200_000, 0, now, now);
+    insSess.run("s_default_model", "b_gem", "s_default_model", "s_default_model", "opencode-acp", "default", 200_000, 0, now, now);
+    insSess.run("s_claude_active", "b_claude", "s_claude_active", "s_claude_active", "claude-acp", "claude-sonnet-4-6", 200_000, 0, now, now);
+    insSess.run("s_gem_archived", "b_gem", "s_gem_archived", "s_gem_archived", "gemini-acp", "gemini-2.5-pro", 200_000, 1, now, now);
+    insSess.run("s_gem_custom", "b_gem", "s_gem_custom", "s_gem_custom", "gemini-acp", "gemini-2.5-pro", 128_000, 0, now, now);
+
+    // Insert a session_rolled_over event on v10 DB with rolled_over_to = NULL: v8 backfill is gated on prevSchemaVersion < 8 so it MUST NOT scan/backfill!
+    raw
+      .prepare(
+        "INSERT INTO session_events (event_id, session_id, turn_index, generation, kind, payload_json, superseded, created_at) VALUES ('ev_v10_ro', 's_claude_active', 1, 1, 'session_rolled_over', ?, 0, ?)",
+      )
+      .run(JSON.stringify({ successorSessionId: "s_gem_active" }), now);
+    raw.close();
+
+    const migrated = new CoreDatabase(dbPath);
+    expect(SCHEMA_VERSION).toBe(11);
+    const meta = migrated.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get() as { value: string };
+    expect(meta.value).toBe("11");
+
+    // idx_events_kind_created exists
+    const idx = migrated.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_events_kind_created'")
+      .get() as { name?: string } | undefined;
+    expect(idx?.name).toBe("idx_events_kind_created");
+
+    const orch = new CoreOrchestrator(migrated, new CoreEventBus());
+    expect(orch.getSession("s_gem_active")?.contextWindowTokens).toBe(1_000_000);
+    expect(orch.getSession("s_agy_gem")?.contextWindowTokens).toBe(1_000_000);
+    expect(orch.getSession("s_agy_claude")?.contextWindowTokens).toBe(200_000);
+    expect(orch.getSession("s_codex_active")?.contextWindowTokens).toBe(272_000);
+    expect(orch.getSession("s_default_model")?.contextWindowTokens).toBe(1_000_000);
+    expect(orch.getSession("s_claude_active")?.contextWindowTokens).toBe(200_000);
+    expect(orch.getSession("s_gem_archived")?.contextWindowTokens).toBe(200_000);
+    expect(orch.getSession("s_gem_custom")?.contextWindowTokens).toBe(128_000);
+
+    // v8 backfill did NOT run on v10 -> v11 upgrade
+    expect(orch.getSession("s_claude_active")?.rolledOverTo).toBeNull();
+
+    // Post-v11 explicit override to 200,000 survives subsequent restart (v11 migration runs only when prevSchemaVersion < 11)
+    migrated.db.prepare("UPDATE sessions SET context_window_tokens = 200000 WHERE id = 's_codex_active'").run();
+    migrated.close();
+
+    const reopened = new CoreDatabase(dbPath);
+    const orch2 = new CoreOrchestrator(reopened, new CoreEventBus());
+    expect(orch2.getSession("s_codex_active")?.contextWindowTokens).toBe(200_000);
+    reopened.close();
+  });
+
+  it("v0.7.2 [BE-R2-P1-5 & P2 Core Polish]: separates persistedTokens/liveTokens on trace, avoids approval/tool double-subtraction in llmMs, strips [OPTIONS: ...] in previews, and cleans liveStepUsage on deleteBot", () => {
+    const { db, orch, bot } = setupEngine();
+    orch.updateBot(bot.id, { tokenBudgetPerRoot: 0 });
+
+    // 1. cleanSessionPreviewText strips standalone [OPTIONS: ...] lines (ASCII & fullwidth) without leaving truncated [OPTI...
+    const withOptions = [
+      "已完成重构并验证所有回归测试。",
+      "",
+      "[OPTIONS: 立即合并 PR | 先看完整 Diff | 暂缓]",
+      "  [OPTIONS：继续优化 | 结束]  ",
+    ].join("\n");
+    const cleanedOpt = cleanSessionPreviewText(withOptions);
+    expect(cleanedOpt).toBe("已完成重构并验证所有回归测试。");
+    expect(cleanedOpt).not.toContain("OPTIONS");
+    expect(cleanedOpt).not.toContain("[OPTI");
+
+    // 2. TaskTraceSession separates persistedTokens and liveTokens while keeping tokens = persisted + live
+    const sess = orch.createSession({ botId: bot.id, title: "Turn 2 Live Trace" });
+    const t1 = orch.submitTurn({ callerId: "test", requestId: "r2p15-t1", sessionId: sess.id, userPrompt: "Turn 1" });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "usage", inputTokens: 100_000, cachedTokens: 80_000, outputTokens: 2_000, peakContextTokens: 40_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: "Turn 1 done" },
+    });
+
+    // While idle: persistedTokens matches tokens, liveTokens is undefined
+    const idleTrace = TaskTraceResponseSchema.parse(orch.getTaskTrace(sess.id));
+    const idleSessTrace = idleTrace.bots[0]!.sessions[0]!;
+    expect(idleSessTrace.persistedTokens).toEqual(idleSessTrace.tokens);
+    expect(idleSessTrace.liveTokens).toBeUndefined();
+    expect(idleSessTrace.hasLiveUsage).toBeUndefined();
+
+    // During Turn 2 running with live step_usage: persistedTokens stays Turn 1, liveTokens holds Turn 2, tokens = sum
+    const t2 = orch.submitTurn({ callerId: "test", requestId: "r2p15-t2", sessionId: sess.id, userPrompt: "Turn 2" });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: {
+        type: "step_usage",
+        inputTokens: 30_000,
+        cachedTokens: 20_000,
+        uncachedInputTokens: 10_000,
+        outputTokens: 600,
+        currentContextTokens: 30_600,
+      },
+    });
+    const liveTrace = TaskTraceResponseSchema.parse(orch.getTaskTrace(sess.id));
+    const liveSessTrace = liveTrace.bots[0]!.sessions[0]!;
+    expect(liveSessTrace.hasLiveUsage).toBe(true);
+    expect(liveSessTrace.persistedTokens).toMatchObject({
+      grossInput: 100_000,
+      cachedInput: 80_000,
+      uncachedInput: 20_000,
+      output: 2_000,
+    });
+    expect(liveSessTrace.liveTokens).toMatchObject({
+      grossInput: 30_000,
+      cachedInput: 20_000,
+      uncachedInput: 10_000,
+      output: 600,
+    });
+    expect(liveSessTrace.tokens).toMatchObject({
+      grossInput: 130_000,
+      cachedInput: 100_000,
+      uncachedInput: 30_000,
+      output: 2_600,
+    });
+
+    // 3. buildTraceForSessions llmMs avoids double-subtracting approvalWaitMs contained inside tool_result,
+    //    still subtracts standalone approvalWaitMs outside tools, and skips JSON.parse on assistant_final!
+    const baseTs = 1_700_000_000_000;
+    const sessContained = orch.createSession({ botId: bot.id, title: "Contained Approval Trace" });
+    const tc1 = orch.submitTurn({ callerId: "test", requestId: "r2p2-c1", sessionId: sessContained.id, userPrompt: "Run gated tool" });
+    orch.ingestTurnEvent({
+      sessionId: sessContained.id,
+      runId: tc1.runId,
+      generation: tc1.generation,
+      event: { type: "tool_start", callId: "gated_sh", name: "bash", input: {} },
+    });
+    orch.recordApprovalRequest({
+      approvalId: "apr_inside",
+      sessionId: sessContained.id,
+      runId: tc1.runId,
+      generation: tc1.generation,
+      source: "acp_permission_request",
+      level: "L2",
+      toolName: "bash",
+      summary: "Run command",
+      createdAt: baseTs + 5_000,
+    });
+    orch.resolveApproval({
+      approvalId: "apr_inside",
+      sessionId: sessContained.id,
+      decision: "allow_once",
+      resolvedBy: "owner",
+      dispatchToNode: false,
+    });
+    orch.ingestTurnEvent({
+      sessionId: sessContained.id,
+      runId: tc1.runId,
+      generation: tc1.generation,
+      event: { type: "tool_end", callId: "gated_sh", output: "ok", isError: false, durationMs: 35_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sessContained.id,
+      runId: tc1.runId,
+      generation: tc1.generation,
+      event: { type: "done", finalText: "Done" },
+    });
+    // Pin exact timestamps: job [0, 50_000], tool [4_000, 39_000] (dur=35_000), approval [5_000, 35_000] (wait=30_000)
+    db.db
+      .prepare("UPDATE jobs SET created_at = ?, finished_at = ?, last_activity_at = ? WHERE session_id = ?")
+      .run(baseTs, baseTs + 50_000, baseTs + 50_000, sessContained.id);
+    db.db
+      .prepare("UPDATE session_events SET created_at = ? WHERE session_id = ? AND kind = 'tool_call'")
+      .run(baseTs + 4_000, sessContained.id);
+    db.db
+      .prepare("UPDATE session_events SET created_at = ? WHERE session_id = ? AND kind = 'approval_req'")
+      .run(baseTs + 5_000, sessContained.id);
+    db.db
+      .prepare(
+        "UPDATE session_events SET created_at = ?, payload_json = json_set(payload_json, '$.resolvedAt', ?) WHERE session_id = ? AND kind = 'approval_res'",
+      )
+      .run(baseTs + 35_000, baseTs + 35_000, sessContained.id);
+    db.db
+      .prepare("UPDATE session_events SET created_at = ? WHERE session_id = ? AND kind = 'tool_result'")
+      .run(baseTs + 39_000, sessContained.id);
+    // Corrupt assistant_final payload_json to invalid JSON to prove buildTraceForSessions skips JSON.parse on it!
+    db.db
+      .prepare("UPDATE session_events SET payload_json = '{not-valid-json' WHERE session_id = ? AND kind = 'assistant_final'")
+      .run(sessContained.id);
+
+    const containedTrace = TaskTraceResponseSchema.parse(orch.getTaskTrace(sessContained.id));
+    const containedStats = containedTrace.bots[0]!.sessions[0]!;
+    expect(containedStats.toolMs).toBe(35_000);
+    expect(containedStats.approvalWaitMs).toBe(30_000);
+    // 50,000 - 35,000 (tool already includes 30,000 approval wait) = 15,000 (NOT 0!)
+    expect(containedStats.llmMs).toBe(15_000);
+
+    // Standalone approval outside tool duration IS still subtracted from llmMs
+    const sessStandalone = orch.createSession({ botId: bot.id, title: "Standalone Approval Trace" });
+    const ts1 = orch.submitTurn({ callerId: "test", requestId: "r2p2-s1", sessionId: sessStandalone.id, userPrompt: "Pre-tool approval" });
+    orch.recordApprovalRequest({
+      approvalId: "apr_outside",
+      sessionId: sessStandalone.id,
+      runId: ts1.runId,
+      generation: ts1.generation,
+      source: "acp_permission_request",
+      level: "L2",
+      toolName: "bash",
+      summary: "Pre-approve",
+      createdAt: baseTs + 2_000,
+    });
+    orch.resolveApproval({
+      approvalId: "apr_outside",
+      sessionId: sessStandalone.id,
+      decision: "allow_once",
+      resolvedBy: "owner",
+      dispatchToNode: false,
+    });
+    orch.ingestTurnEvent({
+      sessionId: sessStandalone.id,
+      runId: ts1.runId,
+      generation: ts1.generation,
+      event: { type: "tool_start", callId: "after_sh", name: "bash", input: {} },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sessStandalone.id,
+      runId: ts1.runId,
+      generation: ts1.generation,
+      event: { type: "tool_end", callId: "after_sh", output: "ok", isError: false, durationMs: 5_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sessStandalone.id,
+      runId: ts1.runId,
+      generation: ts1.generation,
+      event: { type: "done", finalText: "Done" },
+    });
+    db.db
+      .prepare("UPDATE jobs SET created_at = ?, finished_at = ?, last_activity_at = ? WHERE session_id = ?")
+      .run(baseTs, baseTs + 50_000, baseTs + 50_000, sessStandalone.id);
+    db.db
+      .prepare("UPDATE session_events SET created_at = ? WHERE session_id = ? AND kind = 'approval_req'")
+      .run(baseTs + 2_000, sessStandalone.id);
+    db.db
+      .prepare(
+        "UPDATE session_events SET created_at = ?, payload_json = json_set(payload_json, '$.resolvedAt', ?) WHERE session_id = ? AND kind = 'approval_res'",
+      )
+      .run(baseTs + 32_000, baseTs + 32_000, sessStandalone.id);
+    db.db
+      .prepare("UPDATE session_events SET created_at = ? WHERE session_id = ? AND kind = 'tool_call'")
+      .run(baseTs + 33_000, sessStandalone.id);
+    db.db
+      .prepare("UPDATE session_events SET created_at = ? WHERE session_id = ? AND kind = 'tool_result'")
+      .run(baseTs + 38_000, sessStandalone.id);
+
+    const standaloneTrace = TaskTraceResponseSchema.parse(orch.getTaskTrace(sessStandalone.id));
+    const standaloneStats = standaloneTrace.bots[0]!.sessions[0]!;
+    expect(standaloneStats.toolMs).toBe(5_000);
+    expect(standaloneStats.approvalWaitMs).toBe(30_000);
+    // 50,000 - 5,000 - 30,000 = 15,000
+    expect(standaloneStats.llmMs).toBe(15_000);
+
+    // 4. deleteBot deletes sessions via deleteSessionIdsInTx and purges liveStepUsageBySession
+    const liveMap = (orch as unknown as { liveStepUsageBySession: Map<string, unknown> }).liveStepUsageBySession;
+    expect(liveMap.has(sess.id)).toBe(true);
+    orch.deleteBot(bot.id);
+    expect(liveMap.has(sess.id)).toBe(false);
+
+    db.close();
+  });
+
+  it("v0.7.2 [R3-P1-3]: bindSessionToWorkstream(includeSubtree) skips guest-source & non-owner-traffic descendants and never overwrites other workstreams", () => {
+    const { db, orch, bot } = setupEngine();
+
+    const wsTarget = orch.createWorkstream({ title: "Sensitive Target Workstream" });
+    const wsOther = orch.createWorkstream({ title: "Other Existing Workstream" });
+
+    const root = orch.createSession({ botId: bot.id, title: "Root Owner Session", source: "web" });
+    const childOk = orch.createSession({
+      botId: bot.id,
+      parentSessionId: root.id,
+      title: "Normal Unbound Child",
+      source: "web",
+    });
+    const childGuestSource = orch.createSession({
+      botId: bot.id,
+      parentSessionId: root.id,
+      title: "Guest Source Child (no jobs yet)",
+      source: "channel:guest",
+    });
+    const childNonOwnerTraffic = orch.createSession({
+      botId: bot.id,
+      parentSessionId: root.id,
+      title: "Group Child with Non-Owner Traffic",
+      source: "channel:group",
+    });
+    orch.upsertChannelBinding("webhook:acc-1", "conv-group-1", childNonOwnerTraffic.id, {
+      hasNonOwnerTraffic: true,
+    });
+    const childOtherWs = orch.createSession({
+      botId: bot.id,
+      parentSessionId: root.id,
+      workstreamId: wsOther.id,
+      title: "Already Bound To Other Workstream",
+      source: "web",
+    });
+
+    expect(orch.isReadOnlyOrNonOwnerSession(childGuestSource.id)).toBe(true);
+    expect(orch.isReadOnlyOrNonOwnerSession(childNonOwnerTraffic.id)).toBe(true);
+    expect(orch.isReadOnlyOrNonOwnerSession(childOk.id)).toBe(false);
+
+    const bound = orch.bindSessionToWorkstream(root.id, wsTarget.id, { includeSubtree: true });
+    expect(bound.updatedSessionIds.sort()).toEqual([root.id, childOk.id].sort());
+
+    expect(orch.getSession(root.id)?.workstreamId).toBe(wsTarget.id);
+    expect(orch.getSession(childOk.id)?.workstreamId).toBe(wsTarget.id);
+    expect(orch.getSession(childGuestSource.id)?.workstreamId).toBeNull();
+    expect(orch.getSession(childNonOwnerTraffic.id)?.workstreamId).toBeNull();
+    expect(orch.getSession(childOtherWs.id)?.workstreamId).toBe(wsOther.id);
 
     db.close();
   });

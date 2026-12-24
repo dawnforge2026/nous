@@ -19,6 +19,7 @@ import {
   Sun,
 } from "lucide-react";
 import {
+  formatRelativeTime,
   getSessionDisplayTitle,
   hubFetch,
   type BotSummary,
@@ -26,9 +27,11 @@ import {
   type SessionSearchHit,
   type SessionSummary,
   type WorkstreamSearchHit,
+  type WorkstreamSearchMatchSource,
   type WorkstreamSummary,
 } from "../lib/api.js";
 import { formatShortcut, inspectorShortcutLabel } from "../lib/platform.js";
+import { foldRolloverChains, stripMarkdownSummary } from "../lib/rollover-chains.js";
 
 export interface CommandPaletteProps {
   open: boolean;
@@ -54,9 +57,53 @@ export interface SnippetSegment {
   marked: boolean;
 }
 
+const MATCH_SOURCE_LABELS: Record<WorkstreamSearchMatchSource, string> = {
+  title: "标题",
+  brief: "共享契约",
+  doc: "文档",
+  closure: "结项总结",
+};
+
+/**
+ * Formats Workstream FTS5 hit provenance (`标题 / 共享契约 / 文档 / 结项总结`).
+ */
+export function formatWorkstreamMatchSource(
+  source?: WorkstreamSearchMatchSource,
+  docTitle?: string,
+  docSlug?: string,
+): string | null {
+  if (!source) return null;
+  if (source === "doc") {
+    const label = docTitle?.trim() || docSlug?.trim();
+    return label ? `文档 · ${label}` : "文档";
+  }
+  return MATCH_SOURCE_LABELS[source] ?? null;
+}
+
+/**
+ * Strips raw Markdown syntax from FTS snippet previews while preserving `<mark>...</mark>`
+ * tags and code identifiers like `snake_case_id` (PR-C-6).
+ */
+export function cleanSnippetMarkdownPreservingMarks(raw: string): string {
+  if (!raw) return "";
+  const preservedMarks: string[] = [];
+  const tokenized = raw.replace(/<mark>([\s\S]*?)<\/mark>/gi, (_full, inner: string) => {
+    const idx = preservedMarks.length;
+    preservedMarks.push(stripMarkdownSummary(inner) || inner.trim());
+    return `NOUSMARKSTART${idx}END`;
+  });
+  let cleaned = stripMarkdownSummary(tokenized);
+  for (let i = 0; i < preservedMarks.length; i++) {
+    const token = `NOUSMARKSTART${i}END`;
+    const inner = preservedMarks[i]!;
+    cleaned = cleaned.split(token).join(inner ? `<mark>${inner}</mark>` : "");
+  }
+  return cleaned.trim();
+}
+
 /**
  * Splits backend FTS5 `<mark>...</mark>` snippets (or plain text with a fallback
- * query string) into safe plain/highlighted segments without `dangerouslySetInnerHTML`.
+ * query string / multi-term query) into safe plain/highlighted segments without `dangerouslySetInnerHTML`.
  */
 export function parseHighlightedSnippetSegments(
   snippet: string,
@@ -79,26 +126,49 @@ export function parseHighlightedSnippetSegments(
 
   const trimmed = fallbackQuery.trim();
   if (!trimmed) return snippet ? [{ text: snippet, marked: false }] : [];
-  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const re = new RegExp(`(${escaped})`, "gi");
+
+  const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+  // Prefer full phrase match when present; otherwise highlight all whitespace-separated query terms cleanly
+  if (snippet.toLowerCase().includes(trimmed.toLowerCase())) {
+    const re = new RegExp(`(${escapeRe(trimmed)})`, "gi");
+    const parts = snippet.split(re);
+    const segments: SnippetSegment[] = [];
+    for (const part of parts) {
+      if (!part) continue;
+      segments.push({
+        text: part,
+        marked: part.toLowerCase() === trimmed.toLowerCase(),
+      });
+    }
+    return segments;
+  }
+
+  const terms = [...new Set(trimmed.split(/\s+/).filter((t) => t.length > 0))].sort(
+    (a, b) => b.length - a.length,
+  );
+  if (terms.length === 0) return snippet ? [{ text: snippet, marked: false }] : [];
+  const lowerTerms = new Set(terms.map((t) => t.toLowerCase()));
+  const re = new RegExp(`(${terms.map(escapeRe).join("|")})`, "gi");
   const parts = snippet.split(re);
   const segments: SnippetSegment[] = [];
   for (const part of parts) {
     if (!part) continue;
     segments.push({
       text: part,
-      marked: part.toLowerCase() === trimmed.toLowerCase(),
+      marked: lowerTerms.has(part.toLowerCase()),
     });
   }
   return segments;
 }
 
 /**
- * Safely renders backend FTS5 `<mark>...</mark>` snippets (or falls back to highlighting
- * matched query substrings) without `dangerouslySetInnerHTML`.
+ * Safely renders backend FTS5 `<mark>...</mark>` snippets (with Markdown syntax stripped
+ * and all match terms highlighted) without `dangerouslySetInnerHTML`.
  */
 function renderHighlightedSnippet(snippet: string, fallbackQuery: string): ReactNode {
-  return parseHighlightedSnippetSegments(snippet, fallbackQuery).map((seg, idx) =>
+  const cleaned = cleanSnippetMarkdownPreservingMarks(snippet);
+  return parseHighlightedSnippetSegments(cleaned, fallbackQuery).map((seg, idx) =>
     seg.marked ? (
       <mark key={idx} className="nous-mark">
         {seg.text}
@@ -106,6 +176,18 @@ function renderHighlightedSnippet(snippet: string, fallbackQuery: string): React
     ) : (
       <span key={idx}>{seg.text}</span>
     ),
+  );
+}
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  const selectors = [
+    'input:not([disabled]):not([tabindex="-1"])',
+    'button:not([disabled]):not([tabindex="-1"])',
+    'a[href]:not([tabindex="-1"])',
+    '[tabindex]:not([tabindex="-1"])',
+  ].join(",");
+  return [...container.querySelectorAll<HTMLElement>(selectors)].filter(
+    (el) => el.offsetParent !== null,
   );
 }
 
@@ -128,18 +210,30 @@ export function CommandPalette({
   onToggleTheme,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
+  const [selectedValue, setSelectedValue] = useState("");
   const [ftsHits, setFtsHits] = useState<SessionSearchHit[]>([]);
   const [wsHits, setWsHits] = useState<WorkstreamSearchHit[]>([]);
   const [searching, setSearching] = useState(false);
+
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const closedBySelectionRef = useRef(false);
+  const userNavigatedRef = useRef(false);
 
-  // Capture focus on open and restore it cleanly on Esc / backdrop dismissal (P1-14)
+  // Capture focus on open, pull focus into input via rAF (fixes Windows WebView2 shortcut focus),
+  // and restore previous focus cleanly on Esc / backdrop dismissal (P1-14 / PR-C-6).
   useEffect(() => {
     if (open) {
       closedBySelectionRef.current = false;
+      userNavigatedRef.current = false;
       previousFocusRef.current =
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+      const rafId = window.requestAnimationFrame(() => {
+        inputRef.current?.focus();
+      });
+
       const onKeyDown = (e: KeyboardEvent) => {
         if (e.key === "Escape") {
           e.preventDefault();
@@ -147,13 +241,18 @@ export function CommandPalette({
         }
       };
       window.addEventListener("keydown", onKeyDown);
-      return () => window.removeEventListener("keydown", onKeyDown);
+      return () => {
+        window.cancelAnimationFrame(rafId);
+        window.removeEventListener("keydown", onKeyDown);
+      };
     }
 
     setQuery("");
+    setSelectedValue("");
     setFtsHits([]);
     setWsHits([]);
     setSearching(false);
+    userNavigatedRef.current = false;
     if (!closedBySelectionRef.current && previousFocusRef.current) {
       const el = previousFocusRef.current;
       previousFocusRef.current = null;
@@ -163,6 +262,11 @@ export function CommandPalette({
     }
     return undefined;
   }, [open, onOpenChange]);
+
+  // Reset manual arrow-key flag whenever query changes so fresh FTS results snap focus back to index 0
+  useEffect(() => {
+    userNavigatedRef.current = false;
+  }, [query]);
 
   // Live debounced Hub FTS5 Chinese / code full-text search across sessions AND workstreams (two-hop cold search)
   useEffect(() => {
@@ -186,21 +290,31 @@ export function CommandPalette({
         ).catch(() => ({ hits: [] as SessionSearchHit[] })),
         hubFetch<{ hits: WorkstreamSearchHit[] }>(
           hubUrl,
-          `/api/v1/workstreams/search?q=${encodeURIComponent(trimmed)}&limit=6&status=all`,
+          `/api/v1/workstreams/search?q=${encodeURIComponent(trimmed)}&limit=8&status=all`,
           { signal: controller.signal },
         ).catch(() => ({ hits: [] as WorkstreamSearchHit[] })),
       ])
         .then(([sessRes, wsRes]) => {
           if (controller.signal.aborted) return;
-          const seen = new Set<string>();
-          const deduped: SessionSearchHit[] = [];
+
+          const seenSess = new Set<string>();
+          const dedupedSess: SessionSearchHit[] = [];
           for (const hit of sessRes.hits ?? []) {
-            if (!hit.sessionId || seen.has(hit.sessionId)) continue;
-            seen.add(hit.sessionId);
-            deduped.push(hit);
+            if (!hit.sessionId || seenSess.has(hit.sessionId)) continue;
+            seenSess.add(hit.sessionId);
+            dedupedSess.push(hit);
           }
-          setFtsHits(deduped);
-          setWsHits(wsRes.hits ?? []);
+
+          const seenWs = new Set<string>();
+          const dedupedWs: WorkstreamSearchHit[] = [];
+          for (const hit of wsRes.hits ?? []) {
+            if (!hit.workstreamId || seenWs.has(hit.workstreamId)) continue;
+            seenWs.add(hit.workstreamId);
+            dedupedWs.push(hit);
+          }
+
+          setWsHits(dedupedWs);
+          setFtsHits(dedupedSess);
         })
         .finally(() => {
           if (!controller.signal.aborted) setSearching(false);
@@ -215,22 +329,75 @@ export function CommandPalette({
 
   const botNameById = useMemo(() => new Map(bots.map((b) => [b.id, b.name])), [bots]);
   const sessionById = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
-  const recentSessions = useMemo(
-    () =>
-      sessions
-        .filter((s) => !s.archived && s.status !== "closed")
-        .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt)
-        .slice(0, 10),
-    [sessions],
-  );
+
+  // Fold rollover chains so closed predecessor segments never clutter recent sessions
+  const recentSessions = useMemo(() => {
+    const folded = foldRolloverChains(
+      sessions.filter((s) => !s.archived),
+    );
+    return folded
+      .filter((c) => c.latest.status !== "closed")
+      .sort(
+        (a, b) =>
+          Number(Boolean(b.latest.pinned)) - Number(Boolean(a.latest.pinned)) ||
+          b.latest.updatedAt - a.latest.updatedAt,
+      )
+      .slice(0, 10);
+  }, [sessions]);
+
+  // Deduplicate local Workstreams against already-shown Workstream FTS hits (PR-C-6)
+  const wsHitIds = useMemo(() => new Set(wsHits.map((h) => h.workstreamId)), [wsHits]);
   const sortedWorkstreams = useMemo(
     () =>
-      [...workstreams].sort((a, b) => {
-        if (a.status !== b.status) return a.status === "active" ? -1 : 1;
-        return b.updatedAt - a.updatedAt;
-      }),
-    [workstreams],
+      [...workstreams]
+        .filter((ws) => !wsHitIds.has(ws.id))
+        .sort((a, b) => {
+          if (a.status !== b.status) return a.status === "active" ? -1 : 1;
+          return b.updatedAt - a.updatedAt;
+        }),
+    [workstreams, wsHitIds],
   );
+
+  const wsItemValue = (hit: WorkstreamSearchHit) =>
+    `${query.trim()} wsfts ${hit.title} ${hit.matchDocTitle ?? ""} ${hit.matchDocSlug ?? ""} ${hit.workstreamId}`
+      .replace(/\s+/g, " ")
+      .trim();
+
+  const ftsItemValue = (hit: SessionSearchHit, idx: number) => {
+    const matchedSess = sessionById.get(hit.sessionId);
+    const botName = hit.botId
+      ? botNameById.get(hit.botId)
+      : matchedSess
+        ? botNameById.get(matchedSess.botId)
+        : undefined;
+    const title =
+      hit.sessionTitle ||
+      (matchedSess ? getSessionDisplayTitle(matchedSess, botName) : hit.sessionId);
+    return `${query.trim()} fts ${title} ${hit.sessionId} ${idx}`.replace(/\s+/g, " ").trim();
+  };
+
+  // When async FTS results arrive (or query changes), snap selected item to visual index 0
+  // after cmdk finishes score-sorting in the DOM, unless the user already navigated with arrows.
+  useEffect(() => {
+    if (!open || userNavigatedRef.current) return undefined;
+    const rafId = window.requestAnimationFrame(() => {
+      if (userNavigatedRef.current) return;
+      const firstItem = dialogRef.current?.querySelector<HTMLElement>(
+        '[cmdk-item]:not([aria-disabled="true"])',
+      );
+      const firstVal = firstItem?.getAttribute("data-value");
+      if (firstVal) {
+        setSelectedValue(firstVal);
+        firstItem?.scrollIntoView({ block: "nearest" });
+      } else if (wsHits.length > 0 && onSelectWorkstream) {
+        setSelectedValue(wsItemValue(wsHits[0]!));
+      } else if (ftsHits.length > 0) {
+        setSelectedValue(ftsItemValue(ftsHits[0]!, 0));
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, query, wsHits, ftsHits, onSelectWorkstream]);
 
   if (!open) return null;
 
@@ -240,6 +407,33 @@ export function CommandPalette({
     fn();
   };
 
+  const handleDialogKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Home" || e.key === "End") {
+      userNavigatedRef.current = true;
+      return;
+    }
+    // Strict Tab focus trap inside dialog (PR-C-6)
+    if (e.key === "Tab" && dialogRef.current) {
+      const focusables = getFocusableElements(dialogRef.current);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      const active = document.activeElement;
+      if (e.shiftKey) {
+        if (active === first || !dialogRef.current.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !dialogRef.current.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  };
+
   return (
     <div
       className="cmdk-overlay"
@@ -247,64 +441,165 @@ export function CommandPalette({
         if (e.target === e.currentTarget) onOpenChange(false);
       }}
     >
-      <Command className="cmdk-dialog" label="全局命令与检索">
-        <div className="cmdk-input-wrap">
-          {searching ? (
-            <Loader2 size={16} className="animate-spin" color="var(--accent-primary)" />
-          ) : (
-            <Search size={16} color="var(--text-muted)" />
-          )}
-          <Command.Input
-            className="cmdk-input"
-            value={query}
-            onValueChange={setQuery}
-            placeholder="跳转事项、会话、Bot、项目，或输入关键词全文检索..."
-            autoFocus
-          />
-          <kbd
-            className="mono"
-            style={{
-              fontSize: 11,
-              padding: "2px 6px",
-              borderRadius: 5,
-              border: "1px solid var(--border-hairline)",
-              color: "var(--text-muted)",
-            }}
-          >
-            ESC
-          </kbd>
-        </div>
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="全局命令与检索"
+        onKeyDown={handleDialogKeyDown}
+        style={{ width: "100%", maxWidth: 620 }}
+      >
+        <Command
+          className="cmdk-dialog"
+          label="全局命令与检索"
+          value={selectedValue}
+          onValueChange={setSelectedValue}
+        >
+          <div className="cmdk-input-wrap">
+            {searching ? (
+              <Loader2 size={16} className="animate-spin" color="var(--accent-primary)" />
+            ) : (
+              <Search size={16} color="var(--text-muted)" />
+            )}
+            <Command.Input
+              ref={inputRef}
+              className="cmdk-input"
+              value={query}
+              onValueChange={(next) => {
+                userNavigatedRef.current = false;
+                setQuery(next);
+              }}
+              placeholder="跳转需求、会话、Bot、项目，或输入关键词全文检索..."
+              autoFocus
+            />
+            <button
+              type="button"
+              className="cmdk-esc-btn mono"
+              onClick={() => onOpenChange(false)}
+              aria-label="关闭命令面板"
+              title="按 Esc 或点击关闭"
+            >
+              ESC
+            </button>
+          </div>
 
-        <Command.List className="cmdk-list">
-          <Command.Empty>{searching ? "正在检索事项与历史会话..." : "未找到匹配项"}</Command.Empty>
+          <Command.List className="cmdk-list">
+            <Command.Empty>{searching ? "正在检索需求与历史会话..." : "未找到匹配项"}</Command.Empty>
 
-          {/* 0. Workstream FTS5 Cold/Active Search Hits */}
-          {wsHits.length > 0 && onSelectWorkstream && (
-            <Command.Group heading={`事项全文命中 (${wsHits.length})`}>
-              {wsHits.map((hit) => {
-                const preview =
-                  hit.snippet || (hit.closureSummary || hit.briefMd || "").replace(/\s+/g, " ").slice(0, 140);
-                return (
-                  <Command.Item
-                    key={`ws_fts_${hit.workstreamId}`}
-                    value={`wsfts ${query} ${hit.title} ${hit.workstreamId}`}
-                    onSelect={() => closeAfter(() => onSelectWorkstream(hit.workstreamId))}
-                  >
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600 }}>
-                        {hit.status === "archived" ? (
-                          <Archive size={13} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
-                        ) : (
-                          <Layers size={13} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+            {/* 0. Workstream FTS5 Cold/Active Search Hits */}
+            {wsHits.length > 0 && onSelectWorkstream && (
+              <Command.Group heading={`需求全文命中 (${wsHits.length})`}>
+                {wsHits.map((hit) => {
+                  const preview =
+                    hit.snippet || (hit.closureSummary || hit.briefMd || "").replace(/\s+/g, " ").slice(0, 140);
+                  const sourceLabel = formatWorkstreamMatchSource(
+                    hit.matchSource,
+                    hit.matchDocTitle,
+                    hit.matchDocSlug,
+                  );
+                  const shortId = hit.workstreamId.slice(0, 10);
+                  return (
+                    <Command.Item
+                      key={`ws_fts_${hit.workstreamId}`}
+                      value={wsItemValue(hit)}
+                      onSelect={() => closeAfter(() => onSelectWorkstream(hit.workstreamId))}
+                    >
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600 }}>
+                          {hit.status === "archived" ? (
+                            <Archive size={13} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                          ) : (
+                            <Layers size={13} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                          )}
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {hit.title}
+                          </span>
+                          <span className={`ui-badge ${hit.status === "active" ? "ui-badge-ok" : ""}`}>
+                            {hit.status === "active" ? "进行中" : "已归档"}
+                          </span>
+                          {sourceLabel && (
+                            <span className="ui-badge ui-badge-accent" style={{ maxWidth: 140, overflow: "hidden", textOverflow: "ellipsis" }}>
+                              {sourceLabel}
+                            </span>
+                          )}
+                        </div>
+                        {preview && (
+                          <div
+                            style={{
+                              fontSize: 12,
+                              color: "var(--text-muted)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                              marginTop: 2,
+                            }}
+                          >
+                            {renderHighlightedSnippet(preview, query)}
+                          </div>
                         )}
-                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {hit.title}
-                        </span>
-                        <span className={`ui-badge ${hit.status === "active" ? "ui-badge-ok" : ""}`}>
-                          {hit.status === "active" ? "进行中" : "已归档"}
-                        </span>
                       </div>
-                      {preview && (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          alignItems: "flex-end",
+                          gap: 2,
+                          flexShrink: 0,
+                          fontSize: 11,
+                          color: "var(--text-muted)",
+                        }}
+                      >
+                        <span>{formatRelativeTime(hit.updatedAt)}</span>
+                        <span className="mono" style={{ opacity: 0.78 }}>{shortId}</span>
+                      </div>
+                    </Command.Item>
+                  );
+                })}
+              </Command.Group>
+            )}
+
+            {/* 1. FTS5 Full-Text Hits (prioritized immediately when typing) */}
+            {ftsHits.length > 0 && (
+              <Command.Group heading={`历史消息全文命中 (${ftsHits.length})`}>
+                {ftsHits.map((hit, idx) => {
+                  const matchedSess = sessionById.get(hit.sessionId);
+                  const botName = hit.botId
+                    ? botNameById.get(hit.botId)
+                    : matchedSess
+                      ? botNameById.get(matchedSess.botId)
+                      : undefined;
+                  const title =
+                    hit.sessionTitle ||
+                    (matchedSess ? getSessionDisplayTitle(matchedSess, botName) : hit.sessionId);
+                  const previewText = hit.snippet || hit.content.slice(0, 160);
+                  const shortId = hit.sessionId.slice(0, 10);
+                  return (
+                    <Command.Item
+                      key={`${hit.sessionId}_${hit.turnIndex ?? idx}`}
+                      value={ftsItemValue(hit, idx)}
+                      onSelect={() => closeAfter(() => onSelectSession(hit.sessionId, hit.turnIndex))}
+                    >
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 6,
+                            fontSize: 12,
+                            fontWeight: 600,
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {title}
+                          </span>
+                          {botName && <span className="ui-badge">{botName}</span>}
+                          {typeof hit.turnIndex === "number" && hit.turnIndex > 0 && (
+                            <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
+                              Turn #{hit.turnIndex}
+                            </span>
+                          )}
+                        </div>
                         <div
                           style={{
                             fontSize: 12,
@@ -315,239 +610,221 @@ export function CommandPalette({
                             marginTop: 2,
                           }}
                         >
-                          {renderHighlightedSnippet(preview, query)}
+                          {renderHighlightedSnippet(previewText, query)}
                         </div>
-                      )}
-                    </div>
-                  </Command.Item>
-                );
-              })}
-            </Command.Group>
-          )}
-
-          {/* 1. FTS5 Full-Text Hits (prioritized immediately when typing) */}
-          {ftsHits.length > 0 && (
-            <Command.Group heading={`历史消息全文命中 (${ftsHits.length})`}>
-              {ftsHits.map((hit, idx) => {
-                const matchedSess = sessionById.get(hit.sessionId);
-                const botName = hit.botId
-                  ? botNameById.get(hit.botId)
-                  : matchedSess
-                    ? botNameById.get(matchedSess.botId)
-                    : undefined;
-                const title =
-                  hit.sessionTitle ||
-                  (matchedSess ? getSessionDisplayTitle(matchedSess, botName) : hit.sessionId);
-                const previewText = hit.snippet || hit.content.slice(0, 160);
-                return (
-                  <Command.Item
-                    key={`${hit.sessionId}_${hit.turnIndex ?? idx}`}
-                    value={`fts ${query} ${title} ${hit.sessionId} ${idx}`}
-                    onSelect={() => closeAfter(() => onSelectSession(hit.sessionId, hit.turnIndex))}
-                  >
-                    <div style={{ minWidth: 0, flex: 1 }}>
+                      </div>
                       <div
                         style={{
                           display: "flex",
-                          alignItems: "center",
-                          gap: 6,
-                          fontSize: 12.5,
-                          fontWeight: 600,
-                          color: "var(--text-primary)",
+                          flexDirection: "column",
+                          alignItems: "flex-end",
+                          gap: 2,
+                          flexShrink: 0,
+                          fontSize: 11,
+                          color: "var(--text-muted)",
                         }}
                       >
+                        {matchedSess && <span>{formatRelativeTime(matchedSess.updatedAt)}</span>}
+                        <span className="mono" style={{ opacity: 0.78 }}>{shortId}</span>
+                      </div>
+                    </Command.Item>
+                  );
+                })}
+              </Command.Group>
+            )}
+
+            {/* 2. Workstreams (deduplicated against FTS hits) */}
+            {sortedWorkstreams.length > 0 && onSelectWorkstream && (
+              <Command.Group heading="需求 / 工作流 (Workstreams)">
+                {sortedWorkstreams.slice(0, 12).map((ws) => (
+                  <Command.Item
+                    key={ws.id}
+                    value={`workstream 需求 事项 ${ws.title} ${(ws.tags ?? []).join(" ")} ${ws.status} ${ws.id}`}
+                    onSelect={() => closeAfter(() => onSelectWorkstream(ws.id))}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                      {ws.status === "archived" ? (
+                        <Archive size={14} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                      ) : (
+                        <Layers size={14} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                      )}
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {ws.title}
+                      </span>
+                    </span>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      {ws.status === "archived" ? (
+                        <span className="ui-badge">已归档</span>
+                      ) : (
+                        <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {ws.activeSessionCount} 会话
+                        </span>
+                      )}
+                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {formatRelativeTime(ws.updatedAt)}
+                      </span>
+                    </span>
+                  </Command.Item>
+                ))}
+              </Command.Group>
+            )}
+
+            {/* 3. Recent Sessions */}
+            {recentSessions.length > 0 && (
+              <Command.Group heading="最近会话">
+                {recentSessions.map((chain) => {
+                  const sess = chain.latest;
+                  const botName = botNameById.get(sess.botId);
+                  const title = getSessionDisplayTitle(sess, botName);
+                  return (
+                    <Command.Item
+                      key={sess.id}
+                      value={`session ${title} ${sess.firstUserPreview ?? ""} ${sess.id} ${botName ?? ""} ${sess.branchName ?? ""}`}
+                      onSelect={() => closeAfter(() => onSelectSession(sess.id))}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                        {sess.pinned ? (
+                          <Pin size={13} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                        ) : (
+                          <MessageSquare size={14} style={{ flexShrink: 0 }} />
+                        )}
                         <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {title}
                         </span>
-                        {botName && <span className="ui-badge">{botName}</span>}
-                        {typeof hit.turnIndex === "number" && hit.turnIndex > 0 && (
-                          <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
-                            Turn #{hit.turnIndex}
+                        {chain.segmentCount > 1 && (
+                          <span className="ui-badge" style={{ flexShrink: 0 }}>
+                            {chain.segmentCount} 段
                           </span>
                         )}
-                      </div>
-                      <div
-                        style={{
-                          fontSize: 12,
-                          color: "var(--text-muted)",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                          marginTop: 2,
-                        }}
-                      >
-                        {renderHighlightedSnippet(previewText, query)}
-                      </div>
-                    </div>
-                  </Command.Item>
-                );
-              })}
-            </Command.Group>
-          )}
-
-          {/* 2. Workstreams */}
-          {sortedWorkstreams.length > 0 && onSelectWorkstream && (
-            <Command.Group heading="工作流 / 事项 (Workstreams)">
-              {sortedWorkstreams.slice(0, 12).map((ws) => (
-                <Command.Item
-                  key={ws.id}
-                  value={`workstream 事项 ${ws.title} ${(ws.tags ?? []).join(" ")} ${ws.status} ${ws.id}`}
-                  onSelect={() => closeAfter(() => onSelectWorkstream(ws.id))}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                    {ws.status === "archived" ? (
-                      <Archive size={14} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
-                    ) : (
-                      <Layers size={14} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
-                    )}
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {ws.title}
-                    </span>
-                  </span>
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                    {ws.status === "archived" ? (
-                      <span className="ui-badge">已归档</span>
-                    ) : (
-                      <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {ws.activeSessionCount} 会话
                       </span>
-                    )}
-                  </span>
-                </Command.Item>
-              ))}
-            </Command.Group>
-          )}
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0, fontSize: 11, color: "var(--text-muted)" }}>
+                        <span className="mono">{botName ?? sess.botId}</span>
+                        <span>{formatRelativeTime(sess.updatedAt)}</span>
+                      </span>
+                    </Command.Item>
+                  );
+                })}
+              </Command.Group>
+            )}
 
-          {/* 3. Recent Sessions */}
-          {recentSessions.length > 0 && (
-            <Command.Group heading="最近会话">
-              {recentSessions.map((sess) => {
-                const botName = botNameById.get(sess.botId);
-                const title = getSessionDisplayTitle(sess, botName);
-                return (
+            {/* 4. Bots */}
+            {bots.length > 0 && (
+              <Command.Group heading="Bots 军团">
+                {bots.map((bot) => (
                   <Command.Item
-                    key={sess.id}
-                    value={`session ${title} ${sess.firstUserPreview ?? ""} ${sess.id} ${botName ?? ""} ${sess.branchName ?? ""}`}
-                    onSelect={() => closeAfter(() => onSelectSession(sess.id))}
+                    key={bot.id}
+                    value={`bot ${bot.name} ${bot.description ?? ""} ${bot.defaultModel} ${bot.defaultNodeId}`}
+                    onSelect={() => closeAfter(() => onSelectBot(bot.id))}
                   >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                      {sess.pinned ? (
-                        <Pin size={13} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
-                      ) : (
-                        <MessageSquare size={14} style={{ flexShrink: 0 }} />
-                      )}
-                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {title}
-                      </span>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                      <Bot size={15} />
+                      <span>{bot.name}</span>
                     </span>
-                    <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
-                      {botName ?? sess.botId}
+                    <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                      {bot.defaultModel}
                     </span>
                   </Command.Item>
-                );
-              })}
-            </Command.Group>
-          )}
+                ))}
+              </Command.Group>
+            )}
 
-          {/* 4. Bots */}
-          {bots.length > 0 && (
-            <Command.Group heading="Bots 军团">
-              {bots.map((bot) => (
-                <Command.Item
-                  key={bot.id}
-                  value={`bot ${bot.name} ${bot.description ?? ""} ${bot.defaultModel} ${bot.defaultNodeId}`}
-                  onSelect={() => closeAfter(() => onSelectBot(bot.id))}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                    <Bot size={15} />
-                    <span>{bot.name}</span>
-                  </span>
-                  <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                    {bot.defaultModel}
-                  </span>
-                </Command.Item>
-              ))}
-            </Command.Group>
-          )}
+            {/* 5. Projects */}
+            {projects.length > 0 && (
+              <Command.Group heading="Projects 项目仓库">
+                {projects.map((proj) => (
+                  <Command.Item
+                    key={proj.id}
+                    value={`project ${proj.name} ${proj.repoPath} ${proj.nodeId}`}
+                    onSelect={() => closeAfter(() => onSelectProject(proj.id))}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                      <FolderGit2 size={15} />
+                      <span>{proj.name}</span>
+                    </span>
+                    <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                      {proj.defaultBranch} · {proj.nodeId}
+                    </span>
+                  </Command.Item>
+                ))}
+              </Command.Group>
+            )}
 
-          {/* 5. Projects */}
-          {projects.length > 0 && (
-            <Command.Group heading="Projects 项目仓库">
-              {projects.map((proj) => (
-                <Command.Item
-                  key={proj.id}
-                  value={`project ${proj.name} ${proj.repoPath} ${proj.nodeId}`}
-                  onSelect={() => closeAfter(() => onSelectProject(proj.id))}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                    <FolderGit2 size={15} />
-                    <span>{proj.name}</span>
-                  </span>
-                  <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                    {proj.defaultBranch} · {proj.nodeId}
-                  </span>
-                </Command.Item>
-              ))}
-            </Command.Group>
-          )}
-
-          {/* 6. Quick Navigation */}
-          <Command.Group heading="快捷导航">
-            {onCreateWorkstream && (
+            {/* 6. Built-in Quick Actions (PR-C-6) */}
+            <Command.Group heading="快捷操作">
               <Command.Item
-                value="create new workstream 新建工作流 事项"
-                onSelect={() => closeAfter(onCreateWorkstream)}
+                value="action toggle theme 切换主题 深色 浅色 dark light"
+                onSelect={() => closeAfter(onToggleTheme)}
               >
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  <Plus size={15} color="var(--accent-primary)" /> 新建工作流 / 事项
+                  {theme === "light" ? <Moon size={15} /> : <Sun size={15} />}
+                  切换到{theme === "light" ? "深色" : "浅色"}主题
                 </span>
               </Command.Item>
-            )}
-            <Command.Item onSelect={() => closeAfter(() => onNavigate("inbox"))}>
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <Inbox size={15} /> 待你处理 (Needs You)
-              </span>
-              {inboxCount > 0 && <span className="ui-badge ui-badge-danger">{inboxCount}</span>}
-            </Command.Item>
-            <Command.Item onSelect={() => closeAfter(() => onNavigate("nodes"))}>
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <Server size={15} /> 主机与节点管理
-              </span>
-            </Command.Item>
-            <Command.Item onSelect={() => closeAfter(() => onNavigate("browser"))}>
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <Globe size={15} /> 浏览器实时接管
-              </span>
-            </Command.Item>
-            <Command.Item onSelect={() => closeAfter(() => onNavigate("observatory"))}>
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <Activity size={15} /> 观测统计与定时任务
-              </span>
-            </Command.Item>
-            <Command.Item onSelect={() => closeAfter(() => onNavigate("settings"))}>
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <Settings size={15} /> 系统设置与全局规则
-              </span>
-              <kbd className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                {formatShortcut(",")}
-              </kbd>
-            </Command.Item>
-            <Command.Item onSelect={() => closeAfter(onToggleTheme)}>
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                {theme === "light" ? <Moon size={15} /> : <Sun size={15} />}
-                切换到{theme === "light" ? "深色" : "浅色"}主题
-              </span>
-            </Command.Item>
-          </Command.Group>
-        </Command.List>
+              {onCreateWorkstream && (
+                <Command.Item
+                  value="action create new workstream 新建需求 工作流 事项"
+                  onSelect={() => closeAfter(onCreateWorkstream)}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <Plus size={15} color="var(--accent-primary)" /> 新建需求 / 工作流
+                  </span>
+                </Command.Item>
+              )}
+              <Command.Item
+                value="action goto inbox needs you 待你处理 审批"
+                onSelect={() => closeAfter(() => onNavigate("inbox"))}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <Inbox size={15} /> 待你处理 (Needs You)
+                </span>
+                {inboxCount > 0 && <span className="ui-badge ui-badge-danger">{inboxCount}</span>}
+              </Command.Item>
+              <Command.Item
+                value="action goto observatory 跳转观测 观测统计 定时任务"
+                onSelect={() => closeAfter(() => onNavigate("observatory"))}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <Activity size={15} /> 观测统计与定时任务
+                </span>
+              </Command.Item>
+              <Command.Item
+                value="action goto nodes 跳转节点 主机 节点管理"
+                onSelect={() => closeAfter(() => onNavigate("nodes"))}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <Server size={15} /> 主机与节点管理
+                </span>
+              </Command.Item>
+              <Command.Item
+                value="action goto browser 浏览器 实时接管"
+                onSelect={() => closeAfter(() => onNavigate("browser"))}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <Globe size={15} /> 浏览器实时接管
+                </span>
+              </Command.Item>
+              <Command.Item
+                value="action goto settings 跳转设置 系统设置 全局规则"
+                onSelect={() => closeAfter(() => onNavigate("settings"))}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <Settings size={15} /> 系统设置与全局规则
+                </span>
+                <kbd className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                  {formatShortcut(",")}
+                </kbd>
+              </Command.Item>
+            </Command.Group>
+          </Command.List>
 
-        <div className="cmdk-footer">
-          <span>↑↓ 选择 · Enter 打开 · Esc 关闭</span>
-          <span className="mono">
-            {formatShortcut("K")} 搜索 · {formatShortcut("B")} 侧栏 · {inspectorShortcutLabel()} 检查器
-          </span>
-        </div>
-      </Command>
+          <div className="cmdk-footer">
+            <span>↑↓ 选择 · Enter 打开 · Esc 关闭</span>
+            <span className="mono">
+              {formatShortcut("K")} 搜索 · {formatShortcut("B")} 侧栏 · {inspectorShortcutLabel()} 检查器
+            </span>
+          </div>
+        </Command>
+      </div>
     </div>
   );
 }

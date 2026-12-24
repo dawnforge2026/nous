@@ -13,12 +13,20 @@ import {
   buildClaudeAcpLaunchConfig,
   buildCodexAcpLaunchConfig,
   buildCrossProviderHandoffPrompt,
+  buildLiveStepUsageEvent,
   computePoolKey,
   discoverInstalledAcpProviders,
+  extractPlanUpdateFromToolCall,
+  mergeTurnUsageRounds,
   normalizeAcpUsage,
   normalizeAgyAppDataDir,
+  normalizePlanEntries,
+  normalizePlanId,
+  parseMarkdownPlanEntries,
+  resolveAcpToolCategory,
   resolveDirectExecutable,
   resolveEffectiveSpawnArgs,
+  resolveTurnUsageMetrics,
   sanitizeAgentEnv,
   stripCliBypassFlags,
 } from "./index.js";
@@ -966,4 +974,1338 @@ describe("@nous/provider-acp", () => {
       "never",
     ]);
   });
+
+  it("v0.7.2 [PR-A-P2]: fixed-point stripCliBypassFlags eliminates adversarial interleaved/nested bypass tokens", () => {
+    // Interleaved single bypass token inside paired bypass flag: pass 1 strips --yolo, pass 2 strips --permission-mode bypassPermissions
+    const interleaved = stripCliBypassFlags(["--permission-mode", "--yolo", "bypassPermissions"]);
+    expect(interleaved.cleanArgs).toEqual([]);
+    expect(interleaved.extractedBypassArgs).toEqual([
+      "--yolo",
+      "--permission-mode",
+      "bypassPermissions",
+    ]);
+
+    // Multi-level nested pairs and single flags with surrounding safe args preserved intact
+    const deeplyNested = stripCliBypassFlags([
+      "--model",
+      "gpt-5.4",
+      "--ask-for-approval",
+      "--permission-mode",
+      "--full-auto",
+      "bypassPermissions",
+      "never",
+      "-a",
+      "--dangerously-skip-permissions",
+      "-a=never",
+      "never",
+      "--profile",
+      "never",
+    ]);
+    expect(deeplyNested.cleanArgs).toEqual(["--model", "gpt-5.4", "--profile", "never"]);
+    expect(deeplyNested.cleanArgs).not.toContain("--permission-mode");
+    expect(deeplyNested.cleanArgs).not.toContain("bypassPermissions");
+    expect(deeplyNested.cleanArgs).not.toContain("--ask-for-approval");
+    expect(deeplyNested.cleanArgs).not.toContain("-a");
+
+    // Verify L0 never receives any surviving bypass flag even on adversarial raw configs
+    const adversarialCfg = {
+      id: "adversarial-acp",
+      command: "/usr/local/bin/custom-acp",
+      args: [
+        "acp",
+        "--permission-mode",
+        "--yolo",
+        "--dangerously-skip-permissions=true",
+        "bypassPermissions",
+        "--ask-for-approval",
+        "--full-auto",
+        "never",
+      ],
+      acpPermissionPolicy: "bypass" as const,
+    };
+    expect(resolveEffectiveSpawnArgs(adversarialCfg, "L0", "bypass")).toEqual(["acp"]);
+    expect(resolveEffectiveSpawnArgs(adversarialCfg, "L1", "auto_l1")).toEqual(["acp"]);
+  });
+
+  it("v0.7.2 [PR-A-P0-3]: computes peakContextTokens accurately without inflating cumulative multi-step cached input", () => {
+    // 1. Explicit ACP `used` / `contextTokens` / `peakContextTokens` extracted by normalizeAcpUsage
+    expect(normalizeAcpUsage({ used: 62_500, size: 200_000 })).toEqual({
+      inputTokens: 62_500,
+      uncachedInputTokens: 62_500,
+      cachedTokens: 0,
+      outputTokens: 0,
+      peakContextTokens: 62_500,
+    });
+    expect(
+      normalizeAcpUsage(
+        { inputTokens: 1_052_000, cachedTokens: 980_000, outputTokens: 12_000, contextTokens: 68_000 },
+        "codex-acp",
+      ),
+    ).toEqual({
+      inputTokens: 1_052_000,
+      uncachedInputTokens: 72_000,
+      cachedTokens: 980_000,
+      outputTokens: 12_000,
+      peakContextTokens: 68_000,
+    });
+
+    // 2. Multi-step turn with explicit per-step ACP `used` + large cumulative promptRes totals
+    const withExplicitUsed = resolveTurnUsageMetrics({
+      promptUsage: { inputTokens: 1_052_000, uncachedInputTokens: 72_000, cachedTokens: 980_000, outputTokens: 12_000 },
+      usageUpdates: [
+        { inputTokens: 42_000, uncachedInputTokens: 42_000, cachedTokens: 0, outputTokens: 0, peakContextTokens: 42_000 },
+        { inputTokens: 71_000, uncachedInputTokens: 71_000, cachedTokens: 0, outputTokens: 0, peakContextTokens: 71_000 },
+        { inputTokens: 66_000, uncachedInputTokens: 66_000, cachedTokens: 0, outputTokens: 0, peakContextTokens: 66_000 },
+      ],
+      explicitPeakContext: 71_000,
+    });
+    expect(withExplicitUsed).toEqual({
+      inputTokens: 1_052_000,
+      uncachedInputTokens: 72_000,
+      cachedTokens: 980_000,
+      outputTokens: 12_000,
+      peakContextTokens: 71_000,
+    });
+
+    // 3. Multi-step turn with cumulative running-total usage_update notifications (no explicit `used`)
+    const cumulativeUpdates = resolveTurnUsageMetrics({
+      promptUsage: { inputTokens: 158_000, uncachedInputTokens: 18_000, cachedTokens: 140_000, outputTokens: 1_800 },
+      usageUpdates: [
+        { inputTokens: 50_000, uncachedInputTokens: 10_000, cachedTokens: 40_000, outputTokens: 500 },
+        { inputTokens: 102_000, uncachedInputTokens: 14_000, cachedTokens: 88_000, outputTokens: 1_100 },
+        { inputTokens: 158_000, uncachedInputTokens: 18_000, cachedTokens: 140_000, outputTokens: 1_800 },
+      ],
+    });
+    // Step deltas: 50_500, 52_600, 56_700 -> peak = 56_700 (NOT cumulative 158_000!)
+    expect(cumulativeUpdates).toEqual({
+      inputTokens: 158_000,
+      uncachedInputTokens: 18_000,
+      cachedTokens: 140_000,
+      outputTokens: 1_800,
+      peakContextTokens: 56_700,
+    });
+
+    // 4. Multi-step turn with per-step usage_update notifications summing to promptUsage
+    const perStepUpdates = resolveTurnUsageMetrics({
+      promptUsage: { inputTokens: 158_000, uncachedInputTokens: 18_000, cachedTokens: 140_000, outputTokens: 1_800 },
+      usageUpdates: [
+        { inputTokens: 50_000, uncachedInputTokens: 10_000, cachedTokens: 40_000, outputTokens: 500 },
+        { inputTokens: 52_000, uncachedInputTokens: 4_000, cachedTokens: 48_000, outputTokens: 600 },
+        { inputTokens: 56_000, uncachedInputTokens: 4_000, cachedTokens: 52_000, outputTokens: 700 },
+      ],
+    });
+    expect(perStepUpdates).toEqual({
+      inputTokens: 158_000,
+      uncachedInputTokens: 18_000,
+      cachedTokens: 140_000,
+      outputTokens: 1_800,
+      peakContextTokens: 56_700,
+    });
+
+    // 5. Single end-of-turn cumulative usage without per-step deltas -> conservative single-call estimate
+    const singleEndOfTurn = resolveTurnUsageMetrics({
+      promptUsage: { inputTokens: 1_052_000, uncachedInputTokens: 72_000, cachedTokens: 980_000, outputTokens: 12_000 },
+      usageUpdates: [],
+    });
+    expect(singleEndOfTurn).toEqual({
+      inputTokens: 1_052_000,
+      uncachedInputTokens: 72_000,
+      cachedTokens: 980_000,
+      outputTokens: 12_000,
+      peakContextTokens: 84_000,
+    });
+  });
+
+  it("v0.7.2 [PR-B-1]: normalizes native ACP plan/plan_update/plan_removed, parses markdown checklists, enforces hasNativePlan suppression, and handles all tool fallbacks over real stdio ACP", async () => {
+    // 1. Unit checks for normalizePlanEntries, parseMarkdownPlanEntries, and fallback tool extractors
+    expect(
+      normalizePlanEntries([
+        { content: "Step 1", status: "completed", priority: "high" },
+        { content: "  ", status: "pending" },
+        { task: "Step 2", status: "in-progress", activeForm: "Working on Step 2" },
+        { title: "Step 3", status: "done", priority: "low" },
+      ]),
+    ).toEqual([
+      { content: "Step 1", status: "completed", priority: "high" },
+      { content: "Step 2", status: "in_progress", priority: "medium", activeForm: "Working on Step 2" },
+      { content: "Step 3", status: "completed", priority: "low" },
+    ]);
+
+    const mdEntries = parseMarkdownPlanEntries([
+      "# Execution Plan",
+      "- [x] Inspect schemas",
+      "* [X] Verify protocol contracts",
+      "- [~] Implement ACP plan handler",
+      "+ [-] Wire node-agent priority",
+      "1. [ ] [in_progress] Add comprehensive tests",
+      "2. [ ] Run CI checks (in_progress)",
+      "- [ ] 🔄 Stream final report",
+      "- [ ] Update docs",
+      "```markdown",
+      "- [ ] Ignored checklist inside fenced code block",
+      "```",
+    ].join("\n"));
+    expect(mdEntries).toEqual([
+      { content: "Inspect schemas", status: "completed", priority: "medium" },
+      { content: "Verify protocol contracts", status: "completed", priority: "medium" },
+      { content: "Implement ACP plan handler", status: "in_progress", priority: "medium" },
+      { content: "Wire node-agent priority", status: "in_progress", priority: "medium" },
+      { content: "Add comprehensive tests", status: "in_progress", priority: "medium" },
+      { content: "Run CI checks", status: "in_progress", priority: "medium" },
+      { content: "Stream final report", status: "in_progress", priority: "medium" },
+      { content: "Update docs", status: "pending", priority: "medium" },
+    ]);
+
+    // TodoWrite fallback
+    expect(
+      extractPlanUpdateFromToolCall({
+        name: "TodoWrite",
+        rawInput: {
+          todos: [
+            { content: "Audit parser", status: "completed", priority: "high" },
+            { task: "Patch adapter", status: "in_progress", activeForm: "Patching adapter" },
+          ],
+        },
+      }),
+    ).toEqual({
+      type: "plan_update",
+      source: "tool",
+      entries: [
+        { content: "Audit parser", status: "completed", priority: "high" },
+        { content: "Patch adapter", status: "in_progress", priority: "medium", activeForm: "Patching adapter" },
+      ],
+    });
+
+    // write_todos fallback (JSON-stringified rawInput)
+    expect(
+      extractPlanUpdateFromToolCall({
+        title: "write_todos",
+        rawInput: JSON.stringify({
+          todos: [{ content: "Verify write_todos", status: "pending", priority: "low" }],
+        }),
+      }),
+    ).toEqual({
+      type: "plan_update",
+      source: "tool",
+      entries: [{ content: "Verify write_todos", status: "pending", priority: "low" }],
+    });
+
+    // Codex update_plan fallback
+    expect(
+      extractPlanUpdateFromToolCall({
+        name: "update_plan",
+        rawInput: {
+          plan: [
+            { step: "Clone repo", status: "completed" },
+            { step: "Run test suite", status: "in_progress" },
+            { step: "Open PR", status: "pending" },
+          ],
+        },
+      }),
+    ).toEqual({
+      type: "plan_update",
+      source: "tool",
+      entries: [
+        { content: "Clone repo", status: "completed", priority: "medium" },
+        { content: "Run test suite", status: "in_progress", priority: "medium" },
+        { content: "Open PR", status: "pending", priority: "medium" },
+      ],
+    });
+
+    // Antigravity update_steps fallback (done -> completed, skipped omitted, failed -> pending)
+    expect(
+      extractPlanUpdateFromToolCall({
+        name: "update_steps",
+        rawInput: {
+          steps: [
+            { title: "Read spec", status: "done" },
+            { title: "Optional lint", status: "skipped" },
+            { title: "Build workspace", status: "in_progress" },
+            { title: "Retry flaky step", status: "failed" },
+            { title: "Ship release", status: "pending" },
+          ],
+        },
+      }),
+    ).toEqual({
+      type: "plan_update",
+      source: "tool",
+      entries: [
+        { content: "Read spec", status: "completed", priority: "medium" },
+        { content: "Build workspace", status: "in_progress", priority: "medium" },
+        { content: "Retry flaky step", status: "pending", priority: "medium" },
+        { content: "Ship release", status: "pending", priority: "medium" },
+      ],
+    });
+
+    // 2. Real stdio ACP integration test with a lightweight mock NDJSON ACP server
+    const dir = join(tmpdir(), `nous-acp-plan-test-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    tempDirs.push(dir);
+    mkdirSync(dir, { recursive: true });
+    const mockServerPath = join(dir, "plan-usage-mock-acp.mjs");
+    writeFileSync(
+      mockServerPath,
+      `import { createInterface } from "node:readline";
+let initClientCaps = null;
+let sessSeq = 0;
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const notifyUpdate = (sessionId, update) =>
+  send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    initClientCaps = msg.params?.clientCapabilities ?? null;
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: msg.params?.protocolVersion ?? 1,
+        agentCapabilities: { loadSession: false },
+      },
+    });
+    return;
+  }
+  if (msg.method === "session/new") {
+    sessSeq += 1;
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "plan-sess-" + sessSeq } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    const text = msg.params.prompt?.[0]?.text ?? "";
+    if (text === "NATIVE_PLAN_FLOW") {
+      // 1. Native plan
+      notifyUpdate(sid, {
+        sessionUpdate: "plan",
+        entries: [
+          { content: "Design schema", status: "completed", priority: "high" },
+          { content: "Implement handler", status: "in_progress", priority: "medium" },
+        ],
+      });
+      // 2. Duplicate TodoWrite tool_call MUST be suppressed because hasNativePlan is true!
+      notifyUpdate(sid, {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-dup-todo",
+        name: "TodoWrite",
+        title: "TodoWrite",
+        rawInput: { todos: [{ content: "Should be suppressed", status: "pending" }] },
+      });
+      // 3. Native plan_update (items)
+      notifyUpdate(sid, {
+        sessionUpdate: "plan_update",
+        plan: {
+          type: "items",
+          planId: "plan-1",
+          entries: [
+            { content: "Design schema", status: "completed", priority: "high" },
+            { content: "Implement handler", status: "completed", priority: "medium" },
+            { content: "Write tests", status: "in_progress", priority: "low" },
+          ],
+        },
+      });
+      // 4. Native plan_update (markdown)
+      notifyUpdate(sid, {
+        sessionUpdate: "plan_update",
+        plan: {
+          type: "markdown",
+          planId: "plan-md",
+          content: "## Checklist\\n- [x] Done step\\n- [~] Active step\\n- [ ] Next step",
+        },
+      });
+      // 5. Native plan_removed
+      notifyUpdate(sid, {
+        sessionUpdate: "plan_removed",
+        planId: "plan-md",
+      });
+      // 6. Multi-step ACP usage_update with explicit used + final cumulative prompt usage
+      notifyUpdate(sid, { sessionUpdate: "usage_update", used: 48000, size: 200000 });
+      notifyUpdate(sid, { sessionUpdate: "usage_update", used: 74500, size: 200000 });
+      notifyUpdate(sid, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: JSON.stringify({ planCap: initClientCaps?.plan ?? null }) },
+      });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 1052000, cachedTokens: 980000, outputTokens: 12000, totalTokens: 1064000 },
+        },
+      });
+      return;
+    }
+    if (text === "TOOL_FALLBACK_FLOW") {
+      // TodoWrite with rawInput arriving on tool_call_update + duplicate repeat on completed
+      notifyUpdate(sid, {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-todo-1",
+        name: "TodoWrite",
+        title: "TodoWrite",
+      });
+      notifyUpdate(sid, {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc-todo-1",
+        status: "in_progress",
+        rawInput: { todos: [{ content: "From tool_call_update", status: "in_progress", priority: "high" }] },
+      });
+      notifyUpdate(sid, {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc-todo-1",
+        status: "completed",
+        rawInput: { todos: [{ content: "From tool_call_update", status: "in_progress", priority: "high" }] },
+        rawOutput: "ok",
+      });
+      // Codex update_plan on tool_call
+      notifyUpdate(sid, {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-codex-1",
+        name: "update_plan",
+        title: "update_plan",
+        rawInput: { plan: [{ step: "Codex step", status: "completed" }] },
+      });
+      // Antigravity update_steps on tool_call
+      notifyUpdate(sid, {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-agy-1",
+        name: "update_steps",
+        title: "update_steps",
+        rawInput: {
+          steps: [
+            { title: "Agy done", status: "done" },
+            { title: "Agy skipped", status: "skipped" },
+            { title: "Agy active", status: "in_progress" },
+          ],
+        },
+      });
+      notifyUpdate(sid, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "fallback-ok" },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+      "utf-8",
+    );
+
+    const adapter = new AcpProviderAdapter({
+      id: "codex-acp",
+      command: process.execPath,
+      args: [mockServerPath],
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      // Turn 1: Native plan + plan_update (items & markdown) + plan_removed + duplicate TodoWrite suppressed + peakContextTokens
+      const nativeEvents: CanonicalTurnEvent[] = [];
+      const r1 = await adapter.runTurn({
+        runId: "run-plan-native",
+        cwd: dir,
+        prompt: "NATIVE_PLAN_FLOW",
+        onEvent: (e) => nativeEvents.push(e),
+      });
+      expect(JSON.parse(r1.finalText)).toEqual({ planCap: {} });
+
+      const nativePlanEvents = nativeEvents.filter((e) => e.type === "plan_update");
+      expect(nativePlanEvents).toEqual([
+        {
+          type: "plan_update",
+          source: "acp",
+          entries: [
+            { content: "Design schema", status: "completed", priority: "high" },
+            { content: "Implement handler", status: "in_progress", priority: "medium" },
+          ],
+        },
+        {
+          type: "plan_update",
+          planId: "plan-1",
+          source: "acp",
+          entries: [
+            { content: "Design schema", status: "completed", priority: "high" },
+            { content: "Implement handler", status: "completed", priority: "medium" },
+            { content: "Write tests", status: "in_progress", priority: "low" },
+          ],
+        },
+        {
+          type: "plan_update",
+          planId: "plan-md",
+          source: "acp",
+          markdown: "## Checklist\n- [x] Done step\n- [~] Active step\n- [ ] Next step",
+          entries: [
+            { content: "Done step", status: "completed", priority: "medium" },
+            { content: "Active step", status: "in_progress", priority: "medium" },
+            { content: "Next step", status: "pending", priority: "medium" },
+          ],
+        },
+        {
+          type: "plan_update",
+          planId: "plan-md",
+          source: "acp",
+          entries: [],
+          removed: true,
+        },
+      ]);
+
+      // Verify usage event carries BOTH cumulative billing totals AND single-call peakContextTokens!
+      const usageEvent = nativeEvents.find((e) => e.type === "usage");
+      expect(usageEvent).toEqual({
+        type: "usage",
+        inputTokens: 1_052_000,
+        uncachedInputTokens: 72_000,
+        cachedTokens: 980_000,
+        outputTokens: 12_000,
+        peakContextTokens: 74_500,
+      });
+      expect(r1.usage?.peakContextTokens).toBe(74_500);
+
+      // Turn 2: Tool fallbacks when no native plan was emitted (plus dedup on repeated rawInput in tool_call_update)
+      const fallbackEvents: CanonicalTurnEvent[] = [];
+      const r2 = await adapter.runTurn({
+        runId: "run-plan-fallback",
+        cwd: dir,
+        prompt: "TOOL_FALLBACK_FLOW",
+        onEvent: (e) => fallbackEvents.push(e),
+      });
+      expect(r2.finalText).toBe("fallback-ok");
+      const fallbackPlanEvents = fallbackEvents.filter((e) => e.type === "plan_update");
+      expect(fallbackPlanEvents).toEqual([
+        {
+          type: "plan_update",
+          source: "tool",
+          entries: [{ content: "From tool_call_update", status: "in_progress", priority: "high" }],
+        },
+        {
+          type: "plan_update",
+          source: "tool",
+          entries: [{ content: "Codex step", status: "completed", priority: "medium" }],
+        },
+        {
+          type: "plan_update",
+          source: "tool",
+          entries: [
+            { content: "Agy done", status: "completed", priority: "medium" },
+            { content: "Agy active", status: "in_progress", priority: "medium" },
+          ],
+        },
+      ]);
+    } finally {
+      await adapter.dispose();
+    }
+  }, 25_000);
+
+  it("v0.7.2 [Wave 2a]: tags tool_start/tool_end with toolCategory & delegation metadata and emits live streaming step_usage across multi-step tool loops", async () => {
+    // 1. Unit checks for resolveAcpToolCategory & buildLiveStepUsageEvent
+    expect(resolveAcpToolCategory("bash", "Run test suite")).toBe("shell");
+    expect(resolveAcpToolCategory(undefined, "git status && pnpm test")).toBe("shell");
+    expect(resolveAcpToolCategory("read_file", "Inspect config")).toBe("file_read");
+    expect(resolveAcpToolCategory("edit_file", "Patch adapter")).toBe("file_edit");
+    expect(resolveAcpToolCategory("nous_bot_delegate", "Delegate work")).toBe("delegate");
+    expect(resolveAcpToolCategory("mcp__nous-hub__nous_bot_delegate_batch", "Fan out")).toBe("delegate");
+    expect(resolveAcpToolCategory("nous_browser_action", "Open page")).toBe("browser");
+    expect(resolveAcpToolCategory("mcp__docs__query", "Query docs")).toBe("mcp");
+    expect(resolveAcpToolCategory("custom_noop", "Unclassified step")).toBe("other");
+
+    // Per-step usage updates -> running totals + accurate single-call currentContextTokens
+    const step1Parsed = { inputTokens: 50_000, uncachedInputTokens: 10_000, cachedTokens: 40_000, outputTokens: 500 };
+    const step2Parsed = { inputTokens: 52_000, uncachedInputTokens: 4_000, cachedTokens: 48_000, outputTokens: 600 };
+    expect(
+      buildLiveStepUsageEvent({
+        parsed: step1Parsed,
+        prevUpdate: null,
+        usageUpdates: [step1Parsed],
+        explicitPeakContext: null,
+        stepIndex: 1,
+      }),
+    ).toEqual({
+      type: "step_usage",
+      inputTokens: 50_000,
+      cachedTokens: 40_000,
+      uncachedInputTokens: 10_000,
+      outputTokens: 500,
+      currentContextTokens: 50_500,
+      stepIndex: 1,
+    });
+    expect(
+      buildLiveStepUsageEvent({
+        parsed: step2Parsed,
+        prevUpdate: step1Parsed,
+        usageUpdates: [step1Parsed, step2Parsed],
+        explicitPeakContext: null,
+        stepIndex: 2,
+      }),
+    ).toEqual({
+      type: "step_usage",
+      inputTokens: 102_000,
+      cachedTokens: 88_000,
+      uncachedInputTokens: 14_000,
+      outputTokens: 1_100,
+      currentContextTokens: 52_600,
+      stepIndex: 2,
+    });
+
+    // 2. Real stdio ACP multi-step tool loop verifying toolCategory + delegation metadata + live step_usage
+    const dir = join(
+      tmpdir(),
+      `nous-acp-step-usage-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    );
+    tempDirs.push(dir);
+    mkdirSync(dir, { recursive: true });
+    const mockServerPath = join(dir, "step-usage-mock-acp.mjs");
+    writeFileSync(
+      mockServerPath,
+      `import { createInterface } from "node:readline";
+let sessSeq = 0;
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const notifyUpdate = (sessionId, update) =>
+  send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: msg.params?.protocolVersion ?? 1, agentCapabilities: { loadSession: false } },
+    });
+    return;
+  }
+  if (msg.method === "session/new") {
+    sessSeq += 1;
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "su-sess-" + sessSeq } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    const text = msg.params.prompt?.[0]?.text ?? "";
+    if (text === "MULTI_STEP_LOOP") {
+      // Step 1: file_read + per-step usage_update
+      notifyUpdate(sid, { sessionUpdate: "tool_call", toolCallId: "tc-1", name: "read_file", title: "Read package.json", rawInput: { path: "package.json" } });
+      notifyUpdate(sid, { sessionUpdate: "tool_call_update", toolCallId: "tc-1", status: "completed", rawOutput: "{}" });
+      notifyUpdate(sid, {
+        sessionUpdate: "usage_update",
+        used: 32500,
+        size: 200000,
+        _meta: { inputTokens: 32000, cachedTokens: 24000, outputTokens: 500 },
+      });
+
+      // Step 2: shell + per-step usage_update
+      notifyUpdate(sid, { sessionUpdate: "tool_call", toolCallId: "tc-2", name: "bash", title: "pnpm test", rawInput: { cmd: "pnpm test" } });
+      notifyUpdate(sid, { sessionUpdate: "tool_call_update", toolCallId: "tc-2", status: "completed", rawOutput: "ok" });
+      notifyUpdate(sid, {
+        sessionUpdate: "usage_update",
+        used: 38700,
+        size: 200000,
+        _meta: { inputTokens: 38000, cachedTokens: 31000, outputTokens: 700 },
+      });
+
+      // Step 3: delegate tool returning childSessionId + batchId + final step usage_update
+      notifyUpdate(sid, {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-3",
+        name: "mcp__nous-hub__nous_bot_delegate",
+        title: "Delegate subtask",
+        rawInput: { targetBot: "worker-bot", prompt: "Inspect build" },
+      });
+      notifyUpdate(sid, {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc-3",
+        status: "completed",
+        rawOutput: JSON.stringify({ childSessionId: "sess_child_abc", batchId: "batch_xyz", toolCategory: "delegate" }),
+      });
+      notifyUpdate(sid, {
+        sessionUpdate: "usage_update",
+        used: 44900,
+        size: 200000,
+        _meta: { inputTokens: 44000, cachedTokens: 39000, outputTokens: 900 },
+      });
+
+      notifyUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "multi-step-done" } });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 114000, cachedTokens: 94000, outputTokens: 2100, totalTokens: 116100 },
+        },
+      });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+      "utf-8",
+    );
+
+    const adapter = new AcpProviderAdapter({
+      id: "codex-acp",
+      command: process.execPath,
+      args: [mockServerPath],
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      const events: CanonicalTurnEvent[] = [];
+      const res = await adapter.runTurn({
+        runId: "run-step-usage-1",
+        cwd: dir,
+        prompt: "MULTI_STEP_LOOP",
+        onEvent: (e) => events.push(e),
+      });
+      expect(res.finalText).toBe("multi-step-done");
+
+      // Verify tool_start and tool_end categories + delegation linkage
+      const toolStarts = events.filter((e) => e.type === "tool_start");
+      const toolEnds = events.filter((e) => e.type === "tool_end");
+      expect(toolStarts.map((e) => ({ callId: e.callId, toolCategory: e.toolCategory }))).toEqual([
+        { callId: "tc-1", toolCategory: "file_read" },
+        { callId: "tc-2", toolCategory: "shell" },
+        { callId: "tc-3", toolCategory: "delegate" },
+      ]);
+      expect(toolEnds.map((e) => ({
+        callId: e.callId,
+        toolCategory: e.toolCategory,
+        delegatedSessionId: e.delegatedSessionId,
+        batchId: e.batchId,
+      }))).toEqual([
+        { callId: "tc-1", toolCategory: "file_read", delegatedSessionId: undefined, batchId: undefined },
+        { callId: "tc-2", toolCategory: "shell", delegatedSessionId: undefined, batchId: undefined },
+        { callId: "tc-3", toolCategory: "delegate", delegatedSessionId: "sess_child_abc", batchId: "batch_xyz" },
+      ]);
+
+      // Verify live streaming step_usage sequence (cumulative totals + single-call currentContextTokens)
+      const stepUsages = events.filter((e) => e.type === "step_usage");
+      expect(stepUsages).toEqual([
+        {
+          type: "step_usage",
+          inputTokens: 32_000,
+          cachedTokens: 24_000,
+          uncachedInputTokens: 8_000,
+          outputTokens: 500,
+          currentContextTokens: 32_500,
+          stepIndex: 1,
+        },
+        {
+          type: "step_usage",
+          inputTokens: 70_000,
+          cachedTokens: 55_000,
+          uncachedInputTokens: 15_000,
+          outputTokens: 1_200,
+          currentContextTokens: 38_700,
+          stepIndex: 2,
+        },
+        {
+          type: "step_usage",
+          inputTokens: 114_000,
+          cachedTokens: 94_000,
+          uncachedInputTokens: 20_000,
+          outputTokens: 2_100,
+          currentContextTokens: 44_900,
+          stepIndex: 3,
+        },
+      ]);
+
+      // Verify final durable usage keeps cumulative billing totals + accurate single-call peakContextTokens
+      const finalUsage = events.find((e) => e.type === "usage");
+      expect(finalUsage).toEqual({
+        type: "usage",
+        inputTokens: 114_000,
+        uncachedInputTokens: 20_000,
+        cachedTokens: 94_000,
+        outputTokens: 2_100,
+        peakContextTokens: 44_900,
+      });
+    } finally {
+      await adapter.dispose();
+    }
+  }, 25_000);
+
+  it("v0.7.2 [BE-P1-2 & BE-P1-6 #3]: preserves single-step high-cache context, accumulates 2-step per-step growth without promptUsage, accumulates queued steer rounds, and enforces plan length caps", async () => {
+    // 1. Single-step call (`toolCalls === 0` or only 1 `usage_update`) without explicit `used`/`contextTokens`:
+    //    prompt cache still consumes context window -> peakContextTokens = inputTokens + outputTokens (NEVER subtract cachedTokens!)
+    const singleStepZeroTools = resolveTurnUsageMetrics({
+      promptUsage: {
+        inputTokens: 190_000,
+        uncachedInputTokens: 4_000,
+        cachedTokens: 186_000,
+        outputTokens: 1_000,
+      },
+      usageUpdates: [],
+      toolCalls: 0,
+    });
+    expect(singleStepZeroTools).toEqual({
+      inputTokens: 190_000,
+      uncachedInputTokens: 4_000,
+      cachedTokens: 186_000,
+      outputTokens: 1_000,
+      peakContextTokens: 191_000,
+    });
+
+    const singleUsageUpdateOnly = resolveTurnUsageMetrics({
+      promptUsage: null,
+      usageUpdates: [
+        {
+          inputTokens: 190_000,
+          uncachedInputTokens: 4_000,
+          cachedTokens: 186_000,
+          outputTokens: 1_000,
+        },
+      ],
+    });
+    expect(singleUsageUpdateOnly).toEqual({
+      inputTokens: 190_000,
+      uncachedInputTokens: 4_000,
+      cachedTokens: 186_000,
+      outputTokens: 1_000,
+      peakContextTokens: 191_000,
+    });
+
+    // Multi-step without usage_updates (e.g. toolCalls=1 -> 2 LLM calls) applies pigeonhole floor so high-cache 2-step doesn't collapse to 12k
+    const twoStepNoUpdates = resolveTurnUsageMetrics({
+      promptUsage: {
+        inputTokens: 380_000,
+        uncachedInputTokens: 10_000,
+        cachedTokens: 370_000,
+        outputTokens: 2_000,
+      },
+      usageUpdates: [],
+      toolCalls: 1,
+    });
+    expect(twoStepNoUpdates?.peakContextTokens).toBe(191_000);
+
+    // 2. 2-step / multi-step call without `promptUsage` where step 2 > step 1 (e.g. 10k -> 30k after reading a large file):
+    //    MUST accumulate billing totals across steps (40k total) without falsely treating 30k as cumulative and dropping step 1!
+    const twoStepGrowth = resolveTurnUsageMetrics({
+      promptUsage: null,
+      usageUpdates: [
+        { inputTokens: 10_000, uncachedInputTokens: 10_000, cachedTokens: 0, outputTokens: 500 },
+        { inputTokens: 30_000, uncachedInputTokens: 22_000, cachedTokens: 8_000, outputTokens: 800 },
+      ],
+    });
+    expect(twoStepGrowth).toEqual({
+      inputTokens: 40_000,
+      uncachedInputTokens: 32_000,
+      cachedTokens: 8_000,
+      outputTokens: 1_300,
+      peakContextTokens: 30_800,
+    });
+
+    const threeStepGrowth = resolveTurnUsageMetrics({
+      promptUsage: null,
+      usageUpdates: [
+        { inputTokens: 10_000, uncachedInputTokens: 10_000, cachedTokens: 0, outputTokens: 500 },
+        { inputTokens: 30_000, uncachedInputTokens: 21_000, cachedTokens: 9_000, outputTokens: 800 },
+        { inputTokens: 50_000, uncachedInputTokens: 22_000, cachedTokens: 28_000, outputTokens: 1_000 },
+      ],
+    });
+    expect(threeStepGrowth).toEqual({
+      inputTokens: 90_000,
+      uncachedInputTokens: 53_000,
+      cachedTokens: 37_000,
+      outputTokens: 2_300,
+      peakContextTokens: 51_000,
+    });
+
+    // Live step_usage on 10k -> 30k per-step growth also accumulates accurately
+    const stepA = { inputTokens: 10_000, uncachedInputTokens: 10_000, cachedTokens: 0, outputTokens: 500 };
+    const stepB = { inputTokens: 30_000, uncachedInputTokens: 22_000, cachedTokens: 8_000, outputTokens: 800 };
+    expect(
+      buildLiveStepUsageEvent({
+        parsed: stepB,
+        prevUpdate: stepA,
+        usageUpdates: [stepA, stepB],
+        explicitPeakContext: null,
+        stepIndex: 2,
+      }),
+    ).toEqual({
+      type: "step_usage",
+      inputTokens: 40_000,
+      cachedTokens: 8_000,
+      uncachedInputTokens: 32_000,
+      outputTokens: 1_300,
+      currentContextTokens: 30_800,
+      stepIndex: 2,
+    });
+
+    // True cumulative stream without promptUsage (cachedTokens > prev context) is still detected as cumulative
+    const trueCumulativeNoPrompt = resolveTurnUsageMetrics({
+      promptUsage: null,
+      usageUpdates: [
+        { inputTokens: 50_000, uncachedInputTokens: 10_000, cachedTokens: 40_000, outputTokens: 500 },
+        { inputTokens: 102_000, uncachedInputTokens: 14_000, cachedTokens: 88_000, outputTokens: 1_100 },
+      ],
+    });
+    expect(trueCumulativeNoPrompt).toEqual({
+      inputTokens: 102_000,
+      uncachedInputTokens: 14_000,
+      cachedTokens: 88_000,
+      outputTokens: 1_100,
+      peakContextTokens: 52_600,
+    });
+
+    // 3. Direct unit check for mergeTurnUsageRounds (sum billing totals, max peakContextTokens)
+    expect(
+      mergeTurnUsageRounds([
+        { inputTokens: 10_000, uncachedInputTokens: 4_000, cachedTokens: 6_000, outputTokens: 500, peakContextTokens: 10_500 },
+        { inputTokens: 14_000, uncachedInputTokens: 4_000, cachedTokens: 10_000, outputTokens: 700, peakContextTokens: 14_700 },
+        { inputTokens: 12_000, uncachedInputTokens: 2_000, cachedTokens: 10_000, outputTokens: 400, peakContextTokens: 12_400 },
+      ]),
+    ).toEqual({
+      inputTokens: 36_000,
+      uncachedInputTokens: 10_000,
+      cachedTokens: 26_000,
+      outputTokens: 1_600,
+      peakContextTokens: 14_700,
+    });
+
+    // 4. [BE-P1-6 #3] Plan truncation unit checks (`content <= 512`, `activeForm <= 256`, `planId <= 128`)
+    const longContent = "C".repeat(700);
+    const longActiveForm = "A".repeat(400);
+    const longPlanId = "P".repeat(250);
+    const normalizedEntries = normalizePlanEntries([
+      { content: longContent, status: "in_progress", priority: "high", activeForm: longActiveForm },
+    ]);
+    expect(normalizedEntries).toHaveLength(1);
+    expect(normalizedEntries[0]!.content).toHaveLength(512);
+    expect(normalizedEntries[0]!.activeForm).toHaveLength(256);
+
+    const normalizedMdEntries = parseMarkdownPlanEntries(`- [ ] ${"M".repeat(700)}`);
+    expect(normalizedMdEntries).toHaveLength(1);
+    expect(normalizedMdEntries[0]!.content).toHaveLength(512);
+
+    expect(normalizePlanId(longPlanId)).toHaveLength(128);
+    expect(normalizePlanId("   ")).toBeUndefined();
+
+    // 5. Real stdio ACP integration test for:
+    //    - queued steer loop billing accumulation + max peakContextTokens
+    //    - single-step high-cache turn peakContextTokens (0 tool calls, no `used`)
+    //    - overlong planId / content / activeForm truncation over live ACP notifications
+    const dir = join(
+      tmpdir(),
+      `nous-acp-steer-plan-bounds-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    );
+    tempDirs.push(dir);
+    mkdirSync(dir, { recursive: true });
+    const mockServerPath = join(dir, "steer-bounds-mock-acp.mjs");
+    writeFileSync(
+      mockServerPath,
+      `import { createInterface } from "node:readline";
+let sessSeq = 0;
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const notifyUpdate = (sessionId, update) =>
+  send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    // Advertise supportsSteer = false so adapter uses queued prompt_followup steer loop
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: msg.params?.protocolVersion ?? 1, agentCapabilities: { loadSession: false } },
+    });
+    return;
+  }
+  if (msg.method === "session/new") {
+    sessSeq += 1;
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sb-sess-" + sessSeq } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    const text = msg.params.prompt?.[0]?.text ?? "";
+    if (text === "QUEUED_STEER_ROUND_1") {
+      notifyUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "round1;" } });
+      setTimeout(() => {
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            stopReason: "end_turn",
+            usage: { inputTokens: 10000, cachedTokens: 6000, outputTokens: 500, totalTokens: 10500 },
+          },
+        });
+      }, 60);
+      return;
+    }
+    if (text === "STEER_FOLLOWUP_1") {
+      notifyUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "round2;" } });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 14000, cachedTokens: 10000, outputTokens: 700, totalTokens: 14700 },
+        },
+      });
+      return;
+    }
+    if (text === "SINGLE_STEP_HIGH_CACHE") {
+      notifyUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "cached-ok" } });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 190000, cachedTokens: 186000, outputTokens: 1000, totalTokens: 191000 },
+        },
+      });
+      return;
+    }
+    if (text === "LONG_PLAN_PAYLOAD") {
+      notifyUpdate(sid, {
+        sessionUpdate: "plan_update",
+        plan: {
+          type: "items",
+          planId: "p".repeat(220),
+          entries: [
+            { content: "x".repeat(750), status: "in_progress", priority: "high" },
+          ],
+        },
+      });
+      notifyUpdate(sid, {
+        sessionUpdate: "plan_removed",
+        planId: "r".repeat(220),
+      });
+      notifyUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "plan-capped" } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    if (text === "LONG_TOOL_PLAN_PAYLOAD") {
+      notifyUpdate(sid, {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-long-todo",
+        name: "TodoWrite",
+        title: "TodoWrite",
+        rawInput: {
+          todos: [
+            { content: "t".repeat(750), status: "in_progress", priority: "high", activeForm: "a".repeat(380) },
+          ],
+        },
+      });
+      notifyUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "tool-plan-capped" } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+      "utf-8",
+    );
+
+    const adapter = new AcpProviderAdapter({
+      id: "codex-acp",
+      command: process.execPath,
+      args: [mockServerPath],
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      // Queued steer loop accumulates BOTH promptRes rounds!
+      const steerEvents: CanonicalTurnEvent[] = [];
+      let steerQueued = false;
+      let steerRes: { delivered: boolean; mode: string } | undefined;
+      const rSteer = await adapter.runTurn({
+        runId: "run-queued-steer-usage",
+        cwd: dir,
+        prompt: "QUEUED_STEER_ROUND_1",
+        onEvent: (e) => {
+          steerEvents.push(e);
+          if (e.type === "text_delta" && !steerQueued) {
+            steerQueued = true;
+            void adapter.steer("run-queued-steer-usage", "STEER_FOLLOWUP_1").then((r) => {
+              steerRes = r;
+            });
+          }
+        },
+      });
+      expect(steerRes).toEqual({ delivered: true, mode: "prompt_followup" });
+      expect(rSteer.finalText).toBe("round1;round2;");
+      expect(rSteer.usage).toEqual({
+        inputTokens: 24_000,
+        uncachedInputTokens: 8_000,
+        cachedTokens: 16_000,
+        outputTokens: 1_200,
+        peakContextTokens: 14_700,
+      });
+      const steerUsageEvent = steerEvents.find((e) => e.type === "usage");
+      expect(steerUsageEvent).toEqual({
+        type: "usage",
+        inputTokens: 24_000,
+        uncachedInputTokens: 8_000,
+        cachedTokens: 16_000,
+        outputTokens: 1_200,
+        peakContextTokens: 14_700,
+      });
+
+      // Single-step high-cache turn (0 tool calls, no explicit `used`) reports full 191_000 peakContextTokens!
+      const rSingle = await adapter.runTurn({
+        runId: "run-single-high-cache",
+        cwd: dir,
+        prompt: "SINGLE_STEP_HIGH_CACHE",
+        onEvent: () => undefined,
+      });
+      expect(rSingle.usage).toEqual({
+        inputTokens: 190_000,
+        uncachedInputTokens: 4_000,
+        cachedTokens: 186_000,
+        outputTokens: 1_000,
+        peakContextTokens: 191_000,
+      });
+
+      // Overlong planId & content on native plan_update/plan_removed are truncated cleanly to 128 / 512 chars!
+      const planEvents: CanonicalTurnEvent[] = [];
+      await adapter.runTurn({
+        runId: "run-long-plan",
+        cwd: dir,
+        prompt: "LONG_PLAN_PAYLOAD",
+        onEvent: (e) => planEvents.push(e),
+      });
+      const updates = planEvents.filter((e) => e.type === "plan_update");
+      expect(updates).toHaveLength(2);
+      expect(updates[0]!.planId).toHaveLength(128);
+      expect(updates[0]!.entries[0]!.content).toHaveLength(512);
+      expect(updates[1]!.planId).toHaveLength(128);
+      expect(updates[1]!.removed).toBe(true);
+
+      // Overlong content & activeForm on TodoWrite tool fallback are truncated cleanly to 512 / 256 chars!
+      const toolPlanEvents: CanonicalTurnEvent[] = [];
+      await adapter.runTurn({
+        runId: "run-long-tool-plan",
+        cwd: dir,
+        prompt: "LONG_TOOL_PLAN_PAYLOAD",
+        onEvent: (e) => toolPlanEvents.push(e),
+      });
+      const toolUpdates = toolPlanEvents.filter((e) => e.type === "plan_update");
+      expect(toolUpdates).toHaveLength(1);
+      expect(toolUpdates[0]!.entries[0]!.content).toHaveLength(512);
+      expect(toolUpdates[0]!.entries[0]!.activeForm).toHaveLength(256);
+    } finally {
+      await adapter.dispose();
+    }
+  }, 25_000);
+
+  it("v0.7.2 [BE-R2-P1-5]: detects cold-cache Turn 1 cumulative usage streams without used/_meta.cumulative and honors explicitCumulative provider config", async () => {
+    // 1. Cold-cache Turn 1 cumulative stream [10k/out 100, 22k/out 250, 36k/out 420] without promptUsage/used/_meta.cumulative:
+    //    MUST resolve to 36k total input (NOT 68k double-counted!) and peakContextTokens = max(10_100, 12_150, 14_170) = 14_170.
+    const coldStep1 = { inputTokens: 10_000, uncachedInputTokens: 10_000, cachedTokens: 0, outputTokens: 100 };
+    const coldStep2 = { inputTokens: 22_000, uncachedInputTokens: 22_000, cachedTokens: 0, outputTokens: 250 };
+    const coldStep3 = { inputTokens: 36_000, uncachedInputTokens: 36_000, cachedTokens: 0, outputTokens: 420 };
+
+    expect(
+      resolveTurnUsageMetrics({
+        promptUsage: null,
+        usageUpdates: [coldStep1, coldStep2, coldStep3],
+      }),
+    ).toEqual({
+      inputTokens: 36_000,
+      uncachedInputTokens: 36_000,
+      cachedTokens: 0,
+      outputTokens: 420,
+      peakContextTokens: 14_170,
+    });
+
+    // Live step_usage at step 3 also recognizes cumulative running totals (36k, NOT 68k)
+    expect(
+      buildLiveStepUsageEvent({
+        parsed: coldStep3,
+        prevUpdate: coldStep2,
+        usageUpdates: [coldStep1, coldStep2, coldStep3],
+        explicitPeakContext: null,
+        stepIndex: 3,
+      }),
+    ).toEqual({
+      type: "step_usage",
+      inputTokens: 36_000,
+      cachedTokens: 0,
+      uncachedInputTokens: 36_000,
+      outputTokens: 420,
+      currentContextTokens: 14_170,
+      stepIndex: 3,
+    });
+
+    // 2. Turn 1 cold-start (cached=0 on step 1) with warming cache on steps 2 & 3 (where Proof B is mathematically impossible):
+    //    [10k/cached 0/out 100, 22k/cached 9k/out 250, 36k/cached 20k/out 420] -> cumulative 36k (NOT 68k!)
+    const warmingCumulative = resolveTurnUsageMetrics({
+      promptUsage: null,
+      usageUpdates: [
+        { inputTokens: 10_000, uncachedInputTokens: 10_000, cachedTokens: 0, outputTokens: 100 },
+        { inputTokens: 22_000, uncachedInputTokens: 13_000, cachedTokens: 9_000, outputTokens: 250 },
+        { inputTokens: 36_000, uncachedInputTokens: 16_000, cachedTokens: 20_000, outputTokens: 420 },
+      ],
+    });
+    expect(warmingCumulative).toEqual({
+      inputTokens: 36_000,
+      uncachedInputTokens: 16_000,
+      cachedTokens: 20_000,
+      outputTokens: 420,
+      peakContextTokens: 14_170,
+    });
+
+    // 3. When explicit `used` (peakContextTokens) matches each update's inputTokens, Proof C MUST NOT override authoritative per-step `used`
+    const explicitUsedPerStep = resolveTurnUsageMetrics({
+      promptUsage: null,
+      usageUpdates: [
+        { inputTokens: 10_000, uncachedInputTokens: 10_000, cachedTokens: 0, outputTokens: 100, peakContextTokens: 10_100 },
+        { inputTokens: 22_000, uncachedInputTokens: 22_000, cachedTokens: 0, outputTokens: 250, peakContextTokens: 22_250 },
+        { inputTokens: 36_000, uncachedInputTokens: 36_000, cachedTokens: 0, outputTokens: 420, peakContextTokens: 36_420 },
+      ],
+    });
+    expect(explicitUsedPerStep).toEqual({
+      inputTokens: 68_000,
+      uncachedInputTokens: 68_000,
+      cachedTokens: 0,
+      outputTokens: 770,
+      peakContextTokens: 36_420,
+    });
+
+    // 4. Real stdio ACP integration test: auto-detected 3-step cold-cache cumulative AND config.explicitCumulative=true on 2-step stream
+    const dir = join(
+      tmpdir(),
+      `nous-acp-cold-cumulative-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    );
+    tempDirs.push(dir);
+    mkdirSync(dir, { recursive: true });
+    const mockServerPath = join(dir, "cold-cumulative-mock-acp.mjs");
+    writeFileSync(
+      mockServerPath,
+      `import { createInterface } from "node:readline";
+let sessSeq = 0;
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const notifyUpdate = (sessionId, update) =>
+  send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: msg.params?.protocolVersion ?? 1, agentCapabilities: { loadSession: false } },
+    });
+    return;
+  }
+  if (msg.method === "session/new") {
+    sessSeq += 1;
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "cc-sess-" + sessSeq } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    const text = msg.params.prompt?.[0]?.text ?? "";
+    if (text === "COLD_CUMULATIVE_3_STEP") {
+      notifyUpdate(sid, { sessionUpdate: "usage_update", used: 0, size: 200000, _meta: { inputTokens: 10000, cachedTokens: 0, outputTokens: 100 } });
+      notifyUpdate(sid, { sessionUpdate: "usage_update", used: 0, size: 200000, _meta: { inputTokens: 22000, cachedTokens: 0, outputTokens: 250 } });
+      notifyUpdate(sid, { sessionUpdate: "usage_update", used: 0, size: 200000, _meta: { inputTokens: 36000, cachedTokens: 0, outputTokens: 420 } });
+      notifyUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "cold-3-done" } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    if (text === "COLD_CUMULATIVE_2_STEP") {
+      notifyUpdate(sid, { sessionUpdate: "usage_update", used: 0, size: 200000, _meta: { inputTokens: 10000, cachedTokens: 0, outputTokens: 100 } });
+      notifyUpdate(sid, { sessionUpdate: "usage_update", used: 0, size: 200000, _meta: { inputTokens: 22000, cachedTokens: 0, outputTokens: 250 } });
+      notifyUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "cold-2-done" } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+      "utf-8",
+    );
+
+    const autoAdapter = new AcpProviderAdapter({
+      id: "codex-acp",
+      command: process.execPath,
+      args: [mockServerPath],
+      idleTimeoutMs: 60_000,
+    });
+    const explicitAdapter = new AcpProviderAdapter({
+      id: "codex-acp",
+      command: process.execPath,
+      args: [mockServerPath],
+      explicitCumulative: true,
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      const autoEvents: CanonicalTurnEvent[] = [];
+      const autoRes = await autoAdapter.runTurn({
+        runId: "run-cold-3",
+        cwd: dir,
+        prompt: "COLD_CUMULATIVE_3_STEP",
+        onEvent: (e) => autoEvents.push(e),
+      });
+      expect(autoRes.usage).toEqual({
+        inputTokens: 36_000,
+        uncachedInputTokens: 36_000,
+        cachedTokens: 0,
+        outputTokens: 420,
+        peakContextTokens: 14_170,
+      });
+      const autoStepUsages = autoEvents.filter((e) => e.type === "step_usage");
+      expect(autoStepUsages).toHaveLength(3);
+      expect(autoStepUsages[2]).toEqual({
+        type: "step_usage",
+        inputTokens: 36_000,
+        cachedTokens: 0,
+        uncachedInputTokens: 36_000,
+        outputTokens: 420,
+        currentContextTokens: 14_170,
+        stepIndex: 3,
+      });
+
+      const explicitEvents: CanonicalTurnEvent[] = [];
+      const explicitRes = await explicitAdapter.runTurn({
+        runId: "run-cold-2-explicit",
+        cwd: dir,
+        prompt: "COLD_CUMULATIVE_2_STEP",
+        onEvent: (e) => explicitEvents.push(e),
+      });
+      expect(explicitRes.usage).toEqual({
+        inputTokens: 22_000,
+        uncachedInputTokens: 22_000,
+        cachedTokens: 0,
+        outputTokens: 250,
+        peakContextTokens: 12_150,
+      });
+      const explicitStepUsages = explicitEvents.filter((e) => e.type === "step_usage");
+      expect(explicitStepUsages).toEqual([
+        {
+          type: "step_usage",
+          inputTokens: 10_000,
+          cachedTokens: 0,
+          uncachedInputTokens: 10_000,
+          outputTokens: 100,
+          currentContextTokens: 10_100,
+          stepIndex: 1,
+        },
+        {
+          type: "step_usage",
+          inputTokens: 22_000,
+          cachedTokens: 0,
+          uncachedInputTokens: 22_000,
+          outputTokens: 250,
+          currentContextTokens: 12_150,
+          stepIndex: 2,
+        },
+      ]);
+    } finally {
+      await autoAdapter.dispose();
+      await explicitAdapter.dispose();
+    }
+  }, 25_000);
 });

@@ -603,7 +603,7 @@ describe("v0.7.0 Workstreams & Multi-Bot Hub Control Plane", () => {
     });
     expect(docOk.isError).toBe(false);
 
-    // 2. Non-coordinator L1 worker CANNOT write brief or doc -> single-writer guidance error
+    // 2. Non-coordinator L1 worker CANNOT write briefMd (strict single-writer) and CANNOT overwrite another bot's doc
     const workerBriefDenied = await callMcpTool(
       info.baseUrl,
       hub,
@@ -615,15 +615,15 @@ describe("v0.7.0 Workstreams & Multi-Bot Hub Control Plane", () => {
     expect(workerBriefDenied.text).toContain("WORKSTREAM_SINGLE_WRITER_VIOLATION");
     expect(workerBriefDenied.text).toContain("coordinator");
 
-    const workerDocDenied = await callMcpTool(
+    const workerDocOverwriteDenied = await callMcpTool(
       info.baseUrl,
       hub,
       workerSess.id,
       "nous_workstream_write_doc",
-      { slug: "hack", title: "Hack", contentMd: "nope" },
+      { slug: "cursor-spec", title: "Hijacked Spec", contentMd: "nope" },
     );
-    expect(workerDocDenied.isError).toBe(true);
-    expect(workerDocDenied.text).toContain("WORKSTREAM_SINGLE_WRITER_VIOLATION");
+    expect(workerDocOverwriteDenied.isError).toBe(true);
+    expect(workerDocOverwriteDenied.text).toContain("DOC_OWNED_BY_ANOTHER_BOT");
 
     // 3. Coordinator secret leak blocked by assertNoSecrets
     const secretDenied = await callMcpTool(

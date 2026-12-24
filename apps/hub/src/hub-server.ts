@@ -1,12 +1,14 @@
 import { serve, type ServerType } from "@hono/node-server";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
-import type { AddressInfo } from "node:net";
+import { isIP, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { extname, join, normalize, resolve, sep } from "node:path";
+import { extname, join, normalize, posix, resolve, sep, win32 } from "node:path";
 import { Hono } from "hono";
 import { WebSocketServer, type WebSocket } from "ws";
+import { z } from "zod";
 import {
   buildApprovalCard,
   buildSkillDraftCard,
@@ -23,14 +25,18 @@ import {
   CoreDatabase,
   CoreEventBus,
   CoreOrchestrator,
+  DEFAULT_CONTROL_REVIVAL_WINDOW_MS,
   GuardrailError,
   HubCronScheduler,
   IdempotencyConflictError,
   isSilentNoReply,
   OUTBOX_MAX_BACKOFF_MS,
   OutboxWorker,
+  redactContinuitySecrets,
   type AffectedBatchParent,
   type BotRecord,
+  type ContinuityBriefGenerator,
+  type NodeRecord,
   type OutboxRetryableError,
   type SessionRecord,
 } from "@nous/core-engine";
@@ -42,6 +48,7 @@ import {
   hasExplicitFrictionHeading,
   KnowledgeGuardError,
   KnowledgeRegistry,
+  redactSecrets,
   type BotKnowledgeTarget,
 } from "@nous/knowledge";
 import {
@@ -54,6 +61,7 @@ import {
   BrowserLeaseRequestSchema,
   BrowserSsoProbeParamsSchema,
   BrowserStreamFrameSchema,
+  classifyToolCategory,
   DelegationWakePolicySchema,
   DraftApprovalScopeSchema,
   HostExecParamsSchema,
@@ -61,12 +69,16 @@ import {
   McpServerConfigSchema,
   NodeHeartbeatParamsSchema,
   NodeRegisterParamsSchema,
+  ObservatoryRangeSchema,
   OutboundResponseSchema,
+  PermissionLevelSchema,
   ProjectCreateInputSchema,
   ProjectSessionCreateInputSchema,
   ProjectUpdateInputSchema,
   PtyRunParamsSchema,
   PtyWriteParamsSchema,
+  RepoListFilesParamsSchema,
+  RepoReadFileParamsSchema,
   RpcFrameSchema,
   SessionContextModeSchema,
   SessionEventPushSchema,
@@ -76,6 +88,7 @@ import {
   WorkstreamCreateInputSchema,
   WorkstreamDocSlugSchema,
   WorkstreamDocUpsertInputSchema,
+  WorkstreamPhaseSchema,
   WorkstreamSessionCreateInputSchema,
   WorkstreamUpdateInputSchema,
   WorktreeCreateParamsSchema,
@@ -85,23 +98,32 @@ import {
   type AcpPermissionPolicy,
   type ApprovalRequest,
   type ArtifactRef,
+  type CanonicalTurnEvent,
   type ChannelRouteRule,
   type CowStrategy,
   type CronJob,
   type DelegationWakePolicy,
   type DraftApprovalScope,
   type McpServerConfig,
+  type ObservatoryRange,
   type OutboundResponse,
   type PermissionLevel,
   type ProjectRecord,
   type ProviderCatalogEntry,
+  type RepoListFilesResult,
+  type RepoReadFileResult,
+  type RolloverChainResponse,
   type SessionContextMode,
   type SkillDraft,
+  type TaskTraceResponse,
+  type ToolCategory,
   type WirePriority,
   type WorkstreamArchivePreview,
+  type WorkstreamDoc,
   type WorkstreamDocSummary,
   type WorkstreamRecord,
   type WorkstreamWorktreeHealth,
+  type WorktreeLiveDiffResult,
   type WorktreeRecord,
   type WorktreeStatus,
 } from "@nous/protocol";
@@ -130,20 +152,30 @@ const STATIC_MIME: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
-function normalizeRemotePath(platform: string, p: string): string {
+export function normalizeRemotePath(platform: string, p: string): string {
   const trimmed = p.trim();
+  if (!trimmed) return "";
   if (platform === "win32") {
-    return trimmed.replaceAll("/", "\\").replace(/\\+$/, "");
+    const norm = win32.normalize(trimmed.replaceAll("/", "\\"));
+    if (/^[a-zA-Z]:\\$/.test(norm)) return norm;
+    const stripped = norm.replace(/\\+$/, "");
+    return stripped || "\\";
   }
-  const clean = trimmed.replace(/\/+$/, "");
-  return clean || "/";
+  const norm = posix.normalize(trimmed);
+  if (norm === "/") return "/";
+  const stripped = norm.replace(/\/+$/, "");
+  return stripped || "/";
 }
 
 function dirnameRemotePath(platform: string, p: string): string {
   const norm = normalizeRemotePath(platform, p);
   const sepChar = platform === "win32" ? "\\" : "/";
+  if (platform === "win32" && /^[a-zA-Z]:\\$/.test(norm)) return norm;
   const idx = norm.lastIndexOf(sepChar);
   if (idx <= 0) return platform === "win32" ? norm : "/";
+  if (platform === "win32" && idx === 2 && /^[a-zA-Z]:\\/.test(norm)) {
+    return `${norm.slice(0, 2)}\\`;
+  }
   return norm.slice(0, idx);
 }
 
@@ -159,15 +191,34 @@ function joinRemotePath(platform: string, ...parts: string[]): string {
     .join(sepChar);
 }
 
-function isUnderRemoteRoot(platform: string, candidate: string, roots: string[]): boolean {
+export function hasGitPathSegment(p: string): boolean {
+  return p
+    .split(/[\\/]+/)
+    .filter(Boolean)
+    .some((seg) => seg.toLowerCase() === ".git");
+}
+
+export function isUnderRemoteRoot(platform: string, candidate: string, roots: string[]): boolean {
+  if (!candidate || candidate.includes("\0")) return false;
   if (roots.length === 0) return true;
-  const sepChar = platform === "win32" ? "\\" : "/";
   const normCand = normalizeRemotePath(platform, candidate);
+  if (!normCand) return false;
   const cmpCand = platform === "win32" ? normCand.toLowerCase() : normCand;
   return roots.some((root) => {
+    if (!root || root.includes("\0")) return false;
     const normRoot = normalizeRemotePath(platform, root);
+    if (!normRoot) return false;
     const cmpRoot = platform === "win32" ? normRoot.toLowerCase() : normRoot;
-    return cmpCand === cmpRoot || cmpCand.startsWith(`${cmpRoot}${sepChar}`);
+    if (platform === "win32") {
+      if (cmpRoot.endsWith("\\")) {
+        return cmpCand === cmpRoot || cmpCand.startsWith(cmpRoot);
+      }
+      return cmpCand === cmpRoot || cmpCand.startsWith(`${cmpRoot}\\`);
+    }
+    if (cmpRoot === "/") {
+      return cmpCand.startsWith("/");
+    }
+    return cmpCand === cmpRoot || cmpCand.startsWith(`${cmpRoot}/`);
   });
 }
 
@@ -418,6 +469,23 @@ export interface HubServerOptions {
   maxArtifactUploadBytes?: number;
   /** Optional override URL for `GET /api/v1/updates/latest` (defaults to GitHub Releases `latest.json`). */
   updateManifestUrl?: string;
+  /** Optional DNS lookup resolver for `/api/v1/updates/latest` SSRF validation (defaults to `dns.promises.lookup`). */
+  updateDnsLookup?: (hostname: string) => Promise<Array<{ address: string; family?: number }>>;
+  /** Optional fetch implementation for `/api/v1/updates/latest` (defaults to global `fetch`). */
+  updateFetch?: typeof fetch;
+  /** Optional timeout (ms) for read-only coordinator closure synthesis turns. Default 25_000ms. */
+  closureSynthesisTimeoutMs?: number;
+  /** Optional custom async workstream closure synthesizer for `mode: "bot"` (primarily for deterministic testing). */
+  generateWorkstreamClosureSummary?: (ctx: {
+    workstream: WorkstreamRecord;
+    coordinatorBot: BotRecord;
+    deterministicSummary: string;
+    prompt: string;
+  }) => Promise<string | null>;
+  /** Optional async Fast-Tier Continuity Brief generator invoked outside SQLite tx before rollover. */
+  generateContinuityBrief?: ContinuityBriefGenerator;
+  /** Optional timeout (ms) for async Fast-Tier Continuity Brief generator before deterministic fallback. Default 8_000ms. */
+  continuityBriefTimeoutMs?: number;
 }
 
 interface ConnectedNode {
@@ -455,10 +523,546 @@ interface CachedLatestUpdate {
   fetchedAt: number;
 }
 
+export const HUB_VERSION = "0.7.2";
+
 const DEFAULT_UPDATE_MANIFEST_URL =
   "https://github.com/dawnforge2026/nous/releases/latest/download/latest.json";
 const DEFAULT_RELEASE_PAGE_URL = "https://github.com/dawnforge2026/nous/releases/latest";
 const UPDATE_CACHE_TTL_MS = 10 * 60_000;
+const UPDATE_CACHE_MAX_ENTRIES = 16;
+const UPDATE_MAX_REDIRECTS = 3;
+
+const SubmitTurnRequestSchema = z.object({
+  userPrompt: z.string().trim().min(1, "userPrompt must be a non-empty string"),
+  cwd: z.string().trim().min(1).optional(),
+  systemPrompt: z.string().optional(),
+  systemContextUpdate: z.string().optional(),
+  allowNewRootOnBudgetExceeded: z.boolean().optional(),
+  permissionLevel: PermissionLevelSchema.optional(),
+  acpPermissionPolicy: AcpPermissionPolicySchema.optional(),
+  artifacts: z.array(z.unknown()).optional(),
+  mcpServers: z.array(McpServerConfigSchema).optional(),
+  useSandbox: z.boolean().optional(),
+});
+
+const WorkstreamBindSessionBodySchema = z.object({
+  sessionId: z.string().trim().min(1, "sessionId is required"),
+  includeSubtree: z.boolean().optional(),
+});
+
+const DismissFailedJobsBodySchema = z.object({
+  jobIds: z.array(z.string().trim().min(1)).optional(),
+});
+
+function isPathPlatformCompatible(platform: string, candidate: string): boolean {
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  if (platform === "win32") {
+    // Reject obvious POSIX absolute paths (e.g. /Users/foo or /home/foo) sent to a Windows node
+    if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+      return false;
+    }
+    return true;
+  }
+  // Reject obvious Windows drive-letter or UNC paths sent to a POSIX node
+  if (/^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith("\\\\")) {
+    return false;
+  }
+  return true;
+}
+
+function assertSafeGitRef(ref: string, label = "git ref"): string {
+  if (typeof ref !== "string") {
+    throw new GuardrailError("INVALID_GIT_REF", `Invalid ${label}: expected a string`);
+  }
+  const trimmed = ref.trim();
+  if (!trimmed) {
+    throw new GuardrailError("INVALID_GIT_REF", `Invalid ${label}: must not be empty`);
+  }
+  if (ref !== trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new GuardrailError(
+      "INVALID_GIT_REF",
+      `Invalid ${label}: must not contain whitespace, newlines, or control characters`,
+    );
+  }
+  if (trimmed.startsWith("-")) {
+    throw new GuardrailError(
+      "INVALID_GIT_REF",
+      `Invalid ${label} "${trimmed}": must not start with "-"`,
+    );
+  }
+  if (
+    trimmed.includes("..") ||
+    trimmed.includes(":") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("@{") ||
+    trimmed.includes("//") ||
+    trimmed.startsWith("/") ||
+    trimmed.endsWith("/") ||
+    trimmed.endsWith(".lock")
+  ) {
+    throw new GuardrailError(
+      "INVALID_GIT_REF",
+      `Invalid ${label} "${trimmed}": contains disallowed ref syntax or traversal pattern`,
+    );
+  }
+  return trimmed;
+}
+
+function classifyNodeFsRpcError(
+  err: unknown,
+  opts?: { notFoundCode?: string },
+): { status: 400 | 403 | 404 | 503; body: { error: string; message: string } } | null {
+  if (err instanceof NodeNotConnectedError) {
+    return { status: 503, body: { error: "NODE_OFFLINE", message: err.message } };
+  }
+  if (err instanceof GuardrailError) {
+    const status: 400 | 403 | 404 | 503 =
+      err.code === "NODE_OFFLINE"
+        ? 503
+        : err.code === "SENSITIVE_FILE_BLOCKED"
+          ? 403
+          : err.code.endsWith("_NOT_FOUND")
+            ? 404
+            : 400;
+    return { status, body: { error: err.code, message: err.message } };
+  }
+  if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+    return { status: 400, body: { error: "VALIDATION_ERROR", message: err.message } };
+  }
+  if (err instanceof Error) {
+    const msg = err.message;
+    const errCode = (err as { code?: unknown }).code;
+    if (errCode === "SENSITIVE_FILE_BLOCKED" || /\bSENSITIVE_FILE_BLOCKED\b/i.test(msg)) {
+      return { status: 403, body: { error: "SENSITIVE_FILE_BLOCKED", message: msg } };
+    }
+    if (
+      /invalid\s+(?:baseRef|fromRef|toRef|git\s+ref|refName|branch)|unknown\s+revision|bad\s+revision|ambiguous\s+argument/i.test(
+        msg,
+      )
+    ) {
+      return { status: 400, body: { error: "INVALID_GIT_REF", message: msg } };
+    }
+    if (/outside\s+allowed\s*roots|allowedRoots|PATH_OUTSIDE_ALLOWED_ROOTS/i.test(msg)) {
+      return { status: 400, body: { error: "PATH_OUTSIDE_ALLOWED_ROOTS", message: msg } };
+    }
+    if (
+      /path\s+escape|escapes\s+.*root|traversal|\.\.\s*segment|absolute\s+path|invalid\s+(?:rel)?path|\.git\b.*(?:denied|forbidden|blocked|not allowed)|symlink.*(?:escape|outside|dangling)/i.test(
+        msg,
+      )
+    ) {
+      return { status: 400, body: { error: "INVALID_PATH", message: msg } };
+    }
+    if (
+      /\bENOENT\b|no such file or directory|does not exist|not exist|not a git repository|not a directory|\bENOTDIR\b|\bEISDIR\b|cannot change to|path not found|not a regular file/i.test(
+        msg,
+      )
+    ) {
+      return {
+        status: 400,
+        body: { error: opts?.notFoundCode ?? "INVALID_WORKTREE_PATH", message: msg },
+      };
+    }
+  }
+  return null;
+}
+
+function redactUnknownSecrets(value: unknown, depth = 0): unknown {
+  if (depth > 8 || value === null || value === undefined) return value;
+  if (typeof value === "string") return redactSecrets(value);
+  if (Array.isArray(value)) return value.map((item) => redactUnknownSecrets(item, depth + 1));
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactUnknownSecrets(v, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+function sanitizeApprovalRequestForPersistence(req: ApprovalRequest): ApprovalRequest {
+  return {
+    ...req,
+    summary: redactSecrets(req.summary),
+    ...(typeof req.commandPreview === "string"
+      ? { commandPreview: redactSecrets(req.commandPreview) }
+      : {}),
+    ...(typeof req.matchedSnippet === "string"
+      ? { matchedSnippet: redactSecrets(req.matchedSnippet) }
+      : {}),
+    ...(req.rawInput !== undefined ? { rawInput: redactUnknownSecrets(req.rawInput) } : {}),
+  };
+}
+
+function enrichApprovalCardMarkdown(card: OutboundResponse, req: ApprovalRequest): OutboundResponse {
+  const safeBaseMarkdown = redactSecrets(card.markdown);
+  const extraLines: string[] = [];
+  if (typeof req.matchedRule === "string" && req.matchedRule.trim().length > 0) {
+    extraLines.push(`- **Matched Rule**: \`${req.matchedRule.trim().replace(/`/g, "'").slice(0, 120)}\``);
+  }
+  if (typeof req.matchedSnippet === "string" && req.matchedSnippet.trim().length > 0) {
+    const cleanSnippet = redactSecrets(req.matchedSnippet)
+      .replace(/[\r\n]+/g, " ")
+      .replace(/\s+/g, " ")
+      .replace(/`/g, "'")
+      .trim()
+      .slice(0, 200);
+    if (cleanSnippet) {
+      extraLines.push(`- **Trigger Line**: \`${cleanSnippet}\``);
+    }
+  }
+  if (extraLines.length === 0) {
+    return {
+      ...card,
+      markdown: safeBaseMarkdown,
+    };
+  }
+
+  const extraBlock = extraLines.join("\n");
+  const fenceIdx = safeBaseMarkdown.indexOf("\n```");
+  const enrichedMarkdown =
+    fenceIdx >= 0
+      ? `${safeBaseMarkdown.slice(0, fenceIdx)}\n${extraBlock}${safeBaseMarkdown.slice(fenceIdx)}`
+      : `${safeBaseMarkdown}\n${extraBlock}`;
+  return {
+    ...card,
+    markdown: redactSecrets(enrichedMarkdown),
+  };
+}
+
+function parseIpv4Octets(ip: string): [number, number, number, number] | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
+}
+
+function isDisallowedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
+  // 0.0.0.0/8 (unspecified), 127.0.0.0/8 (loopback), 169.254.0.0/16 (link-local & cloud IMDS),
+  // 100.100.100.200 (Alibaba Cloud IMDS)
+  return (
+    a === 0 ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 100 && b === 100 && c === 100 && d === 200)
+  );
+}
+
+function parseIpv6Words(rawIp: string): number[] | null {
+  const noZone = rawIp.split("%")[0]?.trim().toLowerCase() ?? "";
+  if (!noZone) return null;
+  let normalized = noZone;
+  if (normalized.includes(".")) {
+    const lastColon = normalized.lastIndexOf(":");
+    if (lastColon < 0) return null;
+    const v4 = parseIpv4Octets(normalized.slice(lastColon + 1));
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = normalized.split("::");
+  if (halves.length > 2) return null;
+  let groups: string[];
+  if (halves.length === 2) {
+    const left = halves[0] ? halves[0].split(":") : [];
+    const right = halves[1] ? halves[1].split(":") : [];
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    groups = [...left, ...Array<string>(missing).fill("0"), ...right];
+  } else {
+    groups = normalized.split(":");
+    if (groups.length !== 8) return null;
+  }
+  const words: number[] = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    words.push(parseInt(g, 16));
+  }
+  return words;
+}
+
+export function isDisallowedUpdateIp(rawIp: string): boolean {
+  const stripped = rawIp.trim().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  const family = isIP(stripped);
+  if (family === 4) {
+    const octets = parseIpv4Octets(stripped);
+    return !octets || isDisallowedIpv4Octets(octets[0], octets[1], octets[2], octets[3]);
+  }
+  if (family === 6) {
+    const w = parseIpv6Words(stripped);
+    if (!w) return true;
+    const allZero = w.every((x) => x === 0);
+    if (allZero) return true; // :: unspecified
+    const isLoopback = w.slice(0, 7).every((x) => x === 0) && w[7] === 1;
+    if (isLoopback) return true; // ::1 loopback
+    if ((w[0]! & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    // AWS EC2 IPv6 IMDS fd00:ec2::254
+    if (
+      w[0] === 0xfd00 &&
+      w[1] === 0x0ec2 &&
+      w[2] === 0 &&
+      w[3] === 0 &&
+      w[4] === 0 &&
+      w[5] === 0 &&
+      w[6] === 0 &&
+      w[7] === 0x0254
+    ) {
+      return true;
+    }
+    // IPv4-translated IPv6 (::ffff:0:0:0/96, RFC 2765 — deprecated non-global SIIT prefix)
+    const isV4Translated = w.slice(0, 4).every((x) => x === 0) && w[4] === 0xffff && w[5] === 0;
+    if (isV4Translated) return true;
+    // IPv4-mapped IPv6 (::ffff:0:0/96) & IPv4-compatible IPv6 (::a.b.c.d) & NAT64 (64:ff9b::/96)
+    const isV4Mapped = w.slice(0, 5).every((x) => x === 0) && w[5] === 0xffff;
+    const isV4Compat = w.slice(0, 6).every((x) => x === 0) && (w[6]! !== 0 || w[7]! > 1);
+    const isNat64 = w[0] === 0x0064 && w[1] === 0xff9b && w.slice(2, 6).every((x) => x === 0);
+    if (isV4Mapped || isV4Compat || isNat64) {
+      const a = (w[6]! >> 8) & 0xff;
+      const b = w[6]! & 0xff;
+      const c = (w[7]! >> 8) & 0xff;
+      const d = w[7]! & 0xff;
+      if (isDisallowedIpv4Octets(a, b, c, d)) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function isDisallowedUpdateHostname(rawHostname: string): boolean {
+  const host = rawHostname
+    .trim()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "")
+    .toLowerCase();
+  if (!host) return true;
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (
+    host === "metadata" ||
+    host === "metadata.google.internal" ||
+    host.endsWith(".metadata.google.internal") ||
+    host === "metadata.goog" ||
+    host.endsWith(".metadata.goog") ||
+    host === "metadata.azure.internal" ||
+    host === "instance-data" ||
+    host.startsWith("instance-data.") ||
+    host.endsWith(".instance-data")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function parseSafeUpdateEndpointUrl(raw?: string): string | null {
+  if (!raw || !raw.trim()) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    throw new GuardrailError(
+      "INVALID_UPDATER_ENDPOINT",
+      "endpoint query parameter must be a valid http(s) URL",
+    );
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new GuardrailError(
+      "INVALID_UPDATER_ENDPOINT",
+      `Unsupported updater endpoint protocol "${parsed.protocol}"; only http: and https: are allowed`,
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new GuardrailError(
+      "INVALID_UPDATER_ENDPOINT",
+      "Updater endpoint URL must not embed credentials",
+    );
+  }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
+  if (isDisallowedUpdateHostname(hostname)) {
+    throw new GuardrailError(
+      "INVALID_UPDATER_ENDPOINT",
+      `Updater endpoint host "${parsed.hostname}" is disallowed (loopback/metadata SSRF protection)`,
+    );
+  }
+  if (isIP(hostname) !== 0 && isDisallowedUpdateIp(hostname)) {
+    throw new GuardrailError(
+      "INVALID_UPDATER_ENDPOINT",
+      `Updater endpoint IP "${hostname}" is disallowed (loopback/link-local/unspecified SSRF protection)`,
+    );
+  }
+  return parsed.toString();
+}
+
+export function compareSemver(a: string, b: string): number {
+  const parse = (raw: string): { core: [number, number, number]; pre: string[] } => {
+    const clean = raw.trim().replace(/^v/i, "").split("+")[0] ?? "";
+    const dashIdx = clean.indexOf("-");
+    const corePart = dashIdx >= 0 ? clean.slice(0, dashIdx) : clean;
+    const prePart = dashIdx >= 0 ? clean.slice(dashIdx + 1) : "";
+    const nums = corePart.split(".").map((seg) => {
+      const m = /^\d+/.exec(seg.trim());
+      return m ? Number(m[0]) : 0;
+    });
+    return {
+      core: [nums[0] ?? 0, nums[1] ?? 0, nums[2] ?? 0],
+      pre: prePart ? prePart.split(".").filter(Boolean) : [],
+    };
+  };
+
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < 3; i += 1) {
+    if (pa.core[i]! !== pb.core[i]!) {
+      return pa.core[i]! > pb.core[i]! ? 1 : -1;
+    }
+  }
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i += 1) {
+    const ia = pa.pre[i];
+    const ib = pb.pre[i];
+    if (ia === undefined) return -1;
+    if (ib === undefined) return 1;
+    const na = /^\d+$/.test(ia) ? Number(ia) : null;
+    const nb = /^\d+$/.test(ib) ? Number(ib) : null;
+    if (na !== null && nb !== null) {
+      if (na !== nb) return na > nb ? 1 : -1;
+    } else if (na !== null) {
+      return -1;
+    } else if (nb !== null) {
+      return 1;
+    } else if (ia !== ib) {
+      return ia > ib ? 1 : -1;
+    }
+  }
+  return 0;
+}
+
+function parseObservatoryQuery(
+  rawRange?: string,
+  rawRangeHours?: string,
+): { range?: ObservatoryRange; rangeHours?: number } {
+  let rangeHours: number | undefined;
+  if (rawRangeHours !== undefined && rawRangeHours.trim() !== "") {
+    const hours = Number(rawRangeHours.trim());
+    if (!Number.isFinite(hours) || hours <= 0 || hours > 24 * 365 * 5) {
+      throw new GuardrailError(
+        "VALIDATION_ERROR",
+        `Invalid rangeHours "${rawRangeHours}": must be a positive number`,
+      );
+    }
+    rangeHours = hours;
+  }
+  let range: ObservatoryRange | undefined;
+  if (rawRange !== undefined && rawRange.trim() !== "") {
+    const norm = rawRange.trim().toLowerCase();
+    const parsed = ObservatoryRangeSchema.safeParse(norm);
+    if (!parsed.success) {
+      throw new GuardrailError(
+        "VALIDATION_ERROR",
+        `Invalid range "${rawRange}": expected today, 24h, 7d, 30d, or all`,
+      );
+    }
+    range = parsed.data;
+  }
+  return {
+    ...(range ? { range } : {}),
+    ...(rangeHours !== undefined ? { rangeHours } : {}),
+  };
+}
+
+function tryParseJsonObject(raw: unknown): Record<string, unknown> | null {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return null;
+    try {
+      return tryParseJsonObject(JSON.parse(trimmed) as unknown);
+    } catch {
+      return null;
+    }
+  }
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        if (rec.type === "text" && typeof rec.text === "string") {
+          const inner = tryParseJsonObject(rec.text);
+          if (inner) return inner;
+        }
+      }
+    }
+    return null;
+  }
+  if (typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    if (Array.isArray(rec.content)) {
+      const inner = tryParseJsonObject(rec.content);
+      if (inner) return inner;
+    }
+    return rec;
+  }
+  return null;
+}
+
+function extractDelegationLinkageFromRaw(
+  raw: unknown,
+): { delegatedSessionId?: string; batchId?: string } {
+  const rec = tryParseJsonObject(raw);
+  if (!rec) return {};
+  let delegatedSessionId =
+    typeof rec.delegatedSessionId === "string" && rec.delegatedSessionId.trim().length > 0
+      ? rec.delegatedSessionId.trim()
+      : typeof rec.childSessionId === "string" && rec.childSessionId.trim().length > 0
+        ? rec.childSessionId.trim()
+        : typeof rec.targetSessionId === "string" && rec.targetSessionId.trim().length > 0
+          ? rec.targetSessionId.trim()
+          : undefined;
+  if (!delegatedSessionId && Array.isArray(rec.tasks)) {
+    for (const t of rec.tasks) {
+      if (t && typeof t === "object" && !Array.isArray(t)) {
+        const taskRec = t as Record<string, unknown>;
+        const sid =
+          typeof taskRec.delegatedSessionId === "string" && taskRec.delegatedSessionId.trim().length > 0
+            ? taskRec.delegatedSessionId.trim()
+            : typeof taskRec.childSessionId === "string" && taskRec.childSessionId.trim().length > 0
+              ? taskRec.childSessionId.trim()
+              : undefined;
+        if (sid) {
+          delegatedSessionId = sid;
+          break;
+        }
+      }
+    }
+  }
+  const batchId =
+    typeof rec.batchId === "string" && rec.batchId.trim().length > 0 ? rec.batchId.trim() : undefined;
+  return {
+    ...(delegatedSessionId ? { delegatedSessionId } : {}),
+    ...(batchId ? { batchId } : {}),
+  };
+}
+
+function sanitizeTextForClosure(text: string): string {
+  return redactSecrets(text);
+}
+
+export interface SuggestedWorkstreamDraft {
+  title: string;
+  summary: string;
+  contentMd: string;
+  targetScope: DraftApprovalScope;
+  kind: "skill" | "invariant";
+  sourceSessionId?: string;
+}
 
 /**
  * Single-authority Hub server:
@@ -498,10 +1102,25 @@ export class HubServer {
   private readonly sessionLastCwd = new Map<string, string>();
   /** Tracks last injected Workstream `briefMd` SHA-256 hash per session for Turn 2+ warm-session refreshes. */
   private readonly sessionBriefHashes = new Map<string, string>();
+  /** Tracks in-flight tool_start categories by session -> callId to enrich tool_end delegation linkage. */
+  private readonly toolCallCategoriesBySession = new Map<string, Map<string, ToolCategory>>();
+  /** Guards concurrent async child-report wakeups when Fast-Tier continuity brief generation is configured. */
+  private readonly childReportFlushInFlight = new Set<string>();
   private readonly nodeEnrollTokens = new Map<string, NodeEnrollTokenRecord>();
   private readonly updateManifestUrl: string;
-  private cachedLatestUpdate: CachedLatestUpdate | null = null;
-  private inFlightUpdateFetch: Promise<CachedLatestUpdate> | null = null;
+  private readonly configuredLoopbackUpdateUrl: string | null;
+  private readonly updateDnsLookup: (
+    hostname: string,
+  ) => Promise<Array<{ address: string; family?: number }>>;
+  private readonly updateFetch: typeof fetch;
+  private readonly closureSynthesisTimeoutMs: number;
+  private readonly generateWorkstreamClosureSummary?: HubServerOptions["generateWorkstreamClosureSummary"];
+  private readonly ephemeralRunResolvers = new Map<
+    string,
+    { resolve: (text: string) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
+  >();
+  private readonly cachedLatestUpdates = new Map<string, CachedLatestUpdate>();
+  private readonly inFlightUpdateFetches = new Map<string, Promise<CachedLatestUpdate>>();
   private readonly trustedKeys: Map<string, string>;
   private readonly allowAutoEnroll: boolean;
   private readonly requireNodeEnrollToken: boolean;
@@ -520,6 +1139,7 @@ export class HubServer {
   private readonly channelDefaultBots: Map<string, string>;
   private readonly defaultCwd?: string;
   private readonly defaultUseSandbox: boolean;
+  private readonly hasContinuityBriefGenerator: boolean;
   private readonly webDistDir?: string;
   private readonly cookieSecret: string;
   private readonly extraAllowedOrigins: Set<string>;
@@ -534,6 +1154,31 @@ export class HubServer {
       opts.updateManifestUrl?.trim() ||
       process.env.NOUS_UPDATER_ENDPOINT?.trim() ||
       DEFAULT_UPDATE_MANIFEST_URL;
+    this.configuredLoopbackUpdateUrl = (() => {
+      const explicit = opts.updateManifestUrl?.trim();
+      if (!explicit) return null;
+      try {
+        const parsed = new URL(explicit);
+        if ((parsed.protocol === "http:" || parsed.protocol === "https:") && !parsed.username && !parsed.password) {
+          const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+          if (host === "127.0.0.1" || host === "::1" || host === "localhost") {
+            return parsed.toString();
+          }
+        }
+      } catch {
+        // Invalid URL handled at fetch time
+      }
+      return null;
+    })();
+    this.updateDnsLookup =
+      opts.updateDnsLookup ??
+      (async (hostname: string) => {
+        const res = await dnsLookup(hostname, { all: true, verbatim: true });
+        return res.map((r) => ({ address: r.address, family: r.family }));
+      });
+    this.updateFetch = opts.updateFetch ?? fetch;
+    this.closureSynthesisTimeoutMs = Math.max(200, opts.closureSynthesisTimeoutMs ?? 25_000);
+    this.generateWorkstreamClosureSummary = opts.generateWorkstreamClosureSummary;
     const rawPublicBase = opts.publicBaseUrl ?? process.env.NOUS_PUBLIC_BASE_URL;
     this.configuredPublicBaseUrl = rawPublicBase?.trim()
       ? rawPublicBase.trim().replace(/\/+$/, "")
@@ -561,6 +1206,7 @@ export class HubServer {
           ? false
           : undefined;
     this.defaultUseSandbox = opts.defaultUseSandbox ?? envDefaultSandbox ?? false;
+    this.hasContinuityBriefGenerator = typeof opts.generateContinuityBrief === "function";
     this.webDistDir = opts.webDistDir ? resolve(opts.webDistDir) : undefined;
 
     const hmacSecret = opts.hmacSecret ?? randomUUID();
@@ -585,7 +1231,15 @@ export class HubServer {
 
     this.coreDb = new CoreDatabase(opts.dbPath);
     this.eventBus = new CoreEventBus();
-    this.orchestrator = new CoreOrchestrator(this.coreDb, this.eventBus);
+    this.orchestrator = new CoreOrchestrator(this.coreDb, this.eventBus, {
+      ...(opts.generateContinuityBrief
+        ? { generateContinuityBrief: opts.generateContinuityBrief }
+        : {}),
+      ...(opts.continuityBriefTimeoutMs !== undefined
+        ? { continuityBriefTimeoutMs: opts.continuityBriefTimeoutMs }
+        : {}),
+      redactSecrets,
+    });
     this.outbox = new OutboxWorker(this.orchestrator, {
       pollIntervalMs: opts.outboxPollMs ?? 30,
       baseRetryDelayMs: opts.outboxBaseRetryDelayMs ?? 500,
@@ -642,13 +1296,21 @@ export class HubServer {
           if (existing) {
             const sess = this.orchestrator.getSession(existing.sessionId);
             if (sess && sess.status !== "closed" && (!routedBot || sess.botId === routedBot.id)) {
-              if (envelope.channelMeta && Object.keys(envelope.channelMeta).length > 0) {
+              const hasNonOwnerTraffic =
+                Boolean(existing.meta.hasNonOwnerTraffic) || !envelope.sender.isOwner;
+              if (
+                (envelope.channelMeta && Object.keys(envelope.channelMeta).length > 0) ||
+                (!envelope.sender.isOwner && !existing.meta.hasNonOwnerTraffic)
+              ) {
                 const prevChannelMeta = this.extractBindingChannelMeta(existing.meta) ?? {};
                 this.orchestrator.upsertChannelBinding(channelId, bindingKey, sess.id, {
                   ...existing.meta,
                   conversationKey,
                   threadKey,
-                  channelMeta: { ...prevChannelMeta, ...envelope.channelMeta },
+                  ...(hasNonOwnerTraffic ? { hasNonOwnerTraffic: true } : {}),
+                  ...(envelope.channelMeta
+                    ? { channelMeta: { ...prevChannelMeta, ...envelope.channelMeta } }
+                    : {}),
                 });
               }
               const bot = this.orchestrator.getBot(sess.botId);
@@ -670,6 +1332,7 @@ export class HubServer {
           this.orchestrator.upsertChannelBinding(channelId, bindingKey, session.id, {
             conversationKey,
             threadKey,
+            ...(!envelope.sender.isOwner ? { hasNonOwnerTraffic: true } : {}),
             ...(envelope.channelMeta ? { channelMeta: envelope.channelMeta } : {}),
           });
           return { sessionId: session.id, cwd: this.defaultCwd ?? bot.homeDir };
@@ -686,7 +1349,7 @@ export class HubServer {
           const resolvedArtifacts = this.resolveTurnArtifacts(attachments, undefined, {
             skipUnknown: true,
           });
-          this.submitTurnWithBriefRefresh({
+          await this.submitTurnWithBriefRefreshAsync({
             callerId,
             requestId,
             sessionId,
@@ -732,9 +1395,59 @@ export class HubServer {
     this.registerOutboxHandlers();
     this.unsubscribeBus = this.wireDurableEventListeners();
     this.unsubscribeUiEphemeral = this.eventBus.onDelta((evt) => {
-      this.broadcastUi({ scope: "ephemeral", event: evt });
+      const rootSessionId =
+        evt.rootSessionId ?? this.orchestrator.getSession(evt.sessionId)?.rootSessionId;
+      this.broadcastUi({
+        scope: "ephemeral",
+        event: rootSessionId ? { ...evt, rootSessionId } : evt,
+      });
     });
     this.unsubscribeUiDurable = this.eventBus.onDurable((evt) => {
+      if (evt.kind === "session_rolled_over") {
+        const enrichedPayload = this.enrichRolloverEventPayload(evt.sessionId, evt.payload);
+        const wsId =
+          typeof enrichedPayload.workstreamId === "string" && enrichedPayload.workstreamId
+            ? enrichedPayload.workstreamId
+            : (this.orchestrator.getSession(evt.sessionId)?.workstreamId ?? undefined);
+        this.broadcastUi({
+          scope: "durable",
+          event: {
+            ...evt,
+            ...(wsId ? { workstreamId: wsId } : {}),
+            payload: wsId ? { ...enrichedPayload, workstreamId: wsId } : enrichedPayload,
+          },
+        });
+        return;
+      }
+      const isWorkstreamRefreshKind =
+        evt.kind === "assistant_final" ||
+        evt.kind === "usage" ||
+        evt.kind === "plan_update" ||
+        evt.kind === "error" ||
+        evt.kind === "cancelled" ||
+        (evt.kind === "job_state" &&
+          typeof evt.payload === "object" &&
+          evt.payload !== null &&
+          !Array.isArray(evt.payload) &&
+          (evt.payload as { state?: unknown }).state === "cancelled");
+      if (isWorkstreamRefreshKind) {
+        const wsId = this.orchestrator.getSession(evt.sessionId)?.workstreamId;
+        if (wsId) {
+          const payloadWithWs =
+            evt.payload && typeof evt.payload === "object" && !Array.isArray(evt.payload)
+              ? { ...(evt.payload as Record<string, unknown>), workstreamId: wsId }
+              : evt.payload;
+          this.broadcastUi({
+            scope: "durable",
+            event: {
+              ...evt,
+              workstreamId: wsId,
+              payload: payloadWithWs,
+            },
+          });
+          return;
+        }
+      }
       this.broadcastUi({ scope: "durable", event: evt });
     });
     this.app = this.buildHttpApp();
@@ -1226,6 +1939,12 @@ export class HubServer {
     }
     this.pendingRpcs.clear();
 
+    for (const e of this.ephemeralRunResolvers.values()) {
+      clearTimeout(e.timer);
+      e.reject(new Error("Hub shutting down"));
+    }
+    this.ephemeralRunResolvers.clear();
+
     for (const conn of this.nodes.values()) {
       conn.ws.close();
     }
@@ -1716,8 +2435,8 @@ export class HubServer {
   }
 
   /**
-   * Enforces workstream existence, active (non-archived) status, and the single-writer rule
-   * for MCP write tools (`nous_workstream_update_brief`, `nous_workstream_write_doc`).
+   * Enforces workstream existence, active (non-archived) status, and the strict single-writer rule
+   * for `briefMd` updates (`nous_workstream_update_brief`).
    */
   private resolveWritableWorkstreamForMcp(
     callerSessionId: string,
@@ -1746,10 +2465,147 @@ export class HubServer {
       const coordBot = this.orchestrator.getBot(ws.coordinatorBotId);
       const coordLabel = coordBot ? `${coordBot.name} (${coordBot.id})` : ws.coordinatorBotId;
       throw new Error(
-        `WORKSTREAM_SINGLE_WRITER_VIOLATION: Workstream "${ws.title}" (${ws.id}) is coordinated by Bot ${coordLabel}. Only the coordinator Bot (or human via REST/UI) can modify briefMd or workstream_docs. Report your proposed updates back to the coordinator Bot instead.`,
+        `WORKSTREAM_SINGLE_WRITER_VIOLATION: Workstream "${ws.title}" (${ws.id}) is coordinated by Bot ${coordLabel}. Only the coordinator Bot (or human via REST/UI) can modify briefMd. Report your proposed brief updates back to the coordinator Bot instead.`,
+      );
+    }
+    if (!ws.coordinatorBotId && callerSess.workstreamId !== ws.id) {
+      throw new Error(
+        `WORKSTREAM_NOT_BOUND: Session ${callerSess.id} is not bound to workstream ${ws.id}.`,
       );
     }
     return { callerSess, ws };
+  }
+
+  /**
+   * Multi-bot workstream document write guard (`nous_workstream_write_doc`):
+   * - Allows ANY L1+ bot bound to the active workstream (or its coordinatorBotId) to create/update docs.
+   * - Prevents participating bots from clobbering another bot's doc (`DOC_OWNED_BY_ANOTHER_BOT`),
+   *   while the coordinator Bot can still manage all docs in the workstream.
+   */
+  private resolveWorkstreamForDocWriteMcp(
+    callerSessionId: string,
+    slug: string,
+    requestedWorkstreamId?: string,
+  ): { callerSess: SessionRecord; ws: WorkstreamRecord; existingDoc: WorkstreamDoc | null } {
+    const callerSess = this.orchestrator.getSession(callerSessionId);
+    if (!callerSess) {
+      throw new Error(`SESSION_NOT_FOUND: ${callerSessionId}`);
+    }
+    const wsId = requestedWorkstreamId?.trim() || callerSess.workstreamId;
+    if (!wsId) {
+      throw new Error(
+        "WORKSTREAM_REQUIRED: No workstreamId provided and current session is not bound to a workstream.",
+      );
+    }
+    const ws = this.orchestrator.getWorkstream(wsId);
+    if (!ws) {
+      throw new Error(`WORKSTREAM_NOT_FOUND: Unknown workstream ${wsId}`);
+    }
+    if (ws.status === "archived") {
+      throw new Error(
+        `WORKSTREAM_ARCHIVED: Workstream "${ws.title}" (${ws.id}) is archived and read-only. Reopen it first before editing.`,
+      );
+    }
+    const isCoordinator = Boolean(ws.coordinatorBotId && callerSess.botId === ws.coordinatorBotId);
+    const isBoundParticipant = callerSess.workstreamId === ws.id;
+    if (!isCoordinator && !isBoundParticipant) {
+      throw new Error(
+        `WORKSTREAM_NOT_BOUND: Session "${callerSess.id}" is not bound to workstream "${ws.title}" (${ws.id}). Only bound participating L1+ Bots or the coordinator Bot can write workstream_docs.`,
+      );
+    }
+    const existingDoc = this.orchestrator.getWorkstreamDoc(ws.id, slug);
+    if (
+      existingDoc &&
+      !isCoordinator &&
+      existingDoc.authorBotId !== callerSess.botId
+    ) {
+      const ownerLabel = existingDoc.authorBotId
+        ? (() => {
+            const ownerBot = this.orchestrator.getBot(existingDoc.authorBotId);
+            return ownerBot
+              ? `Bot ${ownerBot.name} (${ownerBot.id})`
+              : `Bot ${existingDoc.authorBotId}`;
+          })()
+        : "Human Owner";
+      throw new Error(
+        `DOC_OWNED_BY_ANOTHER_BOT: Document "${slug}" in workstream "${ws.title}" is owned by ${ownerLabel}. Choose a distinct slug for your document or ask the author/coordinator Bot to update it.`,
+      );
+    }
+    return { callerSess, ws, existingDoc };
+  }
+
+  private isReadOnlyOrNonOwnerSession(sessionId: string): boolean {
+    return this.orchestrator.isReadOnlyOrNonOwnerSession(sessionId);
+  }
+
+  private isSessionSelfOrDescendant(ancestorId: string, target: SessionRecord): boolean {
+    if (target.id === ancestorId) return true;
+    const visited = new Set<string>([target.id]);
+    let currentParentId = target.parentSessionId;
+    while (currentParentId) {
+      if (currentParentId === ancestorId) return true;
+      if (visited.has(currentParentId)) break;
+      visited.add(currentParentId);
+      const parent = this.orchestrator.getSession(currentParentId);
+      if (!parent) break;
+      currentParentId = parent.parentSessionId;
+    }
+    return false;
+  }
+
+  private resolveAllowedRepoFilesRoots(
+    node: NodeRecord,
+    cwd: string,
+  ): { allowed: boolean; baseRoots?: string[] } {
+    if (!isPathPlatformCompatible(node.platform, cwd)) {
+      return { allowed: false };
+    }
+    if (node.allowedRoots.length > 0) {
+      return { allowed: isUnderRemoteRoot(node.platform, cwd, node.allowedRoots) };
+    }
+    // Fail-closed when allowedRoots is empty: never allow arbitrary filesystem reads.
+    // Permit only paths under a registered project repoPath, registered non-cleaned worktree,
+    // or active session worktreePath/cwd on this node — and return the matched base roots so
+    // NodeAgent / repo-files enforces canonical realpathSync containment against symlink escapes.
+    const knownRoots: string[] = [];
+    for (const project of this.orchestrator.listProjects()) {
+      if (project.nodeId === node.id && project.repoPath.trim()) {
+        knownRoots.push(project.repoPath);
+      }
+    }
+    for (const wt of this.orchestrator.listWorktrees()) {
+      if (wt.nodeId === node.id && wt.status !== "cleaned" && wt.worktreePath.trim()) {
+        knownRoots.push(wt.worktreePath);
+      }
+    }
+    for (const sess of this.orchestrator.listSessions()) {
+      if (sess.nodeId !== node.id || sess.archived || sess.status === "closed") continue;
+      if (sess.worktreePath?.trim()) {
+        knownRoots.push(sess.worktreePath);
+      }
+      const lastCwd = this.sessionLastCwd.get(sess.id);
+      if (lastCwd?.trim()) {
+        knownRoots.push(lastCwd);
+      }
+    }
+    if (knownRoots.length === 0) {
+      return { allowed: false };
+    }
+    const matchedRoots: string[] = [];
+    const seen = new Set<string>();
+    for (const root of knownRoots) {
+      if (!isUnderRemoteRoot(node.platform, cwd, [root])) continue;
+      const norm = normalizeRemotePath(node.platform, root);
+      const dedupeKey = node.platform === "win32" ? norm.toLowerCase() : norm;
+      if (norm && !seen.has(dedupeKey)) {
+        seen.add(dedupeKey);
+        matchedRoots.push(norm);
+      }
+    }
+    if (matchedRoots.length === 0) {
+      return { allowed: false };
+    }
+    return { allowed: true, baseRoots: matchedRoots };
   }
 
   private async probeWorktreeHealth(wt: WorktreeRecord): Promise<WorkstreamWorktreeHealth> {
@@ -1918,13 +2774,688 @@ export class HubServer {
       );
     }
 
-    return truncateToUtf8Bytes(sections.join("\n\n"), WORKSTREAM_CLOSURE_MAX_BYTES);
+    return truncateToUtf8Bytes(
+      sanitizeTextForClosure(sections.join("\n\n")),
+      WORKSTREAM_CLOSURE_MAX_BYTES,
+    );
+  }
+
+  private buildWorkstreamClosureReport(ws: WorkstreamRecord): {
+    closureSummary: string;
+    suggestedDrafts: SuggestedWorkstreamDraft[];
+    sources: { docCount: number; sessionCount: number; worktreeCount: number };
+  } {
+    const botsById = new Map(this.orchestrator.listBots().map((b) => [b.id, b]));
+    const docSummaries = this.orchestrator.listWorkstreamDocs(ws.id);
+    const fullDocs: WorkstreamDoc[] = [];
+    for (const ds of docSummaries.slice(0, 20)) {
+      const full = this.orchestrator.getWorkstreamDoc(ws.id, ds.slug);
+      if (full) fullDocs.push(full);
+    }
+    const sessions = this.orchestrator.listSessionsByWorkstream(ws.id);
+    const worktrees = this.orchestrator.listWorktrees({ workstreamId: ws.id });
+
+    // Extract latest assistant_final conclusions and explicit `## Friction` entries per session
+    const sessionConclusions: Array<{
+      session: SessionRecord;
+      botName: string;
+      conclusion: string;
+    }> = [];
+    const extractedPitfalls: string[] = [];
+    const suggestedDrafts: SuggestedWorkstreamDraft[] = [];
+    const seenDraftTitles = new Set<string>();
+
+    const pushDraftCandidate = (candidate: SuggestedWorkstreamDraft) => {
+      const key = candidate.title.trim().toLowerCase();
+      if (!key || seenDraftTitles.has(key) || suggestedDrafts.length >= 6) return;
+      seenDraftTitles.add(key);
+      suggestedDrafts.push({
+        ...candidate,
+        title: sanitizeTextForClosure(candidate.title).slice(0, 140),
+        summary: sanitizeTextForClosure(candidate.summary).slice(0, 300),
+        contentMd: sanitizeTextForClosure(candidate.contentMd).slice(0, 6000),
+      });
+    };
+
+    for (const s of sessions.slice(0, 30)) {
+      const botName = botsById.get(s.botId)?.name ?? s.botId;
+      const evs = this.orchestrator.listSessionEvents(s.id, { tail: 40 });
+      let latestFinal = "";
+      for (let i = evs.length - 1; i >= 0; i -= 1) {
+        const ev = evs[i]!;
+        if (ev.kind === "assistant_final") {
+          const text = String((ev.payload as { finalText?: unknown } | undefined)?.finalText ?? "").trim();
+          if (text && !isSilentNoReply(text)) {
+            if (!latestFinal) latestFinal = text;
+            if (hasExplicitFrictionHeading(text)) {
+              const entries = extractFrictionEntries(text, s.id);
+              for (const entry of entries) {
+                const distilled = distillSkillDraftFromFriction(entry);
+                const summaryParts = [
+                  entry.symptom ? `症状: ${entry.symptom}` : "",
+                  entry.rootCause ? `根因: ${entry.rootCause}` : "",
+                  entry.fix ? `解法: ${entry.fix}` : "",
+                ].filter(Boolean);
+                const cleanLine = sanitizeTextForClosure(
+                  summaryParts.join("；").replace(/\s+/g, " ").trim(),
+                ).slice(0, 260);
+                if (cleanLine) {
+                  extractedPitfalls.push(
+                    `- [${botName}] **${sanitizeTextForClosure(distilled.title)}**: ${cleanLine}`,
+                  );
+                }
+                pushDraftCandidate({
+                  title: distilled.title,
+                  summary: cleanLine || distilled.title,
+                  contentMd: distilled.contentMd,
+                  targetScope: "bot",
+                  kind: distilled.kind === "invariant" ? "invariant" : "skill",
+                  sourceSessionId: entry.sourceSessionId,
+                });
+              }
+            }
+          }
+        }
+      }
+
+      if (latestFinal) {
+        const excerpt = extractFirstNonHeadingParagraph(latestFinal, 280) ?? latestFinal.slice(0, 280);
+        sessionConclusions.push({
+          session: s,
+          botName,
+          conclusion: sanitizeTextForClosure(excerpt),
+        });
+      }
+    }
+
+    // 1. ## 最终方案
+    const finalPlanLines: string[] = [];
+    const briefTrimmed = sanitizeTextForClosure(ws.briefMd.trim());
+    if (briefTrimmed) {
+      const briefOverview = extractFirstNonHeadingParagraph(briefTrimmed, 400);
+      if (briefOverview) {
+        finalPlanLines.push(`- **需求背景与目标**：${briefOverview}`);
+      }
+    }
+    if (sessionConclusions.length > 0) {
+      for (const item of sessionConclusions.slice(0, 10)) {
+        const stage = item.session.stageTag ? ` [${item.session.stageTag}]` : "";
+        const branch = item.session.branchName ? ` (\`${item.session.branchName}\`)` : "";
+        finalPlanLines.push(`- **${item.botName}**${stage}${branch}：${item.conclusion}`);
+      }
+    } else if (sessions.length > 0) {
+      for (const s of sessions.slice(0, 8)) {
+        const botName = botsById.get(s.botId)?.name ?? s.botId;
+        const stage = s.stageTag ? ` [${s.stageTag}]` : "";
+        finalPlanLines.push(`- **${botName}**${stage}：${sanitizeTextForClosure(s.title ?? s.id)}（${s.status}, ${s.turnCount} turns）`);
+      }
+    }
+    if (worktrees.length > 0) {
+      finalPlanLines.push(
+        `- **关联代码分支**：${worktrees
+          .slice(0, 10)
+          .map((wt) => `\`${wt.branch}\` @ ${wt.nodeId}`)
+          .join("、")}`,
+      );
+    }
+    if (finalPlanLines.length === 0) {
+      finalPlanLines.push(`- 需求「${sanitizeTextForClosure(ws.title)}」已完成收口，待归档沉淀。`);
+    }
+
+    // 2. ## 关键拍板
+    const decisionLines: string[] = [];
+    if (briefTrimmed) {
+      const briefBullets = briefTrimmed
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => /^[-*+]\s+/.test(l) || /^\d+\.\s+/.test(l))
+        .slice(0, 8);
+      for (const bullet of briefBullets) {
+        decisionLines.push(bullet.startsWith("-") ? bullet : `- ${bullet.replace(/^(?:[*+]|\d+\.)\s+/, "")}`);
+      }
+    }
+    for (const doc of fullDocs.slice(0, 10)) {
+      const authorName = doc.authorBotId ? (botsById.get(doc.authorBotId)?.name ?? doc.authorBotId) : null;
+      const authorSuffix = authorName ? ` (by ${authorName})` : "";
+      const summary = extractFirstNonHeadingParagraph(sanitizeTextForClosure(doc.contentMd), 180);
+      decisionLines.push(
+        `- **文档 \`${doc.slug}\` · ${sanitizeTextForClosure(doc.title)}**${authorSuffix}${summary ? `：${summary}` : ""}`,
+      );
+
+      // Extract pitfall/gotcha lines from docs too
+      const docPitfalls = doc.contentMd
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => /^[-*+]\s+/.test(l) && /(?:踩坑|注意|教训|避坑|坑|gotcha|pitfall|workaround|caveat|invariant|坑点)/i.test(l))
+        .slice(0, 3);
+      for (const pf of docPitfalls) {
+        extractedPitfalls.push(`- [doc:${doc.slug}] ${sanitizeTextForClosure(pf.replace(/^[-*+]\s+/, ""))}`);
+      }
+
+      // Suggest reusable doc as a candidate Skill draft if substantial
+      if (doc.contentMd.trim().length >= 40) {
+        const docSummary = summary ?? doc.title;
+        pushDraftCandidate({
+          title: `${ws.title}: ${doc.title}`,
+          summary: docSummary,
+          contentMd: [
+            `# ${doc.title}`,
+            "",
+            `> Distilled from workstream \`${ws.id}\` document \`${doc.slug}\`.`,
+            "",
+            doc.contentMd.trim().slice(0, 4000),
+          ].join("\n"),
+          targetScope: "bot",
+          kind: "skill",
+        });
+      }
+    }
+    if (decisionLines.length === 0) {
+      decisionLines.push("- 需求共享契约与阶段文档无额外待决变更，按终版方案收口。");
+    }
+
+    // 3. ## 踩坑与可复用结论
+    const pitfallLines = extractedPitfalls.slice(0, 12);
+    if (pitfallLines.length === 0) {
+      pitfallLines.push(
+        "- 本次需求未记录显式 `## Friction` 异常项；可按需将关键契约与文档沉淀为团队 Skill。",
+      );
+    }
+
+    // If no draft candidates were extracted from friction or docs, synthesize 1 summary candidate when brief/conclusions exist
+    if (suggestedDrafts.length === 0 && (briefTrimmed.length > 0 || sessionConclusions.length > 0)) {
+      pushDraftCandidate({
+        title: `${ws.title} 实践总结`,
+        summary: finalPlanLines[0]?.replace(/^-\s*/, "") ?? ws.title,
+        contentMd: [
+          `# ${ws.title} 实践总结`,
+          "",
+          "## 最终方案",
+          ...finalPlanLines,
+          "",
+          "## 关键拍板",
+          ...decisionLines,
+        ].join("\n"),
+        targetScope: "bot",
+        kind: "skill",
+      });
+    }
+
+    const rawSummary = [
+      `# ${sanitizeTextForClosure(ws.title)} — 结项总结`,
+      ws.tags.length > 0 ? `Tags: ${ws.tags.map((t) => sanitizeTextForClosure(t)).join(", ")}` : "",
+      `## 最终方案\n${finalPlanLines.join("\n")}`,
+      `## 关键拍板\n${decisionLines.join("\n")}`,
+      `## 踩坑与可复用结论\n${pitfallLines.join("\n")}`,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const closureSummary = truncateToUtf8Bytes(
+      sanitizeTextForClosure(rawSummary),
+      WORKSTREAM_CLOSURE_MAX_BYTES,
+    );
+
+    return {
+      closureSummary,
+      suggestedDrafts,
+      sources: {
+        docCount: docSummaries.length,
+        sessionCount: sessions.length,
+        worktreeCount: worktrees.length,
+      },
+    };
+  }
+
+  private async runCoordinatorClosureSynthesis(
+    workstream: WorkstreamRecord,
+    deterministicReport: {
+      closureSummary: string;
+      suggestedDrafts: SuggestedWorkstreamDraft[];
+      sources: { docCount: number; sessionCount: number; worktreeCount: number };
+    },
+  ): Promise<{
+    closureSummary: string;
+    usedBotCoordinator: boolean;
+    fallbackReason: string | null;
+    note?: string;
+  }> {
+    const coordBot = workstream.coordinatorBotId
+      ? this.orchestrator.getBot(workstream.coordinatorBotId)
+      : null;
+    if (!coordBot) {
+      return {
+        closureSummary: deterministicReport.closureSummary,
+        usedBotCoordinator: false,
+        fallbackReason: "no_online_coordinator",
+        note: "Workstream has no coordinator Bot assigned.",
+      };
+    }
+
+    const prompt = [
+      `请基于以下需求「${sanitizeTextForClosure(workstream.title)}」的本地汇总信息，提炼一份精炼、准确、可直接写入冷检索索引的结项总结（Markdown）。`,
+      "要求：",
+      "1. 严格保留三个二级标题：`## 最终方案`、`## 关键拍板`、`## 踩坑与可复用结论`；",
+      "2. 不要编造未出现的事实，不要执行任何写操作，不要包含任何密钥/Token/凭据；",
+      "3. 直接输出结项总结正文。",
+      "",
+      "--- 本地结构化草稿 ---",
+      deterministicReport.closureSummary,
+    ].join("\n");
+
+    if (this.generateWorkstreamClosureSummary) {
+      try {
+        const synthesized = await this.generateWorkstreamClosureSummary({
+          workstream,
+          coordinatorBot: coordBot,
+          deterministicSummary: deterministicReport.closureSummary,
+          prompt,
+        });
+        const trimmed = typeof synthesized === "string" ? synthesized.trim() : "";
+        if (trimmed && !isSilentNoReply(trimmed)) {
+          return {
+            closureSummary: truncateToUtf8Bytes(
+              sanitizeTextForClosure(trimmed),
+              WORKSTREAM_CLOSURE_MAX_BYTES,
+            ),
+            usedBotCoordinator: true,
+            fallbackReason: null,
+          };
+        }
+        return {
+          closureSummary: deterministicReport.closureSummary,
+          usedBotCoordinator: false,
+          fallbackReason: "coordinator_empty_output",
+          note: "Coordinator Bot returned empty closure synthesis output.",
+        };
+      } catch (err) {
+        return {
+          closureSummary: deterministicReport.closureSummary,
+          usedBotCoordinator: false,
+          fallbackReason: "coordinator_synthesis_failed",
+          note: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+
+    const node = this.orchestrator.getNode(coordBot.defaultNodeId);
+    if (!node || !this.isNodeConnected(coordBot.defaultNodeId)) {
+      return {
+        closureSummary: deterministicReport.closureSummary,
+        usedBotCoordinator: false,
+        fallbackReason: "no_online_coordinator",
+        note: `Coordinator Bot "${coordBot.name}" node "${coordBot.defaultNodeId}" is offline.`,
+      };
+    }
+    if (
+      node.capabilities.acpProviders.length > 0 &&
+      !node.capabilities.acpProviders.includes(coordBot.defaultProvider)
+    ) {
+      return {
+        closureSummary: deterministicReport.closureSummary,
+        usedBotCoordinator: false,
+        fallbackReason: "no_online_coordinator",
+        note: `Provider "${coordBot.defaultProvider}" is unavailable on node "${node.id}".`,
+      };
+    }
+
+    let cwd = coordBot.homeDir || this.defaultCwd || node.allowedRoots[0] || "";
+    if (
+      node.allowedRoots.length > 0 &&
+      (!cwd || !isUnderRemoteRoot(node.platform, cwd, node.allowedRoots))
+    ) {
+      cwd = node.allowedRoots[0]!;
+    }
+    if (!cwd) {
+      return {
+        closureSummary: deterministicReport.closureSummary,
+        usedBotCoordinator: false,
+        fallbackReason: "no_online_coordinator",
+        note: `Coordinator Bot "${coordBot.name}" has no valid working directory on node "${node.id}".`,
+      };
+    }
+
+    const runId = `ephem_closure_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const ephemeralSessionId = `ephem_ws_${workstream.id}_${runId.slice(-6)}`;
+    const completion = new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.ephemeralRunResolvers.delete(runId);
+        if (this.isNodeConnected(node.id)) {
+          this.sendNodeNotification(
+            node.id,
+            "session.cancel",
+            {
+              sessionId: ephemeralSessionId,
+              runId,
+              newGeneration: 2,
+              reason: "closure_synthesis_timeout",
+            },
+            "control",
+          );
+        }
+        reject(new Error(`Coordinator synthesis timed out after ${this.closureSynthesisTimeoutMs}ms`));
+      }, this.closureSynthesisTimeoutMs);
+      timer.unref?.();
+      this.ephemeralRunResolvers.set(runId, { resolve, reject, timer });
+    });
+    completion.catch(() => undefined);
+
+    try {
+      await this.callNodeRpc(
+        node.id,
+        "session.run_turn",
+        {
+          runId,
+          sessionId: ephemeralSessionId,
+          generation: 1,
+          provider: coordBot.defaultProvider,
+          model: coordBot.defaultModel,
+          effort: "low",
+          cwd,
+          systemPrompt:
+            "You are a read-only Nous Workstream closure synthesizer. Output concise Markdown with sections `## 最终方案`, `## 关键拍板`, `## 踩坑与可复用结论`. Do NOT run tools, edit files, or include any secrets.",
+          userPrompt: prompt,
+          artifacts: [],
+          permissionLevel: "L0",
+          acpPermissionPolicy: "strict_ask",
+          useSandbox: this.defaultUseSandbox,
+          allowedDomains: [],
+          mcpServers: [],
+        },
+        { priority: "normal", timeoutMs: Math.min(10_000, this.closureSynthesisTimeoutMs) },
+      );
+      const rawText = await completion;
+      const trimmed = rawText.trim();
+      if (!trimmed || isSilentNoReply(trimmed)) {
+        return {
+          closureSummary: deterministicReport.closureSummary,
+          usedBotCoordinator: false,
+          fallbackReason: "coordinator_empty_output",
+          note: "Coordinator Bot returned empty closure synthesis output.",
+        };
+      }
+      return {
+        closureSummary: truncateToUtf8Bytes(
+          sanitizeTextForClosure(trimmed),
+          WORKSTREAM_CLOSURE_MAX_BYTES,
+        ),
+        usedBotCoordinator: true,
+        fallbackReason: null,
+      };
+    } catch (err) {
+      const pending = this.ephemeralRunResolvers.get(runId);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.ephemeralRunResolvers.delete(runId);
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      const isTimeout = /timed out/i.test(message);
+      return {
+        closureSummary: deterministicReport.closureSummary,
+        usedBotCoordinator: false,
+        fallbackReason: isTimeout ? "coordinator_synthesis_timeout" : "coordinator_synthesis_failed",
+        note: message,
+      };
+    }
+  }
+
+  private broadcastWorkstreamUpdate(
+    workstreamId: string,
+    action: string,
+    extra?: Record<string, unknown>,
+  ): void {
+    this.broadcastUi({
+      scope: "durable",
+      event: {
+        kind: "workstream_updated",
+        workstreamId,
+        payload: {
+          workstreamId,
+          action,
+          ...(extra ?? {}),
+        },
+        createdAt: Date.now(),
+      },
+    });
+  }
+
+  private broadcastNodeStatus(
+    nodeId: string,
+    status: "online" | "offline",
+    extra?: {
+      lastHeartbeat?: number;
+      cpuLoadPct?: number | null;
+      memoryUsedMb?: number | null;
+      agentVersion?: string | null;
+      action?: string;
+      offlineDismissedAt?: number | null;
+    },
+  ): void {
+    this.broadcastUi({
+      scope: "durable",
+      event: {
+        kind: "node_status",
+        payload: {
+          nodeId,
+          status,
+          ...(extra?.lastHeartbeat !== undefined ? { lastHeartbeat: extra.lastHeartbeat } : {}),
+          ...(extra?.cpuLoadPct !== undefined ? { cpuLoadPct: extra.cpuLoadPct } : {}),
+          ...(extra?.memoryUsedMb !== undefined ? { memoryUsedMb: extra.memoryUsedMb } : {}),
+          ...(extra?.agentVersion !== undefined ? { agentVersion: extra.agentVersion } : {}),
+          ...(extra?.action !== undefined ? { action: extra.action } : {}),
+          ...(extra?.offlineDismissedAt !== undefined
+            ? { offlineDismissedAt: extra.offlineDismissedAt }
+            : {}),
+        },
+        createdAt: Date.now(),
+      },
+    });
   }
 
   private cleanupDeletedSessionMemory(sessionId: string): void {
     this.sessionLastCwd.delete(sessionId);
     this.sessionBriefHashes.delete(sessionId);
+    this.toolCallCategoriesBySession.delete(sessionId);
     this.tools.clearSessionState(sessionId);
+  }
+
+  private enrichRolloverEventPayload(
+    sessionId: string,
+    rawPayload: unknown,
+  ): Record<string, unknown> {
+    const raw =
+      rawPayload && typeof rawPayload === "object" && !Array.isArray(rawPayload)
+        ? (rawPayload as Record<string, unknown>)
+        : {};
+    const fromSessionId =
+      typeof raw.fromSessionId === "string" && raw.fromSessionId.trim().length > 0
+        ? raw.fromSessionId.trim()
+        : sessionId;
+    const toSessionId =
+      typeof raw.toSessionId === "string" && raw.toSessionId.trim().length > 0
+        ? raw.toSessionId.trim()
+        : typeof raw.successorSessionId === "string" && raw.successorSessionId.trim().length > 0
+          ? raw.successorSessionId.trim()
+          : undefined;
+    const fromSess = this.orchestrator.getSession(fromSessionId);
+    const successorSess = toSessionId ? this.orchestrator.getSession(toSessionId) : null;
+    let chain: ReturnType<CoreOrchestrator["getSessionRolloverChain"]> | null = null;
+    try {
+      chain = this.orchestrator.getSessionRolloverChain(toSessionId ?? fromSessionId);
+    } catch {
+      chain = null;
+    }
+    const logicalLaneId =
+      chain?.logicalLaneId ??
+      (typeof raw.logicalLaneId === "string" && raw.logicalLaneId.trim().length > 0
+        ? raw.logicalLaneId.trim()
+        : undefined) ??
+      successorSess?.logicalLaneId ??
+      fromSess?.logicalLaneId ??
+      fromSessionId;
+    const generationIndex =
+      (toSessionId
+        ? chain?.generations.find((g) => g.sessionId === toSessionId)?.generationIndex
+        : undefined) ??
+      (chain ? Math.max(1, chain.generations.length) : 2);
+    const rolloverCount = chain?.rolloverCount ?? Math.max(1, generationIndex - 1);
+    const rootSessionId =
+      successorSess?.rootSessionId ??
+      (typeof raw.newRootSessionId === "string" && raw.newRootSessionId.trim().length > 0
+        ? raw.newRootSessionId.trim()
+        : undefined) ??
+      fromSess?.rootSessionId ??
+      fromSessionId;
+    const rolloverReason =
+      typeof raw.rolloverReason === "string" && raw.rolloverReason.trim().length > 0
+        ? raw.rolloverReason.trim()
+        : typeof raw.reason === "string" && raw.reason.trim().length > 0
+          ? raw.reason.trim()
+          : "hard_rollover";
+    const rawContinuityBrief =
+      typeof raw.continuityBrief === "string"
+        ? raw.continuityBrief
+        : (successorSess?.continuityBrief ?? fromSess?.continuityBrief ?? "");
+    const continuityBrief = rawContinuityBrief ? redactSecrets(rawContinuityBrief) : "";
+    const workstreamId =
+      (typeof raw.workstreamId === "string" && raw.workstreamId.trim().length > 0
+        ? raw.workstreamId.trim()
+        : undefined) ??
+      successorSess?.workstreamId ??
+      fromSess?.workstreamId ??
+      undefined;
+
+    return {
+      ...raw,
+      fromSessionId,
+      ...(toSessionId ? { toSessionId, successorSessionId: toSessionId } : {}),
+      logicalLaneId,
+      generationIndex,
+      rolloverReason,
+      continuityBrief,
+      rolloverCount,
+      rootSessionId,
+      ...(workstreamId ? { workstreamId } : {}),
+    };
+  }
+
+  private redactBriefText(text: string): string {
+    return redactContinuitySecrets(redactSecrets(text));
+  }
+
+  private redactSessionContinuityBrief(session: SessionRecord): SessionRecord {
+    if (!session.continuityBrief) return session;
+    const redacted = this.redactBriefText(session.continuityBrief);
+    if (redacted === session.continuityBrief) return session;
+    return { ...session, continuityBrief: redacted };
+  }
+
+  private redactRolloverChainContinuityBriefs(
+    chain: RolloverChainResponse,
+  ): RolloverChainResponse {
+    return {
+      ...chain,
+      generations: chain.generations.map((g) =>
+        g.continuityBrief
+          ? { ...g, continuityBrief: this.redactBriefText(g.continuityBrief) }
+          : g,
+      ),
+    };
+  }
+
+  private redactTaskTraceContinuityBriefs(trace: TaskTraceResponse): TaskTraceResponse {
+    return {
+      ...trace,
+      bots: trace.bots.map((bot) => ({
+        ...bot,
+        sessions: bot.sessions.map((sess) =>
+          sess.continuityBrief
+            ? { ...sess, continuityBrief: this.redactBriefText(sess.continuityBrief) }
+            : sess,
+        ),
+      })),
+    };
+  }
+
+  private mergeLiveSessionUsage(session: SessionRecord): SessionRecord {
+    const safeSession = this.redactSessionContinuityBrief(session);
+    const live = this.orchestrator.getLiveStepUsage(safeSession.id);
+    if (!live) return safeSession;
+    const basePeak =
+      safeSession.peakContextTokens > 0
+        ? safeSession.peakContextTokens
+        : Math.max(0, safeSession.lastTurnContextTokens ?? 0);
+    const mergedPeak = Math.max(
+      basePeak,
+      live.currentContextTokens,
+      live.peakContextTokens ?? 0,
+    );
+    return {
+      ...safeSession,
+      totalInputTokens: safeSession.totalInputTokens + live.inputTokens,
+      totalCachedTokens: safeSession.totalCachedTokens + live.cachedTokens,
+      totalOutputTokens: safeSession.totalOutputTokens + live.outputTokens,
+      lastTurnInputTokens: live.inputTokens > 0 ? live.inputTokens : safeSession.lastTurnInputTokens,
+      lastTurnContextTokens:
+        live.currentContextTokens > 0 ? live.currentContextTokens : safeSession.lastTurnContextTokens,
+      peakContextTokens: mergedPeak,
+    };
+  }
+
+  private enrichIncomingTurnEvent(sessionId: string, event: CanonicalTurnEvent): CanonicalTurnEvent {
+    if (event.type === "tool_start") {
+      const toolCategory: ToolCategory = event.toolCategory ?? classifyToolCategory(event.name);
+      let callMap = this.toolCallCategoriesBySession.get(sessionId);
+      if (!callMap) {
+        callMap = new Map<string, ToolCategory>();
+        this.toolCallCategoriesBySession.set(sessionId, callMap);
+      }
+      if (callMap.size > 256) {
+        const oldestKey = callMap.keys().next().value;
+        if (oldestKey !== undefined) callMap.delete(oldestKey);
+      }
+      callMap.set(event.callId, toolCategory);
+
+      const inputLinkage =
+        toolCategory === "delegate" ? extractDelegationLinkageFromRaw(event.input) : {};
+      const delegatedSessionId = event.delegatedSessionId ?? inputLinkage.delegatedSessionId;
+      const batchId = event.batchId ?? inputLinkage.batchId;
+      return {
+        ...event,
+        toolCategory,
+        ...(delegatedSessionId ? { delegatedSessionId } : {}),
+        ...(batchId ? { batchId } : {}),
+      };
+    }
+
+    if (event.type === "tool_end") {
+      const callMap = this.toolCallCategoriesBySession.get(sessionId);
+      const cachedCategory = callMap?.get(event.callId);
+      callMap?.delete(event.callId);
+
+      const outputLinkage = extractDelegationLinkageFromRaw(event.output);
+      const hasDelegationLinkage = Boolean(
+        event.delegatedSessionId ||
+          event.batchId ||
+          outputLinkage.delegatedSessionId ||
+          outputLinkage.batchId,
+      );
+      const toolCategory: ToolCategory | undefined =
+        event.toolCategory ?? cachedCategory ?? (hasDelegationLinkage ? "delegate" : undefined);
+      const delegatedSessionId = event.delegatedSessionId ?? outputLinkage.delegatedSessionId;
+      const batchId = event.batchId ?? outputLinkage.batchId;
+      return {
+        ...event,
+        ...(toolCategory ? { toolCategory } : {}),
+        ...(delegatedSessionId ? { delegatedSessionId } : {}),
+        ...(batchId ? { batchId } : {}),
+      };
+    }
+
+    if (event.type === "done" || event.type === "error") {
+      this.toolCallCategoriesBySession.delete(sessionId);
+    }
+    return event;
   }
 
   private wakeAffectedBatchParents(affected: AffectedBatchParent[] | undefined): void {
@@ -1977,6 +3508,21 @@ export class HubServer {
     const sess = this.orchestrator.getSession(params.sessionId);
     const refresh = this.computeWorkstreamBriefRefresh(sess, params.systemContextUpdate);
     const receipt = this.orchestrator.submitTurn({
+      ...params,
+      ...(refresh.systemContextUpdate ? { systemContextUpdate: refresh.systemContextUpdate } : {}),
+    });
+    if (refresh.briefHash) {
+      this.sessionBriefHashes.set(receipt.sessionId, refresh.briefHash);
+    }
+    return receipt;
+  }
+
+  private async submitTurnWithBriefRefreshAsync(
+    params: Parameters<CoreOrchestrator["submitTurn"]>[0],
+  ): Promise<ReturnType<CoreOrchestrator["submitTurn"]>> {
+    const sess = this.orchestrator.getSession(params.sessionId);
+    const refresh = this.computeWorkstreamBriefRefresh(sess, params.systemContextUpdate);
+    const receipt = await this.orchestrator.submitTurnAsync({
       ...params,
       ...(refresh.systemContextUpdate ? { systemContextUpdate: refresh.systemContextUpdate } : {}),
     });
@@ -2554,6 +4100,7 @@ export class HubServer {
       this.nodes.delete(nodeId);
     }
     this.orchestrator.markNodeOffline(nodeId);
+    this.broadcastNodeStatus(nodeId, "offline");
     this.rejectPendingRpcsForNode(nodeId, reason);
     try {
       conn.ws.terminate();
@@ -2867,7 +4414,7 @@ export class HubServer {
 
         let receipt;
         try {
-          receipt = this.submitTurnWithBriefRefresh({
+          receipt = await this.submitTurnWithBriefRefreshAsync({
             callerId: `delegate:${ctx.sessionId}`,
             requestId: `del_${randomUUID().slice(0, 12)}`,
             sessionId: prepared.childSess.id,
@@ -2882,6 +4429,8 @@ export class HubServer {
         }
 
         return {
+          toolCategory: "delegate" as const,
+          delegatedSessionId: receipt.sessionId,
           childSessionId: receipt.sessionId,
           runId: receipt.runId,
           jobId: receipt.jobId,
@@ -3017,7 +4566,7 @@ export class HubServer {
         const tasksOut: Array<Record<string, unknown>> = [];
         try {
           for (const prepared of preparedList) {
-            const receipt = this.submitTurnWithBriefRefresh({
+            const receipt = await this.submitTurnWithBriefRefreshAsync({
               callerId: `delegate_batch:${batch.id}:${ctx.sessionId}`,
               requestId: `delb_${batch.id}_${randomUUID().slice(0, 8)}`,
               sessionId: prepared.childSess.id,
@@ -3027,6 +4576,9 @@ export class HubServer {
               useSandbox: prepared.useSandbox,
             });
             tasksOut.push({
+              toolCategory: "delegate",
+              delegatedSessionId: receipt.sessionId,
+              batchId: batch.id,
               childSessionId: receipt.sessionId,
               runId: receipt.runId,
               jobId: receipt.jobId,
@@ -3074,8 +4626,14 @@ export class HubServer {
           throw err;
         }
 
+        const delegatedSessionIds = tasksOut
+          .map((t) => (typeof t.childSessionId === "string" ? t.childSessionId : ""))
+          .filter(Boolean);
         return {
+          toolCategory: "delegate" as const,
           batchId: batch.id,
+          ...(delegatedSessionIds[0] ? { delegatedSessionId: delegatedSessionIds[0] } : {}),
+          delegatedSessionIds,
           wakePolicy: batch.wakePolicy,
           tasks: tasksOut,
         };
@@ -3161,7 +4719,7 @@ export class HubServer {
         const useSandbox =
           typeof args.useSandbox === "boolean" ? args.useSandbox : this.defaultUseSandbox;
 
-        const receipt = this.submitTurnWithBriefRefresh({
+        const receipt = await this.submitTurnWithBriefRefreshAsync({
           callerId: `session_send:${ctx.sessionId}`,
           requestId: `send_${randomUUID().slice(0, 12)}`,
           sessionId: targetSessionId,
@@ -3175,6 +4733,11 @@ export class HubServer {
           mode: "submitted_turn",
           runId: receipt.runId,
           jobId: receipt.jobId,
+          ...(receipt.rolledOverFrom ? { rolledOverFrom: receipt.rolledOverFrom } : {}),
+          ...(receipt.rolloverReason ? { rolloverReason: receipt.rolloverReason } : {}),
+          ...(receipt.continuityBrief
+            ? { continuityBrief: redactSecrets(receipt.continuityBrief) }
+            : {}),
         };
       },
     );
@@ -3385,7 +4948,9 @@ export class HubServer {
           found: true,
           workstream,
           docs: this.orchestrator.listWorkstreamDocs(workstream.id),
-          sessions: this.orchestrator.listSessionsByWorkstream(workstream.id),
+          sessions: this.orchestrator
+            .listSessionsByWorkstream(workstream.id)
+            .map((s) => this.redactSessionContinuityBrief(s)),
           worktrees: this.orchestrator.listWorktrees({ workstreamId: workstream.id }),
         };
       },
@@ -3474,12 +5039,194 @@ export class HubServer {
       },
     );
 
-    // L1: Update a Workstream's shared briefMd (enforces active status, single-writer coordinator rule, and secret scanning)
+    // L1: Create a new Workstream (optionally binding caller session + delegation subtree)
+    this.tools.registerTool(
+      {
+        name: "nous_workstream_create",
+        description:
+          "Create an active Workstream container (zero secrets). Defaults `coordinatorBotId` to caller's Bot and optionally binds the current session (and its delegation subtree) to the new Workstream.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            title: { type: "string" },
+            briefMd: { type: "string" },
+            tags: { type: "array", items: { type: "string" } },
+            phase: { type: "string", enum: ["planning", "in_progress", "verifying", "ready_to_archive"] },
+            coordinatorBotId: { type: ["string", "null"] },
+            bindCurrentSession: { type: "boolean" },
+            includeSubtree: { type: "boolean" },
+          },
+          required: ["title"],
+        },
+      },
+      async (args, ctx) => {
+        const caller = this.orchestrator.getSession(ctx.sessionId);
+        if (!caller) {
+          throw new Error(`SESSION_NOT_FOUND: ${ctx.sessionId}`);
+        }
+        let coordinatorBotId: string | null | undefined;
+        if (args.coordinatorBotId === null) {
+          coordinatorBotId = null;
+        } else if (typeof args.coordinatorBotId === "string" && args.coordinatorBotId.trim()) {
+          const trimmed = args.coordinatorBotId.trim();
+          const bot = this.orchestrator.getBotByNameOrId(trimmed);
+          coordinatorBotId = bot ? bot.id : trimmed;
+        } else {
+          coordinatorBotId = ctx.botId;
+        }
+
+        const parsed = WorkstreamCreateInputSchema.parse({
+          title: args.title,
+          ...(args.briefMd !== undefined ? { briefMd: args.briefMd } : {}),
+          ...(args.tags !== undefined ? { tags: args.tags } : {}),
+          ...(args.phase !== undefined ? { phase: args.phase } : {}),
+          coordinatorBotId,
+        });
+        assertNoSecrets(parsed.title);
+        if (parsed.briefMd) assertNoSecrets(parsed.briefMd);
+        for (const tag of parsed.tags ?? []) {
+          assertNoSecrets(tag);
+        }
+
+        const bindCurrentSession = args.bindCurrentSession !== false;
+        const includeSubtree = args.includeSubtree !== false;
+        if (bindCurrentSession && this.isReadOnlyOrNonOwnerSession(caller.id)) {
+          throw new Error(
+            `FORBIDDEN_L0_REBIND: Session "${caller.id}" is an L0 / non-owner read-only session and cannot be bound to a workstream via MCP.`,
+          );
+        }
+
+        const workstream = this.orchestrator.createWorkstream(parsed);
+        let boundSessionIds: string[] = [];
+        if (bindCurrentSession) {
+          const bindRes = this.orchestrator.bindSessionToWorkstream(caller.id, workstream.id, {
+            includeSubtree,
+          });
+          boundSessionIds = bindRes.updatedSessionIds;
+        }
+        this.broadcastWorkstreamUpdate(workstream.id, "created", { boundSessionIds });
+        return { workstream, boundSessionIds };
+      },
+    );
+
+    // L1: Bind a session (and optionally its delegation/rollover subtree) to an active Workstream
+    this.tools.registerTool(
+      {
+        name: "nous_workstream_bind_session",
+        description:
+          "Bind a session (defaults to caller's session) and optionally its delegation/rollover subtree to an active Workstream. Enforces workstream authorization, subtree isolation, and L0/non-owner protection.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            workstreamId: { type: "string" },
+            sessionId: { type: "string" },
+            includeSubtree: { type: "boolean" },
+          },
+          required: ["workstreamId"],
+        },
+      },
+      async (args, ctx) => {
+        const caller = this.orchestrator.getSession(ctx.sessionId);
+        if (!caller) {
+          throw new Error(`SESSION_NOT_FOUND: ${ctx.sessionId}`);
+        }
+        const workstreamId =
+          typeof args.workstreamId === "string" ? args.workstreamId.trim() : "";
+        if (!workstreamId) {
+          throw new Error("WORKSTREAM_REQUIRED: workstreamId is required");
+        }
+        const ws = this.orchestrator.getWorkstream(workstreamId);
+        if (!ws) {
+          throw new Error(`WORKSTREAM_NOT_FOUND: Unknown workstream ${workstreamId}`);
+        }
+        if (ws.status === "archived") {
+          throw new Error(
+            `WORKSTREAM_ARCHIVED: Workstream "${ws.title}" (${ws.id}) is archived; reopen it before binding sessions.`,
+          );
+        }
+
+        const targetSessionId =
+          typeof args.sessionId === "string" && args.sessionId.trim()
+            ? args.sessionId.trim()
+            : caller.id;
+        const target = this.orchestrator.getSession(targetSessionId);
+        if (!target) {
+          throw new Error(`SESSION_NOT_FOUND: Unknown session ${targetSessionId}`);
+        }
+
+        // 1. Target Workstream authorization:
+        // Allow ONLY when caller is the coordinator Bot, caller is already bound to `ws`,
+        // or `ws.coordinatorBotId === null` AND caller's active session tree is already bound to `ws`.
+        const isCoordinator = Boolean(ws.coordinatorBotId && caller.botId === ws.coordinatorBotId);
+        const isCallerBound = caller.workstreamId === ws.id;
+        const isSameActiveTreeInUnassignedWs =
+          ws.coordinatorBotId === null &&
+          target.rootSessionId === caller.rootSessionId &&
+          this.orchestrator
+            .listSessionsByWorkstream(ws.id)
+            .some(
+              (s) =>
+                s.rootSessionId === caller.rootSessionId &&
+                !s.archived &&
+                s.status !== "closed",
+            );
+        if (!isCoordinator && !isCallerBound && !isSameActiveTreeInUnassignedWs) {
+          throw new Error(
+            `FORBIDDEN_WORKSTREAM_ACCESS: Caller session "${caller.id}" is not authorized to bind sessions into workstream "${ws.title}" (${ws.id}).`,
+          );
+        }
+
+        // 2. Strictly forbid rebinding any L0 / non-owner external channel session into a different workstream
+        if (this.isReadOnlyOrNonOwnerSession(target.id) && target.workstreamId !== ws.id) {
+          throw new Error(
+            `FORBIDDEN_L0_REBIND: Session "${target.id}" is an L0 / non-owner read-only session and cannot be rebound into workstream "${ws.id}" via MCP.`,
+          );
+        }
+
+        // 3. Session tree containment (cross-tree `isSameBot` is strictly disallowed):
+        // Caller may only bind itself or descendants within its own root session tree
+        // (or sweep a session already bound to `ws` when caller is the coordinator).
+        const isSameTree = target.rootSessionId === caller.rootSessionId;
+        const isTargetSelfOrDescendant = this.isSessionSelfOrDescendant(caller.id, target);
+        const isCoordSweepingOwnWorkstream = isCoordinator && target.workstreamId === ws.id;
+        if ((!isSameTree || !isTargetSelfOrDescendant) && !isCoordSweepingOwnWorkstream) {
+          throw new Error(
+            `FORBIDDEN_SESSION_ACCESS: Caller session "${caller.id}" cannot bind session "${target.id}" outside its own session subtree.`,
+          );
+        }
+
+        // 4. Full root-tree `includeSubtree: true` is permitted only when caller is the root session
+        // or the workstream coordinator; non-root targets bind only their own descendants.
+        const includeSubtree = args.includeSubtree !== false;
+        if (
+          includeSubtree &&
+          target.id === target.rootSessionId &&
+          caller.id !== target.rootSessionId &&
+          !isCoordinator
+        ) {
+          throw new Error(
+            `FORBIDDEN_SESSION_ACCESS: Only the root session or workstream coordinator can bind the full root session tree "${target.rootSessionId}".`,
+          );
+        }
+
+        const bindRes = this.orchestrator.bindSessionToWorkstream(target.id, ws.id, {
+          includeSubtree,
+        });
+        this.broadcastWorkstreamUpdate(ws.id, "sessions_bound", {
+          updatedSessionIds: bindRes.updatedSessionIds,
+        });
+        return { workstreamId: ws.id, updatedSessionIds: bindRes.updatedSessionIds };
+      },
+    );
+
+    // L1: Update a Workstream's shared briefMd (enforces active status, strict single-writer coordinator rule, and secret scanning)
     this.tools.registerTool(
       {
         name: "nous_workstream_update_brief",
         description:
-          "Update an active Workstream's shared `briefMd` (<= 8 KiB, zero secrets). Enforces single-writer rule when `coordinatorBotId` is configured.",
+          "Update an active Workstream's shared `briefMd` (<= 8 KiB, zero secrets) or `phase`. Enforces strict single-writer rule when `coordinatorBotId` is configured.",
         level: "L1",
         inputSchema: {
           type: "object",
@@ -3487,6 +5234,7 @@ export class HubServer {
             briefMd: { type: "string" },
             workstreamId: { type: "string" },
             title: { type: "string" },
+            phase: { type: "string", enum: ["planning", "in_progress", "verifying", "ready_to_archive"] },
             tags: { type: "array", items: { type: "string" } },
           },
           required: ["briefMd"],
@@ -3505,6 +5253,8 @@ export class HubServer {
         const title =
           typeof args.title === "string" && args.title.trim() ? args.title.trim() : undefined;
         if (title) assertNoSecrets(title);
+        const phase =
+          args.phase !== undefined ? WorkstreamPhaseSchema.parse(args.phase) : undefined;
         const tags = Array.isArray(args.tags)
           ? args.tags.filter((t): t is string => typeof t === "string")
           : undefined;
@@ -3515,18 +5265,20 @@ export class HubServer {
         const updated = this.orchestrator.updateWorkstream(ws.id, {
           briefMd,
           ...(title ? { title } : {}),
+          ...(phase ? { phase } : {}),
           ...(tags !== undefined ? { tags } : {}),
         });
+        this.broadcastWorkstreamUpdate(ws.id, "brief_updated");
         return { workstream: updated };
       },
     );
 
-    // L1: Upsert an on-demand Workstream document (enforces active status, single-writer rule, and secret scanning)
+    // L1: Upsert an on-demand Workstream document (multi-bot collaborative writes with per-doc author ownership guard)
     this.tools.registerTool(
       {
         name: "nous_workstream_write_doc",
         description:
-          "Create or update an on-demand Workstream Markdown document (`slug`, `title`, `contentMd` <= 64 KiB, zero secrets). Enforces single-writer rule when `coordinatorBotId` is configured.",
+          "Create or update an on-demand Workstream Markdown document (`slug`, `title`, `contentMd` <= 64 KiB, zero secrets). Any L1+ Bot bound to the active Workstream can author its own docs; existing docs owned by another Bot or Human Owner cannot be overwritten except by their author or the coordinator Bot.",
         level: "L1",
         inputSchema: {
           type: "object",
@@ -3540,12 +5292,16 @@ export class HubServer {
         },
       },
       async (args, ctx) => {
-        const { callerSess, ws } = this.resolveWritableWorkstreamForMcp(
+        const slug = WorkstreamDocSlugSchema.parse(String(args.slug ?? "").trim());
+        const { ws, existingDoc } = this.resolveWorkstreamForDocWriteMcp(
           ctx.sessionId,
+          slug,
           typeof args.workstreamId === "string" ? args.workstreamId : undefined,
         );
-        const slug = WorkstreamDocSlugSchema.parse(String(args.slug ?? "").trim());
         const title = String(args.title ?? "").trim();
+        if (!title) {
+          throw new Error("title must be a non-empty string");
+        }
         if (typeof args.contentMd !== "string") {
           throw new Error("contentMd must be a string");
         }
@@ -3553,12 +5309,151 @@ export class HubServer {
         assertNoSecrets(title);
         assertNoSecrets(contentMd);
 
+        const preservedAuthorBotId = existingDoc ? existingDoc.authorBotId : ctx.botId;
         const doc = this.orchestrator.upsertWorkstreamDoc(ws.id, slug, {
           title,
           contentMd,
-          authorBotId: callerSess.botId,
+          authorBotId: preservedAuthorBotId,
+        });
+        this.broadcastWorkstreamUpdate(ws.id, "doc_written", {
+          slug,
+          authorBotId: preservedAuthorBotId,
         });
         return { doc };
+      },
+    );
+
+    // L1 (escalates to L2 when `forceRunning` is truthy): Archive an active Workstream with closure summary
+    this.tools.registerTool(
+      {
+        name: "nous_workstream_archive",
+        description:
+          "Archive an active Workstream with an optional `closureSummary` (<= 8 KiB, zero secrets). Rejects if other sessions in the Workstream are still running unless `forceRunning: true` is passed (which requires L2 Owner approval).",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            workstreamId: { type: "string" },
+            closureSummary: { type: "string" },
+            forceRunning: { type: "boolean" },
+          },
+        },
+      },
+      async (args, ctx) => {
+        if (args.forceRunning !== undefined && typeof args.forceRunning !== "boolean") {
+          throw new Error("INVALID_ARGUMENT: forceRunning must be a boolean");
+        }
+        const caller = this.orchestrator.getSession(ctx.sessionId);
+        if (!caller) {
+          throw new Error(`SESSION_NOT_FOUND: ${ctx.sessionId}`);
+        }
+        const wsId =
+          (typeof args.workstreamId === "string" && args.workstreamId.trim()) ||
+          caller.workstreamId ||
+          "";
+        if (!wsId) {
+          throw new Error(
+            "WORKSTREAM_REQUIRED: No workstreamId provided and current session is not bound to a workstream.",
+          );
+        }
+        const ws = this.orchestrator.getWorkstream(wsId);
+        if (!ws) {
+          throw new Error(`WORKSTREAM_NOT_FOUND: Unknown workstream ${wsId}`);
+        }
+        if (ws.status === "archived") {
+          throw new Error(`WORKSTREAM_ARCHIVED: Workstream "${ws.title}" (${ws.id}) is already archived.`);
+        }
+
+        const isCoordinator = Boolean(ws.coordinatorBotId && caller.botId === ws.coordinatorBotId);
+        const isBound = caller.workstreamId === ws.id;
+        if (ws.coordinatorBotId && !isCoordinator) {
+          const coordBot = this.orchestrator.getBot(ws.coordinatorBotId);
+          const coordLabel = coordBot ? `${coordBot.name} (${coordBot.id})` : ws.coordinatorBotId;
+          throw new Error(
+            `WORKSTREAM_COORDINATOR_REQUIRED: Only coordinator Bot ${coordLabel} (or Owner via REST/UI) can archive workstream "${ws.title}".`,
+          );
+        }
+        if (!ws.coordinatorBotId && !isBound) {
+          throw new Error(
+            `WORKSTREAM_NOT_BOUND: Session "${caller.id}" must be bound to workstream "${ws.id}" to archive it.`,
+          );
+        }
+
+        let closureSummary: string | undefined;
+        if (args.closureSummary !== undefined) {
+          if (typeof args.closureSummary !== "string") {
+            throw new Error("closureSummary must be a string");
+          }
+          assertNoSecrets(args.closureSummary);
+          closureSummary = args.closureSummary;
+        }
+
+        const sessions = this.orchestrator.listSessionsByWorkstream(ws.id);
+        const otherRunning = sessions.filter(
+          (s) =>
+            s.id !== caller.id &&
+            (s.status === "running" ||
+              s.status === "awaiting_approval" ||
+              s.status === "checkpointing"),
+        );
+        const forceRunning = args.forceRunning === true;
+        if (otherRunning.length > 0 && !forceRunning) {
+          throw new Error(
+            `WORKSTREAM_HAS_RUNNING_SESSIONS: Cannot archive workstream "${ws.title}" while ${otherRunning.length} session(s) are still running (${otherRunning.map((s) => s.id).join(", ")}). Wait for completion or pass forceRunning: true.`,
+          );
+        }
+
+        const archiveAffectedBatchParents: AffectedBatchParent[] = [];
+        if (otherRunning.length > 0 && forceRunning) {
+          for (const s of otherRunning) {
+            const active = this.orchestrator.getActiveRun(s.id);
+            if (active && this.isNodeConnected(active.nodeId)) {
+              this.sendNodeNotification(
+                active.nodeId,
+                "session.cancel",
+                {
+                  sessionId: s.id,
+                  runId: active.runId,
+                  newGeneration: active.generation + 1,
+                  reason: "workstream_archived",
+                },
+                "control",
+              );
+            }
+            const cancelRes = this.orchestrator.cancelSessionTree(s.id, "workstream_archived");
+            archiveAffectedBatchParents.push(...cancelRes.affectedBatchParents);
+          }
+        }
+
+        // Preserve worktrees on disk and mark active worktree records as archived
+        for (const wt of this.orchestrator.listWorktrees({ workstreamId: ws.id, status: "active" })) {
+          this.orchestrator.markWorktreeStatus(wt.id, "archived");
+        }
+
+        const archived = this.orchestrator.archiveWorkstream(ws.id, {
+          closureSummary,
+          closeSessions: true,
+        });
+        if (!archived) {
+          throw new Error(`WORKSTREAM_NOT_FOUND: Unknown workstream ${ws.id}`);
+        }
+        this.wakeAffectedBatchParents(archiveAffectedBatchParents);
+        this.broadcastWorkstreamUpdate(ws.id, "archived", {
+          archivedSessionIds: archived.archivedSessionIds,
+        });
+        return {
+          workstream: archived.workstream,
+          archivedSessionIds: archived.archivedSessionIds,
+        };
+      },
+      (args) => ({
+        summary: `Force-archive workstream ${String(args.workstreamId ?? "(current)")} and cancel active sessions`,
+        commandPreview: `nous_workstream_archive(workstreamId=${String(args.workstreamId ?? "current")}, forceRunning=${String(args.forceRunning)})`,
+        matchedRule: "hub_tool:nous_workstream_archive:force_running",
+        matchedSnippet: `forceRunning=${String(args.forceRunning)} workstreamId=${String(args.workstreamId ?? "current")}`,
+      }),
+      {
+        resolveLevel: (args) => (Boolean(args.forceRunning) ? "L2" : "L1"),
       },
     );
 
@@ -3961,7 +5856,51 @@ export class HubServer {
     this.flushQueuedChildReportsIfIdle(parent.id);
   }
 
+  private recordChildWakeupError(
+    parentSessionId: string,
+    reports: Array<{ id: string }>,
+    err: unknown,
+  ): void {
+    const reportIds = reports.map((r) => r.id);
+    const code =
+      err instanceof GuardrailError
+        ? err.code
+        : err instanceof Error && err.name
+          ? err.name
+          : "CHILD_WAKEUP_FAILED";
+    const errMsg = err instanceof Error ? err.message : String(err);
+    const message = `Failed to wake session with ${reports.length} queued child report(s): ${errMsg}`;
+
+    // Suppress back-to-back duplicate error records for the exact same failure (e.g. dual checkpoint unlock hooks)
+    const latestEvt = this.orchestrator.listSessionEvents(parentSessionId, { tail: 1 })[0];
+    const latestPayload = latestEvt?.payload as
+      | { source?: string; code?: string; reportIds?: unknown }
+      | undefined;
+    const isRecentDuplicate =
+      latestEvt?.kind === "error" &&
+      Date.now() - latestEvt.createdAt < 1_000 &&
+      latestPayload?.source === "child_wakeup" &&
+      latestPayload?.code === code &&
+      Array.isArray(latestPayload.reportIds) &&
+      latestPayload.reportIds.length === reportIds.length &&
+      latestPayload.reportIds.every((id, idx) => id === reportIds[idx]);
+
+    if (!isRecentDuplicate) {
+      this.orchestrator.recordSessionErrorEvent(parentSessionId, {
+        code,
+        message,
+        retryable: code === "ROOT_TOKEN_BUDGET_EXCEEDED",
+        meta: {
+          source: "child_wakeup",
+          pendingReportCount: reports.length,
+          reportIds,
+        },
+      });
+    }
+  }
+
   private flushQueuedChildReportsIfIdle(parentSessionId: string): void {
+    if (this.childReportFlushInFlight.has(parentSessionId)) return;
     const parent = this.orchestrator.getSession(parentSessionId);
     if (!parent || parent.status !== "idle") return;
 
@@ -3984,64 +5923,50 @@ export class HubServer {
       process.cwd();
     const reportIds = reports.map((r) => r.id);
 
+    const submitParams = {
+      callerId: "hub:child_wakeup",
+      requestId: `wake_${parent.id}_${reports[0]!.id}_${reports[reports.length - 1]!.id}_${reports.length}`,
+      sessionId: parent.id,
+      userPrompt: combinedPrompt,
+      cwd,
+      useSandbox: this.defaultUseSandbox,
+      eventKind: "child_report" as const,
+      eventMeta: {
+        reports: reports.map((r) => ({
+          childSessionId: r.childSessionId,
+          botName: r.botName,
+          status: r.status,
+          summaryText: r.summaryText,
+          ...(r.batchId ? { batchId: r.batchId } : {}),
+        })),
+      },
+    };
+
+    const needsAsyncBrief =
+      this.hasContinuityBriefGenerator &&
+      this.orchestrator.assessRollover(parent.id).level === "hard_rollover";
+    if (needsAsyncBrief) {
+      this.childReportFlushInFlight.add(parent.id);
+      void this.submitTurnWithBriefRefreshAsync(submitParams)
+        .then(() => {
+          this.orchestrator.markPendingChildReportsConsumed(reportIds);
+        })
+        .catch((err) => {
+          this.recordChildWakeupError(parent.id, reports, err);
+        })
+        .finally(() => {
+          this.childReportFlushInFlight.delete(parent.id);
+        });
+      return;
+    }
+
     try {
-      this.submitTurnWithBriefRefresh({
-        callerId: "hub:child_wakeup",
-        requestId: `wake_${parent.id}_${reports[0]!.id}_${reports[reports.length - 1]!.id}_${reports.length}`,
-        sessionId: parent.id,
-        userPrompt: combinedPrompt,
-        cwd,
-        useSandbox: this.defaultUseSandbox,
-        eventKind: "child_report",
-        eventMeta: {
-          reports: reports.map((r) => ({
-            childSessionId: r.childSessionId,
-            botName: r.botName,
-            status: r.status,
-            summaryText: r.summaryText,
-            ...(r.batchId ? { batchId: r.batchId } : {}),
-          })),
-        },
-      });
+      this.submitTurnWithBriefRefresh(submitParams);
       // Mark reports consumed ONLY AFTER submitTurn succeeds
       this.orchestrator.markPendingChildReportsConsumed(reportIds);
     } catch (err) {
       // Leave pending_child_reports UNCONSUMED and record a visible error event + channel notification
-      const code =
-        err instanceof GuardrailError
-          ? err.code
-          : err instanceof Error && err.name
-            ? err.name
-            : "CHILD_WAKEUP_FAILED";
-      const errMsg = err instanceof Error ? err.message : String(err);
-      const message = `Failed to wake session with ${reports.length} queued child report(s): ${errMsg}`;
-
-      // Suppress back-to-back duplicate error records for the exact same failure (e.g. dual checkpoint unlock hooks)
-      const latestEvt = this.orchestrator.listSessionEvents(parent.id, { tail: 1 })[0];
-      const latestPayload = latestEvt?.payload as
-        | { source?: string; code?: string; reportIds?: unknown }
-        | undefined;
-      const isRecentDuplicate =
-        latestEvt?.kind === "error" &&
-        Date.now() - latestEvt.createdAt < 1_000 &&
-        latestPayload?.source === "child_wakeup" &&
-        latestPayload?.code === code &&
-        Array.isArray(latestPayload.reportIds) &&
-        latestPayload.reportIds.length === reportIds.length &&
-        latestPayload.reportIds.every((id, idx) => id === reportIds[idx]);
-
-      if (!isRecentDuplicate) {
-        this.orchestrator.recordSessionErrorEvent(parent.id, {
-          code,
-          message,
-          retryable: code === "ROOT_TOKEN_BUDGET_EXCEEDED",
-          meta: {
-            source: "child_wakeup",
-            pendingReportCount: reports.length,
-            reportIds,
-          },
-        });
-      }
+      this.recordChildWakeupError(parent.id, reports, err);
     }
   }
 
@@ -4057,7 +5982,7 @@ export class HubServer {
           const convKey = String(b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey);
           const threadKey = typeof b.meta.threadKey === "string" ? b.meta.threadKey : undefined;
           const channelMeta = this.extractBindingChannelMeta(b.meta);
-          const card = buildApprovalCard(convKey, req, threadKey);
+          const card = enrichApprovalCardMarkdown(buildApprovalCard(convKey, req, threadKey), req);
           this.orchestrator.enqueueChannelOutbound(evt.sessionId, b.channelId, evt.generation, {
             ...card,
             ...(channelMeta ? { channelMeta } : {}),
@@ -4204,7 +6129,7 @@ export class HubServer {
         sessionId = created.id;
         cwd = cwd ?? bot.homeDir;
       }
-      const receipt = this.submitTurnWithBriefRefresh({
+      const receipt = await this.submitTurnWithBriefRefreshAsync({
         callerId: `cron:${job.id}`,
         requestId: opts?.manual
           ? `${job.id}_manual_${randomUUID().slice(0, 8)}`
@@ -4543,7 +6468,7 @@ export class HubServer {
         }
 
         authedNodeId = reg.data.nodeId;
-        this.orchestrator.upsertNode({
+        const registeredNode = this.orchestrator.upsertNode({
           id: reg.data.nodeId,
           name: reg.data.name,
           platform: reg.data.platform,
@@ -4552,6 +6477,7 @@ export class HubServer {
           capabilities: reg.data.capabilities,
           allowedRoots: reg.data.allowedRoots,
           status: "online",
+          ...(reg.data.agentVersion ? { agentVersion: reg.data.agentVersion } : {}),
         });
 
         const reconcile = this.orchestrator.reconcileNodeRuns(reg.data.nodeId, reg.data.activeRuns);
@@ -4577,6 +6503,14 @@ export class HubServer {
           ws.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: { ok: true, reconcile } }));
         }
 
+        // [PR-C-6] Broadcast live node online status & telemetry to UI clients
+        this.broadcastNodeStatus(authedNodeId, "online", {
+          lastHeartbeat: registeredNode.lastHeartbeat,
+          cpuLoadPct: registeredNode.cpuLoadPct ?? null,
+          memoryUsedMb: registeredNode.memoryUsedMb ?? null,
+          agentVersion: registeredNode.agentVersion ?? null,
+        });
+
         // [BE-P1-2] Actively kill zombie runs on the reconnected node that Hub already cancelled/closed/superseded
         for (const stale of reconcile.staleRunsToCancel) {
           void this.callNodeRpc(
@@ -4592,8 +6526,12 @@ export class HubServer {
           ).catch(() => undefined);
         }
 
-        // [BE-NEW-P1-4] Revive recently dead-lettered control-lane effects (<=300s) before releasing backoff & draining
-        this.orchestrator.reviveRecentDeadControlEffects(authedNodeId, 300_000, now);
+        // [PR-A-P2] Revive recently dead-lettered control-lane effects (<=315s, covering NodeAgent 310s approval timeout)
+        this.orchestrator.reviveRecentDeadControlEffects(
+          authedNodeId,
+          DEFAULT_CONTROL_REVIVAL_WINDOW_MS,
+          now,
+        );
 
         // Immediately release backoff on queued control-lane outbox effects (node.cancel, policy.approval_resolve) for this node
         this.coreDb.db
@@ -4615,19 +6553,45 @@ export class HubServer {
           const hb = NodeHeartbeatParamsSchema.safeParse(frame.params);
           if (hb.success) {
             // Always record Hub-side monotonic wall clock so cross-machine clock skew never expires healthy nodes
-            this.orchestrator.touchNodeHeartbeat(authedNodeId);
+            const now = Date.now();
+            this.orchestrator.touchNodeHeartbeat(authedNodeId, now, {
+              ...(hb.data.cpuLoadPct !== undefined ? { cpuLoadPct: hb.data.cpuLoadPct } : {}),
+              ...(hb.data.memoryUsedMb !== undefined ? { memoryUsedMb: hb.data.memoryUsedMb } : {}),
+              ...(hb.data.agentVersion !== undefined ? { agentVersion: hb.data.agentVersion } : {}),
+            });
+            const updatedNode = this.orchestrator.getNode(authedNodeId);
+            this.broadcastNodeStatus(authedNodeId, "online", {
+              lastHeartbeat: updatedNode?.lastHeartbeat ?? now,
+              cpuLoadPct: updatedNode?.cpuLoadPct ?? null,
+              memoryUsedMb: updatedNode?.memoryUsedMb ?? null,
+              agentVersion: updatedNode?.agentVersion ?? null,
+            });
           }
           break;
         }
         case "session.event": {
           const push = SessionEventPushSchema.safeParse(frame.params);
           if (push.success) {
+            const ephem = this.ephemeralRunResolvers.get(push.data.runId);
+            if (ephem) {
+              if (push.data.event.type === "done") {
+                clearTimeout(ephem.timer);
+                this.ephemeralRunResolvers.delete(push.data.runId);
+                ephem.resolve(push.data.event.finalText);
+              } else if (push.data.event.type === "error") {
+                clearTimeout(ephem.timer);
+                this.ephemeralRunResolvers.delete(push.data.runId);
+                ephem.reject(new Error(push.data.event.message));
+              }
+              break;
+            }
             const worktreePath = (frame.params as { worktreePath?: string } | undefined)?.worktreePath;
+            const enrichedEvent = this.enrichIncomingTurnEvent(push.data.sessionId, push.data.event);
             this.orchestrator.ingestTurnEvent({
               sessionId: push.data.sessionId,
               runId: push.data.runId,
               generation: push.data.generation,
-              event: push.data.event,
+              event: enrichedEvent,
               worktreePath,
             });
           }
@@ -4636,7 +6600,7 @@ export class HubServer {
         case "policy.approval_request": {
           const req = ApprovalRequestSchema.safeParse(frame.params);
           if (req.success) {
-            this.orchestrator.recordApprovalRequest(req.data);
+            this.orchestrator.recordApprovalRequest(sanitizeApprovalRequestForPersistence(req.data));
           }
           break;
         }
@@ -4712,6 +6676,7 @@ export class HubServer {
       if (authedNodeId && this.nodes.get(authedNodeId)?.ws === ws) {
         this.nodes.delete(authedNodeId);
         this.orchestrator.markNodeOffline(authedNodeId);
+        this.broadcastNodeStatus(authedNodeId, "offline");
         this.rejectPendingRpcsForNode(authedNodeId, `Node ${authedNodeId} disconnected`);
       }
     });
@@ -5079,20 +7044,104 @@ export class HubServer {
     );
   }
 
-  private async fetchLatestUpdateManifest(force = false): Promise<CachedLatestUpdate & { cached: boolean }> {
+  public getUpdateCacheSize(): number {
+    return this.cachedLatestUpdates.size;
+  }
+
+  private async assertSafeUpdateEndpointUrl(rawUrl: string): Promise<string> {
+    const safeUrl = parseSafeUpdateEndpointUrl(rawUrl);
+    if (!safeUrl) {
+      throw new GuardrailError(
+        "INVALID_UPDATER_ENDPOINT",
+        "Updater endpoint URL must be a valid http(s) URL",
+      );
+    }
+    const parsed = new URL(safeUrl);
+    const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
+    if (isIP(hostname) === 0) {
+      let records: Array<{ address: string; family?: number }>;
+      try {
+        records = await this.updateDnsLookup(hostname);
+      } catch (err) {
+        // Offline / unresolvable DNS degrades to offline_or_unreachable instead of 400
+        throw new Error(
+          `Failed to resolve updater host "${hostname}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (records.length === 0) {
+        throw new Error(`Updater host "${hostname}" resolved to no IP addresses`);
+      }
+      for (const rec of records) {
+        if (isDisallowedUpdateIp(rec.address)) {
+          throw new GuardrailError(
+            "INVALID_UPDATER_ENDPOINT",
+            `Updater endpoint host "${hostname}" resolved to disallowed IP "${rec.address}" (SSRF protection)`,
+          );
+        }
+      }
+    }
+    return safeUrl;
+  }
+
+  private async fetchLatestUpdateManifest(
+    force = false,
+    overrideUrl?: string | null,
+  ): Promise<CachedLatestUpdate & { cached: boolean }> {
+    const targetUrl = overrideUrl?.trim() || this.updateManifestUrl;
     const now = Date.now();
-    if (!force && this.cachedLatestUpdate && now - this.cachedLatestUpdate.fetchedAt < UPDATE_CACHE_TTL_MS) {
-      return { ...this.cachedLatestUpdate, cached: true };
+    const cached = this.cachedLatestUpdates.get(targetUrl);
+    if (!force && cached && now - cached.fetchedAt < UPDATE_CACHE_TTL_MS) {
+      // Refresh LRU recency on hit
+      this.cachedLatestUpdates.delete(targetUrl);
+      this.cachedLatestUpdates.set(targetUrl, cached);
+      return { ...cached, cached: true };
     }
 
-    if (!this.inFlightUpdateFetch) {
-      this.inFlightUpdateFetch = (async () => {
-        const res = await fetch(this.updateManifestUrl, {
-          headers: { accept: "application/json" },
-          signal: AbortSignal.timeout(8_000),
-        });
-        if (!res.ok) {
-          throw new Error(`Updater manifest returned HTTP ${res.status}`);
+    let inFlight = this.inFlightUpdateFetches.get(targetUrl);
+    if (!inFlight) {
+      inFlight = (async () => {
+        const isExplicitConfiguredLoopback =
+          !overrideUrl?.trim() &&
+          this.configuredLoopbackUpdateUrl !== null &&
+          targetUrl === this.configuredLoopbackUpdateUrl;
+        let currentUrl = isExplicitConfiguredLoopback
+          ? targetUrl
+          : await this.assertSafeUpdateEndpointUrl(targetUrl);
+        let res: Response | null = null;
+        for (let hop = 0; hop <= UPDATE_MAX_REDIRECTS; hop += 1) {
+          res = await this.updateFetch(currentUrl, {
+            headers: { accept: "application/json" },
+            redirect: "manual",
+            signal: AbortSignal.timeout(8_000),
+          });
+          if (res.status >= 300 && res.status < 400) {
+            const location = res.headers.get("location")?.trim();
+            if (!location) {
+              throw new Error(
+                `Updater manifest returned redirect HTTP ${res.status} without Location header`,
+              );
+            }
+            if (hop >= UPDATE_MAX_REDIRECTS) {
+              throw new Error(
+                `Updater manifest exceeded maximum redirects (${UPDATE_MAX_REDIRECTS})`,
+              );
+            }
+            let nextUrl: string;
+            try {
+              nextUrl = new URL(location, currentUrl).toString();
+            } catch {
+              throw new GuardrailError(
+                "INVALID_UPDATER_ENDPOINT",
+                `Updater redirect Location "${location}" is not a valid URL`,
+              );
+            }
+            currentUrl = await this.assertSafeUpdateEndpointUrl(nextUrl);
+            continue;
+          }
+          break;
+        }
+        if (!res || !res.ok) {
+          throw new Error(`Updater manifest returned HTTP ${res?.status ?? "unknown"}`);
         }
         const raw = (await res.json()) as {
           version?: unknown;
@@ -5118,14 +7167,24 @@ export class HubServer {
               : DEFAULT_RELEASE_PAGE_URL,
           fetchedAt: Date.now(),
         };
-        this.cachedLatestUpdate = entry;
+        if (this.cachedLatestUpdates.has(targetUrl)) {
+          this.cachedLatestUpdates.delete(targetUrl);
+        } else {
+          while (this.cachedLatestUpdates.size >= UPDATE_CACHE_MAX_ENTRIES) {
+            const oldestKey = this.cachedLatestUpdates.keys().next().value;
+            if (oldestKey === undefined) break;
+            this.cachedLatestUpdates.delete(oldestKey);
+          }
+        }
+        this.cachedLatestUpdates.set(targetUrl, entry);
         return entry;
       })().finally(() => {
-        this.inFlightUpdateFetch = null;
+        this.inFlightUpdateFetches.delete(targetUrl);
       });
+      this.inFlightUpdateFetches.set(targetUrl, inFlight);
     }
 
-    const fresh = await this.inFlightUpdateFetch;
+    const fresh = await inFlight;
     return { ...fresh, cached: false };
   }
 
@@ -5346,6 +7405,115 @@ export class HubServer {
       const minted = this.issueNodeEnrollToken({ ttlMs, maxUses, note: body.note });
       return c.json({ ...minted, wsNodeUrl: this.wsNodeUrl }, 201);
     });
+    app.delete("/api/v1/nodes/:id", (c) => {
+      try {
+        const nodeId = c.req.param("id");
+        const existing = this.orchestrator.getNode(nodeId);
+        if (!existing) {
+          return c.json({ error: "NODE_NOT_FOUND", message: `Unknown node: ${nodeId}` }, 404);
+        }
+        if (this.isNodeConnected(nodeId)) {
+          return c.json(
+            {
+              error: "NODE_ONLINE",
+              message: `Cannot delete online node "${nodeId}"; disconnect it first`,
+            },
+            409,
+          );
+        }
+        const force = c.req.query("force") === "true" || c.req.query("force") === "1";
+        const pendingApprovalsBefore = this.orchestrator.listPendingApprovals(200);
+        const res = this.orchestrator.deleteNode(nodeId, { force });
+        if (!res.deleted) {
+          return c.json({ error: "NODE_NOT_FOUND", message: `Unknown node: ${nodeId}` }, 404);
+        }
+        const deletedSessionSet = new Set(res.deletedSessionIds);
+        const cancelledApprovals = pendingApprovalsBefore
+          .filter((a) => deletedSessionSet.has(a.sessionId))
+          .map((a) => a.approvalId);
+        for (const deletedId of res.deletedSessionIds) {
+          this.cleanupDeletedSessionMemory(deletedId);
+        }
+        this.wakeAffectedBatchParents(res.affectedBatchParents);
+        this.broadcastUi({
+          scope: "durable",
+          event: {
+            kind: "node_deleted",
+            payload: {
+              nodeId,
+              deletedSessionIds: res.deletedSessionIds,
+              deletedProjectIds: res.deletedProjectIds,
+              cancelledApprovals,
+            },
+            createdAt: Date.now(),
+          },
+        });
+        return c.json({
+          deleted: true,
+          nodeId,
+          deletedSessionIds: res.deletedSessionIds,
+          deletedProjectIds: res.deletedProjectIds,
+        });
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          const status =
+            err.code === "NODE_ONLINE" || err.code === "NODE_IN_USE"
+              ? 409
+              : err.code.endsWith("_NOT_FOUND")
+                ? 404
+                : 400;
+          return c.json({ error: err.code, message: err.message }, status);
+        }
+        throw err;
+      }
+    });
+    app.post("/api/v1/nodes/:id/dismiss-offline", (c) => {
+      try {
+        const nodeId = c.req.param("id");
+        if (this.isNodeConnected(nodeId)) {
+          return c.json(
+            {
+              error: "NODE_ONLINE",
+              message: `Node "${nodeId}" is currently online and cannot be dismissed as offline`,
+            },
+            409,
+          );
+        }
+        const dismissed = this.orchestrator.dismissOfflineNode(nodeId);
+        this.broadcastNodeStatus(nodeId, "offline", {
+          action: "dismiss_offline",
+          offlineDismissedAt: dismissed.dismissedAt,
+        });
+        this.broadcastUi({
+          scope: "durable",
+          event: {
+            kind: "inbox_updated",
+            payload: {
+              action: "dismiss_offline_node",
+              nodeId,
+              dismissedAt: dismissed.dismissedAt,
+            },
+            createdAt: Date.now(),
+          },
+        });
+        return c.json({
+          ok: true,
+          nodeId: dismissed.nodeId,
+          dismissedAt: dismissed.dismissedAt,
+        });
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          const status =
+            err.code === "NODE_ONLINE"
+              ? 409
+              : err.code === "NODE_NOT_FOUND"
+                ? 404
+                : 400;
+          return c.json({ error: err.code, message: err.message }, status);
+        }
+        throw err;
+      }
+    });
     app.get("/api/v1/bots", (c) => c.json({ bots: this.orchestrator.listBots() }));
 
     app.post("/api/v1/bots", async (c) => {
@@ -5455,8 +7623,8 @@ export class HubServer {
         ? (this.orchestrator.getBotByNameOrId(rawBotId)?.id ?? rawBotId)
         : undefined;
       const hasOpts = archived !== undefined || Boolean(workstreamId) || Boolean(botId);
-      return c.json({
-        sessions: this.orchestrator.listSessions(
+      const sessions = this.orchestrator
+        .listSessions(
           hasOpts
             ? {
                 ...(archived !== undefined ? { archived } : {}),
@@ -5464,8 +7632,37 @@ export class HubServer {
                 ...(botId ? { botId } : {}),
               }
             : undefined,
-        ),
-      });
+        )
+        .map((s) => this.mergeLiveSessionUsage(s));
+      return c.json({ sessions });
+    });
+
+    app.get("/api/v1/sessions/:id", (c) => {
+      const sessionId = c.req.param("id");
+      const session = this.orchestrator.getSession(sessionId);
+      if (!session) {
+        return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+      }
+      return c.json({ session: this.mergeLiveSessionUsage(session) });
+    });
+
+    app.get("/api/v1/sessions/:id/rollover-chain", (c) => {
+      try {
+        const sessionId = c.req.param("id");
+        return c.json(
+          this.redactRolloverChainContinuityBriefs(
+            this.orchestrator.getSessionRolloverChain(sessionId),
+          ),
+        );
+      } catch (err) {
+        if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
+          return c.json({ error: err.code, message: err.message }, 404);
+        }
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        throw err;
+      }
     });
 
     app.post("/api/v1/sessions", async (c) => {
@@ -5481,6 +7678,11 @@ export class HubServer {
           }
         }
         const session = this.orchestrator.createSession(body);
+        if (session.workstreamId) {
+          this.broadcastWorkstreamUpdate(session.workstreamId, "session_created", {
+            sessionId: session.id,
+          });
+        }
         return c.json({ session }, 201);
       } catch (err) {
         if (err instanceof GuardrailError) {
@@ -5500,10 +7702,14 @@ export class HubServer {
         if (raw.title !== undefined && raw.title !== null && typeof raw.title !== "string") {
           return c.json({ error: "INVALID_TITLE", message: "title must be a string or null" }, 400);
         }
+        const includeSubtree = raw.includeSubtree === true;
         const parsed = SessionUpdateInputSchema.parse(raw);
+        const existing = this.orchestrator.getSession(sessionId);
+        if (!existing) {
+          return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+        }
         if (parsed.workstreamId) {
-          const existing = this.orchestrator.getSession(sessionId);
-          if (existing && parsed.workstreamId !== existing.workstreamId) {
+          if (parsed.workstreamId !== existing.workstreamId) {
             const ws = this.orchestrator.getWorkstream(parsed.workstreamId);
             if (ws && ws.status === "archived") {
               return c.json(
@@ -5513,14 +7719,47 @@ export class HubServer {
             }
           }
         }
-        const session = this.orchestrator.updateSession(sessionId, parsed);
+
+        let updatedSessionIds: string[] | undefined;
+        let session: SessionRecord | null;
+        if (parsed.workstreamId !== undefined && includeSubtree) {
+          const bindRes = this.orchestrator.bindSessionToWorkstream(
+            sessionId,
+            parsed.workstreamId ?? null,
+            { includeSubtree: true },
+          );
+          updatedSessionIds = bindRes.updatedSessionIds;
+          const { workstreamId: _ignoredWsId, ...restPatch } = parsed;
+          session =
+            Object.keys(restPatch).length > 0
+              ? this.orchestrator.updateSession(sessionId, restPatch)
+              : this.orchestrator.getSession(sessionId);
+        } else {
+          session = this.orchestrator.updateSession(sessionId, parsed);
+        }
         if (!session) {
           return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
         }
-        return c.json({ session });
+        if (parsed.workstreamId !== undefined && existing.workstreamId !== session.workstreamId) {
+          if (existing.workstreamId) {
+            this.broadcastWorkstreamUpdate(existing.workstreamId, "sessions_bound", {
+              updatedSessionIds: updatedSessionIds ?? [sessionId],
+            });
+          }
+          if (session.workstreamId) {
+            this.broadcastWorkstreamUpdate(session.workstreamId, "sessions_bound", {
+              updatedSessionIds: updatedSessionIds ?? [sessionId],
+            });
+          }
+        }
+        return c.json({
+          session,
+          ...(updatedSessionIds ? { updatedSessionIds } : {}),
+        });
       } catch (err) {
         if (err instanceof GuardrailError) {
-          return c.json({ error: err.code, message: err.message }, 400);
+          const status = err.code.endsWith("_NOT_FOUND") ? 404 : 400;
+          return c.json({ error: err.code, message: err.message }, status);
         }
         if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
           return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
@@ -5532,6 +7771,7 @@ export class HubServer {
     app.delete("/api/v1/sessions/:id", (c) => {
       const sessionId = c.req.param("id");
       const existing = this.orchestrator.getSession(sessionId);
+      const pendingApprovalsBefore = this.orchestrator.listPendingApprovals(200);
       const active = this.orchestrator.getActiveRun(sessionId);
       const cancelNodeId = active?.nodeId ?? existing?.nodeId;
       if (cancelNodeId && this.isNodeConnected(cancelNodeId)) {
@@ -5551,28 +7791,80 @@ export class HubServer {
       if (!res.deleted) {
         return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
       }
+      const deletedSet = new Set(res.deletedSessionIds);
+      const cancelledApprovals = pendingApprovalsBefore
+        .filter((a) => deletedSet.has(a.sessionId))
+        .map((a) => a.approvalId);
       for (const deletedId of res.deletedSessionIds) {
         this.cleanupDeletedSessionMemory(deletedId);
       }
       this.wakeAffectedBatchParents(res.affectedBatchParents);
-      return c.json(res);
+      const now = Date.now();
+      this.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "session_deleted",
+          sessionId,
+          payload: {
+            sessionId,
+            deletedSessionIds: res.deletedSessionIds,
+            cancelledApprovals,
+          },
+          createdAt: now,
+        },
+      });
+      if (cancelledApprovals.length > 0) {
+        this.broadcastUi({
+          scope: "durable",
+          event: {
+            kind: "approvals_updated",
+            sessionId,
+            payload: {
+              reason: "session_deleted",
+              sessionId,
+              cancelledApprovals,
+            },
+            createdAt: now,
+          },
+        });
+      }
+      if (existing?.workstreamId) {
+        this.broadcastWorkstreamUpdate(existing.workstreamId, "session_deleted", {
+          sessionId,
+          deletedSessionIds: res.deletedSessionIds,
+        });
+      }
+      return c.json({ ...res, cancelledApprovals });
     });
 
     app.post("/api/v1/sessions/:id/turns", async (c) => {
       try {
         const sessionId = c.req.param("id");
-        const body = (await c.req.json()) as {
-          userPrompt: string;
-          cwd?: string;
-          systemPrompt?: string;
-          systemContextUpdate?: string;
-          allowNewRootOnBudgetExceeded?: boolean;
-          permissionLevel?: "L0" | "L1" | "L2";
-          acpPermissionPolicy?: AcpPermissionPolicy;
-          artifacts?: unknown[];
-          mcpServers?: McpServerConfig[];
-          useSandbox?: boolean;
-        };
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = SubmitTurnRequestSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const body = parsed.data;
         const callerId = c.req.header("x-caller-id") ?? "http";
         const requestId = c.req.header("idempotency-key") ?? randomUUID();
         const reqBaseUrl = this.resolveRequestBaseUrl({
@@ -5580,16 +7872,8 @@ export class HubServer {
           xForwardedProto: c.req.header("x-forwarded-proto"),
         });
         const resolvedArtifacts = this.resolveTurnArtifacts(body.artifacts, reqBaseUrl);
-        const validatedMcpServers =
-          Array.isArray(body.mcpServers) && body.mcpServers.length > 0
-            ? body.mcpServers.map((srv) => McpServerConfigSchema.parse(srv))
-            : undefined;
-        const validatedAcpPolicy =
-          body.acpPermissionPolicy !== undefined
-            ? AcpPermissionPolicySchema.parse(body.acpPermissionPolicy)
-            : undefined;
 
-        const receipt = this.submitTurnWithBriefRefresh({
+        const receipt = await this.submitTurnWithBriefRefreshAsync({
           callerId,
           requestId,
           sessionId,
@@ -5604,11 +7888,15 @@ export class HubServer {
             : {}),
           artifacts: resolvedArtifacts,
           permissionLevel: body.permissionLevel,
-          acpPermissionPolicy: validatedAcpPolicy,
-          mcpServers: validatedMcpServers,
+          acpPermissionPolicy: body.acpPermissionPolicy,
+          mcpServers:
+            body.mcpServers && body.mcpServers.length > 0 ? body.mcpServers : undefined,
           useSandbox: body.useSandbox ?? this.defaultUseSandbox,
         });
-        return c.json(receipt, 202);
+        const safeReceipt = receipt.continuityBrief
+          ? { ...receipt, continuityBrief: redactSecrets(receipt.continuityBrief) }
+          : receipt;
+        return c.json(safeReceipt, 202);
       } catch (err) {
         if (err instanceof IdempotencyConflictError) {
           return c.json({ error: "IDEMPOTENCY_CONFLICT", message: err.message }, 409);
@@ -5616,8 +7904,8 @@ export class HubServer {
         if (err instanceof GuardrailError) {
           return c.json({ error: err.code, message: err.message }, 400);
         }
-        if (err instanceof Error && err.name === "ZodError") {
-          return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+        if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+          return c.json({ error: "INVALID_REQUEST", message: err.message }, 400);
         }
         throw err;
       }
@@ -5696,21 +7984,74 @@ export class HubServer {
       const sessionId = c.req.param("id");
       const rawLimit = c.req.query("limit");
       const rawAfterSeq = c.req.query("afterSeq");
+      const rawBeforeSeq = c.req.query("beforeSeq");
       const rawTail = c.req.query("tail");
       const includeSuperseded =
         c.req.query("includeSuperseded") === "1" || c.req.query("includeSuperseded") === "true";
       const limit = rawLimit !== undefined ? Number(rawLimit) : undefined;
       const afterSeq = rawAfterSeq !== undefined ? Number(rawAfterSeq) : undefined;
+      const beforeSeq = rawBeforeSeq !== undefined ? Number(rawBeforeSeq) : undefined;
       const tail = rawTail !== undefined ? Number(rawTail) : undefined;
-      return c.json({
-        session: this.orchestrator.getSession(sessionId),
-        events: this.orchestrator.listSessionEvents(sessionId, {
-          ...(limit !== undefined && Number.isFinite(limit) ? { limit } : {}),
-          ...(afterSeq !== undefined && Number.isFinite(afterSeq) ? { afterSeq } : {}),
-          ...(tail !== undefined && Number.isFinite(tail) ? { tail } : {}),
-          ...(includeSuperseded ? { includeSuperseded: true } : {}),
-        }),
+      if (
+        rawBeforeSeq !== undefined &&
+        (beforeSeq === undefined || !Number.isFinite(beforeSeq) || !Number.isInteger(beforeSeq) || beforeSeq < 0)
+      ) {
+        return c.json(
+          { error: "VALIDATION_ERROR", message: "beforeSeq must be a non-negative integer" },
+          400,
+        );
+      }
+      const events = this.orchestrator.listSessionEvents(sessionId, {
+        ...(limit !== undefined && Number.isFinite(limit) ? { limit } : {}),
+        ...(afterSeq !== undefined && Number.isFinite(afterSeq) ? { afterSeq } : {}),
+        ...(beforeSeq !== undefined && Number.isFinite(beforeSeq) ? { beforeSeq } : {}),
+        ...(tail !== undefined && Number.isFinite(tail) ? { tail } : {}),
+        ...(includeSuperseded ? { includeSuperseded: true } : {}),
       });
+      const earliestSeq = events.length > 0 ? events[0]!.seq : undefined;
+      const hasMore =
+        earliestSeq !== undefined
+          ? this.orchestrator.countSessionEventsBefore(sessionId, earliestSeq, {
+              includeSuperseded,
+            }) > 0
+          : false;
+      const rawSession = this.orchestrator.getSession(sessionId);
+      const safeSession = rawSession ? this.redactSessionContinuityBrief(rawSession) : null;
+      const safeEvents = events.map((ev) => {
+        if (
+          ev.kind === "session_rolled_over" &&
+          ev.payload &&
+          typeof ev.payload === "object" &&
+          !Array.isArray(ev.payload) &&
+          typeof (ev.payload as { continuityBrief?: unknown }).continuityBrief === "string"
+        ) {
+          const p = ev.payload as Record<string, unknown>;
+          return {
+            ...ev,
+            payload: {
+              ...p,
+              continuityBrief: redactSecrets(String(p.continuityBrief)),
+            },
+          };
+        }
+        return ev;
+      });
+      return c.json({
+        session: safeSession,
+        events: safeEvents,
+        hasMore,
+      });
+    });
+
+    app.get("/api/v1/approvals", (c) => {
+      const rawLimit = c.req.query("limit");
+      const parsedLimit = rawLimit !== undefined ? Number(rawLimit) : 50;
+      const limit =
+        Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(200, Math.trunc(parsedLimit)) : 50;
+      const sessionId = c.req.query("sessionId")?.trim() || undefined;
+      const all = this.orchestrator.listPendingApprovals(limit);
+      const approvals = sessionId ? all.filter((a) => a.sessionId === sessionId) : all;
+      return c.json({ approvals });
     });
 
     app.post("/api/v1/approvals/:approvalId/resolve", async (c) => {
@@ -5887,51 +8228,139 @@ export class HubServer {
       }
     });
 
-    // Unified "Needs You" Inbox (L2 approvals + knowledge drafts + offline nodes + failed jobs)
-    app.get("/api/v1/inbox", (c) => {
-      const pendingApprovals = this.orchestrator.listPendingApprovals(50);
+    // Unified "Needs You" Inbox (L2 approvals + knowledge drafts + offline nodes + non-dismissed failed jobs)
+    const buildInboxPayload = () => {
+      const pendingApprovals = this.orchestrator.listPendingApprovals(100);
       const pendingDrafts = this.orchestrator
         .listSkillDrafts("proposed")
         .map((d) => this.enrichDraftWithSourceBot(d));
-      const offlineNodes = this.orchestrator.listNodes().filter((n) => n.status !== "online");
-      const failedJobs = this.orchestrator.listRecentFailedJobs(15);
-      return c.json({
+      const offlineNodes = this.orchestrator.listOfflineNodesForInbox();
+      const failedJobs = this.orchestrator.listActiveFailedJobs(200);
+      return {
         generatedAt: Date.now(),
         pendingApprovals,
         pendingDrafts,
         offlineNodes,
         failedJobs,
-        totalCount: pendingApprovals.length + pendingDrafts.length + offlineNodes.length,
-      });
-    });
+        totalCount:
+          pendingApprovals.length +
+          pendingDrafts.length +
+          offlineNodes.length +
+          failedJobs.length,
+      };
+    };
 
-    app.get("/api/v1/drafts", (c) => {
-      const status = c.req.query("status") as SkillDraft["status"] | undefined;
-      return c.json({
-        drafts: this.orchestrator
-          .listSkillDrafts(status)
-          .map((d) => this.enrichDraftWithSourceBot(d)),
-      });
-    });
+    app.get("/api/v1/inbox", (c) => c.json(buildInboxPayload()));
+    app.get("/api/v1/needs-you", (c) => c.json(buildInboxPayload()));
 
-    app.post("/api/v1/drafts", async (c) => {
+    app.post("/api/v1/jobs/dismiss-failed", async (c) => {
       try {
-        const body = (await c.req.json()) as {
-          kind: SkillDraft["kind"];
-          sourceSession: string;
-          title: string;
-          contentMd: string;
-        };
-        assertNoSecrets(body.contentMd);
-        const draft = this.orchestrator.createSkillDraft(body);
-        return c.json({ draft: this.enrichDraftWithSourceBot(draft) }, 201);
+        const raw = (await c.req.json().catch(() => ({}))) as unknown;
+        const parsed = DismissFailedJobsBodySchema.parse(raw ?? {});
+        const dismissedCount = this.orchestrator.dismissFailedJobs(parsed.jobIds);
+        this.broadcastUi({
+          scope: "durable",
+          event: {
+            kind: "jobs_updated",
+            payload: {
+              action: "dismiss_failed",
+              dismissedCount,
+              ...(parsed.jobIds ? { jobIds: parsed.jobIds } : {}),
+            },
+            createdAt: Date.now(),
+          },
+        });
+        return c.json({ ok: true, dismissedCount });
       } catch (err) {
-        if (err instanceof KnowledgeGuardError) {
-          return c.json({ error: err.code, message: err.message }, 400);
+        if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+          return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
         }
         throw err;
       }
     });
+
+    app.post("/api/v1/jobs/:id/dismiss", (c) => {
+      const jobId = c.req.param("id");
+      const dismissed = this.orchestrator.dismissJob(jobId);
+      if (!dismissed) {
+        return c.json({ error: "JOB_NOT_FOUND", message: `Unknown job: ${jobId}` }, 404);
+      }
+      this.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "jobs_updated",
+          payload: { action: "dismiss", jobId },
+          createdAt: Date.now(),
+        },
+      });
+      return c.json({ ok: true, jobId, dismissed: true });
+    });
+
+    const listDraftsHandler = (status?: SkillDraft["status"]) => ({
+      drafts: this.orchestrator
+        .listSkillDrafts(status)
+        .map((d) => this.enrichDraftWithSourceBot(d)),
+    });
+
+    app.get("/api/v1/drafts", (c) => {
+      const status = c.req.query("status") as SkillDraft["status"] | undefined;
+      return c.json(listDraftsHandler(status));
+    });
+    app.get("/api/v1/knowledge/drafts", (c) => {
+      const status = c.req.query("status") as SkillDraft["status"] | undefined;
+      return c.json(listDraftsHandler(status));
+    });
+
+    const createDraftFromBody = (raw: Record<string, unknown>) => {
+      const kind: SkillDraft["kind"] =
+        raw.kind === "invariant" || raw.kind === "bot_blueprint" ? raw.kind : "skill";
+      const title = typeof raw.title === "string" ? raw.title.trim() : "";
+      const contentMd = typeof raw.contentMd === "string" ? raw.contentMd : "";
+      if (!title || !contentMd.trim()) {
+        throw new GuardrailError("VALIDATION_ERROR", "title and contentMd are required");
+      }
+      assertNoSecrets(title);
+      assertNoSecrets(contentMd);
+      const sourceSession =
+        typeof raw.sourceSession === "string" && raw.sourceSession.trim()
+          ? raw.sourceSession.trim()
+          : typeof raw.sourceSessionId === "string" && raw.sourceSessionId.trim()
+            ? raw.sourceSessionId.trim()
+            : "workstream";
+      const draft = this.orchestrator.createSkillDraft({
+        kind,
+        sourceSession,
+        title,
+        contentMd,
+      });
+      this.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "draft_proposed",
+          payload: { draftId: draft.id, title: draft.title },
+          createdAt: Date.now(),
+        },
+      });
+      return this.enrichDraftWithSourceBot(draft);
+    };
+
+    for (const draftPath of ["/api/v1/drafts", "/api/v1/knowledge/drafts"] as const) {
+      app.post(draftPath, async (c) => {
+        try {
+          const raw = (await c.req.json()) as Record<string, unknown>;
+          const draft = createDraftFromBody(raw);
+          return c.json({ draft }, 201);
+        } catch (err) {
+          if (err instanceof KnowledgeGuardError || err instanceof GuardrailError) {
+            return c.json({ error: err.code, message: err.message }, 400);
+          }
+          if (err instanceof SyntaxError) {
+            return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+          }
+          throw err;
+        }
+      });
+    }
 
     app.post("/api/v1/drafts/:id/review", async (c) => {
       const draftId = c.req.param("id");
@@ -6035,16 +8464,38 @@ export class HubServer {
 
     app.get("/api/v1/updates/latest", async (c) => {
       const force = c.req.query("force") === "1" || c.req.query("force") === "true";
+      let endpointUrl: string | null = null;
       try {
-        const latest = await this.fetchLatestUpdateManifest(force);
-        return c.json(latest);
+        endpointUrl = parseSafeUpdateEndpointUrl(c.req.query("endpoint"));
       } catch (err) {
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        throw err;
+      }
+      try {
+        const latest = await this.fetchLatestUpdateManifest(force, endpointUrl);
+        return c.json({
+          ...latest,
+          available: compareSemver(latest.version, HUB_VERSION) > 0,
+          checkFailed: false,
+          currentVersion: HUB_VERSION,
+          latestVersion: latest.version,
+        });
+      } catch (err) {
+        if (err instanceof GuardrailError && err.code === "INVALID_UPDATER_ENDPOINT") {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
         return c.json(
           {
-            error: "UPDATE_CHECK_FAILED",
+            available: false,
+            checkFailed: true,
+            reason: "offline_or_unreachable",
+            currentVersion: HUB_VERSION,
+            latestVersion: null,
             message: err instanceof Error ? err.message : String(err),
           },
-          502,
+          200,
         );
       }
     });
@@ -6184,9 +8635,49 @@ export class HubServer {
       });
     });
 
-    // ---------- Phase 3: Native Observatory ----------
+    // ---------- Phase 3 & v0.7.2: Native Observatory & Full-Tree Task Traces ----------
 
-    app.get("/api/v1/observatory", (c) => c.json(this.orchestrator.getObservatoryOverview()));
+    app.get("/api/v1/traces/:rootSessionId", (c) => {
+      try {
+        const rootSessionId = c.req.param("rootSessionId");
+        return c.json(
+          this.redactTaskTraceContinuityBriefs(this.orchestrator.getTaskTrace(rootSessionId)),
+        );
+      } catch (err) {
+        if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
+          return c.json({ error: err.code, message: err.message }, 404);
+        }
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        throw err;
+      }
+    });
+
+    app.get("/api/v1/observatory", (c) => {
+      try {
+        const { range, rangeHours } = parseObservatoryQuery(
+          c.req.query("range"),
+          c.req.query("rangeHours"),
+        );
+        const rawBotId = c.req.query("botId")?.trim() || undefined;
+        const botId = rawBotId
+          ? (this.orchestrator.getBotByNameOrId(rawBotId)?.id ?? rawBotId)
+          : undefined;
+        return c.json(
+          this.orchestrator.getObservatoryOverview({
+            ...(range ? { range } : {}),
+            ...(rangeHours !== undefined ? { rangeHours } : {}),
+            ...(botId ? { botId } : {}),
+          }),
+        );
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        throw err;
+      }
+    });
 
     app.post("/api/v1/observatory/compact", async (c) => {
       const body = (await c.req.json().catch(() => ({}))) as { olderThanDays?: number };
@@ -6219,42 +8710,73 @@ export class HubServer {
     });
 
     app.get("/api/v1/sessions/:id/diff", async (c) => {
-      const sessionId = c.req.param("id");
-      const sess = this.orchestrator.getSession(sessionId);
-      if (!sess) return c.json({ error: "SESSION_NOT_FOUND" }, 404);
-      const worktreePath = c.req.query("worktreePath") || sess.worktreePath || "";
-      const modeParam = c.req.query("mode");
-      const baseParam = c.req.query("base") ?? undefined;
-      const fromRef = c.req.query("from") ?? "";
-      const toRef = c.req.query("to") ?? "";
-      if (!worktreePath) {
-        return c.json({ error: "MISSING_DIFF_PARAMS" }, 400);
-      }
-      if (modeParam || toRef === "WORKING_TREE") {
-        const mode = modeParam
-          ? WorktreeLiveDiffModeSchema.parse(modeParam)
-          : fromRef && fromRef !== "HEAD"
-            ? "vs_base"
-            : "working_tree";
-        const baseRef = baseParam || (mode === "vs_base" && fromRef ? fromRef : undefined);
+      try {
+        const sessionId = c.req.param("id");
+        const sess = this.orchestrator.getSession(sessionId);
+        if (!sess) return c.json({ error: "SESSION_NOT_FOUND" }, 404);
+        const worktreePath = (c.req.query("worktreePath") || sess.worktreePath || "").trim();
+        const modeParam = c.req.query("mode");
+        const baseParam = c.req.query("base") ?? c.req.query("baseRef") ?? undefined;
+        const fromRef = c.req.query("from") ?? "";
+        const toRef = c.req.query("to") ?? "";
+        if (!worktreePath) {
+          return c.json({ error: "MISSING_DIFF_PARAMS" }, 400);
+        }
+        const node = this.orchestrator.getNode(sess.nodeId);
+        if (node) {
+          if (
+            !isPathPlatformCompatible(node.platform, worktreePath) ||
+            (node.allowedRoots.length > 0 &&
+              !isUnderRemoteRoot(node.platform, worktreePath, node.allowedRoots))
+          ) {
+            return c.json(
+              {
+                error: "PATH_OUTSIDE_ALLOWED_ROOTS",
+                message: `Worktree path "${worktreePath}" is outside allowedRoots for node "${node.id}".`,
+              },
+              400,
+            );
+          }
+        }
+        if (modeParam || toRef === "WORKING_TREE") {
+          const mode = modeParam
+            ? WorktreeLiveDiffModeSchema.parse(modeParam)
+            : fromRef && fromRef !== "HEAD"
+              ? "vs_base"
+              : "working_tree";
+          const rawBaseRef = baseParam || (mode === "vs_base" && fromRef ? fromRef : undefined);
+          const baseRef =
+            rawBaseRef !== undefined && rawBaseRef !== ""
+              ? assertSafeGitRef(rawBaseRef, "baseRef")
+              : undefined;
+          const res = await this.callNodeRpc<WorktreeLiveDiffResult>(
+            sess.nodeId,
+            "worktree.live_diff",
+            { worktreePath, mode, ...(baseRef ? { baseRef } : {}) },
+            { priority: "normal", timeoutMs: 20_000 },
+          );
+          return c.json({
+            ...res,
+            ...(res.mergeBaseOid !== undefined ? { mergeBaseOid: res.mergeBaseOid } : {}),
+          });
+        }
+        if (!fromRef || !toRef) {
+          return c.json({ error: "MISSING_DIFF_PARAMS" }, 400);
+        }
+        const safeFromRef = assertSafeGitRef(fromRef, "fromRef");
+        const safeToRef = assertSafeGitRef(toRef, "toRef");
         const res = await this.callNodeRpc(
           sess.nodeId,
-          "worktree.live_diff",
-          { worktreePath, mode, ...(baseRef ? { baseRef } : {}) },
-          { priority: "normal", timeoutMs: 20_000 },
+          "worktree.diff",
+          { worktreePath, fromRef: safeFromRef, toRef: safeToRef },
+          { priority: "normal", timeoutMs: 15_000 },
         );
         return c.json(res);
+      } catch (err) {
+        const mapped = classifyNodeFsRpcError(err, { notFoundCode: "INVALID_WORKTREE_PATH" });
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
       }
-      if (!fromRef || !toRef) {
-        return c.json({ error: "MISSING_DIFF_PARAMS" }, 400);
-      }
-      const res = await this.callNodeRpc(
-        sess.nodeId,
-        "worktree.diff",
-        { worktreePath, fromRef, toRef },
-        { priority: "normal", timeoutMs: 15_000 },
-      );
-      return c.json(res);
     });
 
     app.post("/api/v1/sessions/:id/rollback", async (c) => {
@@ -6535,6 +9057,7 @@ export class HubServer {
           assertNoSecrets(tag);
         }
         const workstream = this.orchestrator.createWorkstream(parsed);
+        this.broadcastWorkstreamUpdate(workstream.id, "created");
         return c.json({ workstream }, 201);
       } catch (err) {
         const mapped = mapWorkstreamRouteError(err);
@@ -6569,9 +9092,26 @@ export class HubServer {
       return c.json({
         workstream,
         docs: this.orchestrator.listWorkstreamDocs(id),
-        sessions: this.orchestrator.listSessionsByWorkstream(id),
+        sessions: this.orchestrator
+          .listSessionsByWorkstream(id)
+          .map((s) => this.mergeLiveSessionUsage(s)),
         worktrees: this.orchestrator.listWorktrees({ workstreamId: id }),
       });
+    });
+
+    app.get("/api/v1/workstreams/:id/trace", (c) => {
+      try {
+        const id = c.req.param("id");
+        return c.json(this.redactTaskTraceContinuityBriefs(this.orchestrator.getWorkstreamTrace(id)));
+      } catch (err) {
+        if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
+          return c.json({ error: err.code, message: err.message }, 404);
+        }
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        throw err;
+      }
     });
 
     app.patch("/api/v1/workstreams/:id", async (c) => {
@@ -6597,6 +9137,7 @@ export class HubServer {
         if (!workstream) {
           return c.json({ error: "WORKSTREAM_NOT_FOUND", message: `Unknown workstream: ${id}` }, 404);
         }
+        this.broadcastWorkstreamUpdate(id, "updated");
         return c.json({ workstream });
       } catch (err) {
         const mapped = mapWorkstreamRouteError(err);
@@ -6614,6 +9155,7 @@ export class HubServer {
           404,
         );
       }
+      this.broadcastWorkstreamUpdate(id, "deleted");
       return c.json({ deleted: true });
     });
 
@@ -6658,7 +9200,13 @@ export class HubServer {
         const body = WorkstreamDocUpsertInputSchema.parse(await c.req.json());
         assertNoSecrets(body.title);
         assertNoSecrets(body.contentMd);
-        const doc = this.orchestrator.upsertWorkstreamDoc(id, slug, body);
+        const existingDoc = this.orchestrator.getWorkstreamDoc(id, slug);
+        const doc = this.orchestrator.upsertWorkstreamDoc(id, slug, {
+          ...body,
+          authorBotId:
+            body.authorBotId !== undefined ? body.authorBotId : (existingDoc?.authorBotId ?? null),
+        });
+        this.broadcastWorkstreamUpdate(id, "doc_written", { slug });
         return c.json({ doc });
       } catch (err) {
         const mapped = mapWorkstreamRouteError(err);
@@ -6688,8 +9236,44 @@ export class HubServer {
             404,
           );
         }
+        this.broadcastWorkstreamUpdate(id, "doc_deleted", { slug });
         return c.json({ deleted: true });
       } catch (err) {
+        const mapped = mapWorkstreamRouteError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/workstreams/:id/sessions/bind", async (c) => {
+      try {
+        const id = c.req.param("id");
+        const workstream = this.orchestrator.getWorkstream(id);
+        if (!workstream) {
+          return c.json({ error: "WORKSTREAM_NOT_FOUND", message: `Unknown workstream: ${id}` }, 404);
+        }
+        if (workstream.status === "archived") {
+          return c.json(
+            { error: "WORKSTREAM_ARCHIVED", message: `Workstream "${workstream.title}" is archived` },
+            400,
+          );
+        }
+        const parsed = WorkstreamBindSessionBodySchema.parse(await c.req.json());
+        const bindRes = this.orchestrator.bindSessionToWorkstream(parsed.sessionId, id, {
+          includeSubtree: Boolean(parsed.includeSubtree),
+        });
+        this.broadcastWorkstreamUpdate(id, "sessions_bound", {
+          updatedSessionIds: bindRes.updatedSessionIds,
+        });
+        return c.json({
+          workstreamId: id,
+          updatedSessionIds: bindRes.updatedSessionIds,
+          session: this.orchestrator.getSession(parsed.sessionId),
+        });
+      } catch (err) {
+        if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
+          return c.json({ error: err.code, message: err.message }, 404);
+        }
         const mapped = mapWorkstreamRouteError(err);
         if (mapped) return c.json(mapped.body, mapped.status);
         throw err;
@@ -6772,6 +9356,9 @@ export class HubServer {
                 : `${project.name} · ${provisioned.branchName}`),
             source: parsed.source ?? "desktop",
           });
+          this.broadcastWorkstreamUpdate(workstream.id, "session_created", {
+            sessionId: session.id,
+          });
           return c.json(
             {
               session,
@@ -6798,12 +9385,50 @@ export class HubServer {
               : `${workstream.title} · ${resolvedBot.name}`),
           source: parsed.source ?? "desktop",
         });
+        this.broadcastWorkstreamUpdate(workstream.id, "session_created", {
+          sessionId: session.id,
+        });
         return c.json({ session, workstream }, 201);
       } catch (err) {
         const mapped = mapWorkstreamRouteError(err);
         if (mapped) return c.json(mapped.body, mapped.status);
         throw err;
       }
+    });
+
+    app.post("/api/v1/workstreams/:id/generate-closure-summary", async (c) => {
+      const id = c.req.param("id");
+      const workstream = this.orchestrator.getWorkstream(id);
+      if (!workstream) {
+        return c.json({ error: "WORKSTREAM_NOT_FOUND", message: `Unknown workstream: ${id}` }, 404);
+      }
+      const body = (await c.req.json().catch(() => ({}))) as { mode?: string };
+      const mode = body.mode === "bot" ? "bot" : "deterministic";
+      const report = this.buildWorkstreamClosureReport(workstream);
+      if (mode === "deterministic") {
+        return c.json({
+          workstreamId: workstream.id,
+          mode: "deterministic",
+          usedBotCoordinator: false,
+          fallbackReason: null,
+          closureSummary: report.closureSummary,
+          suggestedDrafts: report.suggestedDrafts,
+          sources: report.sources,
+          generatedAt: Date.now(),
+        });
+      }
+      const synthesized = await this.runCoordinatorClosureSynthesis(workstream, report);
+      return c.json({
+        workstreamId: workstream.id,
+        mode: "bot",
+        usedBotCoordinator: synthesized.usedBotCoordinator,
+        fallbackReason: synthesized.fallbackReason,
+        ...(synthesized.note ? { note: synthesized.note } : {}),
+        closureSummary: synthesized.closureSummary,
+        suggestedDrafts: report.suggestedDrafts,
+        sources: report.sources,
+        generatedAt: Date.now(),
+      });
     });
 
     app.get("/api/v1/workstreams/:id/archive-preview", async (c) => {
@@ -6971,6 +9596,9 @@ export class HubServer {
         }
 
         this.wakeAffectedBatchParents(archiveAffectedBatchParents);
+        this.broadcastWorkstreamUpdate(id, "archived", {
+          archivedSessionIds: archived.archivedSessionIds,
+        });
 
         return c.json({
           workstream: archived.workstream,
@@ -6999,6 +9627,9 @@ export class HubServer {
         for (const wt of this.orchestrator.listWorktrees({ workstreamId: id, status: "archived" })) {
           this.orchestrator.markWorktreeStatus(wt.id, "active");
         }
+        this.broadcastWorkstreamUpdate(id, "reopened", {
+          restoredSessionIds: reopened.restoredSessionIds,
+        });
         return c.json(reopened);
       } catch (err) {
         const mapped = mapWorkstreamRouteError(err);
@@ -7054,23 +9685,159 @@ export class HubServer {
     app.get("/api/v1/nodes/:nodeId/worktrees/live-diff", async (c) => {
       try {
         const nodeId = c.req.param("nodeId");
+        const node = this.orchestrator.getNode(nodeId);
+        if (!node) {
+          return c.json({ error: "NODE_NOT_FOUND", message: `Unknown node: ${nodeId}` }, 404);
+        }
         const worktreePath = c.req.query("worktreePath")?.trim() ?? "";
         if (!worktreePath) {
           return c.json({ error: "MISSING_WORKTREE_PATH", message: "worktreePath query parameter is required" }, 400);
         }
+        if (
+          !isPathPlatformCompatible(node.platform, worktreePath) ||
+          (node.allowedRoots.length > 0 &&
+            !isUnderRemoteRoot(node.platform, worktreePath, node.allowedRoots))
+        ) {
+          return c.json(
+            {
+              error: "PATH_OUTSIDE_ALLOWED_ROOTS",
+              message: `Worktree path "${worktreePath}" is outside allowedRoots for node "${node.id}".`,
+            },
+            400,
+          );
+        }
         const mode = WorktreeLiveDiffModeSchema.parse(c.req.query("mode") ?? "working_tree");
-        const baseRef = c.req.query("base")?.trim() || undefined;
-        const res = await this.callNodeRpc(
+        const rawBase = c.req.query("base") ?? c.req.query("baseRef");
+        const baseRef =
+          rawBase !== undefined && rawBase !== ""
+            ? assertSafeGitRef(rawBase, "baseRef")
+            : undefined;
+        const res = await this.callNodeRpc<WorktreeLiveDiffResult>(
           nodeId,
           "worktree.live_diff",
           { worktreePath, mode, ...(baseRef ? { baseRef } : {}) },
           { priority: "normal", timeoutMs: 20_000 },
         );
+        return c.json({
+          ...res,
+          ...(res.mergeBaseOid !== undefined ? { mergeBaseOid: res.mergeBaseOid } : {}),
+        });
+      } catch (err) {
+        const mapped = classifyNodeFsRpcError(err, { notFoundCode: "INVALID_WORKTREE_PATH" });
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.get("/api/v1/nodes/:nodeId/files/tree", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        const node = this.orchestrator.getNode(nodeId);
+        if (!node) {
+          return c.json({ error: "NODE_NOT_FOUND", message: `Unknown node: ${nodeId}` }, 404);
+        }
+        const cwd = (c.req.query("cwd") ?? c.req.query("repoRoot") ?? "").trim();
+        if (!cwd) {
+          return c.json({ error: "MISSING_CWD", message: "cwd query parameter is required" }, 400);
+        }
+        if (hasGitPathSegment(cwd) || hasGitPathSegment(normalizeRemotePath(node.platform, cwd))) {
+          return c.json(
+            {
+              error: "INVALID_PATH",
+              message: `Directory "${cwd}" contains a disallowed .git path segment.`,
+            },
+            400,
+          );
+        }
+        const rootCheck = this.resolveAllowedRepoFilesRoots(node, cwd);
+        if (!rootCheck.allowed) {
+          return c.json(
+            {
+              error: "PATH_OUTSIDE_ALLOWED_ROOTS",
+              message: `Directory "${cwd}" is outside allowedRoots for node "${node.id}".`,
+            },
+            400,
+          );
+        }
+        const relPath = (c.req.query("path") ?? c.req.query("relPath") ?? "").trim();
+        const rawMaxEntries = c.req.query("maxEntries");
+        const maxEntries =
+          rawMaxEntries !== undefined && rawMaxEntries.trim() !== ""
+            ? Number(rawMaxEntries)
+            : undefined;
+        const params = RepoListFilesParamsSchema.parse({
+          repoRoot: cwd,
+          relPath,
+          ...(maxEntries !== undefined ? { maxEntries } : {}),
+          ...(rootCheck.baseRoots ? { allowedBaseRoots: rootCheck.baseRoots } : {}),
+        });
+        const res = await this.callNodeRpc<RepoListFilesResult>(
+          nodeId,
+          "repo.list_files",
+          params,
+          { priority: "normal", timeoutMs: 15_000 },
+        );
         return c.json(res);
       } catch (err) {
-        if (err instanceof Error && err.name === "ZodError") {
-          return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+        const mapped = classifyNodeFsRpcError(err, { notFoundCode: "PATH_NOT_FOUND" });
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.get("/api/v1/nodes/:nodeId/files/content", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        const node = this.orchestrator.getNode(nodeId);
+        if (!node) {
+          return c.json({ error: "NODE_NOT_FOUND", message: `Unknown node: ${nodeId}` }, 404);
         }
+        const cwd = (c.req.query("cwd") ?? c.req.query("repoRoot") ?? "").trim();
+        if (!cwd) {
+          return c.json({ error: "MISSING_CWD", message: "cwd query parameter is required" }, 400);
+        }
+        if (hasGitPathSegment(cwd) || hasGitPathSegment(normalizeRemotePath(node.platform, cwd))) {
+          return c.json(
+            {
+              error: "INVALID_PATH",
+              message: `Directory "${cwd}" contains a disallowed .git path segment.`,
+            },
+            400,
+          );
+        }
+        const rootCheck = this.resolveAllowedRepoFilesRoots(node, cwd);
+        if (!rootCheck.allowed) {
+          return c.json(
+            {
+              error: "PATH_OUTSIDE_ALLOWED_ROOTS",
+              message: `Directory "${cwd}" is outside allowedRoots for node "${node.id}".`,
+            },
+            400,
+          );
+        }
+        const relPath = (c.req.query("path") ?? c.req.query("relPath") ?? "").trim();
+        if (!relPath) {
+          return c.json({ error: "MISSING_PATH", message: "path query parameter is required" }, 400);
+        }
+        const rawMaxBytes = c.req.query("maxBytes");
+        const maxBytes =
+          rawMaxBytes !== undefined && rawMaxBytes.trim() !== "" ? Number(rawMaxBytes) : undefined;
+        const params = RepoReadFileParamsSchema.parse({
+          repoRoot: cwd,
+          relPath,
+          ...(maxBytes !== undefined ? { maxBytes } : {}),
+          ...(rootCheck.baseRoots ? { allowedBaseRoots: rootCheck.baseRoots } : {}),
+        });
+        const res = await this.callNodeRpc<RepoReadFileResult>(
+          nodeId,
+          "repo.read_file",
+          params,
+          { priority: "normal", timeoutMs: 15_000 },
+        );
+        return c.json(res);
+      } catch (err) {
+        const mapped = classifyNodeFsRpcError(err, { notFoundCode: "PATH_NOT_FOUND" });
+        if (mapped) return c.json(mapped.body, mapped.status);
         throw err;
       }
     });

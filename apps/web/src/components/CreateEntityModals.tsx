@@ -3,17 +3,20 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { toast } from "sonner";
 import { FolderSearch, Layers, Loader2, X } from "lucide-react";
 import {
+  formatByteSize,
   formatNodeDisplay,
   hubFetch,
   parseWorkstreamTags,
   utf8ByteLength,
   WORKSTREAM_BRIEF_MAX_BYTES,
+  WORKSTREAM_PHASE_LABELS,
   type BotSummary,
   type GitRepoCandidate,
   type NodeSummary,
   type PermissionCapability,
   type ProjectSummary,
   type ProviderCatalogEntry,
+  type WorkstreamPhase,
   type WorkstreamRecord,
 } from "../lib/api.js";
 
@@ -645,8 +648,16 @@ interface CreateWorkstreamDialogProps {
   initialTitle?: string;
   initialCoordinatorBotId?: string | null;
   initialBriefMd?: string;
+  initialPhase?: WorkstreamPhase;
   onCreated: (workstream: WorkstreamRecord) => void;
 }
+
+const PHASE_OPTIONS: WorkstreamPhase[] = [
+  "planning",
+  "in_progress",
+  "verifying",
+  "ready_to_archive",
+];
 
 export function CreateWorkstreamDialog({
   open,
@@ -656,38 +667,43 @@ export function CreateWorkstreamDialog({
   initialTitle = "",
   initialCoordinatorBotId = "",
   initialBriefMd = "",
+  initialPhase = "in_progress",
   onCreated,
 }: CreateWorkstreamDialogProps) {
   const [title, setTitle] = useState(initialTitle);
   const [coordinatorBotId, setCoordinatorBotId] = useState(initialCoordinatorBotId ?? "");
+  const [phase, setPhase] = useState<WorkstreamPhase>(initialPhase);
   const [briefMd, setBriefMd] = useState(initialBriefMd);
   const [tagsText, setTagsText] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   const briefBytes = useMemo(() => utf8ByteLength(briefMd), [briefMd]);
+  const showCapacityHint = briefBytes > WORKSTREAM_BRIEF_MAX_BYTES * 0.75;
 
   useEffect(() => {
     if (open) {
       setTitle(initialTitle);
       setCoordinatorBotId(initialCoordinatorBotId ?? "");
+      setPhase(initialPhase);
       setBriefMd(initialBriefMd);
       setTagsText("");
     } else {
       setTitle("");
       setCoordinatorBotId("");
+      setPhase("in_progress");
       setBriefMd("");
       setTagsText("");
     }
-  }, [open, initialTitle, initialCoordinatorBotId, initialBriefMd]);
+  }, [open, initialTitle, initialCoordinatorBotId, initialBriefMd, initialPhase]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!title.trim()) {
-      toast.error("请填写事项标题");
+      toast.error("请填写需求名称");
       return;
     }
     if (briefBytes > WORKSTREAM_BRIEF_MAX_BYTES) {
-      toast.error(`初始契约超过 ${WORKSTREAM_BRIEF_MAX_BYTES} B 上限`);
+      toast.error(`共享背景内容超出 ${formatByteSize(WORKSTREAM_BRIEF_MAX_BYTES)} 上限，长文档请在创建后放入「按需文档」`);
       return;
     }
 
@@ -698,16 +714,17 @@ export function CreateWorkstreamDialog({
         method: "POST",
         body: JSON.stringify({
           title: title.trim(),
+          phase,
           coordinatorBotId: coordinatorBotId || null,
           ...(briefMd.trim() ? { briefMd } : {}),
           ...(tags.length > 0 ? { tags } : {}),
         }),
       });
-      toast.success(`已创建事项 "${res.workstream.title}"`);
+      toast.success(`已创建需求 "${res.workstream.title}"`);
       onCreated(res.workstream);
       onOpenChange(false);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "创建事项失败");
+      toast.error(err instanceof Error ? err.message : "创建需求失败");
     } finally {
       setSubmitting(false);
     }
@@ -722,7 +739,7 @@ export function CreateWorkstreamDialog({
             <Dialog.Title
               style={{
                 margin: 0,
-                fontSize: 16,
+                fontSize: 15,
                 fontWeight: 650,
                 display: "flex",
                 alignItems: "center",
@@ -730,7 +747,7 @@ export function CreateWorkstreamDialog({
               }}
             >
               <Layers size={17} color="var(--accent-primary)" />
-              <span>新建工作流 / 事项</span>
+              <span>新建需求 / 工作流</span>
             </Dialog.Title>
             <Dialog.Close asChild>
               <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" aria-label="关闭">
@@ -740,7 +757,7 @@ export function CreateWorkstreamDialog({
           </div>
           <form onSubmit={(e) => void handleSubmit(e)} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div>
-              <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>事项标题</label>
+              <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>需求名称</label>
               <input
                 autoFocus
                 className="ui-input"
@@ -754,14 +771,14 @@ export function CreateWorkstreamDialog({
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
               <div>
                 <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                  主控 Bot（单写者，可选）
+                  负责人 Bot（可选）
                 </label>
                 <select
                   className="ui-select"
                   value={coordinatorBotId}
                   onChange={(e) => setCoordinatorBotId(e.target.value)}
                 >
-                  <option value="">不指定（任意可写 Bot 可更新）</option>
+                  <option value="">暂不指定（参与 Bot 均可协同）</option>
                   {bots.map((b) => (
                     <option key={b.id} value={b.id}>
                       {b.name}
@@ -771,40 +788,61 @@ export function CreateWorkstreamDialog({
               </div>
               <div>
                 <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                  标签（逗号分隔，可选）
+                  当前阶段（可选）
                 </label>
-                <input
-                  className="ui-input"
-                  placeholder="例如：release, backend"
-                  value={tagsText}
-                  onChange={(e) => setTagsText(e.target.value)}
-                />
+                <select
+                  className="ui-select"
+                  value={phase}
+                  onChange={(e) => setPhase(e.target.value as WorkstreamPhase)}
+                >
+                  {PHASE_OPTIONS.map((opt) => (
+                    <option key={opt} value={opt}>
+                      {WORKSTREAM_PHASE_LABELS[opt]}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
 
             <div>
+              <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                标签（逗号分隔，可选）
+              </label>
+              <input
+                className="ui-input"
+                placeholder="例如：release, backend, mobile"
+                value={tagsText}
+                onChange={(e) => setTagsText(e.target.value)}
+              />
+            </div>
+
+            <div>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
-                <label style={{ fontSize: 12, fontWeight: 600 }}>初始共享契约 brief_md（可选）</label>
-                <span
-                  className="mono"
-                  style={{
-                    fontSize: 11,
-                    color:
-                      briefBytes > WORKSTREAM_BRIEF_MAX_BYTES
-                        ? "var(--status-danger)"
-                        : "var(--text-muted)",
-                  }}
-                >
-                  {briefBytes} / {WORKSTREAM_BRIEF_MAX_BYTES} B
-                </span>
+                <label style={{ fontSize: 12, fontWeight: 600 }}>需求共享背景与约束（可选）</label>
+                {showCapacityHint && (
+                  <span
+                    className="mono"
+                    style={{
+                      fontSize: 11,
+                      color:
+                        briefBytes > WORKSTREAM_BRIEF_MAX_BYTES
+                          ? "var(--status-danger)"
+                          : "var(--status-warn)",
+                    }}
+                  >
+                    {briefBytes > WORKSTREAM_BRIEF_MAX_BYTES
+                      ? `已超上限（${formatByteSize(briefBytes)} / ${formatByteSize(WORKSTREAM_BRIEF_MAX_BYTES)}）`
+                      : `已用 ${formatByteSize(briefBytes)} / ${formatByteSize(WORKSTREAM_BRIEF_MAX_BYTES)}`}
+                  </span>
+                )}
               </div>
               <textarea
-                className="ui-textarea mono"
+                className="ui-textarea"
                 rows={5}
-                placeholder="简要写下目标、范围边界或关键约束；大段资料可在创建后放入「按需文档」..."
+                placeholder="简要写下目标、范围边界或关键接口约定，让参与本需求的各端 Bot 共享同一份事实；详细方案可在创建后放入「按需文档」..."
                 value={briefMd}
                 onChange={(e) => setBriefMd(e.target.value)}
-                style={{ fontSize: 12.5, lineHeight: 1.5 }}
+                style={{ fontSize: 13, lineHeight: 1.55 }}
               />
             </div>
 
@@ -819,7 +857,7 @@ export function CreateWorkstreamDialog({
                 className="ui-btn ui-btn-primary ui-btn-sm"
                 disabled={submitting || briefBytes > WORKSTREAM_BRIEF_MAX_BYTES}
               >
-                {submitting ? "创建中..." : "创建事项"}
+                {submitting ? "创建中..." : "创建需求"}
               </button>
             </div>
           </form>

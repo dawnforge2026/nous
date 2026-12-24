@@ -2,15 +2,37 @@ import {
   classifyWorktreeHealth,
   utf8ByteLength,
   type BotSummary,
+  type PendingApprovalRecord,
   type ProjectSummary,
+  type SessionSummary,
   type WorkstreamDoc,
   type WorkstreamDocSummary,
+  type WorkstreamPhase,
   type WorkstreamRecord,
+  type WorkstreamSummary,
   type WorkstreamWorktreeHealth,
   type WorktreeRecord,
 } from "../../lib/api.js";
+import {
+  foldRolloverChains,
+  getSessionStatusMeta,
+  type FoldedSessionChain,
+  type SessionStatusMeta,
+} from "../../lib/rollover-chains.js";
+import {
+  summarizeSessionPlan,
+  type SessionPlanSummary,
+} from "../../components/SessionPlanBar.js";
 
-export type WorkstreamSubTab = "brief" | "sessions" | "worktrees" | "archive";
+export type WorkstreamSubTab = "brief" | "sessions" | "trace" | "worktrees" | "archive";
+export type WorkstreamListFilterStatus = "active" | "archived" | "all";
+
+export const WORKSTREAM_PHASE_ORDER: readonly WorkstreamPhase[] = [
+  "planning",
+  "in_progress",
+  "verifying",
+  "ready_to_archive",
+];
 
 export interface LiveProjectWorktreeEntry {
   path: string;
@@ -230,20 +252,13 @@ export function removeWorkstreamDocSummary(
   return docs.filter((d) => d.slug !== slug);
 }
 
-export function sessionStatusMeta(status: string): { dotClass: string; label?: string; badgeClass?: string } {
-  if (status === "running" || status === "checkpointing") {
-    return { dotClass: "running", label: "执行中", badgeClass: "ui-badge-accent" };
-  }
-  if (status === "awaiting_approval") {
-    return { dotClass: "warn", label: "待审批", badgeClass: "ui-badge-warn" };
-  }
-  if (status === "failed" || status === "error") {
-    return { dotClass: "danger", label: "失败", badgeClass: "ui-badge-danger" };
-  }
-  if (status === "cancelled") {
-    return { dotClass: "offline", label: "已中止" };
-  }
-  return { dotClass: "offline" };
+/**
+ * Strictly aligned with `@nous/protocol` `SessionStatusSchema` via `getSessionStatusMeta`:
+ * `closed` is ALWAYS neutral gray (`dotClass: "offline"`, NEVER green!),
+ * and `interrupted_unknown` is danger (`dotClass: "danger"`).
+ */
+export function sessionStatusMeta(status: string): SessionStatusMeta {
+  return getSessionStatusMeta(status);
 }
 
 export function byteMeterColor(used: number, max: number): string {
@@ -251,3 +266,219 @@ export function byteMeterColor(used: number, max: number): string {
   if (used >= max * 0.85) return "var(--status-warn)";
   return "var(--accent-primary)";
 }
+
+export function workstreamPhaseBadgeClass(phase?: WorkstreamPhase | null): string {
+  if (phase === "ready_to_archive") return "ui-badge-ok";
+  if (phase === "verifying") return "ui-badge-warn";
+  if (phase === "in_progress") return "ui-badge-accent";
+  return "";
+}
+
+/**
+ * Groups pending L2 approvals by `sessionId` for O(1) lookup across workstreams and folded chains.
+ */
+export function buildPendingApprovalsBySession(
+  pendingApprovals?: ReadonlyArray<PendingApprovalRecord>,
+): Map<string, PendingApprovalRecord[]> {
+  const map = new Map<string, PendingApprovalRecord[]>();
+  if (!pendingApprovals || pendingApprovals.length === 0) return map;
+  for (const item of pendingApprovals) {
+    const bucket = map.get(item.sessionId);
+    if (bucket) {
+      bucket.push(item);
+    } else {
+      map.set(item.sessionId, [item]);
+    }
+  }
+  return map;
+}
+
+/**
+ * Returns all pending L2 approvals whose `sessionId` belongs to any session in `sessions`.
+ */
+export function collectWorkstreamPendingApprovals(
+  sessions: ReadonlyArray<Pick<SessionSummary, "id">>,
+  pendingApprovals?: ReadonlyArray<PendingApprovalRecord>,
+): PendingApprovalRecord[] {
+  if (!pendingApprovals || pendingApprovals.length === 0 || sessions.length === 0) {
+    return [];
+  }
+  const sessionIds = new Set(sessions.map((s) => s.id));
+  return pendingApprovals.filter((item) => sessionIds.has(item.sessionId));
+}
+
+export interface WorkstreamLogicalTask {
+  chain: FoldedSessionChain<SessionSummary>;
+  latest: SessionSummary;
+  segmentCount: number;
+  stageTag: string | null;
+  branchName: string | null;
+  totalTurns: number;
+  totalTokens: number;
+  pendingApprovals: PendingApprovalRecord[];
+  planSummary: SessionPlanSummary | null;
+  statusMeta: SessionStatusMeta;
+}
+
+/**
+ * Folds workstream sessions along `rolledOverTo` chains into logical multi-end task entries,
+ * aggregating segment count, total turns/tokens, micro Plan Bar summary, and pending L2 approvals
+ * across every segment in each rollover chain.
+ */
+export function buildWorkstreamLogicalTasks(
+  sessions: ReadonlyArray<SessionSummary>,
+  pendingApprovals?: ReadonlyArray<PendingApprovalRecord>,
+): WorkstreamLogicalTask[] {
+  if (sessions.length === 0) return [];
+  const sorted = [...sessions].sort((a, b) => b.updatedAt - a.updatedAt);
+  const chains = foldRolloverChains(sorted);
+  const approvalsBySession = buildPendingApprovalsBySession(pendingApprovals);
+
+  return chains.map((chain) => {
+    const latest = chain.latest;
+    let stageTag: string | null = latest.stageTag?.trim() || null;
+    let branchName: string | null = latest.branchName?.trim() || null;
+    let totalTurns = 0;
+    let totalTokens = 0;
+    const chainApprovals: PendingApprovalRecord[] = [];
+
+    for (const seg of chain.segments) {
+      totalTurns += seg.turnCount;
+      totalTokens += seg.totalInputTokens + seg.totalOutputTokens;
+      const segApprovals = approvalsBySession.get(seg.id);
+      if (segApprovals) {
+        chainApprovals.push(...segApprovals);
+      }
+    }
+
+    if (!stageTag) {
+      for (let i = chain.segments.length - 1; i >= 0; i -= 1) {
+        const candidate = chain.segments[i]?.stageTag?.trim();
+        if (candidate) {
+          stageTag = candidate;
+          break;
+        }
+      }
+    }
+    if (!branchName) {
+      for (let i = chain.segments.length - 1; i >= 0; i -= 1) {
+        const candidate = chain.segments[i]?.branchName?.trim();
+        if (candidate) {
+          branchName = candidate;
+          break;
+        }
+      }
+    }
+
+    return {
+      chain,
+      latest,
+      segmentCount: chain.segmentCount,
+      stageTag,
+      branchName,
+      totalTurns,
+      totalTokens,
+      pendingApprovals: chainApprovals,
+      planSummary: summarizeSessionPlan(latest.latestPlan, latest.status),
+      statusMeta: getSessionStatusMeta(latest.status),
+    };
+  });
+}
+
+export interface DocAuthorAttribution {
+  label: string;
+  isBot: boolean;
+  botId: string | null;
+}
+
+export function resolveDocAuthorLabel(
+  authorBotId: string | null | undefined,
+  botById: ReadonlyMap<string, Pick<BotSummary, "id" | "name">>,
+): DocAuthorAttribution {
+  const cleanId = authorBotId?.trim();
+  if (!cleanId) {
+    return { label: "人工维护", isBot: false, botId: null };
+  }
+  const botName = botById.get(cleanId)?.name ?? cleanId;
+  return { label: `由 ${botName} 维护`, isBot: true, botId: cleanId };
+}
+
+export function filterWorkstreamList(params: {
+  workstreams: ReadonlyArray<WorkstreamSummary>;
+  statusFilter: WorkstreamListFilterStatus;
+  query: string;
+  botById: ReadonlyMap<string, Pick<BotSummary, "id" | "name">>;
+}): WorkstreamSummary[] {
+  const q = params.query.trim().toLowerCase();
+  const filtered = params.workstreams.filter((ws) => {
+    if (params.statusFilter === "active" && ws.status !== "active") return false;
+    if (params.statusFilter === "archived" && ws.status !== "archived") return false;
+    if (!q) return true;
+    const coordName = ws.coordinatorBotId
+      ? params.botById.get(ws.coordinatorBotId)?.name ?? ws.coordinatorBotId
+      : "";
+    const haystack = [
+      ws.title,
+      ws.id,
+      ...(ws.tags ?? []),
+      ws.briefMd ?? "",
+      ws.closureSummary ?? "",
+      coordName,
+    ]
+      .join("\n")
+      .toLowerCase();
+    return haystack.includes(q);
+  });
+
+  return filtered.sort((a, b) => {
+    if (params.statusFilter === "all" && a.status !== b.status) {
+      return a.status === "active" ? -1 : 1;
+    }
+    return b.updatedAt - a.updatedAt;
+  });
+}
+
+export interface WorkstreamListCardMetrics {
+  logicalSessionCount: number;
+  activeLogicalCount: number;
+  runningCount: number;
+  pendingApprovalCount: number;
+}
+
+export function summarizeWorkstreamListMetrics(params: {
+  workstream: WorkstreamSummary;
+  sessions?: ReadonlyArray<SessionSummary>;
+  pendingApprovals?: ReadonlyArray<PendingApprovalRecord>;
+}): WorkstreamListCardMetrics {
+  const wsSessions = (params.sessions ?? []).filter((s) => s.workstreamId === params.workstream.id);
+  const pendingApprovalCount = collectWorkstreamPendingApprovals(wsSessions, params.pendingApprovals).length;
+
+  if (wsSessions.length > 0) {
+    const chains = foldRolloverChains(wsSessions);
+    let activeLogicalCount = 0;
+    let runningCount = 0;
+    for (const chain of chains) {
+      const st = chain.latest.status;
+      if (!chain.latest.archived && st !== "closed") {
+        activeLogicalCount += 1;
+      }
+      if (st === "running" || st === "checkpointing") {
+        runningCount += 1;
+      }
+    }
+    return {
+      logicalSessionCount: chains.length,
+      activeLogicalCount,
+      runningCount,
+      pendingApprovalCount,
+    };
+  }
+
+  return {
+    logicalSessionCount: params.workstream.totalSessionCount,
+    activeLogicalCount: params.workstream.activeSessionCount,
+    runningCount: 0,
+    pendingApprovalCount,
+  };
+}
+

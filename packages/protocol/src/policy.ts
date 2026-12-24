@@ -22,10 +22,32 @@ export const ApprovalRequestSchema = z.object({
   toolName: z.string().min(1),
   summary: z.string().min(1),
   commandPreview: z.string().optional(),
+  /** Specific policy rule name or pattern that triggered this approval request. */
+  matchedRule: z.string().min(1).optional(),
+  /** Specific command or script line snippet matching `matchedRule`. */
+  matchedSnippet: z.string().min(1).optional(),
   rawInput: z.unknown().optional(),
   createdAt: z.number().int().positive(),
 });
 export type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>;
+
+export const ApprovalRecordSchema = z.object({
+  approvalId: z.string().min(1),
+  sessionId: z.string().min(1),
+  botId: z.string().min(1),
+  nodeId: z.string().min(1),
+  sessionTitle: z.string().nullable(),
+  toolName: z.string().min(1),
+  summary: z.string(),
+  commandPreview: z.string().optional(),
+  matchedRule: z.string().min(1).optional(),
+  matchedSnippet: z.string().min(1).optional(),
+  level: z.string().min(1),
+  source: z.string().optional(),
+  rawInput: z.unknown().optional(),
+  createdAt: z.number().int().positive(),
+});
+export type ApprovalRecord = z.infer<typeof ApprovalRecordSchema>;
 
 export const ApprovalResolutionSchema = z.object({
   approvalId: z.string().min(1),
