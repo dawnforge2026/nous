@@ -70,12 +70,16 @@ export interface SessionPlanSnapshot {
   updatedAt: number;
 }
 
+export type SessionEdgeKind = "root" | "delegation" | "rollover";
+
 export interface SessionSummary {
   id: string;
   botId: string;
   nodeId: string;
   parentSessionId?: string | null;
   rootSessionId?: string;
+  edgeKind?: SessionEdgeKind;
+  logicalLaneId?: string | null;
   delegationDepth?: number;
   title?: string | null;
   archived?: boolean;
@@ -96,6 +100,7 @@ export interface SessionSummary {
   contextWindowTokens?: number;
   lastTurnInputTokens?: number;
   lastTurnContextTokens?: number | null;
+  peakContextTokens?: number;
   rolledOverTo?: string | null;
   latestPlan?: SessionPlanSnapshot | null;
   generation: number;
@@ -527,10 +532,242 @@ export interface UploadedArtifactRef {
   downloadUrl?: string;
 }
 
-export type ObservatoryRangePreset = "24h" | "7d" | "30d" | "all";
+export type ToolCategory =
+  | "shell"
+  | "file_read"
+  | "file_edit"
+  | "mcp"
+  | "delegate"
+  | "browser"
+  | "other";
+
+export type ObservatoryLatencyCategory = ToolCategory | "approval_wait";
+
+export type ObservatoryRange = "today" | "24h" | "7d" | "30d" | "all";
+export type ObservatoryRangePreset = ObservatoryRange;
+
+export interface TokenQuadrant {
+  grossInput: number;
+  cachedInput: number;
+  uncachedInput: number;
+  output: number;
+  weightedCostUnits: number;
+}
+
+export interface LiveStepUsage {
+  sessionId: string;
+  rootSessionId?: string;
+  inputTokens: number;
+  cachedTokens: number;
+  uncachedInputTokens: number;
+  outputTokens: number;
+  currentContextTokens: number;
+  turnIndex?: number;
+  stepIndex?: number;
+  updatedAt: number;
+}
+
+export interface TaskTraceSession {
+  sessionId: string;
+  botId: string;
+  nodeId: string;
+  parentSessionId: string | null;
+  rootSessionId: string;
+  logicalLaneId: string;
+  edgeKind: SessionEdgeKind;
+  generationIndex: number;
+  title: string | null;
+  stageTag?: string | null;
+  status: string;
+  provider: string;
+  model: string;
+  turnCount: number;
+  stepCount: number;
+  peakContextTokens: number;
+  contextWindowTokens: number;
+  rolledOverTo: string | null;
+  rolloverReason?: string | null;
+  continuityBrief?: string | null;
+  tokens: TokenQuadrant;
+  llmMs: number;
+  toolMs: number;
+  approvalWaitMs: number;
+  hasLiveUsage?: boolean;
+  createdAt: number;
+  updatedAt: number;
+  closedAt?: number | null;
+}
+
+export interface TaskTraceBot {
+  botId: string;
+  name: string;
+  slug?: string;
+  nodeId: string;
+  nodeName?: string;
+  status: string;
+  sessionCount: number;
+  rolloverCount: number;
+  stepCount: number;
+  llmMs: number;
+  toolMs: number;
+  approvalWaitMs: number;
+  peakContextTokens: number;
+  contextWindowTokens: number;
+  tokens: TokenQuadrant;
+  sessions: TaskTraceSession[];
+}
+
+export interface TaskTraceEdgeRound {
+  roundIndex: number;
+  sessionId: string;
+  fromSessionId: string;
+  title: string | null;
+  isContinuation: boolean;
+  createdAt: number;
+  status: string;
+}
+
+export interface TaskTraceEdge {
+  fromBotId: string;
+  toBotId: string;
+  kind: "delegation";
+  roundCount: number;
+  reportCount: number;
+  rounds: TaskTraceEdgeRound[];
+}
+
+export type TaskTraceAnomalyCode =
+  | "L2_APPROVAL_WAIT"
+  | "HIGH_ROLLOVER"
+  | "LONG_TOOL_RUN"
+  | "SESSION_ERROR";
+
+export interface TaskTraceAnomaly {
+  code: TaskTraceAnomalyCode;
+  sessionId: string;
+  botId: string;
+  waitMs?: number;
+  durationMs?: number;
+  rolloverCount?: number;
+  toolCategory?: ToolCategory;
+  message?: string;
+  timestamp?: number;
+}
+
+export interface TaskTraceSummary {
+  botCount: number;
+  sessionCount: number;
+  delegationCount: number;
+  rolloverCount: number;
+  stepCount: number;
+  llmMs: number;
+  toolMs: number;
+  approvalWaitMs: number;
+  tokens: TokenQuadrant;
+}
+
+export interface TaskTraceResponse {
+  rootSessionId: string;
+  workstreamId?: string;
+  rootSessionIds?: string[];
+  generatedAt: number;
+  summary: TaskTraceSummary;
+  bots: TaskTraceBot[];
+  edges: TaskTraceEdge[];
+  anomalies: TaskTraceAnomaly[];
+}
+
+export interface RolloverChainGeneration {
+  generationIndex: number;
+  sessionId: string;
+  botId: string;
+  nodeId: string;
+  edgeKind: SessionEdgeKind;
+  title: string | null;
+  status: string;
+  provider: string;
+  model: string;
+  turnCount: number;
+  stepCount: number;
+  tokens: TokenQuadrant;
+  peakContextTokens: number;
+  contextWindowTokens: number;
+  rolledOverTo: string | null;
+  rolloverReason: string | null;
+  continuityBrief: string | null;
+  createdAt: number;
+  updatedAt: number;
+  closedAt: number | null;
+}
+
+export interface RolloverChainResponse {
+  logicalLaneId: string;
+  currentSessionId: string;
+  latestSessionId: string;
+  rolloverCount: number;
+  generations: RolloverChainGeneration[];
+}
+
+export interface ObservatoryDailyUsage {
+  date: string;
+  uncachedInput: number;
+  cachedInput: number;
+  output: number;
+  grossInput: number;
+  steps: number;
+  sessions: number;
+}
+
+export interface ObservatoryBotUsage {
+  botId: string;
+  name: string;
+  slug: string;
+  sessionCount: number;
+  uncachedInput: number;
+  cachedInput: number;
+  output: number;
+  grossInput: number;
+  cacheHitRatio: number;
+  weightedCostUnits: number;
+}
+
+export interface ObservatoryRecentRunBot {
+  botId: string;
+  name: string;
+}
+
+export interface ObservatoryRecentRun {
+  rootSessionId: string;
+  latestSessionId: string;
+  title: string | null;
+  status: string;
+  bots: ObservatoryRecentRunBot[];
+  sessionCount: number;
+  delegationCount: number;
+  rolloverCount: number;
+  stepCount: number;
+  uncachedInput: number;
+  cachedInput: number;
+  output: number;
+  cacheHitRatio: number;
+  hasDelegation: boolean;
+  hasRollover: boolean;
+  isAbnormal: boolean;
+  startedAt: number;
+  updatedAt: number;
+}
+
+export interface ObservatoryCategoryLatency {
+  category: ObservatoryLatencyCategory;
+  calls: number;
+  p50Ms: number;
+  p95Ms: number;
+  avgMs: number;
+  errorRate: number;
+}
 
 export interface ObservatoryQueryFilter {
-  range?: ObservatoryRangePreset;
+  range?: ObservatoryRange;
   rangeHours?: number;
   botId?: string;
 }
@@ -538,6 +775,7 @@ export interface ObservatoryQueryFilter {
 export interface ObservatoryOverview {
   generatedAt: number;
   filters?: {
+    range?: ObservatoryRange;
     rangeHours?: number;
     botId?: string;
   };
@@ -546,6 +784,8 @@ export interface ObservatoryOverview {
     totalCached: number;
     totalOutput: number;
     cacheHitRatio: number;
+    uncachedInput?: number;
+    weightedCostUnits?: number;
   };
   sessions: { total: number; byStatus: Record<string, number> };
   jobs: { total: number; byState: Record<string, number> };
@@ -559,6 +799,10 @@ export interface ObservatoryOverview {
     maxDurationMs: number;
   }>;
   nodes: NodeSummary[];
+  dailyUsage?: ObservatoryDailyUsage[];
+  byBot?: ObservatoryBotUsage[];
+  recentRuns?: ObservatoryRecentRun[];
+  toolLatencyByCategory?: ObservatoryCategoryLatency[];
 }
 
 export interface DiffLine {
@@ -1507,10 +1751,46 @@ export async function bindSessionToWorkstream(
   );
 }
 
+export async function fetchTaskTrace(
+  hubUrl: string,
+  rootSessionId: string,
+  opts?: { signal?: AbortSignal },
+): Promise<TaskTraceResponse> {
+  return await hubFetch<TaskTraceResponse>(
+    hubUrl,
+    `/api/v1/traces/${encodeURIComponent(rootSessionId)}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function fetchWorkstreamTrace(
+  hubUrl: string,
+  workstreamId: string,
+  opts?: { signal?: AbortSignal },
+): Promise<TaskTraceResponse> {
+  return await hubFetch<TaskTraceResponse>(
+    hubUrl,
+    `/api/v1/workstreams/${encodeURIComponent(workstreamId)}/trace`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function fetchSessionRolloverChain(
+  hubUrl: string,
+  sessionId: string,
+  opts?: { signal?: AbortSignal },
+): Promise<RolloverChainResponse> {
+  return await hubFetch<RolloverChainResponse>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/rollover-chain`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
 export async function fetchObservatory(
   hubUrl: string,
   opts?: {
-    range?: ObservatoryRangePreset;
+    range?: ObservatoryRange;
     rangeHours?: number;
     botId?: string;
     signal?: AbortSignal;
@@ -1553,6 +1833,7 @@ export async function fetchLatestUpdate(
     opts?.signal ? { signal: opts.signal } : undefined,
   );
 }
+
 
 
 

@@ -70,6 +70,7 @@ import {
   type ApprovalDecision,
   type McpServerConfig,
   type NodeCapabilities,
+  type WirePriority,
 } from "@nous/protocol";
 import { AcpProviderAdapter, type AcpServerLaunchConfig } from "@nous/provider-acp";
 import { evaluateAcpPermissionRequest } from "./acp-permission-policy.js";
@@ -758,14 +759,20 @@ export class NodeAgent {
                     };
                   }
                 }
+                const isEphemeralEvent =
+                  outboundEvent.type === "text_delta" ||
+                  outboundEvent.type === "thinking_delta" ||
+                  outboundEvent.type === "step_usage";
+                const wirePriority: WirePriority = isEphemeralEvent
+                  ? "stream"
+                  : outboundEvent.type === "done" ||
+                      outboundEvent.type === "error" ||
+                      outboundEvent.type === "plan_update"
+                    ? "normal"
+                    : "stream";
                 this.sendJson({
                   jsonrpc: "2.0",
-                  priority:
-                    outboundEvent.type === "done" ||
-                    outboundEvent.type === "error" ||
-                    outboundEvent.type === "plan_update"
-                      ? "normal"
-                      : "stream",
+                  priority: wirePriority,
                   method: "session.event",
                   params: {
                     sessionId: parsed.sessionId,

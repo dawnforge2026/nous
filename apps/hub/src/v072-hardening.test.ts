@@ -1192,4 +1192,512 @@ describe("v0.7.2 HubServer hardening, Plan Bar, Workstream v2, Repo Files & Obse
     expect(delForceJson.deletedSessionIds.length).toBeGreaterThanOrEqual(2);
     await nodeDeletedEvtPromise;
   });
+
+  it("v0.7.2 [Wave 2a]: streams ephemeral step_usage, tags delegation events, runs async Fast-Tier continuity brief on HTTP & IM rollover, broadcasts enriched session_rolled_over, and serves /traces, /workstreams/:id/trace, /rollover-chain & extended /observatory", async () => {
+    const dir = makeDir("nous-hub-v072-wave2a");
+    let briefCalls = 0;
+    let shouldFailBrief = false;
+
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      port: 0,
+      host: "127.0.0.1",
+      outboxPollMs: 25,
+      defaultCwd: dir,
+      generateContinuityBrief: async (ctx) => {
+        briefCalls += 1;
+        await new Promise((r) => setTimeout(r, 10));
+        if (shouldFailBrief) {
+          throw new Error("Simulated Fast-Tier timeout");
+        }
+        return [
+          "## Current Goal",
+          `Continue ${ctx.title ?? ctx.sessionId} cleanly`,
+          "## Completed Changes & Artifacts",
+          `- Reason: ${ctx.rolloverReason ?? "hard_rollover"}`,
+          "## Open Risks",
+          "- None",
+          "## Next Action",
+          "- Proceed with remaining verification",
+        ].join("\n");
+      },
+    });
+    cleanups.push(() => hub.stop());
+    const info = await hub.start();
+    const headers = {
+      authorization: `Bearer ${hub.apiToken}`,
+      "content-type": "application/json",
+    };
+
+    const ui = await connectUiSocket(info.baseUrl, hub.apiToken);
+    const node = await connectMockNode({
+      wsUrl: info.wsNodeUrl,
+      nodeId: "node-trace-a",
+      allowedRoots: [dir],
+      onRpc: (method) => {
+        if (method === "session.run_turn") return { accepted: true };
+        return { ok: true };
+      },
+    });
+
+    const leadBot = hub.orchestrator.createBot({
+      name: "lead-alpha",
+      defaultNodeId: "node-trace-a",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      homeDir: dir,
+      tokenBudgetPerRoot: 0,
+    });
+    const workerBot = hub.orchestrator.createBot({
+      name: "worker-beta",
+      defaultNodeId: "node-trace-a",
+      defaultProvider: "claude-acp",
+      defaultModel: "claude-sonnet-4-6",
+      homeDir: dir,
+      tokenBudgetPerRoot: 0,
+    });
+
+    const wsCreated = hub.orchestrator.createWorkstream({
+      title: "Trace & Rollover Verification",
+      coordinatorBotId: leadBot.id,
+      briefMd: "# Brief\nVerify trace, rollover chain, and live step_usage.",
+    });
+
+    const rootSess = hub.orchestrator.createSession({
+      botId: leadBot.id,
+      title: "Root Coordinator Task",
+      workstreamId: wsCreated.id,
+    });
+
+    // 1. Verify MCP nous_bot_delegate & nous_bot_delegate_batch include toolCategory, delegatedSessionId & batchId
+    const mcpToken = hub.tools.signSessionToken(rootSess.id);
+    const singleDelRes = await fetch(`${info.baseUrl}/mcp/v1/sessions/${rootSess.id}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${mcpToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "nous_bot_delegate",
+          arguments: {
+            targetBot: workerBot.id,
+            prompt: "Inspect service logs",
+            cwd: dir,
+          },
+        },
+      }),
+    });
+    expect(singleDelRes.status).toBe(200);
+    const singleDelJson = (await singleDelRes.json()) as {
+      result: { isError: boolean; content: Array<{ text: string }> };
+    };
+    expect(singleDelJson.result.isError).toBe(false);
+    const singleDelPayload = JSON.parse(singleDelJson.result.content[0]!.text) as {
+      toolCategory: string;
+      delegatedSessionId: string;
+      childSessionId: string;
+      runId: string;
+    };
+    expect(singleDelPayload.toolCategory).toBe("delegate");
+    expect(singleDelPayload.delegatedSessionId).toBe(singleDelPayload.childSessionId);
+
+    const childSessId = singleDelPayload.childSessionId;
+    const childRunId = singleDelPayload.runId;
+
+    const batchDelRes = await fetch(`${info.baseUrl}/mcp/v1/sessions/${rootSess.id}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${mcpToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "nous_bot_delegate_batch",
+          arguments: {
+            wakePolicy: "wait_all",
+            tasks: [{ targetBot: workerBot.id, prompt: "Check build health", cwd: dir }],
+          },
+        },
+      }),
+    });
+    expect(batchDelRes.status).toBe(200);
+    const batchDelJson = (await batchDelRes.json()) as {
+      result: { isError: boolean; content: Array<{ text: string }> };
+    };
+    const batchPayload = JSON.parse(batchDelJson.result.content[0]!.text) as {
+      toolCategory: string;
+      batchId: string;
+      delegatedSessionId: string;
+      tasks: Array<{ toolCategory: string; delegatedSessionId: string; batchId: string }>;
+    };
+    expect(batchPayload.toolCategory).toBe("delegate");
+    expect(batchPayload.batchId).toBeTruthy();
+    expect(batchPayload.delegatedSessionId).toBeTruthy();
+    expect(batchPayload.tasks[0]?.toolCategory).toBe("delegate");
+    expect(batchPayload.tasks[0]?.batchId).toBe(batchPayload.batchId);
+
+    // 2. Verify live step_usage from mock node -> /ws/ui ephemeral frame (with rootSessionId),
+    //    live non-zero tokens in GET /sessions, GET /sessions/:id, GET /traces/:rootSessionId,
+    //    and ZERO step_usage rows persisted to SQLite session_events!
+    const stepUsageUiPromise = ui.waitFor(
+      (f) =>
+        f.scope === "ephemeral" &&
+        f.event.sessionId === childSessId &&
+        (f.event.delta as { type?: string } | undefined)?.type === "step_usage",
+    );
+    node.ws.send(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        priority: "stream",
+        method: "session.event",
+        params: {
+          sessionId: childSessId,
+          runId: childRunId,
+          generation: 1,
+          seq: 1,
+          event: {
+            type: "step_usage",
+            inputTokens: 45_000,
+            cachedTokens: 35_000,
+            uncachedInputTokens: 10_000,
+            outputTokens: 800,
+            currentContextTokens: 45_800,
+            stepIndex: 1,
+          },
+        },
+      }),
+    );
+    const stepUsageFrame = await stepUsageUiPromise;
+    expect(stepUsageFrame.event.rootSessionId).toBe(rootSess.id);
+    expect(stepUsageFrame.event.delta).toMatchObject({
+      type: "step_usage",
+      inputTokens: 45_000,
+      cachedTokens: 35_000,
+      uncachedInputTokens: 10_000,
+      outputTokens: 800,
+      currentContextTokens: 45_800,
+      stepIndex: 1,
+    });
+
+    // Zero step_usage rows in SQLite session_events
+    const stepUsageRows = hub.coreDb.db
+      .prepare("SELECT COUNT(*) as cnt FROM session_events WHERE kind = 'step_usage'")
+      .get() as { cnt: number };
+    expect(stepUsageRows.cnt).toBe(0);
+
+    // GET /api/v1/sessions/:id and GET /api/v1/sessions expose edgeKind, logicalLaneId, peakContextTokens & live tokens
+    const childGetJson = (await (
+      await fetch(`${info.baseUrl}/api/v1/sessions/${childSessId}`, { headers })
+    ).json()) as {
+      session: {
+        id: string;
+        edgeKind: string;
+        logicalLaneId: string;
+        totalInputTokens: number;
+        peakContextTokens: number;
+      };
+    };
+    expect(childGetJson.session.edgeKind).toBe("delegation");
+    expect(childGetJson.session.logicalLaneId).toBe(childSessId);
+    expect(childGetJson.session.totalInputTokens).toBe(45_000);
+    expect(childGetJson.session.peakContextTokens).toBe(45_800);
+
+    const listSessionsJson = (await (
+      await fetch(`${info.baseUrl}/api/v1/sessions`, { headers })
+    ).json()) as {
+      sessions: Array<{ id: string; edgeKind: string; totalInputTokens: number; peakContextTokens: number }>;
+    };
+    const listedChild = listSessionsJson.sessions.find((s) => s.id === childSessId);
+    expect(listedChild?.edgeKind).toBe("delegation");
+    expect(listedChild?.totalInputTokens).toBe(45_000);
+    expect(listedChild?.peakContextTokens).toBe(45_800);
+
+    // GET /api/v1/traces/:rootSessionId shows live non-zero tokens while child is still running
+    const liveTraceRes = await fetch(`${info.baseUrl}/api/v1/traces/${rootSess.id}`, { headers });
+    expect(liveTraceRes.status).toBe(200);
+    const liveTrace = (await liveTraceRes.json()) as {
+      rootSessionId: string;
+      summary: { botCount: number; tokens: { grossInput: number; uncachedInput: number; weightedCostUnits: number } };
+      bots: Array<{ botId: string; sessions: Array<{ sessionId: string; hasLiveUsage?: boolean; tokens: { grossInput: number } }> }>;
+      edges: Array<{ fromBotId: string; toBotId: string; kind: string; roundCount: number }>;
+    };
+    expect(liveTrace.rootSessionId).toBe(rootSess.id);
+    expect(liveTrace.summary.botCount).toBe(2);
+    expect(liveTrace.summary.tokens.grossInput).toBe(45_000);
+    expect(liveTrace.summary.tokens.uncachedInput).toBe(10_000);
+    expect(liveTrace.summary.tokens.weightedCostUnits).toBeGreaterThan(0);
+    expect(liveTrace.edges).toHaveLength(1);
+    expect(liveTrace.edges[0]).toMatchObject({
+      fromBotId: leadBot.id,
+      toBotId: workerBot.id,
+      kind: "delegation",
+    });
+
+    // Send a delegation tool_start + tool_end over node WS and verify enrichment
+    const rootTurn = hub.orchestrator.submitTurn({
+      callerId: "test-root",
+      requestId: "req-root-1",
+      sessionId: rootSess.id,
+      cwd: dir,
+      userPrompt: "Coordinate worker task",
+    });
+    const toolEndUiPromise = ui.waitFor(
+      (f) => f.scope === "durable" && f.event.kind === "tool_result" && f.event.sessionId === rootSess.id,
+    );
+    node.ws.send(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        priority: "stream",
+        method: "session.event",
+        params: {
+          sessionId: rootSess.id,
+          runId: rootTurn.runId,
+          generation: rootTurn.generation,
+          seq: 1,
+          event: {
+            type: "tool_start",
+            callId: "call-del-1",
+            name: "nous_bot_delegate",
+            input: { targetBot: workerBot.id, prompt: "Inspect" },
+          },
+        },
+      }),
+    );
+    node.ws.send(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        priority: "stream",
+        method: "session.event",
+        params: {
+          sessionId: rootSess.id,
+          runId: rootTurn.runId,
+          generation: rootTurn.generation,
+          seq: 2,
+          event: {
+            type: "tool_end",
+            callId: "call-del-1",
+            output: JSON.stringify({ childSessionId: childSessId, batchId: batchPayload.batchId }),
+            isError: false,
+            durationMs: 42,
+          },
+        },
+      }),
+    );
+    const toolEndFrame = await toolEndUiPromise;
+    expect(toolEndFrame.event.payload).toMatchObject({
+      callId: "call-del-1",
+      toolCategory: "delegate",
+      delegatedSessionId: childSessId,
+      batchId: batchPayload.batchId,
+    });
+
+    // Complete root turn with high peak_context_tokens (>= 80% of gpt-5.4 272k window) to trigger rollover
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: rootSess.id,
+      runId: rootTurn.runId,
+      generation: rootTurn.generation,
+      event: {
+        type: "usage",
+        inputTokens: 240_000,
+        cachedTokens: 180_000,
+        outputTokens: 4_000,
+        peakContextTokens: 225_000,
+      },
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: rootSess.id,
+      runId: rootTurn.runId,
+      generation: rootTurn.generation,
+      event: { type: "done", finalText: "Root turn 1 finished." },
+    });
+
+    // 3. Trigger HTTP rollover on POST /api/v1/sessions/:id/turns -> async Fast-Tier brief + enriched /ws/ui session_rolled_over!
+    const rolloverUiPromise = ui.waitFor(
+      (f) => f.scope === "durable" && f.event.kind === "session_rolled_over" && f.event.sessionId === rootSess.id,
+    );
+    const rolloverTurnRes = await fetch(`${info.baseUrl}/api/v1/sessions/${rootSess.id}/turns`, {
+      method: "POST",
+      headers: { ...headers, "idempotency-key": "req-rollover-http-1" },
+      body: JSON.stringify({ userPrompt: "Continue after rollover", cwd: dir }),
+    });
+    expect(rolloverTurnRes.status).toBe(202);
+    const rolloverReceipt = (await rolloverTurnRes.json()) as {
+      sessionId: string;
+      runId: string;
+      rolledOverFrom?: string;
+      rolloverReason?: string;
+      continuityBrief?: string;
+    };
+    expect(rolloverReceipt.rolledOverFrom).toBe(rootSess.id);
+    expect(rolloverReceipt.sessionId).not.toBe(rootSess.id);
+    expect(rolloverReceipt.rolloverReason).toBeTruthy();
+    expect(rolloverReceipt.continuityBrief).toContain("## Current Goal");
+    expect(briefCalls).toBe(1);
+
+    const rolloverFrame = await rolloverUiPromise;
+    expect(rolloverFrame.event.payload).toMatchObject({
+      fromSessionId: rootSess.id,
+      toSessionId: rolloverReceipt.sessionId,
+      logicalLaneId: rootSess.id,
+      generationIndex: 2,
+      rolloverCount: 1,
+      rootSessionId: rootSess.id,
+      rolloverReason: rolloverReceipt.rolloverReason,
+      continuityBrief: rolloverReceipt.continuityBrief,
+    });
+
+    // 4. Verify IM ChannelGateway rollover also uses submitTurnAsync with deterministic fallback on Fast-Tier error
+    const gen2Id = rolloverReceipt.sessionId;
+    hub.orchestrator.upsertChannelBinding("mock-im", "chat-rollover-1", gen2Id, {
+      conversationKey: "chat-rollover-1",
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: gen2Id,
+      runId: rolloverReceipt.runId,
+      generation: 1,
+      event: { type: "usage", inputTokens: 235_000, cachedTokens: 175_000, outputTokens: 2_000, peakContextTokens: 228_000 },
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: gen2Id,
+      runId: rolloverReceipt.runId,
+      generation: 1,
+      event: { type: "done", finalText: "Gen 2 done." },
+    });
+
+    shouldFailBrief = true;
+    const imRolloverPromise = ui.waitFor(
+      (f) => f.scope === "durable" && f.event.kind === "session_rolled_over" && f.event.sessionId === gen2Id,
+    );
+    const mockIm: ChannelAdapter = {
+      id: "mock-im",
+      capabilities: {
+        streamingEdit: false,
+        richCards: true,
+        interactiveButtons: true,
+        threads: false,
+        attachments: false,
+        recall: false,
+        maxMessageBytes: 16_384,
+      },
+      start: async () => undefined,
+      stop: async () => undefined,
+      send: async () => ({ externalMessageId: "m1" }),
+    };
+    hub.registerChannel(mockIm);
+    await hub.channels.handleInbound({
+      channelId: "mock-im",
+      idempotencyKey: "im-msg-rollover-1",
+      conversationKey: "chat-rollover-1",
+      sender: { id: "owner-1", name: "Owner", isOwner: true },
+      text: "Trigger IM rollover with deterministic fallback",
+      attachments: [],
+      timestamp: Date.now(),
+    });
+    const imRolloverFrame = await imRolloverPromise;
+    expect(briefCalls).toBe(2);
+    const imRolloverPayload = imRolloverFrame.event.payload as {
+      fromSessionId: string;
+      toSessionId: string;
+      generationIndex: number;
+      rolloverCount: number;
+      continuityBrief: string;
+    };
+    expect(imRolloverPayload.fromSessionId).toBe(gen2Id);
+    expect(imRolloverPayload.generationIndex).toBe(3);
+    expect(imRolloverPayload.rolloverCount).toBe(2);
+    expect(imRolloverPayload.continuityBrief.length).toBeGreaterThan(20);
+
+    // Record L2 approval wait & complete childSess so Observatory toolLatencyByCategory includes approval_wait
+    hub.orchestrator.recordApprovalRequest({
+      approvalId: "appr_obs_1",
+      sessionId: childSessId,
+      runId: childRunId,
+      generation: 1,
+      source: "acp_permission_request",
+      level: "L2",
+      toolName: "bash",
+      summary: "git push",
+      createdAt: Date.now() - 120,
+    });
+    hub.orchestrator.resolveApproval({
+      approvalId: "appr_obs_1",
+      sessionId: childSessId,
+      decision: "allow_once",
+      resolvedBy: "owner",
+      dispatchToNode: false,
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: childSessId,
+      runId: childRunId,
+      generation: 1,
+      event: { type: "usage", inputTokens: 45_000, cachedTokens: 35_000, outputTokens: 800, peakContextTokens: 45_800 },
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: childSessId,
+      runId: childRunId,
+      generation: 1,
+      event: { type: "done", finalText: "Child finished." },
+    });
+
+    // 5. Verify GET /api/v1/sessions/:id/rollover-chain, GET /api/v1/workstreams/:id/trace, and 404s
+    const chainRes = await fetch(`${info.baseUrl}/api/v1/sessions/${imRolloverPayload.toSessionId}/rollover-chain`, {
+      headers,
+    });
+    expect(chainRes.status).toBe(200);
+    const chain = (await chainRes.json()) as {
+      logicalLaneId: string;
+      latestSessionId: string;
+      rolloverCount: number;
+      generations: Array<{ sessionId: string; generationIndex: number; rolloverReason: string | null; continuityBrief: string | null }>;
+    };
+    expect(chain.logicalLaneId).toBe(rootSess.id);
+    expect(chain.latestSessionId).toBe(imRolloverPayload.toSessionId);
+    expect(chain.rolloverCount).toBe(2);
+    expect(chain.generations).toHaveLength(3);
+    expect(chain.generations[0]?.continuityBrief).toContain("## Current Goal");
+    expect(chain.generations[0]?.rolloverReason).toBeTruthy();
+
+    const wsTraceRes = await fetch(`${info.baseUrl}/api/v1/workstreams/${wsCreated.id}/trace`, { headers });
+    expect(wsTraceRes.status).toBe(200);
+    const wsTrace = (await wsTraceRes.json()) as {
+      workstreamId: string;
+      summary: { botCount: number; rolloverCount: number; sessionCount: number };
+    };
+    expect(wsTrace.workstreamId).toBe(wsCreated.id);
+    expect(wsTrace.summary.botCount).toBe(2);
+    expect(wsTrace.summary.rolloverCount).toBe(2);
+
+    expect((await fetch(`${info.baseUrl}/api/v1/traces/sess_unknown_404`, { headers })).status).toBe(404);
+    expect((await fetch(`${info.baseUrl}/api/v1/workstreams/ws_unknown_404/trace`, { headers })).status).toBe(404);
+    expect((await fetch(`${info.baseUrl}/api/v1/sessions/sess_unknown_404/rollover-chain`, { headers })).status).toBe(404);
+
+    // 6. Verify GET /api/v1/observatory?range=today|7d|30d|all returns extended fields
+    for (const range of ["today", "7d", "30d", "all"] as const) {
+      const obsRes = await fetch(`${info.baseUrl}/api/v1/observatory?range=${range}`, { headers });
+      expect(obsRes.status).toBe(200);
+      const obs = (await obsRes.json()) as {
+        filters?: { range?: string };
+        tokens: { uncachedInput?: number; weightedCostUnits?: number };
+        dailyUsage: unknown[];
+        byBot: Array<{ botId: string; uncachedInput: number }>;
+        recentRuns: Array<{ rootSessionId: string; rolloverCount: number }>;
+        toolLatencyByCategory: Array<{ category: string; calls: number; p50Ms: number; p95Ms: number; errorRate: number }>;
+      };
+      expect(obs.filters?.range).toBe(range);
+      expect(typeof obs.tokens.uncachedInput).toBe("number");
+      expect(typeof obs.tokens.weightedCostUnits).toBe("number");
+      expect(obs.dailyUsage.length).toBeGreaterThanOrEqual(1);
+      expect(obs.byBot.length).toBeGreaterThanOrEqual(2);
+      expect(obs.recentRuns.some((r) => r.rootSessionId === rootSess.id && r.rolloverCount === 2)).toBe(true);
+      expect(obs.toolLatencyByCategory.some((c) => c.category === "delegate")).toBe(true);
+      expect(obs.toolLatencyByCategory.some((c) => c.category === "approval_wait")).toBe(true);
+    }
+  });
 });

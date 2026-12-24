@@ -6,17 +6,22 @@ import {
   BinaryManifestSchema,
   buildDefaultProfileConfig,
   CanonicalTurnEventSchema,
+  classifyToolCategory,
+  computeTokenQuadrant,
   CronJobSchema,
   DelegationWakePolicySchema,
   DraftApprovalScopeSchema,
   ensureProfilesPhysicallyIsolated,
+  EphemeralDeltaEventSchema,
   InboundEnvelopeSchema,
   InvariantEntrySchema,
   McpServerConfigSchema,
   NodeHeartbeatParamsSchema,
   NodeRecordSchema,
   NodeRegisterParamsSchema,
+  ObservatoryLatencyCategorySchema,
   ObservatoryOverviewSchema,
+  ObservatoryRangeSchema,
   PlanEntryPrioritySchema,
   PlanEntrySchema,
   PlanEntryStatusSchema,
@@ -25,13 +30,21 @@ import {
   ProviderCapabilitiesSchema,
   RepoListFilesResultSchema,
   RepoReadFileResultSchema,
+  RolloverChainResponseSchema,
   RpcMethodSchemas,
   RunTurnParamsSchema,
   SessionContextModeSchema,
+  SessionEdgeKindSchema,
   SessionPlanSnapshotSchema,
   SessionSummarySchema,
   SessionUpdateInputSchema,
   SkillDraftSchema,
+  StepUsageEventSchema,
+  TaskTraceResponseSchema,
+  TokenQuadrantSchema,
+  ToolCallEventSchema,
+  ToolCategorySchema,
+  ToolResultEventSchema,
   WORKSTREAM_BRIEF_MAX_BYTES,
   WORKSTREAM_CLOSURE_MAX_BYTES,
   WORKSTREAM_DOC_MAX_BYTES,
@@ -808,5 +821,373 @@ describe("@nous/protocol schemas", () => {
     });
     expect(obs.filters?.rangeHours).toBe(168);
     expect(obs.nodes[0]?.agentVersion).toBe("0.7.2");
+    expect(obs.dailyUsage).toEqual([]);
+    expect(obs.byBot).toEqual([]);
+    expect(obs.recentRuns).toEqual([]);
+    expect(obs.toolLatencyByCategory).toEqual([]);
+  });
+
+  it("validates v0.7.2b delegation trace, rollover chain, step_usage, tool category classifier, and Observatory extensions", () => {
+    const now = Date.now();
+
+    // 1. Edge kinds, tool categories, latency categories, and range enum
+    expect(SessionEdgeKindSchema.options).toEqual(["root", "delegation", "rollover"]);
+    expect(ToolCategorySchema.options).toEqual([
+      "shell",
+      "file_read",
+      "file_edit",
+      "mcp",
+      "delegate",
+      "browser",
+      "other",
+    ]);
+    expect(ObservatoryLatencyCategorySchema.options).toEqual([
+      "shell",
+      "file_read",
+      "file_edit",
+      "mcp",
+      "delegate",
+      "browser",
+      "approval_wait",
+      "other",
+    ]);
+    expect(ObservatoryRangeSchema.options).toEqual(["today", "24h", "7d", "30d", "all"]);
+
+    // 2. Pure generic protocol tool classifier
+    expect(classifyToolCategory("bash -lc 'pnpm test\ngit status'")).toBe("shell");
+    expect(classifyToolCategory("Terminal: cargo test")).toBe("shell");
+    expect(classifyToolCategory("git_diff")).toBe("shell");
+    expect(classifyToolCategory("read_file")).toBe("file_read");
+    expect(classifyToolCategory("grep_search")).toBe("file_read");
+    expect(classifyToolCategory("src/components/App.tsx")).toBe("file_read");
+    expect(classifyToolCategory("replace_file_content")).toBe("file_edit");
+    expect(classifyToolCategory("write_to_file")).toBe("file_edit");
+    expect(classifyToolCategory("mcp__nous-hub__nous_bot_delegate")).toBe("delegate");
+    expect(classifyToolCategory("nous_bot_delegate_batch")).toBe("delegate");
+    expect(classifyToolCategory("mcp__nous-hub__nous_browser_action")).toBe("browser");
+    expect(classifyToolCategory("nous_browser_open")).toBe("browser");
+    expect(classifyToolCategory("mcp__nous-hub__nous_workstream_update")).toBe("mcp");
+    expect(classifyToolCategory("nous_knowledge_search")).toBe("mcp");
+    expect(classifyToolCategory("custom_metric_probe")).toBe("other");
+    expect(classifyToolCategory("")).toBe("other");
+
+    // 3. TokenQuadrant & weighted cost computation (including legacy cached > input normalization)
+    const q = computeTokenQuadrant({
+      inputTokens: 1_000_000,
+      cachedTokens: 900_000,
+      outputTokens: 20_000,
+    });
+    expect(TokenQuadrantSchema.parse(q)).toEqual({
+      grossInput: 1_000_000,
+      cachedInput: 900_000,
+      uncachedInput: 100_000,
+      output: 20_000,
+      weightedCostUnits: 270_000, // 100k*1.0 + 900k*0.1 + 20k*4.0
+    });
+    const legacyQ = computeTokenQuadrant({
+      inputTokens: 10_000,
+      cachedTokens: 40_000,
+      outputTokens: 500,
+    });
+    expect(legacyQ.grossInput).toBe(50_000);
+    expect(legacyQ.uncachedInput).toBe(10_000);
+
+    // 4. StepUsageEventSchema (ephemeral + canonical) and extended ToolCall/ToolResult schemas
+    const stepEvt = StepUsageEventSchema.parse({
+      type: "step_usage",
+      inputTokens: 25_000,
+      cachedTokens: 20_000,
+      uncachedInputTokens: 5_000,
+      outputTokens: 800,
+      currentContextTokens: 25_800,
+      turnIndex: 2,
+      stepIndex: 4,
+    });
+    expect(EphemeralDeltaEventSchema.parse(stepEvt).type).toBe("step_usage");
+    expect(CanonicalTurnEventSchema.parse(stepEvt).type).toBe("step_usage");
+
+    const toolStart = ToolCallEventSchema.parse({
+      type: "tool_start",
+      callId: "call_del_1",
+      name: "mcp__nous-hub__nous_bot_delegate",
+      input: { targetBot: "worker-a" },
+      toolCategory: "delegate",
+      delegatedSessionId: "sess_child_1",
+      batchId: "batch_1",
+    });
+    expect(CanonicalTurnEventSchema.parse(toolStart).type).toBe("tool_start");
+
+    const toolEnd = ToolResultEventSchema.parse({
+      type: "tool_end",
+      callId: "call_del_1",
+      output: "Delegated",
+      isError: false,
+      durationMs: 320,
+      toolCategory: "delegate",
+      delegatedSessionId: "sess_child_1",
+      batchId: "batch_1",
+    });
+    expect(CanonicalTurnEventSchema.parse(toolEnd).type).toBe("tool_end");
+
+    // 5. SessionRecordSchema edgeKind / logicalLaneId / peakContextTokens
+    const sess = SessionSummarySchema.parse({
+      id: "sess_gen2",
+      botId: "bot_coord",
+      nodeId: "node-primary",
+      parentSessionId: "sess_gen1",
+      rootSessionId: "sess_gen1",
+      edgeKind: "rollover",
+      logicalLaneId: "sess_gen1",
+      delegationDepth: 0,
+      entityKey: null,
+      title: "Feature rollout",
+      source: "web",
+      projectId: null,
+      workstreamId: "ws_1",
+      stageTag: null,
+      contextMode: "standard",
+      worktreeId: null,
+      worktreePath: null,
+      branchName: null,
+      provider: "gemini-acp",
+      model: "gemini-2.5-pro",
+      effort: "medium",
+      contextWindowTokens: 1_000_000,
+      lastTurnInputTokens: 200_000,
+      lastTurnContextTokens: 80_000,
+      peakContextTokens: 80_000,
+      nativeSessionRef: null,
+      generation: 1,
+      status: "idle",
+      turnCount: 2,
+      stepCount: 8,
+      totalInputTokens: 200_000,
+      totalCachedTokens: 150_000,
+      totalOutputTokens: 4_000,
+      continuityBrief: "## 当前目标\nContinue",
+      rolledOverTo: null,
+      archived: false,
+      pinned: false,
+      firstUserPreview: null,
+      lastMessagePreview: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(sess.edgeKind).toBe("rollover");
+    expect(sess.logicalLaneId).toBe("sess_gen1");
+    expect(sess.peakContextTokens).toBe(80_000);
+
+    // 6. TaskTraceResponseSchema & RolloverChainResponseSchema
+    const trace = TaskTraceResponseSchema.parse({
+      rootSessionId: "sess_root",
+      workstreamId: "ws_1",
+      generatedAt: now,
+      summary: {
+        botCount: 2,
+        sessionCount: 3,
+        delegationCount: 2,
+        rolloverCount: 1,
+        stepCount: 14,
+        llmMs: 12_000,
+        toolMs: 8_000,
+        approvalWaitMs: 35_000,
+        tokens: q,
+      },
+      bots: [
+        {
+          botId: "bot_coord",
+          name: "coordinator",
+          slug: "coordinator",
+          nodeId: "node-primary",
+          nodeName: "Primary Node",
+          status: "idle",
+          sessionCount: 2,
+          rolloverCount: 1,
+          stepCount: 10,
+          llmMs: 8_000,
+          toolMs: 5_000,
+          approvalWaitMs: 0,
+          peakContextTokens: 80_000,
+          contextWindowTokens: 272_000,
+          tokens: q,
+          sessions: [
+            {
+              sessionId: "sess_root",
+              botId: "bot_coord",
+              nodeId: "node-primary",
+              parentSessionId: null,
+              rootSessionId: "sess_root",
+              logicalLaneId: "sess_root",
+              edgeKind: "root",
+              generationIndex: 1,
+              title: "Root task",
+              status: "closed",
+              provider: "codex-acp",
+              model: "gpt-5.4",
+              turnCount: 3,
+              stepCount: 10,
+              peakContextTokens: 220_000,
+              contextWindowTokens: 272_000,
+              rolledOverTo: "sess_root_g2",
+              rolloverReason: "Context window ratio 80.9% >= 80%",
+              continuityBrief: "## 当前目标\nShip feature",
+              tokens: q,
+              llmMs: 8_000,
+              toolMs: 5_000,
+              approvalWaitMs: 0,
+              createdAt: now - 60_000,
+              updatedAt: now - 30_000,
+              closedAt: now - 30_000,
+            },
+          ],
+        },
+      ],
+      edges: [
+        {
+          fromBotId: "bot_coord",
+          toBotId: "bot_worker",
+          kind: "delegation",
+          roundCount: 2,
+          reportCount: 2,
+          rounds: [
+            {
+              roundIndex: 1,
+              sessionId: "sess_child_1",
+              fromSessionId: "sess_root",
+              title: "Initial build",
+              isContinuation: false,
+              createdAt: now - 50_000,
+              status: "idle",
+            },
+            {
+              roundIndex: 2,
+              sessionId: "sess_child_1",
+              fromSessionId: "sess_root",
+              title: "Follow-up fix",
+              isContinuation: true,
+              createdAt: now - 20_000,
+              status: "idle",
+            },
+          ],
+        },
+      ],
+      anomalies: [
+        {
+          code: "L2_APPROVAL_WAIT",
+          sessionId: "sess_child_1",
+          botId: "bot_worker",
+          waitMs: 35_000,
+        },
+      ],
+    });
+    expect(trace.edges[0]?.rounds[1]?.isContinuation).toBe(true);
+    expect(trace.anomalies[0]?.code).toBe("L2_APPROVAL_WAIT");
+
+    const chain = RolloverChainResponseSchema.parse({
+      logicalLaneId: "sess_root",
+      currentSessionId: "sess_root",
+      latestSessionId: "sess_root_g2",
+      rolloverCount: 1,
+      generations: [
+        {
+          generationIndex: 1,
+          sessionId: "sess_root",
+          botId: "bot_coord",
+          nodeId: "node-primary",
+          edgeKind: "root",
+          title: "Root task",
+          status: "closed",
+          provider: "codex-acp",
+          model: "gpt-5.4",
+          turnCount: 3,
+          stepCount: 10,
+          tokens: q,
+          peakContextTokens: 220_000,
+          contextWindowTokens: 272_000,
+          rolledOverTo: "sess_root_g2",
+          rolloverReason: "Context window ratio 80.9% >= 80%",
+          continuityBrief: "## 当前目标\nShip feature",
+          createdAt: now - 60_000,
+          updatedAt: now - 30_000,
+          closedAt: now - 30_000,
+        },
+      ],
+    });
+    expect(chain.rolloverCount).toBe(1);
+
+    // 7. Extended ObservatoryOverviewSchema with range, dailyUsage, byBot, recentRuns, toolLatencyByCategory
+    const fullObs = ObservatoryOverviewSchema.parse({
+      generatedAt: now,
+      filters: { range: "7d", rangeHours: 168 },
+      tokens: {
+        totalInput: 1_000_000,
+        totalCached: 900_000,
+        totalOutput: 20_000,
+        cacheHitRatio: 0.9,
+        uncachedInput: 100_000,
+        weightedCostUnits: 270_000,
+      },
+      sessions: { total: 3, byStatus: { idle: 2, closed: 1 } },
+      jobs: { total: 4, byState: { succeeded: 4 } },
+      drafts: { proposed: 0, applied: 0, rejected: 0 },
+      toolStats: [],
+      nodes: [],
+      dailyUsage: [
+        {
+          date: "2026-12-24",
+          uncachedInput: 100_000,
+          cachedInput: 900_000,
+          output: 20_000,
+          grossInput: 1_000_000,
+          steps: 14,
+          sessions: 3,
+        },
+      ],
+      byBot: [
+        {
+          botId: "bot_coord",
+          name: "coordinator",
+          slug: "coordinator",
+          sessionCount: 2,
+          uncachedInput: 60_000,
+          cachedInput: 540_000,
+          output: 12_000,
+          grossInput: 600_000,
+          cacheHitRatio: 0.9,
+          weightedCostUnits: 162_000,
+        },
+      ],
+      recentRuns: [
+        {
+          rootSessionId: "sess_root",
+          latestSessionId: "sess_root_g2",
+          title: "Root task",
+          status: "idle",
+          bots: [
+            { botId: "bot_coord", name: "coordinator" },
+            { botId: "bot_worker", name: "worker" },
+          ],
+          sessionCount: 3,
+          delegationCount: 1,
+          rolloverCount: 1,
+          stepCount: 14,
+          uncachedInput: 100_000,
+          cachedInput: 900_000,
+          output: 20_000,
+          cacheHitRatio: 0.9,
+          hasDelegation: true,
+          hasRollover: true,
+          isAbnormal: false,
+          startedAt: now - 60_000,
+          updatedAt: now,
+        },
+      ],
+      toolLatencyByCategory: [
+        { category: "shell", calls: 10, p50Ms: 120, p95Ms: 850, avgMs: 240, errorRate: 0.1 },
+        { category: "approval_wait", calls: 1, p50Ms: 35_000, p95Ms: 35_000, avgMs: 35_000, errorRate: 0 },
+      ],
+    });
+    expect(fullObs.filters?.range).toBe("7d");
+    expect(fullObs.toolLatencyByCategory[1]?.category).toBe("approval_wait");
   });
 });

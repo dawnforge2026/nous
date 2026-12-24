@@ -67,6 +67,9 @@ describe("Nous v0.7.2 Wave 2 Web Core Utilities & Shared Components", () => {
     const folded = foldRolloverChains(linear);
     expect(folded).toHaveLength(2);
     expect(folded[0]).toEqual({
+      logicalLaneId: "s1",
+      rolloverCount: 2,
+      generationIndex: 3,
       latest: linear[0],
       segments: [linear[3], linear[2], linear[0]],
       segmentCount: 3,
@@ -74,6 +77,9 @@ describe("Nous v0.7.2 Wave 2 Web Core Utilities & Shared Components", () => {
       rootId: "s1",
     });
     expect(folded[1]).toEqual({
+      logicalLaneId: "standalone",
+      rolloverCount: 0,
+      generationIndex: 1,
       latest: linear[1],
       segments: [linear[1]],
       segmentCount: 1,

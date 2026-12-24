@@ -5,11 +5,11 @@ import "@xterm/xterm/css/xterm.css";
 import { toast } from "sonner";
 import {
   AlertTriangle,
-  ArrowUpRight,
   Brain,
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   FileCode2,
   Folder,
@@ -26,6 +26,7 @@ import {
   Plus,
   RefreshCw,
   RotateCw,
+  ShieldAlert,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -34,21 +35,23 @@ import {
   WifiOff,
   Wrench,
   X,
+  Zap,
 } from "lucide-react";
 import {
   fetchRepoFile,
   fetchRepoTree,
   fetchSessionEvents,
+  fetchTaskTrace,
   formatByteSize,
   formatCompactNumber,
   formatNodeDisplay,
   getHubApiToken,
-  getSessionDisplayTitle,
   hubFetch,
   isCrossOriginHub,
   toWsUrl,
   type BotSummary,
   type DurableEventRecord,
+  type LiveStepUsage,
   type NodeSummary,
   type ProjectSummary,
   type PtyListResponse,
@@ -56,25 +59,40 @@ import {
   type RepoFileContent,
   type RepoFileEntry,
   type SessionSummary,
+  type TaskTraceAnomaly,
+  type TaskTraceBot,
+  type TaskTraceResponse,
+  type TaskTraceSession,
   type WorktreeLiveDiffResponse,
 } from "../lib/api.js";
 import {
   buildConversationTimeline,
+  computeCacheHitPercent,
   describeToolCall,
   formatToolPayload,
   parseChannelMessage,
   parseChildReport,
   resolveCheckpointDiffRefs,
+  type ConversationTurn,
   type ToolExecutionStep,
 } from "../lib/chat-stream.js";
 import { copyTextToClipboard, macDragRegionProps } from "../lib/platform.js";
 import {
   foldRolloverChains,
   formatDurationHuman,
+  formatRolloverBadge,
+  formatTokenCompact,
   getSessionStatusMeta,
+  getTokenMetricValue,
+  mergeLiveStepUsageIntoTrace,
+  sanitizeSessionTitle,
+  TOKEN_METRIC_LABELS,
+  type TokenMetricMode,
 } from "../lib/rollover-chains.js";
 import { DiffViewerPanel } from "./DiffViewerPanel.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
+import { TaskCollaborationGraph } from "./TaskCollaborationGraph.js";
+import { getBotVizColor, TokenFinOpsSankey } from "./TokenFinOpsSankey.js";
 
 export type InspectorTab = "diff" | "child" | "terminal" | "files" | "info";
 export type InspectorDiffMode = "working_tree" | "staged" | "vs_base" | "checkpoint";
@@ -121,6 +139,12 @@ export interface RightInspectorProps {
   initialFilePath?: string | null;
   /** Called once `initialFilePath` has been consumed by the Files tab. */
   onClearInitialFilePath?: () => void;
+  /** Live WS `step_usage` map keyed by `sessionId` for real-time trace & Sankey updates. */
+  liveStepUsageBySession?: Record<string, LiveStepUsage>;
+  /** Optional Bot ID to focus immediately when opened from a delegation card in ConversationStage. */
+  initialFocusBotId?: string | null;
+  /** Called once `initialFocusBotId` has been consumed by the collaboration tab. */
+  onClearInitialFocusBotId?: () => void;
   /** Session ID associated with the latest WebSocket event tick so child event refreshes ignore unrelated Bots (PR-C-4). */
   lastEventSessionId?: string | null;
   /** Optional external callback when a clickable file path is triggered inside Inspector Markdown. */
@@ -2304,6 +2328,1001 @@ function InspectorTerminalPane({
 }
 
 // =========================================================================
+// Dual-Mode Collaboration Topology & Token FinOps Panel (v0.7.2b §3)
+// =========================================================================
+
+const TRACE_METRIC_ORDER: readonly TokenMetricMode[] = ["gross", "uncached", "weighted"];
+const TRACE_REFRESH_THROTTLE_MS = 1800;
+
+function formatTraceAnomalyDisplay(anomaly: TaskTraceAnomaly): {
+  label: string;
+  badgeClass: string;
+  title: string;
+} {
+  switch (anomaly.code) {
+    case "L2_APPROVAL_WAIT": {
+      const waitMs = anomaly.waitMs ?? 0;
+      return {
+        label: `L2 审批等待 ${formatDurationHuman(waitMs)}`,
+        badgeClass: "ui-badge-warn",
+        title: `会话 ${anomaly.sessionId} 存在累计 ${formatDurationHuman(waitMs)} 的 L2 人工审批等待`,
+      };
+    }
+    case "HIGH_ROLLOVER": {
+      const count = anomaly.rolloverCount ?? 0;
+      return {
+        label: count > 0 ? `滚新 ${count} 次` : "高频滚新",
+        badgeClass: "ui-badge-warn",
+        title: `同一逻辑泳道发生 ${count} 次上下文滚新`,
+      };
+    }
+    case "LONG_TOOL_RUN": {
+      const dur = anomaly.durationMs ? ` · ${formatDurationHuman(anomaly.durationMs)}` : "";
+      const cat = anomaly.toolCategory ? ` (${anomaly.toolCategory})` : "";
+      return {
+        label: `长工具运行${cat}${dur}`,
+        badgeClass: "ui-badge-warn",
+        title: anomaly.message || `工具执行耗时较长${dur}`,
+      };
+    }
+    case "SESSION_ERROR":
+    default: {
+      return {
+        label: "会话异常",
+        badgeClass: "ui-badge-danger",
+        title: anomaly.message || `会话 ${anomaly.sessionId} 出现执行异常`,
+      };
+    }
+  }
+}
+
+function formatTraceSessionPillTitle(sess: TaskTraceSession): string {
+  const cleaned = sanitizeSessionTitle(sess.title ?? "", 18);
+  if (cleaned) return cleaned;
+  if (sess.stageTag?.trim()) return sess.stageTag.trim();
+  return sess.sessionId.slice(0, 10);
+}
+
+function InspectorChildSessionStream({
+  sessionId,
+  turns,
+  loading,
+  theme,
+  onOpenFile,
+}: {
+  sessionId: string | null;
+  turns: ConversationTurn[];
+  loading: boolean;
+  theme: "light" | "dark";
+  onOpenFile: (filePath: string) => void;
+}) {
+  if (loading && turns.length === 0) {
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <div className="nous-skeleton" style={{ height: 32, width: "80%" }} />
+        <div className="nous-skeleton" style={{ height: 22, width: "60%" }} />
+        <div className="nous-skeleton" style={{ height: 60, width: "100%" }} />
+      </div>
+    );
+  }
+  if (turns.length === 0) {
+    return (
+      <div style={{ fontSize: 12.5, color: "var(--text-muted)", padding: "8px 0" }}>
+        该会话尚无持久化事件记录。
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      {turns.map((t) => {
+        const parsedUser = t.userEvent ? parseChannelMessage(t.userEvent.text) : null;
+        return (
+          <div
+            key={`${sessionId ?? "none"}:${t.turnIndex}`}
+            style={{ display: "flex", flexDirection: "column", gap: 8 }}
+          >
+            {parsedUser && (
+              <div
+                style={{
+                  padding: "8px 11px",
+                  borderRadius: 9,
+                  background: "var(--bg-subtle)",
+                  fontSize: 12.5,
+                  whiteSpace: "pre-wrap",
+                  wordBreak: "break-word",
+                }}
+              >
+                {parsedUser.body}
+              </div>
+            )}
+            {t.thinkingText && (
+              <ChildThinkingCompact text={t.thinkingText} durationMs={t.thinkingDurationMs} />
+            )}
+            <ChildTurnToolsCompact tools={t.tools} />
+            {t.assistantFinal && (
+              <MarkdownRenderer
+                content={t.assistantFinal.finalText}
+                eventId={`child_${t.assistantFinal.eventId}`}
+                theme={theme}
+                onFileClick={onOpenFile}
+              />
+            )}
+            {t.error && (
+              <div
+                style={{
+                  padding: "7px 10px",
+                  borderRadius: 8,
+                  background: "var(--status-danger-bg)",
+                  color: "var(--status-danger)",
+                  fontSize: 12,
+                }}
+              >
+                <strong>{t.error.code}：</strong>
+                {t.error.message}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+interface InspectorCollaborationPanelProps {
+  trace: TaskTraceResponse;
+  maximized: boolean;
+  theme: "light" | "dark";
+  activeSessionId: string | null;
+  metric: TokenMetricMode;
+  onChangeMetric: (m: TokenMetricMode) => void;
+  selectedBot: TaskTraceBot | null;
+  selectedBotIndex: number;
+  selectedSession: TaskTraceSession | null;
+  onSelectBot: (botId: string) => void;
+  onSelectSession: (sessionId: string) => void;
+  onOpenSessionInMain: (sessionId: string) => void;
+  onRefreshTrace: () => void;
+  traceRefreshing: boolean;
+  childTurns: ConversationTurn[];
+  childLoading: boolean;
+  onRefreshChildEvents: () => void;
+  onOpenFile: (filePath: string) => void;
+}
+
+function InspectorCollaborationPanel({
+  trace,
+  maximized,
+  theme,
+  activeSessionId,
+  metric,
+  onChangeMetric,
+  selectedBot,
+  selectedBotIndex,
+  selectedSession,
+  onSelectBot,
+  onSelectSession,
+  onOpenSessionInMain,
+  onRefreshTrace,
+  traceRefreshing,
+  childTurns,
+  childLoading,
+  onRefreshChildEvents,
+  onOpenFile,
+}: InspectorCollaborationPanelProps) {
+  const [copiedRoot, setCopiedRoot] = useState(false);
+
+  const selectedBotColor = getBotVizColor(selectedBotIndex >= 0 ? selectedBotIndex : 0);
+  const botSessionsNewestFirst = useMemo(
+    () => (selectedBot ? [...selectedBot.sessions].reverse() : []),
+    [selectedBot],
+  );
+
+  const botAnomalies = useMemo(() => {
+    if (!selectedBot) return trace.anomalies;
+    const matched = trace.anomalies.filter((a) => a.botId === selectedBot.botId);
+    return matched.length > 0 ? matched : [];
+  }, [trace.anomalies, selectedBot]);
+
+  const activeTokens = selectedSession?.tokens ?? selectedBot?.tokens ?? trace.summary.tokens;
+  const activeCacheHitPct = computeCacheHitPercent(activeTokens.grossInput, activeTokens.cachedInput);
+  const botCacheHitPct = selectedBot
+    ? computeCacheHitPercent(selectedBot.tokens.grossInput, selectedBot.tokens.cachedInput)
+    : activeCacheHitPct;
+  const selectedSessionMeta = selectedSession
+    ? getSessionStatusMeta(selectedSession.status)
+    : selectedBot
+      ? getSessionStatusMeta(selectedBot.status)
+      : null;
+
+  const isViewingSelectedInMain = Boolean(
+    selectedSession && activeSessionId && selectedSession.sessionId === activeSessionId,
+  );
+  const rolloverBadgeText = formatRolloverBadge(trace.summary.rolloverCount);
+
+  const handleCopyRootId = async () => {
+    const ok = await copyTextToClipboard(trace.rootSessionId);
+    if (ok) {
+      setCopiedRoot(true);
+      toast.success("已复制根会话 ID");
+      window.setTimeout(() => setCopiedRoot(false), 1500);
+    }
+  };
+
+  // Shared sticky header strip: rootSessionId pill + 3-metric switcher + refresh
+  const headerStrip = (
+    <div
+      style={{
+        padding: "8px 12px",
+        borderBottom: "1px solid var(--border-hairline)",
+        background: "var(--bg-sidebar)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 8,
+        flexWrap: "wrap",
+        flexShrink: 0,
+      }}
+    >
+      <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
+        <button
+          type="button"
+          className="ui-badge mono"
+          onClick={() => void handleCopyRootId()}
+          title={`任务树根会话：${trace.rootSessionId}（点击复制）`}
+          style={{
+            cursor: "pointer",
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 4,
+            border: "1px solid var(--border-hairline)",
+          }}
+        >
+          <span>root:{trace.rootSessionId.slice(0, 10)}</span>
+          {copiedRoot ? <Check size={10} color="var(--status-ok)" /> : <Copy size={10} />}
+        </button>
+        <span className="ui-badge mono" title="参与协作的 Bot 数 · 物理 Session 总数">
+          {trace.summary.botCount}·{trace.summary.sessionCount}
+        </span>
+        {rolloverBadgeText && (
+          <span className="ui-badge mono" title={`整棵任务树累计滚新 ${trace.summary.rolloverCount} 次`}>
+            {rolloverBadgeText}
+          </span>
+        )}
+      </div>
+
+      <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+        <div
+          className="nous-segmented"
+          role="group"
+          aria-label="Token 统计口径"
+          style={{ display: "inline-flex", gap: 2 }}
+        >
+          {TRACE_METRIC_ORDER.map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              className="nous-segmented-item"
+              data-active={metric === mode ? "true" : "false"}
+              style={{ fontSize: 11, padding: "2px 7px" }}
+              onClick={() => onChangeMetric(mode)}
+            >
+              {TOKEN_METRIC_LABELS[mode]}
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          className="ui-btn ui-btn-xs"
+          onClick={() => {
+            onRefreshTrace();
+            onRefreshChildEvents();
+          }}
+          title="刷新任务拓扑与会话流"
+        >
+          <RefreshCw size={12} className={traceRefreshing || childLoading ? "animate-spin" : ""} />
+        </button>
+      </div>
+    </div>
+  );
+
+  const openInMainButton = selectedSession ? (
+    <button
+      type="button"
+      className="ui-btn ui-btn-xs"
+      disabled={isViewingSelectedInMain}
+      onClick={() => onOpenSessionInMain(selectedSession.sessionId)}
+      title={
+        isViewingSelectedInMain
+          ? "当前已在中间主对话区查看该会话"
+          : "在中间主对话区打开该会话（右侧保留完整任务树拓扑）"
+      }
+      style={{ flexShrink: 0 }}
+    >
+      <span>{isViewingSelectedInMain ? "当前查看中" : "↗ 在中间打开"}</span>
+    </button>
+  ) : null;
+
+  const anomalyBadgesRow = botAnomalies.length > 0 && (
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+      {botAnomalies.map((anomaly, idx) => {
+        const display = formatTraceAnomalyDisplay(anomaly);
+        return (
+          <span
+            key={`${anomaly.code}:${anomaly.sessionId}:${idx}`}
+            className={`ui-badge ${display.badgeClass}`}
+            title={display.title}
+            style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11 }}
+          >
+            {anomaly.code === "L2_APPROVAL_WAIT" ? (
+              <ShieldAlert size={10} />
+            ) : anomaly.code === "HIGH_ROLLOVER" ? (
+              <Zap size={10} />
+            ) : (
+              <AlertTriangle size={10} />
+            )}
+            <span>{display.label}</span>
+          </span>
+        );
+      })}
+    </div>
+  );
+
+  // =========================================================================
+  // Maximized Mode (Full-Screen 2x2 Linked Layout)
+  // =========================================================================
+  if (maximized) {
+    const durLlm = selectedSession?.llmMs ?? selectedBot?.llmMs ?? 0;
+    const durTool = selectedSession?.toolMs ?? selectedBot?.toolMs ?? 0;
+    const durApproval = selectedSession?.approvalWaitMs ?? selectedBot?.approvalWaitMs ?? 0;
+
+    return (
+      <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" }}>
+        {headerStrip}
+
+        <div
+          style={{
+            flex: 1,
+            minHeight: 0,
+            overflowY: "auto",
+            padding: 14,
+            display: "flex",
+            flexDirection: "column",
+            gap: 14,
+          }}
+        >
+          {/* Upper 2-Column Split: Left Expanded Topology + Right 3-Layer Token Sankey */}
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "minmax(0, 1.05fr) minmax(0, 1.15fr)",
+              gap: 14,
+              alignItems: "start",
+            }}
+          >
+            <section
+              style={{
+                border: "1px solid var(--border-hairline)",
+                borderRadius: "var(--radius-md)",
+                background: "var(--bg-sidebar)",
+                padding: 12,
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+                minWidth: 0,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-primary)" }}>
+                  跨机协作拓扑
+                </span>
+                <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                  委派 {trace.summary.delegationCount} 轮 · {trace.summary.stepCount} 步
+                </span>
+              </div>
+              <TaskCollaborationGraph
+                trace={trace}
+                activeSessionId={activeSessionId}
+                selectedBotId={selectedBot?.botId ?? null}
+                metric={metric}
+                mode="expanded"
+                onSelectBot={onSelectBot}
+              />
+            </section>
+
+            <section
+              style={{
+                border: "1px solid var(--border-hairline)",
+                borderRadius: "var(--radius-md)",
+                background: "var(--bg-sidebar)",
+                padding: 12,
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+                minWidth: 0,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-primary)" }}>
+                  Token 成本流向 · {TOKEN_METRIC_LABELS[metric]}
+                </span>
+                <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                  总计 {formatTokenCompact(getTokenMetricValue(trace.summary.tokens, metric))}
+                </span>
+              </div>
+              <TokenFinOpsSankey
+                trace={trace}
+                metric={metric}
+                mode="expanded"
+                selectedBotId={selectedBot?.botId ?? null}
+                onSelectBot={onSelectBot}
+              />
+            </section>
+          </div>
+
+          {/* Lower 2-Column Split: Left Bot Sessions + 4-Quadrant Breakdown + Anomalies | Right Full Stream */}
+          {selectedBot && (
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "minmax(320px, 0.92fr) minmax(0, 1.35fr)",
+                gap: 14,
+                alignItems: "start",
+                flex: 1,
+                minHeight: 360,
+              }}
+            >
+              {/* Lower Left: Sessions list + 4-Quadrant Token & Duration Breakdown + Anomalies */}
+              <div
+                style={{
+                  border: "1px solid var(--border-hairline)",
+                  borderRadius: "var(--radius-md)",
+                  background: "var(--bg-surface)",
+                  padding: 12,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                  minWidth: 0,
+                }}
+              >
+                {/* Selected Bot Header */}
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                    <span
+                      style={{
+                        width: 10,
+                        height: 10,
+                        borderRadius: 999,
+                        background: selectedBotColor,
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span style={{ fontSize: 13.5, fontWeight: 650, color: "var(--text-primary)" }}>
+                      {selectedBot.name}
+                    </span>
+                    <span className="ui-badge mono" style={{ fontSize: 10.5 }}>
+                      {selectedBot.nodeName || selectedBot.nodeId}
+                    </span>
+                    {selectedBot.rolloverCount > 0 && (
+                      <span className="ui-badge mono" style={{ fontSize: 10.5 }}>
+                        {formatRolloverBadge(selectedBot.rolloverCount)}
+                      </span>
+                    )}
+                  </div>
+                  {openInMainButton}
+                </div>
+
+                {anomalyBadgesRow}
+
+                {/* Selected Bot Generation / Session List */}
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)" }}>
+                    历代会话 / 子任务 ({botSessionsNewestFirst.length})
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 5, maxHeight: 220, overflowY: "auto" }}>
+                    {botSessionsNewestFirst.map((s) => {
+                      const isSel = selectedSession?.sessionId === s.sessionId;
+                      const isMain = activeSessionId === s.sessionId;
+                      const meta = getSessionStatusMeta(s.status);
+                      const metricVal = getTokenMetricValue(s.tokens, metric);
+                      return (
+                        <button
+                          key={s.sessionId}
+                          type="button"
+                          onClick={() => onSelectSession(s.sessionId)}
+                          style={{
+                            width: "100%",
+                            textAlign: "left",
+                            padding: "7px 9px",
+                            borderRadius: "var(--radius-sm)",
+                            border: isSel
+                              ? `1px solid ${selectedBotColor}`
+                              : "1px solid var(--border-hairline)",
+                            background: isSel
+                              ? `color-mix(in srgb, ${selectedBotColor} 11%, var(--bg-surface))`
+                              : "var(--bg-subtle)",
+                            cursor: "pointer",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 3,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                              <span className={`status-dot ${meta.dotClass}`} style={{ flexShrink: 0 }} />
+                              <span className="mono" style={{ fontSize: 11, fontWeight: 650, color: "var(--text-primary)", flexShrink: 0 }}>
+                                Gen#{s.generationIndex}
+                              </span>
+                              <span
+                                style={{
+                                  fontSize: 12,
+                                  color: "var(--text-primary)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {formatTraceSessionPillTitle(s)}
+                              </span>
+                              {isMain && (
+                                <span className="ui-badge ui-badge-accent" style={{ fontSize: 10, padding: "0 4px" }}>
+                                  当前
+                                </span>
+                              )}
+                            </span>
+                            <span className="mono" style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)", flexShrink: 0 }}>
+                              {formatTokenCompact(metricVal)}
+                            </span>
+                          </div>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, fontSize: 11, color: "var(--text-muted)" }}>
+                            <span>
+                              {meta.shortLabel} · {s.turnCount} 轮 · {s.stepCount} 步
+                            </span>
+                            <span className="mono">{s.sessionId.slice(0, 12)}</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* 4-Quadrant Token Breakdown Table */}
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)" }}>
+                    Token 四象限明细{selectedSession ? `（Gen#${selectedSession.generationIndex}）` : ""}
+                  </div>
+                  <table
+                    style={{
+                      width: "100%",
+                      borderCollapse: "collapse",
+                      fontSize: 12,
+                      fontVariantNumeric: "tabular-nums",
+                    }}
+                  >
+                    <thead>
+                      <tr style={{ borderBottom: "1px solid var(--border-hairline)", color: "var(--text-muted)", fontSize: 11 }}>
+                        <th style={{ textAlign: "left", padding: "4px 6px", fontWeight: 500 }}>指标</th>
+                        <th style={{ textAlign: "right", padding: "4px 6px", fontWeight: 500 }}>当前会话</th>
+                        {selectedBot.sessions.length > 1 && (
+                          <th style={{ textAlign: "right", padding: "4px 6px", fontWeight: 500 }}>Bot 累计</th>
+                        )}
+                      </tr>
+                    </thead>
+                    <tbody className="mono">
+                      <tr style={{ borderBottom: "1px solid var(--border-hairline)" }}>
+                        <td style={{ padding: "5px 6px", fontFamily: "var(--font-sans)", color: "var(--text-secondary)" }}>毛输入</td>
+                        <td style={{ textAlign: "right", padding: "5px 6px" }}>{formatTokenCompact(activeTokens.grossInput)}</td>
+                        {selectedBot.sessions.length > 1 && (
+                          <td style={{ textAlign: "right", padding: "5px 6px", color: "var(--text-muted)" }}>{formatTokenCompact(selectedBot.tokens.grossInput)}</td>
+                        )}
+                      </tr>
+                      <tr style={{ borderBottom: "1px solid var(--border-hairline)" }}>
+                        <td style={{ padding: "5px 6px", fontFamily: "var(--font-sans)", color: "var(--text-secondary)" }}>缓存读 · 命中率</td>
+                        <td style={{ textAlign: "right", padding: "5px 6px" }}>
+                          {formatTokenCompact(activeTokens.cachedInput)} ({activeCacheHitPct}%)
+                        </td>
+                        {selectedBot.sessions.length > 1 && (
+                          <td style={{ textAlign: "right", padding: "5px 6px", color: "var(--text-muted)" }}>
+                            {formatTokenCompact(selectedBot.tokens.cachedInput)} ({botCacheHitPct}%)
+                          </td>
+                        )}
+                      </tr>
+                      <tr style={{ borderBottom: "1px solid var(--border-hairline)" }}>
+                        <td style={{ padding: "5px 6px", fontFamily: "var(--font-sans)", color: "var(--text-secondary)" }}>净新增</td>
+                        <td style={{ textAlign: "right", padding: "5px 6px", fontWeight: 600 }}>{formatTokenCompact(activeTokens.uncachedInput)}</td>
+                        {selectedBot.sessions.length > 1 && (
+                          <td style={{ textAlign: "right", padding: "5px 6px", color: "var(--text-muted)" }}>{formatTokenCompact(selectedBot.tokens.uncachedInput)}</td>
+                        )}
+                      </tr>
+                      <tr style={{ borderBottom: "1px solid var(--border-hairline)" }}>
+                        <td style={{ padding: "5px 6px", fontFamily: "var(--font-sans)", color: "var(--text-secondary)" }}>输出</td>
+                        <td style={{ textAlign: "right", padding: "5px 6px" }}>{formatTokenCompact(activeTokens.output)}</td>
+                        {selectedBot.sessions.length > 1 && (
+                          <td style={{ textAlign: "right", padding: "5px 6px", color: "var(--text-muted)" }}>{formatTokenCompact(selectedBot.tokens.output)}</td>
+                        )}
+                      </tr>
+                      <tr>
+                        <td style={{ padding: "5px 6px", fontFamily: "var(--font-sans)", color: "var(--text-secondary)" }}>等效成本</td>
+                        <td style={{ textAlign: "right", padding: "5px 6px", fontWeight: 600 }}>{formatTokenCompact(activeTokens.weightedCostUnits)}</td>
+                        {selectedBot.sessions.length > 1 && (
+                          <td style={{ textAlign: "right", padding: "5px 6px", color: "var(--text-muted)" }}>{formatTokenCompact(selectedBot.tokens.weightedCostUnits)}</td>
+                        )}
+                      </tr>
+                    </tbody>
+                  </table>
+
+                  {/* Duration Breakdown: LLM / Tool / L2 Approval */}
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+                      gap: 6,
+                      paddingTop: 4,
+                    }}
+                  >
+                    <div
+                      style={{
+                        padding: "6px 8px",
+                        borderRadius: "var(--radius-sm)",
+                        background: "var(--bg-subtle)",
+                        border: "1px solid var(--border-hairline)",
+                      }}
+                    >
+                      <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>LLM 耗时</div>
+                      <div className="mono" style={{ fontSize: 12, fontWeight: 600, marginTop: 2 }}>
+                        {formatDurationHuman(durLlm)}
+                      </div>
+                    </div>
+                    <div
+                      style={{
+                        padding: "6px 8px",
+                        borderRadius: "var(--radius-sm)",
+                        background: "var(--bg-subtle)",
+                        border: "1px solid var(--border-hairline)",
+                      }}
+                    >
+                      <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>工具耗时</div>
+                      <div className="mono" style={{ fontSize: 12, fontWeight: 600, marginTop: 2 }}>
+                        {formatDurationHuman(durTool)}
+                      </div>
+                    </div>
+                    <div
+                      style={{
+                        padding: "6px 8px",
+                        borderRadius: "var(--radius-sm)",
+                        background: durApproval >= 1000 ? "var(--status-warn-bg)" : "var(--bg-subtle)",
+                        border: "1px solid var(--border-hairline)",
+                      }}
+                    >
+                      <div style={{ fontSize: 10.5, color: durApproval >= 1000 ? "var(--status-warn)" : "var(--text-muted)" }}>
+                        L2 审批
+                      </div>
+                      <div
+                        className="mono"
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 600,
+                          marginTop: 2,
+                          color: durApproval >= 1000 ? "var(--status-warn)" : "var(--text-primary)",
+                        }}
+                      >
+                        {formatDurationHuman(durApproval)}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Lower Right: Full Conversation & Tool Execution Stream */}
+              <div
+                style={{
+                  border: "1px solid var(--border-hairline)",
+                  borderRadius: "var(--radius-md)",
+                  background: "var(--bg-surface)",
+                  display: "flex",
+                  flexDirection: "column",
+                  minWidth: 0,
+                  minHeight: 360,
+                  maxHeight: "62vh",
+                  overflow: "hidden",
+                }}
+              >
+                <div
+                  style={{
+                    padding: "8px 12px",
+                    borderBottom: "1px solid var(--border-hairline)",
+                    background: "var(--bg-sidebar)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexShrink: 0,
+                  }}
+                >
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                    {selectedSessionMeta && (
+                      <span className={`ui-badge ${selectedSessionMeta.badgeClass}`}>
+                        <span className={`status-dot ${selectedSessionMeta.dotClass}`} />
+                        <span>{selectedSessionMeta.shortLabel}</span>
+                      </span>
+                    )}
+                    <span
+                      style={{
+                        fontSize: 12.5,
+                        fontWeight: 600,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {selectedSession
+                        ? `Gen#${selectedSession.generationIndex} · ${formatTraceSessionPillTitle(selectedSession)}`
+                        : selectedBot.name}
+                    </span>
+                    {selectedSession && (
+                      <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
+                        {selectedSession.sessionId.slice(0, 12)}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-xs"
+                      onClick={onRefreshChildEvents}
+                      title="刷新当前会话事件流"
+                    >
+                      <RefreshCw size={12} className={childLoading ? "animate-spin" : ""} />
+                    </button>
+                    {openInMainButton}
+                  </div>
+                </div>
+                <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: 14 }}>
+                  <InspectorChildSessionStream
+                    sessionId={selectedSession?.sessionId ?? null}
+                    turns={childTurns}
+                    loading={childLoading}
+                    theme={theme}
+                    onOpenFile={onOpenFile}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // Narrow Mode (~400px Right Drawer Split View)
+  // =========================================================================
+  return (
+    <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" }}>
+      {headerStrip}
+
+      <div
+        style={{
+          flex: 1,
+          minHeight: 0,
+          overflowY: "auto",
+          display: "flex",
+          flexDirection: "column",
+        }}
+      >
+        {/* Upper: Compact Cross-Host Topology + Stacked FinOps Bar & Bot Chips */}
+        <div
+          style={{
+            padding: "10px 12px 12px",
+            borderBottom: "1px solid var(--border-hairline)",
+            background: "var(--bg-sidebar)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 10,
+            flexShrink: 0,
+          }}
+        >
+          <TaskCollaborationGraph
+            trace={trace}
+            activeSessionId={activeSessionId}
+            selectedBotId={selectedBot?.botId ?? null}
+            metric={metric}
+            mode="compact"
+            onSelectBot={onSelectBot}
+          />
+          <TokenFinOpsSankey
+            trace={trace}
+            metric={metric}
+            mode="compact"
+            selectedBotId={selectedBot?.botId ?? null}
+            onSelectBot={onSelectBot}
+          />
+        </div>
+
+        {/* Lower: Selected Bot Drill-Down + Generation Pills + 3-Card Summary + Full Stream */}
+        {selectedBot && (
+          <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
+            {/* Selected Bot Header + 「↗ 在中间打开」 */}
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                <span
+                  style={{
+                    width: 9,
+                    height: 9,
+                    borderRadius: 999,
+                    background: selectedBotColor,
+                    flexShrink: 0,
+                  }}
+                />
+                <span
+                  style={{
+                    fontSize: 13,
+                    fontWeight: 650,
+                    color: "var(--text-primary)",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {selectedBot.name}
+                </span>
+                {selectedSessionMeta && (
+                  <span className={`ui-badge ${selectedSessionMeta.badgeClass}`}>
+                    <span className={`status-dot ${selectedSessionMeta.dotClass}`} />
+                    <span>{selectedSessionMeta.shortLabel}</span>
+                  </span>
+                )}
+              </div>
+              {openInMainButton}
+            </div>
+
+            {/* Generation / Subtask Switcher Pills */}
+            {botSessionsNewestFirst.length > 0 && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }} role="tablist" aria-label="会话代际切换">
+                {botSessionsNewestFirst.map((s) => {
+                  const isSel = selectedSession?.sessionId === s.sessionId;
+                  const isMain = activeSessionId === s.sessionId;
+                  const sMeta = getSessionStatusMeta(s.status);
+                  return (
+                    <button
+                      key={s.sessionId}
+                      type="button"
+                      role="tab"
+                      aria-selected={isSel}
+                      onClick={() => onSelectSession(s.sessionId)}
+                      title={`${s.sessionId} · ${s.turnCount} 轮 · ${s.stepCount} 步`}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 5,
+                        padding: "3px 8px",
+                        borderRadius: 999,
+                        border: isSel
+                          ? `1px solid ${selectedBotColor}`
+                          : "1px solid var(--border-hairline)",
+                        background: isSel
+                          ? `color-mix(in srgb, ${selectedBotColor} 14%, var(--bg-surface))`
+                          : "var(--bg-subtle)",
+                        color: "var(--text-primary)",
+                        fontSize: 11.5,
+                        fontWeight: isSel ? 600 : 500,
+                        cursor: "pointer",
+                        maxWidth: "100%",
+                      }}
+                    >
+                      <span className={`status-dot ${sMeta.dotClass}`} style={{ width: 6, height: 6, flexShrink: 0 }} />
+                      <span className="mono" style={{ flexShrink: 0 }}>Gen#{s.generationIndex}</span>
+                      <span style={{ opacity: 0.7 }}>·</span>
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 120 }}>
+                        {formatTraceSessionPillTitle(s)}
+                      </span>
+                      {isMain && (
+                        <span className="ui-badge ui-badge-accent" style={{ fontSize: 9.5, padding: "0 4px" }}>
+                          当前
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* 3-Card Compact Token Summary: 毛输入 / 净新增+缓存率 / 输出+步数 */}
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 6 }}>
+              <div
+                style={{
+                  padding: "7px 8px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--bg-subtle)",
+                  border: "1px solid var(--border-hairline)",
+                  minWidth: 0,
+                }}
+              >
+                <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>毛输入</div>
+                <div className="mono" style={{ fontSize: 13, fontWeight: 700, marginTop: 2 }}>
+                  {formatTokenCompact(activeTokens.grossInput)}
+                </div>
+                <div className="mono" style={{ fontSize: 10, color: "var(--text-muted)", marginTop: 1 }}>
+                  缓存 {formatTokenCompact(activeTokens.cachedInput)}
+                </div>
+              </div>
+
+              <div
+                style={{
+                  padding: "7px 8px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--bg-subtle)",
+                  border: "1px solid var(--border-hairline)",
+                  minWidth: 0,
+                }}
+              >
+                <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>净新增 · 缓存率</div>
+                <div className="mono" style={{ fontSize: 13, fontWeight: 700, marginTop: 2 }}>
+                  {formatTokenCompact(activeTokens.uncachedInput)}
+                </div>
+                <div className="mono" style={{ fontSize: 10, color: "var(--text-muted)", marginTop: 1 }}>
+                  命中 {activeCacheHitPct}%
+                </div>
+              </div>
+
+              <div
+                style={{
+                  padding: "7px 8px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--bg-subtle)",
+                  border: "1px solid var(--border-hairline)",
+                  minWidth: 0,
+                }}
+              >
+                <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>输出 · 步数</div>
+                <div className="mono" style={{ fontSize: 13, fontWeight: 700, marginTop: 2 }}>
+                  {formatTokenCompact(activeTokens.output)}
+                </div>
+                <div className="mono" style={{ fontSize: 10, color: "var(--text-muted)", marginTop: 1 }}>
+                  {(selectedSession?.stepCount ?? selectedBot.stepCount)} 步 · {(selectedSession?.turnCount ?? 0)} 轮
+                </div>
+              </div>
+            </div>
+
+            {anomalyBadgesRow}
+
+            {/* Selected Session Full Event / Conversation Stream */}
+            <div style={{ borderTop: "1px solid var(--border-hairline)", paddingTop: 10 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+                <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)", display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <Clock size={11} />
+                  <span>会话执行流</span>
+                  {selectedSession && (
+                    <span className="mono" style={{ fontWeight: 400 }}>
+                      ({selectedSession.sessionId.slice(0, 10)})
+                    </span>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  onClick={onRefreshChildEvents}
+                  title="刷新当前会话事件流"
+                >
+                  <RefreshCw size={11} className={childLoading ? "animate-spin" : ""} />
+                </button>
+              </div>
+              <InspectorChildSessionStream
+                sessionId={selectedSession?.sessionId ?? null}
+                turns={childTurns}
+                loading={childLoading}
+                theme={theme}
+                onOpenFile={onOpenFile}
+              />
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// =========================================================================
 // Main RightInspector Component
 // =========================================================================
 
@@ -2320,7 +3339,7 @@ export function RightInspector({
   node,
   project = null,
   nodes,
-  bots,
+  bots: _bots,
   childSessions,
   activeChildSessionId,
   onSelectChildSession,
@@ -2336,6 +3355,9 @@ export function RightInspector({
   allSessions,
   initialFilePath = null,
   onClearInitialFilePath,
+  liveStepUsageBySession,
+  initialFocusBotId = null,
+  onClearInitialFocusBotId,
   lastEventSessionId,
   onOpenFile,
   onEditBotKnowledge,
@@ -2885,8 +3907,298 @@ export function RightInspector({
     );
   }, [session, childSessions, allSessions, chainIds, eventReferencedChildIds, fetchedChildSessionsById]);
 
-  // Resolve effective active child session safely (preventing stale cross-session child IDs)
+  // =========================================================================
+  // 「委派协作」v3 Full-Task-Tree Trace & Live FinOps State (§3)
+  // =========================================================================
+
+  const traceRootId = session ? (session.rootSessionId?.trim() || session.id) : null;
+  const [rawTrace, setRawTrace] = useState<TaskTraceResponse | null>(null);
+  const [traceLoading, setTraceLoading] = useState(false);
+  const [traceRefreshing, setTraceRefreshing] = useState(false);
+  const [traceError, setTraceError] = useState<string | null>(null);
+  const [traceMetric, setTraceMetric] = useState<TokenMetricMode>("gross");
+  const [traceRefreshNonce, setTraceRefreshNonce] = useState(0);
+  const [selectedTraceBotId, setSelectedTraceBotId] = useState<string | null>(null);
+  const [selectedTraceSessionId, setSelectedTraceSessionId] = useState<string | null>(null);
+
+  const loadedTraceRootRef = useRef<string | null>(null);
+  const traceAbortRef = useRef<AbortController | null>(null);
+  const traceThrottleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTraceFetchAtRef = useRef<number>(0);
+  const lastTraceRefreshNonceRef = useRef<number>(0);
+  const lastConsumedFocusBotIdRef = useRef<string | null>(null);
+  const pendingFocusChildIdRef = useRef<string | null>(null);
+  const prevActiveChildPropRef = useRef<string | null>(null);
+
+  // Reset cached trace cleanly when switching to a different task tree root
+  useEffect(() => {
+    if (loadedTraceRootRef.current === traceRootId) return;
+    if (traceThrottleTimerRef.current !== null) {
+      clearTimeout(traceThrottleTimerRef.current);
+      traceThrottleTimerRef.current = null;
+    }
+    traceAbortRef.current?.abort();
+    traceAbortRef.current = null;
+    loadedTraceRootRef.current = null;
+    setRawTrace(null);
+    setTraceError(null);
+    setTraceLoading(false);
+    setTraceRefreshing(false);
+    setSelectedTraceBotId(null);
+    setSelectedTraceSessionId(null);
+  }, [traceRootId, hubUrl]);
+
+  const fetchTraceNow = useCallback(
+    (rootId: string, opts?: { initial?: boolean }) => {
+      traceAbortRef.current?.abort();
+      const ac = new AbortController();
+      traceAbortRef.current = ac;
+      lastTraceFetchAtRef.current = Date.now();
+      loadedTraceRootRef.current = rootId;
+
+      if (opts?.initial) {
+        setTraceLoading(true);
+      } else {
+        setTraceRefreshing(true);
+      }
+      setTraceError(null);
+
+      void fetchTaskTrace(hubUrl, rootId, { signal: ac.signal })
+        .then((res) => {
+          if (!ac.signal.aborted && loadedTraceRootRef.current === rootId) {
+            setRawTrace(res);
+            setTraceError(null);
+          }
+        })
+        .catch((err) => {
+          if (!isAbortError(err) && !ac.signal.aborted && loadedTraceRootRef.current === rootId) {
+            setTraceError(err instanceof Error ? err.message : "加载任务协作拓扑失败");
+          }
+        })
+        .finally(() => {
+          if (!ac.signal.aborted && loadedTraceRootRef.current === rootId) {
+            setTraceLoading(false);
+            setTraceRefreshing(false);
+          }
+        });
+    },
+    [hubUrl],
+  );
+
+  // Overlay live WS `step_usage` snapshots onto fetched task trace so running sessions tick live
+  const liveTrace = useMemo(() => {
+    if (!rawTrace) return null;
+    return mergeLiveStepUsageIntoTrace(rawTrace, liveStepUsageBySession ?? {});
+  }, [rawTrace, liveStepUsageBySession]);
+
+  const traceKnownSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (session?.id) ids.add(session.id);
+    if (traceRootId) ids.add(traceRootId);
+    for (const id of chainSessionIdList) ids.add(id);
+    for (const cs of aggregatedChildSessions) ids.add(cs.id);
+    if (rawTrace) {
+      for (const b of rawTrace.bots) {
+        for (const s of b.sessions) ids.add(s.sessionId);
+      }
+    }
+    return ids;
+  }, [session?.id, traceRootId, chainSessionIdList, aggregatedChildSessions, rawTrace]);
+
+  // Cleanup trace request & timer on unmount or leaving child tab
+  useEffect(() => {
+    if (activeTab !== "child" || !traceRootId) {
+      if (traceThrottleTimerRef.current !== null) {
+        clearTimeout(traceThrottleTimerRef.current);
+        traceThrottleTimerRef.current = null;
+      }
+      traceAbortRef.current?.abort();
+      traceAbortRef.current = null;
+      return;
+    }
+    return () => {
+      if (traceThrottleTimerRef.current !== null) {
+        clearTimeout(traceThrottleTimerRef.current);
+        traceThrottleTimerRef.current = null;
+      }
+      traceAbortRef.current?.abort();
+      traceAbortRef.current = null;
+    };
+  }, [activeTab, traceRootId, hubUrl]);
+
+  // Fetch full task trace when "child" tab is active + scoped throttled refresh on eventTick
+  useEffect(() => {
+    if (activeTab !== "child" || !traceRootId) return;
+
+    const isInitialLoad = loadedTraceRootRef.current !== traceRootId;
+    const isManualRefresh = traceRefreshNonce !== lastTraceRefreshNonceRef.current;
+
+    if (isInitialLoad) {
+      lastTraceRefreshNonceRef.current = traceRefreshNonce;
+      fetchTraceNow(traceRootId, { initial: true });
+      return;
+    }
+
+    if (isManualRefresh) {
+      lastTraceRefreshNonceRef.current = traceRefreshNonce;
+      if (traceThrottleTimerRef.current !== null) {
+        clearTimeout(traceThrottleTimerRef.current);
+        traceThrottleTimerRef.current = null;
+      }
+      fetchTraceNow(traceRootId, { initial: false });
+      return;
+    }
+
+    // Scope WS eventTick updates to this task tree to avoid background flicker from unrelated Bots
+    if (lastEventSessionId && !traceKnownSessionIds.has(lastEventSessionId)) {
+      return;
+    }
+
+    const elapsed = Date.now() - lastTraceFetchAtRef.current;
+    if (elapsed >= TRACE_REFRESH_THROTTLE_MS) {
+      if (traceThrottleTimerRef.current !== null) {
+        clearTimeout(traceThrottleTimerRef.current);
+        traceThrottleTimerRef.current = null;
+      }
+      fetchTraceNow(traceRootId, { initial: false });
+    } else if (traceThrottleTimerRef.current === null) {
+      const targetRoot = traceRootId;
+      traceThrottleTimerRef.current = setTimeout(() => {
+        traceThrottleTimerRef.current = null;
+        if (loadedTraceRootRef.current === targetRoot) {
+          fetchTraceNow(targetRoot, { initial: false });
+        }
+      }, TRACE_REFRESH_THROTTLE_MS - elapsed);
+    }
+  }, [
+    activeTab,
+    traceRootId,
+    eventTick,
+    lastEventSessionId,
+    traceKnownSessionIds,
+    traceRefreshNonce,
+    fetchTraceNow,
+  ]);
+
+  // Consume `initialFocusBotId` immediately when opened from a delegation card in ConversationStage
+  useEffect(() => {
+    const cleanBotId = initialFocusBotId?.trim() ?? "";
+    if (!cleanBotId) {
+      lastConsumedFocusBotIdRef.current = null;
+      return;
+    }
+    if (cleanBotId === lastConsumedFocusBotIdRef.current) return;
+    lastConsumedFocusBotIdRef.current = cleanBotId;
+    setSelectedTraceBotId(cleanBotId);
+    if (activeChildSessionId) {
+      pendingFocusChildIdRef.current = activeChildSessionId;
+      setSelectedTraceSessionId(activeChildSessionId);
+    }
+    onClearInitialFocusBotId?.();
+  }, [initialFocusBotId, activeChildSessionId, onClearInitialFocusBotId]);
+
+  // Track external `activeChildSessionId` changes (e.g. clicking a child report / delegation card)
+  useEffect(() => {
+    if (!activeChildSessionId) {
+      prevActiveChildPropRef.current = null;
+      return;
+    }
+    if (activeChildSessionId === prevActiveChildPropRef.current) return;
+    prevActiveChildPropRef.current = activeChildSessionId;
+    pendingFocusChildIdRef.current = activeChildSessionId;
+    setSelectedTraceSessionId(activeChildSessionId);
+  }, [activeChildSessionId]);
+
+  // Resolve pending `activeChildSessionId` to its owning Bot once `liveTrace` arrives
+  useEffect(() => {
+    const pendingId = pendingFocusChildIdRef.current;
+    if (!pendingId || !liveTrace) return;
+    const ownerBot = liveTrace.bots.find((b) =>
+      b.sessions.some((s) => s.sessionId === pendingId),
+    );
+    if (ownerBot) {
+      setSelectedTraceBotId(ownerBot.botId);
+      setSelectedTraceSessionId(pendingId);
+      pendingFocusChildIdRef.current = null;
+    }
+  }, [liveTrace, activeChildSessionId]);
+
+  // Resolve effective selected Bot & selected Session inside the full task tree
+  const selectedTraceBotIndex = useMemo(() => {
+    if (!liveTrace || liveTrace.bots.length === 0) return -1;
+    if (selectedTraceBotId) {
+      const idx = liveTrace.bots.findIndex((b) => b.botId === selectedTraceBotId);
+      if (idx >= 0) return idx;
+    }
+    if (activeChildSessionId) {
+      const idx = liveTrace.bots.findIndex((b) =>
+        b.sessions.some((s) => s.sessionId === activeChildSessionId),
+      );
+      if (idx >= 0) return idx;
+    }
+    if (session?.id) {
+      const idx = liveTrace.bots.findIndex((b) =>
+        b.sessions.some((s) => s.sessionId === session.id),
+      );
+      if (idx >= 0) return idx;
+    }
+    return 0;
+  }, [liveTrace, selectedTraceBotId, activeChildSessionId, session?.id]);
+
+  const selectedTraceBot =
+    liveTrace && selectedTraceBotIndex >= 0 ? (liveTrace.bots[selectedTraceBotIndex] ?? null) : null;
+
+  const selectedTraceSession = useMemo<TaskTraceSession | null>(() => {
+    if (!selectedTraceBot || selectedTraceBot.sessions.length === 0) return null;
+    if (selectedTraceSessionId) {
+      const matched = selectedTraceBot.sessions.find((s) => s.sessionId === selectedTraceSessionId);
+      if (matched) return matched;
+    }
+    if (activeChildSessionId) {
+      const matched = selectedTraceBot.sessions.find((s) => s.sessionId === activeChildSessionId);
+      if (matched) return matched;
+    }
+    if (session?.id) {
+      const matched = selectedTraceBot.sessions.find((s) => s.sessionId === session.id);
+      if (matched) return matched;
+    }
+    return selectedTraceBot.sessions[selectedTraceBot.sessions.length - 1] ?? null;
+  }, [selectedTraceBot, selectedTraceSessionId, activeChildSessionId, session?.id]);
+
+  const handleSelectTraceBot = useCallback(
+    (botId: string) => {
+      setSelectedTraceBotId(botId);
+      const targetBot = liveTrace?.bots.find((b) => b.botId === botId);
+      if (!targetBot || targetBot.sessions.length === 0) return;
+      const alreadyOwned =
+        selectedTraceSessionId &&
+        targetBot.sessions.some((s) => s.sessionId === selectedTraceSessionId);
+      if (alreadyOwned) return;
+      const activeMatch = session?.id
+        ? targetBot.sessions.find((s) => s.sessionId === session.id)
+        : undefined;
+      const picked = activeMatch ?? targetBot.sessions[targetBot.sessions.length - 1]!;
+      setSelectedTraceSessionId(picked.sessionId);
+      prevActiveChildPropRef.current = picked.sessionId;
+      onSelectChildSession(picked.sessionId);
+    },
+    [liveTrace, selectedTraceSessionId, session?.id, onSelectChildSession],
+  );
+
+  const handleSelectTraceSession = useCallback(
+    (sessionId: string) => {
+      setSelectedTraceSessionId(sessionId);
+      prevActiveChildPropRef.current = sessionId;
+      onSelectChildSession(sessionId);
+    },
+    [onSelectChildSession],
+  );
+
+  // Resolve effective active child session safely (prefer full-tree selected session, fall back to aggregated children)
   const effectiveChildId = useMemo(() => {
+    if (selectedTraceSession?.sessionId) {
+      return selectedTraceSession.sessionId;
+    }
     if (activeChildSessionId && aggregatedChildSessions.some((c) => c.id === activeChildSessionId)) {
       return activeChildSessionId;
     }
@@ -2899,20 +4211,24 @@ export function RightInspector({
       }
     }
     return aggregatedChildSessions[0]?.id ?? null;
-  }, [activeChildSessionId, aggregatedChildSessions, parentEventsLoading, allSessions, chainIds]);
+  }, [
+    selectedTraceSession?.sessionId,
+    activeChildSessionId,
+    aggregatedChildSessions,
+    parentEventsLoading,
+    allSessions,
+    chainIds,
+  ]);
 
-  const activeChild = useMemo(
-    () =>
-      aggregatedChildSessions.find((c) => c.id === effectiveChildId) ??
-      (effectiveChildId ? allSessions?.find((s) => s.id === effectiveChildId) ?? fetchedChildSessionsById[effectiveChildId] ?? null : null),
-    [aggregatedChildSessions, effectiveChildId, allSessions, fetchedChildSessionsById],
-  );
-  const activeChildStatus = activeChild?.status;
+  const activeChildStatus =
+    selectedTraceSession?.status ??
+    aggregatedChildSessions.find((c) => c.id === effectiveChildId)?.status ??
+    (effectiveChildId ? allSessions?.find((s) => s.id === effectiveChildId)?.status : undefined);
 
   // =========================================================================
-  // Scoped & Throttled Child-Session Event Refresh (PR-C-4)
+  // Scoped & Throttled Selected-Session Event Refresh (PR-C-4)
   //   - When lastEventSessionId is provided: ONLY refetch when lastEventSessionId === effectiveChildId
-  //   - When lastEventSessionId is undefined: skip idle/closed children after initial load & throttle >= 2000ms
+  //   - When lastEventSessionId is undefined: skip idle/closed sessions after initial load & throttle >= 2000ms
   // =========================================================================
 
   const fetchChildEventsNow = useCallback(
@@ -3097,14 +4413,20 @@ export function RightInspector({
   }
 
   const childTurns = useMemo(() => buildConversationTimeline(childEvents), [childEvents]);
-  const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
   const effectiveTerminalNodeId = node?.id ?? session?.nodeId ?? project?.nodeId ?? bot?.defaultNodeId;
   const effectiveTerminalCwd = initialWorktreePath ?? session?.worktreePath ?? project?.repoPath ?? bot?.homeDir;
   const dragRegionProps = macDragRegionProps(Boolean(isMacOverlay));
 
-  const tabs: Array<{ id: InspectorTab; label: string; icon: typeof GitCompare; badge?: number }> = [
+  const childTabBadge: string | number | undefined =
+    liveTrace && liveTrace.summary.sessionCount > 0
+      ? `${liveTrace.summary.botCount}·${liveTrace.summary.sessionCount}`
+      : aggregatedChildSessions.length > 0
+        ? aggregatedChildSessions.length
+        : undefined;
+
+  const tabs: Array<{ id: InspectorTab; label: string; icon: typeof GitCompare; badge?: string | number }> = [
     { id: "diff", label: "Diff", icon: GitCompare },
-    { id: "child", label: "委派", icon: Sparkles, badge: aggregatedChildSessions.length || undefined },
+    { id: "child", label: "委派协作", icon: Sparkles, badge: childTabBadge },
     { id: "terminal", label: "终端", icon: Terminal },
     { id: "files", label: "文件", icon: FolderOpen },
     { id: "info", label: "速览", icon: Info },
@@ -3128,7 +4450,6 @@ export function RightInspector({
           ? `当前分支相对 ${effectiveBaseRef} 暂无差异。`
           : "当前两个快照之间无文件变更。";
 
-  const activeChildMeta = activeChild ? getSessionStatusMeta(activeChild.status) : null;
   const activeSessionMeta = session ? getSessionStatusMeta(session.status) : null;
 
   return (
@@ -3222,7 +4543,7 @@ export function RightInspector({
               >
                 <Icon size={13} style={{ flexShrink: 0 }} />
                 <span>{item.label}</span>
-                {item.badge ? <span className="ui-badge ui-badge-accent">{item.badge}</span> : null}
+                {item.badge ? <span className="ui-badge ui-badge-accent mono">{item.badge}</span> : null}
               </button>
             );
           })}
@@ -3408,183 +4729,68 @@ export function RightInspector({
 
         {activeTab === "child" && (
           <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
-            {aggregatedChildSessions.length === 0 && !parentEventsLoading ? (
+            {!session ? (
               <div style={{ padding: 20, fontSize: 13, color: "var(--text-muted)", lineHeight: 1.65 }}>
-                当前会话暂无跨 Bot 委派子任务。
+                请先打开一个会话，以查看该任务树的跨机委派拓扑与 Token 成本流向。
               </div>
-            ) : aggregatedChildSessions.length === 0 && parentEventsLoading ? (
-              <div style={{ padding: 14, display: "flex", flexDirection: "column", gap: 8 }}>
-                <div className="nous-skeleton" style={{ height: 30, width: "100%" }} />
-                <div className="nous-skeleton" style={{ height: 52, width: "85%" }} />
+            ) : traceLoading && !liveTrace ? (
+              <div style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+                <div className="nous-skeleton" style={{ height: 32, width: "100%" }} />
+                <div className="nous-skeleton" style={{ height: 148, width: "100%" }} />
+                <div className="nous-skeleton" style={{ height: 54, width: "100%" }} />
               </div>
+            ) : traceError && !liveTrace ? (
+              <div
+                style={{
+                  padding: 20,
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 10,
+                  color: "var(--text-muted)",
+                  textAlign: "center",
+                }}
+              >
+                <AlertTriangle size={20} color="var(--status-danger)" />
+                <div style={{ fontSize: 13, color: "var(--text-primary)", fontWeight: 600 }}>
+                  加载任务协作拓扑失败
+                </div>
+                <div style={{ fontSize: 12 }}>{traceError}</div>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-xs"
+                  onClick={() => setTraceRefreshNonce((n) => n + 1)}
+                >
+                  <RefreshCw size={12} />
+                  <span>重试</span>
+                </button>
+              </div>
+            ) : liveTrace ? (
+              <InspectorCollaborationPanel
+                trace={liveTrace}
+                maximized={maximized}
+                theme={theme}
+                activeSessionId={session.id}
+                metric={traceMetric}
+                onChangeMetric={setTraceMetric}
+                selectedBot={selectedTraceBot}
+                selectedBotIndex={selectedTraceBotIndex}
+                selectedSession={selectedTraceSession}
+                onSelectBot={handleSelectTraceBot}
+                onSelectSession={handleSelectTraceSession}
+                onOpenSessionInMain={onPromoteChildToMain}
+                onRefreshTrace={() => setTraceRefreshNonce((n) => n + 1)}
+                traceRefreshing={traceRefreshing}
+                childTurns={childTurns}
+                childLoading={childLoading}
+                onRefreshChildEvents={() => setChildRefreshNonce((n) => n + 1)}
+                onOpenFile={handleOpenFileFromMarkdown}
+              />
             ) : (
-              <>
-                <div
-                  style={{
-                    padding: "8px 12px",
-                    borderBottom: "1px solid var(--border-hairline)",
-                    background: "var(--bg-sidebar)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 6,
-                    flexShrink: 0,
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    <select
-                      className="ui-select"
-                      style={{ flex: 1, minWidth: 0, padding: "5px 28px 5px 8px", fontSize: 12 }}
-                      value={effectiveChildId ?? ""}
-                      onChange={(e) => onSelectChildSession(e.target.value)}
-                    >
-                      {aggregatedChildSessions.map((cs) => {
-                        const meta = getSessionStatusMeta(cs.status);
-                        return (
-                          <option key={cs.id} value={cs.id}>
-                            {botById.get(cs.botId)?.name ?? cs.botId} ·{" "}
-                            {getSessionDisplayTitle(cs)} ({meta.label})
-                          </option>
-                        );
-                      })}
-                    </select>
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-xs"
-                      onClick={() => setChildRefreshNonce((n) => n + 1)}
-                      title="刷新该子会话记录"
-                    >
-                      <RefreshCw size={12} className={childLoading ? "animate-spin" : ""} />
-                    </button>
-                    {activeChild && (
-                      <button
-                        type="button"
-                        className="ui-btn ui-btn-xs"
-                        onClick={() => onPromoteChildToMain(activeChild.id)}
-                        title="切换为主对话视图"
-                      >
-                        <ArrowUpRight size={12} />
-                        <span>切为主会话</span>
-                      </button>
-                    )}
-                  </div>
-
-                  {activeChild && activeChildMeta && (
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 6,
-                        flexWrap: "wrap",
-                        fontSize: 11.5,
-                        color: "var(--text-muted)",
-                      }}
-                    >
-                      <span className={`ui-badge ${activeChildMeta.badgeClass}`}>
-                        <span className={`status-dot ${activeChildMeta.dotClass}`} />
-                        <span>{activeChildMeta.label}</span>
-                      </span>
-                      <span style={{ fontWeight: 500, color: "var(--text-secondary)" }}>
-                        {botById.get(activeChild.botId)?.name ?? activeChild.botId}
-                      </span>
-                      {activeChild.branchName && (
-                        <span
-                          className="mono"
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 3,
-                            fontSize: 11,
-                          }}
-                        >
-                          <GitBranch size={11} />
-                          <span>{activeChild.branchName}</span>
-                        </span>
-                      )}
-                      <span className="mono" style={{ fontSize: 11 }}>
-                        {activeChild.turnCount} 轮
-                      </span>
-                    </div>
-                  )}
-                </div>
-
-                <div
-                  style={{
-                    flex: 1,
-                    minHeight: 0,
-                    overflowY: "auto",
-                    padding: 14,
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 14,
-                  }}
-                >
-                  {childLoading ? (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      <div className="nous-skeleton" style={{ height: 34, width: "80%" }} />
-                      <div className="nous-skeleton" style={{ height: 22, width: "60%" }} />
-                      <div className="nous-skeleton" style={{ height: 64, width: "100%" }} />
-                    </div>
-                  ) : childTurns.length === 0 ? (
-                    <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
-                      该子会话尚无持久化事件记录。
-                    </div>
-                  ) : (
-                    childTurns.map((t) => {
-                      const parsedUser = t.userEvent ? parseChannelMessage(t.userEvent.text) : null;
-                      return (
-                        <div
-                          key={`${effectiveChildId}:${t.turnIndex}`}
-                          style={{ display: "flex", flexDirection: "column", gap: 8 }}
-                        >
-                          {parsedUser && (
-                            <div
-                              style={{
-                                padding: "8px 11px",
-                                borderRadius: 9,
-                                background: "var(--bg-subtle)",
-                                fontSize: 12.5,
-                                whiteSpace: "pre-wrap",
-                                wordBreak: "break-word",
-                              }}
-                            >
-                              {parsedUser.body}
-                            </div>
-                          )}
-                          {t.thinkingText && (
-                            <ChildThinkingCompact
-                              text={t.thinkingText}
-                              durationMs={t.thinkingDurationMs}
-                            />
-                          )}
-                          <ChildTurnToolsCompact tools={t.tools} />
-                          {t.assistantFinal && (
-                            <MarkdownRenderer
-                              content={t.assistantFinal.finalText}
-                              eventId={`child_${t.assistantFinal.eventId}`}
-                              theme={theme}
-                              onFileClick={handleOpenFileFromMarkdown}
-                            />
-                          )}
-                          {t.error && (
-                            <div
-                              style={{
-                                padding: "7px 10px",
-                                borderRadius: 8,
-                                background: "var(--status-danger-bg)",
-                                color: "var(--status-danger)",
-                                fontSize: 12,
-                              }}
-                            >
-                              <strong>{t.error.code}：</strong>
-                              {t.error.message}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              </>
+              <div style={{ padding: 20, fontSize: 13, color: "var(--text-muted)", lineHeight: 1.65 }}>
+                当前会话暂无可展示的任务协作记录。
+              </div>
             )}
           </div>
         )}

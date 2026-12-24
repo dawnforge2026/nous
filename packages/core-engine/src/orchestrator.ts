@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   AcpPermissionPolicySchema,
+  classifyToolCategory,
+  computeTokenQuadrant,
   CowStrategySchema,
   DelegationWakePolicySchema,
   McpServerConfigSchema,
@@ -8,6 +10,7 @@ import {
   ProjectUpdateInputSchema,
   SessionContextModeSchema,
   SessionPlanSnapshotSchema,
+  ToolCategorySchema,
   WORKSTREAM_BRIEF_MAX_BYTES,
   WORKSTREAM_CLOSURE_MAX_BYTES,
   WORKSTREAM_DOC_MAX_BYTES,
@@ -28,7 +31,13 @@ import {
   type EffortLevel,
   type McpServerConfig,
   type NodeCapabilities,
+  type ObservatoryBotUsage,
+  type ObservatoryCategoryLatency,
+  type ObservatoryDailyUsage,
+  type ObservatoryLatencyCategory,
   type ObservatoryOverview,
+  type ObservatoryRange,
+  type ObservatoryRecentRun,
   type ObservatoryToolStat,
   type OutboundResponse,
   type OutboxLane,
@@ -37,12 +46,23 @@ import {
   type ProjectCreateInput,
   type ProjectRecord,
   type ProjectUpdateInput,
+  type RolloverChainGeneration,
+  type RolloverChainResponse,
   type SessionContextMode,
+  type SessionEdgeKind,
   type SessionPlanSnapshot,
   type SessionStatus,
   type SkillDraft,
   type SkillDraftKind,
   type SkillDraftStatus,
+  type TaskTraceAnomaly,
+  type TaskTraceBot,
+  type TaskTraceEdge,
+  type TaskTraceEdgeRound,
+  type TaskTraceResponse,
+  type TaskTraceSession,
+  type TokenQuadrant,
+  type ToolCategory,
   type WorkstreamCreateInput,
   type WorkstreamDoc,
   type WorkstreamDocSummary,
@@ -59,6 +79,10 @@ import {
 import {
   buildCoreHandoffPrompt,
   buildDeterministicContinuityBrief,
+  resolveContinuityBrief,
+  resolveDefaultContextWindowTokens,
+  type ContinuityBriefContext,
+  type ContinuityBriefGenerator,
   type HandoffTurnSummary,
 } from "./continuity.js";
 import { validateCronExpression, validateCronTimezone } from "./cron.js";
@@ -271,9 +295,64 @@ export interface ListSessionEventsOptions {
 }
 
 export interface ObservatoryQueryOptions {
+  range?: ObservatoryRange;
   rangeHours?: number;
   botId?: string;
   now?: number;
+}
+
+export interface LiveStepUsage {
+  sessionId: string;
+  rootSessionId?: string;
+  runId?: string;
+  generation?: number;
+  inputTokens: number;
+  cachedTokens: number;
+  uncachedInputTokens: number;
+  outputTokens: number;
+  currentContextTokens: number;
+  peakContextTokens?: number;
+  turnIndex?: number;
+  stepIndex?: number;
+  updatedAt?: number;
+}
+
+export interface CoreOrchestratorOptions {
+  generateContinuityBrief?: ContinuityBriefGenerator;
+}
+
+export interface SubmitTurnParams {
+  callerId: string;
+  requestId: string;
+  sessionId: string;
+  userPrompt: string;
+  cwd?: string;
+  systemPrompt?: string;
+  systemContextUpdate?: string;
+  allowNewRootOnBudgetExceeded?: boolean;
+  precomputedContinuityBrief?: string;
+  parentJobId?: string;
+  artifacts?: unknown[];
+  permissionLevel?: PermissionLevel;
+  acpPermissionPolicy?: AcpPermissionPolicy;
+  mcpServers?: McpServerConfig[];
+  useSandbox?: boolean;
+  eventKind?: "user_msg" | "child_report";
+  eventMeta?: Record<string, unknown>;
+}
+
+export interface SubmitTurnResult {
+  deduplicated: boolean;
+  sessionId: string;
+  rolledOverFrom?: string;
+  rolloverReason?: string;
+  continuityBrief?: string;
+  newRootSessionId?: string;
+  handoffInjected?: boolean;
+  runId: string;
+  jobId: string;
+  turnIndex: number;
+  generation: number;
 }
 
 export interface NodeTelemetryUpdate {
@@ -402,6 +481,8 @@ export interface SessionRecord {
   nodeId: string;
   parentSessionId: string | null;
   rootSessionId: string;
+  edgeKind: SessionEdgeKind;
+  logicalLaneId: string;
   delegationDepth: number;
   entityKey: string | null;
   title: string | null;
@@ -419,6 +500,7 @@ export interface SessionRecord {
   contextWindowTokens: number;
   lastTurnInputTokens: number;
   lastTurnContextTokens: number | null;
+  peakContextTokens: number;
   nativeSessionRef: string | null;
   generation: number;
   status: SessionStatus;
@@ -508,15 +590,28 @@ function escapeSqlLike(value: string): string {
   return value.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
 }
 
+function computePercentile(sortedAsc: number[], p: number): number {
+  if (sortedAsc.length === 0) return 0;
+  if (sortedAsc.length === 1) return sortedAsc[0]!;
+  const idx = Math.ceil(p * sortedAsc.length) - 1;
+  return sortedAsc[Math.max(0, Math.min(sortedAsc.length - 1, idx))]!;
+}
+
 /**
  * Hub Orchestrator + EventSink:
  * - Single SQLite WAL transaction commits events, projections, command receipts, and outbox effects.
  * - Enforces generation fencing, idempotency, delegation/cycle/budget guardrails, and reconnect reconciliation.
  */
 export class CoreOrchestrator {
+  private readonly liveStepUsageBySession = new Map<
+    string,
+    LiveStepUsage & { peakContextTokens: number; updatedAt: number }
+  >();
+
   constructor(
     private readonly coreDb: CoreDatabase,
     public readonly eventBus: CoreEventBus = new CoreEventBus(),
+    private readonly options: CoreOrchestratorOptions = {},
   ) {
     this.backfillAutoSessionTitles();
   }
@@ -884,6 +979,7 @@ export class CoreOrchestrator {
                WHERE id = ? AND generation = ? AND status IN ('running', 'awaiting_approval')`,
             )
             .run(now, job.session_id, job.generation);
+          this.liveStepUsageBySession.delete(job.session_id);
 
           const refreshedSess = this.getSession(job.session_id);
           if (refreshedSess) {
@@ -2479,16 +2575,26 @@ export class CoreOrchestrator {
 
     const cleanTitle = params.title?.trim() || null;
     const cleanSource = params.source?.trim() || (params.parentSessionId ? "delegation" : null);
+    const edgeKind: SessionEdgeKind = params.parentSessionId ? "delegation" : "root";
+    const logicalLaneId = id;
+    const resolvedProvider = params.provider ?? bot.defaultProvider;
+    const resolvedModel = params.model ?? bot.defaultModel;
+    const resolvedContextWindowTokens =
+      typeof params.contextWindowTokens === "number" &&
+      Number.isFinite(params.contextWindowTokens) &&
+      params.contextWindowTokens > 0
+        ? Math.trunc(params.contextWindowTokens)
+        : resolveDefaultContextWindowTokens(resolvedProvider, resolvedModel);
 
     this.coreDb.db
       .prepare(
         `INSERT INTO sessions (
-          id, bot_id, node_id, parent_session_id, root_session_id, delegation_depth,
+          id, bot_id, node_id, parent_session_id, root_session_id, edge_kind, logical_lane_id, delegation_depth,
           entity_key, title, source, project_id, workstream_id, stage_tag, context_mode,
           worktree_id, worktree_path, branch_name,
-          provider, model, effort, context_window_tokens,
+          provider, model, effort, context_window_tokens, peak_context_tokens,
           continuity_brief, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -2496,6 +2602,8 @@ export class CoreOrchestrator {
         params.nodeId ?? bot.defaultNodeId,
         params.parentSessionId ?? null,
         rootSessionId,
+        edgeKind,
+        logicalLaneId,
         delegationDepth,
         params.entityKey ?? null,
         cleanTitle,
@@ -2507,10 +2615,11 @@ export class CoreOrchestrator {
         params.worktreeId ?? null,
         params.worktreePath ?? null,
         params.branchName ?? null,
-        params.provider ?? bot.defaultProvider,
-        params.model ?? bot.defaultModel,
+        resolvedProvider,
+        resolvedModel,
         params.effort ?? bot.defaultEffort,
-        params.contextWindowTokens ?? 200_000,
+        resolvedContextWindowTokens,
+        0,
         params.continuityBrief ?? null,
         now,
         now,
@@ -2741,6 +2850,9 @@ export class CoreOrchestrator {
         );
       }
     });
+    for (const id of deletedSessionIds) {
+      this.liveStepUsageBySession.delete(id);
+    }
     return {
       deleted: true,
       deletedSessionIds,
@@ -3339,6 +3451,9 @@ export class CoreOrchestrator {
   }
 
   private resolveRolloverContextTokens(sess: SessionRecord): number {
+    if (sess.peakContextTokens > 0) {
+      return sess.peakContextTokens;
+    }
     if (sess.lastTurnContextTokens !== null && sess.lastTurnContextTokens !== undefined) {
       return Math.max(0, sess.lastTurnContextTokens);
     }
@@ -3374,12 +3489,17 @@ export class CoreOrchestrator {
     return Math.max(0, sess.lastTurnInputTokens);
   }
 
+  private resolveEffectiveContextWindowTokens(sess: SessionRecord): number {
+    if (sess.contextWindowTokens > 0) return sess.contextWindowTokens;
+    return resolveDefaultContextWindowTokens(sess.provider, sess.model);
+  }
+
   public assessRollover(sessionId: string): RolloverAssessment {
     const sess = this.getSession(sessionId);
     if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${sessionId}`);
     const contextTokens = this.resolveRolloverContextTokens(sess);
-    const windowRatio =
-      sess.contextWindowTokens > 0 ? contextTokens / sess.contextWindowTokens : 0;
+    const effectiveWindow = this.resolveEffectiveContextWindowTokens(sess);
+    const windowRatio = effectiveWindow > 0 ? contextTokens / effectiveWindow : 0;
 
     if (windowRatio >= 0.8 || sess.stepCount >= 250) {
       return {
@@ -3406,23 +3526,56 @@ export class CoreOrchestrator {
     return { level: "ok", windowRatio, stepCount: sess.stepCount };
   }
 
+  private buildContinuityBriefContext(
+    sess: SessionRecord,
+    opts?: { reason?: string; maxChars?: number },
+  ): ContinuityBriefContext {
+    const recentEvents = this.listSessionEvents(sess.id, { tail: 100 });
+    const workstream = sess.workstreamId ? this.getWorkstream(sess.workstreamId) : null;
+    return {
+      sessionId: sess.id,
+      title: sess.title,
+      existingBrief: sess.continuityBrief,
+      rolloverReason: opts?.reason ?? null,
+      workstreamTitle: workstream?.title ?? null,
+      workstreamBriefMd: workstream?.briefMd ?? null,
+      latestPlan: sess.latestPlan,
+      events: recentEvents,
+      maxChars: opts?.maxChars ?? 1500,
+    };
+  }
+
+  /**
+   * Generates a structured Continuity Brief for an upcoming rollover, invoking the optional
+   * async Fast-Tier `options.generateContinuityBrief` hook when configured and cleanly falling
+   * back to the deterministic structured 4-section brief on error or empty output.
+   */
+  public async prepareContinuityBrief(
+    sessionId: string,
+    opts?: { reason?: string; maxChars?: number },
+  ): Promise<string> {
+    const sess = this.getSession(sessionId);
+    if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${sessionId}`);
+    const ctx = this.buildContinuityBriefContext(sess, opts);
+    return await resolveContinuityBrief(ctx, this.options.generateContinuityBrief);
+  }
+
   private rolloverSessionInTx(params: {
     initialSess: SessionRecord;
     reason: string;
     newRoot: boolean;
     now: number;
+    precomputedBrief?: string;
   }): {
     successor: SessionRecord;
     brief: string;
     event: DurableEventBroadcast;
     newRootSessionId?: string;
   } {
-    const { initialSess, reason, newRoot, now } = params;
-    const recentEvents = this.listSessionEvents(initialSess.id, { tail: 100 });
+    const { initialSess, reason, newRoot, now, precomputedBrief } = params;
 
-    // Carry unfinished micro-plan entries into successor session and continuity brief
+    // Carry unfinished micro-plan entries into successor session
     let carriedPlan: SessionPlanSnapshot | null = null;
-    let unfinishedPlanSummary = "";
     if (initialSess.latestPlan && initialSess.latestPlan.entries.length > 0) {
       const unfinished = initialSess.latestPlan.entries.filter((entry) => entry.status !== "completed");
       if (unfinished.length > 0) {
@@ -3433,40 +3586,32 @@ export class CoreOrchestrator {
           turnIndex: 0,
           updatedAt: now,
         };
-        const lines = unfinished
-          .slice(0, 10)
-          .map((e) => `- [${e.status === "in_progress" ? "~" : " "}] ${e.content.slice(0, 120)}`);
-        if (unfinished.length > 10) {
-          lines.push(`- ... (+${unfinished.length - 10} more)`);
-        }
-        unfinishedPlanSummary = `Unfinished Plan Steps:\n${lines.join("\n")}`;
       }
     }
 
-    const baseBriefMax = unfinishedPlanSummary
-      ? Math.max(700, 1500 - unfinishedPlanSummary.length - 2)
-      : 1500;
-    const baseBrief = buildDeterministicContinuityBrief({
-      existingBrief: initialSess.continuityBrief,
-      events: recentEvents,
-      maxChars: baseBriefMax,
-    });
-    const brief = unfinishedPlanSummary ? `${baseBrief}\n\n${unfinishedPlanSummary}` : baseBrief;
+    const cleanPrecomputed =
+      typeof precomputedBrief === "string" && precomputedBrief.trim().length > 0
+        ? precomputedBrief.trim().slice(0, 1500)
+        : undefined;
+    const brief =
+      cleanPrecomputed ??
+      buildDeterministicContinuityBrief(this.buildContinuityBriefContext(initialSess, { reason, maxChars: 1500 }));
 
     const nextSessionId = `sess_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const nextParentSessionId = newRoot ? null : initialSess.id;
     const nextRootSessionId = newRoot ? nextSessionId : initialSess.rootSessionId;
     const nextDelegationDepth = newRoot ? 0 : initialSess.delegationDepth;
+    const nextLogicalLaneId = initialSess.logicalLaneId || initialSess.id;
 
     this.coreDb.db
       .prepare(
         `INSERT INTO sessions (
-          id, bot_id, node_id, parent_session_id, root_session_id, delegation_depth,
+          id, bot_id, node_id, parent_session_id, root_session_id, edge_kind, logical_lane_id, delegation_depth,
           entity_key, title, source, project_id, workstream_id, stage_tag, context_mode,
           worktree_id, worktree_path, branch_name,
-          provider, model, effort, context_window_tokens,
+          provider, model, effort, context_window_tokens, peak_context_tokens,
           continuity_brief, latest_plan_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         nextSessionId,
@@ -3474,6 +3619,8 @@ export class CoreOrchestrator {
         initialSess.nodeId,
         nextParentSessionId,
         nextRootSessionId,
+        "rollover",
+        nextLogicalLaneId,
         nextDelegationDepth,
         initialSess.entityKey,
         initialSess.title,
@@ -3489,6 +3636,7 @@ export class CoreOrchestrator {
         initialSess.model,
         initialSess.effort,
         initialSess.contextWindowTokens,
+        0,
         brief,
         carriedPlan ? JSON.stringify(carriedPlan) : null,
         now,
@@ -3564,6 +3712,7 @@ export class CoreOrchestrator {
         "UPDATE sessions SET status = 'closed', rolled_over_to = ?, continuity_brief = ?, updated_at = ? WHERE id = ?",
       )
       .run(nextSessionId, brief, now, initialSess.id);
+    this.liveStepUsageBySession.delete(initialSess.id);
 
     const event = this.appendEventInTx(
       initialSess.id,
@@ -3572,8 +3721,11 @@ export class CoreOrchestrator {
       "session_rolled_over",
       {
         successorSessionId: nextSessionId,
+        fromSessionId: initialSess.id,
+        logicalLaneId: nextLogicalLaneId,
         ...(newRoot ? { newRootSessionId: nextSessionId } : {}),
         reason,
+        rolloverReason: reason,
         continuityBrief: brief,
       },
       now,
@@ -3589,34 +3741,40 @@ export class CoreOrchestrator {
 
   // ---------- Idempotent Turn Submission (EventSink) ----------
 
-  public submitTurn(params: {
-    callerId: string;
-    requestId: string;
-    sessionId: string;
-    userPrompt: string;
-    cwd?: string;
-    systemPrompt?: string;
-    systemContextUpdate?: string;
-    allowNewRootOnBudgetExceeded?: boolean;
-    parentJobId?: string;
-    artifacts?: unknown[];
-    permissionLevel?: PermissionLevel;
-    acpPermissionPolicy?: AcpPermissionPolicy;
-    mcpServers?: McpServerConfig[];
-    useSandbox?: boolean;
-    eventKind?: "user_msg" | "child_report";
-    eventMeta?: Record<string, unknown>;
-  }): {
-    deduplicated: boolean;
-    sessionId: string;
-    rolledOverFrom?: string;
-    newRootSessionId?: string;
-    handoffInjected?: boolean;
-    runId: string;
-    jobId: string;
-    turnIndex: number;
-    generation: number;
-  } {
+  /**
+   * Async wrapper around `submitTurn` that invokes the optional Fast-Tier `generateContinuityBrief`
+   * hook outside the SQLite transaction whenever a rollover is about to occur.
+   */
+  public async submitTurnAsync(params: SubmitTurnParams): Promise<SubmitTurnResult> {
+    let precomputedContinuityBrief = params.precomputedContinuityBrief;
+    if (!precomputedContinuityBrief && this.options.generateContinuityBrief) {
+      const initialSess = this.getSession(params.sessionId);
+      if (initialSess && initialSess.status !== "closed") {
+        const bot = this.getBot(initialSess.botId);
+        const rootTokens =
+          bot && bot.tokenBudgetPerRoot > 0 ? this.getRootTreeTokenUsage(initialSess.rootSessionId) : 0;
+        const budgetExceeded = Boolean(bot && bot.tokenBudgetPerRoot > 0 && rootTokens >= bot.tokenBudgetPerRoot);
+        if (budgetExceeded && params.allowNewRootOnBudgetExceeded === true) {
+          precomputedContinuityBrief = await this.prepareContinuityBrief(initialSess.id, {
+            reason: "budget_new_root",
+          });
+        } else if (!budgetExceeded) {
+          const rollover = this.assessRollover(initialSess.id);
+          if (rollover.level === "hard_rollover") {
+            precomputedContinuityBrief = await this.prepareContinuityBrief(initialSess.id, {
+              reason: rollover.reason ?? "hard_rollover",
+            });
+          }
+        }
+      }
+    }
+    return this.submitTurn({
+      ...params,
+      ...(precomputedContinuityBrief ? { precomputedContinuityBrief } : {}),
+    });
+  }
+
+  public submitTurn(params: SubmitTurnParams): SubmitTurnResult {
     const payloadHash = sha256Json({
       sessionId: params.sessionId,
       userPrompt: params.userPrompt,
@@ -3640,6 +3798,8 @@ export class CoreOrchestrator {
         const saved = JSON.parse(existing.receipt_json ?? "{}") as {
           sessionId?: string;
           rolledOverFrom?: string;
+          rolloverReason?: string;
+          continuityBrief?: string;
           newRootSessionId?: string;
           handoffInjected?: boolean;
           runId: string;
@@ -3651,6 +3811,8 @@ export class CoreOrchestrator {
           deduplicated: true,
           sessionId: saved.sessionId ?? params.sessionId,
           ...(saved.rolledOverFrom ? { rolledOverFrom: saved.rolledOverFrom } : {}),
+          ...(saved.rolloverReason ? { rolloverReason: saved.rolloverReason } : {}),
+          ...(saved.continuityBrief ? { continuityBrief: saved.continuityBrief } : {}),
           ...(saved.newRootSessionId ? { newRootSessionId: saved.newRootSessionId } : {}),
           ...(saved.handoffInjected ? { handoffInjected: saved.handoffInjected } : {}),
           runId: saved.runId,
@@ -3682,21 +3844,27 @@ export class CoreOrchestrator {
       const now = Date.now();
       let activeSess = initialSess;
       let rolledOverFrom: string | undefined;
+      let rolloverReason: string | undefined;
+      let continuityBrief: string | undefined;
       let newRootSessionId: string | undefined;
       let handoffInjected = false;
       let dispatchedUserPrompt = params.userPrompt;
 
       // 2. Budget-triggered fresh-root rollover (when explicitly allowed) OR normal Auto-Rollover
       if (budgetExceeded && params.allowNewRootOnBudgetExceeded === true) {
+        const reason = "budget_new_root";
         const rolled = this.rolloverSessionInTx({
           initialSess,
-          reason: "budget_new_root",
+          reason,
           newRoot: true,
           now,
+          precomputedBrief: params.precomputedContinuityBrief,
         });
         published.push(rolled.event);
         activeSess = rolled.successor;
         rolledOverFrom = initialSess.id;
+        rolloverReason = reason;
+        continuityBrief = rolled.brief;
         newRootSessionId = rolled.newRootSessionId;
         dispatchedUserPrompt = buildCoreHandoffPrompt({
           continuityBrief: rolled.brief,
@@ -3722,15 +3890,19 @@ export class CoreOrchestrator {
             ),
           );
         } else if (rollover.level === "hard_rollover") {
+          const reason = rollover.reason ?? "hard_rollover";
           const rolled = this.rolloverSessionInTx({
             initialSess,
-            reason: rollover.reason ?? "hard_rollover",
+            reason,
             newRoot: false,
             now,
+            precomputedBrief: params.precomputedContinuityBrief,
           });
           published.push(rolled.event);
           activeSess = rolled.successor;
           rolledOverFrom = initialSess.id;
+          rolloverReason = reason;
+          continuityBrief = rolled.brief;
           dispatchedUserPrompt = buildCoreHandoffPrompt({
             continuityBrief: rolled.brief,
             recentTurns: [],
@@ -3879,6 +4051,8 @@ export class CoreOrchestrator {
       const receipt = {
         sessionId: activeSess.id,
         ...(rolledOverFrom ? { rolledOverFrom } : {}),
+        ...(rolloverReason ? { rolloverReason } : {}),
+        ...(continuityBrief ? { continuityBrief } : {}),
         ...(newRootSessionId ? { newRootSessionId } : {}),
         ...(handoffInjected ? { handoffInjected } : {}),
         runId,
@@ -3903,6 +4077,95 @@ export class CoreOrchestrator {
     return result;
   }
 
+  // ---------- Ephemeral In-Memory Live Step Usage (Hot Path — Zero SQLite Writes) ----------
+
+  /**
+   * Records in-memory mid-turn `step_usage` for a running session and emits it over the ephemeral
+   * EventBus hot path (NEVER writes a row to SQLite `session_events`).
+   */
+  public recordLiveStepUsage(
+    sessionId: string,
+    usage: Omit<LiveStepUsage, "sessionId"> & { sessionId?: string },
+  ): LiveStepUsage | null {
+    const sess = this.getSession(sessionId);
+    if (!sess) return null;
+    if (usage.generation !== undefined && usage.generation < sess.generation) {
+      return null;
+    }
+
+    const now = usage.updatedAt ?? Date.now();
+    const rawIn = Math.max(0, Math.trunc(Number.isFinite(usage.inputTokens) ? usage.inputTokens : 0));
+    const cachedTokens = Math.max(0, Math.trunc(Number.isFinite(usage.cachedTokens) ? usage.cachedTokens : 0));
+    const inputTokens = cachedTokens > rawIn ? rawIn + cachedTokens : rawIn;
+    const uncachedInputTokens = Math.max(
+      0,
+      Number.isFinite(usage.uncachedInputTokens)
+        ? Math.trunc(usage.uncachedInputTokens)
+        : inputTokens - cachedTokens,
+    );
+    const outputTokens = Math.max(0, Math.trunc(Number.isFinite(usage.outputTokens) ? usage.outputTokens : 0));
+    const currentContextTokens = Math.max(
+      0,
+      Math.trunc(Number.isFinite(usage.currentContextTokens) ? usage.currentContextTokens : 0),
+    );
+
+    const prev = this.liveStepUsageBySession.get(sessionId);
+    const sameRun = prev && (!usage.runId || !prev.runId || prev.runId === usage.runId);
+    const peakContextTokens = Math.max(
+      sameRun ? prev.peakContextTokens : 0,
+      usage.peakContextTokens !== undefined && Number.isFinite(usage.peakContextTokens)
+        ? Math.max(0, Math.trunc(usage.peakContextTokens))
+        : 0,
+      currentContextTokens,
+    );
+
+    const entry: LiveStepUsage & { peakContextTokens: number; updatedAt: number } = {
+      sessionId,
+      rootSessionId: usage.rootSessionId ?? sess.rootSessionId,
+      runId: usage.runId ?? prev?.runId ?? "",
+      generation: usage.generation ?? sess.generation,
+      inputTokens,
+      cachedTokens,
+      uncachedInputTokens,
+      outputTokens,
+      currentContextTokens,
+      peakContextTokens,
+      ...(usage.turnIndex !== undefined ? { turnIndex: usage.turnIndex } : {}),
+      ...(usage.stepIndex !== undefined ? { stepIndex: usage.stepIndex } : {}),
+      updatedAt: now,
+    };
+    this.liveStepUsageBySession.set(sessionId, entry);
+
+    this.eventBus.emitDelta({
+      sessionId,
+      rootSessionId: sess.rootSessionId,
+      runId: entry.runId ?? "",
+      generation: entry.generation ?? sess.generation,
+      delta: {
+        type: "step_usage",
+        inputTokens,
+        cachedTokens,
+        uncachedInputTokens,
+        outputTokens,
+        currentContextTokens,
+        ...(entry.turnIndex !== undefined ? { turnIndex: entry.turnIndex } : {}),
+        ...(entry.stepIndex !== undefined ? { stepIndex: entry.stepIndex } : {}),
+      },
+      timestamp: now,
+    });
+
+    return { ...entry };
+  }
+
+  public getLiveStepUsage(sessionId: string): LiveStepUsage | null {
+    const entry = this.liveStepUsageBySession.get(sessionId);
+    return entry ? { ...entry } : null;
+  }
+
+  public clearLiveStepUsage(sessionId: string): void {
+    this.liveStepUsageBySession.delete(sessionId);
+  }
+
   // ---------- Event Ingestion with Generation Fencing & Hot/Cold Split ----------
 
   public ingestTurnEvent(params: {
@@ -3922,18 +4185,35 @@ export class CoreOrchestrator {
 
     const now = Date.now();
 
-    // Hot path: ephemeral deltas NEVER write to SQLite!
+    // Hot path: ephemeral deltas & live step_usage NEVER write to SQLite session_events!
     if (CoreEventBus.isEphemeralDelta(params.event)) {
       this.coreDb.db
         .prepare("UPDATE jobs SET last_activity_at = ?, state = CASE WHEN state = 'queued' THEN 'running' ELSE state END WHERE run_id = ?")
         .run(now, params.runId);
-      this.eventBus.emitDelta({
-        sessionId: params.sessionId,
-        runId: params.runId,
-        generation: params.generation,
-        delta: params.event,
-        timestamp: now,
-      });
+      if (params.event.type === "step_usage") {
+        this.recordLiveStepUsage(params.sessionId, {
+          rootSessionId: sess.rootSessionId,
+          runId: params.runId,
+          generation: params.generation,
+          inputTokens: params.event.inputTokens,
+          cachedTokens: params.event.cachedTokens,
+          uncachedInputTokens: params.event.uncachedInputTokens,
+          outputTokens: params.event.outputTokens,
+          currentContextTokens: params.event.currentContextTokens,
+          turnIndex: params.event.turnIndex ?? sess.turnCount,
+          stepIndex: params.event.stepIndex,
+          updatedAt: now,
+        });
+      } else {
+        this.eventBus.emitDelta({
+          sessionId: params.sessionId,
+          rootSessionId: sess.rootSessionId,
+          runId: params.runId,
+          generation: params.generation,
+          delta: params.event,
+          timestamp: now,
+        });
+      }
       return { accepted: true };
     }
 
@@ -3949,14 +4229,23 @@ export class CoreOrchestrator {
 
       const ev = params.event;
       switch (ev.type) {
-        case "tool_start":
+        case "tool_start": {
+          const toolCategory: ToolCategory = ev.toolCategory ?? classifyToolCategory(ev.name);
           this.coreDb.db
             .prepare("UPDATE sessions SET step_count = step_count + 1, updated_at = ? WHERE id = ?")
             .run(now, locked.id);
           published.push(
-            this.appendEventInTx(locked.id, locked.turnCount, params.generation, "tool_call", ev, now),
+            this.appendEventInTx(
+              locked.id,
+              locked.turnCount,
+              params.generation,
+              "tool_call",
+              { ...ev, toolCategory },
+              now,
+            ),
           );
           break;
+        }
 
         case "tool_end":
           published.push(
@@ -3976,16 +4265,24 @@ export class CoreOrchestrator {
           // Ensure canonical total-input semantics even if a legacy/custom emitter sends uncached inputTokens < cachedTokens
           const effectiveInputTokens =
             ev.cachedTokens > ev.inputTokens ? ev.inputTokens + ev.cachedTokens : ev.inputTokens;
+          const liveSnapshot = this.liveStepUsageBySession.get(locked.id);
+          const livePeak =
+            liveSnapshot && (!liveSnapshot.runId || liveSnapshot.runId === params.runId) && liveSnapshot.peakContextTokens > 0
+              ? liveSnapshot.peakContextTokens
+              : undefined;
           // Single-call context occupancy for rollover assessment (never divide cumulative cached gross input by window)
           const contextOccupancyTokens =
             typeof ev.peakContextTokens === "number" && Number.isFinite(ev.peakContextTokens)
               ? Math.max(0, Math.trunc(ev.peakContextTokens))
-              : Math.max(0, effectiveInputTokens - ev.cachedTokens) + ev.outputTokens;
+              : livePeak !== undefined
+                ? livePeak
+                : Math.max(0, effectiveInputTokens - ev.cachedTokens) + ev.outputTokens;
           this.coreDb.db
             .prepare(
               `UPDATE sessions SET
                  last_turn_input_tokens = ?,
                  last_turn_context_tokens = ?,
+                 peak_context_tokens = ?,
                  total_input_tokens = total_input_tokens + ?,
                  total_cached_tokens = total_cached_tokens + ?,
                  total_output_tokens = total_output_tokens + ?,
@@ -3995,19 +4292,22 @@ export class CoreOrchestrator {
             .run(
               effectiveInputTokens,
               contextOccupancyTokens,
+              contextOccupancyTokens,
               effectiveInputTokens,
               ev.cachedTokens,
               ev.outputTokens,
               now,
               locked.id,
             );
+          // Clear in-memory live step usage now that durable turn usage is committed (prevents double-counting)
+          this.liveStepUsageBySession.delete(locked.id);
           published.push(
             this.appendEventInTx(
               locked.id,
               locked.turnCount,
               params.generation,
               "usage",
-              { ...ev, inputTokens: effectiveInputTokens },
+              { ...ev, inputTokens: effectiveInputTokens, peakContextTokens: contextOccupancyTokens },
               now,
             ),
           );
@@ -4074,6 +4374,7 @@ export class CoreOrchestrator {
                WHERE id = ?`,
             )
             .run(nextStatus, ev.nativeSessionRef ?? null, now, locked.id);
+          this.liveStepUsageBySession.delete(locked.id);
 
           this.coreDb.db
             .prepare(
@@ -4135,6 +4436,7 @@ export class CoreOrchestrator {
           this.coreDb.db
             .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?")
             .run(now, locked.id);
+          this.liveStepUsageBySession.delete(locked.id);
           this.coreDb.db
             .prepare("UPDATE jobs SET state = 'failed', error_text = ?, finished_at = ? WHERE run_id = ?")
             .run(ev.message, now, params.runId);
@@ -4255,6 +4557,15 @@ export class CoreOrchestrator {
     if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
     const nextProvider = params.provider ?? sess.provider;
     const providerChanged = nextProvider !== sess.provider;
+    const modelChanged = params.model !== sess.model;
+    const resolvedContextWindow =
+      typeof params.contextWindowTokens === "number" &&
+      Number.isFinite(params.contextWindowTokens) &&
+      params.contextWindowTokens > 0
+        ? Math.trunc(params.contextWindowTokens)
+        : providerChanged || modelChanged
+          ? resolveDefaultContextWindowTokens(nextProvider, params.model)
+          : null;
     const nextGen = sess.generation + 1;
     const now = Date.now();
     let published: DurableEventBroadcast | null = null;
@@ -4277,7 +4588,7 @@ export class CoreOrchestrator {
           nextProvider,
           params.model,
           params.effort ?? sess.effort,
-          params.contextWindowTokens ?? null,
+          resolvedContextWindow,
           providerChanged ? 1 : 0,
           nextGen,
           now,
@@ -4414,6 +4725,7 @@ export class CoreOrchestrator {
              native_session_ref = CASE WHEN ? THEN native_session_ref ELSE NULL END,
              latest_plan_json = ?,
              last_turn_context_tokens = NULL,
+             peak_context_tokens = 0,
              updated_at = ?
            WHERE id = ?`,
         )
@@ -4425,6 +4737,7 @@ export class CoreOrchestrator {
           now,
           sess.id,
         );
+      this.liveStepUsageBySession.delete(sess.id);
 
       published = this.appendEventInTx(
         sess.id,
@@ -4496,6 +4809,7 @@ export class CoreOrchestrator {
         this.coreDb.db
           .prepare("UPDATE sessions SET generation = ?, status = 'idle', updated_at = ? WHERE id = ?")
           .run(nextGen, now, s.id);
+        this.liveStepUsageBySession.delete(s.id);
 
         this.coreDb.db
           .prepare(
@@ -5439,18 +5753,940 @@ export class CoreOrchestrator {
     return Number(info.changes) > 0;
   }
 
+  // ---------- Task Trace, Workstream Trace & Rollover Chain Queries ----------
+
+  private orderLaneSessions(laneSessions: SessionRecord[]): SessionRecord[] {
+    if (laneSessions.length <= 1) return [...laneSessions];
+    const byId = new Map(laneSessions.map((s) => [s.id, s]));
+    const incoming = new Map<string, number>();
+    for (const s of laneSessions) incoming.set(s.id, 0);
+    for (const s of laneSessions) {
+      const nextId = s.rolledOverTo?.trim();
+      if (nextId && nextId !== s.id && byId.has(nextId)) {
+        incoming.set(nextId, (incoming.get(nextId) ?? 0) + 1);
+      }
+    }
+
+    const sortByTime = (a: SessionRecord, b: SessionRecord) =>
+      a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id);
+
+    const heads = laneSessions.filter((s) => (incoming.get(s.id) ?? 0) === 0).sort(sortByTime);
+    const ordered: SessionRecord[] = [];
+    const visited = new Set<string>();
+
+    const walkFrom = (start: SessionRecord): void => {
+      let cur: SessionRecord | undefined = start;
+      while (cur && !visited.has(cur.id)) {
+        visited.add(cur.id);
+        ordered.push(cur);
+        const nextId: string | undefined = cur.rolledOverTo?.trim();
+        cur = nextId && nextId !== cur.id ? byId.get(nextId) : undefined;
+      }
+    };
+
+    for (const head of heads) walkFrom(head);
+    const remaining = laneSessions.filter((s) => !visited.has(s.id)).sort(sortByTime);
+    for (const rem of remaining) walkFrom(rem);
+    return ordered;
+  }
+
+  /**
+   * Returns the complete ordered rollover generation chain (`Gen#1 .. Gen#N`) for any session
+   * in a logical lane, enriched with per-generation token quadrants, peak context occupancy,
+   * rollover reason, and Continuity Brief.
+   */
+  public getSessionRolloverChain(sessionId: string): RolloverChainResponse {
+    const current = this.getSession(sessionId);
+    if (!current) {
+      throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${sessionId}`);
+    }
+
+    const logicalLaneId = current.logicalLaneId || current.id;
+    const rows = this.coreDb.db
+      .prepare(
+        `SELECT * FROM sessions
+         WHERE logical_lane_id = ? OR id = ?
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .all(logicalLaneId, logicalLaneId) as Array<Record<string, unknown>>;
+
+    const laneMap = new Map<string, SessionRecord>();
+    for (const row of rows) {
+      const s = this.mapSessionRow(row);
+      laneMap.set(s.id, s);
+    }
+    if (!laneMap.has(current.id)) {
+      laneMap.set(current.id, current);
+    }
+
+    // Cycle-safely pull any linked rollover predecessor/successor if a legacy row lacked logical_lane_id
+    const queue = [...laneMap.keys()];
+    while (queue.length > 0) {
+      const id = queue.shift()!;
+      const sess = laneMap.get(id)!;
+      const nextId = sess.rolledOverTo?.trim();
+      if (nextId && !laneMap.has(nextId)) {
+        const nextSess = this.getSession(nextId);
+        if (nextSess) {
+          laneMap.set(nextSess.id, nextSess);
+          queue.push(nextSess.id);
+        }
+      }
+      const prevRows = this.coreDb.db
+        .prepare("SELECT * FROM sessions WHERE rolled_over_to = ?")
+        .all(id) as Array<Record<string, unknown>>;
+      for (const prevRow of prevRows) {
+        const prevSess = this.mapSessionRow(prevRow);
+        if (!laneMap.has(prevSess.id)) {
+          laneMap.set(prevSess.id, prevSess);
+          queue.push(prevSess.id);
+        }
+      }
+    }
+
+    const ordered = this.orderLaneSessions([...laneMap.values()]);
+    const ids = ordered.map((s) => s.id);
+    const placeholders = ids.map(() => "?").join(", ");
+    const rolloverMetaBySession = new Map<
+      string,
+      { reason: string | null; continuityBrief: string | null; createdAt: number }
+    >();
+
+    if (ids.length > 0) {
+      const roRows = this.coreDb.db
+        .prepare(
+          `SELECT session_id, payload_json, created_at
+           FROM session_events
+           WHERE session_id IN (${placeholders}) AND kind = 'session_rolled_over' AND superseded = 0
+           ORDER BY seq DESC`,
+        )
+        .all(...ids) as Array<{ session_id: string; payload_json: string; created_at: number }>;
+      for (const r of roRows) {
+        if (rolloverMetaBySession.has(r.session_id)) continue;
+        try {
+          const p = JSON.parse(r.payload_json) as {
+            rolloverReason?: unknown;
+            reason?: unknown;
+            continuityBrief?: unknown;
+          };
+          const reason =
+            typeof p.rolloverReason === "string" && p.rolloverReason.trim().length > 0
+              ? p.rolloverReason.trim()
+              : typeof p.reason === "string" && p.reason.trim().length > 0
+                ? p.reason.trim()
+                : null;
+          const continuityBrief =
+            typeof p.continuityBrief === "string" && p.continuityBrief.trim().length > 0
+              ? p.continuityBrief
+              : null;
+          rolloverMetaBySession.set(r.session_id, {
+            reason,
+            continuityBrief,
+            createdAt: Number(r.created_at),
+          });
+        } catch {
+          rolloverMetaBySession.set(r.session_id, {
+            reason: null,
+            continuityBrief: null,
+            createdAt: Number(r.created_at),
+          });
+        }
+      }
+    }
+
+    const generations: RolloverChainGeneration[] = ordered.map((s, idx) => {
+      const live = this.liveStepUsageBySession.get(s.id);
+      const tokens = computeTokenQuadrant({
+        inputTokens: s.totalInputTokens + (live?.inputTokens ?? 0),
+        cachedTokens: s.totalCachedTokens + (live?.cachedTokens ?? 0),
+        outputTokens: s.totalOutputTokens + (live?.outputTokens ?? 0),
+      });
+      const basePeak = s.peakContextTokens > 0 ? s.peakContextTokens : Math.max(0, s.lastTurnContextTokens ?? 0);
+      const peakContextTokens = Math.max(basePeak, live?.currentContextTokens ?? 0, live?.peakContextTokens ?? 0);
+      const roMeta = rolloverMetaBySession.get(s.id);
+      return {
+        generationIndex: idx + 1,
+        sessionId: s.id,
+        botId: s.botId,
+        nodeId: s.nodeId,
+        edgeKind: s.edgeKind,
+        title: s.title,
+        status: s.status,
+        provider: s.provider,
+        model: s.model,
+        turnCount: s.turnCount,
+        stepCount: s.stepCount,
+        tokens,
+        peakContextTokens,
+        contextWindowTokens: this.resolveEffectiveContextWindowTokens(s),
+        rolledOverTo: s.rolledOverTo,
+        rolloverReason: roMeta?.reason ?? null,
+        continuityBrief: roMeta?.continuityBrief ?? s.continuityBrief ?? null,
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt,
+        closedAt: roMeta?.createdAt ?? (s.status === "closed" ? s.updatedAt : null),
+      };
+    });
+
+    return {
+      logicalLaneId: ordered[0]?.logicalLaneId || logicalLaneId,
+      currentSessionId: current.id,
+      latestSessionId: generations[generations.length - 1]?.sessionId ?? current.id,
+      rolloverCount: Math.max(0, generations.length - 1),
+      generations,
+    };
+  }
+
+  private resolveEffectiveSessionStatus(sessions: TaskTraceSession[]): SessionStatus {
+    const priority: SessionStatus[] = [
+      "awaiting_approval",
+      "running",
+      "checkpointing",
+      "interrupted_unknown",
+      "paused",
+      "idle",
+      "closed",
+    ];
+    for (const p of priority) {
+      if (sessions.some((s) => s.status === p)) return p;
+    }
+    return sessions[sessions.length - 1]?.status ?? "idle";
+  }
+
+  private buildTraceForSessions(params: {
+    rootSessionId: string;
+    workstreamId?: string;
+    rootSessionIds?: string[];
+    sessions: SessionRecord[];
+    now?: number;
+  }): TaskTraceResponse {
+    const now = params.now ?? Date.now();
+    const zeroTokens: TokenQuadrant = {
+      grossInput: 0,
+      cachedInput: 0,
+      uncachedInput: 0,
+      output: 0,
+      weightedCostUnits: 0,
+    };
+
+    if (params.sessions.length === 0) {
+      return {
+        rootSessionId: params.rootSessionId,
+        ...(params.workstreamId ? { workstreamId: params.workstreamId } : {}),
+        ...(params.rootSessionIds ? { rootSessionIds: params.rootSessionIds } : {}),
+        generatedAt: now,
+        summary: {
+          botCount: 0,
+          sessionCount: 0,
+          delegationCount: 0,
+          rolloverCount: 0,
+          stepCount: 0,
+          llmMs: 0,
+          toolMs: 0,
+          approvalWaitMs: 0,
+          tokens: zeroTokens,
+        },
+        bots: [],
+        edges: [],
+        anomalies: [],
+      };
+    }
+
+    const sessions = [...params.sessions].sort((a, b) =>
+      a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id),
+    );
+    const sessionById = new Map(sessions.map((s) => [s.id, s]));
+    const sessionIds = sessions.map((s) => s.id);
+    const placeholders = sessionIds.map(() => "?").join(", ");
+
+    // Assign generationIndex per logical lane using rollover chain ordering
+    const sessionsByLane = new Map<string, SessionRecord[]>();
+    for (const s of sessions) {
+      const laneId = s.logicalLaneId || s.id;
+      const list = sessionsByLane.get(laneId) ?? [];
+      list.push(s);
+      sessionsByLane.set(laneId, list);
+    }
+    const genIndexBySessionId = new Map<string, number>();
+    const orderedLaneSessions = new Map<string, SessionRecord[]>();
+    for (const [laneId, laneList] of sessionsByLane) {
+      const ordered = this.orderLaneSessions(laneList);
+      orderedLaneSessions.set(laneId, ordered);
+      ordered.forEach((s, idx) => genIndexBySessionId.set(s.id, idx + 1));
+    }
+
+    // Load durable events across all sessions in the trace
+    const eventRows = this.coreDb.db
+      .prepare(
+        `SELECT session_id, seq, turn_index, kind, payload_json, duration_ms, created_at
+         FROM session_events
+         WHERE session_id IN (${placeholders}) AND superseded = 0
+         ORDER BY seq ASC`,
+      )
+      .all(...sessionIds) as Array<{
+      session_id: string;
+      seq: number;
+      turn_index: number;
+      kind: string;
+      payload_json: string;
+      duration_ms: number | null;
+      created_at: number;
+    }>;
+
+    const toolMsBySession = new Map<string, number>();
+    const approvalWaitMsBySession = new Map<string, number>();
+    const approvalFirstReqTsBySession = new Map<string, number>();
+    const pendingApprovalReqs = new Map<
+      string,
+      { sessionId: string; createdAt: number; resolved: boolean }
+    >();
+    const toolCallMeta = new Map<string, { category: ToolCategory; name: string }>();
+    const rolloverMetaBySession = new Map<
+      string,
+      { reason: string | null; continuityBrief: string | null; closedAt: number }
+    >();
+    const userMsgsBySession = new Map<
+      string,
+      Array<{ turnIndex: number; text: string; createdAt: number }>
+    >();
+    const assistantFinalCountBySession = new Map<string, number>();
+    const childReportCountByChildSession = new Map<string, number>();
+    const sessionsWithErrorEvent = new Set<string>();
+    const anomalies: TaskTraceAnomaly[] = [];
+
+    for (const ev of eventRows) {
+      const sess = sessionById.get(ev.session_id);
+      if (!sess) continue;
+      let payload: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(ev.payload_json);
+        if (parsed && typeof parsed === "object") {
+          payload = parsed as Record<string, unknown>;
+        }
+      } catch {
+        payload = {};
+      }
+
+      if (ev.kind === "tool_call") {
+        const callId = typeof payload.callId === "string" ? payload.callId : undefined;
+        const name = typeof payload.name === "string" ? payload.name : "tool";
+        const parsedCat = ToolCategorySchema.safeParse(payload.toolCategory);
+        const category: ToolCategory = parsedCat.success ? parsedCat.data : classifyToolCategory(name);
+        if (callId) {
+          toolCallMeta.set(`${ev.session_id}::${callId}`, { category, name });
+        }
+      } else if (ev.kind === "tool_result") {
+        const rawDur = ev.duration_ms ?? (typeof payload.durationMs === "number" ? payload.durationMs : 0);
+        const dur = Math.max(0, Math.round(Number.isFinite(rawDur) ? rawDur : 0));
+        toolMsBySession.set(ev.session_id, (toolMsBySession.get(ev.session_id) ?? 0) + dur);
+        if (dur >= 120_000) {
+          const callId = typeof payload.callId === "string" ? payload.callId : undefined;
+          const parsedCat = ToolCategorySchema.safeParse(payload.toolCategory);
+          const meta = callId ? toolCallMeta.get(`${ev.session_id}::${callId}`) : undefined;
+          anomalies.push({
+            code: "LONG_TOOL_RUN",
+            sessionId: ev.session_id,
+            botId: sess.botId,
+            durationMs: dur,
+            toolCategory: parsedCat.success ? parsedCat.data : (meta?.category ?? "other"),
+            timestamp: Number(ev.created_at),
+          });
+        }
+      } else if (ev.kind === "approval_req") {
+        const approvalId =
+          typeof payload.approvalId === "string" && payload.approvalId.trim().length > 0
+            ? payload.approvalId.trim()
+            : `seq_${ev.seq}`;
+        const reqTs =
+          typeof payload.createdAt === "number" && Number.isFinite(payload.createdAt)
+            ? payload.createdAt
+            : Number(ev.created_at);
+        pendingApprovalReqs.set(`${ev.session_id}::${approvalId}`, {
+          sessionId: ev.session_id,
+          createdAt: reqTs,
+          resolved: false,
+        });
+        if (!approvalFirstReqTsBySession.has(ev.session_id)) {
+          approvalFirstReqTsBySession.set(ev.session_id, reqTs);
+        }
+      } else if (ev.kind === "approval_res") {
+        const approvalId =
+          typeof payload.approvalId === "string" && payload.approvalId.trim().length > 0
+            ? payload.approvalId.trim()
+            : "";
+        const resTs =
+          typeof payload.resolvedAt === "number" && Number.isFinite(payload.resolvedAt)
+            ? payload.resolvedAt
+            : Number(ev.created_at);
+        const key = `${ev.session_id}::${approvalId}`;
+        const req = pendingApprovalReqs.get(key);
+        if (req && !req.resolved) {
+          req.resolved = true;
+          const waitMs = Math.max(0, Math.round(resTs - req.createdAt));
+          approvalWaitMsBySession.set(
+            ev.session_id,
+            (approvalWaitMsBySession.get(ev.session_id) ?? 0) + waitMs,
+          );
+        }
+      } else if (ev.kind === "session_rolled_over") {
+        const reason =
+          typeof payload.rolloverReason === "string" && payload.rolloverReason.trim().length > 0
+            ? payload.rolloverReason.trim()
+            : typeof payload.reason === "string" && payload.reason.trim().length > 0
+              ? payload.reason.trim()
+              : null;
+        const continuityBrief =
+          typeof payload.continuityBrief === "string" && payload.continuityBrief.trim().length > 0
+            ? payload.continuityBrief
+            : null;
+        rolloverMetaBySession.set(ev.session_id, {
+          reason,
+          continuityBrief,
+          closedAt: Number(ev.created_at),
+        });
+      } else if (ev.kind === "user_msg") {
+        const text = typeof payload.text === "string" ? payload.text : "";
+        const list = userMsgsBySession.get(ev.session_id) ?? [];
+        list.push({ turnIndex: Number(ev.turn_index), text, createdAt: Number(ev.created_at) });
+        userMsgsBySession.set(ev.session_id, list);
+      } else if (ev.kind === "assistant_final") {
+        assistantFinalCountBySession.set(
+          ev.session_id,
+          (assistantFinalCountBySession.get(ev.session_id) ?? 0) + 1,
+        );
+      } else if (ev.kind === "child_report") {
+        if (typeof payload.childSessionId === "string" && payload.childSessionId.trim()) {
+          const cid = payload.childSessionId.trim();
+          childReportCountByChildSession.set(cid, (childReportCountByChildSession.get(cid) ?? 0) + 1);
+        }
+        if (Array.isArray(payload.reports)) {
+          for (const rep of payload.reports) {
+            if (rep && typeof rep === "object" && typeof (rep as { childSessionId?: unknown }).childSessionId === "string") {
+              const cid = String((rep as { childSessionId: string }).childSessionId).trim();
+              if (cid) {
+                childReportCountByChildSession.set(
+                  cid,
+                  (childReportCountByChildSession.get(cid) ?? 0) + 1,
+                );
+              }
+            }
+          }
+        }
+      } else if (ev.kind === "error") {
+        sessionsWithErrorEvent.add(ev.session_id);
+        const msg =
+          typeof payload.message === "string" && payload.message.trim().length > 0
+            ? payload.message.trim()
+            : typeof payload.code === "string"
+              ? payload.code
+              : "session_error";
+        anomalies.push({
+          code: "SESSION_ERROR",
+          sessionId: ev.session_id,
+          botId: sess.botId,
+          message: msg.slice(0, 240),
+          timestamp: Number(ev.created_at),
+        });
+      }
+    }
+
+    // Account for still-pending approvals on sessions currently awaiting approval
+    for (const req of pendingApprovalReqs.values()) {
+      if (req.resolved) continue;
+      const sess = sessionById.get(req.sessionId);
+      if (sess?.status === "awaiting_approval") {
+        const waitMs = Math.max(0, Math.round(now - req.createdAt));
+        approvalWaitMsBySession.set(
+          req.sessionId,
+          (approvalWaitMsBySession.get(req.sessionId) ?? 0) + waitMs,
+        );
+      }
+    }
+
+    // Emit L2_APPROVAL_WAIT anomalies (>= 30s)
+    for (const [sid, waitMs] of approvalWaitMsBySession) {
+      if (waitMs >= 30_000) {
+        const sess = sessionById.get(sid)!;
+        anomalies.push({
+          code: "L2_APPROVAL_WAIT",
+          sessionId: sid,
+          botId: sess.botId,
+          waitMs,
+          ...(approvalFirstReqTsBySession.has(sid) ? { timestamp: approvalFirstReqTsBySession.get(sid) } : {}),
+        });
+      }
+    }
+
+    // Load jobs for wall-clock LLM duration attribution and failed-job anomaly detection
+    const jobRows = this.coreDb.db
+      .prepare(
+        `SELECT session_id, state, error_text, created_at, finished_at, last_activity_at
+         FROM jobs
+         WHERE session_id IN (${placeholders})`,
+      )
+      .all(...sessionIds) as Array<{
+      session_id: string;
+      state: string;
+      error_text: string | null;
+      created_at: number;
+      finished_at: number | null;
+      last_activity_at: number;
+    }>;
+
+    const totalJobMsBySession = new Map<string, number>();
+    for (const job of jobRows) {
+      const isActive =
+        job.state === "queued" ||
+        job.state === "running" ||
+        job.state === "waiting_approval" ||
+        job.state === "checkpointing";
+      const endMs = job.finished_at ?? (isActive ? now : job.last_activity_at);
+      const elapsed = Math.max(0, Math.round(Number(endMs) - Number(job.created_at)));
+      totalJobMsBySession.set(job.session_id, (totalJobMsBySession.get(job.session_id) ?? 0) + elapsed);
+
+      if (job.state === "failed" && !sessionsWithErrorEvent.has(job.session_id)) {
+        sessionsWithErrorEvent.add(job.session_id);
+        const sess = sessionById.get(job.session_id);
+        if (sess) {
+          anomalies.push({
+            code: "SESSION_ERROR",
+            sessionId: job.session_id,
+            botId: sess.botId,
+            message: (job.error_text ?? "job_failed").slice(0, 240),
+            timestamp: Number(job.finished_at ?? job.last_activity_at ?? job.created_at),
+          });
+        }
+      }
+    }
+
+    // Load pending_child_reports rows for child sessions in this trace (both consumed and unconsumed)
+    const pendingReportsByChildSession = new Map<string, number>();
+    const reportRows = this.coreDb.db
+      .prepare(
+        `SELECT child_session_id, COUNT(*) AS cnt
+         FROM pending_child_reports
+         WHERE child_session_id IN (${placeholders})
+         GROUP BY child_session_id`,
+      )
+      .all(...sessionIds) as Array<{ child_session_id: string; cnt: number }>;
+    for (const r of reportRows) {
+      pendingReportsByChildSession.set(String(r.child_session_id), Number(r.cnt));
+    }
+
+    // Build per-session trace items (merging live in-memory step_usage for running sessions)
+    const traceSessions: TaskTraceSession[] = sessions.map((s) => {
+      const live = this.liveStepUsageBySession.get(s.id);
+      const tokens = computeTokenQuadrant({
+        inputTokens: s.totalInputTokens + (live?.inputTokens ?? 0),
+        cachedTokens: s.totalCachedTokens + (live?.cachedTokens ?? 0),
+        outputTokens: s.totalOutputTokens + (live?.outputTokens ?? 0),
+      });
+      const basePeak = s.peakContextTokens > 0 ? s.peakContextTokens : Math.max(0, s.lastTurnContextTokens ?? 0);
+      const peakContextTokens = Math.max(basePeak, live?.currentContextTokens ?? 0, live?.peakContextTokens ?? 0);
+      const toolMs = toolMsBySession.get(s.id) ?? 0;
+      const approvalWaitMs = approvalWaitMsBySession.get(s.id) ?? 0;
+      const totalJobMs = totalJobMsBySession.get(s.id) ?? 0;
+      const llmMs = Math.max(0, totalJobMs - toolMs - approvalWaitMs);
+      const roMeta = rolloverMetaBySession.get(s.id);
+
+      return {
+        sessionId: s.id,
+        botId: s.botId,
+        nodeId: s.nodeId,
+        parentSessionId: s.parentSessionId,
+        rootSessionId: s.rootSessionId,
+        logicalLaneId: s.logicalLaneId || s.id,
+        edgeKind: s.edgeKind,
+        generationIndex: genIndexBySessionId.get(s.id) ?? 1,
+        title: s.title,
+        ...(s.stageTag ? { stageTag: s.stageTag } : { stageTag: null }),
+        status: s.status,
+        provider: s.provider,
+        model: s.model,
+        turnCount: s.turnCount,
+        stepCount: s.stepCount,
+        peakContextTokens,
+        contextWindowTokens: this.resolveEffectiveContextWindowTokens(s),
+        rolledOverTo: s.rolledOverTo,
+        rolloverReason: roMeta?.reason ?? null,
+        continuityBrief: roMeta?.continuityBrief ?? s.continuityBrief ?? null,
+        tokens,
+        llmMs,
+        toolMs,
+        approvalWaitMs,
+        ...(live ? { hasLiveUsage: true } : {}),
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt,
+        closedAt: roMeta?.closedAt ?? (s.status === "closed" ? s.updatedAt : null),
+      };
+    });
+
+    // Aggregate by bot
+    const botRecordCache = new Map<string, BotRecord | null>();
+    const nodeRecordCache = new Map<string, NodeRecord | null>();
+    const sessionsByBot = new Map<string, TaskTraceSession[]>();
+    for (const ts of traceSessions) {
+      const list = sessionsByBot.get(ts.botId) ?? [];
+      list.push(ts);
+      sessionsByBot.set(ts.botId, list);
+    }
+
+    const rootSess = sessionById.get(params.rootSessionId) ?? sessions[0]!;
+    const rootBotId = rootSess.botId;
+
+    const bots: TaskTraceBot[] = [...sessionsByBot.entries()]
+      .map(([botId, botSessions]) => {
+        const sortedSessions = [...botSessions].sort((a, b) =>
+          a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.sessionId.localeCompare(b.sessionId),
+        );
+        let botRec = botRecordCache.get(botId);
+        if (botRec === undefined) {
+          botRec = this.getBot(botId);
+          botRecordCache.set(botId, botRec);
+        }
+        const latestSession =
+          [...sortedSessions].reverse().find((s) => s.status !== "closed") ??
+          sortedSessions[sortedSessions.length - 1]!;
+        let nodeRec = nodeRecordCache.get(latestSession.nodeId);
+        if (nodeRec === undefined) {
+          nodeRec = this.getNode(latestSession.nodeId);
+          nodeRecordCache.set(latestSession.nodeId, nodeRec);
+        }
+
+        let grossInput = 0;
+        let cachedInput = 0;
+        let uncachedInput = 0;
+        let output = 0;
+        let weightedCostUnits = 0;
+        let stepCount = 0;
+        let llmMs = 0;
+        let toolMs = 0;
+        let approvalWaitMs = 0;
+        let rolloverCount = 0;
+
+        for (const s of sortedSessions) {
+          grossInput += s.tokens.grossInput;
+          cachedInput += s.tokens.cachedInput;
+          uncachedInput += s.tokens.uncachedInput;
+          output += s.tokens.output;
+          weightedCostUnits += s.tokens.weightedCostUnits;
+          stepCount += s.stepCount;
+          llmMs += s.llmMs;
+          toolMs += s.toolMs;
+          approvalWaitMs += s.approvalWaitMs;
+          if (s.edgeKind === "rollover") rolloverCount += 1;
+        }
+
+        if (rolloverCount >= 2) {
+          anomalies.push({
+            code: "HIGH_ROLLOVER",
+            sessionId: latestSession.sessionId,
+            botId,
+            rolloverCount,
+          });
+        }
+
+        return {
+          botId,
+          name: botRec?.name ?? botId,
+          ...(botRec?.slug ? { slug: botRec.slug } : {}),
+          nodeId: latestSession.nodeId,
+          ...(nodeRec?.name ? { nodeName: nodeRec.name } : {}),
+          status: this.resolveEffectiveSessionStatus(sortedSessions),
+          sessionCount: sortedSessions.length,
+          rolloverCount,
+          stepCount,
+          llmMs,
+          toolMs,
+          approvalWaitMs,
+          peakContextTokens: latestSession.peakContextTokens,
+          contextWindowTokens: latestSession.contextWindowTokens,
+          tokens: {
+            grossInput,
+            cachedInput,
+            uncachedInput,
+            output,
+            weightedCostUnits,
+          },
+          sessions: sortedSessions,
+        };
+      })
+      .sort((a, b) => {
+        if (a.botId === rootBotId && b.botId !== rootBotId) return -1;
+        if (b.botId === rootBotId && a.botId !== rootBotId) return 1;
+        const aStart = a.sessions[0]?.createdAt ?? 0;
+        const bStart = b.sessions[0]?.createdAt ?? 0;
+        return aStart !== bStart ? aStart - bStart : a.botId.localeCompare(b.botId);
+      });
+
+    // Build delegation edges (excluding same-bot rollovers; counting continuation sessions & follow-up turns)
+    const edgeBuckets = new Map<
+      string,
+      {
+        fromBotId: string;
+        toBotId: string;
+        rounds: TaskTraceEdgeRound[];
+        childLaneSessionIds: Set<string>;
+      }
+    >();
+
+    for (const s of sessions) {
+      if (s.edgeKind !== "delegation" || !s.parentSessionId) continue;
+      const parent = sessionById.get(s.parentSessionId) ?? this.getSession(s.parentSessionId);
+      if (!parent) continue;
+
+      const pairKey = `${parent.botId}->${s.botId}`;
+      let bucket = edgeBuckets.get(pairKey);
+      if (!bucket) {
+        bucket = {
+          fromBotId: parent.botId,
+          toBotId: s.botId,
+          rounds: [],
+          childLaneSessionIds: new Set<string>(),
+        };
+        edgeBuckets.set(pairKey, bucket);
+      }
+
+      const laneId = s.logicalLaneId || s.id;
+      const laneSessions = orderedLaneSessions.get(laneId) ?? [s];
+      for (const ls of laneSessions) {
+        bucket.childLaneSessionIds.add(ls.id);
+      }
+
+      const laneTurns: Array<{
+        sessionId: string;
+        status: SessionStatus;
+        title: string | null;
+        createdAt: number;
+      }> = [];
+      for (const ls of laneSessions) {
+        const msgs = userMsgsBySession.get(ls.id) ?? [];
+        for (const msg of msgs) {
+          laneTurns.push({
+            sessionId: ls.id,
+            status: ls.status,
+            title: deriveAutoSessionTitle(msg.text, 64) ?? ls.title,
+            createdAt: msg.createdAt,
+          });
+        }
+      }
+
+      if (laneTurns.length > 0) {
+        for (const turn of laneTurns) {
+          const isContinuation = bucket.rounds.length > 0;
+          bucket.rounds.push({
+            roundIndex: bucket.rounds.length + 1,
+            sessionId: turn.sessionId,
+            fromSessionId: s.parentSessionId,
+            title: turn.title,
+            isContinuation,
+            createdAt: turn.createdAt,
+            status: turn.status,
+          });
+        }
+      } else {
+        const isContinuation = bucket.rounds.length > 0;
+        bucket.rounds.push({
+          roundIndex: bucket.rounds.length + 1,
+          sessionId: s.id,
+          fromSessionId: s.parentSessionId,
+          title: s.title,
+          isContinuation,
+          createdAt: s.createdAt,
+          status: s.status,
+        });
+      }
+    }
+
+    const edges: TaskTraceEdge[] = [...edgeBuckets.values()].map((b) => {
+      let pendingReports = 0;
+      let childReportEvents = 0;
+      let assistantFinals = 0;
+      for (const cid of b.childLaneSessionIds) {
+        pendingReports += pendingReportsByChildSession.get(cid) ?? 0;
+        childReportEvents += childReportCountByChildSession.get(cid) ?? 0;
+        assistantFinals += assistantFinalCountBySession.get(cid) ?? 0;
+      }
+      const explicitReports = Math.max(pendingReports, childReportEvents);
+      const reportCount = explicitReports > 0 ? explicitReports : assistantFinals;
+      return {
+        fromBotId: b.fromBotId,
+        toBotId: b.toBotId,
+        kind: "delegation" as const,
+        roundCount: b.rounds.length,
+        reportCount,
+        rounds: b.rounds,
+      };
+    });
+
+    // Summary rollups
+    let totalGross = 0;
+    let totalCached = 0;
+    let totalUncached = 0;
+    let totalOutput = 0;
+    let totalWeighted = 0;
+    let totalSteps = 0;
+    let totalLlmMs = 0;
+    let totalToolMs = 0;
+    let totalApprovalWaitMs = 0;
+    let totalRollovers = 0;
+
+    for (const s of traceSessions) {
+      totalGross += s.tokens.grossInput;
+      totalCached += s.tokens.cachedInput;
+      totalUncached += s.tokens.uncachedInput;
+      totalOutput += s.tokens.output;
+      totalWeighted += s.tokens.weightedCostUnits;
+      totalSteps += s.stepCount;
+      totalLlmMs += s.llmMs;
+      totalToolMs += s.toolMs;
+      totalApprovalWaitMs += s.approvalWaitMs;
+      if (s.edgeKind === "rollover") totalRollovers += 1;
+    }
+
+    const delegationCount = edges.reduce((sum, e) => sum + e.roundCount, 0);
+
+    return {
+      rootSessionId: params.rootSessionId,
+      ...(params.workstreamId ? { workstreamId: params.workstreamId } : {}),
+      ...(params.rootSessionIds ? { rootSessionIds: params.rootSessionIds } : {}),
+      generatedAt: now,
+      summary: {
+        botCount: bots.length,
+        sessionCount: traceSessions.length,
+        delegationCount,
+        rolloverCount: totalRollovers,
+        stepCount: totalSteps,
+        llmMs: totalLlmMs,
+        toolMs: totalToolMs,
+        approvalWaitMs: totalApprovalWaitMs,
+        tokens: {
+          grossInput: totalGross,
+          cachedInput: totalCached,
+          uncachedInput: totalUncached,
+          output: totalOutput,
+          weightedCostUnits: totalWeighted,
+        },
+      },
+      bots,
+      edges,
+      anomalies,
+    };
+  }
+
+  /**
+   * Full-tree multi-bot collaboration & FinOps trace for a task tree.
+   * Accepts any session ID (root, delegated child, or rollover generation) and resolves its root tree.
+   */
+  public getTaskTrace(rootSessionId: string): TaskTraceResponse {
+    const seed = this.getSession(rootSessionId);
+    if (!seed) {
+      throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${rootSessionId}`);
+    }
+    const resolvedRootId = seed.rootSessionId;
+    const rows = this.coreDb.db
+      .prepare("SELECT * FROM sessions WHERE root_session_id = ? ORDER BY created_at ASC, id ASC")
+      .all(resolvedRootId) as Array<Record<string, unknown>>;
+    const sessions = rows.map((r) => this.mapSessionRow(r));
+    return this.buildTraceForSessions({
+      rootSessionId: resolvedRootId,
+      workstreamId: seed.workstreamId ?? undefined,
+      sessions,
+    });
+  }
+
+  /**
+   * Aggregates all sessions (and their full root trees) belonging to a Workstream into
+   * the exact same `TaskTraceResponse` shape so collaboration graph & FinOps Sankey reuse zero-effort.
+   */
+  public getWorkstreamTrace(workstreamId: string): TaskTraceResponse {
+    const ws = this.getWorkstream(workstreamId);
+    if (!ws) {
+      throw new GuardrailError("WORKSTREAM_NOT_FOUND", `Unknown workstream: ${workstreamId}`);
+    }
+    const rootRows = this.coreDb.db
+      .prepare(
+        `SELECT DISTINCT root_session_id
+         FROM sessions
+         WHERE workstream_id = ?
+         ORDER BY created_at ASC`,
+      )
+      .all(ws.id) as Array<{ root_session_id: string }>;
+    const rootIds = rootRows.map((r) => String(r.root_session_id));
+
+    let sessions: SessionRecord[] = [];
+    if (rootIds.length > 0) {
+      const placeholders = rootIds.map(() => "?").join(", ");
+      const rows = this.coreDb.db
+        .prepare(
+          `SELECT * FROM sessions
+           WHERE workstream_id = ? OR root_session_id IN (${placeholders})
+           ORDER BY created_at ASC, id ASC`,
+        )
+        .all(ws.id, ...rootIds) as Array<Record<string, unknown>>;
+      const dedup = new Map<string, SessionRecord>();
+      for (const row of rows) {
+        const mapped = this.mapSessionRow(row);
+        dedup.set(mapped.id, mapped);
+      }
+      sessions = [...dedup.values()];
+    }
+
+    return this.buildTraceForSessions({
+      rootSessionId: rootIds[0] ?? ws.id,
+      workstreamId: ws.id,
+      rootSessionIds: rootIds,
+      sessions,
+    });
+  }
+
+  private resolveObservatoryWindow(opts: ObservatoryQueryOptions | undefined, now: number): {
+    range?: ObservatoryRange;
+    rangeHours?: number;
+    sinceMs?: number;
+  } {
+    if (typeof opts?.rangeHours === "number" && Number.isFinite(opts.rangeHours) && opts.rangeHours > 0) {
+      return {
+        ...(opts.range ? { range: opts.range } : {}),
+        rangeHours: opts.rangeHours,
+        sinceMs: now - Math.round(opts.rangeHours * 3_600_000),
+      };
+    }
+    const range = opts?.range;
+    if (!range || range === "all") {
+      return range ? { range } : {};
+    }
+    if (range === "today") {
+      const d = new Date(now);
+      const startOfUtcDay = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+      const elapsedHours = Math.max(1 / 60, (now - startOfUtcDay) / 3_600_000);
+      return {
+        range: "today",
+        rangeHours: Number(elapsedHours.toFixed(2)),
+        sinceMs: startOfUtcDay,
+      };
+    }
+    if (range === "24h") {
+      return { range: "24h", rangeHours: 24, sinceMs: now - 24 * 3_600_000 };
+    }
+    if (range === "7d") {
+      return { range: "7d", rangeHours: 168, sinceMs: now - 168 * 3_600_000 };
+    }
+    if (range === "30d") {
+      return { range: "30d", rangeHours: 720, sinceMs: now - 720 * 3_600_000 };
+    }
+    return {};
+  }
+
   /**
    * Native Observatory overview reading directly from Hub SQLite event/session/job/node tables
    * (zero external log scrapers or crawlers).
-   * Supports optional time-range (`rangeHours`, e.g. 24 / 168 / 720) and `botId` filtering.
+   * Supports optional time-range (`range: today|24h|7d|30d|all` or `rangeHours`) and `botId` filtering,
+   * while exposing `dailyUsage[]`, `byBot[]`, `recentRuns[]`, and generic `toolLatencyByCategory[]`.
    */
   public getObservatoryOverview(opts?: ObservatoryQueryOptions): ObservatoryOverview {
     const now = opts?.now ?? Date.now();
-    const rangeHours =
-      typeof opts?.rangeHours === "number" && Number.isFinite(opts.rangeHours) && opts.rangeHours > 0
-        ? opts.rangeHours
-        : undefined;
-    const sinceMs = rangeHours !== undefined ? now - Math.round(rangeHours * 3_600_000) : undefined;
+    const { range, rangeHours, sinceMs } = this.resolveObservatoryWindow(opts, now);
     const rawBotRef = typeof opts?.botId === "string" && opts.botId.trim().length > 0 ? opts.botId.trim() : undefined;
     const resolvedBot = rawBotRef ? this.getBotByNameOrId(rawBotRef) : null;
     const botId = resolvedBot ? resolvedBot.id : rawBotRef;
@@ -5459,55 +6695,147 @@ export class CoreOrchestrator {
     let totalCached = 0;
     let totalOutput = 0;
 
+    // Daily usage accumulation (YYYY-MM-DD UTC)
+    const dailyMap = new Map<
+      string,
+      {
+        grossInput: number;
+        cachedInput: number;
+        uncachedInput: number;
+        output: number;
+        steps: number;
+        sessionIds: Set<string>;
+      }
+    >();
+    const ensureDay = (ts: number) => {
+      const date = new Date(ts).toISOString().slice(0, 10);
+      let entry = dailyMap.get(date);
+      if (!entry) {
+        entry = { grossInput: 0, cachedInput: 0, uncachedInput: 0, output: 0, steps: 0, sessionIds: new Set() };
+        dailyMap.set(date, entry);
+      }
+      return entry;
+    };
+
+    // Per-bot usage accumulation
+    const botAggMap = new Map<
+      string,
+      {
+        grossInput: number;
+        cachedInput: number;
+        output: number;
+        sessionIds: Set<string>;
+      }
+    >();
+    const ensureBotAgg = (bid: string) => {
+      let entry = botAggMap.get(bid);
+      if (!entry) {
+        entry = { grossInput: 0, cachedInput: 0, output: 0, sessionIds: new Set() };
+        botAggMap.set(bid, entry);
+      }
+      return entry;
+    };
+
+    // Always inspect usage events within window for dailyUsage (and for filtered tokens/byBot)
+    const usageConditions = ["e.kind = 'usage'", "e.superseded = 0"];
+    const usageArgs: Array<string | number> = [];
+    if (sinceMs !== undefined) {
+      usageConditions.push("e.created_at >= ?");
+      usageArgs.push(sinceMs);
+    }
+    if (botId) {
+      usageConditions.push("s.bot_id = ?");
+      usageArgs.push(botId);
+    }
+    const usageRows = this.coreDb.db
+      .prepare(
+        `SELECT e.session_id, e.payload_json, e.created_at, s.bot_id
+         FROM session_events e
+         JOIN sessions s ON s.id = e.session_id
+         WHERE ${usageConditions.join(" AND ")}`,
+      )
+      .all(...usageArgs) as Array<{
+      session_id: string;
+      payload_json: string;
+      created_at: number;
+      bot_id: string;
+    }>;
+
+    const sessionsWithUsageEvents = new Set<string>();
+    for (const r of usageRows) {
+      try {
+        const p = JSON.parse(r.payload_json) as {
+          inputTokens?: number;
+          cachedTokens?: number;
+          outputTokens?: number;
+        };
+        const q = computeTokenQuadrant({
+          inputTokens: typeof p.inputTokens === "number" ? p.inputTokens : 0,
+          cachedTokens: typeof p.cachedTokens === "number" ? p.cachedTokens : 0,
+          outputTokens: typeof p.outputTokens === "number" ? p.outputTokens : 0,
+        });
+        sessionsWithUsageEvents.add(r.session_id);
+        const day = ensureDay(Number(r.created_at));
+        day.grossInput += q.grossInput;
+        day.cachedInput += q.cachedInput;
+        day.uncachedInput += q.uncachedInput;
+        day.output += q.output;
+        day.sessionIds.add(r.session_id);
+
+        if (sinceMs !== undefined) {
+          totalInput += q.grossInput;
+          totalCached += q.cachedInput;
+          totalOutput += q.output;
+          const b = ensureBotAgg(r.bot_id);
+          b.grossInput += q.grossInput;
+          b.cachedInput += q.cachedInput;
+          b.output += q.output;
+          b.sessionIds.add(r.session_id);
+        }
+      } catch {
+        // ignore malformed row
+      }
+    }
+
     if (sinceMs === undefined) {
       const tokSql = botId
-        ? `SELECT
-             COALESCE(SUM(CASE WHEN total_cached_tokens > total_input_tokens THEN total_input_tokens + total_cached_tokens ELSE total_input_tokens END), 0) AS inp,
-             COALESCE(SUM(total_cached_tokens), 0) AS cached,
-             COALESCE(SUM(total_output_tokens), 0) AS outp
+        ? `SELECT id, bot_id, total_input_tokens, total_cached_tokens, total_output_tokens, updated_at
            FROM sessions WHERE bot_id = ?`
-        : `SELECT
-             COALESCE(SUM(CASE WHEN total_cached_tokens > total_input_tokens THEN total_input_tokens + total_cached_tokens ELSE total_input_tokens END), 0) AS inp,
-             COALESCE(SUM(total_cached_tokens), 0) AS cached,
-             COALESCE(SUM(total_output_tokens), 0) AS outp
+        : `SELECT id, bot_id, total_input_tokens, total_cached_tokens, total_output_tokens, updated_at
            FROM sessions`;
-      const tokRow = (
-        botId ? this.coreDb.db.prepare(tokSql).get(botId) : this.coreDb.db.prepare(tokSql).get()
-      ) as { inp: number; cached: number; outp: number };
-      totalInput = Number(tokRow.inp ?? 0);
-      totalCached = Number(tokRow.cached ?? 0);
-      totalOutput = Number(tokRow.outp ?? 0);
-    } else {
-      const usageConditions = ["e.kind = 'usage'", "e.superseded = 0", "e.created_at >= ?"];
-      const usageArgs: Array<string | number> = [sinceMs];
-      if (botId) {
-        usageConditions.push("s.bot_id = ?");
-        usageArgs.push(botId);
-      }
-      const usageRows = this.coreDb.db
-        .prepare(
-          `SELECT e.payload_json
-           FROM session_events e
-           JOIN sessions s ON s.id = e.session_id
-           WHERE ${usageConditions.join(" AND ")}`,
-        )
-        .all(...usageArgs) as Array<{ payload_json: string }>;
-      for (const r of usageRows) {
-        try {
-          const p = JSON.parse(r.payload_json) as {
-            inputTokens?: number;
-            cachedTokens?: number;
-            outputTokens?: number;
-          };
-          const rawIn = typeof p.inputTokens === "number" && Number.isFinite(p.inputTokens) ? p.inputTokens : 0;
-          const cached = typeof p.cachedTokens === "number" && Number.isFinite(p.cachedTokens) ? p.cachedTokens : 0;
-          const outp = typeof p.outputTokens === "number" && Number.isFinite(p.outputTokens) ? p.outputTokens : 0;
-          const effIn = cached > rawIn ? rawIn + cached : rawIn;
-          totalInput += Math.max(0, effIn);
-          totalCached += Math.max(0, cached);
-          totalOutput += Math.max(0, outp);
-        } catch {
-          // ignore malformed row
+      const sessTokRows = (
+        botId ? this.coreDb.db.prepare(tokSql).all(botId) : this.coreDb.db.prepare(tokSql).all()
+      ) as Array<{
+        id: string;
+        bot_id: string;
+        total_input_tokens: number;
+        total_cached_tokens: number;
+        total_output_tokens: number;
+        updated_at: number;
+      }>;
+      for (const s of sessTokRows) {
+        const q = computeTokenQuadrant({
+          inputTokens: Number(s.total_input_tokens ?? 0),
+          cachedTokens: Number(s.total_cached_tokens ?? 0),
+          outputTokens: Number(s.total_output_tokens ?? 0),
+        });
+        totalInput += q.grossInput;
+        totalCached += q.cachedInput;
+        totalOutput += q.output;
+        const b = ensureBotAgg(s.bot_id);
+        b.grossInput += q.grossInput;
+        b.cachedInput += q.cachedInput;
+        b.output += q.output;
+        b.sessionIds.add(s.id);
+
+        // Preserve legacy rows that hold token totals without matching session_events rows
+        if (!sessionsWithUsageEvents.has(s.id) && (q.grossInput > 0 || q.output > 0)) {
+          const day = ensureDay(Number(s.updated_at));
+          day.grossInput += q.grossInput;
+          day.cachedInput += q.cachedInput;
+          day.uncachedInput += q.uncachedInput;
+          day.output += q.output;
+          day.sessionIds.add(s.id);
         }
       }
     }
@@ -5523,15 +6851,29 @@ export class CoreOrchestrator {
       sessArgs.push(sinceMs);
     }
     const sessWhere = sessConditions.length > 0 ? `WHERE ${sessConditions.join(" AND ")}` : "";
-    const sessStatusRows = this.coreDb.db
-      .prepare(`SELECT status, COUNT(*) AS cnt FROM sessions ${sessWhere} GROUP BY status`)
-      .all(...sessArgs) as Array<{ status: string; cnt: number }>;
+    const activeWindowSessions = this.coreDb.db
+      .prepare(`SELECT id, bot_id, status, root_session_id, updated_at FROM sessions ${sessWhere}`)
+      .all(...sessArgs) as Array<{
+      id: string;
+      bot_id: string;
+      status: string;
+      root_session_id: string;
+      updated_at: number;
+    }>;
+
     const sessionsByStatus: Record<string, number> = {};
     let totalSessions = 0;
-    for (const r of sessStatusRows) {
-      const c = Number(r.cnt);
-      sessionsByStatus[String(r.status)] = c;
-      totalSessions += c;
+    const qualifyingRootIds = new Map<string, number>();
+    for (const s of activeWindowSessions) {
+      sessionsByStatus[s.status] = (sessionsByStatus[s.status] ?? 0) + 1;
+      totalSessions += 1;
+      if (sinceMs !== undefined) {
+        ensureBotAgg(s.bot_id).sessionIds.add(s.id);
+      }
+      const prevUpdated = qualifyingRootIds.get(s.root_session_id) ?? 0;
+      if (Number(s.updated_at) > prevUpdated) {
+        qualifyingRootIds.set(s.root_session_id, Number(s.updated_at));
+      }
     }
 
     const jobConditions: string[] = [];
@@ -5589,7 +6931,7 @@ export class CoreOrchestrator {
       else if (r.status === "rejected") draftCounts.rejected = Number(r.cnt);
     }
 
-    // Build tool call duration breakdown by pairing tool_call names with tool_result durations
+    // Build tool call duration breakdown + generic protocol category P50/P95 latency & daily step counts
     const toolCallConditions = ["e.kind = 'tool_call'", "e.superseded = 0"];
     const toolCallArgs: Array<string | number> = [];
     if (botId) {
@@ -5602,20 +6944,37 @@ export class CoreOrchestrator {
       toolCallArgs.push(sinceMs - 3_600_000);
     }
     const callNames = new Map<string, string>();
+    const callCategories = new Map<string, ToolCategory>();
     const toolCallRows = this.coreDb.db
       .prepare(
-        `SELECT e.payload_json
+        `SELECT e.session_id, e.payload_json, e.created_at
          FROM session_events e
          JOIN sessions s ON s.id = e.session_id
          WHERE ${toolCallConditions.join(" AND ")}
          ORDER BY e.seq DESC
-         LIMIT 5000`,
+         LIMIT 10000`,
       )
-      .all(...toolCallArgs) as Array<{ payload_json: string }>;
+      .all(...toolCallArgs) as Array<{ session_id: string; payload_json: string; created_at: number }>;
     for (const r of toolCallRows) {
+      if (sinceMs === undefined || Number(r.created_at) >= sinceMs) {
+        const day = ensureDay(Number(r.created_at));
+        day.steps += 1;
+        day.sessionIds.add(r.session_id);
+      }
       try {
-        const p = JSON.parse(r.payload_json) as { callId?: string; name?: string };
-        if (p.callId && p.name) callNames.set(p.callId, p.name);
+        const p = JSON.parse(r.payload_json) as {
+          callId?: string;
+          name?: string;
+          toolCategory?: unknown;
+        };
+        if (p.callId && p.name) {
+          callNames.set(`${r.session_id}::${p.callId}`, p.name);
+          callNames.set(p.callId, p.name);
+          const parsedCat = ToolCategorySchema.safeParse(p.toolCategory);
+          const cat: ToolCategory = parsedCat.success ? parsedCat.data : classifyToolCategory(p.name);
+          callCategories.set(`${r.session_id}::${p.callId}`, cat);
+          callCategories.set(p.callId, cat);
+        }
       } catch {
         // ignore malformed row
       }
@@ -5632,20 +6991,43 @@ export class CoreOrchestrator {
       toolResArgs.push(sinceMs);
     }
     const toolBuckets = new Map<string, { calls: number; errors: number; totalMs: number; maxMs: number }>();
+    const categoryBuckets = new Map<
+      ObservatoryLatencyCategory,
+      { durations: number[]; errors: number; totalMs: number }
+    >();
+    const recordCategorySample = (cat: ObservatoryLatencyCategory, durMs: number, isError: boolean) => {
+      let b = categoryBuckets.get(cat);
+      if (!b) {
+        b = { durations: [], errors: 0, totalMs: 0 };
+        categoryBuckets.set(cat, b);
+      }
+      const cleanDur = Math.max(0, Math.round(Number.isFinite(durMs) ? durMs : 0));
+      b.durations.push(cleanDur);
+      b.totalMs += cleanDur;
+      if (isError) b.errors += 1;
+    };
+
     const toolResRows = this.coreDb.db
       .prepare(
-        `SELECT e.payload_json, e.duration_ms
+        `SELECT e.session_id, e.payload_json, e.duration_ms
          FROM session_events e
          JOIN sessions s ON s.id = e.session_id
          WHERE ${toolResConditions.join(" AND ")}
          ORDER BY e.seq DESC
-         LIMIT 5000`,
+         LIMIT 10000`,
       )
-      .all(...toolResArgs) as Array<{ payload_json: string; duration_ms: number | null }>;
+      .all(...toolResArgs) as Array<{ session_id: string; payload_json: string; duration_ms: number | null }>;
     for (const r of toolResRows) {
       try {
-        const p = JSON.parse(r.payload_json) as { callId?: string; isError?: boolean; durationMs?: number };
-        const rawName = (p.callId ? callNames.get(p.callId) : undefined) ?? "tool";
+        const p = JSON.parse(r.payload_json) as {
+          callId?: string;
+          isError?: boolean;
+          durationMs?: number;
+          toolCategory?: unknown;
+        };
+        const rawName =
+          (p.callId ? (callNames.get(`${r.session_id}::${p.callId}`) ?? callNames.get(p.callId)) : undefined) ??
+          "tool";
         const name = normalizeObservatoryToolName(rawName);
         const dur = Number(r.duration_ms ?? p.durationMs ?? 0);
         const cur = toolBuckets.get(name) ?? { calls: 0, errors: 0, totalMs: 0, maxMs: 0 };
@@ -5654,8 +7036,81 @@ export class CoreOrchestrator {
         cur.totalMs += dur;
         if (dur > cur.maxMs) cur.maxMs = dur;
         toolBuckets.set(name, cur);
+
+        const parsedResCat = ToolCategorySchema.safeParse(p.toolCategory);
+        const cat: ObservatoryLatencyCategory = parsedResCat.success
+          ? parsedResCat.data
+          : ((p.callId
+              ? (callCategories.get(`${r.session_id}::${p.callId}`) ?? callCategories.get(p.callId))
+              : undefined) ?? classifyToolCategory(rawName));
+        recordCategorySample(cat, dur, Boolean(p.isError));
       } catch {
         // ignore
+      }
+    }
+
+    // Include `approval_wait` latency dimension from approval_req <-> approval_res pairs
+    const apprConditions = ["e.kind IN ('approval_req', 'approval_res')", "e.superseded = 0"];
+    const apprArgs: Array<string | number> = [];
+    if (botId) {
+      apprConditions.push("s.bot_id = ?");
+      apprArgs.push(botId);
+    }
+    if (sinceMs !== undefined) {
+      apprConditions.push("e.created_at >= ?");
+      apprArgs.push(sinceMs - 3_600_000);
+    }
+    const apprRows = this.coreDb.db
+      .prepare(
+        `SELECT e.session_id, e.seq, e.kind, e.payload_json, e.created_at, s.status
+         FROM session_events e
+         JOIN sessions s ON s.id = e.session_id
+         WHERE ${apprConditions.join(" AND ")}
+         ORDER BY e.seq ASC
+         LIMIT 5000`,
+      )
+      .all(...apprArgs) as Array<{
+      session_id: string;
+      seq: number;
+      kind: string;
+      payload_json: string;
+      created_at: number;
+      status: string;
+    }>;
+    const obsApprovalReqs = new Map<
+      string,
+      { createdAt: number; status: string; resolved: boolean }
+    >();
+    for (const r of apprRows) {
+      try {
+        const p = JSON.parse(r.payload_json) as {
+          approvalId?: string;
+          createdAt?: number;
+          resolvedAt?: number;
+          decision?: string;
+        };
+        const aid = typeof p.approvalId === "string" && p.approvalId.trim() ? p.approvalId.trim() : `seq_${r.seq}`;
+        const key = `${r.session_id}::${aid}`;
+        if (r.kind === "approval_req") {
+          const reqTs = typeof p.createdAt === "number" && Number.isFinite(p.createdAt) ? p.createdAt : Number(r.created_at);
+          obsApprovalReqs.set(key, { createdAt: reqTs, status: r.status, resolved: false });
+        } else if (r.kind === "approval_res") {
+          const req = obsApprovalReqs.get(key);
+          const resTs = typeof p.resolvedAt === "number" && Number.isFinite(p.resolvedAt) ? p.resolvedAt : Number(r.created_at);
+          if (req && !req.resolved) {
+            req.resolved = true;
+            if (sinceMs === undefined || resTs >= sinceMs) {
+              recordCategorySample("approval_wait", Math.max(0, resTs - req.createdAt), p.decision === "reject");
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    for (const req of obsApprovalReqs.values()) {
+      if (!req.resolved && req.status === "awaiting_approval" && (sinceMs === undefined || req.createdAt >= sinceMs)) {
+        recordCategorySample("approval_wait", Math.max(0, now - req.createdAt), false);
       }
     }
 
@@ -5670,6 +7125,213 @@ export class CoreOrchestrator {
       }))
       .sort((a, b) => b.calls - a.calls);
 
+    const toolLatencyByCategory: ObservatoryCategoryLatency[] = [...categoryBuckets.entries()]
+      .map(([category, b]) => {
+        const sorted = [...b.durations].sort((a, c) => a - c);
+        const calls = sorted.length;
+        return {
+          category,
+          calls,
+          p50Ms: computePercentile(sorted, 0.5),
+          p95Ms: computePercentile(sorted, 0.95),
+          avgMs: calls > 0 ? Math.round(b.totalMs / calls) : 0,
+          errorRate: calls > 0 ? Number((b.errors / calls).toFixed(4)) : 0,
+        };
+      })
+      .sort((a, b) => (b.calls !== a.calls ? b.calls - a.calls : b.p95Ms - a.p95Ms));
+
+    const dailyUsage: ObservatoryDailyUsage[] = [...dailyMap.entries()]
+      .map(([date, d]) => ({
+        date,
+        uncachedInput: d.uncachedInput,
+        cachedInput: d.cachedInput,
+        output: d.output,
+        grossInput: d.grossInput,
+        steps: d.steps,
+        sessions: d.sessionIds.size,
+      }))
+      .sort((a, b) => a.date.localeCompare(b.date));
+
+    const botCache = new Map<string, BotRecord | null>();
+    const getBotCached = (id: string): BotRecord | null => {
+      if (!botCache.has(id)) botCache.set(id, this.getBot(id));
+      return botCache.get(id) ?? null;
+    };
+
+    const byBot: ObservatoryBotUsage[] = [...botAggMap.entries()]
+      .map(([bid, b]) => {
+        const botRec = getBotCached(bid);
+        const q = computeTokenQuadrant({
+          inputTokens: b.grossInput,
+          cachedTokens: b.cachedInput,
+          outputTokens: b.output,
+        });
+        return {
+          botId: bid,
+          name: botRec?.name ?? bid,
+          slug: botRec?.slug ?? bid,
+          sessionCount: b.sessionIds.size,
+          uncachedInput: q.uncachedInput,
+          cachedInput: q.cachedInput,
+          output: q.output,
+          grossInput: q.grossInput,
+          cacheHitRatio: q.grossInput > 0 ? Math.min(1, q.cachedInput / q.grossInput) : 0,
+          weightedCostUnits: q.weightedCostUnits,
+        };
+      })
+      .sort((a, b) =>
+        b.uncachedInput !== a.uncachedInput
+          ? b.uncachedInput - a.uncachedInput
+          : b.weightedCostUnits - a.weightedCostUnits,
+      );
+
+    // Recent runs grouped by root_session_id (most recent 50 task trees matching window/bot filters)
+    const topRootIds = [...qualifyingRootIds.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 50)
+      .map(([rid]) => rid);
+    const recentRuns: ObservatoryRecentRun[] = [];
+    if (topRootIds.length > 0) {
+      const rootPlaceholders = topRootIds.map(() => "?").join(", ");
+      const treeRows = this.coreDb.db
+        .prepare(
+          `SELECT * FROM sessions
+           WHERE root_session_id IN (${rootPlaceholders})
+           ORDER BY created_at ASC, id ASC`,
+        )
+        .all(...topRootIds) as Array<Record<string, unknown>>;
+      const treeSessions = treeRows.map((r) => this.mapSessionRow(r));
+      const allTreeSessionIds = treeSessions.map((s) => s.id);
+      const treeSessPlaceholders = allTreeSessionIds.map(() => "?").join(", ");
+      const treeJobRows =
+        allTreeSessionIds.length > 0
+          ? (this.coreDb.db
+              .prepare(
+                `SELECT session_id, state, created_at
+                 FROM jobs
+                 WHERE session_id IN (${treeSessPlaceholders})
+                 ORDER BY created_at DESC`,
+              )
+              .all(...allTreeSessionIds) as Array<{ session_id: string; state: string; created_at: number }>)
+          : [];
+      const jobStatesBySession = new Map<string, string[]>();
+      for (const jr of treeJobRows) {
+        const list = jobStatesBySession.get(jr.session_id) ?? [];
+        list.push(jr.state);
+        jobStatesBySession.set(jr.session_id, list);
+      }
+
+      const sessionsByRoot = new Map<string, SessionRecord[]>();
+      for (const s of treeSessions) {
+        const list = sessionsByRoot.get(s.rootSessionId) ?? [];
+        list.push(s);
+        sessionsByRoot.set(s.rootSessionId, list);
+      }
+
+      for (const rootId of topRootIds) {
+        const group = sessionsByRoot.get(rootId);
+        if (!group || group.length === 0) continue;
+        const rootSess = group.find((s) => s.id === rootId) ?? group[0]!;
+        const latestSess = [...group].sort((a, b) => {
+          if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
+          if (a.status !== "closed" && b.status === "closed") return -1;
+          if (b.status !== "closed" && a.status === "closed") return 1;
+          return b.createdAt - a.createdAt;
+        })[0]!;
+
+        const seenBots = new Map<string, { botId: string; name: string }>();
+        // Root bot first
+        seenBots.set(rootSess.botId, {
+          botId: rootSess.botId,
+          name: getBotCached(rootSess.botId)?.name ?? rootSess.botId,
+        });
+        let delegationCount = 0;
+        let rolloverCount = 0;
+        let stepCount = 0;
+        let grossInput = 0;
+        let cachedInput = 0;
+        let uncachedInput = 0;
+        let output = 0;
+        let startedAt = group[0]!.createdAt;
+        let updatedAt = group[0]!.updatedAt;
+        let hasActiveRunning = false;
+        let hasAwaitingApproval = false;
+        let hasFailedJob = false;
+        let hasCancelledJob = false;
+        let hasInterrupted = false;
+
+        for (const s of group) {
+          if (!seenBots.has(s.botId)) {
+            seenBots.set(s.botId, {
+              botId: s.botId,
+              name: getBotCached(s.botId)?.name ?? s.botId,
+            });
+          }
+          if (s.edgeKind === "delegation") delegationCount += 1;
+          if (s.edgeKind === "rollover") rolloverCount += 1;
+          stepCount += s.stepCount;
+          if (s.createdAt < startedAt) startedAt = s.createdAt;
+          if (s.updatedAt > updatedAt) updatedAt = s.updatedAt;
+          if (s.status === "running" || s.status === "checkpointing") hasActiveRunning = true;
+          if (s.status === "awaiting_approval") hasAwaitingApproval = true;
+          if (s.status === "interrupted_unknown") hasInterrupted = true;
+
+          const states = jobStatesBySession.get(s.id) ?? [];
+          for (const st of states) {
+            if (st === "failed" || st === "stalled") hasFailedJob = true;
+            else if (st === "cancelled") hasCancelledJob = true;
+            else if (st === "interrupted_unknown") hasInterrupted = true;
+          }
+
+          const live = this.liveStepUsageBySession.get(s.id);
+          const q = computeTokenQuadrant({
+            inputTokens: s.totalInputTokens + (live?.inputTokens ?? 0),
+            cachedTokens: s.totalCachedTokens + (live?.cachedTokens ?? 0),
+            outputTokens: s.totalOutputTokens + (live?.outputTokens ?? 0),
+          });
+          grossInput += q.grossInput;
+          cachedInput += q.cachedInput;
+          uncachedInput += q.uncachedInput;
+          output += q.output;
+        }
+
+        const isAbnormal = hasFailedJob || hasCancelledJob || hasInterrupted;
+        const status = hasAwaitingApproval
+          ? "awaiting_approval"
+          : hasActiveRunning
+            ? "running"
+            : hasFailedJob
+              ? "failed"
+              : hasInterrupted
+                ? "interrupted_unknown"
+                : hasCancelledJob
+                  ? "cancelled"
+                  : latestSess.status;
+
+        recentRuns.push({
+          rootSessionId: rootId,
+          latestSessionId: latestSess.id,
+          title: rootSess.title ?? latestSess.title ?? null,
+          status,
+          bots: [...seenBots.values()],
+          sessionCount: group.length,
+          delegationCount,
+          rolloverCount,
+          stepCount,
+          uncachedInput,
+          cachedInput,
+          output,
+          cacheHitRatio: grossInput > 0 ? Math.min(1, cachedInput / grossInput) : 0,
+          hasDelegation: delegationCount > 0 || seenBots.size > 1,
+          hasRollover: rolloverCount > 0,
+          isAbnormal,
+          startedAt,
+          updatedAt,
+        });
+      }
+      recentRuns.sort((a, b) => b.updatedAt - a.updatedAt);
+    }
+
     const nodes = this.listNodes().map((n) => ({
       id: n.id,
       name: n.name,
@@ -5683,22 +7345,31 @@ export class CoreOrchestrator {
       agentVersion: n.agentVersion ?? null,
     }));
 
-    const hasFilters = rangeHours !== undefined || botId !== undefined;
+    const totalQuadrant = computeTokenQuadrant({
+      inputTokens: totalInput,
+      cachedTokens: totalCached,
+      outputTokens: totalOutput,
+    });
+
+    const hasFilters = range !== undefined || rangeHours !== undefined || botId !== undefined;
     return {
       generatedAt: now,
       ...(hasFilters
         ? {
             filters: {
+              ...(range !== undefined ? { range } : {}),
               ...(rangeHours !== undefined ? { rangeHours } : {}),
               ...(botId !== undefined ? { botId } : {}),
             },
           }
         : {}),
       tokens: {
-        totalInput,
-        totalCached,
-        totalOutput,
-        cacheHitRatio: totalInput > 0 ? Math.min(1, totalCached / totalInput) : 0,
+        totalInput: totalQuadrant.grossInput,
+        totalCached: totalQuadrant.cachedInput,
+        totalOutput: totalQuadrant.output,
+        cacheHitRatio: totalQuadrant.grossInput > 0 ? Math.min(1, totalQuadrant.cachedInput / totalQuadrant.grossInput) : 0,
+        uncachedInput: totalQuadrant.uncachedInput,
+        weightedCostUnits: totalQuadrant.weightedCostUnits,
       },
       sessions: {
         total: totalSessions,
@@ -5711,6 +7382,10 @@ export class CoreOrchestrator {
       drafts: draftCounts,
       toolStats,
       nodes,
+      dailyUsage,
+      byBot,
+      recentRuns,
+      toolLatencyByCategory,
     };
   }
 
@@ -5855,6 +7530,7 @@ export class CoreOrchestrator {
               this.coreDb.db
                 .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?")
                 .run(now, sess.id);
+              this.liveStepUsageBySession.delete(sess.id);
             }
             published.push(
               this.appendEventInTx(
@@ -6290,6 +7966,12 @@ export class CoreOrchestrator {
       nodeId: String(row.node_id),
       parentSessionId: (row.parent_session_id as string | null) ?? null,
       rootSessionId: String(row.root_session_id),
+      edgeKind:
+        row.edge_kind === "delegation" || row.edge_kind === "rollover" ? row.edge_kind : "root",
+      logicalLaneId:
+        typeof row.logical_lane_id === "string" && row.logical_lane_id.trim().length > 0
+          ? row.logical_lane_id.trim()
+          : String(row.id),
       delegationDepth: Number(row.delegation_depth),
       entityKey: (row.entity_key as string | null) ?? null,
       title: (row.title as string | null) ?? null,
@@ -6310,6 +7992,7 @@ export class CoreOrchestrator {
         row.last_turn_context_tokens !== null && row.last_turn_context_tokens !== undefined
           ? Number(row.last_turn_context_tokens)
           : null,
+      peakContextTokens: Number(row.peak_context_tokens ?? 0),
       nativeSessionRef: (row.native_session_ref as string | null) ?? null,
       generation: Number(row.generation),
       status: row.status as SessionStatus,

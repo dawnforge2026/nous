@@ -2,10 +2,13 @@
 
 ## Telemetry & Diagnostics
 ```bash
-# Native Observatory (direct Hub SQLite reads: tokens, cache hit rate, tool latencies, node matrix)
+# Native Observatory (direct Hub SQLite reads: dailyUsage, byBot, recentRuns, toolLatencyByCategory, node matrix)
 nous observatory --range 7d --bot <botId> --json
-nous observatory status [--range 24h|7d|30d] [--bot <botId>] --json
+nous observatory status [--range today|24h|7d|30d|all] [--bot <botId>] --json
 nous observatory compact --days 30 --json
+
+# Full-tree multi-Bot collaboration & FinOps traces (accepts any session in the task tree)
+nous traces get <rootSessionId> --json
 
 # Local node check & SHA-256 verified binary alignment against binary-manifest.json
 nous doctor --json
@@ -48,6 +51,7 @@ nous bots delete <botId> --json
 
 nous session list --active --json
 nous session get --session <sessionId> --json
+nous session rollover-chain <sessionId> --json
 nous session events --session <sessionId> [--tail 300] [--before-seq <n>] --json
 nous session update --session <sessionId> --title "Release readiness review" --pin --json
 nous session update --session <sessionId> --workstream <workstreamId|clear> [--include-subtree] --stage review --context-mode minimal --json
@@ -79,11 +83,12 @@ nous cron run <cronId> --json
 
 ## Workstreams (Multi-Bot Workflows, On-Demand Docs & Cold Archiving)
 ```bash
-# List, create, inspect, update, bind, search, and delete workstreams
+# List, create, inspect, trace, update, bind, search, and delete workstreams
 nous workstreams list [--status active|archived|all] --json
 nous workstreams create --title "Auth v2 Migration" --phase planning --coordinator <botId> \
   [--brief "# Goals\n..." | --brief-file ./brief.md] --tags auth,backend --json
 nous workstreams get <workstreamId> --json
+nous workstreams trace <workstreamId> --json
 nous workstreams update <workstreamId> [--title "<title>"] [--phase planning|in_progress|verifying|ready_to_archive] \
   [--coordinator <botId|clear>] [--brief "<md>" | --brief-file ./brief.md] [--tags <csv>] --json
 nous workstreams bind <workstreamId> <sessionId> [--include-subtree] --json

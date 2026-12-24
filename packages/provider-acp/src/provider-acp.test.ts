@@ -13,6 +13,7 @@ import {
   buildClaudeAcpLaunchConfig,
   buildCodexAcpLaunchConfig,
   buildCrossProviderHandoffPrompt,
+  buildLiveStepUsageEvent,
   computePoolKey,
   discoverInstalledAcpProviders,
   extractPlanUpdateFromToolCall,
@@ -20,6 +21,7 @@ import {
   normalizeAgyAppDataDir,
   normalizePlanEntries,
   parseMarkdownPlanEntries,
+  resolveAcpToolCategory,
   resolveDirectExecutable,
   resolveEffectiveSpawnArgs,
   resolveTurnUsageMetrics,
@@ -1489,6 +1491,235 @@ rl.on("line", (line) => {
           ],
         },
       ]);
+    } finally {
+      await adapter.dispose();
+    }
+  }, 25_000);
+
+  it("v0.7.2 [Wave 2a]: tags tool_start/tool_end with toolCategory & delegation metadata and emits live streaming step_usage across multi-step tool loops", async () => {
+    // 1. Unit checks for resolveAcpToolCategory & buildLiveStepUsageEvent
+    expect(resolveAcpToolCategory("bash", "Run test suite")).toBe("shell");
+    expect(resolveAcpToolCategory(undefined, "git status && pnpm test")).toBe("shell");
+    expect(resolveAcpToolCategory("read_file", "Inspect config")).toBe("file_read");
+    expect(resolveAcpToolCategory("edit_file", "Patch adapter")).toBe("file_edit");
+    expect(resolveAcpToolCategory("nous_bot_delegate", "Delegate work")).toBe("delegate");
+    expect(resolveAcpToolCategory("mcp__nous-hub__nous_bot_delegate_batch", "Fan out")).toBe("delegate");
+    expect(resolveAcpToolCategory("nous_browser_action", "Open page")).toBe("browser");
+    expect(resolveAcpToolCategory("mcp__docs__query", "Query docs")).toBe("mcp");
+    expect(resolveAcpToolCategory("custom_noop", "Unclassified step")).toBe("other");
+
+    // Per-step usage updates -> running totals + accurate single-call currentContextTokens
+    const step1Parsed = { inputTokens: 50_000, uncachedInputTokens: 10_000, cachedTokens: 40_000, outputTokens: 500 };
+    const step2Parsed = { inputTokens: 52_000, uncachedInputTokens: 4_000, cachedTokens: 48_000, outputTokens: 600 };
+    expect(
+      buildLiveStepUsageEvent({
+        parsed: step1Parsed,
+        prevUpdate: null,
+        usageUpdates: [step1Parsed],
+        explicitPeakContext: null,
+        stepIndex: 1,
+      }),
+    ).toEqual({
+      type: "step_usage",
+      inputTokens: 50_000,
+      cachedTokens: 40_000,
+      uncachedInputTokens: 10_000,
+      outputTokens: 500,
+      currentContextTokens: 50_500,
+      stepIndex: 1,
+    });
+    expect(
+      buildLiveStepUsageEvent({
+        parsed: step2Parsed,
+        prevUpdate: step1Parsed,
+        usageUpdates: [step1Parsed, step2Parsed],
+        explicitPeakContext: null,
+        stepIndex: 2,
+      }),
+    ).toEqual({
+      type: "step_usage",
+      inputTokens: 102_000,
+      cachedTokens: 88_000,
+      uncachedInputTokens: 14_000,
+      outputTokens: 1_100,
+      currentContextTokens: 52_600,
+      stepIndex: 2,
+    });
+
+    // 2. Real stdio ACP multi-step tool loop verifying toolCategory + delegation metadata + live step_usage
+    const dir = join(
+      tmpdir(),
+      `nous-acp-step-usage-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    );
+    tempDirs.push(dir);
+    mkdirSync(dir, { recursive: true });
+    const mockServerPath = join(dir, "step-usage-mock-acp.mjs");
+    writeFileSync(
+      mockServerPath,
+      `import { createInterface } from "node:readline";
+let sessSeq = 0;
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const notifyUpdate = (sessionId, update) =>
+  send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: msg.params?.protocolVersion ?? 1, agentCapabilities: { loadSession: false } },
+    });
+    return;
+  }
+  if (msg.method === "session/new") {
+    sessSeq += 1;
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "su-sess-" + sessSeq } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    const text = msg.params.prompt?.[0]?.text ?? "";
+    if (text === "MULTI_STEP_LOOP") {
+      // Step 1: file_read + per-step usage_update
+      notifyUpdate(sid, { sessionUpdate: "tool_call", toolCallId: "tc-1", name: "read_file", title: "Read package.json", rawInput: { path: "package.json" } });
+      notifyUpdate(sid, { sessionUpdate: "tool_call_update", toolCallId: "tc-1", status: "completed", rawOutput: "{}" });
+      notifyUpdate(sid, {
+        sessionUpdate: "usage_update",
+        used: 32500,
+        size: 200000,
+        _meta: { inputTokens: 32000, cachedTokens: 24000, outputTokens: 500 },
+      });
+
+      // Step 2: shell + per-step usage_update
+      notifyUpdate(sid, { sessionUpdate: "tool_call", toolCallId: "tc-2", name: "bash", title: "pnpm test", rawInput: { cmd: "pnpm test" } });
+      notifyUpdate(sid, { sessionUpdate: "tool_call_update", toolCallId: "tc-2", status: "completed", rawOutput: "ok" });
+      notifyUpdate(sid, {
+        sessionUpdate: "usage_update",
+        used: 38700,
+        size: 200000,
+        _meta: { inputTokens: 38000, cachedTokens: 31000, outputTokens: 700 },
+      });
+
+      // Step 3: delegate tool returning childSessionId + batchId + final step usage_update
+      notifyUpdate(sid, {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-3",
+        name: "mcp__nous-hub__nous_bot_delegate",
+        title: "Delegate subtask",
+        rawInput: { targetBot: "worker-bot", prompt: "Inspect build" },
+      });
+      notifyUpdate(sid, {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc-3",
+        status: "completed",
+        rawOutput: JSON.stringify({ childSessionId: "sess_child_abc", batchId: "batch_xyz", toolCategory: "delegate" }),
+      });
+      notifyUpdate(sid, {
+        sessionUpdate: "usage_update",
+        used: 44900,
+        size: 200000,
+        _meta: { inputTokens: 44000, cachedTokens: 39000, outputTokens: 900 },
+      });
+
+      notifyUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "multi-step-done" } });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 114000, cachedTokens: 94000, outputTokens: 2100, totalTokens: 116100 },
+        },
+      });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+      "utf-8",
+    );
+
+    const adapter = new AcpProviderAdapter({
+      id: "codex-acp",
+      command: process.execPath,
+      args: [mockServerPath],
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      const events: CanonicalTurnEvent[] = [];
+      const res = await adapter.runTurn({
+        runId: "run-step-usage-1",
+        cwd: dir,
+        prompt: "MULTI_STEP_LOOP",
+        onEvent: (e) => events.push(e),
+      });
+      expect(res.finalText).toBe("multi-step-done");
+
+      // Verify tool_start and tool_end categories + delegation linkage
+      const toolStarts = events.filter((e) => e.type === "tool_start");
+      const toolEnds = events.filter((e) => e.type === "tool_end");
+      expect(toolStarts.map((e) => ({ callId: e.callId, toolCategory: e.toolCategory }))).toEqual([
+        { callId: "tc-1", toolCategory: "file_read" },
+        { callId: "tc-2", toolCategory: "shell" },
+        { callId: "tc-3", toolCategory: "delegate" },
+      ]);
+      expect(toolEnds.map((e) => ({
+        callId: e.callId,
+        toolCategory: e.toolCategory,
+        delegatedSessionId: e.delegatedSessionId,
+        batchId: e.batchId,
+      }))).toEqual([
+        { callId: "tc-1", toolCategory: "file_read", delegatedSessionId: undefined, batchId: undefined },
+        { callId: "tc-2", toolCategory: "shell", delegatedSessionId: undefined, batchId: undefined },
+        { callId: "tc-3", toolCategory: "delegate", delegatedSessionId: "sess_child_abc", batchId: "batch_xyz" },
+      ]);
+
+      // Verify live streaming step_usage sequence (cumulative totals + single-call currentContextTokens)
+      const stepUsages = events.filter((e) => e.type === "step_usage");
+      expect(stepUsages).toEqual([
+        {
+          type: "step_usage",
+          inputTokens: 32_000,
+          cachedTokens: 24_000,
+          uncachedInputTokens: 8_000,
+          outputTokens: 500,
+          currentContextTokens: 32_500,
+          stepIndex: 1,
+        },
+        {
+          type: "step_usage",
+          inputTokens: 70_000,
+          cachedTokens: 55_000,
+          uncachedInputTokens: 15_000,
+          outputTokens: 1_200,
+          currentContextTokens: 38_700,
+          stepIndex: 2,
+        },
+        {
+          type: "step_usage",
+          inputTokens: 114_000,
+          cachedTokens: 94_000,
+          uncachedInputTokens: 20_000,
+          outputTokens: 2_100,
+          currentContextTokens: 44_900,
+          stepIndex: 3,
+        },
+      ]);
+
+      // Verify final durable usage keeps cumulative billing totals + accurate single-call peakContextTokens
+      const finalUsage = events.find((e) => e.type === "usage");
+      expect(finalUsage).toEqual({
+        type: "usage",
+        inputTokens: 114_000,
+        uncachedInputTokens: 20_000,
+        cachedTokens: 94_000,
+        outputTokens: 2_100,
+        peakContextTokens: 44_900,
+      });
     } finally {
       await adapter.dispose();
     }

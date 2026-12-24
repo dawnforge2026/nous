@@ -77,8 +77,14 @@ import {
   parseTokenBudgetPerRoot,
 } from "./views/BotHubView.js";
 import {
+  filterObservatoryRecentRuns,
+  OBSERVATORY_CATEGORY_META,
+  OBSERVATORY_TIME_RANGES,
+} from "./views/ObservatoryView.js";
+import {
   hashToRoute,
   nextWsReconnectDelayMs,
+  resolveLogicalLaneKey,
   routeToHash,
   WS_BACKOFF_BASE_MS,
   WS_BACKOFF_MAX_MS,
@@ -1629,6 +1635,171 @@ describe("@nous/web cockpit utilities", () => {
     const knowledgeEditorSrc = readFileSync(join(srcRoot, "components", "BotKnowledgeEditor.tsx"), "utf8");
     expect(botHubSrc).not.toContain("MEMORY.md");
     expect(knowledgeEditorSrc).not.toContain("MEMORY.md");
+  });
+
+  // =========================================================================
+  // v0.7.2b Seamless Rollover, Live Step Usage & Minimalist Observatory Tests
+  // =========================================================================
+
+  it("v0.7.2b §4.3: resolveLogicalLaneKey stays strictly invariant across rollover generations (zero ConversationStage remount)", () => {
+    // 1. Explicit logicalLaneId stays identical from Gen#1 -> Gen#2 -> Gen#3
+    const gen1 = { id: "sess_gen1", logicalLaneId: "lane_alpha" };
+    const gen2 = { id: "sess_gen2", logicalLaneId: "lane_alpha" };
+    const gen3 = { id: "sess_gen3", logicalLaneId: "lane_alpha" };
+    expect(resolveLogicalLaneKey(gen1)).toBe("lane_alpha");
+    expect(resolveLogicalLaneKey(gen2)).toBe("lane_alpha");
+    expect(resolveLogicalLaneKey(gen3)).toBe("lane_alpha");
+
+    // 2. Legacy Gen#1 without logicalLaneId -> Gen#2 inheriting logicalLaneId = Gen#1.id stays invariant!
+    const legacyGen1 = { id: "sess_root_legacy", logicalLaneId: null };
+    const legacyGen2 = { id: "sess_next_legacy", logicalLaneId: "sess_root_legacy" };
+    const chain = { logicalLaneId: "sess_root_legacy", rootId: "sess_root_legacy" };
+    expect(resolveLogicalLaneKey(legacyGen1, chain)).toBe("sess_root_legacy");
+    expect(resolveLogicalLaneKey(legacyGen2, chain)).toBe("sess_root_legacy");
+    expect(resolveLogicalLaneKey(legacyGen1, null)).toBe("sess_root_legacy");
+    expect(resolveLogicalLaneKey(null)).toBe("");
+  });
+
+  it("v0.7.2b §5: ObservatoryView time windows, generic protocol categories, and Recent Runs filters stay objective & generic", () => {
+    expect(OBSERVATORY_TIME_RANGES.map((r) => r.id)).toEqual(["today", "7d", "30d"]);
+    expect(Object.keys(OBSERVATORY_CATEGORY_META).sort()).toEqual([
+      "approval_wait",
+      "browser",
+      "delegate",
+      "file_edit",
+      "file_read",
+      "mcp",
+      "other",
+      "shell",
+    ]);
+
+    const runs = [
+      {
+        rootSessionId: "sess_r1",
+        latestSessionId: "sess_r1_g2",
+        title: "Cross-host build",
+        status: "idle",
+        bots: [
+          { botId: "bot_a", name: "Coordinator" },
+          { botId: "bot_b", name: "Worker" },
+        ],
+        sessionCount: 4,
+        delegationCount: 2,
+        rolloverCount: 1,
+        stepCount: 42,
+        uncachedInput: 120_000,
+        cachedInput: 880_000,
+        output: 18_000,
+        cacheHitRatio: 0.88,
+        hasDelegation: true,
+        hasRollover: true,
+        isAbnormal: false,
+        startedAt: 1_000,
+        updatedAt: 2_000,
+      },
+      {
+        rootSessionId: "sess_r2",
+        latestSessionId: "sess_r2",
+        title: "Single bot diagnostic",
+        status: "cancelled",
+        bots: [{ botId: "bot_a", name: "Coordinator" }],
+        sessionCount: 1,
+        delegationCount: 0,
+        rolloverCount: 0,
+        stepCount: 8,
+        uncachedInput: 15_000,
+        cachedInput: 45_000,
+        output: 2_000,
+        cacheHitRatio: 0.75,
+        hasDelegation: false,
+        hasRollover: false,
+        isAbnormal: true,
+        startedAt: 3_000,
+        updatedAt: 4_000,
+      },
+    ];
+
+    expect(filterObservatoryRecentRuns(runs, { filter: "all" }).map((r) => r.rootSessionId)).toEqual([
+      "sess_r1",
+      "sess_r2",
+    ]);
+    expect(
+      filterObservatoryRecentRuns(runs, { filter: "delegation" }).map((r) => r.rootSessionId),
+    ).toEqual(["sess_r1"]);
+    expect(
+      filterObservatoryRecentRuns(runs, { filter: "rollover" }).map((r) => r.rootSessionId),
+    ).toEqual(["sess_r1"]);
+    expect(
+      filterObservatoryRecentRuns(runs, { filter: "abnormal" }).map((r) => r.rootSessionId),
+    ).toEqual(["sess_r2"]);
+    expect(
+      filterObservatoryRecentRuns(runs, { filter: "all", botId: "bot_b" }).map((r) => r.rootSessionId),
+    ).toEqual(["sess_r1"]);
+    expect(
+      filterObservatoryRecentRuns(runs, { filter: "abnormal", botId: "bot_b" }),
+    ).toEqual([]);
+  });
+
+  it("v0.7.2b §3/§4/§5/§6.4: enforces App.tsx lane-keyed ConversationStage, step_usage & rollover WS wiring, ObservatoryView generic purity, and zero 切为主会话 legacy copy", () => {
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const walk = (dir: string): string[] => {
+      const files: string[] = [];
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          files.push(...walk(full));
+        } else if (/\.(?:ts|tsx)$/.test(entry.name) && !entry.name.endsWith(".test.ts")) {
+          files.push(full);
+        }
+      }
+      return files;
+    };
+
+    // 1. Zero legacy "切为主会话" copy anywhere in non-test web source files
+    const legacyPromoteViolations: string[] = [];
+    for (const file of walk(srcRoot)) {
+      const rel = file.slice(srcRoot.length + 1).replace(/\\/g, "/");
+      const stripped = readFileSync(file, "utf8")
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/\/\/.*$/gm, "");
+      if (stripped.includes("切为主会话")) {
+        legacyPromoteViolations.push(rel);
+      }
+    }
+    expect(legacyPromoteViolations).toEqual([]);
+
+    // 2. App.tsx seamless rollover, live step_usage, sidebar ↻N badge, and Observatory trace drill-down wiring
+    const appSrc = readFileSync(join(srcRoot, "App.tsx"), "utf8");
+    expect(appSrc).toContain("key={activeLogicalLaneKey}");
+    expect(appSrc).not.toContain("key={activeSession.id}");
+    expect(appSrc).toContain("liveStepUsage={");
+    expect(appSrc).toContain("liveRolloverEvent={liveRolloverEvent}");
+    expect(appSrc).toContain("onSeamlessSessionRollover={handleSeamlessSessionRollover}");
+    expect(appSrc).toContain("liveStepUsageBySession={liveStepUsageBySession}");
+    expect(appSrc).toContain("initialFocusBotId={inspectorFocusBotId}");
+    expect(appSrc).toContain("onClearInitialFocusBotId={handleClearInitialFocusBotId}");
+    expect(appSrc).toContain("onOpenSessionWithTrace={");
+    expect(appSrc).toContain('inner?.type === "step_usage"');
+    expect(appSrc).toContain('kind === "session_rolled_over"');
+    expect(appSrc).toContain("formatRolloverBadge(");
+
+    // 3. ObservatoryView.tsx minimalist generic telemetry & zero business tool hardcoding
+    const obsSrc = readFileSync(join(srcRoot, "views", "ObservatoryView.tsx"), "utf8");
+    expect(obsSrc).toContain("macDragRegionProps(");
+    expect(obsSrc).toContain("fetchObservatory(");
+    expect(obsSrc).toContain("onOpenSessionWithTrace");
+    expect(obsSrc).toContain("busyDraftId");
+    expect(obsSrc).toContain("MarkdownRenderer");
+    expect(obsSrc).toContain("formatRolloverBadge(");
+    expect(obsSrc).toContain("formatTokenCompact(");
+    expect(obsSrc).toContain("formatDurationHuman(");
+    expect(obsSrc).toContain("用量与运行");
+    expect(obsSrc).toContain("最近任务运行记录");
+    expect(obsSrc).toContain("协议层通用工具类别延迟");
+    expect(obsSrc).toContain("byState.waiting_approval");
+    expect(obsSrc).not.toContain("byState.awaiting_approval");
+    expect(obsSrc).not.toContain("canonicalizeObservatoryTool");
+    expect(obsSrc).not.toMatch(/nous_bot_delegate|jira|confluence|gitlab|dingtalk/i);
   });
 });
 

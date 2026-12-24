@@ -24,7 +24,7 @@ import {
   type SessionPlanSummary,
 } from "../../components/SessionPlanBar.js";
 
-export type WorkstreamSubTab = "brief" | "sessions" | "worktrees" | "archive";
+export type WorkstreamSubTab = "brief" | "sessions" | "trace" | "worktrees" | "archive";
 export type WorkstreamListFilterStatus = "active" | "archived" | "all";
 
 export const WORKSTREAM_PHASE_ORDER: readonly WorkstreamPhase[] = [

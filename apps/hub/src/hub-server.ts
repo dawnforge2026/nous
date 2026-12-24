@@ -33,6 +33,7 @@ import {
   OutboxWorker,
   type AffectedBatchParent,
   type BotRecord,
+  type ContinuityBriefGenerator,
   type OutboxRetryableError,
   type SessionRecord,
 } from "@nous/core-engine";
@@ -56,6 +57,7 @@ import {
   BrowserLeaseRequestSchema,
   BrowserSsoProbeParamsSchema,
   BrowserStreamFrameSchema,
+  classifyToolCategory,
   DelegationWakePolicySchema,
   DraftApprovalScopeSchema,
   HostExecParamsSchema,
@@ -63,6 +65,7 @@ import {
   McpServerConfigSchema,
   NodeHeartbeatParamsSchema,
   NodeRegisterParamsSchema,
+  ObservatoryRangeSchema,
   OutboundResponseSchema,
   PermissionLevelSchema,
   ProjectCreateInputSchema,
@@ -91,12 +94,14 @@ import {
   type AcpPermissionPolicy,
   type ApprovalRequest,
   type ArtifactRef,
+  type CanonicalTurnEvent,
   type ChannelRouteRule,
   type CowStrategy,
   type CronJob,
   type DelegationWakePolicy,
   type DraftApprovalScope,
   type McpServerConfig,
+  type ObservatoryRange,
   type OutboundResponse,
   type PermissionLevel,
   type ProjectRecord,
@@ -105,6 +110,7 @@ import {
   type RepoReadFileResult,
   type SessionContextMode,
   type SkillDraft,
+  type ToolCategory,
   type WirePriority,
   type WorkstreamArchivePreview,
   type WorkstreamDoc,
@@ -428,6 +434,8 @@ export interface HubServerOptions {
   maxArtifactUploadBytes?: number;
   /** Optional override URL for `GET /api/v1/updates/latest` (defaults to GitHub Releases `latest.json`). */
   updateManifestUrl?: string;
+  /** Optional async Fast-Tier Continuity Brief generator invoked outside SQLite tx before rollover. */
+  generateContinuityBrief?: ContinuityBriefGenerator;
 }
 
 interface ConnectedNode {
@@ -608,7 +616,11 @@ function parseSafeUpdateEndpointUrl(raw?: string): string | null {
   return parsed.toString();
 }
 
-function parseObservatoryRangeHours(rawRange?: string, rawRangeHours?: string): number | undefined {
+function parseObservatoryQuery(
+  rawRange?: string,
+  rawRangeHours?: string,
+): { range?: ObservatoryRange; rangeHours?: number } {
+  let rangeHours: number | undefined;
   if (rawRangeHours !== undefined && rawRangeHours.trim() !== "") {
     const hours = Number(rawRangeHours.trim());
     if (!Number.isFinite(hours) || hours <= 0 || hours > 24 * 365 * 5) {
@@ -617,20 +629,96 @@ function parseObservatoryRangeHours(rawRange?: string, rawRangeHours?: string): 
         `Invalid rangeHours "${rawRangeHours}": must be a positive number`,
       );
     }
-    return hours;
+    rangeHours = hours;
   }
+  let range: ObservatoryRange | undefined;
   if (rawRange !== undefined && rawRange.trim() !== "") {
     const norm = rawRange.trim().toLowerCase();
-    if (norm === "24h") return 24;
-    if (norm === "7d") return 24 * 7;
-    if (norm === "30d") return 24 * 30;
-    if (norm === "all") return undefined;
-    throw new GuardrailError(
-      "VALIDATION_ERROR",
-      `Invalid range "${rawRange}": expected 24h, 7d, 30d, or all`,
-    );
+    const parsed = ObservatoryRangeSchema.safeParse(norm);
+    if (!parsed.success) {
+      throw new GuardrailError(
+        "VALIDATION_ERROR",
+        `Invalid range "${rawRange}": expected today, 24h, 7d, 30d, or all`,
+      );
+    }
+    range = parsed.data;
   }
-  return undefined;
+  return {
+    ...(range ? { range } : {}),
+    ...(rangeHours !== undefined ? { rangeHours } : {}),
+  };
+}
+
+function tryParseJsonObject(raw: unknown): Record<string, unknown> | null {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return null;
+    try {
+      return tryParseJsonObject(JSON.parse(trimmed) as unknown);
+    } catch {
+      return null;
+    }
+  }
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        if (rec.type === "text" && typeof rec.text === "string") {
+          const inner = tryParseJsonObject(rec.text);
+          if (inner) return inner;
+        }
+      }
+    }
+    return null;
+  }
+  if (typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    if (Array.isArray(rec.content)) {
+      const inner = tryParseJsonObject(rec.content);
+      if (inner) return inner;
+    }
+    return rec;
+  }
+  return null;
+}
+
+function extractDelegationLinkageFromRaw(
+  raw: unknown,
+): { delegatedSessionId?: string; batchId?: string } {
+  const rec = tryParseJsonObject(raw);
+  if (!rec) return {};
+  let delegatedSessionId =
+    typeof rec.delegatedSessionId === "string" && rec.delegatedSessionId.trim().length > 0
+      ? rec.delegatedSessionId.trim()
+      : typeof rec.childSessionId === "string" && rec.childSessionId.trim().length > 0
+        ? rec.childSessionId.trim()
+        : typeof rec.targetSessionId === "string" && rec.targetSessionId.trim().length > 0
+          ? rec.targetSessionId.trim()
+          : undefined;
+  if (!delegatedSessionId && Array.isArray(rec.tasks)) {
+    for (const t of rec.tasks) {
+      if (t && typeof t === "object" && !Array.isArray(t)) {
+        const taskRec = t as Record<string, unknown>;
+        const sid =
+          typeof taskRec.delegatedSessionId === "string" && taskRec.delegatedSessionId.trim().length > 0
+            ? taskRec.delegatedSessionId.trim()
+            : typeof taskRec.childSessionId === "string" && taskRec.childSessionId.trim().length > 0
+              ? taskRec.childSessionId.trim()
+              : undefined;
+        if (sid) {
+          delegatedSessionId = sid;
+          break;
+        }
+      }
+    }
+  }
+  const batchId =
+    typeof rec.batchId === "string" && rec.batchId.trim().length > 0 ? rec.batchId.trim() : undefined;
+  return {
+    ...(delegatedSessionId ? { delegatedSessionId } : {}),
+    ...(batchId ? { batchId } : {}),
+  };
 }
 
 function sanitizeTextForClosure(text: string): string {
@@ -696,6 +784,10 @@ export class HubServer {
   private readonly sessionLastCwd = new Map<string, string>();
   /** Tracks last injected Workstream `briefMd` SHA-256 hash per session for Turn 2+ warm-session refreshes. */
   private readonly sessionBriefHashes = new Map<string, string>();
+  /** Tracks in-flight tool_start categories by session -> callId to enrich tool_end delegation linkage. */
+  private readonly toolCallCategoriesBySession = new Map<string, Map<string, ToolCategory>>();
+  /** Guards concurrent async child-report wakeups when Fast-Tier continuity brief generation is configured. */
+  private readonly childReportFlushInFlight = new Set<string>();
   private readonly nodeEnrollTokens = new Map<string, NodeEnrollTokenRecord>();
   private readonly updateManifestUrl: string;
   private readonly cachedLatestUpdates = new Map<string, CachedLatestUpdate>();
@@ -718,6 +810,7 @@ export class HubServer {
   private readonly channelDefaultBots: Map<string, string>;
   private readonly defaultCwd?: string;
   private readonly defaultUseSandbox: boolean;
+  private readonly hasContinuityBriefGenerator: boolean;
   private readonly webDistDir?: string;
   private readonly cookieSecret: string;
   private readonly extraAllowedOrigins: Set<string>;
@@ -759,6 +852,7 @@ export class HubServer {
           ? false
           : undefined;
     this.defaultUseSandbox = opts.defaultUseSandbox ?? envDefaultSandbox ?? false;
+    this.hasContinuityBriefGenerator = typeof opts.generateContinuityBrief === "function";
     this.webDistDir = opts.webDistDir ? resolve(opts.webDistDir) : undefined;
 
     const hmacSecret = opts.hmacSecret ?? randomUUID();
@@ -783,7 +877,13 @@ export class HubServer {
 
     this.coreDb = new CoreDatabase(opts.dbPath);
     this.eventBus = new CoreEventBus();
-    this.orchestrator = new CoreOrchestrator(this.coreDb, this.eventBus);
+    this.orchestrator = new CoreOrchestrator(
+      this.coreDb,
+      this.eventBus,
+      opts.generateContinuityBrief
+        ? { generateContinuityBrief: opts.generateContinuityBrief }
+        : undefined,
+    );
     this.outbox = new OutboxWorker(this.orchestrator, {
       pollIntervalMs: opts.outboxPollMs ?? 30,
       baseRetryDelayMs: opts.outboxBaseRetryDelayMs ?? 500,
@@ -884,7 +984,7 @@ export class HubServer {
           const resolvedArtifacts = this.resolveTurnArtifacts(attachments, undefined, {
             skipUnknown: true,
           });
-          this.submitTurnWithBriefRefresh({
+          await this.submitTurnWithBriefRefreshAsync({
             callerId,
             requestId,
             sessionId,
@@ -930,9 +1030,24 @@ export class HubServer {
     this.registerOutboxHandlers();
     this.unsubscribeBus = this.wireDurableEventListeners();
     this.unsubscribeUiEphemeral = this.eventBus.onDelta((evt) => {
-      this.broadcastUi({ scope: "ephemeral", event: evt });
+      const rootSessionId =
+        evt.rootSessionId ?? this.orchestrator.getSession(evt.sessionId)?.rootSessionId;
+      this.broadcastUi({
+        scope: "ephemeral",
+        event: rootSessionId ? { ...evt, rootSessionId } : evt,
+      });
     });
     this.unsubscribeUiDurable = this.eventBus.onDurable((evt) => {
+      if (evt.kind === "session_rolled_over") {
+        this.broadcastUi({
+          scope: "durable",
+          event: {
+            ...evt,
+            payload: this.enrichRolloverEventPayload(evt.sessionId, evt.payload),
+          },
+        });
+        return;
+      }
       this.broadcastUi({ scope: "durable", event: evt });
     });
     this.app = this.buildHttpApp();
@@ -2451,7 +2566,159 @@ export class HubServer {
   private cleanupDeletedSessionMemory(sessionId: string): void {
     this.sessionLastCwd.delete(sessionId);
     this.sessionBriefHashes.delete(sessionId);
+    this.toolCallCategoriesBySession.delete(sessionId);
     this.tools.clearSessionState(sessionId);
+  }
+
+  private enrichRolloverEventPayload(
+    sessionId: string,
+    rawPayload: unknown,
+  ): Record<string, unknown> {
+    const raw =
+      rawPayload && typeof rawPayload === "object" && !Array.isArray(rawPayload)
+        ? (rawPayload as Record<string, unknown>)
+        : {};
+    const fromSessionId =
+      typeof raw.fromSessionId === "string" && raw.fromSessionId.trim().length > 0
+        ? raw.fromSessionId.trim()
+        : sessionId;
+    const toSessionId =
+      typeof raw.toSessionId === "string" && raw.toSessionId.trim().length > 0
+        ? raw.toSessionId.trim()
+        : typeof raw.successorSessionId === "string" && raw.successorSessionId.trim().length > 0
+          ? raw.successorSessionId.trim()
+          : undefined;
+    const fromSess = this.orchestrator.getSession(fromSessionId);
+    const successorSess = toSessionId ? this.orchestrator.getSession(toSessionId) : null;
+    let chain: ReturnType<CoreOrchestrator["getSessionRolloverChain"]> | null = null;
+    try {
+      chain = this.orchestrator.getSessionRolloverChain(toSessionId ?? fromSessionId);
+    } catch {
+      chain = null;
+    }
+    const logicalLaneId =
+      chain?.logicalLaneId ??
+      (typeof raw.logicalLaneId === "string" && raw.logicalLaneId.trim().length > 0
+        ? raw.logicalLaneId.trim()
+        : undefined) ??
+      successorSess?.logicalLaneId ??
+      fromSess?.logicalLaneId ??
+      fromSessionId;
+    const generationIndex =
+      (toSessionId
+        ? chain?.generations.find((g) => g.sessionId === toSessionId)?.generationIndex
+        : undefined) ??
+      (chain ? Math.max(1, chain.generations.length) : 2);
+    const rolloverCount = chain?.rolloverCount ?? Math.max(1, generationIndex - 1);
+    const rootSessionId =
+      successorSess?.rootSessionId ??
+      (typeof raw.newRootSessionId === "string" && raw.newRootSessionId.trim().length > 0
+        ? raw.newRootSessionId.trim()
+        : undefined) ??
+      fromSess?.rootSessionId ??
+      fromSessionId;
+    const rolloverReason =
+      typeof raw.rolloverReason === "string" && raw.rolloverReason.trim().length > 0
+        ? raw.rolloverReason.trim()
+        : typeof raw.reason === "string" && raw.reason.trim().length > 0
+          ? raw.reason.trim()
+          : "hard_rollover";
+    const continuityBrief =
+      typeof raw.continuityBrief === "string"
+        ? raw.continuityBrief
+        : (successorSess?.continuityBrief ?? fromSess?.continuityBrief ?? "");
+
+    return {
+      ...raw,
+      fromSessionId,
+      ...(toSessionId ? { toSessionId, successorSessionId: toSessionId } : {}),
+      logicalLaneId,
+      generationIndex,
+      rolloverReason,
+      continuityBrief,
+      rolloverCount,
+      rootSessionId,
+    };
+  }
+
+  private mergeLiveSessionUsage(session: SessionRecord): SessionRecord {
+    const live = this.orchestrator.getLiveStepUsage(session.id);
+    if (!live) return session;
+    const basePeak =
+      session.peakContextTokens > 0
+        ? session.peakContextTokens
+        : Math.max(0, session.lastTurnContextTokens ?? 0);
+    const mergedPeak = Math.max(
+      basePeak,
+      live.currentContextTokens,
+      live.peakContextTokens ?? 0,
+    );
+    return {
+      ...session,
+      totalInputTokens: session.totalInputTokens + live.inputTokens,
+      totalCachedTokens: session.totalCachedTokens + live.cachedTokens,
+      totalOutputTokens: session.totalOutputTokens + live.outputTokens,
+      lastTurnInputTokens: live.inputTokens > 0 ? live.inputTokens : session.lastTurnInputTokens,
+      lastTurnContextTokens:
+        live.currentContextTokens > 0 ? live.currentContextTokens : session.lastTurnContextTokens,
+      peakContextTokens: mergedPeak,
+    };
+  }
+
+  private enrichIncomingTurnEvent(sessionId: string, event: CanonicalTurnEvent): CanonicalTurnEvent {
+    if (event.type === "tool_start") {
+      const toolCategory: ToolCategory = event.toolCategory ?? classifyToolCategory(event.name);
+      let callMap = this.toolCallCategoriesBySession.get(sessionId);
+      if (!callMap) {
+        callMap = new Map<string, ToolCategory>();
+        this.toolCallCategoriesBySession.set(sessionId, callMap);
+      }
+      if (callMap.size > 256) {
+        const oldestKey = callMap.keys().next().value;
+        if (oldestKey !== undefined) callMap.delete(oldestKey);
+      }
+      callMap.set(event.callId, toolCategory);
+
+      const inputLinkage =
+        toolCategory === "delegate" ? extractDelegationLinkageFromRaw(event.input) : {};
+      const delegatedSessionId = event.delegatedSessionId ?? inputLinkage.delegatedSessionId;
+      const batchId = event.batchId ?? inputLinkage.batchId;
+      return {
+        ...event,
+        toolCategory,
+        ...(delegatedSessionId ? { delegatedSessionId } : {}),
+        ...(batchId ? { batchId } : {}),
+      };
+    }
+
+    if (event.type === "tool_end") {
+      const callMap = this.toolCallCategoriesBySession.get(sessionId);
+      const cachedCategory = callMap?.get(event.callId);
+      callMap?.delete(event.callId);
+
+      const outputLinkage = extractDelegationLinkageFromRaw(event.output);
+      const hasDelegationLinkage = Boolean(
+        event.delegatedSessionId ||
+          event.batchId ||
+          outputLinkage.delegatedSessionId ||
+          outputLinkage.batchId,
+      );
+      const toolCategory: ToolCategory | undefined =
+        event.toolCategory ?? cachedCategory ?? (hasDelegationLinkage ? "delegate" : undefined);
+      const delegatedSessionId = event.delegatedSessionId ?? outputLinkage.delegatedSessionId;
+      const batchId = event.batchId ?? outputLinkage.batchId;
+      return {
+        ...event,
+        ...(toolCategory ? { toolCategory } : {}),
+        ...(delegatedSessionId ? { delegatedSessionId } : {}),
+        ...(batchId ? { batchId } : {}),
+      };
+    }
+
+    if (event.type === "done" || event.type === "error") {
+      this.toolCallCategoriesBySession.delete(sessionId);
+    }
+    return event;
   }
 
   private wakeAffectedBatchParents(affected: AffectedBatchParent[] | undefined): void {
@@ -2504,6 +2771,21 @@ export class HubServer {
     const sess = this.orchestrator.getSession(params.sessionId);
     const refresh = this.computeWorkstreamBriefRefresh(sess, params.systemContextUpdate);
     const receipt = this.orchestrator.submitTurn({
+      ...params,
+      ...(refresh.systemContextUpdate ? { systemContextUpdate: refresh.systemContextUpdate } : {}),
+    });
+    if (refresh.briefHash) {
+      this.sessionBriefHashes.set(receipt.sessionId, refresh.briefHash);
+    }
+    return receipt;
+  }
+
+  private async submitTurnWithBriefRefreshAsync(
+    params: Parameters<CoreOrchestrator["submitTurn"]>[0],
+  ): Promise<ReturnType<CoreOrchestrator["submitTurn"]>> {
+    const sess = this.orchestrator.getSession(params.sessionId);
+    const refresh = this.computeWorkstreamBriefRefresh(sess, params.systemContextUpdate);
+    const receipt = await this.orchestrator.submitTurnAsync({
       ...params,
       ...(refresh.systemContextUpdate ? { systemContextUpdate: refresh.systemContextUpdate } : {}),
     });
@@ -3395,7 +3677,7 @@ export class HubServer {
 
         let receipt;
         try {
-          receipt = this.submitTurnWithBriefRefresh({
+          receipt = await this.submitTurnWithBriefRefreshAsync({
             callerId: `delegate:${ctx.sessionId}`,
             requestId: `del_${randomUUID().slice(0, 12)}`,
             sessionId: prepared.childSess.id,
@@ -3410,6 +3692,8 @@ export class HubServer {
         }
 
         return {
+          toolCategory: "delegate" as const,
+          delegatedSessionId: receipt.sessionId,
           childSessionId: receipt.sessionId,
           runId: receipt.runId,
           jobId: receipt.jobId,
@@ -3545,7 +3829,7 @@ export class HubServer {
         const tasksOut: Array<Record<string, unknown>> = [];
         try {
           for (const prepared of preparedList) {
-            const receipt = this.submitTurnWithBriefRefresh({
+            const receipt = await this.submitTurnWithBriefRefreshAsync({
               callerId: `delegate_batch:${batch.id}:${ctx.sessionId}`,
               requestId: `delb_${batch.id}_${randomUUID().slice(0, 8)}`,
               sessionId: prepared.childSess.id,
@@ -3555,6 +3839,9 @@ export class HubServer {
               useSandbox: prepared.useSandbox,
             });
             tasksOut.push({
+              toolCategory: "delegate",
+              delegatedSessionId: receipt.sessionId,
+              batchId: batch.id,
               childSessionId: receipt.sessionId,
               runId: receipt.runId,
               jobId: receipt.jobId,
@@ -3602,8 +3889,14 @@ export class HubServer {
           throw err;
         }
 
+        const delegatedSessionIds = tasksOut
+          .map((t) => (typeof t.childSessionId === "string" ? t.childSessionId : ""))
+          .filter(Boolean);
         return {
+          toolCategory: "delegate" as const,
           batchId: batch.id,
+          ...(delegatedSessionIds[0] ? { delegatedSessionId: delegatedSessionIds[0] } : {}),
+          delegatedSessionIds,
           wakePolicy: batch.wakePolicy,
           tasks: tasksOut,
         };
@@ -3689,7 +3982,7 @@ export class HubServer {
         const useSandbox =
           typeof args.useSandbox === "boolean" ? args.useSandbox : this.defaultUseSandbox;
 
-        const receipt = this.submitTurnWithBriefRefresh({
+        const receipt = await this.submitTurnWithBriefRefreshAsync({
           callerId: `session_send:${ctx.sessionId}`,
           requestId: `send_${randomUUID().slice(0, 12)}`,
           sessionId: targetSessionId,
@@ -3703,6 +3996,9 @@ export class HubServer {
           mode: "submitted_turn",
           runId: receipt.runId,
           jobId: receipt.jobId,
+          ...(receipt.rolledOverFrom ? { rolledOverFrom: receipt.rolledOverFrom } : {}),
+          ...(receipt.rolloverReason ? { rolloverReason: receipt.rolloverReason } : {}),
+          ...(receipt.continuityBrief ? { continuityBrief: receipt.continuityBrief } : {}),
         };
       },
     );
@@ -4754,7 +5050,51 @@ export class HubServer {
     this.flushQueuedChildReportsIfIdle(parent.id);
   }
 
+  private recordChildWakeupError(
+    parentSessionId: string,
+    reports: Array<{ id: string }>,
+    err: unknown,
+  ): void {
+    const reportIds = reports.map((r) => r.id);
+    const code =
+      err instanceof GuardrailError
+        ? err.code
+        : err instanceof Error && err.name
+          ? err.name
+          : "CHILD_WAKEUP_FAILED";
+    const errMsg = err instanceof Error ? err.message : String(err);
+    const message = `Failed to wake session with ${reports.length} queued child report(s): ${errMsg}`;
+
+    // Suppress back-to-back duplicate error records for the exact same failure (e.g. dual checkpoint unlock hooks)
+    const latestEvt = this.orchestrator.listSessionEvents(parentSessionId, { tail: 1 })[0];
+    const latestPayload = latestEvt?.payload as
+      | { source?: string; code?: string; reportIds?: unknown }
+      | undefined;
+    const isRecentDuplicate =
+      latestEvt?.kind === "error" &&
+      Date.now() - latestEvt.createdAt < 1_000 &&
+      latestPayload?.source === "child_wakeup" &&
+      latestPayload?.code === code &&
+      Array.isArray(latestPayload.reportIds) &&
+      latestPayload.reportIds.length === reportIds.length &&
+      latestPayload.reportIds.every((id, idx) => id === reportIds[idx]);
+
+    if (!isRecentDuplicate) {
+      this.orchestrator.recordSessionErrorEvent(parentSessionId, {
+        code,
+        message,
+        retryable: code === "ROOT_TOKEN_BUDGET_EXCEEDED",
+        meta: {
+          source: "child_wakeup",
+          pendingReportCount: reports.length,
+          reportIds,
+        },
+      });
+    }
+  }
+
   private flushQueuedChildReportsIfIdle(parentSessionId: string): void {
+    if (this.childReportFlushInFlight.has(parentSessionId)) return;
     const parent = this.orchestrator.getSession(parentSessionId);
     if (!parent || parent.status !== "idle") return;
 
@@ -4777,64 +5117,50 @@ export class HubServer {
       process.cwd();
     const reportIds = reports.map((r) => r.id);
 
+    const submitParams = {
+      callerId: "hub:child_wakeup",
+      requestId: `wake_${parent.id}_${reports[0]!.id}_${reports[reports.length - 1]!.id}_${reports.length}`,
+      sessionId: parent.id,
+      userPrompt: combinedPrompt,
+      cwd,
+      useSandbox: this.defaultUseSandbox,
+      eventKind: "child_report" as const,
+      eventMeta: {
+        reports: reports.map((r) => ({
+          childSessionId: r.childSessionId,
+          botName: r.botName,
+          status: r.status,
+          summaryText: r.summaryText,
+          ...(r.batchId ? { batchId: r.batchId } : {}),
+        })),
+      },
+    };
+
+    const needsAsyncBrief =
+      this.hasContinuityBriefGenerator &&
+      this.orchestrator.assessRollover(parent.id).level === "hard_rollover";
+    if (needsAsyncBrief) {
+      this.childReportFlushInFlight.add(parent.id);
+      void this.submitTurnWithBriefRefreshAsync(submitParams)
+        .then(() => {
+          this.orchestrator.markPendingChildReportsConsumed(reportIds);
+        })
+        .catch((err) => {
+          this.recordChildWakeupError(parent.id, reports, err);
+        })
+        .finally(() => {
+          this.childReportFlushInFlight.delete(parent.id);
+        });
+      return;
+    }
+
     try {
-      this.submitTurnWithBriefRefresh({
-        callerId: "hub:child_wakeup",
-        requestId: `wake_${parent.id}_${reports[0]!.id}_${reports[reports.length - 1]!.id}_${reports.length}`,
-        sessionId: parent.id,
-        userPrompt: combinedPrompt,
-        cwd,
-        useSandbox: this.defaultUseSandbox,
-        eventKind: "child_report",
-        eventMeta: {
-          reports: reports.map((r) => ({
-            childSessionId: r.childSessionId,
-            botName: r.botName,
-            status: r.status,
-            summaryText: r.summaryText,
-            ...(r.batchId ? { batchId: r.batchId } : {}),
-          })),
-        },
-      });
+      this.submitTurnWithBriefRefresh(submitParams);
       // Mark reports consumed ONLY AFTER submitTurn succeeds
       this.orchestrator.markPendingChildReportsConsumed(reportIds);
     } catch (err) {
       // Leave pending_child_reports UNCONSUMED and record a visible error event + channel notification
-      const code =
-        err instanceof GuardrailError
-          ? err.code
-          : err instanceof Error && err.name
-            ? err.name
-            : "CHILD_WAKEUP_FAILED";
-      const errMsg = err instanceof Error ? err.message : String(err);
-      const message = `Failed to wake session with ${reports.length} queued child report(s): ${errMsg}`;
-
-      // Suppress back-to-back duplicate error records for the exact same failure (e.g. dual checkpoint unlock hooks)
-      const latestEvt = this.orchestrator.listSessionEvents(parent.id, { tail: 1 })[0];
-      const latestPayload = latestEvt?.payload as
-        | { source?: string; code?: string; reportIds?: unknown }
-        | undefined;
-      const isRecentDuplicate =
-        latestEvt?.kind === "error" &&
-        Date.now() - latestEvt.createdAt < 1_000 &&
-        latestPayload?.source === "child_wakeup" &&
-        latestPayload?.code === code &&
-        Array.isArray(latestPayload.reportIds) &&
-        latestPayload.reportIds.length === reportIds.length &&
-        latestPayload.reportIds.every((id, idx) => id === reportIds[idx]);
-
-      if (!isRecentDuplicate) {
-        this.orchestrator.recordSessionErrorEvent(parent.id, {
-          code,
-          message,
-          retryable: code === "ROOT_TOKEN_BUDGET_EXCEEDED",
-          meta: {
-            source: "child_wakeup",
-            pendingReportCount: reports.length,
-            reportIds,
-          },
-        });
-      }
+      this.recordChildWakeupError(parent.id, reports, err);
     }
   }
 
@@ -4997,7 +5323,7 @@ export class HubServer {
         sessionId = created.id;
         cwd = cwd ?? bot.homeDir;
       }
-      const receipt = this.submitTurnWithBriefRefresh({
+      const receipt = await this.submitTurnWithBriefRefreshAsync({
         callerId: `cron:${job.id}`,
         requestId: opts?.manual
           ? `${job.id}_manual_${randomUUID().slice(0, 8)}`
@@ -5441,11 +5767,12 @@ export class HubServer {
           const push = SessionEventPushSchema.safeParse(frame.params);
           if (push.success) {
             const worktreePath = (frame.params as { worktreePath?: string } | undefined)?.worktreePath;
+            const enrichedEvent = this.enrichIncomingTurnEvent(push.data.sessionId, push.data.event);
             this.orchestrator.ingestTurnEvent({
               sessionId: push.data.sessionId,
               runId: push.data.runId,
               generation: push.data.generation,
-              event: push.data.event,
+              event: enrichedEvent,
               worktreePath,
             });
           }
@@ -6343,8 +6670,8 @@ export class HubServer {
         ? (this.orchestrator.getBotByNameOrId(rawBotId)?.id ?? rawBotId)
         : undefined;
       const hasOpts = archived !== undefined || Boolean(workstreamId) || Boolean(botId);
-      return c.json({
-        sessions: this.orchestrator.listSessions(
+      const sessions = this.orchestrator
+        .listSessions(
           hasOpts
             ? {
                 ...(archived !== undefined ? { archived } : {}),
@@ -6352,8 +6679,9 @@ export class HubServer {
                 ...(botId ? { botId } : {}),
               }
             : undefined,
-        ),
-      });
+        )
+        .map((s) => this.mergeLiveSessionUsage(s));
+      return c.json({ sessions });
     });
 
     app.get("/api/v1/sessions/:id", (c) => {
@@ -6362,7 +6690,22 @@ export class HubServer {
       if (!session) {
         return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
       }
-      return c.json({ session });
+      return c.json({ session: this.mergeLiveSessionUsage(session) });
+    });
+
+    app.get("/api/v1/sessions/:id/rollover-chain", (c) => {
+      try {
+        const sessionId = c.req.param("id");
+        return c.json(this.orchestrator.getSessionRolloverChain(sessionId));
+      } catch (err) {
+        if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
+          return c.json({ error: err.code, message: err.message }, 404);
+        }
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        throw err;
+      }
     });
 
     app.post("/api/v1/sessions", async (c) => {
@@ -6573,7 +6916,7 @@ export class HubServer {
         });
         const resolvedArtifacts = this.resolveTurnArtifacts(body.artifacts, reqBaseUrl);
 
-        const receipt = this.submitTurnWithBriefRefresh({
+        const receipt = await this.submitTurnWithBriefRefreshAsync({
           callerId,
           requestId,
           sessionId,
@@ -7308,11 +7651,26 @@ export class HubServer {
       });
     });
 
-    // ---------- Phase 3: Native Observatory ----------
+    // ---------- Phase 3 & v0.7.2: Native Observatory & Full-Tree Task Traces ----------
+
+    app.get("/api/v1/traces/:rootSessionId", (c) => {
+      try {
+        const rootSessionId = c.req.param("rootSessionId");
+        return c.json(this.orchestrator.getTaskTrace(rootSessionId));
+      } catch (err) {
+        if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
+          return c.json({ error: err.code, message: err.message }, 404);
+        }
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        throw err;
+      }
+    });
 
     app.get("/api/v1/observatory", (c) => {
       try {
-        const rangeHours = parseObservatoryRangeHours(
+        const { range, rangeHours } = parseObservatoryQuery(
           c.req.query("range"),
           c.req.query("rangeHours"),
         );
@@ -7322,6 +7680,7 @@ export class HubServer {
           : undefined;
         return c.json(
           this.orchestrator.getObservatoryOverview({
+            ...(range ? { range } : {}),
             ...(rangeHours !== undefined ? { rangeHours } : {}),
             ...(botId ? { botId } : {}),
           }),
@@ -7741,9 +8100,26 @@ export class HubServer {
       return c.json({
         workstream,
         docs: this.orchestrator.listWorkstreamDocs(id),
-        sessions: this.orchestrator.listSessionsByWorkstream(id),
+        sessions: this.orchestrator
+          .listSessionsByWorkstream(id)
+          .map((s) => this.mergeLiveSessionUsage(s)),
         worktrees: this.orchestrator.listWorktrees({ workstreamId: id }),
       });
+    });
+
+    app.get("/api/v1/workstreams/:id/trace", (c) => {
+      try {
+        const id = c.req.param("id");
+        return c.json(this.orchestrator.getWorkstreamTrace(id));
+      } catch (err) {
+        if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
+          return c.json({ error: err.code, message: err.message }, 404);
+        }
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        throw err;
+      }
     });
 
     app.patch("/api/v1/workstreams/:id", async (c) => {

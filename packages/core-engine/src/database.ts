@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -51,6 +51,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   node_id                  TEXT NOT NULL REFERENCES nodes(id),
   parent_session_id        TEXT,
   root_session_id          TEXT NOT NULL,
+  edge_kind                TEXT NOT NULL DEFAULT 'root' CHECK(edge_kind IN ('root', 'delegation', 'rollover')),
+  logical_lane_id          TEXT,
   delegation_depth         INTEGER NOT NULL DEFAULT 0,
   entity_key               TEXT,
   title                    TEXT,
@@ -68,6 +70,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   context_window_tokens    INTEGER NOT NULL DEFAULT 200000,
   last_turn_input_tokens   INTEGER NOT NULL DEFAULT 0,
   last_turn_context_tokens INTEGER,
+  peak_context_tokens      INTEGER NOT NULL DEFAULT 0,
   native_session_ref       TEXT,
   generation               INTEGER NOT NULL DEFAULT 1,
   status                   TEXT NOT NULL DEFAULT 'idle'
@@ -396,6 +399,17 @@ export class CoreDatabase {
     if (!sessionCols.some((c) => c.name === "pinned")) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;");
     }
+    if (!sessionCols.some((c) => c.name === "edge_kind")) {
+      this.db.exec(
+        "ALTER TABLE sessions ADD COLUMN edge_kind TEXT NOT NULL DEFAULT 'root' CHECK(edge_kind IN ('root', 'delegation', 'rollover'));",
+      );
+    }
+    if (!sessionCols.some((c) => c.name === "logical_lane_id")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN logical_lane_id TEXT;");
+    }
+    if (!sessionCols.some((c) => c.name === "peak_context_tokens")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN peak_context_tokens INTEGER NOT NULL DEFAULT 0;");
+    }
     const worktreeCols = this.db.prepare("PRAGMA table_info(worktrees)").all() as Array<{ name: string }>;
     if (!worktreeCols.some((c) => c.name === "workstream_id")) {
       this.db.exec("ALTER TABLE worktrees ADD COLUMN workstream_id TEXT;");
@@ -425,12 +439,18 @@ export class CoreDatabase {
     if (!wsDocCols.some((c) => c.name === "author_bot_id")) {
       this.db.exec("ALTER TABLE workstream_docs ADD COLUMN author_bot_id TEXT;");
     }
-    // Create indexes on migrated columns AFTER ALTER TABLE checks so pre-v8 DBs upgrade cleanly
+    // Create indexes on migrated columns AFTER ALTER TABLE checks so pre-v8/v9 DBs upgrade cleanly
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_workstream ON sessions(workstream_id);");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_rolled_over_to ON sessions(rolled_over_to);");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_logical_lane_id ON sessions(logical_lane_id);");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_worktrees_workstream ON worktrees(workstream_id);");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_pending_child_reports_batch ON pending_child_reports(batch_id);");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_state_dismissed ON jobs(state, dismissed_at);");
+
+    const prevVersionRow = this.db
+      .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+      .get() as { value: string } | undefined;
+    const prevSchemaVersion = prevVersionRow ? Number.parseInt(prevVersionRow.value, 10) || 0 : 0;
 
     // Idempotent v8 backfill #1: populate sessions.rolled_over_to from historical session_rolled_over events
     const rolloverEvents = this.db
@@ -491,6 +511,121 @@ export class CoreDatabase {
           insDocFts.run(doc.id, doc.workstream_id, doc.slug, doc.title, doc.content_md);
         }
       });
+    }
+
+    // Idempotent v9 backfill #1: peak_context_tokens = COALESCE(last_turn_context_tokens, 0)
+    this.db.exec(
+      `UPDATE sessions
+       SET peak_context_tokens = COALESCE(last_turn_context_tokens, 0)
+       WHERE peak_context_tokens = 0
+         AND last_turn_context_tokens IS NOT NULL
+         AND last_turn_context_tokens > 0;`,
+    );
+
+    // Idempotent v9 backfill #2: edge_kind ('root' | 'delegation' | 'rollover') & cycle-safe logical_lane_id
+    const hasUnbackfilledLane = Boolean(
+      this.db.prepare("SELECT 1 FROM sessions WHERE logical_lane_id IS NULL LIMIT 1").get(),
+    );
+    if (prevSchemaVersion < 9 || hasUnbackfilledLane) {
+      const allSessions = this.db
+        .prepare(
+          `SELECT id, parent_session_id, rolled_over_to, edge_kind, logical_lane_id, created_at
+           FROM sessions
+           ORDER BY created_at ASC, id ASC`,
+        )
+        .all() as Array<{
+        id: string;
+        parent_session_id: string | null;
+        rolled_over_to: string | null;
+        edge_kind: string;
+        logical_lane_id: string | null;
+        created_at: number;
+      }>;
+
+      if (allSessions.length > 0) {
+        const sessionById = new Map(allSessions.map((s) => [s.id, s]));
+        const rolloverTargets = new Set<string>();
+        const rolloverPrevByNext = new Map<string, string>();
+
+        for (const s of allSessions) {
+          const target = s.rolled_over_to?.trim();
+          if (target && target !== s.id && sessionById.has(target)) {
+            rolloverTargets.add(target);
+            if (!rolloverPrevByNext.has(target)) {
+              rolloverPrevByNext.set(target, s.id);
+            }
+          }
+        }
+
+        // Also inspect historical session_rolled_over events in case a successor pointer was only recorded in events
+        const allRolloverEvts = this.db
+          .prepare(
+            `SELECT session_id, payload_json
+             FROM session_events
+             WHERE kind = 'session_rolled_over'
+             ORDER BY seq ASC`,
+          )
+          .all() as Array<{ session_id: string; payload_json: string }>;
+        for (const ev of allRolloverEvts) {
+          try {
+            const parsed = JSON.parse(ev.payload_json) as { successorSessionId?: unknown };
+            const target =
+              typeof parsed.successorSessionId === "string" ? parsed.successorSessionId.trim() : "";
+            if (target && target !== ev.session_id && sessionById.has(target)) {
+              rolloverTargets.add(target);
+              if (!rolloverPrevByNext.has(target) && sessionById.has(ev.session_id)) {
+                rolloverPrevByNext.set(target, ev.session_id);
+              }
+            }
+          } catch {
+            // skip malformed legacy payload
+          }
+        }
+
+        const resolveLogicalLaneId = (startId: string): string => {
+          let cur = startId;
+          const visited = new Set<string>([cur]);
+          while (true) {
+            const prev = rolloverPrevByNext.get(cur);
+            if (!prev || !sessionById.has(prev) || visited.has(prev)) {
+              break;
+            }
+            visited.add(prev);
+            cur = prev;
+          }
+          // Cycle-safe deterministic tie-breaker if corrupted rollover pointers form a loop
+          const cycleBack = rolloverPrevByNext.get(cur);
+          if (cycleBack && visited.has(cycleBack)) {
+            let best = cur;
+            for (const cid of visited) {
+              const a = sessionById.get(cid)!;
+              const b = sessionById.get(best)!;
+              if (a.created_at < b.created_at || (a.created_at === b.created_at && cid < best)) {
+                best = cid;
+              }
+            }
+            return best;
+          }
+          return cur;
+        };
+
+        this.transaction(() => {
+          const updSession = this.db.prepare(
+            "UPDATE sessions SET edge_kind = ?, logical_lane_id = ? WHERE id = ?",
+          );
+          for (const s of allSessions) {
+            const expectedEdgeKind: "root" | "delegation" | "rollover" = rolloverTargets.has(s.id)
+              ? "rollover"
+              : s.parent_session_id && s.parent_session_id.trim().length > 0
+                ? "delegation"
+                : "root";
+            const expectedLaneId = resolveLogicalLaneId(s.id);
+            if (s.edge_kind !== expectedEdgeKind || s.logical_lane_id !== expectedLaneId) {
+              updSession.run(expectedEdgeKind, expectedLaneId, s.id);
+            }
+          }
+        });
+      }
     }
 
     this.db

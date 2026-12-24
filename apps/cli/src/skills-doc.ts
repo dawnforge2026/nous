@@ -37,7 +37,7 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous projects list --json\` / \`nous projects add --name <name> --node <nodeId> --repo <absPath> [--branch main] [--bot <botId>] --json\`
 - \`nous projects update <projectId> [--name <name>] [--branch <branch>] [--bot <botId>] --json\` / \`nous projects delete <projectId> --json\`
 - \`nous projects session <projectId> [--mode new_worktree|main_checkout|existing_worktree] [--worktree <absPath>] [--bot <botId>] [--branch <branch>] [--title "<title>"] [--workstream <workstreamId>] [--stage <tag>] [--context-mode standard|minimal] --json\`
-- \`nous session list [--active|--archived] --json\` / \`nous session get --session <sessionId> --json\` / \`nous session create --bot <botId> [--title "<title>"] [--workstream <workstreamId>] [--stage <tag>] [--context-mode standard|minimal] --json\`
+- \`nous session list [--active|--archived] --json\` / \`nous session get --session <sessionId> --json\` / \`nous session rollover-chain <sessionId> --json\` / \`nous session create --bot <botId> [--title "<title>"] [--workstream <workstreamId>] [--stage <tag>] [--context-mode standard|minimal] --json\`
 - \`nous session update --session <sessionId> [--title "<title>"] [--archive|--unarchive] [--pin|--unpin] [--workstream <workstreamId|clear> [--include-subtree]] [--stage <tag|clear>] [--context-mode standard|minimal] --json\` / \`nous session delete --session <sessionId> --json\`
 - \`nous session send --session <sessionId> [--cwd <absPath>] --prompt "<text>" [--artifact <artId...>] [--acp-policy <policy>] [--allow-new-root] --request-id <id> --json\`
 - \`nous session steer --session <sessionId> [--text "<instruction>"] [--artifact <artId...>] --json\`
@@ -53,6 +53,7 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous workstreams list [--status active|archived|all] --json\` — List active or archived workstreams with session/doc/worktree counts.
 - \`nous workstreams create --title "<title>" [--phase planning|in_progress|verifying|ready_to_archive] [--coordinator <botId>] [--brief "<md>"|--brief-file <path>] [--tags <csv>] --json\` — Create a workstream (single-writer \`briefMd\` <= 8 KiB when \`--coordinator\` is set; bound L1+ Bots can author their own \`workstream_docs\`).
 - \`nous workstreams get <workstreamId> --json\` — Inspect workstream brief, on-demand docs index, staged sessions, and tracked cross-repo worktrees.
+- \`nous workstreams trace <workstreamId> --json\` — Inspect aggregated multi-Bot collaboration topology, 4-quadrant FinOps token costs, and anomalies across all task trees in a workstream.
 - \`nous workstreams update <workstreamId> [--title "<title>"] [--phase planning|in_progress|verifying|ready_to_archive] [--coordinator <botId|clear>] [--brief "<md>"|--brief-file <path>] [--tags <csv>] --json\`
 - \`nous workstreams bind <workstreamId> <sessionId> [--include-subtree] --json\` — Bind an existing session (and optionally its entire delegation/rollover subtree) to an active workstream.
 - \`nous workstreams delete <workstreamId> --json\` — Delete workstream record (detaches sessions/worktrees without deleting code on disk).
@@ -75,7 +76,7 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous worktree create|list|remove|status|diff --node <nodeId> ... --json\` (\`status\` accepts optional \`--repo <absPath> --base <ref>\` for merge-base checks)
 - \`nous timemachine checkpoints|diff|rollback --session <sessionId> [--worktree <dir>] ... --json\` (\`rollback --turn 0\` restores \`HEAD\`)
 
-## Knowledge, FTS5 Search, Observatory & Cron
+## Knowledge, FTS5 Search, Traces, Observatory & Cron
 
 - \`nous search "<query>" [--bot <botId>] [--workstream <workstreamId>] [--no-archived] [--limit <n>] --json\` — Bilingual Chinese + code FTS5 trigram search with \`<mark>\` snippets & per-session deduplication.
 - \`nous knowledge context [--bot <botId>] --json\` / \`nous knowledge skill <name> [--bot <botId>] [--ref <path>] --json\`
@@ -83,6 +84,7 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous knowledge write [--bot <botId>] --path <relPath> --content "<md>"|--file <absPath> [--confirm-global] --json\`
 - \`nous knowledge delete [--bot <botId>] --path <relPath> [--confirm-global] --json\` / \`nous knowledge revert <commitOid> --json\`
 - \`nous drafts list [--status proposed] --json\` / \`nous drafts approve <draftId> [--scope bot|global] [--remove-invariants <ids...>] --json\` / \`nous drafts reject <draftId> --json\` (skill/invariant drafts default to \`--scope bot\`, writing to the source Bot's private knowledge repo)
-- \`nous observatory [--range 24h|7d|30d] [--bot <botId>] --json\` / \`nous observatory status [--range 24h|7d|30d] [--bot <botId>] --json\` / \`nous observatory compact [--days 30] --json\`
+- \`nous traces get <rootSessionId> --json\` — Inspect full-tree multi-Bot collaboration topology, 4-quadrant FinOps tokens, delegation edges, and anomalies.
+- \`nous observatory [--range today|24h|7d|30d|all] [--bot <botId>] --json\` / \`nous observatory status [--range today|24h|7d|30d|all] [--bot <botId>] --json\` / \`nous observatory compact [--days 30] --json\`
 - \`nous cron list|add|update|run|tick|delete --json\` (\`add\`/\`update\` support \`--timezone <IANA>\`, e.g. \`Asia/Shanghai\`; \`run <id>\` triggers immediately)
 `;

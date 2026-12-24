@@ -65,6 +65,7 @@ import {
   type CronJobRecord,
   type HubFetchInit,
   type InboxPayload,
+  type LiveStepUsage,
   type NodeSummary,
   type ObservatoryOverview,
   type ProjectSummary,
@@ -88,6 +89,7 @@ import {
 } from "./lib/platform.js";
 import {
   foldRolloverChains,
+  formatRolloverBadge,
   getSessionStatusMeta,
   type FoldedSessionChain,
 } from "./lib/rollover-chains.js";
@@ -302,6 +304,33 @@ export function isEditableOrTerminalElement(el: Element | null): boolean {
   return false;
 }
 
+export interface LiveRolloverEvent {
+  fromSessionId: string;
+  toSessionId: string;
+  logicalLaneId?: string;
+  generationIndex?: number;
+  rolloverReason?: string | null;
+  continuityBrief?: string | null;
+  rolloverCount?: number;
+  timestamp?: number;
+}
+
+/**
+ * Resolves the stable React key for a session's logical rollover lane so `<ConversationStage>`
+ * NEVER unmounts or flashes blank when a session rolls over from Gen#N to Gen#(N+1) (§4.3).
+ */
+export function resolveLogicalLaneKey(
+  session: Pick<SessionSummary, "id" | "logicalLaneId"> | null | undefined,
+  chain?: Pick<FoldedSessionChain<SessionSummary>, "logicalLaneId" | "rootId"> | null,
+): string {
+  if (!session) return "";
+  const explicit = session.logicalLaneId?.trim();
+  if (explicit) return explicit;
+  const chainLane = chain?.logicalLaneId?.trim();
+  if (chainLane) return chainLane;
+  return chain?.rootId || session.id;
+}
+
 export function App() {
   return (
     <ConfirmProvider>
@@ -347,9 +376,11 @@ function AppShell() {
   const [drafts, setDrafts] = useState<SkillDraftRecord[]>([]);
   const [cronJobs, setCronJobs] = useState<CronJobRecord[]>([]);
 
-  // Live streaming deltas (coalesced at 60fps)
+  // Live streaming deltas (coalesced at 60fps) & mid-turn step_usage / rollover push state (§6.4)
   const [liveTextBySession, setLiveTextBySession] = useState<Record<string, string>>({});
   const [liveThinkingBySession, setLiveThinkingBySession] = useState<Record<string, string>>({});
+  const [liveStepUsageBySession, setLiveStepUsageBySession] = useState<Record<string, LiveStepUsage>>({});
+  const [liveRolloverEvent, setLiveRolloverEvent] = useState<LiveRolloverEvent | null>(null);
   const [eventTick, setEventTick] = useState(0);
   const [lastEventSessionId, setLastEventSessionId] = useState<string | null>(null);
   const [sessionCheckpointTickBySession, setSessionCheckpointTickBySession] = useState<
@@ -418,6 +449,7 @@ function AppShell() {
     "working_tree" | "staged" | "vs_base" | "checkpoint" | undefined
   >(undefined);
   const [inspectorChildSessionId, setInspectorChildSessionId] = useState<string | null>(null);
+  const [inspectorFocusBotId, setInspectorFocusBotId] = useState<string | null>(null);
   const [inspectorTerminalNodeId, setInspectorTerminalNodeId] = useState<string | undefined>(undefined);
   const [inspectorFilePath, setInspectorFilePath] = useState<string | null>(null);
 
@@ -611,8 +643,16 @@ function AppShell() {
     setInspectorDiffRange(null);
     setInspectorDiffMode(undefined);
     setInspectorChildSessionId(null);
+    setLiveRolloverEvent((prevEv) =>
+      prevEv &&
+      route.kind === "session" &&
+      (prevEv.toSessionId === routeSessionId || prevEv.fromSessionId === routeSessionId)
+        ? prevEv
+        : null,
+    );
 
     if (route.kind !== "session") {
+      setInspectorFocusBotId(null);
       setInspectorOpen(false);
       setInspectorMaximized(false);
     } else if (prev.kind !== "session") {
@@ -1076,6 +1116,10 @@ function AppShell() {
     if (!activeSession) return null;
     return allFoldedChains.find((c) => c.allIds.includes(activeSession.id)) ?? null;
   }, [activeSession, allFoldedChains]);
+  const activeLogicalLaneKey = useMemo(
+    () => resolveLogicalLaneKey(activeSession, activeRolloverChain),
+    [activeSession, activeRolloverChain],
+  );
   const activeRolloverSegments = useMemo(
     () => activeRolloverChain?.segments ?? (activeSession ? [activeSession] : undefined),
     [activeRolloverChain, activeSession],
@@ -1224,6 +1268,110 @@ function AppShell() {
   const handleClearInitialFilePath = useCallback(() => {
     setInspectorFilePath(null);
   }, []);
+
+  const handleClearInitialFocusBotId = useCallback(() => {
+    setInspectorFocusBotId(null);
+  }, []);
+
+  /**
+   * Seamless in-place session rollover handoff (§4.3):
+   * Synchronously patches `sessions` (so `activeSession` never flashes null and `activeLogicalLaneKey`
+   * remains identical across Gen#N -> Gen#(N+1)), updates route + URL hash via replaceState,
+   * clears stale predecessor live step usage, and triggers background session/workstream sync.
+   */
+  const handleSeamlessSessionRollover = useCallback(
+    (
+      nextSessionId: string,
+      prevSessionId: string,
+      meta?: {
+        rolloverReason?: string | null;
+        continuityBrief?: string | null;
+        logicalLaneId?: string;
+      },
+    ) => {
+      if (!nextSessionId || nextSessionId === prevSessionId) return;
+      const now = Date.now();
+      setSessions((prev) => {
+        const prevSess = prev.find((s) => s.id === prevSessionId);
+        const resolvedLaneId =
+          meta?.logicalLaneId?.trim() || prevSess?.logicalLaneId?.trim() || prevSessionId;
+        let hasNext = false;
+        const updated = prev.map((s) => {
+          if (s.id === prevSessionId) {
+            return {
+              ...s,
+              status: "closed",
+              rolledOverTo: nextSessionId,
+              logicalLaneId: resolvedLaneId,
+              updatedAt: now,
+            };
+          }
+          if (s.id === nextSessionId) {
+            hasNext = true;
+            return {
+              ...s,
+              logicalLaneId: s.logicalLaneId?.trim() || resolvedLaneId,
+            };
+          }
+          return s;
+        });
+
+        if (!hasNext && prevSess) {
+          const optimisticNext: SessionSummary = {
+            ...prevSess,
+            id: nextSessionId,
+            parentSessionId: prevSessionId,
+            rootSessionId: prevSess.rootSessionId ?? prevSessionId,
+            edgeKind: "rollover",
+            logicalLaneId: resolvedLaneId,
+            status: "running",
+            turnCount: 0,
+            peakContextTokens: 0,
+            lastTurnContextTokens: 0,
+            lastTurnInputTokens: 0,
+            totalInputTokens: 0,
+            totalCachedTokens: 0,
+            totalOutputTokens: 0,
+            rolledOverTo: null,
+            latestPlan: null,
+            createdAt: now,
+            updatedAt: now,
+          };
+          return [optimisticNext, ...updated];
+        }
+        return updated;
+      });
+
+      setLiveStepUsageBySession((prev) => {
+        if (!(prevSessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[prevSessionId];
+        return next;
+      });
+
+      setClickedSessionSection((prev) =>
+        prev?.sessionId === prevSessionId
+          ? { sessionId: nextSessionId, section: prev.section }
+          : prev,
+      );
+
+      const nextRoute: MainRoute = { kind: "session", sessionId: nextSessionId };
+      setRoute(nextRoute);
+      if (typeof window !== "undefined") {
+        const targetHash = routeToHash(nextRoute);
+        if (window.location.hash !== targetHash) {
+          try {
+            window.history.replaceState(null, "", targetHash);
+          } catch {
+            window.location.hash = targetHash;
+          }
+        }
+      }
+      void refreshSessions();
+      void refreshWorkstreams();
+    },
+    [refreshSessions, refreshWorkstreams],
+  );
 
   // Smart Inspector toggle: choose useful default tab based on active view (P1-06)
   const toggleInspectorSmart = useCallback(() => {
@@ -1506,6 +1654,25 @@ function AppShell() {
       },
     );
 
+    const stepUsageBatcher = createRafDeltaBatcher<LiveStepUsage>((batch) => {
+      if (closed || batch.length === 0) return;
+      const latestBySession: Record<string, LiveStepUsage> = {};
+      for (const item of batch) {
+        latestBySession[item.sessionId] = item;
+      }
+      setLiveStepUsageBySession((prev) => ({ ...prev, ...latestBySession }));
+    });
+
+    const clearSessionLiveStepUsage = (sid: string) => {
+      stepUsageBatcher.flushNow();
+      setLiveStepUsageBySession((prev) => {
+        if (!(sid in prev)) return prev;
+        const next = { ...prev };
+        delete next[sid];
+        return next;
+      });
+    };
+
     const connect = () => {
       if (closed) return;
       if (reconnectTimer !== null) {
@@ -1524,6 +1691,7 @@ function AppShell() {
         setWsDisconnectedSince(null);
         setShowWsReconnectBanner(false);
         if (wasReconnect) {
+          setLiveStepUsageBySession({});
           void refreshAll();
         }
       };
@@ -1539,12 +1707,25 @@ function AppShell() {
       };
       socket.onmessage = (msg) => {
         try {
+          type EphemeralInner = {
+            type?: string;
+            text?: string;
+            inputTokens?: number;
+            cachedTokens?: number;
+            uncachedInputTokens?: number;
+            outputTokens?: number;
+            currentContextTokens?: number;
+            turnIndex?: number;
+            stepIndex?: number;
+          };
           const parsed = JSON.parse(String(msg.data)) as {
             scope: string;
             event: {
               sessionId?: string;
+              rootSessionId?: string;
               turnIndex?: number;
               createdAt?: number;
+              timestamp?: number;
               kind?: string;
               payload?: {
                 state?: string;
@@ -1556,9 +1737,19 @@ function AppShell() {
                 planId?: string;
                 markdown?: string;
                 source?: SessionPlanSnapshot["source"];
+                fromSessionId?: string;
+                toSessionId?: string;
+                successorSessionId?: string;
+                logicalLaneId?: string;
+                generationIndex?: number;
+                rolloverReason?: string | null;
+                reason?: string | null;
+                continuityBrief?: string | null;
+                rolloverCount?: number;
+                rootSessionId?: string;
               };
-              delta?: { type?: string; text?: string };
-              event?: { type?: string; text?: string };
+              delta?: EphemeralInner;
+              event?: EphemeralInner;
             };
           };
           if (parsed.scope === "ephemeral" && parsed.event?.sessionId) {
@@ -1568,6 +1759,29 @@ function AppShell() {
               deltaBatcher.push({ sessionId: sid, kind: "text", text: inner.text });
             } else if (inner?.type === "thinking_delta" && inner.text) {
               deltaBatcher.push({ sessionId: sid, kind: "thinking", text: inner.text });
+            } else if (inner?.type === "step_usage") {
+              const inputTokens = Number.isFinite(inner.inputTokens) ? Number(inner.inputTokens) : 0;
+              const cachedTokens = Number.isFinite(inner.cachedTokens) ? Number(inner.cachedTokens) : 0;
+              const uncachedInputTokens = Number.isFinite(inner.uncachedInputTokens)
+                ? Number(inner.uncachedInputTokens)
+                : Math.max(0, inputTokens - cachedTokens);
+              const outputTokens = Number.isFinite(inner.outputTokens) ? Number(inner.outputTokens) : 0;
+              const currentContextTokens = Number.isFinite(inner.currentContextTokens)
+                ? Number(inner.currentContextTokens)
+                : 0;
+              stepUsageBatcher.push({
+                sessionId: sid,
+                ...(parsed.event.rootSessionId ? { rootSessionId: parsed.event.rootSessionId } : {}),
+                inputTokens,
+                cachedTokens,
+                uncachedInputTokens,
+                outputTokens,
+                currentContextTokens,
+                ...(typeof inner.turnIndex === "number" ? { turnIndex: inner.turnIndex } : {}),
+                ...(typeof inner.stepIndex === "number" ? { stepIndex: inner.stepIndex } : {}),
+                updatedAt:
+                  typeof parsed.event.timestamp === "number" ? parsed.event.timestamp : Date.now(),
+              });
             }
           } else if (parsed.scope === "durable") {
             const sid = parsed.event?.sessionId;
@@ -1612,6 +1826,18 @@ function AppShell() {
             const isTerminalCancel =
               kind === "cancelled" ||
               (kind === "job_state" && parsed.event.payload?.state === "cancelled");
+            if (
+              sid &&
+              (kind === "usage" ||
+                kind === "turn_done" ||
+                kind === "assistant_final" ||
+                kind === "error" ||
+                isTerminalCancel ||
+                kind === "session_deleted" ||
+                kind === "session_rolled_over")
+            ) {
+              clearSessionLiveStepUsage(sid);
+            }
             if (sid && (kind === "assistant_final" || kind === "error" || isTerminalCancel)) {
               deltaBatcher.flushNow();
               setLiveTextBySession((prev) => {
@@ -1627,6 +1853,41 @@ function AppShell() {
                 return next;
               });
             }
+
+            if (kind === "session_rolled_over") {
+              const rawPayload = parsed.event.payload;
+              const fromSessionId = rawPayload?.fromSessionId || sid || "";
+              const toSessionId =
+                rawPayload?.toSessionId || rawPayload?.successorSessionId || "";
+              const activeRouteSessionId =
+                routeRef.current.kind === "session" ? routeRef.current.sessionId : null;
+              if (
+                toSessionId &&
+                activeRouteSessionId &&
+                (sid === activeRouteSessionId || fromSessionId === activeRouteSessionId)
+              ) {
+                setLiveRolloverEvent({
+                  fromSessionId: fromSessionId || activeRouteSessionId,
+                  toSessionId,
+                  ...(rawPayload?.logicalLaneId ? { logicalLaneId: rawPayload.logicalLaneId } : {}),
+                  ...(typeof rawPayload?.generationIndex === "number"
+                    ? { generationIndex: rawPayload.generationIndex }
+                    : {}),
+                  rolloverReason: rawPayload?.rolloverReason ?? rawPayload?.reason ?? null,
+                  continuityBrief: rawPayload?.continuityBrief ?? null,
+                  ...(typeof rawPayload?.rolloverCount === "number"
+                    ? { rolloverCount: rawPayload.rolloverCount }
+                    : {}),
+                  timestamp: parsed.event.createdAt ?? Date.now(),
+                });
+              }
+              pendingScopes.add("sessions");
+              pendingScopes.add("workstreams");
+              pendingScopes.add("observatory");
+              durableRefresh.schedule();
+              return;
+            }
+
             if (kind === "node_status" || kind === "node_heartbeat") {
               pendingScopes.add("nodes");
             } else if (kind === "node_deleted") {
@@ -1682,7 +1943,8 @@ function AppShell() {
               kind === "steer" ||
               kind === "rollback" ||
               kind === "child_report" ||
-              kind === "session_rolled_over"
+              kind === "usage" ||
+              kind === "turn_done"
             ) {
               if (sid && (kind === "checkpoint" || kind === "rollback")) {
                 setSessionCheckpointTickBySession((prev) => ({
@@ -1722,6 +1984,7 @@ function AppShell() {
       manualWsReconnectRef.current = null;
       durableRefresh.cancel();
       deltaBatcher.cancel();
+      stepUsageBatcher.cancel();
       if (reconnectTimer !== null) clearTimeout(reconnectTimer);
       ws?.close();
     };
@@ -2045,6 +2308,9 @@ function AppShell() {
     if (ctx?.childSessionId) {
       setInspectorChildSessionId(ctx.childSessionId);
     }
+    if (ctx?.focusBotId !== undefined) {
+      setInspectorFocusBotId(ctx.focusBotId ?? null);
+    }
     if (ctx?.nodeId) {
       setInspectorTerminalNodeId(ctx.nodeId);
     }
@@ -2221,9 +2487,11 @@ function AppShell() {
       sess.status === "interrupted_unknown" ||
       sess.status === "closed";
 
+    const rolloverBadge = formatRolloverBadge(chain.rolloverCount);
+
     return (
       <div
-        key={`${opts.section}-${chain.rootId}-${sess.id}`}
+        key={`${opts.section}-${chain.logicalLaneId}`}
         className="sidebar-session-row"
         data-active={active}
         style={{ paddingLeft: opts.indent ?? 0 }}
@@ -2276,7 +2544,11 @@ function AppShell() {
                 cursor: "pointer",
                 textAlign: "left",
               }}
-              title={`${title} · ${statusMeta.label}`}
+              title={
+                chain.rolloverCount > 0
+                  ? `${title} · ${statusMeta.label} · Gen#${chain.generationIndex} (${rolloverBadge})`
+                  : `${title} · ${statusMeta.label}`
+              }
             >
               {sess.pinned ? (
                 <Pin size={11} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
@@ -2300,13 +2572,13 @@ function AppShell() {
                 {title}
               </span>
               {renderPlanMiniBadge(sess)}
-              {chain.segmentCount > 1 && (
+              {chain.rolloverCount > 0 && (
                 <span
                   className="ui-badge mono"
                   style={{ padding: "0 4px", fontSize: 10, flexShrink: 0 }}
-                  title={`已折叠 ${chain.segmentCount} 段滚新会话`}
+                  title={`同 Bot 上下文滚新 ${chain.rolloverCount} 次 · 当前 Gen#${chain.generationIndex}（共 ${chain.segmentCount} 代会话）`}
                 >
-                  {chain.segmentCount}段
+                  {rolloverBadge}
                 </span>
               )}
               {opts.showBotBadge && botName && (
@@ -2868,9 +3140,11 @@ function AppShell() {
                           const hasChainApproval = chain.allIds.some((id) =>
                             pendingApprovalSessionIds.has(id),
                           );
+                          const rolloverBadge = formatRolloverBadge(chain.rolloverCount);
+                          const wsSessTitle = getSessionDisplayTitle(ss, botName);
                           return (
                             <button
-                              key={`${ws.id}-${chain.rootId}-${ss.id}`}
+                              key={`${ws.id}-${chain.logicalLaneId}`}
                               type="button"
                               className="sidebar-nav-item"
                               data-active={active}
@@ -2881,7 +3155,11 @@ function AppShell() {
                                   { sidebarSection: "workstream" },
                                 )
                               }
-                              title={`${getSessionDisplayTitle(ss, botName)} · ${statusMeta.label}`}
+                              title={
+                                chain.rolloverCount > 0
+                                  ? `${wsSessTitle} · ${statusMeta.label} · Gen#${chain.generationIndex} (${rolloverBadge})`
+                                  : `${wsSessTitle} · ${statusMeta.label}`
+                              }
                             >
                               <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
                                 <span
@@ -2898,7 +3176,7 @@ function AppShell() {
                                   </span>
                                 )}
                                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                  {getSessionDisplayTitle(ss, botName)}
+                                  {wsSessTitle}
                                 </span>
                               </span>
                               <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
@@ -2912,13 +3190,13 @@ function AppShell() {
                                   </span>
                                 )}
                                 {renderPlanMiniBadge(ss)}
-                                {chain.segmentCount > 1 && (
+                                {chain.rolloverCount > 0 && (
                                   <span
                                     className="ui-badge mono"
                                     style={{ padding: "0 4px", fontSize: 10 }}
-                                    title={`已折叠 ${chain.segmentCount} 段滚新会话`}
+                                    title={`同 Bot 上下文滚新 ${chain.rolloverCount} 次 · 当前 Gen#${chain.generationIndex}（共 ${chain.segmentCount} 代会话）`}
                                   >
-                                    {chain.segmentCount}段
+                                    {rolloverBadge}
                                   </span>
                                 )}
                               </span>
@@ -3421,9 +3699,11 @@ function AppShell() {
                             effectiveHighlightedSection === "project" &&
                             chain.allIds.includes(route.sessionId);
                           const statusMeta = getSessionStatusMeta(ps.status);
+                          const rolloverBadge = formatRolloverBadge(chain.rolloverCount);
+                          const projSessLabel = ps.branchName || getSessionDisplayTitle(ps);
                           return (
                             <button
-                              key={`${proj.id}-${chain.rootId}-${ps.id}`}
+                              key={`${proj.id}-${chain.logicalLaneId}`}
                               type="button"
                               className="sidebar-nav-item"
                               data-active={active}
@@ -3433,6 +3713,11 @@ function AppShell() {
                                   { kind: "session", sessionId: ps.id },
                                   { sidebarSection: "project" },
                                 )
+                              }
+                              title={
+                                chain.rolloverCount > 0
+                                  ? `${projSessLabel} · ${statusMeta.label} · Gen#${chain.generationIndex} (${rolloverBadge})`
+                                  : `${projSessLabel} · ${statusMeta.label}`
                               }
                             >
                               <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
@@ -3446,10 +3731,21 @@ function AppShell() {
                                   className="mono"
                                   style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
                                 >
-                                  {ps.branchName || getSessionDisplayTitle(ps)}
+                                  {projSessLabel}
                                 </span>
                               </span>
-                              {renderPlanMiniBadge(ps)}
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                                {renderPlanMiniBadge(ps)}
+                                {chain.rolloverCount > 0 && (
+                                  <span
+                                    className="ui-badge mono"
+                                    style={{ padding: "0 4px", fontSize: 10 }}
+                                    title={`同 Bot 上下文滚新 ${chain.rolloverCount} 次 · 当前 Gen#${chain.generationIndex}（共 ${chain.segmentCount} 代会话）`}
+                                  >
+                                    {rolloverBadge}
+                                  </span>
+                                )}
+                              </span>
                             </button>
                           );
                         })}
@@ -3798,7 +4094,7 @@ function AppShell() {
 
         {route.kind === "session" && activeSession && (
           <ConversationStage
-            key={activeSession.id}
+            key={activeLogicalLaneKey}
             hubUrl={hubUrl}
             theme={resolvedTheme}
             session={activeSession}
@@ -3811,6 +4107,8 @@ function AppShell() {
             childSessions={childSessionsForActive}
             liveText={liveTextBySession[activeSession.id] ?? ""}
             liveThinking={liveThinkingBySession[activeSession.id] ?? ""}
+            liveStepUsage={activeSession ? liveStepUsageBySession[activeSession.id] ?? null : null}
+            liveRolloverEvent={liveRolloverEvent}
             eventTick={eventTick}
             highlightTurnIndex={highlightTurnIndex}
             topBarLeftInset={centerTopBarLeftInset}
@@ -3819,6 +4117,7 @@ function AppShell() {
             rolloverSegments={activeRolloverSegments}
             onOpenFile={handleOpenInspectorFile}
             onClearHighlightTurn={() => setHighlightTurnIndex(null)}
+            onSeamlessSessionRollover={handleSeamlessSessionRollover}
             onOpenBot={(bid: string, subTab?: BotHubSubTab) => {
               const targetTab = subTab ?? "chats";
               void navigateGuarded({ kind: "bot", botId: bid, subTab: targetTab }).then((ok) => {
@@ -4009,12 +4308,26 @@ function AppShell() {
             drafts={drafts}
             cronJobs={cronJobs}
             bots={bots}
+            sessions={sessions}
             theme={resolvedTheme}
             isMacOverlay={isMacOverlay}
             topBarLeftInset={centerTopBarLeftInset}
             onOpenSession={(sid) =>
               void navigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
             }
+            onOpenSessionWithTrace={(sessionId) => {
+              void navigateGuarded(
+                { kind: "session", sessionId },
+                { highlightTurnIndex: null },
+              ).then((ok) => {
+                if (!ok) return;
+                sessionInspectorOpenPrefRef.current = true;
+                setInspectorTab("child");
+                setInspectorChildSessionId(null);
+                setInspectorFocusBotId(null);
+                openInspectorPanel();
+              });
+            }}
             onRefresh={() => {
               void refreshObservatory();
               void refreshInbox();
@@ -4075,7 +4388,11 @@ function AppShell() {
       onPromoteChildToMain={(sid) => {
         void navigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null }).then(
           (ok) => {
-            if (ok) closeInspectorPanel();
+            if (!ok) return;
+            setInspectorMaximized(false);
+            if (isMobileViewport) {
+              closeInspectorPanel();
+            }
           },
         );
       }}
@@ -4084,6 +4401,9 @@ function AppShell() {
       initialDiffMode={inspectorDiffMode}
       rolloverChainSessionIds={activeRolloverChainIds}
       allSessions={sessions}
+      liveStepUsageBySession={liveStepUsageBySession}
+      initialFocusBotId={inspectorFocusBotId}
+      onClearInitialFocusBotId={handleClearInitialFocusBotId}
       initialFilePath={inspectorFilePath}
       onClearInitialFilePath={handleClearInitialFilePath}
       lastEventSessionId={lastEventSessionId}

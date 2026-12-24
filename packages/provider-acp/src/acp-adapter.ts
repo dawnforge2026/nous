@@ -8,19 +8,22 @@ import {
   prepareSandboxedCommand,
   type SandboxSpec,
 } from "@nous/node-runtimes";
-import type {
-  AcpPermissionPolicy,
-  ApprovalDecision,
-  ArtifactRef,
-  CanonicalTurnEvent,
-  EffortLevel,
-  McpServerConfig,
-  PermissionLevel,
-  PlanEntry,
-  PlanEntryPriority,
-  PlanEntryStatus,
-  PlanUpdateEvent,
-  ProviderCapabilities,
+import {
+  classifyToolCategory,
+  type AcpPermissionPolicy,
+  type ApprovalDecision,
+  type ArtifactRef,
+  type CanonicalTurnEvent,
+  type EffortLevel,
+  type McpServerConfig,
+  type PermissionLevel,
+  type PlanEntry,
+  type PlanEntryPriority,
+  type PlanEntryStatus,
+  type PlanUpdateEvent,
+  type ProviderCapabilities,
+  type StepUsageEvent,
+  type ToolCategory,
 } from "@nous/protocol";
 import { sanitizeAgentEnv } from "./env-sanitizer.js";
 
@@ -113,12 +116,13 @@ interface ActiveTurnContext {
   onApprovalRequest?: (req: AcpApprovalPrompt) => Promise<ApprovalDecision>;
   textChunks: string[];
   toolStartTimes: Map<string, number>;
-  toolNamesByCallId: Map<string, { name?: string; title?: string }>;
+  toolNamesByCallId: Map<string, { name?: string; title?: string; toolCategory?: ToolCategory }>;
   lastToolPlanSignatureByCallId: Map<string, string>;
   hasNativePlan: boolean;
   usageUpdates: AcpUsageMetrics[];
   lastUsageUpdate: AcpUsageMetrics | null;
   peakContextTokens: number | null;
+  stepUsageCount: number;
   queuedSteers: string[];
 }
 
@@ -621,12 +625,19 @@ export function resolveTurnUsageMetrics(opts: {
   const looksCumulativeWithoutPrompt =
     usageUpdates.length >= 2 &&
     isMonotonic &&
-    usageUpdates.some(
-      (u, i) =>
-        i > 0 &&
-        (u.inputTokens >= usageUpdates[i - 1]!.inputTokens * 1.5 ||
-          u.cachedTokens > usageUpdates[i - 1]!.inputTokens),
-    );
+    usageUpdates.some((u, i) => {
+      if (i === 0) return false;
+      const prev = usageUpdates[i - 1]!;
+      // If explicit single-call context occupancy is present and matches/exceeds inputTokens,
+      // this reading represents a single step rather than cumulative multi-step billing totals.
+      if (u.peakContextTokens !== undefined && u.inputTokens <= u.peakContextTokens * 1.25) {
+        return false;
+      }
+      return (
+        u.inputTokens >= prev.inputTokens * 1.5 ||
+        (prev.inputTokens > 0 && u.cachedTokens >= prev.inputTokens * 1.5)
+      );
+    });
   const isPureContextSnapshots =
     usageUpdates.length > 0 &&
     usageUpdates.every(
@@ -696,6 +707,200 @@ export function resolveTurnUsageMetrics(opts: {
     cachedTokens: totals.cachedTokens,
     outputTokens: totals.outputTokens,
     peakContextTokens: Math.max(0, Math.trunc(peakContextTokens)),
+  };
+}
+
+/**
+ * Resolves a normalized protocol `ToolCategory` from ACP `tool_call` / `tool_call_update` name & title.
+ * Prefers `name` (canonical tool identifier) and falls back to `title` (often command preview) when `name` is generic.
+ */
+export function resolveAcpToolCategory(
+  name?: string | null,
+  title?: string | null,
+): ToolCategory {
+  if (typeof name === "string" && name.trim().length > 0) {
+    const byName = classifyToolCategory(name);
+    if (byName !== "other") return byName;
+  }
+  if (typeof title === "string" && title.trim().length > 0) {
+    const byTitle = classifyToolCategory(title);
+    if (byTitle !== "other") return byTitle;
+  }
+  return classifyToolCategory(name ?? title ?? "");
+}
+
+function tryParseJsonRecord(raw: unknown): Record<string, unknown> | null {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return null;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      return tryParseJsonRecord(parsed);
+    } catch {
+      return null;
+    }
+  }
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        if (rec.type === "text" && typeof rec.text === "string") {
+          const inner = tryParseJsonRecord(rec.text);
+          if (inner) return inner;
+        }
+      }
+    }
+    return null;
+  }
+  if (typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    if (Array.isArray(rec.content)) {
+      const inner = tryParseJsonRecord(rec.content);
+      if (inner) return inner;
+    }
+    return rec;
+  }
+  return null;
+}
+
+function extractDelegationMetaFromToolInput(
+  rawInput: unknown,
+): { delegatedSessionId?: string; batchId?: string } {
+  const rec = tryParseJsonRecord(rawInput);
+  if (!rec) return {};
+  const delegatedSessionId =
+    typeof rec.delegatedSessionId === "string" && rec.delegatedSessionId.trim().length > 0
+      ? rec.delegatedSessionId.trim()
+      : typeof rec.targetSessionId === "string" && rec.targetSessionId.trim().length > 0
+        ? rec.targetSessionId.trim()
+        : undefined;
+  const batchId =
+    typeof rec.batchId === "string" && rec.batchId.trim().length > 0 ? rec.batchId.trim() : undefined;
+  return {
+    ...(delegatedSessionId ? { delegatedSessionId } : {}),
+    ...(batchId ? { batchId } : {}),
+  };
+}
+
+function extractDelegationMetaFromToolOutput(
+  rawOutput: unknown,
+): { delegatedSessionId?: string; batchId?: string } {
+  const rec = tryParseJsonRecord(rawOutput);
+  if (!rec) return {};
+  let delegatedSessionId =
+    typeof rec.delegatedSessionId === "string" && rec.delegatedSessionId.trim().length > 0
+      ? rec.delegatedSessionId.trim()
+      : typeof rec.childSessionId === "string" && rec.childSessionId.trim().length > 0
+        ? rec.childSessionId.trim()
+        : undefined;
+  if (!delegatedSessionId && Array.isArray(rec.tasks)) {
+    for (const t of rec.tasks) {
+      if (t && typeof t === "object" && !Array.isArray(t)) {
+        const taskRec = t as Record<string, unknown>;
+        const sid =
+          typeof taskRec.delegatedSessionId === "string" && taskRec.delegatedSessionId.trim().length > 0
+            ? taskRec.delegatedSessionId.trim()
+            : typeof taskRec.childSessionId === "string" && taskRec.childSessionId.trim().length > 0
+              ? taskRec.childSessionId.trim()
+              : undefined;
+        if (sid) {
+          delegatedSessionId = sid;
+          break;
+        }
+      }
+    }
+  }
+  const batchId =
+    typeof rec.batchId === "string" && rec.batchId.trim().length > 0 ? rec.batchId.trim() : undefined;
+  return {
+    ...(delegatedSessionId ? { delegatedSessionId } : {}),
+    ...(batchId ? { batchId } : {}),
+  };
+}
+
+/**
+ * Computes an ephemeral streaming `step_usage` event from an incoming intermediate ACP `usage_update`,
+ * keeping running turn totals (`inputTokens`, `cachedTokens`, `uncachedInputTokens`, `outputTokens`)
+ * and single-call context occupancy (`currentContextTokens`) accurate across pure-context, per-step,
+ * and cumulative ACP provider reporting modes.
+ */
+export function buildLiveStepUsageEvent(opts: {
+  parsed: AcpUsageMetrics;
+  prevUpdate: AcpUsageMetrics | null;
+  usageUpdates: readonly AcpUsageMetrics[];
+  explicitPeakContext: number | null;
+  stepIndex: number;
+  explicitCumulative?: boolean;
+}): StepUsageEvent {
+  const { parsed, prevUpdate, usageUpdates, explicitPeakContext, stepIndex, explicitCumulative } =
+    opts;
+
+  const isMonotonic = usageUpdates.every(
+    (u, i) =>
+      i === 0 ||
+      (u.inputTokens >= usageUpdates[i - 1]!.inputTokens &&
+        u.outputTokens >= usageUpdates[i - 1]!.outputTokens),
+  );
+  const looksCumulative =
+    Boolean(explicitCumulative) ||
+    (usageUpdates.length >= 2 &&
+      isMonotonic &&
+      usageUpdates.some((u, i) => {
+        if (i === 0) return false;
+        const prev = usageUpdates[i - 1]!;
+        if (u.peakContextTokens !== undefined && u.inputTokens <= u.peakContextTokens * 1.25) {
+          return false;
+        }
+        return (
+          u.inputTokens >= prev.inputTokens * 1.5 ||
+          (prev.inputTokens > 0 && u.cachedTokens >= prev.inputTokens * 1.5)
+        );
+      }));
+  const isPureContextSnapshots =
+    usageUpdates.length > 0 &&
+    usageUpdates.every(
+      (u) =>
+        u.peakContextTokens !== undefined &&
+        u.peakContextTokens === u.inputTokens &&
+        u.cachedTokens === 0 &&
+        u.outputTokens === 0,
+    );
+
+  let totals: AcpUsageMetrics;
+  if (usageUpdates.length <= 1 || isPureContextSnapshots || looksCumulative) {
+    totals = parsed;
+  } else {
+    totals = sumUsageMetrics(usageUpdates);
+  }
+
+  let currentContextTokens: number;
+  if (explicitPeakContext !== null) {
+    currentContextTokens = explicitPeakContext;
+  } else if (looksCumulative && prevUpdate) {
+    const deltaIn = Math.max(0, parsed.inputTokens - prevUpdate.inputTokens);
+    const deltaOut = Math.max(0, parsed.outputTokens - prevUpdate.outputTokens);
+    currentContextTokens = deltaIn + deltaOut;
+  } else {
+    currentContextTokens = parsed.inputTokens + parsed.outputTokens;
+  }
+
+  const inputTokens = Math.max(0, Math.trunc(totals.inputTokens));
+  const cachedTokens = Math.max(0, Math.trunc(totals.cachedTokens));
+  const uncachedInputTokens = Math.max(
+    0,
+    Math.trunc(totals.uncachedInputTokens ?? Math.max(0, inputTokens - cachedTokens)),
+  );
+  const outputTokens = Math.max(0, Math.trunc(totals.outputTokens));
+
+  return {
+    type: "step_usage",
+    inputTokens,
+    cachedTokens,
+    uncachedInputTokens,
+    outputTokens,
+    currentContextTokens: Math.max(0, Math.trunc(currentContextTokens)),
+    stepIndex: Math.max(0, Math.trunc(stepIndex)),
   };
 }
 
@@ -1246,6 +1451,7 @@ export class AcpProviderAdapter {
         usageUpdates: [],
         lastUsageUpdate: null,
         peakContextTokens: null,
+        stepUsageCount: 0,
         queuedSteers: [],
       };
 
@@ -1718,33 +1924,49 @@ export class AcpProviderAdapter {
             });
             break;
           }
-          case "tool_call":
+          case "tool_call": {
+            const toolCategory = resolveAcpToolCategory(u.name, u.title);
+            const delegationInputMeta =
+              toolCategory === "delegate" ? extractDelegationMetaFromToolInput(u.rawInput) : {};
             turn.toolStartTimes.set(u.toolCallId, Date.now());
             turn.toolNamesByCallId.set(u.toolCallId, {
               ...(u.name ? { name: u.name } : {}),
               ...(u.title ? { title: u.title } : {}),
+              toolCategory,
             });
             turn.onEvent({
               type: "tool_start",
               callId: u.toolCallId,
               name: u.title ?? u.name ?? "tool",
               input: u.rawInput ?? {},
+              toolCategory,
+              ...(delegationInputMeta.delegatedSessionId
+                ? { delegatedSessionId: delegationInputMeta.delegatedSessionId }
+                : {}),
+              ...(delegationInputMeta.batchId ? { batchId: delegationInputMeta.batchId } : {}),
             });
             emitFallbackPlanIfApplicable(u.toolCallId, u.name, u.title, u.rawInput);
             break;
+          }
           case "tool_call_update": {
             const prevMeta = turn.toolNamesByCallId.get(u.toolCallId);
             const effName = u.name ?? prevMeta?.name;
             const effTitle = u.title ?? prevMeta?.title;
-            if (effName || effTitle) {
+            const resolvedCategory = resolveAcpToolCategory(effName, effTitle);
+            const effCategory: ToolCategory =
+              resolvedCategory !== "other" ? resolvedCategory : (prevMeta?.toolCategory ?? "other");
+            if (effName || effTitle || effCategory !== "other") {
               turn.toolNamesByCallId.set(u.toolCallId, {
                 ...(effName ? { name: effName } : {}),
                 ...(effTitle ? { title: effTitle } : {}),
+                toolCategory: effCategory,
               });
             }
             emitFallbackPlanIfApplicable(u.toolCallId, effName, effTitle, u.rawInput);
             if (u.status === "completed" || u.status === "failed") {
               const started = turn.toolStartTimes.get(u.toolCallId) ?? Date.now();
+              const delegationOutputMeta =
+                effCategory === "delegate" ? extractDelegationMetaFromToolOutput(u.rawOutput) : {};
               turn.onEvent({
                 type: "tool_end",
                 callId: u.toolCallId,
@@ -1754,6 +1976,11 @@ export class AcpProviderAdapter {
                     : JSON.stringify(u.rawOutput ?? {}),
                 isError: u.status === "failed",
                 durationMs: Math.max(0, Date.now() - started),
+                toolCategory: effCategory,
+                ...(delegationOutputMeta.delegatedSessionId
+                  ? { delegatedSessionId: delegationOutputMeta.delegatedSessionId }
+                  : {}),
+                ...(delegationOutputMeta.batchId ? { batchId: delegationOutputMeta.batchId } : {}),
               });
             }
             break;
@@ -1770,8 +1997,46 @@ export class AcpProviderAdapter {
                   : Math.max(turn.peakContextTokens, explicitPeakContext);
             }
             if (parsed) {
+              const prevUpdate = turn.lastUsageUpdate;
               turn.usageUpdates.push(parsed);
               turn.lastUsageUpdate = parsed;
+              turn.stepUsageCount += 1;
+              const metaObj =
+                u._meta && typeof u._meta === "object" && !Array.isArray(u._meta)
+                  ? (u._meta as Record<string, unknown>)
+                  : null;
+              turn.onEvent(
+                buildLiveStepUsageEvent({
+                  parsed,
+                  prevUpdate,
+                  usageUpdates: turn.usageUpdates,
+                  explicitPeakContext,
+                  stepIndex: turn.stepUsageCount,
+                  explicitCumulative:
+                    metaObj?.cumulative === true || metaObj?.mode === "cumulative",
+                }),
+              );
+            } else if (explicitPeakContext !== null) {
+              turn.stepUsageCount += 1;
+              const resolved = resolveTurnUsageMetrics({
+                promptUsage: null,
+                usageUpdates: turn.usageUpdates,
+                explicitPeakContext: turn.peakContextTokens,
+              });
+              const inputTokens = resolved?.inputTokens ?? 0;
+              const cachedTokens = resolved?.cachedTokens ?? 0;
+              const uncachedInputTokens =
+                resolved?.uncachedInputTokens ?? Math.max(0, inputTokens - cachedTokens);
+              const outputTokens = resolved?.outputTokens ?? 0;
+              turn.onEvent({
+                type: "step_usage",
+                inputTokens,
+                cachedTokens,
+                uncachedInputTokens,
+                outputTokens,
+                currentContextTokens: explicitPeakContext,
+                stepIndex: turn.stepUsageCount,
+              });
             }
             break;
           }

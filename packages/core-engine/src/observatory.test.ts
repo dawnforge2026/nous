@@ -1,3 +1,4 @@
+import { ObservatoryOverviewSchema } from "@nous/protocol";
 import { describe, expect, it } from "vitest";
 import { CoreDatabase, CoreEventBus, CoreOrchestrator } from "./index.js";
 
@@ -341,6 +342,270 @@ describe("@nous/core-engine Native Observatory", () => {
     expect(obsBotB.filters?.botId).toBe(botB.id);
     expect(obsBotB.tokens.totalInput).toBe(50_000);
     expect(obsBotB.sessions.total).toBe(1);
+
+    coreDb.close();
+  });
+
+  it("v0.7.2b: aggregates dailyUsage, byBot, recentRuns, toolLatencyByCategory (P50/P95/errorRate + approval_wait), and range modes", () => {
+    const coreDb = new CoreDatabase(":memory:");
+    const orch = new CoreOrchestrator(coreDb, new CoreEventBus());
+
+    orch.upsertNode({
+      id: "node-obs-v072b",
+      name: "Telemetry Primary",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pk-v072b",
+      capabilities: { acpProviders: ["codex-acp", "claude-acp"], herdrCore: true, agentBrowser: true, osSandbox: "bwrap", cow: "none" },
+      allowedRoots: [],
+      status: "online",
+      agentVersion: "0.7.2",
+    });
+
+    const botCoord = orch.createBot({
+      id: "bot-obs-coord",
+      name: "coord-bot",
+      defaultNodeId: "node-obs-v072b",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      homeDir: "/tmp",
+      tokenBudgetPerRoot: 0,
+    });
+    const botWorker = orch.createBot({
+      id: "bot-obs-worker",
+      name: "worker-bot",
+      defaultNodeId: "node-obs-v072b",
+      defaultProvider: "claude-acp",
+      defaultModel: "claude-sonnet-4-6",
+      homeDir: "/tmp",
+      tokenBudgetPerRoot: 0,
+    });
+
+    // Anchor deterministic UTC timestamps: today = 2026-12-24T12:00:00Z, 3d ago = 2026-12-21T12:00:00Z, 12d ago = 2026-12-12T12:00:00Z
+    const now = Date.UTC(2026, 11, 24, 12, 0, 0);
+    const threeDaysAgo = Date.UTC(2026, 11, 21, 12, 0, 0);
+    const twelveDaysAgo = Date.UTC(2026, 11, 12, 12, 0, 0);
+
+    // Run 1 (today): multi-bot delegation + rollover + shell/file_read/delegate/browser/approval_wait samples
+    const root1 = orch.createSession({
+      botId: botCoord.id,
+      title: "Multi-bot feature rollout",
+      contextWindowTokens: 100_000,
+    });
+    const r1t1 = orch.submitTurn({ callerId: "cli", requestId: "obs2-r1-t1", sessionId: root1.id, userPrompt: "Coordinate" });
+
+    // 10 shell calls (100ms..1000ms, 1 error -> P50 = 500, P95 = 1000, avg = 550, errorRate = 0.1)
+    for (let i = 1; i <= 10; i++) {
+      orch.ingestTurnEvent({
+        sessionId: root1.id,
+        runId: r1t1.runId,
+        generation: r1t1.generation,
+        event: { type: "tool_start", callId: `sh_${i}`, name: `bash -lc 'echo step ${i}'`, input: {} },
+      });
+      orch.ingestTurnEvent({
+        sessionId: root1.id,
+        runId: r1t1.runId,
+        generation: r1t1.generation,
+        event: { type: "tool_end", callId: `sh_${i}`, output: "ok", isError: i === 10, durationMs: i * 100 },
+      });
+    }
+    // Delegate + browser + file_read + file_edit + mcp calls
+    const extraTools = [
+      { id: "del_1", name: "mcp__nous-hub__nous_bot_delegate", dur: 250, err: false },
+      { id: "br_1", name: "mcp__nous-hub__nous_browser_action", dur: 600, err: false },
+      { id: "fr_1", name: "read_file", dur: 30, err: false },
+      { id: "fe_1", name: "replace_file_content", dur: 70, err: false },
+      { id: "mcp_1", name: "mcp__nous-hub__nous_workstream_update", dur: 180, err: false },
+    ];
+    for (const et of extraTools) {
+      orch.ingestTurnEvent({
+        sessionId: root1.id,
+        runId: r1t1.runId,
+        generation: r1t1.generation,
+        event: { type: "tool_start", callId: et.id, name: et.name, input: {} },
+      });
+      orch.ingestTurnEvent({
+        sessionId: root1.id,
+        runId: r1t1.runId,
+        generation: r1t1.generation,
+        event: { type: "tool_end", callId: et.id, output: "ok", isError: et.err, durationMs: et.dur },
+      });
+    }
+
+    // L2 approval wait sample (explicit timestamps: 20,000 ms wait, allowed)
+    orch.recordApprovalRequest({
+      approvalId: "obs_appr_1",
+      sessionId: root1.id,
+      runId: r1t1.runId,
+      generation: r1t1.generation,
+      source: "acp_permission_request",
+      level: "L2",
+      toolName: "bash",
+      summary: "Run deploy",
+      createdAt: now - 40_000,
+    });
+    orch.resolveApproval({
+      approvalId: "obs_appr_1",
+      sessionId: root1.id,
+      decision: "allow_once",
+      resolvedBy: "owner",
+      dispatchToNode: false,
+    });
+    // Pin approval_res timestamp cleanly to now - 20_000 (exact 20,000 ms wait)
+    coreDb.db
+      .prepare(
+        `UPDATE session_events
+         SET created_at = ?, payload_json = json_set(payload_json, '$.resolvedAt', ?)
+         WHERE session_id = ? AND kind = 'approval_res'`,
+      )
+      .run(now - 20_000, now - 20_000, root1.id);
+
+    orch.ingestTurnEvent({
+      sessionId: root1.id,
+      runId: r1t1.runId,
+      generation: r1t1.generation,
+      event: { type: "usage", inputTokens: 100_000, cachedTokens: 80_000, outputTokens: 2_000, peakContextTokens: 85_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: root1.id,
+      runId: r1t1.runId,
+      generation: r1t1.generation,
+      event: { type: "done", finalText: "Phase 1 done" },
+    });
+
+    // Trigger rollover on root1 -> root1_g2
+    const r1t2 = orch.submitTurn({ callerId: "cli", requestId: "obs2-r1-t2", sessionId: root1.id, userPrompt: "Continue" });
+    orch.ingestTurnEvent({
+      sessionId: r1t2.sessionId,
+      runId: r1t2.runId,
+      generation: r1t2.generation,
+      event: { type: "done", finalText: "Phase 2 done" },
+    });
+
+    // Delegated child session under root1
+    const child1 = orch.createSession({ botId: botWorker.id, parentSessionId: root1.id, title: "Worker subtask" });
+    const c1t1 = orch.submitTurn({ callerId: "hub", requestId: "obs2-c1-t1", sessionId: child1.id, userPrompt: "Work" });
+    orch.ingestTurnEvent({
+      sessionId: child1.id,
+      runId: c1t1.runId,
+      generation: c1t1.generation,
+      event: { type: "usage", inputTokens: 50_000, cachedTokens: 30_000, outputTokens: 1_000, peakContextTokens: 21_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: child1.id,
+      runId: c1t1.runId,
+      generation: c1t1.generation,
+      event: { type: "done", finalText: "Worker done" },
+    });
+
+    // Pin Run 1 timestamps to `now - 10_000` (inside "today")
+    for (const sid of [root1.id, r1t2.sessionId, child1.id]) {
+      coreDb.db.prepare("UPDATE sessions SET created_at = ?, updated_at = ? WHERE id = ?").run(now - 60_000, now - 5_000, sid);
+      coreDb.db
+        .prepare("UPDATE session_events SET created_at = ? WHERE session_id = ? AND kind NOT IN ('approval_req', 'approval_res')")
+        .run(now - 10_000, sid);
+      coreDb.db.prepare("UPDATE jobs SET created_at = ?, finished_at = ? WHERE session_id = ?").run(now - 60_000, now - 5_000, sid);
+    }
+
+    // Run 2 (3 days ago): failed standalone run by botWorker (abnormal!)
+    const run2 = orch.createSession({ botId: botWorker.id, title: "Failed background run" });
+    const r2t1 = orch.submitTurn({ callerId: "cli", requestId: "obs2-r2-t1", sessionId: run2.id, userPrompt: "Run job" });
+    orch.ingestTurnEvent({
+      sessionId: run2.id,
+      runId: r2t1.runId,
+      generation: r2t1.generation,
+      event: { type: "usage", inputTokens: 40_000, cachedTokens: 10_000, outputTokens: 500 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: run2.id,
+      runId: r2t1.runId,
+      generation: r2t1.generation,
+      event: { type: "error", code: "PROVIDER_ERR", message: "Upstream error", retryable: false },
+    });
+    coreDb.db.prepare("UPDATE sessions SET created_at = ?, updated_at = ? WHERE id = ?").run(threeDaysAgo, threeDaysAgo, run2.id);
+    coreDb.db.prepare("UPDATE session_events SET created_at = ? WHERE session_id = ?").run(threeDaysAgo, run2.id);
+    coreDb.db.prepare("UPDATE jobs SET created_at = ?, finished_at = ? WHERE session_id = ?").run(threeDaysAgo, threeDaysAgo, run2.id);
+
+    // Run 3 (12 days ago): older run (excluded from today & 7d, included in 30d & all)
+    const run3 = orch.createSession({ botId: botCoord.id, title: "Historical run" });
+    const r3t1 = orch.submitTurn({ callerId: "cli", requestId: "obs2-r3-t1", sessionId: run3.id, userPrompt: "Old task" });
+    orch.ingestTurnEvent({
+      sessionId: run3.id,
+      runId: r3t1.runId,
+      generation: r3t1.generation,
+      event: { type: "usage", inputTokens: 200_000, cachedTokens: 160_000, outputTokens: 3_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: run3.id,
+      runId: r3t1.runId,
+      generation: r3t1.generation,
+      event: { type: "done", finalText: "Old done" },
+    });
+    coreDb.db.prepare("UPDATE sessions SET created_at = ?, updated_at = ? WHERE id = ?").run(twelveDaysAgo, twelveDaysAgo, run3.id);
+    coreDb.db.prepare("UPDATE session_events SET created_at = ? WHERE session_id = ?").run(twelveDaysAgo, run3.id);
+    coreDb.db.prepare("UPDATE jobs SET created_at = ?, finished_at = ? WHERE session_id = ?").run(twelveDaysAgo, twelveDaysAgo, run3.id);
+
+    // 1. range = "today": only Run 1 (2026-12-24)
+    const obsToday = ObservatoryOverviewSchema.parse(orch.getObservatoryOverview({ range: "today", now }));
+    expect(obsToday.filters?.range).toBe("today");
+    expect(obsToday.tokens.totalInput).toBe(150_000);
+    expect(obsToday.tokens.totalCached).toBe(110_000);
+    expect(obsToday.tokens.uncachedInput).toBe(40_000);
+    expect(obsToday.dailyUsage).toHaveLength(1);
+    expect(obsToday.dailyUsage[0]).toMatchObject({
+      date: "2026-12-24",
+      grossInput: 150_000,
+      cachedInput: 110_000,
+      uncachedInput: 40_000,
+      output: 3_000,
+      steps: 15,
+    });
+    expect(obsToday.byBot).toHaveLength(2);
+    expect(obsToday.recentRuns).toHaveLength(1);
+    expect(obsToday.recentRuns[0]).toMatchObject({
+      rootSessionId: root1.id,
+      sessionCount: 3,
+      delegationCount: 1,
+      rolloverCount: 1,
+      hasDelegation: true,
+      hasRollover: true,
+      isAbnormal: false,
+    });
+
+    // Verify exact P50 / P95 / avg / errorRate across generic categories including approval_wait
+    const latByCat = new Map(obsToday.toolLatencyByCategory.map((c) => [c.category, c]));
+    expect(latByCat.get("shell")).toEqual({
+      category: "shell",
+      calls: 10,
+      p50Ms: 500,
+      p95Ms: 1000,
+      avgMs: 550,
+      errorRate: 0.1,
+    });
+    expect(latByCat.get("delegate")).toMatchObject({ calls: 1, p50Ms: 250, p95Ms: 250, errorRate: 0 });
+    expect(latByCat.get("browser")).toMatchObject({ calls: 1, p50Ms: 600, p95Ms: 600, errorRate: 0 });
+    expect(latByCat.get("file_read")).toMatchObject({ calls: 1, p50Ms: 30 });
+    expect(latByCat.get("file_edit")).toMatchObject({ calls: 1, p50Ms: 70 });
+    expect(latByCat.get("mcp")).toMatchObject({ calls: 1, p50Ms: 180 });
+    expect(latByCat.get("approval_wait")).toMatchObject({ calls: 1, p50Ms: 20_000, p95Ms: 20_000, errorRate: 0 });
+
+    // 2. range = "7d": Run 1 + Run 2 (includes abnormal failed run, excludes 12d old Run 3)
+    const obs7d = ObservatoryOverviewSchema.parse(orch.getObservatoryOverview({ range: "7d", now }));
+    expect(obs7d.dailyUsage.map((d) => d.date)).toEqual(["2026-12-21", "2026-12-24"]);
+    expect(obs7d.recentRuns).toHaveLength(2);
+    const failedRun = obs7d.recentRuns.find((r) => r.rootSessionId === run2.id)!;
+    expect(failedRun.isAbnormal).toBe(true);
+    expect(failedRun.status).toBe("failed");
+
+    // 3. range = "30d" & "all": includes all 3 runs across 3 dates
+    const obs30d = ObservatoryOverviewSchema.parse(orch.getObservatoryOverview({ range: "30d", now }));
+    expect(obs30d.dailyUsage.map((d) => d.date)).toEqual(["2026-12-12", "2026-12-21", "2026-12-24"]);
+    expect(obs30d.recentRuns).toHaveLength(3);
+
+    const obsAll = ObservatoryOverviewSchema.parse(orch.getObservatoryOverview({ range: "all", now }));
+    expect(obsAll.tokens.totalInput).toBe(390_000);
+    expect(obsAll.byBot.find((b) => b.botId === botCoord.id)?.grossInput).toBe(300_000);
+    expect(obsAll.byBot.find((b) => b.botId === botWorker.id)?.grossInput).toBe(90_000);
 
     coreDb.close();
   });

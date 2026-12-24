@@ -4,42 +4,178 @@ import { toast } from "sonner";
 import {
   Activity,
   Archive,
+  ArrowUpRight,
   Bot,
   Check,
-  ChevronDown,
-  ChevronUp,
   Clock,
   Globe,
   Pause,
   Play,
   RefreshCw,
   Rocket,
+  Server,
   Sparkles,
   Trash2,
   X,
 } from "lucide-react";
 import {
   fetchObservatory,
-  formatCompactNumber,
   formatDraftReviewFeedback,
-  formatRelativeTime,
+  formatPlatformShort,
   hubFetch,
   type BotSummary,
   type CronJobRecord,
   type DraftReviewResponse,
+  type ObservatoryBotUsage,
+  type ObservatoryCategoryLatency,
+  type ObservatoryDailyUsage,
+  type ObservatoryLatencyCategory,
   type ObservatoryOverview,
-  type ObservatoryRangePreset,
+  type ObservatoryRange,
+  type ObservatoryRecentRun,
+  type SessionSummary,
   type SkillDraftRecord,
 } from "../lib/api.js";
 import { computeCacheHitPercent } from "../lib/chat-stream.js";
 import { macDragRegionProps } from "../lib/platform.js";
-import { formatDurationHuman } from "../lib/rollover-chains.js";
+import {
+  formatDurationHuman,
+  formatRelativeTime,
+  formatRolloverBadge,
+  formatTokenCompact,
+  getSessionStatusMeta,
+  sanitizeSessionTitle,
+} from "../lib/rollover-chains.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 import { MarkdownRenderer } from "../components/MarkdownRenderer.js";
 import { describeCronExpression } from "./BotHubView.js";
 
-type ObservatorySubTab = "metrics" | "cron" | "drafts";
-type LatencyMetricMode = "avg" | "max";
+type ObservatorySubTab = "usage" | "cron" | "drafts";
+export type ObservatoryWindowRange = Extract<ObservatoryRange, "today" | "7d" | "30d">;
+export type DailyChartMode = "net" | "gross";
+export type ObservatoryRecentRunFilter = "all" | "delegation" | "rollover" | "abnormal";
+
+export const OBSERVATORY_TIME_RANGES: ReadonlyArray<{
+  id: ObservatoryWindowRange;
+  label: string;
+}> = [
+  { id: "today", label: "今天" },
+  { id: "7d", label: "近 7 天" },
+  { id: "30d", label: "近 30 天" },
+];
+
+export const OBSERVATORY_RECENT_RUN_FILTERS: ReadonlyArray<{
+  id: ObservatoryRecentRunFilter;
+  label: string;
+}> = [
+  { id: "all", label: "全部" },
+  { id: "delegation", label: "多 Bot 委派" },
+  { id: "rollover", label: "发生滚新" },
+  { id: "abnormal", label: "异常 / 取消" },
+];
+
+/**
+ * Strictly generic protocol-layer tool latency categories (zero business keywords).
+ */
+export const OBSERVATORY_CATEGORY_META: Record<
+  ObservatoryLatencyCategory,
+  { code: string; label: string; isWait?: boolean }
+> = {
+  shell: { code: "shell", label: "Shell 命令" },
+  file_read: { code: "file_read", label: "文件读取与检索" },
+  file_edit: { code: "file_edit", label: "文件编辑与写入" },
+  mcp: { code: "mcp", label: "MCP 工具调用" },
+  delegate: { code: "delegate", label: "跨 Bot 委派" },
+  browser: { code: "browser", label: "浏览器操控" },
+  approval_wait: { code: "approval_wait", label: "L2 审批等待", isWait: true },
+  other: { code: "other", label: "其他协议工具" },
+};
+
+export function filterObservatoryRecentRuns(
+  runs: readonly ObservatoryRecentRun[],
+  opts: { filter: ObservatoryRecentRunFilter; botId?: string },
+): ObservatoryRecentRun[] {
+  const targetBotId = opts.botId?.trim() || "";
+  return runs.filter((run) => {
+    if (targetBotId && !run.bots.some((b) => b.botId === targetBotId)) {
+      return false;
+    }
+    if (opts.filter === "delegation") {
+      return run.hasDelegation || run.delegationCount > 0 || run.bots.length > 1;
+    }
+    if (opts.filter === "rollover") {
+      return run.hasRollover || run.rolloverCount > 0;
+    }
+    if (opts.filter === "abnormal") {
+      return (
+        run.isAbnormal ||
+        run.status === "failed" ||
+        run.status === "cancelled" ||
+        run.status === "interrupted_unknown"
+      );
+    }
+    return true;
+  });
+}
+
+function formatRatioPercent(ratio: number, totalInput?: number, totalCached?: number): number {
+  if (!Number.isFinite(ratio) || ratio < 0) return 0;
+  if (ratio > 1 && typeof totalInput === "number" && typeof totalCached === "number") {
+    return computeCacheHitPercent(totalInput, totalCached);
+  }
+  return Math.max(0, Math.min(100, Number((ratio * 100).toFixed(1))));
+}
+
+function formatErrorRate(errorRate: number): string {
+  if (!Number.isFinite(errorRate) || errorRate <= 0) return "0%";
+  const pct = Math.min(100, errorRate * 100);
+  if (pct < 0.1) return "<0.1%";
+  return Number.isInteger(pct) ? `${pct}%` : `${pct.toFixed(1)}%`;
+}
+
+function formatDayAxisLabel(dateStr: string): string {
+  const match = /^\d{4}-(\d{2}-\d{2})$/.exec(dateStr.trim());
+  return match?.[1] ?? dateStr;
+}
+
+function getRunStatusDisplay(run: ObservatoryRecentRun): {
+  dotClass: "online" | "running" | "warn" | "offline" | "danger";
+  label: string;
+  abnormalPill: string | null;
+  abnormalBadgeClass: string;
+} {
+  if (run.status === "failed") {
+    return {
+      dotClass: "danger",
+      label: "失败",
+      abnormalPill: "failed",
+      abnormalBadgeClass: "ui-badge-danger",
+    };
+  }
+  if (run.status === "cancelled") {
+    return {
+      dotClass: "warn",
+      label: "已取消",
+      abnormalPill: "cancelled",
+      abnormalBadgeClass: "ui-badge-warn",
+    };
+  }
+  if (run.status === "interrupted_unknown") {
+    return {
+      dotClass: "danger",
+      label: "异常中断",
+      abnormalPill: "interrupted",
+      abnormalBadgeClass: "ui-badge-danger",
+    };
+  }
+  const meta = getSessionStatusMeta(run.status);
+  return {
+    dotClass: meta.dotClass,
+    label: meta.label,
+    abnormalPill: run.isAbnormal ? meta.shortLabel : null,
+    abnormalBadgeClass: run.isAbnormal ? "ui-badge-warn" : meta.badgeClass,
+  };
+}
 
 export interface ObservatoryViewProps {
   hubUrl: string;
@@ -47,130 +183,19 @@ export interface ObservatoryViewProps {
   drafts: SkillDraftRecord[];
   cronJobs: CronJobRecord[];
   bots: BotSummary[];
+  /** Optional live sessions list for per-node running workload count. */
+  sessions?: SessionSummary[];
   /** Optional active theme for MarkdownRenderer inside Knowledge Draft cards. */
   theme?: "light" | "dark";
   /** True only on macOS Overlay titlebar; Windows/Linux never attach in-page drag regions. */
   isMacOverlay?: boolean;
   /** Optional left clearance (px) for macOS Overlay traffic lights when sidebar is collapsed. */
   topBarLeftInset?: number;
-  /** Optional callback invoked when a Cron dry-run spawns a new session. */
+  /** Optional callback invoked when opening a session (e.g. Cron dry-run). */
   onOpenSession?: (sessionId: string) => void;
+  /** Optional callback to open a session AND automatically reveal the RightInspector trace tab. */
+  onOpenSessionWithTrace?: (sessionId: string) => void;
   onRefresh: () => void;
-}
-
-interface AggregatedToolStat {
-  key: string;
-  label: string;
-  category: string;
-  calls: number;
-  errors: number;
-  avgDurationMs: number;
-  maxDurationMs: number;
-}
-
-/**
- * Canonicalizes raw or pre-normalized tool names into clean Observatory buckets
- * (`File`, `Shell`, `Search`, `MCP:<name>`, etc.) so legacy path-suffixed entries
- * never flood the chart with dozens of duplicate rows (PR-C-6).
- */
-function canonicalizeObservatoryTool(rawName: string, rawCategory?: string): {
-  label: string;
-  category: string;
-} {
-  const single = rawName.replace(/\s+/g, " ").trim();
-  if (!single) return { label: "Tool", category: rawCategory || "Other" };
-
-  // MCP tools keep their specific tool identifier under `MCP:<name>`
-  const mcpPrefixed = /^MCP\s*:\s*(.+)$/i.exec(single);
-  if (mcpPrefixed?.[1]) {
-    const clean = `MCP:${mcpPrefixed[1].trim()}`;
-    return { label: clean, category: "MCP" };
-  }
-  const mcpDouble = /^mcp__([^_]+)__(.+)$/i.exec(single);
-  if (mcpDouble?.[2]) {
-    return { label: `MCP:${mcpDouble[2].trim()}`, category: "MCP" };
-  }
-  const mcpColon = /^mcp:([^:]+):(.+)$/i.exec(single);
-  if (mcpColon?.[2]) {
-    return { label: `MCP:${mcpColon[2].trim()}`, category: "MCP" };
-  }
-  if (/^nous_[a-z0-9_]+$/i.test(single)) {
-    return { label: `MCP:${single}`, category: "MCP" };
-  }
-
-  // Category-level aggregation for File / Shell / Search
-  if (
-    rawCategory === "Shell" ||
-    /^(?:shell|bash|sh|zsh|terminal|run_command|run_shell_command|execute|exec)$/i.test(single) ||
-    /^(?:shell|terminal|run|exec|bash|sh)\s*[:：]/i.test(single) ||
-    /^(?:cd|git|pnpm|npm|yarn|ls|cat|rg|grep|find|curl|python3?|node|cargo)\s+/i.test(single)
-  ) {
-    return { label: "Shell", category: "Shell" };
-  }
-
-  if (
-    rawCategory === "File" ||
-    /^(?:file|read file|edit file|read_file|write_file|edit_file|view_file|replace_file_content|write_to_file|apply_patch|fs)$/i.test(
-      single,
-    ) ||
-    /^(?:file|read|edit|write|view|open|inspect)(?:\s*[:：]|\s+)\S+/i.test(single) ||
-    /^(?:\/|\.{1,2}\/|[a-zA-Z]:\\)\S+/.test(single)
-  ) {
-    return { label: "File", category: "File" };
-  }
-
-  if (
-    rawCategory === "Search" ||
-    /^(?:search|grep|grep_search|glob|find_by_name|list_dir|ripgrep)$/i.test(single) ||
-    /^(?:grep|glob|find|search|list_dir)(?:\s*[:：]|\s+)\S+/i.test(single)
-  ) {
-    return { label: "Search", category: "Search" };
-  }
-
-  const label = single.length <= 44 ? single : `${single.slice(0, 43).trimEnd()}…`;
-  return { label, category: rawCategory || "Other" };
-}
-
-function aggregateToolStats(
-  stats: ObservatoryOverview["toolStats"] | undefined,
-): AggregatedToolStat[] {
-  if (!stats || stats.length === 0) return [];
-  const buckets = new Map<
-    string,
-    { label: string; category: string; calls: number; errors: number; totalMs: number; maxDurationMs: number }
-  >();
-
-  for (const item of stats) {
-    const { label, category } = canonicalizeObservatoryTool(item.toolName, item.category);
-    const cur = buckets.get(label) ?? {
-      label,
-      category,
-      calls: 0,
-      errors: 0,
-      totalMs: 0,
-      maxDurationMs: 0,
-    };
-    const calls = Math.max(0, item.calls);
-    cur.calls += calls;
-    cur.errors += Math.max(0, item.errors);
-    cur.totalMs += Math.max(0, item.avgDurationMs) * Math.max(1, calls);
-    if (item.maxDurationMs > cur.maxDurationMs) {
-      cur.maxDurationMs = item.maxDurationMs;
-    }
-    buckets.set(label, cur);
-  }
-
-  return [...buckets.entries()]
-    .map(([key, b]) => ({
-      key,
-      label: b.label,
-      category: b.category,
-      calls: b.calls,
-      errors: b.errors,
-      avgDurationMs: b.calls > 0 ? Math.round(b.totalMs / b.calls) : 0,
-      maxDurationMs: b.maxDurationMs,
-    }))
-    .sort((a, b) => b.calls - a.calls || b.avgDurationMs - a.avgDurationMs);
 }
 
 export function ObservatoryView({
@@ -179,24 +204,27 @@ export function ObservatoryView({
   drafts,
   cronJobs,
   bots,
+  sessions,
   theme = "light",
   isMacOverlay = false,
   topBarLeftInset = 0,
   onOpenSession,
+  onOpenSessionWithTrace,
   onRefresh,
 }: ObservatoryViewProps) {
   const confirm = useConfirm();
   // macDragRegionProps attaches data-tauri-drag-region ONLY on macOS Overlay titlebar (never on Windows).
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
 
-  const [subTab, setSubTab] = useState<ObservatorySubTab>("metrics");
-  const [range, setRange] = useState<ObservatoryRangePreset>("all");
+  const [subTab, setSubTab] = useState<ObservatorySubTab>("usage");
+  const [range, setRange] = useState<ObservatoryWindowRange>("7d");
+  const [dailyMode, setDailyMode] = useState<DailyChartMode>("net");
+  const [hoveredDay, setHoveredDay] = useState<ObservatoryDailyUsage | null>(null);
   const [selectedBotId, setSelectedBotId] = useState<string>("");
-  const [filteredOverview, setFilteredOverview] = useState<ObservatoryOverview | null>(null);
-  const [loadingFiltered, setLoadingFiltered] = useState(false);
+  const [runFilter, setRunFilter] = useState<ObservatoryRecentRunFilter>("all");
 
-  const [latencyMode, setLatencyMode] = useState<LatencyMetricMode>("avg");
-  const [showAllTools, setShowAllTools] = useState(false);
+  const [windowedOverview, setWindowedOverview] = useState<ObservatoryOverview | null>(null);
+  const [loadingWindow, setLoadingWindow] = useState(false);
 
   const [compacting, setCompacting] = useState(false);
   const [busyDraftId, setBusyDraftId] = useState<string | null>(null);
@@ -204,51 +232,40 @@ export function ObservatoryView({
   const [expandedCronPrompts, setExpandedCronPrompts] = useState<Record<string, boolean>>({});
 
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
-  const isFiltered = range !== "all" || selectedBotId !== "";
 
-  const loadFilteredOverview = useCallback(
+  const loadWindowedOverview = useCallback(
     async (signal?: AbortSignal) => {
-      setLoadingFiltered(true);
+      setLoadingWindow(true);
       try {
-        const res = await fetchObservatory(hubUrl, {
-          range: range === "all" ? undefined : range,
-          botId: selectedBotId || undefined,
-          signal,
-        });
+        const res = await fetchObservatory(hubUrl, { range, signal });
         if (!signal?.aborted) {
-          setFilteredOverview(res);
+          setWindowedOverview(res);
         }
       } catch (err) {
         if (!signal?.aborted) {
-          toast.error(err instanceof Error ? err.message : "加载观测筛选数据失败");
+          toast.error(err instanceof Error ? err.message : "加载观测遥测数据失败");
         }
       } finally {
         if (!signal?.aborted) {
-          setLoadingFiltered(false);
+          setLoadingWindow(false);
         }
       }
     },
-    [hubUrl, range, selectedBotId],
+    [hubUrl, range],
   );
 
   useEffect(() => {
-    if (!isFiltered) {
-      setFilteredOverview(null);
-      setLoadingFiltered(false);
-      return;
-    }
     const ctrl = new AbortController();
-    void loadFilteredOverview(ctrl.signal);
+    setHoveredDay(null);
+    void loadWindowedOverview(ctrl.signal);
     return () => ctrl.abort();
-  }, [isFiltered, loadFilteredOverview]);
+  }, [loadWindowedOverview]);
 
-  const activeOverview = isFiltered ? (filteredOverview ?? overview) : overview;
+  const activeOverview = windowedOverview ?? overview;
 
   async function handleManualRefresh() {
     onRefresh();
-    if (isFiltered) {
-      await loadFilteredOverview();
-    }
+    await loadWindowedOverview();
   }
 
   async function handleReviewDraft(
@@ -347,47 +364,126 @@ export function ObservatoryView({
     }
   }
 
-  const aggregatedTools = useMemo(
-    () => aggregateToolStats(activeOverview?.toolStats),
-    [activeOverview?.toolStats],
-  );
-  const visibleTools = showAllTools ? aggregatedTools : aggregatedTools.slice(0, 10);
-
-  // Outlier-resistant bar scaling: uses max(avgMs) in avg mode (or log scale when skewed >20x) so one outlier never flattens every other bar
-  const barScale = useMemo(() => {
-    const values = aggregatedTools
-      .map((t) => (latencyMode === "avg" ? t.avgDurationMs : t.maxDurationMs))
-      .filter((v) => v > 0)
-      .sort((a, b) => a - b);
-    const maxVal = values.length > 0 ? values[values.length - 1]! : 1;
-    const medianVal = values.length > 0 ? values[Math.floor(values.length / 2)]! : 1;
-    const useLog = values.length >= 3 && maxVal / Math.max(1, medianVal) > 20;
-    const maxLog = Math.log1p(maxVal);
-    return {
-      maxVal,
-      useLog,
-      toPct(ms: number): number {
-        if (!Number.isFinite(ms) || ms <= 0) return 2;
-        const ratio = useLog ? Math.log1p(ms) / Math.max(1e-6, maxLog) : ms / Math.max(1, maxVal);
-        return Math.max(3, Math.min(100, Math.round(ratio * 100)));
-      },
-    };
-  }, [aggregatedTools, latencyMode]);
-
+  // Objective telemetry derived data
+  const totalInput = activeOverview?.tokens.totalInput ?? 0;
+  const totalCached = activeOverview?.tokens.totalCached ?? 0;
+  const totalOutput = activeOverview?.tokens.totalOutput ?? 0;
+  const uncachedInput =
+    typeof activeOverview?.tokens.uncachedInput === "number"
+      ? activeOverview.tokens.uncachedInput
+      : Math.max(0, totalInput - totalCached);
   const safeCacheHitPct = activeOverview
-    ? activeOverview.tokens.cacheHitRatio > 1
-      ? computeCacheHitPercent(activeOverview.tokens.totalInput, activeOverview.tokens.totalCached)
-      : Math.max(0, Math.min(100, Number((activeOverview.tokens.cacheHitRatio * 100).toFixed(1))))
+    ? formatRatioPercent(activeOverview.tokens.cacheHitRatio, totalInput, totalCached)
     : 0;
+
+  const dailyUsage: ObservatoryDailyUsage[] = activeOverview?.dailyUsage ?? [];
+  const byBot: ObservatoryBotUsage[] = activeOverview?.byBot ?? [];
+  const allRecentRuns: ObservatoryRecentRun[] = activeOverview?.recentRuns ?? [];
+  const categoryLatencies: ObservatoryCategoryLatency[] =
+    activeOverview?.toolLatencyByCategory ?? [];
+  const nodeList = activeOverview?.nodes ?? [];
+
+  const maxDayTotal = useMemo(() => {
+    let maxVal = 0;
+    for (const d of dailyUsage) {
+      const val =
+        dailyMode === "net"
+          ? Math.max(0, d.uncachedInput) + Math.max(0, d.output)
+          : Math.max(0, d.cachedInput) + Math.max(0, d.uncachedInput) + Math.max(0, d.output);
+      if (val > maxVal) maxVal = val;
+    }
+    return Math.max(1, maxVal);
+  }, [dailyUsage, dailyMode]);
+
+  const totalBotUncached = useMemo(
+    () => byBot.reduce((acc, b) => acc + Math.max(0, b.uncachedInput), 0),
+    [byBot],
+  );
+  const maxBotUncached = useMemo(
+    () => Math.max(1, ...byBot.map((b) => Math.max(0, b.uncachedInput))),
+    [byBot],
+  );
+
+  // Clear selectedBotId if it disappears across Hub switches (keep if present in bots or runs)
+  const selectedBotName = useMemo(() => {
+    if (!selectedBotId) return null;
+    return (
+      byBot.find((b) => b.botId === selectedBotId)?.name ??
+      botById.get(selectedBotId)?.name ??
+      selectedBotId
+    );
+  }, [selectedBotId, byBot, botById]);
+
+  const filteredRecentRuns = useMemo(
+    () => filterObservatoryRecentRuns(allRecentRuns, { filter: runFilter, botId: selectedBotId }),
+    [allRecentRuns, runFilter, selectedBotId],
+  );
+
+  const totalCategoryCalls = useMemo(
+    () => categoryLatencies.reduce((acc, c) => acc + c.calls, 0),
+    [categoryLatencies],
+  );
+
+  const botsCountByNode = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const b of bots) {
+      map.set(b.defaultNodeId, (map.get(b.defaultNodeId) ?? 0) + 1);
+    }
+    return map;
+  }, [bots]);
+
+  const runningCountByNode = useMemo(() => {
+    const map = new Map<string, number>();
+    if (sessions && sessions.length > 0) {
+      for (const s of sessions) {
+        if (
+          s.status === "running" ||
+          s.status === "checkpointing" ||
+          s.status === "awaiting_approval"
+        ) {
+          map.set(s.nodeId, (map.get(s.nodeId) ?? 0) + 1);
+        }
+      }
+    }
+    return map;
+  }, [sessions]);
+
+  const onlineNodeCount = useMemo(
+    () => nodeList.filter((n) => n.status === "online").length,
+    [nodeList],
+  );
+
+  const activeJobsCount = useMemo(() => {
+    const byState = activeOverview?.jobs.byState ?? {};
+    return (
+      (byState.running ?? 0) +
+      (byState.queued ?? 0) +
+      (byState.waiting_approval ?? 0) +
+      (byState.checkpointing ?? 0)
+    );
+  }, [activeOverview?.jobs.byState]);
 
   const proposedDraftCount = useMemo(
     () => drafts.filter((d) => d.status === "proposed").length,
     [drafts],
   );
 
+  const openRunSession = useCallback(
+    (run: ObservatoryRecentRun) => {
+      const targetId = run.latestSessionId || run.rootSessionId;
+      if (!targetId) return;
+      if (onOpenSessionWithTrace) {
+        onOpenSessionWithTrace(targetId);
+      } else {
+        onOpenSession?.(targetId);
+      }
+    },
+    [onOpenSessionWithTrace, onOpenSession],
+  );
+
   return (
     <div style={{ height: "100%", display: "flex", flexDirection: "column", minWidth: 0 }}>
-      {/* Unified 48px .nous-topbar aligned with sidebar 48px divider (PR-C-1, PR-A-P0-6) */}
+      {/* Unified 48px .nous-topbar with Global Time-Window Selector */}
       <header
         className="nous-topbar"
         {...dragProps}
@@ -399,7 +495,14 @@ export function ObservatoryView({
       >
         <div
           {...dragProps}
-          style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1, height: "100%" }}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            minWidth: 0,
+            flex: 1,
+            height: "100%",
+          }}
         >
           <Activity size={17} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
           <h1
@@ -413,34 +516,47 @@ export function ObservatoryView({
               textOverflow: "ellipsis",
             }}
           >
-            运行观测与调度中心
+            运行观测
           </h1>
           <div {...dragProps} style={{ flex: "1 1 0px", alignSelf: "stretch" }} />
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          <button
-            type="button"
-            className="ui-btn ui-btn-sm"
-            onClick={() => void handleCompactCold()}
-            disabled={compacting}
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+          <div
+            className="nous-segmented"
+            role="radiogroup"
+            aria-label="全局时间窗筛选"
+            data-testid="observatory-range-selector"
           >
-            <Archive size={13} />
-            <span>{compacting ? "压实中..." : "压实 30 天冷数据"}</span>
-          </button>
+            {OBSERVATORY_TIME_RANGES.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                role="radio"
+                aria-checked={range === opt.id}
+                className="nous-segmented-item"
+                data-active={range === opt.id}
+                onClick={() => setRange(opt.id)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
           <button
             type="button"
             className="ui-btn ui-btn-sm"
             onClick={() => void handleManualRefresh()}
-            disabled={loadingFiltered}
+            disabled={loadingWindow}
+            title="刷新观测遥测数据"
           >
-            <RefreshCw size={13} className={loadingFiltered ? "animate-spin" : ""} />
+            <RefreshCw size={13} className={loadingWindow ? "animate-spin" : ""} />
             <span>刷新</span>
           </button>
         </div>
       </header>
 
-      {/* 3 Sub-Tabs Strip: 运行观测 / 全局定时任务 / 知识自进化提案 (PR-C-6) */}
+      {/* 3 Sub-Tabs Strip: 用量与运行 | 定时任务 (N) | 知识提案 (N) */}
       <div
         style={{
           padding: "0 16px",
@@ -458,11 +574,11 @@ export function ObservatoryView({
             <Tabs.List className="nous-scroll-tabs">
               {(
                 [
-                  { id: "metrics", label: "运行观测", icon: Activity, badge: null },
-                  { id: "cron", label: `全局定时任务 (${cronJobs.length})`, icon: Clock, badge: null },
+                  { id: "usage", label: "用量与运行", icon: Activity, badge: null },
+                  { id: "cron", label: `定时任务 (${cronJobs.length})`, icon: Clock, badge: null },
                   {
                     id: "drafts",
-                    label: `知识自进化提案 (${drafts.length})`,
+                    label: `知识提案 (${drafts.length})`,
                     icon: Sparkles,
                     badge: proposedDraftCount > 0 ? `${proposedDraftCount} 待审` : null,
                   },
@@ -494,7 +610,10 @@ export function ObservatoryView({
                     <Icon size={14} />
                     <span>{item.label}</span>
                     {item.badge && (
-                      <span className="ui-badge ui-badge-warn" style={{ padding: "1px 6px", fontSize: 10.5 }}>
+                      <span
+                        className="ui-badge ui-badge-warn"
+                        style={{ padding: "1px 6px", fontSize: 10.5 }}
+                      >
                         {item.badge}
                       </span>
                     )}
@@ -507,123 +626,576 @@ export function ObservatoryView({
       </div>
 
       {/* Sub-Tab Body */}
-      <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "18px 24px 28px" }}>
-        <div style={{ maxWidth: 960, margin: "0 auto", display: "flex", flexDirection: "column", gap: 18 }}>
-          {subTab === "metrics" && (
-            <>
-              {/* Filter Bar: 24h / 7d / 30d / All + Per-Bot Filter */}
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                  flexWrap: "wrap",
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                  <div className="nous-segmented" role="radiogroup" aria-label="时间范围筛选">
-                    {(
-                      [
-                        { id: "24h", label: "24h" },
-                        { id: "7d", label: "7d" },
-                        { id: "30d", label: "30d" },
-                        { id: "all", label: "全部" },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={range === opt.id}
-                        className="nous-segmented-item"
-                        data-active={range === opt.id}
-                        onClick={() => setRange(opt.id)}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-
-                  <select
-                    aria-label="按 Bot 筛选观测数据"
-                    className="ui-select"
-                    style={{ width: 200, minHeight: 34 }}
-                    value={selectedBotId}
-                    onChange={(e) => setSelectedBotId(e.target.value)}
-                  >
-                    <option value="">全部 Bot</option>
-                    {bots.map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                  直读 Hub SQLite · 零外部埋点
-                  {loadingFiltered ? " · 正在更新..." : ""}
-                </span>
-              </div>
-
-              {/* KPI Cards */}
+      <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "18px 20px 28px" }}>
+        <div
+          style={{
+            maxWidth: 1120,
+            margin: "0 auto",
+            display: "flex",
+            flexDirection: "column",
+            gap: 16,
+          }}
+        >
+          {subTab === "usage" && (
+            <div
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 16,
+                opacity: loadingWindow ? 0.78 : 1,
+                transition: "opacity 140ms ease",
+              }}
+            >
+              {/* Module 1 — Row 1 (2-Column): Token 用量与缓存结构 (Left) + 按 Bot 用量分布 (Right) */}
               <div
                 style={{
                   display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))",
-                  gap: 12,
-                  opacity: loadingFiltered ? 0.72 : 1,
-                  transition: "opacity 140ms ease",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 420px), 1fr))",
+                  gap: 14,
+                  alignItems: "stretch",
                 }}
               >
-                {[
-                  {
-                    label: "总输入 Token",
-                    value: formatCompactNumber(activeOverview?.tokens.totalInput ?? 0),
-                    sub: `输出 ${formatCompactNumber(activeOverview?.tokens.totalOutput ?? 0)}`,
-                  },
-                  {
-                    label: "Prompt 缓存命中率",
-                    value: `${safeCacheHitPct}%`,
-                    sub: `缓存读取 ${formatCompactNumber(activeOverview?.tokens.totalCached ?? 0)}`,
-                  },
-                  {
-                    label: "会话 / 任务总数",
-                    value: `${activeOverview?.sessions.total ?? 0} / ${activeOverview?.jobs.total ?? 0}`,
-                    sub: `在线节点 ${activeOverview?.nodes.filter((n) => n.status === "online").length ?? 0}/${activeOverview?.nodes.length ?? 0}`,
-                  },
-                  {
-                    label: "知识提案队列",
-                    value: `${activeOverview?.drafts.proposed ?? 0}`,
-                    sub: `已应用 ${activeOverview?.drafts.applied ?? 0} · 已驳回 ${activeOverview?.drafts.rejected ?? 0}`,
-                  },
-                ].map((kpi) => (
+                {/* Left Card: Token Usage & Cache Structure + Daily Stacked Bar Chart */}
+                <section
+                  style={{
+                    border: "1px solid var(--border-hairline)",
+                    borderRadius: "var(--radius-md)",
+                    padding: 16,
+                    background: "var(--bg-surface)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 14,
+                    minWidth: 0,
+                  }}
+                >
                   <div
-                    key={kpi.label}
                     style={{
-                      border: "1px solid var(--border-hairline)",
-                      borderRadius: "var(--radius-md)",
-                      padding: "14px 16px",
-                      background: "var(--bg-surface)",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      flexWrap: "wrap",
                     }}
                   >
-                    <div style={{ fontSize: 12, color: "var(--text-muted)", fontWeight: 500 }}>{kpi.label}</div>
-                    <div className="mono" style={{ fontSize: 22, fontWeight: 700, marginTop: 4 }}>
-                      {kpi.value}
+                    <h2 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>
+                      Token 用量与缓存结构
+                    </h2>
+                    <div
+                      className="nous-segmented"
+                      role="radiogroup"
+                      aria-label="按天柱状图口径切换"
+                    >
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={dailyMode === "net"}
+                        className="nous-segmented-item"
+                        data-active={dailyMode === "net"}
+                        onClick={() => setDailyMode("net")}
+                      >
+                        净新增 / 输出
+                      </button>
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={dailyMode === "gross"}
+                        className="nous-segmented-item"
+                        data-active={dailyMode === "gross"}
+                        onClick={() => setDailyMode("gross")}
+                      >
+                        含缓存总量
+                      </button>
                     </div>
-                    <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>{kpi.sub}</div>
                   </div>
-                ))}
+
+                  {/* Crisp Headline Metrics Row */}
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(96px, 1fr))",
+                      gap: 10,
+                      padding: "10px 12px",
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--bg-subtle)",
+                      border: "1px solid var(--border-hairline)",
+                    }}
+                  >
+                    {[
+                      {
+                        label: "净新增输入",
+                        value: formatTokenCompact(uncachedInput),
+                        accent: "var(--accent-primary)",
+                      },
+                      {
+                        label: "模型输出",
+                        value: formatTokenCompact(totalOutput),
+                        accent: "var(--accent-teal)",
+                      },
+                      {
+                        label: "缓存命中率",
+                        value: `${safeCacheHitPct}%`,
+                        accent: "var(--text-primary)",
+                      },
+                      {
+                        label: "总输入含缓存",
+                        value: formatTokenCompact(totalInput),
+                        accent: "var(--text-secondary)",
+                      },
+                    ].map((metric) => (
+                      <div key={metric.label} style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", fontWeight: 500 }}>
+                          {metric.label}
+                        </div>
+                        <div
+                          className="mono"
+                          style={{
+                            fontSize: 17,
+                            fontWeight: 700,
+                            marginTop: 2,
+                            color: metric.accent,
+                            fontVariantNumeric: "tabular-nums",
+                          }}
+                        >
+                          {metric.value}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Daily Stacked Bar Chart */}
+                  {dailyUsage.length === 0 ? (
+                    <div
+                      style={{
+                        flex: 1,
+                        minHeight: 148,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        borderRadius: "var(--radius-md)",
+                        background: "var(--bg-subtle)",
+                        border: "1px solid var(--border-hairline)",
+                        fontSize: 12.5,
+                        color: "var(--text-muted)",
+                      }}
+                    >
+                      所选时间窗内暂无按日 Token 用量记录
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                      <div
+                        className="nous-obs-daily-chart"
+                        role="img"
+                        aria-label="按日 Token 堆叠柱状图"
+                        data-testid="observatory-daily-chart"
+                      >
+                        {dailyUsage.map((d) => {
+                          const uncached = Math.max(0, d.uncachedInput);
+                          const cached = Math.max(0, d.cachedInput);
+                          const output = Math.max(0, d.output);
+                          const dayTotal =
+                            dailyMode === "net"
+                              ? uncached + output
+                              : cached + uncached + output;
+                          const totalPct =
+                            dayTotal > 0 ? Math.max(4, Math.round((dayTotal / maxDayTotal) * 100)) : 0;
+                          const outputFlex = output;
+                          const uncachedFlex = uncached;
+                          const cachedFlex = dailyMode === "gross" ? cached : 0;
+                          const isHovered = hoveredDay?.date === d.date;
+                          const tooltip = [
+                            d.date,
+                            `净新增输入: ${formatTokenCompact(uncached)}`,
+                            `缓存读取: ${formatTokenCompact(cached)}`,
+                            `模型输出: ${formatTokenCompact(output)}`,
+                            `步数: ${d.steps} · 会话: ${d.sessions}`,
+                          ].join("\n");
+
+                          return (
+                            <div
+                              key={d.date}
+                              className="nous-obs-daily-col"
+                              tabIndex={0}
+                              title={tooltip}
+                              onMouseEnter={() => setHoveredDay(d)}
+                              onMouseLeave={() => setHoveredDay((cur) => (cur?.date === d.date ? null : cur))}
+                              onFocus={() => setHoveredDay(d)}
+                              onBlur={() => setHoveredDay((cur) => (cur?.date === d.date ? null : cur))}
+                              style={{
+                                outline: "none",
+                                opacity: hoveredDay && !isHovered ? 0.65 : 1,
+                                transition: "opacity 120ms ease",
+                              }}
+                            >
+                              <div
+                                className="nous-obs-daily-stack"
+                                style={{
+                                  justifyContent: "flex-end",
+                                }}
+                              >
+                                {totalPct > 0 && (
+                                  <div
+                                    style={{
+                                      height: `${totalPct}%`,
+                                      width: "100%",
+                                      display: "flex",
+                                      flexDirection: "column",
+                                      gap: 1,
+                                      borderRadius: "var(--radius-sm) var(--radius-sm) 2px 2px",
+                                      overflow: "hidden",
+                                    }}
+                                  >
+                                    {outputFlex > 0 && (
+                                      <div
+                                        style={{
+                                          flex: outputFlex,
+                                          minHeight: 2,
+                                          background: "var(--accent-teal)",
+                                        }}
+                                      />
+                                    )}
+                                    {uncachedFlex > 0 && (
+                                      <div
+                                        style={{
+                                          flex: uncachedFlex,
+                                          minHeight: 2,
+                                          background: "var(--accent-primary)",
+                                        }}
+                                      />
+                                    )}
+                                    {cachedFlex > 0 && (
+                                      <div
+                                        style={{
+                                          flex: cachedFlex,
+                                          minHeight: 2,
+                                          background:
+                                            "color-mix(in srgb, var(--accent-primary) 30%, var(--border-strong))",
+                                        }}
+                                      />
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                              <span className="nous-obs-daily-label">
+                                {formatDayAxisLabel(d.date)}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {/* Legend & Live Hover Inspection Strip */}
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          flexWrap: "wrap",
+                          fontSize: 11.5,
+                          color: "var(--text-muted)",
+                        }}
+                      >
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                            <span
+                              style={{
+                                width: 8,
+                                height: 8,
+                                borderRadius: 2,
+                                background: "var(--accent-primary)",
+                              }}
+                            />
+                            净新增
+                          </span>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                            <span
+                              style={{
+                                width: 8,
+                                height: 8,
+                                borderRadius: 2,
+                                background: "var(--accent-teal)",
+                              }}
+                            />
+                            输出
+                          </span>
+                          {dailyMode === "gross" && (
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                              <span
+                                style={{
+                                  width: 8,
+                                  height: 8,
+                                  borderRadius: 2,
+                                  background:
+                                    "color-mix(in srgb, var(--accent-primary) 30%, var(--border-strong))",
+                                }}
+                              />
+                              缓存读
+                            </span>
+                          )}
+                        </div>
+
+                        <span className="mono" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                          {hoveredDay
+                            ? `${hoveredDay.date} · 净增 ${formatTokenCompact(hoveredDay.uncachedInput)} · 缓存 ${formatTokenCompact(hoveredDay.cachedInput)} · 输出 ${formatTokenCompact(hoveredDay.output)} · ${hoveredDay.steps} 步`
+                            : `共 ${dailyUsage.length} 天 · 缓存读 ${formatTokenCompact(totalCached)}`}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </section>
+
+                {/* Right Card: Per-Bot Usage Distribution (Clean 5-Column Objective Table) */}
+                <section
+                  style={{
+                    border: "1px solid var(--border-hairline)",
+                    borderRadius: "var(--radius-md)",
+                    padding: 16,
+                    background: "var(--bg-surface)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 12,
+                    minWidth: 0,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <h2 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>按 Bot 用量分布</h2>
+                      <span className="ui-badge mono">{byBot.length}</span>
+                    </div>
+                    {selectedBotId ? (
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        onClick={() => setSelectedBotId("")}
+                      >
+                        <X size={11} />
+                        <span>清除 Bot 筛选</span>
+                      </button>
+                    ) : (
+                      <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                        点击行筛选下方运行记录
+                      </span>
+                    )}
+                  </div>
+
+                  {byBot.length === 0 ? (
+                    <div
+                      style={{
+                        flex: 1,
+                        minHeight: 148,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        fontSize: 12.5,
+                        color: "var(--text-muted)",
+                      }}
+                    >
+                      所选时间窗内暂无 Bot 用量记录
+                    </div>
+                  ) : (
+                    <div style={{ overflowX: "auto" }}>
+                      <table
+                        style={{
+                          width: "100%",
+                          borderCollapse: "collapse",
+                          fontSize: 12.5,
+                        }}
+                      >
+                        <thead>
+                          <tr
+                            style={{
+                              borderBottom: "1px solid var(--border-hairline)",
+                              color: "var(--text-muted)",
+                              fontSize: 11,
+                              textAlign: "left",
+                            }}
+                          >
+                            <th style={{ padding: "5px 6px 7px 4px", fontWeight: 600 }}>Bot</th>
+                            <th style={{ padding: "5px 6px 7px", fontWeight: 600, textAlign: "right" }}>
+                              会话
+                            </th>
+                            <th style={{ padding: "5px 8px 7px", fontWeight: 600, minWidth: 116 }}>
+                              净新增
+                            </th>
+                            <th style={{ padding: "5px 6px 7px", fontWeight: 600, textAlign: "right" }}>
+                              输出
+                            </th>
+                            <th style={{ padding: "5px 4px 7px 6px", fontWeight: 600, textAlign: "right" }}>
+                              缓存率
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {byBot.map((b) => {
+                            const isSelected = selectedBotId === b.botId;
+                            const barPct = Math.max(
+                              b.uncachedInput > 0 ? 4 : 0,
+                              Math.round((Math.max(0, b.uncachedInput) / maxBotUncached) * 100),
+                            );
+                            const sharePct =
+                              totalBotUncached > 0
+                                ? Math.round((Math.max(0, b.uncachedInput) / totalBotUncached) * 100)
+                                : 0;
+                            const cachePct = formatRatioPercent(
+                              b.cacheHitRatio,
+                              b.grossInput,
+                              b.cachedInput,
+                            );
+
+                            return (
+                              <tr
+                                key={b.botId}
+                                data-testid="observatory-bot-row"
+                                data-selected={isSelected}
+                                tabIndex={0}
+                                role="button"
+                                aria-pressed={isSelected}
+                                onClick={() =>
+                                  setSelectedBotId((cur) => (cur === b.botId ? "" : b.botId))
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    setSelectedBotId((cur) => (cur === b.botId ? "" : b.botId));
+                                  }
+                                }}
+                                style={{
+                                  borderBottom: "1px solid var(--border-hairline)",
+                                  cursor: "pointer",
+                                  background: isSelected ? "var(--bg-active)" : "transparent",
+                                  transition: "background-color 120ms ease",
+                                }}
+                                title={`点击${isSelected ? "取消" : ""}按 ${b.name} 筛选运行记录 · 占净新增 ${sharePct}%`}
+                              >
+                                <td
+                                  style={{
+                                    padding: "7px 6px 7px 4px",
+                                    fontWeight: isSelected ? 650 : 500,
+                                    color: isSelected
+                                      ? "var(--accent-primary)"
+                                      : "var(--text-primary)",
+                                    maxWidth: 132,
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {b.name}
+                                </td>
+                                <td
+                                  className="mono"
+                                  style={{
+                                    padding: "7px 6px",
+                                    textAlign: "right",
+                                    color: "var(--text-secondary)",
+                                    fontVariantNumeric: "tabular-nums",
+                                  }}
+                                >
+                                  {b.sessionCount}
+                                </td>
+                                <td style={{ padding: "7px 8px" }}>
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      flexDirection: "column",
+                                      gap: 3,
+                                    }}
+                                  >
+                                    <div
+                                      style={{
+                                        display: "flex",
+                                        alignItems: "baseline",
+                                        justifyContent: "space-between",
+                                        gap: 6,
+                                      }}
+                                    >
+                                      <span
+                                        className="mono"
+                                        style={{
+                                          fontWeight: 600,
+                                          color: "var(--text-primary)",
+                                          fontVariantNumeric: "tabular-nums",
+                                        }}
+                                      >
+                                        {formatTokenCompact(b.uncachedInput)}
+                                      </span>
+                                      <span
+                                        className="mono"
+                                        style={{ fontSize: 10.5, color: "var(--text-muted)" }}
+                                      >
+                                        {sharePct}%
+                                      </span>
+                                    </div>
+                                    <div
+                                      style={{
+                                        height: 4,
+                                        width: "100%",
+                                        borderRadius: 999,
+                                        background: "var(--bg-subtle)",
+                                        overflow: "hidden",
+                                      }}
+                                    >
+                                      <div
+                                        style={{
+                                          height: "100%",
+                                          width: `${barPct}%`,
+                                          borderRadius: 999,
+                                          background: "var(--accent-primary)",
+                                        }}
+                                      />
+                                    </div>
+                                  </div>
+                                </td>
+                                <td
+                                  className="mono"
+                                  style={{
+                                    padding: "7px 6px",
+                                    textAlign: "right",
+                                    color: "var(--text-secondary)",
+                                    fontVariantNumeric: "tabular-nums",
+                                  }}
+                                >
+                                  {formatTokenCompact(b.output)}
+                                </td>
+                                <td
+                                  className="mono"
+                                  style={{
+                                    padding: "7px 4px 7px 6px",
+                                    textAlign: "right",
+                                    color: "var(--text-secondary)",
+                                    fontVariantNumeric: "tabular-nums",
+                                  }}
+                                >
+                                  {cachePct}%
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
               </div>
 
-              {/* Canonical Aggregated Tool Latency Chart (Top 10 + Expand All, 平均 / 峰值 segmented, outlier-safe bars, 2-row responsive) */}
+              {/* Module 2 — Row 2 (Full Width): 最近任务运行记录 (Recent Runs) */}
               <section
                 style={{
                   border: "1px solid var(--border-hairline)",
                   borderRadius: "var(--radius-md)",
                   padding: 16,
                   background: "var(--bg-surface)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
                 }}
               >
                 <div
@@ -633,187 +1205,514 @@ export function ObservatoryView({
                     justifyContent: "space-between",
                     gap: 10,
                     flexWrap: "wrap",
-                    marginBottom: 14,
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <h2 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>
-                      工具调用耗时分布 ({aggregatedTools.length})
-                    </h2>
-                    {barScale.useLog && (
-                      <span
-                        className="ui-badge"
-                        title="检测到长尾极值（最大/中位数 > 20×），柱条已自动启用对数刻度以保持短耗时工具清晰可辨"
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <h2 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>最近任务运行记录</h2>
+                    <span className="ui-badge mono">
+                      {filteredRecentRuns.length}
+                      {filteredRecentRuns.length !== allRecentRuns.length
+                        ? ` / ${allRecentRuns.length}`
+                        : ""}
+                    </span>
+                    {selectedBotId && selectedBotName && (
+                      <button
+                        type="button"
+                        className="ui-badge ui-badge-accent"
+                        onClick={() => setSelectedBotId("")}
+                        style={{
+                          cursor: "pointer",
+                          border: "none",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                        }}
+                        title="点击清除 Bot 筛选"
                       >
-                        对数刻度
-                      </span>
+                        <Bot size={11} />
+                        <span>{selectedBotName}</span>
+                        <X size={10} />
+                      </button>
                     )}
                   </div>
 
-                  <div className="nous-segmented" role="radiogroup" aria-label="工具耗时展示维度">
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={latencyMode === "avg"}
-                      className="nous-segmented-item"
-                      data-active={latencyMode === "avg"}
-                      onClick={() => setLatencyMode("avg")}
-                    >
-                      平均
-                    </button>
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={latencyMode === "max"}
-                      className="nous-segmented-item"
-                      data-active={latencyMode === "max"}
-                      onClick={() => setLatencyMode("max")}
-                    >
-                      峰值
-                    </button>
+                  <div
+                    className="nous-segmented"
+                    role="radiogroup"
+                    aria-label="运行记录客观筛选"
+                    data-testid="observatory-run-filters"
+                  >
+                    {OBSERVATORY_RECENT_RUN_FILTERS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={runFilter === opt.id}
+                        className="nous-segmented-item"
+                        data-active={runFilter === opt.id}
+                        onClick={() => setRunFilter(opt.id)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
                   </div>
                 </div>
 
-                {aggregatedTools.length === 0 ? (
-                  <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
-                    当前筛选范围内尚无工具调用耗时记录。
+                {filteredRecentRuns.length === 0 ? (
+                  <div style={{ fontSize: 12.5, color: "var(--text-muted)", padding: "12px 2px" }}>
+                    当前筛选条件下暂无任务运行记录。
                   </div>
                 ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 13 }}>
-                    {visibleTools.map((t) => {
-                      const primaryMs = latencyMode === "avg" ? t.avgDurationMs : t.maxDurationMs;
-                      const primaryPct = barScale.toPct(primaryMs);
-                      const avgHuman = formatDurationHuman(t.avgDurationMs);
-                      const maxHuman = formatDurationHuman(t.maxDurationMs);
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    {filteredRecentRuns.map((run) => {
+                      const statusInfo = getRunStatusDisplay(run);
+                      const cleanTitle =
+                        sanitizeSessionTitle(run.title ?? "", 96) ||
+                        run.rootSessionId.slice(0, 14);
+                      const rolloverBadge = formatRolloverBadge(run.rolloverCount);
+                      const cachePct = formatRatioPercent(
+                        run.cacheHitRatio,
+                        run.uncachedInput + run.cachedInput,
+                        run.cachedInput,
+                      );
+                      const botNamesTooltip = run.bots.map((b) => b.name).join(" · ");
 
                       return (
-                        <div
-                          key={t.key}
-                          data-testid="observatory-tool-row"
-                          style={{ display: "flex", flexDirection: "column", gap: 5 }}
+                        <button
+                          key={run.rootSessionId}
+                          type="button"
+                          data-testid="observatory-recent-run-row"
+                          onClick={() => openRunSession(run)}
+                          style={{
+                            width: "100%",
+                            border: "1px solid var(--border-hairline)",
+                            borderRadius: "var(--radius-sm)",
+                            background: "transparent",
+                            padding: "9px 11px",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: "6px 14px",
+                            flexWrap: "wrap",
+                            cursor: "pointer",
+                            textAlign: "left",
+                            color: "var(--text-primary)",
+                            transition: "background-color 120ms ease, border-color 120ms ease",
+                          }}
+                          title={`打开会话并展开「委派协作」追踪 · ${botNamesTooltip}`}
                         >
-                          {/* Responsive 2-row header: wraps cleanly on 390px mobile so tool name NEVER squishes */}
                           <div
                             style={{
                               display: "flex",
                               alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: "4px 10px",
-                              flexWrap: "wrap",
+                              gap: 8,
                               minWidth: 0,
+                              flex: "1 1 260px",
                             }}
                           >
-                            <div
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 6,
-                                minWidth: 0,
-                                flex: "1 1 180px",
-                              }}
-                            >
-                              <span
-                                className="mono"
-                                title={t.label}
-                                style={{
-                                  fontSize: 12.5,
-                                  fontWeight: 600,
-                                  color: "var(--text-primary)",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
-                                }}
-                              >
-                                {t.label}
-                              </span>
-                            </div>
-
                             <span
-                              className="mono"
+                              className={`status-dot ${statusInfo.dotClass}`}
+                              style={{ flexShrink: 0 }}
+                              title={statusInfo.label}
+                            />
+                            <span
                               style={{
-                                fontSize: 11.5,
-                                color: "var(--text-secondary)",
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 6,
-                                flexWrap: "wrap",
-                                flexShrink: 0,
+                                fontSize: 13,
+                                fontWeight: 550,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                                minWidth: 0,
                               }}
                             >
-                              <span
-                                style={{
-                                  fontWeight: latencyMode === "avg" ? 650 : 400,
-                                  color: latencyMode === "avg" ? "var(--text-primary)" : "var(--text-secondary)",
-                                }}
-                              >
-                                avg {avgHuman}
-                              </span>
-                              <span style={{ color: "var(--text-faint)" }}>·</span>
-                              <span
-                                style={{
-                                  fontWeight: latencyMode === "max" ? 650 : 400,
-                                  color: latencyMode === "max" ? "var(--text-primary)" : "var(--text-secondary)",
-                                }}
-                              >
-                                max {maxHuman}
-                              </span>
-                              <span style={{ color: "var(--text-faint)" }}>·</span>
-                              <span>{t.calls}x</span>
-                              {t.errors > 0 && (
-                                <span className="ui-badge ui-badge-danger" style={{ padding: "1px 6px" }}>
-                                  {t.errors} err
-                                </span>
-                              )}
+                              {cleanTitle}
                             </span>
+                            {statusInfo.abnormalPill && (
+                              <span
+                                className={`ui-badge mono ${statusInfo.abnormalBadgeClass}`}
+                                style={{ padding: "0 5px", fontSize: 10.5, flexShrink: 0 }}
+                              >
+                                {statusInfo.abnormalPill}
+                              </span>
+                            )}
                           </div>
 
-                          {/* Full-width responsive SVG bar */}
-                          <svg
-                            width="100%"
-                            height="10"
-                            role="img"
-                            aria-label={`${t.label} avg ${avgHuman} max ${maxHuman}`}
-                            style={{ display: "block", width: "100%" }}
+                          <div
+                            className="mono"
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 12,
+                              flexWrap: "wrap",
+                              fontSize: 11.5,
+                              color: "var(--text-secondary)",
+                              fontVariantNumeric: "tabular-nums",
+                              flexShrink: 0,
+                            }}
                           >
-                            <rect x="0" y="0" width="100%" height="10" rx="4" fill="var(--bg-subtle)" />
-                            <rect
-                              x="0"
-                              y="0"
-                              width={`${primaryPct}%`}
-                              height="10"
-                              rx="4"
-                              fill={latencyMode === "avg" ? "var(--accent-primary)" : "var(--accent-teal)"}
-                            />
-                          </svg>
-                        </div>
+                            <span title={botNamesTooltip}>
+                              {run.bots.length} Bot · {run.sessionCount} 会话
+                            </span>
+                            <span>{run.stepCount} 步</span>
+                            <span title={`净新增 ${formatTokenCompact(run.uncachedInput)} · 缓存命中 ${cachePct}% · 输出 ${formatTokenCompact(run.output)}`}>
+                              {formatTokenCompact(run.uncachedInput)}
+                              <span style={{ color: "var(--text-muted)" }}> ({cachePct}%)</span>
+                            </span>
+                            <span
+                              style={{
+                                minWidth: 32,
+                                textAlign: "center",
+                                color: rolloverBadge ? "var(--text-primary)" : "var(--text-faint)",
+                              }}
+                              title={
+                                run.rolloverCount > 0
+                                  ? `任务树内共发生 ${run.rolloverCount} 次滚新`
+                                  : "无滚新"
+                              }
+                            >
+                              {rolloverBadge ? (
+                                <span
+                                  className="ui-badge mono"
+                                  style={{ padding: "0 5px", fontSize: 10.5 }}
+                                >
+                                  {rolloverBadge}
+                                </span>
+                              ) : (
+                                "—"
+                              )}
+                            </span>
+                            <span
+                              style={{
+                                minWidth: 58,
+                                textAlign: "right",
+                                color: "var(--text-muted)",
+                              }}
+                              title={new Date(run.startedAt).toLocaleString()}
+                            >
+                              {formatRelativeTime(run.startedAt)}
+                            </span>
+                            <ArrowUpRight size={13} color="var(--text-faint)" />
+                          </div>
+                        </button>
                       );
                     })}
-
-                    {aggregatedTools.length > 10 && (
-                      <div style={{ display: "flex", justifyContent: "center", paddingTop: 4 }}>
-                        <button
-                          type="button"
-                          className="ui-btn ui-btn-ghost ui-btn-sm"
-                          onClick={() => setShowAllTools((v) => !v)}
-                        >
-                          {showAllTools ? (
-                            <>
-                              <ChevronUp size={13} />
-                              <span>收起（仅显示 Top 10）</span>
-                            </>
-                          ) : (
-                            <>
-                              <ChevronDown size={13} />
-                              <span>展开全部 ({aggregatedTools.length} 项)</span>
-                            </>
-                          )}
-                        </button>
-                      </div>
-                    )}
                   </div>
                 )}
               </section>
-            </>
+
+              {/* Module 3 — Row 3 (2-Column): 协议层通用工具类别延迟 (Left) + 节点与存储状态 (Right) */}
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 420px), 1fr))",
+                  gap: 14,
+                  alignItems: "stretch",
+                }}
+              >
+                {/* Left Card: Generic Protocol-Layer Tool Category Latency */}
+                <section
+                  style={{
+                    border: "1px solid var(--border-hairline)",
+                    borderRadius: "var(--radius-md)",
+                    padding: 16,
+                    background: "var(--bg-surface)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 12,
+                    minWidth: 0,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
+                  >
+                    <h2 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>
+                      协议层通用工具类别延迟
+                    </h2>
+                    <span className="ui-badge mono">{totalCategoryCalls} 次</span>
+                  </div>
+
+                  {categoryLatencies.length === 0 ? (
+                    <div
+                      style={{
+                        flex: 1,
+                        minHeight: 120,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        fontSize: 12.5,
+                        color: "var(--text-muted)",
+                      }}
+                    >
+                      所选时间窗内暂无工具类别延迟记录
+                    </div>
+                  ) : (
+                    <div style={{ overflowX: "auto" }}>
+                      <table
+                        style={{
+                          width: "100%",
+                          borderCollapse: "collapse",
+                          fontSize: 12.5,
+                        }}
+                      >
+                        <thead>
+                          <tr
+                            style={{
+                              borderBottom: "1px solid var(--border-hairline)",
+                              color: "var(--text-muted)",
+                              fontSize: 11,
+                              textAlign: "left",
+                            }}
+                          >
+                            <th style={{ padding: "5px 6px 7px 4px", fontWeight: 600 }}>类别</th>
+                            <th style={{ padding: "5px 6px 7px", fontWeight: 600, textAlign: "right" }}>
+                              调用数
+                            </th>
+                            <th style={{ padding: "5px 6px 7px", fontWeight: 600, textAlign: "right" }}>
+                              P50
+                            </th>
+                            <th style={{ padding: "5px 6px 7px", fontWeight: 600, textAlign: "right" }}>
+                              P95
+                            </th>
+                            <th style={{ padding: "5px 4px 7px 6px", fontWeight: 600, textAlign: "right" }}>
+                              错误率
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {categoryLatencies.map((item) => {
+                            const meta =
+                              OBSERVATORY_CATEGORY_META[item.category] ??
+                              OBSERVATORY_CATEGORY_META.other;
+                            const hasErrors = item.errorRate > 0;
+                            return (
+                              <tr
+                                key={item.category}
+                                data-testid="observatory-category-row"
+                                style={{ borderBottom: "1px solid var(--border-hairline)" }}
+                              >
+                                <td style={{ padding: "7px 6px 7px 4px" }}>
+                                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                                    <span
+                                      className={`ui-badge mono ${meta.isWait ? "ui-badge-warn" : ""}`}
+                                      style={{ padding: "0 5px", fontSize: 10.5 }}
+                                    >
+                                      {meta.code}
+                                    </span>
+                                    <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                                      {meta.label}
+                                    </span>
+                                  </div>
+                                </td>
+                                <td
+                                  className="mono"
+                                  style={{
+                                    padding: "7px 6px",
+                                    textAlign: "right",
+                                    fontVariantNumeric: "tabular-nums",
+                                  }}
+                                >
+                                  {item.calls}
+                                </td>
+                                <td
+                                  className="mono"
+                                  style={{
+                                    padding: "7px 6px",
+                                    textAlign: "right",
+                                    color: "var(--text-primary)",
+                                    fontVariantNumeric: "tabular-nums",
+                                  }}
+                                >
+                                  {formatDurationHuman(item.p50Ms)}
+                                </td>
+                                <td
+                                  className="mono"
+                                  style={{
+                                    padding: "7px 6px",
+                                    textAlign: "right",
+                                    color: "var(--text-secondary)",
+                                    fontVariantNumeric: "tabular-nums",
+                                  }}
+                                >
+                                  {formatDurationHuman(item.p95Ms)}
+                                </td>
+                                <td
+                                  className="mono"
+                                  style={{
+                                    padding: "7px 4px 7px 6px",
+                                    textAlign: "right",
+                                    color: hasErrors
+                                      ? "var(--status-danger)"
+                                      : "var(--text-muted)",
+                                    fontWeight: hasErrors ? 600 : 400,
+                                    fontVariantNumeric: "tabular-nums",
+                                  }}
+                                >
+                                  {formatErrorRate(item.errorRate)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+
+                {/* Right Card: Node Health, Workload & SQLite Storage Compaction */}
+                <section
+                  style={{
+                    border: "1px solid var(--border-hairline)",
+                    borderRadius: "var(--radius-md)",
+                    padding: 16,
+                    background: "var(--bg-surface)",
+                    display: "flex",
+                    flexDirection: "column",
+                    justifyContent: "space-between",
+                    gap: 14,
+                    minWidth: 0,
+                  }}
+                >
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                      }}
+                    >
+                      <h2 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>节点与存储状态</h2>
+                      <span
+                        className={`ui-badge mono ${onlineNodeCount > 0 ? "ui-badge-ok" : ""}`}
+                      >
+                        {onlineNodeCount}/{nodeList.length} 在线
+                      </span>
+                    </div>
+
+                    {nodeList.length === 0 ? (
+                      <div style={{ fontSize: 12.5, color: "var(--text-muted)", padding: "8px 0" }}>
+                        暂无已注册节点。
+                      </div>
+                    ) : (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        {nodeList.map((n) => {
+                          const isOnline = n.status === "online";
+                          const mountedBots = botsCountByNode.get(n.id) ?? 0;
+                          const runningHere = runningCountByNode.get(n.id) ?? 0;
+                          return (
+                            <div
+                              key={n.id}
+                              data-testid="observatory-node-row"
+                              style={{
+                                border: "1px solid var(--border-hairline)",
+                                borderRadius: "var(--radius-sm)",
+                                padding: "8px 10px",
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 10,
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 8,
+                                  minWidth: 0,
+                                }}
+                              >
+                                <span
+                                  className={`status-dot ${isOnline ? "online" : "offline"}`}
+                                  title={isOnline ? "在线" : "离线"}
+                                />
+                                <Server size={13} color="var(--text-muted)" />
+                                <div style={{ minWidth: 0 }}>
+                                  <div
+                                    style={{
+                                      fontSize: 12.5,
+                                      fontWeight: 600,
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {n.name}
+                                  </div>
+                                  <div
+                                    className="mono"
+                                    style={{ fontSize: 11, color: "var(--text-muted)" }}
+                                  >
+                                    {formatPlatformShort(n.platform)} · {n.arch} · 心跳{" "}
+                                    {n.lastHeartbeat ? formatRelativeTime(n.lastHeartbeat) : "未知"}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div
+                                className="mono"
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  fontSize: 11,
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <span className="ui-badge">{mountedBots} Bot</span>
+                                <span
+                                  className={`ui-badge ${runningHere > 0 ? "ui-badge-accent" : ""}`}
+                                >
+                                  {runningHere} 运行中
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Bottom SQLite Summary + Cold Data Compaction */}
+                  <div
+                    style={{
+                      borderTop: "1px solid var(--border-hairline)",
+                      paddingTop: 12,
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                      <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)" }}>
+                        Hub SQLite 存储汇总
+                      </div>
+                      <div className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                        {activeOverview?.sessions.total ?? 0} 会话 · {activeOverview?.jobs.total ?? 0} 任务 ·{" "}
+                        {activeJobsCount} 运行中 · {proposedDraftCount} 待审提案
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-sm"
+                      onClick={() => void handleCompactCold()}
+                      disabled={compacting}
+                    >
+                      <Archive size={13} />
+                      <span>{compacting ? "压实中..." : "压实 30 天冷数据"}</span>
+                    </button>
+                  </div>
+                </section>
+              </div>
+            </div>
           )}
 
           {subTab === "cron" && (
@@ -830,7 +1729,9 @@ export function ObservatoryView({
             >
               <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
                 <Clock size={15} color="var(--accent-primary)" />
-                <h2 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>全局定时任务 ({cronJobs.length})</h2>
+                <h2 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>
+                  定时任务 ({cronJobs.length})
+                </h2>
               </div>
               {cronJobs.length === 0 ? (
                 <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
@@ -864,10 +1765,19 @@ export function ObservatoryView({
                         }}
                       >
                         <div style={{ minWidth: 0, flex: "1 1 240px" }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 7,
+                              flexWrap: "wrap",
+                            }}
+                          >
                             <strong style={{ fontSize: 13 }}>{job.name}</strong>
                             {job.botId && (
-                              <span className="ui-badge">{botById.get(job.botId)?.name ?? job.botId}</span>
+                              <span className="ui-badge">
+                                {botById.get(job.botId)?.name ?? job.botId}
+                              </span>
                             )}
                             <span className="ui-badge ui-badge-accent">
                               {describeCronExpression(job.cronExpr)}
@@ -887,7 +1797,9 @@ export function ObservatoryView({
                             </span>
                           </div>
                           <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 3 }}>
-                            {job.lastRunAt ? `上次执行：${formatRelativeTime(job.lastRunAt)}` : "尚未执行"}
+                            {job.lastRunAt
+                              ? `上次执行：${formatRelativeTime(job.lastRunAt)}`
+                              : "尚未执行"}
                           </div>
                         </div>
 
@@ -902,7 +1814,11 @@ export function ObservatoryView({
                             <Rocket size={11} />
                             <span>{runningCronId === job.id ? "触发中..." : "试跑"}</span>
                           </button>
-                          <button type="button" className="ui-btn ui-btn-xs" onClick={() => void handleToggleCron(job)}>
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn-xs"
+                            onClick={() => void handleToggleCron(job)}
+                          >
                             {job.enabled ? <Pause size={11} /> : <Play size={11} />}
                             <span>{job.enabled ? "暂停" : "启用"}</span>
                           </button>
@@ -940,7 +1856,10 @@ export function ObservatoryView({
                               className="ui-btn ui-btn-ghost ui-btn-xs"
                               style={{ height: 20, padding: "0 4px", marginTop: 2 }}
                               onClick={() =>
-                                setExpandedCronPrompts((prev) => ({ ...prev, [job.id]: !prev[job.id] }))
+                                setExpandedCronPrompts((prev) => ({
+                                  ...prev,
+                                  [job.id]: !prev[job.id],
+                                }))
                               }
                             >
                               {expanded ? "收起" : "展开完整指令"}
@@ -970,12 +1889,16 @@ export function ObservatoryView({
               <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
                 <Sparkles size={15} color="var(--accent-primary)" />
                 <h2 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>
-                  知识自进化提案记录 ({drafts.length})
+                  知识提案 ({drafts.length})
                 </h2>
               </div>
               {drafts.length === 0 ? (
                 <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
-                  暂无提案。Agent 解决复杂问题输出 <code className="mono" style={{ fontSize: 12 }}>## Friction</code> 后将自动蒸馏至此。
+                  暂无提案。Agent 解决复杂问题输出{" "}
+                  <code className="mono" style={{ fontSize: 12 }}>
+                    ## Friction
+                  </code>{" "}
+                  后将自动蒸馏至此。
                 </div>
               ) : (
                 drafts.map((d) => {
@@ -999,8 +1922,23 @@ export function ObservatoryView({
                         gap: 10,
                       }}
                     >
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 8,
+                            flexWrap: "wrap",
+                          }}
+                        >
                           <strong style={{ fontSize: 13.5 }}>{d.title}</strong>
                           <span className="ui-badge">{d.kind}</span>
                           {sourceBotLabel && (
@@ -1009,7 +1947,13 @@ export function ObservatoryView({
                             </span>
                           )}
                           <span
-                            className={`ui-badge ${d.status === "applied" ? "ui-badge-ok" : d.status === "proposed" ? "ui-badge-warn" : ""}`}
+                            className={`ui-badge ${
+                              d.status === "applied"
+                                ? "ui-badge-ok"
+                                : d.status === "proposed"
+                                  ? "ui-badge-warn"
+                                  : ""
+                            }`}
                           >
                             {d.status}
                           </span>
@@ -1070,7 +2014,11 @@ export function ObservatoryView({
                           border: "1px solid var(--border-hairline)",
                         }}
                       >
-                        <MarkdownRenderer content={d.contentMd} eventId={`obs_draft_${d.id}`} theme={theme} />
+                        <MarkdownRenderer
+                          content={d.contentMd}
+                          eventId={`obs_draft_${d.id}`}
+                          theme={theme}
+                        />
                       </div>
                     </div>
                   );

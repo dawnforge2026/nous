@@ -2,6 +2,7 @@ import type { CanonicalTurnEvent, EphemeralDeltaEvent } from "@nous/protocol";
 
 export interface LiveDeltaBroadcast {
   sessionId: string;
+  rootSessionId?: string;
   runId: string;
   generation: number;
   delta: EphemeralDeltaEvent;
@@ -23,7 +24,7 @@ export type DeltaListener = (msg: LiveDeltaBroadcast) => void;
 export type DurableListener = (msg: DurableEventBroadcast) => void;
 
 /**
- * In-memory EventBus for hot streaming deltas (never persisted per-chunk to SQLite)
+ * In-memory EventBus for hot streaming deltas & live step_usage (never persisted per-chunk to SQLite)
  * and post-commit durable event notifications.
  */
 export class CoreEventBus {
@@ -65,6 +66,10 @@ export class CoreEventBus {
   }
 
   public static isEphemeralDelta(event: CanonicalTurnEvent): event is EphemeralDeltaEvent {
-    return event.type === "text_delta" || event.type === "thinking_delta";
+    return (
+      event.type === "text_delta" ||
+      event.type === "thinking_delta" ||
+      event.type === "step_usage"
+    );
   }
 }

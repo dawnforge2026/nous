@@ -50,6 +50,7 @@ describe("@nous/cli", () => {
       "knowledge",
       "drafts",
       "cron",
+      "traces",
       "observatory",
       "timemachine",
       "worktree",
@@ -1345,11 +1346,18 @@ describe("@nous/cli", () => {
       expect(CLI_VERSION).toBe("0.7.2");
       expect(CLI_SKILLS_MANUAL).toContain("nous nodes delete");
       expect(CLI_SKILLS_MANUAL).toContain("nous workstreams bind");
-      expect(CLI_SKILLS_MANUAL).toContain("nous observatory [--range 24h|7d|30d]");
+      expect(CLI_SKILLS_MANUAL).toContain("nous workstreams trace");
+      expect(CLI_SKILLS_MANUAL).toContain("nous traces get");
+      expect(CLI_SKILLS_MANUAL).toContain("nous session rollover-chain");
+      expect(CLI_SKILLS_MANUAL).toContain("nous observatory [--range today|24h|7d|30d|all]");
       const opsRef = readBundledSkill("nous/ops");
       expect(opsRef?.markdown).toContain("nous nodes delete");
       expect(opsRef?.markdown).toContain("nous workstreams bind");
+      expect(opsRef?.markdown).toContain("nous workstreams trace");
+      expect(opsRef?.markdown).toContain("nous traces get");
+      expect(opsRef?.markdown).toContain("nous session rollover-chain");
       expect(opsRef?.markdown).toContain("nous observatory --range 7d");
+      expect(opsRef?.markdown).toContain("today|24h|7d|30d|all");
 
       started.hub.orchestrator.upsertNode({
         id: "node-v072-main",
@@ -1518,6 +1526,79 @@ describe("@nous/cli", () => {
       expect(deletedNode.deleted).toBe(true);
       expect(deletedNode.nodeId).toBe("node-v072-stale");
       expect(deletedNode.deletedSessionIds).toContain(staleSess.id);
+
+      // 6. Wave 2a CLI commands: traces get, workstreams trace, session rollover-chain, observatory --range today|all
+      const traceOut = await runCliJson<{
+        rootSessionId: string;
+        summary: { sessionCount: number; botCount: number };
+      }>(["traces", "get", parentSess.id]);
+      expect(traceOut.rootSessionId).toBe(parentSess.id);
+      expect(traceOut.summary.sessionCount).toBeGreaterThanOrEqual(2);
+      expect(traceOut.summary.botCount).toBe(1);
+
+      const wsTraceOut = await runCliJson<{
+        workstreamId: string;
+        summary: { sessionCount: number };
+      }>(["workstreams", "trace", createdWs.workstream.id]);
+      expect(wsTraceOut.workstreamId).toBe(createdWs.workstream.id);
+      expect(wsTraceOut.summary.sessionCount).toBeGreaterThanOrEqual(2);
+
+      // Trigger a rollover on parentSess so rollover-chain returns 2 generations
+      started.hub.coreDb.db
+        .prepare("UPDATE sessions SET peak_context_tokens = 250000 WHERE id = ?")
+        .run(parentSess.id);
+      const rolledCli = await runCliJson<{
+        sessionId: string;
+        rolledOverFrom?: string;
+        rolloverReason?: string;
+        continuityBrief?: string;
+      }>([
+        "session",
+        "send",
+        "--session",
+        parentSess.id,
+        "--cwd",
+        baseDir,
+        "--prompt",
+        "Continue on next generation",
+        "--request-id",
+        "req-cli-rollover-chain-1",
+      ]);
+      expect(rolledCli.rolledOverFrom).toBe(parentSess.id);
+      expect(rolledCli.rolloverReason).toBeTruthy();
+      expect(rolledCli.continuityBrief).toBeTruthy();
+
+      const chainOut = await runCliJson<{
+        logicalLaneId: string;
+        latestSessionId: string;
+        rolloverCount: number;
+        generations: Array<{ sessionId: string; generationIndex: number }>;
+      }>(["session", "rollover-chain", rolledCli.sessionId]);
+      expect(chainOut.logicalLaneId).toBe(parentSess.id);
+      expect(chainOut.latestSessionId).toBe(rolledCli.sessionId);
+      expect(chainOut.rolloverCount).toBe(1);
+      expect(chainOut.generations).toHaveLength(2);
+
+      const obsToday = await runCliJson<{
+        filters?: { range?: string };
+        dailyUsage: unknown[];
+        byBot: unknown[];
+        recentRuns: unknown[];
+        toolLatencyByCategory: unknown[];
+      }>(["observatory", "--range", "today"]);
+      expect(obsToday.filters?.range).toBe("today");
+      expect(Array.isArray(obsToday.dailyUsage)).toBe(true);
+      expect(Array.isArray(obsToday.byBot)).toBe(true);
+      expect(Array.isArray(obsToday.recentRuns)).toBe(true);
+      expect(Array.isArray(obsToday.toolLatencyByCategory)).toBe(true);
+
+      const obsAll = await runCliJson<{ filters?: { range?: string } }>([
+        "observatory",
+        "status",
+        "--range",
+        "all",
+      ]);
+      expect(obsAll.filters?.range).toBe("all");
     } finally {
       await started.hub.stop();
     }

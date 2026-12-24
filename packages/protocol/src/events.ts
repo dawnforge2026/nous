@@ -4,16 +4,58 @@ import {
   EffortLevelSchema,
   PlanEntrySchema,
   SessionPlanSourceSchema,
+  ToolCategorySchema,
 } from "./common.js";
 
 /**
- * Ephemeral high-frequency streaming deltas (EventBus / WS only — NEVER persisted per-chunk in SQLite).
+ * Ephemeral live mid-turn step usage update (EventBus / WS only — NEVER persisted per-step in SQLite).
+ */
+export const StepUsageEventSchema = z.object({
+  type: z.literal("step_usage"),
+  /** Cumulative or incremental gross input tokens (inclusive of cachedTokens). */
+  inputTokens: z.number().int().nonnegative(),
+  cachedTokens: z.number().int().nonnegative(),
+  uncachedInputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  /** Single-call context window occupancy for the latest model step. */
+  currentContextTokens: z.number().int().nonnegative(),
+  turnIndex: z.number().int().nonnegative().optional(),
+  stepIndex: z.number().int().nonnegative().optional(),
+});
+export type StepUsageEvent = z.infer<typeof StepUsageEventSchema>;
+
+/**
+ * Ephemeral high-frequency streaming deltas & live step usage (EventBus / WS only — NEVER persisted per-chunk in SQLite).
  */
 export const EphemeralDeltaEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("text_delta"), text: z.string() }),
   z.object({ type: z.literal("thinking_delta"), text: z.string() }),
+  StepUsageEventSchema,
 ]);
 export type EphemeralDeltaEvent = z.infer<typeof EphemeralDeltaEventSchema>;
+
+export const ToolCallEventSchema = z.object({
+  type: z.literal("tool_start"),
+  callId: z.string().min(1),
+  name: z.string().min(1),
+  input: z.unknown(),
+  toolCategory: ToolCategorySchema.optional(),
+  delegatedSessionId: z.string().min(1).optional(),
+  batchId: z.string().min(1).optional(),
+});
+export type ToolCallEvent = z.infer<typeof ToolCallEventSchema>;
+
+export const ToolResultEventSchema = z.object({
+  type: z.literal("tool_end"),
+  callId: z.string().min(1),
+  output: z.string(),
+  isError: z.boolean(),
+  durationMs: z.number().int().nonnegative(),
+  toolCategory: ToolCategorySchema.optional(),
+  delegatedSessionId: z.string().min(1).optional(),
+  batchId: z.string().min(1).optional(),
+});
+export type ToolResultEvent = z.infer<typeof ToolResultEventSchema>;
 
 export const TurnUsageEventSchema = z.object({
   type: z.literal("usage"),
@@ -39,24 +81,15 @@ export const PlanUpdateEventSchema = z.object({
 export type PlanUpdateEvent = z.infer<typeof PlanUpdateEventSchema>;
 
 /**
- * Durable canonical turn events (persisted in SQLite `session_events`).
+ * Canonical turn events (`text_delta`, `thinking_delta`, `step_usage` are ephemeral hot-path only;
+ * all other events are durably persisted in SQLite `session_events`).
  */
 export const CanonicalTurnEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("text_delta"), text: z.string() }),
   z.object({ type: z.literal("thinking_delta"), text: z.string() }),
-  z.object({
-    type: z.literal("tool_start"),
-    callId: z.string().min(1),
-    name: z.string().min(1),
-    input: z.unknown(),
-  }),
-  z.object({
-    type: z.literal("tool_end"),
-    callId: z.string().min(1),
-    output: z.string(),
-    isError: z.boolean(),
-    durationMs: z.number().int().nonnegative(),
-  }),
+  StepUsageEventSchema,
+  ToolCallEventSchema,
+  ToolResultEventSchema,
   TurnUsageEventSchema,
   PlanUpdateEventSchema,
   z.object({

@@ -727,5 +727,53 @@ describe("Workstream v2 helpers (PR-A-P0-3 & PR-B-2)", () => {
     expect(workstreamPhaseBadgeClass("verifying")).toBe("ui-badge-warn");
     expect(workstreamPhaseBadgeClass("ready_to_archive")).toBe("ui-badge-ok");
   });
+
+  it("[v0.7.2b Wave 3a] verifies Workstream 协作与成本 tab, RightInspector 委派协作 v3 dual-mode panel, and ConversationStage continuous rollover stream & water-level bar", () => {
+    const workstreamDir = dirname(fileURLToPath(import.meta.url));
+    const viewSource = readFileSync(join(workstreamDir, "..", "WorkstreamView.tsx"), "utf8");
+    const traceTabSource = readFileSync(join(workstreamDir, "WorkstreamTraceTab.tsx"), "utf8");
+    const inspectorSource = readFileSync(join(workstreamDir, "..", "..", "components", "RightInspector.tsx"), "utf8");
+    const stageSource = readFileSync(join(workstreamDir, "..", "..", "components", "ConversationStage.tsx"), "utf8");
+
+    // 1. WorkstreamView + WorkstreamTraceTab
+    expect(viewSource.split("\n").length).toBeLessThan(400);
+    expect(viewSource).toContain('id: "trace"');
+    expect(viewSource).toContain("协作与成本");
+    expect(viewSource).toContain("<WorkstreamTraceTab");
+    expect(traceTabSource).toContain("fetchWorkstreamTrace");
+    expect(traceTabSource).toContain("<TaskCollaborationGraph");
+    expect(traceTabSource).toContain("<TokenFinOpsSankey");
+    expect(traceTabSource).toContain("↗ 在中间打开");
+    expect(traceTabSource).not.toMatch(/nous-segmented-item[^"\n`]*\bactive\b/);
+
+    // 2. RightInspector 委派协作 v3 dual-mode topology & FinOps panel
+    expect(inspectorSource).toContain('label: "委派协作"');
+    expect(inspectorSource).toContain("fetchTaskTrace");
+    expect(inspectorSource).toContain("mergeLiveStepUsageIntoTrace");
+    expect(inspectorSource).toContain("<TaskCollaborationGraph");
+    expect(inspectorSource).toContain("<TokenFinOpsSankey");
+    expect(inspectorSource).toContain("liveStepUsageBySession");
+    expect(inspectorSource).toContain("initialFocusBotId");
+    expect(inspectorSource).toContain("onClearInitialFocusBotId");
+    expect(inspectorSource).toContain("↗ 在中间打开");
+    expect(inspectorSource).not.toContain("切为主会话");
+    expect(inspectorSource).not.toMatch(/nous-segmented-item[^"\n`]*\bactive\b/);
+
+    // 3. ConversationStage continuous rollover stream, water-level bar & seamless in-place handoff
+    expect(stageSource).toContain("liveStepUsage?: LiveStepUsage | null");
+    expect(stageSource).toContain("liveRolloverEvent?: LiveRolloverEvent | null");
+    expect(stageSource).toContain("onSeamlessSessionRollover?:");
+    expect(stageSource).toContain("focusBotId?: string");
+    expect(stageSource).toContain("fetchSessionRolloverChain");
+    expect(stageSource).toContain("computeContextWaterLevel");
+    expect(stageSource).toContain("nous-water-level-bar");
+    expect(stageSource).toContain("nous-water-level-fill");
+    expect(stageSource).toContain("nous-rollover-divider");
+    expect(stageSource).toContain("nous-rollover-brief-card");
+    expect(stageSource).toContain("load-prior-rollover-gen-btn");
+    expect(stageSource).toContain("performSeamlessRolloverHandoff");
+    expect(stageSource).toContain("focusBotId: child.botId");
+  });
 });
+
 

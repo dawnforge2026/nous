@@ -7,6 +7,8 @@
  * - Quick-reply option extraction (`extractQuickReplyOptions`)
  */
 
+import type { LiveStepUsage, TaskTraceResponse, TokenQuadrant } from "./api.js";
+
 export type SessionStatusValue =
   | "idle"
   | "running"
@@ -117,11 +119,18 @@ export function getSessionStatusMeta(status?: string | null): SessionStatusMeta 
 export interface RolloverChainableSession {
   id: string;
   rolledOverTo?: string | null;
+  logicalLaneId?: string | null;
   updatedAt?: number;
   createdAt?: number;
 }
 
 export interface FoldedSessionChain<T extends RolloverChainableSession> {
+  /** Shared logical lane identifier across all rollover generations (falls back to `rootId`). */
+  logicalLaneId: string;
+  /** Number of rollovers in this logical lane (`Math.max(0, segments.length - 1)`). */
+  rolloverCount: number;
+  /** Latest 1-based generation index (`segments.length`). */
+  generationIndex: number;
   /** Latest (tail) session segment in the chain (`Sk`). */
   latest: T;
   /** Ordered segments from earliest root `S1` to latest `Sk`. */
@@ -135,10 +144,10 @@ export interface FoldedSessionChain<T extends RolloverChainableSession> {
 }
 
 /**
- * Collapses rollover chains `[S1 -> S2 -> ... -> Sk]` connected via `rolledOverTo`
- * into 1 logical session entry showing `Sk` + `k 段` metadata.
+ * Collapses rollover chains `[S1 -> S2 -> ... -> Sk]` into 1 logical session entry:
+ * - Groups by explicit `logicalLaneId` first (handles partial/filtered chains cleanly).
+ * - Falls back cleanly to `rolledOverTo` pointer traversal for legacy sessions without `logicalLaneId`.
  * - Strictly cycle-safe (handles self-links and arbitrary cycles cleanly).
- * - Handles partial chains where an intermediate or successor session is filtered out.
  * - Preserves the relative order of `latest` sessions from the input array.
  */
 export function foldRolloverChains<T extends RolloverChainableSession>(
@@ -156,69 +165,426 @@ export function foldRolloverChains<T extends RolloverChainableSession>(
     }
   }
 
-  // Track which sessions have an incoming `rolledOverTo` pointer inside the visible set.
-  const hasIncoming = new Set<string>();
+  const compareChrono = (a: T, b: T): number =>
+    (a.createdAt ?? 0) - (b.createdAt ?? 0) ||
+    (a.updatedAt ?? 0) - (b.updatedAt ?? 0) ||
+    (indexById.get(a.id) ?? 0) - (indexById.get(b.id) ?? 0);
+
+  const orderGroupSegments = (members: readonly T[]): T[] => {
+    if (members.length <= 1) return [...members];
+    const groupById = new Map<string, T>();
+    for (const m of members) {
+      groupById.set(m.id, m);
+    }
+    const groupIncoming = new Set<string>();
+    for (const m of members) {
+      const target = m.rolledOverTo?.trim();
+      if (target && target !== m.id && groupById.has(target)) {
+        groupIncoming.add(target);
+      }
+    }
+
+    const visited = new Set<string>();
+    const ordered: T[] = [];
+    const walkGroup = (start: T) => {
+      let curr: T | undefined = start;
+      while (curr && !visited.has(curr.id)) {
+        visited.add(curr.id);
+        ordered.push(curr);
+        const nextId = curr.rolledOverTo?.trim();
+        if (!nextId || !groupById.has(nextId)) break;
+        curr = groupById.get(nextId);
+      }
+    };
+
+    const roots = members.filter((m) => !groupIncoming.has(m.id)).sort(compareChrono);
+    for (const root of roots) {
+      walkGroup(root);
+    }
+    if (visited.size < members.length) {
+      const remaining = members.filter((m) => !visited.has(m.id)).sort(compareChrono);
+      for (const node of remaining) {
+        walkGroup(node);
+      }
+    }
+    return ordered;
+  };
+
+  // 1. Resolve explicit `logicalLaneId` memberships and propagate across `rolledOverTo` into unlabelled neighbors.
+  const laneBySessionId = new Map<string, string>();
   for (const s of byId.values()) {
-    const target = s.rolledOverTo?.trim();
-    if (target && target !== s.id && byId.has(target)) {
-      hasIncoming.add(target);
+    const lane = s.logicalLaneId?.trim();
+    if (lane) {
+      laneBySessionId.set(s.id, lane);
+    }
+  }
+
+  if (laneBySessionId.size > 0 && laneBySessionId.size < byId.size) {
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const s of byId.values()) {
+        const targetId = s.rolledOverTo?.trim();
+        if (!targetId || targetId === s.id || !byId.has(targetId)) continue;
+        const srcLane = laneBySessionId.get(s.id);
+        const dstLane = laneBySessionId.get(targetId);
+        if (srcLane && !dstLane) {
+          laneBySessionId.set(targetId, srcLane);
+          changed = true;
+        } else if (!srcLane && dstLane) {
+          laneBySessionId.set(s.id, dstLane);
+          changed = true;
+        }
+      }
     }
   }
 
   const assigned = new Set<string>();
   const chains: Array<{ chain: FoldedSessionChain<T>; orderIndex: number }> = [];
 
-  const walkFrom = (start: T) => {
-    if (assigned.has(start.id)) return;
-    const segments: T[] = [];
-    const localVisited = new Set<string>();
-    let curr: T | undefined = start;
-
-    while (curr && !localVisited.has(curr.id) && !assigned.has(curr.id)) {
-      localVisited.add(curr.id);
-      assigned.add(curr.id);
-      segments.push(curr);
-
-      const nextId = curr.rolledOverTo?.trim();
-      if (!nextId || !byId.has(nextId)) break;
-      curr = byId.get(nextId);
+  if (laneBySessionId.size > 0) {
+    const laneGroups = new Map<string, T[]>();
+    for (const s of byId.values()) {
+      const lane = laneBySessionId.get(s.id);
+      if (!lane) continue;
+      const list = laneGroups.get(lane);
+      if (list) {
+        list.push(s);
+      } else {
+        laneGroups.set(lane, [s]);
+      }
     }
 
-    if (segments.length === 0) return;
-    const root = segments[0]!;
-    const latest = segments[segments.length - 1]!;
-    chains.push({
-      chain: {
-        latest,
-        segments,
-        segmentCount: segments.length,
-        allIds: segments.map((seg) => seg.id),
-        rootId: root.id,
-      },
-      orderIndex: indexById.get(latest.id) ?? Number.MAX_SAFE_INTEGER,
-    });
-  };
-
-  // 1. Walk all true roots (no incoming predecessor), oldest first so canonical chain claims shared targets.
-  const roots = [...byId.values()]
-    .filter((s) => !hasIncoming.has(s.id))
-    .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0) || (indexById.get(a.id) ?? 0) - (indexById.get(b.id) ?? 0));
-  for (const root of roots) {
-    walkFrom(root);
+    for (const [laneId, members] of laneGroups.entries()) {
+      const segments = orderGroupSegments(members);
+      if (segments.length === 0) continue;
+      for (const seg of segments) {
+        assigned.add(seg.id);
+      }
+      const root = segments[0]!;
+      const latest = segments[segments.length - 1]!;
+      chains.push({
+        chain: {
+          logicalLaneId: laneId,
+          rolloverCount: Math.max(0, segments.length - 1),
+          generationIndex: segments.length,
+          latest,
+          segments,
+          segmentCount: segments.length,
+          allIds: segments.map((seg) => seg.id),
+          rootId: root.id,
+        },
+        orderIndex: indexById.get(latest.id) ?? Number.MAX_SAFE_INTEGER,
+      });
+    }
   }
 
-  // 2. Any remaining unassigned nodes belong to a pure cycle; walk them oldest-first safely.
+  // 2. Fallback for sessions without `logicalLaneId`: cycle-safe `rolledOverTo` chaining.
   if (assigned.size < byId.size) {
-    const remaining = [...byId.values()]
-      .filter((s) => !assigned.has(s.id))
-      .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0) || (indexById.get(a.id) ?? 0) - (indexById.get(b.id) ?? 0));
-    for (const node of remaining) {
-      walkFrom(node);
+    const unassigned = [...byId.values()].filter((s) => !assigned.has(s.id));
+    const unassignedById = new Map<string, T>();
+    for (const s of unassigned) {
+      unassignedById.set(s.id, s);
+    }
+
+    const hasIncoming = new Set<string>();
+    for (const s of unassigned) {
+      const target = s.rolledOverTo?.trim();
+      if (target && target !== s.id && unassignedById.has(target)) {
+        hasIncoming.add(target);
+      }
+    }
+
+    const walkFrom = (start: T) => {
+      if (assigned.has(start.id)) return;
+      const segments: T[] = [];
+      const localVisited = new Set<string>();
+      let curr: T | undefined = start;
+
+      while (curr && !localVisited.has(curr.id) && !assigned.has(curr.id)) {
+        localVisited.add(curr.id);
+        assigned.add(curr.id);
+        segments.push(curr);
+
+        const nextId = curr.rolledOverTo?.trim();
+        if (!nextId || !unassignedById.has(nextId)) break;
+        curr = unassignedById.get(nextId);
+      }
+
+      if (segments.length === 0) return;
+      const root = segments[0]!;
+      const latest = segments[segments.length - 1]!;
+      chains.push({
+        chain: {
+          logicalLaneId: root.id,
+          rolloverCount: Math.max(0, segments.length - 1),
+          generationIndex: segments.length,
+          latest,
+          segments,
+          segmentCount: segments.length,
+          allIds: segments.map((seg) => seg.id),
+          rootId: root.id,
+        },
+        orderIndex: indexById.get(latest.id) ?? Number.MAX_SAFE_INTEGER,
+      });
+    };
+
+    const roots = unassigned.filter((s) => !hasIncoming.has(s.id)).sort(compareChrono);
+    for (const root of roots) {
+      walkFrom(root);
+    }
+
+    if (assigned.size < byId.size) {
+      const remaining = unassigned.filter((s) => !assigned.has(s.id)).sort(compareChrono);
+      for (const node of remaining) {
+        walkFrom(node);
+      }
     }
   }
 
   chains.sort((a, b) => a.orderIndex - b.orderIndex);
   return chains.map((item) => item.chain);
+}
+
+// =========================================================================
+// Token Metrics, Rollover Badges, Context Water-Level & Live Trace Overlay
+// =========================================================================
+
+export type TokenMetricMode = "gross" | "uncached" | "weighted";
+
+export const TOKEN_METRIC_LABELS: Record<TokenMetricMode, string> = {
+  gross: "毛输入",
+  uncached: "净新增",
+  weighted: "等效成本",
+};
+
+export function getTokenMetricValue(tokens: TokenQuadrant, metric: TokenMetricMode): number {
+  const raw =
+    metric === "gross"
+      ? tokens.grossInput
+      : metric === "uncached"
+        ? tokens.uncachedInput
+        : tokens.weightedCostUnits;
+  return Number.isFinite(raw) && raw > 0 ? raw : 0;
+}
+
+/**
+ * Formats token counts into high-density compact labels (`12.0M`, `399K`, `162K`, `9.0K`, `850`).
+ */
+export function formatTokenCompact(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 1_000_000) {
+    const m = n / 1_000_000;
+    return m >= 100 ? `${Math.round(m)}M` : `${m.toFixed(1)}M`;
+  }
+  if (n >= 10_000) {
+    const k = Math.round(n / 1_000);
+    if (k >= 1000) {
+      return `${(n / 1_000_000).toFixed(1)}M`;
+    }
+    return `${k}K`;
+  }
+  if (n >= 1_000) {
+    const k1 = Math.round((n / 1_000) * 10) / 10;
+    return k1 >= 10 ? `${Math.round(k1)}K` : `${k1.toFixed(1)}K`;
+  }
+  return String(Math.round(n));
+}
+
+/**
+ * Formats a compact rollover badge (`"↻4"` when `> 0`, `""` when `0`).
+ */
+export function formatRolloverBadge(rolloverCount: number): string {
+  if (!Number.isFinite(rolloverCount) || rolloverCount <= 0) return "";
+  return `↻${Math.trunc(rolloverCount)}`;
+}
+
+export interface ContextWaterLevel {
+  pct: number;
+  level: "normal" | "warn" | "critical";
+  peak: number;
+  window: number;
+}
+
+const DEFAULT_CONTEXT_WINDOW_TOKENS = 200_000;
+
+/**
+ * Computes single-step context occupancy water-level (`normal` < 65%, `warn` 65..79%, `critical` >= 80%).
+ */
+export function computeContextWaterLevel(
+  peakContextTokens: number | null | undefined,
+  contextWindowTokens: number | null | undefined,
+): ContextWaterLevel {
+  const peak =
+    typeof peakContextTokens === "number" && Number.isFinite(peakContextTokens) && peakContextTokens > 0
+      ? Math.round(peakContextTokens)
+      : 0;
+  const window =
+    typeof contextWindowTokens === "number" &&
+    Number.isFinite(contextWindowTokens) &&
+    contextWindowTokens > 0
+      ? Math.round(contextWindowTokens)
+      : DEFAULT_CONTEXT_WINDOW_TOKENS;
+  const rawPct = window > 0 ? (peak / window) * 100 : 0;
+  const pct = Math.min(100, Math.max(0, Math.round(rawPct)));
+  const level: ContextWaterLevel["level"] =
+    pct >= 80 ? "critical" : pct >= 65 ? "warn" : "normal";
+  return { pct, level, peak, window };
+}
+
+function buildTokenQuadrant(
+  inputTokens: number,
+  cachedTokens: number,
+  outputTokens: number,
+): TokenQuadrant {
+  const rawIn = Math.max(0, Math.trunc(Number.isFinite(inputTokens) ? inputTokens : 0));
+  const cachedInput = Math.max(0, Math.trunc(Number.isFinite(cachedTokens) ? cachedTokens : 0));
+  const output = Math.max(0, Math.trunc(Number.isFinite(outputTokens) ? outputTokens : 0));
+  const grossInput = cachedInput > rawIn ? rawIn + cachedInput : rawIn;
+  const uncachedInput = Math.max(0, grossInput - cachedInput);
+  const weightedCostUnits = Math.round(uncachedInput * 1.0 + cachedInput * 0.1 + output * 4.0);
+  return {
+    grossInput,
+    cachedInput,
+    uncachedInput,
+    output,
+    weightedCostUnits,
+  };
+}
+
+function sumTokenQuadrants(items: readonly TokenQuadrant[]): TokenQuadrant {
+  let grossInput = 0;
+  let cachedInput = 0;
+  let uncachedInput = 0;
+  let output = 0;
+  let weightedCostUnits = 0;
+  for (const t of items) {
+    grossInput += t.grossInput;
+    cachedInput += t.cachedInput;
+    uncachedInput += t.uncachedInput;
+    output += t.output;
+    weightedCostUnits += t.weightedCostUnits;
+  }
+  return {
+    grossInput,
+    cachedInput,
+    uncachedInput,
+    output,
+    weightedCostUnits,
+  };
+}
+
+/**
+ * Pure immutable overlay merging live WS `step_usage` updates into a fetched `TaskTraceResponse`
+ * so running child/root sessions tick up in real time on session, bot, and summary levels.
+ * Avoids double-counting when a session already carries `hasLiveUsage: true` from the Hub.
+ */
+export function mergeLiveStepUsageIntoTrace(
+  trace: TaskTraceResponse,
+  liveBySession: Record<string, LiveStepUsage>,
+): TaskTraceResponse {
+  const liveKeys = liveBySession ? Object.keys(liveBySession) : [];
+  if (liveKeys.length === 0) return trace;
+
+  let anyChanged = false;
+  const nextBots = trace.bots.map((bot) => {
+    let botChanged = false;
+    const nextSessions = bot.sessions.map((sess) => {
+      const live = liveBySession[sess.sessionId];
+      if (!live || sess.status === "closed") return sess;
+
+      const liveIn = Math.max(0, Math.trunc(Number.isFinite(live.inputTokens) ? live.inputTokens : 0));
+      const liveCached = Math.max(
+        0,
+        Math.trunc(Number.isFinite(live.cachedTokens) ? live.cachedTokens : 0),
+      );
+      const liveGross = liveCached > liveIn ? liveIn + liveCached : liveIn;
+      const liveOut = Math.max(
+        0,
+        Math.trunc(Number.isFinite(live.outputTokens) ? live.outputTokens : 0),
+      );
+      const liveCtx = Math.max(
+        0,
+        Math.trunc(Number.isFinite(live.currentContextTokens) ? live.currentContextTokens : 0),
+      );
+
+      let nextTokens: TokenQuadrant;
+      if (sess.hasLiveUsage) {
+        const mergedCached = Math.max(sess.tokens.cachedInput, liveCached);
+        const mergedGross = Math.max(sess.tokens.grossInput, liveGross, mergedCached);
+        const mergedOut = Math.max(sess.tokens.output, liveOut);
+        nextTokens = buildTokenQuadrant(mergedGross, mergedCached, mergedOut);
+      } else {
+        nextTokens = buildTokenQuadrant(
+          sess.tokens.grossInput + liveGross,
+          sess.tokens.cachedInput + liveCached,
+          sess.tokens.output + liveOut,
+        );
+      }
+
+      const nextPeak = Math.max(sess.peakContextTokens, liveCtx);
+      const nextStepCount =
+        typeof live.stepIndex === "number" &&
+        Number.isFinite(live.stepIndex) &&
+        live.stepIndex > sess.stepCount
+          ? Math.trunc(live.stepIndex)
+          : sess.stepCount;
+
+      const changed =
+        !sess.hasLiveUsage ||
+        nextPeak !== sess.peakContextTokens ||
+        nextStepCount !== sess.stepCount ||
+        nextTokens.grossInput !== sess.tokens.grossInput ||
+        nextTokens.cachedInput !== sess.tokens.cachedInput ||
+        nextTokens.uncachedInput !== sess.tokens.uncachedInput ||
+        nextTokens.output !== sess.tokens.output ||
+        nextTokens.weightedCostUnits !== sess.tokens.weightedCostUnits;
+
+      if (!changed) return sess;
+
+      botChanged = true;
+      anyChanged = true;
+      return {
+        ...sess,
+        tokens: nextTokens,
+        peakContextTokens: nextPeak,
+        stepCount: nextStepCount,
+        hasLiveUsage: true,
+      };
+    });
+
+    if (!botChanged) return bot;
+
+    const botTokens = sumTokenQuadrants(nextSessions.map((s) => s.tokens));
+    const botStepCount = nextSessions.reduce((acc, s) => acc + s.stepCount, 0);
+    const latestActive =
+      [...nextSessions].reverse().find((s) => s.status !== "closed") ??
+      nextSessions[nextSessions.length - 1];
+    const botPeak = latestActive ? latestActive.peakContextTokens : bot.peakContextTokens;
+
+    return {
+      ...bot,
+      tokens: botTokens,
+      stepCount: botStepCount,
+      peakContextTokens: botPeak,
+      sessions: nextSessions,
+    };
+  });
+
+  if (!anyChanged) return trace;
+
+  const summaryTokens = sumTokenQuadrants(nextBots.map((b) => b.tokens));
+  const summaryStepCount = nextBots.reduce((acc, b) => acc + b.stepCount, 0);
+
+  return {
+    ...trace,
+    summary: {
+      ...trace.summary,
+      tokens: summaryTokens,
+      stepCount: summaryStepCount,
+    },
+    bots: nextBots,
+  };
 }
 
 /**

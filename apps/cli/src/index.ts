@@ -832,11 +832,27 @@ export function buildCli(): Command {
 
   sessCmd
     .command("get")
-    .description("Inspect a single session including latestPlan, rolledOverTo, and lastTurnContextTokens")
+    .description("Inspect a single session including latestPlan, edgeKind, logicalLaneId, rolledOverTo, and peakContextTokens")
     .requiredOption("--session <sessionId>")
     .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();
       printOut(await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}`), g.json);
+    });
+
+  sessCmd
+    .command("rollover-chain [sessionId]")
+    .description("Inspect ordered same-Bot rollover generations, continuity briefs, and token quadrants for a logical lane")
+    .option("--session <sessionId>", "Session ID (alternative to positional <sessionId>)")
+    .action(async (sessionId: string | undefined, opts: { session?: string }) => {
+      const g = program.opts<{ json: boolean }>();
+      const resolvedId = (sessionId ?? opts.session ?? "").trim();
+      if (!resolvedId) {
+        throw new Error("sessionId is required (pass `nous session rollover-chain <sessionId>` or `--session <sessionId>`)");
+      }
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(resolvedId)}/rollover-chain`),
+        g.json,
+      );
     });
 
   sessCmd
@@ -1361,6 +1377,16 @@ export function buildCli(): Command {
       printOut(await hubApi(`/api/v1/workstreams/${encodeURIComponent(workstreamId)}`), g.json);
     });
   workstreamsCmd
+    .command("trace <workstreamId>")
+    .description("Inspect aggregated multi-Bot collaboration topology, FinOps token quadrants, and anomalies for a workstream")
+    .action(async (workstreamId: string) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/workstreams/${encodeURIComponent(workstreamId)}/trace`),
+        g.json,
+      );
+    });
+  workstreamsCmd
     .command("update <workstreamId>")
     .description("Update workstream title, phase, coordinator Bot, shared brief, or tags")
     .option("--title <title>", "New workstream title")
@@ -1739,7 +1765,19 @@ export function buildCli(): Command {
       printOut(await hubApi(`/api/v1/updates/latest${suffix}`), g.json);
     });
 
-  // ---------- Observatory, Time Machine, Persistent PTY & Remote Browser Commands ----------
+  // ---------- Traces, Observatory, Time Machine, Persistent PTY & Remote Browser Commands ----------
+
+  const tracesCmd = program
+    .command("traces")
+    .alias("trace")
+    .description("Inspect full-tree multi-Bot collaboration topology, FinOps token quadrants, and anomalies");
+  tracesCmd
+    .command("get <rootSessionId>")
+    .description("Fetch the full collaboration & FinOps trace for a task tree (accepts any session in the tree)")
+    .action(async (rootSessionId: string) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(await hubApi(`/api/v1/traces/${encodeURIComponent(rootSessionId)}`), g.json);
+    });
 
   const buildObservatoryQuery = (opts: { range?: string; bot?: string }) => {
     const qs = new URLSearchParams();
@@ -1752,7 +1790,7 @@ export function buildCli(): Command {
   const obsCmd = program
     .command("observatory")
     .description("Read direct Hub SQLite telemetry and compact cold data")
-    .option("--range <range>", "Time range filter: 24h|7d|30d")
+    .option("--range <range>", "Time range filter: today|24h|7d|30d|all")
     .option("--bot <botId>", "Filter telemetry by Bot ID or name")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
@@ -1760,7 +1798,7 @@ export function buildCli(): Command {
     });
   obsCmd
     .command("status")
-    .option("--range <range>", "Time range filter: 24h|7d|30d")
+    .option("--range <range>", "Time range filter: today|24h|7d|30d|all")
     .option("--bot <botId>", "Filter telemetry by Bot ID or name")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
