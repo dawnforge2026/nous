@@ -958,18 +958,25 @@ export class KnowledgeRegistry {
     };
 
     const nodes: KnowledgeFileNode[] = [];
-    for (const entry of readdirSync(baseDir, { withFileTypes: true })) {
+    for (const entry of readdirSync(realBaseDir, { withFileTypes: true })) {
       if (entry.name.startsWith(".")) continue;
       if (!SAFE_BOT_SLUG_RE.test(entry.name)) continue;
-      const skillDir = join(baseDir, entry.name);
-      const realSkillDir = isInside(realBaseDir, skillDir);
-      if (!realSkillDir) continue;
-      try {
-        if (!statSync(realSkillDir).isDirectory()) continue;
-      } catch {
+      const skillDir = join(realBaseDir, entry.name);
+      let realSkillDir: string | null;
+      if (!entry.isSymbolicLink() && entry.isDirectory()) {
+        realSkillDir = skillDir;
+      } else if (!entry.isSymbolicLink() && entry.isFile()) {
         continue;
+      } else {
+        realSkillDir = isInside(realBaseDir, skillDir);
+        if (!realSkillDir) continue;
+        try {
+          if (!statSync(realSkillDir).isDirectory()) continue;
+        } catch {
+          continue;
+        }
       }
-      const skillMd = join(skillDir, "SKILL.md");
+      const skillMd = join(realSkillDir, "SKILL.md");
       const realSkillMd = isInside(realSkillDir, skillMd);
       if (realSkillMd) {
         try {
@@ -990,13 +997,20 @@ export class KnowledgeRegistry {
           // ignore
         }
       }
-      const refsDir = join(skillDir, "references");
+      const refsDir = join(realSkillDir, "references");
       const realRefsDir = isInside(realSkillDir, refsDir);
       if (realRefsDir) {
-        for (const refEnt of readdirSync(refsDir, { withFileTypes: true })) {
+        for (const refEnt of readdirSync(realRefsDir, { withFileTypes: true })) {
           if (refEnt.name.startsWith(".") || !refEnt.name.endsWith(".md")) continue;
-          const refPath = join(refsDir, refEnt.name);
-          const realRefPath = isInside(realRefsDir, refPath);
+          const refPath = join(realRefsDir, refEnt.name);
+          let realRefPath: string | null;
+          if (!refEnt.isSymbolicLink() && refEnt.isFile()) {
+            realRefPath = refPath;
+          } else if (!refEnt.isSymbolicLink() && refEnt.isDirectory()) {
+            continue;
+          } else {
+            realRefPath = isInside(realRefsDir, refPath);
+          }
           if (!realRefPath) continue;
           try {
             const st = statSync(realRefPath);

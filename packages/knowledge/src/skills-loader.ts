@@ -118,36 +118,64 @@ function resolveContainedRealPath(realRoot: string, targetPath: string): string 
   return realTarget;
 }
 
+function compareNames(a: { name: string }, b: { name: string }): number {
+  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+}
+
 function scanRelativeFiles(
   rootDir: string,
   currentDir: string,
   extFilter?: string,
   realRootOverride?: string,
-  visitedDirs = new Set<string>(),
+  realCurrentOverride?: string,
+  visitedRealDirs = new Set<string>(),
 ): string[] {
   if (!existsSync(currentDir)) return [];
   const realRoot = realRootOverride ?? safeRealpath(rootDir);
   if (!realRoot) return [];
-  const realCurrent = safeRealpath(currentDir);
+  const realCurrent = realCurrentOverride ?? safeRealpath(currentDir);
   if (!realCurrent) return [];
-  if (realCurrent !== realRoot && !resolveContainedRealPath(realRoot, realCurrent)) {
+  if (!realCurrentOverride && realCurrent !== realRoot && !resolveContainedRealPath(realRoot, realCurrent)) {
     return [];
   }
-  if (visitedDirs.has(realCurrent)) return [];
-  visitedDirs.add(realCurrent);
+  if (visitedRealDirs.has(realCurrent)) return [];
+  visitedRealDirs.add(realCurrent);
 
   const results: string[] = [];
-  for (const entry of readdirSync(currentDir).sort()) {
-    if (isHiddenEntry(entry)) continue;
-    const full = join(currentDir, entry);
+  const dirents = readdirSync(realCurrent, { withFileTypes: true }).sort(compareNames);
+  for (const entry of dirents) {
+    if (isHiddenEntry(entry.name)) continue;
+    const full = join(currentDir, entry.name);
+
+    // Fast path: `realCurrent` is already verified inside `realRoot`, so regular non-symlink
+    // entries cannot escape via symlinks or Windows NTFS junctions/reparse points.
+    if (!entry.isSymbolicLink()) {
+      if (entry.isDirectory()) {
+        const nextRealDir = join(realCurrent, entry.name);
+        results.push(
+          ...scanRelativeFiles(rootDir, full, extFilter, realRoot, nextRealDir, visitedRealDirs),
+        );
+        continue;
+      }
+      if (entry.isFile()) {
+        if (!extFilter || entry.name.toLowerCase().endsWith(extFilter)) {
+          results.push(relative(rootDir, full).replaceAll("\\", "/"));
+        }
+        continue;
+      }
+    }
+
+    // Symlink, Windows NTFS junction/reparse point, or unknown dirent: enforce full realpath containment.
     const realFull = resolveContainedRealPath(realRoot, full);
     if (!realFull) continue;
     const st = safeStat(realFull);
     if (!st) continue;
     if (st.isDirectory()) {
-      results.push(...scanRelativeFiles(rootDir, full, extFilter, realRoot, visitedDirs));
+      results.push(
+        ...scanRelativeFiles(rootDir, full, extFilter, realRoot, realFull, visitedRealDirs),
+      );
     } else if (st.isFile()) {
-      if (!extFilter || entry.toLowerCase().endsWith(extFilter)) {
+      if (!extFilter || entry.name.toLowerCase().endsWith(extFilter)) {
         results.push(relative(rootDir, full).replaceAll("\\", "/"));
       }
     }
@@ -167,15 +195,27 @@ export function scanSkillScripts(skillDir: string): string[] {
   if (!realSkillDir) return [];
   const realScriptsDir = resolveContainedRealPath(realSkillDir, scriptsDir);
   if (!realScriptsDir) return [];
-  return readdirSync(scriptsDir)
-    .filter((f) => {
-      if (isHiddenEntry(f)) return false;
-      const realFile = resolveContainedRealPath(realScriptsDir, join(scriptsDir, f));
-      if (!realFile) return false;
-      const st = safeStat(realFile);
-      return Boolean(st?.isFile());
-    })
-    .sort();
+
+  const scripts: string[] = [];
+  for (const entry of readdirSync(realScriptsDir, { withFileTypes: true }).sort(compareNames)) {
+    if (isHiddenEntry(entry.name)) continue;
+    if (!entry.isSymbolicLink()) {
+      if (entry.isFile()) {
+        scripts.push(entry.name);
+        continue;
+      }
+      if (entry.isDirectory()) {
+        continue;
+      }
+    }
+    const realFile = resolveContainedRealPath(realScriptsDir, join(realScriptsDir, entry.name));
+    if (!realFile) continue;
+    const st = safeStat(realFile);
+    if (st?.isFile()) {
+      scripts.push(entry.name);
+    }
+  }
+  return scripts;
 }
 
 /**
@@ -196,14 +236,20 @@ export function listSkillsInDir(
   if (!realSkillsDir) return [];
 
   const entries: SkillIndexEntry[] = [];
-  for (const dirName of readdirSync(skillsDir).sort()) {
-    if (isHiddenEntry(dirName)) continue;
-    const skillDir = join(skillsDir, dirName);
-    const realSkillDir = resolveContainedRealPath(realSkillsDir, skillDir);
-    if (!realSkillDir) continue;
-    const dirStat = safeStat(realSkillDir);
-    if (!dirStat?.isDirectory()) continue;
-    const skillFile = join(skillDir, "SKILL.md");
+  for (const dirEnt of readdirSync(realSkillsDir, { withFileTypes: true }).sort(compareNames)) {
+    if (isHiddenEntry(dirEnt.name)) continue;
+    const skillDir = join(realSkillsDir, dirEnt.name);
+    let realSkillDir: string | null;
+    if (!dirEnt.isSymbolicLink() && dirEnt.isDirectory()) {
+      realSkillDir = skillDir;
+    } else if (!dirEnt.isSymbolicLink() && dirEnt.isFile()) {
+      continue;
+    } else {
+      realSkillDir = resolveContainedRealPath(realSkillsDir, skillDir);
+      if (!realSkillDir || !safeStat(realSkillDir)?.isDirectory()) continue;
+    }
+
+    const skillFile = join(realSkillDir, "SKILL.md");
     const realSkillFile = resolveContainedRealPath(realSkillDir, skillFile);
     if (!realSkillFile) continue;
     const fileStat = safeStat(realSkillFile);
@@ -216,7 +262,7 @@ export function listSkillsInDir(
         SkillIndexEntrySchema.parse({
           name: parsed.name,
           description: parsed.description,
-          path: `${pathPrefix}/${dirName}/SKILL.md`,
+          path: `${pathPrefix}/${dirEnt.name}/SKILL.md`,
           source,
           ...(references.length > 0 ? { references, referenceCount: references.length } : {}),
         }),
@@ -250,7 +296,7 @@ export function loadSkillFromDir(
   if (!realSkillsDir) return null;
 
   // Fast path: folder name matches skillName
-  const directDir = join(skillsDir, skillName);
+  const directDir = join(realSkillsDir, skillName);
   const directFile = join(directDir, "SKILL.md");
   const realDirectDir = resolveContainedRealPath(realSkillsDir, directDir);
   const realDirectFile = realDirectDir
@@ -271,12 +317,20 @@ export function loadSkillFromDir(
   }
 
   // Fallback scan in case directory name differs from frontmatter `name`
-  for (const dirName of readdirSync(skillsDir).sort()) {
-    if (isHiddenEntry(dirName)) continue;
-    const candidateDir = join(skillsDir, dirName);
-    const realCandidateDir = resolveContainedRealPath(realSkillsDir, candidateDir);
-    if (!realCandidateDir) continue;
-    const candidateFile = join(candidateDir, "SKILL.md");
+  for (const dirEnt of readdirSync(realSkillsDir, { withFileTypes: true }).sort(compareNames)) {
+    if (isHiddenEntry(dirEnt.name)) continue;
+    const candidateDir = join(realSkillsDir, dirEnt.name);
+    let realCandidateDir: string | null;
+    if (!dirEnt.isSymbolicLink() && dirEnt.isDirectory()) {
+      realCandidateDir = candidateDir;
+    } else if (!dirEnt.isSymbolicLink() && dirEnt.isFile()) {
+      continue;
+    } else {
+      realCandidateDir = resolveContainedRealPath(realSkillsDir, candidateDir);
+      if (!realCandidateDir || !safeStat(realCandidateDir)?.isDirectory()) continue;
+    }
+
+    const candidateFile = join(realCandidateDir, "SKILL.md");
     const realCandidateFile = resolveContainedRealPath(realCandidateDir, candidateFile);
     if (!realCandidateFile || !safeStat(realCandidateFile)?.isFile()) continue;
     try {

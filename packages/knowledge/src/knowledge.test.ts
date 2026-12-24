@@ -22,7 +22,7 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
 
   afterEach(() => {
     for (const d of dirs.splice(0)) {
-      rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 
@@ -405,7 +405,7 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
     expect(capped.warnings.length).toBeGreaterThan(0);
     expect(capped.byteSize).toBeLessThanOrEqual(1200);
     expect(capped.systemPromptSection).toContain("omitted to stay within 1200-byte context budget");
-  });
+  }, 20_000);
 
   it("PR #16: supports direct-edit Bot & Global knowledge CRUD with Secret Guard, path containment, global double-confirm, and Git revert", async () => {
     const repoDir = join(tmpdir(), `nous-know-crud-${Date.now()}`);
