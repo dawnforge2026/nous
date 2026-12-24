@@ -35,6 +35,7 @@ import {
   buildConversationTimeline,
   formatToolPayload,
   parseChannelMessage,
+  resolveCheckpointDiffRefs,
   type ToolExecutionStep,
 } from "../lib/chat-stream.js";
 import { TerminalView } from "../views/TerminalView.js";
@@ -72,6 +73,10 @@ interface RightInspectorProps {
   initialWorktreePath?: string | null;
   initialDiffMode?: InspectorDiffMode;
   eventTick?: number;
+  /** Per-session checkpoint/rollback tick so Diff refreshes ONLY for this session without global eventTick flicker. */
+  sessionCheckpointTick?: number;
+  /** Optional left clearance (px) for macOS Overlay traffic lights when inspector is maximized. */
+  topBarLeftInset?: number;
   onEditBotKnowledge: (botId: string) => void;
   onRefresh: () => void;
 }
@@ -316,6 +321,8 @@ export function RightInspector({
   initialWorktreePath = null,
   initialDiffMode,
   eventTick = 0,
+  sessionCheckpointTick = 0,
+  topBarLeftInset = 0,
   onEditBotKnowledge,
   onRefresh,
 }: RightInspectorProps) {
@@ -328,9 +335,16 @@ export function RightInspector({
   const [toRef, setToRef] = useState<string>("");
   const [rawDiff, setRawDiff] = useState<string>("");
   const [diffLoading, setDiffLoading] = useState(false);
+  const [diffRefreshing, setDiffRefreshing] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
   const [rollingBack, setRollingBack] = useState(false);
   const diffReqSeqRef = useRef(0);
+  const loadedDiffTargetRef = useRef<string>("");
+  const fromRefRef = useRef(fromRef);
+  fromRefRef.current = fromRef;
+  const toRefRef = useRef(toRef);
+  toRefRef.current = toRef;
+  const prevInitialDiffRangeRef = useRef(initialDiffRange);
 
   // Child session state
   const [childEvents, setChildEvents] = useState<DurableEventRecord[]>([]);
@@ -358,6 +372,7 @@ export function RightInspector({
 
   // Clear stale diff & checkpoints immediately whenever active session or worktree changes (P1-12)
   useEffect(() => {
+    loadedDiffTargetRef.current = "";
     setRawDiff("");
     setCheckpoints([]);
     setDiffError(null);
@@ -366,10 +381,21 @@ export function RightInspector({
   }, [session?.id, effectiveWorktreePath]);
 
   const loadCheckpointDiff = useCallback(
-    async (sessionId: string, from: string, to: string, worktreePath?: string | null) => {
+    async (
+      sessionId: string,
+      from: string,
+      to: string,
+      worktreePath?: string | null,
+      opts?: { silent?: boolean },
+    ) => {
       if (!from || !to) return;
+      const silent = Boolean(opts?.silent);
       const seq = ++diffReqSeqRef.current;
-      setDiffLoading(true);
+      if (silent) {
+        setDiffRefreshing(true);
+      } else {
+        setDiffLoading(true);
+      }
       setDiffError(null);
       try {
         const wtParam = worktreePath ? `&worktreePath=${encodeURIComponent(worktreePath)}` : "";
@@ -378,13 +404,19 @@ export function RightInspector({
           `/api/v1/sessions/${encodeURIComponent(sessionId)}/diff?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}${wtParam}`,
         );
         if (seq !== diffReqSeqRef.current) return;
-        setRawDiff(res.diff ?? "");
+        const nextDiff = res.diff ?? "";
+        setRawDiff((prev) => (prev === nextDiff ? prev : nextDiff));
       } catch (err) {
         if (seq !== diffReqSeqRef.current) return;
-        setRawDiff("");
+        if (!silent) {
+          setRawDiff("");
+        }
         setDiffError(err instanceof Error ? err.message : "读取 Diff 失败");
       } finally {
-        if (seq === diffReqSeqRef.current) setDiffLoading(false);
+        if (seq === diffReqSeqRef.current) {
+          setDiffLoading(false);
+          setDiffRefreshing(false);
+        }
       }
     },
     [hubUrl],
@@ -396,9 +428,15 @@ export function RightInspector({
       worktreePath: string,
       mode: "working_tree" | "staged" | "vs_base",
       baseRef?: string,
+      opts?: { silent?: boolean },
     ) => {
+      const silent = Boolean(opts?.silent);
       const seq = ++diffReqSeqRef.current;
-      setDiffLoading(true);
+      if (silent) {
+        setDiffRefreshing(true);
+      } else {
+        setDiffLoading(true);
+      }
       setDiffError(null);
       try {
         const qs = new URLSearchParams({ worktreePath, mode });
@@ -410,22 +448,30 @@ export function RightInspector({
           `/api/v1/nodes/${encodeURIComponent(targetNodeId)}/worktrees/live-diff?${qs.toString()}`,
         );
         if (seq !== diffReqSeqRef.current) return;
-        setRawDiff(res.diff ?? "");
+        const nextDiff = res.diff ?? "";
+        setRawDiff((prev) => (prev === nextDiff ? prev : nextDiff));
       } catch (err) {
         if (seq !== diffReqSeqRef.current) return;
-        setRawDiff("");
+        if (!silent) {
+          setRawDiff("");
+        }
         setDiffError(err instanceof Error ? err.message : "读取工作区实时 Diff 失败");
       } finally {
-        if (seq === diffReqSeqRef.current) setDiffLoading(false);
+        if (seq === diffReqSeqRef.current) {
+          setDiffLoading(false);
+          setDiffRefreshing(false);
+        }
       }
     },
     [hubUrl],
   );
 
-  // Auto-load & auto-refresh Diff when Diff tab is active, session changes, turnCount advances, or eventTick ticks (P1-12)
+  // Auto-load & silent background refresh ONLY when active session/worktree/mode/turnCount/checkpoint changes
+  // (NEVER subscribes to global eventTick so activity on other bots/sessions cannot flicker this Diff drawer)
   useEffect(() => {
     if (tab !== "diff") return;
     if (!effectiveWorktreePath || !effectiveNodeId) {
+      loadedDiffTargetRef.current = "";
       setRawDiff("");
       setCheckpoints([]);
       setDiffError(null);
@@ -433,9 +479,14 @@ export function RightInspector({
     }
 
     let cancelled = false;
+    const targetKey = `${session?.id ?? ""}|${effectiveNodeId}|${effectiveWorktreePath}|${diffMode}`;
+    const silent = loadedDiffTargetRef.current === targetKey;
+    loadedDiffTargetRef.current = targetKey;
 
     if (diffMode !== "checkpoint") {
-      void loadLiveWorktreeDiff(effectiveNodeId, effectiveWorktreePath, diffMode, effectiveBaseRef);
+      void loadLiveWorktreeDiff(effectiveNodeId, effectiveWorktreePath, diffMode, effectiveBaseRef, {
+        silent,
+      });
       // Still fetch checkpoints in background if we're in a session so user sees count
       if (hasSessionCheckpointsSupport && session) {
         void hubFetch<{ checkpoints: CheckpointItem[] }>(
@@ -459,6 +510,9 @@ export function RightInspector({
       return;
     }
 
+    const initialRangeChanged = prevInitialDiffRangeRef.current !== initialDiffRange;
+    prevInitialDiffRangeRef.current = initialDiffRange;
+
     void hubFetch<{ checkpoints: CheckpointItem[] }>(
       hubUrl,
       `/api/v1/sessions/${encodeURIComponent(session.id)}/checkpoints`,
@@ -467,21 +521,25 @@ export function RightInspector({
         if (cancelled) return;
         const list = (res.checkpoints ?? []).filter((c) => Boolean(c.refName));
         setCheckpoints(list);
-        const targetTo = initialDiffRange?.toRef || list[list.length - 1]?.refName || "WORKING_TREE";
-        const targetFrom =
-          initialDiffRange?.fromRef ||
-          (list.length >= 2 ? list[list.length - 2]!.refName : "HEAD");
-        setFromRef(targetFrom);
-        setToRef(targetTo);
+        const { fromRef: targetFrom, toRef: targetTo } = resolveCheckpointDiffRefs({
+          checkpoints: list,
+          silent,
+          currentFromRef: fromRefRef.current,
+          currentToRef: toRefRef.current,
+          initialDiffRange,
+          initialRangeChanged,
+        });
+        setFromRef((prev) => (prev === targetFrom ? prev : targetFrom));
+        setToRef((prev) => (prev === targetTo ? prev : targetTo));
         if (targetFrom && targetTo && session.worktreePath) {
-          void loadCheckpointDiff(session.id, targetFrom, targetTo, session.worktreePath);
+          void loadCheckpointDiff(session.id, targetFrom, targetTo, session.worktreePath, { silent });
         } else {
           setRawDiff("");
         }
       })
       .catch((err) => {
         if (!cancelled) {
-          setRawDiff("");
+          if (!silent) setRawDiff("");
           setDiffError(err instanceof Error ? err.message : "读取 Checkpoint 列表失败");
         }
       });
@@ -495,13 +553,13 @@ export function RightInspector({
     session?.id,
     session?.worktreePath,
     session?.turnCount,
+    sessionCheckpointTick,
     effectiveNodeId,
     effectiveWorktreePath,
     effectiveBaseRef,
     hasSessionCheckpointsSupport,
     hubUrl,
     initialDiffRange,
-    eventTick,
     loadCheckpointDiff,
     loadLiveWorktreeDiff,
   ]);
@@ -577,12 +635,15 @@ export function RightInspector({
 
   function handleManualRefreshDiff() {
     if (!effectiveWorktreePath || !effectiveNodeId) return;
+    const silent = loadedDiffTargetRef.current !== "";
     if (diffMode === "checkpoint") {
       if (session && fromRef && toRef) {
-        void loadCheckpointDiff(session.id, fromRef, toRef, session.worktreePath);
+        void loadCheckpointDiff(session.id, fromRef, toRef, session.worktreePath, { silent });
       }
     } else {
-      void loadLiveWorktreeDiff(effectiveNodeId, effectiveWorktreePath, diffMode, effectiveBaseRef);
+      void loadLiveWorktreeDiff(effectiveNodeId, effectiveWorktreePath, diffMode, effectiveBaseRef, {
+        silent,
+      });
     }
   }
 
@@ -626,13 +687,17 @@ export function RightInspector({
         minWidth: 0,
       }}
     >
-      {/* Unified 48px Inspector Tab Header (P1-01) */}
+      {/* Unified 48px Inspector Tab Header (P1-01, FE-P0-6 drag region + macOS Overlay clearance) */}
       <div
         className="nous-topbar"
+        data-tauri-drag-region=""
         style={{
           height: "var(--topbar-height, 48px)",
           minHeight: "var(--topbar-height, 48px)",
-          padding: "0 10px",
+          paddingTop: 0,
+          paddingBottom: 0,
+          paddingRight: 10,
+          paddingLeft: Math.max(10, topBarLeftInset),
           borderBottom: "1px solid var(--border-hairline)",
           display: "flex",
           alignItems: "center",
@@ -641,7 +706,10 @@ export function RightInspector({
           flexShrink: 0,
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 3, minWidth: 0, overflowX: "auto" }}>
+        <div
+          data-tauri-drag-region=""
+          style={{ display: "flex", alignItems: "center", gap: 3, minWidth: 0, overflowX: "auto" }}
+        >
           {tabs.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -664,6 +732,8 @@ export function RightInspector({
             );
           })}
         </div>
+
+        <div data-tauri-drag-region="" style={{ flex: "1 1 0px", minWidth: 8, alignSelf: "stretch" }} />
 
         <div style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
           <button
@@ -731,7 +801,8 @@ export function RightInspector({
                         <button
                           key={m.id}
                           type="button"
-                          className={`nous-segmented-item ${diffMode === m.id ? "active" : ""}`}
+                          className="nous-segmented-item"
+                          data-active={diffMode === m.id ? "true" : "false"}
                           style={{ fontSize: 11.5, padding: "3px 8px" }}
                           onClick={() => setDiffMode(m.id)}
                         >
@@ -746,7 +817,7 @@ export function RightInspector({
                       onClick={handleManualRefreshDiff}
                       title="刷新 Diff"
                     >
-                      <RefreshCw size={12} className={diffLoading ? "animate-spin" : ""} />
+                      <RefreshCw size={12} className={diffLoading || diffRefreshing ? "animate-spin" : ""} />
                     </button>
                   </div>
 
@@ -825,6 +896,7 @@ export function RightInspector({
                     rawDiff={rawDiff}
                     theme={theme}
                     loading={diffLoading}
+                    refreshing={diffRefreshing}
                     error={diffError}
                     emptyMessage={emptyDiffMessage}
                     targetTurnIndex={canRollbackCurrent ? rollbackTargetTurnIndex : null}

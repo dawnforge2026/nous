@@ -350,16 +350,20 @@ describe("PR #15 HubServer hardening (P0-1, P1-1, P1-3, P2-1, P2-3)", () => {
     });
 
     await callMcpTool("nous_worktree_list", { repoPath: "/srv/ops/repo" });
-    await callMcpTool("nous_worktree_create", {
+    const createdWt = await callMcpTool("nous_worktree_create", {
       repoPath: "/srv/ops/repo",
       worktreePath: "/srv/ops/wt-feat",
       branch: "feat/test",
     });
+    expect(typeof createdWt.worktreeId).toBe("string");
+    expect(hub.orchestrator.getWorktree(String(createdWt.worktreeId))?.status).toBe("active");
+
     await callMcpTool("nous_worktree_remove", {
       repoPath: "/srv/ops/repo",
       worktreePath: "/srv/ops/wt-feat",
-      force: true,
+      force: false,
     });
+    expect(hub.orchestrator.getWorktree(String(createdWt.worktreeId))?.status).toBe("cleaned");
 
     const wtMethods = rpcCalls.slice(2).map((c) => `${c.nodeId}:${c.method}`);
     expect(wtMethods).toEqual([

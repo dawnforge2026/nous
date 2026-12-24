@@ -35,9 +35,10 @@ nous updates latest --json
 
 # Plan B Permissions: Bot capability is two-state (`L0` hard read-only vs `L1` read/write with mandatory Owner approval on L2; legacy `L2` maps to `L1`).
 # `--acp-policy bypass` relaxes local ACP prompts only — it NEVER overrides `L0` read-only limits or Hub `L2` tools, and delegation narrows permissions monotonically.
+# Root Token Budget: `--token-budget <n>` defaults to `10000000` (`0 = unlimited`) using cache-weighted effective token billing where cached tokens count at `0.1x`.
 nous bots create --name dev --node <nodeId> --provider codex-acp --model <model> --home <dir> \
-  --description "Backend specialist" --default-project <projectId> --policy L1 --acp-policy auto_l1 --json
-nous bots update dev --description "Lead backend engineer" --default-project <projectId|clear> --model <newModel> --effort high --acp-policy bypass --json
+  --description "Backend specialist" --default-project <projectId> --policy L1 --acp-policy auto_l1 --token-budget 10000000 --json
+nous bots update dev --description "Lead backend engineer" --default-project <projectId|clear> --model <newModel> --effort high --acp-policy bypass --token-budget 0 --json
 nous bots delete <botId> --json
 
 nous session list --active --json
@@ -45,6 +46,8 @@ nous session update --session <sessionId> --title "Release readiness review" --p
 nous session update --session <sessionId> --workstream <workstreamId|clear> --stage review --context-mode minimal --json
 nous session update --session <sessionId> --archive --json
 nous session delete --session <sessionId> --json
+# Recover from `ROOT_TOKEN_BUDGET_EXCEEDED` by rotating to a fresh root session while preserving unconsumed child reports and IM channel bindings
+nous session send --session <sessionId> --cwd <absPath> --prompt "Continue in fresh root" --allow-new-root --request-id req_new_root --json
 nous session steer --session <sessionId> --text "Focus only on failing unit tests" [--artifact <artId>] --json
 nous search "query" [--bot <botId>] [--workstream <workstreamId>] [--no-archived] --json
 

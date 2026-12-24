@@ -4,18 +4,22 @@ import { fileURLToPath } from "node:url";
 import { DiffFile } from "@git-diff-view/react";
 import { describe, expect, it } from "vitest";
 import {
+  authenticateHubSession,
   classifyWorktreeHealth,
   createDebouncedScheduler,
   formatByteSize,
   formatDraftReviewFeedback,
   formatNodeDisplay,
   formatPermissionBadge,
+  getHubApiToken,
   getSessionDisplayTitle,
+  hubFetch,
   isInsecureRemoteHttp,
   normalizePermissionCapability,
   parseUnifiedDiff,
   parseWorkstreamTags,
   scaleCanvasPoint,
+  setHubApiToken,
   suggestDocSlug,
   toWsUrl,
   utf8ByteLength,
@@ -34,6 +38,7 @@ import {
   formatToolPayload,
   parseChannelMessage,
   parseChildReport,
+  resolveCheckpointDiffRefs,
   splitUnifiedDiffByFile,
   stabilizeStreamingMarkdown,
 } from "./lib/chat-stream.js";
@@ -48,22 +53,34 @@ import {
   formatShortcut,
   inspectorShortcutLabel,
 } from "./lib/platform.js";
+import { saveHubCredential, setAutostartEnabled } from "./lib/tauri-bridge.js";
 import { SKILL_SLUG_RE } from "./components/BotKnowledgeEditor.js";
+import { parseHighlightedSnippetSegments } from "./components/CommandPalette.js";
+import { ConfirmQueueController } from "./components/ConfirmDialog.js";
 import { shouldAutoCollapseDiffFile } from "./components/DiffViewerPanel.js";
-import { isNewerSemver, WEB_APP_VERSION } from "./components/UpdateBanner.js";
-import { describeCronExpression, parseMaxDelegationDepth } from "./views/BotHubView.js";
+import {
+  isNewerSemver,
+  scheduleStartupUpdateCheck,
+  WEB_APP_VERSION,
+} from "./components/UpdateBanner.js";
+import {
+  DEFAULT_TOKEN_BUDGET_PER_ROOT,
+  describeCronExpression,
+  parseMaxDelegationDepth,
+  parseTokenBudgetPerRoot,
+} from "./views/BotHubView.js";
 
 describe("@nous/web cockpit utilities", () => {
   it("compares SemVer release tags accurately for updater notifications", () => {
-    expect(WEB_APP_VERSION).toBe("0.7.0");
-    expect(isNewerSemver("v0.7.1", "0.7.0")).toBe(true);
-    expect(isNewerSemver("0.8.0", "0.7.0")).toBe(true);
+    expect(WEB_APP_VERSION).toBe("0.7.1");
+    expect(isNewerSemver("v0.7.2", "0.7.1")).toBe(true);
+    expect(isNewerSemver("0.8.0", "0.7.1")).toBe(true);
     expect(isNewerSemver("1.0.0", "0.9.9")).toBe(true);
-    expect(isNewerSemver("v0.7.0", "0.7.0")).toBe(false);
-    expect(isNewerSemver("0.6.1", "0.7.0")).toBe(false);
-    expect(isNewerSemver("0.7.0", "0.7.0-rc.1")).toBe(true);
-    expect(isNewerSemver("0.7.0-rc.1", "0.7.0")).toBe(false);
-    expect(isNewerSemver("not-a-version", "0.7.0")).toBe(false);
+    expect(isNewerSemver("v0.7.1", "0.7.1")).toBe(false);
+    expect(isNewerSemver("0.7.0", "0.7.1")).toBe(false);
+    expect(isNewerSemver("0.7.1", "0.7.1-rc.1")).toBe(true);
+    expect(isNewerSemver("0.7.1-rc.1", "0.7.1")).toBe(false);
+    expect(isNewerSemver("not-a-version", "0.7.1")).toBe(false);
   });
 
   it("PR #15 P2-3: coalesces burst WS durable refreshes via createDebouncedScheduler", async () => {
@@ -986,5 +1003,460 @@ describe("@nous/web cockpit utilities", () => {
       message: "已驳回知识提案",
     });
   });
+
+  // =========================================================================
+  // PR #19 (v0.7.1) Web & Desktop UX Hardening Regression Tests
+  // =========================================================================
+
+  it("PR #19 FE-P0-3 / FE-P1-5: setAutostartEnabled(false) returns { ok: true, enabled: false } and surfaces errors cleanly (plus saveHubCredential errors)", async () => {
+    const g = globalThis as unknown as {
+      window?: {
+        __TAURI_INTERNALS__?: {
+          invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+        };
+      };
+    };
+    const prevWindow = g.window;
+
+    try {
+      // 1. Non-Tauri environment returns { ok: false }
+      delete g.window;
+      const nonTauri = await setAutostartEnabled(false);
+      expect(nonTauri.ok).toBe(false);
+      expect(nonTauri.enabled).toBe(true);
+      expect(nonTauri.error).toBeTruthy();
+
+      const nonTauriCred = await saveHubCredential("http://127.0.0.1:8787", "tok_test");
+      expect(nonTauriCred.ok).toBe(false);
+      expect(nonTauriCred.error).toBeTruthy();
+
+      // 2. Tauri invoke resolves `false` when disabling autostart -> MUST be { ok: true, enabled: false }
+      g.window = {
+        __TAURI_INTERNALS__: {
+          invoke: async (cmd: string, args?: Record<string, unknown>) => {
+            if (cmd === "set_autostart_enabled") {
+              return Boolean(args?.enabled);
+            }
+            if (cmd === "save_hub_credential") {
+              return true;
+            }
+            throw new Error(`unexpected cmd: ${cmd}`);
+          },
+        },
+      };
+
+      expect(await setAutostartEnabled(false)).toEqual({ ok: true, enabled: false });
+      expect(await setAutostartEnabled(true)).toEqual({ ok: true, enabled: true });
+      expect(await saveHubCredential("http://127.0.0.1:8787", "tok_ok")).toEqual({ ok: true });
+
+      // 3. Tauri invoke rejects with OS permission / keyring error -> { ok: false, error }
+      g.window = {
+        __TAURI_INTERNALS__: {
+          invoke: async (cmd: string) => {
+            if (cmd === "set_autostart_enabled") {
+              throw new Error("Permission denied modifying Login Items");
+            }
+            if (cmd === "save_hub_credential") {
+              throw new Error("OS keyring locked");
+            }
+            return null;
+          },
+        },
+      };
+
+      const errDisable = await setAutostartEnabled(false);
+      expect(errDisable).toEqual({
+        ok: false,
+        enabled: true,
+        error: "Permission denied modifying Login Items",
+      });
+
+      const errEnable = await setAutostartEnabled(true);
+      expect(errEnable).toEqual({
+        ok: false,
+        enabled: false,
+        error: "Permission denied modifying Login Items",
+      });
+
+      const errCred = await saveHubCredential("http://127.0.0.1:8787", "tok_fail");
+      expect(errCred).toEqual({
+        ok: false,
+        error: "OS keyring locked",
+      });
+    } finally {
+      if (prevWindow === undefined) {
+        delete g.window;
+      } else {
+        g.window = prevWindow;
+      }
+    }
+  });
+
+  it("PR #19 FE-P0-5: enforces ZERO `nous-segmented-item active` class mistakes across apps/web/src", () => {
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const walk = (dir: string): string[] => {
+      const files: string[] = [];
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          files.push(...walk(full));
+        } else if (/\.(?:ts|tsx)$/.test(entry.name) && !entry.name.endsWith(".test.ts")) {
+          files.push(full);
+        }
+      }
+      return files;
+    };
+
+    const violations: string[] = [];
+    // Matches either literal `nous-segmented-item active` or template `nous-segmented-item ${... ? "active" : ""}`
+    const badSegmentedRe = /nous-segmented-item[^"\n`]*\bactive\b/;
+    for (const file of walk(srcRoot)) {
+      const stripped = readFileSync(file, "utf8")
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/\/\/.*$/gm, "");
+      if (badSegmentedRe.test(stripped)) {
+        violations.push(file);
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it("PR #19 FE-P1-5: ConfirmDialog queue enforces single-settle idempotency and never swallows queued dialogs", async () => {
+    const ctrl = new ConfirmQueueController<{ title: string }>();
+
+    const p1 = ctrl.enqueue({ title: "Dialog 1" });
+    const p2 = ctrl.enqueue({ title: "Dialog 2" });
+    const p3 = ctrl.enqueue({ title: "Dialog 3" });
+
+    const firstId = ctrl.active!.id;
+    expect(ctrl.active?.options.title).toBe("Dialog 1");
+
+    // First settle dismisses Dialog 1 and advances active to Dialog 2
+    expect(ctrl.settle(false, firstId)).toBe(true);
+    expect(ctrl.active?.options.title).toBe("Dialog 2");
+    const secondId = ctrl.active!.id;
+    expect(secondId).not.toBe(firstId);
+
+    // Duplicate settle with Dialog 1's ID (e.g. Dialog.Close + onOpenChange) MUST be a no-op and MUST NOT swallow Dialog 2!
+    expect(ctrl.settle(false, firstId)).toBe(false);
+    expect(ctrl.settle(true, firstId)).toBe(false);
+    expect(ctrl.active?.options.title).toBe("Dialog 2");
+
+    // Settle Dialog 2 as accepted -> advances to Dialog 3
+    expect(ctrl.settle(true, secondId)).toBe(true);
+    expect(ctrl.active?.options.title).toBe("Dialog 3");
+    const thirdId = ctrl.active!.id;
+
+    // Duplicate settle for Dialog 2 is ignored
+    expect(ctrl.settle(false, secondId)).toBe(false);
+    expect(ctrl.active?.options.title).toBe("Dialog 3");
+
+    // Settle Dialog 3 -> queue empty
+    expect(ctrl.settle(false, thirdId)).toBe(true);
+    expect(ctrl.active).toBeNull();
+    expect(ctrl.settle(false)).toBe(false);
+
+    expect(await Promise.all([p1, p2, p3])).toEqual([false, true, false]);
+  });
+
+  it("PR #19 FE-P1-1: UpdateBanner startup timer survives early cancellation/remount and fires once with latest callback", () => {
+    const alreadyCheckedRef = { current: false };
+    let scheduledFn: (() => void) | null = null;
+    let clearedCount = 0;
+    let activeHandle = 0;
+
+    const fakeSetTimer = (fn: () => void, ms: number) => {
+      expect(ms).toBe(3000);
+      scheduledFn = fn;
+      activeHandle += 1;
+      return activeHandle as unknown as ReturnType<typeof setTimeout>;
+    };
+    const fakeClearTimer = () => {
+      clearedCount += 1;
+      scheduledFn = null;
+    };
+
+    const calls: string[] = [];
+    let currentTag = "initial";
+
+    // Mount 1 (e.g. React StrictMode first effect run) cancelled before 3s fires
+    const cleanup1 = scheduleStartupUpdateCheck({
+      alreadyCheckedRef,
+      trigger: () => calls.push(currentTag),
+      delayMs: 3000,
+      setTimer: fakeSetTimer,
+      clearTimer: fakeClearTimer,
+    });
+    expect(alreadyCheckedRef.current).toBe(false);
+    cleanup1();
+    expect(clearedCount).toBe(1);
+    expect(alreadyCheckedRef.current).toBe(false);
+
+    // Mount 2 (real mount) updates tag before timer fires -> fires once with latest tag
+    currentTag = "settled-desktop-info";
+    const cleanup2 = scheduleStartupUpdateCheck({
+      alreadyCheckedRef,
+      trigger: () => calls.push(currentTag),
+      delayMs: 3000,
+      setTimer: fakeSetTimer,
+      clearTimer: fakeClearTimer,
+    });
+    expect(scheduledFn).not.toBeNull();
+    expect(alreadyCheckedRef.current).toBe(false);
+
+    // Fire timer after 3s
+    scheduledFn!();
+    expect(alreadyCheckedRef.current).toBe(true);
+    expect(calls).toEqual(["settled-desktop-info"]);
+
+    // Subsequent mount/re-schedule after startup check already ran is a no-op
+    scheduledFn = null;
+    scheduleStartupUpdateCheck({
+      alreadyCheckedRef,
+      trigger: () => calls.push("should-not-run"),
+      delayMs: 3000,
+      setTimer: fakeSetTimer,
+      clearTimer: fakeClearTimer,
+    });
+    expect(scheduledFn).toBeNull();
+    expect(calls).toEqual(["settled-desktop-info"]);
+    cleanup2();
+  });
+
+  it("PR #19 FE-P1-5: parseTokenBudgetPerRoot preserves 0 (unlimited), defaults to 10M, and rejects negative/invalid values", () => {
+    expect(DEFAULT_TOKEN_BUDGET_PER_ROOT).toBe(10_000_000);
+    expect(parseTokenBudgetPerRoot("0")).toBe(0);
+    expect(parseTokenBudgetPerRoot(0)).toBe(0);
+    expect(parseTokenBudgetPerRoot("10000000")).toBe(10_000_000);
+    expect(parseTokenBudgetPerRoot("250000.9")).toBe(250_000);
+    expect(parseTokenBudgetPerRoot("")).toBeUndefined();
+    expect(parseTokenBudgetPerRoot("   ")).toBeUndefined();
+    expect(parseTokenBudgetPerRoot("-1")).toBeUndefined();
+    expect(parseTokenBudgetPerRoot("not-a-number")).toBeUndefined();
+  });
+
+  it("PR #19 FE-NEW-P1-1: hubFetch explicitToken and authenticateHubSession persistToken=false never leak or clobber active Hub token", async () => {
+    const g = globalThis as unknown as {
+      fetch: typeof fetch;
+      window?: {
+        location?: { origin: string };
+        sessionStorage?: Storage;
+      };
+    };
+    const prevFetch = g.fetch;
+    const prevWindow = g.window;
+
+    const capturedCalls: Array<{ url: string; headers: Record<string, string> }> = [];
+    g.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headersObj: Record<string, string> = {};
+      if (init?.headers && typeof init.headers === "object") {
+        for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+          headersObj[k.toLowerCase()] = v;
+        }
+      }
+      capturedCalls.push({ url: String(input), headers: headersObj });
+      return new Response(JSON.stringify({ ok: true, authenticated: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    try {
+      setHubApiToken("hub-a-secret-token");
+      expect(getHubApiToken()).toBe("hub-a-secret-token");
+
+      // Default hubFetch sends active Hub A token
+      await hubFetch("http://hub-a.local:8787", "/api/v1/nodes");
+      expect(capturedCalls.at(-1)?.headers.authorization).toBe("Bearer hub-a-secret-token");
+
+      // (a) explicitToken: null MUST omit Authorization header completely (zero cross-Hub leak!)
+      await hubFetch("http://hub-b.local:8787", "/api/v1/auth/status", { explicitToken: null });
+      expect(capturedCalls.at(-1)?.url).toBe("http://hub-b.local:8787/api/v1/auth/status");
+      expect(capturedCalls.at(-1)?.headers.authorization).toBeUndefined();
+      expect(getHubApiToken()).toBe("hub-a-secret-token");
+
+      // (b) explicitToken: "hub-b-tok" uses "hub-b-tok" without mutating Hub A's global token
+      await hubFetch("http://hub-b.local:8787", "/api/v1/nodes", { explicitToken: "hub-b-tok" });
+      expect(capturedCalls.at(-1)?.headers.authorization).toBe("Bearer hub-b-tok");
+      expect(getHubApiToken()).toBe("hub-a-secret-token");
+
+      // (c1) authenticateHubSession(persistToken: false) in cross-origin mode returns token without clobbering Hub A
+      g.window = { location: { origin: "tauri://localhost" } };
+      const crossResolved = await authenticateHubSession("http://hub-b.local:8787", "  hub-b-tok  ", {
+        persistToken: false,
+      });
+      expect(crossResolved).toBe("hub-b-tok");
+      expect(getHubApiToken()).toBe("hub-a-secret-token");
+
+      // (c2) authenticateHubSession(persistToken: false) in same-origin mode returns null without wiping Hub A
+      g.window = { location: { origin: "http://hub-b.local:8787" } };
+      const sameOriginResolved = await authenticateHubSession("http://hub-b.local:8787", "hub-b-tok", {
+        persistToken: false,
+      });
+      expect(sameOriginResolved).toBeNull();
+      expect(getHubApiToken()).toBe("hub-a-secret-token");
+
+      // (c3) Default persistToken=true updates global token in cross-origin mode
+      g.window = { location: { origin: "tauri://localhost" } };
+      const committed = await authenticateHubSession("http://hub-b.local:8787", "hub-b-tok");
+      expect(committed).toBe("hub-b-tok");
+      expect(getHubApiToken()).toBe("hub-b-tok");
+    } finally {
+      setHubApiToken(null);
+      g.fetch = prevFetch;
+      if (prevWindow === undefined) {
+        delete g.window;
+      } else {
+        g.window = prevWindow;
+      }
+    }
+  });
+
+  it("PR #19 FE-NEW-P1-2: parseHighlightedSnippetSegments safely splits FTS5 <mark> tags and fallback queries without HTML injection", () => {
+    expect(
+      parseHighlightedSnippetSegments(
+        "…修复 <mark>workstream</mark> 检索 <mark>snippet</mark> 预览…",
+        "workstream",
+      ),
+    ).toEqual([
+      { text: "…修复 ", marked: false },
+      { text: "workstream", marked: true },
+      { text: " 检索 ", marked: false },
+      { text: "snippet", marked: true },
+      { text: " 预览…", marked: false },
+    ]);
+
+    // Case-insensitive <MARK> and hostile HTML tags stay plain text (never dangerouslySetInnerHTML)
+    expect(
+      parseHighlightedSnippetSegments(
+        "<img src=x onerror=alert(1)> <MARK>audit</MARK>",
+        "audit",
+      ),
+    ).toEqual([
+      { text: "<img src=x onerror=alert(1)> ", marked: false },
+      { text: "audit", marked: true },
+    ]);
+
+    // Fallback plain-text query highlighting escapes regex metacharacters cleanly
+    expect(
+      parseHighlightedSnippetSegments("Release v0.7.1 (rc) ready", "v0.7.1 (rc)"),
+    ).toEqual([
+      { text: "Release ", marked: false },
+      { text: "v0.7.1 (rc)", marked: true },
+      { text: " ready", marked: false },
+    ]);
+  });
+
+  it("PR #19 FE-NEW-P1-5: ConnectHubScreen uses in-flow drag strip (no fixed overlay) and all 7 non-chat views include drag regions", () => {
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const connectSrc = readFileSync(join(srcRoot, "components", "ConnectHubScreen.tsx"), "utf8");
+    expect(connectSrc).not.toContain('position: "fixed"');
+    expect(connectSrc).toContain('flexDirection: "column"');
+    expect(connectSrc).toContain('margin: "auto"');
+    expect(connectSrc).toContain("data-tauri-drag-region");
+
+    const sevenViews = [
+      "NeedsYouView.tsx",
+      "BotHubView.tsx",
+      "ProjectView.tsx",
+      "NodesView.tsx",
+      "BrowserTakeoverView.tsx",
+      "ObservatoryView.tsx",
+      "SettingsView.tsx",
+    ];
+    for (const viewFile of sevenViews) {
+      const content = readFileSync(join(srcRoot, "views", viewFile), "utf8");
+      expect(content, `${viewFile} should contain data-tauri-drag-region`).toContain(
+        "data-tauri-drag-region",
+      );
+    }
+  });
+
+  it("PR #19 P2: resolveCheckpointDiffRefs preserves user-selected fromRef/toRef on silent refreshes unless refs disappeared or initialDiffRange changed", () => {
+    const list = [
+      { refName: "refs/agentos/checkpoints/s1/turn/1" },
+      { refName: "refs/agentos/checkpoints/s1/turn/2" },
+      { refName: "refs/agentos/checkpoints/s1/turn/3" },
+    ];
+
+    // 1. Initial non-silent load selects latest two checkpoints
+    expect(
+      resolveCheckpointDiffRefs({
+        checkpoints: list,
+        silent: false,
+        currentFromRef: "HEAD",
+        currentToRef: "",
+        initialDiffRange: null,
+        initialRangeChanged: false,
+      }),
+    ).toEqual({
+      fromRef: "refs/agentos/checkpoints/s1/turn/2",
+      toRef: "refs/agentos/checkpoints/s1/turn/3",
+    });
+
+    // 2. Silent refresh after new turn MUST preserve user's manual selection (HEAD -> turn/1)
+    expect(
+      resolveCheckpointDiffRefs({
+        checkpoints: [...list, { refName: "refs/agentos/checkpoints/s1/turn/4" }],
+        silent: true,
+        currentFromRef: "HEAD",
+        currentToRef: "refs/agentos/checkpoints/s1/turn/1",
+        initialDiffRange: null,
+        initialRangeChanged: false,
+      }),
+    ).toEqual({
+      fromRef: "HEAD",
+      toRef: "refs/agentos/checkpoints/s1/turn/1",
+    });
+
+    // 3. Silent refresh preserves WORKING_TREE selection as well
+    expect(
+      resolveCheckpointDiffRefs({
+        checkpoints: list,
+        silent: true,
+        currentFromRef: "refs/agentos/checkpoints/s1/turn/1",
+        currentToRef: "WORKING_TREE",
+        initialDiffRange: null,
+        initialRangeChanged: false,
+      }),
+    ).toEqual({
+      fromRef: "refs/agentos/checkpoints/s1/turn/1",
+      toRef: "WORKING_TREE",
+    });
+
+    // 4. Silent refresh falls back cleanly if a rolled-back ref no longer exists
+    expect(
+      resolveCheckpointDiffRefs({
+        checkpoints: [{ refName: "refs/agentos/checkpoints/s1/turn/1" }],
+        silent: true,
+        currentFromRef: "refs/agentos/checkpoints/s1/turn/2",
+        currentToRef: "refs/agentos/checkpoints/s1/turn/3",
+        initialDiffRange: null,
+        initialRangeChanged: false,
+      }),
+    ).toEqual({
+      fromRef: "HEAD",
+      toRef: "refs/agentos/checkpoints/s1/turn/1",
+    });
+
+    // 5. Explicit new initialDiffRange overrides current selection even on silent refresh
+    expect(
+      resolveCheckpointDiffRefs({
+        checkpoints: list,
+        silent: true,
+        currentFromRef: "HEAD",
+        currentToRef: "refs/agentos/checkpoints/s1/turn/3",
+        initialDiffRange: {
+          fromRef: "refs/agentos/checkpoints/s1/turn/1",
+          toRef: "refs/agentos/checkpoints/s1/turn/2",
+        },
+        initialRangeChanged: true,
+      }),
+    ).toEqual({
+      fromRef: "refs/agentos/checkpoints/s1/turn/1",
+      toRef: "refs/agentos/checkpoints/s1/turn/2",
+    });
+  });
 });
+
 

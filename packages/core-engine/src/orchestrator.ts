@@ -357,10 +357,24 @@ export interface OutboxEffectRow {
   updatedAt: number;
 }
 
+export interface AffectedBatchParent {
+  parentSessionId: string;
+  batchId: string;
+  shouldWakeParent: boolean;
+}
+
+export interface StaleRunToCancel {
+  sessionId: string;
+  runId: string;
+  generation: number;
+}
+
 export interface ReconcileSummary {
   nodeId: string;
   reattachedRunIds: string[];
   retiredRunIds: string[];
+  staleRunsToCancel: StaleRunToCancel[];
+  affectedBatchParents: AffectedBatchParent[];
 }
 
 export interface RolloverAssessment {
@@ -528,12 +542,17 @@ export class CoreOrchestrator {
    * "Act only on proof" reconnect reconciliation:
    * - Runs still reported alive by the reconnecting node are kept attached (NEVER re-dispatched!).
    * - Runs previously `inflight`/`running` on this node that are ABSENT from `activeRuns` are
-   *   retired (outbox -> 'retired', job/session -> 'interrupted_unknown'), NEVER blindly replayed.
+   *   retired (outbox -> 'retired', job/session -> 'interrupted_unknown'), NEVER blindly replayed,
+   *   and advance any parent delegation batches awaiting those disrupted child sessions.
+   * - Active runs reported by the node whose Hub job/session is already cancelled, closed, unknown,
+   *   or behind `session.generation` are returned in `staleRunsToCancel` so Hub can cancel them.
    */
   public reconcileNodeRuns(nodeId: string, activeRuns: ActiveRunReport[]): ReconcileSummary {
     const activeMap = new Map(activeRuns.map((r) => [r.runId, r]));
     const reattachedRunIds: string[] = [];
     const retiredRunIds: string[] = [];
+    const staleRunsToCancel: StaleRunToCancel[] = [];
+    const rawAffectedParents: AffectedBatchParent[] = [];
     const published: DurableEventBroadcast[] = [];
     const now = Date.now();
 
@@ -546,7 +565,7 @@ export class CoreOrchestrator {
         .prepare(
           `SELECT id, run_id, session_id, generation, state
            FROM jobs
-           WHERE node_id = ? AND state IN ('running', 'waiting_approval')`,
+           WHERE node_id = ? AND state IN ('running', 'waiting_approval', 'stalled')`,
         )
         .all(nodeId) as Array<{
         id: string;
@@ -558,11 +577,25 @@ export class CoreOrchestrator {
 
       for (const job of inflightJobs) {
         const live = activeMap.get(job.run_id);
-        if (live && live.generation === job.generation) {
+        const sess = this.getSession(job.session_id);
+        if (
+          live &&
+          live.sessionId === job.session_id &&
+          live.generation === job.generation &&
+          sess &&
+          sess.status !== "closed" &&
+          sess.generation === job.generation
+        ) {
           reattachedRunIds.push(job.run_id);
-          this.coreDb.db
-            .prepare("UPDATE jobs SET last_activity_at = ? WHERE id = ?")
-            .run(now, job.id);
+          if (job.state === "stalled") {
+            this.coreDb.db
+              .prepare("UPDATE jobs SET state = 'running', last_activity_at = ? WHERE id = ?")
+              .run(now, job.id);
+          } else {
+            this.coreDb.db
+              .prepare("UPDATE jobs SET last_activity_at = ? WHERE id = ?")
+              .run(now, job.id);
+          }
         } else {
           retiredRunIds.push(job.run_id);
           this.coreDb.db
@@ -581,12 +614,12 @@ export class CoreOrchestrator {
             )
             .run(now, job.session_id, job.generation);
 
-          const sess = this.getSession(job.session_id);
-          if (sess) {
+          const refreshedSess = this.getSession(job.session_id);
+          if (refreshedSess) {
             published.push(
               this.appendEventInTx(
                 job.session_id,
-                sess.turnCount,
+                refreshedSess.turnCount,
                 job.generation,
                 "job_state",
                 { runId: job.run_id, state: "interrupted_unknown", reason: "node_reconcile_missing" },
@@ -594,6 +627,53 @@ export class CoreOrchestrator {
               ),
             );
           }
+          rawAffectedParents.push(
+            ...this.advanceOpenBatchesForDisruptedChildInTx(
+              job.session_id,
+              "interrupted_unknown (node reconnected without active run)",
+            ),
+          );
+        }
+      }
+
+      // Inspect every active run reported by the node and flag cancelled/closed/unknown/stale runs for cancellation
+      const reattachedSet = new Set(reattachedRunIds);
+      for (const live of activeRuns) {
+        if (reattachedSet.has(live.runId)) continue;
+        const sess = this.getSession(live.sessionId);
+        const job = this.coreDb.db
+          .prepare("SELECT id, session_id, generation, state FROM jobs WHERE run_id = ?")
+          .get(live.runId) as
+          | { id: string; session_id: string; generation: number; state: string }
+          | undefined;
+
+        const isUnknownSession = !sess;
+        const isClosedSession = sess?.status === "closed";
+        const isStaleSessionGen = Boolean(sess && live.generation < sess.generation);
+        const isUnknownOrMismatchedJob = !job || job.session_id !== live.sessionId;
+        const isTerminalJob = Boolean(
+          job &&
+            (job.state === "cancelled" ||
+              job.state === "failed" ||
+              job.state === "succeeded" ||
+              job.state === "stalled" ||
+              job.state === "interrupted_unknown"),
+        );
+        const isStaleJobGen = Boolean(job && live.generation < job.generation);
+
+        if (
+          isUnknownSession ||
+          isClosedSession ||
+          isStaleSessionGen ||
+          isUnknownOrMismatchedJob ||
+          isTerminalJob ||
+          isStaleJobGen
+        ) {
+          staleRunsToCancel.push({
+            sessionId: live.sessionId,
+            runId: live.runId,
+            generation: Math.max(sess?.generation ?? 0, job?.generation ?? 0, live.generation + 1),
+          });
         }
       }
     });
@@ -602,7 +682,8 @@ export class CoreOrchestrator {
       this.eventBus.emitDurable(evt);
     }
 
-    return { nodeId, reattachedRunIds, retiredRunIds };
+    const affectedBatchParents = this.mergeAffectedBatchParents(rawAffectedParents);
+    return { nodeId, reattachedRunIds, retiredRunIds, staleRunsToCancel, affectedBatchParents };
   }
 
   // ---------- Bots ----------
@@ -664,6 +745,19 @@ export class CoreOrchestrator {
       typeof params.defaultProjectId === "string" && params.defaultProjectId.trim().length > 0
         ? params.defaultProjectId.trim()
         : null;
+    if (
+      params.tokenBudgetPerRoot !== undefined &&
+      (typeof params.tokenBudgetPerRoot !== "number" ||
+        !Number.isFinite(params.tokenBudgetPerRoot) ||
+        params.tokenBudgetPerRoot < 0)
+    ) {
+      throw new GuardrailError(
+        "INVALID_TOKEN_BUDGET",
+        `Invalid tokenBudgetPerRoot: ${String(params.tokenBudgetPerRoot)} (must be >= 0; 0 = unlimited)`,
+      );
+    }
+    const tokenBudgetPerRoot =
+      params.tokenBudgetPerRoot !== undefined ? Math.trunc(params.tokenBudgetPerRoot) : 10_000_000;
     const now = Date.now();
     const configJson = JSON.stringify({
       slug,
@@ -690,7 +784,7 @@ export class CoreOrchestrator {
         params.defaultEffort ?? "medium",
         params.permissionPolicy ?? "L1",
         params.maxDelegationDepth ?? 3,
-        params.tokenBudgetPerRoot ?? 2_000_000,
+        tokenBudgetPerRoot,
         params.homeDir,
         JSON.stringify(params.enabledSkills ?? []),
         configJson,
@@ -800,8 +894,19 @@ export class CoreOrchestrator {
       typeof patch.maxDelegationDepth === "number" && Number.isFinite(patch.maxDelegationDepth)
         ? Math.max(0, Math.min(10, Math.trunc(patch.maxDelegationDepth)))
         : existing.maxDelegationDepth;
+    if (
+      patch.tokenBudgetPerRoot !== undefined &&
+      (typeof patch.tokenBudgetPerRoot !== "number" ||
+        !Number.isFinite(patch.tokenBudgetPerRoot) ||
+        patch.tokenBudgetPerRoot < 0)
+    ) {
+      throw new GuardrailError(
+        "INVALID_TOKEN_BUDGET",
+        `Invalid tokenBudgetPerRoot: ${String(patch.tokenBudgetPerRoot)} (must be >= 0; 0 = unlimited)`,
+      );
+    }
     const nextBudget =
-      typeof patch.tokenBudgetPerRoot === "number" && Number.isFinite(patch.tokenBudgetPerRoot) && patch.tokenBudgetPerRoot > 0
+      patch.tokenBudgetPerRoot !== undefined
         ? Math.trunc(patch.tokenBudgetPerRoot)
         : existing.tokenBudgetPerRoot;
     const nextSkills = patch.enabledSkills ?? existing.enabledSkills;
@@ -853,18 +958,36 @@ export class CoreOrchestrator {
     return this.getBot(existing.id);
   }
 
-  public deleteBot(idOrName: string): { deleted: boolean; botId?: string; deletedSessionIds: string[] } {
+  public deleteBot(
+    idOrName: string,
+  ): { deleted: boolean; botId?: string; deletedSessionIds: string[]; affectedBatchParents: AffectedBatchParent[] } {
     const existing = this.getBotByNameOrId(idOrName);
-    if (!existing) return { deleted: false, deletedSessionIds: [] };
+    if (!existing) return { deleted: false, deletedSessionIds: [], affectedBatchParents: [] };
 
     const deletedSessionIds: string[] = [];
+    const rawAffectedParents: AffectedBatchParent[] = [];
     this.coreDb.transaction(() => {
       const botSessionRows = this.coreDb.db
         .prepare("SELECT id FROM sessions WHERE bot_id = ?")
         .all(existing.id) as Array<{ id: string }>;
       const toDelete = this.collectDescendantSessionIds(botSessionRows.map((r) => r.id));
+      const deletedSet = new Set(toDelete);
+      const botNameBySessionId = new Map<string, string>();
+      for (const sid of toDelete) {
+        const s = this.getSession(sid);
+        const b = s ? this.getBot(s.botId) : null;
+        botNameBySessionId.set(sid, b?.name ?? s?.botId ?? existing.name);
+      }
       this.deleteSessionIdsInTx(toDelete);
       deletedSessionIds.push(...toDelete);
+      for (const sid of toDelete) {
+        rawAffectedParents.push(
+          ...this.advanceOpenBatchesForDisruptedChildInTx(sid, "deleted (bot removed)", {
+            excludeParentIds: deletedSet,
+            botNameHint: botNameBySessionId.get(sid),
+          }),
+        );
+      }
 
       const now = Date.now();
       this.coreDb.db
@@ -879,7 +1002,12 @@ export class CoreOrchestrator {
       this.coreDb.db.prepare("DELETE FROM bots WHERE id = ?").run(existing.id);
     });
 
-    return { deleted: true, botId: existing.id, deletedSessionIds };
+    return {
+      deleted: true,
+      botId: existing.id,
+      deletedSessionIds,
+      affectedBatchParents: this.mergeAffectedBatchParents(rawAffectedParents),
+    };
   }
 
   public getBot(botId: string): BotRecord | null {
@@ -1527,6 +1655,8 @@ export class CoreOrchestrator {
   ): WorkstreamSearchHit[] {
     const trimmed = query.trim();
     if (!trimmed) return [];
+    const tokens = [...new Set(trimmed.split(/\s+/).filter(Boolean))].slice(0, 16);
+    if (tokens.length === 0) return [];
     const safeLimit = Math.max(1, Math.min(100, Math.trunc(opts?.limit ?? 20) || 20));
     const statusFilter = opts?.status && opts.status !== "all" ? opts.status : null;
 
@@ -1538,15 +1668,18 @@ export class CoreOrchestrator {
       closure_summary: string | null;
       archived_at: number | null;
       updated_at: number;
+      snippet: string | null;
     };
 
+    const useFts = tokens.every((tok) => [...tok].length >= 3);
     let rows: RawWsSearchRow[];
-    if (trimmed.length >= 3) {
-      const ftsQuery = `"${trimmed.replaceAll('"', '""')}"`;
+    if (useFts) {
+      const ftsQuery = tokens.map((tok) => `"${tok.replaceAll('"', '""')}"`).join(" AND ");
       if (statusFilter) {
         rows = this.coreDb.db
           .prepare(
-            `SELECT w.id, w.title, w.status, w.brief_md, w.closure_summary, w.archived_at, w.updated_at
+            `SELECT w.id, w.title, w.status, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
+                    snippet(workstream_fts, -1, '<mark>', '</mark>', '…', 20) AS snippet
              FROM workstream_fts
              JOIN workstreams w ON w.id = workstream_fts.workstream_id
              WHERE workstream_fts MATCH ? AND w.status = ?
@@ -1557,7 +1690,8 @@ export class CoreOrchestrator {
       } else {
         rows = this.coreDb.db
           .prepare(
-            `SELECT w.id, w.title, w.status, w.brief_md, w.closure_summary, w.archived_at, w.updated_at
+            `SELECT w.id, w.title, w.status, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
+                    snippet(workstream_fts, -1, '<mark>', '</mark>', '…', 20) AS snippet
              FROM workstream_fts
              JOIN workstreams w ON w.id = workstream_fts.workstream_id
              WHERE workstream_fts MATCH ?
@@ -1567,36 +1701,55 @@ export class CoreOrchestrator {
           .all(ftsQuery, safeLimit) as RawWsSearchRow[];
       }
     } else {
-      const likePattern = `%${escapeSqlLike(trimmed)}%`;
-      if (statusFilter) {
-        rows = this.coreDb.db
-          .prepare(
-            `SELECT w.id, w.title, w.status, w.brief_md, w.closure_summary, w.archived_at, w.updated_at
-             FROM workstreams w
-             WHERE (w.title LIKE ? ESCAPE '\\' OR w.brief_md LIKE ? ESCAPE '\\' OR COALESCE(w.closure_summary, '') LIKE ? ESCAPE '\\')
-               AND w.status = ?
-             ORDER BY w.updated_at DESC
-             LIMIT ?`,
-          )
-          .all(likePattern, likePattern, likePattern, statusFilter, safeLimit) as RawWsSearchRow[];
-      } else {
-        rows = this.coreDb.db
-          .prepare(
-            `SELECT w.id, w.title, w.status, w.brief_md, w.closure_summary, w.archived_at, w.updated_at
-             FROM workstreams w
-             WHERE w.title LIKE ? ESCAPE '\\' OR w.brief_md LIKE ? ESCAPE '\\' OR COALESCE(w.closure_summary, '') LIKE ? ESCAPE '\\'
-             ORDER BY w.updated_at DESC
-             LIMIT ?`,
-          )
-          .all(likePattern, likePattern, likePattern, safeLimit) as RawWsSearchRow[];
+      const whereParts: string[] = [];
+      const args: Array<string | number> = [];
+      for (const tok of tokens) {
+        const likePattern = `%${escapeSqlLike(tok)}%`;
+        whereParts.push(
+          "(w.title LIKE ? ESCAPE '\\' OR w.brief_md LIKE ? ESCAPE '\\' OR COALESCE(w.closure_summary, '') LIKE ? ESCAPE '\\')",
+        );
+        args.push(likePattern, likePattern, likePattern);
       }
+      if (statusFilter) {
+        whereParts.push("w.status = ?");
+        args.push(statusFilter);
+      }
+      args.push(safeLimit);
+      rows = this.coreDb.db
+        .prepare(
+          `SELECT w.id, w.title, w.status, w.brief_md, w.closure_summary, w.archived_at, w.updated_at,
+                  NULL AS snippet
+           FROM workstreams w
+           WHERE ${whereParts.join(" AND ")}
+           ORDER BY w.updated_at DESC
+           LIMIT ?`,
+        )
+        .all(...args) as RawWsSearchRow[];
     }
+
+    const pickFallbackSnippet = (r: RawWsSearchRow): string => {
+      const fields = [String(r.brief_md ?? ""), String(r.closure_summary ?? ""), String(r.title ?? "")];
+      for (const tok of tokens) {
+        const lowerTok = tok.toLowerCase();
+        for (const f of fields) {
+          if (f && f.toLowerCase().includes(lowerTok)) {
+            return this.buildFallbackSnippet(f, tok);
+          }
+        }
+      }
+      const primary = String(r.brief_md || r.closure_summary || r.title || "");
+      return this.buildFallbackSnippet(primary, tokens[0] ?? trimmed);
+    };
 
     const seen = new Set<string>();
     const out: WorkstreamSearchHit[] = [];
     for (const r of rows) {
       if (seen.has(r.id)) continue;
       seen.add(r.id);
+      const cleanSnippet =
+        typeof r.snippet === "string" && r.snippet.trim().length > 0
+          ? r.snippet.replace(/\s+/g, " ").trim()
+          : pickFallbackSnippet(r);
       out.push({
         workstreamId: String(r.id),
         title: String(r.title),
@@ -1605,6 +1758,7 @@ export class CoreOrchestrator {
         closureSummary: r.closure_summary ?? null,
         archivedAt: r.archived_at !== null && r.archived_at !== undefined ? Number(r.archived_at) : null,
         updatedAt: Number(r.updated_at),
+        ...(cleanSnippet ? { snippet: cleanSnippet } : {}),
       });
     }
     return out;
@@ -1859,13 +2013,15 @@ export class CoreOrchestrator {
         }
       }
 
-      // Root token budget circuit breaker
-      const rootTokens = this.getRootTreeTokenUsage(rootSessionId);
-      if (rootTokens >= bot.tokenBudgetPerRoot) {
-        throw new GuardrailError(
-          "ROOT_TOKEN_BUDGET_EXCEEDED",
-          `Root session ${rootSessionId} used ${rootTokens} tokens >= budget ${bot.tokenBudgetPerRoot}`,
-        );
+      // Root token budget circuit breaker (0 = unlimited)
+      if (bot.tokenBudgetPerRoot > 0) {
+        const rootTokens = this.getRootTreeTokenUsage(rootSessionId);
+        if (rootTokens >= bot.tokenBudgetPerRoot) {
+          throw new GuardrailError(
+            "ROOT_TOKEN_BUDGET_EXCEEDED",
+            `Root session ${rootSessionId} used ${rootTokens} effective tokens >= budget ${bot.tokenBudgetPerRoot}`,
+          );
+        }
       }
     }
 
@@ -2034,15 +2190,37 @@ export class CoreOrchestrator {
     }
   }
 
-  public deleteSession(sessionId: string): { deleted: boolean; deletedSessionIds: string[] } {
+  public deleteSession(
+    sessionId: string,
+  ): { deleted: boolean; deletedSessionIds: string[]; affectedBatchParents: AffectedBatchParent[] } {
     const existing = this.getSession(sessionId);
-    if (!existing) return { deleted: false, deletedSessionIds: [] };
+    if (!existing) return { deleted: false, deletedSessionIds: [], affectedBatchParents: [] };
     let deletedSessionIds: string[] = [];
+    const rawAffectedParents: AffectedBatchParent[] = [];
     this.coreDb.transaction(() => {
       deletedSessionIds = this.collectDescendantSessionIds([sessionId]);
+      const deletedSet = new Set(deletedSessionIds);
+      const botNameBySessionId = new Map<string, string>();
+      for (const id of deletedSessionIds) {
+        const s = this.getSession(id);
+        const b = s ? this.getBot(s.botId) : null;
+        botNameBySessionId.set(id, b?.name ?? s?.botId ?? "child-bot");
+      }
       this.deleteSessionIdsInTx(deletedSessionIds);
+      for (const id of deletedSessionIds) {
+        rawAffectedParents.push(
+          ...this.advanceOpenBatchesForDisruptedChildInTx(id, "deleted", {
+            excludeParentIds: deletedSet,
+            botNameHint: botNameBySessionId.get(id),
+          }),
+        );
+      }
     });
-    return { deleted: true, deletedSessionIds };
+    return {
+      deleted: true,
+      deletedSessionIds,
+      affectedBatchParents: this.mergeAffectedBatchParents(rawAffectedParents),
+    };
   }
 
   /**
@@ -2270,7 +2448,7 @@ export class CoreOrchestrator {
 
   public findOpenBatchForChild(childSessionId: string): DelegationBatchRecord | null {
     const rows = this.coreDb.db
-      .prepare("SELECT * FROM delegation_batches WHERE status = 'open' ORDER BY created_at DESC")
+      .prepare("SELECT * FROM delegation_batches WHERE status = 'open' ORDER BY created_at DESC, rowid DESC")
       .all() as Array<Record<string, unknown>>;
     for (const row of rows) {
       const batch = this.mapDelegationBatchRow(row);
@@ -2281,60 +2459,177 @@ export class CoreOrchestrator {
     return null;
   }
 
+  /**
+   * Matches both `'open'` and `'flushed'` batches for a delegated child session
+   * (preferring `'open'` first, then incomplete `'flushed'`, newest first) so post-error
+   * sibling completions under `wait_all_or_error` still record into `completed_sessions`.
+   */
+  public findBatchForChild(childSessionId: string): DelegationBatchRecord | null {
+    const rows = this.coreDb.db
+      .prepare(
+        `SELECT * FROM delegation_batches
+         WHERE status IN ('open', 'flushed')
+         ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END ASC, created_at DESC, rowid DESC`,
+      )
+      .all() as Array<Record<string, unknown>>;
+    let fallbackFlushed: DelegationBatchRecord | null = null;
+    for (const row of rows) {
+      const batch = this.mapDelegationBatchRow(row);
+      if (!batch.expectedSessions.includes(childSessionId)) continue;
+      if (batch.status === "open") return batch;
+      if (!batch.completedSessions.includes(childSessionId)) return batch;
+      if (!fallbackFlushed) fallbackFlushed = batch;
+    }
+    return fallbackFlushed;
+  }
+
+  private recordBatchChildCompletionInTx(
+    batchId: string,
+    childSessionId: string,
+    childStatus: "succeeded" | "failed",
+  ): { batch: DelegationBatchRecord; shouldWakeParent: boolean } {
+    const existing = this.getDelegationBatch(batchId);
+    if (!existing) {
+      throw new GuardrailError("DELEGATION_BATCH_NOT_FOUND", `Unknown delegation batch: ${batchId}`);
+    }
+    if (existing.status === "cancelled") {
+      return { batch: existing, shouldWakeParent: false };
+    }
+
+    const alreadyCompleted = existing.completedSessions.includes(childSessionId);
+    const nextCompleted = alreadyCompleted
+      ? existing.completedSessions
+      : [...existing.completedSessions, childSessionId];
+    const allCompleted = existing.expectedSessions.every((sid) => nextCompleted.includes(sid));
+    const now = Date.now();
+
+    if (existing.status === "flushed") {
+      if (!alreadyCompleted) {
+        this.coreDb.db
+          .prepare("UPDATE delegation_batches SET completed_sessions = ?, updated_at = ? WHERE id = ?")
+          .run(JSON.stringify(nextCompleted), now, batchId);
+      }
+      // For already-flushed batches:
+      // - `immediate`: wake on every newly completed child.
+      // - `wait_all_or_error`: coalesce remaining siblings after first-error flush and wake ONCE when all complete.
+      // - `wait_all` / duplicate completions: do not wake again.
+      const shouldWakeParent = alreadyCompleted
+        ? false
+        : existing.wakePolicy === "immediate"
+          ? true
+          : existing.wakePolicy === "wait_all_or_error"
+            ? allCompleted
+            : false;
+      return {
+        batch: this.getDelegationBatch(batchId)!,
+        shouldWakeParent,
+      };
+    }
+
+    let shouldWakeParent = false;
+    if (existing.wakePolicy === "immediate") {
+      shouldWakeParent = true;
+    } else if (existing.wakePolicy === "wait_all") {
+      shouldWakeParent = allCompleted;
+    } else if (existing.wakePolicy === "wait_all_or_error") {
+      shouldWakeParent = childStatus === "failed" || allCompleted;
+    }
+
+    const nextStatus: "open" | "flushed" = shouldWakeParent ? "flushed" : "open";
+    this.coreDb.db
+      .prepare(
+        "UPDATE delegation_batches SET completed_sessions = ?, status = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(JSON.stringify(nextCompleted), nextStatus, now, batchId);
+
+    return {
+      batch: this.getDelegationBatch(batchId)!,
+      shouldWakeParent,
+    };
+  }
+
   public recordBatchChildCompletion(
     batchId: string,
     childSessionId: string,
     childStatus: "succeeded" | "failed",
   ): { batch: DelegationBatchRecord; shouldWakeParent: boolean } {
-    return this.coreDb.transaction(() => {
-      const existing = this.getDelegationBatch(batchId);
-      if (!existing) {
-        throw new GuardrailError("DELEGATION_BATCH_NOT_FOUND", `Unknown delegation batch: ${batchId}`);
+    return this.coreDb.transaction(() =>
+      this.recordBatchChildCompletionInTx(batchId, childSessionId, childStatus),
+    );
+  }
+
+  private mergeAffectedBatchParents(entries: AffectedBatchParent[]): AffectedBatchParent[] {
+    const byKey = new Map<string, AffectedBatchParent>();
+    for (const entry of entries) {
+      const key = `${entry.parentSessionId}::${entry.batchId}`;
+      const existing = byKey.get(key);
+      if (existing) {
+        existing.shouldWakeParent = existing.shouldWakeParent || entry.shouldWakeParent;
+      } else {
+        byKey.set(key, { ...entry });
       }
-      if (existing.status === "cancelled") {
-        return { batch: existing, shouldWakeParent: false };
+    }
+    return [...byKey.values()];
+  }
+
+  private advanceOpenBatchesForDisruptedChildInTx(
+    childSessionId: string,
+    reason: string,
+    opts?: { excludeParentIds?: Set<string>; botNameHint?: string },
+  ): AffectedBatchParent[] {
+    const rows = this.coreDb.db
+      .prepare(
+        `SELECT * FROM delegation_batches
+         WHERE status IN ('open', 'flushed')
+         ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END ASC, created_at DESC, rowid DESC`,
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const affected: AffectedBatchParent[] = [];
+    let resolvedBotName: string | undefined = opts?.botNameHint;
+
+    for (const row of rows) {
+      const batch = this.mapDelegationBatchRow(row);
+      if (!batch.expectedSessions.includes(childSessionId)) continue;
+      if (batch.completedSessions.includes(childSessionId)) continue;
+      if (opts?.excludeParentIds?.has(batch.parentSessionId)) continue;
+
+      const parentSess = this.getSession(batch.parentSessionId);
+      if (!parentSess || parentSess.status === "closed") continue;
+
+      if (!resolvedBotName) {
+        const childSess = this.getSession(childSessionId);
+        const childBot = childSess ? this.getBot(childSess.botId) : null;
+        resolvedBotName = childBot?.name ?? childSess?.botId ?? "child-bot";
       }
 
-      const alreadyCompleted = existing.completedSessions.includes(childSessionId);
-      const nextCompleted = alreadyCompleted
-        ? existing.completedSessions
-        : [...existing.completedSessions, childSessionId];
-      const now = Date.now();
+      this.enqueuePendingChildReport({
+        parentSessionId: batch.parentSessionId,
+        childSessionId,
+        botName: resolvedBotName,
+        status: "failed",
+        summaryText: `Child session ${childSessionId} terminated (${reason}) before completing its delegated task.`,
+        batchId: batch.id,
+      });
 
-      if (existing.status === "flushed") {
-        if (!alreadyCompleted) {
-          this.coreDb.db
-            .prepare("UPDATE delegation_batches SET completed_sessions = ?, updated_at = ? WHERE id = ?")
-            .run(JSON.stringify(nextCompleted), now, batchId);
-        }
-        return {
-          batch: this.getDelegationBatch(batchId)!,
-          shouldWakeParent: !alreadyCompleted,
-        };
-      }
+      const res = this.recordBatchChildCompletionInTx(batch.id, childSessionId, "failed");
+      affected.push({
+        parentSessionId: batch.parentSessionId,
+        batchId: batch.id,
+        shouldWakeParent: res.shouldWakeParent,
+      });
+    }
 
-      const allCompleted = existing.expectedSessions.every((sid) => nextCompleted.includes(sid));
-      let shouldWakeParent = false;
-      if (existing.wakePolicy === "immediate") {
-        shouldWakeParent = true;
-      } else if (existing.wakePolicy === "wait_all") {
-        shouldWakeParent = allCompleted;
-      } else if (existing.wakePolicy === "wait_all_or_error") {
-        shouldWakeParent = childStatus === "failed" || allCompleted;
-      }
+    return affected;
+  }
 
-      const nextStatus: "open" | "flushed" = shouldWakeParent ? "flushed" : "open";
-      this.coreDb.db
-        .prepare(
-          "UPDATE delegation_batches SET completed_sessions = ?, status = ?, updated_at = ? WHERE id = ?",
-        )
-        .run(JSON.stringify(nextCompleted), nextStatus, now, batchId);
-
-      return {
-        batch: this.getDelegationBatch(batchId)!,
-        shouldWakeParent,
-      };
-    });
+  public advanceOpenBatchesForDisruptedChild(
+    childSessionId: string,
+    reason: string,
+  ): AffectedBatchParent[] {
+    return this.coreDb.transaction(() =>
+      this.mergeAffectedBatchParents(this.advanceOpenBatchesForDisruptedChildInTx(childSessionId, reason)),
+    );
   }
 
   public hasPendingUnreadyBatch(parentSessionId: string): boolean {
@@ -2386,68 +2681,132 @@ export class CoreOrchestrator {
     };
   }
 
+  public peekPendingChildReports(
+    parentSessionId: string,
+    opts?: { readyOnly?: boolean },
+  ): PendingChildReport[] {
+    type ReportRow = {
+      id: string;
+      parent_session_id: string;
+      child_session_id: string;
+      bot_name: string;
+      status: string;
+      summary_text: string;
+      batch_id: string | null;
+      created_at: number;
+      batch_wake_policy?: string | null;
+      batch_status?: string | null;
+      batch_expected_sessions?: string | null;
+      batch_completed_sessions?: string | null;
+    };
+
+    const parseSessionList = (raw: string | null | undefined): string[] => {
+      if (!raw) return [];
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+      } catch {
+        return [];
+      }
+    };
+
+    const FAILURE_REPORT_STATUSES = new Set(["failed", "error", "cancelled"]);
+
+    const rows: ReportRow[] = opts?.readyOnly
+      ? (this.coreDb.db
+          .prepare(
+            `SELECT r.id, r.parent_session_id, r.child_session_id, r.bot_name, r.status, r.summary_text, r.batch_id, r.created_at,
+                    b.wake_policy AS batch_wake_policy,
+                    b.status AS batch_status,
+                    b.expected_sessions AS batch_expected_sessions,
+                    b.completed_sessions AS batch_completed_sessions
+             FROM pending_child_reports r
+             LEFT JOIN delegation_batches b ON b.id = r.batch_id
+             WHERE r.parent_session_id = ?
+               AND r.consumed_at IS NULL
+               AND (r.batch_id IS NULL OR b.status IS NULL OR b.status = 'flushed')
+             ORDER BY r.created_at ASC, r.rowid ASC`,
+          )
+          .all(parentSessionId) as ReportRow[])
+      : (this.coreDb.db
+          .prepare(
+            `SELECT id, parent_session_id, child_session_id, bot_name, status, summary_text, batch_id, created_at
+             FROM pending_child_reports
+             WHERE parent_session_id = ? AND consumed_at IS NULL
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(parentSessionId) as ReportRow[]);
+
+    const filteredRows = opts?.readyOnly
+      ? rows.filter((r) => {
+          if (
+            r.batch_id !== null &&
+            r.batch_status === "flushed" &&
+            r.batch_wake_policy === "wait_all_or_error"
+          ) {
+            const expected = parseSessionList(r.batch_expected_sessions);
+            const completed = parseSessionList(r.batch_completed_sessions);
+            const allCompleted =
+              expected.length === 0 || expected.every((sid) => completed.includes(sid));
+            if (!allCompleted) {
+              return FAILURE_REPORT_STATUSES.has(r.status.toLowerCase());
+            }
+          }
+          return true;
+        })
+      : rows;
+
+    return filteredRows.map((r) => ({
+      id: r.id,
+      parentSessionId: r.parent_session_id,
+      childSessionId: r.child_session_id,
+      botName: r.bot_name,
+      status: r.status,
+      summaryText: r.summary_text,
+      batchId: r.batch_id ?? null,
+      createdAt: r.created_at,
+    }));
+  }
+
+  public markPendingChildReportsConsumed(reportIds: string[]): number {
+    const uniqueIds = [...new Set(reportIds.map((id) => id.trim()).filter(Boolean))];
+    if (uniqueIds.length === 0) return 0;
+    return this.coreDb.transaction(() => {
+      const now = Date.now();
+      const stmt = this.coreDb.db.prepare(
+        "UPDATE pending_child_reports SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",
+      );
+      let updated = 0;
+      for (const id of uniqueIds) {
+        const info = stmt.run(now, id);
+        updated += Number(info.changes);
+      }
+      return updated;
+    });
+  }
+
   public drainPendingChildReports(
     parentSessionId: string,
     opts?: { readyOnly?: boolean },
   ): PendingChildReport[] {
     return this.coreDb.transaction(() => {
-      type ReportRow = {
-        id: string;
-        parent_session_id: string;
-        child_session_id: string;
-        bot_name: string;
-        status: string;
-        summary_text: string;
-        batch_id: string | null;
-        created_at: number;
-      };
-
-      const rows: ReportRow[] = opts?.readyOnly
-        ? (this.coreDb.db
-            .prepare(
-              `SELECT r.id, r.parent_session_id, r.child_session_id, r.bot_name, r.status, r.summary_text, r.batch_id, r.created_at
-               FROM pending_child_reports r
-               LEFT JOIN delegation_batches b ON b.id = r.batch_id
-               WHERE r.parent_session_id = ?
-                 AND r.consumed_at IS NULL
-                 AND (r.batch_id IS NULL OR b.status IS NULL OR b.status = 'flushed')
-               ORDER BY r.created_at ASC`,
-            )
-            .all(parentSessionId) as ReportRow[])
-        : (this.coreDb.db
-            .prepare(
-              `SELECT id, parent_session_id, child_session_id, bot_name, status, summary_text, batch_id, created_at
-               FROM pending_child_reports
-               WHERE parent_session_id = ? AND consumed_at IS NULL
-               ORDER BY created_at ASC`,
-            )
-            .all(parentSessionId) as ReportRow[]);
-
-      if (rows.length === 0) return [];
+      const reports = this.peekPendingChildReports(parentSessionId, opts);
+      if (reports.length === 0) return [];
       const now = Date.now();
       const markConsumed = this.coreDb.db.prepare(
-        "UPDATE pending_child_reports SET consumed_at = ? WHERE id = ?",
+        "UPDATE pending_child_reports SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",
       );
-      for (const r of rows) {
+      for (const r of reports) {
         markConsumed.run(now, r.id);
       }
-      return rows.map((r) => ({
-        id: r.id,
-        parentSessionId: r.parent_session_id,
-        childSessionId: r.child_session_id,
-        botName: r.bot_name,
-        status: r.status,
-        summaryText: r.summary_text,
-        batchId: r.batch_id ?? null,
-        createdAt: r.created_at,
-      }));
+      return reports;
     });
   }
 
   public getRootTreeTokenUsage(rootSessionId: string): number {
     const row = this.coreDb.db
       .prepare(
-        `SELECT COALESCE(SUM(total_input_tokens + total_output_tokens), 0) AS total
+        `SELECT COALESCE(SUM(MAX(0, total_input_tokens - total_cached_tokens) + CAST(total_cached_tokens * 0.1 AS INTEGER) + total_output_tokens), 0) AS total
          FROM sessions WHERE root_session_id = ?`,
       )
       .get(rootSessionId) as { total: number };
@@ -2485,6 +2844,156 @@ export class CoreOrchestrator {
     return { level: "ok", windowRatio, stepCount: sess.stepCount };
   }
 
+  private rolloverSessionInTx(params: {
+    initialSess: SessionRecord;
+    reason: string;
+    newRoot: boolean;
+    now: number;
+  }): {
+    successor: SessionRecord;
+    brief: string;
+    event: DurableEventBroadcast;
+    newRootSessionId?: string;
+  } {
+    const { initialSess, reason, newRoot, now } = params;
+    const recentEvents = this.listSessionEvents(initialSess.id, { tail: 100 });
+    const brief = buildDeterministicContinuityBrief({
+      existingBrief: initialSess.continuityBrief,
+      events: recentEvents,
+      maxChars: 1500,
+    });
+
+    const nextSessionId = `sess_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const nextParentSessionId = newRoot ? null : initialSess.id;
+    const nextRootSessionId = newRoot ? nextSessionId : initialSess.rootSessionId;
+    const nextDelegationDepth = newRoot ? 0 : initialSess.delegationDepth;
+
+    this.coreDb.db
+      .prepare(
+        `INSERT INTO sessions (
+          id, bot_id, node_id, parent_session_id, root_session_id, delegation_depth,
+          entity_key, title, source, project_id, workstream_id, stage_tag, context_mode,
+          worktree_id, worktree_path, branch_name,
+          provider, model, effort, context_window_tokens,
+          continuity_brief, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        nextSessionId,
+        initialSess.botId,
+        initialSess.nodeId,
+        nextParentSessionId,
+        nextRootSessionId,
+        nextDelegationDepth,
+        initialSess.entityKey,
+        initialSess.title,
+        initialSess.source,
+        initialSess.projectId,
+        initialSess.workstreamId,
+        initialSess.stageTag,
+        initialSess.contextMode,
+        initialSess.worktreeId,
+        initialSess.worktreePath,
+        initialSess.branchName,
+        initialSess.provider,
+        initialSess.model,
+        initialSess.effort,
+        initialSess.contextWindowTokens,
+        brief,
+        now,
+        now,
+      );
+
+    // Migrate channel_bindings atomically from old session to successor session
+    this.coreDb.db
+      .prepare("UPDATE channel_bindings SET session_id = ?, updated_at = ? WHERE session_id = ?")
+      .run(nextSessionId, now, initialSess.id);
+
+    // Migrate unconsumed child reports & active delegation batches if this rolled-over session is a parent
+    this.coreDb.db
+      .prepare(
+        `UPDATE pending_child_reports SET parent_session_id = ?
+         WHERE parent_session_id = ? AND consumed_at IS NULL`,
+      )
+      .run(nextSessionId, initialSess.id);
+    this.coreDb.db
+      .prepare(
+        `UPDATE delegation_batches SET parent_session_id = ?, updated_at = ?
+         WHERE parent_session_id = ? AND status IN ('open', 'flushed')`,
+      )
+      .run(nextSessionId, now, initialSess.id);
+
+    // Rewrite expected/completed session IDs in any open/flushed delegation batch if this rolled-over session is a batch child
+    const activeBatches = this.coreDb.db
+      .prepare(
+        "SELECT id, expected_sessions, completed_sessions FROM delegation_batches WHERE status IN ('open', 'flushed')",
+      )
+      .all() as Array<{ id: string; expected_sessions: string; completed_sessions: string }>;
+    if (activeBatches.length > 0) {
+      const updateBatchSessions = this.coreDb.db.prepare(
+        "UPDATE delegation_batches SET expected_sessions = ?, completed_sessions = ?, updated_at = ? WHERE id = ?",
+      );
+      for (const b of activeBatches) {
+        let expected: string[] = [];
+        let completed: string[] = [];
+        try {
+          const parsed = JSON.parse(b.expected_sessions);
+          if (Array.isArray(parsed)) expected = parsed.filter((x): x is string => typeof x === "string");
+        } catch {
+          expected = [];
+        }
+        try {
+          const parsed = JSON.parse(b.completed_sessions);
+          if (Array.isArray(parsed)) completed = parsed.filter((x): x is string => typeof x === "string");
+        } catch {
+          completed = [];
+        }
+        const hasInExpected = expected.includes(initialSess.id);
+        const hasInCompleted = completed.includes(initialSess.id);
+        if (hasInExpected || hasInCompleted) {
+          const nextExpected = hasInExpected
+            ? [...new Set(expected.map((sid) => (sid === initialSess.id ? nextSessionId : sid)))]
+            : expected;
+          const nextCompleted = hasInCompleted
+            ? [...new Set(completed.map((sid) => (sid === initialSess.id ? nextSessionId : sid)))]
+            : completed;
+          updateBatchSessions.run(
+            JSON.stringify(nextExpected),
+            JSON.stringify(nextCompleted),
+            now,
+            b.id,
+          );
+        }
+      }
+    }
+
+    // Close old session & record rollover audit event
+    this.coreDb.db
+      .prepare("UPDATE sessions SET status = 'closed', continuity_brief = ?, updated_at = ? WHERE id = ?")
+      .run(brief, now, initialSess.id);
+
+    const event = this.appendEventInTx(
+      initialSess.id,
+      initialSess.turnCount,
+      initialSess.generation,
+      "session_rolled_over",
+      {
+        successorSessionId: nextSessionId,
+        ...(newRoot ? { newRootSessionId: nextSessionId } : {}),
+        reason,
+        continuityBrief: brief,
+      },
+      now,
+    );
+
+    return {
+      successor: this.getSession(nextSessionId)!,
+      brief,
+      event,
+      ...(newRoot ? { newRootSessionId: nextSessionId } : {}),
+    };
+  }
+
   // ---------- Idempotent Turn Submission (EventSink) ----------
 
   public submitTurn(params: {
@@ -2494,6 +3003,8 @@ export class CoreOrchestrator {
     userPrompt: string;
     cwd?: string;
     systemPrompt?: string;
+    systemContextUpdate?: string;
+    allowNewRootOnBudgetExceeded?: boolean;
     parentJobId?: string;
     artifacts?: unknown[];
     permissionLevel?: PermissionLevel;
@@ -2506,6 +3017,7 @@ export class CoreOrchestrator {
     deduplicated: boolean;
     sessionId: string;
     rolledOverFrom?: string;
+    newRootSessionId?: string;
     handoffInjected?: boolean;
     runId: string;
     jobId: string;
@@ -2535,6 +3047,7 @@ export class CoreOrchestrator {
         const saved = JSON.parse(existing.receipt_json ?? "{}") as {
           sessionId?: string;
           rolledOverFrom?: string;
+          newRootSessionId?: string;
           handoffInjected?: boolean;
           runId: string;
           jobId: string;
@@ -2545,6 +3058,7 @@ export class CoreOrchestrator {
           deduplicated: true,
           sessionId: saved.sessionId ?? params.sessionId,
           ...(saved.rolledOverFrom ? { rolledOverFrom: saved.rolledOverFrom } : {}),
+          ...(saved.newRootSessionId ? { newRootSessionId: saved.newRootSessionId } : {}),
           ...(saved.handoffInjected ? { handoffInjected: saved.handoffInjected } : {}),
           runId: saved.runId,
           jobId: saved.jobId,
@@ -2562,8 +3076,10 @@ export class CoreOrchestrator {
       const bot = this.getBot(initialSess.botId)!;
       const effectivePermission = narrowPermissionLevel(params.permissionLevel, bot.permissionPolicy);
       const effectiveAcpPermissionPolicy = params.acpPermissionPolicy ?? bot.acpPermissionPolicy;
-      const rootTokens = this.getRootTreeTokenUsage(initialSess.rootSessionId);
-      if (rootTokens >= bot.tokenBudgetPerRoot) {
+
+      const rootTokens = bot.tokenBudgetPerRoot > 0 ? this.getRootTreeTokenUsage(initialSess.rootSessionId) : 0;
+      const budgetExceeded = bot.tokenBudgetPerRoot > 0 && rootTokens >= bot.tokenBudgetPerRoot;
+      if (budgetExceeded && params.allowNewRootOnBudgetExceeded !== true) {
         throw new GuardrailError(
           "ROOT_TOKEN_BUDGET_EXCEEDED",
           `Root session ${initialSess.rootSessionId} exceeded token budget (${rootTokens}/${bot.tokenBudgetPerRoot})`,
@@ -2573,159 +3089,62 @@ export class CoreOrchestrator {
       const now = Date.now();
       let activeSess = initialSess;
       let rolledOverFrom: string | undefined;
+      let newRootSessionId: string | undefined;
       let handoffInjected = false;
       let dispatchedUserPrompt = params.userPrompt;
 
-      // 2. Production Auto-Rollover check (soft_warn / hard_rollover)
-      const rollover = this.assessRollover(initialSess.id);
-      if (rollover.level === "soft_warn") {
-        published.push(
-          this.appendEventInTx(
-            initialSess.id,
-            initialSess.turnCount,
-            initialSess.generation,
-            "rollover_warn",
-            {
-              windowRatio: rollover.windowRatio,
-              stepCount: rollover.stepCount,
-              reason: rollover.reason,
-            },
-            now,
-          ),
-        );
-      } else if (rollover.level === "hard_rollover") {
-        const recentEvents = this.listSessionEvents(initialSess.id, { tail: 100 });
-        const brief = buildDeterministicContinuityBrief({
-          existingBrief: initialSess.continuityBrief,
-          events: recentEvents,
-          maxChars: 1500,
+      // 2. Budget-triggered fresh-root rollover (when explicitly allowed) OR normal Auto-Rollover
+      if (budgetExceeded && params.allowNewRootOnBudgetExceeded === true) {
+        const rolled = this.rolloverSessionInTx({
+          initialSess,
+          reason: "budget_new_root",
+          newRoot: true,
+          now,
         });
-
-        const nextSessionId = `sess_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-        this.coreDb.db
-          .prepare(
-            `INSERT INTO sessions (
-              id, bot_id, node_id, parent_session_id, root_session_id, delegation_depth,
-              entity_key, title, source, project_id, workstream_id, stage_tag, context_mode,
-              worktree_id, worktree_path, branch_name,
-              provider, model, effort, context_window_tokens,
-              continuity_brief, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .run(
-            nextSessionId,
-            initialSess.botId,
-            initialSess.nodeId,
-            initialSess.id,
-            initialSess.rootSessionId,
-            initialSess.delegationDepth,
-            initialSess.entityKey,
-            initialSess.title,
-            initialSess.source,
-            initialSess.projectId,
-            initialSess.workstreamId,
-            initialSess.stageTag,
-            initialSess.contextMode,
-            initialSess.worktreeId,
-            initialSess.worktreePath,
-            initialSess.branchName,
-            initialSess.provider,
-            initialSess.model,
-            initialSess.effort,
-            initialSess.contextWindowTokens,
-            brief,
-            now,
-            now,
-          );
-
-        // Migrate channel_bindings atomically from old session to successor session
-        this.coreDb.db
-          .prepare("UPDATE channel_bindings SET session_id = ?, updated_at = ? WHERE session_id = ?")
-          .run(nextSessionId, now, initialSess.id);
-
-        // Migrate unconsumed child reports & open delegation batches if this rolled-over session is a parent
-        this.coreDb.db
-          .prepare(
-            `UPDATE pending_child_reports SET parent_session_id = ?
-             WHERE parent_session_id = ? AND consumed_at IS NULL`,
-          )
-          .run(nextSessionId, initialSess.id);
-        this.coreDb.db
-          .prepare(
-            `UPDATE delegation_batches SET parent_session_id = ?, updated_at = ?
-             WHERE parent_session_id = ? AND status = 'open'`,
-          )
-          .run(nextSessionId, now, initialSess.id);
-
-        // Rewrite expected/completed session IDs in any open delegation batch if this rolled-over session is a batch child
-        const openBatches = this.coreDb.db
-          .prepare("SELECT id, expected_sessions, completed_sessions FROM delegation_batches WHERE status = 'open'")
-          .all() as Array<{ id: string; expected_sessions: string; completed_sessions: string }>;
-        if (openBatches.length > 0) {
-          const updateBatchSessions = this.coreDb.db.prepare(
-            "UPDATE delegation_batches SET expected_sessions = ?, completed_sessions = ?, updated_at = ? WHERE id = ?",
-          );
-          for (const b of openBatches) {
-            let expected: string[] = [];
-            let completed: string[] = [];
-            try {
-              const parsed = JSON.parse(b.expected_sessions);
-              if (Array.isArray(parsed)) expected = parsed.filter((x): x is string => typeof x === "string");
-            } catch {
-              expected = [];
-            }
-            try {
-              const parsed = JSON.parse(b.completed_sessions);
-              if (Array.isArray(parsed)) completed = parsed.filter((x): x is string => typeof x === "string");
-            } catch {
-              completed = [];
-            }
-            const hasInExpected = expected.includes(initialSess.id);
-            const hasInCompleted = completed.includes(initialSess.id);
-            if (hasInExpected || hasInCompleted) {
-              const nextExpected = hasInExpected
-                ? [...new Set(expected.map((sid) => (sid === initialSess.id ? nextSessionId : sid)))]
-                : expected;
-              const nextCompleted = hasInCompleted
-                ? [...new Set(completed.map((sid) => (sid === initialSess.id ? nextSessionId : sid)))]
-                : completed;
-              updateBatchSessions.run(
-                JSON.stringify(nextExpected),
-                JSON.stringify(nextCompleted),
-                now,
-                b.id,
-              );
-            }
-          }
-        }
-
-        // Close old session & record rollover audit event
-        this.coreDb.db
-          .prepare("UPDATE sessions SET status = 'closed', continuity_brief = ?, updated_at = ? WHERE id = ?")
-          .run(brief, now, initialSess.id);
-        published.push(
-          this.appendEventInTx(
-            initialSess.id,
-            initialSess.turnCount,
-            initialSess.generation,
-            "session_rolled_over",
-            {
-              successorSessionId: nextSessionId,
-              reason: rollover.reason,
-              continuityBrief: brief,
-            },
-            now,
-          ),
-        );
-
-        activeSess = this.getSession(nextSessionId)!;
+        published.push(rolled.event);
+        activeSess = rolled.successor;
         rolledOverFrom = initialSess.id;
+        newRootSessionId = rolled.newRootSessionId;
         dispatchedUserPrompt = buildCoreHandoffPrompt({
-          continuityBrief: brief,
+          continuityBrief: rolled.brief,
           recentTurns: [],
           nextUserPrompt: params.userPrompt,
         });
         handoffInjected = true;
+      } else {
+        const rollover = this.assessRollover(initialSess.id);
+        if (rollover.level === "soft_warn") {
+          published.push(
+            this.appendEventInTx(
+              initialSess.id,
+              initialSess.turnCount,
+              initialSess.generation,
+              "rollover_warn",
+              {
+                windowRatio: rollover.windowRatio,
+                stepCount: rollover.stepCount,
+                reason: rollover.reason,
+              },
+              now,
+            ),
+          );
+        } else if (rollover.level === "hard_rollover") {
+          const rolled = this.rolloverSessionInTx({
+            initialSess,
+            reason: rollover.reason ?? "hard_rollover",
+            newRoot: false,
+            now,
+          });
+          published.push(rolled.event);
+          activeSess = rolled.successor;
+          rolledOverFrom = initialSess.id;
+          dispatchedUserPrompt = buildCoreHandoffPrompt({
+            continuityBrief: rolled.brief,
+            recentTurns: [],
+            nextUserPrompt: params.userPrompt,
+          });
+          handoffInjected = true;
+        }
       }
 
       // 3. Cross-Provider / Non-Native-Rollback Handoff: when turnCount > 0 && !nativeSessionRef
@@ -2825,6 +3244,10 @@ export class CoreOrchestrator {
       );
 
       // Enqueue outbox effect in 'turn' lane
+      const cleanContextUpdate =
+        typeof params.systemContextUpdate === "string" && params.systemContextUpdate.trim().length > 0
+          ? params.systemContextUpdate
+          : undefined;
       this.coreDb.db
         .prepare(
           `INSERT INTO outbox_effects (id, lane, session_id, run_id, generation, effect_type, target, payload_json, status, created_at, updated_at)
@@ -2848,6 +3271,7 @@ export class CoreOrchestrator {
             cwd: effectiveCwd,
             worktreeId: activeSess.worktreeId ?? undefined,
             systemPrompt: params.systemPrompt,
+            ...(cleanContextUpdate ? { systemContextUpdate: cleanContextUpdate } : {}),
             userPrompt: dispatchedUserPrompt,
             artifacts: params.artifacts ?? [],
             permissionLevel: effectivePermission,
@@ -2862,6 +3286,7 @@ export class CoreOrchestrator {
       const receipt = {
         sessionId: activeSess.id,
         ...(rolledOverFrom ? { rolledOverFrom } : {}),
+        ...(newRootSessionId ? { newRootSessionId } : {}),
         ...(handoffInjected ? { handoffInjected } : {}),
         runId,
         jobId,
@@ -3329,12 +3754,16 @@ export class CoreOrchestrator {
 
   // ---------- Cascade Cancel ----------
 
-  public cancelSessionTree(sessionId: string, reason = "user_cancelled"): { cancelledSessionIds: string[] } {
+  public cancelSessionTree(
+    sessionId: string,
+    reason = "user_cancelled",
+  ): { cancelledSessionIds: string[]; affectedBatchParents: AffectedBatchParent[] } {
     const target = this.getSession(sessionId);
     if (!target) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${sessionId}`);
 
     const now = Date.now();
     const cancelledSessionIds: string[] = [];
+    const rawAffectedParents: AffectedBatchParent[] = [];
     const published: DurableEventBroadcast[] = [];
 
     this.coreDb.transaction(() => {
@@ -3373,7 +3802,7 @@ export class CoreOrchestrator {
         this.coreDb.db
           .prepare(
             `UPDATE jobs SET state = 'cancelled', error_text = ?, finished_at = ?
-             WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval')`,
+             WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval', 'stalled')`,
           )
           .run(reason, now, s.id);
 
@@ -3387,7 +3816,7 @@ export class CoreOrchestrator {
         this.coreDb.db
           .prepare(
             `UPDATE delegation_batches SET status = 'cancelled', updated_at = ?
-             WHERE parent_session_id = ? AND status = 'open'`,
+             WHERE parent_session_id = ? AND status IN ('open', 'flushed')`,
           )
           .run(now, s.id);
 
@@ -3412,13 +3841,26 @@ export class CoreOrchestrator {
           this.appendEventInTx(s.id, s.turn_count, nextGen, "job_state", { state: "cancelled", reason }, now),
         );
       }
+
+      // Advance any surviving parent delegation batches awaiting one of the cancelled child sessions
+      const disruptionReason = reason.toLowerCase().includes("cancel") ? reason : `cancelled: ${reason}`;
+      for (const cancelledId of cancelledSessionIds) {
+        rawAffectedParents.push(
+          ...this.advanceOpenBatchesForDisruptedChildInTx(cancelledId, disruptionReason, {
+            excludeParentIds: toCancel,
+          }),
+        );
+      }
     });
 
     for (const evt of published) {
       this.eventBus.emitDurable(evt);
     }
 
-    return { cancelledSessionIds };
+    return {
+      cancelledSessionIds,
+      affectedBatchParents: this.mergeAffectedBatchParents(rawAffectedParents),
+    };
   }
 
   public getActiveRun(sessionId: string): {
@@ -3470,6 +3912,52 @@ export class CoreOrchestrator {
           text: params.text,
           mode: params.mode,
           ...(params.artifacts && params.artifacts.length > 0 ? { artifacts: params.artifacts } : {}),
+        },
+        now,
+      );
+    });
+    if (published) {
+      this.eventBus.emitDurable(published);
+    }
+    return published;
+  }
+
+  /**
+   * Appends a durable `error` event to a session inside a transaction and emits it on `eventBus`
+   * so Hub-side orchestration failures (such as budget-blocked child wakeups) remain visible.
+   */
+  public recordSessionErrorEvent(
+    sessionId: string,
+    params: {
+      code: string;
+      message: string;
+      turnIndex?: number;
+      retryable?: boolean;
+      meta?: Record<string, unknown>;
+    },
+  ): DurableEventBroadcast | null {
+    const sess = this.getSession(sessionId);
+    if (!sess) return null;
+    const now = Date.now();
+    const turnIndex =
+      typeof params.turnIndex === "number" && Number.isFinite(params.turnIndex) && params.turnIndex >= 0
+        ? Math.trunc(params.turnIndex)
+        : sess.turnCount;
+    let published: DurableEventBroadcast | null = null;
+    this.coreDb.transaction(() => {
+      const locked = this.getSession(sessionId);
+      if (!locked) return;
+      published = this.appendEventInTx(
+        locked.id,
+        turnIndex,
+        locked.generation,
+        "error",
+        {
+          ...(params.meta ?? {}),
+          type: "error",
+          code: params.code,
+          message: params.message,
+          retryable: params.retryable ?? false,
         },
         now,
       );
@@ -3588,7 +4076,12 @@ export class CoreOrchestrator {
   public searchHistory(
     query: string,
     limit = 20,
-    opts?: { botId?: string; workstreamId?: string; includeArchived?: boolean },
+    opts?: {
+      botId?: string;
+      workstreamId?: string;
+      rootSessionId?: string;
+      includeArchived?: boolean;
+    },
   ): SessionSearchHit[] {
     const trimmed = query.trim();
     if (!trimmed) return [];
@@ -3607,13 +4100,17 @@ export class CoreOrchestrator {
 
     const extraConditions: string[] = [];
     const extraParams: Array<string | number> = [];
-    if (opts?.botId) {
+    if (opts?.botId !== undefined) {
       extraConditions.push("s.bot_id = ?");
       extraParams.push(opts.botId);
     }
-    if (opts?.workstreamId) {
+    if (opts?.workstreamId !== undefined) {
       extraConditions.push("s.workstream_id = ?");
       extraParams.push(opts.workstreamId);
+    }
+    if (opts?.rootSessionId !== undefined) {
+      extraConditions.push("s.root_session_id = ?");
+      extraParams.push(opts.rootSessionId);
     }
     if (opts?.includeArchived === false) {
       extraConditions.push("s.archived = 0");
@@ -3676,7 +4173,12 @@ export class CoreOrchestrator {
   public searchSessionEvents(
     query: string,
     limit = 20,
-    opts?: { botId?: string; workstreamId?: string; includeArchived?: boolean },
+    opts?: {
+      botId?: string;
+      workstreamId?: string;
+      rootSessionId?: string;
+      includeArchived?: boolean;
+    },
   ): SessionSearchHit[] {
     return this.searchHistory(query, limit, opts);
   }
@@ -4335,9 +4837,12 @@ export class CoreOrchestrator {
     retryable: boolean,
     maxAttempts = 5,
     baseBackoffMs = 500,
-  ): void {
+    maxBackoffMs = 30_000,
+  ): { deadLettered: boolean; unlockedCheckpointSessionId?: string } {
     const now = Date.now();
     const published: DurableEventBroadcast[] = [];
+    let deadLettered = false;
+    let unlockedCheckpointSessionId: string | undefined;
 
     this.coreDb.transaction(() => {
       const row = this.coreDb.db
@@ -4359,6 +4864,7 @@ export class CoreOrchestrator {
 
       // Never auto-retry side-effecting node.run_turn if dispatch failed ambiguously unless explicitly retryable
       if (!retryable || row.attempts >= maxAttempts) {
+        deadLettered = true;
         this.coreDb.db
           .prepare("UPDATE outbox_effects SET status = 'dead', last_error = ?, updated_at = ? WHERE id = ?")
           .run(error, now, effectId);
@@ -4411,14 +4917,37 @@ export class CoreOrchestrator {
               )
               .run(now, row.run_id);
           }
-          this.coreDb.db
+          const unlockInfo = this.coreDb.db
             .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ? AND status = 'checkpointing'")
             .run(now, row.session_id);
+          if (Number(unlockInfo.changes) > 0) {
+            unlockedCheckpointSessionId = row.session_id;
+            const sess = this.getSession(row.session_id);
+            published.push(
+              this.appendEventInTx(
+                row.session_id,
+                sess?.turnCount ?? 0,
+                row.generation,
+                "job_state",
+                {
+                  runId: row.run_id ?? undefined,
+                  state: "idle",
+                  reason: "checkpoint_failed_unlocked",
+                  error,
+                },
+                now,
+              ),
+            );
+          }
         }
         return;
       }
 
-      const backoffMs = Math.min(30_000, Math.max(10, baseBackoffMs) * 2 ** Math.max(0, row.attempts - 1));
+      const effectiveCapMs = Math.max(10, Math.min(30_000, maxBackoffMs));
+      const backoffMs = Math.min(
+        effectiveCapMs,
+        Math.max(10, baseBackoffMs) * 2 ** Math.max(0, row.attempts - 1),
+      );
       this.coreDb.db
         .prepare(
           "UPDATE outbox_effects SET status = 'pending', next_retry_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
@@ -4429,6 +4958,37 @@ export class CoreOrchestrator {
     for (const evt of published) {
       this.eventBus.emitDurable(evt);
     }
+
+    return {
+      deadLettered,
+      ...(unlockedCheckpointSessionId ? { unlockedCheckpointSessionId } : {}),
+    };
+  }
+
+  /**
+   * Revives recently dead-lettered control-lane effects (`policy.approval_resolve`, `node.cancel`)
+   * targeting `targetNodeId` back to `status = 'pending'` for immediate delivery on `node.register` reconnect.
+   * Effects older than `withinMs` (by creation or last update) are never revived to prevent flapping loops.
+   */
+  public reviveRecentDeadControlEffects(
+    targetNodeId: string,
+    withinMs = 300_000,
+    now = Date.now(),
+  ): number {
+    const cutoff = now - Math.max(0, withinMs);
+    const info = this.coreDb.db
+      .prepare(
+        `UPDATE outbox_effects
+         SET status = 'pending', attempts = 0, next_retry_at = ?, updated_at = ?
+         WHERE target = ?
+           AND lane = 'control'
+           AND status = 'dead'
+           AND effect_type IN ('policy.approval_resolve', 'node.cancel')
+           AND created_at >= ?
+           AND updated_at >= ?`,
+      )
+      .run(now, now, targetNodeId, cutoff, cutoff);
+    return Number(info.changes);
   }
 
   /**
@@ -4441,16 +5001,19 @@ export class CoreOrchestrator {
   public recoverOrphanedInflightEffects(opts: { maxAttempts?: number; now?: number } = {}): {
     recovered: number;
     deadLettered: number;
+    unlockedCheckpointSessionIds: string[];
   } {
     const maxAttempts = opts.maxAttempts ?? 5;
     const now = opts.now ?? Date.now();
     let recovered = 0;
     let deadLettered = 0;
+    const unlockedCheckpointSessionIds: string[] = [];
+    const published: DurableEventBroadcast[] = [];
 
     this.coreDb.transaction(() => {
       const orphans = this.coreDb.db
         .prepare(
-          `SELECT id, session_id, run_id, effect_type, attempts
+          `SELECT id, session_id, run_id, generation, effect_type, attempts
            FROM outbox_effects
            WHERE status = 'inflight' AND effect_type != 'node.run_turn'`,
         )
@@ -4458,17 +5021,19 @@ export class CoreOrchestrator {
         id: string;
         session_id: string;
         run_id: string | null;
+        generation: number;
         effect_type: string;
         attempts: number;
       }>;
 
       for (const row of orphans) {
         if (row.attempts >= maxAttempts) {
+          const deadMsg = "Orphaned inflight effect exceeded maxAttempts across Hub restart";
           this.coreDb.db
             .prepare(
               "UPDATE outbox_effects SET status = 'dead', last_error = ?, updated_at = ? WHERE id = ?",
             )
-            .run("Orphaned inflight effect exceeded maxAttempts across Hub restart", now, row.id);
+            .run(deadMsg, now, row.id);
           if (row.effect_type === "git.checkpoint") {
             if (row.run_id) {
               this.coreDb.db
@@ -4477,9 +5042,28 @@ export class CoreOrchestrator {
                 )
                 .run(now, row.run_id);
             }
-            this.coreDb.db
+            const unlockInfo = this.coreDb.db
               .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ? AND status = 'checkpointing'")
               .run(now, row.session_id);
+            if (Number(unlockInfo.changes) > 0) {
+              unlockedCheckpointSessionIds.push(row.session_id);
+              const sess = this.getSession(row.session_id);
+              published.push(
+                this.appendEventInTx(
+                  row.session_id,
+                  sess?.turnCount ?? 0,
+                  row.generation,
+                  "job_state",
+                  {
+                    runId: row.run_id ?? undefined,
+                    state: "idle",
+                    reason: "checkpoint_failed_unlocked",
+                    error: deadMsg,
+                  },
+                  now,
+                ),
+              );
+            }
           }
           deadLettered++;
         } else {
@@ -4493,7 +5077,11 @@ export class CoreOrchestrator {
       }
     });
 
-    return { recovered, deadLettered };
+    for (const evt of published) {
+      this.eventBus.emitDurable(evt);
+    }
+
+    return { recovered, deadLettered, unlockedCheckpointSessionIds };
   }
 
   /**

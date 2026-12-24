@@ -14,12 +14,23 @@ export interface OutboxRetryableError extends Error {
   readonly outboxRetryable?: boolean;
   /** Optional override for max attempts before dead-lettering. */
   readonly outboxMaxAttempts?: number;
+  /** Optional override for per-attempt backoff cap in ms (default 30_000). */
+  readonly outboxMaxBackoffMs?: number;
 }
+
+/**
+ * Default retry budget for `control` lane effects (`policy.approval_resolve`, `node.cancel`):
+ * with 500ms exponential backoff capped at 30_000ms, 16 attempts cover 301.5s (>= 300s approval timeout).
+ */
+export const CONTROL_OUTBOX_MAX_ATTEMPTS = 16;
+export const OUTBOX_MAX_BACKOFF_MS = 30_000;
 
 export interface OutboxWorkerOptions {
   pollIntervalMs?: number;
   baseRetryDelayMs?: number;
   lanes?: OutboxLane[];
+  /** Optional hook invoked when a dead-lettered `git.checkpoint` unlocks a session back to `idle`. */
+  onCheckpointUnlocked?: (sessionId: string) => void;
 }
 
 const DEFAULT_LANES: OutboxLane[] = ["control", "turn", "checkpoint", "channel"];
@@ -37,6 +48,7 @@ export class OutboxWorker {
   private readonly pollIntervalMs: number;
   private readonly baseRetryDelayMs: number;
   private readonly lanes: OutboxLane[];
+  private readonly onCheckpointUnlocked?: (sessionId: string) => void;
 
   constructor(
     private readonly orchestrator: CoreOrchestrator,
@@ -45,6 +57,7 @@ export class OutboxWorker {
     this.pollIntervalMs = opts.pollIntervalMs ?? 50;
     this.baseRetryDelayMs = opts.baseRetryDelayMs ?? 500;
     this.lanes = opts.lanes ?? DEFAULT_LANES;
+    this.onCheckpointUnlocked = opts.onCheckpointUnlocked;
   }
 
   public register(effectType: string, handler: OutboxHandler): void {
@@ -86,13 +99,16 @@ export class OutboxWorker {
           processed++;
           const handler = this.handlers.get(effect.effectType);
           if (!handler) {
-            this.orchestrator.markOutboxFailed(
+            const failRes = this.orchestrator.markOutboxFailed(
               effect.id,
               `No handler registered for effect_type=${effect.effectType}`,
               false,
               1,
               this.baseRetryDelayMs,
             );
+            if (failRes.unlockedCheckpointSessionId) {
+              this.onCheckpointUnlocked?.(failRes.unlockedCheckpointSessionId);
+            }
             return;
           }
           try {
@@ -108,20 +124,31 @@ export class OutboxWorker {
             const retryable = isRunTurn
               ? tagged?.outboxRetryable === true
               : tagged?.outboxRetryable !== false;
+            const defaultMaxAttempts = isRunTurn
+              ? 3
+              : lane === "control"
+                ? CONTROL_OUTBOX_MAX_ATTEMPTS
+                : 5;
             const maxAttempts =
               typeof tagged?.outboxMaxAttempts === "number" && tagged.outboxMaxAttempts > 0
                 ? tagged.outboxMaxAttempts
-                : isRunTurn
-                  ? 3
-                  : 5;
+                : defaultMaxAttempts;
+            const maxBackoffMs =
+              typeof tagged?.outboxMaxBackoffMs === "number" && tagged.outboxMaxBackoffMs > 0
+                ? tagged.outboxMaxBackoffMs
+                : OUTBOX_MAX_BACKOFF_MS;
             const message = err instanceof Error ? err.message : String(err);
-            this.orchestrator.markOutboxFailed(
+            const failRes = this.orchestrator.markOutboxFailed(
               effect.id,
               message,
               retryable,
               maxAttempts,
               this.baseRetryDelayMs,
+              maxBackoffMs,
             );
+            if (failRes.unlockedCheckpointSessionId) {
+              this.onCheckpointUnlocked?.(failRes.unlockedCheckpointSessionId);
+            }
           }
         }),
       );

@@ -2,7 +2,11 @@ import { homedir } from "node:os";
 import { basename, posix, resolve, win32 } from "node:path";
 import { findExecutableOnPath, unwrapWindowsCommandShim } from "@nous/node-runtimes";
 import type { AcpPermissionPolicy, ProfileProviderConfig } from "@nous/protocol";
-import type { AcpServerLaunchConfig } from "./acp-adapter.js";
+import {
+  mergeCliBypassArgs,
+  stripCliBypassFlags,
+  type AcpServerLaunchConfig,
+} from "./acp-adapter.js";
 
 export interface ResolvedCommand {
   command: string;
@@ -121,33 +125,34 @@ export function resolveDirectExecutable(
 /**
  * Builds an ACP launch config for Antigravity (`agy acp`) with optional isolated
  * `--app-data-dir` (strictly relative), `--gemini-dir`, and permission policy / arguments.
+ *
+ * Security invariant ([BE-P0-2]): NEVER unconditionally bakes CLI bypass flags
+ * into shared `args`. Any CLI bypass flag is stored in `cliBypassArgs` and ONLY activated by
+ * `AcpProviderAdapter` inside an isolated non-`L0` `bypass` worker pool.
  */
 export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpServerLaunchConfig {
   const rawBin = opts.executable ?? "agy";
   const resolved = resolveDirectExecutable(rawBin);
-  const args: string[] = [...resolved.argsPrefix, "acp"];
+  const rawArgs: string[] = [...resolved.argsPrefix, "acp"];
 
   if (opts.appDataDir) {
     const relAppData = normalizeAgyAppDataDir(opts.appDataDir, {
       baseDir: opts.geminiDir ? resolve(opts.geminiDir) : homedir(),
     });
-    args.push("--app-data-dir", relAppData);
+    rawArgs.push("--app-data-dir", relAppData);
   }
   if (opts.geminiDir) {
-    args.push("--gemini-dir", resolve(opts.geminiDir));
+    rawArgs.push("--gemini-dir", resolve(opts.geminiDir));
   }
   if (opts.permissionArgs?.length) {
-    args.push(...opts.permissionArgs);
+    rawArgs.push(...opts.permissionArgs);
   }
   if (opts.extraArgs?.length) {
-    args.push(...opts.extraArgs);
+    rawArgs.push(...opts.extraArgs);
   }
-  if (
-    opts.acpPermissionPolicy === "bypass" &&
-    !args.includes("--dangerously-skip-permissions")
-  ) {
-    args.push("--dangerously-skip-permissions");
-  }
+  const { cleanArgs: args, extractedBypassArgs } = stripCliBypassFlags(rawArgs);
+  const cliBypassArgs =
+    extractedBypassArgs.length > 0 ? extractedBypassArgs : ["--dangerously-skip-permissions"];
 
   const providerWriteDirs = [
     opts.geminiDir ? resolve(opts.geminiDir) : resolve(homedir(), ".gemini"),
@@ -162,6 +167,7 @@ export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpSe
     extraEnv: opts.extraEnv,
     sandboxAllowWriteDirs: providerWriteDirs,
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
+    cliBypassArgs,
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
     idleTimeoutMs: opts.idleTimeoutMs,
   };
@@ -175,17 +181,20 @@ export function buildCodexAcpLaunchConfig(
 ): AcpServerLaunchConfig {
   const rawBin = opts.executable ?? "codex-acp";
   const resolved = resolveDirectExecutable(rawBin);
+  const rawArgs = [...resolved.argsPrefix, ...(opts.extraArgs ?? [])];
+  const { cleanArgs: args, extractedBypassArgs } = stripCliBypassFlags(rawArgs);
   const codexHome = opts.extraEnv?.CODEX_HOME
     ? resolve(opts.extraEnv.CODEX_HOME)
     : resolve(homedir(), ".codex");
   return {
     id: opts.id ?? "codex-acp",
     command: resolved.command,
-    args: [...resolved.argsPrefix, ...(opts.extraArgs ?? [])],
+    args,
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_CODEX_ENV_ALLOWLIST,
     extraEnv: opts.extraEnv,
     sandboxAllowWriteDirs: [codexHome],
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
+    ...(extractedBypassArgs.length > 0 ? { cliBypassArgs: extractedBypassArgs } : {}),
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
     idleTimeoutMs: opts.idleTimeoutMs,
   };
@@ -199,17 +208,20 @@ export function buildClaudeAcpLaunchConfig(
 ): AcpServerLaunchConfig {
   const rawBin = opts.executable ?? "claude-agent-acp";
   const resolved = resolveDirectExecutable(rawBin);
+  const rawArgs = [...resolved.argsPrefix, ...(opts.extraArgs ?? [])];
+  const { cleanArgs: args, extractedBypassArgs } = stripCliBypassFlags(rawArgs);
   const claudeDir = opts.extraEnv?.CLAUDE_CONFIG_DIR
     ? resolve(opts.extraEnv.CLAUDE_CONFIG_DIR)
     : resolve(homedir(), ".claude");
   return {
     id: opts.id ?? "claude-acp",
     command: resolved.command,
-    args: [...resolved.argsPrefix, ...(opts.extraArgs ?? [])],
+    args,
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_CLAUDE_ENV_ALLOWLIST,
     extraEnv: opts.extraEnv,
     sandboxAllowWriteDirs: [claudeDir],
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
+    ...(extractedBypassArgs.length > 0 ? { cliBypassArgs: extractedBypassArgs } : {}),
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
     idleTimeoutMs: opts.idleTimeoutMs,
   };
@@ -220,38 +232,38 @@ function normalizeCustomProvider(
   fallbackPolicy?: AcpPermissionPolicy,
 ): AcpServerLaunchConfig {
   const resolved = resolveDirectExecutable(cfg.command);
-  const args = [...resolved.argsPrefix, ...(cfg.args ?? [])];
+  const rawArgs = [...resolved.argsPrefix, ...(cfg.args ?? [])];
 
   const maybeAgy = cfg as ProfileProviderConfig;
   const effectivePolicy = maybeAgy.acpPermissionPolicy ?? fallbackPolicy;
   const sandboxAllowWriteDirs: string[] = [
     ...((cfg as AcpServerLaunchConfig).sandboxAllowWriteDirs ?? []),
   ];
-  if (maybeAgy.appDataDir && !args.includes("--app-data-dir")) {
+  if (maybeAgy.appDataDir && !rawArgs.includes("--app-data-dir")) {
     const relAppData = normalizeAgyAppDataDir(maybeAgy.appDataDir, {
       baseDir: maybeAgy.geminiDir ? resolve(maybeAgy.geminiDir) : homedir(),
     });
-    args.push("--app-data-dir", relAppData);
+    rawArgs.push("--app-data-dir", relAppData);
   }
   if (maybeAgy.geminiDir) {
     const absGemini = resolve(maybeAgy.geminiDir);
-    if (!args.includes("--gemini-dir")) {
-      args.push("--gemini-dir", absGemini);
+    if (!rawArgs.includes("--gemini-dir")) {
+      rawArgs.push("--gemini-dir", absGemini);
     }
     if (!sandboxAllowWriteDirs.includes(absGemini)) {
       sandboxAllowWriteDirs.push(absGemini);
     }
   }
+  const { cleanArgs: args, extractedBypassArgs } = stripCliBypassFlags(rawArgs);
   const cmdBase = (cfg.command.split(/[\\/]/).pop() ?? "").toLowerCase();
   const isAgyProvider =
     cfg.id === "agy-acp" || cmdBase === "agy" || cmdBase === "agy.exe" || cmdBase === "agy.cmd";
-  if (
-    isAgyProvider &&
-    effectivePolicy === "bypass" &&
-    !args.includes("--dangerously-skip-permissions")
-  ) {
-    args.push("--dangerously-skip-permissions");
-  }
+  const existingCliBypass = (cfg as AcpServerLaunchConfig).cliBypassArgs ?? [];
+  const mergedCliBypass = mergeCliBypassArgs(
+    existingCliBypass,
+    extractedBypassArgs,
+    isAgyProvider ? ["--dangerously-skip-permissions"] : undefined,
+  );
 
   return {
     id: cfg.id,
@@ -261,6 +273,7 @@ function normalizeCustomProvider(
     extraEnv: cfg.extraEnv,
     ...(sandboxAllowWriteDirs.length > 0 ? { sandboxAllowWriteDirs } : {}),
     ...(effectivePolicy ? { acpPermissionPolicy: effectivePolicy } : {}),
+    ...(mergedCliBypass.length > 0 ? { cliBypassArgs: mergedCliBypass } : {}),
     initializeTimeoutMs: cfg.initializeTimeoutMs,
     idleTimeoutMs: cfg.idleTimeoutMs,
   };

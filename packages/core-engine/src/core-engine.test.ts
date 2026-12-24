@@ -11,12 +11,14 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   ArtifactStore,
   cleanSessionPreviewText,
+  CONTROL_OUTBOX_MAX_ATTEMPTS,
   CoreDatabase,
   CoreEventBus,
   CoreOrchestrator,
   deriveAutoSessionTitle,
   GuardrailError,
   IdempotencyConflictError,
+  OUTBOX_MAX_BACKOFF_MS,
   OutboxWorker,
   SCHEMA_VERSION,
 } from "./index.js";
@@ -1441,6 +1443,1051 @@ describe("@nous/core-engine", () => {
     expect(drained.map((r) => r.childSessionId)).toEqual([c1.id, c2NextId]);
     expect(drained[0]?.summaryText).toBe("C1 finished before parent rollover");
     expect(drained[1]?.summaryText).toBe("C2_next finished after child rollover");
+
+    db.close();
+  });
+
+  it("v0.7.1 [BE-P0-1]: computes cache-weighted root token cost, supports 10M default & unlimited (0), budget_new_root rollover, systemContextUpdate, peek/consume reports, and recordSessionErrorEvent", () => {
+    const { db, bus, orch } = setupEngine();
+
+    // 1. Default tokenBudgetPerRoot is 10_000_000; 0 disables budget; negative rejected
+    const defaultBot = orch.createBot({
+      id: "bot-default-budget",
+      name: "default-budget-bot",
+      defaultNodeId: "node-1",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5-codex",
+      homeDir: "/home/test/.nous/bots/default",
+    });
+    expect(defaultBot.tokenBudgetPerRoot).toBe(10_000_000);
+
+    expect(() =>
+      orch.createBot({
+        name: "bad-budget-bot",
+        defaultNodeId: "node-1",
+        defaultProvider: "codex-acp",
+        defaultModel: "gpt-5-codex",
+        tokenBudgetPerRoot: -1,
+        homeDir: "/home/test/.nous/bots/bad",
+      }),
+    ).toThrow(GuardrailError);
+
+    const unlimitedBot = orch.createBot({
+      id: "bot-unlimited",
+      name: "unlimited-bot",
+      defaultNodeId: "node-1",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5-codex",
+      tokenBudgetPerRoot: 0,
+      homeDir: "/home/test/.nous/bots/unlimited",
+    });
+    expect(unlimitedBot.tokenBudgetPerRoot).toBe(0);
+
+    const updatedUnlimited = orch.updateBot(defaultBot.id, { tokenBudgetPerRoot: 0 })!;
+    expect(updatedUnlimited.tokenBudgetPerRoot).toBe(0);
+    expect(() => orch.updateBot(defaultBot.id, { tokenBudgetPerRoot: -10 })).toThrow(GuardrailError);
+
+    // 2. Cache-weighted effective cost across a 3-layer tree:
+    //    raw input = 2_600_000, cached = 2_350_000, output = 65_300
+    //    effective = (2_600_000 - 2_350_000) + floor(2_350_000 * 0.1) + 65_300 = 550_300
+    const strictBot = orch.createBot({
+      id: "bot-strict",
+      name: "strict-budget-bot",
+      defaultNodeId: "node-1",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5-codex",
+      tokenBudgetPerRoot: 600_000,
+      homeDir: "/home/test/.nous/bots/strict",
+    });
+    const ws = orch.createWorkstream({ title: "Budget Rollover Stream", briefMd: "Initial brief" });
+    const proj = orch.createProject({
+      name: "budget-repo",
+      nodeId: "node-1",
+      repoPath: "/workspace/budget-repo",
+      defaultBranch: "main",
+    });
+    const rootSess = orch.createSession({
+      botId: strictBot.id,
+      entityKey: "TASK-101",
+      title: "Root Coordinator",
+      source: "web",
+      projectId: proj.id,
+      workstreamId: ws.id,
+      stageTag: "plan",
+      contextMode: "minimal",
+      worktreeId: "wt_budget",
+      worktreePath: "/workspace/.nous-worktrees/budget",
+      branchName: "feat/budget",
+      contextWindowTokens: 128_000,
+    });
+    const childA = orch.createSession({ botId: strictBot.id, parentSessionId: rootSess.id, entityKey: "SUB-A" });
+    const childB = orch.createSession({ botId: strictBot.id, parentSessionId: childA.id, entityKey: "SUB-B" });
+
+    const rTurn = orch.submitTurn({
+      callerId: "test",
+      requestId: "b-t1",
+      sessionId: rootSess.id,
+      userPrompt: "Plan release steps",
+      systemContextUpdate: "Workstream brief v2: prioritize cache metrics.",
+    });
+    // Verify systemContextUpdate forwarded into node.run_turn outbox payload
+    const turnEffects = orch.claimPendingOutbox("turn", 10);
+    expect(turnEffects).toHaveLength(1);
+    expect((turnEffects[0]?.payload as { systemContextUpdate?: string }).systemContextUpdate).toBe(
+      "Workstream brief v2: prioritize cache metrics.",
+    );
+
+    orch.ingestTurnEvent({
+      sessionId: rootSess.id,
+      runId: rTurn.runId,
+      generation: rTurn.generation,
+      event: { type: "usage", inputTokens: 1_000_000, cachedTokens: 900_000, outputTokens: 20_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: rootSess.id,
+      runId: rTurn.runId,
+      generation: rTurn.generation,
+      event: { type: "done", finalText: "Planned release steps" },
+    });
+    const cTurn = orch.submitTurn({
+      callerId: "test",
+      requestId: "b-t2",
+      sessionId: childB.id,
+      userPrompt: "Run build",
+    });
+    orch.ingestTurnEvent({
+      sessionId: childB.id,
+      runId: cTurn.runId,
+      generation: cTurn.generation,
+      event: { type: "usage", inputTokens: 1_600_000, cachedTokens: 1_450_000, outputTokens: 45_300 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: childB.id,
+      runId: cTurn.runId,
+      generation: cTurn.generation,
+      event: { type: "done", finalText: "Build green" },
+    });
+
+    // Effective usage is 550_300 (< 600_000 budget!), while raw tokens remain intact for Observatory
+    expect(orch.getRootTreeTokenUsage(rootSess.id)).toBe(550_300);
+    const obs = orch.getObservatoryOverview();
+    expect(obs.tokens.totalInput).toBe(2_600_000);
+    expect(obs.tokens.totalCached).toBe(2_350_000);
+    expect(obs.tokens.totalOutput).toBe(65_300);
+
+    // Child creation still allowed while effective usage (550_300) < 600_000
+    const childC = orch.createSession({ botId: strictBot.id, parentSessionId: rootSess.id, entityKey: "SUB-C" });
+    expect(childC.rootSessionId).toBe(rootSess.id);
+
+    // Push effective usage past 600_000 (+60_000 uncached -> 610_300)
+    const cTurn2 = orch.submitTurn({
+      callerId: "test",
+      requestId: "b-t3",
+      sessionId: childC.id,
+      userPrompt: "Finalize audit",
+    });
+    orch.ingestTurnEvent({
+      sessionId: childC.id,
+      runId: cTurn2.runId,
+      generation: cTurn2.generation,
+      event: { type: "usage", inputTokens: 60_000, cachedTokens: 0, outputTokens: 0 },
+    });
+    expect(orch.getRootTreeTokenUsage(rootSess.id)).toBe(610_300);
+
+    // Without allowNewRootOnBudgetExceeded, both createSession and submitTurn throw ROOT_TOKEN_BUDGET_EXCEEDED
+    expect(() =>
+      orch.createSession({ botId: strictBot.id, parentSessionId: rootSess.id, entityKey: "SUB-OVER" }),
+    ).toThrow(GuardrailError);
+    expect(() =>
+      orch.submitTurn({
+        callerId: "test",
+        requestId: "b-over-1",
+        sessionId: rootSess.id,
+        userPrompt: "Blocked turn",
+      }),
+    ).toThrow(GuardrailError);
+
+    // Unlimited bot (tokenBudgetPerRoot = 0) never trips budget even with huge usage
+    const unlimSess = orch.createSession({ botId: unlimitedBot.id });
+    db.db
+      .prepare("UPDATE sessions SET total_input_tokens = 50000000, total_output_tokens = 5000000 WHERE id = ?")
+      .run(unlimSess.id);
+    const unlimChild = orch.createSession({ botId: unlimitedBot.id, parentSessionId: unlimSess.id, entityKey: "U1" });
+    expect(unlimChild.rootSessionId).toBe(unlimSess.id);
+    const unlimTurn = orch.submitTurn({
+      callerId: "test",
+      requestId: "unlim-1",
+      sessionId: unlimSess.id,
+      userPrompt: "Unlimited turn works",
+    });
+    expect(unlimTurn.sessionId).toBe(unlimSess.id);
+
+    // 3. allowNewRootOnBudgetExceeded: true rolls over to a fresh root with full state migration
+    orch.upsertChannelBinding("channel-a", "conv_budget_1", rootSess.id, { conversationKey: "conv_budget_1" });
+    const openBatch = orch.createDelegationBatch({
+      parentSessionId: rootSess.id,
+      workstreamId: ws.id,
+      wakePolicy: "wait_all",
+      expectedSessions: [childA.id, childC.id],
+    });
+    const queuedRep = orch.enqueuePendingChildReport({
+      parentSessionId: rootSess.id,
+      childSessionId: childA.id,
+      botName: "strict-budget-bot",
+      status: "succeeded",
+      summaryText: "Child A report pending migration",
+      batchId: openBatch.id,
+    });
+
+    const rolledEvents: Array<{ kind: string; sessionId: string; payload: unknown }> = [];
+    const unsubRoll = bus.onDurable((evt) => {
+      if (evt.kind === "session_rolled_over" || evt.kind === "error") {
+        rolledEvents.push({ kind: evt.kind, sessionId: evt.sessionId, payload: evt.payload });
+      }
+    });
+
+    const newRootTurn = orch.submitTurn({
+      callerId: "test",
+      requestId: "b-new-root-1",
+      sessionId: rootSess.id,
+      userPrompt: "Continue in fresh root",
+      allowNewRootOnBudgetExceeded: true,
+    });
+    expect(newRootTurn.rolledOverFrom).toBe(rootSess.id);
+    expect(newRootTurn.newRootSessionId).toBe(newRootTurn.sessionId);
+    expect(newRootTurn.handoffInjected).toBe(true);
+    expect(newRootTurn.sessionId).not.toBe(rootSess.id);
+
+    const oldAfter = orch.getSession(rootSess.id)!;
+    expect(oldAfter.status).toBe("closed");
+
+    const nextSess = orch.getSession(newRootTurn.sessionId)!;
+    expect(nextSess.rootSessionId).toBe(nextSess.id);
+    expect(nextSess.parentSessionId).toBeNull();
+    expect(nextSess.delegationDepth).toBe(0);
+    expect(nextSess.botId).toBe(rootSess.botId);
+    expect(nextSess.entityKey).toBe(rootSess.entityKey);
+    expect(nextSess.title).toBe(rootSess.title);
+    expect(nextSess.source).toBe(rootSess.source);
+    expect(nextSess.projectId).toBe(rootSess.projectId);
+    expect(nextSess.workstreamId).toBe(rootSess.workstreamId);
+    expect(nextSess.stageTag).toBe(rootSess.stageTag);
+    expect(nextSess.contextMode).toBe(rootSess.contextMode);
+    expect(nextSess.worktreeId).toBe(rootSess.worktreeId);
+    expect(nextSess.worktreePath).toBe(rootSess.worktreePath);
+    expect(nextSess.branchName).toBe(rootSess.branchName);
+    expect(nextSess.contextWindowTokens).toBe(rootSess.contextWindowTokens);
+    expect(orch.getRootTreeTokenUsage(nextSess.id)).toBe(0);
+
+    // Channel binding, open batch, and unconsumed child report migrated to successor
+    expect(orch.getChannelBinding("channel-a", "conv_budget_1")?.sessionId).toBe(nextSess.id);
+    expect(orch.getDelegationBatch(openBatch.id)?.parentSessionId).toBe(nextSess.id);
+
+    const rollEvt = rolledEvents.find((e) => e.kind === "session_rolled_over" && e.sessionId === rootSess.id);
+    expect(rollEvt?.payload).toMatchObject({
+      reason: "budget_new_root",
+      successorSessionId: nextSess.id,
+      newRootSessionId: nextSess.id,
+    });
+
+    // 4. peekPendingChildReports does NOT consume; markPendingChildReportsConsumed consumes only targeted IDs
+    const extraRep = orch.enqueuePendingChildReport({
+      parentSessionId: nextSess.id,
+      childSessionId: childB.id,
+      botName: "worker-b",
+      status: "succeeded",
+      summaryText: "Standalone ready report",
+    });
+    // Ready-only peek returns standalone report while keeping open-batch report held back
+    const readyPeek1 = orch.peekPendingChildReports(nextSess.id, { readyOnly: true });
+    expect(readyPeek1.map((r) => r.id)).toEqual([extraRep.id]);
+    // Peeking again returns the exact same unconsumed report!
+    const readyPeek2 = orch.peekPendingChildReports(nextSess.id, { readyOnly: true });
+    expect(readyPeek2.map((r) => r.id)).toEqual([extraRep.id]);
+    // Unfiltered peek returns both migrated batch report and standalone report
+    expect(orch.peekPendingChildReports(nextSess.id).map((r) => r.id)).toEqual([queuedRep.id, extraRep.id]);
+
+    expect(orch.markPendingChildReportsConsumed([extraRep.id])).toBe(1);
+    expect(orch.markPendingChildReportsConsumed([extraRep.id])).toBe(0); // idempotent
+    expect(orch.peekPendingChildReports(nextSess.id, { readyOnly: true })).toHaveLength(0);
+    expect(orch.peekPendingChildReports(nextSess.id).map((r) => r.id)).toEqual([queuedRep.id]);
+
+    // 5. recordSessionErrorEvent persists durable error event and emits on eventBus
+    const errBroadcast = orch.recordSessionErrorEvent(nextSess.id, {
+      code: "ROOT_TOKEN_BUDGET_EXCEEDED",
+      message: "Child wakeup blocked by budget",
+    });
+    expect(errBroadcast).not.toBeNull();
+    expect(errBroadcast?.kind).toBe("error");
+    expect(errBroadcast?.payload).toMatchObject({
+      type: "error",
+      code: "ROOT_TOKEN_BUDGET_EXCEEDED",
+      message: "Child wakeup blocked by budget",
+    });
+    expect(
+      rolledEvents.some((e) => e.kind === "error" && e.sessionId === nextSess.id),
+    ).toBe(true);
+    expect(
+      orch.listSessionEvents(nextSess.id).some((e) => e.kind === "error"),
+    ).toBe(true);
+    expect(orch.recordSessionErrorEvent("sess_missing", { code: "X", message: "Y" })).toBeNull();
+
+    unsubRoll();
+    db.close();
+  });
+
+  it("v0.7.1 [BE-P1-1]: hardens batch delegation with findBatchForChild, wait_all_or_error coalescing, and cancel/delete/reconcile child disruption advancement", () => {
+    const { db, orch, bot } = setupEngine();
+
+    const parent = orch.createSession({ botId: bot.id, title: "Batch Parent" });
+    const c1 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "c1" });
+    const c2 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "c2" });
+    const c3 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "c3" });
+
+    // 1. wait_all_or_error: c1 fails (immediate flush), c2 succeeds (recorded, NO rogue wakeup), c3 succeeds (single coalesced wakeup)
+    const batchErr = orch.createDelegationBatch({
+      parentSessionId: parent.id,
+      wakePolicy: "wait_all_or_error",
+      expectedSessions: [c1.id, c2.id, c3.id],
+    });
+    expect(orch.findBatchForChild(c2.id)?.id).toBe(batchErr.id);
+
+    const step1 = orch.recordBatchChildCompletion(batchErr.id, c1.id, "failed");
+    expect(step1.batch.status).toBe("flushed");
+    expect(step1.shouldWakeParent).toBe(true);
+    expect(step1.batch.completedSessions).toEqual([c1.id]);
+
+    // findOpenBatchForChild no longer matches flushed batch, but findBatchForChild DOES!
+    expect(orch.findOpenBatchForChild(c2.id)).toBeNull();
+    expect(orch.findBatchForChild(c2.id)?.id).toBe(batchErr.id);
+
+    const step2 = orch.recordBatchChildCompletion(batchErr.id, c2.id, "succeeded");
+    expect(step2.batch.completedSessions).toEqual([c1.id, c2.id]);
+    expect(step2.shouldWakeParent).toBe(false); // coalesced while c3 still running
+
+    const step3 = orch.recordBatchChildCompletion(batchErr.id, c3.id, "succeeded");
+    expect(step3.batch.completedSessions).toEqual([c1.id, c2.id, c3.id]);
+    expect(step3.shouldWakeParent).toBe(true); // final summary wakeup once all siblings done
+
+    // Duplicate completion never wakes again
+    expect(orch.recordBatchChildCompletion(batchErr.id, c3.id, "succeeded").shouldWakeParent).toBe(false);
+
+    // 2. immediate policy still wakes for every newly completed child even after flushed
+    const batchImm = orch.createDelegationBatch({
+      parentSessionId: parent.id,
+      wakePolicy: "immediate",
+      expectedSessions: [c1.id, c2.id],
+    });
+    expect(orch.recordBatchChildCompletion(batchImm.id, c1.id, "succeeded").shouldWakeParent).toBe(true);
+    expect(orch.recordBatchChildCompletion(batchImm.id, c2.id, "succeeded").shouldWakeParent).toBe(true);
+    expect(orch.recordBatchChildCompletion(batchImm.id, c2.id, "succeeded").shouldWakeParent).toBe(false);
+
+    // 3. Child cancelled via cancelSessionTree advances surviving parent's open batch
+    const d1 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "d1" });
+    const d2 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "d2" });
+    const batchCancel = orch.createDelegationBatch({
+      parentSessionId: parent.id,
+      wakePolicy: "wait_all",
+      expectedSessions: [d1.id, d2.id],
+    });
+    orch.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId: d1.id,
+      botName: bot.name,
+      status: "succeeded",
+      summaryText: "d1 succeeded",
+      batchId: batchCancel.id,
+    });
+    expect(orch.recordBatchChildCompletion(batchCancel.id, d1.id, "succeeded").shouldWakeParent).toBe(false);
+
+    const cancelRes = orch.cancelSessionTree(d2.id, "user_aborted");
+    expect(cancelRes.affectedBatchParents).toEqual([
+      { parentSessionId: parent.id, batchId: batchCancel.id, shouldWakeParent: true },
+    ]);
+    expect(orch.getDelegationBatch(batchCancel.id)?.status).toBe("flushed");
+    const cancelReports = orch.drainPendingChildReports(parent.id, { readyOnly: true });
+    expect(cancelReports.map((r) => r.childSessionId)).toEqual([d1.id, d2.id]);
+    expect(cancelReports[1]?.status).toBe("failed");
+    expect(cancelReports[1]?.summaryText).toContain("cancelled");
+
+    // 4. Child deleted via deleteSession advances surviving parent's open batch without losing sibling reports
+    const e1 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "e1" });
+    const e2 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "e2" });
+    const batchDel = orch.createDelegationBatch({
+      parentSessionId: parent.id,
+      wakePolicy: "wait_all",
+      expectedSessions: [e1.id, e2.id],
+    });
+    orch.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId: e1.id,
+      botName: bot.name,
+      status: "succeeded",
+      summaryText: "e1 succeeded",
+      batchId: batchDel.id,
+    });
+    orch.recordBatchChildCompletion(batchDel.id, e1.id, "succeeded");
+
+    const delRes = orch.deleteSession(e2.id);
+    expect(delRes.deleted).toBe(true);
+    expect(delRes.affectedBatchParents).toEqual([
+      { parentSessionId: parent.id, batchId: batchDel.id, shouldWakeParent: true },
+    ]);
+    const delReports = orch.drainPendingChildReports(parent.id, { readyOnly: true });
+    expect(delReports.map((r) => r.childSessionId)).toEqual([e1.id, e2.id]);
+    expect(delReports[1]?.status).toBe("failed");
+    expect(delReports[1]?.summaryText).toContain("deleted");
+
+    // 5. Child marked interrupted_unknown via reconcileNodeRuns advances surviving parent's open batch
+    const f1 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "f1" });
+    const f2 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "f2" });
+    const batchRec = orch.createDelegationBatch({
+      parentSessionId: parent.id,
+      wakePolicy: "wait_all",
+      expectedSessions: [f1.id, f2.id],
+    });
+    orch.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId: f1.id,
+      botName: bot.name,
+      status: "succeeded",
+      summaryText: "f1 succeeded",
+      batchId: batchRec.id,
+    });
+    orch.recordBatchChildCompletion(batchRec.id, f1.id, "succeeded");
+
+    const f2Turn = orch.submitTurn({
+      callerId: "test",
+      requestId: "f2-run",
+      sessionId: f2.id,
+      userPrompt: "Do child work",
+    });
+    orch.claimPendingOutbox("turn", 10);
+    const recRes = orch.reconcileNodeRuns("node-1", []);
+    expect(recRes.retiredRunIds).toContain(f2Turn.runId);
+    expect(recRes.affectedBatchParents).toEqual([
+      { parentSessionId: parent.id, batchId: batchRec.id, shouldWakeParent: true },
+    ]);
+    const recReports = orch.drainPendingChildReports(parent.id, { readyOnly: true });
+    expect(recReports.map((r) => r.childSessionId)).toEqual([f1.id, f2.id]);
+    expect(recReports[1]?.status).toBe("failed");
+    expect(recReports[1]?.summaryText).toContain("interrupted_unknown");
+
+    // 6. Cancelling or deleting parent itself does NOT report parent in affectedBatchParents
+    const g1 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "g1" });
+    orch.createDelegationBatch({
+      parentSessionId: parent.id,
+      wakePolicy: "wait_all",
+      expectedSessions: [g1.id],
+    });
+    expect(orch.cancelSessionTree(parent.id, "stop_parent").affectedBatchParents).toEqual([]);
+    expect(orch.deleteSession(parent.id).affectedBatchParents).toEqual([]);
+
+    db.close();
+  });
+
+  it("v0.7.1 [BE-P1-2]: flags cancelled, closed, unknown, and stale-generation activeRuns in reconcileNodeRuns.staleRunsToCancel", () => {
+    const { db, orch, bot } = setupEngine();
+
+    const sAlive = orch.createSession({ botId: bot.id, title: "Healthy" });
+    const sCancelled = orch.createSession({ botId: bot.id, title: "Cancelled" });
+    const sClosed = orch.createSession({ botId: bot.id, title: "Closed" });
+
+    const tAlive = orch.submitTurn({
+      callerId: "test",
+      requestId: "rec-alive",
+      sessionId: sAlive.id,
+      userPrompt: "Keep running",
+    });
+    const tCancelled = orch.submitTurn({
+      callerId: "test",
+      requestId: "rec-cancel",
+      sessionId: sCancelled.id,
+      userPrompt: "Will be cancelled offline",
+    });
+    const tClosed = orch.submitTurn({
+      callerId: "test",
+      requestId: "rec-closed",
+      sessionId: sClosed.id,
+      userPrompt: "Will be closed offline",
+    });
+
+    orch.claimPendingOutbox("turn", 10);
+    orch.cancelSessionTree(sCancelled.id, "offline_cancel");
+    db.db.prepare("UPDATE sessions SET status = 'closed' WHERE id = ?").run(sClosed.id);
+
+    const summary = orch.reconcileNodeRuns("node-1", [
+      { runId: tAlive.runId, sessionId: sAlive.id, generation: tAlive.generation, lastEventSeq: 1 },
+      { runId: tCancelled.runId, sessionId: sCancelled.id, generation: tCancelled.generation, lastEventSeq: 2 },
+      { runId: tClosed.runId, sessionId: sClosed.id, generation: tClosed.generation, lastEventSeq: 3 },
+      { runId: "run_ghost_99", sessionId: "sess_ghost_99", generation: 1, lastEventSeq: 0 },
+    ]);
+
+    expect(summary.reattachedRunIds).toEqual([tAlive.runId]);
+    expect(summary.staleRunsToCancel).toHaveLength(3);
+
+    const cancelEntry = summary.staleRunsToCancel.find((r) => r.runId === tCancelled.runId);
+    expect(cancelEntry).toEqual({
+      sessionId: sCancelled.id,
+      runId: tCancelled.runId,
+      generation: 2,
+    });
+
+    const closedEntry = summary.staleRunsToCancel.find((r) => r.runId === tClosed.runId);
+    expect(closedEntry?.sessionId).toBe(sClosed.id);
+    expect(closedEntry!.generation).toBeGreaterThan(tClosed.generation);
+
+    const ghostEntry = summary.staleRunsToCancel.find((r) => r.runId === "run_ghost_99");
+    expect(ghostEntry).toEqual({
+      sessionId: "sess_ghost_99",
+      runId: "run_ghost_99",
+      generation: 2,
+    });
+
+    db.close();
+  });
+
+  it("v0.7.1 [FE-P1-5]: searchWorkstreams supports multi-term FTS5 AND tokenization, multi-term LIKE fallback, and highlighted snippets", () => {
+    const { db, orch } = setupEngine();
+
+    const ws1 = orch.createWorkstream({
+      title: "支付网关重构 PaymentGateway v2",
+      briefMd: "统一移动端与 Web 端的 CheckoutFlow 接口契约。",
+    });
+    orch.archiveWorkstream(ws1.id, {
+      closureSummary: "灰度上线 100% 完成，零回滚。",
+      closeSessions: false,
+    });
+
+    const ws2 = orch.createWorkstream({
+      title: "PaymentGateway 监控告警",
+      briefMd: "仅配置 Prometheus 指标与告警通道。",
+    });
+
+    // Multi-term FTS5 (>=3 chars per token): matches across title + closureSummary and excludes ws2!
+    const ftsMulti = orch.searchWorkstreams("PaymentGateway 灰度上线");
+    expect(ftsMulti).toHaveLength(1);
+    expect(ftsMulti[0]?.workstreamId).toBe(ws1.id);
+    expect(ftsMulti[0]?.snippet).toContain("<mark>");
+
+    // Multi-term LIKE fallback (contains <3 char token "支付" or "v2"): requires ALL tokens!
+    const likeMulti = orch.searchWorkstreams("支付 灰度上线");
+    expect(likeMulti).toHaveLength(1);
+    expect(likeMulti[0]?.workstreamId).toBe(ws1.id);
+    expect(likeMulti[0]?.snippet).toContain("<mark>");
+
+    expect(orch.searchWorkstreams("v2 Prometheus")).toHaveLength(0);
+
+    // Special characters / quotes in query must not throw FTS5 syntax errors
+    expect(() => orch.searchWorkstreams('foo"bar OR baz:qux')).not.toThrow();
+
+    db.close();
+  });
+
+  it("v0.7.1 [P2]: unlocks checkpointing sessions on dead git.checkpoint in markOutboxFailed and recoverOrphanedInflightEffects with durable job_state events", async () => {
+    const { db, bus, orch, bot } = setupEngine();
+
+    const sess = orch.createSession({
+      botId: bot.id,
+      worktreeId: "wt_cp",
+      worktreePath: "/workspace/.nous-worktrees/cp-test",
+      branchName: "feat/cp",
+    });
+
+    const durableEvents: Array<{ kind: string; sessionId: string; payload: unknown }> = [];
+    const unsub = bus.onDurable((evt) => {
+      durableEvents.push({ kind: evt.kind, sessionId: evt.sessionId, payload: evt.payload });
+    });
+
+    const turn = orch.submitTurn({
+      callerId: "test",
+      requestId: "cp-unlock-1",
+      sessionId: sess.id,
+      userPrompt: "Edit code",
+    });
+    orch.claimPendingOutbox("turn", 10);
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: turn.runId,
+      generation: turn.generation,
+      event: { type: "done", finalText: "Done editing" },
+    });
+    expect(orch.getSession(sess.id)?.status).toBe("checkpointing");
+
+    const unlockedCallbacks: string[] = [];
+    const worker = new OutboxWorker(orch, {
+      onCheckpointUnlocked: (sid) => unlockedCallbacks.push(sid),
+    });
+    worker.register("git.checkpoint", async () => {
+      const err = new Error("git checkpoint failed permanently") as Error & { outboxRetryable?: boolean };
+      err.outboxRetryable = false;
+      throw err;
+    });
+
+    await worker.drainLane("checkpoint");
+    expect(orch.getSession(sess.id)?.status).toBe("idle");
+    expect(unlockedCallbacks).toEqual([sess.id]);
+    expect(
+      durableEvents.some(
+        (e) =>
+          e.kind === "job_state" &&
+          e.sessionId === sess.id &&
+          (e.payload as { reason?: string }).reason === "checkpoint_failed_unlocked",
+      ),
+    ).toBe(true);
+
+    // Part B: recoverOrphanedInflightEffects dead-lettering an orphaned git.checkpoint also unlocks & emits job_state
+    const turn2 = orch.submitTurn({
+      callerId: "test",
+      requestId: "cp-unlock-2",
+      sessionId: sess.id,
+      userPrompt: "Edit again",
+    });
+    orch.claimPendingOutbox("turn", 10);
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: turn2.runId,
+      generation: turn2.generation,
+      event: { type: "done", finalText: "Done editing 2" },
+    });
+    expect(orch.getSession(sess.id)?.status).toBe("checkpointing");
+
+    const claimedCp = orch.claimPendingOutbox("checkpoint", 10);
+    expect(claimedCp).toHaveLength(1);
+    // Simulate maxAttempts exhausted across crash
+    db.db.prepare("UPDATE outbox_effects SET attempts = 5 WHERE id = ?").run(claimedCp[0]!.id);
+
+    const rec = orch.recoverOrphanedInflightEffects({ maxAttempts: 5 });
+    expect(rec.deadLettered).toBe(1);
+    expect(rec.unlockedCheckpointSessionIds).toEqual([sess.id]);
+    expect(orch.getSession(sess.id)?.status).toBe("idle");
+
+    unsub();
+    db.close();
+  });
+
+  it("PR #19 [BE-NEW-P0-1]: searchHistory strictly isolates results by rootSessionId and workstreamId across FTS5 and LIKE paths", () => {
+    const { db, orch, bot } = setupEngine();
+
+    const ws1 = orch.createWorkstream({ title: "WS Alpha", briefMd: "Alpha" });
+    const ws2 = orch.createWorkstream({ title: "WS Beta", briefMd: "Beta" });
+
+    // Same bot, two independent root trees (Owner DM root A + child A1 vs Non-owner L0 root B)
+    const ownerRoot = orch.createSession({ botId: bot.id, title: "Owner Private DM" });
+    const ownerChild = orch.createSession({
+      botId: bot.id,
+      parentSessionId: ownerRoot.id,
+      title: "Owner Delegated Child",
+    });
+    const l0Root = orch.createSession({ botId: bot.id, title: "Guest L0 Group Chat" });
+    const ws1Sess = orch.createSession({ botId: bot.id, workstreamId: ws1.id, title: "WS1 Session" });
+    const ws2Sess = orch.createSession({ botId: bot.id, workstreamId: ws2.id, title: "WS2 Session" });
+
+    const seedTurn = (sessionId: string, reqId: string, text: string) => {
+      const turn = orch.submitTurn({
+        callerId: "test",
+        requestId: reqId,
+        sessionId,
+        userPrompt: text,
+      });
+      orch.claimPendingOutbox("turn", 10);
+      orch.ingestTurnEvent({
+        sessionId,
+        runId: turn.runId,
+        generation: turn.generation,
+        event: { type: "done", finalText: `Ack: ${text}` },
+      });
+    };
+
+    seedTurn(ownerRoot.id, "p0-1-a", "TopSecretVaultKey 机密报告");
+    seedTurn(ownerChild.id, "p0-1-a1", "TopSecretVaultKey child 机密");
+    seedTurn(l0Root.id, "p0-1-b", "TopSecretVaultKey public 机密");
+    seedTurn(ws1Sess.id, "p0-1-w1", "TopSecretVaultKey ws1 机密");
+    seedTurn(ws2Sess.id, "p0-1-w2", "TopSecretVaultKey ws2 机密");
+
+    // Archive ownerRoot to also test includeArchived: false
+    orch.updateSession(ownerRoot.id, { archived: true });
+
+    // 1. FTS5 (>= 3 chars) scoped to l0Root.rootSessionId returns ONLY l0Root
+    const l0FtsHits = orch.searchHistory("TopSecretVaultKey", 20, {
+      botId: bot.id,
+      rootSessionId: l0Root.rootSessionId,
+      includeArchived: false,
+    });
+    expect(l0FtsHits.map((h) => h.sessionId)).toEqual([l0Root.id]);
+
+    // 2. LIKE fallback (2 chars) scoped to l0Root.rootSessionId returns ONLY l0Root
+    const l0LikeHits = orch.searchHistory("机密", 20, {
+      botId: bot.id,
+      rootSessionId: l0Root.rootSessionId,
+      includeArchived: false,
+    });
+    expect(l0LikeHits.map((h) => h.sessionId)).toEqual([l0Root.id]);
+
+    // 3. Owner root tree includes ownerRoot + ownerChild (when includeArchived omitted), never l0Root/ws1/ws2
+    const ownerTreeHits = orch.searchHistory("TopSecretVaultKey", 20, {
+      rootSessionId: ownerRoot.rootSessionId,
+    });
+    expect(ownerTreeHits.map((h) => h.sessionId).sort()).toEqual([ownerRoot.id, ownerChild.id].sort());
+
+    // 4. Owner root tree with includeArchived: false excludes archived ownerRoot while keeping ownerChild
+    const ownerActiveHits = orch.searchHistory("TopSecretVaultKey", 20, {
+      rootSessionId: ownerRoot.rootSessionId,
+      includeArchived: false,
+    });
+    expect(ownerActiveHits.map((h) => h.sessionId)).toEqual([ownerChild.id]);
+
+    // 5. workstreamId filter strictly enforces s.workstream_id = ? across both FTS5 and LIKE
+    expect(
+      orch.searchHistory("TopSecretVaultKey", 20, { botId: bot.id, workstreamId: ws1.id }).map((h) => h.sessionId),
+    ).toEqual([ws1Sess.id]);
+    expect(
+      orch.searchHistory("机密", 20, { botId: bot.id, workstreamId: ws1.id }).map((h) => h.sessionId),
+    ).toEqual([ws1Sess.id]);
+
+    // 6. searchSessionEvents forwards rootSessionId identically
+    expect(
+      orch.searchSessionEvents("TopSecretVaultKey", 20, { rootSessionId: l0Root.rootSessionId }).map((h) => h.sessionId),
+    ).toEqual([l0Root.id]);
+
+    db.close();
+  });
+
+  it("PR #19 [BE-NEW-P1-4]: caps control-lane outbox backoff at 30s over >=300s (16 attempts) and revives recent dead control effects on reconnect", async () => {
+    const { db, orch, bot } = setupEngine();
+    expect(CONTROL_OUTBOX_MAX_ATTEMPTS).toBeGreaterThanOrEqual(16);
+    expect(OUTBOX_MAX_BACKOFF_MS).toBe(30_000);
+
+    const sess = orch.createSession({ botId: bot.id, title: "Approval Retry Session" });
+    const turn = orch.submitTurn({
+      callerId: "test",
+      requestId: "p1-4-t1",
+      sessionId: sess.id,
+      userPrompt: "Wait for L2 approval",
+    });
+    orch.claimPendingOutbox("turn", 10);
+    orch.recordApprovalRequest({
+      approvalId: "appr_retry_300s",
+      sessionId: sess.id,
+      runId: turn.runId,
+      generation: turn.generation,
+      source: "acp_permission_request",
+      level: "L2",
+      toolName: "deploy",
+      summary: "Deploy release",
+      createdAt: Date.now(),
+    });
+    orch.resolveApproval({
+      approvalId: "appr_retry_300s",
+      sessionId: sess.id,
+      decision: "allow_once",
+      resolvedBy: "owner",
+      dispatchToNode: true,
+    });
+
+    // 1. Walk 16 control-lane failures through OutboxWorker (default control maxAttempts=16, cap=30_000ms)
+    const worker = new OutboxWorker(orch, { baseRetryDelayMs: 500 });
+    worker.register("policy.approval_resolve", async () => {
+      const err = new Error("Node node-1 is not connected") as Error & { outboxRetryable?: boolean };
+      err.outboxRetryable = true;
+      throw err;
+    });
+
+    const perAttemptDelays: number[] = [];
+    for (let attempt = 1; attempt <= CONTROL_OUTBOX_MAX_ATTEMPTS; attempt++) {
+      // Fast-forward next_retry_at to 0 so drainLane claims immediately
+      db.db.prepare("UPDATE outbox_effects SET next_retry_at = 0 WHERE lane = 'control' AND status = 'pending'").run();
+      const before = Date.now();
+      const processed = await worker.drainLane("control");
+      expect(processed).toBe(1);
+
+      const row = db.db
+        .prepare("SELECT status, attempts, next_retry_at, updated_at FROM outbox_effects WHERE effect_type = 'policy.approval_resolve'")
+        .get() as { status: string; attempts: number; next_retry_at: number; updated_at: number };
+      expect(row.attempts).toBe(attempt);
+
+      if (attempt < CONTROL_OUTBOX_MAX_ATTEMPTS) {
+        expect(row.status).toBe("pending");
+        const delayMs = row.next_retry_at - row.updated_at;
+        expect(row.updated_at).toBeGreaterThanOrEqual(before);
+        expect(delayMs).toBeLessThanOrEqual(30_000);
+        perAttemptDelays.push(delayMs);
+      } else {
+        expect(row.status).toBe("dead");
+      }
+    }
+
+    // Verify exact capped exponential schedule: 500, 1000, 2000, 4000, 8000, 16000, 30000 x 9 => 301,500ms >= 300s!
+    expect(perAttemptDelays.slice(0, 7)).toEqual([500, 1000, 2000, 4000, 8000, 16000, 30000]);
+    expect(Math.max(...perAttemptDelays)).toBe(30_000);
+    const totalWindowMs = perAttemptDelays.reduce((sum, d) => sum + d, 0);
+    expect(totalWindowMs).toBeGreaterThanOrEqual(300_000);
+
+    // 2. Test reviveRecentDeadControlEffects: revives recent dead policy.approval_resolve & node.cancel,
+    //    but NEVER revives old dead effects (> withinMs), other nodes, or non-control lanes!
+    const now = Date.now();
+    const insertDead = db.db.prepare(
+      `INSERT INTO outbox_effects
+         (id, lane, session_id, run_id, generation, effect_type, target, payload_json, status, attempts, next_retry_at, created_at, updated_at)
+       VALUES (?, ?, ?, NULL, 1, ?, ?, '{}', 'dead', 16, 0, ?, ?)`,
+    );
+    insertDead.run("eff_recent_cancel", "control", sess.id, "node.cancel", "node-1", now - 60_000, now - 5_000);
+    insertDead.run("eff_old_approval", "control", sess.id, "policy.approval_resolve", "node-1", now - 400_000, now - 350_000);
+    insertDead.run("eff_other_node", "control", sess.id, "policy.approval_resolve", "node-2", now - 10_000, now - 5_000);
+    insertDead.run("eff_turn_dead", "turn", sess.id, "node.run_turn", "node-1", now - 10_000, now - 5_000);
+
+    const revivedCount = orch.reviveRecentDeadControlEffects("node-1", 300_000, now);
+    // Revives both the just-dead `appr_retry_300s` effect AND `eff_recent_cancel`
+    expect(revivedCount).toBe(2);
+
+    const statuses = db.db
+      .prepare("SELECT id, effect_type, status, attempts, next_retry_at FROM outbox_effects WHERE lane IN ('control', 'turn')")
+      .all() as Array<{ id: string; effect_type: string; status: string; attempts: number; next_retry_at: number }>;
+    const byId = new Map(statuses.map((r) => [r.id, r]));
+
+    const revivedApproval = statuses.find((r) => r.effect_type === "policy.approval_resolve" && r.id !== "eff_old_approval" && r.id !== "eff_other_node");
+    expect(revivedApproval?.status).toBe("pending");
+    expect(revivedApproval?.attempts).toBe(0);
+    expect(revivedApproval?.next_retry_at).toBeLessThanOrEqual(now);
+
+    expect(byId.get("eff_recent_cancel")?.status).toBe("pending");
+    expect(byId.get("eff_recent_cancel")?.attempts).toBe(0);
+
+    // Old dead effect, other-node effect, and turn-lane effect MUST stay dead!
+    expect(byId.get("eff_old_approval")?.status).toBe("dead");
+    expect(byId.get("eff_other_node")?.status).toBe("dead");
+    expect(byId.get("eff_turn_dead")?.status).toBe("dead");
+
+    // Claiming control lane immediately delivers the 2 revived effects
+    const claimedNow = orch.claimPendingOutbox("control", 10, now);
+    expect(claimedNow).toHaveLength(2);
+
+    db.close();
+  });
+
+  it("PR #19 [BE-NEW-P1-6]: holds intermediate post-flush wait_all_or_error success reports in peekPendingChildReports({ readyOnly: true }) until all children complete", () => {
+    const { db, orch, bot } = setupEngine();
+
+    const parent = orch.createSession({ botId: bot.id, title: "Batch Coordinator" });
+    const c1 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "c1" });
+    const c2 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "c2" });
+    const c3 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "c3" });
+
+    // Scenario A: 3-child wait_all_or_error -> c1 fails (wakes parent) -> c2 succeeds (MUST be held!) -> c3 succeeds (c2 & c3 released together!)
+    const batchA = orch.createDelegationBatch({
+      parentSessionId: parent.id,
+      wakePolicy: "wait_all_or_error",
+      expectedSessions: [c1.id, c2.id, c3.id],
+    });
+
+    // Step 1: Child 1 fails -> flushes batch & wakes parent
+    orch.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId: c1.id,
+      botName: "worker-1",
+      status: "failed",
+      summaryText: "Child 1 failed with compile error",
+      batchId: batchA.id,
+    });
+    const res1 = orch.recordBatchChildCompletion(batchA.id, c1.id, "failed");
+    expect(res1.batch.status).toBe("flushed");
+    expect(res1.shouldWakeParent).toBe(true);
+
+    const readyAfterFail = orch.peekPendingChildReports(parent.id, { readyOnly: true });
+    expect(readyAfterFail.map((r) => r.childSessionId)).toEqual([c1.id]);
+    orch.markPendingChildReportsConsumed(readyAfterFail.map((r) => r.id));
+
+    // Step 2: Child 2 succeeds while Child 3 is still running -> MUST NOT be returned by readyOnly!
+    orch.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId: c2.id,
+      botName: "worker-2",
+      status: "succeeded",
+      summaryText: "Child 2 finished cleanly",
+      batchId: batchA.id,
+    });
+    const res2 = orch.recordBatchChildCompletion(batchA.id, c2.id, "succeeded");
+    expect(res2.shouldWakeParent).toBe(false);
+    expect(orch.peekPendingChildReports(parent.id, { readyOnly: true })).toHaveLength(0);
+    // Unfiltered peek still sees c2 queued
+    expect(orch.peekPendingChildReports(parent.id).map((r) => r.childSessionId)).toEqual([c2.id]);
+
+    // Step 3: Child 3 succeeds -> ALL children done; c2 and c3 released TOGETHER in one wakeup!
+    orch.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId: c3.id,
+      botName: "worker-3",
+      status: "succeeded",
+      summaryText: "Child 3 finished cleanly",
+      batchId: batchA.id,
+    });
+    const res3 = orch.recordBatchChildCompletion(batchA.id, c3.id, "succeeded");
+    expect(res3.shouldWakeParent).toBe(true);
+
+    const readyFinal = orch.peekPendingChildReports(parent.id, { readyOnly: true });
+    expect(readyFinal.map((r) => r.childSessionId)).toEqual([c2.id, c3.id]);
+    orch.markPendingChildReportsConsumed(readyFinal.map((r) => r.id));
+
+    // Scenario B: d1 succeeds first (open), d2 fails (flushes while d3 still running) -> readyOnly releases ONLY d2 first, then d1+d3 together once d3 finishes!
+    const d1 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "d1" });
+    const d2 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "d2" });
+    const d3 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "d3" });
+    const batchB = orch.createDelegationBatch({
+      parentSessionId: parent.id,
+      wakePolicy: "wait_all_or_error",
+      expectedSessions: [d1.id, d2.id, d3.id],
+    });
+
+    orch.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId: d1.id,
+      botName: "w1",
+      status: "succeeded",
+      summaryText: "d1 ok",
+      batchId: batchB.id,
+    });
+    expect(orch.recordBatchChildCompletion(batchB.id, d1.id, "succeeded").shouldWakeParent).toBe(false);
+
+    orch.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId: d2.id,
+      botName: "w2",
+      status: "failed",
+      summaryText: "d2 failed",
+      batchId: batchB.id,
+    });
+    expect(orch.recordBatchChildCompletion(batchB.id, d2.id, "failed").shouldWakeParent).toBe(true);
+
+    const readyErrOnly = orch.drainPendingChildReports(parent.id, { readyOnly: true });
+    expect(readyErrOnly.map((r) => r.childSessionId)).toEqual([d2.id]);
+    expect(orch.peekPendingChildReports(parent.id, { readyOnly: true })).toHaveLength(0);
+
+    orch.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId: d3.id,
+      botName: "w3",
+      status: "succeeded",
+      summaryText: "d3 ok",
+      batchId: batchB.id,
+    });
+    expect(orch.recordBatchChildCompletion(batchB.id, d3.id, "succeeded").shouldWakeParent).toBe(true);
+    expect(orch.drainPendingChildReports(parent.id, { readyOnly: true }).map((r) => r.childSessionId)).toEqual([
+      d1.id,
+      d3.id,
+    ]);
+
+    db.close();
+  });
+
+  it("PR #19 [P2 Core Polish]: cancelSessionTree cancels flushed batches & stalled jobs, and reconcileNodeRuns handles stalled runs", () => {
+    const { db, orch, bot } = setupEngine();
+
+    // Part 1: cancelSessionTree cancels BOTH 'open' and 'flushed' batches and suppresses flushed batch reports
+    const parent = orch.createSession({ botId: bot.id, title: "Cancel Parent" });
+    const c1 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "cf1" });
+    const c2 = orch.createSession({ botId: bot.id, parentSessionId: parent.id, entityKey: "cf2" });
+    const flushedBatch = orch.createDelegationBatch({
+      parentSessionId: parent.id,
+      wakePolicy: "wait_all_or_error",
+      expectedSessions: [c1.id, c2.id],
+    });
+    orch.enqueuePendingChildReport({
+      parentSessionId: parent.id,
+      childSessionId: c1.id,
+      botName: "w1",
+      status: "failed",
+      summaryText: "c1 failed",
+      batchId: flushedBatch.id,
+    });
+    expect(orch.recordBatchChildCompletion(flushedBatch.id, c1.id, "failed").batch.status).toBe("flushed");
+
+    // Put a stalled job on parent to also verify cancelSessionTree cancels stalled jobs
+    const parentTurn = orch.submitTurn({
+      callerId: "test",
+      requestId: "p2-cancel-stalled",
+      sessionId: parent.id,
+      userPrompt: "Parent stalled task",
+    });
+    orch.claimPendingOutbox("turn", 10);
+    db.db.prepare("UPDATE jobs SET state = 'stalled' WHERE run_id = ?").run(parentTurn.runId);
+
+    orch.cancelSessionTree(parent.id, "owner_cancelled_tree");
+    expect(orch.getDelegationBatch(flushedBatch.id)?.status).toBe("cancelled");
+    expect(orch.peekPendingChildReports(parent.id, { readyOnly: true })).toHaveLength(0);
+    const parentJobRow = db.db
+      .prepare("SELECT state FROM jobs WHERE run_id = ?")
+      .get(parentTurn.runId) as { state: string };
+    expect(parentJobRow.state).toBe("cancelled");
+
+    // Part 2: reconcileNodeRuns includes 'stalled' runs:
+    //  (a) stalled run still present in activeRuns -> reattached & restored to 'running'
+    //  (b) stalled run absent from activeRuns -> retired to 'interrupted_unknown' & advances parent batch
+    //  (c) stalled run reported for a closed session -> retired & flagged in staleRunsToCancel
+    const sReattach = orch.createSession({ botId: bot.id, title: "Stalled Alive" });
+    const sParentBatch = orch.createSession({ botId: bot.id, title: "Parent Awaiting Stalled Child" });
+    const sMissingChild = orch.createSession({
+      botId: bot.id,
+      parentSessionId: sParentBatch.id,
+      title: "Stalled Missing Child",
+    });
+    const sClosedStalled = orch.createSession({ botId: bot.id, title: "Stalled Closed" });
+
+    const waitingBatch = orch.createDelegationBatch({
+      parentSessionId: sParentBatch.id,
+      wakePolicy: "wait_all",
+      expectedSessions: [sMissingChild.id],
+    });
+
+    const tReattach = orch.submitTurn({
+      callerId: "test",
+      requestId: "p2-stalled-alive",
+      sessionId: sReattach.id,
+      userPrompt: "Slow but alive",
+    });
+    const tMissing = orch.submitTurn({
+      callerId: "test",
+      requestId: "p2-stalled-missing",
+      sessionId: sMissingChild.id,
+      userPrompt: "Died while disconnected",
+    });
+    const tClosed = orch.submitTurn({
+      callerId: "test",
+      requestId: "p2-stalled-closed",
+      sessionId: sClosedStalled.id,
+      userPrompt: "Closed while stalled",
+    });
+    orch.claimPendingOutbox("turn", 10);
+
+    // Transition all 3 running jobs to 'stalled' via detectStalledJobs
+    const oldActivity = Date.now() - 300_000;
+    db.db
+      .prepare("UPDATE jobs SET last_activity_at = ? WHERE run_id IN (?, ?, ?)")
+      .run(oldActivity, tReattach.runId, tMissing.runId, tClosed.runId);
+    const stalledIds = orch.detectStalledJobs(180_000);
+    expect(stalledIds).toHaveLength(3);
+
+    db.db.prepare("UPDATE sessions SET status = 'closed' WHERE id = ?").run(sClosedStalled.id);
+
+    const reconcile = orch.reconcileNodeRuns("node-1", [
+      { runId: tReattach.runId, sessionId: sReattach.id, generation: tReattach.generation, lastEventSeq: 5 },
+      { runId: tClosed.runId, sessionId: sClosedStalled.id, generation: tClosed.generation, lastEventSeq: 2 },
+    ]);
+
+    expect(reconcile.reattachedRunIds).toEqual([tReattach.runId]);
+    expect(reconcile.retiredRunIds.sort()).toEqual([tMissing.runId, tClosed.runId].sort());
+    expect(reconcile.staleRunsToCancel.map((r) => r.runId)).toEqual([tClosed.runId]);
+    expect(reconcile.affectedBatchParents).toEqual([
+      { parentSessionId: sParentBatch.id, batchId: waitingBatch.id, shouldWakeParent: true },
+    ]);
+
+    const jobStates = db.db
+      .prepare("SELECT run_id, state FROM jobs WHERE run_id IN (?, ?, ?)")
+      .all(tReattach.runId, tMissing.runId, tClosed.runId) as Array<{ run_id: string; state: string }>;
+    const stateByRun = new Map(jobStates.map((j) => [j.run_id, j.state]));
+    expect(stateByRun.get(tReattach.runId)).toBe("running");
+    expect(stateByRun.get(tMissing.runId)).toBe("interrupted_unknown");
+    expect(stateByRun.get(tClosed.runId)).toBe("interrupted_unknown");
+    expect(orch.getSession(sMissingChild.id)?.status).toBe("interrupted_unknown");
 
     db.close();
   });

@@ -703,7 +703,14 @@ describe("v0.7.0 Workstreams & Multi-Bot Hub Control Plane", () => {
     expect(archivedWrite.isError).toBe(true);
     expect(archivedWrite.text).toContain("WORKSTREAM_ARCHIVED");
 
-    const searchTool = await callMcpTool(info.baseUrl, hub, roSess.id, "nous_workstream_search", {
+    const roSearchBlocked = await callMcpTool(info.baseUrl, hub, roSess.id, "nous_workstream_search", {
+      query: "Completed pagination",
+      status: "archived",
+    });
+    expect(roSearchBlocked.isError).toBe(true);
+    expect(roSearchBlocked.text).toContain("FORBIDDEN_BY_L0_POLICY");
+
+    const searchTool = await callMcpTool(info.baseUrl, hub, coordSess.id, "nous_workstream_search", {
       query: "Completed pagination",
       status: "archived",
     });
@@ -1313,8 +1320,9 @@ describe("v0.7.0 Workstreams & Multi-Bot Hub Control Plane", () => {
     expect(zeroStartBatch.text).toContain("closed");
     expect(hub.orchestrator.hasPendingUnreadyBatch(callerSess.id)).toBe(false);
 
-    // Case 3b: task #1 succeeds in submitTurn, task #2 fails with SESSION_CLOSED -> batch unwinds so task #1 is NOT deadlocked!
-    const partialFailBatch = await callMcpTool(
+    // Case 3b: atomic pre-validation rejects closed task #2 BEFORE creating task #1 (zero orphan sessions!)
+    const childrenBefore = hub.orchestrator.listChildSessions(callerSess.id).length;
+    const preValidatedFailBatch = await callMcpTool(
       info.baseUrl,
       hub,
       callerSess.id,
@@ -1322,18 +1330,51 @@ describe("v0.7.0 Workstreams & Multi-Bot Hub Control Plane", () => {
       {
         wakePolicy: "wait_all",
         tasks: [
-          { targetBot: "worker", prompt: "Fresh child task #1" },
-          { targetBot: "worker", targetSessionId: closedPeerSess.id, prompt: "Closed task #2 fails submitTurn" },
+          { targetBot: "worker", prompt: "Fresh child task #1 should not be created" },
+          { targetBot: "worker", targetSessionId: closedPeerSess.id, prompt: "Closed task #2 fails pre-validation" },
         ],
       },
     );
-    expect(partialFailBatch.isError).toBe(true);
-    expect(partialFailBatch.text).toContain("closed");
+    expect(preValidatedFailBatch.isError).toBe(true);
+    expect(preValidatedFailBatch.text).toContain("closed");
+    expect(hub.orchestrator.listChildSessions(callerSess.id).length).toBe(childrenBefore);
+    expect(hub.orchestrator.hasPendingUnreadyBatch(callerSess.id)).toBe(false);
 
-    // Find the fresh child created for task #1 and complete it -> must still wake callerSess (no deadlock!)
+    // Case 3c: simulate mid-batch submitTurn failure after task #1 starts -> batch unwinds so task #1 is NOT deadlocked!
+    const origSubmitTurn = hub.orchestrator.submitTurn.bind(hub.orchestrator);
+    let submitCallNum = 0;
+    hub.orchestrator.submitTurn = ((params: Parameters<typeof origSubmitTurn>[0]) => {
+      submitCallNum++;
+      if (submitCallNum === 2) {
+        throw new Error("SIMULATED_MID_BATCH_SUBMIT_FAILURE");
+      }
+      return origSubmitTurn(params);
+    }) as typeof hub.orchestrator.submitTurn;
+    let partialFailBatch: Awaited<ReturnType<typeof callMcpTool>>;
+    try {
+      partialFailBatch = await callMcpTool(
+        info.baseUrl,
+        hub,
+        callerSess.id,
+        "nous_bot_delegate_batch",
+        {
+          wakePolicy: "wait_all",
+          tasks: [
+            { targetBot: "worker", prompt: "Fresh child task #1" },
+            { targetBot: "worker", prompt: "Fresh child task #2 fails mid-submit" },
+          ],
+        },
+      );
+    } finally {
+      hub.orchestrator.submitTurn = origSubmitTurn;
+    }
+    expect(partialFailBatch.isError).toBe(true);
+    expect(partialFailBatch.text).toContain("SIMULATED_MID_BATCH_SUBMIT_FAILURE");
+
+    // Find the fresh child created for task #1 that actually started a run and complete it -> must wake callerSess!
     const freshChild = hub.orchestrator
       .listChildSessions(callerSess.id)
-      .find((s) => s.id !== closedPeerSess.id)!;
+      .find((s) => Boolean(hub.orchestrator.getActiveRun(s.id)))!;
     expect(freshChild).toBeTruthy();
     const freshRun = hub.orchestrator.getActiveRun(freshChild.id)!;
     hub.orchestrator.ingestTurnEvent({

@@ -1,5 +1,5 @@
 import { serve, type ServerType } from "@hono/node-server";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -19,6 +19,7 @@ import {
 import { WebhookChannelAdapter } from "@nous/channel-webhook";
 import {
   ArtifactStore,
+  CONTROL_OUTBOX_MAX_ATTEMPTS,
   CoreDatabase,
   CoreEventBus,
   CoreOrchestrator,
@@ -26,7 +27,9 @@ import {
   HubCronScheduler,
   IdempotencyConflictError,
   isSilentNoReply,
+  OUTBOX_MAX_BACKOFF_MS,
   OutboxWorker,
+  type AffectedBatchParent,
   type BotRecord,
   type OutboxRetryableError,
   type SessionRecord,
@@ -273,6 +276,69 @@ interface DelegatedTaskInput {
   useSandbox?: boolean;
 }
 
+const MAX_ARTIFACT_UPLOAD_BYTES = 50 * 1024 * 1024;
+const UI_WS_PING_INTERVAL_MS = 30_000;
+const UI_WS_MAX_BUFFERED_BYTES = 1_048_576;
+const INLINE_SAFE_ARTIFACT_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+
+function normalizeMimeBase(mimeType: string): string {
+  return mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+}
+
+function sanitizeDownloadFilename(raw: string | undefined, fallback: string): string {
+  const base = (raw ?? "")
+    .replace(/[\r\n\0]/g, "")
+    .replace(/["\\/;]/g, "_")
+    .replace(/[^\x20-\x7e]/g, "_")
+    .trim()
+    .slice(0, 128);
+  return base || fallback;
+}
+
+function assertValidGitRefArg(ref: string, label = "git ref"): string {
+  if (typeof ref !== "string") {
+    throw new GuardrailError("INVALID_GIT_REF", `Invalid ${label}: expected a string`);
+  }
+  const trimmed = ref.trim();
+  if (!trimmed) {
+    throw new GuardrailError("INVALID_GIT_REF", `Invalid ${label}: must not be empty`);
+  }
+  if (ref !== trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new GuardrailError(
+      "INVALID_GIT_REF",
+      `Invalid ${label}: must not contain whitespace, newlines, or control characters`,
+    );
+  }
+  if (trimmed.startsWith("-")) {
+    throw new GuardrailError("INVALID_GIT_REF", `Invalid ${label} "${trimmed}": must not start with "-"`);
+  }
+  if (
+    trimmed.includes("..") ||
+    trimmed.includes(":") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("@{") ||
+    trimmed.includes("//") ||
+    trimmed.startsWith("/") ||
+    trimmed.endsWith("/") ||
+    trimmed.endsWith(".lock")
+  ) {
+    throw new GuardrailError(
+      "INVALID_GIT_REF",
+      `Invalid ${label} "${trimmed}": contains disallowed ref syntax or traversal pattern`,
+    );
+  }
+  return trimmed;
+}
+
+function sha256Utf8(text: string): string {
+  return createHash("sha256").update(text, "utf-8").digest("hex");
+}
+
 export function isWildcardBindHost(host: string): boolean {
   const h = host.trim().toLowerCase();
   return h === "0.0.0.0" || h === "::" || h === "[::]";
@@ -285,14 +351,18 @@ export function isLoopbackBindHost(host: string): boolean {
 
 /**
  * Deterministic pre-dispatch connection error thrown when a target node is not connected.
- * Tagged `outboxRetryable = true` so `OutboxWorker` can briefly retry `node.run_turn`
- * across transient 1–3s reconnect windows without ever replaying ambiguous post-dispatch failures.
+ * Tagged `outboxRetryable = true` so `OutboxWorker` can briefly retry `node.run_turn`,
+ * `node.cancel`, and `policy.approval_resolve` across transient reconnect windows without
+ * ever replaying ambiguous post-dispatch failures.
  */
 export class NodeNotConnectedError extends Error implements OutboxRetryableError {
   public readonly outboxRetryable = true;
-  public readonly outboxMaxAttempts = 3;
 
-  constructor(public readonly nodeId: string) {
+  constructor(
+    public readonly nodeId: string,
+    public readonly outboxMaxAttempts = 3,
+    public readonly outboxMaxBackoffMs = OUTBOX_MAX_BACKOFF_MS,
+  ) {
     super(`Node ${nodeId} is not connected`);
     this.name = "NodeNotConnectedError";
   }
@@ -342,6 +412,10 @@ export interface HubServerOptions {
   nodeMaxMissedPongs?: number;
   /** TTL after which an unresponsive online node is marked offline. Default 45_000ms. */
   nodeHeartbeatTimeoutMs?: number;
+  /** Interval for Hub -> UI WS ping/pong heartbeat frames. Default 30_000ms (0 disables). */
+  uiPingIntervalMs?: number;
+  /** Max allowed upload size in bytes for `POST /api/v1/artifacts`. Default 50 MiB. */
+  maxArtifactUploadBytes?: number;
   /** Optional override URL for `GET /api/v1/updates/latest` (defaults to GitHub Releases `latest.json`). */
   updateManifestUrl?: string;
 }
@@ -412,14 +486,18 @@ export class HubServer {
   private wss: WebSocketServer | null = null;
   private staleTurnTimer: NodeJS.Timeout | null = null;
   private nodeHealthTimer: NodeJS.Timeout | null = null;
+  private uiHeartbeatTimer: NodeJS.Timeout | null = null;
   private readonly nodes = new Map<string, ConnectedNode>();
   private readonly uiClients = new Set<WebSocket>();
+  private readonly uiClientAlive = new WeakMap<WebSocket, boolean>();
   /** Key: `${nodeId}::${profileId}` -> set of Web PWA browser takeover sockets */
   private readonly browserClients = new Map<string, Set<WebSocket>>();
   /** Key: `${nodeId}::${name}` -> set of interactive PTY WebSocket clients */
   private readonly ptyClients = new Map<string, Set<WebSocket>>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
   private readonly sessionLastCwd = new Map<string, string>();
+  /** Tracks last injected Workstream `briefMd` SHA-256 hash per session for Turn 2+ warm-session refreshes. */
+  private readonly sessionBriefHashes = new Map<string, string>();
   private readonly nodeEnrollTokens = new Map<string, NodeEnrollTokenRecord>();
   private readonly updateManifestUrl: string;
   private cachedLatestUpdate: CachedLatestUpdate | null = null;
@@ -431,6 +509,8 @@ export class HubServer {
   private readonly nodePingIntervalMs: number;
   private readonly nodeMaxMissedPongs: number;
   private readonly nodeHeartbeatTimeoutMs: number;
+  private readonly uiPingIntervalMs: number;
+  private readonly maxArtifactUploadBytes: number;
   private readonly staticMcpServers: McpServerConfig[];
   private readonly host: string;
   private readonly configuredPublicBaseUrl?: string;
@@ -465,6 +545,8 @@ export class HubServer {
     this.nodePingIntervalMs = opts.nodePingIntervalMs ?? 15_000;
     this.nodeMaxMissedPongs = Math.max(1, opts.nodeMaxMissedPongs ?? 2);
     this.nodeHeartbeatTimeoutMs = Math.max(100, opts.nodeHeartbeatTimeoutMs ?? 45_000);
+    this.uiPingIntervalMs = opts.uiPingIntervalMs ?? UI_WS_PING_INTERVAL_MS;
+    this.maxArtifactUploadBytes = Math.max(1, opts.maxArtifactUploadBytes ?? MAX_ARTIFACT_UPLOAD_BYTES);
     this.staticMcpServers = (opts.mcpServers ?? []).map((srv) => McpServerConfigSchema.parse(srv));
     this.trustedKeys = new Map(Object.entries(opts.trustedNodeKeys ?? {}));
     this.defaultBotId = opts.defaultBotId;
@@ -507,6 +589,9 @@ export class HubServer {
     this.outbox = new OutboxWorker(this.orchestrator, {
       pollIntervalMs: opts.outboxPollMs ?? 30,
       baseRetryDelayMs: opts.outboxBaseRetryDelayMs ?? 500,
+      onCheckpointUnlocked: (sessionId) => {
+        void this.flushQueuedChildReportsIfIdle(sessionId);
+      },
     });
     this.artifacts = new ArtifactStore(
       this.coreDb,
@@ -601,7 +686,7 @@ export class HubServer {
           const resolvedArtifacts = this.resolveTurnArtifacts(attachments, undefined, {
             skipUnknown: true,
           });
-          this.orchestrator.submitTurn({
+          this.submitTurnWithBriefRefresh({
             callerId,
             requestId,
             sessionId,
@@ -625,7 +710,8 @@ export class HubServer {
           return this.reviewAndApplySkillDraft({ draftId, approve });
         },
         cancelSession: async (sessionId, reason) => {
-          this.orchestrator.cancelSessionTree(sessionId, reason);
+          const res = this.orchestrator.cancelSessionTree(sessionId, reason);
+          this.wakeAffectedBatchParents(res.affectedBatchParents);
         },
       },
       { nonOwnerMode: opts.nonOwnerMode ?? "ignore" },
@@ -878,7 +964,10 @@ export class HubServer {
 
     // Recover any non-turn inflight Outbox rows orphaned by a prior crash/restart
     // BEFORE starting OutboxWorker so checkpoint/channel barriers can never deadlock.
-    this.orchestrator.recoverOrphanedInflightEffects();
+    const recovery = this.orchestrator.recoverOrphanedInflightEffects();
+    for (const unlockedSessionId of recovery.unlockedCheckpointSessionIds) {
+      this.flushQueuedChildReportsIfIdle(unlockedSessionId);
+    }
 
     this.server = serve({
       fetch: this.app.fetch,
@@ -1051,6 +1140,38 @@ export class HubServer {
     }, healthIntervalMs);
     this.nodeHealthTimer.unref?.();
 
+    if (this.uiPingIntervalMs > 0) {
+      this.uiHeartbeatTimer = setInterval(() => {
+        for (const ws of [...this.uiClients]) {
+          if (ws.readyState !== ws.OPEN) {
+            this.uiClients.delete(ws);
+            continue;
+          }
+          if (this.uiClientAlive.get(ws) === false) {
+            this.uiClients.delete(ws);
+            try {
+              ws.terminate();
+            } catch {
+              // ignore
+            }
+            continue;
+          }
+          this.uiClientAlive.set(ws, false);
+          try {
+            ws.ping();
+          } catch {
+            this.uiClients.delete(ws);
+            try {
+              ws.terminate();
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }, this.uiPingIntervalMs);
+      this.uiHeartbeatTimer.unref?.();
+    }
+
     return {
       host: this.host,
       port: this.boundPort,
@@ -1069,6 +1190,10 @@ export class HubServer {
       clearInterval(this.nodeHealthTimer);
       this.nodeHealthTimer = null;
     }
+    if (this.uiHeartbeatTimer) {
+      clearInterval(this.uiHeartbeatTimer);
+      this.uiHeartbeatTimer = null;
+    }
     this.cron.stop();
     this.outbox.stop();
     this.unsubscribeBus();
@@ -1086,6 +1211,14 @@ export class HubServer {
       for (const ws of set) ws.close();
     }
     this.browserClients.clear();
+
+    for (const set of this.ptyClients.values()) {
+      for (const ws of set) ws.close();
+    }
+    this.ptyClients.clear();
+
+    this.sessionLastCwd.clear();
+    this.sessionBriefHashes.clear();
 
     for (const p of this.pendingRpcs.values()) {
       clearTimeout(p.timer);
@@ -1143,6 +1276,28 @@ export class HubServer {
     const sess = this.orchestrator.getSession(sessionId);
     if (!sess) return undefined;
     return this.botKnowledgeTarget(this.orchestrator.getBot(sess.botId));
+  }
+
+  /**
+   * Mirrors `KnowledgeRegistry.listSkillIndex` per-Bot allowlist rules (`enabledSkills` + `skillPacks`,
+   * with legacy/wildcard fallback when both are empty or `"*"` is included).
+   */
+  private isSkillAllowedForBotTarget(skillName: string, target?: BotKnowledgeTarget): boolean {
+    if (!target) return true;
+    const enabled = target.enabledSkills ?? [];
+    const packs = target.skillPacks ?? [];
+    if ((enabled.length === 0 && packs.length === 0) || enabled.includes("*")) {
+      return true;
+    }
+    if (enabled.includes(skillName)) {
+      return true;
+    }
+    for (const pack of packs) {
+      if (this.knowledge.readSkillPack(pack).includes(skillName)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private enrichDraftWithSourceBot(draft: SkillDraft): EnrichedSkillDraft {
@@ -1638,6 +1793,7 @@ export class HubServer {
       }
 
       const warnings: string[] = [];
+      const branchLabel = status.branch || wt.branch || "HEAD";
       const isDirty =
         !status.clean ||
         status.stagedCount > 0 ||
@@ -1649,22 +1805,44 @@ export class HubServer {
         );
       }
 
-      const aheadOfBase = typeof status.aheadOfBase === "number" ? status.aheadOfBase : 0;
-      const isUnmerged = status.mergedIntoBase === false || aheadOfBase > 0;
-      if (isUnmerged) {
-        const baseLabel = wt.baseRef || "base";
+      // Fail-closed merge verification: missing or unresolvable baseRef MUST require force confirmation
+      const baseRefTrimmed = wt.baseRef?.trim() ?? "";
+      if (!baseRefTrimmed) {
+        warnings.push(
+          `Base ref is missing for branch "${branchLabel}"; cannot verify merge status (requires force confirmation)`,
+        );
+      } else if (status.mergedIntoBase === undefined) {
+        warnings.push(
+          `Base ref "${baseRefTrimmed}" could not be resolved to verify merge status for branch "${branchLabel}" (requires force confirmation)`,
+        );
+      } else if (status.mergedIntoBase === false || (status.aheadOfBase ?? 0) > 0) {
+        const aheadOfBase = typeof status.aheadOfBase === "number" ? status.aheadOfBase : 0;
         warnings.push(
           aheadOfBase > 0
-            ? `Unmerged commits on branch "${status.branch || wt.branch}" (${aheadOfBase} commit(s) ahead of ${baseLabel})`
-            : `Branch "${status.branch || wt.branch}" is not merged into ${baseLabel}`,
+            ? `Unmerged commits on branch "${branchLabel}" (${aheadOfBase} commit(s) ahead of ${baseRefTrimmed})`
+            : `Branch "${branchLabel}" is not merged into ${baseRefTrimmed}`,
         );
       }
+
+      if (typeof status.ahead === "number" && status.ahead > 0) {
+        warnings.push(
+          `Unpushed commits on branch "${branchLabel}" (${status.ahead} commit(s) ahead of upstream)`,
+        );
+      }
+
+      const safeToRemove =
+        warnings.length === 0 &&
+        Boolean(baseRefTrimmed) &&
+        status.mergedIntoBase === true &&
+        status.clean &&
+        (status.aheadOfBase ?? 0) === 0 &&
+        (status.ahead ?? 0) === 0;
 
       return {
         worktree: wt,
         nodeOnline: true,
         status,
-        safeToRemove: warnings.length === 0,
+        safeToRemove,
         ...(warnings.length > 0 ? { warning: warnings.join("; ") } : {}),
       };
     } catch (err) {
@@ -1743,6 +1921,324 @@ export class HubServer {
     return truncateToUtf8Bytes(sections.join("\n\n"), WORKSTREAM_CLOSURE_MAX_BYTES);
   }
 
+  private cleanupDeletedSessionMemory(sessionId: string): void {
+    this.sessionLastCwd.delete(sessionId);
+    this.sessionBriefHashes.delete(sessionId);
+    this.tools.clearSessionState(sessionId);
+  }
+
+  private wakeAffectedBatchParents(affected: AffectedBatchParent[] | undefined): void {
+    if (!affected || affected.length === 0) return;
+    const seen = new Set<string>();
+    for (const entry of affected) {
+      if (!entry.shouldWakeParent || seen.has(entry.parentSessionId)) continue;
+      seen.add(entry.parentSessionId);
+      this.flushQueuedChildReportsIfIdle(entry.parentSessionId);
+    }
+  }
+
+  private computeWorkstreamBriefRefresh(
+    sess: SessionRecord | null | undefined,
+    explicitUpdate?: string,
+    opts?: { isWarmFollowup?: boolean },
+  ): { systemContextUpdate?: string; briefHash?: string } {
+    const cleanExplicit = explicitUpdate?.trim() || undefined;
+    if (!sess?.workstreamId) {
+      return { systemContextUpdate: cleanExplicit };
+    }
+    const ws = this.orchestrator.getWorkstream(sess.workstreamId);
+    if (!ws || ws.status !== "active") {
+      return { systemContextUpdate: cleanExplicit };
+    }
+    const currentHash = sha256Utf8(ws.briefMd);
+    const prevHash = this.sessionBriefHashes.get(sess.id);
+    const isWarm = opts?.isWarmFollowup ?? sess.turnCount >= 1;
+    if (isWarm && prevHash !== undefined && prevHash !== currentHash) {
+      const briefBody =
+        sess.contextMode === "minimal"
+          ? extractMinimalBriefExcerpt(ws.briefMd, 600) || "_(empty)_"
+          : ws.briefMd.trim() || "_(empty)_";
+      const briefDelta = [
+        `Workstream "${ws.title}" (${ws.id}) briefMd was updated since your previous turn:`,
+        "",
+        briefBody,
+      ].join("\n");
+      return {
+        systemContextUpdate: cleanExplicit ? `${cleanExplicit}\n\n${briefDelta}` : briefDelta,
+        briefHash: currentHash,
+      };
+    }
+    return { systemContextUpdate: cleanExplicit, briefHash: currentHash };
+  }
+
+  private submitTurnWithBriefRefresh(
+    params: Parameters<CoreOrchestrator["submitTurn"]>[0],
+  ): ReturnType<CoreOrchestrator["submitTurn"]> {
+    const sess = this.orchestrator.getSession(params.sessionId);
+    const refresh = this.computeWorkstreamBriefRefresh(sess, params.systemContextUpdate);
+    const receipt = this.orchestrator.submitTurn({
+      ...params,
+      ...(refresh.systemContextUpdate ? { systemContextUpdate: refresh.systemContextUpdate } : {}),
+    });
+    if (refresh.briefHash) {
+      this.sessionBriefHashes.set(receipt.sessionId, refresh.briefHash);
+    }
+    return receipt;
+  }
+
+  private validateDelegatedTask(
+    callerSess: SessionRecord,
+    task: DelegatedTaskInput,
+    batchNewWorktreeKeys?: Set<string>,
+  ): void {
+    const targetBotRef = String(task.targetBot ?? "").trim();
+    const prompt = String(task.prompt ?? "").trim();
+    if (!targetBotRef || !prompt) {
+      throw new GuardrailError("INVALID_DELEGATION", "targetBot and prompt are required");
+    }
+    const targetBot = this.orchestrator.getBotByNameOrId(targetBotRef);
+    if (!targetBot) {
+      throw new GuardrailError("BOT_NOT_FOUND", `Unknown targetBot: ${targetBotRef}`);
+    }
+
+    if (task.contextMode !== undefined) {
+      SessionContextModeSchema.parse(task.contextMode);
+    }
+    if (
+      task.worktreeMode !== undefined &&
+      task.worktreeMode !== "new_worktree" &&
+      task.worktreeMode !== "existing_worktree" &&
+      task.worktreeMode !== "main_checkout"
+    ) {
+      throw new GuardrailError("INVALID_WORKTREE_MODE", `Invalid worktreeMode: ${String(task.worktreeMode)}`);
+    }
+
+    const effectiveWorkstreamId =
+      task.workstreamId !== undefined
+        ? task.workstreamId.trim() || null
+        : (callerSess.workstreamId ?? null);
+
+    if (effectiveWorkstreamId) {
+      const ws = this.orchestrator.getWorkstream(effectiveWorkstreamId);
+      if (!ws) {
+        throw new GuardrailError("WORKSTREAM_NOT_FOUND", `Unknown workstream: ${effectiveWorkstreamId}`);
+      }
+      if (ws.status === "archived") {
+        throw new GuardrailError(
+          "WORKSTREAM_ARCHIVED",
+          `Workstream ${effectiveWorkstreamId} is archived; reopen it before delegating`,
+        );
+      }
+    }
+
+    const requestedTargetSessionId =
+      typeof task.targetSessionId === "string" ? task.targetSessionId.trim() : "";
+    if (requestedTargetSessionId) {
+      const existingTarget = this.orchestrator.getSession(requestedTargetSessionId);
+      if (!existingTarget) {
+        throw new GuardrailError("SESSION_NOT_FOUND", `SESSION_NOT_FOUND: Unknown targetSessionId ${requestedTargetSessionId}`);
+      }
+      if (existingTarget.status === "closed") {
+        throw new GuardrailError("SESSION_CLOSED", `Session ${existingTarget.id} is closed`);
+      }
+      if (existingTarget.botId !== targetBot.id) {
+        throw new GuardrailError(
+          "FORBIDDEN_SESSION_SCOPE",
+          `targetSessionId ${existingTarget.id} does not belong to bot ${targetBot.name}`,
+        );
+      }
+      const sameRootTree = callerSess.rootSessionId === existingTarget.rootSessionId;
+      const sameWorkstream =
+        Boolean(callerSess.workstreamId) && callerSess.workstreamId === existingTarget.workstreamId;
+      if (!sameRootTree && !sameWorkstream) {
+        throw new GuardrailError(
+          "FORBIDDEN_SESSION_SCOPE",
+          `FORBIDDEN_SESSION_SCOPE: targetSessionId "${existingTarget.id}" is outside the caller's session tree (root=${callerSess.rootSessionId}) and workstream (${callerSess.workstreamId ?? "none"}).`,
+        );
+      }
+      const targetNode = this.orchestrator.getNode(existingTarget.nodeId);
+      if (!targetNode) {
+        throw new GuardrailError("NODE_NOT_FOUND", `Unknown node: ${existingTarget.nodeId}`);
+      }
+      if (!this.isNodeConnected(existingTarget.nodeId) && targetNode.status !== "online") {
+        throw new GuardrailError(
+          "NODE_OFFLINE",
+          `Target node "${existingTarget.nodeId}" is offline; cannot delegate to session ${existingTarget.id}.`,
+        );
+      }
+      if (targetBot.tokenBudgetPerRoot > 0) {
+        const rootTokens = this.orchestrator.getRootTreeTokenUsage(existingTarget.rootSessionId);
+        if (rootTokens >= targetBot.tokenBudgetPerRoot) {
+          throw new GuardrailError(
+            "ROOT_TOKEN_BUDGET_EXCEEDED",
+            `Root session ${existingTarget.rootSessionId} exceeded token budget (${rootTokens}/${targetBot.tokenBudgetPerRoot})`,
+          );
+        }
+      }
+      return;
+    }
+
+    // Creating a new child session: pre-validate depth, cycle, root token budget, node, and worktree args
+    const nextDepth = callerSess.delegationDepth + 1;
+    if (nextDepth > targetBot.maxDelegationDepth) {
+      throw new GuardrailError(
+        "MAX_DELEGATION_DEPTH_EXCEEDED",
+        `Delegation depth ${nextDepth} exceeds bot limit ${targetBot.maxDelegationDepth}`,
+      );
+    }
+
+    if (task.entityKey) {
+      let cursor: SessionRecord | null = callerSess;
+      while (cursor) {
+        if (cursor.botId === targetBot.id && cursor.entityKey === task.entityKey) {
+          throw new GuardrailError(
+            "DELEGATION_CYCLE_DETECTED",
+            `Cycle detected: bot=${targetBot.id} entity=${task.entityKey} already active in ancestor chain`,
+          );
+        }
+        cursor = cursor.parentSessionId ? this.orchestrator.getSession(cursor.parentSessionId) : null;
+      }
+    }
+
+    if (targetBot.tokenBudgetPerRoot > 0) {
+      const rootTokens = this.orchestrator.getRootTreeTokenUsage(callerSess.rootSessionId);
+      if (rootTokens >= targetBot.tokenBudgetPerRoot) {
+        throw new GuardrailError(
+          "ROOT_TOKEN_BUDGET_EXCEEDED",
+          `Root session ${callerSess.rootSessionId} used ${rootTokens} effective tokens >= budget ${targetBot.tokenBudgetPerRoot}`,
+        );
+      }
+    }
+
+    if (typeof task.branch === "string" && task.branch.trim()) {
+      assertValidGitRefArg(task.branch.trim(), "branch");
+    }
+    if (typeof task.baseRef === "string" && task.baseRef.trim()) {
+      assertValidGitRefArg(task.baseRef.trim(), "baseRef");
+    }
+
+    const explicitProjectRef = typeof task.projectId === "string" ? task.projectId.trim() : "";
+    const effectiveProjectRef =
+      explicitProjectRef ||
+      ((task.createWorktree || task.worktreeMode) && targetBot.defaultProjectId
+        ? targetBot.defaultProjectId
+        : "");
+
+    if (effectiveProjectRef) {
+      const project = this.resolveProjectByIdOrName(effectiveProjectRef);
+      if (!project) {
+        throw new GuardrailError("PROJECT_NOT_FOUND", `PROJECT_NOT_FOUND: Unknown project ${effectiveProjectRef}`);
+      }
+      const requestedNodeId = typeof task.nodeId === "string" ? task.nodeId.trim() : "";
+      if (requestedNodeId && requestedNodeId !== project.nodeId) {
+        throw new GuardrailError(
+          "NODE_MISMATCH",
+          `NODE_MISMATCH: Project "${project.name}" (${project.id}) lives on node "${project.nodeId}", not "${requestedNodeId}".`,
+        );
+      }
+      const node = this.orchestrator.getNode(project.nodeId);
+      if (!node) {
+        throw new GuardrailError("NODE_NOT_FOUND", `Unknown node: ${project.nodeId}`);
+      }
+      const wtMode: "new_worktree" | "existing_worktree" | "main_checkout" =
+        task.worktreeMode ??
+        (task.createWorktree
+          ? "new_worktree"
+          : task.worktreePath?.trim()
+            ? "existing_worktree"
+            : "new_worktree");
+
+      if (wtMode === "new_worktree") {
+        if (!this.isNodeConnected(project.nodeId)) {
+          throw new GuardrailError(
+            "NODE_OFFLINE",
+            `Target node "${project.nodeId}" is offline; cannot create worktree.`,
+          );
+        }
+        const effectiveBaseRef = task.baseRef?.trim() || project.defaultBranch;
+        assertValidGitRefArg(effectiveBaseRef, "baseRef");
+        if (task.worktreePath?.trim()) {
+          if (!isUnderRemoteRoot(node.platform, task.worktreePath.trim(), node.allowedRoots)) {
+            throw new GuardrailError(
+              "PATH_OUTSIDE_ALLOWED_ROOTS",
+              `Worktree path "${task.worktreePath.trim()}" is outside allowedRoots for node "${node.id}".`,
+            );
+          }
+          if (batchNewWorktreeKeys) {
+            const pathKey = `path::${node.id}::${normalizeRemotePath(node.platform, task.worktreePath.trim())}`;
+            if (batchNewWorktreeKeys.has(pathKey)) {
+              throw new GuardrailError(
+                "DUPLICATE_WORKTREE_TARGET",
+                `Duplicate worktreePath "${task.worktreePath.trim()}" in delegation batch`,
+              );
+            }
+            batchNewWorktreeKeys.add(pathKey);
+          }
+        }
+        if (batchNewWorktreeKeys && task.branch?.trim()) {
+          const branchKey = `branch::${node.id}::${normalizeRemotePath(node.platform, project.repoPath)}::${task.branch.trim()}`;
+          if (batchNewWorktreeKeys.has(branchKey)) {
+            throw new GuardrailError(
+              "DUPLICATE_WORKTREE_BRANCH",
+              `Duplicate branch "${task.branch.trim()}" in delegation batch`,
+            );
+          }
+          batchNewWorktreeKeys.add(branchKey);
+        }
+      } else if (wtMode === "existing_worktree") {
+        if (!this.isNodeConnected(project.nodeId) && node.status !== "online") {
+          throw new GuardrailError(
+            "NODE_OFFLINE",
+            `Target node "${project.nodeId}" is offline; cannot delegate.`,
+          );
+        }
+        let targetPath = task.worktreePath?.trim();
+        if (!targetPath && effectiveWorkstreamId) {
+          const activeLedger = this.orchestrator.listWorktrees({
+            workstreamId: effectiveWorkstreamId,
+            projectId: project.id,
+            status: "active",
+          });
+          const requestedBranch = task.branch?.trim();
+          const matchedLedger =
+            (requestedBranch ? activeLedger.find((w) => w.branch === requestedBranch) : undefined) ??
+            activeLedger[0];
+          if (matchedLedger) targetPath = matchedLedger.worktreePath;
+        }
+        if (!targetPath) {
+          throw new GuardrailError("MISSING_WORKTREE_PATH", "worktreePath is required for existing_worktree mode");
+        }
+        if (!isUnderRemoteRoot(node.platform, targetPath, node.allowedRoots)) {
+          throw new GuardrailError(
+            "PATH_OUTSIDE_ALLOWED_ROOTS",
+            `Worktree path "${targetPath}" is outside allowedRoots for node "${node.id}".`,
+          );
+        }
+      } else if (!this.isNodeConnected(project.nodeId) && node.status !== "online") {
+        throw new GuardrailError(
+          "NODE_OFFLINE",
+          `Target node "${project.nodeId}" is offline; cannot delegate.`,
+        );
+      }
+      return;
+    }
+
+    const targetNodeId =
+      typeof task.nodeId === "string" && task.nodeId.trim()
+        ? task.nodeId.trim()
+        : targetBot.defaultNodeId;
+    const node = this.orchestrator.getNode(targetNodeId);
+    if (!node) {
+      throw new GuardrailError("NODE_NOT_FOUND", `Unknown node: ${targetNodeId}`);
+    }
+    if (!this.isNodeConnected(targetNodeId) && node.status !== "online") {
+      throw new GuardrailError(
+        "NODE_OFFLINE",
+        `Target node "${targetNodeId}" is offline; cannot delegate to bot "${targetBot.name}".`,
+      );
+    }
+  }
+
   private async prepareDelegatedTask(
     callerSess: SessionRecord,
     task: DelegatedTaskInput,
@@ -1752,6 +2248,13 @@ export class HubServer {
     prompt: string;
     cwd: string;
     useSandbox: boolean;
+    createdNewSession: boolean;
+    createdNewWorktree?: {
+      nodeId: string;
+      repoPath: string;
+      worktreePath: string;
+      worktreeId: string;
+    };
   }> {
     const targetBotRef = String(task.targetBot ?? "").trim();
     const prompt = String(task.prompt ?? "").trim();
@@ -1772,6 +2275,10 @@ export class HubServer {
     const stageTag = typeof task.stageTag === "string" && task.stageTag.trim() ? task.stageTag.trim() : undefined;
 
     let childSess: SessionRecord | null = null;
+    let createdNewSession = false;
+    let createdNewWorktree:
+      | { nodeId: string; repoPath: string; worktreePath: string; worktreeId: string }
+      | undefined;
     const requestedTargetSessionId =
       typeof task.targetSessionId === "string" ? task.targetSessionId.trim() : "";
     if (requestedTargetSessionId) {
@@ -1833,19 +2340,46 @@ export class HubServer {
           titleHint: stageTag ?? targetBot.name,
         });
 
-        childSess = this.orchestrator.createSession({
-          botId: targetBot.id,
-          nodeId: project.nodeId,
-          parentSessionId: callerSess.id,
-          entityKey: typeof task.entityKey === "string" ? task.entityKey : undefined,
-          projectId: project.id,
-          workstreamId: effectiveWorkstreamId,
-          stageTag,
-          contextMode,
-          worktreeId: provisioned.worktreeId,
-          worktreePath: provisioned.worktreePath,
-          branchName: provisioned.branchName,
-        });
+        if (wtMode === "new_worktree") {
+          createdNewWorktree = {
+            nodeId: project.nodeId,
+            repoPath: project.repoPath,
+            worktreePath: provisioned.worktreePath,
+            worktreeId: provisioned.worktreeId,
+          };
+        }
+
+        try {
+          childSess = this.orchestrator.createSession({
+            botId: targetBot.id,
+            nodeId: project.nodeId,
+            parentSessionId: callerSess.id,
+            entityKey: typeof task.entityKey === "string" ? task.entityKey : undefined,
+            projectId: project.id,
+            workstreamId: effectiveWorkstreamId,
+            stageTag,
+            contextMode,
+            worktreeId: provisioned.worktreeId,
+            worktreePath: provisioned.worktreePath,
+            branchName: provisioned.branchName,
+          });
+          createdNewSession = true;
+        } catch (err) {
+          if (createdNewWorktree) {
+            await this.callNodeRpc(
+              createdNewWorktree.nodeId,
+              "worktree.remove",
+              {
+                repoPath: createdNewWorktree.repoPath,
+                worktreePath: createdNewWorktree.worktreePath,
+                force: true,
+              },
+              { priority: "normal", timeoutMs: 15_000 },
+            ).catch(() => undefined);
+            this.orchestrator.markWorktreeStatus(createdNewWorktree.worktreeId, "cleaned");
+          }
+          throw err;
+        }
         resolvedCwd = resolvedCwd ?? provisioned.worktreePath;
       } else {
         childSess = this.orchestrator.createSession({
@@ -1860,6 +2394,7 @@ export class HubServer {
           worktreePath: typeof task.worktreePath === "string" ? task.worktreePath : undefined,
           branchName: typeof task.branch === "string" ? task.branch : undefined,
         });
+        createdNewSession = true;
         resolvedCwd = resolvedCwd ?? (typeof task.worktreePath === "string" && task.worktreePath.trim() ? task.worktreePath.trim() : undefined);
       }
     } else if (!resolvedCwd && childSess.worktreePath?.trim()) {
@@ -1876,7 +2411,57 @@ export class HubServer {
     const useSandbox =
       typeof task.useSandbox === "boolean" ? task.useSandbox : this.defaultUseSandbox;
 
-    return { targetBot, childSess, prompt, cwd, useSandbox };
+    return {
+      targetBot,
+      childSess,
+      prompt,
+      cwd,
+      useSandbox,
+      createdNewSession,
+      ...(createdNewWorktree ? { createdNewWorktree } : {}),
+    };
+  }
+
+  /**
+   * [BE-NEW-P1-6] Best-effort cleanup for a prepared delegated task whose turn submission
+   * or sibling preparation failed: removes any newly created remote worktree (and marks its
+   * SQLite ledger row cleaned) and deletes any newly created orphan child session.
+   */
+  private async rollbackPreparedTask(prepared: {
+    childSess: SessionRecord;
+    createdNewSession: boolean;
+    createdNewWorktree?: {
+      nodeId: string;
+      repoPath: string;
+      worktreePath: string;
+      worktreeId: string;
+    };
+  }): Promise<void> {
+    if (prepared.createdNewWorktree) {
+      await this.callNodeRpc(
+        prepared.createdNewWorktree.nodeId,
+        "worktree.remove",
+        {
+          repoPath: prepared.createdNewWorktree.repoPath,
+          worktreePath: prepared.createdNewWorktree.worktreePath,
+          force: true,
+        },
+        { priority: "normal", timeoutMs: 15_000 },
+      ).catch(() => undefined);
+      try {
+        this.orchestrator.markWorktreeStatus(prepared.createdNewWorktree.worktreeId, "cleaned");
+      } catch {
+        // Ignore secondary worktree ledger cleanup error during rollback
+      }
+    }
+    if (prepared.createdNewSession) {
+      try {
+        this.orchestrator.deleteSession(prepared.childSess.id);
+      } catch {
+        // Ignore secondary session cleanup error during rollback
+      }
+      this.cleanupDeletedSessionMemory(prepared.childSess.id);
+    }
   }
 
   private extractBindingChannelMeta(meta: Record<string, unknown>): Record<string, unknown> | undefined {
@@ -2061,6 +2646,9 @@ export class HubServer {
         const query = String(args.query ?? "");
         const limit = typeof args.limit === "number" ? args.limit : 10;
         const callerSess = this.orchestrator.getSession(ctx.sessionId);
+        if (!callerSess) {
+          throw new Error(`SESSION_NOT_FOUND: ${ctx.sessionId}`);
+        }
         const scope: "bot" | "workstream" | "all" =
           args.scope === "workstream" || args.scope === "all" || args.scope === "bot"
             ? args.scope
@@ -2080,13 +2668,45 @@ export class HubServer {
             ? args.workstreamId.trim()
             : undefined;
 
-        const skillBotTarget = explicitBotRecord
-          ? this.botKnowledgeTarget(explicitBotRecord)
-          : this.resolveSessionBotTarget(ctx.sessionId);
+        // [BE-P0-5] Strict L0 / non-owner isolation: block scope="all" and any cross-bot / cross-workstream queries
+        if (ctx.permissionLevel === "L0") {
+          if (scope === "all") {
+            throw new Error(
+              'FORBIDDEN_BY_L0_POLICY: nous_knowledge_search with scope="all" is blocked in L0 read-only sessions.',
+            );
+          }
+          if (explicitBotId && explicitBotId !== callerSess.botId) {
+            throw new Error(
+              `FORBIDDEN_BY_L0_POLICY: Cross-bot knowledge search (botId="${explicitBotId}") is blocked in L0 read-only sessions.`,
+            );
+          }
+          if (explicitWorkstreamId) {
+            if (!callerSess.workstreamId || explicitWorkstreamId !== callerSess.workstreamId) {
+              throw new Error(
+                `FORBIDDEN_BY_L0_POLICY: Cross-workstream knowledge search (workstreamId="${explicitWorkstreamId}") is blocked in L0 read-only sessions.`,
+              );
+            }
+          }
+          if (scope === "workstream" && !callerSess.workstreamId) {
+            throw new Error(
+              "FORBIDDEN_BY_L0_POLICY: Unbound L0 read-only sessions cannot search workstream history.",
+            );
+          }
+        }
+
+        const skillBotTarget =
+          ctx.permissionLevel === "L0"
+            ? this.resolveSessionBotTarget(ctx.sessionId)
+            : explicitBotRecord
+              ? this.botKnowledgeTarget(explicitBotRecord)
+              : this.resolveSessionBotTarget(ctx.sessionId);
 
         let hits;
         if (scope === "workstream") {
-          const targetWsId = explicitWorkstreamId ?? callerSess?.workstreamId ?? undefined;
+          const targetWsId =
+            ctx.permissionLevel === "L0"
+              ? callerSess.workstreamId ?? undefined
+              : explicitWorkstreamId ?? callerSess.workstreamId ?? undefined;
           hits = targetWsId
             ? this.orchestrator.searchHistory(query, limit, {
                 workstreamId: targetWsId,
@@ -2100,8 +2720,25 @@ export class HubServer {
             ...(explicitWorkstreamId ? { workstreamId: explicitWorkstreamId } : {}),
             includeArchived,
           });
+        } else if (ctx.permissionLevel === "L0") {
+          // [BE-NEW-P0-1] Strict L0 scope="bot" containment:
+          // - Unbound L0 sessions may ONLY search their own non-archived root session tree (never owner DMs / workstreams / archived history)
+          // - Workstream-bound L0 sessions are strictly locked to their own Bot + bound workstream
+          if (!callerSess.workstreamId) {
+            hits = this.orchestrator.searchHistory(query, limit, {
+              botId: callerSess.botId,
+              rootSessionId: callerSess.rootSessionId,
+              includeArchived: false,
+            });
+          } else {
+            hits = this.orchestrator.searchHistory(query, limit, {
+              botId: callerSess.botId,
+              workstreamId: callerSess.workstreamId,
+              includeArchived,
+            });
+          }
         } else {
-          const targetBotId = explicitBotId ?? callerSess?.botId;
+          const targetBotId = explicitBotId ?? callerSess.botId;
           hits = this.orchestrator.searchHistory(query, limit, {
             ...(targetBotId ? { botId: targetBotId } : {}),
             ...(explicitWorkstreamId ? { workstreamId: explicitWorkstreamId } : {}),
@@ -2137,9 +2774,14 @@ export class HubServer {
         },
       },
       async (args, ctx) => {
-        const name = String(args.name ?? "");
+        const name = String(args.name ?? "").trim();
         const refPath = typeof args.reference === "string" ? args.reference.trim() : "";
         const target = this.resolveSessionBotTarget(ctx.sessionId);
+        if (!this.isSkillAllowedForBotTarget(name, target)) {
+          throw new Error(
+            `FORBIDDEN_SKILL: Skill "${name}" is not enabled for this Bot's skill allowlist.`,
+          );
+        }
         if (refPath) {
           const ref = this.knowledge.loadSkillReference(name, refPath, target);
           if (!ref) return { found: false, name, reference: refPath };
@@ -2223,15 +2865,21 @@ export class HubServer {
           useSandbox: typeof args.useSandbox === "boolean" ? args.useSandbox : undefined,
         });
 
-        const receipt = this.orchestrator.submitTurn({
-          callerId: `delegate:${ctx.sessionId}`,
-          requestId: `del_${randomUUID().slice(0, 12)}`,
-          sessionId: prepared.childSess.id,
-          userPrompt: prepared.prompt,
-          cwd: prepared.cwd,
-          permissionLevel: ctx.permissionLevel,
-          useSandbox: prepared.useSandbox,
-        });
+        let receipt;
+        try {
+          receipt = this.submitTurnWithBriefRefresh({
+            callerId: `delegate:${ctx.sessionId}`,
+            requestId: `del_${randomUUID().slice(0, 12)}`,
+            sessionId: prepared.childSess.id,
+            userPrompt: prepared.prompt,
+            cwd: prepared.cwd,
+            permissionLevel: ctx.permissionLevel,
+            useSandbox: prepared.useSandbox,
+          });
+        } catch (err) {
+          await this.rollbackPreparedTask(prepared);
+          throw err;
+        }
 
         return {
           childSessionId: receipt.sessionId,
@@ -2310,11 +2958,10 @@ export class HubServer {
           args.wakePolicy ?? "wait_all_or_error",
         );
 
-        // Prepare all child sessions BEFORE submitting turns so the batch barrier exists prior to any completion
-        const preparedList: Array<Awaited<ReturnType<HubServer["prepareDelegatedTask"]>>> = [];
-        for (const item of rawTasks) {
+        // Parse & pre-validate ALL tasks BEFORE creating any remote worktree or child session
+        const normalizedTasks: DelegatedTaskInput[] = rawTasks.map((item) => {
           const obj = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
-          const prepared = await this.prepareDelegatedTask(callerSess, {
+          return {
             targetBot: String(obj.targetBot ?? ""),
             prompt: String(obj.prompt ?? ""),
             cwd: typeof obj.cwd === "string" ? obj.cwd : undefined,
@@ -2324,15 +2971,13 @@ export class HubServer {
             workstreamId: typeof obj.workstreamId === "string" ? obj.workstreamId : undefined,
             stageTag: typeof obj.stageTag === "string" ? obj.stageTag : undefined,
             contextMode:
-              obj.contextMode === "standard" || obj.contextMode === "minimal"
-                ? obj.contextMode
+              obj.contextMode !== undefined
+                ? SessionContextModeSchema.parse(obj.contextMode)
                 : undefined,
             projectId: typeof obj.projectId === "string" ? obj.projectId : undefined,
             worktreeMode:
-              obj.worktreeMode === "new_worktree" ||
-              obj.worktreeMode === "existing_worktree" ||
-              obj.worktreeMode === "main_checkout"
-                ? obj.worktreeMode
+              obj.worktreeMode !== undefined
+                ? (obj.worktreeMode as DelegatedTaskInput["worktreeMode"])
                 : undefined,
             createWorktree: typeof obj.createWorktree === "boolean" ? obj.createWorktree : undefined,
             branch: typeof obj.branch === "string" ? obj.branch : undefined,
@@ -2340,8 +2985,26 @@ export class HubServer {
             worktreeId: typeof obj.worktreeId === "string" ? obj.worktreeId : undefined,
             worktreePath: typeof obj.worktreePath === "string" ? obj.worktreePath : undefined,
             useSandbox: typeof obj.useSandbox === "boolean" ? obj.useSandbox : undefined,
-          });
-          preparedList.push(prepared);
+          };
+        });
+
+        const batchNewWorktreeKeys = new Set<string>();
+        for (const task of normalizedTasks) {
+          this.validateDelegatedTask(callerSess, task, batchNewWorktreeKeys);
+        }
+
+        // Prepare all child sessions & worktrees; roll back already-created worktrees/sessions on partial failure
+        const preparedList: Array<Awaited<ReturnType<HubServer["prepareDelegatedTask"]>>> = [];
+        try {
+          for (const task of normalizedTasks) {
+            const prepared = await this.prepareDelegatedTask(callerSess, task);
+            preparedList.push(prepared);
+          }
+        } catch (err) {
+          for (const created of [...preparedList].reverse()) {
+            await this.rollbackPreparedTask(created);
+          }
+          throw err;
         }
 
         const batch = this.orchestrator.createDelegationBatch({
@@ -2354,7 +3017,7 @@ export class HubServer {
         const tasksOut: Array<Record<string, unknown>> = [];
         try {
           for (const prepared of preparedList) {
-            const receipt = this.orchestrator.submitTurn({
+            const receipt = this.submitTurnWithBriefRefresh({
               callerId: `delegate_batch:${batch.id}:${ctx.sessionId}`,
               requestId: `delb_${batch.id}_${randomUUID().slice(0, 8)}`,
               sessionId: prepared.childSess.id,
@@ -2385,19 +3048,24 @@ export class HubServer {
             this.coreDb.db
               .prepare("UPDATE delegation_batches SET status = 'cancelled', updated_at = ? WHERE id = ?")
               .run(Date.now(), batch.id);
+            for (const created of [...preparedList].reverse()) {
+              await this.rollbackPreparedTask(created);
+            }
           } else {
             let shouldWake = false;
-            for (let k = tasksOut.length; k < preparedList.length; k++) {
+            for (let k = preparedList.length - 1; k >= tasksOut.length; k--) {
+              const unsubmitted = preparedList[k]!;
               try {
                 const res = this.orchestrator.recordBatchChildCompletion(
                   batch.id,
-                  preparedList[k]!.childSess.id,
+                  unsubmitted.childSess.id,
                   "failed",
                 );
                 if (res.shouldWakeParent) shouldWake = true;
               } catch {
                 // Ignore secondary bookkeeping error during unwind
               }
+              await this.rollbackPreparedTask(unsubmitted);
             }
             if (shouldWake) {
               this.flushQueuedChildReportsIfIdle(ctx.sessionId);
@@ -2493,7 +3161,7 @@ export class HubServer {
         const useSandbox =
           typeof args.useSandbox === "boolean" ? args.useSandbox : this.defaultUseSandbox;
 
-        const receipt = this.orchestrator.submitTurn({
+        const receipt = this.submitTurnWithBriefRefresh({
           callerId: `session_send:${ctx.sessionId}`,
           requestId: `send_${randomUUID().slice(0, 12)}`,
           sessionId: targetSessionId,
@@ -2526,6 +3194,10 @@ export class HubServer {
         },
       },
       async (args, ctx) => {
+        const caller = this.orchestrator.getSession(ctx.sessionId);
+        if (!caller) {
+          throw new Error(`SESSION_NOT_FOUND: ${ctx.sessionId}`);
+        }
         const summarizeSession = (sessId: string) => {
           const s = this.orchestrator.getSession(sessId);
           if (!s) return null;
@@ -2562,15 +3234,30 @@ export class HubServer {
         };
 
         if (typeof args.sessionId === "string" && args.sessionId.trim()) {
-          const summary = summarizeSession(args.sessionId.trim());
+          const targetId = args.sessionId.trim();
+          const target = this.orchestrator.getSession(targetId);
+          if (!target) {
+            return { found: false };
+          }
+          // [BE-P0-5] Strictly verify caller belongs to the same root tree OR same non-null workstream
+          const sameRootTree = caller.rootSessionId === target.rootSessionId;
+          const sameWorkstream =
+            Boolean(caller.workstreamId) &&
+            Boolean(target.workstreamId) &&
+            caller.workstreamId === target.workstreamId;
+          if (!sameRootTree && !sameWorkstream) {
+            throw new Error(
+              `FORBIDDEN_SESSION_SCOPE: Target session "${targetId}" is outside the caller's session tree (root=${caller.rootSessionId}) and workstream (${caller.workstreamId ?? "none"}).`,
+            );
+          }
+          const summary = summarizeSession(target.id);
           return summary ? { found: true, session: summary } : { found: false };
         }
-        const caller = this.orchestrator.getSession(ctx.sessionId);
-        const rootId = caller?.rootSessionId ?? ctx.sessionId;
+        const rootId = caller.rootSessionId;
         const treeSessions = this.orchestrator
           .listSessionsByRoot(rootId)
           .filter((s) => s.id !== ctx.sessionId);
-        const workstreamSessions = caller?.workstreamId
+        const workstreamSessions = caller.workstreamId
           ? this.orchestrator
               .listSessionsByWorkstream(caller.workstreamId)
               .filter((s) => s.id !== ctx.sessionId)
@@ -2580,7 +3267,7 @@ export class HubServer {
         return {
           parentSessionId: ctx.sessionId,
           rootSessionId: rootId,
-          ...(caller?.workstreamId ? { workstreamId: caller.workstreamId } : {}),
+          ...(caller.workstreamId ? { workstreamId: caller.workstreamId } : {}),
           children: treeSessions.map((c) => summarizeSession(c.id)).filter(Boolean),
           ...(workstreamSessions !== undefined ? { workstreamSessions } : {}),
         };
@@ -2599,8 +3286,26 @@ export class HubServer {
           properties: {},
         },
       },
-      async () => {
+      async (_args, ctx) => {
         const nodesById = new Map(this.orchestrator.listNodes().map((n) => [n.id, n]));
+        // [BE-NEW-P1-3] Strict L0 isolation: return ONLY caller's own Bot with minimal redacted fields
+        if (ctx.permissionLevel === "L0") {
+          const caller = this.orchestrator.getSession(ctx.sessionId);
+          const ownBot = caller ? this.orchestrator.getBot(caller.botId) : null;
+          if (!ownBot) {
+            return { bots: [] };
+          }
+          return {
+            bots: [
+              {
+                id: ownBot.id,
+                name: ownBot.name,
+                slug: ownBot.slug,
+                status: nodesById.get(ownBot.defaultNodeId)?.status ?? "unknown",
+              },
+            ],
+          };
+        }
         const bots = this.orchestrator.listBots().map((b) => {
           let description: string | null = b.description?.trim() || null;
           if (!description) {
@@ -2651,10 +3356,24 @@ export class HubServer {
       },
       async (args, ctx) => {
         const caller = this.orchestrator.getSession(ctx.sessionId);
-        const wsId =
-          (typeof args.workstreamId === "string" && args.workstreamId.trim()) ||
-          caller?.workstreamId ||
-          "";
+        const requestedWsId =
+          typeof args.workstreamId === "string" && args.workstreamId.trim()
+            ? args.workstreamId.trim()
+            : undefined;
+        // [BE-P0-5] Strict L0 isolation: restrict strictly to caller session's own bound workstream
+        if (ctx.permissionLevel === "L0") {
+          if (!caller?.workstreamId) {
+            throw new Error(
+              "FORBIDDEN_BY_L0_POLICY: Unbound L0 read-only sessions cannot inspect workstreams.",
+            );
+          }
+          if (requestedWsId && requestedWsId !== caller.workstreamId) {
+            throw new Error(
+              `FORBIDDEN_BY_L0_POLICY: L0 read-only session is restricted to its bound workstream (${caller.workstreamId}) and cannot inspect "${requestedWsId}".`,
+            );
+          }
+        }
+        const wsId = requestedWsId ?? caller?.workstreamId ?? "";
         if (!wsId) {
           return { found: false };
         }
@@ -2690,10 +3409,24 @@ export class HubServer {
       },
       async (args, ctx) => {
         const caller = this.orchestrator.getSession(ctx.sessionId);
-        const wsId =
-          (typeof args.workstreamId === "string" && args.workstreamId.trim()) ||
-          caller?.workstreamId ||
-          "";
+        const requestedWsId =
+          typeof args.workstreamId === "string" && args.workstreamId.trim()
+            ? args.workstreamId.trim()
+            : undefined;
+        // [BE-P0-5] Strict L0 isolation: restrict strictly to caller session's own bound workstream
+        if (ctx.permissionLevel === "L0") {
+          if (!caller?.workstreamId) {
+            throw new Error(
+              "FORBIDDEN_BY_L0_POLICY: Unbound L0 read-only sessions cannot read workstream documents.",
+            );
+          }
+          if (requestedWsId && requestedWsId !== caller.workstreamId) {
+            throw new Error(
+              `FORBIDDEN_BY_L0_POLICY: L0 read-only session is restricted to its bound workstream (${caller.workstreamId}) and cannot read documents from "${requestedWsId}".`,
+            );
+          }
+        }
+        const wsId = requestedWsId ?? caller?.workstreamId ?? "";
         const slug = String(args.slug ?? "").trim();
         if (!wsId || !slug) {
           return { found: false };
@@ -2720,7 +3453,13 @@ export class HubServer {
           required: ["query"],
         },
       },
-      async (args) => {
+      async (args, ctx) => {
+        // [BE-P0-5] Block global workstream search for L0 / non-owner sessions
+        if (ctx.permissionLevel === "L0") {
+          throw new Error(
+            "FORBIDDEN_BY_L0_POLICY: Global nous_workstream_search is blocked in L0 read-only sessions.",
+          );
+        }
         const query = String(args.query ?? "");
         const status = parseWorkstreamStatusFilter(
           typeof args.status === "string" ? args.status : undefined,
@@ -2839,6 +3578,11 @@ export class HubServer {
         },
       },
       async (args, ctx) => {
+        if (ctx.permissionLevel === "L0") {
+          throw new Error(
+            "FORBIDDEN_BY_L0_POLICY (L0_SCOPE_RESTRICTED): nous_worktree_list is blocked in L0 read-only sessions.",
+          );
+        }
         const sess = this.orchestrator.getSession(ctx.sessionId);
         const targetNodeId =
           typeof args.nodeId === "string" && args.nodeId.trim()
@@ -2855,12 +3599,12 @@ export class HubServer {
       },
     );
 
-    // L1: Create a managed Git worktree on the target (or session's) Node
+    // L1: Create a managed Git worktree on the target (or session's) Node and sync SQLite worktrees ledger
     this.tools.registerTool(
       {
         name: "nous_worktree_create",
         description:
-          "Create an isolated Git worktree (with optional CoW/sparse paths) on a Node (defaults to the caller session's Node).",
+          "Create an isolated Git worktree (with optional CoW/sparse paths) on a Node (defaults to the caller session's Node) and record it in Hub's SQLite worktrees ledger.",
         level: "L1",
         inputSchema: {
           type: "object",
@@ -2895,18 +3639,66 @@ export class HubServer {
           ...(Array.isArray(args.sparsePaths) ? { sparsePaths: args.sparsePaths } : {}),
           ...(Array.isArray(args.includePaths) ? { includePaths: args.includePaths } : {}),
         });
-        return this.callNodeRpc(targetNodeId, "worktree.create", params, {
-          priority: "normal",
-          timeoutMs: 30_000,
+        assertValidGitRefArg(params.branch, "branch");
+        if (params.baseRef) {
+          assertValidGitRefArg(params.baseRef, "baseRef");
+        }
+        const created = await this.callNodeRpc<Record<string, unknown>>(
+          targetNodeId,
+          "worktree.create",
+          params,
+          {
+            priority: "normal",
+            timeoutMs: 30_000,
+          },
+        );
+
+        const targetNode = this.orchestrator.getNode(targetNodeId);
+        const nodePlatform = targetNode?.platform ?? "linux";
+        const normRepo = normalizeRemotePath(nodePlatform, params.repoPath);
+        const matchedProject =
+          this.orchestrator
+            .listProjects()
+            .find(
+              (p) =>
+                p.nodeId === targetNodeId &&
+                normalizeRemotePath(nodePlatform, p.repoPath) === normRepo,
+            ) ?? null;
+        const cowRaw = created?.cowStrategy;
+        const cowStrategy: CowStrategy =
+          cowRaw === "apfs" || cowRaw === "reflink" ? cowRaw : "none";
+        const record = this.orchestrator.recordWorktree({
+          nodeId: targetNodeId,
+          projectId: matchedProject?.id ?? sess?.projectId ?? null,
+          workstreamId: sess?.workstreamId ?? null,
+          repoPath: params.repoPath,
+          worktreePath:
+            typeof created?.worktreePath === "string" && created.worktreePath.trim()
+              ? created.worktreePath
+              : params.worktreePath,
+          branch:
+            typeof created?.branch === "string" && created.branch.trim()
+              ? created.branch
+              : params.branch,
+          baseRef: params.baseRef ?? matchedProject?.defaultBranch ?? "",
+          cowStrategy,
+          status: "active",
         });
+
+        return {
+          ...(created && typeof created === "object" ? created : {}),
+          worktreeId: record.id,
+          worktreeRecord: record,
+        };
       },
     );
 
-    // L1: Remove a managed Git worktree on the target (or session's) Node
+    // L1 (escalates to L2 approval when force=true): Remove a managed Git worktree and sync SQLite worktrees ledger
     this.tools.registerTool(
       {
         name: "nous_worktree_remove",
-        description: "Remove a managed Git worktree on a Node (defaults to the caller session's Node).",
+        description:
+          "Remove a managed Git worktree on a Node (defaults to the caller session's Node) and mark it cleaned in Hub's SQLite worktrees ledger. Setting `force: true` escalates to L2 owner approval.",
         level: "L1",
         inputSchema: {
           type: "object",
@@ -2920,6 +3712,9 @@ export class HubServer {
         },
       },
       async (args, ctx) => {
+        if (args.force !== undefined && typeof args.force !== "boolean") {
+          throw new Error("INVALID_ARGUMENT: `force` must be a boolean");
+        }
         const sess = this.orchestrator.getSession(ctx.sessionId);
         const targetNodeId =
           typeof args.nodeId === "string" && args.nodeId.trim()
@@ -2931,12 +3726,44 @@ export class HubServer {
         const params = WorktreeRemoveParamsSchema.parse({
           repoPath: args.repoPath,
           worktreePath: args.worktreePath,
-          force: Boolean(args.force),
+          force: args.force === true,
         });
-        return this.callNodeRpc(targetNodeId, "worktree.remove", params, {
-          priority: "normal",
-          timeoutMs: 30_000,
-        });
+        const removed = await this.callNodeRpc<Record<string, unknown>>(
+          targetNodeId,
+          "worktree.remove",
+          params,
+          {
+            priority: "normal",
+            timeoutMs: 30_000,
+          },
+        );
+
+        const targetNode = this.orchestrator.getNode(targetNodeId);
+        const nodePlatform = targetNode?.platform ?? "linux";
+        const normWtPath = normalizeRemotePath(nodePlatform, params.worktreePath);
+        const normCmp = nodePlatform === "win32" ? normWtPath.toLowerCase() : normWtPath;
+        const cleanedLedgerIds: string[] = [];
+        for (const wt of this.orchestrator.listWorktrees({ nodeId: targetNodeId, status: "all" })) {
+          if (wt.status === "cleaned") continue;
+          const wtNorm = normalizeRemotePath(nodePlatform, wt.worktreePath);
+          const wtCmp = nodePlatform === "win32" ? wtNorm.toLowerCase() : wtNorm;
+          if (wtCmp === normCmp) {
+            this.orchestrator.markWorktreeStatus(wt.id, "cleaned");
+            cleanedLedgerIds.push(wt.id);
+          }
+        }
+
+        return {
+          ...(removed && typeof removed === "object" ? removed : { removed: true }),
+          cleanedLedgerIds,
+        };
+      },
+      (args) => ({
+        summary: `Force-remove Git worktree "${String(args.worktreePath ?? "")}" (discards uncommitted changes)`,
+        commandPreview: `git worktree remove --force ${String(args.worktreePath ?? "")}`,
+      }),
+      {
+        resolveLevel: (args) => (Boolean(args.force) ? "L2" : "L1"),
       },
     );
 
@@ -3017,21 +3844,26 @@ export class HubServer {
   private resolveActiveParentSession(childSessionId: string): SessionRecord | null {
     const child = this.orchestrator.getSession(childSessionId);
     if (!child || !child.parentSessionId) return null;
+    const visited = new Set<string>([childSessionId]);
     let cursor: SessionRecord | null = this.orchestrator.getSession(child.parentSessionId);
     // 1. Walk up past closed rollover predecessors of the child itself (rollover preserves delegationDepth)
     while (
       cursor &&
+      !visited.has(cursor.id) &&
       cursor.status === "closed" &&
       cursor.botId === child.botId &&
       cursor.delegationDepth === child.delegationDepth
     ) {
+      visited.add(cursor.id);
       cursor = cursor.parentSessionId ? this.orchestrator.getSession(cursor.parentSessionId) : null;
     }
     if (!cursor) return null;
     // 2. If the delegating parent itself rolled over while children were running, follow its rollover successor
-    while (cursor && cursor.status === "closed") {
+    //    (handles both same-root rollovers via parent_session_id and budget_new_root rollovers via session_rolled_over event)
+    while (cursor && cursor.status === "closed" && !visited.has(cursor.id)) {
+      visited.add(cursor.id);
       const current: SessionRecord = cursor;
-      const successor: SessionRecord | undefined = this.orchestrator
+      let successor: SessionRecord | undefined = this.orchestrator
         .listChildSessions(current.id)
         .find(
           (s) =>
@@ -3039,6 +3871,19 @@ export class HubServer {
             s.botId === current.botId &&
             s.delegationDepth === current.delegationDepth,
         );
+      if (!successor) {
+        const rolloverEvt = [...this.orchestrator.listSessionEvents(current.id, { tail: 20 })]
+          .reverse()
+          .find((e) => e.kind === "session_rolled_over");
+        const successorId =
+          rolloverEvt &&
+          typeof (rolloverEvt.payload as { successorSessionId?: unknown }).successorSessionId === "string"
+            ? (rolloverEvt.payload as { successorSessionId: string }).successorSessionId
+            : null;
+        if (successorId && !visited.has(successorId)) {
+          successor = this.orchestrator.getSession(successorId) ?? undefined;
+        }
+      }
       if (!successor) break;
       cursor = successor;
     }
@@ -3051,19 +3896,33 @@ export class HubServer {
     status: "succeeded" | "failed",
     summaryText: string,
   ): void {
-    const openBatch = this.orchestrator.findOpenBatchForChild(childSessionId);
+    // [BE-P1-1] Match both 'open' and already-'flushed' batches so post-error wait_all_or_error
+    // siblings still record into completed_sessions and coalesce into one final completion wakeup.
+    const batch = this.orchestrator.findBatchForChild(childSessionId);
+
+    const resolveParent = (): SessionRecord | null => {
+      const direct = this.resolveActiveParentSession(childSessionId);
+      if (direct) return direct;
+      if (batch) {
+        const batchParent = this.orchestrator.getSession(batch.parentSessionId);
+        if (batchParent && batchParent.status !== "closed" && batchParent.id !== childSessionId) {
+          return batchParent;
+        }
+      }
+      return null;
+    };
 
     // Filter silent NO_REPLY sentinel so silent child turns never trigger noisy parent wakeups
-    // (if part of an open batch, still advance batch completion so peer reports are not deadlocked)
+    // (if part of a batch, still advance batch completion so peer reports are not deadlocked)
     if (status === "succeeded" && isSilentNoReply(summaryText)) {
-      if (openBatch) {
+      if (batch) {
         const { shouldWakeParent } = this.orchestrator.recordBatchChildCompletion(
-          openBatch.id,
+          batch.id,
           childSessionId,
           status,
         );
         if (shouldWakeParent) {
-          const parent = this.resolveActiveParentSession(childSessionId);
+          const parent = resolveParent();
           if (parent) {
             this.flushQueuedChildReportsIfIdle(parent.id);
           }
@@ -3072,7 +3931,7 @@ export class HubServer {
       return;
     }
 
-    const parent = this.resolveActiveParentSession(childSessionId);
+    const parent = resolveParent();
     if (!parent) return;
 
     const child = this.orchestrator.getSession(childSessionId);
@@ -3085,12 +3944,12 @@ export class HubServer {
       botName,
       status,
       summaryText: summaryText.trim().slice(0, 4000) || `(${status})`,
-      batchId: openBatch?.id ?? null,
+      batchId: batch?.id ?? null,
     });
 
-    if (openBatch) {
+    if (batch) {
       const { shouldWakeParent } = this.orchestrator.recordBatchChildCompletion(
-        openBatch.id,
+        batch.id,
         childSessionId,
         status,
       );
@@ -3106,7 +3965,8 @@ export class HubServer {
     const parent = this.orchestrator.getSession(parentSessionId);
     if (!parent || parent.status !== "idle") return;
 
-    const reports = this.orchestrator.drainPendingChildReports(parent.id, { readyOnly: true });
+    // [BE-P0-1] Non-destructive peek BEFORE submitTurn so budget/session failures NEVER lose child reports
+    const reports = this.orchestrator.peekPendingChildReports(parent.id, { readyOnly: true });
     if (reports.length === 0) return;
 
     const parentBot = this.orchestrator.getBot(parent.botId);
@@ -3122,11 +3982,12 @@ export class HubServer {
       (parentBot?.homeDir?.trim() || undefined) ??
       this.defaultCwd ??
       process.cwd();
+    const reportIds = reports.map((r) => r.id);
 
     try {
-      this.orchestrator.submitTurn({
+      this.submitTurnWithBriefRefresh({
         callerId: "hub:child_wakeup",
-        requestId: `wake_${parent.id}_${reports[reports.length - 1]!.id}`,
+        requestId: `wake_${parent.id}_${reports[0]!.id}_${reports[reports.length - 1]!.id}_${reports.length}`,
         sessionId: parent.id,
         userPrompt: combinedPrompt,
         cwd,
@@ -3142,8 +4003,45 @@ export class HubServer {
           })),
         },
       });
-    } catch {
-      // Parent may have hit token budget or been closed concurrently; skip safely
+      // Mark reports consumed ONLY AFTER submitTurn succeeds
+      this.orchestrator.markPendingChildReportsConsumed(reportIds);
+    } catch (err) {
+      // Leave pending_child_reports UNCONSUMED and record a visible error event + channel notification
+      const code =
+        err instanceof GuardrailError
+          ? err.code
+          : err instanceof Error && err.name
+            ? err.name
+            : "CHILD_WAKEUP_FAILED";
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const message = `Failed to wake session with ${reports.length} queued child report(s): ${errMsg}`;
+
+      // Suppress back-to-back duplicate error records for the exact same failure (e.g. dual checkpoint unlock hooks)
+      const latestEvt = this.orchestrator.listSessionEvents(parent.id, { tail: 1 })[0];
+      const latestPayload = latestEvt?.payload as
+        | { source?: string; code?: string; reportIds?: unknown }
+        | undefined;
+      const isRecentDuplicate =
+        latestEvt?.kind === "error" &&
+        Date.now() - latestEvt.createdAt < 1_000 &&
+        latestPayload?.source === "child_wakeup" &&
+        latestPayload?.code === code &&
+        Array.isArray(latestPayload.reportIds) &&
+        latestPayload.reportIds.length === reportIds.length &&
+        latestPayload.reportIds.every((id, idx) => id === reportIds[idx]);
+
+      if (!isRecentDuplicate) {
+        this.orchestrator.recordSessionErrorEvent(parent.id, {
+          code,
+          message,
+          retryable: code === "ROOT_TOKEN_BUDGET_EXCEEDED",
+          meta: {
+            source: "child_wakeup",
+            pendingReportCount: reports.length,
+            reportIds,
+          },
+        });
+      }
     }
   }
 
@@ -3165,6 +4063,26 @@ export class HubServer {
             ...(channelMeta ? { channelMeta } : {}),
           });
         }
+        return;
+      }
+
+      // [BE-P0-3] Worktree-bound coordinator sessions transition checkpointing -> idle on `checkpoint`
+      if (evt.kind === "checkpoint") {
+        this.flushQueuedChildReportsIfIdle(evt.sessionId);
+        return;
+      }
+
+      // [BE-P0-3] Also wake queued child reports if permanent checkpoint failure/recovery unlocked the session
+      if (evt.kind === "job_state") {
+        const payload = evt.payload as { reason?: string; state?: string };
+        if (payload.reason === "checkpoint_failed_unlocked") {
+          this.flushQueuedChildReportsIfIdle(evt.sessionId);
+        }
+        return;
+      }
+
+      if (evt.kind === "session_rolled_over") {
+        this.cleanupDeletedSessionMemory(evt.sessionId);
         return;
       }
 
@@ -3217,7 +4135,7 @@ export class HubServer {
       }
 
       if (evt.kind === "error") {
-        const payload = evt.payload as { message?: string; code?: string };
+        const payload = evt.payload as { message?: string; code?: string; source?: string };
         const msg = payload.message ?? payload.code ?? "Turn failed";
         const bindings = this.orchestrator.listChannelBindingsBySession(evt.sessionId);
         for (const b of bindings) {
@@ -3232,8 +4150,13 @@ export class HubServer {
             ...(channelMeta ? { channelMeta } : {}),
           });
         }
-        this.handleChildSessionTerminalEvent(evt.sessionId, "failed", msg);
-        this.flushQueuedChildReportsIfIdle(evt.sessionId);
+        // [BE-P0-1] CRITICAL RECURSION GUARD: never re-trigger child wakeup from a child_wakeup or budget error!
+        if (payload.source !== "child_wakeup") {
+          this.handleChildSessionTerminalEvent(evt.sessionId, "failed", msg);
+        }
+        if (payload.source !== "child_wakeup" && payload.code !== "ROOT_TOKEN_BUDGET_EXCEEDED") {
+          this.flushQueuedChildReportsIfIdle(evt.sessionId);
+        }
       }
     });
   }
@@ -3281,7 +4204,7 @@ export class HubServer {
         sessionId = created.id;
         cwd = cwd ?? bot.homeDir;
       }
-      const receipt = this.orchestrator.submitTurn({
+      const receipt = this.submitTurnWithBriefRefresh({
         callerId: `cron:${job.id}`,
         requestId: opts?.manual
           ? `${job.id}_manual_${randomUUID().slice(0, 8)}`
@@ -3375,6 +4298,24 @@ export class HubServer {
           ? `${compiled.systemPromptSection}\n\n${workstreamSection}`
           : compiled.systemPromptSection;
       }
+      // Track Workstream briefMd hash even if turn was submitted directly via orchestrator.submitTurn,
+      // and attach incremental systemContextUpdate on Turn 2+ if briefMd changed since previous turn.
+      if (sess?.workstreamId) {
+        const existingUpdate =
+          typeof payload.systemContextUpdate === "string" && payload.systemContextUpdate.trim()
+            ? payload.systemContextUpdate
+            : undefined;
+        const isWarmFollowup = Boolean(payload.nativeSessionRef) || sess.turnCount >= 2;
+        const refresh = this.computeWorkstreamBriefRefresh(sess, existingUpdate, {
+          isWarmFollowup,
+        });
+        if (refresh.systemContextUpdate) {
+          payload.systemContextUpdate = refresh.systemContextUpdate;
+        }
+        if (refresh.briefHash) {
+          this.sessionBriefHashes.set(sess.id, refresh.briefHash);
+        }
+      }
       if (typeof payload.cwd === "string" && payload.cwd) {
         this.sessionLastCwd.set(effect.sessionId, payload.cwd);
       }
@@ -3388,20 +4329,56 @@ export class HubServer {
     });
 
     this.outbox.register("node.cancel", async (effect) => {
-      if (!this.isNodeConnected(effect.target)) return {};
-      await this.callNodeRpc(effect.target, "session.cancel", effect.payload, {
-        priority: "control",
-        timeoutMs: 10_000,
-      }).catch(() => undefined);
+      // [BE-P1-2 / BE-NEW-P1-4] Throw NodeNotConnectedError with >=300s control-lane retry budget
+      if (!this.isNodeConnected(effect.target)) {
+        throw new NodeNotConnectedError(
+          effect.target,
+          CONTROL_OUTBOX_MAX_ATTEMPTS,
+          OUTBOX_MAX_BACKOFF_MS,
+        );
+      }
+      try {
+        await this.callNodeRpc(effect.target, "session.cancel", effect.payload, {
+          priority: "control",
+          timeoutMs: 10_000,
+        });
+      } catch (err) {
+        if (err instanceof NodeNotConnectedError) {
+          throw new NodeNotConnectedError(
+            effect.target,
+            CONTROL_OUTBOX_MAX_ATTEMPTS,
+            OUTBOX_MAX_BACKOFF_MS,
+          );
+        }
+        throw err;
+      }
       return {};
     });
 
     this.outbox.register("policy.approval_resolve", async (effect) => {
-      if (!this.isNodeConnected(effect.target)) return {};
-      await this.callNodeRpc(effect.target, "policy.approval_resolve", effect.payload, {
-        priority: "control",
-        timeoutMs: 10_000,
-      });
+      // [BE-P1-2 / BE-NEW-P1-4] Throw NodeNotConnectedError with >=300s control-lane retry budget
+      if (!this.isNodeConnected(effect.target)) {
+        throw new NodeNotConnectedError(
+          effect.target,
+          CONTROL_OUTBOX_MAX_ATTEMPTS,
+          OUTBOX_MAX_BACKOFF_MS,
+        );
+      }
+      try {
+        await this.callNodeRpc(effect.target, "policy.approval_resolve", effect.payload, {
+          priority: "control",
+          timeoutMs: 10_000,
+        });
+      } catch (err) {
+        if (err instanceof NodeNotConnectedError) {
+          throw new NodeNotConnectedError(
+            effect.target,
+            CONTROL_OUTBOX_MAX_ATTEMPTS,
+            OUTBOX_MAX_BACKOFF_MS,
+          );
+        }
+        throw err;
+      }
       return {};
     });
 
@@ -3599,6 +4576,36 @@ export class HubServer {
         if (frame.id !== undefined) {
           ws.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: { ok: true, reconcile } }));
         }
+
+        // [BE-P1-2] Actively kill zombie runs on the reconnected node that Hub already cancelled/closed/superseded
+        for (const stale of reconcile.staleRunsToCancel) {
+          void this.callNodeRpc(
+            authedNodeId,
+            "session.cancel",
+            {
+              sessionId: stale.sessionId,
+              runId: stale.runId,
+              newGeneration: stale.generation,
+              reason: "reconcile_stale_run",
+            },
+            { priority: "control", timeoutMs: 10_000 },
+          ).catch(() => undefined);
+        }
+
+        // [BE-NEW-P1-4] Revive recently dead-lettered control-lane effects (<=300s) before releasing backoff & draining
+        this.orchestrator.reviveRecentDeadControlEffects(authedNodeId, 300_000, now);
+
+        // Immediately release backoff on queued control-lane outbox effects (node.cancel, policy.approval_resolve) for this node
+        this.coreDb.db
+          .prepare(
+            `UPDATE outbox_effects SET next_retry_at = 0, updated_at = ?
+             WHERE target = ? AND lane = 'control' AND status = 'pending'`,
+          )
+          .run(now, authedNodeId);
+        void this.outbox.drainLane("control");
+
+        // [BE-P1-1] Wake any parent delegation batches awaiting children retired to interrupted_unknown
+        this.wakeAffectedBatchParents(reconcile.affectedBatchParents);
         return;
       }
 
@@ -3712,6 +4719,13 @@ export class HubServer {
 
   private handleUiSocket(ws: WebSocket): void {
     this.uiClients.add(ws);
+    this.uiClientAlive.set(ws, true);
+    ws.on("pong", () => {
+      this.uiClientAlive.set(ws, true);
+    });
+    ws.on("message", () => {
+      this.uiClientAlive.set(ws, true);
+    });
     ws.send(
       JSON.stringify({
         scope: "system",
@@ -3730,13 +4744,17 @@ export class HubServer {
     });
   }
 
-  private broadcastUi(payload: unknown): void {
+  private broadcastUi(payload: { scope: string; event: unknown }): void {
     if (this.uiClients.size === 0) return;
+    const isEphemeral = payload.scope === "ephemeral";
     const raw = JSON.stringify(payload);
     for (const ws of this.uiClients) {
-      if (ws.readyState === ws.OPEN) {
-        ws.send(raw);
+      if (ws.readyState !== ws.OPEN) continue;
+      if (isEphemeral && ws.bufferedAmount > UI_WS_MAX_BUFFERED_BYTES) {
+        // Drop high-frequency ephemeral delta frames under socket backpressure; preserve durable events
+        continue;
       }
+      ws.send(raw);
     }
   }
 
@@ -4145,6 +5163,37 @@ export class HubServer {
   private buildHttpApp(): Hono {
     const app = new Hono();
 
+    app.onError((err, c) => {
+      if (err instanceof IdempotencyConflictError) {
+        return c.json({ error: "IDEMPOTENCY_CONFLICT", message: err.message }, 409);
+      }
+      if (err instanceof NodeNotConnectedError) {
+        return c.json({ error: "NODE_OFFLINE", message: err.message }, 503);
+      }
+      if (err instanceof KnowledgeGuardError) {
+        const status = err.code === "KNOWLEDGE_FILE_NOT_FOUND" ? 404 : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      if (err instanceof GuardrailError) {
+        const status =
+          err.code === "NODE_OFFLINE"
+            ? 503
+            : err.code.endsWith("_NOT_FOUND")
+              ? 404
+              : err.code.startsWith("FORBIDDEN_") ||
+                  err.code.endsWith("_FORBIDDEN") ||
+                  err.code === "PERMISSION_DENIED"
+                ? 403
+                : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      console.error("[nous hub] Unhandled HTTP error:", err);
+      return c.json({ error: "INTERNAL_ERROR", message: "Internal server error" }, 500);
+    });
+
     // Strict Origin allowlist CORS (never reflect arbitrary untrusted Origins)
     app.use("*", async (c, next) => {
       const origin = c.req.header("origin");
@@ -4341,20 +5390,30 @@ export class HubServer {
       if (!existing) {
         return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${botRef}` }, 404);
       }
-      // Best-effort cancel any active runs on connected nodes before removing bot sessions
-      for (const s of this.orchestrator.listSessions()) {
-        if (s.botId !== existing.id) continue;
+      // Best-effort cancel any active runs & purge node fencedGenerations before removing bot sessions
+      const botSessions = this.orchestrator.listSessions().filter((s) => s.botId === existing.id);
+      for (const s of botSessions) {
         const active = this.orchestrator.getActiveRun(s.id);
-        if (active && this.isNodeConnected(active.nodeId)) {
+        const targetNodeId = active?.nodeId ?? s.nodeId;
+        if (this.isNodeConnected(targetNodeId)) {
           this.sendNodeNotification(
-            active.nodeId,
+            targetNodeId,
             "session.cancel",
-            { sessionId: s.id, runId: active.runId, newGeneration: active.generation + 1, reason: "bot_deleted" },
+            {
+              sessionId: s.id,
+              ...(active ? { runId: active.runId } : {}),
+              newGeneration: (active?.generation ?? s.generation) + 1,
+              reason: "bot_deleted",
+            },
             "control",
           );
         }
       }
       const res = this.orchestrator.deleteBot(existing.id);
+      for (const deletedId of res.deletedSessionIds) {
+        this.cleanupDeletedSessionMemory(deletedId);
+      }
+      this.wakeAffectedBatchParents(res.affectedBatchParents);
       return c.json({ deleted: res.deleted, botId: res.botId });
     });
 
@@ -4472,12 +5531,19 @@ export class HubServer {
 
     app.delete("/api/v1/sessions/:id", (c) => {
       const sessionId = c.req.param("id");
+      const existing = this.orchestrator.getSession(sessionId);
       const active = this.orchestrator.getActiveRun(sessionId);
-      if (active && this.isNodeConnected(active.nodeId)) {
+      const cancelNodeId = active?.nodeId ?? existing?.nodeId;
+      if (cancelNodeId && this.isNodeConnected(cancelNodeId)) {
         this.sendNodeNotification(
-          active.nodeId,
+          cancelNodeId,
           "session.cancel",
-          { sessionId, runId: active.runId, newGeneration: active.generation + 1, reason: "session_deleted" },
+          {
+            sessionId,
+            ...(active ? { runId: active.runId } : {}),
+            newGeneration: (active?.generation ?? existing?.generation ?? 1) + 1,
+            reason: "session_deleted",
+          },
           "control",
         );
       }
@@ -4485,6 +5551,10 @@ export class HubServer {
       if (!res.deleted) {
         return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
       }
+      for (const deletedId of res.deletedSessionIds) {
+        this.cleanupDeletedSessionMemory(deletedId);
+      }
+      this.wakeAffectedBatchParents(res.affectedBatchParents);
       return c.json(res);
     });
 
@@ -4495,6 +5565,8 @@ export class HubServer {
           userPrompt: string;
           cwd?: string;
           systemPrompt?: string;
+          systemContextUpdate?: string;
+          allowNewRootOnBudgetExceeded?: boolean;
           permissionLevel?: "L0" | "L1" | "L2";
           acpPermissionPolicy?: AcpPermissionPolicy;
           artifacts?: unknown[];
@@ -4517,13 +5589,19 @@ export class HubServer {
             ? AcpPermissionPolicySchema.parse(body.acpPermissionPolicy)
             : undefined;
 
-        const receipt = this.orchestrator.submitTurn({
+        const receipt = this.submitTurnWithBriefRefresh({
           callerId,
           requestId,
           sessionId,
           userPrompt: body.userPrompt,
           cwd: body.cwd,
           systemPrompt: body.systemPrompt,
+          ...(typeof body.systemContextUpdate === "string" && body.systemContextUpdate.trim()
+            ? { systemContextUpdate: body.systemContextUpdate }
+            : {}),
+          ...(body.allowNewRootOnBudgetExceeded === true
+            ? { allowNewRootOnBudgetExceeded: true }
+            : {}),
           artifacts: resolvedArtifacts,
           permissionLevel: body.permissionLevel,
           acpPermissionPolicy: validatedAcpPolicy,
@@ -4598,6 +5676,7 @@ export class HubServer {
       const sessionId = c.req.param("id");
       const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
       const res = this.orchestrator.cancelSessionTree(sessionId, body.reason);
+      this.wakeAffectedBatchParents(res.affectedBatchParents);
       return c.json(res);
     });
 
@@ -5010,9 +6089,54 @@ export class HubServer {
     });
 
     app.post("/api/v1/artifacts", async (c) => {
+      const maxBytes = this.maxArtifactUploadBytes;
+      const rawContentLength = c.req.header("content-length");
+      if (rawContentLength !== undefined) {
+        const declaredLen = Number(rawContentLength);
+        if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+          return c.json(
+            {
+              error: "PAYLOAD_TOO_LARGE",
+              message: `Artifact upload exceeds maximum allowed size of ${maxBytes} bytes`,
+              maxBytes,
+            },
+            413,
+          );
+        }
+      }
+
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      const bodyStream = c.req.raw.body;
+      if (bodyStream) {
+        const reader = bodyStream.getReader();
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            totalBytes += value.byteLength;
+            if (totalBytes > maxBytes) {
+              await reader.cancel().catch(() => undefined);
+              return c.json(
+                {
+                  error: "PAYLOAD_TOO_LARGE",
+                  message: `Artifact upload exceeds maximum allowed size of ${maxBytes} bytes`,
+                  maxBytes,
+                },
+                413,
+              );
+            }
+            chunks.push(value);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      }
+      const buf = chunks.length > 0 ? Buffer.concat(chunks, totalBytes) : Buffer.alloc(0);
+
       const mimeType = c.req.header("content-type") ?? "application/octet-stream";
       const sessionId = c.req.header("x-session-id");
-      const buf = Buffer.from(await c.req.arrayBuffer());
       const meta = this.artifacts.put({ data: buf, mimeType, sessionId });
       const token = this.artifacts.signToken(meta.id);
       const reqBaseUrl = this.resolveRequestBaseUrl({
@@ -5037,9 +6161,26 @@ export class HubServer {
       }
       const found = this.artifacts.readBytes(id);
       if (!found) return c.json({ error: "NOT_FOUND" }, 404);
+
+      // [BE-P0-4] Anti-XSS / Anti-SVG artifact serving:
+      // Always enforce nosniff + zero-script sandbox CSP; allow `inline` ONLY for raster image whitelist.
+      const baseMime = normalizeMimeBase(found.meta.mimeType);
+      const isInlineSafeImage = INLINE_SAFE_ARTIFACT_MIMES.has(baseMime);
+      const safeFallbackName = sanitizeDownloadFilename(found.meta.id, "artifact") + ".bin";
+      const safeDownloadName = sanitizeDownloadFilename(c.req.query("filename"), safeFallbackName);
+
+      const headers: Record<string, string> = {
+        "x-content-type-options": "nosniff",
+        "content-security-policy": "default-src 'none'; sandbox",
+        "content-type": isInlineSafeImage ? baseMime : "application/octet-stream",
+        "content-disposition": isInlineSafeImage
+          ? "inline"
+          : `attachment; filename="${safeDownloadName}"`,
+      };
+
       return new Response(new Uint8Array(found.data), {
         status: 200,
-        headers: { "content-type": found.meta.mimeType },
+        headers,
       });
     });
 
@@ -5713,6 +6854,7 @@ export class HubServer {
           assertNoSecrets(parsed.closureSummary);
         }
 
+        const archiveAffectedBatchParents: AffectedBatchParent[] = [];
         if (parsed.cancelRunningSessions) {
           const sessions = this.orchestrator.listSessionsByWorkstream(id);
           for (const s of sessions) {
@@ -5735,7 +6877,8 @@ export class HubServer {
                   "control",
                 );
               }
-              this.orchestrator.cancelSessionTree(s.id, "workstream_archived");
+              const cancelRes = this.orchestrator.cancelSessionTree(s.id, "workstream_archived");
+              archiveAffectedBatchParents.push(...cancelRes.affectedBatchParents);
             }
           }
         }
@@ -5826,6 +6969,8 @@ export class HubServer {
         if (!archived) {
           return c.json({ error: "WORKSTREAM_NOT_FOUND", message: `Unknown workstream: ${id}` }, 404);
         }
+
+        this.wakeAffectedBatchParents(archiveAffectedBatchParents);
 
         return c.json({
           workstream: archived.workstream,

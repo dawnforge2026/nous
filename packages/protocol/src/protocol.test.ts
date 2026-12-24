@@ -482,4 +482,50 @@ describe("@nous/protocol schemas", () => {
       baseRef: "main",
     });
   });
+
+  it("v0.7.1: supports 10M default & unlimited (0) tokenBudgetPerRoot, RunTurnParams.systemContextUpdate, and WorkstreamSearchHit.snippet", () => {
+    // Default tokenBudgetPerRoot raised to 10_000_000; 0 disables budget cap; negative rejected
+    const defaultPolicy = PolicyConfigSchema.parse({});
+    expect(defaultPolicy.tokenBudgetPerRoot).toBe(10_000_000);
+    expect(PolicyConfigSchema.parse({ tokenBudgetPerRoot: 0 }).tokenBudgetPerRoot).toBe(0);
+    expect(PolicyConfigSchema.parse({ tokenBudgetPerRoot: 250_000 }).tokenBudgetPerRoot).toBe(250_000);
+    expect(() => PolicyConfigSchema.parse({ tokenBudgetPerRoot: -1 })).toThrow();
+
+    // RunTurnParamsSchema accepts optional systemContextUpdate while keeping legacy payloads valid
+    const withUpdate = RunTurnParamsSchema.parse({
+      runId: "run-100",
+      sessionId: "sess-1",
+      generation: 2,
+      provider: "codex-acp",
+      model: "gpt-5-codex",
+      cwd: "/workspace/repo",
+      nativeSessionRef: "native-ref-1",
+      systemContextUpdate: "Workstream brief updated: align API response codes.",
+      userPrompt: "Continue implementation",
+    });
+    expect(withUpdate.systemContextUpdate).toBe("Workstream brief updated: align API response codes.");
+
+    const withoutUpdate = RpcMethodSchemas["session.run_turn"].parse({
+      runId: "run-101",
+      sessionId: "sess-1",
+      generation: 2,
+      provider: "codex-acp",
+      model: "gpt-5-codex",
+      cwd: "/workspace/repo",
+      userPrompt: "Continue",
+    });
+    expect(withoutUpdate.systemContextUpdate).toBeUndefined();
+
+    // WorkstreamSearchHitSchema keeps snippet optional for backward compatibility
+    const now = Date.now();
+    const hitWithSnippet = WorkstreamSearchHitSchema.parse({
+      workstreamId: "ws_1",
+      title: "Checkout v2",
+      status: "active",
+      briefMd: "# Brief",
+      updatedAt: now,
+      snippet: "Refactor <mark>Checkout</mark> flow",
+    });
+    expect(hitWithSnippet.snippet).toBe("Refactor <mark>Checkout</mark> flow");
+  });
 });

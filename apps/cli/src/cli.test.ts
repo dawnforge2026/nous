@@ -462,7 +462,8 @@ describe("@nous/cli", () => {
     const macNode = renderDeploymentArtifact({ profile: work.profile, os: "macos", role: "node" });
     expect(macNode.content).toContain("<key>KeepAlive</key>\n  <true/>");
 
-    // 2. P0-2: profile.node.acpPermissionPolicy = "bypass" propagates --dangerously-skip-permissions to agy-acp
+    // 2. [BE-P0-2] profile.node.acpPermissionPolicy = "bypass" defers --dangerously-skip-permissions
+    //    into cliBypassArgs (never shared args) so L0 sessions cannot inherit CLI bypass
     const bypassProfile = {
       ...work.profile,
       node: {
@@ -474,7 +475,9 @@ describe("@nous/cli", () => {
       lookupExecutable: (name) => (name === "agy" ? "/opt/bin/agy" : null),
     });
     expect(providers[0]?.id).toBe("agy-acp");
-    expect(providers[0]?.args).toContain("--dangerously-skip-permissions");
+    expect(providers[0]?.args).not.toContain("--dangerously-skip-permissions");
+    expect(providers[0]?.acpPermissionPolicy).toBe("bypass");
+    expect(providers[0]?.cliBypassArgs).toContain("--dangerously-skip-permissions");
 
     // 3. P1-1/P1-3/P2-1/P2-3: verify new subcommands and flags are registered in CLI + skills manual
     const cli = buildCli();
@@ -490,7 +493,7 @@ describe("@nous/cli", () => {
     expect(execFlags).toContain("--sandbox");
     expect(execFlags).toContain("--no-sandbox");
 
-    expect(CLI_VERSION).toBe("0.7.0");
+    expect(CLI_VERSION).toBe("0.7.1");
     expect(CLI_SKILLS_MANUAL).toContain("nous bots update");
     expect(CLI_SKILLS_MANUAL).toContain("--timezone <IANA>");
     expect(CLI_SKILLS_MANUAL).toContain("--tail <n>");
@@ -1081,4 +1084,226 @@ describe("@nous/cli", () => {
       await started.hub.stop();
     }
   }, 20_000);
+
+  it("PR #19: supports --token-budget on bots create/update (0=unlimited, rejects negative/NaN), --allow-new-root on session send, and keeps skills docs in sync", async () => {
+    const HOST_PLATFORM =
+      process.platform === "win32"
+        ? "win32"
+        : process.platform === "darwin"
+          ? "darwin"
+          : "linux";
+
+    // 1. Flag registration & bundled docs parity
+    const cli = buildCli();
+    const optLongs = (cmd: { options: ReadonlyArray<{ long?: string }> } | undefined) =>
+      cmd?.options.map((o) => o.long) ?? [];
+    const botsCmd = cli.commands.find((c) => c.name() === "bots");
+    const sessCmd = cli.commands.find((c) => c.name() === "session");
+
+    expect(optLongs(botsCmd?.commands.find((c) => c.name() === "create"))).toContain("--token-budget");
+    expect(optLongs(botsCmd?.commands.find((c) => c.name() === "update"))).toContain("--token-budget");
+    expect(optLongs(sessCmd?.commands.find((c) => c.name() === "send"))).toContain("--allow-new-root");
+
+    expect(CLI_SKILLS_MANUAL).toContain("--token-budget <n>");
+    expect(CLI_SKILLS_MANUAL).toContain("0.1x");
+    expect(CLI_SKILLS_MANUAL).toContain("--allow-new-root");
+    expect(CLI_SKILLS_MANUAL).toContain("ROOT_TOKEN_BUDGET_EXCEEDED");
+
+    const opsRef = readBundledSkill("nous/ops");
+    expect(opsRef?.markdown).toContain("--token-budget");
+    expect(opsRef?.markdown).toContain("0.1x");
+    expect(opsRef?.markdown).toContain("--allow-new-root");
+    expect(opsRef?.markdown).toContain("ROOT_TOKEN_BUDGET_EXCEEDED");
+
+    // 2. Client-side validation rejects negative, NaN, and non-integer --token-budget values
+    for (const badVal of ["-1", "NaN", "not-a-number", "12.5"]) {
+      await expect(
+        buildCli().parseAsync([
+          "node",
+          "nous",
+          "bots",
+          "create",
+          "--name",
+          "bad-budget",
+          "--node",
+          "node-x",
+          "--provider",
+          "mock-acp",
+          "--model",
+          "mock-v1",
+          "--home",
+          "/tmp/bad",
+          `--token-budget=${badVal}`,
+        ]),
+      ).rejects.toThrow(/Invalid --token-budget/);
+
+      await expect(
+        buildCli().parseAsync([
+          "node",
+          "nous",
+          "bots",
+          "update",
+          "bot-x",
+          `--token-budget=${badVal}`,
+        ]),
+      ).rejects.toThrow(/Invalid --token-budget/);
+    }
+
+    // 3. End-to-end CLI execution against an in-process HubServer
+    const baseDir = join(tmpdir(), `nous-cli-pr19-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    dirs.push(baseDir);
+
+    const work = initProfile({ profile: "work", baseDir });
+    const creds = loadCredentialsEnvFile(work.profile.paths.credentialsFile);
+    const token = creds.NOUS_API_TOKEN!;
+
+    const started = await startHubRuntime({
+      profile: "work",
+      profilesRoot: baseDir,
+      port: 0,
+    });
+
+    const runCliJson = async <T = Record<string, unknown>>(args: string[]): Promise<T> => {
+      const captured: string[] = [];
+      const spy = vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+        captured.push(String(msg ?? ""));
+      });
+      try {
+        await buildCli().parseAsync([
+          "node",
+          "nous",
+          "--hub",
+          started.info.baseUrl,
+          "--token",
+          token,
+          ...args,
+          "--json",
+        ]);
+      } finally {
+        spy.mockRestore();
+      }
+      return JSON.parse(captured.join("\n")) as T;
+    };
+
+    try {
+      started.hub.orchestrator.upsertNode({
+        id: "node-cli-pr19",
+        name: "CLI PR19 Node",
+        platform: HOST_PLATFORM,
+        arch: process.arch === "arm64" ? "arm64" : "x64",
+        publicKey: "pub-cli-pr19",
+        capabilities: {
+          acpProviders: ["codex-acp"],
+          herdrCore: false,
+          agentBrowser: false,
+          osSandbox: "none",
+          cow: "none",
+        },
+        allowedRoots: [baseDir],
+        status: "online",
+      });
+
+      // Create bot with --token-budget 0 (unlimited)
+      const createdBot = await runCliJson<{
+        bot: { id: string; tokenBudgetPerRoot: number };
+      }>([
+        "bots",
+        "create",
+        "--name",
+        "budget-bot",
+        "--node",
+        "node-cli-pr19",
+        "--provider",
+        "codex-acp",
+        "--model",
+        "gpt-5.4",
+        "--home",
+        join(baseDir, "bots", "budget-bot"),
+        "--token-budget",
+        "0",
+      ]);
+      expect(createdBot.bot.tokenBudgetPerRoot).toBe(0);
+
+      // Update bot with --token-budget 15000000
+      const updatedBot = await runCliJson<{
+        bot: { id: string; tokenBudgetPerRoot: number };
+      }>([
+        "bots",
+        "update",
+        createdBot.bot.id,
+        "--token-budget",
+        "15000000",
+      ]);
+      expect(updatedBot.bot.tokenBudgetPerRoot).toBe(15_000_000);
+
+      // Tighten budget to 100, exhaust session tokens, verify plain send fails and --allow-new-root rotates cleanly
+      await runCliJson([
+        "bots",
+        "update",
+        createdBot.bot.id,
+        "--token-budget",
+        "100",
+      ]);
+
+      const createdSess = await runCliJson<{ session: { id: string } }>([
+        "session",
+        "create",
+        "--bot",
+        createdBot.bot.id,
+        "--title",
+        "Budget Recovery Test",
+      ]);
+      const oldSessionId = createdSess.session.id;
+      started.hub.orchestrator.upsertChannelBinding("mock-im", "chat-cli-budget", oldSessionId, {
+        conversationKey: "chat-cli-budget",
+      });
+      started.hub.coreDb.db
+        .prepare("UPDATE sessions SET total_input_tokens = 200, total_output_tokens = 50 WHERE id = ?")
+        .run(oldSessionId);
+
+      // Plain `nous session send` without --allow-new-root is rejected with ROOT_TOKEN_BUDGET_EXCEEDED
+      await expect(
+        runCliJson([
+          "session",
+          "send",
+          "--session",
+          oldSessionId,
+          "--cwd",
+          baseDir,
+          "--prompt",
+          "Should fail on exhausted budget",
+          "--request-id",
+          "req-cli-budget-fail",
+        ]),
+      ).rejects.toThrow(/ROOT_TOKEN_BUDGET_EXCEEDED/);
+
+      // `nous session send --allow-new-root` rotates to a fresh root session & migrates IM channel binding
+      const rotated = await runCliJson<{
+        sessionId: string;
+        rolledOverFrom?: string;
+        newRootSessionId?: string;
+      }>([
+        "session",
+        "send",
+        "--session",
+        oldSessionId,
+        "--cwd",
+        baseDir,
+        "--prompt",
+        "Continue in fresh root via CLI",
+        "--allow-new-root",
+        "--request-id",
+        "req-cli-budget-rotate",
+      ]);
+      expect(rotated.rolledOverFrom).toBe(oldSessionId);
+      expect(rotated.newRootSessionId).toBe(rotated.sessionId);
+      expect(rotated.sessionId).not.toBe(oldSessionId);
+      expect(
+        started.hub.orchestrator.getChannelBinding("mock-im", "chat-cli-budget")?.sessionId,
+      ).toBe(rotated.sessionId);
+    } finally {
+      await started.hub.stop();
+    }
+  }, 20_000);
 });
+

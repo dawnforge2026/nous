@@ -704,8 +704,8 @@ export function CreateWorkstreamDialog({
         }),
       });
       toast.success(`已创建事项 "${res.workstream.title}"`);
-      onOpenChange(false);
       onCreated(res.workstream);
+      onOpenChange(false);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "创建事项失败");
     } finally {

@@ -1,9 +1,19 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { WorktreeStatusSchema } from "@nous/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  assertSafeGitRef,
   captureCheckpoint,
   createWorktree,
   diffCheckpoints,
@@ -19,6 +29,15 @@ import {
   runGit,
 } from "./index.js";
 
+const TEST_GIT_ENV: Record<string, string> = {
+  GIT_AUTHOR_NAME: "Test",
+  GIT_AUTHOR_EMAIL: "test@nous.local",
+  GIT_COMMITTER_NAME: "Test",
+  GIT_COMMITTER_EMAIL: "test@nous.local",
+  GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+  GIT_CONFIG_NOSYSTEM: "1",
+};
+
 describe("@nous/git-workspace", () => {
   const dirs: string[] = [];
 
@@ -33,19 +52,13 @@ describe("@nous/git-workspace", () => {
     mkdirSync(repo, { recursive: true });
     dirs.push(repo);
 
-    const env = {
-      GIT_AUTHOR_NAME: "Test",
-      GIT_AUTHOR_EMAIL: "test@nous.local",
-      GIT_COMMITTER_NAME: "Test",
-      GIT_COMMITTER_EMAIL: "test@nous.local",
-    };
-    await runGit(repo, ["init", "-b", "main"], env);
+    await runGit(repo, ["init", "-b", "main"], TEST_GIT_ENV);
     writeFileSync(join(repo, "app.ts"), "export const version = 1;\n");
     writeFileSync(join(repo, ".worktreeinclude"), ".env.local\n");
     writeFileSync(join(repo, ".env.local"), "LOCAL_FLAG=true\n");
     writeFileSync(join(repo, ".gitignore"), ".env.local\n");
-    await runGit(repo, ["add", "app.ts", ".worktreeinclude", ".gitignore"], env);
-    await runGit(repo, ["commit", "-m", "initial"], env);
+    await runGit(repo, ["add", "app.ts", ".worktreeinclude", ".gitignore"], TEST_GIT_ENV);
+    await runGit(repo, ["commit", "-m", "initial"], TEST_GIT_ENV);
     return repo;
   }
 
@@ -234,14 +247,8 @@ describe("@nous/git-workspace", () => {
     dirs.push(wtDir);
     await createWorktree({ repoPath: repo, worktreePath: wtDir, branch: "feat/live-diff", baseRef: "main" });
     writeFileSync(join(wtDir, "app.ts"), "export const version = 100;\n");
-    const env = {
-      GIT_AUTHOR_NAME: "Test",
-      GIT_AUTHOR_EMAIL: "test@nous.local",
-      GIT_COMMITTER_NAME: "Test",
-      GIT_COMMITTER_EMAIL: "test@nous.local",
-    };
-    await runGit(wtDir, ["add", "app.ts"], env);
-    await runGit(wtDir, ["commit", "-m", "feat commit"], env);
+    await runGit(wtDir, ["add", "app.ts"], TEST_GIT_ENV);
+    await runGit(wtDir, ["commit", "-m", "feat commit"], TEST_GIT_ENV);
     const vsBase = await getWorktreeLiveDiff(wtDir, { mode: "vs_base", baseRef: "main" });
     expect(vsBase.baseRef).toBe("main");
     expect(vsBase.diff).toContain("+export const version = 100;");
@@ -271,22 +278,16 @@ describe("@nous/git-workspace", () => {
     mkdirSync(tooDeep, { recursive: true });
     mkdirSync(ignoredNodeModules, { recursive: true });
 
-    const env = {
-      GIT_AUTHOR_NAME: "Test",
-      GIT_AUTHOR_EMAIL: "test@nous.local",
-      GIT_COMMITTER_NAME: "Test",
-      GIT_COMMITTER_EMAIL: "test@nous.local",
-    };
     for (const [dir, branch] of [
       [repoA, "main"],
       [repoB, "develop"],
       [tooDeep, "main"],
       [ignoredNodeModules, "main"],
     ] as const) {
-      await runGit(dir, ["init", "-b", branch], env);
+      await runGit(dir, ["init", "-b", branch], TEST_GIT_ENV);
       writeFileSync(join(dir, "README.md"), "# demo\n");
-      await runGit(dir, ["add", "README.md"], env);
-      await runGit(dir, ["commit", "-m", "init"], env);
+      await runGit(dir, ["add", "README.md"], TEST_GIT_ENV);
+      await runGit(dir, ["commit", "-m", "init"], TEST_GIT_ENV);
     }
 
     // Create a linked worktree inside root (its .git is a file, not a directory -> must be excluded)
@@ -302,12 +303,6 @@ describe("@nous/git-workspace", () => {
 
   it("v0.7.0: getWorktreeStatus handles missing directories gracefully and reports dirty, unmerged aheadOfBase, and mergedIntoBase states", async () => {
     const repo = await initTempRepo();
-    const env = {
-      GIT_AUTHOR_NAME: "Test",
-      GIT_AUTHOR_EMAIL: "test@nous.local",
-      GIT_COMMITTER_NAME: "Test",
-      GIT_COMMITTER_EMAIL: "test@nous.local",
-    };
 
     // 1. Missing directory returns exists: false without throwing
     const missingPath = join(tmpdir(), `nous-missing-wt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
@@ -353,10 +348,10 @@ describe("@nous/git-workspace", () => {
     expect(dirtyStatus.mergedIntoBase).toBe(true);
 
     // 4. Commit two unmerged commits -> aheadOfBase: 2, mergedIntoBase: false
-    await runGit(wtDir, ["add", "app.ts"], env);
-    await runGit(wtDir, ["commit", "-m", "commit 1"], env);
-    await runGit(wtDir, ["add", "notes.txt"], env);
-    await runGit(wtDir, ["commit", "-m", "commit 2"], env);
+    await runGit(wtDir, ["add", "app.ts"], TEST_GIT_ENV);
+    await runGit(wtDir, ["commit", "-m", "commit 1"], TEST_GIT_ENV);
+    await runGit(wtDir, ["add", "notes.txt"], TEST_GIT_ENV);
+    await runGit(wtDir, ["commit", "-m", "commit 2"], TEST_GIT_ENV);
 
     const unmergedStatus = WorktreeStatusSchema.parse(
       await getWorktreeStatus(wtDir, { repoPath: repo, baseRef: "main" }),
@@ -372,7 +367,7 @@ describe("@nous/git-workspace", () => {
     expect(unmergedWithoutRepo.mergedIntoBase).toBe(false);
 
     // 5. Merge branch into main (non-FF merge commit) -> aheadOfBase: 0, mergedIntoBase: true
-    await runGit(repo, ["merge", "--no-ff", "feat/health", "-m", "merge feat/health"], env);
+    await runGit(repo, ["merge", "--no-ff", "feat/health", "-m", "merge feat/health"], TEST_GIT_ENV);
     const mergedStatus = WorktreeStatusSchema.parse(
       await getWorktreeStatus(wtDir, { repoPath: repo, baseRef: "main" }),
     );
@@ -381,7 +376,11 @@ describe("@nous/git-workspace", () => {
     expect(mergedStatus.aheadOfBase).toBe(0);
     expect(mergedStatus.mergedIntoBase).toBe(true);
 
-    // 6. Non-existent baseRef or flag-like baseRef never throws and leaves base fields undefined
+    // 6. Missing or unresolvable baseRef never throws and leaves base fields strictly undefined (fail-closed)
+    const noBaseStatus = WorktreeStatusSchema.parse(await getWorktreeStatus(wtDir, { repoPath: repo }));
+    expect(noBaseStatus.aheadOfBase).toBeUndefined();
+    expect(noBaseStatus.mergedIntoBase).toBeUndefined();
+
     const unknownRefStatus = WorktreeStatusSchema.parse(
       await getWorktreeStatus(wtDir, { repoPath: repo, baseRef: "refs/heads/does-not-exist" }),
     );
@@ -390,11 +389,232 @@ describe("@nous/git-workspace", () => {
     expect(unknownRefStatus.aheadOfBase).toBeUndefined();
     expect(unknownRefStatus.mergedIntoBase).toBeUndefined();
 
-    const flagRefStatus = WorktreeStatusSchema.parse(
-      await getWorktreeStatus(wtDir, { repoPath: repo, baseRef: "--all" }),
+    // Flag-like baseRef is strictly rejected by assertSafeGitRef
+    await expect(
+      getWorktreeStatus(wtDir, { repoPath: repo, baseRef: "--all" }),
+    ).rejects.toThrow(/Invalid baseRef/);
+  }, 20_000);
+
+  it("PR #19 [BE-P1-3][BE-P1-4]: rejects git flag injection, enforces restoreCheckpoint whitelist, and blocks .worktreeinclude sibling/symlink traversal", async () => {
+    // 1. assertSafeGitRef rejects leading '-', NUL, whitespace/newlines, traversal, and empty strings
+    for (const bad of [
+      "",
+      "   ",
+      "--output=/tmp/pwned",
+      "--no-index",
+      "-f",
+      "main\0--all",
+      "main --all",
+      "main\n--all",
+      "main..HEAD",
+      "../secret",
+      "HEAD:/etc/passwd",
+      "main@{0}",
+    ]) {
+      expect(() => assertSafeGitRef(bad, "testRef")).toThrow(/Invalid testRef/);
+    }
+    expect(assertSafeGitRef("refs/agentos/checkpoints/sess-1/turn/2", "ref")).toBe(
+      "refs/agentos/checkpoints/sess-1/turn/2",
     );
-    expect(flagRefStatus.exists).toBe(true);
-    expect(flagRefStatus.aheadOfBase).toBeUndefined();
-    expect(flagRefStatus.mergedIntoBase).toBeUndefined();
+    expect(assertSafeGitRef("feat/pr19-hardening", "branch")).toBe("feat/pr19-hardening");
+
+    const baseDir = join(tmpdir(), `nous-sec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    const repo = join(baseDir, "repo");
+    const siblingSecret = join(baseDir, "repo-secret");
+    const wtDir = join(baseDir, "wt");
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(siblingSecret, { recursive: true });
+    dirs.push(baseDir);
+
+    writeFileSync(join(siblingSecret, "secret.txt"), "TOP_SECRET_SIBLING\n");
+
+    await runGit(repo, ["init", "-b", "main"], TEST_GIT_ENV);
+    writeFileSync(join(repo, "app.ts"), "export const ok = true;\n");
+    writeFileSync(join(repo, ".env.local"), "SAFE_LOCAL=1\n");
+
+    // Attempt symlink escape inside repo pointing to sibling secret directory & file
+    const dirSymlinkPath = join(repo, "linked-secret-dir");
+    symlinkSync(siblingSecret, dirSymlinkPath, process.platform === "win32" ? "junction" : "dir");
+    let createdFileSymlink = false;
+    try {
+      symlinkSync(join(siblingSecret, "secret.txt"), join(repo, "linked-secret.txt"), "file");
+      createdFileSymlink = true;
+    } catch (err) {
+      if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") {
+        throw err;
+      }
+    }
+
+    writeFileSync(
+      join(repo, ".worktreeinclude"),
+      [
+        ".env.local",
+        "../repo-secret/secret.txt",
+        join(siblingSecret, "secret.txt"),
+        "linked-secret-dir",
+        ...(createdFileSymlink ? ["linked-secret.txt"] : []),
+      ].join("\n") + "\n",
+    );
+    writeFileSync(
+      join(repo, ".gitignore"),
+      ".env.local\nlinked-secret-dir\nlinked-secret.txt\n",
+    );
+    await runGit(repo, ["add", "app.ts", ".worktreeinclude", ".gitignore"], TEST_GIT_ENV);
+    await runGit(repo, ["commit", "-m", "initial"], TEST_GIT_ENV);
+
+    // 2. Flag injection rejected across createWorktree, getWorktreeLiveDiff, getWorktreeStatus, diffCheckpoints
+    await expect(
+      createWorktree({ repoPath: repo, worktreePath: wtDir, branch: "--orphan" }),
+    ).rejects.toThrow(/Invalid branch/);
+    await expect(
+      createWorktree({ repoPath: repo, worktreePath: wtDir, branch: "feat/ok", baseRef: "--detach" }),
+    ).rejects.toThrow(/Invalid baseRef/);
+    await expect(
+      getWorktreeLiveDiff(repo, { mode: "vs_base", baseRef: "--output=/tmp/should-not-write" }),
+    ).rejects.toThrow(/Invalid baseRef/);
+    await expect(
+      getWorktreeLiveDiff(repo, { mode: "vs_base", baseRef: "--no-index" }),
+    ).rejects.toThrow(/Invalid baseRef/);
+    await expect(
+      diffCheckpoints(repo, "--no-index", "HEAD"),
+    ).rejects.toThrow(/Invalid fromRef/);
+    await expect(
+      diffCheckpoints(repo, "HEAD", "--output=/tmp/should-not-write"),
+    ).rejects.toThrow(/Invalid toRef/);
+
+    // 3. restoreCheckpoint strictly whitelists HEAD and refs/agentos/checkpoints/...
+    await expect(restoreCheckpoint(repo, "--empty")).rejects.toThrow(/Invalid refName/);
+    await expect(restoreCheckpoint(repo, "main")).rejects.toThrow(/only "HEAD" or "refs\/agentos\/checkpoints/);
+    await expect(restoreCheckpoint(repo, "refs/heads/main")).rejects.toThrow(
+      /only "HEAD" or "refs\/agentos\/checkpoints/,
+    );
+    await expect(restoreCheckpoint(repo, "HEAD~1")).rejects.toThrow(
+      /only "HEAD" or "refs\/agentos\/checkpoints/,
+    );
+    await expect(restoreCheckpoint(repo, "refs/agentos/checkpoints/sess-1/turn/1~1")).rejects.toThrow(
+      /only "HEAD" or "refs\/agentos\/checkpoints/,
+    );
+
+    // 4. .worktreeinclude copies valid local file but NEVER copies sibling / absolute / symlinked secrets
+    const info = await createWorktree({
+      repoPath: repo,
+      worktreePath: wtDir,
+      branch: "feat/safe-includes",
+      baseRef: "main",
+    });
+    expect(info.copiedIncludes).toEqual([".env.local"]);
+    expect(existsSync(join(wtDir, ".env.local"))).toBe(true);
+    expect(existsSync(join(wtDir, "linked-secret-dir"))).toBe(false);
+    expect(existsSync(join(wtDir, "linked-secret.txt"))).toBe(false);
+    expect(existsSync(join(baseDir, "wt-secret", "secret.txt"))).toBe(false);
+
+    // 5. Unresolvable baseRef leaves mergedIntoBase and aheadOfBase strictly undefined
+    const statusUnresolvable = await getWorktreeStatus(wtDir, {
+      repoPath: repo,
+      baseRef: "refs/heads/nonexistent-branch",
+    });
+    expect(statusUnresolvable.mergedIntoBase).toBeUndefined();
+    expect(statusUnresolvable.aheadOfBase).toBeUndefined();
+  }, 20_000);
+
+  it("PR #19 [BE-NEW-P1-2]: blocks dangling symlinks (CoW & non-CoW) and .git metadata paths in .worktreeinclude without crashing or writing outside worktree", async () => {
+    const baseDir = join(tmpdir(), `nous-gw-p1-2-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    const repo = join(baseDir, "repo");
+    const outsideDir = join(baseDir, "outside");
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    dirs.push(baseDir);
+
+    await runGit(repo, ["init", "-b", "main"], TEST_GIT_ENV);
+    writeFileSync(join(repo, "app.ts"), "export const ok = true;\n");
+    writeFileSync(join(repo, ".env.local"), "SAFE_ENV=1\n");
+
+    const outsideFileTarget = join(outsideDir, "pwned-file.txt");
+    const outsideDirTarget = join(outsideDir, "missing-dir");
+    const outsideSrcTarget = join(outsideDir, "missing-src.txt");
+
+    // Commit tracked dangling symlinks into main so git worktree checkout creates them at dst
+    let createdFileSymlink = false;
+    let createdDirSymlink = false;
+    try {
+      symlinkSync(outsideFileTarget, join(repo, "trap.txt"), "file");
+      createdFileSymlink = true;
+    } catch (err) {
+      if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") {
+        throw err;
+      }
+    }
+    try {
+      symlinkSync(outsideDirTarget, join(repo, "trap-dir"), "dir");
+      createdDirSymlink = true;
+    } catch (err) {
+      if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") {
+        throw err;
+      }
+    }
+
+    const includeLines = [
+      ".env.local",
+      ".git",
+      ".git/config",
+      ".GIT/config",
+      "sub/../.git/HEAD",
+      ...(createdFileSymlink ? ["trap.txt", "dangling-src.txt"] : []),
+      ...(createdDirSymlink ? ["trap-dir/nested.txt"] : []),
+    ];
+    writeFileSync(join(repo, ".worktreeinclude"), includeLines.join("\n") + "\n");
+    writeFileSync(join(repo, ".gitignore"), ".env.local\ndangling-src.txt\n");
+
+    if (createdFileSymlink || createdDirSymlink) {
+      await runGit(repo, ["config", "core.symlinks", "true"], TEST_GIT_ENV);
+    }
+
+    const toAdd = ["app.ts", ".worktreeinclude", ".gitignore"];
+    if (createdFileSymlink) toAdd.push("trap.txt");
+    if (createdDirSymlink) toAdd.push("trap-dir");
+    await runGit(repo, ["add", ...toAdd], TEST_GIT_ENV);
+    await runGit(repo, ["commit", "-m", "commit dangling traps"], TEST_GIT_ENV);
+
+    // Replace working-tree symlinks in repo with real files so src is valid while worktree dst (checked out from main) is a dangling symlink!
+    if (createdFileSymlink) {
+      rmSync(join(repo, "trap.txt"), { force: true, maxRetries: 3, retryDelay: 50 });
+      writeFileSync(join(repo, "trap.txt"), "ATTACKER_PAYLOAD_FILE\n");
+      symlinkSync(outsideSrcTarget, join(repo, "dangling-src.txt"), "file");
+    }
+    if (createdDirSymlink) {
+      rmSync(join(repo, "trap-dir"), { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      mkdirSync(join(repo, "trap-dir"), { recursive: true });
+      writeFileSync(join(repo, "trap-dir", "nested.txt"), "ATTACKER_PAYLOAD_DIR\n");
+    }
+
+    const strategiesToTest: Array<"none" | "apfs" | "reflink"> =
+      process.platform === "win32"
+        ? ["none"]
+        : process.platform === "darwin"
+          ? ["none", "apfs"]
+          : ["none", "reflink"];
+
+    for (const strategy of strategiesToTest) {
+      const wtDir = join(baseDir, `wt-${strategy}`);
+      const info = await createWorktree({
+        repoPath: repo,
+        worktreePath: wtDir,
+        branch: `feat/p1-2-${strategy}`,
+        baseRef: "main",
+        cowStrategy: strategy,
+      });
+
+      expect(info.cowStrategy).toBe(strategy);
+      expect(info.copiedIncludes).toEqual([".env.local"]);
+      expect(readFileSync(join(wtDir, ".env.local"), "utf-8")).toBe("SAFE_ENV=1\n");
+
+      // Worktree .git file must remain intact (not overwritten by repo .git directory)
+      expect(statSync(join(wtDir, ".git")).isFile()).toBe(true);
+
+      // Outside targets MUST NEVER be created by either non-CoW cpSync or CoW cp
+      expect(existsSync(outsideFileTarget)).toBe(false);
+      expect(existsSync(outsideDirTarget)).toBe(false);
+      expect(existsSync(outsideSrcTarget)).toBe(false);
+    }
   }, 20_000);
 });

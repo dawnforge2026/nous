@@ -109,4 +109,203 @@ describe("@nous/hub ControlledToolGateway (MCP-over-ACP L2 isolation)", () => {
     gateway.dispose();
     coreDb.close();
   });
+
+  it("supports dynamic resolveLevel L2 escalation and releases sessionAllowedL2 via clearSessionState", async () => {
+    const coreDb = new CoreDatabase(":memory:");
+    const bus = new CoreEventBus();
+    const orch = new CoreOrchestrator(coreDb, bus);
+
+    orch.upsertNode({
+      id: "n1",
+      name: "N1",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pk",
+      capabilities: { acpProviders: [], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+      allowedRoots: [],
+    });
+    const bot = orch.createBot({
+      name: "dev2",
+      defaultNodeId: "n1",
+      defaultProvider: "mock",
+      defaultModel: "m1",
+      homeDir: "/tmp",
+      permissionPolicy: "L1",
+    });
+    const sess = orch.createSession({ botId: bot.id });
+    const gateway = new ControlledToolGateway(orch, bus, "hub-secret-key-2", 5000);
+
+    let runs = 0;
+    gateway.registerTool(
+      {
+        name: "dynamic_rm",
+        description: "Remove item; force escalates to L2",
+        level: "L1",
+        inputSchema: { type: "object", properties: { force: { type: "boolean" } } },
+      },
+      async (args, ctx) => {
+        runs++;
+        return { forced: Boolean(args.force), isReadOnlyL0: ctx.isReadOnlyL0 };
+      },
+      () => ({ summary: "Force delete" }),
+      { resolveLevel: (args) => (args.force === true ? "L2" : "L1") },
+    );
+
+    // Non-force executes immediately at L1
+    const safeRes = await gateway.invokeTool(sess.id, "dynamic_rm", { force: false });
+    expect(safeRes.ok).toBe(true);
+    expect(runs).toBe(1);
+
+    // Force escalates to L2 and caches allow_session until clearSessionState
+    const approvals: string[] = [];
+    const unsub = bus.onDurable((evt) => {
+      if (evt.kind === "approval_req") {
+        approvals.push((evt.payload as { approvalId: string }).approvalId);
+      }
+    });
+
+    const p1 = gateway.invokeTool(sess.id, "dynamic_rm", { force: true });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(approvals).toHaveLength(1);
+    orch.resolveApproval({
+      approvalId: approvals[0]!,
+      sessionId: sess.id,
+      decision: "allow_session",
+      resolvedBy: "owner",
+      dispatchToNode: false,
+    });
+    expect((await p1).ok).toBe(true);
+    expect(runs).toBe(2);
+
+    // Second force call hits sessionAllowedL2 cache without new approval
+    const p2 = await gateway.invokeTool(sess.id, "dynamic_rm", { force: true });
+    expect(p2.ok).toBe(true);
+    expect(approvals).toHaveLength(1);
+    expect(runs).toBe(3);
+
+    // Clearing session state evicts cached allow_session so next force call requires fresh approval
+    gateway.clearSessionState(sess.id);
+    const p3 = gateway.invokeTool(sess.id, "dynamic_rm", { force: true });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(approvals).toHaveLength(2);
+    orch.resolveApproval({
+      approvalId: approvals[1]!,
+      sessionId: sess.id,
+      decision: "reject",
+      resolvedBy: "owner",
+      dispatchToNode: false,
+    });
+    const r3 = await p3;
+    expect(r3.ok).toBe(false);
+    expect(r3.error).toContain("L2_APPROVAL_REJECTED");
+
+    unsub();
+    gateway.dispose();
+    coreDb.close();
+  });
+
+  it("[BE-NEW-P1-1] prevents resolveLevel level downgrade and escalates truthy non-boolean force to L2", async () => {
+    const hostPlatform =
+      process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
+    const coreDb = new CoreDatabase(":memory:");
+    const bus = new CoreEventBus();
+    const orch = new CoreOrchestrator(coreDb, bus);
+
+    orch.upsertNode({
+      id: "n-p1-1",
+      name: "N-P1-1",
+      platform: hostPlatform,
+      arch: "x64",
+      publicKey: "pk",
+      capabilities: { acpProviders: [], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+      allowedRoots: [],
+    });
+    const bot = orch.createBot({
+      name: "dev-p1-1",
+      defaultNodeId: "n-p1-1",
+      defaultProvider: "mock",
+      defaultModel: "m1",
+      homeDir: "/tmp",
+      permissionPolicy: "L1",
+    });
+    const sess = orch.createSession({ botId: bot.id });
+    const gateway = new ControlledToolGateway(orch, bus, "hub-secret-p1-1", 5000);
+
+    let runs = 0;
+    gateway.registerTool(
+      {
+        name: "strict_rm",
+        description: "Strict boolean force check with Boolean(force) L2 escalation",
+        level: "L1",
+        inputSchema: { type: "object", properties: { force: { type: "boolean" } } },
+      },
+      async (args) => {
+        if (args.force !== undefined && typeof args.force !== "boolean") {
+          throw new Error("INVALID_ARGUMENT: `force` must be a boolean");
+        }
+        runs++;
+        return { forced: args.force === true };
+      },
+      () => ({ summary: "Force remove" }),
+      { resolveLevel: (args) => (Boolean(args.force) ? "L2" : "L1") },
+    );
+
+    // Also verify a tool with spec.level="L2" cannot be downgraded to L1 by resolveLevel
+    gateway.registerTool(
+      {
+        name: "always_l2",
+        description: "Spec L2 must never downgrade",
+        level: "L2",
+        inputSchema: { type: "object", properties: {} },
+      },
+      async () => ({ ok: true }),
+      () => ({ summary: "Always L2" }),
+      { resolveLevel: () => "L1" },
+    );
+
+    const approvals: string[] = [];
+    const unsub = bus.onDurable((evt) => {
+      if (evt.kind === "approval_req") {
+        approvals.push((evt.payload as { approvalId: string }).approvalId);
+      }
+    });
+
+    // force: "true" and force: 1 MUST escalate to L2 AND fail strict boolean validation even if approved
+    for (const badForce of ["true", 1] as unknown[]) {
+      const prevLen = approvals.length;
+      const pending = gateway.invokeTool(sess.id, "strict_rm", { force: badForce });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(approvals.length).toBe(prevLen + 1);
+      orch.resolveApproval({
+        approvalId: approvals[approvals.length - 1]!,
+        sessionId: sess.id,
+        decision: "allow_once",
+        resolvedBy: "owner",
+        dispatchToNode: false,
+      });
+      const res = await pending;
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain("INVALID_ARGUMENT");
+    }
+    expect(runs).toBe(0);
+
+    // always_l2 cannot be downgraded to L1 by resolveLevel returning "L1"
+    const l2Pending = gateway.invokeTool(sess.id, "always_l2", {});
+    await new Promise((r) => setTimeout(r, 20));
+    expect(approvals.length).toBe(3);
+    orch.resolveApproval({
+      approvalId: approvals[2]!,
+      sessionId: sess.id,
+      decision: "reject",
+      resolvedBy: "owner",
+      dispatchToNode: false,
+    });
+    const l2Res = await l2Pending;
+    expect(l2Res.ok).toBe(false);
+    expect(l2Res.error).toContain("L2_APPROVAL_REJECTED");
+
+    unsub();
+    gateway.dispose();
+    coreDb.close();
+  });
 });

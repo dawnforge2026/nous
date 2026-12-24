@@ -49,38 +49,62 @@ export interface CommandPaletteProps {
   onToggleTheme: () => void;
 }
 
+export interface SnippetSegment {
+  text: string;
+  marked: boolean;
+}
+
+/**
+ * Splits backend FTS5 `<mark>...</mark>` snippets (or plain text with a fallback
+ * query string) into safe plain/highlighted segments without `dangerouslySetInnerHTML`.
+ */
+export function parseHighlightedSnippetSegments(
+  snippet: string,
+  fallbackQuery: string,
+): SnippetSegment[] {
+  if (/<mark>[\s\S]*?<\/mark>/i.test(snippet)) {
+    const parts = snippet.split(/(<mark>[\s\S]*?<\/mark>)/gi);
+    const segments: SnippetSegment[] = [];
+    for (const part of parts) {
+      if (!part) continue;
+      const m = /^<mark>([\s\S]*?)<\/mark>$/i.exec(part);
+      if (m) {
+        segments.push({ text: m[1]!, marked: true });
+      } else {
+        segments.push({ text: part, marked: false });
+      }
+    }
+    return segments;
+  }
+
+  const trimmed = fallbackQuery.trim();
+  if (!trimmed) return snippet ? [{ text: snippet, marked: false }] : [];
+  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(${escaped})`, "gi");
+  const parts = snippet.split(re);
+  const segments: SnippetSegment[] = [];
+  for (const part of parts) {
+    if (!part) continue;
+    segments.push({
+      text: part,
+      marked: part.toLowerCase() === trimmed.toLowerCase(),
+    });
+  }
+  return segments;
+}
+
 /**
  * Safely renders backend FTS5 `<mark>...</mark>` snippets (or falls back to highlighting
  * matched query substrings) without `dangerouslySetInnerHTML`.
  */
 function renderHighlightedSnippet(snippet: string, fallbackQuery: string): ReactNode {
-  if (snippet.includes("<mark>")) {
-    const parts = snippet.split(/(<mark>[\s\S]*?<\/mark>)/gi);
-    return parts.map((part, idx) => {
-      const m = /^<mark>([\s\S]*?)<\/mark>$/i.exec(part);
-      if (m) {
-        return (
-          <mark key={idx} className="nous-mark">
-            {m[1]}
-          </mark>
-        );
-      }
-      return <span key={idx}>{part}</span>;
-    });
-  }
-
-  const trimmed = fallbackQuery.trim();
-  if (!trimmed) return snippet;
-  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const re = new RegExp(`(${escaped})`, "gi");
-  const parts = snippet.split(re);
-  return parts.map((part, idx) =>
-    part.toLowerCase() === trimmed.toLowerCase() ? (
+  return parseHighlightedSnippetSegments(snippet, fallbackQuery).map((seg, idx) =>
+    seg.marked ? (
       <mark key={idx} className="nous-mark">
-        {part}
+        {seg.text}
       </mark>
     ) : (
-      <span key={idx}>{part}</span>
+      <span key={idx}>{seg.text}</span>
     ),
   );
 }
@@ -258,7 +282,8 @@ export function CommandPalette({
           {wsHits.length > 0 && onSelectWorkstream && (
             <Command.Group heading={`事项全文命中 (${wsHits.length})`}>
               {wsHits.map((hit) => {
-                const preview = (hit.closureSummary || hit.briefMd || "").replace(/\s+/g, " ").slice(0, 140);
+                const preview =
+                  hit.snippet || (hit.closureSummary || hit.briefMd || "").replace(/\s+/g, " ").slice(0, 140);
                 return (
                   <Command.Item
                     key={`ws_fts_${hit.workstreamId}`}

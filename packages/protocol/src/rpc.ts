@@ -70,6 +70,8 @@ export const RunTurnParamsSchema = z.object({
   /** Non-empty ONLY when this session is explicitly bound to a managed Git worktree. */
   worktreeId: z.string().min(1).optional(),
   systemPrompt: z.string().optional(),
+  /** Optional compact system context delta injected when resuming a warm native session (Turn 2+). */
+  systemContextUpdate: z.string().optional(),
   userPrompt: z.string(),
   artifacts: z.array(ArtifactRefSchema).default([]),
   permissionLevel: PermissionLevelSchema.default("L1"),

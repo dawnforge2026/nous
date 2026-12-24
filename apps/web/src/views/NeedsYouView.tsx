@@ -138,9 +138,13 @@ export function NeedsYouView({
     <div style={{ height: "100%", overflowY: "auto", padding: "24px 28px" }}>
       <div style={{ maxWidth: 880, margin: "0 auto", display: "flex", flexDirection: "column", gap: 20 }}>
         {/* Header */}
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-          <div>
+        <div
+          data-tauri-drag-region=""
+          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}
+        >
+          <div data-tauri-drag-region="">
             <h1
+              data-tauri-drag-region=""
               style={{
                 margin: 0,
                 fontSize: 20,

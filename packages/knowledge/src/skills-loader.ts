@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { SkillIndexEntrySchema, type SkillIndexEntry } from "@nous/protocol";
@@ -100,18 +100,82 @@ function safeStat(targetPath: string): ReturnType<typeof statSync> | null {
   }
 }
 
-function scanRelativeFiles(rootDir: string, currentDir: string, extFilter?: string): string[] {
+function safeRealpath(targetPath: string): string | null {
+  try {
+    return realpathSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+function resolveContainedRealPath(realRoot: string, targetPath: string): string | null {
+  const realTarget = safeRealpath(targetPath);
+  if (!realTarget) return null;
+  const rel = relative(realRoot, realTarget);
+  if (!rel || rel === "." || rel.startsWith("..") || isAbsolute(rel)) {
+    return null;
+  }
+  return realTarget;
+}
+
+function compareNames(a: { name: string }, b: { name: string }): number {
+  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+}
+
+function scanRelativeFiles(
+  rootDir: string,
+  currentDir: string,
+  extFilter?: string,
+  realRootOverride?: string,
+  realCurrentOverride?: string,
+  visitedRealDirs = new Set<string>(),
+): string[] {
   if (!existsSync(currentDir)) return [];
+  const realRoot = realRootOverride ?? safeRealpath(rootDir);
+  if (!realRoot) return [];
+  const realCurrent = realCurrentOverride ?? safeRealpath(currentDir);
+  if (!realCurrent) return [];
+  if (!realCurrentOverride && realCurrent !== realRoot && !resolveContainedRealPath(realRoot, realCurrent)) {
+    return [];
+  }
+  if (visitedRealDirs.has(realCurrent)) return [];
+  visitedRealDirs.add(realCurrent);
+
   const results: string[] = [];
-  for (const entry of readdirSync(currentDir).sort()) {
-    if (isHiddenEntry(entry)) continue;
-    const full = join(currentDir, entry);
-    const st = safeStat(full);
+  const dirents = readdirSync(realCurrent, { withFileTypes: true }).sort(compareNames);
+  for (const entry of dirents) {
+    if (isHiddenEntry(entry.name)) continue;
+    const full = join(currentDir, entry.name);
+
+    // Fast path: `realCurrent` is already verified inside `realRoot`, so regular non-symlink
+    // entries cannot escape via symlinks or Windows NTFS junctions/reparse points.
+    if (!entry.isSymbolicLink()) {
+      if (entry.isDirectory()) {
+        const nextRealDir = join(realCurrent, entry.name);
+        results.push(
+          ...scanRelativeFiles(rootDir, full, extFilter, realRoot, nextRealDir, visitedRealDirs),
+        );
+        continue;
+      }
+      if (entry.isFile()) {
+        if (!extFilter || entry.name.toLowerCase().endsWith(extFilter)) {
+          results.push(relative(rootDir, full).replaceAll("\\", "/"));
+        }
+        continue;
+      }
+    }
+
+    // Symlink, Windows NTFS junction/reparse point, or unknown dirent: enforce full realpath containment.
+    const realFull = resolveContainedRealPath(realRoot, full);
+    if (!realFull) continue;
+    const st = safeStat(realFull);
     if (!st) continue;
     if (st.isDirectory()) {
-      results.push(...scanRelativeFiles(rootDir, full, extFilter));
+      results.push(
+        ...scanRelativeFiles(rootDir, full, extFilter, realRoot, realFull, visitedRealDirs),
+      );
     } else if (st.isFile()) {
-      if (!extFilter || entry.toLowerCase().endsWith(extFilter)) {
+      if (!extFilter || entry.name.toLowerCase().endsWith(extFilter)) {
         results.push(relative(rootDir, full).replaceAll("\\", "/"));
       }
     }
@@ -127,19 +191,38 @@ export function scanSkillReferences(skillDir: string): string[] {
 export function scanSkillScripts(skillDir: string): string[] {
   const scriptsDir = join(skillDir, "scripts");
   if (!existsSync(scriptsDir)) return [];
-  return readdirSync(scriptsDir)
-    .filter((f) => {
-      if (isHiddenEntry(f)) return false;
-      const st = safeStat(join(scriptsDir, f));
-      return Boolean(st?.isFile());
-    })
-    .sort();
+  const realSkillDir = safeRealpath(skillDir);
+  if (!realSkillDir) return [];
+  const realScriptsDir = resolveContainedRealPath(realSkillDir, scriptsDir);
+  if (!realScriptsDir) return [];
+
+  const scripts: string[] = [];
+  for (const entry of readdirSync(realScriptsDir, { withFileTypes: true }).sort(compareNames)) {
+    if (isHiddenEntry(entry.name)) continue;
+    if (!entry.isSymbolicLink()) {
+      if (entry.isFile()) {
+        scripts.push(entry.name);
+        continue;
+      }
+      if (entry.isDirectory()) {
+        continue;
+      }
+    }
+    const realFile = resolveContainedRealPath(realScriptsDir, join(realScriptsDir, entry.name));
+    if (!realFile) continue;
+    const st = safeStat(realFile);
+    if (st?.isFile()) {
+      scripts.push(entry.name);
+    }
+  }
+  return scripts;
 }
 
 /**
  * Scans a single skills directory (`<dir>/<skillName>/SKILL.md`) and returns progressive-disclosure
  * one-line index entries with their available `references/*.md` counts/paths.
- * Automatically ignores hidden dotfiles/directories (e.g. macOS AppleDouble `._*`, `.DS_Store`, `.git`).
+ * Automatically ignores hidden dotfiles/directories (e.g. macOS AppleDouble `._*`, `.DS_Store`, `.git`)
+ * and rejects symlinks escaping `skillsDir`.
  */
 export function listSkillsInDir(
   skillsDir: string,
@@ -149,25 +232,37 @@ export function listSkillsInDir(
   if (!existsSync(skillsDir)) return [];
   const st = safeStat(skillsDir);
   if (!st || !st.isDirectory()) return [];
+  const realSkillsDir = safeRealpath(skillsDir);
+  if (!realSkillsDir) return [];
 
   const entries: SkillIndexEntry[] = [];
-  for (const dirName of readdirSync(skillsDir).sort()) {
-    if (isHiddenEntry(dirName)) continue;
-    const skillDir = join(skillsDir, dirName);
-    const dirStat = safeStat(skillDir);
-    if (!dirStat?.isDirectory()) continue;
-    const skillFile = join(skillDir, "SKILL.md");
-    const fileStat = safeStat(skillFile);
+  for (const dirEnt of readdirSync(realSkillsDir, { withFileTypes: true }).sort(compareNames)) {
+    if (isHiddenEntry(dirEnt.name)) continue;
+    const skillDir = join(realSkillsDir, dirEnt.name);
+    let realSkillDir: string | null;
+    if (!dirEnt.isSymbolicLink() && dirEnt.isDirectory()) {
+      realSkillDir = skillDir;
+    } else if (!dirEnt.isSymbolicLink() && dirEnt.isFile()) {
+      continue;
+    } else {
+      realSkillDir = resolveContainedRealPath(realSkillsDir, skillDir);
+      if (!realSkillDir || !safeStat(realSkillDir)?.isDirectory()) continue;
+    }
+
+    const skillFile = join(realSkillDir, "SKILL.md");
+    const realSkillFile = resolveContainedRealPath(realSkillDir, skillFile);
+    if (!realSkillFile) continue;
+    const fileStat = safeStat(realSkillFile);
     if (!fileStat?.isFile()) continue;
 
     try {
-      const parsed = parseAndValidateSkillMarkdown(readFileSync(skillFile, "utf-8"));
-      const references = scanSkillReferences(skillDir);
+      const parsed = parseAndValidateSkillMarkdown(readFileSync(realSkillFile, "utf-8"));
+      const references = scanSkillReferences(realSkillDir);
       entries.push(
         SkillIndexEntrySchema.parse({
           name: parsed.name,
           description: parsed.description,
-          path: `${pathPrefix}/${dirName}/SKILL.md`,
+          path: `${pathPrefix}/${dirEnt.name}/SKILL.md`,
           source,
           ...(references.length > 0 ? { references, referenceCount: references.length } : {}),
         }),
@@ -188,6 +283,8 @@ export function listSkillIndex(knowledgeRootDir: string): SkillIndexEntry[] {
 
 /**
  * Loads a full skill (body + companion `scripts/` + `references/*.md`) from a specific skills directory.
+ * Strictly verifies via `realpathSync` + `relative` that neither the skill directory nor `SKILL.md`
+ * escapes `skillsDir` through symlinks.
  */
 export function loadSkillFromDir(
   skillsDir: string,
@@ -195,39 +292,56 @@ export function loadSkillFromDir(
   source: SkillLayerSource = "global",
 ): LoadedSkill | null {
   if (!SKILL_NAME_RE.test(skillName) || !existsSync(skillsDir)) return null;
+  const realSkillsDir = safeRealpath(skillsDir);
+  if (!realSkillsDir) return null;
 
   // Fast path: folder name matches skillName
-  const directDir = join(skillsDir, skillName);
+  const directDir = join(realSkillsDir, skillName);
   const directFile = join(directDir, "SKILL.md");
-  if (safeStat(directFile)?.isFile()) {
-    const parsed = parseAndValidateSkillMarkdown(readFileSync(directFile, "utf-8"));
+  const realDirectDir = resolveContainedRealPath(realSkillsDir, directDir);
+  const realDirectFile = realDirectDir
+    ? resolveContainedRealPath(realDirectDir, directFile)
+    : null;
+  if (realDirectDir && realDirectFile && safeStat(realDirectFile)?.isFile()) {
+    const parsed = parseAndValidateSkillMarkdown(readFileSync(realDirectFile, "utf-8"));
     if (parsed.name === skillName) {
       return {
         ...parsed,
-        skillDir: directDir,
-        skillFile: directFile,
-        scripts: scanSkillScripts(directDir),
-        references: scanSkillReferences(directDir),
+        skillDir: realDirectDir,
+        skillFile: realDirectFile,
+        scripts: scanSkillScripts(realDirectDir),
+        references: scanSkillReferences(realDirectDir),
         source,
       };
     }
   }
 
   // Fallback scan in case directory name differs from frontmatter `name`
-  for (const dirName of readdirSync(skillsDir).sort()) {
-    if (isHiddenEntry(dirName)) continue;
-    const candidateDir = join(skillsDir, dirName);
-    const candidateFile = join(candidateDir, "SKILL.md");
-    if (!safeStat(candidateFile)?.isFile()) continue;
+  for (const dirEnt of readdirSync(realSkillsDir, { withFileTypes: true }).sort(compareNames)) {
+    if (isHiddenEntry(dirEnt.name)) continue;
+    const candidateDir = join(realSkillsDir, dirEnt.name);
+    let realCandidateDir: string | null;
+    if (!dirEnt.isSymbolicLink() && dirEnt.isDirectory()) {
+      realCandidateDir = candidateDir;
+    } else if (!dirEnt.isSymbolicLink() && dirEnt.isFile()) {
+      continue;
+    } else {
+      realCandidateDir = resolveContainedRealPath(realSkillsDir, candidateDir);
+      if (!realCandidateDir || !safeStat(realCandidateDir)?.isDirectory()) continue;
+    }
+
+    const candidateFile = join(realCandidateDir, "SKILL.md");
+    const realCandidateFile = resolveContainedRealPath(realCandidateDir, candidateFile);
+    if (!realCandidateFile || !safeStat(realCandidateFile)?.isFile()) continue;
     try {
-      const parsed = parseAndValidateSkillMarkdown(readFileSync(candidateFile, "utf-8"));
+      const parsed = parseAndValidateSkillMarkdown(readFileSync(realCandidateFile, "utf-8"));
       if (parsed.name === skillName) {
         return {
           ...parsed,
-          skillDir: candidateDir,
-          skillFile: candidateFile,
-          scripts: scanSkillScripts(candidateDir),
-          references: scanSkillReferences(candidateDir),
+          skillDir: realCandidateDir,
+          skillFile: realCandidateFile,
+          scripts: scanSkillScripts(realCandidateDir),
+          references: scanSkillReferences(realCandidateDir),
           source,
         };
       }
@@ -247,35 +361,43 @@ export function loadSkill(knowledgeRootDir: string, skillName: string): LoadedSk
 
 /**
  * Loads an on-demand reference markdown document under `<skillDir>/references/` with strict
- * path-traversal confinement, hidden-file filtering, and secret-guard verification.
+ * lexical + `realpathSync` symlink confinement, hidden-file filtering, and secret-guard verification.
  */
 export function loadSkillReferenceFromDir(
   skillDir: string,
   skillName: string,
   refPath: string,
 ): LoadedSkillReference | null {
-  const refsRoot = resolve(skillDir, "references");
+  const realSkillDir = safeRealpath(skillDir);
+  if (!realSkillDir) return null;
+  const refsRoot = resolve(realSkillDir, "references");
   if (!existsSync(refsRoot)) return null;
+  const realRefsRoot = resolveContainedRealPath(realSkillDir, refsRoot);
+  if (!realRefsRoot) return null;
 
   let normalized = refPath.trim().replaceAll("\\", "/").replace(/^\/+/, "");
   if (normalized.startsWith("references/")) {
     normalized = normalized.slice("references/".length);
   }
-  if (!normalized) return null;
+  if (!normalized || normalized.includes("\0")) return null;
 
   const candidates = normalized.endsWith(".md") ? [normalized] : [normalized, `${normalized}.md`];
   for (const cand of candidates) {
-    const absTarget = resolve(refsRoot, cand);
-    const rel = relative(refsRoot, absTarget);
-    if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+    const absTarget = resolve(realRefsRoot, cand);
+    const rel = relative(realRefsRoot, absTarget);
+    if (!rel || rel === "." || rel.startsWith("..") || isAbsolute(rel)) {
       continue;
     }
     const segments = rel.replaceAll("\\", "/").split("/");
     if (segments.some(isHiddenEntry)) {
       continue;
     }
-    if (safeStat(absTarget)?.isFile()) {
-      const content = readFileSync(absTarget, "utf-8");
+    const realTarget = resolveContainedRealPath(realRefsRoot, absTarget);
+    if (!realTarget) {
+      continue;
+    }
+    if (safeStat(realTarget)?.isFile()) {
+      const content = readFileSync(realTarget, "utf-8");
       assertNoSecrets(content);
       return {
         skillName,
