@@ -897,7 +897,7 @@ export function TokenFinOpsSankey({
                 role="button"
                 tabIndex={0}
                 className="nous-sankey-node"
-                style={{ opacity: dimmed ? 0.42 : 1 }}
+                style={{ opacity: dimmed ? 0.58 : 1 }}
                 onClick={() => onSelectBot(botId)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {

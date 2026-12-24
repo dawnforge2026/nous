@@ -58,8 +58,9 @@ const SECRET_PATTERNS: SecretPattern[] = [
   },
   {
     label: "URL embedded credentials",
-    regex: /\b(https?:\/\/)[^\s/@:"'`<>{}]+:(?!\[REDACTED(?:_[A-Z0-9]+)?\]@)[^\s/@"'`<>{}]+(@[^\s/"'`<>{}]+)/i,
-    replacement: "$1[REDACTED_SECRET]$2",
+    regex:
+      /\b([a-z][a-z0-9+.-]*:\/\/)(?:[^/\s:@"'`<>{}]*:)(?!\[REDACTED(?:_[A-Z0-9]+)?\]@)([^/@?#\s"'`<>{}]+)(@[^\s/"'`<>{}]+)/i,
+    replacement: "$1[REDACTED_SECRET]$3",
   },
   {
     label: "Bearer token",

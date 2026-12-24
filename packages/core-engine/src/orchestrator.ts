@@ -2843,15 +2843,18 @@ export class CoreOrchestrator {
         }
         if (targetWorkstreamId !== null) {
           targetRows = targetRows.filter(
-            (row) => row.id === existing.id || !this.isReadOnlyL0Session(row.id),
+            (row) => row.id === existing.id || !this.isReadOnlyOrNonOwnerSession(row.id),
           );
         }
       } else {
         targetRows = [{ id: existing.id, worktree_id: existing.worktreeId }];
       }
 
-      const updSession = this.coreDb.db.prepare(
+      const updExplicitSession = this.coreDb.db.prepare(
         "UPDATE sessions SET workstream_id = ?, updated_at = ? WHERE id = ?",
+      );
+      const updDescendantSession = this.coreDb.db.prepare(
+        "UPDATE sessions SET workstream_id = ?, updated_at = ? WHERE id = ? AND (workstream_id IS NULL OR workstream_id = ? OR workstream_id = ?)",
       );
       const updBatch = this.coreDb.db.prepare(
         `UPDATE delegation_batches SET workstream_id = ?, updated_at = ?
@@ -2862,7 +2865,20 @@ export class CoreOrchestrator {
       );
 
       for (const row of targetRows) {
-        updSession.run(targetWorkstreamId, now, row.id);
+        if (row.id === existing.id) {
+          updExplicitSession.run(targetWorkstreamId, now, row.id);
+        } else {
+          const res = updDescendantSession.run(
+            targetWorkstreamId,
+            now,
+            row.id,
+            existing.workstreamId,
+            targetWorkstreamId,
+          );
+          if (res.changes === 0) {
+            continue;
+          }
+        }
         updBatch.run(targetWorkstreamId, now, row.id);
         if (targetWorkstreamId && row.worktree_id) {
           updWorktree.run(targetWorkstreamId, now, row.worktree_id);
@@ -2880,7 +2896,11 @@ export class CoreOrchestrator {
     return { updatedSessionIds };
   }
 
-  private isReadOnlyL0Session(sessionId: string): boolean {
+  /**
+   * Unified platform-agnostic check for read-only L0 or non-owner/guest sessions.
+   * Reused by both `bindSessionToWorkstream(includeSubtree: true)` and Hub MCP guards.
+   */
+  public isReadOnlyOrNonOwnerSession(sessionId: string): boolean {
     if (this.getSessionEffectivePermission(sessionId) === "L0") {
       return true;
     }
@@ -2891,7 +2911,22 @@ export class CoreOrchestrator {
          ORDER BY created_at DESC, rowid DESC LIMIT 1`,
       )
       .get(sessionId) as { permission_level?: PermissionLevel } | undefined;
-    return latestJob?.permission_level === "L0";
+    if (latestJob?.permission_level === "L0") {
+      return true;
+    }
+    const sess = this.getSession(sessionId);
+    if (!sess) return false;
+    if (
+      typeof sess.source === "string" &&
+      /(?:^|[:/_-])(?:non[_-]?owner|guest|external[_-]?l0)(?:$|[:/_-])/i.test(sess.source)
+    ) {
+      return true;
+    }
+    const bindings = this.listChannelBindingsBySession(sessionId);
+    if (bindings.some((b) => Boolean(b.meta.hasNonOwnerTraffic))) {
+      return true;
+    }
+    return false;
   }
 
   private collectDescendantSessionIds(seedIds: string[]): string[] {

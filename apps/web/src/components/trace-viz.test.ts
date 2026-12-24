@@ -892,5 +892,21 @@ describe("v0.7.2b trace-viz helpers & layout engines", () => {
     expect(svgMatch).not.toBeNull();
     expect(svgMatch![0]).not.toContain('maxWidth: "100%"');
     expect(source).toContain('overflowX: "auto"');
+
+    // R3-P2: 3 hosts rendered at medium width (560px, 520..680px range) wrap to 2 columns and NEVER produce negative host.x or right clipping
+    const threeHostTrace = makeSampleTrace();
+    threeHostTrace.bots[2]!.nodeId = "node_win";
+    threeHostTrace.bots[2]!.nodeName = "Win DevBox";
+    const medLayout = computeCollaborationGraphLayout(threeHostTrace, "expanded", 560);
+    expect(medLayout.mode).toBe("expanded");
+    expect(medLayout.hosts).toHaveLength(3);
+    for (const h of medLayout.hosts) {
+      expect(h.x).toBeGreaterThanOrEqual(0);
+      expect(h.x + h.width).toBeLessThanOrEqual(medLayout.width);
+    }
+    for (const n of medLayout.nodes) {
+      expect(n.x).toBeGreaterThanOrEqual(0);
+      expect(n.x + n.width).toBeLessThanOrEqual(medLayout.width);
+    }
   });
 });

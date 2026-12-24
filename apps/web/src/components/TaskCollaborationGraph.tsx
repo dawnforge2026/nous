@@ -286,8 +286,8 @@ export function computeCollaborationGraphLayout(
     };
   }
 
-  // Multi-host expanded grid (up to 3 host columns per row)
-  const hostCols = Math.min(3, hostOrder.length);
+  // Multi-host expanded grid (2 columns under 680px, up to 3 columns on wider canvases)
+  const hostCols = width < 680 ? Math.min(2, hostOrder.length) : Math.min(3, hostOrder.length);
   const hostGapX = Math.max(58, Math.min(92, Math.round(width * 0.12)));
   const hostGapY = 44;
   const hostW = Math.max(168, Math.floor((width - outerPad * 2 - hostGapX * (hostCols - 1)) / hostCols));
@@ -298,6 +298,13 @@ export function computeCollaborationGraphLayout(
     hostRows.push(hostOrder.slice(i, i + hostCols));
   }
 
+  let layoutWidth = width;
+  for (const rowHosts of hostRows) {
+    const neededW =
+      rowHosts.length * hostW + Math.max(0, rowHosts.length - 1) * hostGapX + outerPad * 2;
+    if (neededW > layoutWidth) layoutWidth = neededW;
+  }
+
   let cursorY = outerPad;
   for (const rowHosts of hostRows) {
     const rowNaturalHeights = rowHosts.map((hId) => {
@@ -306,7 +313,7 @@ export function computeCollaborationGraphLayout(
     });
     const rowHeight = Math.max(...rowNaturalHeights);
     const totalRowW = rowHosts.length * hostW + Math.max(0, rowHosts.length - 1) * hostGapX;
-    const rowStartX = outerPad + Math.round((width - outerPad * 2 - totalRowW) / 2);
+    const rowStartX = Math.max(outerPad, outerPad + Math.round((layoutWidth - outerPad * 2 - totalRowW) / 2));
 
     rowHosts.forEach((hostId, colIdx) => {
       const group = hostGroups.get(hostId)!;
@@ -348,7 +355,7 @@ export function computeCollaborationGraphLayout(
   const edges = computeEdgeLayouts(trace.edges, nodes, hosts);
   return {
     mode: effectiveMode,
-    width,
+    width: layoutWidth,
     height: totalHeight,
     hosts,
     nodes,

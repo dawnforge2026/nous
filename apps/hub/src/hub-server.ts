@@ -32,6 +32,7 @@ import {
   isSilentNoReply,
   OUTBOX_MAX_BACKOFF_MS,
   OutboxWorker,
+  redactContinuitySecrets,
   type AffectedBatchParent,
   type BotRecord,
   type ContinuityBriefGenerator,
@@ -2534,22 +2535,7 @@ export class HubServer {
   }
 
   private isReadOnlyOrNonOwnerSession(sessionId: string): boolean {
-    if (this.orchestrator.getSessionEffectivePermission(sessionId) === "L0") {
-      return true;
-    }
-    const sess = this.orchestrator.getSession(sessionId);
-    if (!sess) return false;
-    if (
-      typeof sess.source === "string" &&
-      /(?:^|[:/_-])(?:non[_-]?owner|guest|external[_-]?l0)(?:$|[:/_-])/i.test(sess.source)
-    ) {
-      return true;
-    }
-    const bindings = this.orchestrator.listChannelBindingsBySession(sessionId);
-    if (bindings.some((b) => Boolean(b.meta.hasNonOwnerTraffic))) {
-      return true;
-    }
-    return false;
+    return this.orchestrator.isReadOnlyOrNonOwnerSession(sessionId);
   }
 
   private isSessionSelfOrDescendant(ancestorId: string, target: SessionRecord): boolean {
@@ -3353,9 +3339,13 @@ export class HubServer {
     };
   }
 
+  private redactBriefText(text: string): string {
+    return redactContinuitySecrets(redactSecrets(text));
+  }
+
   private redactSessionContinuityBrief(session: SessionRecord): SessionRecord {
     if (!session.continuityBrief) return session;
-    const redacted = redactSecrets(session.continuityBrief);
+    const redacted = this.redactBriefText(session.continuityBrief);
     if (redacted === session.continuityBrief) return session;
     return { ...session, continuityBrief: redacted };
   }
@@ -3367,7 +3357,7 @@ export class HubServer {
       ...chain,
       generations: chain.generations.map((g) =>
         g.continuityBrief
-          ? { ...g, continuityBrief: redactSecrets(g.continuityBrief) }
+          ? { ...g, continuityBrief: this.redactBriefText(g.continuityBrief) }
           : g,
       ),
     };
@@ -3380,7 +3370,7 @@ export class HubServer {
         ...bot,
         sessions: bot.sessions.map((sess) =>
           sess.continuityBrief
-            ? { ...sess, continuityBrief: redactSecrets(sess.continuityBrief) }
+            ? { ...sess, continuityBrief: this.redactBriefText(sess.continuityBrief) }
             : sess,
         ),
       })),
@@ -4958,7 +4948,9 @@ export class HubServer {
           found: true,
           workstream,
           docs: this.orchestrator.listWorkstreamDocs(workstream.id),
-          sessions: this.orchestrator.listSessionsByWorkstream(workstream.id),
+          sessions: this.orchestrator
+            .listSessionsByWorkstream(workstream.id)
+            .map((s) => this.redactSessionContinuityBrief(s)),
           worktrees: this.orchestrator.listWorktrees({ workstreamId: workstream.id }),
         };
       },

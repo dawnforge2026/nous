@@ -2194,7 +2194,8 @@ describe("@nous/web cockpit utilities", () => {
     const srcRoot = dirname(fileURLToPath(import.meta.url));
     const appSrc = readFileSync(join(srcRoot, "App.tsx"), "utf8");
     const stageSrc = readFileSync(join(srcRoot, "components", "ConversationStage.tsx"), "utf8");
-    expect(appSrc).toContain("onConsumeLiveRollover={() => setLiveRolloverEvent(null)}");
+    expect(appSrc).toContain("const handleConsumeLiveRollover = useCallback(");
+    expect(appSrc).toContain("onConsumeLiveRollover={handleConsumeLiveRollover}");
     expect(appSrc).toContain("retainLiveRolloverOnRouteChange(prevEv, route.kind, routeSessionId)");
     expect(appSrc).not.toContain("prevEv.fromSessionId === routeSessionId");
     expect(stageSrc).toContain("onConsumeLiveRollover?: () => void;");
@@ -2316,6 +2317,54 @@ describe("@nous/web cockpit utilities", () => {
     const titleBtnSlice = stageSrc.slice(titleBtnIdx, titleBtnIdx + 650);
     expect(titleBtnSlice).toContain('flex: "0 1 auto"');
     expect(titleBtnSlice).toContain("minWidth: 0");
+  });
+
+  it("v0.7.2 [R3-P1-2]: classifyDurableWsEvent forwards workstreamId and triggers workstream refresh on usage and plan_update", () => {
+    const usageBound = classifyDurableWsEvent({
+      kind: "usage",
+      sessionId: "sess_1",
+      workstreamId: "ws_1",
+    });
+    expect(usageBound).toEqual({
+      scopes: ["sessions", "workstreams", "observatory"],
+      incrementEventTick: true,
+      incrementWorkstreamEventTick: true,
+      workstreamId: "ws_1",
+    });
+
+    const usageUnbound = classifyDurableWsEvent({
+      kind: "usage",
+      sessionId: "sess_1",
+    });
+    expect(usageUnbound).toEqual({
+      scopes: ["sessions", "observatory"],
+      incrementEventTick: true,
+      incrementWorkstreamEventTick: false,
+      workstreamId: null,
+    });
+
+    const planBound = classifyDurableWsEvent({
+      kind: "plan_update",
+      sessionId: "sess_1",
+      workstreamId: "ws_1",
+    });
+    expect(planBound).toEqual({
+      scopes: ["sessions", "workstreams"],
+      incrementEventTick: true,
+      incrementWorkstreamEventTick: true,
+      workstreamId: "ws_1",
+    });
+
+    const planUnbound = classifyDurableWsEvent({
+      kind: "plan_update",
+      sessionId: "sess_1",
+    });
+    expect(planUnbound).toEqual({
+      scopes: ["sessions"],
+      incrementEventTick: true,
+      incrementWorkstreamEventTick: false,
+      workstreamId: null,
+    });
   });
 });
 

@@ -4076,11 +4076,21 @@ describe("@nous/core-engine", () => {
     expect(orch.getSession(root.id)?.workstreamId).toBe(wsOriginal.id);
     expect(orch.getSession(siblingB.id)?.workstreamId).toBe(wsOriginal.id);
 
-    // 2. Root includeSubtree: true covers the entire root_session_id tree
-    const rootRes = orch.bindSessionToWorkstream(root.id, wsOriginal.id, { includeSubtree: true });
-    expect(rootRes.updatedSessionIds.sort()).toEqual([root.id, childA.id, grandChildA1.id, siblingB.id].sort());
-    expect(orch.getSession(childA.id)?.workstreamId).toBe(wsOriginal.id);
-    expect(orch.getSession(grandChildA1.id)?.workstreamId).toBe(wsOriginal.id);
+    // 2. Root includeSubtree: true covers unbound and same-workstream descendants of root,
+    //    while NOT silently overwriting childA / grandChildA1 already moved to wsTarget (R3-P1-3).
+    const siblingUnbound = orch.createSession({
+      botId: bot.id,
+      parentSessionId: root.id,
+      title: "Unbound Sibling C",
+    });
+    const wsThird = orch.createWorkstream({ title: "Third Workstream" });
+    const rootRes = orch.bindSessionToWorkstream(root.id, wsThird.id, { includeSubtree: true });
+    expect(rootRes.updatedSessionIds.sort()).toEqual([root.id, siblingB.id, siblingUnbound.id].sort());
+    expect(orch.getSession(root.id)?.workstreamId).toBe(wsThird.id);
+    expect(orch.getSession(siblingB.id)?.workstreamId).toBe(wsThird.id);
+    expect(orch.getSession(siblingUnbound.id)?.workstreamId).toBe(wsThird.id);
+    expect(orch.getSession(childA.id)?.workstreamId).toBe(wsTarget.id);
+    expect(orch.getSession(grandChildA1.id)?.workstreamId).toBe(wsTarget.id);
 
     db.close();
   });
@@ -5137,6 +5147,58 @@ describe("@nous/core-engine", () => {
     expect(liveMap.has(sess.id)).toBe(true);
     orch.deleteBot(bot.id);
     expect(liveMap.has(sess.id)).toBe(false);
+
+    db.close();
+  });
+
+  it("v0.7.2 [R3-P1-3]: bindSessionToWorkstream(includeSubtree) skips guest-source & non-owner-traffic descendants and never overwrites other workstreams", () => {
+    const { db, orch, bot } = setupEngine();
+
+    const wsTarget = orch.createWorkstream({ title: "Sensitive Target Workstream" });
+    const wsOther = orch.createWorkstream({ title: "Other Existing Workstream" });
+
+    const root = orch.createSession({ botId: bot.id, title: "Root Owner Session", source: "web" });
+    const childOk = orch.createSession({
+      botId: bot.id,
+      parentSessionId: root.id,
+      title: "Normal Unbound Child",
+      source: "web",
+    });
+    const childGuestSource = orch.createSession({
+      botId: bot.id,
+      parentSessionId: root.id,
+      title: "Guest Source Child (no jobs yet)",
+      source: "channel:guest",
+    });
+    const childNonOwnerTraffic = orch.createSession({
+      botId: bot.id,
+      parentSessionId: root.id,
+      title: "Group Child with Non-Owner Traffic",
+      source: "channel:group",
+    });
+    orch.upsertChannelBinding("webhook:acc-1", "conv-group-1", childNonOwnerTraffic.id, {
+      hasNonOwnerTraffic: true,
+    });
+    const childOtherWs = orch.createSession({
+      botId: bot.id,
+      parentSessionId: root.id,
+      workstreamId: wsOther.id,
+      title: "Already Bound To Other Workstream",
+      source: "web",
+    });
+
+    expect(orch.isReadOnlyOrNonOwnerSession(childGuestSource.id)).toBe(true);
+    expect(orch.isReadOnlyOrNonOwnerSession(childNonOwnerTraffic.id)).toBe(true);
+    expect(orch.isReadOnlyOrNonOwnerSession(childOk.id)).toBe(false);
+
+    const bound = orch.bindSessionToWorkstream(root.id, wsTarget.id, { includeSubtree: true });
+    expect(bound.updatedSessionIds.sort()).toEqual([root.id, childOk.id].sort());
+
+    expect(orch.getSession(root.id)?.workstreamId).toBe(wsTarget.id);
+    expect(orch.getSession(childOk.id)?.workstreamId).toBe(wsTarget.id);
+    expect(orch.getSession(childGuestSource.id)?.workstreamId).toBeNull();
+    expect(orch.getSession(childNonOwnerTraffic.id)?.workstreamId).toBeNull();
+    expect(orch.getSession(childOtherWs.id)?.workstreamId).toBe(wsOther.id);
 
     db.close();
   });

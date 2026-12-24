@@ -412,10 +412,10 @@ export function classifyDurableWsEvent(event: {
   }
   if (kind === "plan_update") {
     return {
-      scopes: ["sessions"],
+      scopes: hasExplicitWsField ? ["sessions", "workstreams"] : ["sessions"],
       incrementEventTick: true,
-      incrementWorkstreamEventTick: false,
-      workstreamId: null,
+      incrementWorkstreamEventTick: hasExplicitWsField,
+      workstreamId: explicitWsId,
     };
   }
   if (kind === "session_rolled_over") {
@@ -458,6 +458,16 @@ export function classifyDurableWsEvent(event: {
       workstreamId: explicitWsId,
     };
   }
+  if (kind === "usage") {
+    return {
+      scopes: hasExplicitWsField
+        ? ["sessions", "workstreams", "observatory"]
+        : ["sessions", "observatory"],
+      incrementEventTick: true,
+      incrementWorkstreamEventTick: hasExplicitWsField,
+      workstreamId: explicitWsId,
+    };
+  }
   if (
     kind === "tool_call" ||
     kind === "tool_result" ||
@@ -466,7 +476,6 @@ export function classifyDurableWsEvent(event: {
     kind === "steer" ||
     kind === "rollback" ||
     kind === "child_report" ||
-    kind === "usage" ||
     kind === "turn_done"
   ) {
     return {
@@ -1455,6 +1464,10 @@ function AppShell() {
 
   const handleClearInitialFocusBotId = useCallback(() => {
     setInspectorFocusBotId(null);
+  }, []);
+
+  const handleConsumeLiveRollover = useCallback(() => {
+    setLiveRolloverEvent(null);
   }, []);
 
   /**
@@ -4368,7 +4381,7 @@ function AppShell() {
             liveThinking={liveThinkingBySession[activeSession.id] ?? ""}
             liveStepUsage={activeSession ? liveStepUsageBySession[activeSession.id] ?? null : null}
             liveRolloverEvent={liveRolloverEvent}
-            onConsumeLiveRollover={() => setLiveRolloverEvent(null)}
+            onConsumeLiveRollover={handleConsumeLiveRollover}
             eventTick={eventTick}
             lastEventSessionId={lastEventSessionId}
             reconnectTick={reconnectTick}

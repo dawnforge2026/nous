@@ -1094,6 +1094,30 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
         leakNeedles: ["ghs_serverToken1234"],
         preservedSubstrings: ["@github.com/org/repo.git", "[REDACTED_SECRET]"],
       },
+      {
+        name: "PostgreSQL URL embedded credentials",
+        input: "DATABASE_URL=postgres://admin:Pass123@db.internal:5432/prod",
+        leakNeedles: ["Pass123"],
+        preservedSubstrings: ["postgres://[REDACTED_SECRET]@db.internal:5432/prod"],
+      },
+      {
+        name: "Redis URL empty username password",
+        input: "redis://:Pass123@10.0.0.1:6379/0",
+        leakNeedles: ["Pass123"],
+        preservedSubstrings: ["redis://[REDACTED_SECRET]@10.0.0.1:6379/0"],
+      },
+      {
+        name: "SSH URL embedded credentials",
+        input: "ssh://git:Pass123@git.internal/repo",
+        leakNeedles: ["Pass123"],
+        preservedSubstrings: ["ssh://[REDACTED_SECRET]@git.internal/repo"],
+      },
+      {
+        name: "HTTPS URL empty username password",
+        input: "https://:Pass123@github.com/org/repo.git",
+        leakNeedles: ["Pass123"],
+        preservedSubstrings: ["https://[REDACTED_SECRET]@github.com/org/repo.git"],
+      },
     ];
 
     for (const tc of cases) {
@@ -1111,10 +1135,12 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
       expect(redactSecrets(redacted), `redactSecrets should be idempotent for ${tc.name}`).toBe(redacted);
     }
 
-    // Benign URLs (ports, emails in path or adjacent JSON fields, already-redacted markers) MUST NOT false-positive
+    // Benign URLs (ports, query/fragment/path emails, adjacent JSON fields, already-redacted markers) MUST NOT false-positive
     const safeUrls = [
       "https://github.com/org/repo.git",
       "https://example.com:8080/users/alice@example.com",
+      "https://example.com:8080?email=alice@example.com",
+      "http://localhost:3000#user@foo",
       '{"url":"https://example.com:8080","email":"alice@example.com"}',
       "https://git:[REDACTED_SECRET]@github.com/org/repo.git",
       "https://api.telegram.org/bot[REDACTED_SECRET]/getMe",

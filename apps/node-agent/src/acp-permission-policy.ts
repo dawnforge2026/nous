@@ -47,15 +47,21 @@ interface HighRiskL2Rule {
 const GIT_OPT_ARG_SRC = `(?:[^\\s"'\`;&|]|"[^"\\r\\n]*"|'[^'\\r\\n]*')+`;
 const GIT_GLOBAL_OPTS_SRC = `(?:\\s+(?:(?:-[Cc]|--(?:git-dir|work-tree|namespace|config-env|super-prefix|attr-source))\\s+${GIT_OPT_ARG_SRC}|(?:-[Cc]${GIT_OPT_ARG_SRC}|--(?:git-dir|work-tree|namespace|config-env|super-prefix|exec-path|attr-source)=${GIT_OPT_ARG_SRC})|(?:-[pP]|--(?:no-pager|paginate|bare|no-replace-objects|no-lazy-fetch|no-optional-locks|no-advice|exec-path|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs))))*`;
 
+const GIT_SUBCMD_FLAGS_SRC = `(?:\\s+(?:-[a-zA-Z]+|--[a-z][a-z0-9-]*(?:=[^\\s"'\`;&|]+)?))*`;
+const SHELL_ENV_PREFIX_SRC = `(?:(?:(?:\\/[a-z0-9._-]+)+\\/)?env(?:\\s+(?:-[a-zA-Z0-9-]+|[A-Za-z_][A-Za-z0-9_]*=[^\\s;&|]*))*\\s+)?`;
+
 const DEFAULT_HIGH_RISK_L2_RULES: readonly HighRiskL2Rule[] = [
   { id: "git_push", pattern: new RegExp(`\\bgit${GIT_GLOBAL_OPTS_SRC}\\s+push\\b`, "i") },
   {
     id: "git_reset_hard",
-    pattern: new RegExp(`\\bgit${GIT_GLOBAL_OPTS_SRC}\\s+reset(?:\\s+-[a-z]+)*\\s+--hard\\b`, "i"),
+    pattern: new RegExp(`\\bgit${GIT_GLOBAL_OPTS_SRC}\\s+reset${GIT_SUBCMD_FLAGS_SRC}\\s+--hard\\b`, "i"),
   },
   {
     id: "git_clean_force",
-    pattern: new RegExp(`\\bgit${GIT_GLOBAL_OPTS_SRC}\\s+clean\\s+(?:-[a-z]*f|--force\\b)`, "i"),
+    pattern: new RegExp(
+      `\\bgit${GIT_GLOBAL_OPTS_SRC}\\s+clean${GIT_SUBCMD_FLAGS_SRC}\\s+(?:-[a-zA-Z]*f[a-zA-Z]*|--force\\b)`,
+      "i",
+    ),
   },
   { id: "powershell_remove_item_force", pattern: /\b(?:remove-item|ri)\b.*(?:-recurse|-force)/i },
   { id: "windows_rmdir_s", pattern: /\brmdir\s+\/s\b/i },
@@ -67,8 +73,21 @@ const DEFAULT_HIGH_RISK_L2_RULES: readonly HighRiskL2Rule[] = [
   { id: "chmod_recursive_777", pattern: /\bchmod\s+-R\s+777\b/i },
   {
     id: "remote_script_pipe_shell",
-    pattern:
-      /\b(?:curl|wget)\b(?:[^;&\r\n|"']|\|(?!\|)|"[^"\r\n]*"|'[^'\r\n]*')*(?<!\|)\|(?!\|)\s*(?:(?:\/[a-z0-9._-]+)+\/)?(?:ba|z|da|k)?sh\b/i,
+    pattern: new RegExp(
+      `\\b(?:curl|wget)\\b(?:[^;\\r\\n|"']|\\|(?!\\|)|"[^"\\r\\n]*"|'[^'\\r\\n]*')*(?<!\\|)\\|(?!\\|)&?\\s*${SHELL_ENV_PREFIX_SRC}(?:(?:\\/[a-z0-9._-]+)+\\/)?(?:ba|z|da|k)?sh\\b`,
+      "i",
+    ),
+  },
+  {
+    id: "remote_script_process_sub",
+    pattern: new RegExp(
+      `(?:^|[\\s;&|])${SHELL_ENV_PREFIX_SRC}(?:(?:\\/[a-z0-9._-]+)+\\/)?(?:ba|z|da|k)?sh\\b[^\\r\\n;&]*<\\(\\s*(?:curl|wget)\\b`,
+      "i",
+    ),
+  },
+  {
+    id: "remote_script_eval",
+    pattern: /\beval\b[^\r\n;&]*(?:\$\(\s*(?:curl|wget)\b|`\s*(?:curl|wget)\b)/i,
   },
   { id: "sql_destructive_ddl", pattern: /\b(?:drop\s+(?:table|database)|truncate\s+table)\b/i },
 ];
@@ -361,9 +380,9 @@ function hasRecursiveForceRmDirect(segment: string): boolean {
   if (!rmMatch) return false;
   const tail = segment.slice(rmMatch.index + rmMatch[0].length);
   const hasRecursive =
-    /(?:^|[\s"'`])(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?=[\s"'`;|&<>)]|$)/.test(tail);
+    /(?:^|[\s"'`])(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?=[\s"'`;|&<>)$]|$)/.test(tail);
   const hasForce =
-    /(?:^|[\s"'`])(?:-[a-zA-Z]*f[a-zA-Z]*|--force)(?=[\s"'`;|&<>)]|$)/.test(tail);
+    /(?:^|[\s"'`])(?:-[a-zA-Z]*f[a-zA-Z]*|--force)(?=[\s"'`;|&<>)$]|$)/.test(tail);
   return hasRecursive && hasForce;
 }
 
@@ -401,6 +420,77 @@ function hasIfsObfuscatedHighRiskCommand(segment: string): boolean {
       return true;
     }
   }
+  return false;
+}
+
+/**
+ * Fail-closed check for `rm` combined with unquoted `${...}` / `$(...)` parameter or command
+ * expansion (or `$VAR` glued directly to `rm` without whitespace), such as `rm${u:- }-rf${u:- }/`.
+ * Quoted expansions like `rm -f "${TMP_FILE}"` remain allowed.
+ */
+function hasRmWithUnquotedExpansion(segment: string): boolean {
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  let hasUnquotedBraceOrCmdSub = false;
+  let unquoted = "";
+
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    if (escaped) {
+      escaped = false;
+      if (quote === null) {
+        unquoted += ch;
+      }
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "$" && (segment[i + 1] === "{" || segment[i + 1] === "(")) {
+      hasUnquotedBraceOrCmdSub = true;
+    }
+    unquoted += ch;
+  }
+
+  const hasGluedRmVar = /\brm\$[A-Za-z_@*#?!-]/.test(unquoted);
+  if (!hasUnquotedBraceOrCmdSub && !hasGluedRmVar) {
+    return false;
+  }
+
+  if (/\brm\b/.test(unquoted)) {
+    return true;
+  }
+
+  // Also catch quoted-verb obfuscation like `r"m"${u:- }-rf /` at command position
+  const firstWordMatch = /^\s*(?:[A-Za-z_][A-Za-z0-9_]*=[^\s]*\s+)*([^\s$]+)/.exec(segment);
+  if (firstWordMatch) {
+    const deobfVerb = firstWordMatch[1]!
+      .replace(/['"]/g, "")
+      .replace(/\\([A-Za-z-])/g, "$1");
+    if (/(?:^|\/)rm$/.test(deobfVerb)) {
+      return true;
+    }
+  }
+
   return false;
 }
 
@@ -730,6 +820,12 @@ function scanNormalizedTextForL2(
       if (hasIfsObfuscatedHighRiskCommand(trimmedSeg)) {
         return {
           matchedRule: "ifs_obfuscated_high_risk_cmd",
+          matchedSnippet: formatMatchedSnippet(trimmedSeg),
+        };
+      }
+      if (hasRmWithUnquotedExpansion(trimmedSeg)) {
+        return {
+          matchedRule: "rm_unquoted_expansion",
           matchedSnippet: formatMatchedSnippet(trimmedSeg),
         };
       }
