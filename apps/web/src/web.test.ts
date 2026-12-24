@@ -2,7 +2,14 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DiffFile } from "@git-diff-view/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+vi.hoisted(() => {
+  // `@xterm/addon-fit` UMD bundle references `self` at module evaluation time (browser global missing in Node Vitest).
+  if (typeof globalThis.self === "undefined") {
+    (globalThis as unknown as Record<string, unknown>).self = globalThis;
+  }
+});
 import {
   authenticateHubSession,
   classifyWorktreeHealth,
@@ -69,18 +76,26 @@ import {
   parseMaxDelegationDepth,
   parseTokenBudgetPerRoot,
 } from "./views/BotHubView.js";
+import {
+  hashToRoute,
+  nextWsReconnectDelayMs,
+  routeToHash,
+  WS_BACKOFF_BASE_MS,
+  WS_BACKOFF_MAX_MS,
+  type MainRoute,
+} from "./App.js";
 
 describe("@nous/web cockpit utilities", () => {
   it("compares SemVer release tags accurately for updater notifications", () => {
-    expect(WEB_APP_VERSION).toBe("0.7.1");
-    expect(isNewerSemver("v0.7.2", "0.7.1")).toBe(true);
-    expect(isNewerSemver("0.8.0", "0.7.1")).toBe(true);
+    expect(WEB_APP_VERSION).toBe("0.7.2");
+    expect(isNewerSemver("v0.7.3", "0.7.2")).toBe(true);
+    expect(isNewerSemver("0.8.0", "0.7.2")).toBe(true);
     expect(isNewerSemver("1.0.0", "0.9.9")).toBe(true);
-    expect(isNewerSemver("v0.7.1", "0.7.1")).toBe(false);
-    expect(isNewerSemver("0.7.0", "0.7.1")).toBe(false);
-    expect(isNewerSemver("0.7.1", "0.7.1-rc.1")).toBe(true);
-    expect(isNewerSemver("0.7.1-rc.1", "0.7.1")).toBe(false);
-    expect(isNewerSemver("not-a-version", "0.7.1")).toBe(false);
+    expect(isNewerSemver("v0.7.2", "0.7.2")).toBe(false);
+    expect(isNewerSemver("0.7.1", "0.7.2")).toBe(false);
+    expect(isNewerSemver("0.7.2", "0.7.2-rc.1")).toBe(true);
+    expect(isNewerSemver("0.7.2-rc.1", "0.7.2")).toBe(false);
+    expect(isNewerSemver("not-a-version", "0.7.2")).toBe(false);
   });
 
   it("PR #15 P2-3: coalesces burst WS durable refreshes via createDebouncedScheduler", async () => {
@@ -1456,6 +1471,164 @@ describe("@nous/web cockpit utilities", () => {
       fromRef: "refs/agentos/checkpoints/s1/turn/1",
       toRef: "refs/agentos/checkpoints/s1/turn/2",
     });
+  });
+
+  // =========================================================================
+  // v0.7.2 Wave 4 App Integration & Hardening Regression Tests
+  // =========================================================================
+
+  it("v0.7.2 PR-B-2 / PR-C-1: routeToHash and hashToRoute round-trip all cockpit routes and reject invalid hashes", () => {
+    const cases: Array<{ route: MainRoute; hash: string }> = [
+      { route: { kind: "inbox" }, hash: "#/needs-you" },
+      { route: { kind: "workstreams" }, hash: "#/workstreams" },
+      { route: { kind: "workstream", workstreamId: "ws_alpha_1" }, hash: "#/workstreams/ws_alpha_1" },
+      {
+        route: { kind: "workstream", workstreamId: "ws/with spaces & 需求" },
+        hash: "#/workstreams/ws%2Fwith%20spaces%20%26%20%E9%9C%80%E6%B1%82",
+      },
+      { route: { kind: "session", sessionId: "sess_12345" }, hash: "#/session/sess_12345" },
+      { route: { kind: "bot", botId: "bot_dev" }, hash: "#/bot/bot_dev" },
+      { route: { kind: "bot", botId: "bot_dev", subTab: "knowledge" }, hash: "#/bot/bot_dev?tab=knowledge" },
+      { route: { kind: "bot", botId: "bot_dev", subTab: "cron" }, hash: "#/bot/bot_dev?tab=cron" },
+      { route: { kind: "bot", botId: "bot_dev", subTab: "settings" }, hash: "#/bot/bot_dev?tab=settings" },
+      { route: { kind: "project", projectId: "proj_main" }, hash: "#/project/proj_main" },
+      { route: { kind: "nodes" }, hash: "#/nodes" },
+      { route: { kind: "browser" }, hash: "#/browser" },
+      { route: { kind: "observatory" }, hash: "#/observatory" },
+      { route: { kind: "settings" }, hash: "#/settings" },
+    ];
+
+    for (const { route, hash } of cases) {
+      expect(routeToHash(route)).toBe(hash);
+      expect(hashToRoute(hash)).toEqual(route);
+    }
+
+    // Default bot chats subTab serializes concisely without redundant query param
+    expect(routeToHash({ kind: "bot", botId: "bot_dev", subTab: "chats" })).toBe("#/bot/bot_dev");
+    // Tolerates trailing slashes & legacy #/inbox alias
+    expect(hashToRoute("#/nodes/")).toEqual({ kind: "nodes" });
+    expect(hashToRoute("#/workstreams/")).toEqual({ kind: "workstreams" });
+    expect(hashToRoute("#/inbox")).toEqual({ kind: "inbox" });
+    // Ignores unknown bot subTab query safely
+    expect(hashToRoute("#/bot/bot_dev?tab=unknown")).toEqual({ kind: "bot", botId: "bot_dev" });
+
+    // Rejects empty, unknown, missing-id, or malformed percent-encoded hashes
+    expect(hashToRoute("")).toBeNull();
+    expect(hashToRoute("#")).toBeNull();
+    expect(hashToRoute("#/")).toBeNull();
+    expect(hashToRoute("#/unknown")).toBeNull();
+    expect(hashToRoute("#/session/")).toBeNull();
+    expect(hashToRoute("#/bot/")).toBeNull();
+    expect(hashToRoute("#/project/")).toBeNull();
+    expect(hashToRoute("#/session/%E0%A4%A")).toBeNull();
+    expect(hashToRoute("#/a/b/c")).toBeNull();
+    expect(hashToRoute("plain-string")).toBeNull();
+  });
+
+  it("v0.7.2 PR-A-P0-8: nextWsReconnectDelayMs enforces capped exponential backoff (1s -> 2s -> 4s -> 8s -> 15s)", () => {
+    expect(WS_BACKOFF_BASE_MS).toBe(1000);
+    expect(WS_BACKOFF_MAX_MS).toBe(15000);
+    expect(nextWsReconnectDelayMs(0)).toBe(1000);
+    expect(nextWsReconnectDelayMs(1)).toBe(2000);
+    expect(nextWsReconnectDelayMs(2)).toBe(4000);
+    expect(nextWsReconnectDelayMs(3)).toBe(8000);
+    expect(nextWsReconnectDelayMs(4)).toBe(15000);
+    expect(nextWsReconnectDelayMs(8)).toBe(15000);
+    // Negative / non-finite attempts clamp safely to base delay
+    expect(nextWsReconnectDelayMs(-3)).toBe(1000);
+    expect(nextWsReconnectDelayMs(Number.NaN)).toBe(1000);
+  });
+
+  it("v0.7.2 PR-A-P0-6 / PR-C-7: enforces ZERO hardcoded 钥匙串, ZERO hardcoded data-tauri-drag-region=\"\", and macDragRegionProps adoption across apps/web/src", () => {
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const walk = (dir: string): string[] => {
+      const files: string[] = [];
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          files.push(...walk(full));
+        } else if (/\.(?:ts|tsx)$/.test(entry.name) && !entry.name.endsWith(".test.ts")) {
+          files.push(full);
+        }
+      }
+      return files;
+    };
+
+    const hardcodedKeychainViolations: string[] = [];
+    const hardcodedDragRegionViolations: string[] = [];
+    const nativeDialogViolations: string[] = [];
+    const nativeDialogRe = /\bwindow\.(?:confirm|alert|prompt)\s*\(/;
+    const hardcodedDragAttrRe = /data-tauri-drag-region\s*=\s*(?:""|\{)/;
+
+    for (const file of walk(srcRoot)) {
+      const rel = file.slice(srcRoot.length + 1).replace(/\\/g, "/");
+      const raw = readFileSync(file, "utf8");
+      const stripped = raw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+
+      if (nativeDialogRe.test(stripped)) {
+        nativeDialogViolations.push(rel);
+      }
+      if (rel !== "lib/platform.ts" && stripped.includes("钥匙串")) {
+        hardcodedKeychainViolations.push(rel);
+      }
+      if (rel !== "lib/platform.ts" && hardcodedDragAttrRe.test(stripped)) {
+        hardcodedDragRegionViolations.push(rel);
+      }
+    }
+
+    expect(nativeDialogViolations).toEqual([]);
+    expect(hardcodedKeychainViolations).toEqual([]);
+    expect(hardcodedDragRegionViolations).toEqual([]);
+
+    // Verify App.tsx wires macDragRegionProps, credentialStoreName, setWindowThemeChrome, confirmAppQuit,
+    // PanelRight (collapsed rail inspector icon), WorkstreamListView, rollover folding, and plan badges
+    const appSrc = readFileSync(join(srcRoot, "App.tsx"), "utf8");
+    expect(appSrc).toContain("macDragRegionProps(isMacOverlay)");
+    expect(appSrc).toContain("credentialStoreName()");
+    expect(appSrc).toContain("setWindowThemeChrome(");
+    expect(appSrc).toContain("confirmAppQuit()");
+    expect(appSrc).toContain("<WorkstreamListView");
+    expect(appSrc).toContain("<PanelRight");
+    expect(appSrc).toContain("foldRolloverChains(");
+    expect(appSrc).toContain("getSessionStatusMeta(");
+    expect(appSrc).toContain("summarizeSessionPlan(");
+    expect(appSrc).toContain("nous-sidebar-scroll-fade");
+  });
+
+  it("v0.7.2 architecture invariants: InlineVisualCard sandbox/CSP, BrowserTakeoverView strict real-ack, and zero MEMORY.md views", () => {
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+
+    // 1. InlineVisualCard strictly uses sandbox={INLINE_VISUAL_SANDBOX} ("allow-scripts", NEVER "allow-same-origin") on every <iframe>
+    const visualCardSrc = readFileSync(join(srcRoot, "components", "InlineVisualCard.tsx"), "utf8");
+    const visualCardCode = visualCardSrc.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+    const iframeTags = visualCardCode.match(/<iframe\b[\s\S]*?\/>/g) ?? [];
+    expect(iframeTags.length).toBeGreaterThanOrEqual(2);
+    for (const tag of iframeTags) {
+      expect(tag).toContain("sandbox={INLINE_VISUAL_SANDBOX}");
+      expect(tag).not.toContain("allow-same-origin");
+    }
+    expect(visualCardCode).not.toMatch(/sandbox\s*=\s*["'][^"']*allow-same-origin/i);
+    expect(INLINE_VISUAL_SANDBOX).toBe("allow-scripts");
+    expect(INLINE_VISUAL_CSP).toBe(
+      "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;",
+    );
+
+    // 2. BrowserTakeoverView sends real ack ONLY after drawImage() completes, releases leases with keepalive, and wires onMouseMove
+    const browserSrc = readFileSync(join(srcRoot, "views", "BrowserTakeoverView.tsx"), "utf8");
+    const drawIdx = browserSrc.indexOf("drawImage(");
+    const ackIdx = browserSrc.indexOf('type: "ack"');
+    expect(drawIdx).toBeGreaterThan(-1);
+    expect(ackIdx).toBeGreaterThan(drawIdx);
+    // Ensure there is strictly one ack send site (inside img.onload after drawImage) — no fabricated synthetic acks!
+    expect(browserSrc.match(/type:\s*["']ack["']/g)).toHaveLength(1);
+    expect(browserSrc).toContain("keepalive: true");
+    expect(browserSrc).toContain("onMouseMove=");
+
+    // 3. Zero MEMORY.md editor views in BotHubView / BotKnowledgeEditor
+    const botHubSrc = readFileSync(join(srcRoot, "views", "BotHubView.tsx"), "utf8");
+    const knowledgeEditorSrc = readFileSync(join(srcRoot, "components", "BotKnowledgeEditor.tsx"), "utf8");
+    expect(botHubSrc).not.toContain("MEMORY.md");
+    expect(knowledgeEditorSrc).not.toContain("MEMORY.md");
   });
 });
 

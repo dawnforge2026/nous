@@ -46,6 +46,8 @@ export const NodeRegisterParamsSchema = z.object({
   challengeSignature: z.string().min(1),
   /** Pairing/enrollment token required for unknown nodes enrolling against a non-loopback Hub. */
   enrollToken: z.string().min(1).optional(),
+  /** Optional NodeAgent package version string (e.g. "0.7.2"). */
+  agentVersion: z.string().min(1).max(64).optional(),
 });
 export type NodeRegisterParams = z.infer<typeof NodeRegisterParamsSchema>;
 
@@ -54,6 +56,7 @@ export const NodeHeartbeatParamsSchema = z.object({
   timestamp: z.number().int().positive(),
   cpuLoadPct: z.number().min(0).max(100).optional(),
   memoryUsedMb: z.number().nonnegative().optional(),
+  agentVersion: z.string().min(1).max(64).optional(),
   activeRuns: z.array(ActiveRunReportSchema).default([]),
 });
 export type NodeHeartbeatParams = z.infer<typeof NodeHeartbeatParamsSchema>;
@@ -212,6 +215,20 @@ export const GitDiscoverReposParamsSchema = z.object({
 });
 export type GitDiscoverReposParams = z.infer<typeof GitDiscoverReposParamsSchema>;
 
+export const RepoListFilesParamsSchema = z.object({
+  repoRoot: z.string().min(1),
+  relPath: z.string().default(""),
+  maxEntries: z.number().int().positive().max(2000).optional(),
+});
+export type RepoListFilesParams = z.infer<typeof RepoListFilesParamsSchema>;
+
+export const RepoReadFileParamsSchema = z.object({
+  repoRoot: z.string().min(1),
+  relPath: z.string().min(1),
+  maxBytes: z.number().int().positive().max(2 * 1024 * 1024).optional(),
+});
+export type RepoReadFileParams = z.infer<typeof RepoReadFileParamsSchema>;
+
 export const PtyRunParamsSchema = z.object({
   name: z.string().min(1),
   cwd: z.string().optional(),
@@ -296,6 +313,8 @@ export const RpcMethodSchemas = {
   "worktree.diff": WorktreeDiffParamsSchema,
   "worktree.restore": WorktreeRestoreParamsSchema,
   "git.discover_repos": GitDiscoverReposParamsSchema,
+  "repo.list_files": RepoListFilesParamsSchema,
+  "repo.read_file": RepoReadFileParamsSchema,
   "pty.run": PtyRunParamsSchema,
   "pty.read": PtyReadParamsSchema,
   "pty.write": PtyWriteParamsSchema,

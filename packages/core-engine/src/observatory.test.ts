@@ -218,4 +218,130 @@ describe("@nous/core-engine Native Observatory", () => {
 
     coreDb.close();
   });
+
+  it("v0.7.2 [PR-C-6]: filters Observatory by rangeHours and botId, collapses raw file paths into canonical buckets, and exposes node telemetry", () => {
+    const coreDb = new CoreDatabase(":memory:");
+    const orch = new CoreOrchestrator(coreDb, new CoreEventBus());
+
+    orch.upsertNode({
+      id: "node-obs-v072",
+      name: "Telemetry Node",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pk-v072",
+      capabilities: { acpProviders: ["codex-acp"], herdrCore: true, agentBrowser: false, osSandbox: "none", cow: "none" },
+      allowedRoots: [],
+      status: "online",
+      agentVersion: "0.7.2",
+    });
+    orch.recordNodeHeartbeat("node-obs-v072", { cpuLoadPct: 33.2, memoryUsedMb: 2048, agentVersion: "0.7.2" });
+
+    const botA = orch.createBot({
+      name: "bot-alpha",
+      defaultNodeId: "node-obs-v072",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      homeDir: "/tmp",
+    });
+    const botB = orch.createBot({
+      name: "bot-beta",
+      defaultNodeId: "node-obs-v072",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      homeDir: "/tmp",
+    });
+
+    const sessA = orch.createSession({ botId: botA.id });
+    const sessB = orch.createSession({ botId: botB.id });
+
+    const tA = orch.submitTurn({ callerId: "test", requestId: "obs-f-a", sessionId: sessA.id, userPrompt: "Alpha" });
+    const tB = orch.submitTurn({ callerId: "test", requestId: "obs-f-b", sessionId: sessB.id, userPrompt: "Beta" });
+
+    // Bot A runs noisy file/path/terminal tools + usage
+    const noisyTools = [
+      { id: "n1", name: "File /workspace/repo/src/index.ts", dur: 40 },
+      { id: "n2", name: "src/components/App.tsx", dur: 60 },
+      { id: "n3", name: "Terminal: pnpm test", dur: 250 },
+      { id: "n4", name: "View /workspace/repo/README.md", dur: 20 },
+      { id: "n5", name: "Glob **/*.ts", dur: 35 },
+    ];
+    for (const s of noisyTools) {
+      orch.ingestTurnEvent({
+        sessionId: sessA.id,
+        runId: tA.runId,
+        generation: tA.generation,
+        event: { type: "tool_start", callId: s.id, name: s.name, input: {} },
+      });
+      orch.ingestTurnEvent({
+        sessionId: sessA.id,
+        runId: tA.runId,
+        generation: tA.generation,
+        event: { type: "tool_end", callId: s.id, output: "ok", isError: false, durationMs: s.dur },
+      });
+    }
+    orch.ingestTurnEvent({
+      sessionId: sessA.id,
+      runId: tA.runId,
+      generation: tA.generation,
+      event: { type: "usage", inputTokens: 12_000, cachedTokens: 6_000, outputTokens: 500 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sessA.id,
+      runId: tA.runId,
+      generation: tA.generation,
+      event: { type: "done", finalText: "Alpha done" },
+    });
+
+    // Bot B runs a tool + usage backdated 10 days ago (outside 24h & 7d, inside 30d)
+    orch.ingestTurnEvent({
+      sessionId: sessB.id,
+      runId: tB.runId,
+      generation: tB.generation,
+      event: { type: "usage", inputTokens: 50_000, cachedTokens: 40_000, outputTokens: 1_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sessB.id,
+      runId: tB.runId,
+      generation: tB.generation,
+      event: { type: "done", finalText: "Beta done" },
+    });
+
+    const now = Date.now();
+    const tenDaysAgo = now - 10 * 24 * 3_600_000;
+    coreDb.db.prepare("UPDATE sessions SET updated_at = ?, created_at = ? WHERE id = ?").run(tenDaysAgo, tenDaysAgo, sessB.id);
+    coreDb.db.prepare("UPDATE session_events SET created_at = ? WHERE session_id = ?").run(tenDaysAgo, sessB.id);
+    coreDb.db.prepare("UPDATE jobs SET created_at = ? WHERE session_id = ?").run(tenDaysAgo, sessB.id);
+
+    // 24h range excludes Bot B (10 days old), includes Bot A
+    const obs24h = orch.getObservatoryStats({ rangeHours: 24, now });
+    expect(obs24h.filters?.rangeHours).toBe(24);
+    expect(obs24h.tokens.totalInput).toBe(12_000);
+    expect(obs24h.sessions.total).toBe(1);
+    expect(obs24h.nodes[0]).toMatchObject({
+      id: "node-obs-v072",
+      cpuLoadPct: 33.2,
+      memoryUsedMb: 2048,
+      agentVersion: "0.7.2",
+    });
+
+    // Canonical buckets collapsed raw paths cleanly
+    const byName = new Map(obs24h.toolStats.map((t) => [t.toolName, t]));
+    expect(byName.get("File")).toMatchObject({ category: "File", calls: 2, avgDurationMs: 50 });
+    expect(byName.get("Shell")).toMatchObject({ category: "Shell", calls: 1 });
+    expect(byName.get("Read File")).toMatchObject({ category: "File", calls: 1 });
+    expect(byName.get("Search")).toMatchObject({ category: "Search", calls: 1 });
+
+    // 30d range includes both Bot A and Bot B
+    const obs30d = orch.getObservatoryOverview({ rangeHours: 720, now });
+    expect(obs30d.tokens.totalInput).toBe(62_000);
+    expect(obs30d.sessions.total).toBe(2);
+
+    // Bot filter isolates Bot B specifically
+    const obsBotB = orch.getObservatoryOverview({ rangeHours: 720, botId: botB.id, now });
+    expect(obsBotB.filters?.botId).toBe(botB.id);
+    expect(obsBotB.tokens.totalInput).toBe(50_000);
+    expect(obsBotB.sessions.total).toBe(1);
+
+    coreDb.close();
+  });
 });

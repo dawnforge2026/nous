@@ -1,4 +1,19 @@
 import type { DurableEventRecord, SessionSummary, UploadedArtifactRef } from "./api.js";
+export {
+  extractQuickReplyOptions,
+  foldRolloverChains,
+  formatDurationHuman,
+  formatRelativeTime,
+  getSessionStatusMeta,
+  sanitizeSessionTitle,
+  SESSION_STATUS_META,
+  stripMarkdownSummary,
+  type ExtractedQuickReplyOptions,
+  type FoldedSessionChain,
+  type RolloverChainableSession,
+  type SessionStatusMeta,
+  type SessionStatusValue,
+} from "./rollover-chains.js";
 
 /**
  * Stabilizes incomplete Markdown during live token streaming by closing an unbalanced
@@ -305,6 +320,7 @@ export interface TurnUsageSummary {
   inputTokens: number;
   cachedTokens: number;
   outputTokens: number;
+  peakContextTokens?: number;
 }
 
 export interface TurnApprovalItem {
@@ -312,6 +328,8 @@ export interface TurnApprovalItem {
   toolName: string;
   summary: string;
   commandPreview?: string;
+  matchedRule?: string;
+  matchedSnippet?: string;
   level: string;
   resolvedDecision?: string;
   cancelled?: boolean;
@@ -789,6 +807,10 @@ export function buildConversationTimeline(
           toolName: String(p.toolName ?? "execute"),
           summary: String(p.summary ?? ""),
           ...(typeof p.commandPreview === "string" ? { commandPreview: p.commandPreview } : {}),
+          ...(typeof p.matchedRule === "string" && p.matchedRule.trim() ? { matchedRule: p.matchedRule.trim() } : {}),
+          ...(typeof p.matchedSnippet === "string" && p.matchedSnippet.trim()
+            ? { matchedSnippet: p.matchedSnippet.trim() }
+            : {}),
           level: String(p.level ?? "L2"),
           resolvedDecision: resolvedApprovals.get(approvalId),
           createdAt: evt.createdAt,
@@ -831,6 +853,9 @@ export function buildConversationTimeline(
           inputTokens: Number(p.inputTokens ?? 0),
           cachedTokens: Number(p.cachedTokens ?? 0),
           outputTokens: Number(p.outputTokens ?? 0),
+          ...(typeof p.peakContextTokens === "number" && Number.isFinite(p.peakContextTokens)
+            ? { peakContextTokens: p.peakContextTokens }
+            : {}),
         };
         break;
       }

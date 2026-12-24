@@ -448,26 +448,88 @@ describe("v0.7.0 E2E: Multi-Bot Workstream Lifecycle (Hub + NodeAgent + Real Git
     expect(unboundState.systemPrompt).not.toContain("## Active Workstream Context");
     expect(unboundState.systemPrompt).not.toContain("Cross-Platform Checkout Redesign");
 
-    // Specialist `frontend-dev` calling `nous_workstream_update_brief` / `write_doc` -> REJECTED by single-writer guard
-    const feDeniedTurn = await runTurnAndWait(
+    // [v0.7.2 PR-B-2] Multi-Bot Workstream Doc Collaboration:
+    // - `brief_md` STILL enforces strict single-writer (`WORKSTREAM_SINGLE_WRITER_VIOLATION`) for non-coordinator bots
+    // - Participating L1 bot (`frontend-dev`) CANNOT overwrite coordinator's `api-contract` (`DOC_OWNED_BY_ANOTHER_BOT`),
+    //   CAN create & update its own doc (`authorBotId = frontendDevBot.id`)
+    // - Different non-coordinator L1 bot (`mobile-dev`) CANNOT overwrite `frontend-dev`'s doc (`DOC_OWNED_BY_ANOTHER_BOT`)
+    // - Coordinator bot CAN still update `frontend-dev`'s doc
+    const feCollabTurn = await runTurnAndWait(
       frontendReviewSess.id,
       [
         mcpCallDirective("nous_workstream_update_brief", {
           briefMd: "Specialist unauthorized overwrite attempt",
         }),
         mcpCallDirective("nous_workstream_write_doc", {
-          slug: "rogue-doc",
-          title: "Rogue",
-          contentMd: "Should fail",
+          slug: "api-contract",
+          title: "Hijacked API Contract",
+          contentMd: "Should fail because coordinator owns api-contract",
+        }),
+        mcpCallDirective("nous_workstream_write_doc", {
+          slug: "frontend-notes",
+          title: "Frontend Implementation Notes",
+          contentMd: "Initial web checkout notes authored by frontend-dev.",
+        }),
+        mcpCallDirective("nous_workstream_write_doc", {
+          slug: "frontend-notes",
+          title: "Frontend Implementation Notes v2",
+          contentMd: "Updated web checkout notes by author frontend-dev.",
         }),
       ].join("\n"),
     );
-    const feDeniedMcp = parseMcpOutputs(feDeniedTurn.finalText);
-    expect(feDeniedMcp).toHaveLength(2);
-    expect(feDeniedMcp[0]?.status).toBe("ERR");
-    expect(feDeniedMcp[0]?.rawText).toContain("WORKSTREAM_SINGLE_WRITER_VIOLATION");
-    expect(feDeniedMcp[1]?.status).toBe("ERR");
-    expect(feDeniedMcp[1]?.rawText).toContain("WORKSTREAM_SINGLE_WRITER_VIOLATION");
+    const feCollabMcp = parseMcpOutputs(feCollabTurn.finalText);
+    expect(feCollabMcp).toHaveLength(4);
+    expect(feCollabMcp[0]?.status).toBe("ERR");
+    expect(feCollabMcp[0]?.rawText).toContain("WORKSTREAM_SINGLE_WRITER_VIOLATION");
+    expect(feCollabMcp[1]?.status).toBe("ERR");
+    expect(feCollabMcp[1]?.rawText).toContain("DOC_OWNED_BY_ANOTHER_BOT");
+    expect(feCollabMcp[2]?.status).toBe("OK");
+    expect((feCollabMcp[2]?.data as { doc: { authorBotId: string } }).doc.authorBotId).toBe(
+      frontendDevBot.id,
+    );
+    expect(feCollabMcp[3]?.status).toBe("OK");
+    expect((feCollabMcp[3]?.data as { doc: { authorBotId: string } }).doc.authorBotId).toBe(
+      frontendDevBot.id,
+    );
+    expect(hub.orchestrator.getWorkstreamDoc(ws.id, "frontend-notes")?.contentMd).toContain(
+      "Updated web checkout notes by author frontend-dev.",
+    );
+
+    const mobileReviewSess = await createWsSession({
+      botId: mobileDevBot.id,
+      stageTag: "mobile-review",
+      contextMode: "minimal",
+    });
+    const mobileClobberTurn = await runTurnAndWait(
+      mobileReviewSess.id,
+      mcpCallDirective("nous_workstream_write_doc", {
+        slug: "frontend-notes",
+        title: "Unauthorized Mobile Overwrite",
+        contentMd: "Should fail with DOC_OWNED_BY_ANOTHER_BOT",
+      }),
+    );
+    const mobileClobberMcp = parseMcpOutputs(mobileClobberTurn.finalText);
+    expect(mobileClobberMcp).toHaveLength(1);
+    expect(mobileClobberMcp[0]?.status).toBe("ERR");
+    expect(mobileClobberMcp[0]?.rawText).toContain("DOC_OWNED_BY_ANOTHER_BOT");
+    expect(hub.orchestrator.getWorkstreamDoc(ws.id, "frontend-notes")?.contentMd).toContain(
+      "Updated web checkout notes by author frontend-dev.",
+    );
+
+    const coordOverrideTurn = await runTurnAndWait(
+      coordSess.id,
+      mcpCallDirective("nous_workstream_write_doc", {
+        slug: "frontend-notes",
+        title: "Frontend Implementation Notes (Reviewed)",
+        contentMd: "Coordinator-reviewed web checkout notes.",
+      }),
+    );
+    const coordOverrideMcp = parseMcpOutputs(coordOverrideTurn.finalText);
+    expect(coordOverrideMcp).toHaveLength(1);
+    expect(coordOverrideMcp[0]?.status).toBe("OK");
+    expect(hub.orchestrator.getWorkstreamDoc(ws.id, "frontend-notes")?.contentMd).toContain(
+      "Coordinator-reviewed web checkout notes.",
+    );
 
     // `backend-ro` (L0) CAN call L0 read tools, HARD-BLOCKED on L1 write tools and shell execution (even with bypass)
     const roMcpTurn = await runTurnAndWait(

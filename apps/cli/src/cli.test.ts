@@ -493,7 +493,7 @@ describe("@nous/cli", () => {
     expect(execFlags).toContain("--sandbox");
     expect(execFlags).toContain("--no-sandbox");
 
-    expect(CLI_VERSION).toBe("0.7.1");
+    expect(CLI_VERSION).toBe("0.7.2");
     expect(CLI_SKILLS_MANUAL).toContain("nous bots update");
     expect(CLI_SKILLS_MANUAL).toContain("--timezone <IANA>");
     expect(CLI_SKILLS_MANUAL).toContain("--tail <n>");
@@ -1305,5 +1305,223 @@ describe("@nous/cli", () => {
       await started.hub.stop();
     }
   }, 20_000);
+
+  it("supports v0.7.2 CLI commands (nodes delete, workstreams phase/bind/generate-closure, observatory filters, jobs dismiss, approvals list, session get/before-seq) and skills docs parity", async () => {
+    const HOST_PLATFORM =
+      process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
+    const baseDir = join(tmpdir(), `nous-cli-v072-${Date.now()}`);
+    dirs.push(baseDir);
+
+    const started = await startHubRuntime({
+      dbPath: join(baseDir, "hub.sqlite"),
+      port: 0,
+    });
+
+    const runCliJson = async <T = unknown>(args: string[]): Promise<T> => {
+      const cli = buildCli();
+      cli.exitOverride();
+      const captured: string[] = [];
+      const logSpy = vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+        captured.push(String(msg ?? ""));
+      });
+      try {
+        await cli.parseAsync([
+          "node",
+          "nous",
+          "--hub",
+          started.info.baseUrl,
+          "--token",
+          started.hub.apiToken,
+          "--json",
+          ...args,
+        ]);
+      } finally {
+        logSpy.mockRestore();
+      }
+      return JSON.parse(captured.join("\n")) as T;
+    };
+
+    try {
+      expect(CLI_VERSION).toBe("0.7.2");
+      expect(CLI_SKILLS_MANUAL).toContain("nous nodes delete");
+      expect(CLI_SKILLS_MANUAL).toContain("nous workstreams bind");
+      expect(CLI_SKILLS_MANUAL).toContain("nous observatory [--range 24h|7d|30d]");
+      const opsRef = readBundledSkill("nous/ops");
+      expect(opsRef?.markdown).toContain("nous nodes delete");
+      expect(opsRef?.markdown).toContain("nous workstreams bind");
+      expect(opsRef?.markdown).toContain("nous observatory --range 7d");
+
+      started.hub.orchestrator.upsertNode({
+        id: "node-v072-main",
+        name: "Main Node",
+        platform: HOST_PLATFORM,
+        arch: process.arch === "arm64" ? "arm64" : "x64",
+        publicKey: "pub-main",
+        capabilities: {
+          acpProviders: ["codex-acp"],
+          herdrCore: false,
+          agentBrowser: false,
+          osSandbox: "none",
+          cow: "none",
+        },
+        allowedRoots: [baseDir],
+        status: "online",
+      });
+      started.hub.orchestrator.upsertNode({
+        id: "node-v072-stale",
+        name: "Stale Offline Node",
+        platform: HOST_PLATFORM,
+        arch: "x64",
+        publicKey: "pub-stale",
+        capabilities: {
+          acpProviders: [],
+          herdrCore: false,
+          agentBrowser: false,
+          osSandbox: "none",
+          cow: "none",
+        },
+        allowedRoots: [baseDir],
+        status: "offline",
+      });
+
+      const bot = started.hub.orchestrator.createBot({
+        name: "cli-lead-bot",
+        defaultNodeId: "node-v072-main",
+        defaultProvider: "codex-acp",
+        defaultModel: "gpt-5.4",
+        homeDir: baseDir,
+      });
+
+      // 1. Workstreams create/update with --phase, bind --include-subtree, and generate-closure
+      const createdWs = await runCliJson<{
+        workstream: { id: string; phase: string; title: string };
+      }>([
+        "workstreams",
+        "create",
+        "--title",
+        "v0.7.2 CLI Verification",
+        "--phase",
+        "planning",
+        "--coordinator",
+        bot.id,
+        "--brief",
+        "# Goals\n- Verify CLI phase & bind",
+      ]);
+      expect(createdWs.workstream.phase).toBe("planning");
+
+      const updatedWs = await runCliJson<{ workstream: { phase: string } }>([
+        "workstreams",
+        "update",
+        createdWs.workstream.id,
+        "--phase",
+        "verifying",
+      ]);
+      expect(updatedWs.workstream.phase).toBe("verifying");
+
+      const parentSess = started.hub.orchestrator.createSession({ botId: bot.id, title: "Parent" });
+      const childSess = started.hub.orchestrator.createSession({
+        botId: bot.id,
+        parentSessionId: parentSess.id,
+        title: "Child",
+      });
+
+      const bound = await runCliJson<{ workstreamId: string; updatedSessionIds: string[] }>([
+        "workstreams",
+        "bind",
+        createdWs.workstream.id,
+        parentSess.id,
+        "--include-subtree",
+      ]);
+      expect(bound.workstreamId).toBe(createdWs.workstream.id);
+      expect(bound.updatedSessionIds).toContain(parentSess.id);
+      expect(bound.updatedSessionIds).toContain(childSess.id);
+
+      const closure = await runCliJson<{
+        closureSummary: string;
+        suggestedDrafts: unknown[];
+      }>(["workstreams", "generate-closure", createdWs.workstream.id]);
+      expect(closure.closureSummary).toContain("## 最终方案");
+
+      // 2. Session get & before-seq pagination
+      const sessInfo = await runCliJson<{ session: { id: string; latestPlan: unknown } }>([
+        "session",
+        "get",
+        "--session",
+        parentSess.id,
+      ]);
+      expect(sessInfo.session.id).toBe(parentSess.id);
+      expect("latestPlan" in sessInfo.session).toBe(true);
+
+      const evsPage = await runCliJson<{ events: unknown[]; hasMore: boolean }>([
+        "session",
+        "events",
+        "--session",
+        parentSess.id,
+        "--before-seq",
+        "999",
+        "--limit",
+        "10",
+      ]);
+      expect(evsPage.hasMore).toBe(false);
+
+      // 3. Observatory direct & status subcommand with --range and --bot
+      const obsDirect = await runCliJson<{
+        filters?: { rangeHours?: number; botId?: string };
+      }>(["observatory", "--range", "7d", "--bot", bot.id]);
+      expect(obsDirect.filters?.rangeHours).toBe(168);
+      expect(obsDirect.filters?.botId).toBe(bot.id);
+
+      const obsStatus = await runCliJson<{
+        filters?: { rangeHours?: number; botId?: string };
+      }>(["observatory", "status", "--range", "24h", "--bot", bot.id]);
+      expect(obsStatus.filters?.rangeHours).toBe(24);
+      expect(obsStatus.filters?.botId).toBe(bot.id);
+
+      // 4. Approvals list & jobs dismiss-failed
+      const apprList = await runCliJson<{ approvals: unknown[] }>(["approvals", "list"]);
+      expect(Array.isArray(apprList.approvals)).toBe(true);
+
+      const rec = started.hub.orchestrator.submitTurn({
+        callerId: "cli-test",
+        requestId: "cli-fail-1",
+        sessionId: parentSess.id,
+        cwd: baseDir,
+        userPrompt: "fail test",
+      });
+      started.hub.orchestrator.ingestTurnEvent({
+        sessionId: parentSess.id,
+        runId: rec.runId,
+        generation: rec.generation,
+        event: { type: "error", code: "ERR", message: "boom", retryable: false },
+      });
+      const dismissed = await runCliJson<{ ok: boolean; dismissedCount: number }>([
+        "jobs",
+        "dismiss-failed",
+      ]);
+      expect(dismissed.ok).toBe(true);
+      expect(dismissed.dismissedCount).toBe(1);
+
+      // 5. Nodes delete <offlineNodeId> [--force]
+      const staleSess = started.hub.orchestrator.createSession({
+        botId: bot.id,
+        nodeId: "node-v072-stale",
+      });
+      expect(staleSess.nodeId).toBe("node-v072-stale");
+
+      await expect(runCliJson(["nodes", "delete", "node-v072-stale"])).rejects.toThrow(/NODE_IN_USE/);
+
+      const deletedNode = await runCliJson<{
+        deleted: boolean;
+        nodeId: string;
+        deletedSessionIds: string[];
+      }>(["nodes", "delete", "node-v072-stale", "--force"]);
+      expect(deletedNode.deleted).toBe(true);
+      expect(deletedNode.nodeId).toBe("node-v072-stale");
+      expect(deletedNode.deletedSessionIds).toContain(staleSess.id);
+    } finally {
+      await started.hub.stop();
+    }
+  }, 20_000);
 });
+
 

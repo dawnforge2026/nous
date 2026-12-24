@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,6 +36,12 @@ const MAX_REASONABLE_CHROME_H: f64 = 160.0;
 const WINDOWS_DWM_BORDER_TOLERANCE_LOGICAL: f64 = 10.0;
 pub const MAX_DROPPED_FILE_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB
 const MAX_TRACKED_DROPPED_PATHS: usize = 256;
+pub const INLINE_VISUAL_MAX_ENTRIES: usize = 128;
+pub const INLINE_VISUAL_MAX_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+pub const INLINE_VISUAL_CSP: &str =
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;";
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+pub const DWMWA_CAPTION_COLOR: u32 = 35;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -168,12 +174,286 @@ impl DroppedFileAllowlist {
     }
 }
 
+#[derive(Default)]
+struct InlineVisualInner {
+    entries: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+/// Thread-safe bounded LRU store backing the isolated `nous-visual` custom URI scheme protocol.
+/// Prevents `InlineVisualCard` iframes from inheriting the parent window's `script-src 'self'`
+/// while enforcing a strict zero-network CSP on every served HTML response.
+pub struct InlineVisualStore {
+    max_entries: usize,
+    inner: Mutex<InlineVisualInner>,
+}
+
+impl Default for InlineVisualStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InlineVisualStore {
+    pub fn new() -> Self {
+        Self::with_capacity(INLINE_VISUAL_MAX_ENTRIES)
+    }
+
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            inner: Mutex::new(InlineVisualInner::default()),
+        }
+    }
+
+    pub fn register(&self, html: String) -> Result<String, String> {
+        if html.len() > INLINE_VISUAL_MAX_BYTES {
+            return Err(format!(
+                "Inline visual HTML exceeds 2 MiB limit ({} bytes)",
+                html.len()
+            ));
+        }
+        let token = uuid::Uuid::new_v4().to_string();
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "InlineVisualStore lock poisoned".to_string())?;
+        while guard.order.len() >= self.max_entries {
+            if let Some(evicted) = guard.order.pop_front() {
+                guard.entries.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        guard.entries.insert(token.clone(), html);
+        guard.order.push_back(token.clone());
+        Ok(token)
+    }
+
+    pub fn get(&self, token: &str) -> Option<String> {
+        let mut guard = self.inner.lock().ok()?;
+        let html = guard.entries.get(token)?.clone();
+        if let Some(pos) = guard.order.iter().position(|t| t == token) {
+            if let Some(existing) = guard.order.remove(pos) {
+                guard.order.push_back(existing);
+            }
+        }
+        Some(html)
+    }
+
+    pub fn contains_token(&self, token: &str) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.entries.contains_key(token))
+            .unwrap_or(false)
+    }
+
+    pub fn unregister(&self, token_or_url: &str) -> bool {
+        let Some(token) = extract_inline_visual_token(token_or_url) else {
+            return false;
+        };
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        let removed = guard.entries.remove(&token).is_some();
+        if removed {
+            if let Some(pos) = guard.order.iter().position(|t| t == &token) {
+                guard.order.remove(pos);
+            }
+        }
+        removed
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+fn is_safe_inline_visual_token(token: &str) -> bool {
+    let len = token.len();
+    len > 0
+        && len <= 128
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Extracts a validated inline-visual token from either a bare UUID token, a URI path (`/<token>`),
+/// or a full `nous-visual://localhost/<token>` / `http(s)://nous-visual.localhost/<token>` URL.
+pub fn extract_inline_visual_token(token_or_url: &str) -> Option<String> {
+    let trimmed = token_or_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        let parsed = Url::parse(trimmed).ok()?;
+        let valid_origin = match parsed.scheme() {
+            "nous-visual" => parsed.host_str() == Some("localhost"),
+            "http" | "https" => parsed.host_str() == Some("nous-visual.localhost"),
+            _ => false,
+        };
+        if !valid_origin {
+            return None;
+        }
+        parsed.path().trim_matches('/').to_string()
+    } else {
+        let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+        let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+        no_query.trim_matches('/').to_string()
+    };
+
+    if candidate.contains('/') || !is_safe_inline_visual_token(&candidate) {
+        return None;
+    }
+    Some(candidate)
+}
+
+pub fn format_inline_visual_url_for_os(token: &str, is_windows: bool) -> String {
+    if is_windows {
+        format!("http://nous-visual.localhost/{}", token)
+    } else {
+        format!("nous-visual://localhost/{}", token)
+    }
+}
+
+pub fn format_inline_visual_url(token: &str) -> String {
+    format_inline_visual_url_for_os(token, cfg!(target_os = "windows"))
+}
+
+pub fn build_inline_visual_http_response(
+    store: Option<&InlineVisualStore>,
+    request: &tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    let method = request.method();
+    if method != tauri::http::Method::GET && method != tauri::http::Method::HEAD {
+        return tauri::http::Response::builder()
+            .status(tauri::http::StatusCode::METHOD_NOT_ALLOWED)
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Cache-Control", "no-store")
+            .body(b"Method Not Allowed".to_vec())
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+    }
+
+    let is_head = method == tauri::http::Method::HEAD;
+    let html_opt = extract_inline_visual_token(request.uri().path())
+        .and_then(|token| store.and_then(|s| s.get(&token)));
+
+    if let Some(html) = html_opt {
+        let body = if is_head { Vec::new() } else { html.into_bytes() };
+        tauri::http::Response::builder()
+            .status(tauri::http::StatusCode::OK)
+            .header("Content-Type", "text/html; charset=utf-8")
+            .header("Content-Security-Policy", INLINE_VISUAL_CSP)
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Cache-Control", "no-store")
+            .body(body)
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+    } else {
+        let body = if is_head {
+            Vec::new()
+        } else {
+            b"Not Found".to_vec()
+        };
+        tauri::http::Response::builder()
+            .status(tauri::http::StatusCode::NOT_FOUND)
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Cache-Control", "no-store")
+            .body(body)
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+    }
+}
+
+/// Converts an RGB triple into a Win32 `COLORREF` (`0x00BBGGRR`).
+pub const fn rgb_to_win32_colorref(r: u8, g: u8, b: u8) -> u32 {
+    ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
+}
+
+/// Parses a `#RRGGBB` (or `RRGGBB`) hex color into a Win32 `COLORREF` (`0x00BBGGRR`).
+pub fn hex_to_win32_colorref(hex: &str) -> Option<u32> {
+    let trimmed = hex.trim();
+    let clean = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if clean.len() != 6 || !clean.is_ascii() {
+        return None;
+    }
+    let r = u8::from_str_radix(&clean[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&clean[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&clean[4..6], 16).ok()?;
+    Some(rgb_to_win32_colorref(r, g, b))
+}
+
+/// Returns the Nous Win32 caption `COLORREF` for dark (`#0d1117`) or light (`#f8fafc`) chrome.
+pub const fn nous_caption_colorref(dark: bool) -> u32 {
+    if dark {
+        rgb_to_win32_colorref(0x0d, 0x11, 0x17) // 0x0017110D
+    } else {
+        rgb_to_win32_colorref(0xf8, 0xfa, 0xfc) // 0x00FCFAF8
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: *mut std::ffi::c_void,
+        dw_attribute: u32,
+        pv_attribute: *const std::ffi::c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn apply_windows_dwm_theme_chrome(window: &WebviewWindow, dark: bool) -> Result<(), String> {
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+    let raw_hwnd = hwnd.0 as *mut std::ffi::c_void;
+    let dark_flag: i32 = if dark { 1 } else { 0 };
+    let caption_color: u32 = nous_caption_colorref(dark);
+    unsafe {
+        // Attribute 20 (`DWMWA_USE_IMMERSIVE_DARK_MODE`): Windows 10 20H1+ & Windows 11.
+        // Fall back to attribute 19 on older Windows 10 builds if attribute 20 returns failure.
+        let hr_dark = DwmSetWindowAttribute(
+            raw_hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_flag as *const i32).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        if hr_dark != 0 {
+            let _ = DwmSetWindowAttribute(
+                raw_hwnd,
+                19,
+                (&dark_flag as *const i32).cast::<std::ffi::c_void>(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+        // Attribute 35 (`DWMWA_CAPTION_COLOR`): Windows 11+; silently ignored on Windows 10.
+        let _ = DwmSetWindowAttribute(
+            raw_hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&caption_color as *const u32).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+    Ok(())
+}
+
+struct PendingUpdate {
+    endpoint: Option<String>,
+    update: tauri_plugin_updater::Update,
+}
+
 pub struct DesktopState {
     profile: Mutex<String>,
     hub_url: Mutex<String>,
     dropped_files: DroppedFileAllowlist,
+    inline_visuals: InlineVisualStore,
     drag_hover_active: AtomicBool,
-    pending_update: Mutex<Option<tauri_plugin_updater::Update>>,
+    is_quitting: AtomicBool,
+    pending_update: Mutex<Option<PendingUpdate>>,
 }
 
 pub fn infer_mime_type(path: &Path) -> &'static str {
@@ -215,18 +495,41 @@ pub fn is_safe_profile_name(profile: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Strictly allows only `http://` and `https://` URLs with a valid host for external browser opening.
-/// Rejects `file://`, `javascript:`, `data:`, `vbscript:`, `about:`, etc.
+fn is_internal_pseudo_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "tauri.localhost"
+        || lower == "nous-visual.localhost"
+        || lower.ends_with(".tauri.localhost")
+        || lower.ends_with(".nous-visual.localhost")
+}
+
+/// Strictly allows only `http://` and `https://` URLs with a valid external host for external
+/// browser opening. Rejects `file://`, `javascript:`, `data:`, `vbscript:`, `about:`,
+/// `nous-visual:`, and internal Tauri/custom-protocol pseudo-hosts (`*.localhost`).
 pub fn is_allowed_external_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     let Ok(parsed) = Url::parse(trimmed) else {
         return false;
     };
-    matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed
+            .host_str()
+            .is_some_and(|host| !is_internal_pseudo_host(host))
+}
+
+/// Validates a custom updater manifest endpoint URL (`https://` or intranet `http://`).
+pub fn validate_updater_endpoint(raw: &str) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    if !is_allowed_external_url(trimmed) {
+        return Err("Custom updater endpoint must be a valid http(s) URL".to_string());
+    }
+    Url::parse(trimmed).map_err(|e| format!("Invalid updater endpoint: {}", e))
 }
 
 /// Pure origin-allowlist check parameterized by `allow_dev_server` so unit tests can verify both
 /// release (`allow_dev_server = false`) and debug (`allow_dev_server = true`) enforcement.
+/// Explicitly rejects top-level navigation to `nous-visual:` and `nous-visual.localhost`
+/// (inline visuals are strictly iframe sub-resources).
 pub fn is_internal_app_navigation_url_with_dev(url: &Url, allow_dev_server: bool) -> bool {
     if url.scheme() == "about"
         && matches!(url.path(), "blank" | "srcdoc")
@@ -818,11 +1121,17 @@ pub fn build_update_progress_dispatch_js(payload: &Value) -> String {
     )
 }
 
+fn focus_window_and_webview(win: &WebviewWindow) {
+    let _ = win.unminimize();
+    let _ = win.show();
+    let _ = win.set_focus();
+    let webview: &tauri::Webview = win.as_ref();
+    let _ = webview.set_focus();
+}
+
 fn focus_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
+        focus_window_and_webview(&win);
     }
 }
 
@@ -1014,6 +1323,8 @@ fn toggle_main_window(app: AppHandle) -> Result<(), String> {
             let _ = win.unminimize();
             win.show().map_err(|e| e.to_string())?;
             win.set_focus().map_err(|e| e.to_string())?;
+            let webview: &tauri::Webview = win.as_ref();
+            let _ = webview.set_focus();
         }
     }
     Ok(())
@@ -1124,8 +1435,49 @@ fn set_window_theme(app: AppHandle, theme: String) -> Result<(), String> {
     };
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_theme(parsed);
+        #[cfg(target_os = "windows")]
+        if let Some(resolved) = parsed {
+            let _ = apply_windows_dwm_theme_chrome(&win, resolved == Theme::Dark);
+        }
     }
     Ok(())
+}
+
+#[tauri::command]
+fn set_window_theme_chrome(window: WebviewWindow, dark: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        apply_windows_dwm_theme_chrome(&window, dark)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, dark);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn register_inline_visual(
+    state: State<'_, DesktopState>,
+    html: String,
+) -> Result<String, String> {
+    let token = state.inline_visuals.register(html)?;
+    Ok(format_inline_visual_url(&token))
+}
+
+#[tauri::command]
+fn unregister_inline_visual(
+    state: State<'_, DesktopState>,
+    token_or_url: String,
+) -> Result<(), String> {
+    let _ = state.inline_visuals.unregister(&token_or_url);
+    Ok(())
+}
+
+#[tauri::command]
+fn confirm_app_quit(app: AppHandle, state: State<'_, DesktopState>) {
+    state.is_quitting.store(true, Ordering::SeqCst);
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -1205,27 +1557,44 @@ fn read_dropped_file_base64(
     state.dropped_files.read_file_base64(&path)
 }
 
-#[tauri::command]
-async fn check_custom_updater(
+fn resolve_effective_updater_endpoint(endpoint: Option<String>) -> Option<String> {
+    endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var("NOUS_UPDATER_ENDPOINT")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn build_configured_updater(
+    app: &AppHandle,
+    endpoint: Option<&str>,
+    timeout_ms: Option<u64>,
+) -> Result<tauri_plugin_updater::Updater, String> {
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(1_000, 120_000));
+    let mut builder = app.updater_builder().timeout(timeout);
+    if let Some(raw_ep) = endpoint {
+        let parsed = validate_updater_endpoint(raw_ep)?;
+        builder = builder
+            .endpoints(vec![parsed])
+            .map_err(|e| e.to_string())?;
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+async fn check_for_update_impl(
     app: AppHandle,
     state: State<'_, DesktopState>,
     endpoint: Option<String>,
     timeout_ms: Option<u64>,
 ) -> Result<Option<CustomUpdateInfo>, String> {
-    let timeout = Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(1_000, 120_000));
-    let mut builder = app.updater_builder().timeout(timeout);
-
-    if let Some(raw_ep) = endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if !is_allowed_external_url(raw_ep) {
-            return Err("Custom updater endpoint must be a valid http(s) URL".to_string());
-        }
-        let parsed = Url::parse(raw_ep).map_err(|e| format!("Invalid updater endpoint: {}", e))?;
-        builder = builder
-            .endpoints(vec![parsed])
-            .map_err(|e| e.to_string())?;
-    }
-
-    let updater = builder.build().map_err(|e| e.to_string())?;
+    let effective_ep = resolve_effective_updater_endpoint(endpoint);
+    let updater = build_configured_updater(&app, effective_ep.as_deref(), timeout_ms)?;
     let maybe_update = updater.check().await.map_err(|e| e.to_string())?;
 
     if let Some(update) = maybe_update {
@@ -1236,7 +1605,10 @@ async fn check_custom_updater(
             date: update.date.map(|d| d.to_string()),
         };
         if let Ok(mut pending) = state.pending_update.lock() {
-            *pending = Some(update);
+            *pending = Some(PendingUpdate {
+                endpoint: effective_ep,
+                update,
+            });
         }
         Ok(Some(info))
     } else {
@@ -1247,16 +1619,46 @@ async fn check_custom_updater(
     }
 }
 
-#[tauri::command]
-async fn install_pending_update(
+async fn install_update_impl(
     app: AppHandle,
     state: State<'_, DesktopState>,
+    endpoint: Option<String>,
+    timeout_ms: Option<u64>,
 ) -> Result<bool, String> {
-    let maybe_update = state
-        .pending_update
-        .lock()
-        .map_err(|_| "Updater state lock poisoned".to_string())?
-        .take();
+    let explicit_ep = endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref raw_ep) = explicit_ep {
+        let _ = validate_updater_endpoint(raw_ep)?;
+    }
+    let effective_ep = resolve_effective_updater_endpoint(explicit_ep.clone());
+
+    let cached_update = {
+        let mut guard = state
+            .pending_update
+            .lock()
+            .map_err(|_| "Updater state lock poisoned".to_string())?;
+        let matches = guard
+            .as_ref()
+            .is_some_and(|p| explicit_ep.is_none() || p.endpoint == effective_ep);
+        if matches {
+            guard.take().map(|p| p.update)
+        } else {
+            None
+        }
+    };
+
+    let maybe_update = match cached_update {
+        Some(update) => Some(update),
+        None if explicit_ep.is_some() => {
+            let updater = build_configured_updater(&app, effective_ep.as_deref(), timeout_ms)?;
+            updater.check().await.map_err(|e| e.to_string())?
+        }
+        None => None,
+    };
+
     let Some(update) = maybe_update else {
         return Ok(false);
     };
@@ -1309,6 +1711,46 @@ async fn install_pending_update(
         .map_err(|e| e.to_string())?;
 
     Ok(true)
+}
+
+#[tauri::command]
+async fn check_custom_updater(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    endpoint: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<Option<CustomUpdateInfo>, String> {
+    check_for_update_impl(app, state, endpoint, timeout_ms).await
+}
+
+#[tauri::command]
+async fn check_for_update(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    endpoint: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<Option<CustomUpdateInfo>, String> {
+    check_for_update_impl(app, state, endpoint, timeout_ms).await
+}
+
+#[tauri::command]
+async fn install_pending_update(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    endpoint: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<bool, String> {
+    install_update_impl(app, state, endpoint, timeout_ms).await
+}
+
+#[tauri::command]
+async fn install_update(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    endpoint: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<bool, String> {
+    install_update_impl(app, state, endpoint, timeout_ms).await
 }
 
 #[tauri::command]
@@ -1501,6 +1943,20 @@ fn build_app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
     )
 }
 
+fn request_app_quit(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        focus_window_and_webview(&win);
+        let js = build_native_action_dispatch_js("quit-requested");
+        if win.eval(&js).is_ok() {
+            return;
+        }
+    }
+    if let Some(state) = app.try_state::<DesktopState>() {
+        state.is_quitting.store(true, Ordering::SeqCst);
+    }
+    app.exit(0);
+}
+
 fn dispatch_tray_menu_event(app: &AppHandle, id: &str) {
     if let Some(profile) = id.strip_prefix("tray:profile:") {
         if is_safe_profile_name(profile) {
@@ -1513,7 +1969,7 @@ fn dispatch_tray_menu_event(app: &AppHandle, id: &str) {
         "tray:new_session" => emit_native_action(app, "new-session"),
         "tray:settings" => emit_native_action(app, "open-settings"),
         "tray:check_updates" => trigger_update_check(app),
-        "tray:quit" => app.exit(0),
+        "tray:quit" => request_app_quit(app),
         _ => {}
     }
 }
@@ -1537,11 +1993,21 @@ pub fn run() {
     let initial_profile = std::env::var("NOUS_PROFILE").unwrap_or_else(|_| "work".to_string());
     let initial_hub_url = resolve_profile_hub_url(&initial_profile);
 
-    let app = tauri::Builder::default()
-        // Single-instance MUST be registered first so secondary launches immediately hand off & exit.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            focus_main_window(app);
-        }))
+    let builder = tauri::Builder::default();
+    // Single-instance MUST be registered first so secondary launches immediately hand off & exit.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        focus_main_window(app);
+    }));
+
+    let app = builder
+        .register_uri_scheme_protocol("nous-visual", |ctx, request| {
+            let state = ctx.app_handle().try_state::<DesktopState>();
+            build_inline_visual_http_response(
+                state.as_deref().map(|s| &s.inline_visuals),
+                &request,
+            )
+        })
         // Persist window size, position, and maximized state (exclude VISIBLE so tray-hidden apps reopen visibly).
         .plugin(
             tauri_plugin_window_state::Builder::default()
@@ -1561,7 +2027,9 @@ pub fn run() {
             profile: Mutex::new(initial_profile),
             hub_url: Mutex::new(initial_hub_url),
             dropped_files: DroppedFileAllowlist::new(),
+            inline_visuals: InlineVisualStore::new(),
             drag_hover_active: AtomicBool::new(false),
+            is_quitting: AtomicBool::new(false),
             pending_update: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
@@ -1575,6 +2043,10 @@ pub fn run() {
             load_hub_credential,
             delete_hub_credential,
             set_window_theme,
+            set_window_theme_chrome,
+            register_inline_visual,
+            unregister_inline_visual,
+            confirm_app_quit,
             set_window_title,
             set_badge_count,
             send_native_notification,
@@ -1582,7 +2054,9 @@ pub fn run() {
             set_autostart_enabled,
             read_dropped_file_base64,
             check_custom_updater,
+            check_for_update,
             install_pending_update,
+            install_update,
             relaunch_desktop_app,
             read_clipboard_text,
             write_clipboard_text
@@ -1619,6 +2093,23 @@ pub fn run() {
                 .on_navigation(move |url| {
                     if is_internal_app_navigation_url(url) {
                         return true;
+                    }
+                    // On WKWebView (macOS) and WebKitGTK (Linux), wry's navigation delegate fires
+                    // for both main-frame and iframe subframe loads, whereas Windows WebView2's
+                    // `NavigationStarting` fires for top-level frames only. Allow registered
+                    // `nous-visual://localhost/<token>` iframe sub-resources on non-Windows while
+                    // keeping `is_internal_app_navigation_url` strict against top-level navigation.
+                    #[cfg(not(target_os = "windows"))]
+                    if url.scheme() == "nous-visual" && url.host_str() == Some("localhost") {
+                        if let Some(token) = extract_inline_visual_token(url.path()) {
+                            let registered = app_for_nav
+                                .try_state::<DesktopState>()
+                                .is_some_and(|s| s.inline_visuals.contains_token(&token));
+                            if registered {
+                                return true;
+                            }
+                        }
+                        return false;
                     }
                     if is_allowed_external_url(url.as_str()) {
                         let _ = app_for_nav.opener().open_url(url.as_str(), None::<&str>);
@@ -1672,6 +2163,15 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| match event {
+            // Sync keyboard focus directly into WebView2 when the Windows window becomes active
+            // so global shortcuts (`Ctrl+K`, `Ctrl+B`, `Ctrl+,`) fire on the first keypress.
+            #[cfg(target_os = "windows")]
+            WindowEvent::Focused(true) => {
+                if let Some(webview_win) = window.app_handle().get_webview_window(window.label()) {
+                    let webview: &tauri::Webview = webview_win.as_ref();
+                    let _ = webview.set_focus();
+                }
+            }
             // Notify WebView of native OS drag hover states (deduplicated so Over doesn't spam eval).
             WindowEvent::DragDrop(DragDropEvent::Enter { .. })
             | WindowEvent::DragDrop(DragDropEvent::Over { .. }) => {
@@ -1720,9 +2220,13 @@ pub fn run() {
                     }
                 }
             }
-            // Hide to tray on close unless NOUS_QUIT_ON_CLOSE=1
+            // Hide to tray on close unless confirmed quit or NOUS_QUIT_ON_CLOSE=1
             WindowEvent::CloseRequested { api, .. } => {
-                if std::env::var("NOUS_QUIT_ON_CLOSE").as_deref() != Ok("1") {
+                let quitting = window
+                    .app_handle()
+                    .try_state::<DesktopState>()
+                    .is_some_and(|s| s.is_quitting.load(Ordering::SeqCst));
+                if !quitting && std::env::var("NOUS_QUIT_ON_CLOSE").as_deref() != Ok("1") {
                     api.prevent_close();
                     let _ = window.hide();
                 }
@@ -2334,5 +2838,211 @@ mod tests {
         let action_js = build_native_action_dispatch_js("open-settings");
         assert!(action_js.contains("nous:native-action"));
         assert!(action_js.contains("\"action\":\"open-settings\""));
+
+        let quit_js = build_native_action_dispatch_js("quit-requested");
+        assert!(quit_js.contains("nous:native-action"));
+        assert!(quit_js.contains("\"action\":\"quit-requested\""));
+    }
+
+    #[test]
+    fn inline_visual_store_enforces_lru_eviction_unregister_and_size_limit() {
+        let store = InlineVisualStore::new();
+        assert!(store.is_empty());
+
+        // Oversized (> 2 MiB) payloads MUST be rejected cleanly
+        let huge = "x".repeat(INLINE_VISUAL_MAX_BYTES + 1);
+        let err = store
+            .register(huge)
+            .expect_err("payload > 2 MiB must be rejected");
+        assert!(err.contains("2 MiB"));
+        assert!(store.is_empty());
+
+        // Fill up to default 128-entry cap
+        let mut tokens = Vec::with_capacity(INLINE_VISUAL_MAX_ENTRIES);
+        for i in 0..INLINE_VISUAL_MAX_ENTRIES {
+            let tok = store
+                .register(format!("<div>visual-{}</div>", i))
+                .expect("valid HTML should register");
+            tokens.push(tok);
+        }
+        assert_eq!(store.len(), INLINE_VISUAL_MAX_ENTRIES);
+
+        // Touch tokens[0] via lookup so it becomes MRU; tokens[1] is now the LRU victim
+        assert_eq!(
+            store.get(&tokens[0]).as_deref(),
+            Some("<div>visual-0</div>")
+        );
+
+        let extra = store
+            .register("<div>visual-extra</div>".to_string())
+            .expect("registering 129th entry should evict LRU");
+        assert_eq!(store.len(), INLINE_VISUAL_MAX_ENTRIES);
+        assert!(store.contains_token(&tokens[0]));
+        assert!(!store.contains_token(&tokens[1]));
+        assert_eq!(store.get(&tokens[1]), None);
+        assert_eq!(
+            store.get(&extra).as_deref(),
+            Some("<div>visual-extra</div>")
+        );
+
+        // Unregister works with bare token, non-Windows scheme URL, and Windows localhost URL
+        assert!(store.unregister(&extra));
+        assert!(!store.contains_token(&extra));
+
+        let non_win_url = format_inline_visual_url_for_os(&tokens[0], false);
+        assert_eq!(non_win_url, format!("nous-visual://localhost/{}", tokens[0]));
+        assert!(store.unregister(&non_win_url));
+        assert!(!store.contains_token(&tokens[0]));
+
+        let win_url = format_inline_visual_url_for_os(&tokens[2], true);
+        assert_eq!(win_url, format!("http://nous-visual.localhost/{}", tokens[2]));
+        assert!(store.unregister(&win_url));
+        assert!(!store.contains_token(&tokens[2]));
+
+        // Path traversal / invalid tokens are rejected cleanly
+        assert_eq!(extract_inline_visual_token("/../etc/passwd"), None);
+        assert_eq!(extract_inline_visual_token("nous-visual://evil.example/abc"), None);
+        assert_eq!(extract_inline_visual_token("http://example.com/abc"), None);
+        assert!(!store.unregister("../etc/passwd"));
+    }
+
+    #[test]
+    fn nous_visual_protocol_response_enforces_strict_csp_nosniff_and_404() {
+        let store = InlineVisualStore::new();
+        let html = "<!doctype html><html><body><script>1+1</script></body></html>";
+        let token = store.register(html.to_string()).unwrap();
+
+        let get_req = tauri::http::Request::builder()
+            .method(tauri::http::Method::GET)
+            .uri(format!("nous-visual://localhost/{}", token))
+            .body(Vec::new())
+            .unwrap();
+        let res = build_inline_visual_http_response(Some(&store), &get_req);
+        assert_eq!(res.status(), tauri::http::StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get("Content-Type")
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            res.headers()
+                .get("Content-Security-Policy")
+                .and_then(|v| v.to_str().ok()),
+            Some(INLINE_VISUAL_CSP)
+        );
+        assert_eq!(
+            res.headers()
+                .get("X-Content-Type-Options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            res.headers()
+                .get("Cache-Control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(res.body().as_slice(), html.as_bytes());
+
+        // Windows-style URI path works identically
+        let win_req = tauri::http::Request::builder()
+            .method(tauri::http::Method::GET)
+            .uri(format!("http://nous-visual.localhost/{}", token))
+            .body(Vec::new())
+            .unwrap();
+        let win_res = build_inline_visual_http_response(Some(&store), &win_req);
+        assert_eq!(win_res.status(), tauri::http::StatusCode::OK);
+        assert_eq!(win_res.body().as_slice(), html.as_bytes());
+
+        // Unknown token returns 404 text/plain with nosniff + no-store
+        let missing_req = tauri::http::Request::builder()
+            .method(tauri::http::Method::GET)
+            .uri("nous-visual://localhost/00000000-0000-0000-0000-000000000000")
+            .body(Vec::new())
+            .unwrap();
+        let missing_res = build_inline_visual_http_response(Some(&store), &missing_req);
+        assert_eq!(missing_res.status(), tauri::http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            missing_res
+                .headers()
+                .get("Content-Type")
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            missing_res
+                .headers()
+                .get("X-Content-Type-Options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        // Non-GET/HEAD method returns 405
+        let post_req = tauri::http::Request::builder()
+            .method(tauri::http::Method::POST)
+            .uri(format!("nous-visual://localhost/{}", token))
+            .body(Vec::new())
+            .unwrap();
+        let post_res = build_inline_visual_http_response(Some(&store), &post_req);
+        assert_eq!(
+            post_res.status(),
+            tauri::http::StatusCode::METHOD_NOT_ALLOWED
+        );
+    }
+
+    #[test]
+    fn rejects_nous_visual_top_level_navigation_and_external_browser_leak() {
+        for raw in [
+            "nous-visual://localhost/550e8400-e29b-41d4-a716-446655440000",
+            "http://nous-visual.localhost/550e8400-e29b-41d4-a716-446655440000",
+            "https://nous-visual.localhost/550e8400-e29b-41d4-a716-446655440000",
+        ] {
+            let parsed = Url::parse(raw).unwrap();
+            assert!(!is_internal_app_navigation_url_with_dev(&parsed, false));
+            assert!(!is_internal_app_navigation_url_with_dev(&parsed, true));
+            assert!(!is_internal_app_navigation_url(&parsed));
+            assert!(!is_allowed_external_url(raw));
+        }
+        assert!(!is_allowed_external_url("http://tauri.localhost/"));
+    }
+
+    #[test]
+    fn converts_theme_hex_colors_to_win32_colorref() {
+        assert_eq!(hex_to_win32_colorref("#0d1117"), Some(0x0017110D));
+        assert_eq!(hex_to_win32_colorref("#f8fafc"), Some(0x00FCFAF8));
+        assert_eq!(hex_to_win32_colorref("0D1117"), Some(0x0017110D));
+        assert_eq!(nous_caption_colorref(true), 0x0017110D);
+        assert_eq!(nous_caption_colorref(false), 0x00FCFAF8);
+        assert_eq!(rgb_to_win32_colorref(0x0d, 0x11, 0x17), 0x0017110D);
+        assert_eq!(rgb_to_win32_colorref(0xf8, 0xfa, 0xfc), 0x00FCFAF8);
+
+        assert_eq!(hex_to_win32_colorref("#fff"), None);
+        assert_eq!(hex_to_win32_colorref("#zzzzzz"), None);
+        assert_eq!(hex_to_win32_colorref(""), None);
+    }
+
+    #[test]
+    fn validates_custom_updater_endpoints() {
+        assert!(validate_updater_endpoint(
+            "https://github.com/dawnforge2026/nous/releases/latest/download/latest.json"
+        )
+        .is_ok());
+        assert!(validate_updater_endpoint("http://192.0.2.50:8080/nous/latest.json").is_ok());
+
+        for bad in [
+            "",
+            "file:///tmp/latest.json",
+            "javascript:alert(1)",
+            "nous-visual://localhost/abc",
+            "http://nous-visual.localhost/latest.json",
+            "http://tauri.localhost/latest.json",
+        ] {
+            assert!(
+                validate_updater_endpoint(bad).is_err(),
+                "expected invalid endpoint to fail: {}",
+                bad
+            );
+        }
     }
 }

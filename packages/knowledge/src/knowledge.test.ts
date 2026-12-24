@@ -774,4 +774,168 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
     ).rejects.toThrow(KnowledgeGuardError);
     expect(existsSync(join(junctionOutside, "SOUL.md"))).toBe(false);
   });
+
+  it("v0.7.2 [PR-A-P2]: sibling knowledge helpers use safeLstat containment so dangling and escaping symlinks never slip through", async () => {
+    const repoDir = makeRepoDir("nous-v072-know-siblings");
+    const outsideDir = makeRepoDir("nous-v072-know-outside");
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(join(outsideDir, "outside-soul.md"), "# OUTSIDE_SOUL_LEAK\n", "utf-8");
+    writeFileSync(
+      join(outsideDir, "outside-inv.md"),
+      "# INVARIANTS\n\n- [inv-leak] (verified_at: 2026-12-24) OUTSIDE_INV_LEAK\n",
+      "utf-8",
+    );
+    writeFileSync(join(outsideDir, "outside-pack.json"), JSON.stringify({ skills: ["leaked-skill"] }), "utf-8");
+
+    const registry = new KnowledgeRegistry(repoDir, {
+      includeDefaultExternalSkills: false,
+    });
+    await registry.init();
+
+    // 1. Junction/dir symlink as bots/esc-bot (works on Windows CI without elevation too!)
+    const junctionOutside = join(outsideDir, "esc-bot-dir");
+    mkdirSync(junctionOutside, { recursive: true });
+    writeFileSync(join(junctionOutside, "SOUL.md"), "# ESCAPED_SOUL\n", "utf-8");
+    writeFileSync(
+      join(junctionOutside, "INVARIANTS.md"),
+      "# INVARIANTS\n\n- [inv-esc] (verified_at: 2026-12-24) ESCAPED_RULE\n",
+      "utf-8",
+    );
+    symlinkSync(
+      junctionOutside,
+      join(repoDir, "bots", "esc-bot"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    // ensureBotKnowledgeDir rejects symlinked bot dir
+    expect(() =>
+      registry.ensureBotKnowledgeDir("esc-bot", { soulMd: "# Should fail\n" }),
+    ).toThrow(KnowledgeGuardError);
+
+    // readSoul & readInvariants reject symlinked bot dir
+    expect(() => registry.readSoul({ slug: "esc-bot" })).toThrow(KnowledgeGuardError);
+    expect(() => registry.readInvariants({ slug: "esc-bot" })).toThrow(KnowledgeGuardError);
+
+    // applyApprovedDraft rejects symlinked bot dir for invariant, skill, and bot_blueprint
+    await expect(
+      registry.applyApprovedDraft(
+        {
+          id: "draft-esc-inv",
+          kind: "invariant",
+          sourceSession: "sess-1",
+          title: "esc-inv",
+          contentMd: "- [inv-new] (verified_at: 2026-12-24) Do not write outside.\n",
+          status: "approved",
+          createdAt: Date.now(),
+        },
+        { targetBotSlug: "esc-bot" },
+      ),
+    ).rejects.toThrow(KnowledgeGuardError);
+    await expect(
+      registry.applyApprovedDraft(
+        {
+          id: "draft-esc-skill",
+          kind: "skill",
+          sourceSession: "sess-1",
+          title: "esc-skill",
+          contentMd: "---\nname: esc-skill\ndescription: must fail\n---\n# Body\n",
+          status: "approved",
+          createdAt: Date.now(),
+        },
+        { targetBotSlug: "esc-bot" },
+      ),
+    ).rejects.toThrow(KnowledgeGuardError);
+    await expect(
+      registry.applyApprovedDraft({
+        id: "draft-esc-bp",
+        kind: "bot_blueprint",
+        sourceSession: "sess-1",
+        title: "esc-bot",
+        contentMd: "---\nslug: esc-bot\nname: Esc Bot\n---\n# Should fail\n",
+        status: "approved",
+        createdAt: Date.now(),
+      }),
+    ).rejects.toThrow(KnowledgeGuardError);
+
+    // listKnowledgeTree & computeInvariantsBudget NEVER follow symlinked bot dir or leak outside sizes/counts
+    const escTree = registry.listKnowledgeTree({ slug: "esc-bot" });
+    expect(escTree.files.find((f) => f.name === "SOUL.md")?.exists).toBe(false);
+    expect(escTree.files.find((f) => f.name === "SOUL.md")?.byteSize).toBeUndefined();
+    expect(escTree.files.find((f) => f.name === "INVARIANTS.md")?.exists).toBe(false);
+    expect(escTree.invariantsBudget?.lineCount).toBe(0);
+    expect(escTree.invariantsBudget?.byteSize).toBe(0);
+
+    // 2. Dangling file symlinks across sibling helpers (ensureBotKnowledgeDir, writeSkillPack, readSkillPack, readSoul, readInvariants, applyApprovedDraft, init)
+    const botDanglingDir = join(repoDir, "bots", "sib-dangling");
+    mkdirSync(join(botDanglingDir, "skills"), { recursive: true });
+    const outsideMissingSoul = join(outsideDir, "dangling-soul-target.md");
+    const outsideMissingInv = join(outsideDir, "dangling-inv-target.md");
+    const outsideMissingPack = join(outsideDir, "dangling-pack-target.json");
+
+    let createdFileSymlink = false;
+    try {
+      symlinkSync(outsideMissingSoul, join(botDanglingDir, "SOUL.md"), "file");
+      symlinkSync(outsideMissingInv, join(botDanglingDir, "INVARIANTS.md"), "file");
+      symlinkSync(outsideMissingPack, join(repoDir, "packs", "dangling-pack.json"), "file");
+      symlinkSync(join(outsideDir, "outside-pack.json"), join(repoDir, "packs", "escape-pack.json"), "file");
+      createdFileSymlink = true;
+    } catch (err) {
+      if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") {
+        throw err;
+      }
+    }
+
+    if (createdFileSymlink) {
+      expect(existsSync(join(botDanglingDir, "SOUL.md"))).toBe(false);
+      expect(existsSync(join(botDanglingDir, "INVARIANTS.md"))).toBe(false);
+      expect(existsSync(join(repoDir, "packs", "dangling-pack.json"))).toBe(false);
+
+      expect(() =>
+        registry.ensureBotKnowledgeDir("sib-dangling", { soulMd: "# Pwned\n" }),
+      ).toThrow(KnowledgeGuardError);
+      expect(existsSync(outsideMissingSoul)).toBe(false);
+
+      expect(() =>
+        registry.ensureBotKnowledgeDir("sib-dangling", {
+          invariantsMd: "# INVARIANTS\n\n- [inv-x] (verified_at: 2026-12-24) Pwned\n",
+        }),
+      ).toThrow(KnowledgeGuardError);
+      expect(existsSync(outsideMissingInv)).toBe(false);
+
+      expect(() => registry.readSoul({ slug: "sib-dangling" })).toThrow(KnowledgeGuardError);
+      expect(() => registry.readInvariants({ slug: "sib-dangling" })).toThrow(KnowledgeGuardError);
+
+      expect(() => registry.writeSkillPack("dangling-pack", ["alpha"])).toThrow(KnowledgeGuardError);
+      expect(existsSync(outsideMissingPack)).toBe(false);
+
+      expect(registry.readSkillPack("dangling-pack")).toEqual([]);
+      expect(registry.readSkillPack("escape-pack")).toEqual([]);
+      expect(registry.readSkillPack("../outside-pack")).toEqual([]);
+
+      await expect(
+        registry.applyApprovedDraft(
+          {
+            id: "draft-dangling-inv",
+            kind: "invariant",
+            sourceSession: "sess-1",
+            title: "dangling-inv",
+            contentMd: "- [inv-d] (verified_at: 2026-12-24) Must not write through dangling link.\n",
+            status: "approved",
+            createdAt: Date.now(),
+          },
+          { targetBotSlug: "sib-dangling" },
+        ),
+      ).rejects.toThrow(KnowledgeGuardError);
+      expect(existsSync(outsideMissingInv)).toBe(false);
+
+      // init() must also refuse a dangling root SOUL.md symlink without creating the outside target
+      const initRepoDir = makeRepoDir("nous-v072-init-dangling");
+      mkdirSync(initRepoDir, { recursive: true });
+      const outsideInitSoul = join(outsideDir, "init-dangling-soul.md");
+      symlinkSync(outsideInitSoul, join(initRepoDir, "SOUL.md"), "file");
+      const initReg = new KnowledgeRegistry(initRepoDir, { includeDefaultExternalSkills: false });
+      await expect(initReg.init()).rejects.toThrow(KnowledgeGuardError);
+      expect(existsSync(outsideInitSoul)).toBe(false);
+    }
+  });
 });

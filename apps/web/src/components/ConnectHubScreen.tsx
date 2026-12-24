@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bookmark,
+  Eye,
+  EyeOff,
   Globe,
   KeyRound,
   Moon,
@@ -15,7 +17,12 @@ import {
   WifiOff,
 } from "lucide-react";
 import type { SavedHubBookmark } from "../lib/api.js";
-import { classifyHubNetwork } from "../lib/platform.js";
+import {
+  classifyHubNetwork,
+  credentialStoreName,
+  isMacOS,
+  macDragRegionProps,
+} from "../lib/platform.js";
 import type { LocalProfileSummary } from "../lib/tauri-bridge.js";
 import { WEB_APP_VERSION } from "./UpdateBanner.js";
 
@@ -26,6 +33,8 @@ export interface ConnectHubScreenProps {
   connecting: boolean;
   theme: "light" | "dark";
   isDesktop: boolean;
+  /** True when running inside macOS Overlay titlebar; Windows MUST NEVER attach drag regions. */
+  isMacOverlay?: boolean;
   isFirstTimeSetup?: boolean;
   localProfiles: LocalProfileSummary[];
   savedHubs: SavedHubBookmark[];
@@ -38,6 +47,40 @@ export interface ConnectHubScreenProps {
   onRemoveSavedHub: (idOrUrl: string) => void;
 }
 
+function normalizeHubUrlKey(url: string): string {
+  return url.trim().replace(/\/+$/, "").toLowerCase();
+}
+
+/**
+ * Translates raw English HTTP/network/401 auth errors into clean Chinese user guidance (PR-C-7).
+ */
+export function localizeConnectError(
+  raw: string | null | undefined,
+  mode: "auth_required" | "connection_error",
+): string | null {
+  const msg = raw?.trim();
+  if (!msg) return null;
+  if (
+    /\b401\b|unauthorized|invalid\s+(?:api\s+)?token|bad\s+credentials|authentication\s+required|auth\s+failed|token\s+expired|missing\s+(?:api\s+)?token/i.test(
+      msg,
+    )
+  ) {
+    return "API Token 无效或已失效，请核对 NOUS_API_TOKEN 后重试。";
+  }
+  if (/\b403\b|forbidden/i.test(msg)) {
+    return "访问被拒绝（HTTP 403），请确认当前 API Token 权限配置。";
+  }
+  if (/failed to fetch|networkerror|load failed|econnrefused|connection refused/i.test(msg)) {
+    return mode === "auth_required"
+      ? "验证 Token 时无法连接到 Hub 服务，请检查 Hub 是否运行中。"
+      : "无法连接到 Hub 服务，请检查 Hub 是否已启动、局域网/隧道连通性或端口是否正确。";
+  }
+  if (/timeout|timed out|abort/i.test(msg)) {
+    return "连接 Hub 超时，请检查网络、代理或防火墙设置后重试。";
+  }
+  return msg;
+}
+
 export function ConnectHubScreen({
   hubUrl,
   mode,
@@ -45,6 +88,7 @@ export function ConnectHubScreen({
   connecting,
   theme,
   isDesktop,
+  isMacOverlay,
   isFirstTimeSetup = false,
   localProfiles,
   savedHubs,
@@ -56,19 +100,49 @@ export function ConnectHubScreen({
   onConnectSavedHub,
   onRemoveSavedHub,
 }: ConnectHubScreenProps) {
+  const effectiveMacOverlay = isMacOverlay ?? (isDesktop && isMacOS());
+  // macDragRegionProps attaches data-tauri-drag-region ONLY on macOS Overlay titlebar (never on Windows).
+  const dragProps = macDragRegionProps(effectiveMacOverlay);
+  const storeName = credentialStoreName();
+
+  const findBookmarkByUrl = (url: string): SavedHubBookmark | undefined => {
+    const key = normalizeHubUrlKey(url);
+    if (!key) return undefined;
+    return savedHubs.find((bm) => normalizeHubUrlKey(bm.hubUrl) === key);
+  };
+
   const [urlDraft, setUrlDraft] = useState(hubUrl);
-  const [labelDraft, setLabelDraft] = useState("");
+  const [labelDraft, setLabelDraft] = useState(() => findBookmarkByUrl(hubUrl)?.name ?? "");
   const [tokenDraft, setTokenDraft] = useState("");
+  const [showToken, setShowToken] = useState(false);
   const [rememberCredential, setRememberCredential] = useState(isDesktop);
   const [localError, setLocalError] = useState<string | null>(null);
+  const userEditedLabelRef = useRef(false);
 
   // Sync urlDraft whenever parent hubUrl changes (P2-10)
   useEffect(() => {
     setUrlDraft(hubUrl);
+    userEditedLabelRef.current = false;
   }, [hubUrl]);
+
+  // Auto-fill saved Hub label whenever URL matches an existing saved bookmark (PR-A-P0-6)
+  useEffect(() => {
+    if (userEditedLabelRef.current) return;
+    const matched = findBookmarkByUrl(urlDraft);
+    if (matched) {
+      setLabelDraft(matched.name);
+    } else if (!labelDraft.trim()) {
+      setLabelDraft("");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [urlDraft, savedHubs]);
 
   const networkKind = classifyHubNetwork(urlDraft);
   const requiresTokenNow = mode === "auth_required" && !tokenDraft.trim();
+  const displayErrorDetail = useMemo(
+    () => localizeConnectError(errorDetail, mode),
+    [errorDetail, mode],
+  );
 
   async function handleFormSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -102,17 +176,17 @@ export function ConnectHubScreen({
         overflow: "hidden",
       }}
     >
-      {/* In-flow top drag strip so macOS Overlay titlebar is always draggable without overlapping scrolled buttons */}
+      {/* In-flow top drag strip (macOS Overlay only; Windows keeps native titlebar with zero page drag regions) */}
       <div
-        data-tauri-drag-region=""
+        {...dragProps}
         style={{
-          height: 36,
+          height: effectiveMacOverlay ? 36 : 16,
           flexShrink: 0,
           width: "100%",
         }}
       />
       <div
-        data-tauri-drag-region=""
+        {...dragProps}
         style={{
           flex: 1,
           minHeight: 0,
@@ -130,7 +204,7 @@ export function ConnectHubScreen({
             flexShrink: 0,
             background: "var(--bg-surface)",
             border: "1px solid var(--border-hairline)",
-            borderRadius: 16,
+            borderRadius: "var(--radius-lg)",
             padding: 26,
             boxShadow: "var(--shadow-md)",
             display: "flex",
@@ -140,7 +214,7 @@ export function ConnectHubScreen({
         >
         {/* Top bar */}
         <div
-          data-tauri-drag-region=""
+          {...dragProps}
           style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -148,7 +222,7 @@ export function ConnectHubScreen({
               style={{
                 width: 34,
                 height: 34,
-                borderRadius: 10,
+                borderRadius: "var(--radius-md)",
                 background: "var(--accent-btn-bg)",
                 color: "var(--accent-btn-fg)",
                 display: "flex",
@@ -161,7 +235,7 @@ export function ConnectHubScreen({
               N
             </div>
             <div>
-              <h1 style={{ margin: 0, fontSize: 17, fontWeight: 650, letterSpacing: "-0.015em" }}>
+              <h1 style={{ margin: 0, fontSize: 18, fontWeight: 650, letterSpacing: "-0.015em" }}>
                 连接到 Nous Hub
               </h1>
               <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
@@ -184,10 +258,10 @@ export function ConnectHubScreen({
           <div
             style={{
               padding: "12px 14px",
-              borderRadius: 10,
+              borderRadius: "var(--radius-md)",
               background: "var(--accent-soft)",
               color: "var(--text-primary)",
-              fontSize: 12.5,
+              fontSize: 12,
               display: "flex",
               gap: 10,
               alignItems: "flex-start",
@@ -205,10 +279,10 @@ export function ConnectHubScreen({
           <div
             style={{
               padding: "11px 13px",
-              borderRadius: 10,
+              borderRadius: "var(--radius-md)",
               background: "var(--status-danger-bg)",
               color: "var(--status-danger)",
-              fontSize: 12.5,
+              fontSize: 12,
               display: "flex",
               gap: 10,
               alignItems: "flex-start",
@@ -218,7 +292,7 @@ export function ConnectHubScreen({
             <div style={{ flex: 1 }}>
               <div style={{ fontWeight: 600, marginBottom: 2 }}>无法连接到 Hub 服务</div>
               <div style={{ opacity: 0.92, wordBreak: "break-word" }}>
-                {errorDetail || `无法访问 ${hubUrl}，请检查 Hub 是否已启动、局域网/隧道连通性或地址端口是否正确。`}
+                {displayErrorDetail || `无法访问 ${hubUrl}，请检查 Hub 是否已启动、局域网/隧道连通性或地址端口是否正确。`}
               </div>
             </div>
           </div>
@@ -226,10 +300,10 @@ export function ConnectHubScreen({
           <div
             style={{
               padding: "11px 13px",
-              borderRadius: 10,
+              borderRadius: "var(--radius-md)",
               background: "var(--accent-soft)",
               color: "var(--text-primary)",
-              fontSize: 12.5,
+              fontSize: 12,
               display: "flex",
               gap: 10,
               alignItems: "flex-start",
@@ -239,7 +313,7 @@ export function ConnectHubScreen({
             <div style={{ flex: 1 }}>
               <div style={{ fontWeight: 600, marginBottom: 2 }}>需要 Hub 身份认证</div>
               <div style={{ color: "var(--text-secondary)" }}>
-                {errorDetail || "当前 Hub 已启用 Token 保护，请输入 NOUS_API_TOKEN 或一键使用本机 Profile 登录。"}
+                {displayErrorDetail || "当前 Hub 已启用 Token 保护，请输入 NOUS_API_TOKEN 或一键使用本机 Profile 登录。"}
               </div>
             </div>
           </div>
@@ -262,7 +336,7 @@ export function ConnectHubScreen({
                     justifyContent: "space-between",
                     gap: 8,
                     padding: "8px 10px",
-                    borderRadius: 10,
+                    borderRadius: "var(--radius-md)",
                     border: "1px solid var(--border-hairline)",
                     background: "var(--bg-subtle)",
                   }}
@@ -271,7 +345,9 @@ export function ConnectHubScreen({
                     type="button"
                     disabled={connecting}
                     onClick={() => {
+                      userEditedLabelRef.current = false;
                       setUrlDraft(bm.hubUrl);
+                      setLabelDraft(bm.name);
                       void onConnectSavedHub(bm);
                     }}
                     style={{
@@ -288,7 +364,7 @@ export function ConnectHubScreen({
                     <div style={{ fontWeight: 600, fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {bm.name}
                     </div>
-                    <div className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {bm.hubUrl}
                     </div>
                   </button>
@@ -298,7 +374,9 @@ export function ConnectHubScreen({
                       className="ui-btn ui-btn-primary ui-btn-xs"
                       disabled={connecting}
                       onClick={() => {
+                        userEditedLabelRef.current = false;
                         setUrlDraft(bm.hubUrl);
+                        setLabelDraft(bm.name);
                         void onConnectSavedHub(bm);
                       }}
                     >
@@ -306,7 +384,7 @@ export function ConnectHubScreen({
                     </button>
                     <button
                       type="button"
-                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      className="ui-btn ui-btn-danger-ghost ui-btn-xs"
                       title="移除书签"
                       aria-label={`移除 ${bm.name}`}
                       onClick={() => onRemoveSavedHub(bm.id)}
@@ -332,6 +410,7 @@ export function ConnectHubScreen({
                 type="button"
                 disabled={connecting}
                 onClick={() => {
+                  userEditedLabelRef.current = false;
                   setUrlDraft(prof.hubUrl);
                   void onConnectLocalProfile(prof);
                 }}
@@ -341,7 +420,7 @@ export function ConnectHubScreen({
                   justifyContent: "space-between",
                   gap: 10,
                   padding: "9px 11px",
-                  borderRadius: 10,
+                  borderRadius: "var(--radius-md)",
                   border: "1px solid var(--border-hairline)",
                   background: "var(--bg-subtle)",
                   cursor: connecting ? "wait" : "pointer",
@@ -358,7 +437,7 @@ export function ConnectHubScreen({
                   <div
                     className="mono"
                     style={{
-                      fontSize: 11.5,
+                      fontSize: 11,
                       color: "var(--text-muted)",
                       marginTop: 2,
                       overflow: "hidden",
@@ -387,7 +466,10 @@ export function ConnectHubScreen({
               id="connect-hub-url"
               className="ui-input mono"
               value={urlDraft}
-              onChange={(e) => setUrlDraft(e.target.value)}
+              onChange={(e) => {
+                userEditedLabelRef.current = false;
+                setUrlDraft(e.target.value);
+              }}
               placeholder="http://127.0.0.1:8787"
               autoComplete="off"
             />
@@ -395,7 +477,7 @@ export function ConnectHubScreen({
               <div
                 style={{
                   marginTop: 5,
-                  fontSize: 11.5,
+                  fontSize: 11,
                   color: "var(--text-muted)",
                   display: "flex",
                   alignItems: "flex-start",
@@ -410,7 +492,7 @@ export function ConnectHubScreen({
               <div
                 style={{
                   marginTop: 5,
-                  fontSize: 11.5,
+                  fontSize: 11,
                   color: "var(--status-warn)",
                   display: "flex",
                   alignItems: "flex-start",
@@ -425,7 +507,7 @@ export function ConnectHubScreen({
               <div
                 style={{
                   marginTop: 5,
-                  fontSize: 11.5,
+                  fontSize: 11,
                   color: "var(--status-ok)",
                   display: "flex",
                   alignItems: "flex-start",
@@ -444,18 +526,37 @@ export function ConnectHubScreen({
                 htmlFor="connect-hub-token"
                 style={{ display: "block", fontSize: 12, fontWeight: 600, color: "var(--text-secondary)", marginBottom: 5 }}
               >
-                API Token（<code className="mono" style={{ fontSize: 11.5 }}>NOUS_API_TOKEN</code>
+                API Token（<code className="mono" style={{ fontSize: 11 }}>NOUS_API_TOKEN</code>
                 {mode === "auth_required" ? "，必填" : "，可选"}）
               </label>
-              <input
-                id="connect-hub-token"
-                type="password"
-                className="ui-input mono"
-                value={tokenDraft}
-                onChange={(e) => setTokenDraft(e.target.value)}
-                placeholder="粘贴 credentials.env 中的 NOUS_API_TOKEN..."
-                autoComplete="off"
-              />
+              <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                <input
+                  id="connect-hub-token"
+                  type={showToken ? "text" : "password"}
+                  className="ui-input mono"
+                  style={{ paddingRight: 36 }}
+                  value={tokenDraft}
+                  onChange={(e) => setTokenDraft(e.target.value)}
+                  placeholder="粘贴 credentials.env 中的 NOUS_API_TOKEN..."
+                  autoComplete="off"
+                />
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  onClick={() => setShowToken((v) => !v)}
+                  aria-label={showToken ? "隐藏 API Token" : "显示 API Token"}
+                  title={showToken ? "隐藏 API Token" : "显示 API Token"}
+                  style={{
+                    position: "absolute",
+                    right: 5,
+                    width: 26,
+                    height: 26,
+                    padding: 0,
+                  }}
+                >
+                  {showToken ? <EyeOff size={14} /> : <Eye size={14} />}
+                </button>
+              </div>
             </div>
 
             <div style={{ gridColumn: "1 / -1" }}>
@@ -469,7 +570,10 @@ export function ConnectHubScreen({
                 id="connect-hub-label"
                 className="ui-input"
                 value={labelDraft}
-                onChange={(e) => setLabelDraft(e.target.value)}
+                onChange={(e) => {
+                  userEditedLabelRef.current = true;
+                  setLabelDraft(e.target.value);
+                }}
                 placeholder="例如：研发机 Hub / 家庭主机"
                 autoComplete="off"
               />
@@ -482,7 +586,7 @@ export function ConnectHubScreen({
                 display: "flex",
                 alignItems: "center",
                 gap: 8,
-                fontSize: 12.5,
+                fontSize: 12,
                 color: "var(--text-secondary)",
                 cursor: "pointer",
                 userSelect: "none",
@@ -494,7 +598,7 @@ export function ConnectHubScreen({
                 onChange={(e) => setRememberCredential(e.target.checked)}
                 style={{ accentColor: "var(--accent-primary)" }}
               />
-              <span>在此设备安全记住凭据（写入操作系统钥匙串 / 凭据管理器，重启免重输）</span>
+              <span>在此设备安全记住凭据（写入 {storeName}，重启免重输）</span>
             </label>
           )}
 
@@ -523,14 +627,14 @@ export function ConnectHubScreen({
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
-            fontSize: 11.5,
+            fontSize: 11,
             color: "var(--text-muted)",
           }}
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
             <ShieldCheck size={13} color="var(--status-ok)" />
             {isDesktop
-              ? "凭据由系统安全凭据库加密隔离存储"
+              ? `凭据由 ${storeName} 加密隔离存储`
               : "地址自动记忆，凭据仅通过 HttpOnly 会话 Cookie 鉴权"}
           </span>
           <span className="mono">v{WEB_APP_VERSION}</span>

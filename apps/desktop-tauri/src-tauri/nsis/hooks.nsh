@@ -1,0 +1,11 @@
+; Nous NSIS installer hooks (Tauri v2)
+; Ensures upgrades from legacy v0.6.0 (`nous-desktop.exe`) to v0.7.x+ (`Nous.exe`)
+; terminate and remove the old binary before installation so it cannot hold the
+; WebView2 `EBWebView` data-directory lock.
+
+!macro NSIS_HOOK_PREINSTALL
+  nsExec::ExecToLog 'taskkill /F /IM nous-desktop.exe /T'
+  Pop $0
+  Delete "$INSTDIR\nous-desktop.exe"
+  ClearErrors
+!macroend

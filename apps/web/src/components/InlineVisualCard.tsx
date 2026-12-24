@@ -4,6 +4,11 @@ import {
   buildSandboxedVisualSrcDoc,
   INLINE_VISUAL_SANDBOX,
 } from "../lib/inline-visuals.js";
+import {
+  isTauriDesktop,
+  registerInlineVisual,
+  unregisterInlineVisual,
+} from "../lib/tauri-bridge.js";
 
 export interface InlineVisualCardProps {
   id: string;
@@ -23,12 +28,18 @@ function readDocumentTheme(): "light" | "dark" {
 /**
  * Sandboxed Inline Visual card inside Sessions view.
  * Security invariant: strictly `sandbox="allow-scripts"` (NEVER `allow-same-origin`) + zero-network CSP.
+ * On Tauri desktop, registers the sandboxed document under the isolated `nous-visual` custom protocol
+ * (`nous-visual://localhost/<token>` / `http://nous-visual.localhost/<token>`) so its inline script
+ * executes under its own zero-network CSP without inheriting the parent Tauri `script-src 'self'` CSP.
  */
 export function InlineVisualCard({ id, title, html, theme }: InlineVisualCardProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [height, setHeight] = useState(220);
   const [showSource, setShowSource] = useState(false);
   const [observedTheme, setObservedTheme] = useState<"light" | "dark">(readDocumentTheme);
+  const isDesktop = isTauriDesktop();
+  const [desktopUrl, setDesktopUrl] = useState<string | null>(null);
+  const [desktopReady, setDesktopReady] = useState(!isDesktop);
 
   useEffect(() => {
     if (theme || typeof document === "undefined" || typeof MutationObserver === "undefined") return;
@@ -43,6 +54,45 @@ export function InlineVisualCard({ id, title, html, theme }: InlineVisualCardPro
     () => buildSandboxedVisualSrcDoc(html, id, effectiveTheme),
     [html, id, effectiveTheme],
   );
+
+  // Register inline visual HTML with Tauri's isolated `nous-visual` protocol on Desktop (PR-A-P0-7)
+  useEffect(() => {
+    if (!isDesktop) {
+      setDesktopUrl(null);
+      setDesktopReady(true);
+      return undefined;
+    }
+
+    let cancelled = false;
+    let registeredUrl: string | null = null;
+    setDesktopReady(false);
+
+    void registerInlineVisual(srcDoc)
+      .then((url) => {
+        if (cancelled) {
+          if (url) void unregisterInlineVisual(url);
+          return;
+        }
+        registeredUrl = url;
+        setDesktopUrl(url);
+        setDesktopReady(true);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDesktopUrl(null);
+          setDesktopReady(true);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      if (registeredUrl) {
+        const toRelease = registeredUrl;
+        registeredUrl = null;
+        void unregisterInlineVisual(toRelease);
+      }
+    };
+  }, [isDesktop, srcDoc]);
 
   useEffect(() => {
     const onMessage = (evt: MessageEvent) => {
@@ -93,6 +143,30 @@ export function InlineVisualCard({ id, title, html, theme }: InlineVisualCardPro
         >
           {html}
         </pre>
+      ) : !desktopReady ? (
+        <div
+          className="visual-card-iframe"
+          style={{
+            height,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            color: "var(--text-muted)",
+            fontSize: 12,
+          }}
+        >
+          正在初始化沙箱视图…
+        </div>
+      ) : desktopUrl ? (
+        <iframe
+          ref={iframeRef}
+          title={title}
+          className="visual-card-iframe"
+          style={{ height }}
+          sandbox={INLINE_VISUAL_SANDBOX}
+          referrerPolicy="no-referrer"
+          src={desktopUrl}
+        />
       ) : (
         <iframe
           ref={iframeRef}

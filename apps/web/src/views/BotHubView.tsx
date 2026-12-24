@@ -1,27 +1,37 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
 import { toast } from "sonner";
 import {
+  AlertTriangle,
   Archive,
   ArchiveRestore,
   BookOpen,
+  Check,
   Clock,
+  Copy,
+  FileCode2,
   GitBranch,
+  Layers,
   MessageSquare,
+  Package,
   Pause,
   Pencil,
   Pin,
   PinOff,
   Play,
   Plus,
+  RefreshCw,
   Rocket,
+  RotateCcw,
   Save,
   Settings,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
 import {
+  formatByteSize,
   formatCompactNumber,
   formatNodeDisplay,
   formatPermissionBadge,
@@ -29,14 +39,22 @@ import {
   getSessionDisplayTitle,
   hubFetch,
   normalizePermissionCapability,
+  utf8ByteLength,
   type BotSummary,
   type CronJobRecord,
+  type KnowledgeTreeResponse,
   type NodeSummary,
   type PermissionCapability,
   type ProjectSummary,
   type ProviderCatalogEntry,
   type SessionSummary,
 } from "../lib/api.js";
+import { copyTextToClipboard, macDragRegionProps } from "../lib/platform.js";
+import {
+  foldRolloverChains,
+  getSessionStatusMeta,
+  stripMarkdownSummary,
+} from "../lib/rollover-chains.js";
 import { BotKnowledgeEditor } from "../components/BotKnowledgeEditor.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 
@@ -66,6 +84,47 @@ export function parseMaxDelegationDepth(raw: string | number, fallback = 3): num
   const parsed = Number(trimmed);
   if (!Number.isFinite(parsed)) return fallback;
   return Math.max(0, Math.min(10, Math.floor(parsed)));
+}
+
+/**
+ * Formats a human-readable token budget preview next to the numeric input (PR-C-5).
+ */
+export function formatTokenBudgetPreview(raw: string): {
+  label: string;
+  isError: boolean;
+} {
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    return {
+      label: `默认 ${DEFAULT_TOKEN_BUDGET_PER_ROOT.toLocaleString("en-US")} ≈ ${formatCompactNumber(DEFAULT_TOKEN_BUDGET_PER_ROOT)}`,
+      isError: false,
+    };
+  }
+  const parsed = parseTokenBudgetPerRoot(trimmed);
+  if (parsed === undefined) {
+    return { label: "无效数值（请输入非负整数）", isError: true };
+  }
+  if (parsed === 0) {
+    return { label: "0 = 无上限", isError: false };
+  }
+  return {
+    label: `${parsed.toLocaleString("en-US")} ≈ ${formatCompactNumber(parsed)}`,
+    isError: false,
+  };
+}
+
+/**
+ * Estimates LLM tokens cleanly for mixed CJK/ASCII text (~1.6 chars/token CJK, ~4 chars/token ASCII).
+ */
+function estimatePromptTokens(text: string): number {
+  if (!text) return 0;
+  let cjkCount = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x2e80 && code <= 0x9fff) cjkCount += 1;
+  }
+  const asciiCount = text.length - cjkCount;
+  return Math.max(1, Math.ceil(cjkCount / 1.5 + asciiCount / 4));
 }
 
 const WEEKDAY_ZH: Record<string, string> = {
@@ -107,17 +166,76 @@ export function describeCronExpression(expr: string): string {
   return "自定义 Cron 周期";
 }
 
-interface BotHubViewProps {
+interface CompiledKnowledgeContextResponse {
+  soulMd: string;
+  invariantsMd: string;
+  invariants?: Array<unknown>;
+  skillIndex: Array<{
+    name: string;
+    description: string;
+    scope?: string;
+    referenceCount?: number;
+  }>;
+  systemPromptSection: string;
+  byteSize: number;
+  truncated?: boolean;
+  warnings?: string[];
+}
+
+interface SkillCatalogItem {
+  name: string;
+  scope: "bot" | "global" | "external";
+  description?: string;
+  path: string;
+}
+
+function extractSkillSlugFromPath(path: string): string | null {
+  const m =
+    /^external\/([^/]+)\/SKILL\.md$/i.exec(path) ??
+    /^global\/skills\/([^/]+)\/SKILL\.md$/i.exec(path) ??
+    /^bots\/[^/]+\/skills\/([^/]+)\/SKILL\.md$/i.exec(path);
+  return m?.[1] ?? null;
+}
+
+function normalizeStringList(items: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of items) {
+    const clean = raw.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+function stringListsEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export interface BotHubViewProps {
   hubUrl: string;
   bot: BotSummary;
   nodes: NodeSummary[];
   projects?: ProjectSummary[];
+  /** Optional full Bot list used to suggest existing Skill Packs across Bots. */
+  allBots?: BotSummary[];
   sessions: SessionSummary[];
   cronJobs: CronJobRecord[];
   theme: "light" | "dark";
+  /** True only on macOS Overlay titlebar; Windows/Linux never attach in-page drag regions. */
+  isMacOverlay?: boolean;
+  /** Optional left clearance (px) for macOS Overlay traffic lights when sidebar is collapsed. */
+  topBarLeftInset?: number;
   initialTab?: BotHubSubTab;
   onSubTabChange?: (tab: BotHubSubTab) => void;
   onKnowledgeDirtyChange?: (dirty: boolean) => void;
+  /** Optional unified dirty flag covering both Knowledge editor and Config tab edits. */
+  onDirtyChange?: (dirty: boolean) => void;
   onBotDeleted?: () => void;
   onOpenSession: (sessionId: string) => void;
   onCreateSession: (botId: string) => Promise<void>;
@@ -135,25 +253,15 @@ function sourceBadgeLabel(source?: string | null): string {
   return source;
 }
 
-function sessionStatusMeta(status: string): { dotClass: string; label?: string } {
-  if (status === "running" || status === "checkpointing") {
-    return { dotClass: "running", label: "执行中" };
-  }
-  if (status === "awaiting_approval") {
-    return { dotClass: "warn", label: "待审批" };
-  }
-  if (status === "failed") {
-    return { dotClass: "danger", label: "失败" };
-  }
-  if (status === "cancelled") {
-    return { dotClass: "offline", label: "已中止" };
-  }
-  return { dotClass: "offline" };
-}
-
 const PERMISSION_HELP: Record<PermissionCapability, string> = {
   L0: "L0（只读）：仅允许读取与检索，硬拒绝一切写文件、Shell 执行、L1/L2 工具及事项写操作（优先级高于 bypass）。",
   L1: "L1（可读写 · 高危必审）：允许本地读写开发、建 Worktree 与多 Bot 委派；遇到任何 L2 高危命令或外部写操作一律强制弹主人审批。",
+};
+
+const SKILL_SCOPE_LABELS: Record<SkillCatalogItem["scope"], string> = {
+  bot: "Bot 专属",
+  global: "全局",
+  external: "外部",
 };
 
 export function BotHubView({
@@ -161,26 +269,53 @@ export function BotHubView({
   bot,
   nodes,
   projects = [],
+  allBots = [],
   sessions,
   cronJobs,
   theme,
+  isMacOverlay = false,
+  topBarLeftInset = 0,
   initialTab = "chats",
   onSubTabChange,
   onKnowledgeDirtyChange,
+  onDirtyChange,
   onBotDeleted,
   onOpenSession,
   onCreateSession,
   onRefresh,
 }: BotHubViewProps) {
   const confirm = useConfirm();
+  // macDragRegionProps attaches data-tauri-drag-region ONLY on macOS Overlay titlebar (never on Windows).
+  const dragProps = macDragRegionProps(Boolean(isMacOverlay));
+
   const knowledgeDirtyRef = useRef(false);
+  const configDirtyRef = useRef(false);
+  const confirmingRef = useRef(false);
+  const descTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const onKnowledgeDirtyChangeRef = useRef(onKnowledgeDirtyChange);
+  onKnowledgeDirtyChangeRef.current = onKnowledgeDirtyChange;
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
 
   const [subTab, setSubTab] = useState<BotHubSubTab>(initialTab);
   const [creatingSession, setCreatingSession] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
+  const [knowledgeDirty, setKnowledgeDirty] = useState(false);
 
-  // Provider model catalog for Config selects (P1-11)
+  // Provider model catalog & knowledge skill catalog for Config pickers
   const [providerCatalog, setProviderCatalog] = useState<ProviderCatalogEntry[]>([]);
+  const [availableSkills, setAvailableSkills] = useState<SkillCatalogItem[]>([]);
+  const [compiledSkillsSnapshot, setCompiledSkillsSnapshot] = useState<
+    Array<{ name: string; description: string; scope?: string }>
+  >([]);
+
+  // Compiled System Prompt Preview drawer/modal state (PR-C-5)
+  const [promptPreviewOpen, setPromptPreviewOpen] = useState(false);
+  const [promptPreviewLoading, setPromptPreviewLoading] = useState(false);
+  const [promptPreviewError, setPromptPreviewError] = useState<string | null>(null);
+  const [promptContext, setPromptContext] = useState<CompiledKnowledgeContextResponse | null>(null);
+  const [promptPreviewView, setPromptPreviewView] = useState<"full" | "layers">("full");
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
 
   // Bot Settings form state
   const [name, setName] = useState(bot.name);
@@ -198,8 +333,17 @@ export function BotHubView({
     bot.acpPermissionPolicy ?? "auto_l1",
   );
   const [homeDir, setHomeDir] = useState(bot.homeDir);
-  const [enabledSkillsText, setEnabledSkillsText] = useState((bot.enabledSkills ?? []).join(", "));
-  const [skillPacksText, setSkillPacksText] = useState((bot.skillPacks ?? []).join(", "));
+  const [enabledSkillsList, setEnabledSkillsList] = useState<string[]>(() =>
+    normalizeStringList(bot.enabledSkills ?? []),
+  );
+  const [skillPacksList, setSkillPacksList] = useState<string[]>(() =>
+    normalizeStringList(bot.skillPacks ?? []),
+  );
+  const [skillInputDraft, setSkillInputDraft] = useState("");
+  const [skillDropdownOpen, setSkillDropdownOpen] = useState(false);
+  const [packInputDraft, setPackInputDraft] = useState("");
+  const [packDropdownOpen, setPackDropdownOpen] = useState(false);
+  const [hoveredPack, setHoveredPack] = useState<string | null>(null);
   const [maxDelegationDepth, setMaxDelegationDepth] = useState(String(bot.maxDelegationDepth ?? 3));
   const [tokenBudgetPerRoot, setTokenBudgetPerRoot] = useState(
     bot.tokenBudgetPerRoot !== undefined && bot.tokenBudgetPerRoot !== null
@@ -222,6 +366,30 @@ export function BotHubView({
   const [runningCronId, setRunningCronId] = useState<string | null>(null);
   const [expandedCronPrompts, setExpandedCronPrompts] = useState<Record<string, boolean>>({});
 
+  const resetConfigFormFromBot = useCallback((targetBot: BotSummary) => {
+    setName(targetBot.name);
+    setDescription(targetBot.description ?? "");
+    setDefaultProjectId(targetBot.defaultProjectId ?? "");
+    setDefaultNodeId(targetBot.defaultNodeId);
+    setDefaultProvider(targetBot.defaultProvider);
+    setDefaultModel(targetBot.defaultModel);
+    setCustomModelMode(false);
+    setDefaultEffort(targetBot.defaultEffort);
+    setPermissionPolicy(normalizePermissionCapability(targetBot.permissionPolicy));
+    setAcpPermissionPolicy(targetBot.acpPermissionPolicy ?? "auto_l1");
+    setHomeDir(targetBot.homeDir);
+    setEnabledSkillsList(normalizeStringList(targetBot.enabledSkills ?? []));
+    setSkillPacksList(normalizeStringList(targetBot.skillPacks ?? []));
+    setSkillInputDraft("");
+    setPackInputDraft("");
+    setMaxDelegationDepth(String(targetBot.maxDelegationDepth ?? 3));
+    setTokenBudgetPerRoot(
+      targetBot.tokenBudgetPerRoot !== undefined && targetBot.tokenBudgetPerRoot !== null
+        ? String(targetBot.tokenBudgetPerRoot)
+        : String(DEFAULT_TOKEN_BUDGET_PER_ROOT),
+    );
+  }, []);
+
   // Keep current subTab when switching between Bots (P1-09); only sync when initialTab prop changes
   useEffect(() => {
     setSubTab(initialTab);
@@ -240,27 +408,138 @@ export function BotHubView({
     };
   }, [hubUrl]);
 
+  // Fetch available skills from knowledge tree & compiled context for Config multi-select pickers
   useEffect(() => {
-    setName(bot.name);
-    setDescription(bot.description ?? "");
-    setDefaultProjectId(bot.defaultProjectId ?? "");
-    setDefaultNodeId(bot.defaultNodeId);
-    setDefaultProvider(bot.defaultProvider);
-    setDefaultModel(bot.defaultModel);
-    setCustomModelMode(false);
-    setDefaultEffort(bot.defaultEffort);
-    setPermissionPolicy(normalizePermissionCapability(bot.permissionPolicy));
-    setAcpPermissionPolicy(bot.acpPermissionPolicy ?? "auto_l1");
-    setHomeDir(bot.homeDir);
-    setEnabledSkillsText((bot.enabledSkills ?? []).join(", "));
-    setSkillPacksText((bot.skillPacks ?? []).join(", "));
-    setMaxDelegationDepth(String(bot.maxDelegationDepth ?? 3));
-    setTokenBudgetPerRoot(
+    let cancelled = false;
+    void hubFetch<KnowledgeTreeResponse>(
+      hubUrl,
+      `/api/v1/bots/${encodeURIComponent(bot.id)}/knowledge/tree`,
+    )
+      .then((res) => {
+        if (cancelled) return;
+        const map = new Map<string, SkillCatalogItem>();
+        const pushNode = (node: { path: string; kind: string; scope: "bot" | "global" | "external"; description?: string }) => {
+          if (node.kind !== "skill") return;
+          const slug = extractSkillSlugFromPath(node.path);
+          if (!slug || map.has(slug)) return;
+          map.set(slug, {
+            name: slug,
+            scope: node.scope,
+            description: node.description,
+            path: node.path,
+          });
+        };
+        for (const n of res.files ?? []) pushNode(n);
+        for (const n of res.globalFiles ?? []) pushNode(n);
+        for (const n of res.externalSkills ?? []) pushNode(n);
+        setAvailableSkills([...map.values()].sort((a, b) => a.name.localeCompare(b.name)));
+      })
+      .catch(() => undefined);
+
+    void hubFetch<CompiledKnowledgeContextResponse>(
+      hubUrl,
+      `/api/v1/knowledge/context?botId=${encodeURIComponent(bot.id)}`,
+    )
+      .then((res) => {
+        if (!cancelled) {
+          setCompiledSkillsSnapshot(res.skillIndex ?? []);
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [hubUrl, bot.id, bot.updatedAt]);
+
+  useEffect(() => {
+    resetConfigFormFromBot(bot);
+  }, [bot, resetConfigFormFromBot]);
+
+  // Auto-size 2-line description textarea cleanly when value changes
+  useEffect(() => {
+    const el = descTextareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(148, Math.max(54, el.scrollHeight))}px`;
+  }, [description, subTab]);
+
+  // Dirty-state detection on Config tab (PR-C-5)
+  const isConfigDirty = useMemo(() => {
+    const baseName = bot.name.trim();
+    const baseDesc = (bot.description ?? "").trim();
+    const baseProj = bot.defaultProjectId ?? "";
+    const baseNode = bot.defaultNodeId;
+    const baseProv = bot.defaultProvider.trim();
+    const baseModel = bot.defaultModel.trim();
+    const baseEffort = bot.defaultEffort;
+    const basePerm = normalizePermissionCapability(bot.permissionPolicy);
+    const baseAcpPerm = bot.acpPermissionPolicy ?? "auto_l1";
+    const baseHome = bot.homeDir.trim();
+    const baseSkills = normalizeStringList(bot.enabledSkills ?? []);
+    const basePacks = normalizeStringList(bot.skillPacks ?? []);
+    const baseDepth = parseMaxDelegationDepth(bot.maxDelegationDepth ?? 3, 3);
+    const baseBudget =
       bot.tokenBudgetPerRoot !== undefined && bot.tokenBudgetPerRoot !== null
-        ? String(bot.tokenBudgetPerRoot)
-        : String(DEFAULT_TOKEN_BUDGET_PER_ROOT),
+        ? bot.tokenBudgetPerRoot
+        : DEFAULT_TOKEN_BUDGET_PER_ROOT;
+
+    const curDepth = parseMaxDelegationDepth(maxDelegationDepth, 3);
+    const curBudgetParsed = parseTokenBudgetPerRoot(tokenBudgetPerRoot);
+    const budgetChanged =
+      tokenBudgetPerRoot.trim() === ""
+        ? baseBudget !== DEFAULT_TOKEN_BUDGET_PER_ROOT
+        : curBudgetParsed !== baseBudget;
+
+    return (
+      (name.trim() || baseName) !== baseName ||
+      description.trim() !== baseDesc ||
+      defaultProjectId !== baseProj ||
+      defaultNodeId !== baseNode ||
+      defaultProvider.trim() !== baseProv ||
+      defaultModel.trim() !== baseModel ||
+      defaultEffort !== baseEffort ||
+      permissionPolicy !== basePerm ||
+      acpPermissionPolicy !== baseAcpPerm ||
+      homeDir.trim() !== baseHome ||
+      !stringListsEqual(enabledSkillsList, baseSkills) ||
+      !stringListsEqual(skillPacksList, basePacks) ||
+      curDepth !== baseDepth ||
+      budgetChanged
     );
-  }, [bot]);
+  }, [
+    bot,
+    name,
+    description,
+    defaultProjectId,
+    defaultNodeId,
+    defaultProvider,
+    defaultModel,
+    defaultEffort,
+    permissionPolicy,
+    acpPermissionPolicy,
+    homeDir,
+    enabledSkillsList,
+    skillPacksList,
+    maxDelegationDepth,
+    tokenBudgetPerRoot,
+  ]);
+
+  configDirtyRef.current = isConfigDirty;
+
+  // Report unified dirty state (Knowledge editor OR Config tab) to parent navigation guard
+  useEffect(() => {
+    const anyDirty = knowledgeDirty || isConfigDirty;
+    onKnowledgeDirtyChangeRef.current?.(anyDirty);
+    onDirtyChangeRef.current?.(anyDirty);
+  }, [knowledgeDirty, isConfigDirty]);
+
+  useEffect(() => {
+    return () => {
+      onKnowledgeDirtyChangeRef.current?.(false);
+      onDirtyChangeRef.current?.(false);
+    };
+  }, []);
 
   const botNode = nodes.find((n) => n.id === bot.defaultNodeId) ?? null;
   const selectedConfigNode = nodes.find((n) => n.id === defaultNodeId) ?? null;
@@ -278,9 +557,43 @@ export function BotHubView({
   );
   const activeSessions = useMemo(() => allBotSessions.filter((s) => !s.archived), [allBotSessions]);
   const archivedSessions = useMemo(() => allBotSessions.filter((s) => s.archived), [allBotSessions]);
-  const visibleSessions = showArchived ? allBotSessions : activeSessions;
+
+  // Fold rollover chains [S1 -> S2 -> ... -> Sk] into 1 logical session item (PR-A-P0-3)
+  const foldedActiveChains = useMemo(() => foldRolloverChains(activeSessions), [activeSessions]);
+  const foldedAllChains = useMemo(() => foldRolloverChains(allBotSessions), [allBotSessions]);
+  const visibleChains = showArchived ? foldedAllChains : foldedActiveChains;
 
   const botCrons = useMemo(() => cronJobs.filter((j) => j.botId === bot.id), [cronJobs, bot.id]);
+
+  // Suggested Skill Packs collected from current Bot and sibling Bots
+  const knownSkillPacks = useMemo(() => {
+    const packSet = new Set<string>();
+    for (const p of bot.skillPacks ?? []) {
+      if (p.trim()) packSet.add(p.trim());
+    }
+    for (const other of allBots) {
+      for (const p of other.skillPacks ?? []) {
+        if (p.trim()) packSet.add(p.trim());
+      }
+    }
+    return [...packSet].sort((a, b) => a.localeCompare(b));
+  }, [bot.skillPacks, allBots]);
+
+  const filteredSkillSuggestions = useMemo(() => {
+    const q = skillInputDraft.trim().toLowerCase();
+    return availableSkills.filter((item) => {
+      if (!q) return true;
+      return (
+        item.name.toLowerCase().includes(q) ||
+        (item.description?.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [availableSkills, skillInputDraft]);
+
+  const filteredPackSuggestions = useMemo(() => {
+    const q = packInputDraft.trim().toLowerCase();
+    return knownSkillPacks.filter((pack) => (!q ? true : pack.toLowerCase().includes(q)));
+  }, [knownSkillPacks, packInputDraft]);
 
   // Available providers combining node capabilities + catalog + current value
   const providerOptions = useMemo(() => {
@@ -306,20 +619,103 @@ export function BotHubView({
     return list;
   }, [providerCatalog, defaultProvider, defaultModel]);
 
-  async function handleChangeSubTab(next: BotHubSubTab) {
-    if (next === subTab) return;
-    if (subTab === "knowledge" && knowledgeDirtyRef.current) {
-      const ok = await confirm({
-        title: "放弃未保存的知识库修改？",
-        description: "当前 Bot 知识文件仍有未提交的编辑，切换标签页后这些编辑将被清空。",
-        confirmLabel: "放弃并切换",
-        cancelLabel: "留在当前页面",
-        variant: "danger",
-      });
-      if (!ok) return;
-      knowledgeDirtyRef.current = false;
-      onKnowledgeDirtyChange?.(false);
+  const budgetPreview = useMemo(
+    () => formatTokenBudgetPreview(tokenBudgetPerRoot),
+    [tokenBudgetPerRoot],
+  );
+
+  // Compiled System Prompt preview fetcher
+  const loadCompiledPromptContext = useCallback(async () => {
+    setPromptPreviewLoading(true);
+    setPromptPreviewError(null);
+    try {
+      const res = await hubFetch<CompiledKnowledgeContextResponse>(
+        hubUrl,
+        `/api/v1/knowledge/context?botId=${encodeURIComponent(bot.id)}`,
+      );
+      setPromptContext(res);
+    } catch (err) {
+      setPromptPreviewError(err instanceof Error ? err.message : "加载编译后 System Prompt 失败");
+    } finally {
+      setPromptPreviewLoading(false);
     }
+  }, [hubUrl, bot.id]);
+
+  const openPromptPreview = useCallback(() => {
+    setPromptPreviewOpen(true);
+    void loadCompiledPromptContext();
+  }, [loadCompiledPromptContext]);
+
+  const promptLayerStats = useMemo(() => {
+    if (!promptContext) return null;
+    const fullText = promptContext.systemPromptSection ?? "";
+    const totalBytes = promptContext.byteSize || utf8ByteLength(fullText);
+    const l1Bytes = utf8ByteLength(promptContext.soulMd?.trim() ?? "");
+    const l2Bytes = utf8ByteLength(promptContext.invariantsMd?.trim() ?? "");
+    const l3Bytes = Math.max(0, totalBytes - l1Bytes - l2Bytes);
+    const safeTotal = Math.max(1, l1Bytes + l2Bytes + l3Bytes);
+    const l1Pct = Math.round((l1Bytes / safeTotal) * 100);
+    const l2Pct = Math.round((l2Bytes / safeTotal) * 100);
+    const l3Pct = Math.max(0, 100 - l1Pct - l2Pct);
+    return {
+      totalBytes,
+      totalTokens: estimatePromptTokens(fullText),
+      l1Bytes,
+      l1Tokens: estimatePromptTokens(promptContext.soulMd?.trim() ?? ""),
+      l1Pct,
+      l2Bytes,
+      l2Tokens: estimatePromptTokens(promptContext.invariantsMd?.trim() ?? ""),
+      l2Pct,
+      l3Bytes,
+      l3Tokens: Math.max(
+        0,
+        estimatePromptTokens(fullText) -
+          estimatePromptTokens(promptContext.soulMd?.trim() ?? "") -
+          estimatePromptTokens(promptContext.invariantsMd?.trim() ?? ""),
+      ),
+      l3Pct,
+      skillCount: promptContext.skillIndex?.length ?? 0,
+      invariantCount: promptContext.invariants?.length ?? 0,
+    };
+  }, [promptContext]);
+
+  // Guarded sub-tab switch with re-entrancy lock (PR-A-P0-2: fixes Radix Tabs triple-popup loop)
+  async function handleChangeSubTab(next: BotHubSubTab) {
+    if (next === subTab || confirmingRef.current) return;
+
+    if (subTab === "knowledge" && knowledgeDirtyRef.current) {
+      confirmingRef.current = true;
+      try {
+        const ok = await confirm({
+          title: "放弃未保存的知识库修改？",
+          description: "当前 Bot 知识文件仍有未提交的编辑，切换标签页后这些编辑将被清空。",
+          confirmLabel: "放弃修改并切换",
+          cancelLabel: "留在当前页",
+          variant: "danger",
+        });
+        if (!ok) return;
+        knowledgeDirtyRef.current = false;
+        setKnowledgeDirty(false);
+      } finally {
+        confirmingRef.current = false;
+      }
+    } else if (subTab === "settings" && configDirtyRef.current) {
+      confirmingRef.current = true;
+      try {
+        const ok = await confirm({
+          title: "放弃未保存的 Bot 配置修改？",
+          description: "当前 Bot 配置表单仍有未保存的修改，切换标签页后这些更改将被还原。",
+          confirmLabel: "放弃修改并切换",
+          cancelLabel: "留在当前页",
+          variant: "danger",
+        });
+        if (!ok) return;
+        resetConfigFormFromBot(bot);
+      } finally {
+        confirmingRef.current = false;
+      }
+    }
+
     setSubTab(next);
     onSubTabChange?.(next);
   }
@@ -382,8 +778,51 @@ export function BotHubView({
     }
   }
 
+  function addEnabledSkill(rawSkill: string) {
+    const parts = rawSkill
+      .split(/[,，\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return;
+    if (parts.includes("*")) {
+      setEnabledSkillsList(["*"]);
+      setSkillInputDraft("");
+      return;
+    }
+    setEnabledSkillsList((prev) =>
+      normalizeStringList([...prev.filter((s) => s !== "*"), ...parts]),
+    );
+    setSkillInputDraft("");
+  }
+
+  function toggleEnabledSkill(skillName: string) {
+    setEnabledSkillsList((prev) => {
+      if (prev.includes(skillName)) {
+        return prev.filter((s) => s !== skillName);
+      }
+      return normalizeStringList([...prev.filter((s) => s !== "*"), skillName]);
+    });
+  }
+
+  function addSkillPack(rawPack: string) {
+    const parts = rawPack
+      .split(/[,，\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return;
+    setSkillPacksList((prev) => normalizeStringList([...prev, ...parts]));
+    setPackInputDraft("");
+  }
+
+  function toggleSkillPack(packName: string) {
+    setSkillPacksList((prev) =>
+      prev.includes(packName) ? prev.filter((p) => p !== packName) : normalizeStringList([...prev, packName]),
+    );
+  }
+
   async function handleSaveSettings(e: React.FormEvent) {
     e.preventDefault();
+    if (!isConfigDirty) return;
     const trimmedBudget = tokenBudgetPerRoot.trim();
     const parsedBudget = parseTokenBudgetPerRoot(trimmedBudget);
     if (trimmedBudget !== "" && parsedBudget === undefined) {
@@ -393,14 +832,8 @@ export function BotHubView({
 
     setSavingSettings(true);
     try {
-      const enabledSkills = enabledSkillsText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const skillPacks = skillPacksText
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
+      const enabledSkills = normalizeStringList(enabledSkillsList);
+      const skillPacks = normalizeStringList(skillPacksList);
       const parsedDepth = parseMaxDelegationDepth(maxDelegationDepth, 3);
 
       await hubFetch(hubUrl, `/api/v1/bots/${encodeURIComponent(bot.id)}`, {
@@ -573,119 +1006,211 @@ export function BotHubView({
     }
   }
 
+  async function handleCopyPrompt() {
+    if (!promptContext?.systemPromptSection) return;
+    const ok = await copyTextToClipboard(promptContext.systemPromptSection);
+    if (ok) {
+      setCopiedPrompt(true);
+      toast.success("已复制编译后完整 System Prompt");
+      window.setTimeout(() => setCopiedPrompt(false), 1600);
+    } else {
+      toast.error("复制失败，请手动选中复制");
+    }
+  }
+
   return (
     <div style={{ height: "100%", display: "flex", flexDirection: "column", minWidth: 0 }}>
-      {/* Bot Top Header */}
+      {/* Unified 48px .nous-topbar aligned with sidebar 48px divider (PR-C-1, PR-A-P0-6) */}
       <header
-        data-tauri-drag-region=""
+        className="nous-topbar"
+        {...dragProps}
         style={{
-          padding: "14px 24px 0",
+          padding: `0 16px 0 ${Math.max(16, topBarLeftInset)}px`,
+          background: "var(--bg-canvas)",
+          flexWrap: "nowrap",
+        }}
+      >
+        <div
+          {...dragProps}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            minWidth: 0,
+            flex: 1,
+            height: "100%",
+          }}
+        >
+          <div
+            style={{
+              width: 26,
+              height: 26,
+              borderRadius: "var(--radius-sm)",
+              background: "var(--accent-soft)",
+              color: "var(--accent-primary)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              fontWeight: 700,
+              fontSize: 13,
+              flexShrink: 0,
+            }}
+          >
+            {bot.name.slice(0, 1).toUpperCase()}
+          </div>
+          <h1
+            {...dragProps}
+            title={bot.name}
+            style={{
+              margin: 0,
+              fontSize: "var(--font-size-md)",
+              fontWeight: 650,
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              minWidth: 0,
+            }}
+          >
+            {bot.name}
+          </h1>
+          <span
+            className={`ui-badge ${botNode?.status === "online" ? "ui-badge-ok" : "ui-badge-danger"}`}
+            style={{ flexShrink: 0 }}
+          >
+            <span className={`status-dot ${botNode?.status === "online" ? "online" : "offline"}`} />
+            <span>{botNode ? formatNodeDisplay(botNode) : bot.defaultNodeId}</span>
+          </span>
+          <span
+            className={`ui-badge mono ${formatPermissionBadge(bot.permissionPolicy).level === "L0" ? "ui-badge-warn" : ""}`}
+            style={{ flexShrink: 0 }}
+            title={formatPermissionBadge(bot.permissionPolicy).fullLabel}
+          >
+            {formatPermissionBadge(bot.permissionPolicy).shortLabel}
+          </span>
+          <span
+            className="mono"
+            title={`${bot.defaultProvider} / ${bot.defaultModel} · ${bot.defaultEffort}`}
+            style={{
+              fontSize: 11.5,
+              color: "var(--text-muted)",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              minWidth: 0,
+              flexShrink: 1,
+            }}
+          >
+            {bot.defaultProvider}/{bot.defaultModel}
+          </span>
+          <div {...dragProps} style={{ flex: "1 1 0px", alignSelf: "stretch" }} />
+        </div>
+
+        {/* Non-wrapping header action buttons so `+ 新建会话` NEVER drops to a second row */}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            flexShrink: 0,
+            flexWrap: "nowrap",
+          }}
+        >
+          <button
+            type="button"
+            className="ui-btn ui-btn-sm"
+            onClick={openPromptPreview}
+            title="编译后完整 System Prompt 预览 (L1 SOUL + L2 INVARIANTS + L3 Skill 索引)"
+          >
+            <FileCode2 size={13} />
+            <span>System Prompt 预览</span>
+          </button>
+          <button
+            type="button"
+            className="ui-btn ui-btn-primary ui-btn-sm"
+            disabled={creatingSession}
+            onClick={() => void handleStartChat()}
+          >
+            <Plus size={14} />
+            <span>{creatingSession ? "创建中..." : "新建会话"}</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Compact Sub-header with optional Bot Description + Smooth Horizontal-Scroll Radix Tabs */}
+      <div
+        style={{
+          padding: "0 16px",
           borderBottom: "1px solid var(--border-hairline)",
           background: "var(--bg-canvas)",
           flexShrink: 0,
         }}
       >
-        <div
-          data-tauri-drag-region=""
-          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}
-        >
-          <div data-tauri-drag-region="" style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
-            <div
-              style={{
-                width: 40,
-                height: 40,
-                borderRadius: 11,
-                background: "var(--accent-soft)",
-                color: "var(--accent-primary)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                fontWeight: 700,
-                fontSize: 17,
-                flexShrink: 0,
-              }}
-            >
-              {bot.name.slice(0, 1).toUpperCase()}
-            </div>
-            <div data-tauri-drag-region="" style={{ minWidth: 0 }}>
-              <div data-tauri-drag-region="" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <h1 data-tauri-drag-region="" style={{ margin: 0, fontSize: 18, fontWeight: 650 }}>{bot.name}</h1>
-                <span className={`ui-badge ${botNode?.status === "online" ? "ui-badge-ok" : "ui-badge-danger"}`}>
-                  <span className={`status-dot ${botNode?.status === "online" ? "online" : "offline"}`} />
-                  {botNode ? formatNodeDisplay(botNode) : bot.defaultNodeId}
-                </span>
-                <span
-                  className={`ui-badge mono ${formatPermissionBadge(bot.permissionPolicy).level === "L0" ? "ui-badge-warn" : ""}`}
-                  title={formatPermissionBadge(bot.permissionPolicy).fullLabel}
-                >
-                  {formatPermissionBadge(bot.permissionPolicy).shortLabel}
-                </span>
-              </div>
-              <div className="mono" style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
-                {bot.defaultProvider} / {bot.defaultModel} · {bot.defaultEffort}
-              </div>
-              {bot.description && (
-                <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>
-                  {bot.description}
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div data-tauri-drag-region="" style={{ flex: "1 1 0px", minWidth: 8, alignSelf: "stretch" }} />
-
-          <button
-            type="button"
-            className="ui-btn ui-btn-primary"
-            disabled={creatingSession}
-            onClick={() => void handleStartChat()}
+        {bot.description && (
+          <div
+            style={{
+              paddingTop: 6,
+              fontSize: 12,
+              color: "var(--text-secondary)",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+            title={bot.description}
           >
-            <Plus size={15} />
-            <span>{creatingSession ? "创建中..." : "新建会话"}</span>
-          </button>
-        </div>
-
-        {/* Sub-tabs */}
-        <Tabs.Root value={subTab} onValueChange={(v) => void handleChangeSubTab(v as BotHubSubTab)}>
-          <Tabs.List style={{ display: "flex", gap: 4, marginTop: 12, overflowX: "auto" }}>
-            {(
-              [
-                { id: "chats", label: `对话 (${activeSessions.length})`, icon: MessageSquare },
-                { id: "knowledge", label: "知识与技能 (SOUL & Skills)", icon: BookOpen },
-                { id: "cron", label: `定时任务 (${botCrons.length})`, icon: Clock },
-                { id: "settings", label: "配置 (Model / Node)", icon: Settings },
-              ] as const
-            ).map((item) => {
-              const Icon = item.icon;
-              const active = subTab === item.id;
-              return (
-                <Tabs.Trigger
-                  key={item.id}
-                  value={item.id}
-                  style={{
-                    border: "none",
-                    borderBottom: `2px solid ${active ? "var(--accent-primary)" : "transparent"}`,
-                    background: "transparent",
-                    padding: "8px 12px 10px",
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 6,
-                    fontSize: 13,
-                    fontWeight: active ? 600 : 500,
-                    color: active ? "var(--accent-primary)" : "var(--text-secondary)",
-                    cursor: "pointer",
-                    whiteSpace: "nowrap",
-                    flexShrink: 0,
-                  }}
-                >
-                  <Icon size={14} />
-                  <span>{item.label}</span>
-                </Tabs.Trigger>
-              );
-            })}
-          </Tabs.List>
+            {bot.description}
+          </div>
+        )}
+        <Tabs.Root
+          value={subTab}
+          activationMode="manual"
+          onValueChange={(v) => void handleChangeSubTab(v as BotHubSubTab)}
+        >
+          <div className="nous-scroll-tabs-wrap">
+            <Tabs.List className="nous-scroll-tabs">
+              {(
+                [
+                  { id: "chats", label: `对话 (${foldedActiveChains.length})`, icon: MessageSquare },
+                  { id: "knowledge", label: "知识与技能 (SOUL & Skills)", icon: BookOpen },
+                  { id: "cron", label: `定时任务 (${botCrons.length})`, icon: Clock },
+                  {
+                    id: "settings",
+                    label: isConfigDirty ? "配置 (未保存)" : "配置 (Model / Node)",
+                    icon: Settings,
+                  },
+                ] as const
+              ).map((item) => {
+                const Icon = item.icon;
+                const active = subTab === item.id;
+                return (
+                  <Tabs.Trigger
+                    key={item.id}
+                    value={item.id}
+                    className="nous-touch-target"
+                    style={{
+                      border: "none",
+                      borderBottom: `2px solid ${active ? "var(--accent-primary)" : "transparent"}`,
+                      background: "transparent",
+                      padding: "8px 12px 9px",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                      fontSize: 13,
+                      fontWeight: active ? 600 : 500,
+                      color: active ? "var(--accent-primary)" : "var(--text-secondary)",
+                      cursor: "pointer",
+                      whiteSpace: "nowrap",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Icon size={14} />
+                    <span>{item.label}</span>
+                  </Tabs.Trigger>
+                );
+              })}
+            </Tabs.List>
+          </div>
         </Tabs.Root>
-      </header>
+      </div>
 
       {/* Sub-tab Body — overflowY: hidden for Knowledge tab prevents double scrollbars (P0-07) */}
       <div
@@ -693,13 +1218,13 @@ export function BotHubView({
           flex: 1,
           minHeight: 0,
           overflowY: subTab === "knowledge" ? "hidden" : "auto",
-          padding: subTab === "knowledge" ? "14px 18px" : "20px 24px",
+          padding: subTab === "knowledge" ? "12px 16px" : "20px 24px",
           display: subTab === "knowledge" ? "flex" : "block",
           flexDirection: "column",
         }}
       >
         {subTab === "chats" && (
-          <div style={{ maxWidth: 840, display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ maxWidth: 840, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 10 }}>
             {archivedSessions.length > 0 && (
               <div style={{ display: "flex", justifyContent: "flex-end" }}>
                 <button
@@ -717,11 +1242,11 @@ export function BotHubView({
               </div>
             )}
 
-            {visibleSessions.length === 0 ? (
+            {visibleChains.length === 0 ? (
               <div
                 style={{
                   padding: "44px 20px",
-                  borderRadius: 12,
+                  borderRadius: "var(--radius-md)",
                   border: "1px dashed var(--border-strong)",
                   textAlign: "center",
                   color: "var(--text-muted)",
@@ -737,14 +1262,16 @@ export function BotHubView({
                 </button>
               </div>
             ) : (
-              visibleSessions.map((sess) => {
-                const statusInfo = sessionStatusMeta(sess.status);
+              visibleChains.map((chain) => {
+                const sess = chain.latest;
+                const statusInfo = getSessionStatusMeta(sess.status);
                 const titleText = getSessionDisplayTitle(sess, bot.name);
-                const previewText =
+                const rawPreview =
                   sess.lastMessagePreview?.trim() ||
                   (sess.firstUserPreview?.trim() && sess.firstUserPreview.trim() !== titleText
                     ? sess.firstUserPreview.trim()
                     : "");
+                const previewText = rawPreview ? stripMarkdownSummary(rawPreview, 160) : "";
 
                 return (
                   <div
@@ -761,7 +1288,7 @@ export function BotHubView({
                     style={{
                       width: "100%",
                       border: "1px solid var(--border-hairline)",
-                      borderRadius: 11,
+                      borderRadius: "var(--radius-md)",
                       background: "var(--bg-surface)",
                       opacity: sess.archived ? 0.65 : 1,
                       padding: "12px 14px",
@@ -776,7 +1303,7 @@ export function BotHubView({
                   >
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-                        <span className={`status-dot ${statusInfo.dotClass}`} />
+                        <span className={`status-dot ${statusInfo.dotClass}`} title={statusInfo.label} />
                         {sess.pinned && <Pin size={12} color="var(--accent-primary)" style={{ flexShrink: 0 }} />}
                         <span
                           style={{
@@ -790,19 +1317,18 @@ export function BotHubView({
                         >
                           {titleText}
                         </span>
-                        {statusInfo.label && (
-                          <span
-                            className={`ui-badge ${
-                              sess.status === "failed"
-                                ? "ui-badge-danger"
-                                : sess.status === "awaiting_approval"
-                                  ? "ui-badge-warn"
-                                  : sess.status === "running"
-                                    ? "ui-badge-accent"
-                                    : ""
-                            }`}
-                          >
+                        {statusInfo.status !== "idle" && (
+                          <span className={`ui-badge ${statusInfo.badgeClass}`}>
                             {statusInfo.label}
+                          </span>
+                        )}
+                        {chain.segmentCount > 1 && (
+                          <span
+                            className="ui-badge mono"
+                            title={`已自动折叠 ${chain.segmentCount} 段滚新会话`}
+                          >
+                            <Layers size={10} />
+                            <span>{chain.segmentCount} 段</span>
                           </span>
                         )}
                         {sess.archived && <span className="ui-badge">已归档</span>}
@@ -857,7 +1383,7 @@ export function BotHubView({
                       </button>
                       <button
                         type="button"
-                        className="ui-btn ui-btn-danger ui-btn-xs"
+                        className="ui-btn ui-btn-danger-ghost ui-btn-xs"
                         onClick={(e) => void handleDeleteSession(e, sess)}
                         title="删除会话"
                         aria-label="删除会话"
@@ -879,16 +1405,19 @@ export function BotHubView({
               hubUrl={hubUrl}
               botId={bot.id}
               theme={theme}
+              enabledSkills={bot.enabledSkills}
+              skillPacks={bot.skillPacks}
+              onOpenPromptPreview={openPromptPreview}
               onDirtyChange={(dirty) => {
                 knowledgeDirtyRef.current = dirty;
-                onKnowledgeDirtyChange?.(dirty);
+                setKnowledgeDirty(dirty);
               }}
             />
           </div>
         )}
 
         {subTab === "cron" && (
-          <div style={{ maxWidth: 840, display: "flex", flexDirection: "column", gap: 14 }}>
+          <div style={{ maxWidth: 840, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 14 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
               <div>
                 <div style={{ fontSize: 14, fontWeight: 650 }}>{bot.name} 的定时任务 ({botCrons.length})</div>
@@ -910,7 +1439,7 @@ export function BotHubView({
               <div
                 style={{
                   padding: "36px 20px",
-                  borderRadius: 12,
+                  borderRadius: "var(--radius-md)",
                   border: "1px dashed var(--border-strong)",
                   textAlign: "center",
                   color: "var(--text-muted)",
@@ -931,7 +1460,7 @@ export function BotHubView({
                     key={job.id}
                     style={{
                       border: "1px solid var(--border-hairline)",
-                      borderRadius: 11,
+                      borderRadius: "var(--radius-md)",
                       padding: "13px 15px",
                       background: "var(--bg-surface)",
                       display: "flex",
@@ -1003,7 +1532,7 @@ export function BotHubView({
                         </button>
                         <button
                           type="button"
-                          className="ui-btn ui-btn-danger ui-btn-xs"
+                          className="ui-btn ui-btn-danger-ghost ui-btn-xs"
                           onClick={() => void handleDeleteCron(job)}
                           aria-label={`删除定时任务 ${job.name}`}
                         >
@@ -1016,7 +1545,7 @@ export function BotHubView({
                       <div
                         style={{
                           padding: "8px 10px",
-                          borderRadius: 8,
+                          borderRadius: "var(--radius-sm)",
                           background: "var(--bg-subtle)",
                           fontSize: 12.5,
                           color: "var(--text-secondary)",
@@ -1062,13 +1591,13 @@ export function BotHubView({
         {subTab === "settings" && (
           <form
             onSubmit={(e) => void handleSaveSettings(e)}
-            style={{ maxWidth: 720, display: "flex", flexDirection: "column", gap: 16 }}
+            style={{ maxWidth: 840, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 16 }}
           >
             {/* Card 1: Identity & Execution Target */}
             <section
               style={{
                 border: "1px solid var(--border-hairline)",
-                borderRadius: 12,
+                borderRadius: "var(--radius-md)",
                 padding: 16,
                 background: "var(--bg-surface)",
                 display: "flex",
@@ -1076,8 +1605,11 @@ export function BotHubView({
                 gap: 12,
               }}
             >
-              <div style={{ fontSize: 13.5, fontWeight: 650 }}>基本身份与执行节点</div>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <div style={{ fontSize: 13.5, fontWeight: 650 }}>基本身份与执行节点</div>
+                {isConfigDirty && <span className="ui-badge ui-badge-warn">有未保存修改</span>}
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 260px), 1fr))", gap: 12 }}>
                 <div>
                   <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Bot 名称</label>
                   <input className="ui-input" value={name} onChange={(e) => setName(e.target.value)} />
@@ -1097,14 +1629,17 @@ export function BotHubView({
                 <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
                   职责描述（可选，供多 Bot 委派发现）
                 </label>
-                <input
-                  className="ui-input"
+                <textarea
+                  ref={descTextareaRef}
+                  rows={2}
+                  className="ui-textarea"
+                  style={{ resize: "vertical", minHeight: 54, lineHeight: 1.5 }}
                   placeholder="例如：专注后端架构审阅与只读问题排查（留空时自动提取 SOUL.md 首段）"
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
                 />
               </div>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 260px), 1fr))", gap: 12 }}>
                 <div>
                   <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
                     默认工作目录 (homeDir)
@@ -1135,7 +1670,7 @@ export function BotHubView({
             <section
               style={{
                 border: "1px solid var(--border-hairline)",
-                borderRadius: 12,
+                borderRadius: "var(--radius-md)",
                 padding: 16,
                 background: "var(--bg-surface)",
                 display: "flex",
@@ -1144,7 +1679,7 @@ export function BotHubView({
               }}
             >
               <div style={{ fontSize: 13.5, fontWeight: 650 }}>模型与推理档位</div>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 12 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 210px), 1fr))", gap: 12 }}>
                 <div>
                   <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>默认 Provider</label>
                   <select
@@ -1217,11 +1752,11 @@ export function BotHubView({
               </div>
             </section>
 
-            {/* Card 3: Security, Permissions & Delegation Budget */}
+            {/* Card 3: Security, Permissions & Delegation Budget — 2-column grid to prevent clipping (PR-C-5) */}
             <section
               style={{
                 border: "1px solid var(--border-hairline)",
-                borderRadius: 12,
+                borderRadius: "var(--radius-md)",
                 padding: 16,
                 background: "var(--bg-surface)",
                 display: "flex",
@@ -1230,7 +1765,13 @@ export function BotHubView({
               }}
             >
               <div style={{ fontSize: 13.5, fontWeight: 650 }}>权限护栏与多 Bot 委派配额</div>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 340px), 1fr))",
+                  gap: 14,
+                }}
+              >
                 <div>
                   <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
                     Bot 能力上限
@@ -1298,12 +1839,29 @@ export function BotHubView({
                 </div>
 
                 <div>
-                  <label
-                    htmlFor="bot-token-budget-input"
-                    style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      marginBottom: 4,
+                      flexWrap: "wrap",
+                    }}
                   >
-                    根任务有效 Token 预算 (tokenBudgetPerRoot)
-                  </label>
+                    <label
+                      htmlFor="bot-token-budget-input"
+                      style={{ fontSize: 12, fontWeight: 600 }}
+                    >
+                      根任务有效 Token 预算 (tokenBudgetPerRoot)
+                    </label>
+                    <span
+                      className={`ui-badge mono ${budgetPreview.isError ? "ui-badge-danger" : "ui-badge-accent"}`}
+                      data-testid="token-budget-preview"
+                    >
+                      {budgetPreview.label}
+                    </span>
+                  </div>
                   <input
                     id="bot-token-budget-input"
                     type="number"
@@ -1315,56 +1873,431 @@ export function BotHubView({
                     onChange={(e) => setTokenBudgetPerRoot(e.target.value)}
                   />
                   <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4, lineHeight: 1.45 }}>
-                    系统默认 <code className="mono">10000000</code>（缓存命中按 10% 折算）；填{" "}
+                    系统默认 <code className="mono">10,000,000</code>（缓存命中按 10% 折算）；填{" "}
                     <code className="mono">0</code> 表示无上限（unlimited）。
                   </div>
                 </div>
               </div>
             </section>
 
-            {/* Card 4: Skills */}
+            {/* Card 4: Visual Multi-Select Capsule Pickers for Skills & Skill Packs (PR-C-5) */}
             <section
               style={{
                 border: "1px solid var(--border-hairline)",
-                borderRadius: 12,
+                borderRadius: "var(--radius-md)",
                 padding: 16,
                 background: "var(--bg-surface)",
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
-                gap: 12,
+                display: "flex",
+                flexDirection: "column",
+                gap: 14,
               }}
             >
-              <div>
-                <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                  启用技能 (逗号分隔，留空或 * 为全部)
-                </label>
-                <input
-                  className="ui-input mono"
-                  value={enabledSkillsText}
-                  onChange={(e) => setEnabledSkillsText(e.target.value)}
-                />
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <div style={{ fontSize: 13.5, fontWeight: 650 }}>技能白名单与 Skill Packs</div>
+                <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                  留空或选择 <code className="mono">*</code> 时自动启用全部可见技能
+                </span>
               </div>
-              <div>
-                <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
-                  Skill Packs (逗号分隔)
-                </label>
-                <input
-                  className="ui-input mono"
-                  value={skillPacksText}
-                  onChange={(e) => setSkillPacksText(e.target.value)}
-                />
+
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 340px), 1fr))",
+                  gap: 14,
+                }}
+              >
+                {/* Enabled Skills Capsule Picker */}
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                    <label style={{ fontSize: 12, fontWeight: 600 }}>启用技能 (enabledSkills)</label>
+                    <div style={{ display: "inline-flex", gap: 4 }}>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        style={{ height: 20, fontSize: 11 }}
+                        onClick={() => setEnabledSkillsList(["*"])}
+                      >
+                        全部 (*)
+                      </button>
+                      {enabledSkillsList.length > 0 && (
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          style={{ height: 20, fontSize: 11 }}
+                          onClick={() => setEnabledSkillsList([])}
+                        >
+                          清空
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Selected Capsules */}
+                  <div
+                    style={{
+                      minHeight: 38,
+                      padding: "6px 8px",
+                      borderRadius: "var(--radius-sm)",
+                      border: "1px solid var(--border-hairline)",
+                      background: "var(--bg-subtle)",
+                      display: "flex",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      gap: 6,
+                    }}
+                  >
+                    {enabledSkillsList.length === 0 ? (
+                      <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                        {skillPacksList.length > 0
+                          ? "当前仅按右侧 Skill Packs 过滤技能"
+                          : "全部可用技能生效（默认）"}
+                      </span>
+                    ) : (
+                      enabledSkillsList.map((skill) => {
+                        const info = availableSkills.find((s) => s.name === skill);
+                        return (
+                          <span
+                            key={skill}
+                            className="ui-badge ui-badge-accent mono"
+                            title={info?.description || skill}
+                            style={{ padding: "2px 6px 2px 8px", gap: 4 }}
+                          >
+                            <span>{skill === "*" ? "* (全部技能)" : skill}</span>
+                            <button
+                              type="button"
+                              aria-label={`移除技能 ${skill}`}
+                              onClick={() =>
+                                setEnabledSkillsList((prev) => prev.filter((item) => item !== skill))
+                              }
+                              style={{
+                                border: "none",
+                                background: "transparent",
+                                color: "inherit",
+                                cursor: "pointer",
+                                padding: 0,
+                                display: "inline-flex",
+                              }}
+                            >
+                              <X size={11} />
+                            </button>
+                          </span>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  {/* Search & Custom Fallback Input + Dropdown */}
+                  <div style={{ position: "relative" }}>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <input
+                        className="ui-input mono"
+                        style={{ flex: 1, fontSize: 12 }}
+                        placeholder="搜索可选技能或输入自定义名称后回车..."
+                        value={skillInputDraft}
+                        onFocus={() => setSkillDropdownOpen(true)}
+                        onBlur={() => window.setTimeout(() => setSkillDropdownOpen(false), 160)}
+                        onChange={(e) => {
+                          setSkillInputDraft(e.target.value);
+                          setSkillDropdownOpen(true);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            addEnabledSkill(skillInputDraft);
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-xs"
+                        style={{ height: 32, padding: "0 10px" }}
+                        disabled={!skillInputDraft.trim()}
+                        onClick={() => addEnabledSkill(skillInputDraft)}
+                      >
+                        <Plus size={12} />
+                        <span>添加</span>
+                      </button>
+                    </div>
+
+                    {skillDropdownOpen && filteredSkillSuggestions.length > 0 && (
+                      <div
+                        className="radix-menu"
+                        style={{
+                          position: "absolute",
+                          top: "calc(100% + 4px)",
+                          left: 0,
+                          right: 0,
+                          maxHeight: 210,
+                          overflowY: "auto",
+                        }}
+                      >
+                        {filteredSkillSuggestions.map((item) => {
+                          const selected = enabledSkillsList.includes(item.name);
+                          return (
+                            <button
+                              key={item.name}
+                              type="button"
+                              className="radix-menu-item"
+                              style={{
+                                width: "100%",
+                                border: "none",
+                                background: selected ? "var(--bg-active)" : "transparent",
+                                textAlign: "left",
+                              }}
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                toggleEnabledSkill(item.name);
+                              }}
+                            >
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                  <span className="mono" style={{ fontWeight: 600, fontSize: 12 }}>
+                                    {item.name}
+                                  </span>
+                                  <span className="ui-badge" style={{ fontSize: 10 }}>
+                                    {SKILL_SCOPE_LABELS[item.scope]}
+                                  </span>
+                                </div>
+                                {item.description && (
+                                  <div
+                                    style={{
+                                      fontSize: 11,
+                                      color: "var(--text-muted)",
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                      marginTop: 2,
+                                    }}
+                                  >
+                                    {item.description}
+                                  </div>
+                                )}
+                              </div>
+                              {selected && <Check size={13} color="var(--accent-primary)" style={{ flexShrink: 0 }} />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Skill Packs Capsule Picker with Hover Preview */}
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                    <label style={{ fontSize: 12, fontWeight: 600 }}>Skill Packs (skillPacks)</label>
+                    {skillPacksList.length > 0 && (
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        style={{ height: 20, fontSize: 11 }}
+                        onClick={() => setSkillPacksList([])}
+                      >
+                        清空
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Selected Pack Capsules */}
+                  <div
+                    style={{
+                      minHeight: 38,
+                      padding: "6px 8px",
+                      borderRadius: "var(--radius-sm)",
+                      border: "1px solid var(--border-hairline)",
+                      background: "var(--bg-subtle)",
+                      display: "flex",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      gap: 6,
+                    }}
+                  >
+                    {skillPacksList.length === 0 ? (
+                      <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                        未绑定 Skill Pack（可按角色复用 <code className="mono">packs/*.json</code>）
+                      </span>
+                    ) : (
+                      skillPacksList.map((pack) => (
+                        <span
+                          key={pack}
+                          className="ui-badge ui-badge-ok mono"
+                          onMouseEnter={() => setHoveredPack(pack)}
+                          onMouseLeave={() => setHoveredPack((cur) => (cur === pack ? null : cur))}
+                          title={`Skill Pack: packs/${pack}.json`}
+                          style={{ padding: "2px 6px 2px 8px", gap: 4, cursor: "default" }}
+                        >
+                          <Package size={10} />
+                          <span>{pack}</span>
+                          <button
+                            type="button"
+                            aria-label={`移除 Skill Pack ${pack}`}
+                            onClick={() =>
+                              setSkillPacksList((prev) => prev.filter((item) => item !== pack))
+                            }
+                            style={{
+                              border: "none",
+                              background: "transparent",
+                              color: "inherit",
+                              cursor: "pointer",
+                              padding: 0,
+                              display: "inline-flex",
+                            }}
+                          >
+                            <X size={11} />
+                          </button>
+                        </span>
+                      ))
+                    )}
+                  </div>
+
+                  {/* Hover / Active Pack Preview Card */}
+                  {hoveredPack && (
+                    <div
+                      style={{
+                        padding: "7px 10px",
+                        borderRadius: "var(--radius-sm)",
+                        background: "var(--bg-subtle)",
+                        border: "1px solid var(--border-hairline)",
+                        fontSize: 11.5,
+                        color: "var(--text-secondary)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 4,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
+                        <Package size={12} color="var(--accent-teal)" />
+                        <span className="mono">packs/{hoveredPack}.json</span>
+                      </div>
+                      {compiledSkillsSnapshot.length > 0 && (bot.skillPacks ?? []).includes(hoveredPack) ? (
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                          <span style={{ color: "var(--text-muted)" }}>当前已编译技能：</span>
+                          {compiledSkillsSnapshot.slice(0, 8).map((s) => (
+                            <span key={s.name} className="ui-badge mono" style={{ fontSize: 10 }}>
+                              {s.name}
+                            </span>
+                          ))}
+                          {compiledSkillsSnapshot.length > 8 && (
+                            <span style={{ color: "var(--text-muted)" }}>
+                              +{compiledSkillsSnapshot.length - 8} 项
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        <div style={{ color: "var(--text-muted)" }}>
+                          保存配置后将自动解析该 Pack 内的技能清单并注入编译后 System Prompt。
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Pack Input + Dropdown Suggestions + Custom Entry Fallback */}
+                  <div style={{ position: "relative" }}>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <input
+                        className="ui-input mono"
+                        style={{ flex: 1, fontSize: 12 }}
+                        placeholder="选择已有 Pack 或输入自定义 Pack 名称后回车..."
+                        value={packInputDraft}
+                        onFocus={() => setPackDropdownOpen(true)}
+                        onBlur={() => window.setTimeout(() => setPackDropdownOpen(false), 160)}
+                        onChange={(e) => {
+                          setPackInputDraft(e.target.value);
+                          setPackDropdownOpen(true);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            addSkillPack(packInputDraft);
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-xs"
+                        style={{ height: 32, padding: "0 10px" }}
+                        disabled={!packInputDraft.trim()}
+                        onClick={() => addSkillPack(packInputDraft)}
+                      >
+                        <Plus size={12} />
+                        <span>添加</span>
+                      </button>
+                    </div>
+
+                    {packDropdownOpen && filteredPackSuggestions.length > 0 && (
+                      <div
+                        className="radix-menu"
+                        style={{
+                          position: "absolute",
+                          top: "calc(100% + 4px)",
+                          left: 0,
+                          right: 0,
+                          maxHeight: 180,
+                          overflowY: "auto",
+                        }}
+                      >
+                        {filteredPackSuggestions.map((pack) => {
+                          const selected = skillPacksList.includes(pack);
+                          return (
+                            <button
+                              key={pack}
+                              type="button"
+                              className="radix-menu-item"
+                              style={{
+                                width: "100%",
+                                border: "none",
+                                background: selected ? "var(--bg-active)" : "transparent",
+                                textAlign: "left",
+                              }}
+                              onMouseEnter={() => setHoveredPack(pack)}
+                              onMouseLeave={() => setHoveredPack((cur) => (cur === pack ? null : cur))}
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                toggleSkillPack(pack);
+                              }}
+                            >
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                                <Package size={12} color="var(--accent-teal)" />
+                                <span className="mono" style={{ fontWeight: 600, fontSize: 12 }}>
+                                  {pack}
+                                </span>
+                              </span>
+                              {selected && <Check size={13} color="var(--accent-primary)" />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
               </div>
             </section>
 
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-              <button type="submit" className="ui-btn ui-btn-primary" disabled={savingSettings}>
-                <Save size={14} />
-                <span>{savingSettings ? "保存中..." : "保存 Bot 配置"}</span>
-              </button>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <button
+                  type="submit"
+                  className="ui-btn ui-btn-primary"
+                  disabled={!isConfigDirty || savingSettings || budgetPreview.isError}
+                >
+                  <Save size={14} />
+                  <span>{savingSettings ? "保存中..." : "保存 Bot 配置"}</span>
+                </button>
+                {isConfigDirty && (
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-sm"
+                    onClick={() => resetConfigFormFromBot(bot)}
+                  >
+                    <RotateCcw size={13} />
+                    <span>还原修改</span>
+                  </button>
+                )}
+              </div>
 
               <button
                 type="button"
-                className="ui-btn ui-btn-danger"
+                className="ui-btn ui-btn-danger-ghost"
                 disabled={deletingBot}
                 onClick={() => void handleDeleteBot()}
               >
@@ -1375,6 +2308,323 @@ export function BotHubView({
           </form>
         )}
       </div>
+
+      {/* Compiled Full System Prompt Preview Drawer/Modal (PR-C-5: strictly L1 + L2 + L3) */}
+      <Dialog.Root open={promptPreviewOpen} onOpenChange={setPromptPreviewOpen}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="radix-overlay" />
+          <Dialog.Content
+            className="radix-content"
+            style={{
+              width: "min(860px, calc(100vw - 24px))",
+              maxHeight: "calc(100vh - 48px)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 12,
+              overflow: "hidden",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexShrink: 0 }}>
+              <div style={{ minWidth: 0 }}>
+                <Dialog.Title style={{ margin: 0, fontSize: 16, fontWeight: 650, display: "flex", alignItems: "center", gap: 8 }}>
+                  <FileCode2 size={17} color="var(--accent-primary)" />
+                  <span>编译后完整 System Prompt 预览 · {bot.name}</span>
+                </Dialog.Title>
+                <Dialog.Description style={{ margin: "3px 0 0", fontSize: 12, color: "var(--text-muted)" }}>
+                  实时调用 <code className="mono">GET /api/v1/knowledge/context</code> 呈现 L1 SOUL + L2 INVARIANTS + L3 Skill 索引拼装结果。
+                </Dialog.Description>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-xs"
+                  disabled={promptPreviewLoading}
+                  onClick={() => void loadCompiledPromptContext()}
+                >
+                  <RefreshCw size={12} className={promptPreviewLoading ? "animate-spin" : ""} />
+                  <span>刷新</span>
+                </button>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-xs"
+                  disabled={!promptContext?.systemPromptSection}
+                  onClick={() => void handleCopyPrompt()}
+                >
+                  {copiedPrompt ? <Check size={12} /> : <Copy size={12} />}
+                  <span>{copiedPrompt ? "已复制" : "复制原文"}</span>
+                </button>
+                <Dialog.Close asChild>
+                  <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" aria-label="关闭">
+                    <X size={15} />
+                  </button>
+                </Dialog.Close>
+              </div>
+            </div>
+
+            {promptPreviewError && (
+              <div
+                role="alert"
+                style={{
+                  padding: "9px 12px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--status-danger-bg)",
+                  color: "var(--status-danger)",
+                  fontSize: 12.5,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  flexShrink: 0,
+                }}
+              >
+                <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                <span>{promptPreviewError}</span>
+              </div>
+            )}
+
+            {promptPreviewLoading && !promptContext ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10, padding: "12px 0" }}>
+                <div className="nous-skeleton" style={{ height: 52, width: "100%" }} />
+                <div className="nous-skeleton" style={{ height: 220, width: "100%" }} />
+              </div>
+            ) : promptContext && promptLayerStats ? (
+              <>
+                {/* Budget, Estimated Tokens & Per-Layer Breakdown */}
+                <div
+                  style={{
+                    border: "1px solid var(--border-hairline)",
+                    borderRadius: "var(--radius-md)",
+                    padding: 12,
+                    background: "var(--bg-subtle)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                    flexShrink: 0,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <span className="ui-badge ui-badge-accent mono">
+                        总计 {formatByteSize(promptLayerStats.totalBytes)}
+                      </span>
+                      <span className="ui-badge mono">
+                        <Sparkles size={10} /> 估算 ≈ {promptLayerStats.totalTokens.toLocaleString("en-US")} tokens
+                      </span>
+                      <span className="ui-badge mono">
+                        已启用技能 {promptLayerStats.skillCount} 项
+                      </span>
+                      {promptContext.truncated && (
+                        <span className="ui-badge ui-badge-warn">已触发预算截断</span>
+                      )}
+                    </div>
+
+                    <div className="nous-segmented" role="tablist" aria-label="Prompt 预览模式">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={promptPreviewView === "full"}
+                        className="nous-segmented-item"
+                        data-active={promptPreviewView === "full"}
+                        onClick={() => setPromptPreviewView("full")}
+                      >
+                        完整拼装原文
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={promptPreviewView === "layers"}
+                        className="nous-segmented-item"
+                        data-active={promptPreviewView === "layers"}
+                        onClick={() => setPromptPreviewView("layers")}
+                      >
+                        分层拆解 (L1/L2/L3)
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Visual stacked proportion bar */}
+                  <div
+                    style={{
+                      height: 8,
+                      borderRadius: 999,
+                      overflow: "hidden",
+                      display: "flex",
+                      background: "var(--border-hairline)",
+                    }}
+                    aria-label="各知识层体积占比"
+                  >
+                    <div
+                      style={{ width: `${promptLayerStats.l1Pct}%`, background: "var(--accent-primary)" }}
+                      title={`L1 SOUL: ${promptLayerStats.l1Pct}%`}
+                    />
+                    <div
+                      style={{ width: `${promptLayerStats.l2Pct}%`, background: "var(--status-warn)" }}
+                      title={`L2 INVARIANTS: ${promptLayerStats.l2Pct}%`}
+                    />
+                    <div
+                      style={{ width: `${promptLayerStats.l3Pct}%`, background: "var(--accent-teal)" }}
+                      title={`L3 Skills: ${promptLayerStats.l3Pct}%`}
+                    />
+                  </div>
+
+                  {/* Per-layer stats cards */}
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 8 }}>
+                    {[
+                      {
+                        label: "L1 · SOUL.md",
+                        color: "var(--accent-primary)",
+                        bytes: promptLayerStats.l1Bytes,
+                        tokens: promptLayerStats.l1Tokens,
+                        pct: promptLayerStats.l1Pct,
+                        meta: "角色定位与工作方法论",
+                      },
+                      {
+                        label: "L2 · INVARIANTS.md",
+                        color: "var(--status-warn)",
+                        bytes: promptLayerStats.l2Bytes,
+                        tokens: promptLayerStats.l2Tokens,
+                        pct: promptLayerStats.l2Pct,
+                        meta: `合并全局 + Bot 硬约束 (${promptLayerStats.invariantCount} 条)`,
+                      },
+                      {
+                        label: "L3 · Skill 索引",
+                        color: "var(--accent-teal)",
+                        bytes: promptLayerStats.l3Bytes,
+                        tokens: promptLayerStats.l3Tokens,
+                        pct: promptLayerStats.l3Pct,
+                        meta: `${promptLayerStats.skillCount} 项按需加载技能摘要`,
+                      },
+                    ].map((layer) => (
+                      <div
+                        key={layer.label}
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: "var(--radius-sm)",
+                          background: "var(--bg-surface)",
+                          border: "1px solid var(--border-hairline)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 3,
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600 }}>
+                            <span style={{ width: 8, height: 8, borderRadius: 2, background: layer.color, flexShrink: 0 }} />
+                            <span>{layer.label}</span>
+                          </span>
+                          <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {layer.pct}%
+                          </span>
+                        </div>
+                        <div className="mono" style={{ fontSize: 11.5, color: "var(--text-primary)" }}>
+                          {formatByteSize(layer.bytes)} · ≈ {layer.tokens.toLocaleString("en-US")} tok
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{layer.meta}</div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {promptContext.warnings && promptContext.warnings.length > 0 && (
+                    <div
+                      style={{
+                        padding: "7px 10px",
+                        borderRadius: "var(--radius-sm)",
+                        background: "var(--status-warn-bg)",
+                        color: "var(--status-warn)",
+                        fontSize: 12,
+                      }}
+                    >
+                      {promptContext.warnings.join(" · ")}
+                    </div>
+                  )}
+                </div>
+
+                {/* Scrollable Prompt Body */}
+                <div style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
+                  {promptPreviewView === "full" ? (
+                    <pre
+                      className="mono"
+                      style={{
+                        margin: 0,
+                        padding: 14,
+                        borderRadius: "var(--radius-md)",
+                        border: "1px solid var(--border-hairline)",
+                        background: "var(--bg-code)",
+                        fontSize: 12,
+                        lineHeight: 1.6,
+                        whiteSpace: "pre-wrap",
+                        wordBreak: "break-word",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      {promptContext.systemPromptSection || "（空）"}
+                    </pre>
+                  ) : (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                      <div style={{ border: "1px solid var(--border-hairline)", borderRadius: "var(--radius-md)", overflow: "hidden" }}>
+                        <div style={{ padding: "7px 12px", background: "var(--bg-subtle)", fontSize: 12, fontWeight: 600 }}>
+                          L1 · SOUL.md ({formatByteSize(promptLayerStats.l1Bytes)})
+                        </div>
+                        <pre className="mono" style={{ margin: 0, padding: 12, fontSize: 12, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+                          {promptContext.soulMd?.trim() || "（未配置 SOUL.md）"}
+                        </pre>
+                      </div>
+
+                      <div style={{ border: "1px solid var(--border-hairline)", borderRadius: "var(--radius-md)", overflow: "hidden" }}>
+                        <div style={{ padding: "7px 12px", background: "var(--bg-subtle)", fontSize: 12, fontWeight: 600 }}>
+                          L2 · INVARIANTS.md ({formatByteSize(promptLayerStats.l2Bytes)})
+                        </div>
+                        <pre className="mono" style={{ margin: 0, padding: 12, fontSize: 12, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+                          {promptContext.invariantsMd?.trim() || "（暂无硬约束）"}
+                        </pre>
+                      </div>
+
+                      <div style={{ border: "1px solid var(--border-hairline)", borderRadius: "var(--radius-md)", overflow: "hidden" }}>
+                        <div style={{ padding: "7px 12px", background: "var(--bg-subtle)", fontSize: 12, fontWeight: 600 }}>
+                          L3 · Skill 索引 ({promptContext.skillIndex.length} 项)
+                        </div>
+                        <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 6 }}>
+                          {promptContext.skillIndex.length === 0 ? (
+                            <div style={{ fontSize: 12, color: "var(--text-muted)" }}>当前未启用任何技能</div>
+                          ) : (
+                            promptContext.skillIndex.map((s) => (
+                              <div
+                                key={s.name}
+                                style={{
+                                  padding: "6px 10px",
+                                  borderRadius: "var(--radius-sm)",
+                                  background: "var(--bg-subtle)",
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 2,
+                                }}
+                              >
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                  <code className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
+                                    {s.name}
+                                  </code>
+                                  {s.scope && <span className="ui-badge">{s.scope}</span>}
+                                  {typeof s.referenceCount === "number" && s.referenceCount > 0 && (
+                                    <span className="ui-badge mono">{s.referenceCount} refs</span>
+                                  )}
+                                </div>
+                                {s.description && (
+                                  <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                                    {s.description}
+                                  </div>
+                                )}
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </>
+            ) : null}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
 
       {/* Unified Create / Edit Cron Modal (P1-10) */}
       <Dialog.Root open={cronModalOpen} onOpenChange={setCronModalOpen}>

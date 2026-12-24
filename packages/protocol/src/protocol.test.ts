@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  ApprovalRecordSchema,
   ApprovalRequestSchema,
   assertProfilesPhysicallyIsolated,
   BinaryManifestSchema,
@@ -12,13 +13,23 @@ import {
   InboundEnvelopeSchema,
   InvariantEntrySchema,
   McpServerConfigSchema,
+  NodeHeartbeatParamsSchema,
+  NodeRecordSchema,
   NodeRegisterParamsSchema,
+  ObservatoryOverviewSchema,
+  PlanEntryPrioritySchema,
+  PlanEntrySchema,
+  PlanEntryStatusSchema,
   PolicyConfigSchema,
   ProjectSessionCreateInputSchema,
   ProviderCapabilitiesSchema,
+  RepoListFilesResultSchema,
+  RepoReadFileResultSchema,
   RpcMethodSchemas,
   RunTurnParamsSchema,
   SessionContextModeSchema,
+  SessionPlanSnapshotSchema,
+  SessionSummarySchema,
   SessionUpdateInputSchema,
   SkillDraftSchema,
   WORKSTREAM_BRIEF_MAX_BYTES,
@@ -31,12 +42,15 @@ import {
   WorkstreamDocSlugSchema,
   WorkstreamDocSummarySchema,
   WorkstreamDocUpsertInputSchema,
+  WorkstreamPhaseSchema,
   WorkstreamRecordSchema,
   WorkstreamSearchHitSchema,
   WorkstreamSessionCreateInputSchema,
   WorkstreamStatusSchema,
+  WorkstreamSummarySchema,
   WorkstreamUpdateInputSchema,
   WorkstreamWorktreeHealthSchema,
+  WorktreeLiveDiffResultSchema,
   WorktreeRecordSchema,
   WorktreeStatusParamsSchema,
   WorktreeStatusSchema,
@@ -527,5 +541,272 @@ describe("@nous/protocol schemas", () => {
       snippet: "Refactor <mark>Checkout</mark> flow",
     });
     expect(hitWithSnippet.snippet).toBe("Refactor <mark>Checkout</mark> flow");
+  });
+
+  it("v0.7.2: validates Plan Bar schemas, peakContextTokens usage, structured L2 approval fields, WorkstreamPhase, Node telemetry, mergeBaseOid, and repo file RPCs", () => {
+    const now = Date.now();
+
+    // 1. Plan Bar schemas & durable plan_update event
+    expect(PlanEntryStatusSchema.parse("in_progress")).toBe("in_progress");
+    expect(PlanEntryPrioritySchema.parse("high")).toBe("high");
+    const entry = PlanEntrySchema.parse({ content: "Run full unit suite", status: "in_progress" });
+    expect(entry.priority).toBe("medium");
+
+    const snapshot = SessionPlanSnapshotSchema.parse({
+      planId: "plan-1",
+      entries: [entry, { content: "Verify CI", status: "pending", priority: "high", activeForm: "Verifying CI" }],
+      markdown: "- [~] Run full unit suite\n- [ ] Verify CI",
+      turnIndex: 2,
+      updatedAt: now,
+    });
+    expect(snapshot.source).toBe("acp");
+    expect(snapshot.entries).toHaveLength(2);
+    expect(() =>
+      SessionPlanSnapshotSchema.parse({
+        entries: Array.from({ length: 65 }, (_, i) => ({ content: `Step ${i}`, status: "pending" })),
+        turnIndex: 0,
+        updatedAt: now,
+      }),
+    ).toThrow();
+
+    const planEvent = CanonicalTurnEventSchema.parse({
+      type: "plan_update",
+      planId: "plan-1",
+      entries: [entry],
+      source: "tool",
+    });
+    expect(planEvent.type).toBe("plan_update");
+
+    // 2. Usage peakContextTokens
+    const usageEvt = CanonicalTurnEventSchema.parse({
+      type: "usage",
+      inputTokens: 1_050_000,
+      cachedTokens: 980_000,
+      outputTokens: 12_000,
+      peakContextTokens: 86_400,
+    });
+    expect(usageEvt.type).toBe("usage");
+    if (usageEvt.type === "usage") {
+      expect(usageEvt.peakContextTokens).toBe(86_400);
+    }
+
+    // 3. Structured L2 approval trigger fields
+    const apprReq = ApprovalRequestSchema.parse({
+      approvalId: "appr-v072",
+      sessionId: "sess-1",
+      runId: "run-1",
+      generation: 1,
+      source: "acp_permission_request",
+      level: "L2",
+      toolName: "bash",
+      summary: "Run destructive cleanup",
+      commandPreview: "rm -rf /var/app/cache",
+      matchedRule: "rm -rf",
+      matchedSnippet: "rm -rf /var/app/cache",
+      createdAt: now,
+    });
+    expect(apprReq.matchedRule).toBe("rm -rf");
+    expect(apprReq.matchedSnippet).toBe("rm -rf /var/app/cache");
+
+    const apprRec = ApprovalRecordSchema.parse({
+      approvalId: "appr-v072",
+      sessionId: "sess-1",
+      botId: "bot-1",
+      nodeId: "node-1",
+      sessionTitle: "Cleanup task",
+      toolName: "bash",
+      summary: "Run destructive cleanup",
+      matchedRule: "rm -rf",
+      matchedSnippet: "rm -rf /var/app/cache",
+      level: "L2",
+      createdAt: now,
+    });
+    expect(apprRec.matchedRule).toBe("rm -rf");
+
+    // 4. WorkstreamPhase, WorkstreamSummary, and WorkstreamSearchHit doc match metadata
+    expect(WorkstreamPhaseSchema.parse("planning")).toBe("planning");
+    expect(WorkstreamPhaseSchema.parse("verifying")).toBe("verifying");
+    expect(WorkstreamPhaseSchema.parse("ready_to_archive")).toBe("ready_to_archive");
+    expect(() => WorkstreamPhaseSchema.parse("done")).toThrow();
+
+    const wsRec = WorkstreamRecordSchema.parse({
+      id: "ws_v072",
+      title: "Dual-Layer Taskbar",
+      status: "active",
+      briefMd: "# Brief",
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(wsRec.phase).toBe("in_progress");
+
+    const wsSummary = WorkstreamSummarySchema.parse({
+      ...wsRec,
+      phase: "verifying",
+      activeSessionCount: 2,
+      totalSessionCount: 4,
+      activeWorktreeCount: 1,
+      docCount: 3,
+    });
+    expect(wsSummary.phase).toBe("verifying");
+    expect(wsSummary.docCount).toBe(3);
+
+    expect(WorkstreamCreateInputSchema.parse({ title: "New Feat", phase: "planning" }).phase).toBe("planning");
+    expect(WorkstreamUpdateInputSchema.parse({ phase: "ready_to_archive" }).phase).toBe("ready_to_archive");
+
+    const docHit = WorkstreamSearchHitSchema.parse({
+      workstreamId: "ws_v072",
+      title: "Dual-Layer Taskbar",
+      status: "active",
+      phase: "in_progress",
+      briefMd: "# Brief",
+      updatedAt: now,
+      snippet: "Updated <mark>contract</mark> endpoint",
+      matchSource: "doc",
+      matchDocSlug: "api-contract",
+      matchDocTitle: "API Contract",
+    });
+    expect(docHit.matchSource).toBe("doc");
+    expect(docHit.matchDocSlug).toBe("api-contract");
+
+    // 5. Node telemetry & SessionSummary (rolledOverTo, latestPlan)
+    const reg = NodeRegisterParamsSchema.parse({
+      nodeId: "node-1",
+      name: "Workstation",
+      platform: "linux",
+      arch: "x64",
+      capabilities: {},
+      challengeSignature: "sig",
+      agentVersion: "0.7.2",
+    });
+    expect(reg.agentVersion).toBe("0.7.2");
+
+    const hb = NodeHeartbeatParamsSchema.parse({
+      nodeId: "node-1",
+      timestamp: now,
+      cpuLoadPct: 37.5,
+      memoryUsedMb: 4096,
+      agentVersion: "0.7.2",
+    });
+    expect(hb.agentVersion).toBe("0.7.2");
+
+    const nodeRec = NodeRecordSchema.parse({
+      id: "node-1",
+      name: "Workstation",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pk",
+      status: "online",
+      capabilities: {},
+      lastHeartbeat: now,
+      cpuLoadPct: 37.5,
+      memoryUsedMb: 4096,
+      agentVersion: "0.7.2",
+    });
+    expect(nodeRec.cpuLoadPct).toBe(37.5);
+
+    const sessRec = SessionSummarySchema.parse({
+      id: "sess_1",
+      botId: "bot_1",
+      nodeId: "node-1",
+      parentSessionId: null,
+      rootSessionId: "sess_1",
+      delegationDepth: 0,
+      entityKey: null,
+      title: "Demo",
+      source: "web",
+      projectId: null,
+      workstreamId: "ws_v072",
+      stageTag: null,
+      contextMode: "standard",
+      worktreeId: null,
+      worktreePath: null,
+      branchName: null,
+      provider: "codex-acp",
+      model: "gpt-5-codex",
+      effort: "medium",
+      contextWindowTokens: 200_000,
+      lastTurnInputTokens: 120_000,
+      lastTurnContextTokens: 45_000,
+      nativeSessionRef: null,
+      generation: 1,
+      status: "closed",
+      turnCount: 3,
+      stepCount: 5,
+      totalInputTokens: 120_000,
+      totalCachedTokens: 80_000,
+      totalOutputTokens: 5_000,
+      continuityBrief: "Summary",
+      rolledOverTo: "sess_2",
+      latestPlan: snapshot,
+      archived: false,
+      pinned: false,
+      firstUserPreview: "Hello",
+      lastMessagePreview: "World",
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(sessRec.rolledOverTo).toBe("sess_2");
+    expect(sessRec.latestPlan?.entries).toHaveLength(2);
+
+    // 6. WorktreeLiveDiffResult.mergeBaseOid & repo.list_files / repo.read_file RPCs
+    const liveDiff = WorktreeLiveDiffResultSchema.parse({
+      diff: "diff --git a/x.ts b/x.ts",
+      mode: "vs_base",
+      baseRef: "main",
+      mergeBaseOid: "abcdef1234567890",
+    });
+    expect(liveDiff.mergeBaseOid).toBe("abcdef1234567890");
+
+    const listParams = RpcMethodSchemas["repo.list_files"].parse({ repoRoot: "/workspace/repo" });
+    expect(listParams.relPath).toBe("");
+    const readParams = RpcMethodSchemas["repo.read_file"].parse({
+      repoRoot: "/workspace/repo",
+      relPath: "src/index.ts",
+      maxBytes: 65_536,
+    });
+    expect(readParams.relPath).toBe("src/index.ts");
+
+    const listRes = RepoListFilesResultSchema.parse({
+      relPath: "src",
+      entries: [{ name: "index.ts", path: "src/index.ts", kind: "file", size: 512 }],
+      truncated: false,
+    });
+    expect(listRes.entries[0]?.kind).toBe("file");
+
+    const readRes = RepoReadFileResultSchema.parse({
+      path: "src/index.ts",
+      size: 12,
+      binary: false,
+      truncated: false,
+      content: "export {};\n",
+    });
+    expect(readRes.binary).toBe(false);
+
+    // 7. Observatory filters & node telemetry
+    const obs = ObservatoryOverviewSchema.parse({
+      generatedAt: now,
+      filters: { rangeHours: 168, botId: "bot_1" },
+      tokens: { totalInput: 100, totalCached: 50, totalOutput: 20, cacheHitRatio: 0.5 },
+      sessions: { total: 1, byStatus: { idle: 1 } },
+      jobs: { total: 1, byState: { succeeded: 1 } },
+      drafts: { proposed: 0, applied: 0, rejected: 0 },
+      toolStats: [{ toolName: "File", category: "File", calls: 3, errors: 0, avgDurationMs: 12, maxDurationMs: 25 }],
+      nodes: [
+        {
+          id: "node-1",
+          name: "Workstation",
+          platform: "linux",
+          arch: "x64",
+          status: "online",
+          lastHeartbeat: now,
+          capabilities: {},
+          cpuLoadPct: 22.4,
+          memoryUsedMb: 2048,
+          agentVersion: "0.7.2",
+        },
+      ],
+    });
+    expect(obs.filters?.rangeHours).toBe(168);
+    expect(obs.nodes[0]?.agentVersion).toBe("0.7.2");
   });
 });

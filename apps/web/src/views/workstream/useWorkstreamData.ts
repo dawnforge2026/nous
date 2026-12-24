@@ -3,9 +3,11 @@ import { toast } from "sonner";
 import {
   classifyWorktreeHealth,
   hubFetch,
+  WORKSTREAM_PHASE_LABELS,
   type WorkstreamArchivePreview,
   type WorkstreamDetailResponse,
   type WorkstreamDoc,
+  type WorkstreamPhase,
   type WorkstreamRecord,
   type WorkstreamWorktreeHealth,
 } from "../../lib/api.js";
@@ -28,11 +30,16 @@ const EMPTY_CLEANUP_SELECTION: WorktreeCleanupSelection = {
   confirmedForce: new Set(),
 };
 
+const EVENT_TICK_THROTTLE_MS = 1200;
+const EVENT_TICK_LEADING_COALESCE_MS = 150;
+
 export interface UseWorkstreamDataOptions {
   hubUrl: string;
   workstreamId: string;
   workstreamStatusFallback?: WorkstreamRecord["status"];
   subTab: WorkstreamSubTab;
+  /** Optional WS event counter for throttled (~1200ms) silent background refresh (PR-A-P0-8). */
+  eventTick?: number;
   confirm: ConfirmFn;
   onRefresh: () => void;
   onWorkstreamReset?: () => void;
@@ -43,6 +50,7 @@ export function useWorkstreamData({
   workstreamId,
   workstreamStatusFallback,
   subTab,
+  eventTick,
   confirm,
   onRefresh,
   onWorkstreamReset,
@@ -57,23 +65,37 @@ export function useWorkstreamData({
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [cleanupSelection, setCleanupSelection] = useState<WorktreeCleanupSelection>(EMPTY_CLEANUP_SELECTION);
   const [reopening, setReopening] = useState(false);
+  const [updatingPhase, setUpdatingPhase] = useState(false);
 
   const detailReqSeqRef = useRef(0);
+  const nonSilentInFlightRef = useRef(false);
   const previewReqSeqRef = useRef(0);
   const cleanupSelectionRef = useRef<WorktreeCleanupSelection>(cleanupSelection);
   cleanupSelectionRef.current = cleanupSelection;
   const onWorkstreamResetRef = useRef(onWorkstreamReset);
   onWorkstreamResetRef.current = onWorkstreamReset;
 
+  // Scoped per-workstreamId eventTick throttle state (PR-A-P0-8)
+  const lastSeenEventTickRef = useRef<number | undefined>(eventTick);
+  const lastBackgroundSyncAtRef = useRef<number>(0);
+  const throttleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const isArchived = (detail?.workstream.status ?? workstreamStatusFallback) === "archived";
   const worktreeCount = detail?.worktrees.length ?? 0;
 
   const loadDetail = useCallback(
-    async (opts?: { preserveBriefDraft?: boolean }) => {
+    async (opts?: { preserveBriefDraft?: boolean; silent?: boolean }) => {
       const preserveBriefDraft = opts?.preserveBriefDraft ?? true;
+      const silent = opts?.silent ?? false;
+      if (silent && nonSilentInFlightRef.current) {
+        return;
+      }
       const seq = ++detailReqSeqRef.current;
-      setLoadingDetail(true);
-      setDetailError(null);
+      if (!silent) {
+        nonSilentInFlightRef.current = true;
+        setLoadingDetail(true);
+        setDetailError(null);
+      }
       try {
         const res = await hubFetch<WorkstreamDetailResponse>(
           hubUrl,
@@ -81,14 +103,18 @@ export function useWorkstreamData({
         );
         if (seq !== detailReqSeqRef.current) return;
         setDetail(res);
-        if (!preserveBriefDraft) {
+        setDetailError(null);
+        if (!preserveBriefDraft && !silent) {
           setBriefForceResetSeq((n) => n + 1);
         }
       } catch (err) {
         if (seq !== detailReqSeqRef.current) return;
-        setDetailError(err instanceof Error ? err.message : "加载事项详情失败");
+        if (!silent) {
+          setDetailError(err instanceof Error ? err.message : "加载事项详情失败");
+        }
       } finally {
-        if (seq === detailReqSeqRef.current) {
+        if (seq === detailReqSeqRef.current && !silent) {
+          nonSilentInFlightRef.current = false;
           setLoadingDetail(false);
         }
       }
@@ -135,6 +161,12 @@ export function useWorkstreamData({
   // Reset cleanly on workstream switch
   useEffect(() => {
     previewReqSeqRef.current += 1;
+    if (throttleTimerRef.current !== null) {
+      clearTimeout(throttleTimerRef.current);
+      throttleTimerRef.current = null;
+    }
+    lastBackgroundSyncAtRef.current = Date.now();
+    lastSeenEventTickRef.current = eventTick;
     setDetail(null);
     setDetailError(null);
     setArchivePreview(null);
@@ -145,7 +177,39 @@ export function useWorkstreamData({
     setCleanupSelection(resetSel);
     onWorkstreamResetRef.current?.();
     void loadDetail({ preserveBriefDraft: false });
+    return () => {
+      if (throttleTimerRef.current !== null) {
+        clearTimeout(throttleTimerRef.current);
+        throttleTimerRef.current = null;
+      }
+    };
+    // Intentionally omit `eventTick` here so live ticks never reset local tabs or drafts!
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workstreamId, loadDetail]);
+
+  // Subscribe to live WS `eventTick` with ~1200ms throttling scoped per `workstreamId` (PR-A-P0-8).
+  // Coalesces 60fps streaming bursts into at most 1 silent background refresh every 1200ms
+  // without flashing skeletons or wiping unsaved editor drafts.
+  useEffect(() => {
+    if (eventTick === undefined) return;
+    if (lastSeenEventTickRef.current === eventTick) return;
+    lastSeenEventTickRef.current = eventTick;
+
+    if (throttleTimerRef.current !== null) {
+      return;
+    }
+    const elapsed = Date.now() - lastBackgroundSyncAtRef.current;
+    const delay =
+      elapsed >= EVENT_TICK_THROTTLE_MS
+        ? EVENT_TICK_LEADING_COALESCE_MS
+        : Math.max(EVENT_TICK_LEADING_COALESCE_MS, EVENT_TICK_THROTTLE_MS - elapsed);
+
+    throttleTimerRef.current = setTimeout(() => {
+      throttleTimerRef.current = null;
+      lastBackgroundSyncAtRef.current = Date.now();
+      void loadDetail({ preserveBriefDraft: true, silent: true });
+    }, delay);
+  }, [eventTick, workstreamId, loadDetail]);
 
   // Auto-load archive preview once when entering worktrees/archive tab (NEVER loop on previewError!)
   useEffect(() => {
@@ -295,6 +359,30 @@ export function useWorkstreamData({
     [confirm, hubUrl, loadDetail, onRefresh],
   );
 
+  const handleUpdatePhase = useCallback(
+    async (phase: WorkstreamPhase) => {
+      setUpdatingPhase(true);
+      try {
+        const res = await hubFetch<{ workstream: WorkstreamRecord }>(
+          hubUrl,
+          `/api/v1/workstreams/${encodeURIComponent(workstreamId)}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({ phase }),
+          },
+        );
+        setDetail((prev) => (prev ? { ...prev, workstream: res.workstream } : prev));
+        toast.success(`已更新需求阶段：${WORKSTREAM_PHASE_LABELS[phase]}`);
+        onRefresh();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "更新需求阶段失败");
+      } finally {
+        setUpdatingPhase(false);
+      }
+    },
+    [hubUrl, workstreamId, onRefresh],
+  );
+
   return {
     detail,
     loadingDetail,
@@ -305,9 +393,11 @@ export function useWorkstreamData({
     previewError,
     cleanupSelection,
     reopening,
+    updatingPhase,
     loadDetail,
     loadArchivePreview,
     handleWorkstreamSaved,
+    handleUpdatePhase,
     handleDocSaved,
     handleDocDeleted,
     handleToggleRemoveWorktree,

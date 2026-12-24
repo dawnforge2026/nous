@@ -16,6 +16,10 @@ import type {
   EffortLevel,
   McpServerConfig,
   PermissionLevel,
+  PlanEntry,
+  PlanEntryPriority,
+  PlanEntryStatus,
+  PlanUpdateEvent,
   ProviderCapabilities,
 } from "@nous/protocol";
 import { sanitizeAgentEnv } from "./env-sanitizer.js";
@@ -81,6 +85,8 @@ export interface AcpUsageMetrics {
   uncachedInputTokens?: number;
   cachedTokens: number;
   outputTokens: number;
+  /** Peak single-call context occupancy tokens observed during the turn (never cumulative multi-step sum). */
+  peakContextTokens?: number;
 }
 
 export interface AcpTurnResult {
@@ -107,7 +113,12 @@ interface ActiveTurnContext {
   onApprovalRequest?: (req: AcpApprovalPrompt) => Promise<ApprovalDecision>;
   textChunks: string[];
   toolStartTimes: Map<string, number>;
+  toolNamesByCallId: Map<string, { name?: string; title?: string }>;
+  lastToolPlanSignatureByCallId: Map<string, string>;
+  hasNativePlan: boolean;
+  usageUpdates: AcpUsageMetrics[];
   lastUsageUpdate: AcpUsageMetrics | null;
+  peakContextTokens: number | null;
   queuedSteers: string[];
 }
 
@@ -292,32 +303,47 @@ export function mergeCliBypassArgs(...lists: Array<readonly string[] | undefined
 }
 
 /**
- * Strips all single-token, `=value`, and 2-token paired CLI permission/sandbox bypass flags from `args`,
- * preserving non-bypass flags verbatim. Extracted bypass flags are only re-attached by
- * `resolveEffectiveSpawnArgs` inside isolated non-`L0` `bypass` pools.
+ * Strips all single-token, `=value`, and 2-token paired CLI permission/sandbox bypass flags from `args`
+ * using a bounded fixed-point loop so adversarial interleaved/nested sequences
+ * (e.g. `["--permission-mode", "--yolo", "bypassPermissions"]`) cannot collapse into a surviving
+ * bypass flag after a single pass. Preserves non-bypass flags verbatim. Extracted bypass flags are
+ * only re-attached by `resolveEffectiveSpawnArgs` inside isolated non-`L0` `bypass` pools.
  */
 export function stripCliBypassFlags(args: readonly string[]): {
   cleanArgs: string[];
   extractedBypassArgs: string[];
 } {
-  const cleanArgs: string[] = [];
+  let current = [...args];
   const rawBypassArgs: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
-    if (isSingleBypassArg(arg) || isPairedBypassEqualsArg(arg)) {
-      rawBypassArgs.push(arg);
-      continue;
+  const maxPasses = Math.min(64, Math.max(8, current.length));
+
+  for (let pass = 0; pass < maxPasses; pass++) {
+    const nextClean: string[] = [];
+    let changed = false;
+
+    for (let i = 0; i < current.length; i++) {
+      const arg = current[i]!;
+      if (isSingleBypassArg(arg) || isPairedBypassEqualsArg(arg)) {
+        rawBypassArgs.push(arg);
+        changed = true;
+        continue;
+      }
+      const next = current[i + 1];
+      if (isPairedBypassPair(arg, next)) {
+        rawBypassArgs.push(arg, next!);
+        i += 1;
+        changed = true;
+        continue;
+      }
+      nextClean.push(arg);
     }
-    const next = args[i + 1];
-    if (isPairedBypassPair(arg, next)) {
-      rawBypassArgs.push(arg, next!);
-      i += 1;
-      continue;
-    }
-    cleanArgs.push(arg);
+
+    current = nextClean;
+    if (!changed) break;
   }
+
   return {
-    cleanArgs,
+    cleanArgs: current,
     extractedBypassArgs: mergeCliBypassArgs(rawBypassArgs),
   };
 }
@@ -407,12 +433,25 @@ function readNum(obj: Record<string, unknown>, keys: string[]): number | null {
   return null;
 }
 
+const EXPLICIT_PEAK_CONTEXT_KEYS = [
+  "peakContextTokens",
+  "peak_context_tokens",
+  "contextTokens",
+  "context_tokens",
+  "lastCallContextTokens",
+  "last_call_context_tokens",
+  "currentContextTokens",
+  "current_context_tokens",
+  "used",
+];
+
 /**
  * Normalizes provider-specific ACP token usage payloads across `agy-acp` (Gemini), `codex-acp` (OpenAI),
  * and `claude-acp` (Anthropic) into canonical Nous semantics where:
  * - `inputTokens` = total input tokens (inclusive of cached read tokens, always `>= cachedTokens`)
  * - `uncachedInputTokens` = non-cached incremental input tokens
  * - `cachedTokens` = cache read tokens (`cacheHitRatio = cachedTokens / inputTokens` is exact across all providers)
+ * - `peakContextTokens` = optional explicit single-call context occupancy when reported (`used` / `contextTokens` / `peakContextTokens`)
  */
 export function normalizeAcpUsage(raw: unknown, providerId?: string): AcpUsageMetrics | null {
   if (!raw || typeof raw !== "object") return null;
@@ -434,6 +473,7 @@ export function normalizeAcpUsage(raw: unknown, providerId?: string): AcpUsageMe
     readNum(u, ["cachedWriteTokens", "cached_write_tokens", "cache_creation_input_tokens"]) ?? 0;
   const thoughtRaw = readNum(u, ["thoughtTokens", "thought_tokens", "reasoningTokens", "reasoning_tokens"]) ?? 0;
   const totalRaw = readNum(u, ["totalTokens", "total_tokens"]);
+  const explicitPeakRaw = readNum(u, EXPLICIT_PEAK_CONTEXT_KEYS);
 
   if (inputRaw === null && outputRaw === null) return null;
 
@@ -480,21 +520,451 @@ export function normalizeAcpUsage(raw: unknown, providerId?: string): AcpUsageMe
     uncachedInputTokens: uncachedInput,
     cachedTokens: cachedRead,
     outputTokens: output,
+    ...(explicitPeakRaw !== null ? { peakContextTokens: Math.max(0, Math.trunc(explicitPeakRaw)) } : {}),
   };
 }
 
-function extractTurnUsage(
+function parseUsageUpdateNotification(
+  u: acp.UsageUpdate,
+  providerId?: string,
+): { usage: AcpUsageMetrics | null; explicitPeakContext: number | null } {
+  const metaObj =
+    u._meta && typeof u._meta === "object" && !Array.isArray(u._meta)
+      ? (u._meta as Record<string, unknown>)
+      : null;
+  const metaUsage = metaObj ? normalizeAcpUsage(metaObj, providerId) : null;
+  const directUsage = normalizeAcpUsage(u, providerId);
+
+  const explicitPeakFromMeta = metaObj ? readNum(metaObj, EXPLICIT_PEAK_CONTEXT_KEYS) : null;
+  const explicitPeakFromUsed =
+    typeof u.used === "number" && Number.isFinite(u.used) && u.used >= 0 ? Math.trunc(u.used) : null;
+  const explicitPeakContext =
+    explicitPeakFromMeta !== null
+      ? Math.max(0, Math.trunc(explicitPeakFromMeta))
+      : explicitPeakFromUsed;
+
+  const baseUsage = metaUsage ?? directUsage;
+  if (!baseUsage) {
+    return { usage: null, explicitPeakContext };
+  }
+  return {
+    usage:
+      explicitPeakContext !== null
+        ? { ...baseUsage, peakContextTokens: explicitPeakContext }
+        : baseUsage,
+    explicitPeakContext,
+  };
+}
+
+function sumUsageMetrics(updates: readonly AcpUsageMetrics[]): AcpUsageMetrics {
+  let inputTokens = 0;
+  let uncachedInputTokens = 0;
+  let cachedTokens = 0;
+  let outputTokens = 0;
+  let hasUncached = false;
+  for (const u of updates) {
+    inputTokens += u.inputTokens;
+    cachedTokens += u.cachedTokens;
+    outputTokens += u.outputTokens;
+    if (u.uncachedInputTokens !== undefined) {
+      hasUncached = true;
+      uncachedInputTokens += u.uncachedInputTokens;
+    } else {
+      uncachedInputTokens += Math.max(0, u.inputTokens - u.cachedTokens);
+    }
+  }
+  return {
+    inputTokens,
+    ...(hasUncached ? { uncachedInputTokens } : {}),
+    cachedTokens,
+    outputTokens,
+  };
+}
+
+/**
+ * Resolves final turn usage combining cumulative turn billing totals (`inputTokens`, `cachedTokens`,
+ * `outputTokens`) with single-call peak context occupancy (`peakContextTokens`) so multi-step
+ * tool-calling turns never inflate rollover ratio by dividing multi-step cached gross input by the
+ * context window.
+ */
+export function resolveTurnUsageMetrics(opts: {
+  promptUsage: AcpUsageMetrics | null;
+  usageUpdates: readonly AcpUsageMetrics[];
+  explicitPeakContext?: number | null;
+}): AcpUsageMetrics | null {
+  const { promptUsage, usageUpdates } = opts;
+
+  let explicitPeak: number | null =
+    typeof opts.explicitPeakContext === "number" &&
+    Number.isFinite(opts.explicitPeakContext) &&
+    opts.explicitPeakContext >= 0
+      ? Math.trunc(opts.explicitPeakContext)
+      : null;
+
+  const absorbExplicitPeak = (val: number | undefined) => {
+    if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+      const t = Math.trunc(val);
+      explicitPeak = explicitPeak === null ? t : Math.max(explicitPeak, t);
+    }
+  };
+  absorbExplicitPeak(promptUsage?.peakContextTokens);
+  for (const u of usageUpdates) {
+    absorbExplicitPeak(u.peakContextTokens);
+  }
+
+  const isMonotonic = usageUpdates.every(
+    (u, i) =>
+      i === 0 ||
+      (u.inputTokens >= usageUpdates[i - 1]!.inputTokens &&
+        u.outputTokens >= usageUpdates[i - 1]!.outputTokens),
+  );
+  const looksCumulativeWithoutPrompt =
+    usageUpdates.length >= 2 &&
+    isMonotonic &&
+    usageUpdates.some(
+      (u, i) =>
+        i > 0 &&
+        (u.inputTokens >= usageUpdates[i - 1]!.inputTokens * 1.5 ||
+          u.cachedTokens > usageUpdates[i - 1]!.inputTokens),
+    );
+  const isPureContextSnapshots =
+    usageUpdates.length > 0 &&
+    usageUpdates.every(
+      (u) =>
+        u.peakContextTokens !== undefined &&
+        u.peakContextTokens === u.inputTokens &&
+        u.cachedTokens === 0 &&
+        u.outputTokens === 0,
+    );
+
+  let totals: AcpUsageMetrics | null = promptUsage;
+  if (!totals) {
+    if (usageUpdates.length === 0) return null;
+    if (usageUpdates.length === 1 || isPureContextSnapshots || looksCumulativeWithoutPrompt) {
+      totals = usageUpdates[usageUpdates.length - 1]!;
+    } else {
+      totals = sumUsageMetrics(usageUpdates);
+    }
+  }
+
+  let peakContextTokens: number;
+  if (explicitPeak !== null) {
+    peakContextTokens = explicitPeak;
+  } else if (
+    usageUpdates.length >= 2 ||
+    (usageUpdates.length === 1 && promptUsage && promptUsage.inputTokens > usageUpdates[0]!.inputTokens)
+  ) {
+    const sumInputs = usageUpdates.reduce((acc, u) => acc + u.inputTokens, 0);
+    const lastUpdate = usageUpdates[usageUpdates.length - 1]!;
+    const isPerStep = promptUsage
+      ? !isMonotonic ||
+        (usageUpdates.length >= 2 &&
+          sumInputs > lastUpdate.inputTokens &&
+          Math.abs(promptUsage.inputTokens - sumInputs) <
+            Math.abs(promptUsage.inputTokens - lastUpdate.inputTokens))
+      : !looksCumulativeWithoutPrompt;
+
+    if (isPerStep) {
+      peakContextTokens = Math.max(
+        0,
+        ...usageUpdates.map((u) => u.inputTokens + u.outputTokens),
+      );
+    } else {
+      const seq: AcpUsageMetrics[] = [...usageUpdates];
+      if (promptUsage && promptUsage.inputTokens > lastUpdate.inputTokens) {
+        seq.push(promptUsage);
+      }
+      let peak = seq[0]!.inputTokens + seq[0]!.outputTokens;
+      for (let i = 1; i < seq.length; i++) {
+        const deltaIn = Math.max(0, seq[i]!.inputTokens - seq[i - 1]!.inputTokens);
+        const deltaOut = Math.max(0, seq[i]!.outputTokens - seq[i - 1]!.outputTokens);
+        peak = Math.max(peak, deltaIn + deltaOut);
+      }
+      peakContextTokens = peak;
+    }
+  } else {
+    // Single end-of-turn cumulative usage without per-step deltas or explicit context occupancy:
+    // conservative single-call estimate aligned with core-engine's rollover fallback.
+    peakContextTokens = Math.max(0, totals.inputTokens - totals.cachedTokens) + totals.outputTokens;
+  }
+
+  return {
+    inputTokens: totals.inputTokens,
+    ...(totals.uncachedInputTokens !== undefined
+      ? { uncachedInputTokens: totals.uncachedInputTokens }
+      : {}),
+    cachedTokens: totals.cachedTokens,
+    outputTokens: totals.outputTokens,
+    peakContextTokens: Math.max(0, Math.trunc(peakContextTokens)),
+  };
+}
+
+function extractPromptResponseUsage(
   promptRes: acp.PromptResponse,
-  lastUsageUpdate: AcpUsageMetrics | null,
   providerId?: string,
 ): AcpUsageMetrics | null {
   const asAny = promptRes as Record<string, unknown>;
   const direct = normalizeAcpUsage(asAny.usage, providerId);
   if (direct) return direct;
   const meta = asAny._meta as Record<string, unknown> | undefined;
-  const metaUsage = normalizeAcpUsage(meta?.usage ?? meta, providerId);
-  if (metaUsage) return metaUsage;
-  return lastUsageUpdate;
+  return normalizeAcpUsage(meta?.usage ?? meta, providerId);
+}
+
+function extractTurnUsage(
+  promptRes: acp.PromptResponse,
+  turnCtx: Pick<ActiveTurnContext, "usageUpdates" | "peakContextTokens">,
+  providerId?: string,
+): AcpUsageMetrics | null {
+  const promptUsage = extractPromptResponseUsage(promptRes, providerId);
+  return resolveTurnUsageMetrics({
+    promptUsage,
+    usageUpdates: turnCtx.usageUpdates,
+    explicitPeakContext: turnCtx.peakContextTokens,
+  });
+}
+
+const MAX_PLAN_ENTRIES = 64;
+const MAX_PLAN_MARKDOWN_CHARS = 16_384;
+
+function normalizePlanStatus(
+  raw: unknown,
+  opts?: { skipSkipped?: boolean },
+): PlanEntryStatus | "skip" {
+  if (typeof raw !== "string") return "pending";
+  const norm = raw.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (norm === "completed" || norm === "done" || norm === "complete" || norm === "finished") {
+    return "completed";
+  }
+  if (
+    norm === "in_progress" ||
+    norm === "inprogress" ||
+    norm === "running" ||
+    norm === "active" ||
+    norm === "working"
+  ) {
+    return "in_progress";
+  }
+  if (opts?.skipSkipped && (norm === "skipped" || norm === "cancelled" || norm === "canceled")) {
+    return "skip";
+  }
+  if (norm === "pending" || norm === "todo" || norm === "not_started" || norm === "queued" || norm === "open") {
+    return "pending";
+  }
+  // Map `failed` or unknown statuses cleanly to `pending` so PlanEntryStatusSchema stays strictly valid.
+  return "pending";
+}
+
+function normalizePlanPriority(raw: unknown): PlanEntryPriority {
+  if (typeof raw !== "string") return "medium";
+  const norm = raw.trim().toLowerCase();
+  if (norm === "high" || norm === "p0" || norm === "p1" || norm === "critical" || norm === "urgent") {
+    return "high";
+  }
+  if (norm === "low" || norm === "p3" || norm === "minor") {
+    return "low";
+  }
+  return "medium";
+}
+
+/**
+ * Normalizes raw ACP or tool plan entries into strictly valid `@nous/protocol` `PlanEntry[]`
+ * (capped at 64 entries, non-empty content, normalized status & priority).
+ */
+export function normalizePlanEntries(
+  rawEntries: unknown,
+  opts?: { skipSkipped?: boolean },
+): PlanEntry[] {
+  if (!Array.isArray(rawEntries)) return [];
+  const entries: PlanEntry[] = [];
+  for (const item of rawEntries) {
+    if (entries.length >= MAX_PLAN_ENTRIES) break;
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const rawContent =
+      typeof rec.content === "string"
+        ? rec.content
+        : typeof rec.task === "string"
+          ? rec.task
+          : typeof rec.step === "string"
+            ? rec.step
+            : typeof rec.title === "string"
+              ? rec.title
+              : typeof rec.description === "string"
+                ? rec.description
+                : "";
+    const content = rawContent.trim();
+    if (!content) continue;
+
+    const status = normalizePlanStatus(rec.status, opts);
+    if (status === "skip") continue;
+
+    const priority = normalizePlanPriority(rec.priority);
+    const rawActiveForm =
+      typeof rec.activeForm === "string"
+        ? rec.activeForm
+        : typeof rec.active_form === "string"
+          ? rec.active_form
+          : "";
+    const activeForm = rawActiveForm.trim();
+
+    entries.push({
+      content,
+      status,
+      priority,
+      ...(activeForm ? { activeForm } : {}),
+    });
+  }
+  return entries;
+}
+
+/**
+ * Extracts normalized checklist entries from Markdown plans (`plan_update` with `plan.type === "markdown"`).
+ * Supports standard GFM checkboxes (`- [ ]`, `- [x]`, `- [X]`), in-progress markers (`- [~]`, `- [-]`,
+ * `- [/]`, `- [>]`, `- [in_progress]`, or inline `[in_progress]`/`(in_progress)`/`🔄`), and skips fenced code blocks.
+ */
+export function parseMarkdownPlanEntries(markdown: string): PlanEntry[] {
+  if (!markdown || typeof markdown !== "string") return [];
+  const entries: PlanEntry[] = [];
+  const lines = markdown.split(/\r?\n/);
+  let inFence = false;
+  let fenceChar = "";
+
+  for (const line of lines) {
+    if (entries.length >= MAX_PLAN_ENTRIES) break;
+    const trimmed = line.trim();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const ch = fenceMatch[1]![0]!;
+      if (!inFence) {
+        inFence = true;
+        fenceChar = ch;
+      } else if (ch === fenceChar) {
+        inFence = false;
+        fenceChar = "";
+      }
+      continue;
+    }
+    if (inFence) continue;
+
+    const m =
+      /^\s*(?:[-*+]|\d+[.)])\s+\[([^\]]+)\]\s+(.+?)\s*$/.exec(line);
+    if (!m) continue;
+
+    const marker = m[1]!.trim().toLowerCase();
+    let content = m[2]!.trim();
+    if (!content) continue;
+
+    let status: PlanEntryStatus;
+    if (marker === "x") {
+      status = "completed";
+    } else if (
+      marker === "~" ||
+      marker === "-" ||
+      marker === "/" ||
+      marker === ">" ||
+      marker === "•" ||
+      marker === "in_progress" ||
+      marker === "in-progress" ||
+      marker === "active"
+    ) {
+      status = "in_progress";
+    } else if (marker === "") {
+      // Unchecked `[ ]` box — check for inline in_progress markers
+      if (
+        /^(?:\[in[_ -]?progress\]|\(in[_ -]?progress\)|🔄)\s*/i.test(content) ||
+        /\s*(?:\[in[_ -]?progress\]|\(in[_ -]?progress\))$/i.test(content)
+      ) {
+        status = "in_progress";
+        content = content
+          .replace(/^(?:\[in[_ -]?progress\]|\(in[_ -]?progress\)|🔄)\s*/i, "")
+          .replace(/\s*(?:\[in[_ -]?progress\]|\(in[_ -]?progress\))$/i, "")
+          .trim();
+      } else {
+        status = "pending";
+      }
+    } else {
+      continue;
+    }
+
+    if (!content) continue;
+    entries.push({
+      content,
+      status,
+      priority: "medium",
+    });
+  }
+
+  return entries;
+}
+
+function parseRawToolInputObject(rawInput: unknown): Record<string, unknown> | null {
+  if (rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)) {
+    return rawInput as Record<string, unknown>;
+  }
+  if (typeof rawInput === "string" && rawInput.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(rawInput) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Fallback plan extractor for ACP agents that do not emit native `plan` / `plan_update` notifications
+ * and instead report task checklists via tool calls (`TodoWrite`, `write_todos`, Codex `update_plan`,
+ * or Antigravity `update_steps`).
+ */
+export function extractPlanUpdateFromToolCall(tool: {
+  name?: string | null;
+  title?: string | null;
+  rawInput?: unknown;
+}): PlanUpdateEvent | null {
+  const input = parseRawToolInputObject(tool.rawInput);
+  if (!input) return null;
+
+  const candidates = [tool.name, tool.title]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => v.trim());
+  if (candidates.length === 0) return null;
+
+  const matchesTool = (re: RegExp) => candidates.some((c) => re.test(c));
+
+  // 1. Claude Code / Gemini CLI: TodoWrite / write_todos
+  if (
+    matchesTool(/(?:^|__|[:/\s])(?:todowrite|todo_write|write_todos)(?:\b|$)/i) &&
+    Array.isArray(input.todos)
+  ) {
+    const entries = normalizePlanEntries(input.todos);
+    return { type: "plan_update", entries, source: "tool" };
+  }
+
+  // 2. Codex: update_plan
+  if (matchesTool(/(?:^|__|[:/\s])update_plan(?:\b|$)/i)) {
+    const rawList = Array.isArray(input.plan)
+      ? input.plan
+      : Array.isArray(input.entries)
+        ? input.entries
+        : Array.isArray(input.steps)
+          ? input.steps
+          : null;
+    if (rawList) {
+      const entries = normalizePlanEntries(rawList);
+      return { type: "plan_update", entries, source: "tool" };
+    }
+  }
+
+  // 3. Antigravity: update_steps
+  if (matchesTool(/(?:^|__|[:/\s])update_steps(?:\b|$)/i) && Array.isArray(input.steps)) {
+    const entries = normalizePlanEntries(input.steps, { skipSkipped: true });
+    return { type: "plan_update", entries, source: "tool" };
+  }
+
+  return null;
 }
 
 /**
@@ -770,7 +1240,12 @@ export class AcpProviderAdapter {
         onApprovalRequest: opts.onApprovalRequest,
         textChunks: [],
         toolStartTimes: new Map(),
+        toolNamesByCallId: new Map(),
+        lastToolPlanSignatureByCallId: new Map(),
+        hasNativePlan: false,
+        usageUpdates: [],
         lastUsageUpdate: null,
+        peakContextTokens: null,
         queuedSteers: [],
       };
 
@@ -825,6 +1300,17 @@ export class AcpProviderAdapter {
           promptRes.stopReason !== "cancelled" &&
           !opts.signal?.aborted
         ) {
+          const prevPromptUsage = extractPromptResponseUsage(promptRes, this.config.id);
+          if (prevPromptUsage) {
+            turnCtx.usageUpdates.push(prevPromptUsage);
+            turnCtx.lastUsageUpdate = prevPromptUsage;
+            if (prevPromptUsage.peakContextTokens !== undefined) {
+              turnCtx.peakContextTokens = Math.max(
+                turnCtx.peakContextTokens ?? 0,
+                prevPromptUsage.peakContextTokens,
+              );
+            }
+          }
           const nextSteer = turnCtx.queuedSteers.shift()!;
           promptRes = await Promise.race([
             entry.conn.agent.request(acp.methods.agent.session.prompt, {
@@ -835,8 +1321,7 @@ export class AcpProviderAdapter {
           ]);
         }
 
-        const usage =
-          extractTurnUsage(promptRes, turnCtx.lastUsageUpdate, this.config.id) ?? undefined;
+        const usage = extractTurnUsage(promptRes, turnCtx, this.config.id) ?? undefined;
         if (usage) {
           opts.onEvent({
             type: "usage",
@@ -846,6 +1331,9 @@ export class AcpProviderAdapter {
               : {}),
             cachedTokens: usage.cachedTokens,
             outputTokens: usage.outputTokens,
+            ...(usage.peakContextTokens !== undefined
+              ? { peakContextTokens: usage.peakContextTokens }
+              : {}),
           });
         }
 
@@ -1141,6 +1629,21 @@ export class AcpProviderAdapter {
         const turn = entry.activeTurnsBySession.get(sessionId);
         if (!turn) return;
 
+        const emitFallbackPlanIfApplicable = (
+          toolCallId: string,
+          name: string | null | undefined,
+          title: string | null | undefined,
+          rawInput: unknown,
+        ) => {
+          if (turn.hasNativePlan || rawInput === undefined || rawInput === null) return;
+          const planEvent = extractPlanUpdateFromToolCall({ name, title, rawInput });
+          if (!planEvent) return;
+          const sig = JSON.stringify(planEvent.entries);
+          if (turn.lastToolPlanSignatureByCallId.get(toolCallId) === sig) return;
+          turn.lastToolPlanSignatureByCallId.set(toolCallId, sig);
+          turn.onEvent(planEvent);
+        };
+
         switch (u.sessionUpdate) {
           case "agent_message_chunk":
             if (u.content.type === "text") {
@@ -1153,16 +1656,93 @@ export class AcpProviderAdapter {
               turn.onEvent({ type: "thinking_delta", text: u.content.text });
             }
             break;
+          case "plan": {
+            turn.hasNativePlan = true;
+            const entries = normalizePlanEntries(u.entries);
+            turn.onEvent({
+              type: "plan_update",
+              entries,
+              source: "acp",
+            });
+            break;
+          }
+          case "plan_update": {
+            turn.hasNativePlan = true;
+            const plan = u.plan;
+            if (!plan) break;
+            const planId =
+              typeof plan.planId === "string" && plan.planId.trim().length > 0
+                ? plan.planId.trim()
+                : undefined;
+            if (plan.type === "items") {
+              const entries = normalizePlanEntries(plan.entries);
+              turn.onEvent({
+                type: "plan_update",
+                ...(planId ? { planId } : {}),
+                entries,
+                source: "acp",
+              });
+            } else if (plan.type === "markdown") {
+              const rawPlanRec = plan as Record<string, unknown>;
+              const rawMd =
+                typeof plan.content === "string"
+                  ? plan.content
+                  : typeof rawPlanRec.markdown === "string"
+                    ? rawPlanRec.markdown
+                    : "";
+              const markdown =
+                rawMd.trim().length > 0 ? rawMd.slice(0, MAX_PLAN_MARKDOWN_CHARS) : undefined;
+              const entries = parseMarkdownPlanEntries(rawMd);
+              turn.onEvent({
+                type: "plan_update",
+                ...(planId ? { planId } : {}),
+                entries,
+                ...(markdown ? { markdown } : {}),
+                source: "acp",
+              });
+            }
+            break;
+          }
+          case "plan_removed": {
+            turn.hasNativePlan = true;
+            const planId =
+              typeof u.planId === "string" && u.planId.trim().length > 0
+                ? u.planId.trim()
+                : undefined;
+            turn.onEvent({
+              type: "plan_update",
+              ...(planId ? { planId } : {}),
+              entries: [],
+              removed: true,
+              source: "acp",
+            });
+            break;
+          }
           case "tool_call":
             turn.toolStartTimes.set(u.toolCallId, Date.now());
+            turn.toolNamesByCallId.set(u.toolCallId, {
+              ...(u.name ? { name: u.name } : {}),
+              ...(u.title ? { title: u.title } : {}),
+            });
             turn.onEvent({
               type: "tool_start",
               callId: u.toolCallId,
-              name: u.title ?? "tool",
+              name: u.title ?? u.name ?? "tool",
               input: u.rawInput ?? {},
             });
+            emitFallbackPlanIfApplicable(u.toolCallId, u.name, u.title, u.rawInput);
             break;
-          case "tool_call_update":
+          case "tool_call_update": {
+            const prevMeta = turn.toolNamesByCallId.get(u.toolCallId);
+            const effName = u.name ?? prevMeta?.name;
+            const effTitle = u.title ?? prevMeta?.title;
+            if (effName || effTitle) {
+              turn.toolNamesByCallId.set(u.toolCallId, {
+                ...(effName ? { name: effName } : {}),
+                ...(effTitle ? { title: effTitle } : {}),
+              });
+            }
+            emitFallbackPlanIfApplicable(u.toolCallId, effName, effTitle, u.rawInput);
             if (u.status === "completed" || u.status === "failed") {
               const started = turn.toolStartTimes.get(u.toolCallId) ?? Date.now();
               turn.onEvent({
@@ -1177,9 +1757,20 @@ export class AcpProviderAdapter {
               });
             }
             break;
+          }
           case "usage_update": {
-            const parsed = normalizeAcpUsage(u._meta ?? u, this.config.id);
+            const { usage: parsed, explicitPeakContext } = parseUsageUpdateNotification(
+              u,
+              this.config.id,
+            );
+            if (explicitPeakContext !== null) {
+              turn.peakContextTokens =
+                turn.peakContextTokens === null
+                  ? explicitPeakContext
+                  : Math.max(turn.peakContextTokens, explicitPeakContext);
+            }
             if (parsed) {
+              turn.usageUpdates.push(parsed);
               turn.lastUsageUpdate = parsed;
             }
             break;
@@ -1213,8 +1804,9 @@ export class AcpProviderAdapter {
           clientCapabilities: {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
+            plan: {},
           },
-          clientInfo: { name: "nous-node-agent", version: "0.7.1" },
+          clientInfo: { name: "nous-node-agent", version: "0.7.2" },
         }),
         new Promise<never>((_, reject) => {
           initTimer = setTimeout(

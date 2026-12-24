@@ -163,9 +163,124 @@ export const WorktreeLiveDiffResultSchema = z.object({
   diff: z.string(),
   mode: WorktreeLiveDiffModeSchema,
   baseRef: z.string().optional(),
+  mergeBaseOid: z.string().min(7).optional(),
   truncated: z.boolean().optional(),
 });
 export type WorktreeLiveDiffResult = z.infer<typeof WorktreeLiveDiffResultSchema>;
+
+export const RepoFileEntrySchema = z.object({
+  name: z.string().min(1),
+  path: z.string().min(1),
+  kind: z.enum(["dir", "file"]),
+  size: z.number().int().nonnegative().optional(),
+});
+export type RepoFileEntry = z.infer<typeof RepoFileEntrySchema>;
+
+export const RepoListFilesResultSchema = z.object({
+  relPath: z.string(),
+  entries: z.array(RepoFileEntrySchema),
+  truncated: z.boolean(),
+});
+export type RepoListFilesResult = z.infer<typeof RepoListFilesResultSchema>;
+
+export const RepoReadFileResultSchema = z.object({
+  path: z.string().min(1),
+  size: z.number().int().nonnegative(),
+  binary: z.boolean(),
+  truncated: z.boolean(),
+  content: z.string(),
+});
+export type RepoReadFileResult = z.infer<typeof RepoReadFileResultSchema>;
+
+export const PlanEntryStatusSchema = z.enum(["pending", "in_progress", "completed"]);
+export type PlanEntryStatus = z.infer<typeof PlanEntryStatusSchema>;
+
+export const PlanEntryPrioritySchema = z.enum(["high", "medium", "low"]);
+export type PlanEntryPriority = z.infer<typeof PlanEntryPrioritySchema>;
+
+export const PlanEntrySchema = z.object({
+  content: z.string().min(1),
+  status: PlanEntryStatusSchema,
+  priority: PlanEntryPrioritySchema.default("medium"),
+  activeForm: z.string().optional(),
+});
+export type PlanEntry = z.infer<typeof PlanEntrySchema>;
+
+export const SessionPlanSourceSchema = z.enum(["acp", "tool"]);
+export type SessionPlanSource = z.infer<typeof SessionPlanSourceSchema>;
+
+export const SessionPlanSnapshotSchema = z.object({
+  planId: z.string().optional(),
+  entries: z.array(PlanEntrySchema).max(64),
+  markdown: z.string().max(16_384).optional(),
+  source: SessionPlanSourceSchema.default("acp"),
+  turnIndex: z.number().int().nonnegative(),
+  updatedAt: z.number().int().positive(),
+});
+export type SessionPlanSnapshot = z.infer<typeof SessionPlanSnapshotSchema>;
+
+export const NodeStatusSchema = z.enum(["online", "offline", "draining"]);
+export type NodeStatus = z.infer<typeof NodeStatusSchema>;
+
+export const NodeRecordSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  platform: PlatformSchema,
+  arch: ArchSchema,
+  publicKey: z.string(),
+  status: NodeStatusSchema,
+  capabilities: NodeCapabilitiesSchema,
+  allowedRoots: z.array(z.string()).default([]),
+  lastHeartbeat: z.number().int().nonnegative(),
+  cpuLoadPct: z.number().min(0).max(100).nullable().optional(),
+  memoryUsedMb: z.number().nonnegative().nullable().optional(),
+  agentVersion: z.string().nullable().optional(),
+});
+export type NodeRecordDto = z.infer<typeof NodeRecordSchema>;
+
+export const SessionRecordSchema = z.object({
+  id: z.string().min(1),
+  botId: z.string().min(1),
+  nodeId: z.string().min(1),
+  parentSessionId: z.string().nullable(),
+  rootSessionId: z.string().min(1),
+  delegationDepth: z.number().int().nonnegative(),
+  entityKey: z.string().nullable(),
+  title: z.string().nullable(),
+  source: z.string().nullable(),
+  projectId: z.string().nullable(),
+  workstreamId: z.string().nullable(),
+  stageTag: z.string().nullable(),
+  contextMode: SessionContextModeSchema,
+  worktreeId: z.string().nullable(),
+  worktreePath: z.string().nullable(),
+  branchName: z.string().nullable(),
+  provider: z.string().min(1),
+  model: z.string().min(1),
+  effort: EffortLevelSchema,
+  contextWindowTokens: z.number().int().positive(),
+  lastTurnInputTokens: z.number().int().nonnegative(),
+  lastTurnContextTokens: z.number().int().nonnegative().nullable().optional(),
+  nativeSessionRef: z.string().nullable(),
+  generation: z.number().int().positive(),
+  status: SessionStatusSchema,
+  turnCount: z.number().int().nonnegative(),
+  stepCount: z.number().int().nonnegative(),
+  totalInputTokens: z.number().int().nonnegative(),
+  totalCachedTokens: z.number().int().nonnegative(),
+  totalOutputTokens: z.number().int().nonnegative(),
+  continuityBrief: z.string().nullable(),
+  rolledOverTo: z.string().nullable().optional(),
+  latestPlan: SessionPlanSnapshotSchema.nullable().optional(),
+  archived: z.boolean(),
+  pinned: z.boolean(),
+  firstUserPreview: z.string().nullable(),
+  lastMessagePreview: z.string().nullable(),
+  createdAt: z.number().int().positive(),
+  updatedAt: z.number().int().positive(),
+});
+export const SessionSummarySchema = SessionRecordSchema;
+export type SessionSummaryDto = z.infer<typeof SessionSummarySchema>;
 
 export const GitRepoCandidateSchema = z.object({
   name: z.string().min(1),
@@ -189,5 +304,3 @@ export const ProviderCatalogEntrySchema = z.object({
   availableOnNodes: z.array(z.string()).default([]),
 });
 export type ProviderCatalogEntry = z.infer<typeof ProviderCatalogEntrySchema>;
-
-

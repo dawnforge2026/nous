@@ -4,22 +4,29 @@ import {
   Archive,
   ArchiveRestore,
   CheckCircle2,
+  FileText,
   GitBranch,
   Loader2,
   RefreshCw,
+  Send,
   ShieldAlert,
+  Sparkles,
   Trash2,
 } from "lucide-react";
 import {
   classifyWorktreeHealth,
   formatNodeDisplay,
   formatRelativeTime,
+  generateWorkstreamClosureSummary,
   hubFetch,
   utf8ByteLength,
   WORKSTREAM_CLOSURE_MAX_BYTES,
   type NodeSummary,
+  type SessionSummary,
+  type SkillDraftRecord,
   type WorkstreamArchivePreview,
   type WorkstreamArchiveResult,
+  type WorkstreamClosureDraftCandidate,
   type WorkstreamRecord,
   type WorkstreamWorktreeHealth,
   type WorktreeRecord,
@@ -27,6 +34,7 @@ import {
 import { useConfirm } from "../../components/ConfirmDialog.js";
 import { MarkdownRenderer } from "../../components/MarkdownRenderer.js";
 import { byteMeterColor } from "./helpers.js";
+import { WorkstreamMarkdownEditor } from "./WorkstreamMarkdownEditor.js";
 
 export interface WorkstreamArchiveTabProps {
   hubUrl: string;
@@ -34,6 +42,10 @@ export interface WorkstreamArchiveTabProps {
   worktrees: WorktreeRecord[];
   nodes: NodeSummary[];
   theme: "light" | "dark";
+  /** Optional on-demand document count displayed in archive metrics (PR-B-2). */
+  docCount?: number;
+  /** Optional sessions list for attributing distilled knowledge drafts to a source session. */
+  sessions?: SessionSummary[];
   archivePreview: WorkstreamArchivePreview | null;
   loadingPreview: boolean;
   previewError: string | null;
@@ -55,6 +67,8 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
   worktrees,
   nodes,
   theme,
+  docCount = 0,
+  sessions = [],
   archivePreview,
   loadingPreview,
   previewError,
@@ -76,6 +90,11 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
     () => archivePreview?.suggestedClosureSummary ?? "",
   );
   const [closureEdited, setClosureEdited] = useState(false);
+  const [generatingClosure, setGeneratingClosure] = useState(false);
+  const [suggestedDrafts, setSuggestedDrafts] = useState<WorkstreamClosureDraftCandidate[]>([]);
+  const [selectedDraftIndices, setSelectedDraftIndices] = useState<Set<number>>(() => new Set());
+  const [submittedDraftIndices, setSubmittedDraftIndices] = useState<Set<number>>(() => new Set());
+  const [submittingDrafts, setSubmittingDrafts] = useState(false);
   const [closeSessions, setCloseSessions] = useState(true);
   const [cancelRunningSessions, setCancelRunningSessions] = useState(false);
   const [archiving, setArchiving] = useState(false);
@@ -84,6 +103,13 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
 
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const closureBytes = useMemo(() => utf8ByteLength(closureSummaryDraft), [closureSummaryDraft]);
+  const fallbackSourceSession = useMemo(() => {
+    if (sessions.length > 0) {
+      const sorted = [...sessions].sort((a, b) => b.updatedAt - a.updatedAt);
+      return sorted[0]?.id ?? `workstream:${workstream.id}`;
+    }
+    return `workstream:${workstream.id}`;
+  }, [sessions, workstream.id]);
 
   // Populate auto-generated closure summary when preview arrives and user hasn't typed yet
   useEffect(() => {
@@ -92,6 +118,95 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
       !closureEdited && !prev.trim() ? archivePreview.suggestedClosureSummary : prev,
     );
   }, [archivePreview, closureEdited]);
+
+  async function handleGenerateClosureSummary() {
+    if (isArchived || generatingClosure) return;
+    setGeneratingClosure(true);
+    try {
+      const res = await generateWorkstreamClosureSummary(hubUrl, workstream.id);
+      setClosureSummaryDraft(res.closureSummary);
+      setClosureEdited(true);
+      const nextDrafts = res.suggestedDrafts ?? [];
+      setSuggestedDrafts(nextDrafts);
+      setSelectedDraftIndices(new Set(nextDrafts.map((_, idx) => idx)));
+      setSubmittedDraftIndices(new Set());
+      toast.success(
+        nextDrafts.length > 0
+          ? `已生成结项总结，并提炼出 ${nextDrafts.length} 条可沉淀知识提案`
+          : "已生成结构化结项总结",
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "生成结项总结失败");
+    } finally {
+      setGeneratingClosure(false);
+    }
+  }
+
+  function toggleDraftIndex(index: number) {
+    if (submittedDraftIndices.has(index)) return;
+    setSelectedDraftIndices((prev) => {
+      const next = new Set(prev);
+      if (next.has(index)) {
+        next.delete(index);
+      } else {
+        next.add(index);
+      }
+      return next;
+    });
+  }
+
+  async function handleSubmitSelectedDrafts() {
+    const indicesToSubmit = [...selectedDraftIndices]
+      .filter((idx) => idx >= 0 && idx < suggestedDrafts.length && !submittedDraftIndices.has(idx))
+      .sort((a, b) => a - b);
+    if (indicesToSubmit.length === 0 || submittingDrafts) return;
+
+    setSubmittingDrafts(true);
+    const newlySubmitted = new Set<number>(submittedDraftIndices);
+    let successCount = 0;
+    const errors: string[] = [];
+
+    try {
+      for (const idx of indicesToSubmit) {
+        const draft = suggestedDrafts[idx]!;
+        const candidateSession = (draft as WorkstreamClosureDraftCandidate & { sourceSessionId?: string })
+          .sourceSessionId;
+        const sourceSession = candidateSession?.trim() || fallbackSourceSession;
+        const kind = draft.kind === "invariant" ? "invariant" : "skill";
+        try {
+          await hubFetch<{ draft: SkillDraftRecord }>(hubUrl, "/api/v1/knowledge/drafts", {
+            method: "POST",
+            body: JSON.stringify({
+              kind,
+              title: draft.title,
+              contentMd: draft.contentMd,
+              sourceSession,
+              ...(workstream.coordinatorBotId ? { sourceBotId: workstream.coordinatorBotId } : {}),
+            }),
+          });
+          newlySubmitted.add(idx);
+          successCount += 1;
+        } catch (err) {
+          errors.push(`${draft.title}: ${err instanceof Error ? err.message : "提交失败"}`);
+        }
+      }
+      setSubmittedDraftIndices(newlySubmitted);
+      if (successCount > 0) {
+        onRefresh();
+      }
+      if (errors.length === 0) {
+        toast.success(`已提交 ${successCount} 条提案至知识自进化队列`);
+      } else if (successCount > 0) {
+        toast.warning(`已提交 ${successCount} 条提案，${errors.length} 条失败`, {
+          description: errors.join("; "),
+        });
+      } else {
+        toast.error(`提案提交失败：${errors[0] ?? "未知错误"}`);
+      }
+    } finally {
+      setSubmittingDrafts(false);
+    }
+  }
 
   async function handleArchiveSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -105,7 +220,7 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
     const forceWorktreeIds = [...confirmedForceIds].filter((id) => selectedRemoveIds.has(id));
 
     const warningParts: string[] = [];
-    if (closeSessions) warningParts.push("归档本事项下所有活跃会话（可在归档记录中冷检索）");
+    if (closeSessions) warningParts.push("归档本需求下所有活跃会话（可在归档记录中冷检索）");
     if (cancelRunningSessions && (archivePreview?.runningSessionCount ?? 0) > 0) {
       warningParts.push(`中止 ${archivePreview?.runningSessionCount} 个仍在运行的会话`);
     }
@@ -119,8 +234,8 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
       title: `确认结项并归档「${workstream.title}」？`,
       description:
         warningParts.length > 0
-          ? `归档后事项将进入冷归档状态（新事项零污染），并执行：\n• ${warningParts.join("\n• ")}`
-          : "归档后事项将冻结共享契约并写入冷检索索引，可随时重新激活。",
+          ? `归档后需求将进入冷归档状态（新需求零污染），并执行：\n• ${warningParts.join("\n• ")}`
+          : "归档后需求将冻结共享背景并写入冷检索索引，可随时重新激活。",
       confirmLabel: forceWorktreeIds.length > 0 ? "确认归档并强制清理" : "确认归档",
       variant: forceWorktreeIds.length > 0 ? "danger" : "default",
     });
@@ -144,19 +259,19 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
       );
       if (res.failedWorktrees && res.failedWorktrees.length > 0) {
         toast.warning(
-          `事项已归档（回收 ${res.removedWorktreeIds.length} 个 Worktree，${res.failedWorktrees.length} 个清理失败）`,
+          `需求已归档（回收 ${res.removedWorktreeIds.length} 个 Worktree，${res.failedWorktrees.length} 个清理失败）`,
           {
             description: res.failedWorktrees.map((f) => `${f.worktreePath ?? f.worktreeId}: ${f.error}`).join("; "),
           },
         );
       } else {
         toast.success(
-          `事项「${res.workstream.title}」已归档（归档 ${res.archivedSessionIds.length} 条会话，回收 ${res.removedWorktreeIds.length} 个 Worktree）`,
+          `需求「${res.workstream.title}」已归档（归档 ${res.archivedSessionIds.length} 条会话，回收 ${res.removedWorktreeIds.length} 个 Worktree）`,
         );
       }
       await onArchived();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "归档事项失败");
+      toast.error(err instanceof Error ? err.message : "归档需求失败");
     } finally {
       setArchiving(false);
     }
@@ -164,11 +279,11 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
 
   async function handleDeleteWorkstream() {
     const ok = await confirm({
-      title: `永久删除事项记录「${workstream.title}」？`,
+      title: `永久删除需求记录「${workstream.title}」？`,
       description:
-        "将从 Hub 数据库删除该事项及其按需文档，并解除关联会话与 Worktree 台账挂载（不会删除任何磁盘代码仓库或历史会话消息）。此操作不可撤销。",
+        "将从 Hub 数据库删除该需求及其按需文档，并解除关联会话与 Worktree 台账挂载（不会删除任何磁盘代码仓库或历史会话消息）。此操作不可撤销。",
       detail: `${workstream.title} (${workstream.id})`,
-      confirmLabel: "永久删除事项",
+      confirmLabel: "永久删除需求",
       variant: "danger",
     });
     if (!ok) return;
@@ -180,23 +295,77 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
         `/api/v1/workstreams/${encodeURIComponent(workstream.id)}`,
         { method: "DELETE" },
       );
-      toast.success(`已删除事项记录「${workstream.title}」`);
+      toast.success(`已删除需求记录「${workstream.title}」`);
       onRefresh();
       onDeleted();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "删除事项失败");
+      toast.error(err instanceof Error ? err.message : "删除需求失败");
     } finally {
       setDeletingWorkstream(false);
     }
   }
 
+  const pendingDraftSubmitCount = useMemo(
+    () => [...selectedDraftIndices].filter((idx) => !submittedDraftIndices.has(idx)).length,
+    [selectedDraftIndices, submittedDraftIndices],
+  );
+
   if (isArchived) {
     return (
       <div style={{ maxWidth: 840, margin: "0 auto", display: "flex", flexDirection: "column", gap: 16 }}>
+        {/* Archived Summary Metrics (including Docs count) */}
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 150px), 1fr))",
+            gap: 10,
+          }}
+        >
+          <div
+            style={{
+              border: "1px solid var(--border-hairline)",
+              borderRadius: "var(--radius-md, 10px)",
+              padding: "10px 12px",
+              background: "var(--bg-surface)",
+            }}
+          >
+            <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>历史会话</div>
+            <div className="mono" style={{ fontSize: 18, fontWeight: 700, marginTop: 2 }}>
+              {sessions.length}
+            </div>
+          </div>
+          <div
+            style={{
+              border: "1px solid var(--border-hairline)",
+              borderRadius: "var(--radius-md, 10px)",
+              padding: "10px 12px",
+              background: "var(--bg-surface)",
+            }}
+          >
+            <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>按需文档数 (Docs)</div>
+            <div className="mono" style={{ fontSize: 18, fontWeight: 700, marginTop: 2 }}>
+              {docCount}
+            </div>
+          </div>
+          <div
+            style={{
+              border: "1px solid var(--border-hairline)",
+              borderRadius: "var(--radius-md, 10px)",
+              padding: "10px 12px",
+              background: "var(--bg-surface)",
+            }}
+          >
+            <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>关联 Worktrees</div>
+            <div className="mono" style={{ fontSize: 18, fontWeight: 700, marginTop: 2 }}>
+              {worktrees.length}
+            </div>
+          </div>
+        </div>
+
         <section
           style={{
             border: "1px solid var(--border-hairline)",
-            borderRadius: 12,
+            borderRadius: "var(--radius-md, 10px)",
             padding: 16,
             background: "var(--bg-surface)",
             display: "flex",
@@ -219,7 +388,7 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
           <div
             style={{
               padding: 14,
-              borderRadius: 10,
+              borderRadius: "var(--radius-md, 10px)",
               background: "var(--bg-subtle)",
               border: "1px solid var(--border-hairline)",
             }}
@@ -239,7 +408,7 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
         <section
           style={{
             border: "1px solid var(--border-hairline)",
-            borderRadius: 12,
+            borderRadius: "var(--radius-md, 10px)",
             padding: 16,
             background: "var(--bg-surface)",
             display: "flex",
@@ -247,7 +416,7 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
             gap: 12,
           }}
         >
-          <strong style={{ fontSize: 14 }}>恢复或清理事项</strong>
+          <strong style={{ fontSize: 14 }}>恢复或清理需求</strong>
           <label style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: 12.5, cursor: "pointer" }}>
             <input
               type="checkbox"
@@ -265,7 +434,7 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
               onClick={() => void onReopen(reopenRestoreSessions)}
             >
               <ArchiveRestore size={14} />
-              <span>{reopening ? "激活中..." : "重新激活事项"}</span>
+              <span>{reopening ? "激活中..." : "重新激活需求"}</span>
             </button>
 
             <button
@@ -275,7 +444,7 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
               onClick={() => void handleDeleteWorkstream()}
             >
               <Trash2 size={13} />
-              <span>{deletingWorkstream ? "删除中..." : "删除事项记录"}</span>
+              <span>{deletingWorkstream ? "删除中..." : "删除需求记录"}</span>
             </button>
           </div>
         </section>
@@ -290,9 +459,9 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
     >
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
         <div>
-          <strong style={{ fontSize: 15 }}>事项结项与安全归档</strong>
+          <strong style={{ fontSize: 15 }}>需求结项与安全归档</strong>
           <div style={{ fontSize: 12.5, color: "var(--text-muted)", marginTop: 2 }}>
-            冻结短暂记忆并写入冷检索索引，安全核验全部跨仓 Worktree 后按勾选回收。
+            冻结阶段记忆并写入冷检索索引，安全核验全部跨仓 Worktree 后按勾选回收。
           </div>
         </div>
         <button
@@ -310,7 +479,7 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
         <div
           style={{
             padding: "10px 12px",
-            borderRadius: 10,
+            borderRadius: "var(--radius-md, 10px)",
             background: "var(--status-danger-bg)",
             color: "var(--status-danger)",
             fontSize: 12.5,
@@ -339,7 +508,7 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
               <div
                 style={{
                   border: "1px solid var(--border-hairline)",
-                  borderRadius: 10,
+                  borderRadius: "var(--radius-md, 10px)",
                   padding: "10px 12px",
                   background: "var(--bg-surface)",
                 }}
@@ -352,7 +521,7 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
               <div
                 style={{
                   border: `1px solid ${archivePreview.runningSessionCount > 0 ? "var(--status-warn)" : "var(--border-hairline)"}`,
-                  borderRadius: 10,
+                  borderRadius: "var(--radius-md, 10px)",
                   padding: "10px 12px",
                   background: archivePreview.runningSessionCount > 0 ? "var(--status-warn-bg)" : "var(--bg-surface)",
                 }}
@@ -365,7 +534,23 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
               <div
                 style={{
                   border: "1px solid var(--border-hairline)",
-                  borderRadius: 10,
+                  borderRadius: "var(--radius-md, 10px)",
+                  padding: "10px 12px",
+                  background: "var(--bg-surface)",
+                }}
+              >
+                <div style={{ fontSize: 11.5, color: "var(--text-muted)", display: "flex", alignItems: "center", gap: 4 }}>
+                  <FileText size={11} />
+                  <span>按需文档数 (Docs)</span>
+                </div>
+                <div className="mono" style={{ fontSize: 18, fontWeight: 700, marginTop: 2 }}>
+                  {docCount}
+                </div>
+              </div>
+              <div
+                style={{
+                  border: "1px solid var(--border-hairline)",
+                  borderRadius: "var(--radius-md, 10px)",
                   padding: "10px 12px",
                   background: "var(--bg-surface)",
                 }}
@@ -378,11 +563,11 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
             </div>
           )}
 
-          {/* Closure Summary Editor */}
+          {/* Closure Summary Editor & AI Distillation Trigger */}
           <section
             style={{
               border: "1px solid var(--border-hairline)",
-              borderRadius: 12,
+              borderRadius: "var(--radius-md, 10px)",
               padding: 16,
               background: "var(--bg-surface)",
               display: "flex",
@@ -392,7 +577,17 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
           >
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
               <strong style={{ fontSize: 13.5 }}>结项快照 (Closure Summary · 写入冷检索索引)</strong>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-primary ui-btn-xs"
+                  disabled={generatingClosure}
+                  onClick={() => void handleGenerateClosureSummary()}
+                  title="自动读取需求背景、按需文档与各会话终版结论，生成结构化结项总结并提炼知识提案"
+                >
+                  {generatingClosure ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
+                  <span>{generatingClosure ? "生成总结中..." : "✨ 让主控 Bot 生成结项总结"}</span>
+                </button>
                 {archivePreview && (
                   <button
                     type="button"
@@ -405,29 +600,35 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
                     重置为自动摘要
                   </button>
                 )}
-                <span
-                  className="mono"
-                  style={{
-                    fontSize: 11.5,
-                    fontWeight: 600,
-                    color: byteMeterColor(closureBytes, WORKSTREAM_CLOSURE_MAX_BYTES),
-                  }}
-                >
-                  {closureBytes} / {WORKSTREAM_CLOSURE_MAX_BYTES} B
-                </span>
+                {closureBytes >= Math.floor(WORKSTREAM_CLOSURE_MAX_BYTES * 0.8) && (
+                  <span
+                    className="mono"
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      color: byteMeterColor(closureBytes, WORKSTREAM_CLOSURE_MAX_BYTES),
+                    }}
+                  >
+                    {closureBytes} / {WORKSTREAM_CLOSURE_MAX_BYTES} B
+                  </span>
+                )}
               </div>
             </div>
 
-            <textarea
-              className="ui-textarea mono"
-              rows={9}
+            <WorkstreamMarkdownEditor
               value={closureSummaryDraft}
-              onChange={(e) => {
-                setClosureSummaryDraft(e.target.value);
+              onChange={(val) => {
+                setClosureSummaryDraft(val);
                 setClosureEdited(true);
               }}
-              placeholder="汇总本事项最终方案、关键变更分支与后续遗留项（严禁包含密钥/Token）..."
-              style={{ fontSize: 12.5, lineHeight: 1.55 }}
+              theme={theme}
+              showToolbar
+              height={220}
+              minPreviewHeight={180}
+              maxPreviewHeight={360}
+              previewEventId={`ws_closure_draft_${workstream.id}`}
+              previewEmptyText="暂未填写结项快照，可点击上方按钮自动生成。"
+              placeholder="汇总本需求最终方案、关键拍板、代码分支与踩坑结论（严禁包含密钥/Token）..."
             />
 
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -437,7 +638,7 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
                   checked={closeSessions}
                   onChange={(e) => setCloseSessions(e.target.checked)}
                 />
-                <span>归档事项下的活跃会话（保留完整历史用于冷检索，不再占侧栏焦点）</span>
+                <span>归档需求下的活跃会话（保留完整历史用于冷检索，不再占侧栏焦点）</span>
               </label>
 
               {(archivePreview?.runningSessionCount ?? 0) > 0 && (
@@ -463,6 +664,112 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
               )}
             </div>
           </section>
+
+          {/* Distilled Knowledge Draft Candidates (PR-B-2) */}
+          {suggestedDrafts.length > 0 && (
+            <section
+              style={{
+                border: "1px solid var(--border-hairline)",
+                borderRadius: "var(--radius-md, 10px)",
+                padding: 16,
+                background: "var(--bg-surface)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 10,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                  <Sparkles size={14} color="var(--accent-teal)" />
+                  <strong style={{ fontSize: 13.5 }}>
+                    可复用经验蒸馏提案 ({suggestedDrafts.length})
+                  </strong>
+                </div>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-primary ui-btn-xs"
+                  disabled={submittingDrafts || pendingDraftSubmitCount === 0}
+                  onClick={() => void handleSubmitSelectedDrafts()}
+                >
+                  {submittingDrafts ? <Loader2 size={12} className="animate-spin" /> : <Send size={12} />}
+                  <span>
+                    {submittingDrafts
+                      ? "提交中..."
+                      : `提交勾选提案至知识自进化 (${pendingDraftSubmitCount})`}
+                  </span>
+                </button>
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {suggestedDrafts.map((draft, idx) => {
+                  const isSubmitted = submittedDraftIndices.has(idx);
+                  const isChecked = isSubmitted || selectedDraftIndices.has(idx);
+                  const scopeLabel = draft.targetScope === "global" ? "global · 全局" : "bot · Bot 私有";
+                  const kindLabel = draft.kind === "invariant" ? "invariant · 硬约束" : "skill · 技能";
+
+                  return (
+                    <div
+                      key={`${idx}_${draft.title}`}
+                      style={{
+                        border: `1px solid ${isSubmitted ? "var(--status-ok)" : "var(--border-hairline)"}`,
+                        borderRadius: "var(--radius-sm, 6px)",
+                        padding: "10px 12px",
+                        background: "var(--bg-subtle)",
+                        display: "flex",
+                        alignItems: "flex-start",
+                        gap: 10,
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        style={{ marginTop: 3 }}
+                        disabled={isSubmitted || submittingDrafts}
+                        checked={isChecked}
+                        onChange={() => toggleDraftIndex(idx)}
+                        aria-label={`勾选知识提案 ${draft.title}`}
+                      />
+                      <div style={{ minWidth: 0, flex: 1, display: "flex", flexDirection: "column", gap: 6 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <strong style={{ fontSize: 13 }}>{draft.title}</strong>
+                          <span className={`ui-badge ${draft.kind === "invariant" ? "ui-badge-warn" : "ui-badge-accent"}`}>
+                            {kindLabel}
+                          </span>
+                          <span className="ui-badge">{scopeLabel}</span>
+                          {isSubmitted && (
+                            <span className="ui-badge ui-badge-ok">
+                              <CheckCircle2 size={10} /> 已提交
+                            </span>
+                          )}
+                        </div>
+                        {draft.summary && (
+                          <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                            {draft.summary}
+                          </div>
+                        )}
+                        <div
+                          style={{
+                            maxHeight: 180,
+                            overflowY: "auto",
+                            padding: "8px 10px",
+                            borderRadius: "var(--radius-sm, 6px)",
+                            border: "1px solid var(--border-hairline)",
+                            background: "var(--bg-surface)",
+                            fontSize: 12,
+                          }}
+                        >
+                          <MarkdownRenderer
+                            content={draft.contentMd}
+                            eventId={`ws_draft_${workstream.id}_${idx}`}
+                            theme={theme}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
 
           {/* Linked Worktrees Safety Checklist */}
           <section

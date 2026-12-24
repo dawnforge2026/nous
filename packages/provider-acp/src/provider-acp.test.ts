@@ -15,10 +15,14 @@ import {
   buildCrossProviderHandoffPrompt,
   computePoolKey,
   discoverInstalledAcpProviders,
+  extractPlanUpdateFromToolCall,
   normalizeAcpUsage,
   normalizeAgyAppDataDir,
+  normalizePlanEntries,
+  parseMarkdownPlanEntries,
   resolveDirectExecutable,
   resolveEffectiveSpawnArgs,
+  resolveTurnUsageMetrics,
   sanitizeAgentEnv,
   stripCliBypassFlags,
 } from "./index.js";
@@ -966,4 +970,527 @@ describe("@nous/provider-acp", () => {
       "never",
     ]);
   });
+
+  it("v0.7.2 [PR-A-P2]: fixed-point stripCliBypassFlags eliminates adversarial interleaved/nested bypass tokens", () => {
+    // Interleaved single bypass token inside paired bypass flag: pass 1 strips --yolo, pass 2 strips --permission-mode bypassPermissions
+    const interleaved = stripCliBypassFlags(["--permission-mode", "--yolo", "bypassPermissions"]);
+    expect(interleaved.cleanArgs).toEqual([]);
+    expect(interleaved.extractedBypassArgs).toEqual([
+      "--yolo",
+      "--permission-mode",
+      "bypassPermissions",
+    ]);
+
+    // Multi-level nested pairs and single flags with surrounding safe args preserved intact
+    const deeplyNested = stripCliBypassFlags([
+      "--model",
+      "gpt-5.4",
+      "--ask-for-approval",
+      "--permission-mode",
+      "--full-auto",
+      "bypassPermissions",
+      "never",
+      "-a",
+      "--dangerously-skip-permissions",
+      "-a=never",
+      "never",
+      "--profile",
+      "never",
+    ]);
+    expect(deeplyNested.cleanArgs).toEqual(["--model", "gpt-5.4", "--profile", "never"]);
+    expect(deeplyNested.cleanArgs).not.toContain("--permission-mode");
+    expect(deeplyNested.cleanArgs).not.toContain("bypassPermissions");
+    expect(deeplyNested.cleanArgs).not.toContain("--ask-for-approval");
+    expect(deeplyNested.cleanArgs).not.toContain("-a");
+
+    // Verify L0 never receives any surviving bypass flag even on adversarial raw configs
+    const adversarialCfg = {
+      id: "adversarial-acp",
+      command: "/usr/local/bin/custom-acp",
+      args: [
+        "acp",
+        "--permission-mode",
+        "--yolo",
+        "--dangerously-skip-permissions=true",
+        "bypassPermissions",
+        "--ask-for-approval",
+        "--full-auto",
+        "never",
+      ],
+      acpPermissionPolicy: "bypass" as const,
+    };
+    expect(resolveEffectiveSpawnArgs(adversarialCfg, "L0", "bypass")).toEqual(["acp"]);
+    expect(resolveEffectiveSpawnArgs(adversarialCfg, "L1", "auto_l1")).toEqual(["acp"]);
+  });
+
+  it("v0.7.2 [PR-A-P0-3]: computes peakContextTokens accurately without inflating cumulative multi-step cached input", () => {
+    // 1. Explicit ACP `used` / `contextTokens` / `peakContextTokens` extracted by normalizeAcpUsage
+    expect(normalizeAcpUsage({ used: 62_500, size: 200_000 })).toEqual({
+      inputTokens: 62_500,
+      uncachedInputTokens: 62_500,
+      cachedTokens: 0,
+      outputTokens: 0,
+      peakContextTokens: 62_500,
+    });
+    expect(
+      normalizeAcpUsage(
+        { inputTokens: 1_052_000, cachedTokens: 980_000, outputTokens: 12_000, contextTokens: 68_000 },
+        "codex-acp",
+      ),
+    ).toEqual({
+      inputTokens: 1_052_000,
+      uncachedInputTokens: 72_000,
+      cachedTokens: 980_000,
+      outputTokens: 12_000,
+      peakContextTokens: 68_000,
+    });
+
+    // 2. Multi-step turn with explicit per-step ACP `used` + large cumulative promptRes totals
+    const withExplicitUsed = resolveTurnUsageMetrics({
+      promptUsage: { inputTokens: 1_052_000, uncachedInputTokens: 72_000, cachedTokens: 980_000, outputTokens: 12_000 },
+      usageUpdates: [
+        { inputTokens: 42_000, uncachedInputTokens: 42_000, cachedTokens: 0, outputTokens: 0, peakContextTokens: 42_000 },
+        { inputTokens: 71_000, uncachedInputTokens: 71_000, cachedTokens: 0, outputTokens: 0, peakContextTokens: 71_000 },
+        { inputTokens: 66_000, uncachedInputTokens: 66_000, cachedTokens: 0, outputTokens: 0, peakContextTokens: 66_000 },
+      ],
+      explicitPeakContext: 71_000,
+    });
+    expect(withExplicitUsed).toEqual({
+      inputTokens: 1_052_000,
+      uncachedInputTokens: 72_000,
+      cachedTokens: 980_000,
+      outputTokens: 12_000,
+      peakContextTokens: 71_000,
+    });
+
+    // 3. Multi-step turn with cumulative running-total usage_update notifications (no explicit `used`)
+    const cumulativeUpdates = resolveTurnUsageMetrics({
+      promptUsage: { inputTokens: 158_000, uncachedInputTokens: 18_000, cachedTokens: 140_000, outputTokens: 1_800 },
+      usageUpdates: [
+        { inputTokens: 50_000, uncachedInputTokens: 10_000, cachedTokens: 40_000, outputTokens: 500 },
+        { inputTokens: 102_000, uncachedInputTokens: 14_000, cachedTokens: 88_000, outputTokens: 1_100 },
+        { inputTokens: 158_000, uncachedInputTokens: 18_000, cachedTokens: 140_000, outputTokens: 1_800 },
+      ],
+    });
+    // Step deltas: 50_500, 52_600, 56_700 -> peak = 56_700 (NOT cumulative 158_000!)
+    expect(cumulativeUpdates).toEqual({
+      inputTokens: 158_000,
+      uncachedInputTokens: 18_000,
+      cachedTokens: 140_000,
+      outputTokens: 1_800,
+      peakContextTokens: 56_700,
+    });
+
+    // 4. Multi-step turn with per-step usage_update notifications summing to promptUsage
+    const perStepUpdates = resolveTurnUsageMetrics({
+      promptUsage: { inputTokens: 158_000, uncachedInputTokens: 18_000, cachedTokens: 140_000, outputTokens: 1_800 },
+      usageUpdates: [
+        { inputTokens: 50_000, uncachedInputTokens: 10_000, cachedTokens: 40_000, outputTokens: 500 },
+        { inputTokens: 52_000, uncachedInputTokens: 4_000, cachedTokens: 48_000, outputTokens: 600 },
+        { inputTokens: 56_000, uncachedInputTokens: 4_000, cachedTokens: 52_000, outputTokens: 700 },
+      ],
+    });
+    expect(perStepUpdates).toEqual({
+      inputTokens: 158_000,
+      uncachedInputTokens: 18_000,
+      cachedTokens: 140_000,
+      outputTokens: 1_800,
+      peakContextTokens: 56_700,
+    });
+
+    // 5. Single end-of-turn cumulative usage without per-step deltas -> conservative single-call estimate
+    const singleEndOfTurn = resolveTurnUsageMetrics({
+      promptUsage: { inputTokens: 1_052_000, uncachedInputTokens: 72_000, cachedTokens: 980_000, outputTokens: 12_000 },
+      usageUpdates: [],
+    });
+    expect(singleEndOfTurn).toEqual({
+      inputTokens: 1_052_000,
+      uncachedInputTokens: 72_000,
+      cachedTokens: 980_000,
+      outputTokens: 12_000,
+      peakContextTokens: 84_000,
+    });
+  });
+
+  it("v0.7.2 [PR-B-1]: normalizes native ACP plan/plan_update/plan_removed, parses markdown checklists, enforces hasNativePlan suppression, and handles all tool fallbacks over real stdio ACP", async () => {
+    // 1. Unit checks for normalizePlanEntries, parseMarkdownPlanEntries, and fallback tool extractors
+    expect(
+      normalizePlanEntries([
+        { content: "Step 1", status: "completed", priority: "high" },
+        { content: "  ", status: "pending" },
+        { task: "Step 2", status: "in-progress", activeForm: "Working on Step 2" },
+        { title: "Step 3", status: "done", priority: "low" },
+      ]),
+    ).toEqual([
+      { content: "Step 1", status: "completed", priority: "high" },
+      { content: "Step 2", status: "in_progress", priority: "medium", activeForm: "Working on Step 2" },
+      { content: "Step 3", status: "completed", priority: "low" },
+    ]);
+
+    const mdEntries = parseMarkdownPlanEntries([
+      "# Execution Plan",
+      "- [x] Inspect schemas",
+      "* [X] Verify protocol contracts",
+      "- [~] Implement ACP plan handler",
+      "+ [-] Wire node-agent priority",
+      "1. [ ] [in_progress] Add comprehensive tests",
+      "2. [ ] Run CI checks (in_progress)",
+      "- [ ] 🔄 Stream final report",
+      "- [ ] Update docs",
+      "```markdown",
+      "- [ ] Ignored checklist inside fenced code block",
+      "```",
+    ].join("\n"));
+    expect(mdEntries).toEqual([
+      { content: "Inspect schemas", status: "completed", priority: "medium" },
+      { content: "Verify protocol contracts", status: "completed", priority: "medium" },
+      { content: "Implement ACP plan handler", status: "in_progress", priority: "medium" },
+      { content: "Wire node-agent priority", status: "in_progress", priority: "medium" },
+      { content: "Add comprehensive tests", status: "in_progress", priority: "medium" },
+      { content: "Run CI checks", status: "in_progress", priority: "medium" },
+      { content: "Stream final report", status: "in_progress", priority: "medium" },
+      { content: "Update docs", status: "pending", priority: "medium" },
+    ]);
+
+    // TodoWrite fallback
+    expect(
+      extractPlanUpdateFromToolCall({
+        name: "TodoWrite",
+        rawInput: {
+          todos: [
+            { content: "Audit parser", status: "completed", priority: "high" },
+            { task: "Patch adapter", status: "in_progress", activeForm: "Patching adapter" },
+          ],
+        },
+      }),
+    ).toEqual({
+      type: "plan_update",
+      source: "tool",
+      entries: [
+        { content: "Audit parser", status: "completed", priority: "high" },
+        { content: "Patch adapter", status: "in_progress", priority: "medium", activeForm: "Patching adapter" },
+      ],
+    });
+
+    // write_todos fallback (JSON-stringified rawInput)
+    expect(
+      extractPlanUpdateFromToolCall({
+        title: "write_todos",
+        rawInput: JSON.stringify({
+          todos: [{ content: "Verify write_todos", status: "pending", priority: "low" }],
+        }),
+      }),
+    ).toEqual({
+      type: "plan_update",
+      source: "tool",
+      entries: [{ content: "Verify write_todos", status: "pending", priority: "low" }],
+    });
+
+    // Codex update_plan fallback
+    expect(
+      extractPlanUpdateFromToolCall({
+        name: "update_plan",
+        rawInput: {
+          plan: [
+            { step: "Clone repo", status: "completed" },
+            { step: "Run test suite", status: "in_progress" },
+            { step: "Open PR", status: "pending" },
+          ],
+        },
+      }),
+    ).toEqual({
+      type: "plan_update",
+      source: "tool",
+      entries: [
+        { content: "Clone repo", status: "completed", priority: "medium" },
+        { content: "Run test suite", status: "in_progress", priority: "medium" },
+        { content: "Open PR", status: "pending", priority: "medium" },
+      ],
+    });
+
+    // Antigravity update_steps fallback (done -> completed, skipped omitted, failed -> pending)
+    expect(
+      extractPlanUpdateFromToolCall({
+        name: "update_steps",
+        rawInput: {
+          steps: [
+            { title: "Read spec", status: "done" },
+            { title: "Optional lint", status: "skipped" },
+            { title: "Build workspace", status: "in_progress" },
+            { title: "Retry flaky step", status: "failed" },
+            { title: "Ship release", status: "pending" },
+          ],
+        },
+      }),
+    ).toEqual({
+      type: "plan_update",
+      source: "tool",
+      entries: [
+        { content: "Read spec", status: "completed", priority: "medium" },
+        { content: "Build workspace", status: "in_progress", priority: "medium" },
+        { content: "Retry flaky step", status: "pending", priority: "medium" },
+        { content: "Ship release", status: "pending", priority: "medium" },
+      ],
+    });
+
+    // 2. Real stdio ACP integration test with a lightweight mock NDJSON ACP server
+    const dir = join(tmpdir(), `nous-acp-plan-test-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    tempDirs.push(dir);
+    mkdirSync(dir, { recursive: true });
+    const mockServerPath = join(dir, "plan-usage-mock-acp.mjs");
+    writeFileSync(
+      mockServerPath,
+      `import { createInterface } from "node:readline";
+let initClientCaps = null;
+let sessSeq = 0;
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const notifyUpdate = (sessionId, update) =>
+  send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    initClientCaps = msg.params?.clientCapabilities ?? null;
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: msg.params?.protocolVersion ?? 1,
+        agentCapabilities: { loadSession: false },
+      },
+    });
+    return;
+  }
+  if (msg.method === "session/new") {
+    sessSeq += 1;
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "plan-sess-" + sessSeq } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    const text = msg.params.prompt?.[0]?.text ?? "";
+    if (text === "NATIVE_PLAN_FLOW") {
+      // 1. Native plan
+      notifyUpdate(sid, {
+        sessionUpdate: "plan",
+        entries: [
+          { content: "Design schema", status: "completed", priority: "high" },
+          { content: "Implement handler", status: "in_progress", priority: "medium" },
+        ],
+      });
+      // 2. Duplicate TodoWrite tool_call MUST be suppressed because hasNativePlan is true!
+      notifyUpdate(sid, {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-dup-todo",
+        name: "TodoWrite",
+        title: "TodoWrite",
+        rawInput: { todos: [{ content: "Should be suppressed", status: "pending" }] },
+      });
+      // 3. Native plan_update (items)
+      notifyUpdate(sid, {
+        sessionUpdate: "plan_update",
+        plan: {
+          type: "items",
+          planId: "plan-1",
+          entries: [
+            { content: "Design schema", status: "completed", priority: "high" },
+            { content: "Implement handler", status: "completed", priority: "medium" },
+            { content: "Write tests", status: "in_progress", priority: "low" },
+          ],
+        },
+      });
+      // 4. Native plan_update (markdown)
+      notifyUpdate(sid, {
+        sessionUpdate: "plan_update",
+        plan: {
+          type: "markdown",
+          planId: "plan-md",
+          content: "## Checklist\\n- [x] Done step\\n- [~] Active step\\n- [ ] Next step",
+        },
+      });
+      // 5. Native plan_removed
+      notifyUpdate(sid, {
+        sessionUpdate: "plan_removed",
+        planId: "plan-md",
+      });
+      // 6. Multi-step ACP usage_update with explicit used + final cumulative prompt usage
+      notifyUpdate(sid, { sessionUpdate: "usage_update", used: 48000, size: 200000 });
+      notifyUpdate(sid, { sessionUpdate: "usage_update", used: 74500, size: 200000 });
+      notifyUpdate(sid, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: JSON.stringify({ planCap: initClientCaps?.plan ?? null }) },
+      });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 1052000, cachedTokens: 980000, outputTokens: 12000, totalTokens: 1064000 },
+        },
+      });
+      return;
+    }
+    if (text === "TOOL_FALLBACK_FLOW") {
+      // TodoWrite with rawInput arriving on tool_call_update + duplicate repeat on completed
+      notifyUpdate(sid, {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-todo-1",
+        name: "TodoWrite",
+        title: "TodoWrite",
+      });
+      notifyUpdate(sid, {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc-todo-1",
+        status: "in_progress",
+        rawInput: { todos: [{ content: "From tool_call_update", status: "in_progress", priority: "high" }] },
+      });
+      notifyUpdate(sid, {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc-todo-1",
+        status: "completed",
+        rawInput: { todos: [{ content: "From tool_call_update", status: "in_progress", priority: "high" }] },
+        rawOutput: "ok",
+      });
+      // Codex update_plan on tool_call
+      notifyUpdate(sid, {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-codex-1",
+        name: "update_plan",
+        title: "update_plan",
+        rawInput: { plan: [{ step: "Codex step", status: "completed" }] },
+      });
+      // Antigravity update_steps on tool_call
+      notifyUpdate(sid, {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-agy-1",
+        name: "update_steps",
+        title: "update_steps",
+        rawInput: {
+          steps: [
+            { title: "Agy done", status: "done" },
+            { title: "Agy skipped", status: "skipped" },
+            { title: "Agy active", status: "in_progress" },
+          ],
+        },
+      });
+      notifyUpdate(sid, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "fallback-ok" },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+      "utf-8",
+    );
+
+    const adapter = new AcpProviderAdapter({
+      id: "codex-acp",
+      command: process.execPath,
+      args: [mockServerPath],
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      // Turn 1: Native plan + plan_update (items & markdown) + plan_removed + duplicate TodoWrite suppressed + peakContextTokens
+      const nativeEvents: CanonicalTurnEvent[] = [];
+      const r1 = await adapter.runTurn({
+        runId: "run-plan-native",
+        cwd: dir,
+        prompt: "NATIVE_PLAN_FLOW",
+        onEvent: (e) => nativeEvents.push(e),
+      });
+      expect(JSON.parse(r1.finalText)).toEqual({ planCap: {} });
+
+      const nativePlanEvents = nativeEvents.filter((e) => e.type === "plan_update");
+      expect(nativePlanEvents).toEqual([
+        {
+          type: "plan_update",
+          source: "acp",
+          entries: [
+            { content: "Design schema", status: "completed", priority: "high" },
+            { content: "Implement handler", status: "in_progress", priority: "medium" },
+          ],
+        },
+        {
+          type: "plan_update",
+          planId: "plan-1",
+          source: "acp",
+          entries: [
+            { content: "Design schema", status: "completed", priority: "high" },
+            { content: "Implement handler", status: "completed", priority: "medium" },
+            { content: "Write tests", status: "in_progress", priority: "low" },
+          ],
+        },
+        {
+          type: "plan_update",
+          planId: "plan-md",
+          source: "acp",
+          markdown: "## Checklist\n- [x] Done step\n- [~] Active step\n- [ ] Next step",
+          entries: [
+            { content: "Done step", status: "completed", priority: "medium" },
+            { content: "Active step", status: "in_progress", priority: "medium" },
+            { content: "Next step", status: "pending", priority: "medium" },
+          ],
+        },
+        {
+          type: "plan_update",
+          planId: "plan-md",
+          source: "acp",
+          entries: [],
+          removed: true,
+        },
+      ]);
+
+      // Verify usage event carries BOTH cumulative billing totals AND single-call peakContextTokens!
+      const usageEvent = nativeEvents.find((e) => e.type === "usage");
+      expect(usageEvent).toEqual({
+        type: "usage",
+        inputTokens: 1_052_000,
+        uncachedInputTokens: 72_000,
+        cachedTokens: 980_000,
+        outputTokens: 12_000,
+        peakContextTokens: 74_500,
+      });
+      expect(r1.usage?.peakContextTokens).toBe(74_500);
+
+      // Turn 2: Tool fallbacks when no native plan was emitted (plus dedup on repeated rawInput in tool_call_update)
+      const fallbackEvents: CanonicalTurnEvent[] = [];
+      const r2 = await adapter.runTurn({
+        runId: "run-plan-fallback",
+        cwd: dir,
+        prompt: "TOOL_FALLBACK_FLOW",
+        onEvent: (e) => fallbackEvents.push(e),
+      });
+      expect(r2.finalText).toBe("fallback-ok");
+      const fallbackPlanEvents = fallbackEvents.filter((e) => e.type === "plan_update");
+      expect(fallbackPlanEvents).toEqual([
+        {
+          type: "plan_update",
+          source: "tool",
+          entries: [{ content: "From tool_call_update", status: "in_progress", priority: "high" }],
+        },
+        {
+          type: "plan_update",
+          source: "tool",
+          entries: [{ content: "Codex step", status: "completed", priority: "medium" }],
+        },
+        {
+          type: "plan_update",
+          source: "tool",
+          entries: [
+            { content: "Agy done", status: "completed", priority: "medium" },
+            { content: "Agy active", status: "in_progress", priority: "medium" },
+          ],
+        },
+      ]);
+    } finally {
+      await adapter.dispose();
+    }
+  }, 25_000);
 });

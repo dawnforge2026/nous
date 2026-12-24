@@ -6,16 +6,24 @@ import {
   ChevronRight,
   Columns2,
   FileCode2,
+  GitCommitHorizontal,
   ListTree,
   Loader2,
   RotateCcw,
   Rows2,
+  Sparkles,
   WrapText,
 } from "lucide-react";
 import { splitUnifiedDiffByFile, type UnifiedDiffFile } from "../lib/chat-stream.js";
 import { useConfirm } from "./ConfirmDialog.js";
 
 const AUTO_COLLAPSE_LINE_THRESHOLD = 400;
+export const LARGE_DIFF_FILE_COUNT_THRESHOLD = 20;
+export const LARGE_DIFF_TOTAL_LINES_THRESHOLD = 1500;
+export const LARGE_DIFF_FIRST_FILE_MAX_LINES = 500;
+export const LARGE_DIFF_SINGLE_FILE_HIGHLIGHT_LIMIT = 1000;
+export const EXPAND_ALL_CONFIRM_FILE_THRESHOLD = 30;
+
 const LOCKFILE_RE =
   /(?:^|\/)(?:pnpm-lock\.yaml|package-lock\.json|yarn\.lock|Cargo\.lock|poetry\.lock|composer\.lock|Gemfile\.lock|Podfile\.lock|go\.sum)$|\.(?:min\.js|min\.css|map)$/i;
 
@@ -26,7 +34,64 @@ export function shouldAutoCollapseDiffFile(file: UnifiedDiffFile): boolean {
   return lines > AUTO_COLLAPSE_LINE_THRESHOLD;
 }
 
-interface DiffViewerPanelProps {
+/**
+ * Returns true when a diff exceeds OOM-safe auto-mount thresholds
+ * (`files.length > 20 || totalChangedLines > 1500`).
+ */
+export function isLargeDiff(files: readonly UnifiedDiffFile[]): boolean {
+  if (files.length > LARGE_DIFF_FILE_COUNT_THRESHOLD) return true;
+  let totalChangedLines = 0;
+  for (const f of files) {
+    totalChangedLines += f.additions + f.deletions;
+    if (totalChangedLines > LARGE_DIFF_TOTAL_LINES_THRESHOLD) return true;
+  }
+  return false;
+}
+
+/**
+ * Computes default expanded file keys (`${file.fileName}_${idx}`):
+ * - For large diffs (`files.length > 20 || totalChangedLines > 1500`), collapses ALL files by default
+ *   except optionally the first file if it has `< 500` lines and is not a binary/lockfile,
+ *   ensuring `<DiffView>` mounts strictly on demand (PR-A-P0-1).
+ * - For normal diffs, expands every file that is not auto-collapsed by lockfile/single-file line rules.
+ */
+export function computeDefaultExpandedFileKeys(files: readonly UnifiedDiffFile[]): Set<string> {
+  const expanded = new Set<string>();
+  if (files.length === 0) return expanded;
+
+  if (isLargeDiff(files)) {
+    const first = files[0]!;
+    const firstLines = Math.max(first.additions + first.deletions, first.lineCount ?? 0);
+    if (
+      !first.isBinary &&
+      !LOCKFILE_RE.test(first.fileName) &&
+      firstLines < LARGE_DIFF_FIRST_FILE_MAX_LINES
+    ) {
+      expanded.add(`${first.fileName}_0`);
+    }
+    return expanded;
+  }
+
+  for (let idx = 0; idx < files.length; idx++) {
+    const f = files[idx]!;
+    if (!shouldAutoCollapseDiffFile(f)) {
+      expanded.add(`${f.fileName}_${idx}`);
+    }
+  }
+  return expanded;
+}
+
+/**
+ * Disables expensive syntax highlighting by default when a single file exceeds 1000 changed lines;
+ * users can explicitly enable highlighting via the file header toggle (PR-A-P0-1).
+ */
+export function shouldDisableSyntaxHighlightByDefault(file: UnifiedDiffFile): boolean {
+  if (file.isBinary) return false;
+  const changedLines = file.additions + file.deletions;
+  return changedLines > LARGE_DIFF_SINGLE_FILE_HIGHLIGHT_LIMIT;
+}
+
+export interface DiffViewerPanelProps {
   rawDiff: string;
   theme: "light" | "dark";
   loading?: boolean;
@@ -34,6 +99,8 @@ interface DiffViewerPanelProps {
   refreshing?: boolean;
   error?: string | null;
   emptyMessage?: string;
+  /** Optional merge-base commit OID returned for `vs_base` diffs (PR-A-P0-1). */
+  mergeBaseOid?: string | null;
   targetTurnIndex?: number | null;
   targetRefName?: string | null;
   onRollback?: () => Promise<void>;
@@ -47,6 +114,7 @@ export function DiffViewerPanel({
   refreshing = false,
   error = null,
   emptyMessage,
+  mergeBaseOid = null,
   targetTurnIndex = null,
   targetRefName = null,
   onRollback,
@@ -57,6 +125,7 @@ export function DiffViewerPanel({
   const [wrapLines, setWrapLines] = useState(true);
   const [fileListOpen, setFileListOpen] = useState(false);
   const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>({});
+  const [highlightOverrides, setHighlightOverrides] = useState<Record<string, boolean>>({});
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   const files = useMemo(() => splitUnifiedDiffByFile(rawDiff), [rawDiff]);
@@ -69,10 +138,14 @@ export function DiffViewerPanel({
     [files],
   );
 
-  // Prune stale collapse overrides only when files are removed/cleared, preserving user collapse state across silent updates
+  const largeDiffMode = useMemo(() => isLargeDiff(files), [files]);
+  const defaultExpandedKeys = useMemo(() => computeDefaultExpandedFileKeys(files), [files]);
+
+  // Prune stale collapse/highlight overrides when files are removed/cleared, preserving user state across silent updates
   useEffect(() => {
     if (files.length === 0) {
       setExpandedOverrides((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      setHighlightOverrides((prev) => (Object.keys(prev).length === 0 ? prev : {}));
       return;
     }
     const validKeys = new Set(files.map((f, idx) => `${f.fileName}_${idx}`));
@@ -85,21 +158,51 @@ export function DiffViewerPanel({
       }
       return next;
     });
+    setHighlightOverrides((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((k) => validKeys.has(k))) return prev;
+      const next: Record<string, boolean> = {};
+      for (const k of keys) {
+        if (validKeys.has(k)) next[k] = prev[k]!;
+      }
+      return next;
+    });
   }, [files]);
 
-  const isFileExpanded = (file: UnifiedDiffFile, key: string): boolean => {
+  const isFileExpanded = (key: string): boolean => {
     if (key in expandedOverrides) return Boolean(expandedOverrides[key]);
-    return !shouldAutoCollapseDiffFile(file);
+    return defaultExpandedKeys.has(key);
   };
 
-  const toggleFile = (file: UnifiedDiffFile, key: string) => {
+  const isFileHighlightEnabled = (file: UnifiedDiffFile, key: string): boolean => {
+    if (key in highlightOverrides) return Boolean(highlightOverrides[key]);
+    return !shouldDisableSyntaxHighlightByDefault(file);
+  };
+
+  const toggleFile = (key: string) => {
     setExpandedOverrides((prev) => ({
       ...prev,
-      [key]: !isFileExpanded(file, key),
+      [key]: !isFileExpanded(key),
     }));
   };
 
-  const handleExpandAll = (expand: boolean) => {
+  const toggleFileHighlight = (file: UnifiedDiffFile, key: string) => {
+    setHighlightOverrides((prev) => ({
+      ...prev,
+      [key]: !isFileHighlightEnabled(file, key),
+    }));
+  };
+
+  const handleExpandAll = async (expand: boolean) => {
+    if (expand && files.length > EXPAND_ALL_CONFIRM_FILE_THRESHOLD) {
+      const ok = await confirm({
+        title: `确认全部展开 ${files.length} 个文件？`,
+        description: `当前 Diff 包含 ${files.length} 个变更文件（+${totals.additions} / -${totals.deletions} 行）。一次性渲染全部文件可能显著增加内存占用并造成页面短暂卡顿，建议按需点击单个文件展开查看。`,
+        confirmLabel: "仍要全部展开",
+        cancelLabel: "保持折叠",
+      });
+      if (!ok) return;
+    }
     const next: Record<string, boolean> = {};
     files.forEach((f, idx) => {
       next[`${f.fileName}_${idx}`] = expand;
@@ -107,7 +210,7 @@ export function DiffViewerPanel({
     setExpandedOverrides(next);
   };
 
-  const scrollToFile = (file: UnifiedDiffFile, key: string) => {
+  const scrollToFile = (key: string) => {
     setExpandedOverrides((prev) => ({ ...prev, [key]: true }));
     window.requestAnimationFrame(() => {
       cardRefs.current[key]?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -145,10 +248,10 @@ export function DiffViewerPanel({
         style={{
           margin: 14,
           padding: 12,
-          borderRadius: 10,
+          borderRadius: "var(--radius-md)",
           background: "var(--status-danger-bg)",
           color: "var(--status-danger)",
-          fontSize: 12.5,
+          fontSize: 12,
         }}
       >
         {error}
@@ -164,8 +267,9 @@ export function DiffViewerPanel({
     );
   }
 
-  const allExpanded = files.every((f, idx) => isFileExpanded(f, `${f.fileName}_${idx}`));
+  const allExpanded = files.every((f, idx) => isFileExpanded(`${f.fileName}_${idx}`));
   const showInlineRefreshSpinner = refreshing || (loading && Boolean(rawDiff));
+  const shortMergeBase = mergeBaseOid?.trim() ? mergeBaseOid.trim().slice(0, 7) : null;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
@@ -205,7 +309,7 @@ export function DiffViewerPanel({
           flexShrink: 0,
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, flexWrap: "wrap" }}>
           <span style={{ fontWeight: 600 }}>{files.length} 个文件</span>
           <span className="mono" style={{ color: "var(--status-ok)", fontWeight: 600 }}>
             +{totals.additions}
@@ -213,6 +317,16 @@ export function DiffViewerPanel({
           <span className="mono" style={{ color: "var(--status-danger)", fontWeight: 600 }}>
             -{totals.deletions}
           </span>
+          {shortMergeBase && (
+            <span
+              className="ui-badge mono"
+              title={`三点对比基准 merge-base: ${mergeBaseOid}`}
+              style={{ fontSize: 11 }}
+            >
+              <GitCommitHorizontal size={11} />
+              <span>base {shortMergeBase}</span>
+            </span>
+          )}
           {showInlineRefreshSpinner && (
             <Loader2
               size={12}
@@ -238,7 +352,7 @@ export function DiffViewerPanel({
               <button
                 type="button"
                 className="ui-btn ui-btn-ghost ui-btn-xs"
-                onClick={() => handleExpandAll(!allExpanded)}
+                onClick={() => void handleExpandAll(!allExpanded)}
               >
                 {allExpanded ? "全部折叠" : "全部展开"}
               </button>
@@ -286,6 +400,30 @@ export function DiffViewerPanel({
         </div>
       </div>
 
+      {/* Large-diff OOM protection info bar */}
+      {largeDiffMode && (
+        <div
+          role="status"
+          data-testid="large-diff-guard-banner"
+          style={{
+            padding: "6px 12px",
+            borderBottom: "1px solid var(--border-hairline)",
+            background: "var(--bg-subtle)",
+            color: "var(--text-secondary)",
+            fontSize: 12,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            flexShrink: 0,
+          }}
+        >
+          <span>
+            大变更性能保护已启用：默认折叠文件清单，点击任意文件行按需渲染（共 {files.length} 个文件）。
+          </span>
+        </div>
+      )}
+
       {/* Collapsible File Jump List */}
       {fileListOpen && files.length > 1 && (
         <div
@@ -307,14 +445,14 @@ export function DiffViewerPanel({
               <button
                 key={key}
                 type="button"
-                onClick={() => scrollToFile(file, key)}
+                onClick={() => scrollToFile(key)}
                 className="sidebar-nav-item"
                 style={{
                   width: "100%",
                   border: "none",
                   background: "transparent",
                   padding: "4px 8px",
-                  borderRadius: 6,
+                  borderRadius: "var(--radius-sm)",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
@@ -361,14 +499,16 @@ export function DiffViewerPanel({
           padding: 12,
           display: "flex",
           flexDirection: "column",
-          gap: 12,
+          gap: largeDiffMode ? 6 : 12,
         }}
       >
         {files.map((file, idx) => {
           const key = `${file.fileName}_${idx}`;
-          const expanded = isFileExpanded(file, key);
+          const expanded = isFileExpanded(key);
           const autoCollapsed = shouldAutoCollapseDiffFile(file);
           const totalLines = file.lineCount ?? file.additions + file.deletions;
+          const isHugeHighlightFile = shouldDisableSyntaxHighlightByDefault(file);
+          const highlightEnabled = isFileHighlightEnabled(file, key);
 
           return (
             <div
@@ -380,42 +520,41 @@ export function DiffViewerPanel({
               style={{
                 flexShrink: 0,
                 border: "1px solid var(--border-hairline)",
-                borderRadius: 10,
+                borderRadius: largeDiffMode && !expanded ? "var(--radius-sm)" : "var(--radius-md)",
                 overflow: "hidden",
                 background: "var(--bg-surface)",
               }}
             >
-              <button
-                type="button"
-                onClick={() => toggleFile(file, key)}
+              <div
                 style={{
                   width: "100%",
-                  border: "none",
                   borderBottom: expanded ? "1px solid var(--border-hairline)" : "none",
                   background: "var(--bg-subtle)",
-                  padding: "7px 11px",
+                  padding: "6px 10px",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
                   gap: 8,
                   fontSize: 12,
                   color: "var(--text-primary)",
-                  cursor: "pointer",
-                  textAlign: "left",
                 }}
               >
-                <span
-                  className="mono"
-                  title={file.isRenamed && file.oldFileName ? `${file.oldFileName} → ${file.fileName}` : file.fileName}
+                <button
+                  type="button"
+                  onClick={() => toggleFile(key)}
                   style={{
+                    flex: 1,
+                    minWidth: 0,
+                    border: "none",
+                    background: "transparent",
+                    padding: 0,
                     display: "inline-flex",
                     alignItems: "center",
                     gap: 6,
-                    minWidth: 0,
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
-                    fontWeight: 500,
+                    fontSize: 12,
+                    color: "var(--text-primary)",
+                    cursor: "pointer",
+                    textAlign: "left",
                   }}
                 >
                   {expanded ? (
@@ -424,7 +563,16 @@ export function DiffViewerPanel({
                     <ChevronRight size={13} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
                   )}
                   <FileCode2 size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  <span
+                    className="mono"
+                    title={file.isRenamed && file.oldFileName ? `${file.oldFileName} → ${file.fileName}` : file.fileName}
+                    style={{
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      fontWeight: 500,
+                    }}
+                  >
                     {file.isRenamed && file.oldFileName
                       ? `${file.oldFileName} → ${file.fileName}`
                       : file.fileName}
@@ -434,19 +582,40 @@ export function DiffViewerPanel({
                       重命名
                     </span>
                   )}
-                </span>
+                </button>
 
-                <span className="mono" style={{ fontSize: 11.5, flexShrink: 0, display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  {file.isBinary ? (
-                    <span className="ui-badge">Binary</span>
-                  ) : (
-                    <>
-                      <span style={{ color: "var(--status-ok)" }}>+{file.additions}</span>
-                      <span style={{ color: "var(--status-danger)" }}>-{file.deletions}</span>
-                    </>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                  {expanded && isHugeHighlightFile && !file.isBinary && file.hunks.length > 0 && (
+                    <button
+                      type="button"
+                      className={`ui-btn ui-btn-xs ${highlightEnabled ? "ui-btn-primary" : ""}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleFileHighlight(file, key);
+                      }}
+                      title={
+                        highlightEnabled
+                          ? "关闭大文件语法高亮以节省内存"
+                          : `单文件变更超过 ${LARGE_DIFF_SINGLE_FILE_HIGHLIGHT_LIMIT} 行，已默认关闭高亮；点击按需启用`
+                      }
+                    >
+                      <Sparkles size={11} />
+                      <span>{highlightEnabled ? "关闭语法高亮" : "启用语法高亮"}</span>
+                    </button>
                   )}
-                </span>
-              </button>
+
+                  <span className="mono" style={{ fontSize: 11, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    {file.isBinary ? (
+                      <span className="ui-badge">Binary</span>
+                    ) : (
+                      <>
+                        <span style={{ color: "var(--status-ok)" }}>+{file.additions}</span>
+                        <span style={{ color: "var(--status-danger)" }}>-{file.deletions}</span>
+                      </>
+                    )}
+                  </span>
+                </div>
+              </div>
 
               {expanded ? (
                 file.isBinary || file.hunks.length === 0 ? (
@@ -468,13 +637,14 @@ export function DiffViewerPanel({
                       }}
                       diffViewTheme={theme}
                       diffViewMode={splitMode ? DiffModeEnum.Split : DiffModeEnum.Unified}
-                      diffViewHighlight={true}
+                      diffViewHighlight={highlightEnabled}
                       diffViewFontSize={12}
                       diffViewWrap={wrapLines}
                     />
                   </div>
                 )
               ) : (
+                !largeDiffMode &&
                 autoCollapsed && (
                   <div
                     style={{
@@ -495,7 +665,7 @@ export function DiffViewerPanel({
                     <button
                       type="button"
                       className="ui-btn ui-btn-xs"
-                      onClick={() => toggleFile(file, key)}
+                      onClick={() => toggleFile(key)}
                     >
                       展开查看
                     </button>

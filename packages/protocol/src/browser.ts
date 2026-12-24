@@ -101,6 +101,7 @@ export type BrowserStreamStartParams = z.infer<typeof BrowserStreamStartParamsSc
 
 export const ObservatoryToolStatSchema = z.object({
   toolName: z.string(),
+  category: z.string().optional(),
   calls: z.number().int().nonnegative(),
   errors: z.number().int().nonnegative(),
   avgDurationMs: z.number().nonnegative(),
@@ -108,8 +109,15 @@ export const ObservatoryToolStatSchema = z.object({
 });
 export type ObservatoryToolStat = z.infer<typeof ObservatoryToolStatSchema>;
 
+export const ObservatoryQueryFilterSchema = z.object({
+  rangeHours: z.number().positive().optional(),
+  botId: z.string().min(1).optional(),
+});
+export type ObservatoryQueryFilter = z.infer<typeof ObservatoryQueryFilterSchema>;
+
 export const ObservatoryOverviewSchema = z.object({
   generatedAt: z.number().int().positive(),
+  filters: ObservatoryQueryFilterSchema.optional(),
   tokens: z.object({
     totalInput: z.number().int().nonnegative(),
     totalCached: z.number().int().nonnegative(),
@@ -139,7 +147,12 @@ export const ObservatoryOverviewSchema = z.object({
       status: z.string(),
       lastHeartbeat: z.number().int().nonnegative(),
       capabilities: NodeCapabilitiesSchema,
+      cpuLoadPct: z.number().min(0).max(100).nullable().optional(),
+      memoryUsedMb: z.number().nonnegative().nullable().optional(),
+      agentVersion: z.string().nullable().optional(),
     }),
   ),
 });
 export type ObservatoryOverview = z.infer<typeof ObservatoryOverviewSchema>;
+export const ObservatorySummarySchema = ObservatoryOverviewSchema;
+export type ObservatorySummary = ObservatoryOverview;

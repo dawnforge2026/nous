@@ -1,5 +1,6 @@
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   rmSync,
@@ -21,9 +22,11 @@ import {
   getWorktreeLiveDiff,
   getWorktreeStatus,
   listCheckpoints,
+  listRepoDirectory,
   listWorktrees,
   pruneCheckpoints,
   pruneCheckpointsAfter,
+  readRepoFile,
   removeWorktree,
   restoreCheckpoint,
   runGit,
@@ -616,5 +619,332 @@ describe("@nous/git-workspace", () => {
       expect(existsSync(outsideDirTarget)).toBe(false);
       expect(existsSync(outsideSrcTarget)).toBe(false);
     }
+  }, 20_000);
+
+  it("v0.7.2 [PR-A-P0-1]: getWorktreeLiveDiff vs_base uses merge-base so upstream base commits are never pulled in as reverse diffs", async () => {
+    const repo = await initTempRepo();
+    const baseCommitOid = (await runGit(repo, ["rev-parse", "HEAD"], TEST_GIT_ENV)).stdout.trim();
+
+    // Branch feature worktree from initial main commit
+    const wtDir = join(tmpdir(), `nous-wt-mb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    dirs.push(wtDir);
+    await createWorktree({ repoPath: repo, worktreePath: wtDir, branch: "feat/merge-base-only", baseRef: "main" });
+
+    // Advance main by 3 upstream commits touching 3 separate files
+    for (let i = 1; i <= 3; i++) {
+      const upstreamFile = `upstream-${i}.ts`;
+      writeFileSync(join(repo, upstreamFile), `export const upstream${i} = ${i};\n`);
+      await runGit(repo, ["add", upstreamFile], TEST_GIT_ENV);
+      await runGit(repo, ["commit", "-m", `upstream commit ${i}`], TEST_GIT_ENV);
+    }
+
+    // Advance feature branch by 1 commit touching 1 file
+    writeFileSync(join(wtDir, "feature.ts"), "export const featureStep = 1;\n");
+    await runGit(wtDir, ["add", "feature.ts"], TEST_GIT_ENV);
+    await runGit(wtDir, ["commit", "-m", "feat: add feature.ts"], TEST_GIT_ENV);
+
+    const committedDiff = await getWorktreeLiveDiff(wtDir, { mode: "vs_base", baseRef: "main" });
+    expect(committedDiff.mode).toBe("vs_base");
+    expect(committedDiff.baseRef).toBe("main");
+    expect(committedDiff.mergeBaseOid).toBe(baseCommitOid);
+    expect(committedDiff.diff).toContain("feature.ts");
+    expect(committedDiff.diff).toContain("+export const featureStep = 1;");
+    expect(committedDiff.diff).not.toContain("upstream-1.ts");
+    expect(committedDiff.diff).not.toContain("upstream-2.ts");
+    expect(committedDiff.diff).not.toContain("upstream-3.ts");
+
+    // Also verify unstaged working-tree edits on feature branch are layered onto merge-base diff without pulling upstream commits
+    writeFileSync(join(wtDir, "feature.ts"), "export const featureStep = 2;\n");
+    const withUnstagedDiff = await getWorktreeLiveDiff(wtDir, { mode: "vs_base", baseRef: "main" });
+    expect(withUnstagedDiff.mergeBaseOid).toBe(baseCommitOid);
+    expect(withUnstagedDiff.diff).toContain("feature.ts");
+    expect(withUnstagedDiff.diff).toContain("+export const featureStep = 2;");
+    expect(withUnstagedDiff.diff).not.toContain("upstream-1.ts");
+    expect(withUnstagedDiff.diff).not.toContain("upstream-2.ts");
+    expect(withUnstagedDiff.diff).not.toContain("upstream-3.ts");
+
+    // Fallback check: unrelated history (orphan branch) falls back cleanly to resolvedBaseRef without throwing
+    const orphanWt = join(tmpdir(), `nous-wt-orphan-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    dirs.push(orphanWt);
+    await runGit(repo, ["worktree", "add", "--detach", "--", orphanWt, "main"], TEST_GIT_ENV);
+    await runGit(orphanWt, ["checkout", "--orphan", "feat/unrelated-history"], TEST_GIT_ENV);
+    await runGit(orphanWt, ["rm", "-rf", "."], TEST_GIT_ENV);
+    writeFileSync(join(orphanWt, "orphan.ts"), "export const orphan = true;\n");
+    await runGit(orphanWt, ["add", "orphan.ts"], TEST_GIT_ENV);
+    await runGit(orphanWt, ["commit", "-m", "orphan initial"], TEST_GIT_ENV);
+
+    const orphanDiff = await getWorktreeLiveDiff(orphanWt, { mode: "vs_base", baseRef: "main" });
+    expect(orphanDiff.baseRef).toBe("main");
+    expect(orphanDiff.mergeBaseOid).toBeUndefined();
+    expect(orphanDiff.diff).toContain("orphan.ts");
+  }, 20_000);
+
+  it("v0.7.2 [PR-A-P2]: blocks nested escaping, dangling, and .git symlinks inside .worktreeinclude directories across CoW and non-CoW modes", async () => {
+    const baseDir = join(tmpdir(), `nous-gw-nested-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    const repo = join(baseDir, "repo");
+    const outsideDir = join(baseDir, "outside");
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    dirs.push(baseDir);
+
+    writeFileSync(join(outsideDir, "secret.txt"), "OUTSIDE_SECRET_DATA\n");
+    const outsideMissing = join(outsideDir, "missing-target.txt");
+
+    await runGit(repo, ["init", "-b", "main"], TEST_GIT_ENV);
+    writeFileSync(join(repo, "app.ts"), "export const ok = true;\n");
+    writeFileSync(join(repo, ".env.local"), "SAFE=1\n");
+
+    // 1. Clean directory (with regular file + safe intra-repo symlink when supported) -> MUST copy cleanly
+    mkdirSync(join(repo, "clean-dir", "sub"), { recursive: true });
+    writeFileSync(join(repo, "clean-dir", "sub", "config.json"), '{"safe":true}\n');
+
+    // 2. Directory with nested directory symlink / junction escaping repo root (works on all OS including Windows without elevation!)
+    mkdirSync(join(repo, "nested-dir-escape", "deep"), { recursive: true });
+    writeFileSync(join(repo, "nested-dir-escape", "safe.txt"), "benign\n");
+    symlinkSync(
+      outsideDir,
+      join(repo, "nested-dir-escape", "deep", "escape-dir"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    // 3. Directory with nested file symlink escaping repo root, dangling nested symlink, and .git nested symlink
+    let createdFileSymlink = false;
+    mkdirSync(join(repo, "nested-file-escape", "deep"), { recursive: true });
+    writeFileSync(join(repo, "nested-file-escape", "safe.txt"), "benign\n");
+    mkdirSync(join(repo, "nested-dangling", "deep"), { recursive: true });
+    writeFileSync(join(repo, "nested-dangling", "safe.txt"), "benign\n");
+    mkdirSync(join(repo, "nested-git-escape", "deep"), { recursive: true });
+    writeFileSync(join(repo, "nested-git-escape", "safe.txt"), "benign\n");
+    try {
+      symlinkSync(join(outsideDir, "secret.txt"), join(repo, "nested-file-escape", "deep", "escape.txt"), "file");
+      symlinkSync(outsideMissing, join(repo, "nested-dangling", "deep", "dangling.txt"), "file");
+      symlinkSync(join(repo, ".git", "config"), join(repo, "nested-git-escape", "deep", "git-config"), "file");
+      symlinkSync(join(repo, "clean-dir", "sub", "config.json"), join(repo, "clean-dir", "link.json"), "file");
+      createdFileSymlink = true;
+    } catch (err) {
+      if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") {
+        throw err;
+      }
+    }
+
+    const includes = [
+      ".env.local",
+      "clean-dir",
+      "nested-dir-escape",
+      ...(createdFileSymlink ? ["nested-file-escape", "nested-dangling", "nested-git-escape"] : []),
+    ];
+    writeFileSync(join(repo, ".worktreeinclude"), includes.join("\n") + "\n");
+    writeFileSync(
+      join(repo, ".gitignore"),
+      ".env.local\nclean-dir/\nnested-dir-escape/\nnested-file-escape/\nnested-dangling/\nnested-git-escape/\n",
+    );
+    await runGit(repo, ["add", "app.ts", ".worktreeinclude", ".gitignore"], TEST_GIT_ENV);
+    await runGit(repo, ["commit", "-m", "initial"], TEST_GIT_ENV);
+
+    const strategiesToTest: Array<"none" | "apfs" | "reflink"> =
+      process.platform === "win32"
+        ? ["none"]
+        : process.platform === "darwin"
+          ? ["none", "apfs"]
+          : ["none", "reflink"];
+
+    const safeExistsLstat = (p: string): boolean => {
+      try {
+        lstatSync(p);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    for (const strategy of strategiesToTest) {
+      const wtDir = join(baseDir, `wt-nested-${strategy}`);
+      const info = await createWorktree({
+        repoPath: repo,
+        worktreePath: wtDir,
+        branch: `feat/nested-${strategy}`,
+        baseRef: "main",
+        cowStrategy: strategy,
+      });
+
+      expect(info.cowStrategy).toBe(strategy);
+      expect(info.copiedIncludes).toEqual([".env.local", "clean-dir"]);
+      expect(readFileSync(join(wtDir, "clean-dir", "sub", "config.json"), "utf-8")).toBe('{"safe":true}\n');
+      if (createdFileSymlink) {
+        expect(safeExistsLstat(join(wtDir, "clean-dir", "link.json"))).toBe(true);
+      }
+
+      // Escaping / dangling / .git nested symlinks MUST be blocked across both CoW and non-CoW modes
+      expect(safeExistsLstat(join(wtDir, "nested-dir-escape"))).toBe(false);
+      expect(safeExistsLstat(join(wtDir, "nested-dir-escape", "deep", "escape-dir"))).toBe(false);
+      if (createdFileSymlink) {
+        expect(safeExistsLstat(join(wtDir, "nested-file-escape"))).toBe(false);
+        expect(safeExistsLstat(join(wtDir, "nested-dangling"))).toBe(false);
+        expect(safeExistsLstat(join(wtDir, "nested-git-escape"))).toBe(false);
+      }
+      expect(existsSync(outsideMissing)).toBe(false);
+    }
+  }, 20_000);
+
+  it("v0.7.2 [PR-C-4]: listRepoDirectory and readRepoFile enforce strict containment, sorting, skip rules, binary detection, and UTF-8 truncation", async () => {
+    const baseDir = join(tmpdir(), `nous-gw-repofiles-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    const repo = join(baseDir, "repo");
+    const outsideDir = join(baseDir, "outside");
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    dirs.push(baseDir);
+
+    writeFileSync(join(outsideDir, "secret.txt"), "TOP_SECRET_OUTSIDE\n");
+    const outsideMissing = join(outsideDir, "does-not-exist.txt");
+
+    await runGit(repo, ["init", "-b", "main"], TEST_GIT_ENV);
+    mkdirSync(join(repo, "src", "components"), { recursive: true });
+    mkdirSync(join(repo, "docs"), { recursive: true });
+    mkdirSync(join(repo, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(repo, "README.md"), "# Demo Repo\nHello 世界!\n");
+    writeFileSync(join(repo, "alpha.txt"), "alpha\n");
+    writeFileSync(join(repo, "empty.txt"), "");
+    writeFileSync(join(repo, "src", "index.ts"), "export const ready = true;\n");
+    writeFileSync(join(repo, "src", "components", "Card.tsx"), "export function Card() { return null; }\n");
+    writeFileSync(join(repo, "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
+
+    // Binary file with NUL byte inside first 8 KiB
+    const binBuf = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x0d, 0x0a, 0x1a, 0x0a]);
+    writeFileSync(join(repo, "logo.png"), binBuf);
+
+    // Multi-byte UTF-8 file to test clean truncation boundary
+    const utf8Text = "中文测试内容-".repeat(40); // > 700 bytes
+    writeFileSync(join(repo, "docs", "notes.md"), utf8Text, "utf-8");
+
+    // Plant escaping dir symlink / junction (works on Windows without elevation) and file/dangling/.git symlinks
+    symlinkSync(
+      outsideDir,
+      join(repo, "escape-dir"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    let createdFileSymlink = false;
+    try {
+      symlinkSync(join(outsideDir, "secret.txt"), join(repo, "escape-file.txt"), "file");
+      symlinkSync(outsideMissing, join(repo, "dangling-file.txt"), "file");
+      symlinkSync(join(repo, ".git", "config"), join(repo, "git-link.txt"), "file");
+      symlinkSync(join(repo, "README.md"), join(repo, "docs", "readme-link.md"), "file");
+      createdFileSymlink = true;
+    } catch (err) {
+      if (process.platform !== "win32" || (err as NodeJS.ErrnoException).code !== "EPERM") {
+        throw err;
+      }
+    }
+
+    // 1. Root directory listing: dirs first, then files, alphabetical; .git, node_modules, and unsafe symlinks skipped
+    const rootListing = listRepoDirectory(repo);
+    expect(rootListing.relPath).toBe("");
+    expect(rootListing.truncated).toBe(false);
+    expect(rootListing.entries.map((e) => `${e.kind}:${e.name}`)).toEqual([
+      "dir:docs",
+      "dir:src",
+      "file:alpha.txt",
+      "file:empty.txt",
+      "file:logo.png",
+      "file:README.md",
+    ]);
+    expect(rootListing.entries.find((e) => e.name === "README.md")?.size).toBe(
+      Buffer.byteLength("# Demo Repo\nHello 世界!\n", "utf-8"),
+    );
+    expect(rootListing.entries.find((e) => e.name === "src")?.size).toBeUndefined();
+
+    // 2. Configurable maxEntries & includeNodeModules (while .git is ALWAYS skipped even if skipNames: [])
+    const capped = listRepoDirectory(repo, "", { maxEntries: 3 });
+    expect(capped.truncated).toBe(true);
+    expect(capped.entries.map((e) => e.name)).toEqual(["docs", "src", "alpha.txt"]);
+
+    const withNodeModules = listRepoDirectory(repo, ".", { includeNodeModules: true });
+    expect(withNodeModules.entries.some((e) => e.name === "node_modules")).toBe(true);
+    expect(withNodeModules.entries.some((e) => e.name === ".git")).toBe(false);
+
+    const noSkipsAttempt = listRepoDirectory(repo, "", { skipNames: [] });
+    expect(noSkipsAttempt.entries.some((e) => e.name === ".git")).toBe(false);
+    expect(noSkipsAttempt.entries.some((e) => e.name === "node_modules")).toBe(true);
+
+    // 3. Subdirectory listing (and valid intra-repo symlink visible)
+    const docsListing = listRepoDirectory(repo, "./docs/");
+    expect(docsListing.relPath).toBe("docs");
+    expect(docsListing.entries.some((e) => e.path === "docs/notes.md" && e.kind === "file")).toBe(true);
+    if (createdFileSymlink) {
+      expect(docsListing.entries.some((e) => e.path === "docs/readme-link.md" && e.kind === "file")).toBe(true);
+    }
+
+    // 4. Read UTF-8 text, empty file, binary file, and truncated UTF-8 file
+    const readme = readRepoFile(repo, "README.md");
+    expect(readme).toEqual({
+      path: "README.md",
+      size: Buffer.byteLength("# Demo Repo\nHello 世界!\n", "utf-8"),
+      binary: false,
+      truncated: false,
+      content: "# Demo Repo\nHello 世界!\n",
+    });
+
+    const empty = readRepoFile(repo, "empty.txt");
+    expect(empty).toEqual({
+      path: "empty.txt",
+      size: 0,
+      binary: false,
+      truncated: false,
+      content: "",
+    });
+
+    const binary = readRepoFile(repo, "logo.png");
+    expect(binary).toEqual({
+      path: "logo.png",
+      size: binBuf.length,
+      binary: true,
+      truncated: false,
+      content: "",
+    });
+
+    // Cut inside a 3-byte Chinese character (e.g. byte 5 of "中文..." where 中=3B, 文=3B -> bytes 0..4 leaves partial 文)
+    const truncatedUtf8 = readRepoFile(repo, "docs/notes.md", { maxBytes: 5 });
+    expect(truncatedUtf8.path).toBe("docs/notes.md");
+    expect(truncatedUtf8.size).toBe(Buffer.byteLength(utf8Text, "utf-8"));
+    expect(truncatedUtf8.binary).toBe(false);
+    expect(truncatedUtf8.truncated).toBe(true);
+    expect(truncatedUtf8.content).toBe("中"); // Incomplete second UTF-8 character trimmed cleanly (no U+FFFD!)
+    expect(truncatedUtf8.content).not.toContain("\uFFFD");
+
+    // 5. Strict security rejections: traversal, absolute paths, .git access, symlink escape, dangling symlink, directory read
+    for (const badPath of [
+      "../outside/secret.txt",
+      "src/../../outside/secret.txt",
+      "/etc/passwd",
+      "C:\\Windows\\System32\\drivers\\etc\\hosts",
+      ".git",
+      ".GIT",
+      ".git/config",
+      ".GIT/HEAD",
+      "src/.git/config",
+      "escape-dir",
+      "escape-dir/secret.txt",
+      ...(createdFileSymlink ? ["escape-file.txt", "dangling-file.txt", "git-link.txt"] : []),
+    ]) {
+      expect(() => readRepoFile(repo, badPath)).toThrow();
+    }
+
+    for (const badDir of [
+      "..",
+      "../outside",
+      "src/../../outside",
+      "/etc",
+      "C:\\Windows",
+      ".git",
+      ".GIT",
+      "escape-dir",
+      "README.md", // file, not dir
+    ]) {
+      expect(() => listRepoDirectory(repo, badDir)).toThrow();
+    }
+
+    // Empty path or directory path rejected in readRepoFile
+    expect(() => readRepoFile(repo, "")).toThrow();
+    expect(() => readRepoFile(repo, ".")).toThrow();
+    expect(() => readRepoFile(repo, "src")).toThrow(/not a regular file/);
   }, 20_000);
 });

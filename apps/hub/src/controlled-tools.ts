@@ -4,6 +4,7 @@ import type { ApprovalDecision, ControlledToolSpec, PermissionLevel } from "@nou
 
 export interface ControlledToolExecutionContext {
   sessionId: string;
+  botId: string;
   approvalId?: string;
   permissionLevel: PermissionLevel;
   /** True when the caller session's effective permission is locked to L0 read-only. */
@@ -15,10 +16,17 @@ export type ControlledToolHandler = (
   ctx: ControlledToolExecutionContext,
 ) => Promise<unknown>;
 
+export interface ControlledToolSummary {
+  summary: string;
+  commandPreview?: string;
+  matchedRule?: string;
+  matchedSnippet?: string;
+}
+
 interface RegisteredTool {
   spec: ControlledToolSpec;
   handler: ControlledToolHandler;
-  summarize?: (args: Record<string, unknown>) => { summary: string; commandPreview?: string };
+  summarize?: (args: Record<string, unknown>) => ControlledToolSummary;
   resolveLevel?: (args: Record<string, unknown>) => PermissionLevel;
 }
 
@@ -100,7 +108,7 @@ export class ControlledToolGateway {
   public registerTool(
     spec: ControlledToolSpec,
     handler: ControlledToolHandler,
-    summarize?: (args: Record<string, unknown>) => { summary: string; commandPreview?: string },
+    summarize?: (args: Record<string, unknown>) => ControlledToolSummary,
     opts?: { resolveLevel?: (args: Record<string, unknown>) => PermissionLevel },
   ): void {
     this.tools.set(spec.name, { spec, handler, summarize, resolveLevel: opts?.resolveLevel });
@@ -178,10 +186,17 @@ export class ControlledToolGateway {
       const sessionKey = `${sessionId}:${toolName}`;
       if (!this.sessionAllowedL2.has(sessionKey)) {
         approvalId = `hub_appr_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-        const details = registered.summarize?.(args) ?? {
+        const details: ControlledToolSummary = registered.summarize?.(args) ?? {
           summary: `Execute Hub-controlled L2 tool ${toolName}`,
           commandPreview: JSON.stringify(args).slice(0, 400),
+          matchedRule: `hub_tool:${toolName}`,
         };
+        const matchedRule = details.matchedRule?.trim() || `hub_tool:${toolName}`;
+        const rawSnippet = details.matchedSnippet ?? details.commandPreview;
+        const matchedSnippet =
+          typeof rawSnippet === "string" && rawSnippet.trim().length > 0
+            ? rawSnippet.trim().slice(0, 240)
+            : undefined;
 
         const decision = await new Promise<ApprovalDecision>((resolve) => {
           const timer = setTimeout(() => {
@@ -207,6 +222,8 @@ export class ControlledToolGateway {
             toolName,
             summary: details.summary,
             commandPreview: details.commandPreview,
+            matchedRule,
+            ...(matchedSnippet ? { matchedSnippet } : {}),
             rawInput: args,
             createdAt: Date.now(),
           });
@@ -228,6 +245,7 @@ export class ControlledToolGateway {
     try {
       const result = await registered.handler(args, {
         sessionId,
+        botId: sess.botId,
         approvalId,
         permissionLevel: sessionPerm,
         isReadOnlyL0: sessionPerm === "L0",

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { cpus, freemem, loadavg, totalmem } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
 import {
@@ -10,8 +11,10 @@ import {
   getWorktreeLiveDiff,
   getWorktreeStatus,
   listCheckpoints,
+  listRepoDirectory,
   listWorktrees,
   pruneCheckpointsAfter,
+  readRepoFile,
   removeWorktree,
   restoreCheckpoint,
 } from "@nous/git-workspace";
@@ -48,6 +51,8 @@ import {
   PtyResizeParamsSchema,
   PtyRunParamsSchema,
   PtyWriteParamsSchema,
+  RepoListFilesParamsSchema,
+  RepoReadFileParamsSchema,
   RunTurnParamsSchema,
   SessionCancelParamsSchema,
   SessionSteerParamsSchema,
@@ -71,6 +76,9 @@ import { evaluateAcpPermissionRequest } from "./acp-permission-policy.js";
 import { assertPathWithinAllowedRoots } from "./allowed-roots.js";
 import { loadOrCreateNodeIdentity, signNodeChallenge, type NodeIdentity } from "./identity.js";
 
+/** Current NodeAgent package/runtime version reported on `node.register` and `node.heartbeat`. */
+export const NODE_AGENT_VERSION = "0.7.2";
+
 export interface NodeSandboxAllowlistOptions {
   allowedDomains?: string[];
   allowWriteDirs?: string[];
@@ -79,6 +87,8 @@ export interface NodeSandboxAllowlistOptions {
 export interface NodeAgentOptions {
   nodeId: string;
   name?: string;
+  /** Optional explicit agentVersion override reported to Hub (defaults to `NODE_AGENT_VERSION`). */
+  agentVersion?: string;
   hubWsUrl: string;
   /** Optional pairing/enrollment token for first-time registration against a non-loopback Hub. */
   enrollToken?: string;
@@ -112,6 +122,28 @@ export interface NodeAgentOptions {
 
 const DEFAULT_APPROVAL_TIMEOUT_MS = 310_000;
 const MAX_FENCED_GENERATIONS = 1024;
+
+interface CpuTimesSnapshot {
+  idle: number;
+  total: number;
+}
+
+function readCpuTimesSnapshot(): CpuTimesSnapshot | null {
+  const cores = cpus();
+  if (!cores || cores.length === 0) return null;
+  let idle = 0;
+  let total = 0;
+  for (const core of cores) {
+    idle += core.times.idle;
+    total +=
+      core.times.user +
+      core.times.nice +
+      core.times.sys +
+      core.times.idle +
+      core.times.irq;
+  }
+  return { idle, total };
+}
 
 interface ActiveRunState {
   runId: string;
@@ -207,6 +239,7 @@ export class NodeAgent {
   private readonly l2CommandPatterns: string[];
   private readonly staticMcpServers: McpServerConfig[];
   private readonly name: string;
+  private readonly agentVersion: string;
   private readonly hubWsUrl: string;
   private readonly enrollToken?: string;
   private readonly capabilitiesOverride?: Partial<NodeCapabilities>;
@@ -219,6 +252,7 @@ export class NodeAgent {
 
   private ws: WebSocket | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private lastCpuSample: CpuTimesSnapshot | null = readCpuTimesSnapshot();
   private pingTimer: NodeJS.Timeout | null = null;
   private missedPongs = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
@@ -230,6 +264,7 @@ export class NodeAgent {
   constructor(opts: NodeAgentOptions) {
     this.identity = opts.identity ?? loadOrCreateNodeIdentity(opts.nodeId, opts.keyDir);
     this.name = opts.name ?? opts.nodeId;
+    this.agentVersion = opts.agentVersion?.trim() || NODE_AGENT_VERSION;
     this.hubWsUrl = opts.hubWsUrl;
     this.enrollToken = opts.enrollToken?.trim() || undefined;
     this.allowedRoots = opts.allowedRoots ?? [];
@@ -473,6 +508,7 @@ export class NodeAgent {
             allowedRoots: this.allowedRoots,
             activeRuns: this.listActiveRuns(),
             challengeSignature: sig,
+            agentVersion: this.agentVersion,
             ...(this.enrollToken ? { enrollToken: this.enrollToken } : {}),
           },
         });
@@ -523,19 +559,68 @@ export class NodeAgent {
     }, delay);
   }
 
+  private sampleSystemTelemetry(): { cpuLoadPct?: number; memoryUsedMb?: number } {
+    let cpuLoadPct: number | undefined;
+    const currCpu = readCpuTimesSnapshot();
+    const prevCpu = this.lastCpuSample;
+    if (currCpu) {
+      this.lastCpuSample = currCpu;
+    }
+    if (currCpu && prevCpu && currCpu.total > prevCpu.total) {
+      const totalDelta = currCpu.total - prevCpu.total;
+      const idleDelta = Math.max(0, currCpu.idle - prevCpu.idle);
+      const pct = ((totalDelta - idleDelta) / totalDelta) * 100;
+      if (Number.isFinite(pct)) {
+        cpuLoadPct = Math.round(Math.max(0, Math.min(100, pct)) * 10) / 10;
+      }
+    } else if (process.platform !== "win32") {
+      const [load1m] = loadavg();
+      const coreCount = Math.max(1, cpus().length);
+      if (typeof load1m === "number" && Number.isFinite(load1m)) {
+        cpuLoadPct = Math.round(Math.max(0, Math.min(100, (load1m / coreCount) * 100)) * 10) / 10;
+      }
+    } else if (currCpu && currCpu.total > 0) {
+      const pct = ((currCpu.total - currCpu.idle) / currCpu.total) * 100;
+      if (Number.isFinite(pct)) {
+        cpuLoadPct = Math.round(Math.max(0, Math.min(100, pct)) * 10) / 10;
+      }
+    }
+
+    const totalMem = totalmem();
+    const freeMem = freemem();
+    const memoryUsedMb =
+      Number.isFinite(totalMem) && Number.isFinite(freeMem) && totalMem >= freeMem
+        ? Math.round((totalMem - freeMem) / (1024 * 1024))
+        : Math.round(process.memoryUsage().rss / (1024 * 1024));
+
+    return {
+      ...(cpuLoadPct !== undefined ? { cpuLoadPct } : {}),
+      ...(Number.isFinite(memoryUsedMb) && memoryUsedMb >= 0 ? { memoryUsedMb } : {}),
+    };
+  }
+
+  private sendHeartbeat(): void {
+    const telemetry = this.sampleSystemTelemetry();
+    this.sendJson({
+      jsonrpc: "2.0",
+      priority: "control",
+      method: "node.heartbeat",
+      params: {
+        nodeId: this.identity.nodeId,
+        timestamp: Date.now(),
+        ...(telemetry.cpuLoadPct !== undefined ? { cpuLoadPct: telemetry.cpuLoadPct } : {}),
+        ...(telemetry.memoryUsedMb !== undefined ? { memoryUsedMb: telemetry.memoryUsedMb } : {}),
+        agentVersion: this.agentVersion,
+        activeRuns: this.listActiveRuns(),
+      },
+    });
+  }
+
   private startHeartbeat(): void {
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.sendHeartbeat();
     this.heartbeatTimer = setInterval(() => {
-      this.sendJson({
-        jsonrpc: "2.0",
-        priority: "control",
-        method: "node.heartbeat",
-        params: {
-          nodeId: this.identity.nodeId,
-          timestamp: Date.now(),
-          activeRuns: this.listActiveRuns(),
-        },
-      });
+      this.sendHeartbeat();
     }, this.heartbeatIntervalMs);
     this.heartbeatTimer.unref?.();
   }
@@ -675,7 +760,12 @@ export class NodeAgent {
                 }
                 this.sendJson({
                   jsonrpc: "2.0",
-                  priority: outboundEvent.type === "done" || outboundEvent.type === "error" ? "normal" : "stream",
+                  priority:
+                    outboundEvent.type === "done" ||
+                    outboundEvent.type === "error" ||
+                    outboundEvent.type === "plan_update"
+                      ? "normal"
+                      : "stream",
                   method: "session.event",
                   params: {
                     sessionId: parsed.sessionId,
@@ -744,6 +834,8 @@ export class NodeAgent {
                       toolName: req.kind ?? "execute",
                       summary: req.title,
                       ...(verdict.commandPreview ? { commandPreview: verdict.commandPreview } : {}),
+                      ...(verdict.matchedRule ? { matchedRule: verdict.matchedRule } : {}),
+                      ...(verdict.matchedSnippet ? { matchedSnippet: verdict.matchedSnippet } : {}),
                       rawInput: req.rawInput,
                       createdAt: Date.now(),
                     },
@@ -923,6 +1015,26 @@ export class NodeAgent {
           const parsed = GitDiscoverReposParamsSchema.parse(params ?? {});
           const repos = await discoverGitRepos(this.allowedRoots, parsed.maxDepth);
           replyOk({ repos });
+          return;
+        }
+
+        case "repo.list_files": {
+          const parsed = RepoListFilesParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.repoRoot, this.allowedRoots);
+          const listing = listRepoDirectory(parsed.repoRoot, parsed.relPath, {
+            ...(parsed.maxEntries !== undefined ? { maxEntries: parsed.maxEntries } : {}),
+          });
+          replyOk(listing);
+          return;
+        }
+
+        case "repo.read_file": {
+          const parsed = RepoReadFileParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.repoRoot, this.allowedRoots);
+          const file = readRepoFile(parsed.repoRoot, parsed.relPath, {
+            ...(parsed.maxBytes !== undefined ? { maxBytes: parsed.maxBytes } : {}),
+          });
+          replyOk(file);
           return;
         }
 

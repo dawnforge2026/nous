@@ -3,7 +3,8 @@
 ## Telemetry & Diagnostics
 ```bash
 # Native Observatory (direct Hub SQLite reads: tokens, cache hit rate, tool latencies, node matrix)
-nous observatory status --json
+nous observatory --range 7d --bot <botId> --json
+nous observatory status [--range 24h|7d|30d] [--bot <botId>] --json
 nous observatory compact --days 30 --json
 
 # Local node check & SHA-256 verified binary alignment against binary-manifest.json
@@ -28,10 +29,14 @@ nous deploy render --profile work --os windows --role node --node-bin "C:\\Progr
 ```bash
 # Authenticate CLI against Hub control plane (Bearer token from 0600 credentials.env)
 export NOUS_API_TOKEN="nous_..." # or pass --token <token>
+nous nodes list --json
 nous nodes enroll-token --ttl 900 --max-uses 1 --json
 nous nodes repos --node <nodeId> --depth 2 --json
+nous nodes delete <offlineNodeId> [--force] --json
+nous nodes files-tree --node <nodeId> --cwd <absPath> [--path <relPath>] --json
+nous nodes files-content --node <nodeId> --cwd <absPath> --path <relPath> --json
 nous providers models --json
-nous updates latest --json
+nous updates latest [--force] [--endpoint <http(s)Url>] --json
 
 # Plan B Permissions: Bot capability is two-state (`L0` hard read-only vs `L1` read/write with mandatory Owner approval on L2; legacy `L2` maps to `L1`).
 # `--acp-policy bypass` relaxes local ACP prompts only — it NEVER overrides `L0` read-only limits or Hub `L2` tools, and delegation narrows permissions monotonically.
@@ -42,8 +47,10 @@ nous bots update dev --description "Lead backend engineer" --default-project <pr
 nous bots delete <botId> --json
 
 nous session list --active --json
+nous session get --session <sessionId> --json
+nous session events --session <sessionId> [--tail 300] [--before-seq <n>] --json
 nous session update --session <sessionId> --title "Release readiness review" --pin --json
-nous session update --session <sessionId> --workstream <workstreamId|clear> --stage review --context-mode minimal --json
+nous session update --session <sessionId> --workstream <workstreamId|clear> [--include-subtree] --stage review --context-mode minimal --json
 nous session update --session <sessionId> --archive --json
 nous session delete --session <sessionId> --json
 # Recover from `ROOT_TOKEN_BUDGET_EXCEEDED` by rotating to a fresh root session while preserving unconsumed child reports and IM channel bindings
@@ -52,6 +59,9 @@ nous session steer --session <sessionId> --text "Focus only on failing unit test
 nous search "query" [--bot <botId>] [--workstream <workstreamId>] [--no-archived] --json
 
 nous inbox --json
+nous approvals list [--session <sessionId>] --json
+nous jobs dismiss <jobId> --json
+nous jobs dismiss-failed [--ids <jobId1,jobId2>] --json
 nous knowledge context --json
 nous knowledge tree --bot <botId> --json
 nous knowledge read --bot <botId> --path SOUL.md --json
@@ -69,13 +79,14 @@ nous cron run <cronId> --json
 
 ## Workstreams (Multi-Bot Workflows, On-Demand Docs & Cold Archiving)
 ```bash
-# List, create, inspect, update, search, and delete workstreams
+# List, create, inspect, update, bind, search, and delete workstreams
 nous workstreams list [--status active|archived|all] --json
-nous workstreams create --title "Auth v2 Migration" --coordinator <botId> \
+nous workstreams create --title "Auth v2 Migration" --phase planning --coordinator <botId> \
   [--brief "# Goals\n..." | --brief-file ./brief.md] --tags auth,backend --json
 nous workstreams get <workstreamId> --json
-nous workstreams update <workstreamId> [--title "<title>"] [--coordinator <botId|clear>] \
-  [--brief "<md>" | --brief-file ./brief.md] [--tags <csv>] --json
+nous workstreams update <workstreamId> [--title "<title>"] [--phase planning|in_progress|verifying|ready_to_archive] \
+  [--coordinator <botId|clear>] [--brief "<md>" | --brief-file ./brief.md] [--tags <csv>] --json
+nous workstreams bind <workstreamId> <sessionId> [--include-subtree] --json
 nous workstreams search "Auth v2" [--status active|archived|all] [--limit 20] --json
 nous workstreams delete <workstreamId> --json
 
@@ -91,7 +102,8 @@ nous workstreams doc write <workstreamId> api-contract --title "API Contract" [-
 nous workstreams doc read <workstreamId> api-contract --json
 nous workstreams doc delete <workstreamId> api-contract --json
 
-# Safe cold archiving (probes live Git cleanliness/merge status across linked worktrees) & reopening
+# Closure synthesis & safe cold archiving (probes live Git cleanliness/merge status across linked worktrees)
+nous workstreams generate-closure <workstreamId> [--mode deterministic|bot] --json
 nous workstreams archive-preview <workstreamId> --json
 nous workstreams archive <workstreamId> [--summary "<md>" | --summary-file ./closure.md] \
   [--keep-sessions] [--cancel-running] [--remove-worktrees <wtId1,wtId2>] [--force-worktrees <wtId2>] --json

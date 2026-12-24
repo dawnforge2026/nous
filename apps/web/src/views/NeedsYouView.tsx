@@ -5,11 +5,17 @@ import {
   AlertTriangle,
   ArrowUpRight,
   Bot,
+  Check,
+  CheckCheck,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Globe,
   Inbox,
+  Layers,
   MessageSquare,
   Plus,
+  RefreshCw,
   Server,
   ServerOff,
   ShieldAlert,
@@ -17,16 +23,21 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  dismissFailedJob,
+  dismissFailedJobs,
   formatDraftReviewFeedback,
   formatNodeDisplay,
   formatRelativeTime,
   getSessionDisplayTitle,
+  HubApiError,
   hubFetch,
   type BotSummary,
   type DraftReviewResponse,
   type InboxPayload,
   type SessionSummary,
 } from "../lib/api.js";
+import { macDragRegionProps } from "../lib/platform.js";
+import { foldRolloverChains } from "../lib/rollover-chains.js";
 import { MarkdownRenderer } from "../components/MarkdownRenderer.js";
 
 type InboxFilter = "all" | "approvals" | "drafts" | "nodes" | "failed";
@@ -35,12 +46,22 @@ export interface NeedsYouViewProps {
   hubUrl: string;
   inbox: InboxPayload | null;
   bots: BotSummary[];
+  /** Optional explicit bot count override (defaults to `bots.length`). */
+  botsCount?: number;
   sessions?: SessionSummary[];
   theme?: "light" | "dark";
+  /** True only on macOS Overlay titlebar; Windows/Linux never attach in-page drag regions. */
+  isMacOverlay?: boolean;
+  /** Optional left clearance (px) for macOS Overlay traffic lights when sidebar is collapsed. */
+  topBarLeftInset?: number;
   onOpenSession: (sessionId: string) => void;
   onOpenNodes: () => void;
   onOpenObservatory?: () => void;
   onCreateNewChat?: () => void;
+  /** Optional primary CTA handler when 0 Bots exist. */
+  onCreateBot?: () => void;
+  /** Optional inbox-specific refresh callback (falls back to `onRefresh`). */
+  onRefreshInbox?: () => void;
   onRefresh: () => void;
 }
 
@@ -48,17 +69,36 @@ export function NeedsYouView({
   hubUrl,
   inbox,
   bots,
+  botsCount,
   sessions = [],
   theme,
+  isMacOverlay = false,
+  topBarLeftInset = 0,
   onOpenSession,
   onOpenNodes,
   onOpenObservatory,
   onCreateNewChat,
+  onCreateBot,
+  onRefreshInbox,
   onRefresh,
 }: NeedsYouViewProps) {
+  // macDragRegionProps attaches data-tauri-drag-region ONLY on macOS Overlay titlebar (never on Windows).
+  const dragProps = macDragRegionProps(Boolean(isMacOverlay));
+
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [dismissingAllFailed, setDismissingAllFailed] = useState(false);
+  const [showAllFailed, setShowAllFailed] = useState(false);
   const [filter, setFilter] = useState<InboxFilter>("all");
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
+
+  const effectiveBotsCount = botsCount ?? bots.length;
+  const triggerInboxRefresh = () => {
+    if (onRefreshInbox) {
+      onRefreshInbox();
+    } else {
+      onRefresh();
+    }
+  };
 
   async function handleResolveApproval(
     approvalId: string,
@@ -72,9 +112,17 @@ export function NeedsYouView({
         body: JSON.stringify({ sessionId, decision, resolvedBy: "owner-cockpit" }),
       });
       toast.success(decision === "reject" ? "已拒绝操作" : "已批准操作");
-      onRefresh();
+      triggerInboxRefresh();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "审批处理失败");
+      const isSessionMissing =
+        (err instanceof HubApiError && (err.status === 404 || err.code === "SESSION_NOT_FOUND")) ||
+        (err instanceof Error && /SESSION_NOT_FOUND|Unknown session|\b404\b/i.test(err.message));
+      if (isSessionMissing) {
+        toast.info("该会话已删除，已自动刷新待办列表");
+        triggerInboxRefresh();
+      } else {
+        toast.error(err instanceof Error ? err.message : "审批处理失败");
+      }
     } finally {
       setBusyId(null);
     }
@@ -101,7 +149,7 @@ export function NeedsYouView({
       } else {
         toast.success(feedback.message);
       }
-      onRefresh();
+      triggerInboxRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "审核提案失败");
     } finally {
@@ -109,22 +157,53 @@ export function NeedsYouView({
     }
   }
 
+  async function handleDismissFailedJob(jobId: string) {
+    setBusyId(jobId);
+    try {
+      await dismissFailedJob(hubUrl, jobId);
+      toast.success("已确认忽略该异常任务记录");
+      triggerInboxRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "忽略失败记录出错");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleDismissAllFailedJobs(jobIds: string[]) {
+    if (jobIds.length === 0) return;
+    setDismissingAllFailed(true);
+    try {
+      const res = await dismissFailedJobs(hubUrl, jobIds);
+      const count = res.dismissedCount ?? jobIds.length;
+      toast.success(`已忽略 ${count} 条失败任务记录`);
+      setShowAllFailed(false);
+      triggerInboxRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "批量忽略失败记录出错");
+    } finally {
+      setDismissingAllFailed(false);
+    }
+  }
+
   const approvals = inbox?.pendingApprovals ?? [];
   const drafts = inbox?.pendingDrafts ?? [];
   const offlineNodes = inbox?.offlineNodes ?? [];
   const failedJobs = inbox?.failedJobs ?? [];
+  const visibleFailedJobs = showAllFailed ? failedJobs : failedJobs.slice(0, 8);
   const allClear =
     approvals.length === 0 &&
     drafts.length === 0 &&
     offlineNodes.length === 0 &&
     failedJobs.length === 0;
 
-  const recentSessions = useMemo(
+  const recentSessionChains = useMemo(
     () =>
-      sessions
-        .filter((s) => !s.archived && s.status !== "closed")
-        .sort((a, b) => b.updatedAt - a.updatedAt)
-        .slice(0, 5),
+      foldRolloverChains(
+        sessions
+          .filter((s) => !s.archived && s.status !== "closed")
+          .sort((a, b) => b.updatedAt - a.updatedAt),
+      ).slice(0, 5),
     [sessions],
   );
 
@@ -135,455 +214,663 @@ export function NeedsYouView({
   const filterEmpty = !allClear && !showApprovals && !showDrafts && !showNodes && !showFailed;
 
   return (
-    <div style={{ height: "100%", overflowY: "auto", padding: "24px 28px" }}>
-      <div style={{ maxWidth: 880, margin: "0 auto", display: "flex", flexDirection: "column", gap: 20 }}>
-        {/* Header */}
+    <div style={{ height: "100%", display: "flex", flexDirection: "column", minWidth: 0 }}>
+      {/* Unified 48px .nous-topbar aligned with sidebar 48px divider (PR-C-1, PR-A-P0-6) */}
+      <header
+        className="nous-topbar"
+        {...dragProps}
+        style={{
+          padding: `0 16px 0 ${Math.max(16, topBarLeftInset)}px`,
+          background: "var(--bg-canvas)",
+          flexWrap: "nowrap",
+        }}
+      >
         <div
-          data-tauri-drag-region=""
-          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}
+          {...dragProps}
+          style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1, height: "100%" }}
         >
-          <div data-tauri-drag-region="">
-            <h1
-              data-tauri-drag-region=""
-              style={{
-                margin: 0,
-                fontSize: 20,
-                fontWeight: 650,
-                letterSpacing: "-0.02em",
-                display: "flex",
-                alignItems: "center",
-                gap: 9,
-              }}
-            >
-              <Inbox size={20} color="var(--accent-primary)" />
-              <span>待你处理 (Needs You)</span>
-            </h1>
-            <p style={{ margin: "4px 0 0", fontSize: 13, color: "var(--text-muted)" }}>
-              统一聚合全部节点的 L2 高危审批、Agent 自沉淀知识提案、离线节点与异常任务。
-            </p>
-          </div>
-          <span className={`ui-badge ${(inbox?.totalCount ?? 0) > 0 ? "ui-badge-warn" : "ui-badge-ok"}`}>
-            {(inbox?.totalCount ?? 0) > 0 ? `${inbox?.totalCount} 项待处理` : "全部已清空"}
-          </span>
-        </div>
-
-        {/* Filter Segmented Control (P2-4) */}
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-          <div className="nous-segmented" role="tablist" aria-label="事项分类筛选">
-            {(
-              [
-                { id: "all", label: `全部 (${inbox?.totalCount ?? 0})` },
-                { id: "approvals", label: `审批 (${approvals.length})` },
-                { id: "drafts", label: `提案 (${drafts.length})` },
-                { id: "nodes", label: `离线 (${offlineNodes.length})` },
-                { id: "failed", label: `异常 (${failedJobs.length})` },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={filter === tab.id}
-                className="nous-segmented-item"
-                data-active={filter === tab.id}
-                onClick={() => setFilter(tab.id)}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {/* Polished Empty State with Quick Guidance & Recent Sessions (P2-4) */}
-        {allClear && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            <div
-              style={{
-                padding: "40px 24px",
-                borderRadius: 14,
-                border: "1px solid var(--border-hairline)",
-                background: "var(--bg-surface)",
-                boxShadow: "var(--shadow-xs)",
-                textAlign: "center",
-                display: "flex",
-                flexDirection: "column",
-                alignItems: "center",
-                gap: 10,
-              }}
-            >
-              <CheckCircle2 size={32} color="var(--status-ok)" />
-              <div style={{ fontSize: 15.5, fontWeight: 650 }}>当前没有需要你介入的事项</div>
-              <div style={{ fontSize: 13, color: "var(--text-muted)", maxWidth: 460 }}>
-                所有在线节点运行正常，无待审 L2 命令或知识进化提案。你可以发起新对话或查看节点与运行观测。
-              </div>
-              <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap", justifyContent: "center" }}>
-                {onCreateNewChat && bots.length > 0 && (
-                  <button type="button" className="ui-btn ui-btn-primary ui-btn-sm" onClick={onCreateNewChat}>
-                    <Plus size={14} />
-                    <span>发起新对话</span>
-                  </button>
-                )}
-                <button type="button" className="ui-btn ui-btn-sm" onClick={onOpenNodes}>
-                  <Server size={14} />
-                  <span>查看主机节点</span>
-                </button>
-                {onOpenObservatory && (
-                  <button type="button" className="ui-btn ui-btn-sm" onClick={onOpenObservatory}>
-                    <Activity size={14} />
-                    <span>运行观测与定时任务</span>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {recentSessions.length > 0 && (
-              <div
-                style={{
-                  border: "1px solid var(--border-hairline)",
-                  borderRadius: 12,
-                  background: "var(--bg-surface)",
-                  boxShadow: "var(--shadow-xs)",
-                  padding: 14,
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 8,
-                }}
-              >
-                <div style={{ fontSize: 12.5, fontWeight: 650, color: "var(--text-secondary)" }}>
-                  继续最近对话
-                </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  {recentSessions.map((sess) => {
-                    const botName = botById.get(sess.botId)?.name;
-                    return (
-                      <button
-                        key={sess.id}
-                        type="button"
-                        className="sidebar-nav-item"
-                        style={{ padding: "8px 10px" }}
-                        onClick={() => onOpenSession(sess.id)}
-                      >
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                          <MessageSquare size={14} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
-                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {getSessionDisplayTitle(sess, botName)}
-                          </span>
-                        </span>
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0, fontSize: 11.5, color: "var(--text-muted)" }}>
-                          {botName && <span className="ui-badge">{botName}</span>}
-                          <span>{formatRelativeTime(sess.updatedAt)}</span>
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {filterEmpty && (
-          <div
+          <Inbox size={17} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+          <h1
+            {...dragProps}
             style={{
-              padding: "32px 20px",
-              borderRadius: 12,
-              border: "1px solid var(--border-hairline)",
-              background: "var(--bg-surface)",
-              textAlign: "center",
-              color: "var(--text-muted)",
-              fontSize: 13,
+              margin: 0,
+              fontSize: "var(--font-size-md)",
+              fontWeight: 650,
+              letterSpacing: "-0.015em",
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
             }}
           >
-            当前筛选分类下暂无待处理事项。
-          </div>
-        )}
+            待你处理 (Needs You)
+          </h1>
+          <span
+            className={`ui-badge ${(inbox?.totalCount ?? 0) > 0 ? "ui-badge-warn" : "ui-badge-ok"}`}
+            style={{ flexShrink: 0 }}
+          >
+            {(inbox?.totalCount ?? 0) > 0 ? `${inbox?.totalCount} 项待处理` : "全部已清空"}
+          </span>
+          <div {...dragProps} style={{ flex: "1 1 0px", alignSelf: "stretch" }} />
+        </div>
 
-        {/* Section 1: Pending L2 Approvals */}
-        {showApprovals && (
-          <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ fontSize: 13, fontWeight: 650, display: "flex", alignItems: "center", gap: 7 }}>
-              <ShieldAlert size={15} color="var(--status-warn)" />
-              <span>L2 高危审批 ({approvals.length})</span>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          {effectiveBotsCount === 0 && onCreateBot && (
+            <button type="button" className="ui-btn ui-btn-primary ui-btn-sm" onClick={onCreateBot}>
+              <Plus size={14} />
+              <span>创建第一个 Bot</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="ui-btn ui-btn-ghost ui-btn-sm"
+            onClick={triggerInboxRefresh}
+            title="刷新待办收件箱"
+          >
+            <RefreshCw size={13} />
+            <span>刷新</span>
+          </button>
+        </div>
+      </header>
+
+      <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "18px 24px 28px" }}>
+        <div style={{ maxWidth: 880, margin: "0 auto", display: "flex", flexDirection: "column", gap: 18 }}>
+          <p style={{ margin: 0, fontSize: 13, color: "var(--text-muted)" }}>
+            统一聚合全部节点的 L2 高危审批、Agent 自沉淀知识提案、离线节点与异常任务。
+          </p>
+
+          {/* Filter Segmented Control (P2-4) */}
+          <div className="nous-scroll-tabs-wrap">
+            <div className="nous-scroll-tabs" style={{ paddingRight: 16 }}>
+              <div className="nous-segmented" role="tablist" aria-label="事项分类筛选">
+                {(
+                  [
+                    { id: "all", label: `全部 (${inbox?.totalCount ?? 0})` },
+                    { id: "approvals", label: `审批 (${approvals.length})` },
+                    { id: "drafts", label: `提案 (${drafts.length})` },
+                    { id: "nodes", label: `离线 (${offlineNodes.length})` },
+                    { id: "failed", label: `异常 (${failedJobs.length})` },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={filter === tab.id}
+                    className="nous-segmented-item"
+                    data-active={filter === tab.id}
+                    onClick={() => setFilter(tab.id)}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
             </div>
-            {approvals.map((item) => (
+          </div>
+
+          {/* 0-Bot Onboarding Card when other inbox items exist */}
+          {!allClear && effectiveBotsCount === 0 && (
+            <div
+              style={{
+                padding: "14px 16px",
+                borderRadius: "var(--radius-md)",
+                border: "1px solid var(--accent-primary)",
+                background: "var(--accent-soft)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <Bot size={18} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+                <div>
+                  <div style={{ fontSize: 13.5, fontWeight: 650 }}>尚未配置任何 Bot</div>
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                    创建你的第一个 Bot 后，即可分配执行节点、管理知识库并开启多机协作对话。
+                  </div>
+                </div>
+              </div>
+              {onCreateBot && (
+                <button type="button" className="ui-btn ui-btn-primary ui-btn-sm" onClick={onCreateBot}>
+                  <Plus size={14} />
+                  <span>创建第一个 Bot</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Polished Empty State with Quick Guidance & Recent Sessions (P2-4, PR-C-6) */}
+          {allClear && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <div
-                key={item.approvalId}
                 style={{
-                  border: "1px solid var(--status-warn)",
-                  borderRadius: 12,
-                  padding: 15,
-                  background: "var(--status-warn-bg)",
+                  padding: "40px 24px",
+                  borderRadius: "var(--radius-lg)",
+                  border: "1px solid var(--border-hairline)",
+                  background: "var(--bg-surface)",
+                  boxShadow: "var(--shadow-xs)",
+                  textAlign: "center",
                   display: "flex",
                   flexDirection: "column",
+                  alignItems: "center",
                   gap: 10,
                 }}
               >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <strong style={{ fontSize: 13.5 }}>{item.toolName}</strong>
-                    <span className="ui-badge">{botById.get(item.botId)?.name ?? item.botId}</span>
-                    <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                      {item.nodeId} · {formatRelativeTime(item.createdAt)}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className="ui-btn ui-btn-ghost ui-btn-xs"
-                    onClick={() => onOpenSession(item.sessionId)}
-                  >
-                    <span>进入会话</span>
-                    <ArrowUpRight size={12} />
-                  </button>
-                </div>
-
-                {item.summary && <div style={{ fontSize: 13 }}>{item.summary}</div>}
-                {item.commandPreview && (
-                  <pre
-                    className="mono"
-                    style={{
-                      margin: 0,
-                      padding: "8px 11px",
-                      borderRadius: 8,
-                      background: "var(--bg-surface)",
-                      border: "1px solid var(--border-hairline)",
-                      fontSize: 12,
-                      overflowX: "auto",
-                    }}
-                  >
-                    {item.commandPreview}
-                  </pre>
+                {effectiveBotsCount === 0 ? (
+                  <Bot size={32} color="var(--accent-primary)" />
+                ) : (
+                  <CheckCircle2 size={32} color="var(--status-ok)" />
                 )}
-
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    className="ui-btn ui-btn-primary ui-btn-sm"
-                    disabled={busyId === item.approvalId}
-                    onClick={() => void handleResolveApproval(item.approvalId, item.sessionId, "allow_once")}
-                  >
-                    仅本次允许
+                <div style={{ fontSize: 15.5, fontWeight: 650 }}>
+                  {effectiveBotsCount === 0
+                    ? "欢迎来到 Nous，先创建你的第一个 Bot"
+                    : "当前没有需要你介入的事项"}
+                </div>
+                <div style={{ fontSize: 13, color: "var(--text-muted)", maxWidth: 460 }}>
+                  {effectiveBotsCount === 0
+                    ? "还没有配置任何智能体 Bot。创建一个 Bot 绑定执行节点与模型后，即可开始对话、代码协作与自动化任务。"
+                    : "所有在线节点运行正常，无待审 L2 命令或知识进化提案。你可以发起新对话或查看节点与运行观测。"}
+                </div>
+                <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap", justifyContent: "center" }}>
+                  {effectiveBotsCount === 0 && onCreateBot && (
+                    <button type="button" className="ui-btn ui-btn-primary ui-btn-sm" onClick={onCreateBot}>
+                      <Plus size={14} />
+                      <span>创建第一个 Bot</span>
+                    </button>
+                  )}
+                  {onCreateNewChat && effectiveBotsCount > 0 && (
+                    <button type="button" className="ui-btn ui-btn-primary ui-btn-sm" onClick={onCreateNewChat}>
+                      <Plus size={14} />
+                      <span>发起新对话</span>
+                    </button>
+                  )}
+                  <button type="button" className="ui-btn ui-btn-sm" onClick={onOpenNodes}>
+                    <Server size={14} />
+                    <span>查看主机节点</span>
                   </button>
-                  <button
-                    type="button"
-                    className="ui-btn ui-btn-sm"
-                    disabled={busyId === item.approvalId}
-                    onClick={() => void handleResolveApproval(item.approvalId, item.sessionId, "allow_session")}
-                  >
-                    本会话允许
-                  </button>
-                  <button
-                    type="button"
-                    className="ui-btn ui-btn-danger ui-btn-sm"
-                    disabled={busyId === item.approvalId}
-                    onClick={() => void handleResolveApproval(item.approvalId, item.sessionId, "reject")}
-                  >
-                    拒绝
-                  </button>
+                  {onOpenObservatory && (
+                    <button type="button" className="ui-btn ui-btn-sm" onClick={onOpenObservatory}>
+                      <Activity size={14} />
+                      <span>运行观测与定时任务</span>
+                    </button>
+                  )}
                 </div>
               </div>
-            ))}
-          </section>
-        )}
 
-        {/* Section 2: Knowledge Evolution Drafts */}
-        {showDrafts && (
-          <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ fontSize: 13, fontWeight: 650, display: "flex", alignItems: "center", gap: 7 }}>
-              <Sparkles size={15} color="var(--accent-primary)" />
-              <span>知识自进化提案 ({drafts.length})</span>
-            </div>
-            {drafts.map((draft) => {
-              const sourceBotLabel =
-                draft.sourceBotName ||
-                (draft.sourceBotId ? botById.get(draft.sourceBotId)?.name : undefined) ||
-                draft.sourceBotSlug ||
-                null;
-              const isScopedKnowledgeDraft =
-                draft.kind === "skill" || draft.kind === "invariant";
-
-              return (
+              {recentSessionChains.length > 0 && (
                 <div
-                  key={draft.id}
                   style={{
                     border: "1px solid var(--border-hairline)",
-                    borderRadius: 12,
-                    padding: 15,
+                    borderRadius: "var(--radius-md)",
                     background: "var(--bg-surface)",
                     boxShadow: "var(--shadow-xs)",
+                    padding: 14,
                     display: "flex",
                     flexDirection: "column",
-                    gap: 10,
+                    gap: 8,
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <span className="ui-badge ui-badge-accent">{draft.kind}</span>
-                      {sourceBotLabel && (
-                        <span className="ui-badge" title={`来源 Bot：${sourceBotLabel}`}>
-                          <Bot size={11} />
-                          <span>{sourceBotLabel}</span>
-                        </span>
-                      )}
-                      <strong style={{ fontSize: 13.5 }}>{draft.title}</strong>
-                    </div>
-                    <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                      {formatRelativeTime(draft.createdAt)}
-                    </span>
+                  <div style={{ fontSize: 12.5, fontWeight: 650, color: "var(--text-secondary)" }}>
+                    继续最近对话
                   </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    {recentSessionChains.map((chain) => {
+                      const sess = chain.latest;
+                      const botName = botById.get(sess.botId)?.name;
+                      return (
+                        <button
+                          key={sess.id}
+                          type="button"
+                          className="sidebar-nav-item"
+                          style={{ padding: "8px 10px" }}
+                          onClick={() => onOpenSession(sess.id)}
+                        >
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                            <MessageSquare size={14} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {getSessionDisplayTitle(sess, botName)}
+                            </span>
+                            {chain.segmentCount > 1 && (
+                              <span className="ui-badge mono" style={{ flexShrink: 0 }}>
+                                <Layers size={10} /> {chain.segmentCount} 段
+                              </span>
+                            )}
+                          </span>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0, fontSize: 11.5, color: "var(--text-muted)" }}>
+                            {botName && <span className="ui-badge">{botName}</span>}
+                            <span>{formatRelativeTime(sess.updatedAt)}</span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
+          {filterEmpty && (
+            <div
+              style={{
+                padding: "32px 20px",
+                borderRadius: "var(--radius-md)",
+                border: "1px solid var(--border-hairline)",
+                background: "var(--bg-surface)",
+                textAlign: "center",
+                color: "var(--text-muted)",
+                fontSize: 13,
+              }}
+            >
+              当前筛选分类下暂无待处理事项。
+            </div>
+          )}
+
+          {/* Section 1: Pending L2 Approvals with matchedRule & matchedSnippet highlight (PR-A-P0-9) */}
+          {showApprovals && (
+            <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div style={{ fontSize: 13, fontWeight: 650, display: "flex", alignItems: "center", gap: 7 }}>
+                <ShieldAlert size={15} color="var(--status-warn)" />
+                <span>L2 高危审批 ({approvals.length})</span>
+              </div>
+              {approvals.map((item) => {
+                const snippet = item.matchedSnippet?.trim() || "";
+                const commandPreview = item.commandPreview?.trim() || "";
+                const showSeparateCommand = Boolean(commandPreview && commandPreview !== snippet);
+
+                return (
                   <div
+                    key={item.approvalId}
                     style={{
-                      maxHeight: 240,
-                      overflowY: "auto",
-                      padding: 12,
-                      borderRadius: 9,
-                      background: "var(--bg-subtle)",
-                      border: "1px solid var(--border-hairline)",
+                      border: "1px solid var(--status-warn)",
+                      borderRadius: "var(--radius-md)",
+                      padding: 15,
+                      background: "var(--status-warn-bg)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
                     }}
                   >
-                    <MarkdownRenderer content={draft.contentMd} eventId={`draft_${draft.id}`} theme={theme} />
-                  </div>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <strong style={{ fontSize: 13.5 }}>{item.toolName}</strong>
+                        <span className="ui-badge">{botById.get(item.botId)?.name ?? item.botId}</span>
+                        {item.matchedRule && (
+                          <span
+                            className="ui-badge ui-badge-danger mono"
+                            data-testid="approval-matched-rule"
+                            title={`触发安全策略规则：${item.matchedRule}`}
+                          >
+                            规则: {item.matchedRule}
+                          </span>
+                        )}
+                        <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                          {item.nodeId} · {formatRelativeTime(item.createdAt)}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        onClick={() => onOpenSession(item.sessionId)}
+                      >
+                        <span>进入会话</span>
+                        <ArrowUpRight size={12} />
+                      </button>
+                    </div>
 
-                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                    {isScopedKnowledgeDraft ? (
-                      <>
+                    {item.summary && <div style={{ fontSize: 13 }}>{item.summary}</div>}
+
+                    {snippet && (
+                      <div
+                        data-testid="approval-matched-snippet"
+                        style={{
+                          borderRadius: "var(--radius-sm)",
+                          border: "1px solid var(--status-danger)",
+                          borderLeft: "3px solid var(--status-danger)",
+                          background: "var(--bg-surface)",
+                          overflow: "hidden",
+                        }}
+                      >
+                        <div
+                          style={{
+                            padding: "3px 10px",
+                            background: "var(--status-danger-bg)",
+                            color: "var(--status-danger)",
+                            fontSize: 11,
+                            fontWeight: 600,
+                          }}
+                        >
+                          触发片段 (Matched Snippet)
+                        </div>
+                        <pre
+                          className="mono"
+                          style={{
+                            margin: 0,
+                            padding: "7px 10px",
+                            fontSize: 12,
+                            overflowX: "auto",
+                            whiteSpace: "pre-wrap",
+                            wordBreak: "break-word",
+                            color: "var(--status-danger)",
+                          }}
+                        >
+                          ▶ {snippet}
+                        </pre>
+                      </div>
+                    )}
+
+                    {showSeparateCommand && (
+                      <pre
+                        className="mono"
+                        style={{
+                          margin: 0,
+                          padding: "8px 11px",
+                          borderRadius: "var(--radius-sm)",
+                          background: "var(--bg-surface)",
+                          border: "1px solid var(--border-hairline)",
+                          fontSize: 12,
+                          overflowX: "auto",
+                          maxHeight: 200,
+                          overflowY: "auto",
+                        }}
+                      >
+                        {commandPreview}
+                      </pre>
+                    )}
+
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-primary ui-btn-sm"
+                        disabled={busyId === item.approvalId}
+                        onClick={() => void handleResolveApproval(item.approvalId, item.sessionId, "allow_once")}
+                      >
+                        仅本次允许
+                      </button>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-sm"
+                        disabled={busyId === item.approvalId}
+                        onClick={() => void handleResolveApproval(item.approvalId, item.sessionId, "allow_session")}
+                      >
+                        本会话允许
+                      </button>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-danger ui-btn-sm"
+                        disabled={busyId === item.approvalId}
+                        onClick={() => void handleResolveApproval(item.approvalId, item.sessionId, "reject")}
+                      >
+                        拒绝
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </section>
+          )}
+
+          {/* Section 2: Knowledge Evolution Drafts */}
+          {showDrafts && (
+            <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div style={{ fontSize: 13, fontWeight: 650, display: "flex", alignItems: "center", gap: 7 }}>
+                <Sparkles size={15} color="var(--accent-primary)" />
+                <span>知识自进化提案 ({drafts.length})</span>
+              </div>
+              {drafts.map((draft) => {
+                const sourceBotLabel =
+                  draft.sourceBotName ||
+                  (draft.sourceBotId ? botById.get(draft.sourceBotId)?.name : undefined) ||
+                  draft.sourceBotSlug ||
+                  null;
+                const isScopedKnowledgeDraft =
+                  draft.kind === "skill" || draft.kind === "invariant";
+
+                return (
+                  <div
+                    key={draft.id}
+                    style={{
+                      border: "1px solid var(--border-hairline)",
+                      borderRadius: "var(--radius-md)",
+                      padding: 15,
+                      background: "var(--bg-surface)",
+                      boxShadow: "var(--shadow-xs)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span className="ui-badge ui-badge-accent">{draft.kind}</span>
+                        {sourceBotLabel && (
+                          <span className="ui-badge" title={`来源 Bot：${sourceBotLabel}`}>
+                            <Bot size={11} />
+                            <span>{sourceBotLabel}</span>
+                          </span>
+                        )}
+                        <strong style={{ fontSize: 13.5 }}>{draft.title}</strong>
+                      </div>
+                      <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                        {formatRelativeTime(draft.createdAt)}
+                      </span>
+                    </div>
+
+                    <div
+                      style={{
+                        maxHeight: 240,
+                        overflowY: "auto",
+                        padding: 12,
+                        borderRadius: "var(--radius-md)",
+                        background: "var(--bg-subtle)",
+                        border: "1px solid var(--border-hairline)",
+                      }}
+                    >
+                      <MarkdownRenderer content={draft.contentMd} eventId={`draft_${draft.id}`} theme={theme} />
+                    </div>
+
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      {isScopedKnowledgeDraft ? (
+                        <>
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn-primary ui-btn-sm"
+                            disabled={busyId === draft.id}
+                            onClick={() => void handleReviewDraft(draft.id, true, "bot")}
+                            title={
+                              sourceBotLabel
+                                ? `写入 ${sourceBotLabel} 的私有知识库（不污染其他 Bot）`
+                                : "写入来源 Bot 的私有知识库"
+                            }
+                          >
+                            <CheckCircle2 size={13} />
+                            <span>批准归入该 Bot 私有库</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn-sm"
+                            disabled={busyId === draft.id}
+                            onClick={() => void handleReviewDraft(draft.id, true, "global")}
+                            title="提升为全局知识，注入到全部 Bot"
+                          >
+                            <Globe size={13} />
+                            <span>提升为全局</span>
+                          </button>
+                        </>
+                      ) : (
                         <button
                           type="button"
                           className="ui-btn ui-btn-primary ui-btn-sm"
                           disabled={busyId === draft.id}
-                          onClick={() => void handleReviewDraft(draft.id, true, "bot")}
-                          title={
-                            sourceBotLabel
-                              ? `写入 ${sourceBotLabel} 的私有知识库（不污染其他 Bot）`
-                              : "写入来源 Bot 的私有知识库"
-                          }
+                          onClick={() => void handleReviewDraft(draft.id, true)}
                         >
                           <CheckCircle2 size={13} />
-                          <span>批准归入该 Bot 私有库</span>
+                          <span>批准并提交 Git</span>
                         </button>
-                        <button
-                          type="button"
-                          className="ui-btn ui-btn-sm"
-                          disabled={busyId === draft.id}
-                          onClick={() => void handleReviewDraft(draft.id, true, "global")}
-                          title="提升为全局知识，注入到全部 Bot"
-                        >
-                          <Globe size={13} />
-                          <span>提升为全局</span>
-                        </button>
-                      </>
-                    ) : (
+                      )}
                       <button
                         type="button"
-                        className="ui-btn ui-btn-primary ui-btn-sm"
+                        className="ui-btn ui-btn-danger-ghost ui-btn-sm"
                         disabled={busyId === draft.id}
-                        onClick={() => void handleReviewDraft(draft.id, true)}
+                        onClick={() => void handleReviewDraft(draft.id, false)}
                       >
-                        <CheckCircle2 size={13} />
-                        <span>批准并提交 Git</span>
+                        <XCircle size={13} />
+                        <span>驳回</span>
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-danger ui-btn-sm"
-                      disabled={busyId === draft.id}
-                      onClick={() => void handleReviewDraft(draft.id, false)}
-                    >
-                      <XCircle size={13} />
-                      <span>驳回</span>
-                    </button>
+                    </div>
                   </div>
-                </div>
-              );
-            })}
-          </section>
-        )}
+                );
+              })}
+            </section>
+          )}
 
-        {/* Section 3: Offline Nodes */}
-        {showNodes && (
-          <section style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <div style={{ fontSize: 13, fontWeight: 650, display: "flex", alignItems: "center", gap: 7 }}>
-              <ServerOff size={15} color="var(--status-danger)" />
-              <span>离线节点告警 ({offlineNodes.length})</span>
-            </div>
-            {offlineNodes.map((n) => (
+          {/* Section 3: Offline Nodes */}
+          {showNodes && (
+            <section style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ fontSize: 13, fontWeight: 650, display: "flex", alignItems: "center", gap: 7 }}>
+                <ServerOff size={15} color="var(--status-danger)" />
+                <span>离线节点告警 ({offlineNodes.length})</span>
+              </div>
+              {offlineNodes.map((n) => (
+                <div
+                  key={n.id}
+                  style={{
+                    border: "1px solid var(--border-hairline)",
+                    borderRadius: "var(--radius-md)",
+                    padding: "10px 14px",
+                    background: "var(--bg-surface)",
+                    boxShadow: "var(--shadow-xs)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 600, fontSize: 13 }}>{formatNodeDisplay(n)}</div>
+                    <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                      <span className="mono">{n.id}</span> · {n.arch} · 最后心跳 {formatRelativeTime(n.lastHeartbeat)}
+                    </div>
+                  </div>
+                  <button type="button" className="ui-btn ui-btn-xs" onClick={onOpenNodes}>
+                    查看节点
+                  </button>
+                </div>
+              ))}
+            </section>
+          )}
+
+          {/* Section 4: Recent Failed Jobs with Expand-All + Per-Job & Bulk Dismiss (PR-C-6) */}
+          {showFailed && (
+            <section style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               <div
-                key={n.id}
                 style={{
-                  border: "1px solid var(--border-hairline)",
-                  borderRadius: 10,
-                  padding: "10px 14px",
-                  background: "var(--bg-surface)",
-                  boxShadow: "var(--shadow-xs)",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
                   gap: 10,
+                  flexWrap: "wrap",
                 }}
               >
-                <div>
-                  <div style={{ fontWeight: 600, fontSize: 13 }}>{formatNodeDisplay(n)}</div>
-                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                    <span className="mono">{n.id}</span> · {n.arch} · 最后心跳 {formatRelativeTime(n.lastHeartbeat)}
-                  </div>
-                </div>
-                <button type="button" className="ui-btn ui-btn-xs" onClick={onOpenNodes}>
-                  查看节点
-                </button>
-              </div>
-            ))}
-          </section>
-        )}
-
-        {/* Section 4: Recent Failed Jobs */}
-        {showFailed && (
-          <section style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <div style={{ fontSize: 13, fontWeight: 650, display: "flex", alignItems: "center", gap: 7 }}>
-              <AlertTriangle size={15} color="var(--status-danger)" />
-              <span>近期异常任务 ({failedJobs.length})</span>
-            </div>
-            {failedJobs.slice(0, 8).map((job) => (
-              <div
-                key={job.jobId}
-                style={{
-                  border: "1px solid var(--border-hairline)",
-                  borderRadius: 10,
-                  padding: "10px 14px",
-                  background: "var(--bg-surface)",
-                  boxShadow: "var(--shadow-xs)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 12,
-                }}
-              >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontWeight: 600, fontSize: 13 }}>
-                    {botById.get(job.botId)?.name ?? job.botId} · {job.sessionTitle || job.sessionId}
-                  </div>
-                  <div
-                    style={{
-                      fontSize: 12,
-                      color: "var(--status-danger)",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {job.errorText || "执行异常中断"}
-                  </div>
+                <div style={{ fontSize: 13, fontWeight: 650, display: "flex", alignItems: "center", gap: 7 }}>
+                  <AlertTriangle size={15} color="var(--status-danger)" />
+                  <span>近期异常任务 ({failedJobs.length})</span>
                 </div>
                 <button
                   type="button"
                   className="ui-btn ui-btn-xs"
-                  onClick={() => onOpenSession(job.sessionId)}
+                  disabled={dismissingAllFailed}
+                  onClick={() => void handleDismissAllFailedJobs(failedJobs.map((j) => j.jobId))}
+                  title="将当前全部历史失败记录标记为已读并消除红点计数"
                 >
-                  打开会话
+                  <CheckCheck size={12} />
+                  <span>{dismissingAllFailed ? "处理中..." : "忽略全部失败记录"}</span>
                 </button>
               </div>
-            ))}
-          </section>
-        )}
+
+              {visibleFailedJobs.map((job) => (
+                <div
+                  key={job.jobId}
+                  style={{
+                    border: "1px solid var(--border-hairline)",
+                    borderRadius: "var(--radius-md)",
+                    padding: "10px 14px",
+                    background: "var(--bg-surface)",
+                    boxShadow: "var(--shadow-xs)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: "1 1 260px" }}>
+                    <div style={{ fontWeight: 600, fontSize: 13, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <span>{botById.get(job.botId)?.name ?? job.botId} · {job.sessionTitle || job.sessionId}</span>
+                      <span style={{ fontSize: 11, fontWeight: 400, color: "var(--text-muted)" }}>
+                        {formatRelativeTime(job.finishedAt ?? job.createdAt)}
+                      </span>
+                    </div>
+                    <div
+                      title={job.errorText || "执行异常中断"}
+                      style={{
+                        fontSize: 12,
+                        color: "var(--status-danger)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        marginTop: 2,
+                      }}
+                    >
+                      {job.errorText || "执行异常中断"}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      disabled={busyId === job.jobId || dismissingAllFailed}
+                      onClick={() => void handleDismissFailedJob(job.jobId)}
+                      title="忽略该异常记录并标记已读"
+                    >
+                      <Check size={12} />
+                      <span>忽略 / 确认已读</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-xs"
+                      onClick={() => onOpenSession(job.sessionId)}
+                    >
+                      打开会话
+                    </button>
+                  </div>
+                </div>
+              ))}
+
+              {failedJobs.length > 8 && (
+                <div style={{ display: "flex", justifyContent: "center", paddingTop: 2 }}>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-sm"
+                    onClick={() => setShowAllFailed((v) => !v)}
+                  >
+                    {showAllFailed ? (
+                      <>
+                        <ChevronUp size={13} />
+                        <span>收起（仅显示前 8 条）</span>
+                      </>
+                    ) : (
+                      <>
+                        <ChevronDown size={13} />
+                        <span>展开全部 ({failedJobs.length} 条)</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
+            </section>
+          )}
+        </div>
       </div>
     </div>
   );

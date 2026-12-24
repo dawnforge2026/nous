@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { ArtifactRefSchema, EffortLevelSchema } from "./common.js";
+import {
+  ArtifactRefSchema,
+  EffortLevelSchema,
+  PlanEntrySchema,
+  SessionPlanSourceSchema,
+} from "./common.js";
 
 /**
  * Ephemeral high-frequency streaming deltas (EventBus / WS only — NEVER persisted per-chunk in SQLite).
@@ -9,6 +14,29 @@ export const EphemeralDeltaEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("thinking_delta"), text: z.string() }),
 ]);
 export type EphemeralDeltaEvent = z.infer<typeof EphemeralDeltaEventSchema>;
+
+export const TurnUsageEventSchema = z.object({
+  type: z.literal("usage"),
+  /** Canonical total input tokens (inclusive of cachedTokens). */
+  inputTokens: z.number().int().nonnegative(),
+  /** Optional uncached/incremental input tokens (inputTokens - cachedTokens). */
+  uncachedInputTokens: z.number().int().nonnegative().optional(),
+  cachedTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  /** Optional single-call peak context occupancy tokens within the turn (preferred for rollover ratio). */
+  peakContextTokens: z.number().int().nonnegative().optional(),
+});
+export type TurnUsageEvent = z.infer<typeof TurnUsageEventSchema>;
+
+export const PlanUpdateEventSchema = z.object({
+  type: z.literal("plan_update"),
+  planId: z.string().optional(),
+  entries: z.array(PlanEntrySchema).max(64),
+  markdown: z.string().max(16_384).optional(),
+  removed: z.boolean().optional(),
+  source: SessionPlanSourceSchema.optional(),
+});
+export type PlanUpdateEvent = z.infer<typeof PlanUpdateEventSchema>;
 
 /**
  * Durable canonical turn events (persisted in SQLite `session_events`).
@@ -29,15 +57,8 @@ export const CanonicalTurnEventSchema = z.discriminatedUnion("type", [
     isError: z.boolean(),
     durationMs: z.number().int().nonnegative(),
   }),
-  z.object({
-    type: z.literal("usage"),
-    /** Canonical total input tokens (inclusive of cachedTokens). */
-    inputTokens: z.number().int().nonnegative(),
-    /** Optional uncached/incremental input tokens (inputTokens - cachedTokens). */
-    uncachedInputTokens: z.number().int().nonnegative().optional(),
-    cachedTokens: z.number().int().nonnegative(),
-    outputTokens: z.number().int().nonnegative(),
-  }),
+  TurnUsageEventSchema,
+  PlanUpdateEventSchema,
   z.object({
     type: z.literal("model_switch"),
     fromProvider: z.string(),

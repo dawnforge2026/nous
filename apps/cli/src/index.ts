@@ -601,6 +601,54 @@ export function buildCli(): Command {
         g.json,
       );
     });
+  nodesCmd
+    .command("delete <id>")
+    .description("Delete an offline execution node record (rejects online or in-use nodes unless --force on offline node)")
+    .option("--force", "Force cascade-delete referencing projects/sessions on an offline node", false)
+    .action(async (id: string, opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = opts.force ? "?force=true" : "";
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(id)}${qs}`, { method: "DELETE" }),
+        g.json,
+      );
+    });
+  nodesCmd
+    .command("files-tree")
+    .description("List read-only directory entries inside a repository on a connected node")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--cwd <dir>", "Repository or worktree root inside node allowedRoots")
+    .option("--path <relPath>", "Optional relative subdirectory path", "")
+    .option("--max-entries <n>", "Optional max entries cap")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = new URLSearchParams({ cwd: normalizeRemotePathInput(opts.cwd) });
+      if (opts.path) qs.set("path", String(opts.path));
+      if (opts.maxEntries !== undefined) qs.set("maxEntries", String(Number(opts.maxEntries)));
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/files/tree?${qs.toString()}`),
+        g.json,
+      );
+    });
+  nodesCmd
+    .command("files-content")
+    .description("Read a bounded file preview inside a repository on a connected node")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--cwd <dir>", "Repository or worktree root inside node allowedRoots")
+    .requiredOption("--path <relPath>", "Relative file path inside the repository")
+    .option("--max-bytes <n>", "Optional max bytes cap")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = new URLSearchParams({
+        cwd: normalizeRemotePathInput(opts.cwd),
+        path: String(opts.path),
+      });
+      if (opts.maxBytes !== undefined) qs.set("maxBytes", String(Number(opts.maxBytes)));
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/files/content?${qs.toString()}`),
+        g.json,
+      );
+    });
 
   const botsCmd = program.command("bots").description("Manage bots");
   const splitCsv = (val?: string) =>
@@ -783,6 +831,15 @@ export function buildCli(): Command {
     });
 
   sessCmd
+    .command("get")
+    .description("Inspect a single session including latestPlan, rolledOverTo, and lastTurnContextTokens")
+    .requiredOption("--session <sessionId>")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}`), g.json);
+    });
+
+  sessCmd
     .command("update")
     .description("Update metadata (title, archive, pin, workstream, stage, context-mode) on an existing session")
     .requiredOption("--session <sessionId>")
@@ -792,6 +849,7 @@ export function buildCli(): Command {
     .option("--pin", "Pin session to top")
     .option("--unpin", "Unpin session")
     .option("--workstream <workstreamId>", "Attach session to a workstream ID (or `clear` to detach)")
+    .option("--include-subtree", "When changing --workstream, bind/unbind the entire rootSessionId subtree", false)
     .option("--stage <tag>", "Stage tag within the workstream (or `clear` to unset)")
     .option("--context-mode <mode>", "Workstream context injection mode: standard|minimal")
     .action(async (opts) => {
@@ -804,6 +862,7 @@ export function buildCli(): Command {
       if (opts.unpin) patch.pinned = false;
       if (opts.workstream !== undefined) {
         patch.workstreamId = opts.workstream === "clear" || opts.workstream === "" ? null : opts.workstream;
+        if (opts.includeSubtree) patch.includeSubtree = true;
       }
       if (opts.stage !== undefined) {
         patch.stageTag = opts.stage === "clear" || opts.stage === "" ? null : opts.stage;
@@ -876,6 +935,7 @@ export function buildCli(): Command {
     .requiredOption("--session <sessionId>")
     .option("--limit <n>", "Max events to return")
     .option("--after-seq <n>", "Return events strictly after this seq cursor (for incremental polling)")
+    .option("--before-seq <n>", "Return earlier events strictly before this seq cursor (backwards pagination)")
     .option("--tail <n>", "Return the latest N events in chronological order")
     .option("--include-superseded", "Include post-rollback superseded events")
     .action(async (opts) => {
@@ -883,6 +943,7 @@ export function buildCli(): Command {
       const qs = new URLSearchParams();
       if (opts.tail !== undefined) qs.set("tail", String(opts.tail));
       if (opts.afterSeq !== undefined) qs.set("afterSeq", String(opts.afterSeq));
+      if (opts.beforeSeq !== undefined) qs.set("beforeSeq", String(opts.beforeSeq));
       if (opts.limit !== undefined) qs.set("limit", String(opts.limit));
       else if (opts.tail === undefined) qs.set("limit", "100");
       if (opts.includeSuperseded) qs.set("includeSuperseded", "1");
@@ -942,6 +1003,47 @@ export function buildCli(): Command {
         await hubApi(`/api/v1/sessions/${opts.session}/cancel`, {
           method: "POST",
           body: JSON.stringify({ reason: opts.reason }),
+        }),
+        g.json,
+      );
+    });
+
+  const approvalsCmd = program.command("approvals").description("Inspect pending L2 approval requests");
+  approvalsCmd
+    .command("list")
+    .option("--session <sessionId>", "Filter pending approvals by session ID")
+    .option("--limit <n>", "Maximum approvals to return", "50")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = new URLSearchParams();
+      if (opts.session) qs.set("sessionId", String(opts.session));
+      if (opts.limit !== undefined) qs.set("limit", String(Number(opts.limit)));
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      printOut(await hubApi(`/api/v1/approvals${suffix}`), g.json);
+    });
+
+  const jobsCmd = program.command("jobs").description("Dismiss acknowledged failed/stalled execution jobs");
+  jobsCmd
+    .command("dismiss <jobId>")
+    .description("Dismiss a single failed/stalled job from Needs You")
+    .action(async (jobId: string) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/jobs/${encodeURIComponent(jobId)}/dismiss`, { method: "POST" }),
+        g.json,
+      );
+    });
+  jobsCmd
+    .command("dismiss-failed")
+    .description("Dismiss all (or selected) failed/stalled jobs from Needs You")
+    .option("--ids <csv>", "Optional comma-separated job IDs to dismiss")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const jobIds = splitCsv(opts.ids);
+      printOut(
+        await hubApi("/api/v1/jobs/dismiss-failed", {
+          method: "POST",
+          body: JSON.stringify(jobIds && jobIds.length > 0 ? { jobIds } : {}),
         }),
         g.json,
       );
@@ -1220,13 +1322,17 @@ export function buildCli(): Command {
     .command("create")
     .description("Create a new workstream")
     .requiredOption("--title <title>", "Workstream title")
-    .option("--coordinator <botId>", "Optional coordinator Bot ID (enforces single-writer brief/docs)")
+    .option("--phase <phase>", "Workstream lifecycle phase: planning|in_progress|verifying|ready_to_archive")
+    .option("--coordinator <botId>", "Optional coordinator Bot ID (enforces single-writer briefMd)")
     .option("--brief <md>", "Optional initial shared contract markdown (<= 8 KiB)")
     .option("--brief-file <path>", "Optional local file path to read initial brief markdown")
     .option("--tags <csv>", "Optional comma-separated tags")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const body: Record<string, unknown> = { title: opts.title };
+      if (opts.phase !== undefined) {
+        body.phase = String(opts.phase);
+      }
       if (opts.coordinator !== undefined) {
         body.coordinatorBotId =
           opts.coordinator === "clear" || opts.coordinator === "" ? null : opts.coordinator;
@@ -1256,8 +1362,9 @@ export function buildCli(): Command {
     });
   workstreamsCmd
     .command("update <workstreamId>")
-    .description("Update workstream title, coordinator Bot, shared brief, or tags")
+    .description("Update workstream title, phase, coordinator Bot, shared brief, or tags")
     .option("--title <title>", "New workstream title")
+    .option("--phase <phase>", "Workstream lifecycle phase: planning|in_progress|verifying|ready_to_archive")
     .option("--coordinator <botId>", "Coordinator Bot ID (or `clear` to unset)")
     .option("--brief <md>", "Updated shared contract markdown (<= 8 KiB)")
     .option("--brief-file <path>", "Read updated brief markdown from a local file")
@@ -1266,6 +1373,7 @@ export function buildCli(): Command {
       const g = program.opts<{ hub: string; json: boolean }>();
       const patch: Record<string, unknown> = {};
       if (opts.title !== undefined) patch.title = opts.title;
+      if (opts.phase !== undefined) patch.phase = String(opts.phase);
       if (opts.coordinator !== undefined) {
         patch.coordinatorBotId =
           opts.coordinator === "clear" || opts.coordinator === "" ? null : opts.coordinator;
@@ -1287,6 +1395,23 @@ export function buildCli(): Command {
       );
     });
   workstreamsCmd
+    .command("bind <workstreamId> <sessionId>")
+    .description("Bind an existing session (and optionally its full rootSessionId subtree) to an active workstream")
+    .option("--include-subtree", "Also bind the session's entire delegation/rollover subtree", false)
+    .action(async (workstreamId: string, sessionId: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/workstreams/${encodeURIComponent(workstreamId)}/sessions/bind`, {
+          method: "POST",
+          body: JSON.stringify({
+            sessionId,
+            includeSubtree: Boolean(opts.includeSubtree),
+          }),
+        }),
+        g.json,
+      );
+    });
+  workstreamsCmd
     .command("delete <workstreamId>")
     .description("Delete a workstream record (detaches sessions/worktrees without removing files on disk)")
     .action(async (workstreamId: string) => {
@@ -1298,7 +1423,7 @@ export function buildCli(): Command {
     });
   workstreamsCmd
     .command("search <query>")
-    .description("Search active/archived workstreams (titles, briefs, closure summaries) via FTS5")
+    .description("Search active/archived workstreams (titles, briefs, docs, closure summaries) via FTS5")
     .option("--status <status>", "Filter by active|archived|all")
     .option("--limit <n>", "Max hits to return")
     .action(async (query: string, opts) => {
@@ -1403,6 +1528,20 @@ export function buildCli(): Command {
       );
     });
 
+  workstreamsCmd
+    .command("generate-closure <workstreamId>")
+    .description("Synthesize structured closure summary and candidate reusable Skill drafts for a workstream")
+    .option("--mode <mode>", "deterministic|bot", "deterministic")
+    .action(async (workstreamId: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/workstreams/${encodeURIComponent(workstreamId)}/generate-closure-summary`, {
+          method: "POST",
+          body: JSON.stringify({ mode: opts.mode }),
+        }),
+        g.json,
+      );
+    });
   workstreamsCmd
     .command("archive-preview <workstreamId>")
     .description("Preview closure summary and live Git worktree health before archiving")
@@ -1590,19 +1729,52 @@ export function buildCli(): Command {
   updatesCmd
     .command("latest")
     .option("--force", "Bypass Hub 10-minute manifest cache", false)
+    .option("--endpoint <url>", "Optional custom intranet update manifest URL (http/https)")
     .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();
-      const qs = opts.force ? "?force=1" : "";
-      printOut(await hubApi(`/api/v1/updates/latest${qs}`), g.json);
+      const qs = new URLSearchParams();
+      if (opts.force) qs.set("force", "1");
+      if (opts.endpoint) qs.set("endpoint", String(opts.endpoint));
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      printOut(await hubApi(`/api/v1/updates/latest${suffix}`), g.json);
     });
 
   // ---------- Observatory, Time Machine, Persistent PTY & Remote Browser Commands ----------
 
-  const obsCmd = program.command("observatory").description("Read direct Hub SQLite telemetry and compact cold data");
-  obsCmd.command("status").action(async () => {
-    const g = program.opts<{ hub: string; json: boolean }>();
-    printOut(await hubApi("/api/v1/observatory"), g.json);
-  });
+  const buildObservatoryQuery = (opts: { range?: string; bot?: string }) => {
+    const qs = new URLSearchParams();
+    if (opts.range) qs.set("range", String(opts.range));
+    if (opts.bot) qs.set("botId", String(opts.bot));
+    const encoded = qs.toString();
+    return encoded ? `/api/v1/observatory?${encoded}` : "/api/v1/observatory";
+  };
+
+  const obsCmd = program
+    .command("observatory")
+    .description("Read direct Hub SQLite telemetry and compact cold data")
+    .option("--range <range>", "Time range filter: 24h|7d|30d")
+    .option("--bot <botId>", "Filter telemetry by Bot ID or name")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(await hubApi(buildObservatoryQuery(opts)), g.json);
+    });
+  obsCmd
+    .command("status")
+    .option("--range <range>", "Time range filter: 24h|7d|30d")
+    .option("--bot <botId>", "Filter telemetry by Bot ID or name")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const parentOpts = obsCmd.opts<{ range?: string; bot?: string }>();
+      printOut(
+        await hubApi(
+          buildObservatoryQuery({
+            range: opts.range ?? parentOpts.range,
+            bot: opts.bot ?? parentOpts.bot,
+          }),
+        ),
+        g.json,
+      );
+    });
   obsCmd
     .command("compact")
     .option("--days <days>", "Archive tool outputs older than N days", "30")

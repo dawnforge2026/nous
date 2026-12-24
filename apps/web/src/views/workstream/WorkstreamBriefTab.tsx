@@ -1,7 +1,8 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { Eye, Lock, Pencil, Save, Sparkles } from "lucide-react";
+import { AlertTriangle, Eye, Lock, Pencil, Save, Sparkles } from "lucide-react";
 import {
+  formatByteSize,
   formatRelativeTime,
   hubFetch,
   parseWorkstreamTags,
@@ -10,14 +11,14 @@ import {
   type BotSummary,
   type WorkstreamRecord,
 } from "../../lib/api.js";
-import { MarkdownRenderer } from "../../components/MarkdownRenderer.js";
+import { formatShortcut } from "../../lib/platform.js";
 import {
   briefFieldsFromWorkstream,
-  byteMeterColor,
   isBriefDraftDirty,
   resolveBriefSyncAction,
   type BriefDraftFields,
 } from "./helpers.js";
+import { WorkstreamMarkdownEditor } from "./WorkstreamMarkdownEditor.js";
 
 export interface WorkstreamBriefTabProps {
   hubUrl: string;
@@ -32,6 +33,8 @@ export interface WorkstreamBriefTabProps {
   onWorkstreamSaved: (updated: WorkstreamRecord) => void;
   onBriefDirtyChange?: (dirty: boolean) => void;
 }
+
+const BRIEF_WARN_THRESHOLD = Math.floor(WORKSTREAM_BRIEF_MAX_BYTES * 0.8);
 
 export const WorkstreamBriefTab = memo(function WorkstreamBriefTab({
   hubUrl,
@@ -61,6 +64,8 @@ export const WorkstreamBriefTab = memo(function WorkstreamBriefTab({
 
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
   const briefBytes = useMemo(() => utf8ByteLength(editBriefMd), [editBriefMd]);
+  const isOverLimit = briefBytes > WORKSTREAM_BRIEF_MAX_BYTES;
+  const isNearLimit = !isOverLimit && briefBytes >= BRIEF_WARN_THRESHOLD;
 
   const briefDirty = useMemo(() => {
     if (isArchived) return false;
@@ -134,53 +139,73 @@ export const WorkstreamBriefTab = memo(function WorkstreamBriefTab({
     briefDirty,
   ]);
 
-  async function handleSaveBrief(e?: React.FormEvent) {
-    e?.preventDefault();
-    if (isArchived) return;
-    if (!editTitle.trim()) {
-      toast.error("事项标题不能为空");
-      return;
-    }
-    if (briefBytes > WORKSTREAM_BRIEF_MAX_BYTES) {
-      toast.error(`共享契约超过 ${WORKSTREAM_BRIEF_MAX_BYTES} B 上限，请将长文档移入右侧按需文档`);
-      return;
-    }
-    setSavingBrief(true);
-    try {
-      const res = await hubFetch<{ workstream: WorkstreamRecord }>(
-        hubUrl,
-        `/api/v1/workstreams/${encodeURIComponent(workstream.id)}`,
-        {
-          method: "PATCH",
-          body: JSON.stringify({
-            title: editTitle.trim(),
-            coordinatorBotId: editCoordinatorBotId || null,
-            briefMd: editBriefMd,
-            tags: parseWorkstreamTags(editTagsText),
-          }),
-        },
-      );
-      const savedFields = briefFieldsFromWorkstream(res.workstream);
-      setSyncedBaseline(savedFields);
-      setEditTitle(savedFields.title);
-      setEditCoordinatorBotId(savedFields.coordinatorBotId);
-      setEditTagsText(savedFields.tagsText);
-      setEditBriefMd(savedFields.briefMd);
-      toast.success("已保存事项共享契约与配置");
-      onWorkstreamSaved(res.workstream);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "保存事项契约失败");
-    } finally {
-      setSavingBrief(false);
-    }
-  }
+  const handleSaveBrief = useCallback(
+    async (e?: React.FormEvent) => {
+      e?.preventDefault();
+      if (isArchived || savingBrief) return;
+      if (!editTitle.trim()) {
+        toast.error("需求标题不能为空");
+        return;
+      }
+      if (briefBytes > WORKSTREAM_BRIEF_MAX_BYTES) {
+        toast.error("需求共享背景篇幅超出 8 KB 上限，请将长文档拆分至右侧按需文档");
+        return;
+      }
+      if (!briefDirty) return;
+      setSavingBrief(true);
+      try {
+        const res = await hubFetch<{ workstream: WorkstreamRecord }>(
+          hubUrl,
+          `/api/v1/workstreams/${encodeURIComponent(workstream.id)}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({
+              title: editTitle.trim(),
+              coordinatorBotId: editCoordinatorBotId || null,
+              briefMd: editBriefMd,
+              tags: parseWorkstreamTags(editTagsText),
+            }),
+          },
+        );
+        const savedFields = briefFieldsFromWorkstream(res.workstream);
+        setSyncedBaseline(savedFields);
+        setEditTitle(savedFields.title);
+        setEditCoordinatorBotId(savedFields.coordinatorBotId);
+        setEditTagsText(savedFields.tagsText);
+        setEditBriefMd(savedFields.briefMd);
+        toast.success("已保存需求共享背景与约束");
+        onWorkstreamSaved(res.workstream);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "保存需求背景失败");
+      } finally {
+        setSavingBrief(false);
+      }
+    },
+    [
+      isArchived,
+      savingBrief,
+      editTitle,
+      briefBytes,
+      briefDirty,
+      hubUrl,
+      workstream.id,
+      editCoordinatorBotId,
+      editBriefMd,
+      editTagsText,
+      onWorkstreamSaved,
+    ],
+  );
+
+  const handleShortcutSave = useCallback(() => {
+    void handleSaveBrief();
+  }, [handleSaveBrief]);
 
   return (
     <form
       onSubmit={(e) => void handleSaveBrief(e)}
       style={{
         border: "1px solid var(--border-hairline)",
-        borderRadius: 12,
+        borderRadius: "var(--radius-md, 10px)",
         padding: 16,
         background: "var(--bg-surface)",
         display: "flex",
@@ -192,7 +217,7 @@ export const WorkstreamBriefTab = memo(function WorkstreamBriefTab({
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
           <Sparkles size={15} color="var(--accent-primary)" />
-          <strong style={{ fontSize: 14 }}>共享契约 (brief_md)</strong>
+          <strong style={{ fontSize: 14 }}>需求共享背景与约束</strong>
           {briefDirty && <span className="ui-badge ui-badge-warn">未保存</span>}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -219,11 +244,11 @@ export const WorkstreamBriefTab = memo(function WorkstreamBriefTab({
         </div>
       </div>
 
-      {/* Single-Writer Governance Banner */}
+      {/* Coordination notice */}
       <div
         style={{
           padding: "7px 10px",
-          borderRadius: 8,
+          borderRadius: "var(--radius-sm, 6px)",
           background: editCoordinatorBotId ? "var(--accent-teal-soft)" : "var(--bg-subtle)",
           color: editCoordinatorBotId ? "var(--accent-teal)" : "var(--text-secondary)",
           fontSize: 12,
@@ -236,15 +261,15 @@ export const WorkstreamBriefTab = memo(function WorkstreamBriefTab({
         <Lock size={13} style={{ flexShrink: 0 }} />
         <span>
           {editCoordinatorBotId
-            ? `权威写者：仅主控 Bot（${botById.get(editCoordinatorBotId)?.name ?? editCoordinatorBotId}）或你可编辑`
-            : "未指定主控 Bot：你与任意 L1 可读写 Bot 均可更新此契约与文档（L0 只读 Bot 禁止写入）"}
+            ? `由负责人 Bot（${botById.get(editCoordinatorBotId)?.name ?? editCoordinatorBotId}）或你统一维护；本需求下所有会话将自动同步读取。`
+            : "未指定负责人 Bot：你与参与本需求的可读写 Bot 均可协同维护。"}
         </span>
       </div>
 
       {/* Compact Metadata Controls */}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 170px), 1fr))", gap: 10 }}>
         <div>
-          <label style={{ display: "block", fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>事项标题</label>
+          <label style={{ display: "block", fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>需求标题</label>
           <input
             className="ui-input"
             value={editTitle}
@@ -253,7 +278,7 @@ export const WorkstreamBriefTab = memo(function WorkstreamBriefTab({
           />
         </div>
         <div>
-          <label style={{ display: "block", fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>主控 Bot（单写者）</label>
+          <label style={{ display: "block", fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>负责人 Bot</label>
           <select
             className="ui-select"
             value={editCoordinatorBotId}
@@ -283,73 +308,65 @@ export const WorkstreamBriefTab = memo(function WorkstreamBriefTab({
         />
       </div>
 
-      {/* Brief Editor / Preview */}
+      {/* CodeMirror Markdown Editor / Preview */}
       <div>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 5 }}>
-          <label style={{ fontSize: 11.5, fontWeight: 600 }}>契约正文（每轮自动注入活跃会话）</label>
-          <span
-            className="mono"
-            style={{
-              fontSize: 11.5,
-              fontWeight: 600,
-              color: byteMeterColor(briefBytes, WORKSTREAM_BRIEF_MAX_BYTES),
-            }}
-          >
-            {briefBytes} / {WORKSTREAM_BRIEF_MAX_BYTES} B
-          </span>
-        </div>
-        {/* Live UTF-8 capacity meter */}
-        <div
-          style={{
-            height: 4,
-            borderRadius: 999,
-            background: "var(--bg-subtle)",
-            overflow: "hidden",
-            marginBottom: 8,
-          }}
-        >
-          <div
-            style={{
-              height: "100%",
-              width: `${Math.min(100, Math.round((briefBytes / WORKSTREAM_BRIEF_MAX_BYTES) * 100))}%`,
-              background: byteMeterColor(briefBytes, WORKSTREAM_BRIEF_MAX_BYTES),
-              transition: "width 120ms ease",
-            }}
-          />
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 6 }}>
+          <label style={{ fontSize: 11.5, fontWeight: 600 }}>背景与约束正文（每轮自动同步给活跃会话）</label>
+          {!isArchived && (
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              {formatShortcut("S")} 保存
+            </span>
+          )}
         </div>
 
-        {briefPreviewMode ? (
+        <WorkstreamMarkdownEditor
+          value={editBriefMd}
+          onChange={setEditBriefMd}
+          theme={theme}
+          readOnly={isArchived}
+          previewMode={briefPreviewMode}
+          onPreviewModeChange={setBriefPreviewMode}
+          height={290}
+          minPreviewHeight={240}
+          maxPreviewHeight={460}
+          previewEventId={`ws_brief_${workstream.id}`}
+          previewEmptyText="暂无需求共享背景与约束内容。"
+          placeholder="记录本需求的背景目标、核心接口约定与非目标边界（较长方案可拆分至右侧按需文档）..."
+          onSave={handleShortcutSave}
+        />
+
+        {isNearLimit && (
           <div
             style={{
-              minHeight: 240,
-              maxHeight: 460,
-              overflowY: "auto",
-              padding: 12,
-              borderRadius: 9,
-              border: "1px solid var(--border-hairline)",
-              background: "var(--bg-subtle)",
+              display: "flex",
+              alignItems: "center",
+              gap: 5,
+              fontSize: 11.5,
+              color: "var(--status-warn)",
+              marginTop: 6,
             }}
           >
-            {editBriefMd.trim() ? (
-              <MarkdownRenderer content={editBriefMd} eventId={`ws_brief_${workstream.id}`} theme={theme} />
-            ) : (
-              <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>暂无共享契约内容。</div>
-            )}
+            <AlertTriangle size={12} style={{ flexShrink: 0 }} />
+            <span>
+              篇幅接近 8 KB 建议上限（当前 {formatByteSize(briefBytes)}），较长资料建议放入右侧按需文档。
+            </span>
           </div>
-        ) : (
-          <textarea
-            className="ui-textarea mono"
-            rows={12}
-            disabled={isArchived}
-            value={editBriefMd}
-            onChange={(e) => setEditBriefMd(e.target.value)}
-            placeholder="记录本事项的单一事实目标、关键接口契约与非目标边界（硬上限 8 KB，长文档请放右侧按需文档）..."
-            style={{ fontSize: 12.5, lineHeight: 1.55, resize: "vertical" }}
-          />
         )}
-        {briefBytes > WORKSTREAM_BRIEF_MAX_BYTES && (
-          <div style={{ fontSize: 11.5, color: "var(--status-danger)", marginTop: 4 }}>
-            已超出 8192 B 上限（超出 {briefBytes - WORKSTREAM_BRIEF_MAX_BYTES} B），请精简或拆分至按需文档。
+        {isOverLimit && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 5,
+              fontSize: 11.5,
+              color: "var(--status-danger)",
+              marginTop: 6,
+            }}
+          >
+            <AlertTriangle size={12} style={{ flexShrink: 0 }} />
+            <span>
+              已超出 8 KB 上限（当前 {formatByteSize(briefBytes)}），请精简或将详细方案移入右侧按需文档。
+            </span>
           </div>
         )}
       </div>
@@ -362,13 +379,15 @@ export const WorkstreamBriefTab = memo(function WorkstreamBriefTab({
           <button
             type="submit"
             className="ui-btn ui-btn-primary ui-btn-sm"
-            disabled={savingBrief || briefBytes > WORKSTREAM_BRIEF_MAX_BYTES || !briefDirty}
+            disabled={savingBrief || isOverLimit || !briefDirty}
+            title={`保存需求共享背景 (${formatShortcut("S")})`}
           >
             <Save size={13} />
-            <span>{savingBrief ? "保存中..." : "保存契约"}</span>
+            <span>{savingBrief ? "保存中..." : "保存背景与约束"}</span>
           </button>
         )}
       </div>
     </form>
   );
 });
+

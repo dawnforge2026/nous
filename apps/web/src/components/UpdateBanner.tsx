@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ArrowUpCircle, ExternalLink, Loader2, X } from "lucide-react";
-import { hubFetch, type LatestUpdateFeedResponse } from "../lib/api.js";
+import { fetchLatestUpdate } from "../lib/api.js";
+import { macDragRegionProps } from "../lib/platform.js";
 import {
-  checkCustomUpdater,
-  installPendingUpdate,
+  checkDesktopUpdate,
+  getConfiguredUpdaterEndpoint,
+  installDesktopUpdate,
   isTauriDesktop,
   openExternalUrl,
   relaunchDesktopApp,
@@ -12,14 +14,14 @@ import {
   subscribeNativeUpdateProgress,
 } from "../lib/tauri-bridge.js";
 
-export const WEB_APP_VERSION = "0.7.1";
+export const WEB_APP_VERSION = "0.7.2";
 export const RELEASES_REPO = "dawnforge2026/nous";
 const GITHUB_RELEASES_URL = `https://github.com/${RELEASES_REPO}/releases/latest`;
 
 function formatChineseUpdateError(err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err ?? "");
   if (/\b404\b|not found|valid release json|status code 404|private/i.test(msg)) {
-    return "未找到发布清单（仓库私有或未发布版本），可配置 NOUS_UPDATER_ENDPOINT 内网镜像。";
+    return "未找到发布清单（仓库私有或未发布版本），可在「设置」中配置内网更新源地址。";
   }
   if (/timeout|timed out|abort/i.test(msg)) {
     return "检查更新超时，请检查网络或代理设置后重试。";
@@ -112,19 +114,6 @@ export function scheduleStartupUpdateCheck(opts: {
   return () => clearTimer(timer);
 }
 
-function resolveConfiguredUpdaterEndpoint(propEndpoint?: string | null): string | null {
-  if (propEndpoint?.trim()) return propEndpoint.trim();
-  if (typeof window !== "undefined") {
-    try {
-      const saved = window.localStorage.getItem("nous.updaterEndpoint")?.trim();
-      if (saved) return saved;
-    } catch {
-      // Ignore storage restrictions
-    }
-  }
-  return null;
-}
-
 export function UpdateBanner({
   checkRequestTick,
   hubUrl,
@@ -177,12 +166,13 @@ export function UpdateBanner({
         }
       };
 
-      const customEndpoint = resolveConfiguredUpdaterEndpoint(updaterEndpoint);
+      // LocalStorage user override (`nous.updaterEndpoint`) takes precedence if prop is empty/null
+      const customEndpoint = getConfiguredUpdaterEndpoint(updaterEndpoint);
 
       try {
         if (isTauriDesktop()) {
           // Unified Tauri updater path supporting default endpoint AND custom intranet mirror + 10s timeout
-          const info = await checkCustomUpdater(customEndpoint, 10_000);
+          const info = await checkDesktopUpdate(customEndpoint, 10_000);
           if (checkEpochRef.current !== myEpoch) return;
           dismissLoadingToast();
           if (info && info.version && isNewerSemver(info.version, currentVersion)) {
@@ -203,8 +193,8 @@ export function UpdateBanner({
           return;
         }
 
-        // Web Console path: ALWAYS go through Hub `/api/v1/updates/latest` (or explicit custom mirror),
-        // NEVER hit rate-limited `api.github.com` directly from browser!
+        // Web Console path: ALWAYS proxy through Hub `/api/v1/updates/latest` (passing optional custom endpoint)
+        // to avoid browser CORS & GitHub rate limits, and handle graceful 200 `{ available: false, checkFailed: true }`!
         const controller = new AbortController();
         abortControllerRef.current = controller;
         const timer = window.setTimeout(() => controller.abort(), 10_000);
@@ -212,8 +202,20 @@ export function UpdateBanner({
           let latestRaw = "";
           let notes: string | undefined;
           let releaseUrl = GITHUB_RELEASES_URL;
+          let checkFailed = false;
+          let explicitlyUnavailable = false;
 
-          if (customEndpoint) {
+          if (hubUrl) {
+            const data = await fetchLatestUpdate(hubUrl, customEndpoint, {
+              force: manual,
+              signal: controller.signal,
+            });
+            checkFailed = Boolean(data.checkFailed);
+            explicitlyUnavailable = data.available === false;
+            latestRaw = (data.latestVersion ?? data.version ?? "").trim();
+            notes = data.notes;
+            releaseUrl = data.releaseUrl ?? customEndpoint ?? GITHUB_RELEASES_URL;
+          } else if (customEndpoint) {
             const resp = await fetch(customEndpoint, {
               headers: { accept: "application/json" },
               signal: controller.signal,
@@ -223,22 +225,17 @@ export function UpdateBanner({
             }
             const data = (await resp.json()) as {
               version?: string;
+              latestVersion?: string | null;
+              available?: boolean;
+              checkFailed?: boolean;
               notes?: string;
               releaseUrl?: string;
             };
-            latestRaw = data.version ?? "";
+            checkFailed = Boolean(data.checkFailed);
+            explicitlyUnavailable = data.available === false;
+            latestRaw = (data.latestVersion ?? data.version ?? "").trim();
             notes = data.notes;
             releaseUrl = data.releaseUrl ?? customEndpoint;
-          } else if (hubUrl) {
-            const query = manual ? "?force=1" : "";
-            const data = await hubFetch<LatestUpdateFeedResponse>(
-              hubUrl,
-              `/api/v1/updates/latest${query}`,
-              { signal: controller.signal },
-            );
-            latestRaw = data.version ?? "";
-            notes = data.notes;
-            releaseUrl = data.releaseUrl ?? GITHUB_RELEASES_URL;
           } else {
             if (manual) {
               dismissLoadingToast();
@@ -250,7 +247,17 @@ export function UpdateBanner({
           if (checkEpochRef.current !== myEpoch) return;
           dismissLoadingToast();
 
-          if (latestRaw && isNewerSemver(latestRaw, currentVersion)) {
+          if (checkFailed) {
+            setUpdateInfo(null);
+            setPhase("idle");
+            // Never emit noisy error toasts on automatic startup check when offline/intranet-only (PR-A-P2 #3)
+            if (manual) {
+              toast.info("更新源暂时不可达（离线或受限内网），可在「设置」中配置内网更新源地址。");
+            }
+            return;
+          }
+
+          if (!explicitlyUnavailable && latestRaw && isNewerSemver(latestRaw, currentVersion)) {
             setUpdateInfo({
               version: latestRaw.replace(/^v/i, ""),
               notes: notes?.split("\n").find((l) => l.trim().length > 0),
@@ -334,8 +341,9 @@ export function UpdateBanner({
     if (!updateInfo?.canNativeInstall) return;
     setProgressPct(0);
     setPhase("downloading");
+    const customEndpoint = getConfiguredUpdaterEndpoint(updaterEndpoint);
     try {
-      const installed = await installPendingUpdate();
+      const installed = await installDesktopUpdate(customEndpoint);
       if (!installed) {
         throw new Error("未找到可安装的更新包，请重新检查更新");
       }
@@ -359,7 +367,7 @@ export function UpdateBanner({
     <div
       id="update-banner"
       role="status"
-      data-tauri-drag-region={leftInset > 0 ? "" : undefined}
+      {...macDragRegionProps(leftInset > 0)}
       style={{
         display: "flex",
         alignItems: "center",
@@ -371,7 +379,7 @@ export function UpdateBanner({
         paddingLeft: Math.max(16, leftInset),
         borderBottom: "1px solid var(--border-hairline)",
         background: "var(--accent-soft)",
-        fontSize: 12.5,
+        fontSize: 12,
         flexShrink: 0,
       }}
     >

@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -21,6 +21,9 @@ CREATE TABLE IF NOT EXISTS nodes (
   capabilities    TEXT NOT NULL DEFAULT '{}',
   allowed_roots   TEXT NOT NULL DEFAULT '[]',
   last_heartbeat  INTEGER NOT NULL,
+  cpu_load_pct    REAL,
+  memory_used_mb  REAL,
+  agent_version   TEXT,
   meta_json       TEXT NOT NULL DEFAULT '{}'
 );
 
@@ -43,41 +46,44 @@ CREATE TABLE IF NOT EXISTS bots (
 
 -- 3. 会话主表
 CREATE TABLE IF NOT EXISTS sessions (
-  id                      TEXT PRIMARY KEY,
-  bot_id                  TEXT NOT NULL REFERENCES bots(id),
-  node_id                 TEXT NOT NULL REFERENCES nodes(id),
-  parent_session_id       TEXT,
-  root_session_id         TEXT NOT NULL,
-  delegation_depth        INTEGER NOT NULL DEFAULT 0,
-  entity_key              TEXT,
-  title                   TEXT,
-  source                  TEXT,
-  project_id              TEXT,
-  workstream_id           TEXT,
-  stage_tag               TEXT,
-  context_mode            TEXT NOT NULL DEFAULT 'standard' CHECK(context_mode IN ('standard', 'minimal')),
-  worktree_id             TEXT,
-  worktree_path           TEXT,
-  branch_name             TEXT,
-  provider                TEXT NOT NULL,
-  model                   TEXT NOT NULL,
-  effort                  TEXT NOT NULL,
-  context_window_tokens   INTEGER NOT NULL DEFAULT 200000,
-  last_turn_input_tokens  INTEGER NOT NULL DEFAULT 0,
-  native_session_ref      TEXT,
-  generation              INTEGER NOT NULL DEFAULT 1,
-  status                  TEXT NOT NULL DEFAULT 'idle'
+  id                       TEXT PRIMARY KEY,
+  bot_id                   TEXT NOT NULL REFERENCES bots(id),
+  node_id                  TEXT NOT NULL REFERENCES nodes(id),
+  parent_session_id        TEXT,
+  root_session_id          TEXT NOT NULL,
+  delegation_depth         INTEGER NOT NULL DEFAULT 0,
+  entity_key               TEXT,
+  title                    TEXT,
+  source                   TEXT,
+  project_id               TEXT,
+  workstream_id            TEXT,
+  stage_tag                TEXT,
+  context_mode             TEXT NOT NULL DEFAULT 'standard' CHECK(context_mode IN ('standard', 'minimal')),
+  worktree_id              TEXT,
+  worktree_path            TEXT,
+  branch_name              TEXT,
+  provider                 TEXT NOT NULL,
+  model                    TEXT NOT NULL,
+  effort                   TEXT NOT NULL,
+  context_window_tokens    INTEGER NOT NULL DEFAULT 200000,
+  last_turn_input_tokens   INTEGER NOT NULL DEFAULT 0,
+  last_turn_context_tokens INTEGER,
+  native_session_ref       TEXT,
+  generation               INTEGER NOT NULL DEFAULT 1,
+  status                   TEXT NOT NULL DEFAULT 'idle'
     CHECK(status IN ('idle', 'running', 'awaiting_approval', 'checkpointing', 'paused', 'interrupted_unknown', 'closed')),
-  turn_count              INTEGER NOT NULL DEFAULT 0,
-  step_count              INTEGER NOT NULL DEFAULT 0,
-  total_input_tokens      INTEGER NOT NULL DEFAULT 0,
-  total_cached_tokens     INTEGER NOT NULL DEFAULT 0,
-  total_output_tokens     INTEGER NOT NULL DEFAULT 0,
-  continuity_brief        TEXT,
-  archived                INTEGER NOT NULL DEFAULT 0,
-  pinned                  INTEGER NOT NULL DEFAULT 0,
-  created_at              INTEGER NOT NULL,
-  updated_at              INTEGER NOT NULL
+  turn_count               INTEGER NOT NULL DEFAULT 0,
+  step_count               INTEGER NOT NULL DEFAULT 0,
+  total_input_tokens       INTEGER NOT NULL DEFAULT 0,
+  total_cached_tokens      INTEGER NOT NULL DEFAULT 0,
+  total_output_tokens      INTEGER NOT NULL DEFAULT 0,
+  continuity_brief         TEXT,
+  rolled_over_to           TEXT,
+  latest_plan_json         TEXT,
+  archived                 INTEGER NOT NULL DEFAULT 0,
+  pinned                   INTEGER NOT NULL DEFAULT 0,
+  created_at               INTEGER NOT NULL,
+  updated_at               INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_root ON sessions(root_session_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
@@ -142,6 +148,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   state            TEXT NOT NULL CHECK(state IN ('queued', 'running', 'waiting_approval', 'checkpointing', 'succeeded', 'failed', 'cancelled', 'stalled', 'interrupted_unknown')),
   last_activity_at INTEGER NOT NULL,
   error_text       TEXT,
+  dismissed_at     INTEGER,
   created_at       INTEGER NOT NULL,
   finished_at      INTEGER
 );
@@ -255,6 +262,7 @@ CREATE TABLE IF NOT EXISTS workstreams (
   id                 TEXT PRIMARY KEY,
   title              TEXT NOT NULL,
   status             TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'archived')),
+  phase              TEXT NOT NULL DEFAULT 'in_progress' CHECK(phase IN ('planning', 'in_progress', 'verifying', 'ready_to_archive')),
   coordinator_bot_id TEXT,
   brief_md           TEXT NOT NULL DEFAULT '',
   closure_summary    TEXT,
@@ -299,6 +307,16 @@ CREATE TABLE IF NOT EXISTS delegation_batches (
   updated_at         INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_delegation_batches_parent ON delegation_batches(parent_session_id, status);
+
+-- 20. Workstream 按需文档全文检索虚拟表（trigram 支持中英文与代码标识符检索）
+CREATE VIRTUAL TABLE IF NOT EXISTS workstream_docs_fts USING fts5(
+  doc_id UNINDEXED,
+  workstream_id UNINDEXED,
+  slug,
+  title,
+  content_md,
+  tokenize = 'trigram'
+);
 `;
 
 export class CoreDatabase {
@@ -316,12 +334,25 @@ export class CoreDatabase {
       this.db.exec("PRAGMA synchronous = NORMAL;");
     }
     this.db.exec(CORE_SCHEMA_SQL);
-    // Idempotent schema migrations for pre-v0.7.0 databases
+    // Idempotent schema migrations for pre-v0.7.2 databases
+    const nodeCols = this.db.prepare("PRAGMA table_info(nodes)").all() as Array<{ name: string }>;
+    if (!nodeCols.some((c) => c.name === "cpu_load_pct")) {
+      this.db.exec("ALTER TABLE nodes ADD COLUMN cpu_load_pct REAL;");
+    }
+    if (!nodeCols.some((c) => c.name === "memory_used_mb")) {
+      this.db.exec("ALTER TABLE nodes ADD COLUMN memory_used_mb REAL;");
+    }
+    if (!nodeCols.some((c) => c.name === "agent_version")) {
+      this.db.exec("ALTER TABLE nodes ADD COLUMN agent_version TEXT;");
+    }
     const jobCols = this.db.prepare("PRAGMA table_info(jobs)").all() as Array<{ name: string }>;
     if (!jobCols.some((c) => c.name === "permission_level")) {
       this.db.exec(
         "ALTER TABLE jobs ADD COLUMN permission_level TEXT NOT NULL DEFAULT 'L1' CHECK(permission_level IN ('L0', 'L1', 'L2'));",
       );
+    }
+    if (!jobCols.some((c) => c.name === "dismissed_at")) {
+      this.db.exec("ALTER TABLE jobs ADD COLUMN dismissed_at INTEGER;");
     }
     const sessionCols = this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
     if (!sessionCols.some((c) => c.name === "title")) {
@@ -350,6 +381,15 @@ export class CoreDatabase {
     if (!sessionCols.some((c) => c.name === "branch_name")) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN branch_name TEXT;");
     }
+    if (!sessionCols.some((c) => c.name === "last_turn_context_tokens")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN last_turn_context_tokens INTEGER;");
+    }
+    if (!sessionCols.some((c) => c.name === "rolled_over_to")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN rolled_over_to TEXT;");
+    }
+    if (!sessionCols.some((c) => c.name === "latest_plan_json")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN latest_plan_json TEXT;");
+    }
     if (!sessionCols.some((c) => c.name === "archived")) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;");
     }
@@ -375,10 +415,84 @@ export class CoreDatabase {
     if (!cronCols.some((c) => c.name === "timezone")) {
       this.db.exec("ALTER TABLE cron_jobs ADD COLUMN timezone TEXT;");
     }
-    // Create indexes on migrated columns AFTER ALTER TABLE checks so pre-v7 DBs upgrade cleanly
+    const workstreamCols = this.db.prepare("PRAGMA table_info(workstreams)").all() as Array<{ name: string }>;
+    if (!workstreamCols.some((c) => c.name === "phase")) {
+      this.db.exec(
+        "ALTER TABLE workstreams ADD COLUMN phase TEXT NOT NULL DEFAULT 'in_progress' CHECK(phase IN ('planning', 'in_progress', 'verifying', 'ready_to_archive'));",
+      );
+    }
+    const wsDocCols = this.db.prepare("PRAGMA table_info(workstream_docs)").all() as Array<{ name: string }>;
+    if (!wsDocCols.some((c) => c.name === "author_bot_id")) {
+      this.db.exec("ALTER TABLE workstream_docs ADD COLUMN author_bot_id TEXT;");
+    }
+    // Create indexes on migrated columns AFTER ALTER TABLE checks so pre-v8 DBs upgrade cleanly
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_workstream ON sessions(workstream_id);");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_rolled_over_to ON sessions(rolled_over_to);");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_worktrees_workstream ON worktrees(workstream_id);");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_pending_child_reports_batch ON pending_child_reports(batch_id);");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_state_dismissed ON jobs(state, dismissed_at);");
+
+    // Idempotent v8 backfill #1: populate sessions.rolled_over_to from historical session_rolled_over events
+    const rolloverEvents = this.db
+      .prepare(
+        `SELECT e.session_id, e.payload_json
+         FROM session_events e
+         JOIN sessions s ON s.id = e.session_id
+         WHERE e.kind = 'session_rolled_over' AND s.rolled_over_to IS NULL
+         ORDER BY e.seq ASC`,
+      )
+      .all() as Array<{ session_id: string; payload_json: string }>;
+    if (rolloverEvents.length > 0) {
+      const successorBySession = new Map<string, string>();
+      for (const ev of rolloverEvents) {
+        try {
+          const parsed = JSON.parse(ev.payload_json) as { successorSessionId?: unknown };
+          if (typeof parsed.successorSessionId === "string" && parsed.successorSessionId.trim().length > 0) {
+            successorBySession.set(ev.session_id, parsed.successorSessionId.trim());
+          }
+        } catch {
+          // skip malformed legacy payload
+        }
+      }
+      if (successorBySession.size > 0) {
+        this.transaction(() => {
+          const stmt = this.db.prepare(
+            "UPDATE sessions SET rolled_over_to = ? WHERE id = ? AND rolled_over_to IS NULL",
+          );
+          for (const [sessionId, successorId] of successorBySession) {
+            stmt.run(successorId, sessionId);
+          }
+        });
+      }
+    }
+
+    // Idempotent v8 backfill #2: index existing workstream_docs into workstream_docs_fts
+    const unindexedDocs = this.db
+      .prepare(
+        `SELECT d.id, d.workstream_id, d.slug, d.title, d.content_md
+         FROM workstream_docs d
+         WHERE NOT EXISTS (
+           SELECT 1 FROM workstream_docs_fts f WHERE f.doc_id = d.id
+         )`,
+      )
+      .all() as Array<{
+      id: string;
+      workstream_id: string;
+      slug: string;
+      title: string;
+      content_md: string;
+    }>;
+    if (unindexedDocs.length > 0) {
+      this.transaction(() => {
+        const insDocFts = this.db.prepare(
+          "INSERT INTO workstream_docs_fts (doc_id, workstream_id, slug, title, content_md) VALUES (?, ?, ?, ?, ?)",
+        );
+        for (const doc of unindexedDocs) {
+          insDocFts.run(doc.id, doc.workstream_id, doc.slug, doc.title, doc.content_md);
+        }
+      });
+    }
+
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")
       .run(String(SCHEMA_VERSION));
