@@ -101,7 +101,7 @@ import { validateBrowserUploadFiles } from "./browser-upload-guard.js";
 import { loadOrCreateNodeIdentity, signNodeChallenge, type NodeIdentity } from "./identity.js";
 
 /** Current NodeAgent package/runtime version reported on `node.register` and `node.heartbeat`. */
-export const NODE_AGENT_VERSION = "0.7.2";
+export const NODE_AGENT_VERSION = "0.7.3";
 
 export interface NodeSandboxAllowlistOptions {
   allowedDomains?: string[];

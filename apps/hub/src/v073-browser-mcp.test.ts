@@ -1196,4 +1196,111 @@ describe("v0.7.3 Shared Security Infra + Part B4 Browser MCP, Lease Registry & R
     expect(adoptedAct.isError).toBe(false);
     expect((adoptedAct.data as { output: string }).output).toBe("adopted-ok");
   });
+
+  it("maps agent-browser selector failures, browser timeouts, and generic NodeRpcError to structured 422/504/502 responses instead of 500", async () => {
+    const dir = makeDir("nous-v073-browser-err-map");
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      artifactDir: join(dir, "artifacts"),
+      knowledgeDir: join(dir, "knowledge"),
+    });
+    const info = await hub.start();
+    cleanups.push(() => hub.stop());
+
+    const fakeToken = ["ghp", "1234567890abcdef"].join("_");
+
+    await connectMockNode({
+      wsUrl: info.wsNodeUrl,
+      nodeId: "node-br-err",
+      allowedRoots: [dir],
+      onRpc: (method, params) => {
+        if (method === "browser.action") {
+          const target = String(params.target ?? "");
+          if (target === "#missing-box") {
+            throw new Error(
+              `agent-browser failed (1): Element not found: #missing-box (Authorization: Bearer ${fakeToken})`,
+            );
+          }
+          if (target === "#slow-wait") {
+            throw new Error("agent-browser command timed out after 30000ms");
+          }
+          if (target === "#pw-timeout") {
+            throw new Error(
+              "agent-browser failed (1): Timeout 10000ms exceeded waiting for selector #pw-timeout",
+            );
+          }
+          if (target === "#missing-bin") {
+            throw new Error(
+              "agent-browser binary not found. Install agent-browser@0.45.1 or run `nous doctor`.",
+            );
+          }
+          if (target === "#daemon-crash") {
+            throw new Error("Unexpected browser daemon crash");
+          }
+        }
+        return { ok: true };
+      },
+    });
+
+    const headers = {
+      authorization: `Bearer ${hub.apiToken}`,
+      "content-type": "application/json",
+    };
+
+    // 1. Missing CSS selector -> 422 BROWSER_ACTION_FAILED with actionable reason and redacted secrets
+    const missingRes = await fetch(`${info.baseUrl}/api/v1/nodes/node-br-err/browser/action`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ leaseId: "lease_err_1", action: "click", target: "#missing-box" }),
+    });
+    expect(missingRes.status).toBe(422);
+    const missingBody = (await missingRes.json()) as { error: string; message: string };
+    expect(missingBody.error).toBe("BROWSER_ACTION_FAILED");
+    expect(missingBody.message).toContain("Element not found: #missing-box");
+    expect(missingBody.message).not.toContain(fakeToken);
+
+    // 2. CLI command timeout -> 504 BROWSER_TIMEOUT
+    const cliTimeoutRes = await fetch(`${info.baseUrl}/api/v1/nodes/node-br-err/browser/action`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ leaseId: "lease_err_1", action: "wait", target: "#slow-wait" }),
+    });
+    expect(cliTimeoutRes.status).toBe(504);
+    const cliTimeoutBody = (await cliTimeoutRes.json()) as { error: string; message: string };
+    expect(cliTimeoutBody.error).toBe("BROWSER_TIMEOUT");
+    expect(cliTimeoutBody.message).toContain("timed out after 30000ms");
+
+    // 3. Playwright wait timeout inside `agent-browser failed (1): Timeout ...` -> 504 BROWSER_TIMEOUT (not 422)
+    const pwTimeoutRes = await fetch(`${info.baseUrl}/api/v1/nodes/node-br-err/browser/action`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ leaseId: "lease_err_1", action: "wait", target: "#pw-timeout" }),
+    });
+    expect(pwTimeoutRes.status).toBe(504);
+    const pwTimeoutBody = (await pwTimeoutRes.json()) as { error: string; message: string };
+    expect(pwTimeoutBody.error).toBe("BROWSER_TIMEOUT");
+    expect(pwTimeoutBody.message).toContain("Timeout 10000ms exceeded");
+
+    // 4. Missing binary / environment failure -> 502 BROWSER_RPC_FAILED
+    const binRes = await fetch(`${info.baseUrl}/api/v1/nodes/node-br-err/browser/action`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ leaseId: "lease_err_1", action: "click", target: "#missing-bin" }),
+    });
+    expect(binRes.status).toBe(502);
+    const binBody = (await binRes.json()) as { error: string; message: string };
+    expect(binBody.error).toBe("BROWSER_RPC_FAILED");
+    expect(binBody.message).toContain("agent-browser binary not found");
+
+    // 5. Generic NodeRpcError -> 502 BROWSER_RPC_FAILED (never 500 INTERNAL_ERROR)
+    const rpcRes = await fetch(`${info.baseUrl}/api/v1/nodes/node-br-err/browser/action`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ leaseId: "lease_err_1", action: "click", target: "#daemon-crash" }),
+    });
+    expect(rpcRes.status).toBe(502);
+    const rpcBody = (await rpcRes.json()) as { error: string; message: string };
+    expect(rpcBody.error).toBe("BROWSER_RPC_FAILED");
+    expect(rpcBody.message).toContain("Unexpected browser daemon crash");
+  });
 });

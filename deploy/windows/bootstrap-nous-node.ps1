@@ -26,6 +26,69 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+function Get-FnmPersistentNodeCandidates {
+  $fnmCandidateRoots = @()
+  if (-not [string]::IsNullOrWhiteSpace($env:FNM_DIR)) {
+    $fnmCandidateRoots += $env:FNM_DIR.Trim()
+  }
+  if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
+    $fnmCandidateRoots += (Join-Path $env:APPDATA 'fnm')
+  }
+  if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    $fnmCandidateRoots += (Join-Path $env:LOCALAPPDATA 'fnm')
+  }
+
+  $seenRoots = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+  $fnmRoots = @()
+  foreach ($root in $fnmCandidateRoots) {
+    $normalized = $root.TrimEnd('\', '/')
+    if (-not [string]::IsNullOrWhiteSpace($normalized) -and $seenRoots.Add($normalized)) {
+      $fnmRoots += $normalized
+    }
+  }
+
+  $supported = @()
+  $older = @()
+  foreach ($fnmRoot in $fnmRoots) {
+    $fnmVersionsDir = Join-Path $fnmRoot 'node-versions'
+    if (-not (Test-Path -LiteralPath $fnmVersionsDir)) {
+      continue
+    }
+
+    $parsedVersions = @(
+      Get-ChildItem -LiteralPath $fnmVersionsDir -Directory -Filter 'v*' -ErrorAction SilentlyContinue |
+        ForEach-Object {
+          if ($_.Name -match '^v(\d+)\.(\d+)\.(\d+)(?:-(.+))?$') {
+            [pscustomobject]@{
+              Major       = [int]$Matches[1]
+              Minor       = [int]$Matches[2]
+              Patch       = [int]$Matches[3]
+              IsStable    = [string]::IsNullOrEmpty($Matches[4])
+              IsSupported = ([int]$Matches[1] -gt 22) -or ([int]$Matches[1] -eq 22 -and [int]$Matches[2] -ge 12)
+              NodePath    = (Join-Path $_.FullName 'installation\node.exe')
+            }
+          }
+        } |
+        Sort-Object -Property @(
+          @{ Expression = { $_.Major }; Descending = $true },
+          @{ Expression = { $_.Minor }; Descending = $true },
+          @{ Expression = { $_.Patch }; Descending = $true },
+          @{ Expression = { $_.IsStable }; Descending = $true }
+        )
+    )
+
+    foreach ($ver in $parsedVersions) {
+      if ($ver.IsSupported) {
+        $supported += $ver.NodePath
+      } else {
+        $older += $ver.NodePath
+      }
+    }
+  }
+
+  return @($supported + $older)
+}
+
 function Resolve-PersistentNodeExe {
   param([string]$RequestedPath)
 
@@ -37,29 +100,33 @@ function Resolve-PersistentNodeExe {
     return $resolved
   }
 
+  $detectedFnmShim = $false
   $cmd = Get-Command node -ErrorAction SilentlyContinue
   if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) {
     $candidate = (Resolve-Path -LiteralPath $cmd.Source -ErrorAction SilentlyContinue).Path
     if ($candidate -and $candidate -notmatch '(?i)fnm_multishells' -and $candidate -notmatch '(?i)[\\/]Temp[\\/]') {
       return $candidate
     }
+    if ($candidate -match '(?i)fnm_multishells') {
+      $detectedFnmShim = $true
+    }
     Write-Warning "Detected ephemeral Node shim on PATH ('$candidate'); probing persistent Node.js installations..."
   }
 
-  $fallbacks = @(
-    (Join-Path $env:ProgramFiles 'nodejs\node.exe'),
-    'C:\Program Files\nodejs\node.exe',
-    (Join-Path $env:LOCALAPPDATA 'Programs\nodejs\node.exe')
-  )
+  $systemFallbacks = @()
+  if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+    $systemFallbacks += (Join-Path $env:ProgramFiles 'nodejs\node.exe')
+  }
+  $systemFallbacks += 'C:\Program Files\nodejs\node.exe'
+  if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    $systemFallbacks += (Join-Path $env:LOCALAPPDATA 'Programs\nodejs\node.exe')
+  }
 
-  if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
-    $fnmVersionsDir = Join-Path $env:APPDATA 'fnm\node-versions'
-    if (Test-Path -LiteralPath $fnmVersionsDir) {
-      $fnmNodes = Get-ChildItem -Path $fnmVersionsDir -Directory -ErrorAction SilentlyContinue |
-        Sort-Object Name -Descending |
-        ForEach-Object { Join-Path $_.FullName 'installation\node.exe' }
-      $fallbacks += $fnmNodes
-    }
+  $fnmFallbacks = @(Get-FnmPersistentNodeCandidates)
+  $fallbacks = if ($detectedFnmShim -or -not [string]::IsNullOrWhiteSpace($env:FNM_DIR)) {
+    @($fnmFallbacks + $systemFallbacks)
+  } else {
+    @($systemFallbacks + $fnmFallbacks)
   }
 
   foreach ($path in $fallbacks) {

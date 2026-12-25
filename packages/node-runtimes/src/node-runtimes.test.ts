@@ -710,6 +710,22 @@ describe("@nous/node-runtimes", () => {
     expect(bootstrapPs1).toContain("msedge.exe");
     expect(bootstrapPs1).toContain("register-nous-task.ps1");
     expect(bootstrapPs1).not.toMatch(/New-Service|sc\.exe\s+create/i);
+
+    // Verify fnm root priority ($env:FNM_DIR -> $env:APPDATA\fnm -> $env:LOCALAPPDATA\fnm)
+    // and numeric SemVer filtering/sorting (not lexical Sort-Object Name -Descending).
+    const fnmDirIdx = bootstrapPs1.indexOf("$env:FNM_DIR");
+    const appDataFnmIdx = bootstrapPs1.indexOf("Join-Path $env:APPDATA 'fnm'");
+    const localAppDataFnmIdx = bootstrapPs1.indexOf("Join-Path $env:LOCALAPPDATA 'fnm'");
+    expect(fnmDirIdx).toBeGreaterThan(-1);
+    expect(appDataFnmIdx).toBeGreaterThan(fnmDirIdx);
+    expect(localAppDataFnmIdx).toBeGreaterThan(appDataFnmIdx);
+    expect(bootstrapPs1).toContain("HashSet[string]");
+    expect(bootstrapPs1).toContain("-Filter 'v*'");
+    expect(bootstrapPs1).toContain("^v(\\d+)\\.(\\d+)\\.(\\d+)(?:-(.+))?$");
+    expect(bootstrapPs1).toContain("[int]$Matches[1]");
+    expect(bootstrapPs1).toContain("[int]$Matches[2]");
+    expect(bootstrapPs1).toContain("[int]$Matches[3]");
+    expect(bootstrapPs1).not.toContain("Sort-Object Name -Descending");
   });
 
   it("v0.7.3 PR-2: resolveDefaultManifestPath works from arbitrary cwd and syncManifestDependencies({ scope: 'browser', dryRun: true }) targets only agent-browser", async () => {

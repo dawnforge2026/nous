@@ -53,13 +53,7 @@ public final class MacOSDriver: DesktopCuaDriver {
     private var snapshotCounter: Int64 = 0
     private var screenshotCounter: Int64 = 0
 
-    private static let systemChromeBundleIds: Set<String> = [
-        "com.apple.dock",
-        "com.apple.windowmanager",
-        "com.apple.controlcenter",
-        "com.apple.notificationcenterui",
-        "com.apple.spotlight"
-    ]
+    private static let systemChromeBundleIds: Set<String> = WindowFilter.systemChromeBundleIds
 
     public init(cache: SnapshotCache = SnapshotCache()) {
         self.cache = cache
@@ -387,7 +381,7 @@ public final class MacOSDriver: DesktopCuaDriver {
 
         let myPid = getpid()
         let frontmostPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
-        var seenFrontmostWindow = false
+        let focusedAXHint = focusedAXWindowHint(for: frontmostPid)
 
         var runningByPid: [pid_t: NSRunningApplication] = [:]
         for app in NSWorkspace.shared.runningApplications {
@@ -395,11 +389,27 @@ public final class MacOSDriver: DesktopCuaDriver {
         }
         var identityCache: [pid_t: VerifiedAppIdentity] = [:]
 
-        var records: [WindowRecord] = []
-        var byId: [String: WindowRecord] = [:]
+        struct ProvisionalWindow {
+            let cgWindowId: CGWindowID
+            let zIndex: Int
+            let windowId: String
+            let pid: pid_t
+            let rawTitle: String
+            let title: String
+            let identity: VerifiedAppIdentity
+            let bounds: Rect
+            let isOnScreen: Bool
+            let minimized: Bool
+        }
+
+        var provisional: [ProvisionalWindow] = []
 
         for (zIdx, dict) in allRaw.enumerated() {
             guard let layer = (dict[kCGWindowLayer as String] as? NSNumber)?.intValue, layer == 0 else {
+                continue
+            }
+            let alpha = (dict[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            guard alpha.isFinite && alpha > 0.0 else {
                 continue
             }
             guard let cgNum = (dict[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
@@ -415,55 +425,110 @@ public final class MacOSDriver: DesktopCuaDriver {
                 continue
             }
 
-            let identity: VerifiedAppIdentity
-            if let cached = identityCache[ownerPidVal] {
-                identity = cached
-            } else {
-                let built = buildVerifiedAppIdentity(pid: ownerPidVal, runningApp: runningByPid[ownerPidVal])
-                identityCache[ownerPidVal] = built
-                identity = built
-            }
-
-            if let bid = identity.bundleId?.lowercased(), MacOSDriver.systemChromeBundleIds.contains(bid) {
+            let runningApp = runningByPid[ownerPidVal]
+            let isProhibited = (runningApp?.activationPolicy == .prohibited)
+            if isProhibited {
                 continue
             }
 
             let cgWindowId = CGWindowID(cgNum)
             let rawTitle = (dict[kCGWindowName as String] as? String) ?? ""
-            let ownerName = (dict[kCGWindowOwnerName as String] as? String)
-                ?? runningByPid[ownerPidVal]?.localizedName
-                ?? identity.appId
-            let title = rawTitle.isEmpty ? ownerName : rawTitle
-
             let isOnScreen = onScreenIds.contains(cgWindowId)
                 || ((dict[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false)
-            let isHidden = runningByPid[ownerPidVal]?.isHidden ?? false
-            let minimized = (!isOnScreen && (isHidden || isWindowMinimizedViaAX(pid: ownerPidVal, title: rawTitle, bounds: bounds)))
-
-            let isFocused: Bool
-            if ownerPidVal == frontmostPid && !minimized && !seenFrontmostWindow {
-                isFocused = true
-                seenFrontmostWindow = true
-            } else {
-                isFocused = false
+            if WindowFilter.isPhantomMenuBarStrip(bounds: bounds, rawTitle: rawTitle, isOnScreen: isOnScreen) {
+                continue
             }
 
-            let windowId = "win_macos_\(ownerPidVal)_\(cgNum)"
-            let info = WindowInfo(
-                windowId: windowId,
-                pid: ownerPidVal,
-                processStartTimeMs: identity.processStartTimeMs,
-                title: title,
-                app: identity,
+            let identity: VerifiedAppIdentity
+            if let cached = identityCache[ownerPidVal] {
+                identity = cached
+            } else {
+                let built = buildVerifiedAppIdentity(pid: ownerPidVal, runningApp: runningApp)
+                identityCache[ownerPidVal] = built
+                identity = built
+            }
+
+            let ownerName = (dict[kCGWindowOwnerName as String] as? String)
+                ?? runningApp?.localizedName
+                ?? identity.appId
+            let isHidden = runningApp?.isHidden ?? false
+
+            let decision = WindowFilter.evaluateCandidate(
+                layer: layer,
+                alpha: alpha,
+                ownerPid: ownerPidVal,
+                selfPid: myPid,
                 bounds: bounds,
-                dpiScale: dpiScale(for: bounds),
-                minimized: minimized,
-                focused: isFocused,
-                elevated: identity.elevated ?? false
+                rawTitle: rawTitle,
+                ownerName: ownerName,
+                bundleId: identity.bundleId,
+                executablePath: identity.executablePath,
+                isProhibitedActivationPolicy: isProhibited,
+                isOnScreen: isOnScreen,
+                isAppHidden: isHidden,
+                isMinimizedViaAX: {
+                    self.isWindowMinimizedViaAX(pid: ownerPidVal, title: rawTitle, bounds: bounds)
+                }
             )
-            let record = WindowRecord(cgWindowId: cgWindowId, info: info, zIndex: zIdx)
+            guard case .keep(let minimized) = decision else {
+                continue
+            }
+
+            let title = rawTitle.isEmpty ? ownerName : rawTitle
+            let windowId = "win_macos_\(ownerPidVal)_\(cgNum)"
+            provisional.append(
+                ProvisionalWindow(
+                    cgWindowId: cgWindowId,
+                    zIndex: zIdx,
+                    windowId: windowId,
+                    pid: ownerPidVal,
+                    rawTitle: rawTitle,
+                    title: title,
+                    identity: identity,
+                    bounds: bounds,
+                    isOnScreen: isOnScreen,
+                    minimized: minimized
+                )
+            )
+        }
+
+        let focusedCandidates = provisional.map { item in
+            FocusedWindowCandidate(
+                windowId: item.windowId,
+                pid: item.pid,
+                rawTitle: item.rawTitle,
+                title: item.title,
+                bounds: item.bounds,
+                isOnScreen: item.isOnScreen,
+                minimized: item.minimized
+            )
+        }
+        let focusedWindowId = WindowFilter.selectFocusedWindowId(
+            candidates: focusedCandidates,
+            frontmostPid: frontmostPid,
+            focusedAXHint: focusedAXHint
+        )
+
+        var records: [WindowRecord] = []
+        records.reserveCapacity(provisional.count)
+        var byId: [String: WindowRecord] = [:]
+
+        for item in provisional {
+            let info = WindowInfo(
+                windowId: item.windowId,
+                pid: item.pid,
+                processStartTimeMs: item.identity.processStartTimeMs,
+                title: item.title,
+                app: item.identity,
+                bounds: item.bounds,
+                dpiScale: dpiScale(for: item.bounds),
+                minimized: item.minimized,
+                focused: item.windowId == focusedWindowId,
+                elevated: item.identity.elevated ?? false
+            )
+            let record = WindowRecord(cgWindowId: item.cgWindowId, info: info, zIndex: item.zIndex)
             records.append(record)
-            byId[windowId] = record
+            byId[item.windowId] = record
         }
 
         stateLock.lock()
@@ -2071,6 +2136,39 @@ public final class MacOSDriver: DesktopCuaDriver {
         return rawRole == "AXSecureTextField"
             || subrole == "AXSecureTextField"
             || subrole == kAXSecureTextFieldSubrole
+    }
+
+    private func focusedAXWindowHint(for pid: pid_t) -> FocusedAXWindowHint? {
+        guard pid > 0, AXIsProcessTrusted() else { return nil }
+        let axApp = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetMessagingTimeout(axApp, 0.3)
+        var focusedRef: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focusedRef)
+        guard status == .success,
+              let unwrapped = focusedRef,
+              CFGetTypeID(unwrapped) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        let axWindow = unwrapped as! AXUIElement
+        let title = axStringAttribute(axWindow, kAXTitleAttribute)
+        let bounds: Rect?
+        if let pos = axPointAttribute(axWindow, kAXPositionAttribute),
+           let size = axSizeAttribute(axWindow, kAXSizeAttribute),
+           size.width >= 2,
+           size.height >= 2 {
+            bounds = Rect(
+                x: Double(pos.x),
+                y: Double(pos.y),
+                width: Double(size.width),
+                height: Double(size.height)
+            )
+        } else {
+            bounds = nil
+        }
+        if title == nil && bounds == nil {
+            return nil
+        }
+        return FocusedAXWindowHint(title: title, bounds: bounds)
     }
 
     private func isWindowMinimizedViaAX(pid: pid_t, title: String, bounds: Rect) -> Bool {

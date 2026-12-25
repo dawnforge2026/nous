@@ -508,7 +508,7 @@ describe("@nous/cli", () => {
     expect(execFlags).toContain("--sandbox");
     expect(execFlags).toContain("--no-sandbox");
 
-    expect(CLI_VERSION).toBe("0.7.2");
+    expect(CLI_VERSION).toBe("0.7.3");
     expect(CLI_SKILLS_MANUAL).toContain("nous bots update");
     expect(CLI_SKILLS_MANUAL).toContain("--timezone <IANA>");
     expect(CLI_SKILLS_MANUAL).toContain("--tail <n>");
@@ -1357,7 +1357,7 @@ describe("@nous/cli", () => {
     };
 
     try {
-      expect(CLI_VERSION).toBe("0.7.2");
+      expect(CLI_VERSION).toBe("0.7.3");
       expect(CLI_SKILLS_MANUAL).toContain("nous nodes dismiss-offline");
       expect(CLI_SKILLS_MANUAL).toContain("nous nodes delete");
       expect(CLI_SKILLS_MANUAL).toContain("nous workstreams bind");
@@ -3744,4 +3744,127 @@ describe("@nous/cli", () => {
     expect(rootSkill?.markdown).toContain("references/computer.md");
     expect(rootSkill?.markdown.split(/\r?\n/).length).toBeLessThanOrEqual(45);
   });
+
+  it("propagates hub.allowInsecureDesktopCuaTransport from profile.json, env var, and explicit CLI option with fail-closed default and warning", async () => {
+    const baseDir = join(tmpdir(), `nous-cli-insecure-cua-${Date.now()}`);
+    dirs.push(baseDir);
+
+    const work = initProfile({ profile: "work", baseDir });
+    const profilePath = join(work.profile.paths.rootDir, "profile.json");
+    const prevEnv = process.env.NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT;
+
+    const cli = buildCli();
+    const hubStartCmd = cli.commands
+      .find((c) => c.name() === "hub")
+      ?.commands.find((c) => c.name() === "start");
+    const aioCmd = cli.commands.find((c) => c.name() === "all-in-one");
+    expect(
+      hubStartCmd?.options.some((o) => o.long === "--allow-insecure-desktop-cua-transport"),
+    ).toBe(true);
+    expect(
+      aioCmd?.options.some((o) => o.long === "--allow-insecure-desktop-cua-transport"),
+    ).toBe(true);
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      delete process.env.NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT;
+
+      // 1. Default profile is fail-closed (false) and emits no insecure-transport warning
+      const defaultStarted = await startHubRuntime({
+        profile: "work",
+        profilesRoot: baseDir,
+        port: 0,
+      });
+      try {
+        expect(defaultStarted.hub.allowInsecureDesktopCuaTransportEnabled).toBe(false);
+        expect(warnSpy).not.toHaveBeenCalled();
+      } finally {
+        await defaultStarted.hub.stop();
+      }
+
+      // 2. Enabling hub.allowInsecureDesktopCuaTransport in profile.json propagates to HubServer + logs warning
+      writeFileSync(
+        profilePath,
+        JSON.stringify(
+          {
+            ...work.profile,
+            hub: {
+              ...work.profile.hub,
+              allowInsecureDesktopCuaTransport: true,
+            },
+          },
+          null,
+          2,
+        ),
+        "utf-8",
+      );
+      const profileOptIn = await startHubRuntime({
+        profile: "work",
+        profilesRoot: baseDir,
+        port: 0,
+      });
+      try {
+        expect(profileOptIn.hub.allowInsecureDesktopCuaTransportEnabled).toBe(true);
+        expect(
+          warnSpy.mock.calls.some((args) =>
+            String(args[0] ?? "").includes("allowInsecureDesktopCuaTransport"),
+          ),
+        ).toBe(true);
+      } finally {
+        await profileOptIn.hub.stop();
+      }
+
+      // 3. Env var NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT=0 overrides profile.json true
+      warnSpy.mockClear();
+      process.env.NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT = "0";
+      const envDisabled = await startHubRuntime({
+        profile: "work",
+        profilesRoot: baseDir,
+        port: 0,
+      });
+      try {
+        expect(envDisabled.hub.allowInsecureDesktopCuaTransportEnabled).toBe(false);
+        expect(warnSpy).not.toHaveBeenCalled();
+      } finally {
+        await envDisabled.hub.stop();
+      }
+
+      // 4. Explicit CLI/runtime option overrides env=0
+      const cliOverride = await startHubRuntime({
+        profile: "work",
+        profilesRoot: baseDir,
+        port: 0,
+        allowInsecureDesktopCuaTransport: true,
+      });
+      try {
+        expect(cliOverride.hub.allowInsecureDesktopCuaTransportEnabled).toBe(true);
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        await cliOverride.hub.stop();
+      }
+
+      // 5. Env var NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT=1 enables opt-in when profile.json is false
+      warnSpy.mockClear();
+      writeFileSync(profilePath, JSON.stringify(work.profile, null, 2), "utf-8");
+      process.env.NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT = "1";
+      const envEnabled = await startHubRuntime({
+        profile: "work",
+        profilesRoot: baseDir,
+        port: 0,
+      });
+      try {
+        expect(envEnabled.hub.allowInsecureDesktopCuaTransportEnabled).toBe(true);
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        await envEnabled.hub.stop();
+      }
+    } finally {
+      warnSpy.mockRestore();
+      if (prevEnv === undefined) {
+        delete process.env.NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT;
+      } else {
+        process.env.NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT = prevEnv;
+      }
+    }
+  }, 20_000);
 });

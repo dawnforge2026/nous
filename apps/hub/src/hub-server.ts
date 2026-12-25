@@ -813,7 +813,7 @@ interface CachedLatestUpdate {
   fetchedAt: number;
 }
 
-export const HUB_VERSION = "0.7.2";
+export const HUB_VERSION = "0.7.3";
 
 const DEFAULT_UPDATE_MANIFEST_URL =
   "https://github.com/dawnforge2026/nous/releases/latest/download/latest.json";
@@ -957,55 +957,77 @@ function classifyNodeFsRpcError(
   return null;
 }
 
+const BROWSER_TIMEOUT_RE =
+  /\bRPC timeout\b|\btimed\s*out\b|\btimeout\b(?:\s+\d+\s*ms|\s+exceeded|\s+expired|\s+waiting|\s+error|\s*\()|\bTimeoutError\b|\bETIMEDOUT\b|\bERR_TIMED_OUT\b/i;
+
+const BROWSER_TRANSPORT_FAILURE_RE =
+  /\b(?:binary\s+not\s+found|failed\s+to\s+launch|cannot\s+connect|ECONNREFUSED|ECONNRESET|socket\s+hang\s+up|stream\s+failed|daemon\b[^.\n]*(?:failed|not\s+running|crashed|closed))\b/i;
+
+const BROWSER_ACTION_FAILURE_RE =
+  /^agent-browser\s+failed\b|\b(?:element\s+not\s+found|no\s+element\s+(?:found|matches)|selector\b[^.\n]*(?:not\s+found|invalid|failed|matched)|invalid\s+selector|strict\s+mode\s+violation|element\s+is\s+not\s+(?:visible|interactable|editable|enabled|attached)|not\s+(?:visible|interactable|editable|attached)|unknown\s+ref|ref\s+@?\w+\s+not\s+found|browser\.action\b|browser\s+text\s+input\s+failed|unsupported\s+browser\s+action)\b/i;
+
 function classifyBrowserRpcError(
   err: unknown,
-): { status: 400 | 403 | 404 | 503; body: { error: string; message: string } } | null {
+): { status: 400 | 403 | 404 | 422 | 502 | 503 | 504; body: { error: string; message: string } } | null {
   if (err instanceof NodeNotConnectedError) {
-    return { status: 503, body: { error: "NODE_OFFLINE", message: err.message } };
+    return { status: 503, body: { error: "NODE_OFFLINE", message: redactSecrets(err.message) } };
   }
   if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
-    return { status: 400, body: { error: "INVALID_REQUEST", message: err.message } };
+    return { status: 400, body: { error: "INVALID_REQUEST", message: redactSecrets(err.message) } };
+  }
+  if (err instanceof GuardrailError) {
+    return { status: 400, body: { error: err.code, message: redactSecrets(err.message) } };
   }
   if (err instanceof Error) {
     const msg = err.message;
+    const safeMsg = redactSecrets(msg);
     if (/\bBROWSER_DOMAIN_BLOCKED\b/.test(msg)) {
-      return { status: 403, body: { error: "BROWSER_DOMAIN_BLOCKED", message: msg } };
+      return { status: 403, body: { error: "BROWSER_DOMAIN_BLOCKED", message: safeMsg } };
     }
     if (/\bBROWSER_SCHEME_BLOCKED\b/.test(msg)) {
-      return { status: 400, body: { error: "BROWSER_SCHEME_BLOCKED", message: msg } };
+      return { status: 400, body: { error: "BROWSER_SCHEME_BLOCKED", message: safeMsg } };
     }
     if (/\bUPLOAD_REQUIRES_ALLOWED_ROOTS\b/.test(msg)) {
-      return { status: 403, body: { error: "UPLOAD_REQUIRES_ALLOWED_ROOTS", message: msg } };
+      return { status: 403, body: { error: "UPLOAD_REQUIRES_ALLOWED_ROOTS", message: safeMsg } };
     }
     if (/\bUPLOAD_SENSITIVE_PATH\b/.test(msg)) {
-      return { status: 403, body: { error: "UPLOAD_SENSITIVE_PATH", message: msg } };
+      return { status: 403, body: { error: "UPLOAD_SENSITIVE_PATH", message: safeMsg } };
     }
     if (/\bUPLOAD_SENSITIVE_FILE\b/.test(msg)) {
-      return { status: 403, body: { error: "UPLOAD_SENSITIVE_FILE", message: msg } };
+      return { status: 403, body: { error: "UPLOAD_SENSITIVE_FILE", message: safeMsg } };
     }
     if (/\bUPLOAD_INVALID_FILES\b/.test(msg)) {
-      return { status: 400, body: { error: "UPLOAD_INVALID_FILES", message: msg } };
+      return { status: 400, body: { error: "UPLOAD_INVALID_FILES", message: safeMsg } };
     }
     if (/\bUPLOAD_TOO_MANY_FILES\b/.test(msg)) {
-      return { status: 400, body: { error: "UPLOAD_TOO_MANY_FILES", message: msg } };
+      return { status: 400, body: { error: "UPLOAD_TOO_MANY_FILES", message: safeMsg } };
     }
     if (/\bUPLOAD_FILE_NOT_FOUND\b/.test(msg)) {
-      return { status: 400, body: { error: "UPLOAD_FILE_NOT_FOUND", message: msg } };
+      return { status: 400, body: { error: "UPLOAD_FILE_NOT_FOUND", message: safeMsg } };
     }
     if (/\bUPLOAD_NOT_REGULAR_FILE\b/.test(msg)) {
-      return { status: 400, body: { error: "UPLOAD_NOT_REGULAR_FILE", message: msg } };
+      return { status: 400, body: { error: "UPLOAD_NOT_REGULAR_FILE", message: safeMsg } };
     }
     if (/\bUPLOAD_FILE_TOO_LARGE\b/.test(msg)) {
-      return { status: 400, body: { error: "UPLOAD_FILE_TOO_LARGE", message: msg } };
+      return { status: 400, body: { error: "UPLOAD_FILE_TOO_LARGE", message: safeMsg } };
     }
     if (/\bSENSITIVE_FILE_BLOCKED\b/.test(msg)) {
-      return { status: 403, body: { error: "SENSITIVE_FILE_BLOCKED", message: msg } };
+      return { status: 403, body: { error: "SENSITIVE_FILE_BLOCKED", message: safeMsg } };
     }
     if (/\bPATH_OUTSIDE_ALLOWED_ROOTS\b|outside\s+allowed\s*roots/i.test(msg)) {
-      return { status: 403, body: { error: "PATH_OUTSIDE_ALLOWED_ROOTS", message: msg } };
+      return { status: 403, body: { error: "PATH_OUTSIDE_ALLOWED_ROOTS", message: safeMsg } };
     }
     if (STALE_BROWSER_LEASE_RE.test(msg)) {
-      return { status: 404, body: { error: "BROWSER_LEASE_NOT_FOUND", message: msg } };
+      return { status: 404, body: { error: "BROWSER_LEASE_NOT_FOUND", message: safeMsg } };
+    }
+    if (BROWSER_TIMEOUT_RE.test(msg)) {
+      return { status: 504, body: { error: "BROWSER_TIMEOUT", message: safeMsg } };
+    }
+    if (err instanceof NodeRpcError || /^agent-browser\b/i.test(msg)) {
+      if (!BROWSER_TRANSPORT_FAILURE_RE.test(msg) && BROWSER_ACTION_FAILURE_RE.test(msg)) {
+        return { status: 422, body: { error: "BROWSER_ACTION_FAILED", message: safeMsg } };
+      }
+      return { status: 502, body: { error: "BROWSER_RPC_FAILED", message: safeMsg } };
     }
   }
   return null;
@@ -1566,7 +1588,21 @@ export class HubServer {
       1,
       opts.interactiveProfileLockTtlMs ?? DEFAULT_INTERACTIVE_PROFILE_LOCK_TTL_MS,
     );
-    this.allowInsecureDesktopCuaTransport = opts.allowInsecureDesktopCuaTransport ?? false;
+    const rawEnvInsecureCua = process.env.NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT?.trim().toLowerCase();
+    const envAllowInsecureCua =
+      rawEnvInsecureCua === "1" ||
+      rawEnvInsecureCua === "true" ||
+      rawEnvInsecureCua === "yes" ||
+      rawEnvInsecureCua === "on"
+        ? true
+        : rawEnvInsecureCua === "0" ||
+            rawEnvInsecureCua === "false" ||
+            rawEnvInsecureCua === "no" ||
+            rawEnvInsecureCua === "off"
+          ? false
+          : undefined;
+    this.allowInsecureDesktopCuaTransport =
+      opts.allowInsecureDesktopCuaTransport ?? envAllowInsecureCua ?? false;
     this.maxArtifactUploadBytes = Math.max(1, opts.maxArtifactUploadBytes ?? MAX_ARTIFACT_UPLOAD_BYTES);
     this.staticMcpServers = (opts.mcpServers ?? []).map((srv) => McpServerConfigSchema.parse(srv));
     this.trustedKeys = new Map(Object.entries(opts.trustedNodeKeys ?? {}));
@@ -1931,6 +1967,11 @@ export class HubServer {
   /** Effective default OS sandbox setting for ACP turns (`false` unless explicitly enabled). */
   public get defaultUseSandboxEnabled(): boolean {
     return this.defaultUseSandbox;
+  }
+
+  /** Whether non-loopback cleartext ws:// Desktop CUA RPCs are explicitly permitted (`false` by default). */
+  public get allowInsecureDesktopCuaTransportEnabled(): boolean {
+    return this.allowInsecureDesktopCuaTransport;
   }
 
   /**
@@ -4730,7 +4771,7 @@ export class HubServer {
     if (!conn.isSecureTransport && !this.allowInsecureDesktopCuaTransport) {
       throw new DesktopCuaHubError(
         "INSECURE_TRANSPORT_BLOCKED",
-        `Refusing Desktop CUA RPC on non-loopback cleartext WebSocket for node "${nodeId}" (remote=${conn.remoteAddress ?? "unknown"}); connect via wss:// / TLS or explicitly set allowInsecureDesktopCuaTransport`,
+        `Refusing Desktop CUA RPC on non-loopback cleartext WebSocket for node "${nodeId}" (remote=${conn.remoteAddress ?? "unknown"}); connect via wss:// / TLS or explicitly enable allowInsecureDesktopCuaTransport (profile hub.allowInsecureDesktopCuaTransport, --allow-insecure-desktop-cua-transport, or NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT=1)`,
       );
     }
   }
@@ -14202,13 +14243,20 @@ export class HubServer {
         });
       } catch (err) {
         if (err instanceof NodeNotConnectedError) {
-          return c.json({ error: "NODE_OFFLINE", message: err.message }, 503);
+          return c.json({ error: "NODE_OFFLINE", message: redactSecrets(err.message) }, 503);
         }
         if (err instanceof Error && /\bDOCTOR_SYNC_IN_PROGRESS\b/.test(err.message)) {
-          return c.json({ error: "DOCTOR_SYNC_IN_PROGRESS", message: err.message }, 409);
+          return c.json({ error: "DOCTOR_SYNC_IN_PROGRESS", message: redactSecrets(err.message) }, 409);
         }
-        const mapped = classifyBrowserRpcError(err);
-        if (mapped) return c.json(mapped.body, mapped.status);
+        if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+          return c.json({ error: "INVALID_REQUEST", message: redactSecrets(err.message) }, 400);
+        }
+        if (err instanceof Error && BROWSER_TIMEOUT_RE.test(err.message)) {
+          return c.json({ error: "DOCTOR_SYNC_TIMEOUT", message: redactSecrets(err.message) }, 504);
+        }
+        if (err instanceof NodeRpcError) {
+          return c.json({ error: "DOCTOR_SYNC_FAILED", message: redactSecrets(err.message) }, 502);
+        }
         throw err;
       } finally {
         this.doctorSyncInFlight.delete(nodeId);
