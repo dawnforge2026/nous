@@ -49,6 +49,7 @@ import {
 } from "lucide-react";
 import {
   bindSessionToWorkstream,
+  cancelBrowserTakeover,
   fetchSessionEvents,
   fetchSessionRolloverChain,
   formatCompactNumber,
@@ -61,6 +62,7 @@ import {
   uploadArtifact,
   WORKSTREAM_STAGE_PRESETS,
   type BotSummary,
+  type BrowserTakeoverRecord,
   type DurableEventRecord,
   type LiveStepUsage,
   type NodeSummary,
@@ -75,6 +77,11 @@ import {
   type UploadedArtifactRef,
   type WorkstreamSummary,
 } from "../lib/api.js";
+import {
+  getTakeoverStatusMeta,
+  resolveTakeoverThumbnailUrl,
+  type BrowserTakeoverRouteParams,
+} from "../lib/browser-takeover-ux.js";
 import {
   buildConversationTimeline,
   computeCacheHitPercent,
@@ -91,6 +98,7 @@ import {
   type ToolExecutionStep,
   type TurnApprovalItem,
   type TurnChildReportItem,
+  type TurnTakeoverItem,
 } from "../lib/chat-stream.js";
 import {
   computeContextWaterLevel,
@@ -224,6 +232,10 @@ export interface ConversationStageProps {
   onOpenSession?: (sessionId: string) => void;
   onOpenWorkstream?: (workstreamId: string) => void;
   onPromoteToWorkstream?: (session: SessionSummary) => void;
+  /** Optional live open browser takeovers from inbox for instant waiting_human -> in_progress status sync. */
+  pendingTakeovers?: BrowserTakeoverRecord[];
+  /** Optional handler to deep-link into BrowserTakeoverView for a specific takeover/profile. */
+  onOpenBrowserTakeover?: (params: BrowserTakeoverRouteParams) => void;
   onRefresh: () => void;
   onOpenInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
   onCreateNewSessionForBot: (botId: string) => void;
@@ -1950,36 +1962,242 @@ function StructuredApprovalCard({
   );
 }
 
+/**
+ * Inline Browser Takeover Card rendered chronologically in ConversationStage alongside
+ * StructuredApprovalCard for `browser_takeover_req` / `browser_takeover_res` durable events.
+ */
+function BrowserTakeoverCard({
+  hubUrl,
+  takeover,
+  liveOverrideStatus,
+  nodeLabel,
+  cancelling,
+  onTakeover,
+  onCancel,
+}: {
+  hubUrl: string;
+  takeover: TurnTakeoverItem;
+  liveOverrideStatus?: BrowserTakeoverRecord["status"];
+  nodeLabel?: string;
+  cancelling: boolean;
+  onTakeover?: (params: BrowserTakeoverRouteParams) => void;
+  onCancel: (takeoverId: string) => void;
+}) {
+  const [thumbFailed, setThumbFailed] = useState(false);
+  const effectiveStatus = liveOverrideStatus ?? takeover.status;
+  const statusMeta = getTakeoverStatusMeta(effectiveStatus);
+  const thumbUrl = resolveTakeoverThumbnailUrl(
+    hubUrl,
+    takeover.screenshotArtifactId,
+    takeover.screenshotUrl,
+  );
+
+  return (
+    <div
+      data-testid="browser-takeover-card"
+      data-takeover-id={takeover.takeoverId}
+      data-status={effectiveStatus}
+      style={{
+        border: `1px solid ${statusMeta.isOpen ? "var(--status-warn)" : "var(--border-hairline)"}`,
+        borderRadius: 10,
+        padding: "11px 14px",
+        background: statusMeta.isOpen ? "var(--status-warn-bg)" : "var(--bg-subtle)",
+        opacity: effectiveStatus === "cancelled" || effectiveStatus === "superseded" ? 0.78 : 1,
+        display: "flex",
+        flexDirection: "column",
+        gap: 8,
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          flexWrap: "wrap",
+        }}
+      >
+        <span
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 7,
+            fontWeight: 600,
+            fontSize: 13,
+            flexWrap: "wrap",
+          }}
+        >
+          <Globe
+            size={15}
+            color={statusMeta.isOpen ? "var(--status-warn)" : "var(--text-muted)"}
+            style={{ flexShrink: 0 }}
+          />
+          <span>浏览器人工接管</span>
+          {takeover.profileId && (
+            <span className="ui-badge mono" title="浏览器登录态档案">
+              {takeover.profileId}
+            </span>
+          )}
+          {(nodeLabel || takeover.nodeId) && (
+            <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)", fontWeight: 400 }}>
+              {nodeLabel || takeover.nodeId}
+            </span>
+          )}
+        </span>
+        <span className={`ui-badge ${statusMeta.badgeClass}`.trim()}>{statusMeta.label}</span>
+      </div>
+
+      {takeover.reason && (
+        <div
+          style={{
+            fontSize: 12.5,
+            lineHeight: 1.55,
+            color: "var(--text-primary)",
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+          }}
+        >
+          {takeover.reason}
+        </div>
+      )}
+
+      {takeover.hintUrl && (
+        <div
+          className="mono"
+          style={{
+            fontSize: 11.5,
+            color: "var(--text-muted)",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+          }}
+          title={takeover.hintUrl}
+        >
+          页面：{takeover.hintUrl}
+        </div>
+      )}
+
+      {thumbUrl && !thumbFailed && (
+        <div
+          style={{
+            borderRadius: 8,
+            overflow: "hidden",
+            border: "1px solid var(--border-hairline)",
+            background: "var(--bg-surface)",
+            maxWidth: 320,
+          }}
+        >
+          <img
+            src={thumbUrl}
+            alt="待接管浏览器页面缩略图"
+            loading="lazy"
+            onError={() => setThumbFailed(true)}
+            style={{
+              display: "block",
+              width: "100%",
+              maxHeight: 160,
+              objectFit: "cover",
+            }}
+          />
+        </div>
+      )}
+
+      {!statusMeta.isOpen && (takeover.resolutionNote || takeover.ssoStatus || takeover.resolvedUrl) && (
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            gap: 6,
+            alignItems: "center",
+            fontSize: 11.5,
+            color: "var(--text-secondary)",
+          }}
+        >
+          {takeover.ssoStatus && (
+            <span
+              className={`ui-badge ${takeover.ssoStatus === "healthy" ? "ui-badge-ok" : "ui-badge-warn"}`}
+            >
+              登录态：{takeover.ssoStatus === "healthy" ? "正常" : takeover.ssoStatus === "expired" ? "过期" : "异常"}
+            </span>
+          )}
+          {takeover.resolutionNote && <span>{takeover.resolutionNote}</span>}
+          {takeover.resolvedUrl && (
+            <span className="mono" style={{ color: "var(--text-muted)" }}>
+              {takeover.resolvedUrl}
+            </span>
+          )}
+        </div>
+      )}
+
+      {statusMeta.isOpen && (
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <button
+            type="button"
+            className="ui-btn ui-btn-primary ui-btn-sm"
+            onClick={() =>
+              onTakeover?.({
+                nodeId: takeover.nodeId || undefined,
+                profileId: takeover.profileId || undefined,
+                leaseId: takeover.leaseId || undefined,
+                takeoverId: takeover.takeoverId,
+                mode: "interactive",
+              })
+            }
+          >
+            <Globe size={13} />
+            <span>立即接管登录</span>
+          </button>
+          <button
+            type="button"
+            className="ui-btn ui-btn-danger-ghost ui-btn-sm"
+            disabled={cancelling}
+            onClick={() => onCancel(takeover.takeoverId)}
+          >
+            <span>{cancelling ? "取消中..." : "取消"}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 type TurnChronologicalBlock =
   | { kind: "tools"; key: string; tools: ToolExecutionStep[] }
-  | { kind: "approval"; key: string; approval: TurnApprovalItem };
+  | { kind: "approval"; key: string; approval: TurnApprovalItem }
+  | { kind: "takeover"; key: string; takeover: TurnTakeoverItem };
 
 /**
- * Interleaves tool execution batches and L2 approval cards in real chronological `seq` order
- * within a turn's unified Assistant Message Shell (PR-B-3 #1).
+ * Interleaves tool execution batches, L2 approval cards, and browser takeover cards in real
+ * chronological `seq` order within a turn's unified Assistant Message Shell (PR-B-3 #1 / PR-2).
  */
 function buildChronologicalWorkBlocks(
   turn: ConversationTurn,
   turnEvents: DurableEventRecord[],
 ): TurnChronologicalBlock[] {
-  if (turn.tools.length === 0 && turn.approvals.length === 0) return [];
-  if (turn.approvals.length === 0) {
+  const takeovers = turn.takeovers ?? [];
+  if (turn.tools.length === 0 && turn.approvals.length === 0 && takeovers.length === 0) return [];
+  if (turn.approvals.length === 0 && takeovers.length === 0) {
     return [{ kind: "tools", key: `tools_${turn.turnIndex}_0`, tools: turn.tools }];
   }
 
   const seqByEventId = new Map<string, number>();
   const seqByApprovalId = new Map<string, number>();
+  const seqByTakeoverId = new Map<string, number>();
   for (const evt of turnEvents) {
     seqByEventId.set(evt.eventId, evt.seq);
     if (evt.kind === "approval_req") {
       const aid = String(evt.payload?.approvalId ?? "");
       if (aid && !seqByApprovalId.has(aid)) seqByApprovalId.set(aid, evt.seq);
+    } else if (evt.kind === "browser_takeover_req") {
+      const tid = String(evt.payload?.takeoverId ?? evt.payload?.id ?? "");
+      if (tid && !seqByTakeoverId.has(tid)) seqByTakeoverId.set(tid, evt.seq);
     }
   }
 
   type TaggedItem =
     | { kind: "tool"; seq: number; order: number; step: ToolExecutionStep }
-    | { kind: "approval"; seq: number; order: number; approval: TurnApprovalItem };
+    | { kind: "approval"; seq: number; order: number; approval: TurnApprovalItem }
+    | { kind: "takeover"; seq: number; order: number; takeover: TurnTakeoverItem };
 
   const items: TaggedItem[] = [];
   turn.tools.forEach((step, idx) => {
@@ -1996,6 +2214,14 @@ function buildChronologicalWorkBlocks(
       seq: seqByApprovalId.get(approval.approvalId) ?? (turn.tools.length + idx),
       order: turn.tools.length + idx,
       approval,
+    });
+  });
+  takeovers.forEach((takeover, idx) => {
+    items.push({
+      kind: "takeover",
+      seq: seqByTakeoverId.get(takeover.takeoverId) ?? (turn.tools.length + turn.approvals.length + idx),
+      order: turn.tools.length + turn.approvals.length + idx,
+      takeover,
     });
   });
 
@@ -2018,12 +2244,19 @@ function buildChronologicalWorkBlocks(
   for (const item of items) {
     if (item.kind === "tool") {
       pendingTools.push(item.step);
-    } else {
+    } else if (item.kind === "approval") {
       flushTools();
       blocks.push({
         kind: "approval",
         key: `appr_${item.approval.approvalId}`,
         approval: item.approval,
+      });
+    } else {
+      flushTools();
+      blocks.push({
+        kind: "takeover",
+        key: `takeover_${item.takeover.takeoverId}`,
+        takeover: item.takeover,
       });
     }
   }
@@ -2283,11 +2516,18 @@ export function ConversationStage({
   onOpenSession,
   onOpenWorkstream,
   onPromoteToWorkstream,
+  pendingTakeovers = [],
+  onOpenBrowserTakeover,
   onRefresh,
   onOpenInspector,
   onCreateNewSessionForBot,
 }: ConversationStageProps) {
   const confirm = useConfirm();
+  const [cancellingTakeoverId, setCancellingTakeoverId] = useState<string | null>(null);
+  const liveTakeoverStatusById = useMemo(
+    () => new Map(pendingTakeovers.map((tk) => [tk.id, tk.status])),
+    [pendingTakeovers],
+  );
 
   // Seamless continuous rollover stream identity & multi-generation stitching (§4.2, §4.3)
   const [activeStreamSessionId, setActiveStreamSessionId] = useState<string>(session.id);
@@ -3726,6 +3966,19 @@ export function ConversationStage({
     }
   }
 
+  async function handleCancelTakeover(takeoverId: string) {
+    setCancellingTakeoverId(takeoverId);
+    try {
+      await cancelBrowserTakeover(hubUrl, takeoverId, { reason: "cockpit_conversation_cancelled" });
+      toast.info("已取消浏览器人工接管请求");
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "取消接管失败");
+    } finally {
+      setCancellingTakeoverId(null);
+    }
+  }
+
   // Inline rollback MUST always use Radix ConfirmDialog (P0-01, P0-09)
   async function handleInlineRollback(cp: CheckpointSummary) {
     if (isRunning || sending || rollingBackTurn !== null) return;
@@ -4013,6 +4266,7 @@ export function ConversationStage({
         turn.tools.length > 0 ||
         turn.delegations.length > 0 ||
         turn.approvals.length > 0 ||
+        (turn.takeovers?.length ?? 0) > 0 ||
         turn.assistantFinal ||
         turn.error ||
         turn.cancelled ||
@@ -4311,11 +4565,11 @@ export function ConversationStage({
               <ThinkingBlock text={turn.thinkingText} durationMs={turn.thinkingDurationMs} />
             ) : null}
 
-            {/* 2. Chronologically Interleaved Tool Groups & Structured L2 Approval Cards */}
+            {/* 2. Chronologically Interleaved Tool Groups, L2 Approval Cards & Browser Takeover Cards */}
             {chronologicalBlocks.map((block) =>
               block.kind === "tools" ? (
                 <ToolTimelineGroup key={block.key} tools={block.tools} />
-              ) : (
+              ) : block.kind === "approval" ? (
                 <StructuredApprovalCard
                   key={block.key}
                   approval={block.approval}
@@ -4325,6 +4579,24 @@ export function ConversationStage({
                       turn.cancelled,
                   )}
                   onResolve={(id, decision) => void handleResolveApproval(id, decision)}
+                />
+              ) : (
+                <BrowserTakeoverCard
+                  key={block.key}
+                  hubUrl={hubUrl}
+                  takeover={block.takeover}
+                  liveOverrideStatus={liveTakeoverStatusById.get(block.takeover.takeoverId)}
+                  nodeLabel={
+                    block.takeover.nodeId
+                      ? (() => {
+                          const targetNode = nodeById.get(block.takeover.nodeId);
+                          return targetNode ? formatNodeDisplay(targetNode) : block.takeover.nodeId;
+                        })()
+                      : undefined
+                  }
+                  cancelling={cancellingTakeoverId === block.takeover.takeoverId}
+                  onTakeover={onOpenBrowserTakeover}
+                  onCancel={(id) => void handleCancelTakeover(id)}
                 />
               ),
             )}

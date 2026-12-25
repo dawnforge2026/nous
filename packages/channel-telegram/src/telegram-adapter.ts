@@ -34,7 +34,8 @@ export interface TelegramRawCallback {
 
 export interface TelegramButtonSpec {
   text: string;
-  callbackData: string;
+  callbackData?: string;
+  url?: string;
 }
 
 export interface TelegramTransport {
@@ -78,16 +79,164 @@ export const TELEGRAM_CAPABILITIES: ChannelCapabilities = {
   maxMessageBytes: 3800,
 };
 
-function buildInlineKeyboard(rows?: TelegramButtonSpec[][]): InlineKeyboard | undefined {
+function isNonPublicIpv4(octets: readonly [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  if (a === 0) return true; // 0.0.0.0/8 (unspecified)
+  if (a === 10) return true; // 10.0.0.0/8 (RFC 1918)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC 1918)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC 1918)
+  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+  return false;
+}
+
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  if (!/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return null;
+  const parts = host.split(".").map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return null;
+  }
+  return [parts[0]!, parts[1]!, parts[2]!, parts[3]!];
+}
+
+function parseIpv6Groups(raw: string): number[] | null {
+  const host = raw.split("%")[0] ?? "";
+  const doubleColonParts = host.split("::");
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSegmentList = (seg: string): number[] | null => {
+    if (!seg) return [];
+    const tokens = seg.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (tok.includes(".") && i === tokens.length - 1) {
+        const ipv4 = parseIpv4Octets(tok);
+        if (!ipv4) return null;
+        out.push((ipv4[0] << 8) | ipv4[1], (ipv4[2] << 8) | ipv4[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(tok)) return null;
+        out.push(Number.parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const groups = parseSegmentList(doubleColonParts[0]!);
+    return groups && groups.length === 8 ? groups : null;
+  }
+
+  const left = parseSegmentList(doubleColonParts[0]!);
+  const right = parseSegmentList(doubleColonParts[1]!);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function isNonPublicIpv6(groups: readonly number[]): boolean {
+  if (groups.length !== 8) return true;
+  const g0 = groups[0]!;
+  // :: (unspecified)
+  if (groups.every((g) => g === 0)) return true;
+  // ::1 (loopback)
+  if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) return true;
+  // fc00::/7 (unique local addresses fc00:: - fdff::)
+  if ((g0 & 0xfe00) === 0xfc00) return true;
+  // fe80::/10 (link-local addresses fe80:: - febf::)
+  if ((g0 & 0xffc0) === 0xfe80) return true;
+  // ff00::/8 (multicast)
+  if ((g0 & 0xff00) === 0xff00) return true;
+  // ::ffff:0:0/96 (IPv4-mapped IPv6)
+  if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
+    const g6 = groups[6]!;
+    const g7 = groups[7]!;
+    return isNonPublicIpv4([(g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff]);
+  }
+  return false;
+}
+
+/**
+ * Returns `true` ONLY for public `http:` / `https:` URLs accepted by Telegram inline URL buttons.
+ * Rejects `localhost`, `*.localhost`, `*.local`, bare single-label hostnames, loopback/RFC1918/
+ * link-local/ULA IPv4 & IPv6 literals to avoid Telegram API `400 BUTTON_URL_INVALID`.
+ */
+export function isTelegramPublicHttpUrl(rawUrl: string): boolean {
+  if (typeof rawUrl !== "string") return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+
+  const rawHost = parsed.hostname.toLowerCase();
+  if (!rawHost) return false;
+
+  if (rawHost.startsWith("[") && rawHost.endsWith("]")) {
+    const ipv6 = parseIpv6Groups(rawHost.slice(1, -1));
+    if (!ipv6) return false;
+    return !isNonPublicIpv6(ipv6);
+  }
+
+  const host = rawHost.replace(/\.+$/, "");
+  if (!host) return false;
+
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "local" ||
+    host.endsWith(".local")
+  ) {
+    return false;
+  }
+
+  const ipv4 = parseIpv4Octets(host);
+  if (ipv4) {
+    return !isNonPublicIpv4(ipv4);
+  }
+
+  if (host.includes(":")) {
+    const ipv6 = parseIpv6Groups(host);
+    if (!ipv6) return false;
+    return !isNonPublicIpv6(ipv6);
+  }
+
+  // Reject bare single-label LAN hostnames (e.g. http://my-nas:4096)
+  if (!host.includes(".")) {
+    return false;
+  }
+
+  return true;
+}
+
+export function buildInlineKeyboard(rows?: TelegramButtonSpec[][]): InlineKeyboard | undefined {
   if (!rows || rows.length === 0) return undefined;
   const kb = new InlineKeyboard();
+  let addedAny = false;
   for (let i = 0; i < rows.length; i++) {
-    for (const btn of rows[i]!) {
-      kb.text(btn.text, btn.callbackData);
+    const row = rows[i]!;
+    if (row.length === 0) continue;
+    if (addedAny) kb.row();
+    for (const btn of row) {
+      if (btn.url) {
+        kb.url(btn.text, btn.url);
+      } else if (btn.callbackData) {
+        kb.text(btn.text, btn.callbackData);
+      }
     }
-    if (i < rows.length - 1) kb.row();
+    addedAny = true;
   }
-  return kb;
+  return addedAny ? kb : undefined;
 }
 
 /**
@@ -203,8 +352,9 @@ const CODE_TO_APPROVAL: Record<string, "allow_once" | "allow_session" | "reject"
 };
 
 /**
- * Encodes standard Nous approval and skill_draft button actions into self-contained
- * `<= 64`-byte Telegram `callback_data` tokens so buttons remain functional across Hub restarts.
+ * Encodes standard Nous approval, skill_draft, and browser_takeover button actions into
+ * self-contained `<= 64`-byte Telegram `callback_data` tokens so buttons remain functional
+ * across Hub restarts.
  * Returns `null` when an action uses a custom/oversized payload requiring in-memory lookup.
  */
 export function encodeCompactTelegramCallback(
@@ -235,6 +385,21 @@ export function encodeCompactTelegramCallback(
     const code = payload.action === "approve" ? "a" : "r";
     if (draftId && !draftId.includes(":")) {
       const compact = `d:${code}:${draftId}`;
+      if (Buffer.byteLength(compact, "utf-8") <= MAX_TELEGRAM_CALLBACK_BYTES) {
+        return compact;
+      }
+    }
+  }
+
+  if (
+    payload.kind === "browser_takeover" &&
+    typeof payload.takeoverId === "string" &&
+    (payload.decision === "complete" || payload.decision === "cancel")
+  ) {
+    const takeoverId = payload.takeoverId.trim();
+    const code = payload.decision === "complete" ? "c" : "x";
+    if (takeoverId && !takeoverId.includes(":")) {
+      const compact = `t:${code}:${takeoverId}`;
       if (Buffer.byteLength(compact, "utf-8") <= MAX_TELEGRAM_CALLBACK_BYTES) {
         return compact;
       }
@@ -294,6 +459,24 @@ export function decodeCompactTelegramCallback(
     }
   }
 
+  if (data.startsWith("t:")) {
+    const parts = data.split(":");
+    if (parts.length === 3) {
+      const [, code, takeoverId] = parts;
+      if ((code === "c" || code === "x") && takeoverId) {
+        const decision = code === "c" ? "complete" : "cancel";
+        return {
+          actionId: decision === "complete" ? "complete_takeover" : "cancel_takeover",
+          payload: {
+            kind: "browser_takeover",
+            decision,
+            takeoverId,
+          },
+        };
+      }
+    }
+  }
+
   return null;
 }
 
@@ -301,8 +484,9 @@ export function decodeCompactTelegramCallback(
  * Telegram Channel Adapter (Personal/Home primary):
  * - grammY Long Polling (NAT-friendly, no public domain required)
  * - Maps Telegram Forum Topics (`message_thread_id`) to isolated Sessions
- * - Encodes approval/draft buttons as self-contained <=64-byte restart-safe `callback_data`,
+ * - Encodes approval/draft/takeover buttons as self-contained <=64-byte restart-safe `callback_data`,
  *   with TTL+FIFO bounded fallback storage for arbitrary custom actions
+ * - Degrades private/localhost URL buttons to plain text lines to prevent Telegram `400 BUTTON_URL_INVALID`
  * - Strict `ownerUserIds` allowlist for `sender.isOwner`
  */
 export class TelegramChannelAdapter implements ChannelAdapter {
@@ -345,13 +529,17 @@ export class TelegramChannelAdapter implements ChannelAdapter {
   }
 
   public async send(res: OutboundResponse): Promise<{ externalMessageId: string }> {
-    const buttons = this.encodeActionRows(res);
+    const { buttons, fallbackLines } = this.encodeActionRows(res);
+    const text =
+      fallbackLines.length > 0
+        ? `${res.markdown}\n\n${fallbackLines.join("\n")}`
+        : res.markdown;
 
     if (res.editMessageId) {
       await this.transport.editMessage({
         chatId: res.conversationKey,
         messageId: res.editMessageId,
-        text: res.markdown,
+        text,
         buttons,
       });
       return { externalMessageId: res.editMessageId };
@@ -360,7 +548,7 @@ export class TelegramChannelAdapter implements ChannelAdapter {
     const sent = await this.transport.sendMessage({
       chatId: res.conversationKey,
       threadId: res.threadKey,
-      text: res.markdown,
+      text,
       buttons,
     });
     return { externalMessageId: sent.messageId };
@@ -386,31 +574,53 @@ export class TelegramChannelAdapter implements ChannelAdapter {
     }
   }
 
-  private encodeActionRows(res: OutboundResponse): TelegramButtonSpec[][] | undefined {
-    if (!res.actions || res.actions.length === 0) return undefined;
+  private encodeActionRows(
+    res: OutboundResponse,
+  ): { buttons?: TelegramButtonSpec[][]; fallbackLines: string[] } {
+    if (!res.actions || res.actions.length === 0) {
+      return { buttons: undefined, fallbackLines: [] };
+    }
 
     const now = Date.now();
-    const rows: TelegramButtonSpec[][] = [];
-    for (let i = 0; i < res.actions.length; i += 2) {
-      const slice = res.actions.slice(i, i + 2);
-      rows.push(
-        slice.map((act) => {
-          const compact = encodeCompactTelegramCallback(act.payload);
-          if (compact) {
-            return { text: act.label, callbackData: compact };
-          }
-          this.pruneExpiredCallbacks(now);
-          const token = `cb_${randomBytes(8).toString("hex")}`; // Always 19 bytes (well under Telegram's 64-byte cap)
-          this.callbackPayloads.set(token, {
-            actionId: act.id,
-            payload: act.payload,
-            expiresAt: now + this.callbackTtlMs,
-          });
-          return { text: act.label, callbackData: token };
-        }),
-      );
+    const rendered: TelegramButtonSpec[] = [];
+    const fallbackLines: string[] = [];
+
+    for (const act of res.actions) {
+      if (typeof act.url === "string" && act.url.trim().length > 0) {
+        const cleanUrl = act.url.trim();
+        if (isTelegramPublicHttpUrl(cleanUrl)) {
+          rendered.push({ text: act.label, url: cleanUrl });
+        } else {
+          fallbackLines.push(`${act.label}: ${cleanUrl}`);
+        }
+        continue;
+      }
+
+      const compact = encodeCompactTelegramCallback(act.payload);
+      if (compact) {
+        rendered.push({ text: act.label, callbackData: compact });
+        continue;
+      }
+
+      this.pruneExpiredCallbacks(now);
+      const token = `cb_${randomBytes(8).toString("hex")}`; // Always 19 bytes (well under Telegram's 64-byte cap)
+      this.callbackPayloads.set(token, {
+        actionId: act.id,
+        payload: act.payload,
+        expiresAt: now + this.callbackTtlMs,
+      });
+      rendered.push({ text: act.label, callbackData: token });
     }
-    return rows;
+
+    if (rendered.length === 0) {
+      return { buttons: undefined, fallbackLines };
+    }
+
+    const rows: TelegramButtonSpec[][] = [];
+    for (let i = 0; i < rendered.length; i += 2) {
+      rows.push(rendered.slice(i, i + 2));
+    }
+    return { buttons: rows, fallbackLines };
   }
 
   private async handleMessage(evt: TelegramRawMessage): Promise<void> {

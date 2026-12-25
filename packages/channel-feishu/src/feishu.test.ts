@@ -1,4 +1,9 @@
-import { verifyChannelAdapterContract, type ArtifactBridge } from "@nous/channel-sdk";
+import {
+  buildBrowserTakeoverCard,
+  parseBrowserTakeoverChannelCommand,
+  verifyChannelAdapterContract,
+  type ArtifactBridge,
+} from "@nous/channel-sdk";
 import type { InboundEnvelope } from "@nous/protocol";
 import { describe, expect, it } from "vitest";
 import {
@@ -591,5 +596,136 @@ describe("@nous/channel-feishu", () => {
     ).rejects.toThrow(/code 230001/);
 
     await sdkTransport.stop();
+  });
+
+  it("renders buildBrowserTakeoverCard as Feishu Card 2.0 with open_url button and 2 callback buttons (complete & cancel)", async () => {
+    const takeoverCard = buildBrowserTakeoverCard(
+      "oc_chat_takeover",
+      {
+        id: "tk_feishu_1",
+        reason: "Need SSO MFA login",
+        nodeId: "node-mac-1",
+        profileId: "work-sso",
+        botName: "ops-bot",
+        hintUrl: "https://sso.example.com/login?token=SHOULD_STRIP",
+      },
+      {
+        takeoverUrl:
+          "https://hub.example.com/#/browser?node=node-mac-1&profile=work-sso&takeover=tk_feishu_1&api_token=SECRET",
+        threadKey: "om_root_1",
+        artifactIds: ["art_thumb_feishu"],
+      },
+    );
+
+    const card = buildFeishuCard20(takeoverCard);
+    expect(card.schema).toBe("2.0");
+
+    // Extract all button elements across column_set rows
+    const buttons: Array<Record<string, unknown>> = [];
+    for (const el of card.body.elements) {
+      if (el.tag === "column_set" && Array.isArray(el.columns)) {
+        for (const col of el.columns as Array<Record<string, unknown>>) {
+          if (Array.isArray(col.elements)) {
+            for (const child of col.elements as Array<Record<string, unknown>>) {
+              if (child.tag === "button") buttons.push(child);
+            }
+          }
+        }
+      }
+    }
+
+    expect(buttons).toHaveLength(3);
+
+    // 1. Primary URL button emits Feishu Card 2.0 open_url behavior (no callback, no token)
+    expect(buttons[0]).toMatchObject({
+      tag: "button",
+      type: "primary",
+      text: { tag: "plain_text", content: "立即接管登录" },
+      behaviors: [
+        {
+          type: "open_url",
+          default_url:
+            "https://hub.example.com/#/browser?node=node-mac-1&profile=work-sso&takeover=tk_feishu_1",
+        },
+      ],
+    });
+
+    // 2. Complete takeover button emits callback behavior
+    expect(buttons[1]).toMatchObject({
+      tag: "button",
+      type: "primary",
+      text: { tag: "plain_text", content: "我已完成，交还 Bot 继续" },
+      behaviors: [
+        {
+          type: "callback",
+          value: {
+            actionId: "complete_takeover",
+            kind: "browser_takeover",
+            decision: "complete",
+            takeoverId: "tk_feishu_1",
+          },
+        },
+      ],
+    });
+
+    // 3. Cancel takeover button emits callback behavior
+    expect(buttons[2]).toMatchObject({
+      tag: "button",
+      type: "danger",
+      text: { tag: "plain_text", content: "取消接管" },
+      behaviors: [
+        {
+          type: "callback",
+          value: {
+            actionId: "cancel_takeover",
+            kind: "browser_takeover",
+            decision: "cancel",
+            takeoverId: "tk_feishu_1",
+          },
+        },
+      ],
+    });
+
+    // 4. Verify callback round-trip through FeishuChannelAdapter + strict owner check
+    const mock = createMockFeishuTransport();
+    const adapter = new FeishuChannelAdapter({
+      ownerOpenIds: ["ou_owner"],
+      transport: mock.transport,
+    });
+    const received: InboundEnvelope[] = [];
+    await adapter.start(async (env) => {
+      received.push(env);
+    });
+
+    await mock.emitCardAction({
+      callbackId: "cb_tk_guest",
+      chatId: "oc_chat_takeover",
+      operatorOpenId: "ou_guest",
+      actionValue: {
+        actionId: "complete_takeover",
+        kind: "browser_takeover",
+        decision: "complete",
+        takeoverId: "tk_feishu_1",
+      },
+    });
+    await mock.emitCardAction({
+      callbackId: "cb_tk_owner",
+      chatId: "oc_chat_takeover",
+      operatorOpenId: "ou_owner",
+      actionValue: {
+        actionId: "cancel_takeover",
+        kind: "browser_takeover",
+        decision: "cancel",
+        takeoverId: "tk_feishu_1",
+      },
+    });
+
+    expect(parseBrowserTakeoverChannelCommand(received[0]!)).toBeNull();
+    expect(parseBrowserTakeoverChannelCommand(received[1]!)).toEqual({
+      takeoverId: "tk_feishu_1",
+      decision: "cancel",
+    });
+
+    await adapter.stop();
   });
 });

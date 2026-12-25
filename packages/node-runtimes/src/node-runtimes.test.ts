@@ -19,6 +19,7 @@ import {
   probeBrowserCapabilities,
   resolveAgentBrowserBinary,
   resolveBundledToolBinDirs,
+  resolveDefaultManifestPath,
   resolveManifestTargetKey,
   resolveNpmPackageBin,
   runDoctor,
@@ -710,4 +711,97 @@ describe("@nous/node-runtimes", () => {
     expect(bootstrapPs1).toContain("register-nous-task.ps1");
     expect(bootstrapPs1).not.toMatch(/New-Service|sc\.exe\s+create/i);
   });
+
+  it("v0.7.3 PR-2: resolveDefaultManifestPath works from arbitrary cwd and syncManifestDependencies({ scope: 'browser', dryRun: true }) targets only agent-browser", async () => {
+    const expectedManifest = join(REPO_ROOT, "binary-manifest.json");
+    expect(resolveDefaultManifestPath({ cwd: tmpdir() })).toBe(expectedManifest);
+
+    // Even when process.cwd() is an arbitrary directory (e.g. LaunchAgent / Task Scheduler cwd),
+    // resolveDefaultManifestPath and syncManifestDependencies locate binary-manifest.json reliably.
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(tmpdir());
+      expect(resolveDefaultManifestPath()).toBe(expectedManifest);
+
+      const scopedDry = await syncManifestDependencies({
+        scope: "browser",
+        dryRun: true,
+      });
+      expect(scopedDry.scope).toBe("browser");
+      expect(scopedDry.dryRun).toBe(true);
+      expect(scopedDry.actions).toHaveLength(1);
+      expect(scopedDry.actions[0]?.name).toBe("agent-browser");
+      expect(scopedDry.actions[0]?.kind).toBe("npm_package");
+      expect(scopedDry.actions.some((a) => a.name === "herdr-core")).toBe(false);
+      expect(scopedDry.actions.some((a) => a.name === "@agentclientprotocol/codex-acp")).toBe(false);
+    } finally {
+      process.chdir(prevCwd);
+    }
+
+    // With a manifest requiring an uninstalled agent-browser version + standalone binary + other npm packages,
+    // scope="browser" skips standalone binaries & unrelated npm packages and plans ONLY agent-browser
+    // (defaulting installNpmPackages=true).
+    const scratch = join(tmpdir(), `nous-sync-scope-${Date.now()}`);
+    mkdirSync(scratch, { recursive: true });
+    dirs.push(scratch);
+    const customManifest = join(scratch, "binary-manifest.json");
+    writeFileSync(
+      customManifest,
+      JSON.stringify({
+        schemaVersion: 1,
+        updatedAt: "2026-12-25T00:00:00Z",
+        standaloneBinaries: {
+          "herdr-core": {
+            version: "9.9.9",
+            license: "MIT",
+            role: "pty",
+            targets: {
+              [resolveManifestTargetKey()]: {
+                url: "https://example.invalid/hc.tar.gz",
+                sha256: "0".repeat(64),
+              },
+            },
+          },
+        },
+        npmPackages: {
+          "agent-browser": {
+            version: "9.9.9-test",
+            license: "Apache-2.0",
+            role: "browser",
+          },
+          "@agentclientprotocol/codex-acp": {
+            version: "9.9.9-test",
+            license: "Apache-2.0",
+            role: "acp",
+          },
+        },
+      }),
+    );
+
+    const browserScoped = await syncManifestDependencies({
+      manifestPath: customManifest,
+      scope: "browser",
+      dryRun: true,
+    });
+    expect(browserScoped.scope).toBe("browser");
+    expect(browserScoped.actions).toHaveLength(1);
+    expect(browserScoped.actions[0]).toMatchObject({
+      name: "agent-browser",
+      kind: "npm_package",
+      version: "9.9.9-test",
+      status: "planned",
+    });
+
+    const allScoped = await syncManifestDependencies({
+      manifestPath: customManifest,
+      scope: "all",
+      dryRun: true,
+    });
+    expect(allScoped.scope).toBe("all");
+    expect(allScoped.actions.map((a) => a.name).sort()).toEqual([
+      "@agentclientprotocol/codex-acp",
+      "agent-browser",
+      "herdr-core",
+    ]);
+  }, 15_000);
 });

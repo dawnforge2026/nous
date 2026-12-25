@@ -1,4 +1,11 @@
-import type { DurableEventRecord, SessionSummary, UploadedArtifactRef } from "./api.js";
+import type {
+  BrowserSsoStatus,
+  BrowserTakeoverOrigin,
+  BrowserTakeoverStatus,
+  DurableEventRecord,
+  SessionSummary,
+  UploadedArtifactRef,
+} from "./api.js";
 export {
   extractQuickReplyOptions,
   foldRolloverChains,
@@ -336,6 +343,28 @@ export interface TurnApprovalItem {
   createdAt: number;
 }
 
+export interface TurnTakeoverItem {
+  takeoverId: string;
+  nodeId: string;
+  profileId: string;
+  leaseId?: string;
+  tabLabel?: string;
+  origin?: BrowserTakeoverOrigin;
+  status: BrowserTakeoverStatus;
+  reason: string;
+  hintUrl?: string;
+  checkUrl?: string;
+  loginUrlPattern?: string;
+  screenshotArtifactId?: string;
+  screenshotUrl?: string;
+  resolvedBy?: string;
+  resolvedUrl?: string;
+  ssoStatus?: BrowserSsoStatus;
+  resolutionNote?: string;
+  createdAt: number;
+  resolvedAt?: number;
+}
+
 export interface TurnChildReportItem {
   eventId: string;
   botName: string;
@@ -359,6 +388,7 @@ export interface ConversationTurn {
   steers: Array<{ eventId: string; text: string; createdAt: number }>;
   tools: ToolExecutionStep[];
   approvals: TurnApprovalItem[];
+  takeovers: TurnTakeoverItem[];
   delegations: SessionSummary[];
   thinkingText?: string;
   thinkingDurationMs?: number;
@@ -537,6 +567,32 @@ export function describeToolCall(
   return { label: cleanName, detail: fallbackDetail.slice(0, 90), category: "other" };
 }
 
+const VALID_TAKEOVER_STATUSES = new Set<BrowserTakeoverStatus>([
+  "waiting_human",
+  "in_progress",
+  "completed",
+  "cancelled",
+  "expired",
+  "superseded",
+]);
+
+function normalizeTakeoverStatus(
+  raw: unknown,
+  fallback: BrowserTakeoverStatus,
+): BrowserTakeoverStatus {
+  if (typeof raw === "string" && VALID_TAKEOVER_STATUSES.has(raw as BrowserTakeoverStatus)) {
+    return raw as BrowserTakeoverStatus;
+  }
+  return fallback;
+}
+
+function normalizeSsoStatus(raw: unknown): BrowserSsoStatus | undefined {
+  if (raw === "healthy" || raw === "expired" || raw === "error") {
+    return raw;
+  }
+  return undefined;
+}
+
 function settleTurnAsCancelled(turn: ConversationTurn): void {
   turn.cancelled = true;
   for (const step of turn.tools) {
@@ -548,6 +604,11 @@ function settleTurnAsCancelled(turn: ConversationTurn): void {
     if (!appr.resolvedDecision) {
       appr.resolvedDecision = "cancelled";
       appr.cancelled = true;
+    }
+  }
+  for (const tk of turn.takeovers) {
+    if (tk.status === "waiting_human" || tk.status === "in_progress") {
+      tk.status = "cancelled";
     }
   }
 }
@@ -573,6 +634,7 @@ function isTurnNonEmpty(turn: ConversationTurn): boolean {
       turn.steers.length > 0 ||
       turn.tools.length > 0 ||
       turn.approvals.length > 0 ||
+      turn.takeovers.length > 0 ||
       turn.delegations.length > 0 ||
       turn.thinkingText ||
       turn.assistantFinal ||
@@ -583,8 +645,9 @@ function isTurnNonEmpty(turn: ConversationTurn): boolean {
 
 /**
  * Transforms raw durable `session_events` + child delegation sessions into a structured
- * turn-by-turn conversation timeline (paired tools, inline approvals, delegations, checkpoints,
- * rollback truncation, generation superseding, child_report events, and cancelled cleanup).
+ * turn-by-turn conversation timeline (paired tools, inline approvals, browser takeovers,
+ * delegations, checkpoints, rollback truncation, generation superseding, child_report events,
+ * and cancelled cleanup).
  */
 export function buildConversationTimeline(
   events: DurableEventRecord[],
@@ -601,6 +664,7 @@ export function buildConversationTimeline(
         steers: [],
         tools: [],
         approvals: [],
+        takeovers: [],
         delegations: [],
       };
       turns.set(turnIndex, t);
@@ -609,10 +673,41 @@ export function buildConversationTimeline(
   };
 
   const resolvedApprovals = new Map<string, string>();
+  const resolvedTakeovers = new Map<
+    string,
+    {
+      status: BrowserTakeoverStatus;
+      resolvedBy?: string;
+      resolvedUrl?: string;
+      ssoStatus?: BrowserSsoStatus;
+      resolutionNote?: string;
+      resolvedAt: number;
+    }
+  >();
   for (const evt of events) {
     if (evt.kind === "approval_res") {
       const id = String(evt.payload?.approvalId ?? "");
       if (id) resolvedApprovals.set(id, String(evt.payload?.decision ?? "resolved"));
+    } else if (evt.kind === "browser_takeover_res") {
+      const p = evt.payload ?? {};
+      const id = String(p.takeoverId ?? p.id ?? "");
+      if (id) {
+        const ssoStatus = normalizeSsoStatus(p.ssoStatus);
+        resolvedTakeovers.set(id, {
+          status: normalizeTakeoverStatus(p.status, "completed"),
+          ...(typeof p.resolvedBy === "string" && p.resolvedBy.trim()
+            ? { resolvedBy: p.resolvedBy.trim() }
+            : {}),
+          ...(typeof p.resolvedUrl === "string" && p.resolvedUrl.trim()
+            ? { resolvedUrl: p.resolvedUrl.trim() }
+            : {}),
+          ...(ssoStatus ? { ssoStatus } : {}),
+          ...(typeof p.resolutionNote === "string" && p.resolutionNote.trim()
+            ? { resolutionNote: p.resolutionNote.trim() }
+            : {}),
+          resolvedAt: evt.createdAt,
+        });
+      }
     }
   }
 
@@ -815,6 +910,51 @@ export function buildConversationTimeline(
           resolvedDecision: resolvedApprovals.get(approvalId),
           createdAt: evt.createdAt,
         });
+        break;
+      }
+      case "browser_takeover_req": {
+        const takeoverId = String(p.takeoverId ?? p.id ?? "");
+        if (!takeoverId) break;
+        const resolved = resolvedTakeovers.get(takeoverId);
+        const origin: BrowserTakeoverOrigin | undefined =
+          p.origin === "bot_request" || p.origin === "human_interrupt" ? p.origin : undefined;
+        const initialStatus = normalizeTakeoverStatus(
+          p.status,
+          origin === "human_interrupt" ? "in_progress" : "waiting_human",
+        );
+        const item: TurnTakeoverItem = {
+          takeoverId,
+          nodeId: String(p.nodeId ?? ""),
+          profileId: String(p.profileId ?? ""),
+          ...(typeof p.leaseId === "string" && p.leaseId.trim() ? { leaseId: p.leaseId.trim() } : {}),
+          ...(typeof p.tabLabel === "string" && p.tabLabel.trim() ? { tabLabel: p.tabLabel.trim() } : {}),
+          ...(origin ? { origin } : {}),
+          status: resolved?.status ?? initialStatus,
+          reason: String(p.reason ?? "需要你接管浏览器完成登录或验证"),
+          ...(typeof p.hintUrl === "string" && p.hintUrl.trim() ? { hintUrl: p.hintUrl.trim() } : {}),
+          ...(typeof p.checkUrl === "string" && p.checkUrl.trim() ? { checkUrl: p.checkUrl.trim() } : {}),
+          ...(typeof p.loginUrlPattern === "string" && p.loginUrlPattern.trim()
+            ? { loginUrlPattern: p.loginUrlPattern.trim() }
+            : {}),
+          ...(typeof p.screenshotArtifactId === "string" && p.screenshotArtifactId.trim()
+            ? { screenshotArtifactId: p.screenshotArtifactId.trim() }
+            : {}),
+          ...(typeof p.screenshotUrl === "string" && p.screenshotUrl.trim()
+            ? { screenshotUrl: p.screenshotUrl.trim() }
+            : {}),
+          ...(resolved?.resolvedBy ? { resolvedBy: resolved.resolvedBy } : {}),
+          ...(resolved?.resolvedUrl ? { resolvedUrl: resolved.resolvedUrl } : {}),
+          ...(resolved?.ssoStatus ? { ssoStatus: resolved.ssoStatus } : {}),
+          ...(resolved?.resolutionNote ? { resolutionNote: resolved.resolutionNote } : {}),
+          createdAt: evt.createdAt,
+          ...(resolved?.resolvedAt ? { resolvedAt: resolved.resolvedAt } : {}),
+        };
+        const existingIdx = turn.takeovers.findIndex((t) => t.takeoverId === takeoverId);
+        if (existingIdx >= 0) {
+          turn.takeovers[existingIdx] = item;
+        } else {
+          turn.takeovers.push(item);
+        }
         break;
       }
       case "assistant_final": {

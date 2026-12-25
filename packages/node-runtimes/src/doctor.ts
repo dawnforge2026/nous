@@ -12,12 +12,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
   BinaryManifestSchema,
   type BinaryManifest,
   type NodeCapabilities,
+  type NodeDoctorSyncScope,
   type Platform,
 } from "@nous/protocol";
 import {
@@ -82,12 +84,15 @@ export interface DoctorSyncOptions {
   npmToolsDir?: string;
   dryRun?: boolean;
   installNpmPackages?: boolean;
+  /** Sync scope: `"browser"` installs only pinned `agent-browser` (defaulting `installNpmPackages: true`); `"all"` (default) syncs all manifest items. */
+  scope?: NodeDoctorSyncScope;
   /** Override platform/arch for cross-platform planning or tests. */
   platformOverride?: Platform;
   archOverride?: "x64" | "arm64";
 }
 
 export interface DoctorSyncReport {
+  scope?: NodeDoctorSyncScope;
   platform: string;
   arch: string;
   targetKey: string;
@@ -104,6 +109,28 @@ export function resolveManifestTargetKey(
   const osPrefix = platform === "darwin" ? "macos" : platform === "win32" ? "windows" : "linux";
   const archSuffix = arch === "arm64" ? "aarch64" : "x86_64";
   return `${osPrefix}-${archSuffix}`;
+}
+
+/**
+ * Resolves the bundled `binary-manifest.json` relative to this module's location
+ * (walking up `..` through `../../../../..`) before falling back to `process.cwd()`,
+ * so LaunchAgent / Task Scheduler / systemd daemons never break when started outside repo root.
+ */
+export function resolveDefaultManifestPath(opts: { cwd?: string } = {}): string {
+  const moduleDir = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(moduleDir, "..", "binary-manifest.json"),
+    resolve(moduleDir, "..", "..", "binary-manifest.json"),
+    resolve(moduleDir, "..", "..", "..", "binary-manifest.json"),
+    resolve(moduleDir, "..", "..", "..", "..", "binary-manifest.json"),
+    resolve(moduleDir, "..", "..", "..", "..", "..", "binary-manifest.json"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return resolve(opts.cwd ?? process.cwd(), "binary-manifest.json");
 }
 
 export function computeSha256(data: Buffer): string {
@@ -256,9 +283,12 @@ export async function runDoctor(opts: {
   const searchDirs = resolveBundledToolBinDirs({ extraDirs });
   let manifest: Partial<BinaryManifest> = {};
 
-  if (opts.manifestPath && existsSync(resolve(opts.manifestPath))) {
+  const resolvedManifest = opts.manifestPath
+    ? resolve(opts.manifestPath)
+    : resolveDefaultManifestPath();
+  if (existsSync(resolvedManifest)) {
     manifest = BinaryManifestSchema.parse(
-      JSON.parse(readFileSync(resolve(opts.manifestPath), "utf-8")),
+      JSON.parse(readFileSync(resolvedManifest, "utf-8")),
     );
   }
 
@@ -390,11 +420,13 @@ export async function runDoctor(opts: {
 export async function syncManifestDependencies(
   opts: DoctorSyncOptions = {},
 ): Promise<DoctorSyncReport> {
-  const manifestPath = resolve(opts.manifestPath ?? "binary-manifest.json");
+  const manifestPath = resolve(opts.manifestPath ?? resolveDefaultManifestPath());
   if (!existsSync(manifestPath)) {
     throw new Error(`binary-manifest.json not found at ${manifestPath}`);
   }
   const manifest = BinaryManifestSchema.parse(JSON.parse(readFileSync(manifestPath, "utf-8")));
+  const scope: NodeDoctorSyncScope = opts.scope ?? "all";
+  const installNpmPackages = opts.installNpmPackages ?? (scope === "browser");
   const platform = opts.platformOverride ?? currentPlatform();
   const arch = opts.archOverride ?? currentArch();
   const targetKey = resolveManifestTargetKey(platform, arch);
@@ -407,136 +439,143 @@ export async function syncManifestDependencies(
   const actions: DoctorSyncAction[] = [];
 
   // 1. Standalone binaries (e.g. herdr-core) with strict SHA-256 verification
-  for (const [binName, spec] of Object.entries(manifest.standaloneBinaries)) {
-    const existing = initialReport.checks.find((c) => c.name === binName);
-    if (existing?.status === "ok" && versionMatches(existing.detectedVersion, spec.version)) {
-      actions.push({
-        name: binName,
-        kind: "standalone_binary",
-        version: spec.version,
-        status: "up_to_date",
-        installedPath: existing.path ?? undefined,
-      });
-      continue;
-    }
-
-    const target = spec.targets[targetKey];
-    if (!target) {
-      actions.push({
-        name: binName,
-        kind: "standalone_binary",
-        version: spec.version,
-        status: "skipped",
-        note: `No manifest target published for ${targetKey}`,
-      });
-      continue;
-    }
-
-    if (dryRun) {
-      actions.push({
-        name: binName,
-        kind: "standalone_binary",
-        version: spec.version,
-        status: "planned",
-        url: target.url,
-        expectedSha256: target.sha256,
-        note: `Would download, verify SHA-256, and install into ${installBinDir}`,
-      });
-      continue;
-    }
-
-    const scratch = join(tmpdir(), `nous-sync-${binName}-${Date.now()}`);
-    mkdirSync(scratch, { recursive: true });
-    try {
-      const res = await fetch(target.url);
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status} downloading ${target.url}`);
-      }
-      const bytes = Buffer.from(await res.arrayBuffer());
-      const actualSha256 = computeSha256(bytes);
-      if (actualSha256.toLowerCase() !== target.sha256.toLowerCase()) {
-        throw new Error(
-          `SHA-256 mismatch for ${binName}@${spec.version} (${targetKey}): expected ${target.sha256}, got ${actualSha256}`,
-        );
+  // Skipped when scope === "browser" (only syncs pinned agent-browser).
+  if (scope !== "browser") {
+    for (const [binName, spec] of Object.entries(manifest.standaloneBinaries)) {
+      const existing = initialReport.checks.find((c) => c.name === binName);
+      if (existing?.status === "ok" && versionMatches(existing.detectedVersion, spec.version)) {
+        actions.push({
+          name: binName,
+          kind: "standalone_binary",
+          version: spec.version,
+          status: "up_to_date",
+          installedPath: existing.path ?? undefined,
+        });
+        continue;
       }
 
-      const fileName = basename(new URL(target.url).pathname) || `${binName}.bin`;
-      const downloadPath = join(scratch, fileName);
-      writeFileSync(downloadPath, bytes);
-      mkdirSync(installBinDir, { recursive: true });
+      const target = spec.targets[targetKey];
+      if (!target) {
+        actions.push({
+          name: binName,
+          kind: "standalone_binary",
+          version: spec.version,
+          status: "skipped",
+          note: `No manifest target published for ${targetKey}`,
+        });
+        continue;
+      }
 
-      const installedPaths: string[] = [];
-      if (fileName.endsWith(".tar.gz") || fileName.endsWith(".tgz")) {
-        const extractDir = join(scratch, "extract");
-        mkdirSync(extractDir, { recursive: true });
-        await execFileAsync("tar", ["-xzf", downloadPath, "-C", extractDir], { timeout: 30_000 });
-        for (const f of findExtractedFiles(extractDir)) {
-          const dest = join(installBinDir, basename(f));
-          copyFileSync(f, dest);
-          if (process.platform !== "win32") chmodSync(dest, 0o755);
-          installedPaths.push(dest);
+      if (dryRun) {
+        actions.push({
+          name: binName,
+          kind: "standalone_binary",
+          version: spec.version,
+          status: "planned",
+          url: target.url,
+          expectedSha256: target.sha256,
+          note: `Would download, verify SHA-256, and install into ${installBinDir}`,
+        });
+        continue;
+      }
+
+      const scratch = join(tmpdir(), `nous-sync-${binName}-${Date.now()}`);
+      mkdirSync(scratch, { recursive: true });
+      try {
+        const res = await fetch(target.url);
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status} downloading ${target.url}`);
         }
-      } else if (fileName.endsWith(".zip")) {
-        const extractDir = join(scratch, "extract");
-        mkdirSync(extractDir, { recursive: true });
-        if (process.platform === "win32") {
-          await execFileAsync(
-            "powershell",
-            [
-              "-NoProfile",
-              "-Command",
-              `Expand-Archive -Path '${downloadPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
-            ],
-            { timeout: 30_000 },
+        const bytes = Buffer.from(await res.arrayBuffer());
+        const actualSha256 = computeSha256(bytes);
+        if (actualSha256.toLowerCase() !== target.sha256.toLowerCase()) {
+          throw new Error(
+            `SHA-256 mismatch for ${binName}@${spec.version} (${targetKey}): expected ${target.sha256}, got ${actualSha256}`,
           );
-        } else {
-          await execFileAsync("unzip", ["-o", downloadPath, "-d", extractDir], { timeout: 30_000 });
         }
-        for (const f of findExtractedFiles(extractDir)) {
-          const dest = join(installBinDir, basename(f));
-          copyFileSync(f, dest);
+
+        const fileName = basename(new URL(target.url).pathname) || `${binName}.bin`;
+        const downloadPath = join(scratch, fileName);
+        writeFileSync(downloadPath, bytes);
+        mkdirSync(installBinDir, { recursive: true });
+
+        const installedPaths: string[] = [];
+        if (fileName.endsWith(".tar.gz") || fileName.endsWith(".tgz")) {
+          const extractDir = join(scratch, "extract");
+          mkdirSync(extractDir, { recursive: true });
+          await execFileAsync("tar", ["-xzf", downloadPath, "-C", extractDir], { timeout: 30_000 });
+          for (const f of findExtractedFiles(extractDir)) {
+            const dest = join(installBinDir, basename(f));
+            copyFileSync(f, dest);
+            if (process.platform !== "win32") chmodSync(dest, 0o755);
+            installedPaths.push(dest);
+          }
+        } else if (fileName.endsWith(".zip")) {
+          const extractDir = join(scratch, "extract");
+          mkdirSync(extractDir, { recursive: true });
+          if (process.platform === "win32") {
+            await execFileAsync(
+              "powershell",
+              [
+                "-NoProfile",
+                "-Command",
+                `Expand-Archive -Path '${downloadPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
+              ],
+              { timeout: 30_000 },
+            );
+          } else {
+            await execFileAsync("unzip", ["-o", downloadPath, "-d", extractDir], { timeout: 30_000 });
+          }
+          for (const f of findExtractedFiles(extractDir)) {
+            const dest = join(installBinDir, basename(f));
+            copyFileSync(f, dest);
+            if (process.platform !== "win32") chmodSync(dest, 0o755);
+            installedPaths.push(dest);
+          }
+        } else {
+          const dest = join(installBinDir, fileName);
+          copyFileSync(downloadPath, dest);
           if (process.platform !== "win32") chmodSync(dest, 0o755);
           installedPaths.push(dest);
         }
-      } else {
-        const dest = join(installBinDir, fileName);
-        copyFileSync(downloadPath, dest);
-        if (process.platform !== "win32") chmodSync(dest, 0o755);
-        installedPaths.push(dest);
-      }
 
-      actions.push({
-        name: binName,
-        kind: "standalone_binary",
-        version: spec.version,
-        status: "installed",
-        url: target.url,
-        expectedSha256: target.sha256,
-        actualSha256,
-        installedPath: installedPaths[0] ?? installBinDir,
-      });
-    } catch (err) {
-      actions.push({
-        name: binName,
-        kind: "standalone_binary",
-        version: spec.version,
-        status: "failed",
-        url: target.url,
-        expectedSha256: target.sha256,
-        note: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      rmSync(scratch, { recursive: true, force: true });
+        actions.push({
+          name: binName,
+          kind: "standalone_binary",
+          version: spec.version,
+          status: "installed",
+          url: target.url,
+          expectedSha256: target.sha256,
+          actualSha256,
+          installedPath: installedPaths[0] ?? installBinDir,
+        });
+      } catch (err) {
+        actions.push({
+          name: binName,
+          kind: "standalone_binary",
+          version: spec.version,
+          status: "failed",
+          url: target.url,
+          expectedSha256: target.sha256,
+          note: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        rmSync(scratch, { recursive: true, force: true });
+      }
     }
   }
 
   // 2. Pinned CLI npm packages (agent-browser, codex-acp, claude-agent-acp, sandbox-runtime)
-  const npmCliMap: Array<{ pkg: string; checkName: string }> = [
+  const allNpmCliMap: Array<{ pkg: string; checkName: string }> = [
     { pkg: "agent-browser", checkName: "agent-browser" },
     { pkg: "@agentclientprotocol/codex-acp", checkName: "codex-acp" },
     { pkg: "@agentclientprotocol/claude-agent-acp", checkName: "claude-acp" },
     { pkg: "@anthropic-ai/sandbox-runtime", checkName: "os-sandbox" },
   ];
+  const npmCliMap =
+    scope === "browser"
+      ? allNpmCliMap.filter((item) => item.pkg === "agent-browser")
+      : allNpmCliMap;
 
   for (const item of npmCliMap) {
     const pkgSpec = manifest.npmPackages[item.pkg];
@@ -556,7 +595,7 @@ export async function syncManifestDependencies(
     const pinnedSpec = `${item.pkg}@${pkgSpec.version}`;
     const installCmd = `npm install --prefix ${npmToolsDir} --no-save ${pinnedSpec}`;
 
-    if (dryRun || !opts.installNpmPackages) {
+    if (dryRun || !installNpmPackages) {
       actions.push({
         name: item.pkg,
         kind: "npm_package",
@@ -607,6 +646,7 @@ export async function syncManifestDependencies(
   const allSynced = actions.every((a) => a.status !== "failed");
 
   return {
+    scope,
     platform,
     arch,
     targetKey,

@@ -9,13 +9,21 @@ import {
 } from "./common.js";
 import {
   BrowserActionParamsSchema,
+  BrowserCloseTabParamsSchema,
+  BrowserFocusTabParamsSchema,
   BrowserInputEventSchema,
   BrowserLeaseRequestSchema,
   BrowserListProfilesParamsSchema,
   BrowserListTabsParamsSchema,
+  BrowserNavigateParamsSchema,
+  BrowserPauseLeaseParamsSchema,
+  BrowserResumeLeaseParamsSchema,
   BrowserSsoProbeParamsSchema,
+  BrowserStreamEventSchema,
   BrowserStreamStartParamsSchema,
   BrowserTabLeaseSchema,
+  NodeCapabilitiesUpdateParamsSchema,
+  NodeDoctorSyncParamsSchema,
 } from "./browser.js";
 import { CanonicalTurnEventSchema } from "./events.js";
 import { McpServerConfigSchema } from "./knowledge.js";
@@ -160,15 +168,24 @@ export type WorktreeCheckpointParams = z.infer<typeof WorktreeCheckpointParamsSc
 export const BrowserStreamAckSchema = z.object({
   sessionId: z.string().min(1).optional(),
   profileId: z.string().min(1).optional(),
+  viewerId: z.string().min(1).optional(),
   seq: z.number().int().nonnegative(),
 });
 export type BrowserStreamAck = z.infer<typeof BrowserStreamAckSchema>;
 
 export const BrowserStreamInputRpcSchema = z.object({
   profileId: z.string().min(1),
+  viewerId: z.string().min(1).optional(),
   event: BrowserInputEventSchema,
 });
 export type BrowserStreamInputRpc = z.infer<typeof BrowserStreamInputRpcSchema>;
+
+export const BrowserStreamEventRpcSchema = z.object({
+  profileId: z.string().min(1),
+  viewerId: z.string().min(1).optional(),
+  event: BrowserStreamEventSchema,
+});
+export type BrowserStreamEventRpc = z.infer<typeof BrowserStreamEventRpcSchema>;
 
 export const BrowserReleaseParamsSchema = z.object({
   leaseId: z.string().min(1),
@@ -177,6 +194,7 @@ export type BrowserReleaseParams = z.infer<typeof BrowserReleaseParamsSchema>;
 
 export const BrowserStreamStopParamsSchema = z.object({
   profileId: z.string().min(1),
+  viewerId: z.string().min(1).optional(),
 });
 export type BrowserStreamStopParams = z.infer<typeof BrowserStreamStopParamsSchema>;
 
@@ -303,6 +321,8 @@ export type RpcFrame = z.infer<typeof RpcFrameSchema>;
 export const RpcMethodSchemas = {
   "node.register": NodeRegisterParamsSchema,
   "node.heartbeat": NodeHeartbeatParamsSchema,
+  "node.doctor_sync": NodeDoctorSyncParamsSchema,
+  "node.capabilities_update": NodeCapabilitiesUpdateParamsSchema,
   "session.run_turn": RunTurnParamsSchema,
   "session.steer": SessionSteerParamsSchema,
   "session.cancel": SessionCancelParamsSchema,
@@ -333,6 +353,11 @@ export const RpcMethodSchemas = {
   "browser.acquire": BrowserLeaseRequestSchema,
   "browser.action": BrowserActionParamsSchema,
   "browser.release": BrowserReleaseParamsSchema,
+  "browser.pause_lease": BrowserPauseLeaseParamsSchema,
+  "browser.resume_lease": BrowserResumeLeaseParamsSchema,
+  "browser.focus_tab": BrowserFocusTabParamsSchema,
+  "browser.close_tab": BrowserCloseTabParamsSchema,
+  "browser.navigate": BrowserNavigateParamsSchema,
   "browser.sso_probe": BrowserSsoProbeParamsSchema,
   "browser.list_profiles": BrowserListProfilesParamsSchema,
   "browser.list_tabs": BrowserListTabsParamsSchema,
@@ -340,6 +365,7 @@ export const RpcMethodSchemas = {
   "browser.stream_stop": BrowserStreamStopParamsSchema,
   "browser.stream_ack": BrowserStreamAckSchema,
   "browser.stream_input": BrowserStreamInputRpcSchema,
+  "browser.stream_event": BrowserStreamEventRpcSchema,
 } as const;
 
 export type RpcMethodName = keyof typeof RpcMethodSchemas;

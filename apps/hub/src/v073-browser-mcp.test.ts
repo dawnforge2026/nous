@@ -472,7 +472,7 @@ describe("v0.7.3 Shared Security Infra + Part B4 Browser MCP, Lease Registry & R
     }
   });
 
-  it("[Part B4] exposes 5 L1 nous_browser_* MCP tools (no takeover tool in PR-1), enforces L0 deny, upload L2, ownership, MAX_LEASES_PER_SESSION, ArtifactRef screenshots, reconcile, lifecycle reclamation, and REST routes", async () => {
+  it("[Part B4 + C] exposes 6 L1 nous_browser_* MCP tools, enforces L0 deny, upload L2, ownership, MAX_LEASES_PER_SESSION, ArtifactRef screenshots, reconcile, lifecycle reclamation, and REST routes", async () => {
     const dir = makeDir("nous-v073-browser-mcp");
     const hub = new HubServer({
       dbPath: join(dir, "hub.sqlite"),
@@ -657,26 +657,28 @@ describe("v0.7.3 Shared Security Infra + Part B4 Browser MCP, Lease Registry & R
       permissionLevel: "L0",
     });
 
-    // 1. Verify exact 5 PR-1 browser MCP tools (all L1, NO nous_browser_request_takeover!)
+    // 1. Verify exact 6 PR-1 + PR-2 browser MCP tools (all L1)
     const browserSpecs = hub.tools.listTools().filter((t) => t.name.startsWith("nous_browser_"));
     expect(browserSpecs.map((t) => t.name).sort()).toEqual([
       "nous_browser_act",
       "nous_browser_close",
       "nous_browser_inspect",
       "nous_browser_open",
+      "nous_browser_request_takeover",
       "nous_browser_sso_probe",
     ]);
     for (const spec of browserSpecs) {
       expect(spec.level).toBe("L1");
     }
 
-    // 2. L0 read-only session is blocked on ALL 5 browser tools
+    // 2. L0 read-only session is blocked on ALL 6 browser tools
     const l0Calls = [
       ["nous_browser_open", { profileId: "work-sso", url: "https://app.example.com" }],
       ["nous_browser_act", { action: "click", target: "@e1" }],
       ["nous_browser_inspect", { kind: "url" }],
       ["nous_browser_sso_probe", { profileId: "work-sso", checkUrl: "https://app.example.com" }],
       ["nous_browser_close", { closeAll: true }],
+      ["nous_browser_request_takeover", { profileId: "work-sso", reason: "Need login" }],
     ] as const;
     for (const [toolName, toolArgs] of l0Calls) {
       const res = await callMcpTool(info.baseUrl, hub, sessL0.id, toolName, { ...toolArgs });

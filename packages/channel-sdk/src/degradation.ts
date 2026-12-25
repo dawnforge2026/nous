@@ -3,7 +3,17 @@ import { splitMarkdownLossless } from "./markdown-splitter.js";
 
 function formatDegradedActionsText(actions: OutboundAction[]): string {
   const lines = actions.map((a) => {
+    if (typeof a.url === "string" && a.url.trim().length > 0) {
+      return `- ${a.label}: ${a.url.trim()}`;
+    }
     const p = a.payload;
+    if (
+      p.kind === "browser_takeover" &&
+      typeof p.takeoverId === "string" &&
+      (p.decision === "complete" || p.decision === "cancel")
+    ) {
+      return `- ${a.label}: reply \`/takeover ${p.decision} ${p.takeoverId}\``;
+    }
     if (typeof p.approvalId === "string" && typeof p.decision === "string") {
       const cmd = p.decision === "reject" ? `/reject ${p.approvalId}` : `/approve ${p.approvalId} ${p.decision}`;
       return `- ${a.label}: reply \`${cmd}\``;

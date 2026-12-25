@@ -1,7 +1,15 @@
-import { verifyChannelAdapterContract } from "@nous/channel-sdk";
+import {
+  buildBrowserTakeoverCard,
+  parseBrowserTakeoverChannelCommand,
+  verifyChannelAdapterContract,
+} from "@nous/channel-sdk";
 import type { InboundEnvelope } from "@nous/protocol";
 import { describe, expect, it } from "vitest";
 import {
+  buildInlineKeyboard,
+  decodeCompactTelegramCallback,
+  encodeCompactTelegramCallback,
+  isTelegramPublicHttpUrl,
   TelegramChannelAdapter,
   type TelegramButtonSpec,
   type TelegramRawCallback,
@@ -246,6 +254,214 @@ describe("@nous/channel-telegram", () => {
     });
     // Expired token is silently dropped
     expect(receivedAfterRestart).toHaveLength(2);
+
+    await adapter2.stop();
+  });
+
+  it("validates public HTTP(S) URLs strictly via isTelegramPublicHttpUrl", () => {
+    // Public HTTP(S) URLs -> true
+    expect(isTelegramPublicHttpUrl("https://hub.example.com/#/browser?takeover=tk_1")).toBe(true);
+    expect(isTelegramPublicHttpUrl("http://203.0.113.10:4096/#/browser")).toBe(true);
+    expect(isTelegramPublicHttpUrl("https://my-mac.tail1234.ts.net/#/browser")).toBe(true);
+    expect(isTelegramPublicHttpUrl("http://172.15.0.1:4096")).toBe(true);
+    expect(isTelegramPublicHttpUrl("http://172.32.0.1:4096")).toBe(true);
+    expect(isTelegramPublicHttpUrl("http://[2001:db8::1]:4096/#/browser")).toBe(true);
+
+    // Localhost, .localhost, .local, loopback, RFC1918, link-local, ULA, non-HTTP -> false
+    const privateOrInvalid = [
+      "http://localhost:4096/#/browser",
+      "https://sub.localhost:4096/#/browser",
+      "http://my-macbook.local:4096/#/browser",
+      "http://127.0.0.1:4096/#/browser",
+      "http://127.255.0.1:4096",
+      "http://0.0.0.0:4096",
+      "http://[::1]:4096/#/browser",
+      "http://[::]:4096",
+      "http://10.0.0.5:4096/#/browser",
+      "http://192.168.1.42:4096/#/browser",
+      "http://172.16.0.1:4096",
+      "http://172.31.255.254:4096",
+      "http://169.254.169.254/latest/meta-data",
+      "http://[fc00::1]:4096",
+      "http://[fd12:3456:789a::1]:4096",
+      "http://[fe80::1]:4096",
+      "http://[febf::1]:4096",
+      "http://[::ffff:127.0.0.1]:4096",
+      "http://[::ffff:192.168.1.10]:4096",
+      "http://my-nas:4096",
+      "javascript:alert(1)",
+      "file:///etc/passwd",
+      "ftp://hub.example.com/file",
+      "not-a-url",
+      "",
+    ];
+    for (const url of privateOrInvalid) {
+      expect(isTelegramPublicHttpUrl(url), `expected false for ${url}`).toBe(false);
+    }
+  });
+
+  it("renders public URL as kb.url, degrades localhost/RFC1918 URLs to text fallback with zero URL button, and round-trips <=64B t:c:/t:x: callbacks across restarts", async () => {
+    // 1. Direct compact callback encoding/decoding <= 64 bytes
+    const completeCode = encodeCompactTelegramCallback({
+      kind: "browser_takeover",
+      decision: "complete",
+      takeoverId: "tk_0195a7e2c3f4",
+    });
+    const cancelCode = encodeCompactTelegramCallback({
+      kind: "browser_takeover",
+      decision: "cancel",
+      takeoverId: "tk_0195a7e2c3f4",
+    });
+    expect(completeCode).toBe("t:c:tk_0195a7e2c3f4");
+    expect(cancelCode).toBe("t:x:tk_0195a7e2c3f4");
+    expect(Buffer.byteLength(completeCode!, "utf-8")).toBeLessThanOrEqual(64);
+    expect(Buffer.byteLength(cancelCode!, "utf-8")).toBeLessThanOrEqual(64);
+    expect(decodeCompactTelegramCallback(completeCode!)).toEqual({
+      actionId: "complete_takeover",
+      payload: {
+        kind: "browser_takeover",
+        decision: "complete",
+        takeoverId: "tk_0195a7e2c3f4",
+      },
+    });
+    expect(decodeCompactTelegramCallback(cancelCode!)).toEqual({
+      actionId: "cancel_takeover",
+      payload: {
+        kind: "browser_takeover",
+        decision: "cancel",
+        takeoverId: "tk_0195a7e2c3f4",
+      },
+    });
+
+    // 2. Public URL -> emits kb.url button + 2 compact callback buttons
+    const mock1 = createMockTelegramTransport();
+    const adapter1 = new TelegramChannelAdapter({
+      ownerUserIds: ["10001"],
+      transport: mock1.transport,
+    });
+    await adapter1.start(async () => undefined);
+
+    const publicCard = buildBrowserTakeoverCard(
+      "-100777",
+      {
+        id: "tk_pub_1",
+        reason: "SSO login required",
+        nodeId: "node-1",
+        profileId: "work-sso",
+      },
+      {
+        takeoverUrl: "https://hub.example.com/#/browser?node=node-1&profile=work-sso&takeover=tk_pub_1",
+        threadKey: "12",
+      },
+    );
+    await adapter1.send(publicCard);
+
+    const pubSent = mock1.sent[0]!;
+    expect(pubSent.text).not.toContain("立即接管登录:");
+    const pubButtonsFlat = (pubSent.buttons ?? []).flat();
+    expect(pubButtonsFlat).toEqual([
+      {
+        text: "立即接管登录",
+        url: "https://hub.example.com/#/browser?node=node-1&profile=work-sso&takeover=tk_pub_1",
+      },
+      { text: "我已完成，交还 Bot 继续", callbackData: "t:c:tk_pub_1" },
+      { text: "取消接管", callbackData: "t:x:tk_pub_1" },
+    ]);
+
+    // Verify grammY InlineKeyboard emits a true URL button via kb.url
+    const pubKb = buildInlineKeyboard(pubSent.buttons);
+    expect(pubKb?.inline_keyboard.flat()).toEqual([
+      {
+        text: "立即接管登录",
+        url: "https://hub.example.com/#/browser?node=node-1&profile=work-sso&takeover=tk_pub_1",
+      },
+      { text: "我已完成，交还 Bot 继续", callback_data: "t:c:tk_pub_1" },
+      { text: "取消接管", callback_data: "t:x:tk_pub_1" },
+    ]);
+
+    // 3. Localhost & RFC1918 URLs -> zero URL button, readable text line appended
+    for (const privateUrl of [
+      "http://localhost:4096/#/browser?node=node-1&profile=work-sso&takeover=tk_priv_1",
+      "http://192.168.1.25:4096/#/browser?node=node-1&profile=work-sso&takeover=tk_priv_1",
+    ]) {
+      const privCard = buildBrowserTakeoverCard(
+        "-100777",
+        {
+          id: "tk_priv_1",
+          reason: "Local LAN login",
+          nodeId: "node-1",
+          profileId: "work-sso",
+        },
+        { takeoverUrl: privateUrl },
+      );
+      await adapter1.send(privCard);
+      const privSent = mock1.sent.at(-1)!;
+      const privButtonsFlat = (privSent.buttons ?? []).flat();
+      expect(privButtonsFlat.some((b) => Boolean(b.url))).toBe(false);
+      expect(privButtonsFlat).toEqual([
+        { text: "我已完成，交还 Bot 继续", callbackData: "t:c:tk_priv_1" },
+        { text: "取消接管", callbackData: "t:x:tk_priv_1" },
+      ]);
+      expect(privSent.text).toContain(`立即接管登录: ${privateUrl}`);
+
+      const privKb = buildInlineKeyboard(privSent.buttons);
+      expect(privKb?.inline_keyboard.flat().some((b) => "url" in b)).toBe(false);
+    }
+
+    // 4. URL-only private action omits keyboard completely (buttons === undefined)
+    await adapter1.send({
+      conversationKey: "-100777",
+      markdown: "Open locally",
+      actions: [
+        {
+          id: "open_only",
+          label: "打开本地控制台",
+          style: "primary",
+          url: "http://127.0.0.1:4096/#/browser",
+          payload: {},
+        },
+      ],
+    });
+    expect(mock1.sent.at(-1)?.buttons).toBeUndefined();
+    expect(mock1.sent.at(-1)?.text).toContain("打开本地控制台: http://127.0.0.1:4096/#/browser");
+
+    await adapter1.stop();
+
+    // 5. Simulate restart: brand-new TelegramChannelAdapter decodes t:c: and t:x: statelessly
+    const mock2 = createMockTelegramTransport();
+    const adapter2 = new TelegramChannelAdapter({
+      ownerUserIds: ["10001"],
+      transport: mock2.transport,
+    });
+    const received: InboundEnvelope[] = [];
+    await adapter2.start(async (env) => {
+      received.push(env);
+    });
+
+    await mock2.emitCallback({
+      callbackQueryId: "cq_tk_c",
+      chatId: "-100777",
+      threadId: "12",
+      fromUserId: "10001",
+      fromName: "owner",
+      data: "t:c:tk_pub_1",
+    });
+    await mock2.emitCallback({
+      callbackQueryId: "cq_tk_x",
+      chatId: "-100777",
+      threadId: "12",
+      fromUserId: "99999",
+      fromName: "guest",
+      data: "t:x:tk_pub_1",
+    });
+
+    expect(received).toHaveLength(2);
+    expect(parseBrowserTakeoverChannelCommand(received[0]!)).toEqual({
+      takeoverId: "tk_pub_1",
+      decision: "complete",
+    });
+    // Non-owner rejected by strict owner guard!
+    expect(parseBrowserTakeoverChannelCommand(received[1]!)).toBeNull();
 
     await adapter2.stop();
   });

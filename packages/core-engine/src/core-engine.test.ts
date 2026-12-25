@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  BrowserProfileMetaSchema,
+  BrowserTakeoverRecordSchema,
   RolloverChainResponseSchema,
   TaskTraceResponseSchema,
   WORKSTREAM_BRIEF_MAX_BYTES,
@@ -4898,9 +4900,9 @@ describe("@nous/core-engine", () => {
     raw.close();
 
     const migrated = new CoreDatabase(dbPath);
-    expect(SCHEMA_VERSION).toBe(11);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(11);
     const meta = migrated.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get() as { value: string };
-    expect(meta.value).toBe("11");
+    expect(meta.value).toBe(String(SCHEMA_VERSION));
 
     // idx_events_kind_created exists
     const idx = migrated.db
@@ -5751,6 +5753,593 @@ describe("@nous/core-engine", () => {
     expect(st3Payload!.userPrompt!.indexOf("FIRST_TURN_UNIQUE_PROMPT_MARKER")).toBeLessThan(
       st3Payload!.userPrompt!.indexOf("SECOND_TURN_UNIQUE_PROMPT_MARKER"),
     );
+
+    db.close();
+  });
+
+  it("v0.7.3 [PR-2 Wave 2A]: DB v11 -> v12 upgrades idempotently, creates browser_takeovers + browser_profiles_meta, and keeps sessions/jobs CHECK constraints intact", () => {
+    const dbPath = join(tmpdir(), `nous-v12-mig-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.db`);
+    tempDirs.push(dbPath, `${dbPath}-wal`, `${dbPath}-shm`);
+    const now = Date.now();
+
+    // Seed a legacy v11 database without browser_takeovers / browser_profiles_meta
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '11');
+      CREATE TABLE nodes (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, arch TEXT NOT NULL,
+        public_key TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'online', capabilities TEXT NOT NULL DEFAULT '{}',
+        allowed_roots TEXT NOT NULL DEFAULT '[]', last_heartbeat INTEGER NOT NULL,
+        cpu_load_pct REAL, memory_used_mb REAL, agent_version TEXT, offline_dismissed_at INTEGER,
+        meta_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE TABLE bots (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, default_node_id TEXT NOT NULL,
+        default_provider TEXT NOT NULL, default_model TEXT NOT NULL, default_effort TEXT NOT NULL DEFAULT 'medium',
+        permission_policy TEXT NOT NULL DEFAULT 'L1', max_delegation_depth INTEGER NOT NULL DEFAULT 3,
+        token_budget_per_root INTEGER NOT NULL DEFAULT 10000000, home_dir TEXT NOT NULL,
+        enabled_skills TEXT NOT NULL DEFAULT '[]', config_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, node_id TEXT NOT NULL,
+        parent_session_id TEXT, root_session_id TEXT NOT NULL, edge_kind TEXT NOT NULL DEFAULT 'root',
+        logical_lane_id TEXT, delegation_depth INTEGER NOT NULL DEFAULT 0,
+        entity_key TEXT, title TEXT, source TEXT, project_id TEXT, workstream_id TEXT, stage_tag TEXT,
+        context_mode TEXT NOT NULL DEFAULT 'standard', worktree_id TEXT, worktree_path TEXT, branch_name TEXT,
+        provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL DEFAULT 'medium',
+        context_window_tokens INTEGER NOT NULL DEFAULT 200000, last_turn_input_tokens INTEGER NOT NULL DEFAULT 0,
+        last_turn_context_tokens INTEGER, peak_context_tokens INTEGER NOT NULL DEFAULT 0,
+        native_session_ref TEXT, generation INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'idle' CHECK(status IN ('idle', 'running', 'awaiting_approval', 'checkpointing', 'paused', 'interrupted_unknown', 'closed')),
+        turn_count INTEGER NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0,
+        total_input_tokens INTEGER NOT NULL DEFAULT 0, total_cached_tokens INTEGER NOT NULL DEFAULT 0,
+        total_output_tokens INTEGER NOT NULL DEFAULT 0, continuity_brief TEXT, rolled_over_to TEXT,
+        latest_plan_json TEXT, archived INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE jobs (
+        id TEXT PRIMARY KEY, run_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL,
+        parent_job_id TEXT, node_id TEXT NOT NULL, generation INTEGER NOT NULL,
+        permission_level TEXT NOT NULL DEFAULT 'L1',
+        state TEXT NOT NULL CHECK(state IN ('queued', 'running', 'waiting_approval', 'checkpointing', 'succeeded', 'failed', 'cancelled', 'stalled', 'interrupted_unknown')),
+        last_activity_at INTEGER NOT NULL, error_text TEXT, dismissed_at INTEGER,
+        created_at INTEGER NOT NULL, finished_at INTEGER
+      );
+    `);
+    raw
+      .prepare("INSERT INTO nodes (id, name, platform, arch, public_key, status, last_heartbeat) VALUES ('n1', 'Node1', 'linux', 'x64', 'pk', 'online', ?)")
+      .run(now);
+    raw
+      .prepare("INSERT INTO bots (id, name, default_node_id, default_provider, default_model, home_dir, updated_at) VALUES ('b1', 'Bot1', 'n1', 'codex-acp', 'gpt-5-codex', '/tmp', ?)")
+      .run(now);
+    raw
+      .prepare("INSERT INTO sessions (id, bot_id, node_id, root_session_id, logical_lane_id, provider, model, created_at, updated_at) VALUES ('s1', 'b1', 'n1', 's1', 's1', 'codex-acp', 'gpt-5-codex', ?, ?)")
+      .run(now, now);
+    raw.close();
+
+    // First upgrade v11 -> v12
+    const migrated = new CoreDatabase(dbPath);
+    expect(SCHEMA_VERSION).toBe(12);
+    const meta = migrated.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get() as { value: string };
+    expect(meta.value).toBe("12");
+
+    // Verify tables & indexes exist
+    const tables = migrated.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('browser_takeovers', 'browser_profiles_meta') ORDER BY name ASC")
+      .all() as Array<{ name: string }>;
+    expect(tables.map((t) => t.name)).toEqual(["browser_profiles_meta", "browser_takeovers"]);
+
+    const indexes = migrated.db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_browser_takeovers_status_created', 'idx_browser_takeovers_session_status') ORDER BY name ASC",
+      )
+      .all() as Array<{ name: string }>;
+    expect(indexes.map((i) => i.name)).toEqual([
+      "idx_browser_takeovers_session_status",
+      "idx_browser_takeovers_status_created",
+    ]);
+
+    // Verify sessions.status & jobs.state CHECK constraints were NOT widened or altered
+    expect(() =>
+      migrated.db.prepare("UPDATE sessions SET status = 'waiting_human' WHERE id = 's1'").run(),
+    ).toThrow();
+    expect(() =>
+      migrated.db.prepare("UPDATE sessions SET status = 'paused' WHERE id = 's1'").run(),
+    ).not.toThrow();
+
+    // Seed takeover & profile meta, close, and reopen to verify idempotency & persistence
+    const orch1 = new CoreOrchestrator(migrated, new CoreEventBus());
+    const tk = orch1.createBrowserTakeover({
+      sessionId: "s1",
+      nodeId: "n1",
+      profileId: "work-sso",
+      origin: "bot_request",
+      reason: "SSO login expired",
+      hintUrl: "https://sso.example.com/login",
+    });
+    const pm = orch1.upsertBrowserProfileMeta("n1", "work-sso", {
+      checkUrl: "https://intra.example.com/home",
+      loginUrlPattern: "/login",
+    });
+    migrated.close();
+
+    const reopened = new CoreDatabase(dbPath);
+    const orch2 = new CoreOrchestrator(reopened, new CoreEventBus());
+    expect(orch2.getBrowserTakeover(tk.id)?.id).toBe(tk.id);
+    expect(orch2.getBrowserProfileMeta("n1", "work-sso")?.checkUrl).toBe(pm.checkUrl);
+    reopened.close();
+  });
+
+  it("v0.7.3 [PR-2 Wave 2A]: full durable async browser takeover lifecycle, CAS conflict protection, peek/dispatch, and submitTurn from paused", () => {
+    const { db, bus, orch, bot } = setupEngine();
+    const durableKinds: Array<{ kind: string; payload: unknown }> = [];
+    bus.onDurable((evt) => {
+      durableKinds.push({ kind: evt.kind, payload: evt.payload });
+    });
+
+    const sess = orch.createSession({ botId: bot.id });
+    const turn1 = orch.submitTurn({
+      callerId: "test",
+      requestId: "tk-life-t1",
+      sessionId: sess.id,
+      userPrompt: "Open internal billing dashboard",
+    });
+    expect(orch.getSession(sess.id)?.status).toBe("running");
+
+    // 1. Create takeover while turn is running
+    const tk = orch.createBrowserTakeover({
+      sessionId: sess.id,
+      nodeId: "node-1",
+      profileId: "corp-sso",
+      leaseId: "lease_1",
+      tabLabel: "tab-0",
+      origin: "bot_request",
+      reason: "Scan MFA QR code",
+      hintUrl: "https://sso.example.com/qr",
+      checkUrl: "https://billing.example.com",
+      loginUrlPattern: "/login",
+      screenshotArtifactId: "art_snap_1",
+    });
+    expect(BrowserTakeoverRecordSchema.parse(tk)).toEqual(tk);
+    expect(tk.status).toBe("waiting_human");
+    expect(tk.origin).toBe("bot_request");
+    expect(tk.botId).toBe(bot.id);
+    expect(tk.requestedGeneration).toBe(turn1.generation);
+    expect(tk.turnIndex).toBe(1);
+    expect(tk.expiresAt).toBeGreaterThan(tk.createdAt);
+    expect(orch.hasOpenBrowserTakeover(sess.id)).toBe(true);
+    expect(durableKinds.some((e) => e.kind === "browser_takeover_req")).toBe(true);
+
+    // Human-interrupt takeover starts directly in in_progress
+    const sess2 = orch.createSession({ botId: bot.id });
+    const tkInterrupt = orch.createBrowserTakeover({
+      sessionId: sess2.id,
+      nodeId: "node-1",
+      profileId: "corp-sso",
+      origin: "human_interrupt",
+      reason: "Human paused bot to solve CAPTCHA",
+    });
+    expect(tkInterrupt.status).toBe("in_progress");
+
+    // List filters & FIFO ordering
+    const pendingAll = orch.listPendingBrowserTakeovers();
+    expect(pendingAll.map((r) => r.id)).toEqual([tk.id, tkInterrupt.id]);
+    expect(orch.listPendingBrowserTakeovers({ sessionId: sess.id }).map((r) => r.id)).toEqual([tk.id]);
+    expect(orch.listPendingBrowserTakeovers({ nodeId: "node-1", profileId: "corp-sso" })).toHaveLength(2);
+    expect(orch.listBrowserTakeovers({ status: "open", limit: 1 })).toHaveLength(1);
+
+    // 2. Claim takeover: waiting_human -> in_progress (idempotent on repeat; null on missing)
+    const claimed = orch.markBrowserTakeoverInProgress(tk.id);
+    expect(claimed?.status).toBe("in_progress");
+    const claimedAgain = orch.markBrowserTakeoverInProgress(tk.id);
+    expect(claimedAgain?.status).toBe("in_progress");
+    expect(orch.markBrowserTakeoverInProgress("btk_missing")).toBeNull();
+
+    // 3. Turn finishes -> idle, then transitionSessionToPausedIfTakeoverOpen -> paused
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: turn1.runId,
+      generation: turn1.generation,
+      event: { type: "done", finalText: "Waiting for human SSO login." },
+    });
+    expect(orch.getSession(sess.id)?.status).toBe("idle");
+    expect(orch.transitionSessionToPausedIfTakeoverOpen(sess.id)).toBe(true);
+    expect(orch.getSession(sess.id)?.status).toBe("paused");
+    // Already paused -> returns false
+    expect(orch.transitionSessionToPausedIfTakeoverOpen(sess.id)).toBe(false);
+
+    // 4. Resolve takeover atomically (CAS)
+    const resolved = orch.resolveBrowserTakeover(tk.id, {
+      status: "completed",
+      resolvedBy: "owner:web",
+      resolutionNote: "SSO login completed",
+      resolvedUrl: "https://billing.example.com/overview",
+      ssoStatus: "healthy",
+    });
+    expect(BrowserTakeoverRecordSchema.parse(resolved.takeover)).toEqual(resolved.takeover);
+    expect(resolved.shouldResume).toBe(true);
+    expect(resolved.supersededReason).toBeUndefined();
+    expect(resolved.takeover.status).toBe("completed");
+    expect(resolved.takeover.resolvedBy).toBe("owner:web");
+    expect(resolved.takeover.resolvedUrl).toBe("https://billing.example.com/overview");
+    expect(resolved.takeover.ssoStatus).toBe("healthy");
+    expect(orch.hasOpenBrowserTakeover(sess.id)).toBe(false);
+    // Session remains paused until continuation turn is submitted
+    expect(orch.getSession(sess.id)?.status).toBe("paused");
+
+    // Verify durable browser_takeover_res event persisted & broadcast
+    const resEvts = orch.listSessionEvents(sess.id).filter((e) => e.kind === "browser_takeover_res");
+    expect(resEvts).toHaveLength(1);
+    expect(resEvts[0]?.payload).toMatchObject({
+      takeoverId: tk.id,
+      status: "completed",
+      resolvedBy: "owner:web",
+      resolvedUrl: "https://billing.example.com/overview",
+      ssoStatus: "healthy",
+      resolutionNote: "SSO login completed",
+    });
+    expect(durableKinds.some((e) => e.kind === "browser_takeover_res")).toBe(true);
+
+    // Second resolve MUST throw TAKEOVER_ALREADY_RESOLVED
+    let conflictCode = "";
+    try {
+      orch.resolveBrowserTakeover(tk.id, { status: "completed", resolvedBy: "owner:web" });
+    } catch (err) {
+      expect(err).toBeInstanceOf(GuardrailError);
+      conflictCode = (err as GuardrailError).code;
+    }
+    expect(conflictCode).toBe("TAKEOVER_ALREADY_RESOLVED");
+
+    // markBrowserTakeoverInProgress MUST NOT revert a resolved takeover
+    expect(orch.markBrowserTakeoverInProgress(tk.id)?.status).toBe("completed");
+
+    // Missing takeover throws TAKEOVER_NOT_FOUND
+    let missingCode = "";
+    try {
+      orch.resolveBrowserTakeover("btk_unknown", { status: "cancelled", resolvedBy: "owner" });
+    } catch (err) {
+      expect(err).toBeInstanceOf(GuardrailError);
+      missingCode = (err as GuardrailError).code;
+    }
+    expect(missingCode).toBe("TAKEOVER_NOT_FOUND");
+
+    // 5. Non-destructive peekUndispatchedTakeoverResumes -> markTakeoverResumeDispatched
+    const peek1 = orch.peekUndispatchedTakeoverResumes(sess.id);
+    expect(peek1.map((r) => r.id)).toEqual([tk.id]);
+    // Peeking twice does NOT consume
+    expect(orch.peekUndispatchedTakeoverResumes(sess.id).map((r) => r.id)).toEqual([tk.id]);
+
+    expect(orch.markTakeoverResumeDispatched(tk.id)).toBe(true);
+    expect(orch.markTakeoverResumeDispatched(tk.id)).toBe(false);
+    expect(orch.peekUndispatchedTakeoverResumes(sess.id)).toEqual([]);
+    expect(orch.getBrowserTakeover(tk.id)?.resumeDispatchedAt).toBeTypeOf("number");
+
+    // 6. submitTurn accepts sessions.status === 'paused' and transitions back to 'running'
+    const turn2 = orch.submitTurn({
+      callerId: "hub:takeover_resume",
+      requestId: `takeover_resume_${tk.id}`,
+      sessionId: sess.id,
+      userPrompt: "Human finished SSO login; resume extracting billing report.",
+    });
+    expect(turn2.turnIndex).toBe(2);
+    expect(orch.getSession(sess.id)?.status).toBe("running");
+
+    // Completed history query
+    expect(orch.listBrowserTakeovers({ status: "completed", sessionId: sess.id }).map((r) => r.id)).toEqual([tk.id]);
+    expect(orch.listBrowserTakeovers({ status: "all", sessionId: sess.id }).map((r) => r.id)).toEqual([tk.id]);
+
+    db.close();
+  });
+
+  it("v0.7.3 [PR-2 Wave 2A]: generation fencing marks resolveBrowserTakeover as superseded on generation bump or closed/rolled-over session", () => {
+    const { db, orch, bot } = setupEngine();
+
+    // Case 1: Generation advanced (rollback to same turn bumps generation without superseding turn_index <= targetTurn)
+    const s1 = orch.createSession({ botId: bot.id });
+    const t1 = orch.submitTurn({ callerId: "test", requestId: "gf-1", sessionId: s1.id, userPrompt: "Turn 1" });
+    orch.ingestTurnEvent({
+      sessionId: s1.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: "Done 1" },
+    });
+    const tk1 = orch.createBrowserTakeover({
+      sessionId: s1.id,
+      nodeId: "node-1",
+      profileId: "default",
+      origin: "bot_request",
+      reason: "Login needed at turn 1",
+    });
+    expect(tk1.turnIndex).toBe(1);
+
+    // Roll back to turn 1: turn_index === 1 is NOT > 1, so row stays waiting_human, but generation bumps 1 -> 2
+    orch.prepareRollback({ sessionId: s1.id, targetTurn: 1, supportsNativeRollback: false });
+    expect(orch.getSession(s1.id)?.generation).toBe(2);
+    expect(orch.getBrowserTakeover(tk1.id)?.status).toBe("waiting_human");
+
+    const res1 = orch.resolveBrowserTakeover(tk1.id, {
+      status: "completed",
+      resolvedBy: "owner:web",
+    });
+    expect(res1.shouldResume).toBe(false);
+    expect(res1.supersededReason).toBe("generation_advanced");
+    expect(res1.takeover.status).toBe("superseded");
+    expect(orch.peekUndispatchedTakeoverResumes(s1.id)).toEqual([]);
+    expect(orch.listSessionEvents(s1.id).filter((e) => e.kind === "browser_takeover_res")).toHaveLength(0);
+
+    // Case 2: Session closed directly before resolve
+    const s2 = orch.createSession({ botId: bot.id });
+    const tk2 = orch.createBrowserTakeover({
+      sessionId: s2.id,
+      nodeId: "node-1",
+      profileId: "default",
+      origin: "bot_request",
+      reason: "Login needed",
+    });
+    db.db.prepare("UPDATE sessions SET status = 'closed' WHERE id = ?").run(s2.id);
+
+    // Creating a new takeover on closed session throws SESSION_CLOSED
+    let closedErrCode = "";
+    try {
+      orch.createBrowserTakeover({
+        sessionId: s2.id,
+        nodeId: "node-1",
+        profileId: "default",
+        origin: "bot_request",
+        reason: "Should fail",
+      });
+    } catch (err) {
+      closedErrCode = (err as GuardrailError).code;
+    }
+    expect(closedErrCode).toBe("SESSION_CLOSED");
+
+    const res2 = orch.resolveBrowserTakeover(tk2.id, {
+      status: "completed",
+      resolvedBy: "owner:web",
+    });
+    expect(res2.shouldResume).toBe(false);
+    expect(res2.supersededReason).toBe("session_closed");
+    expect(res2.takeover.status).toBe("superseded");
+    expect(orch.peekUndispatchedTakeoverResumes(s2.id)).toEqual([]);
+
+    // Case 3: Missing session when resolving an orphaned takeover row
+    const s3 = orch.createSession({ botId: bot.id });
+    const tk3 = orch.createBrowserTakeover({
+      sessionId: s3.id,
+      nodeId: "node-1",
+      profileId: "default",
+      origin: "bot_request",
+      reason: "Orphan check",
+    });
+    db.db.prepare("DELETE FROM session_events WHERE session_id = ?").run(s3.id);
+    db.db.prepare("DELETE FROM sessions WHERE id = ?").run(s3.id);
+    const res3 = orch.resolveBrowserTakeover(tk3.id, {
+      status: "completed",
+      resolvedBy: "owner:web",
+    });
+    expect(res3.shouldResume).toBe(false);
+    expect(res3.supersededReason).toBe("session_not_found");
+    expect(res3.takeover.status).toBe("superseded");
+
+    db.close();
+  });
+
+  it("v0.7.3 [PR-2 Wave 2A]: lifecycle hooks (prepareRollback, cancelSessionTree, deleteSession, archive, expireStaleBrowserTakeovers) clean up open takeovers", () => {
+    const { db, bus, orch, bot } = setupEngine();
+    const durableEvents: Array<{ sessionId: string; kind: string; payload: unknown }> = [];
+    bus.onDurable((evt) => {
+      durableEvents.push({ sessionId: evt.sessionId, kind: evt.kind, payload: evt.payload });
+    });
+
+    // 1. prepareRollback supersedes open takeovers with turn_index > targetTurn AND turn_index IS NULL
+    const sRb = orch.createSession({ botId: bot.id });
+    const rbt1 = orch.submitTurn({ callerId: "test", requestId: "rb-1", sessionId: sRb.id, userPrompt: "T1" });
+    orch.ingestTurnEvent({ sessionId: sRb.id, runId: rbt1.runId, generation: rbt1.generation, event: { type: "done", finalText: "A1" } });
+    const tkAtT1 = orch.createBrowserTakeover({
+      sessionId: sRb.id,
+      nodeId: "node-1",
+      profileId: "p1",
+      origin: "bot_request",
+      reason: "Turn 1 takeover",
+    });
+    const rbt2 = orch.submitTurn({ callerId: "test", requestId: "rb-2", sessionId: sRb.id, userPrompt: "T2" });
+    orch.ingestTurnEvent({ sessionId: sRb.id, runId: rbt2.runId, generation: rbt2.generation, event: { type: "done", finalText: "A2" } });
+    const tkAtT2 = orch.createBrowserTakeover({
+      sessionId: sRb.id,
+      nodeId: "node-1",
+      profileId: "p1",
+      origin: "bot_request",
+      reason: "Turn 2 takeover",
+    });
+    const tkUnturned = orch.createBrowserTakeover({
+      sessionId: sRb.id,
+      nodeId: "node-1",
+      profileId: "p1",
+      origin: "human_interrupt",
+      reason: "Unturned takeover",
+    });
+    db.db.prepare("UPDATE browser_takeovers SET turn_index = NULL WHERE id = ?").run(tkUnturned.id);
+
+    orch.prepareRollback({ sessionId: sRb.id, targetTurn: 1, supportsNativeRollback: false });
+    expect(orch.getBrowserTakeover(tkAtT2.id)?.status).toBe("superseded");
+    expect(orch.getBrowserTakeover(tkUnturned.id)?.status).toBe("superseded");
+    expect(orch.getBrowserTakeover(tkAtT1.id)?.status).toBe("waiting_human");
+
+    // 2. cancelSessionTree cancels open takeovers across parent + child and appends browser_takeover_res
+    const parentSess = orch.createSession({ botId: bot.id });
+    const childSess = orch.createSession({ botId: bot.id, parentSessionId: parentSess.id });
+    const tkParent = orch.createBrowserTakeover({
+      sessionId: parentSess.id,
+      nodeId: "node-1",
+      profileId: "p-parent",
+      origin: "bot_request",
+      reason: "Parent SSO",
+    });
+    const tkChild = orch.createBrowserTakeover({
+      sessionId: childSess.id,
+      nodeId: "node-1",
+      profileId: "p-child",
+      origin: "human_interrupt",
+      reason: "Child CAPTCHA",
+    });
+    orch.cancelSessionTree(parentSess.id, "stop_all");
+
+    expect(orch.getBrowserTakeover(tkParent.id)?.status).toBe("cancelled");
+    expect(orch.getBrowserTakeover(tkParent.id)?.resolvedBy).toBe("system:session_cancel");
+    expect(orch.getBrowserTakeover(tkChild.id)?.status).toBe("cancelled");
+    expect(orch.getBrowserTakeover(tkChild.id)?.resolvedBy).toBe("system:session_cancel");
+    expect(orch.peekUndispatchedTakeoverResumes(parentSess.id)).toEqual([]);
+    expect(orch.peekUndispatchedTakeoverResumes(childSess.id)).toEqual([]);
+    expect(
+      durableEvents.some(
+        (e) =>
+          e.sessionId === childSess.id &&
+          e.kind === "browser_takeover_res" &&
+          (e.payload as { takeoverId?: string; resolvedBy?: string }).takeoverId === tkChild.id &&
+          (e.payload as { resolvedBy?: string }).resolvedBy === "system:session_cancel",
+      ),
+    ).toBe(true);
+
+    // 3. deleteSession removes browser_takeovers for deleted session and descendants
+    const delParent = orch.createSession({ botId: bot.id });
+    const delChild = orch.createSession({ botId: bot.id, parentSessionId: delParent.id });
+    const tkDelParent = orch.createBrowserTakeover({
+      sessionId: delParent.id,
+      nodeId: "node-1",
+      profileId: "p-del",
+      origin: "bot_request",
+      reason: "To delete parent",
+    });
+    const tkDelChild = orch.createBrowserTakeover({
+      sessionId: delChild.id,
+      nodeId: "node-1",
+      profileId: "p-del",
+      origin: "bot_request",
+      reason: "To delete child",
+    });
+    orch.deleteSession(delParent.id);
+    expect(orch.getBrowserTakeover(tkDelParent.id)).toBeNull();
+    expect(orch.getBrowserTakeover(tkDelChild.id)).toBeNull();
+    expect(orch.hasOpenBrowserTakeover(delParent.id)).toBe(false);
+
+    // 4. updateSession({ archived: true }) supersedes open takeovers
+    const sArch = orch.createSession({ botId: bot.id });
+    const tkArch = orch.createBrowserTakeover({
+      sessionId: sArch.id,
+      nodeId: "node-1",
+      profileId: "p-arch",
+      origin: "bot_request",
+      reason: "Archived session takeover",
+    });
+    orch.updateSession(sArch.id, { archived: true });
+    expect(orch.getBrowserTakeover(tkArch.id)?.status).toBe("superseded");
+    expect(orch.hasOpenBrowserTakeover(sArch.id)).toBe(false);
+
+    // 5. expireStaleBrowserTakeovers expires stale takeovers, emits durable events, and unpauses only when no other open takeover remains
+    const sExpSingle = orch.createSession({ botId: bot.id });
+    const tkExp1 = orch.createBrowserTakeover({
+      sessionId: sExpSingle.id,
+      nodeId: "node-1",
+      profileId: "p-exp",
+      origin: "bot_request",
+      reason: "Expires soon",
+      expiresInMs: 1_000,
+    });
+    expect(orch.transitionSessionToPausedIfTakeoverOpen(sExpSingle.id)).toBe(true);
+    expect(orch.getSession(sExpSingle.id)?.status).toBe("paused");
+
+    const sExpDual = orch.createSession({ botId: bot.id });
+    const tkExp2a = orch.createBrowserTakeover({
+      sessionId: sExpDual.id,
+      nodeId: "node-1",
+      profileId: "p-exp-a",
+      origin: "bot_request",
+      reason: "Expires soon",
+      expiresInMs: 1_000,
+    });
+    const tkExp2b = orch.createBrowserTakeover({
+      sessionId: sExpDual.id,
+      nodeId: "node-1",
+      profileId: "p-exp-b",
+      origin: "bot_request",
+      reason: "Still fresh",
+      expiresInMs: 60_000,
+    });
+    expect(orch.transitionSessionToPausedIfTakeoverOpen(sExpDual.id)).toBe(true);
+
+    const expired = orch.expireStaleBrowserTakeovers(tkExp1.createdAt + 5_000);
+    expect(expired.map((r) => r.id)).toEqual([tkExp1.id, tkExp2a.id]);
+    expect(orch.getBrowserTakeover(tkExp1.id)?.status).toBe("expired");
+    expect(orch.getBrowserTakeover(tkExp2a.id)?.status).toBe("expired");
+    expect(orch.getBrowserTakeover(tkExp2b.id)?.status).toBe("waiting_human");
+
+    // sExpSingle had no remaining open takeovers -> transitions back to idle
+    expect(orch.getSession(sExpSingle.id)?.status).toBe("idle");
+    // sExpDual still has tkExp2b open -> stays paused
+    expect(orch.getSession(sExpDual.id)?.status).toBe("paused");
+
+    // Durable browser_takeover_res events emitted for expired takeovers
+    const expEvts = orch.listSessionEvents(sExpSingle.id).filter((e) => e.kind === "browser_takeover_res");
+    expect(expEvts).toHaveLength(1);
+    expect(expEvts[0]?.payload).toMatchObject({
+      takeoverId: tkExp1.id,
+      status: "expired",
+    });
+
+    db.close();
+  });
+
+  it("v0.7.3 [PR-2 Wave 2A]: browser_profiles_meta upsert/get/list preserves checkUrl & loginUrlPattern when updating lastSsoStatus", () => {
+    const { db, orch } = setupEngine();
+
+    expect(orch.getBrowserProfileMeta("node-1", "work-sso")).toBeNull();
+    expect(orch.listBrowserProfilesMeta()).toEqual([]);
+
+    // 1. Seed checkUrl & loginUrlPattern
+    const initial = orch.upsertBrowserProfileMeta("node-1", "work-sso", {
+      checkUrl: "https://intra.example.com/dashboard",
+      loginUrlPattern: "/sso/login",
+    });
+    expect(BrowserProfileMetaSchema.parse(initial)).toEqual(initial);
+    expect(initial.checkUrl).toBe("https://intra.example.com/dashboard");
+    expect(initial.loginUrlPattern).toBe("/sso/login");
+    expect(initial.lastSsoStatus).toBeNull();
+
+    // 2. Update lastSsoStatus only -> MUST preserve checkUrl & loginUrlPattern
+    const probedAt = Date.now();
+    const afterProbe = orch.upsertBrowserProfileMeta("node-1", "work-sso", {
+      lastSsoStatus: "healthy",
+      lastSsoUrl: "https://intra.example.com/dashboard",
+      lastSsoDetail: "Authenticated as owner",
+      lastCheckedAt: probedAt,
+    });
+    expect(BrowserProfileMetaSchema.parse(afterProbe)).toEqual(afterProbe);
+    expect(afterProbe.checkUrl).toBe("https://intra.example.com/dashboard");
+    expect(afterProbe.loginUrlPattern).toBe("/sso/login");
+    expect(afterProbe.lastSsoStatus).toBe("healthy");
+    expect(afterProbe.lastSsoUrl).toBe("https://intra.example.com/dashboard");
+    expect(afterProbe.lastSsoDetail).toBe("Authenticated as owner");
+    expect(afterProbe.lastCheckedAt).toBe(probedAt);
+
+    // 3. Explicit null clears a field without clobbering other fields
+    const afterClearPattern = orch.upsertBrowserProfileMeta("node-1", "work-sso", {
+      loginUrlPattern: null,
+    });
+    expect(afterClearPattern.checkUrl).toBe("https://intra.example.com/dashboard");
+    expect(afterClearPattern.loginUrlPattern).toBeNull();
+    expect(afterClearPattern.lastSsoStatus).toBe("healthy");
+
+    // 4. Multi-node listing & filtering
+    orch.upsertBrowserProfileMeta("node-1", "alpha", { lastSsoStatus: "expired" });
+    orch.upsertBrowserProfileMeta("node-2", "home-default", { lastSsoStatus: "error" });
+    expect(orch.listBrowserProfilesMeta("node-1").map((m) => m.profileId)).toEqual(["alpha", "work-sso"]);
+    expect(orch.listBrowserProfilesMeta("node-2").map((m) => m.profileId)).toEqual(["home-default"]);
+    expect(orch.listBrowserProfilesMeta().map((m) => `${m.nodeId}:${m.profileId}`)).toEqual([
+      "node-1:alpha",
+      "node-1:work-sso",
+      "node-2:home-default",
+    ]);
 
     db.close();
   });

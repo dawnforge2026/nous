@@ -13,7 +13,9 @@ import {
   buildApprovalCard,
   buildSkillDraftCard,
   ChannelGateway,
+  isAuthorizedOwner,
   resolveChannelRoute,
+  sanitizeTakeoverUrl,
   type ArtifactBridge,
   type ChannelAdapter,
   type NonOwnerPolicyMode,
@@ -59,18 +61,28 @@ import {
   ArtifactRefSchema,
   BrowserActionNameSchema,
   BrowserActionParamsSchema,
-  BrowserInputEventSchema,
+  BrowserCloseTabParamsSchema,
+  BrowserFocusTabParamsSchema,
   BrowserLeaseRequestSchema,
   BrowserListProfilesParamsSchema,
   BrowserListTabsParamsSchema,
+  BrowserNavigateParamsSchema,
+  BrowserProfileMetaUpsertSchema,
+  BrowserSsoHealthSchema,
   BrowserSsoProbeParamsSchema,
-  BrowserStreamFrameSchema,
+  BrowserStreamClientControlSchema,
+  BrowserStreamEventRpcSchema,
+  BrowserTakeoverCancelInputSchema,
+  BrowserTakeoverCompleteInputSchema,
+  BrowserTakeoverRequestInputSchema,
   classifyToolCategory,
   DelegationWakePolicySchema,
   DraftApprovalScopeSchema,
   HostExecParamsSchema,
   KnowledgeFileWriteInputSchema,
   McpServerConfigSchema,
+  NodeCapabilitiesUpdateParamsSchema,
+  NodeDoctorSyncParamsSchema,
   NodeHeartbeatParamsSchema,
   NodeRegisterParamsSchema,
   ObservatoryRangeSchema,
@@ -106,7 +118,11 @@ import {
   type BrowserActionParams,
   type BrowserListProfilesResult,
   type BrowserListTabsResult,
+  type BrowserSsoHealth,
+  type BrowserSsoStatus,
+  type BrowserStreamMode,
   type BrowserTabLease,
+  type BrowserTakeoverRecord,
   type CanonicalTurnEvent,
   type ChannelRouteRule,
   type CowStrategy,
@@ -114,6 +130,7 @@ import {
   type DelegationWakePolicy,
   type DraftApprovalScope,
   type McpServerConfig,
+  type NodeCapabilities,
   type ObservatoryRange,
   type OutboundResponse,
   type PermissionLevel,
@@ -148,6 +165,24 @@ import {
   verifyChallengeSignature,
   verifySessionCookie,
 } from "./auth.js";
+import {
+  assertHttpOrHttpsUrl,
+  BROWSER_TAKEOVER_PAUSED_INSTRUCTION,
+  BROWSER_TAKEOVER_REQUEST_INSTRUCTION,
+  buildTakeoverDeepLinkUrl,
+  buildTakeoverResumePrompt,
+  CreateBrowserTakeoverRestBodySchema,
+  DEFAULT_INTERACTIVE_PROFILE_LOCK_TTL_MS,
+  extractDoctorSyncResponse,
+  MAX_BROWSER_VIEWERS_PER_PROFILE,
+  mergeBrowserProfilesWithMeta,
+  TakeoverStatusFilterQuerySchema,
+  unwrapStreamFramePayload,
+  type BrowserViewerEntry,
+  type EnrichedBrowserTakeover,
+  type InteractiveProfileLock,
+  type PausedBrowserLeaseEntry,
+} from "./browser-takeover-helpers.js";
 import { ControlledToolGateway } from "./controlled-tools.js";
 
 const STATIC_MIME: Record<string, string> = {
@@ -502,9 +537,17 @@ export interface HubServerOptions {
   browserLeaseSweepIntervalMs?: number;
   /** Idle TTL (ms) after which inactive browser leases without an active stream are reclaimed. Default 30 minutes. */
   browserLeaseIdleTtlMs?: number;
+  /** Inactivity TTL (ms) after which an interactive browser profile lock auto-releases. Default 10 minutes. */
+  interactiveProfileLockTtlMs?: number;
 }
 
 export const MAX_LEASES_PER_SESSION = 5;
+export {
+  DEFAULT_INTERACTIVE_PROFILE_LOCK_TTL_MS,
+  MAX_BROWSER_VIEWERS_PER_PROFILE,
+  type EnrichedBrowserTakeover,
+  type InteractiveProfileLock,
+};
 const DEFAULT_ARTIFACT_PRUNE_INTERVAL_MS = 10 * 60_000;
 const DEFAULT_BROWSER_LEASE_SWEEP_INTERVAL_MS = 60_000;
 const DEFAULT_BROWSER_LEASE_IDLE_TTL_MS = 30 * 60_000;
@@ -662,11 +705,13 @@ export class BrowserLeaseRegistry {
     maxIdleMs: number,
     now = Date.now(),
     isProfileStreamActive?: (nodeId: string, profileId: string) => boolean,
+    shouldPreserveLease?: (lease: TrackedBrowserLease) => boolean,
   ): TrackedBrowserLease[] {
     const expired: TrackedBrowserLease[] = [];
     for (const lease of this.leases.values()) {
       if (now - lease.lastUsedAt <= maxIdleMs) continue;
       if (isProfileStreamActive?.(lease.nodeId, lease.profileId)) continue;
+      if (shouldPreserveLease?.(lease)) continue;
       expired.push(lease);
     }
     return expired;
@@ -1341,8 +1386,18 @@ export class HubServer {
   private readonly nodes = new Map<string, ConnectedNode>();
   private readonly uiClients = new Set<WebSocket>();
   private readonly uiClientAlive = new WeakMap<WebSocket, boolean>();
-  /** Key: `${nodeId}::${profileId}` -> set of Web PWA browser takeover sockets */
-  private readonly browserClients = new Map<string, Set<WebSocket>>();
+  /** Key: `viewerId` -> per-viewer state for `/ws/browser/:nodeId/:profileId` */
+  private readonly browserViewers = new Map<string, BrowserViewerEntry>();
+  /** Key: `${nodeId}::${profileId}` -> set of active `viewerId`s */
+  private readonly browserViewersByProfile = new Map<string, Set<string>>();
+  /** Key: `${nodeId}::${profileId}` -> active exclusive interactive takeover lock (auto-expires after inactivity TTL) */
+  private readonly interactiveProfileLocks = new Map<string, InteractiveProfileLock>();
+  /** Key: `leaseId` -> paused lease metadata for fast-fail Bot MCP intercepts */
+  private readonly pausedLeases = new Map<string, PausedBrowserLeaseEntry>();
+  /** Per-node in-flight mutex for owner-only `POST /api/v1/nodes/:nodeId/doctor/sync` */
+  private readonly doctorSyncInFlight = new Set<string>();
+  /** Guards concurrent async browser takeover resume turn dispatches per session */
+  private readonly takeoverResumeInFlight = new Set<string>();
   /** Key: `${nodeId}::${name}` -> set of interactive PTY WebSocket clients */
   private readonly ptyClients = new Map<string, Set<WebSocket>>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
@@ -1379,6 +1434,7 @@ export class HubServer {
   private readonly artifactPruneIntervalMs: number;
   private readonly browserLeaseSweepIntervalMs: number;
   private readonly browserLeaseIdleTtlMs: number;
+  private readonly interactiveProfileLockTtlMs: number;
   private readonly maxArtifactUploadBytes: number;
   private readonly staticMcpServers: McpServerConfig[];
   private readonly host: string;
@@ -1445,6 +1501,10 @@ export class HubServer {
     this.browserLeaseSweepIntervalMs =
       opts.browserLeaseSweepIntervalMs ?? DEFAULT_BROWSER_LEASE_SWEEP_INTERVAL_MS;
     this.browserLeaseIdleTtlMs = Math.max(1, opts.browserLeaseIdleTtlMs ?? DEFAULT_BROWSER_LEASE_IDLE_TTL_MS);
+    this.interactiveProfileLockTtlMs = Math.max(
+      1,
+      opts.interactiveProfileLockTtlMs ?? DEFAULT_INTERACTIVE_PROFILE_LOCK_TTL_MS,
+    );
     this.maxArtifactUploadBytes = Math.max(1, opts.maxArtifactUploadBytes ?? MAX_ARTIFACT_UPLOAD_BYTES);
     this.staticMcpServers = (opts.mcpServers ?? []).map((srv) => McpServerConfigSchema.parse(srv));
     this.trustedKeys = new Map(Object.entries(opts.trustedNodeKeys ?? {}));
@@ -1498,7 +1558,9 @@ export class HubServer {
       pollIntervalMs: opts.outboxPollMs ?? 30,
       baseRetryDelayMs: opts.outboxBaseRetryDelayMs ?? 500,
       onCheckpointUnlocked: (sessionId) => {
-        void this.flushQueuedChildReportsIfIdle(sessionId);
+        if (!this.handleSessionBecameIdleForTakeovers(sessionId)) {
+          void this.flushQueuedChildReportsIfIdle(sessionId);
+        }
       },
     });
     this.artifacts = new ArtifactStore(
@@ -1626,8 +1688,57 @@ export class HubServer {
         reviewSkillDraft: async ({ draftId, approve }) => {
           return this.reviewAndApplySkillDraft({ draftId, approve });
         },
+        resolveBrowserTakeover: async ({ takeoverId, decision, note, resolvedBy, envelope }) => {
+          if (!isAuthorizedOwner(envelope)) {
+            return {
+              status: "forbidden",
+              error: "FORBIDDEN: Only the owner can resolve browser takeovers.",
+            };
+          }
+          try {
+            const outcome = await this.completeOrCancelBrowserTakeover({
+              takeoverId,
+              decision,
+              resolvedBy,
+              ...(note ? { note } : {}),
+              runSsoProbe: false,
+            });
+            if (outcome.supersededReason) {
+              return {
+                status: outcome.takeover.status,
+                message: `Browser takeover \`${takeoverId}\` was already superseded (${outcome.supersededReason}).`,
+              };
+            }
+            return {
+              status: outcome.takeover.status,
+              message:
+                decision === "complete"
+                  ? `Browser takeover \`${takeoverId}\` completed.${outcome.resumed ? " Resuming Bot session." : ""}`
+                  : `Browser takeover \`${takeoverId}\` cancelled.`,
+            };
+          } catch (err) {
+            if (err instanceof GuardrailError) {
+              return { status: "error", error: `${err.code}: ${err.message}` };
+            }
+            throw err;
+          }
+        },
         cancelSession: async (sessionId, reason) => {
+          const openBefore = this.orchestrator.listPendingBrowserTakeovers({ sessionId });
           const res = this.orchestrator.cancelSessionTree(sessionId, reason);
+          let takeoversChanged = openBefore.length > 0;
+          for (const cancelledId of res.cancelledSessionIds) {
+            this.reclaimSessionBrowserLeases(cancelledId);
+            if (this.cleanupSessionTakeoverRuntimeState(cancelledId, { unpauseOnNode: false })) {
+              takeoversChanged = true;
+            }
+          }
+          if (takeoversChanged) {
+            this.broadcastBrowserTakeoversUpdated("cancelled", undefined, {
+              reason: "session_cancel",
+              sessionIds: res.cancelledSessionIds,
+            });
+          }
           this.wakeAffectedBatchParents(res.affectedBatchParents);
         },
       },
@@ -1657,6 +1768,16 @@ export class HubServer {
       });
     });
     this.unsubscribeUiDurable = this.eventBus.onDurable((evt) => {
+      if (evt.kind === "browser_takeover_req") {
+        this.broadcastUi({
+          scope: "durable",
+          event: {
+            ...evt,
+            payload: this.enrichTakeoverEventPayload(evt.payload),
+          },
+        });
+        return;
+      }
       if (evt.kind === "session_rolled_over") {
         const enrichedPayload = this.enrichRolloverEventPayload(evt.sessionId, evt.payload);
         const wsId =
@@ -2010,9 +2131,25 @@ export class HubServer {
         }
         const nodeId = decodeURIComponent(browserMatch[1]!);
         const profileId = decodeURIComponent(browserMatch[2]!);
-        const maxFps = Number(fullUrl.searchParams.get("maxFps") ?? 15);
+        const rawMaxFps = Number(fullUrl.searchParams.get("maxFps") ?? 15);
+        const maxFps = Number.isFinite(rawMaxFps) ? Math.max(1, Math.min(30, Math.trunc(rawMaxFps))) : 15;
+        const rawMode = fullUrl.searchParams.get("mode")?.trim().toLowerCase();
+        const mode: BrowserStreamMode = rawMode === "spectate" ? "spectate" : "interactive";
+        const leaseId =
+          fullUrl.searchParams.get("lease")?.trim() ||
+          fullUrl.searchParams.get("leaseId")?.trim() ||
+          undefined;
+        const takeoverId =
+          fullUrl.searchParams.get("takeover")?.trim() ||
+          fullUrl.searchParams.get("takeoverId")?.trim() ||
+          undefined;
         this.wss!.handleUpgrade(req, socket, head, (ws) => {
-          void this.handleBrowserProxySocket(ws, nodeId, profileId, Number.isFinite(maxFps) ? maxFps : 15);
+          void this.handleBrowserProxySocket(ws, nodeId, profileId, {
+            maxFps,
+            mode,
+            ...(leaseId ? { leaseId } : {}),
+            ...(takeoverId ? { takeoverId } : {}),
+          });
         });
         return;
       }
@@ -2051,6 +2188,7 @@ export class HubServer {
     for (const adapter of this.channels.listAdapters()) {
       adapter.hydrateBindings?.(this.orchestrator.listChannelBindingsByChannel(adapter.id));
     }
+    this.hydratePausedLeasesFromOpenTakeovers();
     await this.channels.startAll();
     this.outbox.start();
     this.cron.start();
@@ -2156,10 +2294,12 @@ export class HubServer {
       this.artifactPruneTimer.unref?.();
     }
 
-    // Part B4: periodic idle browser lease reclamation (default 60s interval, 30m idle TTL)
+    // Part B4 & C: periodic takeover/lock expiry + idle browser lease reclamation (default 60s interval)
     if (this.browserLeaseSweepIntervalMs > 0) {
       this.browserLeaseSweepTimer = setInterval(() => {
-        void this.reapIdleBrowserLeases().catch(() => undefined);
+        void this.sweepBrowserTakeoversAndLocks()
+          .then(() => this.reapIdleBrowserLeases())
+          .catch(() => undefined);
       }, this.browserLeaseSweepIntervalMs);
       this.browserLeaseSweepTimer.unref?.();
     }
@@ -2207,10 +2347,19 @@ export class HubServer {
     }
     this.uiClients.clear();
 
-    for (const set of this.browserClients.values()) {
-      for (const ws of set) ws.close();
+    for (const viewer of [...this.browserViewers.values()]) {
+      try {
+        viewer.ws.close();
+      } catch {
+        // ignore
+      }
     }
-    this.browserClients.clear();
+    this.browserViewers.clear();
+    this.browserViewersByProfile.clear();
+    this.interactiveProfileLocks.clear();
+    this.pausedLeases.clear();
+    this.doctorSyncInFlight.clear();
+    this.takeoverResumeInFlight.clear();
     this.browserLeases.clear();
 
     for (const set of this.ptyClients.values()) {
@@ -3546,16 +3695,744 @@ export class HubServer {
     this.toolCallCategoriesBySession.delete(sessionId);
     this.tools.clearSessionState(sessionId);
     this.reclaimSessionBrowserLeases(sessionId);
+    this.cleanupSessionTakeoverRuntimeState(sessionId, { unpauseOnNode: false });
   }
 
   public hasActiveBrowserStream(nodeId: string, profileId: string): boolean {
-    const clients = this.browserClients.get(`${nodeId}::${profileId}`);
-    return Boolean(clients && clients.size > 0);
+    const viewers = this.browserViewersByProfile.get(`${nodeId}::${profileId}`);
+    return Boolean(viewers && viewers.size > 0);
+  }
+
+  public getActiveInteractiveProfileLock(
+    nodeId: string,
+    profileId: string,
+    now = Date.now(),
+  ): InteractiveProfileLock | undefined {
+    const key = `${nodeId}::${profileId}`;
+    const lock = this.interactiveProfileLocks.get(key);
+    if (!lock) return undefined;
+    if (now - lock.lastActiveAt > this.interactiveProfileLockTtlMs) {
+      this.interactiveProfileLocks.delete(key);
+      return undefined;
+    }
+    return lock;
+  }
+
+  private acquireInteractiveProfileLock(
+    params: Omit<InteractiveProfileLock, "lastActiveAt"> & { now?: number },
+  ): InteractiveProfileLock {
+    const key = `${params.nodeId}::${params.profileId}`;
+    const resolvedSessionId =
+      params.sessionId ??
+      (params.takeoverId ? this.orchestrator.getBrowserTakeover(params.takeoverId)?.sessionId : undefined) ??
+      (params.leaseId ? this.browserLeases.get(params.leaseId)?.sessionId : undefined);
+    const lock: InteractiveProfileLock = {
+      viewerId: params.viewerId,
+      nodeId: params.nodeId,
+      profileId: params.profileId,
+      ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+      ...(params.takeoverId ? { takeoverId: params.takeoverId } : {}),
+      ...(params.leaseId ? { leaseId: params.leaseId } : {}),
+      ...(params.tabLabel ? { tabLabel: params.tabLabel } : {}),
+      lastActiveAt: params.now ?? Date.now(),
+    };
+    this.interactiveProfileLocks.set(key, lock);
+    return lock;
+  }
+
+  private releaseInteractiveProfileLockByViewer(
+    viewerId: string,
+    nodeId: string,
+    profileId: string,
+  ): void {
+    const key = `${nodeId}::${profileId}`;
+    const lock = this.interactiveProfileLocks.get(key);
+    if (!lock || lock.viewerId !== viewerId) return;
+
+    // Transfer lock smoothly if another connected viewer on this profile is still in interactive mode
+    const viewerIds = this.browserViewersByProfile.get(key);
+    if (viewerIds) {
+      for (const otherId of viewerIds) {
+        if (otherId === viewerId) continue;
+        const other = this.browserViewers.get(otherId);
+        if (other && other.mode === "interactive" && other.ws.readyState === other.ws.OPEN) {
+          this.acquireInteractiveProfileLock({
+            viewerId: other.viewerId,
+            nodeId: other.nodeId,
+            profileId: other.profileId,
+            ...(other.leaseId ? { leaseId: other.leaseId } : {}),
+            ...(other.takeoverId ? { takeoverId: other.takeoverId } : {}),
+          });
+          return;
+        }
+      }
+    }
+    this.interactiveProfileLocks.delete(key);
+  }
+
+  private releaseInteractiveProfileLockForTakeover(
+    takeover: Pick<BrowserTakeoverRecord, "id" | "nodeId" | "profileId" | "leaseId">,
+  ): void {
+    const key = `${takeover.nodeId}::${takeover.profileId}`;
+    const lock = this.interactiveProfileLocks.get(key);
+    if (
+      lock &&
+      (!lock.takeoverId ||
+        lock.takeoverId === takeover.id ||
+        (takeover.leaseId && lock.leaseId === takeover.leaseId))
+    ) {
+      this.interactiveProfileLocks.delete(key);
+    }
+
+    // Downgrade any connected viewer bound to this resolved takeover back to spectate mode
+    const viewerIds = this.browserViewersByProfile.get(key);
+    if (viewerIds) {
+      for (const viewerId of viewerIds) {
+        const viewer = this.browserViewers.get(viewerId);
+        if (!viewer || viewer.takeoverId !== takeover.id) continue;
+        viewer.takeoverId = undefined;
+        if (viewer.mode === "interactive") {
+          viewer.mode = "spectate";
+          if (viewer.ws.readyState === viewer.ws.OPEN) {
+            viewer.ws.send(
+              JSON.stringify({
+                type: "status",
+                profileId: viewer.profileId,
+                viewerId: viewer.viewerId,
+                connected: true,
+                screencasting: true,
+                mode: "spectate",
+                interactiveLockedByOther: this.isInteractiveLockedByOther(
+                  viewer.nodeId,
+                  viewer.profileId,
+                  viewer.viewerId,
+                ),
+                pausedBotCount: this.countFrozenSiblingBots(viewer.nodeId, viewer.profileId),
+              }),
+            );
+          }
+        }
+      }
+    }
+  }
+
+  public sweepStaleInteractiveProfileLocks(now = Date.now()): number {
+    let released = 0;
+    for (const [key, lock] of [...this.interactiveProfileLocks.entries()]) {
+      if (now - lock.lastActiveAt > this.interactiveProfileLockTtlMs) {
+        this.interactiveProfileLocks.delete(key);
+        released += 1;
+      }
+    }
+    return released;
+  }
+
+  private isInteractiveLockedByOther(nodeId: string, profileId: string, viewerId: string): boolean {
+    const lock = this.getActiveInteractiveProfileLock(nodeId, profileId);
+    return Boolean(lock && lock.viewerId !== viewerId);
+  }
+
+  private countFrozenSiblingBots(nodeId: string, profileId: string): number {
+    const sessions = new Set<string>();
+    for (const lease of this.browserLeases.listByNode(nodeId)) {
+      if (lease.profileId !== profileId) continue;
+      if (lease.source !== "mcp") continue;
+      if (this.pausedLeases.has(lease.leaseId)) continue;
+      sessions.add(lease.sessionId);
+    }
+    return sessions.size;
+  }
+
+  private hydratePausedLeasesFromOpenTakeovers(): void {
+    for (const takeover of this.orchestrator.listPendingBrowserTakeovers()) {
+      if (!takeover.leaseId) continue;
+      this.pausedLeases.set(takeover.leaseId, {
+        takeoverId: takeover.id,
+        sessionId: takeover.sessionId,
+        nodeId: takeover.nodeId,
+        profileId: takeover.profileId,
+        pausedAt: takeover.createdAt,
+      });
+    }
+  }
+
+  private unpauseLease(
+    leaseId: string | null | undefined,
+    takeoverId?: string,
+    opts: { notifyNode?: boolean } = {},
+  ): boolean {
+    if (!leaseId) return false;
+    const existing = this.pausedLeases.get(leaseId);
+    if (existing && takeoverId && existing.takeoverId !== takeoverId) {
+      return false;
+    }
+    const deleted = this.pausedLeases.delete(leaseId);
+    const targetNodeId = existing?.nodeId ?? this.browserLeases.get(leaseId)?.nodeId;
+    if (opts.notifyNode !== false && targetNodeId && this.isNodeConnected(targetNodeId)) {
+      void this.callNodeRpc(
+        targetNodeId,
+        "browser.resume_lease",
+        {
+          leaseId,
+          ...(takeoverId ? { takeoverId } : {}),
+        },
+        { priority: "control", timeoutMs: 10_000 },
+      ).catch(() => undefined);
+    }
+    return deleted;
+  }
+
+  private cleanupSessionTakeoverRuntimeState(
+    sessionId: string,
+    opts: { unpauseOnNode?: boolean } = {},
+  ): boolean {
+    const remainingOpenIds = new Set(
+      this.orchestrator.listPendingBrowserTakeovers({ sessionId }).map((t) => t.id),
+    );
+    let changed = false;
+
+    for (const [leaseId, entry] of [...this.pausedLeases.entries()]) {
+      if (entry.sessionId !== sessionId) continue;
+      if (remainingOpenIds.has(entry.takeoverId)) continue;
+      this.pausedLeases.delete(leaseId);
+      changed = true;
+      if (opts.unpauseOnNode !== false && this.isNodeConnected(entry.nodeId)) {
+        void this.callNodeRpc(
+          entry.nodeId,
+          "browser.resume_lease",
+          { leaseId, takeoverId: entry.takeoverId },
+          { priority: "control", timeoutMs: 10_000 },
+        ).catch(() => undefined);
+      }
+    }
+
+    for (const [key, lock] of [...this.interactiveProfileLocks.entries()]) {
+      if (lock.sessionId !== sessionId) continue;
+      if (lock.takeoverId && remainingOpenIds.has(lock.takeoverId)) continue;
+      this.interactiveProfileLocks.delete(key);
+      changed = true;
+    }
+
+    return changed;
+  }
+
+  private signTakeoverScreenshotUrl(artifactId?: string | null): string | undefined {
+    const id = typeof artifactId === "string" ? artifactId.trim() : "";
+    if (!id) return undefined;
+    const token = this.artifacts.signToken(id);
+    return `/api/v1/artifacts/${encodeURIComponent(id)}?token=${encodeURIComponent(token)}`;
+  }
+
+  private enrichTakeoverEventPayload(rawPayload: unknown): unknown {
+    if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
+      return rawPayload;
+    }
+    const payload = rawPayload as Record<string, unknown>;
+    const artifactId =
+      typeof payload.screenshotArtifactId === "string" ? payload.screenshotArtifactId.trim() : "";
+    const screenshotUrl = this.signTakeoverScreenshotUrl(artifactId);
+    if (!screenshotUrl) {
+      return rawPayload;
+    }
+    return {
+      ...payload,
+      screenshotUrl,
+    };
+  }
+
+  private enrichBrowserTakeover(rec: BrowserTakeoverRecord): EnrichedBrowserTakeover {
+    const bot = rec.botId ? this.orchestrator.getBot(rec.botId) : null;
+    const sess = this.orchestrator.getSession(rec.sessionId);
+    const node = this.orchestrator.getNode(rec.nodeId);
+    const screenshotUrl = this.signTakeoverScreenshotUrl(rec.screenshotArtifactId);
+    return {
+      ...rec,
+      ...(bot?.name ? { botName: bot.name } : {}),
+      ...(sess?.title ? { sessionTitle: sess.title } : {}),
+      ...(node?.name ? { nodeName: node.name } : {}),
+      ...(screenshotUrl ? { screenshotUrl } : {}),
+    };
+  }
+
+  private broadcastBrowserTakeoversUpdated(
+    action: string,
+    takeover?: BrowserTakeoverRecord,
+    extra?: Record<string, unknown>,
+  ): void {
+    const enriched = takeover ? this.enrichBrowserTakeover(takeover) : undefined;
+    this.broadcastUi({
+      scope: "durable",
+      event: {
+        kind: "browser_takeovers_updated",
+        ...(enriched ? { sessionId: enriched.sessionId } : {}),
+        payload: {
+          action,
+          ...(enriched
+            ? {
+                takeover: enriched,
+                takeoverId: enriched.id,
+                sessionId: enriched.sessionId,
+                nodeId: enriched.nodeId,
+                profileId: enriched.profileId,
+                status: enriched.status,
+              }
+            : {}),
+          ...(extra ?? {}),
+        },
+        createdAt: Date.now(),
+      },
+    });
+  }
+
+  private applyNodeCapabilitiesUpdate(
+    nodeId: string,
+    capabilities: NodeCapabilities,
+    timestamp?: number,
+  ): NodeRecord | null {
+    const existing = this.orchestrator.getNode(nodeId);
+    if (!existing) return null;
+    const updated = this.orchestrator.upsertNode({
+      id: existing.id,
+      name: existing.name,
+      platform: existing.platform,
+      arch: existing.arch,
+      publicKey: existing.publicKey,
+      capabilities,
+      allowedRoots: existing.allowedRoots,
+      status: this.isNodeConnected(nodeId) ? "online" : existing.status,
+      cpuLoadPct: existing.cpuLoadPct,
+      memoryUsedMb: existing.memoryUsedMb,
+      agentVersion: existing.agentVersion,
+    });
+    const ts = timestamp ?? Date.now();
+    this.broadcastUi({
+      scope: "durable",
+      event: {
+        kind: "nodes_updated",
+        payload: {
+          nodeId,
+          capabilities: updated.capabilities,
+          timestamp: ts,
+        },
+        createdAt: Date.now(),
+      },
+    });
+    return updated;
+  }
+
+  private persistSsoProbeMeta(
+    nodeId: string,
+    profileId: string,
+    rawResult: unknown,
+    opts?: { checkUrl?: string; loginUrlPattern?: string },
+  ): BrowserSsoHealth | null {
+    const candidate =
+      rawResult && typeof rawResult === "object" && !Array.isArray(rawResult) && "health" in rawResult
+        ? (rawResult as { health?: unknown }).health
+        : rawResult;
+    const parsed = BrowserSsoHealthSchema.safeParse(candidate);
+    if (!parsed.success) return null;
+    const health = parsed.data;
+    try {
+      this.orchestrator.upsertBrowserProfileMeta(nodeId, profileId, {
+        ...(opts?.checkUrl ? { checkUrl: opts.checkUrl } : {}),
+        ...(opts?.loginUrlPattern ? { loginUrlPattern: opts.loginUrlPattern } : {}),
+        lastSsoStatus: health.status,
+        lastSsoUrl: health.currentUrl
+          ? (sanitizeTakeoverUrl(health.currentUrl) ?? redactSecrets(health.currentUrl))
+          : null,
+        lastSsoDetail: health.detail ? redactSecrets(health.detail).slice(0, 2000) : null,
+        lastCheckedAt: health.checkedAt,
+      });
+    } catch {
+      // Best-effort metadata persistence; never fail probe RPC response
+    }
+    return health;
+  }
+
+  private pushBrowserTakeoverCardToBoundChannels(takeover: BrowserTakeoverRecord): void {
+    const sess = this.orchestrator.getSession(takeover.sessionId);
+    const generation = sess?.generation ?? takeover.requestedGeneration;
+    const botName = takeover.botId ? this.orchestrator.getBot(takeover.botId)?.name : undefined;
+    const takeoverUrl = buildTakeoverDeepLinkUrl(this.baseUrl, takeover);
+    const bindings = this.orchestrator.listChannelBindingsBySession(takeover.sessionId);
+
+    for (const b of bindings) {
+      if (!this.channels.getAdapter(b.channelId)) continue;
+      const convKey = String(b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey);
+      const threadKey = typeof b.meta.threadKey === "string" ? b.meta.threadKey : undefined;
+      const channelMeta = this.extractBindingChannelMeta(b.meta);
+      const card = ChannelGateway.buildBrowserTakeoverCard(
+        convKey,
+        {
+          id: takeover.id,
+          reason: takeover.reason,
+          nodeId: takeover.nodeId,
+          profileId: takeover.profileId,
+          ...(botName ? { botName } : {}),
+          ...(takeover.hintUrl ? { hintUrl: takeover.hintUrl } : {}),
+        },
+        {
+          ...(takeoverUrl ? { takeoverUrl } : {}),
+          ...(threadKey ? { threadKey } : {}),
+          ...(takeover.screenshotArtifactId ? { artifactIds: [takeover.screenshotArtifactId] } : {}),
+          ...(channelMeta ? { channelMeta } : {}),
+        },
+      );
+      this.orchestrator.enqueueChannelOutbound(takeover.sessionId, b.channelId, generation, card);
+    }
+  }
+
+  private handleSessionBecameIdleForTakeovers(sessionId: string): boolean {
+    const undispatched = this.orchestrator.peekUndispatchedTakeoverResumes(sessionId);
+    if (undispatched.length > 0) {
+      void this.dispatchPendingTakeoverResumes(sessionId);
+      return true;
+    }
+    const paused = this.orchestrator.transitionSessionToPausedIfTakeoverOpen(sessionId);
+    if (paused) {
+      this.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "session_status",
+          sessionId,
+          payload: {
+            sessionId,
+            status: "paused",
+            reason: "browser_takeover",
+          },
+          createdAt: Date.now(),
+        },
+      });
+      this.broadcastBrowserTakeoversUpdated("session_paused", undefined, {
+        sessionId,
+        status: "paused",
+      });
+      return true;
+    }
+    return false;
+  }
+
+  public async dispatchPendingTakeoverResumes(sessionId: string): Promise<boolean> {
+    if (this.takeoverResumeInFlight.has(sessionId)) return false;
+    const sess = this.orchestrator.getSession(sessionId);
+    if (!sess || (sess.status !== "idle" && sess.status !== "paused") || sess.rolledOverTo !== null) {
+      return false;
+    }
+
+    const pending = this.orchestrator.peekUndispatchedTakeoverResumes(sessionId);
+    if (pending.length === 0) return false;
+
+    const rec = pending[0]!;
+    this.takeoverResumeInFlight.add(sessionId);
+    try {
+      let effectiveLeaseId = rec.leaseId ?? undefined;
+      let reacquiredLease = false;
+
+      if (rec.status === "completed") {
+        const liveLease = effectiveLeaseId ? this.browserLeases.get(effectiveLeaseId) : undefined;
+        const leaseStillLive = Boolean(
+          liveLease && liveLease.nodeId === rec.nodeId && liveLease.sessionId === sess.id,
+        );
+        if (leaseStillLive && effectiveLeaseId) {
+          this.browserLeases.touch(
+            effectiveLeaseId,
+            rec.resolvedUrl ? { url: rec.resolvedUrl } : undefined,
+          );
+        } else if (this.isNodeConnected(rec.nodeId)) {
+          // NodeAgent restarted or original lease was lost: best-effort re-acquire lease reusing persistent Chrome cookies
+          try {
+            const targetUrl =
+              sanitizeTakeoverUrl(rec.resolvedUrl) ??
+              sanitizeTakeoverUrl(rec.hintUrl) ??
+              sanitizeTakeoverUrl(rec.checkUrl);
+            const acquireReq = BrowserLeaseRequestSchema.parse({
+              profileId: rec.profileId,
+              sessionId: sess.id,
+              ...(targetUrl ? { initialUrl: targetUrl } : {}),
+              allowedDomains: [],
+            });
+            const acquiredRaw = await this.callNodeRpc<unknown>(
+              rec.nodeId,
+              "browser.acquire",
+              acquireReq,
+              { timeoutMs: 45_000 },
+            );
+            const acquired = unwrapAcquiredBrowserLease(acquiredRaw);
+            if (acquired) {
+              this.browserLeases.register({
+                leaseId: acquired.leaseId,
+                nodeId: rec.nodeId,
+                profileId: acquired.profileId ?? rec.profileId,
+                sessionId: sess.id,
+                allowedDomains: [],
+                ephemeral: false,
+                lastUsedAt: acquired.lastUsedAt ?? acquired.createdAt ?? Date.now(),
+                source: "mcp",
+                tabIndex: acquired.tabIndex,
+                targetId: acquired.targetId,
+                url: acquired.url ?? targetUrl,
+              });
+              effectiveLeaseId = acquired.leaseId;
+              reacquiredLease = true;
+            } else {
+              effectiveLeaseId = undefined;
+            }
+          } catch {
+            // Non-fatal: continuation turn still informs Bot to open a tab if needed
+            effectiveLeaseId = undefined;
+          }
+        }
+      }
+
+      const bot = this.orchestrator.getBot(sess.botId);
+      const cwd =
+        this.sessionLastCwd.get(sess.id) ??
+        (sess.worktreePath?.trim() || undefined) ??
+        (bot?.homeDir?.trim() || undefined) ??
+        this.defaultCwd ??
+        process.cwd();
+      const userPrompt = buildTakeoverResumePrompt({
+        takeover: rec,
+        effectiveLeaseId,
+        reacquiredLease,
+      });
+
+      await this.submitTurnWithBriefRefreshAsync({
+        callerId: "hub:browser_takeover",
+        requestId: `takeover_resume_${rec.id}`,
+        sessionId: sess.id,
+        cwd,
+        userPrompt,
+        useSandbox: this.defaultUseSandbox,
+      });
+
+      // Mark dispatched ONLY AFTER continuation turn submission succeeds
+      this.orchestrator.markTakeoverResumeDispatched(rec.id);
+      return true;
+    } catch {
+      // Leave resume_dispatched_at NULL so a subsequent idle transition or retry can still resume
+      return false;
+    } finally {
+      this.takeoverResumeInFlight.delete(sessionId);
+    }
+  }
+
+  private async completeOrCancelBrowserTakeover(params: {
+    takeoverId: string;
+    decision: "complete" | "cancel";
+    resolvedBy: string;
+    note?: string;
+    runSsoProbe?: boolean;
+    checkUrl?: string;
+    loginUrlPattern?: string;
+  }): Promise<{
+    ok: true;
+    takeover: EnrichedBrowserTakeover;
+    resumed: boolean;
+    supersededReason?: string;
+    sso?: BrowserSsoHealth;
+  }> {
+    const existing = this.orchestrator.getBrowserTakeover(params.takeoverId);
+    if (!existing) {
+      throw new GuardrailError("TAKEOVER_NOT_FOUND", `Unknown browser takeover: ${params.takeoverId}`);
+    }
+    if (existing.status !== "waiting_human" && existing.status !== "in_progress") {
+      throw new GuardrailError(
+        "TAKEOVER_ALREADY_RESOLVED",
+        `Browser takeover ${params.takeoverId} is already resolved (${existing.status})`,
+      );
+    }
+
+    let resolvedUrl: string | undefined;
+    let ssoStatus: BrowserSsoStatus | undefined;
+    let ssoResult: BrowserSsoHealth | undefined;
+
+    if (params.decision === "complete" && this.isNodeConnected(existing.nodeId)) {
+      const profileMeta = this.orchestrator.getBrowserProfileMeta(existing.nodeId, existing.profileId);
+      const effectiveCheckUrl =
+        params.checkUrl ?? existing.checkUrl ?? profileMeta?.checkUrl ?? undefined;
+      const effectiveLoginPattern =
+        params.loginUrlPattern ?? existing.loginUrlPattern ?? profileMeta?.loginUrlPattern ?? undefined;
+      const liveLeaseId =
+        existing.leaseId && this.browserLeases.get(existing.leaseId)?.nodeId === existing.nodeId
+          ? existing.leaseId
+          : undefined;
+      const shouldProbe =
+        params.runSsoProbe !== false &&
+        Boolean(effectiveCheckUrl) &&
+        (params.runSsoProbe === true || Boolean(params.checkUrl || existing.checkUrl));
+
+      if (shouldProbe && effectiveCheckUrl) {
+        try {
+          const probeParams = BrowserSsoProbeParamsSchema.parse({
+            profileId: existing.profileId,
+            checkUrl: effectiveCheckUrl,
+            ...(effectiveLoginPattern ? { loginUrlPattern: effectiveLoginPattern } : {}),
+            ...(liveLeaseId ? { leaseId: liveLeaseId } : {}),
+          });
+          const rawProbe = await this.callNodeRpc<unknown>(
+            existing.nodeId,
+            "browser.sso_probe",
+            probeParams,
+            { timeoutMs: 25_000 },
+          );
+          const health = this.persistSsoProbeMeta(existing.nodeId, existing.profileId, rawProbe, {
+            checkUrl: effectiveCheckUrl,
+            loginUrlPattern: effectiveLoginPattern,
+          });
+          if (health) {
+            ssoResult = health;
+            ssoStatus = health.status;
+            if (health.currentUrl) {
+              resolvedUrl = sanitizeTakeoverUrl(health.currentUrl) ?? redactSecrets(health.currentUrl);
+            }
+          }
+        } catch {
+          // Best-effort pre-complete live check; fall back to get_url if available
+        }
+      }
+
+      if (!resolvedUrl && liveLeaseId) {
+        try {
+          const urlRes = await this.callNodeRpc<{ output?: unknown; url?: unknown }>(
+            existing.nodeId,
+            "browser.action",
+            BrowserActionParamsSchema.parse({
+              leaseId: liveLeaseId,
+              action: "get_url",
+              observe: false,
+            }),
+            { timeoutMs: 10_000 },
+          );
+          const rawUrl =
+            typeof urlRes?.url === "string"
+              ? urlRes.url.trim()
+              : typeof urlRes?.output === "string"
+                ? urlRes.output.trim()
+                : "";
+          if (rawUrl) {
+            resolvedUrl = sanitizeTakeoverUrl(rawUrl) ?? undefined;
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+
+    const resolved = this.orchestrator.resolveBrowserTakeover(params.takeoverId, {
+      status: params.decision === "complete" ? "completed" : "cancelled",
+      resolvedBy: params.resolvedBy,
+      ...(params.note !== undefined && params.note.trim().length > 0
+        ? { resolutionNote: redactSecrets(params.note.trim()) }
+        : {}),
+      ...(resolvedUrl ? { resolvedUrl } : {}),
+      ...(ssoStatus ? { ssoStatus } : {}),
+    });
+
+    this.releaseInteractiveProfileLockForTakeover(resolved.takeover);
+    this.unpauseLease(resolved.takeover.leaseId, resolved.takeover.id, { notifyNode: true });
+    this.broadcastBrowserTakeoversUpdated(resolved.takeover.status, resolved.takeover, {
+      ...(resolved.supersededReason ? { supersededReason: resolved.supersededReason } : {}),
+    });
+
+    let resumed = false;
+    if (resolved.shouldResume) {
+      resumed = await this.dispatchPendingTakeoverResumes(resolved.takeover.sessionId);
+    }
+
+    return {
+      ok: true,
+      takeover: this.enrichBrowserTakeover(resolved.takeover),
+      resumed,
+      ...(resolved.supersededReason ? { supersededReason: resolved.supersededReason } : {}),
+      ...(ssoResult ? { sso: ssoResult } : {}),
+    };
+  }
+
+  public async sweepBrowserTakeoversAndLocks(
+    now = Date.now(),
+  ): Promise<{ expiredTakeoverIds: string[]; releasedLocks: number }> {
+    const releasedLocks = this.sweepStaleInteractiveProfileLocks(now);
+    const expired = this.orchestrator.expireStaleBrowserTakeovers(now);
+    for (const rec of expired) {
+      this.unpauseLease(rec.leaseId, rec.id, { notifyNode: true });
+      this.releaseInteractiveProfileLockForTakeover(rec);
+    }
+    if (expired.length > 0) {
+      this.broadcastBrowserTakeoversUpdated("expired", undefined, {
+        expiredIds: expired.map((r) => r.id),
+      });
+    }
+    return {
+      expiredTakeoverIds: expired.map((r) => r.id),
+      releasedLocks,
+    };
+  }
+
+  private deliverToBrowserViewers(
+    nodeId: string,
+    profileId: string,
+    viewerId: string | undefined,
+    payload: unknown,
+  ): void {
+    const rawStr = JSON.stringify(payload);
+    if (viewerId) {
+      const viewer = this.browserViewers.get(viewerId);
+      if (
+        viewer &&
+        viewer.nodeId === nodeId &&
+        viewer.profileId === profileId &&
+        viewer.ws.readyState === viewer.ws.OPEN
+      ) {
+        viewer.ws.send(rawStr);
+      }
+      return;
+    }
+    const viewerIds = this.browserViewersByProfile.get(`${nodeId}::${profileId}`);
+    if (!viewerIds || viewerIds.size === 0) return;
+    for (const id of viewerIds) {
+      const viewer = this.browserViewers.get(id);
+      if (viewer && viewer.ws.readyState === viewer.ws.OPEN) {
+        viewer.ws.send(rawStr);
+      }
+    }
+  }
+
+  private closeBrowserViewersForNode(nodeId: string, reason: string): void {
+    for (const [key, lock] of [...this.interactiveProfileLocks.entries()]) {
+      if (lock.nodeId === nodeId) {
+        this.interactiveProfileLocks.delete(key);
+      }
+    }
+    for (const viewer of [...this.browserViewers.values()]) {
+      if (viewer.nodeId !== nodeId) continue;
+      if (viewer.ws.readyState === viewer.ws.OPEN) {
+        try {
+          viewer.ws.send(
+            JSON.stringify({
+              type: "stream_closed",
+              profileId: viewer.profileId,
+              viewerId: viewer.viewerId,
+              reason,
+            }),
+          );
+        } catch {
+          // ignore
+        }
+        try {
+          viewer.ws.close(1012, reason);
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
 
   private reclaimSessionBrowserLeases(sessionId: string): void {
     const removed = this.browserLeases.deleteBySession(sessionId);
     for (const lease of removed) {
+      this.pausedLeases.delete(lease.leaseId);
       if (this.isNodeConnected(lease.nodeId)) {
         void this.callNodeRpc(
           lease.nodeId,
@@ -3571,12 +4448,28 @@ export class HubServer {
     now = Date.now(),
     maxIdleMs = this.browserLeaseIdleTtlMs,
   ): Promise<string[]> {
-    const expired = this.browserLeases.findIdleLeases(maxIdleMs, now, (nodeId, profileId) =>
-      this.hasActiveBrowserStream(nodeId, profileId),
+    const openTakeovers = this.orchestrator.listPendingBrowserTakeovers();
+    const openTakeoverLeaseIds = new Set<string>();
+    const openTakeoverSessionProfiles = new Set<string>();
+    for (const t of openTakeovers) {
+      if (t.leaseId) openTakeoverLeaseIds.add(t.leaseId);
+      openTakeoverSessionProfiles.add(`${t.sessionId}::${t.nodeId}::${t.profileId}`);
+    }
+
+    const expired = this.browserLeases.findIdleLeases(
+      maxIdleMs,
+      now,
+      (nodeId, profileId) => this.hasActiveBrowserStream(nodeId, profileId),
+      (lease) =>
+        this.pausedLeases.has(lease.leaseId) ||
+        openTakeoverLeaseIds.has(lease.leaseId) ||
+        openTakeoverSessionProfiles.has(`${lease.sessionId}::${lease.nodeId}::${lease.profileId}`) ||
+        Boolean(this.getActiveInteractiveProfileLock(lease.nodeId, lease.profileId, now)),
     );
     const reapedIds: string[] = [];
     for (const lease of expired) {
       this.browserLeases.delete(lease.leaseId);
+      this.pausedLeases.delete(lease.leaseId);
       reapedIds.push(lease.leaseId);
       if (this.isNodeConnected(lease.nodeId)) {
         await this.callNodeRpc(
@@ -3595,11 +4488,16 @@ export class HubServer {
     activeBrowserLeases: BrowserTabLease[],
   ): void {
     const reportedIds = new Set(activeBrowserLeases.map((l) => l.leaseId));
+    const openTakeoversByLease = new Map<string, BrowserTakeoverRecord>();
+    for (const t of this.orchestrator.listPendingBrowserTakeovers({ nodeId })) {
+      if (t.leaseId) openTakeoversByLease.set(t.leaseId, t);
+    }
 
     // 1. Drop Hub-side leases for this node that are no longer reported by the node
     for (const hubLease of this.browserLeases.listByNode(nodeId)) {
       if (!reportedIds.has(hubLease.leaseId)) {
         this.browserLeases.delete(hubLease.leaseId);
+        this.pausedLeases.delete(hubLease.leaseId);
       }
     }
 
@@ -3635,6 +4533,7 @@ export class HubServer {
       const sess = this.orchestrator.getSession(reported.sessionId);
       if (!sess || sess.status === "closed" || sess.archived) {
         this.browserLeases.delete(reported.leaseId);
+        this.pausedLeases.delete(reported.leaseId);
         void this.callNodeRpc(
           nodeId,
           "browser.release",
@@ -3661,6 +4560,33 @@ export class HubServer {
         targetId: reported.targetId,
         url: reported.url ?? existing?.url,
       });
+
+      const openTakeover = openTakeoversByLease.get(reported.leaseId);
+      if (openTakeover) {
+        this.pausedLeases.set(reported.leaseId, {
+          takeoverId: openTakeover.id,
+          sessionId: openTakeover.sessionId,
+          nodeId,
+          profileId: reported.profileId,
+          pausedAt: openTakeover.createdAt,
+        });
+        if (!reported.paused) {
+          void this.callNodeRpc(
+            nodeId,
+            "browser.pause_lease",
+            { leaseId: reported.leaseId, takeoverId: openTakeover.id },
+            { priority: "control", timeoutMs: 10_000 },
+          ).catch(() => undefined);
+        }
+      } else if (reported.paused) {
+        this.pausedLeases.delete(reported.leaseId);
+        void this.callNodeRpc(
+          nodeId,
+          "browser.resume_lease",
+          { leaseId: reported.leaseId },
+          { priority: "control", timeoutMs: 10_000 },
+        ).catch(() => undefined);
+      }
     }
   }
 
@@ -4590,6 +5516,7 @@ export class HubServer {
     this.orchestrator.markNodeOffline(nodeId);
     this.broadcastNodeStatus(nodeId, "offline");
     this.rejectPendingRpcsForNode(nodeId, reason);
+    this.closeBrowserViewersForNode(nodeId, "node_disconnected");
     try {
       conn.ws.terminate();
     } catch {
@@ -5925,8 +6852,19 @@ export class HubServer {
         if (!archived) {
           throw new Error(`WORKSTREAM_NOT_FOUND: Unknown workstream ${ws.id}`);
         }
+        let takeoversChanged = false;
         for (const archivedSid of archived.archivedSessionIds) {
           this.reclaimSessionBrowserLeases(archivedSid);
+          if (this.cleanupSessionTakeoverRuntimeState(archivedSid, { unpauseOnNode: false })) {
+            takeoversChanged = true;
+          }
+        }
+        if (takeoversChanged) {
+          this.broadcastBrowserTakeoversUpdated("superseded", undefined, {
+            reason: "workstream_archived",
+            workstreamId: ws.id,
+            sessionIds: archived.archivedSessionIds,
+          });
         }
         this.wakeAffectedBatchParents(archiveAffectedBatchParents);
         this.broadcastWorkstreamUpdate(ws.id, "archived", {
@@ -6302,6 +7240,27 @@ export class HubServer {
           allowedDomains,
           ephemeral,
         });
+
+        if (activeLease) {
+          const pausedEntry = this.pausedLeases.get(activeLease.leaseId);
+          if (pausedEntry) {
+            return {
+              paused: true,
+              takeoverId: pausedEntry.takeoverId,
+              leaseId: activeLease.leaseId,
+              nodeId: activeLease.nodeId,
+              profileId: activeLease.profileId,
+              mode: "async_handoff",
+              instruction: BROWSER_TAKEOVER_PAUSED_INSTRUCTION,
+            };
+          }
+        }
+        if (!ephemeral && this.getActiveInteractiveProfileLock(targetNodeId, leaseReq.profileId)) {
+          throw new Error(
+            `PROFILE_IN_HUMAN_TAKEOVER: Browser profile "${leaseReq.profileId}" on node "${targetNodeId}" is currently locked for interactive human takeover. Retry after human takeover finishes.`,
+          );
+        }
+
         let reused = false;
 
         if (activeLease) {
@@ -6319,6 +7278,7 @@ export class HubServer {
             const msg = err instanceof Error ? err.message : String(err);
             if (STALE_BROWSER_LEASE_RE.test(msg)) {
               this.browserLeases.delete(activeLease.leaseId);
+              this.pausedLeases.delete(activeLease.leaseId);
               activeLease = undefined;
             } else {
               throw err;
@@ -6422,6 +7382,24 @@ export class HubServer {
             ? args.leaseId.trim()
             : undefined;
         const lease = this.browserLeases.resolveForSession(ctx.sessionId, explicitLeaseId);
+
+        const pausedEntry = this.pausedLeases.get(lease.leaseId);
+        if (pausedEntry) {
+          return {
+            paused: true,
+            takeoverId: pausedEntry.takeoverId,
+            leaseId: lease.leaseId,
+            nodeId: lease.nodeId,
+            profileId: lease.profileId,
+            mode: "async_handoff",
+            instruction: BROWSER_TAKEOVER_PAUSED_INSTRUCTION,
+          };
+        }
+        if (!lease.ephemeral && this.getActiveInteractiveProfileLock(lease.nodeId, lease.profileId)) {
+          throw new Error(
+            `PROFILE_IN_HUMAN_TAKEOVER: Browser profile "${lease.profileId}" on node "${lease.nodeId}" is currently locked for interactive human takeover. Retry after human takeover finishes.`,
+          );
+        }
 
         const candidate: Record<string, unknown> = {
           leaseId: lease.leaseId,
@@ -6556,6 +7534,24 @@ export class HubServer {
             : undefined;
         const lease = this.browserLeases.resolveForSession(ctx.sessionId, explicitLeaseId);
 
+        const pausedEntry = this.pausedLeases.get(lease.leaseId);
+        if (pausedEntry) {
+          return {
+            paused: true,
+            takeoverId: pausedEntry.takeoverId,
+            leaseId: lease.leaseId,
+            nodeId: lease.nodeId,
+            profileId: lease.profileId,
+            mode: "async_handoff",
+            instruction: BROWSER_TAKEOVER_PAUSED_INSTRUCTION,
+          };
+        }
+        if (!lease.ephemeral && this.getActiveInteractiveProfileLock(lease.nodeId, lease.profileId)) {
+          throw new Error(
+            `PROFILE_IN_HUMAN_TAKEOVER: Browser profile "${lease.profileId}" on node "${lease.nodeId}" is currently locked for interactive human takeover. Retry after human takeover finishes.`,
+          );
+        }
+
         const mappedAction: BrowserActionParams["action"] =
           kind === "url" ? "get_url" : (kind as BrowserActionParams["action"]);
         const params = BrowserActionParamsSchema.parse({
@@ -6617,19 +7613,38 @@ export class HubServer {
             checkUrl: { type: "string" },
             loginUrlPattern: { type: "string" },
             expectedSelector: { type: "string" },
+            leaseId: { type: "string", description: "Optional session-owned active leaseId to probe in-place" },
           },
           required: ["profileId", "checkUrl"],
         },
       },
       async (args, ctx) => {
-        const targetNodeId = resolveBrowserNodeId(args, ctx.sessionId);
+        const explicitLeaseId =
+          typeof args.leaseId === "string" && args.leaseId.trim().length > 0
+            ? args.leaseId.trim()
+            : undefined;
+        let targetNodeId: string;
+        if (explicitLeaseId) {
+          const ownedLease = this.browserLeases.resolveForSession(ctx.sessionId, explicitLeaseId);
+          targetNodeId = ownedLease.nodeId;
+        } else {
+          targetNodeId = resolveBrowserNodeId(args, ctx.sessionId);
+        }
         const params = BrowserSsoProbeParamsSchema.parse({
           profileId: args.profileId,
           checkUrl: args.checkUrl,
           ...(args.loginUrlPattern !== undefined ? { loginUrlPattern: args.loginUrlPattern } : {}),
           ...(args.expectedSelector !== undefined ? { expectedSelector: args.expectedSelector } : {}),
+          ...(explicitLeaseId ? { leaseId: explicitLeaseId } : {}),
         });
-        return this.callNodeRpc(targetNodeId, "browser.sso_probe", params, { timeoutMs: 45_000 });
+        const res = await this.callNodeRpc(targetNodeId, "browser.sso_probe", params, {
+          timeoutMs: 45_000,
+        });
+        this.persistSsoProbeMeta(targetNodeId, params.profileId, res, {
+          checkUrl: params.checkUrl,
+          loginUrlPattern: params.loginUrlPattern,
+        });
+        return res;
       },
     );
 
@@ -6656,6 +7671,7 @@ export class HubServer {
           const owned = this.browserLeases.deleteBySession(ctx.sessionId);
           const releasedLeaseIds: string[] = [];
           for (const lease of owned) {
+            this.pausedLeases.delete(lease.leaseId);
             if (this.isNodeConnected(lease.nodeId)) {
               await this.callNodeRpc(
                 lease.nodeId,
@@ -6679,6 +7695,7 @@ export class HubServer {
             : undefined;
         const lease = this.browserLeases.resolveForSession(ctx.sessionId, explicitLeaseId);
         this.browserLeases.delete(lease.leaseId);
+        this.pausedLeases.delete(lease.leaseId);
         const res = await this.callNodeRpc<Record<string, unknown>>(
           lease.nodeId,
           "browser.release",
@@ -6690,6 +7707,159 @@ export class HubServer {
           leaseId: lease.leaseId,
           releasedLeaseIds: [lease.leaseId],
           ...(res && typeof res === "object" ? res : {}),
+        };
+      },
+    );
+
+    // 6. L1: Durable async human browser takeover handoff (NEVER blocks; pauses lease & notifies Cockpit/Needs You/IM)
+    this.tools.registerTool(
+      {
+        name: "nous_browser_request_takeover",
+        description:
+          "Request durable async human takeover of a browser profile/tab (e.g. for SSO login, QR scan, 2FA, or CAPTCHA). Returns immediately with an async_handoff receipt; stop browser calls and end your turn so Hub pauses the session and resumes automatically once the human hands back control.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to lease or session Node)" },
+            profileId: { type: "string", description: "Persistent browser profile ID (e.g. 'work-sso')" },
+            leaseId: { type: "string", description: "Optional session-owned browser lease ID to pause" },
+            reason: { type: "string", description: "Clear explanation of why human takeover is required" },
+            hintUrl: { type: "string", description: "Optional current page URL for context" },
+            checkUrl: { type: "string", description: "Optional URL used to verify SSO login health after takeover" },
+            loginUrlPattern: { type: "string", description: "Optional URL substring/pattern indicating unauthenticated login page" },
+          },
+          required: ["profileId", "reason"],
+        },
+      },
+      async (args, ctx) => {
+        const parsed = BrowserTakeoverRequestInputSchema.safeParse(args);
+        if (!parsed.success) {
+          throw new Error(
+            `INVALID_ARGUMENT: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}`,
+          );
+        }
+        const input = parsed.data;
+        const sess = this.orchestrator.getSession(ctx.sessionId);
+        if (!sess) {
+          throw new Error(`SESSION_NOT_FOUND: Unknown session "${ctx.sessionId}"`);
+        }
+
+        let targetNodeId: string;
+        let lease: TrackedBrowserLease | undefined;
+        if (input.leaseId) {
+          lease = this.browserLeases.resolveForSession(ctx.sessionId, input.leaseId);
+          targetNodeId = lease.nodeId;
+        } else {
+          targetNodeId = resolveBrowserNodeId(args, ctx.sessionId);
+          lease = this.browserLeases
+            .listBySession(ctx.sessionId)
+            .find((l) => l.nodeId === targetNodeId && l.profileId === input.profileId);
+        }
+
+        // Best-effort redacted JPEG thumbnail before pausing (non-fatal if no lease or capture fails)
+        let screenshotArtifactId: string | undefined;
+        if (lease && this.isNodeConnected(targetNodeId)) {
+          try {
+            const shotRes = await this.callNodeRpc<Record<string, unknown>>(
+              targetNodeId,
+              "browser.action",
+              BrowserActionParamsSchema.parse({
+                leaseId: lease.leaseId,
+                action: "screenshot",
+                observe: false,
+              }),
+              { timeoutMs: 10_000 },
+            );
+            const shotRaw = shotRes?.screenshot;
+            if (
+              shotRaw &&
+              typeof shotRaw === "object" &&
+              !Array.isArray(shotRaw) &&
+              typeof (shotRaw as { base64?: unknown }).base64 === "string" &&
+              (shotRaw as { base64: string }).base64.length > 0
+            ) {
+              const shot = shotRaw as { base64: string; mimeType?: unknown };
+              const mimeType =
+                typeof shot.mimeType === "string" && shot.mimeType.trim().length > 0
+                  ? shot.mimeType.trim()
+                  : "image/jpeg";
+              const stored = this.artifacts.put({
+                data: Buffer.from(shot.base64, "base64"),
+                mimeType,
+                sessionId: ctx.sessionId,
+                ttlMs: BROWSER_SCREENSHOT_ARTIFACT_TTL_MS,
+              });
+              screenshotArtifactId = stored.id;
+            }
+          } catch {
+            // Non-fatal thumbnail capture
+          }
+        }
+
+        const rawHintUrl = input.hintUrl ?? lease?.url;
+        const redactedHintUrl = rawHintUrl
+          ? (sanitizeTakeoverUrl(rawHintUrl) ?? redactSecrets(rawHintUrl))
+          : undefined;
+        const safeCheckUrl = input.checkUrl
+          ? (sanitizeTakeoverUrl(input.checkUrl) ?? input.checkUrl)
+          : undefined;
+
+        const takeover = this.orchestrator.createBrowserTakeover({
+          sessionId: ctx.sessionId,
+          botId: sess.botId,
+          nodeId: targetNodeId,
+          profileId: input.profileId,
+          ...(lease ? { leaseId: lease.leaseId } : {}),
+          origin: "bot_request",
+          reason: redactSecrets(input.reason),
+          ...(redactedHintUrl ? { hintUrl: redactedHintUrl } : {}),
+          ...(safeCheckUrl ? { checkUrl: safeCheckUrl } : {}),
+          ...(input.loginUrlPattern ? { loginUrlPattern: input.loginUrlPattern } : {}),
+          ...(screenshotArtifactId ? { screenshotArtifactId } : {}),
+        });
+
+        if (lease) {
+          this.pausedLeases.set(lease.leaseId, {
+            takeoverId: takeover.id,
+            sessionId: ctx.sessionId,
+            nodeId: targetNodeId,
+            profileId: input.profileId,
+            pausedAt: Date.now(),
+          });
+          if (this.isNodeConnected(targetNodeId)) {
+            await this.callNodeRpc(
+              targetNodeId,
+              "browser.pause_lease",
+              { leaseId: lease.leaseId, takeoverId: takeover.id },
+              { priority: "control", timeoutMs: 10_000 },
+            ).catch(() => undefined);
+          }
+        }
+
+        if (safeCheckUrl !== undefined || input.loginUrlPattern !== undefined) {
+          try {
+            this.orchestrator.upsertBrowserProfileMeta(targetNodeId, input.profileId, {
+              ...(safeCheckUrl !== undefined ? { checkUrl: safeCheckUrl } : {}),
+              ...(input.loginUrlPattern !== undefined ? { loginUrlPattern: input.loginUrlPattern } : {}),
+            });
+          } catch {
+            // Non-fatal metadata upsert
+          }
+        }
+
+        this.broadcastBrowserTakeoversUpdated("created", takeover);
+        this.pushBrowserTakeoverCardToBoundChannels(takeover);
+
+        return {
+          takeoverId: takeover.id,
+          status: takeover.status,
+          leaseId: takeover.leaseId ?? null,
+          nodeId: takeover.nodeId,
+          profileId: takeover.profileId,
+          mode: "async_handoff",
+          ...(takeover.screenshotArtifactId ? { screenshotArtifactId: takeover.screenshotArtifactId } : {}),
+          instruction: BROWSER_TAKEOVER_REQUEST_INSTRUCTION,
         };
       },
     );
@@ -6954,7 +8124,9 @@ export class HubServer {
 
       // [BE-P0-3] Worktree-bound coordinator sessions transition checkpointing -> idle on `checkpoint`
       if (evt.kind === "checkpoint") {
-        this.flushQueuedChildReportsIfIdle(evt.sessionId);
+        if (!this.handleSessionBecameIdleForTakeovers(evt.sessionId)) {
+          this.flushQueuedChildReportsIfIdle(evt.sessionId);
+        }
         return;
       }
 
@@ -6962,7 +8134,9 @@ export class HubServer {
       if (evt.kind === "job_state") {
         const payload = evt.payload as { reason?: string; state?: string };
         if (payload.reason === "checkpoint_failed_unlocked") {
-          this.flushQueuedChildReportsIfIdle(evt.sessionId);
+          if (!this.handleSessionBecameIdleForTakeovers(evt.sessionId)) {
+            this.flushQueuedChildReportsIfIdle(evt.sessionId);
+          }
         }
         return;
       }
@@ -6974,6 +8148,12 @@ export class HubServer {
 
       if (evt.kind === "cancelled") {
         this.reclaimSessionBrowserLeases(evt.sessionId);
+        if (this.cleanupSessionTakeoverRuntimeState(evt.sessionId, { unpauseOnNode: false })) {
+          this.broadcastBrowserTakeoversUpdated("cancelled", undefined, {
+            reason: "session_cancelled",
+            sessionId: evt.sessionId,
+          });
+        }
         return;
       }
 
@@ -7019,7 +8199,13 @@ export class HubServer {
           }
         }
 
-        // 3. Parent-child async wakeup + drain any child reports queued while this session was running
+        // 3. Browser Takeover async handoff: flush any takeover resolved while turn was finishing,
+        //    otherwise transition session cleanly into existing `paused` status if takeover is open.
+        if (this.handleSessionBecameIdleForTakeovers(evt.sessionId)) {
+          return;
+        }
+
+        // 4. Parent-child async wakeup + drain any child reports queued while this session was running
         this.handleChildSessionTerminalEvent(evt.sessionId, "succeeded", finalText);
         this.flushQueuedChildReportsIfIdle(evt.sessionId);
         return;
@@ -7538,6 +8724,17 @@ export class HubServer {
           }
           break;
         }
+        case "node.capabilities_update": {
+          const parsed = NodeCapabilitiesUpdateParamsSchema.safeParse(frame.params);
+          if (parsed.success) {
+            this.applyNodeCapabilitiesUpdate(
+              authedNodeId,
+              parsed.data.capabilities,
+              parsed.data.timestamp,
+            );
+          }
+          break;
+        }
         case "session.event": {
           const push = SessionEventPushSchema.safeParse(frame.params);
           if (push.success) {
@@ -7574,33 +8771,109 @@ export class HubServer {
           break;
         }
         case "browser.stream_frame": {
-          const parsed = BrowserStreamFrameSchema.safeParse(frame.params);
+          const parsedFrame = unwrapStreamFramePayload(frame.params);
+          if (parsedFrame) {
+            this.deliverToBrowserViewers(
+              authedNodeId,
+              parsedFrame.profileId,
+              parsedFrame.viewerId,
+              parsedFrame,
+            );
+          }
+          break;
+        }
+        case "browser.stream_event": {
+          const parsed = BrowserStreamEventRpcSchema.safeParse(frame.params);
           if (parsed.success) {
-            const key = `${authedNodeId}::${parsed.data.profileId}`;
-            const clients = this.browserClients.get(key);
-            if (clients && clients.size > 0) {
-              const rawStr = JSON.stringify(parsed.data);
-              for (const clientWs of clients) {
-                if (clientWs.readyState === clientWs.OPEN) {
-                  clientWs.send(rawStr);
+            const { profileId, event } = parsed.data;
+            const targetViewerId = parsed.data.viewerId ?? event.viewerId;
+            if (event.type === "stream_ready") {
+              // Hub emits the single enriched stream_ready after browser.stream_start resolves
+              break;
+            }
+            if (event.type === "status") {
+              const pausedBotCount = this.countFrozenSiblingBots(authedNodeId, profileId);
+              if (targetViewerId) {
+                const viewer = this.browserViewers.get(targetViewerId);
+                if (
+                  viewer &&
+                  viewer.nodeId === authedNodeId &&
+                  viewer.profileId === profileId &&
+                  viewer.ws.readyState === viewer.ws.OPEN
+                ) {
+                  viewer.ws.send(
+                    JSON.stringify({
+                      ...event,
+                      profileId,
+                      viewerId: targetViewerId,
+                      mode: viewer.mode,
+                      interactiveLockedByOther: this.isInteractiveLockedByOther(
+                        authedNodeId,
+                        profileId,
+                        targetViewerId,
+                      ),
+                      pausedBotCount,
+                    }),
+                  );
+                }
+              } else {
+                const viewerIds = this.browserViewersByProfile.get(`${authedNodeId}::${profileId}`);
+                if (viewerIds) {
+                  for (const vid of viewerIds) {
+                    const viewer = this.browserViewers.get(vid);
+                    if (viewer && viewer.ws.readyState === viewer.ws.OPEN) {
+                      viewer.ws.send(
+                        JSON.stringify({
+                          ...event,
+                          profileId,
+                          viewerId: vid,
+                          mode: viewer.mode,
+                          interactiveLockedByOther: this.isInteractiveLockedByOther(
+                            authedNodeId,
+                            profileId,
+                            vid,
+                          ),
+                          pausedBotCount,
+                        }),
+                      );
+                    }
+                  }
                 }
               }
+              break;
             }
+            if (event.type === "tabs") {
+              const enrichedTabs = event.tabs.map((tab) => ({
+                ...tab,
+                paused: Boolean(tab.paused || (tab.leaseId && this.pausedLeases.has(tab.leaseId))),
+              }));
+              this.deliverToBrowserViewers(authedNodeId, profileId, targetViewerId, {
+                ...event,
+                profileId,
+                ...(targetViewerId ? { viewerId: targetViewerId } : {}),
+                tabs: enrichedTabs,
+              });
+              break;
+            }
+            this.deliverToBrowserViewers(authedNodeId, profileId, targetViewerId, {
+              ...event,
+              profileId: event.profileId ?? profileId,
+              ...(targetViewerId ? { viewerId: targetViewerId } : {}),
+            });
           }
           break;
         }
         case "browser.stream_closed": {
-          const profileId = (frame.params as { profileId?: string } | undefined)?.profileId;
-          if (profileId) {
-            const key = `${authedNodeId}::${profileId}`;
-            const clients = this.browserClients.get(key);
-            if (clients) {
-              for (const clientWs of clients) {
-                if (clientWs.readyState === clientWs.OPEN) {
-                  clientWs.send(JSON.stringify({ type: "stream_closed", profileId }));
-                }
-              }
-            }
+          const p = frame.params as
+            | { profileId?: string; viewerId?: string; reason?: string }
+            | undefined;
+          if (p?.profileId) {
+            this.deliverToBrowserViewers(authedNodeId, p.profileId, p.viewerId, {
+              type: "stream_closed",
+              profileId: p.profileId,
+              ...(p.viewerId ? { viewerId: p.viewerId } : {}),
+              ...(p.reason ? { reason: p.reason } : {}),
+            });
           }
           break;
         }
@@ -7647,6 +8920,7 @@ export class HubServer {
         this.orchestrator.markNodeOffline(authedNodeId);
         this.broadcastNodeStatus(authedNodeId, "offline");
         this.rejectPendingRpcsForNode(authedNodeId, `Node ${authedNodeId} disconnected`);
+        this.closeBrowserViewersForNode(authedNodeId, "node_disconnected");
       }
     });
   }
@@ -7693,94 +8967,260 @@ export class HubServer {
   }
 
   /**
-   * Pure pass-through Browser Takeover WS proxy (`/ws/browser/:nodeId/:profileId`):
-   * - STRICTLY NEVER fabricates synthetic `ack`!
-   * - Only forwards `{ type: "ack", seq }` received from the Web `<canvas>` after painting.
-   * - Relays mouse/keyboard/touch and Chinese IME `insert_text` straight to the target NodeAgent.
+   * Multi-viewer pass-through Browser Takeover WS proxy (`/ws/browser/:nodeId/:profileId`):
+   * - Assigns an independent `viewerId` per client (cap 8/profile) so each client owns its own
+   *   end-to-end real-`ack` stream without cross-viewer ack starvation.
+   * - STRICTLY NEVER fabricates synthetic `ack`! Only forwards `{ type: "ack", seq }` received
+   *   from the Web `<canvas>` after `drawImage()` completes.
+   * - Enforces `spectate` read-only input guard (`READ_ONLY_SPECTATE`), runtime `set_mode`
+   *   upgrades, exclusive `interactiveProfileLocks`, ordered `browser.stream_input` delivery
+   *   (zero logging of `insert_text` payloads), and disconnect-during-`stream_start` cleanup.
    */
   private async handleBrowserProxySocket(
     ws: WebSocket,
     nodeId: string,
     profileId: string,
-    maxFps: number,
+    opts: {
+      maxFps: number;
+      mode: BrowserStreamMode;
+      leaseId?: string;
+      takeoverId?: string;
+    },
   ): Promise<void> {
     if (!this.isNodeConnected(nodeId)) {
-      ws.send(JSON.stringify({ type: "error", message: `Node ${nodeId} is offline` }));
+      ws.send(
+        JSON.stringify({
+          type: "error",
+          profileId,
+          code: "NODE_OFFLINE",
+          message: `Node ${nodeId} is offline`,
+        }),
+      );
       ws.close(4004, "Node offline");
       return;
     }
 
     const key = `${nodeId}::${profileId}`;
-    let clients = this.browserClients.get(key);
-    const isFirst = !clients || clients.size === 0;
-    if (!clients) {
-      clients = new Set<WebSocket>();
-      this.browserClients.set(key, clients);
+    let profileViewers = this.browserViewersByProfile.get(key);
+    if (profileViewers && profileViewers.size >= MAX_BROWSER_VIEWERS_PER_PROFILE) {
+      ws.send(
+        JSON.stringify({
+          type: "error",
+          profileId,
+          code: "TOO_MANY_VIEWERS",
+          message: `Maximum concurrent browser viewers (${MAX_BROWSER_VIEWERS_PER_PROFILE}) reached for profile "${profileId}"`,
+        }),
+      );
+      ws.close(1013, "Too many viewers");
+      return;
     }
-    clients.add(ws);
+
+    const viewerId = `vw_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const viewer: BrowserViewerEntry = {
+      viewerId,
+      ws,
+      nodeId,
+      profileId,
+      mode: opts.mode,
+      ...(opts.leaseId ? { leaseId: opts.leaseId } : {}),
+      ...(opts.takeoverId ? { takeoverId: opts.takeoverId } : {}),
+      maxFps: opts.maxFps,
+      connectedAt: Date.now(),
+    };
+
+    if (!profileViewers) {
+      profileViewers = new Set<string>();
+      this.browserViewersByProfile.set(key, profileViewers);
+    }
+    profileViewers.add(viewerId);
+    this.browserViewers.set(viewerId, viewer);
+
+    if (viewer.mode === "interactive") {
+      this.acquireInteractiveProfileLock({
+        viewerId,
+        nodeId,
+        profileId,
+        ...(viewer.leaseId ? { leaseId: viewer.leaseId } : {}),
+        ...(viewer.takeoverId ? { takeoverId: viewer.takeoverId } : {}),
+      });
+    }
+
+    let closed = false;
+    let streamStarted = false;
+    let streamStopSent = false;
+
+    const stopNodeStreamOnce = () => {
+      if (streamStopSent) return;
+      streamStopSent = true;
+      if (this.isNodeConnected(nodeId)) {
+        void this.callNodeRpc(
+          nodeId,
+          "browser.stream_stop",
+          { profileId, viewerId },
+          { priority: "control", timeoutMs: 5000 },
+        ).catch(() => undefined);
+      }
+    };
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      this.browserViewers.delete(viewerId);
+      const set = this.browserViewersByProfile.get(key);
+      if (set) {
+        set.delete(viewerId);
+        if (set.size === 0) {
+          this.browserViewersByProfile.delete(key);
+        }
+      }
+      this.releaseInteractiveProfileLockByViewer(viewerId, nodeId, profileId);
+      if (streamStarted) {
+        stopNodeStreamOnce();
+      }
+    };
 
     ws.on("message", (raw) => {
-      let msg: Record<string, unknown>;
+      let rawJson: unknown;
       try {
-        msg = JSON.parse(raw.toString("utf-8")) as Record<string, unknown>;
+        rawJson = JSON.parse(raw.toString("utf-8"));
       } catch {
         return;
       }
 
-      if (msg.type === "ack" && typeof msg.seq === "number") {
-        // Real end-to-end ack from Web <canvas> -> Hub -> NodeAgent -> agent-browser
-        this.sendNodeNotification(nodeId, "browser.stream_ack", { profileId, seq: msg.seq }, "control");
+      const parsed = BrowserStreamClientControlSchema.safeParse(rawJson);
+      if (!parsed.success) {
         return;
       }
 
-      const inputParsed = BrowserInputEventSchema.safeParse(msg);
-      if (inputParsed.success) {
-        void this.callNodeRpc(
+      const msg = parsed.data;
+      if (msg.type === "ack") {
+        // Real end-to-end ack from Web <canvas> -> Hub -> NodeAgent -> agent-browser (NEVER fabricated)
+        this.sendNodeNotification(
           nodeId,
-          "browser.stream_input",
-          { profileId, event: inputParsed.data },
-          { priority: "control", timeoutMs: 10_000 },
-        ).catch(() => undefined);
+          "browser.stream_ack",
+          { profileId, viewerId, seq: msg.seq },
+          "control",
+        );
+        return;
       }
-    });
 
-    const cleanup = () => {
-      const set = this.browserClients.get(key);
-      if (!set) return;
-      set.delete(ws);
-      if (set.size === 0) {
-        this.browserClients.delete(key);
-        if (this.isNodeConnected(nodeId)) {
-          void this.callNodeRpc(nodeId, "browser.stream_stop", { profileId }, { priority: "control", timeoutMs: 5000 }).catch(
-            () => undefined,
+      if (msg.type === "set_mode") {
+        viewer.mode = msg.mode;
+        if (msg.leaseId !== undefined) viewer.leaseId = msg.leaseId;
+        if (msg.takeoverId !== undefined) viewer.takeoverId = msg.takeoverId;
+        if (viewer.mode === "interactive") {
+          this.acquireInteractiveProfileLock({
+            viewerId,
+            nodeId,
+            profileId,
+            ...(viewer.leaseId ? { leaseId: viewer.leaseId } : {}),
+            ...(viewer.takeoverId ? { takeoverId: viewer.takeoverId } : {}),
+          });
+        } else {
+          this.releaseInteractiveProfileLockByViewer(viewerId, nodeId, profileId);
+        }
+        if (ws.readyState === ws.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: "status",
+              profileId,
+              viewerId,
+              connected: true,
+              screencasting: streamStarted,
+              mode: viewer.mode,
+              interactiveLockedByOther: this.isInteractiveLockedByOther(nodeId, profileId, viewerId),
+              pausedBotCount: this.countFrozenSiblingBots(nodeId, profileId),
+            }),
           );
         }
+        return;
       }
-    };
+
+      // Input event (`input_mouse`, `input_keyboard`, `input_touch`, `insert_text`)
+      if (viewer.mode === "spectate") {
+        if (ws.readyState === ws.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: "error",
+              profileId,
+              viewerId,
+              code: "READ_ONLY_SPECTATE",
+              message: "Stream is in read-only spectate mode",
+            }),
+          );
+        }
+        return;
+      }
+
+      const activeLock = this.getActiveInteractiveProfileLock(nodeId, profileId);
+      if (activeLock && activeLock.viewerId === viewerId) {
+        activeLock.lastActiveAt = Date.now();
+      } else {
+        this.acquireInteractiveProfileLock({
+          viewerId,
+          nodeId,
+          profileId,
+          ...(viewer.leaseId ? { leaseId: viewer.leaseId } : {}),
+          ...(viewer.takeoverId ? { takeoverId: viewer.takeoverId } : {}),
+        });
+      }
+
+      // Forward input ordered on control lane — NEVER log `insert_text` or input payload!
+      this.sendNodeNotification(
+        nodeId,
+        "browser.stream_input",
+        { profileId, viewerId, event: msg },
+        "control",
+      );
+    });
 
     ws.on("close", cleanup);
     ws.on("error", cleanup);
 
-    if (isFirst) {
-      try {
-        const started = await this.callNodeRpc<{ profileId: string; streamPort: number }>(
-          nodeId,
-          "browser.stream_start",
-          { profileId, maxFps },
-          { priority: "control", timeoutMs: 25_000 },
-        );
-        if (ws.readyState === ws.OPEN) {
-          ws.send(JSON.stringify({ type: "stream_ready", ...started }));
-        }
-      } catch (err) {
-        if (ws.readyState === ws.OPEN) {
-          ws.send(JSON.stringify({ type: "error", message: err instanceof Error ? err.message : String(err) }));
-          ws.close(1011, "Stream start failed");
-        }
-        cleanup();
+    try {
+      const started = await this.callNodeRpc<{
+        profileId?: string;
+        viewerId?: string;
+        streamPort?: number;
+        maxFps?: number;
+      }>(
+        nodeId,
+        "browser.stream_start",
+        { profileId, viewerId, maxFps: opts.maxFps },
+        { priority: "control", timeoutMs: 25_000 },
+      );
+      streamStarted = true;
+      if (closed || ws.readyState !== ws.OPEN) {
+        // Client disconnected while browser.stream_start was in flight -> immediately stop orphaned stream
+        stopNodeStreamOnce();
+        return;
       }
-    } else if (ws.readyState === ws.OPEN) {
-      ws.send(JSON.stringify({ type: "stream_ready", profileId }));
+      const nodeRec = this.orchestrator.getNode(nodeId);
+      ws.send(
+        JSON.stringify({
+          type: "stream_ready",
+          profileId: started?.profileId ?? profileId,
+          viewerId,
+          ...(typeof started?.streamPort === "number" ? { streamPort: started.streamPort } : {}),
+          mode: viewer.mode,
+          ...(nodeRec?.platform ? { nodePlatform: nodeRec.platform } : {}),
+          pausedBotCount: this.countFrozenSiblingBots(nodeId, profileId),
+        }),
+      );
+    } catch (err) {
+      if (!closed && ws.readyState === ws.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: "error",
+            profileId,
+            viewerId,
+            code: "STREAM_START_FAILED",
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        );
+        ws.close(1011, "Stream start failed");
+      }
+      cleanup();
     }
   }
 
@@ -8711,6 +10151,12 @@ export class HubServer {
         }
         if (parsed.archived === true && session.archived) {
           this.reclaimSessionBrowserLeases(sessionId);
+          if (this.cleanupSessionTakeoverRuntimeState(sessionId, { unpauseOnNode: false })) {
+            this.broadcastBrowserTakeoversUpdated("superseded", undefined, {
+              reason: "session_archived",
+              sessionId,
+            });
+          }
         }
         if (parsed.workstreamId !== undefined && existing.workstreamId !== session.workstreamId) {
           if (existing.workstreamId) {
@@ -8744,6 +10190,7 @@ export class HubServer {
       const sessionId = c.req.param("id");
       const existing = this.orchestrator.getSession(sessionId);
       const pendingApprovalsBefore = this.orchestrator.listPendingApprovals(200);
+      const pendingTakeoversBefore = this.orchestrator.listPendingBrowserTakeovers();
       const active = this.orchestrator.getActiveRun(sessionId);
       const cancelNodeId = active?.nodeId ?? existing?.nodeId;
       if (cancelNodeId && this.isNodeConnected(cancelNodeId)) {
@@ -8767,6 +10214,9 @@ export class HubServer {
       const cancelledApprovals = pendingApprovalsBefore
         .filter((a) => deletedSet.has(a.sessionId))
         .map((a) => a.approvalId);
+      const deletedTakeovers = pendingTakeoversBefore
+        .filter((t) => deletedSet.has(t.sessionId))
+        .map((t) => t.id);
       for (const deletedId of res.deletedSessionIds) {
         this.cleanupDeletedSessionMemory(deletedId);
       }
@@ -8798,6 +10248,13 @@ export class HubServer {
             },
             createdAt: now,
           },
+        });
+      }
+      if (deletedTakeovers.length > 0) {
+        this.broadcastBrowserTakeoversUpdated("deleted", undefined, {
+          reason: "session_deleted",
+          sessionId,
+          deletedTakeoverIds: deletedTakeovers,
         });
       }
       if (existing?.workstreamId) {
@@ -8935,9 +10392,25 @@ export class HubServer {
     app.post("/api/v1/sessions/:id/cancel", async (c) => {
       const sessionId = c.req.param("id");
       const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
+      const pendingTakeoversBefore = this.orchestrator.listPendingBrowserTakeovers();
       const res = this.orchestrator.cancelSessionTree(sessionId, body.reason);
+      const cancelledSet = new Set(res.cancelledSessionIds);
+      const cancelledTakeovers = pendingTakeoversBefore
+        .filter((t) => cancelledSet.has(t.sessionId))
+        .map((t) => t.id);
+      let runtimeChanged = cancelledTakeovers.length > 0;
       for (const cancelledId of res.cancelledSessionIds) {
         this.reclaimSessionBrowserLeases(cancelledId);
+        if (this.cleanupSessionTakeoverRuntimeState(cancelledId, { unpauseOnNode: false })) {
+          runtimeChanged = true;
+        }
+      }
+      if (runtimeChanged) {
+        this.broadcastBrowserTakeoversUpdated("cancelled", undefined, {
+          reason: "session_cancel",
+          sessionIds: res.cancelledSessionIds,
+          cancelledTakeoverIds: cancelledTakeovers,
+        });
       }
       this.wakeAffectedBatchParents(res.affectedBatchParents);
       return c.json(res);
@@ -9007,6 +10480,12 @@ export class HubServer {
               ...p,
               continuityBrief: redactSecrets(String(p.continuityBrief)),
             },
+          };
+        }
+        if (ev.kind === "browser_takeover_req") {
+          return {
+            ...ev,
+            payload: this.enrichTakeoverEventPayload(ev.payload),
           };
         }
         return ev;
@@ -9203,23 +10682,28 @@ export class HubServer {
       }
     });
 
-    // Unified "Needs You" Inbox (L2 approvals + knowledge drafts + offline nodes + non-dismissed failed jobs)
+    // Unified "Needs You" Inbox (L2 approvals + knowledge drafts + browser takeovers + offline nodes + non-dismissed failed jobs)
     const buildInboxPayload = () => {
       const pendingApprovals = this.orchestrator.listPendingApprovals(100);
       const pendingDrafts = this.orchestrator
         .listSkillDrafts("proposed")
         .map((d) => this.enrichDraftWithSourceBot(d));
+      const pendingTakeovers = this.orchestrator
+        .listPendingBrowserTakeovers()
+        .map((t) => this.enrichBrowserTakeover(t));
       const offlineNodes = this.orchestrator.listOfflineNodesForInbox();
       const failedJobs = this.orchestrator.listActiveFailedJobs(200);
       return {
         generatedAt: Date.now(),
         pendingApprovals,
         pendingDrafts,
+        pendingTakeovers,
         offlineNodes,
         failedJobs,
         totalCount:
           pendingApprovals.length +
           pendingDrafts.length +
+          pendingTakeovers.length +
           offlineNodes.length +
           failedJobs.length,
       };
@@ -9788,6 +11272,7 @@ export class HubServer {
         const pendingApprovalsBefore = this.orchestrator
           .listPendingApprovals(200)
           .filter((a) => a.sessionId === sessionId);
+        const pendingTakeoversBefore = this.orchestrator.listPendingBrowserTakeovers({ sessionId });
 
         const worktreePath = (body.worktreePath ?? sess.worktreePath ?? "").trim();
         const chatOnly = body.chatOnly === true;
@@ -9912,6 +11397,25 @@ export class HubServer {
               },
               createdAt: Date.now(),
             },
+          });
+        }
+
+        const remainingOpenIds = new Set(
+          this.orchestrator.listPendingBrowserTakeovers({ sessionId }).map((t) => t.id),
+        );
+        const supersededTakeovers = pendingTakeoversBefore.filter((t) => !remainingOpenIds.has(t.id));
+        const runtimeChanged = this.cleanupSessionTakeoverRuntimeState(sessionId, {
+          unpauseOnNode: true,
+        });
+        for (const superseded of supersededTakeovers) {
+          this.releaseInteractiveProfileLockForTakeover(superseded);
+          this.unpauseLease(superseded.leaseId, superseded.id, { notifyNode: true });
+        }
+        if (supersededTakeovers.length > 0 || runtimeChanged) {
+          this.broadcastBrowserTakeoversUpdated("superseded", undefined, {
+            reason: "rollback",
+            sessionId,
+            supersededTakeoverIds: supersededTakeovers.map((t) => t.id),
           });
         }
 
@@ -10683,8 +12187,19 @@ export class HubServer {
           return c.json({ error: "WORKSTREAM_NOT_FOUND", message: `Unknown workstream: ${id}` }, 404);
         }
 
+        let takeoversChanged = false;
         for (const archivedSid of archived.archivedSessionIds) {
           this.reclaimSessionBrowserLeases(archivedSid);
+          if (this.cleanupSessionTakeoverRuntimeState(archivedSid, { unpauseOnNode: false })) {
+            takeoversChanged = true;
+          }
+        }
+        if (takeoversChanged) {
+          this.broadcastBrowserTakeoversUpdated("superseded", undefined, {
+            reason: "workstream_archived",
+            workstreamId: id,
+            sessionIds: archived.archivedSessionIds,
+          });
         }
 
         this.wakeAffectedBatchParents(archiveAffectedBatchParents);
@@ -10996,7 +12511,306 @@ export class HubServer {
       return c.json(res);
     });
 
-    // ---------- Phase 3 / v0.7.3 Part B4: Browser Engine (agent-browser) Leases, Profiles, Tabs & SSO Probes ----------
+    // ---------- Phase 3 / v0.7.3 Parts B4 & C: Browser Engine Leases, Takeovers, Profiles, Tabs, SSO Probes & Doctor Sync ----------
+
+    app.get("/api/v1/browser/takeovers", (c) => {
+      const rawStatus = c.req.query("status");
+      let statusFilter: "open" | "all" | BrowserTakeoverRecord["status"] = "open";
+      if (rawStatus !== undefined && rawStatus.trim().length > 0) {
+        const parsedStatus = TakeoverStatusFilterQuerySchema.safeParse(rawStatus.trim());
+        if (!parsedStatus.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: `Invalid status query parameter: "${rawStatus}"`,
+            },
+            400,
+          );
+        }
+        statusFilter = parsedStatus.data;
+      }
+      const rawLimit = c.req.query("limit");
+      let limit: number | undefined;
+      if (rawLimit !== undefined && rawLimit.trim().length > 0) {
+        const n = Number(rawLimit);
+        if (!Number.isInteger(n) || n < 1 || n > 1000) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: "limit query parameter must be an integer between 1 and 1000",
+            },
+            400,
+          );
+        }
+        limit = n;
+      }
+      const sessionId = c.req.query("sessionId")?.trim() || undefined;
+      const nodeId = c.req.query("nodeId")?.trim() || undefined;
+      const profileId = c.req.query("profileId")?.trim() || undefined;
+
+      const takeovers = this.orchestrator
+        .listBrowserTakeovers({
+          status: statusFilter,
+          ...(sessionId ? { sessionId } : {}),
+          ...(nodeId ? { nodeId } : {}),
+          ...(profileId ? { profileId } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        })
+        .map((rec) => this.enrichBrowserTakeover(rec));
+
+      return c.json({ takeovers });
+    });
+
+    app.post("/api/v1/browser/takeovers", async (c) => {
+      try {
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = CreateBrowserTakeoverRestBodySchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const body = parsed.data;
+        const sess = this.orchestrator.getSession(body.sessionId);
+        if (!sess) {
+          return c.json(
+            { error: "SESSION_NOT_FOUND", message: `Unknown session: ${body.sessionId}` },
+            404,
+          );
+        }
+
+        const trackedLease = body.leaseId
+          ? this.browserLeases.get(body.leaseId)
+          : this.browserLeases
+              .listBySession(body.sessionId)
+              .find(
+                (l) =>
+                  l.profileId === body.profileId &&
+                  (!body.nodeId || l.nodeId === body.nodeId),
+              );
+        if (trackedLease && trackedLease.sessionId !== body.sessionId) {
+          return c.json(
+            {
+              error: "BROWSER_LEASE_FORBIDDEN",
+              message: `Browser lease "${trackedLease.leaseId}" does not belong to session "${body.sessionId}"`,
+            },
+            403,
+          );
+        }
+
+        const targetNodeId = body.nodeId ?? trackedLease?.nodeId ?? sess.nodeId;
+        const effectiveLeaseId = body.leaseId ?? trackedLease?.leaseId;
+        const rawHint = body.hintUrl ?? trackedLease?.url;
+        const redactedHintUrl = rawHint
+          ? (sanitizeTakeoverUrl(rawHint) ?? redactSecrets(rawHint))
+          : undefined;
+        const safeCheckUrl = body.checkUrl
+          ? (sanitizeTakeoverUrl(body.checkUrl) ?? body.checkUrl)
+          : undefined;
+        const reason = redactSecrets(body.reason?.trim() || "Human initiated browser takeover");
+
+        const takeover = this.orchestrator.createBrowserTakeover({
+          sessionId: body.sessionId,
+          botId: sess.botId,
+          nodeId: targetNodeId,
+          profileId: body.profileId,
+          ...(effectiveLeaseId ? { leaseId: effectiveLeaseId } : {}),
+          ...(body.tabLabel ? { tabLabel: body.tabLabel } : {}),
+          origin: body.origin,
+          reason,
+          ...(redactedHintUrl ? { hintUrl: redactedHintUrl } : {}),
+          ...(safeCheckUrl ? { checkUrl: safeCheckUrl } : {}),
+          ...(body.loginUrlPattern ? { loginUrlPattern: body.loginUrlPattern } : {}),
+        });
+
+        if (effectiveLeaseId) {
+          this.pausedLeases.set(effectiveLeaseId, {
+            takeoverId: takeover.id,
+            sessionId: body.sessionId,
+            nodeId: targetNodeId,
+            profileId: body.profileId,
+            pausedAt: Date.now(),
+          });
+          if (this.isNodeConnected(targetNodeId)) {
+            await this.callNodeRpc(
+              targetNodeId,
+              "browser.pause_lease",
+              { leaseId: effectiveLeaseId, takeoverId: takeover.id },
+              { priority: "control", timeoutMs: 10_000 },
+            ).catch(() => undefined);
+          }
+        }
+
+        if (takeover.origin === "human_interrupt") {
+          const existingLock = this.getActiveInteractiveProfileLock(targetNodeId, body.profileId);
+          this.acquireInteractiveProfileLock({
+            viewerId: existingLock?.viewerId ?? `takeover:${takeover.id}`,
+            nodeId: targetNodeId,
+            profileId: body.profileId,
+            sessionId: body.sessionId,
+            takeoverId: takeover.id,
+            ...(effectiveLeaseId ? { leaseId: effectiveLeaseId } : {}),
+            ...(body.tabLabel ? { tabLabel: body.tabLabel } : {}),
+          });
+        }
+
+        if (safeCheckUrl !== undefined || body.loginUrlPattern !== undefined) {
+          try {
+            this.orchestrator.upsertBrowserProfileMeta(targetNodeId, body.profileId, {
+              ...(safeCheckUrl !== undefined ? { checkUrl: safeCheckUrl } : {}),
+              ...(body.loginUrlPattern !== undefined ? { loginUrlPattern: body.loginUrlPattern } : {}),
+            });
+          } catch {
+            // Non-fatal metadata upsert
+          }
+        }
+
+        this.broadcastBrowserTakeoversUpdated("created", takeover);
+        return c.json({ takeover: this.enrichBrowserTakeover(takeover) }, 201);
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          const status = err.code.endsWith("_NOT_FOUND") ? 404 : 400;
+          return c.json({ error: err.code, message: err.message }, status);
+        }
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/browser/takeovers/:id/claim", (c) => {
+      const id = c.req.param("id");
+      const takeover = this.orchestrator.markBrowserTakeoverInProgress(id);
+      if (!takeover) {
+        return c.json(
+          { error: "TAKEOVER_NOT_FOUND", message: `Unknown browser takeover: ${id}` },
+          404,
+        );
+      }
+      this.broadcastBrowserTakeoversUpdated("claimed", takeover);
+      return c.json({ takeover: this.enrichBrowserTakeover(takeover) });
+    });
+
+    app.post("/api/v1/browser/takeovers/:id/complete", async (c) => {
+      try {
+        const id = c.req.param("id");
+        const rawText = await c.req.text();
+        let rawBody: unknown = {};
+        if (rawText.trim().length > 0) {
+          try {
+            rawBody = JSON.parse(rawText);
+          } catch (parseErr) {
+            return c.json(
+              {
+                error: "INVALID_REQUEST",
+                message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+              },
+              400,
+            );
+          }
+        }
+        const parsed = BrowserTakeoverCompleteInputSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const body = parsed.data;
+        const outcome = await this.completeOrCancelBrowserTakeover({
+          takeoverId: id,
+          decision: "complete",
+          resolvedBy: "owner:web",
+          ...(body.note !== undefined ? { note: body.note } : {}),
+          ...(body.runSsoProbe !== undefined ? { runSsoProbe: body.runSsoProbe } : {}),
+          ...(body.checkUrl !== undefined ? { checkUrl: body.checkUrl } : {}),
+          ...(body.loginUrlPattern !== undefined ? { loginUrlPattern: body.loginUrlPattern } : {}),
+        });
+        return c.json(outcome);
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          const status =
+            err.code === "TAKEOVER_NOT_FOUND"
+              ? 404
+              : err.code === "TAKEOVER_ALREADY_RESOLVED"
+                ? 409
+                : 400;
+          return c.json({ error: err.code, message: err.message }, status);
+        }
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/browser/takeovers/:id/cancel", async (c) => {
+      try {
+        const id = c.req.param("id");
+        const rawText = await c.req.text();
+        let rawBody: unknown = {};
+        if (rawText.trim().length > 0) {
+          try {
+            rawBody = JSON.parse(rawText);
+          } catch (parseErr) {
+            return c.json(
+              {
+                error: "INVALID_REQUEST",
+                message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+              },
+              400,
+            );
+          }
+        }
+        const parsed = BrowserTakeoverCancelInputSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const outcome = await this.completeOrCancelBrowserTakeover({
+          takeoverId: id,
+          decision: "cancel",
+          resolvedBy: "owner:web",
+          ...(parsed.data.reason !== undefined ? { note: parsed.data.reason } : {}),
+        });
+        return c.json(outcome);
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          const status =
+            err.code === "TAKEOVER_NOT_FOUND"
+              ? 404
+              : err.code === "TAKEOVER_ALREADY_RESOLVED"
+                ? 409
+                : 400;
+          return c.json({ error: err.code, message: err.message }, status);
+        }
+        throw err;
+      }
+    });
 
     app.get("/api/v1/nodes/:nodeId/browser/profiles", async (c) => {
       try {
@@ -11023,8 +12837,58 @@ export class HubServer {
           params,
           { timeoutMs: 30_000 },
         );
-        return c.json(res);
+        const metas = this.orchestrator.listBrowserProfilesMeta(nodeId);
+        const mergedProfiles = mergeBrowserProfilesWithMeta({
+          profiles: Array.isArray(res?.profiles) ? res.profiles : [],
+          metas,
+          pausedLeases: this.pausedLeases,
+          isStreamActive: (profileId) => this.hasActiveBrowserStream(nodeId, profileId),
+        });
+        return c.json({ profiles: mergedProfiles });
       } catch (err) {
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.put("/api/v1/nodes/:nodeId/browser/profiles/:profileId/meta", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        const profileId = c.req.param("profileId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = BrowserProfileMetaUpsertSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        if (typeof parsed.data.checkUrl === "string") {
+          assertHttpOrHttpsUrl(parsed.data.checkUrl, "checkUrl");
+        }
+        const meta = this.orchestrator.upsertBrowserProfileMeta(nodeId, profileId, parsed.data);
+        return c.json({ meta });
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
         const mapped = classifyBrowserRpcError(err);
         if (mapped) return c.json(mapped.body, mapped.status);
         throw err;
@@ -11053,6 +12917,148 @@ export class HubServer {
           parsed.data,
           { timeoutMs: 30_000 },
         );
+        const enrichedTabs = Array.isArray(res?.tabs)
+          ? res.tabs.map((tab) => ({
+              ...tab,
+              paused: Boolean(tab.paused || (tab.leaseId && this.pausedLeases.has(tab.leaseId))),
+            }))
+          : [];
+        return c.json({ ...res, tabs: enrichedTabs });
+      } catch (err) {
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/nodes/:nodeId/browser/tabs/focus", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = BrowserFocusTabParamsSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const res = await this.callNodeRpc(nodeId, "browser.focus_tab", parsed.data, {
+          priority: "control",
+          timeoutMs: 20_000,
+        });
+        return c.json(res);
+      } catch (err) {
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/nodes/:nodeId/browser/tabs/close", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = BrowserCloseTabParamsSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const res = await this.callNodeRpc<{
+          profileId?: string;
+          target?: string;
+          closed?: boolean;
+          releasedLeaseId?: string;
+        }>(nodeId, "browser.close_tab", parsed.data, {
+          priority: "control",
+          timeoutMs: 20_000,
+        });
+        if (typeof res?.releasedLeaseId === "string" && res.releasedLeaseId.trim().length > 0) {
+          this.browserLeases.delete(res.releasedLeaseId);
+          this.pausedLeases.delete(res.releasedLeaseId);
+        }
+        return c.json(res);
+      } catch (err) {
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/nodes/:nodeId/browser/navigate", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = BrowserNavigateParamsSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const body = parsed.data;
+        if (body.action === "open" && body.url) {
+          assertHttpOrHttpsUrl(body.url, "url");
+        }
+        const res = await this.callNodeRpc(nodeId, "browser.navigate", body, {
+          priority: "control",
+          timeoutMs: 30_000,
+        });
+        if (body.leaseId) {
+          this.browserLeases.touch(
+            body.leaseId,
+            body.action === "open" && body.url ? { url: body.url } : undefined,
+          );
+        }
         return c.json(res);
       } catch (err) {
         const mapped = classifyBrowserRpcError(err);
@@ -11176,6 +13182,7 @@ export class HubServer {
         const nodeId = c.req.param("nodeId");
         const leaseId = c.req.param("leaseId");
         this.browserLeases.delete(leaseId);
+        this.pausedLeases.delete(leaseId);
         const res = await this.callNodeRpc(nodeId, "browser.release", { leaseId }, { timeoutMs: 15_000 });
         return c.json(res);
       } catch (err) {
@@ -11213,11 +13220,95 @@ export class HubServer {
           );
         }
         const res = await this.callNodeRpc(nodeId, "browser.sso_probe", parsed.data, { timeoutMs: 45_000 });
+        this.persistSsoProbeMeta(nodeId, parsed.data.profileId, res, {
+          checkUrl: parsed.data.checkUrl,
+          loginUrlPattern: parsed.data.loginUrlPattern,
+        });
         return c.json(res);
       } catch (err) {
         const mapped = classifyBrowserRpcError(err);
         if (mapped) return c.json(mapped.body, mapped.status);
         throw err;
+      }
+    });
+
+    // Owner-only control plane REST API (NEVER registered in ControlledToolGateway / MCP!)
+    app.post("/api/v1/nodes/:nodeId/doctor/sync", async (c) => {
+      const nodeId = c.req.param("nodeId");
+      const rawText = await c.req.text();
+      let rawBody: unknown = {};
+      if (rawText.trim().length > 0) {
+        try {
+          rawBody = JSON.parse(rawText);
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+      }
+      const parsed = NodeDoctorSyncParamsSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: parsed.error.issues
+              .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+              .join("; "),
+          },
+          400,
+        );
+      }
+      if (!this.isNodeConnected(nodeId)) {
+        return c.json(
+          { error: "NODE_OFFLINE", message: `Node "${nodeId}" is offline` },
+          503,
+        );
+      }
+      if (this.doctorSyncInFlight.has(nodeId)) {
+        return c.json(
+          {
+            error: "DOCTOR_SYNC_IN_PROGRESS",
+            message: `Doctor sync is already in progress on node "${nodeId}"`,
+          },
+          409,
+        );
+      }
+
+      this.doctorSyncInFlight.add(nodeId);
+      try {
+        const raw = await this.callNodeRpc<unknown>(nodeId, "node.doctor_sync", parsed.data, {
+          priority: "control",
+          timeoutMs: 150_000,
+        });
+        const extracted = extractDoctorSyncResponse(raw);
+        let latestCaps = extracted.capabilities;
+        if (extracted.capabilities) {
+          const updated = this.applyNodeCapabilitiesUpdate(nodeId, extracted.capabilities);
+          if (updated) {
+            latestCaps = updated.capabilities;
+          }
+        }
+        return c.json({
+          ok: true,
+          report: extracted.report,
+          ...(latestCaps ? { capabilities: latestCaps } : {}),
+        });
+      } catch (err) {
+        if (err instanceof NodeNotConnectedError) {
+          return c.json({ error: "NODE_OFFLINE", message: err.message }, 503);
+        }
+        if (err instanceof Error && /\bDOCTOR_SYNC_IN_PROGRESS\b/.test(err.message)) {
+          return c.json({ error: "DOCTOR_SYNC_IN_PROGRESS", message: err.message }, 409);
+        }
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      } finally {
+        this.doctorSyncInFlight.delete(nodeId);
       }
     });
 

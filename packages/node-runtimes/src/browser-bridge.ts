@@ -11,11 +11,15 @@ import {
   type BrowserLeaseRequest,
   type BrowserListProfilesResult,
   type BrowserListTabsResult,
+  type BrowserNavigateAction,
+  type BrowserNavigateParams,
   type BrowserNetworkRequestSummary,
   type BrowserProfileSummary,
   type BrowserSsoHealth,
   type BrowserSsoProbeParams,
+  type BrowserStreamEvent,
   type BrowserStreamFrame,
+  type BrowserStreamTabInfo,
   type BrowserTabInfo,
   type BrowserTabLease,
   type BrowserTabOwner,
@@ -32,6 +36,19 @@ const MAX_CLI_OUTPUT_BYTES = 16 * 1024 * 1024;
 const MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024;
 const DEFAULT_IDLE_LEASE_TTL_MS = 35 * 60 * 1000;
 const DEFAULT_IDLE_REAPER_INTERVAL_MS = 60 * 1000;
+const MAX_VIEWERS_PER_PROFILE = 8;
+const DEFAULT_VIEWER_ID = "default";
+const MAX_WS_CHAR_INSERT_LENGTH = 256;
+const INSERT_TEXT_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const ALLOWED_POINTER_ACTIONS = new Set([
+  "move",
+  "click",
+  "dblclick",
+  "hover",
+  "scroll",
+  "down",
+  "up",
+]);
 
 const NAVIGATION_CAPABLE_ACTIONS = new Set<BrowserActionParams["action"]>([
   "open",
@@ -61,6 +78,8 @@ export class BrowserGuardError extends Error {
 export interface BrowserCliRunOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Optional UTF-8 payload piped to child stdin (e.g. `batch --json --omit-command` zero-argv input). */
+  stdin?: string;
 }
 
 export interface BrowserCliExecutor {
@@ -97,6 +116,53 @@ export interface BrowserActionResult {
   networkRequests?: BrowserNetworkRequestSummary[];
 }
 
+export interface BrowserStreamStartOptions {
+  profileId: string;
+  viewerId?: string;
+  maxFps?: number;
+  onFrame?: (frame: BrowserStreamFrame) => void;
+  onEvent?: (event: BrowserStreamEvent) => void;
+  onClose?: (reason?: string) => void;
+}
+
+export interface BrowserStreamStartResult {
+  profileId: string;
+  viewerId: string;
+  streamPort: number;
+  maxFps: number;
+}
+
+export interface BrowserPauseLeaseResult {
+  leaseId: string;
+  paused: boolean;
+  takeoverId?: string;
+}
+
+export interface BrowserResumeLeaseResult {
+  leaseId: string;
+  paused: boolean;
+}
+
+export interface BrowserFocusTabResult {
+  profileId: string;
+  target: string;
+  focused: boolean;
+}
+
+export interface BrowserCloseTabResult {
+  profileId: string;
+  target: string;
+  closed: boolean;
+  releasedLeaseId?: string;
+}
+
+export interface BrowserNavigateResult {
+  profileId: string;
+  action: BrowserNavigateAction;
+  url?: string;
+  output: string;
+}
+
 interface InternalLease extends BrowserTabLease {
   label: string;
   allowedDomains: string[];
@@ -108,12 +174,18 @@ interface InternalLease extends BrowserTabLease {
 
 interface ActiveStream {
   profileId: string;
+  viewerId: string;
+  viewerKey: string;
   ws: WebSocket;
   streamPort: number;
+  maxFps: number;
   framesForwarded: number;
   acksForwarded: number;
-  onFrame: (frame: BrowserStreamFrame) => void;
-  onClose?: () => void;
+  closeNotified: boolean;
+  closeReason?: string;
+  onFrame?: (frame: BrowserStreamFrame) => void;
+  onEvent?: (event: BrowserStreamEvent) => void;
+  onClose?: (reason?: string) => void;
 }
 
 interface RawAgentBrowserTab {
@@ -141,6 +213,15 @@ function sanitizeSessionToken(raw: string): string {
   return cleaned || "default";
 }
 
+function normalizeViewerId(viewerId?: string): string {
+  const trimmed = viewerId?.trim();
+  return trimmed ? trimmed : DEFAULT_VIEWER_ID;
+}
+
+function makeStreamKey(profileKey: string, viewerId: string): string {
+  return `${profileKey}::${viewerId}`;
+}
+
 function assertNonFlagArg(label: string, value: string): string {
   if (value.trimStart().startsWith("-")) {
     throw new Error(`Invalid browser ${label}: value must not start with "-"`);
@@ -151,6 +232,20 @@ function assertNonFlagArg(label: string, value: string): string {
 function makeTabLabel(idx: number): string {
   // agent-browser labels must start with a letter and cannot match reserved t<N>/T<N>
   return `lease_${idx}_${randomUUID().replaceAll("-", "").slice(0, 6)}`;
+}
+
+function urlsMatchForProbe(currentRaw: string, checkUrl: string): boolean {
+  try {
+    const a = new URL(currentRaw);
+    const b = new URL(checkUrl);
+    return (
+      a.origin === b.origin &&
+      a.pathname.replace(/\/+$/, "") === b.pathname.replace(/\/+$/, "") &&
+      a.search === b.search
+    );
+  } catch {
+    return currentRaw === checkUrl;
+  }
 }
 
 function makeAbortError(reason?: unknown): Error {
@@ -475,6 +570,7 @@ function computeDirSizeBytes(dirPath: string): number {
  */
 export class BrowserBridge {
   public static readonly DEFAULT_IDLE_LEASE_TTL_MS = DEFAULT_IDLE_LEASE_TTL_MS;
+  public static readonly MAX_VIEWERS_PER_PROFILE = MAX_VIEWERS_PER_PROFILE;
 
   private readonly explicitBinaryPath?: string;
   private readonly extraBinDirs: string[];
@@ -488,7 +584,10 @@ export class BrowserBridge {
   private readonly profileLeases = new Map<string, Set<string>>();
   private readonly profileTabCounters = new Map<string, number>();
   private readonly profileLocks = new Map<string, Promise<void>>();
+  private readonly streamInitLocks = new Map<string, Promise<void>>();
+  private readonly insertTextQueues = new Map<string, Promise<void>>();
   private readonly streams = new Map<string, ActiveStream>();
+  private readonly pausedLeases = new Map<string, { takeoverId?: string; pausedAt: number }>();
   private readonly lastSsoHealth = new Map<string, BrowserSsoHealth>();
   private readonly activeSessionAborts = new Map<string, Set<AbortController>>();
   private idleReaperTimer: ReturnType<typeof setInterval> | null = null;
@@ -547,20 +646,98 @@ export class BrowserBridge {
     return filtered.map((l) => this.toPublicLease(l));
   }
 
-  public getStreamStats(profileId: string): {
+  /**
+   * Marks an active lease as paused for human takeover.
+   * CRITICAL: Never acquires `withProfileLock` so concurrent human interaction cannot deadlock.
+   */
+  public pauseLease(leaseId: string, takeoverId?: string): BrowserPauseLeaseResult {
+    if (!this.leases.has(leaseId)) {
+      return { leaseId, paused: false };
+    }
+    const cleanTakeoverId = takeoverId?.trim() || undefined;
+    this.pausedLeases.set(leaseId, {
+      ...(cleanTakeoverId ? { takeoverId: cleanTakeoverId } : {}),
+      pausedAt: Date.now(),
+    });
+    return {
+      leaseId,
+      paused: true,
+      ...(cleanTakeoverId ? { takeoverId: cleanTakeoverId } : {}),
+    };
+  }
+
+  /**
+   * Clears pause metadata on a lease (if `takeoverId` is provided and does not match the active
+   * takeover holding the pause, keeps the newer takeover paused).
+   * CRITICAL: Never acquires `withProfileLock`.
+   */
+  public resumeLease(leaseId: string, takeoverId?: string): BrowserResumeLeaseResult {
+    const existing = this.pausedLeases.get(leaseId);
+    if (!existing) {
+      return { leaseId, paused: false };
+    }
+    const cleanTakeoverId = takeoverId?.trim() || undefined;
+    if (
+      cleanTakeoverId !== undefined &&
+      existing.takeoverId !== undefined &&
+      existing.takeoverId !== cleanTakeoverId
+    ) {
+      return { leaseId, paused: true };
+    }
+    this.pausedLeases.delete(leaseId);
+    return { leaseId, paused: false };
+  }
+
+  public isLeasePaused(leaseId: string): boolean {
+    return this.leases.has(leaseId) && this.pausedLeases.has(leaseId);
+  }
+
+  public hasActiveStream(profileId: string, viewerId?: string): boolean {
+    const profileKey = sanitizeSessionToken(profileId);
+    if (viewerId !== undefined) {
+      return this.streams.has(makeStreamKey(profileKey, normalizeViewerId(viewerId)));
+    }
+    return this.getProfileStreams(profileKey).length > 0;
+  }
+
+  public getStreamStats(
+    profileId: string,
+    viewerId?: string,
+  ): {
     active: boolean;
     streamPort?: number;
     framesForwarded: number;
     acksForwarded: number;
+    viewerCount: number;
   } {
-    const key = sanitizeSessionToken(profileId);
-    const s = this.streams.get(key);
-    if (!s) return { active: false, framesForwarded: 0, acksForwarded: 0 };
+    const profileKey = sanitizeSessionToken(profileId);
+    if (viewerId !== undefined) {
+      const s = this.streams.get(makeStreamKey(profileKey, normalizeViewerId(viewerId)));
+      if (!s) return { active: false, framesForwarded: 0, acksForwarded: 0, viewerCount: 0 };
+      return {
+        active: true,
+        streamPort: s.streamPort,
+        framesForwarded: s.framesForwarded,
+        acksForwarded: s.acksForwarded,
+        viewerCount: 1,
+      };
+    }
+    const viewers = this.getProfileStreams(profileKey);
+    if (viewers.length === 0) {
+      return { active: false, framesForwarded: 0, acksForwarded: 0, viewerCount: 0 };
+    }
+    let framesForwarded = 0;
+    let acksForwarded = 0;
+    for (const s of viewers) {
+      framesForwarded += s.framesForwarded;
+      acksForwarded += s.acksForwarded;
+    }
     return {
       active: true,
-      streamPort: s.streamPort,
-      framesForwarded: s.framesForwarded,
-      acksForwarded: s.acksForwarded,
+      streamPort: viewers[0]!.streamPort,
+      framesForwarded,
+      acksForwarded,
+      viewerCount: viewers.length,
     };
   }
 
@@ -601,8 +778,8 @@ export class BrowserBridge {
         profileIds.add(lease.profileId);
       }
     }
-    for (const key of this.streams.keys()) {
-      profileIds.add(key);
+    for (const stream of this.streams.values()) {
+      profileIds.add(stream.profileId);
     }
     for (const key of this.lastSsoHealth.keys()) {
       profileIds.add(key);
@@ -614,7 +791,7 @@ export class BrowserBridge {
       const activeLeases = [...this.leases.values()]
         .filter((l) => !l.ephemeral && l.profileId === profileId)
         .map((l) => this.toPublicLease(l));
-      const streamActive = this.streams.has(profileId);
+      const streamActive = this.hasActiveStream(profileId);
       const sso = this.lastSsoHealth.get(profileId) ?? null;
 
       let lastUsedAt: number | null = null;
@@ -675,28 +852,7 @@ export class BrowserBridge {
       }
 
       const rawTabs = (await this.tryListRawTabs(profileKey, profileDir)) ?? [];
-      const profileLeases = [...this.leases.values()].filter(
-        (l) => !l.ephemeral && l.profileId === profileKey,
-      );
-
-      const tabs: BrowserTabInfo[] = rawTabs.map((raw, idx) => {
-        const matched = profileLeases.find(
-          (l) =>
-            (raw.label && l.label === raw.label) ||
-            (raw.targetId && l.targetId && l.targetId === raw.targetId),
-        );
-        return {
-          tabId: raw.tabId || raw.targetId || `tab_${idx}`,
-          ...(raw.targetId ? { targetId: raw.targetId } : {}),
-          label: raw.label ?? null,
-          ...(raw.title !== undefined ? { title: redactBrowserText(raw.title) } : {}),
-          url: redactBrowserUrl(raw.url ?? "about:blank"),
-          active: Boolean(raw.active),
-          leaseId: matched?.leaseId ?? null,
-          sessionId: matched?.sessionId ?? null,
-          owner: matched ? matched.owner : "unmanaged",
-        };
-      });
+      const tabs = this.enrichRawTabs(profileKey, rawTabs);
 
       return {
         profileId: profileKey,
@@ -708,7 +864,7 @@ export class BrowserBridge {
 
   /**
    * Releases leases idle for at least `maxIdleMs` (default 35m), strictly skipping profiles
-   * with an active live stream (human takeover in progress).
+   * with an active live stream or leases paused for human takeover.
    */
   public async reapIdleLeases(
     maxIdleMs = DEFAULT_IDLE_LEASE_TTL_MS,
@@ -716,7 +872,8 @@ export class BrowserBridge {
   ): Promise<string[]> {
     const expiredIds: string[] = [];
     for (const lease of this.leases.values()) {
-      if (this.streams.has(lease.profileId)) continue;
+      if (this.hasActiveStream(lease.profileId)) continue;
+      if (this.pausedLeases.has(lease.leaseId)) continue;
       const lastActive = lease.lastUsedAt ?? lease.createdAt;
       if (now - lastActive >= maxIdleMs) {
         expiredIds.push(lease.leaseId);
@@ -1349,6 +1506,7 @@ export class BrowserBridge {
       if (!this.leases.has(leaseId)) return false;
 
       this.leases.delete(leaseId);
+      this.pausedLeases.delete(leaseId);
 
       if (lease.ephemeral) {
         await this.runForEphemeral(lease.sessionName, lease.allowedDomains, ["close"]).catch(
@@ -1375,9 +1533,191 @@ export class BrowserBridge {
   }
 
   /**
-   * Lightweight SSO health check on a persistent profile: opens a temporary probe tab,
-   * focuses it strictly inside `withProfileLock`, inspects URL/selector, caches the result
-   * for `listProfiles()`, and releases the probe tab cleanly.
+   * Focuses a tab in a persistent profile (by tabId, targetId, label, or leaseId)
+   * inside `withProfileLock` with strict non-flag argument validation.
+   */
+  public async focusTab(profileId: string, target: string): Promise<BrowserFocusTabResult> {
+    const profileKey = sanitizeSessionToken(profileId);
+    const safeTarget = assertNonFlagArg("tab target", target.trim());
+    if (!safeTarget) {
+      throw new Error("browser.focus_tab requires non-empty `target`");
+    }
+
+    return this.withProfileLock(profileKey, async () => {
+      const profileDir = join(this.profilesDir, profileKey);
+      const matchedLease = this.findProfileLeaseByTarget(profileKey, safeTarget);
+      const cliTarget =
+        matchedLease && matchedLease.leaseId === safeTarget ? matchedLease.label : safeTarget;
+      await this.runForProfile(profileKey, profileDir, ["tab", cliTarget]);
+      if (matchedLease) {
+        matchedLease.lastUsedAt = Date.now();
+      }
+      return {
+        profileId: profileKey,
+        target: safeTarget,
+        focused: true,
+      };
+    });
+  }
+
+  /**
+   * Closes a tab in a persistent profile (by tabId, targetId, label, or leaseId)
+   * inside `withProfileLock` and cleans up any matching lease and pause state.
+   */
+  public async closeTab(profileId: string, target: string): Promise<BrowserCloseTabResult> {
+    const profileKey = sanitizeSessionToken(profileId);
+    const safeTarget = assertNonFlagArg("tab target", target.trim());
+    if (!safeTarget) {
+      throw new Error("browser.close_tab requires non-empty `target`");
+    }
+
+    return this.withProfileLock(profileKey, async () => {
+      const profileDir = join(this.profilesDir, profileKey);
+      const matchedLease = this.findProfileLeaseByTarget(profileKey, safeTarget);
+      const cliTarget =
+        matchedLease && matchedLease.leaseId === safeTarget ? matchedLease.label : safeTarget;
+
+      await this.runForProfile(profileKey, profileDir, ["tab", "close", cliTarget]);
+
+      if (matchedLease) {
+        this.leases.delete(matchedLease.leaseId);
+        this.pausedLeases.delete(matchedLease.leaseId);
+        const set = this.profileLeases.get(profileKey);
+        set?.delete(matchedLease.leaseId);
+        if (set && set.size === 0) {
+          this.profileLeases.delete(profileKey);
+        }
+        return {
+          profileId: profileKey,
+          target: safeTarget,
+          closed: true,
+          releasedLeaseId: matchedLease.leaseId,
+        };
+      }
+
+      return {
+        profileId: profileKey,
+        target: safeTarget,
+        closed: true,
+      };
+    });
+  }
+
+  /**
+   * Navigates a browser profile (for human takeover nav bar or targeted lease):
+   * supports `open` (strict `http:`/`https:` scheme guard), `back`, `forward`, and `reload`.
+   * When `leaseId` is provided, focuses that lease's tab first and refreshes `lastUsedAt`;
+   * otherwise operates on the profile's currently active tab.
+   */
+  public async navigateProfile(params: BrowserNavigateParams): Promise<BrowserNavigateResult> {
+    const profileKey = sanitizeSessionToken(params.profileId);
+    let safeUrl: string | undefined;
+
+    switch (params.action) {
+      case "open": {
+        if (!params.url) {
+          throw new Error("browser.navigate open requires `url`");
+        }
+        safeUrl = assertSafeBrowserUrl("navigate url", params.url);
+        break;
+      }
+      case "back":
+      case "forward":
+      case "reload":
+        break;
+      default: {
+        const _exhaustive: never = params.action;
+        throw new Error(`Unsupported browser.navigate action: ${String(_exhaustive)}`);
+      }
+    }
+
+    let lease: InternalLease | undefined;
+    if (params.leaseId) {
+      lease = this.leases.get(params.leaseId);
+      if (!lease) {
+        throw new Error(`Unknown or released browser tab lease: ${params.leaseId}`);
+      }
+      if (lease.profileId !== profileKey) {
+        throw new Error(
+          `Browser tab lease ${params.leaseId} does not belong to profile ${profileKey}`,
+        );
+      }
+      if (safeUrl && lease.allowedDomains.length > 0) {
+        assertAllowedDomain(safeUrl, lease.allowedDomains);
+      }
+    }
+
+    const args =
+      params.action === "open" ? ["open", "--", safeUrl!] : [params.action];
+    const lockKey = lease?.ephemeral ? lease.leaseId : profileKey;
+
+    return this.withProfileLock(lockKey, async () => {
+      if (lease) {
+        if (!this.leases.has(lease.leaseId)) {
+          throw new Error(`Unknown or released browser tab lease: ${lease.leaseId}`);
+        }
+        lease.lastUsedAt = Date.now();
+        await this.runForLease(lease, ["tab", lease.label]);
+        const preActionTabs =
+          lease.allowedDomains.length > 0 ? await this.tryListRawTabsForLease(lease) : null;
+        const { stdout } = await this.runForLease(lease, args);
+        if (safeUrl) {
+          lease.url = safeUrl;
+        }
+        if (lease.allowedDomains.length > 0) {
+          await this.enforcePostActionDomainContainment(lease, preActionTabs);
+        }
+
+        let resolvedUrl: string | undefined = safeUrl ?? lease.url;
+        if (params.action !== "open") {
+          const urlRes = await this.runForLease(lease, ["get", "url"]).catch(() => null);
+          const rawUrl = urlRes?.stdout.trim();
+          if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
+            lease.url = rawUrl;
+            resolvedUrl = rawUrl;
+          }
+        } else if (lease.url) {
+          resolvedUrl = lease.url;
+        }
+
+        return {
+          profileId: profileKey,
+          action: params.action,
+          ...(resolvedUrl ? { url: redactBrowserUrl(resolvedUrl) } : {}),
+          output: redactBrowserText(stdout),
+        };
+      }
+
+      const profileDir = join(this.profilesDir, profileKey);
+      mkdirSync(profileDir, { recursive: true });
+      const { stdout } = await this.runForProfile(profileKey, profileDir, args);
+      let resolvedUrl: string | undefined = safeUrl;
+      if (params.action !== "open") {
+        const urlRes = await this.runForProfile(profileKey, profileDir, ["get", "url"]).catch(
+          () => null,
+        );
+        const rawUrl = urlRes?.stdout.trim();
+        if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
+          resolvedUrl = rawUrl;
+        }
+      }
+
+      return {
+        profileId: profileKey,
+        action: params.action,
+        ...(resolvedUrl ? { url: redactBrowserUrl(resolvedUrl) } : {}),
+        output: redactBrowserText(stdout),
+      };
+    });
+  }
+
+  /**
+   * Lightweight SSO health check on a persistent profile:
+   * - When `params.leaseId` is provided and active on `profileId`, probes in-place on that
+   *   exact lease's tab (focusing it, checking `get url`, optionally navigating if `checkUrl`
+   *   differs, and NEVER closing the lease).
+   * - Otherwise opens a temporary probe tab, focuses it strictly inside `withProfileLock`,
+   *   inspects URL/selector, caches the result for `listProfiles()`, and releases the probe tab.
    */
   public async probeSsoHealth(params: BrowserSsoProbeParams): Promise<BrowserSsoHealth> {
     const profileKey = sanitizeSessionToken(params.profileId);
@@ -1386,63 +1726,60 @@ export class BrowserBridge {
     let result: BrowserSsoHealth;
     try {
       const safeCheckUrl = assertSafeBrowserUrl("checkUrl", params.checkUrl);
-      const lease = await this.acquireTabLease({
-        profileId: profileKey,
-        sessionId: `sso_probe_${checkedAt}`,
-        initialUrl: safeCheckUrl,
-        allowedDomains: [],
-      });
-      const internalLease = this.leases.get(lease.leaseId);
+      const existingLease = params.leaseId ? this.leases.get(params.leaseId) : undefined;
 
-      try {
-        const profileDir = join(this.profilesDir, profileKey);
-        result = await this.withProfileLock(profileKey, async () => {
-          if (internalLease) {
-            await this.runForProfile(profileKey, profileDir, ["tab", internalLease.label]);
+      if (existingLease && existingLease.profileId === profileKey) {
+        const lockKey = existingLease.ephemeral ? existingLease.leaseId : profileKey;
+        result = await this.withProfileLock(lockKey, async () => {
+          if (!this.leases.has(existingLease.leaseId)) {
+            throw new Error(`Unknown or released browser tab lease: ${existingLease.leaseId}`);
           }
-          const urlRes = await this.runForProfile(profileKey, profileDir, ["get", "url"]);
-          const rawUrl = urlRes.stdout.trim();
-          const currentUrl = redactBrowserUrl(rawUrl);
-          const lowerUrl = rawUrl.toLowerCase();
-          const pattern = params.loginUrlPattern.toLowerCase();
+          existingLease.lastUsedAt = Date.now();
+          await this.runForLease(existingLease, ["tab", existingLease.label]);
 
-          if (pattern && lowerUrl.includes(pattern)) {
-            return {
-              profileId: profileKey,
-              status: "expired" as const,
-              currentUrl,
-              checkedAt,
-              detail: `Redirected to login URL matching "${params.loginUrlPattern}". Takeover required.`,
-            };
-          }
-
-          if (params.expectedSelector) {
-            const safeSelector = assertNonFlagArg("expectedSelector", params.expectedSelector);
-            const textRes = await this.runForProfile(profileKey, profileDir, [
-              "get",
-              "text",
-              safeSelector,
-            ]).catch(() => null);
-            if (!textRes || !textRes.stdout.trim()) {
-              return {
-                profileId: profileKey,
-                status: "expired" as const,
-                currentUrl,
-                checkedAt,
-                detail: `Expected authenticated selector "${params.expectedSelector}" not present.`,
-              };
+          const initialUrlRes = await this.runForLease(existingLease, ["get", "url"]);
+          let rawUrl = initialUrlRes.stdout.trim();
+          if (!rawUrl || !looksLikeBrowserUrl(rawUrl) || !urlsMatchForProbe(rawUrl, safeCheckUrl)) {
+            if (existingLease.allowedDomains.length > 0) {
+              assertAllowedDomain(safeCheckUrl, existingLease.allowedDomains);
             }
+            await this.runForLease(existingLease, ["open", "--", safeCheckUrl]);
+            const afterOpenRes = await this.runForLease(existingLease, ["get", "url"]);
+            rawUrl = afterOpenRes.stdout.trim();
           }
 
-          return {
-            profileId: profileKey,
-            status: "healthy" as const,
-            currentUrl,
-            checkedAt,
-          };
+          if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
+            existingLease.url = rawUrl;
+          }
+
+          return this.evaluateSsoProbe(profileKey, rawUrl, checkedAt, params, (safeSelector) =>
+            this.runForLease(existingLease, ["get", "text", safeSelector]),
+          );
         });
-      } finally {
-        await this.releaseTabLease(lease.leaseId, false);
+      } else {
+        const lease = await this.acquireTabLease({
+          profileId: profileKey,
+          sessionId: `sso_probe_${checkedAt}`,
+          initialUrl: safeCheckUrl,
+          allowedDomains: [],
+        });
+        const internalLease = this.leases.get(lease.leaseId);
+
+        try {
+          const profileDir = join(this.profilesDir, profileKey);
+          result = await this.withProfileLock(profileKey, async () => {
+            if (internalLease) {
+              await this.runForProfile(profileKey, profileDir, ["tab", internalLease.label]);
+            }
+            const urlRes = await this.runForProfile(profileKey, profileDir, ["get", "url"]);
+            const rawUrl = urlRes.stdout.trim();
+            return this.evaluateSsoProbe(profileKey, rawUrl, checkedAt, params, (safeSelector) =>
+              this.runForProfile(profileKey, profileDir, ["get", "text", safeSelector]),
+            );
+          });
+        } finally {
+          await this.releaseTabLease(lease.leaseId, false);
+        }
       }
     } catch (err) {
       result = {
@@ -1458,117 +1795,170 @@ export class BrowserBridge {
   }
 
   /**
-   * Starts a live `agent-browser stream` bridge for a profile using `pacing=ack`.
-   * STRICT: Does NOT auto-ack frames! Caller MUST call `forwardStreamAck(profileId, seq)`
-   * only after the remote browser `<canvas>` has drawn frame `seq`.
+   * Starts a live per-viewer `agent-browser stream` bridge for a profile using `pacing=ack`.
+   * Supports up to `MAX_VIEWERS_PER_PROFILE` (8) concurrent independent viewers per profile.
+   * STRICT:
+   * - Does NOT auto-ack frames! Caller MUST call `forwardStreamAck(profileId, seq, viewerId?)`
+   *   only after the remote browser `<canvas>` has drawn frame `seq` (`AGENTS.md` §4.6).
+   * - Strictly allowlists safe upstream events (`frame`, `frame_clear`, `status`, `tabs`, `url`,
+   *   `pointer`) and DROPS `command`/`result`/`clipboard`/`console`/`page_error`/unknown frames.
    */
-  public async startStream(opts: {
-    profileId: string;
-    maxFps?: number;
-    onFrame: (frame: BrowserStreamFrame) => void;
-    onClose?: () => void;
-  }): Promise<{ profileId: string; streamPort: number }> {
+  public async startStream(opts: BrowserStreamStartOptions): Promise<BrowserStreamStartResult>;
+  public async startStream(
+    profileId: string,
+    opts?: Omit<BrowserStreamStartOptions, "profileId">,
+  ): Promise<BrowserStreamStartResult>;
+  public async startStream(
+    profileIdOrOpts: string | BrowserStreamStartOptions,
+    maybeOpts?: Omit<BrowserStreamStartOptions, "profileId">,
+  ): Promise<BrowserStreamStartResult> {
+    const opts: BrowserStreamStartOptions =
+      typeof profileIdOrOpts === "string"
+        ? { profileId: profileIdOrOpts, ...(maybeOpts ?? {}) }
+        : profileIdOrOpts;
+
     const profileKey = sanitizeSessionToken(opts.profileId);
+    const viewerId = normalizeViewerId(opts.viewerId);
+    const viewerKey = makeStreamKey(profileKey, viewerId);
     const maxFps = Math.max(1, Math.min(30, opts.maxFps ?? 15));
 
-    await this.stopStream(profileKey);
+    const existingSameViewer = this.streams.get(viewerKey);
+    if (
+      !existingSameViewer &&
+      this.getProfileStreams(profileKey).length >= MAX_VIEWERS_PER_PROFILE
+    ) {
+      throw new Error(
+        `Browser stream viewer limit (${MAX_VIEWERS_PER_PROFILE}) reached for profile "${profileKey}"`,
+      );
+    }
+
+    if (existingSameViewer) {
+      this.closeViewerEntry(existingSameViewer, "replaced");
+    }
 
     const profileDir = join(this.profilesDir, profileKey);
     mkdirSync(profileDir, { recursive: true });
 
-    let status = await this.getStreamStatus(profileKey, profileDir);
-    if (!status.enabled || !status.port) {
-      await this.runForProfile(profileKey, profileDir, ["stream", "enable"]);
-      status = await this.getStreamStatus(profileKey, profileDir);
+    const streamPort = await this.ensureUpstreamStreamPort(profileKey, profileDir);
+
+    // Re-check viewer cap after async port resolution in case concurrent connects raced
+    const racingExisting = this.streams.get(viewerKey);
+    if (racingExisting) {
+      this.closeViewerEntry(racingExisting, "replaced");
     }
-    if (!status.port) {
-      throw new Error(`agent-browser stream failed to report port for profile ${profileKey}`);
+    if (this.getProfileStreams(profileKey).length >= MAX_VIEWERS_PER_PROFILE) {
+      throw new Error(
+        `Browser stream viewer limit (${MAX_VIEWERS_PER_PROFILE}) reached for profile "${profileKey}"`,
+      );
     }
 
-    const streamPort = status.port;
     const wsUrl = `ws://127.0.0.1:${streamPort}/?pacing=ack&maxFps=${maxFps}`;
     const ws = this.createStreamSocket(wsUrl);
 
     const active: ActiveStream = {
       profileId: profileKey,
+      viewerId,
+      viewerKey,
       ws,
       streamPort,
+      maxFps,
       framesForwarded: 0,
       acksForwarded: 0,
+      closeNotified: false,
       onFrame: opts.onFrame,
+      onEvent: opts.onEvent,
       onClose: opts.onClose,
     };
 
-    // Register stream and attach listeners BEFORE awaiting open so immediate frame 1 and its ack never race
-    this.streams.set(profileKey, active);
+    // Register stream and attach listeners BEFORE awaiting open so immediate frame 1,
+    // initial status/tabs events, and synchronous acks never race (`AGENTS.md` §5).
+    this.streams.set(viewerKey, active);
+
+    let opened = false;
 
     ws.on("message", (raw) => {
-      try {
-        const msg = JSON.parse(raw.toString("utf-8")) as {
-          type?: string;
-          seq?: number;
-          data?: string;
-          metadata?: { deviceWidth?: number; deviceHeight?: number };
-        };
-        if (msg.type === "frame" && typeof msg.seq === "number" && typeof msg.data === "string") {
-          active.framesForwarded += 1;
-          active.onFrame({
-            type: "frame",
-            profileId: profileKey,
-            seq: msg.seq,
-            data: msg.data,
-            mimeType: "image/jpeg",
-            metadata: {
-              deviceWidth: msg.metadata?.deviceWidth ?? 1280,
-              deviceHeight: msg.metadata?.deviceHeight ?? 720,
-              timestampMs: Date.now(),
-            },
-          });
-        }
-      } catch {
-        // ignore malformed control frame
-      }
+      this.handleIncomingStreamMessage(active, raw);
     });
 
-    ws.on("close", () => {
-      if (this.streams.get(profileKey) === active) {
-        this.streams.delete(profileKey);
+    ws.on("error", (err) => {
+      if (!opened) return;
+      const detail = err instanceof Error ? err.message : String(err);
+      this.handleStreamClosed(active, `stream_error: ${redactBrowserText(detail)}`);
+    });
+
+    ws.on("close", (code, reasonBuf) => {
+      if (!opened) {
+        if (this.streams.get(viewerKey) === active) {
+          this.streams.delete(viewerKey);
+        }
+        return;
       }
-      active.onClose?.();
+      const rawReason = reasonBuf?.length ? reasonBuf.toString("utf-8") : undefined;
+      const reason =
+        active.closeReason ??
+        (rawReason || (typeof code === "number" && code !== 1000 ? `closed_${code}` : "closed"));
+      this.handleStreamClosed(active, reason);
     });
 
     try {
       await new Promise<void>((resolveOpen, rejectOpen) => {
+        let settled = false;
+        const finish = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          ws.off("open", onOpen);
+          ws.off("error", onOpenError);
+          ws.off("close", onOpenClose);
+          if (err) rejectOpen(err);
+          else resolveOpen();
+        };
         const timer = setTimeout(
-          () => rejectOpen(new Error(`Timeout connecting to ${wsUrl}`)),
+          () => finish(new Error(`Timeout connecting to ${wsUrl}`)),
           8000,
         );
-        ws.once("open", () => {
-          clearTimeout(timer);
-          resolveOpen();
-        });
-        ws.once("error", (err) => {
-          clearTimeout(timer);
-          rejectOpen(err);
-        });
+        const onOpen = () => {
+          opened = true;
+          active.onEvent?.({
+            type: "stream_ready",
+            profileId: profileKey,
+            viewerId,
+            streamPort,
+          });
+          finish();
+        };
+        const onOpenError = (err: Error) => finish(err);
+        const onOpenClose = () =>
+          finish(new Error(`Stream socket closed before opening (${wsUrl})`));
+
+        ws.once("open", onOpen);
+        ws.once("error", onOpenError);
+        ws.once("close", onOpenClose);
       });
     } catch (err) {
-      if (this.streams.get(profileKey) === active) {
-        this.streams.delete(profileKey);
+      if (this.streams.get(viewerKey) === active) {
+        this.streams.delete(viewerKey);
       }
-      ws.close();
+      active.closeNotified = true;
+      try {
+        ws.close();
+      } catch {
+        // ignore close failure on aborted socket
+      }
       throw err;
     }
 
-    return { profileId: profileKey, streamPort };
+    return { profileId: profileKey, viewerId, streamPort, maxFps };
   }
 
   /**
    * Forwards a REAL end-to-end `ack` generated by the remote Web `<canvas>` after painting frame `seq`.
+   * Strictly targets the viewer's own upstream stream WS and NEVER fabricates synthetic acks.
    */
-  public forwardStreamAck(profileId: string, seq: number): boolean {
+  public forwardStreamAck(profileId: string, seq: number, viewerId?: string): boolean {
     const profileKey = sanitizeSessionToken(profileId);
-    const active = this.streams.get(profileKey);
+    const viewerKey = makeStreamKey(profileKey, normalizeViewerId(viewerId));
+    const active = this.streams.get(viewerKey);
     if (!active || active.ws.readyState !== WebSocket.OPEN) return false;
     active.ws.send(JSON.stringify({ type: "ack", seq }));
     active.acksForwarded += 1;
@@ -1576,39 +1966,150 @@ export class BrowserBridge {
   }
 
   /**
-   * Routes interactive mouse/keyboard/touch events over stream WS, and Chinese IME / clipboard
-   * `insert_text` through native `agent-browser keyboard inserttext`.
+   * Routes interactive mouse/keyboard/touch events over the viewer's stream WS, and routes
+   * `insert_text` with ZERO OS `argv` secret exposure:
+   * - Single-line text without control chars (`<= 256` UTF-16 units) when viewer WS is open:
+   *   code-point chunked `{ type: "input_keyboard", eventType: "char", text: cp }` over WS
+   *   (each code point is 1–2 UTF-16 code units, safely under Chromium's `UChar[4]` cap, with
+   *   0 subprocess spawns and 0 `command` WS broadcasts).
+   * - Multi-line / long paste / control chars / no open WS:
+   *   piped via `stdin` to `agent-browser batch --json --omit-command`.
+   * - Any error during `insert_text` is scrubbed to `"Browser text input failed"`.
    */
-  public async forwardStreamInput(profileId: string, event: BrowserInputEvent): Promise<boolean> {
+  public async forwardStreamInput(
+    profileId: string,
+    event: BrowserInputEvent,
+    viewerId?: string,
+  ): Promise<boolean> {
     const profileKey = sanitizeSessionToken(profileId);
+    const viewerKey = makeStreamKey(profileKey, normalizeViewerId(viewerId));
 
     if (event.type === "insert_text") {
-      const profileDir = join(this.profilesDir, profileKey);
-      try {
-        await this.runForProfile(profileKey, profileDir, [
-          "keyboard",
-          "inserttext",
-          "--",
-          event.text,
-        ]);
-      } catch (err) {
-        throw sanitizeInsertTextError(err, event.text);
+      if (event.text.length === 0) {
+        return true;
       }
-      return true;
+      return this.enqueueInsertText(profileKey, async () => {
+        try {
+          const active = this.streams.get(viewerKey);
+          const canUseWsChar =
+            event.text.length <= MAX_WS_CHAR_INSERT_LENGTH &&
+            !INSERT_TEXT_CONTROL_CHAR_RE.test(event.text) &&
+            Boolean(active && active.ws.readyState === WebSocket.OPEN);
+
+          if (canUseWsChar && active) {
+            for (const cp of Array.from(event.text)) {
+              active.ws.send(
+                JSON.stringify({
+                  type: "input_keyboard",
+                  eventType: "char",
+                  text: cp,
+                }),
+              );
+            }
+            return true;
+          }
+
+          const profileDir = join(this.profilesDir, profileKey);
+          const stdinPayload = JSON.stringify([["keyboard", "inserttext", "--", event.text]]);
+          const { stdout } = await this.runForProfile(
+            profileKey,
+            profileDir,
+            ["batch", "--json", "--omit-command"],
+            undefined,
+            { stdin: stdinPayload },
+          );
+          if (this.hasBatchFailure(stdout)) {
+            throw new Error("Browser text input failed");
+          }
+          return true;
+        } catch {
+          throw new Error("Browser text input failed");
+        }
+      });
     }
 
-    const active = this.streams.get(profileKey);
+    const active = this.streams.get(viewerKey);
     if (!active || active.ws.readyState !== WebSocket.OPEN) return false;
-    active.ws.send(JSON.stringify(event));
-    return true;
+
+    switch (event.type) {
+      case "input_mouse": {
+        active.ws.send(
+          JSON.stringify({
+            type: "input_mouse",
+            eventType: event.eventType,
+            x: event.x,
+            y: event.y,
+            ...(event.button !== undefined ? { button: event.button } : {}),
+            ...(event.buttons !== undefined ? { buttons: event.buttons } : {}),
+            ...(event.clickCount !== undefined ? { clickCount: event.clickCount } : {}),
+            ...(event.deltaX !== undefined ? { deltaX: event.deltaX } : {}),
+            ...(event.deltaY !== undefined ? { deltaY: event.deltaY } : {}),
+            ...(event.modifiers !== undefined ? { modifiers: event.modifiers } : {}),
+          }),
+        );
+        return true;
+      }
+      case "input_keyboard": {
+        active.ws.send(
+          JSON.stringify({
+            type: "input_keyboard",
+            eventType: event.eventType,
+            ...(event.key !== undefined ? { key: event.key } : {}),
+            ...(event.code !== undefined ? { code: event.code } : {}),
+            ...(event.text !== undefined ? { text: event.text } : {}),
+            ...(event.windowsVirtualKeyCode !== undefined
+              ? { windowsVirtualKeyCode: event.windowsVirtualKeyCode }
+              : {}),
+            ...(event.modifiers !== undefined ? { modifiers: event.modifiers } : {}),
+            ...(event.commands !== undefined ? { commands: event.commands } : {}),
+          }),
+        );
+        return true;
+      }
+      case "input_touch": {
+        active.ws.send(
+          JSON.stringify({
+            type: "input_touch",
+            eventType: event.eventType,
+            touchPoints: event.touchPoints.map((pt) => ({ x: pt.x, y: pt.y })),
+            ...(event.modifiers !== undefined ? { modifiers: event.modifiers } : {}),
+          }),
+        );
+        return true;
+      }
+      default: {
+        const _exhaustive: never = event;
+        void _exhaustive;
+        return false;
+      }
+    }
   }
 
-  public async stopStream(profileId: string): Promise<void> {
+  /**
+   * Stops either a single viewer stream (`viewerId` provided) or all viewers for `profileId`
+   * (`viewerId` omitted). Disables the upstream `agent-browser` stream server only when the
+   * last viewer for `profileId` disconnects.
+   */
+  public async stopStream(profileId: string, viewerId?: string): Promise<void> {
     const profileKey = sanitizeSessionToken(profileId);
-    const active = this.streams.get(profileKey);
-    if (!active) return;
-    this.streams.delete(profileKey);
-    active.ws.close();
+
+    if (viewerId !== undefined) {
+      const viewerKey = makeStreamKey(profileKey, normalizeViewerId(viewerId));
+      const active = this.streams.get(viewerKey);
+      if (!active) return;
+      this.closeViewerEntry(active, "stopped");
+      if (!this.hasActiveStream(profileKey)) {
+        await this.disableUpstreamStream(profileKey);
+      }
+      return;
+    }
+
+    const viewers = this.getProfileStreams(profileKey);
+    if (viewers.length === 0) return;
+    for (const active of viewers) {
+      this.closeViewerEntry(active, "stopped");
+    }
+    await this.disableUpstreamStream(profileKey);
   }
 
   public async dispose(): Promise<void> {
@@ -1616,12 +2117,14 @@ export class BrowserBridge {
     for (const sessionId of [...this.activeSessionAborts.keys()]) {
       this.abortSessionActions(sessionId);
     }
-    for (const profileId of [...this.streams.keys()]) {
+    const streamProfileIds = [...new Set([...this.streams.values()].map((s) => s.profileId))];
+    for (const profileId of streamProfileIds) {
       await this.stopStream(profileId);
     }
     const profileIds = [...this.profileLeases.keys()];
     const ephemeralLeases = [...this.leases.values()].filter((l) => l.ephemeral);
     this.leases.clear();
+    this.pausedLeases.clear();
     this.profileLeases.clear();
     for (const profileId of profileIds) {
       const profileDir = join(this.profilesDir, profileId);
@@ -1634,7 +2137,400 @@ export class BrowserBridge {
     }
   }
 
+  private getProfileStreams(profileKey: string): ActiveStream[] {
+    const list: ActiveStream[] = [];
+    for (const stream of this.streams.values()) {
+      if (stream.profileId === profileKey) {
+        list.push(stream);
+      }
+    }
+    return list;
+  }
+
+  private findProfileLeaseByTarget(profileKey: string, target: string): InternalLease | undefined {
+    for (const lease of this.leases.values()) {
+      if (lease.ephemeral || lease.profileId !== profileKey) continue;
+      if (
+        lease.leaseId === target ||
+        lease.label === target ||
+        (lease.targetId !== undefined && lease.targetId === target)
+      ) {
+        return lease;
+      }
+    }
+    return undefined;
+  }
+
+  private enrichRawTabs(profileKey: string, rawTabs: RawAgentBrowserTab[]): BrowserTabInfo[] {
+    const profileLeases = [...this.leases.values()].filter(
+      (l) => !l.ephemeral && l.profileId === profileKey,
+    );
+
+    return rawTabs.map((raw, idx) => {
+      const matched = profileLeases.find(
+        (l) =>
+          (raw.label && l.label === raw.label) ||
+          (raw.targetId && l.targetId && l.targetId === raw.targetId),
+      );
+      return {
+        tabId: raw.tabId || raw.targetId || `tab_${idx}`,
+        ...(raw.targetId ? { targetId: raw.targetId } : {}),
+        label: raw.label ?? null,
+        ...(raw.title !== undefined ? { title: redactBrowserText(raw.title) } : {}),
+        url: redactBrowserUrl(raw.url ?? "about:blank"),
+        active: Boolean(raw.active),
+        leaseId: matched?.leaseId ?? null,
+        sessionId: matched?.sessionId ?? null,
+        owner: matched ? matched.owner : "unmanaged",
+        paused: matched ? this.pausedLeases.has(matched.leaseId) : false,
+      };
+    });
+  }
+
+  private async evaluateSsoProbe(
+    profileKey: string,
+    rawUrl: string,
+    checkedAt: number,
+    params: BrowserSsoProbeParams,
+    readSelectorText: (safeSelector: string) => Promise<{ stdout: string; stderr: string }>,
+  ): Promise<BrowserSsoHealth> {
+    const currentUrl = redactBrowserUrl(rawUrl);
+    const lowerUrl = rawUrl.toLowerCase();
+    const pattern = params.loginUrlPattern.toLowerCase();
+
+    if (pattern && lowerUrl.includes(pattern)) {
+      return {
+        profileId: profileKey,
+        status: "expired",
+        currentUrl,
+        checkedAt,
+        detail: `Redirected to login URL matching "${params.loginUrlPattern}". Takeover required.`,
+      };
+    }
+
+    if (params.expectedSelector) {
+      const safeSelector = assertNonFlagArg("expectedSelector", params.expectedSelector);
+      const textRes = await readSelectorText(safeSelector).catch(() => null);
+      if (!textRes || !textRes.stdout.trim()) {
+        return {
+          profileId: profileKey,
+          status: "expired",
+          currentUrl,
+          checkedAt,
+          detail: `Expected authenticated selector "${params.expectedSelector}" not present.`,
+        };
+      }
+    }
+
+    return {
+      profileId: profileKey,
+      status: "healthy",
+      currentUrl,
+      checkedAt,
+    };
+  }
+
+  private handleIncomingStreamMessage(active: ActiveStream, raw: WebSocket.RawData): void {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw.toString("utf-8")) as unknown;
+    } catch {
+      return;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const msg = parsed as Record<string, unknown>;
+    const type = typeof msg.type === "string" ? msg.type : "";
+
+    // STRICT ALLOWLIST: ONLY forward safe visual/navigation events.
+    // NEVER forward `command`, `result`, `clipboard`, `console`, `page_error`, or unknown types
+    // because `agent-browser` broadcasts them (including secret text) to ALL stream clients!
+    switch (type) {
+      case "frame": {
+        if (
+          typeof msg.seq !== "number" ||
+          !Number.isInteger(msg.seq) ||
+          msg.seq < 0 ||
+          typeof msg.data !== "string" ||
+          msg.data.length === 0
+        ) {
+          return;
+        }
+        const meta =
+          msg.metadata && typeof msg.metadata === "object"
+            ? (msg.metadata as Record<string, unknown>)
+            : undefined;
+        const deviceWidth =
+          typeof meta?.deviceWidth === "number" &&
+          Number.isFinite(meta.deviceWidth) &&
+          meta.deviceWidth > 0
+            ? meta.deviceWidth
+            : 1280;
+        const deviceHeight =
+          typeof meta?.deviceHeight === "number" &&
+          Number.isFinite(meta.deviceHeight) &&
+          meta.deviceHeight > 0
+            ? meta.deviceHeight
+            : 720;
+        const rawCaptureTs =
+          typeof meta?.timestamp === "number"
+            ? meta.timestamp
+            : typeof meta?.captureTimestampMs === "number"
+              ? meta.captureTimestampMs
+              : typeof msg.captureTimestampMs === "number"
+                ? msg.captureTimestampMs
+                : undefined;
+        const captureTimestampMs =
+          rawCaptureTs !== undefined && Number.isFinite(rawCaptureTs) && rawCaptureTs > 0
+            ? rawCaptureTs < 1e11
+              ? Math.trunc(rawCaptureTs * 1000)
+              : Math.trunc(rawCaptureTs)
+            : undefined;
+
+        const frame: BrowserStreamFrame = {
+          type: "frame",
+          profileId: active.profileId,
+          viewerId: active.viewerId,
+          seq: msg.seq,
+          data: msg.data,
+          mimeType: "image/jpeg",
+          ...(captureTimestampMs !== undefined ? { captureTimestampMs } : {}),
+          metadata: {
+            deviceWidth,
+            deviceHeight,
+            ...(typeof meta?.offsetTop === "number" && Number.isFinite(meta.offsetTop)
+              ? { offsetTop: meta.offsetTop }
+              : {}),
+            ...(typeof meta?.pageScaleFactor === "number" &&
+            Number.isFinite(meta.pageScaleFactor) &&
+            meta.pageScaleFactor > 0
+              ? { pageScaleFactor: meta.pageScaleFactor }
+              : {}),
+            ...(typeof meta?.scrollOffsetX === "number" && Number.isFinite(meta.scrollOffsetX)
+              ? { scrollOffsetX: meta.scrollOffsetX }
+              : {}),
+            ...(typeof meta?.scrollOffsetY === "number" && Number.isFinite(meta.scrollOffsetY)
+              ? { scrollOffsetY: meta.scrollOffsetY }
+              : {}),
+            timestampMs: Date.now(),
+            ...(captureTimestampMs !== undefined ? { captureTimestampMs } : {}),
+          },
+        };
+        active.framesForwarded += 1;
+        active.onFrame?.(frame);
+        active.onEvent?.(frame);
+        return;
+      }
+
+      case "frame_clear": {
+        active.onEvent?.({
+          type: "frame_clear",
+          profileId: active.profileId,
+          viewerId: active.viewerId,
+        });
+        return;
+      }
+
+      case "status": {
+        active.onEvent?.({
+          type: "status",
+          profileId: active.profileId,
+          viewerId: active.viewerId,
+          connected: Boolean(msg.connected),
+          screencasting: Boolean(msg.screencasting),
+          ...(typeof msg.recording === "boolean" ? { recording: msg.recording } : {}),
+          ...(typeof msg.viewportWidth === "number" &&
+          Number.isFinite(msg.viewportWidth) &&
+          msg.viewportWidth >= 0
+            ? { viewportWidth: Math.trunc(msg.viewportWidth) }
+            : {}),
+          ...(typeof msg.viewportHeight === "number" &&
+          Number.isFinite(msg.viewportHeight) &&
+          msg.viewportHeight >= 0
+            ? { viewportHeight: Math.trunc(msg.viewportHeight) }
+            : {}),
+          ...(typeof msg.engine === "string" && msg.engine.length > 0
+            ? { engine: msg.engine }
+            : {}),
+        });
+        return;
+      }
+
+      case "tabs": {
+        const rawTabs = Array.isArray(msg.tabs)
+          ? msg.tabs.filter((t): t is RawAgentBrowserTab => Boolean(t && typeof t === "object"))
+          : [];
+        const enrichedTabs: BrowserStreamTabInfo[] = this.enrichRawTabs(
+          active.profileId,
+          rawTabs,
+        );
+        const ts =
+          typeof msg.timestamp === "number" &&
+          Number.isFinite(msg.timestamp) &&
+          msg.timestamp > 0
+            ? Math.trunc(msg.timestamp)
+            : undefined;
+        active.onEvent?.({
+          type: "tabs",
+          profileId: active.profileId,
+          viewerId: active.viewerId,
+          tabs: enrichedTabs,
+          ...(ts !== undefined ? { timestamp: ts } : {}),
+        });
+        return;
+      }
+
+      case "url": {
+        if (typeof msg.url !== "string") return;
+        const ts =
+          typeof msg.timestamp === "number" &&
+          Number.isFinite(msg.timestamp) &&
+          msg.timestamp > 0
+            ? Math.trunc(msg.timestamp)
+            : undefined;
+        active.onEvent?.({
+          type: "url",
+          profileId: active.profileId,
+          viewerId: active.viewerId,
+          url: redactBrowserUrl(msg.url),
+          ...(ts !== undefined ? { timestamp: ts } : {}),
+        });
+        return;
+      }
+
+      case "pointer": {
+        if (
+          typeof msg.x !== "number" ||
+          !Number.isFinite(msg.x) ||
+          typeof msg.y !== "number" ||
+          !Number.isFinite(msg.y)
+        ) {
+          return;
+        }
+        const action =
+          typeof msg.action === "string" && ALLOWED_POINTER_ACTIONS.has(msg.action)
+            ? (msg.action as "move" | "click" | "dblclick" | "hover" | "scroll" | "down" | "up")
+            : undefined;
+        const label = typeof msg.label === "string" ? redactBrowserText(msg.label) : undefined;
+        const ts =
+          typeof msg.timestamp === "number" &&
+          Number.isFinite(msg.timestamp) &&
+          msg.timestamp > 0
+            ? Math.trunc(msg.timestamp)
+            : undefined;
+        active.onEvent?.({
+          type: "pointer",
+          profileId: active.profileId,
+          viewerId: active.viewerId,
+          x: msg.x,
+          y: msg.y,
+          ...(action !== undefined ? { action } : {}),
+          ...(label !== undefined ? { label } : {}),
+          ...(ts !== undefined ? { timestamp: ts } : {}),
+        });
+        return;
+      }
+
+      default:
+        return;
+    }
+  }
+
+  private handleStreamClosed(active: ActiveStream, reason: string): void {
+    if (this.streams.get(active.viewerKey) === active) {
+      this.streams.delete(active.viewerKey);
+    }
+    if (active.closeNotified) return;
+    active.closeNotified = true;
+    active.onEvent?.({
+      type: "stream_closed",
+      profileId: active.profileId,
+      viewerId: active.viewerId,
+      reason,
+    });
+    active.onClose?.(reason);
+  }
+
+  private closeViewerEntry(active: ActiveStream, reason: string): void {
+    active.closeReason = reason;
+    this.handleStreamClosed(active, reason);
+    try {
+      active.ws.close();
+    } catch {
+      // ignore socket close race
+    }
+  }
+
+  private async ensureUpstreamStreamPort(profileKey: string, profileDir: string): Promise<number> {
+    return this.withKeyedLock(this.streamInitLocks, profileKey, async () => {
+      let status = await this.getStreamStatus(profileKey, profileDir);
+      if (!status.enabled || !status.port) {
+        await this.runForProfile(profileKey, profileDir, ["stream", "enable"]);
+        status = await this.getStreamStatus(profileKey, profileDir);
+      }
+      if (!status.port) {
+        throw new Error(`agent-browser stream failed to report port for profile ${profileKey}`);
+      }
+      return status.port;
+    });
+  }
+
+  private async disableUpstreamStream(profileKey: string): Promise<void> {
+    if (this.hasActiveStream(profileKey)) return;
+    const profileDir = join(this.profilesDir, profileKey);
+    await this.runForProfile(profileKey, profileDir, ["stream", "disable"]).catch(() => undefined);
+  }
+
+  private hasBatchFailure(stdout: string): boolean {
+    const parsed = tryParseJson(stdout);
+    if (!parsed) return false;
+    if (Array.isArray(parsed)) {
+      return parsed.some(
+        (entry) =>
+          Boolean(entry && typeof entry === "object" && (entry as { success?: unknown }).success === false),
+      );
+    }
+    if (typeof parsed === "object") {
+      const obj = parsed as { success?: unknown; data?: unknown };
+      if (obj.success === false) return true;
+      if (Array.isArray(obj.data)) {
+        return obj.data.some(
+          (entry) =>
+            Boolean(entry && typeof entry === "object" && (entry as { success?: unknown }).success === false),
+        );
+      }
+    }
+    return false;
+  }
+
+  private async enqueueInsertText<T>(profileKey: string, fn: () => Promise<T>): Promise<T> {
+    return this.withKeyedLock(this.insertTextQueues, profileKey, fn);
+  }
+
+  private async withKeyedLock<T>(
+    lockMap: Map<string, Promise<void>>,
+    key: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const prev = lockMap.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((r) => {
+      release = r;
+    });
+    const tail = prev.then(() => next);
+    lockMap.set(key, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (lockMap.get(key) === tail) {
+        lockMap.delete(key);
+      }
+    }
+  }
+
   private toPublicLease(lease: InternalLease): BrowserTabLease {
+    const pauseInfo = this.pausedLeases.get(lease.leaseId);
     return {
       leaseId: lease.leaseId,
       profileId: lease.profileId,
@@ -1645,6 +2541,8 @@ export class BrowserBridge {
       ...(lease.targetId !== undefined ? { targetId: lease.targetId } : {}),
       lastUsedAt: lease.lastUsedAt,
       owner: lease.owner,
+      paused: Boolean(pauseInfo),
+      ...(pauseInfo?.takeoverId ? { takeoverId: pauseInfo.takeoverId } : {}),
     };
   }
 
@@ -1681,12 +2579,20 @@ export class BrowserBridge {
     }
 
     const timeoutMs = runOpts?.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
+    const hasStdin = runOpts?.stdin !== undefined;
     const child = spawn(resolved.command, [...resolved.argsPrefix, ...args], {
       shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"],
       env: sanitizedEnv,
       detached: process.platform !== "win32",
     });
+
+    if (hasStdin && child.stdin) {
+      child.stdin.on("error", () => {
+        // Ignore EPIPE if child exits before consuming stdin
+      });
+      child.stdin.end(runOpts.stdin, "utf-8");
+    }
 
     let stdout = "";
     let stderr = "";
@@ -1716,8 +2622,8 @@ export class BrowserBridge {
       }
     };
 
-    child.stdout.on("data", (chunk: Buffer) => append(chunk, "stdout"));
-    child.stderr.on("data", (chunk: Buffer) => append(chunk, "stderr"));
+    child.stdout?.on("data", (chunk: Buffer) => append(chunk, "stdout"));
+    child.stderr?.on("data", (chunk: Buffer) => append(chunk, "stderr"));
 
     const onAbort = () => {
       aborted = true;

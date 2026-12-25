@@ -6,16 +6,43 @@ import {
   BinaryManifestSchema,
   BrowserActionNameSchema,
   BrowserActionParamsSchema,
+  BrowserCloseTabParamsSchema,
+  BrowserFocusTabParamsSchema,
+  BrowserInputEventSchema,
   BrowserLeaseRequestSchema,
   BrowserListProfilesParamsSchema,
   BrowserListProfilesResultSchema,
   BrowserListTabsParamsSchema,
   BrowserListTabsResultSchema,
+  BrowserNavigateActionSchema,
+  BrowserNavigateParamsSchema,
   BrowserNetworkRequestSummarySchema,
+  BrowserPauseLeaseParamsSchema,
+  BrowserProfileMetaSchema,
+  BrowserProfileMetaUpsertSchema,
   BrowserProfileSummarySchema,
+  BrowserResumeLeaseParamsSchema,
+  BrowserSsoProbeParamsSchema,
+  BrowserSsoStatusSchema,
+  BrowserStreamAckSchema,
+  BrowserStreamClientControlSchema,
+  BrowserStreamEventRpcSchema,
+  BrowserStreamEventSchema,
+  BrowserStreamFrameSchema,
+  BrowserStreamInputRpcSchema,
+  BrowserStreamModeSchema,
+  BrowserStreamStartParamsSchema,
+  BrowserStreamStopParamsSchema,
+  BrowserStreamTabInfoSchema,
   BrowserTabInfoSchema,
   BrowserTabLeaseSchema,
   BrowserTabOwnerSchema,
+  BrowserTakeoverCancelInputSchema,
+  BrowserTakeoverCompleteInputSchema,
+  BrowserTakeoverOriginSchema,
+  BrowserTakeoverRecordSchema,
+  BrowserTakeoverRequestInputSchema,
+  BrowserTakeoverStatusSchema,
   buildDefaultProfileConfig,
   CanonicalTurnEventSchema,
   classifyToolCategory,
@@ -29,12 +56,16 @@ import {
   InvariantEntrySchema,
   McpServerConfigSchema,
   NodeCapabilitiesSchema,
+  NodeCapabilitiesUpdateParamsSchema,
+  NodeDoctorSyncParamsSchema,
+  NodeDoctorSyncResultSchema,
   NodeHeartbeatParamsSchema,
   NodeRecordSchema,
   NodeRegisterParamsSchema,
   ObservatoryLatencyCategorySchema,
   ObservatoryOverviewSchema,
   ObservatoryRangeSchema,
+  OutboundActionSchema,
   PlanEntryPrioritySchema,
   PlanEntrySchema,
   PlanEntryStatusSchema,
@@ -1652,5 +1683,592 @@ describe("@nous/protocol schemas", () => {
     });
     expect(regWithLeases.activeBrowserLeases).toHaveLength(1);
     expect(regWithLeases.activeBrowserLeases[0]?.leaseId).toBe("lease_1");
+  });
+
+  it("v0.7.3 PR-2: validates browser takeover records, inputs, profile metadata, and SSO probe leaseId", () => {
+    const now = Date.now();
+
+    expect(BrowserTakeoverStatusSchema.options).toEqual([
+      "waiting_human",
+      "in_progress",
+      "completed",
+      "cancelled",
+      "expired",
+      "superseded",
+    ]);
+    expect(() => BrowserTakeoverStatusSchema.parse("pending")).toThrow();
+
+    expect(BrowserTakeoverOriginSchema.options).toEqual(["bot_request", "human_interrupt"]);
+    expect(() => BrowserTakeoverOriginSchema.parse("system")).toThrow();
+
+    expect(BrowserSsoStatusSchema.options).toEqual(["healthy", "expired", "error"]);
+
+    // Minimal takeover record with nullable SQLite fields
+    const minimalTakeover = BrowserTakeoverRecordSchema.parse({
+      id: "tk_01",
+      sessionId: "sess_1",
+      botId: null,
+      nodeId: "node-1",
+      profileId: "work-sso",
+      leaseId: null,
+      tabLabel: null,
+      origin: "bot_request",
+      status: "waiting_human",
+      reason: "Please complete SSO 2FA verification",
+      hintUrl: null,
+      checkUrl: null,
+      loginUrlPattern: null,
+      screenshotArtifactId: null,
+      requestedGeneration: 2,
+      turnIndex: null,
+      resolvedBy: null,
+      resolutionNote: null,
+      resolvedUrl: null,
+      ssoStatus: null,
+      resumeDispatchedAt: null,
+      createdAt: now,
+      updatedAt: now,
+      expiresAt: null,
+    });
+    expect(minimalTakeover.status).toBe("waiting_human");
+    expect(minimalTakeover.requestedGeneration).toBe(2);
+
+    // Full takeover record
+    const fullTakeover = BrowserTakeoverRecordSchema.parse({
+      id: "tk_02",
+      sessionId: "sess_1",
+      botId: "bot_1",
+      nodeId: "node-1",
+      profileId: "work-sso",
+      leaseId: "lease_1",
+      tabLabel: "lease_0_abc123",
+      origin: "human_interrupt",
+      status: "completed",
+      reason: "Human paused bot to solve captcha",
+      hintUrl: "https://portal.example.com/login",
+      checkUrl: "https://portal.example.com/dashboard",
+      loginUrlPattern: "/login",
+      screenshotArtifactId: "art_shot_1",
+      requestedGeneration: 3,
+      turnIndex: 4,
+      resolvedBy: "owner",
+      resolutionNote: "Logged in with WebAuthn",
+      resolvedUrl: "https://portal.example.com/dashboard",
+      ssoStatus: "healthy",
+      resumeDispatchedAt: now + 5_000,
+      createdAt: now,
+      updatedAt: now + 5_000,
+      expiresAt: now + 1_800_000,
+    });
+    expect(fullTakeover.ssoStatus).toBe("healthy");
+    expect(fullTakeover.turnIndex).toBe(4);
+    expect(() =>
+      BrowserTakeoverRecordSchema.parse({ ...fullTakeover, requestedGeneration: 0 }),
+    ).toThrow();
+    expect(() =>
+      BrowserTakeoverRecordSchema.parse({ ...fullTakeover, turnIndex: -1 }),
+    ).toThrow();
+
+    // Request / Complete / Cancel inputs
+    const reqInput = BrowserTakeoverRequestInputSchema.parse({
+      nodeId: "node-1",
+      profileId: "work-sso",
+      leaseId: "lease_1",
+      reason: "  Need QR scan for corporate SSO  ",
+      hintUrl: "https://sso.example.com/qr",
+      checkUrl: "https://app.example.com/home",
+      loginUrlPattern: "sso.example.com",
+      origin: "bot_request",
+    });
+    expect(reqInput.reason).toBe("Need QR scan for corporate SSO");
+    expect(() =>
+      BrowserTakeoverRequestInputSchema.parse({ profileId: "work-sso", reason: "   " }),
+    ).toThrow();
+    expect(() =>
+      BrowserTakeoverRequestInputSchema.parse({
+        profileId: "work-sso",
+        reason: "Login",
+        hintUrl: "not-a-url",
+      }),
+    ).toThrow();
+
+    const completeInput = BrowserTakeoverCompleteInputSchema.parse({
+      runSsoProbe: true,
+      checkUrl: "https://app.example.com/home",
+      loginUrlPattern: "/login",
+      note: "Verified dashboard loaded",
+    });
+    expect(completeInput.runSsoProbe).toBe(true);
+    expect(BrowserTakeoverCompleteInputSchema.parse({})).toEqual({});
+
+    expect(BrowserTakeoverCancelInputSchema.parse({ reason: "User aborted" }).reason).toBe(
+      "User aborted",
+    );
+    expect(BrowserTakeoverCancelInputSchema.parse({})).toEqual({});
+
+    // BrowserProfileMeta & Upsert + BrowserProfileSummary.meta + BrowserSsoProbeParams.leaseId
+    const meta = BrowserProfileMetaSchema.parse({
+      nodeId: "node-1",
+      profileId: "work-sso",
+      checkUrl: "https://portal.example.com/home",
+      loginUrlPattern: "/login",
+      lastSsoStatus: "healthy",
+      lastSsoUrl: "https://portal.example.com/home?token=[REDACTED]",
+      lastSsoDetail: null,
+      lastCheckedAt: now,
+      updatedAt: now,
+    });
+    expect(meta.lastSsoStatus).toBe("healthy");
+
+    const upsert = BrowserProfileMetaUpsertSchema.parse({
+      checkUrl: "https://portal.example.com/home",
+      loginUrlPattern: "/login",
+      lastSsoStatus: "expired",
+      lastCheckedAt: now,
+    });
+    expect(upsert.lastSsoStatus).toBe("expired");
+    expect(BrowserProfileMetaUpsertSchema.parse({ checkUrl: null }).checkUrl).toBeNull();
+    expect(() =>
+      BrowserProfileMetaUpsertSchema.parse({ checkUrl: "invalid-url" }),
+    ).toThrow();
+
+    const summaryWithMeta = BrowserProfileSummarySchema.parse({
+      profileId: "work-sso",
+      activeLeaseCount: 1,
+      streamActive: true,
+      meta,
+      leases: [
+        {
+          leaseId: "lease_1",
+          profileId: "work-sso",
+          sessionId: "sess_1",
+          tabIndex: 0,
+          createdAt: now,
+          paused: true,
+          takeoverId: "tk_01",
+        },
+      ],
+    });
+    expect(summaryWithMeta.meta?.profileId).toBe("work-sso");
+    expect(summaryWithMeta.leases?.[0]?.paused).toBe(true);
+    expect(summaryWithMeta.leases?.[0]?.takeoverId).toBe("tk_01");
+
+    const ssoProbeInPlace = BrowserSsoProbeParamsSchema.parse({
+      profileId: "work-sso",
+      checkUrl: "https://portal.example.com/home",
+      leaseId: "lease_1",
+    });
+    expect(ssoProbeInPlace.leaseId).toBe("lease_1");
+    expect(ssoProbeInPlace.loginUrlPattern).toBe("login");
+  });
+
+  it("v0.7.3 PR-2: validates BrowserStreamEventSchema, BrowserInputEventSchema extensions, BrowserStreamClientControlSchema, and viewerId RPCs", () => {
+    const now = Date.now();
+
+    expect(BrowserStreamModeSchema.options).toEqual(["spectate", "interactive"]);
+
+    // 1. Frame (backward-compat & extended with viewerId + captureTimestampMs + agent-browser metadata)
+    const legacyFrame = BrowserStreamFrameSchema.parse({
+      type: "frame",
+      profileId: "work-sso",
+      seq: 1,
+      data: "/9j/4AAQ",
+      metadata: { deviceWidth: 1280, deviceHeight: 720 },
+    });
+    expect(legacyFrame.mimeType).toBe("image/jpeg");
+    expect(legacyFrame.viewerId).toBeUndefined();
+
+    const extendedFrame = BrowserStreamEventSchema.parse({
+      type: "frame",
+      profileId: "work-sso",
+      viewerId: "viewer_1",
+      seq: 42,
+      data: "/9j/4AAQ",
+      captureTimestampMs: now,
+      metadata: {
+        deviceWidth: 1280,
+        deviceHeight: 633,
+        offsetTop: 0,
+        pageScaleFactor: 1,
+        scrollOffsetX: 0,
+        scrollOffsetY: 120,
+        timestampMs: now,
+        captureTimestampMs: now,
+      },
+    });
+    expect(extendedFrame.type).toBe("frame");
+    if (extendedFrame.type === "frame") {
+      expect(extendedFrame.viewerId).toBe("viewer_1");
+      expect(extendedFrame.captureTimestampMs).toBe(now);
+      expect(extendedFrame.metadata.scrollOffsetY).toBe(120);
+    }
+
+    // 2. All other BrowserStreamEventSchema variants aligned with agent-browser@0.45.1 probe
+    expect(
+      BrowserStreamEventSchema.parse({ type: "frame_clear", profileId: "work-sso", viewerId: "v1" })
+        .type,
+    ).toBe("frame_clear");
+
+    const statusEvt = BrowserStreamEventSchema.parse({
+      type: "status",
+      profileId: "work-sso",
+      viewerId: "v1",
+      connected: true,
+      screencasting: true,
+      recording: false,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      engine: "chrome",
+      mode: "interactive",
+      interactiveLockedByOther: false,
+      pausedBotCount: 1,
+    });
+    expect(statusEvt.type).toBe("status");
+
+    const streamTab = BrowserStreamTabInfoSchema.parse({
+      tabId: "t1",
+      targetId: "8E63DB89FE25554B9BC1C3F2DDC102E4",
+      label: "lease_0_abc123",
+      title: "Portal Login",
+      url: "https://portal.example.com/login",
+      active: true,
+      leaseId: "lease_1",
+      sessionId: "sess_1",
+      owner: "bot",
+      paused: true,
+    });
+    const tabsEvt = BrowserStreamEventSchema.parse({
+      type: "tabs",
+      profileId: "work-sso",
+      viewerId: "v1",
+      tabs: [streamTab, { tabId: "t2", url: "about:blank", active: false }],
+      timestamp: now,
+    });
+    expect(tabsEvt.type).toBe("tabs");
+    if (tabsEvt.type === "tabs") {
+      expect(tabsEvt.tabs).toHaveLength(2);
+      expect(tabsEvt.tabs[0]?.paused).toBe(true);
+      expect(tabsEvt.tabs[1]?.owner).toBeUndefined();
+    }
+
+    expect(
+      BrowserStreamEventSchema.parse({
+        type: "url",
+        profileId: "work-sso",
+        url: "https://portal.example.com/home#done",
+        timestamp: now,
+      }).type,
+    ).toBe("url");
+
+    expect(
+      BrowserStreamEventSchema.parse({
+        type: "pointer",
+        x: 420,
+        y: 180,
+        action: "click",
+        label: "Bot click",
+        timestamp: now,
+      }).type,
+    ).toBe("pointer");
+
+    const readyEvt = BrowserStreamEventSchema.parse({
+      type: "stream_ready",
+      profileId: "work-sso",
+      viewerId: "v1",
+      streamPort: 42409,
+      mode: "spectate",
+      nodePlatform: "darwin",
+      pausedBotCount: 0,
+    });
+    expect(readyEvt.type).toBe("stream_ready");
+
+    expect(
+      BrowserStreamEventSchema.parse({
+        type: "stream_closed",
+        profileId: "work-sso",
+        viewerId: "v1",
+        reason: "profile_closed",
+      }).type,
+    ).toBe("stream_closed");
+
+    const errEvt = BrowserStreamEventSchema.parse({
+      type: "error",
+      code: "READ_ONLY_SPECTATE",
+      message: "Switch to interactive mode to send input",
+    });
+    expect(errEvt.type).toBe("error");
+
+    // 3. BrowserInputEventSchema backward compat + modifiers/buttons/commands/windowsVirtualKeyCode/touch
+    const mouseEvt = BrowserInputEventSchema.parse({
+      type: "input_mouse",
+      eventType: "mousePressed",
+      x: 488,
+      y: 124,
+      button: "left",
+      buttons: 1,
+      clickCount: 1,
+      modifiers: 8,
+    });
+    expect(mouseEvt.type).toBe("input_mouse");
+    if (mouseEvt.type === "input_mouse") {
+      expect(mouseEvt.modifiers).toBe(8);
+      expect(mouseEvt.buttons).toBe(1);
+    }
+
+    const kbCmdEvt = BrowserInputEventSchema.parse({
+      type: "input_keyboard",
+      eventType: "keyDown",
+      key: "a",
+      code: "KeyA",
+      windowsVirtualKeyCode: 65,
+      modifiers: 2,
+      commands: ["selectAll"],
+    });
+    expect(kbCmdEvt.type).toBe("input_keyboard");
+    if (kbCmdEvt.type === "input_keyboard") {
+      expect(kbCmdEvt.commands).toEqual(["selectAll"]);
+      expect(kbCmdEvt.windowsVirtualKeyCode).toBe(65);
+    }
+
+    const kbCharEvt = BrowserInputEventSchema.parse({
+      type: "input_keyboard",
+      eventType: "char",
+      text: "你好",
+    });
+    expect(kbCharEvt.type).toBe("input_keyboard");
+
+    const touchEvt = BrowserInputEventSchema.parse({
+      type: "input_touch",
+      eventType: "touchStart",
+      touchPoints: [{ x: 100, y: 200 }],
+      modifiers: 0,
+    });
+    expect(touchEvt.type).toBe("input_touch");
+
+    const insertEvt = BrowserInputEventSchema.parse({
+      type: "insert_text",
+      text: "秘密CJK密码テスト🚀",
+    });
+    expect(insertEvt.type).toBe("insert_text");
+
+    // 4. BrowserStreamClientControlSchema (ack + set_mode + input events)
+    expect(BrowserStreamClientControlSchema.parse({ type: "ack", seq: 9 })).toEqual({
+      type: "ack",
+      seq: 9,
+    });
+    expect(
+      BrowserStreamClientControlSchema.parse({
+        type: "set_mode",
+        mode: "interactive",
+        leaseId: "lease_1",
+        takeoverId: "tk_01",
+      }),
+    ).toEqual({
+      type: "set_mode",
+      mode: "interactive",
+      leaseId: "lease_1",
+      takeoverId: "tk_01",
+    });
+    expect(BrowserStreamClientControlSchema.parse(kbCmdEvt)).toEqual(kbCmdEvt);
+    expect(BrowserStreamClientControlSchema.parse(insertEvt)).toEqual(insertEvt);
+    expect(() => BrowserStreamClientControlSchema.parse({ type: "unknown_cmd" })).toThrow();
+
+    // 5. Optional viewerId on stream RPCs (backward-compatible + multi-viewer)
+    expect(BrowserStreamStartParamsSchema.parse({ profileId: "work-sso" })).toEqual({
+      profileId: "work-sso",
+      maxFps: 15,
+    });
+    expect(
+      BrowserStreamStartParamsSchema.parse({
+        profileId: "work-sso",
+        viewerId: "viewer_1",
+        maxFps: 10,
+      }),
+    ).toEqual({ profileId: "work-sso", viewerId: "viewer_1", maxFps: 10 });
+
+    expect(BrowserStreamStopParamsSchema.parse({ profileId: "work-sso" }).viewerId).toBeUndefined();
+    expect(
+      BrowserStreamStopParamsSchema.parse({ profileId: "work-sso", viewerId: "viewer_1" }).viewerId,
+    ).toBe("viewer_1");
+
+    expect(
+      BrowserStreamAckSchema.parse({ profileId: "work-sso", viewerId: "viewer_1", seq: 12 }),
+    ).toEqual({ profileId: "work-sso", viewerId: "viewer_1", seq: 12 });
+
+    expect(
+      BrowserStreamInputRpcSchema.parse({
+        profileId: "work-sso",
+        viewerId: "viewer_1",
+        event: mouseEvt,
+      }).viewerId,
+    ).toBe("viewer_1");
+
+    const streamEventRpc = BrowserStreamEventRpcSchema.parse({
+      profileId: "work-sso",
+      viewerId: "viewer_1",
+      event: tabsEvt,
+    });
+    expect(streamEventRpc.event.type).toBe("tabs");
+    expect(RpcMethodSchemas["browser.stream_event"].parse(streamEventRpc).viewerId).toBe("viewer_1");
+  });
+
+  it("v0.7.3 PR-2: validates lease pause/resume, tab focus/close, navigate, online doctor sync, capabilities update, and OutboundAction.url", () => {
+    const now = Date.now();
+
+    // 1. Lease pause/resume & tab focus/close & navigate RPCs
+    expect(
+      RpcMethodSchemas["browser.pause_lease"].parse({ leaseId: "lease_1", takeoverId: "tk_01" }),
+    ).toEqual({ leaseId: "lease_1", takeoverId: "tk_01" });
+    expect(BrowserPauseLeaseParamsSchema.parse({ leaseId: "lease_1" })).toEqual({
+      leaseId: "lease_1",
+    });
+
+    expect(
+      RpcMethodSchemas["browser.resume_lease"].parse({ leaseId: "lease_1", takeoverId: "tk_01" }),
+    ).toEqual({ leaseId: "lease_1", takeoverId: "tk_01" });
+    expect(BrowserResumeLeaseParamsSchema.parse({ leaseId: "lease_1" })).toEqual({
+      leaseId: "lease_1",
+    });
+
+    expect(
+      RpcMethodSchemas["browser.focus_tab"].parse({ profileId: "work-sso", target: "t2" }),
+    ).toEqual({ profileId: "work-sso", target: "t2" });
+    expect(
+      BrowserFocusTabParamsSchema.parse({ profileId: "work-sso", target: "lease_0_abc" }).target,
+    ).toBe("lease_0_abc");
+
+    expect(
+      RpcMethodSchemas["browser.close_tab"].parse({ profileId: "work-sso", target: "t2" }),
+    ).toEqual({ profileId: "work-sso", target: "t2" });
+    expect(
+      BrowserCloseTabParamsSchema.parse({ profileId: "work-sso", target: "t2" }).target,
+    ).toBe("t2");
+
+    expect(BrowserNavigateActionSchema.options).toEqual(["open", "back", "forward", "reload"]);
+    expect(
+      RpcMethodSchemas["browser.navigate"].parse({
+        profileId: "work-sso",
+        leaseId: "lease_1",
+        action: "open",
+        url: "https://portal.example.com",
+      }).url,
+    ).toBe("https://portal.example.com");
+    expect(
+      BrowserNavigateParamsSchema.parse({ profileId: "work-sso", action: "reload" }).action,
+    ).toBe("reload");
+    expect(
+      BrowserNavigateParamsSchema.parse({ profileId: "work-sso", action: "back" }).action,
+    ).toBe("back");
+    // `open` requires `url`
+    expect(() =>
+      BrowserNavigateParamsSchema.parse({ profileId: "work-sso", action: "open" }),
+    ).toThrow();
+    expect(() =>
+      BrowserNavigateParamsSchema.parse({
+        profileId: "work-sso",
+        action: "open",
+        url: "not-a-url",
+      }),
+    ).toThrow();
+
+    // 2. Online node.doctor_sync & node.capabilities_update
+    expect(NodeDoctorSyncParamsSchema.parse({})).toEqual({ scope: "browser", dryRun: false });
+    expect(
+      RpcMethodSchemas["node.doctor_sync"].parse({ scope: "all", dryRun: true }),
+    ).toEqual({ scope: "all", dryRun: true });
+    expect(() => NodeDoctorSyncParamsSchema.parse({ scope: "invalid" })).toThrow();
+
+    const syncResult = NodeDoctorSyncResultSchema.parse({
+      scope: "browser",
+      platform: "linux",
+      arch: "x64",
+      targetKey: "linux-x86_64",
+      dryRun: false,
+      actions: [
+        {
+          name: "agent-browser",
+          kind: "npm_package",
+          version: "0.45.1",
+          status: "installed",
+          installedPath: "/home/user/.nous/tools/node_modules/.bin/agent-browser",
+        },
+      ],
+      allSynced: true,
+      doctor: {
+        platform: "linux",
+        arch: "x64",
+        nodeVersion: "v22.14.0",
+        osSandbox: "none",
+        checks: [
+          {
+            name: "agent-browser",
+            status: "ok",
+            expectedVersion: "0.45.1",
+            detectedVersion: "agent-browser 0.45.1",
+            path: "/home/user/.nous/tools/node_modules/.bin/agent-browser",
+          },
+          { name: "chrome", status: "ok", path: "/usr/bin/google-chrome" },
+        ],
+        capabilities: {
+          acpProviders: ["codex-acp"],
+          herdrCore: true,
+          agentBrowser: true,
+          chromiumAvailable: true,
+          agentBrowserVersion: "0.45.1",
+          osSandbox: "none",
+          cow: "none",
+        },
+        healthy: true,
+      },
+      durationMs: 2450,
+    });
+    expect(syncResult.allSynced).toBe(true);
+    expect(syncResult.doctor.capabilities.agentBrowserVersion).toBe("0.45.1");
+
+    const capUpdate = RpcMethodSchemas["node.capabilities_update"].parse({
+      capabilities: {
+        acpProviders: ["codex-acp"],
+        herdrCore: true,
+        agentBrowser: true,
+        chromiumAvailable: true,
+        agentBrowserVersion: "0.45.1",
+      },
+      timestamp: now,
+    });
+    expect(capUpdate.capabilities.agentBrowser).toBe(true);
+    expect(
+      NodeCapabilitiesUpdateParamsSchema.parse({
+        nodeId: "node-1",
+        capabilities: { agentBrowser: true },
+      }).capabilities.agentBrowser,
+    ).toBe(true);
+
+    // 3. OutboundActionSchema optional url + default {} payload (100% backward compat)
+    const legacyAction = OutboundActionSchema.parse({
+      id: "approve_once",
+      label: "Approve Once",
+      style: "primary",
+      payload: { approvalId: "appr_1", decision: "allow_once" },
+    });
+    expect(legacyAction.payload).toEqual({ approvalId: "appr_1", decision: "allow_once" });
+    expect(legacyAction.url).toBeUndefined();
+
+    const urlAction = OutboundActionSchema.parse({
+      id: "open_takeover",
+      label: "立即接管登录",
+      style: "primary",
+      url: "https://nous.example.com/#/browser?node=node-1&profile=work-sso&takeover=tk_01",
+    });
+    expect(urlAction.payload).toEqual({});
+    expect(urlAction.url).toBe(
+      "https://nous.example.com/#/browser?node=node-1&profile=work-sso&takeover=tk_01",
+    );
+    expect(() =>
+      OutboundActionSchema.parse({
+        id: "bad_url",
+        label: "Bad",
+        url: "not-a-valid-url",
+      }),
+    ).toThrow();
   });
 });

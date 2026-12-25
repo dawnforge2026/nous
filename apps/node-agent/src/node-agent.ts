@@ -31,15 +31,21 @@ import {
   InteractivePtyManager,
   probeBrowserCapabilities,
   redactBrowserText,
+  syncManifestDependencies,
   type BrowserBridgeOptions,
 } from "@nous/node-runtimes";
 import {
   ApprovalResolutionSchema,
   BrowserActionParamsSchema,
+  BrowserCloseTabParamsSchema,
+  BrowserFocusTabParamsSchema,
   BrowserLeaseRequestSchema,
   BrowserListProfilesParamsSchema,
   BrowserListTabsParamsSchema,
+  BrowserNavigateParamsSchema,
+  BrowserPauseLeaseParamsSchema,
   BrowserReleaseParamsSchema,
+  BrowserResumeLeaseParamsSchema,
   BrowserSsoProbeParamsSchema,
   BrowserStreamAckSchema,
   BrowserStreamInputRpcSchema,
@@ -47,6 +53,7 @@ import {
   BrowserStreamStopParamsSchema,
   GitDiscoverReposParamsSchema,
   HostExecParamsSchema,
+  NodeDoctorSyncParamsSchema,
   PtyAttachParamsSchema,
   PtyDetachParamsSchema,
   PtyInputParamsSchema,
@@ -255,11 +262,15 @@ export class NodeAgent {
   private readonly browserProfilesDir: string;
   private readonly browserExtraBinDirs: string[];
   private readonly browserExplicitlyConfigured: boolean;
-  private readonly pty: HerdrPtyRuntime | null;
+  private pty: HerdrPtyRuntime | null;
   private readonly herdrExplicitlyInjected: boolean;
   private readonly interactivePty = new InteractivePtyManager();
   private readonly ptySubscriptions = new Map<string, () => void>();
   private readonly herdrPollTimers = new Map<string, { timer: NodeJS.Timeout; lastSnapshot: string }>();
+  private readonly activeBrowserStreamViewers = new Map<
+    string,
+    { profileId: string; viewerId: string }
+  >();
   private readonly adapters = new Map<string, AcpProviderAdapter>();
   private readonly activeRuns = new Map<string, ActiveRunState>();
   /** Highest generation established by `session.cancel` per session, fencing stale late `session.run_turn` RPCs. */
@@ -291,6 +302,8 @@ export class NodeAgent {
   private reconnectAttempt = 0;
   private stopped = false;
   private registered = false;
+  private doctorSyncInFlight = false;
+  private latestCapabilities: NodeCapabilities | null = null;
   private readyWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
 
   constructor(opts: NodeAgentOptions) {
@@ -338,6 +351,10 @@ export class NodeAgent {
 
   public listProviders(): string[] {
     return [...this.adapters.keys()];
+  }
+
+  public getCapabilities(): NodeCapabilities | null {
+    return this.latestCapabilities ? { ...this.latestCapabilities } : null;
   }
 
   public get isConnected(): boolean {
@@ -401,6 +418,14 @@ export class NodeAgent {
     }
   }
 
+  private detachAllBrowserStreams(): void {
+    const entries = [...this.activeBrowserStreamViewers.values()];
+    this.activeBrowserStreamViewers.clear();
+    for (const entry of entries) {
+      void this.browser.stopStream(entry.profileId, entry.viewerId).catch(() => undefined);
+    }
+  }
+
   private rejectPendingApprovals(predicate?: (entry: PendingApprovalEntry) => boolean): void {
     for (const [approvalId, entry] of [...this.pendingApprovals.entries()]) {
       if (predicate && !predicate(entry)) continue;
@@ -418,6 +443,7 @@ export class NodeAgent {
     this.stopHeartbeatAndPing();
     this.browser.stopIdleReaper();
     this.detachAllPtyStreams();
+    this.activeBrowserStreamViewers.clear();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -536,6 +562,7 @@ export class NodeAgent {
       this.registered = false;
       this.stopHeartbeatAndPing();
       this.detachAllPtyStreams();
+      this.detachAllBrowserStreams();
       if (code === 4003) {
         // Fatal auth/enrollment rejection: cannot recover pending approvals on this link
         this.rejectPendingApprovals();
@@ -558,15 +585,10 @@ export class NodeAgent {
     });
   }
 
-  private async handleNodeChallenge(ws: WebSocket, nonce: string): Promise<void> {
+  private async buildLiveCapabilities(): Promise<NodeCapabilities> {
     const probe = await probeBrowserCapabilities({
       ...(this.browserExtraBinDirs.length > 0 ? { extraBinDirs: this.browserExtraBinDirs } : {}),
     }).catch(() => null);
-    if (this.stopped || this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
-      return;
-    }
-
-    const sig = signNodeChallenge(nonce, this.identity);
     const agentBrowserAvailable = this.browserExplicitlyConfigured
       ? this.browser.isAvailable
       : Boolean(probe?.agentBrowser || this.browser.isAvailable);
@@ -582,6 +604,17 @@ export class NodeAgent {
       cow: process.platform === "darwin" ? "apfs" : "none",
       ...this.capabilitiesOverride,
     };
+    this.latestCapabilities = capabilities;
+    return capabilities;
+  }
+
+  private async handleNodeChallenge(ws: WebSocket, nonce: string): Promise<void> {
+    const capabilities = await this.buildLiveCapabilities();
+    if (this.stopped || this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+
+    const sig = signNodeChallenge(nonce, this.identity);
 
     this.sendJson({
       jsonrpc: "2.0",
@@ -1468,52 +1501,205 @@ export class NodeAgent {
           return;
         }
 
+        case "browser.pause_lease": {
+          const parsed = BrowserPauseLeaseParamsSchema.parse(params);
+          const result = this.browser.pauseLease(parsed.leaseId, parsed.takeoverId);
+          replyOk(result);
+          return;
+        }
+
+        case "browser.resume_lease": {
+          const parsed = BrowserResumeLeaseParamsSchema.parse(params);
+          const result = this.browser.resumeLease(parsed.leaseId, parsed.takeoverId);
+          replyOk(result);
+          return;
+        }
+
+        case "browser.focus_tab": {
+          const parsed = BrowserFocusTabParamsSchema.parse(params);
+          try {
+            const result = await this.browser.focusTab(parsed.profileId, parsed.target);
+            replyOk(result);
+          } catch (err) {
+            replyErr(sanitizeBrowserRpcError(err));
+          }
+          return;
+        }
+
+        case "browser.close_tab": {
+          const parsed = BrowserCloseTabParamsSchema.parse(params);
+          try {
+            const result = await this.browser.closeTab(parsed.profileId, parsed.target);
+            replyOk(result);
+          } catch (err) {
+            replyErr(sanitizeBrowserRpcError(err));
+          }
+          return;
+        }
+
+        case "browser.navigate": {
+          const parsed = BrowserNavigateParamsSchema.parse(params);
+          try {
+            const result = await this.browser.navigateProfile(parsed);
+            replyOk(result);
+          } catch (err) {
+            replyErr(sanitizeBrowserRpcError(err));
+          }
+          return;
+        }
+
         case "browser.stream_start": {
           const parsed = BrowserStreamStartParamsSchema.parse(params);
+          const requestedViewerId = parsed.viewerId;
           const info = await this.browser.startStream({
             profileId: parsed.profileId,
+            ...(requestedViewerId ? { viewerId: requestedViewerId } : {}),
             maxFps: parsed.maxFps,
-            onFrame: (frame) => {
-              this.sendJson({
-                jsonrpc: "2.0",
-                priority: "stream",
-                method: "browser.stream_frame",
-                params: frame,
-              });
-            },
-            onClose: () => {
+            onEvent: (event) => {
+              const profileId = event.profileId ?? parsed.profileId;
+              const viewerId = event.viewerId ?? requestedViewerId;
+              if (event.type === "frame") {
+                this.sendJson({
+                  jsonrpc: "2.0",
+                  priority: "stream",
+                  method: "browser.stream_frame",
+                  params: event,
+                });
+                return;
+              }
+              if (event.type === "stream_closed") {
+                if (viewerId) {
+                  this.activeBrowserStreamViewers.delete(`${profileId}\0${viewerId}`);
+                }
+                this.sendJson({
+                  jsonrpc: "2.0",
+                  priority: "control",
+                  method: "browser.stream_closed",
+                  params: {
+                    profileId,
+                    ...(viewerId ? { viewerId } : {}),
+                    ...(event.reason ? { reason: event.reason } : {}),
+                  },
+                });
+                return;
+              }
+              if (event.type === "stream_ready") {
+                // Hub emits the single enriched `stream_ready` (with mode, nodePlatform,
+                // pausedBotCount) upon `browser.stream_start` resolution; skip raw duplicate.
+                return;
+              }
               this.sendJson({
                 jsonrpc: "2.0",
                 priority: "control",
-                method: "browser.stream_closed",
-                params: { profileId: parsed.profileId },
+                method: "browser.stream_event",
+                params: {
+                  profileId,
+                  ...(viewerId ? { viewerId } : {}),
+                  event,
+                },
               });
             },
           });
+          if (this.browser.hasActiveStream(info.profileId, info.viewerId)) {
+            this.activeBrowserStreamViewers.set(`${info.profileId}\0${info.viewerId}`, {
+              profileId: info.profileId,
+              viewerId: info.viewerId,
+            });
+          }
           replyOk(info);
           return;
         }
 
         case "browser.stream_stop": {
           const parsed = BrowserStreamStopParamsSchema.parse(params);
-          await this.browser.stopStream(parsed.profileId);
+          await this.browser.stopStream(parsed.profileId, parsed.viewerId);
+          for (const [k, v] of this.activeBrowserStreamViewers.entries()) {
+            if (!this.browser.hasActiveStream(v.profileId, v.viewerId)) {
+              this.activeBrowserStreamViewers.delete(k);
+            }
+          }
           replyOk({ ok: true });
           return;
         }
 
         case "browser.stream_ack": {
-          // Real end-to-end ack from Web <canvas> -> Hub -> NodeAgent -> agent-browser
+          // Real end-to-end ack from Web <canvas> -> Hub -> NodeAgent -> agent-browser (ZERO fabricated acks)
           const parsed = BrowserStreamAckSchema.parse(params);
           const key = parsed.profileId ?? parsed.sessionId ?? "default";
-          const forwarded = this.browser.forwardStreamAck(key, parsed.seq);
+          const forwarded = this.browser.forwardStreamAck(key, parsed.seq, parsed.viewerId);
           replyOk({ forwarded });
           return;
         }
 
         case "browser.stream_input": {
-          const parsed = BrowserStreamInputRpcSchema.parse(params);
-          const forwarded = await this.browser.forwardStreamInput(parsed.profileId, parsed.event);
-          replyOk({ forwarded });
+          const parsed = BrowserStreamInputRpcSchema.safeParse(params);
+          if (!parsed.success) {
+            replyErr("Invalid browser.stream_input payload");
+            return;
+          }
+          const isInsertText = parsed.data.event.type === "insert_text";
+          try {
+            const forwarded = await this.browser.forwardStreamInput(
+              parsed.data.profileId,
+              parsed.data.event,
+              parsed.data.viewerId,
+            );
+            replyOk({ forwarded });
+          } catch (err) {
+            // NEVER leak password/CJK text or subprocess argv in error responses or logs
+            if (isInsertText) {
+              replyErr("Browser text input failed");
+            } else {
+              replyErr(sanitizeBrowserRpcError(err));
+            }
+          }
+          return;
+        }
+
+        // ---------- Owner-only Node Doctor Dependency Sync RPC ----------
+
+        case "node.doctor_sync": {
+          const parsed = NodeDoctorSyncParamsSchema.parse(params ?? {});
+          if (this.doctorSyncInFlight) {
+            replyErr("DOCTOR_SYNC_IN_PROGRESS: Doctor sync is already running on this node");
+            return;
+          }
+          this.doctorSyncInFlight = true;
+          try {
+            const report = await syncManifestDependencies({
+              scope: parsed.scope,
+              dryRun: parsed.dryRun,
+              installNpmPackages: true,
+              ...(this.browserExtraBinDirs.length > 0
+                ? { extraBinDirs: this.browserExtraBinDirs }
+                : {}),
+            });
+            this.browser.refreshBinaryPath();
+            if (
+              !parsed.dryRun &&
+              !this.pty &&
+              !this.herdrExplicitlyInjected &&
+              (findExecutableOnPath("hc") || findExecutableOnPath("herdr-core"))
+            ) {
+              this.pty = new HerdrPtyRuntime();
+            }
+            const capabilities = await this.buildLiveCapabilities();
+            if (!this.stopped && this.ws === ws && ws.readyState === WebSocket.OPEN) {
+              this.sendJson({
+                jsonrpc: "2.0",
+                priority: "control",
+                method: "node.capabilities_update",
+                params: {
+                  nodeId: this.identity.nodeId,
+                  capabilities,
+                  timestamp: Date.now(),
+                },
+              });
+            }
+            replyOk({ report, capabilities });
+          } finally {
+            this.doctorSyncInFlight = false;
+          }
           return;
         }
 

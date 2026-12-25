@@ -54,7 +54,9 @@ export const OutboundActionSchema = z.object({
   id: z.string().min(1),
   label: z.string().min(1),
   style: z.enum(["primary", "danger", "default"]).default("default"),
-  payload: z.record(z.string(), z.unknown()),
+  payload: z.record(z.string(), z.unknown()).default({}),
+  /** Optional external/deep-link URL for link buttons (e.g. Feishu `open_url`, Telegram `kb.url`). */
+  url: z.string().url().optional(),
 });
 export type OutboundAction = z.infer<typeof OutboundActionSchema>;
 

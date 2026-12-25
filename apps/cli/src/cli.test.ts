@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BrowserActionNameSchema } from "@nous/protocol";
+import { BrowserActionNameSchema, BrowserTakeoverStatusSchema } from "@nous/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildCli, startAllInOneRuntime, startHubRuntime } from "./index.js";
 import {
@@ -2269,7 +2269,496 @@ describe("@nous/cli", () => {
     const rootSkill = readBundledSkill("nous");
     expect(rootSkill?.markdown.split(/\r?\n/).length).toBeLessThanOrEqual(45);
   }, 20_000);
+
+  it("v0.7.3 PR-2: routes browser takeovers, tabs focus/close (+ backward compat), navigate, and nodes doctor-sync with strict schema validation", async () => {
+    const requests: Array<{ method: string; url: string; body: unknown }> = [];
+    const stubNodes = [
+      {
+        id: "node-auto",
+        status: "online",
+        capabilities: { agentBrowser: true, chromiumAvailable: true, agentBrowserVersion: "0.45.1" },
+      },
+    ];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const rawBody = Buffer.concat(chunks).toString("utf-8");
+        const parsedBody = rawBody.length > 0 ? JSON.parse(rawBody) : undefined;
+        requests.push({
+          method: req.method ?? "GET",
+          url: req.url ?? "/",
+          body: parsedBody,
+        });
+        res.writeHead(200, { "content-type": "application/json" });
+        if (req.url === "/api/v1/nodes") {
+          res.end(JSON.stringify({ nodes: stubNodes }));
+          return;
+        }
+        res.end(JSON.stringify({ ok: true, method: req.method, url: req.url, received: parsedBody }));
+      });
+    });
+    await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", () => resolveListen()));
+    const address = server.address() as AddressInfo;
+    const stubHubUrl = `http://127.0.0.1:${address.port}`;
+
+    const runCliAgainstStub = async <T = Record<string, unknown>>(args: string[]): Promise<T> => {
+      const captured: string[] = [];
+      const spy = vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+        captured.push(String(msg ?? ""));
+      });
+      try {
+        await buildCli().parseAsync([
+          "node",
+          "nous",
+          "--hub",
+          stubHubUrl,
+          "--token",
+          "test-token",
+          ...args,
+          "--json",
+        ]);
+      } finally {
+        spy.mockRestore();
+      }
+      return JSON.parse(captured.join("\n")) as T;
+    };
+
+    const prevNodeEnv = process.env.NOUS_NODE_ID;
+    delete process.env.NOUS_NODE_ID;
+
+    try {
+      // 1. `browser takeovers list` defaults, filters, all statuses, alias, and invalid status rejection
+      requests.length = 0;
+      await runCliAgainstStub(["browser", "takeovers", "list"]);
+      expect(requests).toEqual([
+        { method: "GET", url: "/api/v1/browser/takeovers?status=open", body: undefined },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "browser",
+        "takeovers",
+        "list",
+        "--status",
+        "all",
+        "--session",
+        "sess-1",
+        "--node",
+        "node-1",
+        "--profile",
+        "work-sso",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "GET",
+          url: "/api/v1/browser/takeovers?status=all&sessionId=sess-1&nodeId=node-1&profileId=work-sso",
+          body: undefined,
+        },
+      ]);
+
+      for (const status of BrowserTakeoverStatusSchema.options) {
+        requests.length = 0;
+        await runCliAgainstStub(["browser", "takeover", "list", "--status", status]);
+        expect(requests).toEqual([
+          { method: "GET", url: `/api/v1/browser/takeovers?status=${status}`, body: undefined },
+        ]);
+      }
+
+      requests.length = 0;
+      await expect(
+        runCliAgainstStub(["browser", "takeovers", "list", "--status", "bogus"]),
+      ).rejects.toThrow(/Invalid --status/);
+      expect(requests).toHaveLength(0);
+
+      // 2. `browser takeovers complete <takeoverId>` minimal, full options, and invalid/non-http(s) URL rejection
+      requests.length = 0;
+      await runCliAgainstStub(["browser", "takeovers", "complete", "to-100"]);
+      expect(requests).toEqual([
+        { method: "POST", url: "/api/v1/browser/takeovers/to-100/complete", body: {} },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "browser",
+        "takeovers",
+        "complete",
+        "to-101",
+        "--probe",
+        "--check-url",
+        "https://app.example.com/dashboard",
+        "--login-pattern",
+        "/sso/login",
+        "--note",
+        "MFA verified",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/browser/takeovers/to-101/complete",
+          body: {
+            runSsoProbe: true,
+            checkUrl: "https://app.example.com/dashboard",
+            loginUrlPattern: "/sso/login",
+            note: "MFA verified",
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await expect(
+        runCliAgainstStub([
+          "browser",
+          "takeovers",
+          "complete",
+          "to-102",
+          "--check-url",
+          "not-a-url",
+        ]),
+      ).rejects.toThrow(/Invalid browser takeover complete options/);
+      await expect(
+        runCliAgainstStub([
+          "browser",
+          "takeovers",
+          "complete",
+          "to-102",
+          "--check-url",
+          "javascript:alert(1)",
+        ]),
+      ).rejects.toThrow(/only http:\/\/ and https:\/\/ URLs are permitted/);
+      expect(requests).toHaveLength(0);
+
+      // 3. `browser takeovers cancel <takeoverId>` minimal and with --reason
+      requests.length = 0;
+      await runCliAgainstStub(["browser", "takeovers", "cancel", "to-200"]);
+      expect(requests).toEqual([
+        { method: "POST", url: "/api/v1/browser/takeovers/to-200/cancel", body: {} },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "browser",
+        "takeovers",
+        "cancel",
+        "to-201",
+        "--reason",
+        "User cancelled login",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/browser/takeovers/to-201/cancel",
+          body: { reason: "User cancelled login" },
+        },
+      ]);
+
+      // 4. `browser tabs` backward compatibility + `tabs list`, `tabs focus`, `tabs close`
+      requests.length = 0;
+      await runCliAgainstStub(["browser", "tabs", "--profile", "work-sso", "--node", "node-explicit"]);
+      expect(requests).toEqual([
+        {
+          method: "GET",
+          url: "/api/v1/nodes/node-explicit/browser/profiles/work-sso/tabs",
+          body: undefined,
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub(["browser", "tabs", "--profile", "work-sso"]);
+      expect(requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+        "GET /api/v1/nodes",
+        "GET /api/v1/nodes/node-auto/browser/profiles/work-sso/tabs",
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub(["browser", "tabs", "list", "--profile", "work-sso", "--node", "node-explicit"]);
+      expect(requests).toEqual([
+        {
+          method: "GET",
+          url: "/api/v1/nodes/node-explicit/browser/profiles/work-sso/tabs",
+          body: undefined,
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "browser",
+        "tabs",
+        "focus",
+        "--profile",
+        "work-sso",
+        "--target",
+        "t2",
+        "--node",
+        "node-explicit",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-explicit/browser/tabs/focus",
+          body: { profileId: "work-sso", target: "t2" },
+        },
+      ]);
+
+      // Auto-selected node & parent-first option placement both work seamlessly
+      requests.length = 0;
+      await runCliAgainstStub(["browser", "tabs", "focus", "--profile", "work-sso", "--target", "lease-label-1"]);
+      expect(requests).toEqual([
+        { method: "GET", url: "/api/v1/nodes", body: undefined },
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-auto/browser/tabs/focus",
+          body: { profileId: "work-sso", target: "lease-label-1" },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "browser",
+        "tabs",
+        "--node",
+        "node-explicit",
+        "--profile",
+        "work-sso",
+        "focus",
+        "--target",
+        "t3",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-explicit/browser/tabs/focus",
+          body: { profileId: "work-sso", target: "t3" },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "browser",
+        "tabs",
+        "close",
+        "--profile",
+        "work-sso",
+        "--target",
+        "t2",
+        "--node",
+        "node-explicit",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-explicit/browser/tabs/close",
+          body: { profileId: "work-sso", target: "t2" },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub(["browser", "tabs", "close", "--profile", "work-sso", "--target", "t4"]);
+      expect(requests).toEqual([
+        { method: "GET", url: "/api/v1/nodes", body: undefined },
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-auto/browser/tabs/close",
+          body: { profileId: "work-sso", target: "t4" },
+        },
+      ]);
+
+      requests.length = 0;
+      await expect(runCliAgainstStub(["browser", "tabs"])).rejects.toThrow(/Missing required option '--profile/);
+      await expect(runCliAgainstStub(["browser", "tabs", "focus", "--target", "t1"])).rejects.toThrow(
+        /Missing required option '--profile/,
+      );
+      await expect(runCliAgainstStub(["browser", "tabs", "close", "--target", "t1"])).rejects.toThrow(
+        /Missing required option '--profile/,
+      );
+      expect(requests).toHaveLength(0);
+
+      // 5. `browser navigate` (open, back, forward, reload, optional --lease, auto-node, and scheme/action validation)
+      requests.length = 0;
+      await runCliAgainstStub([
+        "browser",
+        "navigate",
+        "--node",
+        "node-explicit",
+        "--profile",
+        "work-sso",
+        "--action",
+        "open",
+        "--url",
+        "https://app.example.com/home",
+        "--lease",
+        "lease-9",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-explicit/browser/navigate",
+          body: {
+            profileId: "work-sso",
+            leaseId: "lease-9",
+            action: "open",
+            url: "https://app.example.com/home",
+          },
+        },
+      ]);
+
+      for (const action of ["back", "forward", "reload"] as const) {
+        requests.length = 0;
+        await runCliAgainstStub(["browser", "navigate", "--profile", "work-sso", "--action", action]);
+        expect(requests).toEqual([
+          { method: "GET", url: "/api/v1/nodes", body: undefined },
+          {
+            method: "POST",
+            url: "/api/v1/nodes/node-auto/browser/navigate",
+            body: { profileId: "work-sso", action },
+          },
+        ]);
+      }
+
+      requests.length = 0;
+      await expect(
+        runCliAgainstStub(["browser", "navigate", "--profile", "work-sso", "--action", "open"]),
+      ).rejects.toThrow(/url is required when action is 'open'/);
+      await expect(
+        runCliAgainstStub([
+          "browser",
+          "navigate",
+          "--profile",
+          "work-sso",
+          "--action",
+          "open",
+          "--url",
+          "javascript:alert(1)",
+        ]),
+      ).rejects.toThrow(/only http:\/\/ and https:\/\/ URLs are permitted/);
+      await expect(
+        runCliAgainstStub([
+          "browser",
+          "navigate",
+          "--profile",
+          "work-sso",
+          "--action",
+          "open",
+          "--url",
+          "file:///etc/passwd",
+        ]),
+      ).rejects.toThrow(/only http:\/\/ and https:\/\/ URLs are permitted/);
+      await expect(
+        runCliAgainstStub(["browser", "navigate", "--profile", "work-sso", "--action", "jump"]),
+      ).rejects.toThrow(/Invalid browser navigate options/);
+      expect(requests).toHaveLength(0);
+
+      // 6. `nodes doctor-sync` defaults, explicit --scope all --dry-run, and invalid --scope guard
+      requests.length = 0;
+      await runCliAgainstStub(["nodes", "doctor-sync", "--node", "node-explicit"]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-explicit/doctor/sync",
+          body: { scope: "browser", dryRun: false },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "nodes",
+        "doctor-sync",
+        "--node",
+        "node-explicit",
+        "--scope",
+        "all",
+        "--dry-run",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-explicit/doctor/sync",
+          body: { scope: "all", dryRun: true },
+        },
+      ]);
+
+      requests.length = 0;
+      await expect(
+        runCliAgainstStub(["nodes", "doctor-sync", "--node", "node-explicit", "--scope", "kernel"]),
+      ).rejects.toThrow(/Invalid doctor-sync options/);
+      expect(requests).toHaveLength(0);
+    } finally {
+      if (prevNodeEnv !== undefined) process.env.NOUS_NODE_ID = prevNodeEnv;
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    }
+  });
+
+  it("v0.7.3 PR-2: keeps schema RPCs, CLI_SKILLS_MANUAL, browser.md, ops.md, and slim SKILL.md in parity", async () => {
+    // 1. `nous schema` includes all PR-2 RPC methods
+    const schemaLines: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+      schemaLines.push(String(msg ?? ""));
+    });
+    try {
+      await buildCli().parseAsync(["node", "nous", "schema"]);
+    } finally {
+      logSpy.mockRestore();
+    }
+    const schemaJson = JSON.parse(schemaLines.join("\n")) as { rpcMethods: string[] };
+    for (const rpc of [
+      "node.doctor_sync",
+      "node.capabilities_update",
+      "browser.pause_lease",
+      "browser.resume_lease",
+      "browser.focus_tab",
+      "browser.close_tab",
+      "browser.navigate",
+      "browser.stream_event",
+    ]) {
+      expect(schemaJson.rpcMethods).toContain(rpc);
+    }
+
+    // 2. `CLI_SKILLS_MANUAL` documents PR-2 async takeover MCP tool & all new CLI commands
+    for (const expected of [
+      "nous_browser_request_takeover",
+      "#/browser?node=<nodeId>&profile=<profileId>&lease=<leaseId>&takeover=<takeoverId>",
+      "interactiveProfileLock",
+      "pendingTakeovers",
+      "nous browser takeovers list",
+      "nous browser takeovers complete <takeoverId>",
+      "nous browser takeovers cancel <takeoverId>",
+      "nous browser tabs focus",
+      "nous browser tabs close",
+      "nous browser navigate",
+      "nous nodes doctor-sync",
+    ]) {
+      expect(CLI_SKILLS_MANUAL).toContain(expected);
+    }
+
+    // 3. `skills/nous/references/browser.md` documents async handoff lifecycle & all PR-2 commands
+    const browserRef = readBundledSkill("nous/browser");
+    for (const expected of [
+      "nous_browser_request_takeover",
+      "async_handoff",
+      "interactiveProfileLock",
+      "PROFILE_IN_HUMAN_TAKEOVER",
+      "#/browser?node=<nodeId>&profile=<profileId>&lease=<leaseId>&takeover=<takeoverId>",
+      "nous browser takeovers list",
+      "nous browser takeovers complete <takeoverId>",
+      "nous browser takeovers cancel <takeoverId>",
+      "nous browser tabs focus",
+      "nous browser tabs close",
+      "nous browser navigate",
+      "nous nodes doctor-sync",
+    ]) {
+      expect(browserRef?.markdown).toContain(expected);
+    }
+
+    // 4. `skills/nous/references/ops.md` documents `nous nodes doctor-sync`
+    const opsRef = readBundledSkill("nous/ops");
+    expect(opsRef?.markdown).toContain("nous nodes doctor-sync");
+
+    // 5. `skills/nous/SKILL.md` stays untouched & slim (~50 tokens always-loaded)
+    const rootSkill = readBundledSkill("nous");
+    expect(rootSkill?.markdown.split(/\r?\n/).length).toBeLessThanOrEqual(45);
+  });
 });
+
 
 
 
