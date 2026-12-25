@@ -1,5 +1,32 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="14" fill="#18181B"/>
-  <path d="M18 46V18h5.5l17 20.5V18H46v28h-5.5l-17-20.5V46H18Z" fill="#F7F6F3"/>
-  <circle cx="46" cy="18" r="3.5" fill="#2563EB"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" fill="none">
+  <defs>
+    <linearGradient id="pf-bg" x1="60" y1="4" x2="60" y2="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EBF0FA"/>
+    </linearGradient>
+    <linearGradient id="pf-top" x1="60" y1="20" x2="60" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="pf-left" x1="26" y1="42" x2="60" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="pf-right" x1="94" y1="42" x2="60" y2="98" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#4338CA"/>
+    </linearGradient>
+    <linearGradient id="pf-inner" x1="46" y1="42" x2="74" y2="76" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DBEAFE"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="112" height="112" rx="27" fill="url(#pf-bg)"/>
+  <rect x="4.75" y="4.75" width="110.5" height="110.5" rx="26.25" stroke="#D8E1F0" stroke-width="1.5"/>
+  <ellipse cx="60" cy="99" rx="24" ry="5" fill="#3B82F6" opacity="0.14"/>
+  <polygon points="60,21 91,41 60,57 29,41" fill="url(#pf-top)"/>
+  <polygon points="29,41 60,57 60,95 29,75" fill="url(#pf-left)"/>
+  <polygon points="91,41 91,75 60,95 60,57" fill="url(#pf-right)"/>
+  <polygon points="60,41 74,57 60,74 46,57" fill="url(#pf-inner)" opacity="0.92"/>
+  <path d="M29 41 L60 57 L91 41 M60 57 L60 95" stroke="#FFFFFF" stroke-width="1.6" stroke-opacity="0.55" stroke-linejoin="round"/>
 </svg>

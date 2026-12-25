@@ -26,6 +26,7 @@ public struct WindowFilterCandidate: Equatable, Sendable {
     public let bundleId: String?
     public let executablePath: String?
     public let isProhibitedActivationPolicy: Bool
+    public let isRegularActivationPolicy: Bool
     public let isOnScreen: Bool
     public let isAppHidden: Bool
     public let isMinimizedViaAX: Bool
@@ -41,6 +42,7 @@ public struct WindowFilterCandidate: Equatable, Sendable {
         bundleId: String? = nil,
         executablePath: String? = nil,
         isProhibitedActivationPolicy: Bool = false,
+        isRegularActivationPolicy: Bool = true,
         isOnScreen: Bool = true,
         isAppHidden: Bool = false,
         isMinimizedViaAX: Bool = false
@@ -55,6 +57,7 @@ public struct WindowFilterCandidate: Equatable, Sendable {
         self.bundleId = bundleId
         self.executablePath = executablePath
         self.isProhibitedActivationPolicy = isProhibitedActivationPolicy
+        self.isRegularActivationPolicy = isRegularActivationPolicy
         self.isOnScreen = isOnScreen
         self.isAppHidden = isAppHidden
         self.isMinimizedViaAX = isMinimizedViaAX
@@ -116,12 +119,16 @@ public struct FilteredWindowResult: Equatable, Sendable {
 /// 3. Non-UI / XPC helper processes (`activationPolicy == .prohibited`, `.xpc.` bundle IDs,
 ///    `.xpc/` executables, `CursorUIViewService`, `OpenAndSavePanelService`, `AutoFill`).
 /// 4. Offscreen WindowServer menu-bar strips (`y == 0 && height <= 44 && rawTitle.isEmpty && !isOnScreen`).
-/// 5. Other offscreen windows unless genuinely hidden/minimized (`isAppHidden || isMinimizedViaAX`).
+/// 5. Degenerate or non-regular offscreen windows, while retaining real windows of `.regular` GUI apps
+///    residing on other macOS Desktop / Fullscreen Spaces (not phantom menu-bar strips, with either
+///    real window dimensions `>= 100x80` or a non-empty `rawTitle`) as well as genuinely hidden/minimized windows.
 ///
 /// Assigns `focused = true` strictly to a single onscreen, non-minimized, non-phantom window
 /// owned by `frontmostPid` (preferring the window matching `AXFocusedWindow` when available).
 public enum WindowFilter {
     public static let maxMenuBarStripHeight: Double = 44.0
+    public static let minOtherSpaceWindowWidth: Double = 100.0
+    public static let minOtherSpaceWindowHeight: Double = 80.0
 
     public static let systemChromeBundleIds: Set<String> = [
         "com.apple.dock",
@@ -212,6 +219,7 @@ public enum WindowFilter {
         bundleId: String?,
         executablePath: String?,
         isProhibitedActivationPolicy: Bool,
+        isRegularActivationPolicy: Bool = true,
         isOnScreen: Bool,
         isAppHidden: Bool,
         isMinimizedViaAX: () -> Bool
@@ -244,8 +252,16 @@ public enum WindowFilter {
         }
 
         if !isOnScreen {
-            let genuinelyHiddenOrMinimized = isAppHidden || isMinimizedViaAX()
-            return genuinelyHiddenOrMinimized ? .keep(minimized: true) : .drop
+            if isAppHidden || isMinimizedViaAX() {
+                return .keep(minimized: true)
+            }
+            let hasTitle = !rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hasRealDimensions = bounds.width >= minOtherSpaceWindowWidth
+                && bounds.height >= minOtherSpaceWindowHeight
+            if isRegularActivationPolicy && (hasTitle || hasRealDimensions) {
+                return .keep(minimized: false)
+            }
+            return .drop
         }
 
         return .keep(minimized: false)
@@ -317,6 +333,7 @@ public enum WindowFilter {
                 bundleId: candidate.bundleId,
                 executablePath: candidate.executablePath,
                 isProhibitedActivationPolicy: candidate.isProhibitedActivationPolicy,
+                isRegularActivationPolicy: candidate.isRegularActivationPolicy,
                 isOnScreen: candidate.isOnScreen,
                 isAppHidden: candidate.isAppHidden,
                 isMinimizedViaAX: { candidate.isMinimizedViaAX }

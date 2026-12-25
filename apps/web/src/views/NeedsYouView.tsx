@@ -14,9 +14,11 @@ import {
   Globe,
   Inbox,
   Layers,
+  Loader2,
   MessageSquare,
   Plus,
   RefreshCw,
+  RotateCcw,
   Server,
   ServerOff,
   ShieldAlert,
@@ -34,9 +36,11 @@ import {
   getSessionDisplayTitle,
   HubApiError,
   hubFetch,
+  retryFailedJob,
   type BotSummary,
   type BrowserTakeoverRecord,
   type DraftReviewResponse,
+  type FailedJobRecord,
   type InboxPayload,
   type NodeSummary,
   type SessionSummary,
@@ -135,6 +139,7 @@ export function NeedsYouView({
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
 
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
   const [dismissingAllFailed, setDismissingAllFailed] = useState(false);
   const [showAllFailed, setShowAllFailed] = useState(false);
   const [filter, setFilter] = useState<InboxFilter>("all");
@@ -217,6 +222,19 @@ export function NeedsYouView({
       toast.error(err instanceof Error ? err.message : "审核提案失败");
     } finally {
       setBusyId(null);
+    }
+  }
+
+  async function handleRetryFailedJob(job: FailedJobRecord) {
+    setRetryingJobId(job.jobId);
+    try {
+      await retryFailedJob(hubUrl, job.jobId);
+      toast.success("已发起重试，执行成功后将自动清除此异常提醒");
+      triggerInboxRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "一键重试任务失败");
+    } finally {
+      setRetryingJobId(null);
     }
   }
 
@@ -1055,23 +1073,38 @@ export function NeedsYouView({
                       {job.errorText || "执行异常中断"}
                     </div>
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
                     <button
                       type="button"
-                      className="ui-btn ui-btn-ghost ui-btn-xs"
-                      disabled={busyId === job.jobId || dismissingAllFailed}
-                      onClick={() => void handleDismissFailedJob(job.jobId)}
-                      title="忽略该异常记录并标记已读"
+                      className="ui-btn ui-btn-primary ui-btn-xs"
+                      disabled={retryingJobId === job.jobId || busyId === job.jobId || dismissingAllFailed}
+                      onClick={() => void handleRetryFailedJob(job)}
+                      title="重新执行该失败任务，成功后自动清除此异常提醒"
                     >
-                      <Check size={12} />
-                      <span>忽略 / 确认已读</span>
+                      {retryingJobId === job.jobId ? (
+                        <Loader2 size={12} className="nous-spin" />
+                      ) : (
+                        <RotateCcw size={12} />
+                      )}
+                      <span>{retryingJobId === job.jobId ? "重试中..." : "一键重试"}</span>
                     </button>
                     <button
                       type="button"
                       className="ui-btn ui-btn-xs"
                       onClick={() => onOpenSession(job.sessionId)}
                     >
-                      打开会话
+                      查看会话
+                    </button>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      disabled={retryingJobId === job.jobId || busyId === job.jobId || dismissingAllFailed}
+                      onClick={() => void handleDismissFailedJob(job.jobId)}
+                      title="忽略该异常记录并标记已读"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      <Check size={12} />
+                      <span>忽略</span>
                     </button>
                   </div>
                 </div>

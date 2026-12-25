@@ -84,6 +84,12 @@ pub trait DesktopCuaDriver {
         Ok(())
     }
 
+    /// Returns `true` when Windows UIPI blocks input to `window` because the target process
+    /// runs at a strictly higher Mandatory Integrity Level than this helper (`target_il > self_il`).
+    fn is_uipi_blocked(&mut self, window: &DesktopCuaWindowInfo) -> bool {
+        window.elevated || window.app.elevated == Some(true)
+    }
+
     fn list_apps(&mut self, params: &DesktopCuaAppsParams) -> Result<DesktopCuaAppsResult, HelperError>;
 
     fn list_windows(
@@ -506,9 +512,9 @@ impl<D: DesktopCuaDriver> Router<D> {
             .with_app_id(&window.app.app_id));
         }
 
-        // 2. UIPI elevation guard — return ELEVATION_REQUIRED deterministically rather than
-        // letting SendInput silently drop events into an elevated window.
-        if window.elevated || window.app.elevated == Some(true) {
+        // 2. UIPI integrity-level guard — return ELEVATION_REQUIRED deterministically ONLY when
+        // target runs at a strictly higher integrity level than this helper (`target_il > self_il`).
+        if self.driver.is_uipi_blocked(&window) {
             return Err(HelperError::cua(
                 DesktopCuaErrorCode::ElevationRequired,
                 "Target window runs at a higher Windows integrity level (UIPI blocked).",

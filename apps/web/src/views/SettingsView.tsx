@@ -23,11 +23,12 @@ import {
 } from "lucide-react";
 import {
   deriveHubDisplayName,
+  type NodeSummary,
   type ResolvedTheme,
   type SavedHubBookmark,
   type ThemePreference,
 } from "../lib/api.js";
-import { classifyHubNetwork, macDragRegionProps } from "../lib/platform.js";
+import { classifyHubNetwork, isMacOS, macDragRegionProps } from "../lib/platform.js";
 import {
   getAutostartEnabled,
   getConfiguredUpdaterEndpoint,
@@ -37,6 +38,7 @@ import {
 } from "../lib/tauri-bridge.js";
 import { BotKnowledgeEditor } from "../components/BotKnowledgeEditor.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
+import { MacOsCuaPermissionPanel } from "../components/MacOsCuaPermissionPanel.js";
 import { WEB_APP_VERSION } from "../components/UpdateBanner.js";
 
 type SettingsSubTab = "general" | "invariants";
@@ -53,6 +55,8 @@ export interface SettingsViewProps {
   topBarLeftInset?: number;
   localProfiles: LocalProfileSummary[];
   savedHubs: SavedHubBookmark[];
+  nodes?: NodeSummary[];
+  onRefreshNodes?: () => void;
   onChangeThemePreference: (pref: ThemePreference) => void;
   onUpdateHubUrl?: (url: string) => void | boolean | Promise<void | boolean>;
   onConnectLocalProfile: (profile: LocalProfileSummary) => Promise<void>;
@@ -74,6 +78,8 @@ export function SettingsView({
   topBarLeftInset = 0,
   localProfiles,
   savedHubs,
+  nodes = [],
+  onRefreshNodes,
   onChangeThemePreference,
   onUpdateHubUrl,
   onConnectLocalProfile,
@@ -130,6 +136,8 @@ export function SettingsView({
   const networkKind = classifyHubNetwork(hubUrl);
   const normalizedCurrentHub = hubUrl.trim().replace(/\/$/, "");
   const updaterDirty = updaterEndpointDraft.trim() !== savedUpdaterEndpoint.trim();
+  const macNodes = nodes.filter((n) => n.platform === "darwin");
+  const showMacCuaGuide = (isDesktop && isMacOS()) || macNodes.length > 0;
 
   async function handleChangeSubTab(next: SettingsSubTab) {
     if (next === subTab || confirmingRef.current) return;
@@ -624,6 +632,28 @@ export function SettingsView({
                 <code className="mono">nous.updaterEndpoint</code>，桌面端和 Web 控制台更新检查将优先使用此源。
               </div>
             </section>
+
+            {/* macOS Desktop CUA Permission Guide (hidden on Windows/Linux when no macOS nodes) */}
+            {showMacCuaGuide && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                {macNodes.length > 0 ? (
+                  macNodes.map((macNode) => (
+                    <MacOsCuaPermissionPanel
+                      key={macNode.id}
+                      hubUrl={hubUrl}
+                      node={macNode}
+                      onRefreshNodes={onRefreshNodes}
+                    />
+                  ))
+                ) : (
+                  <MacOsCuaPermissionPanel
+                    hubUrl={hubUrl}
+                    node={null}
+                    onRefreshNodes={onRefreshNodes}
+                  />
+                )}
+              </div>
+            )}
 
             {/* Appearance & Desktop Preferences */}
             <section

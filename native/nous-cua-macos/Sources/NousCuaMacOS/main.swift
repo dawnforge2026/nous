@@ -17,8 +17,17 @@ private func writeJsonLine<T: Encodable>(_ value: T) {
 private struct CliOptions {
     var showVersion = false
     var probe = false
+    var requestPermission: String?
     var socketPath: String?
     var socketToken: String?
+    var parentPid: pid_t?
+}
+
+private struct RequestPermissionResponse: Encodable {
+    let ok: Bool
+    let kind: String
+    let granted: Bool
+    let responsibleProcess: String
 }
 
 private func parseCliArguments(_ args: [String]) -> CliOptions {
@@ -31,6 +40,11 @@ private func parseCliArguments(_ args: [String]) -> CliOptions {
             options.showVersion = true
         case "--probe":
             options.probe = true
+        case "--request-permission":
+            if i + 1 < args.count {
+                options.requestPermission = args[i + 1]
+                i += 1
+            }
         case "--socket":
             if i + 1 < args.count {
                 options.socketPath = args[i + 1]
@@ -41,11 +55,25 @@ private func parseCliArguments(_ args: [String]) -> CliOptions {
                 options.socketToken = args[i + 1]
                 i += 1
             }
+        case "--parent-pid":
+            if i + 1 < args.count {
+                if let parsed = Int32(args[i + 1]), parsed > 0 {
+                    options.parentPid = pid_t(parsed)
+                }
+                i += 1
+            }
         default:
-            if arg.hasPrefix("--socket=") {
+            if arg.hasPrefix("--request-permission=") {
+                options.requestPermission = String(arg.dropFirst("--request-permission=".count))
+            } else if arg.hasPrefix("--socket=") {
                 options.socketPath = String(arg.dropFirst("--socket=".count))
             } else if arg.hasPrefix("--token=") {
                 options.socketToken = String(arg.dropFirst("--token=".count))
+            } else if arg.hasPrefix("--parent-pid=") {
+                let raw = String(arg.dropFirst("--parent-pid=".count))
+                if let parsed = Int32(raw), parsed > 0 {
+                    options.parentPid = pid_t(parsed)
+                }
             }
         }
         i += 1
@@ -112,7 +140,22 @@ private func runMain() -> Int32 {
 
     let driver = MacOSDriver()
 
-    // 2. `--probe`: stateless capability probe, zero GUI prompt dialogs, exits 0 immediately.
+    // 2. `--request-permission <accessibility|screen_recording>`: trigger native macOS TCC registration/prompt.
+    if let permKind = cli.requestPermission {
+        let (ok, granted) = driver.requestPermission(kind: permKind)
+        let responsible = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName
+        writeJsonLine(
+            RequestPermissionResponse(
+                ok: ok,
+                kind: permKind,
+                granted: granted,
+                responsibleProcess: responsible
+            )
+        )
+        return ok ? 0 : 2
+    }
+
+    // 3. `--probe`: stateless capability probe, zero GUI prompt dialogs, exits 0 immediately.
     if cli.probe {
         do {
             let caps = try driver.capabilities(params: CapabilitiesParams(refresh: true))
@@ -134,13 +177,18 @@ private func runMain() -> Int32 {
         }
     }
 
-    // 3. `--socket <path> --token <token>`: 0600 Unix socket mode with peer UID + auth handshake.
+    // 4. `--socket <path> --token <token> [--parent-pid <pid>]`: 0600 Unix socket mode with peer UID + auth handshake.
     if let socketPath = cli.socketPath {
         guard let token = cli.socketToken, !token.isEmpty else {
             logStderr("--socket requires a non-empty --token argument")
             return 2
         }
-        let server = UnixSocketServer(socketPath: socketPath, expectedToken: token, driver: driver)
+        let server = UnixSocketServer(
+            socketPath: socketPath,
+            expectedToken: token,
+            driver: driver,
+            parentPid: cli.parentPid
+        )
         return server.run()
     }
 

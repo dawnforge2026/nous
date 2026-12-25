@@ -18,10 +18,12 @@ import {
 } from "@nous/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  buildMacOsLaunchServicesSpec,
   classifySensitiveDesktopApp,
   DesktopCuaBridge,
   DesktopCuaError,
   evaluateDesktopCuaPolicy,
+  extractMacOsAppBundlePath,
   HARD_DENYLIST_APP_IDS,
   isHardDenylistedApp,
   isProcessAlive,
@@ -84,7 +86,7 @@ const hasFlag = (flag) => args.includes(flag);
 const fixturePath = getArg("--fixture");
 const tracePath = getArg("--trace");
 const socketPath = getArg("--socket");
-const expectToken = getArg("--expect-token");
+const expectToken = getArg("--expect-token") || getArg("--token");
 const crashImmediately = hasFlag("--crash-immediately");
 const hangShutdown = hasFlag("--hang-shutdown");
 const probeMode = hasFlag("--probe");
@@ -269,6 +271,10 @@ async function handleRequest(req, state) {
         data: { errorCode: "PERMISSION_DENIED" },
       },
     };
+  }
+
+  if (method === "ping") {
+    return { jsonrpc: "2.0", id, result: { ok: true, version: "0.7.4", pid: process.pid } };
   }
 
   if (method === "capabilities") {
@@ -1339,5 +1345,222 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
     expect(probeEntries).toHaveLength(1);
     expect(probeEntries[0]?.kind).toBe("probe");
     expect(isProcessAlive(probeEntries[0]!.pid)).toBe(false);
+  }, 25_000);
+
+  it("detects macOS .app bundles, builds LaunchServices open -g -n -a args, and keeps bare binaries on direct spawn", () => {
+    expect(
+      extractMacOsAppBundlePath(
+        "/Users/example/.nous/tools/NousCuaHelper.app/Contents/MacOS/nous-cua-macos",
+      ),
+    ).toBe("/Users/example/.nous/tools/NousCuaHelper.app");
+    expect(
+      extractMacOsAppBundlePath(
+        "/Applications/Nous.app/Contents/Helpers/NousCuaHelper.app/Contents/MacOS/nous-cua-macos",
+      ),
+    ).toBe("/Applications/Nous.app/Contents/Helpers/NousCuaHelper.app");
+    expect(extractMacOsAppBundlePath("/Users/example/.local/bin/nous-cua-macos")).toBeNull();
+    expect(extractMacOsAppBundlePath("C:\\Users\\example\\.nous\\tools\\nous-cua-win.exe")).toBeNull();
+    expect(extractMacOsAppBundlePath("/tmp/.app/Contents/MacOS/bin")).toBeNull();
+
+    const spec = buildMacOsLaunchServicesSpec({
+      appBundlePath: "/Users/example/.nous/tools/NousCuaHelper.app",
+      socketPath: "/tmp/nous-cua-abc123/cua.sock",
+      socketToken: "tok_secret_123",
+      parentPid: 4242,
+    });
+    expect(spec).toEqual({
+      command: "/usr/bin/open",
+      appBundlePath: "/Users/example/.nous/tools/NousCuaHelper.app",
+      args: [
+        "-g",
+        "-n",
+        "-a",
+        "/Users/example/.nous/tools/NousCuaHelper.app",
+        "--args",
+        "--socket",
+        "/tmp/nous-cua-abc123/cua.sock",
+        "--token",
+        "tok_secret_123",
+        "--parent-pid",
+        "4242",
+      ],
+    });
+  });
+
+  it("launches macOS .app bundles via LaunchServices socket transport (both daemon & probe), captures helper PID, scrubs tokens, and cleans up without orphans", async () => {
+    if (process.platform === "win32") return;
+
+    const dir = makeTempDir("macos-ls");
+    const mockHelperScript = createMockHelperScript(dir);
+    const tracePath = join(dir, "ls-trace.jsonl");
+    const openLogPath = join(dir, "open-invocations.jsonl");
+
+    // Create a simulated NousCuaHelper.app/Contents/MacOS/nous-cua-macos bundle executable
+    const appBundlePath = join(dir, "NousCuaHelper.app");
+    const bundleExePath = join(appBundlePath, "Contents", "MacOS", "nous-cua-macos");
+    mkdirSync(dirname(bundleExePath), { recursive: true });
+    writeFileSync(
+      bundleExePath,
+      `#!/usr/bin/env bash\nexec "${process.execPath}" "${mockHelperScript}" --fixture "${GOLDEN_FIXTURE_PATH}" --trace "${tracePath}" "$@"\n`,
+      "utf8",
+    );
+    chmodSync(bundleExePath, 0o755);
+
+    // Mock `/usr/bin/open` script: validates `-g -n -a <appBundle> --args ...`, spawns the bundle
+    // executable detached in the background (with small delay), and exits 0 immediately like macOS LaunchServices.
+    const mockOpenPath = join(dir, "mock-open.sh");
+    const mockOpenJs = join(dir, "mock-open.mjs");
+    writeFileSync(
+      mockOpenJs,
+      `import { appendFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { join } from "node:path";
+
+const argv = process.argv.slice(2);
+appendFileSync(${JSON.stringify(openLogPath)}, JSON.stringify({ pid: process.pid, argv }) + "\\n");
+
+const aIdx = argv.indexOf("-a");
+const argsIdx = argv.indexOf("--args");
+if (aIdx < 0 || argsIdx < 0 || !argv[aIdx + 1]) {
+  process.stderr.write("mock-open missing -a or --args\\n");
+  process.exit(2);
+}
+const bundleDir = argv[aIdx + 1];
+const helperArgs = argv.slice(argsIdx + 1);
+const exe = join(bundleDir, "Contents", "MacOS", "nous-cua-macos");
+const child = spawn(exe, helperArgs, { detached: true, stdio: "ignore" });
+child.unref();
+process.exit(0);
+`,
+      "utf8",
+    );
+    writeFileSync(
+      mockOpenPath,
+      `#!/usr/bin/env bash\nexec "${process.execPath}" "${mockOpenJs}" "$@"\n`,
+      "utf8",
+    );
+    chmodSync(mockOpenPath, 0o755);
+
+    // 1. Stateless probe on macOS `.app` bundle uses LaunchServices socket probe & leaves zero orphan helper!
+    const probed = await probeDesktopCuaCapabilities({
+      platform: "darwin",
+      helperPath: bundleExePath,
+      macOsOpenCommand: mockOpenPath,
+      timeoutMs: 6_000,
+    });
+    expect(probed).toMatchObject({
+      available: true,
+      provider: "macos-ax",
+      backgroundInput: true,
+      helperPath: appBundlePath,
+    });
+
+    const probeOpenLogs = readFileSync(openLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { pid: number; argv: string[] });
+    expect(probeOpenLogs).toHaveLength(1);
+    expect(probeOpenLogs[0]!.argv.slice(0, 5)).toEqual(["-g", "-n", "-a", appBundlePath, "--args"]);
+    expect(probeOpenLogs[0]!.argv).toContain("--socket");
+    expect(probeOpenLogs[0]!.argv).toContain("--token");
+    expect(probeOpenLogs[0]!.argv).toContain("--parent-pid");
+
+    const afterProbeTrace = readTrace(tracePath);
+    const probeHelperPid = afterProbeTrace[0]?.pid;
+    expect(probeHelperPid).toBeTypeOf("number");
+    await new Promise((r) => setTimeout(r, 80));
+    expect(isProcessAlive(probeHelperPid!)).toBe(false);
+
+    // 2. Persistent DesktopCuaBridge on macOS `.app` bundle launches via LaunchServices, captures helper PID via ping,
+    // reuses the running socket for capabilities(), and shuts down cleanly without leaving an orphan helper.
+    const profileDir = join(dir, "profile-work");
+    mkdirSync(profileDir, { recursive: true });
+    const bridge = new DesktopCuaBridge({
+      policy: { enabled: true, mode: "allowlist_with_l2" },
+      platform: "darwin",
+      profileRootDir: profileDir,
+      helperPath: bundleExePath,
+      macOsOpenCommand: mockOpenPath,
+    });
+    activeBridges.push(bridge);
+
+    const apps = await bridge.apps();
+    expect(apps.apps).toHaveLength(1);
+    const daemonPid = bridge.getDaemonPid();
+    expect(daemonPid).toBeTypeOf("number");
+
+    const openLogsAfterStart = readFileSync(openLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { pid: number; argv: string[] });
+    expect(openLogsAfterStart).toHaveLength(2);
+    // Helper PID must be the actual helper process, NOT the exited `/usr/bin/open` PID!
+    expect(daemonPid).not.toBe(openLogsAfterStart[1]!.pid);
+    expect(isProcessAlive(daemonPid!)).toBe(true);
+
+    // Querying capabilities on an active daemon reuses the socket (no 3rd `open` invocation!)
+    const liveCaps = await bridge.capabilities();
+    expect(liveCaps).toMatchObject({
+      available: true,
+      provider: "macos-ax",
+      helperPath: appBundlePath,
+    });
+    const openLogsAfterCaps = readFileSync(openLogPath, "utf8").trim().split("\n");
+    expect(openLogsAfterCaps).toHaveLength(2);
+
+    await bridge.dispose();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(bridge.getDaemonPid()).toBeNull();
+    expect(isProcessAlive(daemonPid!)).toBe(false);
+
+    // 3. Failing LaunchServices launcher that echoes `--token` on stderr MUST scrub the token from errors!
+    const failingOpenPath = join(dir, "mock-open-fail.sh");
+    writeFileSync(
+      failingOpenPath,
+      `#!/usr/bin/env bash\necho "LSOpenURLsWithRole failed args: $*" >&2\nexit 1\n`,
+      "utf8",
+    );
+    chmodSync(failingOpenPath, 0o755);
+
+    const failBridge = new DesktopCuaBridge({
+      policy: { enabled: true, mode: "allowlist_with_l2" },
+      platform: "darwin",
+      helperCommand: {
+        command: bundleExePath,
+        socketPath: join(dir, "fail.sock"),
+        socketToken: "tok_never_leak_launchservices_999",
+      },
+      macOsOpenCommand: failingOpenPath,
+    });
+    activeBridges.push(failBridge);
+
+    let failErr: unknown;
+    try {
+      await failBridge.apps();
+    } catch (err) {
+      failErr = err;
+    }
+    expect(failErr).toBeInstanceOf(DesktopCuaError);
+    expect((failErr as DesktopCuaError).code).toBe("HELPER_UNAVAILABLE");
+    expect((failErr as DesktopCuaError).message).not.toContain("tok_never_leak_launchservices_999");
+
+    // 4. Bare non-bundle executable on darwin falls back to direct stdio/probe spawn without invoking `open`
+    const bareBin = join(dir, "nous-cua-macos");
+    writeFileSync(
+      bareBin,
+      `#!/usr/bin/env bash\nexec "${process.execPath}" "${mockHelperScript}" --fixture "${GOLDEN_FIXTURE_PATH}" "$@"\n`,
+      "utf8",
+    );
+    chmodSync(bareBin, 0o755);
+    const bareProbe = await probeDesktopCuaCapabilities({
+      platform: "darwin",
+      helperPath: bareBin,
+      macOsOpenCommand: failingOpenPath, // would fail if open were invoked!
+    });
+    expect(bareProbe).toMatchObject({
+      available: true,
+      provider: "macos-ax",
+      helperPath: bareBin,
+    });
   }, 25_000);
 });

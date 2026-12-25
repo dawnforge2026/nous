@@ -1,4 +1,137 @@
-use crate::protocol::{DesktopCuaSensitiveCategory, DesktopCuaVerifiedAppIdentity};
+use crate::protocol::{
+    DesktopCuaErrorCode, DesktopCuaSensitiveCategory, DesktopCuaVerifiedAppIdentity, HelperError,
+    JSONRPC_INVALID_PARAMS,
+};
+
+/// Standard Windows Mandatory Integrity Level RIDs (from `winnt.h`).
+pub const SECURITY_MANDATORY_UNTRUSTED_RID: u32 = 0x0000;
+pub const SECURITY_MANDATORY_LOW_RID: u32 = 0x1000;
+pub const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
+pub const SECURITY_MANDATORY_MEDIUM_PLUS_RID: u32 = 0x2100;
+pub const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000;
+pub const SECURITY_MANDATORY_SYSTEM_RID: u32 = 0x4000;
+pub const SECURITY_MANDATORY_PROTECTED_PROCESS_RID: u32 = 0x5000;
+
+/// Snapshot of a Windows process's Mandatory Integrity Level & token elevation status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcessIntegrityInfo {
+    pub integrity_rid: Option<u32>,
+    pub elevated: bool,
+    /// `true` when `OpenProcess` / `OpenProcessToken` failed with `ERROR_ACCESS_DENIED`,
+    /// indicating the target runs at a strictly higher privilege / protected integrity level.
+    pub access_denied: bool,
+}
+
+/// Pure Windows UIPI integrity-level comparison:
+/// - If opening the target process/token returned `ERROR_ACCESS_DENIED`, fail closed (`true`).
+/// - When both helper and target integrity RIDs are known, UIPI blocks iff `target_il > self_il`.
+/// - Fallback when either RID is unavailable: block iff `target.elevated && !self_info.elevated`.
+pub fn is_uipi_blocked_by_integrity(
+    self_info: ProcessIntegrityInfo,
+    target_info: ProcessIntegrityInfo,
+) -> bool {
+    if target_info.access_denied {
+        return true;
+    }
+    if let (Some(self_rid), Some(target_rid)) = (self_info.integrity_rid, target_info.integrity_rid)
+    {
+        return target_rid > self_rid;
+    }
+    target_info.elevated && !self_info.elevated
+}
+
+/// Validates and resolves a `launch_app` executable target without ever invoking a shell.
+/// - Explicit paths (containing `\` or `/`) are validated for empty/NUL/control chars and passed through.
+/// - Bare executable names (e.g. `"notepad.exe"`, `"calc"`, `"chrome.exe"`) reject path traversal and
+///   shell metacharacters, resolve via `search_path` (e.g. Win32 `SearchPathW`) and fallback to
+///   `lookup_app_paths` (HKCU/HKLM `App Paths`), verify the resolved path is an existing regular file,
+///   and enforce `is_hard_denylisted_app_id` on the resolved target as well.
+pub fn resolve_launch_app_target<FS, FR, FI>(
+    raw: &str,
+    search_path: FS,
+    lookup_app_paths: FR,
+    is_regular_file: FI,
+) -> Result<String, HelperError>
+where
+    FS: Fn(&str) -> Option<String>,
+    FR: Fn(&str) -> Option<String>,
+    FI: Fn(&str) -> bool,
+{
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(HelperError::rpc(
+            JSONRPC_INVALID_PARAMS,
+            "Invalid executable path for launch_app.",
+        ));
+    }
+
+    if is_hard_denylisted_app_id(trimmed) {
+        return Err(HelperError::cua(
+            DesktopCuaErrorCode::AppDenylisted,
+            "Target application is blocked by the immutable desktop CUA security denylist.",
+        )
+        .with_app_id(trimmed));
+    }
+
+    // Explicit path (contains a path separator) -> pass through directly to CreateProcessW.
+    if trimmed.contains('\\') || trimmed.contains('/') {
+        return Ok(trimmed.to_string());
+    }
+
+    // Bare executable name -> strictly reject path traversal, drive prefixes, whitespace, and shell metacharacters.
+    if trimmed.contains("..")
+        || trimmed.contains(':')
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '&' | '|' | ';' | '<' | '>' | '^' | '%' | '!' | '"' | '\'' | '`' | '$' | '(' | ')' | '*' | '?'
+                )
+        })
+    {
+        return Err(HelperError::rpc(
+            JSONRPC_INVALID_PARAMS,
+            "Invalid bare executable name for launch_app.",
+        ));
+    }
+
+    let sanitize_resolved = |candidate: String| -> Option<String> {
+        let cleaned = candidate.trim().trim_matches('"').trim();
+        if cleaned.is_empty() || cleaned.contains('\0') || cleaned.chars().any(|c| c.is_control()) {
+            return None;
+        }
+        if is_regular_file(cleaned) {
+            Some(cleaned.to_string())
+        } else {
+            None
+        }
+    };
+
+    let resolved = search_path(trimmed)
+        .and_then(&sanitize_resolved)
+        .or_else(|| lookup_app_paths(trimmed).and_then(&sanitize_resolved))
+        .ok_or_else(|| {
+            HelperError::rpc(
+                JSONRPC_INVALID_PARAMS,
+                format!("Executable '{trimmed}' was not found on PATH or Windows App Paths."),
+            )
+        })?;
+
+    if is_hard_denylisted_app_id(&resolved) {
+        return Err(HelperError::cua(
+            DesktopCuaErrorCode::AppDenylisted,
+            "Resolved application is blocked by the immutable desktop CUA security denylist.",
+        )
+        .with_app_id(&resolved));
+    }
+
+    Ok(resolved)
+}
 
 /// Immutable hard-denylisted executable basenames (Windows & cross-platform).
 /// Matching strictly checks verified OS process identities — NEVER mutable window titles.

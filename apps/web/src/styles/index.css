@@ -1908,4 +1908,49 @@ a:focus-visible,
   white-space: nowrap;
 }
 
+@keyframes nous-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.nous-spin {
+  animation: nous-spin 0.9s linear infinite;
+}
+
+@keyframes nous-switch-progress {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.nous-hub-switch-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  overflow: hidden;
+  z-index: 9999;
+  pointer-events: none;
+  background: transparent;
+}
+
+.nous-hub-switch-bar::after {
+  content: "";
+  display: block;
+  width: 38%;
+  height: 100%;
+  background: var(--accent-primary);
+  border-radius: 999px;
+  animation: nous-switch-progress 0.95s ease-in-out infinite;
+}
+
+
 

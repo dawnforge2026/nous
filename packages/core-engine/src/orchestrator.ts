@@ -360,6 +360,7 @@ export interface SubmitTurnParams {
   allowNewRootOnBudgetExceeded?: boolean;
   precomputedContinuityBrief?: string;
   parentJobId?: string;
+  cronJobId?: string;
   artifacts?: unknown[];
   permissionLevel?: PermissionLevel;
   acpPermissionPolicy?: AcpPermissionPolicy;
@@ -422,11 +423,36 @@ export interface FailedJobSummary {
   sessionId: string;
   botId: string;
   nodeId: string;
+  cronJobId?: string | null;
   sessionTitle: string | null;
   errorText: string | null;
   dismissedAt: number | null;
   finishedAt: number | null;
   createdAt: number;
+}
+
+export interface JobRecord {
+  id: string;
+  runId: string;
+  sessionId: string;
+  parentJobId: string | null;
+  cronJobId: string | null;
+  nodeId: string;
+  generation: number;
+  permissionLevel: PermissionLevel;
+  state: string;
+  errorText: string | null;
+  dismissedAt: number | null;
+  createdAt: number;
+  finishedAt: number | null;
+}
+
+export interface JobsAutoDismissedNotification {
+  sessionId: string;
+  runId?: string | null;
+  cronJobId: string | null;
+  dismissedCount: number;
+  timestamp: number;
 }
 
 export interface ChannelBindingRecord {
@@ -688,6 +714,9 @@ export class CoreOrchestrator {
     string,
     LiveStepUsage & { peakContextTokens: number; updatedAt: number }
   >();
+  private readonly jobsAutoDismissedListeners = new Set<
+    (info: JobsAutoDismissedNotification) => void
+  >();
 
   constructor(
     private readonly coreDb: CoreDatabase,
@@ -695,6 +724,26 @@ export class CoreOrchestrator {
     private readonly options: CoreOrchestratorOptions = {},
   ) {
     this.backfillAutoSessionTitles();
+  }
+
+  public onJobsAutoDismissed(
+    listener: (info: JobsAutoDismissedNotification) => void,
+  ): () => void {
+    this.jobsAutoDismissedListeners.add(listener);
+    return () => {
+      this.jobsAutoDismissedListeners.delete(listener);
+    };
+  }
+
+  private emitJobsAutoDismissed(info: JobsAutoDismissedNotification): void {
+    if (info.dismissedCount <= 0) return;
+    for (const listener of this.jobsAutoDismissedListeners) {
+      try {
+        listener(info);
+      } catch {
+        // isolate subscriber errors
+      }
+    }
   }
 
   // ---------- Nodes & Reconnect Reconciliation ----------
@@ -4298,17 +4347,26 @@ export class CoreOrchestrator {
         )
         .run(nextTurn, autoTitle, now, activeSess.id);
 
+      const resolvedCronJobId =
+        params.cronJobId?.trim() ||
+        (params.callerId.startsWith("cron:") ? params.callerId.slice("cron:".length).trim() : "") ||
+        (activeSess.entityKey?.startsWith("cron:")
+          ? activeSess.entityKey.slice("cron:".length).trim()
+          : "") ||
+        null;
+
       // Insert job projection (bound to its own turn permission_level so queued turns cannot escalate in-flight turns)
       this.coreDb.db
         .prepare(
-          `INSERT INTO jobs (id, run_id, session_id, parent_job_id, node_id, generation, permission_level, state, last_activity_at, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+          `INSERT INTO jobs (id, run_id, session_id, parent_job_id, cron_job_id, node_id, generation, permission_level, state, last_activity_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
         )
         .run(
           jobId,
           runId,
           activeSess.id,
           params.parentJobId ?? null,
+          resolvedCronJobId,
           activeSess.nodeId,
           activeSess.generation,
           effectivePermission,
@@ -4550,6 +4608,7 @@ export class CoreOrchestrator {
     }
 
     const published: DurableEventBroadcast[] = [];
+    const autoDismissed: JobsAutoDismissedNotification[] = [];
     this.coreDb.transaction(() => {
       // Re-verify generation inside write lock
       const locked = this.getSession(params.sessionId);
@@ -4723,6 +4782,16 @@ export class CoreOrchestrator {
                WHERE run_id = ?`,
             )
             .run(nextJobState, nextJobState, now, params.runId);
+          if (nextJobState === "succeeded") {
+            const cleared = this.autoDismissPriorFailedJobsInTx({
+              sessionId: locked.id,
+              runId: params.runId,
+              now,
+            });
+            if (cleared.dismissedCount > 0) {
+              autoDismissed.push(cleared);
+            }
+          }
 
           this.coreDb.db
             .prepare("UPDATE outbox_effects SET status = 'done', updated_at = ? WHERE run_id = ? AND effect_type = 'node.run_turn'")
@@ -4770,9 +4839,19 @@ export class CoreOrchestrator {
                WHERE id = ? AND status = 'checkpointing'`,
             )
             .run(now, locked.id);
-          this.coreDb.db
+          const cpJobInfo = this.coreDb.db
             .prepare("UPDATE jobs SET state = 'succeeded', finished_at = ? WHERE run_id = ? AND state = 'checkpointing'")
             .run(now, params.runId);
+          if (Number(cpJobInfo.changes) > 0) {
+            const cleared = this.autoDismissPriorFailedJobsInTx({
+              sessionId: locked.id,
+              runId: params.runId,
+              now,
+            });
+            if (cleared.dismissedCount > 0) {
+              autoDismissed.push(cleared);
+            }
+          }
           published.push(
             this.appendEventInTx(locked.id, ev.turnIndex, params.generation, "checkpoint", ev, now),
           );
@@ -4809,6 +4888,9 @@ export class CoreOrchestrator {
 
     for (const evt of published) {
       this.eventBus.emitDurable(evt);
+    }
+    for (const item of autoDismissed) {
+      this.emitJobsAutoDismissed(item);
     }
 
     return { accepted: true };
@@ -8170,6 +8252,7 @@ export class CoreOrchestrator {
   ): { deadLettered: boolean; unlockedCheckpointSessionId?: string } {
     const now = Date.now();
     const published: DurableEventBroadcast[] = [];
+    const autoDismissed: JobsAutoDismissedNotification[] = [];
     let deadLettered = false;
     let unlockedCheckpointSessionId: string | undefined;
 
@@ -8246,11 +8329,21 @@ export class CoreOrchestrator {
         } else if (row.effect_type === "git.checkpoint") {
           // Unlock checkpointing session/job so a failed git checkpoint never permanently deadlocks the session
           if (row.run_id) {
-            this.coreDb.db
+            const upd = this.coreDb.db
               .prepare(
                 "UPDATE jobs SET state = 'succeeded', finished_at = COALESCE(finished_at, ?) WHERE run_id = ? AND state = 'checkpointing'",
               )
               .run(now, row.run_id);
+            if (Number(upd.changes) > 0) {
+              const cleared = this.autoDismissPriorFailedJobsInTx({
+                sessionId: row.session_id,
+                runId: row.run_id,
+                now,
+              });
+              if (cleared.dismissedCount > 0) {
+                autoDismissed.push(cleared);
+              }
+            }
           }
           const unlockInfo = this.coreDb.db
             .prepare(
@@ -8297,6 +8390,9 @@ export class CoreOrchestrator {
 
     for (const evt of published) {
       this.eventBus.emitDurable(evt);
+    }
+    for (const item of autoDismissed) {
+      this.emitJobsAutoDismissed(item);
     }
 
     return {
@@ -8350,6 +8446,7 @@ export class CoreOrchestrator {
     let deadLettered = 0;
     const unlockedCheckpointSessionIds: string[] = [];
     const published: DurableEventBroadcast[] = [];
+    const autoDismissed: JobsAutoDismissedNotification[] = [];
 
     this.coreDb.transaction(() => {
       const orphans = this.coreDb.db
@@ -8377,11 +8474,21 @@ export class CoreOrchestrator {
             .run(deadMsg, now, row.id);
           if (row.effect_type === "git.checkpoint") {
             if (row.run_id) {
-              this.coreDb.db
+              const upd = this.coreDb.db
                 .prepare(
                   "UPDATE jobs SET state = 'succeeded', finished_at = COALESCE(finished_at, ?) WHERE run_id = ? AND state = 'checkpointing'",
                 )
                 .run(now, row.run_id);
+              if (Number(upd.changes) > 0) {
+                const cleared = this.autoDismissPriorFailedJobsInTx({
+                  sessionId: row.session_id,
+                  runId: row.run_id,
+                  now,
+                });
+                if (cleared.dismissedCount > 0) {
+                  autoDismissed.push(cleared);
+                }
+              }
             }
             const unlockInfo = this.coreDb.db
               .prepare(
@@ -8425,6 +8532,9 @@ export class CoreOrchestrator {
 
     for (const evt of published) {
       this.eventBus.emitDurable(evt);
+    }
+    for (const item of autoDismissed) {
+      this.emitJobsAutoDismissed(item);
     }
 
     return { recovered, deadLettered, unlockedCheckpointSessionIds };
@@ -9193,6 +9303,98 @@ export class CoreOrchestrator {
     return out;
   }
 
+  /**
+   * Automatically dismisses stale failed/stalled/interrupted jobs belonging to the same session
+   * (or the same `cron_job_id`) once a newer turn/run completes successfully.
+   */
+  private autoDismissPriorFailedJobsInTx(opts: {
+    sessionId: string;
+    runId?: string | null;
+    now: number;
+  }): JobsAutoDismissedNotification {
+    const jobRow = opts.runId
+      ? (this.coreDb.db
+          .prepare("SELECT cron_job_id FROM jobs WHERE run_id = ?")
+          .get(opts.runId) as { cron_job_id: string | null } | undefined)
+      : undefined;
+    const sessRow = this.coreDb.db
+      .prepare("SELECT entity_key FROM sessions WHERE id = ?")
+      .get(opts.sessionId) as { entity_key: string | null } | undefined;
+
+    const cronJobId =
+      jobRow?.cron_job_id?.trim() ||
+      (sessRow?.entity_key?.startsWith("cron:")
+        ? sessRow.entity_key.slice("cron:".length).trim()
+        : "") ||
+      null;
+
+    let dismissedCount = 0;
+
+    // 1. Dismiss earlier failed jobs on the same session
+    const sessInfo = this.coreDb.db
+      .prepare(
+        `UPDATE jobs SET dismissed_at = ?
+         WHERE session_id = ?
+           AND state IN ('failed', 'stalled', 'interrupted_unknown')
+           AND dismissed_at IS NULL`,
+      )
+      .run(opts.now, opts.sessionId);
+    dismissedCount += Number(sessInfo.changes);
+
+    // 2. If this run belongs to a cron job, also dismiss earlier failed runs of the same cron job
+    if (cronJobId) {
+      const cronEntityKey = `cron:${cronJobId}`;
+      const cronInfo = this.coreDb.db
+        .prepare(
+          `UPDATE jobs SET dismissed_at = ?
+           WHERE state IN ('failed', 'stalled', 'interrupted_unknown')
+             AND dismissed_at IS NULL
+             AND (
+               cron_job_id = ?
+               OR session_id IN (SELECT id FROM sessions WHERE entity_key = ?)
+             )`,
+        )
+        .run(opts.now, cronJobId, cronEntityKey);
+      dismissedCount += Number(cronInfo.changes);
+    }
+
+    return {
+      sessionId: opts.sessionId,
+      runId: opts.runId ?? null,
+      cronJobId,
+      dismissedCount,
+      timestamp: opts.now,
+    };
+  }
+
+  public getJob(jobId: string): JobRecord | null {
+    const row = this.coreDb.db
+      .prepare(
+        `SELECT id, run_id, session_id, parent_job_id, cron_job_id, node_id, generation,
+                permission_level, state, error_text, dismissed_at, created_at, finished_at
+         FROM jobs WHERE id = ?`,
+      )
+      .get(jobId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      runId: String(row.run_id),
+      sessionId: String(row.session_id),
+      parentJobId: (row.parent_job_id as string | null) ?? null,
+      cronJobId: (row.cron_job_id as string | null) ?? null,
+      nodeId: String(row.node_id),
+      generation: Number(row.generation),
+      permissionLevel: String(row.permission_level) as PermissionLevel,
+      state: String(row.state),
+      errorText: (row.error_text as string | null) ?? null,
+      dismissedAt:
+        row.dismissed_at !== null && row.dismissed_at !== undefined ? Number(row.dismissed_at) : null,
+      createdAt: Number(row.created_at),
+      finishedAt:
+        row.finished_at !== null && row.finished_at !== undefined ? Number(row.finished_at) : null,
+    };
+  }
+
   public dismissJob(jobId: string, now = Date.now()): boolean {
     const info = this.coreDb.db
       .prepare("UPDATE jobs SET dismissed_at = COALESCE(dismissed_at, ?) WHERE id = ?")
@@ -9236,7 +9438,7 @@ export class CoreOrchestrator {
     const dismissedFilter = opts?.includeDismissed ? "" : " AND j.dismissed_at IS NULL";
     const rows = this.coreDb.db
       .prepare(
-        `SELECT j.id AS job_id, j.run_id, j.session_id, j.node_id, j.error_text,
+        `SELECT j.id AS job_id, j.run_id, j.session_id, j.node_id, j.cron_job_id, j.error_text,
                 j.dismissed_at, j.finished_at, j.created_at, s.bot_id, s.title
          FROM jobs j
          JOIN sessions s ON s.id = j.session_id
@@ -9251,6 +9453,7 @@ export class CoreOrchestrator {
       sessionId: String(r.session_id),
       botId: String(r.bot_id),
       nodeId: String(r.node_id),
+      cronJobId: (r.cron_job_id as string | null) ?? null,
       sessionTitle: (r.title as string | null) ?? null,
       errorText: (r.error_text as string | null) ?? null,
       dismissedAt: r.dismissed_at !== null && r.dismissed_at !== undefined ? Number(r.dismissed_at) : null,

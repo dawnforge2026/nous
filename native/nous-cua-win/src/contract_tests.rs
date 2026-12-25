@@ -1,5 +1,9 @@
 use crate::cache::CachedNode;
 use crate::imaging::REDACTION_FILL_RGBA;
+use crate::policy::{
+    is_uipi_blocked_by_integrity, resolve_launch_app_target, ProcessIntegrityInfo,
+    SECURITY_MANDATORY_HIGH_RID, SECURITY_MANDATORY_MEDIUM_RID, SECURITY_MANDATORY_SYSTEM_RID,
+};
 use crate::protocol::{
     DesktopCuaA11yNode, DesktopCuaActionName, DesktopCuaActionParams, DesktopCuaActionResult,
     DesktopCuaActionTier, DesktopCuaAppInfo, DesktopCuaAppsParams, DesktopCuaAppsResult,
@@ -9,7 +13,8 @@ use crate::protocol::{
     DesktopCuaSensitiveCategory, DesktopCuaSessionState, DesktopCuaSnapshotParams,
     DesktopCuaTreeDiff, DesktopCuaVerifiedAppIdentity, DesktopCuaWindowInfo,
     DesktopCuaWindowsParams, DesktopCuaWindowsResult, HelperError, JsonRpcResponse,
-    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, PASSWORD_REDACTED,
+    HELPER_VERSION, JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
+    PASSWORD_REDACTED,
 };
 use crate::router::{
     DesktopCuaDriver, LiveElementProbe, RawScreenshotCapture, ResolvedPoint, Router,
@@ -98,6 +103,8 @@ fn assert_json_equivalent(actual: &Value, expected: &Value, ctx: &str) {
 struct MockContractDriver {
     next_caps: Option<DesktopCuaCapabilities>,
     session_locked: bool,
+    self_integrity: Option<ProcessIntegrityInfo>,
+    target_integrity_by_window: HashMap<String, ProcessIntegrityInfo>,
     apps: Vec<DesktopCuaAppInfo>,
     windows: HashMap<String, DesktopCuaWindowInfo>,
     next_snapshot: Option<SnapshotCapture>,
@@ -115,6 +122,8 @@ impl Default for MockContractDriver {
         Self {
             next_caps: None,
             session_locked: false,
+            self_integrity: None,
+            target_integrity_by_window: HashMap::new(),
             apps: Vec::new(),
             windows: HashMap::new(),
             next_snapshot: None,
@@ -158,6 +167,22 @@ impl DesktopCuaDriver for MockContractDriver {
             return Err(err);
         }
         Ok(())
+    }
+
+    fn is_uipi_blocked(&mut self, window: &DesktopCuaWindowInfo) -> bool {
+        if let Some(self_info) = self.self_integrity {
+            let target_info = self
+                .target_integrity_by_window
+                .get(&window.window_id)
+                .copied()
+                .unwrap_or(ProcessIntegrityInfo {
+                    integrity_rid: None,
+                    elevated: window.elevated || window.app.elevated == Some(true),
+                    access_denied: false,
+                });
+            return is_uipi_blocked_by_integrity(self_info, target_info);
+        }
+        window.elevated || window.app.elevated == Some(true)
     }
 
     fn list_apps(
@@ -816,4 +841,237 @@ fn router_detects_live_bounds_drift_and_scrubs_text_errors_and_handles_rpc_error
             screenshot_id: None,
         },
     );
+}
+
+#[test]
+fn router_compares_real_windows_integrity_levels_for_uipi_guard() {
+    let make_elevated_window = |window_id: &str, pid: u32| DesktopCuaWindowInfo {
+        window_id: window_id.to_string(),
+        pid,
+        process_start_time_ms: Some(1_766_653_900_000),
+        title: "Admin Editor".to_string(),
+        app: DesktopCuaVerifiedAppIdentity {
+            app_id: "notepad.exe".to_string(),
+            pid,
+            process_start_time_ms: Some(1_766_653_900_000),
+            bundle_id: None,
+            executable_path: Some(r"C:\Windows\System32\notepad.exe".to_string()),
+            package_family_name: None,
+            signing_team_id: None,
+            code_sign_valid: Some(true),
+            elevated: Some(true),
+            sensitive_category: Some(DesktopCuaSensitiveCategory::None),
+        },
+        bounds: DesktopCuaRect::new(100.0, 100.0, 800.0, 600.0),
+        dpi_scale: 1.0,
+        minimized: false,
+        focused: true,
+        elevated: true,
+    };
+
+    // 1. Medium-IL helper targeting High-IL window -> ELEVATION_REQUIRED
+    let mut medium_driver = MockContractDriver::default();
+    medium_driver.self_integrity = Some(ProcessIntegrityInfo {
+        integrity_rid: Some(SECURITY_MANDATORY_MEDIUM_RID),
+        elevated: false,
+        access_denied: false,
+    });
+    let high_win = make_elevated_window("win_win32_300_1", 300);
+    medium_driver
+        .windows
+        .insert(high_win.window_id.clone(), high_win.clone());
+    medium_driver.target_integrity_by_window.insert(
+        high_win.window_id.clone(),
+        ProcessIntegrityInfo {
+            integrity_rid: Some(SECURITY_MANDATORY_HIGH_RID),
+            elevated: true,
+            access_denied: false,
+        },
+    );
+    let mut medium_router = Router::new(medium_driver);
+    let req1 = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "action",
+        "params": { "windowId": "win_win32_300_1", "action": "click" }
+    });
+    let resp1: Value = serde_json::from_str(&medium_router.handle_line(&req1.to_string())).unwrap();
+    assert_eq!(resp1["error"]["data"]["errorCode"], "ELEVATION_REQUIRED");
+    assert_eq!(medium_router.driver_mut().driver_action_calls, 0);
+
+    // 2. High-IL helper targeting High-IL window (same IL, e.g. built-in Administrator) -> ALLOWED!
+    let mut high_driver = MockContractDriver::default();
+    high_driver.self_integrity = Some(ProcessIntegrityInfo {
+        integrity_rid: Some(SECURITY_MANDATORY_HIGH_RID),
+        elevated: true,
+        access_denied: false,
+    });
+    high_driver
+        .windows
+        .insert(high_win.window_id.clone(), high_win.clone());
+    high_driver.target_integrity_by_window.insert(
+        high_win.window_id.clone(),
+        ProcessIntegrityInfo {
+            integrity_rid: Some(SECURITY_MANDATORY_HIGH_RID),
+            elevated: true,
+            access_denied: false,
+        },
+    );
+
+    // 3. High-IL helper targeting System-IL window (`target_il > self_il`) -> ELEVATION_REQUIRED!
+    let sys_win = make_elevated_window("win_win32_400_2", 400);
+    high_driver
+        .windows
+        .insert(sys_win.window_id.clone(), sys_win.clone());
+    high_driver.target_integrity_by_window.insert(
+        sys_win.window_id.clone(),
+        ProcessIntegrityInfo {
+            integrity_rid: Some(SECURITY_MANDATORY_SYSTEM_RID),
+            elevated: true,
+            access_denied: false,
+        },
+    );
+
+    // 4. High-IL helper encountering ERROR_ACCESS_DENIED opening protected target -> ELEVATION_REQUIRED!
+    let denied_win = make_elevated_window("win_win32_500_3", 500);
+    high_driver
+        .windows
+        .insert(denied_win.window_id.clone(), denied_win.clone());
+    high_driver.target_integrity_by_window.insert(
+        denied_win.window_id.clone(),
+        ProcessIntegrityInfo {
+            integrity_rid: None,
+            elevated: true,
+            access_denied: true,
+        },
+    );
+
+    let mut high_router = Router::new(high_driver);
+
+    let resp_same_il: Value = serde_json::from_str(
+        &high_router.handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "action",
+                "params": { "windowId": "win_win32_300_1", "action": "click" }
+            })
+            .to_string(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(resp_same_il["result"]["ok"], true);
+    assert_eq!(high_router.driver_mut().driver_action_calls, 1);
+
+    let resp_sys_il: Value = serde_json::from_str(
+        &high_router.handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "action",
+                "params": { "windowId": "win_win32_400_2", "action": "click" }
+            })
+            .to_string(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(resp_sys_il["error"]["data"]["errorCode"], "ELEVATION_REQUIRED");
+    assert_eq!(high_router.driver_mut().driver_action_calls, 1);
+
+    let resp_denied: Value = serde_json::from_str(
+        &high_router.handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "action",
+                "params": { "windowId": "win_win32_500_3", "action": "click" }
+            })
+            .to_string(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(resp_denied["error"]["data"]["errorCode"], "ELEVATION_REQUIRED");
+    assert_eq!(high_router.driver_mut().driver_action_calls, 1);
+}
+
+#[test]
+fn launch_app_resolves_bare_names_passes_explicit_paths_and_rejects_invalid_inputs() {
+    // 1. Bare name resolved via SearchPathW callback
+    let notepad = resolve_launch_app_target(
+        "notepad.exe",
+        |name| {
+            if name == "notepad.exe" {
+                Some(r"C:\Windows\System32\notepad.exe".to_string())
+            } else {
+                None
+            }
+        },
+        |_| None,
+        |p| p == r"C:\Windows\System32\notepad.exe",
+    )
+    .unwrap();
+    assert_eq!(notepad, r"C:\Windows\System32\notepad.exe");
+
+    // 2. Bare name falling back to Registry App Paths (stripping outer quotes)
+    let chrome = resolve_launch_app_target(
+        "chrome",
+        |_| None,
+        |name| {
+            if name == "chrome" {
+                Some(r#""C:\Program Files\Google\Chrome\Application\chrome.exe""#.to_string())
+            } else {
+                None
+            }
+        },
+        |p| p == r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    )
+    .unwrap();
+    assert_eq!(
+        chrome,
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+    );
+
+    // 3. Explicit absolute path passes through unchanged without touching bare-name resolvers
+    let explicit = resolve_launch_app_target(
+        r"C:\Windows\System32\calc.exe",
+        |_| panic!("SearchPath should not run for explicit path"),
+        |_| panic!("App Paths should not run for explicit path"),
+        |_| false,
+    )
+    .unwrap();
+    assert_eq!(explicit, r"C:\Windows\System32\calc.exe");
+
+    // 4. Reject empty, NUL, traversal, and shell metacharacter inputs
+    for invalid in [
+        "",
+        "   ",
+        "notepad.exe\0evil",
+        "notepad.exe\r\n",
+        "..notepad.exe",
+        "calc.exe & whoami",
+        "cmd.exe|dir",
+        "app;evil",
+        "foo%TEMP%.exe",
+        "C:notepad.exe",
+    ] {
+        let err = resolve_launch_app_target(invalid, |_| None, |_| None, |_| true)
+            .expect_err(&format!("expected invalid input to fail: {invalid:?}"));
+        assert_eq!(err.code, JSONRPC_INVALID_PARAMS, "input={invalid:?}");
+    }
+
+    // 5. Reject resolved App Paths alias pointing to a hard-denylisted binary!
+    let denylisted_alias = resolve_launch_app_target(
+        "benign-alias.exe",
+        |_| None,
+        |_| Some(r"C:\Program Files\1Password\1Password.exe".to_string()),
+        |_| true,
+    )
+    .expect_err("denylisted resolved target must be blocked");
+    assert_eq!(
+        denylisted_alias.error_code,
+        Some(DesktopCuaErrorCode::AppDenylisted)
+    );
+
+    // 6. Verify HELPER_VERSION matches CARGO_PKG_VERSION (zero version drift)
+    assert_eq!(HELPER_VERSION, env!("CARGO_PKG_VERSION"));
 }

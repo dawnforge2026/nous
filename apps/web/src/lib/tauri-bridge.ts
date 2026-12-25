@@ -594,6 +594,92 @@ export async function writeDesktopClipboardText(text: string): Promise<boolean> 
   return false;
 }
 
+export interface MacOsCuaActionResult {
+  ok: boolean;
+  supported: boolean;
+  helperPath?: string | null;
+  message: string;
+}
+
+export type MacOsCuaPermissionKind = "accessibility" | "screen_recording";
+
+/**
+ * Opens macOS System Settings -> Privacy & Security -> Accessibility or Screen Recording pane.
+ * Graceful no-op returning `{ ok: false, supported: false }` on Web and non-macOS platforms.
+ */
+export async function openMacOsPrivacyPane(
+  pane: MacOsCuaPermissionKind,
+): Promise<MacOsCuaActionResult> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) {
+    return {
+      ok: false,
+      supported: false,
+      message: "仅 macOS 桌面客户端支持直接打开系统设置面板",
+    };
+  }
+  try {
+    return await internals.invoke<MacOsCuaActionResult>("open_macos_privacy_pane", { pane });
+  } catch (err) {
+    return {
+      ok: false,
+      supported: true,
+      message: err instanceof Error ? err.message : String(err ?? "打开系统设置失败"),
+    };
+  }
+}
+
+/**
+ * Triggers macOS native TCC registration / permission prompt via `NousCuaHelper.app`
+ * so `NousCuaHelper` (`dev.nous.cua-helper`) immediately appears in System Settings Privacy lists.
+ */
+export async function triggerMacOsCuaPermissionPrompt(
+  kind: MacOsCuaPermissionKind,
+): Promise<MacOsCuaActionResult> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) {
+    return {
+      ok: false,
+      supported: false,
+      message: "仅 macOS 桌面客户端支持一键触发系统权限提示",
+    };
+  }
+  try {
+    return await internals.invoke<MacOsCuaActionResult>("trigger_macos_cua_permission_prompt", {
+      kind,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      supported: true,
+      message: err instanceof Error ? err.message : String(err ?? "触发系统权限申请失败"),
+    };
+  }
+}
+
+/**
+ * Reveals `~/.nous/tools/NousCuaHelper.app` (or bundled helper / parent directory) in macOS Finder.
+ */
+export async function revealCuaHelperInFinder(): Promise<MacOsCuaActionResult> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) {
+    return {
+      ok: false,
+      supported: false,
+      message: "仅 macOS 桌面客户端支持在 Finder 中显示 Helper",
+    };
+  }
+  try {
+    return await internals.invoke<MacOsCuaActionResult>("reveal_cua_helper_in_finder");
+  } catch (err) {
+    return {
+      ok: false,
+      supported: true,
+      message: err instanceof Error ? err.message : String(err ?? "打开 Finder 失败"),
+    };
+  }
+}
+
 /**
  * Subscribes to real OS absolute file paths dropped onto the Tauri v2 desktop window.
  * The Rust shell emits `window.dispatchEvent(new CustomEvent("nous:file-drop", { detail: { paths } }))`.

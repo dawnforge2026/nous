@@ -16,6 +16,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PLIST_TEMPLATE="${SCRIPT_DIR}/Info.plist.tmpl"
+APP_ICON_ICNS="${SCRIPT_DIR}/AppIcon.icns"
 
 ARCH="${ARCH:-$(uname -m)}"
 OUT_DIR="${OUT_DIR:-}"
@@ -96,10 +97,16 @@ fi
 APP_DIR="${OUT_DIR}/NousCuaHelper.app"
 CONTENTS_DIR="${APP_DIR}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
+RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 BIN_TARGET="${MACOS_DIR}/nous-cua-macos"
+ICON_TARGET="${RESOURCES_DIR}/AppIcon.icns"
 
 if [[ ! -f "${PLIST_TEMPLATE}" ]]; then
   echo "Missing Info.plist template at ${PLIST_TEMPLATE}" >&2
+  exit 1
+fi
+if [[ ! -f "${APP_ICON_ICNS}" ]]; then
+  echo "Missing AppIcon.icns at ${APP_ICON_ICNS}" >&2
   exit 1
 fi
 
@@ -118,7 +125,7 @@ build_arch_binary() {
 }
 
 rm -rf "${APP_DIR}"
-mkdir -p "${MACOS_DIR}"
+mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 
 if [[ "${NORMALIZED_ARCH}" == "universal" ]]; then
   ARM64_BIN="$(build_arch_binary arm64)"
@@ -134,6 +141,13 @@ chmod 0755 "${BIN_TARGET}"
 # Render Info.plist from template (safe literal substitution for __VERSION__).
 sed "s/__VERSION__/${VERSION//\//\\/}/g" "${PLIST_TEMPLATE}" > "${CONTENTS_DIR}/Info.plist"
 printf 'APPL????' > "${CONTENTS_DIR}/PkgInfo"
+
+# Copy pre-generated Prism Facet companion icon into Resources/AppIcon.icns before codesign.
+cp -f "${APP_ICON_ICNS}" "${ICON_TARGET}"
+if [[ ! -s "${ICON_TARGET}" ]]; then
+  echo "Failed to bundle AppIcon.icns into ${ICON_TARGET}" >&2
+  exit 1
+fi
 
 if [[ "${SKIP_SIGN}" == "0" ]]; then
   SIGN_ID="${APPLE_SIGNING_IDENTITY:-}"

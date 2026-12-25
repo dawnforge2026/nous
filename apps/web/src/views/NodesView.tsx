@@ -25,6 +25,7 @@ import {
 } from "../lib/api.js";
 import { copyTextToClipboard, macDragRegionProps } from "../lib/platform.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
+import { MacOsCuaPermissionPanel } from "../components/MacOsCuaPermissionPanel.js";
 
 export interface NodesViewProps {
   hubUrl: string;
@@ -383,7 +384,20 @@ export function NodesView({
                       {node.capabilities.herdrCore ? "PTY (hc) 就绪" : "PTY (内置) 就绪"}
                     </span>
                     {node.capabilities.agentBrowser && <span className="ui-badge ui-badge-ok">Browser 就绪</span>}
+                    {node.capabilities.desktopCua?.available && (
+                      <span className="ui-badge ui-badge-ok">Desktop CUA 就绪</span>
+                    )}
                   </div>
+
+                  {/* macOS Desktop CUA Permission Status & One-Click Guide (hidden on Windows/Linux nodes) */}
+                  {node.platform === "darwin" && (
+                    <MacOsCuaPermissionPanel
+                      hubUrl={hubUrl}
+                      node={node}
+                      compact
+                      onRefreshNodes={onRefreshNodes}
+                    />
+                  )}
 
                   {/* Allowed roots */}
                   {node.allowedRoots && node.allowedRoots.length > 0 && (

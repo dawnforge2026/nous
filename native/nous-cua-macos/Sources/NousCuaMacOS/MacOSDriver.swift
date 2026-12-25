@@ -59,6 +59,21 @@ public final class MacOSDriver: DesktopCuaDriver {
         self.cache = cache
     }
 
+    public func requestPermission(kind: String) -> (ok: Bool, granted: Bool) {
+        switch kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "accessibility":
+            let promptKey = "AXTrustedCheckOptionPrompt" as CFString
+            let options = [promptKey: kCFBooleanTrue as Any] as CFDictionary
+            let granted = AXIsProcessTrustedWithOptions(options)
+            return (true, granted)
+        case "screen_recording", "screenrecording", "screen-recording":
+            let granted = CGRequestScreenCaptureAccess()
+            return (true, granted)
+        default:
+            return (false, false)
+        }
+    }
+
     // MARK: - Capabilities & Session Probes
 
     public func capabilities(params: CapabilitiesParams) throws -> CapabilitiesResult {
@@ -427,6 +442,7 @@ public final class MacOSDriver: DesktopCuaDriver {
 
             let runningApp = runningByPid[ownerPidVal]
             let isProhibited = (runningApp?.activationPolicy == .prohibited)
+            let isRegular = (runningApp?.activationPolicy == .regular)
             if isProhibited {
                 continue
             }
@@ -464,6 +480,7 @@ public final class MacOSDriver: DesktopCuaDriver {
                 bundleId: identity.bundleId,
                 executablePath: identity.executablePath,
                 isProhibitedActivationPolicy: isProhibited,
+                isRegularActivationPolicy: isRegular,
                 isOnScreen: isOnScreen,
                 isAppHidden: isHidden,
                 isMinimizedViaAX: {

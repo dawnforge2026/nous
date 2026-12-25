@@ -663,12 +663,14 @@ export class NodeAgent {
     });
   }
 
-  private async buildLiveCapabilities(): Promise<NodeCapabilities> {
+  private async buildLiveCapabilities(opts?: { refreshDesktopCua?: boolean }): Promise<NodeCapabilities> {
     const [probe, desktopCuaCaps] = await Promise.all([
       probeBrowserCapabilities({
         ...(this.browserExtraBinDirs.length > 0 ? { extraBinDirs: this.browserExtraBinDirs } : {}),
       }).catch(() => null),
-      this.desktopCua.capabilities().catch(() => ({
+      this.desktopCua
+        .capabilities(opts?.refreshDesktopCua ? { refresh: true } : undefined)
+        .catch(() => ({
         available: false,
         provider:
           process.platform === "darwin"
@@ -1887,7 +1889,7 @@ export class NodeAgent {
             ) {
               this.pty = new HerdrPtyRuntime();
             }
-            const capabilities = await this.buildLiveCapabilities();
+            const capabilities = await this.buildLiveCapabilities({ refreshDesktopCua: true });
             if (!this.stopped && this.ws === ws && ws.readyState === WebSocket.OPEN) {
               this.sendJson({
                 jsonrpc: "2.0",

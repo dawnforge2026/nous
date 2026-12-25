@@ -805,11 +805,11 @@ final class NousCuaCoreTests: XCTestCase {
                 bundleId: "com.google.Chrome",
                 isOnScreen: true
             ),
-            // Offscreen non-minimized internal helper window (not hidden, not minimized via AX).
+            // Offscreen tiny/degenerate internal helper window (not hidden, not minimized via AX).
             WindowFilterCandidate(
                 windowId: "win_macos_1001_12",
                 ownerPid: chromePid,
-                bounds: Rect(x: 20, y: 80, width: 400, height: 300),
+                bounds: Rect(x: 20, y: 80, width: 48, height: 24),
                 rawTitle: "",
                 ownerName: "Google Chrome",
                 bundleId: "com.google.Chrome",
@@ -1003,6 +1003,110 @@ final class NousCuaCoreTests: XCTestCase {
         XCTAssertEqual(
             minimizedOnly,
             [FilteredWindowResult(windowId: "win_macos_1001_301", minimized: true, focused: false)]
+        )
+    }
+
+    func testWindowFilterKeepsMultiSpaceRegularWindowsAndDropsPhantomAndDegenerateOffscreenWindows() {
+        let idePid: Int32 = 4001
+        let finderPid: Int32 = 4002
+        let accessoryPid: Int32 = 4003
+        let selfPid: Int32 = 9999
+
+        let candidates: [WindowFilterCandidate] = [
+            // 1. Multi-Space regular app window (another Desktop / Fullscreen Space) -> MUST be kept (not minimized, not focused).
+            WindowFilterCandidate(
+                windowId: "win_macos_4001_501",
+                ownerPid: idePid,
+                bounds: Rect(x: 0, y: 25, width: 1200, height: 800),
+                rawTitle: "Workspace",
+                ownerName: "Code",
+                bundleId: "com.microsoft.VSCode",
+                isRegularActivationPolicy: true,
+                isOnScreen: false,
+                isAppHidden: false,
+                isMinimizedViaAX: false
+            ),
+            // 2. Multi-Space regular app window without title (e.g. before Screen Recording grants window names) -> MUST be kept.
+            WindowFilterCandidate(
+                windowId: "win_macos_4002_502",
+                ownerPid: finderPid,
+                bounds: Rect(x: 80, y: 60, width: 960, height: 640),
+                rawTitle: "",
+                ownerName: "Finder",
+                bundleId: "com.apple.finder",
+                isRegularActivationPolicy: true,
+                isOnScreen: false,
+                isAppHidden: false,
+                isMinimizedViaAX: false
+            ),
+            // 3. Offscreen phantom menu-bar strip (y=0, height=24, rawTitle="", isOnScreen=false) -> MUST be filtered.
+            WindowFilterCandidate(
+                windowId: "win_macos_4001_503",
+                ownerPid: idePid,
+                bounds: Rect(x: 0, y: 0, width: 1728, height: 24),
+                rawTitle: "",
+                ownerName: "Code",
+                bundleId: "com.microsoft.VSCode",
+                isRegularActivationPolicy: true,
+                isOnScreen: false,
+                isAppHidden: false,
+                isMinimizedViaAX: false
+            ),
+            // 4. Tiny/degenerate offscreen helper window (1x1, rawTitle="", isOnScreen=false) -> MUST be filtered.
+            WindowFilterCandidate(
+                windowId: "win_macos_4001_504",
+                ownerPid: idePid,
+                bounds: Rect(x: 10, y: 10, width: 1, height: 1),
+                rawTitle: "",
+                ownerName: "Code",
+                bundleId: "com.microsoft.VSCode",
+                isRegularActivationPolicy: true,
+                isOnScreen: false,
+                isAppHidden: false,
+                isMinimizedViaAX: false
+            ),
+            // 5. Small untitled offscreen helper window (< 100x80) -> MUST be filtered.
+            WindowFilterCandidate(
+                windowId: "win_macos_4001_505",
+                ownerPid: idePid,
+                bounds: Rect(x: 10, y: 80, width: 64, height: 48),
+                rawTitle: "",
+                ownerName: "Code",
+                bundleId: "com.microsoft.VSCode",
+                isRegularActivationPolicy: true,
+                isOnScreen: false,
+                isAppHidden: false,
+                isMinimizedViaAX: false
+            ),
+            // 6. Offscreen accessory-policy app window -> MUST be filtered.
+            WindowFilterCandidate(
+                windowId: "win_macos_4003_506",
+                ownerPid: accessoryPid,
+                bounds: Rect(x: 100, y: 100, width: 500, height: 400),
+                rawTitle: "Menu Bar Agent",
+                ownerName: "MenuAgent",
+                bundleId: "com.example.menuagent",
+                isRegularActivationPolicy: false,
+                isOnScreen: false,
+                isAppHidden: false,
+                isMinimizedViaAX: false
+            )
+        ]
+
+        // Even if idePid is frontmost, offscreen windows on another Space must NEVER receive focused=true.
+        let results = WindowFilter.filterAndResolveFocus(
+            candidates: candidates,
+            selfPid: selfPid,
+            frontmostPid: idePid,
+            focusedAXHint: nil
+        )
+
+        XCTAssertEqual(
+            results,
+            [
+                FilteredWindowResult(windowId: "win_macos_4001_501", minimized: false, focused: false),
+                FilteredWindowResult(windowId: "win_macos_4002_502", minimized: false, focused: false)
+            ]
         )
     }
 }

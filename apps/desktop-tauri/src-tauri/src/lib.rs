@@ -90,6 +90,72 @@ pub struct CustomUpdateInfo {
     pub date: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MacOsCuaActionResult {
+    pub ok: bool,
+    pub supported: bool,
+    pub helper_path: Option<String>,
+    pub message: String,
+}
+
+/// Normalizes a macOS Desktop CUA permission identifier into `"accessibility"` or `"screen_recording"`.
+pub fn normalize_macos_cua_permission_kind(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "accessibility" => Ok("accessibility"),
+        "screen_recording" | "screenrecording" | "screen-recording" => Ok("screen_recording"),
+        other => Err(format!(
+            "Unsupported macOS CUA permission kind: '{}' (expected 'accessibility' or 'screen_recording')",
+            other
+        )),
+    }
+}
+
+/// Returns the canonical macOS System Settings Privacy deep-link URL for the given CUA permission pane.
+pub fn macos_privacy_pane_url(pane: &str) -> Result<&'static str, String> {
+    match normalize_macos_cua_permission_kind(pane)? {
+        "accessibility" => {
+            Ok("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        }
+        "screen_recording" => {
+            Ok("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Resolves the macOS `NousCuaHelper.app` bundle path in priority order:
+/// 1. `/Applications/Nous.app/Contents/Helpers/NousCuaHelper.app`
+/// 2. `<home>/.nous/tools/NousCuaHelper.app`
+/// Returns `(resolved_path, exists)`.
+pub fn resolve_macos_cua_helper_bundle_path_in<F>(
+    home_dir: Option<&Path>,
+    exists: F,
+) -> (PathBuf, bool)
+where
+    F: Fn(&Path) -> bool,
+{
+    let bundled = PathBuf::from("/Applications/Nous.app/Contents/Helpers/NousCuaHelper.app");
+    if exists(&bundled) {
+        return (bundled, true);
+    }
+    let user_tools = home_dir
+        .map(|h| h.join(".nous").join("tools").join("NousCuaHelper.app"))
+        .unwrap_or_else(|| PathBuf::from(".nous/tools/NousCuaHelper.app"));
+    let user_exists = exists(&user_tools);
+    (user_tools, user_exists)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_cua_helper_bundle_path() -> (PathBuf, bool) {
+    let home = std::env::var("HOME")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    resolve_macos_cua_helper_bundle_path_in(home.as_deref(), |p| p.exists())
+}
+
 /// In-memory allowlist of file paths explicitly dropped onto the desktop window.
 /// Ensures `read_dropped_file_base64` can never be abused as an arbitrary filesystem reader.
 #[derive(Default)]
@@ -1019,20 +1085,32 @@ pub fn render_status_lamp_rgba(status: &str) -> Vec<u8> {
     rgba
 }
 
-fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let vx = bx - ax;
-    let vy = by - ay;
-    let wx = px - ax;
-    let wy = py - ay;
-    let len_sq = vx * vx + vy * vy;
-    let t = if len_sq > 0.0 {
-        ((wx * vx + wy * vy) / len_sq).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let proj_x = ax + t * vx;
-    let proj_y = ay + t * vy;
-    ((px - proj_x).powi(2) + (py - proj_y).powi(2)).sqrt()
+fn point_in_convex_quad(px: f32, py: f32, quad: [(f32, f32); 4]) -> bool {
+    let mut pos = false;
+    let mut neg = false;
+    for i in 0..4 {
+        let (x1, y1) = quad[i];
+        let (x2, y2) = quad[(i + 1) % 4];
+        let cross = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1);
+        if cross > 0.0 {
+            pos = true;
+        } else if cross < 0.0 {
+            neg = true;
+        }
+        if pos && neg {
+            return false;
+        }
+    }
+    true
+}
+
+fn lerp_rgb(a: (f32, f32, f32), b: (f32, f32, f32), t: f32) -> (f32, f32, f32) {
+    let f = t.clamp(0.0, 1.0);
+    (
+        a.0 + (b.0 - a.0) * f,
+        a.1 + (b.1 - a.1) * f,
+        a.2 + (b.2 - a.2) * f,
+    )
 }
 
 fn rounded_box_sdf(px: f32, py: f32, cx: f32, cy: f32, half: f32, radius: f32) -> f32 {
@@ -1043,8 +1121,8 @@ fn rounded_box_sdf(px: f32, py: f32, cx: f32, cy: f32, half: f32, radius: f32) -
     outside + inside - radius
 }
 
-/// Renders a crisp 32x32 high-DPI antialiased branded `N` tray icon with a bottom-right status dot.
-/// Uses 4x4 supersampling so diagonals, squircle corners, and status halo stay razor-sharp on
+/// Renders a crisp 32x32 high-DPI antialiased "Prism Facet" tray icon with a bottom-right status dot.
+/// Uses 4x4 supersampling so crystal facets, squircle corners, and status halo stay razor-sharp on
 /// macOS Retina, Windows 150%/200% scaling, and Linux system trays.
 pub fn render_branded_tray_icon_rgba(status: &str) -> Vec<u8> {
     let size = TRAY_ICON_SIZE as usize;
@@ -1055,8 +1133,14 @@ pub fn render_branded_tray_icon_rgba(status: &str) -> Vec<u8> {
         _ => (239.0, 68.0, 68.0),           // Crimson #ef4444
     };
 
+    const TOP_FACET: [(f32, f32); 4] = [(60.0, 21.0), (91.0, 41.0), (60.0, 57.0), (29.0, 41.0)];
+    const LEFT_FACET: [(f32, f32); 4] = [(29.0, 41.0), (60.0, 57.0), (60.0, 95.0), (29.0, 75.0)];
+    const RIGHT_FACET: [(f32, f32); 4] = [(91.0, 41.0), (91.0, 75.0), (60.0, 95.0), (60.0, 57.0)];
+    const INNER_FACET: [(f32, f32); 4] = [(60.0, 41.0), (74.0, 57.0), (60.0, 74.0), (46.0, 57.0)];
+
     const SUB: usize = 4;
     let inv_samples = 1.0 / (SUB * SUB) as f32;
+    let inv_scale = 112.0 / 27.0;
 
     for y in 0..size {
         for x in 0..size {
@@ -1080,46 +1164,44 @@ pub fn render_branded_tray_icon_rgba(status: &str) -> Vec<u8> {
                         continue;
                     }
                     if dot_dist <= 5.7 {
-                        // High-contrast dark cutout halo around the status dot
-                        acc_r += 11.0;
-                        acc_g += 18.0;
-                        acc_b += 32.0;
+                        // Crisp white halo separating status dot from the prism squircle
+                        acc_r += 255.0;
+                        acc_g += 255.0;
+                        acc_b += 255.0;
                         acc_a += 1.0;
                         continue;
                     }
 
-                    // Rounded squircle tile (centered slightly up-left to balance status dot)
+                    // Rounded porcelain-white squircle tile (centered slightly up-left to balance status dot)
                     let sdf = rounded_box_sdf(px, py, 15.0, 15.0, 13.5, 6.2);
                     if sdf <= 0.0 {
-                        // Subtle inner border for contrast on dark taskbars
-                        let in_border = sdf > -1.15;
-                        let in_n = {
-                            let y_ok = (7.4..=22.6).contains(&py);
-                            let left_stem = y_ok && (7.8..=10.8).contains(&px);
-                            let right_stem = y_ok && (19.2..=22.2).contains(&px);
-                            let diag = y_ok
-                                && dist_to_segment(px, py, 9.3, 8.8, 20.7, 21.2) <= 1.55;
-                            left_stem || right_stem || diag
+                        // Map tile coordinates into canonical 120x120 Prism Facet SVG space
+                        let ux = 60.0 + (px - 15.0) * inv_scale;
+                        let uy = 60.0 + (py - 15.0) * inv_scale;
+
+                        let rgb = if point_in_convex_quad(ux, uy, INNER_FACET) {
+                            let t = (uy - 41.0) / 33.0;
+                            lerp_rgb((255.0, 255.0, 255.0), (219.0, 234.0, 254.0), t)
+                        } else if point_in_convex_quad(ux, uy, TOP_FACET) {
+                            let t = (uy - 21.0) / 36.0;
+                            lerp_rgb((103.0, 232.0, 249.0), (56.0, 189.0, 248.0), t)
+                        } else if point_in_convex_quad(ux, uy, LEFT_FACET) {
+                            let t = (uy - 41.0) / 54.0;
+                            lerp_rgb((59.0, 130.0, 246.0), (29.0, 78.0, 216.0), t)
+                        } else if point_in_convex_quad(ux, uy, RIGHT_FACET) {
+                            let t = (uy - 41.0) / 54.0;
+                            lerp_rgb((129.0, 140.0, 248.0), (67.0, 56.0, 202.0), t)
+                        } else if sdf > -1.0 {
+                            (216.0, 225.0, 240.0) // #D8E1F0 hairline border
+                        } else {
+                            let t = ((py - 1.5) / 27.0).clamp(0.0, 1.0);
+                            lerp_rgb((255.0, 255.0, 255.0), (235.0, 240.0, 250.0), t)
                         };
 
-                        if in_n {
-                            acc_r += 248.0;
-                            acc_g += 250.0;
-                            acc_b += 252.0;
-                            acc_a += 1.0;
-                        } else if in_border {
-                            acc_r += 71.0;
-                            acc_g += 85.0;
-                            acc_b += 105.0;
-                            acc_a += 1.0;
-                        } else {
-                            // Deep slate-navy vertical gradient (#0f172a -> #1e293b)
-                            let t = ((py - 1.5) / 27.0).clamp(0.0, 1.0);
-                            acc_r += 15.0 + t * 15.0;
-                            acc_g += 23.0 + t * 18.0;
-                            acc_b += 42.0 + t * 17.0;
-                            acc_a += 1.0;
-                        }
+                        acc_r += rgb.0;
+                        acc_g += rgb.1;
+                        acc_b += rgb.2;
+                        acc_a += 1.0;
                     }
                 }
             }
@@ -1855,6 +1937,183 @@ async fn write_clipboard_text(app: AppHandle, text: String) -> Result<(), String
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+async fn open_macos_privacy_pane(pane: String) -> Result<MacOsCuaActionResult, String> {
+    let url = macos_privacy_pane_url(&pane)?;
+    #[cfg(target_os = "macos")]
+    {
+        let url_owned = url.to_string();
+        return tauri::async_runtime::spawn_blocking(move || {
+            let status = std::process::Command::new("/usr/bin/open")
+                .arg(&url_owned)
+                .status()
+                .map_err(|e| format!("Failed to open macOS System Settings: {}", e))?;
+            if status.success() {
+                Ok(MacOsCuaActionResult {
+                    ok: true,
+                    supported: true,
+                    helper_path: None,
+                    message: "已打开 macOS 系统设置隐私面板".to_string(),
+                })
+            } else {
+                Ok(MacOsCuaActionResult {
+                    ok: false,
+                    supported: true,
+                    helper_path: None,
+                    message: format!("打开系统设置失败（exit={:?}）", status.code()),
+                })
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = url;
+        Ok(MacOsCuaActionResult {
+            ok: false,
+            supported: false,
+            helper_path: None,
+            message: "macOS Privacy settings pane is only available on macOS.".to_string(),
+        })
+    }
+}
+
+#[tauri::command]
+async fn trigger_macos_cua_permission_prompt(kind: String) -> Result<MacOsCuaActionResult, String> {
+    let normalized = normalize_macos_cua_permission_kind(&kind)?;
+    #[cfg(target_os = "macos")]
+    {
+        let kind_owned = normalized.to_string();
+        return tauri::async_runtime::spawn_blocking(move || {
+            let (bundle_path, exists) = resolve_macos_cua_helper_bundle_path();
+            let path_str = bundle_path.to_string_lossy().into_owned();
+            if !exists {
+                return Ok(MacOsCuaActionResult {
+                    ok: false,
+                    supported: true,
+                    helper_path: Some(path_str.clone()),
+                    message: format!(
+                        "未找到 NousCuaHelper.app（预期路径：{}），请先安装或运行 `nous doctor --sync`。",
+                        path_str
+                    ),
+                });
+            }
+
+            let status = std::process::Command::new("/usr/bin/open")
+                .args([
+                    "-g",
+                    "-n",
+                    "-a",
+                    &path_str,
+                    "--args",
+                    "--request-permission",
+                    &kind_owned,
+                ])
+                .status()
+                .map_err(|e| format!("Failed to launch NousCuaHelper.app: {}", e))?;
+
+            if status.success() {
+                Ok(MacOsCuaActionResult {
+                    ok: true,
+                    supported: true,
+                    helper_path: Some(path_str),
+                    message: "已通过 NousCuaHelper 触发系统权限注册与授权提示".to_string(),
+                })
+            } else {
+                Ok(MacOsCuaActionResult {
+                    ok: false,
+                    supported: true,
+                    helper_path: Some(path_str),
+                    message: format!(
+                        "触发 NousCuaHelper 权限申请失败（exit={:?}）",
+                        status.code()
+                    ),
+                })
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = normalized;
+        Ok(MacOsCuaActionResult {
+            ok: false,
+            supported: false,
+            helper_path: None,
+            message: "macOS Desktop CUA permission prompt is only available on macOS.".to_string(),
+        })
+    }
+}
+
+#[tauri::command]
+async fn reveal_cua_helper_in_finder() -> Result<MacOsCuaActionResult, String> {
+    #[cfg(target_os = "macos")]
+    {
+        return tauri::async_runtime::spawn_blocking(move || {
+            let (bundle_path, exists) = resolve_macos_cua_helper_bundle_path();
+            let path_str = bundle_path.to_string_lossy().into_owned();
+            if exists {
+                let status = std::process::Command::new("/usr/bin/open")
+                    .args(["-R", &path_str])
+                    .status()
+                    .map_err(|e| format!("Failed to reveal NousCuaHelper.app in Finder: {}", e))?;
+                return Ok(MacOsCuaActionResult {
+                    ok: status.success(),
+                    supported: true,
+                    helper_path: Some(path_str),
+                    message: if status.success() {
+                        "已在 Finder 中定位 NousCuaHelper.app".to_string()
+                    } else {
+                        format!("打开 Finder 失败（exit={:?}）", status.code())
+                    },
+                });
+            }
+
+            if let Some(parent) = bundle_path.parent() {
+                if parent.exists() {
+                    let parent_str = parent.to_string_lossy().into_owned();
+                    let status = std::process::Command::new("/usr/bin/open")
+                        .arg(&parent_str)
+                        .status()
+                        .map_err(|e| format!("Failed to open tools directory in Finder: {}", e))?;
+                    return Ok(MacOsCuaActionResult {
+                        ok: status.success(),
+                        supported: true,
+                        helper_path: Some(path_str),
+                        message: format!(
+                            "尚未找到 NousCuaHelper.app，已在 Finder 中打开上级目录：{}",
+                            parent_str
+                        ),
+                    });
+                }
+            }
+
+            Ok(MacOsCuaActionResult {
+                ok: false,
+                supported: true,
+                helper_path: Some(path_str.clone()),
+                message: format!(
+                    "未找到 NousCuaHelper.app 及上级目录（{}），请先安装或运行 `nous doctor --sync`。",
+                    path_str
+                ),
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(MacOsCuaActionResult {
+            ok: false,
+            supported: false,
+            helper_path: None,
+            message: "Reveal in Finder is only available on macOS.".to_string(),
+        })
+    }
+}
+
 fn switch_profile(app: &AppHandle, profile: &str) {
     let hub_url =
         resolve_profile_hub_url_in(resolve_profiles_root_dir().as_deref(), profile, false);
@@ -2175,7 +2434,10 @@ pub fn run() {
             install_update,
             relaunch_desktop_app,
             read_clipboard_text,
-            write_clipboard_text
+            write_clipboard_text,
+            open_macos_privacy_pane,
+            trigger_macos_cua_permission_prompt,
+            reveal_cua_helper_in_finder
         ])
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
@@ -2876,9 +3138,18 @@ mod tests {
         // Outer top-left corner (0, 0) must stay transparent (rounded squircle)
         assert_eq!(online[3], 0);
 
-        // Left vertical stem of branded white 'N' monogram at (9, 15) must be bright opaque white
-        let stem_idx = (15 * TRAY_ICON_SIZE as usize + 9) * 4;
-        assert_eq!(&online[stem_idx..stem_idx + 4], &[248, 250, 252, 255]);
+        // Center of Prism Facet inner diamond at (15, 14) must be bright opaque crystal white-blue
+        let inner_idx = (14 * TRAY_ICON_SIZE as usize + 15) * 4;
+        assert!(online[inner_idx] >= 220);
+        assert!(online[inner_idx + 1] >= 230);
+        assert!(online[inner_idx + 2] >= 245);
+        assert_eq!(online[inner_idx + 3], 255);
+
+        // Top cyan facet at (15, 8) must have crisp cyan-blue tint (B > R, G > R)
+        let top_idx = (8 * TRAY_ICON_SIZE as usize + 15) * 4;
+        assert_eq!(online[top_idx + 3], 255);
+        assert!(online[top_idx + 2] > online[top_idx]);
+        assert!(online[top_idx + 1] > online[top_idx]);
 
         // Status indicator dot center at (25, 25) must show distinct emerald/amber/crimson colors
         let dot_idx = (25 * TRAY_ICON_SIZE as usize + 25) * 4;
@@ -3245,5 +3516,45 @@ mod tests {
     #[test]
     fn quit_guard_watchdog_timeout_is_1500ms() {
         assert_eq!(QUIT_ACK_TIMEOUT_MS, 1_500);
+    }
+
+    #[test]
+    fn macos_privacy_pane_url_and_helper_path_resolution() {
+        assert_eq!(
+            macos_privacy_pane_url("accessibility").unwrap(),
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        );
+        assert_eq!(
+            macos_privacy_pane_url("screen_recording").unwrap(),
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        );
+        assert!(macos_privacy_pane_url("invalid_pane").is_err());
+
+        let home = Path::new("/Users/example");
+        let (bundled, bundled_exists) = resolve_macos_cua_helper_bundle_path_in(Some(home), |p| {
+            p == Path::new("/Applications/Nous.app/Contents/Helpers/NousCuaHelper.app")
+        });
+        assert_eq!(
+            bundled,
+            PathBuf::from("/Applications/Nous.app/Contents/Helpers/NousCuaHelper.app")
+        );
+        assert!(bundled_exists);
+
+        let (user_path, user_exists) = resolve_macos_cua_helper_bundle_path_in(Some(home), |p| {
+            p == Path::new("/Users/example/.nous/tools/NousCuaHelper.app")
+        });
+        assert_eq!(
+            user_path,
+            PathBuf::from("/Users/example/.nous/tools/NousCuaHelper.app")
+        );
+        assert!(user_exists);
+
+        let (missing_path, missing_exists) =
+            resolve_macos_cua_helper_bundle_path_in(Some(home), |_| false);
+        assert_eq!(
+            missing_path,
+            PathBuf::from("/Users/example/.nous/tools/NousCuaHelper.app")
+        );
+        assert!(!missing_exists);
     }
 }
