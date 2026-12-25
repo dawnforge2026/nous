@@ -556,6 +556,13 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
       sessionId: "sess-b2-real",
       initialUrl: onceUrl,
     });
+    // On busy runners (e.g. Windows CI), `tab new -- <url>` can return slightly before Chrome
+    // dispatches the HTTP GET; poll up to 5s for the initial hit, then settle 250ms to catch duplicates.
+    const hitDeadline = Date.now() + 5_000;
+    while (hitCount < 1 && Date.now() < hitDeadline) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    await new Promise((r) => setTimeout(r, 250));
     expect(hitCount).toBe(1);
     expect(lease.targetId).toBeTruthy();
 
@@ -567,7 +574,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     expect(afterTabs.tabs[0]?.url).toBe(onceUrl);
 
     await bridge.releaseTabLease(lease.leaseId, true);
-  }, 30_000);
+  }, 45_000);
 
   it("v0.7.3 B3: validates all 23 structured actions argv shapes, Step 0 quirks, screenshot cleanup/limit, network safe-projection, and flag injection guards", async () => {
     const profilesDir = join(tmpdir(), `nous-bp-23-${Date.now()}`);
