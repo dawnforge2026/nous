@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, posix as pathPosix, resolve, win32 as pathWin32 } from "node:path";
@@ -425,11 +426,39 @@ interface ActiveDaemon {
   stderrTail: string;
 }
 
+const MAX_POSIX_SOCKET_PATH_BYTES = 96;
+const MAX_ERROR_STDERR_BYTES = 512;
+
 /**
  * Returns the isolated per-profile Unix socket path under `<profileRootDir>/run/desktop-cua.sock`.
+ * On POSIX (where macOS `sockaddr_un.sun_path` is strictly capped at 104 bytes), falls back to a
+ * short deterministic per-profile path `/tmp/nous-cua-<sha256_12>/cua.sock` whenever the
+ * candidate exceeds 96 UTF-8 bytes, preserving strict `work`/`home` profile isolation.
  */
-export function resolveProfileDesktopCuaSocketPath(profileRootDir: string): string {
-  return resolve(profileRootDir, "run", "desktop-cua.sock");
+export function resolveProfileDesktopCuaSocketPath(
+  profileRootDir: string,
+  opts: { platform?: NodeJS.Platform } = {},
+): string {
+  const platform = opts.platform ?? process.platform;
+  const normalizedRoot = resolve(profileRootDir);
+  const candidate = resolve(normalizedRoot, "run", "desktop-cua.sock");
+  if (platform !== "win32" && Buffer.byteLength(candidate, "utf8") > MAX_POSIX_SOCKET_PATH_BYTES) {
+    const digest = createHash("sha256").update(normalizedRoot).digest("hex").slice(0, 12);
+    return pathPosix.join("/tmp", `nous-cua-${digest}`, "cua.sock");
+  }
+  return candidate;
+}
+
+function formatStderrDiagnostic(rawStderr: string, sensitiveToken?: string): string {
+  const trimmed = rawStderr.trim();
+  if (!trimmed) return "";
+  const buf = Buffer.from(trimmed, "utf8");
+  const tail =
+    buf.length > MAX_ERROR_STDERR_BYTES
+      ? buf.subarray(buf.length - MAX_ERROR_STDERR_BYTES).toString("utf8")
+      : trimmed;
+  const sanitized = scrubSensitiveString(tail, sensitiveToken).trim();
+  return sanitized ? ` (stderr: ${sanitized})` : "";
 }
 
 function isExistingFile(candidate: string): boolean {
@@ -1864,12 +1893,12 @@ export class DesktopCuaBridge {
     };
 
     child.once("error", (err) => {
-      onExit(`Desktop CUA helper process error: ${err.message}`);
+      onExit(
+        `Desktop CUA helper process error: ${err.message}${formatStderrDiagnostic(daemon.stderrTail)}`,
+      );
     });
     child.once("close", (code, signal) => {
-      const suffix = daemon.stderrTail.trim()
-        ? ` (${redactBrowserText(daemon.stderrTail.trim().slice(-300))})`
-        : "";
+      const suffix = formatStderrDiagnostic(daemon.stderrTail);
       onExit(
         `Desktop CUA helper exited (code=${code ?? "null"}, signal=${signal ?? "null"})${suffix}`,
       );
@@ -1889,17 +1918,34 @@ export class DesktopCuaBridge {
     mkdirSync(socketDir, { recursive: true, mode: 0o700 });
     if (process.platform !== "win32") {
       try {
+        const dirStat = lstatSync(socketDir);
+        if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+          throw new DesktopCuaError(
+            "PERMISSION_DENIED",
+            `Desktop CUA socket directory "${socketDir}" is not a regular directory`,
+          );
+        }
+        if (typeof process.getuid === "function" && dirStat.uid !== process.getuid()) {
+          throw new DesktopCuaError(
+            "PERMISSION_DENIED",
+            `Desktop CUA socket directory "${socketDir}" is not owned by the current user`,
+          );
+        }
         chmodSync(socketDir, 0o700);
-      } catch {
-        // ignore if non-owner directory
+      } catch (err) {
+        if (err instanceof DesktopCuaError) throw err;
+        // ignore if non-owner check/chmod not supported
       }
     }
 
     let child: ChildProcess | null = null;
     let childClosed = false;
+    let childExitCode: number | null = null;
+    let childExitSignal: NodeJS.Signals | null = null;
     let resolveChildClose: () => void = () => {};
     let childClosePromise: Promise<void> = Promise.resolve();
-    let stderrTail = "";
+    const stderrState = { tail: "" };
+    let activeDaemonRef: ActiveDaemon | null = null;
 
     const tryConnectOnce = (): Promise<Socket> =>
       new Promise<Socket>((resolveSocket, rejectSocket) => {
@@ -1961,17 +2007,27 @@ export class DesktopCuaBridge {
       });
       child.stderr?.setEncoding("utf8");
       child.stderr?.on("data", (chunk: string) => {
-        const combined = stderrTail + chunk;
-        stderrTail =
+        const combined = stderrState.tail + chunk;
+        stderrState.tail =
           combined.length > MAX_STDERR_TAIL_CHARS
             ? combined.slice(combined.length - MAX_STDERR_TAIL_CHARS)
             : combined;
+        if (activeDaemonRef) {
+          activeDaemonRef.stderrTail = stderrState.tail;
+        }
       });
-      child.once("error", () => {
+      child.once("error", (err) => {
+        const combined = stderrState.tail + `\n${err.message}`;
+        stderrState.tail =
+          combined.length > MAX_STDERR_TAIL_CHARS
+            ? combined.slice(combined.length - MAX_STDERR_TAIL_CHARS)
+            : combined;
         childClosed = true;
         resolveChildClose();
       });
-      child.once("close", () => {
+      child.once("close", (code, signal) => {
+        childExitCode = code;
+        childExitSignal = signal;
         childClosed = true;
         resolveChildClose();
       });
@@ -1991,10 +2047,11 @@ export class DesktopCuaBridge {
           await killProcessTree(child.pid, 1000);
           await childClosePromise;
         }
-        throw new DesktopCuaError(
-          "HELPER_UNAVAILABLE",
-          `Timed out waiting for Desktop CUA helper socket at "${socketPath}"`,
-        );
+        const suffix = formatStderrDiagnostic(stderrState.tail, spec.socketToken);
+        const message = childClosed
+          ? `Desktop CUA socket helper exited (code=${childExitCode ?? "null"}, signal=${childExitSignal ?? "null"})${suffix}`
+          : `Timed out waiting for Desktop CUA helper socket at "${socketPath}"${suffix}`;
+        throw new DesktopCuaError("HELPER_UNAVAILABLE", message);
       }
     }
 
@@ -2035,8 +2092,9 @@ export class DesktopCuaBridge {
       closed: false,
       intentionalShutdown: false,
       lineBuffer: "",
-      stderrTail,
+      stderrTail: stderrState.tail,
     };
+    activeDaemonRef = daemon;
 
     let closeNotified = false;
     const notifyClosed = (reason: string): void => {
@@ -2062,17 +2120,22 @@ export class DesktopCuaBridge {
       this.handleNdjsonChunk(daemon, chunk);
     });
     socket.once("error", (err) => {
-      notifyClosed(`Desktop CUA socket error: ${err.message}`);
+      notifyClosed(
+        `Desktop CUA socket error: ${err.message}${formatStderrDiagnostic(daemon.stderrTail, spec.socketToken)}`,
+      );
     });
     socket.once("close", () => {
-      notifyClosed("Desktop CUA helper socket closed");
+      notifyClosed(
+        `Desktop CUA helper socket closed${formatStderrDiagnostic(daemon.stderrTail, spec.socketToken)}`,
+      );
     });
 
     if (child) {
       child.once("close", (code, signal) => {
         socket.destroy();
+        const suffix = formatStderrDiagnostic(daemon.stderrTail, spec.socketToken);
         notifyClosed(
-          `Desktop CUA socket helper exited (code=${code ?? "null"}, signal=${signal ?? "null"})`,
+          `Desktop CUA socket helper exited (code=${code ?? "null"}, signal=${signal ?? "null"})${suffix}`,
         );
       });
     }

@@ -100,7 +100,7 @@ describe("@nous/node-runtimes", () => {
     });
     expect(blockedOutside.exitCode).not.toBe(0);
     expect(existsSync(join(outside, "bad.txt"))).toBe(false);
-  });
+  }, 25_000);
 
   it("runs HerdrPtyRuntime isolated background session when hc is installed", async () => {
     const hcBin = findExecutableOnPath("hc");

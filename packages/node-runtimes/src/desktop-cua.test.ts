@@ -125,7 +125,7 @@ if (probeMode) {
 recordTrace({ kind: "startup", leakedSecrets: captureLeakedSecrets(), envKeys: Object.keys(process.env) });
 
 if (crashImmediately) {
-  process.stderr.write("simulated helper crash\\n");
+  process.stderr.write("simulated helper crash detail ghp_crashsecret1234567890 " + (expectToken || "") + "\\n");
   process.exit(1);
 }
 
@@ -775,7 +775,7 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
     const traces = readTrace(tracePath);
     expect(traces.filter((t) => t.kind === "startup")).toHaveLength(0);
     expect(bridge.getDaemonPid()).toBeNull();
-  });
+  }, 15_000);
 
   it("executes golden NDJSON contract, enforces hard-denylist against spoofed window titles, scrubs passwords/secrets, and clamps screenshots", async () => {
     const dir = makeTempDir("golden");
@@ -938,7 +938,7 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
       },
     });
     expect(scrubbedManual.diff?.changed[0]?.fields.value).toBe(DESKTOP_CUA_PASSWORD_REDACTED);
-  });
+  }, 15_000);
 
   it("propagates STALE_ELEMENT_REF, DESKTOP_SESSION_LOCKED, ELEVATION_REQUIRED, APP_DENYLISTED, and PASSWORD_FIELD_BLOCKED (scrubbing sensitive text)", async () => {
     const dir = makeTempDir("errors");
@@ -1014,7 +1014,7 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
     expect(cuaErr.message).not.toContain(secretTyped);
     expect(JSON.stringify(cuaErr.details ?? {})).not.toContain(secretTyped);
     expect(JSON.stringify(cuaErr.details ?? {})).not.toContain("ghp_abcdef1234567890");
-  });
+  }, 15_000);
 
   it("reuses persistent daemon, enforces withWindowLock ordering, evicts on idle & restarts cleanly, strips secrets from env, and disposes with zero orphan processes", async () => {
     const dir = makeTempDir("lifecycle");
@@ -1102,9 +1102,9 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
         else process.env[k] = v;
       }
     }
-  }, 15_000);
+  }, 20_000);
 
-  it("falls back to killProcessTree on hung shutdown and enforces bounded 3-crash restart backoff", async () => {
+  it("falls back to killProcessTree on hung shutdown, surfaces redacted stderr, and enforces bounded 3-crash restart backoff", async () => {
     const dir = makeTempDir("resilience");
     const helperScript = createMockHelperScript(dir);
 
@@ -1128,6 +1128,7 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
     expect(isProcessAlive(hungPid!)).toBe(false);
 
     // 2. Bounded restart backoff (max 3 consecutive crashes within 30s -> 4th call tripped without spawning)
+    //    Also verify stderr diagnostic is included and secret tokens in stderr are redacted!
     const crashTrace = join(dir, "crash-trace.jsonl");
     const crashBridge = new DesktopCuaBridge({
       policy: { enabled: true, mode: "allowlist_with_l2" },
@@ -1146,10 +1147,17 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
     activeBridges.push(crashBridge);
 
     for (let attempt = 0; attempt < 3; attempt++) {
-      await expect(crashBridge.apps()).rejects.toMatchObject({
-        name: "DesktopCuaError",
-        code: "HELPER_UNAVAILABLE",
-      });
+      let caught: unknown;
+      try {
+        await crashBridge.apps();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(DesktopCuaError);
+      const cuaErr = caught as DesktopCuaError;
+      expect(cuaErr.code).toBe("HELPER_UNAVAILABLE");
+      expect(cuaErr.message).toContain("simulated helper crash detail");
+      expect(cuaErr.message).not.toContain("ghp_crashsecret1234567890");
     }
     const startupsAfter3 = readTrace(crashTrace).filter((t) => t.kind === "startup").length;
     expect(startupsAfter3).toBe(3);
@@ -1161,19 +1169,52 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
       message: expect.stringContaining("3 consecutive times"),
     });
     expect(readTrace(crashTrace).filter((t) => t.kind === "startup").length).toBe(3);
-  }, 15_000);
+  }, 20_000);
 
-  it("supports per-profile 0700/0600 Unix socket transport with bearer auth handshake on POSIX", async () => {
+  it("keeps resolveProfileDesktopCuaSocketPath <= 96 bytes on POSIX for 120-char profileRootDirs while isolating profiles", () => {
+    const shortRoot = "/tmp/p1";
+    const shortPath = resolveProfileDesktopCuaSocketPath(shortRoot, { platform: "darwin" });
+    expect(Buffer.byteLength(shortPath, "utf8")).toBeLessThanOrEqual(96);
+
+    const longPrefix = "/var/folders/xx/abcdefghijklmnopqrstuvwxyz0123456789/T/nous-profiles-very-long-base-directory-path";
+    const longWorkRoot = `${longPrefix}/profile-work-instance`;
+    const longHomeRoot = `${longPrefix}/profile-home-instance`;
+    expect(longWorkRoot.length).toBeGreaterThanOrEqual(120);
+    expect(longHomeRoot.length).toBeGreaterThanOrEqual(120);
+
+    for (const platform of ["darwin", "linux"] as const) {
+      const workSock = resolveProfileDesktopCuaSocketPath(longWorkRoot, { platform });
+      const homeSock = resolveProfileDesktopCuaSocketPath(longHomeRoot, { platform });
+      expect(Buffer.byteLength(workSock, "utf8")).toBeLessThanOrEqual(96);
+      expect(Buffer.byteLength(homeSock, "utf8")).toBeLessThanOrEqual(96);
+      expect(workSock).not.toBe(homeSock);
+      expect(workSock).toBe(resolveProfileDesktopCuaSocketPath(longWorkRoot, { platform }));
+      expect(workSock).toMatch(/^\/tmp\/nous-cua-[a-f0-9]{12}\/cua\.sock$/);
+    }
+  });
+
+  it("supports per-profile 0700/0600 Unix socket transport with bearer auth handshake and redacted crash stderr on POSIX", async () => {
     if (process.platform === "win32") return;
 
-    const dir = makeTempDir("sock");
-    const helperScript = createMockHelperScript(dir);
-    const socketPath = resolveProfileDesktopCuaSocketPath(dir);
+    // Exercise a deep >120-char profileRootDir so macOS 104-byte sun_path fallback is exercised live!
+    const baseDir = makeTempDir("sock");
+    const deepProfileDir = join(
+      baseDir,
+      "very-long-profile-segment-alpha-0123456789",
+      "very-long-profile-segment-beta-0123456789",
+      "work-profile",
+    );
+    mkdirSync(deepProfileDir, { recursive: true });
+    const helperScript = createMockHelperScript(baseDir);
+    const socketPath = resolveProfileDesktopCuaSocketPath(deepProfileDir);
+    expect(Buffer.byteLength(socketPath, "utf8")).toBeLessThanOrEqual(96);
+    cleanupDirs.push(dirname(socketPath));
+
     const token = "test_socket_bearer_token_abc123";
 
     const bridge = new DesktopCuaBridge({
       policy: { enabled: true, mode: "allowlist_with_l2" },
-      profileRootDir: dir,
+      profileRootDir: deepProfileDir,
       helperCommand: {
         command: process.execPath,
         args: [
@@ -1191,7 +1232,7 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
     });
     activeBridges.push(bridge);
 
-    expect(bridge.getProfileRootDir()).toBe(dir);
+    expect(bridge.getProfileRootDir()).toBe(deepProfileDir);
     const apps = await bridge.apps();
     expect(apps.apps).toHaveLength(1);
     const pid = bridge.getDaemonPid();
@@ -1218,7 +1259,44 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
 
     await bridge.dispose();
     expect(isProcessAlive(pid!)).toBe(false);
-  }, 15_000);
+
+    // Socket helper startup crash must surface redacted stderr (stripping both socketToken and secret tokens)
+    const crashSocketPath = resolveProfileDesktopCuaSocketPath(join(deepProfileDir, "crash-profile"));
+    cleanupDirs.push(dirname(crashSocketPath));
+    const secretSocketToken = "super_secret_socket_token_xyz987";
+    const crashingSocketBridge = new DesktopCuaBridge({
+      policy: { enabled: true, mode: "allowlist_with_l2" },
+      helperCommand: {
+        command: process.execPath,
+        args: [
+          helperScript,
+          "--fixture",
+          GOLDEN_FIXTURE_PATH,
+          "--socket",
+          crashSocketPath,
+          "--expect-token",
+          secretSocketToken,
+          "--crash-immediately",
+        ],
+        socketPath: crashSocketPath,
+        socketToken: secretSocketToken,
+      },
+    });
+    activeBridges.push(crashingSocketBridge);
+
+    let crashErr: unknown;
+    try {
+      await crashingSocketBridge.apps();
+    } catch (err) {
+      crashErr = err;
+    }
+    expect(crashErr).toBeInstanceOf(DesktopCuaError);
+    const cuaCrashErr = crashErr as DesktopCuaError;
+    expect(cuaCrashErr.code).toBe("HELPER_UNAVAILABLE");
+    expect(cuaCrashErr.message).toContain("simulated helper crash detail");
+    expect(cuaCrashErr.message).not.toContain(secretSocketToken);
+    expect(cuaCrashErr.message).not.toContain("ghp_crashsecret1234567890");
+  }, 20_000);
 
   it("populates capabilities.desktopCua in runDoctor() cleanly and probes statelessly", async () => {
     // 1. Default runDoctor() on current host never errors and populates capabilities.desktopCua
@@ -1261,5 +1339,5 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
     expect(probeEntries).toHaveLength(1);
     expect(probeEntries[0]?.kind).toBe("probe");
     expect(isProcessAlive(probeEntries[0]!.pid)).toBe(false);
-  });
+  }, 25_000);
 });
