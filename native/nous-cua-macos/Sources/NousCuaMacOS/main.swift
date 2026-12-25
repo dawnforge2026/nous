@@ -101,47 +101,51 @@ private func runStdioLoop(driver: DesktopCuaDriver) -> Int32 {
     }
 }
 
-let cli = parseCliArguments(CommandLine.arguments)
+private func runMain() -> Int32 {
+    let cli = parseCliArguments(CommandLine.arguments)
 
-// 1. `--version`: zero GUI initialization, instant JSON output.
-if cli.showVersion {
-    writeJsonLine(VersionInfo())
-    exit(0)
-}
-
-let driver = MacOSDriver()
-
-// 2. `--probe`: stateless capability probe, zero GUI prompt dialogs, exits 0 immediately.
-if cli.probe {
-    do {
-        let caps = try driver.capabilities(params: CapabilitiesParams(refresh: true))
-        writeJsonLine(caps)
-        exit(0)
-    } catch {
-        let fallback = CapabilitiesResult(
-            available: false,
-            provider: .macosAx,
-            backgroundInput: false,
-            helperVersion: desktopCuaHelperVersion,
-            responsibleProcess: Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName,
-            sessionState: .unknown,
-            permissions: DesktopCuaPermissions(accessibility: .unknown, screenRecording: .unknown),
-            unavailableReason: .helperUnavailable
-        )
-        writeJsonLine(fallback)
-        exit(0)
+    // 1. `--version`: zero GUI initialization, instant JSON output.
+    if cli.showVersion {
+        writeJsonLine(VersionInfo())
+        return 0
     }
-}
 
-// 3. `--socket <path> --token <token>`: 0600 Unix socket mode with peer UID + auth handshake.
-if let socketPath = cli.socketPath {
-    guard let token = cli.socketToken, !token.isEmpty else {
-        logStderr("--socket requires a non-empty --token argument")
-        exit(2)
+    let driver = MacOSDriver()
+
+    // 2. `--probe`: stateless capability probe, zero GUI prompt dialogs, exits 0 immediately.
+    if cli.probe {
+        do {
+            let caps = try driver.capabilities(params: CapabilitiesParams(refresh: true))
+            writeJsonLine(caps)
+            return 0
+        } catch {
+            let fallback = CapabilitiesResult(
+                available: false,
+                provider: .macosAx,
+                backgroundInput: false,
+                helperVersion: desktopCuaHelperVersion,
+                responsibleProcess: Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName,
+                sessionState: .unknown,
+                permissions: DesktopCuaPermissions(accessibility: .unknown, screenRecording: .unknown),
+                unavailableReason: .helperUnavailable
+            )
+            writeJsonLine(fallback)
+            return 0
+        }
     }
-    let server = UnixSocketServer(socketPath: socketPath, expectedToken: token, driver: driver)
-    exit(server.run())
+
+    // 3. `--socket <path> --token <token>`: 0600 Unix socket mode with peer UID + auth handshake.
+    if let socketPath = cli.socketPath {
+        guard let token = cli.socketToken, !token.isEmpty else {
+            logStderr("--socket requires a non-empty --token argument")
+            return 2
+        }
+        let server = UnixSocketServer(socketPath: socketPath, expectedToken: token, driver: driver)
+        return server.run()
+    }
+
+    // 4. Default stdio NDJSON JSON-RPC 2.0 loop.
+    return runStdioLoop(driver: driver)
 }
 
-// 4. Default stdio NDJSON JSON-RPC 2.0 loop.
-exit(runStdioLoop(driver: driver))
+exit(runMain())
