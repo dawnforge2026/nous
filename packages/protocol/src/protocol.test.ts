@@ -2891,4 +2891,27 @@ describe("@nous/protocol schemas", () => {
       expect(seenErrorCodes.has(requiredErr)).toBe(true);
     }
   });
+
+  it("defaults hub.allowInsecureDesktopCuaTransport to false and accepts explicit opt-in", () => {
+    const def = buildDefaultProfileConfig("work");
+    expect(def.hub.allowInsecureDesktopCuaTransport).toBe(false);
+
+    const parsedExplicit = NousProfileConfigSchema.parse({
+      ...def,
+      hub: {
+        ...def.hub,
+        allowInsecureDesktopCuaTransport: true,
+      },
+    });
+    expect(parsedExplicit.hub.allowInsecureDesktopCuaTransport).toBe(true);
+
+    // Omitting the field in legacy profile.json must fail-closed to false
+    const legacyHub = { ...def.hub } as Record<string, unknown>;
+    delete legacyHub.allowInsecureDesktopCuaTransport;
+    const parsedLegacy = NousProfileConfigSchema.parse({
+      ...def,
+      hub: legacyHub,
+    });
+    expect(parsedLegacy.hub.allowInsecureDesktopCuaTransport).toBe(false);
+  });
 });

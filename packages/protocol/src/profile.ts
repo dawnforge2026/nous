@@ -85,6 +85,8 @@ export const NousProfileConfigSchema = z.object({
     publicBaseUrl: z.string().url().optional(),
     /** Default OS-level sandbox wrapping for ACP turns (defaults to false; ACP CLIs manage internal sandboxes and require LLM API network access). */
     defaultUseSandbox: z.boolean().default(false),
+    /** Explicitly allow Desktop CUA (`computer.*`) RPC over non-loopback cleartext ws:// links (for trusted private LANs without TLS). Defaults to false (fail-closed). */
+    allowInsecureDesktopCuaTransport: z.boolean().default(false),
     /** Optional static external MCP servers injected into turns alongside the Hub's built-in `nous-hub` MCP server. */
     mcpServers: z.array(McpServerConfigSchema).default([]),
     webDistDir: z.string().min(1).optional(),

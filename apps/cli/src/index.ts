@@ -113,10 +113,18 @@ export interface StartHubRuntimeOptions {
   port?: number;
   publicBaseUrl?: string;
   defaultUseSandbox?: boolean;
+  allowInsecureDesktopCuaTransport?: boolean;
   dbPath?: string;
   webDistDir?: string;
   apiToken?: string;
   hmacSecret?: string;
+}
+
+function parseOptionalBooleanEnv(raw: string | undefined): boolean | undefined {
+  const norm = raw?.trim().toLowerCase();
+  if (norm === "1" || norm === "true" || norm === "yes" || norm === "on") return true;
+  if (norm === "0" || norm === "false" || norm === "no" || norm === "off") return false;
+  return undefined;
 }
 
 export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
@@ -132,22 +140,29 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     process.env.NOUS_HMAC_SECRET ??
     credentials.NOUS_HMAC_SECRET ??
     (profileCfg ? ensureProfileHmacSecret(profileCfg.paths.credentialsFile) : undefined);
-  const envSandboxRaw = process.env.NOUS_DEFAULT_USE_SANDBOX?.trim().toLowerCase();
-  const hasEnvSandbox =
-    envSandboxRaw === "1" ||
-    envSandboxRaw === "true" ||
-    envSandboxRaw === "yes" ||
-    envSandboxRaw === "on" ||
-    envSandboxRaw === "0" ||
-    envSandboxRaw === "false" ||
-    envSandboxRaw === "no" ||
-    envSandboxRaw === "off";
+  const envSandbox = parseOptionalBooleanEnv(process.env.NOUS_DEFAULT_USE_SANDBOX);
+  const envAllowInsecureCua = parseOptionalBooleanEnv(
+    process.env.NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT,
+  );
+  const allowInsecureDesktopCuaTransport =
+    opts.allowInsecureDesktopCuaTransport ??
+    envAllowInsecureCua ??
+    profileCfg?.hub.allowInsecureDesktopCuaTransport ??
+    false;
+
+  if (allowInsecureDesktopCuaTransport) {
+    console.warn(
+      "[nous hub] WARNING: allowInsecureDesktopCuaTransport is enabled; Desktop CUA (computer.*) RPCs are allowed over non-loopback cleartext ws:// links. Use only on a trusted private LAN or terminate TLS via wss://.",
+    );
+  }
 
   const hub = new HubServer({
     host: opts.host ?? profileCfg?.hub.host ?? "127.0.0.1",
     port: opts.port ?? profileCfg?.hub.port ?? 8787,
     publicBaseUrl: opts.publicBaseUrl ?? profileCfg?.hub.publicBaseUrl,
-    defaultUseSandbox: opts.defaultUseSandbox ?? (hasEnvSandbox ? undefined : profileCfg?.hub.defaultUseSandbox),
+    defaultUseSandbox:
+      opts.defaultUseSandbox ?? (envSandbox !== undefined ? undefined : profileCfg?.hub.defaultUseSandbox),
+    allowInsecureDesktopCuaTransport,
     dbPath: resolve(opts.dbPath ?? profileCfg?.paths.dbPath ?? join(homedir(), ".nous", "hub.sqlite")),
     artifactDir: profileCfg?.paths.artifactDir,
     knowledgeDir: profileCfg?.paths.knowledgeDir,
@@ -603,6 +618,10 @@ export function buildCli(): Command {
     .option("--host <host>", "Bind host")
     .option("--port <port>", "Bind port")
     .option("--public-base-url <url>", "Reachable public/LAN Hub base URL (e.g. http://192.168.1.10:8787)")
+    .option(
+      "--allow-insecure-desktop-cua-transport",
+      "Explicitly allow Desktop CUA (computer.*) RPC over non-loopback cleartext ws:// links (trusted private LAN only)",
+    )
     .option("--db <path>", "SQLite WAL database path")
     .option("--web-dist <dir>", "Optional built Web PWA dist directory to serve statically")
     .action(async (opts) => {
@@ -613,6 +632,7 @@ export function buildCli(): Command {
         host: opts.host,
         port: opts.port ? Number(opts.port) : undefined,
         publicBaseUrl: opts.publicBaseUrl,
+        allowInsecureDesktopCuaTransport: opts.allowInsecureDesktopCuaTransport ? true : undefined,
         dbPath: opts.db,
         webDistDir: opts.webDist,
         apiToken: g.token,
@@ -672,6 +692,10 @@ export function buildCli(): Command {
     .option("--host <host>", "Bind host")
     .option("--port <port>", "Bind port")
     .option("--public-base-url <url>", "Reachable public/LAN Hub base URL (e.g. http://192.168.1.10:8787)")
+    .option(
+      "--allow-insecure-desktop-cua-transport",
+      "Explicitly allow Desktop CUA (computer.*) RPC over non-loopback cleartext ws:// links (trusted private LAN only)",
+    )
     .option("--node-id <id>", "Local node id")
     .option("--db <path>", "SQLite WAL database path")
     .option("--web-dist <dir>", "Optional built Web PWA dist directory to serve statically")
@@ -683,6 +707,7 @@ export function buildCli(): Command {
         host: opts.host,
         port: opts.port ? Number(opts.port) : undefined,
         publicBaseUrl: opts.publicBaseUrl,
+        allowInsecureDesktopCuaTransport: opts.allowInsecureDesktopCuaTransport ? true : undefined,
         nodeId: opts.nodeId,
         dbPath: opts.db,
         webDistDir: opts.webDist,

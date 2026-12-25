@@ -768,4 +768,241 @@ final class NousCuaCoreTests: XCTestCase {
         XCTAssertNil(afterAuth.error)
         XCTAssertEqual(try? afterAuth.result?.decodeAs(AppsResult.self), AppsResult(apps: []))
     }
+
+    // MARK: 8. Window Enumeration Filtering & Focused Window Selection
+
+    func testWindowFilterDropsPhantomMenuBarStripsZeroAlphaAndXpcHelpers() {
+        let chromePid: Int32 = 1001
+        let finderPid: Int32 = 1002
+        let xpcCursorPid: Int32 = 2001
+        let xpcPanelPid: Int32 = 2002
+        let autoFillPid: Int32 = 2003
+        let prohibitedPid: Int32 = 2004
+        let hiddenAppPid: Int32 = 3001
+        let selfPid: Int32 = 9999
+
+        let candidates: [WindowFilterCandidate] = [
+            // Offscreen 1728x33@(0,0) menu-bar backdrop strips listed BEFORE real Chrome window.
+            WindowFilterCandidate(
+                windowId: "win_macos_1001_10",
+                ownerPid: chromePid,
+                bounds: Rect(x: 0, y: 0, width: 1728, height: 33),
+                rawTitle: "",
+                ownerName: "Google Chrome",
+                bundleId: "com.google.Chrome",
+                isOnScreen: false,
+                isAppHidden: false,
+                isMinimizedViaAX: false
+            ),
+            // Zero-alpha invisible Chrome helper window listed before real Chrome window.
+            WindowFilterCandidate(
+                windowId: "win_macos_1001_11",
+                alpha: 0.0,
+                ownerPid: chromePid,
+                bounds: Rect(x: 100, y: 100, width: 1200, height: 800),
+                rawTitle: "Invisible Chrome",
+                ownerName: "Google Chrome",
+                bundleId: "com.google.Chrome",
+                isOnScreen: true
+            ),
+            // Offscreen non-minimized internal helper window (not hidden, not minimized via AX).
+            WindowFilterCandidate(
+                windowId: "win_macos_1001_12",
+                ownerPid: chromePid,
+                bounds: Rect(x: 20, y: 80, width: 400, height: 300),
+                rawTitle: "",
+                ownerName: "Google Chrome",
+                bundleId: "com.google.Chrome",
+                isOnScreen: false,
+                isAppHidden: false,
+                isMinimizedViaAX: false
+            ),
+            // XPC CursorUIViewService 64x64 overlay.
+            WindowFilterCandidate(
+                windowId: "win_macos_2001_20",
+                ownerPid: xpcCursorPid,
+                bounds: Rect(x: 400, y: 400, width: 64, height: 64),
+                rawTitle: "",
+                ownerName: "CursorUIViewService",
+                bundleId: "com.apple.TextInputUI.xpc.CursorUIViewService",
+                executablePath: "/System/Library/Frameworks/TextInputUI.framework/Versions/A/XPCServices/CursorUIViewService.xpc/Contents/MacOS/CursorUIViewService",
+                isOnScreen: true
+            ),
+            // XPC OpenAndSavePanelService.
+            WindowFilterCandidate(
+                windowId: "win_macos_2002_21",
+                ownerPid: xpcPanelPid,
+                bounds: Rect(x: 200, y: 200, width: 800, height: 500),
+                rawTitle: "Open",
+                ownerName: "OpenAndSavePanelService",
+                bundleId: "com.apple.appkit.xpc.openAndSavePanelService",
+                isOnScreen: true
+            ),
+            // AutoFill XPC/panel overlay.
+            WindowFilterCandidate(
+                windowId: "win_macos_2003_22",
+                ownerPid: autoFillPid,
+                bounds: Rect(x: 300, y: 300, width: 220, height: 80),
+                rawTitle: "",
+                ownerName: "AutoFill",
+                bundleId: "com.apple.AutoFillPanelService",
+                isOnScreen: true
+            ),
+            // Prohibited activationPolicy background daemon.
+            WindowFilterCandidate(
+                windowId: "win_macos_2004_23",
+                ownerPid: prohibitedPid,
+                bounds: Rect(x: 0, y: 0, width: 200, height: 200),
+                rawTitle: "Agent Overlay",
+                ownerName: "BackgroundHelper",
+                bundleId: "com.example.backgroundhelper",
+                isProhibitedActivationPolicy: true,
+                isOnScreen: true
+            ),
+            // Real onscreen foreground Chrome window -> MUST receive focused: true.
+            WindowFilterCandidate(
+                windowId: "win_macos_1001_100",
+                ownerPid: chromePid,
+                bounds: Rect(x: 60, y: 60, width: 1440, height: 900),
+                rawTitle: "Nous Docs - Google Chrome",
+                ownerName: "Google Chrome",
+                bundleId: "com.google.Chrome",
+                isOnScreen: true
+            ),
+            // Genuinely minimized Chrome window -> MUST be kept with minimized: true, focused: false.
+            WindowFilterCandidate(
+                windowId: "win_macos_1001_101",
+                ownerPid: chromePid,
+                bounds: Rect(x: 100, y: 100, width: 1200, height: 800),
+                rawTitle: "Minimized Tab - Google Chrome",
+                ownerName: "Google Chrome",
+                bundleId: "com.google.Chrome",
+                isOnScreen: false,
+                isAppHidden: false,
+                isMinimizedViaAX: true
+            ),
+            // Hidden app's phantom menu-bar strip -> MUST still be dropped even when isAppHidden == true!
+            WindowFilterCandidate(
+                windowId: "win_macos_3001_30",
+                ownerPid: hiddenAppPid,
+                bounds: Rect(x: 0, y: 0, width: 1728, height: 33),
+                rawTitle: "",
+                ownerName: "Calculator",
+                bundleId: "com.apple.calculator",
+                isOnScreen: false,
+                isAppHidden: true
+            ),
+            // Hidden app's genuine user window -> MUST be kept with minimized: true.
+            WindowFilterCandidate(
+                windowId: "win_macos_3001_31",
+                ownerPid: hiddenAppPid,
+                bounds: Rect(x: 240, y: 180, width: 320, height: 420),
+                rawTitle: "Calculator",
+                ownerName: "Calculator",
+                bundleId: "com.apple.calculator",
+                isOnScreen: false,
+                isAppHidden: true
+            ),
+            // Real onscreen background Finder window -> kept with focused: false.
+            WindowFilterCandidate(
+                windowId: "win_macos_1002_200",
+                ownerPid: finderPid,
+                bounds: Rect(x: 80, y: 80, width: 900, height: 600),
+                rawTitle: "Downloads",
+                ownerName: "Finder",
+                bundleId: "com.apple.finder",
+                isOnScreen: true
+            )
+        ]
+
+        let results = WindowFilter.filterAndResolveFocus(
+            candidates: candidates,
+            selfPid: selfPid,
+            frontmostPid: chromePid,
+            focusedAXHint: nil
+        )
+
+        XCTAssertEqual(
+            results,
+            [
+                FilteredWindowResult(windowId: "win_macos_1001_100", minimized: false, focused: true),
+                FilteredWindowResult(windowId: "win_macos_1001_101", minimized: true, focused: false),
+                FilteredWindowResult(windowId: "win_macos_3001_31", minimized: true, focused: false),
+                FilteredWindowResult(windowId: "win_macos_1002_200", minimized: false, focused: false)
+            ]
+        )
+    }
+
+    func testWindowFilterPrefersAXFocusedWindowAndNeverFocusesMinimizedWindow() {
+        let chromePid: Int32 = 1001
+        let selfPid: Int32 = 9999
+
+        let candidates: [WindowFilterCandidate] = [
+            // Secondary onscreen window higher in z-order (e.g. auxiliary/floating palette)
+            WindowFilterCandidate(
+                windowId: "win_macos_1001_201",
+                ownerPid: chromePid,
+                bounds: Rect(x: 20, y: 40, width: 500, height: 400),
+                rawTitle: "DevTools",
+                ownerName: "Google Chrome",
+                bundleId: "com.google.Chrome",
+                isOnScreen: true
+            ),
+            // Primary onscreen window matched by AXFocusedWindow
+            WindowFilterCandidate(
+                windowId: "win_macos_1001_202",
+                ownerPid: chromePid,
+                bounds: Rect(x: 120, y: 80, width: 1400, height: 900),
+                rawTitle: "Dashboard - Google Chrome",
+                ownerName: "Google Chrome",
+                bundleId: "com.google.Chrome",
+                isOnScreen: true
+            )
+        ]
+
+        // 1. When AXFocusedWindow identifies the second onscreen window, it gets focused: true.
+        let withHint = WindowFilter.filterAndResolveFocus(
+            candidates: candidates,
+            selfPid: selfPid,
+            frontmostPid: chromePid,
+            focusedAXHint: FocusedAXWindowHint(
+                title: "Dashboard - Google Chrome",
+                bounds: Rect(x: 120, y: 80, width: 1400, height: 900)
+            )
+        )
+        XCTAssertEqual(
+            withHint,
+            [
+                FilteredWindowResult(windowId: "win_macos_1001_201", minimized: false, focused: false),
+                FilteredWindowResult(windowId: "win_macos_1001_202", minimized: false, focused: true)
+            ]
+        )
+
+        // 2. When frontmostPid only has minimized/hidden windows, no window is falsely marked focused: true.
+        let minimizedOnly = WindowFilter.filterAndResolveFocus(
+            candidates: [
+                WindowFilterCandidate(
+                    windowId: "win_macos_1001_301",
+                    ownerPid: chromePid,
+                    bounds: Rect(x: 120, y: 80, width: 1400, height: 900),
+                    rawTitle: "Minimized Main",
+                    ownerName: "Google Chrome",
+                    bundleId: "com.google.Chrome",
+                    isOnScreen: false,
+                    isAppHidden: false,
+                    isMinimizedViaAX: true
+                )
+            ],
+            selfPid: selfPid,
+            frontmostPid: chromePid,
+            focusedAXHint: FocusedAXWindowHint(
+                title: "Minimized Main",
+                bounds: Rect(x: 120, y: 80, width: 1400, height: 900)
+            )
+        )
+        XCTAssertEqual(
+            minimizedOnly,
+            [FilteredWindowResult(windowId: "win_macos_1001_301", minimized: true, focused: false)]
+        )
+    }
 }
