@@ -239,8 +239,38 @@ describe("Phase 3 End-to-End: Browser Takeover Real-Ack Proxy + Time Machine + N
     });
     const sess = hub.orchestrator.createSession({ botId: bot.id });
 
+    // Submit and complete 2 turns synchronously so turnCount === 2 aligns with checkpoints 1 & 2
+    const t1 = hub.orchestrator.submitTurn({
+      callerId: "e2e-p3",
+      requestId: "p3-turn-1",
+      sessionId: sess.id,
+      userPrompt: "Turn 1: write valid state",
+      cwd: repoDir,
+      useSandbox: false,
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: "Turn 1 complete" },
+    });
     writeFileSync(join(repoDir, "index.ts"), "export const state = 'turn1';\n");
     const cp1 = await captureCheckpoint({ worktreePath: repoDir, sessionId: sess.id, turnIndex: 1 });
+
+    const t2 = hub.orchestrator.submitTurn({
+      callerId: "e2e-p3",
+      requestId: "p3-turn-2",
+      sessionId: sess.id,
+      userPrompt: "Turn 2: introduce regression",
+      cwd: repoDir,
+      useSandbox: false,
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: { type: "done", finalText: "Turn 2 complete" },
+    });
     writeFileSync(join(repoDir, "index.ts"), "export const state = 'turn2-broken';\n");
     writeFileSync(join(repoDir, "extra.ts"), "export const extra = 1;\n");
     const cp2 = await captureCheckpoint({ worktreePath: repoDir, sessionId: sess.id, turnIndex: 2 });

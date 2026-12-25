@@ -5202,4 +5202,556 @@ describe("@nous/core-engine", () => {
 
     db.close();
   });
+
+  it("v0.7.3: assertCanRollback enforces SESSION_NOT_FOUND/SESSION_CLOSED/CHECKPOINT_IN_PROGRESS/INVALID_ROLLBACK_TARGET while allowing targetTurn === turnCount", () => {
+    const { db, orch, bot } = setupEngine();
+
+    const expectGuardrail = (fn: () => unknown, expectedCode: string): void => {
+      let caught: unknown;
+      try {
+        fn();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(GuardrailError);
+      expect((caught as GuardrailError).code).toBe(expectedCode);
+    };
+
+    // 1. Missing session -> SESSION_NOT_FOUND
+    expectGuardrail(() => orch.assertCanRollback("sess_missing", 0), "SESSION_NOT_FOUND");
+    expectGuardrail(
+      () => orch.prepareRollback({ sessionId: "sess_missing", targetTurn: 0, supportsNativeRollback: false }),
+      "SESSION_NOT_FOUND",
+    );
+
+    // 2. Active session with 2 turns: valid targets [0, 1, 2], invalid [-1, 1.5, NaN, 3]
+    const sess = orch.createSession({ botId: bot.id, worktreePath: "/tmp/wt-assert-rb" });
+    const t1 = orch.submitTurn({ callerId: "test", requestId: "v073-rb-t1", sessionId: sess.id, userPrompt: "Turn 1" });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: "Done 1" },
+    });
+    // Session is now in 'checkpointing' because it has worktreePath
+    expect(orch.getSession(sess.id)?.status).toBe("checkpointing");
+    expectGuardrail(() => orch.assertCanRollback(sess.id, 0), "CHECKPOINT_IN_PROGRESS");
+    expectGuardrail(
+      () => orch.prepareRollback({ sessionId: sess.id, targetTurn: 0, supportsNativeRollback: false }),
+      "CHECKPOINT_IN_PROGRESS",
+    );
+
+    // Complete checkpoint -> session returns to idle
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: {
+        type: "checkpoint",
+        turnIndex: 1,
+        refName: "refs/agentos/checkpoints/test/turn/1",
+        commitOid: "1111111aaaaaaa",
+      },
+    });
+    expect(orch.getSession(sess.id)?.status).toBe("idle");
+
+    // targetTurn === turnCount (1) and 0 are BOTH allowed
+    expect(orch.assertCanRollback(sess.id, 1).id).toBe(sess.id);
+    expect(orch.assertCanRollback(sess.id, 0).id).toBe(sess.id);
+
+    // Invalid targetTurn values rejected
+    for (const badTarget of [-1, 1.5, Number.NaN, 2, 99]) {
+      expectGuardrail(() => orch.assertCanRollback(sess.id, badTarget), "INVALID_ROLLBACK_TARGET");
+      expectGuardrail(
+        () => orch.prepareRollback({ sessionId: sess.id, targetTurn: badTarget, supportsNativeRollback: false }),
+        "INVALID_ROLLBACK_TARGET",
+      );
+    }
+
+    // 3. Closed session -> SESSION_CLOSED
+    const ws = orch.createWorkstream({ title: "Close Test Workstream" });
+    orch.bindSessionToWorkstream(sess.id, ws.id);
+    orch.archiveWorkstream(ws.id, { closeSessions: true });
+    expect(orch.getSession(sess.id)?.status).toBe("closed");
+    expectGuardrail(() => orch.assertCanRollback(sess.id, 0), "SESSION_CLOSED");
+    expectGuardrail(
+      () => orch.prepareRollback({ sessionId: sess.id, targetTurn: 0, supportsNativeRollback: false }),
+      "SESSION_CLOSED",
+    );
+
+    // 4. Rolled-over session -> SESSION_CLOSED (even if status were not closed, rolledOverTo !== null blocks it)
+    const sRoll = orch.createSession({ botId: bot.id, contextWindowTokens: 100_000 });
+    const rt1 = orch.submitTurn({ callerId: "test", requestId: "v073-ro-1", sessionId: sRoll.id, userPrompt: "Fill ctx" });
+    orch.ingestTurnEvent({
+      sessionId: sRoll.id,
+      runId: rt1.runId,
+      generation: rt1.generation,
+      event: { type: "usage", inputTokens: 90_000, cachedTokens: 0, outputTokens: 1_000, peakContextTokens: 90_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sRoll.id,
+      runId: rt1.runId,
+      generation: rt1.generation,
+      event: { type: "done", finalText: "Almost full" },
+    });
+    const rt2 = orch.submitTurn({ callerId: "test", requestId: "v073-ro-2", sessionId: sRoll.id, userPrompt: "Trigger rollover" });
+    expect(rt2.rolledOverFrom).toBe(sRoll.id);
+    expect(orch.getSession(sRoll.id)?.rolledOverTo).toBe(rt2.sessionId);
+    expectGuardrail(() => orch.assertCanRollback(sRoll.id, 0), "SESSION_CLOSED");
+
+    // Verify rolledOverTo check holds independently of status
+    db.db.prepare("UPDATE sessions SET status = 'idle' WHERE id = ?").run(sRoll.id);
+    expectGuardrail(() => orch.assertCanRollback(sRoll.id, 0), "SESSION_CLOSED");
+
+    db.close();
+  });
+
+  it("v0.7.3: getLatestCheckpointForTurn returns latest non-superseded checkpoint and ignores superseded ones after rollback", () => {
+    const { db, orch, bot } = setupEngine();
+    const sess = orch.createSession({ botId: bot.id, worktreePath: "/tmp/wt-cp-lookup" });
+
+    expect(orch.getLatestCheckpointForTurn(sess.id, 0)).toBeNull();
+    expect(orch.getLatestCheckpointForTurn(sess.id, 1)).toBeNull();
+    expect(orch.getLatestCheckpointForTurn(sess.id, -1)).toBeNull();
+
+    const t1 = orch.submitTurn({ callerId: "test", requestId: "v073-cp-1", sessionId: sess.id, userPrompt: "Turn 1" });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: "Done 1" },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: {
+        type: "checkpoint",
+        turnIndex: 1,
+        refName: "refs/agentos/checkpoints/s/turn/1-first",
+        commitOid: "aaaaaaa1111111",
+      },
+    });
+    // A second checkpoint recorded for turn 1 supersedes the first by seq DESC
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: {
+        type: "checkpoint",
+        turnIndex: 1,
+        refName: "refs/agentos/checkpoints/s/turn/1-latest",
+        commitOid: "bbbbbbb2222222",
+      },
+    });
+
+    expect(orch.getLatestCheckpointForTurn(sess.id, 1)).toEqual({
+      refName: "refs/agentos/checkpoints/s/turn/1-latest",
+      commitOid: "bbbbbbb2222222",
+    });
+
+    // Rollback to turn 0 marks turn 1's checkpoints superseded -> lookup MUST return null
+    orch.prepareRollback({
+      sessionId: sess.id,
+      targetTurn: 0,
+      supportsNativeRollback: false,
+      restoreSkippedReason: "chat_only",
+    });
+    expect(orch.getLatestCheckpointForTurn(sess.id, 1)).toBeNull();
+
+    // New turn 1 checkpoint is visible again
+    const t1b = orch.submitTurn({ callerId: "test", requestId: "v073-cp-1b", sessionId: sess.id, userPrompt: "Turn 1 retry" });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1b.runId,
+      generation: t1b.generation,
+      event: { type: "done", finalText: "Done 1b" },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1b.runId,
+      generation: t1b.generation,
+      event: {
+        type: "checkpoint",
+        turnIndex: 1,
+        refName: "refs/agentos/checkpoints/s/turn/1-branch2",
+        commitOid: "ccccccc3333333",
+      },
+    });
+    expect(orch.getLatestCheckpointForTurn(sess.id, 1)).toEqual({
+      refName: "refs/agentos/checkpoints/s/turn/1-branch2",
+      commitOid: "ccccccc3333333",
+    });
+
+    db.close();
+  });
+
+  it("v0.7.3: prepareRollback cancels active/stalled/interrupted jobs, retires turn/approval/checkpoint outbox, enqueues control node.cancel, restores step_count, and omits implicit HEAD refName", () => {
+    const { db, orch, bot } = setupEngine();
+    const sess = orch.createSession({ botId: bot.id });
+
+    // Turn 1: 2 tool_call events -> stepCount = 2
+    const t1 = orch.submitTurn({ callerId: "test", requestId: "v073-pr-t1", sessionId: sess.id, userPrompt: "Turn 1" });
+    for (const eff of orch.claimPendingOutbox("turn", 10)) {
+      orch.markOutboxDone(eff.id);
+    }
+    for (let i = 1; i <= 2; i++) {
+      orch.ingestTurnEvent({
+        sessionId: sess.id,
+        runId: t1.runId,
+        generation: t1.generation,
+        event: { type: "tool_start", callId: `c1-${i}`, name: "shell", input: { cmd: `echo ${i}` } },
+      });
+    }
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: "Turn 1 done" },
+    });
+    expect(orch.getSession(sess.id)?.stepCount).toBe(2);
+
+    // Turn 2: 3 tool_call events + waiting_approval (active run!) + pending approval_resolve & git.checkpoint outbox effects
+    const t2 = orch.submitTurn({ callerId: "test", requestId: "v073-pr-t2", sessionId: sess.id, userPrompt: "Turn 2" });
+    for (let i = 1; i <= 3; i++) {
+      orch.ingestTurnEvent({
+        sessionId: sess.id,
+        runId: t2.runId,
+        generation: t2.generation,
+        event: { type: "tool_start", callId: `c2-${i}`, name: "shell", input: { cmd: `echo ${i}` } },
+      });
+    }
+    expect(orch.getSession(sess.id)?.stepCount).toBe(5);
+
+    // Move turn 2 job into waiting_approval, plus seed stalled & interrupted_unknown jobs and pending/inflight outbox effects
+    orch.recordApprovalRequest({
+      approvalId: "apr-rb-1",
+      sessionId: sess.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      source: "acp_permission_request",
+      level: "L2",
+      toolName: "shell",
+      summary: "Run command",
+      commandPreview: "echo hi",
+      createdAt: Date.now(),
+    });
+    expect(orch.listPendingApprovals()).toHaveLength(1);
+    const now = Date.now();
+    db.db
+      .prepare(
+        `INSERT INTO jobs (id, session_id, run_id, node_id, generation, state, created_at, last_activity_at)
+         VALUES (?, ?, ?, ?, ?, 'stalled', ?, ?)`,
+      )
+      .run("job_stalled_1", sess.id, "run_stalled_1", "node-1", t2.generation, now, now);
+    db.db
+      .prepare(
+        `INSERT INTO jobs (id, session_id, run_id, node_id, generation, state, created_at, last_activity_at)
+         VALUES (?, ?, ?, ?, ?, 'interrupted_unknown', ?, ?)`,
+      )
+      .run("job_interrupted_1", sess.id, "run_interrupted_1", "node-1", t2.generation, now, now);
+
+    // Claim turn 2's node.run_turn first so it is inflight before seeding an inflight git.checkpoint
+    const claimedRunTurns = orch.claimPendingOutbox("turn", 10);
+    const turn2RunEffect = claimedRunTurns.find((e) => e.runId === t2.runId);
+    expect(turn2RunEffect).toBeDefined();
+
+    // Seed pending/inflight policy.approval_resolve and git.checkpoint effects
+    db.db
+      .prepare(
+        `INSERT INTO outbox_effects (id, lane, session_id, run_id, generation, effect_type, target, payload_json, status, created_at, updated_at)
+         VALUES (?, 'control', ?, ?, ?, 'policy.approval_resolve', ?, ?, 'pending', ?, ?)`,
+      )
+      .run("eff_apr_1", sess.id, t2.runId, t2.generation, "node-1", "{}", now, now);
+    db.db
+      .prepare(
+        `INSERT INTO outbox_effects (id, lane, session_id, run_id, generation, effect_type, target, payload_json, status, created_at, updated_at)
+         VALUES (?, 'checkpoint', ?, ?, ?, 'git.checkpoint', ?, ?, 'inflight', ?, ?)`,
+      )
+      .run("eff_cp_1", sess.id, t2.runId, t2.generation, "node-1", "{}", now, now);
+
+    // Roll back to Turn 1 (without refName, with restoreSkippedReason: "no_worktree")
+    const rb1 = orch.prepareRollback({
+      sessionId: sess.id,
+      targetTurn: 1,
+      supportsNativeRollback: false,
+      restoreSkippedReason: "no_worktree",
+    });
+
+    expect(rb1.turnCount).toBe(1);
+    expect(rb1.stepCount).toBe(2);
+    expect(rb1.status).toBe("idle");
+    expect(rb1.generation).toBe(t2.generation + 1);
+    expect(orch.listPendingApprovals()).toHaveLength(0);
+
+    // All 3 jobs (waiting_approval, stalled, interrupted_unknown) MUST be cancelled
+    const jobStates = db.db
+      .prepare("SELECT id, state FROM jobs WHERE session_id = ? AND id IN (?, 'job_stalled_1', 'job_interrupted_1')")
+      .all(sess.id, t2.jobId) as Array<{ id: string; state: string }>;
+    expect(jobStates).toHaveLength(3);
+    for (const j of jobStates) {
+      expect(j.state).toBe("cancelled");
+    }
+
+    // All 3 outbox effects (node.run_turn inflight, policy.approval_resolve pending, git.checkpoint inflight) MUST be retired
+    const effectStatuses = db.db
+      .prepare("SELECT id, status FROM outbox_effects WHERE id IN (?, 'eff_apr_1', 'eff_cp_1')")
+      .all(turn2RunEffect!.id) as Array<{ id: string; status: string }>;
+    expect(effectStatuses).toHaveLength(3);
+    for (const e of effectStatuses) {
+      expect(e.status).toBe("retired");
+    }
+
+    // Control-lane node.cancel effect MUST be enqueued in same tx with exact cancelSessionTree payload schema
+    const controlCancels = orch.claimPendingOutbox("control", 10).filter((e) => e.effectType === "node.cancel");
+    expect(controlCancels).toHaveLength(1);
+    expect(controlCancels[0]?.sessionId).toBe(sess.id);
+    expect(controlCancels[0]?.target).toBe(sess.nodeId);
+    expect(controlCancels[0]?.generation).toBe(rb1.generation);
+    expect(controlCancels[0]?.payload).toEqual({
+      sessionId: sess.id,
+      newGeneration: rb1.generation,
+      reason: "rollback",
+    });
+
+    // Durable rollback event has restoreSkippedReason and NO refName
+    const rb1Events = orch.listSessionEvents(sess.id).filter((e) => e.kind === "rollback");
+    expect(rb1Events).toHaveLength(1);
+    const rb1Payload = rb1Events[0]?.payload as Record<string, unknown>;
+    expect(rb1Payload.restoreSkippedReason).toBe("no_worktree");
+    expect("refName" in rb1Payload).toBe(false);
+
+    // Now roll back idle session to Turn 0 (without refName, with restoreSkippedReason: "chat_only"):
+    // - stepCount becomes 0
+    // - NO node.cancel enqueued because session had no active run
+    // - rollback event MUST NOT fabricate refName: "HEAD"
+    const rb0 = orch.prepareRollback({
+      sessionId: sess.id,
+      targetTurn: 0,
+      supportsNativeRollback: false,
+      restoreSkippedReason: "chat_only",
+    });
+    expect(rb0.turnCount).toBe(0);
+    expect(rb0.stepCount).toBe(0);
+
+    const extraCancels = orch.claimPendingOutbox("control", 10).filter((e) => e.effectType === "node.cancel");
+    expect(extraCancels).toHaveLength(0);
+
+    const allRbEvents = orch.listSessionEvents(sess.id).filter((e) => e.kind === "rollback");
+    const rb0Payload = allRbEvents[allRbEvents.length - 1]?.payload as Record<string, unknown>;
+    expect(rb0Payload.targetTurnIndex).toBe(0);
+    expect(rb0Payload.restoreSkippedReason).toBe("chat_only");
+    expect("refName" in rb0Payload).toBe(false);
+
+    // Rolling back with explicit targetTurn === turnCount (0 -> 0) and explicit refName records refName cleanly
+    const rbSame = orch.prepareRollback({
+      sessionId: sess.id,
+      targetTurn: 0,
+      supportsNativeRollback: false,
+      refName: "HEAD",
+      restoredFiles: 1,
+    });
+    expect(rbSame.turnCount).toBe(0);
+    const latestRb = orch.listSessionEvents(sess.id).filter((e) => e.kind === "rollback").at(-1);
+    const latestPayload = latestRb?.payload as Record<string, unknown>;
+    expect(latestPayload.refName).toBe("HEAD");
+    expect(latestPayload.restoredFiles).toBe(1);
+    expect("restoreSkippedReason" in latestPayload).toBe(false);
+
+    db.close();
+  });
+
+  it("v0.7.3: markOutboxFailed strictly no-ops on retired outbox effects (never resurrects or injects OUTBOX_DISPATCH_FAILED)", () => {
+    const { db, orch, bot } = setupEngine();
+    const sess = orch.createSession({ botId: bot.id });
+
+    // Submit Turn 1 and claim its node.run_turn effect (status = 'inflight')
+    const t1 = orch.submitTurn({ callerId: "test", requestId: "v073-ret-1", sessionId: sess.id, userPrompt: "Old prompt" });
+    const claimed = orch.claimPendingOutbox("turn", 10);
+    const oldEffect = claimed.find((e) => e.runId === t1.runId);
+    expect(oldEffect).toBeDefined();
+
+    // Roll back to Turn 0 -> retires the inflight node.run_turn effect
+    orch.prepareRollback({ sessionId: sess.id, targetTurn: 0, supportsNativeRollback: false });
+    const retiredRow = db.db
+      .prepare("SELECT status FROM outbox_effects WHERE id = ?")
+      .get(oldEffect!.id) as { status: string };
+    expect(retiredRow.status).toBe("retired");
+
+    // Submit a brand-new Turn 1 immediately after rollback
+    const t1New = orch.submitTurn({
+      callerId: "test",
+      requestId: "v073-ret-2",
+      sessionId: sess.id,
+      userPrompt: "Edited prompt",
+    });
+    expect(orch.getSession(sess.id)?.status).toBe("running");
+
+    // Now the stale RPC for the retired effect fails (both retryable=true AND retryable=false)
+    const retryRes = orch.markOutboxFailed(oldEffect!.id, "transient rpc timeout", true);
+    expect(retryRes).toEqual({ deadLettered: false });
+
+    const fatalRes = orch.markOutboxFailed(oldEffect!.id, "fatal rpc abort", false);
+    expect(fatalRes).toEqual({ deadLettered: false });
+
+    // Retired effect MUST remain 'retired' (never resurrected to 'pending' or changed to 'dead')
+    const afterRow = db.db
+      .prepare("SELECT status, last_error FROM outbox_effects WHERE id = ?")
+      .get(oldEffect!.id) as { status: string; last_error: string | null };
+    expect(afterRow.status).toBe("retired");
+    expect(afterRow.last_error).toBe("rollback");
+
+    // Active new Turn 1 session & job MUST remain untouched, with ZERO OUTBOX_DISPATCH_FAILED events
+    expect(orch.getSession(sess.id)?.status).toBe("running");
+    const newJob = db.db.prepare("SELECT state FROM jobs WHERE id = ?").get(t1New.jobId) as { state: string };
+    expect(newJob.state).toBe("queued");
+    const errEvents = orch.listSessionEvents(sess.id).filter((e) => e.kind === "error");
+    expect(errEvents).toHaveLength(0);
+
+    db.close();
+  });
+
+  it("v0.7.3: submitTurn preserves continuityBrief on rollover successor Turn-1 retry and queries last 16 conversational events directly without tool-heavy truncation", () => {
+    const { db, orch, bot } = setupEngine();
+    orch.updateBot(bot.id, { tokenBudgetPerRoot: 0 });
+
+    // Part A: Rollover successor Turn 1 fails -> rollback to Turn 0 -> retry Turn 1 MUST still inject continuityBrief!
+    const sOrig = orch.createSession({ botId: bot.id, contextWindowTokens: 100_000 });
+    const o1 = orch.submitTurn({
+      callerId: "test",
+      requestId: "v073-ho-o1",
+      sessionId: sOrig.id,
+      userPrompt: "Implement auth middleware in src/auth/jwt-guard.ts",
+    });
+    orch.ingestTurnEvent({
+      sessionId: sOrig.id,
+      runId: o1.runId,
+      generation: o1.generation,
+      event: { type: "usage", inputTokens: 90_000, cachedTokens: 0, outputTokens: 1_000, peakContextTokens: 90_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sOrig.id,
+      runId: o1.runId,
+      generation: o1.generation,
+      event: { type: "done", finalText: "Finished jwt-guard.ts and verified tests." },
+    });
+
+    const rolledTurn = orch.submitTurn({
+      callerId: "test",
+      requestId: "v073-ho-o2",
+      sessionId: sOrig.id,
+      userPrompt: "Now add refresh token rotation",
+    });
+    expect(rolledTurn.rolledOverFrom).toBe(sOrig.id);
+    const succId = rolledTurn.sessionId;
+    const succBefore = orch.getSession(succId)!;
+    expect(succBefore.continuityBrief).toBeTruthy();
+    expect(succBefore.continuityBrief).toContain("jwt-guard.ts");
+
+    // Simulate Turn 1 failure and rollback successor to Turn 0
+    orch.ingestTurnEvent({
+      sessionId: succId,
+      runId: rolledTurn.runId,
+      generation: rolledTurn.generation,
+      event: { type: "error", code: "PROVIDER_ERROR", message: "upstream 502", retryable: true },
+    });
+    const succAtZero = orch.prepareRollback({
+      sessionId: succId,
+      targetTurn: 0,
+      supportsNativeRollback: false,
+      restoreSkippedReason: "no_worktree",
+    });
+    expect(succAtZero.turnCount).toBe(0);
+    expect(succAtZero.nativeSessionRef).toBeNull();
+    expect(succAtZero.continuityBrief).toContain("jwt-guard.ts");
+
+    // Retry Turn 1 on successor -> MUST trigger handoff with continuityBrief preserved!
+    const retryTurn = orch.submitTurn({
+      callerId: "test",
+      requestId: "v073-ho-retry",
+      sessionId: succId,
+      userPrompt: "Retry: add refresh token rotation",
+    });
+    expect(retryTurn.handoffInjected).toBe(true);
+
+    const retryEffects = orch.claimPendingOutbox("turn", 20);
+    const retryRunPayload = retryEffects.find((e) => e.runId === retryTurn.runId)?.payload as
+      | { userPrompt?: string }
+      | undefined;
+    expect(retryRunPayload?.userPrompt).toContain("### Continuity Brief");
+    expect(retryRunPayload?.userPrompt).toContain("jwt-guard.ts");
+    expect(retryRunPayload?.userPrompt).toContain("Retry: add refresh token rotation");
+
+    // Part B: Tool-heavy turns (>100 tool events) MUST NOT truncate earlier conversational user/assistant messages in handoff!
+    const sTools = orch.createSession({ botId: bot.id, contextWindowTokens: 500_000 });
+    const st1 = orch.submitTurn({
+      callerId: "test",
+      requestId: "v073-th-t1",
+      sessionId: sTools.id,
+      userPrompt: "FIRST_TURN_UNIQUE_PROMPT_MARKER",
+    });
+    orch.ingestTurnEvent({
+      sessionId: sTools.id,
+      runId: st1.runId,
+      generation: st1.generation,
+      event: { type: "done", finalText: "FIRST_TURN_UNIQUE_ANSWER_MARKER", nativeSessionRef: "native-ref-1" },
+    });
+
+    const st2 = orch.submitTurn({
+      callerId: "test",
+      requestId: "v073-th-t2",
+      sessionId: sTools.id,
+      userPrompt: "SECOND_TURN_UNIQUE_PROMPT_MARKER",
+    });
+    // Emit 120 tool_start + 120 tool_end events (= 240 events, far exceeding old tail: 100 limit!)
+    for (let i = 0; i < 120; i++) {
+      orch.ingestTurnEvent({
+        sessionId: sTools.id,
+        runId: st2.runId,
+        generation: st2.generation,
+        event: { type: "tool_start", callId: `tc-${i}`, name: "read_file", input: { path: `file-${i}.ts` } },
+      });
+      orch.ingestTurnEvent({
+        sessionId: sTools.id,
+        runId: st2.runId,
+        generation: st2.generation,
+        event: { type: "tool_end", callId: `tc-${i}`, output: "ok", isError: false, durationMs: 5 },
+      });
+    }
+    orch.ingestTurnEvent({
+      sessionId: sTools.id,
+      runId: st2.runId,
+      generation: st2.generation,
+      event: { type: "done", finalText: "SECOND_TURN_UNIQUE_ANSWER_MARKER", nativeSessionRef: "native-ref-1" },
+    });
+
+    // Clear nativeSessionRef via non-native rollback to turn 2 (same turn), then submit Turn 3
+    orch.prepareRollback({
+      sessionId: sTools.id,
+      targetTurn: 2,
+      supportsNativeRollback: false,
+    });
+    const st3 = orch.submitTurn({
+      callerId: "test",
+      requestId: "v073-th-t3",
+      sessionId: sTools.id,
+      userPrompt: "Continue after heavy tool turn",
+    });
+    expect(st3.handoffInjected).toBe(true);
+
+    const st3Effects = orch.claimPendingOutbox("turn", 20);
+    const st3Payload = st3Effects.find((e) => e.runId === st3.runId)?.payload as
+      | { userPrompt?: string }
+      | undefined;
+    expect(st3Payload?.userPrompt).toContain("FIRST_TURN_UNIQUE_PROMPT_MARKER");
+    expect(st3Payload?.userPrompt).toContain("FIRST_TURN_UNIQUE_ANSWER_MARKER");
+    expect(st3Payload?.userPrompt).toContain("SECOND_TURN_UNIQUE_PROMPT_MARKER");
+    expect(st3Payload?.userPrompt).toContain("SECOND_TURN_UNIQUE_ANSWER_MARKER");
+    // Ensure chronological order is preserved (T1 before T2)
+    expect(st3Payload!.userPrompt!.indexOf("FIRST_TURN_UNIQUE_PROMPT_MARKER")).toBeLessThan(
+      st3Payload!.userPrompt!.indexOf("SECOND_TURN_UNIQUE_PROMPT_MARKER"),
+    );
+
+    db.close();
+  });
 });

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { cpus, freemem, loadavg, totalmem } from "node:os";
-import { join } from "node:path";
+import { cpus, freemem, homedir, loadavg, totalmem } from "node:os";
+import { join, resolve } from "node:path";
 import WebSocket from "ws";
 import {
   captureCheckpoint,
@@ -29,12 +29,16 @@ import {
   HerdrPtyRuntime,
   hostExec,
   InteractivePtyManager,
+  probeBrowserCapabilities,
+  redactBrowserText,
   type BrowserBridgeOptions,
 } from "@nous/node-runtimes";
 import {
   ApprovalResolutionSchema,
   BrowserActionParamsSchema,
   BrowserLeaseRequestSchema,
+  BrowserListProfilesParamsSchema,
+  BrowserListTabsParamsSchema,
   BrowserReleaseParamsSchema,
   BrowserSsoProbeParamsSchema,
   BrowserStreamAckSchema,
@@ -75,6 +79,7 @@ import {
 import { AcpProviderAdapter, type AcpServerLaunchConfig } from "@nous/provider-acp";
 import { evaluateAcpPermissionRequest, redactPolicySnippet } from "./acp-permission-policy.js";
 import { assertPathWithinAllowedRoots } from "./allowed-roots.js";
+import { validateBrowserUploadFiles } from "./browser-upload-guard.js";
 import { loadOrCreateNodeIdentity, signNodeChallenge, type NodeIdentity } from "./identity.js";
 
 /** Current NodeAgent package/runtime version reported on `node.register` and `node.heartbeat`. */
@@ -212,6 +217,29 @@ export function buildTurnSandboxSpec(opts: {
   return { allowWriteDirs, allowedDomains };
 }
 
+function resolveBridgeProfilesDir(
+  browser: BrowserBridge,
+  browserOptions?: BrowserBridgeOptions,
+): string {
+  if (browserOptions?.profilesDir) {
+    return resolve(browserOptions.profilesDir);
+  }
+  const candidate = (browser as unknown as { profilesDir?: unknown }).profilesDir;
+  if (typeof candidate === "string" && candidate.trim()) {
+    return resolve(candidate);
+  }
+  return resolve(join(homedir(), ".nous", "browser-profiles"));
+}
+
+function sanitizeBrowserRpcError(err: unknown, sensitiveText?: string): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const withoutSecret =
+    sensitiveText && sensitiveText.length >= 2
+      ? raw.split(sensitiveText).join("[REDACTED]")
+      : raw;
+  return redactBrowserText(withoutSecret);
+}
+
 /**
  * Lightweight Node Agent daemon:
  * - Opens outbound reverse WS connection to Hub (zero inbound ports required).
@@ -224,6 +252,9 @@ export function buildTurnSandboxSpec(opts: {
 export class NodeAgent {
   public readonly identity: NodeIdentity;
   public readonly browser: BrowserBridge;
+  private readonly browserProfilesDir: string;
+  private readonly browserExtraBinDirs: string[];
+  private readonly browserExplicitlyConfigured: boolean;
   private readonly pty: HerdrPtyRuntime | null;
   private readonly herdrExplicitlyInjected: boolean;
   private readonly interactivePty = new InteractivePtyManager();
@@ -284,6 +315,11 @@ export class NodeAgent {
     this.reconnectBaseDelayMs = opts.reconnectBaseDelayMs ?? 200;
     this.approvalTimeoutMs = Math.max(50, opts.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS);
     this.browser = opts.browserBridge ?? new BrowserBridge(opts.browserOptions);
+    this.browserProfilesDir = resolveBridgeProfilesDir(this.browser, opts.browserOptions);
+    this.browserExtraBinDirs = [...(opts.browserOptions?.extraBinDirs ?? [])];
+    this.browserExplicitlyConfigured = Boolean(
+      opts.browserBridge || opts.browserOptions?.binaryPath !== undefined,
+    );
     this.herdrExplicitlyInjected = Boolean(opts.herdrRuntime);
     this.pty =
       opts.herdrRuntime ??
@@ -319,6 +355,7 @@ export class NodeAgent {
 
   public async start(waitForConnectedMs = 10_000): Promise<void> {
     this.stopped = false;
+    this.browser.startIdleReaper();
     this.connectSocket();
     await this.waitUntilConnected(waitForConnectedMs);
   }
@@ -379,6 +416,7 @@ export class NodeAgent {
       waiter.reject(new Error(`NodeAgent ${this.identity.nodeId} stopped before connecting`));
     }
     this.stopHeartbeatAndPing();
+    this.browser.stopIdleReaper();
     this.detachAllPtyStreams();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -485,34 +523,7 @@ export class NodeAgent {
       if (method === "node.challenge") {
         const nonce = (msg.params as { nonce?: string } | undefined)?.nonce;
         if (!nonce) return;
-        const sig = signNodeChallenge(nonce, this.identity);
-        const capabilities: NodeCapabilities = {
-          acpProviders: [...this.adapters.keys()],
-          herdrCore: Boolean(this.pty),
-          agentBrowser: this.browser.isAvailable,
-          osSandbox: detectOsSandboxKind(),
-          cow: process.platform === "darwin" ? "apfs" : "none",
-          ...this.capabilitiesOverride,
-        };
-        this.sendJson({
-          jsonrpc: "2.0",
-          id: "register-handshake",
-          priority: "control",
-          method: "node.register",
-          params: {
-            nodeId: this.identity.nodeId,
-            name: this.name,
-            platform: currentPlatform(),
-            arch: currentArch(),
-            publicKey: this.identity.publicKeyPem,
-            capabilities,
-            allowedRoots: this.allowedRoots,
-            activeRuns: this.listActiveRuns(),
-            challengeSignature: sig,
-            agentVersion: this.agentVersion,
-            ...(this.enrollToken ? { enrollToken: this.enrollToken } : {}),
-          },
-        });
+        void this.handleNodeChallenge(ws, nonce);
         return;
       }
 
@@ -544,6 +555,53 @@ export class NodeAgent {
 
     ws.on("error", () => {
       // close event handles reconnect
+    });
+  }
+
+  private async handleNodeChallenge(ws: WebSocket, nonce: string): Promise<void> {
+    const probe = await probeBrowserCapabilities({
+      ...(this.browserExtraBinDirs.length > 0 ? { extraBinDirs: this.browserExtraBinDirs } : {}),
+    }).catch(() => null);
+    if (this.stopped || this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+
+    const sig = signNodeChallenge(nonce, this.identity);
+    const agentBrowserAvailable = this.browserExplicitlyConfigured
+      ? this.browser.isAvailable
+      : Boolean(probe?.agentBrowser || this.browser.isAvailable);
+    const capabilities: NodeCapabilities = {
+      acpProviders: [...this.adapters.keys()],
+      herdrCore: Boolean(this.pty),
+      agentBrowser: agentBrowserAvailable,
+      chromiumAvailable: probe?.chromiumAvailable ?? false,
+      ...(agentBrowserAvailable && probe?.agentBrowserVersion
+        ? { agentBrowserVersion: probe.agentBrowserVersion }
+        : {}),
+      osSandbox: detectOsSandboxKind(),
+      cow: process.platform === "darwin" ? "apfs" : "none",
+      ...this.capabilitiesOverride,
+    };
+
+    this.sendJson({
+      jsonrpc: "2.0",
+      id: "register-handshake",
+      priority: "control",
+      method: "node.register",
+      params: {
+        nodeId: this.identity.nodeId,
+        name: this.name,
+        platform: currentPlatform(),
+        arch: currentArch(),
+        publicKey: this.identity.publicKeyPem,
+        capabilities,
+        allowedRoots: this.allowedRoots,
+        activeRuns: this.listActiveRuns(),
+        activeBrowserLeases: this.browser.listLeases(),
+        challengeSignature: sig,
+        agentVersion: this.agentVersion,
+        ...(this.enrollToken ? { enrollToken: this.enrollToken } : {}),
+      },
     });
   }
 
@@ -907,6 +965,7 @@ export class NodeAgent {
 
         case "session.cancel": {
           const parsed = SessionCancelParamsSchema.parse(params);
+          this.browser.abortSessionActions(parsed.sessionId);
           let cancelled = 0;
           for (const run of this.activeRuns.values()) {
             if (
@@ -1360,8 +1419,24 @@ export class NodeAgent {
 
         case "browser.action": {
           const parsed = BrowserActionParamsSchema.parse(params);
-          const result = await this.browser.executeAction(parsed);
-          replyOk(result);
+          const sensitiveText =
+            parsed.action === "insert_text" || parsed.action === "fill" ? parsed.value : undefined;
+          try {
+            const effectiveParams =
+              parsed.action === "upload"
+                ? {
+                    ...parsed,
+                    files: validateBrowserUploadFiles(parsed.files, {
+                      allowedRoots: this.allowedRoots,
+                      browserProfilesDir: this.browserProfilesDir,
+                    }),
+                  }
+                : parsed;
+            const result = await this.browser.executeAction(effectiveParams);
+            replyOk(result);
+          } catch (err) {
+            replyErr(sanitizeBrowserRpcError(err, sensitiveText));
+          }
           return;
         }
 
@@ -1376,6 +1451,20 @@ export class NodeAgent {
           const parsed = BrowserSsoProbeParamsSchema.parse(params);
           const health = await this.browser.probeSsoHealth(parsed);
           replyOk({ health });
+          return;
+        }
+
+        case "browser.list_profiles": {
+          const parsed = BrowserListProfilesParamsSchema.parse(params ?? {});
+          const result = await this.browser.listProfiles({ includeSize: parsed.includeSize });
+          replyOk(result);
+          return;
+        }
+
+        case "browser.list_tabs": {
+          const parsed = BrowserListTabsParamsSchema.parse(params);
+          const result = await this.browser.listTabs(parsed.profileId);
+          replyOk(result);
           return;
         }
 

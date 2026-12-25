@@ -11,8 +11,11 @@ import {
   BrowserActionParamsSchema,
   BrowserInputEventSchema,
   BrowserLeaseRequestSchema,
+  BrowserListProfilesParamsSchema,
+  BrowserListTabsParamsSchema,
   BrowserSsoProbeParamsSchema,
   BrowserStreamStartParamsSchema,
+  BrowserTabLeaseSchema,
 } from "./browser.js";
 import { CanonicalTurnEventSchema } from "./events.js";
 import { McpServerConfigSchema } from "./knowledge.js";
@@ -43,6 +46,8 @@ export const NodeRegisterParamsSchema = z.object({
   allowedRoots: z.array(z.string()).default([]),
   /** Reconnect reconciliation payload: Hub never blindly replays in-flight turns without checking this list. */
   activeRuns: z.array(ActiveRunReportSchema).default([]),
+  /** Reconnect reconciliation payload: Hub reconciles live browser tab leases on node registration. */
+  activeBrowserLeases: z.array(BrowserTabLeaseSchema).default([]),
   challengeSignature: z.string().min(1),
   /** Pairing/enrollment token required for unknown nodes enrolling against a non-loopback Hub. */
   enrollToken: z.string().min(1).optional(),
@@ -329,6 +334,8 @@ export const RpcMethodSchemas = {
   "browser.action": BrowserActionParamsSchema,
   "browser.release": BrowserReleaseParamsSchema,
   "browser.sso_probe": BrowserSsoProbeParamsSchema,
+  "browser.list_profiles": BrowserListProfilesParamsSchema,
+  "browser.list_tabs": BrowserListTabsParamsSchema,
   "browser.stream_start": BrowserStreamStartParamsSchema,
   "browser.stream_stop": BrowserStreamStopParamsSchema,
   "browser.stream_ack": BrowserStreamAckSchema,

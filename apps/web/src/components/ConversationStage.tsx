@@ -97,6 +97,22 @@ import {
   formatRolloverBadge,
   formatTokenCompact,
 } from "../lib/rollover-chains.js";
+import {
+  buildRollbackResendPlan,
+  executeRollbackAndResend,
+  formatRollbackPartialFailureToast,
+  formatRollbackResendSuccessToast,
+  isSessionTurnActive,
+  mergeReloadedSessionEvents,
+  type ExecuteRollbackAndResendResult,
+  type MergeReloadedEventsResult,
+  type RollbackConfirmMode,
+  type RollbackResendPlan,
+  type RollbackRestoreSummary,
+  type RollbackSessionPayload,
+  type RollbackSessionResponse,
+  type RollbackSkipReason,
+} from "../lib/rollback-ux.js";
 import { copyTextToClipboard, formatShortcut, macDragRegionProps } from "../lib/platform.js";
 import {
   getDesktopRuntimeInfo,
@@ -109,6 +125,23 @@ import { useConfirm } from "./ConfirmDialog.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 import type { InspectorDiffMode, InspectorTab } from "./RightInspector.js";
 import { SessionPlanBar } from "./SessionPlanBar.js";
+
+export {
+  buildRollbackResendPlan,
+  executeRollbackAndResend,
+  formatRollbackPartialFailureToast,
+  formatRollbackResendSuccessToast,
+  isSessionTurnActive,
+  mergeReloadedSessionEvents,
+  type ExecuteRollbackAndResendResult,
+  type MergeReloadedEventsResult,
+  type RollbackConfirmMode,
+  type RollbackResendPlan,
+  type RollbackRestoreSummary,
+  type RollbackSessionPayload,
+  type RollbackSessionResponse,
+  type RollbackSkipReason,
+};
 
 hljs.registerLanguage("bash", hljsBash);
 hljs.registerLanguage("json", hljsJson);
@@ -2375,8 +2408,7 @@ export function ConversationStage({
   const desktopPlatformRef = useRef<string | null>(null);
 
   const isRunning =
-    session.status === "running" ||
-    session.status === "checkpointing" ||
+    isSessionTurnActive(session.status) ||
     (activeStreamSessionId !== session.id && Boolean(optimisticMsg || liveText || liveThinking));
   const effectiveCwd = session.worktreePath || project?.repoPath || bot?.homeDir || "";
   const dragProps = useMemo(() => macDragRegionProps(Boolean(isMacOverlay)), [isMacOverlay]);
@@ -2844,19 +2876,22 @@ export function ConversationStage({
           eventsFetchAbortRef.current = null;
         }
         const incoming = res.events ?? [];
+        const preMerge = mergeReloadedSessionEvents(
+          eventsRef.current,
+          incoming,
+          loadedEarlierRef.current,
+        );
+        if (preMerge.resetLoadedEarlier) {
+          loadedEarlierRef.current = false;
+        }
         setEvents((prev) => {
-          if (!loadedEarlierRef.current || prev.length === 0 || incoming.length === 0) {
-            return incoming;
+          const merged = mergeReloadedSessionEvents(prev, incoming, loadedEarlierRef.current);
+          if (merged.resetLoadedEarlier) {
+            loadedEarlierRef.current = false;
           }
-          const incomingMinSeq = incoming[0]!.seq;
-          const preservedOlder = prev.filter((e) => e.seq < incomingMinSeq);
-          if (preservedOlder.length === 0) return incoming;
-          const bySeq = new Map<number, DurableEventRecord>();
-          for (const e of preservedOlder) bySeq.set(e.seq, e);
-          for (const e of incoming) bySeq.set(e.seq, e);
-          return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+          return merged.events;
         });
-        if (!loadedEarlierRef.current) {
+        if (!loadedEarlierRef.current || preMerge.resetLoadedEarlier) {
           setHasMoreEvents(Boolean(res.hasMore));
         }
         setLoadingEvents(false);
@@ -3693,6 +3728,7 @@ export function ConversationStage({
 
   // Inline rollback MUST always use Radix ConfirmDialog (P0-01, P0-09)
   async function handleInlineRollback(cp: CheckpointSummary) {
+    if (isRunning || sending || rollingBackTurn !== null) return;
     const filesHint =
       cp.filesChanged !== undefined ? `（本轮快照记录变更 ${cp.filesChanged} 个文件）` : "";
     const ok = await confirm({
@@ -3706,15 +3742,26 @@ export function ConversationStage({
 
     setRollingBackTurn(cp.turnIndex);
     try {
-      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}/rollback`, {
-        method: "POST",
-        body: JSON.stringify({
-          targetTurnIndex: cp.turnIndex,
-          refName: cp.refName,
-          ...(session.worktreePath ? { worktreePath: session.worktreePath } : {}),
-        }),
-      });
-      toast.success(`工作区已原子恢复到第 ${cp.turnIndex} 轮快照`);
+      const trimmedWorktreePath = session.worktreePath?.trim() || "";
+      const res = await hubFetch<RollbackSessionResponse>(
+        hubUrl,
+        `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}/rollback`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            targetTurnIndex: cp.turnIndex,
+            refName: cp.refName,
+            ...(trimmedWorktreePath ? { worktreePath: trimmedWorktreePath } : {}),
+          }),
+        },
+      );
+      loadedEarlierRef.current = false;
+      setEditingTurn(null);
+      toast.success(
+        res?.restored?.reason === "no_checkpoint_for_turn"
+          ? `已回滚对话至第 ${cp.turnIndex} 轮（该轮无代码快照，工作区文件保持不变）`
+          : `工作区已原子恢复到第 ${cp.turnIndex} 轮快照`,
+      );
       onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "回滚失败");
@@ -3723,44 +3770,80 @@ export function ConversationStage({
     }
   }
 
-  // True "Edit from Here" and "Retry" — rolls back to turnIndex - 1 (including Turn 0 = HEAD!) with confirmation, then re-submits (P0-09, P1-07)
-  async function handleRollbackAndResend(turnIndex: number, nextPrompt: string, actionLabel: string) {
+  // True "Edit from Here" and "Retry" — rolls back to turnIndex - 1 (worktree-aware 3-way confirm, partial-failure recovery & attachment preservation)
+  async function handleRollbackAndResend(
+    turnIndex: number,
+    nextPrompt: string,
+    actionLabel: string,
+    artifacts?: UploadedArtifactRef[],
+  ) {
     const cleanPrompt = nextPrompt.trim();
-    if (!cleanPrompt || isRunning || sending) return;
+    if (!cleanPrompt || isRunning || sending || rollingBackTurn !== null) return;
 
     const targetTurnIndex = Math.max(0, turnIndex - 1);
     const prevTurn = turns.find((t) => t.turnIndex === targetTurnIndex);
-    const targetRefName =
-      targetTurnIndex === 0 ? "HEAD" : prevTurn?.checkpoint?.refName ?? undefined;
-    const targetDesc =
-      targetTurnIndex === 0
-        ? "初始 HEAD 基线（将撤销第 1 轮起的代码与对话变更）"
-        : `第 ${targetTurnIndex} 轮结束状态（将撤销第 ${turnIndex} 轮及之后的变更）`;
-
-    const ok = await confirm({
-      title: `${actionLabel}（从第 ${turnIndex} 轮重新开始）？`,
-      description: `系统将先回滚会话状态${session.worktreePath ? "与 Git 工作区" : ""}至${targetDesc}，然后立即发送新指令。`,
-      detail: cleanPrompt.length > 120 ? `${cleanPrompt.slice(0, 120)}…` : cleanPrompt,
-      confirmLabel: `确认${actionLabel}`,
-      variant: "danger",
+    const plan = buildRollbackResendPlan({
+      turnIndex,
+      nextPrompt: cleanPrompt,
+      actionLabel,
+      worktreePath: session.worktreePath,
+      prevTurnCheckpointRefName: prevTurn?.checkpoint?.refName,
+      sessionStatus: session.status,
     });
+
+    const ok = await confirm(plan.confirm);
     if (!ok) return;
 
     setSending(true);
-    setEditingTurn(null);
     try {
-      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}/rollback`, {
-        method: "POST",
-        body: JSON.stringify({
-          targetTurnIndex,
-          ...(targetRefName ? { refName: targetRefName } : {}),
-          ...(session.worktreePath ? { worktreePath: session.worktreePath } : {}),
-        }),
+      await executeRollbackAndResend({
+        targetTurnIndex: plan.targetTurnIndex,
+        cleanPrompt,
+        actionLabel,
+        artifacts,
+        performRollback: () =>
+          hubFetch<RollbackSessionResponse>(
+            hubUrl,
+            `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}/rollback`,
+            {
+              method: "POST",
+              body: JSON.stringify(plan.payload),
+            },
+          ),
+        sendPrompt: (promptText, artifactRefs) => sendTurnPrompt(promptText, artifactRefs),
+        onRollbackSucceeded: () => {
+          setEditingTurn(null);
+          loadedEarlierRef.current = false;
+        },
+        onResendFailedAfterRollback: (draftPrompt, draftArtifacts) => {
+          setOptimisticMsg(null);
+          loadedEarlierRef.current = false;
+          onRefresh();
+          setPromptProgrammatically(draftPrompt);
+          if (draftArtifacts.length > 0) {
+            setAttachments((prev) => {
+              const existingIds = new Set(
+                prev
+                  .filter((a) => a.kind === "artifact" && a.artifact)
+                  .map((a) => a.artifact!.artifactId),
+              );
+              const restored: PendingAttachment[] = [];
+              for (const art of draftArtifacts) {
+                if (existingIds.has(art.artifactId)) continue;
+                restored.push({
+                  id: `retry_${art.artifactId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                  kind: "artifact",
+                  label: art.filename || art.mime,
+                  artifact: art,
+                });
+              }
+              return restored.length > 0 ? [...prev, ...restored] : prev;
+            });
+          }
+        },
+        onSuccessToast: (message) => toast.success(message),
+        onErrorToast: (message) => toast.error(message),
       });
-      await sendTurnPrompt(cleanPrompt);
-      toast.success(`已回退至第 ${targetTurnIndex} 轮并重新执行`);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : `${actionLabel}失败`);
     } finally {
       setSending(false);
     }
@@ -4040,12 +4123,13 @@ export function ConversationStage({
                   <button
                     type="button"
                     className="ui-btn ui-btn-primary ui-btn-xs"
-                    disabled={!editingTurn.text.trim() || sending}
+                    disabled={!editingTurn.text.trim() || sending || isRunning || rollingBackTurn !== null}
                     onClick={() =>
                       void handleRollbackAndResend(
                         turn.turnIndex,
                         editingTurn.text,
                         "编辑重发",
+                        turn.userEvent?.artifacts,
                       )
                     }
                   >
@@ -4116,6 +4200,7 @@ export function ConversationStage({
                 <button
                   type="button"
                   className="ui-btn ui-btn-ghost ui-btn-xs"
+                  disabled={sending || rollingBackTurn !== null}
                   style={{ height: 20, padding: "0 5px", fontSize: 11 }}
                   onClick={() =>
                     setEditingTurn({ turnIndex: turn.turnIndex, text: parsedChannel.body })
@@ -4421,7 +4506,7 @@ export function ConversationStage({
                         <button
                           type="button"
                           className="ui-btn ui-btn-xs"
-                          disabled={rollingBackTurn === turn.checkpoint.turnIndex}
+                          disabled={rollingBackTurn !== null || isRunning || sending}
                           onClick={() => void handleInlineRollback(turn.checkpoint!)}
                         >
                           <RotateCcw size={12} />
@@ -4469,9 +4554,14 @@ export function ConversationStage({
                     <button
                       type="button"
                       className="ui-btn ui-btn-ghost ui-btn-xs"
-                      disabled={sending}
+                      disabled={sending || rollingBackTurn !== null}
                       onClick={() =>
-                        void handleRollbackAndResend(turn.turnIndex, parsedChannel.body, "重试")
+                        void handleRollbackAndResend(
+                          turn.turnIndex,
+                          parsedChannel.body,
+                          "重试",
+                          turn.userEvent?.artifacts,
+                        )
                       }
                       title="回退本轮并重新生成回复"
                     >
@@ -4513,8 +4603,14 @@ export function ConversationStage({
                   <button
                     type="button"
                     className="ui-btn ui-btn-ghost ui-btn-xs"
+                    disabled={sending || rollingBackTurn !== null}
                     onClick={() =>
-                      void handleRollbackAndResend(turn.turnIndex, parsedChannel.body, "重试")
+                      void handleRollbackAndResend(
+                        turn.turnIndex,
+                        parsedChannel.body,
+                        "重试",
+                        turn.userEvent?.artifacts,
+                      )
                     }
                   >
                     <RefreshCw size={11} />
@@ -4548,8 +4644,14 @@ export function ConversationStage({
                   <button
                     type="button"
                     className="ui-btn ui-btn-xs"
+                    disabled={sending || rollingBackTurn !== null}
                     onClick={() =>
-                      void handleRollbackAndResend(turn.turnIndex, parsedChannel.body, "重试")
+                      void handleRollbackAndResend(
+                        turn.turnIndex,
+                        parsedChannel.body,
+                        "重试",
+                        turn.userEvent?.artifacts,
+                      )
                     }
                   >
                     <RefreshCw size={11} />
@@ -5919,9 +6021,11 @@ export function ConversationStage({
               placeholder={
                 rolloverChainInfo.isViewingOlderSegment
                   ? "当前为只读历史分段，请点击上方「回到最新段」继续对话..."
-                  : isRunning
-                    ? "任务运行中 · 输入内容回车可直接中途插话纠偏 (Live Steer)..."
-                    : `输入指令、${pasteShortcutLabel} 粘贴截图或拖拽文件（Enter 发送，Shift+Enter 换行）...`
+                  : session.status === "awaiting_approval"
+                    ? "等待高危操作审批中 · 可在上方审批、点击停止或输入实时纠偏..."
+                    : isRunning
+                      ? "任务运行中 · 输入内容回车可直接中途插话纠偏 (Live Steer)..."
+                      : `输入指令、${pasteShortcutLabel} 粘贴截图或拖拽文件（Enter 发送，Shift+Enter 换行）...`
               }
               style={{
                 width: "100%",

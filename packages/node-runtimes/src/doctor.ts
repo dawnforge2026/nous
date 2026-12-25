@@ -24,11 +24,24 @@ import {
   currentArch,
   currentPlatform,
   detectOsSandboxKind,
+  findExecutableInDirs,
   findExecutableOnPath,
   probeLinuxBwrapSandbox,
+  resolveBundledToolBinDirs,
+  resolveNpmPackageBin,
+  sanitizeSubprocessEnv,
+  unwrapWindowsCommandShim,
 } from "./platform/process-tree.js";
 
 const execFileAsync = promisify(execFile);
+
+export interface BrowserCapabilitiesProbe {
+  agentBrowser: boolean;
+  chromiumAvailable: boolean;
+  agentBrowserVersion?: string;
+  agentBrowserPath?: string | null;
+  chromePath?: string | null;
+}
 
 export interface DoctorCheckItem {
   name: string;
@@ -97,13 +110,24 @@ export function computeSha256(data: Buffer): string {
   return createHash("sha256").update(data).digest("hex");
 }
 
+function extractSemver(raw: string | null): string | undefined {
+  if (!raw) return undefined;
+  const match = /\b\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?\b/.exec(raw);
+  return match?.[0] ?? raw;
+}
+
 async function probeVersion(bin: string, args: string[] = ["--version"]): Promise<string | null> {
   try {
-    const isWinShim = process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
-    const { stdout, stderr } = await execFileAsync(bin, args, {
-      timeout: 6000,
-      shell: isWinShim,
-    });
+    const resolved = unwrapWindowsCommandShim(bin, { rejectUnwrappedBatch: true });
+    const { stdout, stderr } = await execFileAsync(
+      resolved.command,
+      [...resolved.argsPrefix, ...args],
+      {
+        timeout: 6000,
+        shell: false,
+        env: sanitizeSubprocessEnv(process.env, { AGENT_BROWSER_NO_VERSION_CHECK: "1" }),
+      },
+    );
     return (stdout.trim() || stderr.trim()).split(/\r?\n/)[0] ?? null;
   } catch {
     return null;
@@ -127,6 +151,25 @@ function findExtractedFiles(dir: string): string[] {
     }
   }
   return out;
+}
+
+/**
+ * Single source of truth for locating the `agent-browser` CLI across:
+ * 1. Caller-supplied `extraDirs`
+ * 2. Bundled/managed tool dirs (`packages/node-runtimes/node_modules/.bin`, repo root, `~/.nous/tools/node_modules/.bin`, `~/.nous/bin`, `~/.local/bin`)
+ * 3. Direct npm package `bin` resolution via `createRequire(import.meta.url)`
+ * 4. System `PATH`
+ */
+export function resolveAgentBrowserBinary(extraDirs: string[] = []): string | null {
+  if (extraDirs.length > 0) {
+    const fromExtra = findExecutableInDirs("agent-browser", extraDirs);
+    if (fromExtra) return fromExtra;
+  }
+  const fromBundledDirs = findExecutableInDirs("agent-browser", resolveBundledToolBinDirs());
+  if (fromBundledDirs) return fromBundledDirs;
+  const fromPackage = resolveNpmPackageBin("agent-browser", "agent-browser");
+  if (fromPackage) return fromPackage;
+  return findExecutableOnPath("agent-browser");
 }
 
 /**
@@ -184,11 +227,33 @@ export function findBrowserExecutable(opts: {
   return null;
 }
 
+/**
+ * Probes browser automation capabilities (`agent-browser` CLI + Chromium-family browser + version)
+ * so NodeAgent and CLI share the exact same diagnostics as `runDoctor()`.
+ */
+export async function probeBrowserCapabilities(opts: {
+  extraBinDirs?: string[];
+} = {}): Promise<BrowserCapabilitiesProbe> {
+  const extraDirs = opts.extraBinDirs ?? [];
+  const searchDirs = resolveBundledToolBinDirs({ extraDirs });
+  const abBin = resolveAgentBrowserBinary(extraDirs);
+  const chromeBin = findBrowserExecutable({ extraDirs: searchDirs });
+  const abVerRaw = abBin ? await probeVersion(abBin) : null;
+  return {
+    agentBrowser: Boolean(abBin),
+    chromiumAvailable: Boolean(chromeBin),
+    agentBrowserVersion: extractSemver(abVerRaw),
+    agentBrowserPath: abBin,
+    chromePath: chromeBin,
+  };
+}
+
 export async function runDoctor(opts: {
   manifestPath?: string;
   extraBinDirs?: string[];
 } = {}): Promise<DoctorReport> {
   const extraDirs = opts.extraBinDirs ?? [];
+  const searchDirs = resolveBundledToolBinDirs({ extraDirs });
   let manifest: Partial<BinaryManifest> = {};
 
   if (opts.manifestPath && existsSync(resolve(opts.manifestPath))) {
@@ -197,9 +262,9 @@ export async function runDoctor(opts: {
     );
   }
 
-  const gitBin = findExecutableOnPath("git", extraDirs);
-  const hcBin = findExecutableOnPath("hc", extraDirs) ?? findExecutableOnPath("herdr-core", extraDirs);
-  const abBin = findExecutableOnPath("agent-browser", extraDirs);
+  const gitBin = findExecutableOnPath("git", searchDirs);
+  const hcBin = findExecutableOnPath("hc", searchDirs) ?? findExecutableOnPath("herdr-core", searchDirs);
+  const abBin = resolveAgentBrowserBinary(extraDirs);
   const acpSpecs = [
     ["agy-acp", "agy", null],
     ["codex-acp", "codex-acp", "@agentclientprotocol/codex-acp"],
@@ -208,7 +273,9 @@ export async function runDoctor(opts: {
   const acpBins = acpSpecs.map(([label, binName, pkgKey]) => ({
     label,
     pkgKey,
-    found: findExecutableOnPath(binName, extraDirs),
+    found:
+      findExecutableOnPath(binName, searchDirs) ??
+      (pkgKey ? resolveNpmPackageBin(pkgKey, binName) : null),
   }));
 
   // Probe all independent binary versions in parallel to avoid slow serial CreateProcess overhead on Windows
@@ -288,7 +355,7 @@ export async function runDoctor(opts: {
   });
 
   // 7. Chrome / Edge / Chromium
-  const chromeBin = findBrowserExecutable({ extraDirs });
+  const chromeBin = findBrowserExecutable({ extraDirs: searchDirs });
   checks.push({
     name: "chrome",
     status: chromeBin ? "ok" : "warn",
@@ -307,6 +374,8 @@ export async function runDoctor(opts: {
       acpProviders,
       herdrCore: Boolean(hcBin),
       agentBrowser: Boolean(abBin),
+      chromiumAvailable: Boolean(chromeBin),
+      agentBrowserVersion: extractSemver(abVer),
       osSandbox,
       cow: process.platform === "darwin" ? "apfs" : "none",
     },
@@ -509,6 +578,7 @@ export async function syncManifestDependencies(
       await execFileAsync(npmBin, ["install", "--prefix", npmToolsDir, "--no-save", pinnedSpec], {
         timeout: 120_000,
         shell: isWinShim,
+        env: sanitizeSubprocessEnv(process.env),
       });
       actions.push({
         name: item.pkg,
@@ -530,7 +600,10 @@ export async function syncManifestDependencies(
     }
   }
 
-  const finalReport = await runDoctor({ manifestPath, extraBinDirs });
+  const finalReport =
+    dryRun || actions.every((a) => a.status !== "installed")
+      ? initialReport
+      : await runDoctor({ manifestPath, extraBinDirs });
   const allSynced = actions.every((a) => a.status !== "failed");
 
   return {

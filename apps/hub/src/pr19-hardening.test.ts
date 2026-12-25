@@ -1663,7 +1663,7 @@ describe("PR #19 (v0.7.1) Hub backend hardening (BE-P0-1/3/4/5, BE-P1-1/2/4/5, P
     expect((hub as unknown as { sessionBriefHashes: Map<string, string> }).sessionBriefHashes.has(sess.id)).toBe(true);
     expect(
       (hub.tools as unknown as { sessionAllowedL2: Set<string> }).sessionAllowedL2.has(
-        `${sess.id}:nous_worktree_remove`,
+        `${sess.id}:nous_worktree_remove:*`,
       ),
     ).toBe(true);
 
@@ -1678,7 +1678,7 @@ describe("PR #19 (v0.7.1) Hub backend hardening (BE-P0-1/3/4/5, BE-P1-1/2/4/5, P
     expect((hub as unknown as { sessionBriefHashes: Map<string, string> }).sessionBriefHashes.has(sess.id)).toBe(false);
     expect(
       (hub.tools as unknown as { sessionAllowedL2: Set<string> }).sessionAllowedL2.has(
-        `${sess.id}:nous_worktree_remove`,
+        `${sess.id}:nous_worktree_remove:*`,
       ),
     ).toBe(false);
     expect(

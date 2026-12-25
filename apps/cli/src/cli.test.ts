@@ -1,6 +1,9 @@
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BrowserActionNameSchema } from "@nous/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildCli, startAllInOneRuntime, startHubRuntime } from "./index.js";
 import {
@@ -1635,6 +1638,638 @@ describe("@nous/cli", () => {
       await started.hub.stop();
     }
   }, 20_000);
+
+  it("v0.7.3 PR-1: validates timemachine rollback (--chat-only, omitted ref/worktree, invalid --turn) and routes browser profiles/tabs/ephemeral/23 actions", async () => {
+    interface CapturedRequest {
+      method: string;
+      url: string;
+      body: unknown;
+    }
+
+    const requests: CapturedRequest[] = [];
+    const stubNodes = [
+      {
+        id: "node-auto",
+        status: "online",
+        capabilities: { agentBrowser: true, chromiumAvailable: true, agentBrowserVersion: "0.45.1" },
+      },
+    ];
+
+    const server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const raw = Buffer.concat(chunks).toString("utf-8");
+      const parsedBody = raw ? (JSON.parse(raw) as unknown) : undefined;
+      const reqUrl = req.url ?? "/";
+      requests.push({ method: req.method ?? "GET", url: reqUrl, body: parsedBody });
+
+      res.setHeader("content-type", "application/json");
+      if (reqUrl === "/api/v1/nodes") {
+        res.end(JSON.stringify({ nodes: stubNodes }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true, method: req.method, url: reqUrl, body: parsedBody }));
+    });
+
+    await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+    const addr = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const runCliAgainstStub = async <T = Record<string, unknown>>(args: string[]): Promise<T> => {
+      const cli = buildCli();
+      cli.exitOverride();
+      const captured: string[] = [];
+      const logSpy = vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+        captured.push(String(msg ?? ""));
+      });
+      try {
+        await cli.parseAsync([
+          "node",
+          "nous",
+          "--hub",
+          baseUrl,
+          "--token",
+          "test-token",
+          "--json",
+          ...args,
+        ]);
+      } finally {
+        logSpy.mockRestore();
+      }
+      return JSON.parse(captured.join("\n")) as T;
+    };
+
+    const prevNodeEnv = process.env.NOUS_NODE_ID;
+    delete process.env.NOUS_NODE_ID;
+
+    try {
+      // 1. Help text on `timemachine rollback` documents non-worktree rollback, --chat-only, and auto-ref resolution
+      const cliForHelp = buildCli();
+      const rollbackHelp =
+        cliForHelp.commands
+          .find((c) => c.name() === "timemachine")
+          ?.commands.find((c) => c.name() === "rollback")
+          ?.helpInformation() ?? "";
+      expect(rollbackHelp).toContain("--chat-only");
+      expect(rollbackHelp).toContain("non-worktree");
+      expect(rollbackHelp).toContain("auto-resolve");
+
+      // 2. Non-worktree rollback omits refName/worktreePath/chatOnly when not passed
+      requests.length = 0;
+      await runCliAgainstStub(["timemachine", "rollback", "--session", "sess-1", "--turn", "2"]);
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toEqual({
+        method: "POST",
+        url: "/api/v1/sessions/sess-1/rollback",
+        body: { targetTurnIndex: 2 },
+      });
+
+      // 3. --chat-only rollback sends chatOnly: true without refName/worktreePath
+      requests.length = 0;
+      await runCliAgainstStub([
+        "timemachine",
+        "rollback",
+        "--session",
+        "sess-1",
+        "--turn",
+        "0",
+        "--chat-only",
+      ]);
+      expect(requests[0]?.body).toEqual({ targetTurnIndex: 0, chatOnly: true });
+
+      // 4. Explicit --worktree and --ref are forwarded only when provided
+      requests.length = 0;
+      await runCliAgainstStub([
+        "timemachine",
+        "rollback",
+        "--session",
+        "sess-1",
+        "--worktree",
+        "/repo/wt-1",
+        "--turn",
+        "1",
+        "--ref",
+        "refs/agentos/checkpoints/sess-1/turn/1",
+      ]);
+      expect(requests[0]?.body).toEqual({
+        targetTurnIndex: 1,
+        worktreePath: "/repo/wt-1",
+        refName: "refs/agentos/checkpoints/sess-1/turn/1",
+      });
+
+      // 5. Invalid --turn values are rejected BEFORE sending any HTTP request
+      requests.length = 0;
+      for (const badTurn of ["abc", "NaN", "1.5", "0.0", "", "   "]) {
+        await expect(
+          runCliAgainstStub(["timemachine", "rollback", "--session", "sess-1", "--turn", badTurn]),
+        ).rejects.toThrow(/Invalid --turn/);
+      }
+      await expect(
+        runCliAgainstStub(["timemachine", "rollback", "--session", "sess-1", "--turn=-1"]),
+      ).rejects.toThrow(/Invalid --turn/);
+      expect(requests).toHaveLength(0);
+
+      // 6. `browser profiles` (explicit --node, --include-size, and auto-selected --node)
+      requests.length = 0;
+      await runCliAgainstStub(["browser", "profiles", "--node", "node-explicit"]);
+      expect(requests[0]).toEqual({
+        method: "GET",
+        url: "/api/v1/nodes/node-explicit/browser/profiles",
+        body: undefined,
+      });
+
+      requests.length = 0;
+      await runCliAgainstStub(["browser", "profiles", "--node", "node-explicit", "--include-size"]);
+      expect(requests[0]).toEqual({
+        method: "GET",
+        url: "/api/v1/nodes/node-explicit/browser/profiles?includeSize=true",
+        body: undefined,
+      });
+
+      requests.length = 0;
+      await runCliAgainstStub(["browser", "profiles"]);
+      expect(requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+        "GET /api/v1/nodes",
+        "GET /api/v1/nodes/node-auto/browser/profiles",
+      ]);
+
+      // 7. `browser tabs` (explicit --node and auto-selected --node)
+      requests.length = 0;
+      await runCliAgainstStub([
+        "browser",
+        "tabs",
+        "--node",
+        "node-explicit",
+        "--profile",
+        "work-sso",
+      ]);
+      expect(requests[0]).toEqual({
+        method: "GET",
+        url: "/api/v1/nodes/node-explicit/browser/profiles/work-sso/tabs",
+        body: undefined,
+      });
+
+      requests.length = 0;
+      await runCliAgainstStub(["browser", "tabs", "--profile", "work-sso"]);
+      expect(requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+        "GET /api/v1/nodes",
+        "GET /api/v1/nodes/node-auto/browser/profiles/work-sso/tabs",
+      ]);
+
+      // 8. `browser lease --ephemeral` vs default persistent lease
+      requests.length = 0;
+      await runCliAgainstStub([
+        "browser",
+        "lease",
+        "--node",
+        "node-auto",
+        "--profile",
+        "scratch",
+        "--session",
+        "sess-b1",
+        "--url",
+        "https://docs.example.com",
+        "--allowed-domains",
+        "docs.example.com,cdn.example.com",
+        "--ephemeral",
+      ]);
+      expect(requests[0]).toEqual({
+        method: "POST",
+        url: "/api/v1/nodes/node-auto/browser/lease",
+        body: {
+          profileId: "scratch",
+          sessionId: "sess-b1",
+          initialUrl: "https://docs.example.com",
+          allowedDomains: ["docs.example.com", "cdn.example.com"],
+          ephemeral: true,
+        },
+      });
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "browser",
+        "lease",
+        "--node",
+        "node-auto",
+        "--profile",
+        "work-sso",
+        "--session",
+        "sess-b1",
+      ]);
+      expect(requests[0]?.body).toEqual({
+        profileId: "work-sso",
+        sessionId: "sess-b1",
+        allowedDomains: [],
+      });
+
+      // 9. `browser action` supports ALL 23 protocol actions
+      expect(BrowserActionNameSchema.options).toHaveLength(23);
+      for (const actionName of BrowserActionNameSchema.options) {
+        requests.length = 0;
+        await runCliAgainstStub([
+          "browser",
+          "action",
+          "--node",
+          "node-auto",
+          "--lease",
+          "lease-1",
+          "--action",
+          actionName,
+        ]);
+        expect(requests).toHaveLength(1);
+        expect(requests[0]?.url).toBe("/api/v1/nodes/node-auto/browser/action");
+        expect((requests[0]?.body as { action: string }).action).toBe(actionName);
+      }
+
+      // 10. `browser action` typed flags routing (scroll, select, upload csv+repeatable+Windows paths, wait, dialog, network, screenshot, snapshot)
+      requests.length = 0;
+      await runCliAgainstStub([
+        "browser",
+        "action",
+        "--node",
+        "node-auto",
+        "--lease",
+        "lease-1",
+        "--action",
+        "scroll",
+        "--direction",
+        "down",
+        "--amount",
+        "600",
+        "--selector",
+        "#feed",
+      ]);
+      expect(requests[0]?.body).toMatchObject({
+        leaseId: "lease-1",
+        action: "scroll",
+        direction: "down",
+        amount: 600,
+        selector: "#feed",
+      });
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "browser",
+        "action",
+        "--node",
+        "node-auto",
+        "--lease",
+        "lease-1",
+        "--action",
+        "select",
+        "--target",
+        "#country",
+        "--by",
+        "label",
+        "--value",
+        "Japan",
+      ]);
+      expect(requests[0]?.body).toMatchObject({
+        action: "select",
+        target: "#country",
+        by: "label",
+        value: "Japan",
+      });
+
+      // Upload supports comma-separated AND repeatable --files while preserving Windows paths
+      requests.length = 0;
+      await runCliAgainstStub([
+        "browser",
+        "action",
+        "--node",
+        "node-auto",
+        "--lease",
+        "lease-1",
+        "--action",
+        "upload",
+        "--target",
+        "input[type=file]",
+        "--files",
+        "/abs/a.pdf,C:\\Users\\dev\\b.png",
+        "--files",
+        "/abs/c.txt",
+      ]);
+      expect(requests[0]?.body).toMatchObject({
+        action: "upload",
+        target: "input[type=file]",
+        files: ["/abs/a.pdf", "C:\\Users\\dev\\b.png", "/abs/c.txt"],
+      });
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "browser",
+        "action",
+        "--node",
+        "node-auto",
+        "--lease",
+        "lease-1",
+        "--action",
+        "wait",
+        "--wait-mode",
+        "selector",
+        "--target",
+        "#ready",
+        "--wait-state",
+        "visible",
+        "--timeout-ms",
+        "12000",
+      ]);
+      expect(requests[0]?.body).toMatchObject({
+        action: "wait",
+        waitMode: "selector",
+        target: "#ready",
+        waitState: "visible",
+        timeoutMs: 12000,
+      });
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "browser",
+        "action",
+        "--node",
+        "node-auto",
+        "--lease",
+        "lease-1",
+        "--action",
+        "wait",
+        "--wait-mode",
+        "load",
+        "--load-state",
+        "networkidle",
+      ]);
+      expect(requests[0]?.body).toMatchObject({
+        action: "wait",
+        waitMode: "load",
+        loadState: "networkidle",
+      });
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "browser",
+        "action",
+        "--node",
+        "node-auto",
+        "--lease",
+        "lease-1",
+        "--action",
+        "dialog",
+        "--dialog-action",
+        "accept",
+        "--value",
+        "confirm-ok",
+      ]);
+      expect(requests[0]?.body).toMatchObject({
+        action: "dialog",
+        dialogAction: "accept",
+        value: "confirm-ok",
+      });
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "browser",
+        "action",
+        "--node",
+        "node-auto",
+        "--lease",
+        "lease-1",
+        "--action",
+        "network",
+        "--filter",
+        "/api/v1/",
+        "--limit",
+        "25",
+        "--clear",
+      ]);
+      expect(requests[0]?.body).toMatchObject({
+        action: "network",
+        filter: "/api/v1/",
+        limit: 25,
+        clear: true,
+      });
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "browser",
+        "action",
+        "--node",
+        "node-auto",
+        "--lease",
+        "lease-1",
+        "--action",
+        "screenshot",
+        "--full-page",
+        "--annotate",
+      ]);
+      expect(requests[0]?.body).toMatchObject({
+        action: "screenshot",
+        fullPage: true,
+        annotate: true,
+      });
+
+      // Invalid action / out-of-range numeric flags / forbidden wait-mode are rejected before HTTP request
+      requests.length = 0;
+      await expect(
+        runCliAgainstStub([
+          "browser",
+          "action",
+          "--node",
+          "node-auto",
+          "--lease",
+          "lease-1",
+          "--action",
+          "eval_js",
+        ]),
+      ).rejects.toThrow(/Invalid browser action options/);
+      await expect(
+        runCliAgainstStub([
+          "browser",
+          "action",
+          "--node",
+          "node-auto",
+          "--lease",
+          "lease-1",
+          "--action",
+          "wait",
+          "--wait-mode",
+          "fn",
+        ]),
+      ).rejects.toThrow(/Invalid browser action options/);
+      await expect(
+        runCliAgainstStub([
+          "browser",
+          "action",
+          "--node",
+          "node-auto",
+          "--lease",
+          "lease-1",
+          "--action",
+          "wait",
+          "--timeout-ms",
+          "60000",
+        ]),
+      ).rejects.toThrow(/Invalid --timeout-ms/);
+      await expect(
+        runCliAgainstStub([
+          "browser",
+          "action",
+          "--node",
+          "node-auto",
+          "--lease",
+          "lease-1",
+          "--action",
+          "network",
+          "--limit",
+          "0",
+        ]),
+      ).rejects.toThrow(/Invalid --limit/);
+      expect(requests).toHaveLength(0);
+
+      // 11. Multi-node disambiguation when --node is omitted on `browser profiles`
+      stubNodes.push({
+        id: "node-no-browser",
+        status: "online",
+        capabilities: { agentBrowser: false, chromiumAvailable: false, agentBrowserVersion: "0.45.1" },
+      });
+      requests.length = 0;
+      await runCliAgainstStub(["browser", "profiles"]);
+      expect(requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+        "GET /api/v1/nodes",
+        "GET /api/v1/nodes/node-auto/browser/profiles",
+      ]);
+
+      stubNodes[1]!.capabilities.agentBrowser = true;
+      requests.length = 0;
+      await expect(runCliAgainstStub(["browser", "profiles"])).rejects.toThrow(
+        /Multiple online nodes available.*Pass --node/,
+      );
+    } finally {
+      if (prevNodeEnv !== undefined) process.env.NOUS_NODE_ID = prevNodeEnv;
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    }
+  });
+
+  it("v0.7.3 PR-1: auto-discovers bundled agent-browser@0.45.1 via doctor & runtime and keeps skills-doc / references in parity", async () => {
+    // 1. CLI `doctor --json` uses shared bundled tool discovery and finds agent-browser@0.45.1
+    const prevExitCode = process.exitCode;
+    const doctorLines: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+      doctorLines.push(String(msg ?? ""));
+    });
+    try {
+      await buildCli().parseAsync(["node", "nous", "doctor", "--json"]);
+    } finally {
+      logSpy.mockRestore();
+      process.exitCode = prevExitCode;
+    }
+    const doctorReport = JSON.parse(doctorLines.join("\n")) as {
+      checks: Array<{ name: string; status: string; path?: string | null }>;
+      capabilities: { agentBrowser: boolean; agentBrowserVersion?: string };
+    };
+    const abCheck = doctorReport.checks.find((c) => c.name === "agent-browser");
+    expect(abCheck?.status).toBe("ok");
+    expect(abCheck?.path).toBeTruthy();
+    expect(doctorReport.capabilities.agentBrowser).toBe(true);
+    expect(doctorReport.capabilities.agentBrowserVersion).toBe("0.45.1");
+
+    // 1b. CLI-launched `startAllInOneRuntime` discovers bundled agent-browser & registers agentBrowser: true
+    const baseDir = join(tmpdir(), `nous-cli-v073-b1-${Date.now()}`);
+    dirs.push(baseDir);
+    const work = initProfile({ profile: "work", baseDir });
+    const creds = loadCredentialsEnvFile(work.profile.paths.credentialsFile);
+    const aio = await startAllInOneRuntime({
+      profile: "work",
+      profilesRoot: baseDir,
+      port: 0,
+      lookupExecutable: () => null,
+    });
+    try {
+      expect(aio.agentBrowserPath).toBeTruthy();
+      const nodesRes = await fetch(`${aio.info.baseUrl}/api/v1/nodes`, {
+        headers: { authorization: `Bearer ${creds.NOUS_API_TOKEN}` },
+      });
+      expect(nodesRes.status).toBe(200);
+      const nodesJson = (await nodesRes.json()) as {
+        nodes: Array<{ id: string; capabilities: { agentBrowser: boolean } }>;
+      };
+      expect(nodesJson.nodes[0]?.capabilities.agentBrowser).toBe(true);
+    } finally {
+      await aio.stop();
+    }
+
+    // 1c. `nous schema` includes new browser list RPC methods
+    const schemaLines: string[] = [];
+    const schemaLogSpy = vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+      schemaLines.push(String(msg ?? ""));
+    });
+    try {
+      await buildCli().parseAsync(["node", "nous", "schema"]);
+    } finally {
+      schemaLogSpy.mockRestore();
+    }
+    const schemaJson = JSON.parse(schemaLines.join("\n")) as { rpcMethods: string[] };
+    expect(schemaJson.rpcMethods).toContain("browser.list_profiles");
+    expect(schemaJson.rpcMethods).toContain("browser.list_tabs");
+
+    // 2. `CLI_SKILLS_MANUAL` parity for rollback + browser MCP & CLI
+    expect(CLI_SKILLS_MANUAL).toContain("--chat-only");
+    expect(CLI_SKILLS_MANUAL).toContain("non-worktree");
+    for (const mcpTool of [
+      "nous_browser_open",
+      "nous_browser_act",
+      "nous_browser_inspect",
+      "nous_browser_sso_probe",
+      "nous_browser_close",
+    ]) {
+      expect(CLI_SKILLS_MANUAL).toContain(mcpTool);
+    }
+    expect(CLI_SKILLS_MANUAL).toContain("nous browser profiles");
+    expect(CLI_SKILLS_MANUAL).toContain("nous browser tabs");
+    expect(CLI_SKILLS_MANUAL).toContain("--ephemeral");
+    for (const actionName of BrowserActionNameSchema.options) {
+      expect(CLI_SKILLS_MANUAL).toContain(actionName);
+    }
+
+    // 3. `skills/nous/references/timemachine.md` parity (exact refs/agentos/checkpoints/ prefix & restored.reason values)
+    const tmRef = readBundledSkill("nous/timemachine");
+    expect(tmRef?.markdown).toContain("--chat-only");
+    expect(tmRef?.markdown).toContain("no_worktree");
+    expect(tmRef?.markdown).toContain("chat_only");
+    expect(tmRef?.markdown).toContain("no_checkpoint_for_turn");
+    expect(tmRef?.markdown).toContain("refs/agentos/checkpoints/");
+    expect(tmRef?.markdown).not.toContain("refs/nous/");
+
+    // 4. `skills/nous/references/browser.md` parity (5 MCP tools, L1/L2/L0 rules, 23 actions, profiles/tabs, --ephemeral, ArtifactRef, Windows bootstrap)
+    const browserRef = readBundledSkill("nous/browser");
+    for (const expected of [
+      "nous_browser_open",
+      "nous_browser_act",
+      "nous_browser_inspect",
+      "nous_browser_sso_probe",
+      "nous_browser_close",
+      "L1",
+      "L2",
+      "L0",
+      "allowedRoots",
+      "ArtifactRef",
+      "nous browser profiles",
+      "nous browser tabs",
+      "--ephemeral",
+      "deploy\\windows\\bootstrap-nous-node.ps1",
+      "InteractiveToken",
+    ]) {
+      expect(browserRef?.markdown).toContain(expected);
+    }
+    for (const actionName of BrowserActionNameSchema.options) {
+      expect(browserRef?.markdown).toContain(`\`${actionName}\``);
+    }
+
+    // 5. Keep entrypoint `skills/nous/SKILL.md` slim (~50 tokens frontmatter + minimal body)
+    const rootSkill = readBundledSkill("nous");
+    expect(rootSkill?.markdown.split(/\r?\n/).length).toBeLessThanOrEqual(45);
+  }, 20_000);
 });
+
 
 

@@ -49,6 +49,7 @@ import {
   KnowledgeGuardError,
   KnowledgeRegistry,
   redactSecrets,
+  redactUnknownPayload,
   type BotKnowledgeTarget,
 } from "@nous/knowledge";
 import {
@@ -56,9 +57,12 @@ import {
   ApprovalRequestSchema,
   ApprovalResolutionSchema,
   ArtifactRefSchema,
+  BrowserActionNameSchema,
   BrowserActionParamsSchema,
   BrowserInputEventSchema,
   BrowserLeaseRequestSchema,
+  BrowserListProfilesParamsSchema,
+  BrowserListTabsParamsSchema,
   BrowserSsoProbeParamsSchema,
   BrowserStreamFrameSchema,
   classifyToolCategory,
@@ -79,6 +83,7 @@ import {
   PtyWriteParamsSchema,
   RepoListFilesParamsSchema,
   RepoReadFileParamsSchema,
+  RollbackSessionRequestSchema,
   RpcFrameSchema,
   SessionContextModeSchema,
   SessionEventPushSchema,
@@ -98,6 +103,10 @@ import {
   type AcpPermissionPolicy,
   type ApprovalRequest,
   type ArtifactRef,
+  type BrowserActionParams,
+  type BrowserListProfilesResult,
+  type BrowserListTabsResult,
+  type BrowserTabLease,
   type CanonicalTurnEvent,
   type ChannelRouteRule,
   type CowStrategy,
@@ -112,6 +121,7 @@ import {
   type ProviderCatalogEntry,
   type RepoListFilesResult,
   type RepoReadFileResult,
+  type RollbackRestoreSummary,
   type RolloverChainResponse,
   type SessionContextMode,
   type SkillDraft,
@@ -486,6 +496,185 @@ export interface HubServerOptions {
   generateContinuityBrief?: ContinuityBriefGenerator;
   /** Optional timeout (ms) for async Fast-Tier Continuity Brief generator before deterministic fallback. Default 8_000ms. */
   continuityBriefTimeoutMs?: number;
+  /** Interval (ms) for periodic ArtifactStore.pruneExpired() sweep. Default 10 minutes (0 disables periodic timer). */
+  artifactPruneIntervalMs?: number;
+  /** Interval (ms) for periodic idle browser lease sweep. Default 60s (0 disables periodic timer). */
+  browserLeaseSweepIntervalMs?: number;
+  /** Idle TTL (ms) after which inactive browser leases without an active stream are reclaimed. Default 30 minutes. */
+  browserLeaseIdleTtlMs?: number;
+}
+
+export const MAX_LEASES_PER_SESSION = 5;
+const DEFAULT_ARTIFACT_PRUNE_INTERVAL_MS = 10 * 60_000;
+const DEFAULT_BROWSER_LEASE_SWEEP_INTERVAL_MS = 60_000;
+const DEFAULT_BROWSER_LEASE_IDLE_TTL_MS = 30 * 60_000;
+const BROWSER_SCREENSHOT_ARTIFACT_TTL_MS = 86_400_000;
+
+export interface TrackedBrowserLease {
+  leaseId: string;
+  nodeId: string;
+  profileId: string;
+  sessionId: string;
+  allowedDomains: string[];
+  ephemeral: boolean;
+  lastUsedAt: number;
+  source: "mcp" | "api";
+  tabIndex?: number;
+  targetId?: string;
+  url?: string;
+}
+
+export function normalizeBrowserAllowedDomains(domains?: string[]): string[] {
+  if (!domains || domains.length === 0) return [];
+  const unique = new Set<string>();
+  for (const raw of domains) {
+    let norm = raw.trim().toLowerCase().replace(/\.$/, "");
+    if (!norm) continue;
+    if (norm.startsWith("http://") || norm.startsWith("https://")) {
+      try {
+        norm = new URL(norm).host.toLowerCase().replace(/\.$/, "");
+      } catch {
+        // Keep normalized raw value
+      }
+    }
+    if (norm) unique.add(norm);
+  }
+  return [...unique].sort();
+}
+
+function sameNormalizedStringArray(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export class BrowserLeaseRegistry {
+  private readonly leases = new Map<string, TrackedBrowserLease>();
+
+  public register(lease: TrackedBrowserLease): TrackedBrowserLease {
+    const normalized: TrackedBrowserLease = {
+      ...lease,
+      allowedDomains: normalizeBrowserAllowedDomains(lease.allowedDomains),
+    };
+    this.leases.set(normalized.leaseId, normalized);
+    return normalized;
+  }
+
+  public get(leaseId: string): TrackedBrowserLease | undefined {
+    return this.leases.get(leaseId);
+  }
+
+  public listAll(): TrackedBrowserLease[] {
+    return [...this.leases.values()];
+  }
+
+  public listBySession(sessionId: string): TrackedBrowserLease[] {
+    return [...this.leases.values()]
+      .filter((l) => l.sessionId === sessionId)
+      .sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+  }
+
+  public listByNode(nodeId: string): TrackedBrowserLease[] {
+    return [...this.leases.values()].filter((l) => l.nodeId === nodeId);
+  }
+
+  public countBySession(sessionId: string): number {
+    let count = 0;
+    for (const l of this.leases.values()) {
+      if (l.sessionId === sessionId) count += 1;
+    }
+    return count;
+  }
+
+  public findReusable(params: {
+    sessionId: string;
+    nodeId: string;
+    profileId: string;
+    allowedDomains: string[];
+    ephemeral: boolean;
+  }): TrackedBrowserLease | undefined {
+    const normDomains = normalizeBrowserAllowedDomains(params.allowedDomains);
+    const candidates = this.listBySession(params.sessionId);
+    return candidates.find(
+      (l) =>
+        l.nodeId === params.nodeId &&
+        l.profileId === params.profileId &&
+        l.ephemeral === params.ephemeral &&
+        sameNormalizedStringArray(l.allowedDomains, normDomains),
+    );
+  }
+
+  public resolveForSession(sessionId: string, leaseId?: string): TrackedBrowserLease {
+    if (leaseId && leaseId.trim().length > 0) {
+      const trimmed = leaseId.trim();
+      const lease = this.leases.get(trimmed);
+      if (!lease) {
+        throw new Error(`BROWSER_LEASE_NOT_FOUND: Unknown or expired browser lease "${trimmed}"`);
+      }
+      if (lease.sessionId !== sessionId) {
+        throw new Error(
+          `BROWSER_LEASE_FORBIDDEN: Browser lease "${trimmed}" does not belong to session "${sessionId}"`,
+        );
+      }
+      return lease;
+    }
+    const latest = this.listBySession(sessionId)[0];
+    if (!latest) {
+      throw new Error(
+        `BROWSER_NO_ACTIVE_LEASE: Session "${sessionId}" has no active browser lease. Call nous_browser_open first.`,
+      );
+    }
+    return latest;
+  }
+
+  public touch(leaseId: string, patch?: { url?: string; now?: number }): TrackedBrowserLease | undefined {
+    const lease = this.leases.get(leaseId);
+    if (!lease) return undefined;
+    lease.lastUsedAt = patch?.now ?? Date.now();
+    if (patch?.url !== undefined) {
+      lease.url = patch.url;
+    }
+    return lease;
+  }
+
+  public delete(leaseId: string): TrackedBrowserLease | undefined {
+    const existing = this.leases.get(leaseId);
+    if (existing) {
+      this.leases.delete(leaseId);
+    }
+    return existing;
+  }
+
+  public deleteBySession(sessionId: string): TrackedBrowserLease[] {
+    const removed: TrackedBrowserLease[] = [];
+    for (const [id, lease] of [...this.leases.entries()]) {
+      if (lease.sessionId === sessionId) {
+        this.leases.delete(id);
+        removed.push(lease);
+      }
+    }
+    return removed;
+  }
+
+  public findIdleLeases(
+    maxIdleMs: number,
+    now = Date.now(),
+    isProfileStreamActive?: (nodeId: string, profileId: string) => boolean,
+  ): TrackedBrowserLease[] {
+    const expired: TrackedBrowserLease[] = [];
+    for (const lease of this.leases.values()) {
+      if (now - lease.lastUsedAt <= maxIdleMs) continue;
+      if (isProfileStreamActive?.(lease.nodeId, lease.profileId)) continue;
+      expired.push(lease);
+    }
+    return expired;
+  }
+
+  public clear(): void {
+    this.leases.clear();
+  }
 }
 
 interface ConnectedNode {
@@ -637,7 +826,7 @@ function classifyNodeFsRpcError(
       return { status: 403, body: { error: "SENSITIVE_FILE_BLOCKED", message: msg } };
     }
     if (
-      /invalid\s+(?:baseRef|fromRef|toRef|git\s+ref|refName|branch)|unknown\s+revision|bad\s+revision|ambiguous\s+argument/i.test(
+      /invalid\s+(?:baseRef|fromRef|toRef|git\s+ref|refName|branch|reference)|unknown\s+revision|bad\s+revision|ambiguous\s+argument|not\s+a\s+valid\s+object\s+name|not\s+a\s+tree\s+object/i.test(
         msg,
       )
     ) {
@@ -667,18 +856,73 @@ function classifyNodeFsRpcError(
   return null;
 }
 
-function redactUnknownSecrets(value: unknown, depth = 0): unknown {
-  if (depth > 8 || value === null || value === undefined) return value;
-  if (typeof value === "string") return redactSecrets(value);
-  if (Array.isArray(value)) return value.map((item) => redactUnknownSecrets(item, depth + 1));
-  if (typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = redactUnknownSecrets(v, depth + 1);
-    }
-    return out;
+function classifyBrowserRpcError(
+  err: unknown,
+): { status: 400 | 403 | 404 | 503; body: { error: string; message: string } } | null {
+  if (err instanceof NodeNotConnectedError) {
+    return { status: 503, body: { error: "NODE_OFFLINE", message: err.message } };
   }
-  return value;
+  if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+    return { status: 400, body: { error: "INVALID_REQUEST", message: err.message } };
+  }
+  if (err instanceof Error) {
+    const msg = err.message;
+    if (/\bBROWSER_DOMAIN_BLOCKED\b/.test(msg)) {
+      return { status: 403, body: { error: "BROWSER_DOMAIN_BLOCKED", message: msg } };
+    }
+    if (/\bBROWSER_SCHEME_BLOCKED\b/.test(msg)) {
+      return { status: 400, body: { error: "BROWSER_SCHEME_BLOCKED", message: msg } };
+    }
+    if (/\bUPLOAD_REQUIRES_ALLOWED_ROOTS\b/.test(msg)) {
+      return { status: 403, body: { error: "UPLOAD_REQUIRES_ALLOWED_ROOTS", message: msg } };
+    }
+    if (/\bUPLOAD_SENSITIVE_PATH\b/.test(msg)) {
+      return { status: 403, body: { error: "UPLOAD_SENSITIVE_PATH", message: msg } };
+    }
+    if (/\bUPLOAD_SENSITIVE_FILE\b/.test(msg)) {
+      return { status: 403, body: { error: "UPLOAD_SENSITIVE_FILE", message: msg } };
+    }
+    if (/\bUPLOAD_INVALID_FILES\b/.test(msg)) {
+      return { status: 400, body: { error: "UPLOAD_INVALID_FILES", message: msg } };
+    }
+    if (/\bUPLOAD_TOO_MANY_FILES\b/.test(msg)) {
+      return { status: 400, body: { error: "UPLOAD_TOO_MANY_FILES", message: msg } };
+    }
+    if (/\bUPLOAD_FILE_NOT_FOUND\b/.test(msg)) {
+      return { status: 400, body: { error: "UPLOAD_FILE_NOT_FOUND", message: msg } };
+    }
+    if (/\bUPLOAD_NOT_REGULAR_FILE\b/.test(msg)) {
+      return { status: 400, body: { error: "UPLOAD_NOT_REGULAR_FILE", message: msg } };
+    }
+    if (/\bUPLOAD_FILE_TOO_LARGE\b/.test(msg)) {
+      return { status: 400, body: { error: "UPLOAD_FILE_TOO_LARGE", message: msg } };
+    }
+    if (/\bSENSITIVE_FILE_BLOCKED\b/.test(msg)) {
+      return { status: 403, body: { error: "SENSITIVE_FILE_BLOCKED", message: msg } };
+    }
+    if (/\bPATH_OUTSIDE_ALLOWED_ROOTS\b|outside\s+allowed\s*roots/i.test(msg)) {
+      return { status: 403, body: { error: "PATH_OUTSIDE_ALLOWED_ROOTS", message: msg } };
+    }
+    if (STALE_BROWSER_LEASE_RE.test(msg)) {
+      return { status: 404, body: { error: "BROWSER_LEASE_NOT_FOUND", message: msg } };
+    }
+  }
+  return null;
+}
+
+const STALE_BROWSER_LEASE_RE = /\bBROWSER_LEASE_NOT_FOUND\b|Unknown(?: or released)? browser(?: tab)? lease/i;
+
+function unwrapAcquiredBrowserLease(raw: unknown): BrowserTabLease | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as { lease?: unknown; leaseId?: unknown };
+  const candidate =
+    record.lease && typeof record.lease === "object" && !Array.isArray(record.lease)
+      ? (record.lease as Partial<BrowserTabLease>)
+      : (record as Partial<BrowserTabLease>);
+  if (typeof candidate.leaseId === "string" && candidate.leaseId.trim().length > 0) {
+    return candidate as BrowserTabLease;
+  }
+  return null;
 }
 
 function sanitizeApprovalRequestForPersistence(req: ApprovalRequest): ApprovalRequest {
@@ -691,7 +935,7 @@ function sanitizeApprovalRequestForPersistence(req: ApprovalRequest): ApprovalRe
     ...(typeof req.matchedSnippet === "string"
       ? { matchedSnippet: redactSecrets(req.matchedSnippet) }
       : {}),
-    ...(req.rawInput !== undefined ? { rawInput: redactUnknownSecrets(req.rawInput) } : {}),
+    ...(req.rawInput !== undefined ? { rawInput: redactUnknownPayload(req.rawInput) } : {}),
   };
 }
 
@@ -1083,6 +1327,7 @@ export class HubServer {
   public readonly channels: ChannelGateway;
   public readonly tools: ControlledToolGateway;
   public readonly cron: HubCronScheduler;
+  public readonly browserLeases = new BrowserLeaseRegistry();
   public readonly app: Hono;
   public readonly apiToken: string;
 
@@ -1091,6 +1336,8 @@ export class HubServer {
   private staleTurnTimer: NodeJS.Timeout | null = null;
   private nodeHealthTimer: NodeJS.Timeout | null = null;
   private uiHeartbeatTimer: NodeJS.Timeout | null = null;
+  private artifactPruneTimer: NodeJS.Timeout | null = null;
+  private browserLeaseSweepTimer: NodeJS.Timeout | null = null;
   private readonly nodes = new Map<string, ConnectedNode>();
   private readonly uiClients = new Set<WebSocket>();
   private readonly uiClientAlive = new WeakMap<WebSocket, boolean>();
@@ -1129,6 +1376,9 @@ export class HubServer {
   private readonly nodeMaxMissedPongs: number;
   private readonly nodeHeartbeatTimeoutMs: number;
   private readonly uiPingIntervalMs: number;
+  private readonly artifactPruneIntervalMs: number;
+  private readonly browserLeaseSweepIntervalMs: number;
+  private readonly browserLeaseIdleTtlMs: number;
   private readonly maxArtifactUploadBytes: number;
   private readonly staticMcpServers: McpServerConfig[];
   private readonly host: string;
@@ -1191,6 +1441,10 @@ export class HubServer {
     this.nodeMaxMissedPongs = Math.max(1, opts.nodeMaxMissedPongs ?? 2);
     this.nodeHeartbeatTimeoutMs = Math.max(100, opts.nodeHeartbeatTimeoutMs ?? 45_000);
     this.uiPingIntervalMs = opts.uiPingIntervalMs ?? UI_WS_PING_INTERVAL_MS;
+    this.artifactPruneIntervalMs = opts.artifactPruneIntervalMs ?? DEFAULT_ARTIFACT_PRUNE_INTERVAL_MS;
+    this.browserLeaseSweepIntervalMs =
+      opts.browserLeaseSweepIntervalMs ?? DEFAULT_BROWSER_LEASE_SWEEP_INTERVAL_MS;
+    this.browserLeaseIdleTtlMs = Math.max(1, opts.browserLeaseIdleTtlMs ?? DEFAULT_BROWSER_LEASE_IDLE_TTL_MS);
     this.maxArtifactUploadBytes = Math.max(1, opts.maxArtifactUploadBytes ?? MAX_ARTIFACT_UPLOAD_BYTES);
     this.staticMcpServers = (opts.mcpServers ?? []).map((srv) => McpServerConfigSchema.parse(srv));
     this.trustedKeys = new Map(Object.entries(opts.trustedNodeKeys ?? {}));
@@ -1885,6 +2139,31 @@ export class HubServer {
       this.uiHeartbeatTimer.unref?.();
     }
 
+    // Shared Infra #2: prune expired artifacts on startup and periodically (default 10m)
+    try {
+      this.artifacts.pruneExpired();
+    } catch {
+      // Best-effort startup expiry sweep
+    }
+    if (this.artifactPruneIntervalMs > 0) {
+      this.artifactPruneTimer = setInterval(() => {
+        try {
+          this.artifacts.pruneExpired();
+        } catch {
+          // Best-effort periodic expiry sweep
+        }
+      }, this.artifactPruneIntervalMs);
+      this.artifactPruneTimer.unref?.();
+    }
+
+    // Part B4: periodic idle browser lease reclamation (default 60s interval, 30m idle TTL)
+    if (this.browserLeaseSweepIntervalMs > 0) {
+      this.browserLeaseSweepTimer = setInterval(() => {
+        void this.reapIdleBrowserLeases().catch(() => undefined);
+      }, this.browserLeaseSweepIntervalMs);
+      this.browserLeaseSweepTimer.unref?.();
+    }
+
     return {
       host: this.host,
       port: this.boundPort,
@@ -1907,6 +2186,14 @@ export class HubServer {
       clearInterval(this.uiHeartbeatTimer);
       this.uiHeartbeatTimer = null;
     }
+    if (this.artifactPruneTimer) {
+      clearInterval(this.artifactPruneTimer);
+      this.artifactPruneTimer = null;
+    }
+    if (this.browserLeaseSweepTimer) {
+      clearInterval(this.browserLeaseSweepTimer);
+      this.browserLeaseSweepTimer = null;
+    }
     this.cron.stop();
     this.outbox.stop();
     this.unsubscribeBus();
@@ -1924,6 +2211,7 @@ export class HubServer {
       for (const ws of set) ws.close();
     }
     this.browserClients.clear();
+    this.browserLeases.clear();
 
     for (const set of this.ptyClients.values()) {
       for (const ws of set) ws.close();
@@ -3257,6 +3545,182 @@ export class HubServer {
     this.sessionBriefHashes.delete(sessionId);
     this.toolCallCategoriesBySession.delete(sessionId);
     this.tools.clearSessionState(sessionId);
+    this.reclaimSessionBrowserLeases(sessionId);
+  }
+
+  public hasActiveBrowserStream(nodeId: string, profileId: string): boolean {
+    const clients = this.browserClients.get(`${nodeId}::${profileId}`);
+    return Boolean(clients && clients.size > 0);
+  }
+
+  private reclaimSessionBrowserLeases(sessionId: string): void {
+    const removed = this.browserLeases.deleteBySession(sessionId);
+    for (const lease of removed) {
+      if (this.isNodeConnected(lease.nodeId)) {
+        void this.callNodeRpc(
+          lease.nodeId,
+          "browser.release",
+          { leaseId: lease.leaseId },
+          { priority: "control", timeoutMs: 10_000 },
+        ).catch(() => undefined);
+      }
+    }
+  }
+
+  public async reapIdleBrowserLeases(
+    now = Date.now(),
+    maxIdleMs = this.browserLeaseIdleTtlMs,
+  ): Promise<string[]> {
+    const expired = this.browserLeases.findIdleLeases(maxIdleMs, now, (nodeId, profileId) =>
+      this.hasActiveBrowserStream(nodeId, profileId),
+    );
+    const reapedIds: string[] = [];
+    for (const lease of expired) {
+      this.browserLeases.delete(lease.leaseId);
+      reapedIds.push(lease.leaseId);
+      if (this.isNodeConnected(lease.nodeId)) {
+        await this.callNodeRpc(
+          lease.nodeId,
+          "browser.release",
+          { leaseId: lease.leaseId },
+          { priority: "control", timeoutMs: 10_000 },
+        ).catch(() => undefined);
+      }
+    }
+    return reapedIds;
+  }
+
+  private reconcileNodeBrowserLeases(
+    nodeId: string,
+    activeBrowserLeases: BrowserTabLease[],
+  ): void {
+    const reportedIds = new Set(activeBrowserLeases.map((l) => l.leaseId));
+
+    // 1. Drop Hub-side leases for this node that are no longer reported by the node
+    for (const hubLease of this.browserLeases.listByNode(nodeId)) {
+      if (!reportedIds.has(hubLease.leaseId)) {
+        this.browserLeases.delete(hubLease.leaseId);
+      }
+    }
+
+    // 2. Reconcile each lease reported by the reconnecting node
+    const now = Date.now();
+    for (const reported of activeBrowserLeases) {
+      const existing = this.browserLeases.get(reported.leaseId);
+      const isApiOrTakeover =
+        existing?.source === "api" ||
+        reported.sessionId === "web-takeover" ||
+        reported.owner === "human";
+
+      if (isApiOrTakeover) {
+        this.browserLeases.register({
+          leaseId: reported.leaseId,
+          nodeId,
+          profileId: reported.profileId,
+          sessionId: reported.sessionId,
+          allowedDomains: existing?.allowedDomains ?? [],
+          ephemeral: existing?.ephemeral ?? false,
+          lastUsedAt: Math.max(
+            existing?.lastUsedAt ?? 0,
+            reported.lastUsedAt ?? reported.createdAt ?? now,
+          ),
+          source: "api",
+          tabIndex: reported.tabIndex,
+          targetId: reported.targetId,
+          url: reported.url ?? existing?.url,
+        });
+        continue;
+      }
+
+      const sess = this.orchestrator.getSession(reported.sessionId);
+      if (!sess || sess.status === "closed" || sess.archived) {
+        this.browserLeases.delete(reported.leaseId);
+        void this.callNodeRpc(
+          nodeId,
+          "browser.release",
+          { leaseId: reported.leaseId },
+          { priority: "control", timeoutMs: 10_000 },
+        ).catch(() => undefined);
+        continue;
+      }
+
+      // Live active session: adopt/refresh lease in Hub registry
+      this.browserLeases.register({
+        leaseId: reported.leaseId,
+        nodeId,
+        profileId: reported.profileId,
+        sessionId: reported.sessionId,
+        allowedDomains: existing?.allowedDomains ?? [],
+        ephemeral: existing?.ephemeral ?? false,
+        lastUsedAt: Math.max(
+          existing?.lastUsedAt ?? 0,
+          reported.lastUsedAt ?? reported.createdAt ?? now,
+        ),
+        source: existing?.source ?? "mcp",
+        tabIndex: reported.tabIndex,
+        targetId: reported.targetId,
+        url: reported.url ?? existing?.url,
+      });
+    }
+  }
+
+  private materializeBrowserActionResult(
+    result: unknown,
+    opts: { sessionId?: string; baseUrl?: string } = {},
+  ): Record<string, unknown> {
+    if (!result || typeof result !== "object" || Array.isArray(result)) {
+      return { output: typeof result === "string" ? redactSecrets(result) : String(result ?? "") };
+    }
+    const raw = result as Record<string, unknown>;
+    const safeBase: Record<string, unknown> = { ...raw };
+    if (typeof safeBase.output === "string") {
+      safeBase.output = redactSecrets(safeBase.output);
+    }
+    const shotRaw = raw.screenshot;
+    if (
+      shotRaw &&
+      typeof shotRaw === "object" &&
+      !Array.isArray(shotRaw) &&
+      typeof (shotRaw as { base64?: unknown }).base64 === "string" &&
+      (shotRaw as { base64: string }).base64.length > 0
+    ) {
+      const shot = shotRaw as {
+        mimeType?: unknown;
+        base64: string;
+        byteSize?: unknown;
+        annotations?: unknown;
+      };
+      const mimeType =
+        typeof shot.mimeType === "string" && shot.mimeType.trim().length > 0
+          ? shot.mimeType.trim()
+          : "image/jpeg";
+      const data = Buffer.from(shot.base64, "base64");
+      const stored = this.artifacts.put({
+        data,
+        mimeType,
+        ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+        ttlMs: BROWSER_SCREENSHOT_ARTIFACT_TTL_MS,
+      });
+      const token = this.artifacts.signToken(stored.id, BROWSER_SCREENSHOT_ARTIFACT_TTL_MS);
+      const effectiveBaseUrl = opts.baseUrl ?? this.baseUrl;
+      const ext = mimeType === "image/png" ? "png" : mimeType === "image/webp" ? "webp" : "jpg";
+      const artifactRef: ArtifactRef = {
+        artifactId: stored.id,
+        mime: stored.mimeType,
+        byteSize: stored.byteSize,
+        sha256: stored.sha256,
+        filename: `browser-screenshot-${stored.id.slice(-8)}.${ext}`,
+        downloadUrl: `${effectiveBaseUrl}/api/v1/artifacts/${encodeURIComponent(stored.id)}?token=${encodeURIComponent(token)}`,
+      };
+      delete safeBase.screenshot;
+      return {
+        ...safeBase,
+        artifact: artifactRef,
+        screenshot: artifactRef,
+        ...(Array.isArray(shot.annotations) ? { annotations: shot.annotations } : {}),
+      };
+    }
+    return safeBase;
   }
 
   private enrichRolloverEventPayload(
@@ -3402,6 +3866,23 @@ export class HubServer {
     };
   }
 
+  private redactToolOutputString(raw: string): string {
+    const textRedacted = redactSecrets(raw);
+    const trimmed = raw.trim();
+    if (
+      (trimmed.startsWith("{") || trimmed.startsWith("[")) &&
+      /"(?:set-)?cookie"|"(?:proxy-)?authorization"|"x-(?:api-key|auth-token)"/i.test(textRedacted)
+    ) {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        return JSON.stringify(redactUnknownPayload(parsed));
+      } catch {
+        // Fall through to text-level redaction if malformed JSON
+      }
+    }
+    return textRedacted;
+  }
+
   private enrichIncomingTurnEvent(sessionId: string, event: CanonicalTurnEvent): CanonicalTurnEvent {
     if (event.type === "tool_start") {
       const toolCategory: ToolCategory = event.toolCategory ?? classifyToolCategory(event.name);
@@ -3422,6 +3903,8 @@ export class HubServer {
       const batchId = event.batchId ?? inputLinkage.batchId;
       return {
         ...event,
+        name: redactSecrets(event.name),
+        input: redactUnknownPayload(event.input),
         toolCategory,
         ...(delegatedSessionId ? { delegatedSessionId } : {}),
         ...(batchId ? { batchId } : {}),
@@ -3444,8 +3927,13 @@ export class HubServer {
         event.toolCategory ?? cachedCategory ?? (hasDelegationLinkage ? "delegate" : undefined);
       const delegatedSessionId = event.delegatedSessionId ?? outputLinkage.delegatedSessionId;
       const batchId = event.batchId ?? outputLinkage.batchId;
+      const redactedOutput =
+        typeof event.output === "string"
+          ? this.redactToolOutputString(event.output)
+          : JSON.stringify(redactUnknownPayload(event.output));
       return {
         ...event,
+        output: redactedOutput,
         ...(toolCategory ? { toolCategory } : {}),
         ...(delegatedSessionId ? { delegatedSessionId } : {}),
         ...(batchId ? { batchId } : {}),
@@ -5437,6 +5925,9 @@ export class HubServer {
         if (!archived) {
           throw new Error(`WORKSTREAM_NOT_FOUND: Unknown workstream ${ws.id}`);
         }
+        for (const archivedSid of archived.archivedSessionIds) {
+          this.reclaimSessionBrowserLeases(archivedSid);
+        }
         this.wakeAffectedBatchParents(archiveAffectedBatchParents);
         this.broadcastWorkstreamUpdate(ws.id, "archived", {
           archivedSessionIds: archived.archivedSessionIds,
@@ -5732,6 +6223,476 @@ export class HubServer {
         commandPreview: String(args.markdown ?? "").slice(0, 300),
       }),
     );
+
+    // ---------- Part B4: Native Web CUA Browser MCP Tools (PR-1: 5 L1 tools, upload escalates to L2) ----------
+
+    const resolveBrowserNodeId = (args: Record<string, unknown>, sessionId: string): string => {
+      const sess = this.orchestrator.getSession(sessionId);
+      const explicit =
+        typeof args.nodeId === "string" && args.nodeId.trim().length > 0 ? args.nodeId.trim() : "";
+      const targetNodeId = explicit || sess?.nodeId || "";
+      if (!targetNodeId) {
+        throw new Error("NODE_REQUIRED: Unable to determine target nodeId for browser tool");
+      }
+      return targetNodeId;
+    };
+
+    // 1. L1: Open URL in a managed browser tab lease (reuses matching lease or acquires up to MAX_LEASES_PER_SESSION)
+    this.tools.registerTool(
+      {
+        name: "nous_browser_open",
+        description:
+          "Open a URL in a session-scoped browser tab lease on a Node (defaults to caller session's Node), reusing an identical (nodeId, profileId, allowedDomains, ephemeral) lease when present, and return an interactive accessibility snapshot (`snapshot -i`).",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            profileId: { type: "string", description: "Persistent browser profile ID (e.g. 'work-sso', 'default')" },
+            url: { type: "string", description: "Target http(s) URL to open" },
+            allowedDomains: {
+              type: "array",
+              items: { type: "string" },
+              description: "Optional domain allowlist enforced for this browser lease",
+            },
+            ephemeral: {
+              type: "boolean",
+              description: "When true, use an isolated non-persistent session with strict native domain containment",
+            },
+          },
+          required: ["profileId", "url"],
+        },
+      },
+      async (args, ctx) => {
+        const profileId = typeof args.profileId === "string" ? args.profileId.trim() : "";
+        if (!profileId) {
+          throw new Error("INVALID_ARGUMENT: `profileId` must be a non-empty string");
+        }
+        const rawUrl = typeof args.url === "string" ? args.url.trim() : "";
+        if (!rawUrl) {
+          throw new Error("INVALID_ARGUMENT: `url` must be a non-empty URL string");
+        }
+        if (
+          args.allowedDomains !== undefined &&
+          (!Array.isArray(args.allowedDomains) ||
+            args.allowedDomains.some((d) => typeof d !== "string"))
+        ) {
+          throw new Error("INVALID_ARGUMENT: `allowedDomains` must be an array of strings");
+        }
+        if (args.ephemeral !== undefined && typeof args.ephemeral !== "boolean") {
+          throw new Error("INVALID_ARGUMENT: `ephemeral` must be a boolean");
+        }
+        const allowedDomains = normalizeBrowserAllowedDomains(
+          args.allowedDomains as string[] | undefined,
+        );
+        const ephemeral = args.ephemeral === true;
+        const leaseReq = BrowserLeaseRequestSchema.parse({
+          profileId,
+          sessionId: ctx.sessionId,
+          initialUrl: rawUrl,
+          allowedDomains,
+          ...(ephemeral ? { ephemeral: true } : {}),
+        });
+        const targetNodeId = resolveBrowserNodeId(args, ctx.sessionId);
+
+        let activeLease = this.browserLeases.findReusable({
+          sessionId: ctx.sessionId,
+          nodeId: targetNodeId,
+          profileId: leaseReq.profileId,
+          allowedDomains,
+          ephemeral,
+        });
+        let reused = false;
+
+        if (activeLease) {
+          try {
+            const openParams = BrowserActionParamsSchema.parse({
+              leaseId: activeLease.leaseId,
+              action: "open",
+              target: rawUrl,
+              observe: false,
+            });
+            await this.callNodeRpc(targetNodeId, "browser.action", openParams, { timeoutMs: 45_000 });
+            this.browserLeases.touch(activeLease.leaseId, { url: rawUrl });
+            reused = true;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (STALE_BROWSER_LEASE_RE.test(msg)) {
+              this.browserLeases.delete(activeLease.leaseId);
+              activeLease = undefined;
+            } else {
+              throw err;
+            }
+          }
+        }
+
+        if (!activeLease) {
+          if (this.browserLeases.countBySession(ctx.sessionId) >= MAX_LEASES_PER_SESSION) {
+            throw new Error(
+              `BROWSER_LEASE_LIMIT_EXCEEDED: Session "${ctx.sessionId}" already holds ${MAX_LEASES_PER_SESSION} active browser leases (max ${MAX_LEASES_PER_SESSION}). Close an unused lease with nous_browser_close first.`,
+            );
+          }
+          const acquiredRaw = await this.callNodeRpc<unknown>(
+            targetNodeId,
+            "browser.acquire",
+            leaseReq,
+            { timeoutMs: 45_000 },
+          );
+          const acquired = unwrapAcquiredBrowserLease(acquiredRaw);
+          if (!acquired) {
+            throw new Error("BROWSER_ACQUIRE_INVALID_RESPONSE: Node returned browser.acquire response without leaseId");
+          }
+          activeLease = this.browserLeases.register({
+            leaseId: acquired.leaseId,
+            nodeId: targetNodeId,
+            profileId: acquired.profileId ?? leaseReq.profileId,
+            sessionId: ctx.sessionId,
+            allowedDomains,
+            ephemeral,
+            lastUsedAt: Date.now(),
+            source: "mcp",
+            tabIndex: acquired.tabIndex,
+            targetId: acquired.targetId,
+            url: acquired.url ?? rawUrl,
+          });
+        }
+
+        const snapParams = BrowserActionParamsSchema.parse({
+          leaseId: activeLease.leaseId,
+          action: "snapshot",
+          delta: false,
+        });
+        const snapRaw = await this.callNodeRpc<{ output?: string }>(
+          targetNodeId,
+          "browser.action",
+          snapParams,
+          { timeoutMs: 45_000 },
+        );
+        this.browserLeases.touch(activeLease.leaseId);
+
+        return {
+          leaseId: activeLease.leaseId,
+          nodeId: targetNodeId,
+          profileId: activeLease.profileId,
+          url: activeLease.url ?? rawUrl,
+          reused,
+          snapshot: typeof snapRaw?.output === "string" ? redactSecrets(snapRaw.output) : "",
+        };
+      },
+    );
+
+    // 2. L1 (escalates to L2 on action === "upload"): Execute structured browser action on owned lease
+    this.tools.registerTool(
+      {
+        name: "nous_browser_act",
+        description:
+          "Execute a structured browser action on a session-owned browser lease (defaults to the caller session's most recently used active lease). Local file upload (`action: 'upload'`) escalates to Owner L2 approval.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            leaseId: { type: "string", description: "Optional lease ID (defaults to session's most recent active lease)" },
+            action: { type: "string", enum: [...BrowserActionNameSchema.options] },
+            target: { type: "string" },
+            value: { type: "string" },
+            observe: { type: "boolean" },
+            delta: { type: "boolean" },
+            selector: { type: "string" },
+            direction: { type: "string", enum: ["up", "down", "left", "right"] },
+            amount: { type: "integer", minimum: 1, maximum: 20_000 },
+            by: { type: "string", enum: ["value", "label"] },
+            files: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 10 },
+            waitMode: { type: "string", enum: ["selector", "text", "url", "load"] },
+            waitState: { type: "string", enum: ["visible", "hidden", "attached", "detached"] },
+            loadState: { type: "string", enum: ["domcontentloaded", "load", "networkidle"] },
+            timeoutMs: { type: "integer", minimum: 1, maximum: 30_000 },
+            dialogAction: { type: "string", enum: ["status", "accept", "dismiss"] },
+            filter: { type: "string" },
+            limit: { type: "integer", minimum: 1, maximum: 50 },
+            clear: { type: "boolean" },
+            fullPage: { type: "boolean" },
+            annotate: { type: "boolean" },
+          },
+          required: ["action"],
+        },
+      },
+      async (args, ctx) => {
+        const explicitLeaseId =
+          typeof args.leaseId === "string" && args.leaseId.trim().length > 0
+            ? args.leaseId.trim()
+            : undefined;
+        const lease = this.browserLeases.resolveForSession(ctx.sessionId, explicitLeaseId);
+
+        const candidate: Record<string, unknown> = {
+          leaseId: lease.leaseId,
+          action: args.action,
+        };
+        const optionalFields: Array<keyof BrowserActionParams> = [
+          "target",
+          "value",
+          "observe",
+          "delta",
+          "selector",
+          "direction",
+          "amount",
+          "by",
+          "files",
+          "waitMode",
+          "waitState",
+          "loadState",
+          "timeoutMs",
+          "dialogAction",
+          "filter",
+          "limit",
+          "clear",
+          "fullPage",
+          "annotate",
+        ];
+        for (const field of optionalFields) {
+          if (args[field] !== undefined) {
+            candidate[field] = args[field];
+          }
+        }
+        if (candidate.action === "open" && candidate.target === undefined && typeof candidate.value === "string") {
+          candidate.target = candidate.value;
+        }
+        const params = BrowserActionParamsSchema.parse(candidate);
+        if (params.action === "upload" && (!params.files || params.files.length === 0)) {
+          throw new Error("INVALID_ARGUMENT: `nous_browser_act` with action 'upload' requires non-empty `files`");
+        }
+
+        const rawRes = await this.callNodeRpc<Record<string, unknown>>(
+          lease.nodeId,
+          "browser.action",
+          params,
+          { timeoutMs: 45_000 },
+        );
+        const navigatedUrl =
+          params.action === "open"
+            ? (typeof params.target === "string" ? params.target : typeof params.value === "string" ? params.value : undefined)
+            : undefined;
+        this.browserLeases.touch(
+          lease.leaseId,
+          navigatedUrl !== undefined ? { url: navigatedUrl } : undefined,
+        );
+        return this.materializeBrowserActionResult(rawRes, { sessionId: ctx.sessionId });
+      },
+      (args) => {
+        const filesList = Array.isArray(args.files)
+          ? args.files.map((f) => String(f)).filter(Boolean)
+          : [];
+        const previewFiles =
+          filesList.length > 0
+            ? filesList.slice(0, 5).join(", ") +
+              (filesList.length > 5 ? ` (+${filesList.length - 5} more)` : "")
+            : "(unspecified)";
+        return {
+          summary: `Upload local file(s) to browser: ${previewFiles}`,
+          commandPreview: `nous_browser_act(action=upload, target=${String(args.target ?? "")}, files=[${previewFiles}])`,
+          matchedRule: "hub_tool:nous_browser_act:upload",
+          matchedSnippet: previewFiles,
+        };
+      },
+      {
+        resolveLevel: (args) => {
+          const action = typeof args.action === "string" ? args.action.trim() : "";
+          if (action === "upload") {
+            const filesList = Array.isArray(args.files)
+              ? args.files.map((f) => String(f)).filter(Boolean)
+              : [];
+            const previewFiles =
+              filesList.length > 0
+                ? filesList.slice(0, 5).join(", ") +
+                  (filesList.length > 5 ? ` (+${filesList.length - 5} more)` : "")
+                : "(unspecified)";
+            return {
+              level: "L2",
+              approvalScopeKey: "upload",
+              summary: `Upload local file(s) to browser: ${previewFiles}`,
+            };
+          }
+          return "L1";
+        },
+      },
+    );
+
+    // 3. L1: Inspect current page state (snapshot, screenshot -> ArtifactRef, errors, console, network, url)
+    this.tools.registerTool(
+      {
+        name: "nous_browser_inspect",
+        description:
+          "Inspect an owned browser lease: 'snapshot', 'screenshot' (stored in ArtifactStore returning compact ArtifactRef, never raw base64), 'errors', 'console', 'network' (redacted summaries), or 'url'.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            leaseId: { type: "string", description: "Optional lease ID (defaults to session's most recent active lease)" },
+            kind: {
+              type: "string",
+              enum: ["snapshot", "screenshot", "errors", "console", "network", "url"],
+            },
+            delta: { type: "boolean" },
+            selector: { type: "string" },
+            filter: { type: "string" },
+            limit: { type: "integer", minimum: 1, maximum: 50 },
+            clear: { type: "boolean" },
+            fullPage: { type: "boolean" },
+            annotate: { type: "boolean" },
+          },
+          required: ["kind"],
+        },
+      },
+      async (args, ctx) => {
+        const kind = typeof args.kind === "string" ? args.kind.trim() : "";
+        const validKinds = new Set(["snapshot", "screenshot", "errors", "console", "network", "url"]);
+        if (!validKinds.has(kind)) {
+          throw new Error(
+            `INVALID_ARGUMENT: \`kind\` must be one of snapshot, screenshot, errors, console, network, url (got "${kind}")`,
+          );
+        }
+        const explicitLeaseId =
+          typeof args.leaseId === "string" && args.leaseId.trim().length > 0
+            ? args.leaseId.trim()
+            : undefined;
+        const lease = this.browserLeases.resolveForSession(ctx.sessionId, explicitLeaseId);
+
+        const mappedAction: BrowserActionParams["action"] =
+          kind === "url" ? "get_url" : (kind as BrowserActionParams["action"]);
+        const params = BrowserActionParamsSchema.parse({
+          leaseId: lease.leaseId,
+          action: mappedAction,
+          ...(args.delta !== undefined ? { delta: args.delta } : {}),
+          ...(args.selector !== undefined ? { selector: args.selector } : {}),
+          ...(args.filter !== undefined ? { filter: args.filter } : {}),
+          ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          ...(args.clear !== undefined ? { clear: args.clear } : {}),
+          ...(args.fullPage !== undefined ? { fullPage: args.fullPage } : {}),
+          ...(args.annotate !== undefined ? { annotate: args.annotate } : {}),
+        });
+
+        const rawRes = await this.callNodeRpc<Record<string, unknown>>(
+          lease.nodeId,
+          "browser.action",
+          params,
+          { timeoutMs: 45_000 },
+        );
+        this.browserLeases.touch(lease.leaseId);
+
+        const materialized = this.materializeBrowserActionResult(rawRes, { sessionId: ctx.sessionId });
+        if (kind === "screenshot" && materialized.artifact && typeof materialized.artifact === "object") {
+          const artifactRef = materialized.artifact as ArtifactRef;
+          return {
+            leaseId: lease.leaseId,
+            nodeId: lease.nodeId,
+            profileId: lease.profileId,
+            kind: "screenshot",
+            ...artifactRef,
+            artifact: artifactRef,
+            screenshot: artifactRef,
+            ...(materialized.annotations !== undefined ? { annotations: materialized.annotations } : {}),
+          };
+        }
+        return {
+          leaseId: lease.leaseId,
+          nodeId: lease.nodeId,
+          profileId: lease.profileId,
+          kind,
+          ...materialized,
+        };
+      },
+    );
+
+    // 4. L1: Probe SSO login health for a browser profile
+    this.tools.registerTool(
+      {
+        name: "nous_browser_sso_probe",
+        description:
+          "Probe whether a persistent browser profile's SSO session is healthy or expired on a Node (defaults to caller session's Node).",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            profileId: { type: "string" },
+            checkUrl: { type: "string" },
+            loginUrlPattern: { type: "string" },
+            expectedSelector: { type: "string" },
+          },
+          required: ["profileId", "checkUrl"],
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveBrowserNodeId(args, ctx.sessionId);
+        const params = BrowserSsoProbeParamsSchema.parse({
+          profileId: args.profileId,
+          checkUrl: args.checkUrl,
+          ...(args.loginUrlPattern !== undefined ? { loginUrlPattern: args.loginUrlPattern } : {}),
+          ...(args.expectedSelector !== undefined ? { expectedSelector: args.expectedSelector } : {}),
+        });
+        return this.callNodeRpc(targetNodeId, "browser.sso_probe", params, { timeoutMs: 45_000 });
+      },
+    );
+
+    // 5. L1: Close/release one or all owned browser leases for the current session
+    this.tools.registerTool(
+      {
+        name: "nous_browser_close",
+        description:
+          "Release one session-owned browser tab lease (by leaseId or most recent active lease) or all leases owned by the current session (`closeAll: true`).",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            leaseId: { type: "string" },
+            closeAll: { type: "boolean" },
+          },
+        },
+      },
+      async (args, ctx) => {
+        if (args.closeAll !== undefined && typeof args.closeAll !== "boolean") {
+          throw new Error("INVALID_ARGUMENT: `closeAll` must be a boolean");
+        }
+        if (args.closeAll === true) {
+          const owned = this.browserLeases.deleteBySession(ctx.sessionId);
+          const releasedLeaseIds: string[] = [];
+          for (const lease of owned) {
+            if (this.isNodeConnected(lease.nodeId)) {
+              await this.callNodeRpc(
+                lease.nodeId,
+                "browser.release",
+                { leaseId: lease.leaseId },
+                { priority: "control", timeoutMs: 15_000 },
+              ).catch(() => undefined);
+            }
+            releasedLeaseIds.push(lease.leaseId);
+          }
+          return {
+            ok: true,
+            releasedLeaseIds,
+            count: releasedLeaseIds.length,
+          };
+        }
+
+        const explicitLeaseId =
+          typeof args.leaseId === "string" && args.leaseId.trim().length > 0
+            ? args.leaseId.trim()
+            : undefined;
+        const lease = this.browserLeases.resolveForSession(ctx.sessionId, explicitLeaseId);
+        this.browserLeases.delete(lease.leaseId);
+        const res = await this.callNodeRpc<Record<string, unknown>>(
+          lease.nodeId,
+          "browser.release",
+          { leaseId: lease.leaseId },
+          { priority: "control", timeoutMs: 15_000 },
+        );
+        return {
+          ok: true,
+          leaseId: lease.leaseId,
+          releasedLeaseIds: [lease.leaseId],
+          ...(res && typeof res === "object" ? res : {}),
+        };
+      },
+    );
   }
 
   // ---------- Parent-Child Async Wakeup & Coalescing ----------
@@ -6008,6 +6969,11 @@ export class HubServer {
 
       if (evt.kind === "session_rolled_over") {
         this.cleanupDeletedSessionMemory(evt.sessionId);
+        return;
+      }
+
+      if (evt.kind === "cancelled") {
+        this.reclaimSessionBrowserLeases(evt.sessionId);
         return;
       }
 
@@ -6525,6 +7491,9 @@ export class HubServer {
             { priority: "control", timeoutMs: 10_000 },
           ).catch(() => undefined);
         }
+
+        // Part B4: Bidirectional reconcile of active browser tab leases reported by reconnecting node
+        this.reconcileNodeBrowserLeases(authedNodeId, reg.data.activeBrowserLeases);
 
         // [PR-A-P2] Revive recently dead-lettered control-lane effects (<=315s, covering NodeAgent 310s approval timeout)
         this.orchestrator.reviveRecentDeadControlEffects(
@@ -7740,6 +8709,9 @@ export class HubServer {
         if (!session) {
           return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
         }
+        if (parsed.archived === true && session.archived) {
+          this.reclaimSessionBrowserLeases(sessionId);
+        }
         if (parsed.workstreamId !== undefined && existing.workstreamId !== session.workstreamId) {
           if (existing.workstreamId) {
             this.broadcastWorkstreamUpdate(existing.workstreamId, "sessions_bound", {
@@ -7964,6 +8936,9 @@ export class HubServer {
       const sessionId = c.req.param("id");
       const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
       const res = this.orchestrator.cancelSessionTree(sessionId, body.reason);
+      for (const cancelledId of res.cancelledSessionIds) {
+        this.reclaimSessionBrowserLeases(cancelledId);
+      }
       this.wakeAffectedBatchParents(res.affectedBatchParents);
       return c.json(res);
     });
@@ -8782,56 +9757,169 @@ export class HubServer {
     app.post("/api/v1/sessions/:id/rollback", async (c) => {
       try {
         const sessionId = c.req.param("id");
-        const sess = this.orchestrator.getSession(sessionId);
-        if (!sess) return c.json({ error: "SESSION_NOT_FOUND" }, 404);
-        const body = (await c.req.json()) as {
-          targetTurnIndex: number;
-          refName?: string;
-          worktreePath?: string;
-          supportsNativeRollback?: boolean;
-        };
-        if (!Number.isInteger(body.targetTurnIndex) || body.targetTurnIndex < 0) {
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
           return c.json(
-            { error: "INVALID_ROLLBACK_TARGET", message: "targetTurnIndex must be an integer >= 0" },
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
             400,
           );
         }
-        const refName =
-          body.refName?.trim() || (body.targetTurnIndex === 0 ? "HEAD" : "");
-        if (!refName) {
-          return c.json({ error: "MISSING_REF_NAME", message: "refName is required when targetTurnIndex > 0" }, 400);
+        const parsed = RollbackSessionRequestSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
         }
-        const worktreePath = body.worktreePath?.trim() || sess.worktreePath || "";
+        const body = parsed.data;
+
+        // Pre-validate session & targetTurn BEFORE any external disk or Node RPC mutation
+        const sess = this.orchestrator.assertCanRollback(sessionId, body.targetTurnIndex);
+        const pendingApprovalsBefore = this.orchestrator
+          .listPendingApprovals(200)
+          .filter((a) => a.sessionId === sessionId);
+
+        const worktreePath = (body.worktreePath ?? sess.worktreePath ?? "").trim();
+        const chatOnly = body.chatOnly === true;
+
+        let restored: RollbackRestoreSummary;
+        let appliedRefName: string | undefined;
+
         if (!worktreePath) {
-          return c.json({ error: "MISSING_WORKTREE_PATH", message: "worktreePath is required for rollback" }, 400);
+          // Case 1: Non-worktree session
+          if (!chatOnly && body.refName && body.refName !== "HEAD") {
+            return c.json(
+              {
+                error: "MISSING_WORKTREE_PATH",
+                message:
+                  "worktreePath is required when restoring an explicit Git checkpoint ref (or pass chatOnly: true to roll back conversation only)",
+              },
+              400,
+            );
+          }
+          restored = { skipped: true, reason: "no_worktree", restoredFiles: 0 };
+          appliedRefName = undefined;
+        } else if (chatOnly) {
+          // Case 2: Worktree session with explicit chatOnly rollback
+          restored = { skipped: true, reason: "chat_only", restoredFiles: 0 };
+          appliedRefName = undefined;
+        } else {
+          // Case 3: Worktree session restoring workspace + conversation
+          const node = this.orchestrator.getNode(sess.nodeId);
+          if (node) {
+            if (
+              !isPathPlatformCompatible(node.platform, worktreePath) ||
+              (node.allowedRoots.length > 0 &&
+                !isUnderRemoteRoot(node.platform, worktreePath, node.allowedRoots))
+            ) {
+              return c.json(
+                {
+                  error: "PATH_OUTSIDE_ALLOWED_ROOTS",
+                  message: `Worktree path "${worktreePath}" is outside allowedRoots for node "${node.id}".`,
+                },
+                400,
+              );
+            }
+          }
+
+          let effectiveRefName: string | undefined;
+          if (body.refName) {
+            effectiveRefName = assertSafeGitRef(body.refName, "refName");
+          } else if (body.targetTurnIndex === 0) {
+            effectiveRefName = "HEAD";
+          } else {
+            const cp = this.orchestrator.getLatestCheckpointForTurn(sessionId, body.targetTurnIndex);
+            effectiveRefName = cp ? assertSafeGitRef(cp.refName, "refName") : undefined;
+          }
+
+          if (!effectiveRefName) {
+            restored = { skipped: true, reason: "no_checkpoint_for_turn", restoredFiles: 0 };
+            appliedRefName = undefined;
+          } else {
+            try {
+              const rpcRes = await this.callNodeRpc<{
+                restoredFiles?: number;
+                removedExtraFiles?: string[];
+                prunedCheckpoints?: number;
+              }>(
+                sess.nodeId,
+                "worktree.restore",
+                {
+                  worktreePath,
+                  refName: effectiveRefName,
+                  sessionId,
+                  pruneAfterTurn: body.targetTurnIndex,
+                },
+                { priority: "control", timeoutMs: 30_000 },
+              );
+              restored = {
+                ...(rpcRes.restoredFiles !== undefined ? { restoredFiles: rpcRes.restoredFiles } : {}),
+                ...(rpcRes.removedExtraFiles !== undefined
+                  ? { removedExtraFiles: rpcRes.removedExtraFiles }
+                  : {}),
+                ...(rpcRes.prunedCheckpoints !== undefined
+                  ? { prunedCheckpoints: rpcRes.prunedCheckpoints }
+                  : {}),
+              };
+              appliedRefName = effectiveRefName;
+            } catch (rpcErr) {
+              const mapped = classifyNodeFsRpcError(rpcErr, { notFoundCode: "INVALID_WORKTREE_PATH" });
+              if (mapped) {
+                const hint =
+                  "You can retry with chatOnly: true to roll back conversation state without restoring workspace files.";
+                const message = mapped.body.message.includes("chatOnly")
+                  ? mapped.body.message
+                  : `${mapped.body.message} (${hint})`;
+                return c.json({ error: mapped.body.error, message }, mapped.status);
+              }
+              throw rpcErr;
+            }
+          }
         }
-        const restored = await this.callNodeRpc<{
-          restoredFiles?: number;
-          removedExtraFiles?: string[];
-          prunedCheckpoints?: number;
-        }>(
-          sess.nodeId,
-          "worktree.restore",
-          {
-            worktreePath,
-            refName,
-            sessionId,
-            pruneAfterTurn: body.targetTurnIndex,
-          },
-          { priority: "control", timeoutMs: 30_000 },
-        );
+
         const prep = this.orchestrator.prepareRollback({
           sessionId,
           targetTurn: body.targetTurnIndex,
           supportsNativeRollback: body.supportsNativeRollback ?? false,
-          refName,
-          restoredFiles: restored.restoredFiles,
-          removedExtraFiles: restored.removedExtraFiles,
+          ...(appliedRefName ? { refName: appliedRefName } : {}),
+          ...(restored.reason ? { restoreSkippedReason: restored.reason } : {}),
+          ...(restored.restoredFiles !== undefined ? { restoredFiles: restored.restoredFiles } : {}),
+          ...(restored.removedExtraFiles !== undefined
+            ? { removedExtraFiles: restored.removedExtraFiles }
+            : {}),
         });
+
+        if (pendingApprovalsBefore.length > 0) {
+          this.broadcastUi({
+            scope: "durable",
+            event: {
+              kind: "approvals_updated",
+              sessionId,
+              payload: {
+                reason: "rollback",
+                sessionId,
+                cancelledApprovals: pendingApprovalsBefore.map((a) => a.approvalId),
+              },
+              createdAt: Date.now(),
+            },
+          });
+        }
+
         return c.json({ ok: true, restored, rollback: prep });
       } catch (err) {
         if (err instanceof GuardrailError) {
-          return c.json({ error: err.code, message: err.message }, 400);
+          const status = err.code === "SESSION_NOT_FOUND" ? 404 : 400;
+          return c.json({ error: err.code, message: err.message }, status);
         }
         throw err;
       }
@@ -9595,6 +10683,10 @@ export class HubServer {
           return c.json({ error: "WORKSTREAM_NOT_FOUND", message: `Unknown workstream: ${id}` }, 404);
         }
 
+        for (const archivedSid of archived.archivedSessionIds) {
+          this.reclaimSessionBrowserLeases(archivedSid);
+        }
+
         this.wakeAffectedBatchParents(archiveAffectedBatchParents);
         this.broadcastWorkstreamUpdate(id, "archived", {
           archivedSessionIds: archived.archivedSessionIds,
@@ -9904,34 +10996,229 @@ export class HubServer {
       return c.json(res);
     });
 
-    // ---------- Phase 3: Browser Engine (agent-browser) Leases & SSO Probes ----------
+    // ---------- Phase 3 / v0.7.3 Part B4: Browser Engine (agent-browser) Leases, Profiles, Tabs & SSO Probes ----------
+
+    app.get("/api/v1/nodes/:nodeId/browser/profiles", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        const includeSizeRaw = c.req.query("includeSize");
+        let includeSize = false;
+        if (includeSizeRaw !== undefined) {
+          const norm = includeSizeRaw.trim().toLowerCase();
+          if (norm === "true" || norm === "1") {
+            includeSize = true;
+          } else if (norm === "false" || norm === "0") {
+            includeSize = false;
+          } else {
+            return c.json(
+              { error: "INVALID_REQUEST", message: "includeSize query param must be true or false" },
+              400,
+            );
+          }
+        }
+        const params = BrowserListProfilesParamsSchema.parse({ includeSize });
+        const res = await this.callNodeRpc<BrowserListProfilesResult>(
+          nodeId,
+          "browser.list_profiles",
+          params,
+          { timeoutMs: 30_000 },
+        );
+        return c.json(res);
+      } catch (err) {
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.get("/api/v1/nodes/:nodeId/browser/profiles/:profileId/tabs", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        const profileId = c.req.param("profileId");
+        const parsed = BrowserListTabsParamsSchema.safeParse({ profileId });
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "profileId"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const res = await this.callNodeRpc<BrowserListTabsResult>(
+          nodeId,
+          "browser.list_tabs",
+          parsed.data,
+          { timeoutMs: 30_000 },
+        );
+        return c.json(res);
+      } catch (err) {
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
 
     app.post("/api/v1/nodes/:nodeId/browser/lease", async (c) => {
-      const nodeId = c.req.param("nodeId");
-      const body = BrowserLeaseRequestSchema.parse(await c.req.json());
-      const res = await this.callNodeRpc(nodeId, "browser.acquire", body, { timeoutMs: 45_000 });
-      return c.json(res, 201);
+      try {
+        const nodeId = c.req.param("nodeId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = BrowserLeaseRequestSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const body = parsed.data;
+        const res = await this.callNodeRpc<Record<string, unknown>>(nodeId, "browser.acquire", body, {
+          timeoutMs: 45_000,
+        });
+        const lease = unwrapAcquiredBrowserLease(res);
+        if (lease) {
+          this.browserLeases.register({
+            leaseId: lease.leaseId,
+            nodeId,
+            profileId: lease.profileId ?? body.profileId,
+            sessionId: lease.sessionId ?? body.sessionId,
+            allowedDomains: normalizeBrowserAllowedDomains(body.allowedDomains),
+            ephemeral: body.ephemeral === true,
+            lastUsedAt: lease.lastUsedAt ?? lease.createdAt ?? Date.now(),
+            source: "api",
+            tabIndex: lease.tabIndex,
+            targetId: lease.targetId,
+            url: lease.url ?? body.initialUrl,
+          });
+        }
+        return c.json(res, 201);
+      } catch (err) {
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
     });
 
     app.post("/api/v1/nodes/:nodeId/browser/action", async (c) => {
-      const nodeId = c.req.param("nodeId");
-      const body = BrowserActionParamsSchema.parse(await c.req.json());
-      const res = await this.callNodeRpc(nodeId, "browser.action", body, { timeoutMs: 45_000 });
-      return c.json(res);
+      try {
+        const nodeId = c.req.param("nodeId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = BrowserActionParamsSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const body = parsed.data;
+        const rawRes = await this.callNodeRpc<Record<string, unknown>>(nodeId, "browser.action", body, {
+          timeoutMs: 45_000,
+        });
+        const navigatedUrl =
+          body.action === "open"
+            ? (typeof body.target === "string" ? body.target : typeof body.value === "string" ? body.value : undefined)
+            : undefined;
+        const tracked = this.browserLeases.touch(
+          body.leaseId,
+          navigatedUrl !== undefined ? { url: navigatedUrl } : undefined,
+        );
+        const reqBaseUrl = this.resolveRequestBaseUrl({
+          host: c.req.header("host"),
+          xForwardedProto: c.req.header("x-forwarded-proto"),
+        });
+        const materialized = this.materializeBrowserActionResult(rawRes, {
+          sessionId: tracked?.sessionId,
+          baseUrl: reqBaseUrl,
+        });
+        return c.json(materialized);
+      } catch (err) {
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
     });
 
     app.delete("/api/v1/nodes/:nodeId/browser/lease/:leaseId", async (c) => {
-      const nodeId = c.req.param("nodeId");
-      const leaseId = c.req.param("leaseId");
-      const res = await this.callNodeRpc(nodeId, "browser.release", { leaseId }, { timeoutMs: 15_000 });
-      return c.json(res);
+      try {
+        const nodeId = c.req.param("nodeId");
+        const leaseId = c.req.param("leaseId");
+        this.browserLeases.delete(leaseId);
+        const res = await this.callNodeRpc(nodeId, "browser.release", { leaseId }, { timeoutMs: 15_000 });
+        return c.json(res);
+      } catch (err) {
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
     });
 
     app.post("/api/v1/nodes/:nodeId/browser/sso-probe", async (c) => {
-      const nodeId = c.req.param("nodeId");
-      const body = BrowserSsoProbeParamsSchema.parse(await c.req.json());
-      const res = await this.callNodeRpc(nodeId, "browser.sso_probe", body, { timeoutMs: 45_000 });
-      return c.json(res);
+      try {
+        const nodeId = c.req.param("nodeId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = BrowserSsoProbeParamsSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const res = await this.callNodeRpc(nodeId, "browser.sso_probe", parsed.data, { timeoutMs: 45_000 });
+        return c.json(res);
+      } catch (err) {
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
     });
 
     // Optional built Web PWA static serving (for `nous all-in-one` / production Hub)

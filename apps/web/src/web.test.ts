@@ -35,6 +35,7 @@ import {
   WORKSTREAM_DOC_MAX_BYTES,
   WORKSTREAM_DOC_SLUG_RE,
   type SessionSummary,
+  type UploadedArtifactRef,
   type WorkstreamWorktreeHealth,
 } from "./lib/api.js";
 import {
@@ -70,11 +71,15 @@ import { SKILL_SLUG_RE } from "./components/BotKnowledgeEditor.js";
 import { parseHighlightedSnippetSegments } from "./components/CommandPalette.js";
 import { ConfirmQueueController } from "./components/ConfirmDialog.js";
 import {
+  buildRollbackResendPlan,
   evaluateLiveRolloverEvent,
+  executeRollbackAndResend,
   extractBodyHeartbeats,
   filterDelegationChildSessions,
   groupChildReportsForTurn,
   highlightApprovalCommandLines,
+  isSessionTurnActive,
+  mergeReloadedSessionEvents,
   resolveSessionPropSyncAction,
   shouldReloadConversationEvents,
 } from "./components/ConversationStage.js";
@@ -2366,7 +2371,349 @@ describe("@nous/web cockpit utilities", () => {
       workstreamId: null,
     });
   });
+
+  // =========================================================================
+  // v0.7.3 Part A: Rollback UX, Partial-Failure Recovery & Pagination Guards
+  // =========================================================================
+
+  it("v0.7.3 Part A: buildRollbackResendPlan builds chat-only payloads & 3-way confirmation copy for non-worktree and worktree sessions", () => {
+    // 1. Non-worktree Turn 1 -> targetTurnIndex=0 only (NO refName, NO worktreePath), pure chat-only copy
+    const nonWtTurn1 = buildRollbackResendPlan({
+      turnIndex: 1,
+      nextPrompt: "重新梳理方案",
+      actionLabel: "重试",
+      worktreePath: null,
+    });
+    expect(nonWtTurn1.mode).toBe("chat_only");
+    expect(nonWtTurn1.hasWorktree).toBe(false);
+    expect(nonWtTurn1.targetTurnIndex).toBe(0);
+    expect(nonWtTurn1.targetRefName).toBeUndefined();
+    expect(nonWtTurn1.payload).toEqual({ targetTurnIndex: 0 });
+    expect("refName" in nonWtTurn1.payload).toBe(false);
+    expect("worktreePath" in nonWtTurn1.payload).toBe(false);
+    expect(nonWtTurn1.confirm.description).toContain("会话初始状态（将撤销第 1 轮起的对话记录）");
+    expect(nonWtTurn1.confirm.description).not.toContain("HEAD");
+    expect(nonWtTurn1.confirm.description).not.toContain("代码");
+    expect(nonWtTurn1.confirm.description).not.toContain("Git");
+
+    // 2. Non-worktree (whitespace worktreePath) Turn 2 -> targetTurnIndex=1 only, ignores any stale refName
+    const nonWtTurn2 = buildRollbackResendPlan({
+      turnIndex: 2,
+      nextPrompt: "补充边界条件",
+      actionLabel: "编辑重发",
+      worktreePath: "   ",
+      prevTurnCheckpointRefName: "refs/agentos/checkpoints/sess_1/turn/1",
+    });
+    expect(nonWtTurn2.mode).toBe("chat_only");
+    expect(nonWtTurn2.hasWorktree).toBe(false);
+    expect(nonWtTurn2.targetTurnIndex).toBe(1);
+    expect(nonWtTurn2.targetRefName).toBeUndefined();
+    expect(nonWtTurn2.payload).toEqual({ targetTurnIndex: 1 });
+    expect("refName" in nonWtTurn2.payload).toBe(false);
+    expect("worktreePath" in nonWtTurn2.payload).toBe(false);
+    expect(nonWtTurn2.confirm.description).toContain("第 1 轮结束状态（将撤销第 2 轮及之后的对话）");
+    expect(nonWtTurn2.confirm.description).not.toContain("HEAD");
+    expect(nonWtTurn2.confirm.description).not.toContain("代码");
+
+    // 3. Worktree Turn 1 -> attaches worktreePath + refName="HEAD" and Git + chat copy
+    const wtTurn1 = buildRollbackResendPlan({
+      turnIndex: 1,
+      nextPrompt: "初始化仓库结构",
+      actionLabel: "重试",
+      worktreePath: " /repo/worktrees/wt-1 ",
+    });
+    expect(wtTurn1.mode).toBe("worktree_with_checkpoint");
+    expect(wtTurn1.hasWorktree).toBe(true);
+    expect(wtTurn1.targetRefName).toBe("HEAD");
+    expect(wtTurn1.payload).toEqual({
+      targetTurnIndex: 0,
+      refName: "HEAD",
+      worktreePath: "/repo/worktrees/wt-1",
+    });
+    expect(wtTurn1.confirm.description).toContain("Git 工作区");
+    expect(wtTurn1.confirm.description).toContain("初始 HEAD 基线");
+
+    // 4. Worktree Turn 2 WITH checkpoint -> attaches worktreePath + checkpoint refName and Git + chat copy
+    const wtTurn2WithCp = buildRollbackResendPlan({
+      turnIndex: 2,
+      nextPrompt: "继续实现测试",
+      actionLabel: "编辑重发",
+      worktreePath: "/repo/worktrees/wt-1",
+      prevTurnCheckpointRefName: "refs/agentos/checkpoints/sess_wt/turn/1",
+    });
+    expect(wtTurn2WithCp.mode).toBe("worktree_with_checkpoint");
+    expect(wtTurn2WithCp.payload).toEqual({
+      targetTurnIndex: 1,
+      refName: "refs/agentos/checkpoints/sess_wt/turn/1",
+      worktreePath: "/repo/worktrees/wt-1",
+    });
+    expect(wtTurn2WithCp.confirm.description).toContain("Git 工作区");
+    expect(wtTurn2WithCp.confirm.description).toContain("第 1 轮结束状态");
+
+    // 5. Worktree Turn 2 WITHOUT checkpoint -> omits refName and warns workspace files remain unchanged
+    const wtTurn2NoCp = buildRollbackResendPlan({
+      turnIndex: 2,
+      nextPrompt: "重新分析报错",
+      actionLabel: "重试",
+      worktreePath: "/repo/worktrees/wt-1",
+      prevTurnCheckpointRefName: undefined,
+    });
+    expect(wtTurn2NoCp.mode).toBe("worktree_missing_checkpoint");
+    expect(wtTurn2NoCp.hasWorktree).toBe(true);
+    expect(wtTurn2NoCp.targetRefName).toBeUndefined();
+    expect(wtTurn2NoCp.payload).toEqual({
+      targetTurnIndex: 1,
+      worktreePath: "/repo/worktrees/wt-1",
+    });
+    expect("refName" in wtTurn2NoCp.payload).toBe(false);
+    expect(wtTurn2NoCp.confirm.description).toContain("第 1 轮无代码快照");
+    expect(wtTurn2NoCp.confirm.description).toContain("仅回滚对话");
+    expect(wtTurn2NoCp.confirm.description).toContain("工作区文件保持不变");
+
+    // 6. Explicit awaiting_approval note when sessionStatus is awaiting_approval
+    const awaitingPlan = buildRollbackResendPlan({
+      turnIndex: 2,
+      nextPrompt: "改用安全命令",
+      actionLabel: "编辑重发",
+      worktreePath: null,
+      sessionStatus: "awaiting_approval",
+    });
+    expect(awaitingPlan.confirm.description).toContain("待处理的高危操作审批将被自动取消");
+  });
+
+  it("v0.7.3 Part A: executeRollbackAndResend preserves editingTurn on rollback error, recovers draft/optimisticMsg on resend error, forwards attachments, and tailors no_checkpoint_for_turn toast", async () => {
+    const sampleArtifacts: UploadedArtifactRef[] = [
+      {
+        artifactId: "art_img_1",
+        mime: "image/png",
+        byteSize: 2048,
+        sha256: "a".repeat(64),
+        filename: "error-screenshot.png",
+      },
+    ];
+
+    // Case 1: /rollback fails -> editingTurn MUST stay intact, sendPrompt is never called, error toast shown
+    {
+      let editingTurn: { turnIndex: number; text: string } | null = {
+        turnIndex: 2,
+        text: "修正后的编辑内容",
+      };
+      let optimisticMsg: { text: string } | null = null;
+      let loadedEarlier = true;
+      let refreshCount = 0;
+      let composerDraft = "";
+      const successToasts: string[] = [];
+      const errorToasts: string[] = [];
+      const sendPromptMock = vi.fn(async () => {
+        optimisticMsg = { text: "should not run" };
+      });
+
+      const outcome = await executeRollbackAndResend({
+        targetTurnIndex: 1,
+        cleanPrompt: "修正后的编辑内容",
+        actionLabel: "编辑重发",
+        artifacts: sampleArtifacts,
+        performRollback: async () => {
+          throw new Error("NODE_OFFLINE: 目标节点离线");
+        },
+        sendPrompt: sendPromptMock,
+        onRollbackSucceeded: () => {
+          editingTurn = null;
+          loadedEarlier = false;
+        },
+        onResendFailedAfterRollback: (draft) => {
+          optimisticMsg = null;
+          loadedEarlier = false;
+          refreshCount += 1;
+          composerDraft = draft;
+        },
+        onSuccessToast: (m) => successToasts.push(m),
+        onErrorToast: (m) => errorToasts.push(m),
+      });
+
+      expect(outcome).toEqual({ rolledBack: false, resent: false });
+      expect(editingTurn).toEqual({ turnIndex: 2, text: "修正后的编辑内容" });
+      expect(loadedEarlier).toBe(true);
+      expect(sendPromptMock).not.toHaveBeenCalled();
+      expect(optimisticMsg).toBeNull();
+      expect(refreshCount).toBe(0);
+      expect(composerDraft).toBe("");
+      expect(successToasts).toEqual([]);
+      expect(errorToasts).toEqual(["NODE_OFFLINE: 目标节点离线"]);
+    }
+
+    // Case 2: /rollback succeeds, then sendTurnPrompt fails -> clears editingTurn, clears optimisticMsg, resets loadedEarlier, refreshes, restores draft & attachments
+    {
+      let editingTurn: { turnIndex: number; text: string } | null = {
+        turnIndex: 2,
+        text: "需要重发的重要内容",
+      };
+      let optimisticMsg: { text: string } | null = null;
+      let loadedEarlier = true;
+      let refreshCount = 0;
+      let composerDraft = "";
+      let restoredArtifacts: typeof sampleArtifacts = [];
+      const successToasts: string[] = [];
+      const errorToasts: string[] = [];
+
+      const outcome = await executeRollbackAndResend({
+        targetTurnIndex: 1,
+        cleanPrompt: "需要重发的重要内容",
+        actionLabel: "编辑重发",
+        artifacts: sampleArtifacts,
+        performRollback: async () => ({
+          ok: true,
+          restored: { skipped: true, reason: "no_worktree", restoredFiles: 0 },
+        }),
+        sendPrompt: async (promptText) => {
+          optimisticMsg = { text: promptText };
+          throw new Error("HTTP 502 Bad Gateway");
+        },
+        onRollbackSucceeded: () => {
+          editingTurn = null;
+          loadedEarlier = false;
+        },
+        onResendFailedAfterRollback: (draft, arts) => {
+          optimisticMsg = null;
+          loadedEarlier = false;
+          refreshCount += 1;
+          composerDraft = draft;
+          restoredArtifacts = arts;
+        },
+        onSuccessToast: (m) => successToasts.push(m),
+        onErrorToast: (m) => errorToasts.push(m),
+      });
+
+      expect(outcome).toEqual({ rolledBack: true, resent: false });
+      expect(editingTurn).toBeNull();
+      expect(optimisticMsg).toBeNull();
+      expect(loadedEarlier).toBe(false);
+      expect(refreshCount).toBe(1);
+      expect(composerDraft).toBe("需要重发的重要内容");
+      expect(restoredArtifacts).toEqual(sampleArtifacts);
+      expect(successToasts).toEqual([]);
+      expect(errorToasts).toHaveLength(1);
+      expect(errorToasts[0]).toContain("已回退至第 1 轮，但重发失败，内容已保留在输入框");
+      expect(errorToasts[0]).toContain("HTTP 502 Bad Gateway");
+    }
+
+    // Case 3: /rollback succeeds with no_checkpoint_for_turn and Retry forwards attachments cleanly
+    {
+      const sentCalls: Array<{ text: string; artifacts: typeof sampleArtifacts }> = [];
+      const successToasts: string[] = [];
+      const errorToasts: string[] = [];
+      let loadedEarlier = true;
+
+      const outcome = await executeRollbackAndResend({
+        targetTurnIndex: 1,
+        cleanPrompt: "请根据截图排查问题",
+        actionLabel: "重试",
+        artifacts: sampleArtifacts,
+        performRollback: async () => ({
+          ok: true,
+          restored: { skipped: true, reason: "no_checkpoint_for_turn", restoredFiles: 0 },
+        }),
+        sendPrompt: async (text, artifacts) => {
+          sentCalls.push({ text, artifacts });
+        },
+        onRollbackSucceeded: () => {
+          loadedEarlier = false;
+        },
+        onResendFailedAfterRollback: () => {
+          throw new Error("should not be invoked on success");
+        },
+        onSuccessToast: (m) => successToasts.push(m),
+        onErrorToast: (m) => errorToasts.push(m),
+      });
+
+      expect(outcome).toEqual({ rolledBack: true, resent: true });
+      expect(loadedEarlier).toBe(false);
+      expect(sentCalls).toEqual([{ text: "请根据截图排查问题", artifacts: sampleArtifacts }]);
+      expect(errorToasts).toEqual([]);
+      expect(successToasts).toHaveLength(1);
+      expect(successToasts[0]).toContain("已回退对话至第 1 轮并重新执行");
+      expect(successToasts[0]).toContain("无代码快照");
+      expect(successToasts[0]).toContain("工作区文件保持不变");
+    }
+  });
+
+  it("v0.7.3 Part A: mergeReloadedSessionEvents drops stale paginated history on newer rollback while preserving normal pagination, and ConversationStage wires guards & attachment forwarding", () => {
+    const mkEvt = (seq: number, kind: string, turnIndex: number) => ({
+      seq,
+      eventId: `ev_${seq}`,
+      sessionId: "sess_rb_page",
+      turnIndex,
+      generation: 1,
+      kind,
+      payload: {},
+      createdAt: seq * 1000,
+    });
+
+    // 1. Normal pagination reload without rollback preserves older loaded events
+    const prevPaginated = [mkEvt(1, "user_msg", 1), mkEvt(2, "assistant_final", 1), mkEvt(3, "user_msg", 2)];
+    const normalIncoming = [mkEvt(3, "user_msg", 2), mkEvt(4, "assistant_final", 2)];
+    const mergedNormal = mergeReloadedSessionEvents(prevPaginated, normalIncoming, true);
+    expect(mergedNormal.resetLoadedEarlier).toBe(false);
+    expect(mergedNormal.events.map((e) => e.seq)).toEqual([1, 2, 3, 4]);
+
+    // 2. Incoming contains a newer rollback event -> resets loadedEarlier and replaces events cleanly (no stale preservedOlder!)
+    const rollbackIncoming = [
+      mkEvt(5, "rollback", 1),
+      mkEvt(6, "user_msg", 2),
+    ];
+    const mergedAfterRollback = mergeReloadedSessionEvents(prevPaginated, rollbackIncoming, true);
+    expect(mergedAfterRollback.resetLoadedEarlier).toBe(true);
+    expect(mergedAfterRollback.events.map((e) => e.seq)).toEqual([5, 6]);
+
+    // 3. Subsequent normal reload after an already-seen rollback seq preserves pagination
+    const prevWithSeenRollback = [mkEvt(1, "user_msg", 1), mkEvt(5, "rollback", 1), mkEvt(6, "user_msg", 2)];
+    const nextTurnIncoming = [mkEvt(6, "user_msg", 2), mkEvt(7, "assistant_final", 2)];
+    const mergedAfterSeenRollback = mergeReloadedSessionEvents(prevWithSeenRollback, nextTurnIncoming, true);
+    expect(mergedAfterSeenRollback.resetLoadedEarlier).toBe(false);
+    expect(mergedAfterSeenRollback.events.map((e) => e.seq)).toEqual([1, 5, 6, 7]);
+
+    // 4. Disable guard helper includes awaiting_approval alongside running and checkpointing
+    expect(isSessionTurnActive("running")).toBe(true);
+    expect(isSessionTurnActive("checkpointing")).toBe(true);
+    expect(isSessionTurnActive("awaiting_approval")).toBe(true);
+    expect(isSessionTurnActive("idle")).toBe(false);
+    expect(isSessionTurnActive("paused")).toBe(false);
+    expect(isSessionTurnActive("closed")).toBe(false);
+
+    // 5. Static wiring checks on ConversationStage.tsx for Part A invariants
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const stageSrc = readFileSync(join(srcRoot, "components", "ConversationStage.tsx"), "utf8");
+    expect(stageSrc).toContain("isSessionTurnActive(session.status)");
+    expect(stageSrc).toContain("mergeReloadedSessionEvents(");
+    expect(stageSrc).toContain("buildRollbackResendPlan(");
+    expect(stageSrc).toContain("executeRollbackAndResend(");
+    expect(stageSrc).toContain("disabled={rollingBackTurn !== null || isRunning || sending}");
+
+    // Every JSX call site of handleRollbackAndResend MUST pass turn.userEvent?.artifacts
+    const callSiteMatches = [...stageSrc.matchAll(/void handleRollbackAndResend\([\s\S]*?\)/g)];
+    expect(callSiteMatches).toHaveLength(4);
+    for (const m of callSiteMatches) {
+      expect(m[0]).toContain("turn.userEvent?.artifacts");
+    }
+
+    // handleRollbackAndResend MUST NOT clear editingTurn before rollback succeeds, and MUST restore draft + clear optimisticMsg on partial failure
+    const fnStart = stageSrc.indexOf("async function handleRollbackAndResend(");
+    const fnEnd = stageSrc.indexOf("async function handleCopyText(", fnStart);
+    expect(fnStart).toBeGreaterThan(-1);
+    expect(fnEnd).toBeGreaterThan(fnStart);
+    const fnBody = stageSrc.slice(fnStart, fnEnd);
+    const execPos = fnBody.indexOf("executeRollbackAndResend(");
+    const clearEditPos = fnBody.indexOf("setEditingTurn(null)");
+    expect(execPos).toBeGreaterThan(-1);
+    expect(clearEditPos).toBeGreaterThan(execPos);
+    expect(fnBody).toContain("onRollbackSucceeded:");
+    expect(fnBody).toContain("onResendFailedAfterRollback:");
+    expect(fnBody).toContain("setOptimisticMsg(null);");
+    expect(fnBody).toContain("setPromptProgrammatically(draftPrompt);");
+    expect(fnBody).toContain("onRefresh();");
+  });
 });
+
 
 
 

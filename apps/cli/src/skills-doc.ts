@@ -68,13 +68,15 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 
 ## Remote Browser (\`agent-browser\`), Persistent PTY (\`herdr-core\` + built-in interactive PTY) & Git Time Machine
 
-- \`nous browser lease --node <nodeId> --profile <profileId> --session <sessionId> [--url <url>] --json\`
-- \`nous browser action --node <nodeId> --lease <leaseId> --action open|snapshot|click|fill|get_text|errors|insert_text [--target <ref>] [--value <text>] [--delta] --json\`
-- \`nous browser sso-probe --node <nodeId> --profile <profileId> --url <checkUrl> --json\`
+- **Native MCP Browser Tools (for Bots via Hub ControlledToolGateway)**: \`nous_browser_open\`, \`nous_browser_act\`, \`nous_browser_inspect\`, \`nous_browser_sso_probe\`, \`nous_browser_close\` — base level \`L1\` (Owner sessions only; \`L0\` blocked), automatic session-bound lease lifecycle & \`node.register\` reconcile; \`nous_browser_act(action="upload")\` escalates to \`L2\` Owner approval with fail-closed \`allowedRoots\` + sensitive-file blocking; \`screenshot\` returns compact \`ArtifactRef\` (never raw base64).
+- \`nous browser profiles [--node <nodeId>] [--include-size] --json\` / \`nous browser tabs --profile <profileId> [--node <nodeId>] --json\` (non-launching live profile/tab inspection)
+- \`nous browser lease --node <nodeId> --profile <profileId> --session <sessionId> [--url <url>] [--allowed-domains <domains...>] [--ephemeral] --json\` (\`--ephemeral\` enables stateless native \`--allowed-domains\` containment without \`--profile\`)
+- \`nous browser action --node <nodeId> --lease <leaseId> --action <action> [--target <ref>] [--value <text>] [--selector <css>] [--direction up|down|left|right] [--amount <px>] [--by value|label] [--files <p1,p2>] [--wait-mode selector|text|url|load] [--wait-state visible|hidden|attached|detached] [--load-state domcontentloaded|load|networkidle] [--timeout-ms <ms>] [--dialog-action status|accept|dismiss] [--filter <pat>] [--limit <n>] [--clear] [--delta] [--full-page] [--annotate] [--no-observe] --json\` (all 23 actions: \`open|back|forward|reload|get_url|snapshot|get_text|screenshot|errors|console|network|click|dblclick|hover|fill|insert_text|press|select|scroll|upload|wait|frame|dialog\`)
+- \`nous browser sso-probe --node <nodeId> --profile <profileId> --url <checkUrl> [--login-pattern /login] [--expected-selector <sel>] --json\`
 - \`nous browser release --node <nodeId> --lease <leaseId> --json\`
 - \`nous pty list|run|read|write|kill --node <nodeId> ... --json\` (\`run\` supports optional \`--cwd\`/\`--cmd\`/\`--mode auto|interactive|herdr\`)
 - \`nous worktree create|list|remove|status|diff --node <nodeId> ... --json\` (\`status\` accepts optional \`--repo <absPath> --base <ref>\` for merge-base checks)
-- \`nous timemachine checkpoints|diff|rollback --session <sessionId> [--worktree <dir>] ... --json\` (\`rollback --turn 0\` restores \`HEAD\`)
+- \`nous timemachine checkpoints|diff|rollback --session <sessionId> [--worktree <dir>] [--turn <n>] [--ref <refName>] [--chat-only] --json\` (supports non-worktree chat-only rollback, \`--chat-only\` on worktree sessions to leave files untouched, and automatic checkpoint ref lookup when \`--ref\` is omitted; \`--turn 0\` restores \`HEAD\` on worktree sessions)
 
 ## Knowledge, FTS5 Search, Traces, Observatory & Cron
 

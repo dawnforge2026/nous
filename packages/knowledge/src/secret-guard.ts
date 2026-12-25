@@ -25,6 +25,44 @@ interface SecretPattern {
   replacement?: string;
 }
 
+const SENSITIVE_URL_PARAM_NAMES = new Set([
+  "token",
+  "access_token",
+  "id_token",
+  "refresh_token",
+  "api_key",
+  "apikey",
+  "code",
+  "secret",
+  "password",
+  "passwd",
+  "session_id",
+  "sid",
+  "auth",
+  "sig",
+  "signature",
+]);
+
+const SENSITIVE_HEADER_KEYS = new Set([
+  "cookie",
+  "set-cookie",
+  "x-api-key",
+  "x-auth-token",
+  "authorization",
+  "proxy-authorization",
+]);
+
+const DEFAULT_MAX_REDACT_DEPTH = 16;
+
+function isPlaceholderOrRedacted(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  if (/^\[REDACTED(?:_[A-Z0-9]+)?\]$/i.test(trimmed)) return true;
+  if (trimmed.startsWith("<") || trimmed.startsWith("${") || /^\$[A-Z_]/.test(trimmed)) return true;
+  if (trimmed.includes("...")) return true;
+  return false;
+}
+
 const SECRET_PATTERNS: SecretPattern[] = [
   {
     label: "PEM private key",
@@ -63,14 +101,49 @@ const SECRET_PATTERNS: SecretPattern[] = [
     replacement: "$1[REDACTED_SECRET]$3",
   },
   {
-    label: "Bearer token",
-    regex: /\b(Bearer\s+)(?!\[REDACTED\b)[A-Za-z0-9._~+/-]{12,}=*/i,
+    label: "Sensitive URL parameter",
+    regex:
+      /([?&#](?:token|access_token|id_token|refresh_token|api_key|apikey|code|secret|password|passwd|session_id|sid|auth|sig|signature)=)(?!\[REDACTED(?:_[A-Z0-9]+)?\])(?!<)(?!\$\{)(?!\$[A-Z_])(?![^&#\s"'`<>()[\]{};,]*\.\.\.)([^&#\s"'`<>()[\]{};,]+)/i,
     replacement: "$1[REDACTED_SECRET]",
+  },
+  {
+    label: "Bearer token",
+    regex: /\b(Bearer[ \t]+)(?!\[REDACTED(?:_[A-Z0-9]+)?\])(?!<)(?!\$\{)(?!\$[A-Z_])[A-Za-z0-9._~+/-]{12,}=*/i,
+    replacement: "$1[REDACTED_SECRET]",
+  },
+  {
+    label: "Authorization Basic/Token header",
+    regex:
+      /(?<![A-Za-z0-9_-])(["']?(?:Proxy-)?Authorization["']?[ \t]*:[ \t]*["']?(?:Basic|Token)[ \t]+)(?!\[REDACTED(?:_[A-Z0-9]+)?\])(?!<)(?!\$\{)(?!\$[A-Z_])(?![^\s"'`]*\.\.\.)([A-Za-z0-9._~+/-]{4,}=*)(["']?)/i,
+    replacement: "$1[REDACTED_SECRET]$3",
+  },
+  {
+    label: "API key / Auth token header",
+    regex:
+      /(?<![A-Za-z0-9_-])(["']?X-(?:API-Key|Auth-Token)["']?[ \t]*:[ \t]*["']?)(?!\[REDACTED(?:_[A-Z0-9]+)?\])(?!<)(?!\$\{)(?!\$[A-Z_])(?![^\s"'`]*\.\.\.)([^\s"'`,;}\]\r\n]{4,})(["']?)/i,
+    replacement: "$1[REDACTED_SECRET]$3",
+  },
+  {
+    label: "Cookie header",
+    regex:
+      /(?<![A-Za-z0-9_-])(["']?(?:Set-)?Cookie["']?[ \t]*:[ \t]*["'])(?!\[REDACTED(?:_[A-Z0-9]+)?\]["'])(?!<[^>"'\r\n]+>["'])(?!\$\{)(?!\$[A-Z_])([^"'\r\n]+)(["'])/i,
+    replacement: "$1[REDACTED_SECRET]$3",
+  },
+  {
+    label: "Cookie header",
+    regex:
+      /(?<![A-Za-z0-9_-])((?:Set-)?Cookie[ \t]*:[ \t]*)(?=\S)(?!\[REDACTED(?:_[A-Z0-9]+)?\](?:[ \t]*(?:[\r\n"']|$)))(?!<[^>\r\n"']+>(?:[\r\n"']|$))(?!\$\{)(?!\$[A-Z_])([^\r\n"']+)/i,
+    replacement: "$1[REDACTED_SECRET]",
+  },
+  {
+    label: "JWT token",
+    regex: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/,
+    replacement: "[REDACTED_SECRET]",
   },
   {
     label: "Explicit secret assignment",
     regex:
-      /(?<!\b(?:const|let|var)\s+)\b((?:[A-Z0-9_]*_)?(?:app_secret|bot_token|api[_-]?key|auth_token|access_token|refresh_token|private_key|client_secret|password|passwd|secret|token)["']?\s*[:=]\s*["']?)(?!\[REDACTED\b)(?![^\s"'`]*\.\.\.)(?!<)(?!\$\{)(?!\$[A-Z_])(?![A-Za-z_][A-Za-z0-9_.]*\()([A-Za-z0-9_\-.+/@!$%^&*:=]{8,})(["']?)/i,
+      /(?<!\b(?:const|let|var)\s+)\b((?:[A-Z0-9_]*_)?(?:app_secret|bot_token|api[_-]?key|auth_token|access_token|refresh_token|private_key|client_secret|password|passwd|secret|token)["']?\s*[:=]\s*["']?)(?!\[REDACTED(?:_[A-Z0-9]+)?\])(?![^\s"'`]*\.\.\.)(?!<)(?!\$\{)(?!\$[A-Z_])(?![A-Za-z_][A-Za-z0-9_.]*\()([A-Za-z0-9_\-.+/@!$%^&*:=]{8,})(["']?)/i,
     replacement: "$1[REDACTED_SECRET]$3",
   },
 ];
@@ -97,4 +170,147 @@ export function redactSecrets(content: string): string {
     out = out.replace(globalRegex, replacement ?? "[REDACTED_SECRET]");
   }
   return out;
+}
+
+function redactParamList(segment: string): string {
+  if (!segment || !segment.includes("=")) return segment;
+  return segment
+    .split("&")
+    .map((part) => {
+      const eqIdx = part.indexOf("=");
+      if (eqIdx <= 0) return part;
+      const rawKey = part.slice(0, eqIdx);
+      const rawVal = part.slice(eqIdx + 1);
+      let decodedKey = rawKey;
+      try {
+        decodedKey = decodeURIComponent(rawKey);
+      } catch {
+        // Preserve raw key when percent-encoding is malformed
+      }
+      if (!SENSITIVE_URL_PARAM_NAMES.has(decodedKey.trim().toLowerCase())) {
+        return part;
+      }
+      if (isPlaceholderOrRedacted(rawVal)) {
+        return part;
+      }
+      return `${rawKey}=[REDACTED_SECRET]`;
+    })
+    .join("&");
+}
+
+/**
+ * Redacts sensitive query/fragment parameters, embedded credentials, and inline tokens
+ * in a URL while preserving safe URL structure and non-sensitive parameters.
+ */
+export function redactUrlSecrets(url: string): string {
+  if (!url) return url;
+  let base = url;
+  let query = "";
+  let hasQuery = false;
+  let fragment = "";
+  let hasFragment = false;
+
+  const hashIdx = base.indexOf("#");
+  if (hashIdx !== -1) {
+    hasFragment = true;
+    fragment = base.slice(hashIdx + 1);
+    base = base.slice(0, hashIdx);
+  }
+  const qIdx = base.indexOf("?");
+  if (qIdx !== -1) {
+    hasQuery = true;
+    query = base.slice(qIdx + 1);
+    base = base.slice(0, qIdx);
+  }
+
+  if (hasQuery) {
+    query = redactParamList(query);
+  }
+  if (hasFragment) {
+    const fragQIdx = fragment.indexOf("?");
+    if (fragQIdx !== -1) {
+      const fragHead = redactParamList(fragment.slice(0, fragQIdx));
+      const fragQuery = redactParamList(fragment.slice(fragQIdx + 1));
+      fragment = `${fragHead}?${fragQuery}`;
+    } else {
+      fragment = redactParamList(fragment);
+    }
+  }
+
+  const rebuilt = `${base}${hasQuery ? `?${query}` : ""}${hasFragment ? `#${fragment}` : ""}`;
+  return redactSecrets(rebuilt);
+}
+
+function redactSensitiveHeaderValue(key: string, val: string): string {
+  if (!val || isPlaceholderOrRedacted(val)) return val;
+  const lowerKey = key.toLowerCase();
+  if (lowerKey === "authorization" || lowerKey === "proxy-authorization") {
+    const schemeMatch = /^(Bearer|Basic|Token)([ \t]+)(.+)$/i.exec(val);
+    if (schemeMatch) {
+      const credential = schemeMatch[3] ?? "";
+      if (isPlaceholderOrRedacted(credential)) return val;
+      return `${schemeMatch[1]}${schemeMatch[2]}[REDACTED_SECRET]`;
+    }
+    return "[REDACTED_SECRET]";
+  }
+  return "[REDACTED_SECRET]";
+}
+
+function redactUnknownInner(
+  value: unknown,
+  depth: number,
+  maxDepth: number,
+  ancestors: WeakSet<object>,
+): unknown {
+  if (typeof value === "string") {
+    return redactSecrets(value);
+  }
+  if (value === null || value === undefined || typeof value !== "object") {
+    return value;
+  }
+  if (
+    value instanceof Date ||
+    value instanceof RegExp ||
+    ArrayBuffer.isView(value) ||
+    value instanceof ArrayBuffer
+  ) {
+    return value;
+  }
+  if (depth >= maxDepth) {
+    return value;
+  }
+  if (ancestors.has(value)) {
+    return "[Circular]";
+  }
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => redactUnknownInner(item, depth + 1, maxDepth, ancestors));
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_HEADER_KEYS.has(k.toLowerCase())) {
+        if (typeof v === "string") {
+          out[k] = redactSensitiveHeaderValue(k, v);
+          continue;
+        }
+        if (Array.isArray(v) && v.every((item) => typeof item === "string")) {
+          out[k] = v.map((item) => redactSensitiveHeaderValue(k, item));
+          continue;
+        }
+      }
+      out[k] = redactUnknownInner(v, depth + 1, maxDepth, ancestors);
+    }
+    return out;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+/**
+ * Recursively redacts secrets across arbitrary unknown tool payloads/records
+ * without mutating the input or altering non-string primitives.
+ */
+export function redactUnknownPayload(value: unknown, maxDepth = DEFAULT_MAX_REDACT_DEPTH): unknown {
+  return redactUnknownInner(value, 0, maxDepth, new WeakSet<object>());
 }

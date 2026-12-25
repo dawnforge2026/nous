@@ -14,11 +14,18 @@ import {
   hostExec,
   InteractivePtyManager,
   isProcessAlive,
+  isSensitiveEnvKey,
   MAX_PTY_BUFFER_BYTES,
+  probeBrowserCapabilities,
+  resolveAgentBrowserBinary,
+  resolveBundledToolBinDirs,
   resolveManifestTargetKey,
+  resolveNpmPackageBin,
   runDoctor,
+  sanitizeSubprocessEnv,
   sliceTrailingUtf8Bytes,
   syncManifestDependencies,
+  unwrapWindowsCommandShim,
   Utf8ByteRingBuffer,
 } from "./index.js";
 
@@ -269,7 +276,7 @@ describe("@nous/node-runtimes", () => {
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
     }
-  });
+  }, 20_000);
 
   it("PR #17: runs built-in cross-platform InteractivePtyManager with live streaming, resize, secret stripping, and clean kill", async () => {
     const shell = getDefaultPtyShell();
@@ -467,4 +474,240 @@ describe("@nous/node-runtimes", () => {
       await mgr.dispose();
     }
   }, 25_000);
+
+  it("v0.7.3: keeps packages/node-runtimes agent-browser dependency pinned identically to binary-manifest.json", () => {
+    const pkgJson = JSON.parse(
+      readFileSync(join(REPO_ROOT, "packages", "node-runtimes", "package.json"), "utf-8"),
+    ) as { dependencies?: Record<string, string> };
+    const manifest = JSON.parse(
+      readFileSync(join(REPO_ROOT, "binary-manifest.json"), "utf-8"),
+    ) as { npmPackages?: Record<string, { version: string }> };
+
+    const pkgVer = pkgJson.dependencies?.["agent-browser"];
+    const manifestVer = manifest.npmPackages?.["agent-browser"]?.version;
+    expect(pkgVer).toBe("0.45.1");
+    expect(manifestVer).toBe("0.45.1");
+    expect(pkgVer).toBe(manifestVer);
+  });
+
+  it("v0.7.3: resolves bundled tool bin dirs in priority order, resolves npm package bin, and probes browser capabilities", async () => {
+    const fakeHome = join(tmpdir(), `nous-home-${Date.now()}`);
+    const binDirs = resolveBundledToolBinDirs({ homeDir: fakeHome });
+
+    const pkgBin = join(REPO_ROOT, "packages", "node-runtimes", "node_modules", ".bin");
+    const rootBin = join(REPO_ROOT, "node_modules", ".bin");
+    const toolsBin = join(fakeHome, ".nous", "tools", "node_modules", ".bin");
+    const nousBin = join(fakeHome, ".nous", "bin");
+    const localBin = join(fakeHome, ".local", "bin");
+
+    const idxPkg = binDirs.indexOf(pkgBin);
+    const idxRoot = binDirs.indexOf(rootBin);
+    const idxTools = binDirs.indexOf(toolsBin);
+    const idxNous = binDirs.indexOf(nousBin);
+    const idxLocal = binDirs.indexOf(localBin);
+
+    expect(idxPkg).toBeGreaterThanOrEqual(0);
+    expect(idxRoot).toBeGreaterThan(idxPkg);
+    expect(idxTools).toBeGreaterThan(idxRoot);
+    expect(idxNous).toBeGreaterThan(idxTools);
+    expect(idxLocal).toBeGreaterThan(idxNous);
+
+    // resolveNpmPackageBin resolves pinned agent-browser/bin/agent-browser.js
+    const pkgBinEntry = resolveNpmPackageBin("agent-browser", "agent-browser");
+    expect(pkgBinEntry).toBeTruthy();
+    expect(pkgBinEntry!.endsWith(join("bin", "agent-browser.js"))).toBe(true);
+    expect(existsSync(pkgBinEntry!)).toBe(true);
+    expect(resolveNpmPackageBin("@nous/nonexistent-pkg-xyz")).toBeNull();
+
+    // Single source of truth resolveAgentBrowserBinary() & probeBrowserCapabilities()
+    const abBin = resolveAgentBrowserBinary();
+    expect(abBin).toBeTruthy();
+    expect(existsSync(abBin!)).toBe(true);
+
+    const caps = await probeBrowserCapabilities();
+    expect(caps.agentBrowser).toBe(true);
+    expect(caps.agentBrowserVersion).toBe("0.45.1");
+    expect(typeof caps.chromiumAvailable).toBe("boolean");
+
+    const doc = await runDoctor({ manifestPath: join(REPO_ROOT, "binary-manifest.json") });
+    expect(doc.capabilities.agentBrowser).toBe(true);
+    expect(doc.capabilities.agentBrowserVersion).toBe("0.45.1");
+    expect(doc.capabilities.chromiumAvailable).toBe(caps.chromiumAvailable);
+  }, 15_000);
+
+  it("v0.7.3: unwraps .js/.mjs/.cjs scripts and npm/pnpm .cmd shims to process.execPath while rejecting raw .bat", () => {
+    const work = join(tmpdir(), `nous-shim-${Date.now()}`);
+    mkdirSync(join(work, "pkg", "bin"), { recursive: true });
+    dirs.push(work);
+
+    const jsEntry = join(work, "pkg", "bin", "cli.js");
+    const mjsEntry = join(work, "pkg", "bin", "cli.mjs");
+    const cjsEntry = join(work, "pkg", "bin", "cli.cjs");
+    writeFileSync(jsEntry, "console.log('js');\n");
+    writeFileSync(mjsEntry, "console.log('mjs');\n");
+    writeFileSync(cjsEntry, "console.log('cjs');\n");
+
+    // Direct .js / .mjs / .cjs wrapping on Windows and Unix
+    for (const script of [jsEntry, mjsEntry, cjsEntry]) {
+      const winRes = unwrapWindowsCommandShim(script, {
+        platform: "win32",
+        nodeExecPath: "C:\\Program Files\\nodejs\\node.exe",
+        rejectUnwrappedBatch: true,
+      });
+      expect(winRes).toEqual({
+        command: "C:\\Program Files\\nodejs\\node.exe",
+        argsPrefix: [script],
+      });
+
+      const unixRes = unwrapWindowsCommandShim(script, {
+        platform: "linux",
+        nodeExecPath: process.execPath,
+        rejectUnwrappedBatch: true,
+      });
+      expect(unixRes).toEqual({
+        command: process.execPath,
+        argsPrefix: [script],
+      });
+    }
+
+    // npm `%dp0%\...` and pnpm `%~dp0\...` .cmd shims
+    const npmCmd = join(work, "npm-style.cmd");
+    writeFileSync(npmCmd, `@ECHO off\r\n"%_prog%" "%dp0%\\pkg\\bin\\cli.js" %*\r\n`);
+    expect(
+      unwrapWindowsCommandShim(npmCmd, { platform: "win32", nodeExecPath: process.execPath, rejectUnwrappedBatch: true }),
+    ).toEqual({ command: process.execPath, argsPrefix: [jsEntry] });
+
+    const pnpmCmd = join(work, "pnpm-style.cmd");
+    writeFileSync(pnpmCmd, `@ECHO off\r\n"%_prog%" "%~dp0\\pkg\\bin\\cli.mjs" %*\r\n`);
+    expect(
+      unwrapWindowsCommandShim(pnpmCmd, { platform: "win32", nodeExecPath: process.execPath, rejectUnwrappedBatch: true }),
+    ).toEqual({ command: process.execPath, argsPrefix: [mjsEntry] });
+
+    // Non-Node .bat rejected
+    const rawBat = join(work, "raw.bat");
+    writeFileSync(rawBat, "@echo off\r\necho nope\r\n");
+    expect(() =>
+      unwrapWindowsCommandShim(rawBat, { platform: "win32", rejectUnwrappedBatch: true }),
+    ).toThrow(/Refusing to execute non-Node Windows batch shim/);
+  });
+
+  it("v0.7.3: sanitizeSubprocessEnv strips union of Nous, IM, Git, LLM, Cloud, and generic secret keys while preserving runtime vars", () => {
+    const dirtyEnv: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin:/bin",
+      HOME: "/home/dev",
+      USERPROFILE: "C:\\Users\\dev",
+      LANG: "en_US.UTF-8",
+      DISPLAY: ":0",
+      TEMP: "/tmp",
+      TMP: "/tmp",
+      NODE_ENV: "production",
+      AGENT_BROWSER_NO_VERSION_CHECK: "1",
+      // Sensitive keys to strip:
+      NOUS_API_TOKEN: "nous_secret_1",
+      NOUS_NODE_ENROLL_TOKEN: "nous_enroll_2",
+      NOUS_HUB_KEY: "hub_key",
+      NOUS_HMAC_KEY: "hmac_key",
+      NOUS_NODE_PRIVATE_KEY: "priv_key",
+      FEISHU_APP_SECRET: "feishu_sec",
+      LARK_APP_ID: "lark_id",
+      TELEGRAM_BOT_TOKEN: "123456:tg_tok",
+      WEBHOOK_SECRET: "wh_sec",
+      GITHUB_TOKEN: "ghp_1234567890abcdef",
+      GH_TOKEN: "ghp_abcdef1234567890",
+      GITLAB_TOKEN: "glpat-123",
+      OPENAI_API_KEY: "sk-openai123",
+      ANTHROPIC_API_KEY: "sk-ant-123",
+      GEMINI_API_KEY: "AIza-123",
+      GOOGLE_API_KEY: "AIza-456",
+      AWS_SECRET_ACCESS_KEY: "aws-sec",
+      AWS_SESSION_TOKEN: "aws-sess",
+      AWS_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE",
+      DATABASE_URL: "postgres://u:p@host/db",
+      MY_CUSTOM_SECRET: "s1",
+      SERVICE_AUTH_TOKEN: "t1",
+      DB_PASSWORD: "p1",
+      VENDOR_API_KEY: "k1",
+      SIGNING_PRIVATE_KEY: "pk1",
+    };
+
+    const clean = sanitizeSubprocessEnv(dirtyEnv, {
+      AGENT_BROWSER_CONTENT_BOUNDARIES: "1",
+      AGENT_BROWSER_MAX_OUTPUT: "24000",
+      // Even extraEnv must not smuggle sensitive secrets
+      NOUS_API_TOKEN: "smuggled",
+      EXTRA_SECRET: "smuggled2",
+    });
+
+    // Safe vars preserved
+    expect(clean.PATH).toBe("/usr/bin:/bin");
+    expect(clean.HOME).toBe("/home/dev");
+    expect(clean.USERPROFILE).toBe("C:\\Users\\dev");
+    expect(clean.LANG).toBe("en_US.UTF-8");
+    expect(clean.DISPLAY).toBe(":0");
+    expect(clean.TEMP).toBe("/tmp");
+    expect(clean.TMP).toBe("/tmp");
+    expect(clean.NODE_ENV).toBe("production");
+    expect(clean.AGENT_BROWSER_NO_VERSION_CHECK).toBe("1");
+    expect(clean.AGENT_BROWSER_CONTENT_BOUNDARIES).toBe("1");
+    expect(clean.AGENT_BROWSER_MAX_OUTPUT).toBe("24000");
+
+    // Secrets stripped
+    for (const key of [
+      "NOUS_API_TOKEN",
+      "NOUS_NODE_ENROLL_TOKEN",
+      "NOUS_HUB_KEY",
+      "NOUS_HMAC_KEY",
+      "NOUS_NODE_PRIVATE_KEY",
+      "FEISHU_APP_SECRET",
+      "LARK_APP_ID",
+      "TELEGRAM_BOT_TOKEN",
+      "WEBHOOK_SECRET",
+      "GITHUB_TOKEN",
+      "GH_TOKEN",
+      "GITLAB_TOKEN",
+      "OPENAI_API_KEY",
+      "ANTHROPIC_API_KEY",
+      "GEMINI_API_KEY",
+      "GOOGLE_API_KEY",
+      "AWS_SECRET_ACCESS_KEY",
+      "AWS_SESSION_TOKEN",
+      "AWS_ACCESS_KEY_ID",
+      "DATABASE_URL",
+      "MY_CUSTOM_SECRET",
+      "SERVICE_AUTH_TOKEN",
+      "DB_PASSWORD",
+      "VENDOR_API_KEY",
+      "SIGNING_PRIVATE_KEY",
+      "EXTRA_SECRET",
+    ]) {
+      expect(isSensitiveEnvKey(key)).toBe(true);
+      expect(clean[key]).toBeUndefined();
+    }
+  });
+
+  it("v0.7.3: Windows onboarding scripts enforce InteractiveLogon, WorkingDirectory, and reject fnm_multishells", () => {
+    const bootstrapPs1 = readFileSync(
+      join(REPO_ROOT, "deploy", "windows", "bootstrap-nous-node.ps1"),
+      "utf-8",
+    );
+    const registerPs1 = readFileSync(
+      join(REPO_ROOT, "deploy", "windows", "register-nous-task.ps1"),
+      "utf-8",
+    );
+
+    expect(registerPs1).toContain("fnm_multishells");
+    expect(registerPs1).toContain("-WorkingDirectory");
+    expect(registerPs1).toContain("-LogonType Interactive");
+    expect(registerPs1).toContain("-RunLevel Limited");
+    expect(registerPs1).not.toMatch(/New-Service|sc\.exe\s+create/i);
+
+    expect(bootstrapPs1).toContain("fnm_multishells");
+    expect(bootstrapPs1).toContain("doctor");
+    expect(bootstrapPs1).toContain("--json");
+    expect(bootstrapPs1).toContain("agent-browser");
+    expect(bootstrapPs1).toContain("chrome.exe");
+    expect(bootstrapPs1).toContain("msedge.exe");
+    expect(bootstrapPs1).toContain("register-nous-task.ps1");
+    expect(bootstrapPs1).not.toMatch(/New-Service|sc\.exe\s+create/i);
+  });
 });

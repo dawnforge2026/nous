@@ -1,30 +1,34 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import type { CoreEventBus, CoreOrchestrator } from "@nous/core-engine";
-import { redactSecrets } from "@nous/knowledge";
+import { redactSecrets, redactUnknownPayload } from "@nous/knowledge";
 import type { ApprovalDecision, ControlledToolSpec, PermissionLevel } from "@nous/protocol";
 
-function redactUnknownSecrets(value: unknown, depth = 0): unknown {
-  if (depth > 8 || value === null || value === undefined) return value;
-  if (typeof value === "string") return redactSecrets(value);
-  if (Array.isArray(value)) return value.map((item) => redactUnknownSecrets(item, depth + 1));
-  if (typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = redactUnknownSecrets(v, depth + 1);
-    }
-    return out;
-  }
-  return value;
-}
-
-export interface ControlledToolExecutionContext {
+export interface ControlledToolContext {
   sessionId: string;
   botId: string;
-  approvalId?: string;
   permissionLevel: PermissionLevel;
   /** True when the caller session's effective permission is locked to L0 read-only. */
   isReadOnlyL0: boolean;
 }
+
+export interface ControlledToolExecutionContext extends ControlledToolContext {
+  approvalId?: string;
+}
+
+export interface ControlledToolLevelDecision {
+  level: PermissionLevel;
+  approvalScopeKey?: string;
+  denyAllowSession?: boolean;
+  summary?: string;
+}
+
+export type ControlledToolLevelResolver = (
+  args: Record<string, unknown>,
+  ctx: ControlledToolContext,
+) =>
+  | PermissionLevel
+  | ControlledToolLevelDecision
+  | Promise<PermissionLevel | ControlledToolLevelDecision>;
 
 export type ControlledToolHandler = (
   args: Record<string, unknown>,
@@ -42,7 +46,7 @@ interface RegisteredTool {
   spec: ControlledToolSpec;
   handler: ControlledToolHandler;
   summarize?: (args: Record<string, unknown>) => ControlledToolSummary;
-  resolveLevel?: (args: Record<string, unknown>) => PermissionLevel;
+  resolveLevel?: ControlledToolLevelResolver;
 }
 
 interface PendingHubApproval {
@@ -81,6 +85,7 @@ export class ControlledToolGateway {
         }
       } else if (
         evt.kind === "cancelled" ||
+        evt.kind === "rollback" ||
         (evt.kind === "job_state" && (evt.payload as { state?: string } | undefined)?.state === "cancelled")
       ) {
         for (const pending of this.pendingApprovals.values()) {
@@ -124,7 +129,7 @@ export class ControlledToolGateway {
     spec: ControlledToolSpec,
     handler: ControlledToolHandler,
     summarize?: (args: Record<string, unknown>) => ControlledToolSummary,
-    opts?: { resolveLevel?: (args: Record<string, unknown>) => PermissionLevel },
+    opts?: { resolveLevel?: ControlledToolLevelResolver },
   ): void {
     this.tools.set(spec.name, { spec, handler, summarize, resolveLevel: opts?.resolveLevel });
   }
@@ -175,12 +180,35 @@ export class ControlledToolGateway {
     }
 
     const sessionPerm = this.orchestrator.getSessionEffectivePermission(sessionId);
+    const resolverCtx: ControlledToolContext = {
+      sessionId,
+      botId: sess.botId,
+      permissionLevel: sessionPerm,
+      isReadOnlyL0: sessionPerm === "L0",
+    };
+
     let effectiveLevel: PermissionLevel = registered.spec.level;
+    let approvalScopeKey: string | undefined;
+    let denyAllowSession = false;
+    let resolvedSummary: string | undefined;
+
     if (registered.resolveLevel) {
       try {
-        const resolved = registered.resolveLevel(args);
-        if (PERM_RANK[resolved] > PERM_RANK[effectiveLevel]) {
-          effectiveLevel = resolved;
+        const resolved = await registered.resolveLevel(args, resolverCtx);
+        const resolvedLevel = typeof resolved === "string" ? resolved : resolved.level;
+        if (PERM_RANK[resolvedLevel] > PERM_RANK[effectiveLevel]) {
+          effectiveLevel = resolvedLevel;
+        }
+        if (typeof resolved !== "string") {
+          if (typeof resolved.approvalScopeKey === "string" && resolved.approvalScopeKey.trim().length > 0) {
+            approvalScopeKey = resolved.approvalScopeKey.trim();
+          }
+          if (resolved.denyAllowSession === true) {
+            denyAllowSession = true;
+          }
+          if (typeof resolved.summary === "string" && resolved.summary.trim().length > 0) {
+            resolvedSummary = resolved.summary.trim();
+          }
         }
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -198,26 +226,33 @@ export class ControlledToolGateway {
     let approvalId: string | undefined;
 
     if (effectiveLevel === "L2") {
-      const sessionKey = `${sessionId}:${toolName}`;
-      if (!this.sessionAllowedL2.has(sessionKey)) {
+      const scopeKey = approvalScopeKey ?? "*";
+      const sessionKey = `${sessionId}:${toolName}:${scopeKey}`;
+      if (denyAllowSession || !this.sessionAllowedL2.has(sessionKey)) {
         approvalId = `hub_appr_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-        const details: ControlledToolSummary = registered.summarize?.(args) ?? {
+        const defaultMatchedRule = approvalScopeKey
+          ? `hub_tool:${toolName}:${approvalScopeKey}`
+          : `hub_tool:${toolName}`;
+        const baseDetails: ControlledToolSummary = registered.summarize?.(args) ?? {
           summary: `Execute Hub-controlled L2 tool ${toolName}`,
           commandPreview: redactSecrets(JSON.stringify(args)).slice(0, 400),
-          matchedRule: `hub_tool:${toolName}`,
+          matchedRule: defaultMatchedRule,
         };
+        const details: ControlledToolSummary = resolvedSummary
+          ? { ...baseDetails, summary: resolvedSummary }
+          : baseDetails;
         const safeSummary = redactSecrets(details.summary);
         const safeCommandPreview =
           typeof details.commandPreview === "string"
             ? redactSecrets(details.commandPreview).slice(0, 400)
             : undefined;
-        const matchedRule = details.matchedRule?.trim() || `hub_tool:${toolName}`;
+        const matchedRule = details.matchedRule?.trim() || defaultMatchedRule;
         const rawSnippet = details.matchedSnippet ?? details.commandPreview;
         const matchedSnippet =
           typeof rawSnippet === "string" && rawSnippet.trim().length > 0
             ? redactSecrets(rawSnippet.trim()).slice(0, 240)
             : undefined;
-        const safeRawInput = redactUnknownSecrets(args);
+        const safeRawInput = redactUnknownPayload(args);
 
         const decision = await new Promise<ApprovalDecision>((resolve) => {
           const timer = setTimeout(() => {
@@ -257,7 +292,7 @@ export class ControlledToolGateway {
             approvalId,
           };
         }
-        if (decision === "allow_session") {
+        if (decision === "allow_session" && !denyAllowSession) {
           this.sessionAllowedL2.add(sessionKey);
         }
       }
@@ -265,11 +300,8 @@ export class ControlledToolGateway {
 
     try {
       const result = await registered.handler(args, {
-        sessionId,
-        botId: sess.botId,
+        ...resolverCtx,
         approvalId,
-        permissionLevel: sessionPerm,
-        isReadOnlyL0: sessionPerm === "L0",
       });
       return { ok: true, result, approvalId };
     } catch (err) {

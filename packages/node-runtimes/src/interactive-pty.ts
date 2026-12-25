@@ -4,19 +4,15 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import type { Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
-import { findExecutableOnPath, killProcessTree } from "./platform/process-tree.js";
+import {
+  findExecutableOnPath,
+  killProcessTree,
+  sanitizeSubprocessEnv,
+} from "./platform/process-tree.js";
 
 export const MAX_PTY_BUFFER_BYTES = 256 * 1024;
 const DEFAULT_MAX_EXITED_SESSIONS = 16;
 const DEFAULT_EXITED_SESSION_TTL_MS = 10 * 60 * 1000;
-
-const STRIPPED_SECRET_ENV_KEYS = new Set([
-  "NOUS_API_TOKEN",
-  "NOUS_NODE_ENROLL_TOKEN",
-  "FEISHU_APP_SECRET",
-  "TELEGRAM_BOT_TOKEN",
-  "WEBHOOK_SECRET",
-]);
 
 const PYTHON_PTY_BRIDGE_SCRIPT = `
 import errno, fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time
@@ -464,17 +460,7 @@ export function getDefaultPtyCwd(allowedRoots: string[] = []): string {
 }
 
 function buildSanitizedPtyEnv(extraEnv?: Record<string, string | undefined>): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v === undefined || STRIPPED_SECRET_ENV_KEYS.has(k)) continue;
-    env[k] = v;
-  }
-  if (extraEnv) {
-    for (const [k, v] of Object.entries(extraEnv)) {
-      if (v === undefined || STRIPPED_SECRET_ENV_KEYS.has(k)) continue;
-      env[k] = v;
-    }
-  }
+  const env = sanitizeSubprocessEnv(process.env, extraEnv);
   if (!env.TERM) env.TERM = "xterm-256color";
   if (!env.COLORTERM) env.COLORTERM = "truecolor";
   return env;

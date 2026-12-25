@@ -84,27 +84,77 @@ const SENSITIVE_EXACT_BASENAMES = new Set([
   ".env",
   ".npmrc",
   ".netrc",
-  "credentials.env",
+  ".pypirc",
   ".htpasswd",
+  "credentials",
+  "credentials.env",
+  // Chrome / Chromium profile credential & history databases
+  "cookies",
+  "cookies-journal",
+  "login data",
+  "login data-journal",
+  "local state",
+  "web data",
+  "web data-journal",
+  "history",
+  "history-journal",
 ]);
 
-const SENSITIVE_EXTENSIONS = [".pem", ".key", ".p12", ".pfx", ".jks"] as const;
+const SENSITIVE_EXTENSIONS = [
+  ".pem",
+  ".key",
+  ".p12",
+  ".pfx",
+  ".jks",
+  ".sqlite",
+  ".sqlite3",
+  ".sqlite-wal",
+  ".sqlite-shm",
+  ".sqlite-journal",
+  ".sqlite3-wal",
+  ".sqlite3-shm",
+  ".sqlite3-journal",
+  ".db",
+  ".db-wal",
+  ".db-shm",
+  ".db-journal",
+  ".kdbx",
+] as const;
 
-const SENSITIVE_PREFIXES = ["id_rsa", "id_ed25519", "id_ecdsa"] as const;
+const SENSITIVE_PREFIXES = ["id_rsa", "id_ed25519", "id_ecdsa", "credentials."] as const;
+
+const SENSITIVE_PATH_SUFFIXES: ReadonlyArray<readonly string[]> = [[".docker", "config.json"]];
 
 /**
- * Checks whether the file's basename (case-insensitive) matches a high-risk credential/key file
- * that must be blocked from arbitrary repository reads by default.
+ * Checks whether the file path (case-insensitive, path-separator-agnostic) matches a high-risk
+ * credential, browser profile database, keystore, or SQLite secret file that must be blocked from
+ * arbitrary repository reads and browser file uploads by default.
  */
 export function isSensitiveRepoFile(filePath: string): boolean {
-  const segments = filePath.split(/[\\/]+/).filter(Boolean);
-  const name = (segments[segments.length - 1] ?? "").toLowerCase();
+  const segments = filePath
+    .split(/[\\/]+/)
+    .filter(Boolean)
+    .map((seg) => seg.toLowerCase());
+  const name = segments[segments.length - 1] ?? "";
   if (!name) return false;
   if (ALLOWED_ENV_TEMPLATE_NAMES.has(name)) return false;
   if (SENSITIVE_EXACT_BASENAMES.has(name)) return true;
   if (name.startsWith(".env.")) return true;
   if (SENSITIVE_EXTENSIONS.some((ext) => name.endsWith(ext))) return true;
   if (SENSITIVE_PREFIXES.some((prefix) => name.startsWith(prefix))) return true;
+  for (const suffix of SENSITIVE_PATH_SUFFIXES) {
+    if (segments.length >= suffix.length) {
+      let matched = true;
+      const offset = segments.length - suffix.length;
+      for (let i = 0; i < suffix.length; i++) {
+        if (segments[offset + i] !== suffix[i]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) return true;
+    }
+  }
   return false;
 }
 

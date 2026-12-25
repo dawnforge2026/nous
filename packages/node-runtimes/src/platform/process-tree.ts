@@ -1,16 +1,29 @@
 import { execFile, spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { OsSandboxKind, Platform } from "@nous/protocol";
 
 const execFileAsync = promisify(execFile);
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+const PACKAGE_ROOT_DIR = resolve(MODULE_DIR, "..", "..");
+const REPO_ROOT_DIR = resolve(PACKAGE_ROOT_DIR, "..", "..");
 
 let cachedLinuxBwrapProbe: { ok: boolean; reason?: string } | null = null;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+function isExistingFile(candidate: string): boolean {
+  try {
+    return statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
 }
 
 export function isProcessAlive(pid: number): boolean {
@@ -65,6 +78,115 @@ export async function killProcessTree(pid: number, graceMs = 3000): Promise<void
 }
 
 /**
+ * Returns candidate bundled/managed tool bin directories in priority order:
+ * 1. Optional caller-supplied `extraDirs`
+ * 2. `packages/node-runtimes/node_modules/.bin` (resolved relative to `import.meta.url`)
+ * 3. Hoisted/workspace root `node_modules/.bin`
+ * 4. `~/.nous/tools/node_modules/.bin` (installed via `nous doctor --sync --install-npm`)
+ * 5. `~/.nous/bin`
+ * 6. `~/.local/bin`
+ */
+export function resolveBundledToolBinDirs(
+  opts: {
+    extraDirs?: string[];
+    homeDir?: string;
+    onlyExisting?: boolean;
+  } = {},
+): string[] {
+  const home = opts.homeDir ?? homedir();
+  const candidates: string[] = [
+    ...(opts.extraDirs ?? []),
+    join(PACKAGE_ROOT_DIR, "node_modules", ".bin"),
+  ];
+
+  // Handle hoisted node_modules/@nous/node-runtimes installs as well as monorepo workspace layout
+  if (basename(REPO_ROOT_DIR) === "node_modules") {
+    candidates.push(join(REPO_ROOT_DIR, ".bin"));
+  }
+  candidates.push(
+    join(REPO_ROOT_DIR, "node_modules", ".bin"),
+    join(home, ".nous", "tools", "node_modules", ".bin"),
+    join(home, ".nous", "bin"),
+    join(home, ".local", "bin"),
+  );
+
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const dir of candidates) {
+    if (!dir) continue;
+    const normalized = resolve(dir);
+    if (seen.has(normalized)) continue;
+    if (opts.onlyExisting && !existsSync(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+  }
+  return out;
+}
+
+/**
+ * Resolves a package's CLI entrypoint from its `package.json` `bin` field using
+ * `createRequire(import.meta.url)` (compatible with pnpm strict hoisting and standalone bundles).
+ */
+export function resolveNpmPackageBin(pkgName: string, binName?: string): string | null {
+  try {
+    const req = createRequire(import.meta.url);
+    const pkgJsonPath = req.resolve(`${pkgName}/package.json`);
+    const pkgJson = JSON.parse(readFileSync(pkgJsonPath, "utf-8")) as {
+      bin?: string | Record<string, string>;
+    };
+
+    let relBin: string | undefined;
+    if (typeof pkgJson.bin === "string") {
+      relBin = pkgJson.bin;
+    } else if (pkgJson.bin && typeof pkgJson.bin === "object") {
+      if (binName) {
+        relBin = pkgJson.bin[binName];
+      } else {
+        const unscoped = pkgName.includes("/") ? pkgName.split("/").pop() : pkgName;
+        relBin =
+          pkgJson.bin[pkgName] ??
+          (unscoped ? pkgJson.bin[unscoped] : undefined) ??
+          (Object.keys(pkgJson.bin).length === 1 ? Object.values(pkgJson.bin)[0] : undefined);
+      }
+    }
+
+    if (!relBin) return null;
+    const absBin = resolve(dirname(pkgJsonPath), relBin);
+    return isExistingFile(absBin) ? absBin : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Searches ONLY the given directories for an executable, respecting Windows PATHEXT.
+ */
+export function findExecutableInDirs(
+  name: string,
+  dirs: string[],
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const exts =
+    platform === "win32"
+      ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
+          .split(";")
+          .filter(Boolean)
+          .map((e) => e.toLowerCase())
+      : [""];
+
+  for (const dir of dirs) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const candidate = join(dir, ext && !name.toLowerCase().endsWith(ext) ? `${name}${ext}` : name);
+      if (isExistingFile(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * Resolves a binary across PATH (plus ~/.local/bin) respecting Windows PATHEXT.
  */
 export function findExecutableOnPath(name: string, extraDirs: string[] = []): string | null {
@@ -74,23 +196,7 @@ export function findExecutableOnPath(name: string, extraDirs: string[] = []): st
     ...(process.env.PATH ?? "").split(delimiter).filter(Boolean),
   ];
 
-  const exts =
-    process.platform === "win32"
-      ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
-          .split(";")
-          .filter(Boolean)
-          .map((e) => e.toLowerCase())
-      : [""];
-
-  for (const dir of pathDirs) {
-    for (const ext of exts) {
-      const candidate = join(dir, ext && !name.toLowerCase().endsWith(ext) ? `${name}${ext}` : name);
-      if (existsSync(candidate)) {
-        return candidate;
-      }
-    }
-  }
-  return null;
+  return findExecutableInDirs(name, pathDirs);
 }
 
 export interface UnwrappedCommand {
@@ -99,9 +205,10 @@ export interface UnwrappedCommand {
 }
 
 /**
- * Unwraps Windows npm/pnpm `.cmd` / `.bat` shims directly into `node <entrypoint.js>`
- * so callers can ALWAYS run `execFile`/`spawn` with `shell: false` (eliminating `cmd.exe`
- * `&` URL truncation and command injection).
+ * Unwraps Windows npm/pnpm `.cmd` / `.bat` shims AND direct `.js`/`.mjs`/`.cjs` script entrypoints
+ * into `{ command: nodeExecPath, argsPrefix: [scriptPath] }` so callers can ALWAYS run
+ * `execFile`/`spawn` with `shell: false` (eliminating `cmd.exe` `&` URL truncation, injection,
+ * and Windows `ENOEXEC` errors when executing `.js` bins directly).
  *
  * When `rejectUnwrappedBatch` is true, refuses to execute any `.cmd`/`.bat` file that
  * cannot be unwrapped to a concrete JS entrypoint rather than falling back to `shell: true`.
@@ -117,13 +224,22 @@ export function unwrapWindowsCommandShim(
   const platform = opts.platform ?? process.platform;
   const nodeExecPath = opts.nodeExecPath ?? process.execPath;
 
+  if (/\.(?:mjs|cjs|js)$/i.test(binPath)) {
+    return {
+      command: nodeExecPath,
+      argsPrefix: [binPath],
+    };
+  }
+
   if (platform === "win32" && /\.(cmd|bat)$/i.test(binPath)) {
     if (existsSync(binPath)) {
       const content = readFileSync(binPath, "utf-8");
-      // Standard npm/pnpm/yarn Windows shim patterns: "%_prog%" "%dp0%\node_modules\...\bin.js" %*
+      // Standard npm/pnpm/yarn Windows shim patterns:
+      // - npm:  "%_prog%" "%dp0%\node_modules\...\bin.js" %*
+      // - pnpm: "%_prog%" "%~dp0\..\pkg\bin\cli.js" %*
       const match =
-        /"%(?:~)?dp0%[\\/]([^"\r\n]+\.(?:mjs|cjs|js))"/i.exec(content) ??
-        /%(?:~)?dp0%[\\/]([^\s"\r\n]+\.(?:mjs|cjs|js))/i.exec(content);
+        /"%(?:~?dp0%|~dp0)[\\/]*([^"\r\n]+\.(?:mjs|cjs|js))"/i.exec(content) ??
+        /%(?:~?dp0%|~dp0)[\\/]*([^\s"\r\n]+\.(?:mjs|cjs|js))/i.exec(content);
       if (match?.[1]) {
         const relScript = match[1].replaceAll("\\", "/");
         const scriptPath = resolve(dirname(binPath), relScript);
@@ -143,6 +259,87 @@ export function unwrapWindowsCommandShim(
   }
 
   return { command: binPath, argsPrefix: [] };
+}
+
+const SUBPROCESS_SENSITIVE_ENV_PATTERNS: readonly RegExp[] = [
+  // Nous Hub / Node / Channel / Webhook credentials
+  /^NOUS_API_TOKEN$/i,
+  /^NOUS_NODE_ENROLL_TOKEN$/i,
+  /^NOUS_HUB_/i,
+  /^NOUS_HMAC_/i,
+  /^NOUS_NODE_PRIVATE_KEY/i,
+  /^WEBHOOK_SECRET$/i,
+  /^FEISHU_/i,
+  /^LARK_/i,
+  /^TELEGRAM_/i,
+  // Git / SCM / Registry tokens
+  /^GITHUB_TOKEN$/i,
+  /^GH_TOKEN$/i,
+  /^GITLAB_TOKEN$/i,
+  /^NPM_TOKEN$/i,
+  /^NODE_AUTH_TOKEN$/i,
+  // Model provider & Cloud API keys / credentials
+  /^OPENAI_API_KEY$/i,
+  /^ANTHROPIC_API_KEY$/i,
+  /^GEMINI_API_KEY$/i,
+  /^GOOGLE_API_KEY$/i,
+  /^GOOGLE_APPLICATION_CREDENTIALS$/i,
+  /^AWS_SECRET/i,
+  /^AWS_SESSION_TOKEN$/i,
+  /^AWS_ACCESS_KEY_ID$/i,
+  /^AZURE_.*(?:SECRET|TOKEN|KEY|PASSWORD)/i,
+  /^GCP_.*(?:SECRET|TOKEN|KEY)/i,
+  /^CLOUDFLARE_API_TOKEN$/i,
+  /^DATABASE_URL$/i,
+  // Generic secret naming conventions
+  /^API_KEY$/i,
+  /^AUTH_TOKEN$/i,
+  /^ACCESS_TOKEN$/i,
+  /^REFRESH_TOKEN$/i,
+  /_SECRET($|_)/i,
+  /_TOKEN($|_)/i,
+  /_PASSWORD($|_)/i,
+  /_PASSWD($|_)/i,
+  /_API_KEY($|_)/i,
+  /_PRIVATE_KEY($|_)/i,
+  /_ACCESS_KEY($|_)/i,
+];
+
+export function isSensitiveEnvKey(key: string): boolean {
+  return SUBPROCESS_SENSITIVE_ENV_PATTERNS.some((re) => re.test(key));
+}
+
+/**
+ * Shared subprocess credential isolation layer (AGENTS.md §4.5):
+ * Strips the union of Nous Hub/Node tokens, IM secrets, Git/Cloud/LLM keys, and generic
+ * `*_SECRET` / `*_TOKEN` / `*_PASSWORD` / `*_API_KEY` / `*_PRIVATE_KEY` variables while
+ * preserving safe OS runtime variables (`PATH`, `HOME`, `USERPROFILE`, `LANG`, `DISPLAY`,
+ * `TEMP`, `TMP`, `NODE_*`, `AGENT_BROWSER_*`, etc.).
+ */
+export function sanitizeSubprocessEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  extraEnv?: Record<string, string | undefined>,
+): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    if (isSensitiveEnvKey(key)) continue;
+    clean[key] = value;
+  }
+
+  if (extraEnv) {
+    for (const [key, value] of Object.entries(extraEnv)) {
+      if (value === undefined) {
+        delete clean[key];
+        continue;
+      }
+      if (isSensitiveEnvKey(key)) continue;
+      clean[key] = value;
+    }
+  }
+
+  return clean;
 }
 
 export function currentPlatform(): Platform {

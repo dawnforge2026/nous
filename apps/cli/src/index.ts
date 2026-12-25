@@ -6,8 +6,21 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { HubServer } from "@nous/hub";
 import { NodeAgent } from "@nous/node-agent";
-import { BrowserBridge, runDoctor, syncManifestDependencies } from "@nous/node-runtimes";
-import { RpcMethodSchemas } from "@nous/protocol";
+import {
+  BrowserBridge,
+  resolveAgentBrowserBinary,
+  resolveBundledToolBinDirs,
+  runDoctor,
+  syncManifestDependencies,
+} from "@nous/node-runtimes";
+import {
+  BrowserActionNameSchema,
+  BrowserActionParamsSchema,
+  RollbackSessionRequestSchema,
+  RpcMethodSchemas,
+  type BrowserLeaseRequest,
+  type RollbackSessionRequest,
+} from "@nous/protocol";
 import type { AcpServerLaunchConfig } from "@nous/provider-acp";
 import {
   buildConfiguredChannelAdapters,
@@ -163,13 +176,18 @@ export interface StartNodeRuntimeOptions {
   sandbox?: { allowedDomains?: string[]; allowWriteDirs?: string[] };
   customProviders?: AcpServerLaunchConfig[];
   lookupExecutable?: (name: string, extraDirs?: string[]) => string | null;
+  extraBinDirs?: string[];
+  agentBrowserBinary?: string;
 }
 
 export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
   const profileCfg = opts.profile ? loadProfile(opts.profile, opts.profilesRoot) : null;
   const credentials = profileCfg ? loadCredentialsEnvFile(profileCfg.paths.credentialsFile) : {};
   const defaultDataDir = join(homedir(), ".nous");
+  const bundledBinDirs = resolveBundledToolBinDirs({ extraDirs: opts.extraBinDirs });
+  const agentBrowserPath = opts.agentBrowserBinary ?? resolveAgentBrowserBinary(bundledBinDirs);
   const providers = resolveNodeProviders(profileCfg, {
+    extraBinDirs: bundledBinDirs,
     customProviders: opts.customProviders,
     lookupExecutable: opts.lookupExecutable,
   });
@@ -198,6 +216,8 @@ export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
     mcpServers: profileCfg?.node.mcpServers,
     providers,
     browserBridge: new BrowserBridge({
+      ...(opts.agentBrowserBinary !== undefined ? { binaryPath: opts.agentBrowserBinary } : {}),
+      extraBinDirs: bundledBinDirs,
       profilesDir: profileCfg?.paths.browserProfilesDir ?? join(defaultDataDir, "browser-profiles"),
     }),
   });
@@ -207,6 +227,7 @@ export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
     nodeId,
     profile: profileCfg?.profile ?? "default",
     providers: agent.listProviders(),
+    agentBrowserPath,
   };
 }
 
@@ -215,6 +236,8 @@ export interface StartAllInOneRuntimeOptions extends StartHubRuntimeOptions {
   enrollToken?: string;
   customProviders?: AcpServerLaunchConfig[];
   lookupExecutable?: (name: string, extraDirs?: string[]) => string | null;
+  extraBinDirs?: string[];
+  agentBrowserBinary?: string;
 }
 
 export async function startAllInOneRuntime(opts: StartAllInOneRuntimeOptions = {}) {
@@ -229,12 +252,15 @@ export async function startAllInOneRuntime(opts: StartAllInOneRuntimeOptions = {
       enrollToken: opts.enrollToken ?? hubStarted.hub.apiToken,
       customProviders: opts.customProviders,
       lookupExecutable: opts.lookupExecutable,
+      extraBinDirs: opts.extraBinDirs,
+      agentBrowserBinary: opts.agentBrowserBinary,
     });
     return {
       ...hubStarted,
       agent: nodeStarted.agent,
       nodeId: nodeStarted.nodeId,
       providers: nodeStarted.providers,
+      agentBrowserPath: nodeStarted.agentBrowserPath,
       stop: async () => {
         await nodeStarted.agent.stop();
         await hubStarted.hub.stop();
@@ -244,6 +270,44 @@ export async function startAllInOneRuntime(opts: StartAllInOneRuntimeOptions = {
     await hubStarted.hub.stop();
     throw err;
   }
+}
+
+function parseNonNegativeIntOption(raw: string, flagName: string): number {
+  const trimmed = String(raw).trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid ${flagName} "${raw}": must be a non-negative integer.`);
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`Invalid ${flagName} "${raw}": must be a non-negative integer.`);
+  }
+  return value;
+}
+
+function parseBoundedIntOption(
+  raw: string,
+  flagName: string,
+  min: number,
+  max: number,
+): number {
+  const trimmed = String(raw).trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid ${flagName} "${raw}": must be an integer between ${min} and ${max}.`);
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`Invalid ${flagName} "${raw}": must be an integer between ${min} and ${max}.`);
+  }
+  return value;
+}
+
+function collectBrowserFiles(raw: string, previous?: string[]): string[] {
+  const next = raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => normalizeRemotePathInput(entry));
+  return [...(previous ?? []), ...next];
 }
 
 function printOut(data: unknown, asJson: boolean): void {
@@ -281,9 +345,13 @@ export function buildCli(): Command {
     .option("--bin-dir <dir>", "Target install directory for standalone binaries")
     .action(async (opts) => {
       const globalOpts = program.opts<{ json: boolean }>();
+      const extraBinDirs = resolveBundledToolBinDirs({
+        extraDirs: opts.binDir ? [resolve(opts.binDir)] : undefined,
+      });
       if (opts.sync) {
         const syncReport = await syncManifestDependencies({
           manifestPath: opts.manifest,
+          extraBinDirs,
           dryRun: Boolean(opts.dryRun),
           installNpmPackages: Boolean(opts.installNpm),
           installBinDir: opts.binDir ? resolve(opts.binDir) : undefined,
@@ -292,7 +360,10 @@ export function buildCli(): Command {
         if (!syncReport.allSynced || !syncReport.doctor.healthy) process.exitCode = 1;
         return;
       }
-      const report = await runDoctor({ manifestPath: opts.manifest });
+      const report = await runDoctor({
+        manifestPath: opts.manifest,
+        extraBinDirs,
+      });
       printOut(report, globalOpts.json);
       if (!report.healthy) process.exitCode = 1;
     });
@@ -1870,20 +1941,43 @@ export function buildCli(): Command {
     });
   tmCmd
     .command("rollback")
-    .requiredOption("--session <sessionId>")
-    .option("--worktree <dir>")
-    .requiredOption("--turn <n>", "Target turn index to roll back to (0 = HEAD baseline)")
-    .option("--ref <refName>", "Hidden Git Ref name (defaults to HEAD when --turn 0)")
+    .description(
+      "Roll back a session to a target turn (supports non-worktree rollback, --chat-only, and auto-resolved checkpoint refs)",
+    )
+    .requiredOption("--session <sessionId>", "Session ID to roll back")
+    .option(
+      "--worktree <dir>",
+      "Optional absolute worktree path (omit for non-worktree rollback or to use the session's bound worktree)",
+    )
+    .requiredOption("--turn <n>", "Non-negative integer turn index to roll back to (0 = initial baseline / HEAD)")
+    .option(
+      "--ref <refName>",
+      "Optional Hidden Git Ref name (omit to auto-resolve the turn's latest checkpoint or HEAD for --turn 0)",
+    )
+    .option(
+      "--chat-only",
+      "Roll back conversation history only without restoring Git worktree files",
+      false,
+    )
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const targetTurnIndex = parseNonNegativeIntOption(opts.turn, "--turn");
+      const rawBody: RollbackSessionRequest = {
+        targetTurnIndex,
+        ...(opts.worktree ? { worktreePath: normalizeRemotePathInput(opts.worktree) } : {}),
+        ...(opts.ref ? { refName: String(opts.ref).trim() } : {}),
+        ...(opts.chatOnly ? { chatOnly: true } : {}),
+      };
+      const parsed = RollbackSessionRequestSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(`Invalid rollback options: ${path}${issue?.message ?? parsed.error.message}`);
+      }
       printOut(
         await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/rollback`, {
           method: "POST",
-          body: JSON.stringify({
-            ...(opts.worktree ? { worktreePath: normalizeRemotePathInput(opts.worktree) } : {}),
-            targetTurnIndex: Number(opts.turn),
-            ...(opts.ref ? { refName: opts.ref } : {}),
-          }),
+          body: JSON.stringify(parsed.data),
         }),
         g.json,
       );
@@ -2067,51 +2161,168 @@ export function buildCli(): Command {
       );
     });
 
-  const browserCmd = program.command("browser").description("Drive remote agent-browser tab leases, actions, and SSO probes");
+  const browserCmd = program
+    .command("browser")
+    .description("Drive remote agent-browser profiles, tabs, tab leases, 23 structured actions, and SSO probes");
+  const resolveBrowserNodeId = async (explicitNodeId?: string): Promise<string> => {
+    if (explicitNodeId?.trim()) return explicitNodeId.trim();
+    if (process.env.NOUS_NODE_ID?.trim()) return process.env.NOUS_NODE_ID.trim();
+    const res = (await hubApi("/api/v1/nodes")) as {
+      nodes?: Array<{
+        id: string;
+        status?: string;
+        capabilities?: { agentBrowser?: boolean };
+      }>;
+    };
+    const nodes = Array.isArray(res?.nodes) ? res.nodes : [];
+    const online = nodes.filter((n) => n.status === "online");
+    if (online.length === 1) {
+      return online[0]!.id;
+    }
+    if (online.length > 1) {
+      const browserCapable = online.filter((n) => n.capabilities?.agentBrowser);
+      if (browserCapable.length === 1) {
+        return browserCapable[0]!.id;
+      }
+      throw new Error(
+        `Multiple online nodes available (${online.map((n) => n.id).join(", ")}). Pass --node <nodeId>.`,
+      );
+    }
+    throw new Error("No online nodes found on Hub. Start a node or pass --node <nodeId>.");
+  };
+  browserCmd
+    .command("profiles")
+    .description("List browser profiles, active leases, stream status, and cached SSO health on a node")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--include-size", "Compute on-disk profile directory sizes in bytes", false)
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const nodeId = await resolveBrowserNodeId(opts.node);
+      const qs = opts.includeSize ? "?includeSize=true" : "";
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/profiles${qs}`),
+        g.json,
+      );
+    });
+  browserCmd
+    .command("tabs")
+    .description("List live tabs for a browser profile without cold-launching an idle Chrome daemon")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .requiredOption("--profile <profileId>", "Browser profile ID")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const nodeId = await resolveBrowserNodeId(opts.node);
+      printOut(
+        await hubApi(
+          `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/profiles/${encodeURIComponent(opts.profile)}/tabs`,
+        ),
+        g.json,
+      );
+    });
   browserCmd
     .command("lease")
+    .description("Acquire a persistent profile tab lease or stateless --ephemeral domain-contained browser session")
     .requiredOption("--node <nodeId>")
     .requiredOption("--profile <profileId>")
     .requiredOption("--session <sessionId>")
     .option("--url <url>", "Initial URL to open")
     .option("--allowed-domains <domains...>", "Optional domain allowlist")
+    .option(
+      "--ephemeral",
+      "Launch a stateless ephemeral browser session (enables strict native --allowed-domains containment without --profile)",
+      false,
+    )
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const allowedDomains = Array.isArray(opts.allowedDomains)
+        ? opts.allowedDomains
+            .flatMap((d: string) => d.split(","))
+            .map((d: string) => d.trim())
+            .filter(Boolean)
+        : [];
+      const payload: BrowserLeaseRequest = {
+        profileId: opts.profile,
+        sessionId: opts.session,
+        ...(opts.url ? { initialUrl: opts.url } : {}),
+        allowedDomains,
+        ...(opts.ephemeral ? { ephemeral: true } : {}),
+      };
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/lease`, {
           method: "POST",
-          body: JSON.stringify({
-            profileId: opts.profile,
-            sessionId: opts.session,
-            initialUrl: opts.url,
-            allowedDomains: opts.allowedDomains ?? [],
-          }),
+          body: JSON.stringify(payload),
         }),
         g.json,
       );
     });
   browserCmd
     .command("action")
+    .description("Execute one of the 23 structured browser actions on an active tab lease")
     .requiredOption("--node <nodeId>")
     .requiredOption("--lease <leaseId>")
-    .requiredOption("--action <action>", "open|snapshot|click|fill|get_text|errors|insert_text")
-    .option("--target <target>", "URL, @ref, or CSS selector")
-    .option("--value <value>", "Text value for fill or insert_text")
+    .requiredOption("--action <action>", BrowserActionNameSchema.options.join("|"))
+    .option("--target <target>", "URL, @ref, CSS selector, key name, frame target, or wait target")
+    .option("--value <value>", "Text value for fill, insert_text, select, press, dialog, or wait")
+    .option("--selector <selector>", "Optional CSS selector scope (for snapshot -s or scroll --selector)")
+    .option("--direction <direction>", "Scroll direction: up|down|left|right")
+    .option("--amount <px>", "Scroll amount in pixels (1..20000)")
+    .option("--by <mode>", "Select match mode: value|label")
+    .option("--files <paths>", "File path(s) to upload (comma-separated or repeatable; max 10)", collectBrowserFiles)
+    .option("--wait-mode <mode>", "Wait mode: selector|text|url|load")
+    .option("--wait-state <state>", "Wait selector state: visible|hidden|attached|detached")
+    .option("--load-state <state>", "Wait load state: domcontentloaded|load|networkidle")
+    .option("--timeout-ms <ms>", "Wait timeout in milliseconds (1..30000)")
+    .option("--dialog-action <action>", "Dialog action: status|accept|dismiss")
+    .option("--filter <pattern>", "URL substring filter for network requests")
+    .option("--limit <n>", "Maximum entries to return for network requests (1..50)")
+    .option("--clear", "Clear buffered errors, console messages, or network requests", false)
+    .option("--full-page", "Capture full-page screenshot", false)
+    .option("--annotate", "Annotate interactive elements on screenshot", false)
     .option("--delta", "Return delta snapshot diff", false)
     .option("--no-observe", "Disable --observe error collection")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const rawPayload: Record<string, unknown> = {
+        leaseId: opts.lease,
+        action: opts.action,
+        ...(opts.target !== undefined ? { target: opts.target } : {}),
+        ...(opts.value !== undefined ? { value: opts.value } : {}),
+        delta: Boolean(opts.delta),
+        observe: opts.observe,
+        ...(opts.selector !== undefined ? { selector: opts.selector } : {}),
+        ...(opts.direction !== undefined ? { direction: opts.direction } : {}),
+        ...(opts.amount !== undefined
+          ? { amount: parseBoundedIntOption(opts.amount, "--amount", 1, 20_000) }
+          : {}),
+        ...(opts.by !== undefined ? { by: opts.by } : {}),
+        ...(opts.files !== undefined ? { files: opts.files } : {}),
+        ...(opts.waitMode !== undefined ? { waitMode: opts.waitMode } : {}),
+        ...(opts.waitState !== undefined ? { waitState: opts.waitState } : {}),
+        ...(opts.loadState !== undefined ? { loadState: opts.loadState } : {}),
+        ...(opts.timeoutMs !== undefined
+          ? { timeoutMs: parseBoundedIntOption(opts.timeoutMs, "--timeout-ms", 1, 30_000) }
+          : {}),
+        ...(opts.dialogAction !== undefined ? { dialogAction: opts.dialogAction } : {}),
+        ...(opts.filter !== undefined ? { filter: opts.filter } : {}),
+        ...(opts.limit !== undefined
+          ? { limit: parseBoundedIntOption(opts.limit, "--limit", 1, 50) }
+          : {}),
+        ...(opts.clear ? { clear: true } : {}),
+        ...(opts.fullPage ? { fullPage: true } : {}),
+        ...(opts.annotate ? { annotate: true } : {}),
+      };
+      const parsed = BrowserActionParamsSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid browser action options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/action`, {
           method: "POST",
-          body: JSON.stringify({
-            leaseId: opts.lease,
-            action: opts.action,
-            target: opts.target,
-            value: opts.value,
-            delta: Boolean(opts.delta),
-            observe: opts.observe,
-          }),
+          body: JSON.stringify(parsed.data),
         }),
         g.json,
       );
@@ -2136,6 +2347,7 @@ export function buildCli(): Command {
     .requiredOption("--profile <profileId>")
     .requiredOption("--url <checkUrl>")
     .option("--login-pattern <pattern>", "URL substring/regex indicating expired login", "/login")
+    .option("--expected-selector <selector>", "Optional selector/text expected when authenticated")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
@@ -2145,6 +2357,7 @@ export function buildCli(): Command {
             profileId: opts.profile,
             checkUrl: opts.url,
             loginUrlPattern: opts.loginPattern,
+            ...(opts.expectedSelector ? { expectedSelector: opts.expectedSelector } : {}),
           }),
         }),
         g.json,

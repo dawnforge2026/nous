@@ -46,6 +46,7 @@ import {
   type ProjectCreateInput,
   type ProjectRecord,
   type ProjectUpdateInput,
+  type RollbackSkipReason,
   type RolloverChainGeneration,
   type RolloverChainResponse,
   type SessionContextMode,
@@ -4104,18 +4105,46 @@ export class CoreOrchestrator {
         }
       }
 
-      // 3. Cross-Provider / Non-Native-Rollback Handoff: when turnCount > 0 && !nativeSessionRef
-      if (!rolledOverFrom && activeSess.turnCount > 0 && !activeSess.nativeSessionRef) {
-        const recentEvents = this.listSessionEvents(activeSess.id, { tail: 100 });
+      // 3. Cross-Provider / Non-Native-Rollback Handoff: when !nativeSessionRef and either
+      //    turnCount > 0 or a carried continuityBrief exists (e.g. rollover successor Turn-1 retry).
+      if (
+        !rolledOverFrom &&
+        !activeSess.nativeSessionRef &&
+        (activeSess.turnCount > 0 || Boolean(activeSess.continuityBrief?.trim()))
+      ) {
+        const recentRows = this.coreDb.db
+          .prepare(
+            `SELECT turn_index, kind, payload_json
+             FROM session_events
+             WHERE session_id = ?
+               AND superseded = 0
+               AND kind IN ('user_msg', 'child_report', 'assistant_final')
+             ORDER BY seq DESC
+             LIMIT 16`,
+          )
+          .all(activeSess.id) as Array<{
+          turn_index: number;
+          kind: string;
+          payload_json: string;
+        }>;
+        recentRows.reverse();
+
         const recentTurns: HandoffTurnSummary[] = [];
-        for (const ev of recentEvents) {
-          const p = (ev.payload && typeof ev.payload === "object"
-            ? ev.payload
-            : {}) as Record<string, unknown>;
-          if ((ev.kind === "user_msg" || ev.kind === "child_report") && typeof p.text === "string") {
-            recentTurns.push({ turnIndex: ev.turnIndex, role: "user", text: p.text });
-          } else if (ev.kind === "assistant_final" && typeof p.finalText === "string") {
-            recentTurns.push({ turnIndex: ev.turnIndex, role: "assistant", text: p.finalText });
+        for (const row of recentRows) {
+          let p: Record<string, unknown> = {};
+          try {
+            const parsed = JSON.parse(row.payload_json) as unknown;
+            if (parsed && typeof parsed === "object") {
+              p = parsed as Record<string, unknown>;
+            }
+          } catch {
+            continue;
+          }
+          const turnIndex = Number(row.turn_index);
+          if ((row.kind === "user_msg" || row.kind === "child_report") && typeof p.text === "string") {
+            recentTurns.push({ turnIndex, role: "user", text: p.text });
+          } else if (row.kind === "assistant_final" && typeof p.finalText === "string") {
+            recentTurns.push({ turnIndex, role: "assistant", text: p.finalText });
           }
         }
         dispatchedUserPrompt = buildCoreHandoffPrompt({
@@ -4827,9 +4856,75 @@ export class CoreOrchestrator {
   }
 
   /**
-   * Prepare session state for "Edit from here" rollback to turn N (including 0 for HEAD baseline).
-   * Marks post-rollback events as superseded, removes their FTS5 entries, records a durable `rollback`
-   * event, and increments generation so subsequent turns never collide with rolled-back turn indices.
+   * Read-only pre-flight check verifying that a session is eligible to roll back to `targetTurn`.
+   * Reused both before external side effects (e.g. `worktree.restore`) and inside `prepareRollback`.
+   */
+  public assertCanRollback(sessionId: string, targetTurn: number): SessionRecord {
+    const sess = this.getSession(sessionId);
+    if (!sess) {
+      throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${sessionId}`);
+    }
+    if (sess.status === "closed" || sess.rolledOverTo !== null) {
+      throw new GuardrailError(
+        "SESSION_CLOSED",
+        sess.rolledOverTo !== null
+          ? `Session ${sess.id} has already rolled over to ${sess.rolledOverTo} and cannot be rolled back`
+          : `Session ${sess.id} is closed and cannot be rolled back`,
+      );
+    }
+    if (sess.status === "checkpointing") {
+      throw new GuardrailError("CHECKPOINT_IN_PROGRESS", "Wait for active checkpoint barrier before rollback");
+    }
+    if (!Number.isInteger(targetTurn) || targetTurn < 0 || targetTurn > sess.turnCount) {
+      throw new GuardrailError(
+        "INVALID_ROLLBACK_TARGET",
+        `targetTurn must be an integer between 0 and ${sess.turnCount} (got ${String(targetTurn)})`,
+      );
+    }
+    return sess;
+  }
+
+  /**
+   * Looks up the latest non-superseded Git checkpoint event recorded for `(sessionId, turnIndex)`.
+   */
+  public getLatestCheckpointForTurn(
+    sessionId: string,
+    turnIndex: number,
+  ): { refName: string; commitOid?: string } | null {
+    if (!Number.isInteger(turnIndex) || turnIndex < 0) return null;
+    const row = this.coreDb.db
+      .prepare(
+        `SELECT payload_json
+         FROM session_events
+         WHERE session_id = ? AND turn_index = ? AND kind = 'checkpoint' AND superseded = 0
+         ORDER BY seq DESC
+         LIMIT 1`,
+      )
+      .get(sessionId, turnIndex) as { payload_json: string } | undefined;
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.payload_json) as {
+        refName?: unknown;
+        commitOid?: unknown;
+      };
+      const refName = typeof parsed.refName === "string" ? parsed.refName.trim() : "";
+      if (!refName) return null;
+      const commitOid =
+        typeof parsed.commitOid === "string" && parsed.commitOid.trim().length > 0
+          ? parsed.commitOid.trim()
+          : undefined;
+      return commitOid ? { refName, commitOid } : { refName };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Prepare session state for "Edit from here" rollback to turn N (including 0 for baseline).
+   * Marks post-rollback events as superseded, removes their FTS5 entries, cancels active runs
+   * (enqueuing a control-lane `node.cancel` when needed), retires stale outbox effects,
+   * recomputes step_count/usage/plan projections, records a durable `rollback` event,
+   * and increments generation so subsequent turns never collide with rolled-back turn indices.
    */
   public prepareRollback(params: {
     sessionId: string;
@@ -4838,23 +4933,17 @@ export class CoreOrchestrator {
     refName?: string;
     restoredFiles?: number;
     removedExtraFiles?: string[];
+    restoreSkippedReason?: RollbackSkipReason;
   }): SessionRecord {
-    const sess = this.getSession(params.sessionId);
-    if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
-    if (sess.status === "checkpointing") {
-      throw new GuardrailError("CHECKPOINT_IN_PROGRESS", "Wait for active checkpoint barrier before rollback");
-    }
-    if (!Number.isInteger(params.targetTurn) || params.targetTurn < 0) {
-      throw new GuardrailError(
-        "INVALID_ROLLBACK_TARGET",
-        `targetTurn must be an integer >= 0 (got ${String(params.targetTurn)})`,
-      );
-    }
-    const nextGen = sess.generation + 1;
     const now = Date.now();
     let published: DurableEventBroadcast | null = null;
+    let resolvedSessionId = params.sessionId;
 
     this.coreDb.transaction(() => {
+      const sess = this.assertCanRollback(params.sessionId, params.targetTurn);
+      resolvedSessionId = sess.id;
+      const nextGen = sess.generation + 1;
+
       // Mark superseded events after targetTurn so continuing from a rolled-back turn never collides
       this.coreDb.db
         .prepare(
@@ -4868,20 +4957,52 @@ export class CoreOrchestrator {
         .prepare("DELETE FROM session_fts WHERE session_id = ? AND turn_index > ?")
         .run(sess.id, params.targetTurn);
 
-      // Cancel any in-flight jobs and retire stale queued turn effects
+      // Detect whether an active run exists before cancelling jobs so we can emit a control-lane node.cancel
+      const activeRunRow = this.coreDb.db
+        .prepare(
+          `SELECT 1 AS has_active FROM jobs
+           WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval', 'stalled')
+           LIMIT 1`,
+        )
+        .get(sess.id) as { has_active: number } | undefined;
+      const hadActiveRun = Boolean(activeRunRow);
+
+      // Cancel any in-flight, stalled, or interrupted_unknown jobs
       this.coreDb.db
         .prepare(
           `UPDATE jobs SET state = 'cancelled', error_text = 'rollback', finished_at = ?
-           WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval')`,
+           WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval', 'stalled', 'interrupted_unknown')`,
         )
         .run(now, sess.id);
 
+      // Retire stale pending/inflight turn, approval, and checkpoint outbox effects
       this.coreDb.db
         .prepare(
           `UPDATE outbox_effects SET status = 'retired', last_error = 'rollback', updated_at = ?
-           WHERE session_id = ? AND effect_type = 'node.run_turn' AND status IN ('pending', 'inflight')`,
+           WHERE session_id = ?
+             AND effect_type IN ('node.run_turn', 'policy.approval_resolve', 'git.checkpoint')
+             AND status IN ('pending', 'inflight')`,
         )
         .run(now, sess.id);
+
+      // If an active run was cancelled, enqueue a high-priority control-lane node.cancel in the same transaction
+      if (hadActiveRun) {
+        const effId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+        this.coreDb.db
+          .prepare(
+            `INSERT INTO outbox_effects (id, lane, session_id, generation, effect_type, target, payload_json, status, created_at, updated_at)
+             VALUES (?, 'control', ?, ?, 'node.cancel', ?, ?, 'pending', ?, ?)`,
+          )
+          .run(
+            effId,
+            sess.id,
+            nextGen,
+            sess.nodeId,
+            JSON.stringify({ sessionId: sess.id, newGeneration: nextGen, reason: "rollback" }),
+            now,
+            now,
+          );
+      }
 
       // Restore latest_plan_json from the last non-superseded plan_update at or before targetTurn
       const lastPlanRow = this.coreDb.db
@@ -4973,10 +5094,21 @@ export class CoreOrchestrator {
         }
       }
 
+      // Recompute step_count from non-superseded tool_call events at or before targetTurn
+      const stepCountRow = this.coreDb.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM session_events
+           WHERE session_id = ? AND turn_index <= ? AND superseded = 0 AND kind = 'tool_call'`,
+        )
+        .get(sess.id, params.targetTurn) as { cnt: number } | undefined;
+      const restoredStepCount = Number(stepCountRow?.cnt ?? 0);
+
       this.coreDb.db
         .prepare(
           `UPDATE sessions SET
              turn_count = ?,
+             step_count = ?,
              generation = ?,
              status = 'idle',
              native_session_ref = CASE WHEN ? THEN native_session_ref ELSE NULL END,
@@ -4989,6 +5121,7 @@ export class CoreOrchestrator {
         )
         .run(
           params.targetTurn,
+          restoredStepCount,
           nextGen,
           params.supportsNativeRollback ? 1 : 0,
           restoredPlanJson,
@@ -5000,6 +5133,7 @@ export class CoreOrchestrator {
         );
       this.liveStepUsageBySession.delete(sess.id);
 
+      const trimmedRefName = params.refName?.trim();
       published = this.appendEventInTx(
         sess.id,
         params.targetTurn,
@@ -5008,7 +5142,8 @@ export class CoreOrchestrator {
         {
           targetTurnIndex: params.targetTurn,
           previousTurnCount: sess.turnCount,
-          refName: params.refName ?? (params.targetTurn === 0 ? "HEAD" : undefined),
+          ...(trimmedRefName ? { refName: trimmedRefName } : {}),
+          ...(params.restoreSkippedReason ? { restoreSkippedReason: params.restoreSkippedReason } : {}),
           ...(params.restoredFiles !== undefined ? { restoredFiles: params.restoredFiles } : {}),
           ...(params.removedExtraFiles !== undefined ? { removedExtraFiles: params.removedExtraFiles } : {}),
           supportsNativeRollback: params.supportsNativeRollback,
@@ -5021,7 +5156,7 @@ export class CoreOrchestrator {
       this.eventBus.emitDurable(published);
     }
 
-    return this.getSession(sess.id)!;
+    return this.getSession(resolvedSessionId)!;
   }
 
   // ---------- Cascade Cancel ----------
@@ -7882,7 +8017,7 @@ export class CoreOrchestrator {
             status: string;
           }
         | undefined;
-      if (!row || row.status === "done" || row.status === "dead") return;
+      if (!row || row.status === "done" || row.status === "dead" || row.status === "retired") return;
 
       // Never auto-retry side-effecting node.run_turn if dispatch failed ambiguously unless explicitly retryable
       if (!retryable || row.attempts >= maxAttempts) {

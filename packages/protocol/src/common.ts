@@ -16,6 +16,8 @@ export const NodeCapabilitiesSchema = z.object({
   acpProviders: z.array(z.string()).default([]),
   herdrCore: z.boolean().default(false),
   agentBrowser: z.boolean().default(false),
+  chromiumAvailable: z.boolean().optional(),
+  agentBrowserVersion: z.string().optional(),
   osSandbox: OsSandboxKindSchema.default("none"),
   cow: CowStrategySchema.default("none"),
 });
@@ -407,6 +409,38 @@ export const SessionRecordSchema = z.object({
 });
 export const SessionSummarySchema = SessionRecordSchema;
 export type SessionSummaryDto = z.infer<typeof SessionSummarySchema>;
+
+export const RollbackSkipReasonSchema = z.enum([
+  "no_worktree",
+  "chat_only",
+  "no_checkpoint_for_turn",
+]);
+export type RollbackSkipReason = z.infer<typeof RollbackSkipReasonSchema>;
+
+export const RollbackSessionRequestSchema = z.object({
+  targetTurnIndex: z.number().int().nonnegative(),
+  refName: z.string().trim().min(1).optional(),
+  worktreePath: z.string().trim().min(1).optional(),
+  chatOnly: z.boolean().optional(),
+  supportsNativeRollback: z.boolean().optional(),
+});
+export type RollbackSessionRequest = z.infer<typeof RollbackSessionRequestSchema>;
+
+export const RollbackRestoreSummarySchema = z.object({
+  skipped: z.boolean().optional(),
+  reason: RollbackSkipReasonSchema.optional(),
+  restoredFiles: z.number().int().nonnegative().optional(),
+  removedExtraFiles: z.array(z.string()).optional(),
+  prunedCheckpoints: z.number().int().nonnegative().optional(),
+});
+export type RollbackRestoreSummary = z.infer<typeof RollbackRestoreSummarySchema>;
+
+export const RollbackSessionResponseSchema = z.object({
+  ok: z.literal(true),
+  restored: RollbackRestoreSummarySchema,
+  rollback: SessionRecordSchema,
+});
+export type RollbackSessionResponse = z.infer<typeof RollbackSessionResponseSchema>;
 
 export const GitRepoCandidateSchema = z.object({
   name: z.string().min(1),
