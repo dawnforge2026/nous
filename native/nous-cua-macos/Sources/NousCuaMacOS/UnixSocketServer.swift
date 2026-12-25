@@ -37,11 +37,27 @@ final class UnixSocketServer {
     private let socketPath: String
     private let expectedToken: String
     private let driver: DesktopCuaDriver
+    private let parentPid: pid_t?
 
-    init(socketPath: String, expectedToken: String, driver: DesktopCuaDriver) {
+    init(socketPath: String, expectedToken: String, driver: DesktopCuaDriver, parentPid: pid_t? = nil) {
         self.socketPath = socketPath
         self.expectedToken = expectedToken
         self.driver = driver
+        self.parentPid = parentPid
+    }
+
+    private func startParentWatchdogIfNeeded() {
+        guard let monitoredPid = parentPid, monitoredPid > 1 else { return }
+        let sockPath = socketPath
+        DispatchQueue.global(qos: .utility).async {
+            while true {
+                usleep(1_000_000) // 1s poll
+                if Darwin.kill(monitoredPid, 0) != 0 && errno == ESRCH {
+                    _ = Darwin.unlink(sockPath)
+                    Darwin._exit(0)
+                }
+            }
+        }
     }
 
     func run() -> Int32 {
@@ -97,6 +113,8 @@ final class UnixSocketServer {
             logStderr("Failed to listen on Unix domain socket (errno=\(errno))")
             return 1
         }
+
+        startParentWatchdogIfNeeded()
 
         let myUid = Darwin.getuid()
         var shouldShutdownServer = false

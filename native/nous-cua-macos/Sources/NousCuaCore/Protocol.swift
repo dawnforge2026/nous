@@ -918,10 +918,12 @@ public struct ShutdownResult: Codable, Equatable, Sendable {
 public struct PingResult: Codable, Equatable, Sendable {
     public let ok: Bool
     public let version: String
+    public let pid: Int32?
 
-    public init(ok: Bool = true, version: String = desktopCuaHelperVersion) {
+    public init(ok: Bool = true, version: String = desktopCuaHelperVersion, pid: Int32? = nil) {
         self.ok = ok
         self.version = version
+        self.pid = pid
     }
 }
 

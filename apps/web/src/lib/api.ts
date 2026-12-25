@@ -4,6 +4,23 @@ import { formatRelativeTime as formatRelativeTimeCore, sanitizeSessionTitle } fr
 export type ThemePreference = "light" | "dark" | "system";
 export type ResolvedTheme = "light" | "dark";
 
+export type DesktopCuaPermissionState = "granted" | "denied" | "unknown";
+
+export interface DesktopCuaCapabilitiesSummary {
+  available: boolean;
+  provider: "macos-ax" | "windows-uia" | "linux-atspi" | "none";
+  backgroundInput: boolean;
+  helperVersion?: string;
+  helperPath?: string;
+  responsibleProcess?: string;
+  sessionState?: "active" | "locked" | "disconnected" | "session0" | "unknown";
+  permissions?: {
+    accessibility?: DesktopCuaPermissionState;
+    screenRecording?: DesktopCuaPermissionState;
+  };
+  unavailableReason?: string;
+}
+
 export interface NodeSummary {
   id: string;
   name: string;
@@ -24,6 +41,7 @@ export interface NodeSummary {
     agentBrowserVersion?: string;
     osSandbox: string;
     cow: string;
+    desktopCua?: DesktopCuaCapabilitiesSummary;
   };
 }
 
@@ -442,6 +460,7 @@ export interface FailedJobRecord {
   sessionId: string;
   botId: string;
   nodeId: string;
+  cronJobId?: string | null;
   sessionTitle: string | null;
   errorText: string | null;
   finishedAt: number | null;
@@ -1927,6 +1946,55 @@ export async function deleteNode(
   );
 }
 
+export interface HubBootstrapPayload {
+  authenticated: boolean;
+  nodes: NodeSummary[];
+  bots: BotSummary[];
+  sessions: SessionSummary[];
+  projects: ProjectSummary[];
+  workstreams: WorkstreamSummary[];
+  inbox: InboxPayload;
+}
+
+/**
+ * Fetches core Hub cockpit state in a single HTTP round-trip (`GET /api/v1/bootstrap`).
+ * Falls back cleanly to legacy parallel endpoints when talking to older Hub servers (< v0.7.4)
+ * returning HTTP 404.
+ */
+export async function fetchHubBootstrap(
+  baseUrl: string,
+  init?: HubFetchInit,
+): Promise<HubBootstrapPayload> {
+  try {
+    return await hubFetch<HubBootstrapPayload>(baseUrl, "/api/v1/bootstrap", init);
+  } catch (err) {
+    if (err instanceof HubApiError && err.status === 404) {
+      const [nRes, bRes, sRes, pRes, wRes, iRes] = await Promise.all([
+        hubFetch<{ nodes: NodeSummary[] }>(baseUrl, "/api/v1/nodes", init),
+        hubFetch<{ bots: BotSummary[] }>(baseUrl, "/api/v1/bots", init),
+        hubFetch<{ sessions: SessionSummary[] }>(baseUrl, "/api/v1/sessions", init),
+        hubFetch<{ projects: ProjectSummary[] }>(baseUrl, "/api/v1/projects", init),
+        hubFetch<{ workstreams: WorkstreamSummary[] }>(
+          baseUrl,
+          "/api/v1/workstreams?status=all",
+          init,
+        ).catch(() => ({ workstreams: [] as WorkstreamSummary[] })),
+        hubFetch<InboxPayload>(baseUrl, "/api/v1/inbox", init),
+      ]);
+      return {
+        authenticated: true,
+        nodes: nRes.nodes,
+        bots: bRes.bots,
+        sessions: sRes.sessions,
+        projects: pRes.projects,
+        workstreams: wRes.workstreams ?? [],
+        inbox: iRes,
+      };
+    }
+    throw err;
+  }
+}
+
 export async function dismissFailedJob(
   hubUrl: string,
   jobId: string,
@@ -1936,6 +2004,21 @@ export async function dismissFailedJob(
     `/api/v1/jobs/${encodeURIComponent(jobId)}/dismiss`,
     { method: "POST" },
   );
+}
+
+export async function retryFailedJob(
+  hubUrl: string,
+  jobId: string,
+): Promise<{ ok: boolean; jobId: string; sessionId: string; runId?: string; retriedVia?: string }> {
+  return await hubFetch<{
+    ok: boolean;
+    jobId: string;
+    sessionId: string;
+    runId?: string;
+    retriedVia?: string;
+  }>(hubUrl, `/api/v1/jobs/${encodeURIComponent(jobId)}/retry`, {
+    method: "POST",
+  });
 }
 
 export async function dismissFailedJobs(

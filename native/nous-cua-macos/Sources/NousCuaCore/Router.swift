@@ -153,7 +153,14 @@ public final class Router {
 
             case "ping":
                 return RouteResult(
-                    response: try JsonRpcResponse.success(id: request.id, result: PingResult()),
+                    response: try JsonRpcResponse.success(
+                        id: request.id,
+                        result: PingResult(
+                            ok: true,
+                            version: desktopCuaHelperVersion,
+                            pid: Int32(ProcessInfo.processInfo.processIdentifier)
+                        )
+                    ),
                     shouldExit: false
                 )
 

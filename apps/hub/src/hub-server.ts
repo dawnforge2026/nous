@@ -6,6 +6,8 @@ import type { IncomingMessage } from "node:http";
 import { isIP, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { extname, join, normalize, posix, resolve, sep, win32 } from "node:path";
+import { promisify } from "node:util";
+import { gzip } from "node:zlib";
 import { Hono } from "hono";
 import { WebSocketServer, type WebSocket } from "ws";
 import { z } from "zod";
@@ -813,7 +815,7 @@ interface CachedLatestUpdate {
   fetchedAt: number;
 }
 
-export const HUB_VERSION = "0.7.3";
+export const HUB_VERSION = "0.7.4";
 
 const DEFAULT_UPDATE_MANIFEST_URL =
   "https://github.com/dawnforge2026/nous/releases/latest/download/latest.json";
@@ -1444,6 +1446,27 @@ export interface SuggestedWorkstreamDraft {
  * - Priority send queues (`control` > `normal` > `stream`) + 4-lane OutboxWorker with restart recovery
  * - Platform-agnostic ChannelGateway + Three-Layer KnowledgeRegistry + Multi-Bot Collaboration + HubCronScheduler
  */
+const gzipAsync = promisify(gzip);
+const HUB_JSON_GZIP_MIN_BYTES = 2048;
+
+function acceptsGzipEncoding(header: string | undefined): boolean {
+  if (!header) return false;
+  for (const rawPart of header.split(",")) {
+    const [rawEnc, ...params] = rawPart.trim().toLowerCase().split(";");
+    if (rawEnc?.trim() !== "gzip") continue;
+    let q = 1;
+    for (const param of params) {
+      const [k, v] = param.split("=").map((s) => s.trim());
+      if (k === "q" && v !== undefined) {
+        const parsed = Number(v);
+        if (Number.isFinite(parsed)) q = parsed;
+      }
+    }
+    if (q > 0) return true;
+  }
+  return false;
+}
+
 export class HubServer {
   public readonly coreDb: CoreDatabase;
   public readonly eventBus: CoreEventBus;
@@ -1535,6 +1558,7 @@ export class HubServer {
   private readonly unsubscribeBus: () => void;
   private readonly unsubscribeUiEphemeral: () => void;
   private readonly unsubscribeUiDurable: () => void;
+  private readonly unsubscribeJobsAutoDismissed: () => void;
   private boundPort = 0;
 
   constructor(opts: HubServerOptions) {
@@ -1932,6 +1956,22 @@ export class HubServer {
         }
       }
       this.broadcastUi({ scope: "durable", event: evt });
+    });
+    this.unsubscribeJobsAutoDismissed = this.orchestrator.onJobsAutoDismissed((info) => {
+      this.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "jobs_updated",
+          sessionId: info.sessionId,
+          payload: {
+            action: "auto_dismiss",
+            sessionId: info.sessionId,
+            ...(info.cronJobId ? { cronJobId: info.cronJobId } : {}),
+            dismissedCount: info.dismissedCount,
+          },
+          createdAt: info.timestamp,
+        },
+      });
     });
     this.app = this.buildHttpApp();
   }
@@ -2453,6 +2493,7 @@ export class HubServer {
     this.unsubscribeBus();
     this.unsubscribeUiEphemeral();
     this.unsubscribeUiDurable();
+    this.unsubscribeJobsAutoDismissed();
     this.tools.dispose();
     await this.channels.stopAll();
 
@@ -9211,6 +9252,7 @@ export class HubServer {
       }
       const receipt = await this.submitTurnWithBriefRefreshAsync({
         callerId: `cron:${job.id}`,
+        cronJobId: job.id,
         requestId: opts?.manual
           ? `${job.id}_manual_${randomUUID().slice(0, 8)}`
           : `${job.id}_${Math.floor(now.getTime() / 60_000)}`,
@@ -10713,6 +10755,45 @@ export class HubServer {
       return c.json({ ok: true }, 202);
     });
 
+    // Lightweight gzip response compression for JSON responses >= 2 KB on /api/v1/*
+    app.use("/api/v1/*", async (c, next) => {
+      await next();
+      if (!acceptsGzipEncoding(c.req.header("accept-encoding"))) return;
+      const res = c.res;
+      if (!res || res.status !== 200 || !res.body) return;
+      if (res.headers.has("content-encoding")) return;
+      const contentType = res.headers.get("content-type") ?? "";
+      if (!contentType.toLowerCase().includes("application/json")) return;
+      const declaredLength = Number(res.headers.get("content-length"));
+      if (Number.isFinite(declaredLength) && declaredLength > 0 && declaredLength < HUB_JSON_GZIP_MIN_BYTES) {
+        return;
+      }
+      const rawBuf = Buffer.from(await res.arrayBuffer());
+      const headers = new Headers(res.headers);
+      if (rawBuf.byteLength < HUB_JSON_GZIP_MIN_BYTES) {
+        c.res = new Response(rawBuf, {
+          status: res.status,
+          statusText: res.statusText,
+          headers,
+        });
+        return;
+      }
+      const compressed = await gzipAsync(rawBuf);
+      headers.set("content-encoding", "gzip");
+      headers.set("content-length", String(compressed.byteLength));
+      const existingVary = headers.get("vary");
+      if (!existingVary) {
+        headers.set("vary", "Accept-Encoding");
+      } else if (!existingVary.toLowerCase().includes("accept-encoding")) {
+        headers.set("vary", `${existingVary}, Accept-Encoding`);
+      }
+      c.res = new Response(compressed, {
+        status: res.status,
+        statusText: res.statusText,
+        headers,
+      });
+    });
+
     // Mandatory control-plane authentication for all remaining /api/v1/* endpoints
     app.use("/api/v1/*", async (c, next) => {
       const reqPath = c.req.path;
@@ -11626,6 +11707,22 @@ export class HubServer {
       }
     });
 
+    const buildProjectsPayload = () => {
+      const nodesById = new Map(this.orchestrator.listNodes().map((n) => [n.id, n]));
+      const sessions = this.orchestrator.listSessions();
+      return this.orchestrator.listProjects().map((proj) => {
+        const node = nodesById.get(proj.nodeId);
+        const projSessions = sessions.filter((s) => s.projectId === proj.id && s.status !== "closed");
+        return {
+          ...proj,
+          nodeName: node?.name ?? proj.nodeId,
+          nodePlatform: node?.platform ?? "linux",
+          nodeOnline: node?.status === "online",
+          activeSessionCount: projSessions.length,
+        };
+      });
+    };
+
     // Unified "Needs You" Inbox (L2 approvals + knowledge drafts + browser takeovers + offline nodes + non-dismissed failed jobs)
     const buildInboxPayload = () => {
       const pendingApprovals = this.orchestrator.listPendingApprovals(100);
@@ -11652,6 +11749,38 @@ export class HubServer {
           failedJobs.length,
       };
     };
+
+    // Single-RTT Hub bootstrap payload for instant multi-Hub switching & cold boot
+    app.get("/api/v1/bootstrap", (c) => {
+      const nodes = this.orchestrator.listNodes();
+      const bots = this.orchestrator.listBots();
+      const sessions = this.orchestrator
+        .listSessions()
+        .map((s) => this.mergeLiveSessionUsage(s));
+      const nodesById = new Map(nodes.map((n) => [n.id, n]));
+      const projects = this.orchestrator.listProjects().map((proj) => {
+        const node = nodesById.get(proj.nodeId);
+        const projSessions = sessions.filter((s) => s.projectId === proj.id && s.status !== "closed");
+        return {
+          ...proj,
+          nodeName: node?.name ?? proj.nodeId,
+          nodePlatform: node?.platform ?? "linux",
+          nodeOnline: node?.status === "online",
+          activeSessionCount: projSessions.length,
+        };
+      });
+      const workstreams = this.orchestrator.listWorkstreams({ status: "all" });
+      const inbox = buildInboxPayload();
+      return c.json({
+        authenticated: true,
+        nodes,
+        bots,
+        sessions,
+        projects,
+        workstreams,
+        inbox,
+      });
+    });
 
     app.get("/api/v1/inbox", (c) => c.json(buildInboxPayload()));
     app.get("/api/v1/needs-you", (c) => c.json(buildInboxPayload()));
@@ -11697,6 +11826,117 @@ export class HubServer {
         },
       });
       return c.json({ ok: true, jobId, dismissed: true });
+    });
+
+    app.post("/api/v1/jobs/:id/retry", async (c) => {
+      try {
+        const jobId = c.req.param("id");
+        const job = this.orchestrator.getJob(jobId);
+        if (!job) {
+          return c.json({ error: "JOB_NOT_FOUND", message: `Unknown job: ${jobId}` }, 404);
+        }
+
+        // If this failed job came from a scheduled cron job that still exists, re-run it cleanly.
+        if (job.cronJobId) {
+          const cronJob = this.orchestrator.getCronJob(job.cronJobId);
+          if (cronJob && cronJob.kind === "turn" && cronJob.prompt) {
+            const cronRes = await this.executeCronJob(cronJob, new Date(), { manual: true });
+            return c.json({
+              ok: true,
+              jobId,
+              sessionId: cronRes.sessionId ?? job.sessionId,
+              runId: cronRes.runId,
+              retriedVia: "cron",
+            });
+          }
+        }
+
+        const session = this.orchestrator.getSession(job.sessionId);
+        if (!session || session.archived || session.status === "closed") {
+          return c.json(
+            {
+              error: "SESSION_NOT_FOUND",
+              message: `Session "${job.sessionId}" is archived, closed, or no longer exists`,
+            },
+            404,
+          );
+        }
+        if (session.status === "running" || session.status === "checkpointing") {
+          return c.json(
+            {
+              error: "SESSION_BUSY",
+              message: `Session "${session.id}" is currently ${session.status}; wait for it to finish before retrying`,
+            },
+            409,
+          );
+        }
+        const bot = this.orchestrator.getBot(session.botId);
+        if (!bot) {
+          return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${session.botId}` }, 404);
+        }
+
+        const recentEvents = this.orchestrator.listSessionEvents(session.id, 100);
+        let lastUserPrompt: string | null = null;
+        let lastArtifacts: unknown[] | undefined;
+        for (let i = recentEvents.length - 1; i >= 0; i--) {
+          const ev = recentEvents[i];
+          if (ev && (ev.kind === "user_msg" || ev.kind === "child_report")) {
+            const payload =
+              ev.payload && typeof ev.payload === "object" && !Array.isArray(ev.payload)
+                ? (ev.payload as Record<string, unknown>)
+                : null;
+            const rawText =
+              typeof payload?.text === "string"
+                ? payload.text
+                : typeof payload?.userPrompt === "string"
+                  ? payload.userPrompt
+                  : "";
+            if (rawText.trim().length > 0) {
+              lastUserPrompt = rawText;
+              if (Array.isArray(payload?.artifacts) && payload.artifacts.length > 0) {
+                lastArtifacts = payload.artifacts;
+              }
+              break;
+            }
+          }
+        }
+
+        if (!lastUserPrompt) {
+          return c.json(
+            {
+              error: "NO_RETRYABLE_PROMPT",
+              message: "Could not locate the failed turn's original prompt in session history",
+            },
+            400,
+          );
+        }
+
+        const effectiveCwd =
+          this.sessionLastCwd.get(session.id) ?? session.worktreePath ?? bot.homeDir;
+        const receipt = await this.submitTurnWithBriefRefreshAsync({
+          callerId: "needs-you-retry",
+          requestId: `retry_${jobId}_${randomUUID().slice(0, 8)}`,
+          sessionId: session.id,
+          userPrompt: lastUserPrompt,
+          cwd: effectiveCwd,
+          ...(job.cronJobId ? { cronJobId: job.cronJobId } : {}),
+          ...(lastArtifacts ? { artifacts: lastArtifacts } : {}),
+          useSandbox: this.defaultUseSandbox,
+        });
+
+        return c.json({
+          ok: true,
+          jobId,
+          sessionId: receipt.sessionId,
+          runId: receipt.runId,
+          retriedVia: "session",
+        });
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 409);
+        }
+        throw err;
+      }
     });
 
     const listDraftsHandler = (status?: SkillDraft["status"]) => ({
@@ -12376,20 +12616,7 @@ export class HubServer {
     // ---------- Projects / Git Repositories Registry ----------
 
     app.get("/api/v1/projects", (c) => {
-      const nodesById = new Map(this.orchestrator.listNodes().map((n) => [n.id, n]));
-      const sessions = this.orchestrator.listSessions();
-      const projects = this.orchestrator.listProjects().map((proj) => {
-        const node = nodesById.get(proj.nodeId);
-        const projSessions = sessions.filter((s) => s.projectId === proj.id && s.status !== "closed");
-        return {
-          ...proj,
-          nodeName: node?.name ?? proj.nodeId,
-          nodePlatform: node?.platform ?? "linux",
-          nodeOnline: node?.status === "online",
-          activeSessionCount: projSessions.length,
-        };
-      });
-      return c.json({ projects });
+      return c.json({ projects: buildProjectsPayload() });
     });
 
     app.post("/api/v1/projects", async (c) => {

@@ -89,6 +89,7 @@ export const DesktopCuaCapabilitiesSchema = z.object({
   provider: DesktopCuaProviderSchema,
   backgroundInput: z.boolean(),
   helperVersion: z.string().optional(),
+  helperPath: z.string().optional(),
   responsibleProcess: z.string().optional(),
   sessionState: DesktopCuaSessionStateSchema.optional(),
   permissions: DesktopCuaPermissionsSchema.optional(),

@@ -24,6 +24,7 @@ import {
   macDragRegionProps,
 } from "../lib/platform.js";
 import type { LocalProfileSummary } from "../lib/tauri-bridge.js";
+import { NousBrandMark } from "./NousBrandMark.js";
 import { WEB_APP_VERSION } from "./UpdateBanner.js";
 
 export interface ConnectHubScreenProps {
@@ -224,22 +225,7 @@ export function ConnectHubScreen({
           style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <div
-              style={{
-                width: 34,
-                height: 34,
-                borderRadius: "var(--radius-md)",
-                background: "var(--accent-btn-bg)",
-                color: "var(--accent-btn-fg)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                fontWeight: 700,
-                fontSize: 16,
-              }}
-            >
-              N
-            </div>
+            <NousBrandMark size={36} title="Nous" />
             <div>
               <h1 style={{ margin: 0, fontSize: 18, fontWeight: 650, letterSpacing: "-0.015em" }}>
                 连接到 Nous Hub

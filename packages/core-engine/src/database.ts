@@ -148,6 +148,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   run_id           TEXT NOT NULL UNIQUE,
   session_id       TEXT NOT NULL REFERENCES sessions(id),
   parent_job_id    TEXT,
+  cron_job_id      TEXT,
   node_id          TEXT NOT NULL,
   generation       INTEGER NOT NULL,
   permission_level TEXT NOT NULL DEFAULT 'L1' CHECK(permission_level IN ('L0', 'L1', 'L2')),
@@ -407,6 +408,9 @@ export class CoreDatabase {
     if (!jobCols.some((c) => c.name === "dismissed_at")) {
       this.db.exec("ALTER TABLE jobs ADD COLUMN dismissed_at INTEGER;");
     }
+    if (!jobCols.some((c) => c.name === "cron_job_id")) {
+      this.db.exec("ALTER TABLE jobs ADD COLUMN cron_job_id TEXT;");
+    }
     const sessionCols = this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
     if (!sessionCols.some((c) => c.name === "title")) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN title TEXT;");
@@ -496,6 +500,7 @@ export class CoreDatabase {
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_worktrees_workstream ON worktrees(workstream_id);");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_pending_child_reports_batch ON pending_child_reports(batch_id);");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_state_dismissed ON jobs(state, dismissed_at);");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_cron_state_dismissed ON jobs(cron_job_id, state, dismissed_at);");
 
     const prevVersionRow = this.db
       .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")

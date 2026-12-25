@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" fill="none">
+  <defs>
+    <linearGradient id="pfc-bg" x1="60" y1="4" x2="60" y2="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EBF0FA"/>
+    </linearGradient>
+    <linearGradient id="pfc-cursor" x1="44" y1="36" x2="82" y2="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="112" height="112" rx="27" fill="url(#pfc-bg)"/>
+  <rect x="4.75" y="4.75" width="110.5" height="110.5" rx="26.25" stroke="#D8E1F0" stroke-width="1.5"/>
+  <polygon points="60,24 89,41 89,75 60,92 31,75 31,41" fill="#EFF6FF" stroke="#93C5FD" stroke-width="3" stroke-linejoin="round"/>
+  <circle cx="48" cy="46" r="10" fill="#38BDF8" opacity="0.22"/>
+  <circle cx="48" cy="46" r="4.5" fill="#0EA5E9"/>
+  <path d="M48 44 L83 62 L67 68 L61 84 Z" fill="url(#pfc-cursor)" stroke="#FFFFFF" stroke-width="2.6" stroke-linejoin="round"/>
+</svg>

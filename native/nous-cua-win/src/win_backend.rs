@@ -5,7 +5,9 @@ use crate::imaging::{
     bgra_buffer_to_rgba_image, physical_to_virtual_desktop_abs, VirtualDesktopMetrics,
 };
 use crate::policy::{
-    canonical_executable_basename, classify_sensitive_category, normalize_app_id,
+    canonical_executable_basename, classify_sensitive_category, is_uipi_blocked_by_integrity,
+    normalize_app_id, resolve_launch_app_target, ProcessIntegrityInfo,
+    SECURITY_MANDATORY_HIGH_RID,
 };
 use crate::protocol::{
     DesktopCuaA11yNode, DesktopCuaActionName, DesktopCuaActionParams, DesktopCuaActionResult,
@@ -24,7 +26,8 @@ use crate::router::{
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::path::Path;
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -37,8 +40,8 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, HWND, LPARAM,
-    RECT,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FILETIME, HANDLE,
+    HWND, LPARAM, RECT,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -56,8 +59,10 @@ use windows::Win32::Graphics::Gdi::{
     HGDIOBJ,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenElevation,
+    TokenIntegrityLevel, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
 };
+use windows::Win32::Storage::FileSystem::SearchPathW;
 use windows::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Com::{
@@ -69,6 +74,9 @@ use windows::Win32::System::Ole::{
     SafeArrayUnaccessData,
 };
 use windows::Win32::System::ProcessStatus::EnumProcesses;
+use windows::Win32::System::Registry::{
+    RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+};
 use windows::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSActive, WTSConnectQuery, WTSDisconnected, WTSDown, WTSFreeMemory,
     WTSInit, WTSQuerySessionInformationW, WTSReset, WTSSessionInfoEx, WTSINFOEXW,
@@ -79,9 +87,10 @@ use windows::Win32::System::StationsAndDesktops::{
     DESKTOP_READOBJECTS, HDESK, UOI_NAME,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessW, GetCurrentProcessId, GetProcessTimes, OpenProcess, OpenProcessToken,
-    QueryFullProcessImageNameW, CREATE_NEW_PROCESS_GROUP, PROCESS_CREATION_FLAGS,
-    PROCESS_INFORMATION, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+    AttachThreadInput, CreateProcessW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
+    GetProcessTimes, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+    CREATE_NEW_PROCESS_GROUP, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_BSTR};
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -386,8 +395,125 @@ fn filetime_to_unix_ms(ft: FILETIME) -> Option<u64> {
         .map(|delta| delta / 10_000)
 }
 
+/// Queries Mandatory Integrity Level RID and `TokenElevation` from an open process token.
+fn query_token_integrity_and_elevation(token: HANDLE) -> (Option<u32>, bool) {
+    let mut elevated = false;
+    let mut elev = TOKEN_ELEVATION::default();
+    let mut ret_len = 0u32;
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+    }
+    .is_ok()
+    {
+        elevated = elev.TokenIsElevated != 0;
+    }
+
+    let mut needed = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed) };
+    let mut integrity_rid: Option<u32> = None;
+    if needed as usize >= size_of::<TOKEN_MANDATORY_LABEL>() {
+        let mut buf = vec![0u8; needed as usize];
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                Some(buf.as_mut_ptr().cast()),
+                buf.len() as u32,
+                &mut needed,
+            )
+        }
+        .is_ok()
+        {
+            let label = unsafe { &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
+            let sid = label.Label.Sid;
+            if !sid.is_invalid() {
+                let count_ptr = unsafe { GetSidSubAuthorityCount(sid) };
+                if !count_ptr.is_null() {
+                    let count = unsafe { *count_ptr };
+                    if count > 0 {
+                        let rid_ptr = unsafe { GetSidSubAuthority(sid, u32::from(count - 1)) };
+                        if !rid_ptr.is_null() {
+                            let rid = unsafe { *rid_ptr };
+                            integrity_rid = Some(rid);
+                            if rid >= SECURITY_MANDATORY_HIGH_RID {
+                                elevated = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (integrity_rid, elevated)
+}
+
+/// Queries this helper process's own Mandatory Integrity Level RID and elevation once at startup.
+fn self_process_integrity() -> ProcessIntegrityInfo {
+    static SELF_INTEGRITY: OnceLock<ProcessIntegrityInfo> = OnceLock::new();
+    *SELF_INTEGRITY.get_or_init(|| {
+        let mut raw_token = HANDLE::default();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) }.is_ok() {
+            let token = OwnedHandle(raw_token);
+            let (integrity_rid, elevated) = query_token_integrity_and_elevation(token.0);
+            ProcessIntegrityInfo {
+                integrity_rid,
+                elevated,
+                access_denied: false,
+            }
+        } else {
+            ProcessIntegrityInfo::default()
+        }
+    })
+}
+
+/// Queries a target process's Mandatory Integrity Level RID and elevation status.
+/// When `OpenProcess` or `OpenProcessToken` returns `ERROR_ACCESS_DENIED`, marks
+/// `access_denied = true` and `elevated = true` so UIPI checks fail closed.
+fn query_pid_integrity_info(pid: u32) -> ProcessIntegrityInfo {
+    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(raw_handle) => {
+            let handle = OwnedHandle(raw_handle);
+            let mut raw_token = HANDLE::default();
+            match unsafe { OpenProcessToken(handle.0, TOKEN_QUERY, &mut raw_token) } {
+                Ok(()) => {
+                    let token = OwnedHandle(raw_token);
+                    let (integrity_rid, elevated) = query_token_integrity_and_elevation(token.0);
+                    ProcessIntegrityInfo {
+                        integrity_rid,
+                        elevated,
+                        access_denied: false,
+                    }
+                }
+                Err(err) => {
+                    let denied = err.code() == ERROR_ACCESS_DENIED.to_hresult();
+                    ProcessIntegrityInfo {
+                        integrity_rid: None,
+                        elevated: denied,
+                        access_denied: denied,
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            let denied = err.code() == ERROR_ACCESS_DENIED.to_hresult();
+            ProcessIntegrityInfo {
+                integrity_rid: None,
+                elevated: denied,
+                access_denied: denied,
+            }
+        }
+    }
+}
+
 /// Inspects verified OS process identity: canonical executable path, MSIX package family name,
-/// process start timestamp (`processStartTimeMs`), and `TokenElevation` (`elevated`).
+/// process start timestamp (`processStartTimeMs`), and `TokenElevation` / `TokenIntegrityLevel` (`elevated`).
 fn inspect_process_identity(pid: u32) -> DesktopCuaVerifiedAppIdentity {
     let mut executable_path: Option<String> = None;
     let mut package_family_name: Option<String> = None;
@@ -454,30 +580,17 @@ fn inspect_process_identity(pid: u32) -> DesktopCuaVerifiedAppIdentity {
                 }
             }
 
-            // 4. TokenElevation — detect High IL / Admin processes for deterministic UIPI guarding.
+            // 4. TokenElevation + TokenIntegrityLevel — detect High/System IL processes.
             let mut raw_token = HANDLE::default();
             match unsafe { OpenProcessToken(handle.0, TOKEN_QUERY, &mut raw_token) } {
                 Ok(()) => {
                     let token = OwnedHandle(raw_token);
-                    let mut elev = TOKEN_ELEVATION::default();
-                    let mut ret_len = 0u32;
-                    if unsafe {
-                        GetTokenInformation(
-                            token.0,
-                            TokenElevation,
-                            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
-                            size_of::<TOKEN_ELEVATION>() as u32,
-                            &mut ret_len,
-                        )
-                    }
-                    .is_ok()
-                    {
-                        elevated = elev.TokenIsElevated != 0;
-                    }
+                    let (_il, is_elev) = query_token_integrity_and_elevation(token.0);
+                    elevated = is_elev;
                 }
                 Err(err) => {
                     if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
-                        // Medium IL helper cannot open High/System process tokens -> fail-closed elevated.
+                        // Helper cannot open higher-IL process token -> fail-closed elevated.
                         elevated = true;
                     }
                 }
@@ -1711,6 +1824,9 @@ impl MtaState {
                     let (px, py) = resolve_phys_click()?;
                     let (abs_x, abs_y) = physical_to_virtual_desktop_abs(px, py, desktop)?;
                     send_mouse_click(abs_x, abs_y, DesktopCuaActionName::Click)?;
+                    // Short settle delay so the clicked control claims keyboard focus before
+                    // GetFocusedElement() + send_unicode_text().
+                    thread::sleep(Duration::from_millis(25));
                 }
 
                 // Defense-in-depth: verify currently focused element is NOT a password control!
@@ -1941,16 +2057,74 @@ fn is_image_all_zero(img: &image::RgbaImage) -> bool {
     img.pixels().all(|p| p.0[0] == 0 && p.0[1] == 0 && p.0[2] == 0)
 }
 
+struct ThreadInputAttachment {
+    from_tid: u32,
+    to_tid: u32,
+    attached: bool,
+}
+
+impl ThreadInputAttachment {
+    fn attach(from_tid: u32, to_tid: u32) -> Self {
+        let attached = if from_tid != 0 && to_tid != 0 && from_tid != to_tid {
+            unsafe { AttachThreadInput(from_tid, to_tid, true) }.as_bool()
+        } else {
+            false
+        };
+        Self {
+            from_tid,
+            to_tid,
+            attached,
+        }
+    }
+}
+
+impl Drop for ThreadInputAttachment {
+    fn drop(&mut self) {
+        if self.attached {
+            unsafe {
+                let _ = AttachThreadInput(self.from_tid, self.to_tid, false);
+            }
+        }
+    }
+}
+
 fn focus_window_verified(hwnd: HWND, window_id: &str) -> Result<(), HelperError> {
+    if unsafe { GetForegroundWindow() } == hwnd {
+        return Ok(());
+    }
+
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
     }
 
-    let deadline = Instant::now() + Duration::from_millis(150);
+    {
+        let cur_tid = unsafe { GetCurrentThreadId() };
+        let fg_hwnd = unsafe { GetForegroundWindow() };
+        let fg_tid = if !fg_hwnd.0.is_null() {
+            unsafe { GetWindowThreadProcessId(fg_hwnd, None) }
+        } else {
+            0
+        };
+        let target_tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+
+        // Attach to foreground/target thread queues strictly inside this lexical scope so
+        // RAII Drop always detaches even if an early return occurs.
+        let _fg_attach = ThreadInputAttachment::attach(cur_tid, fg_tid);
+        let _target_attach = if target_tid != fg_tid {
+            Some(ThreadInputAttachment::attach(cur_tid, target_tid))
+        } else {
+            None
+        };
+
+        unsafe {
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(200);
     while Instant::now() < deadline {
         if unsafe { GetForegroundWindow() } == hwnd {
             return Ok(());
@@ -2173,18 +2347,128 @@ fn send_key_combo(keys: &[String]) -> Result<(), HelperError> {
     send_inputs(&events)
 }
 
-/// Launches an application directly via `CreateProcessW` with `shell: false` (no `cmd.exe`
-/// interpolation!). Expects a direct executable path.
-fn launch_app_no_shell(app_path: &str) -> Result<DesktopCuaActionResult, HelperError> {
-    let trimmed = app_path.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
-        return Err(HelperError::rpc(
-            JSONRPC_INVALID_PARAMS,
-            "Invalid executable path for launch_app.",
-        ));
+fn search_executable_via_search_path(bare_name: &str) -> Option<String> {
+    let file_wide: Vec<u16> = bare_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let default_ext: Vec<u16> = ".exe".encode_utf16().chain(std::iter::once(0)).collect();
+    let ext_ptr = if bare_name.contains('.') {
+        PCWSTR::null()
+    } else {
+        PCWSTR(default_ext.as_ptr())
+    };
+
+    let mut buf = vec![0u16; 1024];
+    let len = unsafe {
+        SearchPathW(
+            PCWSTR::null(),
+            PCWSTR(file_wide.as_ptr()),
+            ext_ptr,
+            Some(&mut buf),
+            None,
+        )
+    };
+    if len == 0 {
+        return None;
+    }
+    if (len as usize) >= buf.len() {
+        buf.resize((len as usize) + 1, 0);
+        let len2 = unsafe {
+            SearchPathW(
+                PCWSTR::null(),
+                PCWSTR(file_wide.as_ptr()),
+                ext_ptr,
+                Some(&mut buf),
+                None,
+            )
+        };
+        if len2 == 0 || (len2 as usize) >= buf.len() {
+            return None;
+        }
+        return Some(String::from_utf16_lossy(&buf[..len2 as usize]));
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+fn query_app_paths_registry_root(root: HKEY, key_name: &str) -> Option<String> {
+    let subkey = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{key_name}");
+    let subkey_wide: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+
+    let mut bytes_needed = 0u32;
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(subkey_wide.as_ptr()),
+            PCWSTR::null(),
+            flags,
+            None,
+            None,
+            Some(&mut bytes_needed),
+        )
+    };
+    if status != ERROR_SUCCESS || bytes_needed < 2 {
+        return None;
     }
 
-    let app_wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+    let u16_len = (bytes_needed as usize).div_ceil(size_of::<u16>());
+    let mut buf = vec![0u16; u16_len];
+    let mut actual_bytes = (buf.len() * size_of::<u16>()) as u32;
+    let status2 = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(subkey_wide.as_ptr()),
+            PCWSTR::null(),
+            flags,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut actual_bytes),
+        )
+    };
+    if status2 != ERROR_SUCCESS {
+        return None;
+    }
+
+    let valid_u16 = ((actual_bytes as usize) / size_of::<u16>()).min(buf.len());
+    let nul_pos = buf[..valid_u16]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(valid_u16);
+    if nul_pos == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..nul_pos]))
+}
+
+fn lookup_executable_via_app_paths_registry(bare_name: &str) -> Option<String> {
+    let mut candidates = vec![bare_name.to_string()];
+    if !bare_name.to_ascii_lowercase().ends_with(".exe") {
+        candidates.push(format!("{bare_name}.exe"));
+    }
+    for name in &candidates {
+        if let Some(found) = query_app_paths_registry_root(HKEY_CURRENT_USER, name) {
+            return Some(found);
+        }
+        if let Some(found) = query_app_paths_registry_root(HKEY_LOCAL_MACHINE, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Launches an application directly via `CreateProcessW` with `shell: false` (no `cmd.exe`
+/// interpolation!). Resolves bare executable names (e.g. `"notepad.exe"`, `"calc.exe"`) via
+/// `SearchPathW` and HKCU/HKLM `App Paths` registry before invoking `CreateProcessW`.
+fn launch_app_no_shell(app_path: &str) -> Result<DesktopCuaActionResult, HelperError> {
+    let resolved_path = resolve_launch_app_target(
+        app_path,
+        search_executable_via_search_path,
+        lookup_executable_via_app_paths_registry,
+        |candidate| Path::new(candidate).is_file(),
+    )?;
+
+    let app_wide: Vec<u16> = resolved_path
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let si = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
@@ -2402,6 +2686,12 @@ impl DesktopCuaDriver for WinDesktopCuaDriver {
             return Err(err);
         }
         Ok(())
+    }
+
+    fn is_uipi_blocked(&mut self, window: &DesktopCuaWindowInfo) -> bool {
+        let self_info = self_process_integrity();
+        let target_info = query_pid_integrity_info(window.pid);
+        is_uipi_blocked_by_integrity(self_info, target_info)
     }
 
     fn list_apps(

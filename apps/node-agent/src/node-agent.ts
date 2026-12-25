@@ -101,7 +101,7 @@ import { validateBrowserUploadFiles } from "./browser-upload-guard.js";
 import { loadOrCreateNodeIdentity, signNodeChallenge, type NodeIdentity } from "./identity.js";
 
 /** Current NodeAgent package/runtime version reported on `node.register` and `node.heartbeat`. */
-export const NODE_AGENT_VERSION = "0.7.3";
+export const NODE_AGENT_VERSION = "0.7.4";
 
 export interface NodeSandboxAllowlistOptions {
   allowedDomains?: string[];
@@ -663,12 +663,14 @@ export class NodeAgent {
     });
   }
 
-  private async buildLiveCapabilities(): Promise<NodeCapabilities> {
+  private async buildLiveCapabilities(opts?: { refreshDesktopCua?: boolean }): Promise<NodeCapabilities> {
     const [probe, desktopCuaCaps] = await Promise.all([
       probeBrowserCapabilities({
         ...(this.browserExtraBinDirs.length > 0 ? { extraBinDirs: this.browserExtraBinDirs } : {}),
       }).catch(() => null),
-      this.desktopCua.capabilities().catch(() => ({
+      this.desktopCua
+        .capabilities(opts?.refreshDesktopCua ? { refresh: true } : undefined)
+        .catch(() => ({
         available: false,
         provider:
           process.platform === "darwin"
@@ -1887,7 +1889,7 @@ export class NodeAgent {
             ) {
               this.pty = new HerdrPtyRuntime();
             }
-            const capabilities = await this.buildLiveCapabilities();
+            const capabilities = await this.buildLiveCapabilities({ refreshDesktopCua: true });
             if (!this.stopped && this.ws === ws && ws.readyState === WebSocket.OPEN) {
               this.sendJson({
                 jsonrpc: "2.0",

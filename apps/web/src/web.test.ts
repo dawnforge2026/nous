@@ -134,7 +134,8 @@ import {
 
 describe("@nous/web cockpit utilities", () => {
   it("compares SemVer release tags accurately for updater notifications", () => {
-    expect(WEB_APP_VERSION).toBe("0.7.3");
+    expect(WEB_APP_VERSION).toBe("0.7.4");
+    expect(isNewerSemver("v0.7.4", "0.7.3")).toBe(true);
     expect(isNewerSemver("v0.7.3", "0.7.2")).toBe(true);
     expect(isNewerSemver("0.8.0", "0.7.2")).toBe(true);
     expect(isNewerSemver("1.0.0", "0.9.9")).toBe(true);
@@ -2137,13 +2138,16 @@ describe("@nous/web cockpit utilities", () => {
     expect(quitAckPos).toBeLessThan(hasDraftsPos);
     expect(quitAckPos).toBeLessThan(confirmQuitPos);
 
-    // 2. FE-P1-6 #2: handleUpdateHubUrl explicitly returns Promise<boolean> (true on connected, false otherwise)
+    // 2. FE-P1-6 #2: handleUpdateHubUrl explicitly returns Promise<boolean> via performHubSwitch (true on connected, false otherwise)
+    const switchStart = appSrc.indexOf("const performHubSwitch = useCallback(");
     const hubUrlStart = appSrc.indexOf("const handleUpdateHubUrl = useCallback(");
-    const hubUrlSlice = appSrc.slice(hubUrlStart, hubUrlStart + 1800);
+    const switchSlice = appSrc.slice(switchStart, hubUrlStart);
+    const hubUrlSlice = appSrc.slice(hubUrlStart, hubUrlStart + 1200);
     expect(hubUrlSlice).toContain("): Promise<boolean> =>");
-    expect(hubUrlSlice).toContain('if (status === "connected")');
-    expect(hubUrlSlice).toContain("return true;");
-    expect(hubUrlSlice).toContain("return false;");
+    expect(hubUrlSlice).toContain("performHubSwitch(");
+    expect(switchSlice).toContain('if (status === "connected")');
+    expect(switchSlice).toContain("return true;");
+    expect(switchSlice).toContain("return false;");
 
     // 3. FE-P1-5 #1: App.tsx uses filterActiveFoldedChains and cascades archive/delete across rollover chain allIds
     expect(appSrc).toContain("filterActiveFoldedChains(");

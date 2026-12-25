@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
@@ -376,6 +376,8 @@ export interface ProbeDesktopCuaCapabilitiesOptions {
   platform?: NodeJS.Platform;
   extraBinDirs?: string[];
   timeoutMs?: number;
+  /** Override for `/usr/bin/open` when testing macOS LaunchServices `.app` bundle invocation. */
+  macOsOpenCommand?: string;
 }
 
 export interface DesktopCuaBridgeOptions {
@@ -387,6 +389,14 @@ export interface DesktopCuaBridgeOptions {
   platform?: NodeJS.Platform;
   profileRootDir?: string;
   extraBinDirs?: string[];
+  /** Override for `/usr/bin/open` when testing macOS LaunchServices `.app` bundle invocation. */
+  macOsOpenCommand?: string;
+}
+
+export interface MacOsLaunchServicesSpec {
+  command: string;
+  args: string[];
+  appBundlePath: string;
 }
 
 interface VerifiedIdentityTokens {
@@ -414,9 +424,13 @@ interface PendingRpc {
 interface ActiveDaemon {
   id: number;
   transportKind: "stdio" | "socket";
+  launchViaOpen: boolean;
   child: ChildProcess | null;
   pid: number | null;
   socket: Socket | null;
+  socketPath: string | null;
+  cleanupSocketPath: boolean;
+  cleanupSocketDir: string | null;
   writer: NodeJS.WritableStream;
   closePromise: Promise<void>;
   transportClosed: boolean;
@@ -428,6 +442,92 @@ interface ActiveDaemon {
 
 const MAX_POSIX_SOCKET_PATH_BYTES = 96;
 const MAX_ERROR_STDERR_BYTES = 512;
+
+/**
+ * Detects whether a binary path resides inside a macOS `.app` bundle
+ * (`<...>/<Name>.app/Contents/MacOS/<binary>`) and returns the `.app` bundle path.
+ * Returns `null` for bare executables or non-bundle paths.
+ */
+export function extractMacOsAppBundlePath(binaryPath: string): string | null {
+  const trimmed = binaryPath.trim();
+  if (!trimmed) return null;
+  const normalized = trimmed.replace(/\\/g, "/").replace(/\/+$/, "");
+  const macOsDir = pathPosix.dirname(normalized);
+  if (pathPosix.basename(macOsDir) !== "MacOS") return null;
+  const contentsDir = pathPosix.dirname(macOsDir);
+  if (pathPosix.basename(contentsDir) !== "Contents") return null;
+  const bundleDir = pathPosix.dirname(contentsDir);
+  const bundleName = pathPosix.basename(bundleDir);
+  if (!bundleName.endsWith(".app") || bundleName.length <= 4) return null;
+  return bundleDir;
+}
+
+/**
+ * Builds the macOS LaunchServices launch specification (`/usr/bin/open -g -n -a <appBundlePath> --args ...`)
+ * so macOS TCC attributes Accessibility & Screen Recording permissions to the `.app` bundle
+ * (`dev.nous.cua-helper`) instead of the spawning parent `node` process.
+ */
+export function buildMacOsLaunchServicesSpec(opts: {
+  appBundlePath: string;
+  socketPath: string;
+  socketToken: string;
+  parentPid?: number;
+  openBinaryPath?: string;
+  extraArgs?: readonly string[];
+}): MacOsLaunchServicesSpec {
+  const appArgs: string[] = opts.extraArgs ? [...opts.extraArgs] : [];
+  const hasFlag = (flag: string): boolean =>
+    appArgs.some((arg) => arg === flag || arg.startsWith(`${flag}=`));
+  if (!hasFlag("--socket")) {
+    appArgs.push("--socket", opts.socketPath);
+  }
+  if (!hasFlag("--token")) {
+    appArgs.push("--token", opts.socketToken);
+  }
+  if (opts.parentPid && opts.parentPid > 0 && !hasFlag("--parent-pid")) {
+    appArgs.push("--parent-pid", String(opts.parentPid));
+  }
+  return {
+    command: opts.openBinaryPath?.trim() || "/usr/bin/open",
+    args: ["-g", "-n", "-a", opts.appBundlePath, "--args", ...appArgs],
+    appBundlePath: opts.appBundlePath,
+  };
+}
+
+function resolveManagedAppBundleSocket(
+  profileRootDir: string | undefined,
+  platform: NodeJS.Platform,
+  tag: string,
+): { socketPath: string; cleanupSocketDir: string | null } {
+  if (profileRootDir) {
+    const baseSocket = resolveProfileDesktopCuaSocketPath(profileRootDir, { platform });
+    const baseDir = dirname(baseSocket);
+    const taggedCandidate = pathPosix.join(baseDir, `cua-${tag}.sock`);
+    if (Buffer.byteLength(taggedCandidate, "utf8") <= MAX_POSIX_SOCKET_PATH_BYTES) {
+      return { socketPath: taggedCandidate, cleanupSocketDir: null };
+    }
+  }
+  const digest = createHash("sha256")
+    .update(`${profileRootDir ?? "ephemeral"}::${process.pid}::${tag}`)
+    .digest("hex")
+    .slice(0, 12);
+  const ephemeralDir = pathPosix.join("/tmp", `nous-cua-${digest}`);
+  return {
+    socketPath: pathPosix.join(ephemeralDir, "cua.sock"),
+    cleanupSocketDir: ephemeralDir,
+  };
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === "EPERM";
+  }
+}
 
 /**
  * Returns the isolated per-profile Unix socket path under `<profileRootDir>/run/desktop-cua.sock`.
@@ -1014,18 +1114,34 @@ export function resolveDesktopCuaHelperBinary(
   return lookupOnPath("nous-cua-win.exe", extraBinDirs) ?? lookupOnPath("nous-cua-win", extraBinDirs);
 }
 
+interface ResolvedLaunchSpec {
+  command: string;
+  args: string[];
+  socketPath?: string;
+  socketToken?: string;
+  appBundlePath?: string;
+  resolvedHelperPath?: string;
+  attachExistingSocket?: boolean;
+  cleanupSocketPath?: boolean;
+  cleanupSocketDir?: string | null;
+}
+
 function resolveLaunchSpec(opts: {
   helperPath?: string | null;
   helperCommand?: DesktopCuaHelperCommand;
   platform: NodeJS.Platform;
   extraBinDirs?: string[];
-}): { command: string; args: string[]; socketPath?: string; socketToken?: string } | null {
+}): ResolvedLaunchSpec | null {
   if (opts.helperCommand) {
+    const appBundlePath =
+      opts.platform === "darwin" ? extractMacOsAppBundlePath(opts.helperCommand.command) : null;
     return {
       command: opts.helperCommand.command,
       args: [...(opts.helperCommand.args ?? [])],
       socketPath: opts.helperCommand.socketPath,
       socketToken: opts.helperCommand.socketToken,
+      ...(appBundlePath ? { appBundlePath } : {}),
+      attachExistingSocket: Boolean(opts.helperCommand.socketPath),
     };
   }
 
@@ -1034,7 +1150,14 @@ function resolveLaunchSpec(opts: {
     const trimmed = opts.helperPath.trim();
     if (!trimmed || !isExistingFile(trimmed)) return null;
     const unwrapped = unwrapWindowsCommandShim(trimmed, { rejectUnwrappedBatch: true });
-    return { command: unwrapped.command, args: unwrapped.argsPrefix };
+    const appBundlePath =
+      opts.platform === "darwin" ? extractMacOsAppBundlePath(unwrapped.command) : null;
+    return {
+      command: unwrapped.command,
+      args: unwrapped.argsPrefix,
+      ...(appBundlePath ? { appBundlePath } : {}),
+      resolvedHelperPath: appBundlePath ?? unwrapped.command,
+    };
   }
 
   const discovered = resolveDesktopCuaHelperBinary({
@@ -1043,7 +1166,14 @@ function resolveLaunchSpec(opts: {
   });
   if (!discovered) return null;
   const unwrapped = unwrapWindowsCommandShim(discovered, { rejectUnwrappedBatch: true });
-  return { command: unwrapped.command, args: unwrapped.argsPrefix };
+  const appBundlePath =
+    opts.platform === "darwin" ? extractMacOsAppBundlePath(unwrapped.command) : null;
+  return {
+    command: unwrapped.command,
+    args: unwrapped.argsPrefix,
+    ...(appBundlePath ? { appBundlePath } : {}),
+    resolvedHelperPath: appBundlePath ?? unwrapped.command,
+  };
 }
 
 function parseProbeCapabilitiesPayload(rawStdout: string): DesktopCuaCapabilities | null {
@@ -1098,7 +1228,7 @@ export async function probeDesktopCuaCapabilities(
     unavailableReason: "HELPER_UNAVAILABLE",
   };
 
-  let spec: { command: string; args: string[] } | null = null;
+  let spec: ResolvedLaunchSpec | null = null;
   try {
     spec = resolveLaunchSpec({
       helperPath: opts.helperPath,
@@ -1113,7 +1243,37 @@ export async function probeDesktopCuaCapabilities(
     return fallback;
   }
 
+  const attachResolvedHelperPath = (caps: DesktopCuaCapabilities): DesktopCuaCapabilities =>
+    spec?.resolvedHelperPath && !caps.helperPath
+      ? { ...caps, helperPath: spec.resolvedHelperPath }
+      : caps;
+
   const timeoutMs = opts.timeoutMs ?? 4_000;
+
+  // On macOS, probing a `.app` bundle via direct POSIX spawn inherits the parent's TCC identity
+  // (e.g. `node` / LaunchAgent) instead of `dev.nous.cua-helper`. Launch a short-lived socket
+  // probe via LaunchServices (`open -g -n -a`), query `capabilities`, and shut it down cleanly.
+  if (platform === "darwin" && spec.appBundlePath) {
+    const ephemeralBridge = new DesktopCuaBridge({
+      policy: { enabled: true },
+      helperPath: opts.helperPath,
+      helperCommand: opts.helperCommand,
+      platform,
+      extraBinDirs: opts.extraBinDirs,
+      idleEvictMs: 0,
+      requestTimeoutMs: timeoutMs,
+      macOsOpenCommand: opts.macOsOpenCommand,
+    });
+    try {
+      const caps = await ephemeralBridge.probeCapabilitiesOverDaemon(timeoutMs);
+      return attachResolvedHelperPath(caps);
+    } catch {
+      return attachResolvedHelperPath(fallback);
+    } finally {
+      await ephemeralBridge.dispose().catch(() => undefined);
+    }
+  }
+
   let child: ChildProcess;
   try {
     child = spawn(spec.command, [...spec.args, "--probe"], {
@@ -1124,7 +1284,7 @@ export async function probeDesktopCuaCapabilities(
       env: sanitizeSubprocessEnv(process.env),
     });
   } catch {
-    return fallback;
+    return attachResolvedHelperPath(fallback);
   }
 
   let stdout = "";
@@ -1164,11 +1324,11 @@ export async function probeDesktopCuaCapabilities(
   }
 
   if (timedOut) {
-    return fallback;
+    return attachResolvedHelperPath(fallback);
   }
 
   const parsed = parseProbeCapabilitiesPayload(stdout);
-  return parsed ?? fallback;
+  return attachResolvedHelperPath(parsed ?? fallback);
 }
 
 function mapHelperErrorToDesktopCuaError(errorObj: {
@@ -1206,6 +1366,7 @@ export class DesktopCuaBridge {
   private readonly platform: NodeJS.Platform;
   private readonly profileRootDir?: string;
   private readonly extraBinDirs?: string[];
+  private readonly macOsOpenCommand?: string;
 
   private daemon: ActiveDaemon | null = null;
   private startingPromise: Promise<ActiveDaemon> | null = null;
@@ -1228,6 +1389,7 @@ export class DesktopCuaBridge {
     this.platform = opts.platform ?? process.platform;
     this.profileRootDir = opts.profileRootDir;
     this.extraBinDirs = opts.extraBinDirs;
+    this.macOsOpenCommand = opts.macOsOpenCommand;
   }
 
   public getPolicy(): DesktopCuaPolicy {
@@ -1265,7 +1427,8 @@ export class DesktopCuaBridge {
   }
 
   /**
-   * Stateless capability probe (`--probe`); never starts or retains a persistent daemon.
+   * Stateless capability probe (`--probe` or ephemeral LaunchServices socket probe on macOS `.app`
+   * bundles); never retains a persistent daemon.
    */
   public async probeCapabilities(): Promise<DesktopCuaCapabilities> {
     return probeDesktopCuaCapabilities({
@@ -1273,7 +1436,42 @@ export class DesktopCuaBridge {
       helperCommand: this.helperCommand,
       platform: this.platform,
       extraBinDirs: this.extraBinDirs,
+      macOsOpenCommand: this.macOsOpenCommand,
     });
+  }
+
+  /**
+   * Internal helper used by `probeDesktopCuaCapabilities` for short-lived macOS `.app` bundle
+   * socket probing through LaunchServices.
+   */
+  public async probeCapabilitiesOverDaemon(timeoutMs?: number): Promise<DesktopCuaCapabilities> {
+    this.clearIdleTimer();
+    const daemon = await this.ensureDaemonStarted();
+    const raw = await this.sendRpcOverDaemon(
+      daemon,
+      "capabilities",
+      { refresh: true },
+      timeoutMs ?? this.requestTimeoutMs,
+    );
+    return DesktopCuaCapabilitiesSchema.parse(raw);
+  }
+
+  private attachResolvedHelperPath(caps: DesktopCuaCapabilities): DesktopCuaCapabilities {
+    if (caps.helperPath) return caps;
+    try {
+      const spec = resolveLaunchSpec({
+        helperPath: this.helperPath,
+        helperCommand: this.helperCommand,
+        platform: this.platform,
+        extraBinDirs: this.extraBinDirs,
+      });
+      if (spec?.resolvedHelperPath) {
+        return { ...caps, helperPath: spec.resolvedHelperPath };
+      }
+    } catch {
+      // ignore
+    }
+    return caps;
   }
 
   /**
@@ -1293,32 +1491,44 @@ export class DesktopCuaBridge {
     }
 
     if (this.daemon && !this.daemon.closed) {
-      try {
-        const raw = await this.callHelper("capabilities", parsed);
-        return DesktopCuaCapabilitiesSchema.parse(raw);
-      } catch (err) {
-        const code = err instanceof DesktopCuaError ? err.code : "HELPER_UNAVAILABLE";
-        return {
-          available: false,
-          provider,
-          backgroundInput: false,
-          unavailableReason: code,
-        };
+      // On macOS, CGPreflightScreenCaptureAccess() is cached per-process; when an explicit
+      // `refresh: true` check is requested while the LaunchServices daemon is idle, cycle it
+      // cleanly so newly toggled System Settings permissions take effect immediately.
+      if (
+        parsed.refresh === true &&
+        this.platform === "darwin" &&
+        this.daemon.launchViaOpen &&
+        this.pending.size === 0
+      ) {
+        await this.stopDaemon(this.daemon, "Refreshing Desktop CUA TCC permissions");
+      } else {
+        try {
+          const raw = await this.callHelper("capabilities", parsed);
+          return this.attachResolvedHelperPath(DesktopCuaCapabilitiesSchema.parse(raw));
+        } catch (err) {
+          const code = err instanceof DesktopCuaError ? err.code : "HELPER_UNAVAILABLE";
+          return this.attachResolvedHelperPath({
+            available: false,
+            provider,
+            backgroundInput: false,
+            unavailableReason: code,
+          });
+        }
       }
     }
 
     if (this.helperCommand?.socketPath) {
       try {
         const raw = await this.callHelper("capabilities", parsed);
-        return DesktopCuaCapabilitiesSchema.parse(raw);
+        return this.attachResolvedHelperPath(DesktopCuaCapabilitiesSchema.parse(raw));
       } catch (err) {
         const code = err instanceof DesktopCuaError ? err.code : "HELPER_UNAVAILABLE";
-        return {
+        return this.attachResolvedHelperPath({
           available: false,
           provider,
           backgroundInput: false,
           unavailableReason: code,
-        };
+        });
       }
     }
 
@@ -1797,9 +2007,22 @@ export class DesktopCuaBridge {
         );
       }
 
-      const daemon = spec.socketPath
-        ? await this.startSocketDaemon(spec)
-        : this.startStdioDaemon(spec);
+      let launchSpec = spec;
+      if (this.platform === "darwin" && spec.appBundlePath && !spec.socketPath) {
+        const tag = `${process.pid}-${this.nextDaemonId + 1}-${randomBytes(4).toString("hex")}`;
+        const managed = resolveManagedAppBundleSocket(this.profileRootDir, this.platform, tag);
+        launchSpec = {
+          ...spec,
+          socketPath: managed.socketPath,
+          socketToken: spec.socketToken ?? randomBytes(24).toString("hex"),
+          cleanupSocketPath: true,
+          cleanupSocketDir: managed.cleanupSocketDir,
+        };
+      }
+
+      const daemon = launchSpec.socketPath
+        ? await this.startSocketDaemon(launchSpec)
+        : this.startStdioDaemon(launchSpec);
 
       if (this.disposed) {
         await this.stopDaemon(daemon, "DesktopCuaBridge disposed during startup");
@@ -1854,9 +2077,13 @@ export class DesktopCuaBridge {
     const daemon: ActiveDaemon = {
       id: daemonId,
       transportKind: "stdio",
+      launchViaOpen: false,
       child,
       pid: child.pid ?? null,
       socket: null,
+      socketPath: null,
+      cleanupSocketPath: false,
+      cleanupSocketDir: null,
       writer: child.stdin,
       closePromise,
       transportClosed: false,
@@ -1907,13 +2134,11 @@ export class DesktopCuaBridge {
     return daemon;
   }
 
-  private async startSocketDaemon(spec: {
-    command: string;
-    args: string[];
-    socketPath?: string;
-    socketToken?: string;
-  }): Promise<ActiveDaemon> {
+  private async startSocketDaemon(spec: ResolvedLaunchSpec): Promise<ActiveDaemon> {
     const socketPath = spec.socketPath!;
+    const launchViaOpen = Boolean(this.platform === "darwin" && spec.appBundlePath);
+    const socketToken =
+      spec.socketToken ?? (launchViaOpen ? randomBytes(24).toString("hex") : undefined);
     const socketDir = dirname(socketPath);
     mkdirSync(socketDir, { recursive: true, mode: 0o700 });
     if (process.platform !== "win32") {
@@ -1940,6 +2165,7 @@ export class DesktopCuaBridge {
 
     let child: ChildProcess | null = null;
     let childClosed = false;
+    let childSpawnError = false;
     let childExitCode: number | null = null;
     let childExitSignal: NodeJS.Signals | null = null;
     let resolveChildClose: () => void = () => {};
@@ -1964,10 +2190,12 @@ export class DesktopCuaBridge {
       });
 
     let socket: Socket | null = null;
-    try {
-      socket = await tryConnectOnce();
-    } catch {
-      socket = null;
+    if (!launchViaOpen || spec.attachExistingSocket) {
+      try {
+        socket = await tryConnectOnce();
+      } catch {
+        socket = null;
+      }
     }
 
     if (!socket) {
@@ -1986,19 +2214,36 @@ export class DesktopCuaBridge {
         }
       }
 
-      const spawnArgs = spec.args.length > 0 ? spec.args : ["--socket", socketPath];
+      let spawnCommand = spec.command;
+      let spawnArgs = spec.args.length > 0 ? spec.args : ["--socket", socketPath];
+      if (launchViaOpen && spec.appBundlePath) {
+        const openSpec = buildMacOsLaunchServicesSpec({
+          appBundlePath: spec.appBundlePath,
+          socketPath,
+          socketToken: socketToken!,
+          parentPid: process.pid,
+          openBinaryPath: this.macOsOpenCommand,
+          extraArgs: spec.args,
+        });
+        spawnCommand = openSpec.command;
+        spawnArgs = openSpec.args;
+      }
+
       try {
-        child = spawn(spec.command, spawnArgs, {
+        child = spawn(spawnCommand, spawnArgs, {
           cwd: tmpdir(),
           shell: false,
-          detached: process.platform !== "win32",
+          detached: !launchViaOpen && process.platform !== "win32",
           stdio: ["ignore", "ignore", "pipe"],
           env: sanitizeSubprocessEnv(process.env),
         });
       } catch (err) {
         throw new DesktopCuaError(
           "HELPER_UNAVAILABLE",
-          `Failed to spawn Desktop CUA socket helper: ${err instanceof Error ? err.message : String(err)}`,
+          scrubSensitiveString(
+            `Failed to spawn Desktop CUA socket helper: ${err instanceof Error ? err.message : String(err)}`,
+            socketToken,
+          ),
         );
       }
 
@@ -2022,6 +2267,7 @@ export class DesktopCuaBridge {
           combined.length > MAX_STDERR_TAIL_CHARS
             ? combined.slice(combined.length - MAX_STDERR_TAIL_CHARS)
             : combined;
+        childSpawnError = true;
         childClosed = true;
         resolveChildClose();
       });
@@ -2033,7 +2279,15 @@ export class DesktopCuaBridge {
       });
 
       const deadline = Date.now() + SOCKET_CONNECT_TIMEOUT_MS;
-      while (Date.now() < deadline && !childClosed) {
+      while (Date.now() < deadline) {
+        // For direct spawn, helper exit means startup failed. For macOS `/usr/bin/open -g -n -a`,
+        // `open` exits 0 immediately after handoff to LaunchServices while the `.app` binds the socket;
+        // only abort early if `open` itself failed with non-zero exit code / signal / spawn error.
+        if (childClosed) {
+          if (!launchViaOpen || childSpawnError || childExitCode !== 0 || childExitSignal !== null) {
+            break;
+          }
+        }
         try {
           socket = await tryConnectOnce();
           break;
@@ -2043,15 +2297,31 @@ export class DesktopCuaBridge {
       }
 
       if (!socket) {
-        if (child.pid && !childClosed) {
+        if (!launchViaOpen && child.pid && !childClosed) {
           await killProcessTree(child.pid, 1000);
           await childClosePromise;
         }
-        const suffix = formatStderrDiagnostic(stderrState.tail, spec.socketToken);
-        const message = childClosed
+        if (spec.cleanupSocketPath) {
+          try {
+            rmSync(socketPath, { force: true });
+          } catch {
+            // ignore
+          }
+        }
+        if (spec.cleanupSocketDir) {
+          try {
+            rmSync(spec.cleanupSocketDir, { recursive: true, force: true });
+          } catch {
+            // ignore
+          }
+        }
+        const suffix = formatStderrDiagnostic(stderrState.tail, socketToken);
+        const launcherFailed =
+          childClosed && (!launchViaOpen || childSpawnError || childExitCode !== 0 || childExitSignal !== null);
+        const message = launcherFailed
           ? `Desktop CUA socket helper exited (code=${childExitCode ?? "null"}, signal=${childExitSignal ?? "null"})${suffix}`
           : `Timed out waiting for Desktop CUA helper socket at "${socketPath}"${suffix}`;
-        throw new DesktopCuaError("HELPER_UNAVAILABLE", message);
+        throw new DesktopCuaError("HELPER_UNAVAILABLE", scrubSensitiveString(message, socketToken));
       }
     }
 
@@ -2063,7 +2333,7 @@ export class DesktopCuaBridge {
         }
       } catch {
         socket.destroy();
-        if (child?.pid && !childClosed) {
+        if (!launchViaOpen && child?.pid && !childClosed) {
           await killProcessTree(child.pid, 1000);
           await childClosePromise;
         }
@@ -2080,12 +2350,17 @@ export class DesktopCuaBridge {
       resolveClose = res;
     });
 
+    const trackedChild = launchViaOpen ? null : child;
     const daemon: ActiveDaemon = {
       id: daemonId,
       transportKind: "socket",
-      child,
-      pid: child?.pid ?? null,
+      launchViaOpen,
+      child: trackedChild,
+      pid: trackedChild?.pid ?? null,
       socket,
+      socketPath,
+      cleanupSocketPath: Boolean(spec.cleanupSocketPath),
+      cleanupSocketDir: spec.cleanupSocketDir ?? null,
       writer: socket,
       closePromise,
       transportClosed: false,
@@ -2101,14 +2376,14 @@ export class DesktopCuaBridge {
       if (closeNotified) return;
       closeNotified = true;
       daemon.transportClosed = true;
-      if (!child) {
+      if (!trackedChild) {
         daemon.closed = true;
         resolveClose();
       }
       this.handleDaemonClosed(daemon, reason);
     };
 
-    if (child) {
+    if (trackedChild) {
       void childClosePromise.then(() => {
         daemon.closed = true;
         resolveClose();
@@ -2121,32 +2396,52 @@ export class DesktopCuaBridge {
     });
     socket.once("error", (err) => {
       notifyClosed(
-        `Desktop CUA socket error: ${err.message}${formatStderrDiagnostic(daemon.stderrTail, spec.socketToken)}`,
+        `Desktop CUA socket error: ${err.message}${formatStderrDiagnostic(daemon.stderrTail, socketToken)}`,
       );
     });
     socket.once("close", () => {
       notifyClosed(
-        `Desktop CUA helper socket closed${formatStderrDiagnostic(daemon.stderrTail, spec.socketToken)}`,
+        `Desktop CUA helper socket closed${formatStderrDiagnostic(daemon.stderrTail, socketToken)}`,
       );
     });
 
-    if (child) {
-      child.once("close", (code, signal) => {
+    if (trackedChild) {
+      trackedChild.once("close", (code, signal) => {
         socket.destroy();
-        const suffix = formatStderrDiagnostic(daemon.stderrTail, spec.socketToken);
+        const suffix = formatStderrDiagnostic(daemon.stderrTail, socketToken);
         notifyClosed(
           `Desktop CUA socket helper exited (code=${code ?? "null"}, signal=${signal ?? "null"})${suffix}`,
         );
       });
     }
 
-    if (spec.socketToken) {
+    if (socketToken) {
       try {
-        await this.sendRpcOverDaemon(daemon, "auth", { token: spec.socketToken }, 5_000);
+        await this.sendRpcOverDaemon(daemon, "auth", { token: socketToken }, 5_000);
       } catch (err) {
         await this.stopDaemon(daemon, "Desktop CUA socket auth failed");
         if (err instanceof DesktopCuaError) throw err;
         throw new DesktopCuaError("PERMISSION_DENIED", "Desktop CUA socket authentication failed");
+      }
+    }
+
+    // For LaunchServices-spawned `.app` helpers, capture the actual helper PID via `ping`
+    // so graceful shutdown always has a reliable PID fallback if the shutdown RPC ever stalls.
+    if (launchViaOpen && daemon.pid === null) {
+      try {
+        const pingRaw = await this.sendRpcOverDaemon(daemon, "ping", {}, 2_000);
+        if (
+          pingRaw &&
+          typeof pingRaw === "object" &&
+          "pid" in pingRaw &&
+          typeof (pingRaw as { pid?: unknown }).pid === "number" &&
+          Number.isInteger((pingRaw as { pid: number }).pid) &&
+          (pingRaw as { pid: number }).pid > 0
+        ) {
+          daemon.pid = (pingRaw as { pid: number }).pid;
+        }
+      } catch {
+        // Older helper binaries may not return `pid` in `ping`; shutdown RPC still works cleanly.
       }
     }
 
@@ -2351,9 +2646,36 @@ export class DesktopCuaBridge {
         // ignore
       }
 
-      if (!daemon.closed && daemon.pid) {
-        await killProcessTree(daemon.pid, 1500);
-        await Promise.race([daemon.closePromise, sleepUnref(5000)]);
+      if (daemon.pid) {
+        if (!daemon.closed) {
+          await killProcessTree(daemon.pid, 1500);
+          await Promise.race([daemon.closePromise, sleepUnref(5000)]);
+        } else if (daemon.launchViaOpen) {
+          // For LaunchServices-spawned helpers, socket closure does not guarantee process exit if
+          // shutdown RPC failed or stalled; verify PID exited and fall back to terminating it.
+          const exitDeadline = Date.now() + 250;
+          while (Date.now() < exitDeadline && isPidAlive(daemon.pid)) {
+            await sleepUnref(25);
+          }
+          if (isPidAlive(daemon.pid)) {
+            await killProcessTree(daemon.pid, 1500);
+          }
+        }
+      }
+
+      if (daemon.cleanupSocketPath && daemon.socketPath) {
+        try {
+          rmSync(daemon.socketPath, { force: true });
+        } catch {
+          // ignore
+        }
+      }
+      if (daemon.cleanupSocketDir) {
+        try {
+          rmSync(daemon.cleanupSocketDir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
       }
     })();
 

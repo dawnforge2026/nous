@@ -3,7 +3,7 @@ use serde_json::{Map, Value};
 use std::fmt;
 
 pub const HELPER_NAME: &str = "nous-cua-win";
-pub const HELPER_VERSION: &str = "0.7.4";
+pub const HELPER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PASSWORD_REDACTED: &str = "[REDACTED_PASSWORD]";
 
 pub const JSONRPC_PARSE_ERROR: i32 = -32700;
