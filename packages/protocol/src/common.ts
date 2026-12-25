@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DesktopCuaCapabilitiesSchema } from "./desktop-cua.js";
 
 export const PlatformSchema = z.enum(["linux", "darwin", "win32"]);
 export type Platform = z.infer<typeof PlatformSchema>;
@@ -18,6 +19,7 @@ export const NodeCapabilitiesSchema = z.object({
   agentBrowser: z.boolean().default(false),
   chromiumAvailable: z.boolean().optional(),
   agentBrowserVersion: z.string().optional(),
+  desktopCua: DesktopCuaCapabilitiesSchema.optional(),
   osSandbox: OsSandboxKindSchema.default("none"),
   cow: CowStrategySchema.default("none"),
 });
@@ -251,6 +253,7 @@ export const ToolCategorySchema = z.enum([
   "mcp",
   "delegate",
   "browser",
+  "computer",
   "other",
 ]);
 export type ToolCategory = z.infer<typeof ToolCategorySchema>;
@@ -262,6 +265,7 @@ export const ObservatoryLatencyCategorySchema = z.enum([
   "mcp",
   "delegate",
   "browser",
+  "computer",
   "approval_wait",
   "other",
 ]);
@@ -272,7 +276,7 @@ export type ObservatoryRange = z.infer<typeof ObservatoryRangeSchema>;
 
 /**
  * Pure, zero-dependency generic protocol classifier mapping raw tool identifiers or command previews
- * into normalized protocol categories (`shell | file_read | file_edit | mcp | delegate | browser | other`).
+ * into normalized protocol categories (`shell | file_read | file_edit | mcp | delegate | browser | computer | other`).
  * Strictly business-agnostic — never embeds application or domain-specific tool names.
  */
 export function classifyToolCategory(toolName: string): ToolCategory {
@@ -305,7 +309,19 @@ export function classifyToolCategory(toolName: string): ToolCategory {
     return "browser";
   }
 
-  // 3. Generic MCP & Hub controlled tools
+  // 3. Native desktop computer-use (CUA) tools (check before generic MCP so hub computer tools map here)
+  if (
+    /(?:^|[:/__])(?:nous_computer_[a-z0-9_]+|desktop_cua_[a-z0-9_]+)$/i.test(singleLine) ||
+    /^computer\.(?:capabilities|apps|windows|preflight|snapshot|screenshot|action)$/i.test(
+      singleLine,
+    ) ||
+    /^mcp__(?:[^_]+)__(?:.*nous_computer_.*|.*desktop_cua.*)$/i.test(singleLine) ||
+    /^mcp:(?:[^:]+):(?:.*nous_computer_.*|.*desktop_cua.*)$/i.test(singleLine)
+  ) {
+    return "computer";
+  }
+
+  // 4. Generic MCP & Hub controlled tools
   if (
     /^mcp__([^_]+)__(.+)$/i.test(singleLine) ||
     /^mcp:([^:]+):(.+)$/i.test(singleLine) ||

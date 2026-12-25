@@ -303,7 +303,7 @@ export interface ToolExecutionStep {
   name: string;
   label: string;
   detail: string;
-  category: "read" | "edit" | "exec" | "delegate" | "browser" | "knowledge" | "other";
+  category: "read" | "edit" | "exec" | "delegate" | "browser" | "computer" | "knowledge" | "other";
   input: unknown;
   output?: string;
   isError?: boolean;
@@ -493,6 +493,12 @@ const SHELL_EXEC_RE =
   /(?:^|[\s:_/-])(exec|command|run_command|bash|shell|sh|zsh|pwsh|powershell|terminal|pty|run)(?:$|[\s:_/-])/i;
 const DELEGATE_TOOL_RE =
   /^(?:mcp__.+?__|nous[_:])?(?:nous_bot_delegate|bot_delegate|delegate_task|delegate_to_bot|delegate)$/i;
+const COMPUTER_TOOL_RE =
+  /(?:^|[:/__])(?:nous_computer_[a-z0-9_]+|desktop_cua_[a-z0-9_]+)$/i;
+const COMPUTER_RPC_RE =
+  /^computer\.(?:capabilities|apps|windows|preflight|snapshot|screenshot|action)$/i;
+const COMPUTER_MCP_RE =
+  /^mcp(?:__[^_]+__|:[^:]+:)(?:.*nous_computer_.*|.*desktop_cua.*)$/i;
 
 export function describeToolCall(
   name: string,
@@ -514,8 +520,13 @@ export function describeToolCall(
   const isExplicitDelegateTool =
     DELEGATE_TOOL_RE.test(lower) ||
     (lower.includes("nous_bot_delegate") && !FILE_EXT_RE.test(lower) && !FILE_READ_RE.test(lower) && !FILE_EDIT_RE.test(lower));
+  const isExplicitComputerTool =
+    !FILE_EXT_RE.test(lower) &&
+    (COMPUTER_TOOL_RE.test(cleanName) ||
+      COMPUTER_RPC_RE.test(cleanName) ||
+      COMPUTER_MCP_RE.test(cleanName));
 
-  if (!isExplicitDelegateTool && FILE_READ_RE.test(cleanName)) {
+  if (!isExplicitDelegateTool && !isExplicitComputerTool && FILE_READ_RE.test(cleanName)) {
     const target = pick("path", "filePath", "file_path", "AbsolutePath", "file", "query", "pattern", "dir");
     return {
       label: "读取与检索",
@@ -524,7 +535,7 @@ export function describeToolCall(
     };
   }
 
-  if (!isExplicitDelegateTool && FILE_EDIT_RE.test(cleanName)) {
+  if (!isExplicitDelegateTool && !isExplicitComputerTool && FILE_EDIT_RE.test(cleanName)) {
     const target = pick("path", "filePath", "file_path", "TargetFile", "targetFile", "branch");
     return {
       label: "修改工作区",
@@ -533,7 +544,7 @@ export function describeToolCall(
     };
   }
 
-  if (!isExplicitDelegateTool && SHELL_EXEC_RE.test(cleanName)) {
+  if (!isExplicitDelegateTool && !isExplicitComputerTool && SHELL_EXEC_RE.test(cleanName)) {
     const cmd = pick("command", "CommandLine", "commandLine", "cmd", "script");
     return {
       label: "执行命令",
@@ -556,6 +567,11 @@ export function describeToolCall(
   if (lower.includes("browser")) {
     const url = pick("url", "action", "selector");
     return { label: `浏览器 · ${cleanName}`, detail: url.slice(0, 80), category: "browser" };
+  }
+
+  if (isExplicitComputerTool) {
+    const target = pick("action", "windowId", "window_id", "appId", "app_id", "app", "ref", "target");
+    return { label: `桌面操控 · ${cleanName}`, detail: target.slice(0, 80), category: "computer" };
   }
 
   if (lower.includes("knowledge") || lower.includes("skill")) {

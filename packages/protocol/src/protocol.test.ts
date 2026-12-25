@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   ApprovalRecordSchema,
@@ -49,6 +52,41 @@ import {
   computeTokenQuadrant,
   CronJobSchema,
   DelegationWakePolicySchema,
+  DESKTOP_CUA_JSONRPC_ERROR_CODES,
+  DESKTOP_CUA_PASSWORD_REDACTED,
+  DesktopCuaA11yNodeSchema,
+  DesktopCuaActionNameSchema,
+  DesktopCuaActionParamsSchema,
+  DesktopCuaActionResultSchema,
+  DesktopCuaAppInfoSchema,
+  DesktopCuaAppRuleSchema,
+  DesktopCuaAppsParamsSchema,
+  DesktopCuaAppsResultSchema,
+  DesktopCuaCapabilitiesParamsSchema,
+  DesktopCuaCapabilitiesSchema,
+  DesktopCuaErrorCodeSchema,
+  DesktopCuaFocusPolicySchema,
+  DesktopCuaHelperErrorResponseSchema,
+  DesktopCuaHelperRequestSchema,
+  DesktopCuaHelperResponseSchema,
+  DesktopCuaPermissionStateSchema,
+  DesktopCuaPointSchema,
+  DesktopCuaPolicySchema,
+  DesktopCuaPreflightParamsSchema,
+  DesktopCuaPreflightResultSchema,
+  DesktopCuaProviderSchema,
+  DesktopCuaRectSchema,
+  DesktopCuaScreenshotParamsSchema,
+  DesktopCuaScreenshotResultSchema,
+  DesktopCuaSensitiveCategorySchema,
+  DesktopCuaShutdownResultSchema,
+  DesktopCuaSnapshotParamsSchema,
+  DesktopCuaSnapshotResultSchema,
+  DesktopCuaTreeDiffSchema,
+  DesktopCuaVerifiedAppIdentitySchema,
+  DesktopCuaWindowInfoSchema,
+  DesktopCuaWindowsParamsSchema,
+  DesktopCuaWindowsResultSchema,
   DraftApprovalScopeSchema,
   ensureProfilesPhysicallyIsolated,
   EphemeralDeltaEventSchema,
@@ -62,6 +100,8 @@ import {
   NodeHeartbeatParamsSchema,
   NodeRecordSchema,
   NodeRegisterParamsSchema,
+  normalizeDesktopCuaAppId,
+  NousProfileConfigSchema,
   ObservatoryLatencyCategorySchema,
   ObservatoryOverviewSchema,
   ObservatoryRangeSchema,
@@ -887,6 +927,7 @@ describe("@nous/protocol schemas", () => {
       "mcp",
       "delegate",
       "browser",
+      "computer",
       "other",
     ]);
     expect(ObservatoryLatencyCategorySchema.options).toEqual([
@@ -896,6 +937,7 @@ describe("@nous/protocol schemas", () => {
       "mcp",
       "delegate",
       "browser",
+      "computer",
       "approval_wait",
       "other",
     ]);
@@ -914,8 +956,12 @@ describe("@nous/protocol schemas", () => {
     expect(classifyToolCategory("nous_bot_delegate_batch")).toBe("delegate");
     expect(classifyToolCategory("mcp__nous-hub__nous_browser_action")).toBe("browser");
     expect(classifyToolCategory("nous_browser_open")).toBe("browser");
+    expect(classifyToolCategory("nous_computer_click")).toBe("computer");
+    expect(classifyToolCategory("mcp__nous-hub__nous_computer_screenshot")).toBe("computer");
+    expect(classifyToolCategory("computer.snapshot")).toBe("computer");
     expect(classifyToolCategory("mcp__nous-hub__nous_workstream_update")).toBe("mcp");
     expect(classifyToolCategory("nous_knowledge_search")).toBe("mcp");
+    expect(classifyToolCategory("mcp__docs__computer_vision")).toBe("mcp");
     expect(classifyToolCategory("custom_metric_probe")).toBe("other");
     expect(classifyToolCategory("")).toBe("other");
 
@@ -2270,5 +2316,579 @@ describe("@nous/protocol schemas", () => {
         url: "not-a-valid-url",
       }),
     ).toThrow();
+  });
+
+  it("Part D Wave 1: validates all desktop-cua schemas, defaults, bounds, RPC methods, NodeCapabilities, and zero node:* imports", () => {
+    // 0. Pure Zod Layer 0 invariant: desktop-cua.ts must contain zero `node:*` imports
+    const currentDir = dirname(fileURLToPath(import.meta.url));
+    const desktopCuaSrc = readFileSync(resolve(currentDir, "desktop-cua.ts"), "utf8");
+    expect(desktopCuaSrc).not.toMatch(/from\s+["']node:/);
+
+    // 1. Core enums & error code table
+    expect(DesktopCuaProviderSchema.options).toEqual([
+      "macos-ax",
+      "windows-uia",
+      "linux-atspi",
+      "none",
+    ]);
+    expect(DesktopCuaPermissionStateSchema.options).toEqual(["granted", "denied", "unknown"]);
+    expect(DesktopCuaFocusPolicySchema.options).toEqual(["background_only", "allow_focus"]);
+    expect(DesktopCuaSensitiveCategorySchema.options).toEqual([
+      "password_manager",
+      "security_agent",
+      "terminal",
+      "browser",
+      "im_mail",
+      "system_settings",
+      "none",
+    ]);
+    expect(DesktopCuaActionNameSchema.options).toEqual([
+      "click",
+      "double_click",
+      "right_click",
+      "set_value",
+      "type_text",
+      "press_key",
+      "scroll",
+      "focus",
+      "move_resize",
+      "launch_app",
+    ]);
+    expect(DesktopCuaErrorCodeSchema.options).toHaveLength(20);
+    for (const code of DesktopCuaErrorCodeSchema.options) {
+      const rpcNum = DESKTOP_CUA_JSONRPC_ERROR_CODES[code];
+      expect(rpcNum).toBeLessThanOrEqual(-32000);
+      expect(rpcNum).toBeGreaterThanOrEqual(-32099);
+    }
+
+    // 2. Policy defaults (enabled=false by default) and range bounds
+    const defaultPolicy = DesktopCuaPolicySchema.parse({});
+    expect(defaultPolicy).toEqual({
+      enabled: false,
+      mode: "allowlist_only",
+      allowlistApps: [],
+      denylistApps: [],
+      allowUnlistedApps: false,
+      allowInsecureTransport: false,
+      screenshotTtlMs: 900_000,
+      maxScreenshotWidth: 1280,
+      defaultFocusPolicy: "background_only",
+    });
+    expect(() => DesktopCuaPolicySchema.parse({ screenshotTtlMs: 59_999 })).toThrow();
+    expect(() => DesktopCuaPolicySchema.parse({ screenshotTtlMs: 86_400_001 })).toThrow();
+    expect(() => DesktopCuaPolicySchema.parse({ maxScreenshotWidth: 319 })).toThrow();
+    expect(() => DesktopCuaPolicySchema.parse({ maxScreenshotWidth: 1921 })).toThrow();
+    expect(() => DesktopCuaAppRuleSchema.parse({ appId: "   " })).toThrow();
+    expect(DesktopCuaAppRuleSchema.parse({ appId: "  com.example.app  " })).toEqual({
+      appId: "com.example.app",
+      allowWrite: false,
+    });
+
+    // 3. Capabilities & NodeCapabilitiesSchema backward compatibility
+    const legacyCaps = NodeCapabilitiesSchema.parse({});
+    expect(legacyCaps.desktopCua).toBeUndefined();
+
+    const capsWithDesktopCua = NodeCapabilitiesSchema.parse({
+      acpProviders: ["codex-acp"],
+      desktopCua: {
+        available: true,
+        provider: "macos-ax",
+        backgroundInput: true,
+        helperVersion: "0.7.4",
+        responsibleProcess: "dev.nous.cua-helper",
+        sessionState: "active",
+        permissions: { accessibility: "granted", screenRecording: "granted" },
+      },
+    });
+    expect(capsWithDesktopCua.desktopCua?.available).toBe(true);
+    expect(capsWithDesktopCua.desktopCua?.provider).toBe("macos-ax");
+
+    const lockedCaps = DesktopCuaCapabilitiesSchema.parse({
+      available: false,
+      provider: "macos-ax",
+      backgroundInput: false,
+      sessionState: "locked",
+      unavailableReason: "DESKTOP_SESSION_LOCKED",
+    });
+    expect(lockedCaps.unavailableReason).toBe("DESKTOP_SESSION_LOCKED");
+
+    // 4. Verified app identity, rect, apps, windows, recursive A11y tree, diff, snapshot, screenshot, action
+    const appIdentity = DesktopCuaVerifiedAppIdentitySchema.parse({
+      appId: "com.example.editor",
+      pid: 4210,
+      processStartTimeMs: 1766653200000,
+      bundleId: "com.example.editor",
+      executablePath: "/Applications/ExampleEditor.app/Contents/MacOS/ExampleEditor",
+      signingTeamId: "TEAM123456",
+      codeSignValid: true,
+      elevated: false,
+      sensitiveCategory: "none",
+    });
+    expect(appIdentity.codeSignValid).toBe(true);
+    expect(() => DesktopCuaRectSchema.parse({ x: 0, y: 0, width: -1, height: 10 })).toThrow();
+
+    const appInfo = DesktopCuaAppInfoSchema.parse({
+      app: appIdentity,
+      name: "Example Editor",
+      active: true,
+      windowCount: 2,
+    });
+    expect(DesktopCuaAppsResultSchema.parse({ apps: [appInfo] }).apps).toHaveLength(1);
+
+    const winInfo = DesktopCuaWindowInfoSchema.parse({
+      windowId: "win_1",
+      pid: 4210,
+      title: "Main",
+      app: appIdentity,
+      bounds: { x: 10, y: 20, width: 1280, height: 800 },
+    });
+    expect(winInfo.dpiScale).toBe(1);
+    expect(winInfo.minimized).toBe(false);
+    expect(winInfo.focused).toBe(false);
+    expect(winInfo.elevated).toBe(false);
+    expect(DesktopCuaWindowsResultSchema.parse({ windows: [winInfo] }).windows).toHaveLength(1);
+
+    const recursiveNode = DesktopCuaA11yNodeSchema.parse({
+      ref: "@u0",
+      role: "window",
+      children: [
+        {
+          ref: "@u1",
+          role: "group",
+          children: [
+            {
+              ref: "@u2",
+              role: "secure_text_field",
+              value: DESKTOP_CUA_PASSWORD_REDACTED,
+              isPassword: true,
+              interactive: true,
+            },
+          ],
+        },
+      ],
+    });
+    expect(recursiveNode.children?.[0]?.children?.[0]?.isPassword).toBe(true);
+
+    const diff = DesktopCuaTreeDiffSchema.parse({
+      baseSnapshotId: "snap_001",
+      added: [{ ref: "@u4", role: "button", name: "Continue", interactive: true }],
+      removedRefs: ["@u2"],
+      changed: [{ ref: "@u1", fields: { enabled: false, name: "Loading..." } }],
+    });
+    expect(diff.changed[0]?.fields.enabled).toBe(false);
+
+    const snapParams = DesktopCuaSnapshotParamsSchema.parse({ windowId: "win_1" });
+    expect(snapParams).toEqual({
+      windowId: "win_1",
+      maxDepth: 6,
+      interactiveOnly: true,
+      delta: false,
+    });
+    expect(() => DesktopCuaSnapshotParamsSchema.parse({ windowId: "win_1", maxDepth: 0 })).toThrow();
+    expect(() => DesktopCuaSnapshotParamsSchema.parse({ windowId: "win_1", maxDepth: 17 })).toThrow();
+
+    const shotParams = DesktopCuaScreenshotParamsSchema.parse({ windowId: "win_1" });
+    expect(shotParams).toEqual({
+      windowId: "win_1",
+      annotated: false,
+      format: "jpeg",
+      quality: 82,
+    });
+    expect(() => DesktopCuaScreenshotParamsSchema.parse({ windowId: "win_1", quality: 29 })).toThrow();
+    expect(() => DesktopCuaScreenshotParamsSchema.parse({ windowId: "win_1", quality: 96 })).toThrow();
+
+    const preflightResult = DesktopCuaPreflightResultSchema.parse({
+      allowed: false,
+      reason: "APP_NOT_ALLOWLISTED",
+      policyDecision: "require_l2",
+      denyAllowSession: true,
+      app: appIdentity,
+      windowTitle: "Main",
+    });
+    expect(preflightResult.policyDecision).toBe("require_l2");
+
+    const pt = DesktopCuaPointSchema.parse({
+      x: 0.5,
+      y: 0.25,
+      space: "window_norm",
+      screenshotId: "shot_1",
+    });
+    expect(pt.space).toBe("window_norm");
+
+    const actionParams = DesktopCuaActionParamsSchema.parse({
+      windowId: "win_1",
+      action: "scroll",
+      direction: "down",
+      amount: 320,
+      focusPolicy: "background_only",
+    });
+    expect(actionParams.amount).toBe(320);
+    expect(() =>
+      DesktopCuaActionParamsSchema.parse({
+        action: "press_key",
+        keys: ["a", "b", "c", "d", "e", "f", "g", "h", "i"],
+      }),
+    ).toThrow();
+    expect(() =>
+      DesktopCuaActionParamsSchema.parse({
+        action: "scroll",
+        amount: 20_001,
+      }),
+    ).toThrow();
+
+    const actionRes = DesktopCuaActionResultSchema.parse({
+      ok: true,
+      action: "click",
+      windowId: "win_1",
+      tierUsed: "a11y_semantic",
+      focusChanged: false,
+    });
+    expect(actionRes.tierUsed).toBe("a11y_semantic");
+
+    // 5. All 7 computer.* RPC methods registered in RpcMethodSchemas
+    expect(RpcMethodSchemas["computer.capabilities"].parse({})).toEqual({});
+    expect(RpcMethodSchemas["computer.apps"].parse({})).toEqual({});
+    expect(RpcMethodSchemas["computer.windows"].parse({})).toEqual({ includeMinimized: true });
+    expect(
+      RpcMethodSchemas["computer.preflight"].parse({ windowId: "win_1", operation: "screenshot" }),
+    ).toEqual({ windowId: "win_1", operation: "screenshot" });
+    expect(RpcMethodSchemas["computer.snapshot"].parse({ windowId: "win_1" }).maxDepth).toBe(6);
+    expect(RpcMethodSchemas["computer.screenshot"].parse({ windowId: "win_1" }).format).toBe("jpeg");
+    expect(
+      RpcMethodSchemas["computer.action"].parse({
+        windowId: "win_1",
+        action: "click",
+        target: "@u1",
+      }).action,
+    ).toBe("click");
+
+    // 6. Helper JSON-RPC 2.0 envelope mutual exclusivity (result vs error)
+    expect(
+      DesktopCuaHelperRequestSchema.parse({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "capabilities",
+        params: {},
+      }).method,
+    ).toBe("capabilities");
+    expect(
+      DesktopCuaHelperResponseSchema.parse({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { ok: true },
+      }),
+    ).toBeTruthy();
+    expect(
+      DesktopCuaHelperResponseSchema.parse({
+        jsonrpc: "2.0",
+        id: 1,
+        error: {
+          code: DESKTOP_CUA_JSONRPC_ERROR_CODES.DESKTOP_SESSION_LOCKED,
+          message: "Locked",
+          data: { errorCode: "DESKTOP_SESSION_LOCKED" },
+        },
+      }),
+    ).toBeTruthy();
+    // Neither result nor error -> rejected
+    expect(() => DesktopCuaHelperResponseSchema.parse({ jsonrpc: "2.0", id: 1 })).toThrow();
+    // Both result and error -> rejected
+    expect(() =>
+      DesktopCuaHelperResponseSchema.parse({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { ok: true },
+        error: { code: -32000, message: "conflict" },
+      }),
+    ).toThrow();
+
+    // 7. Tool category classification for computer tools
+    expect(classifyToolCategory("nous_computer_click")).toBe("computer");
+    expect(classifyToolCategory("nous_computer_snapshot")).toBe("computer");
+    expect(classifyToolCategory("mcp__nous-hub__nous_computer_action")).toBe("computer");
+    expect(classifyToolCategory("mcp:nous-hub:nous_computer_windows")).toBe("computer");
+    expect(classifyToolCategory("nous-hub/nous_computer_apps")).toBe("computer");
+    expect(classifyToolCategory("desktop_cua_capture")).toBe("computer");
+    expect(classifyToolCategory("computer.screenshot")).toBe("computer");
+  });
+
+  it("Part D Wave 1: enforces dual-profile physical isolation for node.desktopCua while keeping schemaVersion 1 backward compatible", () => {
+    const work = buildDefaultProfileConfig("work", { baseDir: "/tmp/nous-cua-iso-test" });
+    const home = buildDefaultProfileConfig("home", { baseDir: "/tmp/nous-cua-iso-test" });
+
+    // Backward compatibility: schemaVersion=1 without node.desktopCua remains valid
+    expect(work.schemaVersion).toBe(1);
+    expect(work.node.desktopCua).toBeUndefined();
+    expect(NousProfileConfigSchema.parse(work).node.desktopCua).toBeUndefined();
+    expect(assertProfilesPhysicallyIsolated([work, home])).toEqual({ isolated: true, violations: [] });
+
+    // Only 1 profile enabling desktopCua (even with allowlist_with_l2 / allowUnlistedApps) is allowed
+    const workOnlyEnabled = NousProfileConfigSchema.parse({
+      ...work,
+      node: {
+        ...work.node,
+        desktopCua: {
+          enabled: true,
+          mode: "allowlist_with_l2",
+          allowUnlistedApps: true,
+          allowlistApps: [{ appId: "com.example.work-ide", allowWrite: true }],
+        },
+      },
+    });
+    expect(assertProfilesPhysicallyIsolated([workOnlyEnabled, home])).toEqual({
+      isolated: true,
+      violations: [],
+    });
+
+    // Both profiles enabling desktopCua with allowlist_only, allowUnlistedApps=false, non-empty disjoint allowlists -> PASS
+    const workStrict = NousProfileConfigSchema.parse({
+      ...work,
+      node: {
+        ...work.node,
+        desktopCua: {
+          enabled: true,
+          mode: "allowlist_only",
+          allowUnlistedApps: false,
+          allowlistApps: [
+            { appId: "com.example.work-ide", allowWrite: true },
+            { appId: "C:\\Program Files\\WorkApp\\work.exe", allowWrite: false },
+          ],
+        },
+      },
+    });
+    const homeStrict = NousProfileConfigSchema.parse({
+      ...home,
+      node: {
+        ...home.node,
+        desktopCua: {
+          enabled: true,
+          mode: "allowlist_only",
+          allowUnlistedApps: false,
+          allowlistApps: [
+            { appId: "com.example.home-notes", allowWrite: true },
+            { appId: "C:\\Program Files\\HomeApp\\home.exe", allowWrite: false },
+          ],
+        },
+      },
+    });
+    expect(assertProfilesPhysicallyIsolated([workStrict, homeStrict])).toEqual({
+      isolated: true,
+      violations: [],
+    });
+    expect(() => ensureProfilesPhysicallyIsolated([workStrict, homeStrict])).not.toThrow();
+
+    // Violation 1: allowUnlistedApps=true on co-resident enabled profile
+    const homeUnlisted = NousProfileConfigSchema.parse({
+      ...homeStrict,
+      node: {
+        ...homeStrict.node,
+        desktopCua: { ...homeStrict.node.desktopCua!, allowUnlistedApps: true },
+      },
+    });
+    const rUnlisted = assertProfilesPhysicallyIsolated([workStrict, homeUnlisted]);
+    expect(rUnlisted.isolated).toBe(false);
+    expect(rUnlisted.violations.some((v) => v.includes("allowUnlistedApps must be false"))).toBe(true);
+
+    // Violation 2: mode="allowlist_with_l2" on co-resident enabled profile
+    const homeL2Mode = NousProfileConfigSchema.parse({
+      ...homeStrict,
+      node: {
+        ...homeStrict.node,
+        desktopCua: { ...homeStrict.node.desktopCua!, mode: "allowlist_with_l2" },
+      },
+    });
+    const rMode = assertProfilesPhysicallyIsolated([workStrict, homeL2Mode]);
+    expect(rMode.isolated).toBe(false);
+    expect(rMode.violations.some((v) => v.includes('mode must be "allowlist_only"'))).toBe(true);
+
+    // Violation 3: empty allowlistApps on co-resident enabled profile
+    const homeEmpty = NousProfileConfigSchema.parse({
+      ...homeStrict,
+      node: {
+        ...homeStrict.node,
+        desktopCua: { ...homeStrict.node.desktopCua!, allowlistApps: [] },
+      },
+    });
+    const rEmpty = assertProfilesPhysicallyIsolated([workStrict, homeEmpty]);
+    expect(rEmpty.isolated).toBe(false);
+    expect(rEmpty.violations.some((v) => v.includes("allowlistApps must be non-empty"))).toBe(true);
+
+    // Violation 4: overlapping allowlistApps (case & path-separator normalized!)
+    expect(normalizeDesktopCuaAppId("C:\\Program Files\\WorkApp\\work.exe")).toBe(
+      normalizeDesktopCuaAppId("c:/program files/workapp/work.exe/"),
+    );
+    const homeOverlap = NousProfileConfigSchema.parse({
+      ...homeStrict,
+      node: {
+        ...homeStrict.node,
+        desktopCua: {
+          ...homeStrict.node.desktopCua!,
+          allowlistApps: [
+            { appId: "COM.EXAMPLE.WORK-IDE", allowWrite: false },
+            { appId: "c:/program files/workapp/work.exe", allowWrite: false },
+          ],
+        },
+      },
+    });
+    const rOverlap = assertProfilesPhysicallyIsolated([workStrict, homeOverlap]);
+    expect(rOverlap.isolated).toBe(false);
+    expect(rOverlap.violations.some((v) => v.includes("overlapping node.desktopCua.allowlistApps"))).toBe(
+      true,
+    );
+    expect(rOverlap.violations.some((v) => v.includes("com.example.work-ide"))).toBe(true);
+    expect(rOverlap.violations.some((v) => v.includes("c:/program files/workapp/work.exe"))).toBe(true);
+    expect(() => ensureProfilesPhysicallyIsolated([workStrict, homeOverlap])).toThrow(
+      /isolation violated/i,
+    );
+
+    // Violation 5: wildcard allowlist entry on co-resident enabled profile
+    const homeWildcard = NousProfileConfigSchema.parse({
+      ...homeStrict,
+      node: {
+        ...homeStrict.node,
+        desktopCua: {
+          ...homeStrict.node.desktopCua!,
+          allowlistApps: [{ appId: "*", allowWrite: false }],
+        },
+      },
+    });
+    const rWildcard = assertProfilesPhysicallyIsolated([workStrict, homeWildcard]);
+    expect(rWildcard.isolated).toBe(false);
+    expect(rWildcard.violations.some((v) => v.includes("wildcard"))).toBe(true);
+  });
+
+  it("Part D Wave 1: validates golden cross-language NDJSON contract fixtures against all desktop-cua schemas", () => {
+    const currentDir = dirname(fileURLToPath(import.meta.url));
+    const fixturePath = resolve(currentDir, "../fixtures/desktop-cua/ndjson-contract.json");
+    const raw = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+      schemaVersion: number;
+      protocol: string;
+      passwordRedactionPlaceholder: string;
+      cases: Array<{
+        name: string;
+        method: string;
+        request: unknown;
+        response: { jsonrpc: string; id: string | number; result: unknown };
+      }>;
+      errorCases: Array<{
+        name: string;
+        errorCode: string;
+        request: unknown;
+        response: unknown;
+      }>;
+    };
+
+    expect(raw.schemaVersion).toBe(1);
+    expect(raw.passwordRedactionPlaceholder).toBe(DESKTOP_CUA_PASSWORD_REDACTED);
+    expect(raw.cases.length).toBeGreaterThanOrEqual(11);
+    expect(raw.errorCases.length).toBeGreaterThanOrEqual(5);
+
+    const seenCaseNames = new Set<string>();
+    for (const c of raw.cases) {
+      seenCaseNames.add(c.name);
+      const req = DesktopCuaHelperRequestSchema.parse(c.request);
+      expect(req.method).toBe(c.method);
+
+      const res = DesktopCuaHelperResponseSchema.parse(c.response);
+      expect("result" in res && res.result !== undefined).toBe(true);
+
+      // Single-line NDJSON round-trip guarantee
+      const reqLine = JSON.stringify(req);
+      const resLine = JSON.stringify(res);
+      expect(reqLine.includes("\n")).toBe(false);
+      expect(resLine.includes("\n")).toBe(false);
+
+      switch (c.method) {
+        case "capabilities": {
+          DesktopCuaCapabilitiesParamsSchema.parse(req.params ?? {});
+          DesktopCuaCapabilitiesSchema.parse(c.response.result);
+          break;
+        }
+        case "apps": {
+          DesktopCuaAppsParamsSchema.parse(req.params ?? {});
+          DesktopCuaAppsResultSchema.parse(c.response.result);
+          break;
+        }
+        case "windows": {
+          DesktopCuaWindowsParamsSchema.parse(req.params ?? {});
+          DesktopCuaWindowsResultSchema.parse(c.response.result);
+          break;
+        }
+        case "snapshot": {
+          DesktopCuaSnapshotParamsSchema.parse(req.params);
+          const snap = DesktopCuaSnapshotResultSchema.parse(c.response.result);
+          if (c.name === "snapshot_with_password_redaction") {
+            expect(snap.redactedPasswordCount).toBe(1);
+            const pwdNode = snap.tree[0]?.children?.find((n) => n.isPassword === true);
+            expect(pwdNode).toBeDefined();
+            expect(pwdNode?.value).toBe(DESKTOP_CUA_PASSWORD_REDACTED);
+          }
+          if (c.name === "snapshot_delta_with_tree_diff") {
+            expect(snap.diff?.baseSnapshotId).toBe("snap_001");
+            expect(snap.diff?.added).toHaveLength(1);
+            expect(snap.diff?.removedRefs).toContain("@u3");
+            expect(snap.diff?.changed[0]?.ref).toBe("@u1");
+          }
+          break;
+        }
+        case "screenshot": {
+          DesktopCuaScreenshotParamsSchema.parse(req.params);
+          const shot = DesktopCuaScreenshotResultSchema.parse(c.response.result);
+          expect(shot.redactedRegionsCount).toBeGreaterThanOrEqual(1);
+          expect(Buffer.from(shot.base64, "base64").length).toBe(shot.byteSize);
+          break;
+        }
+        case "action": {
+          DesktopCuaActionParamsSchema.parse(req.params);
+          DesktopCuaActionResultSchema.parse(c.response.result);
+          break;
+        }
+        case "shutdown": {
+          expect(DesktopCuaShutdownResultSchema.parse(c.response.result).ok).toBe(true);
+          break;
+        }
+        default:
+          throw new Error(`Unexpected fixture method: ${c.method}`);
+      }
+    }
+
+    // Verify all required canonical happy-path fixture cases exist
+    for (const required of [
+      "capabilities_macos",
+      "capabilities_windows",
+      "apps",
+      "windows",
+      "snapshot_with_password_redaction",
+      "snapshot_delta_with_tree_diff",
+      "screenshot_annotated_redacted",
+      "action_click_ref",
+      "action_click_image_px",
+      "action_type_text",
+      "action_press_key",
+      "shutdown",
+    ]) {
+      expect(seenCaseNames.has(required)).toBe(true);
+    }
+
+    // Validate all required structured JSON-RPC error cases
+    const seenErrorCodes = new Set<string>();
+    for (const ec of raw.errorCases) {
+      DesktopCuaHelperRequestSchema.parse(ec.request);
+      const errRes = DesktopCuaHelperErrorResponseSchema.parse(ec.response);
+      DesktopCuaHelperResponseSchema.parse(ec.response);
+      const parsedCode = DesktopCuaErrorCodeSchema.parse(ec.errorCode);
+      expect(errRes.error.data?.errorCode).toBe(parsedCode);
+      expect(errRes.error.code).toBe(DESKTOP_CUA_JSONRPC_ERROR_CODES[parsedCode]);
+      seenErrorCodes.add(parsedCode);
+    }
+
+    for (const requiredErr of [
+      "DESKTOP_SESSION_LOCKED",
+      "ELEVATION_REQUIRED",
+      "STALE_ELEMENT_REF",
+      "APP_DENYLISTED",
+      "PASSWORD_FIELD_BLOCKED",
+    ]) {
+      expect(seenErrorCodes.has(requiredErr)).toBe(true);
+    }
   });
 });

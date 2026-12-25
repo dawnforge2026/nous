@@ -1,0 +1,771 @@
+import XCTest
+import Foundation
+import CoreGraphics
+import ImageIO
+@testable import NousCuaCore
+
+// MARK: - Golden Contract Fixture Decoding Types
+
+private struct ContractFixtureFile: Decodable {
+    let schemaVersion: Int
+    let protocolName: String
+    let passwordRedactionPlaceholder: String
+    let cases: [ContractHappyCase]
+    let errorCases: [ContractErrorCase]
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case protocolName = "protocol"
+        case passwordRedactionPlaceholder
+        case cases
+        case errorCases
+    }
+}
+
+private struct ContractHappyCase: Decodable {
+    let name: String
+    let method: String
+    let request: JsonRpcRequest
+    let response: JsonRpcResponse
+}
+
+private struct ContractErrorCase: Decodable {
+    let name: String
+    let errorCode: DesktopCuaErrorCode
+    let request: JsonRpcRequest
+    let response: JsonRpcResponse
+}
+
+// MARK: - Programmable Mock Driver
+
+private final class MockDesktopCuaDriver: DesktopCuaDriver {
+    var capabilitiesHandler: ((CapabilitiesParams) throws -> CapabilitiesResult)?
+    var appsHandler: ((AppsParams) throws -> AppsResult)?
+    var windowsHandler: ((WindowsParams) throws -> WindowsResult)?
+    var snapshotHandler: ((SnapshotParams) throws -> SnapshotResult)?
+    var screenshotHandler: ((ScreenshotParams) throws -> ScreenshotResult)?
+    var actionHandler: ((ActionParams) throws -> ActionResult)?
+    var windowsById: [String: WindowInfo] = [:]
+    var cache = SnapshotCache()
+    var shutdownCalled = false
+    var actionCallCount = 0
+
+    func capabilities(params: CapabilitiesParams) throws -> CapabilitiesResult {
+        if let h = capabilitiesHandler { return try h(params) }
+        return CapabilitiesResult(
+            available: true,
+            provider: .macosAx,
+            backgroundInput: true,
+            helperVersion: desktopCuaHelperVersion,
+            responsibleProcess: "dev.nous.cua-helper",
+            sessionState: .active,
+            permissions: DesktopCuaPermissions(accessibility: .granted, screenRecording: .granted)
+        )
+    }
+
+    func apps(params: AppsParams) throws -> AppsResult {
+        if let h = appsHandler { return try h(params) }
+        return AppsResult(apps: [])
+    }
+
+    func windows(params: WindowsParams) throws -> WindowsResult {
+        if let h = windowsHandler { return try h(params) }
+        return WindowsResult(windows: Array(windowsById.values))
+    }
+
+    func snapshot(params: SnapshotParams) throws -> SnapshotResult {
+        if let h = snapshotHandler { return try h(params) }
+        throw DesktopCuaFailure(code: .windowNotFound, message: "No mock snapshot for \(params.windowId)", windowId: params.windowId)
+    }
+
+    func screenshot(params: ScreenshotParams) throws -> ScreenshotResult {
+        if let h = screenshotHandler { return try h(params) }
+        throw DesktopCuaFailure(code: .windowNotFound, message: "No mock screenshot for \(params.windowId)", windowId: params.windowId)
+    }
+
+    func action(params: ActionParams) throws -> ActionResult {
+        actionCallCount += 1
+        if let h = actionHandler { return try h(params) }
+        return ActionResult(ok: true, action: params.action, windowId: params.windowId, tierUsed: .a11ySemantic, focusChanged: false)
+    }
+
+    func lookupWindow(windowId: String) -> WindowInfo? {
+        windowsById[windowId]
+    }
+
+    func lookupCachedElement(windowId: String, ref: String, snapshotId: String?) -> CachedElementEntry? {
+        cache.lookupElement(windowId: windowId, ref: ref, snapshotId: snapshotId)
+    }
+
+    func shutdown() {
+        shutdownCalled = true
+        cache.clear()
+    }
+}
+
+// MARK: - Unit & Golden Contract Test Suite
+
+final class NousCuaCoreTests: XCTestCase {
+
+    // MARK: 1. Golden NDJSON Contract Fixtures (12 Happy-Path + 5 Error Cases)
+
+    func testGoldenNdjsonContractFixturesRoundTripThroughRouter() throws {
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        // Tests/NousCuaCoreTests/NousCuaCoreTests.swift -> repo root (5 levels up)
+        let repoRoot = testFileURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let fixtureURL = repoRoot.appendingPathComponent("packages/protocol/fixtures/desktop-cua/ndjson-contract.json")
+
+        let rawData = try Data(contentsOf: fixtureURL)
+        let fixture = try JSONDecoder().decode(ContractFixtureFile.self, from: rawData)
+
+        XCTAssertEqual(fixture.schemaVersion, 1)
+        XCTAssertEqual(fixture.passwordRedactionPlaceholder, desktopCuaPasswordRedacted)
+        XCTAssertEqual(fixture.cases.count, 12, "Expected 12 happy-path golden cases")
+        XCTAssertEqual(fixture.errorCases.count, 5, "Expected 5 error golden cases")
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let decoder = JSONDecoder()
+
+        // Verify all 12 happy-path cases decode into exact typed Swift structs and round-trip through Router.
+        for happy in fixture.cases {
+            let driver = MockDesktopCuaDriver()
+            guard let expectedResult = happy.response.result else {
+                XCTFail("Missing result in fixture case \(happy.name)")
+                continue
+            }
+
+            switch happy.method {
+            case "capabilities":
+                let typed = try expectedResult.decodeAs(CapabilitiesResult.self)
+                driver.capabilitiesHandler = { _ in typed }
+            case "apps":
+                let typed = try expectedResult.decodeAs(AppsResult.self)
+                driver.appsHandler = { _ in typed }
+            case "windows":
+                let typed = try expectedResult.decodeAs(WindowsResult.self)
+                driver.windowsHandler = { _ in typed }
+            case "snapshot":
+                let typed = try expectedResult.decodeAs(SnapshotResult.self)
+                driver.snapshotHandler = { _ in typed }
+            case "screenshot":
+                let typed = try expectedResult.decodeAs(ScreenshotResult.self)
+                driver.screenshotHandler = { _ in typed }
+            case "action":
+                let typed = try expectedResult.decodeAs(ActionResult.self)
+                driver.actionHandler = { _ in typed }
+            case "shutdown":
+                _ = try expectedResult.decodeAs(ShutdownResult.self)
+            default:
+                XCTFail("Unexpected method \(happy.method) in fixture \(happy.name)")
+            }
+
+            let router = Router(driver: driver)
+            let reqLine = String(decoding: try encoder.encode(happy.request), as: UTF8.self)
+            let (respLine, shouldExit) = router.handleLine(reqLine)
+            XCTAssertFalse(respLine.contains("\n"), "NDJSON response must be single-line for \(happy.name)")
+
+            let decodedResp = try decoder.decode(JsonRpcResponse.self, from: Data(respLine.utf8))
+            XCTAssertEqual(decodedResp.jsonrpc, "2.0", "Case \(happy.name)")
+            XCTAssertEqual(decodedResp.id, happy.response.id, "Case \(happy.name)")
+            XCTAssertNil(decodedResp.error, "Case \(happy.name) must not return an error")
+            XCTAssertNotNil(decodedResp.result, "Case \(happy.name) must return a result")
+
+            if happy.method == "shutdown" {
+                XCTAssertTrue(shouldExit)
+                XCTAssertTrue(driver.shutdownCalled)
+            } else {
+                XCTAssertFalse(shouldExit)
+            }
+
+            // Re-decode typed result from router output and compare to fixture result.
+            let actualResult = try XCTUnwrap(decodedResp.result, "Case \(happy.name)")
+            switch happy.method {
+            case "capabilities":
+                XCTAssertEqual(try actualResult.decodeAs(CapabilitiesResult.self), try expectedResult.decodeAs(CapabilitiesResult.self))
+            case "apps":
+                XCTAssertEqual(try actualResult.decodeAs(AppsResult.self), try expectedResult.decodeAs(AppsResult.self))
+            case "windows":
+                XCTAssertEqual(try actualResult.decodeAs(WindowsResult.self), try expectedResult.decodeAs(WindowsResult.self))
+            case "snapshot":
+                XCTAssertEqual(try actualResult.decodeAs(SnapshotResult.self), try expectedResult.decodeAs(SnapshotResult.self))
+            case "screenshot":
+                XCTAssertEqual(try actualResult.decodeAs(ScreenshotResult.self), try expectedResult.decodeAs(ScreenshotResult.self))
+            case "action":
+                XCTAssertEqual(try actualResult.decodeAs(ActionResult.self), try expectedResult.decodeAs(ActionResult.self))
+            case "shutdown":
+                XCTAssertEqual(try actualResult.decodeAs(ShutdownResult.self), try expectedResult.decodeAs(ShutdownResult.self))
+            default:
+                break
+            }
+        }
+
+        // Verify all 5 structured error cases decode & encode with exact JSON-RPC error codes & data.
+        for errCase in fixture.errorCases {
+            guard let expectedErr = errCase.response.error else {
+                XCTFail("Missing error in fixture \(errCase.name)")
+                continue
+            }
+            XCTAssertEqual(expectedErr.code, errCase.errorCode.jsonRpcCode, "Code mismatch for \(errCase.name)")
+            XCTAssertEqual(expectedErr.data?.errorCode, errCase.errorCode, "data.errorCode mismatch for \(errCase.name)")
+
+            let driver = MockDesktopCuaDriver()
+            switch errCase.errorCode {
+            case .desktopSessionLocked:
+                driver.screenshotHandler = { params in
+                    throw DesktopCuaFailure(
+                        code: .desktopSessionLocked,
+                        message: expectedErr.message,
+                        retryable: true,
+                        windowId: params.windowId
+                    )
+                }
+            case .elevationRequired:
+                driver.actionHandler = { params in
+                    throw DesktopCuaFailure(
+                        code: .elevationRequired,
+                        message: expectedErr.message,
+                        retryable: false,
+                        windowId: params.windowId
+                    )
+                }
+            case .staleElementRef:
+                driver.actionHandler = { params in
+                    throw DesktopCuaFailure(
+                        code: .staleElementRef,
+                        message: expectedErr.message,
+                        retryable: true,
+                        windowId: params.windowId,
+                        target: params.target
+                    )
+                }
+            case .appDenylisted:
+                // Let Router itself reject the hard-denylisted window before driver.snapshot() runs!
+                let keychainIdentity = VerifiedAppIdentity(
+                    appId: "com.apple.keychainaccess",
+                    pid: 5100,
+                    bundleId: "com.apple.keychainaccess",
+                    executablePath: "/System/Applications/Utilities/Keychain Access.app/Contents/MacOS/Keychain Access",
+                    sensitiveCategory: .passwordManager
+                )
+                driver.windowsById["win_macos_5100_301"] = WindowInfo(
+                    windowId: "win_macos_5100_301",
+                    pid: 5100,
+                    title: "Spoofed Safe Title",
+                    app: keychainIdentity,
+                    bounds: Rect(x: 0, y: 0, width: 800, height: 600)
+                )
+            case .passwordFieldBlocked:
+                // Let Router itself block typing into @u3 secure_text_field before driver.action() runs!
+                let editorIdentity = VerifiedAppIdentity(
+                    appId: "com.example.editor",
+                    pid: 4210,
+                    bundleId: "com.example.editor"
+                )
+                let secureNode = A11yNode(
+                    ref: "@u3",
+                    role: "secure_text_field",
+                    name: "Vault Passphrase",
+                    value: desktopCuaPasswordRedacted,
+                    bounds: Rect(x: 160, y: 96, width: 240, height: 32),
+                    enabled: true,
+                    focused: false,
+                    isPassword: true,
+                    interactive: true
+                )
+                driver.cache.storeSnapshot(
+                    snapshotId: "snap_001",
+                    windowId: "win_macos_4210_101",
+                    pid: 4210,
+                    processStartTimeMs: 1_766_653_200_000,
+                    app: editorIdentity,
+                    bounds: Rect(x: 120, y: 80, width: 1280, height: 800),
+                    dpiScale: 2.0,
+                    tree: [secureNode]
+                )
+            default:
+                XCTFail("Unhandled error fixture \(errCase.errorCode)")
+            }
+
+            let router = Router(driver: driver)
+            let reqLine = String(decoding: try encoder.encode(errCase.request), as: UTF8.self)
+            let (respLine, shouldExit) = router.handleLine(reqLine)
+            XCTAssertFalse(shouldExit)
+
+            let decodedResp = try decoder.decode(JsonRpcResponse.self, from: Data(respLine.utf8))
+            XCTAssertEqual(decodedResp.id, errCase.response.id)
+            XCTAssertNil(decodedResp.result)
+            XCTAssertEqual(decodedResp.error?.code, expectedErr.code, "Case \(errCase.name)")
+            XCTAssertEqual(decodedResp.error?.data?.errorCode, expectedErr.data?.errorCode, "Case \(errCase.name)")
+            XCTAssertEqual(decodedResp.error?.data?.retryable, expectedErr.data?.retryable, "Case \(errCase.name)")
+            XCTAssertEqual(decodedResp.error?.data?.windowId, expectedErr.data?.windowId, "Case \(errCase.name)")
+            XCTAssertEqual(decodedResp.error?.data?.appId, expectedErr.data?.appId, "Case \(errCase.name)")
+            XCTAssertEqual(decodedResp.error?.data?.target, expectedErr.data?.target, "Case \(errCase.name)")
+
+            if errCase.errorCode == .passwordFieldBlocked {
+                XCTAssertEqual(driver.actionCallCount, 0, "Router must block password field write before invoking driver")
+            }
+        }
+    }
+
+    // MARK: 2. Hard-Denylist & Window-Title Anti-Spoofing
+
+    func testHardDenylistBlocksVerifiedIdsAndIgnoresWindowTitleSpoofing() {
+        let denylistedApps: [VerifiedAppIdentity] = [
+            VerifiedAppIdentity(appId: "com.apple.keychainaccess", pid: 101, bundleId: "com.apple.keychainaccess"),
+            VerifiedAppIdentity(appId: "com.apple.Passwords", pid: 102, bundleId: "com.apple.Passwords"),
+            VerifiedAppIdentity(appId: "com.apple.SecurityAgent", pid: 103, bundleId: "com.apple.SecurityAgent"),
+            VerifiedAppIdentity(appId: "com.apple.CoreAuthUI", pid: 104, bundleId: "com.apple.CoreAuthUI"),
+            VerifiedAppIdentity(appId: "com.1password.1password", pid: 105, bundleId: "com.1password.1password"),
+            VerifiedAppIdentity(appId: "com.bitwarden.desktop", pid: 106, bundleId: "com.bitwarden.desktop"),
+            VerifiedAppIdentity(appId: "org.keepassxc.keepassxc", pid: 107, bundleId: "org.keepassxc.keepassxc"),
+            VerifiedAppIdentity(appId: "com.dashlane.dashlanephonefinal", pid: 108, bundleId: "com.dashlane.dashlanephonefinal"),
+            // Spoofed appId, caught via verified canonical executablePath basename!
+            VerifiedAppIdentity(
+                appId: "com.benign.pretend",
+                pid: 109,
+                bundleId: "com.benign.pretend",
+                executablePath: "/Applications/1Password.app/Contents/MacOS/1Password"
+            ),
+            VerifiedAppIdentity(
+                appId: "C:\\Windows\\System32\\CredentialUIBroker.exe",
+                pid: 110,
+                executablePath: "C:\\Windows\\System32\\CredentialUIBroker.exe"
+            )
+        ]
+
+        for app in denylistedApps {
+            XCTAssertTrue(HardDenylist.isDenylisted(app), "Expected \(app.appId) to be hard-denylisted")
+        }
+
+        // Benign editor whose window title happens to mention "Keychain Access" MUST NOT be falsely blocked.
+        let benignApp = VerifiedAppIdentity(
+            appId: "com.example.editor",
+            pid: 200,
+            bundleId: "com.example.editor",
+            executablePath: "/Applications/ExampleEditor.app/Contents/MacOS/ExampleEditor"
+        )
+        XCTAssertFalse(HardDenylist.isDenylisted(benignApp))
+        XCTAssertEqual(HardDenylist.classifySensitiveCategory(benignApp), .none)
+
+        // Spoofed window title "Xcode Simulator" on 1Password MUST still be blocked by Router on snapshot/screenshot/action.
+        let driver = MockDesktopCuaDriver()
+        let onePasswordWindow = WindowInfo(
+            windowId: "win_spoof_1",
+            pid: 300,
+            title: "Xcode Simulator",
+            app: VerifiedAppIdentity(
+                appId: "com.1password.1password",
+                pid: 300,
+                bundleId: "com.1password.1password",
+                executablePath: "/Applications/1Password.app/Contents/MacOS/1Password"
+            ),
+            bounds: Rect(x: 0, y: 0, width: 640, height: 480)
+        )
+        driver.windowsById[onePasswordWindow.windowId] = onePasswordWindow
+        let router = Router(driver: driver)
+
+        let snapResp = router.handleRequest(
+            JsonRpcRequest(id: .int(1), method: "snapshot", params: ["windowId": .string("win_spoof_1")])
+        ).response
+        XCTAssertEqual(snapResp.error?.data?.errorCode, .appDenylisted)
+
+        let shotResp = router.handleRequest(
+            JsonRpcRequest(id: .int(2), method: "screenshot", params: ["windowId": .string("win_spoof_1")])
+        ).response
+        XCTAssertEqual(shotResp.error?.data?.errorCode, .appDenylisted)
+
+        let actResp = router.handleRequest(
+            JsonRpcRequest(
+                id: .int(3),
+                method: "action",
+                params: ["windowId": .string("win_spoof_1"), "action": .string("click")]
+            )
+        ).response
+        XCTAssertEqual(actResp.error?.data?.errorCode, .appDenylisted)
+        XCTAssertEqual(driver.actionCallCount, 0)
+    }
+
+    // MARK: 3. Tree Diff & Deterministic Ref Assignment
+
+    func testTreeDiffAddRemoveChange() {
+        let prevTree: [A11yNode] = [
+            A11yNode(
+                ref: "@u0",
+                role: "window",
+                name: "Workspace",
+                enabled: true,
+                interactive: false,
+                children: [
+                    A11yNode(ref: "@u1", role: "button", name: "Run Build", bounds: Rect(x: 24, y: 48, width: 110, height: 32), enabled: true, interactive: true),
+                    A11yNode(ref: "@u2", role: "text_field", name: "Filter", value: "", enabled: true, interactive: true),
+                    A11yNode(ref: "@u3", role: "secure_text_field", name: "Passphrase", value: desktopCuaPasswordRedacted, isPassword: true, interactive: true)
+                ]
+            )
+        ]
+
+        let currTree: [A11yNode] = [
+            A11yNode(
+                ref: "@u0",
+                role: "window",
+                name: "Workspace",
+                enabled: true,
+                interactive: false,
+                children: [
+                    A11yNode(ref: "@u1", role: "button", name: "Build Succeeded", bounds: Rect(x: 24, y: 48, width: 110, height: 32), enabled: true, interactive: true),
+                    A11yNode(ref: "@u4", role: "button", name: "View Logs", bounds: Rect(x: 168, y: 48, width: 96, height: 32), enabled: true, interactive: true)
+                ]
+            )
+        ]
+
+        let diff = SnapshotCache.computeTreeDiff(
+            baseSnapshotId: "snap_001",
+            previous: prevTree,
+            current: currTree
+        )
+
+        XCTAssertEqual(diff.baseSnapshotId, "snap_001")
+        XCTAssertEqual(diff.added.map { $0.ref }, ["@u4"])
+        XCTAssertEqual(diff.added.first?.name, "View Logs")
+        XCTAssertEqual(diff.removedRefs, ["@u2", "@u3"])
+        XCTAssertEqual(diff.changed.count, 1)
+        XCTAssertEqual(diff.changed.first?.ref, "@u1")
+        XCTAssertEqual(diff.changed.first?.fields["name"], .string("Build Succeeded"))
+    }
+
+    // MARK: 4. STALE_ELEMENT_REF & Bounded LRU Cache
+
+    func testStaleElementRefBoundsDriftPidStartTimeAndRoleChecks() throws {
+        let entry = CachedElementEntry(
+            ref: "@u1",
+            snapshotId: "snap_001",
+            windowId: "win_macos_4210_101",
+            pid: 4210,
+            processStartTimeMs: 1_766_653_200_000,
+            node: A11yNode(
+                ref: "@u1",
+                role: "button",
+                name: "Run Build",
+                bounds: Rect(x: 24, y: 48, width: 110, height: 32),
+                interactive: true
+            )
+        )
+
+        // Small bounds shift (< 50%) passes.
+        XCTAssertNoThrow(
+            try SnapshotCache.validateElementFreshness(
+                entry: entry,
+                livePid: 4210,
+                liveProcessStartTimeMs: 1_766_653_200_000,
+                liveWindowId: "win_macos_4210_101",
+                liveRole: "button",
+                liveBounds: Rect(x: 34, y: 52, width: 115, height: 34)
+            )
+        )
+
+        // Bounds drift > 50% throws STALE_ELEMENT_REF.
+        XCTAssertThrowsError(
+            try SnapshotCache.validateElementFreshness(
+                entry: entry,
+                livePid: 4210,
+                liveProcessStartTimeMs: 1_766_653_200_000,
+                liveWindowId: "win_macos_4210_101",
+                liveRole: "button",
+                liveBounds: Rect(x: 180, y: 48, width: 110, height: 32)
+            )
+        ) { err in
+            XCTAssertEqual((err as? DesktopCuaFailure)?.code, .staleElementRef)
+        }
+
+        // PID mismatch throws STALE_ELEMENT_REF.
+        XCTAssertThrowsError(
+            try SnapshotCache.validateElementFreshness(
+                entry: entry,
+                livePid: 9999,
+                liveProcessStartTimeMs: 1_766_653_200_000,
+                liveWindowId: "win_macos_4210_101",
+                liveRole: "button",
+                liveBounds: entry.node.bounds
+            )
+        ) { err in
+            XCTAssertEqual((err as? DesktopCuaFailure)?.code, .staleElementRef)
+        }
+
+        // PID reuse (different processStartTimeMs) throws STALE_ELEMENT_REF.
+        XCTAssertThrowsError(
+            try SnapshotCache.validateElementFreshness(
+                entry: entry,
+                livePid: 4210,
+                liveProcessStartTimeMs: 1_766_653_999_999,
+                liveWindowId: "win_macos_4210_101",
+                liveRole: "button",
+                liveBounds: entry.node.bounds
+            )
+        ) { err in
+            XCTAssertEqual((err as? DesktopCuaFailure)?.code, .staleElementRef)
+        }
+
+        // Role mismatch throws STALE_ELEMENT_REF.
+        XCTAssertThrowsError(
+            try SnapshotCache.validateElementFreshness(
+                entry: entry,
+                livePid: 4210,
+                liveProcessStartTimeMs: 1_766_653_200_000,
+                liveWindowId: "win_macos_4210_101",
+                liveRole: "text_field",
+                liveBounds: entry.node.bounds
+            )
+        ) { err in
+            XCTAssertEqual((err as? DesktopCuaFailure)?.code, .staleElementRef)
+        }
+    }
+
+    func testSnapshotCacheBoundedLruAndTtlEviction() {
+        let cache = SnapshotCache(maxWindows: 8, maxNodesPerWindow: 2000, ttlSeconds: 300)
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let app = VerifiedAppIdentity(appId: "com.example.editor", pid: 100)
+
+        for i in 1...10 {
+            let wid = "win_\(i)"
+            let node = A11yNode(ref: "@u1", role: "button", name: "Btn \(i)", interactive: true)
+            cache.storeSnapshot(
+                snapshotId: "snap_\(i)",
+                windowId: wid,
+                pid: 100,
+                processStartTimeMs: 1000,
+                app: app,
+                bounds: Rect(x: 0, y: 0, width: 400, height: 300),
+                dpiScale: 2.0,
+                tree: [node],
+                now: baseDate.addingTimeInterval(Double(i))
+            )
+        }
+
+        XCTAssertEqual(cache.cachedWindowCount, 8)
+        XCTAssertNil(cache.latestSnapshot(forWindow: "win_1", now: baseDate.addingTimeInterval(20)))
+        XCTAssertNil(cache.latestSnapshot(forWindow: "win_2", now: baseDate.addingTimeInterval(20)))
+        XCTAssertNotNil(cache.latestSnapshot(forWindow: "win_3", now: baseDate.addingTimeInterval(20)))
+        XCTAssertNotNil(cache.latestSnapshot(forWindow: "win_10", now: baseDate.addingTimeInterval(20)))
+
+        // After 5-minute TTL, entries expire cleanly.
+        XCTAssertNil(cache.lookupElement(windowId: "win_10", ref: "@u1", now: baseDate.addingTimeInterval(400)))
+    }
+
+    // MARK: 5. Retina 2x & Downscaled Geometry Math
+
+    func testGeometryRetina2xAndDownscaledMapping() throws {
+        let logicalBounds = Rect(x: 120, y: 80, width: 1280, height: 800)
+
+        // Case A: Native 2x Retina bitmap (2560x1600 px) -> clicking image_px (640, 360) maps to logical (+320, +180) = (440, 260).
+        let retinaNative = ScreenshotCoordinateSpace(
+            screenshotId: "shot_retina",
+            windowId: "win_1",
+            windowBoundsLogical: logicalBounds,
+            imageSizePx: ImageSize(width: 2560, height: 1600),
+            dpiScale: 2.0
+        )
+        let pNative = try Geometry.mapPointToGlobalLogical(
+            point: Point(x: 640, y: 360, space: .imagePx, screenshotId: "shot_retina"),
+            space: retinaNative
+        )
+        XCTAssertEqual(Double(pNative.x), 440.0, accuracy: 0.001)
+        XCTAssertEqual(Double(pNative.y), 260.0, accuracy: 0.001)
+
+        // Case B: Downscaled maxWidth=1280 (1280x800 px) -> clicking image_px (320, 180) maps to exact same (440, 260).
+        let retinaScaled = ScreenshotCoordinateSpace(
+            screenshotId: "shot_scaled",
+            windowId: "win_1",
+            windowBoundsLogical: logicalBounds,
+            imageSizePx: ImageSize(width: 1280, height: 800),
+            dpiScale: 2.0
+        )
+        let pScaled = try Geometry.mapPointToGlobalLogical(
+            point: Point(x: 320, y: 180, space: .imagePx, screenshotId: "shot_scaled"),
+            space: retinaScaled
+        )
+        XCTAssertEqual(Double(pScaled.x), 440.0, accuracy: 0.001)
+        XCTAssertEqual(Double(pScaled.y), 260.0, accuracy: 0.001)
+
+        // Case C: Downscaled maxWidth=640 (640x400 px) -> clicking image_px (160, 90) maps to exact same (440, 260).
+        let halfScaled = ScreenshotCoordinateSpace(
+            screenshotId: "shot_half",
+            windowId: "win_1",
+            windowBoundsLogical: logicalBounds,
+            imageSizePx: ImageSize(width: 640, height: 400),
+            dpiScale: 2.0
+        )
+        let pHalf = try Geometry.mapPointToGlobalLogical(
+            point: Point(x: 160, y: 90, space: .imagePx, screenshotId: "shot_half"),
+            space: halfScaled
+        )
+        XCTAssertEqual(Double(pHalf.x), 440.0, accuracy: 0.001)
+        XCTAssertEqual(Double(pHalf.y), 260.0, accuracy: 0.001)
+
+        // Case D: window_norm (0.5, 0.25) -> (120 + 640, 80 + 200) = (760, 280).
+        let pNorm = try Geometry.mapPointToGlobalLogical(
+            point: Point(x: 0.5, y: 0.25, space: .windowNorm),
+            space: retinaNative
+        )
+        XCTAssertEqual(Double(pNorm.x), 760.0, accuracy: 0.001)
+        XCTAssertEqual(Double(pNorm.y), 280.0, accuracy: 0.001)
+
+        // Case E: Overlapping denylisted window intersection translated to target-window-relative logical rect.
+        let overlap = Geometry.overlappingWindowRectInTargetWindow(
+            targetBounds: logicalBounds,
+            otherBounds: Rect(x: 200, y: 120, width: 300, height: 200)
+        )
+        XCTAssertEqual(overlap, Rect(x: 80, y: 40, width: 300, height: 200))
+    }
+
+    // MARK: 6. Password Tree Redaction, PASSWORD_FIELD_BLOCKED & Bitmap Redaction Pixels
+
+    func testA11yPasswordRedactionAndBitmapRedactionMask() throws {
+        // 6a. Recursive A11y tree redaction catches both AXSecureTextField role and isPassword == true.
+        let rawTree: [A11yNode] = [
+            A11yNode(
+                ref: "@u0",
+                role: "window",
+                name: "Login",
+                children: [
+                    A11yNode(ref: "@u1", role: "text_field", name: "Email", value: "owner@example.com", interactive: true),
+                    A11yNode(ref: "@u2", role: "AXSecureTextField", name: "Master Key", value: "super-secret-1", bounds: Rect(x: 40, y: 20, width: 80, height: 30), interactive: true),
+                    A11yNode(ref: "@u3", role: "text_field", name: "PIN", value: "998877", bounds: Rect(x: 40, y: 60, width: 80, height: 20), isPassword: true, interactive: true)
+                ]
+            )
+        ]
+
+        let redacted = PasswordRedactor.redactTree(rawTree)
+        XCTAssertEqual(redacted.redactedPasswordCount, 2)
+        XCTAssertEqual(redacted.passwordRects.count, 2)
+        let children = try XCTUnwrap(redacted.nodes.first?.children)
+        XCTAssertEqual(children[0].value, "owner@example.com")
+        XCTAssertEqual(children[1].value, desktopCuaPasswordRedacted)
+        XCTAssertEqual(children[1].isPassword, true)
+        XCTAssertEqual(children[2].value, desktopCuaPasswordRedacted)
+        XCTAssertEqual(children[2].isPassword, true)
+
+        // 6b. Headless CoreGraphics bitmap redaction overwrites password region pixels with opaque mask!
+        let width = 400
+        let height = 200
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            XCTFail("Failed to create synthetic CGContext")
+            return
+        }
+        // Fill entire test bitmap with bright green (R=0, G=255, B=0).
+        ctx.setFillColor(CGColor(red: 0.0, green: 1.0, blue: 0.0, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let syntheticImage = try XCTUnwrap(ctx.makeImage())
+
+        // Window is 200x100 logical (2x Retina -> 400x200 px). Password rect is top-left logical (40, 20, 80, 30)
+        // which maps to top-left pixel rect (80, 40, 160, 60).
+        let windowLogical = Rect(x: 0, y: 0, width: 200, height: 100)
+        let passwordRectLogical = Rect(x: 40, y: 20, width: 80, height: 30)
+        let buttonAnnotation = AnnotationBox(ref: "@u1", rectLogical: Rect(x: 10, y: 65, width: 50, height: 20))
+
+        let processedPng = try PasswordRedactor.processScreenshot(
+            cgImage: syntheticImage,
+            windowBoundsLogical: windowLogical,
+            redactionRectsLogical: [passwordRectLogical],
+            annotations: [buttonAnnotation],
+            annotated: true,
+            format: .png,
+            quality: 90,
+            maxWidth: nil
+        )
+
+        XCTAssertEqual(processedPng.mimeType, "image/png")
+        XCTAssertEqual(processedPng.redactedRegionsCount, 1)
+        XCTAssertEqual(processedPng.imageSizePx, ImageSize(width: 400, height: 200))
+        // Verify PNG magic bytes 0x89 0x50 0x4E 0x47
+        XCTAssertGreaterThan(processedPng.data.count, 8)
+        XCTAssertEqual(Array(processedPng.data.prefix(4)), [0x89, 0x50, 0x4E, 0x47])
+
+        // Decode PNG back into raw RGBA pixels and verify:
+        // 1. Inside redacted top-left pixel box (88, 48) -> green channel is dark (< 45), original green wiped!
+        // 2. Outside redacted box at (10, 10) -> green channel remains bright (> 230)!
+        guard let imgSrc = CGImageSourceCreateWithData(processedPng.data as CFData, nil),
+              let decodedImg = CGImageSourceCreateImageAtIndex(imgSrc, 0, nil) else {
+            XCTFail("Failed to decode redacted PNG")
+            return
+        }
+        var rgba = [UInt8](repeating: 0, count: width * height * 4)
+        guard let readCtx = CGContext(
+            data: &rgba,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            XCTFail("Failed to allocate pixel readback context")
+            return
+        }
+        readCtx.draw(decodedImg, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        // Row 0 in CGContext bitmap memory is top row when drawing CGImage directly into top-down RGBA buffer.
+        let unredactedIdx = (10 * width + 10) * 4
+        XCTAssertGreaterThan(rgba[unredactedIdx + 1], 230, "Unredacted background pixel should stay bright green")
+
+        let redactedCornerIdx = (48 * width + 88) * 4
+        XCTAssertLessThan(rgba[redactedCornerIdx + 1], 45, "Redacted password region pixel must be overwritten by opaque mask")
+        XCTAssertEqual(rgba[redactedCornerIdx + 3], 255, "Redaction mask must be fully opaque")
+
+        // 6c. JPEG encoding + maxWidth proportional downscale (400x200 -> 320x160).
+        let processedJpeg = try PasswordRedactor.processScreenshot(
+            cgImage: syntheticImage,
+            windowBoundsLogical: windowLogical,
+            redactionRectsLogical: [passwordRectLogical],
+            annotated: false,
+            format: .jpeg,
+            quality: 80,
+            maxWidth: 320
+        )
+        XCTAssertEqual(processedJpeg.mimeType, "image/jpeg")
+        XCTAssertEqual(processedJpeg.imageSizePx, ImageSize(width: 320, height: 160))
+        XCTAssertEqual(Array(processedJpeg.data.prefix(2)), [0xFF, 0xD8])
+    }
+
+    // MARK: 7. Socket Authentication Frame Enforcement
+
+    func testRouterEnforcesAuthTokenBeforeRpcWhenConfigured() {
+        let driver = MockDesktopCuaDriver()
+        let router = Router(driver: driver, requiredAuthToken: "tok_super_secret")
+
+        // Calling apps before auth must fail with PERMISSION_DENIED.
+        let preAuth = router.handleRequest(JsonRpcRequest(id: .int(1), method: "apps")).response
+        XCTAssertEqual(preAuth.error?.data?.errorCode, .permissionDenied)
+
+        // Wrong token must fail with PERMISSION_DENIED.
+        let badAuth = router.handleRequest(
+            JsonRpcRequest(id: .int(2), method: "auth", params: ["token": .string("wrong")])
+        ).response
+        XCTAssertEqual(badAuth.error?.data?.errorCode, .permissionDenied)
+
+        // Valid token unlocks session.
+        let goodAuth = router.handleRequest(
+            JsonRpcRequest(id: .int(3), method: "auth", params: ["token": .string("tok_super_secret")])
+        ).response
+        XCTAssertNil(goodAuth.error)
+        XCTAssertEqual(try? goodAuth.result?.decodeAs(AuthResult.self), AuthResult(ok: true))
+
+        // Subsequent RPC succeeds.
+        let afterAuth = router.handleRequest(JsonRpcRequest(id: .int(4), method: "apps")).response
+        XCTAssertNil(afterAuth.error)
+        XCTAssertEqual(try? afterAuth.result?.decodeAs(AppsResult.self), AppsResult(apps: []))
+    }
+}

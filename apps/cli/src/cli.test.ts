@@ -3,7 +3,11 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BrowserActionNameSchema, BrowserTakeoverStatusSchema } from "@nous/protocol";
+import {
+  BrowserActionNameSchema,
+  BrowserTakeoverStatusSchema,
+  DesktopCuaActionNameSchema,
+} from "@nous/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildCli, startAllInOneRuntime, startHubRuntime } from "./index.js";
 import {
@@ -59,6 +63,7 @@ describe("@nous/cli", () => {
       "worktree",
       "pty",
       "browser",
+      "computer",
     ]) {
       expect(names).toContain(expected);
     }
@@ -66,6 +71,7 @@ describe("@nous/cli", () => {
     expect(CLI_SKILLS_MANUAL).toContain(`v${CLI_VERSION}`);
     expect(CLI_SKILLS_MANUAL).toContain("nous skills install");
     expect(CLI_SKILLS_MANUAL).toContain("nous browser lease");
+    expect(CLI_SKILLS_MANUAL).toContain("nous computer capabilities");
     expect(CLI_SKILLS_MANUAL).toContain("nous pty list|run|read|write|kill");
     expect(CLI_SKILLS_MANUAL).toContain("nous worktree create|list|remove");
     expect(CLI_SKILLS_MANUAL).toContain("nous timemachine checkpoints|diff|rollback");
@@ -81,6 +87,7 @@ describe("@nous/cli", () => {
     expect(nousSkill?.scope).toBe("external_cli");
     expect(nousSkill?.references).toEqual([
       "references/browser.md",
+      "references/computer.md",
       "references/ops.md",
       "references/pty.md",
       "references/timemachine.md",
@@ -89,9 +96,12 @@ describe("@nous/cli", () => {
     const core = readBundledSkill("nous");
     expect(core?.markdown).toContain("nous session send");
     expect(core?.markdown).toContain("references/browser.md");
+    expect(core?.markdown).toContain("references/computer.md");
 
     const browserRef = readBundledSkill("nous/browser");
     expect(browserRef?.markdown).toContain("nous browser lease");
+    const computerRef = readBundledSkill("nous/computer");
+    expect(computerRef?.markdown).toContain("nous computer capabilities");
 
     const scratch = join(tmpdir(), `nous-skill-install-${Date.now()}`);
     const fakeHome = join(scratch, "home");
@@ -108,6 +118,7 @@ describe("@nous/cli", () => {
     expect(installed.skills).toEqual(["nous"]);
     expect(existsSync(join(fakeHome, ".claude", "skills", "nous", "SKILL.md"))).toBe(true);
     expect(existsSync(join(fakeHome, ".claude", "skills", "nous", "references", "browser.md"))).toBe(true);
+    expect(existsSync(join(fakeHome, ".claude", "skills", "nous", "references", "computer.md"))).toBe(true);
     expect(existsSync(join(fakeHome, ".codex", "skills", "nous", "references", "pty.md"))).toBe(true);
     expect(existsSync(join(fakeHome, ".gemini", "antigravity", "skills", "nous", "references", "timemachine.md"))).toBe(true);
     expect(existsSync(join(fakeHome, ".cursor", "skills", "nous", "references", "ops.md"))).toBe(true);
@@ -2757,8 +2768,980 @@ describe("@nous/cli", () => {
     const rootSkill = readBundledSkill("nous");
     expect(rootSkill?.markdown.split(/\r?\n/).length).toBeLessThanOrEqual(45);
   });
+
+  it("v0.7.4 Part D: routes all 6 nous computer subcommands with strict Zod validation, --json output, and node auto-selection", async () => {
+    const requests: Array<{ method: string; url: string; body: unknown }> = [];
+    const stubNodes: Array<{
+      id: string;
+      status: string;
+      capabilities: { desktopCua?: { available: boolean; provider: string } };
+    }> = [
+      {
+        id: "node-cua-auto",
+        status: "online",
+        capabilities: { desktopCua: { available: true, provider: "macos-ax" } },
+      },
+    ];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const rawBody = Buffer.concat(chunks).toString("utf-8");
+        const parsedBody = rawBody.length > 0 ? JSON.parse(rawBody) : undefined;
+        requests.push({
+          method: req.method ?? "GET",
+          url: req.url ?? "/",
+          body: parsedBody,
+        });
+        res.writeHead(200, { "content-type": "application/json" });
+        if (req.url === "/api/v1/nodes") {
+          res.end(JSON.stringify({ nodes: stubNodes }));
+          return;
+        }
+        res.end(JSON.stringify({ ok: true, method: req.method, url: req.url, received: parsedBody }));
+      });
+    });
+    await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", () => resolveListen()));
+    const address = server.address() as AddressInfo;
+    const stubHubUrl = `http://127.0.0.1:${address.port}`;
+
+    const runCliAgainstStub = async <T = Record<string, unknown>>(args: string[]): Promise<T> => {
+      const captured: string[] = [];
+      const spy = vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+        captured.push(String(msg ?? ""));
+      });
+      try {
+        await buildCli().parseAsync([
+          "node",
+          "nous",
+          "--hub",
+          stubHubUrl,
+          "--token",
+          "test-token",
+          ...args,
+          "--json",
+        ]);
+      } finally {
+        spy.mockRestore();
+      }
+      return JSON.parse(captured.join("\n")) as T;
+    };
+
+    const prevNodeEnv = process.env.NOUS_NODE_ID;
+    delete process.env.NOUS_NODE_ID;
+
+    try {
+      // 1. `computer capabilities` (explicit --node and auto-selected --node)
+      requests.length = 0;
+      const capRes = await runCliAgainstStub(["computer", "capabilities", "--node", "node-mac"]);
+      expect(capRes.ok).toBe(true);
+      expect(requests).toEqual([
+        { method: "GET", url: "/api/v1/nodes/node-mac/computer/capabilities", body: undefined },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub(["computer", "capabilities"]);
+      expect(requests).toEqual([
+        { method: "GET", url: "/api/v1/nodes", body: undefined },
+        { method: "GET", url: "/api/v1/nodes/node-cua-auto/computer/capabilities", body: undefined },
+      ]);
+
+      // 2. `computer apps`
+      requests.length = 0;
+      await runCliAgainstStub(["computer", "apps", "--node", "node-mac"]);
+      expect(requests).toEqual([
+        { method: "GET", url: "/api/v1/nodes/node-mac/computer/apps", body: undefined },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub(["computer", "apps"]);
+      expect(requests).toEqual([
+        { method: "GET", url: "/api/v1/nodes", body: undefined },
+        { method: "GET", url: "/api/v1/nodes/node-cua-auto/computer/apps", body: undefined },
+      ]);
+
+      // 3. `computer windows` (default, --app, --no-minimized, combined, and blank --app rejection)
+      requests.length = 0;
+      await runCliAgainstStub(["computer", "windows", "--node", "node-mac"]);
+      expect(requests).toEqual([
+        { method: "GET", url: "/api/v1/nodes/node-mac/computer/windows", body: undefined },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "windows",
+        "--node",
+        "node-mac",
+        "--app",
+        "com.apple.iphonesimulator",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "GET",
+          url: "/api/v1/nodes/node-mac/computer/windows?appId=com.apple.iphonesimulator",
+          body: undefined,
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub(["computer", "windows", "--node", "node-mac", "--no-minimized"]);
+      expect(requests).toEqual([
+        {
+          method: "GET",
+          url: "/api/v1/nodes/node-mac/computer/windows?includeMinimized=false",
+          body: undefined,
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "windows",
+        "--app",
+        "com.apple.iphonesimulator",
+        "--no-minimized",
+      ]);
+      expect(requests).toEqual([
+        { method: "GET", url: "/api/v1/nodes", body: undefined },
+        {
+          method: "GET",
+          url: "/api/v1/nodes/node-cua-auto/computer/windows?appId=com.apple.iphonesimulator&includeMinimized=false",
+          body: undefined,
+        },
+      ]);
+
+      requests.length = 0;
+      await expect(
+        runCliAgainstStub(["computer", "windows", "--node", "node-mac", "--app", "   "]),
+      ).rejects.toThrow(/Invalid computer windows options/);
+      expect(requests).toHaveLength(0);
+
+      // 4. `computer snapshot` (defaults, full flags, and Zod/bounds validation)
+      requests.length = 0;
+      await runCliAgainstStub(["computer", "snapshot", "--window", "win_101", "--node", "node-mac"]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-mac/computer/snapshot",
+          body: {
+            windowId: "win_101",
+            maxDepth: 6,
+            interactiveOnly: true,
+            delta: false,
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "snapshot",
+        "--window",
+        "win_101",
+        "--max-depth",
+        "10",
+        "--all-nodes",
+        "--delta",
+        "--base-snapshot",
+        "snap_001",
+      ]);
+      expect(requests).toEqual([
+        { method: "GET", url: "/api/v1/nodes", body: undefined },
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-cua-auto/computer/snapshot",
+          body: {
+            windowId: "win_101",
+            maxDepth: 10,
+            interactiveOnly: false,
+            delta: true,
+            baseSnapshotId: "snap_001",
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await expect(
+        runCliAgainstStub(["computer", "snapshot", "--window", "win_101", "--max-depth", "0"]),
+      ).rejects.toThrow(/Invalid --max-depth/);
+      await expect(
+        runCliAgainstStub(["computer", "snapshot", "--window", "win_101", "--max-depth", "20"]),
+      ).rejects.toThrow(/Invalid --max-depth/);
+      await expect(
+        runCliAgainstStub(["computer", "snapshot", "--window", "   "]),
+      ).rejects.toThrow(/Invalid computer snapshot options/);
+      expect(requests).toHaveLength(0);
+
+      // 5. `computer screenshot` (defaults, full flags, and Zod/bounds validation)
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "screenshot",
+        "--window",
+        "win_101",
+        "--node",
+        "node-mac",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-mac/computer/screenshot",
+          body: {
+            windowId: "win_101",
+            annotated: false,
+            format: "jpeg",
+            quality: 82,
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "screenshot",
+        "--window",
+        "win_101",
+        "--annotated",
+        "--format",
+        "png",
+        "--quality",
+        "90",
+        "--max-width",
+        "1440",
+      ]);
+      expect(requests).toEqual([
+        { method: "GET", url: "/api/v1/nodes", body: undefined },
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-cua-auto/computer/screenshot",
+          body: {
+            windowId: "win_101",
+            annotated: true,
+            format: "png",
+            quality: 90,
+            maxWidth: 1440,
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await expect(
+        runCliAgainstStub(["computer", "screenshot", "--window", "win_101", "--format", "webp"]),
+      ).rejects.toThrow(/Invalid computer screenshot options/);
+      await expect(
+        runCliAgainstStub(["computer", "screenshot", "--window", "win_101", "--quality", "20"]),
+      ).rejects.toThrow(/Invalid --quality/);
+      await expect(
+        runCliAgainstStub(["computer", "screenshot", "--window", "win_101", "--max-width", "100"]),
+      ).rejects.toThrow(/Invalid --max-width/);
+      expect(requests).toHaveLength(0);
+
+      // 6. `computer action` (all 10 actions + point spaces + bounds + keys + focusPolicy)
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "action",
+        "--node",
+        "node-mac",
+        "--action",
+        "click",
+        "--window",
+        "win_101",
+        "--target",
+        "@u1",
+        "--snapshot",
+        "snap_001",
+        "--focus-policy",
+        "background_only",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-mac/computer/action",
+          body: {
+            action: "click",
+            windowId: "win_101",
+            target: "@u1",
+            snapshotId: "snap_001",
+            focusPolicy: "background_only",
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "action",
+        "--node",
+        "node-mac",
+        "--action",
+        "double_click",
+        "--window",
+        "win_101",
+        "--point-x",
+        "320",
+        "--point-y",
+        "180",
+        "--point-space",
+        "image_px",
+        "--screenshot",
+        "shot_001",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-mac/computer/action",
+          body: {
+            action: "double_click",
+            windowId: "win_101",
+            point: { x: 320, y: 180, space: "image_px", screenshotId: "shot_001" },
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "action",
+        "--node",
+        "node-mac",
+        "--action",
+        "right_click",
+        "--window",
+        "win_101",
+        "--point-x",
+        "0.5",
+        "--point-y",
+        "0.25",
+        "--point-space",
+        "window_norm",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-mac/computer/action",
+          body: {
+            action: "right_click",
+            windowId: "win_101",
+            point: { x: 0.5, y: 0.25, space: "window_norm" },
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "action",
+        "--node",
+        "node-mac",
+        "--action",
+        "set_value",
+        "--window",
+        "win_101",
+        "--target",
+        "@u2",
+        "--text",
+        "",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-mac/computer/action",
+          body: {
+            action: "set_value",
+            windowId: "win_101",
+            target: "@u2",
+            text: "",
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "action",
+        "--node",
+        "node-mac",
+        "--action",
+        "type_text",
+        "--window",
+        "win_101",
+        "--target",
+        "@u2",
+        "--text",
+        "hello 世界 ",
+        "--focus-policy",
+        "allow_focus",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-mac/computer/action",
+          body: {
+            action: "type_text",
+            windowId: "win_101",
+            target: "@u2",
+            text: "hello 世界 ",
+            focusPolicy: "allow_focus",
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "action",
+        "--node",
+        "node-mac",
+        "--action",
+        "press_key",
+        "--window",
+        "win_101",
+        "--keys",
+        "Meta,Shift,p",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-mac/computer/action",
+          body: {
+            action: "press_key",
+            windowId: "win_101",
+            keys: ["Meta", "Shift", "p"],
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "action",
+        "--node",
+        "node-mac",
+        "--action",
+        "scroll",
+        "--window",
+        "win_101",
+        "--target",
+        "@u5",
+        "--direction",
+        "down",
+        "--amount",
+        "600",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-mac/computer/action",
+          body: {
+            action: "scroll",
+            windowId: "win_101",
+            target: "@u5",
+            direction: "down",
+            amount: 600,
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "action",
+        "--node",
+        "node-mac",
+        "--action",
+        "focus",
+        "--window",
+        "win_101",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-mac/computer/action",
+          body: { action: "focus", windowId: "win_101" },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "action",
+        "--node",
+        "node-mac",
+        "--action",
+        "move_resize",
+        "--window",
+        "win_101",
+        "--bounds=-50,80,1280,800",
+      ]);
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-mac/computer/action",
+          body: {
+            action: "move_resize",
+            windowId: "win_101",
+            bounds: { x: -50, y: 80, width: 1280, height: 800 },
+          },
+        },
+      ]);
+
+      requests.length = 0;
+      await runCliAgainstStub([
+        "computer",
+        "action",
+        "--action",
+        "launch_app",
+        "--app",
+        "com.apple.iphonesimulator",
+      ]);
+      expect(requests).toEqual([
+        { method: "GET", url: "/api/v1/nodes", body: undefined },
+        {
+          method: "POST",
+          url: "/api/v1/nodes/node-cua-auto/computer/action",
+          body: { action: "launch_app", appId: "com.apple.iphonesimulator" },
+        },
+      ]);
+
+      // 7. Strict local Zod & option pre-validation rejects malformed action flags with 0 network calls
+      requests.length = 0;
+      await expect(
+        runCliAgainstStub(["computer", "action", "--action", "bogus", "--window", "win_101"]),
+      ).rejects.toThrow(/Invalid computer action options/);
+      await expect(
+        runCliAgainstStub(["computer", "action", "--action", "click", "--target", "@u1"]),
+      ).rejects.toThrow(/--window <windowId> is required/);
+      await expect(
+        runCliAgainstStub(["computer", "action", "--action", "launch_app"]),
+      ).rejects.toThrow(/--app <appId> is required/);
+      await expect(
+        runCliAgainstStub([
+          "computer",
+          "action",
+          "--action",
+          "click",
+          "--window",
+          "win_101",
+          "--point-x",
+          "10",
+        ]),
+      ).rejects.toThrow(/--point-x, --point-y, and --point-space must all be provided together/);
+      await expect(
+        runCliAgainstStub([
+          "computer",
+          "action",
+          "--action",
+          "click",
+          "--window",
+          "win_101",
+          "--point-x",
+          "10",
+          "--point-y",
+          "20",
+          "--point-space",
+          "screen_px",
+        ]),
+      ).rejects.toThrow(/Invalid computer action options/);
+      await expect(
+        runCliAgainstStub([
+          "computer",
+          "action",
+          "--action",
+          "click",
+          "--window",
+          "win_101",
+          "--point-x",
+          "abc",
+          "--point-y",
+          "20",
+          "--point-space",
+          "image_px",
+        ]),
+      ).rejects.toThrow(/Invalid --point-x/);
+      await expect(
+        runCliAgainstStub([
+          "computer",
+          "action",
+          "--action",
+          "move_resize",
+          "--window",
+          "win_101",
+          "--bounds",
+          "1,2,3",
+        ]),
+      ).rejects.toThrow(/Invalid --bounds/);
+      await expect(
+        runCliAgainstStub([
+          "computer",
+          "action",
+          "--action",
+          "move_resize",
+          "--window",
+          "win_101",
+          "--bounds",
+          "0,0,-10,100",
+        ]),
+      ).rejects.toThrow(/width and height must be non-negative/);
+      await expect(
+        runCliAgainstStub([
+          "computer",
+          "action",
+          "--action",
+          "press_key",
+          "--window",
+          "win_101",
+          "--keys",
+          " , ",
+        ]),
+      ).rejects.toThrow(/Invalid --keys/);
+      await expect(
+        runCliAgainstStub([
+          "computer",
+          "action",
+          "--action",
+          "press_key",
+          "--window",
+          "win_101",
+          "--keys",
+          "a,b,c,d,e,f,g,h,i",
+        ]),
+      ).rejects.toThrow(/Invalid computer action options/);
+      await expect(
+        runCliAgainstStub([
+          "computer",
+          "action",
+          "--action",
+          "scroll",
+          "--window",
+          "win_101",
+          "--direction",
+          "diagonal",
+        ]),
+      ).rejects.toThrow(/Invalid computer action options/);
+      await expect(
+        runCliAgainstStub([
+          "computer",
+          "action",
+          "--action",
+          "scroll",
+          "--window",
+          "win_101",
+          "--direction",
+          "down",
+          "--amount",
+          "0",
+        ]),
+      ).rejects.toThrow(/Invalid --amount/);
+      await expect(
+        runCliAgainstStub([
+          "computer",
+          "action",
+          "--action",
+          "type_text",
+          "--window",
+          "win_101",
+        ]),
+      ).rejects.toThrow(/--text <text> is required/);
+      await expect(
+        runCliAgainstStub([
+          "computer",
+          "action",
+          "--action",
+          "focus",
+          "--window",
+          "win_101",
+          "--focus-policy",
+          "force",
+        ]),
+      ).rejects.toThrow(/Invalid computer action options/);
+      expect(requests).toHaveLength(0);
+
+      // 8. Multi-node disambiguation prefers the single node with desktopCua.available === true
+      stubNodes.push({
+        id: "node-linux-no-cua",
+        status: "online",
+        capabilities: { desktopCua: { available: false, provider: "none" } },
+      });
+      requests.length = 0;
+      await runCliAgainstStub(["computer", "capabilities"]);
+      expect(requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+        "GET /api/v1/nodes",
+        "GET /api/v1/nodes/node-cua-auto/computer/capabilities",
+      ]);
+
+      stubNodes[1]!.capabilities.desktopCua = { available: true, provider: "windows-uia" };
+      requests.length = 0;
+      await expect(runCliAgainstStub(["computer", "capabilities"])).rejects.toThrow(
+        /Multiple online nodes available.*Pass --node/,
+      );
+    } finally {
+      if (prevNodeEnv !== undefined) process.env.NOUS_NODE_ID = prevNodeEnv;
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    }
+  });
+
+  it("v0.7.4 Part D: wires profile.node.desktopCua (disabled by default) and profileRootDir into NodeAgent runtime and validates dual-profile desktopCua isolation", async () => {
+    const baseDir = join(tmpdir(), `nous-cli-v074-cua-${Date.now()}`);
+    dirs.push(baseDir);
+
+    const work = initProfile({ profile: "work", baseDir });
+    const home = initProfile({ profile: "home", baseDir });
+    expect(work.profile.node.desktopCua).toBeUndefined();
+
+    const creds = loadCredentialsEnvFile(work.profile.paths.credentialsFile);
+
+    // 1. Default profile leaves desktopCua disabled (`DESKTOP_CUA_DISABLED`)
+    const aioDefault = await startAllInOneRuntime({
+      profile: "work",
+      profilesRoot: baseDir,
+      port: 0,
+      lookupExecutable: () => null,
+    });
+    try {
+      expect(aioDefault.agent.desktopCua.getPolicy().enabled).toBe(false);
+      expect(aioDefault.agent.desktopCua.getProfileRootDir()).toBe(work.profile.paths.rootDir);
+      const nodesRes = await fetch(`${aioDefault.info.baseUrl}/api/v1/nodes`, {
+        headers: { authorization: `Bearer ${creds.NOUS_API_TOKEN}` },
+      });
+      expect(nodesRes.status).toBe(200);
+      const nodesJson = (await nodesRes.json()) as {
+        nodes: Array<{
+          id: string;
+          capabilities: {
+            desktopCua?: { available: boolean; unavailableReason?: string };
+          };
+        }>;
+      };
+      expect(nodesJson.nodes[0]?.capabilities.desktopCua?.available).toBe(false);
+      expect(nodesJson.nodes[0]?.capabilities.desktopCua?.unavailableReason).toBe(
+        "DESKTOP_CUA_DISABLED",
+      );
+    } finally {
+      await aioDefault.stop();
+    }
+
+    // 2. Enabling profile.node.desktopCua in profile.json wires policy + profileRootDir into NodeAgent
+    const workProfilePath = join(work.profile.paths.rootDir, "profile.json");
+    const homeProfilePath = join(home.profile.paths.rootDir, "profile.json");
+    writeFileSync(
+      workProfilePath,
+      JSON.stringify(
+        {
+          ...work.profile,
+          node: {
+            ...work.profile.node,
+            desktopCua: {
+              enabled: true,
+              mode: "allowlist_only",
+              allowlistApps: [{ appId: "com.example.work-simulator", allowWrite: true }],
+              allowUnlistedApps: false,
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+
+    const aioEnabled = await startAllInOneRuntime({
+      profile: "work",
+      profilesRoot: baseDir,
+      port: 0,
+      lookupExecutable: () => null,
+      desktopCuaHelperPath: null,
+    });
+    try {
+      expect(aioEnabled.agent.desktopCua.getPolicy().enabled).toBe(true);
+      expect(aioEnabled.agent.desktopCua.getPolicy().mode).toBe("allowlist_only");
+      expect(aioEnabled.agent.desktopCua.getPolicy().allowlistApps).toEqual([
+        { appId: "com.example.work-simulator", allowWrite: true },
+      ]);
+      expect(aioEnabled.agent.desktopCua.getProfileRootDir()).toBe(work.profile.paths.rootDir);
+      const nodesRes = await fetch(`${aioEnabled.info.baseUrl}/api/v1/nodes`, {
+        headers: { authorization: `Bearer ${creds.NOUS_API_TOKEN}` },
+      });
+      expect(nodesRes.status).toBe(200);
+      const nodesJson = (await nodesRes.json()) as {
+        nodes: Array<{
+          id: string;
+          capabilities: {
+            desktopCua?: { available: boolean; unavailableReason?: string };
+          };
+        }>;
+      };
+      // Enabled policy passes the disabled gate and probes helper availability cleanly
+      expect(nodesJson.nodes[0]?.capabilities.desktopCua?.unavailableReason).not.toBe(
+        "DESKTOP_CUA_DISABLED",
+      );
+    } finally {
+      await aioEnabled.stop();
+    }
+
+    // 3. Dual-profile isolation rejects overlapping desktopCua allowlists and accepts strictly disjoint allowlists
+    writeFileSync(
+      homeProfilePath,
+      JSON.stringify(
+        {
+          ...home.profile,
+          node: {
+            ...home.profile.node,
+            desktopCua: {
+              enabled: true,
+              mode: "allowlist_only",
+              allowlistApps: [{ appId: "com.example.work-simulator", allowWrite: false }],
+              allowUnlistedApps: false,
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+    const overlappingReport = validateProfilesIsolation(["work", "home"], baseDir);
+    expect(overlappingReport.isolated).toBe(false);
+    expect(overlappingReport.violations.join("\n")).toContain("overlapping node.desktopCua.allowlistApps");
+
+    writeFileSync(
+      homeProfilePath,
+      JSON.stringify(
+        {
+          ...home.profile,
+          node: {
+            ...home.profile.node,
+            desktopCua: {
+              enabled: true,
+              mode: "allowlist_only",
+              allowlistApps: [{ appId: "com.example.home-music", allowWrite: false }],
+              allowUnlistedApps: false,
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf-8",
+    );
+    const disjointReport = validateProfilesIsolation(["work", "home"], baseDir);
+    expect(disjointReport.isolated).toBe(true);
+    expect(disjointReport.violations).toEqual([]);
+  }, 20_000);
+
+  it("v0.7.4 Part D: keeps schema computer.* RPCs, CLI_SKILLS_MANUAL, slim SKILL.md, and references/computer.md auto-discovery in parity", async () => {
+    // 1. `nous schema` registers `computer` command & all 7 `computer.*` RPC methods
+    const schemaLines: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+      schemaLines.push(String(msg ?? ""));
+    });
+    try {
+      await buildCli().parseAsync(["node", "nous", "schema"]);
+    } finally {
+      logSpy.mockRestore();
+    }
+    const schemaJson = JSON.parse(schemaLines.join("\n")) as {
+      commands: string[];
+      rpcMethods: string[];
+    };
+    expect(schemaJson.commands).toContain("computer");
+    for (const rpc of [
+      "computer.capabilities",
+      "computer.apps",
+      "computer.windows",
+      "computer.preflight",
+      "computer.snapshot",
+      "computer.screenshot",
+      "computer.action",
+    ]) {
+      expect(schemaJson.rpcMethods).toContain(rpc);
+    }
+
+    // 2. `CLI_SKILLS_MANUAL` documents all 11 `nous_computer_*` MCP tools & all 6 CLI commands
+    const expectedMcpTools = [
+      "nous_computer_capabilities",
+      "nous_computer_apps",
+      "nous_computer_windows",
+      "nous_computer_snapshot",
+      "nous_computer_screenshot",
+      "nous_computer_click",
+      "nous_computer_type_text",
+      "nous_computer_press_key",
+      "nous_computer_scroll",
+      "nous_computer_focus",
+      "nous_computer_move_resize",
+    ];
+    for (const tool of expectedMcpTools) {
+      expect(CLI_SKILLS_MANUAL).toContain(tool);
+    }
+    for (const expected of [
+      "nous/computer",
+      "nous computer capabilities",
+      "nous computer apps",
+      "nous computer windows",
+      "nous computer snapshot",
+      "nous computer screenshot",
+      "nous computer action",
+      "ArtifactRef",
+      "INSECURE_TRANSPORT_BLOCKED",
+      "APP_DENYLISTED",
+      "PASSWORD_FIELD_BLOCKED",
+    ]) {
+      expect(CLI_SKILLS_MANUAL).toContain(expected);
+    }
+    for (const actionName of DesktopCuaActionNameSchema.options) {
+      expect(CLI_SKILLS_MANUAL).toContain(actionName);
+    }
+
+    // 3. `skills/nous/references/computer.md` auto-discovered via skill-installer & covers full contract
+    const nousSkill = listBundledSkills().find((s) => s.name === "nous");
+    expect(nousSkill?.references).toContain("references/computer.md");
+
+    const computerRef = readBundledSkill("nous/computer");
+    const computerRefByPath = readBundledSkill("nous/references/computer.md");
+    expect(computerRef?.markdown).toBeTruthy();
+    expect(computerRefByPath?.markdown).toBe(computerRef?.markdown);
+
+    for (const tool of expectedMcpTools) {
+      expect(computerRef?.markdown).toContain(tool);
+    }
+    for (const expected of [
+      "node.desktopCua.enabled",
+      "DESKTOP_CUA_DISABLED",
+      "L0",
+      "allowlistApps",
+      "approvalScopeKey",
+      "denyAllowSession",
+      "APP_DENYLISTED",
+      "[REDACTED_PASSWORD]",
+      "PASSWORD_FIELD_BLOCKED",
+      "ArtifactRef",
+      "900_000",
+      "INSECURE_TRANSPORT_BLOCKED",
+      "nous computer capabilities",
+      "nous computer apps",
+      "nous computer windows",
+      "nous computer snapshot",
+      "nous computer screenshot",
+      "nous computer action",
+      "NousCuaHelper.app",
+      "LSUIElement=true",
+      "DESKTOP_SESSION_LOCKED",
+      "InteractiveToken",
+      "PerMonitorV2",
+      "ELEVATION_REQUIRED",
+      "WINDOWS_SESSION_0_UNSUPPORTED",
+    ]) {
+      expect(computerRef?.markdown).toContain(expected);
+    }
+    for (const actionName of DesktopCuaActionNameSchema.options) {
+      expect(computerRef?.markdown).toContain(`\`${actionName}\``);
+    }
+
+    // 4. `skills/nous/SKILL.md` stays slim (~50 tokens frontmatter + minimal body <= 45 lines)
+    const rootSkill = readBundledSkill("nous");
+    expect(rootSkill?.markdown).toContain("references/computer.md");
+    expect(rootSkill?.markdown.split(/\r?\n/).length).toBeLessThanOrEqual(45);
+  });
 });
-
-
-
-

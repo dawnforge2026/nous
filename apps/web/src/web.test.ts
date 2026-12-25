@@ -1704,6 +1704,7 @@ describe("@nous/web cockpit utilities", () => {
     expect(Object.keys(OBSERVATORY_CATEGORY_META).sort()).toEqual([
       "approval_wait",
       "browser",
+      "computer",
       "delegate",
       "file_edit",
       "file_read",
@@ -1711,6 +1712,34 @@ describe("@nous/web cockpit utilities", () => {
       "other",
       "shell",
     ]);
+    expect(OBSERVATORY_CATEGORY_META.computer).toEqual({
+      code: "computer",
+      label: "桌面操控",
+    });
+
+    // Desktop CUA (Part D) UI fallback classification maps nous_computer_* / desktop_cua_* / computer.* -> "computer"
+    const cuaSnapshot = describeToolCall("nous_computer_snapshot", { windowId: "win-101" });
+    expect(cuaSnapshot.category).toBe("computer");
+    expect(cuaSnapshot.label).toContain("桌面操控");
+    expect(cuaSnapshot.detail).toBe("win-101");
+
+    const cuaMcpAction = describeToolCall("mcp__nous__nous_computer_action", {
+      Arguments: JSON.stringify({ action: "click", ref: "@u3" }),
+    });
+    expect(cuaMcpAction.category).toBe("computer");
+    expect(cuaMcpAction.detail).toBe("click");
+
+    const cuaRpc = describeToolCall("computer.screenshot", { windowId: "win-42" });
+    expect(cuaRpc.category).toBe("computer");
+
+    const cuaAlias = describeToolCall("desktop_cua_action", { action: "type_text" });
+    expect(cuaAlias.category).toBe("computer");
+
+    // File reads mentioning nous_computer in filename must still classify as "read"
+    const cuaFileRead = describeToolCall("Read nous_computer_policy.json", {
+      path: "/workspace/nous_computer_policy.json",
+    });
+    expect(cuaFileRead.category).toBe("read");
 
     const runs = [
       {

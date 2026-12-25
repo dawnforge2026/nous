@@ -771,6 +771,7 @@ export type ToolCategory =
   | "mcp"
   | "delegate"
   | "browser"
+  | "computer"
   | "other";
 
 export type ObservatoryLatencyCategory = ToolCategory | "approval_wait";

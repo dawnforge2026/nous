@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
+import { DesktopCuaPolicySchema, normalizeDesktopCuaAppId } from "./desktop-cua.js";
 import { McpServerConfigSchema } from "./knowledge.js";
 import { AcpPermissionPolicySchema } from "./policy.js";
 
@@ -105,6 +106,8 @@ export const NousProfileConfigSchema = z.object({
     /** Optional machine-local static MCP servers merged into ACP turns on this Node. */
     mcpServers: z.array(McpServerConfigSchema).default([]),
     providers: z.array(ProfileProviderConfigSchema).default([]),
+    /** Optional Native Desktop CUA policy (disabled by default; strictly isolated across co-resident profiles). */
+    desktopCua: DesktopCuaPolicySchema.optional(),
   }),
   paths: NousProfilePathsSchema,
   channels: z.object({
@@ -302,6 +305,68 @@ export function assertProfilesPhysicallyIsolated(
         }
         if (pathsOverlap(b.paths.rootDir, a.paths[k])) {
           violations.push(`${pair} ${a.profile}.paths.${k} overlaps ${b.profile}.paths.rootDir`);
+        }
+      }
+    }
+  }
+
+  // Dual-instance shared desktop isolation (AGENTS.md §4.8):
+  // If >= 2 co-resident profiles enable native Desktop CUA on the same OS desktop session,
+  // every enabled profile must lock down to `allowlist_only` with `allowUnlistedApps: false`
+  // and a non-empty allowlist, and normalized `allowlistApps` sets must be strictly mutually disjoint.
+  const desktopCuaEnabled = profiles.filter((p) => p.node.desktopCua?.enabled === true);
+  if (desktopCuaEnabled.length >= 2) {
+    const normalizedAllowlists: Array<Set<string>> = [];
+    for (const prof of desktopCuaEnabled) {
+      const policy = prof.node.desktopCua!;
+      if (policy.allowUnlistedApps === true) {
+        violations.push(
+          `[${prof.profile}] node.desktopCua.allowUnlistedApps must be false when multiple co-resident profiles enable desktopCua`,
+        );
+      }
+      if (policy.mode !== "allowlist_only") {
+        violations.push(
+          `[${prof.profile}] node.desktopCua.mode must be "allowlist_only" (got "${policy.mode}") when multiple co-resident profiles enable desktopCua`,
+        );
+      }
+
+      const normalizedSet = new Set<string>();
+      for (const rule of policy.allowlistApps) {
+        const norm = normalizeDesktopCuaAppId(rule.appId);
+        if (!norm) continue;
+        if (norm.includes("*")) {
+          violations.push(
+            `[${prof.profile}] node.desktopCua.allowlistApps must not contain wildcard "${rule.appId}" when multiple co-resident profiles enable desktopCua`,
+          );
+          continue;
+        }
+        normalizedSet.add(norm);
+      }
+
+      if (normalizedSet.size === 0) {
+        violations.push(
+          `[${prof.profile}] node.desktopCua.allowlistApps must be non-empty when multiple co-resident profiles enable desktopCua`,
+        );
+      }
+      normalizedAllowlists.push(normalizedSet);
+    }
+
+    for (let i = 0; i < desktopCuaEnabled.length; i++) {
+      for (let j = i + 1; j < desktopCuaEnabled.length; j++) {
+        const a = desktopCuaEnabled[i]!;
+        const b = desktopCuaEnabled[j]!;
+        const setA = normalizedAllowlists[i]!;
+        const setB = normalizedAllowlists[j]!;
+        const overlapping: string[] = [];
+        for (const appId of setA) {
+          if (setB.has(appId)) {
+            overlapping.push(appId);
+          }
+        }
+        if (overlapping.length > 0) {
+          violations.push(
+            `[${a.profile} <-> ${b.profile}] overlapping node.desktopCua.allowlistApps: ${overlapping.sort().join(", ")}`,
+          );
         }
       }
     }

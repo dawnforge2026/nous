@@ -26,6 +26,15 @@ import {
   NodeDoctorSyncParamsSchema,
 } from "./browser.js";
 import { CanonicalTurnEventSchema } from "./events.js";
+import {
+  DesktopCuaActionParamsSchema,
+  DesktopCuaAppsParamsSchema,
+  DesktopCuaCapabilitiesParamsSchema,
+  DesktopCuaPreflightParamsSchema,
+  DesktopCuaScreenshotParamsSchema,
+  DesktopCuaSnapshotParamsSchema,
+  DesktopCuaWindowsParamsSchema,
+} from "./desktop-cua.js";
 import { McpServerConfigSchema } from "./knowledge.js";
 import {
   AcpPermissionPolicySchema,
@@ -366,6 +375,13 @@ export const RpcMethodSchemas = {
   "browser.stream_ack": BrowserStreamAckSchema,
   "browser.stream_input": BrowserStreamInputRpcSchema,
   "browser.stream_event": BrowserStreamEventRpcSchema,
+  "computer.capabilities": DesktopCuaCapabilitiesParamsSchema,
+  "computer.apps": DesktopCuaAppsParamsSchema,
+  "computer.windows": DesktopCuaWindowsParamsSchema,
+  "computer.preflight": DesktopCuaPreflightParamsSchema,
+  "computer.snapshot": DesktopCuaSnapshotParamsSchema,
+  "computer.screenshot": DesktopCuaScreenshotParamsSchema,
+  "computer.action": DesktopCuaActionParamsSchema,
 } as const;
 
 export type RpcMethodName = keyof typeof RpcMethodSchemas;

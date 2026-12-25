@@ -22,6 +22,8 @@ import {
   BrowserBridge,
   currentArch,
   currentPlatform,
+  DesktopCuaBridge,
+  DesktopCuaError,
   detectOsSandboxKind,
   findExecutableOnPath,
   getDefaultPtyCwd,
@@ -33,6 +35,7 @@ import {
   redactBrowserText,
   syncManifestDependencies,
   type BrowserBridgeOptions,
+  type DesktopCuaPolicyInput,
 } from "@nous/node-runtimes";
 import {
   ApprovalResolutionSchema,
@@ -51,6 +54,14 @@ import {
   BrowserStreamInputRpcSchema,
   BrowserStreamStartParamsSchema,
   BrowserStreamStopParamsSchema,
+  DESKTOP_CUA_JSONRPC_ERROR_CODES,
+  DesktopCuaActionParamsSchema,
+  DesktopCuaAppsParamsSchema,
+  DesktopCuaCapabilitiesParamsSchema,
+  DesktopCuaPreflightParamsSchema,
+  DesktopCuaScreenshotParamsSchema,
+  DesktopCuaSnapshotParamsSchema,
+  DesktopCuaWindowsParamsSchema,
   GitDiscoverReposParamsSchema,
   HostExecParamsSchema,
   NodeDoctorSyncParamsSchema,
@@ -119,6 +130,14 @@ export interface NodeAgentOptions {
   providers?: AcpServerLaunchConfig[];
   browserBridge?: BrowserBridge;
   browserOptions?: BrowserBridgeOptions;
+  /** Optional local Desktop CUA policy (defaults to `{ enabled: false }`). */
+  desktopCuaPolicy?: DesktopCuaPolicyInput;
+  /** Optional pre-configured DesktopCuaBridge instance (overrides policy/helperPath/profileRootDir). */
+  desktopCuaBridge?: DesktopCuaBridge;
+  /** Optional explicit path to the native Desktop CUA helper binary (pass `null` to disable auto-discovery). */
+  desktopCuaHelperPath?: string | null;
+  /** Optional profile root directory for isolated per-profile Desktop CUA helper socket/state paths. */
+  profileRootDir?: string;
   herdrRuntime?: HerdrPtyRuntime;
   capabilitiesOverride?: Partial<NodeCapabilities>;
   heartbeatIntervalMs?: number;
@@ -247,6 +266,55 @@ function sanitizeBrowserRpcError(err: unknown, sensitiveText?: string): string {
   return redactBrowserText(withoutSecret);
 }
 
+function sanitizeDesktopCuaErrorDetails(
+  details: Record<string, unknown>,
+  sensitiveText?: string,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(details)) {
+    if (key === "text" && sensitiveText !== undefined) {
+      out[key] = "[REDACTED]";
+      continue;
+    }
+    if (typeof val === "string") {
+      out[key] = sanitizeBrowserRpcError(val, sensitiveText);
+    } else if (val && typeof val === "object" && !Array.isArray(val)) {
+      out[key] = sanitizeDesktopCuaErrorDetails(val as Record<string, unknown>, sensitiveText);
+    } else {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function formatDesktopCuaRpcError(
+  err: unknown,
+  sensitiveText?: string,
+): { code: number; message: string; data?: Record<string, unknown> } {
+  if (err instanceof DesktopCuaError) {
+    const strippedPrefix = err.message.startsWith(`${err.code}:`)
+      ? err.message.slice(err.code.length + 1).trim()
+      : err.message;
+    const safeDetail = sanitizeBrowserRpcError(strippedPrefix || err.code, sensitiveText);
+    const safeDetails = err.details
+      ? sanitizeDesktopCuaErrorDetails(err.details, sensitiveText)
+      : undefined;
+    return {
+      code: DESKTOP_CUA_JSONRPC_ERROR_CODES[err.code] ?? -32000,
+      message: `[${err.code}] ${safeDetail}`,
+      data: {
+        ...(safeDetails ?? {}),
+        errorCode: err.code,
+        ...(err.retryable !== undefined ? { retryable: err.retryable } : {}),
+      },
+    };
+  }
+  return {
+    code: -32000,
+    message: sanitizeBrowserRpcError(err, sensitiveText),
+  };
+}
+
 /**
  * Lightweight Node Agent daemon:
  * - Opens outbound reverse WS connection to Hub (zero inbound ports required).
@@ -254,11 +322,13 @@ function sanitizeBrowserRpcError(err: unknown, sensitiveText?: string): string {
  * - Maintains bidirectional WS `ping/pong` liveness and keeps event loop ref'd across reconnects.
  * - Enforces `allowedRoots` (realpath-canonicalized) on every filesystem/exec/worktree/PTY RPC.
  * - Executes ACP turns (with Hub MCP exemption + permission-level-aware L0/L1/L2 approval), `host.exec`,
- *   isolated-index Git checkpoints, `herdr-core` PTY management, and `agent-browser` tab leases + real-ack stream proxy.
+ *   isolated-index Git checkpoints, `herdr-core` PTY management, `agent-browser` tab leases + real-ack
+ *   stream proxy, and opt-in Native Desktop CUA (`computer.*`) via persistent `DesktopCuaBridge`.
  */
 export class NodeAgent {
   public readonly identity: NodeIdentity;
   public readonly browser: BrowserBridge;
+  public readonly desktopCua: DesktopCuaBridge;
   private readonly browserProfilesDir: string;
   private readonly browserExtraBinDirs: string[];
   private readonly browserExplicitlyConfigured: boolean;
@@ -328,6 +398,13 @@ export class NodeAgent {
     this.reconnectBaseDelayMs = opts.reconnectBaseDelayMs ?? 200;
     this.approvalTimeoutMs = Math.max(50, opts.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS);
     this.browser = opts.browserBridge ?? new BrowserBridge(opts.browserOptions);
+    this.desktopCua =
+      opts.desktopCuaBridge ??
+      new DesktopCuaBridge({
+        policy: opts.desktopCuaPolicy,
+        helperPath: opts.desktopCuaHelperPath,
+        profileRootDir: opts.profileRootDir,
+      });
     this.browserProfilesDir = resolveBridgeProfilesDir(this.browser, opts.browserOptions);
     this.browserExtraBinDirs = [...(opts.browserOptions?.extraBinDirs ?? [])];
     this.browserExplicitlyConfigured = Boolean(
@@ -456,6 +533,7 @@ export class NodeAgent {
     this.rejectPendingApprovals();
     this.fencedGenerations.clear();
     await this.browser.dispose().catch(() => undefined);
+    await this.desktopCua.dispose().catch(() => undefined);
     await this.interactivePty.dispose().catch(() => undefined);
     if (this.ws) {
       const closing = this.ws;
@@ -586,9 +664,22 @@ export class NodeAgent {
   }
 
   private async buildLiveCapabilities(): Promise<NodeCapabilities> {
-    const probe = await probeBrowserCapabilities({
-      ...(this.browserExtraBinDirs.length > 0 ? { extraBinDirs: this.browserExtraBinDirs } : {}),
-    }).catch(() => null);
+    const [probe, desktopCuaCaps] = await Promise.all([
+      probeBrowserCapabilities({
+        ...(this.browserExtraBinDirs.length > 0 ? { extraBinDirs: this.browserExtraBinDirs } : {}),
+      }).catch(() => null),
+      this.desktopCua.capabilities().catch(() => ({
+        available: false,
+        provider:
+          process.platform === "darwin"
+            ? ("macos-ax" as const)
+            : process.platform === "win32"
+              ? ("windows-uia" as const)
+              : ("none" as const),
+        backgroundInput: false,
+        unavailableReason: "HELPER_UNAVAILABLE" as const,
+      })),
+    ]);
     const agentBrowserAvailable = this.browserExplicitlyConfigured
       ? this.browser.isAvailable
       : Boolean(probe?.agentBrowser || this.browser.isAvailable);
@@ -602,6 +693,7 @@ export class NodeAgent {
         : {}),
       osSandbox: detectOsSandboxKind(),
       cow: process.platform === "darwin" ? "apfs" : "none",
+      desktopCua: desktopCuaCaps,
       ...this.capabilitiesOverride,
     };
     this.latestCapabilities = capabilities;
@@ -758,9 +850,19 @@ export class NodeAgent {
         ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
       }
     };
-    const replyErr = (message: string) => {
+    const replyErr = (message: string, code = -32000, data?: Record<string, unknown>) => {
       if (id !== undefined && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message } }));
+        ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code,
+              message,
+              ...(data ? { data } : {}),
+            },
+          }),
+        );
       }
     };
 
@@ -1652,6 +1754,108 @@ export class NodeAgent {
             } else {
               replyErr(sanitizeBrowserRpcError(err));
             }
+          }
+          return;
+        }
+
+        // ---------- Native Desktop CUA (computer.*) RPCs ----------
+
+        case "computer.capabilities": {
+          try {
+            const parsed = DesktopCuaCapabilitiesParamsSchema.parse(params ?? {});
+            const result = await this.desktopCua.capabilities(parsed);
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatDesktopCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "computer.apps": {
+          try {
+            const parsed = DesktopCuaAppsParamsSchema.parse(params ?? {});
+            const result = await this.desktopCua.apps(parsed);
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatDesktopCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "computer.windows": {
+          try {
+            const parsed = DesktopCuaWindowsParamsSchema.parse(params ?? {});
+            const result = await this.desktopCua.windows(parsed);
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatDesktopCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "computer.preflight": {
+          try {
+            const parsed = DesktopCuaPreflightParamsSchema.parse(params);
+            const result = await this.desktopCua.preflight(parsed);
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatDesktopCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "computer.snapshot": {
+          try {
+            const parsed = DesktopCuaSnapshotParamsSchema.parse(params);
+            const result = await this.desktopCua.snapshot(parsed);
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatDesktopCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "computer.screenshot": {
+          try {
+            const parsed = DesktopCuaScreenshotParamsSchema.parse(params);
+            const result = await this.desktopCua.screenshot(parsed);
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatDesktopCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "computer.action": {
+          // NEVER log or echo params.text (AGENTS.md §4.5)
+          const rawSensitiveText =
+            params &&
+            typeof params === "object" &&
+            typeof (params as { text?: unknown }).text === "string"
+              ? (params as { text: string }).text
+              : undefined;
+          try {
+            const parsed = DesktopCuaActionParamsSchema.parse(params);
+            const sensitiveText =
+              parsed.action === "type_text" || parsed.action === "set_value"
+                ? (parsed.text ?? rawSensitiveText)
+                : undefined;
+            try {
+              const result = await this.desktopCua.action(parsed);
+              replyOk(result);
+            } catch (err) {
+              const formatted = formatDesktopCuaRpcError(err, sensitiveText);
+              replyErr(formatted.message, formatted.code, formatted.data);
+            }
+          } catch (err) {
+            const formatted = formatDesktopCuaRpcError(err, rawSensitiveText);
+            replyErr(formatted.message, formatted.code, formatted.data);
           }
           return;
         }

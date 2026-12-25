@@ -1,0 +1,685 @@
+{
+  "schemaVersion": 1,
+  "protocol": "nous-desktop-cua-ndjson-rpc-2.0",
+  "passwordRedactionPlaceholder": "[REDACTED_PASSWORD]",
+  "cases": [
+    {
+      "name": "capabilities_macos",
+      "method": "capabilities",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "capabilities",
+        "params": {}
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "available": true,
+          "provider": "macos-ax",
+          "backgroundInput": true,
+          "helperVersion": "0.7.4",
+          "responsibleProcess": "dev.nous.cua-helper",
+          "sessionState": "active",
+          "permissions": {
+            "accessibility": "granted",
+            "screenRecording": "granted"
+          }
+        }
+      }
+    },
+    {
+      "name": "capabilities_windows",
+      "method": "capabilities",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "capabilities",
+        "params": {
+          "refresh": true
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+          "available": true,
+          "provider": "windows-uia",
+          "backgroundInput": true,
+          "helperVersion": "0.7.4",
+          "responsibleProcess": "nous-cua-win.exe",
+          "sessionState": "active",
+          "permissions": {
+            "accessibility": "granted",
+            "screenRecording": "granted"
+          }
+        }
+      }
+    },
+    {
+      "name": "apps",
+      "method": "apps",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "apps",
+        "params": {}
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+          "apps": [
+            {
+              "app": {
+                "appId": "com.example.editor",
+                "pid": 4210,
+                "processStartTimeMs": 1766653200000,
+                "bundleId": "com.example.editor",
+                "executablePath": "/Applications/ExampleEditor.app/Contents/MacOS/ExampleEditor",
+                "signingTeamId": "TEAM123456",
+                "codeSignValid": true,
+                "elevated": false,
+                "sensitiveCategory": "none"
+              },
+              "name": "Example Editor",
+              "active": true,
+              "windowCount": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "windows",
+      "method": "windows",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "windows",
+        "params": {
+          "appId": "com.example.editor",
+          "includeMinimized": true
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "result": {
+          "windows": [
+            {
+              "windowId": "win_macos_4210_101",
+              "pid": 4210,
+              "processStartTimeMs": 1766653200000,
+              "title": "Workspace - Example Editor",
+              "app": {
+                "appId": "com.example.editor",
+                "pid": 4210,
+                "processStartTimeMs": 1766653200000,
+                "bundleId": "com.example.editor",
+                "executablePath": "/Applications/ExampleEditor.app/Contents/MacOS/ExampleEditor",
+                "signingTeamId": "TEAM123456",
+                "codeSignValid": true,
+                "elevated": false,
+                "sensitiveCategory": "none"
+              },
+              "bounds": {
+                "x": 120,
+                "y": 80,
+                "width": 1280,
+                "height": 800
+              },
+              "dpiScale": 2,
+              "minimized": false,
+              "focused": false,
+              "elevated": false
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "snapshot_with_password_redaction",
+      "method": "snapshot",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "snapshot",
+        "params": {
+          "windowId": "win_macos_4210_101",
+          "maxDepth": 6,
+          "interactiveOnly": true,
+          "delta": false
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": {
+          "snapshotId": "snap_001",
+          "windowId": "win_macos_4210_101",
+          "app": {
+            "appId": "com.example.editor",
+            "pid": 4210,
+            "processStartTimeMs": 1766653200000,
+            "bundleId": "com.example.editor",
+            "executablePath": "/Applications/ExampleEditor.app/Contents/MacOS/ExampleEditor",
+            "codeSignValid": true,
+            "elevated": false,
+            "sensitiveCategory": "none"
+          },
+          "bounds": {
+            "x": 120,
+            "y": 80,
+            "width": 1280,
+            "height": 800
+          },
+          "dpiScale": 2,
+          "tree": [
+            {
+              "ref": "@u0",
+              "role": "window",
+              "name": "Workspace - Example Editor",
+              "bounds": {
+                "x": 0,
+                "y": 0,
+                "width": 1280,
+                "height": 800
+              },
+              "enabled": true,
+              "interactive": false,
+              "children": [
+                {
+                  "ref": "@u1",
+                  "role": "button",
+                  "name": "Run Build",
+                  "bounds": {
+                    "x": 24,
+                    "y": 48,
+                    "width": 110,
+                    "height": 32
+                  },
+                  "enabled": true,
+                  "focused": false,
+                  "interactive": true
+                },
+                {
+                  "ref": "@u2",
+                  "role": "text_field",
+                  "name": "Filter",
+                  "value": "",
+                  "bounds": {
+                    "x": 160,
+                    "y": 48,
+                    "width": 240,
+                    "height": 32
+                  },
+                  "enabled": true,
+                  "focused": false,
+                  "isPassword": false,
+                  "interactive": true
+                },
+                {
+                  "ref": "@u3",
+                  "role": "secure_text_field",
+                  "name": "Vault Passphrase",
+                  "value": "[REDACTED_PASSWORD]",
+                  "bounds": {
+                    "x": 160,
+                    "y": 96,
+                    "width": 240,
+                    "height": 32
+                  },
+                  "enabled": true,
+                  "focused": false,
+                  "isPassword": true,
+                  "interactive": true
+                }
+              ]
+            }
+          ],
+          "redactedPasswordCount": 1,
+          "nodeCount": 4
+        }
+      }
+    },
+    {
+      "name": "snapshot_delta_with_tree_diff",
+      "method": "snapshot",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "snapshot",
+        "params": {
+          "windowId": "win_macos_4210_101",
+          "maxDepth": 6,
+          "interactiveOnly": true,
+          "delta": true,
+          "baseSnapshotId": "snap_001"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "result": {
+          "snapshotId": "snap_002",
+          "windowId": "win_macos_4210_101",
+          "app": {
+            "appId": "com.example.editor",
+            "pid": 4210,
+            "processStartTimeMs": 1766653200000,
+            "bundleId": "com.example.editor",
+            "executablePath": "/Applications/ExampleEditor.app/Contents/MacOS/ExampleEditor",
+            "codeSignValid": true,
+            "elevated": false,
+            "sensitiveCategory": "none"
+          },
+          "bounds": {
+            "x": 120,
+            "y": 80,
+            "width": 1280,
+            "height": 800
+          },
+          "dpiScale": 2,
+          "tree": [
+            {
+              "ref": "@u0",
+              "role": "window",
+              "name": "Workspace - Example Editor",
+              "enabled": true,
+              "interactive": false,
+              "children": [
+                {
+                  "ref": "@u1",
+                  "role": "button",
+                  "name": "Build Succeeded",
+                  "bounds": {
+                    "x": 24,
+                    "y": 48,
+                    "width": 130,
+                    "height": 32
+                  },
+                  "enabled": true,
+                  "focused": false,
+                  "interactive": true
+                },
+                {
+                  "ref": "@u4",
+                  "role": "button",
+                  "name": "View Logs",
+                  "bounds": {
+                    "x": 168,
+                    "y": 48,
+                    "width": 96,
+                    "height": 32
+                  },
+                  "enabled": true,
+                  "focused": false,
+                  "interactive": true
+                }
+              ]
+            }
+          ],
+          "diff": {
+            "baseSnapshotId": "snap_001",
+            "added": [
+              {
+                "ref": "@u4",
+                "role": "button",
+                "name": "View Logs",
+                "bounds": {
+                  "x": 168,
+                  "y": 48,
+                  "width": 96,
+                  "height": 32
+                },
+                "enabled": true,
+                "focused": false,
+                "interactive": true
+              }
+            ],
+            "removedRefs": [
+              "@u2",
+              "@u3"
+            ],
+            "changed": [
+              {
+                "ref": "@u1",
+                "fields": {
+                  "name": "Build Succeeded"
+                }
+              }
+            ]
+          },
+          "redactedPasswordCount": 0,
+          "nodeCount": 3
+        }
+      }
+    },
+    {
+      "name": "screenshot_annotated_redacted",
+      "method": "screenshot",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "screenshot",
+        "params": {
+          "windowId": "win_macos_4210_101",
+          "annotated": true,
+          "format": "jpeg",
+          "quality": 82,
+          "maxWidth": 1280
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {
+          "screenshotId": "shot_001",
+          "windowId": "win_macos_4210_101",
+          "app": {
+            "appId": "com.example.editor",
+            "pid": 4210,
+            "processStartTimeMs": 1766653200000,
+            "bundleId": "com.example.editor",
+            "executablePath": "/Applications/ExampleEditor.app/Contents/MacOS/ExampleEditor",
+            "codeSignValid": true,
+            "elevated": false,
+            "sensitiveCategory": "none"
+          },
+          "mimeType": "image/jpeg",
+          "base64": "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==",
+          "byteSize": 160,
+          "imageSizePx": {
+            "width": 1280,
+            "height": 800
+          },
+          "windowBoundsLogical": {
+            "x": 120,
+            "y": 80,
+            "width": 1280,
+            "height": 800
+          },
+          "dpiScale": 2,
+          "redactedRegionsCount": 1,
+          "borderShown": false,
+          "captureBackend": "ScreenCaptureKit"
+        }
+      }
+    },
+    {
+      "name": "action_click_ref",
+      "method": "action",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "action",
+        "params": {
+          "windowId": "win_macos_4210_101",
+          "action": "click",
+          "target": "@u1",
+          "snapshotId": "snap_001",
+          "focusPolicy": "background_only"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "result": {
+          "ok": true,
+          "action": "click",
+          "windowId": "win_macos_4210_101",
+          "tierUsed": "a11y_semantic",
+          "focusChanged": false,
+          "detail": "AXPress executed on @u1"
+        }
+      }
+    },
+    {
+      "name": "action_click_image_px",
+      "method": "action",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "action",
+        "params": {
+          "windowId": "win_macos_4210_101",
+          "action": "click",
+          "point": {
+            "x": 320,
+            "y": 180,
+            "space": "image_px",
+            "screenshotId": "shot_001"
+          },
+          "focusPolicy": "background_only"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "result": {
+          "ok": true,
+          "action": "click",
+          "windowId": "win_macos_4210_101",
+          "tierUsed": "background_event",
+          "focusChanged": false
+        }
+      }
+    },
+    {
+      "name": "action_type_text",
+      "method": "action",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "action",
+        "params": {
+          "windowId": "win_macos_4210_101",
+          "action": "type_text",
+          "target": "@u2",
+          "snapshotId": "snap_001",
+          "text": "Hello Nous 你好",
+          "focusPolicy": "allow_focus"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "result": {
+          "ok": true,
+          "action": "type_text",
+          "windowId": "win_macos_4210_101",
+          "tierUsed": "foreground_input",
+          "focusChanged": true
+        }
+      }
+    },
+    {
+      "name": "action_press_key",
+      "method": "action",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "action",
+        "params": {
+          "windowId": "win_macos_4210_101",
+          "action": "press_key",
+          "keys": [
+            "Meta",
+            "s"
+          ],
+          "focusPolicy": "background_only"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "result": {
+          "ok": true,
+          "action": "press_key",
+          "windowId": "win_macos_4210_101",
+          "tierUsed": "background_event",
+          "focusChanged": false
+        }
+      }
+    },
+    {
+      "name": "shutdown",
+      "method": "shutdown",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 12,
+        "method": "shutdown",
+        "params": {}
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 12,
+        "result": {
+          "ok": true
+        }
+      }
+    }
+  ],
+  "errorCases": [
+    {
+      "name": "error_desktop_session_locked",
+      "errorCode": "DESKTOP_SESSION_LOCKED",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 101,
+        "method": "screenshot",
+        "params": {
+          "windowId": "win_macos_4210_101"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 101,
+        "error": {
+          "code": -32002,
+          "message": "Desktop session is locked; GUI observation and input are unavailable.",
+          "data": {
+            "errorCode": "DESKTOP_SESSION_LOCKED",
+            "retryable": true,
+            "windowId": "win_macos_4210_101"
+          }
+        }
+      }
+    },
+    {
+      "name": "error_elevation_required",
+      "errorCode": "ELEVATION_REQUIRED",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 102,
+        "method": "action",
+        "params": {
+          "windowId": "win_win32_9900_204",
+          "action": "click",
+          "target": "@u1",
+          "snapshotId": "snap_elev_01"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 102,
+        "error": {
+          "code": -32009,
+          "message": "Target window runs at a higher Windows integrity level (UIPI blocked).",
+          "data": {
+            "errorCode": "ELEVATION_REQUIRED",
+            "retryable": false,
+            "windowId": "win_win32_9900_204"
+          }
+        }
+      }
+    },
+    {
+      "name": "error_stale_element_ref",
+      "errorCode": "STALE_ELEMENT_REF",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 103,
+        "method": "action",
+        "params": {
+          "windowId": "win_macos_4210_101",
+          "action": "click",
+          "target": "@u9",
+          "snapshotId": "snap_001"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 103,
+        "error": {
+          "code": -32012,
+          "message": "Element reference @u9 is stale or no longer matches verified bounds/role.",
+          "data": {
+            "errorCode": "STALE_ELEMENT_REF",
+            "retryable": true,
+            "windowId": "win_macos_4210_101",
+            "target": "@u9"
+          }
+        }
+      }
+    },
+    {
+      "name": "error_app_denylisted",
+      "errorCode": "APP_DENYLISTED",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 104,
+        "method": "snapshot",
+        "params": {
+          "windowId": "win_macos_5100_301"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 104,
+        "error": {
+          "code": -32013,
+          "message": "Target application is blocked by the immutable desktop CUA security denylist.",
+          "data": {
+            "errorCode": "APP_DENYLISTED",
+            "retryable": false,
+            "windowId": "win_macos_5100_301",
+            "appId": "com.apple.keychainaccess"
+          }
+        }
+      }
+    },
+    {
+      "name": "error_password_field_blocked",
+      "errorCode": "PASSWORD_FIELD_BLOCKED",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 105,
+        "method": "action",
+        "params": {
+          "windowId": "win_macos_4210_101",
+          "action": "type_text",
+          "target": "@u3",
+          "snapshotId": "snap_001",
+          "text": "never-enter-secrets"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 105,
+        "error": {
+          "code": -32015,
+          "message": "Typing into secure/password fields via desktop CUA is blocked.",
+          "data": {
+            "errorCode": "PASSWORD_FIELD_BLOCKED",
+            "retryable": false,
+            "windowId": "win_macos_4210_101",
+            "target": "@u3"
+          }
+        }
+      }
+    }
+  ]
+}

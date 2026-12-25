@@ -77,6 +77,23 @@ import {
   BrowserTakeoverRequestInputSchema,
   classifyToolCategory,
   DelegationWakePolicySchema,
+  DesktopCuaActionParamsSchema,
+  DesktopCuaActionResultSchema,
+  DesktopCuaAppsParamsSchema,
+  DesktopCuaAppsResultSchema,
+  DesktopCuaCapabilitiesParamsSchema,
+  DesktopCuaCapabilitiesSchema,
+  DesktopCuaFocusPolicySchema,
+  DesktopCuaPointSpaceSchema,
+  DesktopCuaPreflightParamsSchema,
+  DesktopCuaPreflightResultSchema,
+  DesktopCuaScreenshotParamsSchema,
+  DesktopCuaScreenshotResultSchema,
+  DesktopCuaScrollDirectionSchema,
+  DesktopCuaSnapshotParamsSchema,
+  DesktopCuaSnapshotResultSchema,
+  DesktopCuaWindowsParamsSchema,
+  DesktopCuaWindowsResultSchema,
   DraftApprovalScopeSchema,
   HostExecParamsSchema,
   KnowledgeFileWriteInputSchema,
@@ -128,6 +145,13 @@ import {
   type CowStrategy,
   type CronJob,
   type DelegationWakePolicy,
+  type DesktopCuaActionResult,
+  type DesktopCuaAppsResult,
+  type DesktopCuaCapabilities,
+  type DesktopCuaErrorCode,
+  type DesktopCuaOperation,
+  type DesktopCuaSnapshotResult,
+  type DesktopCuaWindowsResult,
   type DraftApprovalScope,
   type McpServerConfig,
   type NodeCapabilities,
@@ -183,7 +207,25 @@ import {
   type InteractiveProfileLock,
   type PausedBrowserLeaseEntry,
 } from "./browser-takeover-helpers.js";
-import { ControlledToolGateway } from "./controlled-tools.js";
+import { ControlledToolGateway, type ControlledToolLevelDecision } from "./controlled-tools.js";
+import {
+  buildDesktopCuaApprovalSummary,
+  classifyDesktopCuaError,
+  DESKTOP_CUA_ERROR_HTTP_STATUS,
+  DESKTOP_CUA_MAX_SCREENSHOT_BYTES,
+  DESKTOP_CUA_SCREENSHOT_ARTIFACT_TTL_MS,
+  DesktopCuaHubError,
+  extractDesktopCuaErrorCode,
+  formatRedactedDesktopCuaText,
+  inspectNodeUpgradeTransport,
+  isLoopbackRemoteAddress,
+  NodeRpcError,
+  parseOptionalBooleanQuery,
+  sanitizeDesktopCuaToolInput,
+  scrubRawTextFromErrorMessage,
+  type DesktopCuaMaterializedScreenshot,
+  type NodeTransportSecurityInfo,
+} from "./desktop-cua-helpers.js";
 
 const STATIC_MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -539,14 +581,26 @@ export interface HubServerOptions {
   browserLeaseIdleTtlMs?: number;
   /** Inactivity TTL (ms) after which an interactive browser profile lock auto-releases. Default 10 minutes. */
   interactiveProfileLockTtlMs?: number;
+  /** Explicitly allow Desktop CUA (`computer.*`) RPCs over non-loopback cleartext `ws://` connections. Default false. */
+  allowInsecureDesktopCuaTransport?: boolean;
 }
 
 export const MAX_LEASES_PER_SESSION = 5;
 export {
+  classifyDesktopCuaError,
   DEFAULT_INTERACTIVE_PROFILE_LOCK_TTL_MS,
+  DESKTOP_CUA_ERROR_HTTP_STATUS,
+  DESKTOP_CUA_SCREENSHOT_ARTIFACT_TTL_MS,
+  DesktopCuaHubError,
+  extractDesktopCuaErrorCode,
+  inspectNodeUpgradeTransport,
+  isLoopbackRemoteAddress,
   MAX_BROWSER_VIEWERS_PER_PROFILE,
+  NodeRpcError,
+  type DesktopCuaMaterializedScreenshot,
   type EnrichedBrowserTakeover,
   type InteractiveProfileLock,
+  type NodeTransportSecurityInfo,
 };
 const DEFAULT_ARTIFACT_PRUNE_INTERVAL_MS = 10 * 60_000;
 const DEFAULT_BROWSER_LEASE_SWEEP_INTERVAL_MS = 60_000;
@@ -725,6 +779,8 @@ export class BrowserLeaseRegistry {
 interface ConnectedNode {
   nodeId: string;
   ws: WebSocket;
+  remoteAddress?: string;
+  isSecureTransport: boolean;
   controlQueue: string[];
   normalQueue: string[];
   streamQueue: string[];
@@ -971,6 +1027,10 @@ function unwrapAcquiredBrowserLease(raw: unknown): BrowserTabLease | null {
 }
 
 function sanitizeApprovalRequestForPersistence(req: ApprovalRequest): ApprovalRequest {
+  const sanitizedRawInput =
+    req.rawInput !== undefined
+      ? redactUnknownPayload(sanitizeDesktopCuaToolInput(req.toolName, req.rawInput))
+      : undefined;
   return {
     ...req,
     summary: redactSecrets(req.summary),
@@ -980,7 +1040,7 @@ function sanitizeApprovalRequestForPersistence(req: ApprovalRequest): ApprovalRe
     ...(typeof req.matchedSnippet === "string"
       ? { matchedSnippet: redactSecrets(req.matchedSnippet) }
       : {}),
-    ...(req.rawInput !== undefined ? { rawInput: redactUnknownPayload(req.rawInput) } : {}),
+    ...(sanitizedRawInput !== undefined ? { rawInput: sanitizedRawInput } : {}),
   };
 }
 
@@ -1435,6 +1495,7 @@ export class HubServer {
   private readonly browserLeaseSweepIntervalMs: number;
   private readonly browserLeaseIdleTtlMs: number;
   private readonly interactiveProfileLockTtlMs: number;
+  private readonly allowInsecureDesktopCuaTransport: boolean;
   private readonly maxArtifactUploadBytes: number;
   private readonly staticMcpServers: McpServerConfig[];
   private readonly host: string;
@@ -1505,6 +1566,7 @@ export class HubServer {
       1,
       opts.interactiveProfileLockTtlMs ?? DEFAULT_INTERACTIVE_PROFILE_LOCK_TTL_MS,
     );
+    this.allowInsecureDesktopCuaTransport = opts.allowInsecureDesktopCuaTransport ?? false;
     this.maxArtifactUploadBytes = Math.max(1, opts.maxArtifactUploadBytes ?? MAX_ARTIFACT_UPLOAD_BYTES);
     this.staticMcpServers = (opts.mcpServers ?? []).map((srv) => McpServerConfigSchema.parse(srv));
     this.trustedKeys = new Map(Object.entries(opts.trustedNodeKeys ?? {}));
@@ -1578,8 +1640,18 @@ export class HubServer {
           : `${opts.dbPath}.knowledge`),
       { externalSkillDirs: opts.externalSkillDirs },
     );
+    const sanitizedToolOrchestrator = new Proxy(this.orchestrator, {
+      get: (target, prop, receiver) => {
+        if (prop === "recordApprovalRequest") {
+          return (req: ApprovalRequest) =>
+            target.recordApprovalRequest(sanitizeApprovalRequestForPersistence(req));
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
     this.tools = new ControlledToolGateway(
-      this.orchestrator,
+      sanitizedToolOrchestrator,
       this.eventBus,
       hmacSecret,
       opts.approvalTimeoutMs ?? 300_000,
@@ -2086,8 +2158,9 @@ export class HubServer {
       if (urlPath === "/ws/node") {
         const upgradeAuth =
           typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
+        const transportInfo = inspectNodeUpgradeTransport(req);
         this.wss!.handleUpgrade(req, socket, head, (ws) => {
-          this.handleNodeSocket(ws, upgradeAuth);
+          this.handleNodeSocket(ws, upgradeAuth, transportInfo);
         });
         return;
       }
@@ -4649,6 +4722,92 @@ export class HubServer {
     return safeBase;
   }
 
+  private assertDesktopCuaTransportAllowed(nodeId: string): void {
+    const conn = this.nodes.get(nodeId);
+    if (!conn || conn.ws.readyState !== conn.ws.OPEN) {
+      throw new NodeNotConnectedError(nodeId);
+    }
+    if (!conn.isSecureTransport && !this.allowInsecureDesktopCuaTransport) {
+      throw new DesktopCuaHubError(
+        "INSECURE_TRANSPORT_BLOCKED",
+        `Refusing Desktop CUA RPC on non-loopback cleartext WebSocket for node "${nodeId}" (remote=${conn.remoteAddress ?? "unknown"}); connect via wss:// / TLS or explicitly set allowInsecureDesktopCuaTransport`,
+      );
+    }
+  }
+
+  private async callDesktopCuaRpc<T = unknown>(
+    nodeId: string,
+    method:
+      | "computer.capabilities"
+      | "computer.apps"
+      | "computer.windows"
+      | "computer.preflight"
+      | "computer.snapshot"
+      | "computer.screenshot"
+      | "computer.action",
+    params: unknown,
+    opts: { priority?: WirePriority; timeoutMs?: number } = {},
+  ): Promise<T> {
+    if (method !== "computer.capabilities") {
+      this.assertDesktopCuaTransportAllowed(nodeId);
+    }
+    return this.callNodeRpc<T>(nodeId, method, params, opts);
+  }
+
+  private materializeDesktopCuaScreenshot(
+    rawResult: unknown,
+    opts: { nodeId: string; sessionId?: string; baseUrl?: string; ttlMs?: number },
+  ): DesktopCuaMaterializedScreenshot {
+    const parsed = DesktopCuaScreenshotResultSchema.parse(rawResult);
+    const data = Buffer.from(parsed.base64, "base64");
+    if (data.byteLength > DESKTOP_CUA_MAX_SCREENSHOT_BYTES) {
+      throw new Error(
+        `INVALID_ARGUMENT: Desktop CUA screenshot payload (${data.byteLength} bytes) exceeds ${DESKTOP_CUA_MAX_SCREENSHOT_BYTES} byte limit`,
+      );
+    }
+    const ttlMs = opts.ttlMs ?? DESKTOP_CUA_SCREENSHOT_ARTIFACT_TTL_MS;
+    const stored = this.artifacts.put({
+      data,
+      mimeType: parsed.mimeType,
+      ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+      ttlMs,
+    });
+    const token = this.artifacts.signToken(stored.id, ttlMs);
+    const effectiveBaseUrl = opts.baseUrl ?? this.baseUrl;
+    const ext = parsed.mimeType === "image/png" ? "png" : "jpg";
+    const filename = `desktop-cua-${stored.id.slice(-8)}.${ext}`;
+    const downloadUrl = `${effectiveBaseUrl}/api/v1/artifacts/${encodeURIComponent(stored.id)}?token=${encodeURIComponent(token)}`;
+    const artifactRef: ArtifactRef = {
+      artifactId: stored.id,
+      mime: stored.mimeType,
+      byteSize: stored.byteSize,
+      sha256: stored.sha256,
+      filename,
+      downloadUrl,
+    };
+    return {
+      nodeId: opts.nodeId,
+      screenshotId: parsed.screenshotId,
+      windowId: parsed.windowId,
+      app: parsed.app,
+      artifact: artifactRef,
+      artifactId: artifactRef.artifactId,
+      mime: artifactRef.mime,
+      mimeType: parsed.mimeType,
+      byteSize: stored.byteSize,
+      sha256: stored.sha256,
+      filename,
+      downloadUrl,
+      expiresAt: stored.expiresAt,
+      imageSizePx: parsed.imageSizePx,
+      windowBoundsLogical: parsed.windowBoundsLogical,
+      dpiScale: parsed.dpiScale,
+      redactedRegionsCount: parsed.redactedRegionsCount,
+      ...(parsed.borderShown !== undefined ? { borderShown: parsed.borderShown } : {}),
+      ...(parsed.captureBackend !== undefined ? { captureBackend: parsed.captureBackend } : {}),
+    };
+  }
+
   private enrichRolloverEventPayload(
     sessionId: string,
     rawPayload: unknown,
@@ -4830,7 +4989,7 @@ export class HubServer {
       return {
         ...event,
         name: redactSecrets(event.name),
-        input: redactUnknownPayload(event.input),
+        input: redactUnknownPayload(sanitizeDesktopCuaToolInput(event.name, event.input)),
         toolCategory,
         ...(delegatedSessionId ? { delegatedSessionId } : {}),
         ...(batchId ? { batchId } : {}),
@@ -7863,6 +8022,734 @@ export class HubServer {
         };
       },
     );
+
+    // ---------- Part D (v0.7.4): Native Desktop CUA MCP Tools (11 L1 tools with async per-app L2 scoping) ----------
+
+    const resolveComputerNodeId = (args: Record<string, unknown>, sessionId: string): string => {
+      const sess = this.orchestrator.getSession(sessionId);
+      const explicit =
+        typeof args.nodeId === "string" && args.nodeId.trim().length > 0 ? args.nodeId.trim() : "";
+      const targetNodeId = explicit || sess?.nodeId || "";
+      if (!targetNodeId) {
+        throw new Error("NODE_REQUIRED: Unable to determine target nodeId for computer tool");
+      }
+      return targetNodeId;
+    };
+
+    const desktopCuaPointInputSchema = {
+      type: "object",
+      properties: {
+        x: { type: "number" },
+        y: { type: "number" },
+        space: { type: "string", enum: [...DesktopCuaPointSpaceSchema.options] },
+        screenshotId: { type: "string" },
+      },
+      required: ["x", "y", "space"],
+    };
+
+    const resolveDesktopCuaLevel = async (
+      args: Record<string, unknown>,
+      ctx: { sessionId: string; isReadOnlyL0: boolean },
+      operation: DesktopCuaOperation,
+      opts?: { detail?: string; validateArgs?: () => void },
+    ): Promise<ControlledToolLevelDecision> => {
+      // Hard L0 ceiling must never trigger node preflight RPCs; ControlledToolGateway blocks L1/L2 for L0.
+      if (ctx.isReadOnlyL0) {
+        return { level: "L1" };
+      }
+      opts?.validateArgs?.();
+      const windowId = typeof args.windowId === "string" ? args.windowId.trim() : "";
+      if (!windowId) {
+        throw new Error("INVALID_ARGUMENT: `windowId` must be a non-empty string");
+      }
+      const appId =
+        typeof args.appId === "string" && args.appId.trim().length > 0 ? args.appId.trim() : undefined;
+      const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+      const preflightParams = DesktopCuaPreflightParamsSchema.parse({
+        windowId,
+        ...(appId ? { appId } : {}),
+        operation,
+      });
+      const rawPreflight = await this.callDesktopCuaRpc<unknown>(
+        targetNodeId,
+        "computer.preflight",
+        preflightParams,
+        { timeoutMs: 20_000 },
+      );
+      const preflight = DesktopCuaPreflightResultSchema.parse(rawPreflight);
+
+      if (preflight.policyDecision === "deny" || !preflight.allowed) {
+        const reason: DesktopCuaErrorCode = preflight.reason ?? "APP_NOT_ALLOWLISTED";
+        const targetLabel = preflight.app?.appId ?? windowId;
+        throw new DesktopCuaHubError(
+          reason,
+          `Desktop CUA ${operation} blocked for "${targetLabel}"`,
+          { windowId, ...(preflight.app?.appId ? { appId: preflight.app.appId } : {}) },
+        );
+      }
+
+      if (preflight.policyDecision === "allow_l1") {
+        return { level: "L1" };
+      }
+
+      const verifiedAppId = preflight.app?.appId?.trim() || "unknown";
+      return {
+        level: "L2",
+        approvalScopeKey: verifiedAppId,
+        denyAllowSession: preflight.denyAllowSession || verifiedAppId === "unknown",
+        summary: buildDesktopCuaApprovalSummary({
+          operation,
+          appId: verifiedAppId,
+          windowTitle: preflight.windowTitle,
+          ...(opts?.detail ? { detail: opts.detail } : {}),
+        }),
+      };
+    };
+
+    // 1. L1: Query Desktop CUA capabilities & permission state on a Node
+    this.tools.registerTool(
+      {
+        name: "nous_computer_capabilities",
+        description:
+          "Inspect Native Desktop CUA capabilities, OS helper availability, session lock state, and Accessibility/Screen Recording permissions on a Node (defaults to caller session's Node).",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            refresh: { type: "boolean", description: "Re-probe live Desktop CUA capabilities" },
+          },
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        const params = DesktopCuaCapabilitiesParamsSchema.parse({
+          ...(args.refresh !== undefined ? { refresh: args.refresh } : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaCapabilities>(
+          targetNodeId,
+          "computer.capabilities",
+          params,
+          { timeoutMs: 15_000 },
+        );
+        const caps = DesktopCuaCapabilitiesSchema.parse(raw);
+        return { nodeId: targetNodeId, ...caps };
+      },
+    );
+
+    // 2. L1: List running desktop applications with verified OS identities
+    this.tools.registerTool(
+      {
+        name: "nous_computer_apps",
+        description:
+          "List running desktop applications with OS-verified identities (bundleId / canonical executablePath / PID) on a Node.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            includeBackground: { type: "boolean", description: "Include background apps without visible windows" },
+          },
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        const params = DesktopCuaAppsParamsSchema.parse({
+          ...(args.includeBackground !== undefined ? { includeBackground: args.includeBackground } : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaAppsResult>(
+          targetNodeId,
+          "computer.apps",
+          params,
+          { timeoutMs: 20_000 },
+        );
+        const parsed = DesktopCuaAppsResultSchema.parse(raw);
+        return { nodeId: targetNodeId, ...parsed };
+      },
+    );
+
+    // 3. L1: List desktop windows (optionally filtered by appId)
+    this.tools.registerTool(
+      {
+        name: "nous_computer_windows",
+        description:
+          "List open desktop windows with OS-verified app identities, logical bounds, DPI scale, and focus/elevation state.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            appId: { type: "string", description: "Optional verified appId / bundleId filter" },
+            includeMinimized: { type: "boolean", description: "Include minimized windows (default true)" },
+          },
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        const params = DesktopCuaWindowsParamsSchema.parse({
+          ...(typeof args.appId === "string" && args.appId.trim().length > 0
+            ? { appId: args.appId.trim() }
+            : {}),
+          ...(args.includeMinimized !== undefined ? { includeMinimized: args.includeMinimized } : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaWindowsResult>(
+          targetNodeId,
+          "computer.windows",
+          params,
+          { timeoutMs: 20_000 },
+        );
+        const parsed = DesktopCuaWindowsResultSchema.parse(raw);
+        return {
+          nodeId: targetNodeId,
+          windows: parsed.windows.map((w) => ({
+            ...w,
+            title: redactSecrets(w.title),
+          })),
+        };
+      },
+    );
+
+    // 4. L1 / per-app L2: Capture redacted Accessibility tree snapshot (optional delta treeDiff)
+    this.tools.registerTool(
+      {
+        name: "nous_computer_snapshot",
+        description:
+          "Read a password-redacted Accessibility tree snapshot (with @uN element refs and optional delta treeDiff) for a desktop window. Allowlisted apps run at L1; unlisted apps escalate to per-app L2 approval or are denied.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            windowId: { type: "string", description: "Target windowId from nous_computer_windows" },
+            maxDepth: { type: "integer", minimum: 1, maximum: 16 },
+            interactiveOnly: { type: "boolean" },
+            delta: { type: "boolean" },
+            baseSnapshotId: { type: "string" },
+          },
+          required: ["windowId"],
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        const params = DesktopCuaSnapshotParamsSchema.parse({
+          windowId: args.windowId,
+          ...(args.maxDepth !== undefined ? { maxDepth: args.maxDepth } : {}),
+          ...(args.interactiveOnly !== undefined ? { interactiveOnly: args.interactiveOnly } : {}),
+          ...(args.delta !== undefined ? { delta: args.delta } : {}),
+          ...(typeof args.baseSnapshotId === "string" && args.baseSnapshotId.trim().length > 0
+            ? { baseSnapshotId: args.baseSnapshotId.trim() }
+            : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaSnapshotResult>(
+          targetNodeId,
+          "computer.snapshot",
+          params,
+          { timeoutMs: 30_000 },
+        );
+        const parsed = DesktopCuaSnapshotResultSchema.parse(raw);
+        return { nodeId: targetNodeId, ...parsed };
+      },
+      (args) => ({
+        summary: `Capture Desktop CUA accessibility snapshot of window "${String(args.windowId ?? "")}"`,
+        commandPreview: `nous_computer_snapshot(windowId=${String(args.windowId ?? "")}, interactiveOnly=${String(args.interactiveOnly ?? true)}, delta=${String(args.delta ?? false)})`,
+        matchedSnippet: `windowId=${String(args.windowId ?? "")}`,
+      }),
+      {
+        resolveLevel: (args, ctx) => resolveDesktopCuaLevel(args, ctx, "read"),
+      },
+    );
+
+    // 5. L1 / per-app L2: Capture password-masked window screenshot stored in ArtifactStore (15m TTL, zero raw base64)
+    this.tools.registerTool(
+      {
+        name: "nous_computer_screenshot",
+        description:
+          "Capture a password-masked screenshot of a desktop window. Stores image bytes in Hub ArtifactStore with a 15-minute TTL and returns compact metadata + ArtifactRef (never raw base64).",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            windowId: { type: "string", description: "Target windowId from nous_computer_windows" },
+            annotated: { type: "boolean", description: "Overlay @uN element labels after password redaction" },
+            format: { type: "string", enum: ["jpeg", "png"] },
+            quality: { type: "integer", minimum: 30, maximum: 95 },
+            maxWidth: { type: "integer", minimum: 320, maximum: 1920 },
+          },
+          required: ["windowId"],
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        const params = DesktopCuaScreenshotParamsSchema.parse({
+          windowId: args.windowId,
+          ...(args.annotated !== undefined ? { annotated: args.annotated } : {}),
+          ...(args.format !== undefined ? { format: args.format } : {}),
+          ...(args.quality !== undefined ? { quality: args.quality } : {}),
+          ...(args.maxWidth !== undefined ? { maxWidth: args.maxWidth } : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<unknown>(
+          targetNodeId,
+          "computer.screenshot",
+          params,
+          { timeoutMs: 30_000 },
+        );
+        return this.materializeDesktopCuaScreenshot(raw, {
+          nodeId: targetNodeId,
+          sessionId: ctx.sessionId,
+        });
+      },
+      (args) => ({
+        summary: `Capture Desktop CUA screenshot of window "${String(args.windowId ?? "")}"`,
+        commandPreview: `nous_computer_screenshot(windowId=${String(args.windowId ?? "")}, annotated=${String(args.annotated ?? false)}, format=${String(args.format ?? "jpeg")})`,
+        matchedSnippet: `windowId=${String(args.windowId ?? "")}`,
+      }),
+      {
+        resolveLevel: (args, ctx) => resolveDesktopCuaLevel(args, ctx, "screenshot"),
+      },
+    );
+
+    // 6. L1 / per-app L2: Click (left / double / right) on an element ref or image/normalized point
+    this.tools.registerTool(
+      {
+        name: "nous_computer_click",
+        description:
+          "Click (left, double, or right) a desktop UI element by @uN target ref or screenshot/window coordinates.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            windowId: { type: "string", description: "Target windowId" },
+            target: { type: "string", description: "Element ref (e.g. '@u1') from nous_computer_snapshot" },
+            snapshotId: { type: "string", description: "Snapshot ID used for element freshness validation" },
+            point: desktopCuaPointInputSchema,
+            button: { type: "string", enum: ["left", "double", "right"] },
+            focusPolicy: { type: "string", enum: [...DesktopCuaFocusPolicySchema.options] },
+          },
+          required: ["windowId"],
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        const rawButton = typeof args.button === "string" ? args.button.trim() : "left";
+        let action: "click" | "double_click" | "right_click";
+        if (rawButton === "left" || rawButton === "") {
+          action = "click";
+        } else if (rawButton === "double") {
+          action = "double_click";
+        } else if (rawButton === "right") {
+          action = "right_click";
+        } else {
+          throw new Error(
+            `INVALID_ARGUMENT: \`button\` must be "left", "double", or "right" (got "${rawButton}")`,
+          );
+        }
+        const target =
+          typeof args.target === "string" && args.target.trim().length > 0 ? args.target.trim() : undefined;
+        if (!target && args.point === undefined) {
+          throw new Error("INVALID_ARGUMENT: `nous_computer_click` requires either `target` or `point`");
+        }
+        const params = DesktopCuaActionParamsSchema.parse({
+          windowId: args.windowId,
+          action,
+          ...(target ? { target } : {}),
+          ...(typeof args.snapshotId === "string" && args.snapshotId.trim().length > 0
+            ? { snapshotId: args.snapshotId.trim() }
+            : {}),
+          ...(args.point !== undefined ? { point: args.point } : {}),
+          ...(args.focusPolicy !== undefined ? { focusPolicy: args.focusPolicy } : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaActionResult>(
+          targetNodeId,
+          "computer.action",
+          params,
+          { timeoutMs: 30_000 },
+        );
+        const parsed = DesktopCuaActionResultSchema.parse(raw);
+        return { nodeId: targetNodeId, ...parsed };
+      },
+      (args) => {
+        const btn = typeof args.button === "string" && args.button.trim() ? args.button.trim() : "left";
+        const target = typeof args.target === "string" && args.target.trim() ? args.target.trim() : "point";
+        return {
+          summary: `Desktop CUA click (${btn}) on window "${String(args.windowId ?? "")}" (${target})`,
+          commandPreview: `nous_computer_click(windowId=${String(args.windowId ?? "")}, button=${btn}, target=${target})`,
+          matchedSnippet: `click:${btn}:${target}`,
+        };
+      },
+      {
+        resolveLevel: (args, ctx) =>
+          resolveDesktopCuaLevel(args, ctx, "write", {
+            validateArgs: () => {
+              const rawButton = typeof args.button === "string" ? args.button.trim() : "left";
+              if (rawButton !== "" && rawButton !== "left" && rawButton !== "double" && rawButton !== "right") {
+                throw new Error(
+                  `INVALID_ARGUMENT: \`button\` must be "left", "double", or "right" (got "${rawButton}")`,
+                );
+              }
+              const hasTarget = typeof args.target === "string" && args.target.trim().length > 0;
+              if (!hasTarget && args.point === undefined) {
+                throw new Error("INVALID_ARGUMENT: `nous_computer_click` requires either `target` or `point`");
+              }
+            },
+          }),
+      },
+    );
+
+    // 7. L1 / per-app L2: Type or set text into a non-password UI field (raw text redacted everywhere)
+    this.tools.registerTool(
+      {
+        name: "nous_computer_type_text",
+        description:
+          "Type or set text in a non-password desktop UI control (`type_text` or `set_value`). Password fields are blocked (`PASSWORD_FIELD_BLOCKED`) and raw text is never written to approval summaries or SQLite logs.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            windowId: { type: "string", description: "Target windowId" },
+            target: { type: "string", description: "Optional @uN target element ref" },
+            snapshotId: { type: "string", description: "Optional snapshotId for element freshness validation" },
+            text: { type: "string", description: "Text to type or set (redacted in summaries and logs)" },
+            mode: { type: "string", enum: ["type_text", "set_value"] },
+            focusPolicy: { type: "string", enum: [...DesktopCuaFocusPolicySchema.options] },
+          },
+          required: ["windowId", "text"],
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        if (typeof args.text !== "string") {
+          throw new Error("INVALID_ARGUMENT: `text` must be a string");
+        }
+        const rawMode = typeof args.mode === "string" ? args.mode.trim() : "type_text";
+        let action: "type_text" | "set_value";
+        if (rawMode === "type_text" || rawMode === "") {
+          action = "type_text";
+        } else if (rawMode === "set_value") {
+          action = "set_value";
+        } else {
+          throw new Error(
+            `INVALID_ARGUMENT: \`mode\` must be "type_text" or "set_value" (got "${rawMode}")`,
+          );
+        }
+        const params = DesktopCuaActionParamsSchema.parse({
+          windowId: args.windowId,
+          action,
+          ...(typeof args.target === "string" && args.target.trim().length > 0
+            ? { target: args.target.trim() }
+            : {}),
+          ...(typeof args.snapshotId === "string" && args.snapshotId.trim().length > 0
+            ? { snapshotId: args.snapshotId.trim() }
+            : {}),
+          text: args.text,
+          ...(args.focusPolicy !== undefined ? { focusPolicy: args.focusPolicy } : {}),
+        });
+        try {
+          const raw = await this.callDesktopCuaRpc<DesktopCuaActionResult>(
+            targetNodeId,
+            "computer.action",
+            params,
+            { timeoutMs: 30_000 },
+          );
+          const parsed = DesktopCuaActionResultSchema.parse(raw);
+          return { nodeId: targetNodeId, ...parsed };
+        } catch (err) {
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const safeMsg = scrubRawTextFromErrorMessage(rawMsg, args.text);
+          if (safeMsg !== rawMsg) {
+            const cuaCode = extractDesktopCuaErrorCode(err);
+            if (cuaCode) {
+              throw new DesktopCuaHubError(cuaCode, safeMsg);
+            }
+            throw new Error(safeMsg);
+          }
+          throw err;
+        }
+      },
+      (args) => {
+        const mode = args.mode === "set_value" ? "set_value" : "type_text";
+        const textLen = typeof args.text === "string" ? args.text.length : 0;
+        const redactedText = formatRedactedDesktopCuaText(textLen);
+        const target =
+          typeof args.target === "string" && args.target.trim().length > 0 ? args.target.trim() : "";
+        return {
+          summary: `Desktop CUA ${mode} on window "${String(args.windowId ?? "")}": ${redactedText}`,
+          commandPreview: `nous_computer_type_text(windowId=${String(args.windowId ?? "")}${target ? `, target=${target}` : ""}, mode=${mode}, text=${redactedText})`,
+          matchedSnippet: redactedText,
+        };
+      },
+      {
+        resolveLevel: (args, ctx) => {
+          const mode = args.mode === "set_value" ? "set_value" : "type_text";
+          const textLen = typeof args.text === "string" ? args.text.length : 0;
+          return resolveDesktopCuaLevel(args, ctx, "write", {
+            detail: `${mode} ${formatRedactedDesktopCuaText(textLen)}`,
+            validateArgs: () => {
+              if (typeof args.text !== "string") {
+                throw new Error("INVALID_ARGUMENT: `text` must be a string");
+              }
+              const rawMode = typeof args.mode === "string" ? args.mode.trim() : "type_text";
+              if (rawMode !== "" && rawMode !== "type_text" && rawMode !== "set_value") {
+                throw new Error(
+                  `INVALID_ARGUMENT: \`mode\` must be "type_text" or "set_value" (got "${rawMode}")`,
+                );
+              }
+            },
+          });
+        },
+      },
+    );
+
+    // 8. L1 / per-app L2: Press a key or key chord in a desktop window
+    this.tools.registerTool(
+      {
+        name: "nous_computer_press_key",
+        description: "Send a keyboard key or shortcut chord (e.g. ['Enter'] or ['Meta', 's']) to a desktop window.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            windowId: { type: "string", description: "Target windowId" },
+            keys: {
+              type: "array",
+              items: { type: "string" },
+              minItems: 1,
+              maxItems: 8,
+              description: "Key names / modifiers (1..8 items)",
+            },
+            focusPolicy: { type: "string", enum: [...DesktopCuaFocusPolicySchema.options] },
+          },
+          required: ["windowId", "keys"],
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        if (
+          !Array.isArray(args.keys) ||
+          args.keys.length === 0 ||
+          args.keys.length > 8 ||
+          args.keys.some((k) => typeof k !== "string" || k.trim().length === 0)
+        ) {
+          throw new Error("INVALID_ARGUMENT: `keys` must be a non-empty array of 1..8 key strings");
+        }
+        const params = DesktopCuaActionParamsSchema.parse({
+          windowId: args.windowId,
+          action: "press_key",
+          keys: args.keys,
+          ...(args.focusPolicy !== undefined ? { focusPolicy: args.focusPolicy } : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaActionResult>(
+          targetNodeId,
+          "computer.action",
+          params,
+          { timeoutMs: 30_000 },
+        );
+        const parsed = DesktopCuaActionResultSchema.parse(raw);
+        return { nodeId: targetNodeId, ...parsed };
+      },
+      (args) => {
+        const keysPreview = Array.isArray(args.keys)
+          ? args.keys.map((k) => String(k)).slice(0, 8).join("+")
+          : "";
+        return {
+          summary: `Desktop CUA press_key (${keysPreview}) on window "${String(args.windowId ?? "")}"`,
+          commandPreview: `nous_computer_press_key(windowId=${String(args.windowId ?? "")}, keys=[${keysPreview}])`,
+          matchedSnippet: keysPreview || "press_key",
+        };
+      },
+      {
+        resolveLevel: (args, ctx) =>
+          resolveDesktopCuaLevel(args, ctx, "write", {
+            validateArgs: () => {
+              if (
+                !Array.isArray(args.keys) ||
+                args.keys.length === 0 ||
+                args.keys.length > 8 ||
+                args.keys.some((k) => typeof k !== "string" || k.trim().length === 0)
+              ) {
+                throw new Error("INVALID_ARGUMENT: `keys` must be a non-empty array of 1..8 key strings");
+              }
+            },
+          }),
+      },
+    );
+
+    // 9. L1 / per-app L2: Scroll within a desktop window or element
+    this.tools.registerTool(
+      {
+        name: "nous_computer_scroll",
+        description: "Scroll a desktop window or target element in a given direction.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            windowId: { type: "string", description: "Target windowId" },
+            target: { type: "string", description: "Optional @uN target element ref" },
+            snapshotId: { type: "string" },
+            point: desktopCuaPointInputSchema,
+            direction: { type: "string", enum: [...DesktopCuaScrollDirectionSchema.options] },
+            amount: { type: "integer", minimum: 1, maximum: 20_000 },
+            focusPolicy: { type: "string", enum: [...DesktopCuaFocusPolicySchema.options] },
+          },
+          required: ["windowId", "direction"],
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        const dirParsed = DesktopCuaScrollDirectionSchema.safeParse(args.direction);
+        if (!dirParsed.success) {
+          throw new Error(
+            `INVALID_ARGUMENT: \`direction\` must be one of ${DesktopCuaScrollDirectionSchema.options.join(", ")}`,
+          );
+        }
+        const params = DesktopCuaActionParamsSchema.parse({
+          windowId: args.windowId,
+          action: "scroll",
+          ...(typeof args.target === "string" && args.target.trim().length > 0
+            ? { target: args.target.trim() }
+            : {}),
+          ...(typeof args.snapshotId === "string" && args.snapshotId.trim().length > 0
+            ? { snapshotId: args.snapshotId.trim() }
+            : {}),
+          ...(args.point !== undefined ? { point: args.point } : {}),
+          direction: dirParsed.data,
+          ...(args.amount !== undefined ? { amount: args.amount } : {}),
+          ...(args.focusPolicy !== undefined ? { focusPolicy: args.focusPolicy } : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaActionResult>(
+          targetNodeId,
+          "computer.action",
+          params,
+          { timeoutMs: 30_000 },
+        );
+        const parsed = DesktopCuaActionResultSchema.parse(raw);
+        return { nodeId: targetNodeId, ...parsed };
+      },
+      (args) => ({
+        summary: `Desktop CUA scroll (${String(args.direction ?? "")}) on window "${String(args.windowId ?? "")}"`,
+        commandPreview: `nous_computer_scroll(windowId=${String(args.windowId ?? "")}, direction=${String(args.direction ?? "")}, amount=${String(args.amount ?? "default")})`,
+        matchedSnippet: `scroll:${String(args.direction ?? "")}`,
+      }),
+      {
+        resolveLevel: (args, ctx) =>
+          resolveDesktopCuaLevel(args, ctx, "write", {
+            validateArgs: () => {
+              if (!DesktopCuaScrollDirectionSchema.safeParse(args.direction).success) {
+                throw new Error(
+                  `INVALID_ARGUMENT: \`direction\` must be one of ${DesktopCuaScrollDirectionSchema.options.join(", ")}`,
+                );
+              }
+            },
+          }),
+      },
+    );
+
+    // 10. L1 / per-app L2: Bring a desktop window to the foreground
+    this.tools.registerTool(
+      {
+        name: "nous_computer_focus",
+        description: "Focus / bring a desktop window to the foreground.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            windowId: { type: "string", description: "Target windowId" },
+          },
+          required: ["windowId"],
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        const params = DesktopCuaActionParamsSchema.parse({
+          windowId: args.windowId,
+          action: "focus",
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaActionResult>(
+          targetNodeId,
+          "computer.action",
+          params,
+          { timeoutMs: 20_000 },
+        );
+        const parsed = DesktopCuaActionResultSchema.parse(raw);
+        return { nodeId: targetNodeId, ...parsed };
+      },
+      (args) => ({
+        summary: `Desktop CUA focus window "${String(args.windowId ?? "")}"`,
+        commandPreview: `nous_computer_focus(windowId=${String(args.windowId ?? "")})`,
+        matchedSnippet: `focus:${String(args.windowId ?? "")}`,
+      }),
+      {
+        resolveLevel: (args, ctx) => resolveDesktopCuaLevel(args, ctx, "write"),
+      },
+    );
+
+    // 11. L1 / per-app L2: Move and/or resize a desktop window
+    this.tools.registerTool(
+      {
+        name: "nous_computer_move_resize",
+        description: "Move and/or resize a desktop window to the specified logical bounds.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            windowId: { type: "string", description: "Target windowId" },
+            bounds: {
+              type: "object",
+              properties: {
+                x: { type: "number" },
+                y: { type: "number" },
+                width: { type: "number", minimum: 0 },
+                height: { type: "number", minimum: 0 },
+              },
+              required: ["x", "y", "width", "height"],
+            },
+          },
+          required: ["windowId", "bounds"],
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        if (!args.bounds || typeof args.bounds !== "object" || Array.isArray(args.bounds)) {
+          throw new Error("INVALID_ARGUMENT: `bounds` must be an object with { x, y, width, height }");
+        }
+        const params = DesktopCuaActionParamsSchema.parse({
+          windowId: args.windowId,
+          action: "move_resize",
+          bounds: args.bounds,
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaActionResult>(
+          targetNodeId,
+          "computer.action",
+          params,
+          { timeoutMs: 20_000 },
+        );
+        const parsed = DesktopCuaActionResultSchema.parse(raw);
+        return { nodeId: targetNodeId, ...parsed };
+      },
+      (args) => ({
+        summary: `Desktop CUA move_resize window "${String(args.windowId ?? "")}"`,
+        commandPreview: `nous_computer_move_resize(windowId=${String(args.windowId ?? "")}, bounds=${JSON.stringify(args.bounds ?? {})})`,
+        matchedSnippet: `move_resize:${String(args.windowId ?? "")}`,
+      }),
+      {
+        resolveLevel: (args, ctx) =>
+          resolveDesktopCuaLevel(args, ctx, "write", {
+            validateArgs: () => {
+              if (!args.bounds || typeof args.bounds !== "object" || Array.isArray(args.bounds)) {
+                throw new Error(
+                  "INVALID_ARGUMENT: `bounds` must be an object with { x, y, width, height }",
+                );
+              }
+            },
+          }),
+      },
+    );
   }
 
   // ---------- Parent-Child Async Wakeup & Coalescing ----------
@@ -8515,7 +9402,11 @@ export class HubServer {
 
   // ---------- WS Node Protocol ----------
 
-  private handleNodeSocket(ws: WebSocket, upgradeAuthHeader?: string): void {
+  private handleNodeSocket(
+    ws: WebSocket,
+    upgradeAuthHeader?: string,
+    transportInfo: NodeTransportSecurityInfo = { isSecureTransport: false },
+  ): void {
     const nonce = createChallengeNonce();
     let authedNodeId: string | null = null;
     const upgradeBearer = extractBearerToken(upgradeAuthHeader);
@@ -8567,8 +9458,18 @@ export class HubServer {
         this.pendingRpcs.delete(msg.id);
         clearTimeout(pending.timer);
         if (msg.error) {
-          const e = msg.error as { message?: string };
-          pending.reject(new Error(e.message ?? "Remote node RPC error"));
+          const e = msg.error as {
+            code?: number;
+            message?: string;
+            data?: Record<string, unknown>;
+          };
+          pending.reject(
+            new NodeRpcError(
+              e.message ?? "Remote node RPC error",
+              typeof e.code === "number" ? e.code : undefined,
+              e.data && typeof e.data === "object" && !Array.isArray(e.data) ? e.data : undefined,
+            ),
+          );
         } else {
           pending.resolve(msg.result);
         }
@@ -8642,6 +9543,8 @@ export class HubServer {
         this.nodes.set(authedNodeId, {
           nodeId: authedNodeId,
           ws,
+          ...(transportInfo.remoteAddress ? { remoteAddress: transportInfo.remoteAddress } : {}),
+          isSecureTransport: transportInfo.isSecureTransport,
           controlQueue: [],
           normalQueue: [],
           streamQueue: [],
@@ -13309,6 +14212,246 @@ export class HubServer {
         throw err;
       } finally {
         this.doctorSyncInFlight.delete(nodeId);
+      }
+    });
+
+    // ---------- Part D (v0.7.4): Native Desktop CUA REST APIs ----------
+
+    const mapDesktopCuaRestError = (err: unknown, rawSensitiveText?: string) =>
+      classifyDesktopCuaError(err, {
+        isNodeNotConnected: (e) => e instanceof NodeNotConnectedError,
+        asGuardrailError: (e) => (e instanceof GuardrailError ? { code: e.code, message: e.message } : null),
+        rawSensitiveText,
+      });
+
+    app.get("/api/v1/nodes/:nodeId/computer/capabilities", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        const refreshParsed = parseOptionalBooleanQuery(c.req.query("refresh"), "refresh");
+        if (!refreshParsed.ok) {
+          return c.json({ error: "INVALID_REQUEST", message: refreshParsed.message }, 400);
+        }
+        const params = DesktopCuaCapabilitiesParamsSchema.parse({
+          ...(refreshParsed.value !== undefined ? { refresh: refreshParsed.value } : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaCapabilities>(
+          nodeId,
+          "computer.capabilities",
+          params,
+          { timeoutMs: 15_000 },
+        );
+        return c.json(DesktopCuaCapabilitiesSchema.parse(raw));
+      } catch (err) {
+        const mapped = mapDesktopCuaRestError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.get("/api/v1/nodes/:nodeId/computer/apps", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        const includeBgParsed = parseOptionalBooleanQuery(
+          c.req.query("includeBackground"),
+          "includeBackground",
+        );
+        if (!includeBgParsed.ok) {
+          return c.json({ error: "INVALID_REQUEST", message: includeBgParsed.message }, 400);
+        }
+        const params = DesktopCuaAppsParamsSchema.parse({
+          ...(includeBgParsed.value !== undefined
+            ? { includeBackground: includeBgParsed.value }
+            : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaAppsResult>(
+          nodeId,
+          "computer.apps",
+          params,
+          { timeoutMs: 20_000 },
+        );
+        return c.json(DesktopCuaAppsResultSchema.parse(raw));
+      } catch (err) {
+        const mapped = mapDesktopCuaRestError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.get("/api/v1/nodes/:nodeId/computer/windows", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        const includeMinParsed = parseOptionalBooleanQuery(
+          c.req.query("includeMinimized"),
+          "includeMinimized",
+        );
+        if (!includeMinParsed.ok) {
+          return c.json({ error: "INVALID_REQUEST", message: includeMinParsed.message }, 400);
+        }
+        const appIdRaw = c.req.query("appId")?.trim();
+        const params = DesktopCuaWindowsParamsSchema.parse({
+          ...(appIdRaw ? { appId: appIdRaw } : {}),
+          ...(includeMinParsed.value !== undefined
+            ? { includeMinimized: includeMinParsed.value }
+            : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaWindowsResult>(
+          nodeId,
+          "computer.windows",
+          params,
+          { timeoutMs: 20_000 },
+        );
+        const parsed = DesktopCuaWindowsResultSchema.parse(raw);
+        return c.json({
+          windows: parsed.windows.map((w) => ({
+            ...w,
+            title: redactSecrets(w.title),
+          })),
+        });
+      } catch (err) {
+        const mapped = mapDesktopCuaRestError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/nodes/:nodeId/computer/snapshot", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = DesktopCuaSnapshotParamsSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const raw = await this.callDesktopCuaRpc<DesktopCuaSnapshotResult>(
+          nodeId,
+          "computer.snapshot",
+          parsed.data,
+          { timeoutMs: 30_000 },
+        );
+        return c.json(DesktopCuaSnapshotResultSchema.parse(raw));
+      } catch (err) {
+        const mapped = mapDesktopCuaRestError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/nodes/:nodeId/computer/screenshot", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = DesktopCuaScreenshotParamsSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const raw = await this.callDesktopCuaRpc<unknown>(
+          nodeId,
+          "computer.screenshot",
+          parsed.data,
+          { timeoutMs: 30_000 },
+        );
+        const reqBaseUrl = this.resolveRequestBaseUrl({
+          host: c.req.header("host"),
+          xForwardedProto: c.req.header("x-forwarded-proto"),
+        });
+        const materialized = this.materializeDesktopCuaScreenshot(raw, {
+          nodeId,
+          baseUrl: reqBaseUrl,
+        });
+        return c.json(materialized);
+      } catch (err) {
+        const mapped = mapDesktopCuaRestError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/nodes/:nodeId/computer/action", async (c) => {
+      let sensitiveText: string | undefined;
+      try {
+        const nodeId = c.req.param("nodeId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = DesktopCuaActionParamsSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        if (
+          (parsed.data.action === "type_text" || parsed.data.action === "set_value") &&
+          typeof parsed.data.text === "string"
+        ) {
+          sensitiveText = parsed.data.text;
+        }
+        const raw = await this.callDesktopCuaRpc<DesktopCuaActionResult>(
+          nodeId,
+          "computer.action",
+          parsed.data,
+          { timeoutMs: 30_000 },
+        );
+        return c.json(DesktopCuaActionResultSchema.parse(raw));
+      } catch (err) {
+        const mapped = mapDesktopCuaRestError(err, sensitiveText);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        if (sensitiveText && err instanceof Error) {
+          throw new Error(scrubRawTextFromErrorMessage(err.message, sensitiveText));
+        }
+        throw err;
       }
     });
 

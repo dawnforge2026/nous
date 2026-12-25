@@ -34,6 +34,10 @@ import {
   sanitizeSubprocessEnv,
   unwrapWindowsCommandShim,
 } from "./platform/process-tree.js";
+import {
+  probeDesktopCuaCapabilities,
+  resolveDesktopCuaHelperBinary,
+} from "./desktop-cua.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -278,6 +282,7 @@ export async function probeBrowserCapabilities(opts: {
 export async function runDoctor(opts: {
   manifestPath?: string;
   extraBinDirs?: string[];
+  desktopCuaHelperPath?: string | null;
 } = {}): Promise<DoctorReport> {
   const extraDirs = opts.extraBinDirs ?? [];
   const searchDirs = resolveBundledToolBinDirs({ extraDirs });
@@ -295,6 +300,10 @@ export async function runDoctor(opts: {
   const gitBin = findExecutableOnPath("git", searchDirs);
   const hcBin = findExecutableOnPath("hc", searchDirs) ?? findExecutableOnPath("herdr-core", searchDirs);
   const abBin = resolveAgentBrowserBinary(extraDirs);
+  const desktopCuaBin =
+    opts.desktopCuaHelperPath !== undefined
+      ? opts.desktopCuaHelperPath
+      : resolveDesktopCuaHelperBinary({ extraBinDirs: searchDirs });
   const acpSpecs = [
     ["agy-acp", "agy", null],
     ["codex-acp", "codex-acp", "@agentclientprotocol/codex-acp"],
@@ -308,11 +317,15 @@ export async function runDoctor(opts: {
       (pkgKey ? resolveNpmPackageBin(pkgKey, binName) : null),
   }));
 
-  // Probe all independent binary versions in parallel to avoid slow serial CreateProcess overhead on Windows
-  const [gitVer, hcVer, abVer, ...acpVers] = await Promise.all([
+  // Probe all independent binary versions and stateless Desktop CUA probe in parallel
+  const [gitVer, hcVer, abVer, desktopCuaCaps, ...acpVers] = await Promise.all([
     gitBin ? probeVersion(gitBin) : Promise.resolve(null),
     hcBin ? probeVersion(hcBin) : Promise.resolve(null),
     abBin ? probeVersion(abBin) : Promise.resolve(null),
+    probeDesktopCuaCapabilities({
+      helperPath: opts.desktopCuaHelperPath,
+      extraBinDirs: searchDirs,
+    }),
     ...acpBins.map((item) => (item.found ? probeVersion(item.found) : Promise.resolve(null))),
   ]);
 
@@ -392,6 +405,19 @@ export async function runDoctor(opts: {
     path: chromeBin,
   });
 
+  // 8. Native Desktop CUA helper (optional, stateless probe)
+  checks.push({
+    name: "desktop-cua",
+    status: desktopCuaCaps.available ? "ok" : "warn",
+    detectedVersion: desktopCuaCaps.helperVersion ?? desktopCuaCaps.provider,
+    path: desktopCuaBin,
+    note: desktopCuaCaps.available
+      ? undefined
+      : process.platform === "linux" && opts.desktopCuaHelperPath === undefined
+        ? "Native Desktop CUA helper targets macOS/Windows (provider: none); Web CUA & CLI tools remain available"
+        : `Native Desktop CUA unavailable (${desktopCuaCaps.unavailableReason ?? "HELPER_UNAVAILABLE"}); optional and disabled by default`,
+  });
+
   const healthy = checks.every((c) => c.status !== "missing");
 
   return {
@@ -406,6 +432,7 @@ export async function runDoctor(opts: {
       agentBrowser: Boolean(abBin),
       chromiumAvailable: Boolean(chromeBin),
       agentBrowserVersion: extractSemver(abVer),
+      desktopCua: desktopCuaCaps,
       osSandbox,
       cow: process.platform === "darwin" ? "apfs" : "none",
     },

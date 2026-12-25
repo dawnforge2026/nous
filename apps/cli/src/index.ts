@@ -12,6 +12,7 @@ import {
   resolveBundledToolBinDirs,
   runDoctor,
   syncManifestDependencies,
+  type DesktopCuaPolicyInput,
 } from "@nous/node-runtimes";
 import {
   BrowserActionNameSchema,
@@ -23,6 +24,14 @@ import {
   BrowserTakeoverCancelInputSchema,
   BrowserTakeoverCompleteInputSchema,
   BrowserTakeoverStatusSchema,
+  DesktopCuaActionNameSchema,
+  DesktopCuaActionParamsSchema,
+  DesktopCuaFocusPolicySchema,
+  DesktopCuaPointSpaceSchema,
+  DesktopCuaScreenshotParamsSchema,
+  DesktopCuaScrollDirectionSchema,
+  DesktopCuaSnapshotParamsSchema,
+  DesktopCuaWindowsParamsSchema,
   NodeDoctorSyncParamsSchema,
   NodeDoctorSyncScopeSchema,
   RollbackSessionRequestSchema,
@@ -187,6 +196,9 @@ export interface StartNodeRuntimeOptions {
   lookupExecutable?: (name: string, extraDirs?: string[]) => string | null;
   extraBinDirs?: string[];
   agentBrowserBinary?: string;
+  desktopCuaPolicy?: DesktopCuaPolicyInput;
+  desktopCuaHelperPath?: string | null;
+  profileRootDir?: string;
 }
 
 export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
@@ -224,6 +236,9 @@ export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
     l2CommandPatterns: profileCfg?.node.l2CommandPatterns,
     mcpServers: profileCfg?.node.mcpServers,
     providers,
+    desktopCuaPolicy: opts.desktopCuaPolicy ?? profileCfg?.node.desktopCua,
+    desktopCuaHelperPath: opts.desktopCuaHelperPath,
+    profileRootDir: opts.profileRootDir ?? profileCfg?.paths.rootDir,
     browserBridge: new BrowserBridge({
       ...(opts.agentBrowserBinary !== undefined ? { binaryPath: opts.agentBrowserBinary } : {}),
       extraBinDirs: bundledBinDirs,
@@ -247,6 +262,9 @@ export interface StartAllInOneRuntimeOptions extends StartHubRuntimeOptions {
   lookupExecutable?: (name: string, extraDirs?: string[]) => string | null;
   extraBinDirs?: string[];
   agentBrowserBinary?: string;
+  desktopCuaPolicy?: DesktopCuaPolicyInput;
+  desktopCuaHelperPath?: string | null;
+  profileRootDir?: string;
 }
 
 export async function startAllInOneRuntime(opts: StartAllInOneRuntimeOptions = {}) {
@@ -263,6 +281,9 @@ export async function startAllInOneRuntime(opts: StartAllInOneRuntimeOptions = {
       lookupExecutable: opts.lookupExecutable,
       extraBinDirs: opts.extraBinDirs,
       agentBrowserBinary: opts.agentBrowserBinary,
+      desktopCuaPolicy: opts.desktopCuaPolicy,
+      desktopCuaHelperPath: opts.desktopCuaHelperPath,
+      profileRootDir: opts.profileRootDir,
     });
     return {
       ...hubStarted,
@@ -308,6 +329,47 @@ function parseBoundedIntOption(
     throw new Error(`Invalid ${flagName} "${raw}": must be an integer between ${min} and ${max}.`);
   }
   return value;
+}
+
+function parseFiniteNumberOption(raw: string, flagName: string): number {
+  const trimmed = String(raw).trim();
+  if (!trimmed) {
+    throw new Error(`Invalid ${flagName} "${raw}": must be a finite number.`);
+  }
+  const value = Number(trimmed);
+  if (!Number.isFinite(value)) {
+    throw new Error(`Invalid ${flagName} "${raw}": must be a finite number.`);
+  }
+  return value;
+}
+
+function parseDesktopCuaBoundsOption(raw: string): {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+} {
+  const parts = String(raw)
+    .split(",")
+    .map((entry) => entry.trim());
+  if (parts.length !== 4 || parts.some((entry) => entry.length === 0)) {
+    throw new Error(
+      `Invalid --bounds "${raw}": expected 4 comma-separated numbers "x,y,width,height".`,
+    );
+  }
+  const nums = parts.map((entry) => Number(entry));
+  if (nums.some((n) => !Number.isFinite(n))) {
+    throw new Error(
+      `Invalid --bounds "${raw}": expected 4 finite numbers "x,y,width,height".`,
+    );
+  }
+  const [x, y, width, height] = nums as [number, number, number, number];
+  if (width < 0 || height < 0) {
+    throw new Error(
+      `Invalid --bounds "${raw}": width and height must be non-negative.`,
+    );
+  }
+  return { x, y, width, height };
 }
 
 function collectBrowserFiles(raw: string, previous?: string[]): string[] {
@@ -2618,6 +2680,289 @@ export function buildCli(): Command {
             loginUrlPattern: opts.loginPattern,
             ...(opts.expectedSelector ? { expectedSelector: opts.expectedSelector } : {}),
           }),
+        }),
+        g.json,
+      );
+    });
+
+  const computerCmd = program
+    .command("computer")
+    .description(
+      "Inspect and drive opt-in Native Desktop CUA (macOS/Windows) windows, accessibility trees, screenshots, and actions",
+    );
+  const resolveComputerNodeId = async (explicitNodeId?: string): Promise<string> => {
+    if (explicitNodeId?.trim()) return explicitNodeId.trim();
+    if (process.env.NOUS_NODE_ID?.trim()) return process.env.NOUS_NODE_ID.trim();
+    const res = (await hubApi("/api/v1/nodes")) as {
+      nodes?: Array<{
+        id: string;
+        status?: string;
+        capabilities?: { desktopCua?: { available?: boolean } };
+      }>;
+    };
+    const nodes = Array.isArray(res?.nodes) ? res.nodes : [];
+    const online = nodes.filter((n) => n.status === "online");
+    if (online.length === 1) {
+      return online[0]!.id;
+    }
+    if (online.length > 1) {
+      const cuaCapable = online.filter((n) => n.capabilities?.desktopCua?.available);
+      if (cuaCapable.length === 1) {
+        return cuaCapable[0]!.id;
+      }
+      throw new Error(
+        `Multiple online nodes available (${online.map((n) => n.id).join(", ")}). Pass --node <nodeId>.`,
+      );
+    }
+    throw new Error("No online nodes found on Hub. Start a node or pass --node <nodeId>.");
+  };
+  computerCmd
+    .command("capabilities")
+    .description("Probe Native Desktop CUA availability, provider, permissions, and session state on a node")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const nodeId = await resolveComputerNodeId(opts.node);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/capabilities`),
+        g.json,
+      );
+    });
+  computerCmd
+    .command("apps")
+    .description("List running desktop applications with OS-verified identities on a node")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const nodeId = await resolveComputerNodeId(opts.node);
+      printOut(await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/apps`), g.json);
+    });
+  computerCmd
+    .command("windows")
+    .description("List desktop windows with bounds, DPI scale, minimized, focused, and elevated flags")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--app <appId>", "Filter windows by verified application ID")
+    .option("--no-minimized", "Exclude minimized windows")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const rawParams: Record<string, unknown> = {
+        ...(opts.app !== undefined ? { appId: String(opts.app) } : {}),
+        includeMinimized: opts.minimized !== false,
+      };
+      const parsed = DesktopCuaWindowsParamsSchema.safeParse(rawParams);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid computer windows options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      const nodeId = await resolveComputerNodeId(opts.node);
+      const qs = new URLSearchParams();
+      if (parsed.data.appId !== undefined) qs.set("appId", parsed.data.appId);
+      if (!parsed.data.includeMinimized) qs.set("includeMinimized", "false");
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/windows${suffix}`),
+        g.json,
+      );
+    });
+  computerCmd
+    .command("snapshot")
+    .description("Capture a password-redacted accessibility tree snapshot (@uN refs) for a desktop window")
+    .requiredOption("--window <windowId>", "Target desktop window ID")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--max-depth <n>", "Maximum accessibility tree traversal depth (1..16)")
+    .option("--all-nodes", "Include non-interactive accessibility nodes (sets interactiveOnly=false)", false)
+    .option("--delta", "Return incremental treeDiff against previous snapshot", false)
+    .option("--base-snapshot <id>", "Optional base snapshot ID for delta diffing")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const rawPayload: Record<string, unknown> = {
+        windowId: String(opts.window).trim(),
+        ...(opts.maxDepth !== undefined
+          ? { maxDepth: parseBoundedIntOption(opts.maxDepth, "--max-depth", 1, 16) }
+          : {}),
+        interactiveOnly: !opts.allNodes,
+        delta: Boolean(opts.delta),
+        ...(opts.baseSnapshot !== undefined
+          ? { baseSnapshotId: String(opts.baseSnapshot).trim() }
+          : {}),
+      };
+      const parsed = DesktopCuaSnapshotParamsSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid computer snapshot options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      const nodeId = await resolveComputerNodeId(opts.node);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/snapshot`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+        }),
+        g.json,
+      );
+    });
+  computerCmd
+    .command("screenshot")
+    .description("Capture a password-masked window screenshot stored as a 15m TTL Hub ArtifactRef")
+    .requiredOption("--window <windowId>", "Target desktop window ID")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--annotated", "Overlay @uN interactive element boxes on screenshot", false)
+    .option("--format <format>", "Image format: jpeg|png")
+    .option("--quality <n>", "JPEG encoding quality (30..95)")
+    .option("--max-width <n>", "Maximum image width in pixels (320..1920)")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const rawPayload: Record<string, unknown> = {
+        windowId: String(opts.window).trim(),
+        annotated: Boolean(opts.annotated),
+        ...(opts.format !== undefined ? { format: String(opts.format).trim() } : {}),
+        ...(opts.quality !== undefined
+          ? { quality: parseBoundedIntOption(opts.quality, "--quality", 30, 95) }
+          : {}),
+        ...(opts.maxWidth !== undefined
+          ? { maxWidth: parseBoundedIntOption(opts.maxWidth, "--max-width", 320, 1920) }
+          : {}),
+      };
+      const parsed = DesktopCuaScreenshotParamsSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid computer screenshot options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      const nodeId = await resolveComputerNodeId(opts.node);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/screenshot`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+        }),
+        g.json,
+      );
+    });
+  computerCmd
+    .command("action")
+    .description("Execute a structured Native Desktop CUA action on a window or application")
+    .requiredOption("--action <action>", DesktopCuaActionNameSchema.options.join("|"))
+    .option("--window <windowId>", "Target desktop window ID (required except for launch_app)")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--target <ref>", "Element ref from snapshot (e.g. @u12)")
+    .option("--snapshot <id>", "Snapshot ID associated with --target")
+    .option("--point-x <n>", "Point X coordinate (requires --point-y and --point-space)")
+    .option("--point-y <n>", "Point Y coordinate (requires --point-x and --point-space)")
+    .option("--point-space <space>", `Point coordinate space: ${DesktopCuaPointSpaceSchema.options.join("|")}`)
+    .option("--screenshot <id>", "Optional screenshot ID associated with --point-x/--point-y")
+    .option("--text <text>", "Text payload for type_text or set_value")
+    .option("--keys <keys>", "Comma-separated key chord names for press_key (1..8 keys, e.g. Meta,k)")
+    .option("--direction <direction>", `Scroll direction: ${DesktopCuaScrollDirectionSchema.options.join("|")}`)
+    .option("--amount <n>", "Scroll amount (1..20000)")
+    .option("--bounds <x,y,w,h>", "Target window logical rect for move_resize (x,y,width,height)")
+    .option("--app <appId>", "Verified application ID for launch_app")
+    .option("--focus-policy <policy>", `Window focus policy: ${DesktopCuaFocusPolicySchema.options.join("|")}`)
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const hasAnyPointFlag =
+        opts.pointX !== undefined ||
+        opts.pointY !== undefined ||
+        opts.pointSpace !== undefined ||
+        opts.screenshot !== undefined;
+      let point: Record<string, unknown> | undefined;
+      if (hasAnyPointFlag) {
+        if (
+          opts.pointX === undefined ||
+          opts.pointY === undefined ||
+          opts.pointSpace === undefined
+        ) {
+          throw new Error(
+            "Invalid point options: --point-x, --point-y, and --point-space must all be provided together.",
+          );
+        }
+        point = {
+          x: parseFiniteNumberOption(opts.pointX, "--point-x"),
+          y: parseFiniteNumberOption(opts.pointY, "--point-y"),
+          space: String(opts.pointSpace).trim(),
+          ...(opts.screenshot !== undefined ? { screenshotId: String(opts.screenshot).trim() } : {}),
+        };
+      }
+      let keys: string[] | undefined;
+      if (opts.keys !== undefined) {
+        keys = String(opts.keys)
+          .split(",")
+          .map((k) => k.trim())
+          .filter(Boolean);
+        if (keys.length === 0) {
+          throw new Error("Invalid --keys: provide 1..8 comma-separated key names.");
+        }
+      }
+      const rawPayload: Record<string, unknown> = {
+        action: String(opts.action).trim(),
+        ...(opts.window !== undefined ? { windowId: String(opts.window).trim() } : {}),
+        ...(opts.target !== undefined ? { target: String(opts.target).trim() } : {}),
+        ...(opts.snapshot !== undefined ? { snapshotId: String(opts.snapshot).trim() } : {}),
+        ...(point !== undefined ? { point } : {}),
+        ...(opts.text !== undefined ? { text: String(opts.text) } : {}),
+        ...(keys !== undefined ? { keys } : {}),
+        ...(opts.direction !== undefined ? { direction: String(opts.direction).trim() } : {}),
+        ...(opts.amount !== undefined
+          ? { amount: parseBoundedIntOption(opts.amount, "--amount", 1, 20_000) }
+          : {}),
+        ...(opts.bounds !== undefined ? { bounds: parseDesktopCuaBoundsOption(opts.bounds) } : {}),
+        ...(opts.app !== undefined ? { appId: String(opts.app).trim() } : {}),
+        ...(opts.focusPolicy !== undefined
+          ? { focusPolicy: String(opts.focusPolicy).trim() }
+          : {}),
+      };
+      const parsed = DesktopCuaActionParamsSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid computer action options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      if (parsed.data.action === "launch_app" && !parsed.data.appId) {
+        throw new Error(
+          "Invalid computer action options: --app <appId> is required when --action is 'launch_app'.",
+        );
+      }
+      if (parsed.data.action !== "launch_app" && !parsed.data.windowId) {
+        throw new Error(
+          `Invalid computer action options: --window <windowId> is required when --action is '${parsed.data.action}'.`,
+        );
+      }
+      if (parsed.data.action === "press_key" && (!parsed.data.keys || parsed.data.keys.length === 0)) {
+        throw new Error(
+          "Invalid computer action options: --keys <k1,k2> is required when --action is 'press_key'.",
+        );
+      }
+      if (parsed.data.action === "scroll" && !parsed.data.direction) {
+        throw new Error(
+          "Invalid computer action options: --direction <up|down|left|right> is required when --action is 'scroll'.",
+        );
+      }
+      if (parsed.data.action === "move_resize" && !parsed.data.bounds) {
+        throw new Error(
+          "Invalid computer action options: --bounds <x,y,w,h> is required when --action is 'move_resize'.",
+        );
+      }
+      if (
+        (parsed.data.action === "type_text" || parsed.data.action === "set_value") &&
+        parsed.data.text === undefined
+      ) {
+        throw new Error(
+          `Invalid computer action options: --text <text> is required when --action is '${parsed.data.action}'.`,
+        );
+      }
+      const nodeId = await resolveComputerNodeId(opts.node);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/action`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
         }),
         g.json,
       );
