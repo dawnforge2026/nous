@@ -43,6 +43,7 @@ export interface CommandPaletteProps {
   workstreams?: WorkstreamSummary[];
   theme: "light" | "dark";
   inboxCount: number;
+  pendingTakeoverCount?: number;
   onSelectSession: (sessionId: string, turnIndex?: number) => void;
   onSelectBot: (botId: string) => void;
   onSelectProject: (projectId: string) => void;
@@ -201,6 +202,7 @@ export function CommandPalette({
   workstreams = [],
   theme,
   inboxCount,
+  pendingTakeoverCount = 0,
   onSelectSession,
   onSelectBot,
   onSelectProject,
@@ -796,12 +798,15 @@ export function CommandPalette({
                 </span>
               </Command.Item>
               <Command.Item
-                value="action goto browser 浏览器 实时接管"
+                value="action goto browser 浏览器 浏览器接管 登录态 实时接管"
                 onSelect={() => closeAfter(() => onNavigate("browser"))}
               >
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  <Globe size={15} /> 浏览器实时接管
+                  <Globe size={15} /> 浏览器接管
                 </span>
+                {pendingTakeoverCount > 0 && (
+                  <span className="ui-badge ui-badge-warn">{pendingTakeoverCount}</span>
+                )}
               </Command.Item>
               <Command.Item
                 value="action goto settings 跳转设置 系统设置 全局规则"

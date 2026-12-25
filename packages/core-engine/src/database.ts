@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { resolveDefaultContextWindowTokens } from "./continuity.js";
 
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 12;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -322,6 +322,50 @@ CREATE VIRTUAL TABLE IF NOT EXISTS workstream_docs_fts USING fts5(
   title,
   content_md,
   tokenize = 'trigram'
+);
+
+-- 21. 浏览器人工接管状态机表（持久化异步接管，复用 sessions.status='paused'，不修改 CHECK 约束）
+CREATE TABLE IF NOT EXISTS browser_takeovers (
+  id                     TEXT PRIMARY KEY,
+  session_id             TEXT NOT NULL,
+  bot_id                 TEXT,
+  node_id                TEXT NOT NULL,
+  profile_id             TEXT NOT NULL,
+  lease_id               TEXT,
+  tab_label              TEXT,
+  origin                 TEXT NOT NULL CHECK(origin IN ('bot_request', 'human_interrupt')),
+  status                 TEXT NOT NULL CHECK(status IN ('waiting_human', 'in_progress', 'completed', 'cancelled', 'expired', 'superseded')),
+  reason                 TEXT NOT NULL,
+  hint_url               TEXT,
+  check_url              TEXT,
+  login_url_pattern      TEXT,
+  screenshot_artifact_id TEXT,
+  requested_generation   INTEGER NOT NULL,
+  turn_index             INTEGER,
+  resolved_by            TEXT,
+  resolution_note        TEXT,
+  resolved_url           TEXT,
+  sso_status             TEXT,
+  resume_dispatched_at   INTEGER,
+  created_at             INTEGER NOT NULL,
+  updated_at             INTEGER NOT NULL,
+  expires_at             INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_browser_takeovers_status_created ON browser_takeovers(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_browser_takeovers_session_status ON browser_takeovers(session_id, status);
+
+-- 22. 浏览器档案健康元数据（跨重启持久化 check_url / login_url_pattern / 最近 SSO 检查结果）
+CREATE TABLE IF NOT EXISTS browser_profiles_meta (
+  node_id           TEXT NOT NULL,
+  profile_id        TEXT NOT NULL,
+  check_url         TEXT,
+  login_url_pattern TEXT,
+  last_sso_status   TEXT,
+  last_sso_url      TEXT,
+  last_sso_detail   TEXT,
+  last_checked_at   INTEGER,
+  updated_at        INTEGER NOT NULL,
+  PRIMARY KEY (node_id, profile_id)
 );
 `;
 

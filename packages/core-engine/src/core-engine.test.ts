@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  BrowserProfileMetaSchema,
+  BrowserTakeoverRecordSchema,
   RolloverChainResponseSchema,
   TaskTraceResponseSchema,
   WORKSTREAM_BRIEF_MAX_BYTES,
@@ -4898,9 +4900,9 @@ describe("@nous/core-engine", () => {
     raw.close();
 
     const migrated = new CoreDatabase(dbPath);
-    expect(SCHEMA_VERSION).toBe(11);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(11);
     const meta = migrated.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get() as { value: string };
-    expect(meta.value).toBe("11");
+    expect(meta.value).toBe(String(SCHEMA_VERSION));
 
     // idx_events_kind_created exists
     const idx = migrated.db
@@ -5199,6 +5201,1145 @@ describe("@nous/core-engine", () => {
     expect(orch.getSession(childGuestSource.id)?.workstreamId).toBeNull();
     expect(orch.getSession(childNonOwnerTraffic.id)?.workstreamId).toBeNull();
     expect(orch.getSession(childOtherWs.id)?.workstreamId).toBe(wsOther.id);
+
+    db.close();
+  });
+
+  it("v0.7.3: assertCanRollback enforces SESSION_NOT_FOUND/SESSION_CLOSED/CHECKPOINT_IN_PROGRESS/INVALID_ROLLBACK_TARGET while allowing targetTurn === turnCount", () => {
+    const { db, orch, bot } = setupEngine();
+
+    const expectGuardrail = (fn: () => unknown, expectedCode: string): void => {
+      let caught: unknown;
+      try {
+        fn();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(GuardrailError);
+      expect((caught as GuardrailError).code).toBe(expectedCode);
+    };
+
+    // 1. Missing session -> SESSION_NOT_FOUND
+    expectGuardrail(() => orch.assertCanRollback("sess_missing", 0), "SESSION_NOT_FOUND");
+    expectGuardrail(
+      () => orch.prepareRollback({ sessionId: "sess_missing", targetTurn: 0, supportsNativeRollback: false }),
+      "SESSION_NOT_FOUND",
+    );
+
+    // 2. Active session with 2 turns: valid targets [0, 1, 2], invalid [-1, 1.5, NaN, 3]
+    const sess = orch.createSession({ botId: bot.id, worktreePath: "/tmp/wt-assert-rb" });
+    const t1 = orch.submitTurn({ callerId: "test", requestId: "v073-rb-t1", sessionId: sess.id, userPrompt: "Turn 1" });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: "Done 1" },
+    });
+    // Session is now in 'checkpointing' because it has worktreePath
+    expect(orch.getSession(sess.id)?.status).toBe("checkpointing");
+    expectGuardrail(() => orch.assertCanRollback(sess.id, 0), "CHECKPOINT_IN_PROGRESS");
+    expectGuardrail(
+      () => orch.prepareRollback({ sessionId: sess.id, targetTurn: 0, supportsNativeRollback: false }),
+      "CHECKPOINT_IN_PROGRESS",
+    );
+
+    // Complete checkpoint -> session returns to idle
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: {
+        type: "checkpoint",
+        turnIndex: 1,
+        refName: "refs/agentos/checkpoints/test/turn/1",
+        commitOid: "1111111aaaaaaa",
+      },
+    });
+    expect(orch.getSession(sess.id)?.status).toBe("idle");
+
+    // targetTurn === turnCount (1) and 0 are BOTH allowed
+    expect(orch.assertCanRollback(sess.id, 1).id).toBe(sess.id);
+    expect(orch.assertCanRollback(sess.id, 0).id).toBe(sess.id);
+
+    // Invalid targetTurn values rejected
+    for (const badTarget of [-1, 1.5, Number.NaN, 2, 99]) {
+      expectGuardrail(() => orch.assertCanRollback(sess.id, badTarget), "INVALID_ROLLBACK_TARGET");
+      expectGuardrail(
+        () => orch.prepareRollback({ sessionId: sess.id, targetTurn: badTarget, supportsNativeRollback: false }),
+        "INVALID_ROLLBACK_TARGET",
+      );
+    }
+
+    // 3. Closed session -> SESSION_CLOSED
+    const ws = orch.createWorkstream({ title: "Close Test Workstream" });
+    orch.bindSessionToWorkstream(sess.id, ws.id);
+    orch.archiveWorkstream(ws.id, { closeSessions: true });
+    expect(orch.getSession(sess.id)?.status).toBe("closed");
+    expectGuardrail(() => orch.assertCanRollback(sess.id, 0), "SESSION_CLOSED");
+    expectGuardrail(
+      () => orch.prepareRollback({ sessionId: sess.id, targetTurn: 0, supportsNativeRollback: false }),
+      "SESSION_CLOSED",
+    );
+
+    // 4. Rolled-over session -> SESSION_CLOSED (even if status were not closed, rolledOverTo !== null blocks it)
+    const sRoll = orch.createSession({ botId: bot.id, contextWindowTokens: 100_000 });
+    const rt1 = orch.submitTurn({ callerId: "test", requestId: "v073-ro-1", sessionId: sRoll.id, userPrompt: "Fill ctx" });
+    orch.ingestTurnEvent({
+      sessionId: sRoll.id,
+      runId: rt1.runId,
+      generation: rt1.generation,
+      event: { type: "usage", inputTokens: 90_000, cachedTokens: 0, outputTokens: 1_000, peakContextTokens: 90_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sRoll.id,
+      runId: rt1.runId,
+      generation: rt1.generation,
+      event: { type: "done", finalText: "Almost full" },
+    });
+    const rt2 = orch.submitTurn({ callerId: "test", requestId: "v073-ro-2", sessionId: sRoll.id, userPrompt: "Trigger rollover" });
+    expect(rt2.rolledOverFrom).toBe(sRoll.id);
+    expect(orch.getSession(sRoll.id)?.rolledOverTo).toBe(rt2.sessionId);
+    expectGuardrail(() => orch.assertCanRollback(sRoll.id, 0), "SESSION_CLOSED");
+
+    // Verify rolledOverTo check holds independently of status
+    db.db.prepare("UPDATE sessions SET status = 'idle' WHERE id = ?").run(sRoll.id);
+    expectGuardrail(() => orch.assertCanRollback(sRoll.id, 0), "SESSION_CLOSED");
+
+    db.close();
+  });
+
+  it("v0.7.3: getLatestCheckpointForTurn returns latest non-superseded checkpoint and ignores superseded ones after rollback", () => {
+    const { db, orch, bot } = setupEngine();
+    const sess = orch.createSession({ botId: bot.id, worktreePath: "/tmp/wt-cp-lookup" });
+
+    expect(orch.getLatestCheckpointForTurn(sess.id, 0)).toBeNull();
+    expect(orch.getLatestCheckpointForTurn(sess.id, 1)).toBeNull();
+    expect(orch.getLatestCheckpointForTurn(sess.id, -1)).toBeNull();
+
+    const t1 = orch.submitTurn({ callerId: "test", requestId: "v073-cp-1", sessionId: sess.id, userPrompt: "Turn 1" });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: "Done 1" },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: {
+        type: "checkpoint",
+        turnIndex: 1,
+        refName: "refs/agentos/checkpoints/s/turn/1-first",
+        commitOid: "aaaaaaa1111111",
+      },
+    });
+    // A second checkpoint recorded for turn 1 supersedes the first by seq DESC
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: {
+        type: "checkpoint",
+        turnIndex: 1,
+        refName: "refs/agentos/checkpoints/s/turn/1-latest",
+        commitOid: "bbbbbbb2222222",
+      },
+    });
+
+    expect(orch.getLatestCheckpointForTurn(sess.id, 1)).toEqual({
+      refName: "refs/agentos/checkpoints/s/turn/1-latest",
+      commitOid: "bbbbbbb2222222",
+    });
+
+    // Rollback to turn 0 marks turn 1's checkpoints superseded -> lookup MUST return null
+    orch.prepareRollback({
+      sessionId: sess.id,
+      targetTurn: 0,
+      supportsNativeRollback: false,
+      restoreSkippedReason: "chat_only",
+    });
+    expect(orch.getLatestCheckpointForTurn(sess.id, 1)).toBeNull();
+
+    // New turn 1 checkpoint is visible again
+    const t1b = orch.submitTurn({ callerId: "test", requestId: "v073-cp-1b", sessionId: sess.id, userPrompt: "Turn 1 retry" });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1b.runId,
+      generation: t1b.generation,
+      event: { type: "done", finalText: "Done 1b" },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1b.runId,
+      generation: t1b.generation,
+      event: {
+        type: "checkpoint",
+        turnIndex: 1,
+        refName: "refs/agentos/checkpoints/s/turn/1-branch2",
+        commitOid: "ccccccc3333333",
+      },
+    });
+    expect(orch.getLatestCheckpointForTurn(sess.id, 1)).toEqual({
+      refName: "refs/agentos/checkpoints/s/turn/1-branch2",
+      commitOid: "ccccccc3333333",
+    });
+
+    db.close();
+  });
+
+  it("v0.7.3: prepareRollback cancels active/stalled/interrupted jobs, retires turn/approval/checkpoint outbox, enqueues control node.cancel, restores step_count, and omits implicit HEAD refName", () => {
+    const { db, orch, bot } = setupEngine();
+    const sess = orch.createSession({ botId: bot.id });
+
+    // Turn 1: 2 tool_call events -> stepCount = 2
+    const t1 = orch.submitTurn({ callerId: "test", requestId: "v073-pr-t1", sessionId: sess.id, userPrompt: "Turn 1" });
+    for (const eff of orch.claimPendingOutbox("turn", 10)) {
+      orch.markOutboxDone(eff.id);
+    }
+    for (let i = 1; i <= 2; i++) {
+      orch.ingestTurnEvent({
+        sessionId: sess.id,
+        runId: t1.runId,
+        generation: t1.generation,
+        event: { type: "tool_start", callId: `c1-${i}`, name: "shell", input: { cmd: `echo ${i}` } },
+      });
+    }
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: "Turn 1 done" },
+    });
+    expect(orch.getSession(sess.id)?.stepCount).toBe(2);
+
+    // Turn 2: 3 tool_call events + waiting_approval (active run!) + pending approval_resolve & git.checkpoint outbox effects
+    const t2 = orch.submitTurn({ callerId: "test", requestId: "v073-pr-t2", sessionId: sess.id, userPrompt: "Turn 2" });
+    for (let i = 1; i <= 3; i++) {
+      orch.ingestTurnEvent({
+        sessionId: sess.id,
+        runId: t2.runId,
+        generation: t2.generation,
+        event: { type: "tool_start", callId: `c2-${i}`, name: "shell", input: { cmd: `echo ${i}` } },
+      });
+    }
+    expect(orch.getSession(sess.id)?.stepCount).toBe(5);
+
+    // Move turn 2 job into waiting_approval, plus seed stalled & interrupted_unknown jobs and pending/inflight outbox effects
+    orch.recordApprovalRequest({
+      approvalId: "apr-rb-1",
+      sessionId: sess.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      source: "acp_permission_request",
+      level: "L2",
+      toolName: "shell",
+      summary: "Run command",
+      commandPreview: "echo hi",
+      createdAt: Date.now(),
+    });
+    expect(orch.listPendingApprovals()).toHaveLength(1);
+    const now = Date.now();
+    db.db
+      .prepare(
+        `INSERT INTO jobs (id, session_id, run_id, node_id, generation, state, created_at, last_activity_at)
+         VALUES (?, ?, ?, ?, ?, 'stalled', ?, ?)`,
+      )
+      .run("job_stalled_1", sess.id, "run_stalled_1", "node-1", t2.generation, now, now);
+    db.db
+      .prepare(
+        `INSERT INTO jobs (id, session_id, run_id, node_id, generation, state, created_at, last_activity_at)
+         VALUES (?, ?, ?, ?, ?, 'interrupted_unknown', ?, ?)`,
+      )
+      .run("job_interrupted_1", sess.id, "run_interrupted_1", "node-1", t2.generation, now, now);
+
+    // Claim turn 2's node.run_turn first so it is inflight before seeding an inflight git.checkpoint
+    const claimedRunTurns = orch.claimPendingOutbox("turn", 10);
+    const turn2RunEffect = claimedRunTurns.find((e) => e.runId === t2.runId);
+    expect(turn2RunEffect).toBeDefined();
+
+    // Seed pending/inflight policy.approval_resolve and git.checkpoint effects
+    db.db
+      .prepare(
+        `INSERT INTO outbox_effects (id, lane, session_id, run_id, generation, effect_type, target, payload_json, status, created_at, updated_at)
+         VALUES (?, 'control', ?, ?, ?, 'policy.approval_resolve', ?, ?, 'pending', ?, ?)`,
+      )
+      .run("eff_apr_1", sess.id, t2.runId, t2.generation, "node-1", "{}", now, now);
+    db.db
+      .prepare(
+        `INSERT INTO outbox_effects (id, lane, session_id, run_id, generation, effect_type, target, payload_json, status, created_at, updated_at)
+         VALUES (?, 'checkpoint', ?, ?, ?, 'git.checkpoint', ?, ?, 'inflight', ?, ?)`,
+      )
+      .run("eff_cp_1", sess.id, t2.runId, t2.generation, "node-1", "{}", now, now);
+
+    // Roll back to Turn 1 (without refName, with restoreSkippedReason: "no_worktree")
+    const rb1 = orch.prepareRollback({
+      sessionId: sess.id,
+      targetTurn: 1,
+      supportsNativeRollback: false,
+      restoreSkippedReason: "no_worktree",
+    });
+
+    expect(rb1.turnCount).toBe(1);
+    expect(rb1.stepCount).toBe(2);
+    expect(rb1.status).toBe("idle");
+    expect(rb1.generation).toBe(t2.generation + 1);
+    expect(orch.listPendingApprovals()).toHaveLength(0);
+
+    // All 3 jobs (waiting_approval, stalled, interrupted_unknown) MUST be cancelled
+    const jobStates = db.db
+      .prepare("SELECT id, state FROM jobs WHERE session_id = ? AND id IN (?, 'job_stalled_1', 'job_interrupted_1')")
+      .all(sess.id, t2.jobId) as Array<{ id: string; state: string }>;
+    expect(jobStates).toHaveLength(3);
+    for (const j of jobStates) {
+      expect(j.state).toBe("cancelled");
+    }
+
+    // All 3 outbox effects (node.run_turn inflight, policy.approval_resolve pending, git.checkpoint inflight) MUST be retired
+    const effectStatuses = db.db
+      .prepare("SELECT id, status FROM outbox_effects WHERE id IN (?, 'eff_apr_1', 'eff_cp_1')")
+      .all(turn2RunEffect!.id) as Array<{ id: string; status: string }>;
+    expect(effectStatuses).toHaveLength(3);
+    for (const e of effectStatuses) {
+      expect(e.status).toBe("retired");
+    }
+
+    // Control-lane node.cancel effect MUST be enqueued in same tx with exact cancelSessionTree payload schema
+    const controlCancels = orch.claimPendingOutbox("control", 10).filter((e) => e.effectType === "node.cancel");
+    expect(controlCancels).toHaveLength(1);
+    expect(controlCancels[0]?.sessionId).toBe(sess.id);
+    expect(controlCancels[0]?.target).toBe(sess.nodeId);
+    expect(controlCancels[0]?.generation).toBe(rb1.generation);
+    expect(controlCancels[0]?.payload).toEqual({
+      sessionId: sess.id,
+      newGeneration: rb1.generation,
+      reason: "rollback",
+    });
+
+    // Durable rollback event has restoreSkippedReason and NO refName
+    const rb1Events = orch.listSessionEvents(sess.id).filter((e) => e.kind === "rollback");
+    expect(rb1Events).toHaveLength(1);
+    const rb1Payload = rb1Events[0]?.payload as Record<string, unknown>;
+    expect(rb1Payload.restoreSkippedReason).toBe("no_worktree");
+    expect("refName" in rb1Payload).toBe(false);
+
+    // Now roll back idle session to Turn 0 (without refName, with restoreSkippedReason: "chat_only"):
+    // - stepCount becomes 0
+    // - NO node.cancel enqueued because session had no active run
+    // - rollback event MUST NOT fabricate refName: "HEAD"
+    const rb0 = orch.prepareRollback({
+      sessionId: sess.id,
+      targetTurn: 0,
+      supportsNativeRollback: false,
+      restoreSkippedReason: "chat_only",
+    });
+    expect(rb0.turnCount).toBe(0);
+    expect(rb0.stepCount).toBe(0);
+
+    const extraCancels = orch.claimPendingOutbox("control", 10).filter((e) => e.effectType === "node.cancel");
+    expect(extraCancels).toHaveLength(0);
+
+    const allRbEvents = orch.listSessionEvents(sess.id).filter((e) => e.kind === "rollback");
+    const rb0Payload = allRbEvents[allRbEvents.length - 1]?.payload as Record<string, unknown>;
+    expect(rb0Payload.targetTurnIndex).toBe(0);
+    expect(rb0Payload.restoreSkippedReason).toBe("chat_only");
+    expect("refName" in rb0Payload).toBe(false);
+
+    // Rolling back with explicit targetTurn === turnCount (0 -> 0) and explicit refName records refName cleanly
+    const rbSame = orch.prepareRollback({
+      sessionId: sess.id,
+      targetTurn: 0,
+      supportsNativeRollback: false,
+      refName: "HEAD",
+      restoredFiles: 1,
+    });
+    expect(rbSame.turnCount).toBe(0);
+    const latestRb = orch.listSessionEvents(sess.id).filter((e) => e.kind === "rollback").at(-1);
+    const latestPayload = latestRb?.payload as Record<string, unknown>;
+    expect(latestPayload.refName).toBe("HEAD");
+    expect(latestPayload.restoredFiles).toBe(1);
+    expect("restoreSkippedReason" in latestPayload).toBe(false);
+
+    db.close();
+  });
+
+  it("v0.7.3: markOutboxFailed strictly no-ops on retired outbox effects (never resurrects or injects OUTBOX_DISPATCH_FAILED)", () => {
+    const { db, orch, bot } = setupEngine();
+    const sess = orch.createSession({ botId: bot.id });
+
+    // Submit Turn 1 and claim its node.run_turn effect (status = 'inflight')
+    const t1 = orch.submitTurn({ callerId: "test", requestId: "v073-ret-1", sessionId: sess.id, userPrompt: "Old prompt" });
+    const claimed = orch.claimPendingOutbox("turn", 10);
+    const oldEffect = claimed.find((e) => e.runId === t1.runId);
+    expect(oldEffect).toBeDefined();
+
+    // Roll back to Turn 0 -> retires the inflight node.run_turn effect
+    orch.prepareRollback({ sessionId: sess.id, targetTurn: 0, supportsNativeRollback: false });
+    const retiredRow = db.db
+      .prepare("SELECT status FROM outbox_effects WHERE id = ?")
+      .get(oldEffect!.id) as { status: string };
+    expect(retiredRow.status).toBe("retired");
+
+    // Submit a brand-new Turn 1 immediately after rollback
+    const t1New = orch.submitTurn({
+      callerId: "test",
+      requestId: "v073-ret-2",
+      sessionId: sess.id,
+      userPrompt: "Edited prompt",
+    });
+    expect(orch.getSession(sess.id)?.status).toBe("running");
+
+    // Now the stale RPC for the retired effect fails (both retryable=true AND retryable=false)
+    const retryRes = orch.markOutboxFailed(oldEffect!.id, "transient rpc timeout", true);
+    expect(retryRes).toEqual({ deadLettered: false });
+
+    const fatalRes = orch.markOutboxFailed(oldEffect!.id, "fatal rpc abort", false);
+    expect(fatalRes).toEqual({ deadLettered: false });
+
+    // Retired effect MUST remain 'retired' (never resurrected to 'pending' or changed to 'dead')
+    const afterRow = db.db
+      .prepare("SELECT status, last_error FROM outbox_effects WHERE id = ?")
+      .get(oldEffect!.id) as { status: string; last_error: string | null };
+    expect(afterRow.status).toBe("retired");
+    expect(afterRow.last_error).toBe("rollback");
+
+    // Active new Turn 1 session & job MUST remain untouched, with ZERO OUTBOX_DISPATCH_FAILED events
+    expect(orch.getSession(sess.id)?.status).toBe("running");
+    const newJob = db.db.prepare("SELECT state FROM jobs WHERE id = ?").get(t1New.jobId) as { state: string };
+    expect(newJob.state).toBe("queued");
+    const errEvents = orch.listSessionEvents(sess.id).filter((e) => e.kind === "error");
+    expect(errEvents).toHaveLength(0);
+
+    db.close();
+  });
+
+  it("v0.7.3: submitTurn preserves continuityBrief on rollover successor Turn-1 retry and queries last 16 conversational events directly without tool-heavy truncation", () => {
+    const { db, orch, bot } = setupEngine();
+    orch.updateBot(bot.id, { tokenBudgetPerRoot: 0 });
+
+    // Part A: Rollover successor Turn 1 fails -> rollback to Turn 0 -> retry Turn 1 MUST still inject continuityBrief!
+    const sOrig = orch.createSession({ botId: bot.id, contextWindowTokens: 100_000 });
+    const o1 = orch.submitTurn({
+      callerId: "test",
+      requestId: "v073-ho-o1",
+      sessionId: sOrig.id,
+      userPrompt: "Implement auth middleware in src/auth/jwt-guard.ts",
+    });
+    orch.ingestTurnEvent({
+      sessionId: sOrig.id,
+      runId: o1.runId,
+      generation: o1.generation,
+      event: { type: "usage", inputTokens: 90_000, cachedTokens: 0, outputTokens: 1_000, peakContextTokens: 90_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sOrig.id,
+      runId: o1.runId,
+      generation: o1.generation,
+      event: { type: "done", finalText: "Finished jwt-guard.ts and verified tests." },
+    });
+
+    const rolledTurn = orch.submitTurn({
+      callerId: "test",
+      requestId: "v073-ho-o2",
+      sessionId: sOrig.id,
+      userPrompt: "Now add refresh token rotation",
+    });
+    expect(rolledTurn.rolledOverFrom).toBe(sOrig.id);
+    const succId = rolledTurn.sessionId;
+    const succBefore = orch.getSession(succId)!;
+    expect(succBefore.continuityBrief).toBeTruthy();
+    expect(succBefore.continuityBrief).toContain("jwt-guard.ts");
+
+    // Simulate Turn 1 failure and rollback successor to Turn 0
+    orch.ingestTurnEvent({
+      sessionId: succId,
+      runId: rolledTurn.runId,
+      generation: rolledTurn.generation,
+      event: { type: "error", code: "PROVIDER_ERROR", message: "upstream 502", retryable: true },
+    });
+    const succAtZero = orch.prepareRollback({
+      sessionId: succId,
+      targetTurn: 0,
+      supportsNativeRollback: false,
+      restoreSkippedReason: "no_worktree",
+    });
+    expect(succAtZero.turnCount).toBe(0);
+    expect(succAtZero.nativeSessionRef).toBeNull();
+    expect(succAtZero.continuityBrief).toContain("jwt-guard.ts");
+
+    // Retry Turn 1 on successor -> MUST trigger handoff with continuityBrief preserved!
+    const retryTurn = orch.submitTurn({
+      callerId: "test",
+      requestId: "v073-ho-retry",
+      sessionId: succId,
+      userPrompt: "Retry: add refresh token rotation",
+    });
+    expect(retryTurn.handoffInjected).toBe(true);
+
+    const retryEffects = orch.claimPendingOutbox("turn", 20);
+    const retryRunPayload = retryEffects.find((e) => e.runId === retryTurn.runId)?.payload as
+      | { userPrompt?: string }
+      | undefined;
+    expect(retryRunPayload?.userPrompt).toContain("### Continuity Brief");
+    expect(retryRunPayload?.userPrompt).toContain("jwt-guard.ts");
+    expect(retryRunPayload?.userPrompt).toContain("Retry: add refresh token rotation");
+
+    // Part B: Tool-heavy turns (>100 tool events) MUST NOT truncate earlier conversational user/assistant messages in handoff!
+    const sTools = orch.createSession({ botId: bot.id, contextWindowTokens: 500_000 });
+    const st1 = orch.submitTurn({
+      callerId: "test",
+      requestId: "v073-th-t1",
+      sessionId: sTools.id,
+      userPrompt: "FIRST_TURN_UNIQUE_PROMPT_MARKER",
+    });
+    orch.ingestTurnEvent({
+      sessionId: sTools.id,
+      runId: st1.runId,
+      generation: st1.generation,
+      event: { type: "done", finalText: "FIRST_TURN_UNIQUE_ANSWER_MARKER", nativeSessionRef: "native-ref-1" },
+    });
+
+    const st2 = orch.submitTurn({
+      callerId: "test",
+      requestId: "v073-th-t2",
+      sessionId: sTools.id,
+      userPrompt: "SECOND_TURN_UNIQUE_PROMPT_MARKER",
+    });
+    // Emit 120 tool_start + 120 tool_end events (= 240 events, far exceeding old tail: 100 limit!)
+    for (let i = 0; i < 120; i++) {
+      orch.ingestTurnEvent({
+        sessionId: sTools.id,
+        runId: st2.runId,
+        generation: st2.generation,
+        event: { type: "tool_start", callId: `tc-${i}`, name: "read_file", input: { path: `file-${i}.ts` } },
+      });
+      orch.ingestTurnEvent({
+        sessionId: sTools.id,
+        runId: st2.runId,
+        generation: st2.generation,
+        event: { type: "tool_end", callId: `tc-${i}`, output: "ok", isError: false, durationMs: 5 },
+      });
+    }
+    orch.ingestTurnEvent({
+      sessionId: sTools.id,
+      runId: st2.runId,
+      generation: st2.generation,
+      event: { type: "done", finalText: "SECOND_TURN_UNIQUE_ANSWER_MARKER", nativeSessionRef: "native-ref-1" },
+    });
+
+    // Clear nativeSessionRef via non-native rollback to turn 2 (same turn), then submit Turn 3
+    orch.prepareRollback({
+      sessionId: sTools.id,
+      targetTurn: 2,
+      supportsNativeRollback: false,
+    });
+    const st3 = orch.submitTurn({
+      callerId: "test",
+      requestId: "v073-th-t3",
+      sessionId: sTools.id,
+      userPrompt: "Continue after heavy tool turn",
+    });
+    expect(st3.handoffInjected).toBe(true);
+
+    const st3Effects = orch.claimPendingOutbox("turn", 20);
+    const st3Payload = st3Effects.find((e) => e.runId === st3.runId)?.payload as
+      | { userPrompt?: string }
+      | undefined;
+    expect(st3Payload?.userPrompt).toContain("FIRST_TURN_UNIQUE_PROMPT_MARKER");
+    expect(st3Payload?.userPrompt).toContain("FIRST_TURN_UNIQUE_ANSWER_MARKER");
+    expect(st3Payload?.userPrompt).toContain("SECOND_TURN_UNIQUE_PROMPT_MARKER");
+    expect(st3Payload?.userPrompt).toContain("SECOND_TURN_UNIQUE_ANSWER_MARKER");
+    // Ensure chronological order is preserved (T1 before T2)
+    expect(st3Payload!.userPrompt!.indexOf("FIRST_TURN_UNIQUE_PROMPT_MARKER")).toBeLessThan(
+      st3Payload!.userPrompt!.indexOf("SECOND_TURN_UNIQUE_PROMPT_MARKER"),
+    );
+
+    db.close();
+  });
+
+  it("v0.7.3 [PR-2 Wave 2A]: DB v11 -> v12 upgrades idempotently, creates browser_takeovers + browser_profiles_meta, and keeps sessions/jobs CHECK constraints intact", () => {
+    const dbPath = join(tmpdir(), `nous-v12-mig-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.db`);
+    tempDirs.push(dbPath, `${dbPath}-wal`, `${dbPath}-shm`);
+    const now = Date.now();
+
+    // Seed a legacy v11 database without browser_takeovers / browser_profiles_meta
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '11');
+      CREATE TABLE nodes (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, arch TEXT NOT NULL,
+        public_key TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'online', capabilities TEXT NOT NULL DEFAULT '{}',
+        allowed_roots TEXT NOT NULL DEFAULT '[]', last_heartbeat INTEGER NOT NULL,
+        cpu_load_pct REAL, memory_used_mb REAL, agent_version TEXT, offline_dismissed_at INTEGER,
+        meta_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE TABLE bots (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, default_node_id TEXT NOT NULL,
+        default_provider TEXT NOT NULL, default_model TEXT NOT NULL, default_effort TEXT NOT NULL DEFAULT 'medium',
+        permission_policy TEXT NOT NULL DEFAULT 'L1', max_delegation_depth INTEGER NOT NULL DEFAULT 3,
+        token_budget_per_root INTEGER NOT NULL DEFAULT 10000000, home_dir TEXT NOT NULL,
+        enabled_skills TEXT NOT NULL DEFAULT '[]', config_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, node_id TEXT NOT NULL,
+        parent_session_id TEXT, root_session_id TEXT NOT NULL, edge_kind TEXT NOT NULL DEFAULT 'root',
+        logical_lane_id TEXT, delegation_depth INTEGER NOT NULL DEFAULT 0,
+        entity_key TEXT, title TEXT, source TEXT, project_id TEXT, workstream_id TEXT, stage_tag TEXT,
+        context_mode TEXT NOT NULL DEFAULT 'standard', worktree_id TEXT, worktree_path TEXT, branch_name TEXT,
+        provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL DEFAULT 'medium',
+        context_window_tokens INTEGER NOT NULL DEFAULT 200000, last_turn_input_tokens INTEGER NOT NULL DEFAULT 0,
+        last_turn_context_tokens INTEGER, peak_context_tokens INTEGER NOT NULL DEFAULT 0,
+        native_session_ref TEXT, generation INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'idle' CHECK(status IN ('idle', 'running', 'awaiting_approval', 'checkpointing', 'paused', 'interrupted_unknown', 'closed')),
+        turn_count INTEGER NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0,
+        total_input_tokens INTEGER NOT NULL DEFAULT 0, total_cached_tokens INTEGER NOT NULL DEFAULT 0,
+        total_output_tokens INTEGER NOT NULL DEFAULT 0, continuity_brief TEXT, rolled_over_to TEXT,
+        latest_plan_json TEXT, archived INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE jobs (
+        id TEXT PRIMARY KEY, run_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL,
+        parent_job_id TEXT, node_id TEXT NOT NULL, generation INTEGER NOT NULL,
+        permission_level TEXT NOT NULL DEFAULT 'L1',
+        state TEXT NOT NULL CHECK(state IN ('queued', 'running', 'waiting_approval', 'checkpointing', 'succeeded', 'failed', 'cancelled', 'stalled', 'interrupted_unknown')),
+        last_activity_at INTEGER NOT NULL, error_text TEXT, dismissed_at INTEGER,
+        created_at INTEGER NOT NULL, finished_at INTEGER
+      );
+    `);
+    raw
+      .prepare("INSERT INTO nodes (id, name, platform, arch, public_key, status, last_heartbeat) VALUES ('n1', 'Node1', 'linux', 'x64', 'pk', 'online', ?)")
+      .run(now);
+    raw
+      .prepare("INSERT INTO bots (id, name, default_node_id, default_provider, default_model, home_dir, updated_at) VALUES ('b1', 'Bot1', 'n1', 'codex-acp', 'gpt-5-codex', '/tmp', ?)")
+      .run(now);
+    raw
+      .prepare("INSERT INTO sessions (id, bot_id, node_id, root_session_id, logical_lane_id, provider, model, created_at, updated_at) VALUES ('s1', 'b1', 'n1', 's1', 's1', 'codex-acp', 'gpt-5-codex', ?, ?)")
+      .run(now, now);
+    raw.close();
+
+    // First upgrade v11 -> v12
+    const migrated = new CoreDatabase(dbPath);
+    expect(SCHEMA_VERSION).toBe(12);
+    const meta = migrated.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get() as { value: string };
+    expect(meta.value).toBe("12");
+
+    // Verify tables & indexes exist
+    const tables = migrated.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('browser_takeovers', 'browser_profiles_meta') ORDER BY name ASC")
+      .all() as Array<{ name: string }>;
+    expect(tables.map((t) => t.name)).toEqual(["browser_profiles_meta", "browser_takeovers"]);
+
+    const indexes = migrated.db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_browser_takeovers_status_created', 'idx_browser_takeovers_session_status') ORDER BY name ASC",
+      )
+      .all() as Array<{ name: string }>;
+    expect(indexes.map((i) => i.name)).toEqual([
+      "idx_browser_takeovers_session_status",
+      "idx_browser_takeovers_status_created",
+    ]);
+
+    // Verify sessions.status & jobs.state CHECK constraints were NOT widened or altered
+    expect(() =>
+      migrated.db.prepare("UPDATE sessions SET status = 'waiting_human' WHERE id = 's1'").run(),
+    ).toThrow();
+    expect(() =>
+      migrated.db.prepare("UPDATE sessions SET status = 'paused' WHERE id = 's1'").run(),
+    ).not.toThrow();
+
+    // Seed takeover & profile meta, close, and reopen to verify idempotency & persistence
+    const orch1 = new CoreOrchestrator(migrated, new CoreEventBus());
+    const tk = orch1.createBrowserTakeover({
+      sessionId: "s1",
+      nodeId: "n1",
+      profileId: "work-sso",
+      origin: "bot_request",
+      reason: "SSO login expired",
+      hintUrl: "https://sso.example.com/login",
+    });
+    const pm = orch1.upsertBrowserProfileMeta("n1", "work-sso", {
+      checkUrl: "https://intra.example.com/home",
+      loginUrlPattern: "/login",
+    });
+    migrated.close();
+
+    const reopened = new CoreDatabase(dbPath);
+    const orch2 = new CoreOrchestrator(reopened, new CoreEventBus());
+    expect(orch2.getBrowserTakeover(tk.id)?.id).toBe(tk.id);
+    expect(orch2.getBrowserProfileMeta("n1", "work-sso")?.checkUrl).toBe(pm.checkUrl);
+    reopened.close();
+  });
+
+  it("v0.7.3 [PR-2 Wave 2A]: full durable async browser takeover lifecycle, CAS conflict protection, peek/dispatch, and submitTurn from paused", () => {
+    const { db, bus, orch, bot } = setupEngine();
+    const durableKinds: Array<{ kind: string; payload: unknown }> = [];
+    bus.onDurable((evt) => {
+      durableKinds.push({ kind: evt.kind, payload: evt.payload });
+    });
+
+    const sess = orch.createSession({ botId: bot.id });
+    const turn1 = orch.submitTurn({
+      callerId: "test",
+      requestId: "tk-life-t1",
+      sessionId: sess.id,
+      userPrompt: "Open internal billing dashboard",
+    });
+    expect(orch.getSession(sess.id)?.status).toBe("running");
+
+    // 1. Create takeover while turn is running
+    const tk = orch.createBrowserTakeover({
+      sessionId: sess.id,
+      nodeId: "node-1",
+      profileId: "corp-sso",
+      leaseId: "lease_1",
+      tabLabel: "tab-0",
+      origin: "bot_request",
+      reason: "Scan MFA QR code",
+      hintUrl: "https://sso.example.com/qr",
+      checkUrl: "https://billing.example.com",
+      loginUrlPattern: "/login",
+      screenshotArtifactId: "art_snap_1",
+    });
+    expect(BrowserTakeoverRecordSchema.parse(tk)).toEqual(tk);
+    expect(tk.status).toBe("waiting_human");
+    expect(tk.origin).toBe("bot_request");
+    expect(tk.botId).toBe(bot.id);
+    expect(tk.requestedGeneration).toBe(turn1.generation);
+    expect(tk.turnIndex).toBe(1);
+    expect(tk.expiresAt).toBeGreaterThan(tk.createdAt);
+    expect(orch.hasOpenBrowserTakeover(sess.id)).toBe(true);
+    expect(durableKinds.some((e) => e.kind === "browser_takeover_req")).toBe(true);
+
+    // Human-interrupt takeover starts directly in in_progress
+    const sess2 = orch.createSession({ botId: bot.id });
+    const tkInterrupt = orch.createBrowserTakeover({
+      sessionId: sess2.id,
+      nodeId: "node-1",
+      profileId: "corp-sso",
+      origin: "human_interrupt",
+      reason: "Human paused bot to solve CAPTCHA",
+    });
+    expect(tkInterrupt.status).toBe("in_progress");
+
+    // List filters & FIFO ordering
+    const pendingAll = orch.listPendingBrowserTakeovers();
+    expect(pendingAll.map((r) => r.id)).toEqual([tk.id, tkInterrupt.id]);
+    expect(orch.listPendingBrowserTakeovers({ sessionId: sess.id }).map((r) => r.id)).toEqual([tk.id]);
+    expect(orch.listPendingBrowserTakeovers({ nodeId: "node-1", profileId: "corp-sso" })).toHaveLength(2);
+    expect(orch.listBrowserTakeovers({ status: "open", limit: 1 })).toHaveLength(1);
+
+    // 2. Claim takeover: waiting_human -> in_progress (idempotent on repeat; null on missing)
+    const claimed = orch.markBrowserTakeoverInProgress(tk.id);
+    expect(claimed?.status).toBe("in_progress");
+    const claimedAgain = orch.markBrowserTakeoverInProgress(tk.id);
+    expect(claimedAgain?.status).toBe("in_progress");
+    expect(orch.markBrowserTakeoverInProgress("btk_missing")).toBeNull();
+
+    // 3. Turn finishes -> idle, then transitionSessionToPausedIfTakeoverOpen -> paused
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: turn1.runId,
+      generation: turn1.generation,
+      event: { type: "done", finalText: "Waiting for human SSO login." },
+    });
+    expect(orch.getSession(sess.id)?.status).toBe("idle");
+    expect(orch.transitionSessionToPausedIfTakeoverOpen(sess.id)).toBe(true);
+    expect(orch.getSession(sess.id)?.status).toBe("paused");
+    // Already paused -> returns false
+    expect(orch.transitionSessionToPausedIfTakeoverOpen(sess.id)).toBe(false);
+
+    // 4. Resolve takeover atomically (CAS)
+    const resolved = orch.resolveBrowserTakeover(tk.id, {
+      status: "completed",
+      resolvedBy: "owner:web",
+      resolutionNote: "SSO login completed",
+      resolvedUrl: "https://billing.example.com/overview",
+      ssoStatus: "healthy",
+    });
+    expect(BrowserTakeoverRecordSchema.parse(resolved.takeover)).toEqual(resolved.takeover);
+    expect(resolved.shouldResume).toBe(true);
+    expect(resolved.supersededReason).toBeUndefined();
+    expect(resolved.takeover.status).toBe("completed");
+    expect(resolved.takeover.resolvedBy).toBe("owner:web");
+    expect(resolved.takeover.resolvedUrl).toBe("https://billing.example.com/overview");
+    expect(resolved.takeover.ssoStatus).toBe("healthy");
+    expect(orch.hasOpenBrowserTakeover(sess.id)).toBe(false);
+    // Session remains paused until continuation turn is submitted
+    expect(orch.getSession(sess.id)?.status).toBe("paused");
+
+    // Verify durable browser_takeover_res event persisted & broadcast
+    const resEvts = orch.listSessionEvents(sess.id).filter((e) => e.kind === "browser_takeover_res");
+    expect(resEvts).toHaveLength(1);
+    expect(resEvts[0]?.payload).toMatchObject({
+      takeoverId: tk.id,
+      status: "completed",
+      resolvedBy: "owner:web",
+      resolvedUrl: "https://billing.example.com/overview",
+      ssoStatus: "healthy",
+      resolutionNote: "SSO login completed",
+    });
+    expect(durableKinds.some((e) => e.kind === "browser_takeover_res")).toBe(true);
+
+    // Second resolve MUST throw TAKEOVER_ALREADY_RESOLVED
+    let conflictCode = "";
+    try {
+      orch.resolveBrowserTakeover(tk.id, { status: "completed", resolvedBy: "owner:web" });
+    } catch (err) {
+      expect(err).toBeInstanceOf(GuardrailError);
+      conflictCode = (err as GuardrailError).code;
+    }
+    expect(conflictCode).toBe("TAKEOVER_ALREADY_RESOLVED");
+
+    // markBrowserTakeoverInProgress MUST NOT revert a resolved takeover
+    expect(orch.markBrowserTakeoverInProgress(tk.id)?.status).toBe("completed");
+
+    // Missing takeover throws TAKEOVER_NOT_FOUND
+    let missingCode = "";
+    try {
+      orch.resolveBrowserTakeover("btk_unknown", { status: "cancelled", resolvedBy: "owner" });
+    } catch (err) {
+      expect(err).toBeInstanceOf(GuardrailError);
+      missingCode = (err as GuardrailError).code;
+    }
+    expect(missingCode).toBe("TAKEOVER_NOT_FOUND");
+
+    // 5. Non-destructive peekUndispatchedTakeoverResumes -> markTakeoverResumeDispatched
+    const peek1 = orch.peekUndispatchedTakeoverResumes(sess.id);
+    expect(peek1.map((r) => r.id)).toEqual([tk.id]);
+    // Peeking twice does NOT consume
+    expect(orch.peekUndispatchedTakeoverResumes(sess.id).map((r) => r.id)).toEqual([tk.id]);
+
+    expect(orch.markTakeoverResumeDispatched(tk.id)).toBe(true);
+    expect(orch.markTakeoverResumeDispatched(tk.id)).toBe(false);
+    expect(orch.peekUndispatchedTakeoverResumes(sess.id)).toEqual([]);
+    expect(orch.getBrowserTakeover(tk.id)?.resumeDispatchedAt).toBeTypeOf("number");
+
+    // 6. submitTurn accepts sessions.status === 'paused' and transitions back to 'running'
+    const turn2 = orch.submitTurn({
+      callerId: "hub:takeover_resume",
+      requestId: `takeover_resume_${tk.id}`,
+      sessionId: sess.id,
+      userPrompt: "Human finished SSO login; resume extracting billing report.",
+    });
+    expect(turn2.turnIndex).toBe(2);
+    expect(orch.getSession(sess.id)?.status).toBe("running");
+
+    // Completed history query
+    expect(orch.listBrowserTakeovers({ status: "completed", sessionId: sess.id }).map((r) => r.id)).toEqual([tk.id]);
+    expect(orch.listBrowserTakeovers({ status: "all", sessionId: sess.id }).map((r) => r.id)).toEqual([tk.id]);
+
+    db.close();
+  });
+
+  it("v0.7.3 [PR-2 Wave 2A]: generation fencing marks resolveBrowserTakeover as superseded on generation bump or closed/rolled-over session", () => {
+    const { db, orch, bot } = setupEngine();
+
+    // Case 1: Generation advanced (rollback to same turn bumps generation without superseding turn_index <= targetTurn)
+    const s1 = orch.createSession({ botId: bot.id });
+    const t1 = orch.submitTurn({ callerId: "test", requestId: "gf-1", sessionId: s1.id, userPrompt: "Turn 1" });
+    orch.ingestTurnEvent({
+      sessionId: s1.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: "Done 1" },
+    });
+    const tk1 = orch.createBrowserTakeover({
+      sessionId: s1.id,
+      nodeId: "node-1",
+      profileId: "default",
+      origin: "bot_request",
+      reason: "Login needed at turn 1",
+    });
+    expect(tk1.turnIndex).toBe(1);
+
+    // Roll back to turn 1: turn_index === 1 is NOT > 1, so row stays waiting_human, but generation bumps 1 -> 2
+    orch.prepareRollback({ sessionId: s1.id, targetTurn: 1, supportsNativeRollback: false });
+    expect(orch.getSession(s1.id)?.generation).toBe(2);
+    expect(orch.getBrowserTakeover(tk1.id)?.status).toBe("waiting_human");
+
+    const res1 = orch.resolveBrowserTakeover(tk1.id, {
+      status: "completed",
+      resolvedBy: "owner:web",
+    });
+    expect(res1.shouldResume).toBe(false);
+    expect(res1.supersededReason).toBe("generation_advanced");
+    expect(res1.takeover.status).toBe("superseded");
+    expect(orch.peekUndispatchedTakeoverResumes(s1.id)).toEqual([]);
+    expect(orch.listSessionEvents(s1.id).filter((e) => e.kind === "browser_takeover_res")).toHaveLength(0);
+
+    // Case 2: Session closed directly before resolve
+    const s2 = orch.createSession({ botId: bot.id });
+    const tk2 = orch.createBrowserTakeover({
+      sessionId: s2.id,
+      nodeId: "node-1",
+      profileId: "default",
+      origin: "bot_request",
+      reason: "Login needed",
+    });
+    db.db.prepare("UPDATE sessions SET status = 'closed' WHERE id = ?").run(s2.id);
+
+    // Creating a new takeover on closed session throws SESSION_CLOSED
+    let closedErrCode = "";
+    try {
+      orch.createBrowserTakeover({
+        sessionId: s2.id,
+        nodeId: "node-1",
+        profileId: "default",
+        origin: "bot_request",
+        reason: "Should fail",
+      });
+    } catch (err) {
+      closedErrCode = (err as GuardrailError).code;
+    }
+    expect(closedErrCode).toBe("SESSION_CLOSED");
+
+    const res2 = orch.resolveBrowserTakeover(tk2.id, {
+      status: "completed",
+      resolvedBy: "owner:web",
+    });
+    expect(res2.shouldResume).toBe(false);
+    expect(res2.supersededReason).toBe("session_closed");
+    expect(res2.takeover.status).toBe("superseded");
+    expect(orch.peekUndispatchedTakeoverResumes(s2.id)).toEqual([]);
+
+    // Case 3: Missing session when resolving an orphaned takeover row
+    const s3 = orch.createSession({ botId: bot.id });
+    const tk3 = orch.createBrowserTakeover({
+      sessionId: s3.id,
+      nodeId: "node-1",
+      profileId: "default",
+      origin: "bot_request",
+      reason: "Orphan check",
+    });
+    db.db.prepare("DELETE FROM session_events WHERE session_id = ?").run(s3.id);
+    db.db.prepare("DELETE FROM sessions WHERE id = ?").run(s3.id);
+    const res3 = orch.resolveBrowserTakeover(tk3.id, {
+      status: "completed",
+      resolvedBy: "owner:web",
+    });
+    expect(res3.shouldResume).toBe(false);
+    expect(res3.supersededReason).toBe("session_not_found");
+    expect(res3.takeover.status).toBe("superseded");
+
+    db.close();
+  });
+
+  it("v0.7.3 [PR-2 Wave 2A]: lifecycle hooks (prepareRollback, cancelSessionTree, deleteSession, archive, expireStaleBrowserTakeovers) clean up open takeovers", () => {
+    const { db, bus, orch, bot } = setupEngine();
+    const durableEvents: Array<{ sessionId: string; kind: string; payload: unknown }> = [];
+    bus.onDurable((evt) => {
+      durableEvents.push({ sessionId: evt.sessionId, kind: evt.kind, payload: evt.payload });
+    });
+
+    // 1. prepareRollback supersedes open takeovers with turn_index > targetTurn AND turn_index IS NULL
+    const sRb = orch.createSession({ botId: bot.id });
+    const rbt1 = orch.submitTurn({ callerId: "test", requestId: "rb-1", sessionId: sRb.id, userPrompt: "T1" });
+    orch.ingestTurnEvent({ sessionId: sRb.id, runId: rbt1.runId, generation: rbt1.generation, event: { type: "done", finalText: "A1" } });
+    const tkAtT1 = orch.createBrowserTakeover({
+      sessionId: sRb.id,
+      nodeId: "node-1",
+      profileId: "p1",
+      origin: "bot_request",
+      reason: "Turn 1 takeover",
+    });
+    const rbt2 = orch.submitTurn({ callerId: "test", requestId: "rb-2", sessionId: sRb.id, userPrompt: "T2" });
+    orch.ingestTurnEvent({ sessionId: sRb.id, runId: rbt2.runId, generation: rbt2.generation, event: { type: "done", finalText: "A2" } });
+    const tkAtT2 = orch.createBrowserTakeover({
+      sessionId: sRb.id,
+      nodeId: "node-1",
+      profileId: "p1",
+      origin: "bot_request",
+      reason: "Turn 2 takeover",
+    });
+    const tkUnturned = orch.createBrowserTakeover({
+      sessionId: sRb.id,
+      nodeId: "node-1",
+      profileId: "p1",
+      origin: "human_interrupt",
+      reason: "Unturned takeover",
+    });
+    db.db.prepare("UPDATE browser_takeovers SET turn_index = NULL WHERE id = ?").run(tkUnturned.id);
+
+    orch.prepareRollback({ sessionId: sRb.id, targetTurn: 1, supportsNativeRollback: false });
+    expect(orch.getBrowserTakeover(tkAtT2.id)?.status).toBe("superseded");
+    expect(orch.getBrowserTakeover(tkUnturned.id)?.status).toBe("superseded");
+    expect(orch.getBrowserTakeover(tkAtT1.id)?.status).toBe("waiting_human");
+
+    // 2. cancelSessionTree cancels open takeovers across parent + child and appends browser_takeover_res
+    const parentSess = orch.createSession({ botId: bot.id });
+    const childSess = orch.createSession({ botId: bot.id, parentSessionId: parentSess.id });
+    const tkParent = orch.createBrowserTakeover({
+      sessionId: parentSess.id,
+      nodeId: "node-1",
+      profileId: "p-parent",
+      origin: "bot_request",
+      reason: "Parent SSO",
+    });
+    const tkChild = orch.createBrowserTakeover({
+      sessionId: childSess.id,
+      nodeId: "node-1",
+      profileId: "p-child",
+      origin: "human_interrupt",
+      reason: "Child CAPTCHA",
+    });
+    orch.cancelSessionTree(parentSess.id, "stop_all");
+
+    expect(orch.getBrowserTakeover(tkParent.id)?.status).toBe("cancelled");
+    expect(orch.getBrowserTakeover(tkParent.id)?.resolvedBy).toBe("system:session_cancel");
+    expect(orch.getBrowserTakeover(tkChild.id)?.status).toBe("cancelled");
+    expect(orch.getBrowserTakeover(tkChild.id)?.resolvedBy).toBe("system:session_cancel");
+    expect(orch.peekUndispatchedTakeoverResumes(parentSess.id)).toEqual([]);
+    expect(orch.peekUndispatchedTakeoverResumes(childSess.id)).toEqual([]);
+    expect(
+      durableEvents.some(
+        (e) =>
+          e.sessionId === childSess.id &&
+          e.kind === "browser_takeover_res" &&
+          (e.payload as { takeoverId?: string; resolvedBy?: string }).takeoverId === tkChild.id &&
+          (e.payload as { resolvedBy?: string }).resolvedBy === "system:session_cancel",
+      ),
+    ).toBe(true);
+
+    // 3. deleteSession removes browser_takeovers for deleted session and descendants
+    const delParent = orch.createSession({ botId: bot.id });
+    const delChild = orch.createSession({ botId: bot.id, parentSessionId: delParent.id });
+    const tkDelParent = orch.createBrowserTakeover({
+      sessionId: delParent.id,
+      nodeId: "node-1",
+      profileId: "p-del",
+      origin: "bot_request",
+      reason: "To delete parent",
+    });
+    const tkDelChild = orch.createBrowserTakeover({
+      sessionId: delChild.id,
+      nodeId: "node-1",
+      profileId: "p-del",
+      origin: "bot_request",
+      reason: "To delete child",
+    });
+    orch.deleteSession(delParent.id);
+    expect(orch.getBrowserTakeover(tkDelParent.id)).toBeNull();
+    expect(orch.getBrowserTakeover(tkDelChild.id)).toBeNull();
+    expect(orch.hasOpenBrowserTakeover(delParent.id)).toBe(false);
+
+    // 4. updateSession({ archived: true }) supersedes open takeovers
+    const sArch = orch.createSession({ botId: bot.id });
+    const tkArch = orch.createBrowserTakeover({
+      sessionId: sArch.id,
+      nodeId: "node-1",
+      profileId: "p-arch",
+      origin: "bot_request",
+      reason: "Archived session takeover",
+    });
+    orch.updateSession(sArch.id, { archived: true });
+    expect(orch.getBrowserTakeover(tkArch.id)?.status).toBe("superseded");
+    expect(orch.hasOpenBrowserTakeover(sArch.id)).toBe(false);
+
+    // 5. expireStaleBrowserTakeovers expires stale takeovers, emits durable events, and unpauses only when no other open takeover remains
+    const sExpSingle = orch.createSession({ botId: bot.id });
+    const tkExp1 = orch.createBrowserTakeover({
+      sessionId: sExpSingle.id,
+      nodeId: "node-1",
+      profileId: "p-exp",
+      origin: "bot_request",
+      reason: "Expires soon",
+      expiresInMs: 1_000,
+    });
+    expect(orch.transitionSessionToPausedIfTakeoverOpen(sExpSingle.id)).toBe(true);
+    expect(orch.getSession(sExpSingle.id)?.status).toBe("paused");
+
+    const sExpDual = orch.createSession({ botId: bot.id });
+    const tkExp2a = orch.createBrowserTakeover({
+      sessionId: sExpDual.id,
+      nodeId: "node-1",
+      profileId: "p-exp-a",
+      origin: "bot_request",
+      reason: "Expires soon",
+      expiresInMs: 1_000,
+    });
+    const tkExp2b = orch.createBrowserTakeover({
+      sessionId: sExpDual.id,
+      nodeId: "node-1",
+      profileId: "p-exp-b",
+      origin: "bot_request",
+      reason: "Still fresh",
+      expiresInMs: 60_000,
+    });
+    expect(orch.transitionSessionToPausedIfTakeoverOpen(sExpDual.id)).toBe(true);
+
+    const expired = orch.expireStaleBrowserTakeovers(tkExp1.createdAt + 5_000);
+    expect(expired.map((r) => r.id)).toEqual([tkExp1.id, tkExp2a.id]);
+    expect(orch.getBrowserTakeover(tkExp1.id)?.status).toBe("expired");
+    expect(orch.getBrowserTakeover(tkExp2a.id)?.status).toBe("expired");
+    expect(orch.getBrowserTakeover(tkExp2b.id)?.status).toBe("waiting_human");
+
+    // sExpSingle had no remaining open takeovers -> transitions back to idle
+    expect(orch.getSession(sExpSingle.id)?.status).toBe("idle");
+    // sExpDual still has tkExp2b open -> stays paused
+    expect(orch.getSession(sExpDual.id)?.status).toBe("paused");
+
+    // Durable browser_takeover_res events emitted for expired takeovers
+    const expEvts = orch.listSessionEvents(sExpSingle.id).filter((e) => e.kind === "browser_takeover_res");
+    expect(expEvts).toHaveLength(1);
+    expect(expEvts[0]?.payload).toMatchObject({
+      takeoverId: tkExp1.id,
+      status: "expired",
+    });
+
+    db.close();
+  });
+
+  it("v0.7.3 [PR-2 Wave 2A]: browser_profiles_meta upsert/get/list preserves checkUrl & loginUrlPattern when updating lastSsoStatus", () => {
+    const { db, orch } = setupEngine();
+
+    expect(orch.getBrowserProfileMeta("node-1", "work-sso")).toBeNull();
+    expect(orch.listBrowserProfilesMeta()).toEqual([]);
+
+    // 1. Seed checkUrl & loginUrlPattern
+    const initial = orch.upsertBrowserProfileMeta("node-1", "work-sso", {
+      checkUrl: "https://intra.example.com/dashboard",
+      loginUrlPattern: "/sso/login",
+    });
+    expect(BrowserProfileMetaSchema.parse(initial)).toEqual(initial);
+    expect(initial.checkUrl).toBe("https://intra.example.com/dashboard");
+    expect(initial.loginUrlPattern).toBe("/sso/login");
+    expect(initial.lastSsoStatus).toBeNull();
+
+    // 2. Update lastSsoStatus only -> MUST preserve checkUrl & loginUrlPattern
+    const probedAt = Date.now();
+    const afterProbe = orch.upsertBrowserProfileMeta("node-1", "work-sso", {
+      lastSsoStatus: "healthy",
+      lastSsoUrl: "https://intra.example.com/dashboard",
+      lastSsoDetail: "Authenticated as owner",
+      lastCheckedAt: probedAt,
+    });
+    expect(BrowserProfileMetaSchema.parse(afterProbe)).toEqual(afterProbe);
+    expect(afterProbe.checkUrl).toBe("https://intra.example.com/dashboard");
+    expect(afterProbe.loginUrlPattern).toBe("/sso/login");
+    expect(afterProbe.lastSsoStatus).toBe("healthy");
+    expect(afterProbe.lastSsoUrl).toBe("https://intra.example.com/dashboard");
+    expect(afterProbe.lastSsoDetail).toBe("Authenticated as owner");
+    expect(afterProbe.lastCheckedAt).toBe(probedAt);
+
+    // 3. Explicit null clears a field without clobbering other fields
+    const afterClearPattern = orch.upsertBrowserProfileMeta("node-1", "work-sso", {
+      loginUrlPattern: null,
+    });
+    expect(afterClearPattern.checkUrl).toBe("https://intra.example.com/dashboard");
+    expect(afterClearPattern.loginUrlPattern).toBeNull();
+    expect(afterClearPattern.lastSsoStatus).toBe("healthy");
+
+    // 4. Multi-node listing & filtering
+    orch.upsertBrowserProfileMeta("node-1", "alpha", { lastSsoStatus: "expired" });
+    orch.upsertBrowserProfileMeta("node-2", "home-default", { lastSsoStatus: "error" });
+    expect(orch.listBrowserProfilesMeta("node-1").map((m) => m.profileId)).toEqual(["alpha", "work-sso"]);
+    expect(orch.listBrowserProfilesMeta("node-2").map((m) => m.profileId)).toEqual(["home-default"]);
+    expect(orch.listBrowserProfilesMeta().map((m) => `${m.nodeId}:${m.profileId}`)).toEqual([
+      "node-1:alpha",
+      "node-1:work-sso",
+      "node-2:home-default",
+    ]);
 
     db.close();
   });

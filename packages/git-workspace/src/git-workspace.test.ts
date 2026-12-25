@@ -1228,4 +1228,105 @@ describe("@nous/git-workspace", () => {
       expect((caught as RepoFileError).code).toBe("PATH_OUTSIDE_ALLOWED_ROOTS");
     }
   });
+
+  it("v0.7.3: isSensitiveRepoFile blocks browser profile DBs, SQLite/KeePass/Docker/PyPI/credentials secrets case-insensitively across POSIX and Windows paths", () => {
+    const blockedPaths = [
+      // Chrome / Chromium profile credential & history databases (macOS, Linux, Windows, mixed case)
+      "Cookies",
+      "Cookies-journal",
+      "Login Data",
+      "Login Data-journal",
+      "Local State",
+      "Web Data",
+      "History",
+      "/Users/alice/Library/Application Support/Google/Chrome/Default/Cookies",
+      "C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Network\\Cookies",
+      "C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\COOKIES-JOURNAL",
+      "C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Login Data",
+      "C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\LOGIN DATA-JOURNAL",
+      "C:\\Users\\Alice\\AppData\\Local\\Google\\Chrome\\User Data\\Local State",
+      "/home/alice/.config/chromium/Default/Web Data",
+      "/home/alice/.config/chromium/Default/History",
+      // SQLite & KeePass databases
+      "data/app.sqlite",
+      "C:\\workspace\\Store.SQLITE3",
+      "var/state/nous.db",
+      "/Users/alice/Vault/passwords.kdbx",
+      "C:\\Users\\Alice\\Secrets\\Personal.KDBX",
+      // Docker, PyPI, netrc, credentials, SSH keys, keystores
+      ".docker/config.json",
+      "/home/alice/.docker/config.json",
+      "C:\\Users\\Alice\\.DOCKER\\Config.JSON",
+      ".pypirc",
+      "C:\\Users\\Alice\\.PYPIRC",
+      ".netrc",
+      "/home/alice/.netrc",
+      "credentials",
+      "/home/alice/.aws/credentials",
+      "C:\\Users\\Alice\\.aws\\CREDENTIALS",
+      "credentials.json",
+      "credentials.env",
+      "credentials.yml",
+      "deploy/CREDENTIALS.TOML",
+      "keys/id_rsa",
+      "keys/id_rsa.pub",
+      "C:\\Users\\Alice\\.ssh\\id_ed25519_work",
+      "~/.ssh/ID_ECDSA_PROD",
+      "certs/server.pem",
+      "certs/private.KEY",
+      "certs/bundle.p12",
+      "certs/windows.PFX",
+      ".env",
+      "C:\\repo\\.ENV.PRODUCTION",
+    ];
+
+    for (const p of blockedPaths) {
+      expect(isSensitiveRepoFile(p), `expected sensitive match for ${p}`).toBe(true);
+    }
+
+    const allowedPaths = [
+      "",
+      "README.md",
+      "HISTORY.md",
+      "docs/cookies.md",
+      "config.json",
+      "src/config.json",
+      "docker/config.json",
+      "src/db.ts",
+      "src/sqlite-helper.ts",
+      "src/login-data.json",
+      "package.json",
+      ".env.example",
+      ".env.sample",
+      ".env.template",
+      "deploy/.env.example",
+      "C:\\repo\\.ENV.TEMPLATE",
+    ];
+
+    for (const p of allowedPaths) {
+      expect(isSensitiveRepoFile(p), `expected safe non-sensitive path for ${p}`).toBe(false);
+    }
+
+    // Verify readRepoFile also enforces the expanded blocklist
+    const repo = join(tmpdir(), `nous-gw-v073-sens-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    mkdirSync(join(repo, ".docker"), { recursive: true });
+    dirs.push(repo);
+    writeFileSync(join(repo, ".docker", "config.json"), '{"auths":{}}\n');
+    writeFileSync(join(repo, "credentials.json"), '{"secret":"x"}\n');
+    writeFileSync(join(repo, "Cookies"), "sqlite-cookies\n");
+    writeFileSync(join(repo, "store.sqlite"), "sqlite-bytes\n");
+    writeFileSync(join(repo, "config.json"), '{"safe":true}\n');
+
+    for (const rel of [".docker/config.json", "credentials.json", "Cookies", "store.sqlite"]) {
+      let caught: unknown;
+      try {
+        readRepoFile(repo, rel);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(RepoFileError);
+      expect((caught as RepoFileError).code).toBe("SENSITIVE_FILE_BLOCKED");
+    }
+    expect(readRepoFile(repo, "config.json").content).toBe('{"safe":true}\n');
+  });
 });

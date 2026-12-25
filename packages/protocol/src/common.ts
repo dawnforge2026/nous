@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DesktopCuaCapabilitiesSchema } from "./desktop-cua.js";
 
 export const PlatformSchema = z.enum(["linux", "darwin", "win32"]);
 export type Platform = z.infer<typeof PlatformSchema>;
@@ -16,6 +17,9 @@ export const NodeCapabilitiesSchema = z.object({
   acpProviders: z.array(z.string()).default([]),
   herdrCore: z.boolean().default(false),
   agentBrowser: z.boolean().default(false),
+  chromiumAvailable: z.boolean().optional(),
+  agentBrowserVersion: z.string().optional(),
+  desktopCua: DesktopCuaCapabilitiesSchema.optional(),
   osSandbox: OsSandboxKindSchema.default("none"),
   cow: CowStrategySchema.default("none"),
 });
@@ -249,6 +253,7 @@ export const ToolCategorySchema = z.enum([
   "mcp",
   "delegate",
   "browser",
+  "computer",
   "other",
 ]);
 export type ToolCategory = z.infer<typeof ToolCategorySchema>;
@@ -260,6 +265,7 @@ export const ObservatoryLatencyCategorySchema = z.enum([
   "mcp",
   "delegate",
   "browser",
+  "computer",
   "approval_wait",
   "other",
 ]);
@@ -270,7 +276,7 @@ export type ObservatoryRange = z.infer<typeof ObservatoryRangeSchema>;
 
 /**
  * Pure, zero-dependency generic protocol classifier mapping raw tool identifiers or command previews
- * into normalized protocol categories (`shell | file_read | file_edit | mcp | delegate | browser | other`).
+ * into normalized protocol categories (`shell | file_read | file_edit | mcp | delegate | browser | computer | other`).
  * Strictly business-agnostic — never embeds application or domain-specific tool names.
  */
 export function classifyToolCategory(toolName: string): ToolCategory {
@@ -303,7 +309,19 @@ export function classifyToolCategory(toolName: string): ToolCategory {
     return "browser";
   }
 
-  // 3. Generic MCP & Hub controlled tools
+  // 3. Native desktop computer-use (CUA) tools (check before generic MCP so hub computer tools map here)
+  if (
+    /(?:^|[:/__])(?:nous_computer_[a-z0-9_]+|desktop_cua_[a-z0-9_]+)$/i.test(singleLine) ||
+    /^computer\.(?:capabilities|apps|windows|preflight|snapshot|screenshot|action)$/i.test(
+      singleLine,
+    ) ||
+    /^mcp__(?:[^_]+)__(?:.*nous_computer_.*|.*desktop_cua.*)$/i.test(singleLine) ||
+    /^mcp:(?:[^:]+):(?:.*nous_computer_.*|.*desktop_cua.*)$/i.test(singleLine)
+  ) {
+    return "computer";
+  }
+
+  // 4. Generic MCP & Hub controlled tools
   if (
     /^mcp__([^_]+)__(.+)$/i.test(singleLine) ||
     /^mcp:([^:]+):(.+)$/i.test(singleLine) ||
@@ -407,6 +425,38 @@ export const SessionRecordSchema = z.object({
 });
 export const SessionSummarySchema = SessionRecordSchema;
 export type SessionSummaryDto = z.infer<typeof SessionSummarySchema>;
+
+export const RollbackSkipReasonSchema = z.enum([
+  "no_worktree",
+  "chat_only",
+  "no_checkpoint_for_turn",
+]);
+export type RollbackSkipReason = z.infer<typeof RollbackSkipReasonSchema>;
+
+export const RollbackSessionRequestSchema = z.object({
+  targetTurnIndex: z.number().int().nonnegative(),
+  refName: z.string().trim().min(1).optional(),
+  worktreePath: z.string().trim().min(1).optional(),
+  chatOnly: z.boolean().optional(),
+  supportsNativeRollback: z.boolean().optional(),
+});
+export type RollbackSessionRequest = z.infer<typeof RollbackSessionRequestSchema>;
+
+export const RollbackRestoreSummarySchema = z.object({
+  skipped: z.boolean().optional(),
+  reason: RollbackSkipReasonSchema.optional(),
+  restoredFiles: z.number().int().nonnegative().optional(),
+  removedExtraFiles: z.array(z.string()).optional(),
+  prunedCheckpoints: z.number().int().nonnegative().optional(),
+});
+export type RollbackRestoreSummary = z.infer<typeof RollbackRestoreSummarySchema>;
+
+export const RollbackSessionResponseSchema = z.object({
+  ok: z.literal(true),
+  restored: RollbackRestoreSummarySchema,
+  rollback: SessionRecordSchema,
+});
+export type RollbackSessionResponse = z.infer<typeof RollbackSessionResponseSchema>;
 
 export const GitRepoCandidateSchema = z.object({
   name: z.string().min(1),

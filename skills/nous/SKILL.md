@@ -13,6 +13,7 @@ Use `nous` whenever you need to dispatch AI sessions, run commands, manage persi
 3. **Pass `--request-id <id>`** on `nous session send` for 100% idempotent retries.
 4. **Load sub-references on demand** (zero context cost until needed):
    - Remote browser (`agent-browser`, SSO, Chinese `insert_text`, `chrome-devtools-mcp`) -> read `references/browser.md`
+   - Native desktop CUA (`nous_computer_*` MCP / `nous computer`, opt-in macOS/Windows) -> read `references/computer.md`
    - Persistent background terminals (`herdr-core` / `nous pty`) -> read `references/pty.md`
    - Per-turn Hidden Git Refs & atomic rollback (`nous timemachine`) -> read `references/timemachine.md`
    - Workstreams, Observatory, `doctor --sync`, dual-instance `work`/`home` profiles, 3-OS deploy, Cron -> read `references/ops.md`

@@ -2308,4 +2308,59 @@ rl.on("line", (line) => {
       await explicitAdapter.dispose();
     }
   }, 25_000);
+
+  it("handles missing ACP executable spawn ENOENT cleanly without emitting an uncaught error event", async () => {
+    const dir = join(tmpdir(), `nous-acp-missing-bin-${Date.now()}`);
+    mkdirSync(dir, { recursive: true });
+    tempDirs.push(dir);
+
+    const missingCommand = join(dir, "nonexistent-acp-binary-that-never-exists");
+    const adapter = new AcpProviderAdapter({
+      id: "missing-acp",
+      command: missingCommand,
+      args: [],
+      initializeTimeoutMs: 10_000,
+    });
+
+    const uncaught: unknown[] = [];
+    const unhandled: unknown[] = [];
+    const onUncaught = (err: unknown) => uncaught.push(err);
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("uncaughtException", onUncaught);
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const startedAt = Date.now();
+      let caught: unknown;
+      try {
+        await adapter.runTurn({
+          runId: "run-missing-bin",
+          cwd: dir,
+          prompt: "hello",
+          onEvent: () => undefined,
+        });
+      } catch (err) {
+        caught = err;
+      }
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(caught).toBeInstanceOf(Error);
+      const err = caught as NodeJS.ErrnoException;
+      expect(err.message).toContain('Failed to spawn ACP provider "missing-acp"');
+      expect(err.message).toMatch(/ENOENT/i);
+      expect(err.code).toBe("ENOENT");
+      // Must fail promptly on spawn error without hanging on childClosed (2s) or initTimeout (10s)
+      expect(elapsedMs).toBeLessThan(1_800);
+      expect(adapter.warmProcessCount).toBe(0);
+
+      // Give event loop a brief tick to verify zero delayed uncaught/unhandled rejections
+      await new Promise((r) => setTimeout(r, 50));
+      expect(uncaught).toEqual([]);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      process.off("unhandledRejection", onUnhandled);
+      await adapter.dispose();
+    }
+  }, 15_000);
 });

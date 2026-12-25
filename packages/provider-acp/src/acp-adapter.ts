@@ -1907,18 +1907,50 @@ export class AcpProviderAdapter {
           sandboxed: false,
         };
 
-    const child: ChildProcessByStdio<Writable, Readable, Readable> = spawn(
-      prepared.executable,
-      prepared.args,
-      {
+    let sandboxCleaned = false;
+    const cleanupSandboxOnce = () => {
+      if (sandboxCleaned) return;
+      sandboxCleaned = true;
+      prepared.cleanup();
+    };
+
+    const formatSpawnError = (err: unknown): Error => {
+      const raw = err instanceof Error ? err : new Error(String(err));
+      const code = (raw as NodeJS.ErrnoException).code;
+      const wrapped = new Error(
+        `Failed to spawn ACP provider "${this.config.id}" (${prepared.executable}): ${raw.message}`,
+        { cause: raw },
+      );
+      if (code) {
+        (wrapped as NodeJS.ErrnoException).code = code;
+      }
+      return wrapped;
+    };
+
+    let child: ChildProcessByStdio<Writable, Readable, Readable>;
+    try {
+      child = spawn(prepared.executable, prepared.args, {
         cwd,
         detached: process.platform !== "win32",
         stdio: ["pipe", "pipe", "pipe"],
         env: cleanEnv,
-      },
-    );
+      });
+    } catch (err) {
+      cleanupSandboxOnce();
+      throw formatSpawnError(err);
+    }
 
+    let spawnError: Error | null = null;
+    let rejectOnSpawnError: ((err: Error) => void) | undefined;
+    const spawnErrorPromise = new Promise<never>((_, reject) => {
+      rejectOnSpawnError = reject;
+    });
+    // Prevent unhandled rejection if spawnErrorPromise rejects after initialize settles
+    spawnErrorPromise.catch(() => undefined);
+
+    let resolveChildClosed!: () => void;
     const childClosed = new Promise<void>((resolveClosed) => {
+      resolveChildClosed = resolveClosed;
       if (child.exitCode !== null || child.signalCode !== null) {
         resolveClosed();
       } else {
@@ -1926,13 +1958,41 @@ export class AcpProviderAdapter {
       }
     });
 
+    let entryRef: WarmProcessEntry | null = null;
+    let initialized = false;
+
+    // Immediately attach child error listener so missing binaries (ENOENT/EACCES) fail only this turn instead of crashing NodeAgent
+    child.on("error", (err) => {
+      const formatted = formatSpawnError(err);
+      if (!spawnError) {
+        spawnError = formatted;
+      }
+      if (entryRef) {
+        entryRef.alive = false;
+        if (this.pool.get(poolKey) === entryRef) {
+          this.pool.delete(poolKey);
+        }
+        this.drainingEntries.delete(entryRef);
+      }
+      resolveChildClosed();
+      rejectOnSpawnError?.(formatted);
+      if (initialized) {
+        cleanupSandboxOnce();
+      }
+    });
+
+    // Guard stdio streams against EPIPE/EOF errors if the process fails to spawn or exits abruptly
+    child.stdin.on("error", () => undefined);
+    child.stdout.on("error", () => undefined);
+    child.stderr.on("error", () => undefined);
+
     const entry: WarmProcessEntry = {
       key: poolKey,
       cwd: resolve(cwd),
       child,
       pid: child.pid,
       childClosed,
-      cleanupSandbox: prepared.cleanup,
+      cleanupSandbox: cleanupSandboxOnce,
       conn: null as unknown as acp.ClientConnection,
       capabilities: { ...DEFAULT_CAPABILITIES },
       supportsNativeSystemPrompt: false,
@@ -1951,6 +2011,7 @@ export class AcpProviderAdapter {
       alive: true,
       draining: false,
     };
+    entryRef = entry;
 
     child.stderr.on("data", (d: Buffer) => {
       entry.stderrBuf = (entry.stderrBuf + d.toString("utf-8")).slice(-2000);
@@ -2223,20 +2284,29 @@ export class AcpProviderAdapter {
       entry.alive = false;
     });
 
+    if (spawnError) {
+      await this.evictProcess(poolKey, entry);
+      throw spawnError;
+    }
+
     let initTimer: ReturnType<typeof setTimeout> | undefined;
     let onInitAbort: (() => void) | undefined;
+    const initRequest = conn.agent.request(acp.methods.agent.initialize, {
+      protocolVersion: acp.PROTOCOL_VERSION,
+      // Honest capability advertisement: agent CLI executes file/shell tools inside its own sandbox.
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+        plan: {},
+      },
+      clientInfo: { name: "nous-node-agent", version: "0.7.3" },
+    });
+    // Prevent unhandled rejection when spawnErrorPromise, abort, or timeout settles Promise.race first
+    initRequest.catch(() => undefined);
     try {
       const init = await Promise.race([
-        conn.agent.request(acp.methods.agent.initialize, {
-          protocolVersion: acp.PROTOCOL_VERSION,
-          // Honest capability advertisement: agent CLI executes file/shell tools inside its own sandbox.
-          clientCapabilities: {
-            fs: { readTextFile: false, writeTextFile: false },
-            terminal: false,
-            plan: {},
-          },
-          clientInfo: { name: "nous-node-agent", version: "0.7.2" },
-        }),
+        initRequest,
+        spawnErrorPromise,
         new Promise<never>((_, reject) => {
           initTimer = setTimeout(
             () =>
@@ -2270,11 +2340,12 @@ export class AcpProviderAdapter {
       entry.supportsSessionLoadMethod = Boolean(caps?.loadSession);
       entry.supportsImagePrompt = Boolean(promptCaps?.image);
 
+      initialized = true;
       this.pool.set(poolKey, entry);
       return entry;
     } catch (err) {
       await this.evictProcess(poolKey, entry);
-      throw err;
+      throw spawnError ?? err;
     }
   }
 

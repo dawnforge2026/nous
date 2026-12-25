@@ -320,9 +320,269 @@ jobs:
           path: release-out/*
           if-no-files-found: error
 
+  build-cua-helpers:
+    name: Native Desktop CUA Helper (${{ matrix.label }})
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macos
+            os: macos-15-intel
+          - label: windows-x64
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure optional macOS Developer ID signing
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_CERTIFICATE:-}" ]; then
+            echo "::warning title=macOS CUA Helper Signing Skipped::APPLE_CERTIFICATE is not configured; NousCuaHelper.app will be built with \$0 ad-hoc signing."
+            exit 0
+          fi
+
+          P12_PATH="${RUNNER_TEMP}/nous-cua-cert.p12"
+          KEYCHAIN_PATH="${RUNNER_TEMP}/nous-cua-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          python3 -c 'import base64, os, sys; open(sys.argv[1], "wb").write(base64.b64decode(os.environ["APPLE_CERTIFICATE"]))' "$P12_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$P12_PATH" -P "${APPLE_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          rm -f "$P12_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH" >/dev/null
+
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r kc; do
+            kc="${kc#\"}"
+            kc="${kc%\"}"
+            if [ -n "$kc" ]; then
+              EXISTING_KEYCHAINS+=("$kc")
+            fi
+          done < <(security list-keychains -d user | sed 's/^[[:space:]]*//')
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
+
+          RESOLVED_IDENTITY="${APPLE_SIGNING_IDENTITY:-}"
+          if [ -z "$RESOLVED_IDENTITY" ]; then
+            RESOLVED_IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application/ { print $2; exit }')"
+          fi
+          if [ -z "$RESOLVED_IDENTITY" ]; then
+            RESOLVED_IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' 'NF >= 2 { print $2; exit }')"
+          fi
+          if [ -z "$RESOLVED_IDENTITY" ]; then
+            echo "::error::Failed to resolve code signing identity from APPLE_CERTIFICATE."
+            exit 1
+          fi
+
+          echo "NOUS_CUA_KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          echo "NOUS_CUA_APPLE_SIGNING_IDENTITY=$RESOLVED_IDENTITY" >> "$GITHUB_ENV"
+          echo "Configured macOS Developer ID signing for NousCuaHelper.app."
+
+      - name: Build & bundle macOS CUA helpers (arm64 + x64)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "${NOUS_CUA_APPLE_SIGNING_IDENTITY:-}" ]; then
+            export APPLE_SIGNING_IDENTITY="$NOUS_CUA_APPLE_SIGNING_IDENTITY"
+          else
+            unset APPLE_SIGNING_IDENTITY || true
+          fi
+          TAG_NAME="${INPUT_RELEASE_TAG:-${GITHUB_REF_NAME#refs/tags/}}"
+          RAW_VERSION="${TAG_NAME#v}"
+          if [[ "$RAW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            BUNDLE_VERSION="$RAW_VERSION"
+          else
+            BUNDLE_VERSION="0.7.4"
+          fi
+
+          for pair in "arm64-apple-macosx13.3:arm64" "x86_64-apple-macosx13.3:x64"; do
+            TRIPLE="${pair%%:*}"
+            LABEL_ARCH="${pair##*:}"
+            OUT_DIR="${RUNNER_TEMP}/cua-macos-${LABEL_ARCH}"
+            rm -rf "$OUT_DIR"
+            echo "=== Building NousCuaHelper.app for ${TRIPLE} (version ${BUNDLE_VERSION}) ==="
+            bash native/nous-cua-macos/Bundle/build-app-bundle.sh --arch "$TRIPLE" --out-dir "$OUT_DIR" --version "$BUNDLE_VERSION"
+          done
+
+      - name: Notarize, staple & archive macOS CUA helpers (optional)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="${INPUT_RELEASE_TAG:-${GITHUB_REF_NAME#refs/tags/}}"
+          mkdir -p release-out
+
+          missing=()
+          if [ -z "${APPLE_ID:-}" ]; then missing+=("APPLE_ID"); fi
+          if [ -z "${APPLE_PASSWORD:-}" ]; then missing+=("APPLE_PASSWORD"); fi
+          if [ -z "${APPLE_TEAM_ID:-}" ]; then missing+=("APPLE_TEAM_ID"); fi
+          CAN_NOTARIZE="true"
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::warning title=macOS CUA Helper Notarization Skipped::Optional macOS notarization skipped because secret(s) not configured: ${missing[*]}. NousCuaHelper.app archives will be published without Apple notarization."
+            CAN_NOTARIZE="false"
+          fi
+
+          for LABEL_ARCH in arm64 x64; do
+            OUT_DIR="${RUNNER_TEMP}/cua-macos-${LABEL_ARCH}"
+            APP_PATH="${OUT_DIR}/NousCuaHelper.app"
+            if [ ! -d "$APP_PATH" ]; then
+              echo "::error::Expected macOS helper bundle not found at ${APP_PATH}."
+              exit 1
+            fi
+
+            if [ "$CAN_NOTARIZE" = "true" ]; then
+              if codesign -dv --verbose=2 "$APP_PATH" 2>&1 | grep -q "Developer ID Application"; then
+                echo "=== Notarizing NousCuaHelper.app (${LABEL_ARCH}) ==="
+                NOTARY_ZIP="${RUNNER_TEMP}/NousCuaHelper_${LABEL_ARCH}_notary.zip"
+                ditto -c -k --keepParent "$APP_PATH" "$NOTARY_ZIP"
+                xcrun notarytool submit "$NOTARY_ZIP" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+                rm -f "$NOTARY_ZIP"
+                xcrun stapler staple "$APP_PATH"
+                xcrun stapler validate "$APP_PATH"
+              else
+                echo "::warning title=macOS CUA Helper Notarization Skipped::${APP_PATH} is not signed with a Developer ID Application certificate; skipping Apple notarization."
+              fi
+            fi
+
+            ARCHIVE="release-out/nous-cua-macos-${LABEL_ARCH}-${TAG_NAME}.tar.gz"
+            tar -czf "$ARCHIVE" -C "$OUT_DIR" NousCuaHelper.app
+          done
+          ls -lh release-out/
+
+      - name: Cleanup optional macOS signing keychain
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          rm -f "${RUNNER_TEMP}/nous-cua-cert.p12"
+          if [ -n "${NOUS_CUA_KEYCHAIN_PATH:-}" ] && [ -f "${NOUS_CUA_KEYCHAIN_PATH}" ]; then
+            security delete-keychain "${NOUS_CUA_KEYCHAIN_PATH}" || true
+          fi
+
+      - name: Ensure Rust target installed (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: rustup target add ${{ matrix.rust_target }}
+
+      - name: Restore Windows CUA Rust Cargo cache
+        if: runner.os == 'Windows'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/nous-cua-win
+          shared-key: release-cua-rust-${{ matrix.label }}
+
+      - name: Build Windows native CUA helper (x86_64-pc-windows-msvc)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: cargo build --release --manifest-path native/nous-cua-win/Cargo.toml --target ${{ matrix.rust_target }}
+
+      - name: Apply optional Windows Authenticode signing to CUA helper
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_SIGN_CERT_BASE64: ${{ secrets.WINDOWS_SIGN_CERT_BASE64 }}
+          WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
+          WINDOWS_SIGN_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGN_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exePath = "native/nous-cua-win/target/${{ matrix.rust_target }}/release/nous-cua-win.exe"
+          if (-not (Test-Path -LiteralPath $exePath)) {
+            throw "Expected Windows CUA helper binary not found at $exePath"
+          }
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_BASE64)) {
+            Write-Host "::warning title=Windows CUA Helper Signing Skipped::WINDOWS_SIGN_CERT_BASE64 is not configured; nous-cua-win.exe will be packaged without Authenticode signing."
+            exit 0
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "nous-cua-codesign.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGN_CERT_BASE64.Trim()))
+          try {
+            if ([string]::IsNullOrEmpty($env:WINDOWS_SIGN_CERT_PASSWORD)) {
+              $imported = @(Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My)
+            } else {
+              $securePwd = ConvertTo-SecureString -String $env:WINDOWS_SIGN_CERT_PASSWORD -AsPlainText -Force
+              $imported = @(Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $securePwd)
+            }
+          } finally {
+            Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+          $cert = $imported | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
+          if (-not $cert) { $cert = $imported | Select-Object -First 1 }
+          if (-not $cert -or [string]::IsNullOrWhiteSpace($cert.Thumbprint)) {
+            throw "Failed to resolve Authenticode signing certificate thumbprint from WINDOWS_SIGN_CERT_BASE64."
+          }
+          "NOUS_CUA_WIN_SIGN_THUMBPRINT=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
+          $timestampUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_TIMESTAMP_URL)) { "http://timestamp.digicert.com" } else { $env:WINDOWS_SIGN_TIMESTAMP_URL.Trim() }
+          $signtool = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+          if ($signtool) {
+            & $signtool.FullName sign /fd sha256 /sha1 $cert.Thumbprint /tr $timestampUrl /td sha256 $exePath
+            if ($LASTEXITCODE -ne 0) {
+              throw "signtool.exe failed with exit code $LASTEXITCODE while signing $exePath"
+            }
+          } else {
+            $sig = Set-AuthenticodeSignature -FilePath $exePath -Certificate $cert -HashAlgorithm SHA256 -TimestampServer $timestampUrl
+            if (-not $sig -or -not $sig.SignerCertificate) {
+              throw "Set-AuthenticodeSignature failed for $exePath (Status=$($sig.Status))"
+            }
+          }
+          Write-Host "Signed $exePath with Authenticode certificate."
+
+      - name: Cleanup optional Windows Authenticode signing state
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:NOUS_CUA_WIN_SIGN_THUMBPRINT)) {
+            Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($env:NOUS_CUA_WIN_SIGN_THUMBPRINT)" -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Archive Windows CUA helper
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tagName = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_RELEASE_TAG)) {
+            $env:INPUT_RELEASE_TAG.Trim()
+          } else {
+            $env:GITHUB_REF_NAME -replace '^refs/tags/', ''
+          }
+          $exePath = "native/nous-cua-win/target/${{ matrix.rust_target }}/release/nous-cua-win.exe"
+          if (-not (Test-Path -LiteralPath $exePath)) {
+            throw "Expected Windows CUA helper binary not found at $exePath"
+          }
+          New-Item -ItemType Directory -Force -Path release-out | Out-Null
+          $zipPath = "release-out/nous-cua-windows-x64-$tagName.zip"
+          if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+          Compress-Archive -Path $exePath -DestinationPath $zipPath -CompressionLevel Optimal
+          Get-ChildItem release-out/
+
+      - name: Upload ${{ matrix.label }} CUA helper archive(s)
+        uses: actions/upload-artifact@v7
+        with:
+          name: cua-helpers-${{ matrix.label }}
+          path: release-out/*
+          if-no-files-found: error
+
   publish-release:
     name: Checksums & Publish GitHub Release
-    needs: [build-desktop, build-runtime-bundle]
+    needs: [build-desktop, build-runtime-bundle, build-cua-helpers]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -347,6 +607,63 @@ jobs:
           fi
           node scripts/generate-updater-manifest.mjs --dir all-artifacts --tag "$TAG" --repo "${{ github.repository }}" --out all-artifacts/latest.json --require-all
           cat all-artifacts/latest.json
+
+      - name: Generate Native Desktop CUA helper manifest (cua-manifest.json)
+        shell: bash
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_RELEASE_TAG:-${GITHUB_REF_NAME#refs/tags/}}"
+          RELEASE_TAG="$TAG" node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const dir = path.resolve("all-artifacts");
+            const tag = process.env.RELEASE_TAG;
+            const repo = process.env.RELEASE_REPO;
+            const version = tag.replace(/^v/i, "");
+            const baseUrl = `https://github.com/${repo}/releases/download/${encodeURIComponent(tag)}`;
+            const specs = [
+              { target: "macos-aarch64", file: `nous-cua-macos-arm64-${tag}.tar.gz`, format: "tar.gz", binaryRelativePath: "NousCuaHelper.app/Contents/MacOS/nous-cua-macos" },
+              { target: "macos-x86_64", file: `nous-cua-macos-x64-${tag}.tar.gz`, format: "tar.gz", binaryRelativePath: "NousCuaHelper.app/Contents/MacOS/nous-cua-macos" },
+              { target: "windows-x86_64", file: `nous-cua-windows-x64-${tag}.zip`, format: "zip", binaryRelativePath: "nous-cua-win.exe" },
+            ];
+            const targets = {};
+            const missing = [];
+            for (const spec of specs) {
+              const fullPath = path.join(dir, spec.file);
+              if (!fs.existsSync(fullPath)) {
+                missing.push(spec.file);
+                continue;
+              }
+              const buf = fs.readFileSync(fullPath);
+              const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+              targets[spec.target] = {
+                file: spec.file,
+                url: `${baseUrl}/${encodeURIComponent(spec.file)}`,
+                sha256,
+                byteSize: buf.length,
+                format: spec.format,
+                binaryRelativePath: spec.binaryRelativePath,
+              };
+            }
+            if (missing.length > 0) {
+              console.error(`Missing required CUA helper archive(s) in ${dir}: ${missing.join(", ")}`);
+              process.exit(1);
+            }
+            const manifest = {
+              schemaVersion: 1,
+              version,
+              tag,
+              generatedAt: new Date().toISOString(),
+              targets,
+            };
+            const outPath = path.join(dir, "cua-manifest.json");
+            fs.writeFileSync(outPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf-8");
+            console.log(fs.readFileSync(outPath, "utf-8"));
+          '
 
       - name: Generate SHA256SUMS.txt
         shell: bash

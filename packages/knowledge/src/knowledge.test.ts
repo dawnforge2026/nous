@@ -19,6 +19,8 @@ import {
   parseAndValidateInvariants,
   parseAndValidateSkillMarkdown,
   redactSecrets,
+  redactUnknownPayload,
+  redactUrlSecrets,
   scanSkillScripts,
   toBotSlug,
 } from "./index.js";
@@ -1192,5 +1194,252 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
     expect(loaded?.references).toEqual(["references/guide.md"]);
     const ref = loadSkillReferenceFromDir(loaded!.skillDir, "demo-skill", "guide");
     expect(ref?.content).toContain("Safe content.");
+  });
+
+  it("v0.7.3: redactSecrets and assertNoSecrets cover Cookie/Set-Cookie, X-API-Key/X-Auth-Token, Authorization Basic/Token, JWTs, and sensitive URL params without false positives", () => {
+    const jwtSample =
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+
+    const cases: Array<{
+      name: string;
+      input: string;
+      leakNeedles: string[];
+      preservedSubstrings: string[];
+    }> = [
+      {
+        name: "Cookie raw HTTP header",
+        input: "Cookie: session_id=abc123xyz; csrftoken=def456\nHost: app.example.com",
+        leakNeedles: ["session_id=abc123xyz", "csrftoken=def456"],
+        preservedSubstrings: ["Cookie: [REDACTED_SECRET]", "Host: app.example.com"],
+      },
+      {
+        name: "Set-Cookie header with comma Expires date",
+        input: "Set-Cookie: sid=topsecret99; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; HttpOnly; Secure\nContent-Type: text/html",
+        leakNeedles: ["sid=topsecret99"],
+        preservedSubstrings: ["Set-Cookie: [REDACTED_SECRET]", "Content-Type: text/html"],
+      },
+      {
+        name: "curl -H Cookie header",
+        input: 'curl -H "Cookie: auth_session=secret_val_1; theme=dark" https://app.example.com/me',
+        leakNeedles: ["auth_session=secret_val_1"],
+        preservedSubstrings: ['curl -H "Cookie: [REDACTED_SECRET]" https://app.example.com/me'],
+      },
+      {
+        name: "JSON Set-Cookie header",
+        input: '{"Set-Cookie": "sid=abc123; HttpOnly", "Host": "app.example.com"}',
+        leakNeedles: ["sid=abc123"],
+        preservedSubstrings: ['{"Set-Cookie": "[REDACTED_SECRET]", "Host": "app.example.com"}'],
+      },
+      {
+        name: "X-API-Key raw HTTP header",
+        input: "X-API-Key: my_live_api_key_9988\nAccept: application/json",
+        leakNeedles: ["my_live_api_key_9988"],
+        preservedSubstrings: ["X-API-Key: [REDACTED_SECRET]", "Accept: application/json"],
+      },
+      {
+        name: "X-Auth-Token JSON header",
+        input: '{"X-Auth-Token": "tok_internal_445566", "Accept": "application/json"}',
+        leakNeedles: ["tok_internal_445566"],
+        preservedSubstrings: ['{"X-Auth-Token": "[REDACTED_SECRET]", "Accept": "application/json"}'],
+      },
+      {
+        name: "Authorization Basic header",
+        input: "Authorization: Basic YWRtaW46c3VwZXJTZWNyZXQ==\nHost: api.example.com",
+        leakNeedles: ["YWRtaW46c3VwZXJTZWNyZXQ=="],
+        preservedSubstrings: ["Authorization: Basic [REDACTED_SECRET]", "Host: api.example.com"],
+      },
+      {
+        name: "Authorization Token header",
+        input: 'curl -H "Authorization: Token 9944b09199c62bcf9418ad84" https://api.example.com/v1',
+        leakNeedles: ["9944b09199c62bcf9418ad84"],
+        preservedSubstrings: ['curl -H "Authorization: Token [REDACTED_SECRET]" https://api.example.com/v1'],
+      },
+      {
+        name: "Bare JWT token",
+        input: `Decoded payload from ${jwtSample} failed verification`,
+        leakNeedles: ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"],
+        preservedSubstrings: ["Decoded payload from [REDACTED_SECRET] failed verification"],
+      },
+      {
+        name: "Authorization Bearer with full 3-part JWT",
+        input: `Authorization: Bearer ${jwtSample}`,
+        leakNeedles: ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"],
+        preservedSubstrings: ["Authorization: Bearer [REDACTED_SECRET]"],
+      },
+      {
+        name: "URL query sensitive params preserving safe params",
+        input:
+          "GET https://app.example.com/cb?code=oauth_code_99&state=csrf_ok&api_key=ak_12345&apikey=ak_67890&page=2",
+        leakNeedles: ["oauth_code_99", "ak_12345", "ak_67890"],
+        preservedSubstrings: [
+          "https://app.example.com/cb?code=[REDACTED_SECRET]&state=csrf_ok&api_key=[REDACTED_SECRET]&apikey=[REDACTED_SECRET]&page=2",
+        ],
+      },
+      {
+        name: "URL fragment & SPA hash sensitive params",
+        input:
+          "Redirect https://app.example.com/auth#access_token=at_abc123&token_type=bearer&id_token=idt_xyz789&refresh_token=rt_555",
+        leakNeedles: ["at_abc123", "idt_xyz789", "rt_555"],
+        preservedSubstrings: [
+          "https://app.example.com/auth#access_token=[REDACTED_SECRET]&token_type=bearer&id_token=[REDACTED_SECRET]&refresh_token=[REDACTED_SECRET]",
+        ],
+      },
+      {
+        name: "Remaining sensitive URL params (token/secret/password/passwd/session_id/sid/auth/sig/signature)",
+        input:
+          "https://example.com/x?token=t1&secret=s1&password=p1&passwd=p2&session_id=sid1&sid=sid2&auth=a1&sig=sg1&signature=sg2&keep=yes",
+        leakNeedles: ["=t1", "=s1", "=p1", "=p2", "=sid1", "=sid2", "=a1", "=sg1", "=sg2"],
+        preservedSubstrings: [
+          "https://example.com/x?token=[REDACTED_SECRET]&secret=[REDACTED_SECRET]&password=[REDACTED_SECRET]&passwd=[REDACTED_SECRET]&session_id=[REDACTED_SECRET]&sid=[REDACTED_SECRET]&auth=[REDACTED_SECRET]&sig=[REDACTED_SECRET]&signature=[REDACTED_SECRET]&keep=yes",
+        ],
+      },
+    ];
+
+    for (const tc of cases) {
+      expect(() => assertNoSecrets(tc.input), `assertNoSecrets should reject ${tc.name}`).toThrow(
+        KnowledgeGuardError,
+      );
+      const redacted = redactSecrets(tc.input);
+      for (const needle of tc.leakNeedles) {
+        expect(redacted, `redactSecrets should strip ${needle} for ${tc.name}`).not.toContain(needle);
+      }
+      for (const kept of tc.preservedSubstrings) {
+        expect(redacted, `redactSecrets should preserve ${kept} for ${tc.name}`).toContain(kept);
+      }
+      expect(() => assertNoSecrets(redacted), `assertNoSecrets(redactSecrets(${tc.name})) must pass`).not.toThrow();
+      expect(redactSecrets(redacted), `redactSecrets should be idempotent for ${tc.name}`).toBe(redacted);
+    }
+
+    // Benign docs, placeholders, and non-sensitive query params MUST NOT false-positive
+    const safeInputs = [
+      "Cookie: <session-cookie>",
+      "Set-Cookie: [REDACTED_SECRET]",
+      "Cookie:\nHost: example.com",
+      '{"cookie": "", "host": "example.com"}',
+      "X-API-Key: ${API_KEY}",
+      "X-Auth-Token: <auth-token>",
+      "Authorization: Basic <base64-credentials>",
+      "Authorization: Token <token>",
+      "https://example.com/search?q=hello&page=2&token_type=bearer&error_code=404&auth_mode=sso",
+      "https://example.com/cb?token=[REDACTED_SECRET]&code=<oauth-code>&api_key=...",
+      "https://example.com/cb?token=&page=1",
+    ];
+    for (const safe of safeInputs) {
+      expect(() => assertNoSecrets(safe), `should not false-positive on ${safe}`).not.toThrow();
+      expect(redactSecrets(safe), `should leave benign input unchanged: ${safe}`).toBe(safe);
+    }
+  });
+
+  it("v0.7.3: redactUrlSecrets and redactUnknownPayload redact deeply without mutating input or breaking non-string primitives", () => {
+    // 1. redactUrlSecrets
+    const jwtSample =
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+    expect(
+      redactUrlSecrets("https://app.example.com/#/oauth/callback?code=4/0AY0e-g7&state=ok&sid=sess_42"),
+    ).toBe("https://app.example.com/#/oauth/callback?code=[REDACTED_SECRET]&state=ok&sid=[REDACTED_SECRET]");
+    expect(
+      redactUrlSecrets("https://alice:topSecret@example.com/verify/" + jwtSample + "?API_KEY=k99&%74oken=t88&q=1#sig=deadbeef&section=top"),
+    ).toBe(
+      "https://[REDACTED_SECRET]@example.com/verify/[REDACTED_SECRET]?API_KEY=[REDACTED_SECRET]&%74oken=[REDACTED_SECRET]&q=1#sig=[REDACTED_SECRET]&section=top",
+    );
+    expect(redactUrlSecrets("/callback?signature=abc,def&next=/home")).toBe(
+      "/callback?signature=[REDACTED_SECRET]&next=/home",
+    );
+    expect(redactUrlSecrets("https://example.com/docs?q=hello+world&page=2#overview")).toBe(
+      "https://example.com/docs?q=hello+world&page=2#overview",
+    );
+    expect(redactUrlSecrets("about:blank")).toBe("about:blank");
+    expect(redactUrlSecrets("")).toBe("");
+    const onceUrl = redactUrlSecrets("https://example.com/cb?access_token=abc123&page=1");
+    expect(redactUrlSecrets(onceUrl)).toBe(onceUrl);
+
+    // 2. redactUnknownPayload (immutability, primitives, headers, nested arrays/objects, cycles, DAGs)
+    const createdAt = new Date("2026-12-25T00:00:00.000Z");
+    const rawBytes = new Uint8Array([1, 2, 3]);
+    const sharedLeaf = { url: "https://example.com/cb?token=secret_shared&ok=1" };
+    const payload = {
+      count: 42,
+      zero: 0,
+      ok: true,
+      flag: false,
+      empty: "",
+      nil: null,
+      undef: undefined,
+      createdAt,
+      rawBytes,
+      headers: {
+        Cookie: "sid=abc123; theme=dark",
+        "Set-Cookie": ["sid=abc123; HttpOnly", "csrf=xyz789"],
+        "X-API-Key": "short",
+        "X-Auth-Token": "tok1",
+        Authorization: "Basic dXNlcjpwYXNz",
+        Accept: "application/json",
+      },
+      items: [
+        { note: `Found JWT ${jwtSample}` },
+        { note: "Safe text", num: 7 },
+      ],
+      refA: sharedLeaf,
+      refB: sharedLeaf,
+    };
+
+    const snapshotBefore = JSON.stringify({
+      headers: payload.headers,
+      items: payload.items,
+      shared: sharedLeaf,
+    });
+
+    const redacted = redactUnknownPayload(payload) as typeof payload;
+
+    // Input MUST NOT be mutated
+    expect(
+      JSON.stringify({
+        headers: payload.headers,
+        items: payload.items,
+        shared: sharedLeaf,
+      }),
+    ).toBe(snapshotBefore);
+
+    // Non-string primitives & built-in instances preserved
+    expect(redacted.count).toBe(42);
+    expect(redacted.zero).toBe(0);
+    expect(redacted.ok).toBe(true);
+    expect(redacted.flag).toBe(false);
+    expect(redacted.empty).toBe("");
+    expect(redacted.nil).toBeNull();
+    expect(redacted.undef).toBeUndefined();
+    expect(redacted.createdAt).toBe(createdAt);
+    expect(redacted.rawBytes).toBe(rawBytes);
+
+    // Headers & nested strings redacted cleanly
+    expect(redacted.headers).toEqual({
+      Cookie: "[REDACTED_SECRET]",
+      "Set-Cookie": ["[REDACTED_SECRET]", "[REDACTED_SECRET]"],
+      "X-API-Key": "[REDACTED_SECRET]",
+      "X-Auth-Token": "[REDACTED_SECRET]",
+      Authorization: "Basic [REDACTED_SECRET]",
+      Accept: "application/json",
+    });
+    expect(redacted.items).toEqual([
+      { note: "Found JWT [REDACTED_SECRET]" },
+      { note: "Safe text", num: 7 },
+    ]);
+    // Shared non-cyclic DAG branches both redacted properly
+    expect(redacted.refA).toEqual({ url: "https://example.com/cb?token=[REDACTED_SECRET]&ok=1" });
+    expect(redacted.refB).toEqual({ url: "https://example.com/cb?token=[REDACTED_SECRET]&ok=1" });
+
+    // Top-level primitives work directly
+    expect(redactUnknownPayload(123)).toBe(123);
+    expect(redactUnknownPayload(false)).toBe(false);
+    expect(redactUnknownPayload(null)).toBeNull();
+    expect(redactUnknownPayload(undefined)).toBeUndefined();
+    expect(redactUnknownPayload("Cookie: sid=abc")).toBe("Cookie: [REDACTED_SECRET]");
+
+    // Circular references handled safely without infinite recursion
+    const cyclic: Record<string, unknown> = { secretUrl: "https://example.com?api_key=k999" };
+    cyclic.self = cyclic;
+    const redactedCyclic = redactUnknownPayload(cyclic) as Record<string, unknown>;
+    expect(redactedCyclic.secretUrl).toBe("https://example.com?api_key=[REDACTED_SECRET]");
+    expect(redactedCyclic.self).toBe("[Circular]");
   });
 });

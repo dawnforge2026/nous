@@ -13,7 +13,9 @@ import {
   buildApprovalCard,
   buildSkillDraftCard,
   ChannelGateway,
+  isAuthorizedOwner,
   resolveChannelRoute,
+  sanitizeTakeoverUrl,
   type ArtifactBridge,
   type ChannelAdapter,
   type NonOwnerPolicyMode,
@@ -49,6 +51,7 @@ import {
   KnowledgeGuardError,
   KnowledgeRegistry,
   redactSecrets,
+  redactUnknownPayload,
   type BotKnowledgeTarget,
 } from "@nous/knowledge";
 import {
@@ -56,17 +59,47 @@ import {
   ApprovalRequestSchema,
   ApprovalResolutionSchema,
   ArtifactRefSchema,
+  BrowserActionNameSchema,
   BrowserActionParamsSchema,
-  BrowserInputEventSchema,
+  BrowserCloseTabParamsSchema,
+  BrowserFocusTabParamsSchema,
   BrowserLeaseRequestSchema,
+  BrowserListProfilesParamsSchema,
+  BrowserListTabsParamsSchema,
+  BrowserNavigateParamsSchema,
+  BrowserProfileMetaUpsertSchema,
+  BrowserSsoHealthSchema,
   BrowserSsoProbeParamsSchema,
-  BrowserStreamFrameSchema,
+  BrowserStreamClientControlSchema,
+  BrowserStreamEventRpcSchema,
+  BrowserTakeoverCancelInputSchema,
+  BrowserTakeoverCompleteInputSchema,
+  BrowserTakeoverRequestInputSchema,
   classifyToolCategory,
   DelegationWakePolicySchema,
+  DesktopCuaActionParamsSchema,
+  DesktopCuaActionResultSchema,
+  DesktopCuaAppsParamsSchema,
+  DesktopCuaAppsResultSchema,
+  DesktopCuaCapabilitiesParamsSchema,
+  DesktopCuaCapabilitiesSchema,
+  DesktopCuaFocusPolicySchema,
+  DesktopCuaPointSpaceSchema,
+  DesktopCuaPreflightParamsSchema,
+  DesktopCuaPreflightResultSchema,
+  DesktopCuaScreenshotParamsSchema,
+  DesktopCuaScreenshotResultSchema,
+  DesktopCuaScrollDirectionSchema,
+  DesktopCuaSnapshotParamsSchema,
+  DesktopCuaSnapshotResultSchema,
+  DesktopCuaWindowsParamsSchema,
+  DesktopCuaWindowsResultSchema,
   DraftApprovalScopeSchema,
   HostExecParamsSchema,
   KnowledgeFileWriteInputSchema,
   McpServerConfigSchema,
+  NodeCapabilitiesUpdateParamsSchema,
+  NodeDoctorSyncParamsSchema,
   NodeHeartbeatParamsSchema,
   NodeRegisterParamsSchema,
   ObservatoryRangeSchema,
@@ -79,6 +112,7 @@ import {
   PtyWriteParamsSchema,
   RepoListFilesParamsSchema,
   RepoReadFileParamsSchema,
+  RollbackSessionRequestSchema,
   RpcFrameSchema,
   SessionContextModeSchema,
   SessionEventPushSchema,
@@ -98,13 +132,29 @@ import {
   type AcpPermissionPolicy,
   type ApprovalRequest,
   type ArtifactRef,
+  type BrowserActionParams,
+  type BrowserListProfilesResult,
+  type BrowserListTabsResult,
+  type BrowserSsoHealth,
+  type BrowserSsoStatus,
+  type BrowserStreamMode,
+  type BrowserTabLease,
+  type BrowserTakeoverRecord,
   type CanonicalTurnEvent,
   type ChannelRouteRule,
   type CowStrategy,
   type CronJob,
   type DelegationWakePolicy,
+  type DesktopCuaActionResult,
+  type DesktopCuaAppsResult,
+  type DesktopCuaCapabilities,
+  type DesktopCuaErrorCode,
+  type DesktopCuaOperation,
+  type DesktopCuaSnapshotResult,
+  type DesktopCuaWindowsResult,
   type DraftApprovalScope,
   type McpServerConfig,
+  type NodeCapabilities,
   type ObservatoryRange,
   type OutboundResponse,
   type PermissionLevel,
@@ -112,6 +162,7 @@ import {
   type ProviderCatalogEntry,
   type RepoListFilesResult,
   type RepoReadFileResult,
+  type RollbackRestoreSummary,
   type RolloverChainResponse,
   type SessionContextMode,
   type SkillDraft,
@@ -138,7 +189,43 @@ import {
   verifyChallengeSignature,
   verifySessionCookie,
 } from "./auth.js";
-import { ControlledToolGateway } from "./controlled-tools.js";
+import {
+  assertHttpOrHttpsUrl,
+  BROWSER_TAKEOVER_PAUSED_INSTRUCTION,
+  BROWSER_TAKEOVER_REQUEST_INSTRUCTION,
+  buildTakeoverDeepLinkUrl,
+  buildTakeoverResumePrompt,
+  CreateBrowserTakeoverRestBodySchema,
+  DEFAULT_INTERACTIVE_PROFILE_LOCK_TTL_MS,
+  extractDoctorSyncResponse,
+  MAX_BROWSER_VIEWERS_PER_PROFILE,
+  mergeBrowserProfilesWithMeta,
+  TakeoverStatusFilterQuerySchema,
+  unwrapStreamFramePayload,
+  type BrowserViewerEntry,
+  type EnrichedBrowserTakeover,
+  type InteractiveProfileLock,
+  type PausedBrowserLeaseEntry,
+} from "./browser-takeover-helpers.js";
+import { ControlledToolGateway, type ControlledToolLevelDecision } from "./controlled-tools.js";
+import {
+  buildDesktopCuaApprovalSummary,
+  classifyDesktopCuaError,
+  DESKTOP_CUA_ERROR_HTTP_STATUS,
+  DESKTOP_CUA_MAX_SCREENSHOT_BYTES,
+  DESKTOP_CUA_SCREENSHOT_ARTIFACT_TTL_MS,
+  DesktopCuaHubError,
+  extractDesktopCuaErrorCode,
+  formatRedactedDesktopCuaText,
+  inspectNodeUpgradeTransport,
+  isLoopbackRemoteAddress,
+  NodeRpcError,
+  parseOptionalBooleanQuery,
+  sanitizeDesktopCuaToolInput,
+  scrubRawTextFromErrorMessage,
+  type DesktopCuaMaterializedScreenshot,
+  type NodeTransportSecurityInfo,
+} from "./desktop-cua-helpers.js";
 
 const STATIC_MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -486,11 +573,214 @@ export interface HubServerOptions {
   generateContinuityBrief?: ContinuityBriefGenerator;
   /** Optional timeout (ms) for async Fast-Tier Continuity Brief generator before deterministic fallback. Default 8_000ms. */
   continuityBriefTimeoutMs?: number;
+  /** Interval (ms) for periodic ArtifactStore.pruneExpired() sweep. Default 10 minutes (0 disables periodic timer). */
+  artifactPruneIntervalMs?: number;
+  /** Interval (ms) for periodic idle browser lease sweep. Default 60s (0 disables periodic timer). */
+  browserLeaseSweepIntervalMs?: number;
+  /** Idle TTL (ms) after which inactive browser leases without an active stream are reclaimed. Default 30 minutes. */
+  browserLeaseIdleTtlMs?: number;
+  /** Inactivity TTL (ms) after which an interactive browser profile lock auto-releases. Default 10 minutes. */
+  interactiveProfileLockTtlMs?: number;
+  /** Explicitly allow Desktop CUA (`computer.*`) RPCs over non-loopback cleartext `ws://` connections. Default false. */
+  allowInsecureDesktopCuaTransport?: boolean;
+}
+
+export const MAX_LEASES_PER_SESSION = 5;
+export {
+  classifyDesktopCuaError,
+  DEFAULT_INTERACTIVE_PROFILE_LOCK_TTL_MS,
+  DESKTOP_CUA_ERROR_HTTP_STATUS,
+  DESKTOP_CUA_SCREENSHOT_ARTIFACT_TTL_MS,
+  DesktopCuaHubError,
+  extractDesktopCuaErrorCode,
+  inspectNodeUpgradeTransport,
+  isLoopbackRemoteAddress,
+  MAX_BROWSER_VIEWERS_PER_PROFILE,
+  NodeRpcError,
+  type DesktopCuaMaterializedScreenshot,
+  type EnrichedBrowserTakeover,
+  type InteractiveProfileLock,
+  type NodeTransportSecurityInfo,
+};
+const DEFAULT_ARTIFACT_PRUNE_INTERVAL_MS = 10 * 60_000;
+const DEFAULT_BROWSER_LEASE_SWEEP_INTERVAL_MS = 60_000;
+const DEFAULT_BROWSER_LEASE_IDLE_TTL_MS = 30 * 60_000;
+const BROWSER_SCREENSHOT_ARTIFACT_TTL_MS = 86_400_000;
+
+export interface TrackedBrowserLease {
+  leaseId: string;
+  nodeId: string;
+  profileId: string;
+  sessionId: string;
+  allowedDomains: string[];
+  ephemeral: boolean;
+  lastUsedAt: number;
+  source: "mcp" | "api";
+  tabIndex?: number;
+  targetId?: string;
+  url?: string;
+}
+
+export function normalizeBrowserAllowedDomains(domains?: string[]): string[] {
+  if (!domains || domains.length === 0) return [];
+  const unique = new Set<string>();
+  for (const raw of domains) {
+    let norm = raw.trim().toLowerCase().replace(/\.$/, "");
+    if (!norm) continue;
+    if (norm.startsWith("http://") || norm.startsWith("https://")) {
+      try {
+        norm = new URL(norm).host.toLowerCase().replace(/\.$/, "");
+      } catch {
+        // Keep normalized raw value
+      }
+    }
+    if (norm) unique.add(norm);
+  }
+  return [...unique].sort();
+}
+
+function sameNormalizedStringArray(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export class BrowserLeaseRegistry {
+  private readonly leases = new Map<string, TrackedBrowserLease>();
+
+  public register(lease: TrackedBrowserLease): TrackedBrowserLease {
+    const normalized: TrackedBrowserLease = {
+      ...lease,
+      allowedDomains: normalizeBrowserAllowedDomains(lease.allowedDomains),
+    };
+    this.leases.set(normalized.leaseId, normalized);
+    return normalized;
+  }
+
+  public get(leaseId: string): TrackedBrowserLease | undefined {
+    return this.leases.get(leaseId);
+  }
+
+  public listAll(): TrackedBrowserLease[] {
+    return [...this.leases.values()];
+  }
+
+  public listBySession(sessionId: string): TrackedBrowserLease[] {
+    return [...this.leases.values()]
+      .filter((l) => l.sessionId === sessionId)
+      .sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+  }
+
+  public listByNode(nodeId: string): TrackedBrowserLease[] {
+    return [...this.leases.values()].filter((l) => l.nodeId === nodeId);
+  }
+
+  public countBySession(sessionId: string): number {
+    let count = 0;
+    for (const l of this.leases.values()) {
+      if (l.sessionId === sessionId) count += 1;
+    }
+    return count;
+  }
+
+  public findReusable(params: {
+    sessionId: string;
+    nodeId: string;
+    profileId: string;
+    allowedDomains: string[];
+    ephemeral: boolean;
+  }): TrackedBrowserLease | undefined {
+    const normDomains = normalizeBrowserAllowedDomains(params.allowedDomains);
+    const candidates = this.listBySession(params.sessionId);
+    return candidates.find(
+      (l) =>
+        l.nodeId === params.nodeId &&
+        l.profileId === params.profileId &&
+        l.ephemeral === params.ephemeral &&
+        sameNormalizedStringArray(l.allowedDomains, normDomains),
+    );
+  }
+
+  public resolveForSession(sessionId: string, leaseId?: string): TrackedBrowserLease {
+    if (leaseId && leaseId.trim().length > 0) {
+      const trimmed = leaseId.trim();
+      const lease = this.leases.get(trimmed);
+      if (!lease) {
+        throw new Error(`BROWSER_LEASE_NOT_FOUND: Unknown or expired browser lease "${trimmed}"`);
+      }
+      if (lease.sessionId !== sessionId) {
+        throw new Error(
+          `BROWSER_LEASE_FORBIDDEN: Browser lease "${trimmed}" does not belong to session "${sessionId}"`,
+        );
+      }
+      return lease;
+    }
+    const latest = this.listBySession(sessionId)[0];
+    if (!latest) {
+      throw new Error(
+        `BROWSER_NO_ACTIVE_LEASE: Session "${sessionId}" has no active browser lease. Call nous_browser_open first.`,
+      );
+    }
+    return latest;
+  }
+
+  public touch(leaseId: string, patch?: { url?: string; now?: number }): TrackedBrowserLease | undefined {
+    const lease = this.leases.get(leaseId);
+    if (!lease) return undefined;
+    lease.lastUsedAt = patch?.now ?? Date.now();
+    if (patch?.url !== undefined) {
+      lease.url = patch.url;
+    }
+    return lease;
+  }
+
+  public delete(leaseId: string): TrackedBrowserLease | undefined {
+    const existing = this.leases.get(leaseId);
+    if (existing) {
+      this.leases.delete(leaseId);
+    }
+    return existing;
+  }
+
+  public deleteBySession(sessionId: string): TrackedBrowserLease[] {
+    const removed: TrackedBrowserLease[] = [];
+    for (const [id, lease] of [...this.leases.entries()]) {
+      if (lease.sessionId === sessionId) {
+        this.leases.delete(id);
+        removed.push(lease);
+      }
+    }
+    return removed;
+  }
+
+  public findIdleLeases(
+    maxIdleMs: number,
+    now = Date.now(),
+    isProfileStreamActive?: (nodeId: string, profileId: string) => boolean,
+    shouldPreserveLease?: (lease: TrackedBrowserLease) => boolean,
+  ): TrackedBrowserLease[] {
+    const expired: TrackedBrowserLease[] = [];
+    for (const lease of this.leases.values()) {
+      if (now - lease.lastUsedAt <= maxIdleMs) continue;
+      if (isProfileStreamActive?.(lease.nodeId, lease.profileId)) continue;
+      if (shouldPreserveLease?.(lease)) continue;
+      expired.push(lease);
+    }
+    return expired;
+  }
+
+  public clear(): void {
+    this.leases.clear();
+  }
 }
 
 interface ConnectedNode {
   nodeId: string;
   ws: WebSocket;
+  remoteAddress?: string;
+  isSecureTransport: boolean;
   controlQueue: string[];
   normalQueue: string[];
   streamQueue: string[];
@@ -523,7 +813,7 @@ interface CachedLatestUpdate {
   fetchedAt: number;
 }
 
-export const HUB_VERSION = "0.7.2";
+export const HUB_VERSION = "0.7.3";
 
 const DEFAULT_UPDATE_MANIFEST_URL =
   "https://github.com/dawnforge2026/nous/releases/latest/download/latest.json";
@@ -637,7 +927,7 @@ function classifyNodeFsRpcError(
       return { status: 403, body: { error: "SENSITIVE_FILE_BLOCKED", message: msg } };
     }
     if (
-      /invalid\s+(?:baseRef|fromRef|toRef|git\s+ref|refName|branch)|unknown\s+revision|bad\s+revision|ambiguous\s+argument/i.test(
+      /invalid\s+(?:baseRef|fromRef|toRef|git\s+ref|refName|branch|reference)|unknown\s+revision|bad\s+revision|ambiguous\s+argument|not\s+a\s+valid\s+object\s+name|not\s+a\s+tree\s+object/i.test(
         msg,
       )
     ) {
@@ -667,21 +957,102 @@ function classifyNodeFsRpcError(
   return null;
 }
 
-function redactUnknownSecrets(value: unknown, depth = 0): unknown {
-  if (depth > 8 || value === null || value === undefined) return value;
-  if (typeof value === "string") return redactSecrets(value);
-  if (Array.isArray(value)) return value.map((item) => redactUnknownSecrets(item, depth + 1));
-  if (typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = redactUnknownSecrets(v, depth + 1);
-    }
-    return out;
+const BROWSER_TIMEOUT_RE =
+  /\bRPC timeout\b|\btimed\s*out\b|\btimeout\b(?:\s+\d+\s*ms|\s+exceeded|\s+expired|\s+waiting|\s+error|\s*\()|\bTimeoutError\b|\bETIMEDOUT\b|\bERR_TIMED_OUT\b/i;
+
+const BROWSER_TRANSPORT_FAILURE_RE =
+  /\b(?:binary\s+not\s+found|failed\s+to\s+launch|cannot\s+connect|ECONNREFUSED|ECONNRESET|socket\s+hang\s+up|stream\s+failed|daemon\b[^.\n]*(?:failed|not\s+running|crashed|closed))\b/i;
+
+const BROWSER_ACTION_FAILURE_RE =
+  /^agent-browser\s+failed\b|\b(?:element\s+not\s+found|no\s+element\s+(?:found|matches)|selector\b[^.\n]*(?:not\s+found|invalid|failed|matched)|invalid\s+selector|strict\s+mode\s+violation|element\s+is\s+not\s+(?:visible|interactable|editable|enabled|attached)|not\s+(?:visible|interactable|editable|attached)|unknown\s+ref|ref\s+@?\w+\s+not\s+found|browser\.action\b|browser\s+text\s+input\s+failed|unsupported\s+browser\s+action)\b/i;
+
+function classifyBrowserRpcError(
+  err: unknown,
+): { status: 400 | 403 | 404 | 422 | 502 | 503 | 504; body: { error: string; message: string } } | null {
+  if (err instanceof NodeNotConnectedError) {
+    return { status: 503, body: { error: "NODE_OFFLINE", message: redactSecrets(err.message) } };
   }
-  return value;
+  if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+    return { status: 400, body: { error: "INVALID_REQUEST", message: redactSecrets(err.message) } };
+  }
+  if (err instanceof GuardrailError) {
+    return { status: 400, body: { error: err.code, message: redactSecrets(err.message) } };
+  }
+  if (err instanceof Error) {
+    const msg = err.message;
+    const safeMsg = redactSecrets(msg);
+    if (/\bBROWSER_DOMAIN_BLOCKED\b/.test(msg)) {
+      return { status: 403, body: { error: "BROWSER_DOMAIN_BLOCKED", message: safeMsg } };
+    }
+    if (/\bBROWSER_SCHEME_BLOCKED\b/.test(msg)) {
+      return { status: 400, body: { error: "BROWSER_SCHEME_BLOCKED", message: safeMsg } };
+    }
+    if (/\bUPLOAD_REQUIRES_ALLOWED_ROOTS\b/.test(msg)) {
+      return { status: 403, body: { error: "UPLOAD_REQUIRES_ALLOWED_ROOTS", message: safeMsg } };
+    }
+    if (/\bUPLOAD_SENSITIVE_PATH\b/.test(msg)) {
+      return { status: 403, body: { error: "UPLOAD_SENSITIVE_PATH", message: safeMsg } };
+    }
+    if (/\bUPLOAD_SENSITIVE_FILE\b/.test(msg)) {
+      return { status: 403, body: { error: "UPLOAD_SENSITIVE_FILE", message: safeMsg } };
+    }
+    if (/\bUPLOAD_INVALID_FILES\b/.test(msg)) {
+      return { status: 400, body: { error: "UPLOAD_INVALID_FILES", message: safeMsg } };
+    }
+    if (/\bUPLOAD_TOO_MANY_FILES\b/.test(msg)) {
+      return { status: 400, body: { error: "UPLOAD_TOO_MANY_FILES", message: safeMsg } };
+    }
+    if (/\bUPLOAD_FILE_NOT_FOUND\b/.test(msg)) {
+      return { status: 400, body: { error: "UPLOAD_FILE_NOT_FOUND", message: safeMsg } };
+    }
+    if (/\bUPLOAD_NOT_REGULAR_FILE\b/.test(msg)) {
+      return { status: 400, body: { error: "UPLOAD_NOT_REGULAR_FILE", message: safeMsg } };
+    }
+    if (/\bUPLOAD_FILE_TOO_LARGE\b/.test(msg)) {
+      return { status: 400, body: { error: "UPLOAD_FILE_TOO_LARGE", message: safeMsg } };
+    }
+    if (/\bSENSITIVE_FILE_BLOCKED\b/.test(msg)) {
+      return { status: 403, body: { error: "SENSITIVE_FILE_BLOCKED", message: safeMsg } };
+    }
+    if (/\bPATH_OUTSIDE_ALLOWED_ROOTS\b|outside\s+allowed\s*roots/i.test(msg)) {
+      return { status: 403, body: { error: "PATH_OUTSIDE_ALLOWED_ROOTS", message: safeMsg } };
+    }
+    if (STALE_BROWSER_LEASE_RE.test(msg)) {
+      return { status: 404, body: { error: "BROWSER_LEASE_NOT_FOUND", message: safeMsg } };
+    }
+    if (BROWSER_TIMEOUT_RE.test(msg)) {
+      return { status: 504, body: { error: "BROWSER_TIMEOUT", message: safeMsg } };
+    }
+    if (err instanceof NodeRpcError || /^agent-browser\b/i.test(msg)) {
+      if (!BROWSER_TRANSPORT_FAILURE_RE.test(msg) && BROWSER_ACTION_FAILURE_RE.test(msg)) {
+        return { status: 422, body: { error: "BROWSER_ACTION_FAILED", message: safeMsg } };
+      }
+      return { status: 502, body: { error: "BROWSER_RPC_FAILED", message: safeMsg } };
+    }
+  }
+  return null;
+}
+
+const STALE_BROWSER_LEASE_RE = /\bBROWSER_LEASE_NOT_FOUND\b|Unknown(?: or released)? browser(?: tab)? lease/i;
+
+function unwrapAcquiredBrowserLease(raw: unknown): BrowserTabLease | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as { lease?: unknown; leaseId?: unknown };
+  const candidate =
+    record.lease && typeof record.lease === "object" && !Array.isArray(record.lease)
+      ? (record.lease as Partial<BrowserTabLease>)
+      : (record as Partial<BrowserTabLease>);
+  if (typeof candidate.leaseId === "string" && candidate.leaseId.trim().length > 0) {
+    return candidate as BrowserTabLease;
+  }
+  return null;
 }
 
 function sanitizeApprovalRequestForPersistence(req: ApprovalRequest): ApprovalRequest {
+  const sanitizedRawInput =
+    req.rawInput !== undefined
+      ? redactUnknownPayload(sanitizeDesktopCuaToolInput(req.toolName, req.rawInput))
+      : undefined;
   return {
     ...req,
     summary: redactSecrets(req.summary),
@@ -691,7 +1062,7 @@ function sanitizeApprovalRequestForPersistence(req: ApprovalRequest): ApprovalRe
     ...(typeof req.matchedSnippet === "string"
       ? { matchedSnippet: redactSecrets(req.matchedSnippet) }
       : {}),
-    ...(req.rawInput !== undefined ? { rawInput: redactUnknownSecrets(req.rawInput) } : {}),
+    ...(sanitizedRawInput !== undefined ? { rawInput: sanitizedRawInput } : {}),
   };
 }
 
@@ -1083,6 +1454,7 @@ export class HubServer {
   public readonly channels: ChannelGateway;
   public readonly tools: ControlledToolGateway;
   public readonly cron: HubCronScheduler;
+  public readonly browserLeases = new BrowserLeaseRegistry();
   public readonly app: Hono;
   public readonly apiToken: string;
 
@@ -1091,11 +1463,23 @@ export class HubServer {
   private staleTurnTimer: NodeJS.Timeout | null = null;
   private nodeHealthTimer: NodeJS.Timeout | null = null;
   private uiHeartbeatTimer: NodeJS.Timeout | null = null;
+  private artifactPruneTimer: NodeJS.Timeout | null = null;
+  private browserLeaseSweepTimer: NodeJS.Timeout | null = null;
   private readonly nodes = new Map<string, ConnectedNode>();
   private readonly uiClients = new Set<WebSocket>();
   private readonly uiClientAlive = new WeakMap<WebSocket, boolean>();
-  /** Key: `${nodeId}::${profileId}` -> set of Web PWA browser takeover sockets */
-  private readonly browserClients = new Map<string, Set<WebSocket>>();
+  /** Key: `viewerId` -> per-viewer state for `/ws/browser/:nodeId/:profileId` */
+  private readonly browserViewers = new Map<string, BrowserViewerEntry>();
+  /** Key: `${nodeId}::${profileId}` -> set of active `viewerId`s */
+  private readonly browserViewersByProfile = new Map<string, Set<string>>();
+  /** Key: `${nodeId}::${profileId}` -> active exclusive interactive takeover lock (auto-expires after inactivity TTL) */
+  private readonly interactiveProfileLocks = new Map<string, InteractiveProfileLock>();
+  /** Key: `leaseId` -> paused lease metadata for fast-fail Bot MCP intercepts */
+  private readonly pausedLeases = new Map<string, PausedBrowserLeaseEntry>();
+  /** Per-node in-flight mutex for owner-only `POST /api/v1/nodes/:nodeId/doctor/sync` */
+  private readonly doctorSyncInFlight = new Set<string>();
+  /** Guards concurrent async browser takeover resume turn dispatches per session */
+  private readonly takeoverResumeInFlight = new Set<string>();
   /** Key: `${nodeId}::${name}` -> set of interactive PTY WebSocket clients */
   private readonly ptyClients = new Map<string, Set<WebSocket>>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
@@ -1129,6 +1513,11 @@ export class HubServer {
   private readonly nodeMaxMissedPongs: number;
   private readonly nodeHeartbeatTimeoutMs: number;
   private readonly uiPingIntervalMs: number;
+  private readonly artifactPruneIntervalMs: number;
+  private readonly browserLeaseSweepIntervalMs: number;
+  private readonly browserLeaseIdleTtlMs: number;
+  private readonly interactiveProfileLockTtlMs: number;
+  private readonly allowInsecureDesktopCuaTransport: boolean;
   private readonly maxArtifactUploadBytes: number;
   private readonly staticMcpServers: McpServerConfig[];
   private readonly host: string;
@@ -1191,6 +1580,29 @@ export class HubServer {
     this.nodeMaxMissedPongs = Math.max(1, opts.nodeMaxMissedPongs ?? 2);
     this.nodeHeartbeatTimeoutMs = Math.max(100, opts.nodeHeartbeatTimeoutMs ?? 45_000);
     this.uiPingIntervalMs = opts.uiPingIntervalMs ?? UI_WS_PING_INTERVAL_MS;
+    this.artifactPruneIntervalMs = opts.artifactPruneIntervalMs ?? DEFAULT_ARTIFACT_PRUNE_INTERVAL_MS;
+    this.browserLeaseSweepIntervalMs =
+      opts.browserLeaseSweepIntervalMs ?? DEFAULT_BROWSER_LEASE_SWEEP_INTERVAL_MS;
+    this.browserLeaseIdleTtlMs = Math.max(1, opts.browserLeaseIdleTtlMs ?? DEFAULT_BROWSER_LEASE_IDLE_TTL_MS);
+    this.interactiveProfileLockTtlMs = Math.max(
+      1,
+      opts.interactiveProfileLockTtlMs ?? DEFAULT_INTERACTIVE_PROFILE_LOCK_TTL_MS,
+    );
+    const rawEnvInsecureCua = process.env.NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT?.trim().toLowerCase();
+    const envAllowInsecureCua =
+      rawEnvInsecureCua === "1" ||
+      rawEnvInsecureCua === "true" ||
+      rawEnvInsecureCua === "yes" ||
+      rawEnvInsecureCua === "on"
+        ? true
+        : rawEnvInsecureCua === "0" ||
+            rawEnvInsecureCua === "false" ||
+            rawEnvInsecureCua === "no" ||
+            rawEnvInsecureCua === "off"
+          ? false
+          : undefined;
+    this.allowInsecureDesktopCuaTransport =
+      opts.allowInsecureDesktopCuaTransport ?? envAllowInsecureCua ?? false;
     this.maxArtifactUploadBytes = Math.max(1, opts.maxArtifactUploadBytes ?? MAX_ARTIFACT_UPLOAD_BYTES);
     this.staticMcpServers = (opts.mcpServers ?? []).map((srv) => McpServerConfigSchema.parse(srv));
     this.trustedKeys = new Map(Object.entries(opts.trustedNodeKeys ?? {}));
@@ -1244,7 +1656,9 @@ export class HubServer {
       pollIntervalMs: opts.outboxPollMs ?? 30,
       baseRetryDelayMs: opts.outboxBaseRetryDelayMs ?? 500,
       onCheckpointUnlocked: (sessionId) => {
-        void this.flushQueuedChildReportsIfIdle(sessionId);
+        if (!this.handleSessionBecameIdleForTakeovers(sessionId)) {
+          void this.flushQueuedChildReportsIfIdle(sessionId);
+        }
       },
     });
     this.artifacts = new ArtifactStore(
@@ -1262,8 +1676,18 @@ export class HubServer {
           : `${opts.dbPath}.knowledge`),
       { externalSkillDirs: opts.externalSkillDirs },
     );
+    const sanitizedToolOrchestrator = new Proxy(this.orchestrator, {
+      get: (target, prop, receiver) => {
+        if (prop === "recordApprovalRequest") {
+          return (req: ApprovalRequest) =>
+            target.recordApprovalRequest(sanitizeApprovalRequestForPersistence(req));
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
     this.tools = new ControlledToolGateway(
-      this.orchestrator,
+      sanitizedToolOrchestrator,
       this.eventBus,
       hmacSecret,
       opts.approvalTimeoutMs ?? 300_000,
@@ -1372,8 +1796,57 @@ export class HubServer {
         reviewSkillDraft: async ({ draftId, approve }) => {
           return this.reviewAndApplySkillDraft({ draftId, approve });
         },
+        resolveBrowserTakeover: async ({ takeoverId, decision, note, resolvedBy, envelope }) => {
+          if (!isAuthorizedOwner(envelope)) {
+            return {
+              status: "forbidden",
+              error: "FORBIDDEN: Only the owner can resolve browser takeovers.",
+            };
+          }
+          try {
+            const outcome = await this.completeOrCancelBrowserTakeover({
+              takeoverId,
+              decision,
+              resolvedBy,
+              ...(note ? { note } : {}),
+              runSsoProbe: false,
+            });
+            if (outcome.supersededReason) {
+              return {
+                status: outcome.takeover.status,
+                message: `Browser takeover \`${takeoverId}\` was already superseded (${outcome.supersededReason}).`,
+              };
+            }
+            return {
+              status: outcome.takeover.status,
+              message:
+                decision === "complete"
+                  ? `Browser takeover \`${takeoverId}\` completed.${outcome.resumed ? " Resuming Bot session." : ""}`
+                  : `Browser takeover \`${takeoverId}\` cancelled.`,
+            };
+          } catch (err) {
+            if (err instanceof GuardrailError) {
+              return { status: "error", error: `${err.code}: ${err.message}` };
+            }
+            throw err;
+          }
+        },
         cancelSession: async (sessionId, reason) => {
+          const openBefore = this.orchestrator.listPendingBrowserTakeovers({ sessionId });
           const res = this.orchestrator.cancelSessionTree(sessionId, reason);
+          let takeoversChanged = openBefore.length > 0;
+          for (const cancelledId of res.cancelledSessionIds) {
+            this.reclaimSessionBrowserLeases(cancelledId);
+            if (this.cleanupSessionTakeoverRuntimeState(cancelledId, { unpauseOnNode: false })) {
+              takeoversChanged = true;
+            }
+          }
+          if (takeoversChanged) {
+            this.broadcastBrowserTakeoversUpdated("cancelled", undefined, {
+              reason: "session_cancel",
+              sessionIds: res.cancelledSessionIds,
+            });
+          }
           this.wakeAffectedBatchParents(res.affectedBatchParents);
         },
       },
@@ -1403,6 +1876,16 @@ export class HubServer {
       });
     });
     this.unsubscribeUiDurable = this.eventBus.onDurable((evt) => {
+      if (evt.kind === "browser_takeover_req") {
+        this.broadcastUi({
+          scope: "durable",
+          event: {
+            ...evt,
+            payload: this.enrichTakeoverEventPayload(evt.payload),
+          },
+        });
+        return;
+      }
       if (evt.kind === "session_rolled_over") {
         const enrichedPayload = this.enrichRolloverEventPayload(evt.sessionId, evt.payload);
         const wsId =
@@ -1484,6 +1967,11 @@ export class HubServer {
   /** Effective default OS sandbox setting for ACP turns (`false` unless explicitly enabled). */
   public get defaultUseSandboxEnabled(): boolean {
     return this.defaultUseSandbox;
+  }
+
+  /** Whether non-loopback cleartext ws:// Desktop CUA RPCs are explicitly permitted (`false` by default). */
+  public get allowInsecureDesktopCuaTransportEnabled(): boolean {
+    return this.allowInsecureDesktopCuaTransport;
   }
 
   /**
@@ -1711,8 +2199,9 @@ export class HubServer {
       if (urlPath === "/ws/node") {
         const upgradeAuth =
           typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
+        const transportInfo = inspectNodeUpgradeTransport(req);
         this.wss!.handleUpgrade(req, socket, head, (ws) => {
-          this.handleNodeSocket(ws, upgradeAuth);
+          this.handleNodeSocket(ws, upgradeAuth, transportInfo);
         });
         return;
       }
@@ -1756,9 +2245,25 @@ export class HubServer {
         }
         const nodeId = decodeURIComponent(browserMatch[1]!);
         const profileId = decodeURIComponent(browserMatch[2]!);
-        const maxFps = Number(fullUrl.searchParams.get("maxFps") ?? 15);
+        const rawMaxFps = Number(fullUrl.searchParams.get("maxFps") ?? 15);
+        const maxFps = Number.isFinite(rawMaxFps) ? Math.max(1, Math.min(30, Math.trunc(rawMaxFps))) : 15;
+        const rawMode = fullUrl.searchParams.get("mode")?.trim().toLowerCase();
+        const mode: BrowserStreamMode = rawMode === "spectate" ? "spectate" : "interactive";
+        const leaseId =
+          fullUrl.searchParams.get("lease")?.trim() ||
+          fullUrl.searchParams.get("leaseId")?.trim() ||
+          undefined;
+        const takeoverId =
+          fullUrl.searchParams.get("takeover")?.trim() ||
+          fullUrl.searchParams.get("takeoverId")?.trim() ||
+          undefined;
         this.wss!.handleUpgrade(req, socket, head, (ws) => {
-          void this.handleBrowserProxySocket(ws, nodeId, profileId, Number.isFinite(maxFps) ? maxFps : 15);
+          void this.handleBrowserProxySocket(ws, nodeId, profileId, {
+            maxFps,
+            mode,
+            ...(leaseId ? { leaseId } : {}),
+            ...(takeoverId ? { takeoverId } : {}),
+          });
         });
         return;
       }
@@ -1797,6 +2302,7 @@ export class HubServer {
     for (const adapter of this.channels.listAdapters()) {
       adapter.hydrateBindings?.(this.orchestrator.listChannelBindingsByChannel(adapter.id));
     }
+    this.hydratePausedLeasesFromOpenTakeovers();
     await this.channels.startAll();
     this.outbox.start();
     this.cron.start();
@@ -1885,6 +2391,33 @@ export class HubServer {
       this.uiHeartbeatTimer.unref?.();
     }
 
+    // Shared Infra #2: prune expired artifacts on startup and periodically (default 10m)
+    try {
+      this.artifacts.pruneExpired();
+    } catch {
+      // Best-effort startup expiry sweep
+    }
+    if (this.artifactPruneIntervalMs > 0) {
+      this.artifactPruneTimer = setInterval(() => {
+        try {
+          this.artifacts.pruneExpired();
+        } catch {
+          // Best-effort periodic expiry sweep
+        }
+      }, this.artifactPruneIntervalMs);
+      this.artifactPruneTimer.unref?.();
+    }
+
+    // Part B4 & C: periodic takeover/lock expiry + idle browser lease reclamation (default 60s interval)
+    if (this.browserLeaseSweepIntervalMs > 0) {
+      this.browserLeaseSweepTimer = setInterval(() => {
+        void this.sweepBrowserTakeoversAndLocks()
+          .then(() => this.reapIdleBrowserLeases())
+          .catch(() => undefined);
+      }, this.browserLeaseSweepIntervalMs);
+      this.browserLeaseSweepTimer.unref?.();
+    }
+
     return {
       host: this.host,
       port: this.boundPort,
@@ -1907,6 +2440,14 @@ export class HubServer {
       clearInterval(this.uiHeartbeatTimer);
       this.uiHeartbeatTimer = null;
     }
+    if (this.artifactPruneTimer) {
+      clearInterval(this.artifactPruneTimer);
+      this.artifactPruneTimer = null;
+    }
+    if (this.browserLeaseSweepTimer) {
+      clearInterval(this.browserLeaseSweepTimer);
+      this.browserLeaseSweepTimer = null;
+    }
     this.cron.stop();
     this.outbox.stop();
     this.unsubscribeBus();
@@ -1920,10 +2461,20 @@ export class HubServer {
     }
     this.uiClients.clear();
 
-    for (const set of this.browserClients.values()) {
-      for (const ws of set) ws.close();
+    for (const viewer of [...this.browserViewers.values()]) {
+      try {
+        viewer.ws.close();
+      } catch {
+        // ignore
+      }
     }
-    this.browserClients.clear();
+    this.browserViewers.clear();
+    this.browserViewersByProfile.clear();
+    this.interactiveProfileLocks.clear();
+    this.pausedLeases.clear();
+    this.doctorSyncInFlight.clear();
+    this.takeoverResumeInFlight.clear();
+    this.browserLeases.clear();
 
     for (const set of this.ptyClients.values()) {
       for (const ws of set) ws.close();
@@ -3257,6 +3808,1045 @@ export class HubServer {
     this.sessionBriefHashes.delete(sessionId);
     this.toolCallCategoriesBySession.delete(sessionId);
     this.tools.clearSessionState(sessionId);
+    this.reclaimSessionBrowserLeases(sessionId);
+    this.cleanupSessionTakeoverRuntimeState(sessionId, { unpauseOnNode: false });
+  }
+
+  public hasActiveBrowserStream(nodeId: string, profileId: string): boolean {
+    const viewers = this.browserViewersByProfile.get(`${nodeId}::${profileId}`);
+    return Boolean(viewers && viewers.size > 0);
+  }
+
+  public getActiveInteractiveProfileLock(
+    nodeId: string,
+    profileId: string,
+    now = Date.now(),
+  ): InteractiveProfileLock | undefined {
+    const key = `${nodeId}::${profileId}`;
+    const lock = this.interactiveProfileLocks.get(key);
+    if (!lock) return undefined;
+    if (now - lock.lastActiveAt > this.interactiveProfileLockTtlMs) {
+      this.interactiveProfileLocks.delete(key);
+      return undefined;
+    }
+    return lock;
+  }
+
+  private acquireInteractiveProfileLock(
+    params: Omit<InteractiveProfileLock, "lastActiveAt"> & { now?: number },
+  ): InteractiveProfileLock {
+    const key = `${params.nodeId}::${params.profileId}`;
+    const resolvedSessionId =
+      params.sessionId ??
+      (params.takeoverId ? this.orchestrator.getBrowserTakeover(params.takeoverId)?.sessionId : undefined) ??
+      (params.leaseId ? this.browserLeases.get(params.leaseId)?.sessionId : undefined);
+    const lock: InteractiveProfileLock = {
+      viewerId: params.viewerId,
+      nodeId: params.nodeId,
+      profileId: params.profileId,
+      ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+      ...(params.takeoverId ? { takeoverId: params.takeoverId } : {}),
+      ...(params.leaseId ? { leaseId: params.leaseId } : {}),
+      ...(params.tabLabel ? { tabLabel: params.tabLabel } : {}),
+      lastActiveAt: params.now ?? Date.now(),
+    };
+    this.interactiveProfileLocks.set(key, lock);
+    return lock;
+  }
+
+  private releaseInteractiveProfileLockByViewer(
+    viewerId: string,
+    nodeId: string,
+    profileId: string,
+  ): void {
+    const key = `${nodeId}::${profileId}`;
+    const lock = this.interactiveProfileLocks.get(key);
+    if (!lock || lock.viewerId !== viewerId) return;
+
+    // Transfer lock smoothly if another connected viewer on this profile is still in interactive mode
+    const viewerIds = this.browserViewersByProfile.get(key);
+    if (viewerIds) {
+      for (const otherId of viewerIds) {
+        if (otherId === viewerId) continue;
+        const other = this.browserViewers.get(otherId);
+        if (other && other.mode === "interactive" && other.ws.readyState === other.ws.OPEN) {
+          this.acquireInteractiveProfileLock({
+            viewerId: other.viewerId,
+            nodeId: other.nodeId,
+            profileId: other.profileId,
+            ...(other.leaseId ? { leaseId: other.leaseId } : {}),
+            ...(other.takeoverId ? { takeoverId: other.takeoverId } : {}),
+          });
+          return;
+        }
+      }
+    }
+    this.interactiveProfileLocks.delete(key);
+  }
+
+  private releaseInteractiveProfileLockForTakeover(
+    takeover: Pick<BrowserTakeoverRecord, "id" | "nodeId" | "profileId" | "leaseId">,
+  ): void {
+    const key = `${takeover.nodeId}::${takeover.profileId}`;
+    const lock = this.interactiveProfileLocks.get(key);
+    if (
+      lock &&
+      (!lock.takeoverId ||
+        lock.takeoverId === takeover.id ||
+        (takeover.leaseId && lock.leaseId === takeover.leaseId))
+    ) {
+      this.interactiveProfileLocks.delete(key);
+    }
+
+    // Downgrade any connected viewer bound to this resolved takeover back to spectate mode
+    const viewerIds = this.browserViewersByProfile.get(key);
+    if (viewerIds) {
+      for (const viewerId of viewerIds) {
+        const viewer = this.browserViewers.get(viewerId);
+        if (!viewer || viewer.takeoverId !== takeover.id) continue;
+        viewer.takeoverId = undefined;
+        if (viewer.mode === "interactive") {
+          viewer.mode = "spectate";
+          if (viewer.ws.readyState === viewer.ws.OPEN) {
+            viewer.ws.send(
+              JSON.stringify({
+                type: "status",
+                profileId: viewer.profileId,
+                viewerId: viewer.viewerId,
+                connected: true,
+                screencasting: true,
+                mode: "spectate",
+                interactiveLockedByOther: this.isInteractiveLockedByOther(
+                  viewer.nodeId,
+                  viewer.profileId,
+                  viewer.viewerId,
+                ),
+                pausedBotCount: this.countFrozenSiblingBots(viewer.nodeId, viewer.profileId),
+              }),
+            );
+          }
+        }
+      }
+    }
+  }
+
+  public sweepStaleInteractiveProfileLocks(now = Date.now()): number {
+    let released = 0;
+    for (const [key, lock] of [...this.interactiveProfileLocks.entries()]) {
+      if (now - lock.lastActiveAt > this.interactiveProfileLockTtlMs) {
+        this.interactiveProfileLocks.delete(key);
+        released += 1;
+      }
+    }
+    return released;
+  }
+
+  private isInteractiveLockedByOther(nodeId: string, profileId: string, viewerId: string): boolean {
+    const lock = this.getActiveInteractiveProfileLock(nodeId, profileId);
+    return Boolean(lock && lock.viewerId !== viewerId);
+  }
+
+  private countFrozenSiblingBots(nodeId: string, profileId: string): number {
+    const sessions = new Set<string>();
+    for (const lease of this.browserLeases.listByNode(nodeId)) {
+      if (lease.profileId !== profileId) continue;
+      if (lease.source !== "mcp") continue;
+      if (this.pausedLeases.has(lease.leaseId)) continue;
+      sessions.add(lease.sessionId);
+    }
+    return sessions.size;
+  }
+
+  private hydratePausedLeasesFromOpenTakeovers(): void {
+    for (const takeover of this.orchestrator.listPendingBrowserTakeovers()) {
+      if (!takeover.leaseId) continue;
+      this.pausedLeases.set(takeover.leaseId, {
+        takeoverId: takeover.id,
+        sessionId: takeover.sessionId,
+        nodeId: takeover.nodeId,
+        profileId: takeover.profileId,
+        pausedAt: takeover.createdAt,
+      });
+    }
+  }
+
+  private unpauseLease(
+    leaseId: string | null | undefined,
+    takeoverId?: string,
+    opts: { notifyNode?: boolean } = {},
+  ): boolean {
+    if (!leaseId) return false;
+    const existing = this.pausedLeases.get(leaseId);
+    if (existing && takeoverId && existing.takeoverId !== takeoverId) {
+      return false;
+    }
+    const deleted = this.pausedLeases.delete(leaseId);
+    const targetNodeId = existing?.nodeId ?? this.browserLeases.get(leaseId)?.nodeId;
+    if (opts.notifyNode !== false && targetNodeId && this.isNodeConnected(targetNodeId)) {
+      void this.callNodeRpc(
+        targetNodeId,
+        "browser.resume_lease",
+        {
+          leaseId,
+          ...(takeoverId ? { takeoverId } : {}),
+        },
+        { priority: "control", timeoutMs: 10_000 },
+      ).catch(() => undefined);
+    }
+    return deleted;
+  }
+
+  private cleanupSessionTakeoverRuntimeState(
+    sessionId: string,
+    opts: { unpauseOnNode?: boolean } = {},
+  ): boolean {
+    const remainingOpenIds = new Set(
+      this.orchestrator.listPendingBrowserTakeovers({ sessionId }).map((t) => t.id),
+    );
+    let changed = false;
+
+    for (const [leaseId, entry] of [...this.pausedLeases.entries()]) {
+      if (entry.sessionId !== sessionId) continue;
+      if (remainingOpenIds.has(entry.takeoverId)) continue;
+      this.pausedLeases.delete(leaseId);
+      changed = true;
+      if (opts.unpauseOnNode !== false && this.isNodeConnected(entry.nodeId)) {
+        void this.callNodeRpc(
+          entry.nodeId,
+          "browser.resume_lease",
+          { leaseId, takeoverId: entry.takeoverId },
+          { priority: "control", timeoutMs: 10_000 },
+        ).catch(() => undefined);
+      }
+    }
+
+    for (const [key, lock] of [...this.interactiveProfileLocks.entries()]) {
+      if (lock.sessionId !== sessionId) continue;
+      if (lock.takeoverId && remainingOpenIds.has(lock.takeoverId)) continue;
+      this.interactiveProfileLocks.delete(key);
+      changed = true;
+    }
+
+    return changed;
+  }
+
+  private signTakeoverScreenshotUrl(artifactId?: string | null): string | undefined {
+    const id = typeof artifactId === "string" ? artifactId.trim() : "";
+    if (!id) return undefined;
+    const token = this.artifacts.signToken(id);
+    return `/api/v1/artifacts/${encodeURIComponent(id)}?token=${encodeURIComponent(token)}`;
+  }
+
+  private enrichTakeoverEventPayload(rawPayload: unknown): unknown {
+    if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
+      return rawPayload;
+    }
+    const payload = rawPayload as Record<string, unknown>;
+    const artifactId =
+      typeof payload.screenshotArtifactId === "string" ? payload.screenshotArtifactId.trim() : "";
+    const screenshotUrl = this.signTakeoverScreenshotUrl(artifactId);
+    if (!screenshotUrl) {
+      return rawPayload;
+    }
+    return {
+      ...payload,
+      screenshotUrl,
+    };
+  }
+
+  private enrichBrowserTakeover(rec: BrowserTakeoverRecord): EnrichedBrowserTakeover {
+    const bot = rec.botId ? this.orchestrator.getBot(rec.botId) : null;
+    const sess = this.orchestrator.getSession(rec.sessionId);
+    const node = this.orchestrator.getNode(rec.nodeId);
+    const screenshotUrl = this.signTakeoverScreenshotUrl(rec.screenshotArtifactId);
+    return {
+      ...rec,
+      ...(bot?.name ? { botName: bot.name } : {}),
+      ...(sess?.title ? { sessionTitle: sess.title } : {}),
+      ...(node?.name ? { nodeName: node.name } : {}),
+      ...(screenshotUrl ? { screenshotUrl } : {}),
+    };
+  }
+
+  private broadcastBrowserTakeoversUpdated(
+    action: string,
+    takeover?: BrowserTakeoverRecord,
+    extra?: Record<string, unknown>,
+  ): void {
+    const enriched = takeover ? this.enrichBrowserTakeover(takeover) : undefined;
+    this.broadcastUi({
+      scope: "durable",
+      event: {
+        kind: "browser_takeovers_updated",
+        ...(enriched ? { sessionId: enriched.sessionId } : {}),
+        payload: {
+          action,
+          ...(enriched
+            ? {
+                takeover: enriched,
+                takeoverId: enriched.id,
+                sessionId: enriched.sessionId,
+                nodeId: enriched.nodeId,
+                profileId: enriched.profileId,
+                status: enriched.status,
+              }
+            : {}),
+          ...(extra ?? {}),
+        },
+        createdAt: Date.now(),
+      },
+    });
+  }
+
+  private applyNodeCapabilitiesUpdate(
+    nodeId: string,
+    capabilities: NodeCapabilities,
+    timestamp?: number,
+  ): NodeRecord | null {
+    const existing = this.orchestrator.getNode(nodeId);
+    if (!existing) return null;
+    const updated = this.orchestrator.upsertNode({
+      id: existing.id,
+      name: existing.name,
+      platform: existing.platform,
+      arch: existing.arch,
+      publicKey: existing.publicKey,
+      capabilities,
+      allowedRoots: existing.allowedRoots,
+      status: this.isNodeConnected(nodeId) ? "online" : existing.status,
+      cpuLoadPct: existing.cpuLoadPct,
+      memoryUsedMb: existing.memoryUsedMb,
+      agentVersion: existing.agentVersion,
+    });
+    const ts = timestamp ?? Date.now();
+    this.broadcastUi({
+      scope: "durable",
+      event: {
+        kind: "nodes_updated",
+        payload: {
+          nodeId,
+          capabilities: updated.capabilities,
+          timestamp: ts,
+        },
+        createdAt: Date.now(),
+      },
+    });
+    return updated;
+  }
+
+  private persistSsoProbeMeta(
+    nodeId: string,
+    profileId: string,
+    rawResult: unknown,
+    opts?: { checkUrl?: string; loginUrlPattern?: string },
+  ): BrowserSsoHealth | null {
+    const candidate =
+      rawResult && typeof rawResult === "object" && !Array.isArray(rawResult) && "health" in rawResult
+        ? (rawResult as { health?: unknown }).health
+        : rawResult;
+    const parsed = BrowserSsoHealthSchema.safeParse(candidate);
+    if (!parsed.success) return null;
+    const health = parsed.data;
+    try {
+      this.orchestrator.upsertBrowserProfileMeta(nodeId, profileId, {
+        ...(opts?.checkUrl ? { checkUrl: opts.checkUrl } : {}),
+        ...(opts?.loginUrlPattern ? { loginUrlPattern: opts.loginUrlPattern } : {}),
+        lastSsoStatus: health.status,
+        lastSsoUrl: health.currentUrl
+          ? (sanitizeTakeoverUrl(health.currentUrl) ?? redactSecrets(health.currentUrl))
+          : null,
+        lastSsoDetail: health.detail ? redactSecrets(health.detail).slice(0, 2000) : null,
+        lastCheckedAt: health.checkedAt,
+      });
+    } catch {
+      // Best-effort metadata persistence; never fail probe RPC response
+    }
+    return health;
+  }
+
+  private pushBrowserTakeoverCardToBoundChannels(takeover: BrowserTakeoverRecord): void {
+    const sess = this.orchestrator.getSession(takeover.sessionId);
+    const generation = sess?.generation ?? takeover.requestedGeneration;
+    const botName = takeover.botId ? this.orchestrator.getBot(takeover.botId)?.name : undefined;
+    const takeoverUrl = buildTakeoverDeepLinkUrl(this.baseUrl, takeover);
+    const bindings = this.orchestrator.listChannelBindingsBySession(takeover.sessionId);
+
+    for (const b of bindings) {
+      if (!this.channels.getAdapter(b.channelId)) continue;
+      const convKey = String(b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey);
+      const threadKey = typeof b.meta.threadKey === "string" ? b.meta.threadKey : undefined;
+      const channelMeta = this.extractBindingChannelMeta(b.meta);
+      const card = ChannelGateway.buildBrowserTakeoverCard(
+        convKey,
+        {
+          id: takeover.id,
+          reason: takeover.reason,
+          nodeId: takeover.nodeId,
+          profileId: takeover.profileId,
+          ...(botName ? { botName } : {}),
+          ...(takeover.hintUrl ? { hintUrl: takeover.hintUrl } : {}),
+        },
+        {
+          ...(takeoverUrl ? { takeoverUrl } : {}),
+          ...(threadKey ? { threadKey } : {}),
+          ...(takeover.screenshotArtifactId ? { artifactIds: [takeover.screenshotArtifactId] } : {}),
+          ...(channelMeta ? { channelMeta } : {}),
+        },
+      );
+      this.orchestrator.enqueueChannelOutbound(takeover.sessionId, b.channelId, generation, card);
+    }
+  }
+
+  private handleSessionBecameIdleForTakeovers(sessionId: string): boolean {
+    const undispatched = this.orchestrator.peekUndispatchedTakeoverResumes(sessionId);
+    if (undispatched.length > 0) {
+      void this.dispatchPendingTakeoverResumes(sessionId);
+      return true;
+    }
+    const paused = this.orchestrator.transitionSessionToPausedIfTakeoverOpen(sessionId);
+    if (paused) {
+      this.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "session_status",
+          sessionId,
+          payload: {
+            sessionId,
+            status: "paused",
+            reason: "browser_takeover",
+          },
+          createdAt: Date.now(),
+        },
+      });
+      this.broadcastBrowserTakeoversUpdated("session_paused", undefined, {
+        sessionId,
+        status: "paused",
+      });
+      return true;
+    }
+    return false;
+  }
+
+  public async dispatchPendingTakeoverResumes(sessionId: string): Promise<boolean> {
+    if (this.takeoverResumeInFlight.has(sessionId)) return false;
+    const sess = this.orchestrator.getSession(sessionId);
+    if (!sess || (sess.status !== "idle" && sess.status !== "paused") || sess.rolledOverTo !== null) {
+      return false;
+    }
+
+    const pending = this.orchestrator.peekUndispatchedTakeoverResumes(sessionId);
+    if (pending.length === 0) return false;
+
+    const rec = pending[0]!;
+    this.takeoverResumeInFlight.add(sessionId);
+    try {
+      let effectiveLeaseId = rec.leaseId ?? undefined;
+      let reacquiredLease = false;
+
+      if (rec.status === "completed") {
+        const liveLease = effectiveLeaseId ? this.browserLeases.get(effectiveLeaseId) : undefined;
+        const leaseStillLive = Boolean(
+          liveLease && liveLease.nodeId === rec.nodeId && liveLease.sessionId === sess.id,
+        );
+        if (leaseStillLive && effectiveLeaseId) {
+          this.browserLeases.touch(
+            effectiveLeaseId,
+            rec.resolvedUrl ? { url: rec.resolvedUrl } : undefined,
+          );
+        } else if (this.isNodeConnected(rec.nodeId)) {
+          // NodeAgent restarted or original lease was lost: best-effort re-acquire lease reusing persistent Chrome cookies
+          try {
+            const targetUrl =
+              sanitizeTakeoverUrl(rec.resolvedUrl) ??
+              sanitizeTakeoverUrl(rec.hintUrl) ??
+              sanitizeTakeoverUrl(rec.checkUrl);
+            const acquireReq = BrowserLeaseRequestSchema.parse({
+              profileId: rec.profileId,
+              sessionId: sess.id,
+              ...(targetUrl ? { initialUrl: targetUrl } : {}),
+              allowedDomains: [],
+            });
+            const acquiredRaw = await this.callNodeRpc<unknown>(
+              rec.nodeId,
+              "browser.acquire",
+              acquireReq,
+              { timeoutMs: 45_000 },
+            );
+            const acquired = unwrapAcquiredBrowserLease(acquiredRaw);
+            if (acquired) {
+              this.browserLeases.register({
+                leaseId: acquired.leaseId,
+                nodeId: rec.nodeId,
+                profileId: acquired.profileId ?? rec.profileId,
+                sessionId: sess.id,
+                allowedDomains: [],
+                ephemeral: false,
+                lastUsedAt: acquired.lastUsedAt ?? acquired.createdAt ?? Date.now(),
+                source: "mcp",
+                tabIndex: acquired.tabIndex,
+                targetId: acquired.targetId,
+                url: acquired.url ?? targetUrl,
+              });
+              effectiveLeaseId = acquired.leaseId;
+              reacquiredLease = true;
+            } else {
+              effectiveLeaseId = undefined;
+            }
+          } catch {
+            // Non-fatal: continuation turn still informs Bot to open a tab if needed
+            effectiveLeaseId = undefined;
+          }
+        }
+      }
+
+      const bot = this.orchestrator.getBot(sess.botId);
+      const cwd =
+        this.sessionLastCwd.get(sess.id) ??
+        (sess.worktreePath?.trim() || undefined) ??
+        (bot?.homeDir?.trim() || undefined) ??
+        this.defaultCwd ??
+        process.cwd();
+      const userPrompt = buildTakeoverResumePrompt({
+        takeover: rec,
+        effectiveLeaseId,
+        reacquiredLease,
+      });
+
+      await this.submitTurnWithBriefRefreshAsync({
+        callerId: "hub:browser_takeover",
+        requestId: `takeover_resume_${rec.id}`,
+        sessionId: sess.id,
+        cwd,
+        userPrompt,
+        useSandbox: this.defaultUseSandbox,
+      });
+
+      // Mark dispatched ONLY AFTER continuation turn submission succeeds
+      this.orchestrator.markTakeoverResumeDispatched(rec.id);
+      return true;
+    } catch {
+      // Leave resume_dispatched_at NULL so a subsequent idle transition or retry can still resume
+      return false;
+    } finally {
+      this.takeoverResumeInFlight.delete(sessionId);
+    }
+  }
+
+  private async completeOrCancelBrowserTakeover(params: {
+    takeoverId: string;
+    decision: "complete" | "cancel";
+    resolvedBy: string;
+    note?: string;
+    runSsoProbe?: boolean;
+    checkUrl?: string;
+    loginUrlPattern?: string;
+  }): Promise<{
+    ok: true;
+    takeover: EnrichedBrowserTakeover;
+    resumed: boolean;
+    supersededReason?: string;
+    sso?: BrowserSsoHealth;
+  }> {
+    const existing = this.orchestrator.getBrowserTakeover(params.takeoverId);
+    if (!existing) {
+      throw new GuardrailError("TAKEOVER_NOT_FOUND", `Unknown browser takeover: ${params.takeoverId}`);
+    }
+    if (existing.status !== "waiting_human" && existing.status !== "in_progress") {
+      throw new GuardrailError(
+        "TAKEOVER_ALREADY_RESOLVED",
+        `Browser takeover ${params.takeoverId} is already resolved (${existing.status})`,
+      );
+    }
+
+    let resolvedUrl: string | undefined;
+    let ssoStatus: BrowserSsoStatus | undefined;
+    let ssoResult: BrowserSsoHealth | undefined;
+
+    if (params.decision === "complete" && this.isNodeConnected(existing.nodeId)) {
+      const profileMeta = this.orchestrator.getBrowserProfileMeta(existing.nodeId, existing.profileId);
+      const effectiveCheckUrl =
+        params.checkUrl ?? existing.checkUrl ?? profileMeta?.checkUrl ?? undefined;
+      const effectiveLoginPattern =
+        params.loginUrlPattern ?? existing.loginUrlPattern ?? profileMeta?.loginUrlPattern ?? undefined;
+      const liveLeaseId =
+        existing.leaseId && this.browserLeases.get(existing.leaseId)?.nodeId === existing.nodeId
+          ? existing.leaseId
+          : undefined;
+      const shouldProbe =
+        params.runSsoProbe !== false &&
+        Boolean(effectiveCheckUrl) &&
+        (params.runSsoProbe === true || Boolean(params.checkUrl || existing.checkUrl));
+
+      if (shouldProbe && effectiveCheckUrl) {
+        try {
+          const probeParams = BrowserSsoProbeParamsSchema.parse({
+            profileId: existing.profileId,
+            checkUrl: effectiveCheckUrl,
+            ...(effectiveLoginPattern ? { loginUrlPattern: effectiveLoginPattern } : {}),
+            ...(liveLeaseId ? { leaseId: liveLeaseId } : {}),
+          });
+          const rawProbe = await this.callNodeRpc<unknown>(
+            existing.nodeId,
+            "browser.sso_probe",
+            probeParams,
+            { timeoutMs: 25_000 },
+          );
+          const health = this.persistSsoProbeMeta(existing.nodeId, existing.profileId, rawProbe, {
+            checkUrl: effectiveCheckUrl,
+            loginUrlPattern: effectiveLoginPattern,
+          });
+          if (health) {
+            ssoResult = health;
+            ssoStatus = health.status;
+            if (health.currentUrl) {
+              resolvedUrl = sanitizeTakeoverUrl(health.currentUrl) ?? redactSecrets(health.currentUrl);
+            }
+          }
+        } catch {
+          // Best-effort pre-complete live check; fall back to get_url if available
+        }
+      }
+
+      if (!resolvedUrl && liveLeaseId) {
+        try {
+          const urlRes = await this.callNodeRpc<{ output?: unknown; url?: unknown }>(
+            existing.nodeId,
+            "browser.action",
+            BrowserActionParamsSchema.parse({
+              leaseId: liveLeaseId,
+              action: "get_url",
+              observe: false,
+            }),
+            { timeoutMs: 10_000 },
+          );
+          const rawUrl =
+            typeof urlRes?.url === "string"
+              ? urlRes.url.trim()
+              : typeof urlRes?.output === "string"
+                ? urlRes.output.trim()
+                : "";
+          if (rawUrl) {
+            resolvedUrl = sanitizeTakeoverUrl(rawUrl) ?? undefined;
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+
+    const resolved = this.orchestrator.resolveBrowserTakeover(params.takeoverId, {
+      status: params.decision === "complete" ? "completed" : "cancelled",
+      resolvedBy: params.resolvedBy,
+      ...(params.note !== undefined && params.note.trim().length > 0
+        ? { resolutionNote: redactSecrets(params.note.trim()) }
+        : {}),
+      ...(resolvedUrl ? { resolvedUrl } : {}),
+      ...(ssoStatus ? { ssoStatus } : {}),
+    });
+
+    this.releaseInteractiveProfileLockForTakeover(resolved.takeover);
+    this.unpauseLease(resolved.takeover.leaseId, resolved.takeover.id, { notifyNode: true });
+    this.broadcastBrowserTakeoversUpdated(resolved.takeover.status, resolved.takeover, {
+      ...(resolved.supersededReason ? { supersededReason: resolved.supersededReason } : {}),
+    });
+
+    let resumed = false;
+    if (resolved.shouldResume) {
+      resumed = await this.dispatchPendingTakeoverResumes(resolved.takeover.sessionId);
+    }
+
+    return {
+      ok: true,
+      takeover: this.enrichBrowserTakeover(resolved.takeover),
+      resumed,
+      ...(resolved.supersededReason ? { supersededReason: resolved.supersededReason } : {}),
+      ...(ssoResult ? { sso: ssoResult } : {}),
+    };
+  }
+
+  public async sweepBrowserTakeoversAndLocks(
+    now = Date.now(),
+  ): Promise<{ expiredTakeoverIds: string[]; releasedLocks: number }> {
+    const releasedLocks = this.sweepStaleInteractiveProfileLocks(now);
+    const expired = this.orchestrator.expireStaleBrowserTakeovers(now);
+    for (const rec of expired) {
+      this.unpauseLease(rec.leaseId, rec.id, { notifyNode: true });
+      this.releaseInteractiveProfileLockForTakeover(rec);
+    }
+    if (expired.length > 0) {
+      this.broadcastBrowserTakeoversUpdated("expired", undefined, {
+        expiredIds: expired.map((r) => r.id),
+      });
+    }
+    return {
+      expiredTakeoverIds: expired.map((r) => r.id),
+      releasedLocks,
+    };
+  }
+
+  private deliverToBrowserViewers(
+    nodeId: string,
+    profileId: string,
+    viewerId: string | undefined,
+    payload: unknown,
+  ): void {
+    const rawStr = JSON.stringify(payload);
+    if (viewerId) {
+      const viewer = this.browserViewers.get(viewerId);
+      if (
+        viewer &&
+        viewer.nodeId === nodeId &&
+        viewer.profileId === profileId &&
+        viewer.ws.readyState === viewer.ws.OPEN
+      ) {
+        viewer.ws.send(rawStr);
+      }
+      return;
+    }
+    const viewerIds = this.browserViewersByProfile.get(`${nodeId}::${profileId}`);
+    if (!viewerIds || viewerIds.size === 0) return;
+    for (const id of viewerIds) {
+      const viewer = this.browserViewers.get(id);
+      if (viewer && viewer.ws.readyState === viewer.ws.OPEN) {
+        viewer.ws.send(rawStr);
+      }
+    }
+  }
+
+  private closeBrowserViewersForNode(nodeId: string, reason: string): void {
+    for (const [key, lock] of [...this.interactiveProfileLocks.entries()]) {
+      if (lock.nodeId === nodeId) {
+        this.interactiveProfileLocks.delete(key);
+      }
+    }
+    for (const viewer of [...this.browserViewers.values()]) {
+      if (viewer.nodeId !== nodeId) continue;
+      if (viewer.ws.readyState === viewer.ws.OPEN) {
+        try {
+          viewer.ws.send(
+            JSON.stringify({
+              type: "stream_closed",
+              profileId: viewer.profileId,
+              viewerId: viewer.viewerId,
+              reason,
+            }),
+          );
+        } catch {
+          // ignore
+        }
+        try {
+          viewer.ws.close(1012, reason);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private reclaimSessionBrowserLeases(sessionId: string): void {
+    const removed = this.browserLeases.deleteBySession(sessionId);
+    for (const lease of removed) {
+      this.pausedLeases.delete(lease.leaseId);
+      if (this.isNodeConnected(lease.nodeId)) {
+        void this.callNodeRpc(
+          lease.nodeId,
+          "browser.release",
+          { leaseId: lease.leaseId },
+          { priority: "control", timeoutMs: 10_000 },
+        ).catch(() => undefined);
+      }
+    }
+  }
+
+  public async reapIdleBrowserLeases(
+    now = Date.now(),
+    maxIdleMs = this.browserLeaseIdleTtlMs,
+  ): Promise<string[]> {
+    const openTakeovers = this.orchestrator.listPendingBrowserTakeovers();
+    const openTakeoverLeaseIds = new Set<string>();
+    const openTakeoverSessionProfiles = new Set<string>();
+    for (const t of openTakeovers) {
+      if (t.leaseId) openTakeoverLeaseIds.add(t.leaseId);
+      openTakeoverSessionProfiles.add(`${t.sessionId}::${t.nodeId}::${t.profileId}`);
+    }
+
+    const expired = this.browserLeases.findIdleLeases(
+      maxIdleMs,
+      now,
+      (nodeId, profileId) => this.hasActiveBrowserStream(nodeId, profileId),
+      (lease) =>
+        this.pausedLeases.has(lease.leaseId) ||
+        openTakeoverLeaseIds.has(lease.leaseId) ||
+        openTakeoverSessionProfiles.has(`${lease.sessionId}::${lease.nodeId}::${lease.profileId}`) ||
+        Boolean(this.getActiveInteractiveProfileLock(lease.nodeId, lease.profileId, now)),
+    );
+    const reapedIds: string[] = [];
+    for (const lease of expired) {
+      this.browserLeases.delete(lease.leaseId);
+      this.pausedLeases.delete(lease.leaseId);
+      reapedIds.push(lease.leaseId);
+      if (this.isNodeConnected(lease.nodeId)) {
+        await this.callNodeRpc(
+          lease.nodeId,
+          "browser.release",
+          { leaseId: lease.leaseId },
+          { priority: "control", timeoutMs: 10_000 },
+        ).catch(() => undefined);
+      }
+    }
+    return reapedIds;
+  }
+
+  private reconcileNodeBrowserLeases(
+    nodeId: string,
+    activeBrowserLeases: BrowserTabLease[],
+  ): void {
+    const reportedIds = new Set(activeBrowserLeases.map((l) => l.leaseId));
+    const openTakeoversByLease = new Map<string, BrowserTakeoverRecord>();
+    for (const t of this.orchestrator.listPendingBrowserTakeovers({ nodeId })) {
+      if (t.leaseId) openTakeoversByLease.set(t.leaseId, t);
+    }
+
+    // 1. Drop Hub-side leases for this node that are no longer reported by the node
+    for (const hubLease of this.browserLeases.listByNode(nodeId)) {
+      if (!reportedIds.has(hubLease.leaseId)) {
+        this.browserLeases.delete(hubLease.leaseId);
+        this.pausedLeases.delete(hubLease.leaseId);
+      }
+    }
+
+    // 2. Reconcile each lease reported by the reconnecting node
+    const now = Date.now();
+    for (const reported of activeBrowserLeases) {
+      const existing = this.browserLeases.get(reported.leaseId);
+      const isApiOrTakeover =
+        existing?.source === "api" ||
+        reported.sessionId === "web-takeover" ||
+        reported.owner === "human";
+
+      if (isApiOrTakeover) {
+        this.browserLeases.register({
+          leaseId: reported.leaseId,
+          nodeId,
+          profileId: reported.profileId,
+          sessionId: reported.sessionId,
+          allowedDomains: existing?.allowedDomains ?? [],
+          ephemeral: existing?.ephemeral ?? false,
+          lastUsedAt: Math.max(
+            existing?.lastUsedAt ?? 0,
+            reported.lastUsedAt ?? reported.createdAt ?? now,
+          ),
+          source: "api",
+          tabIndex: reported.tabIndex,
+          targetId: reported.targetId,
+          url: reported.url ?? existing?.url,
+        });
+        continue;
+      }
+
+      const sess = this.orchestrator.getSession(reported.sessionId);
+      if (!sess || sess.status === "closed" || sess.archived) {
+        this.browserLeases.delete(reported.leaseId);
+        this.pausedLeases.delete(reported.leaseId);
+        void this.callNodeRpc(
+          nodeId,
+          "browser.release",
+          { leaseId: reported.leaseId },
+          { priority: "control", timeoutMs: 10_000 },
+        ).catch(() => undefined);
+        continue;
+      }
+
+      // Live active session: adopt/refresh lease in Hub registry
+      this.browserLeases.register({
+        leaseId: reported.leaseId,
+        nodeId,
+        profileId: reported.profileId,
+        sessionId: reported.sessionId,
+        allowedDomains: existing?.allowedDomains ?? [],
+        ephemeral: existing?.ephemeral ?? false,
+        lastUsedAt: Math.max(
+          existing?.lastUsedAt ?? 0,
+          reported.lastUsedAt ?? reported.createdAt ?? now,
+        ),
+        source: existing?.source ?? "mcp",
+        tabIndex: reported.tabIndex,
+        targetId: reported.targetId,
+        url: reported.url ?? existing?.url,
+      });
+
+      const openTakeover = openTakeoversByLease.get(reported.leaseId);
+      if (openTakeover) {
+        this.pausedLeases.set(reported.leaseId, {
+          takeoverId: openTakeover.id,
+          sessionId: openTakeover.sessionId,
+          nodeId,
+          profileId: reported.profileId,
+          pausedAt: openTakeover.createdAt,
+        });
+        if (!reported.paused) {
+          void this.callNodeRpc(
+            nodeId,
+            "browser.pause_lease",
+            { leaseId: reported.leaseId, takeoverId: openTakeover.id },
+            { priority: "control", timeoutMs: 10_000 },
+          ).catch(() => undefined);
+        }
+      } else if (reported.paused) {
+        this.pausedLeases.delete(reported.leaseId);
+        void this.callNodeRpc(
+          nodeId,
+          "browser.resume_lease",
+          { leaseId: reported.leaseId },
+          { priority: "control", timeoutMs: 10_000 },
+        ).catch(() => undefined);
+      }
+    }
+  }
+
+  private materializeBrowserActionResult(
+    result: unknown,
+    opts: { sessionId?: string; baseUrl?: string } = {},
+  ): Record<string, unknown> {
+    if (!result || typeof result !== "object" || Array.isArray(result)) {
+      return { output: typeof result === "string" ? redactSecrets(result) : String(result ?? "") };
+    }
+    const raw = result as Record<string, unknown>;
+    const safeBase: Record<string, unknown> = { ...raw };
+    if (typeof safeBase.output === "string") {
+      safeBase.output = redactSecrets(safeBase.output);
+    }
+    const shotRaw = raw.screenshot;
+    if (
+      shotRaw &&
+      typeof shotRaw === "object" &&
+      !Array.isArray(shotRaw) &&
+      typeof (shotRaw as { base64?: unknown }).base64 === "string" &&
+      (shotRaw as { base64: string }).base64.length > 0
+    ) {
+      const shot = shotRaw as {
+        mimeType?: unknown;
+        base64: string;
+        byteSize?: unknown;
+        annotations?: unknown;
+      };
+      const mimeType =
+        typeof shot.mimeType === "string" && shot.mimeType.trim().length > 0
+          ? shot.mimeType.trim()
+          : "image/jpeg";
+      const data = Buffer.from(shot.base64, "base64");
+      const stored = this.artifacts.put({
+        data,
+        mimeType,
+        ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+        ttlMs: BROWSER_SCREENSHOT_ARTIFACT_TTL_MS,
+      });
+      const token = this.artifacts.signToken(stored.id, BROWSER_SCREENSHOT_ARTIFACT_TTL_MS);
+      const effectiveBaseUrl = opts.baseUrl ?? this.baseUrl;
+      const ext = mimeType === "image/png" ? "png" : mimeType === "image/webp" ? "webp" : "jpg";
+      const artifactRef: ArtifactRef = {
+        artifactId: stored.id,
+        mime: stored.mimeType,
+        byteSize: stored.byteSize,
+        sha256: stored.sha256,
+        filename: `browser-screenshot-${stored.id.slice(-8)}.${ext}`,
+        downloadUrl: `${effectiveBaseUrl}/api/v1/artifacts/${encodeURIComponent(stored.id)}?token=${encodeURIComponent(token)}`,
+      };
+      delete safeBase.screenshot;
+      return {
+        ...safeBase,
+        artifact: artifactRef,
+        screenshot: artifactRef,
+        ...(Array.isArray(shot.annotations) ? { annotations: shot.annotations } : {}),
+      };
+    }
+    return safeBase;
+  }
+
+  private assertDesktopCuaTransportAllowed(nodeId: string): void {
+    const conn = this.nodes.get(nodeId);
+    if (!conn || conn.ws.readyState !== conn.ws.OPEN) {
+      throw new NodeNotConnectedError(nodeId);
+    }
+    if (!conn.isSecureTransport && !this.allowInsecureDesktopCuaTransport) {
+      throw new DesktopCuaHubError(
+        "INSECURE_TRANSPORT_BLOCKED",
+        `Refusing Desktop CUA RPC on non-loopback cleartext WebSocket for node "${nodeId}" (remote=${conn.remoteAddress ?? "unknown"}); connect via wss:// / TLS or explicitly enable allowInsecureDesktopCuaTransport (profile hub.allowInsecureDesktopCuaTransport, --allow-insecure-desktop-cua-transport, or NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT=1)`,
+      );
+    }
+  }
+
+  private async callDesktopCuaRpc<T = unknown>(
+    nodeId: string,
+    method:
+      | "computer.capabilities"
+      | "computer.apps"
+      | "computer.windows"
+      | "computer.preflight"
+      | "computer.snapshot"
+      | "computer.screenshot"
+      | "computer.action",
+    params: unknown,
+    opts: { priority?: WirePriority; timeoutMs?: number } = {},
+  ): Promise<T> {
+    if (method !== "computer.capabilities") {
+      this.assertDesktopCuaTransportAllowed(nodeId);
+    }
+    return this.callNodeRpc<T>(nodeId, method, params, opts);
+  }
+
+  private materializeDesktopCuaScreenshot(
+    rawResult: unknown,
+    opts: { nodeId: string; sessionId?: string; baseUrl?: string; ttlMs?: number },
+  ): DesktopCuaMaterializedScreenshot {
+    const parsed = DesktopCuaScreenshotResultSchema.parse(rawResult);
+    const data = Buffer.from(parsed.base64, "base64");
+    if (data.byteLength > DESKTOP_CUA_MAX_SCREENSHOT_BYTES) {
+      throw new Error(
+        `INVALID_ARGUMENT: Desktop CUA screenshot payload (${data.byteLength} bytes) exceeds ${DESKTOP_CUA_MAX_SCREENSHOT_BYTES} byte limit`,
+      );
+    }
+    const ttlMs = opts.ttlMs ?? DESKTOP_CUA_SCREENSHOT_ARTIFACT_TTL_MS;
+    const stored = this.artifacts.put({
+      data,
+      mimeType: parsed.mimeType,
+      ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+      ttlMs,
+    });
+    const token = this.artifacts.signToken(stored.id, ttlMs);
+    const effectiveBaseUrl = opts.baseUrl ?? this.baseUrl;
+    const ext = parsed.mimeType === "image/png" ? "png" : "jpg";
+    const filename = `desktop-cua-${stored.id.slice(-8)}.${ext}`;
+    const downloadUrl = `${effectiveBaseUrl}/api/v1/artifacts/${encodeURIComponent(stored.id)}?token=${encodeURIComponent(token)}`;
+    const artifactRef: ArtifactRef = {
+      artifactId: stored.id,
+      mime: stored.mimeType,
+      byteSize: stored.byteSize,
+      sha256: stored.sha256,
+      filename,
+      downloadUrl,
+    };
+    return {
+      nodeId: opts.nodeId,
+      screenshotId: parsed.screenshotId,
+      windowId: parsed.windowId,
+      app: parsed.app,
+      artifact: artifactRef,
+      artifactId: artifactRef.artifactId,
+      mime: artifactRef.mime,
+      mimeType: parsed.mimeType,
+      byteSize: stored.byteSize,
+      sha256: stored.sha256,
+      filename,
+      downloadUrl,
+      expiresAt: stored.expiresAt,
+      imageSizePx: parsed.imageSizePx,
+      windowBoundsLogical: parsed.windowBoundsLogical,
+      dpiScale: parsed.dpiScale,
+      redactedRegionsCount: parsed.redactedRegionsCount,
+      ...(parsed.borderShown !== undefined ? { borderShown: parsed.borderShown } : {}),
+      ...(parsed.captureBackend !== undefined ? { captureBackend: parsed.captureBackend } : {}),
+    };
   }
 
   private enrichRolloverEventPayload(
@@ -3402,6 +4992,23 @@ export class HubServer {
     };
   }
 
+  private redactToolOutputString(raw: string): string {
+    const textRedacted = redactSecrets(raw);
+    const trimmed = raw.trim();
+    if (
+      (trimmed.startsWith("{") || trimmed.startsWith("[")) &&
+      /"(?:set-)?cookie"|"(?:proxy-)?authorization"|"x-(?:api-key|auth-token)"/i.test(textRedacted)
+    ) {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        return JSON.stringify(redactUnknownPayload(parsed));
+      } catch {
+        // Fall through to text-level redaction if malformed JSON
+      }
+    }
+    return textRedacted;
+  }
+
   private enrichIncomingTurnEvent(sessionId: string, event: CanonicalTurnEvent): CanonicalTurnEvent {
     if (event.type === "tool_start") {
       const toolCategory: ToolCategory = event.toolCategory ?? classifyToolCategory(event.name);
@@ -3422,6 +5029,8 @@ export class HubServer {
       const batchId = event.batchId ?? inputLinkage.batchId;
       return {
         ...event,
+        name: redactSecrets(event.name),
+        input: redactUnknownPayload(sanitizeDesktopCuaToolInput(event.name, event.input)),
         toolCategory,
         ...(delegatedSessionId ? { delegatedSessionId } : {}),
         ...(batchId ? { batchId } : {}),
@@ -3444,8 +5053,13 @@ export class HubServer {
         event.toolCategory ?? cachedCategory ?? (hasDelegationLinkage ? "delegate" : undefined);
       const delegatedSessionId = event.delegatedSessionId ?? outputLinkage.delegatedSessionId;
       const batchId = event.batchId ?? outputLinkage.batchId;
+      const redactedOutput =
+        typeof event.output === "string"
+          ? this.redactToolOutputString(event.output)
+          : JSON.stringify(redactUnknownPayload(event.output));
       return {
         ...event,
+        output: redactedOutput,
         ...(toolCategory ? { toolCategory } : {}),
         ...(delegatedSessionId ? { delegatedSessionId } : {}),
         ...(batchId ? { batchId } : {}),
@@ -4102,6 +5716,7 @@ export class HubServer {
     this.orchestrator.markNodeOffline(nodeId);
     this.broadcastNodeStatus(nodeId, "offline");
     this.rejectPendingRpcsForNode(nodeId, reason);
+    this.closeBrowserViewersForNode(nodeId, "node_disconnected");
     try {
       conn.ws.terminate();
     } catch {
@@ -5437,6 +7052,20 @@ export class HubServer {
         if (!archived) {
           throw new Error(`WORKSTREAM_NOT_FOUND: Unknown workstream ${ws.id}`);
         }
+        let takeoversChanged = false;
+        for (const archivedSid of archived.archivedSessionIds) {
+          this.reclaimSessionBrowserLeases(archivedSid);
+          if (this.cleanupSessionTakeoverRuntimeState(archivedSid, { unpauseOnNode: false })) {
+            takeoversChanged = true;
+          }
+        }
+        if (takeoversChanged) {
+          this.broadcastBrowserTakeoversUpdated("superseded", undefined, {
+            reason: "workstream_archived",
+            workstreamId: ws.id,
+            sessionIds: archived.archivedSessionIds,
+          });
+        }
         this.wakeAffectedBatchParents(archiveAffectedBatchParents);
         this.broadcastWorkstreamUpdate(ws.id, "archived", {
           archivedSessionIds: archived.archivedSessionIds,
@@ -5732,6 +7361,1436 @@ export class HubServer {
         commandPreview: String(args.markdown ?? "").slice(0, 300),
       }),
     );
+
+    // ---------- Part B4: Native Web CUA Browser MCP Tools (PR-1: 5 L1 tools, upload escalates to L2) ----------
+
+    const resolveBrowserNodeId = (args: Record<string, unknown>, sessionId: string): string => {
+      const sess = this.orchestrator.getSession(sessionId);
+      const explicit =
+        typeof args.nodeId === "string" && args.nodeId.trim().length > 0 ? args.nodeId.trim() : "";
+      const targetNodeId = explicit || sess?.nodeId || "";
+      if (!targetNodeId) {
+        throw new Error("NODE_REQUIRED: Unable to determine target nodeId for browser tool");
+      }
+      return targetNodeId;
+    };
+
+    // 1. L1: Open URL in a managed browser tab lease (reuses matching lease or acquires up to MAX_LEASES_PER_SESSION)
+    this.tools.registerTool(
+      {
+        name: "nous_browser_open",
+        description:
+          "Open a URL in a session-scoped browser tab lease on a Node (defaults to caller session's Node), reusing an identical (nodeId, profileId, allowedDomains, ephemeral) lease when present, and return an interactive accessibility snapshot (`snapshot -i`).",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            profileId: { type: "string", description: "Persistent browser profile ID (e.g. 'work-sso', 'default')" },
+            url: { type: "string", description: "Target http(s) URL to open" },
+            allowedDomains: {
+              type: "array",
+              items: { type: "string" },
+              description: "Optional domain allowlist enforced for this browser lease",
+            },
+            ephemeral: {
+              type: "boolean",
+              description: "When true, use an isolated non-persistent session with strict native domain containment",
+            },
+          },
+          required: ["profileId", "url"],
+        },
+      },
+      async (args, ctx) => {
+        const profileId = typeof args.profileId === "string" ? args.profileId.trim() : "";
+        if (!profileId) {
+          throw new Error("INVALID_ARGUMENT: `profileId` must be a non-empty string");
+        }
+        const rawUrl = typeof args.url === "string" ? args.url.trim() : "";
+        if (!rawUrl) {
+          throw new Error("INVALID_ARGUMENT: `url` must be a non-empty URL string");
+        }
+        if (
+          args.allowedDomains !== undefined &&
+          (!Array.isArray(args.allowedDomains) ||
+            args.allowedDomains.some((d) => typeof d !== "string"))
+        ) {
+          throw new Error("INVALID_ARGUMENT: `allowedDomains` must be an array of strings");
+        }
+        if (args.ephemeral !== undefined && typeof args.ephemeral !== "boolean") {
+          throw new Error("INVALID_ARGUMENT: `ephemeral` must be a boolean");
+        }
+        const allowedDomains = normalizeBrowserAllowedDomains(
+          args.allowedDomains as string[] | undefined,
+        );
+        const ephemeral = args.ephemeral === true;
+        const leaseReq = BrowserLeaseRequestSchema.parse({
+          profileId,
+          sessionId: ctx.sessionId,
+          initialUrl: rawUrl,
+          allowedDomains,
+          ...(ephemeral ? { ephemeral: true } : {}),
+        });
+        const targetNodeId = resolveBrowserNodeId(args, ctx.sessionId);
+
+        let activeLease = this.browserLeases.findReusable({
+          sessionId: ctx.sessionId,
+          nodeId: targetNodeId,
+          profileId: leaseReq.profileId,
+          allowedDomains,
+          ephemeral,
+        });
+
+        if (activeLease) {
+          const pausedEntry = this.pausedLeases.get(activeLease.leaseId);
+          if (pausedEntry) {
+            return {
+              paused: true,
+              takeoverId: pausedEntry.takeoverId,
+              leaseId: activeLease.leaseId,
+              nodeId: activeLease.nodeId,
+              profileId: activeLease.profileId,
+              mode: "async_handoff",
+              instruction: BROWSER_TAKEOVER_PAUSED_INSTRUCTION,
+            };
+          }
+        }
+        if (!ephemeral && this.getActiveInteractiveProfileLock(targetNodeId, leaseReq.profileId)) {
+          throw new Error(
+            `PROFILE_IN_HUMAN_TAKEOVER: Browser profile "${leaseReq.profileId}" on node "${targetNodeId}" is currently locked for interactive human takeover. Retry after human takeover finishes.`,
+          );
+        }
+
+        let reused = false;
+
+        if (activeLease) {
+          try {
+            const openParams = BrowserActionParamsSchema.parse({
+              leaseId: activeLease.leaseId,
+              action: "open",
+              target: rawUrl,
+              observe: false,
+            });
+            await this.callNodeRpc(targetNodeId, "browser.action", openParams, { timeoutMs: 45_000 });
+            this.browserLeases.touch(activeLease.leaseId, { url: rawUrl });
+            reused = true;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (STALE_BROWSER_LEASE_RE.test(msg)) {
+              this.browserLeases.delete(activeLease.leaseId);
+              this.pausedLeases.delete(activeLease.leaseId);
+              activeLease = undefined;
+            } else {
+              throw err;
+            }
+          }
+        }
+
+        if (!activeLease) {
+          if (this.browserLeases.countBySession(ctx.sessionId) >= MAX_LEASES_PER_SESSION) {
+            throw new Error(
+              `BROWSER_LEASE_LIMIT_EXCEEDED: Session "${ctx.sessionId}" already holds ${MAX_LEASES_PER_SESSION} active browser leases (max ${MAX_LEASES_PER_SESSION}). Close an unused lease with nous_browser_close first.`,
+            );
+          }
+          const acquiredRaw = await this.callNodeRpc<unknown>(
+            targetNodeId,
+            "browser.acquire",
+            leaseReq,
+            { timeoutMs: 45_000 },
+          );
+          const acquired = unwrapAcquiredBrowserLease(acquiredRaw);
+          if (!acquired) {
+            throw new Error("BROWSER_ACQUIRE_INVALID_RESPONSE: Node returned browser.acquire response without leaseId");
+          }
+          activeLease = this.browserLeases.register({
+            leaseId: acquired.leaseId,
+            nodeId: targetNodeId,
+            profileId: acquired.profileId ?? leaseReq.profileId,
+            sessionId: ctx.sessionId,
+            allowedDomains,
+            ephemeral,
+            lastUsedAt: Date.now(),
+            source: "mcp",
+            tabIndex: acquired.tabIndex,
+            targetId: acquired.targetId,
+            url: acquired.url ?? rawUrl,
+          });
+        }
+
+        const snapParams = BrowserActionParamsSchema.parse({
+          leaseId: activeLease.leaseId,
+          action: "snapshot",
+          delta: false,
+        });
+        const snapRaw = await this.callNodeRpc<{ output?: string }>(
+          targetNodeId,
+          "browser.action",
+          snapParams,
+          { timeoutMs: 45_000 },
+        );
+        this.browserLeases.touch(activeLease.leaseId);
+
+        return {
+          leaseId: activeLease.leaseId,
+          nodeId: targetNodeId,
+          profileId: activeLease.profileId,
+          url: activeLease.url ?? rawUrl,
+          reused,
+          snapshot: typeof snapRaw?.output === "string" ? redactSecrets(snapRaw.output) : "",
+        };
+      },
+    );
+
+    // 2. L1 (escalates to L2 on action === "upload"): Execute structured browser action on owned lease
+    this.tools.registerTool(
+      {
+        name: "nous_browser_act",
+        description:
+          "Execute a structured browser action on a session-owned browser lease (defaults to the caller session's most recently used active lease). Local file upload (`action: 'upload'`) escalates to Owner L2 approval.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            leaseId: { type: "string", description: "Optional lease ID (defaults to session's most recent active lease)" },
+            action: { type: "string", enum: [...BrowserActionNameSchema.options] },
+            target: { type: "string" },
+            value: { type: "string" },
+            observe: { type: "boolean" },
+            delta: { type: "boolean" },
+            selector: { type: "string" },
+            direction: { type: "string", enum: ["up", "down", "left", "right"] },
+            amount: { type: "integer", minimum: 1, maximum: 20_000 },
+            by: { type: "string", enum: ["value", "label"] },
+            files: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 10 },
+            waitMode: { type: "string", enum: ["selector", "text", "url", "load"] },
+            waitState: { type: "string", enum: ["visible", "hidden", "attached", "detached"] },
+            loadState: { type: "string", enum: ["domcontentloaded", "load", "networkidle"] },
+            timeoutMs: { type: "integer", minimum: 1, maximum: 30_000 },
+            dialogAction: { type: "string", enum: ["status", "accept", "dismiss"] },
+            filter: { type: "string" },
+            limit: { type: "integer", minimum: 1, maximum: 50 },
+            clear: { type: "boolean" },
+            fullPage: { type: "boolean" },
+            annotate: { type: "boolean" },
+          },
+          required: ["action"],
+        },
+      },
+      async (args, ctx) => {
+        const explicitLeaseId =
+          typeof args.leaseId === "string" && args.leaseId.trim().length > 0
+            ? args.leaseId.trim()
+            : undefined;
+        const lease = this.browserLeases.resolveForSession(ctx.sessionId, explicitLeaseId);
+
+        const pausedEntry = this.pausedLeases.get(lease.leaseId);
+        if (pausedEntry) {
+          return {
+            paused: true,
+            takeoverId: pausedEntry.takeoverId,
+            leaseId: lease.leaseId,
+            nodeId: lease.nodeId,
+            profileId: lease.profileId,
+            mode: "async_handoff",
+            instruction: BROWSER_TAKEOVER_PAUSED_INSTRUCTION,
+          };
+        }
+        if (!lease.ephemeral && this.getActiveInteractiveProfileLock(lease.nodeId, lease.profileId)) {
+          throw new Error(
+            `PROFILE_IN_HUMAN_TAKEOVER: Browser profile "${lease.profileId}" on node "${lease.nodeId}" is currently locked for interactive human takeover. Retry after human takeover finishes.`,
+          );
+        }
+
+        const candidate: Record<string, unknown> = {
+          leaseId: lease.leaseId,
+          action: args.action,
+        };
+        const optionalFields: Array<keyof BrowserActionParams> = [
+          "target",
+          "value",
+          "observe",
+          "delta",
+          "selector",
+          "direction",
+          "amount",
+          "by",
+          "files",
+          "waitMode",
+          "waitState",
+          "loadState",
+          "timeoutMs",
+          "dialogAction",
+          "filter",
+          "limit",
+          "clear",
+          "fullPage",
+          "annotate",
+        ];
+        for (const field of optionalFields) {
+          if (args[field] !== undefined) {
+            candidate[field] = args[field];
+          }
+        }
+        if (candidate.action === "open" && candidate.target === undefined && typeof candidate.value === "string") {
+          candidate.target = candidate.value;
+        }
+        const params = BrowserActionParamsSchema.parse(candidate);
+        if (params.action === "upload" && (!params.files || params.files.length === 0)) {
+          throw new Error("INVALID_ARGUMENT: `nous_browser_act` with action 'upload' requires non-empty `files`");
+        }
+
+        const rawRes = await this.callNodeRpc<Record<string, unknown>>(
+          lease.nodeId,
+          "browser.action",
+          params,
+          { timeoutMs: 45_000 },
+        );
+        const navigatedUrl =
+          params.action === "open"
+            ? (typeof params.target === "string" ? params.target : typeof params.value === "string" ? params.value : undefined)
+            : undefined;
+        this.browserLeases.touch(
+          lease.leaseId,
+          navigatedUrl !== undefined ? { url: navigatedUrl } : undefined,
+        );
+        return this.materializeBrowserActionResult(rawRes, { sessionId: ctx.sessionId });
+      },
+      (args) => {
+        const filesList = Array.isArray(args.files)
+          ? args.files.map((f) => String(f)).filter(Boolean)
+          : [];
+        const previewFiles =
+          filesList.length > 0
+            ? filesList.slice(0, 5).join(", ") +
+              (filesList.length > 5 ? ` (+${filesList.length - 5} more)` : "")
+            : "(unspecified)";
+        return {
+          summary: `Upload local file(s) to browser: ${previewFiles}`,
+          commandPreview: `nous_browser_act(action=upload, target=${String(args.target ?? "")}, files=[${previewFiles}])`,
+          matchedRule: "hub_tool:nous_browser_act:upload",
+          matchedSnippet: previewFiles,
+        };
+      },
+      {
+        resolveLevel: (args) => {
+          const action = typeof args.action === "string" ? args.action.trim() : "";
+          if (action === "upload") {
+            const filesList = Array.isArray(args.files)
+              ? args.files.map((f) => String(f)).filter(Boolean)
+              : [];
+            const previewFiles =
+              filesList.length > 0
+                ? filesList.slice(0, 5).join(", ") +
+                  (filesList.length > 5 ? ` (+${filesList.length - 5} more)` : "")
+                : "(unspecified)";
+            return {
+              level: "L2",
+              approvalScopeKey: "upload",
+              summary: `Upload local file(s) to browser: ${previewFiles}`,
+            };
+          }
+          return "L1";
+        },
+      },
+    );
+
+    // 3. L1: Inspect current page state (snapshot, screenshot -> ArtifactRef, errors, console, network, url)
+    this.tools.registerTool(
+      {
+        name: "nous_browser_inspect",
+        description:
+          "Inspect an owned browser lease: 'snapshot', 'screenshot' (stored in ArtifactStore returning compact ArtifactRef, never raw base64), 'errors', 'console', 'network' (redacted summaries), or 'url'.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            leaseId: { type: "string", description: "Optional lease ID (defaults to session's most recent active lease)" },
+            kind: {
+              type: "string",
+              enum: ["snapshot", "screenshot", "errors", "console", "network", "url"],
+            },
+            delta: { type: "boolean" },
+            selector: { type: "string" },
+            filter: { type: "string" },
+            limit: { type: "integer", minimum: 1, maximum: 50 },
+            clear: { type: "boolean" },
+            fullPage: { type: "boolean" },
+            annotate: { type: "boolean" },
+          },
+          required: ["kind"],
+        },
+      },
+      async (args, ctx) => {
+        const kind = typeof args.kind === "string" ? args.kind.trim() : "";
+        const validKinds = new Set(["snapshot", "screenshot", "errors", "console", "network", "url"]);
+        if (!validKinds.has(kind)) {
+          throw new Error(
+            `INVALID_ARGUMENT: \`kind\` must be one of snapshot, screenshot, errors, console, network, url (got "${kind}")`,
+          );
+        }
+        const explicitLeaseId =
+          typeof args.leaseId === "string" && args.leaseId.trim().length > 0
+            ? args.leaseId.trim()
+            : undefined;
+        const lease = this.browserLeases.resolveForSession(ctx.sessionId, explicitLeaseId);
+
+        const pausedEntry = this.pausedLeases.get(lease.leaseId);
+        if (pausedEntry) {
+          return {
+            paused: true,
+            takeoverId: pausedEntry.takeoverId,
+            leaseId: lease.leaseId,
+            nodeId: lease.nodeId,
+            profileId: lease.profileId,
+            mode: "async_handoff",
+            instruction: BROWSER_TAKEOVER_PAUSED_INSTRUCTION,
+          };
+        }
+        if (!lease.ephemeral && this.getActiveInteractiveProfileLock(lease.nodeId, lease.profileId)) {
+          throw new Error(
+            `PROFILE_IN_HUMAN_TAKEOVER: Browser profile "${lease.profileId}" on node "${lease.nodeId}" is currently locked for interactive human takeover. Retry after human takeover finishes.`,
+          );
+        }
+
+        const mappedAction: BrowserActionParams["action"] =
+          kind === "url" ? "get_url" : (kind as BrowserActionParams["action"]);
+        const params = BrowserActionParamsSchema.parse({
+          leaseId: lease.leaseId,
+          action: mappedAction,
+          ...(args.delta !== undefined ? { delta: args.delta } : {}),
+          ...(args.selector !== undefined ? { selector: args.selector } : {}),
+          ...(args.filter !== undefined ? { filter: args.filter } : {}),
+          ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          ...(args.clear !== undefined ? { clear: args.clear } : {}),
+          ...(args.fullPage !== undefined ? { fullPage: args.fullPage } : {}),
+          ...(args.annotate !== undefined ? { annotate: args.annotate } : {}),
+        });
+
+        const rawRes = await this.callNodeRpc<Record<string, unknown>>(
+          lease.nodeId,
+          "browser.action",
+          params,
+          { timeoutMs: 45_000 },
+        );
+        this.browserLeases.touch(lease.leaseId);
+
+        const materialized = this.materializeBrowserActionResult(rawRes, { sessionId: ctx.sessionId });
+        if (kind === "screenshot" && materialized.artifact && typeof materialized.artifact === "object") {
+          const artifactRef = materialized.artifact as ArtifactRef;
+          return {
+            leaseId: lease.leaseId,
+            nodeId: lease.nodeId,
+            profileId: lease.profileId,
+            kind: "screenshot",
+            ...artifactRef,
+            artifact: artifactRef,
+            screenshot: artifactRef,
+            ...(materialized.annotations !== undefined ? { annotations: materialized.annotations } : {}),
+          };
+        }
+        return {
+          leaseId: lease.leaseId,
+          nodeId: lease.nodeId,
+          profileId: lease.profileId,
+          kind,
+          ...materialized,
+        };
+      },
+    );
+
+    // 4. L1: Probe SSO login health for a browser profile
+    this.tools.registerTool(
+      {
+        name: "nous_browser_sso_probe",
+        description:
+          "Probe whether a persistent browser profile's SSO session is healthy or expired on a Node (defaults to caller session's Node).",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            profileId: { type: "string" },
+            checkUrl: { type: "string" },
+            loginUrlPattern: { type: "string" },
+            expectedSelector: { type: "string" },
+            leaseId: { type: "string", description: "Optional session-owned active leaseId to probe in-place" },
+          },
+          required: ["profileId", "checkUrl"],
+        },
+      },
+      async (args, ctx) => {
+        const explicitLeaseId =
+          typeof args.leaseId === "string" && args.leaseId.trim().length > 0
+            ? args.leaseId.trim()
+            : undefined;
+        let targetNodeId: string;
+        if (explicitLeaseId) {
+          const ownedLease = this.browserLeases.resolveForSession(ctx.sessionId, explicitLeaseId);
+          targetNodeId = ownedLease.nodeId;
+        } else {
+          targetNodeId = resolveBrowserNodeId(args, ctx.sessionId);
+        }
+        const params = BrowserSsoProbeParamsSchema.parse({
+          profileId: args.profileId,
+          checkUrl: args.checkUrl,
+          ...(args.loginUrlPattern !== undefined ? { loginUrlPattern: args.loginUrlPattern } : {}),
+          ...(args.expectedSelector !== undefined ? { expectedSelector: args.expectedSelector } : {}),
+          ...(explicitLeaseId ? { leaseId: explicitLeaseId } : {}),
+        });
+        const res = await this.callNodeRpc(targetNodeId, "browser.sso_probe", params, {
+          timeoutMs: 45_000,
+        });
+        this.persistSsoProbeMeta(targetNodeId, params.profileId, res, {
+          checkUrl: params.checkUrl,
+          loginUrlPattern: params.loginUrlPattern,
+        });
+        return res;
+      },
+    );
+
+    // 5. L1: Close/release one or all owned browser leases for the current session
+    this.tools.registerTool(
+      {
+        name: "nous_browser_close",
+        description:
+          "Release one session-owned browser tab lease (by leaseId or most recent active lease) or all leases owned by the current session (`closeAll: true`).",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            leaseId: { type: "string" },
+            closeAll: { type: "boolean" },
+          },
+        },
+      },
+      async (args, ctx) => {
+        if (args.closeAll !== undefined && typeof args.closeAll !== "boolean") {
+          throw new Error("INVALID_ARGUMENT: `closeAll` must be a boolean");
+        }
+        if (args.closeAll === true) {
+          const owned = this.browserLeases.deleteBySession(ctx.sessionId);
+          const releasedLeaseIds: string[] = [];
+          for (const lease of owned) {
+            this.pausedLeases.delete(lease.leaseId);
+            if (this.isNodeConnected(lease.nodeId)) {
+              await this.callNodeRpc(
+                lease.nodeId,
+                "browser.release",
+                { leaseId: lease.leaseId },
+                { priority: "control", timeoutMs: 15_000 },
+              ).catch(() => undefined);
+            }
+            releasedLeaseIds.push(lease.leaseId);
+          }
+          return {
+            ok: true,
+            releasedLeaseIds,
+            count: releasedLeaseIds.length,
+          };
+        }
+
+        const explicitLeaseId =
+          typeof args.leaseId === "string" && args.leaseId.trim().length > 0
+            ? args.leaseId.trim()
+            : undefined;
+        const lease = this.browserLeases.resolveForSession(ctx.sessionId, explicitLeaseId);
+        this.browserLeases.delete(lease.leaseId);
+        this.pausedLeases.delete(lease.leaseId);
+        const res = await this.callNodeRpc<Record<string, unknown>>(
+          lease.nodeId,
+          "browser.release",
+          { leaseId: lease.leaseId },
+          { priority: "control", timeoutMs: 15_000 },
+        );
+        return {
+          ok: true,
+          leaseId: lease.leaseId,
+          releasedLeaseIds: [lease.leaseId],
+          ...(res && typeof res === "object" ? res : {}),
+        };
+      },
+    );
+
+    // 6. L1: Durable async human browser takeover handoff (NEVER blocks; pauses lease & notifies Cockpit/Needs You/IM)
+    this.tools.registerTool(
+      {
+        name: "nous_browser_request_takeover",
+        description:
+          "Request durable async human takeover of a browser profile/tab (e.g. for SSO login, QR scan, 2FA, or CAPTCHA). Returns immediately with an async_handoff receipt; stop browser calls and end your turn so Hub pauses the session and resumes automatically once the human hands back control.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to lease or session Node)" },
+            profileId: { type: "string", description: "Persistent browser profile ID (e.g. 'work-sso')" },
+            leaseId: { type: "string", description: "Optional session-owned browser lease ID to pause" },
+            reason: { type: "string", description: "Clear explanation of why human takeover is required" },
+            hintUrl: { type: "string", description: "Optional current page URL for context" },
+            checkUrl: { type: "string", description: "Optional URL used to verify SSO login health after takeover" },
+            loginUrlPattern: { type: "string", description: "Optional URL substring/pattern indicating unauthenticated login page" },
+          },
+          required: ["profileId", "reason"],
+        },
+      },
+      async (args, ctx) => {
+        const parsed = BrowserTakeoverRequestInputSchema.safeParse(args);
+        if (!parsed.success) {
+          throw new Error(
+            `INVALID_ARGUMENT: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}`,
+          );
+        }
+        const input = parsed.data;
+        const sess = this.orchestrator.getSession(ctx.sessionId);
+        if (!sess) {
+          throw new Error(`SESSION_NOT_FOUND: Unknown session "${ctx.sessionId}"`);
+        }
+
+        let targetNodeId: string;
+        let lease: TrackedBrowserLease | undefined;
+        if (input.leaseId) {
+          lease = this.browserLeases.resolveForSession(ctx.sessionId, input.leaseId);
+          targetNodeId = lease.nodeId;
+        } else {
+          targetNodeId = resolveBrowserNodeId(args, ctx.sessionId);
+          lease = this.browserLeases
+            .listBySession(ctx.sessionId)
+            .find((l) => l.nodeId === targetNodeId && l.profileId === input.profileId);
+        }
+
+        // Best-effort redacted JPEG thumbnail before pausing (non-fatal if no lease or capture fails)
+        let screenshotArtifactId: string | undefined;
+        if (lease && this.isNodeConnected(targetNodeId)) {
+          try {
+            const shotRes = await this.callNodeRpc<Record<string, unknown>>(
+              targetNodeId,
+              "browser.action",
+              BrowserActionParamsSchema.parse({
+                leaseId: lease.leaseId,
+                action: "screenshot",
+                observe: false,
+              }),
+              { timeoutMs: 10_000 },
+            );
+            const shotRaw = shotRes?.screenshot;
+            if (
+              shotRaw &&
+              typeof shotRaw === "object" &&
+              !Array.isArray(shotRaw) &&
+              typeof (shotRaw as { base64?: unknown }).base64 === "string" &&
+              (shotRaw as { base64: string }).base64.length > 0
+            ) {
+              const shot = shotRaw as { base64: string; mimeType?: unknown };
+              const mimeType =
+                typeof shot.mimeType === "string" && shot.mimeType.trim().length > 0
+                  ? shot.mimeType.trim()
+                  : "image/jpeg";
+              const stored = this.artifacts.put({
+                data: Buffer.from(shot.base64, "base64"),
+                mimeType,
+                sessionId: ctx.sessionId,
+                ttlMs: BROWSER_SCREENSHOT_ARTIFACT_TTL_MS,
+              });
+              screenshotArtifactId = stored.id;
+            }
+          } catch {
+            // Non-fatal thumbnail capture
+          }
+        }
+
+        const rawHintUrl = input.hintUrl ?? lease?.url;
+        const redactedHintUrl = rawHintUrl
+          ? (sanitizeTakeoverUrl(rawHintUrl) ?? redactSecrets(rawHintUrl))
+          : undefined;
+        const safeCheckUrl = input.checkUrl
+          ? (sanitizeTakeoverUrl(input.checkUrl) ?? input.checkUrl)
+          : undefined;
+
+        const takeover = this.orchestrator.createBrowserTakeover({
+          sessionId: ctx.sessionId,
+          botId: sess.botId,
+          nodeId: targetNodeId,
+          profileId: input.profileId,
+          ...(lease ? { leaseId: lease.leaseId } : {}),
+          origin: "bot_request",
+          reason: redactSecrets(input.reason),
+          ...(redactedHintUrl ? { hintUrl: redactedHintUrl } : {}),
+          ...(safeCheckUrl ? { checkUrl: safeCheckUrl } : {}),
+          ...(input.loginUrlPattern ? { loginUrlPattern: input.loginUrlPattern } : {}),
+          ...(screenshotArtifactId ? { screenshotArtifactId } : {}),
+        });
+
+        if (lease) {
+          this.pausedLeases.set(lease.leaseId, {
+            takeoverId: takeover.id,
+            sessionId: ctx.sessionId,
+            nodeId: targetNodeId,
+            profileId: input.profileId,
+            pausedAt: Date.now(),
+          });
+          if (this.isNodeConnected(targetNodeId)) {
+            await this.callNodeRpc(
+              targetNodeId,
+              "browser.pause_lease",
+              { leaseId: lease.leaseId, takeoverId: takeover.id },
+              { priority: "control", timeoutMs: 10_000 },
+            ).catch(() => undefined);
+          }
+        }
+
+        if (safeCheckUrl !== undefined || input.loginUrlPattern !== undefined) {
+          try {
+            this.orchestrator.upsertBrowserProfileMeta(targetNodeId, input.profileId, {
+              ...(safeCheckUrl !== undefined ? { checkUrl: safeCheckUrl } : {}),
+              ...(input.loginUrlPattern !== undefined ? { loginUrlPattern: input.loginUrlPattern } : {}),
+            });
+          } catch {
+            // Non-fatal metadata upsert
+          }
+        }
+
+        this.broadcastBrowserTakeoversUpdated("created", takeover);
+        this.pushBrowserTakeoverCardToBoundChannels(takeover);
+
+        return {
+          takeoverId: takeover.id,
+          status: takeover.status,
+          leaseId: takeover.leaseId ?? null,
+          nodeId: takeover.nodeId,
+          profileId: takeover.profileId,
+          mode: "async_handoff",
+          ...(takeover.screenshotArtifactId ? { screenshotArtifactId: takeover.screenshotArtifactId } : {}),
+          instruction: BROWSER_TAKEOVER_REQUEST_INSTRUCTION,
+        };
+      },
+    );
+
+    // ---------- Part D (v0.7.4): Native Desktop CUA MCP Tools (11 L1 tools with async per-app L2 scoping) ----------
+
+    const resolveComputerNodeId = (args: Record<string, unknown>, sessionId: string): string => {
+      const sess = this.orchestrator.getSession(sessionId);
+      const explicit =
+        typeof args.nodeId === "string" && args.nodeId.trim().length > 0 ? args.nodeId.trim() : "";
+      const targetNodeId = explicit || sess?.nodeId || "";
+      if (!targetNodeId) {
+        throw new Error("NODE_REQUIRED: Unable to determine target nodeId for computer tool");
+      }
+      return targetNodeId;
+    };
+
+    const desktopCuaPointInputSchema = {
+      type: "object",
+      properties: {
+        x: { type: "number" },
+        y: { type: "number" },
+        space: { type: "string", enum: [...DesktopCuaPointSpaceSchema.options] },
+        screenshotId: { type: "string" },
+      },
+      required: ["x", "y", "space"],
+    };
+
+    const resolveDesktopCuaLevel = async (
+      args: Record<string, unknown>,
+      ctx: { sessionId: string; isReadOnlyL0: boolean },
+      operation: DesktopCuaOperation,
+      opts?: { detail?: string; validateArgs?: () => void },
+    ): Promise<ControlledToolLevelDecision> => {
+      // Hard L0 ceiling must never trigger node preflight RPCs; ControlledToolGateway blocks L1/L2 for L0.
+      if (ctx.isReadOnlyL0) {
+        return { level: "L1" };
+      }
+      opts?.validateArgs?.();
+      const windowId = typeof args.windowId === "string" ? args.windowId.trim() : "";
+      if (!windowId) {
+        throw new Error("INVALID_ARGUMENT: `windowId` must be a non-empty string");
+      }
+      const appId =
+        typeof args.appId === "string" && args.appId.trim().length > 0 ? args.appId.trim() : undefined;
+      const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+      const preflightParams = DesktopCuaPreflightParamsSchema.parse({
+        windowId,
+        ...(appId ? { appId } : {}),
+        operation,
+      });
+      const rawPreflight = await this.callDesktopCuaRpc<unknown>(
+        targetNodeId,
+        "computer.preflight",
+        preflightParams,
+        { timeoutMs: 20_000 },
+      );
+      const preflight = DesktopCuaPreflightResultSchema.parse(rawPreflight);
+
+      if (preflight.policyDecision === "deny" || !preflight.allowed) {
+        const reason: DesktopCuaErrorCode = preflight.reason ?? "APP_NOT_ALLOWLISTED";
+        const targetLabel = preflight.app?.appId ?? windowId;
+        throw new DesktopCuaHubError(
+          reason,
+          `Desktop CUA ${operation} blocked for "${targetLabel}"`,
+          { windowId, ...(preflight.app?.appId ? { appId: preflight.app.appId } : {}) },
+        );
+      }
+
+      if (preflight.policyDecision === "allow_l1") {
+        return { level: "L1" };
+      }
+
+      const verifiedAppId = preflight.app?.appId?.trim() || "unknown";
+      return {
+        level: "L2",
+        approvalScopeKey: verifiedAppId,
+        denyAllowSession: preflight.denyAllowSession || verifiedAppId === "unknown",
+        summary: buildDesktopCuaApprovalSummary({
+          operation,
+          appId: verifiedAppId,
+          windowTitle: preflight.windowTitle,
+          ...(opts?.detail ? { detail: opts.detail } : {}),
+        }),
+      };
+    };
+
+    // 1. L1: Query Desktop CUA capabilities & permission state on a Node
+    this.tools.registerTool(
+      {
+        name: "nous_computer_capabilities",
+        description:
+          "Inspect Native Desktop CUA capabilities, OS helper availability, session lock state, and Accessibility/Screen Recording permissions on a Node (defaults to caller session's Node).",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            refresh: { type: "boolean", description: "Re-probe live Desktop CUA capabilities" },
+          },
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        const params = DesktopCuaCapabilitiesParamsSchema.parse({
+          ...(args.refresh !== undefined ? { refresh: args.refresh } : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaCapabilities>(
+          targetNodeId,
+          "computer.capabilities",
+          params,
+          { timeoutMs: 15_000 },
+        );
+        const caps = DesktopCuaCapabilitiesSchema.parse(raw);
+        return { nodeId: targetNodeId, ...caps };
+      },
+    );
+
+    // 2. L1: List running desktop applications with verified OS identities
+    this.tools.registerTool(
+      {
+        name: "nous_computer_apps",
+        description:
+          "List running desktop applications with OS-verified identities (bundleId / canonical executablePath / PID) on a Node.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            includeBackground: { type: "boolean", description: "Include background apps without visible windows" },
+          },
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        const params = DesktopCuaAppsParamsSchema.parse({
+          ...(args.includeBackground !== undefined ? { includeBackground: args.includeBackground } : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaAppsResult>(
+          targetNodeId,
+          "computer.apps",
+          params,
+          { timeoutMs: 20_000 },
+        );
+        const parsed = DesktopCuaAppsResultSchema.parse(raw);
+        return { nodeId: targetNodeId, ...parsed };
+      },
+    );
+
+    // 3. L1: List desktop windows (optionally filtered by appId)
+    this.tools.registerTool(
+      {
+        name: "nous_computer_windows",
+        description:
+          "List open desktop windows with OS-verified app identities, logical bounds, DPI scale, and focus/elevation state.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            appId: { type: "string", description: "Optional verified appId / bundleId filter" },
+            includeMinimized: { type: "boolean", description: "Include minimized windows (default true)" },
+          },
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        const params = DesktopCuaWindowsParamsSchema.parse({
+          ...(typeof args.appId === "string" && args.appId.trim().length > 0
+            ? { appId: args.appId.trim() }
+            : {}),
+          ...(args.includeMinimized !== undefined ? { includeMinimized: args.includeMinimized } : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaWindowsResult>(
+          targetNodeId,
+          "computer.windows",
+          params,
+          { timeoutMs: 20_000 },
+        );
+        const parsed = DesktopCuaWindowsResultSchema.parse(raw);
+        return {
+          nodeId: targetNodeId,
+          windows: parsed.windows.map((w) => ({
+            ...w,
+            title: redactSecrets(w.title),
+          })),
+        };
+      },
+    );
+
+    // 4. L1 / per-app L2: Capture redacted Accessibility tree snapshot (optional delta treeDiff)
+    this.tools.registerTool(
+      {
+        name: "nous_computer_snapshot",
+        description:
+          "Read a password-redacted Accessibility tree snapshot (with @uN element refs and optional delta treeDiff) for a desktop window. Allowlisted apps run at L1; unlisted apps escalate to per-app L2 approval or are denied.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            windowId: { type: "string", description: "Target windowId from nous_computer_windows" },
+            maxDepth: { type: "integer", minimum: 1, maximum: 16 },
+            interactiveOnly: { type: "boolean" },
+            delta: { type: "boolean" },
+            baseSnapshotId: { type: "string" },
+          },
+          required: ["windowId"],
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        const params = DesktopCuaSnapshotParamsSchema.parse({
+          windowId: args.windowId,
+          ...(args.maxDepth !== undefined ? { maxDepth: args.maxDepth } : {}),
+          ...(args.interactiveOnly !== undefined ? { interactiveOnly: args.interactiveOnly } : {}),
+          ...(args.delta !== undefined ? { delta: args.delta } : {}),
+          ...(typeof args.baseSnapshotId === "string" && args.baseSnapshotId.trim().length > 0
+            ? { baseSnapshotId: args.baseSnapshotId.trim() }
+            : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaSnapshotResult>(
+          targetNodeId,
+          "computer.snapshot",
+          params,
+          { timeoutMs: 30_000 },
+        );
+        const parsed = DesktopCuaSnapshotResultSchema.parse(raw);
+        return { nodeId: targetNodeId, ...parsed };
+      },
+      (args) => ({
+        summary: `Capture Desktop CUA accessibility snapshot of window "${String(args.windowId ?? "")}"`,
+        commandPreview: `nous_computer_snapshot(windowId=${String(args.windowId ?? "")}, interactiveOnly=${String(args.interactiveOnly ?? true)}, delta=${String(args.delta ?? false)})`,
+        matchedSnippet: `windowId=${String(args.windowId ?? "")}`,
+      }),
+      {
+        resolveLevel: (args, ctx) => resolveDesktopCuaLevel(args, ctx, "read"),
+      },
+    );
+
+    // 5. L1 / per-app L2: Capture password-masked window screenshot stored in ArtifactStore (15m TTL, zero raw base64)
+    this.tools.registerTool(
+      {
+        name: "nous_computer_screenshot",
+        description:
+          "Capture a password-masked screenshot of a desktop window. Stores image bytes in Hub ArtifactStore with a 15-minute TTL and returns compact metadata + ArtifactRef (never raw base64).",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            windowId: { type: "string", description: "Target windowId from nous_computer_windows" },
+            annotated: { type: "boolean", description: "Overlay @uN element labels after password redaction" },
+            format: { type: "string", enum: ["jpeg", "png"] },
+            quality: { type: "integer", minimum: 30, maximum: 95 },
+            maxWidth: { type: "integer", minimum: 320, maximum: 1920 },
+          },
+          required: ["windowId"],
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        const params = DesktopCuaScreenshotParamsSchema.parse({
+          windowId: args.windowId,
+          ...(args.annotated !== undefined ? { annotated: args.annotated } : {}),
+          ...(args.format !== undefined ? { format: args.format } : {}),
+          ...(args.quality !== undefined ? { quality: args.quality } : {}),
+          ...(args.maxWidth !== undefined ? { maxWidth: args.maxWidth } : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<unknown>(
+          targetNodeId,
+          "computer.screenshot",
+          params,
+          { timeoutMs: 30_000 },
+        );
+        return this.materializeDesktopCuaScreenshot(raw, {
+          nodeId: targetNodeId,
+          sessionId: ctx.sessionId,
+        });
+      },
+      (args) => ({
+        summary: `Capture Desktop CUA screenshot of window "${String(args.windowId ?? "")}"`,
+        commandPreview: `nous_computer_screenshot(windowId=${String(args.windowId ?? "")}, annotated=${String(args.annotated ?? false)}, format=${String(args.format ?? "jpeg")})`,
+        matchedSnippet: `windowId=${String(args.windowId ?? "")}`,
+      }),
+      {
+        resolveLevel: (args, ctx) => resolveDesktopCuaLevel(args, ctx, "screenshot"),
+      },
+    );
+
+    // 6. L1 / per-app L2: Click (left / double / right) on an element ref or image/normalized point
+    this.tools.registerTool(
+      {
+        name: "nous_computer_click",
+        description:
+          "Click (left, double, or right) a desktop UI element by @uN target ref or screenshot/window coordinates.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            windowId: { type: "string", description: "Target windowId" },
+            target: { type: "string", description: "Element ref (e.g. '@u1') from nous_computer_snapshot" },
+            snapshotId: { type: "string", description: "Snapshot ID used for element freshness validation" },
+            point: desktopCuaPointInputSchema,
+            button: { type: "string", enum: ["left", "double", "right"] },
+            focusPolicy: { type: "string", enum: [...DesktopCuaFocusPolicySchema.options] },
+          },
+          required: ["windowId"],
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        const rawButton = typeof args.button === "string" ? args.button.trim() : "left";
+        let action: "click" | "double_click" | "right_click";
+        if (rawButton === "left" || rawButton === "") {
+          action = "click";
+        } else if (rawButton === "double") {
+          action = "double_click";
+        } else if (rawButton === "right") {
+          action = "right_click";
+        } else {
+          throw new Error(
+            `INVALID_ARGUMENT: \`button\` must be "left", "double", or "right" (got "${rawButton}")`,
+          );
+        }
+        const target =
+          typeof args.target === "string" && args.target.trim().length > 0 ? args.target.trim() : undefined;
+        if (!target && args.point === undefined) {
+          throw new Error("INVALID_ARGUMENT: `nous_computer_click` requires either `target` or `point`");
+        }
+        const params = DesktopCuaActionParamsSchema.parse({
+          windowId: args.windowId,
+          action,
+          ...(target ? { target } : {}),
+          ...(typeof args.snapshotId === "string" && args.snapshotId.trim().length > 0
+            ? { snapshotId: args.snapshotId.trim() }
+            : {}),
+          ...(args.point !== undefined ? { point: args.point } : {}),
+          ...(args.focusPolicy !== undefined ? { focusPolicy: args.focusPolicy } : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaActionResult>(
+          targetNodeId,
+          "computer.action",
+          params,
+          { timeoutMs: 30_000 },
+        );
+        const parsed = DesktopCuaActionResultSchema.parse(raw);
+        return { nodeId: targetNodeId, ...parsed };
+      },
+      (args) => {
+        const btn = typeof args.button === "string" && args.button.trim() ? args.button.trim() : "left";
+        const target = typeof args.target === "string" && args.target.trim() ? args.target.trim() : "point";
+        return {
+          summary: `Desktop CUA click (${btn}) on window "${String(args.windowId ?? "")}" (${target})`,
+          commandPreview: `nous_computer_click(windowId=${String(args.windowId ?? "")}, button=${btn}, target=${target})`,
+          matchedSnippet: `click:${btn}:${target}`,
+        };
+      },
+      {
+        resolveLevel: (args, ctx) =>
+          resolveDesktopCuaLevel(args, ctx, "write", {
+            validateArgs: () => {
+              const rawButton = typeof args.button === "string" ? args.button.trim() : "left";
+              if (rawButton !== "" && rawButton !== "left" && rawButton !== "double" && rawButton !== "right") {
+                throw new Error(
+                  `INVALID_ARGUMENT: \`button\` must be "left", "double", or "right" (got "${rawButton}")`,
+                );
+              }
+              const hasTarget = typeof args.target === "string" && args.target.trim().length > 0;
+              if (!hasTarget && args.point === undefined) {
+                throw new Error("INVALID_ARGUMENT: `nous_computer_click` requires either `target` or `point`");
+              }
+            },
+          }),
+      },
+    );
+
+    // 7. L1 / per-app L2: Type or set text into a non-password UI field (raw text redacted everywhere)
+    this.tools.registerTool(
+      {
+        name: "nous_computer_type_text",
+        description:
+          "Type or set text in a non-password desktop UI control (`type_text` or `set_value`). Password fields are blocked (`PASSWORD_FIELD_BLOCKED`) and raw text is never written to approval summaries or SQLite logs.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            windowId: { type: "string", description: "Target windowId" },
+            target: { type: "string", description: "Optional @uN target element ref" },
+            snapshotId: { type: "string", description: "Optional snapshotId for element freshness validation" },
+            text: { type: "string", description: "Text to type or set (redacted in summaries and logs)" },
+            mode: { type: "string", enum: ["type_text", "set_value"] },
+            focusPolicy: { type: "string", enum: [...DesktopCuaFocusPolicySchema.options] },
+          },
+          required: ["windowId", "text"],
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        if (typeof args.text !== "string") {
+          throw new Error("INVALID_ARGUMENT: `text` must be a string");
+        }
+        const rawMode = typeof args.mode === "string" ? args.mode.trim() : "type_text";
+        let action: "type_text" | "set_value";
+        if (rawMode === "type_text" || rawMode === "") {
+          action = "type_text";
+        } else if (rawMode === "set_value") {
+          action = "set_value";
+        } else {
+          throw new Error(
+            `INVALID_ARGUMENT: \`mode\` must be "type_text" or "set_value" (got "${rawMode}")`,
+          );
+        }
+        const params = DesktopCuaActionParamsSchema.parse({
+          windowId: args.windowId,
+          action,
+          ...(typeof args.target === "string" && args.target.trim().length > 0
+            ? { target: args.target.trim() }
+            : {}),
+          ...(typeof args.snapshotId === "string" && args.snapshotId.trim().length > 0
+            ? { snapshotId: args.snapshotId.trim() }
+            : {}),
+          text: args.text,
+          ...(args.focusPolicy !== undefined ? { focusPolicy: args.focusPolicy } : {}),
+        });
+        try {
+          const raw = await this.callDesktopCuaRpc<DesktopCuaActionResult>(
+            targetNodeId,
+            "computer.action",
+            params,
+            { timeoutMs: 30_000 },
+          );
+          const parsed = DesktopCuaActionResultSchema.parse(raw);
+          return { nodeId: targetNodeId, ...parsed };
+        } catch (err) {
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const safeMsg = scrubRawTextFromErrorMessage(rawMsg, args.text);
+          if (safeMsg !== rawMsg) {
+            const cuaCode = extractDesktopCuaErrorCode(err);
+            if (cuaCode) {
+              throw new DesktopCuaHubError(cuaCode, safeMsg);
+            }
+            throw new Error(safeMsg);
+          }
+          throw err;
+        }
+      },
+      (args) => {
+        const mode = args.mode === "set_value" ? "set_value" : "type_text";
+        const textLen = typeof args.text === "string" ? args.text.length : 0;
+        const redactedText = formatRedactedDesktopCuaText(textLen);
+        const target =
+          typeof args.target === "string" && args.target.trim().length > 0 ? args.target.trim() : "";
+        return {
+          summary: `Desktop CUA ${mode} on window "${String(args.windowId ?? "")}": ${redactedText}`,
+          commandPreview: `nous_computer_type_text(windowId=${String(args.windowId ?? "")}${target ? `, target=${target}` : ""}, mode=${mode}, text=${redactedText})`,
+          matchedSnippet: redactedText,
+        };
+      },
+      {
+        resolveLevel: (args, ctx) => {
+          const mode = args.mode === "set_value" ? "set_value" : "type_text";
+          const textLen = typeof args.text === "string" ? args.text.length : 0;
+          return resolveDesktopCuaLevel(args, ctx, "write", {
+            detail: `${mode} ${formatRedactedDesktopCuaText(textLen)}`,
+            validateArgs: () => {
+              if (typeof args.text !== "string") {
+                throw new Error("INVALID_ARGUMENT: `text` must be a string");
+              }
+              const rawMode = typeof args.mode === "string" ? args.mode.trim() : "type_text";
+              if (rawMode !== "" && rawMode !== "type_text" && rawMode !== "set_value") {
+                throw new Error(
+                  `INVALID_ARGUMENT: \`mode\` must be "type_text" or "set_value" (got "${rawMode}")`,
+                );
+              }
+            },
+          });
+        },
+      },
+    );
+
+    // 8. L1 / per-app L2: Press a key or key chord in a desktop window
+    this.tools.registerTool(
+      {
+        name: "nous_computer_press_key",
+        description: "Send a keyboard key or shortcut chord (e.g. ['Enter'] or ['Meta', 's']) to a desktop window.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            windowId: { type: "string", description: "Target windowId" },
+            keys: {
+              type: "array",
+              items: { type: "string" },
+              minItems: 1,
+              maxItems: 8,
+              description: "Key names / modifiers (1..8 items)",
+            },
+            focusPolicy: { type: "string", enum: [...DesktopCuaFocusPolicySchema.options] },
+          },
+          required: ["windowId", "keys"],
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        if (
+          !Array.isArray(args.keys) ||
+          args.keys.length === 0 ||
+          args.keys.length > 8 ||
+          args.keys.some((k) => typeof k !== "string" || k.trim().length === 0)
+        ) {
+          throw new Error("INVALID_ARGUMENT: `keys` must be a non-empty array of 1..8 key strings");
+        }
+        const params = DesktopCuaActionParamsSchema.parse({
+          windowId: args.windowId,
+          action: "press_key",
+          keys: args.keys,
+          ...(args.focusPolicy !== undefined ? { focusPolicy: args.focusPolicy } : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaActionResult>(
+          targetNodeId,
+          "computer.action",
+          params,
+          { timeoutMs: 30_000 },
+        );
+        const parsed = DesktopCuaActionResultSchema.parse(raw);
+        return { nodeId: targetNodeId, ...parsed };
+      },
+      (args) => {
+        const keysPreview = Array.isArray(args.keys)
+          ? args.keys.map((k) => String(k)).slice(0, 8).join("+")
+          : "";
+        return {
+          summary: `Desktop CUA press_key (${keysPreview}) on window "${String(args.windowId ?? "")}"`,
+          commandPreview: `nous_computer_press_key(windowId=${String(args.windowId ?? "")}, keys=[${keysPreview}])`,
+          matchedSnippet: keysPreview || "press_key",
+        };
+      },
+      {
+        resolveLevel: (args, ctx) =>
+          resolveDesktopCuaLevel(args, ctx, "write", {
+            validateArgs: () => {
+              if (
+                !Array.isArray(args.keys) ||
+                args.keys.length === 0 ||
+                args.keys.length > 8 ||
+                args.keys.some((k) => typeof k !== "string" || k.trim().length === 0)
+              ) {
+                throw new Error("INVALID_ARGUMENT: `keys` must be a non-empty array of 1..8 key strings");
+              }
+            },
+          }),
+      },
+    );
+
+    // 9. L1 / per-app L2: Scroll within a desktop window or element
+    this.tools.registerTool(
+      {
+        name: "nous_computer_scroll",
+        description: "Scroll a desktop window or target element in a given direction.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            windowId: { type: "string", description: "Target windowId" },
+            target: { type: "string", description: "Optional @uN target element ref" },
+            snapshotId: { type: "string" },
+            point: desktopCuaPointInputSchema,
+            direction: { type: "string", enum: [...DesktopCuaScrollDirectionSchema.options] },
+            amount: { type: "integer", minimum: 1, maximum: 20_000 },
+            focusPolicy: { type: "string", enum: [...DesktopCuaFocusPolicySchema.options] },
+          },
+          required: ["windowId", "direction"],
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        const dirParsed = DesktopCuaScrollDirectionSchema.safeParse(args.direction);
+        if (!dirParsed.success) {
+          throw new Error(
+            `INVALID_ARGUMENT: \`direction\` must be one of ${DesktopCuaScrollDirectionSchema.options.join(", ")}`,
+          );
+        }
+        const params = DesktopCuaActionParamsSchema.parse({
+          windowId: args.windowId,
+          action: "scroll",
+          ...(typeof args.target === "string" && args.target.trim().length > 0
+            ? { target: args.target.trim() }
+            : {}),
+          ...(typeof args.snapshotId === "string" && args.snapshotId.trim().length > 0
+            ? { snapshotId: args.snapshotId.trim() }
+            : {}),
+          ...(args.point !== undefined ? { point: args.point } : {}),
+          direction: dirParsed.data,
+          ...(args.amount !== undefined ? { amount: args.amount } : {}),
+          ...(args.focusPolicy !== undefined ? { focusPolicy: args.focusPolicy } : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaActionResult>(
+          targetNodeId,
+          "computer.action",
+          params,
+          { timeoutMs: 30_000 },
+        );
+        const parsed = DesktopCuaActionResultSchema.parse(raw);
+        return { nodeId: targetNodeId, ...parsed };
+      },
+      (args) => ({
+        summary: `Desktop CUA scroll (${String(args.direction ?? "")}) on window "${String(args.windowId ?? "")}"`,
+        commandPreview: `nous_computer_scroll(windowId=${String(args.windowId ?? "")}, direction=${String(args.direction ?? "")}, amount=${String(args.amount ?? "default")})`,
+        matchedSnippet: `scroll:${String(args.direction ?? "")}`,
+      }),
+      {
+        resolveLevel: (args, ctx) =>
+          resolveDesktopCuaLevel(args, ctx, "write", {
+            validateArgs: () => {
+              if (!DesktopCuaScrollDirectionSchema.safeParse(args.direction).success) {
+                throw new Error(
+                  `INVALID_ARGUMENT: \`direction\` must be one of ${DesktopCuaScrollDirectionSchema.options.join(", ")}`,
+                );
+              }
+            },
+          }),
+      },
+    );
+
+    // 10. L1 / per-app L2: Bring a desktop window to the foreground
+    this.tools.registerTool(
+      {
+        name: "nous_computer_focus",
+        description: "Focus / bring a desktop window to the foreground.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            windowId: { type: "string", description: "Target windowId" },
+          },
+          required: ["windowId"],
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        const params = DesktopCuaActionParamsSchema.parse({
+          windowId: args.windowId,
+          action: "focus",
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaActionResult>(
+          targetNodeId,
+          "computer.action",
+          params,
+          { timeoutMs: 20_000 },
+        );
+        const parsed = DesktopCuaActionResultSchema.parse(raw);
+        return { nodeId: targetNodeId, ...parsed };
+      },
+      (args) => ({
+        summary: `Desktop CUA focus window "${String(args.windowId ?? "")}"`,
+        commandPreview: `nous_computer_focus(windowId=${String(args.windowId ?? "")})`,
+        matchedSnippet: `focus:${String(args.windowId ?? "")}`,
+      }),
+      {
+        resolveLevel: (args, ctx) => resolveDesktopCuaLevel(args, ctx, "write"),
+      },
+    );
+
+    // 11. L1 / per-app L2: Move and/or resize a desktop window
+    this.tools.registerTool(
+      {
+        name: "nous_computer_move_resize",
+        description: "Move and/or resize a desktop window to the specified logical bounds.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            windowId: { type: "string", description: "Target windowId" },
+            bounds: {
+              type: "object",
+              properties: {
+                x: { type: "number" },
+                y: { type: "number" },
+                width: { type: "number", minimum: 0 },
+                height: { type: "number", minimum: 0 },
+              },
+              required: ["x", "y", "width", "height"],
+            },
+          },
+          required: ["windowId", "bounds"],
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        if (!args.bounds || typeof args.bounds !== "object" || Array.isArray(args.bounds)) {
+          throw new Error("INVALID_ARGUMENT: `bounds` must be an object with { x, y, width, height }");
+        }
+        const params = DesktopCuaActionParamsSchema.parse({
+          windowId: args.windowId,
+          action: "move_resize",
+          bounds: args.bounds,
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaActionResult>(
+          targetNodeId,
+          "computer.action",
+          params,
+          { timeoutMs: 20_000 },
+        );
+        const parsed = DesktopCuaActionResultSchema.parse(raw);
+        return { nodeId: targetNodeId, ...parsed };
+      },
+      (args) => ({
+        summary: `Desktop CUA move_resize window "${String(args.windowId ?? "")}"`,
+        commandPreview: `nous_computer_move_resize(windowId=${String(args.windowId ?? "")}, bounds=${JSON.stringify(args.bounds ?? {})})`,
+        matchedSnippet: `move_resize:${String(args.windowId ?? "")}`,
+      }),
+      {
+        resolveLevel: (args, ctx) =>
+          resolveDesktopCuaLevel(args, ctx, "write", {
+            validateArgs: () => {
+              if (!args.bounds || typeof args.bounds !== "object" || Array.isArray(args.bounds)) {
+                throw new Error(
+                  "INVALID_ARGUMENT: `bounds` must be an object with { x, y, width, height }",
+                );
+              }
+            },
+          }),
+      },
+    );
   }
 
   // ---------- Parent-Child Async Wakeup & Coalescing ----------
@@ -5993,7 +9052,9 @@ export class HubServer {
 
       // [BE-P0-3] Worktree-bound coordinator sessions transition checkpointing -> idle on `checkpoint`
       if (evt.kind === "checkpoint") {
-        this.flushQueuedChildReportsIfIdle(evt.sessionId);
+        if (!this.handleSessionBecameIdleForTakeovers(evt.sessionId)) {
+          this.flushQueuedChildReportsIfIdle(evt.sessionId);
+        }
         return;
       }
 
@@ -6001,13 +9062,26 @@ export class HubServer {
       if (evt.kind === "job_state") {
         const payload = evt.payload as { reason?: string; state?: string };
         if (payload.reason === "checkpoint_failed_unlocked") {
-          this.flushQueuedChildReportsIfIdle(evt.sessionId);
+          if (!this.handleSessionBecameIdleForTakeovers(evt.sessionId)) {
+            this.flushQueuedChildReportsIfIdle(evt.sessionId);
+          }
         }
         return;
       }
 
       if (evt.kind === "session_rolled_over") {
         this.cleanupDeletedSessionMemory(evt.sessionId);
+        return;
+      }
+
+      if (evt.kind === "cancelled") {
+        this.reclaimSessionBrowserLeases(evt.sessionId);
+        if (this.cleanupSessionTakeoverRuntimeState(evt.sessionId, { unpauseOnNode: false })) {
+          this.broadcastBrowserTakeoversUpdated("cancelled", undefined, {
+            reason: "session_cancelled",
+            sessionId: evt.sessionId,
+          });
+        }
         return;
       }
 
@@ -6053,7 +9127,13 @@ export class HubServer {
           }
         }
 
-        // 3. Parent-child async wakeup + drain any child reports queued while this session was running
+        // 3. Browser Takeover async handoff: flush any takeover resolved while turn was finishing,
+        //    otherwise transition session cleanly into existing `paused` status if takeover is open.
+        if (this.handleSessionBecameIdleForTakeovers(evt.sessionId)) {
+          return;
+        }
+
+        // 4. Parent-child async wakeup + drain any child reports queued while this session was running
         this.handleChildSessionTerminalEvent(evt.sessionId, "succeeded", finalText);
         this.flushQueuedChildReportsIfIdle(evt.sessionId);
         return;
@@ -6363,7 +9443,11 @@ export class HubServer {
 
   // ---------- WS Node Protocol ----------
 
-  private handleNodeSocket(ws: WebSocket, upgradeAuthHeader?: string): void {
+  private handleNodeSocket(
+    ws: WebSocket,
+    upgradeAuthHeader?: string,
+    transportInfo: NodeTransportSecurityInfo = { isSecureTransport: false },
+  ): void {
     const nonce = createChallengeNonce();
     let authedNodeId: string | null = null;
     const upgradeBearer = extractBearerToken(upgradeAuthHeader);
@@ -6415,8 +9499,18 @@ export class HubServer {
         this.pendingRpcs.delete(msg.id);
         clearTimeout(pending.timer);
         if (msg.error) {
-          const e = msg.error as { message?: string };
-          pending.reject(new Error(e.message ?? "Remote node RPC error"));
+          const e = msg.error as {
+            code?: number;
+            message?: string;
+            data?: Record<string, unknown>;
+          };
+          pending.reject(
+            new NodeRpcError(
+              e.message ?? "Remote node RPC error",
+              typeof e.code === "number" ? e.code : undefined,
+              e.data && typeof e.data === "object" && !Array.isArray(e.data) ? e.data : undefined,
+            ),
+          );
         } else {
           pending.resolve(msg.result);
         }
@@ -6490,6 +9584,8 @@ export class HubServer {
         this.nodes.set(authedNodeId, {
           nodeId: authedNodeId,
           ws,
+          ...(transportInfo.remoteAddress ? { remoteAddress: transportInfo.remoteAddress } : {}),
+          isSecureTransport: transportInfo.isSecureTransport,
           controlQueue: [],
           normalQueue: [],
           streamQueue: [],
@@ -6525,6 +9621,9 @@ export class HubServer {
             { priority: "control", timeoutMs: 10_000 },
           ).catch(() => undefined);
         }
+
+        // Part B4: Bidirectional reconcile of active browser tab leases reported by reconnecting node
+        this.reconcileNodeBrowserLeases(authedNodeId, reg.data.activeBrowserLeases);
 
         // [PR-A-P2] Revive recently dead-lettered control-lane effects (<=315s, covering NodeAgent 310s approval timeout)
         this.orchestrator.reviveRecentDeadControlEffects(
@@ -6569,6 +9668,17 @@ export class HubServer {
           }
           break;
         }
+        case "node.capabilities_update": {
+          const parsed = NodeCapabilitiesUpdateParamsSchema.safeParse(frame.params);
+          if (parsed.success) {
+            this.applyNodeCapabilitiesUpdate(
+              authedNodeId,
+              parsed.data.capabilities,
+              parsed.data.timestamp,
+            );
+          }
+          break;
+        }
         case "session.event": {
           const push = SessionEventPushSchema.safeParse(frame.params);
           if (push.success) {
@@ -6605,33 +9715,109 @@ export class HubServer {
           break;
         }
         case "browser.stream_frame": {
-          const parsed = BrowserStreamFrameSchema.safeParse(frame.params);
+          const parsedFrame = unwrapStreamFramePayload(frame.params);
+          if (parsedFrame) {
+            this.deliverToBrowserViewers(
+              authedNodeId,
+              parsedFrame.profileId,
+              parsedFrame.viewerId,
+              parsedFrame,
+            );
+          }
+          break;
+        }
+        case "browser.stream_event": {
+          const parsed = BrowserStreamEventRpcSchema.safeParse(frame.params);
           if (parsed.success) {
-            const key = `${authedNodeId}::${parsed.data.profileId}`;
-            const clients = this.browserClients.get(key);
-            if (clients && clients.size > 0) {
-              const rawStr = JSON.stringify(parsed.data);
-              for (const clientWs of clients) {
-                if (clientWs.readyState === clientWs.OPEN) {
-                  clientWs.send(rawStr);
+            const { profileId, event } = parsed.data;
+            const targetViewerId = parsed.data.viewerId ?? event.viewerId;
+            if (event.type === "stream_ready") {
+              // Hub emits the single enriched stream_ready after browser.stream_start resolves
+              break;
+            }
+            if (event.type === "status") {
+              const pausedBotCount = this.countFrozenSiblingBots(authedNodeId, profileId);
+              if (targetViewerId) {
+                const viewer = this.browserViewers.get(targetViewerId);
+                if (
+                  viewer &&
+                  viewer.nodeId === authedNodeId &&
+                  viewer.profileId === profileId &&
+                  viewer.ws.readyState === viewer.ws.OPEN
+                ) {
+                  viewer.ws.send(
+                    JSON.stringify({
+                      ...event,
+                      profileId,
+                      viewerId: targetViewerId,
+                      mode: viewer.mode,
+                      interactiveLockedByOther: this.isInteractiveLockedByOther(
+                        authedNodeId,
+                        profileId,
+                        targetViewerId,
+                      ),
+                      pausedBotCount,
+                    }),
+                  );
+                }
+              } else {
+                const viewerIds = this.browserViewersByProfile.get(`${authedNodeId}::${profileId}`);
+                if (viewerIds) {
+                  for (const vid of viewerIds) {
+                    const viewer = this.browserViewers.get(vid);
+                    if (viewer && viewer.ws.readyState === viewer.ws.OPEN) {
+                      viewer.ws.send(
+                        JSON.stringify({
+                          ...event,
+                          profileId,
+                          viewerId: vid,
+                          mode: viewer.mode,
+                          interactiveLockedByOther: this.isInteractiveLockedByOther(
+                            authedNodeId,
+                            profileId,
+                            vid,
+                          ),
+                          pausedBotCount,
+                        }),
+                      );
+                    }
+                  }
                 }
               }
+              break;
             }
+            if (event.type === "tabs") {
+              const enrichedTabs = event.tabs.map((tab) => ({
+                ...tab,
+                paused: Boolean(tab.paused || (tab.leaseId && this.pausedLeases.has(tab.leaseId))),
+              }));
+              this.deliverToBrowserViewers(authedNodeId, profileId, targetViewerId, {
+                ...event,
+                profileId,
+                ...(targetViewerId ? { viewerId: targetViewerId } : {}),
+                tabs: enrichedTabs,
+              });
+              break;
+            }
+            this.deliverToBrowserViewers(authedNodeId, profileId, targetViewerId, {
+              ...event,
+              profileId: event.profileId ?? profileId,
+              ...(targetViewerId ? { viewerId: targetViewerId } : {}),
+            });
           }
           break;
         }
         case "browser.stream_closed": {
-          const profileId = (frame.params as { profileId?: string } | undefined)?.profileId;
-          if (profileId) {
-            const key = `${authedNodeId}::${profileId}`;
-            const clients = this.browserClients.get(key);
-            if (clients) {
-              for (const clientWs of clients) {
-                if (clientWs.readyState === clientWs.OPEN) {
-                  clientWs.send(JSON.stringify({ type: "stream_closed", profileId }));
-                }
-              }
-            }
+          const p = frame.params as
+            | { profileId?: string; viewerId?: string; reason?: string }
+            | undefined;
+          if (p?.profileId) {
+            this.deliverToBrowserViewers(authedNodeId, p.profileId, p.viewerId, {
+              type: "stream_closed",
+              profileId: p.profileId,
+              ...(p.viewerId ? { viewerId: p.viewerId } : {}),
+              ...(p.reason ? { reason: p.reason } : {}),
+            });
           }
           break;
         }
@@ -6678,6 +9864,7 @@ export class HubServer {
         this.orchestrator.markNodeOffline(authedNodeId);
         this.broadcastNodeStatus(authedNodeId, "offline");
         this.rejectPendingRpcsForNode(authedNodeId, `Node ${authedNodeId} disconnected`);
+        this.closeBrowserViewersForNode(authedNodeId, "node_disconnected");
       }
     });
   }
@@ -6724,94 +9911,260 @@ export class HubServer {
   }
 
   /**
-   * Pure pass-through Browser Takeover WS proxy (`/ws/browser/:nodeId/:profileId`):
-   * - STRICTLY NEVER fabricates synthetic `ack`!
-   * - Only forwards `{ type: "ack", seq }` received from the Web `<canvas>` after painting.
-   * - Relays mouse/keyboard/touch and Chinese IME `insert_text` straight to the target NodeAgent.
+   * Multi-viewer pass-through Browser Takeover WS proxy (`/ws/browser/:nodeId/:profileId`):
+   * - Assigns an independent `viewerId` per client (cap 8/profile) so each client owns its own
+   *   end-to-end real-`ack` stream without cross-viewer ack starvation.
+   * - STRICTLY NEVER fabricates synthetic `ack`! Only forwards `{ type: "ack", seq }` received
+   *   from the Web `<canvas>` after `drawImage()` completes.
+   * - Enforces `spectate` read-only input guard (`READ_ONLY_SPECTATE`), runtime `set_mode`
+   *   upgrades, exclusive `interactiveProfileLocks`, ordered `browser.stream_input` delivery
+   *   (zero logging of `insert_text` payloads), and disconnect-during-`stream_start` cleanup.
    */
   private async handleBrowserProxySocket(
     ws: WebSocket,
     nodeId: string,
     profileId: string,
-    maxFps: number,
+    opts: {
+      maxFps: number;
+      mode: BrowserStreamMode;
+      leaseId?: string;
+      takeoverId?: string;
+    },
   ): Promise<void> {
     if (!this.isNodeConnected(nodeId)) {
-      ws.send(JSON.stringify({ type: "error", message: `Node ${nodeId} is offline` }));
+      ws.send(
+        JSON.stringify({
+          type: "error",
+          profileId,
+          code: "NODE_OFFLINE",
+          message: `Node ${nodeId} is offline`,
+        }),
+      );
       ws.close(4004, "Node offline");
       return;
     }
 
     const key = `${nodeId}::${profileId}`;
-    let clients = this.browserClients.get(key);
-    const isFirst = !clients || clients.size === 0;
-    if (!clients) {
-      clients = new Set<WebSocket>();
-      this.browserClients.set(key, clients);
+    let profileViewers = this.browserViewersByProfile.get(key);
+    if (profileViewers && profileViewers.size >= MAX_BROWSER_VIEWERS_PER_PROFILE) {
+      ws.send(
+        JSON.stringify({
+          type: "error",
+          profileId,
+          code: "TOO_MANY_VIEWERS",
+          message: `Maximum concurrent browser viewers (${MAX_BROWSER_VIEWERS_PER_PROFILE}) reached for profile "${profileId}"`,
+        }),
+      );
+      ws.close(1013, "Too many viewers");
+      return;
     }
-    clients.add(ws);
+
+    const viewerId = `vw_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const viewer: BrowserViewerEntry = {
+      viewerId,
+      ws,
+      nodeId,
+      profileId,
+      mode: opts.mode,
+      ...(opts.leaseId ? { leaseId: opts.leaseId } : {}),
+      ...(opts.takeoverId ? { takeoverId: opts.takeoverId } : {}),
+      maxFps: opts.maxFps,
+      connectedAt: Date.now(),
+    };
+
+    if (!profileViewers) {
+      profileViewers = new Set<string>();
+      this.browserViewersByProfile.set(key, profileViewers);
+    }
+    profileViewers.add(viewerId);
+    this.browserViewers.set(viewerId, viewer);
+
+    if (viewer.mode === "interactive") {
+      this.acquireInteractiveProfileLock({
+        viewerId,
+        nodeId,
+        profileId,
+        ...(viewer.leaseId ? { leaseId: viewer.leaseId } : {}),
+        ...(viewer.takeoverId ? { takeoverId: viewer.takeoverId } : {}),
+      });
+    }
+
+    let closed = false;
+    let streamStarted = false;
+    let streamStopSent = false;
+
+    const stopNodeStreamOnce = () => {
+      if (streamStopSent) return;
+      streamStopSent = true;
+      if (this.isNodeConnected(nodeId)) {
+        void this.callNodeRpc(
+          nodeId,
+          "browser.stream_stop",
+          { profileId, viewerId },
+          { priority: "control", timeoutMs: 5000 },
+        ).catch(() => undefined);
+      }
+    };
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      this.browserViewers.delete(viewerId);
+      const set = this.browserViewersByProfile.get(key);
+      if (set) {
+        set.delete(viewerId);
+        if (set.size === 0) {
+          this.browserViewersByProfile.delete(key);
+        }
+      }
+      this.releaseInteractiveProfileLockByViewer(viewerId, nodeId, profileId);
+      if (streamStarted) {
+        stopNodeStreamOnce();
+      }
+    };
 
     ws.on("message", (raw) => {
-      let msg: Record<string, unknown>;
+      let rawJson: unknown;
       try {
-        msg = JSON.parse(raw.toString("utf-8")) as Record<string, unknown>;
+        rawJson = JSON.parse(raw.toString("utf-8"));
       } catch {
         return;
       }
 
-      if (msg.type === "ack" && typeof msg.seq === "number") {
-        // Real end-to-end ack from Web <canvas> -> Hub -> NodeAgent -> agent-browser
-        this.sendNodeNotification(nodeId, "browser.stream_ack", { profileId, seq: msg.seq }, "control");
+      const parsed = BrowserStreamClientControlSchema.safeParse(rawJson);
+      if (!parsed.success) {
         return;
       }
 
-      const inputParsed = BrowserInputEventSchema.safeParse(msg);
-      if (inputParsed.success) {
-        void this.callNodeRpc(
+      const msg = parsed.data;
+      if (msg.type === "ack") {
+        // Real end-to-end ack from Web <canvas> -> Hub -> NodeAgent -> agent-browser (NEVER fabricated)
+        this.sendNodeNotification(
           nodeId,
-          "browser.stream_input",
-          { profileId, event: inputParsed.data },
-          { priority: "control", timeoutMs: 10_000 },
-        ).catch(() => undefined);
+          "browser.stream_ack",
+          { profileId, viewerId, seq: msg.seq },
+          "control",
+        );
+        return;
       }
-    });
 
-    const cleanup = () => {
-      const set = this.browserClients.get(key);
-      if (!set) return;
-      set.delete(ws);
-      if (set.size === 0) {
-        this.browserClients.delete(key);
-        if (this.isNodeConnected(nodeId)) {
-          void this.callNodeRpc(nodeId, "browser.stream_stop", { profileId }, { priority: "control", timeoutMs: 5000 }).catch(
-            () => undefined,
+      if (msg.type === "set_mode") {
+        viewer.mode = msg.mode;
+        if (msg.leaseId !== undefined) viewer.leaseId = msg.leaseId;
+        if (msg.takeoverId !== undefined) viewer.takeoverId = msg.takeoverId;
+        if (viewer.mode === "interactive") {
+          this.acquireInteractiveProfileLock({
+            viewerId,
+            nodeId,
+            profileId,
+            ...(viewer.leaseId ? { leaseId: viewer.leaseId } : {}),
+            ...(viewer.takeoverId ? { takeoverId: viewer.takeoverId } : {}),
+          });
+        } else {
+          this.releaseInteractiveProfileLockByViewer(viewerId, nodeId, profileId);
+        }
+        if (ws.readyState === ws.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: "status",
+              profileId,
+              viewerId,
+              connected: true,
+              screencasting: streamStarted,
+              mode: viewer.mode,
+              interactiveLockedByOther: this.isInteractiveLockedByOther(nodeId, profileId, viewerId),
+              pausedBotCount: this.countFrozenSiblingBots(nodeId, profileId),
+            }),
           );
         }
+        return;
       }
-    };
+
+      // Input event (`input_mouse`, `input_keyboard`, `input_touch`, `insert_text`)
+      if (viewer.mode === "spectate") {
+        if (ws.readyState === ws.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: "error",
+              profileId,
+              viewerId,
+              code: "READ_ONLY_SPECTATE",
+              message: "Stream is in read-only spectate mode",
+            }),
+          );
+        }
+        return;
+      }
+
+      const activeLock = this.getActiveInteractiveProfileLock(nodeId, profileId);
+      if (activeLock && activeLock.viewerId === viewerId) {
+        activeLock.lastActiveAt = Date.now();
+      } else {
+        this.acquireInteractiveProfileLock({
+          viewerId,
+          nodeId,
+          profileId,
+          ...(viewer.leaseId ? { leaseId: viewer.leaseId } : {}),
+          ...(viewer.takeoverId ? { takeoverId: viewer.takeoverId } : {}),
+        });
+      }
+
+      // Forward input ordered on control lane — NEVER log `insert_text` or input payload!
+      this.sendNodeNotification(
+        nodeId,
+        "browser.stream_input",
+        { profileId, viewerId, event: msg },
+        "control",
+      );
+    });
 
     ws.on("close", cleanup);
     ws.on("error", cleanup);
 
-    if (isFirst) {
-      try {
-        const started = await this.callNodeRpc<{ profileId: string; streamPort: number }>(
-          nodeId,
-          "browser.stream_start",
-          { profileId, maxFps },
-          { priority: "control", timeoutMs: 25_000 },
-        );
-        if (ws.readyState === ws.OPEN) {
-          ws.send(JSON.stringify({ type: "stream_ready", ...started }));
-        }
-      } catch (err) {
-        if (ws.readyState === ws.OPEN) {
-          ws.send(JSON.stringify({ type: "error", message: err instanceof Error ? err.message : String(err) }));
-          ws.close(1011, "Stream start failed");
-        }
-        cleanup();
+    try {
+      const started = await this.callNodeRpc<{
+        profileId?: string;
+        viewerId?: string;
+        streamPort?: number;
+        maxFps?: number;
+      }>(
+        nodeId,
+        "browser.stream_start",
+        { profileId, viewerId, maxFps: opts.maxFps },
+        { priority: "control", timeoutMs: 25_000 },
+      );
+      streamStarted = true;
+      if (closed || ws.readyState !== ws.OPEN) {
+        // Client disconnected while browser.stream_start was in flight -> immediately stop orphaned stream
+        stopNodeStreamOnce();
+        return;
       }
-    } else if (ws.readyState === ws.OPEN) {
-      ws.send(JSON.stringify({ type: "stream_ready", profileId }));
+      const nodeRec = this.orchestrator.getNode(nodeId);
+      ws.send(
+        JSON.stringify({
+          type: "stream_ready",
+          profileId: started?.profileId ?? profileId,
+          viewerId,
+          ...(typeof started?.streamPort === "number" ? { streamPort: started.streamPort } : {}),
+          mode: viewer.mode,
+          ...(nodeRec?.platform ? { nodePlatform: nodeRec.platform } : {}),
+          pausedBotCount: this.countFrozenSiblingBots(nodeId, profileId),
+        }),
+      );
+    } catch (err) {
+      if (!closed && ws.readyState === ws.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: "error",
+            profileId,
+            viewerId,
+            code: "STREAM_START_FAILED",
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        );
+        ws.close(1011, "Stream start failed");
+      }
+      cleanup();
     }
   }
 
@@ -7740,6 +11093,15 @@ export class HubServer {
         if (!session) {
           return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
         }
+        if (parsed.archived === true && session.archived) {
+          this.reclaimSessionBrowserLeases(sessionId);
+          if (this.cleanupSessionTakeoverRuntimeState(sessionId, { unpauseOnNode: false })) {
+            this.broadcastBrowserTakeoversUpdated("superseded", undefined, {
+              reason: "session_archived",
+              sessionId,
+            });
+          }
+        }
         if (parsed.workstreamId !== undefined && existing.workstreamId !== session.workstreamId) {
           if (existing.workstreamId) {
             this.broadcastWorkstreamUpdate(existing.workstreamId, "sessions_bound", {
@@ -7772,6 +11134,7 @@ export class HubServer {
       const sessionId = c.req.param("id");
       const existing = this.orchestrator.getSession(sessionId);
       const pendingApprovalsBefore = this.orchestrator.listPendingApprovals(200);
+      const pendingTakeoversBefore = this.orchestrator.listPendingBrowserTakeovers();
       const active = this.orchestrator.getActiveRun(sessionId);
       const cancelNodeId = active?.nodeId ?? existing?.nodeId;
       if (cancelNodeId && this.isNodeConnected(cancelNodeId)) {
@@ -7795,6 +11158,9 @@ export class HubServer {
       const cancelledApprovals = pendingApprovalsBefore
         .filter((a) => deletedSet.has(a.sessionId))
         .map((a) => a.approvalId);
+      const deletedTakeovers = pendingTakeoversBefore
+        .filter((t) => deletedSet.has(t.sessionId))
+        .map((t) => t.id);
       for (const deletedId of res.deletedSessionIds) {
         this.cleanupDeletedSessionMemory(deletedId);
       }
@@ -7826,6 +11192,13 @@ export class HubServer {
             },
             createdAt: now,
           },
+        });
+      }
+      if (deletedTakeovers.length > 0) {
+        this.broadcastBrowserTakeoversUpdated("deleted", undefined, {
+          reason: "session_deleted",
+          sessionId,
+          deletedTakeoverIds: deletedTakeovers,
         });
       }
       if (existing?.workstreamId) {
@@ -7963,7 +11336,26 @@ export class HubServer {
     app.post("/api/v1/sessions/:id/cancel", async (c) => {
       const sessionId = c.req.param("id");
       const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
+      const pendingTakeoversBefore = this.orchestrator.listPendingBrowserTakeovers();
       const res = this.orchestrator.cancelSessionTree(sessionId, body.reason);
+      const cancelledSet = new Set(res.cancelledSessionIds);
+      const cancelledTakeovers = pendingTakeoversBefore
+        .filter((t) => cancelledSet.has(t.sessionId))
+        .map((t) => t.id);
+      let runtimeChanged = cancelledTakeovers.length > 0;
+      for (const cancelledId of res.cancelledSessionIds) {
+        this.reclaimSessionBrowserLeases(cancelledId);
+        if (this.cleanupSessionTakeoverRuntimeState(cancelledId, { unpauseOnNode: false })) {
+          runtimeChanged = true;
+        }
+      }
+      if (runtimeChanged) {
+        this.broadcastBrowserTakeoversUpdated("cancelled", undefined, {
+          reason: "session_cancel",
+          sessionIds: res.cancelledSessionIds,
+          cancelledTakeoverIds: cancelledTakeovers,
+        });
+      }
       this.wakeAffectedBatchParents(res.affectedBatchParents);
       return c.json(res);
     });
@@ -8032,6 +11424,12 @@ export class HubServer {
               ...p,
               continuityBrief: redactSecrets(String(p.continuityBrief)),
             },
+          };
+        }
+        if (ev.kind === "browser_takeover_req") {
+          return {
+            ...ev,
+            payload: this.enrichTakeoverEventPayload(ev.payload),
           };
         }
         return ev;
@@ -8228,23 +11626,28 @@ export class HubServer {
       }
     });
 
-    // Unified "Needs You" Inbox (L2 approvals + knowledge drafts + offline nodes + non-dismissed failed jobs)
+    // Unified "Needs You" Inbox (L2 approvals + knowledge drafts + browser takeovers + offline nodes + non-dismissed failed jobs)
     const buildInboxPayload = () => {
       const pendingApprovals = this.orchestrator.listPendingApprovals(100);
       const pendingDrafts = this.orchestrator
         .listSkillDrafts("proposed")
         .map((d) => this.enrichDraftWithSourceBot(d));
+      const pendingTakeovers = this.orchestrator
+        .listPendingBrowserTakeovers()
+        .map((t) => this.enrichBrowserTakeover(t));
       const offlineNodes = this.orchestrator.listOfflineNodesForInbox();
       const failedJobs = this.orchestrator.listActiveFailedJobs(200);
       return {
         generatedAt: Date.now(),
         pendingApprovals,
         pendingDrafts,
+        pendingTakeovers,
         offlineNodes,
         failedJobs,
         totalCount:
           pendingApprovals.length +
           pendingDrafts.length +
+          pendingTakeovers.length +
           offlineNodes.length +
           failedJobs.length,
       };
@@ -8782,56 +12185,189 @@ export class HubServer {
     app.post("/api/v1/sessions/:id/rollback", async (c) => {
       try {
         const sessionId = c.req.param("id");
-        const sess = this.orchestrator.getSession(sessionId);
-        if (!sess) return c.json({ error: "SESSION_NOT_FOUND" }, 404);
-        const body = (await c.req.json()) as {
-          targetTurnIndex: number;
-          refName?: string;
-          worktreePath?: string;
-          supportsNativeRollback?: boolean;
-        };
-        if (!Number.isInteger(body.targetTurnIndex) || body.targetTurnIndex < 0) {
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
           return c.json(
-            { error: "INVALID_ROLLBACK_TARGET", message: "targetTurnIndex must be an integer >= 0" },
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
             400,
           );
         }
-        const refName =
-          body.refName?.trim() || (body.targetTurnIndex === 0 ? "HEAD" : "");
-        if (!refName) {
-          return c.json({ error: "MISSING_REF_NAME", message: "refName is required when targetTurnIndex > 0" }, 400);
+        const parsed = RollbackSessionRequestSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
         }
-        const worktreePath = body.worktreePath?.trim() || sess.worktreePath || "";
+        const body = parsed.data;
+
+        // Pre-validate session & targetTurn BEFORE any external disk or Node RPC mutation
+        const sess = this.orchestrator.assertCanRollback(sessionId, body.targetTurnIndex);
+        const pendingApprovalsBefore = this.orchestrator
+          .listPendingApprovals(200)
+          .filter((a) => a.sessionId === sessionId);
+        const pendingTakeoversBefore = this.orchestrator.listPendingBrowserTakeovers({ sessionId });
+
+        const worktreePath = (body.worktreePath ?? sess.worktreePath ?? "").trim();
+        const chatOnly = body.chatOnly === true;
+
+        let restored: RollbackRestoreSummary;
+        let appliedRefName: string | undefined;
+
         if (!worktreePath) {
-          return c.json({ error: "MISSING_WORKTREE_PATH", message: "worktreePath is required for rollback" }, 400);
+          // Case 1: Non-worktree session
+          if (!chatOnly && body.refName && body.refName !== "HEAD") {
+            return c.json(
+              {
+                error: "MISSING_WORKTREE_PATH",
+                message:
+                  "worktreePath is required when restoring an explicit Git checkpoint ref (or pass chatOnly: true to roll back conversation only)",
+              },
+              400,
+            );
+          }
+          restored = { skipped: true, reason: "no_worktree", restoredFiles: 0 };
+          appliedRefName = undefined;
+        } else if (chatOnly) {
+          // Case 2: Worktree session with explicit chatOnly rollback
+          restored = { skipped: true, reason: "chat_only", restoredFiles: 0 };
+          appliedRefName = undefined;
+        } else {
+          // Case 3: Worktree session restoring workspace + conversation
+          const node = this.orchestrator.getNode(sess.nodeId);
+          if (node) {
+            if (
+              !isPathPlatformCompatible(node.platform, worktreePath) ||
+              (node.allowedRoots.length > 0 &&
+                !isUnderRemoteRoot(node.platform, worktreePath, node.allowedRoots))
+            ) {
+              return c.json(
+                {
+                  error: "PATH_OUTSIDE_ALLOWED_ROOTS",
+                  message: `Worktree path "${worktreePath}" is outside allowedRoots for node "${node.id}".`,
+                },
+                400,
+              );
+            }
+          }
+
+          let effectiveRefName: string | undefined;
+          if (body.refName) {
+            effectiveRefName = assertSafeGitRef(body.refName, "refName");
+          } else if (body.targetTurnIndex === 0) {
+            effectiveRefName = "HEAD";
+          } else {
+            const cp = this.orchestrator.getLatestCheckpointForTurn(sessionId, body.targetTurnIndex);
+            effectiveRefName = cp ? assertSafeGitRef(cp.refName, "refName") : undefined;
+          }
+
+          if (!effectiveRefName) {
+            restored = { skipped: true, reason: "no_checkpoint_for_turn", restoredFiles: 0 };
+            appliedRefName = undefined;
+          } else {
+            try {
+              const rpcRes = await this.callNodeRpc<{
+                restoredFiles?: number;
+                removedExtraFiles?: string[];
+                prunedCheckpoints?: number;
+              }>(
+                sess.nodeId,
+                "worktree.restore",
+                {
+                  worktreePath,
+                  refName: effectiveRefName,
+                  sessionId,
+                  pruneAfterTurn: body.targetTurnIndex,
+                },
+                { priority: "control", timeoutMs: 30_000 },
+              );
+              restored = {
+                ...(rpcRes.restoredFiles !== undefined ? { restoredFiles: rpcRes.restoredFiles } : {}),
+                ...(rpcRes.removedExtraFiles !== undefined
+                  ? { removedExtraFiles: rpcRes.removedExtraFiles }
+                  : {}),
+                ...(rpcRes.prunedCheckpoints !== undefined
+                  ? { prunedCheckpoints: rpcRes.prunedCheckpoints }
+                  : {}),
+              };
+              appliedRefName = effectiveRefName;
+            } catch (rpcErr) {
+              const mapped = classifyNodeFsRpcError(rpcErr, { notFoundCode: "INVALID_WORKTREE_PATH" });
+              if (mapped) {
+                const hint =
+                  "You can retry with chatOnly: true to roll back conversation state without restoring workspace files.";
+                const message = mapped.body.message.includes("chatOnly")
+                  ? mapped.body.message
+                  : `${mapped.body.message} (${hint})`;
+                return c.json({ error: mapped.body.error, message }, mapped.status);
+              }
+              throw rpcErr;
+            }
+          }
         }
-        const restored = await this.callNodeRpc<{
-          restoredFiles?: number;
-          removedExtraFiles?: string[];
-          prunedCheckpoints?: number;
-        }>(
-          sess.nodeId,
-          "worktree.restore",
-          {
-            worktreePath,
-            refName,
-            sessionId,
-            pruneAfterTurn: body.targetTurnIndex,
-          },
-          { priority: "control", timeoutMs: 30_000 },
-        );
+
         const prep = this.orchestrator.prepareRollback({
           sessionId,
           targetTurn: body.targetTurnIndex,
           supportsNativeRollback: body.supportsNativeRollback ?? false,
-          refName,
-          restoredFiles: restored.restoredFiles,
-          removedExtraFiles: restored.removedExtraFiles,
+          ...(appliedRefName ? { refName: appliedRefName } : {}),
+          ...(restored.reason ? { restoreSkippedReason: restored.reason } : {}),
+          ...(restored.restoredFiles !== undefined ? { restoredFiles: restored.restoredFiles } : {}),
+          ...(restored.removedExtraFiles !== undefined
+            ? { removedExtraFiles: restored.removedExtraFiles }
+            : {}),
         });
+
+        if (pendingApprovalsBefore.length > 0) {
+          this.broadcastUi({
+            scope: "durable",
+            event: {
+              kind: "approvals_updated",
+              sessionId,
+              payload: {
+                reason: "rollback",
+                sessionId,
+                cancelledApprovals: pendingApprovalsBefore.map((a) => a.approvalId),
+              },
+              createdAt: Date.now(),
+            },
+          });
+        }
+
+        const remainingOpenIds = new Set(
+          this.orchestrator.listPendingBrowserTakeovers({ sessionId }).map((t) => t.id),
+        );
+        const supersededTakeovers = pendingTakeoversBefore.filter((t) => !remainingOpenIds.has(t.id));
+        const runtimeChanged = this.cleanupSessionTakeoverRuntimeState(sessionId, {
+          unpauseOnNode: true,
+        });
+        for (const superseded of supersededTakeovers) {
+          this.releaseInteractiveProfileLockForTakeover(superseded);
+          this.unpauseLease(superseded.leaseId, superseded.id, { notifyNode: true });
+        }
+        if (supersededTakeovers.length > 0 || runtimeChanged) {
+          this.broadcastBrowserTakeoversUpdated("superseded", undefined, {
+            reason: "rollback",
+            sessionId,
+            supersededTakeoverIds: supersededTakeovers.map((t) => t.id),
+          });
+        }
+
         return c.json({ ok: true, restored, rollback: prep });
       } catch (err) {
         if (err instanceof GuardrailError) {
-          return c.json({ error: err.code, message: err.message }, 400);
+          const status = err.code === "SESSION_NOT_FOUND" ? 404 : 400;
+          return c.json({ error: err.code, message: err.message }, status);
         }
         throw err;
       }
@@ -9595,6 +13131,21 @@ export class HubServer {
           return c.json({ error: "WORKSTREAM_NOT_FOUND", message: `Unknown workstream: ${id}` }, 404);
         }
 
+        let takeoversChanged = false;
+        for (const archivedSid of archived.archivedSessionIds) {
+          this.reclaimSessionBrowserLeases(archivedSid);
+          if (this.cleanupSessionTakeoverRuntimeState(archivedSid, { unpauseOnNode: false })) {
+            takeoversChanged = true;
+          }
+        }
+        if (takeoversChanged) {
+          this.broadcastBrowserTakeoversUpdated("superseded", undefined, {
+            reason: "workstream_archived",
+            workstreamId: id,
+            sessionIds: archived.archivedSessionIds,
+          });
+        }
+
         this.wakeAffectedBatchParents(archiveAffectedBatchParents);
         this.broadcastWorkstreamUpdate(id, "archived", {
           archivedSessionIds: archived.archivedSessionIds,
@@ -9904,34 +13455,1052 @@ export class HubServer {
       return c.json(res);
     });
 
-    // ---------- Phase 3: Browser Engine (agent-browser) Leases & SSO Probes ----------
+    // ---------- Phase 3 / v0.7.3 Parts B4 & C: Browser Engine Leases, Takeovers, Profiles, Tabs, SSO Probes & Doctor Sync ----------
+
+    app.get("/api/v1/browser/takeovers", (c) => {
+      const rawStatus = c.req.query("status");
+      let statusFilter: "open" | "all" | BrowserTakeoverRecord["status"] = "open";
+      if (rawStatus !== undefined && rawStatus.trim().length > 0) {
+        const parsedStatus = TakeoverStatusFilterQuerySchema.safeParse(rawStatus.trim());
+        if (!parsedStatus.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: `Invalid status query parameter: "${rawStatus}"`,
+            },
+            400,
+          );
+        }
+        statusFilter = parsedStatus.data;
+      }
+      const rawLimit = c.req.query("limit");
+      let limit: number | undefined;
+      if (rawLimit !== undefined && rawLimit.trim().length > 0) {
+        const n = Number(rawLimit);
+        if (!Number.isInteger(n) || n < 1 || n > 1000) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: "limit query parameter must be an integer between 1 and 1000",
+            },
+            400,
+          );
+        }
+        limit = n;
+      }
+      const sessionId = c.req.query("sessionId")?.trim() || undefined;
+      const nodeId = c.req.query("nodeId")?.trim() || undefined;
+      const profileId = c.req.query("profileId")?.trim() || undefined;
+
+      const takeovers = this.orchestrator
+        .listBrowserTakeovers({
+          status: statusFilter,
+          ...(sessionId ? { sessionId } : {}),
+          ...(nodeId ? { nodeId } : {}),
+          ...(profileId ? { profileId } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        })
+        .map((rec) => this.enrichBrowserTakeover(rec));
+
+      return c.json({ takeovers });
+    });
+
+    app.post("/api/v1/browser/takeovers", async (c) => {
+      try {
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = CreateBrowserTakeoverRestBodySchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const body = parsed.data;
+        const sess = this.orchestrator.getSession(body.sessionId);
+        if (!sess) {
+          return c.json(
+            { error: "SESSION_NOT_FOUND", message: `Unknown session: ${body.sessionId}` },
+            404,
+          );
+        }
+
+        const trackedLease = body.leaseId
+          ? this.browserLeases.get(body.leaseId)
+          : this.browserLeases
+              .listBySession(body.sessionId)
+              .find(
+                (l) =>
+                  l.profileId === body.profileId &&
+                  (!body.nodeId || l.nodeId === body.nodeId),
+              );
+        if (trackedLease && trackedLease.sessionId !== body.sessionId) {
+          return c.json(
+            {
+              error: "BROWSER_LEASE_FORBIDDEN",
+              message: `Browser lease "${trackedLease.leaseId}" does not belong to session "${body.sessionId}"`,
+            },
+            403,
+          );
+        }
+
+        const targetNodeId = body.nodeId ?? trackedLease?.nodeId ?? sess.nodeId;
+        const effectiveLeaseId = body.leaseId ?? trackedLease?.leaseId;
+        const rawHint = body.hintUrl ?? trackedLease?.url;
+        const redactedHintUrl = rawHint
+          ? (sanitizeTakeoverUrl(rawHint) ?? redactSecrets(rawHint))
+          : undefined;
+        const safeCheckUrl = body.checkUrl
+          ? (sanitizeTakeoverUrl(body.checkUrl) ?? body.checkUrl)
+          : undefined;
+        const reason = redactSecrets(body.reason?.trim() || "Human initiated browser takeover");
+
+        const takeover = this.orchestrator.createBrowserTakeover({
+          sessionId: body.sessionId,
+          botId: sess.botId,
+          nodeId: targetNodeId,
+          profileId: body.profileId,
+          ...(effectiveLeaseId ? { leaseId: effectiveLeaseId } : {}),
+          ...(body.tabLabel ? { tabLabel: body.tabLabel } : {}),
+          origin: body.origin,
+          reason,
+          ...(redactedHintUrl ? { hintUrl: redactedHintUrl } : {}),
+          ...(safeCheckUrl ? { checkUrl: safeCheckUrl } : {}),
+          ...(body.loginUrlPattern ? { loginUrlPattern: body.loginUrlPattern } : {}),
+        });
+
+        if (effectiveLeaseId) {
+          this.pausedLeases.set(effectiveLeaseId, {
+            takeoverId: takeover.id,
+            sessionId: body.sessionId,
+            nodeId: targetNodeId,
+            profileId: body.profileId,
+            pausedAt: Date.now(),
+          });
+          if (this.isNodeConnected(targetNodeId)) {
+            await this.callNodeRpc(
+              targetNodeId,
+              "browser.pause_lease",
+              { leaseId: effectiveLeaseId, takeoverId: takeover.id },
+              { priority: "control", timeoutMs: 10_000 },
+            ).catch(() => undefined);
+          }
+        }
+
+        if (takeover.origin === "human_interrupt") {
+          const existingLock = this.getActiveInteractiveProfileLock(targetNodeId, body.profileId);
+          this.acquireInteractiveProfileLock({
+            viewerId: existingLock?.viewerId ?? `takeover:${takeover.id}`,
+            nodeId: targetNodeId,
+            profileId: body.profileId,
+            sessionId: body.sessionId,
+            takeoverId: takeover.id,
+            ...(effectiveLeaseId ? { leaseId: effectiveLeaseId } : {}),
+            ...(body.tabLabel ? { tabLabel: body.tabLabel } : {}),
+          });
+        }
+
+        if (safeCheckUrl !== undefined || body.loginUrlPattern !== undefined) {
+          try {
+            this.orchestrator.upsertBrowserProfileMeta(targetNodeId, body.profileId, {
+              ...(safeCheckUrl !== undefined ? { checkUrl: safeCheckUrl } : {}),
+              ...(body.loginUrlPattern !== undefined ? { loginUrlPattern: body.loginUrlPattern } : {}),
+            });
+          } catch {
+            // Non-fatal metadata upsert
+          }
+        }
+
+        this.broadcastBrowserTakeoversUpdated("created", takeover);
+        return c.json({ takeover: this.enrichBrowserTakeover(takeover) }, 201);
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          const status = err.code.endsWith("_NOT_FOUND") ? 404 : 400;
+          return c.json({ error: err.code, message: err.message }, status);
+        }
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/browser/takeovers/:id/claim", (c) => {
+      const id = c.req.param("id");
+      const takeover = this.orchestrator.markBrowserTakeoverInProgress(id);
+      if (!takeover) {
+        return c.json(
+          { error: "TAKEOVER_NOT_FOUND", message: `Unknown browser takeover: ${id}` },
+          404,
+        );
+      }
+      this.broadcastBrowserTakeoversUpdated("claimed", takeover);
+      return c.json({ takeover: this.enrichBrowserTakeover(takeover) });
+    });
+
+    app.post("/api/v1/browser/takeovers/:id/complete", async (c) => {
+      try {
+        const id = c.req.param("id");
+        const rawText = await c.req.text();
+        let rawBody: unknown = {};
+        if (rawText.trim().length > 0) {
+          try {
+            rawBody = JSON.parse(rawText);
+          } catch (parseErr) {
+            return c.json(
+              {
+                error: "INVALID_REQUEST",
+                message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+              },
+              400,
+            );
+          }
+        }
+        const parsed = BrowserTakeoverCompleteInputSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const body = parsed.data;
+        const outcome = await this.completeOrCancelBrowserTakeover({
+          takeoverId: id,
+          decision: "complete",
+          resolvedBy: "owner:web",
+          ...(body.note !== undefined ? { note: body.note } : {}),
+          ...(body.runSsoProbe !== undefined ? { runSsoProbe: body.runSsoProbe } : {}),
+          ...(body.checkUrl !== undefined ? { checkUrl: body.checkUrl } : {}),
+          ...(body.loginUrlPattern !== undefined ? { loginUrlPattern: body.loginUrlPattern } : {}),
+        });
+        return c.json(outcome);
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          const status =
+            err.code === "TAKEOVER_NOT_FOUND"
+              ? 404
+              : err.code === "TAKEOVER_ALREADY_RESOLVED"
+                ? 409
+                : 400;
+          return c.json({ error: err.code, message: err.message }, status);
+        }
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/browser/takeovers/:id/cancel", async (c) => {
+      try {
+        const id = c.req.param("id");
+        const rawText = await c.req.text();
+        let rawBody: unknown = {};
+        if (rawText.trim().length > 0) {
+          try {
+            rawBody = JSON.parse(rawText);
+          } catch (parseErr) {
+            return c.json(
+              {
+                error: "INVALID_REQUEST",
+                message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+              },
+              400,
+            );
+          }
+        }
+        const parsed = BrowserTakeoverCancelInputSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const outcome = await this.completeOrCancelBrowserTakeover({
+          takeoverId: id,
+          decision: "cancel",
+          resolvedBy: "owner:web",
+          ...(parsed.data.reason !== undefined ? { note: parsed.data.reason } : {}),
+        });
+        return c.json(outcome);
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          const status =
+            err.code === "TAKEOVER_NOT_FOUND"
+              ? 404
+              : err.code === "TAKEOVER_ALREADY_RESOLVED"
+                ? 409
+                : 400;
+          return c.json({ error: err.code, message: err.message }, status);
+        }
+        throw err;
+      }
+    });
+
+    app.get("/api/v1/nodes/:nodeId/browser/profiles", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        const includeSizeRaw = c.req.query("includeSize");
+        let includeSize = false;
+        if (includeSizeRaw !== undefined) {
+          const norm = includeSizeRaw.trim().toLowerCase();
+          if (norm === "true" || norm === "1") {
+            includeSize = true;
+          } else if (norm === "false" || norm === "0") {
+            includeSize = false;
+          } else {
+            return c.json(
+              { error: "INVALID_REQUEST", message: "includeSize query param must be true or false" },
+              400,
+            );
+          }
+        }
+        const params = BrowserListProfilesParamsSchema.parse({ includeSize });
+        const res = await this.callNodeRpc<BrowserListProfilesResult>(
+          nodeId,
+          "browser.list_profiles",
+          params,
+          { timeoutMs: 30_000 },
+        );
+        const metas = this.orchestrator.listBrowserProfilesMeta(nodeId);
+        const mergedProfiles = mergeBrowserProfilesWithMeta({
+          profiles: Array.isArray(res?.profiles) ? res.profiles : [],
+          metas,
+          pausedLeases: this.pausedLeases,
+          isStreamActive: (profileId) => this.hasActiveBrowserStream(nodeId, profileId),
+        });
+        return c.json({ profiles: mergedProfiles });
+      } catch (err) {
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.put("/api/v1/nodes/:nodeId/browser/profiles/:profileId/meta", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        const profileId = c.req.param("profileId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = BrowserProfileMetaUpsertSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        if (typeof parsed.data.checkUrl === "string") {
+          assertHttpOrHttpsUrl(parsed.data.checkUrl, "checkUrl");
+        }
+        const meta = this.orchestrator.upsertBrowserProfileMeta(nodeId, profileId, parsed.data);
+        return c.json({ meta });
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          return c.json({ error: err.code, message: err.message }, 400);
+        }
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.get("/api/v1/nodes/:nodeId/browser/profiles/:profileId/tabs", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        const profileId = c.req.param("profileId");
+        const parsed = BrowserListTabsParamsSchema.safeParse({ profileId });
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "profileId"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const res = await this.callNodeRpc<BrowserListTabsResult>(
+          nodeId,
+          "browser.list_tabs",
+          parsed.data,
+          { timeoutMs: 30_000 },
+        );
+        const enrichedTabs = Array.isArray(res?.tabs)
+          ? res.tabs.map((tab) => ({
+              ...tab,
+              paused: Boolean(tab.paused || (tab.leaseId && this.pausedLeases.has(tab.leaseId))),
+            }))
+          : [];
+        return c.json({ ...res, tabs: enrichedTabs });
+      } catch (err) {
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/nodes/:nodeId/browser/tabs/focus", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = BrowserFocusTabParamsSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const res = await this.callNodeRpc(nodeId, "browser.focus_tab", parsed.data, {
+          priority: "control",
+          timeoutMs: 20_000,
+        });
+        return c.json(res);
+      } catch (err) {
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/nodes/:nodeId/browser/tabs/close", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = BrowserCloseTabParamsSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const res = await this.callNodeRpc<{
+          profileId?: string;
+          target?: string;
+          closed?: boolean;
+          releasedLeaseId?: string;
+        }>(nodeId, "browser.close_tab", parsed.data, {
+          priority: "control",
+          timeoutMs: 20_000,
+        });
+        if (typeof res?.releasedLeaseId === "string" && res.releasedLeaseId.trim().length > 0) {
+          this.browserLeases.delete(res.releasedLeaseId);
+          this.pausedLeases.delete(res.releasedLeaseId);
+        }
+        return c.json(res);
+      } catch (err) {
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/nodes/:nodeId/browser/navigate", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = BrowserNavigateParamsSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const body = parsed.data;
+        if (body.action === "open" && body.url) {
+          assertHttpOrHttpsUrl(body.url, "url");
+        }
+        const res = await this.callNodeRpc(nodeId, "browser.navigate", body, {
+          priority: "control",
+          timeoutMs: 30_000,
+        });
+        if (body.leaseId) {
+          this.browserLeases.touch(
+            body.leaseId,
+            body.action === "open" && body.url ? { url: body.url } : undefined,
+          );
+        }
+        return c.json(res);
+      } catch (err) {
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
 
     app.post("/api/v1/nodes/:nodeId/browser/lease", async (c) => {
-      const nodeId = c.req.param("nodeId");
-      const body = BrowserLeaseRequestSchema.parse(await c.req.json());
-      const res = await this.callNodeRpc(nodeId, "browser.acquire", body, { timeoutMs: 45_000 });
-      return c.json(res, 201);
+      try {
+        const nodeId = c.req.param("nodeId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = BrowserLeaseRequestSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const body = parsed.data;
+        const res = await this.callNodeRpc<Record<string, unknown>>(nodeId, "browser.acquire", body, {
+          timeoutMs: 45_000,
+        });
+        const lease = unwrapAcquiredBrowserLease(res);
+        if (lease) {
+          this.browserLeases.register({
+            leaseId: lease.leaseId,
+            nodeId,
+            profileId: lease.profileId ?? body.profileId,
+            sessionId: lease.sessionId ?? body.sessionId,
+            allowedDomains: normalizeBrowserAllowedDomains(body.allowedDomains),
+            ephemeral: body.ephemeral === true,
+            lastUsedAt: lease.lastUsedAt ?? lease.createdAt ?? Date.now(),
+            source: "api",
+            tabIndex: lease.tabIndex,
+            targetId: lease.targetId,
+            url: lease.url ?? body.initialUrl,
+          });
+        }
+        return c.json(res, 201);
+      } catch (err) {
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
     });
 
     app.post("/api/v1/nodes/:nodeId/browser/action", async (c) => {
-      const nodeId = c.req.param("nodeId");
-      const body = BrowserActionParamsSchema.parse(await c.req.json());
-      const res = await this.callNodeRpc(nodeId, "browser.action", body, { timeoutMs: 45_000 });
-      return c.json(res);
+      try {
+        const nodeId = c.req.param("nodeId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = BrowserActionParamsSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const body = parsed.data;
+        const rawRes = await this.callNodeRpc<Record<string, unknown>>(nodeId, "browser.action", body, {
+          timeoutMs: 45_000,
+        });
+        const navigatedUrl =
+          body.action === "open"
+            ? (typeof body.target === "string" ? body.target : typeof body.value === "string" ? body.value : undefined)
+            : undefined;
+        const tracked = this.browserLeases.touch(
+          body.leaseId,
+          navigatedUrl !== undefined ? { url: navigatedUrl } : undefined,
+        );
+        const reqBaseUrl = this.resolveRequestBaseUrl({
+          host: c.req.header("host"),
+          xForwardedProto: c.req.header("x-forwarded-proto"),
+        });
+        const materialized = this.materializeBrowserActionResult(rawRes, {
+          sessionId: tracked?.sessionId,
+          baseUrl: reqBaseUrl,
+        });
+        return c.json(materialized);
+      } catch (err) {
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
     });
 
     app.delete("/api/v1/nodes/:nodeId/browser/lease/:leaseId", async (c) => {
-      const nodeId = c.req.param("nodeId");
-      const leaseId = c.req.param("leaseId");
-      const res = await this.callNodeRpc(nodeId, "browser.release", { leaseId }, { timeoutMs: 15_000 });
-      return c.json(res);
+      try {
+        const nodeId = c.req.param("nodeId");
+        const leaseId = c.req.param("leaseId");
+        this.browserLeases.delete(leaseId);
+        this.pausedLeases.delete(leaseId);
+        const res = await this.callNodeRpc(nodeId, "browser.release", { leaseId }, { timeoutMs: 15_000 });
+        return c.json(res);
+      } catch (err) {
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
     });
 
     app.post("/api/v1/nodes/:nodeId/browser/sso-probe", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = BrowserSsoProbeParamsSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const res = await this.callNodeRpc(nodeId, "browser.sso_probe", parsed.data, { timeoutMs: 45_000 });
+        this.persistSsoProbeMeta(nodeId, parsed.data.profileId, res, {
+          checkUrl: parsed.data.checkUrl,
+          loginUrlPattern: parsed.data.loginUrlPattern,
+        });
+        return c.json(res);
+      } catch (err) {
+        const mapped = classifyBrowserRpcError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    // Owner-only control plane REST API (NEVER registered in ControlledToolGateway / MCP!)
+    app.post("/api/v1/nodes/:nodeId/doctor/sync", async (c) => {
       const nodeId = c.req.param("nodeId");
-      const body = BrowserSsoProbeParamsSchema.parse(await c.req.json());
-      const res = await this.callNodeRpc(nodeId, "browser.sso_probe", body, { timeoutMs: 45_000 });
-      return c.json(res);
+      const rawText = await c.req.text();
+      let rawBody: unknown = {};
+      if (rawText.trim().length > 0) {
+        try {
+          rawBody = JSON.parse(rawText);
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+      }
+      const parsed = NodeDoctorSyncParamsSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: parsed.error.issues
+              .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+              .join("; "),
+          },
+          400,
+        );
+      }
+      if (!this.isNodeConnected(nodeId)) {
+        return c.json(
+          { error: "NODE_OFFLINE", message: `Node "${nodeId}" is offline` },
+          503,
+        );
+      }
+      if (this.doctorSyncInFlight.has(nodeId)) {
+        return c.json(
+          {
+            error: "DOCTOR_SYNC_IN_PROGRESS",
+            message: `Doctor sync is already in progress on node "${nodeId}"`,
+          },
+          409,
+        );
+      }
+
+      this.doctorSyncInFlight.add(nodeId);
+      try {
+        const raw = await this.callNodeRpc<unknown>(nodeId, "node.doctor_sync", parsed.data, {
+          priority: "control",
+          timeoutMs: 150_000,
+        });
+        const extracted = extractDoctorSyncResponse(raw);
+        let latestCaps = extracted.capabilities;
+        if (extracted.capabilities) {
+          const updated = this.applyNodeCapabilitiesUpdate(nodeId, extracted.capabilities);
+          if (updated) {
+            latestCaps = updated.capabilities;
+          }
+        }
+        return c.json({
+          ok: true,
+          report: extracted.report,
+          ...(latestCaps ? { capabilities: latestCaps } : {}),
+        });
+      } catch (err) {
+        if (err instanceof NodeNotConnectedError) {
+          return c.json({ error: "NODE_OFFLINE", message: redactSecrets(err.message) }, 503);
+        }
+        if (err instanceof Error && /\bDOCTOR_SYNC_IN_PROGRESS\b/.test(err.message)) {
+          return c.json({ error: "DOCTOR_SYNC_IN_PROGRESS", message: redactSecrets(err.message) }, 409);
+        }
+        if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+          return c.json({ error: "INVALID_REQUEST", message: redactSecrets(err.message) }, 400);
+        }
+        if (err instanceof Error && BROWSER_TIMEOUT_RE.test(err.message)) {
+          return c.json({ error: "DOCTOR_SYNC_TIMEOUT", message: redactSecrets(err.message) }, 504);
+        }
+        if (err instanceof NodeRpcError) {
+          return c.json({ error: "DOCTOR_SYNC_FAILED", message: redactSecrets(err.message) }, 502);
+        }
+        throw err;
+      } finally {
+        this.doctorSyncInFlight.delete(nodeId);
+      }
+    });
+
+    // ---------- Part D (v0.7.4): Native Desktop CUA REST APIs ----------
+
+    const mapDesktopCuaRestError = (err: unknown, rawSensitiveText?: string) =>
+      classifyDesktopCuaError(err, {
+        isNodeNotConnected: (e) => e instanceof NodeNotConnectedError,
+        asGuardrailError: (e) => (e instanceof GuardrailError ? { code: e.code, message: e.message } : null),
+        rawSensitiveText,
+      });
+
+    app.get("/api/v1/nodes/:nodeId/computer/capabilities", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        const refreshParsed = parseOptionalBooleanQuery(c.req.query("refresh"), "refresh");
+        if (!refreshParsed.ok) {
+          return c.json({ error: "INVALID_REQUEST", message: refreshParsed.message }, 400);
+        }
+        const params = DesktopCuaCapabilitiesParamsSchema.parse({
+          ...(refreshParsed.value !== undefined ? { refresh: refreshParsed.value } : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaCapabilities>(
+          nodeId,
+          "computer.capabilities",
+          params,
+          { timeoutMs: 15_000 },
+        );
+        return c.json(DesktopCuaCapabilitiesSchema.parse(raw));
+      } catch (err) {
+        const mapped = mapDesktopCuaRestError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.get("/api/v1/nodes/:nodeId/computer/apps", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        const includeBgParsed = parseOptionalBooleanQuery(
+          c.req.query("includeBackground"),
+          "includeBackground",
+        );
+        if (!includeBgParsed.ok) {
+          return c.json({ error: "INVALID_REQUEST", message: includeBgParsed.message }, 400);
+        }
+        const params = DesktopCuaAppsParamsSchema.parse({
+          ...(includeBgParsed.value !== undefined
+            ? { includeBackground: includeBgParsed.value }
+            : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaAppsResult>(
+          nodeId,
+          "computer.apps",
+          params,
+          { timeoutMs: 20_000 },
+        );
+        return c.json(DesktopCuaAppsResultSchema.parse(raw));
+      } catch (err) {
+        const mapped = mapDesktopCuaRestError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.get("/api/v1/nodes/:nodeId/computer/windows", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        const includeMinParsed = parseOptionalBooleanQuery(
+          c.req.query("includeMinimized"),
+          "includeMinimized",
+        );
+        if (!includeMinParsed.ok) {
+          return c.json({ error: "INVALID_REQUEST", message: includeMinParsed.message }, 400);
+        }
+        const appIdRaw = c.req.query("appId")?.trim();
+        const params = DesktopCuaWindowsParamsSchema.parse({
+          ...(appIdRaw ? { appId: appIdRaw } : {}),
+          ...(includeMinParsed.value !== undefined
+            ? { includeMinimized: includeMinParsed.value }
+            : {}),
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaWindowsResult>(
+          nodeId,
+          "computer.windows",
+          params,
+          { timeoutMs: 20_000 },
+        );
+        const parsed = DesktopCuaWindowsResultSchema.parse(raw);
+        return c.json({
+          windows: parsed.windows.map((w) => ({
+            ...w,
+            title: redactSecrets(w.title),
+          })),
+        });
+      } catch (err) {
+        const mapped = mapDesktopCuaRestError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/nodes/:nodeId/computer/snapshot", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = DesktopCuaSnapshotParamsSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const raw = await this.callDesktopCuaRpc<DesktopCuaSnapshotResult>(
+          nodeId,
+          "computer.snapshot",
+          parsed.data,
+          { timeoutMs: 30_000 },
+        );
+        return c.json(DesktopCuaSnapshotResultSchema.parse(raw));
+      } catch (err) {
+        const mapped = mapDesktopCuaRestError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/nodes/:nodeId/computer/screenshot", async (c) => {
+      try {
+        const nodeId = c.req.param("nodeId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = DesktopCuaScreenshotParamsSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        const raw = await this.callDesktopCuaRpc<unknown>(
+          nodeId,
+          "computer.screenshot",
+          parsed.data,
+          { timeoutMs: 30_000 },
+        );
+        const reqBaseUrl = this.resolveRequestBaseUrl({
+          host: c.req.header("host"),
+          xForwardedProto: c.req.header("x-forwarded-proto"),
+        });
+        const materialized = this.materializeDesktopCuaScreenshot(raw, {
+          nodeId,
+          baseUrl: reqBaseUrl,
+        });
+        return c.json(materialized);
+      } catch (err) {
+        const mapped = mapDesktopCuaRestError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/nodes/:nodeId/computer/action", async (c) => {
+      let sensitiveText: string | undefined;
+      try {
+        const nodeId = c.req.param("nodeId");
+        let rawBody: unknown;
+        try {
+          rawBody = await c.req.json();
+        } catch (parseErr) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+            },
+            400,
+          );
+        }
+        const parsed = DesktopCuaActionParamsSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          return c.json(
+            {
+              error: "INVALID_REQUEST",
+              message: parsed.error.issues
+                .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+                .join("; "),
+            },
+            400,
+          );
+        }
+        if (
+          (parsed.data.action === "type_text" || parsed.data.action === "set_value") &&
+          typeof parsed.data.text === "string"
+        ) {
+          sensitiveText = parsed.data.text;
+        }
+        const raw = await this.callDesktopCuaRpc<DesktopCuaActionResult>(
+          nodeId,
+          "computer.action",
+          parsed.data,
+          { timeoutMs: 30_000 },
+        );
+        return c.json(DesktopCuaActionResultSchema.parse(raw));
+      } catch (err) {
+        const mapped = mapDesktopCuaRestError(err, sensitiveText);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        if (sensitiveText && err instanceof Error) {
+          throw new Error(scrubRawTextFromErrorMessage(err.message, sensitiveText));
+        }
+        throw err;
+      }
     });
 
     // Optional built Web PWA static serving (for `nous all-in-one` / production Hub)

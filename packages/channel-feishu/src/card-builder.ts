@@ -17,6 +17,26 @@ function mapButtonType(style?: OutboundAction["style"]): "primary" | "danger" | 
   return "default";
 }
 
+function buildButtonBehaviors(act: OutboundAction): Array<Record<string, unknown>> {
+  if (typeof act.url === "string" && act.url.trim().length > 0) {
+    return [
+      {
+        type: "open_url",
+        default_url: act.url.trim(),
+      },
+    ];
+  }
+  return [
+    {
+      type: "callback",
+      value: {
+        actionId: act.id,
+        ...act.payload,
+      },
+    },
+  ];
+}
+
 /**
  * Builds a Feishu Card 2.0 payload with Markdown body and adaptive multi-row action buttons
  * (chunks buttons into rows of 2 so mobile Feishu never truncates labels).
@@ -47,15 +67,7 @@ export function buildFeishuCard20(res: OutboundResponse): FeishuCard20 {
               text: { tag: "plain_text", content: act.label },
               type: mapButtonType(act.style),
               width: "fill",
-              behaviors: [
-                {
-                  type: "callback",
-                  value: {
-                    actionId: act.id,
-                    ...act.payload,
-                  },
-                },
-              ],
+              behaviors: buildButtonBehaviors(act),
             },
           ],
         })),

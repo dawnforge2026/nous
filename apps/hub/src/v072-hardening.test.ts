@@ -3114,4 +3114,385 @@ describe("v0.7.2 HubServer hardening, Plan Bar, Workstream v2, Repo Files & Obse
     expect(escapeContentRes.status).toBe(400);
     expect(((await escapeContentRes.json()) as { error: string }).error).toBe("PATH_OUTSIDE_ALLOWED_ROOTS");
   });
+
+  it("[v0.7.3 Part A] hardens POST /api/v1/sessions/:id/rollback for non-worktree, chatOnly, no_checkpoint_for_turn, checkpointing pre-validation, allowedRoots, RPC errors, and approvals_updated broadcast", async () => {
+    const dir = makeDir("nous-v073-part-a-rollback");
+    const allowedRoot = join(dir, "workspace");
+    const wtPath = join(allowedRoot, "repo-wt");
+    const outsideWt = join(dir, "outside-wt");
+    mkdirSync(wtPath, { recursive: true });
+    mkdirSync(outsideWt, { recursive: true });
+
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      knowledgeDir: join(dir, "knowledge"),
+      outboxPollMs: 15,
+    });
+    const info = await hub.start();
+    cleanups.push(() => hub.stop());
+
+    const headers = {
+      authorization: `Bearer ${hub.apiToken}`,
+      "content-type": "application/json",
+    };
+
+    const ui = await connectUiSocket(info.baseUrl, hub.apiToken);
+
+    let restoreMode: "ok" | "enoent" | "bad_ref" = "ok";
+    const runTurnCalls: Array<Record<string, unknown>> = [];
+    const node = await connectMockNode({
+      wsUrl: info.wsNodeUrl,
+      nodeId: "node-rb-1",
+      allowedRoots: [allowedRoot],
+      onRpc: (method, params) => {
+        if (method === "session.run_turn") {
+          runTurnCalls.push(params);
+          return { accepted: true };
+        }
+        if (method === "worktree.restore") {
+          if (restoreMode === "enoent") {
+            throw new Error("ENOENT: no such file or directory, chdir '/missing/wt'");
+          }
+          if (restoreMode === "bad_ref") {
+            throw new Error("fatal: Not a valid object name refs/agentos/checkpoints/missing/turn/1");
+          }
+          return { restoredFiles: 2, removedExtraFiles: ["extra.tmp"], prunedCheckpoints: 1 };
+        }
+        return { ok: true };
+      },
+    });
+
+    const bot = hub.orchestrator.createBot({
+      name: "rollback-bot",
+      defaultNodeId: "node-rb-1",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-model",
+      homeDir: allowedRoot,
+      permissionPolicy: "L1",
+    });
+
+    const countRestoreCalls = () => node.calls.filter((c) => c.method === "worktree.restore").length;
+
+    // 1. Malformed JSON & invalid schema -> 400 INVALID_REQUEST; unknown session -> 404 SESSION_NOT_FOUND
+    const sessNoWt = hub.orchestrator.createSession({ botId: bot.id });
+    const badJsonRes = await fetch(`${info.baseUrl}/api/v1/sessions/${sessNoWt.id}/rollback`, {
+      method: "POST",
+      headers,
+      body: "{bad-json",
+    });
+    expect(badJsonRes.status).toBe(400);
+    expect(((await badJsonRes.json()) as { error: string }).error).toBe("INVALID_REQUEST");
+
+    const badSchemaRes = await fetch(`${info.baseUrl}/api/v1/sessions/${sessNoWt.id}/rollback`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ targetTurnIndex: -1 }),
+    });
+    expect(badSchemaRes.status).toBe(400);
+    expect(((await badSchemaRes.json()) as { error: string }).error).toBe("INVALID_REQUEST");
+
+    const notFoundRes = await fetch(`${info.baseUrl}/api/v1/sessions/sess_missing_404/rollback`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ targetTurnIndex: 0 }),
+    });
+    expect(notFoundRes.status).toBe(404);
+    expect(((await notFoundRes.json()) as { error: string }).error).toBe("SESSION_NOT_FOUND");
+
+    // 2. Spec §1.3 Case 1: Non-worktree session Turn 1 error -> rollback { targetTurnIndex: 0, refName: "HEAD" }
+    const t1Sub = hub.orchestrator.submitTurn({
+      callerId: "test",
+      requestId: "nw-t1",
+      sessionId: sessNoWt.id,
+      userPrompt: "Turn 1 prompt",
+      cwd: allowedRoot,
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sessNoWt.id,
+      runId: t1Sub.runId,
+      generation: 1,
+      event: { type: "error", code: "NODE_OFFLINE", message: "node disconnected", retryable: true },
+    });
+
+    const c1Res = await fetch(`${info.baseUrl}/api/v1/sessions/${sessNoWt.id}/rollback`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ targetTurnIndex: 0, refName: "HEAD" }),
+    });
+    expect(c1Res.status).toBe(200);
+    const c1Body = (await c1Res.json()) as {
+      ok: boolean;
+      restored: { skipped?: boolean; reason?: string; restoredFiles?: number };
+      rollback: { turnCount: number; generation: number; nativeSessionRef: string | null };
+    };
+    expect(c1Body.ok).toBe(true);
+    expect(c1Body.restored).toEqual({ skipped: true, reason: "no_worktree", restoredFiles: 0 });
+    expect(c1Body.rollback.turnCount).toBe(0);
+    expect(c1Body.rollback.generation).toBe(2);
+    expect(countRestoreCalls()).toBe(0);
+
+    const c1RbEvt = hub.orchestrator
+      .listSessionEvents(sessNoWt.id, { tail: 20 })
+      .find((e) => e.kind === "rollback");
+    expect(c1RbEvt?.payload).toMatchObject({ restoreSkippedReason: "no_worktree" });
+    expect((c1RbEvt?.payload as { refName?: string } | undefined)?.refName).toBeUndefined();
+
+    // 3. Spec §1.3 Case 3: Non-worktree session explicit non-HEAD checkpoint ref -> 400 MISSING_WORKTREE_PATH
+    const c3Res = await fetch(`${info.baseUrl}/api/v1/sessions/${sessNoWt.id}/rollback`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        targetTurnIndex: 0,
+        refName: "refs/agentos/checkpoints/fake/turn/1",
+      }),
+    });
+    expect(c3Res.status).toBe(400);
+    expect(((await c3Res.json()) as { error: string }).error).toBe("MISSING_WORKTREE_PATH");
+
+    // 4. Spec §1.3 Case 2: Non-worktree session Turn 2 error -> rollback { targetTurnIndex: 1 }, then resend triggers cross_provider_handoff
+    const t1Ok = hub.orchestrator.submitTurn({
+      callerId: "test",
+      requestId: "nw-t1-ok",
+      sessionId: sessNoWt.id,
+      userPrompt: "Remember alpha=42",
+      cwd: allowedRoot,
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sessNoWt.id,
+      runId: t1Ok.runId,
+      generation: t1Ok.generation,
+      event: { type: "done", finalText: "Noted alpha=42", nativeSessionRef: "native-ref-1" },
+    });
+    const t2Err = hub.orchestrator.submitTurn({
+      callerId: "test",
+      requestId: "nw-t2-err",
+      sessionId: sessNoWt.id,
+      userPrompt: "Turn 2 fails",
+      cwd: allowedRoot,
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sessNoWt.id,
+      runId: t2Err.runId,
+      generation: t2Err.generation,
+      event: { type: "error", code: "UPSTREAM_500", message: "boom", retryable: true },
+    });
+
+    const c2Res = await fetch(`${info.baseUrl}/api/v1/sessions/${sessNoWt.id}/rollback`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ targetTurnIndex: 1 }),
+    });
+    expect(c2Res.status).toBe(200);
+    const c2Body = (await c2Res.json()) as {
+      ok: boolean;
+      restored: { skipped?: boolean; reason?: string };
+      rollback: { turnCount: number; nativeSessionRef: string | null };
+    };
+    expect(c2Body.restored.reason).toBe("no_worktree");
+    expect(c2Body.rollback.turnCount).toBe(1);
+    expect(c2Body.rollback.nativeSessionRef).toBeNull();
+
+    const prevRunTurnLen = runTurnCalls.length;
+    const resendRes = await fetch(`${info.baseUrl}/api/v1/sessions/${sessNoWt.id}/turns`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ userPrompt: "Retry Turn 2 with handoff", cwd: allowedRoot }),
+    });
+    expect(resendRes.status).toBe(202);
+    await new Promise((r) => setTimeout(r, 80));
+    const handoffDispatch = runTurnCalls
+      .slice(prevRunTurnLen)
+      .find((p) => p.sessionId === sessNoWt.id);
+    expect(handoffDispatch).toBeTruthy();
+    const combinedPrompt = `${String(handoffDispatch?.systemPrompt ?? "")}\n${String(handoffDispatch?.userPrompt ?? "")}`;
+    expect(combinedPrompt).toContain("Remember alpha=42");
+    expect(combinedPrompt).toContain("Noted alpha=42");
+    const handoffEvt = hub.orchestrator
+      .listSessionEvents(sessNoWt.id, { tail: 20 })
+      .find((e) => e.kind === "cross_provider_handoff");
+    expect(handoffEvt).toBeTruthy();
+
+    // 5. Spec §1.3 Case 4: Worktree session with Turn 1 lacking a checkpoint -> graceful downgrade no_checkpoint_for_turn
+    const sessWt = hub.orchestrator.createSession({
+      botId: bot.id,
+      worktreePath: wtPath,
+      branchName: "feat/rb",
+    });
+    const wtT1 = hub.orchestrator.submitTurn({
+      callerId: "test",
+      requestId: "wt-t1",
+      sessionId: sessWt.id,
+      userPrompt: "Read-only turn 1",
+      cwd: wtPath,
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sessWt.id,
+      runId: wtT1.runId,
+      generation: wtT1.generation,
+      event: { type: "done", finalText: "Done without checkpoint" },
+    });
+    // Unlock from checkpointing back to idle without recording a checkpoint event
+    hub.coreDb.db.prepare("UPDATE sessions SET status = 'idle' WHERE id = ?").run(sessWt.id);
+
+    const restoresBeforeC4 = countRestoreCalls();
+    const c4Res = await fetch(`${info.baseUrl}/api/v1/sessions/${sessWt.id}/rollback`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ targetTurnIndex: 1 }),
+    });
+    expect(c4Res.status).toBe(200);
+    const c4Body = (await c4Res.json()) as {
+      ok: boolean;
+      restored: { skipped?: boolean; reason?: string; restoredFiles?: number };
+    };
+    expect(c4Body.restored).toEqual({
+      skipped: true,
+      reason: "no_checkpoint_for_turn",
+      restoredFiles: 0,
+    });
+    expect(countRestoreCalls()).toBe(restoresBeforeC4);
+
+    // 6. Worktree session with chatOnly: true at targetTurnIndex: 0 -> reason "chat_only", 0 RPCs, NO refName: "HEAD"
+    const restoresBeforeChatOnly = countRestoreCalls();
+    const chatOnlyRes = await fetch(`${info.baseUrl}/api/v1/sessions/${sessWt.id}/rollback`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ targetTurnIndex: 0, chatOnly: true }),
+    });
+    expect(chatOnlyRes.status).toBe(200);
+    const chatOnlyBody = (await chatOnlyRes.json()) as {
+      ok: boolean;
+      restored: { skipped?: boolean; reason?: string };
+    };
+    expect(chatOnlyBody.restored).toEqual({ skipped: true, reason: "chat_only", restoredFiles: 0 });
+    expect(countRestoreCalls()).toBe(restoresBeforeChatOnly);
+    const latestWtRb = [...hub.orchestrator.listSessionEvents(sessWt.id, { tail: 20 })]
+      .reverse()
+      .find((e) => e.kind === "rollback");
+    expect(latestWtRb?.payload).toMatchObject({ restoreSkippedReason: "chat_only" });
+    expect((latestWtRb?.payload as { refName?: string } | undefined)?.refName).toBeUndefined();
+
+    // 7. targetTurnIndex > turnCount -> 400 INVALID_ROLLBACK_TARGET; outside allowedRoots -> 400 PATH_OUTSIDE_ALLOWED_ROOTS
+    const oobRes = await fetch(`${info.baseUrl}/api/v1/sessions/${sessWt.id}/rollback`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ targetTurnIndex: 5 }),
+    });
+    expect(oobRes.status).toBe(400);
+    expect(((await oobRes.json()) as { error: string }).error).toBe("INVALID_ROLLBACK_TARGET");
+
+    const restoresBeforeOutside = countRestoreCalls();
+    const outsideRes = await fetch(`${info.baseUrl}/api/v1/sessions/${sessWt.id}/rollback`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ targetTurnIndex: 0, worktreePath: outsideWt }),
+    });
+    expect(outsideRes.status).toBe(400);
+    expect(((await outsideRes.json()) as { error: string }).error).toBe("PATH_OUTSIDE_ALLOWED_ROOTS");
+    expect(countRestoreCalls()).toBe(restoresBeforeOutside);
+
+    // 8. checkpointing status pre-validation rejects BEFORE worktree.restore (0 RPC calls!)
+    hub.coreDb.db.prepare("UPDATE sessions SET status = 'checkpointing' WHERE id = ?").run(sessWt.id);
+    const restoresBeforeCp = countRestoreCalls();
+    const cpBusyRes = await fetch(`${info.baseUrl}/api/v1/sessions/${sessWt.id}/rollback`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ targetTurnIndex: 0 }),
+    });
+    expect(cpBusyRes.status).toBe(400);
+    expect(((await cpBusyRes.json()) as { error: string }).error).toBe("CHECKPOINT_IN_PROGRESS");
+    expect(countRestoreCalls()).toBe(restoresBeforeCp);
+    hub.coreDb.db.prepare("UPDATE sessions SET status = 'idle' WHERE id = ?").run(sessWt.id);
+
+    // 9. Missing worktree (ENOENT) -> 400 INVALID_WORKTREE_PATH & bad ref -> 400 INVALID_GIT_REF (with chatOnly hint; NEVER downgrades!)
+    restoreMode = "enoent";
+    const enoentRes = await fetch(`${info.baseUrl}/api/v1/sessions/${sessWt.id}/rollback`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ targetTurnIndex: 0 }),
+    });
+    expect(enoentRes.status).toBe(400);
+    const enoentBody = (await enoentRes.json()) as { error: string; message: string };
+    expect(enoentBody.error).toBe("INVALID_WORKTREE_PATH");
+    expect(enoentBody.message).toContain("chatOnly: true");
+
+    restoreMode = "bad_ref";
+    const badRefRes = await fetch(`${info.baseUrl}/api/v1/sessions/${sessWt.id}/rollback`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        targetTurnIndex: 0,
+        refName: "refs/agentos/checkpoints/missing/turn/1",
+      }),
+    });
+    expect(badRefRes.status).toBe(400);
+    const badRefBody = (await badRefRes.json()) as { error: string; message: string };
+    expect(badRefBody.error).toBe("INVALID_GIT_REF");
+    expect(badRefBody.message).toContain("chatOnly: true");
+    restoreMode = "ok";
+
+    // 10. Pending approval (awaiting_approval) rollback broadcasts `approvals_updated` on /ws/ui
+    const sessAppr = hub.orchestrator.createSession({ botId: bot.id });
+    const apprSub = hub.orchestrator.submitTurn({
+      callerId: "test",
+      requestId: "appr-t1",
+      sessionId: sessAppr.id,
+      userPrompt: "Need approval",
+      cwd: allowedRoot,
+    });
+    hub.orchestrator.recordApprovalRequest({
+      approvalId: "appr_rb_broadcast_1",
+      sessionId: sessAppr.id,
+      runId: apprSub.runId,
+      generation: apprSub.generation,
+      source: "acp_permission_request",
+      level: "L2",
+      toolName: "bash",
+      summary: "Run dangerous cmd",
+      createdAt: Date.now(),
+    });
+    expect(hub.orchestrator.getSession(sessAppr.id)?.status).toBe("awaiting_approval");
+
+    const apprBroadcastPromise = ui.waitFor(
+      (f) =>
+        f.scope === "durable" &&
+        f.event.kind === "approvals_updated" &&
+        f.event.sessionId === sessAppr.id,
+    );
+    const apprRbRes = await fetch(`${info.baseUrl}/api/v1/sessions/${sessAppr.id}/rollback`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ targetTurnIndex: 0 }),
+    });
+    expect(apprRbRes.status).toBe(200);
+    const apprFrame = await apprBroadcastPromise;
+    expect(apprFrame.event.payload).toMatchObject({
+      reason: "rollback",
+      sessionId: sessAppr.id,
+      cancelledApprovals: ["appr_rb_broadcast_1"],
+    });
+
+    // 11. Offline node on worktree restore -> 503 NODE_OFFLINE (with chatOnly hint)
+    node.ws.close();
+    await new Promise((r) => setTimeout(r, 60));
+    const offlineRes = await fetch(`${info.baseUrl}/api/v1/sessions/${sessWt.id}/rollback`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ targetTurnIndex: 0 }),
+    });
+    expect(offlineRes.status).toBe(503);
+    const offlineBody = (await offlineRes.json()) as { error: string; message: string };
+    expect(offlineBody.error).toBe("NODE_OFFLINE");
+    expect(offlineBody.message).toContain("chatOnly: true");
+
+    // 12. Closed session -> 400 SESSION_CLOSED
+    hub.coreDb.db.prepare("UPDATE sessions SET status = 'closed' WHERE id = ?").run(sessWt.id);
+    const closedRes = await fetch(`${info.baseUrl}/api/v1/sessions/${sessWt.id}/rollback`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ targetTurnIndex: 0, chatOnly: true }),
+    });
+    expect(closedRes.status).toBe(400);
+    expect(((await closedRes.json()) as { error: string }).error).toBe("SESSION_CLOSED");
+  });
 });

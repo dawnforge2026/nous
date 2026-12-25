@@ -13,6 +13,9 @@ nous traces get <rootSessionId> --json
 # Local node check & SHA-256 verified binary alignment against binary-manifest.json
 nous doctor --json
 nous doctor --sync --dry-run --json
+
+# Remote Owner-only online node dependency sync (installs manifest-pinned agent-browser / binaries and refreshes capabilities live)
+nous nodes doctor-sync --node <nodeId> [--scope browser|all] [--dry-run] --json
 ```
 
 ## Physically Isolated Dual Instances (`work` / `home`)
@@ -35,6 +38,7 @@ export NOUS_API_TOKEN="nous_..." # or pass --token <token>
 nous nodes list --json
 nous nodes enroll-token --ttl 900 --max-uses 1 --json
 nous nodes repos --node <nodeId> --depth 2 --json
+nous nodes doctor-sync --node <nodeId> [--scope browser|all] [--dry-run] --json
 nous nodes dismiss-offline <offlineNodeId> --json
 nous nodes delete <offlineNodeId> [--force] --json
 nous nodes files-tree --node <nodeId> --cwd <absPath> [--path <relPath>] --json

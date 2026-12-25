@@ -113,6 +113,11 @@ import {
   type DesktopRuntimeInfo,
   type LocalProfileSummary,
 } from "./lib/tauri-bridge.js";
+import {
+  shouldBypassGlobalShortcutForBrowserTakeover,
+  shouldBypassNativeMenuActionForBrowserTakeover,
+  type BrowserTakeoverRouteParams,
+} from "./lib/browser-takeover-ux.js";
 import { CommandPalette } from "./components/CommandPalette.js";
 import { ConfirmProvider, useConfirm } from "./components/ConfirmDialog.js";
 import { ConnectHubScreen } from "./components/ConnectHubScreen.js";
@@ -144,7 +149,7 @@ export type MainRoute =
   | { kind: "bot"; botId: string; subTab?: BotHubSubTab }
   | { kind: "project"; projectId: string }
   | { kind: "nodes" }
-  | { kind: "browser" }
+  | ({ kind: "browser" } & BrowserTakeoverRouteParams)
   | { kind: "observatory" }
   | { kind: "settings" };
 
@@ -157,8 +162,9 @@ const VALID_BOT_SUBTABS = new Set<BotHubSubTab>(["chats", "knowledge", "cron", "
 
 /**
  * Serializes a cockpit `Route` into a deterministic URL hash (`#/needs-you`, `#/workstreams`,
- * `#/workstreams/<id>`, `#/session/<id>`, `#/bot/<id>`, `#/project/<id>`, `#/nodes`, `#/browser`,
- * `#/observatory`, `#/settings`) for Web reload persistence & browser history navigation (PR-C-1).
+ * `#/workstreams/<id>`, `#/session/<id>`, `#/bot/<id>`, `#/project/<id>`, `#/nodes`,
+ * `#/browser[?node=...&profile=...&lease=...&takeover=...&mode=...]`, `#/observatory`, `#/settings`)
+ * for Web reload persistence & browser history navigation (PR-C-1 / PR-2).
  */
 export function routeToHash(route: MainRoute): string {
   switch (route.kind) {
@@ -181,8 +187,18 @@ export function routeToHash(route: MainRoute): string {
       return `#/project/${encodeURIComponent(route.projectId)}`;
     case "nodes":
       return "#/nodes";
-    case "browser":
-      return "#/browser";
+    case "browser": {
+      const qs = new URLSearchParams();
+      if (route.nodeId?.trim()) qs.set("node", route.nodeId.trim());
+      if (route.profileId?.trim()) qs.set("profile", route.profileId.trim());
+      if (route.leaseId?.trim()) qs.set("lease", route.leaseId.trim());
+      if (route.takeoverId?.trim()) qs.set("takeover", route.takeoverId.trim());
+      if (route.mode === "spectate" || route.mode === "interactive") {
+        qs.set("mode", route.mode);
+      }
+      const query = qs.toString();
+      return query ? `#/browser?${query}` : "#/browser";
+    }
     case "observatory":
       return "#/observatory";
     case "settings":
@@ -221,7 +237,25 @@ export function hashToRoute(hash: string): MainRoute | null {
     if (head === "needs-you" || head === "inbox") return { kind: "inbox" };
     if (head === "workstreams") return { kind: "workstreams" };
     if (head === "nodes") return { kind: "nodes" };
-    if (head === "browser") return { kind: "browser" };
+    if (head === "browser") {
+      if (!rawQuery) return { kind: "browser" };
+      const params = new URLSearchParams(rawQuery);
+      const nodeId = params.get("node")?.trim() || undefined;
+      const profileId = params.get("profile")?.trim() || undefined;
+      const leaseId = params.get("lease")?.trim() || undefined;
+      const takeoverId = params.get("takeover")?.trim() || undefined;
+      const rawMode = params.get("mode")?.trim();
+      const mode =
+        rawMode === "spectate" || rawMode === "interactive" ? rawMode : undefined;
+      return {
+        kind: "browser",
+        ...(nodeId ? { nodeId } : {}),
+        ...(profileId ? { profileId } : {}),
+        ...(leaseId ? { leaseId } : {}),
+        ...(takeoverId ? { takeoverId } : {}),
+        ...(mode ? { mode } : {}),
+      };
+    }
     if (head === "observatory") return { kind: "observatory" };
     if (head === "settings") return { kind: "settings" };
     return null;
@@ -255,7 +289,7 @@ export function hashToRoute(hash: string): MainRoute | null {
   return null;
 }
 
-function routesEqual(a: MainRoute, b: MainRoute): boolean {
+export function routesEqual(a: MainRoute, b: MainRoute): boolean {
   if (a.kind !== b.kind) return false;
   switch (a.kind) {
     case "workstream":
@@ -270,6 +304,15 @@ function routesEqual(a: MainRoute, b: MainRoute): boolean {
       );
     case "project":
       return b.kind === "project" && a.projectId === b.projectId;
+    case "browser":
+      return (
+        b.kind === "browser" &&
+        (a.nodeId ?? "") === (b.nodeId ?? "") &&
+        (a.profileId ?? "") === (b.profileId ?? "") &&
+        (a.leaseId ?? "") === (b.leaseId ?? "") &&
+        (a.takeoverId ?? "") === (b.takeoverId ?? "") &&
+        (a.mode ?? "") === (b.mode ?? "")
+      );
     default:
       return true;
   }
@@ -394,6 +437,14 @@ export function classifyDurableWsEvent(event: {
       workstreamId: null,
     };
   }
+  if (kind === "nodes_updated") {
+    return {
+      scopes: ["nodes", "inbox"],
+      incrementEventTick: false,
+      incrementWorkstreamEventTick: false,
+      workstreamId: null,
+    };
+  }
   if (kind === "node_deleted") {
     return {
       scopes: ["nodes", "projects", "sessions", "inbox"],
@@ -434,7 +485,14 @@ export function classifyDurableWsEvent(event: {
       workstreamId: explicitWsId,
     };
   }
-  if (kind === "approvals_updated" || kind === "approval_req" || kind === "approval_res") {
+  if (
+    kind === "approvals_updated" ||
+    kind === "approval_req" ||
+    kind === "approval_res" ||
+    kind === "browser_takeover_req" ||
+    kind === "browser_takeover_res" ||
+    kind === "browser_takeovers_updated"
+  ) {
     return {
       scopes: ["inbox", "sessions"],
       incrementEventTick: true,
@@ -552,6 +610,7 @@ function AppShell() {
   const [liveStepUsageBySession, setLiveStepUsageBySession] = useState<Record<string, LiveStepUsage>>({});
   const [liveRolloverEvent, setLiveRolloverEvent] = useState<LiveRolloverEvent | null>(null);
   const [eventTick, setEventTick] = useState(0);
+  const [takeoverEventTick, setTakeoverEventTick] = useState(0);
   const [lastEventSessionId, setLastEventSessionId] = useState<string | null>(null);
   const [workstreamEventTick, setWorkstreamEventTick] = useState(0);
   const [lastEventWorkstreamId, setLastEventWorkstreamId] = useState<string | null>(null);
@@ -1041,7 +1100,12 @@ function AppShell() {
         if (!hasInitialRoutedRef.current) {
           hasInitialRoutedRef.current = true;
           const activeNonArchived = sRes.sessions.filter((s) => !s.archived && s.status !== "closed");
-          if (iRes.pendingApprovals.length + iRes.pendingDrafts.length > 0) {
+          if (
+            iRes.pendingApprovals.length +
+              (iRes.pendingTakeovers?.length ?? 0) +
+              iRes.pendingDrafts.length >
+            0
+          ) {
             setRoute({ kind: "inbox" });
           } else if (activeNonArchived[0]) {
             setRoute({ kind: "session", sessionId: activeNonArchived[0].id });
@@ -1330,7 +1394,17 @@ function AppShell() {
 
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
-  const inboxBadgeCount = inbox?.totalCount ?? 0;
+  const pendingTakeoverCount = inbox?.pendingTakeovers?.length ?? 0;
+  const inboxBadgeCount = inbox
+    ? Math.max(
+        inbox.totalCount ?? 0,
+        (inbox.pendingApprovals?.length ?? 0) +
+          pendingTakeoverCount +
+          (inbox.pendingDrafts?.length ?? 0) +
+          (inbox.offlineNodes?.length ?? 0) +
+          (inbox.failedJobs?.length ?? 0),
+      )
+    : 0;
 
   // Map pending L2 approvals to sessions & workstreams for amber jump badges in Sidebar (PR-B-2, PR-C-3)
   const { pendingApprovalsByWorkstreamId, pendingApprovalSessionIds, totalWorkstreamPendingApprovals } =
@@ -1382,7 +1456,8 @@ function AppShell() {
     } else if (route.kind === "nodes") {
       pageTitle = "主机与节点 — Nous";
     } else if (route.kind === "browser") {
-      pageTitle = "浏览器接管 — Nous";
+      pageTitle =
+        pendingTakeoverCount > 0 ? `浏览器接管 (${pendingTakeoverCount}) — Nous` : "浏览器接管 — Nous";
     } else if (route.kind === "observatory") {
       pageTitle = "运行观测与定时任务 — Nous";
     } else if (route.kind === "settings") {
@@ -1393,6 +1468,7 @@ function AppShell() {
     connState,
     route,
     inboxBadgeCount,
+    pendingTakeoverCount,
     activeWorkstream,
     activeSession,
     activeBot,
@@ -1604,9 +1680,12 @@ function AppShell() {
     activeSession,
   ]);
 
-  // Native menu bar & tray action handler (`nous:native-action`, P1-03, PR-A-P0-7)
+  // Native menu bar & tray action handler (`nous:native-action`, P1-03, PR-A-P0-7, PR-2)
   useEffect(() => {
     return subscribeNativeAction((action) => {
+      if (shouldBypassNativeMenuActionForBrowserTakeover(action, document.activeElement)) {
+        return;
+      }
       if (action === "open-command-palette") {
         setCmdkOpen((v) => !v);
       } else if (action === "open-settings") {
@@ -1675,11 +1754,18 @@ function AppShell() {
     confirm,
   ]);
 
-  // Global Platform Keyboard Shortcuts (P1-02, PR-A-P0-4, PR-A-P0-7):
+  // Global Platform Keyboard Shortcuts (P1-02, PR-A-P0-4, PR-A-P0-7, PR-2):
   // Cmd/Ctrl+K (Palette), Cmd/Ctrl+B (Sidebar), Cmd+. (Mac) / Ctrl+\ or Ctrl+Shift+I (Win/Linux) (Inspector),
   // Cmd/Ctrl+, (Settings), Cmd/Ctrl+N (New Session), Cmd/Ctrl+R (Desktop soft sync), Escape (close Inspector)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const targetElForGuard = e.target instanceof Element ? e.target : null;
+      if (
+        shouldBypassGlobalShortcutForBrowserTakeover(document.activeElement) ||
+        shouldBypassGlobalShortcutForBrowserTakeover(targetElForGuard)
+      ) {
+        return;
+      }
       if (e.key === "Escape" && inspectorOpen && !e.defaultPrevented) {
         const hasModalOpen =
           cmdkOpen ||
@@ -2003,6 +2089,15 @@ function AppShell() {
                 continuityBrief?: string | null;
                 rolloverCount?: number;
                 rootSessionId?: string;
+                takeoverId?: string;
+                id?: string;
+                nodeId?: string;
+                profileId?: string;
+                leaseId?: string;
+                origin?: string;
+                status?: string;
+                hintUrl?: string;
+                botName?: string;
               };
               delta?: EphemeralInner;
               event?: EphemeralInner;
@@ -2173,6 +2268,48 @@ function AppShell() {
               if (isTauriDesktop() || document.hidden) {
                 void sendNativeNotification("Nous · 待你审批 (L2)", String(summary).slice(0, 120));
               }
+            } else if (kind === "browser_takeover_req") {
+              setTakeoverEventTick((t) => t + 1);
+              const payload = parsed.event.payload;
+              const takeoverId =
+                typeof payload?.takeoverId === "string"
+                  ? payload.takeoverId
+                  : typeof payload?.id === "string"
+                    ? payload.id
+                    : undefined;
+              const targetNodeId = typeof payload?.nodeId === "string" ? payload.nodeId : undefined;
+              const targetProfileId =
+                typeof payload?.profileId === "string" ? payload.profileId : undefined;
+              const targetLeaseId = typeof payload?.leaseId === "string" ? payload.leaseId : undefined;
+              const reasonText = String(payload?.reason || "Bot 请求你接管浏览器完成登录或验证");
+              if (payload?.origin !== "human_interrupt") {
+                toast.warning("Bot 请求你接管浏览器", {
+                  description: `${targetProfileId ? `[${targetProfileId}] ` : ""}${reasonText}`.slice(
+                    0,
+                    110,
+                  ),
+                  action: {
+                    label: "立即接管",
+                    onClick: () =>
+                      void navigateGuardedRef.current({
+                        kind: "browser",
+                        ...(targetNodeId ? { nodeId: targetNodeId } : {}),
+                        ...(targetProfileId ? { profileId: targetProfileId } : {}),
+                        ...(targetLeaseId ? { leaseId: targetLeaseId } : {}),
+                        ...(takeoverId ? { takeoverId } : {}),
+                        mode: "interactive",
+                      }),
+                  },
+                });
+                if (isTauriDesktop() || document.hidden) {
+                  void sendNativeNotification(
+                    "Nous · 浏览器待你接管",
+                    `${targetProfileId ? `[${targetProfileId}] ` : ""}${reasonText}`.slice(0, 120),
+                  );
+                }
+              }
+            } else if (kind === "browser_takeover_res" || kind === "browser_takeovers_updated") {
+              setTakeoverEventTick((t) => t + 1);
             } else if (sid && (kind === "checkpoint" || kind === "rollback")) {
               setSessionCheckpointTickBySession((prev) => ({
                 ...prev,
@@ -4088,22 +4225,34 @@ function AppShell() {
           </div>
         )}
 
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.35fr) minmax(0, 0.8fr)", gap: 4 }}>
           <button
             id="nav-browser"
             type="button"
             className="ui-btn ui-btn-ghost ui-btn-xs"
             data-active={route.kind === "browser"}
+            title="查看远端节点浏览器登录态，或接管 Bot 正在操作的页面完成登录/验证"
             style={{
               justifyContent: "flex-start",
+              minWidth: 0,
               background: route.kind === "browser" ? "var(--bg-active)" : undefined,
               color: route.kind === "browser" ? "var(--accent-primary)" : undefined,
               fontWeight: route.kind === "browser" ? 600 : undefined,
             }}
             onClick={() => navigateAndCloseDrawer({ kind: "browser" })}
           >
-            <Globe size={13} />
-            <span>浏览器</span>
+            <Globe size={13} style={{ flexShrink: 0 }} />
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              浏览器接管
+            </span>
+            {pendingTakeoverCount > 0 && (
+              <span
+                className="ui-badge ui-badge-warn"
+                style={{ marginLeft: "auto", padding: "0 5px", minWidth: 16, textAlign: "center", flexShrink: 0 }}
+              >
+                {pendingTakeoverCount}
+              </span>
+            )}
           </button>
           <button
             id="nav-observatory"
@@ -4112,13 +4261,14 @@ function AppShell() {
             data-active={route.kind === "observatory"}
             style={{
               justifyContent: "flex-start",
+              minWidth: 0,
               background: route.kind === "observatory" ? "var(--bg-active)" : undefined,
               color: route.kind === "observatory" ? "var(--accent-primary)" : undefined,
               fontWeight: route.kind === "observatory" ? 600 : undefined,
             }}
             onClick={() => navigateAndCloseDrawer({ kind: "observatory" })}
           >
-            <Activity size={13} />
+            <Activity size={13} style={{ flexShrink: 0 }} />
             <span>观测</span>
           </button>
         </div>
@@ -4275,6 +4425,7 @@ function AppShell() {
             inbox={inbox}
             bots={bots}
             botsCount={bots.length}
+            nodes={nodes}
             sessions={visibleSessions}
             theme={resolvedTheme}
             isMacOverlay={isMacOverlay}
@@ -4282,6 +4433,7 @@ function AppShell() {
             onOpenSession={(sid) =>
               void navigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
             }
+            onOpenBrowserTakeover={(params) => navigateAndCloseDrawer({ kind: "browser", ...params })}
             onOpenNodes={() => void navigateGuarded({ kind: "nodes" })}
             onOpenObservatory={() => void navigateGuarded({ kind: "observatory" })}
             onCreateNewChat={
@@ -4390,6 +4542,7 @@ function AppShell() {
             isMacOverlay={isMacOverlay}
             inspectorOpen={inspectorOpen}
             rolloverSegments={activeRolloverSegments}
+            pendingTakeovers={inbox?.pendingTakeovers ?? []}
             onOpenFile={handleOpenInspectorFile}
             onClearHighlightTurn={() => setHighlightTurnIndex(null)}
             onSeamlessSessionRollover={handleSeamlessSessionRollover}
@@ -4409,6 +4562,7 @@ function AppShell() {
               setPromoteSessionDraft(sess);
               setCreateWorkstreamOpen(true);
             }}
+            onOpenBrowserTakeover={(params) => navigateAndCloseDrawer({ kind: "browser", ...params })}
             onRefresh={() => {
               void refreshSessions();
               void refreshWorkstreams();
@@ -4571,8 +4725,32 @@ function AppShell() {
           <BrowserTakeoverView
             hubUrl={hubUrl}
             nodes={nodes}
+            bots={bots}
+            sessions={sessions}
+            pendingTakeovers={inbox?.pendingTakeovers ?? []}
+            routeParams={{
+              nodeId: route.nodeId,
+              profileId: route.profileId,
+              leaseId: route.leaseId,
+              takeoverId: route.takeoverId,
+              mode: route.mode,
+            }}
+            takeoverEventTick={takeoverEventTick}
             isMacOverlay={isMacOverlay}
             topBarLeftInset={centerTopBarLeftInset}
+            onUpdateRoute={(nextParams) =>
+              setRoute((prev) => {
+                if (prev.kind !== "browser") return prev;
+                const next: MainRoute = { kind: "browser", ...nextParams };
+                return routesEqual(prev, next) ? prev : next;
+              })
+            }
+            onOpenSession={(sid) =>
+              void navigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
+            }
+            onRefreshInbox={() => void refreshInbox()}
+            onRefreshNodes={() => void refreshNodes()}
+            onRefreshSessions={() => void refreshSessions()}
           />
         )}
 
@@ -4815,14 +4993,36 @@ function AppShell() {
             width: 30,
             height: 30,
             padding: 0,
+            position: "relative",
             background: route.kind === "browser" ? "var(--bg-active)" : undefined,
             color: route.kind === "browser" ? "var(--accent-primary)" : undefined,
           }}
           onClick={() => navigateAndCloseDrawer({ kind: "browser" })}
-          title="浏览器接管"
-          aria-label="浏览器"
+          title="浏览器接管 — 查看远端节点浏览器登录态，或接管 Bot 正在操作的页面完成登录/验证"
+          aria-label="浏览器接管"
         >
           <Globe size={14} />
+          {pendingTakeoverCount > 0 && (
+            <span
+              style={{
+                position: "absolute",
+                top: 1,
+                right: 1,
+                minWidth: 14,
+                height: 14,
+                padding: "0 3px",
+                borderRadius: 999,
+                background: "var(--status-warn)",
+                color: "#ffffff",
+                fontSize: 9.5,
+                fontWeight: 700,
+                lineHeight: "14px",
+                textAlign: "center",
+              }}
+            >
+              {pendingTakeoverCount > 9 ? "9+" : pendingTakeoverCount}
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -5023,6 +5223,7 @@ function AppShell() {
         workstreams={workstreams}
         theme={resolvedTheme}
         inboxCount={inboxBadgeCount}
+        pendingTakeoverCount={pendingTakeoverCount}
         onSelectSession={(sid, turnIndex) =>
           void navigateGuarded(
             { kind: "session", sessionId: sid },

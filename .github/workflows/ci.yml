@@ -49,8 +49,19 @@ jobs:
       - name: Restore Rust Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/desktop-tauri/src-tauri
+          workspaces: |
+            apps/desktop-tauri/src-tauri
+            native/nous-cua-win
           shared-key: ci-rust-${{ runner.os }}
 
       - name: Compile & test Tauri v2 desktop thin shell (3-OS Rust)
         run: cargo test --manifest-path apps/desktop-tauri/src-tauri/Cargo.toml
+
+      - name: Compile & test Windows native CUA helper (Linux & Windows Rust)
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        run: cargo test --manifest-path native/nous-cua-win/Cargo.toml
+
+      - name: Compile & test macOS native CUA helper (SwiftPM)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: swift test --package-path native/nous-cua-macos

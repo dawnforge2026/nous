@@ -20,6 +20,8 @@ export interface NodeSummary {
     acpProviders: string[];
     herdrCore: boolean;
     agentBrowser: boolean;
+    chromiumAvailable?: boolean;
+    agentBrowserVersion?: string;
     osSandbox: string;
     cow: string;
   };
@@ -446,9 +448,233 @@ export interface FailedJobRecord {
   createdAt: number;
 }
 
+export type BrowserTabOwner = "bot" | "human" | "unmanaged";
+export type BrowserSsoStatus = "healthy" | "expired" | "error";
+export type BrowserTakeoverStatus =
+  | "waiting_human"
+  | "in_progress"
+  | "completed"
+  | "cancelled"
+  | "expired"
+  | "superseded";
+export type BrowserTakeoverOrigin = "bot_request" | "human_interrupt";
+export type BrowserStreamMode = "spectate" | "interactive";
+
+export interface BrowserTabLease {
+  leaseId: string;
+  profileId: string;
+  sessionId: string;
+  tabIndex: number;
+  url?: string;
+  createdAt: number;
+  targetId?: string;
+  lastUsedAt?: number;
+  owner?: BrowserTabOwner;
+  paused?: boolean;
+  takeoverId?: string | null;
+}
+
+export interface BrowserSsoHealth {
+  profileId: string;
+  status: BrowserSsoStatus;
+  currentUrl?: string;
+  checkedAt: number;
+  detail?: string;
+}
+
+export interface BrowserProfileMeta {
+  nodeId: string;
+  profileId: string;
+  checkUrl?: string | null;
+  loginUrlPattern?: string | null;
+  lastSsoStatus?: BrowserSsoStatus | null;
+  lastSsoUrl?: string | null;
+  lastSsoDetail?: string | null;
+  lastCheckedAt?: number | null;
+  updatedAt?: number;
+}
+
+export interface BrowserProfileMetaUpsert {
+  checkUrl?: string | null;
+  loginUrlPattern?: string | null;
+  lastSsoStatus?: BrowserSsoStatus | null;
+  lastSsoUrl?: string | null;
+  lastSsoDetail?: string | null;
+  lastCheckedAt?: number | null;
+}
+
+export interface BrowserProfileSummary {
+  profileId: string;
+  activeLeaseCount: number;
+  streamActive: boolean;
+  daemonRunning?: boolean;
+  sizeBytes?: number | null;
+  lastUsedAt?: number | null;
+  lastSsoHealth?: BrowserSsoHealth | null;
+  meta?: BrowserProfileMeta | null;
+  leases?: BrowserTabLease[];
+}
+
+export interface BrowserTabInfo {
+  tabId: string;
+  targetId?: string;
+  label?: string | null;
+  title?: string;
+  url: string;
+  active: boolean;
+  leaseId?: string | null;
+  sessionId?: string | null;
+  owner?: BrowserTabOwner;
+  paused?: boolean;
+}
+
+export interface BrowserTakeoverRecord {
+  id: string;
+  sessionId: string;
+  botId?: string | null;
+  botName?: string | null;
+  sessionTitle?: string | null;
+  nodeId: string;
+  nodeName?: string | null;
+  profileId: string;
+  leaseId?: string | null;
+  tabLabel?: string | null;
+  origin: BrowserTakeoverOrigin;
+  status: BrowserTakeoverStatus;
+  reason: string;
+  hintUrl?: string | null;
+  checkUrl?: string | null;
+  loginUrlPattern?: string | null;
+  screenshotArtifactId?: string | null;
+  screenshotUrl?: string | null;
+  requestedGeneration: number;
+  turnIndex?: number | null;
+  resolvedBy?: string | null;
+  resolutionNote?: string | null;
+  resolvedUrl?: string | null;
+  ssoStatus?: BrowserSsoStatus | null;
+  resumeDispatchedAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt?: number | null;
+}
+
+export type BrowserStreamEvent =
+  | {
+      type: "frame";
+      profileId: string;
+      viewerId?: string;
+      seq: number;
+      data: string;
+      mimeType?: string;
+      captureTimestampMs?: number;
+      metadata: {
+        deviceWidth: number;
+        deviceHeight: number;
+        offsetTop?: number;
+        pageScaleFactor?: number;
+        scrollOffsetX?: number;
+        scrollOffsetY?: number;
+        timestampMs?: number;
+        captureTimestampMs?: number;
+      };
+    }
+  | {
+      type: "frame_clear";
+      profileId?: string;
+      viewerId?: string;
+    }
+  | {
+      type: "status";
+      profileId?: string;
+      viewerId?: string;
+      connected: boolean;
+      screencasting: boolean;
+      recording?: boolean;
+      viewportWidth?: number;
+      viewportHeight?: number;
+      engine?: string;
+      mode?: BrowserStreamMode;
+      interactiveLockedByOther?: boolean;
+      pausedBotCount?: number;
+    }
+  | {
+      type: "tabs";
+      profileId?: string;
+      viewerId?: string;
+      tabs: BrowserTabInfo[];
+      timestamp?: number;
+    }
+  | {
+      type: "url";
+      profileId?: string;
+      viewerId?: string;
+      url: string;
+      timestamp?: number;
+    }
+  | {
+      type: "pointer";
+      profileId?: string;
+      viewerId?: string;
+      x: number;
+      y: number;
+      action?: "move" | "click" | "dblclick" | "hover" | "scroll" | "down" | "up";
+      label?: string;
+      timestamp?: number;
+    }
+  | {
+      type: "stream_ready";
+      profileId: string;
+      viewerId?: string;
+      streamPort?: number;
+      mode?: BrowserStreamMode;
+      nodePlatform?: "linux" | "darwin" | "win32";
+      pausedBotCount?: number;
+    }
+  | {
+      type: "stream_closed";
+      profileId: string;
+      viewerId?: string;
+      reason?: string;
+    }
+  | {
+      type: "error";
+      profileId?: string;
+      viewerId?: string;
+      code?: string;
+      message: string;
+    };
+
+export interface NodeDoctorSyncAction {
+  name: string;
+  kind: "standalone_binary" | "npm_package";
+  version: string;
+  status: "up_to_date" | "planned" | "installed" | "skipped" | "failed";
+  installedPath?: string;
+  command?: string;
+  note?: string;
+}
+
+export interface NodeDoctorSyncResult {
+  scope?: "browser" | "all";
+  platform: string;
+  arch: string;
+  targetKey: string;
+  dryRun: boolean;
+  actions: NodeDoctorSyncAction[];
+  allSynced: boolean;
+  doctor?: {
+    healthy: boolean;
+    capabilities?: NodeSummary["capabilities"];
+  };
+  capabilities?: NodeSummary["capabilities"];
+  durationMs?: number;
+}
+
 export interface InboxPayload {
   generatedAt: number;
   pendingApprovals: PendingApprovalRecord[];
+  pendingTakeovers?: BrowserTakeoverRecord[];
   pendingDrafts: SkillDraftRecord[];
   offlineNodes: NodeSummary[];
   failedJobs: FailedJobRecord[];
@@ -545,6 +771,7 @@ export type ToolCategory =
   | "mcp"
   | "delegate"
   | "browser"
+  | "computer"
   | "other";
 
 export type ObservatoryLatencyCategory = ToolCategory | "approval_wait";
@@ -1852,6 +2079,234 @@ export async function fetchLatestUpdate(
     opts?.signal ? { signal: opts.signal } : undefined,
   );
 }
+
+// =========================================================================
+// v0.7.3 PR-2: Browser Takeover Center, Profile Meta, Tabs & Doctor Sync APIs
+// =========================================================================
+
+export async function fetchBrowserTakeovers(
+  hubUrl: string,
+  filter?: {
+    status?: "open" | "all" | BrowserTakeoverStatus;
+    sessionId?: string;
+    nodeId?: string;
+    profileId?: string;
+    signal?: AbortSignal;
+  },
+): Promise<{ takeovers: BrowserTakeoverRecord[] }> {
+  const qs = new URLSearchParams();
+  if (filter?.status) qs.set("status", filter.status);
+  if (filter?.sessionId) qs.set("sessionId", filter.sessionId);
+  if (filter?.nodeId) qs.set("nodeId", filter.nodeId);
+  if (filter?.profileId) qs.set("profileId", filter.profileId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<{ takeovers: BrowserTakeoverRecord[] }>(
+    hubUrl,
+    `/api/v1/browser/takeovers${suffix}`,
+    filter?.signal ? { signal: filter.signal } : undefined,
+  );
+}
+
+export async function createBrowserTakeover(
+  hubUrl: string,
+  body: {
+    sessionId: string;
+    nodeId?: string;
+    profileId: string;
+    leaseId?: string;
+    reason?: string;
+    hintUrl?: string;
+    origin?: BrowserTakeoverOrigin;
+  },
+): Promise<{ takeover: BrowserTakeoverRecord }> {
+  return await hubFetch<{ takeover: BrowserTakeoverRecord }>(
+    hubUrl,
+    "/api/v1/browser/takeovers",
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export async function claimBrowserTakeover(
+  hubUrl: string,
+  takeoverId: string,
+): Promise<{ takeover: BrowserTakeoverRecord }> {
+  return await hubFetch<{ takeover: BrowserTakeoverRecord }>(
+    hubUrl,
+    `/api/v1/browser/takeovers/${encodeURIComponent(takeoverId)}/claim`,
+    { method: "POST" },
+  );
+}
+
+export async function completeBrowserTakeover(
+  hubUrl: string,
+  takeoverId: string,
+  body?: {
+    runSsoProbe?: boolean;
+    checkUrl?: string;
+    loginUrlPattern?: string;
+    note?: string;
+  },
+): Promise<{
+  ok: boolean;
+  takeover: BrowserTakeoverRecord;
+  resumed?: boolean;
+  sso?: BrowserSsoHealth;
+}> {
+  return await hubFetch<{
+    ok: boolean;
+    takeover: BrowserTakeoverRecord;
+    resumed?: boolean;
+    sso?: BrowserSsoHealth;
+  }>(
+    hubUrl,
+    `/api/v1/browser/takeovers/${encodeURIComponent(takeoverId)}/complete`,
+    {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    },
+  );
+}
+
+export async function cancelBrowserTakeover(
+  hubUrl: string,
+  takeoverId: string,
+  body?: { reason?: string },
+): Promise<{
+  ok: boolean;
+  takeover: BrowserTakeoverRecord;
+  resumed?: boolean;
+}> {
+  return await hubFetch<{
+    ok: boolean;
+    takeover: BrowserTakeoverRecord;
+    resumed?: boolean;
+  }>(
+    hubUrl,
+    `/api/v1/browser/takeovers/${encodeURIComponent(takeoverId)}/cancel`,
+    {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    },
+  );
+}
+
+export async function fetchNodeBrowserProfiles(
+  hubUrl: string,
+  nodeId: string,
+  opts?: { signal?: AbortSignal },
+): Promise<{ profiles: BrowserProfileSummary[] }> {
+  return await hubFetch<{ profiles: BrowserProfileSummary[] }>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/profiles`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function fetchNodeBrowserTabs(
+  hubUrl: string,
+  nodeId: string,
+  profileId: string,
+  opts?: { signal?: AbortSignal },
+): Promise<{ profileId: string; daemonRunning: boolean; tabs: BrowserTabInfo[] }> {
+  return await hubFetch<{ profileId: string; daemonRunning: boolean; tabs: BrowserTabInfo[] }>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/profiles/${encodeURIComponent(profileId)}/tabs`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function focusNodeBrowserTab(
+  hubUrl: string,
+  nodeId: string,
+  params: { profileId: string; target: string },
+): Promise<{ profileId: string; target: string; focused?: boolean }> {
+  return await hubFetch<{ profileId: string; target: string; focused?: boolean }>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/tabs/focus`,
+    {
+      method: "POST",
+      body: JSON.stringify(params),
+    },
+  );
+}
+
+export async function closeNodeBrowserTab(
+  hubUrl: string,
+  nodeId: string,
+  params: { profileId: string; target: string },
+): Promise<{ profileId: string; target: string; closed?: boolean; releasedLeaseId?: string }> {
+  return await hubFetch<{ profileId: string; target: string; closed?: boolean; releasedLeaseId?: string }>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/tabs/close`,
+    {
+      method: "POST",
+      body: JSON.stringify(params),
+    },
+  );
+}
+
+export async function navigateNodeBrowser(
+  hubUrl: string,
+  nodeId: string,
+  params: {
+    profileId: string;
+    leaseId?: string;
+    action: "open" | "back" | "forward" | "reload";
+    url?: string;
+  },
+): Promise<{ profileId: string; action: string; url?: string; output?: string }> {
+  return await hubFetch<{ profileId: string; action: string; url?: string; output?: string }>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/navigate`,
+    {
+      method: "POST",
+      body: JSON.stringify(params),
+    },
+  );
+}
+
+export async function upsertNodeBrowserProfileMeta(
+  hubUrl: string,
+  nodeId: string,
+  profileId: string,
+  meta: BrowserProfileMetaUpsert,
+): Promise<{ meta: BrowserProfileMeta }> {
+  return await hubFetch<{ meta: BrowserProfileMeta }>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/profiles/${encodeURIComponent(profileId)}/meta`,
+    {
+      method: "PUT",
+      body: JSON.stringify(meta),
+    },
+  );
+}
+
+export async function syncNodeDoctor(
+  hubUrl: string,
+  nodeId: string,
+  params: { scope: "browser" | "all"; dryRun?: boolean } = { scope: "browser", dryRun: false },
+): Promise<{
+  ok: boolean;
+  report: NodeDoctorSyncResult;
+  capabilities?: NodeSummary["capabilities"];
+}> {
+  return await hubFetch<{
+    ok: boolean;
+    report: NodeDoctorSyncResult;
+    capabilities?: NodeSummary["capabilities"];
+  }>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/doctor/sync`,
+    {
+      method: "POST",
+      body: JSON.stringify(params),
+    },
+  );
+}
+
 
 
 

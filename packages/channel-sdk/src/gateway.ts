@@ -6,6 +6,7 @@ import {
   type ApprovalRequest,
   type InboundAttachment,
   type InboundEnvelope,
+  type OutboundAction,
   type OutboundResponse,
   type PermissionLevel,
   type SkillDraft,
@@ -14,6 +15,28 @@ import { adaptOutboundForCapabilities } from "./degradation.js";
 import type { ChannelAdapter } from "./types.js";
 
 export type NonOwnerPolicyMode = "ignore" | "read_only_l0";
+
+export interface BrowserTakeoverCardInput {
+  id: string;
+  reason: string;
+  nodeId: string;
+  profileId: string;
+  botName?: string;
+  hintUrl?: string | null;
+}
+
+export interface BrowserTakeoverCardOptions {
+  takeoverUrl?: string;
+  threadKey?: string;
+  artifactIds?: string[];
+  channelMeta?: Record<string, unknown>;
+}
+
+export interface BrowserTakeoverChannelCommand {
+  takeoverId: string;
+  decision: "complete" | "cancel";
+  note?: string;
+}
 
 export interface ChannelGatewayHandlers {
   /**
@@ -48,6 +71,13 @@ export interface ChannelGatewayHandlers {
     approve: boolean;
     reviewedBy: string;
   }): Promise<{ status: string; commitOid?: string; error?: string }>;
+  resolveBrowserTakeover?(params: {
+    takeoverId: string;
+    decision: "complete" | "cancel";
+    note?: string;
+    resolvedBy: string;
+    envelope: InboundEnvelope;
+  }): Promise<{ status?: string; message?: string; error?: string } | void>;
   cancelSession(sessionId: string, reason: string): Promise<void>;
 }
 
@@ -164,6 +194,236 @@ export function buildSkillDraftCard(
   };
 }
 
+function isSensitiveUrlParamKey(key: string): boolean {
+  const compact = key.toLowerCase().replace(/[-_]/g, "");
+  return (
+    compact === "token" ||
+    compact.endsWith("token") ||
+    compact === "apikey" ||
+    compact === "secret" ||
+    compact.endsWith("secret") ||
+    compact === "password" ||
+    compact === "passwd" ||
+    compact === "pwd" ||
+    compact === "auth" ||
+    compact === "authorization" ||
+    compact === "bearer" ||
+    compact === "jwt" ||
+    compact === "credential" ||
+    compact === "credentials"
+  );
+}
+
+/**
+ * Defensively strips embedded credentials and sensitive query parameters (`token`, `api_token`,
+ * `apiToken`, `access_token`, `secret`, `password`, etc.) from both the URL query string and
+ * hash-route query parameters (e.g. `#/browser?...`), and allows only `http:` / `https:` URLs.
+ */
+export function sanitizeTakeoverUrl(rawUrl: string | null | undefined): string | undefined {
+  if (typeof rawUrl !== "string") return undefined;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return undefined;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return undefined;
+  }
+
+  if (parsed.username || parsed.password) {
+    parsed.username = "";
+    parsed.password = "";
+  }
+
+  for (const key of [...parsed.searchParams.keys()]) {
+    if (isSensitiveUrlParamKey(key)) {
+      parsed.searchParams.delete(key);
+    }
+  }
+
+  if (parsed.hash.includes("?")) {
+    const qIdx = parsed.hash.indexOf("?");
+    const hashPath = parsed.hash.slice(0, qIdx);
+    const hashQuery = parsed.hash.slice(qIdx + 1);
+    const hashParams = new URLSearchParams(hashQuery);
+    let mutated = false;
+    for (const key of [...hashParams.keys()]) {
+      if (isSensitiveUrlParamKey(key)) {
+        hashParams.delete(key);
+        mutated = true;
+      }
+    }
+    if (mutated) {
+      const cleaned = hashParams.toString();
+      parsed.hash = cleaned ? `${hashPath}?${cleaned}` : hashPath;
+    }
+  } else if (parsed.hash.startsWith("#") && !parsed.hash.startsWith("#/") && parsed.hash.includes("=")) {
+    const hashParams = new URLSearchParams(parsed.hash.slice(1));
+    let mutated = false;
+    for (const key of [...hashParams.keys()]) {
+      if (isSensitiveUrlParamKey(key)) {
+        hashParams.delete(key);
+        mutated = true;
+      }
+    }
+    if (mutated) {
+      const cleaned = hashParams.toString();
+      parsed.hash = cleaned ? `#${cleaned}` : "";
+    }
+  }
+
+  return parsed.toString();
+}
+
+/**
+ * Builds a platform-agnostic browser takeover card with optional deep-link URL action,
+ * complete/cancel interactive callbacks, and optional redacted screenshot artifact IDs.
+ * Defensively strips any credentials or token query parameters from URLs.
+ */
+export function buildBrowserTakeoverCard(
+  conversationKey: string,
+  takeover: BrowserTakeoverCardInput,
+  opts: BrowserTakeoverCardOptions = {},
+): OutboundResponse {
+  const safeTakeoverUrl = sanitizeTakeoverUrl(opts.takeoverUrl);
+  const safeHintUrl = sanitizeTakeoverUrl(takeover.hintUrl);
+
+  const actions: OutboundAction[] = [];
+  if (safeTakeoverUrl) {
+    actions.push({
+      id: "open_takeover",
+      label: "立即接管登录",
+      style: "primary",
+      url: safeTakeoverUrl,
+      payload: {},
+    });
+  }
+  actions.push(
+    {
+      id: "complete_takeover",
+      label: "我已完成，交还 Bot 继续",
+      style: "primary",
+      payload: {
+        kind: "browser_takeover",
+        decision: "complete",
+        takeoverId: takeover.id,
+      },
+    },
+    {
+      id: "cancel_takeover",
+      label: "取消接管",
+      style: "danger",
+      payload: {
+        kind: "browser_takeover",
+        decision: "cancel",
+        takeoverId: takeover.id,
+      },
+    },
+  );
+
+  const markdown = [
+    `### 浏览器人工接管请求 · \`${takeover.profileId}\``,
+    takeover.botName ? `- **Bot**: \`${takeover.botName}\`` : "",
+    `- **Takeover ID**: \`${takeover.id}\``,
+    `- **Node / Profile**: \`${takeover.nodeId}\` / \`${takeover.profileId}\``,
+    `- **原因**: ${takeover.reason}`,
+    safeHintUrl ? `- **当前页面**: ${safeHintUrl}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const artifactIds =
+    opts.artifactIds && opts.artifactIds.length > 0 ? [...opts.artifactIds] : undefined;
+
+  return {
+    conversationKey,
+    ...(opts.threadKey ? { threadKey: opts.threadKey } : {}),
+    markdown,
+    ...(artifactIds ? { artifactIds } : {}),
+    actions,
+    ...(opts.channelMeta ? { channelMeta: opts.channelMeta } : {}),
+  };
+}
+
+/**
+ * Strict owner authorization check for channel envelopes.
+ * Hub and channel handlers MUST enforce this before completing/cancelling browser takeovers,
+ * resolving L2 approvals, or reviewing skill drafts.
+ */
+export function isAuthorizedOwner(env: Pick<InboundEnvelope, "sender">): boolean {
+  return env.sender?.isOwner === true;
+}
+
+function parseTakeoverPayload(
+  payload: Record<string, unknown>,
+): BrowserTakeoverChannelCommand | null {
+  if (payload.kind !== "browser_takeover") return null;
+  const decision = payload.decision;
+  if (decision !== "complete" && decision !== "cancel") return null;
+  if (typeof payload.takeoverId !== "string") return null;
+  const takeoverId = payload.takeoverId.trim();
+  if (!takeoverId || /\s/.test(takeoverId)) return null;
+
+  const rawNote =
+    typeof payload.note === "string"
+      ? payload.note.trim()
+      : decision === "cancel" && typeof payload.reason === "string"
+        ? payload.reason.trim()
+        : "";
+  return {
+    takeoverId,
+    decision,
+    ...(rawNote ? { note: rawNote } : {}),
+  };
+}
+
+function parseTakeoverSlashText(text: string): BrowserTakeoverChannelCommand | null {
+  const trimmed = text.trim();
+  const match = /^\/takeover(?:@[A-Za-z0-9_]+)?\s+(complete|cancel)\s+(\S+)(?:\s+([\s\S]+))?$/i.exec(
+    trimmed,
+  );
+  if (!match) return null;
+  const decision = match[1]!.toLowerCase() as "complete" | "cancel";
+  const takeoverId = match[2]!.trim();
+  if (!takeoverId) return null;
+  const note = match[3]?.trim();
+  return {
+    takeoverId,
+    decision,
+    ...(note ? { note } : {}),
+  };
+}
+
+/**
+ * Parses a browser takeover channel command from EITHER an interactive callback payload
+ * (`kind: "browser_takeover"`) OR a text slash command (`/takeover complete <id> [note]`,
+ * `/takeover cancel <id> [reason]`).
+ *
+ * Enforces strict owner guard (`isAuthorizedOwner(env)`) by default (`requireOwner: true`)
+ * so non-owner attempts return `null` unless a caller explicitly inspects with `{ requireOwner: false }`
+ * to emit an audit/block response.
+ */
+export function parseBrowserTakeoverChannelCommand(
+  env: Pick<InboundEnvelope, "sender" | "text" | "actionCallback">,
+  opts: { requireOwner?: boolean } = {},
+): BrowserTakeoverChannelCommand | null {
+  const requireOwner = opts.requireOwner ?? true;
+  if (requireOwner && !isAuthorizedOwner(env)) {
+    return null;
+  }
+
+  if (env.actionCallback) {
+    return parseTakeoverPayload(env.actionCallback.payload);
+  }
+
+  return parseTakeoverSlashText(env.text);
+}
+
 /**
  * Platform-agnostic Channel Gateway:
  * - Zero `if (platform === ...)` branching anywhere in core!
@@ -172,6 +432,8 @@ export function buildSkillDraftCard(
  * - Negotiates outbound capabilities (lossless code-block splitting + button degradation)
  */
 export class ChannelGateway {
+  public static readonly buildBrowserTakeoverCard = buildBrowserTakeoverCard;
+
   private readonly adapters = new Map<string, ChannelAdapter>();
   private readonly nonOwnerMode: NonOwnerPolicyMode;
 
@@ -180,6 +442,14 @@ export class ChannelGateway {
     opts: { nonOwnerMode?: NonOwnerPolicyMode } = {},
   ) {
     this.nonOwnerMode = opts.nonOwnerMode ?? "ignore";
+  }
+
+  public buildBrowserTakeoverCard(
+    conversationKey: string,
+    takeover: BrowserTakeoverCardInput,
+    opts: BrowserTakeoverCardOptions = {},
+  ): OutboundResponse {
+    return buildBrowserTakeoverCard(conversationKey, takeover, opts);
   }
 
   public register(adapter: ChannelAdapter): void {
@@ -221,7 +491,7 @@ export class ChannelGateway {
 
     // 2. Hard isOwner security gate for interactive callbacks & privileged slash commands
     if (env.actionCallback) {
-      if (!env.sender.isOwner) {
+      if (!isAuthorizedOwner(env)) {
         return { status: "non_owner_action_blocked" };
       }
       await this.dispatchAction(env, env.actionCallback.payload);
@@ -230,7 +500,7 @@ export class ChannelGateway {
 
     const parsedCmd = this.parseTextSlashCommand(env.text);
     if (parsedCmd) {
-      if (!env.sender.isOwner) {
+      if (!isAuthorizedOwner(env)) {
         return { status: "non_owner_action_blocked" };
       }
       if (parsedCmd.kind === "cancel") {
@@ -249,7 +519,7 @@ export class ChannelGateway {
     }
 
     // 3. Hard isOwner gate for normal conversational messages
-    if (!env.sender.isOwner) {
+    if (!isAuthorizedOwner(env)) {
       if (this.nonOwnerMode === "ignore") {
         return { status: "non_owner_ignored" };
       }
@@ -371,6 +641,15 @@ export class ChannelGateway {
         draftId: draftMatch[2],
       };
     }
+    const takeoverCmd = parseTakeoverSlashText(trimmed);
+    if (takeoverCmd) {
+      return {
+        kind: "browser_takeover",
+        decision: takeoverCmd.decision,
+        takeoverId: takeoverCmd.takeoverId,
+        ...(takeoverCmd.note ? { note: takeoverCmd.note } : {}),
+      };
+    }
     if (/^\/cancel\b/i.test(trimmed)) {
       return { kind: "cancel" };
     }
@@ -421,6 +700,27 @@ export class ChannelGateway {
           conversationKey: env.conversationKey,
           threadKey: env.threadKey,
           markdown: msg,
+          ...(env.channelMeta ? { channelMeta: env.channelMeta } : {}),
+        });
+      }
+      return;
+    }
+
+    const takeoverCmd = parseTakeoverPayload(payload);
+    if (takeoverCmd && this.handlers.resolveBrowserTakeover) {
+      const res = await this.handlers.resolveBrowserTakeover({
+        takeoverId: takeoverCmd.takeoverId,
+        decision: takeoverCmd.decision,
+        ...(takeoverCmd.note ? { note: takeoverCmd.note } : {}),
+        resolvedBy: `${env.channelId}:${env.sender.id}`,
+        envelope: env,
+      });
+      const feedback = res?.error ?? res?.message;
+      if (feedback && this.adapters.has(env.channelId)) {
+        await this.send(env.channelId, {
+          conversationKey: env.conversationKey,
+          threadKey: env.threadKey,
+          markdown: feedback,
           ...(env.channelMeta ? { channelMeta: env.channelMeta } : {}),
         });
       }

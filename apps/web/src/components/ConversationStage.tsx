@@ -49,6 +49,7 @@ import {
 } from "lucide-react";
 import {
   bindSessionToWorkstream,
+  cancelBrowserTakeover,
   fetchSessionEvents,
   fetchSessionRolloverChain,
   formatCompactNumber,
@@ -61,6 +62,7 @@ import {
   uploadArtifact,
   WORKSTREAM_STAGE_PRESETS,
   type BotSummary,
+  type BrowserTakeoverRecord,
   type DurableEventRecord,
   type LiveStepUsage,
   type NodeSummary,
@@ -75,6 +77,11 @@ import {
   type UploadedArtifactRef,
   type WorkstreamSummary,
 } from "../lib/api.js";
+import {
+  getTakeoverStatusMeta,
+  resolveTakeoverThumbnailUrl,
+  type BrowserTakeoverRouteParams,
+} from "../lib/browser-takeover-ux.js";
 import {
   buildConversationTimeline,
   computeCacheHitPercent,
@@ -91,12 +98,29 @@ import {
   type ToolExecutionStep,
   type TurnApprovalItem,
   type TurnChildReportItem,
+  type TurnTakeoverItem,
 } from "../lib/chat-stream.js";
 import {
   computeContextWaterLevel,
   formatRolloverBadge,
   formatTokenCompact,
 } from "../lib/rollover-chains.js";
+import {
+  buildRollbackResendPlan,
+  executeRollbackAndResend,
+  formatRollbackPartialFailureToast,
+  formatRollbackResendSuccessToast,
+  isSessionTurnActive,
+  mergeReloadedSessionEvents,
+  type ExecuteRollbackAndResendResult,
+  type MergeReloadedEventsResult,
+  type RollbackConfirmMode,
+  type RollbackResendPlan,
+  type RollbackRestoreSummary,
+  type RollbackSessionPayload,
+  type RollbackSessionResponse,
+  type RollbackSkipReason,
+} from "../lib/rollback-ux.js";
 import { copyTextToClipboard, formatShortcut, macDragRegionProps } from "../lib/platform.js";
 import {
   getDesktopRuntimeInfo,
@@ -109,6 +133,23 @@ import { useConfirm } from "./ConfirmDialog.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 import type { InspectorDiffMode, InspectorTab } from "./RightInspector.js";
 import { SessionPlanBar } from "./SessionPlanBar.js";
+
+export {
+  buildRollbackResendPlan,
+  executeRollbackAndResend,
+  formatRollbackPartialFailureToast,
+  formatRollbackResendSuccessToast,
+  isSessionTurnActive,
+  mergeReloadedSessionEvents,
+  type ExecuteRollbackAndResendResult,
+  type MergeReloadedEventsResult,
+  type RollbackConfirmMode,
+  type RollbackResendPlan,
+  type RollbackRestoreSummary,
+  type RollbackSessionPayload,
+  type RollbackSessionResponse,
+  type RollbackSkipReason,
+};
 
 hljs.registerLanguage("bash", hljsBash);
 hljs.registerLanguage("json", hljsJson);
@@ -191,6 +232,10 @@ export interface ConversationStageProps {
   onOpenSession?: (sessionId: string) => void;
   onOpenWorkstream?: (workstreamId: string) => void;
   onPromoteToWorkstream?: (session: SessionSummary) => void;
+  /** Optional live open browser takeovers from inbox for instant waiting_human -> in_progress status sync. */
+  pendingTakeovers?: BrowserTakeoverRecord[];
+  /** Optional handler to deep-link into BrowserTakeoverView for a specific takeover/profile. */
+  onOpenBrowserTakeover?: (params: BrowserTakeoverRouteParams) => void;
   onRefresh: () => void;
   onOpenInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
   onCreateNewSessionForBot: (botId: string) => void;
@@ -1917,36 +1962,242 @@ function StructuredApprovalCard({
   );
 }
 
+/**
+ * Inline Browser Takeover Card rendered chronologically in ConversationStage alongside
+ * StructuredApprovalCard for `browser_takeover_req` / `browser_takeover_res` durable events.
+ */
+function BrowserTakeoverCard({
+  hubUrl,
+  takeover,
+  liveOverrideStatus,
+  nodeLabel,
+  cancelling,
+  onTakeover,
+  onCancel,
+}: {
+  hubUrl: string;
+  takeover: TurnTakeoverItem;
+  liveOverrideStatus?: BrowserTakeoverRecord["status"];
+  nodeLabel?: string;
+  cancelling: boolean;
+  onTakeover?: (params: BrowserTakeoverRouteParams) => void;
+  onCancel: (takeoverId: string) => void;
+}) {
+  const [thumbFailed, setThumbFailed] = useState(false);
+  const effectiveStatus = liveOverrideStatus ?? takeover.status;
+  const statusMeta = getTakeoverStatusMeta(effectiveStatus);
+  const thumbUrl = resolveTakeoverThumbnailUrl(
+    hubUrl,
+    takeover.screenshotArtifactId,
+    takeover.screenshotUrl,
+  );
+
+  return (
+    <div
+      data-testid="browser-takeover-card"
+      data-takeover-id={takeover.takeoverId}
+      data-status={effectiveStatus}
+      style={{
+        border: `1px solid ${statusMeta.isOpen ? "var(--status-warn)" : "var(--border-hairline)"}`,
+        borderRadius: 10,
+        padding: "11px 14px",
+        background: statusMeta.isOpen ? "var(--status-warn-bg)" : "var(--bg-subtle)",
+        opacity: effectiveStatus === "cancelled" || effectiveStatus === "superseded" ? 0.78 : 1,
+        display: "flex",
+        flexDirection: "column",
+        gap: 8,
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          flexWrap: "wrap",
+        }}
+      >
+        <span
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 7,
+            fontWeight: 600,
+            fontSize: 13,
+            flexWrap: "wrap",
+          }}
+        >
+          <Globe
+            size={15}
+            color={statusMeta.isOpen ? "var(--status-warn)" : "var(--text-muted)"}
+            style={{ flexShrink: 0 }}
+          />
+          <span>浏览器人工接管</span>
+          {takeover.profileId && (
+            <span className="ui-badge mono" title="浏览器登录态档案">
+              {takeover.profileId}
+            </span>
+          )}
+          {(nodeLabel || takeover.nodeId) && (
+            <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)", fontWeight: 400 }}>
+              {nodeLabel || takeover.nodeId}
+            </span>
+          )}
+        </span>
+        <span className={`ui-badge ${statusMeta.badgeClass}`.trim()}>{statusMeta.label}</span>
+      </div>
+
+      {takeover.reason && (
+        <div
+          style={{
+            fontSize: 12.5,
+            lineHeight: 1.55,
+            color: "var(--text-primary)",
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+          }}
+        >
+          {takeover.reason}
+        </div>
+      )}
+
+      {takeover.hintUrl && (
+        <div
+          className="mono"
+          style={{
+            fontSize: 11.5,
+            color: "var(--text-muted)",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+          }}
+          title={takeover.hintUrl}
+        >
+          页面：{takeover.hintUrl}
+        </div>
+      )}
+
+      {thumbUrl && !thumbFailed && (
+        <div
+          style={{
+            borderRadius: 8,
+            overflow: "hidden",
+            border: "1px solid var(--border-hairline)",
+            background: "var(--bg-surface)",
+            maxWidth: 320,
+          }}
+        >
+          <img
+            src={thumbUrl}
+            alt="待接管浏览器页面缩略图"
+            loading="lazy"
+            onError={() => setThumbFailed(true)}
+            style={{
+              display: "block",
+              width: "100%",
+              maxHeight: 160,
+              objectFit: "cover",
+            }}
+          />
+        </div>
+      )}
+
+      {!statusMeta.isOpen && (takeover.resolutionNote || takeover.ssoStatus || takeover.resolvedUrl) && (
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            gap: 6,
+            alignItems: "center",
+            fontSize: 11.5,
+            color: "var(--text-secondary)",
+          }}
+        >
+          {takeover.ssoStatus && (
+            <span
+              className={`ui-badge ${takeover.ssoStatus === "healthy" ? "ui-badge-ok" : "ui-badge-warn"}`}
+            >
+              登录态：{takeover.ssoStatus === "healthy" ? "正常" : takeover.ssoStatus === "expired" ? "过期" : "异常"}
+            </span>
+          )}
+          {takeover.resolutionNote && <span>{takeover.resolutionNote}</span>}
+          {takeover.resolvedUrl && (
+            <span className="mono" style={{ color: "var(--text-muted)" }}>
+              {takeover.resolvedUrl}
+            </span>
+          )}
+        </div>
+      )}
+
+      {statusMeta.isOpen && (
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <button
+            type="button"
+            className="ui-btn ui-btn-primary ui-btn-sm"
+            onClick={() =>
+              onTakeover?.({
+                nodeId: takeover.nodeId || undefined,
+                profileId: takeover.profileId || undefined,
+                leaseId: takeover.leaseId || undefined,
+                takeoverId: takeover.takeoverId,
+                mode: "interactive",
+              })
+            }
+          >
+            <Globe size={13} />
+            <span>立即接管登录</span>
+          </button>
+          <button
+            type="button"
+            className="ui-btn ui-btn-danger-ghost ui-btn-sm"
+            disabled={cancelling}
+            onClick={() => onCancel(takeover.takeoverId)}
+          >
+            <span>{cancelling ? "取消中..." : "取消"}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 type TurnChronologicalBlock =
   | { kind: "tools"; key: string; tools: ToolExecutionStep[] }
-  | { kind: "approval"; key: string; approval: TurnApprovalItem };
+  | { kind: "approval"; key: string; approval: TurnApprovalItem }
+  | { kind: "takeover"; key: string; takeover: TurnTakeoverItem };
 
 /**
- * Interleaves tool execution batches and L2 approval cards in real chronological `seq` order
- * within a turn's unified Assistant Message Shell (PR-B-3 #1).
+ * Interleaves tool execution batches, L2 approval cards, and browser takeover cards in real
+ * chronological `seq` order within a turn's unified Assistant Message Shell (PR-B-3 #1 / PR-2).
  */
 function buildChronologicalWorkBlocks(
   turn: ConversationTurn,
   turnEvents: DurableEventRecord[],
 ): TurnChronologicalBlock[] {
-  if (turn.tools.length === 0 && turn.approvals.length === 0) return [];
-  if (turn.approvals.length === 0) {
+  const takeovers = turn.takeovers ?? [];
+  if (turn.tools.length === 0 && turn.approvals.length === 0 && takeovers.length === 0) return [];
+  if (turn.approvals.length === 0 && takeovers.length === 0) {
     return [{ kind: "tools", key: `tools_${turn.turnIndex}_0`, tools: turn.tools }];
   }
 
   const seqByEventId = new Map<string, number>();
   const seqByApprovalId = new Map<string, number>();
+  const seqByTakeoverId = new Map<string, number>();
   for (const evt of turnEvents) {
     seqByEventId.set(evt.eventId, evt.seq);
     if (evt.kind === "approval_req") {
       const aid = String(evt.payload?.approvalId ?? "");
       if (aid && !seqByApprovalId.has(aid)) seqByApprovalId.set(aid, evt.seq);
+    } else if (evt.kind === "browser_takeover_req") {
+      const tid = String(evt.payload?.takeoverId ?? evt.payload?.id ?? "");
+      if (tid && !seqByTakeoverId.has(tid)) seqByTakeoverId.set(tid, evt.seq);
     }
   }
 
   type TaggedItem =
     | { kind: "tool"; seq: number; order: number; step: ToolExecutionStep }
-    | { kind: "approval"; seq: number; order: number; approval: TurnApprovalItem };
+    | { kind: "approval"; seq: number; order: number; approval: TurnApprovalItem }
+    | { kind: "takeover"; seq: number; order: number; takeover: TurnTakeoverItem };
 
   const items: TaggedItem[] = [];
   turn.tools.forEach((step, idx) => {
@@ -1963,6 +2214,14 @@ function buildChronologicalWorkBlocks(
       seq: seqByApprovalId.get(approval.approvalId) ?? (turn.tools.length + idx),
       order: turn.tools.length + idx,
       approval,
+    });
+  });
+  takeovers.forEach((takeover, idx) => {
+    items.push({
+      kind: "takeover",
+      seq: seqByTakeoverId.get(takeover.takeoverId) ?? (turn.tools.length + turn.approvals.length + idx),
+      order: turn.tools.length + turn.approvals.length + idx,
+      takeover,
     });
   });
 
@@ -1985,12 +2244,19 @@ function buildChronologicalWorkBlocks(
   for (const item of items) {
     if (item.kind === "tool") {
       pendingTools.push(item.step);
-    } else {
+    } else if (item.kind === "approval") {
       flushTools();
       blocks.push({
         kind: "approval",
         key: `appr_${item.approval.approvalId}`,
         approval: item.approval,
+      });
+    } else {
+      flushTools();
+      blocks.push({
+        kind: "takeover",
+        key: `takeover_${item.takeover.takeoverId}`,
+        takeover: item.takeover,
       });
     }
   }
@@ -2250,11 +2516,18 @@ export function ConversationStage({
   onOpenSession,
   onOpenWorkstream,
   onPromoteToWorkstream,
+  pendingTakeovers = [],
+  onOpenBrowserTakeover,
   onRefresh,
   onOpenInspector,
   onCreateNewSessionForBot,
 }: ConversationStageProps) {
   const confirm = useConfirm();
+  const [cancellingTakeoverId, setCancellingTakeoverId] = useState<string | null>(null);
+  const liveTakeoverStatusById = useMemo(
+    () => new Map(pendingTakeovers.map((tk) => [tk.id, tk.status])),
+    [pendingTakeovers],
+  );
 
   // Seamless continuous rollover stream identity & multi-generation stitching (§4.2, §4.3)
   const [activeStreamSessionId, setActiveStreamSessionId] = useState<string>(session.id);
@@ -2375,8 +2648,7 @@ export function ConversationStage({
   const desktopPlatformRef = useRef<string | null>(null);
 
   const isRunning =
-    session.status === "running" ||
-    session.status === "checkpointing" ||
+    isSessionTurnActive(session.status) ||
     (activeStreamSessionId !== session.id && Boolean(optimisticMsg || liveText || liveThinking));
   const effectiveCwd = session.worktreePath || project?.repoPath || bot?.homeDir || "";
   const dragProps = useMemo(() => macDragRegionProps(Boolean(isMacOverlay)), [isMacOverlay]);
@@ -2844,19 +3116,22 @@ export function ConversationStage({
           eventsFetchAbortRef.current = null;
         }
         const incoming = res.events ?? [];
+        const preMerge = mergeReloadedSessionEvents(
+          eventsRef.current,
+          incoming,
+          loadedEarlierRef.current,
+        );
+        if (preMerge.resetLoadedEarlier) {
+          loadedEarlierRef.current = false;
+        }
         setEvents((prev) => {
-          if (!loadedEarlierRef.current || prev.length === 0 || incoming.length === 0) {
-            return incoming;
+          const merged = mergeReloadedSessionEvents(prev, incoming, loadedEarlierRef.current);
+          if (merged.resetLoadedEarlier) {
+            loadedEarlierRef.current = false;
           }
-          const incomingMinSeq = incoming[0]!.seq;
-          const preservedOlder = prev.filter((e) => e.seq < incomingMinSeq);
-          if (preservedOlder.length === 0) return incoming;
-          const bySeq = new Map<number, DurableEventRecord>();
-          for (const e of preservedOlder) bySeq.set(e.seq, e);
-          for (const e of incoming) bySeq.set(e.seq, e);
-          return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+          return merged.events;
         });
-        if (!loadedEarlierRef.current) {
+        if (!loadedEarlierRef.current || preMerge.resetLoadedEarlier) {
           setHasMoreEvents(Boolean(res.hasMore));
         }
         setLoadingEvents(false);
@@ -3691,8 +3966,22 @@ export function ConversationStage({
     }
   }
 
+  async function handleCancelTakeover(takeoverId: string) {
+    setCancellingTakeoverId(takeoverId);
+    try {
+      await cancelBrowserTakeover(hubUrl, takeoverId, { reason: "cockpit_conversation_cancelled" });
+      toast.info("已取消浏览器人工接管请求");
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "取消接管失败");
+    } finally {
+      setCancellingTakeoverId(null);
+    }
+  }
+
   // Inline rollback MUST always use Radix ConfirmDialog (P0-01, P0-09)
   async function handleInlineRollback(cp: CheckpointSummary) {
+    if (isRunning || sending || rollingBackTurn !== null) return;
     const filesHint =
       cp.filesChanged !== undefined ? `（本轮快照记录变更 ${cp.filesChanged} 个文件）` : "";
     const ok = await confirm({
@@ -3706,15 +3995,26 @@ export function ConversationStage({
 
     setRollingBackTurn(cp.turnIndex);
     try {
-      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}/rollback`, {
-        method: "POST",
-        body: JSON.stringify({
-          targetTurnIndex: cp.turnIndex,
-          refName: cp.refName,
-          ...(session.worktreePath ? { worktreePath: session.worktreePath } : {}),
-        }),
-      });
-      toast.success(`工作区已原子恢复到第 ${cp.turnIndex} 轮快照`);
+      const trimmedWorktreePath = session.worktreePath?.trim() || "";
+      const res = await hubFetch<RollbackSessionResponse>(
+        hubUrl,
+        `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}/rollback`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            targetTurnIndex: cp.turnIndex,
+            refName: cp.refName,
+            ...(trimmedWorktreePath ? { worktreePath: trimmedWorktreePath } : {}),
+          }),
+        },
+      );
+      loadedEarlierRef.current = false;
+      setEditingTurn(null);
+      toast.success(
+        res?.restored?.reason === "no_checkpoint_for_turn"
+          ? `已回滚对话至第 ${cp.turnIndex} 轮（该轮无代码快照，工作区文件保持不变）`
+          : `工作区已原子恢复到第 ${cp.turnIndex} 轮快照`,
+      );
       onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "回滚失败");
@@ -3723,44 +4023,80 @@ export function ConversationStage({
     }
   }
 
-  // True "Edit from Here" and "Retry" — rolls back to turnIndex - 1 (including Turn 0 = HEAD!) with confirmation, then re-submits (P0-09, P1-07)
-  async function handleRollbackAndResend(turnIndex: number, nextPrompt: string, actionLabel: string) {
+  // True "Edit from Here" and "Retry" — rolls back to turnIndex - 1 (worktree-aware 3-way confirm, partial-failure recovery & attachment preservation)
+  async function handleRollbackAndResend(
+    turnIndex: number,
+    nextPrompt: string,
+    actionLabel: string,
+    artifacts?: UploadedArtifactRef[],
+  ) {
     const cleanPrompt = nextPrompt.trim();
-    if (!cleanPrompt || isRunning || sending) return;
+    if (!cleanPrompt || isRunning || sending || rollingBackTurn !== null) return;
 
     const targetTurnIndex = Math.max(0, turnIndex - 1);
     const prevTurn = turns.find((t) => t.turnIndex === targetTurnIndex);
-    const targetRefName =
-      targetTurnIndex === 0 ? "HEAD" : prevTurn?.checkpoint?.refName ?? undefined;
-    const targetDesc =
-      targetTurnIndex === 0
-        ? "初始 HEAD 基线（将撤销第 1 轮起的代码与对话变更）"
-        : `第 ${targetTurnIndex} 轮结束状态（将撤销第 ${turnIndex} 轮及之后的变更）`;
-
-    const ok = await confirm({
-      title: `${actionLabel}（从第 ${turnIndex} 轮重新开始）？`,
-      description: `系统将先回滚会话状态${session.worktreePath ? "与 Git 工作区" : ""}至${targetDesc}，然后立即发送新指令。`,
-      detail: cleanPrompt.length > 120 ? `${cleanPrompt.slice(0, 120)}…` : cleanPrompt,
-      confirmLabel: `确认${actionLabel}`,
-      variant: "danger",
+    const plan = buildRollbackResendPlan({
+      turnIndex,
+      nextPrompt: cleanPrompt,
+      actionLabel,
+      worktreePath: session.worktreePath,
+      prevTurnCheckpointRefName: prevTurn?.checkpoint?.refName,
+      sessionStatus: session.status,
     });
+
+    const ok = await confirm(plan.confirm);
     if (!ok) return;
 
     setSending(true);
-    setEditingTurn(null);
     try {
-      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}/rollback`, {
-        method: "POST",
-        body: JSON.stringify({
-          targetTurnIndex,
-          ...(targetRefName ? { refName: targetRefName } : {}),
-          ...(session.worktreePath ? { worktreePath: session.worktreePath } : {}),
-        }),
+      await executeRollbackAndResend({
+        targetTurnIndex: plan.targetTurnIndex,
+        cleanPrompt,
+        actionLabel,
+        artifacts,
+        performRollback: () =>
+          hubFetch<RollbackSessionResponse>(
+            hubUrl,
+            `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}/rollback`,
+            {
+              method: "POST",
+              body: JSON.stringify(plan.payload),
+            },
+          ),
+        sendPrompt: (promptText, artifactRefs) => sendTurnPrompt(promptText, artifactRefs),
+        onRollbackSucceeded: () => {
+          setEditingTurn(null);
+          loadedEarlierRef.current = false;
+        },
+        onResendFailedAfterRollback: (draftPrompt, draftArtifacts) => {
+          setOptimisticMsg(null);
+          loadedEarlierRef.current = false;
+          onRefresh();
+          setPromptProgrammatically(draftPrompt);
+          if (draftArtifacts.length > 0) {
+            setAttachments((prev) => {
+              const existingIds = new Set(
+                prev
+                  .filter((a) => a.kind === "artifact" && a.artifact)
+                  .map((a) => a.artifact!.artifactId),
+              );
+              const restored: PendingAttachment[] = [];
+              for (const art of draftArtifacts) {
+                if (existingIds.has(art.artifactId)) continue;
+                restored.push({
+                  id: `retry_${art.artifactId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                  kind: "artifact",
+                  label: art.filename || art.mime,
+                  artifact: art,
+                });
+              }
+              return restored.length > 0 ? [...prev, ...restored] : prev;
+            });
+          }
+        },
+        onSuccessToast: (message) => toast.success(message),
+        onErrorToast: (message) => toast.error(message),
       });
-      await sendTurnPrompt(cleanPrompt);
-      toast.success(`已回退至第 ${targetTurnIndex} 轮并重新执行`);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : `${actionLabel}失败`);
     } finally {
       setSending(false);
     }
@@ -3930,6 +4266,7 @@ export function ConversationStage({
         turn.tools.length > 0 ||
         turn.delegations.length > 0 ||
         turn.approvals.length > 0 ||
+        (turn.takeovers?.length ?? 0) > 0 ||
         turn.assistantFinal ||
         turn.error ||
         turn.cancelled ||
@@ -4040,12 +4377,13 @@ export function ConversationStage({
                   <button
                     type="button"
                     className="ui-btn ui-btn-primary ui-btn-xs"
-                    disabled={!editingTurn.text.trim() || sending}
+                    disabled={!editingTurn.text.trim() || sending || isRunning || rollingBackTurn !== null}
                     onClick={() =>
                       void handleRollbackAndResend(
                         turn.turnIndex,
                         editingTurn.text,
                         "编辑重发",
+                        turn.userEvent?.artifacts,
                       )
                     }
                   >
@@ -4116,6 +4454,7 @@ export function ConversationStage({
                 <button
                   type="button"
                   className="ui-btn ui-btn-ghost ui-btn-xs"
+                  disabled={sending || rollingBackTurn !== null}
                   style={{ height: 20, padding: "0 5px", fontSize: 11 }}
                   onClick={() =>
                     setEditingTurn({ turnIndex: turn.turnIndex, text: parsedChannel.body })
@@ -4226,11 +4565,11 @@ export function ConversationStage({
               <ThinkingBlock text={turn.thinkingText} durationMs={turn.thinkingDurationMs} />
             ) : null}
 
-            {/* 2. Chronologically Interleaved Tool Groups & Structured L2 Approval Cards */}
+            {/* 2. Chronologically Interleaved Tool Groups, L2 Approval Cards & Browser Takeover Cards */}
             {chronologicalBlocks.map((block) =>
               block.kind === "tools" ? (
                 <ToolTimelineGroup key={block.key} tools={block.tools} />
-              ) : (
+              ) : block.kind === "approval" ? (
                 <StructuredApprovalCard
                   key={block.key}
                   approval={block.approval}
@@ -4240,6 +4579,24 @@ export function ConversationStage({
                       turn.cancelled,
                   )}
                   onResolve={(id, decision) => void handleResolveApproval(id, decision)}
+                />
+              ) : (
+                <BrowserTakeoverCard
+                  key={block.key}
+                  hubUrl={hubUrl}
+                  takeover={block.takeover}
+                  liveOverrideStatus={liveTakeoverStatusById.get(block.takeover.takeoverId)}
+                  nodeLabel={
+                    block.takeover.nodeId
+                      ? (() => {
+                          const targetNode = nodeById.get(block.takeover.nodeId);
+                          return targetNode ? formatNodeDisplay(targetNode) : block.takeover.nodeId;
+                        })()
+                      : undefined
+                  }
+                  cancelling={cancellingTakeoverId === block.takeover.takeoverId}
+                  onTakeover={onOpenBrowserTakeover}
+                  onCancel={(id) => void handleCancelTakeover(id)}
                 />
               ),
             )}
@@ -4421,7 +4778,7 @@ export function ConversationStage({
                         <button
                           type="button"
                           className="ui-btn ui-btn-xs"
-                          disabled={rollingBackTurn === turn.checkpoint.turnIndex}
+                          disabled={rollingBackTurn !== null || isRunning || sending}
                           onClick={() => void handleInlineRollback(turn.checkpoint!)}
                         >
                           <RotateCcw size={12} />
@@ -4469,9 +4826,14 @@ export function ConversationStage({
                     <button
                       type="button"
                       className="ui-btn ui-btn-ghost ui-btn-xs"
-                      disabled={sending}
+                      disabled={sending || rollingBackTurn !== null}
                       onClick={() =>
-                        void handleRollbackAndResend(turn.turnIndex, parsedChannel.body, "重试")
+                        void handleRollbackAndResend(
+                          turn.turnIndex,
+                          parsedChannel.body,
+                          "重试",
+                          turn.userEvent?.artifacts,
+                        )
                       }
                       title="回退本轮并重新生成回复"
                     >
@@ -4513,8 +4875,14 @@ export function ConversationStage({
                   <button
                     type="button"
                     className="ui-btn ui-btn-ghost ui-btn-xs"
+                    disabled={sending || rollingBackTurn !== null}
                     onClick={() =>
-                      void handleRollbackAndResend(turn.turnIndex, parsedChannel.body, "重试")
+                      void handleRollbackAndResend(
+                        turn.turnIndex,
+                        parsedChannel.body,
+                        "重试",
+                        turn.userEvent?.artifacts,
+                      )
                     }
                   >
                     <RefreshCw size={11} />
@@ -4548,8 +4916,14 @@ export function ConversationStage({
                   <button
                     type="button"
                     className="ui-btn ui-btn-xs"
+                    disabled={sending || rollingBackTurn !== null}
                     onClick={() =>
-                      void handleRollbackAndResend(turn.turnIndex, parsedChannel.body, "重试")
+                      void handleRollbackAndResend(
+                        turn.turnIndex,
+                        parsedChannel.body,
+                        "重试",
+                        turn.userEvent?.artifacts,
+                      )
                     }
                   >
                     <RefreshCw size={11} />
@@ -5919,9 +6293,11 @@ export function ConversationStage({
               placeholder={
                 rolloverChainInfo.isViewingOlderSegment
                   ? "当前为只读历史分段，请点击上方「回到最新段」继续对话..."
-                  : isRunning
-                    ? "任务运行中 · 输入内容回车可直接中途插话纠偏 (Live Steer)..."
-                    : `输入指令、${pasteShortcutLabel} 粘贴截图或拖拽文件（Enter 发送，Shift+Enter 换行）...`
+                  : session.status === "awaiting_approval"
+                    ? "等待高危操作审批中 · 可在上方审批、点击停止或输入实时纠偏..."
+                    : isRunning
+                      ? "任务运行中 · 输入内容回车可直接中途插话纠偏 (Live Steer)..."
+                      : `输入指令、${pasteShortcutLabel} 粘贴截图或拖拽文件（Enter 发送，Shift+Enter 换行）...`
               }
               style={{
                 width: "100%",

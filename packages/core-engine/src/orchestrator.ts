@@ -1,6 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   AcpPermissionPolicySchema,
+  BrowserProfileMetaUpsertSchema,
+  BrowserSsoStatusSchema,
+  BrowserTakeoverOriginSchema,
+  BrowserTakeoverStatusSchema,
   classifyToolCategory,
   computeTokenQuadrant,
   CowStrategySchema,
@@ -24,6 +28,12 @@ import {
   type ActiveRunReport,
   type ApprovalDecision,
   type ApprovalRequest,
+  type BrowserProfileMeta,
+  type BrowserProfileMetaUpsert,
+  type BrowserSsoStatus,
+  type BrowserTakeoverOrigin,
+  type BrowserTakeoverRecord,
+  type BrowserTakeoverStatus,
   type CanonicalTurnEvent,
   type CowStrategy,
   type CronJob,
@@ -46,6 +56,7 @@ import {
   type ProjectCreateInput,
   type ProjectRecord,
   type ProjectUpdateInput,
+  type RollbackSkipReason,
   type RolloverChainGeneration,
   type RolloverChainResponse,
   type SessionContextMode,
@@ -582,6 +593,54 @@ export interface RolloverAssessment {
   reason?: string;
 }
 
+export const DEFAULT_BROWSER_TAKEOVER_TTL_MS = 24 * 60 * 60_000;
+
+export interface CreateBrowserTakeoverParams {
+  id?: string;
+  sessionId: string;
+  botId?: string;
+  nodeId: string;
+  profileId: string;
+  leaseId?: string;
+  tabLabel?: string;
+  origin: BrowserTakeoverOrigin;
+  reason: string;
+  hintUrl?: string;
+  checkUrl?: string;
+  loginUrlPattern?: string;
+  screenshotArtifactId?: string;
+  turnIndex?: number;
+  expiresInMs?: number;
+}
+
+export interface ResolveBrowserTakeoverParams {
+  status: "completed" | "cancelled";
+  resolvedBy: string;
+  resolutionNote?: string;
+  resolvedUrl?: string;
+  ssoStatus?: BrowserSsoStatus;
+}
+
+export interface ResolveBrowserTakeoverResult {
+  takeover: BrowserTakeoverRecord;
+  shouldResume: boolean;
+  supersededReason?: string;
+}
+
+export interface PendingBrowserTakeoverFilter {
+  sessionId?: string;
+  nodeId?: string;
+  profileId?: string;
+}
+
+export interface BrowserTakeoverListFilter {
+  status?: "open" | BrowserTakeoverStatus | "all";
+  sessionId?: string;
+  nodeId?: string;
+  profileId?: string;
+  limit?: number;
+}
+
 export class IdempotencyConflictError extends Error {
   constructor(callerId: string, requestId: string) {
     super(`Idempotency conflict for (${callerId}, ${requestId}): payload hash mismatch`);
@@ -932,6 +991,18 @@ export class CoreOrchestrator {
         this.coreDb.db.prepare("DELETE FROM projects WHERE node_id = ?").run(nodeId);
       }
 
+      const now = Date.now();
+      this.coreDb.db
+        .prepare(
+          `UPDATE browser_takeovers
+           SET status = 'superseded',
+               resolved_by = COALESCE(resolved_by, 'system:node_deleted'),
+               resolution_note = COALESCE(resolution_note, 'Node deleted'),
+               updated_at = ?
+           WHERE node_id = ? AND status IN ('waiting_human', 'in_progress')`,
+        )
+        .run(now, nodeId);
+      this.coreDb.db.prepare("DELETE FROM browser_profiles_meta WHERE node_id = ?").run(nodeId);
       this.coreDb.db.prepare("DELETE FROM worktrees WHERE node_id = ?").run(nodeId);
       this.coreDb.db.prepare("DELETE FROM nodes WHERE id = ?").run(nodeId);
     });
@@ -1428,6 +1499,9 @@ export class CoreOrchestrator {
       this.coreDb.db
         .prepare("UPDATE cron_jobs SET bot_id = NULL, enabled = 0 WHERE bot_id = ?")
         .run(existing.id);
+      this.coreDb.db
+        .prepare("UPDATE browser_takeovers SET bot_id = NULL WHERE bot_id = ?")
+        .run(existing.id);
       this.coreDb.db.prepare("DELETE FROM bots WHERE id = ?").run(existing.id);
     });
 
@@ -1920,6 +1994,17 @@ export class CoreOrchestrator {
                WHERE workstream_id = ? AND archived = 0`,
             )
             .run(now, id);
+          const supersedeTakeover = this.coreDb.db.prepare(
+            `UPDATE browser_takeovers
+             SET status = 'superseded',
+                 resolved_by = COALESCE(resolved_by, 'system:workstream_archived'),
+                 resolution_note = COALESCE(resolution_note, 'Workstream archived'),
+                 updated_at = ?
+             WHERE session_id = ? AND status IN ('waiting_human', 'in_progress')`,
+          );
+          for (const sid of archivedSessionIds) {
+            supersedeTakeover.run(now, sid);
+          }
         }
       }
     });
@@ -2757,22 +2842,37 @@ export class CoreOrchestrator {
         ? existing.contextMode
         : SessionContextModeSchema.parse(patch.contextMode);
 
-    this.coreDb.db
-      .prepare(
-        `UPDATE sessions
-         SET title = ?, archived = ?, pinned = ?, workstream_id = ?, stage_tag = ?, context_mode = ?, updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(
-        nextTitle,
-        nextArchived ? 1 : 0,
-        nextPinned ? 1 : 0,
-        nextWorkstreamId,
-        nextStageTag,
-        nextContextMode,
-        Date.now(),
-        sessionId,
-      );
+    const now = Date.now();
+    this.coreDb.transaction(() => {
+      this.coreDb.db
+        .prepare(
+          `UPDATE sessions
+           SET title = ?, archived = ?, pinned = ?, workstream_id = ?, stage_tag = ?, context_mode = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextTitle,
+          nextArchived ? 1 : 0,
+          nextPinned ? 1 : 0,
+          nextWorkstreamId,
+          nextStageTag,
+          nextContextMode,
+          now,
+          sessionId,
+        );
+      if (nextArchived && !existing.archived) {
+        this.coreDb.db
+          .prepare(
+            `UPDATE browser_takeovers
+             SET status = 'superseded',
+                 resolved_by = COALESCE(resolved_by, 'system:session_archived'),
+                 resolution_note = COALESCE(resolution_note, 'Session archived'),
+                 updated_at = ?
+             WHERE session_id = ? AND status IN ('waiting_human', 'in_progress')`,
+          )
+          .run(now, sessionId);
+      }
+    });
     const updated = this.getSession(sessionId);
     return updated ? this.attachSessionPreviews([updated])[0]! : null;
   }
@@ -2957,6 +3057,7 @@ export class CoreOrchestrator {
       "DELETE FROM pending_child_reports WHERE parent_session_id = ? OR child_session_id = ?",
     );
     const delBatches = this.coreDb.db.prepare("DELETE FROM delegation_batches WHERE parent_session_id = ?");
+    const delTakeovers = this.coreDb.db.prepare("DELETE FROM browser_takeovers WHERE session_id = ?");
     const clearArtifacts = this.coreDb.db.prepare("UPDATE artifacts SET session_id = NULL WHERE session_id = ?");
     const clearCron = this.coreDb.db.prepare("UPDATE cron_jobs SET session_id = NULL WHERE session_id = ?");
     const clearRolledOverTo = this.coreDb.db.prepare(
@@ -2972,6 +3073,7 @@ export class CoreOrchestrator {
       delFts.run(id);
       delReports.run(id, id);
       delBatches.run(id);
+      delTakeovers.run(id);
       clearArtifacts.run(id);
       clearCron.run(id);
       clearRolledOverTo.run(id);
@@ -3901,6 +4003,16 @@ export class CoreOrchestrator {
         "UPDATE sessions SET status = 'closed', rolled_over_to = ?, continuity_brief = ?, updated_at = ? WHERE id = ?",
       )
       .run(nextSessionId, brief, now, initialSess.id);
+    this.coreDb.db
+      .prepare(
+        `UPDATE browser_takeovers
+         SET status = 'superseded',
+             resolved_by = COALESCE(resolved_by, 'system:session_rollover'),
+             resolution_note = COALESCE(resolution_note, ?),
+             updated_at = ?
+         WHERE session_id = ? AND status IN ('waiting_human', 'in_progress')`,
+      )
+      .run(`Superseded by rollover to ${nextSessionId}`, now, initialSess.id);
     this.liveStepUsageBySession.delete(initialSess.id);
 
     const event = this.appendEventInTx(
@@ -4104,18 +4216,46 @@ export class CoreOrchestrator {
         }
       }
 
-      // 3. Cross-Provider / Non-Native-Rollback Handoff: when turnCount > 0 && !nativeSessionRef
-      if (!rolledOverFrom && activeSess.turnCount > 0 && !activeSess.nativeSessionRef) {
-        const recentEvents = this.listSessionEvents(activeSess.id, { tail: 100 });
+      // 3. Cross-Provider / Non-Native-Rollback Handoff: when !nativeSessionRef and either
+      //    turnCount > 0 or a carried continuityBrief exists (e.g. rollover successor Turn-1 retry).
+      if (
+        !rolledOverFrom &&
+        !activeSess.nativeSessionRef &&
+        (activeSess.turnCount > 0 || Boolean(activeSess.continuityBrief?.trim()))
+      ) {
+        const recentRows = this.coreDb.db
+          .prepare(
+            `SELECT turn_index, kind, payload_json
+             FROM session_events
+             WHERE session_id = ?
+               AND superseded = 0
+               AND kind IN ('user_msg', 'child_report', 'assistant_final')
+             ORDER BY seq DESC
+             LIMIT 16`,
+          )
+          .all(activeSess.id) as Array<{
+          turn_index: number;
+          kind: string;
+          payload_json: string;
+        }>;
+        recentRows.reverse();
+
         const recentTurns: HandoffTurnSummary[] = [];
-        for (const ev of recentEvents) {
-          const p = (ev.payload && typeof ev.payload === "object"
-            ? ev.payload
-            : {}) as Record<string, unknown>;
-          if ((ev.kind === "user_msg" || ev.kind === "child_report") && typeof p.text === "string") {
-            recentTurns.push({ turnIndex: ev.turnIndex, role: "user", text: p.text });
-          } else if (ev.kind === "assistant_final" && typeof p.finalText === "string") {
-            recentTurns.push({ turnIndex: ev.turnIndex, role: "assistant", text: p.finalText });
+        for (const row of recentRows) {
+          let p: Record<string, unknown> = {};
+          try {
+            const parsed = JSON.parse(row.payload_json) as unknown;
+            if (parsed && typeof parsed === "object") {
+              p = parsed as Record<string, unknown>;
+            }
+          } catch {
+            continue;
+          }
+          const turnIndex = Number(row.turn_index);
+          if ((row.kind === "user_msg" || row.kind === "child_report") && typeof p.text === "string") {
+            recentTurns.push({ turnIndex, role: "user", text: p.text });
+          } else if (row.kind === "assistant_final" && typeof p.finalText === "string") {
+            recentTurns.push({ turnIndex, role: "assistant", text: p.finalText });
           }
         }
         dispatchedUserPrompt = buildCoreHandoffPrompt({
@@ -4827,9 +4967,75 @@ export class CoreOrchestrator {
   }
 
   /**
-   * Prepare session state for "Edit from here" rollback to turn N (including 0 for HEAD baseline).
-   * Marks post-rollback events as superseded, removes their FTS5 entries, records a durable `rollback`
-   * event, and increments generation so subsequent turns never collide with rolled-back turn indices.
+   * Read-only pre-flight check verifying that a session is eligible to roll back to `targetTurn`.
+   * Reused both before external side effects (e.g. `worktree.restore`) and inside `prepareRollback`.
+   */
+  public assertCanRollback(sessionId: string, targetTurn: number): SessionRecord {
+    const sess = this.getSession(sessionId);
+    if (!sess) {
+      throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${sessionId}`);
+    }
+    if (sess.status === "closed" || sess.rolledOverTo !== null) {
+      throw new GuardrailError(
+        "SESSION_CLOSED",
+        sess.rolledOverTo !== null
+          ? `Session ${sess.id} has already rolled over to ${sess.rolledOverTo} and cannot be rolled back`
+          : `Session ${sess.id} is closed and cannot be rolled back`,
+      );
+    }
+    if (sess.status === "checkpointing") {
+      throw new GuardrailError("CHECKPOINT_IN_PROGRESS", "Wait for active checkpoint barrier before rollback");
+    }
+    if (!Number.isInteger(targetTurn) || targetTurn < 0 || targetTurn > sess.turnCount) {
+      throw new GuardrailError(
+        "INVALID_ROLLBACK_TARGET",
+        `targetTurn must be an integer between 0 and ${sess.turnCount} (got ${String(targetTurn)})`,
+      );
+    }
+    return sess;
+  }
+
+  /**
+   * Looks up the latest non-superseded Git checkpoint event recorded for `(sessionId, turnIndex)`.
+   */
+  public getLatestCheckpointForTurn(
+    sessionId: string,
+    turnIndex: number,
+  ): { refName: string; commitOid?: string } | null {
+    if (!Number.isInteger(turnIndex) || turnIndex < 0) return null;
+    const row = this.coreDb.db
+      .prepare(
+        `SELECT payload_json
+         FROM session_events
+         WHERE session_id = ? AND turn_index = ? AND kind = 'checkpoint' AND superseded = 0
+         ORDER BY seq DESC
+         LIMIT 1`,
+      )
+      .get(sessionId, turnIndex) as { payload_json: string } | undefined;
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.payload_json) as {
+        refName?: unknown;
+        commitOid?: unknown;
+      };
+      const refName = typeof parsed.refName === "string" ? parsed.refName.trim() : "";
+      if (!refName) return null;
+      const commitOid =
+        typeof parsed.commitOid === "string" && parsed.commitOid.trim().length > 0
+          ? parsed.commitOid.trim()
+          : undefined;
+      return commitOid ? { refName, commitOid } : { refName };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Prepare session state for "Edit from here" rollback to turn N (including 0 for baseline).
+   * Marks post-rollback events as superseded, removes their FTS5 entries, cancels active runs
+   * (enqueuing a control-lane `node.cancel` when needed), retires stale outbox effects,
+   * recomputes step_count/usage/plan projections, records a durable `rollback` event,
+   * and increments generation so subsequent turns never collide with rolled-back turn indices.
    */
   public prepareRollback(params: {
     sessionId: string;
@@ -4838,23 +5044,17 @@ export class CoreOrchestrator {
     refName?: string;
     restoredFiles?: number;
     removedExtraFiles?: string[];
+    restoreSkippedReason?: RollbackSkipReason;
   }): SessionRecord {
-    const sess = this.getSession(params.sessionId);
-    if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
-    if (sess.status === "checkpointing") {
-      throw new GuardrailError("CHECKPOINT_IN_PROGRESS", "Wait for active checkpoint barrier before rollback");
-    }
-    if (!Number.isInteger(params.targetTurn) || params.targetTurn < 0) {
-      throw new GuardrailError(
-        "INVALID_ROLLBACK_TARGET",
-        `targetTurn must be an integer >= 0 (got ${String(params.targetTurn)})`,
-      );
-    }
-    const nextGen = sess.generation + 1;
     const now = Date.now();
     let published: DurableEventBroadcast | null = null;
+    let resolvedSessionId = params.sessionId;
 
     this.coreDb.transaction(() => {
+      const sess = this.assertCanRollback(params.sessionId, params.targetTurn);
+      resolvedSessionId = sess.id;
+      const nextGen = sess.generation + 1;
+
       // Mark superseded events after targetTurn so continuing from a rolled-back turn never collides
       this.coreDb.db
         .prepare(
@@ -4868,20 +5068,66 @@ export class CoreOrchestrator {
         .prepare("DELETE FROM session_fts WHERE session_id = ? AND turn_index > ?")
         .run(sess.id, params.targetTurn);
 
-      // Cancel any in-flight jobs and retire stale queued turn effects
+      // Supersede any open browser_takeovers belonging to rolled-back turns (or unturned)
+      this.coreDb.db
+        .prepare(
+          `UPDATE browser_takeovers
+           SET status = 'superseded',
+               resolved_by = COALESCE(resolved_by, 'system:rollback'),
+               resolution_note = COALESCE(resolution_note, ?),
+               updated_at = ?
+           WHERE session_id = ?
+             AND status IN ('waiting_human', 'in_progress')
+             AND (turn_index IS NULL OR turn_index > ?)`,
+        )
+        .run(`Superseded by rollback to turn ${params.targetTurn}`, now, sess.id, params.targetTurn);
+
+      // Detect whether an active run exists before cancelling jobs so we can emit a control-lane node.cancel
+      const activeRunRow = this.coreDb.db
+        .prepare(
+          `SELECT 1 AS has_active FROM jobs
+           WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval', 'stalled')
+           LIMIT 1`,
+        )
+        .get(sess.id) as { has_active: number } | undefined;
+      const hadActiveRun = Boolean(activeRunRow);
+
+      // Cancel any in-flight, stalled, or interrupted_unknown jobs
       this.coreDb.db
         .prepare(
           `UPDATE jobs SET state = 'cancelled', error_text = 'rollback', finished_at = ?
-           WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval')`,
+           WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval', 'stalled', 'interrupted_unknown')`,
         )
         .run(now, sess.id);
 
+      // Retire stale pending/inflight turn, approval, and checkpoint outbox effects
       this.coreDb.db
         .prepare(
           `UPDATE outbox_effects SET status = 'retired', last_error = 'rollback', updated_at = ?
-           WHERE session_id = ? AND effect_type = 'node.run_turn' AND status IN ('pending', 'inflight')`,
+           WHERE session_id = ?
+             AND effect_type IN ('node.run_turn', 'policy.approval_resolve', 'git.checkpoint')
+             AND status IN ('pending', 'inflight')`,
         )
         .run(now, sess.id);
+
+      // If an active run was cancelled, enqueue a high-priority control-lane node.cancel in the same transaction
+      if (hadActiveRun) {
+        const effId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+        this.coreDb.db
+          .prepare(
+            `INSERT INTO outbox_effects (id, lane, session_id, generation, effect_type, target, payload_json, status, created_at, updated_at)
+             VALUES (?, 'control', ?, ?, 'node.cancel', ?, ?, 'pending', ?, ?)`,
+          )
+          .run(
+            effId,
+            sess.id,
+            nextGen,
+            sess.nodeId,
+            JSON.stringify({ sessionId: sess.id, newGeneration: nextGen, reason: "rollback" }),
+            now,
+            now,
+          );
+      }
 
       // Restore latest_plan_json from the last non-superseded plan_update at or before targetTurn
       const lastPlanRow = this.coreDb.db
@@ -4973,10 +5219,21 @@ export class CoreOrchestrator {
         }
       }
 
+      // Recompute step_count from non-superseded tool_call events at or before targetTurn
+      const stepCountRow = this.coreDb.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM session_events
+           WHERE session_id = ? AND turn_index <= ? AND superseded = 0 AND kind = 'tool_call'`,
+        )
+        .get(sess.id, params.targetTurn) as { cnt: number } | undefined;
+      const restoredStepCount = Number(stepCountRow?.cnt ?? 0);
+
       this.coreDb.db
         .prepare(
           `UPDATE sessions SET
              turn_count = ?,
+             step_count = ?,
              generation = ?,
              status = 'idle',
              native_session_ref = CASE WHEN ? THEN native_session_ref ELSE NULL END,
@@ -4989,6 +5246,7 @@ export class CoreOrchestrator {
         )
         .run(
           params.targetTurn,
+          restoredStepCount,
           nextGen,
           params.supportsNativeRollback ? 1 : 0,
           restoredPlanJson,
@@ -5000,6 +5258,7 @@ export class CoreOrchestrator {
         );
       this.liveStepUsageBySession.delete(sess.id);
 
+      const trimmedRefName = params.refName?.trim();
       published = this.appendEventInTx(
         sess.id,
         params.targetTurn,
@@ -5008,7 +5267,8 @@ export class CoreOrchestrator {
         {
           targetTurnIndex: params.targetTurn,
           previousTurnCount: sess.turnCount,
-          refName: params.refName ?? (params.targetTurn === 0 ? "HEAD" : undefined),
+          ...(trimmedRefName ? { refName: trimmedRefName } : {}),
+          ...(params.restoreSkippedReason ? { restoreSkippedReason: params.restoreSkippedReason } : {}),
           ...(params.restoredFiles !== undefined ? { restoredFiles: params.restoredFiles } : {}),
           ...(params.removedExtraFiles !== undefined ? { removedExtraFiles: params.removedExtraFiles } : {}),
           supportsNativeRollback: params.supportsNativeRollback,
@@ -5021,7 +5281,7 @@ export class CoreOrchestrator {
       this.eventBus.emitDurable(published);
     }
 
-    return this.getSession(sess.id)!;
+    return this.getSession(resolvedSessionId)!;
   }
 
   // ---------- Cascade Cancel ----------
@@ -5092,6 +5352,53 @@ export class CoreOrchestrator {
              WHERE parent_session_id = ? AND status IN ('open', 'flushed')`,
           )
           .run(now, s.id);
+
+        const openTakeovers = this.coreDb.db
+          .prepare(
+            `SELECT id, node_id, profile_id, lease_id, turn_index
+             FROM browser_takeovers
+             WHERE session_id = ? AND status IN ('waiting_human', 'in_progress')
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(s.id) as Array<{
+          id: string;
+          node_id: string;
+          profile_id: string;
+          lease_id: string | null;
+          turn_index: number | null;
+        }>;
+        if (openTakeovers.length > 0) {
+          this.coreDb.db
+            .prepare(
+              `UPDATE browser_takeovers
+               SET status = 'cancelled',
+                   resolved_by = 'system:session_cancel',
+                   resolution_note = COALESCE(resolution_note, ?),
+                   updated_at = ?
+               WHERE session_id = ? AND status IN ('waiting_human', 'in_progress')`,
+            )
+            .run(reason, now, s.id);
+          for (const tk of openTakeovers) {
+            published.push(
+              this.appendEventInTx(
+                s.id,
+                tk.turn_index ?? s.turn_count,
+                nextGen,
+                "browser_takeover_res",
+                {
+                  takeoverId: tk.id,
+                  nodeId: tk.node_id,
+                  profileId: tk.profile_id,
+                  ...(tk.lease_id ? { leaseId: tk.lease_id } : {}),
+                  status: "cancelled",
+                  resolvedBy: "system:session_cancel",
+                  resolutionNote: reason,
+                },
+                now,
+              ),
+            );
+          }
+        }
 
         // Emit high-priority 'control' lane cancel effect
         const effId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
@@ -7882,7 +8189,7 @@ export class CoreOrchestrator {
             status: string;
           }
         | undefined;
-      if (!row || row.status === "done" || row.status === "dead") return;
+      if (!row || row.status === "done" || row.status === "dead" || row.status === "retired") return;
 
       // Never auto-retry side-effecting node.run_turn if dispatch failed ambiguously unless explicitly retryable
       if (!retryable || row.attempts >= maxAttempts) {
@@ -8166,7 +8473,614 @@ export class CoreOrchestrator {
     return reaped;
   }
 
+  // ---------- Browser Takeovers & Profile Metadata ----------
+
+  public createBrowserTakeover(params: CreateBrowserTakeoverParams): BrowserTakeoverRecord {
+    const origin = BrowserTakeoverOriginSchema.parse(params.origin);
+    const nodeId = params.nodeId.trim();
+    const profileId = params.profileId.trim();
+    if (!nodeId || !profileId) {
+      throw new GuardrailError(
+        "INVALID_TAKEOVER_PARAMS",
+        "nodeId and profileId must be non-empty strings",
+      );
+    }
+
+    let published: DurableEventBroadcast | null = null;
+    const record = this.coreDb.transaction(() => {
+      const sess = this.getSession(params.sessionId);
+      if (!sess) {
+        throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
+      }
+      if (sess.status === "closed" || sess.rolledOverTo !== null) {
+        throw new GuardrailError(
+          "SESSION_CLOSED",
+          sess.rolledOverTo !== null
+            ? `Session ${sess.id} has already rolled over to ${sess.rolledOverTo}`
+            : `Session ${sess.id} is closed`,
+        );
+      }
+
+      const now = Date.now();
+      const id = params.id?.trim() || `btk_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      const botId = params.botId?.trim() || sess.botId || null;
+      const leaseId = params.leaseId?.trim() || null;
+      const tabLabel = params.tabLabel?.trim() || null;
+      const status: BrowserTakeoverStatus =
+        origin === "human_interrupt" ? "in_progress" : "waiting_human";
+      const reason = params.reason.trim();
+      const hintUrl = params.hintUrl?.trim() || null;
+      const checkUrl = params.checkUrl?.trim() || null;
+      const loginUrlPattern = params.loginUrlPattern?.trim() || null;
+      const screenshotArtifactId = params.screenshotArtifactId?.trim() || null;
+      const requestedGeneration = sess.generation;
+      const turnIndex =
+        params.turnIndex !== undefined && Number.isFinite(params.turnIndex)
+          ? Math.max(0, Math.trunc(params.turnIndex))
+          : sess.turnCount;
+      const ttlMs =
+        params.expiresInMs !== undefined && Number.isFinite(params.expiresInMs)
+          ? Math.trunc(params.expiresInMs)
+          : DEFAULT_BROWSER_TAKEOVER_TTL_MS;
+      const expiresAt = now + ttlMs;
+
+      this.coreDb.db
+        .prepare(
+          `INSERT INTO browser_takeovers (
+             id, session_id, bot_id, node_id, profile_id, lease_id, tab_label,
+             origin, status, reason, hint_url, check_url, login_url_pattern,
+             screenshot_artifact_id, requested_generation, turn_index,
+             created_at, updated_at, expires_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          sess.id,
+          botId,
+          nodeId,
+          profileId,
+          leaseId,
+          tabLabel,
+          origin,
+          status,
+          reason,
+          hintUrl,
+          checkUrl,
+          loginUrlPattern,
+          screenshotArtifactId,
+          requestedGeneration,
+          turnIndex,
+          now,
+          now,
+          expiresAt,
+        );
+
+      published = this.appendEventInTx(
+        sess.id,
+        turnIndex,
+        requestedGeneration,
+        "browser_takeover_req",
+        {
+          takeoverId: id,
+          nodeId,
+          profileId,
+          ...(leaseId ? { leaseId } : {}),
+          ...(tabLabel ? { tabLabel } : {}),
+          origin,
+          status,
+          reason,
+          ...(hintUrl ? { hintUrl } : {}),
+          ...(checkUrl ? { checkUrl } : {}),
+          ...(loginUrlPattern ? { loginUrlPattern } : {}),
+          ...(screenshotArtifactId ? { screenshotArtifactId } : {}),
+          requestedGeneration,
+          expiresAt,
+        },
+        now,
+      );
+
+      return this.getBrowserTakeover(id)!;
+    });
+
+    if (published) {
+      this.eventBus.emitDurable(published);
+    }
+
+    return record;
+  }
+
+  public markBrowserTakeoverInProgress(takeoverId: string): BrowserTakeoverRecord | null {
+    return this.coreDb.transaction(() => {
+      const now = Date.now();
+      this.coreDb.db
+        .prepare(
+          `UPDATE browser_takeovers
+           SET status = 'in_progress', updated_at = ?
+           WHERE id = ? AND status = 'waiting_human'`,
+        )
+        .run(now, takeoverId);
+      return this.getBrowserTakeover(takeoverId);
+    });
+  }
+
+  public resolveBrowserTakeover(
+    takeoverId: string,
+    params: ResolveBrowserTakeoverParams,
+  ): ResolveBrowserTakeoverResult {
+    if (params.status !== "completed" && params.status !== "cancelled") {
+      throw new GuardrailError(
+        "INVALID_TAKEOVER_STATUS",
+        `Invalid takeover resolution status: ${String(params.status)}`,
+      );
+    }
+    const ssoStatus: BrowserSsoStatus | null =
+      params.ssoStatus !== undefined ? BrowserSsoStatusSchema.parse(params.ssoStatus) : null;
+    const resolvedBy = params.resolvedBy.trim() || "human";
+    const resolutionNote = params.resolutionNote?.trim() || null;
+    const resolvedUrl = params.resolvedUrl?.trim() || null;
+
+    let published: DurableEventBroadcast | null = null;
+    const result = this.coreDb.transaction((): ResolveBrowserTakeoverResult => {
+      const existing = this.getBrowserTakeover(takeoverId);
+      if (!existing) {
+        throw new GuardrailError("TAKEOVER_NOT_FOUND", `Unknown browser takeover: ${takeoverId}`);
+      }
+
+      const now = Date.now();
+      const sess = this.getSession(existing.sessionId);
+      let supersededReason: string | undefined;
+      if (!sess) {
+        supersededReason = "session_not_found";
+      } else if (sess.rolledOverTo !== null) {
+        supersededReason = "session_rolled_over";
+      } else if (sess.status === "closed") {
+        supersededReason = "session_closed";
+      } else if (sess.generation > existing.requestedGeneration) {
+        supersededReason = "generation_advanced";
+      }
+
+      const nextStatus: BrowserTakeoverStatus = supersededReason ? "superseded" : params.status;
+      const info = this.coreDb.db
+        .prepare(
+          `UPDATE browser_takeovers
+           SET status = ?,
+               resolved_by = ?,
+               resolution_note = ?,
+               resolved_url = ?,
+               sso_status = ?,
+               updated_at = ?
+           WHERE id = ? AND status IN ('waiting_human', 'in_progress')`,
+        )
+        .run(nextStatus, resolvedBy, resolutionNote, resolvedUrl, ssoStatus, now, takeoverId);
+
+      if (Number(info.changes) === 0) {
+        throw new GuardrailError(
+          "TAKEOVER_ALREADY_RESOLVED",
+          `Browser takeover ${takeoverId} is already resolved (${existing.status})`,
+        );
+      }
+
+      const takeover = this.getBrowserTakeover(takeoverId)!;
+      if (supersededReason) {
+        return {
+          takeover,
+          shouldResume: false,
+          supersededReason,
+        };
+      }
+
+      published = this.appendEventInTx(
+        sess!.id,
+        takeover.turnIndex ?? sess!.turnCount,
+        sess!.generation,
+        "browser_takeover_res",
+        {
+          takeoverId: takeover.id,
+          nodeId: takeover.nodeId,
+          profileId: takeover.profileId,
+          ...(takeover.leaseId ? { leaseId: takeover.leaseId } : {}),
+          status: takeover.status,
+          resolvedBy,
+          ...(resolvedUrl ? { resolvedUrl } : {}),
+          ...(ssoStatus ? { ssoStatus } : {}),
+          ...(resolutionNote ? { resolutionNote } : {}),
+        },
+        now,
+      );
+
+      return {
+        takeover,
+        shouldResume: true,
+      };
+    });
+
+    if (published) {
+      this.eventBus.emitDurable(published);
+    }
+
+    return result;
+  }
+
+  public getBrowserTakeover(takeoverId: string): BrowserTakeoverRecord | null {
+    const row = this.coreDb.db
+      .prepare("SELECT * FROM browser_takeovers WHERE id = ?")
+      .get(takeoverId) as Record<string, unknown> | undefined;
+    return row ? this.mapBrowserTakeoverRow(row) : null;
+  }
+
+  public listPendingBrowserTakeovers(
+    filter?: PendingBrowserTakeoverFilter,
+  ): BrowserTakeoverRecord[] {
+    const conditions: string[] = ["status IN ('waiting_human', 'in_progress')"];
+    const sqlParams: Array<string | number> = [];
+    if (filter?.sessionId) {
+      conditions.push("session_id = ?");
+      sqlParams.push(filter.sessionId);
+    }
+    if (filter?.nodeId) {
+      conditions.push("node_id = ?");
+      sqlParams.push(filter.nodeId);
+    }
+    if (filter?.profileId) {
+      conditions.push("profile_id = ?");
+      sqlParams.push(filter.profileId);
+    }
+    const rows = this.coreDb.db
+      .prepare(
+        `SELECT *
+         FROM browser_takeovers
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(...sqlParams) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapBrowserTakeoverRow(row));
+  }
+
+  public listBrowserTakeovers(filter?: BrowserTakeoverListFilter): BrowserTakeoverRecord[] {
+    const conditions: string[] = [];
+    const sqlParams: Array<string | number> = [];
+    const statusFilter = filter?.status;
+
+    if (statusFilter === "open") {
+      conditions.push("status IN ('waiting_human', 'in_progress')");
+    } else if (statusFilter !== undefined && statusFilter !== "all") {
+      const validStatus = BrowserTakeoverStatusSchema.parse(statusFilter);
+      conditions.push("status = ?");
+      sqlParams.push(validStatus);
+    }
+    if (filter?.sessionId) {
+      conditions.push("session_id = ?");
+      sqlParams.push(filter.sessionId);
+    }
+    if (filter?.nodeId) {
+      conditions.push("node_id = ?");
+      sqlParams.push(filter.nodeId);
+    }
+    if (filter?.profileId) {
+      conditions.push("profile_id = ?");
+      sqlParams.push(filter.profileId);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const isOpenOrder =
+      statusFilter === "open" || statusFilter === "waiting_human" || statusFilter === "in_progress";
+    const orderClause = isOpenOrder
+      ? "ORDER BY created_at ASC, rowid ASC"
+      : "ORDER BY created_at DESC, rowid DESC";
+    const limit =
+      filter?.limit !== undefined && Number.isFinite(filter.limit)
+        ? Math.max(1, Math.min(1000, Math.trunc(filter.limit)))
+        : 200;
+    sqlParams.push(limit);
+
+    const rows = this.coreDb.db
+      .prepare(`SELECT * FROM browser_takeovers ${whereClause} ${orderClause} LIMIT ?`)
+      .all(...sqlParams) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapBrowserTakeoverRow(row));
+  }
+
+  public hasOpenBrowserTakeover(sessionId: string): boolean {
+    const row = this.coreDb.db
+      .prepare(
+        `SELECT 1 AS has_open
+         FROM browser_takeovers
+         WHERE session_id = ? AND status IN ('waiting_human', 'in_progress')
+         LIMIT 1`,
+      )
+      .get(sessionId) as { has_open: number } | undefined;
+    return Boolean(row);
+  }
+
+  public transitionSessionToPausedIfTakeoverOpen(sessionId: string): boolean {
+    return this.coreDb.transaction(() => {
+      if (!this.hasOpenBrowserTakeover(sessionId)) {
+        return false;
+      }
+      const now = Date.now();
+      const info = this.coreDb.db
+        .prepare(
+          `UPDATE sessions
+           SET status = 'paused', updated_at = ?
+           WHERE id = ? AND status IN ('idle', 'running') AND rolled_over_to IS NULL`,
+        )
+        .run(now, sessionId);
+      return Number(info.changes) > 0;
+    });
+  }
+
+  public peekUndispatchedTakeoverResumes(sessionId: string): BrowserTakeoverRecord[] {
+    const sess = this.getSession(sessionId);
+    if (!sess || sess.status === "closed" || sess.rolledOverTo !== null) {
+      return [];
+    }
+    const rows = this.coreDb.db
+      .prepare(
+        `SELECT *
+         FROM browser_takeovers
+         WHERE session_id = ?
+           AND status IN ('completed', 'cancelled')
+           AND resume_dispatched_at IS NULL
+           AND requested_generation = ?
+         ORDER BY updated_at ASC, created_at ASC, rowid ASC`,
+      )
+      .all(sess.id, sess.generation) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapBrowserTakeoverRow(row));
+  }
+
+  public markTakeoverResumeDispatched(takeoverId: string): boolean {
+    const now = Date.now();
+    const info = this.coreDb.db
+      .prepare(
+        `UPDATE browser_takeovers
+         SET resume_dispatched_at = ?, updated_at = ?
+         WHERE id = ? AND resume_dispatched_at IS NULL`,
+      )
+      .run(now, now, takeoverId);
+    return Number(info.changes) > 0;
+  }
+
+  public expireStaleBrowserTakeovers(now = Date.now()): BrowserTakeoverRecord[] {
+    const published: DurableEventBroadcast[] = [];
+    const expiredRecords: BrowserTakeoverRecord[] = [];
+
+    this.coreDb.transaction(() => {
+      const staleRows = this.coreDb.db
+        .prepare(
+          `SELECT id
+           FROM browser_takeovers
+           WHERE status IN ('waiting_human', 'in_progress')
+             AND expires_at IS NOT NULL
+             AND expires_at <= ?
+           ORDER BY created_at ASC, rowid ASC`,
+        )
+        .all(now) as Array<{ id: string }>;
+
+      if (staleRows.length === 0) return;
+
+      const updTakeover = this.coreDb.db.prepare(
+        `UPDATE browser_takeovers
+         SET status = 'expired',
+             resolved_by = COALESCE(resolved_by, 'system:expired'),
+             resolution_note = COALESCE(resolution_note, 'Takeover expired before human completion'),
+             updated_at = ?
+         WHERE id = ? AND status IN ('waiting_human', 'in_progress')`,
+      );
+      const affectedSessionIds = new Set<string>();
+
+      for (const stale of staleRows) {
+        const info = updTakeover.run(now, stale.id);
+        if (Number(info.changes) === 0) continue;
+        const record = this.getBrowserTakeover(stale.id);
+        if (!record) continue;
+        expiredRecords.push(record);
+        affectedSessionIds.add(record.sessionId);
+
+        const sess = this.getSession(record.sessionId);
+        if (sess) {
+          published.push(
+            this.appendEventInTx(
+              sess.id,
+              record.turnIndex ?? sess.turnCount,
+              sess.generation,
+              "browser_takeover_res",
+              {
+                takeoverId: record.id,
+                nodeId: record.nodeId,
+                profileId: record.profileId,
+                ...(record.leaseId ? { leaseId: record.leaseId } : {}),
+                status: "expired",
+                resolvedBy: record.resolvedBy ?? "system:expired",
+                ...(record.resolutionNote ? { resolutionNote: record.resolutionNote } : {}),
+              },
+              now,
+            ),
+          );
+        }
+      }
+
+      const resumeSessionStmt = this.coreDb.db.prepare(
+        `UPDATE sessions
+         SET status = CASE WHEN archived = 1 THEN 'closed' ELSE 'idle' END,
+             updated_at = ?
+         WHERE id = ? AND status = 'paused' AND rolled_over_to IS NULL`,
+      );
+      for (const sessionId of affectedSessionIds) {
+        if (!this.hasOpenBrowserTakeover(sessionId)) {
+          resumeSessionStmt.run(now, sessionId);
+        }
+      }
+    });
+
+    for (const evt of published) {
+      this.eventBus.emitDurable(evt);
+    }
+
+    return expiredRecords;
+  }
+
+  public upsertBrowserProfileMeta(
+    nodeId: string,
+    profileId: string,
+    patch: BrowserProfileMetaUpsert,
+  ): BrowserProfileMeta {
+    const cleanNodeId = nodeId.trim();
+    const cleanProfileId = profileId.trim();
+    if (!cleanNodeId || !cleanProfileId) {
+      throw new GuardrailError(
+        "INVALID_BROWSER_PROFILE_META",
+        "nodeId and profileId must be non-empty strings",
+      );
+    }
+    const parsed = BrowserProfileMetaUpsertSchema.parse(patch);
+    const now = Date.now();
+
+    return this.coreDb.transaction(() => {
+      const existing = this.getBrowserProfileMeta(cleanNodeId, cleanProfileId);
+      const nextCheckUrl =
+        parsed.checkUrl !== undefined
+          ? parsed.checkUrl?.trim() || null
+          : (existing?.checkUrl ?? null);
+      const nextLoginUrlPattern =
+        parsed.loginUrlPattern !== undefined
+          ? parsed.loginUrlPattern?.trim() || null
+          : (existing?.loginUrlPattern ?? null);
+      const nextLastSsoStatus =
+        parsed.lastSsoStatus !== undefined
+          ? parsed.lastSsoStatus
+          : (existing?.lastSsoStatus ?? null);
+      const nextLastSsoUrl =
+        parsed.lastSsoUrl !== undefined
+          ? parsed.lastSsoUrl?.trim() || null
+          : (existing?.lastSsoUrl ?? null);
+      const nextLastSsoDetail =
+        parsed.lastSsoDetail !== undefined
+          ? parsed.lastSsoDetail
+          : (existing?.lastSsoDetail ?? null);
+      const nextLastCheckedAt =
+        parsed.lastCheckedAt !== undefined
+          ? parsed.lastCheckedAt
+          : (existing?.lastCheckedAt ?? null);
+
+      this.coreDb.db
+        .prepare(
+          `INSERT INTO browser_profiles_meta (
+             node_id, profile_id, check_url, login_url_pattern,
+             last_sso_status, last_sso_url, last_sso_detail, last_checked_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(node_id, profile_id) DO UPDATE SET
+             check_url = excluded.check_url,
+             login_url_pattern = excluded.login_url_pattern,
+             last_sso_status = excluded.last_sso_status,
+             last_sso_url = excluded.last_sso_url,
+             last_sso_detail = excluded.last_sso_detail,
+             last_checked_at = excluded.last_checked_at,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          cleanNodeId,
+          cleanProfileId,
+          nextCheckUrl,
+          nextLoginUrlPattern,
+          nextLastSsoStatus,
+          nextLastSsoUrl,
+          nextLastSsoDetail,
+          nextLastCheckedAt,
+          now,
+        );
+
+      return this.getBrowserProfileMeta(cleanNodeId, cleanProfileId)!;
+    });
+  }
+
+  public getBrowserProfileMeta(nodeId: string, profileId: string): BrowserProfileMeta | null {
+    const row = this.coreDb.db
+      .prepare("SELECT * FROM browser_profiles_meta WHERE node_id = ? AND profile_id = ?")
+      .get(nodeId, profileId) as Record<string, unknown> | undefined;
+    return row ? this.mapBrowserProfileMetaRow(row) : null;
+  }
+
+  public listBrowserProfilesMeta(nodeId?: string): BrowserProfileMeta[] {
+    const rows = nodeId
+      ? (this.coreDb.db
+          .prepare(
+            "SELECT * FROM browser_profiles_meta WHERE node_id = ? ORDER BY profile_id ASC",
+          )
+          .all(nodeId) as Array<Record<string, unknown>>)
+      : (this.coreDb.db
+          .prepare("SELECT * FROM browser_profiles_meta ORDER BY node_id ASC, profile_id ASC")
+          .all() as Array<Record<string, unknown>>);
+    return rows.map((row) => this.mapBrowserProfileMetaRow(row));
+  }
+
   // ---------- Internal helpers ----------
+
+  private mapBrowserTakeoverRow(row: Record<string, unknown>): BrowserTakeoverRecord {
+    const originParsed = BrowserTakeoverOriginSchema.safeParse(row.origin);
+    const statusParsed = BrowserTakeoverStatusSchema.safeParse(row.status);
+    const ssoParsed =
+      typeof row.sso_status === "string"
+        ? BrowserSsoStatusSchema.safeParse(row.sso_status)
+        : null;
+
+    return {
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      botId: typeof row.bot_id === "string" && row.bot_id.length > 0 ? row.bot_id : null,
+      nodeId: String(row.node_id),
+      profileId: String(row.profile_id),
+      leaseId: typeof row.lease_id === "string" && row.lease_id.length > 0 ? row.lease_id : null,
+      tabLabel:
+        typeof row.tab_label === "string" && row.tab_label.length > 0 ? row.tab_label : null,
+      origin: originParsed.success ? originParsed.data : "bot_request",
+      status: statusParsed.success ? statusParsed.data : "waiting_human",
+      reason: String(row.reason ?? ""),
+      hintUrl: typeof row.hint_url === "string" ? row.hint_url : null,
+      checkUrl: typeof row.check_url === "string" ? row.check_url : null,
+      loginUrlPattern: typeof row.login_url_pattern === "string" ? row.login_url_pattern : null,
+      screenshotArtifactId:
+        typeof row.screenshot_artifact_id === "string" && row.screenshot_artifact_id.length > 0
+          ? row.screenshot_artifact_id
+          : null,
+      requestedGeneration: Number(row.requested_generation),
+      turnIndex:
+        row.turn_index !== null && row.turn_index !== undefined ? Number(row.turn_index) : null,
+      resolvedBy:
+        typeof row.resolved_by === "string" && row.resolved_by.length > 0 ? row.resolved_by : null,
+      resolutionNote: typeof row.resolution_note === "string" ? row.resolution_note : null,
+      resolvedUrl: typeof row.resolved_url === "string" ? row.resolved_url : null,
+      ssoStatus: ssoParsed && ssoParsed.success ? ssoParsed.data : null,
+      resumeDispatchedAt:
+        row.resume_dispatched_at !== null && row.resume_dispatched_at !== undefined
+          ? Number(row.resume_dispatched_at)
+          : null,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+      expiresAt:
+        row.expires_at !== null && row.expires_at !== undefined ? Number(row.expires_at) : null,
+    };
+  }
+
+  private mapBrowserProfileMetaRow(row: Record<string, unknown>): BrowserProfileMeta {
+    const ssoParsed =
+      typeof row.last_sso_status === "string"
+        ? BrowserSsoStatusSchema.safeParse(row.last_sso_status)
+        : null;
+
+    return {
+      nodeId: String(row.node_id),
+      profileId: String(row.profile_id),
+      checkUrl: typeof row.check_url === "string" ? row.check_url : null,
+      loginUrlPattern: typeof row.login_url_pattern === "string" ? row.login_url_pattern : null,
+      lastSsoStatus: ssoParsed && ssoParsed.success ? ssoParsed.data : null,
+      lastSsoUrl: typeof row.last_sso_url === "string" ? row.last_sso_url : null,
+      lastSsoDetail: typeof row.last_sso_detail === "string" ? row.last_sso_detail : null,
+      lastCheckedAt:
+        row.last_checked_at !== null && row.last_checked_at !== undefined
+          ? Number(row.last_checked_at)
+          : null,
+      updatedAt: Number(row.updated_at),
+    };
+  }
 
   private appendEventInTx(
     sessionId: string,

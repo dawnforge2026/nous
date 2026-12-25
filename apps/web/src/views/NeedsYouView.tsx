@@ -24,6 +24,7 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  cancelBrowserTakeover,
   dismissFailedJob,
   dismissFailedJobs,
   dismissOfflineNode,
@@ -34,16 +35,58 @@ import {
   HubApiError,
   hubFetch,
   type BotSummary,
+  type BrowserTakeoverRecord,
   type DraftReviewResponse,
   type InboxPayload,
   type NodeSummary,
   type SessionSummary,
 } from "../lib/api.js";
+import {
+  getTakeoverStatusMeta,
+  resolveTakeoverThumbnailUrl,
+  type BrowserTakeoverRouteParams,
+} from "../lib/browser-takeover-ux.js";
 import { macDragRegionProps } from "../lib/platform.js";
 import { foldRolloverChains } from "../lib/rollover-chains.js";
 import { MarkdownRenderer } from "../components/MarkdownRenderer.js";
 
-type InboxFilter = "all" | "approvals" | "drafts" | "nodes" | "failed";
+type InboxFilter = "all" | "takeovers" | "approvals" | "drafts" | "nodes" | "failed";
+
+function NeedsYouTakeoverThumbnail({
+  hubUrl,
+  item,
+}: {
+  hubUrl: string;
+  item: BrowserTakeoverRecord;
+}) {
+  const [failed, setFailed] = useState(false);
+  const src = resolveTakeoverThumbnailUrl(hubUrl, item.screenshotArtifactId, item.screenshotUrl);
+  if (!src || failed) return null;
+  return (
+    <div
+      style={{
+        borderRadius: "var(--radius-sm)",
+        overflow: "hidden",
+        border: "1px solid var(--border-hairline)",
+        background: "var(--bg-surface)",
+        maxWidth: 320,
+      }}
+    >
+      <img
+        src={src}
+        alt="待接管浏览器页面缩略图"
+        loading="lazy"
+        onError={() => setFailed(true)}
+        style={{
+          display: "block",
+          width: "100%",
+          maxHeight: 160,
+          objectFit: "cover",
+        }}
+      />
+    </div>
+  );
+}
 
 export interface NeedsYouViewProps {
   hubUrl: string;
@@ -51,6 +94,7 @@ export interface NeedsYouViewProps {
   bots: BotSummary[];
   /** Optional explicit bot count override (defaults to `bots.length`). */
   botsCount?: number;
+  nodes?: NodeSummary[];
   sessions?: SessionSummary[];
   theme?: "light" | "dark";
   /** True only on macOS Overlay titlebar; Windows/Linux never attach in-page drag regions. */
@@ -58,6 +102,7 @@ export interface NeedsYouViewProps {
   /** Optional left clearance (px) for macOS Overlay traffic lights when sidebar is collapsed. */
   topBarLeftInset?: number;
   onOpenSession: (sessionId: string) => void;
+  onOpenBrowserTakeover?: (params: BrowserTakeoverRouteParams) => void;
   onOpenNodes: () => void;
   onOpenObservatory?: () => void;
   onCreateNewChat?: () => void;
@@ -73,11 +118,13 @@ export function NeedsYouView({
   inbox,
   bots,
   botsCount,
+  nodes = [],
   sessions = [],
   theme,
   isMacOverlay = false,
   topBarLeftInset = 0,
   onOpenSession,
+  onOpenBrowserTakeover,
   onOpenNodes,
   onOpenObservatory,
   onCreateNewChat,
@@ -92,6 +139,7 @@ export function NeedsYouView({
   const [showAllFailed, setShowAllFailed] = useState(false);
   const [filter, setFilter] = useState<InboxFilter>("all");
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
+  const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
 
   const effectiveBotsCount = botsCount ?? bots.length;
   const triggerInboxRefresh = () => {
@@ -125,6 +173,19 @@ export function NeedsYouView({
       } else {
         toast.error(err instanceof Error ? err.message : "审批处理失败");
       }
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleCancelTakeover(takeoverId: string) {
+    setBusyId(`takeover:${takeoverId}`);
+    try {
+      await cancelBrowserTakeover(hubUrl, takeoverId, { reason: "needs_you_cancelled" });
+      toast.info("已取消浏览器人工接管请求");
+      triggerInboxRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "取消接管失败");
     } finally {
       setBusyId(null);
     }
@@ -201,12 +262,18 @@ export function NeedsYouView({
     }
   }
 
+  const takeovers = inbox?.pendingTakeovers ?? [];
   const approvals = inbox?.pendingApprovals ?? [];
   const drafts = inbox?.pendingDrafts ?? [];
   const offlineNodes = inbox?.offlineNodes ?? [];
   const failedJobs = inbox?.failedJobs ?? [];
+  const effectiveTotalCount = Math.max(
+    inbox?.totalCount ?? 0,
+    takeovers.length + approvals.length + drafts.length + offlineNodes.length + failedJobs.length,
+  );
   const visibleFailedJobs = showAllFailed ? failedJobs : failedJobs.slice(0, 8);
   const allClear =
+    takeovers.length === 0 &&
     approvals.length === 0 &&
     drafts.length === 0 &&
     offlineNodes.length === 0 &&
@@ -222,11 +289,13 @@ export function NeedsYouView({
     [sessions],
   );
 
+  const showTakeovers = (filter === "all" || filter === "takeovers") && takeovers.length > 0;
   const showApprovals = (filter === "all" || filter === "approvals") && approvals.length > 0;
   const showDrafts = (filter === "all" || filter === "drafts") && drafts.length > 0;
   const showNodes = (filter === "all" || filter === "nodes") && offlineNodes.length > 0;
   const showFailed = (filter === "all" || filter === "failed") && failedJobs.length > 0;
-  const filterEmpty = !allClear && !showApprovals && !showDrafts && !showNodes && !showFailed;
+  const filterEmpty =
+    !allClear && !showTakeovers && !showApprovals && !showDrafts && !showNodes && !showFailed;
 
   return (
     <div style={{ height: "100%", display: "flex", flexDirection: "column", minWidth: 0 }}>
@@ -254,10 +323,10 @@ export function NeedsYouView({
             待你处理 (Needs You)
           </h1>
           <span
-            className={`ui-badge ${(inbox?.totalCount ?? 0) > 0 ? "ui-badge-warn" : "ui-badge-ok"} nous-topbar-secondary-badge`}
+            className={`ui-badge ${effectiveTotalCount > 0 ? "ui-badge-warn" : "ui-badge-ok"} nous-topbar-secondary-badge`}
             style={{ flexShrink: 0 }}
           >
-            {(inbox?.totalCount ?? 0) > 0 ? `${inbox?.totalCount} 项待处理` : "全部已清空"}
+            {effectiveTotalCount > 0 ? `${effectiveTotalCount} 项待处理` : "全部已清空"}
           </span>
           <div {...dragProps} className="nous-topbar-drag-spacer" />
         </div>
@@ -290,24 +359,25 @@ export function NeedsYouView({
 
       {/* Mobile-only compact meta strip (<= 640px) */}
       <div className="nous-mobile-meta-strip">
-        <span className={`ui-badge ${(inbox?.totalCount ?? 0) > 0 ? "ui-badge-warn" : "ui-badge-ok"}`}>
-          {(inbox?.totalCount ?? 0) > 0 ? `${inbox?.totalCount} 项待处理` : "全部已清空"}
+        <span className={`ui-badge ${effectiveTotalCount > 0 ? "ui-badge-warn" : "ui-badge-ok"}`}>
+          {effectiveTotalCount > 0 ? `${effectiveTotalCount} 项待处理` : "全部已清空"}
         </span>
       </div>
 
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "18px 24px 28px" }}>
         <div style={{ maxWidth: 880, margin: "0 auto", display: "flex", flexDirection: "column", gap: 18 }}>
           <p style={{ margin: 0, fontSize: 13, color: "var(--text-muted)" }}>
-            统一聚合全部节点的 L2 高危审批、Agent 自沉淀知识提案、离线节点与异常任务。
+            统一聚合全部节点的浏览器待接管、L2 高危审批、Agent 自沉淀知识提案、离线节点与异常任务。
           </p>
 
-          {/* Filter Segmented Control (P2-4) */}
+          {/* Filter Segmented Control (P2-4 / PR-2) */}
           <div className="nous-scroll-tabs-wrap">
             <div className="nous-scroll-tabs" style={{ paddingRight: 16 }}>
               <div className="nous-segmented" role="tablist" aria-label="事项分类筛选">
                 {(
                   [
-                    { id: "all", label: `全部 (${inbox?.totalCount ?? 0})` },
+                    { id: "all", label: `全部 (${effectiveTotalCount})` },
+                    { id: "takeovers", label: `待接管 (${takeovers.length})` },
                     { id: "approvals", label: `审批 (${approvals.length})` },
                     { id: "drafts", label: `提案 (${drafts.length})` },
                     { id: "nodes", label: `离线 (${offlineNodes.length})` },
@@ -393,7 +463,7 @@ export function NeedsYouView({
                 <div style={{ fontSize: 13, color: "var(--text-muted)", maxWidth: 460 }}>
                   {effectiveBotsCount === 0
                     ? "还没有配置任何智能体 Bot。创建一个 Bot 绑定执行节点与模型后，即可开始对话、代码协作与自动化任务。"
-                    : "所有在线节点运行正常，无待审 L2 命令或知识进化提案。你可以发起新对话或查看节点与运行观测。"}
+                    : "所有在线节点运行正常，无待接管浏览器、L2 审批或知识进化提案。你可以发起新对话或查看节点与运行观测。"}
                 </div>
                 <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap", justifyContent: "center" }}>
                   {effectiveBotsCount === 0 && onCreateBot && (
@@ -487,6 +557,130 @@ export function NeedsYouView({
             >
               当前筛选分类下暂无待处理事项。
             </div>
+          )}
+
+          {/* Section 0: Pending Browser Takeovers (v0.7.3 PR-2) */}
+          {showTakeovers && (
+            <section
+              data-testid="needs-you-takeovers-section"
+              style={{ display: "flex", flexDirection: "column", gap: 10 }}
+            >
+              <div style={{ fontSize: 13, fontWeight: 650, display: "flex", alignItems: "center", gap: 7 }}>
+                <Globe size={15} color="var(--status-warn)" />
+                <span>待你接管 ({takeovers.length})</span>
+              </div>
+              {takeovers.map((item) => {
+                const statusMeta = getTakeoverStatusMeta(item.status);
+                const botLabel =
+                  item.botName ||
+                  (item.botId ? botById.get(item.botId)?.name : undefined) ||
+                  item.botId ||
+                  "Bot";
+                const targetNode = nodeById.get(item.nodeId);
+                const nodeLabel =
+                  item.nodeName || (targetNode ? formatNodeDisplay(targetNode) : item.nodeId);
+
+                return (
+                  <div
+                    key={item.id}
+                    data-testid="needs-you-takeover-card"
+                    style={{
+                      border: "1px solid var(--status-warn)",
+                      borderRadius: "var(--radius-md)",
+                      padding: 15,
+                      background: "var(--status-warn-bg)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span className={`ui-badge ${statusMeta.badgeClass}`.trim()}>{statusMeta.label}</span>
+                        <span className="ui-badge">
+                          <Bot size={11} />
+                          <span>{botLabel}</span>
+                        </span>
+                        <span className="ui-badge mono" title="浏览器登录态档案">
+                          {item.profileId}
+                        </span>
+                        <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                          {nodeLabel} · {formatRelativeTime(item.createdAt)}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        onClick={() => onOpenSession(item.sessionId)}
+                      >
+                        <span>进入会话</span>
+                        <ArrowUpRight size={12} />
+                      </button>
+                    </div>
+
+                    {item.reason && (
+                      <div style={{ fontSize: 13, lineHeight: 1.55, whiteSpace: "pre-wrap" }}>
+                        {item.reason}
+                      </div>
+                    )}
+
+                    {item.hintUrl && (
+                      <div
+                        className="mono"
+                        style={{
+                          fontSize: 11.5,
+                          color: "var(--text-muted)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={item.hintUrl}
+                      >
+                        {item.hintUrl}
+                      </div>
+                    )}
+
+                    <NeedsYouTakeoverThumbnail hubUrl={hubUrl} item={item} />
+
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-primary ui-btn-sm"
+                        disabled={busyId === `takeover:${item.id}`}
+                        onClick={() =>
+                          onOpenBrowserTakeover?.({
+                            nodeId: item.nodeId,
+                            profileId: item.profileId,
+                            leaseId: item.leaseId ?? undefined,
+                            takeoverId: item.id,
+                            mode: "interactive",
+                          })
+                        }
+                      >
+                        <Globe size={13} />
+                        <span>立即接管登录</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-danger ui-btn-sm"
+                        disabled={busyId === `takeover:${item.id}`}
+                        onClick={() => void handleCancelTakeover(item.id)}
+                      >
+                        <span>{busyId === `takeover:${item.id}` ? "取消中..." : "取消接管"}</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </section>
           )}
 
           {/* Section 1: Pending L2 Approvals with matchedRule & matchedSnippet highlight (PR-A-P0-9) */}

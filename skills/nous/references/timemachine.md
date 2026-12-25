@@ -38,9 +38,26 @@ nous timemachine diff --session <sessionId> --mode working_tree --json
 # Atomically roll back both worktree files AND session generation ("Edit from here"; --turn 0 restores HEAD)
 nous timemachine rollback --session <sessionId> --worktree <absRepoPath> \
   --turn 1 --ref refs/agentos/checkpoints/<sessionId>/turn/1 --json
+
+# Omit --ref to auto-resolve the turn's latest non-superseded checkpoint (or HEAD when --turn 0)
+nous timemachine rollback --session <sessionId> --turn 1 --json
 nous timemachine rollback --session <sessionId> --turn 0 --json
+
+# Non-worktree sessions roll back conversation history cleanly with no --worktree or --ref required
+nous timemachine rollback --session <nonWorktreeSessionId> --turn 1 --json
+
+# Roll back conversation history ONLY on a worktree-bound session (leaves workspace files untouched)
+nous timemachine rollback --session <sessionId> --turn 1 --chat-only --json
 ```
 
+## Rollback Semantics & `restored.reason`
+- `--turn <n>` must be a non-negative integer (`0 <= turn <= session.turnCount`). Closed, rolled-over, or currently `checkpointing` sessions are rejected before any disk or Git changes occur.
+- When Git file restore is skipped, the response sets `restored.skipped: true` with one of three `restored.reason` values:
+  - `no_worktree` — Session is not bound to a managed worktree (conversation-only rollback).
+  - `chat_only` — Caller explicitly passed `--chat-only` / `chatOnly: true` (worktree files intentionally left untouched).
+  - `no_checkpoint_for_turn` — Session has a worktree, `--ref` was omitted, and no non-superseded `refs/agentos/checkpoints/<sessionId>/turn/<n>` ref exists for that turn (gracefully falls back to chat-only rollback).
+- If a worktree-bound rollback fails because the worktree path is missing/invalid or the node is offline, Hub returns `400` / `503` instead of silently downgrading — retry with `--chat-only` if you only want to roll back conversation history.
+
 ## Safety Rules
-- Always inspect `nous timemachine diff` or `nous worktree diff` before rolling back.
-- Rollback increments `generation`, marks superseded post-rollback events, and prunes later checkpoint refs.
+- Always inspect `nous timemachine diff` or `nous worktree diff` before rolling back workspace files.
+- Rollback cancels active runs (`node.cancel`), retires pending/in-flight turn/approval/checkpoint outbox effects, recomputes `step_count`, increments `generation`, marks superseded post-rollback events, clears `nativeSessionRef` (preserving `continuityBrief` handoff on the next turn), and prunes later `refs/agentos/checkpoints/<sessionId>/turn/*` refs when Git restore runs.

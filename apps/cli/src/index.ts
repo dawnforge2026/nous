@@ -6,8 +6,39 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { HubServer } from "@nous/hub";
 import { NodeAgent } from "@nous/node-agent";
-import { BrowserBridge, runDoctor, syncManifestDependencies } from "@nous/node-runtimes";
-import { RpcMethodSchemas } from "@nous/protocol";
+import {
+  BrowserBridge,
+  resolveAgentBrowserBinary,
+  resolveBundledToolBinDirs,
+  runDoctor,
+  syncManifestDependencies,
+  type DesktopCuaPolicyInput,
+} from "@nous/node-runtimes";
+import {
+  BrowserActionNameSchema,
+  BrowserActionParamsSchema,
+  BrowserCloseTabParamsSchema,
+  BrowserFocusTabParamsSchema,
+  BrowserNavigateActionSchema,
+  BrowserNavigateParamsSchema,
+  BrowserTakeoverCancelInputSchema,
+  BrowserTakeoverCompleteInputSchema,
+  BrowserTakeoverStatusSchema,
+  DesktopCuaActionNameSchema,
+  DesktopCuaActionParamsSchema,
+  DesktopCuaFocusPolicySchema,
+  DesktopCuaPointSpaceSchema,
+  DesktopCuaScreenshotParamsSchema,
+  DesktopCuaScrollDirectionSchema,
+  DesktopCuaSnapshotParamsSchema,
+  DesktopCuaWindowsParamsSchema,
+  NodeDoctorSyncParamsSchema,
+  NodeDoctorSyncScopeSchema,
+  RollbackSessionRequestSchema,
+  RpcMethodSchemas,
+  type BrowserLeaseRequest,
+  type RollbackSessionRequest,
+} from "@nous/protocol";
 import type { AcpServerLaunchConfig } from "@nous/provider-acp";
 import {
   buildConfiguredChannelAdapters,
@@ -82,10 +113,18 @@ export interface StartHubRuntimeOptions {
   port?: number;
   publicBaseUrl?: string;
   defaultUseSandbox?: boolean;
+  allowInsecureDesktopCuaTransport?: boolean;
   dbPath?: string;
   webDistDir?: string;
   apiToken?: string;
   hmacSecret?: string;
+}
+
+function parseOptionalBooleanEnv(raw: string | undefined): boolean | undefined {
+  const norm = raw?.trim().toLowerCase();
+  if (norm === "1" || norm === "true" || norm === "yes" || norm === "on") return true;
+  if (norm === "0" || norm === "false" || norm === "no" || norm === "off") return false;
+  return undefined;
 }
 
 export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
@@ -101,22 +140,29 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     process.env.NOUS_HMAC_SECRET ??
     credentials.NOUS_HMAC_SECRET ??
     (profileCfg ? ensureProfileHmacSecret(profileCfg.paths.credentialsFile) : undefined);
-  const envSandboxRaw = process.env.NOUS_DEFAULT_USE_SANDBOX?.trim().toLowerCase();
-  const hasEnvSandbox =
-    envSandboxRaw === "1" ||
-    envSandboxRaw === "true" ||
-    envSandboxRaw === "yes" ||
-    envSandboxRaw === "on" ||
-    envSandboxRaw === "0" ||
-    envSandboxRaw === "false" ||
-    envSandboxRaw === "no" ||
-    envSandboxRaw === "off";
+  const envSandbox = parseOptionalBooleanEnv(process.env.NOUS_DEFAULT_USE_SANDBOX);
+  const envAllowInsecureCua = parseOptionalBooleanEnv(
+    process.env.NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT,
+  );
+  const allowInsecureDesktopCuaTransport =
+    opts.allowInsecureDesktopCuaTransport ??
+    envAllowInsecureCua ??
+    profileCfg?.hub.allowInsecureDesktopCuaTransport ??
+    false;
+
+  if (allowInsecureDesktopCuaTransport) {
+    console.warn(
+      "[nous hub] WARNING: allowInsecureDesktopCuaTransport is enabled; Desktop CUA (computer.*) RPCs are allowed over non-loopback cleartext ws:// links. Use only on a trusted private LAN or terminate TLS via wss://.",
+    );
+  }
 
   const hub = new HubServer({
     host: opts.host ?? profileCfg?.hub.host ?? "127.0.0.1",
     port: opts.port ?? profileCfg?.hub.port ?? 8787,
     publicBaseUrl: opts.publicBaseUrl ?? profileCfg?.hub.publicBaseUrl,
-    defaultUseSandbox: opts.defaultUseSandbox ?? (hasEnvSandbox ? undefined : profileCfg?.hub.defaultUseSandbox),
+    defaultUseSandbox:
+      opts.defaultUseSandbox ?? (envSandbox !== undefined ? undefined : profileCfg?.hub.defaultUseSandbox),
+    allowInsecureDesktopCuaTransport,
     dbPath: resolve(opts.dbPath ?? profileCfg?.paths.dbPath ?? join(homedir(), ".nous", "hub.sqlite")),
     artifactDir: profileCfg?.paths.artifactDir,
     knowledgeDir: profileCfg?.paths.knowledgeDir,
@@ -163,13 +209,21 @@ export interface StartNodeRuntimeOptions {
   sandbox?: { allowedDomains?: string[]; allowWriteDirs?: string[] };
   customProviders?: AcpServerLaunchConfig[];
   lookupExecutable?: (name: string, extraDirs?: string[]) => string | null;
+  extraBinDirs?: string[];
+  agentBrowserBinary?: string;
+  desktopCuaPolicy?: DesktopCuaPolicyInput;
+  desktopCuaHelperPath?: string | null;
+  profileRootDir?: string;
 }
 
 export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
   const profileCfg = opts.profile ? loadProfile(opts.profile, opts.profilesRoot) : null;
   const credentials = profileCfg ? loadCredentialsEnvFile(profileCfg.paths.credentialsFile) : {};
   const defaultDataDir = join(homedir(), ".nous");
+  const bundledBinDirs = resolveBundledToolBinDirs({ extraDirs: opts.extraBinDirs });
+  const agentBrowserPath = opts.agentBrowserBinary ?? resolveAgentBrowserBinary(bundledBinDirs);
   const providers = resolveNodeProviders(profileCfg, {
+    extraBinDirs: bundledBinDirs,
     customProviders: opts.customProviders,
     lookupExecutable: opts.lookupExecutable,
   });
@@ -197,7 +251,12 @@ export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
     l2CommandPatterns: profileCfg?.node.l2CommandPatterns,
     mcpServers: profileCfg?.node.mcpServers,
     providers,
+    desktopCuaPolicy: opts.desktopCuaPolicy ?? profileCfg?.node.desktopCua,
+    desktopCuaHelperPath: opts.desktopCuaHelperPath,
+    profileRootDir: opts.profileRootDir ?? profileCfg?.paths.rootDir,
     browserBridge: new BrowserBridge({
+      ...(opts.agentBrowserBinary !== undefined ? { binaryPath: opts.agentBrowserBinary } : {}),
+      extraBinDirs: bundledBinDirs,
       profilesDir: profileCfg?.paths.browserProfilesDir ?? join(defaultDataDir, "browser-profiles"),
     }),
   });
@@ -207,6 +266,7 @@ export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
     nodeId,
     profile: profileCfg?.profile ?? "default",
     providers: agent.listProviders(),
+    agentBrowserPath,
   };
 }
 
@@ -215,6 +275,11 @@ export interface StartAllInOneRuntimeOptions extends StartHubRuntimeOptions {
   enrollToken?: string;
   customProviders?: AcpServerLaunchConfig[];
   lookupExecutable?: (name: string, extraDirs?: string[]) => string | null;
+  extraBinDirs?: string[];
+  agentBrowserBinary?: string;
+  desktopCuaPolicy?: DesktopCuaPolicyInput;
+  desktopCuaHelperPath?: string | null;
+  profileRootDir?: string;
 }
 
 export async function startAllInOneRuntime(opts: StartAllInOneRuntimeOptions = {}) {
@@ -229,12 +294,18 @@ export async function startAllInOneRuntime(opts: StartAllInOneRuntimeOptions = {
       enrollToken: opts.enrollToken ?? hubStarted.hub.apiToken,
       customProviders: opts.customProviders,
       lookupExecutable: opts.lookupExecutable,
+      extraBinDirs: opts.extraBinDirs,
+      agentBrowserBinary: opts.agentBrowserBinary,
+      desktopCuaPolicy: opts.desktopCuaPolicy,
+      desktopCuaHelperPath: opts.desktopCuaHelperPath,
+      profileRootDir: opts.profileRootDir,
     });
     return {
       ...hubStarted,
       agent: nodeStarted.agent,
       nodeId: nodeStarted.nodeId,
       providers: nodeStarted.providers,
+      agentBrowserPath: nodeStarted.agentBrowserPath,
       stop: async () => {
         await nodeStarted.agent.stop();
         await hubStarted.hub.stop();
@@ -244,6 +315,85 @@ export async function startAllInOneRuntime(opts: StartAllInOneRuntimeOptions = {
     await hubStarted.hub.stop();
     throw err;
   }
+}
+
+function parseNonNegativeIntOption(raw: string, flagName: string): number {
+  const trimmed = String(raw).trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid ${flagName} "${raw}": must be a non-negative integer.`);
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`Invalid ${flagName} "${raw}": must be a non-negative integer.`);
+  }
+  return value;
+}
+
+function parseBoundedIntOption(
+  raw: string,
+  flagName: string,
+  min: number,
+  max: number,
+): number {
+  const trimmed = String(raw).trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid ${flagName} "${raw}": must be an integer between ${min} and ${max}.`);
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`Invalid ${flagName} "${raw}": must be an integer between ${min} and ${max}.`);
+  }
+  return value;
+}
+
+function parseFiniteNumberOption(raw: string, flagName: string): number {
+  const trimmed = String(raw).trim();
+  if (!trimmed) {
+    throw new Error(`Invalid ${flagName} "${raw}": must be a finite number.`);
+  }
+  const value = Number(trimmed);
+  if (!Number.isFinite(value)) {
+    throw new Error(`Invalid ${flagName} "${raw}": must be a finite number.`);
+  }
+  return value;
+}
+
+function parseDesktopCuaBoundsOption(raw: string): {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+} {
+  const parts = String(raw)
+    .split(",")
+    .map((entry) => entry.trim());
+  if (parts.length !== 4 || parts.some((entry) => entry.length === 0)) {
+    throw new Error(
+      `Invalid --bounds "${raw}": expected 4 comma-separated numbers "x,y,width,height".`,
+    );
+  }
+  const nums = parts.map((entry) => Number(entry));
+  if (nums.some((n) => !Number.isFinite(n))) {
+    throw new Error(
+      `Invalid --bounds "${raw}": expected 4 finite numbers "x,y,width,height".`,
+    );
+  }
+  const [x, y, width, height] = nums as [number, number, number, number];
+  if (width < 0 || height < 0) {
+    throw new Error(
+      `Invalid --bounds "${raw}": width and height must be non-negative.`,
+    );
+  }
+  return { x, y, width, height };
+}
+
+function collectBrowserFiles(raw: string, previous?: string[]): string[] {
+  const next = raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => normalizeRemotePathInput(entry));
+  return [...(previous ?? []), ...next];
 }
 
 function printOut(data: unknown, asJson: boolean): void {
@@ -281,9 +431,13 @@ export function buildCli(): Command {
     .option("--bin-dir <dir>", "Target install directory for standalone binaries")
     .action(async (opts) => {
       const globalOpts = program.opts<{ json: boolean }>();
+      const extraBinDirs = resolveBundledToolBinDirs({
+        extraDirs: opts.binDir ? [resolve(opts.binDir)] : undefined,
+      });
       if (opts.sync) {
         const syncReport = await syncManifestDependencies({
           manifestPath: opts.manifest,
+          extraBinDirs,
           dryRun: Boolean(opts.dryRun),
           installNpmPackages: Boolean(opts.installNpm),
           installBinDir: opts.binDir ? resolve(opts.binDir) : undefined,
@@ -292,7 +446,10 @@ export function buildCli(): Command {
         if (!syncReport.allSynced || !syncReport.doctor.healthy) process.exitCode = 1;
         return;
       }
-      const report = await runDoctor({ manifestPath: opts.manifest });
+      const report = await runDoctor({
+        manifestPath: opts.manifest,
+        extraBinDirs,
+      });
       printOut(report, globalOpts.json);
       if (!report.healthy) process.exitCode = 1;
     });
@@ -461,6 +618,10 @@ export function buildCli(): Command {
     .option("--host <host>", "Bind host")
     .option("--port <port>", "Bind port")
     .option("--public-base-url <url>", "Reachable public/LAN Hub base URL (e.g. http://192.168.1.10:8787)")
+    .option(
+      "--allow-insecure-desktop-cua-transport",
+      "Explicitly allow Desktop CUA (computer.*) RPC over non-loopback cleartext ws:// links (trusted private LAN only)",
+    )
     .option("--db <path>", "SQLite WAL database path")
     .option("--web-dist <dir>", "Optional built Web PWA dist directory to serve statically")
     .action(async (opts) => {
@@ -471,6 +632,7 @@ export function buildCli(): Command {
         host: opts.host,
         port: opts.port ? Number(opts.port) : undefined,
         publicBaseUrl: opts.publicBaseUrl,
+        allowInsecureDesktopCuaTransport: opts.allowInsecureDesktopCuaTransport ? true : undefined,
         dbPath: opts.db,
         webDistDir: opts.webDist,
         apiToken: g.token,
@@ -530,6 +692,10 @@ export function buildCli(): Command {
     .option("--host <host>", "Bind host")
     .option("--port <port>", "Bind port")
     .option("--public-base-url <url>", "Reachable public/LAN Hub base URL (e.g. http://192.168.1.10:8787)")
+    .option(
+      "--allow-insecure-desktop-cua-transport",
+      "Explicitly allow Desktop CUA (computer.*) RPC over non-loopback cleartext ws:// links (trusted private LAN only)",
+    )
     .option("--node-id <id>", "Local node id")
     .option("--db <path>", "SQLite WAL database path")
     .option("--web-dist <dir>", "Optional built Web PWA dist directory to serve statically")
@@ -541,6 +707,7 @@ export function buildCli(): Command {
         host: opts.host,
         port: opts.port ? Number(opts.port) : undefined,
         publicBaseUrl: opts.publicBaseUrl,
+        allowInsecureDesktopCuaTransport: opts.allowInsecureDesktopCuaTransport ? true : undefined,
         nodeId: opts.nodeId,
         dbPath: opts.db,
         webDistDir: opts.webDist,
@@ -658,6 +825,33 @@ export function buildCli(): Command {
       if (opts.maxBytes !== undefined) qs.set("maxBytes", String(Number(opts.maxBytes)));
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/files/content?${qs.toString()}`),
+        g.json,
+      );
+    });
+  nodesCmd
+    .command("doctor-sync")
+    .description("Run Owner-only remote dependency sync (agent-browser / manifest binaries) on a connected node")
+    .requiredOption("--node <nodeId>", "Target online node ID")
+    .option("--scope <scope>", `Sync scope: ${NodeDoctorSyncScopeSchema.options.join("|")}`, "browser")
+    .option("--dry-run", "Preview planned sync actions without mutating disk on the remote node", false)
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const parsed = NodeDoctorSyncParamsSchema.safeParse({
+        scope: opts.scope,
+        dryRun: Boolean(opts.dryRun),
+      });
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid doctor-sync options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/doctor/sync`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+        }),
         g.json,
       );
     });
@@ -1870,20 +2064,43 @@ export function buildCli(): Command {
     });
   tmCmd
     .command("rollback")
-    .requiredOption("--session <sessionId>")
-    .option("--worktree <dir>")
-    .requiredOption("--turn <n>", "Target turn index to roll back to (0 = HEAD baseline)")
-    .option("--ref <refName>", "Hidden Git Ref name (defaults to HEAD when --turn 0)")
+    .description(
+      "Roll back a session to a target turn (supports non-worktree rollback, --chat-only, and auto-resolved checkpoint refs)",
+    )
+    .requiredOption("--session <sessionId>", "Session ID to roll back")
+    .option(
+      "--worktree <dir>",
+      "Optional absolute worktree path (omit for non-worktree rollback or to use the session's bound worktree)",
+    )
+    .requiredOption("--turn <n>", "Non-negative integer turn index to roll back to (0 = initial baseline / HEAD)")
+    .option(
+      "--ref <refName>",
+      "Optional Hidden Git Ref name (omit to auto-resolve the turn's latest checkpoint or HEAD for --turn 0)",
+    )
+    .option(
+      "--chat-only",
+      "Roll back conversation history only without restoring Git worktree files",
+      false,
+    )
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const targetTurnIndex = parseNonNegativeIntOption(opts.turn, "--turn");
+      const rawBody: RollbackSessionRequest = {
+        targetTurnIndex,
+        ...(opts.worktree ? { worktreePath: normalizeRemotePathInput(opts.worktree) } : {}),
+        ...(opts.ref ? { refName: String(opts.ref).trim() } : {}),
+        ...(opts.chatOnly ? { chatOnly: true } : {}),
+      };
+      const parsed = RollbackSessionRequestSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(`Invalid rollback options: ${path}${issue?.message ?? parsed.error.message}`);
+      }
       printOut(
         await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/rollback`, {
           method: "POST",
-          body: JSON.stringify({
-            ...(opts.worktree ? { worktreePath: normalizeRemotePathInput(opts.worktree) } : {}),
-            targetTurnIndex: Number(opts.turn),
-            ...(opts.ref ? { refName: opts.ref } : {}),
-          }),
+          body: JSON.stringify(parsed.data),
         }),
         g.json,
       );
@@ -2067,51 +2284,391 @@ export function buildCli(): Command {
       );
     });
 
-  const browserCmd = program.command("browser").description("Drive remote agent-browser tab leases, actions, and SSO probes");
+  const browserCmd = program
+    .command("browser")
+    .description("Drive remote agent-browser profiles, tabs, takeovers, tab leases, 23 structured actions, and SSO probes");
+  const resolveBrowserNodeId = async (explicitNodeId?: string): Promise<string> => {
+    if (explicitNodeId?.trim()) return explicitNodeId.trim();
+    if (process.env.NOUS_NODE_ID?.trim()) return process.env.NOUS_NODE_ID.trim();
+    const res = (await hubApi("/api/v1/nodes")) as {
+      nodes?: Array<{
+        id: string;
+        status?: string;
+        capabilities?: { agentBrowser?: boolean };
+      }>;
+    };
+    const nodes = Array.isArray(res?.nodes) ? res.nodes : [];
+    const online = nodes.filter((n) => n.status === "online");
+    if (online.length === 1) {
+      return online[0]!.id;
+    }
+    if (online.length > 1) {
+      const browserCapable = online.filter((n) => n.capabilities?.agentBrowser);
+      if (browserCapable.length === 1) {
+        return browserCapable[0]!.id;
+      }
+      throw new Error(
+        `Multiple online nodes available (${online.map((n) => n.id).join(", ")}). Pass --node <nodeId>.`,
+      );
+    }
+    throw new Error("No online nodes found on Hub. Start a node or pass --node <nodeId>.");
+  };
+  const assertHttpOrHttpsUrl = (rawUrl: string, contextLabel: string): void => {
+    const parsedUrl = new URL(rawUrl);
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      throw new Error(
+        `Invalid ${contextLabel}: scheme "${parsedUrl.protocol}" is not allowed; only http:// and https:// URLs are permitted.`,
+      );
+    }
+  };
+  const browserTakeoverStatusFilters = [
+    "open",
+    "all",
+    ...BrowserTakeoverStatusSchema.options,
+  ] as const;
+  const browserTakeoversCmd = browserCmd
+    .command("takeovers")
+    .alias("takeover")
+    .description("List, complete, or cancel async human browser takeover requests");
+  browserTakeoversCmd
+    .command("list")
+    .description("List browser human-takeover requests (defaults to open takeovers)")
+    .option(
+      "--status <status>",
+      `Status filter: ${browserTakeoverStatusFilters.join("|")}`,
+      "open",
+    )
+    .option("--session <sessionId>", "Filter by session ID")
+    .option("--node <nodeId>", "Filter by node ID")
+    .option("--profile <profileId>", "Filter by browser profile ID")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const status = String(opts.status ?? "open").trim();
+      if (!(browserTakeoverStatusFilters as readonly string[]).includes(status)) {
+        throw new Error(
+          `Invalid --status "${opts.status}": must be one of ${browserTakeoverStatusFilters.join(", ")}.`,
+        );
+      }
+      const qs = new URLSearchParams();
+      qs.set("status", status);
+      if (opts.session) qs.set("sessionId", String(opts.session).trim());
+      if (opts.node) qs.set("nodeId", String(opts.node).trim());
+      if (opts.profile) qs.set("profileId", String(opts.profile).trim());
+      printOut(await hubApi(`/api/v1/browser/takeovers?${qs.toString()}`), g.json);
+    });
+  browserTakeoversCmd
+    .command("complete <takeoverId>")
+    .description("Complete a human takeover and hand control back so Hub auto-resumes the Bot")
+    .option("--probe", "Run an in-place SSO health probe before resuming the Bot", false)
+    .option("--check-url <url>", "Optional http(s) URL to probe for SSO health")
+    .option("--login-pattern <regex>", "Optional URL substring/regex indicating expired login")
+    .option("--note <text>", "Optional resolution note passed to the resumed Bot turn")
+    .action(async (takeoverId: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const rawPayload: Record<string, unknown> = {
+        ...(opts.probe ? { runSsoProbe: true } : {}),
+        ...(opts.checkUrl !== undefined ? { checkUrl: String(opts.checkUrl).trim() } : {}),
+        ...(opts.loginPattern !== undefined ? { loginUrlPattern: String(opts.loginPattern) } : {}),
+        ...(opts.note !== undefined ? { note: String(opts.note) } : {}),
+      };
+      const parsed = BrowserTakeoverCompleteInputSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid browser takeover complete options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      if (parsed.data.checkUrl) {
+        assertHttpOrHttpsUrl(parsed.data.checkUrl, "browser takeover complete --check-url");
+      }
+      printOut(
+        await hubApi(`/api/v1/browser/takeovers/${encodeURIComponent(takeoverId)}/complete`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+        }),
+        g.json,
+      );
+    });
+  browserTakeoversCmd
+    .command("cancel <takeoverId>")
+    .description("Cancel an open human takeover request")
+    .option("--reason <text>", "Optional cancellation reason")
+    .action(async (takeoverId: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const rawPayload: Record<string, unknown> = {
+        ...(opts.reason !== undefined ? { reason: String(opts.reason) } : {}),
+      };
+      const parsed = BrowserTakeoverCancelInputSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid browser takeover cancel options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      printOut(
+        await hubApi(`/api/v1/browser/takeovers/${encodeURIComponent(takeoverId)}/cancel`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+        }),
+        g.json,
+      );
+    });
+  browserCmd
+    .command("profiles")
+    .description("List browser profiles, active leases, stream status, and cached SSO health on a node")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--include-size", "Compute on-disk profile directory sizes in bytes", false)
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const nodeId = await resolveBrowserNodeId(opts.node);
+      const qs = opts.includeSize ? "?includeSize=true" : "";
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/profiles${qs}`),
+        g.json,
+      );
+    });
+  const listBrowserTabs = async (opts: { node?: string; profile?: string }) => {
+    const g = program.opts<{ hub: string; json: boolean }>();
+    const profileId = opts.profile?.trim();
+    if (!profileId) {
+      throw new Error("Missing required option '--profile <profileId>'.");
+    }
+    const nodeId = await resolveBrowserNodeId(opts.node);
+    printOut(
+      await hubApi(
+        `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/profiles/${encodeURIComponent(profileId)}/tabs`,
+      ),
+      g.json,
+    );
+  };
+  const browserTabsCmd = browserCmd
+    .command("tabs")
+    .description("List, focus, or close live tabs for a browser profile without cold-launching an idle Chrome daemon")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--profile <profileId>", "Browser profile ID")
+    .action(async (opts) => {
+      await listBrowserTabs(opts);
+    });
+  browserTabsCmd
+    .command("list")
+    .description("List live tabs for a browser profile without cold-launching an idle Chrome daemon")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--profile <profileId>", "Browser profile ID")
+    .action(async (opts) => {
+      const parentOpts = browserTabsCmd.opts<{ node?: string; profile?: string }>();
+      await listBrowserTabs({
+        node: opts.node ?? parentOpts.node,
+        profile: opts.profile ?? parentOpts.profile,
+      });
+    });
+  browserTabsCmd
+    .command("focus")
+    .description("Focus a specific live tab in a browser profile by tabId or label")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--profile <profileId>", "Browser profile ID")
+    .requiredOption("--target <tabId|label>", "Tab ID or label to focus")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const parentOpts = browserTabsCmd.opts<{ node?: string; profile?: string }>();
+      const profileId = (opts.profile ?? parentOpts.profile)?.trim();
+      if (!profileId) {
+        throw new Error("Missing required option '--profile <profileId>'.");
+      }
+      const parsed = BrowserFocusTabParamsSchema.safeParse({
+        profileId,
+        target: String(opts.target).trim(),
+      });
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid browser tabs focus options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      const nodeId = await resolveBrowserNodeId(opts.node ?? parentOpts.node);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/tabs/focus`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+        }),
+        g.json,
+      );
+    });
+  browserTabsCmd
+    .command("close")
+    .description("Close a specific live tab in a browser profile by tabId or label")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--profile <profileId>", "Browser profile ID")
+    .requiredOption("--target <tabId|label>", "Tab ID or label to close")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const parentOpts = browserTabsCmd.opts<{ node?: string; profile?: string }>();
+      const profileId = (opts.profile ?? parentOpts.profile)?.trim();
+      if (!profileId) {
+        throw new Error("Missing required option '--profile <profileId>'.");
+      }
+      const parsed = BrowserCloseTabParamsSchema.safeParse({
+        profileId,
+        target: String(opts.target).trim(),
+      });
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid browser tabs close options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      const nodeId = await resolveBrowserNodeId(opts.node ?? parentOpts.node);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/tabs/close`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+        }),
+        g.json,
+      );
+    });
+  browserCmd
+    .command("navigate")
+    .description("Navigate the active or leased tab in a browser profile (open|back|forward|reload)")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .requiredOption("--profile <profileId>", "Browser profile ID")
+    .requiredOption("--action <action>", BrowserNavigateActionSchema.options.join("|"))
+    .option("--url <url>", "Target http(s) URL (required when --action open)")
+    .option("--lease <leaseId>", "Optional active lease ID to navigate")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const rawPayload: Record<string, unknown> = {
+        profileId: String(opts.profile).trim(),
+        action: opts.action,
+        ...(opts.url !== undefined ? { url: String(opts.url).trim() } : {}),
+        ...(opts.lease !== undefined ? { leaseId: String(opts.lease).trim() } : {}),
+      };
+      const parsed = BrowserNavigateParamsSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid browser navigate options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      if (parsed.data.url) {
+        assertHttpOrHttpsUrl(parsed.data.url, "browser navigate --url");
+      }
+      const nodeId = await resolveBrowserNodeId(opts.node);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/navigate`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+        }),
+        g.json,
+      );
+    });
   browserCmd
     .command("lease")
+    .description("Acquire a persistent profile tab lease or stateless --ephemeral domain-contained browser session")
     .requiredOption("--node <nodeId>")
     .requiredOption("--profile <profileId>")
     .requiredOption("--session <sessionId>")
     .option("--url <url>", "Initial URL to open")
     .option("--allowed-domains <domains...>", "Optional domain allowlist")
+    .option(
+      "--ephemeral",
+      "Launch a stateless ephemeral browser session (enables strict native --allowed-domains containment without --profile)",
+      false,
+    )
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const allowedDomains = Array.isArray(opts.allowedDomains)
+        ? opts.allowedDomains
+            .flatMap((d: string) => d.split(","))
+            .map((d: string) => d.trim())
+            .filter(Boolean)
+        : [];
+      const payload: BrowserLeaseRequest = {
+        profileId: opts.profile,
+        sessionId: opts.session,
+        ...(opts.url ? { initialUrl: opts.url } : {}),
+        allowedDomains,
+        ...(opts.ephemeral ? { ephemeral: true } : {}),
+      };
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/lease`, {
           method: "POST",
-          body: JSON.stringify({
-            profileId: opts.profile,
-            sessionId: opts.session,
-            initialUrl: opts.url,
-            allowedDomains: opts.allowedDomains ?? [],
-          }),
+          body: JSON.stringify(payload),
         }),
         g.json,
       );
     });
   browserCmd
     .command("action")
+    .description("Execute one of the 23 structured browser actions on an active tab lease")
     .requiredOption("--node <nodeId>")
     .requiredOption("--lease <leaseId>")
-    .requiredOption("--action <action>", "open|snapshot|click|fill|get_text|errors|insert_text")
-    .option("--target <target>", "URL, @ref, or CSS selector")
-    .option("--value <value>", "Text value for fill or insert_text")
+    .requiredOption("--action <action>", BrowserActionNameSchema.options.join("|"))
+    .option("--target <target>", "URL, @ref, CSS selector, key name, frame target, or wait target")
+    .option("--value <value>", "Text value for fill, insert_text, select, press, dialog, or wait")
+    .option("--selector <selector>", "Optional CSS selector scope (for snapshot -s or scroll --selector)")
+    .option("--direction <direction>", "Scroll direction: up|down|left|right")
+    .option("--amount <px>", "Scroll amount in pixels (1..20000)")
+    .option("--by <mode>", "Select match mode: value|label")
+    .option("--files <paths>", "File path(s) to upload (comma-separated or repeatable; max 10)", collectBrowserFiles)
+    .option("--wait-mode <mode>", "Wait mode: selector|text|url|load")
+    .option("--wait-state <state>", "Wait selector state: visible|hidden|attached|detached")
+    .option("--load-state <state>", "Wait load state: domcontentloaded|load|networkidle")
+    .option("--timeout-ms <ms>", "Wait timeout in milliseconds (1..30000)")
+    .option("--dialog-action <action>", "Dialog action: status|accept|dismiss")
+    .option("--filter <pattern>", "URL substring filter for network requests")
+    .option("--limit <n>", "Maximum entries to return for network requests (1..50)")
+    .option("--clear", "Clear buffered errors, console messages, or network requests", false)
+    .option("--full-page", "Capture full-page screenshot", false)
+    .option("--annotate", "Annotate interactive elements on screenshot", false)
     .option("--delta", "Return delta snapshot diff", false)
     .option("--no-observe", "Disable --observe error collection")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const rawPayload: Record<string, unknown> = {
+        leaseId: opts.lease,
+        action: opts.action,
+        ...(opts.target !== undefined ? { target: opts.target } : {}),
+        ...(opts.value !== undefined ? { value: opts.value } : {}),
+        delta: Boolean(opts.delta),
+        observe: opts.observe,
+        ...(opts.selector !== undefined ? { selector: opts.selector } : {}),
+        ...(opts.direction !== undefined ? { direction: opts.direction } : {}),
+        ...(opts.amount !== undefined
+          ? { amount: parseBoundedIntOption(opts.amount, "--amount", 1, 20_000) }
+          : {}),
+        ...(opts.by !== undefined ? { by: opts.by } : {}),
+        ...(opts.files !== undefined ? { files: opts.files } : {}),
+        ...(opts.waitMode !== undefined ? { waitMode: opts.waitMode } : {}),
+        ...(opts.waitState !== undefined ? { waitState: opts.waitState } : {}),
+        ...(opts.loadState !== undefined ? { loadState: opts.loadState } : {}),
+        ...(opts.timeoutMs !== undefined
+          ? { timeoutMs: parseBoundedIntOption(opts.timeoutMs, "--timeout-ms", 1, 30_000) }
+          : {}),
+        ...(opts.dialogAction !== undefined ? { dialogAction: opts.dialogAction } : {}),
+        ...(opts.filter !== undefined ? { filter: opts.filter } : {}),
+        ...(opts.limit !== undefined
+          ? { limit: parseBoundedIntOption(opts.limit, "--limit", 1, 50) }
+          : {}),
+        ...(opts.clear ? { clear: true } : {}),
+        ...(opts.fullPage ? { fullPage: true } : {}),
+        ...(opts.annotate ? { annotate: true } : {}),
+      };
+      const parsed = BrowserActionParamsSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid browser action options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
       printOut(
         await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/action`, {
           method: "POST",
-          body: JSON.stringify({
-            leaseId: opts.lease,
-            action: opts.action,
-            target: opts.target,
-            value: opts.value,
-            delta: Boolean(opts.delta),
-            observe: opts.observe,
-          }),
+          body: JSON.stringify(parsed.data),
         }),
         g.json,
       );
@@ -2136,6 +2693,7 @@ export function buildCli(): Command {
     .requiredOption("--profile <profileId>")
     .requiredOption("--url <checkUrl>")
     .option("--login-pattern <pattern>", "URL substring/regex indicating expired login", "/login")
+    .option("--expected-selector <selector>", "Optional selector/text expected when authenticated")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
@@ -2145,7 +2703,291 @@ export function buildCli(): Command {
             profileId: opts.profile,
             checkUrl: opts.url,
             loginUrlPattern: opts.loginPattern,
+            ...(opts.expectedSelector ? { expectedSelector: opts.expectedSelector } : {}),
           }),
+        }),
+        g.json,
+      );
+    });
+
+  const computerCmd = program
+    .command("computer")
+    .description(
+      "Inspect and drive opt-in Native Desktop CUA (macOS/Windows) windows, accessibility trees, screenshots, and actions",
+    );
+  const resolveComputerNodeId = async (explicitNodeId?: string): Promise<string> => {
+    if (explicitNodeId?.trim()) return explicitNodeId.trim();
+    if (process.env.NOUS_NODE_ID?.trim()) return process.env.NOUS_NODE_ID.trim();
+    const res = (await hubApi("/api/v1/nodes")) as {
+      nodes?: Array<{
+        id: string;
+        status?: string;
+        capabilities?: { desktopCua?: { available?: boolean } };
+      }>;
+    };
+    const nodes = Array.isArray(res?.nodes) ? res.nodes : [];
+    const online = nodes.filter((n) => n.status === "online");
+    if (online.length === 1) {
+      return online[0]!.id;
+    }
+    if (online.length > 1) {
+      const cuaCapable = online.filter((n) => n.capabilities?.desktopCua?.available);
+      if (cuaCapable.length === 1) {
+        return cuaCapable[0]!.id;
+      }
+      throw new Error(
+        `Multiple online nodes available (${online.map((n) => n.id).join(", ")}). Pass --node <nodeId>.`,
+      );
+    }
+    throw new Error("No online nodes found on Hub. Start a node or pass --node <nodeId>.");
+  };
+  computerCmd
+    .command("capabilities")
+    .description("Probe Native Desktop CUA availability, provider, permissions, and session state on a node")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const nodeId = await resolveComputerNodeId(opts.node);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/capabilities`),
+        g.json,
+      );
+    });
+  computerCmd
+    .command("apps")
+    .description("List running desktop applications with OS-verified identities on a node")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const nodeId = await resolveComputerNodeId(opts.node);
+      printOut(await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/apps`), g.json);
+    });
+  computerCmd
+    .command("windows")
+    .description("List desktop windows with bounds, DPI scale, minimized, focused, and elevated flags")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--app <appId>", "Filter windows by verified application ID")
+    .option("--no-minimized", "Exclude minimized windows")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const rawParams: Record<string, unknown> = {
+        ...(opts.app !== undefined ? { appId: String(opts.app) } : {}),
+        includeMinimized: opts.minimized !== false,
+      };
+      const parsed = DesktopCuaWindowsParamsSchema.safeParse(rawParams);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid computer windows options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      const nodeId = await resolveComputerNodeId(opts.node);
+      const qs = new URLSearchParams();
+      if (parsed.data.appId !== undefined) qs.set("appId", parsed.data.appId);
+      if (!parsed.data.includeMinimized) qs.set("includeMinimized", "false");
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/windows${suffix}`),
+        g.json,
+      );
+    });
+  computerCmd
+    .command("snapshot")
+    .description("Capture a password-redacted accessibility tree snapshot (@uN refs) for a desktop window")
+    .requiredOption("--window <windowId>", "Target desktop window ID")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--max-depth <n>", "Maximum accessibility tree traversal depth (1..16)")
+    .option("--all-nodes", "Include non-interactive accessibility nodes (sets interactiveOnly=false)", false)
+    .option("--delta", "Return incremental treeDiff against previous snapshot", false)
+    .option("--base-snapshot <id>", "Optional base snapshot ID for delta diffing")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const rawPayload: Record<string, unknown> = {
+        windowId: String(opts.window).trim(),
+        ...(opts.maxDepth !== undefined
+          ? { maxDepth: parseBoundedIntOption(opts.maxDepth, "--max-depth", 1, 16) }
+          : {}),
+        interactiveOnly: !opts.allNodes,
+        delta: Boolean(opts.delta),
+        ...(opts.baseSnapshot !== undefined
+          ? { baseSnapshotId: String(opts.baseSnapshot).trim() }
+          : {}),
+      };
+      const parsed = DesktopCuaSnapshotParamsSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid computer snapshot options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      const nodeId = await resolveComputerNodeId(opts.node);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/snapshot`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+        }),
+        g.json,
+      );
+    });
+  computerCmd
+    .command("screenshot")
+    .description("Capture a password-masked window screenshot stored as a 15m TTL Hub ArtifactRef")
+    .requiredOption("--window <windowId>", "Target desktop window ID")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--annotated", "Overlay @uN interactive element boxes on screenshot", false)
+    .option("--format <format>", "Image format: jpeg|png")
+    .option("--quality <n>", "JPEG encoding quality (30..95)")
+    .option("--max-width <n>", "Maximum image width in pixels (320..1920)")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const rawPayload: Record<string, unknown> = {
+        windowId: String(opts.window).trim(),
+        annotated: Boolean(opts.annotated),
+        ...(opts.format !== undefined ? { format: String(opts.format).trim() } : {}),
+        ...(opts.quality !== undefined
+          ? { quality: parseBoundedIntOption(opts.quality, "--quality", 30, 95) }
+          : {}),
+        ...(opts.maxWidth !== undefined
+          ? { maxWidth: parseBoundedIntOption(opts.maxWidth, "--max-width", 320, 1920) }
+          : {}),
+      };
+      const parsed = DesktopCuaScreenshotParamsSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid computer screenshot options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      const nodeId = await resolveComputerNodeId(opts.node);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/screenshot`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+        }),
+        g.json,
+      );
+    });
+  computerCmd
+    .command("action")
+    .description("Execute a structured Native Desktop CUA action on a window or application")
+    .requiredOption("--action <action>", DesktopCuaActionNameSchema.options.join("|"))
+    .option("--window <windowId>", "Target desktop window ID (required except for launch_app)")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--target <ref>", "Element ref from snapshot (e.g. @u12)")
+    .option("--snapshot <id>", "Snapshot ID associated with --target")
+    .option("--point-x <n>", "Point X coordinate (requires --point-y and --point-space)")
+    .option("--point-y <n>", "Point Y coordinate (requires --point-x and --point-space)")
+    .option("--point-space <space>", `Point coordinate space: ${DesktopCuaPointSpaceSchema.options.join("|")}`)
+    .option("--screenshot <id>", "Optional screenshot ID associated with --point-x/--point-y")
+    .option("--text <text>", "Text payload for type_text or set_value")
+    .option("--keys <keys>", "Comma-separated key chord names for press_key (1..8 keys, e.g. Meta,k)")
+    .option("--direction <direction>", `Scroll direction: ${DesktopCuaScrollDirectionSchema.options.join("|")}`)
+    .option("--amount <n>", "Scroll amount (1..20000)")
+    .option("--bounds <x,y,w,h>", "Target window logical rect for move_resize (x,y,width,height)")
+    .option("--app <appId>", "Verified application ID for launch_app")
+    .option("--focus-policy <policy>", `Window focus policy: ${DesktopCuaFocusPolicySchema.options.join("|")}`)
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const hasAnyPointFlag =
+        opts.pointX !== undefined ||
+        opts.pointY !== undefined ||
+        opts.pointSpace !== undefined ||
+        opts.screenshot !== undefined;
+      let point: Record<string, unknown> | undefined;
+      if (hasAnyPointFlag) {
+        if (
+          opts.pointX === undefined ||
+          opts.pointY === undefined ||
+          opts.pointSpace === undefined
+        ) {
+          throw new Error(
+            "Invalid point options: --point-x, --point-y, and --point-space must all be provided together.",
+          );
+        }
+        point = {
+          x: parseFiniteNumberOption(opts.pointX, "--point-x"),
+          y: parseFiniteNumberOption(opts.pointY, "--point-y"),
+          space: String(opts.pointSpace).trim(),
+          ...(opts.screenshot !== undefined ? { screenshotId: String(opts.screenshot).trim() } : {}),
+        };
+      }
+      let keys: string[] | undefined;
+      if (opts.keys !== undefined) {
+        keys = String(opts.keys)
+          .split(",")
+          .map((k) => k.trim())
+          .filter(Boolean);
+        if (keys.length === 0) {
+          throw new Error("Invalid --keys: provide 1..8 comma-separated key names.");
+        }
+      }
+      const rawPayload: Record<string, unknown> = {
+        action: String(opts.action).trim(),
+        ...(opts.window !== undefined ? { windowId: String(opts.window).trim() } : {}),
+        ...(opts.target !== undefined ? { target: String(opts.target).trim() } : {}),
+        ...(opts.snapshot !== undefined ? { snapshotId: String(opts.snapshot).trim() } : {}),
+        ...(point !== undefined ? { point } : {}),
+        ...(opts.text !== undefined ? { text: String(opts.text) } : {}),
+        ...(keys !== undefined ? { keys } : {}),
+        ...(opts.direction !== undefined ? { direction: String(opts.direction).trim() } : {}),
+        ...(opts.amount !== undefined
+          ? { amount: parseBoundedIntOption(opts.amount, "--amount", 1, 20_000) }
+          : {}),
+        ...(opts.bounds !== undefined ? { bounds: parseDesktopCuaBoundsOption(opts.bounds) } : {}),
+        ...(opts.app !== undefined ? { appId: String(opts.app).trim() } : {}),
+        ...(opts.focusPolicy !== undefined
+          ? { focusPolicy: String(opts.focusPolicy).trim() }
+          : {}),
+      };
+      const parsed = DesktopCuaActionParamsSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid computer action options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      if (parsed.data.action === "launch_app" && !parsed.data.appId) {
+        throw new Error(
+          "Invalid computer action options: --app <appId> is required when --action is 'launch_app'.",
+        );
+      }
+      if (parsed.data.action !== "launch_app" && !parsed.data.windowId) {
+        throw new Error(
+          `Invalid computer action options: --window <windowId> is required when --action is '${parsed.data.action}'.`,
+        );
+      }
+      if (parsed.data.action === "press_key" && (!parsed.data.keys || parsed.data.keys.length === 0)) {
+        throw new Error(
+          "Invalid computer action options: --keys <k1,k2> is required when --action is 'press_key'.",
+        );
+      }
+      if (parsed.data.action === "scroll" && !parsed.data.direction) {
+        throw new Error(
+          "Invalid computer action options: --direction <up|down|left|right> is required when --action is 'scroll'.",
+        );
+      }
+      if (parsed.data.action === "move_resize" && !parsed.data.bounds) {
+        throw new Error(
+          "Invalid computer action options: --bounds <x,y,w,h> is required when --action is 'move_resize'.",
+        );
+      }
+      if (
+        (parsed.data.action === "type_text" || parsed.data.action === "set_value") &&
+        parsed.data.text === undefined
+      ) {
+        throw new Error(
+          `Invalid computer action options: --text <text> is required when --action is '${parsed.data.action}'.`,
+        );
+      }
+      const nodeId = await resolveComputerNodeId(opts.node);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/action`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
         }),
         g.json,
       );

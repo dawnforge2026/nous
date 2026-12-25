@@ -4,6 +4,7 @@ export * from "./events.js";
 export * from "./channel.js";
 export * from "./knowledge.js";
 export * from "./browser.js";
+export * from "./desktop-cua.js";
 export * from "./profile.js";
 export * from "./workstream.js";
 export * from "./trace.js";

@@ -1,4 +1,4 @@
-export const CLI_VERSION = "0.7.2";
+export const CLI_VERSION = "0.7.3";
 
 export const CLI_SKILLS_MANUAL = `# Nous Agent OS CLI Skill Manual (v${CLI_VERSION})
 
@@ -7,13 +7,13 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 ## Skill Discovery & External AI Integration (\`agentskills.io\`)
 
 - \`nous skills list --json\` — List bundled skills (single external entrypoint \`nous\` with on-demand \`references/*.md\` + internal platform meta-skills).
-- \`nous skills get [name] --json\` — Print this full CLI manual (no args), a skill (\`nous\`), or an on-demand reference (\`nous/browser\`, \`nous/pty\`, \`nous/timemachine\`, \`nous/ops\`).
+- \`nous skills get [name] --json\` — Print this full CLI manual (no args), a skill (\`nous\`), or an on-demand reference (\`nous/browser\`, \`nous/computer\`, \`nous/pty\`, \`nous/timemachine\`, \`nous/ops\`).
 - \`nous skills install --target claude|codex|antigravity|cursor|agents|all [--include-meta] --json\` — Install the single \`nous\` skill (~55 tokens always-loaded + zero-cost \`references/*.md\`) into external AI auto-discovery directories.
 - \`nous schema\` — Print JSON metadata for all CLI commands, bundled skills, and RPC methods.
 
 ## Node Diagnostics, Dual-Instance Profiles & 3-OS Deployment
 
-- \`nous doctor --json\` — Inspect local node capabilities (Node, Git, herdr-core, agent-browser, ACP adapters, OS sandbox, Chrome).
+- \`nous doctor --json\` — Inspect local node capabilities (Node, Git, herdr-core, agent-browser, ACP adapters, OS sandbox, Chrome, desktop-cua).
 - \`nous doctor --sync [--dry-run] [--install-npm] --json\` — Align local node binaries to \`binary-manifest.json\` with strict SHA-256 verification.
 - \`nous profile init --profile work|home --json\` — Scaffold a 100% physically isolated instance (separate DB, Artifact Store, Knowledge Git repo, Keys, Browser profiles, 0600 credentials).
 - \`nous profile validate --profiles work,home --json\` — Assert zero shared paths, credentials, or ports between dual instances.
@@ -23,9 +23,9 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 
 ## Sessions, Bots, Projects, Workstreams, Inbox & Execution
 
-- \`nous inbox --json\` — Unified Needs You inbox (pending L2 approvals with \`matchedRule\`/\`matchedSnippet\`, proposed knowledge drafts with source Bot, offline nodes, active failed jobs).
+- \`nous inbox --json\` — Unified Needs You inbox (pending L2 approvals with \`matchedRule\`/\`matchedSnippet\`, pending browser takeovers \`pendingTakeovers\`, proposed knowledge drafts with source Bot, offline nodes, active failed jobs).
 - \`nous approvals list [--session <sessionId>] [--limit 50] --json\` / \`nous jobs dismiss <jobId> --json\` / \`nous jobs dismiss-failed [--ids <csv>] --json\`
-- \`nous nodes list --json\` / \`nous nodes repos --node <nodeId> [--depth 2] --json\` / \`nous nodes enroll-token [--ttl 900] [--max-uses 1] --json\` / \`nous nodes dismiss-offline <nodeId> --json\` / \`nous nodes delete <nodeId> [--force] --json\`
+- \`nous nodes list --json\` / \`nous nodes repos --node <nodeId> [--depth 2] --json\` / \`nous nodes enroll-token [--ttl 900] [--max-uses 1] --json\` / \`nous nodes doctor-sync --node <nodeId> [--scope browser|all] [--dry-run] --json\` (Owner-only remote dependency sync; refreshes node capabilities without restarting) / \`nous nodes dismiss-offline <nodeId> --json\` / \`nous nodes delete <nodeId> [--force] --json\`
 - \`nous nodes files-tree --node <nodeId> --cwd <absPath> [--path <relPath>] --json\` / \`nous nodes files-content --node <nodeId> --cwd <absPath> --path <relPath> --json\`
 - \`nous bots list --json\`
 - \`nous bots create --name dev --node node-local --provider codex-acp --model gpt-5.4 --home ~/.nous/bots/dev [--description "<role>"] [--default-project <projectId>] [--policy L0|L1] [--acp-policy auto_l1|strict_ask|bypass] [--token-budget <n>] --json\`
@@ -68,13 +68,30 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 
 ## Remote Browser (\`agent-browser\`), Persistent PTY (\`herdr-core\` + built-in interactive PTY) & Git Time Machine
 
-- \`nous browser lease --node <nodeId> --profile <profileId> --session <sessionId> [--url <url>] --json\`
-- \`nous browser action --node <nodeId> --lease <leaseId> --action open|snapshot|click|fill|get_text|errors|insert_text [--target <ref>] [--value <text>] [--delta] --json\`
-- \`nous browser sso-probe --node <nodeId> --profile <profileId> --url <checkUrl> --json\`
+- **Native MCP Browser Tools (for Bots via Hub ControlledToolGateway)**: \`nous_browser_open\`, \`nous_browser_act\`, \`nous_browser_inspect\`, \`nous_browser_sso_probe\`, \`nous_browser_close\`, \`nous_browser_request_takeover\` — base level \`L1\` (Owner sessions only; \`L0\` blocked), automatic session-bound lease lifecycle & \`node.register\` reconcile; \`nous_browser_act(action="upload")\` escalates to \`L2\` Owner approval with fail-closed \`allowedRoots\` + sensitive-file blocking; \`screenshot\` returns compact \`ArtifactRef\` (never raw base64).
+- **Async Human Takeover Lifecycle (\`nous_browser_request_takeover\`)**: Non-blocking handoff — Bot requests takeover and ends its turn immediately; Hub pauses the lease & session (\`paused\`), captures an optional redacted thumbnail, and notifies Cockpit (\`#/browser?node=<nodeId>&profile=<profileId>&lease=<leaseId>&takeover=<takeoverId>\`), Needs You, and bound IM channels (zero \`apiToken\` in links); while the user interacts, Hub holds an exclusive \`interactiveProfileLock\` so sibling Bots fast-fail instead of hijacking input focus; once the user completes/hands back, Hub validates generation fencing and automatically resumes the Bot with an idempotent continuation turn.
+- \`nous browser profiles [--node <nodeId>] [--include-size] --json\` / \`nous browser tabs --profile <profileId> [--node <nodeId>] --json\` (non-launching live profile/tab inspection)
+- \`nous browser tabs focus --profile <profileId> --target <tabId|label> [--node <nodeId>] --json\` / \`nous browser tabs close --profile <profileId> --target <tabId|label> [--node <nodeId>] --json\`
+- \`nous browser navigate --profile <profileId> --action open|back|forward|reload [--url <url>] [--lease <leaseId>] [--node <nodeId>] --json\`
+- \`nous browser takeovers list [--status open|all|waiting_human|in_progress|completed|cancelled|expired|superseded] [--session <sessionId>] [--node <nodeId>] [--profile <profileId>] --json\`
+- \`nous browser takeovers complete <takeoverId> [--probe] [--check-url <url>] [--login-pattern <regex>] [--note <text>] --json\` / \`nous browser takeovers cancel <takeoverId> [--reason <text>] --json\`
+- \`nous browser lease --node <nodeId> --profile <profileId> --session <sessionId> [--url <url>] [--allowed-domains <domains...>] [--ephemeral] --json\` (\`--ephemeral\` enables stateless native \`--allowed-domains\` containment without \`--profile\`)
+- \`nous browser action --node <nodeId> --lease <leaseId> --action <action> [--target <ref>] [--value <text>] [--selector <css>] [--direction up|down|left|right] [--amount <px>] [--by value|label] [--files <p1,p2>] [--wait-mode selector|text|url|load] [--wait-state visible|hidden|attached|detached] [--load-state domcontentloaded|load|networkidle] [--timeout-ms <ms>] [--dialog-action status|accept|dismiss] [--filter <pat>] [--limit <n>] [--clear] [--delta] [--full-page] [--annotate] [--no-observe] --json\` (all 23 actions: \`open|back|forward|reload|get_url|snapshot|get_text|screenshot|errors|console|network|click|dblclick|hover|fill|insert_text|press|select|scroll|upload|wait|frame|dialog\`)
+- \`nous browser sso-probe --node <nodeId> --profile <profileId> --url <checkUrl> [--login-pattern /login] [--expected-selector <sel>] --json\`
 - \`nous browser release --node <nodeId> --lease <leaseId> --json\`
 - \`nous pty list|run|read|write|kill --node <nodeId> ... --json\` (\`run\` supports optional \`--cwd\`/\`--cmd\`/\`--mode auto|interactive|herdr\`)
 - \`nous worktree create|list|remove|status|diff --node <nodeId> ... --json\` (\`status\` accepts optional \`--repo <absPath> --base <ref>\` for merge-base checks)
-- \`nous timemachine checkpoints|diff|rollback --session <sessionId> [--worktree <dir>] ... --json\` (\`rollback --turn 0\` restores \`HEAD\`)
+- \`nous timemachine checkpoints|diff|rollback --session <sessionId> [--worktree <dir>] [--turn <n>] [--ref <refName>] [--chat-only] --json\` (supports non-worktree chat-only rollback, \`--chat-only\` on worktree sessions to leave files untouched, and automatic checkpoint ref lookup when \`--ref\` is omitted; \`--turn 0\` restores \`HEAD\` on worktree sessions)
+
+## Native Desktop CUA (Opt-In macOS / Windows GUI Control)
+
+- **Native MCP Desktop CUA Tools (for Bots via Hub ControlledToolGateway)**: \`nous_computer_capabilities\`, \`nous_computer_apps\`, \`nous_computer_windows\`, \`nous_computer_snapshot\`, \`nous_computer_screenshot\`, \`nous_computer_click\`, \`nous_computer_type_text\`, \`nous_computer_press_key\`, \`nous_computer_scroll\`, \`nous_computer_focus\`, \`nous_computer_move_resize\` — opt-in (\`profile.node.desktopCua.enabled: false\` by default), all base \`L1\` (\`L0\` hard-blocked), async \`computer.preflight\` policy evaluation (\`L1\` on explicit verified \`allowlistApps\`, per-app scoped \`L2\` with \`approvalScopeKey = verifiedAppId\` & \`denyAllowSession\` on unlisted/sensitive apps), immutable node-side hard-denylist (\`APP_DENYLISTED\` for password managers & OS security agents), password field redaction (\`[REDACTED_PASSWORD]\`) + bitmap masking + \`PASSWORD_FIELD_BLOCKED\`, 15m TTL \`ArtifactRef\` screenshots (zero raw base64), \`type_text\` redaction from approval summaries & SQLite logs, non-loopback cleartext \`ws://\` TLS guard (\`INSECURE_TRANSPORT_BLOCKED\`), and strict disjoint \`allowlistApps\` isolation when dual \`work\`/\`home\` profiles both enable Desktop CUA.
+- \`nous computer capabilities [--node <nodeId>] --json\` — Probe desktop CUA provider (\`macos-ax\`|\`windows-uia\`), TCC/session permissions, and lock state (\`DESKTOP_SESSION_LOCKED\`, \`WINDOWS_SESSION_0_UNSUPPORTED\`).
+- \`nous computer apps [--node <nodeId>] --json\` — List running desktop applications with OS-verified identities.
+- \`nous computer windows [--node <nodeId>] [--app <appId>] [--no-minimized] --json\` — List desktop windows with logical bounds, DPI scale, minimized, focused, and elevated flags.
+- \`nous computer snapshot --window <windowId> [--node <nodeId>] [--max-depth <1..16>] [--all-nodes] [--delta] [--base-snapshot <id>] --json\` — Capture password-redacted accessibility tree (\`@uN\` refs, optional \`treeDiff\`).
+- \`nous computer screenshot --window <windowId> [--node <nodeId>] [--annotated] [--format jpeg|png] [--quality <30..95>] [--max-width <320..1920>] --json\` — Capture password-masked window screenshot stored as 15m TTL \`ArtifactRef\`.
+- \`nous computer action --action <click|double_click|right_click|set_value|type_text|press_key|scroll|focus|move_resize|launch_app> [--window <windowId>] [--node <nodeId>] [--target <@uN>] [--snapshot <id>] [--point-x <n> --point-y <n> --point-space image_px|window_norm] [--screenshot <id>] [--text <text>] [--keys <k1,k2>] [--direction up|down|left|right] [--amount <1..20000>] [--bounds <x,y,w,h>] [--app <appId>] [--focus-policy background_only|allow_focus] --json\` — Execute a structured native GUI action (see \`nous skills get nous/computer\` for macOS \`NousCuaHelper.app\` & Windows \`InteractiveToken\` operational notes).
 
 ## Knowledge, FTS5 Search, Traces, Observatory & Cron
 

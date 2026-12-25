@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { cpus, freemem, loadavg, totalmem } from "node:os";
-import { join } from "node:path";
+import { cpus, freemem, homedir, loadavg, totalmem } from "node:os";
+import { join, resolve } from "node:path";
 import WebSocket from "ws";
 import {
   captureCheckpoint,
@@ -22,6 +22,8 @@ import {
   BrowserBridge,
   currentArch,
   currentPlatform,
+  DesktopCuaBridge,
+  DesktopCuaError,
   detectOsSandboxKind,
   findExecutableOnPath,
   getDefaultPtyCwd,
@@ -29,20 +31,40 @@ import {
   HerdrPtyRuntime,
   hostExec,
   InteractivePtyManager,
+  probeBrowserCapabilities,
+  redactBrowserText,
+  syncManifestDependencies,
   type BrowserBridgeOptions,
+  type DesktopCuaPolicyInput,
 } from "@nous/node-runtimes";
 import {
   ApprovalResolutionSchema,
   BrowserActionParamsSchema,
+  BrowserCloseTabParamsSchema,
+  BrowserFocusTabParamsSchema,
   BrowserLeaseRequestSchema,
+  BrowserListProfilesParamsSchema,
+  BrowserListTabsParamsSchema,
+  BrowserNavigateParamsSchema,
+  BrowserPauseLeaseParamsSchema,
   BrowserReleaseParamsSchema,
+  BrowserResumeLeaseParamsSchema,
   BrowserSsoProbeParamsSchema,
   BrowserStreamAckSchema,
   BrowserStreamInputRpcSchema,
   BrowserStreamStartParamsSchema,
   BrowserStreamStopParamsSchema,
+  DESKTOP_CUA_JSONRPC_ERROR_CODES,
+  DesktopCuaActionParamsSchema,
+  DesktopCuaAppsParamsSchema,
+  DesktopCuaCapabilitiesParamsSchema,
+  DesktopCuaPreflightParamsSchema,
+  DesktopCuaScreenshotParamsSchema,
+  DesktopCuaSnapshotParamsSchema,
+  DesktopCuaWindowsParamsSchema,
   GitDiscoverReposParamsSchema,
   HostExecParamsSchema,
+  NodeDoctorSyncParamsSchema,
   PtyAttachParamsSchema,
   PtyDetachParamsSchema,
   PtyInputParamsSchema,
@@ -75,10 +97,11 @@ import {
 import { AcpProviderAdapter, type AcpServerLaunchConfig } from "@nous/provider-acp";
 import { evaluateAcpPermissionRequest, redactPolicySnippet } from "./acp-permission-policy.js";
 import { assertPathWithinAllowedRoots } from "./allowed-roots.js";
+import { validateBrowserUploadFiles } from "./browser-upload-guard.js";
 import { loadOrCreateNodeIdentity, signNodeChallenge, type NodeIdentity } from "./identity.js";
 
 /** Current NodeAgent package/runtime version reported on `node.register` and `node.heartbeat`. */
-export const NODE_AGENT_VERSION = "0.7.2";
+export const NODE_AGENT_VERSION = "0.7.3";
 
 export interface NodeSandboxAllowlistOptions {
   allowedDomains?: string[];
@@ -107,6 +130,14 @@ export interface NodeAgentOptions {
   providers?: AcpServerLaunchConfig[];
   browserBridge?: BrowserBridge;
   browserOptions?: BrowserBridgeOptions;
+  /** Optional local Desktop CUA policy (defaults to `{ enabled: false }`). */
+  desktopCuaPolicy?: DesktopCuaPolicyInput;
+  /** Optional pre-configured DesktopCuaBridge instance (overrides policy/helperPath/profileRootDir). */
+  desktopCuaBridge?: DesktopCuaBridge;
+  /** Optional explicit path to the native Desktop CUA helper binary (pass `null` to disable auto-discovery). */
+  desktopCuaHelperPath?: string | null;
+  /** Optional profile root directory for isolated per-profile Desktop CUA helper socket/state paths. */
+  profileRootDir?: string;
   herdrRuntime?: HerdrPtyRuntime;
   capabilitiesOverride?: Partial<NodeCapabilities>;
   heartbeatIntervalMs?: number;
@@ -212,6 +243,78 @@ export function buildTurnSandboxSpec(opts: {
   return { allowWriteDirs, allowedDomains };
 }
 
+function resolveBridgeProfilesDir(
+  browser: BrowserBridge,
+  browserOptions?: BrowserBridgeOptions,
+): string {
+  if (browserOptions?.profilesDir) {
+    return resolve(browserOptions.profilesDir);
+  }
+  const candidate = (browser as unknown as { profilesDir?: unknown }).profilesDir;
+  if (typeof candidate === "string" && candidate.trim()) {
+    return resolve(candidate);
+  }
+  return resolve(join(homedir(), ".nous", "browser-profiles"));
+}
+
+function sanitizeBrowserRpcError(err: unknown, sensitiveText?: string): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const withoutSecret =
+    sensitiveText && sensitiveText.length >= 2
+      ? raw.split(sensitiveText).join("[REDACTED]")
+      : raw;
+  return redactBrowserText(withoutSecret);
+}
+
+function sanitizeDesktopCuaErrorDetails(
+  details: Record<string, unknown>,
+  sensitiveText?: string,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(details)) {
+    if (key === "text" && sensitiveText !== undefined) {
+      out[key] = "[REDACTED]";
+      continue;
+    }
+    if (typeof val === "string") {
+      out[key] = sanitizeBrowserRpcError(val, sensitiveText);
+    } else if (val && typeof val === "object" && !Array.isArray(val)) {
+      out[key] = sanitizeDesktopCuaErrorDetails(val as Record<string, unknown>, sensitiveText);
+    } else {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function formatDesktopCuaRpcError(
+  err: unknown,
+  sensitiveText?: string,
+): { code: number; message: string; data?: Record<string, unknown> } {
+  if (err instanceof DesktopCuaError) {
+    const strippedPrefix = err.message.startsWith(`${err.code}:`)
+      ? err.message.slice(err.code.length + 1).trim()
+      : err.message;
+    const safeDetail = sanitizeBrowserRpcError(strippedPrefix || err.code, sensitiveText);
+    const safeDetails = err.details
+      ? sanitizeDesktopCuaErrorDetails(err.details, sensitiveText)
+      : undefined;
+    return {
+      code: DESKTOP_CUA_JSONRPC_ERROR_CODES[err.code] ?? -32000,
+      message: `[${err.code}] ${safeDetail}`,
+      data: {
+        ...(safeDetails ?? {}),
+        errorCode: err.code,
+        ...(err.retryable !== undefined ? { retryable: err.retryable } : {}),
+      },
+    };
+  }
+  return {
+    code: -32000,
+    message: sanitizeBrowserRpcError(err, sensitiveText),
+  };
+}
+
 /**
  * Lightweight Node Agent daemon:
  * - Opens outbound reverse WS connection to Hub (zero inbound ports required).
@@ -219,16 +322,25 @@ export function buildTurnSandboxSpec(opts: {
  * - Maintains bidirectional WS `ping/pong` liveness and keeps event loop ref'd across reconnects.
  * - Enforces `allowedRoots` (realpath-canonicalized) on every filesystem/exec/worktree/PTY RPC.
  * - Executes ACP turns (with Hub MCP exemption + permission-level-aware L0/L1/L2 approval), `host.exec`,
- *   isolated-index Git checkpoints, `herdr-core` PTY management, and `agent-browser` tab leases + real-ack stream proxy.
+ *   isolated-index Git checkpoints, `herdr-core` PTY management, `agent-browser` tab leases + real-ack
+ *   stream proxy, and opt-in Native Desktop CUA (`computer.*`) via persistent `DesktopCuaBridge`.
  */
 export class NodeAgent {
   public readonly identity: NodeIdentity;
   public readonly browser: BrowserBridge;
-  private readonly pty: HerdrPtyRuntime | null;
+  public readonly desktopCua: DesktopCuaBridge;
+  private readonly browserProfilesDir: string;
+  private readonly browserExtraBinDirs: string[];
+  private readonly browserExplicitlyConfigured: boolean;
+  private pty: HerdrPtyRuntime | null;
   private readonly herdrExplicitlyInjected: boolean;
   private readonly interactivePty = new InteractivePtyManager();
   private readonly ptySubscriptions = new Map<string, () => void>();
   private readonly herdrPollTimers = new Map<string, { timer: NodeJS.Timeout; lastSnapshot: string }>();
+  private readonly activeBrowserStreamViewers = new Map<
+    string,
+    { profileId: string; viewerId: string }
+  >();
   private readonly adapters = new Map<string, AcpProviderAdapter>();
   private readonly activeRuns = new Map<string, ActiveRunState>();
   /** Highest generation established by `session.cancel` per session, fencing stale late `session.run_turn` RPCs. */
@@ -260,6 +372,8 @@ export class NodeAgent {
   private reconnectAttempt = 0;
   private stopped = false;
   private registered = false;
+  private doctorSyncInFlight = false;
+  private latestCapabilities: NodeCapabilities | null = null;
   private readyWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
 
   constructor(opts: NodeAgentOptions) {
@@ -284,6 +398,18 @@ export class NodeAgent {
     this.reconnectBaseDelayMs = opts.reconnectBaseDelayMs ?? 200;
     this.approvalTimeoutMs = Math.max(50, opts.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS);
     this.browser = opts.browserBridge ?? new BrowserBridge(opts.browserOptions);
+    this.desktopCua =
+      opts.desktopCuaBridge ??
+      new DesktopCuaBridge({
+        policy: opts.desktopCuaPolicy,
+        helperPath: opts.desktopCuaHelperPath,
+        profileRootDir: opts.profileRootDir,
+      });
+    this.browserProfilesDir = resolveBridgeProfilesDir(this.browser, opts.browserOptions);
+    this.browserExtraBinDirs = [...(opts.browserOptions?.extraBinDirs ?? [])];
+    this.browserExplicitlyConfigured = Boolean(
+      opts.browserBridge || opts.browserOptions?.binaryPath !== undefined,
+    );
     this.herdrExplicitlyInjected = Boolean(opts.herdrRuntime);
     this.pty =
       opts.herdrRuntime ??
@@ -304,6 +430,10 @@ export class NodeAgent {
     return [...this.adapters.keys()];
   }
 
+  public getCapabilities(): NodeCapabilities | null {
+    return this.latestCapabilities ? { ...this.latestCapabilities } : null;
+  }
+
   public get isConnected(): boolean {
     return this.registered && this.ws?.readyState === WebSocket.OPEN;
   }
@@ -319,6 +449,7 @@ export class NodeAgent {
 
   public async start(waitForConnectedMs = 10_000): Promise<void> {
     this.stopped = false;
+    this.browser.startIdleReaper();
     this.connectSocket();
     await this.waitUntilConnected(waitForConnectedMs);
   }
@@ -364,6 +495,14 @@ export class NodeAgent {
     }
   }
 
+  private detachAllBrowserStreams(): void {
+    const entries = [...this.activeBrowserStreamViewers.values()];
+    this.activeBrowserStreamViewers.clear();
+    for (const entry of entries) {
+      void this.browser.stopStream(entry.profileId, entry.viewerId).catch(() => undefined);
+    }
+  }
+
   private rejectPendingApprovals(predicate?: (entry: PendingApprovalEntry) => boolean): void {
     for (const [approvalId, entry] of [...this.pendingApprovals.entries()]) {
       if (predicate && !predicate(entry)) continue;
@@ -379,7 +518,9 @@ export class NodeAgent {
       waiter.reject(new Error(`NodeAgent ${this.identity.nodeId} stopped before connecting`));
     }
     this.stopHeartbeatAndPing();
+    this.browser.stopIdleReaper();
     this.detachAllPtyStreams();
+    this.activeBrowserStreamViewers.clear();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -392,6 +533,7 @@ export class NodeAgent {
     this.rejectPendingApprovals();
     this.fencedGenerations.clear();
     await this.browser.dispose().catch(() => undefined);
+    await this.desktopCua.dispose().catch(() => undefined);
     await this.interactivePty.dispose().catch(() => undefined);
     if (this.ws) {
       const closing = this.ws;
@@ -485,34 +627,7 @@ export class NodeAgent {
       if (method === "node.challenge") {
         const nonce = (msg.params as { nonce?: string } | undefined)?.nonce;
         if (!nonce) return;
-        const sig = signNodeChallenge(nonce, this.identity);
-        const capabilities: NodeCapabilities = {
-          acpProviders: [...this.adapters.keys()],
-          herdrCore: Boolean(this.pty),
-          agentBrowser: this.browser.isAvailable,
-          osSandbox: detectOsSandboxKind(),
-          cow: process.platform === "darwin" ? "apfs" : "none",
-          ...this.capabilitiesOverride,
-        };
-        this.sendJson({
-          jsonrpc: "2.0",
-          id: "register-handshake",
-          priority: "control",
-          method: "node.register",
-          params: {
-            nodeId: this.identity.nodeId,
-            name: this.name,
-            platform: currentPlatform(),
-            arch: currentArch(),
-            publicKey: this.identity.publicKeyPem,
-            capabilities,
-            allowedRoots: this.allowedRoots,
-            activeRuns: this.listActiveRuns(),
-            challengeSignature: sig,
-            agentVersion: this.agentVersion,
-            ...(this.enrollToken ? { enrollToken: this.enrollToken } : {}),
-          },
-        });
+        void this.handleNodeChallenge(ws, nonce);
         return;
       }
 
@@ -525,6 +640,7 @@ export class NodeAgent {
       this.registered = false;
       this.stopHeartbeatAndPing();
       this.detachAllPtyStreams();
+      this.detachAllBrowserStreams();
       if (code === 4003) {
         // Fatal auth/enrollment rejection: cannot recover pending approvals on this link
         this.rejectPendingApprovals();
@@ -544,6 +660,73 @@ export class NodeAgent {
 
     ws.on("error", () => {
       // close event handles reconnect
+    });
+  }
+
+  private async buildLiveCapabilities(): Promise<NodeCapabilities> {
+    const [probe, desktopCuaCaps] = await Promise.all([
+      probeBrowserCapabilities({
+        ...(this.browserExtraBinDirs.length > 0 ? { extraBinDirs: this.browserExtraBinDirs } : {}),
+      }).catch(() => null),
+      this.desktopCua.capabilities().catch(() => ({
+        available: false,
+        provider:
+          process.platform === "darwin"
+            ? ("macos-ax" as const)
+            : process.platform === "win32"
+              ? ("windows-uia" as const)
+              : ("none" as const),
+        backgroundInput: false,
+        unavailableReason: "HELPER_UNAVAILABLE" as const,
+      })),
+    ]);
+    const agentBrowserAvailable = this.browserExplicitlyConfigured
+      ? this.browser.isAvailable
+      : Boolean(probe?.agentBrowser || this.browser.isAvailable);
+    const capabilities: NodeCapabilities = {
+      acpProviders: [...this.adapters.keys()],
+      herdrCore: Boolean(this.pty),
+      agentBrowser: agentBrowserAvailable,
+      chromiumAvailable: probe?.chromiumAvailable ?? false,
+      ...(agentBrowserAvailable && probe?.agentBrowserVersion
+        ? { agentBrowserVersion: probe.agentBrowserVersion }
+        : {}),
+      osSandbox: detectOsSandboxKind(),
+      cow: process.platform === "darwin" ? "apfs" : "none",
+      desktopCua: desktopCuaCaps,
+      ...this.capabilitiesOverride,
+    };
+    this.latestCapabilities = capabilities;
+    return capabilities;
+  }
+
+  private async handleNodeChallenge(ws: WebSocket, nonce: string): Promise<void> {
+    const capabilities = await this.buildLiveCapabilities();
+    if (this.stopped || this.ws !== ws || ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+
+    const sig = signNodeChallenge(nonce, this.identity);
+
+    this.sendJson({
+      jsonrpc: "2.0",
+      id: "register-handshake",
+      priority: "control",
+      method: "node.register",
+      params: {
+        nodeId: this.identity.nodeId,
+        name: this.name,
+        platform: currentPlatform(),
+        arch: currentArch(),
+        publicKey: this.identity.publicKeyPem,
+        capabilities,
+        allowedRoots: this.allowedRoots,
+        activeRuns: this.listActiveRuns(),
+        activeBrowserLeases: this.browser.listLeases(),
+        challengeSignature: sig,
+        agentVersion: this.agentVersion,
+        ...(this.enrollToken ? { enrollToken: this.enrollToken } : {}),
+      },
     });
   }
 
@@ -667,9 +850,19 @@ export class NodeAgent {
         ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
       }
     };
-    const replyErr = (message: string) => {
+    const replyErr = (message: string, code = -32000, data?: Record<string, unknown>) => {
       if (id !== undefined && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message } }));
+        ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code,
+              message,
+              ...(data ? { data } : {}),
+            },
+          }),
+        );
       }
     };
 
@@ -907,6 +1100,7 @@ export class NodeAgent {
 
         case "session.cancel": {
           const parsed = SessionCancelParamsSchema.parse(params);
+          this.browser.abortSessionActions(parsed.sessionId);
           let cancelled = 0;
           for (const run of this.activeRuns.values()) {
             if (
@@ -1360,8 +1554,24 @@ export class NodeAgent {
 
         case "browser.action": {
           const parsed = BrowserActionParamsSchema.parse(params);
-          const result = await this.browser.executeAction(parsed);
-          replyOk(result);
+          const sensitiveText =
+            parsed.action === "insert_text" || parsed.action === "fill" ? parsed.value : undefined;
+          try {
+            const effectiveParams =
+              parsed.action === "upload"
+                ? {
+                    ...parsed,
+                    files: validateBrowserUploadFiles(parsed.files, {
+                      allowedRoots: this.allowedRoots,
+                      browserProfilesDir: this.browserProfilesDir,
+                    }),
+                  }
+                : parsed;
+            const result = await this.browser.executeAction(effectiveParams);
+            replyOk(result);
+          } catch (err) {
+            replyErr(sanitizeBrowserRpcError(err, sensitiveText));
+          }
           return;
         }
 
@@ -1379,52 +1589,321 @@ export class NodeAgent {
           return;
         }
 
+        case "browser.list_profiles": {
+          const parsed = BrowserListProfilesParamsSchema.parse(params ?? {});
+          const result = await this.browser.listProfiles({ includeSize: parsed.includeSize });
+          replyOk(result);
+          return;
+        }
+
+        case "browser.list_tabs": {
+          const parsed = BrowserListTabsParamsSchema.parse(params);
+          const result = await this.browser.listTabs(parsed.profileId);
+          replyOk(result);
+          return;
+        }
+
+        case "browser.pause_lease": {
+          const parsed = BrowserPauseLeaseParamsSchema.parse(params);
+          const result = this.browser.pauseLease(parsed.leaseId, parsed.takeoverId);
+          replyOk(result);
+          return;
+        }
+
+        case "browser.resume_lease": {
+          const parsed = BrowserResumeLeaseParamsSchema.parse(params);
+          const result = this.browser.resumeLease(parsed.leaseId, parsed.takeoverId);
+          replyOk(result);
+          return;
+        }
+
+        case "browser.focus_tab": {
+          const parsed = BrowserFocusTabParamsSchema.parse(params);
+          try {
+            const result = await this.browser.focusTab(parsed.profileId, parsed.target);
+            replyOk(result);
+          } catch (err) {
+            replyErr(sanitizeBrowserRpcError(err));
+          }
+          return;
+        }
+
+        case "browser.close_tab": {
+          const parsed = BrowserCloseTabParamsSchema.parse(params);
+          try {
+            const result = await this.browser.closeTab(parsed.profileId, parsed.target);
+            replyOk(result);
+          } catch (err) {
+            replyErr(sanitizeBrowserRpcError(err));
+          }
+          return;
+        }
+
+        case "browser.navigate": {
+          const parsed = BrowserNavigateParamsSchema.parse(params);
+          try {
+            const result = await this.browser.navigateProfile(parsed);
+            replyOk(result);
+          } catch (err) {
+            replyErr(sanitizeBrowserRpcError(err));
+          }
+          return;
+        }
+
         case "browser.stream_start": {
           const parsed = BrowserStreamStartParamsSchema.parse(params);
+          const requestedViewerId = parsed.viewerId;
           const info = await this.browser.startStream({
             profileId: parsed.profileId,
+            ...(requestedViewerId ? { viewerId: requestedViewerId } : {}),
             maxFps: parsed.maxFps,
-            onFrame: (frame) => {
-              this.sendJson({
-                jsonrpc: "2.0",
-                priority: "stream",
-                method: "browser.stream_frame",
-                params: frame,
-              });
-            },
-            onClose: () => {
+            onEvent: (event) => {
+              const profileId = event.profileId ?? parsed.profileId;
+              const viewerId = event.viewerId ?? requestedViewerId;
+              if (event.type === "frame") {
+                this.sendJson({
+                  jsonrpc: "2.0",
+                  priority: "stream",
+                  method: "browser.stream_frame",
+                  params: event,
+                });
+                return;
+              }
+              if (event.type === "stream_closed") {
+                if (viewerId) {
+                  this.activeBrowserStreamViewers.delete(`${profileId}\0${viewerId}`);
+                }
+                this.sendJson({
+                  jsonrpc: "2.0",
+                  priority: "control",
+                  method: "browser.stream_closed",
+                  params: {
+                    profileId,
+                    ...(viewerId ? { viewerId } : {}),
+                    ...(event.reason ? { reason: event.reason } : {}),
+                  },
+                });
+                return;
+              }
+              if (event.type === "stream_ready") {
+                // Hub emits the single enriched `stream_ready` (with mode, nodePlatform,
+                // pausedBotCount) upon `browser.stream_start` resolution; skip raw duplicate.
+                return;
+              }
               this.sendJson({
                 jsonrpc: "2.0",
                 priority: "control",
-                method: "browser.stream_closed",
-                params: { profileId: parsed.profileId },
+                method: "browser.stream_event",
+                params: {
+                  profileId,
+                  ...(viewerId ? { viewerId } : {}),
+                  event,
+                },
               });
             },
           });
+          if (this.browser.hasActiveStream(info.profileId, info.viewerId)) {
+            this.activeBrowserStreamViewers.set(`${info.profileId}\0${info.viewerId}`, {
+              profileId: info.profileId,
+              viewerId: info.viewerId,
+            });
+          }
           replyOk(info);
           return;
         }
 
         case "browser.stream_stop": {
           const parsed = BrowserStreamStopParamsSchema.parse(params);
-          await this.browser.stopStream(parsed.profileId);
+          await this.browser.stopStream(parsed.profileId, parsed.viewerId);
+          for (const [k, v] of this.activeBrowserStreamViewers.entries()) {
+            if (!this.browser.hasActiveStream(v.profileId, v.viewerId)) {
+              this.activeBrowserStreamViewers.delete(k);
+            }
+          }
           replyOk({ ok: true });
           return;
         }
 
         case "browser.stream_ack": {
-          // Real end-to-end ack from Web <canvas> -> Hub -> NodeAgent -> agent-browser
+          // Real end-to-end ack from Web <canvas> -> Hub -> NodeAgent -> agent-browser (ZERO fabricated acks)
           const parsed = BrowserStreamAckSchema.parse(params);
           const key = parsed.profileId ?? parsed.sessionId ?? "default";
-          const forwarded = this.browser.forwardStreamAck(key, parsed.seq);
+          const forwarded = this.browser.forwardStreamAck(key, parsed.seq, parsed.viewerId);
           replyOk({ forwarded });
           return;
         }
 
         case "browser.stream_input": {
-          const parsed = BrowserStreamInputRpcSchema.parse(params);
-          const forwarded = await this.browser.forwardStreamInput(parsed.profileId, parsed.event);
-          replyOk({ forwarded });
+          const parsed = BrowserStreamInputRpcSchema.safeParse(params);
+          if (!parsed.success) {
+            replyErr("Invalid browser.stream_input payload");
+            return;
+          }
+          const isInsertText = parsed.data.event.type === "insert_text";
+          try {
+            const forwarded = await this.browser.forwardStreamInput(
+              parsed.data.profileId,
+              parsed.data.event,
+              parsed.data.viewerId,
+            );
+            replyOk({ forwarded });
+          } catch (err) {
+            // NEVER leak password/CJK text or subprocess argv in error responses or logs
+            if (isInsertText) {
+              replyErr("Browser text input failed");
+            } else {
+              replyErr(sanitizeBrowserRpcError(err));
+            }
+          }
+          return;
+        }
+
+        // ---------- Native Desktop CUA (computer.*) RPCs ----------
+
+        case "computer.capabilities": {
+          try {
+            const parsed = DesktopCuaCapabilitiesParamsSchema.parse(params ?? {});
+            const result = await this.desktopCua.capabilities(parsed);
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatDesktopCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "computer.apps": {
+          try {
+            const parsed = DesktopCuaAppsParamsSchema.parse(params ?? {});
+            const result = await this.desktopCua.apps(parsed);
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatDesktopCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "computer.windows": {
+          try {
+            const parsed = DesktopCuaWindowsParamsSchema.parse(params ?? {});
+            const result = await this.desktopCua.windows(parsed);
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatDesktopCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "computer.preflight": {
+          try {
+            const parsed = DesktopCuaPreflightParamsSchema.parse(params);
+            const result = await this.desktopCua.preflight(parsed);
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatDesktopCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "computer.snapshot": {
+          try {
+            const parsed = DesktopCuaSnapshotParamsSchema.parse(params);
+            const result = await this.desktopCua.snapshot(parsed);
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatDesktopCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "computer.screenshot": {
+          try {
+            const parsed = DesktopCuaScreenshotParamsSchema.parse(params);
+            const result = await this.desktopCua.screenshot(parsed);
+            replyOk(result);
+          } catch (err) {
+            const formatted = formatDesktopCuaRpcError(err);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        case "computer.action": {
+          // NEVER log or echo params.text (AGENTS.md §4.5)
+          const rawSensitiveText =
+            params &&
+            typeof params === "object" &&
+            typeof (params as { text?: unknown }).text === "string"
+              ? (params as { text: string }).text
+              : undefined;
+          try {
+            const parsed = DesktopCuaActionParamsSchema.parse(params);
+            const sensitiveText =
+              parsed.action === "type_text" || parsed.action === "set_value"
+                ? (parsed.text ?? rawSensitiveText)
+                : undefined;
+            try {
+              const result = await this.desktopCua.action(parsed);
+              replyOk(result);
+            } catch (err) {
+              const formatted = formatDesktopCuaRpcError(err, sensitiveText);
+              replyErr(formatted.message, formatted.code, formatted.data);
+            }
+          } catch (err) {
+            const formatted = formatDesktopCuaRpcError(err, rawSensitiveText);
+            replyErr(formatted.message, formatted.code, formatted.data);
+          }
+          return;
+        }
+
+        // ---------- Owner-only Node Doctor Dependency Sync RPC ----------
+
+        case "node.doctor_sync": {
+          const parsed = NodeDoctorSyncParamsSchema.parse(params ?? {});
+          if (this.doctorSyncInFlight) {
+            replyErr("DOCTOR_SYNC_IN_PROGRESS: Doctor sync is already running on this node");
+            return;
+          }
+          this.doctorSyncInFlight = true;
+          try {
+            const report = await syncManifestDependencies({
+              scope: parsed.scope,
+              dryRun: parsed.dryRun,
+              installNpmPackages: true,
+              ...(this.browserExtraBinDirs.length > 0
+                ? { extraBinDirs: this.browserExtraBinDirs }
+                : {}),
+            });
+            this.browser.refreshBinaryPath();
+            if (
+              !parsed.dryRun &&
+              !this.pty &&
+              !this.herdrExplicitlyInjected &&
+              (findExecutableOnPath("hc") || findExecutableOnPath("herdr-core"))
+            ) {
+              this.pty = new HerdrPtyRuntime();
+            }
+            const capabilities = await this.buildLiveCapabilities();
+            if (!this.stopped && this.ws === ws && ws.readyState === WebSocket.OPEN) {
+              this.sendJson({
+                jsonrpc: "2.0",
+                priority: "control",
+                method: "node.capabilities_update",
+                params: {
+                  nodeId: this.identity.nodeId,
+                  capabilities,
+                  timestamp: Date.now(),
+                },
+              });
+            }
+            replyOk({ report, capabilities });
+          } finally {
+            this.doctorSyncInFlight = false;
+          }
           return;
         }
 

@@ -1,25 +1,93 @@
-import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
-import { homedir } from "node:os";
+import { spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { promisify } from "node:util";
 import WebSocket from "ws";
-import type {
-  BrowserActionParams,
-  BrowserInputEvent,
-  BrowserLeaseRequest,
-  BrowserSsoHealth,
-  BrowserSsoProbeParams,
-  BrowserStreamFrame,
-  BrowserTabLease,
+import {
+  BrowserNetworkRequestSummarySchema,
+  type BrowserActionParams,
+  type BrowserInputEvent,
+  type BrowserLeaseRequest,
+  type BrowserListProfilesResult,
+  type BrowserListTabsResult,
+  type BrowserNavigateAction,
+  type BrowserNavigateParams,
+  type BrowserNetworkRequestSummary,
+  type BrowserProfileSummary,
+  type BrowserSsoHealth,
+  type BrowserSsoProbeParams,
+  type BrowserStreamEvent,
+  type BrowserStreamFrame,
+  type BrowserStreamTabInfo,
+  type BrowserTabInfo,
+  type BrowserTabLease,
+  type BrowserTabOwner,
 } from "@nous/protocol";
-import { findExecutableOnPath, unwrapWindowsCommandShim } from "./platform/process-tree.js";
+import { resolveAgentBrowserBinary } from "./doctor.js";
+import {
+  killProcessTree,
+  sanitizeSubprocessEnv,
+  unwrapWindowsCommandShim,
+} from "./platform/process-tree.js";
 
-const execFileAsync = promisify(execFile);
+const DEFAULT_CLI_TIMEOUT_MS = 45_000;
+const MAX_CLI_OUTPUT_BYTES = 16 * 1024 * 1024;
+const MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024;
+const DEFAULT_IDLE_LEASE_TTL_MS = 35 * 60 * 1000;
+const DEFAULT_IDLE_REAPER_INTERVAL_MS = 60 * 1000;
+const MAX_VIEWERS_PER_PROFILE = 8;
+const DEFAULT_VIEWER_ID = "default";
+const MAX_WS_CHAR_INSERT_LENGTH = 256;
+const INSERT_TEXT_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const ALLOWED_POINTER_ACTIONS = new Set([
+  "move",
+  "click",
+  "dblclick",
+  "hover",
+  "scroll",
+  "down",
+  "up",
+]);
+
+const NAVIGATION_CAPABLE_ACTIONS = new Set<BrowserActionParams["action"]>([
+  "open",
+  "click",
+  "dblclick",
+  "press",
+  "back",
+  "forward",
+  "reload",
+  "wait",
+  "dialog",
+  "frame",
+]);
+
+export type BrowserGuardErrorCode = "BROWSER_DOMAIN_BLOCKED" | "BROWSER_SCHEME_BLOCKED";
+
+export class BrowserGuardError extends Error {
+  constructor(
+    public readonly code: BrowserGuardErrorCode,
+    message: string,
+  ) {
+    super(`${code}: ${message}`);
+    this.name = "BrowserGuardError";
+  }
+}
+
+export interface BrowserCliRunOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  /** Optional UTF-8 payload piped to child stdin (e.g. `batch --json --omit-command` zero-argv input). */
+  stdin?: string;
+}
 
 export interface BrowserCliExecutor {
-  run(args: string[], env?: NodeJS.ProcessEnv): Promise<{ stdout: string; stderr: string }>;
+  run(
+    args: string[],
+    env?: NodeJS.ProcessEnv,
+    opts?: BrowserCliRunOptions,
+  ): Promise<{ stdout: string; stderr: string }>;
 }
 
 export interface BrowserBridgeOptions {
@@ -33,24 +101,125 @@ export interface BrowserBridgeOptions {
   createStreamSocket?: (url: string) => WebSocket;
 }
 
+export interface BrowserScreenshotPayload {
+  mimeType: "image/jpeg";
+  base64: string;
+  byteSize: number;
+  annotations?: unknown[];
+}
+
+export interface BrowserActionResult {
+  leaseId: string;
+  action: BrowserActionParams["action"];
+  output: string;
+  screenshot?: BrowserScreenshotPayload;
+  networkRequests?: BrowserNetworkRequestSummary[];
+}
+
+export interface BrowserStreamStartOptions {
+  profileId: string;
+  viewerId?: string;
+  maxFps?: number;
+  onFrame?: (frame: BrowserStreamFrame) => void;
+  onEvent?: (event: BrowserStreamEvent) => void;
+  onClose?: (reason?: string) => void;
+}
+
+export interface BrowserStreamStartResult {
+  profileId: string;
+  viewerId: string;
+  streamPort: number;
+  maxFps: number;
+}
+
+export interface BrowserPauseLeaseResult {
+  leaseId: string;
+  paused: boolean;
+  takeoverId?: string;
+}
+
+export interface BrowserResumeLeaseResult {
+  leaseId: string;
+  paused: boolean;
+}
+
+export interface BrowserFocusTabResult {
+  profileId: string;
+  target: string;
+  focused: boolean;
+}
+
+export interface BrowserCloseTabResult {
+  profileId: string;
+  target: string;
+  closed: boolean;
+  releasedLeaseId?: string;
+}
+
+export interface BrowserNavigateResult {
+  profileId: string;
+  action: BrowserNavigateAction;
+  url?: string;
+  output: string;
+}
+
 interface InternalLease extends BrowserTabLease {
   label: string;
   allowedDomains: string[];
+  ephemeral: boolean;
+  sessionName: string;
+  owner: BrowserTabOwner;
+  lastUsedAt: number;
 }
 
 interface ActiveStream {
   profileId: string;
+  viewerId: string;
+  viewerKey: string;
   ws: WebSocket;
   streamPort: number;
+  maxFps: number;
   framesForwarded: number;
   acksForwarded: number;
-  onFrame: (frame: BrowserStreamFrame) => void;
-  onClose?: () => void;
+  closeNotified: boolean;
+  closeReason?: string;
+  onFrame?: (frame: BrowserStreamFrame) => void;
+  onEvent?: (event: BrowserStreamEvent) => void;
+  onClose?: (reason?: string) => void;
+}
+
+interface RawAgentBrowserTab {
+  tabId?: string;
+  targetId?: string;
+  label?: string | null;
+  title?: string;
+  url?: string;
+  active?: boolean;
+}
+
+interface RawNetworkRequest {
+  requestId?: string;
+  id?: string;
+  method?: string;
+  url?: string;
+  status?: number | null;
+  resourceType?: string;
+  durationMs?: number | null;
+  failed?: boolean;
 }
 
 function sanitizeSessionToken(raw: string): string {
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
   return cleaned || "default";
+}
+
+function normalizeViewerId(viewerId?: string): string {
+  const trimmed = viewerId?.trim();
+  return trimmed ? trimmed : DEFAULT_VIEWER_ID;
+}
+
+function makeStreamKey(profileKey: string, viewerId: string): string {
+  return `${profileKey}::${viewerId}`;
 }
 
 function assertNonFlagArg(label: string, value: string): string {
@@ -65,6 +234,45 @@ function makeTabLabel(idx: number): string {
   return `lease_${idx}_${randomUUID().replaceAll("-", "").slice(0, 6)}`;
 }
 
+function urlsMatchForProbe(currentRaw: string, checkUrl: string): boolean {
+  try {
+    const a = new URL(currentRaw);
+    const b = new URL(checkUrl);
+    return (
+      a.origin === b.origin &&
+      a.pathname.replace(/\/+$/, "") === b.pathname.replace(/\/+$/, "") &&
+      a.search === b.search
+    );
+  } catch {
+    return currentRaw === checkUrl;
+  }
+}
+
+function makeAbortError(reason?: unknown): Error {
+  const err = new Error(
+    reason instanceof Error
+      ? `Browser action aborted: ${reason.message}`
+      : typeof reason === "string" && reason.trim()
+        ? `Browser action aborted: ${reason}`
+        : "Browser action aborted",
+  );
+  err.name = "AbortError";
+  return err;
+}
+
+function sanitizeInsertTextError(err: unknown, sensitiveText: string): Error {
+  const raw = err instanceof Error ? err.message : String(err);
+  const redacted =
+    sensitiveText && sensitiveText.length >= 2
+      ? raw.split(sensitiveText).join("[REDACTED]")
+      : raw;
+  const wrapped = new Error(redactBrowserText(redacted));
+  if (err instanceof Error && err.name) {
+    wrapped.name = err.name;
+  }
+  return wrapped;
+}
+
 function unwrapAgentBrowserJson<T>(raw: string): T {
   const parsed = JSON.parse(raw) as { data?: T } & T;
   return (parsed && typeof parsed === "object" && "data" in parsed && parsed.data !== undefined
@@ -72,122 +280,774 @@ function unwrapAgentBrowserJson<T>(raw: string): T {
     : parsed) as T;
 }
 
+function tryParseJson(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (!trimmed || (trimmed[0] !== "{" && trimmed[0] !== "[")) return null;
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+const SENSITIVE_QUERY_PARAM_RE =
+  /(?:^|[_-])(access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?id|session[_-]?token|sid|token|api[_-]?key|apikey|secret|client[_-]?secret|password|passwd|pwd|code|auth|authorization|jwt|bearer|sig|signature|cookie|csrf|xsrf|private[_-]?key|x-amz-security-token|x-amz-signature|x-amz-credential)$/i;
+
+/**
+ * Redacts embedded credentials and sensitive query/hash parameters from URLs
+ * while keeping origin, path, and harmless query parameters readable.
+ */
+export function redactBrowserUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed === "about:blank") return trimmed;
+
+  try {
+    const parsed = new URL(trimmed);
+    let mutated = false;
+
+    if (parsed.username || parsed.password) {
+      parsed.username = "REDACTED";
+      parsed.password = "";
+      mutated = true;
+    }
+
+    const keys = [...new Set([...parsed.searchParams.keys()])];
+    for (const key of keys) {
+      if (SENSITIVE_QUERY_PARAM_RE.test(key)) {
+        const count = parsed.searchParams.getAll(key).length;
+        parsed.searchParams.delete(key);
+        for (let i = 0; i < count; i++) {
+          parsed.searchParams.append(key, "[REDACTED]");
+        }
+        mutated = true;
+      }
+    }
+
+    if (parsed.hash && parsed.hash.length > 1) {
+      const hashBody = parsed.hash.slice(1);
+      const redactedHash = hashBody.replace(
+        /((?:^|[&#])(?:access_token|refresh_token|id_token|auth_token|token|code|api_key|apikey|secret|password|jwt|session_id)=)([^&#]+)/gi,
+        "$1[REDACTED]",
+      );
+      if (redactedHash !== hashBody) {
+        parsed.hash = `#${redactedHash}`;
+        mutated = true;
+      }
+    }
+
+    if (!mutated) return trimmed;
+    return parsed
+      .toString()
+      .replaceAll("%5BREDACTED%5D", "[REDACTED]")
+      .replace("REDACTED@", "[REDACTED]@");
+  } catch {
+    return trimmed
+      .replace(
+        /([?&](?:access_token|refresh_token|id_token|auth_token|token|api_key|apikey|secret|password|passwd|code|auth|jwt|session_id|sid|sig|signature|cookie)=)([^&#\s"'<>]+)/gi,
+        "$1[REDACTED]",
+      )
+      .replace(
+        /\b([a-z][a-z0-9+.-]*:\/\/)([^/\s:@"'<>]+:[^/@?#\s"'<>]+)(@)/gi,
+        "$1[REDACTED]$3",
+      );
+  }
+}
+
+const BROWSER_TEXT_REDACTION_RULES: ReadonlyArray<{
+  regex: RegExp;
+  replacement: string;
+}> = [
+  {
+    regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
+    replacement: "[REDACTED_SECRET]",
+  },
+  // JSON-encoded sensitive HTTP headers
+  {
+    regex: /("(?:set-cookie|cookie)"\s*:\s*")([^"]*)(")/gi,
+    replacement: "$1[REDACTED_SECRET]$3",
+  },
+  {
+    regex: /("authorization"\s*:\s*"(?:(?:Bearer|Basic|Token|Digest)\s+)?)([^"]*)(")/gi,
+    replacement: "$1[REDACTED_SECRET]$3",
+  },
+  {
+    regex: /("(?:x-api-key|x-auth-token|x-access-token|x-csrf-token|api-key)"\s*:\s*")([^"]*)(")/gi,
+    replacement: "$1[REDACTED_SECRET]$3",
+  },
+  // Plaintext / raw HTTP headers
+  {
+    regex: /(\b(?:set-cookie|cookie)\s*:\s*)([^\r\n"']+)/gi,
+    replacement: "$1[REDACTED_SECRET]",
+  },
+  {
+    regex: /(\bauthorization\s*:\s*(?:(?:Bearer|Basic|Token|Digest)\s+)?)([^\r\n"']+)/gi,
+    replacement: "$1[REDACTED_SECRET]",
+  },
+  {
+    regex: /(\b(?:x-api-key|x-auth-token|x-access-token|x-csrf-token|api-key)\s*:\s*)([^\r\n"']+)/gi,
+    replacement: "$1[REDACTED_SECRET]",
+  },
+  // JWTs (header.payload.signature)
+  {
+    regex: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+    replacement: "[REDACTED_JWT]",
+  },
+  // Standalone Bearer / Basic credentials
+  {
+    regex: /\b((?:Bearer|Basic)\s+)(?!\[REDACTED\b)[A-Za-z0-9._~+/=-]{12,}/gi,
+    replacement: "$1[REDACTED_SECRET]",
+  },
+  // Well-known secret prefixes
+  {
+    regex: /\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,})\b/g,
+    replacement: "[REDACTED_SECRET]",
+  },
+  {
+    regex: /\bnous_(?:enroll_)?[a-f0-9]{16,}\b/gi,
+    replacement: "[REDACTED_SECRET]",
+  },
+  {
+    regex: /\bsk-(?:ant-[A-Za-z0-9_-]{12,}|[A-Za-z0-9_-]{16,})\b/g,
+    replacement: "[REDACTED_SECRET]",
+  },
+  {
+    regex: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+    replacement: "[REDACTED_SECRET]",
+  },
+  {
+    regex: /\bAKIA[0-9A-Z]{16}\b/g,
+    replacement: "[REDACTED_SECRET]",
+  },
+];
+
+/**
+ * Self-contained browser output sanitizer that strips Cookie/Set-Cookie/Authorization/X-API-Key
+ * headers, JWTs, well-known API tokens, and sensitive URL query parameters before returning
+ * text to agents, logs, or SQLite.
+ */
+export function redactBrowserText(text: string): string {
+  if (!text) return text;
+  let out = text;
+  for (const { regex, replacement } of BROWSER_TEXT_REDACTION_RULES) {
+    out = out.replace(regex, replacement);
+  }
+  out = out.replace(/https?:\/\/[^\s"'<>\\]+/gi, (matchedUrl) => redactBrowserUrl(matchedUrl));
+  return out;
+}
+
+/**
+ * Enforces strict http/https scheme allowlist (plus optional `about:blank` for initial empty tab).
+ */
+function assertSafeBrowserUrl(
+  label: string,
+  rawUrl: string,
+  opts: { allowAboutBlank?: boolean } = {},
+): string {
+  const safe = assertNonFlagArg(label, rawUrl.trim());
+  if (opts.allowAboutBlank && safe === "about:blank") {
+    return "about:blank";
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(safe);
+  } catch {
+    throw new BrowserGuardError("BROWSER_SCHEME_BLOCKED", `Invalid URL for ${label}: "${safe}"`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new BrowserGuardError(
+      "BROWSER_SCHEME_BLOCKED",
+      `Disallowed URL scheme "${parsed.protocol}" for ${label}; only http: and https: are permitted.`,
+    );
+  }
+  return safe;
+}
+
+/**
+ * Checks whether a URL falls within the requested `allowedDomains` list.
+ * - Empty `allowedDomains` permits any `http:` / `https:` URL.
+ * - `about:blank` is always allowed as an internal containment page.
+ * - Non-http(s) schemes are rejected when domain containment is active.
+ */
+export function isUrlAllowedByDomains(rawUrl: string, allowedDomains: string[]): boolean {
+  if (allowedDomains.length === 0) return true;
+  const trimmed = rawUrl.trim();
+  if (trimmed === "about:blank") return true;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+
+  const hostname = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  const hostWithPort = parsed.host.toLowerCase();
+
+  for (const rawPattern of allowedDomains) {
+    let pattern = rawPattern.trim().toLowerCase().replace(/\.$/, "");
+    if (!pattern) continue;
+    if (pattern.startsWith("http://") || pattern.startsWith("https://")) {
+      try {
+        pattern = new URL(pattern).host.toLowerCase();
+      } catch {
+        continue;
+      }
+    }
+    if (pattern.startsWith("*.")) {
+      const base = pattern.slice(2);
+      if (base && (hostname === base || hostname.endsWith(`.${base}`))) {
+        return true;
+      }
+      continue;
+    }
+    if (pattern.startsWith(".")) {
+      const base = pattern.slice(1);
+      if (base && (hostname === base || hostname.endsWith(`.${base}`))) {
+        return true;
+      }
+      continue;
+    }
+    if (pattern.includes(":")) {
+      if (hostWithPort === pattern) return true;
+      continue;
+    }
+    if (hostname === pattern || hostname.endsWith(`.${pattern}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function assertAllowedDomain(rawUrl: string, allowedDomains: string[]): void {
+  if (!isUrlAllowedByDomains(rawUrl, allowedDomains)) {
+    throw new BrowserGuardError(
+      "BROWSER_DOMAIN_BLOCKED",
+      `URL "${redactBrowserUrl(rawUrl)}" is outside allowedDomains [${allowedDomains.join(", ")}]`,
+    );
+  }
+}
+
+function looksLikeBrowserUrl(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed === "about:blank" || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed);
+}
+
+function computeDirSizeBytes(dirPath: string): number {
+  let total = 0;
+  try {
+    const entries = readdirSync(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = join(dirPath, entry.name);
+      try {
+        if (entry.isDirectory()) {
+          total += computeDirSizeBytes(full);
+        } else if (entry.isFile()) {
+          total += statSync(full).size;
+        }
+      } catch {
+        // Ignore transient Chrome cache/lock files removed mid-walk
+      }
+    }
+  } catch {
+    return 0;
+  }
+  return total;
+}
+
 /**
  * First-class Browser Engine bridge wrapping `vercel-labs/agent-browser`:
  * 1. **1 Profile = 1 Managed Chrome + Multi-Tab Lease Pool** (prevents SingletonLock conflicts)
- * 2. **Structured A11y / `--observe` / `--delta` actions** (zero CDP/A11y reimplementation)
- * 3. **End-to-End Real `ack` Stream Proxy** (server-side loopback WS without Origin header;
+ * 2. **Dual-Instance Isolation (`work`/`home`)**: `--session` hashed by `profilesDir` path + isolated flows dir
+ * 3. **23 Structured Actions** with strict scheme/domain containment, non-flag guards, and secret redaction
+ * 4. **Process-Tree Safe Execution**: `spawn` + `AbortSignal` + `killProcessTree` + `await close` + `sanitizeSubprocessEnv`
+ * 5. **End-to-End Real `ack` Stream Proxy** (server-side loopback WS without Origin header;
  *    NEVER fabricates synthetic `ack` — only forwards frontend canvas-drawn `ack`!)
- * 4. **Chinese IME / Clipboard `insertText`** via native `agent-browser keyboard inserttext`
- * 5. **SSO Cookie Health Probe** (`healthy | expired | error`)
+ * 6. **Chinese IME / Clipboard `insertText`** via native `agent-browser keyboard inserttext`
+ * 7. **SSO Cookie Health Probe** (`healthy | expired | error`) + non-launching `listTabs` / `listProfiles`
  */
 export class BrowserBridge {
-  private readonly binaryPath: string | null;
+  public static readonly DEFAULT_IDLE_LEASE_TTL_MS = DEFAULT_IDLE_LEASE_TTL_MS;
+  public static readonly MAX_VIEWERS_PER_PROFILE = MAX_VIEWERS_PER_PROFILE;
+
+  private readonly explicitBinaryPath?: string;
+  private readonly extraBinDirs: string[];
+  private binaryPath: string | null;
   private readonly profilesDir: string;
+  private readonly instanceHash: string;
   private readonly executor: BrowserCliExecutor;
   private readonly createStreamSocket: (url: string) => WebSocket;
 
   private readonly leases = new Map<string, InternalLease>();
   private readonly profileLeases = new Map<string, Set<string>>();
+  private readonly profileTabCounters = new Map<string, number>();
   private readonly profileLocks = new Map<string, Promise<void>>();
+  private readonly streamInitLocks = new Map<string, Promise<void>>();
+  private readonly insertTextQueues = new Map<string, Promise<void>>();
   private readonly streams = new Map<string, ActiveStream>();
+  private readonly pausedLeases = new Map<string, { takeoverId?: string; pausedAt: number }>();
+  private readonly lastSsoHealth = new Map<string, BrowserSsoHealth>();
+  private readonly activeSessionAborts = new Map<string, Set<AbortController>>();
+  private idleReaperTimer: ReturnType<typeof setInterval> | null = null;
   private tabCounter = 0;
 
   constructor(opts: BrowserBridgeOptions = {}) {
+    this.explicitBinaryPath = opts.binaryPath;
+    this.extraBinDirs = opts.extraBinDirs ?? [];
     this.binaryPath =
-      opts.binaryPath ?? findExecutableOnPath("agent-browser", opts.extraBinDirs ?? []);
+      opts.binaryPath !== undefined
+        ? opts.binaryPath || null
+        : resolveAgentBrowserBinary(this.extraBinDirs);
     this.profilesDir = resolve(opts.profilesDir ?? join(homedir(), ".nous", "browser-profiles"));
+    this.instanceHash = createHash("sha256").update(this.profilesDir).digest("hex").slice(0, 8);
     this.createStreamSocket = opts.createStreamSocket ?? ((url) => new WebSocket(url));
 
     if (opts.executor) {
       this.executor = opts.executor;
     } else {
       this.executor = {
-        run: async (args, extraEnv) => {
-          const bin = this.binaryPath;
-          if (!bin) {
-            throw new Error(
-              "agent-browser binary not found on PATH. Install agent-browser@0.45.1 or run `nous doctor`.",
-            );
-          }
-          // Unwrap Windows npm/pnpm .cmd shims to `node <entry.js>` and strictly enforce `shell: false`
-          // so URLs containing `&` or user inputs containing shell metacharacters never pass through cmd.exe.
-          const resolved = unwrapWindowsCommandShim(bin, { rejectUnwrappedBatch: true });
-          const res = await execFileAsync(resolved.command, [...resolved.argsPrefix, ...args], {
-            timeout: 45_000,
-            maxBuffer: 16 * 1024 * 1024,
-            shell: false,
-            env: { ...process.env, ...extraEnv },
-          });
-          return { stdout: res.stdout.trim(), stderr: res.stderr.trim() };
-        },
+        run: (args, extraEnv, runOpts) => this.runAgentBrowserProcess(args, extraEnv, runOpts),
       };
     }
   }
 
   public get isAvailable(): boolean {
-    return Boolean(this.binaryPath);
+    if (this.binaryPath) return true;
+    if (this.explicitBinaryPath !== undefined) return false;
+    return Boolean(this.refreshBinaryPath());
+  }
+
+  /**
+   * Re-probes for the `agent-browser` binary (useful after runtime `nous doctor --sync`).
+   */
+  public refreshBinaryPath(): string | null {
+    if (this.explicitBinaryPath !== undefined) {
+      this.binaryPath = this.explicitBinaryPath || null;
+      return this.binaryPath;
+    }
+    this.binaryPath = resolveAgentBrowserBinary(this.extraBinDirs);
+    return this.binaryPath;
+  }
+
+  /**
+   * Deterministic `--session` name scoped by `profilesDir` hash so `work` and `home`
+   * instances NEVER collide on the same agent-browser daemon socket (`AGENTS.md` §4.8).
+   */
+  public getSessionName(profileId: string): string {
+    return `nous_${this.instanceHash}_${sanitizeSessionToken(profileId)}`;
   }
 
   public listLeases(profileId?: string): BrowserTabLease[] {
+    const profileFilter = profileId ? sanitizeSessionToken(profileId) : undefined;
     const all = [...this.leases.values()];
-    const filtered = profileId ? all.filter((l) => l.profileId === profileId) : all;
-    return filtered.map(({ label: _l, allowedDomains: _d, ...pub }) => pub);
+    const filtered = profileFilter ? all.filter((l) => l.profileId === profileFilter) : all;
+    return filtered.map((l) => this.toPublicLease(l));
   }
 
-  public getStreamStats(profileId: string): {
-    active: boolean;
-    streamPort?: number;
-    framesForwarded: number;
-    acksForwarded: number;
-  } {
-    const s = this.streams.get(profileId);
-    if (!s) return { active: false, framesForwarded: 0, acksForwarded: 0 };
+  /**
+   * Marks an active lease as paused for human takeover.
+   * CRITICAL: Never acquires `withProfileLock` so concurrent human interaction cannot deadlock.
+   */
+  public pauseLease(leaseId: string, takeoverId?: string): BrowserPauseLeaseResult {
+    if (!this.leases.has(leaseId)) {
+      return { leaseId, paused: false };
+    }
+    const cleanTakeoverId = takeoverId?.trim() || undefined;
+    this.pausedLeases.set(leaseId, {
+      ...(cleanTakeoverId ? { takeoverId: cleanTakeoverId } : {}),
+      pausedAt: Date.now(),
+    });
     return {
-      active: true,
-      streamPort: s.streamPort,
-      framesForwarded: s.framesForwarded,
-      acksForwarded: s.acksForwarded,
+      leaseId,
+      paused: true,
+      ...(cleanTakeoverId ? { takeoverId: cleanTakeoverId } : {}),
     };
   }
 
   /**
-   * Acquires an isolated Tab lease inside a shared persistent Chrome profile.
-   * Multiple concurrent sessions share ONE Chrome instance (no SingletonLock crash).
+   * Clears pause metadata on a lease (if `takeoverId` is provided and does not match the active
+   * takeover holding the pause, keeps the newer takeover paused).
+   * CRITICAL: Never acquires `withProfileLock`.
+   */
+  public resumeLease(leaseId: string, takeoverId?: string): BrowserResumeLeaseResult {
+    const existing = this.pausedLeases.get(leaseId);
+    if (!existing) {
+      return { leaseId, paused: false };
+    }
+    const cleanTakeoverId = takeoverId?.trim() || undefined;
+    if (
+      cleanTakeoverId !== undefined &&
+      existing.takeoverId !== undefined &&
+      existing.takeoverId !== cleanTakeoverId
+    ) {
+      return { leaseId, paused: true };
+    }
+    this.pausedLeases.delete(leaseId);
+    return { leaseId, paused: false };
+  }
+
+  public isLeasePaused(leaseId: string): boolean {
+    return this.leases.has(leaseId) && this.pausedLeases.has(leaseId);
+  }
+
+  public hasActiveStream(profileId: string, viewerId?: string): boolean {
+    const profileKey = sanitizeSessionToken(profileId);
+    if (viewerId !== undefined) {
+      return this.streams.has(makeStreamKey(profileKey, normalizeViewerId(viewerId)));
+    }
+    return this.getProfileStreams(profileKey).length > 0;
+  }
+
+  public getStreamStats(
+    profileId: string,
+    viewerId?: string,
+  ): {
+    active: boolean;
+    streamPort?: number;
+    framesForwarded: number;
+    acksForwarded: number;
+    viewerCount: number;
+  } {
+    const profileKey = sanitizeSessionToken(profileId);
+    if (viewerId !== undefined) {
+      const s = this.streams.get(makeStreamKey(profileKey, normalizeViewerId(viewerId)));
+      if (!s) return { active: false, framesForwarded: 0, acksForwarded: 0, viewerCount: 0 };
+      return {
+        active: true,
+        streamPort: s.streamPort,
+        framesForwarded: s.framesForwarded,
+        acksForwarded: s.acksForwarded,
+        viewerCount: 1,
+      };
+    }
+    const viewers = this.getProfileStreams(profileKey);
+    if (viewers.length === 0) {
+      return { active: false, framesForwarded: 0, acksForwarded: 0, viewerCount: 0 };
+    }
+    let framesForwarded = 0;
+    let acksForwarded = 0;
+    for (const s of viewers) {
+      framesForwarded += s.framesForwarded;
+      acksForwarded += s.acksForwarded;
+    }
+    return {
+      active: true,
+      streamPort: viewers[0]!.streamPort,
+      framesForwarded,
+      acksForwarded,
+      viewerCount: viewers.length,
+    };
+  }
+
+  /**
+   * Aborts all in-flight browser actions owned by `sessionId` (terminating subprocess trees cleanly).
+   */
+  public abortSessionActions(sessionId: string): void {
+    const controllers = this.activeSessionAborts.get(sessionId);
+    if (!controllers) return;
+    for (const controller of [...controllers]) {
+      controller.abort(new Error(`Session "${sessionId}" cancelled`));
+    }
+  }
+
+  /**
+   * Lists known browser profiles with active lease counts, stream state, cached SSO health,
+   * and optional recursive disk size (`includeSize: false` by default to avoid walking Chrome Cache/).
+   */
+  public async listProfiles(
+    options: { includeSize?: boolean } = {},
+  ): Promise<BrowserListProfilesResult> {
+    const includeSize = options.includeSize === true;
+    const profileIds = new Set<string>();
+
+    if (existsSync(this.profilesDir)) {
+      try {
+        for (const entry of readdirSync(this.profilesDir, { withFileTypes: true })) {
+          if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+          profileIds.add(entry.name);
+        }
+      } catch {
+        // Ignore directory read race
+      }
+    }
+
+    for (const lease of this.leases.values()) {
+      if (!lease.ephemeral) {
+        profileIds.add(lease.profileId);
+      }
+    }
+    for (const stream of this.streams.values()) {
+      profileIds.add(stream.profileId);
+    }
+    for (const key of this.lastSsoHealth.keys()) {
+      profileIds.add(key);
+    }
+
+    const profiles: BrowserProfileSummary[] = [];
+    for (const profileId of [...profileIds].sort()) {
+      const profileDir = join(this.profilesDir, profileId);
+      const activeLeases = [...this.leases.values()]
+        .filter((l) => !l.ephemeral && l.profileId === profileId)
+        .map((l) => this.toPublicLease(l));
+      const streamActive = this.hasActiveStream(profileId);
+      const sso = this.lastSsoHealth.get(profileId) ?? null;
+
+      let lastUsedAt: number | null = null;
+      for (const l of activeLeases) {
+        const ts = l.lastUsedAt ?? l.createdAt;
+        if (lastUsedAt === null || ts > lastUsedAt) lastUsedAt = ts;
+      }
+      if (sso && (lastUsedAt === null || sso.checkedAt > lastUsedAt)) {
+        lastUsedAt = sso.checkedAt;
+      }
+      let sizeBytes: number | null | undefined = undefined;
+      if (existsSync(profileDir)) {
+        try {
+          const st = statSync(profileDir);
+          const mtime = Math.trunc(st.mtimeMs);
+          if (lastUsedAt === null || mtime > lastUsedAt) lastUsedAt = mtime;
+        } catch {
+          // ignore
+        }
+        if (includeSize) {
+          sizeBytes = computeDirSizeBytes(profileDir);
+        }
+      } else if (includeSize) {
+        sizeBytes = 0;
+      }
+
+      profiles.push({
+        profileId,
+        activeLeaseCount: activeLeases.length,
+        streamActive,
+        ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+        lastUsedAt,
+        lastSsoHealth: sso,
+        leases: activeLeases,
+      });
+    }
+
+    return { profiles };
+  }
+
+  /**
+   * Lists open tabs for a persistent profile WITHOUT cold-launching Chrome.
+   * Probes daemon liveness via `get cdp-url --json` first, joins tabs with active leases,
+   * and redacts URLs/titles.
+   */
+  public async listTabs(profileId: string): Promise<BrowserListTabsResult> {
+    const profileKey = sanitizeSessionToken(profileId);
+    const profileDir = join(this.profilesDir, profileKey);
+
+    return this.withProfileLock(profileKey, async () => {
+      const daemonRunning = await this.probeDaemonRunning(profileKey, profileDir);
+      if (!daemonRunning) {
+        return {
+          profileId: profileKey,
+          daemonRunning: false,
+          tabs: [],
+        };
+      }
+
+      const rawTabs = (await this.tryListRawTabs(profileKey, profileDir)) ?? [];
+      const tabs = this.enrichRawTabs(profileKey, rawTabs);
+
+      return {
+        profileId: profileKey,
+        daemonRunning: true,
+        tabs,
+      };
+    });
+  }
+
+  /**
+   * Releases leases idle for at least `maxIdleMs` (default 35m), strictly skipping profiles
+   * with an active live stream or leases paused for human takeover.
+   */
+  public async reapIdleLeases(
+    maxIdleMs = DEFAULT_IDLE_LEASE_TTL_MS,
+    now = Date.now(),
+  ): Promise<string[]> {
+    const expiredIds: string[] = [];
+    for (const lease of this.leases.values()) {
+      if (this.hasActiveStream(lease.profileId)) continue;
+      if (this.pausedLeases.has(lease.leaseId)) continue;
+      const lastActive = lease.lastUsedAt ?? lease.createdAt;
+      if (now - lastActive >= maxIdleMs) {
+        expiredIds.push(lease.leaseId);
+      }
+    }
+
+    const reaped: string[] = [];
+    for (const leaseId of expiredIds) {
+      const released = await this.releaseTabLease(leaseId, false).catch(() => false);
+      if (released) {
+        reaped.push(leaseId);
+      }
+    }
+    return reaped;
+  }
+
+  public startIdleReaper(
+    opts: { intervalMs?: number; maxIdleMs?: number } = {},
+  ): void {
+    this.stopIdleReaper();
+    const intervalMs = Math.max(1_000, opts.intervalMs ?? DEFAULT_IDLE_REAPER_INTERVAL_MS);
+    const maxIdleMs = Math.max(1_000, opts.maxIdleMs ?? DEFAULT_IDLE_LEASE_TTL_MS);
+    this.idleReaperTimer = setInterval(() => {
+      void this.reapIdleLeases(maxIdleMs).catch(() => undefined);
+    }, intervalMs);
+    this.idleReaperTimer.unref();
+  }
+
+  public stopIdleReaper(): void {
+    if (this.idleReaperTimer) {
+      clearInterval(this.idleReaperTimer);
+      this.idleReaperTimer = null;
+    }
+  }
+
+  /**
+   * Acquires an isolated Tab lease inside a shared persistent Chrome profile (or a dedicated
+   * ephemeral Chrome daemon when `ephemeral: true`).
+   *
+   * B2 Guarantee:
+   * - Probes daemon liveness via non-launching `get cdp-url --json` before opening.
+   * - When stopped: starts Chrome with `open -- about:blank`, captures the blank tab handle,
+   *   opens `tab new --label <label> -- <startUrl>` (loads `startUrl` ONCE), closes ONLY
+   *   that initial blank tab, and focuses `<label>`.
+   * - When already running: skips `open about:blank` and opens `tab new` directly so existing
+   *   active human/bot tabs are NEVER clobbered.
    */
   public async acquireTabLease(
     req: Omit<BrowserLeaseRequest, "allowedDomains"> & { allowedDomains?: string[] },
   ): Promise<BrowserTabLease> {
     const profileKey = sanitizeSessionToken(req.profileId);
-    const startUrl = assertNonFlagArg("initialUrl", req.initialUrl ?? "about:blank");
-    return this.withProfileLock(profileKey, async () => {
-      const profileDir = join(this.profilesDir, profileKey);
-      mkdirSync(profileDir, { recursive: true });
+    const startUrl =
+      req.initialUrl === undefined || req.initialUrl === "about:blank"
+        ? "about:blank"
+        : assertSafeBrowserUrl("initialUrl", req.initialUrl, { allowAboutBlank: true });
+    const allowedDomains = (req.allowedDomains ?? []).map((d) => d.trim()).filter(Boolean);
+    if (startUrl !== "about:blank") {
+      assertAllowedDomain(startUrl, allowedDomains);
+    }
 
-      const env = this.buildProfileEnv(req.allowedDomains);
-      const existingSet = this.profileLeases.get(profileKey) ?? new Set<string>();
-      const tabIndex = existingSet.size;
+    const ephemeral = req.ephemeral === true;
+    const leaseId = `lease_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const lockKey = ephemeral ? leaseId : profileKey;
+
+    return this.withProfileLock(lockKey, async () => {
       this.tabCounter += 1;
       const label = makeTabLabel(this.tabCounter);
-      const leaseId = `lease_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      const tabIndex = this.profileTabCounters.get(profileKey) ?? 0;
+      this.profileTabCounters.set(profileKey, tabIndex + 1);
+      const now = Date.now();
 
-      if (existingSet.size === 0) {
-        // First lease initializes the shared Chrome instance for this persistent profile
-        await this.runForProfile(profileKey, profileDir, ["open", "--", startUrl], env);
-        // Open a labeled tab so every lease has a deterministic tab handle (safe to close individually)
-        await this.runForProfile(
-          profileKey,
-          profileDir,
-          ["tab", "new", "--label", label, "--", startUrl],
-          env,
-        );
+      let targetId: string | undefined;
+      let sessionName: string;
+
+      if (ephemeral) {
+        sessionName = `nous_${this.instanceHash}_eph_${leaseId.replace(/^lease_/, "")}`;
+        await this.runForEphemeral(sessionName, allowedDomains, ["open", "--", "about:blank"]);
+        const initialTabs = await this.tryListRawTabsEphemeral(sessionName, allowedDomains);
+        const blankTab = initialTabs?.find((t) => t.url === "about:blank") ?? initialTabs?.[0];
+        const blankTabHandle = blankTab?.targetId || blankTab?.tabId || null;
+
+        await this.runForEphemeral(sessionName, allowedDomains, [
+          "tab",
+          "new",
+          "--label",
+          label,
+          "--",
+          startUrl,
+        ]);
+        if (blankTabHandle) {
+          await this.runForEphemeral(sessionName, allowedDomains, [
+            "tab",
+            "close",
+            blankTabHandle,
+          ]).catch(() => undefined);
+        }
+        await this.runForEphemeral(sessionName, allowedDomains, ["tab", label]);
+
+        const postTabs = await this.tryListRawTabsEphemeral(sessionName, allowedDomains);
+        targetId = postTabs?.find((t) => t.label === label)?.targetId;
+
+        if (allowedDomains.length > 0 && startUrl !== "about:blank") {
+          const currentUrlRes = await this.runForEphemeral(sessionName, allowedDomains, [
+            "get",
+            "url",
+          ]).catch(() => null);
+          const actualUrl = currentUrlRes?.stdout.trim();
+          if (actualUrl && looksLikeBrowserUrl(actualUrl) && !isUrlAllowedByDomains(actualUrl, allowedDomains)) {
+            await this.runForEphemeral(sessionName, allowedDomains, ["close"]).catch(() => undefined);
+            throw new BrowserGuardError(
+              "BROWSER_DOMAIN_BLOCKED",
+              `Initial navigation redirected to "${redactBrowserUrl(actualUrl)}" outside allowedDomains [${allowedDomains.join(", ")}]`,
+            );
+          }
+        }
       } else {
-        await this.runForProfile(
-          profileKey,
-          profileDir,
-          ["tab", "new", "--label", label, "--", startUrl],
-          env,
-        );
+        sessionName = this.getSessionName(profileKey);
+        const profileDir = join(this.profilesDir, profileKey);
+        mkdirSync(profileDir, { recursive: true });
+
+        const daemonRunning = await this.probeDaemonRunning(profileKey, profileDir);
+        if (!daemonRunning) {
+          await this.runForProfile(profileKey, profileDir, ["open", "--", "about:blank"]);
+          const initialTabs = await this.tryListRawTabs(profileKey, profileDir);
+          const blankTab = initialTabs?.find((t) => t.url === "about:blank") ?? initialTabs?.[0];
+          const blankTabHandle = blankTab?.targetId || blankTab?.tabId || null;
+
+          await this.runForProfile(profileKey, profileDir, [
+            "tab",
+            "new",
+            "--label",
+            label,
+            "--",
+            startUrl,
+          ]);
+          if (blankTabHandle) {
+            await this.runForProfile(profileKey, profileDir, [
+              "tab",
+              "close",
+              blankTabHandle,
+            ]).catch(() => undefined);
+          }
+          await this.runForProfile(profileKey, profileDir, ["tab", label]);
+        } else {
+          await this.runForProfile(profileKey, profileDir, [
+            "tab",
+            "new",
+            "--label",
+            label,
+            "--",
+            startUrl,
+          ]);
+          await this.runForProfile(profileKey, profileDir, ["tab", label]);
+        }
+
+        const postTabs = await this.tryListRawTabs(profileKey, profileDir);
+        targetId = postTabs?.find((t) => t.label === label)?.targetId;
+
+        if (allowedDomains.length > 0 && startUrl !== "about:blank") {
+          const currentUrlRes = await this.runForProfile(profileKey, profileDir, [
+            "get",
+            "url",
+          ]).catch(() => null);
+          const actualUrl = currentUrlRes?.stdout.trim();
+          if (actualUrl && looksLikeBrowserUrl(actualUrl) && !isUrlAllowedByDomains(actualUrl, allowedDomains)) {
+            await this.runForProfile(profileKey, profileDir, ["tab", "close", label]).catch(
+              () => undefined,
+            );
+            throw new BrowserGuardError(
+              "BROWSER_DOMAIN_BLOCKED",
+              `Initial navigation redirected to "${redactBrowserUrl(actualUrl)}" outside allowedDomains [${allowedDomains.join(", ")}]`,
+            );
+          }
+        }
       }
 
       const lease: InternalLease = {
@@ -196,300 +1056,909 @@ export class BrowserBridge {
         sessionId: req.sessionId,
         tabIndex,
         url: startUrl,
-        createdAt: Date.now(),
+        createdAt: now,
+        lastUsedAt: now,
+        ...(targetId ? { targetId } : {}),
+        owner: "bot",
         label,
-        allowedDomains: req.allowedDomains ?? [],
+        allowedDomains,
+        ephemeral,
+        sessionName,
       };
       this.leases.set(leaseId, lease);
-      existingSet.add(leaseId);
-      this.profileLeases.set(profileKey, existingSet);
+      if (!ephemeral) {
+        const existingSet = this.profileLeases.get(profileKey) ?? new Set<string>();
+        existingSet.add(leaseId);
+        this.profileLeases.set(profileKey, existingSet);
+      }
 
-      const { label: _l, allowedDomains: _d, ...pub } = lease;
-      return pub;
+      return this.toPublicLease(lease);
     });
   }
 
   /**
-   * Executes a structured `agent-browser` action strictly on the leased tab.
+   * Executes one of the 23 structured `agent-browser` actions strictly on the leased tab,
+   * with AbortSignal propagation, scheme/domain containment, and secret redaction.
    */
   public async executeAction(
     params: Omit<BrowserActionParams, "observe" | "delta"> & { observe?: boolean; delta?: boolean },
-  ): Promise<{
-    leaseId: string;
-    action: BrowserActionParams["action"];
-    output: string;
-  }> {
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<BrowserActionResult> {
     const observe = params.observe ?? true;
     const delta = params.delta ?? false;
     const lease = this.leases.get(params.leaseId);
     if (!lease) {
       throw new Error(`Unknown or released browser tab lease: ${params.leaseId}`);
     }
-    const profileDir = join(this.profilesDir, lease.profileId);
-    const env = this.buildProfileEnv(lease.allowedDomains);
 
-    return this.withProfileLock(lease.profileId, async () => {
-      // Focus this lease's dedicated tab before acting
-      await this.runForProfile(lease.profileId, profileDir, ["tab", lease.label], env);
-
-      let args: string[];
-      switch (params.action) {
-        case "open": {
-          if (!params.target) throw new Error("browser.action open requires `target` URL");
-          const safeUrl = assertNonFlagArg("open target URL", params.target);
-          args = observe ? ["--observe", "open", "--", safeUrl] : ["open", "--", safeUrl];
-          lease.url = safeUrl;
-          break;
-        }
-        case "snapshot": {
-          args = ["snapshot", "-i"];
-          if (delta) args.push("--delta");
-          break;
-        }
-        case "click": {
-          if (!params.target) throw new Error("browser.action click requires `target` ref/selector");
-          const safeTarget = assertNonFlagArg("click target", params.target);
-          args = observe ? ["--observe", "click", "--", safeTarget] : ["click", "--", safeTarget];
-          break;
-        }
-        case "fill": {
-          if (!params.target) throw new Error("browser.action fill requires `target` ref/selector");
-          const safeTarget = assertNonFlagArg("fill target", params.target);
-          args = observe
-            ? ["--observe", "fill", safeTarget, "--", params.value ?? ""]
-            : ["fill", safeTarget, "--", params.value ?? ""];
-          break;
-        }
-        case "get_text": {
-          if (!params.target) throw new Error("browser.action get_text requires `target` selector");
-          const safeTarget = assertNonFlagArg("get_text target", params.target);
-          args = ["get", "text", safeTarget];
-          break;
-        }
-        case "errors": {
-          args = ["errors"];
-          break;
-        }
-        case "insert_text": {
-          args = ["keyboard", "inserttext", "--", params.value ?? ""];
-          break;
-        }
-        case "screenshot": {
-          args = ["screenshot", "--json"];
-          break;
-        }
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort(opts.signal?.reason);
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        controller.abort(opts.signal.reason);
+      } else {
+        opts.signal.addEventListener("abort", onExternalAbort, { once: true });
       }
+    }
 
-      const { stdout } = await this.runForProfile(lease.profileId, profileDir, args, env);
-      return { leaseId: lease.leaseId, action: params.action, output: stdout };
-    });
+    let sessionControllers = this.activeSessionAborts.get(lease.sessionId);
+    if (!sessionControllers) {
+      sessionControllers = new Set();
+      this.activeSessionAborts.set(lease.sessionId, sessionControllers);
+    }
+    sessionControllers.add(controller);
+
+    const lockKey = lease.ephemeral ? lease.leaseId : lease.profileId;
+
+    try {
+      return await this.withProfileLock(lockKey, async () => {
+        if (controller.signal.aborted) {
+          throw makeAbortError(controller.signal.reason);
+        }
+        // Re-check lease existence after acquiring lock in case it was released while waiting
+        if (!this.leases.has(lease.leaseId)) {
+          throw new Error(`Unknown or released browser tab lease: ${lease.leaseId}`);
+        }
+
+        lease.lastUsedAt = Date.now();
+        const runOpts: BrowserCliRunOptions = { signal: controller.signal };
+
+        // Focus this lease's dedicated tab before acting
+        await this.runForLease(lease, ["tab", lease.label], runOpts);
+
+        const needsDomainContainment =
+          lease.allowedDomains.length > 0 && NAVIGATION_CAPABLE_ACTIONS.has(params.action);
+        const preActionTabs = needsDomainContainment
+          ? await this.tryListRawTabsForLease(lease, runOpts)
+          : null;
+
+        let args: string[];
+        let screenshotTmpPath: string | null = null;
+        let pendingUrlUpdate: string | null = null;
+
+        switch (params.action) {
+          // ---------- Navigation (5) ----------
+          case "open": {
+            if (!params.target) throw new Error("browser.action open requires `target` URL");
+            const safeUrl = assertSafeBrowserUrl("open target URL", params.target);
+            assertAllowedDomain(safeUrl, lease.allowedDomains);
+            args = observe ? ["--observe", "open", "--", safeUrl] : ["open", "--", safeUrl];
+            pendingUrlUpdate = safeUrl;
+            break;
+          }
+          case "back": {
+            args = observe ? ["--observe", "back"] : ["back"];
+            break;
+          }
+          case "forward": {
+            args = observe ? ["--observe", "forward"] : ["forward"];
+            break;
+          }
+          case "reload": {
+            args = observe ? ["--observe", "reload"] : ["reload"];
+            break;
+          }
+          case "get_url": {
+            args = ["get", "url"];
+            break;
+          }
+
+          // ---------- Observation (6) ----------
+          case "snapshot": {
+            args = ["snapshot", "-i"];
+            if (delta) args.push("--delta");
+            const scopeSelector = params.selector ?? params.target;
+            if (scopeSelector) {
+              const safeSelector = assertNonFlagArg("snapshot selector", scopeSelector);
+              args.push("-s", safeSelector);
+            }
+            break;
+          }
+          case "get_text": {
+            const target = params.target ?? params.selector;
+            if (!target) throw new Error("browser.action get_text requires `target` selector");
+            const safeTarget = assertNonFlagArg("get_text target", target);
+            // Verified live on agent-browser@0.45.1: `get text` does NOT accept `--`
+            args = ["get", "text", safeTarget];
+            break;
+          }
+          case "screenshot": {
+            screenshotTmpPath = join(tmpdir(), `nous-shot-${randomUUID()}.jpg`);
+            args = ["screenshot", "--screenshot-format", "jpeg", "--screenshot-quality", "75"];
+            if (params.fullPage) args.push("--full");
+            if (params.annotate) args.push("--annotate");
+            args.push("--json", "--", screenshotTmpPath);
+            break;
+          }
+          case "errors": {
+            args = ["errors"];
+            if (params.clear) args.push("--clear");
+            args.push("--json");
+            break;
+          }
+          case "console": {
+            args = ["console"];
+            if (params.clear) args.push("--clear");
+            args.push("--json");
+            break;
+          }
+          case "network": {
+            args = ["network", "requests"];
+            if (params.filter) {
+              const safeFilter = assertNonFlagArg("network filter", params.filter);
+              args.push("--filter", safeFilter);
+            }
+            if (params.clear) args.push("--clear");
+            args.push("--json");
+            break;
+          }
+
+          // ---------- Interaction (10) ----------
+          case "click": {
+            if (!params.target) throw new Error("browser.action click requires `target` ref/selector");
+            const safeTarget = assertNonFlagArg("click target", params.target);
+            args = observe ? ["--observe", "click", "--", safeTarget] : ["click", "--", safeTarget];
+            break;
+          }
+          case "dblclick": {
+            if (!params.target) throw new Error("browser.action dblclick requires `target` ref/selector");
+            const safeTarget = assertNonFlagArg("dblclick target", params.target);
+            args = observe
+              ? ["--observe", "dblclick", "--", safeTarget]
+              : ["dblclick", "--", safeTarget];
+            break;
+          }
+          case "hover": {
+            if (!params.target) throw new Error("browser.action hover requires `target` ref/selector");
+            const safeTarget = assertNonFlagArg("hover target", params.target);
+            args = observe ? ["--observe", "hover", "--", safeTarget] : ["hover", "--", safeTarget];
+            break;
+          }
+          case "fill": {
+            if (!params.target) throw new Error("browser.action fill requires `target` ref/selector");
+            const safeTarget = assertNonFlagArg("fill target", params.target);
+            args = observe
+              ? ["--observe", "fill", safeTarget, "--", params.value ?? ""]
+              : ["fill", safeTarget, "--", params.value ?? ""];
+            break;
+          }
+          case "insert_text": {
+            args = ["keyboard", "inserttext", "--", params.value ?? ""];
+            break;
+          }
+          case "press": {
+            const key = params.value ?? params.target;
+            if (!key) throw new Error("browser.action press requires `value` or `target` key name");
+            const safeKey = assertNonFlagArg("press key", key);
+            args = observe ? ["--observe", "press", "--", safeKey] : ["press", "--", safeKey];
+            break;
+          }
+          case "select": {
+            if (!params.target) throw new Error("browser.action select requires `target` selector");
+            if (params.value === undefined) {
+              throw new Error("browser.action select requires `value`");
+            }
+            const safeTarget = assertNonFlagArg("select target", params.target);
+            const by = params.by ?? "value";
+            // Verified live on agent-browser@0.45.1: `<selector>` MUST precede `--by`
+            args = observe
+              ? ["--observe", "select", safeTarget, "--by", by, "--", params.value]
+              : ["select", safeTarget, "--by", by, "--", params.value];
+            break;
+          }
+          case "scroll": {
+            if (params.direction) {
+              const amount = Math.max(1, Math.min(20_000, Math.trunc(params.amount ?? 500)));
+              args = observe
+                ? ["--observe", "scroll", params.direction, String(amount)]
+                : ["scroll", params.direction, String(amount)];
+              const scrollSel = params.selector ?? params.target;
+              if (scrollSel) {
+                const safeSel = assertNonFlagArg("scroll selector", scrollSel);
+                args.push("--selector", safeSel);
+              }
+            } else {
+              const target = params.target ?? params.selector;
+              if (!target) {
+                throw new Error(
+                  "browser.action scroll requires either `direction` or `target`/`selector`",
+                );
+              }
+              const safeTarget = assertNonFlagArg("scroll target", target);
+              args = observe
+                ? ["--observe", "scrollintoview", "--", safeTarget]
+                : ["scrollintoview", "--", safeTarget];
+            }
+            break;
+          }
+          case "upload": {
+            const target = params.target ?? params.selector;
+            if (!target) throw new Error("browser.action upload requires `target` file input selector");
+            if (!params.files || params.files.length === 0) {
+              throw new Error("browser.action upload requires non-empty `files` array");
+            }
+            if (params.files.length > 10) {
+              throw new Error("browser.action upload accepts at most 10 files");
+            }
+            const safeTarget = assertNonFlagArg("upload target", target);
+            const validatedFiles = params.files.map((f) => assertNonFlagArg("upload file", f));
+            // Verified live on agent-browser@0.45.1: `upload` does NOT accept `--`
+            args = ["upload", safeTarget, ...validatedFiles];
+            break;
+          }
+          case "wait": {
+            const timeoutMs = Math.max(1, Math.min(30_000, Math.trunc(params.timeoutMs ?? 10_000)));
+            runOpts.timeoutMs = Math.max(DEFAULT_CLI_TIMEOUT_MS, timeoutMs + 10_000);
+            const mode =
+              params.waitMode ??
+              (params.loadState
+                ? "load"
+                : params.target || params.selector
+                  ? "selector"
+                  : undefined);
+            if (!mode) {
+              throw new Error(
+                "browser.action wait requires `waitMode` (selector | text | url | load)",
+              );
+            }
+            // Verified live on agent-browser@0.45.1: `--timeout` is a subcommand flag AFTER `wait`
+            // NEVER support `--fn` (blocks arbitrary JS evaluation)
+            switch (mode) {
+              case "selector": {
+                const sel = params.target ?? params.selector;
+                if (!sel) throw new Error("browser.action wait(selector) requires `target` or `selector`");
+                const safeSel = assertNonFlagArg("wait selector", sel);
+                args = ["wait", safeSel];
+                if (params.waitState) args.push("--state", params.waitState);
+                args.push("--timeout", String(timeoutMs));
+                break;
+              }
+              case "text": {
+                if (!params.value) throw new Error("browser.action wait(text) requires `value`");
+                const safeText = assertNonFlagArg("wait text", params.value);
+                args = ["wait", "--text", safeText, "--timeout", String(timeoutMs)];
+                break;
+              }
+              case "url": {
+                const pattern = params.value ?? params.target;
+                if (!pattern) throw new Error("browser.action wait(url) requires `value` or `target` pattern");
+                const safePattern = assertNonFlagArg("wait url pattern", pattern);
+                args = ["wait", "--url", safePattern, "--timeout", String(timeoutMs)];
+                break;
+              }
+              case "load": {
+                const loadState = params.loadState ?? "load";
+                args = ["wait", "--load", loadState, "--timeout", String(timeoutMs)];
+                break;
+              }
+            }
+            break;
+          }
+
+          // ---------- Context (2) ----------
+          case "frame": {
+            const target = params.target ?? params.selector ?? "main";
+            if (target === "main") {
+              args = ["frame", "main"];
+            } else {
+              const safeTarget = assertNonFlagArg("frame target", target);
+              args = ["frame", safeTarget];
+            }
+            break;
+          }
+          case "dialog": {
+            const dialogAction = params.dialogAction ?? "status";
+            if (dialogAction === "status") {
+              args = ["dialog", "status", "--json"];
+            } else {
+              args = ["dialog", dialogAction];
+              if (dialogAction === "accept" && params.value !== undefined) {
+                args.push(assertNonFlagArg("dialog prompt value", params.value));
+              }
+            }
+            break;
+          }
+
+          default: {
+            const _exhaustive: never = params.action;
+            throw new Error(`Unsupported browser action: ${String(_exhaustive)}`);
+          }
+        }
+
+        try {
+          const { stdout } = await this.runForLease(lease, args, runOpts);
+          if (pendingUrlUpdate) {
+            lease.url = pendingUrlUpdate;
+          }
+
+          if (needsDomainContainment) {
+            await this.enforcePostActionDomainContainment(lease, preActionTabs, runOpts);
+          }
+
+          if (params.action === "screenshot" && screenshotTmpPath) {
+            const parsedShot = tryParseJson(stdout);
+            const unwrapped =
+              parsedShot && typeof parsedShot === "object"
+                ? ((parsedShot as { data?: { annotations?: unknown[] } }).data ??
+                    (parsedShot as { annotations?: unknown[] }))
+                : undefined;
+            const annotations = Array.isArray(unwrapped?.annotations)
+              ? unwrapped.annotations
+              : undefined;
+
+            if (!existsSync(screenshotTmpPath)) {
+              throw new Error(`Browser screenshot file was not written to ${screenshotTmpPath}`);
+            }
+            const buf = readFileSync(screenshotTmpPath);
+            if (buf.byteLength > MAX_SCREENSHOT_BYTES) {
+              throw new Error(
+                `Browser screenshot size (${buf.byteLength} bytes) exceeds 4 MiB limit`,
+              );
+            }
+            const screenshot: BrowserScreenshotPayload = {
+              mimeType: "image/jpeg",
+              base64: buf.toString("base64"),
+              byteSize: buf.byteLength,
+              ...(annotations !== undefined ? { annotations } : {}),
+            };
+            const summaryOutput = JSON.stringify({
+              mimeType: screenshot.mimeType,
+              byteSize: screenshot.byteSize,
+              ...(annotations !== undefined ? { annotations } : {}),
+            });
+            return {
+              leaseId: lease.leaseId,
+              action: params.action,
+              output: summaryOutput,
+              screenshot,
+            };
+          }
+
+          if (params.action === "network") {
+            const limit = Math.max(1, Math.min(50, Math.trunc(params.limit ?? 20)));
+            const { projected, cleared } = this.projectNetworkRequests(stdout, limit);
+            return {
+              leaseId: lease.leaseId,
+              action: params.action,
+              output: JSON.stringify(
+                cleared ? { cleared: true, requests: projected } : { requests: projected },
+              ),
+              networkRequests: projected,
+            };
+          }
+
+          if (params.action === "get_url") {
+            const rawUrl = stdout.trim();
+            if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
+              lease.url = rawUrl;
+            }
+            return {
+              leaseId: lease.leaseId,
+              action: params.action,
+              output: redactBrowserUrl(rawUrl),
+            };
+          }
+
+          const shouldRedactOutput =
+            params.action === "snapshot" ||
+            params.action === "get_text" ||
+            params.action === "errors" ||
+            params.action === "console" ||
+            params.action === "dialog" ||
+            observe;
+
+          return {
+            leaseId: lease.leaseId,
+            action: params.action,
+            output: shouldRedactOutput ? redactBrowserText(stdout) : stdout,
+          };
+        } catch (err) {
+          if (params.action === "insert_text") {
+            throw sanitizeInsertTextError(err, params.value ?? "");
+          }
+          throw err;
+        } finally {
+          if (screenshotTmpPath) {
+            rmSync(screenshotTmpPath, { force: true });
+          }
+        }
+      });
+    } finally {
+      opts.signal?.removeEventListener("abort", onExternalAbort);
+      const set = this.activeSessionAborts.get(lease.sessionId);
+      set?.delete(controller);
+      if (set && set.size === 0) {
+        this.activeSessionAborts.delete(lease.sessionId);
+      }
+    }
   }
 
   /**
-   * Releases a single Tab lease (closing ONLY that tab; keeps host browser alive for sibling leases).
+   * Releases a single Tab lease (closing ONLY that tab for persistent profiles;
+   * closes the dedicated ephemeral Chrome daemon for `ephemeral: true` leases).
    */
   public async releaseTabLease(leaseId: string, closeProfileIfLast = false): Promise<boolean> {
     const lease = this.leases.get(leaseId);
     if (!lease) return false;
 
-    return this.withProfileLock(lease.profileId, async () => {
-      const profileDir = join(this.profilesDir, lease.profileId);
-      const env = this.buildProfileEnv(lease.allowedDomains);
+    const lockKey = lease.ephemeral ? lease.leaseId : lease.profileId;
+    return this.withProfileLock(lockKey, async () => {
+      if (!this.leases.has(leaseId)) return false;
 
       this.leases.delete(leaseId);
+      this.pausedLeases.delete(leaseId);
+
+      if (lease.ephemeral) {
+        await this.runForEphemeral(lease.sessionName, lease.allowedDomains, ["close"]).catch(
+          () => undefined,
+        );
+        return true;
+      }
+
+      const profileDir = join(this.profilesDir, lease.profileId);
       const set = this.profileLeases.get(lease.profileId);
       set?.delete(leaseId);
 
-      await this.runForProfile(lease.profileId, profileDir, ["tab", "close", lease.label], env).catch(
+      await this.runForProfile(lease.profileId, profileDir, ["tab", "close", lease.label]).catch(
         () => undefined,
       );
 
       if (closeProfileIfLast && (!set || set.size === 0)) {
         this.profileLeases.delete(lease.profileId);
         await this.stopStream(lease.profileId);
-        await this.runForProfile(lease.profileId, profileDir, ["close"], env).catch(() => undefined);
+        await this.runForProfile(lease.profileId, profileDir, ["close"]).catch(() => undefined);
       }
       return true;
     });
   }
 
   /**
-   * Lightweight SSO health check on a persistent profile: opens a temporary probe tab,
-   * focuses it strictly inside `withProfileLock`, inspects URL/selector, and releases it cleanly.
+   * Focuses a tab in a persistent profile (by tabId, targetId, label, or leaseId)
+   * inside `withProfileLock` with strict non-flag argument validation.
+   */
+  public async focusTab(profileId: string, target: string): Promise<BrowserFocusTabResult> {
+    const profileKey = sanitizeSessionToken(profileId);
+    const safeTarget = assertNonFlagArg("tab target", target.trim());
+    if (!safeTarget) {
+      throw new Error("browser.focus_tab requires non-empty `target`");
+    }
+
+    return this.withProfileLock(profileKey, async () => {
+      const profileDir = join(this.profilesDir, profileKey);
+      const matchedLease = this.findProfileLeaseByTarget(profileKey, safeTarget);
+      const cliTarget =
+        matchedLease && matchedLease.leaseId === safeTarget ? matchedLease.label : safeTarget;
+      await this.runForProfile(profileKey, profileDir, ["tab", cliTarget]);
+      if (matchedLease) {
+        matchedLease.lastUsedAt = Date.now();
+      }
+      return {
+        profileId: profileKey,
+        target: safeTarget,
+        focused: true,
+      };
+    });
+  }
+
+  /**
+   * Closes a tab in a persistent profile (by tabId, targetId, label, or leaseId)
+   * inside `withProfileLock` and cleans up any matching lease and pause state.
+   */
+  public async closeTab(profileId: string, target: string): Promise<BrowserCloseTabResult> {
+    const profileKey = sanitizeSessionToken(profileId);
+    const safeTarget = assertNonFlagArg("tab target", target.trim());
+    if (!safeTarget) {
+      throw new Error("browser.close_tab requires non-empty `target`");
+    }
+
+    return this.withProfileLock(profileKey, async () => {
+      const profileDir = join(this.profilesDir, profileKey);
+      const matchedLease = this.findProfileLeaseByTarget(profileKey, safeTarget);
+      const cliTarget =
+        matchedLease && matchedLease.leaseId === safeTarget ? matchedLease.label : safeTarget;
+
+      await this.runForProfile(profileKey, profileDir, ["tab", "close", cliTarget]);
+
+      if (matchedLease) {
+        this.leases.delete(matchedLease.leaseId);
+        this.pausedLeases.delete(matchedLease.leaseId);
+        const set = this.profileLeases.get(profileKey);
+        set?.delete(matchedLease.leaseId);
+        if (set && set.size === 0) {
+          this.profileLeases.delete(profileKey);
+        }
+        return {
+          profileId: profileKey,
+          target: safeTarget,
+          closed: true,
+          releasedLeaseId: matchedLease.leaseId,
+        };
+      }
+
+      return {
+        profileId: profileKey,
+        target: safeTarget,
+        closed: true,
+      };
+    });
+  }
+
+  /**
+   * Navigates a browser profile (for human takeover nav bar or targeted lease):
+   * supports `open` (strict `http:`/`https:` scheme guard), `back`, `forward`, and `reload`.
+   * When `leaseId` is provided, focuses that lease's tab first and refreshes `lastUsedAt`;
+   * otherwise operates on the profile's currently active tab.
+   */
+  public async navigateProfile(params: BrowserNavigateParams): Promise<BrowserNavigateResult> {
+    const profileKey = sanitizeSessionToken(params.profileId);
+    let safeUrl: string | undefined;
+
+    switch (params.action) {
+      case "open": {
+        if (!params.url) {
+          throw new Error("browser.navigate open requires `url`");
+        }
+        safeUrl = assertSafeBrowserUrl("navigate url", params.url);
+        break;
+      }
+      case "back":
+      case "forward":
+      case "reload":
+        break;
+      default: {
+        const _exhaustive: never = params.action;
+        throw new Error(`Unsupported browser.navigate action: ${String(_exhaustive)}`);
+      }
+    }
+
+    let lease: InternalLease | undefined;
+    if (params.leaseId) {
+      lease = this.leases.get(params.leaseId);
+      if (!lease) {
+        throw new Error(`Unknown or released browser tab lease: ${params.leaseId}`);
+      }
+      if (lease.profileId !== profileKey) {
+        throw new Error(
+          `Browser tab lease ${params.leaseId} does not belong to profile ${profileKey}`,
+        );
+      }
+      if (safeUrl && lease.allowedDomains.length > 0) {
+        assertAllowedDomain(safeUrl, lease.allowedDomains);
+      }
+    }
+
+    const args =
+      params.action === "open" ? ["open", "--", safeUrl!] : [params.action];
+    const lockKey = lease?.ephemeral ? lease.leaseId : profileKey;
+
+    return this.withProfileLock(lockKey, async () => {
+      if (lease) {
+        if (!this.leases.has(lease.leaseId)) {
+          throw new Error(`Unknown or released browser tab lease: ${lease.leaseId}`);
+        }
+        lease.lastUsedAt = Date.now();
+        await this.runForLease(lease, ["tab", lease.label]);
+        const preActionTabs =
+          lease.allowedDomains.length > 0 ? await this.tryListRawTabsForLease(lease) : null;
+        const { stdout } = await this.runForLease(lease, args);
+        if (safeUrl) {
+          lease.url = safeUrl;
+        }
+        if (lease.allowedDomains.length > 0) {
+          await this.enforcePostActionDomainContainment(lease, preActionTabs);
+        }
+
+        let resolvedUrl: string | undefined = safeUrl ?? lease.url;
+        if (params.action !== "open") {
+          const urlRes = await this.runForLease(lease, ["get", "url"]).catch(() => null);
+          const rawUrl = urlRes?.stdout.trim();
+          if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
+            lease.url = rawUrl;
+            resolvedUrl = rawUrl;
+          }
+        } else if (lease.url) {
+          resolvedUrl = lease.url;
+        }
+
+        return {
+          profileId: profileKey,
+          action: params.action,
+          ...(resolvedUrl ? { url: redactBrowserUrl(resolvedUrl) } : {}),
+          output: redactBrowserText(stdout),
+        };
+      }
+
+      const profileDir = join(this.profilesDir, profileKey);
+      mkdirSync(profileDir, { recursive: true });
+      const { stdout } = await this.runForProfile(profileKey, profileDir, args);
+      let resolvedUrl: string | undefined = safeUrl;
+      if (params.action !== "open") {
+        const urlRes = await this.runForProfile(profileKey, profileDir, ["get", "url"]).catch(
+          () => null,
+        );
+        const rawUrl = urlRes?.stdout.trim();
+        if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
+          resolvedUrl = rawUrl;
+        }
+      }
+
+      return {
+        profileId: profileKey,
+        action: params.action,
+        ...(resolvedUrl ? { url: redactBrowserUrl(resolvedUrl) } : {}),
+        output: redactBrowserText(stdout),
+      };
+    });
+  }
+
+  /**
+   * Lightweight SSO health check on a persistent profile:
+   * - When `params.leaseId` is provided and active on `profileId`, probes in-place on that
+   *   exact lease's tab (focusing it, checking `get url`, optionally navigating if `checkUrl`
+   *   differs, and NEVER closing the lease).
+   * - Otherwise opens a temporary probe tab, focuses it strictly inside `withProfileLock`,
+   *   inspects URL/selector, caches the result for `listProfiles()`, and releases the probe tab.
    */
   public async probeSsoHealth(params: BrowserSsoProbeParams): Promise<BrowserSsoHealth> {
     const profileKey = sanitizeSessionToken(params.profileId);
     const checkedAt = Date.now();
 
+    let result: BrowserSsoHealth;
     try {
-      const lease = await this.acquireTabLease({
-        profileId: profileKey,
-        sessionId: `sso_probe_${checkedAt}`,
-        initialUrl: params.checkUrl,
-        allowedDomains: [],
-      });
-      const internalLease = this.leases.get(lease.leaseId);
+      const safeCheckUrl = assertSafeBrowserUrl("checkUrl", params.checkUrl);
+      const existingLease = params.leaseId ? this.leases.get(params.leaseId) : undefined;
 
-      try {
-        const profileDir = join(this.profilesDir, profileKey);
-        return await this.withProfileLock(profileKey, async () => {
-          if (internalLease) {
-            await this.runForProfile(profileKey, profileDir, ["tab", internalLease.label]);
+      if (existingLease && existingLease.profileId === profileKey) {
+        const lockKey = existingLease.ephemeral ? existingLease.leaseId : profileKey;
+        result = await this.withProfileLock(lockKey, async () => {
+          if (!this.leases.has(existingLease.leaseId)) {
+            throw new Error(`Unknown or released browser tab lease: ${existingLease.leaseId}`);
           }
-          const urlRes = await this.runForProfile(profileKey, profileDir, ["get", "url"]);
-          const currentUrl = urlRes.stdout.trim();
-          const lowerUrl = currentUrl.toLowerCase();
-          const pattern = params.loginUrlPattern.toLowerCase();
+          existingLease.lastUsedAt = Date.now();
+          await this.runForLease(existingLease, ["tab", existingLease.label]);
 
-          if (pattern && lowerUrl.includes(pattern)) {
-            return {
-              profileId: profileKey,
-              status: "expired",
-              currentUrl,
-              checkedAt,
-              detail: `Redirected to login URL matching "${params.loginUrlPattern}". Takeover required.`,
-            };
-          }
-
-          if (params.expectedSelector) {
-            const safeSelector = assertNonFlagArg("expectedSelector", params.expectedSelector);
-            const textRes = await this.runForProfile(profileKey, profileDir, [
-              "get",
-              "text",
-              safeSelector,
-            ]).catch(() => null);
-            if (!textRes || !textRes.stdout.trim()) {
-              return {
-                profileId: profileKey,
-                status: "expired",
-                currentUrl,
-                checkedAt,
-                detail: `Expected authenticated selector "${params.expectedSelector}" not present.`,
-              };
+          const initialUrlRes = await this.runForLease(existingLease, ["get", "url"]);
+          let rawUrl = initialUrlRes.stdout.trim();
+          if (!rawUrl || !looksLikeBrowserUrl(rawUrl) || !urlsMatchForProbe(rawUrl, safeCheckUrl)) {
+            if (existingLease.allowedDomains.length > 0) {
+              assertAllowedDomain(safeCheckUrl, existingLease.allowedDomains);
             }
+            await this.runForLease(existingLease, ["open", "--", safeCheckUrl]);
+            const afterOpenRes = await this.runForLease(existingLease, ["get", "url"]);
+            rawUrl = afterOpenRes.stdout.trim();
           }
 
-          return {
-            profileId: profileKey,
-            status: "healthy",
-            currentUrl,
-            checkedAt,
-          };
+          if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
+            existingLease.url = rawUrl;
+          }
+
+          return this.evaluateSsoProbe(profileKey, rawUrl, checkedAt, params, (safeSelector) =>
+            this.runForLease(existingLease, ["get", "text", safeSelector]),
+          );
         });
-      } finally {
-        await this.releaseTabLease(lease.leaseId, false);
+      } else {
+        const lease = await this.acquireTabLease({
+          profileId: profileKey,
+          sessionId: `sso_probe_${checkedAt}`,
+          initialUrl: safeCheckUrl,
+          allowedDomains: [],
+        });
+        const internalLease = this.leases.get(lease.leaseId);
+
+        try {
+          const profileDir = join(this.profilesDir, profileKey);
+          result = await this.withProfileLock(profileKey, async () => {
+            if (internalLease) {
+              await this.runForProfile(profileKey, profileDir, ["tab", internalLease.label]);
+            }
+            const urlRes = await this.runForProfile(profileKey, profileDir, ["get", "url"]);
+            const rawUrl = urlRes.stdout.trim();
+            return this.evaluateSsoProbe(profileKey, rawUrl, checkedAt, params, (safeSelector) =>
+              this.runForProfile(profileKey, profileDir, ["get", "text", safeSelector]),
+            );
+          });
+        } finally {
+          await this.releaseTabLease(lease.leaseId, false);
+        }
       }
     } catch (err) {
-      return {
+      result = {
         profileId: profileKey,
         status: "error",
         checkedAt,
-        detail: err instanceof Error ? err.message : String(err),
+        detail: redactBrowserText(err instanceof Error ? err.message : String(err)),
       };
     }
+
+    this.lastSsoHealth.set(profileKey, result);
+    return result;
   }
 
   /**
-   * Starts a live `agent-browser stream` bridge for a profile using `pacing=ack`.
-   * STRICT: Does NOT auto-ack frames! Caller MUST call `forwardStreamAck(profileId, seq)`
-   * only after the remote browser `<canvas>` has drawn frame `seq`.
+   * Starts a live per-viewer `agent-browser stream` bridge for a profile using `pacing=ack`.
+   * Supports up to `MAX_VIEWERS_PER_PROFILE` (8) concurrent independent viewers per profile.
+   * STRICT:
+   * - Does NOT auto-ack frames! Caller MUST call `forwardStreamAck(profileId, seq, viewerId?)`
+   *   only after the remote browser `<canvas>` has drawn frame `seq` (`AGENTS.md` §4.6).
+   * - Strictly allowlists safe upstream events (`frame`, `frame_clear`, `status`, `tabs`, `url`,
+   *   `pointer`) and DROPS `command`/`result`/`clipboard`/`console`/`page_error`/unknown frames.
    */
-  public async startStream(opts: {
-    profileId: string;
-    maxFps?: number;
-    onFrame: (frame: BrowserStreamFrame) => void;
-    onClose?: () => void;
-  }): Promise<{ profileId: string; streamPort: number }> {
+  public async startStream(opts: BrowserStreamStartOptions): Promise<BrowserStreamStartResult>;
+  public async startStream(
+    profileId: string,
+    opts?: Omit<BrowserStreamStartOptions, "profileId">,
+  ): Promise<BrowserStreamStartResult>;
+  public async startStream(
+    profileIdOrOpts: string | BrowserStreamStartOptions,
+    maybeOpts?: Omit<BrowserStreamStartOptions, "profileId">,
+  ): Promise<BrowserStreamStartResult> {
+    const opts: BrowserStreamStartOptions =
+      typeof profileIdOrOpts === "string"
+        ? { profileId: profileIdOrOpts, ...(maybeOpts ?? {}) }
+        : profileIdOrOpts;
+
     const profileKey = sanitizeSessionToken(opts.profileId);
+    const viewerId = normalizeViewerId(opts.viewerId);
+    const viewerKey = makeStreamKey(profileKey, viewerId);
     const maxFps = Math.max(1, Math.min(30, opts.maxFps ?? 15));
 
-    await this.stopStream(profileKey);
+    const existingSameViewer = this.streams.get(viewerKey);
+    if (
+      !existingSameViewer &&
+      this.getProfileStreams(profileKey).length >= MAX_VIEWERS_PER_PROFILE
+    ) {
+      throw new Error(
+        `Browser stream viewer limit (${MAX_VIEWERS_PER_PROFILE}) reached for profile "${profileKey}"`,
+      );
+    }
+
+    if (existingSameViewer) {
+      this.closeViewerEntry(existingSameViewer, "replaced");
+    }
 
     const profileDir = join(this.profilesDir, profileKey);
     mkdirSync(profileDir, { recursive: true });
 
-    let status = await this.getStreamStatus(profileKey, profileDir);
-    if (!status.enabled || !status.port) {
-      await this.runForProfile(profileKey, profileDir, ["stream", "enable"]);
-      status = await this.getStreamStatus(profileKey, profileDir);
+    const streamPort = await this.ensureUpstreamStreamPort(profileKey, profileDir);
+
+    // Re-check viewer cap after async port resolution in case concurrent connects raced
+    const racingExisting = this.streams.get(viewerKey);
+    if (racingExisting) {
+      this.closeViewerEntry(racingExisting, "replaced");
     }
-    if (!status.port) {
-      throw new Error(`agent-browser stream failed to report port for profile ${profileKey}`);
+    if (this.getProfileStreams(profileKey).length >= MAX_VIEWERS_PER_PROFILE) {
+      throw new Error(
+        `Browser stream viewer limit (${MAX_VIEWERS_PER_PROFILE}) reached for profile "${profileKey}"`,
+      );
     }
 
-    const streamPort = status.port;
     const wsUrl = `ws://127.0.0.1:${streamPort}/?pacing=ack&maxFps=${maxFps}`;
     const ws = this.createStreamSocket(wsUrl);
 
     const active: ActiveStream = {
       profileId: profileKey,
+      viewerId,
+      viewerKey,
       ws,
       streamPort,
+      maxFps,
       framesForwarded: 0,
       acksForwarded: 0,
+      closeNotified: false,
       onFrame: opts.onFrame,
+      onEvent: opts.onEvent,
       onClose: opts.onClose,
     };
 
-    // Attach message & close listeners BEFORE awaiting open so an immediate frame 1 is never missed
+    // Register stream and attach listeners BEFORE awaiting open so immediate frame 1,
+    // initial status/tabs events, and synchronous acks never race (`AGENTS.md` §5).
+    this.streams.set(viewerKey, active);
+
+    let opened = false;
+
     ws.on("message", (raw) => {
-      try {
-        const msg = JSON.parse(raw.toString("utf-8")) as {
-          type?: string;
-          seq?: number;
-          data?: string;
-          metadata?: { deviceWidth?: number; deviceHeight?: number };
-        };
-        if (msg.type === "frame" && typeof msg.seq === "number" && typeof msg.data === "string") {
-          active.framesForwarded += 1;
-          active.onFrame({
-            type: "frame",
-            profileId: profileKey,
-            seq: msg.seq,
-            data: msg.data,
-            mimeType: "image/jpeg",
-            metadata: {
-              deviceWidth: msg.metadata?.deviceWidth ?? 1280,
-              deviceHeight: msg.metadata?.deviceHeight ?? 720,
-              timestampMs: Date.now(),
-            },
-          });
+      this.handleIncomingStreamMessage(active, raw);
+    });
+
+    ws.on("error", (err) => {
+      if (!opened) return;
+      const detail = err instanceof Error ? err.message : String(err);
+      this.handleStreamClosed(active, `stream_error: ${redactBrowserText(detail)}`);
+    });
+
+    ws.on("close", (code, reasonBuf) => {
+      if (!opened) {
+        if (this.streams.get(viewerKey) === active) {
+          this.streams.delete(viewerKey);
         }
+        return;
+      }
+      const rawReason = reasonBuf?.length ? reasonBuf.toString("utf-8") : undefined;
+      const reason =
+        active.closeReason ??
+        (rawReason || (typeof code === "number" && code !== 1000 ? `closed_${code}` : "closed"));
+      this.handleStreamClosed(active, reason);
+    });
+
+    try {
+      await new Promise<void>((resolveOpen, rejectOpen) => {
+        let settled = false;
+        const finish = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          ws.off("open", onOpen);
+          ws.off("error", onOpenError);
+          ws.off("close", onOpenClose);
+          if (err) rejectOpen(err);
+          else resolveOpen();
+        };
+        const timer = setTimeout(
+          () => finish(new Error(`Timeout connecting to ${wsUrl}`)),
+          8000,
+        );
+        const onOpen = () => {
+          opened = true;
+          active.onEvent?.({
+            type: "stream_ready",
+            profileId: profileKey,
+            viewerId,
+            streamPort,
+          });
+          finish();
+        };
+        const onOpenError = (err: Error) => finish(err);
+        const onOpenClose = () =>
+          finish(new Error(`Stream socket closed before opening (${wsUrl})`));
+
+        ws.once("open", onOpen);
+        ws.once("error", onOpenError);
+        ws.once("close", onOpenClose);
+      });
+    } catch (err) {
+      if (this.streams.get(viewerKey) === active) {
+        this.streams.delete(viewerKey);
+      }
+      active.closeNotified = true;
+      try {
+        ws.close();
       } catch {
-        // ignore malformed control frame
+        // ignore close failure on aborted socket
       }
-    });
+      throw err;
+    }
 
-    ws.on("close", () => {
-      if (this.streams.get(profileKey) === active) {
-        this.streams.delete(profileKey);
-      }
-      active.onClose?.();
-    });
-
-    await new Promise<void>((resolveOpen, rejectOpen) => {
-      const timer = setTimeout(() => rejectOpen(new Error(`Timeout connecting to ${wsUrl}`)), 8000);
-      ws.once("open", () => {
-        clearTimeout(timer);
-        resolveOpen();
-      });
-      ws.once("error", (err) => {
-        clearTimeout(timer);
-        rejectOpen(err);
-      });
-    });
-
-    this.streams.set(profileKey, active);
-
-    return { profileId: profileKey, streamPort };
+    return { profileId: profileKey, viewerId, streamPort, maxFps };
   }
 
   /**
    * Forwards a REAL end-to-end `ack` generated by the remote Web `<canvas>` after painting frame `seq`.
+   * Strictly targets the viewer's own upstream stream WS and NEVER fabricates synthetic acks.
    */
-  public forwardStreamAck(profileId: string, seq: number): boolean {
+  public forwardStreamAck(profileId: string, seq: number, viewerId?: string): boolean {
     const profileKey = sanitizeSessionToken(profileId);
-    const active = this.streams.get(profileKey);
+    const viewerKey = makeStreamKey(profileKey, normalizeViewerId(viewerId));
+    const active = this.streams.get(viewerKey);
     if (!active || active.ws.readyState !== WebSocket.OPEN) return false;
     active.ws.send(JSON.stringify({ type: "ack", seq }));
     active.acksForwarded += 1;
@@ -497,58 +1966,910 @@ export class BrowserBridge {
   }
 
   /**
-   * Routes interactive mouse/keyboard/touch events over stream WS, and Chinese IME / clipboard
-   * `insert_text` through native `agent-browser keyboard inserttext`.
+   * Routes interactive mouse/keyboard/touch events over the viewer's stream WS, and routes
+   * `insert_text` with ZERO OS `argv` secret exposure:
+   * - Single-line text without control chars (`<= 256` UTF-16 units) when viewer WS is open:
+   *   code-point chunked `{ type: "input_keyboard", eventType: "char", text: cp }` over WS
+   *   (each code point is 1–2 UTF-16 code units, safely under Chromium's `UChar[4]` cap, with
+   *   0 subprocess spawns and 0 `command` WS broadcasts).
+   * - Multi-line / long paste / control chars / no open WS:
+   *   piped via `stdin` to `agent-browser batch --json --omit-command`.
+   * - Any error during `insert_text` is scrubbed to `"Browser text input failed"`.
    */
-  public async forwardStreamInput(profileId: string, event: BrowserInputEvent): Promise<boolean> {
+  public async forwardStreamInput(
+    profileId: string,
+    event: BrowserInputEvent,
+    viewerId?: string,
+  ): Promise<boolean> {
     const profileKey = sanitizeSessionToken(profileId);
+    const viewerKey = makeStreamKey(profileKey, normalizeViewerId(viewerId));
 
     if (event.type === "insert_text") {
-      const profileDir = join(this.profilesDir, profileKey);
-      await this.runForProfile(profileKey, profileDir, ["keyboard", "inserttext", "--", event.text]);
-      return true;
+      if (event.text.length === 0) {
+        return true;
+      }
+      return this.enqueueInsertText(profileKey, async () => {
+        try {
+          const active = this.streams.get(viewerKey);
+          const canUseWsChar =
+            event.text.length <= MAX_WS_CHAR_INSERT_LENGTH &&
+            !INSERT_TEXT_CONTROL_CHAR_RE.test(event.text) &&
+            Boolean(active && active.ws.readyState === WebSocket.OPEN);
+
+          if (canUseWsChar && active) {
+            for (const cp of Array.from(event.text)) {
+              active.ws.send(
+                JSON.stringify({
+                  type: "input_keyboard",
+                  eventType: "char",
+                  text: cp,
+                }),
+              );
+            }
+            return true;
+          }
+
+          const profileDir = join(this.profilesDir, profileKey);
+          const stdinPayload = JSON.stringify([["keyboard", "inserttext", "--", event.text]]);
+          const { stdout } = await this.runForProfile(
+            profileKey,
+            profileDir,
+            ["batch", "--json", "--omit-command"],
+            undefined,
+            { stdin: stdinPayload },
+          );
+          if (this.hasBatchFailure(stdout)) {
+            throw new Error("Browser text input failed");
+          }
+          return true;
+        } catch {
+          throw new Error("Browser text input failed");
+        }
+      });
     }
 
-    const active = this.streams.get(profileKey);
+    const active = this.streams.get(viewerKey);
     if (!active || active.ws.readyState !== WebSocket.OPEN) return false;
-    active.ws.send(JSON.stringify(event));
-    return true;
+
+    switch (event.type) {
+      case "input_mouse": {
+        active.ws.send(
+          JSON.stringify({
+            type: "input_mouse",
+            eventType: event.eventType,
+            x: event.x,
+            y: event.y,
+            ...(event.button !== undefined ? { button: event.button } : {}),
+            ...(event.buttons !== undefined ? { buttons: event.buttons } : {}),
+            ...(event.clickCount !== undefined ? { clickCount: event.clickCount } : {}),
+            ...(event.deltaX !== undefined ? { deltaX: event.deltaX } : {}),
+            ...(event.deltaY !== undefined ? { deltaY: event.deltaY } : {}),
+            ...(event.modifiers !== undefined ? { modifiers: event.modifiers } : {}),
+          }),
+        );
+        return true;
+      }
+      case "input_keyboard": {
+        active.ws.send(
+          JSON.stringify({
+            type: "input_keyboard",
+            eventType: event.eventType,
+            ...(event.key !== undefined ? { key: event.key } : {}),
+            ...(event.code !== undefined ? { code: event.code } : {}),
+            ...(event.text !== undefined ? { text: event.text } : {}),
+            ...(event.windowsVirtualKeyCode !== undefined
+              ? { windowsVirtualKeyCode: event.windowsVirtualKeyCode }
+              : {}),
+            ...(event.modifiers !== undefined ? { modifiers: event.modifiers } : {}),
+            ...(event.commands !== undefined ? { commands: event.commands } : {}),
+          }),
+        );
+        return true;
+      }
+      case "input_touch": {
+        active.ws.send(
+          JSON.stringify({
+            type: "input_touch",
+            eventType: event.eventType,
+            touchPoints: event.touchPoints.map((pt) => ({ x: pt.x, y: pt.y })),
+            ...(event.modifiers !== undefined ? { modifiers: event.modifiers } : {}),
+          }),
+        );
+        return true;
+      }
+      default: {
+        const _exhaustive: never = event;
+        void _exhaustive;
+        return false;
+      }
+    }
   }
 
-  public async stopStream(profileId: string): Promise<void> {
+  /**
+   * Stops either a single viewer stream (`viewerId` provided) or all viewers for `profileId`
+   * (`viewerId` omitted). Disables the upstream `agent-browser` stream server only when the
+   * last viewer for `profileId` disconnects.
+   */
+  public async stopStream(profileId: string, viewerId?: string): Promise<void> {
     const profileKey = sanitizeSessionToken(profileId);
-    const active = this.streams.get(profileKey);
-    if (!active) return;
-    this.streams.delete(profileKey);
-    active.ws.close();
+
+    if (viewerId !== undefined) {
+      const viewerKey = makeStreamKey(profileKey, normalizeViewerId(viewerId));
+      const active = this.streams.get(viewerKey);
+      if (!active) return;
+      this.closeViewerEntry(active, "stopped");
+      if (!this.hasActiveStream(profileKey)) {
+        await this.disableUpstreamStream(profileKey);
+      }
+      return;
+    }
+
+    const viewers = this.getProfileStreams(profileKey);
+    if (viewers.length === 0) return;
+    for (const active of viewers) {
+      this.closeViewerEntry(active, "stopped");
+    }
+    await this.disableUpstreamStream(profileKey);
   }
 
   public async dispose(): Promise<void> {
-    for (const profileId of [...this.streams.keys()]) {
+    this.stopIdleReaper();
+    for (const sessionId of [...this.activeSessionAborts.keys()]) {
+      this.abortSessionActions(sessionId);
+    }
+    const streamProfileIds = [...new Set([...this.streams.values()].map((s) => s.profileId))];
+    for (const profileId of streamProfileIds) {
       await this.stopStream(profileId);
     }
     const profileIds = [...this.profileLeases.keys()];
+    const ephemeralLeases = [...this.leases.values()].filter((l) => l.ephemeral);
     this.leases.clear();
+    this.pausedLeases.clear();
     this.profileLeases.clear();
     for (const profileId of profileIds) {
       const profileDir = join(this.profilesDir, profileId);
       await this.runForProfile(profileId, profileDir, ["close"]).catch(() => undefined);
     }
+    for (const eph of ephemeralLeases) {
+      await this.runForEphemeral(eph.sessionName, eph.allowedDomains, ["close"]).catch(
+        () => undefined,
+      );
+    }
+  }
+
+  private getProfileStreams(profileKey: string): ActiveStream[] {
+    const list: ActiveStream[] = [];
+    for (const stream of this.streams.values()) {
+      if (stream.profileId === profileKey) {
+        list.push(stream);
+      }
+    }
+    return list;
+  }
+
+  private findProfileLeaseByTarget(profileKey: string, target: string): InternalLease | undefined {
+    for (const lease of this.leases.values()) {
+      if (lease.ephemeral || lease.profileId !== profileKey) continue;
+      if (
+        lease.leaseId === target ||
+        lease.label === target ||
+        (lease.targetId !== undefined && lease.targetId === target)
+      ) {
+        return lease;
+      }
+    }
+    return undefined;
+  }
+
+  private enrichRawTabs(profileKey: string, rawTabs: RawAgentBrowserTab[]): BrowserTabInfo[] {
+    const profileLeases = [...this.leases.values()].filter(
+      (l) => !l.ephemeral && l.profileId === profileKey,
+    );
+
+    return rawTabs.map((raw, idx) => {
+      const matched = profileLeases.find(
+        (l) =>
+          (raw.label && l.label === raw.label) ||
+          (raw.targetId && l.targetId && l.targetId === raw.targetId),
+      );
+      return {
+        tabId: raw.tabId || raw.targetId || `tab_${idx}`,
+        ...(raw.targetId ? { targetId: raw.targetId } : {}),
+        label: raw.label ?? null,
+        ...(raw.title !== undefined ? { title: redactBrowserText(raw.title) } : {}),
+        url: redactBrowserUrl(raw.url ?? "about:blank"),
+        active: Boolean(raw.active),
+        leaseId: matched?.leaseId ?? null,
+        sessionId: matched?.sessionId ?? null,
+        owner: matched ? matched.owner : "unmanaged",
+        paused: matched ? this.pausedLeases.has(matched.leaseId) : false,
+      };
+    });
+  }
+
+  private async evaluateSsoProbe(
+    profileKey: string,
+    rawUrl: string,
+    checkedAt: number,
+    params: BrowserSsoProbeParams,
+    readSelectorText: (safeSelector: string) => Promise<{ stdout: string; stderr: string }>,
+  ): Promise<BrowserSsoHealth> {
+    const currentUrl = redactBrowserUrl(rawUrl);
+    const lowerUrl = rawUrl.toLowerCase();
+    const pattern = params.loginUrlPattern.toLowerCase();
+
+    if (pattern && lowerUrl.includes(pattern)) {
+      return {
+        profileId: profileKey,
+        status: "expired",
+        currentUrl,
+        checkedAt,
+        detail: `Redirected to login URL matching "${params.loginUrlPattern}". Takeover required.`,
+      };
+    }
+
+    if (params.expectedSelector) {
+      const safeSelector = assertNonFlagArg("expectedSelector", params.expectedSelector);
+      const textRes = await readSelectorText(safeSelector).catch(() => null);
+      if (!textRes || !textRes.stdout.trim()) {
+        return {
+          profileId: profileKey,
+          status: "expired",
+          currentUrl,
+          checkedAt,
+          detail: `Expected authenticated selector "${params.expectedSelector}" not present.`,
+        };
+      }
+    }
+
+    return {
+      profileId: profileKey,
+      status: "healthy",
+      currentUrl,
+      checkedAt,
+    };
+  }
+
+  private handleIncomingStreamMessage(active: ActiveStream, raw: WebSocket.RawData): void {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw.toString("utf-8")) as unknown;
+    } catch {
+      return;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const msg = parsed as Record<string, unknown>;
+    const type = typeof msg.type === "string" ? msg.type : "";
+
+    // STRICT ALLOWLIST: ONLY forward safe visual/navigation events.
+    // NEVER forward `command`, `result`, `clipboard`, `console`, `page_error`, or unknown types
+    // because `agent-browser` broadcasts them (including secret text) to ALL stream clients!
+    switch (type) {
+      case "frame": {
+        if (
+          typeof msg.seq !== "number" ||
+          !Number.isInteger(msg.seq) ||
+          msg.seq < 0 ||
+          typeof msg.data !== "string" ||
+          msg.data.length === 0
+        ) {
+          return;
+        }
+        const meta =
+          msg.metadata && typeof msg.metadata === "object"
+            ? (msg.metadata as Record<string, unknown>)
+            : undefined;
+        const deviceWidth =
+          typeof meta?.deviceWidth === "number" &&
+          Number.isFinite(meta.deviceWidth) &&
+          meta.deviceWidth > 0
+            ? meta.deviceWidth
+            : 1280;
+        const deviceHeight =
+          typeof meta?.deviceHeight === "number" &&
+          Number.isFinite(meta.deviceHeight) &&
+          meta.deviceHeight > 0
+            ? meta.deviceHeight
+            : 720;
+        const rawCaptureTs =
+          typeof meta?.timestamp === "number"
+            ? meta.timestamp
+            : typeof meta?.captureTimestampMs === "number"
+              ? meta.captureTimestampMs
+              : typeof msg.captureTimestampMs === "number"
+                ? msg.captureTimestampMs
+                : undefined;
+        const captureTimestampMs =
+          rawCaptureTs !== undefined && Number.isFinite(rawCaptureTs) && rawCaptureTs > 0
+            ? rawCaptureTs < 1e11
+              ? Math.trunc(rawCaptureTs * 1000)
+              : Math.trunc(rawCaptureTs)
+            : undefined;
+
+        const frame: BrowserStreamFrame = {
+          type: "frame",
+          profileId: active.profileId,
+          viewerId: active.viewerId,
+          seq: msg.seq,
+          data: msg.data,
+          mimeType: "image/jpeg",
+          ...(captureTimestampMs !== undefined ? { captureTimestampMs } : {}),
+          metadata: {
+            deviceWidth,
+            deviceHeight,
+            ...(typeof meta?.offsetTop === "number" && Number.isFinite(meta.offsetTop)
+              ? { offsetTop: meta.offsetTop }
+              : {}),
+            ...(typeof meta?.pageScaleFactor === "number" &&
+            Number.isFinite(meta.pageScaleFactor) &&
+            meta.pageScaleFactor > 0
+              ? { pageScaleFactor: meta.pageScaleFactor }
+              : {}),
+            ...(typeof meta?.scrollOffsetX === "number" && Number.isFinite(meta.scrollOffsetX)
+              ? { scrollOffsetX: meta.scrollOffsetX }
+              : {}),
+            ...(typeof meta?.scrollOffsetY === "number" && Number.isFinite(meta.scrollOffsetY)
+              ? { scrollOffsetY: meta.scrollOffsetY }
+              : {}),
+            timestampMs: Date.now(),
+            ...(captureTimestampMs !== undefined ? { captureTimestampMs } : {}),
+          },
+        };
+        active.framesForwarded += 1;
+        active.onFrame?.(frame);
+        active.onEvent?.(frame);
+        return;
+      }
+
+      case "frame_clear": {
+        active.onEvent?.({
+          type: "frame_clear",
+          profileId: active.profileId,
+          viewerId: active.viewerId,
+        });
+        return;
+      }
+
+      case "status": {
+        active.onEvent?.({
+          type: "status",
+          profileId: active.profileId,
+          viewerId: active.viewerId,
+          connected: Boolean(msg.connected),
+          screencasting: Boolean(msg.screencasting),
+          ...(typeof msg.recording === "boolean" ? { recording: msg.recording } : {}),
+          ...(typeof msg.viewportWidth === "number" &&
+          Number.isFinite(msg.viewportWidth) &&
+          msg.viewportWidth >= 0
+            ? { viewportWidth: Math.trunc(msg.viewportWidth) }
+            : {}),
+          ...(typeof msg.viewportHeight === "number" &&
+          Number.isFinite(msg.viewportHeight) &&
+          msg.viewportHeight >= 0
+            ? { viewportHeight: Math.trunc(msg.viewportHeight) }
+            : {}),
+          ...(typeof msg.engine === "string" && msg.engine.length > 0
+            ? { engine: msg.engine }
+            : {}),
+        });
+        return;
+      }
+
+      case "tabs": {
+        const rawTabs = Array.isArray(msg.tabs)
+          ? msg.tabs.filter((t): t is RawAgentBrowserTab => Boolean(t && typeof t === "object"))
+          : [];
+        const enrichedTabs: BrowserStreamTabInfo[] = this.enrichRawTabs(
+          active.profileId,
+          rawTabs,
+        );
+        const ts =
+          typeof msg.timestamp === "number" &&
+          Number.isFinite(msg.timestamp) &&
+          msg.timestamp > 0
+            ? Math.trunc(msg.timestamp)
+            : undefined;
+        active.onEvent?.({
+          type: "tabs",
+          profileId: active.profileId,
+          viewerId: active.viewerId,
+          tabs: enrichedTabs,
+          ...(ts !== undefined ? { timestamp: ts } : {}),
+        });
+        return;
+      }
+
+      case "url": {
+        if (typeof msg.url !== "string") return;
+        const ts =
+          typeof msg.timestamp === "number" &&
+          Number.isFinite(msg.timestamp) &&
+          msg.timestamp > 0
+            ? Math.trunc(msg.timestamp)
+            : undefined;
+        active.onEvent?.({
+          type: "url",
+          profileId: active.profileId,
+          viewerId: active.viewerId,
+          url: redactBrowserUrl(msg.url),
+          ...(ts !== undefined ? { timestamp: ts } : {}),
+        });
+        return;
+      }
+
+      case "pointer": {
+        if (
+          typeof msg.x !== "number" ||
+          !Number.isFinite(msg.x) ||
+          typeof msg.y !== "number" ||
+          !Number.isFinite(msg.y)
+        ) {
+          return;
+        }
+        const action =
+          typeof msg.action === "string" && ALLOWED_POINTER_ACTIONS.has(msg.action)
+            ? (msg.action as "move" | "click" | "dblclick" | "hover" | "scroll" | "down" | "up")
+            : undefined;
+        const label = typeof msg.label === "string" ? redactBrowserText(msg.label) : undefined;
+        const ts =
+          typeof msg.timestamp === "number" &&
+          Number.isFinite(msg.timestamp) &&
+          msg.timestamp > 0
+            ? Math.trunc(msg.timestamp)
+            : undefined;
+        active.onEvent?.({
+          type: "pointer",
+          profileId: active.profileId,
+          viewerId: active.viewerId,
+          x: msg.x,
+          y: msg.y,
+          ...(action !== undefined ? { action } : {}),
+          ...(label !== undefined ? { label } : {}),
+          ...(ts !== undefined ? { timestamp: ts } : {}),
+        });
+        return;
+      }
+
+      default:
+        return;
+    }
+  }
+
+  private handleStreamClosed(active: ActiveStream, reason: string): void {
+    if (this.streams.get(active.viewerKey) === active) {
+      this.streams.delete(active.viewerKey);
+    }
+    if (active.closeNotified) return;
+    active.closeNotified = true;
+    active.onEvent?.({
+      type: "stream_closed",
+      profileId: active.profileId,
+      viewerId: active.viewerId,
+      reason,
+    });
+    active.onClose?.(reason);
+  }
+
+  private closeViewerEntry(active: ActiveStream, reason: string): void {
+    active.closeReason = reason;
+    this.handleStreamClosed(active, reason);
+    try {
+      active.ws.close();
+    } catch {
+      // ignore socket close race
+    }
+  }
+
+  private async ensureUpstreamStreamPort(profileKey: string, profileDir: string): Promise<number> {
+    return this.withKeyedLock(this.streamInitLocks, profileKey, async () => {
+      let status = await this.getStreamStatus(profileKey, profileDir);
+      if (!status.enabled || !status.port) {
+        await this.runForProfile(profileKey, profileDir, ["stream", "enable"]);
+        status = await this.getStreamStatus(profileKey, profileDir);
+      }
+      if (!status.port) {
+        throw new Error(`agent-browser stream failed to report port for profile ${profileKey}`);
+      }
+      return status.port;
+    });
+  }
+
+  private async disableUpstreamStream(profileKey: string): Promise<void> {
+    if (this.hasActiveStream(profileKey)) return;
+    const profileDir = join(this.profilesDir, profileKey);
+    await this.runForProfile(profileKey, profileDir, ["stream", "disable"]).catch(() => undefined);
+  }
+
+  private hasBatchFailure(stdout: string): boolean {
+    const parsed = tryParseJson(stdout);
+    if (!parsed) return false;
+    if (Array.isArray(parsed)) {
+      return parsed.some(
+        (entry) =>
+          Boolean(entry && typeof entry === "object" && (entry as { success?: unknown }).success === false),
+      );
+    }
+    if (typeof parsed === "object") {
+      const obj = parsed as { success?: unknown; data?: unknown };
+      if (obj.success === false) return true;
+      if (Array.isArray(obj.data)) {
+        return obj.data.some(
+          (entry) =>
+            Boolean(entry && typeof entry === "object" && (entry as { success?: unknown }).success === false),
+        );
+      }
+    }
+    return false;
+  }
+
+  private async enqueueInsertText<T>(profileKey: string, fn: () => Promise<T>): Promise<T> {
+    return this.withKeyedLock(this.insertTextQueues, profileKey, fn);
+  }
+
+  private async withKeyedLock<T>(
+    lockMap: Map<string, Promise<void>>,
+    key: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const prev = lockMap.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((r) => {
+      release = r;
+    });
+    const tail = prev.then(() => next);
+    lockMap.set(key, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (lockMap.get(key) === tail) {
+        lockMap.delete(key);
+      }
+    }
+  }
+
+  private toPublicLease(lease: InternalLease): BrowserTabLease {
+    const pauseInfo = this.pausedLeases.get(lease.leaseId);
+    return {
+      leaseId: lease.leaseId,
+      profileId: lease.profileId,
+      sessionId: lease.sessionId,
+      tabIndex: lease.tabIndex,
+      ...(lease.url !== undefined ? { url: lease.url } : {}),
+      createdAt: lease.createdAt,
+      ...(lease.targetId !== undefined ? { targetId: lease.targetId } : {}),
+      lastUsedAt: lease.lastUsedAt,
+      owner: lease.owner,
+      paused: Boolean(pauseInfo),
+      ...(pauseInfo?.takeoverId ? { takeoverId: pauseInfo.takeoverId } : {}),
+    };
+  }
+
+  private async runAgentBrowserProcess(
+    args: string[],
+    extraEnv?: NodeJS.ProcessEnv,
+    runOpts?: BrowserCliRunOptions,
+  ): Promise<{ stdout: string; stderr: string }> {
+    if (runOpts?.signal?.aborted) {
+      throw makeAbortError(runOpts.signal.reason);
+    }
+
+    const bin = this.binaryPath ?? this.refreshBinaryPath();
+    if (!bin) {
+      throw new Error(
+        "agent-browser binary not found. Install agent-browser@0.45.1 or run `nous doctor`.",
+      );
+    }
+
+    // Unwrap Windows npm/pnpm .cmd shims and direct .js entrypoints into `node <script>`
+    // with `shell: false` so URLs with `&` never pass through cmd.exe and Windows never hits ENOEXEC.
+    const resolved = unwrapWindowsCommandShim(bin, { rejectUnwrappedBatch: true });
+
+    const sanitizedEnv = sanitizeSubprocessEnv(process.env, {
+      AGENT_BROWSER_NO_VERSION_CHECK: "1",
+      AGENT_BROWSER_CONTENT_BOUNDARIES: "1",
+      AGENT_BROWSER_MAX_OUTPUT: "24000",
+      AGENT_BROWSER_FLOWS_DIR: join(this.profilesDir, ".flows"),
+      ...extraEnv,
+    });
+    if (!(extraEnv && "AGENT_BROWSER_ALLOWED_DOMAINS" in extraEnv)) {
+      // Never leak an ambient AGENT_BROWSER_ALLOWED_DOMAINS into `--profile` launches
+      delete sanitizedEnv.AGENT_BROWSER_ALLOWED_DOMAINS;
+    }
+
+    const timeoutMs = runOpts?.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
+    const hasStdin = runOpts?.stdin !== undefined;
+    const child = spawn(resolved.command, [...resolved.argsPrefix, ...args], {
+      shell: false,
+      stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"],
+      env: sanitizedEnv,
+      detached: process.platform !== "win32",
+    });
+
+    if (hasStdin && child.stdin) {
+      child.stdin.on("error", () => {
+        // Ignore EPIPE if child exits before consuming stdin
+      });
+      child.stdin.end(runOpts.stdin, "utf-8");
+    }
+
+    let stdout = "";
+    let stderr = "";
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let timedOut = false;
+    let aborted = false;
+    let killPromise: Promise<void> | null = null;
+
+    const triggerKill = () => {
+      if (!killPromise && child.pid) {
+        killPromise = killProcessTree(child.pid, 500);
+      }
+    };
+
+    const append = (chunk: Buffer, kind: "stdout" | "stderr") => {
+      if (kind === "stdout") {
+        if (stdoutBytes < MAX_CLI_OUTPUT_BYTES) {
+          const remaining = MAX_CLI_OUTPUT_BYTES - stdoutBytes;
+          stdout += chunk.subarray(0, remaining).toString("utf-8");
+          stdoutBytes += chunk.byteLength;
+        }
+      } else if (stderrBytes < MAX_CLI_OUTPUT_BYTES) {
+        const remaining = MAX_CLI_OUTPUT_BYTES - stderrBytes;
+        stderr += chunk.subarray(0, remaining).toString("utf-8");
+        stderrBytes += chunk.byteLength;
+      }
+    };
+
+    child.stdout?.on("data", (chunk: Buffer) => append(chunk, "stdout"));
+    child.stderr?.on("data", (chunk: Buffer) => append(chunk, "stderr"));
+
+    const onAbort = () => {
+      aborted = true;
+      triggerKill();
+    };
+    runOpts?.signal?.addEventListener("abort", onAbort, { once: true });
+    if (runOpts?.signal?.aborted) {
+      onAbort();
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      triggerKill();
+    }, timeoutMs);
+
+    try {
+      const { exitCode } = await new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>(
+        (resolveClose, rejectClose) => {
+          child.once("error", rejectClose);
+          child.once("close", (code, sig) => resolveClose({ exitCode: code, signal: sig }));
+        },
+      );
+
+      if (killPromise) {
+        await killPromise;
+      }
+
+      if (aborted) {
+        throw makeAbortError(runOpts?.signal?.reason);
+      }
+      if (timedOut) {
+        throw new Error(`agent-browser command timed out after ${timeoutMs}ms`);
+      }
+      if (exitCode !== 0) {
+        const detail = stderr.trim() || stdout.trim() || `exit code ${String(exitCode)}`;
+        throw new Error(`agent-browser failed (${String(exitCode)}): ${detail}`);
+      }
+
+      return { stdout: stdout.trim(), stderr: stderr.trim() };
+    } finally {
+      clearTimeout(timer);
+      runOpts?.signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  private async probeDaemonRunning(
+    profileKey: string,
+    profileDir: string,
+    runOpts?: BrowserCliRunOptions,
+  ): Promise<boolean> {
+    try {
+      const { stdout } = await this.runForProfile(
+        profileKey,
+        profileDir,
+        ["get", "cdp-url", "--json"],
+        undefined,
+        runOpts,
+      );
+      const parsed = tryParseJson(stdout);
+      if (!parsed || typeof parsed !== "object") return false;
+      const obj = parsed as { success?: boolean; data?: { cdpUrl?: unknown } | null; cdpUrl?: unknown };
+      if (obj.success === false) return false;
+      const cdpUrl = obj.data?.cdpUrl ?? obj.cdpUrl;
+      return typeof cdpUrl === "string" && cdpUrl.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private parseRawTabs(stdout: string): RawAgentBrowserTab[] | null {
+    const parsed = tryParseJson(stdout);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const obj = parsed as {
+      success?: boolean;
+      data?: { tabs?: unknown } | null;
+      tabs?: unknown;
+    };
+    if (obj.success === false) return null;
+    const tabs = obj.data?.tabs ?? obj.tabs;
+    if (!Array.isArray(tabs)) return null;
+    return tabs.filter((t): t is RawAgentBrowserTab => Boolean(t && typeof t === "object"));
+  }
+
+  private async tryListRawTabs(
+    profileKey: string,
+    profileDir: string,
+    runOpts?: BrowserCliRunOptions,
+  ): Promise<RawAgentBrowserTab[] | null> {
+    try {
+      const { stdout } = await this.runForProfile(
+        profileKey,
+        profileDir,
+        ["tab", "list", "--json"],
+        undefined,
+        runOpts,
+      );
+      return this.parseRawTabs(stdout);
+    } catch {
+      return null;
+    }
+  }
+
+  private async tryListRawTabsEphemeral(
+    sessionName: string,
+    allowedDomains: string[],
+    runOpts?: BrowserCliRunOptions,
+  ): Promise<RawAgentBrowserTab[] | null> {
+    try {
+      const { stdout } = await this.runForEphemeral(
+        sessionName,
+        allowedDomains,
+        ["tab", "list", "--json"],
+        runOpts,
+      );
+      return this.parseRawTabs(stdout);
+    } catch {
+      return null;
+    }
+  }
+
+  private async tryListRawTabsForLease(
+    lease: InternalLease,
+    runOpts?: BrowserCliRunOptions,
+  ): Promise<RawAgentBrowserTab[] | null> {
+    if (lease.ephemeral) {
+      return this.tryListRawTabsEphemeral(lease.sessionName, lease.allowedDomains, runOpts);
+    }
+    return this.tryListRawTabs(lease.profileId, join(this.profilesDir, lease.profileId), runOpts);
+  }
+
+  private async enforcePostActionDomainContainment(
+    lease: InternalLease,
+    preActionTabs: RawAgentBrowserTab[] | null,
+    runOpts?: BrowserCliRunOptions,
+  ): Promise<void> {
+    // 1. Check the leased tab's current URL after navigation/interaction
+    const urlRes = await this.runForLease(lease, ["get", "url"], runOpts).catch(() => null);
+    const currentUrl = urlRes?.stdout.trim();
+    if (currentUrl && looksLikeBrowserUrl(currentUrl)) {
+      if (!isUrlAllowedByDomains(currentUrl, lease.allowedDomains)) {
+        await this.runForLease(lease, ["open", "--", "about:blank"], runOpts).catch(() => undefined);
+        lease.url = "about:blank";
+        throw new BrowserGuardError(
+          "BROWSER_DOMAIN_BLOCKED",
+          `Navigation to "${redactBrowserUrl(currentUrl)}" blocked (outside allowedDomains [${lease.allowedDomains.join(", ")}])`,
+        );
+      }
+      lease.url = currentUrl;
+    }
+
+    // 2. Detect & close any newly opened cross-origin popup tabs outside allowedDomains
+    if (preActionTabs !== null) {
+      const knownTabKeys = new Set<string>();
+      for (const tab of preActionTabs) {
+        if (tab.targetId) knownTabKeys.add(tab.targetId);
+        if (tab.tabId) knownTabKeys.add(tab.tabId);
+      }
+      const knownLeaseLabels = new Set<string>(
+        [...this.leases.values()]
+          .filter((l) => l.sessionName === lease.sessionName)
+          .map((l) => l.label),
+      );
+
+      const postActionTabs = (await this.tryListRawTabsForLease(lease, runOpts)) ?? [];
+      for (const tab of postActionTabs) {
+        const isKnown =
+          (tab.targetId && knownTabKeys.has(tab.targetId)) ||
+          (tab.tabId && knownTabKeys.has(tab.tabId)) ||
+          (tab.label && knownLeaseLabels.has(tab.label));
+        if (isKnown) continue;
+
+        const tabUrl = (tab.url ?? "").trim();
+        if (tabUrl && tabUrl !== "about:blank" && !isUrlAllowedByDomains(tabUrl, lease.allowedDomains)) {
+          const handle = tab.targetId || tab.tabId || tab.label;
+          if (handle) {
+            await this.runForLease(lease, ["tab", "close", handle], runOpts).catch(() => undefined);
+          }
+          await this.runForLease(lease, ["tab", lease.label], runOpts).catch(() => undefined);
+          throw new BrowserGuardError(
+            "BROWSER_DOMAIN_BLOCKED",
+            `Popup tab "${redactBrowserUrl(tabUrl)}" blocked (outside allowedDomains [${lease.allowedDomains.join(", ")}])`,
+          );
+        }
+      }
+    }
+  }
+
+  private projectNetworkRequests(
+    stdout: string,
+    limit: number,
+  ): { projected: BrowserNetworkRequestSummary[]; cleared: boolean } {
+    const parsed = tryParseJson(stdout);
+    if (!parsed || typeof parsed !== "object") {
+      return { projected: [], cleared: false };
+    }
+    const envelope = parsed as {
+      data?: { requests?: unknown; cleared?: boolean };
+      requests?: unknown;
+      cleared?: boolean;
+    };
+    const data = envelope.data ?? envelope;
+    const cleared = data.cleared === true;
+    const rawList = Array.isArray(data.requests) ? (data.requests as RawNetworkRequest[]) : [];
+    const sliced = rawList.slice(-limit);
+    const projected: BrowserNetworkRequestSummary[] = [];
+
+    for (let i = 0; i < sliced.length; i++) {
+      const req = sliced[i];
+      if (!req || typeof req !== "object") continue;
+      const status =
+        typeof req.status === "number" && Number.isFinite(req.status) && req.status >= 0
+          ? Math.trunc(req.status)
+          : null;
+      const durationMs =
+        typeof req.durationMs === "number" && Number.isFinite(req.durationMs) && req.durationMs >= 0
+          ? req.durationMs
+          : null;
+      const candidate = {
+        id: String(req.requestId ?? req.id ?? `req_${i}`),
+        method: String(req.method || "GET"),
+        url: redactBrowserUrl(String(req.url ?? "")),
+        ...(status !== null ? { status } : {}),
+        ...(typeof req.resourceType === "string" ? { resourceType: req.resourceType } : {}),
+        ...(durationMs !== null ? { durationMs } : {}),
+        ...(typeof req.failed === "boolean"
+          ? { failed: req.failed }
+          : status !== null && status >= 400
+            ? { failed: true }
+            : {}),
+      };
+      projected.push(BrowserNetworkRequestSummarySchema.parse(candidate));
+    }
+
+    return { projected, cleared };
   }
 
   private async getStreamStatus(
     profileKey: string,
     profileDir: string,
   ): Promise<{ enabled?: boolean; port?: number }> {
-    const { stdout } = await this.runForProfile(profileKey, profileDir, ["stream", "status", "--json"]);
+    const { stdout } = await this.runForProfile(profileKey, profileDir, [
+      "stream",
+      "status",
+      "--json",
+    ]);
     return unwrapAgentBrowserJson<{ enabled?: boolean; port?: number }>(stdout);
-  }
-
-  private buildProfileEnv(allowedDomains?: string[]): NodeJS.ProcessEnv {
-    if (allowedDomains && allowedDomains.length > 0) {
-      return { AGENT_BROWSER_ALLOWED_DOMAINS: allowedDomains.join(",") };
-    }
-    return {};
   }
 
   private async runForProfile(
@@ -556,22 +2877,58 @@ export class BrowserBridge {
     profileDir: string,
     args: string[],
     env?: NodeJS.ProcessEnv,
+    runOpts?: BrowserCliRunOptions,
   ): Promise<{ stdout: string; stderr: string }> {
-    return this.executor.run(["--session", profileKey, "--profile", profileDir, ...args], env);
+    // STRICT: NEVER pass --allowed-domains or AGENT_BROWSER_ALLOWED_DOMAINS with --profile!
+    const sessionName = this.getSessionName(profileKey);
+    return this.executor.run(
+      ["--session", sessionName, "--profile", profileDir, ...args],
+      env,
+      runOpts,
+    );
   }
 
-  private async withProfileLock<T>(profileKey: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.profileLocks.get(profileKey) ?? Promise.resolve();
+  private async runForEphemeral(
+    sessionName: string,
+    allowedDomains: string[],
+    args: string[],
+    runOpts?: BrowserCliRunOptions,
+  ): Promise<{ stdout: string; stderr: string }> {
+    const prefix = ["--session", sessionName];
+    if (allowedDomains.length > 0) {
+      prefix.push("--allowed-domains", allowedDomains.join(","));
+    }
+    return this.executor.run([...prefix, ...args], undefined, runOpts);
+  }
+
+  private async runForLease(
+    lease: InternalLease,
+    args: string[],
+    runOpts?: BrowserCliRunOptions,
+  ): Promise<{ stdout: string; stderr: string }> {
+    if (lease.ephemeral) {
+      return this.runForEphemeral(lease.sessionName, lease.allowedDomains, args, runOpts);
+    }
+    const profileDir = join(this.profilesDir, lease.profileId);
+    return this.runForProfile(lease.profileId, profileDir, args, undefined, runOpts);
+  }
+
+  private async withProfileLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.profileLocks.get(lockKey) ?? Promise.resolve();
     let release!: () => void;
     const next = new Promise<void>((r) => {
       release = r;
     });
-    this.profileLocks.set(profileKey, prev.then(() => next));
+    const tail = prev.then(() => next);
+    this.profileLocks.set(lockKey, tail);
     await prev;
     try {
       return await fn();
     } finally {
       release();
+      if (this.profileLocks.get(lockKey) === tail) {
+        this.profileLocks.delete(lockKey);
+      }
     }
   }
 }

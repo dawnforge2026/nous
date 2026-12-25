@@ -1,27 +1,111 @@
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   ApprovalRecordSchema,
   ApprovalRequestSchema,
   assertProfilesPhysicallyIsolated,
   BinaryManifestSchema,
+  BrowserActionNameSchema,
+  BrowserActionParamsSchema,
+  BrowserCloseTabParamsSchema,
+  BrowserFocusTabParamsSchema,
+  BrowserInputEventSchema,
+  BrowserLeaseRequestSchema,
+  BrowserListProfilesParamsSchema,
+  BrowserListProfilesResultSchema,
+  BrowserListTabsParamsSchema,
+  BrowserListTabsResultSchema,
+  BrowserNavigateActionSchema,
+  BrowserNavigateParamsSchema,
+  BrowserNetworkRequestSummarySchema,
+  BrowserPauseLeaseParamsSchema,
+  BrowserProfileMetaSchema,
+  BrowserProfileMetaUpsertSchema,
+  BrowserProfileSummarySchema,
+  BrowserResumeLeaseParamsSchema,
+  BrowserSsoProbeParamsSchema,
+  BrowserSsoStatusSchema,
+  BrowserStreamAckSchema,
+  BrowserStreamClientControlSchema,
+  BrowserStreamEventRpcSchema,
+  BrowserStreamEventSchema,
+  BrowserStreamFrameSchema,
+  BrowserStreamInputRpcSchema,
+  BrowserStreamModeSchema,
+  BrowserStreamStartParamsSchema,
+  BrowserStreamStopParamsSchema,
+  BrowserStreamTabInfoSchema,
+  BrowserTabInfoSchema,
+  BrowserTabLeaseSchema,
+  BrowserTabOwnerSchema,
+  BrowserTakeoverCancelInputSchema,
+  BrowserTakeoverCompleteInputSchema,
+  BrowserTakeoverOriginSchema,
+  BrowserTakeoverRecordSchema,
+  BrowserTakeoverRequestInputSchema,
+  BrowserTakeoverStatusSchema,
   buildDefaultProfileConfig,
   CanonicalTurnEventSchema,
   classifyToolCategory,
   computeTokenQuadrant,
   CronJobSchema,
   DelegationWakePolicySchema,
+  DESKTOP_CUA_JSONRPC_ERROR_CODES,
+  DESKTOP_CUA_PASSWORD_REDACTED,
+  DesktopCuaA11yNodeSchema,
+  DesktopCuaActionNameSchema,
+  DesktopCuaActionParamsSchema,
+  DesktopCuaActionResultSchema,
+  DesktopCuaAppInfoSchema,
+  DesktopCuaAppRuleSchema,
+  DesktopCuaAppsParamsSchema,
+  DesktopCuaAppsResultSchema,
+  DesktopCuaCapabilitiesParamsSchema,
+  DesktopCuaCapabilitiesSchema,
+  DesktopCuaErrorCodeSchema,
+  DesktopCuaFocusPolicySchema,
+  DesktopCuaHelperErrorResponseSchema,
+  DesktopCuaHelperRequestSchema,
+  DesktopCuaHelperResponseSchema,
+  DesktopCuaPermissionStateSchema,
+  DesktopCuaPointSchema,
+  DesktopCuaPolicySchema,
+  DesktopCuaPreflightParamsSchema,
+  DesktopCuaPreflightResultSchema,
+  DesktopCuaProviderSchema,
+  DesktopCuaRectSchema,
+  DesktopCuaScreenshotParamsSchema,
+  DesktopCuaScreenshotResultSchema,
+  DesktopCuaSensitiveCategorySchema,
+  DesktopCuaShutdownResultSchema,
+  DesktopCuaSnapshotParamsSchema,
+  DesktopCuaSnapshotResultSchema,
+  DesktopCuaTreeDiffSchema,
+  DesktopCuaVerifiedAppIdentitySchema,
+  DesktopCuaWindowInfoSchema,
+  DesktopCuaWindowsParamsSchema,
+  DesktopCuaWindowsResultSchema,
   DraftApprovalScopeSchema,
   ensureProfilesPhysicallyIsolated,
   EphemeralDeltaEventSchema,
   InboundEnvelopeSchema,
   InvariantEntrySchema,
   McpServerConfigSchema,
+  NodeCapabilitiesSchema,
+  NodeCapabilitiesUpdateParamsSchema,
+  NodeDoctorSyncParamsSchema,
+  NodeDoctorSyncResultSchema,
   NodeHeartbeatParamsSchema,
   NodeRecordSchema,
   NodeRegisterParamsSchema,
+  normalizeDesktopCuaAppId,
+  NousProfileConfigSchema,
   ObservatoryLatencyCategorySchema,
   ObservatoryOverviewSchema,
   ObservatoryRangeSchema,
+  OutboundActionSchema,
   PlanEntryPrioritySchema,
   PlanEntrySchema,
   PlanEntryStatusSchema,
@@ -30,6 +114,10 @@ import {
   ProviderCapabilitiesSchema,
   RepoListFilesResultSchema,
   RepoReadFileResultSchema,
+  RollbackRestoreSummarySchema,
+  RollbackSessionRequestSchema,
+  RollbackSessionResponseSchema,
+  RollbackSkipReasonSchema,
   RolloverChainResponseSchema,
   RpcMethodSchemas,
   RunTurnParamsSchema,
@@ -839,6 +927,7 @@ describe("@nous/protocol schemas", () => {
       "mcp",
       "delegate",
       "browser",
+      "computer",
       "other",
     ]);
     expect(ObservatoryLatencyCategorySchema.options).toEqual([
@@ -848,6 +937,7 @@ describe("@nous/protocol schemas", () => {
       "mcp",
       "delegate",
       "browser",
+      "computer",
       "approval_wait",
       "other",
     ]);
@@ -866,8 +956,12 @@ describe("@nous/protocol schemas", () => {
     expect(classifyToolCategory("nous_bot_delegate_batch")).toBe("delegate");
     expect(classifyToolCategory("mcp__nous-hub__nous_browser_action")).toBe("browser");
     expect(classifyToolCategory("nous_browser_open")).toBe("browser");
+    expect(classifyToolCategory("nous_computer_click")).toBe("computer");
+    expect(classifyToolCategory("mcp__nous-hub__nous_computer_screenshot")).toBe("computer");
+    expect(classifyToolCategory("computer.snapshot")).toBe("computer");
     expect(classifyToolCategory("mcp__nous-hub__nous_workstream_update")).toBe("mcp");
     expect(classifyToolCategory("nous_knowledge_search")).toBe("mcp");
+    expect(classifyToolCategory("mcp__docs__computer_vision")).toBe("mcp");
     expect(classifyToolCategory("custom_metric_probe")).toBe("other");
     expect(classifyToolCategory("")).toBe("other");
 
@@ -1265,5 +1359,1559 @@ describe("@nous/protocol schemas", () => {
       offlineDismissedAt: null,
     });
     expect(nullDismissedNode.offlineDismissedAt).toBeNull();
+  });
+
+  it("v0.7.3 PR-1: validates rollback schemas, NodeCapabilities diagnostics, 23 browser actions, leases, profiles/tabs/network summaries, and RPC bindings", () => {
+    const now = Date.now();
+
+    // 1. Rollback schemas
+    expect(RollbackSkipReasonSchema.options).toEqual([
+      "no_worktree",
+      "chat_only",
+      "no_checkpoint_for_turn",
+    ]);
+    expect(() => RollbackSkipReasonSchema.parse("unknown_reason")).toThrow();
+
+    const rbReq = RollbackSessionRequestSchema.parse({
+      targetTurnIndex: 0,
+      refName: "  HEAD  ",
+      worktreePath: "  /workspace/repo  ",
+      chatOnly: true,
+      supportsNativeRollback: false,
+    });
+    expect(rbReq).toEqual({
+      targetTurnIndex: 0,
+      refName: "HEAD",
+      worktreePath: "/workspace/repo",
+      chatOnly: true,
+      supportsNativeRollback: false,
+    });
+    expect(RollbackSessionRequestSchema.parse({ targetTurnIndex: 2 }).chatOnly).toBeUndefined();
+    expect(() => RollbackSessionRequestSchema.parse({ targetTurnIndex: -1 })).toThrow();
+    expect(() => RollbackSessionRequestSchema.parse({ targetTurnIndex: 1.5 })).toThrow();
+    expect(() => RollbackSessionRequestSchema.parse({ targetTurnIndex: 1, refName: "   " })).toThrow();
+    expect(() => RollbackSessionRequestSchema.parse({ targetTurnIndex: 1, worktreePath: "" })).toThrow();
+
+    const skippedSummary = RollbackRestoreSummarySchema.parse({
+      skipped: true,
+      reason: "no_worktree",
+      restoredFiles: 0,
+    });
+    expect(skippedSummary.reason).toBe("no_worktree");
+
+    const fullRestoreSummary = RollbackRestoreSummarySchema.parse({
+      skipped: false,
+      restoredFiles: 4,
+      removedExtraFiles: ["tmp.txt"],
+      prunedCheckpoints: 2,
+    });
+    expect(fullRestoreSummary.prunedCheckpoints).toBe(2);
+    expect(() => RollbackRestoreSummarySchema.parse({ restoredFiles: -1 })).toThrow();
+    expect(() => RollbackRestoreSummarySchema.parse({ prunedCheckpoints: -1 })).toThrow();
+
+    const rbRes = RollbackSessionResponseSchema.parse({
+      ok: true,
+      restored: skippedSummary,
+      rollback: {
+        id: "sess_rb_1",
+        botId: "bot_1",
+        nodeId: "node_1",
+        parentSessionId: null,
+        rootSessionId: "sess_rb_1",
+        delegationDepth: 0,
+        entityKey: null,
+        title: "Chat-only rollback",
+        source: "web",
+        projectId: null,
+        workstreamId: null,
+        stageTag: null,
+        contextMode: "standard",
+        worktreeId: null,
+        worktreePath: null,
+        branchName: null,
+        provider: "codex-acp",
+        model: "gpt-5.4",
+        effort: "medium",
+        contextWindowTokens: 200_000,
+        lastTurnInputTokens: 0,
+        nativeSessionRef: null,
+        generation: 2,
+        status: "idle",
+        turnCount: 0,
+        stepCount: 0,
+        totalInputTokens: 0,
+        totalCachedTokens: 0,
+        totalOutputTokens: 0,
+        continuityBrief: null,
+        archived: false,
+        pinned: false,
+        firstUserPreview: null,
+        lastMessagePreview: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    expect(rbRes.ok).toBe(true);
+    expect(rbRes.rollback.generation).toBe(2);
+
+    // 2. NodeCapabilities diagnostic fields (backward compatible)
+    const legacyCaps = NodeCapabilitiesSchema.parse({});
+    expect(legacyCaps.chromiumAvailable).toBeUndefined();
+    expect(legacyCaps.agentBrowserVersion).toBeUndefined();
+
+    const richCaps = NodeCapabilitiesSchema.parse({
+      agentBrowser: true,
+      chromiumAvailable: true,
+      agentBrowserVersion: "0.45.1",
+    });
+    expect(richCaps.chromiumAvailable).toBe(true);
+    expect(richCaps.agentBrowserVersion).toBe("0.45.1");
+
+    // 3. All 23 BrowserActionNameSchema actions & typed BrowserActionParamsSchema fields
+    expect(BrowserActionNameSchema.options).toHaveLength(23);
+    expect(BrowserActionNameSchema.options).toEqual([
+      "open",
+      "back",
+      "forward",
+      "reload",
+      "get_url",
+      "snapshot",
+      "get_text",
+      "screenshot",
+      "errors",
+      "console",
+      "network",
+      "click",
+      "dblclick",
+      "hover",
+      "fill",
+      "insert_text",
+      "press",
+      "select",
+      "scroll",
+      "upload",
+      "wait",
+      "frame",
+      "dialog",
+    ]);
+
+    for (const action of BrowserActionNameSchema.options) {
+      const minimal = BrowserActionParamsSchema.parse({ leaseId: "lease_1", action });
+      expect(minimal.observe).toBe(true);
+      expect(minimal.delta).toBe(false);
+    }
+
+    const scrollParams = BrowserActionParamsSchema.parse({
+      leaseId: "lease_1",
+      action: "scroll",
+      direction: "down",
+      amount: 600,
+      selector: "div.feed",
+    });
+    expect(scrollParams.amount).toBe(600);
+    expect(() =>
+      BrowserActionParamsSchema.parse({ leaseId: "lease_1", action: "scroll", amount: 0 }),
+    ).toThrow();
+    expect(() =>
+      BrowserActionParamsSchema.parse({ leaseId: "lease_1", action: "scroll", amount: 20_001 }),
+    ).toThrow();
+
+    const selectParams = BrowserActionParamsSchema.parse({
+      leaseId: "lease_1",
+      action: "select",
+      target: "#country",
+      value: "Japan",
+      by: "label",
+    });
+    expect(selectParams.by).toBe("label");
+
+    const uploadParams = BrowserActionParamsSchema.parse({
+      leaseId: "lease_1",
+      action: "upload",
+      target: "#file-input",
+      files: ["/workspace/report.pdf"],
+    });
+    expect(uploadParams.files).toEqual(["/workspace/report.pdf"]);
+    expect(() =>
+      BrowserActionParamsSchema.parse({ leaseId: "lease_1", action: "upload", files: [] }),
+    ).toThrow();
+    expect(() =>
+      BrowserActionParamsSchema.parse({ leaseId: "lease_1", action: "upload", files: [""] }),
+    ).toThrow();
+    expect(() =>
+      BrowserActionParamsSchema.parse({
+        leaseId: "lease_1",
+        action: "upload",
+        files: Array.from({ length: 11 }, (_, i) => `/workspace/f${i}.txt`),
+      }),
+    ).toThrow();
+
+    const waitParams = BrowserActionParamsSchema.parse({
+      leaseId: "lease_1",
+      action: "wait",
+      waitMode: "selector",
+      target: "#ready",
+      waitState: "visible",
+      timeoutMs: 15_000,
+    });
+    expect(waitParams.timeoutMs).toBe(15_000);
+    expect(
+      BrowserActionParamsSchema.parse({
+        leaseId: "lease_1",
+        action: "wait",
+        waitMode: "load",
+        loadState: "networkidle",
+      }).loadState,
+    ).toBe("networkidle");
+    // Arbitrary JS waitMode ("fn") is strictly disallowed in protocol
+    expect(() =>
+      BrowserActionParamsSchema.parse({ leaseId: "lease_1", action: "wait", waitMode: "fn" }),
+    ).toThrow();
+    expect(() =>
+      BrowserActionParamsSchema.parse({ leaseId: "lease_1", action: "wait", timeoutMs: 0 }),
+    ).toThrow();
+    expect(() =>
+      BrowserActionParamsSchema.parse({ leaseId: "lease_1", action: "wait", timeoutMs: 30_001 }),
+    ).toThrow();
+
+    const netParams = BrowserActionParamsSchema.parse({
+      leaseId: "lease_1",
+      action: "network",
+      filter: "/api/",
+      limit: 50,
+      clear: false,
+    });
+    expect(netParams.limit).toBe(50);
+    expect(() =>
+      BrowserActionParamsSchema.parse({ leaseId: "lease_1", action: "network", limit: 51 }),
+    ).toThrow();
+
+    const shotParams = BrowserActionParamsSchema.parse({
+      leaseId: "lease_1",
+      action: "screenshot",
+      fullPage: true,
+      annotate: true,
+    });
+    expect(shotParams.fullPage).toBe(true);
+    expect(shotParams.annotate).toBe(true);
+
+    const dialogParams = BrowserActionParamsSchema.parse({
+      leaseId: "lease_1",
+      action: "dialog",
+      dialogAction: "accept",
+      value: "confirmed",
+    });
+    expect(dialogParams.dialogAction).toBe("accept");
+
+    // 4. Lease request ephemeral flag + TabLease extensions
+    expect(
+      BrowserLeaseRequestSchema.parse({ profileId: "default", sessionId: "sess_1" }).ephemeral,
+    ).toBeUndefined();
+    expect(
+      BrowserLeaseRequestSchema.parse({
+        profileId: "default",
+        sessionId: "sess_1",
+        allowedDomains: ["example.com"],
+        ephemeral: true,
+      }).ephemeral,
+    ).toBe(true);
+
+    expect(BrowserTabOwnerSchema.options).toEqual(["bot", "human", "unmanaged"]);
+    const lease = BrowserTabLeaseSchema.parse({
+      leaseId: "lease_1",
+      profileId: "work-sso",
+      sessionId: "sess_1",
+      tabIndex: 0,
+      url: "https://example.com",
+      createdAt: now,
+      targetId: "4C75D3652EFA123E456DD42250474585",
+      lastUsedAt: now,
+      owner: "bot",
+    });
+    expect(lease.targetId).toBe("4C75D3652EFA123E456DD42250474585");
+    expect(lease.owner).toBe("bot");
+    expect(() => BrowserTabLeaseSchema.parse({ ...lease, owner: "admin" })).toThrow();
+
+    // 5. Network summary strips sensitive headers/body fields on parse
+    const netSummary = BrowserNetworkRequestSummarySchema.parse({
+      id: "22728.2",
+      method: "GET",
+      url: "https://example.com/api/data",
+      status: 200,
+      resourceType: "Fetch",
+      durationMs: 42,
+      failed: false,
+      headers: { Cookie: "secret=1", Authorization: "Bearer secret" },
+      responseHeaders: { "Set-Cookie": "sid=xyz" },
+      postData: "password=123",
+    });
+    expect(netSummary).toEqual({
+      id: "22728.2",
+      method: "GET",
+      url: "https://example.com/api/data",
+      status: 200,
+      resourceType: "Fetch",
+      durationMs: 42,
+      failed: false,
+    });
+    expect("headers" in netSummary).toBe(false);
+    expect("responseHeaders" in netSummary).toBe(false);
+    expect("postData" in netSummary).toBe(false);
+
+    // 6. Browser profile & tab listing schemas + RPC registration
+    expect(BrowserListProfilesParamsSchema.parse({})).toEqual({ includeSize: false });
+    expect(RpcMethodSchemas["browser.list_profiles"].parse({ includeSize: true })).toEqual({
+      includeSize: true,
+    });
+
+    const profileSummary = BrowserProfileSummarySchema.parse({
+      profileId: "work-sso",
+      activeLeaseCount: 1,
+      streamActive: false,
+      daemonRunning: true,
+      sizeBytes: null,
+      lastUsedAt: now,
+      lastSsoHealth: {
+        profileId: "work-sso",
+        status: "healthy",
+        currentUrl: "https://portal.example.com",
+        checkedAt: now,
+      },
+      leases: [lease],
+    });
+    const profilesRes = BrowserListProfilesResultSchema.parse({ profiles: [profileSummary] });
+    expect(profilesRes.profiles).toHaveLength(1);
+
+    expect(BrowserListTabsParamsSchema.parse({ profileId: "work-sso" })).toEqual({
+      profileId: "work-sso",
+    });
+    expect(RpcMethodSchemas["browser.list_tabs"].parse({ profileId: "work-sso" })).toEqual({
+      profileId: "work-sso",
+    });
+
+    const tabInfo = BrowserTabInfoSchema.parse({
+      tabId: "t2",
+      targetId: "4C75D3652EFA123E456DD42250474585",
+      label: "lease_1_abc",
+      title: "Portal",
+      url: "https://portal.example.com",
+      active: true,
+      leaseId: "lease_1",
+      sessionId: "sess_1",
+      owner: "bot",
+    });
+    const tabsRes = BrowserListTabsResultSchema.parse({
+      profileId: "work-sso",
+      daemonRunning: true,
+      tabs: [tabInfo],
+    });
+    expect(tabsRes.tabs[0]?.owner).toBe("bot");
+
+    // 7. NodeRegisterParamsSchema.activeBrowserLeases default & populated
+    const regDefault = NodeRegisterParamsSchema.parse({
+      nodeId: "node-1",
+      name: "Workstation",
+      platform: "linux",
+      arch: "x64",
+      capabilities: { agentBrowser: true, chromiumAvailable: true, agentBrowserVersion: "0.45.1" },
+      challengeSignature: "sig",
+    });
+    expect(regDefault.activeBrowserLeases).toEqual([]);
+
+    const regWithLeases = NodeRegisterParamsSchema.parse({
+      nodeId: "node-1",
+      name: "Workstation",
+      platform: "linux",
+      arch: "x64",
+      capabilities: { agentBrowser: true, chromiumAvailable: true, agentBrowserVersion: "0.45.1" },
+      activeBrowserLeases: [lease],
+      challengeSignature: "sig",
+    });
+    expect(regWithLeases.activeBrowserLeases).toHaveLength(1);
+    expect(regWithLeases.activeBrowserLeases[0]?.leaseId).toBe("lease_1");
+  });
+
+  it("v0.7.3 PR-2: validates browser takeover records, inputs, profile metadata, and SSO probe leaseId", () => {
+    const now = Date.now();
+
+    expect(BrowserTakeoverStatusSchema.options).toEqual([
+      "waiting_human",
+      "in_progress",
+      "completed",
+      "cancelled",
+      "expired",
+      "superseded",
+    ]);
+    expect(() => BrowserTakeoverStatusSchema.parse("pending")).toThrow();
+
+    expect(BrowserTakeoverOriginSchema.options).toEqual(["bot_request", "human_interrupt"]);
+    expect(() => BrowserTakeoverOriginSchema.parse("system")).toThrow();
+
+    expect(BrowserSsoStatusSchema.options).toEqual(["healthy", "expired", "error"]);
+
+    // Minimal takeover record with nullable SQLite fields
+    const minimalTakeover = BrowserTakeoverRecordSchema.parse({
+      id: "tk_01",
+      sessionId: "sess_1",
+      botId: null,
+      nodeId: "node-1",
+      profileId: "work-sso",
+      leaseId: null,
+      tabLabel: null,
+      origin: "bot_request",
+      status: "waiting_human",
+      reason: "Please complete SSO 2FA verification",
+      hintUrl: null,
+      checkUrl: null,
+      loginUrlPattern: null,
+      screenshotArtifactId: null,
+      requestedGeneration: 2,
+      turnIndex: null,
+      resolvedBy: null,
+      resolutionNote: null,
+      resolvedUrl: null,
+      ssoStatus: null,
+      resumeDispatchedAt: null,
+      createdAt: now,
+      updatedAt: now,
+      expiresAt: null,
+    });
+    expect(minimalTakeover.status).toBe("waiting_human");
+    expect(minimalTakeover.requestedGeneration).toBe(2);
+
+    // Full takeover record
+    const fullTakeover = BrowserTakeoverRecordSchema.parse({
+      id: "tk_02",
+      sessionId: "sess_1",
+      botId: "bot_1",
+      nodeId: "node-1",
+      profileId: "work-sso",
+      leaseId: "lease_1",
+      tabLabel: "lease_0_abc123",
+      origin: "human_interrupt",
+      status: "completed",
+      reason: "Human paused bot to solve captcha",
+      hintUrl: "https://portal.example.com/login",
+      checkUrl: "https://portal.example.com/dashboard",
+      loginUrlPattern: "/login",
+      screenshotArtifactId: "art_shot_1",
+      requestedGeneration: 3,
+      turnIndex: 4,
+      resolvedBy: "owner",
+      resolutionNote: "Logged in with WebAuthn",
+      resolvedUrl: "https://portal.example.com/dashboard",
+      ssoStatus: "healthy",
+      resumeDispatchedAt: now + 5_000,
+      createdAt: now,
+      updatedAt: now + 5_000,
+      expiresAt: now + 1_800_000,
+    });
+    expect(fullTakeover.ssoStatus).toBe("healthy");
+    expect(fullTakeover.turnIndex).toBe(4);
+    expect(() =>
+      BrowserTakeoverRecordSchema.parse({ ...fullTakeover, requestedGeneration: 0 }),
+    ).toThrow();
+    expect(() =>
+      BrowserTakeoverRecordSchema.parse({ ...fullTakeover, turnIndex: -1 }),
+    ).toThrow();
+
+    // Request / Complete / Cancel inputs
+    const reqInput = BrowserTakeoverRequestInputSchema.parse({
+      nodeId: "node-1",
+      profileId: "work-sso",
+      leaseId: "lease_1",
+      reason: "  Need QR scan for corporate SSO  ",
+      hintUrl: "https://sso.example.com/qr",
+      checkUrl: "https://app.example.com/home",
+      loginUrlPattern: "sso.example.com",
+      origin: "bot_request",
+    });
+    expect(reqInput.reason).toBe("Need QR scan for corporate SSO");
+    expect(() =>
+      BrowserTakeoverRequestInputSchema.parse({ profileId: "work-sso", reason: "   " }),
+    ).toThrow();
+    expect(() =>
+      BrowserTakeoverRequestInputSchema.parse({
+        profileId: "work-sso",
+        reason: "Login",
+        hintUrl: "not-a-url",
+      }),
+    ).toThrow();
+
+    const completeInput = BrowserTakeoverCompleteInputSchema.parse({
+      runSsoProbe: true,
+      checkUrl: "https://app.example.com/home",
+      loginUrlPattern: "/login",
+      note: "Verified dashboard loaded",
+    });
+    expect(completeInput.runSsoProbe).toBe(true);
+    expect(BrowserTakeoverCompleteInputSchema.parse({})).toEqual({});
+
+    expect(BrowserTakeoverCancelInputSchema.parse({ reason: "User aborted" }).reason).toBe(
+      "User aborted",
+    );
+    expect(BrowserTakeoverCancelInputSchema.parse({})).toEqual({});
+
+    // BrowserProfileMeta & Upsert + BrowserProfileSummary.meta + BrowserSsoProbeParams.leaseId
+    const meta = BrowserProfileMetaSchema.parse({
+      nodeId: "node-1",
+      profileId: "work-sso",
+      checkUrl: "https://portal.example.com/home",
+      loginUrlPattern: "/login",
+      lastSsoStatus: "healthy",
+      lastSsoUrl: "https://portal.example.com/home?token=[REDACTED]",
+      lastSsoDetail: null,
+      lastCheckedAt: now,
+      updatedAt: now,
+    });
+    expect(meta.lastSsoStatus).toBe("healthy");
+
+    const upsert = BrowserProfileMetaUpsertSchema.parse({
+      checkUrl: "https://portal.example.com/home",
+      loginUrlPattern: "/login",
+      lastSsoStatus: "expired",
+      lastCheckedAt: now,
+    });
+    expect(upsert.lastSsoStatus).toBe("expired");
+    expect(BrowserProfileMetaUpsertSchema.parse({ checkUrl: null }).checkUrl).toBeNull();
+    expect(() =>
+      BrowserProfileMetaUpsertSchema.parse({ checkUrl: "invalid-url" }),
+    ).toThrow();
+
+    const summaryWithMeta = BrowserProfileSummarySchema.parse({
+      profileId: "work-sso",
+      activeLeaseCount: 1,
+      streamActive: true,
+      meta,
+      leases: [
+        {
+          leaseId: "lease_1",
+          profileId: "work-sso",
+          sessionId: "sess_1",
+          tabIndex: 0,
+          createdAt: now,
+          paused: true,
+          takeoverId: "tk_01",
+        },
+      ],
+    });
+    expect(summaryWithMeta.meta?.profileId).toBe("work-sso");
+    expect(summaryWithMeta.leases?.[0]?.paused).toBe(true);
+    expect(summaryWithMeta.leases?.[0]?.takeoverId).toBe("tk_01");
+
+    const ssoProbeInPlace = BrowserSsoProbeParamsSchema.parse({
+      profileId: "work-sso",
+      checkUrl: "https://portal.example.com/home",
+      leaseId: "lease_1",
+    });
+    expect(ssoProbeInPlace.leaseId).toBe("lease_1");
+    expect(ssoProbeInPlace.loginUrlPattern).toBe("login");
+  });
+
+  it("v0.7.3 PR-2: validates BrowserStreamEventSchema, BrowserInputEventSchema extensions, BrowserStreamClientControlSchema, and viewerId RPCs", () => {
+    const now = Date.now();
+
+    expect(BrowserStreamModeSchema.options).toEqual(["spectate", "interactive"]);
+
+    // 1. Frame (backward-compat & extended with viewerId + captureTimestampMs + agent-browser metadata)
+    const legacyFrame = BrowserStreamFrameSchema.parse({
+      type: "frame",
+      profileId: "work-sso",
+      seq: 1,
+      data: "/9j/4AAQ",
+      metadata: { deviceWidth: 1280, deviceHeight: 720 },
+    });
+    expect(legacyFrame.mimeType).toBe("image/jpeg");
+    expect(legacyFrame.viewerId).toBeUndefined();
+
+    const extendedFrame = BrowserStreamEventSchema.parse({
+      type: "frame",
+      profileId: "work-sso",
+      viewerId: "viewer_1",
+      seq: 42,
+      data: "/9j/4AAQ",
+      captureTimestampMs: now,
+      metadata: {
+        deviceWidth: 1280,
+        deviceHeight: 633,
+        offsetTop: 0,
+        pageScaleFactor: 1,
+        scrollOffsetX: 0,
+        scrollOffsetY: 120,
+        timestampMs: now,
+        captureTimestampMs: now,
+      },
+    });
+    expect(extendedFrame.type).toBe("frame");
+    if (extendedFrame.type === "frame") {
+      expect(extendedFrame.viewerId).toBe("viewer_1");
+      expect(extendedFrame.captureTimestampMs).toBe(now);
+      expect(extendedFrame.metadata.scrollOffsetY).toBe(120);
+    }
+
+    // 2. All other BrowserStreamEventSchema variants aligned with agent-browser@0.45.1 probe
+    expect(
+      BrowserStreamEventSchema.parse({ type: "frame_clear", profileId: "work-sso", viewerId: "v1" })
+        .type,
+    ).toBe("frame_clear");
+
+    const statusEvt = BrowserStreamEventSchema.parse({
+      type: "status",
+      profileId: "work-sso",
+      viewerId: "v1",
+      connected: true,
+      screencasting: true,
+      recording: false,
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      engine: "chrome",
+      mode: "interactive",
+      interactiveLockedByOther: false,
+      pausedBotCount: 1,
+    });
+    expect(statusEvt.type).toBe("status");
+
+    const streamTab = BrowserStreamTabInfoSchema.parse({
+      tabId: "t1",
+      targetId: "8E63DB89FE25554B9BC1C3F2DDC102E4",
+      label: "lease_0_abc123",
+      title: "Portal Login",
+      url: "https://portal.example.com/login",
+      active: true,
+      leaseId: "lease_1",
+      sessionId: "sess_1",
+      owner: "bot",
+      paused: true,
+    });
+    const tabsEvt = BrowserStreamEventSchema.parse({
+      type: "tabs",
+      profileId: "work-sso",
+      viewerId: "v1",
+      tabs: [streamTab, { tabId: "t2", url: "about:blank", active: false }],
+      timestamp: now,
+    });
+    expect(tabsEvt.type).toBe("tabs");
+    if (tabsEvt.type === "tabs") {
+      expect(tabsEvt.tabs).toHaveLength(2);
+      expect(tabsEvt.tabs[0]?.paused).toBe(true);
+      expect(tabsEvt.tabs[1]?.owner).toBeUndefined();
+    }
+
+    expect(
+      BrowserStreamEventSchema.parse({
+        type: "url",
+        profileId: "work-sso",
+        url: "https://portal.example.com/home#done",
+        timestamp: now,
+      }).type,
+    ).toBe("url");
+
+    expect(
+      BrowserStreamEventSchema.parse({
+        type: "pointer",
+        x: 420,
+        y: 180,
+        action: "click",
+        label: "Bot click",
+        timestamp: now,
+      }).type,
+    ).toBe("pointer");
+
+    const readyEvt = BrowserStreamEventSchema.parse({
+      type: "stream_ready",
+      profileId: "work-sso",
+      viewerId: "v1",
+      streamPort: 42409,
+      mode: "spectate",
+      nodePlatform: "darwin",
+      pausedBotCount: 0,
+    });
+    expect(readyEvt.type).toBe("stream_ready");
+
+    expect(
+      BrowserStreamEventSchema.parse({
+        type: "stream_closed",
+        profileId: "work-sso",
+        viewerId: "v1",
+        reason: "profile_closed",
+      }).type,
+    ).toBe("stream_closed");
+
+    const errEvt = BrowserStreamEventSchema.parse({
+      type: "error",
+      code: "READ_ONLY_SPECTATE",
+      message: "Switch to interactive mode to send input",
+    });
+    expect(errEvt.type).toBe("error");
+
+    // 3. BrowserInputEventSchema backward compat + modifiers/buttons/commands/windowsVirtualKeyCode/touch
+    const mouseEvt = BrowserInputEventSchema.parse({
+      type: "input_mouse",
+      eventType: "mousePressed",
+      x: 488,
+      y: 124,
+      button: "left",
+      buttons: 1,
+      clickCount: 1,
+      modifiers: 8,
+    });
+    expect(mouseEvt.type).toBe("input_mouse");
+    if (mouseEvt.type === "input_mouse") {
+      expect(mouseEvt.modifiers).toBe(8);
+      expect(mouseEvt.buttons).toBe(1);
+    }
+
+    const kbCmdEvt = BrowserInputEventSchema.parse({
+      type: "input_keyboard",
+      eventType: "keyDown",
+      key: "a",
+      code: "KeyA",
+      windowsVirtualKeyCode: 65,
+      modifiers: 2,
+      commands: ["selectAll"],
+    });
+    expect(kbCmdEvt.type).toBe("input_keyboard");
+    if (kbCmdEvt.type === "input_keyboard") {
+      expect(kbCmdEvt.commands).toEqual(["selectAll"]);
+      expect(kbCmdEvt.windowsVirtualKeyCode).toBe(65);
+    }
+
+    const kbCharEvt = BrowserInputEventSchema.parse({
+      type: "input_keyboard",
+      eventType: "char",
+      text: "你好",
+    });
+    expect(kbCharEvt.type).toBe("input_keyboard");
+
+    const touchEvt = BrowserInputEventSchema.parse({
+      type: "input_touch",
+      eventType: "touchStart",
+      touchPoints: [{ x: 100, y: 200 }],
+      modifiers: 0,
+    });
+    expect(touchEvt.type).toBe("input_touch");
+
+    const insertEvt = BrowserInputEventSchema.parse({
+      type: "insert_text",
+      text: "秘密CJK密码テスト🚀",
+    });
+    expect(insertEvt.type).toBe("insert_text");
+
+    // 4. BrowserStreamClientControlSchema (ack + set_mode + input events)
+    expect(BrowserStreamClientControlSchema.parse({ type: "ack", seq: 9 })).toEqual({
+      type: "ack",
+      seq: 9,
+    });
+    expect(
+      BrowserStreamClientControlSchema.parse({
+        type: "set_mode",
+        mode: "interactive",
+        leaseId: "lease_1",
+        takeoverId: "tk_01",
+      }),
+    ).toEqual({
+      type: "set_mode",
+      mode: "interactive",
+      leaseId: "lease_1",
+      takeoverId: "tk_01",
+    });
+    expect(BrowserStreamClientControlSchema.parse(kbCmdEvt)).toEqual(kbCmdEvt);
+    expect(BrowserStreamClientControlSchema.parse(insertEvt)).toEqual(insertEvt);
+    expect(() => BrowserStreamClientControlSchema.parse({ type: "unknown_cmd" })).toThrow();
+
+    // 5. Optional viewerId on stream RPCs (backward-compatible + multi-viewer)
+    expect(BrowserStreamStartParamsSchema.parse({ profileId: "work-sso" })).toEqual({
+      profileId: "work-sso",
+      maxFps: 15,
+    });
+    expect(
+      BrowserStreamStartParamsSchema.parse({
+        profileId: "work-sso",
+        viewerId: "viewer_1",
+        maxFps: 10,
+      }),
+    ).toEqual({ profileId: "work-sso", viewerId: "viewer_1", maxFps: 10 });
+
+    expect(BrowserStreamStopParamsSchema.parse({ profileId: "work-sso" }).viewerId).toBeUndefined();
+    expect(
+      BrowserStreamStopParamsSchema.parse({ profileId: "work-sso", viewerId: "viewer_1" }).viewerId,
+    ).toBe("viewer_1");
+
+    expect(
+      BrowserStreamAckSchema.parse({ profileId: "work-sso", viewerId: "viewer_1", seq: 12 }),
+    ).toEqual({ profileId: "work-sso", viewerId: "viewer_1", seq: 12 });
+
+    expect(
+      BrowserStreamInputRpcSchema.parse({
+        profileId: "work-sso",
+        viewerId: "viewer_1",
+        event: mouseEvt,
+      }).viewerId,
+    ).toBe("viewer_1");
+
+    const streamEventRpc = BrowserStreamEventRpcSchema.parse({
+      profileId: "work-sso",
+      viewerId: "viewer_1",
+      event: tabsEvt,
+    });
+    expect(streamEventRpc.event.type).toBe("tabs");
+    expect(RpcMethodSchemas["browser.stream_event"].parse(streamEventRpc).viewerId).toBe("viewer_1");
+  });
+
+  it("v0.7.3 PR-2: validates lease pause/resume, tab focus/close, navigate, online doctor sync, capabilities update, and OutboundAction.url", () => {
+    const now = Date.now();
+
+    // 1. Lease pause/resume & tab focus/close & navigate RPCs
+    expect(
+      RpcMethodSchemas["browser.pause_lease"].parse({ leaseId: "lease_1", takeoverId: "tk_01" }),
+    ).toEqual({ leaseId: "lease_1", takeoverId: "tk_01" });
+    expect(BrowserPauseLeaseParamsSchema.parse({ leaseId: "lease_1" })).toEqual({
+      leaseId: "lease_1",
+    });
+
+    expect(
+      RpcMethodSchemas["browser.resume_lease"].parse({ leaseId: "lease_1", takeoverId: "tk_01" }),
+    ).toEqual({ leaseId: "lease_1", takeoverId: "tk_01" });
+    expect(BrowserResumeLeaseParamsSchema.parse({ leaseId: "lease_1" })).toEqual({
+      leaseId: "lease_1",
+    });
+
+    expect(
+      RpcMethodSchemas["browser.focus_tab"].parse({ profileId: "work-sso", target: "t2" }),
+    ).toEqual({ profileId: "work-sso", target: "t2" });
+    expect(
+      BrowserFocusTabParamsSchema.parse({ profileId: "work-sso", target: "lease_0_abc" }).target,
+    ).toBe("lease_0_abc");
+
+    expect(
+      RpcMethodSchemas["browser.close_tab"].parse({ profileId: "work-sso", target: "t2" }),
+    ).toEqual({ profileId: "work-sso", target: "t2" });
+    expect(
+      BrowserCloseTabParamsSchema.parse({ profileId: "work-sso", target: "t2" }).target,
+    ).toBe("t2");
+
+    expect(BrowserNavigateActionSchema.options).toEqual(["open", "back", "forward", "reload"]);
+    expect(
+      RpcMethodSchemas["browser.navigate"].parse({
+        profileId: "work-sso",
+        leaseId: "lease_1",
+        action: "open",
+        url: "https://portal.example.com",
+      }).url,
+    ).toBe("https://portal.example.com");
+    expect(
+      BrowserNavigateParamsSchema.parse({ profileId: "work-sso", action: "reload" }).action,
+    ).toBe("reload");
+    expect(
+      BrowserNavigateParamsSchema.parse({ profileId: "work-sso", action: "back" }).action,
+    ).toBe("back");
+    // `open` requires `url`
+    expect(() =>
+      BrowserNavigateParamsSchema.parse({ profileId: "work-sso", action: "open" }),
+    ).toThrow();
+    expect(() =>
+      BrowserNavigateParamsSchema.parse({
+        profileId: "work-sso",
+        action: "open",
+        url: "not-a-url",
+      }),
+    ).toThrow();
+
+    // 2. Online node.doctor_sync & node.capabilities_update
+    expect(NodeDoctorSyncParamsSchema.parse({})).toEqual({ scope: "browser", dryRun: false });
+    expect(
+      RpcMethodSchemas["node.doctor_sync"].parse({ scope: "all", dryRun: true }),
+    ).toEqual({ scope: "all", dryRun: true });
+    expect(() => NodeDoctorSyncParamsSchema.parse({ scope: "invalid" })).toThrow();
+
+    const syncResult = NodeDoctorSyncResultSchema.parse({
+      scope: "browser",
+      platform: "linux",
+      arch: "x64",
+      targetKey: "linux-x86_64",
+      dryRun: false,
+      actions: [
+        {
+          name: "agent-browser",
+          kind: "npm_package",
+          version: "0.45.1",
+          status: "installed",
+          installedPath: "/home/user/.nous/tools/node_modules/.bin/agent-browser",
+        },
+      ],
+      allSynced: true,
+      doctor: {
+        platform: "linux",
+        arch: "x64",
+        nodeVersion: "v22.14.0",
+        osSandbox: "none",
+        checks: [
+          {
+            name: "agent-browser",
+            status: "ok",
+            expectedVersion: "0.45.1",
+            detectedVersion: "agent-browser 0.45.1",
+            path: "/home/user/.nous/tools/node_modules/.bin/agent-browser",
+          },
+          { name: "chrome", status: "ok", path: "/usr/bin/google-chrome" },
+        ],
+        capabilities: {
+          acpProviders: ["codex-acp"],
+          herdrCore: true,
+          agentBrowser: true,
+          chromiumAvailable: true,
+          agentBrowserVersion: "0.45.1",
+          osSandbox: "none",
+          cow: "none",
+        },
+        healthy: true,
+      },
+      durationMs: 2450,
+    });
+    expect(syncResult.allSynced).toBe(true);
+    expect(syncResult.doctor.capabilities.agentBrowserVersion).toBe("0.45.1");
+
+    const capUpdate = RpcMethodSchemas["node.capabilities_update"].parse({
+      capabilities: {
+        acpProviders: ["codex-acp"],
+        herdrCore: true,
+        agentBrowser: true,
+        chromiumAvailable: true,
+        agentBrowserVersion: "0.45.1",
+      },
+      timestamp: now,
+    });
+    expect(capUpdate.capabilities.agentBrowser).toBe(true);
+    expect(
+      NodeCapabilitiesUpdateParamsSchema.parse({
+        nodeId: "node-1",
+        capabilities: { agentBrowser: true },
+      }).capabilities.agentBrowser,
+    ).toBe(true);
+
+    // 3. OutboundActionSchema optional url + default {} payload (100% backward compat)
+    const legacyAction = OutboundActionSchema.parse({
+      id: "approve_once",
+      label: "Approve Once",
+      style: "primary",
+      payload: { approvalId: "appr_1", decision: "allow_once" },
+    });
+    expect(legacyAction.payload).toEqual({ approvalId: "appr_1", decision: "allow_once" });
+    expect(legacyAction.url).toBeUndefined();
+
+    const urlAction = OutboundActionSchema.parse({
+      id: "open_takeover",
+      label: "立即接管登录",
+      style: "primary",
+      url: "https://nous.example.com/#/browser?node=node-1&profile=work-sso&takeover=tk_01",
+    });
+    expect(urlAction.payload).toEqual({});
+    expect(urlAction.url).toBe(
+      "https://nous.example.com/#/browser?node=node-1&profile=work-sso&takeover=tk_01",
+    );
+    expect(() =>
+      OutboundActionSchema.parse({
+        id: "bad_url",
+        label: "Bad",
+        url: "not-a-valid-url",
+      }),
+    ).toThrow();
+  });
+
+  it("Part D Wave 1: validates all desktop-cua schemas, defaults, bounds, RPC methods, NodeCapabilities, and zero node:* imports", () => {
+    // 0. Pure Zod Layer 0 invariant: desktop-cua.ts must contain zero `node:*` imports
+    const currentDir = dirname(fileURLToPath(import.meta.url));
+    const desktopCuaSrc = readFileSync(resolve(currentDir, "desktop-cua.ts"), "utf8");
+    expect(desktopCuaSrc).not.toMatch(/from\s+["']node:/);
+
+    // 1. Core enums & error code table
+    expect(DesktopCuaProviderSchema.options).toEqual([
+      "macos-ax",
+      "windows-uia",
+      "linux-atspi",
+      "none",
+    ]);
+    expect(DesktopCuaPermissionStateSchema.options).toEqual(["granted", "denied", "unknown"]);
+    expect(DesktopCuaFocusPolicySchema.options).toEqual(["background_only", "allow_focus"]);
+    expect(DesktopCuaSensitiveCategorySchema.options).toEqual([
+      "password_manager",
+      "security_agent",
+      "terminal",
+      "browser",
+      "im_mail",
+      "system_settings",
+      "none",
+    ]);
+    expect(DesktopCuaActionNameSchema.options).toEqual([
+      "click",
+      "double_click",
+      "right_click",
+      "set_value",
+      "type_text",
+      "press_key",
+      "scroll",
+      "focus",
+      "move_resize",
+      "launch_app",
+    ]);
+    expect(DesktopCuaErrorCodeSchema.options).toHaveLength(20);
+    for (const code of DesktopCuaErrorCodeSchema.options) {
+      const rpcNum = DESKTOP_CUA_JSONRPC_ERROR_CODES[code];
+      expect(rpcNum).toBeLessThanOrEqual(-32000);
+      expect(rpcNum).toBeGreaterThanOrEqual(-32099);
+    }
+
+    // 2. Policy defaults (enabled=false by default) and range bounds
+    const defaultPolicy = DesktopCuaPolicySchema.parse({});
+    expect(defaultPolicy).toEqual({
+      enabled: false,
+      mode: "allowlist_only",
+      allowlistApps: [],
+      denylistApps: [],
+      allowUnlistedApps: false,
+      allowInsecureTransport: false,
+      screenshotTtlMs: 900_000,
+      maxScreenshotWidth: 1280,
+      defaultFocusPolicy: "background_only",
+    });
+    expect(() => DesktopCuaPolicySchema.parse({ screenshotTtlMs: 59_999 })).toThrow();
+    expect(() => DesktopCuaPolicySchema.parse({ screenshotTtlMs: 86_400_001 })).toThrow();
+    expect(() => DesktopCuaPolicySchema.parse({ maxScreenshotWidth: 319 })).toThrow();
+    expect(() => DesktopCuaPolicySchema.parse({ maxScreenshotWidth: 1921 })).toThrow();
+    expect(() => DesktopCuaAppRuleSchema.parse({ appId: "   " })).toThrow();
+    expect(DesktopCuaAppRuleSchema.parse({ appId: "  com.example.app  " })).toEqual({
+      appId: "com.example.app",
+      allowWrite: false,
+    });
+
+    // 3. Capabilities & NodeCapabilitiesSchema backward compatibility
+    const legacyCaps = NodeCapabilitiesSchema.parse({});
+    expect(legacyCaps.desktopCua).toBeUndefined();
+
+    const capsWithDesktopCua = NodeCapabilitiesSchema.parse({
+      acpProviders: ["codex-acp"],
+      desktopCua: {
+        available: true,
+        provider: "macos-ax",
+        backgroundInput: true,
+        helperVersion: "0.7.4",
+        responsibleProcess: "dev.nous.cua-helper",
+        sessionState: "active",
+        permissions: { accessibility: "granted", screenRecording: "granted" },
+      },
+    });
+    expect(capsWithDesktopCua.desktopCua?.available).toBe(true);
+    expect(capsWithDesktopCua.desktopCua?.provider).toBe("macos-ax");
+
+    const lockedCaps = DesktopCuaCapabilitiesSchema.parse({
+      available: false,
+      provider: "macos-ax",
+      backgroundInput: false,
+      sessionState: "locked",
+      unavailableReason: "DESKTOP_SESSION_LOCKED",
+    });
+    expect(lockedCaps.unavailableReason).toBe("DESKTOP_SESSION_LOCKED");
+
+    // 4. Verified app identity, rect, apps, windows, recursive A11y tree, diff, snapshot, screenshot, action
+    const appIdentity = DesktopCuaVerifiedAppIdentitySchema.parse({
+      appId: "com.example.editor",
+      pid: 4210,
+      processStartTimeMs: 1766653200000,
+      bundleId: "com.example.editor",
+      executablePath: "/Applications/ExampleEditor.app/Contents/MacOS/ExampleEditor",
+      signingTeamId: "TEAM123456",
+      codeSignValid: true,
+      elevated: false,
+      sensitiveCategory: "none",
+    });
+    expect(appIdentity.codeSignValid).toBe(true);
+    expect(() => DesktopCuaRectSchema.parse({ x: 0, y: 0, width: -1, height: 10 })).toThrow();
+
+    const appInfo = DesktopCuaAppInfoSchema.parse({
+      app: appIdentity,
+      name: "Example Editor",
+      active: true,
+      windowCount: 2,
+    });
+    expect(DesktopCuaAppsResultSchema.parse({ apps: [appInfo] }).apps).toHaveLength(1);
+
+    const winInfo = DesktopCuaWindowInfoSchema.parse({
+      windowId: "win_1",
+      pid: 4210,
+      title: "Main",
+      app: appIdentity,
+      bounds: { x: 10, y: 20, width: 1280, height: 800 },
+    });
+    expect(winInfo.dpiScale).toBe(1);
+    expect(winInfo.minimized).toBe(false);
+    expect(winInfo.focused).toBe(false);
+    expect(winInfo.elevated).toBe(false);
+    expect(DesktopCuaWindowsResultSchema.parse({ windows: [winInfo] }).windows).toHaveLength(1);
+
+    const recursiveNode = DesktopCuaA11yNodeSchema.parse({
+      ref: "@u0",
+      role: "window",
+      children: [
+        {
+          ref: "@u1",
+          role: "group",
+          children: [
+            {
+              ref: "@u2",
+              role: "secure_text_field",
+              value: DESKTOP_CUA_PASSWORD_REDACTED,
+              isPassword: true,
+              interactive: true,
+            },
+          ],
+        },
+      ],
+    });
+    expect(recursiveNode.children?.[0]?.children?.[0]?.isPassword).toBe(true);
+
+    const diff = DesktopCuaTreeDiffSchema.parse({
+      baseSnapshotId: "snap_001",
+      added: [{ ref: "@u4", role: "button", name: "Continue", interactive: true }],
+      removedRefs: ["@u2"],
+      changed: [{ ref: "@u1", fields: { enabled: false, name: "Loading..." } }],
+    });
+    expect(diff.changed[0]?.fields.enabled).toBe(false);
+
+    const snapParams = DesktopCuaSnapshotParamsSchema.parse({ windowId: "win_1" });
+    expect(snapParams).toEqual({
+      windowId: "win_1",
+      maxDepth: 6,
+      interactiveOnly: true,
+      delta: false,
+    });
+    expect(() => DesktopCuaSnapshotParamsSchema.parse({ windowId: "win_1", maxDepth: 0 })).toThrow();
+    expect(() => DesktopCuaSnapshotParamsSchema.parse({ windowId: "win_1", maxDepth: 17 })).toThrow();
+
+    const shotParams = DesktopCuaScreenshotParamsSchema.parse({ windowId: "win_1" });
+    expect(shotParams).toEqual({
+      windowId: "win_1",
+      annotated: false,
+      format: "jpeg",
+      quality: 82,
+    });
+    expect(() => DesktopCuaScreenshotParamsSchema.parse({ windowId: "win_1", quality: 29 })).toThrow();
+    expect(() => DesktopCuaScreenshotParamsSchema.parse({ windowId: "win_1", quality: 96 })).toThrow();
+
+    const preflightResult = DesktopCuaPreflightResultSchema.parse({
+      allowed: false,
+      reason: "APP_NOT_ALLOWLISTED",
+      policyDecision: "require_l2",
+      denyAllowSession: true,
+      app: appIdentity,
+      windowTitle: "Main",
+    });
+    expect(preflightResult.policyDecision).toBe("require_l2");
+
+    const pt = DesktopCuaPointSchema.parse({
+      x: 0.5,
+      y: 0.25,
+      space: "window_norm",
+      screenshotId: "shot_1",
+    });
+    expect(pt.space).toBe("window_norm");
+
+    const actionParams = DesktopCuaActionParamsSchema.parse({
+      windowId: "win_1",
+      action: "scroll",
+      direction: "down",
+      amount: 320,
+      focusPolicy: "background_only",
+    });
+    expect(actionParams.amount).toBe(320);
+    expect(() =>
+      DesktopCuaActionParamsSchema.parse({
+        action: "press_key",
+        keys: ["a", "b", "c", "d", "e", "f", "g", "h", "i"],
+      }),
+    ).toThrow();
+    expect(() =>
+      DesktopCuaActionParamsSchema.parse({
+        action: "scroll",
+        amount: 20_001,
+      }),
+    ).toThrow();
+
+    const actionRes = DesktopCuaActionResultSchema.parse({
+      ok: true,
+      action: "click",
+      windowId: "win_1",
+      tierUsed: "a11y_semantic",
+      focusChanged: false,
+    });
+    expect(actionRes.tierUsed).toBe("a11y_semantic");
+
+    // 5. All 7 computer.* RPC methods registered in RpcMethodSchemas
+    expect(RpcMethodSchemas["computer.capabilities"].parse({})).toEqual({});
+    expect(RpcMethodSchemas["computer.apps"].parse({})).toEqual({});
+    expect(RpcMethodSchemas["computer.windows"].parse({})).toEqual({ includeMinimized: true });
+    expect(
+      RpcMethodSchemas["computer.preflight"].parse({ windowId: "win_1", operation: "screenshot" }),
+    ).toEqual({ windowId: "win_1", operation: "screenshot" });
+    expect(RpcMethodSchemas["computer.snapshot"].parse({ windowId: "win_1" }).maxDepth).toBe(6);
+    expect(RpcMethodSchemas["computer.screenshot"].parse({ windowId: "win_1" }).format).toBe("jpeg");
+    expect(
+      RpcMethodSchemas["computer.action"].parse({
+        windowId: "win_1",
+        action: "click",
+        target: "@u1",
+      }).action,
+    ).toBe("click");
+
+    // 6. Helper JSON-RPC 2.0 envelope mutual exclusivity (result vs error)
+    expect(
+      DesktopCuaHelperRequestSchema.parse({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "capabilities",
+        params: {},
+      }).method,
+    ).toBe("capabilities");
+    expect(
+      DesktopCuaHelperResponseSchema.parse({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { ok: true },
+      }),
+    ).toBeTruthy();
+    expect(
+      DesktopCuaHelperResponseSchema.parse({
+        jsonrpc: "2.0",
+        id: 1,
+        error: {
+          code: DESKTOP_CUA_JSONRPC_ERROR_CODES.DESKTOP_SESSION_LOCKED,
+          message: "Locked",
+          data: { errorCode: "DESKTOP_SESSION_LOCKED" },
+        },
+      }),
+    ).toBeTruthy();
+    // Neither result nor error -> rejected
+    expect(() => DesktopCuaHelperResponseSchema.parse({ jsonrpc: "2.0", id: 1 })).toThrow();
+    // Both result and error -> rejected
+    expect(() =>
+      DesktopCuaHelperResponseSchema.parse({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { ok: true },
+        error: { code: -32000, message: "conflict" },
+      }),
+    ).toThrow();
+
+    // 7. Tool category classification for computer tools
+    expect(classifyToolCategory("nous_computer_click")).toBe("computer");
+    expect(classifyToolCategory("nous_computer_snapshot")).toBe("computer");
+    expect(classifyToolCategory("mcp__nous-hub__nous_computer_action")).toBe("computer");
+    expect(classifyToolCategory("mcp:nous-hub:nous_computer_windows")).toBe("computer");
+    expect(classifyToolCategory("nous-hub/nous_computer_apps")).toBe("computer");
+    expect(classifyToolCategory("desktop_cua_capture")).toBe("computer");
+    expect(classifyToolCategory("computer.screenshot")).toBe("computer");
+  });
+
+  it("Part D Wave 1: enforces dual-profile physical isolation for node.desktopCua while keeping schemaVersion 1 backward compatible", () => {
+    const work = buildDefaultProfileConfig("work", { baseDir: "/tmp/nous-cua-iso-test" });
+    const home = buildDefaultProfileConfig("home", { baseDir: "/tmp/nous-cua-iso-test" });
+
+    // Backward compatibility: schemaVersion=1 without node.desktopCua remains valid
+    expect(work.schemaVersion).toBe(1);
+    expect(work.node.desktopCua).toBeUndefined();
+    expect(NousProfileConfigSchema.parse(work).node.desktopCua).toBeUndefined();
+    expect(assertProfilesPhysicallyIsolated([work, home])).toEqual({ isolated: true, violations: [] });
+
+    // Only 1 profile enabling desktopCua (even with allowlist_with_l2 / allowUnlistedApps) is allowed
+    const workOnlyEnabled = NousProfileConfigSchema.parse({
+      ...work,
+      node: {
+        ...work.node,
+        desktopCua: {
+          enabled: true,
+          mode: "allowlist_with_l2",
+          allowUnlistedApps: true,
+          allowlistApps: [{ appId: "com.example.work-ide", allowWrite: true }],
+        },
+      },
+    });
+    expect(assertProfilesPhysicallyIsolated([workOnlyEnabled, home])).toEqual({
+      isolated: true,
+      violations: [],
+    });
+
+    // Both profiles enabling desktopCua with allowlist_only, allowUnlistedApps=false, non-empty disjoint allowlists -> PASS
+    const workStrict = NousProfileConfigSchema.parse({
+      ...work,
+      node: {
+        ...work.node,
+        desktopCua: {
+          enabled: true,
+          mode: "allowlist_only",
+          allowUnlistedApps: false,
+          allowlistApps: [
+            { appId: "com.example.work-ide", allowWrite: true },
+            { appId: "C:\\Program Files\\WorkApp\\work.exe", allowWrite: false },
+          ],
+        },
+      },
+    });
+    const homeStrict = NousProfileConfigSchema.parse({
+      ...home,
+      node: {
+        ...home.node,
+        desktopCua: {
+          enabled: true,
+          mode: "allowlist_only",
+          allowUnlistedApps: false,
+          allowlistApps: [
+            { appId: "com.example.home-notes", allowWrite: true },
+            { appId: "C:\\Program Files\\HomeApp\\home.exe", allowWrite: false },
+          ],
+        },
+      },
+    });
+    expect(assertProfilesPhysicallyIsolated([workStrict, homeStrict])).toEqual({
+      isolated: true,
+      violations: [],
+    });
+    expect(() => ensureProfilesPhysicallyIsolated([workStrict, homeStrict])).not.toThrow();
+
+    // Violation 1: allowUnlistedApps=true on co-resident enabled profile
+    const homeUnlisted = NousProfileConfigSchema.parse({
+      ...homeStrict,
+      node: {
+        ...homeStrict.node,
+        desktopCua: { ...homeStrict.node.desktopCua!, allowUnlistedApps: true },
+      },
+    });
+    const rUnlisted = assertProfilesPhysicallyIsolated([workStrict, homeUnlisted]);
+    expect(rUnlisted.isolated).toBe(false);
+    expect(rUnlisted.violations.some((v) => v.includes("allowUnlistedApps must be false"))).toBe(true);
+
+    // Violation 2: mode="allowlist_with_l2" on co-resident enabled profile
+    const homeL2Mode = NousProfileConfigSchema.parse({
+      ...homeStrict,
+      node: {
+        ...homeStrict.node,
+        desktopCua: { ...homeStrict.node.desktopCua!, mode: "allowlist_with_l2" },
+      },
+    });
+    const rMode = assertProfilesPhysicallyIsolated([workStrict, homeL2Mode]);
+    expect(rMode.isolated).toBe(false);
+    expect(rMode.violations.some((v) => v.includes('mode must be "allowlist_only"'))).toBe(true);
+
+    // Violation 3: empty allowlistApps on co-resident enabled profile
+    const homeEmpty = NousProfileConfigSchema.parse({
+      ...homeStrict,
+      node: {
+        ...homeStrict.node,
+        desktopCua: { ...homeStrict.node.desktopCua!, allowlistApps: [] },
+      },
+    });
+    const rEmpty = assertProfilesPhysicallyIsolated([workStrict, homeEmpty]);
+    expect(rEmpty.isolated).toBe(false);
+    expect(rEmpty.violations.some((v) => v.includes("allowlistApps must be non-empty"))).toBe(true);
+
+    // Violation 4: overlapping allowlistApps (case & path-separator normalized!)
+    expect(normalizeDesktopCuaAppId("C:\\Program Files\\WorkApp\\work.exe")).toBe(
+      normalizeDesktopCuaAppId("c:/program files/workapp/work.exe/"),
+    );
+    const homeOverlap = NousProfileConfigSchema.parse({
+      ...homeStrict,
+      node: {
+        ...homeStrict.node,
+        desktopCua: {
+          ...homeStrict.node.desktopCua!,
+          allowlistApps: [
+            { appId: "COM.EXAMPLE.WORK-IDE", allowWrite: false },
+            { appId: "c:/program files/workapp/work.exe", allowWrite: false },
+          ],
+        },
+      },
+    });
+    const rOverlap = assertProfilesPhysicallyIsolated([workStrict, homeOverlap]);
+    expect(rOverlap.isolated).toBe(false);
+    expect(rOverlap.violations.some((v) => v.includes("overlapping node.desktopCua.allowlistApps"))).toBe(
+      true,
+    );
+    expect(rOverlap.violations.some((v) => v.includes("com.example.work-ide"))).toBe(true);
+    expect(rOverlap.violations.some((v) => v.includes("c:/program files/workapp/work.exe"))).toBe(true);
+    expect(() => ensureProfilesPhysicallyIsolated([workStrict, homeOverlap])).toThrow(
+      /isolation violated/i,
+    );
+
+    // Violation 5: wildcard allowlist entry on co-resident enabled profile
+    const homeWildcard = NousProfileConfigSchema.parse({
+      ...homeStrict,
+      node: {
+        ...homeStrict.node,
+        desktopCua: {
+          ...homeStrict.node.desktopCua!,
+          allowlistApps: [{ appId: "*", allowWrite: false }],
+        },
+      },
+    });
+    const rWildcard = assertProfilesPhysicallyIsolated([workStrict, homeWildcard]);
+    expect(rWildcard.isolated).toBe(false);
+    expect(rWildcard.violations.some((v) => v.includes("wildcard"))).toBe(true);
+  });
+
+  it("Part D Wave 1: validates golden cross-language NDJSON contract fixtures against all desktop-cua schemas", () => {
+    const currentDir = dirname(fileURLToPath(import.meta.url));
+    const fixturePath = resolve(currentDir, "../fixtures/desktop-cua/ndjson-contract.json");
+    const raw = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+      schemaVersion: number;
+      protocol: string;
+      passwordRedactionPlaceholder: string;
+      cases: Array<{
+        name: string;
+        method: string;
+        request: unknown;
+        response: { jsonrpc: string; id: string | number; result: unknown };
+      }>;
+      errorCases: Array<{
+        name: string;
+        errorCode: string;
+        request: unknown;
+        response: unknown;
+      }>;
+    };
+
+    expect(raw.schemaVersion).toBe(1);
+    expect(raw.passwordRedactionPlaceholder).toBe(DESKTOP_CUA_PASSWORD_REDACTED);
+    expect(raw.cases.length).toBeGreaterThanOrEqual(11);
+    expect(raw.errorCases.length).toBeGreaterThanOrEqual(5);
+
+    const seenCaseNames = new Set<string>();
+    for (const c of raw.cases) {
+      seenCaseNames.add(c.name);
+      const req = DesktopCuaHelperRequestSchema.parse(c.request);
+      expect(req.method).toBe(c.method);
+
+      const res = DesktopCuaHelperResponseSchema.parse(c.response);
+      expect("result" in res && res.result !== undefined).toBe(true);
+
+      // Single-line NDJSON round-trip guarantee
+      const reqLine = JSON.stringify(req);
+      const resLine = JSON.stringify(res);
+      expect(reqLine.includes("\n")).toBe(false);
+      expect(resLine.includes("\n")).toBe(false);
+
+      switch (c.method) {
+        case "capabilities": {
+          DesktopCuaCapabilitiesParamsSchema.parse(req.params ?? {});
+          DesktopCuaCapabilitiesSchema.parse(c.response.result);
+          break;
+        }
+        case "apps": {
+          DesktopCuaAppsParamsSchema.parse(req.params ?? {});
+          DesktopCuaAppsResultSchema.parse(c.response.result);
+          break;
+        }
+        case "windows": {
+          DesktopCuaWindowsParamsSchema.parse(req.params ?? {});
+          DesktopCuaWindowsResultSchema.parse(c.response.result);
+          break;
+        }
+        case "snapshot": {
+          DesktopCuaSnapshotParamsSchema.parse(req.params);
+          const snap = DesktopCuaSnapshotResultSchema.parse(c.response.result);
+          if (c.name === "snapshot_with_password_redaction") {
+            expect(snap.redactedPasswordCount).toBe(1);
+            const pwdNode = snap.tree[0]?.children?.find((n) => n.isPassword === true);
+            expect(pwdNode).toBeDefined();
+            expect(pwdNode?.value).toBe(DESKTOP_CUA_PASSWORD_REDACTED);
+          }
+          if (c.name === "snapshot_delta_with_tree_diff") {
+            expect(snap.diff?.baseSnapshotId).toBe("snap_001");
+            expect(snap.diff?.added).toHaveLength(1);
+            expect(snap.diff?.removedRefs).toContain("@u3");
+            expect(snap.diff?.changed[0]?.ref).toBe("@u1");
+          }
+          break;
+        }
+        case "screenshot": {
+          DesktopCuaScreenshotParamsSchema.parse(req.params);
+          const shot = DesktopCuaScreenshotResultSchema.parse(c.response.result);
+          expect(shot.redactedRegionsCount).toBeGreaterThanOrEqual(1);
+          expect(Buffer.from(shot.base64, "base64").length).toBe(shot.byteSize);
+          break;
+        }
+        case "action": {
+          DesktopCuaActionParamsSchema.parse(req.params);
+          DesktopCuaActionResultSchema.parse(c.response.result);
+          break;
+        }
+        case "shutdown": {
+          expect(DesktopCuaShutdownResultSchema.parse(c.response.result).ok).toBe(true);
+          break;
+        }
+        default:
+          throw new Error(`Unexpected fixture method: ${c.method}`);
+      }
+    }
+
+    // Verify all required canonical happy-path fixture cases exist
+    for (const required of [
+      "capabilities_macos",
+      "capabilities_windows",
+      "apps",
+      "windows",
+      "snapshot_with_password_redaction",
+      "snapshot_delta_with_tree_diff",
+      "screenshot_annotated_redacted",
+      "action_click_ref",
+      "action_click_image_px",
+      "action_type_text",
+      "action_press_key",
+      "shutdown",
+    ]) {
+      expect(seenCaseNames.has(required)).toBe(true);
+    }
+
+    // Validate all required structured JSON-RPC error cases
+    const seenErrorCodes = new Set<string>();
+    for (const ec of raw.errorCases) {
+      DesktopCuaHelperRequestSchema.parse(ec.request);
+      const errRes = DesktopCuaHelperErrorResponseSchema.parse(ec.response);
+      DesktopCuaHelperResponseSchema.parse(ec.response);
+      const parsedCode = DesktopCuaErrorCodeSchema.parse(ec.errorCode);
+      expect(errRes.error.data?.errorCode).toBe(parsedCode);
+      expect(errRes.error.code).toBe(DESKTOP_CUA_JSONRPC_ERROR_CODES[parsedCode]);
+      seenErrorCodes.add(parsedCode);
+    }
+
+    for (const requiredErr of [
+      "DESKTOP_SESSION_LOCKED",
+      "ELEVATION_REQUIRED",
+      "STALE_ELEMENT_REF",
+      "APP_DENYLISTED",
+      "PASSWORD_FIELD_BLOCKED",
+    ]) {
+      expect(seenErrorCodes.has(requiredErr)).toBe(true);
+    }
+  });
+
+  it("defaults hub.allowInsecureDesktopCuaTransport to false and accepts explicit opt-in", () => {
+    const def = buildDefaultProfileConfig("work");
+    expect(def.hub.allowInsecureDesktopCuaTransport).toBe(false);
+
+    const parsedExplicit = NousProfileConfigSchema.parse({
+      ...def,
+      hub: {
+        ...def.hub,
+        allowInsecureDesktopCuaTransport: true,
+      },
+    });
+    expect(parsedExplicit.hub.allowInsecureDesktopCuaTransport).toBe(true);
+
+    // Omitting the field in legacy profile.json must fail-closed to false
+    const legacyHub = { ...def.hub } as Record<string, unknown>;
+    delete legacyHub.allowInsecureDesktopCuaTransport;
+    const parsedLegacy = NousProfileConfigSchema.parse({
+      ...def,
+      hub: legacyHub,
+    });
+    expect(parsedLegacy.hub.allowInsecureDesktopCuaTransport).toBe(false);
   });
 });

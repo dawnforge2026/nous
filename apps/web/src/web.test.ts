@@ -35,6 +35,7 @@ import {
   WORKSTREAM_DOC_MAX_BYTES,
   WORKSTREAM_DOC_SLUG_RE,
   type SessionSummary,
+  type UploadedArtifactRef,
   type WorkstreamWorktreeHealth,
 } from "./lib/api.js";
 import {
@@ -70,11 +71,15 @@ import { SKILL_SLUG_RE } from "./components/BotKnowledgeEditor.js";
 import { parseHighlightedSnippetSegments } from "./components/CommandPalette.js";
 import { ConfirmQueueController } from "./components/ConfirmDialog.js";
 import {
+  buildRollbackResendPlan,
   evaluateLiveRolloverEvent,
+  executeRollbackAndResend,
   extractBodyHeartbeats,
   filterDelegationChildSessions,
   groupChildReportsForTurn,
   highlightApprovalCommandLines,
+  isSessionTurnActive,
+  mergeReloadedSessionEvents,
   resolveSessionPropSyncAction,
   shouldReloadConversationEvents,
 } from "./components/ConversationStage.js";
@@ -97,11 +102,29 @@ import {
   OBSERVATORY_TIME_RANGES,
 } from "./views/ObservatoryView.js";
 import {
+  BROWSER_TAKEOVER_INPUT_ATTR,
+  CDP_MODIFIER_ALT,
+  CDP_MODIFIER_CTRL,
+  CDP_MODIFIER_META,
+  CDP_MODIFIER_SHIFT,
+  computeCdpModifiers,
+  getBrowserInstallCliCommand,
+  isBrowserTakeoverInputFocused,
+  mapRemoteKeyboardEvent,
+  normalizeBrowserNavigateUrl,
+  resolveDefaultStreamModeForTab,
+  resolveInboundDeepLinkLeaseOwnership,
+  shouldBypassGlobalShortcutForBrowserTakeover,
+  shouldBypassNativeMenuActionForBrowserTakeover,
+  shouldReleaseLeaseOnUnmount,
+} from "./lib/browser-takeover-ux.js";
+import {
   classifyDurableWsEvent,
   hashToRoute,
   nextWsReconnectDelayMs,
   resolveLogicalLaneKey,
   retainLiveRolloverOnRouteChange,
+  routesEqual,
   routeToHash,
   WS_BACKOFF_BASE_MS,
   WS_BACKOFF_MAX_MS,
@@ -111,7 +134,7 @@ import {
 
 describe("@nous/web cockpit utilities", () => {
   it("compares SemVer release tags accurately for updater notifications", () => {
-    expect(WEB_APP_VERSION).toBe("0.7.2");
+    expect(WEB_APP_VERSION).toBe("0.7.3");
     expect(isNewerSemver("v0.7.3", "0.7.2")).toBe(true);
     expect(isNewerSemver("0.8.0", "0.7.2")).toBe(true);
     expect(isNewerSemver("1.0.0", "0.9.9")).toBe(true);
@@ -1681,6 +1704,7 @@ describe("@nous/web cockpit utilities", () => {
     expect(Object.keys(OBSERVATORY_CATEGORY_META).sort()).toEqual([
       "approval_wait",
       "browser",
+      "computer",
       "delegate",
       "file_edit",
       "file_read",
@@ -1688,6 +1712,34 @@ describe("@nous/web cockpit utilities", () => {
       "other",
       "shell",
     ]);
+    expect(OBSERVATORY_CATEGORY_META.computer).toEqual({
+      code: "computer",
+      label: "桌面操控",
+    });
+
+    // Desktop CUA (Part D) UI fallback classification maps nous_computer_* / desktop_cua_* / computer.* -> "computer"
+    const cuaSnapshot = describeToolCall("nous_computer_snapshot", { windowId: "win-101" });
+    expect(cuaSnapshot.category).toBe("computer");
+    expect(cuaSnapshot.label).toContain("桌面操控");
+    expect(cuaSnapshot.detail).toBe("win-101");
+
+    const cuaMcpAction = describeToolCall("mcp__nous__nous_computer_action", {
+      Arguments: JSON.stringify({ action: "click", ref: "@u3" }),
+    });
+    expect(cuaMcpAction.category).toBe("computer");
+    expect(cuaMcpAction.detail).toBe("click");
+
+    const cuaRpc = describeToolCall("computer.screenshot", { windowId: "win-42" });
+    expect(cuaRpc.category).toBe("computer");
+
+    const cuaAlias = describeToolCall("desktop_cua_action", { action: "type_text" });
+    expect(cuaAlias.category).toBe("computer");
+
+    // File reads mentioning nous_computer in filename must still classify as "read"
+    const cuaFileRead = describeToolCall("Read nous_computer_policy.json", {
+      path: "/workspace/nous_computer_policy.json",
+    });
+    expect(cuaFileRead.category).toBe("read");
 
     const runs = [
       {
@@ -2366,7 +2418,753 @@ describe("@nous/web cockpit utilities", () => {
       workstreamId: null,
     });
   });
+
+  // =========================================================================
+  // v0.7.3 Part A: Rollback UX, Partial-Failure Recovery & Pagination Guards
+  // =========================================================================
+
+  it("v0.7.3 Part A: buildRollbackResendPlan builds chat-only payloads & 3-way confirmation copy for non-worktree and worktree sessions", () => {
+    // 1. Non-worktree Turn 1 -> targetTurnIndex=0 only (NO refName, NO worktreePath), pure chat-only copy
+    const nonWtTurn1 = buildRollbackResendPlan({
+      turnIndex: 1,
+      nextPrompt: "重新梳理方案",
+      actionLabel: "重试",
+      worktreePath: null,
+    });
+    expect(nonWtTurn1.mode).toBe("chat_only");
+    expect(nonWtTurn1.hasWorktree).toBe(false);
+    expect(nonWtTurn1.targetTurnIndex).toBe(0);
+    expect(nonWtTurn1.targetRefName).toBeUndefined();
+    expect(nonWtTurn1.payload).toEqual({ targetTurnIndex: 0 });
+    expect("refName" in nonWtTurn1.payload).toBe(false);
+    expect("worktreePath" in nonWtTurn1.payload).toBe(false);
+    expect(nonWtTurn1.confirm.description).toContain("会话初始状态（将撤销第 1 轮起的对话记录）");
+    expect(nonWtTurn1.confirm.description).not.toContain("HEAD");
+    expect(nonWtTurn1.confirm.description).not.toContain("代码");
+    expect(nonWtTurn1.confirm.description).not.toContain("Git");
+
+    // 2. Non-worktree (whitespace worktreePath) Turn 2 -> targetTurnIndex=1 only, ignores any stale refName
+    const nonWtTurn2 = buildRollbackResendPlan({
+      turnIndex: 2,
+      nextPrompt: "补充边界条件",
+      actionLabel: "编辑重发",
+      worktreePath: "   ",
+      prevTurnCheckpointRefName: "refs/agentos/checkpoints/sess_1/turn/1",
+    });
+    expect(nonWtTurn2.mode).toBe("chat_only");
+    expect(nonWtTurn2.hasWorktree).toBe(false);
+    expect(nonWtTurn2.targetTurnIndex).toBe(1);
+    expect(nonWtTurn2.targetRefName).toBeUndefined();
+    expect(nonWtTurn2.payload).toEqual({ targetTurnIndex: 1 });
+    expect("refName" in nonWtTurn2.payload).toBe(false);
+    expect("worktreePath" in nonWtTurn2.payload).toBe(false);
+    expect(nonWtTurn2.confirm.description).toContain("第 1 轮结束状态（将撤销第 2 轮及之后的对话）");
+    expect(nonWtTurn2.confirm.description).not.toContain("HEAD");
+    expect(nonWtTurn2.confirm.description).not.toContain("代码");
+
+    // 3. Worktree Turn 1 -> attaches worktreePath + refName="HEAD" and Git + chat copy
+    const wtTurn1 = buildRollbackResendPlan({
+      turnIndex: 1,
+      nextPrompt: "初始化仓库结构",
+      actionLabel: "重试",
+      worktreePath: " /repo/worktrees/wt-1 ",
+    });
+    expect(wtTurn1.mode).toBe("worktree_with_checkpoint");
+    expect(wtTurn1.hasWorktree).toBe(true);
+    expect(wtTurn1.targetRefName).toBe("HEAD");
+    expect(wtTurn1.payload).toEqual({
+      targetTurnIndex: 0,
+      refName: "HEAD",
+      worktreePath: "/repo/worktrees/wt-1",
+    });
+    expect(wtTurn1.confirm.description).toContain("Git 工作区");
+    expect(wtTurn1.confirm.description).toContain("初始 HEAD 基线");
+
+    // 4. Worktree Turn 2 WITH checkpoint -> attaches worktreePath + checkpoint refName and Git + chat copy
+    const wtTurn2WithCp = buildRollbackResendPlan({
+      turnIndex: 2,
+      nextPrompt: "继续实现测试",
+      actionLabel: "编辑重发",
+      worktreePath: "/repo/worktrees/wt-1",
+      prevTurnCheckpointRefName: "refs/agentos/checkpoints/sess_wt/turn/1",
+    });
+    expect(wtTurn2WithCp.mode).toBe("worktree_with_checkpoint");
+    expect(wtTurn2WithCp.payload).toEqual({
+      targetTurnIndex: 1,
+      refName: "refs/agentos/checkpoints/sess_wt/turn/1",
+      worktreePath: "/repo/worktrees/wt-1",
+    });
+    expect(wtTurn2WithCp.confirm.description).toContain("Git 工作区");
+    expect(wtTurn2WithCp.confirm.description).toContain("第 1 轮结束状态");
+
+    // 5. Worktree Turn 2 WITHOUT checkpoint -> omits refName and warns workspace files remain unchanged
+    const wtTurn2NoCp = buildRollbackResendPlan({
+      turnIndex: 2,
+      nextPrompt: "重新分析报错",
+      actionLabel: "重试",
+      worktreePath: "/repo/worktrees/wt-1",
+      prevTurnCheckpointRefName: undefined,
+    });
+    expect(wtTurn2NoCp.mode).toBe("worktree_missing_checkpoint");
+    expect(wtTurn2NoCp.hasWorktree).toBe(true);
+    expect(wtTurn2NoCp.targetRefName).toBeUndefined();
+    expect(wtTurn2NoCp.payload).toEqual({
+      targetTurnIndex: 1,
+      worktreePath: "/repo/worktrees/wt-1",
+    });
+    expect("refName" in wtTurn2NoCp.payload).toBe(false);
+    expect(wtTurn2NoCp.confirm.description).toContain("第 1 轮无代码快照");
+    expect(wtTurn2NoCp.confirm.description).toContain("仅回滚对话");
+    expect(wtTurn2NoCp.confirm.description).toContain("工作区文件保持不变");
+
+    // 6. Explicit awaiting_approval note when sessionStatus is awaiting_approval
+    const awaitingPlan = buildRollbackResendPlan({
+      turnIndex: 2,
+      nextPrompt: "改用安全命令",
+      actionLabel: "编辑重发",
+      worktreePath: null,
+      sessionStatus: "awaiting_approval",
+    });
+    expect(awaitingPlan.confirm.description).toContain("待处理的高危操作审批将被自动取消");
+  });
+
+  it("v0.7.3 Part A: executeRollbackAndResend preserves editingTurn on rollback error, recovers draft/optimisticMsg on resend error, forwards attachments, and tailors no_checkpoint_for_turn toast", async () => {
+    const sampleArtifacts: UploadedArtifactRef[] = [
+      {
+        artifactId: "art_img_1",
+        mime: "image/png",
+        byteSize: 2048,
+        sha256: "a".repeat(64),
+        filename: "error-screenshot.png",
+      },
+    ];
+
+    // Case 1: /rollback fails -> editingTurn MUST stay intact, sendPrompt is never called, error toast shown
+    {
+      let editingTurn: { turnIndex: number; text: string } | null = {
+        turnIndex: 2,
+        text: "修正后的编辑内容",
+      };
+      let optimisticMsg: { text: string } | null = null;
+      let loadedEarlier = true;
+      let refreshCount = 0;
+      let composerDraft = "";
+      const successToasts: string[] = [];
+      const errorToasts: string[] = [];
+      const sendPromptMock = vi.fn(async () => {
+        optimisticMsg = { text: "should not run" };
+      });
+
+      const outcome = await executeRollbackAndResend({
+        targetTurnIndex: 1,
+        cleanPrompt: "修正后的编辑内容",
+        actionLabel: "编辑重发",
+        artifacts: sampleArtifacts,
+        performRollback: async () => {
+          throw new Error("NODE_OFFLINE: 目标节点离线");
+        },
+        sendPrompt: sendPromptMock,
+        onRollbackSucceeded: () => {
+          editingTurn = null;
+          loadedEarlier = false;
+        },
+        onResendFailedAfterRollback: (draft) => {
+          optimisticMsg = null;
+          loadedEarlier = false;
+          refreshCount += 1;
+          composerDraft = draft;
+        },
+        onSuccessToast: (m) => successToasts.push(m),
+        onErrorToast: (m) => errorToasts.push(m),
+      });
+
+      expect(outcome).toEqual({ rolledBack: false, resent: false });
+      expect(editingTurn).toEqual({ turnIndex: 2, text: "修正后的编辑内容" });
+      expect(loadedEarlier).toBe(true);
+      expect(sendPromptMock).not.toHaveBeenCalled();
+      expect(optimisticMsg).toBeNull();
+      expect(refreshCount).toBe(0);
+      expect(composerDraft).toBe("");
+      expect(successToasts).toEqual([]);
+      expect(errorToasts).toEqual(["NODE_OFFLINE: 目标节点离线"]);
+    }
+
+    // Case 2: /rollback succeeds, then sendTurnPrompt fails -> clears editingTurn, clears optimisticMsg, resets loadedEarlier, refreshes, restores draft & attachments
+    {
+      let editingTurn: { turnIndex: number; text: string } | null = {
+        turnIndex: 2,
+        text: "需要重发的重要内容",
+      };
+      let optimisticMsg: { text: string } | null = null;
+      let loadedEarlier = true;
+      let refreshCount = 0;
+      let composerDraft = "";
+      let restoredArtifacts: typeof sampleArtifacts = [];
+      const successToasts: string[] = [];
+      const errorToasts: string[] = [];
+
+      const outcome = await executeRollbackAndResend({
+        targetTurnIndex: 1,
+        cleanPrompt: "需要重发的重要内容",
+        actionLabel: "编辑重发",
+        artifacts: sampleArtifacts,
+        performRollback: async () => ({
+          ok: true,
+          restored: { skipped: true, reason: "no_worktree", restoredFiles: 0 },
+        }),
+        sendPrompt: async (promptText) => {
+          optimisticMsg = { text: promptText };
+          throw new Error("HTTP 502 Bad Gateway");
+        },
+        onRollbackSucceeded: () => {
+          editingTurn = null;
+          loadedEarlier = false;
+        },
+        onResendFailedAfterRollback: (draft, arts) => {
+          optimisticMsg = null;
+          loadedEarlier = false;
+          refreshCount += 1;
+          composerDraft = draft;
+          restoredArtifacts = arts;
+        },
+        onSuccessToast: (m) => successToasts.push(m),
+        onErrorToast: (m) => errorToasts.push(m),
+      });
+
+      expect(outcome).toEqual({ rolledBack: true, resent: false });
+      expect(editingTurn).toBeNull();
+      expect(optimisticMsg).toBeNull();
+      expect(loadedEarlier).toBe(false);
+      expect(refreshCount).toBe(1);
+      expect(composerDraft).toBe("需要重发的重要内容");
+      expect(restoredArtifacts).toEqual(sampleArtifacts);
+      expect(successToasts).toEqual([]);
+      expect(errorToasts).toHaveLength(1);
+      expect(errorToasts[0]).toContain("已回退至第 1 轮，但重发失败，内容已保留在输入框");
+      expect(errorToasts[0]).toContain("HTTP 502 Bad Gateway");
+    }
+
+    // Case 3: /rollback succeeds with no_checkpoint_for_turn and Retry forwards attachments cleanly
+    {
+      const sentCalls: Array<{ text: string; artifacts: typeof sampleArtifacts }> = [];
+      const successToasts: string[] = [];
+      const errorToasts: string[] = [];
+      let loadedEarlier = true;
+
+      const outcome = await executeRollbackAndResend({
+        targetTurnIndex: 1,
+        cleanPrompt: "请根据截图排查问题",
+        actionLabel: "重试",
+        artifacts: sampleArtifacts,
+        performRollback: async () => ({
+          ok: true,
+          restored: { skipped: true, reason: "no_checkpoint_for_turn", restoredFiles: 0 },
+        }),
+        sendPrompt: async (text, artifacts) => {
+          sentCalls.push({ text, artifacts });
+        },
+        onRollbackSucceeded: () => {
+          loadedEarlier = false;
+        },
+        onResendFailedAfterRollback: () => {
+          throw new Error("should not be invoked on success");
+        },
+        onSuccessToast: (m) => successToasts.push(m),
+        onErrorToast: (m) => errorToasts.push(m),
+      });
+
+      expect(outcome).toEqual({ rolledBack: true, resent: true });
+      expect(loadedEarlier).toBe(false);
+      expect(sentCalls).toEqual([{ text: "请根据截图排查问题", artifacts: sampleArtifacts }]);
+      expect(errorToasts).toEqual([]);
+      expect(successToasts).toHaveLength(1);
+      expect(successToasts[0]).toContain("已回退对话至第 1 轮并重新执行");
+      expect(successToasts[0]).toContain("无代码快照");
+      expect(successToasts[0]).toContain("工作区文件保持不变");
+    }
+  });
+
+  it("v0.7.3 Part A: mergeReloadedSessionEvents drops stale paginated history on newer rollback while preserving normal pagination, and ConversationStage wires guards & attachment forwarding", () => {
+    const mkEvt = (seq: number, kind: string, turnIndex: number) => ({
+      seq,
+      eventId: `ev_${seq}`,
+      sessionId: "sess_rb_page",
+      turnIndex,
+      generation: 1,
+      kind,
+      payload: {},
+      createdAt: seq * 1000,
+    });
+
+    // 1. Normal pagination reload without rollback preserves older loaded events
+    const prevPaginated = [mkEvt(1, "user_msg", 1), mkEvt(2, "assistant_final", 1), mkEvt(3, "user_msg", 2)];
+    const normalIncoming = [mkEvt(3, "user_msg", 2), mkEvt(4, "assistant_final", 2)];
+    const mergedNormal = mergeReloadedSessionEvents(prevPaginated, normalIncoming, true);
+    expect(mergedNormal.resetLoadedEarlier).toBe(false);
+    expect(mergedNormal.events.map((e) => e.seq)).toEqual([1, 2, 3, 4]);
+
+    // 2. Incoming contains a newer rollback event -> resets loadedEarlier and replaces events cleanly (no stale preservedOlder!)
+    const rollbackIncoming = [
+      mkEvt(5, "rollback", 1),
+      mkEvt(6, "user_msg", 2),
+    ];
+    const mergedAfterRollback = mergeReloadedSessionEvents(prevPaginated, rollbackIncoming, true);
+    expect(mergedAfterRollback.resetLoadedEarlier).toBe(true);
+    expect(mergedAfterRollback.events.map((e) => e.seq)).toEqual([5, 6]);
+
+    // 3. Subsequent normal reload after an already-seen rollback seq preserves pagination
+    const prevWithSeenRollback = [mkEvt(1, "user_msg", 1), mkEvt(5, "rollback", 1), mkEvt(6, "user_msg", 2)];
+    const nextTurnIncoming = [mkEvt(6, "user_msg", 2), mkEvt(7, "assistant_final", 2)];
+    const mergedAfterSeenRollback = mergeReloadedSessionEvents(prevWithSeenRollback, nextTurnIncoming, true);
+    expect(mergedAfterSeenRollback.resetLoadedEarlier).toBe(false);
+    expect(mergedAfterSeenRollback.events.map((e) => e.seq)).toEqual([1, 5, 6, 7]);
+
+    // 4. Disable guard helper includes awaiting_approval alongside running and checkpointing
+    expect(isSessionTurnActive("running")).toBe(true);
+    expect(isSessionTurnActive("checkpointing")).toBe(true);
+    expect(isSessionTurnActive("awaiting_approval")).toBe(true);
+    expect(isSessionTurnActive("idle")).toBe(false);
+    expect(isSessionTurnActive("paused")).toBe(false);
+    expect(isSessionTurnActive("closed")).toBe(false);
+
+    // 5. Static wiring checks on ConversationStage.tsx for Part A invariants
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const stageSrc = readFileSync(join(srcRoot, "components", "ConversationStage.tsx"), "utf8");
+    expect(stageSrc).toContain("isSessionTurnActive(session.status)");
+    expect(stageSrc).toContain("mergeReloadedSessionEvents(");
+    expect(stageSrc).toContain("buildRollbackResendPlan(");
+    expect(stageSrc).toContain("executeRollbackAndResend(");
+    expect(stageSrc).toContain("disabled={rollingBackTurn !== null || isRunning || sending}");
+
+    // Every JSX call site of handleRollbackAndResend MUST pass turn.userEvent?.artifacts
+    const callSiteMatches = [...stageSrc.matchAll(/void handleRollbackAndResend\([\s\S]*?\)/g)];
+    expect(callSiteMatches).toHaveLength(4);
+    for (const m of callSiteMatches) {
+      expect(m[0]).toContain("turn.userEvent?.artifacts");
+    }
+
+    // handleRollbackAndResend MUST NOT clear editingTurn before rollback succeeds, and MUST restore draft + clear optimisticMsg on partial failure
+    const fnStart = stageSrc.indexOf("async function handleRollbackAndResend(");
+    const fnEnd = stageSrc.indexOf("async function handleCopyText(", fnStart);
+    expect(fnStart).toBeGreaterThan(-1);
+    expect(fnEnd).toBeGreaterThan(fnStart);
+    const fnBody = stageSrc.slice(fnStart, fnEnd);
+    const execPos = fnBody.indexOf("executeRollbackAndResend(");
+    const clearEditPos = fnBody.indexOf("setEditingTurn(null)");
+    expect(execPos).toBeGreaterThan(-1);
+    expect(clearEditPos).toBeGreaterThan(execPos);
+    expect(fnBody).toContain("onRollbackSucceeded:");
+    expect(fnBody).toContain("onResendFailedAfterRollback:");
+    expect(fnBody).toContain("setOptimisticMsg(null);");
+    expect(fnBody).toContain("setPromptProgrammatically(draftPrompt);");
+    expect(fnBody).toContain("onRefresh();");
+  });
+
+  // =========================================================================
+  // v0.7.3 PR-2: Browser Takeover Center & Cross-OS UX Tests
+  // =========================================================================
+
+  it("v0.7.3 PR-2: routeToHash / hashToRoute / routesEqual round-trip deep-link browser query params & classifyDurableWsEvent handles takeover events", () => {
+    const deepRoute: MainRoute = {
+      kind: "browser",
+      nodeId: "node_mac_1",
+      profileId: "work-sso",
+      leaseId: "lease_42",
+      takeoverId: "tk_99",
+      mode: "interactive",
+    };
+    const serialized = routeToHash(deepRoute);
+    expect(serialized).toBe(
+      "#/browser?node=node_mac_1&profile=work-sso&lease=lease_42&takeover=tk_99&mode=interactive",
+    );
+    expect(hashToRoute(serialized)).toEqual(deepRoute);
+
+    // Partial & spectate params round-trip cleanly; invalid mode is ignored safely
+    const spectateRoute: MainRoute = {
+      kind: "browser",
+      nodeId: "node_win",
+      profileId: "corp",
+      mode: "spectate",
+    };
+    expect(hashToRoute(routeToHash(spectateRoute))).toEqual(spectateRoute);
+    expect(hashToRoute("#/browser?node=n1&mode=invalid")).toEqual({
+      kind: "browser",
+      nodeId: "n1",
+    });
+    expect(hashToRoute("#/browser")).toEqual({ kind: "browser" });
+
+    // routesEqual distinguishes every deep-link field so clicking a new takeover while already on #/browser switches immediately
+    expect(routesEqual(deepRoute, { ...deepRoute })).toBe(true);
+    expect(routesEqual(deepRoute, { ...deepRoute, nodeId: "node_linux_2" })).toBe(false);
+    expect(routesEqual(deepRoute, { ...deepRoute, profileId: "other-sso" })).toBe(false);
+    expect(routesEqual(deepRoute, { ...deepRoute, leaseId: "lease_43" })).toBe(false);
+    expect(routesEqual(deepRoute, { ...deepRoute, takeoverId: "tk_100" })).toBe(false);
+    expect(routesEqual(deepRoute, { ...deepRoute, mode: "spectate" })).toBe(false);
+    expect(routesEqual({ kind: "browser" }, deepRoute)).toBe(false);
+
+    // Durable WS event classification for browser takeover & nodes_updated
+    for (const kind of [
+      "browser_takeover_req",
+      "browser_takeover_res",
+      "browser_takeovers_updated",
+    ]) {
+      const cls = classifyDurableWsEvent({ kind, sessionId: "sess_1" });
+      expect(cls.scopes).toEqual(["inbox", "sessions"]);
+      expect(cls.incrementEventTick).toBe(true);
+    }
+    const nodesCls = classifyDurableWsEvent({ kind: "nodes_updated" });
+    expect(nodesCls.scopes).toEqual(["nodes", "inbox"]);
+  });
+
+  it("v0.7.3 PR-2: cross-OS keyboard/modifier mapping, CJK IME 50ms Enter guard, native paste pass-through, URL scheme guard & lease ownership rules", () => {
+    // 1. CDP modifier bitmask (Alt=1, Ctrl=2, Meta=4, Shift=8)
+    expect(
+      computeCdpModifiers({ altKey: true, ctrlKey: false, metaKey: false, shiftKey: false }),
+    ).toBe(CDP_MODIFIER_ALT);
+    expect(
+      computeCdpModifiers({ altKey: false, ctrlKey: true, metaKey: false, shiftKey: false }),
+    ).toBe(CDP_MODIFIER_CTRL);
+    expect(
+      computeCdpModifiers({ altKey: false, ctrlKey: false, metaKey: true, shiftKey: false }),
+    ).toBe(CDP_MODIFIER_META);
+    expect(
+      computeCdpModifiers({ altKey: false, ctrlKey: false, metaKey: false, shiftKey: true }),
+    ).toBe(CDP_MODIFIER_SHIFT);
+    expect(
+      computeCdpModifiers({ altKey: true, ctrlKey: true, metaKey: true, shiftKey: true }),
+    ).toBe(15);
+
+    const baseKey = {
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      isComposing: false,
+    };
+
+    // 2. macOS -> Linux/Windows primary editing chords remap Meta -> Ctrl (no darwin commands)
+    const macToLinuxSelectAll = mapRemoteKeyboardEvent(
+      { ...baseKey, key: "a", code: "KeyA", metaKey: true },
+      { localPlatform: "darwin", remotePlatform: "linux" },
+    );
+    expect(macToLinuxSelectAll.action).toBe("send_key_events");
+    if (macToLinuxSelectAll.action === "send_key_events") {
+      expect(macToLinuxSelectAll.events[0]?.modifiers).toBe(CDP_MODIFIER_CTRL);
+      expect(macToLinuxSelectAll.events[0]?.commands).toBeUndefined();
+      expect(macToLinuxSelectAll.events[0]?.windowsVirtualKeyCode).toBe(65);
+    }
+
+    // 3. Windows/Linux -> macOS primary editing chords remap Ctrl -> Meta + attach remote macOS CDP `commands`
+    const winToMacUndo = mapRemoteKeyboardEvent(
+      { ...baseKey, key: "z", code: "KeyZ", ctrlKey: true },
+      { localPlatform: "win32", remotePlatform: "darwin" },
+    );
+    expect(winToMacUndo.action).toBe("send_key_events");
+    if (winToMacUndo.action === "send_key_events") {
+      expect(winToMacUndo.events[0]?.modifiers).toBe(CDP_MODIFIER_META);
+      expect(winToMacUndo.events[0]?.commands).toEqual(["undo"]);
+    }
+
+    const winToMacRedo = mapRemoteKeyboardEvent(
+      { ...baseKey, key: "y", code: "KeyY", ctrlKey: true },
+      { localPlatform: "win32", remotePlatform: "darwin" },
+    );
+    expect(winToMacRedo.action).toBe("send_key_events");
+    if (winToMacRedo.action === "send_key_events") {
+      expect(winToMacRedo.events[0]?.key).toBe("Z");
+      expect(winToMacRedo.events[0]?.modifiers).toBe(CDP_MODIFIER_META | CDP_MODIFIER_SHIFT);
+      expect(winToMacRedo.events[0]?.commands).toEqual(["redo"]);
+    }
+
+    const macToMacSelectAll = mapRemoteKeyboardEvent(
+      { ...baseKey, key: "a", code: "KeyA", metaKey: true },
+      { localPlatform: "darwin", remotePlatform: "darwin" },
+    );
+    expect(macToMacSelectAll.action).toBe("send_key_events");
+    if (macToMacSelectAll.action === "send_key_events") {
+      expect(macToMacSelectAll.events[0]?.commands).toEqual(["selectAll"]);
+    }
+
+    // 4. Cmd/Ctrl+V MUST allow native paste so hidden <input onPaste> fires without permission popups
+    expect(
+      mapRemoteKeyboardEvent(
+        { ...baseKey, key: "v", code: "KeyV", metaKey: true },
+        { localPlatform: "darwin", remotePlatform: "linux" },
+      ),
+    ).toEqual({ action: "allow_native_paste" });
+    expect(
+      mapRemoteKeyboardEvent(
+        { ...baseKey, key: "v", code: "KeyV", ctrlKey: true },
+        { localPlatform: "win32", remotePlatform: "darwin" },
+      ),
+    ).toEqual({ action: "allow_native_paste" });
+
+    // 5. CJK IME & Safari/WKWebView 50ms post-compositionend Enter guards
+    expect(
+      mapRemoteKeyboardEvent(
+        { ...baseKey, key: "Enter", code: "Enter", isComposing: true },
+        { localPlatform: "darwin", remotePlatform: "linux" },
+      ),
+    ).toEqual({ action: "ignore" });
+    expect(
+      mapRemoteKeyboardEvent(
+        { ...baseKey, key: "Process", code: "KeyA", keyCode: 229 },
+        { localPlatform: "win32", remotePlatform: "linux" },
+      ),
+    ).toEqual({ action: "ignore" });
+    expect(
+      mapRemoteKeyboardEvent(
+        { ...baseKey, key: "Enter", code: "Enter" },
+        { localPlatform: "darwin", remotePlatform: "linux", msSinceCompositionEnd: 24 },
+      ),
+    ).toEqual({ action: "ignore" });
+    const enterAfterGuard = mapRemoteKeyboardEvent(
+      { ...baseKey, key: "Enter", code: "Enter" },
+      { localPlatform: "darwin", remotePlatform: "linux", msSinceCompositionEnd: 80 },
+    );
+    expect(enterAfterGuard.action).toBe("send_key_events");
+
+    // 6. Special editing/navigation keys (Delete, Home, End, PageUp, PageDown, Space, Shift+Tab)
+    const shiftTab = mapRemoteKeyboardEvent(
+      { ...baseKey, key: "Tab", code: "Tab", shiftKey: true },
+      { localPlatform: "linux", remotePlatform: "linux" },
+    );
+    expect(shiftTab.action).toBe("send_key_events");
+    if (shiftTab.action === "send_key_events") {
+      expect(shiftTab.events[0]?.windowsVirtualKeyCode).toBe(9);
+      expect(shiftTab.events[0]?.modifiers).toBe(CDP_MODIFIER_SHIFT);
+    }
+    const delKey = mapRemoteKeyboardEvent(
+      { ...baseKey, key: "Delete", code: "Delete" },
+      { localPlatform: "linux", remotePlatform: "linux" },
+    );
+    expect(delKey.action).toBe("send_key_events");
+    if (delKey.action === "send_key_events") {
+      expect(delKey.events[0]?.windowsVirtualKeyCode).toBe(46);
+    }
+
+    // 7. URL bar scheme guard: strictly rejects dangerous schemes & normalizes bare hosts to https://
+    for (const bad of [
+      "javascript:alert(1)",
+      "JAVASCRIPT:void(0)",
+      "file:///etc/passwd",
+      "chrome://settings",
+      "data:text/html,<script>alert(1)</script>",
+      "vbscript:msgbox(1)",
+    ]) {
+      const res = normalizeBrowserNavigateUrl(bad);
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.code).toBe("DISALLOWED_SCHEME");
+    }
+    expect(normalizeBrowserNavigateUrl("")).toMatchObject({ ok: false, code: "EMPTY" });
+    expect(normalizeBrowserNavigateUrl("sso.example.com/login")).toEqual({
+      ok: true,
+      url: "https://sso.example.com/login",
+    });
+    expect(normalizeBrowserNavigateUrl("localhost:3000/dashboard")).toEqual({
+      ok: true,
+      url: "https://localhost:3000/dashboard",
+    });
+    expect(normalizeBrowserNavigateUrl("http://192.168.1.10:8080/sso")).toEqual({
+      ok: true,
+      url: "http://192.168.1.10:8080/sso",
+    });
+
+    // 8. Lease ownership unmount rule & default stream mode per tab
+    expect(shouldReleaseLeaseOnUnmount("human_ad_hoc")).toBe(true);
+    expect(shouldReleaseLeaseOnUnmount("bot_takeover")).toBe(false);
+    expect(shouldReleaseLeaseOnUnmount("bot_spectate")).toBe(false);
+    expect(shouldReleaseLeaseOnUnmount(null)).toBe(false);
+    expect(shouldReleaseLeaseOnUnmount(undefined)).toBe(false);
+
+    // Externally supplied deep-link leaseIds MUST NEVER be tagged human_ad_hoc (never released on unmount/switch)
+    expect(resolveInboundDeepLinkLeaseOwnership("spectate")).toBe("bot_spectate");
+    expect(resolveInboundDeepLinkLeaseOwnership("interactive")).toBe("bot_takeover");
+    expect(shouldReleaseLeaseOnUnmount(resolveInboundDeepLinkLeaseOwnership("spectate"))).toBe(false);
+    expect(shouldReleaseLeaseOnUnmount(resolveInboundDeepLinkLeaseOwnership("interactive"))).toBe(false);
+
+    expect(resolveDefaultStreamModeForTab({ owner: "bot", paused: false, leaseId: "l1" })).toBe(
+      "spectate",
+    );
+    expect(resolveDefaultStreamModeForTab({ owner: "bot", paused: true, leaseId: "l1" })).toBe(
+      "interactive",
+    );
+    expect(
+      resolveDefaultStreamModeForTab({ owner: "bot", paused: false, leaseId: "l1" }, "l1"),
+    ).toBe("interactive");
+    expect(resolveDefaultStreamModeForTab({ owner: "human", leaseId: "l2" })).toBe("interactive");
+
+    // 9. OS-specific CLI fallback commands
+    expect(getBrowserInstallCliCommand("linux").command).toContain("npx agent-browser install --with-deps");
+    expect(getBrowserInstallCliCommand("win32").command).toContain("bootstrap-nous-node.ps1");
+  });
+
+  it("v0.7.3 PR-2: chat-stream parses browser_takeover_req and browser_takeover_res into TurnTakeoverItem and settles on cancel", () => {
+    const events = [
+      {
+        seq: 1,
+        eventId: "ev_u1",
+        sessionId: "sess_tk",
+        turnIndex: 1,
+        generation: 1,
+        kind: "user_msg",
+        payload: { text: "请帮我打开内部看板" },
+        createdAt: 1000,
+      },
+      {
+        seq: 2,
+        eventId: "ev_tk_req",
+        sessionId: "sess_tk",
+        turnIndex: 1,
+        generation: 1,
+        kind: "browser_takeover_req",
+        payload: {
+          takeoverId: "tk_001",
+          nodeId: "node_a",
+          profileId: "work-sso",
+          leaseId: "lease_7",
+          origin: "bot_request",
+          status: "waiting_human",
+          reason: "需要完成企业 SSO 二次认证",
+          hintUrl: "https://sso.example.com/mfa",
+          screenshotArtifactId: "art_snap_7",
+        },
+        createdAt: 2000,
+      },
+      {
+        seq: 3,
+        eventId: "ev_tk_res",
+        sessionId: "sess_tk",
+        turnIndex: 1,
+        generation: 1,
+        kind: "browser_takeover_res",
+        payload: {
+          takeoverId: "tk_001",
+          status: "completed",
+          resolvedBy: "owner",
+          resolvedUrl: "https://dash.example.com/home",
+          ssoStatus: "healthy",
+          resolutionNote: "已完成扫码登录",
+        },
+        createdAt: 5000,
+      },
+      {
+        seq: 4,
+        eventId: "ev_u2",
+        sessionId: "sess_tk",
+        turnIndex: 2,
+        generation: 1,
+        kind: "user_msg",
+        payload: { text: "继续第二项任务" },
+        createdAt: 6000,
+      },
+      {
+        seq: 5,
+        eventId: "ev_tk_req_2",
+        sessionId: "sess_tk",
+        turnIndex: 2,
+        generation: 1,
+        kind: "browser_takeover_req",
+        payload: {
+          takeoverId: "tk_002",
+          nodeId: "node_a",
+          profileId: "work-sso",
+          reason: "需要滑块验证",
+        },
+        createdAt: 7000,
+      },
+      {
+        seq: 6,
+        eventId: "ev_cancel_2",
+        sessionId: "sess_tk",
+        turnIndex: 2,
+        generation: 1,
+        kind: "cancelled",
+        payload: {},
+        createdAt: 8000,
+      },
+    ];
+
+    const timeline = buildConversationTimeline(events, []);
+    expect(timeline).toHaveLength(2);
+
+    const tk1 = timeline[0]!.takeovers;
+    expect(tk1).toHaveLength(1);
+    expect(tk1[0]).toMatchObject({
+      takeoverId: "tk_001",
+      nodeId: "node_a",
+      profileId: "work-sso",
+      leaseId: "lease_7",
+      status: "completed",
+      reason: "需要完成企业 SSO 二次认证",
+      hintUrl: "https://sso.example.com/mfa",
+      screenshotArtifactId: "art_snap_7",
+      resolvedBy: "owner",
+      resolvedUrl: "https://dash.example.com/home",
+      ssoStatus: "healthy",
+      resolutionNote: "已完成扫码登录",
+      createdAt: 2000,
+      resolvedAt: 5000,
+    });
+
+    // Cancelled turn settles any open takeover item cleanly
+    const tk2 = timeline[1]!.takeovers;
+    expect(tk2).toHaveLength(1);
+    expect(tk2[0]?.takeoverId).toBe("tk_002");
+    expect(tk2[0]?.status).toBe("cancelled");
+  });
+
+  it("v0.7.3 PR-2: Tauri native menu & global keydown bypass active when data-browser-takeover-input=\"true\" is focused", () => {
+    const fakeFocusedTrap = {
+      getAttribute: (name: string) => (name === BROWSER_TAKEOVER_INPUT_ATTR ? "true" : null),
+    };
+    const fakeNormalInput = {
+      getAttribute: () => null,
+    };
+
+    expect(isBrowserTakeoverInputFocused(fakeFocusedTrap)).toBe(true);
+    expect(isBrowserTakeoverInputFocused(fakeNormalInput)).toBe(false);
+    expect(isBrowserTakeoverInputFocused(null)).toBe(false);
+
+    // Global keydown bypass
+    expect(shouldBypassGlobalShortcutForBrowserTakeover(fakeFocusedTrap)).toBe(true);
+    expect(shouldBypassGlobalShortcutForBrowserTakeover(fakeNormalInput)).toBe(false);
+
+    // Native Tauri menu events bypassed while trap is focused — EXCEPT quit-requested!
+    for (const action of [
+      "open-command-palette",
+      "toggle-sidebar",
+      "reload-data",
+      "toggle-inspector",
+      "new-session",
+      "open-settings",
+    ]) {
+      expect(shouldBypassNativeMenuActionForBrowserTakeover(action, fakeFocusedTrap)).toBe(true);
+      expect(shouldBypassNativeMenuActionForBrowserTakeover(action, fakeNormalInput)).toBe(false);
+    }
+    expect(shouldBypassNativeMenuActionForBrowserTakeover("quit-requested", fakeFocusedTrap)).toBe(
+      false,
+    );
+
+    // Static integration checks across App.tsx and BrowserTakeoverView.tsx
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const appSrc = readFileSync(join(srcRoot, "App.tsx"), "utf8");
+    const browserSrc = readFileSync(join(srcRoot, "views", "BrowserTakeoverView.tsx"), "utf8");
+
+    expect(appSrc).toContain("shouldBypassNativeMenuActionForBrowserTakeover(action, document.activeElement)");
+    expect(appSrc).toContain("shouldBypassGlobalShortcutForBrowserTakeover(document.activeElement)");
+    expect(browserSrc).toContain('data-browser-takeover-input="true"');
+    expect(browserSrc).toContain("onPaste=");
+    expect(browserSrc).toContain("onTouchStart=");
+    expect(browserSrc).toContain("if (wsRef.current !== ws) return;");
+    expect(browserSrc).toContain("shouldReleaseLeaseOnUnmount(");
+    expect(browserSrc).toContain("resolveInboundDeepLinkLeaseOwnership(");
+    // Strictly ONLY the 2 ad-hoc POST /browser/lease creation sites (handleOpenProfile & handleNewTab) may assign ownership: "human_ad_hoc"
+    expect(browserSrc.match(/ownership:\s*["']human_ad_hoc["']/g)).toHaveLength(2);
+  });
 });
+
+
 
 
 
