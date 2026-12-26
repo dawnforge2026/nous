@@ -1,4 +1,5 @@
 export * from "./platform/process-tree.js";
+export * from "./platform/lifecycle.js";
 export * from "./sandbox.js";
 export * from "./host-exec.js";
 export * from "./herdr-pty.js";

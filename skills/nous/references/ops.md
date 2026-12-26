@@ -31,6 +31,25 @@ nous deploy render --profile home --os macos --role all-in-one
 nous deploy render --profile work --os windows --role node --node-bin "C:\\Program Files\\nodejs\\node.exe"
 ```
 
+## Native Detached Self-Lifecycle (Upgrade / Restart & Anti-Brick Rollback)
+```bash
+# Detached cross-platform self-restart (escapes Hub/Node process tree, resumes session on healthy startup)
+nous lifecycle restart --profile work --target all --detached --report-session <sessionId> --health-timeout-sec 30 --json
+
+# Detached self-upgrade from official GitHub Release (strict SHA256SUMS.txt verification + SQLite .backup() + 30s anti-brick auto-rollback)
+nous lifecycle upgrade --from-release v0.8.0 --profile work --detached --report-session <sessionId> --health-timeout-sec 30 --json
+
+# Detached self-upgrade from local built runtime dir or Git ref
+nous lifecycle upgrade --from-local /path/to/built-nous --profile work --detached --report-session <sessionId> --json
+
+# Inspect operation phase, backup path, rollback status & logs (works even mid-restart via --local fallback)
+nous lifecycle status --profile work --json
+nous lifecycle status <operationId> --profile work --local --json
+
+# Opt a dedicated maintenance Bot into the L2-approved `nous_lifecycle_manage` MCP tool (regular bots never see it!)
+nous bots update maintenance-bot --tool-groups all,lifecycle --json
+```
+
 ## Authentication, Live Steer, Bots, Sessions, Knowledge Drafts & Cron
 ```bash
 # Authenticate CLI against Hub control plane (Bearer token from 0600 credentials.env)

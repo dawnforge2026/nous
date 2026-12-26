@@ -259,10 +259,10 @@ describe("v0.7.2 HubServer hardening, Plan Bar, Workstream v2, Repo Files & Obse
         if (u === "https://releases.example.test/latest.json") {
           return new Response(
             JSON.stringify({
-              version: "0.7.9",
+              version: "9.9.9",
               notes: "Test mirror release",
               pub_date: "2026-12-24T00:00:00Z",
-              releaseUrl: "https://example.invalid/releases/v0.7.9",
+              releaseUrl: "https://example.invalid/releases/v9.9.9",
             }),
             { status: 200, headers: { "content-type": "application/json" } },
           );
@@ -543,8 +543,8 @@ describe("v0.7.2 HubServer hardening, Plan Bar, Workstream v2, Repo Files & Obse
     };
     expect(mirrorJson.available).toBe(true);
     expect(mirrorJson.checkFailed).toBe(false);
-    expect(mirrorJson.version).toBe("0.7.9");
-    expect(mirrorJson.latestVersion).toBe("0.7.9");
+    expect(mirrorJson.version).toBe("9.9.9");
+    expect(mirrorJson.latestVersion).toBe("9.9.9");
     expect(mirrorJson.currentVersion).toBe(HUB_VERSION);
 
     const loopbackSsrfRes = await fetch(
@@ -2127,7 +2127,7 @@ describe("v0.7.2 HubServer hardening, Plan Bar, Workstream v2, Repo Files & Obse
 
   it("[BE-P0-4] blocks SSRF endpoints/DNS/redirects, enforces 16-entry LRU cache bound, and computes real semver availability", async () => {
     // Pure helper checks
-    expect(compareSemver("0.7.9", HUB_VERSION)).toBeGreaterThan(0);
+    expect(compareSemver("9.9.9", HUB_VERSION)).toBeGreaterThan(0);
     expect(compareSemver(HUB_VERSION, HUB_VERSION)).toBe(0);
     expect(compareSemver(`v${HUB_VERSION}`, HUB_VERSION)).toBe(0);
     expect(compareSemver("0.7.1", HUB_VERSION)).toBeLessThan(0);

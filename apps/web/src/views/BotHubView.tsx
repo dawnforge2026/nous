@@ -38,6 +38,7 @@ import {
   formatRelativeTime,
   getSessionDisplayTitle,
   hubFetch,
+  DEFAULT_MCP_TOOL_GROUPS,
   MCP_TOOL_GROUP_META,
   MCP_TOOL_GROUP_PRESETS,
   MCP_TOOL_GROUPS,
@@ -903,9 +904,13 @@ export function BotHubView({
   function toggleToolGroup(group: McpToolGroup) {
     setToolGroupsList((prev) => {
       if (prev.length === 0) {
-        // Transitioning from default (auto) to explicit subset
-        const next = new Set<McpToolGroup>(MCP_TOOL_GROUPS);
-        if (group !== "core") next.delete(group);
+        // Transitioning from default (auto) to explicit subset (excludes opt-in `lifecycle` unless clicked)
+        const next = new Set<McpToolGroup>(DEFAULT_MCP_TOOL_GROUPS);
+        if (next.has(group)) {
+          if (group !== "core") next.delete(group);
+        } else {
+          next.add(group);
+        }
         return [...next].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
       }
       if (group === "core") return prev; // core is always included in explicit toolGroups
@@ -2458,7 +2463,9 @@ export function BotHubView({
                 {MCP_TOOL_GROUPS.map((grp) => {
                   const meta = MCP_TOOL_GROUP_META[grp];
                   const isDefaultAuto = toolGroupsList.length === 0;
-                  const enabled = isDefaultAuto || toolGroupsList.includes(grp);
+                  const enabled = isDefaultAuto
+                    ? DEFAULT_MCP_TOOL_GROUPS.includes(grp)
+                    : toolGroupsList.includes(grp);
                   const lockedCore = !isDefaultAuto && grp === "core";
                   return (
                     <button

@@ -78,13 +78,40 @@ export const MCP_TOOL_GROUPS = [
   "channel",
   "scheduling",
   "decisions",
+  "lifecycle",
 ] as const;
 
 export const McpToolGroupSchema = z.enum(MCP_TOOL_GROUPS);
 export type McpToolGroup = z.infer<typeof McpToolGroupSchema>;
 
+/**
+ * Privileged opt-in MCP tool groups that are NEVER enabled by default, NEVER included
+ * in legacy `null` sessions, and NEVER included in standard role presets (including `all`).
+ * Bots must explicitly include these group names in `toolGroups` to opt in.
+ */
+export const OPT_IN_MCP_TOOL_GROUPS = ["lifecycle"] as const satisfies readonly McpToolGroup[];
+
+/**
+ * Standard MCP tool groups enabled by default (and by the `all` preset) for regular bots.
+ */
+export const DEFAULT_MCP_TOOL_GROUPS = [
+  "core",
+  "delegation",
+  "workstream",
+  "git",
+  "browser",
+  "computer",
+  "channel",
+  "scheduling",
+  "decisions",
+] as const satisfies readonly McpToolGroup[];
+
+export function isOptInMcpToolGroup(group: McpToolGroup): boolean {
+  return (OPT_IN_MCP_TOOL_GROUPS as readonly McpToolGroup[]).includes(group);
+}
+
 export const MCP_TOOL_GROUP_PRESETS = {
-  all: [...MCP_TOOL_GROUPS],
+  all: [...DEFAULT_MCP_TOOL_GROUPS],
   coordinator: ["core", "delegation", "workstream", "channel", "scheduling", "decisions"],
   coder: ["core", "workstream", "git", "scheduling", "decisions"],
   "ops-cua": ["core", "browser", "computer", "channel", "scheduling", "decisions"],

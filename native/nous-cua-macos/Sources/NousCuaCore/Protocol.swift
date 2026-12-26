@@ -1,7 +1,7 @@
 import Foundation
 
 public let desktopCuaHelperName = "nous-cua-macos"
-public let desktopCuaHelperVersion = "0.7.5"
+public let desktopCuaHelperVersion = "0.8.0"
 public let desktopCuaPasswordRedacted = "[REDACTED_PASSWORD]"
 public let desktopCuaMaxPayloadBytes = 4 * 1024 * 1024
 

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -10,6 +10,7 @@ import {
 } from "@nous/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildCli, startAllInOneRuntime, startHubRuntime } from "./index.js";
+import { runLifecycleCommand, runLifecycleStatusCommand } from "./lifecycle.js";
 import {
   buildConfiguredChannelAdapters,
   initProfile,
@@ -508,7 +509,7 @@ describe("@nous/cli", () => {
     expect(execFlags).toContain("--sandbox");
     expect(execFlags).toContain("--no-sandbox");
 
-    expect(CLI_VERSION).toBe("0.7.5");
+    expect(CLI_VERSION).toBe("0.8.0");
     expect(CLI_SKILLS_MANUAL).toContain("nous bots update");
     expect(CLI_SKILLS_MANUAL).toContain("--timezone <IANA>");
     expect(CLI_SKILLS_MANUAL).toContain("--tail <n>");
@@ -1357,7 +1358,7 @@ describe("@nous/cli", () => {
     };
 
     try {
-      expect(CLI_VERSION).toBe("0.7.5");
+      expect(CLI_VERSION).toBe("0.8.0");
       expect(CLI_SKILLS_MANUAL).toContain("nous nodes dismiss-offline");
       expect(CLI_SKILLS_MANUAL).toContain("nous nodes delete");
       expect(CLI_SKILLS_MANUAL).toContain("nous workstreams bind");
@@ -4015,4 +4016,180 @@ describe("@nous/cli", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("v0.8.0 Wave 2: CLI lifecycle end-to-end anti-brick rollback -> restored Hub startup resumes origin session + offline status & docs parity", async () => {
+    const workRoot = mkdtempSync(join(tmpdir(), "nous-cli-wave2-"));
+    const profilesRoot = join(workRoot, "profiles");
+    const activeInstallDir = join(workRoot, "active-install");
+    const faultyNewDir = join(workRoot, "faulty-v080");
+    let activeHub: Awaited<ReturnType<typeof startHubRuntime>> | null = null;
+
+    try {
+      const writeFakeRuntime = (dir: string, ver: string, marker: string) => {
+        mkdirSync(join(dir, "apps", "cli", "dist"), { recursive: true });
+        mkdirSync(join(dir, "apps", "hub", "dist"), { recursive: true });
+        writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "nous-mock", version: ver }), "utf-8");
+        writeFileSync(
+          join(dir, "apps", "cli", "dist", "index.js"),
+          `if (process.argv.includes("--version")) { console.log(${JSON.stringify(ver)}); process.exit(0); }\n`,
+          "utf-8",
+        );
+        writeFileSync(join(dir, "apps", "hub", "dist", "marker.txt"), marker, "utf-8");
+      };
+
+      writeFakeRuntime(activeInstallDir, "0.7.5", "GOOD_0_7_5");
+      writeFakeRuntime(faultyNewDir, "0.8.0-bad", "FAULTY_0_8_0");
+
+      const init = initProfile({ profile: "work", baseDir: profilesRoot });
+
+      // 1. Start real Hub #1 (0.7.5), create origin session
+      activeHub = await startHubRuntime({
+        profile: "work",
+        profilesRoot,
+        port: 0,
+      });
+      activeHub.hub.orchestrator.upsertNode({
+        id: "node-cli-wave2",
+        name: "CLI Wave2 Node",
+        platform: "linux",
+        arch: "x64",
+        publicKey: "pk",
+        status: "online",
+        capabilities: { acpProviders: ["codex-acp"], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+        allowedRoots: [workRoot],
+      });
+      const bot = activeHub.hub.orchestrator.createBot({
+        id: "bot_cli_maint",
+        name: "cli-maint",
+        defaultNodeId: "node-cli-wave2",
+        defaultProvider: "codex-acp",
+        defaultModel: "gpt-5",
+        homeDir: workRoot,
+        permissionPolicy: "L1",
+        toolGroups: ["core", "lifecycle"],
+      });
+      const originSess = activeHub.hub.orchestrator.createSession({
+        botId: bot.id,
+        title: "Self Upgrade Origin",
+      });
+      const apiToken = activeHub.hub.apiToken;
+      let currentHealthUrl = activeHub.info.baseUrl;
+
+      // 2. Execute CLI lifecycle upgrade against faulty new version with real Hub restart/rollback controller!
+      const result = await runLifecycleCommand({
+        operationId: "lcr_cli_e2e_rb1",
+        action: "upgrade",
+        profile: "work",
+        profilesRoot,
+        fromLocal: faultyNewDir,
+        installDir: activeInstallDir,
+        fromVersion: "0.7.5",
+        hubHealthUrl: currentHealthUrl,
+        token: apiToken,
+        reportSessionId: originSess.id,
+        reportBotId: bot.id,
+        healthTimeoutSec: 1,
+        pollIntervalMs: 50,
+        serviceController: {
+          stop: async () => {
+            if (activeHub) {
+              await activeHub.hub.stop();
+              activeHub = null;
+            }
+          },
+          start: async () => undefined,
+          restart: async () => {
+            if (activeHub) {
+              await activeHub.hub.stop();
+              activeHub = null;
+            }
+            const marker = readFileSync(
+              join(activeInstallDir, "apps", "hub", "dist", "marker.txt"),
+              "utf-8",
+            );
+            if (marker === "FAULTY_0_8_0") {
+              // Faulty new version crashes before binding HTTP port -> /api/v1/health fails!
+              return;
+            }
+            // Restored 0.7.5 boots cleanly on the same port so watchdog verifies health!
+            const portNum = new URL(currentHealthUrl).port;
+            activeHub = await startHubRuntime({
+              profile: "work",
+              profilesRoot,
+              port: Number(portNum),
+            });
+            currentHealthUrl = activeHub.info.baseUrl;
+          },
+        },
+      });
+
+      expect(result.ok).toBe(false);
+      expect("status" in result && result.status).toBe("rolled_back");
+      expect("rollbackVerified" in result && result.rollbackVerified).toBe(true);
+      expect(
+        readFileSync(join(activeInstallDir, "apps", "hub", "dist", "marker.txt"), "utf-8"),
+      ).toBe("GOOD_0_7_5");
+
+      // 3. Restored Hub reconciles & consumes the `rolled_back` report and dispatches resume turn to originSess!
+      expect(activeHub).not.toBeNull();
+      const reconcile = await activeHub!.hub.reconcileAndConsumePendingLifecycleReports();
+      expect(reconcile.processed).toBe(1);
+      expect(reconcile.resumedSessionIds).toEqual([originSess.id]);
+
+      const reportRow = activeHub!.hub.orchestrator.getPendingLifecycleReport("lcr_cli_e2e_rb1");
+      expect(reportRow?.status).toBe("rolled_back");
+      expect(reportRow?.consumedAt).not.toBeNull();
+
+      const events = activeHub!.hub.orchestrator.listSessionEvents(originSess.id, 0);
+      const resumeUserEvent = events.find(
+        (e) => e.kind === "user_msg" && JSON.stringify(e.payload).includes("lcr_cli_e2e_rb1"),
+      );
+      expect(resumeUserEvent).toBeDefined();
+      expect(JSON.stringify(resumeUserEvent?.payload)).toContain("ROLLED_BACK");
+
+      // 4. Local offline `lifecycle status --local` reads both DB & disk status JSON cleanly
+      const localStatus = (await runLifecycleStatusCommand({
+        operationId: "lcr_cli_e2e_rb1",
+        profile: "work",
+        profilesRoot,
+        localOnly: true,
+      })) as {
+        ok: boolean;
+        source: string;
+        operation: { id: string; status: string };
+        statusFile: { phase: string; rollbackVerified?: boolean };
+      };
+      expect(localStatus.ok).toBe(true);
+      expect(localStatus.source).toBe("local");
+      expect(localStatus.operation.status).toBe("rolled_back");
+      expect(localStatus.statusFile.phase).toBe("rolled_back");
+      expect(localStatus.statusFile.rollbackVerified).toBe(true);
+
+      // 5. CLI schema + manual + bundled ops skill parity
+      const logs: string[] = [];
+      const logSpy = vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+        logs.push(String(msg ?? ""));
+      });
+      try {
+        const cli = buildCli();
+        await cli.parseAsync(["node", "nous", "schema"]);
+        const schemaOut = JSON.parse(logs.at(-1) ?? "{}") as { commands?: string[] };
+        expect(schemaOut.commands).toContain("lifecycle");
+      } finally {
+        logSpy.mockRestore();
+      }
+      expect(CLI_SKILLS_MANUAL).toContain("nous lifecycle restart");
+      expect(CLI_SKILLS_MANUAL).toContain("nous lifecycle upgrade");
+      expect(CLI_SKILLS_MANUAL).toContain("nous_lifecycle_manage");
+      const opsRef = readBundledSkill("nous/ops");
+      expect(opsRef?.markdown).toContain("nous lifecycle upgrade");
+      expect(opsRef?.markdown).toContain("nous lifecycle status");
+      expect(init.profile.profile).toBe("work");
+    } finally {
+      if (activeHub) {
+        await activeHub.hub.stop().catch(() => undefined);
+      }
+      rmSync(workRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }, 20_000);
 });
