@@ -3166,6 +3166,60 @@ describe("@nous/web cockpit utilities", () => {
     // Strictly ONLY the 2 ad-hoc POST /browser/lease creation sites (handleOpenProfile & handleNewTab) may assign ownership: "human_ad_hoc"
     expect(browserSrc.match(/ownership:\s*["']human_ad_hoc["']/g)).toHaveLength(2);
   });
+
+  it("v0.7.5: resetMacOsCuaPermissions bridge & MacOsCuaPermissionPanel stale TCC reset / no-node guidance", async () => {
+    const { resetMacOsCuaPermissions } = await import("./lib/tauri-bridge.js");
+
+    // 1. Standard browser / non-Tauri fallback returns { ok: false, supported: false }
+    const origWindow = (globalThis as unknown as { window?: unknown }).window;
+    try {
+      (globalThis as unknown as { window?: unknown }).window = undefined;
+      const webRes = await resetMacOsCuaPermissions();
+      expect(webRes.ok).toBe(false);
+      expect(webRes.supported).toBe(false);
+
+      // 2. Inside Tauri desktop, invokes `reset_macos_cua_permissions`
+      const calls: string[] = [];
+      (globalThis as unknown as { window?: unknown }).window = {
+        __TAURI_INTERNALS__: {
+          invoke: async (cmd: string) => {
+            calls.push(cmd);
+            return { ok: true, supported: true, message: "reset ok" };
+          },
+        },
+      };
+      const tauriRes = await resetMacOsCuaPermissions();
+      expect(calls).toEqual(["reset_macos_cua_permissions"]);
+      expect(tauriRes).toEqual({ ok: true, supported: true, message: "reset ok" });
+
+      // 3. Rejection from invoke returns structured failure without throwing
+      (globalThis as unknown as { window?: unknown }).window = {
+        __TAURI_INTERNALS__: {
+          invoke: async () => {
+            throw new Error("tccutil failed");
+          },
+        },
+      };
+      const errRes = await resetMacOsCuaPermissions();
+      expect(errRes.ok).toBe(false);
+      expect(errRes.supported).toBe(true);
+      expect(errRes.message).toContain("tccutil failed");
+    } finally {
+      (globalThis as unknown as { window?: unknown }).window = origWindow;
+    }
+
+    // 4. Static integration check on MacOsCuaPermissionPanel.tsx
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const panelSrc = readFileSync(join(srcRoot, "components", "MacOsCuaPermissionPanel.tsx"), "utf8");
+    expect(panelSrc).toContain("resetMacOsCuaPermissions");
+    expect(panelSrc).toContain("重置旧版授权缓存");
+    expect(panelSrc).toContain(
+      "升级版本后若系统设置开关已亮但仍显示未授权，可先点「重置旧版授权缓存」清除旧签名指纹后再重新勾选。",
+    );
+    expect(panelSrc).toContain("当前 Hub 暂无在线的 macOS 节点");
+    // Recheck button must remain visible even when node is null
+    expect(panelSrc).not.toMatch(/\{node\s*&&\s*\(\s*<button[^>]*onClick=\{[^}]*handleRecheckPermissions/);
+  });
 });
 
 

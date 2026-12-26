@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import {
   CheckCircle2,
@@ -6,6 +6,7 @@ import {
   FolderOpen,
   HelpCircle,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   XCircle,
@@ -21,6 +22,7 @@ import { isMacOS } from "../lib/platform.js";
 import {
   isTauriDesktop,
   openMacOsPrivacyPane,
+  resetMacOsCuaPermissions,
   revealCuaHelperInFinder,
   triggerMacOsCuaPermissionPrompt,
   type MacOsCuaPermissionKind,
@@ -64,6 +66,10 @@ export function MacOsCuaPermissionPanel({
 }: MacOsCuaPermissionPanelProps) {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [overrideCaps, setOverrideCaps] = useState<DesktopCuaCapabilitiesSummary | null>(null);
+
+  useEffect(() => {
+    setOverrideCaps(null);
+  }, [hubUrl, node?.id]);
 
   const canRunMacNativeActions = isTauriDesktop() && isMacOS();
   const desktopCua = overrideCaps ?? node?.capabilities.desktopCua ?? null;
@@ -110,14 +116,34 @@ export function MacOsCuaPermissionPanel({
     }
   }
 
+  async function handleResetTccCache() {
+    setBusyAction("reset-tcc");
+    try {
+      const res = await resetMacOsCuaPermissions();
+      if (res.ok) {
+        setOverrideCaps(null);
+        toast.success(
+          "已清除旧版授权缓存，请依次点击「一键申请」重新添加并勾选 NousCuaHelper，完成后点击「重新检测权限」",
+        );
+      } else {
+        toast.error(res.message || "重置旧版授权缓存失败");
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
   async function handleRecheckPermissions() {
     if (!node) {
       onRefreshNodes?.();
-      toast.info("已触发节点状态刷新");
+      toast.info(
+        "当前 Hub 暂无在线的 macOS 节点；已刷新节点列表，请确认本机 macOS node-agent 已连接至当前 Hub 后再检测权限",
+      );
       return;
     }
     if (node.status !== "online") {
-      toast.warning(`节点「${formatNodeDisplay(node)}」当前离线，无法重新检测权限`);
+      onRefreshNodes?.();
+      toast.warning(`节点「${formatNodeDisplay(node)}」当前离线，已刷新节点列表；请待节点上线后再重新检测权限`);
       return;
     }
     setBusyAction("recheck");
@@ -289,20 +315,45 @@ export function MacOsCuaPermissionPanel({
               <FolderOpen size={12} />
               <span>在 Finder 中显示 Helper</span>
             </button>
+            {!bothGranted && (
+              <button
+                type="button"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                disabled={busyAction !== null}
+                onClick={() => void handleResetTccCache()}
+              >
+                <RotateCcw size={12} />
+                <span>{busyAction === "reset-tcc" ? "重置中..." : "重置旧版授权缓存"}</span>
+              </button>
+            )}
           </>
         )}
-        {node && (
-          <button
-            type="button"
-            className="ui-btn ui-btn-primary ui-btn-xs"
-            disabled={busyAction !== null || node.status !== "online"}
-            onClick={() => void handleRecheckPermissions()}
-          >
-            <RefreshCw size={12} />
-            <span>{busyAction === "recheck" ? "检测中..." : "重新检测权限"}</span>
-          </button>
-        )}
+        <button
+          type="button"
+          className="ui-btn ui-btn-primary ui-btn-xs"
+          disabled={busyAction !== null}
+          onClick={() => void handleRecheckPermissions()}
+        >
+          <RefreshCw size={12} />
+          <span>{busyAction === "recheck" ? "检测中..." : "重新检测权限"}</span>
+        </button>
       </div>
+
+      {!bothGranted && canRunMacNativeActions && (
+        <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
+          升级版本后若系统设置开关已亮但仍显示未授权，可先点「重置旧版授权缓存」清除旧签名指纹后再重新勾选。
+        </div>
+      )}
+
+      {!node ? (
+        <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
+          当前 Hub 暂无在线的 macOS 节点，请在本机启动 macOS node-agent 连接至当前 Hub 后再点击「重新检测权限」。
+        </div>
+      ) : node.status !== "online" ? (
+        <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
+          节点「{formatNodeDisplay(node)}」当前离线，待节点上线后即可重新检测 Desktop CUA 权限。
+        </div>
+      ) : null}
     </div>
   );
 }

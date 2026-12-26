@@ -122,6 +122,8 @@ public struct FilteredWindowResult: Equatable, Sendable {
 /// 5. Degenerate or non-regular offscreen windows, while retaining real windows of `.regular` GUI apps
 ///    residing on other macOS Desktop / Fullscreen Spaces (not phantom menu-bar strips, with either
 ///    real window dimensions `>= 100x80` or a non-empty `rawTitle`) as well as genuinely hidden/minimized windows.
+/// 6. Phantom offscreen `500×500` AppKit/WindowServer backing shell windows when the same `ownerPid`
+///    already has at least one other retained window.
 ///
 /// Assigns `focused = true` strictly to a single onscreen, non-minimized, non-phantom window
 /// owned by `frontmostPid` (preferring the window matching `AXFocusedWindow` when available).
@@ -129,6 +131,8 @@ public enum WindowFilter {
     public static let maxMenuBarStripHeight: Double = 44.0
     public static let minOtherSpaceWindowWidth: Double = 100.0
     public static let minOtherSpaceWindowHeight: Double = 80.0
+    public static let appKitBackingShellSize: Double = 500.0
+    public static let appKitBackingShellTolerance: Double = 1.0
 
     public static let systemChromeBundleIds: Set<String> = [
         "com.apple.dock",
@@ -206,6 +210,73 @@ public enum WindowFilter {
             return false
         }
         return rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Returns `true` when an offscreen non-hidden, non-minimized window matches macOS's
+    /// phantom `500×500` AppKit/WindowServer backing shell heuristic (exact `500×500 ± 1pt`
+    /// with an empty title or a title case-insensitively matching `ownerName`).
+    public static func isOffscreenAppKitBackingShellCandidate(
+        bounds: Rect,
+        rawTitle: String,
+        ownerName: String?,
+        isOnScreen: Bool,
+        isAppHidden: Bool,
+        isMinimizedViaAX: Bool
+    ) -> Bool {
+        guard !isOnScreen && !isAppHidden && !isMinimizedViaAX else {
+            return false
+        }
+        guard bounds.width.isFinite && bounds.height.isFinite,
+              abs(bounds.width - appKitBackingShellSize) <= appKitBackingShellTolerance,
+              abs(bounds.height - appKitBackingShellSize) <= appKitBackingShellTolerance else {
+            return false
+        }
+        let trimmedTitle = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedTitle.isEmpty {
+            return true
+        }
+        if let owner = ownerName?.trimmingCharacters(in: .whitespacesAndNewlines), !owner.isEmpty {
+            return trimmedTitle.caseInsensitiveCompare(owner) == .orderedSame
+        }
+        return false
+    }
+
+    /// Post-filters retained windows to drop phantom offscreen `500×500` AppKit backing shell
+    /// windows ONLY when the same `ownerPid` has at least one other retained window in the list.
+    public static func filterOffscreenAppKitBackingShells<T>(
+        _ items: [T],
+        ownerPid: (T) -> Int32,
+        bounds: (T) -> Rect,
+        rawTitle: (T) -> String,
+        ownerName: (T) -> String?,
+        isOnScreen: (T) -> Bool,
+        isAppHidden: (T) -> Bool,
+        isMinimizedViaAX: (T) -> Bool
+    ) -> [T] {
+        var remainingByPid: [Int32: Int] = [:]
+        for item in items {
+            remainingByPid[ownerPid(item), default: 0] += 1
+        }
+
+        var filtered: [T] = []
+        filtered.reserveCapacity(items.count)
+        for item in items {
+            let pid = ownerPid(item)
+            let isShell = isOffscreenAppKitBackingShellCandidate(
+                bounds: bounds(item),
+                rawTitle: rawTitle(item),
+                ownerName: ownerName(item),
+                isOnScreen: isOnScreen(item),
+                isAppHidden: isAppHidden(item),
+                isMinimizedViaAX: isMinimizedViaAX(item)
+            )
+            if isShell, (remainingByPid[pid] ?? 0) > 1 {
+                remainingByPid[pid] = (remainingByPid[pid] ?? 1) - 1
+                continue
+            }
+            filtered.append(item)
+        }
+        return filtered
     }
 
     public static func evaluateCandidate(
@@ -318,8 +389,13 @@ public enum WindowFilter {
         frontmostPid: Int32,
         focusedAXHint: FocusedAXWindowHint? = nil
     ) -> [FilteredWindowResult] {
-        var kept: [FocusedWindowCandidate] = []
-        kept.reserveCapacity(candidates.count)
+        struct RetainedItem {
+            let candidate: WindowFilterCandidate
+            let focused: FocusedWindowCandidate
+        }
+
+        var retained: [RetainedItem] = []
+        retained.reserveCapacity(candidates.count)
 
         for candidate in candidates {
             let decision = evaluateCandidate(
@@ -344,18 +420,32 @@ public enum WindowFilter {
             let displayTitle = candidate.rawTitle.isEmpty
                 ? (candidate.ownerName ?? candidate.bundleId ?? candidate.windowId)
                 : candidate.rawTitle
-            kept.append(
-                FocusedWindowCandidate(
-                    windowId: candidate.windowId,
-                    pid: candidate.ownerPid,
-                    rawTitle: candidate.rawTitle,
-                    title: displayTitle,
-                    bounds: candidate.bounds,
-                    isOnScreen: candidate.isOnScreen,
-                    minimized: minimized
+            retained.append(
+                RetainedItem(
+                    candidate: candidate,
+                    focused: FocusedWindowCandidate(
+                        windowId: candidate.windowId,
+                        pid: candidate.ownerPid,
+                        rawTitle: candidate.rawTitle,
+                        title: displayTitle,
+                        bounds: candidate.bounds,
+                        isOnScreen: candidate.isOnScreen,
+                        minimized: minimized
+                    )
                 )
             )
         }
+
+        let kept = filterOffscreenAppKitBackingShells(
+            retained,
+            ownerPid: { $0.candidate.ownerPid },
+            bounds: { $0.candidate.bounds },
+            rawTitle: { $0.candidate.rawTitle },
+            ownerName: { $0.candidate.ownerName },
+            isOnScreen: { $0.candidate.isOnScreen },
+            isAppHidden: { $0.candidate.isAppHidden },
+            isMinimizedViaAX: { $0.candidate.isMinimizedViaAX }
+        ).map { $0.focused }
 
         let focusedId = selectFocusedWindowId(
             candidates: kept,

@@ -1109,4 +1109,144 @@ final class NousCuaCoreTests: XCTestCase {
             ]
         )
     }
+
+    func testWindowFilterDropsOffscreen500x500AppKitBackingShellsOnlyWhenCoexisting() {
+        let editorPid: Int32 = 5001
+        let browserPid: Int32 = 5002
+        let standalonePid: Int32 = 5003
+        let notesPid: Int32 = 5004
+        let hiddenPid: Int32 = 5005
+        let selfPid: Int32 = 9999
+
+        let candidates: [WindowFilterCandidate] = [
+            // 1a. Offscreen 500x500 backing window (empty title) coexisting with real 1728x1084 main window -> DROPPED.
+            WindowFilterCandidate(
+                windowId: "win_macos_5001_601",
+                ownerPid: editorPid,
+                bounds: Rect(x: 0, y: 617, width: 500, height: 500),
+                rawTitle: "",
+                ownerName: "Editor",
+                bundleId: "com.example.editor",
+                isOnScreen: false,
+                isAppHidden: false,
+                isMinimizedViaAX: false
+            ),
+            // 1b. Offscreen 500x500 backing window (title matches ownerName case-insensitively) -> DROPPED.
+            WindowFilterCandidate(
+                windowId: "win_macos_5001_602",
+                ownerPid: editorPid,
+                bounds: Rect(x: 0, y: 617, width: 500.5, height: 499.5),
+                rawTitle: "  editor  ",
+                ownerName: "Editor",
+                bundleId: "com.example.editor",
+                isOnScreen: false,
+                isAppHidden: false,
+                isMinimizedViaAX: false
+            ),
+            // 1c. Real 1728x1084 main window of the same PID -> KEPT.
+            WindowFilterCandidate(
+                windowId: "win_macos_5001_603",
+                ownerPid: editorPid,
+                bounds: Rect(x: 0, y: 33, width: 1728, height: 1084),
+                rawTitle: "Project - Editor",
+                ownerName: "Editor",
+                bundleId: "com.example.editor",
+                isOnScreen: true
+            ),
+            // 2. On-screen 500x500 window coexisting with a main window of the same PID -> KEPT.
+            WindowFilterCandidate(
+                windowId: "win_macos_5002_701",
+                ownerPid: browserPid,
+                bounds: Rect(x: 120, y: 120, width: 500, height: 500),
+                rawTitle: "Browser",
+                ownerName: "Browser",
+                bundleId: "com.example.browser",
+                isOnScreen: true
+            ),
+            WindowFilterCandidate(
+                windowId: "win_macos_5002_702",
+                ownerPid: browserPid,
+                bounds: Rect(x: 0, y: 33, width: 1440, height: 900),
+                rawTitle: "Home - Browser",
+                ownerName: "Browser",
+                bundleId: "com.example.browser",
+                isOnScreen: true
+            ),
+            // 3. Offscreen 500x500 window that is the ONLY window of that PID -> KEPT.
+            WindowFilterCandidate(
+                windowId: "win_macos_5003_801",
+                ownerPid: standalonePid,
+                bounds: Rect(x: 0, y: 617, width: 500, height: 500),
+                rawTitle: "StandaloneApp",
+                ownerName: "StandaloneApp",
+                bundleId: "com.example.standalone",
+                isOnScreen: false,
+                isAppHidden: false,
+                isMinimizedViaAX: false
+            ),
+            // 4. Offscreen 500x500 window with a distinct document title (not equal to ownerName) -> KEPT.
+            WindowFilterCandidate(
+                windowId: "win_macos_5004_901",
+                ownerPid: notesPid,
+                bounds: Rect(x: 40, y: 80, width: 500, height: 500),
+                rawTitle: "Release Checklist.md",
+                ownerName: "Notes",
+                bundleId: "com.example.notes",
+                isOnScreen: false,
+                isAppHidden: false,
+                isMinimizedViaAX: false
+            ),
+            WindowFilterCandidate(
+                windowId: "win_macos_5004_902",
+                ownerPid: notesPid,
+                bounds: Rect(x: 0, y: 33, width: 1280, height: 800),
+                rawTitle: "All Notes",
+                ownerName: "Notes",
+                bundleId: "com.example.notes",
+                isOnScreen: true
+            ),
+            // 5. Hidden/minimized 500x500 window coexisting with another window -> KEPT (minimized: true).
+            WindowFilterCandidate(
+                windowId: "win_macos_5005_951",
+                ownerPid: hiddenPid,
+                bounds: Rect(x: 0, y: 617, width: 500, height: 500),
+                rawTitle: "Utility",
+                ownerName: "Utility",
+                bundleId: "com.example.utility",
+                isOnScreen: false,
+                isAppHidden: false,
+                isMinimizedViaAX: true
+            ),
+            WindowFilterCandidate(
+                windowId: "win_macos_5005_952",
+                ownerPid: hiddenPid,
+                bounds: Rect(x: 80, y: 80, width: 900, height: 600),
+                rawTitle: "Utility Main",
+                ownerName: "Utility",
+                bundleId: "com.example.utility",
+                isOnScreen: true
+            )
+        ]
+
+        let results = WindowFilter.filterAndResolveFocus(
+            candidates: candidates,
+            selfPid: selfPid,
+            frontmostPid: editorPid,
+            focusedAXHint: nil
+        )
+
+        XCTAssertEqual(
+            results,
+            [
+                FilteredWindowResult(windowId: "win_macos_5001_603", minimized: false, focused: true),
+                FilteredWindowResult(windowId: "win_macos_5002_701", minimized: false, focused: false),
+                FilteredWindowResult(windowId: "win_macos_5002_702", minimized: false, focused: false),
+                FilteredWindowResult(windowId: "win_macos_5003_801", minimized: false, focused: false),
+                FilteredWindowResult(windowId: "win_macos_5004_901", minimized: false, focused: false),
+                FilteredWindowResult(windowId: "win_macos_5004_902", minimized: false, focused: false),
+                FilteredWindowResult(windowId: "win_macos_5005_951", minimized: true, focused: false),
+                FilteredWindowResult(windowId: "win_macos_5005_952", minimized: false, focused: false)
+            ]
+        )
+    }
 }

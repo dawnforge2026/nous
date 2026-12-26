@@ -10,13 +10,144 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  verify:
+  changes:
+    name: Detect Changed Paths
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    outputs:
+      run_macos: ${{ steps.filter.outputs.run_macos }}
+      run_windows: ${{ steps.filter.outputs.run_windows }}
+      run_tauri_rust: ${{ steps.filter.outputs.run_tauri_rust }}
+      run_win_cua_rust: ${{ steps.filter.outputs.run_win_cua_rust }}
+      preview_macos_cua: ${{ steps.filter.outputs.preview_macos_cua }}
+      preview_win_cua: ${{ steps.filter.outputs.preview_win_cua }}
+    steps:
+      - name: Checkout git history for PR path diff
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          # Push to main (or any non-PR event) unconditionally runs the full 3-OS matrix.
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            {
+              echo "run_macos=true"
+              echo "run_windows=true"
+              echo "run_tauri_rust=true"
+              echo "run_win_cua_rust=true"
+              echo "preview_macos_cua=false"
+              echo "preview_win_cua=false"
+            } >> "${GITHUB_OUTPUT}"
+            echo "Non-PR event (${EVENT_NAME}): enabling full 3-OS verification matrix."
+            exit 0
+          fi
+
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "${BASE_SHA}" || true
+          fi
+          if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "${HEAD_SHA}" || true
+          fi
+
+          CHANGED_FILES=""
+          if git diff --name-only "${BASE_SHA}...${HEAD_SHA}" > /tmp/changed_files.txt 2>/dev/null; then
+            CHANGED_FILES="$(cat /tmp/changed_files.txt)"
+          elif git diff --name-only "${BASE_SHA}" "${HEAD_SHA}" > /tmp/changed_files.txt 2>/dev/null; then
+            CHANGED_FILES="$(cat /tmp/changed_files.txt)"
+          else
+            echo "::warning::Unable to compute git diff for PR; falling back to full 3-OS matrix."
+            {
+              echo "run_macos=true"
+              echo "run_windows=true"
+              echo "run_tauri_rust=true"
+              echo "run_win_cua_rust=true"
+              echo "preview_macos_cua=false"
+              echo "preview_win_cua=false"
+            } >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          echo "=== Changed files ==="
+          echo "${CHANGED_FILES}"
+
+          run_macos=false
+          run_windows=false
+          run_tauri_rust=false
+          run_win_cua_rust=false
+          preview_macos_cua=false
+          preview_win_cua=false
+
+          while IFS= read -r file; do
+            [ -z "${file}" ] && continue
+            case "${file}" in
+              .github/workflows/*|pnpm-lock.yaml|Cargo.lock|*/Cargo.lock)
+                run_macos=true
+                run_windows=true
+                run_tauri_rust=true
+                run_win_cua_rust=true
+                ;;
+            esac
+            case "${file}" in
+              native/nous-cua-macos/*)
+                run_macos=true
+                preview_macos_cua=true
+                ;;
+            esac
+            case "${file}" in
+              native/nous-cua-win/*)
+                run_windows=true
+                run_win_cua_rust=true
+                preview_win_cua=true
+                ;;
+            esac
+            case "${file}" in
+              apps/desktop-tauri/*)
+                run_macos=true
+                run_windows=true
+                run_tauri_rust=true
+                ;;
+            esac
+            case "${file}" in
+              packages/protocol/*)
+                run_macos=true
+                run_windows=true
+                run_win_cua_rust=true
+                ;;
+            esac
+            case "${file}" in
+              packages/node-runtimes/*)
+                run_macos=true
+                run_windows=true
+                ;;
+            esac
+          done <<< "${CHANGED_FILES}"
+
+          {
+            echo "run_macos=${run_macos}"
+            echo "run_windows=${run_windows}"
+            echo "run_tauri_rust=${run_tauri_rust}"
+            echo "run_win_cua_rust=${run_win_cua_rust}"
+            echo "preview_macos_cua=${preview_macos_cua}"
+            echo "preview_win_cua=${preview_win_cua}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Matrix decisions: run_macos=${run_macos} run_windows=${run_windows} run_tauri_rust=${run_tauri_rust} run_win_cua_rust=${run_win_cua_rust} preview_macos_cua=${preview_macos_cua} preview_win_cua=${preview_win_cua}"
+
+  verify-ubuntu:
+    name: Verify (ubuntu-latest)
+    needs: [changes]
     timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
@@ -40,28 +171,194 @@ jobs:
         run: pnpm test
 
       - name: Install Linux Tauri v2 system libraries
-        if: runner.os == 'Linux'
+        if: needs.changes.outputs.run_tauri_rust == 'true'
         shell: bash
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
 
       - name: Restore Rust Cargo cache
+        if: needs.changes.outputs.run_tauri_rust == 'true' || needs.changes.outputs.run_win_cua_rust == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             apps/desktop-tauri/src-tauri
             native/nous-cua-win
-          shared-key: ci-rust-${{ runner.os }}
+          shared-key: ci-rust-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Compile & test Tauri v2 desktop thin shell (3-OS Rust)
+      - name: Compile & test Tauri v2 desktop thin shell (Linux Rust)
+        if: needs.changes.outputs.run_tauri_rust == 'true'
         run: cargo test --manifest-path apps/desktop-tauri/src-tauri/Cargo.toml
 
-      - name: Compile & test Windows native CUA helper (Linux & Windows Rust)
-        if: runner.os == 'Linux' || runner.os == 'Windows'
+      - name: Compile & test Windows native CUA helper (Linux Rust)
+        if: needs.changes.outputs.run_win_cua_rust == 'true'
         run: cargo test --manifest-path native/nous-cua-win/Cargo.toml
 
+  verify-macos:
+    name: Verify (macos-15)
+    needs: [changes]
+    if: needs.changes.outputs.run_macos == 'true'
+    timeout-minutes: 25
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all packages and apps
+        run: pnpm build
+
+      - name: Typecheck all packages and apps
+        run: pnpm typecheck
+
+      - name: Run unit & E2E tests
+        run: pnpm test
+
+      - name: Restore Rust Cargo cache
+        if: needs.changes.outputs.run_tauri_rust == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop-tauri/src-tauri
+          shared-key: ci-rust-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Compile & test Tauri v2 desktop thin shell (macOS Rust)
+        if: needs.changes.outputs.run_tauri_rust == 'true'
+        run: cargo test --manifest-path apps/desktop-tauri/src-tauri/Cargo.toml
+
       - name: Compile & test macOS native CUA helper (SwiftPM)
-        if: runner.os == 'macOS'
         shell: bash
         run: swift test --package-path native/nous-cua-macos
+
+      - name: Build PR preview macOS CUA helper bundle (arm64)
+        if: github.event_name == 'pull_request' && needs.changes.outputs.preview_macos_cua == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/pr-preview-cua-macos-arm64"
+          UPLOAD_DIR="${RUNNER_TEMP}/pr-preview-upload"
+          rm -rf "${OUT_DIR}" "${UPLOAD_DIR}"
+          mkdir -p "${UPLOAD_DIR}"
+          bash native/nous-cua-macos/Bundle/build-app-bundle.sh --arch arm64 --out-dir "${OUT_DIR}"
+          tar -czf "${UPLOAD_DIR}/pr-preview-nous-cua-macos-arm64.tar.gz" -C "${OUT_DIR}" NousCuaHelper.app
+          ls -lh "${UPLOAD_DIR}/"
+
+      - name: Upload PR preview macOS CUA helper artifact
+        if: github.event_name == 'pull_request' && needs.changes.outputs.preview_macos_cua == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-preview-nous-cua-macos-arm64
+          path: ${{ runner.temp }}/pr-preview-upload/pr-preview-nous-cua-macos-arm64.tar.gz
+          retention-days: 3
+          if-no-files-found: error
+
+  verify-windows:
+    name: Verify (windows-latest)
+    needs: [changes]
+    if: needs.changes.outputs.run_windows == 'true'
+    timeout-minutes: 25
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all packages and apps
+        run: pnpm build
+
+      - name: Typecheck all packages and apps
+        run: pnpm typecheck
+
+      - name: Run unit & E2E tests
+        run: pnpm test
+
+      - name: Restore Rust Cargo cache
+        if: needs.changes.outputs.run_tauri_rust == 'true' || needs.changes.outputs.run_win_cua_rust == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            apps/desktop-tauri/src-tauri
+            native/nous-cua-win
+          shared-key: ci-rust-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Compile & test Tauri v2 desktop thin shell (Windows Rust)
+        if: needs.changes.outputs.run_tauri_rust == 'true'
+        run: cargo test --manifest-path apps/desktop-tauri/src-tauri/Cargo.toml
+
+      - name: Compile & test Windows native CUA helper (Windows Rust)
+        if: needs.changes.outputs.run_win_cua_rust == 'true'
+        run: cargo test --manifest-path native/nous-cua-win/Cargo.toml
+
+      - name: Build PR preview Windows CUA helper binary
+        if: github.event_name == 'pull_request' && needs.changes.outputs.preview_win_cua == 'true'
+        run: cargo build --release --manifest-path native/nous-cua-win/Cargo.toml
+
+      - name: Upload PR preview Windows CUA helper artifact
+        if: github.event_name == 'pull_request' && needs.changes.outputs.preview_win_cua == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-preview-nous-cua-win
+          path: native/nous-cua-win/target/release/nous-cua-win.exe
+          retention-days: 3
+          if-no-files-found: error
+
+  ci-gate:
+    name: CI Gate
+    needs: [changes, verify-ubuntu, verify-macos, verify-windows]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all applicable CI jobs succeeded
+        shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          UBUNTU_RESULT: ${{ needs.verify-ubuntu.result }}
+          MACOS_RESULT: ${{ needs.verify-macos.result }}
+          WINDOWS_RESULT: ${{ needs.verify-windows.result }}
+          RUN_MACOS: ${{ needs.changes.outputs.run_macos }}
+          RUN_WINDOWS: ${{ needs.changes.outputs.run_windows }}
+        run: |
+          set -euo pipefail
+          echo "changes=${CHANGES_RESULT} verify-ubuntu=${UBUNTU_RESULT} verify-macos=${MACOS_RESULT} (expected=${RUN_MACOS}) verify-windows=${WINDOWS_RESULT} (expected=${RUN_WINDOWS})"
+
+          if [ "${CHANGES_RESULT}" != "success" ] || [ "${UBUNTU_RESULT}" != "success" ]; then
+            echo "::error::Core CI job failed (changes=${CHANGES_RESULT}, verify-ubuntu=${UBUNTU_RESULT})."
+            exit 1
+          fi
+
+          if [ "${RUN_MACOS}" = "true" ]; then
+            if [ "${MACOS_RESULT}" != "success" ]; then
+              echo "::error::verify-macos was required but finished with result=${MACOS_RESULT}."
+              exit 1
+            fi
+          elif [ "${MACOS_RESULT}" != "success" ] && [ "${MACOS_RESULT}" != "skipped" ]; then
+            echo "::error::verify-macos finished with unexpected result=${MACOS_RESULT}."
+            exit 1
+          fi
+
+          if [ "${RUN_WINDOWS}" = "true" ]; then
+            if [ "${WINDOWS_RESULT}" != "success" ]; then
+              echo "::error::verify-windows was required but finished with result=${WINDOWS_RESULT}."
+              exit 1
+            fi
+          elif [ "${WINDOWS_RESULT}" != "success" ] && [ "${WINDOWS_RESULT}" != "skipped" ]; then
+            echo "::error::verify-windows finished with unexpected result=${WINDOWS_RESULT}."
+            exit 1
+          fi
+
+          echo "All applicable CI checks passed."
