@@ -58,6 +58,8 @@ export const TaskTraceSessionSchema = z.object({
   peakContextTokens: z.number().int().nonnegative(),
   contextWindowTokens: z.number().int().positive(),
   rolledOverTo: z.string().nullable(),
+  forkedFromSessionId: z.string().nullable().optional(),
+  forkedAtTurn: z.number().int().nonnegative().nullable().optional(),
   rolloverReason: z.string().nullable().optional(),
   continuityBrief: z.string().nullable().optional(),
   tokens: TokenQuadrantSchema,
@@ -99,6 +101,7 @@ export const TaskTraceEdgeRoundSchema = z.object({
   fromSessionId: z.string().min(1),
   title: z.string().nullable(),
   isContinuation: z.boolean(),
+  forkedAtTurn: z.number().int().nonnegative().nullable().optional(),
   createdAt: z.number().int().positive(),
   status: SessionStatusSchema,
 });
@@ -107,7 +110,7 @@ export type TaskTraceEdgeRound = z.infer<typeof TaskTraceEdgeRoundSchema>;
 export const TaskTraceEdgeSchema = z.object({
   fromBotId: z.string().min(1),
   toBotId: z.string().min(1),
-  kind: z.literal("delegation"),
+  kind: z.enum(["delegation", "fork"]),
   roundCount: z.number().int().nonnegative(),
   reportCount: z.number().int().nonnegative(),
   rounds: z.array(TaskTraceEdgeRoundSchema),

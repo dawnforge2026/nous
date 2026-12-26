@@ -33,6 +33,7 @@ export const ProviderCapabilitiesSchema = z.object({
   supportsToolInterception: z.boolean(),
   supportsNativeRollback: z.boolean(),
   supportsMcpOverAcp: z.boolean(),
+  supportsNativeFork: z.boolean().optional(),
 });
 export type ProviderCapabilities = z.infer<typeof ProviderCapabilitiesSchema>;
 
@@ -244,7 +245,7 @@ export const NodeRecordSchema = z.object({
 });
 export type NodeRecordDto = z.infer<typeof NodeRecordSchema>;
 
-export const SessionEdgeKindSchema = z.enum(["root", "delegation", "rollover"]);
+export const SessionEdgeKindSchema = z.enum(["root", "delegation", "rollover", "fork"]);
 export type SessionEdgeKind = z.infer<typeof SessionEdgeKindSchema>;
 
 export const ToolCategorySchema = z.enum([
@@ -416,6 +417,8 @@ export const SessionRecordSchema = z.object({
   totalOutputTokens: z.number().int().nonnegative(),
   continuityBrief: z.string().nullable(),
   rolledOverTo: z.string().nullable().optional(),
+  forkedFromSessionId: z.string().nullable().optional(),
+  forkedAtTurn: z.number().int().nonnegative().nullable().optional(),
   latestPlan: SessionPlanSnapshotSchema.nullable().optional(),
   effectiveToolGroups: z.array(McpToolGroupSchema).nullable().optional(),
   archived: z.boolean(),

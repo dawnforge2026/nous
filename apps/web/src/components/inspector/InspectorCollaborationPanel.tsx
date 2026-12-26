@@ -1,0 +1,1269 @@
+import { useMemo, useState } from "react";
+import { toast } from "sonner";
+import {
+  AlertTriangle,
+  Brain,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Copy,
+  Loader2,
+  OctagonX,
+  RefreshCw,
+  ShieldAlert,
+  Wrench,
+  Zap,
+} from "lucide-react";
+import type {
+  TaskTraceAnomaly,
+  TaskTraceBot,
+  TaskTraceResponse,
+  TaskTraceSession,
+} from "../../lib/api.js";
+import {
+  computeCacheHitPercent,
+  formatToolPayload,
+  parseChannelMessage,
+  type ConversationTurn,
+  type ToolExecutionStep,
+} from "../../lib/chat-stream.js";
+import { copyTextToClipboard } from "../../lib/platform.js";
+import {
+  extractQuickReplyOptions,
+  formatDurationHuman,
+  formatRolloverBadge,
+  formatTokenCompact,
+  getSessionStatusMeta,
+  getTokenMetricValue,
+  sanitizeSessionTitle,
+  TOKEN_METRIC_LABELS,
+  type TokenMetricMode,
+} from "../../lib/rollover-chains.js";
+import { MarkdownRenderer } from "../MarkdownRenderer.js";
+import { TaskCollaborationGraph } from "../TaskCollaborationGraph.js";
+import {
+  computeTokenSankeyFlowTotal,
+  getBotVizColor,
+  TokenFinOpsSankey,
+} from "../TokenFinOpsSankey.js";
+
+export const TRACE_METRIC_ORDER: readonly TokenMetricMode[] = ["gross", "uncached", "weighted"];
+export const TRACE_REFRESH_THROTTLE_MS = 1800;
+
+export function ChildTurnToolsCompact({ tools }: { tools: ToolExecutionStep[] }) {
+  const [open, setOpen] = useState(false);
+  const [stepOpen, setStepOpen] = useState<Record<string, boolean>>({});
+  if (tools.length === 0) return null;
+
+  const running = tools.find((t) => t.status === "running");
+  const cancelled = !running && tools.some((t) => t.status === "cancelled");
+  const errCount = tools.filter((t) => t.status === "error").length;
+  const totalMs = tools.reduce((acc, t) => acc + (t.durationMs ?? 0), 0);
+
+  return (
+    <div
+      style={{
+        border: "1px solid var(--border-hairline)",
+        borderRadius: 8,
+        background: "var(--bg-subtle)",
+        overflow: "hidden",
+      }}
+    >
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        style={{
+          width: "100%",
+          border: "none",
+          background: "transparent",
+          padding: "5px 9px",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 6,
+          fontSize: 11.5,
+          color: "var(--text-secondary)",
+          cursor: "pointer",
+          textAlign: "left",
+        }}
+      >
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+          {running ? (
+            <Loader2 size={12} className="animate-spin" color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+          ) : cancelled ? (
+            <OctagonX size={12} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+          ) : (
+            <Check size={12} color={errCount > 0 ? "var(--status-warn)" : "var(--status-ok)"} style={{ flexShrink: 0 }} />
+          )}
+          <span style={{ fontWeight: 500, whiteSpace: "nowrap", flexShrink: 0 }}>
+            {running
+              ? `执行中 · ${running.label}`
+              : cancelled
+                ? `已中止 (${tools.length} 步工具)`
+                : `工具调用 ${tools.length} 步${totalMs > 0 ? ` · ${formatDurationHuman(totalMs)}` : ""}`}
+          </span>
+          {errCount > 0 && (
+            <span className="ui-badge ui-badge-danger" style={{ flexShrink: 0 }}>
+              {errCount} 错
+            </span>
+          )}
+        </span>
+        {open ? <ChevronDown size={12} style={{ flexShrink: 0 }} /> : <ChevronRight size={12} style={{ flexShrink: 0 }} />}
+      </button>
+
+      {open && (
+        <div style={{ borderTop: "1px solid var(--border-hairline)", background: "var(--bg-surface)" }}>
+          {tools.map((step) => {
+            const expanded = Boolean(stepOpen[step.id]);
+            return (
+              <div key={step.id} style={{ borderBottom: "1px solid var(--border-hairline)" }}>
+                <button
+                  type="button"
+                  onClick={() => setStepOpen((prev) => ({ ...prev, [step.id]: !prev[step.id] }))}
+                  style={{
+                    width: "100%",
+                    border: "none",
+                    background: "transparent",
+                    padding: "5px 9px",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 6,
+                    fontSize: 11.5,
+                    color: step.status === "cancelled" ? "var(--text-muted)" : "var(--text-primary)",
+                    cursor: "pointer",
+                    textAlign: "left",
+                  }}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                    <Wrench size={11} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                    <span style={{ fontWeight: 500, whiteSpace: "nowrap", flexShrink: 0 }}>{step.label}</span>
+                    {step.detail && (
+                      <span
+                        className="mono"
+                        style={{
+                          fontSize: 10.5,
+                          color: "var(--text-muted)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {step.detail}
+                      </span>
+                    )}
+                  </span>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                    {step.status === "cancelled" && <span className="ui-badge">已中止</span>}
+                    {step.durationMs !== undefined && (
+                      <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
+                        {formatDurationHuman(step.durationMs)}
+                      </span>
+                    )}
+                    {expanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                  </span>
+                </button>
+                {expanded && (
+                  <div style={{ padding: "0 9px 8px", display: "flex", flexDirection: "column", gap: 6 }}>
+                    {step.input !== undefined && (
+                      <pre
+                        className="mono"
+                        style={{
+                          margin: 0,
+                          padding: 6,
+                          borderRadius: 6,
+                          background: "var(--bg-code)",
+                          fontSize: 11,
+                          overflowX: "auto",
+                          maxHeight: 140,
+                          whiteSpace: "pre-wrap",
+                          wordBreak: "break-word",
+                        }}
+                      >
+                        {formatToolPayload(step.input).slice(0, 1500)}
+                      </pre>
+                    )}
+                    {step.output !== undefined && (
+                      <pre
+                        className="mono"
+                        style={{
+                          margin: 0,
+                          padding: 6,
+                          borderRadius: 6,
+                          background: step.isError ? "var(--status-danger-bg)" : "var(--bg-code)",
+                          color: step.isError ? "var(--status-danger)" : "var(--text-primary)",
+                          fontSize: 11,
+                          overflowX: "auto",
+                          maxHeight: 160,
+                          whiteSpace: "pre-wrap",
+                          wordBreak: "break-word",
+                        }}
+                      >
+                        {formatToolPayload(step.output).slice(0, 2000)}
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ChildThinkingCompact({ text, durationMs }: { text: string; durationMs?: number }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div
+      style={{
+        border: "1px solid var(--border-hairline)",
+        borderRadius: 8,
+        background: "var(--bg-subtle)",
+        overflow: "hidden",
+      }}
+    >
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        style={{
+          width: "100%",
+          border: "none",
+          background: "transparent",
+          padding: "5px 9px",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 6,
+          fontSize: 11.5,
+          color: "var(--text-muted)",
+          cursor: "pointer",
+        }}
+      >
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+          <Brain size={12} />
+          <span>思考过程{durationMs ? ` · ${formatDurationHuman(durationMs)}` : ""}</span>
+        </span>
+        {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+      </button>
+      {open && (
+        <div
+          style={{
+            padding: "6px 9px 8px",
+            borderTop: "1px solid var(--border-hairline)",
+            fontSize: 11.5,
+            lineHeight: 1.55,
+            color: "var(--text-secondary)",
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+            maxHeight: 180,
+            overflowY: "auto",
+          }}
+        >
+          {text}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function formatTraceAnomalyDisplay(anomaly: TaskTraceAnomaly): {
+  label: string;
+  badgeClass: string;
+  title: string;
+} {
+  switch (anomaly.code) {
+    case "L2_APPROVAL_WAIT": {
+      const waitMs = anomaly.waitMs ?? 0;
+      return {
+        label: `L2 审批等待 ${formatDurationHuman(waitMs)}`,
+        badgeClass: "ui-badge-warn",
+        title: `会话 ${anomaly.sessionId} 存在累计 ${formatDurationHuman(waitMs)} 的 L2 人工审批等待`,
+      };
+    }
+    case "HIGH_ROLLOVER": {
+      const count = anomaly.rolloverCount ?? 0;
+      return {
+        label: count > 0 ? `滚新 ${count} 次` : "高频滚新",
+        badgeClass: "ui-badge-warn",
+        title: `同一逻辑泳道发生 ${count} 次上下文滚新`,
+      };
+    }
+    case "LONG_TOOL_RUN": {
+      const dur = anomaly.durationMs ? ` · ${formatDurationHuman(anomaly.durationMs)}` : "";
+      const cat = anomaly.toolCategory ? ` (${anomaly.toolCategory})` : "";
+      return {
+        label: `长工具运行${cat}${dur}`,
+        badgeClass: "ui-badge-warn",
+        title: anomaly.message || `工具执行耗时较长${dur}`,
+      };
+    }
+    case "SESSION_ERROR":
+    default: {
+      return {
+        label: "会话异常",
+        badgeClass: "ui-badge-danger",
+        title: anomaly.message || `会话 ${anomaly.sessionId} 出现执行异常`,
+      };
+    }
+  }
+}
+
+function formatTraceSessionPillTitle(sess: TaskTraceSession): string {
+  const cleaned = sanitizeSessionTitle(sess.title ?? "", 18);
+  if (cleaned) return cleaned;
+  if (sess.stageTag?.trim()) return sess.stageTag.trim();
+  return sess.sessionId.slice(0, 10);
+}
+
+export function InspectorChildSessionStream({
+  sessionId,
+  turns,
+  loading,
+  theme,
+  onOpenFile,
+}: {
+  sessionId: string | null;
+  turns: ConversationTurn[];
+  loading: boolean;
+  theme: "light" | "dark";
+  onOpenFile: (filePath: string) => void;
+}) {
+  if (loading && turns.length === 0) {
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <div className="nous-skeleton" style={{ height: 32, width: "80%" }} />
+        <div className="nous-skeleton" style={{ height: 22, width: "60%" }} />
+        <div className="nous-skeleton" style={{ height: 60, width: "100%" }} />
+      </div>
+    );
+  }
+  if (turns.length === 0) {
+    return (
+      <div style={{ fontSize: 12.5, color: "var(--text-muted)", padding: "8px 0" }}>
+        该会话尚无持久化事件记录。
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      {turns.map((t) => {
+        const parsedUser = t.userEvent ? parseChannelMessage(t.userEvent.text) : null;
+        const cleanedAssistantMarkdown = t.assistantFinal
+          ? extractQuickReplyOptions(t.assistantFinal.finalText).cleanedMarkdown
+          : "";
+        return (
+          <div
+            key={`${sessionId ?? "none"}:${t.turnIndex}`}
+            style={{ display: "flex", flexDirection: "column", gap: 8 }}
+          >
+            {parsedUser && (
+              <div
+                style={{
+                  padding: "8px 11px",
+                  borderRadius: 9,
+                  background: "var(--bg-subtle)",
+                  fontSize: 12.5,
+                  whiteSpace: "pre-wrap",
+                  wordBreak: "break-word",
+                }}
+              >
+                {parsedUser.body}
+              </div>
+            )}
+            {t.thinkingText && (
+              <ChildThinkingCompact text={t.thinkingText} durationMs={t.thinkingDurationMs} />
+            )}
+            <ChildTurnToolsCompact tools={t.tools} />
+            {t.assistantFinal && cleanedAssistantMarkdown && (
+              <MarkdownRenderer
+                content={cleanedAssistantMarkdown}
+                eventId={`child_${t.assistantFinal.eventId}`}
+                theme={theme}
+                onFileClick={onOpenFile}
+              />
+            )}
+            {t.error && (
+              <div
+                style={{
+                  padding: "7px 10px",
+                  borderRadius: 8,
+                  background: "var(--status-danger-bg)",
+                  color: "var(--status-danger)",
+                  fontSize: 12,
+                }}
+              >
+                <strong>{t.error.code}：</strong>
+                {t.error.message}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export interface InspectorCollaborationPanelProps {
+  trace: TaskTraceResponse;
+  maximized: boolean;
+  theme: "light" | "dark";
+  activeSessionId: string | null;
+  metric: TokenMetricMode;
+  onChangeMetric: (m: TokenMetricMode) => void;
+  selectedBot: TaskTraceBot | null;
+  selectedBotIndex: number;
+  selectedSession: TaskTraceSession | null;
+  onSelectBot: (botId: string) => void;
+  onSelectSession: (sessionId: string) => void;
+  onOpenSessionInMain: (sessionId: string) => void;
+  onRefreshTrace: () => void;
+  traceRefreshing: boolean;
+  childTurns: ConversationTurn[];
+  childLoading: boolean;
+  onRefreshChildEvents: () => void;
+  onOpenFile: (filePath: string) => void;
+}
+
+export function InspectorCollaborationPanel({
+  trace,
+  maximized,
+  theme,
+  activeSessionId,
+  metric,
+  onChangeMetric,
+  selectedBot,
+  selectedBotIndex,
+  selectedSession,
+  onSelectBot,
+  onSelectSession,
+  onOpenSessionInMain,
+  onRefreshTrace,
+  traceRefreshing,
+  childTurns,
+  childLoading,
+  onRefreshChildEvents,
+  onOpenFile,
+}: InspectorCollaborationPanelProps) {
+  const [copiedRoot, setCopiedRoot] = useState(false);
+
+  const selectedBotColor = getBotVizColor(selectedBotIndex >= 0 ? selectedBotIndex : 0);
+  const botSessionsNewestFirst = useMemo(
+    () => (selectedBot ? [...selectedBot.sessions].reverse() : []),
+    [selectedBot],
+  );
+
+  const botAnomalies = useMemo(() => {
+    if (!selectedBot) return trace.anomalies;
+    const matched = trace.anomalies.filter((a) => a.botId === selectedBot.botId);
+    return matched.length > 0 ? matched : [];
+  }, [trace.anomalies, selectedBot]);
+
+  const sankeyFlowTotal = useMemo(
+    () => computeTokenSankeyFlowTotal(trace, metric),
+    [trace, metric],
+  );
+
+  const activeTokens = selectedSession?.tokens ?? selectedBot?.tokens ?? trace.summary.tokens;
+  const activeCacheHitPct = computeCacheHitPercent(activeTokens.grossInput, activeTokens.cachedInput);
+  const botCacheHitPct = selectedBot
+    ? computeCacheHitPercent(selectedBot.tokens.grossInput, selectedBot.tokens.cachedInput)
+    : activeCacheHitPct;
+  const selectedSessionMeta = selectedSession
+    ? getSessionStatusMeta(selectedSession.status)
+    : selectedBot
+      ? getSessionStatusMeta(selectedBot.status)
+      : null;
+
+  const isViewingSelectedInMain = Boolean(
+    selectedSession && activeSessionId && selectedSession.sessionId === activeSessionId,
+  );
+  const rolloverBadgeText = formatRolloverBadge(trace.summary.rolloverCount);
+
+  const handleCopyRootId = async () => {
+    const ok = await copyTextToClipboard(trace.rootSessionId);
+    if (ok) {
+      setCopiedRoot(true);
+      toast.success("已复制根会话 ID");
+      window.setTimeout(() => setCopiedRoot(false), 1500);
+    }
+  };
+
+  // Shared sticky header strip: rootSessionId pill + 3-metric switcher + refresh
+  const headerStrip = (
+    <div
+      style={{
+        padding: "8px 12px",
+        borderBottom: "1px solid var(--border-hairline)",
+        background: "var(--bg-sidebar)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 8,
+        flexWrap: "wrap",
+        flexShrink: 0,
+      }}
+    >
+      <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
+        <button
+          type="button"
+          className="ui-badge mono"
+          onClick={() => void handleCopyRootId()}
+          title={`任务树根会话：${trace.rootSessionId}（点击复制）`}
+          style={{
+            cursor: "pointer",
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 4,
+            border: "1px solid var(--border-hairline)",
+          }}
+        >
+          <span>root:{trace.rootSessionId.slice(0, 10)}</span>
+          {copiedRoot ? <Check size={10} color="var(--status-ok)" /> : <Copy size={10} />}
+        </button>
+        <span className="ui-badge mono" title="参与协作的 Bot 数 · 物理 Session 总数">
+          {trace.summary.botCount}·{trace.summary.sessionCount}
+        </span>
+        {rolloverBadgeText && (
+          <span className="ui-badge mono" title={`整棵任务树累计滚新 ${trace.summary.rolloverCount} 次`}>
+            {rolloverBadgeText}
+          </span>
+        )}
+      </div>
+
+      <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+        <div
+          className="nous-segmented"
+          role="group"
+          aria-label="Token 统计口径"
+          style={{ display: "inline-flex", gap: 2 }}
+        >
+          {TRACE_METRIC_ORDER.map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              className="nous-segmented-item"
+              data-active={metric === mode ? "true" : "false"}
+              style={{ fontSize: 11, padding: "2px 7px" }}
+              onClick={() => onChangeMetric(mode)}
+            >
+              {TOKEN_METRIC_LABELS[mode]}
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          className="ui-btn ui-btn-xs"
+          onClick={() => {
+            onRefreshTrace();
+            onRefreshChildEvents();
+          }}
+          title="刷新任务拓扑与会话流"
+        >
+          <RefreshCw size={12} className={traceRefreshing || childLoading ? "animate-spin" : ""} />
+        </button>
+      </div>
+    </div>
+  );
+
+  const openInMainButton = selectedSession ? (
+    <button
+      type="button"
+      className="ui-btn ui-btn-xs"
+      disabled={isViewingSelectedInMain}
+      onClick={() => onOpenSessionInMain(selectedSession.sessionId)}
+      title={
+        isViewingSelectedInMain
+          ? "当前已在中间主对话区查看该会话"
+          : "在中间主对话区打开该会话（右侧保留完整任务树拓扑）"
+      }
+      style={{ flexShrink: 0 }}
+    >
+      <span>{isViewingSelectedInMain ? "当前查看中" : "↗ 在中间打开"}</span>
+    </button>
+  ) : null;
+
+  const anomalyBadgesRow = botAnomalies.length > 0 && (
+    <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+      {botAnomalies.map((anomaly, idx) => {
+        const display = formatTraceAnomalyDisplay(anomaly);
+        return (
+          <span
+            key={`${anomaly.code}:${anomaly.sessionId}:${idx}`}
+            className={`ui-badge ${display.badgeClass}`}
+            title={display.title}
+            style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11 }}
+          >
+            {anomaly.code === "L2_APPROVAL_WAIT" ? (
+              <ShieldAlert size={10} />
+            ) : anomaly.code === "HIGH_ROLLOVER" ? (
+              <Zap size={10} />
+            ) : (
+              <AlertTriangle size={10} />
+            )}
+            <span>{display.label}</span>
+          </span>
+        );
+      })}
+    </div>
+  );
+
+  // =========================================================================
+  // Maximized Mode (Full-Screen 2x2 Linked Layout)
+  // =========================================================================
+  if (maximized) {
+    const durLlm = selectedSession?.llmMs ?? selectedBot?.llmMs ?? 0;
+    const durTool = selectedSession?.toolMs ?? selectedBot?.toolMs ?? 0;
+    const durApproval = selectedSession?.approvalWaitMs ?? selectedBot?.approvalWaitMs ?? 0;
+
+    return (
+      <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" }}>
+        {headerStrip}
+
+        <div
+          style={{
+            flex: 1,
+            minHeight: 0,
+            overflowY: "auto",
+            padding: 14,
+            display: "flex",
+            flexDirection: "column",
+            gap: 14,
+          }}
+        >
+          {/* Upper 2-Column Split: Left Expanded Topology + Right 3-Layer Token Sankey */}
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 420px), 1fr))",
+              gap: 14,
+              alignItems: "start",
+            }}
+          >
+            <section
+              style={{
+                border: "1px solid var(--border-hairline)",
+                borderRadius: "var(--radius-md)",
+                background: "var(--bg-sidebar)",
+                padding: 12,
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+                minWidth: 0,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-primary)" }}>
+                  跨机协作拓扑
+                </span>
+                <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                  委派 {trace.summary.delegationCount} 轮 · {trace.summary.stepCount} 步
+                </span>
+              </div>
+              <TaskCollaborationGraph
+                trace={trace}
+                activeSessionId={activeSessionId}
+                selectedBotId={selectedBot?.botId ?? null}
+                metric={metric}
+                mode="expanded"
+                onSelectBot={onSelectBot}
+              />
+            </section>
+
+            <section
+              style={{
+                border: "1px solid var(--border-hairline)",
+                borderRadius: "var(--radius-md)",
+                background: "var(--bg-sidebar)",
+                padding: 12,
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+                minWidth: 0,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-primary)" }}>
+                  Token 成本流向 · {TOKEN_METRIC_LABELS[metric]}
+                  <span style={{ fontSize: 11, fontWeight: 400, color: "var(--text-muted)", marginLeft: 5 }}>
+                    (含模型输出)
+                  </span>
+                </span>
+                <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                  总计 {formatTokenCompact(sankeyFlowTotal)}
+                </span>
+              </div>
+              <TokenFinOpsSankey
+                trace={trace}
+                metric={metric}
+                mode="expanded"
+                selectedBotId={selectedBot?.botId ?? null}
+                onSelectBot={onSelectBot}
+              />
+            </section>
+          </div>
+
+          {/* Lower 2-Column Split: Left Bot Sessions + 4-Quadrant Breakdown + Anomalies | Right Full Stream */}
+          {selectedBot && (
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 420px), 1fr))",
+                gap: 14,
+                alignItems: "start",
+                flex: 1,
+                minHeight: 360,
+              }}
+            >
+              {/* Lower Left: Sessions list + 4-Quadrant Token & Duration Breakdown + Anomalies */}
+              <div
+                style={{
+                  border: "1px solid var(--border-hairline)",
+                  borderRadius: "var(--radius-md)",
+                  background: "var(--bg-surface)",
+                  padding: 12,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                  minWidth: 0,
+                }}
+              >
+                {/* Selected Bot Header */}
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                    <span
+                      style={{
+                        width: 10,
+                        height: 10,
+                        borderRadius: 999,
+                        background: selectedBotColor,
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span style={{ fontSize: 13.5, fontWeight: 650, color: "var(--text-primary)" }}>
+                      {selectedBot.name}
+                    </span>
+                    <span className="ui-badge mono" style={{ fontSize: 10.5 }}>
+                      {selectedBot.nodeName || selectedBot.nodeId}
+                    </span>
+                    {selectedBot.rolloverCount > 0 && (
+                      <span className="ui-badge mono" style={{ fontSize: 10.5 }}>
+                        {formatRolloverBadge(selectedBot.rolloverCount)}
+                      </span>
+                    )}
+                  </div>
+                  {openInMainButton}
+                </div>
+
+                {anomalyBadgesRow}
+
+                {/* Selected Bot Generation / Session List */}
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)" }}>
+                    历代会话 / 子任务 ({botSessionsNewestFirst.length})
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 5, maxHeight: 220, overflowY: "auto" }}>
+                    {botSessionsNewestFirst.map((s) => {
+                      const isSel = selectedSession?.sessionId === s.sessionId;
+                      const isMain = activeSessionId === s.sessionId;
+                      const meta = getSessionStatusMeta(s.status);
+                      const metricVal = getTokenMetricValue(s.tokens, metric);
+                      return (
+                        <button
+                          key={s.sessionId}
+                          type="button"
+                          onClick={() => onSelectSession(s.sessionId)}
+                          style={{
+                            width: "100%",
+                            textAlign: "left",
+                            padding: "7px 9px",
+                            borderRadius: "var(--radius-sm)",
+                            border: isSel
+                              ? `1px solid ${selectedBotColor}`
+                              : "1px solid var(--border-hairline)",
+                            background: isSel
+                              ? `color-mix(in srgb, ${selectedBotColor} 11%, var(--bg-surface))`
+                              : "var(--bg-subtle)",
+                            cursor: "pointer",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 3,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                              <span className={`status-dot ${meta.dotClass}`} style={{ flexShrink: 0 }} />
+                              <span className="mono" style={{ fontSize: 11, fontWeight: 650, color: "var(--text-primary)", flexShrink: 0 }}>
+                                Gen#{s.generationIndex}
+                              </span>
+                              <span
+                                style={{
+                                  fontSize: 12,
+                                  color: "var(--text-primary)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {formatTraceSessionPillTitle(s)}
+                              </span>
+                              {isMain && (
+                                <span className="ui-badge ui-badge-accent" style={{ fontSize: 10, padding: "0 4px" }}>
+                                  当前
+                                </span>
+                              )}
+                            </span>
+                            <span className="mono" style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)", flexShrink: 0 }}>
+                              {formatTokenCompact(metricVal)}
+                            </span>
+                          </div>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, fontSize: 11, color: "var(--text-muted)" }}>
+                            <span>
+                              {meta.shortLabel} · {s.turnCount} 轮 · {s.stepCount} 步
+                            </span>
+                            <span className="mono">{s.sessionId.slice(0, 12)}</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* 4-Quadrant Token Breakdown Table */}
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)" }}>
+                    Token 四象限明细{selectedSession ? `（Gen#${selectedSession.generationIndex}）` : ""}
+                  </div>
+                  <table
+                    style={{
+                      width: "100%",
+                      borderCollapse: "collapse",
+                      fontSize: 12,
+                      fontVariantNumeric: "tabular-nums",
+                    }}
+                  >
+                    <thead>
+                      <tr style={{ borderBottom: "1px solid var(--border-hairline)", color: "var(--text-muted)", fontSize: 11 }}>
+                        <th style={{ textAlign: "left", padding: "4px 6px", fontWeight: 500 }}>指标</th>
+                        <th style={{ textAlign: "right", padding: "4px 6px", fontWeight: 500 }}>当前会话</th>
+                        {selectedBot.sessions.length > 1 && (
+                          <th style={{ textAlign: "right", padding: "4px 6px", fontWeight: 500 }}>Bot 累计</th>
+                        )}
+                      </tr>
+                    </thead>
+                    <tbody className="mono">
+                      <tr style={{ borderBottom: "1px solid var(--border-hairline)" }}>
+                        <td style={{ padding: "5px 6px", fontFamily: "var(--font-sans)", color: "var(--text-secondary)" }}>毛输入</td>
+                        <td style={{ textAlign: "right", padding: "5px 6px" }}>{formatTokenCompact(activeTokens.grossInput)}</td>
+                        {selectedBot.sessions.length > 1 && (
+                          <td style={{ textAlign: "right", padding: "5px 6px", color: "var(--text-muted)" }}>{formatTokenCompact(selectedBot.tokens.grossInput)}</td>
+                        )}
+                      </tr>
+                      <tr style={{ borderBottom: "1px solid var(--border-hairline)" }}>
+                        <td style={{ padding: "5px 6px", fontFamily: "var(--font-sans)", color: "var(--text-secondary)" }}>缓存读 · 命中率</td>
+                        <td style={{ textAlign: "right", padding: "5px 6px" }}>
+                          {formatTokenCompact(activeTokens.cachedInput)} ({activeCacheHitPct}%)
+                        </td>
+                        {selectedBot.sessions.length > 1 && (
+                          <td style={{ textAlign: "right", padding: "5px 6px", color: "var(--text-muted)" }}>
+                            {formatTokenCompact(selectedBot.tokens.cachedInput)} ({botCacheHitPct}%)
+                          </td>
+                        )}
+                      </tr>
+                      <tr style={{ borderBottom: "1px solid var(--border-hairline)" }}>
+                        <td style={{ padding: "5px 6px", fontFamily: "var(--font-sans)", color: "var(--text-secondary)" }}>净新增</td>
+                        <td style={{ textAlign: "right", padding: "5px 6px", fontWeight: 600 }}>{formatTokenCompact(activeTokens.uncachedInput)}</td>
+                        {selectedBot.sessions.length > 1 && (
+                          <td style={{ textAlign: "right", padding: "5px 6px", color: "var(--text-muted)" }}>{formatTokenCompact(selectedBot.tokens.uncachedInput)}</td>
+                        )}
+                      </tr>
+                      <tr style={{ borderBottom: "1px solid var(--border-hairline)" }}>
+                        <td style={{ padding: "5px 6px", fontFamily: "var(--font-sans)", color: "var(--text-secondary)" }}>输出</td>
+                        <td style={{ textAlign: "right", padding: "5px 6px" }}>{formatTokenCompact(activeTokens.output)}</td>
+                        {selectedBot.sessions.length > 1 && (
+                          <td style={{ textAlign: "right", padding: "5px 6px", color: "var(--text-muted)" }}>{formatTokenCompact(selectedBot.tokens.output)}</td>
+                        )}
+                      </tr>
+                      <tr>
+                        <td style={{ padding: "5px 6px", fontFamily: "var(--font-sans)", color: "var(--text-secondary)" }}>等效成本</td>
+                        <td style={{ textAlign: "right", padding: "5px 6px", fontWeight: 600 }}>{formatTokenCompact(activeTokens.weightedCostUnits)}</td>
+                        {selectedBot.sessions.length > 1 && (
+                          <td style={{ textAlign: "right", padding: "5px 6px", color: "var(--text-muted)" }}>{formatTokenCompact(selectedBot.tokens.weightedCostUnits)}</td>
+                        )}
+                      </tr>
+                    </tbody>
+                  </table>
+
+                  {/* Duration Breakdown: LLM / Tool / L2 Approval */}
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+                      gap: 6,
+                      paddingTop: 4,
+                    }}
+                  >
+                    <div
+                      style={{
+                        padding: "6px 8px",
+                        borderRadius: "var(--radius-sm)",
+                        background: "var(--bg-subtle)",
+                        border: "1px solid var(--border-hairline)",
+                      }}
+                    >
+                      <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>LLM 耗时</div>
+                      <div className="mono" style={{ fontSize: 12, fontWeight: 600, marginTop: 2 }}>
+                        {formatDurationHuman(durLlm)}
+                      </div>
+                    </div>
+                    <div
+                      style={{
+                        padding: "6px 8px",
+                        borderRadius: "var(--radius-sm)",
+                        background: "var(--bg-subtle)",
+                        border: "1px solid var(--border-hairline)",
+                      }}
+                    >
+                      <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>工具耗时</div>
+                      <div className="mono" style={{ fontSize: 12, fontWeight: 600, marginTop: 2 }}>
+                        {formatDurationHuman(durTool)}
+                      </div>
+                    </div>
+                    <div
+                      style={{
+                        padding: "6px 8px",
+                        borderRadius: "var(--radius-sm)",
+                        background: durApproval >= 1000 ? "var(--status-warn-bg)" : "var(--bg-subtle)",
+                        border: "1px solid var(--border-hairline)",
+                      }}
+                    >
+                      <div style={{ fontSize: 10.5, color: durApproval >= 1000 ? "var(--status-warn)" : "var(--text-muted)" }}>
+                        L2 审批
+                      </div>
+                      <div
+                        className="mono"
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 600,
+                          marginTop: 2,
+                          color: durApproval >= 1000 ? "var(--status-warn)" : "var(--text-primary)",
+                        }}
+                      >
+                        {formatDurationHuman(durApproval)}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Lower Right: Full Conversation & Tool Execution Stream */}
+              <div
+                style={{
+                  border: "1px solid var(--border-hairline)",
+                  borderRadius: "var(--radius-md)",
+                  background: "var(--bg-surface)",
+                  display: "flex",
+                  flexDirection: "column",
+                  minWidth: 0,
+                  minHeight: 360,
+                  maxHeight: "62vh",
+                  overflow: "hidden",
+                }}
+              >
+                <div
+                  style={{
+                    padding: "8px 12px",
+                    borderBottom: "1px solid var(--border-hairline)",
+                    background: "var(--bg-sidebar)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexShrink: 0,
+                  }}
+                >
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                    {selectedSessionMeta && (
+                      <span className={`ui-badge ${selectedSessionMeta.badgeClass}`}>
+                        <span className={`status-dot ${selectedSessionMeta.dotClass}`} />
+                        <span>{selectedSessionMeta.shortLabel}</span>
+                      </span>
+                    )}
+                    <span
+                      style={{
+                        fontSize: 12.5,
+                        fontWeight: 600,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {selectedSession
+                        ? `Gen#${selectedSession.generationIndex} · ${formatTraceSessionPillTitle(selectedSession)}`
+                        : selectedBot.name}
+                    </span>
+                    {selectedSession && (
+                      <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
+                        {selectedSession.sessionId.slice(0, 12)}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-xs"
+                      onClick={onRefreshChildEvents}
+                      title="刷新当前会话事件流"
+                    >
+                      <RefreshCw size={12} className={childLoading ? "animate-spin" : ""} />
+                    </button>
+                    {openInMainButton}
+                  </div>
+                </div>
+                <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: 14 }}>
+                  <InspectorChildSessionStream
+                    sessionId={selectedSession?.sessionId ?? null}
+                    turns={childTurns}
+                    loading={childLoading}
+                    theme={theme}
+                    onOpenFile={onOpenFile}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // Narrow Mode (~400px Right Drawer Split View)
+  // =========================================================================
+  return (
+    <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" }}>
+      {headerStrip}
+
+      <div
+        style={{
+          flex: 1,
+          minHeight: 0,
+          overflowY: "auto",
+          display: "flex",
+          flexDirection: "column",
+        }}
+      >
+        {/* Upper: Compact Cross-Host Topology + Stacked FinOps Bar & Bot Chips */}
+        <div
+          style={{
+            padding: "10px 12px 12px",
+            borderBottom: "1px solid var(--border-hairline)",
+            background: "var(--bg-sidebar)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 10,
+            flexShrink: 0,
+          }}
+        >
+          <TaskCollaborationGraph
+            trace={trace}
+            activeSessionId={activeSessionId}
+            selectedBotId={selectedBot?.botId ?? null}
+            metric={metric}
+            mode="compact"
+            onSelectBot={onSelectBot}
+          />
+          <TokenFinOpsSankey
+            trace={trace}
+            metric={metric}
+            mode="compact"
+            selectedBotId={selectedBot?.botId ?? null}
+            onSelectBot={onSelectBot}
+          />
+        </div>
+
+        {/* Lower: Selected Bot Drill-Down + Generation Pills + 3-Card Summary + Full Stream */}
+        {selectedBot && (
+          <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
+            {/* Selected Bot Header + 「↗ 在中间打开」 */}
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                <span
+                  style={{
+                    width: 9,
+                    height: 9,
+                    borderRadius: 999,
+                    background: selectedBotColor,
+                    flexShrink: 0,
+                  }}
+                />
+                <span
+                  style={{
+                    fontSize: 13,
+                    fontWeight: 650,
+                    color: "var(--text-primary)",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {selectedBot.name}
+                </span>
+                {selectedSessionMeta && (
+                  <span className={`ui-badge ${selectedSessionMeta.badgeClass}`}>
+                    <span className={`status-dot ${selectedSessionMeta.dotClass}`} />
+                    <span>{selectedSessionMeta.shortLabel}</span>
+                  </span>
+                )}
+              </div>
+              {openInMainButton}
+            </div>
+
+            {/* Generation / Subtask Switcher Pills */}
+            {botSessionsNewestFirst.length > 0 && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }} role="tablist" aria-label="会话代际切换">
+                {botSessionsNewestFirst.map((s) => {
+                  const isSel = selectedSession?.sessionId === s.sessionId;
+                  const isMain = activeSessionId === s.sessionId;
+                  const sMeta = getSessionStatusMeta(s.status);
+                  return (
+                    <button
+                      key={s.sessionId}
+                      type="button"
+                      role="tab"
+                      aria-selected={isSel}
+                      onClick={() => onSelectSession(s.sessionId)}
+                      title={`${s.sessionId} · ${s.turnCount} 轮 · ${s.stepCount} 步`}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 5,
+                        padding: "3px 8px",
+                        borderRadius: 999,
+                        border: isSel
+                          ? `1px solid ${selectedBotColor}`
+                          : "1px solid var(--border-hairline)",
+                        background: isSel
+                          ? `color-mix(in srgb, ${selectedBotColor} 14%, var(--bg-surface))`
+                          : "var(--bg-subtle)",
+                        color: "var(--text-primary)",
+                        fontSize: 11.5,
+                        fontWeight: isSel ? 600 : 500,
+                        cursor: "pointer",
+                        maxWidth: "100%",
+                      }}
+                    >
+                      <span className={`status-dot ${sMeta.dotClass}`} style={{ width: 6, height: 6, flexShrink: 0 }} />
+                      <span className="mono" style={{ flexShrink: 0 }}>Gen#{s.generationIndex}</span>
+                      <span style={{ opacity: 0.7 }}>·</span>
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 120 }}>
+                        {formatTraceSessionPillTitle(s)}
+                      </span>
+                      {isMain && (
+                        <span className="ui-badge ui-badge-accent" style={{ fontSize: 9.5, padding: "0 4px" }}>
+                          当前
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* 3-Card Compact Token Summary: 毛输入 / 净新增+缓存率 / 输出+步数 */}
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 6 }}>
+              <div
+                style={{
+                  padding: "7px 8px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--bg-subtle)",
+                  border: "1px solid var(--border-hairline)",
+                  minWidth: 0,
+                }}
+              >
+                <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>毛输入</div>
+                <div className="mono" style={{ fontSize: 13, fontWeight: 700, marginTop: 2 }}>
+                  {formatTokenCompact(activeTokens.grossInput)}
+                </div>
+                <div className="mono" style={{ fontSize: 10, color: "var(--text-muted)", marginTop: 1 }}>
+                  缓存 {formatTokenCompact(activeTokens.cachedInput)}
+                </div>
+              </div>
+
+              <div
+                style={{
+                  padding: "7px 8px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--bg-subtle)",
+                  border: "1px solid var(--border-hairline)",
+                  minWidth: 0,
+                }}
+              >
+                <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>净新增 · 缓存率</div>
+                <div className="mono" style={{ fontSize: 13, fontWeight: 700, marginTop: 2 }}>
+                  {formatTokenCompact(activeTokens.uncachedInput)}
+                </div>
+                <div className="mono" style={{ fontSize: 10, color: "var(--text-muted)", marginTop: 1 }}>
+                  命中 {activeCacheHitPct}%
+                </div>
+              </div>
+
+              <div
+                style={{
+                  padding: "7px 8px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--bg-subtle)",
+                  border: "1px solid var(--border-hairline)",
+                  minWidth: 0,
+                }}
+              >
+                <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>输出 · 步数</div>
+                <div className="mono" style={{ fontSize: 13, fontWeight: 700, marginTop: 2 }}>
+                  {formatTokenCompact(activeTokens.output)}
+                </div>
+                <div className="mono" style={{ fontSize: 10, color: "var(--text-muted)", marginTop: 1 }}>
+                  {(selectedSession?.stepCount ?? selectedBot.stepCount)} 步 · {(selectedSession?.turnCount ?? 0)} 轮
+                </div>
+              </div>
+            </div>
+
+            {anomalyBadgesRow}
+
+            {/* Selected Session Full Event / Conversation Stream */}
+            <div style={{ borderTop: "1px solid var(--border-hairline)", paddingTop: 10 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+                <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)", display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <Clock size={11} />
+                  <span>会话执行流</span>
+                  {selectedSession && (
+                    <span className="mono" style={{ fontWeight: 400 }}>
+                      ({selectedSession.sessionId.slice(0, 10)})
+                    </span>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  onClick={onRefreshChildEvents}
+                  title="刷新当前会话事件流"
+                >
+                  <RefreshCw size={11} className={childLoading ? "animate-spin" : ""} />
+                </button>
+              </div>
+              <InspectorChildSessionStream
+                sessionId={selectedSession?.sessionId ?? null}
+                turns={childTurns}
+                loading={childLoading}
+                theme={theme}
+                onOpenFile={onOpenFile}
+              />
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { Server, X } from "lucide-react";
+import { GitFork, Server, X } from "lucide-react";
 import type { TaskTraceBot, TaskTraceEdge, TaskTraceResponse } from "../lib/api.js";
 import {
   formatTokenCompact,
@@ -79,7 +79,29 @@ function formatRoundClock(ts: number): string {
   return `${hh}:${mm}`;
 }
 
+function formatForkEdgeLabel(edge: TaskTraceEdge): string {
+  if (edge.rounds.length === 1) {
+    const turn = edge.rounds[0]?.forkedAtTurn;
+    return typeof turn === "number" ? `Fork @ T${turn}` : "Fork";
+  }
+  const latestTurn = edge.rounds[edge.rounds.length - 1]?.forkedAtTurn;
+  if (typeof latestTurn === "number") {
+    return `Fork ×${edge.roundCount} @ T${latestTurn}`;
+  }
+  return `Fork ×${edge.roundCount}`;
+}
+
 function formatEdgeNativeTooltip(edge: TaskTraceEdge, fromName: string, toName: string): string {
+  if (edge.kind === "fork") {
+    const header = `${fromName} ⑂ ${toName} · 无损分叉共 ${edge.roundCount} 次`;
+    if (edge.rounds.length === 0) return header;
+    const lines = edge.rounds.map((r) => {
+      const turnLabel = typeof r.forkedAtTurn === "number" ? `Fork @ T${r.forkedAtTurn}` : "Fork";
+      const summary = sanitizeSessionTitle(r.title ?? "", 44) || r.sessionId.slice(0, 12);
+      return `#${r.roundIndex} [${formatRoundClock(r.createdAt)}] ${turnLabel} · ${summary}`;
+    });
+    return [header, ...lines].join("\n");
+  }
   const header = `${fromName} → ${toName} · 发起派活/续派共 ${edge.roundCount} 轮${
     edge.reportCount > 0 ? ` · 回传 ${edge.reportCount} 次` : ""
   }`;
@@ -638,6 +660,7 @@ export function TaskCollaborationGraph({
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const blueArrowId = `nous-arrow-blue-${uid}`;
   const greenArrowId = `nous-arrow-green-${uid}`;
+  const purpleArrowId = `nous-arrow-purple-${uid}`;
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [measuredWidth, setMeasuredWidth] = useState<number | undefined>(undefined);
@@ -738,6 +761,17 @@ export function TaskCollaborationGraph({
           />
           虚线=回传
         </span>
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+          <span
+            style={{
+              width: 14,
+              height: 0,
+              borderTop: "2px dashed #8b5cf6",
+              display: "inline-block",
+            }}
+          />
+          虚线=分叉 (Fork)
+        </span>
         <span>↻=滚新</span>
       </div>
 
@@ -817,6 +851,17 @@ export function TaskCollaborationGraph({
             >
               <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#10b981" />
             </marker>
+            <marker
+              id={purpleArrowId}
+              viewBox="0 0 10 10"
+              refX="8.5"
+              refY="5"
+              markerWidth="6"
+              markerHeight="6"
+              orient="auto-start-reverse"
+            >
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#8b5cf6" />
+            </marker>
           </defs>
 
           {layout.edges.map((item) => {
@@ -824,9 +869,14 @@ export function TaskCollaborationGraph({
               !selectedBotId ||
               item.edge.fromBotId === selectedBotId ||
               item.edge.toBotId === selectedBotId;
+            const isForkEdge = item.edge.kind === "fork";
             return (
-              <g key={item.id} style={{ opacity: isRelatedToSelected ? 1 : 0.36 }}>
-                {item.reportPath && (
+              <g
+                key={item.id}
+                data-edge-kind={item.edge.kind}
+                style={{ opacity: isRelatedToSelected ? 1 : 0.36 }}
+              >
+                {!isForkEdge && item.reportPath && (
                   <path
                     d={item.reportPath}
                     fill="none"
@@ -839,9 +889,10 @@ export function TaskCollaborationGraph({
                 <path
                   d={item.delegationPath}
                   fill="none"
-                  stroke="#3b82f6"
-                  strokeWidth={1.8}
-                  markerEnd={`url(#${blueArrowId})`}
+                  stroke={isForkEdge ? "#8b5cf6" : "#3b82f6"}
+                  strokeWidth={isForkEdge ? 1.7 : 1.8}
+                  strokeDasharray={isForkEdge ? "5 3" : undefined}
+                  markerEnd={`url(#${isForkEdge ? purpleArrowId : blueArrowId})`}
                 />
               </g>
             );
@@ -1047,26 +1098,44 @@ export function TaskCollaborationGraph({
           );
         })}
 
-        {/* Layer 4: Interactive `×N` round badges */}
+        {/* Layer 4: Interactive `×N` delegation & `Fork @ T{n}` fork badges */}
         {layout.edges.map((item) => {
           const isOpen = openEdgeId === item.id;
+          const isForkEdge = item.edge.kind === "fork";
           const nativeTitle = formatEdgeNativeTooltip(
             item.edge,
             item.fromBotName,
             item.toBotName,
           );
+          const badgeText = isForkEdge
+            ? formatForkEdgeLabel(item.edge)
+            : `×${item.edge.roundCount}`;
           return (
             <button
               key={`badge:${item.id}`}
               type="button"
               className="nous-trace-edge-badge"
+              data-edge-kind={item.edge.kind}
               data-open={isOpen ? "true" : "false"}
               style={{
                 left: item.badgeX,
                 top: item.badgeY,
+                ...(isForkEdge
+                  ? {
+                      borderColor: "#8b5cf6",
+                      color: "#7c3aed",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 3,
+                    }
+                  : {}),
               }}
               title={nativeTitle}
-              aria-label={`${item.fromBotName} 委派给 ${item.toBotName} 共 ${item.edge.roundCount} 轮`}
+              aria-label={
+                isForkEdge
+                  ? `${item.fromBotName} 分叉 ${badgeText}`
+                  : `${item.fromBotName} 委派给 ${item.toBotName} 共 ${item.edge.roundCount} 轮`
+              }
               onMouseEnter={() => setHoveredEdgeId(item.id)}
               onMouseLeave={() => setHoveredEdgeId((prev) => (prev === item.id ? null : prev))}
               onClick={(e) => {
@@ -1075,7 +1144,8 @@ export function TaskCollaborationGraph({
                 onSelectBot(item.edge.toBotId);
               }}
             >
-              {`×${item.edge.roundCount}`}
+              {isForkEdge && <GitFork size={10} style={{ flexShrink: 0 }} />}
+              <span>{badgeText}</span>
             </button>
           );
         })}
@@ -1113,10 +1183,13 @@ export function TaskCollaborationGraph({
               }}
             >
               <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
-                {`${openEdgeLayout.fromBotName} → ${openEdgeLayout.toBotName} · 共 ${openEdgeLayout.edge.roundCount} 轮`}
-                {openEdgeLayout.edge.reportCount > 0
-                  ? ` · 回传 ${openEdgeLayout.edge.reportCount} 次`
-                  : ""}
+                {openEdgeLayout.edge.kind === "fork"
+                  ? `${openEdgeLayout.fromBotName} ⑂ ${openEdgeLayout.toBotName} · 分叉 ${openEdgeLayout.edge.roundCount} 次`
+                  : `${openEdgeLayout.fromBotName} → ${openEdgeLayout.toBotName} · 共 ${openEdgeLayout.edge.roundCount} 轮${
+                      openEdgeLayout.edge.reportCount > 0
+                        ? ` · 回传 ${openEdgeLayout.edge.reportCount} 次`
+                        : ""
+                    }`}
               </span>
               {pinnedEdgeId === openEdgeLayout.id && (
                 <button
@@ -1162,10 +1235,32 @@ export function TaskCollaborationGraph({
                         {formatRoundClock(r.createdAt)}
                       </span>
                       <span
-                        className={`ui-badge ${r.isContinuation ? "ui-badge-warn" : "ui-badge-accent"}`}
-                        style={{ padding: "0 5px", fontSize: 10, flexShrink: 0 }}
+                        className={`ui-badge ${
+                          openEdgeLayout.edge.kind === "fork"
+                            ? "ui-badge-accent"
+                            : r.isContinuation
+                              ? "ui-badge-warn"
+                              : "ui-badge-accent"
+                        }`}
+                        style={{
+                          padding: "0 5px",
+                          fontSize: 10,
+                          flexShrink: 0,
+                          ...(openEdgeLayout.edge.kind === "fork"
+                            ? {
+                                background: "color-mix(in srgb, #8b5cf6 15%, transparent)",
+                                color: "#7c3aed",
+                              }
+                            : {}),
+                        }}
                       >
-                        {r.isContinuation ? "续派" : "新建"}
+                        {openEdgeLayout.edge.kind === "fork"
+                          ? typeof r.forkedAtTurn === "number"
+                            ? `Fork @ T${r.forkedAtTurn}`
+                            : "Fork"
+                          : r.isContinuation
+                            ? "续派"
+                            : "新建"}
                       </span>
                       <span
                         style={{

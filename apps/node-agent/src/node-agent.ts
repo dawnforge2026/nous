@@ -5,6 +5,8 @@ import { join, resolve } from "node:path";
 import WebSocket from "ws";
 import {
   captureCheckpoint,
+  cloneWorktreeCow,
+  copyCheckpoints,
   createWorktree,
   diffCheckpoints,
   discoverGitRepos,
@@ -29,13 +31,16 @@ import {
   getDefaultPtyCwd,
   getDefaultPtyShell,
   HerdrPtyRuntime,
+  HerdrStatusWatcher,
   hostExec,
   InteractivePtyManager,
+  normalizeHerdrTerminalState,
   probeBrowserCapabilities,
   redactBrowserText,
   syncManifestDependencies,
   type BrowserBridgeOptions,
   type DesktopCuaPolicyInput,
+  type HerdrStatusWatcherOptions,
 } from "@nous/node-runtimes";
 import {
   ApprovalResolutionSchema,
@@ -64,6 +69,7 @@ import {
   DesktopCuaWindowsParamsSchema,
   GitDiscoverReposParamsSchema,
   HostExecParamsSchema,
+  isToolCallMutating,
   NodeDoctorSyncParamsSchema,
   PtyAttachParamsSchema,
   PtyDetachParamsSchema,
@@ -77,9 +83,12 @@ import {
   RepoReadFileParamsSchema,
   RunTurnParamsSchema,
   SessionCancelParamsSchema,
+  SessionForkRpcParamsSchema,
   SessionSteerParamsSchema,
   WorktreeCheckpointParamsSchema,
   WorktreeCheckpointsListParamsSchema,
+  WorktreeCloneCowParamsSchema,
+  WorktreeCopyCheckpointsParamsSchema,
   WorktreeCreateParamsSchema,
   WorktreeDiffParamsSchema,
   WorktreeListParamsSchema,
@@ -94,7 +103,12 @@ import {
   type NodeCapabilities,
   type WirePriority,
 } from "@nous/protocol";
-import { AcpProviderAdapter, type AcpServerLaunchConfig } from "@nous/provider-acp";
+import {
+  AcpProviderAdapter,
+  AcpTurnError,
+  classifyProviderError,
+  type AcpServerLaunchConfig,
+} from "@nous/provider-acp";
 import { evaluateAcpPermissionRequest, redactPolicySnippet } from "./acp-permission-policy.js";
 import { assertPathWithinAllowedRoots } from "./allowed-roots.js";
 import { validateBrowserUploadFiles } from "./browser-upload-guard.js";
@@ -139,6 +153,15 @@ export interface NodeAgentOptions {
   /** Optional profile root directory for isolated per-profile Desktop CUA helper socket/state paths. */
   profileRootDir?: string;
   herdrRuntime?: HerdrPtyRuntime;
+  /** Optional pre-configured HerdrStatusWatcher (for deterministic unit/E2E testing). */
+  herdrStatusWatcher?: HerdrStatusWatcher;
+  /** Optional HerdrStatusWatcher polling/lifecycle tuning (`enabled: false` disables background polling). */
+  herdrStatusWatcherOptions?: Partial<
+    Pick<
+      HerdrStatusWatcherOptions,
+      "activePollMs" | "idlePollMs" | "heartbeatSyncMs" | "snippetLines" | "maxSnippetChars"
+    >
+  > & { enabled?: boolean };
   capabilitiesOverride?: Partial<NodeCapabilities>;
   heartbeatIntervalMs?: number;
   /** Interval for WebSocket protocol-level ping frames (default 15s; 0 disables). */
@@ -334,6 +357,7 @@ export class NodeAgent {
   private readonly browserExplicitlyConfigured: boolean;
   private pty: HerdrPtyRuntime | null;
   private readonly herdrExplicitlyInjected: boolean;
+  private readonly herdrStatusWatcher: HerdrStatusWatcher | null;
   private readonly interactivePty = new InteractivePtyManager();
   private readonly ptySubscriptions = new Map<string, () => void>();
   private readonly herdrPollTimers = new Map<string, { timer: NodeJS.Timeout; lastSnapshot: string }>();
@@ -416,6 +440,39 @@ export class NodeAgent {
       (findExecutableOnPath("hc") || findExecutableOnPath("herdr-core")
         ? new HerdrPtyRuntime()
         : null);
+    this.herdrStatusWatcher =
+      opts.herdrStatusWatcher ??
+      (opts.herdrStatusWatcherOptions?.enabled === false
+        ? null
+        : new HerdrStatusWatcher({
+            nodeId: this.identity.nodeId,
+            runtime: () => this.pty,
+            onSnapshot: (snapshot) => {
+              if (this.isConnected) {
+                this.sendJson({
+                  jsonrpc: "2.0",
+                  priority: "normal",
+                  method: "pty.status_snapshot",
+                  params: snapshot,
+                });
+              }
+            },
+            ...(opts.herdrStatusWatcherOptions?.activePollMs !== undefined
+              ? { activePollMs: opts.herdrStatusWatcherOptions.activePollMs }
+              : {}),
+            ...(opts.herdrStatusWatcherOptions?.idlePollMs !== undefined
+              ? { idlePollMs: opts.herdrStatusWatcherOptions.idlePollMs }
+              : {}),
+            ...(opts.herdrStatusWatcherOptions?.heartbeatSyncMs !== undefined
+              ? { heartbeatSyncMs: opts.herdrStatusWatcherOptions.heartbeatSyncMs }
+              : {}),
+            ...(opts.herdrStatusWatcherOptions?.snippetLines !== undefined
+              ? { snippetLines: opts.herdrStatusWatcherOptions.snippetLines }
+              : {}),
+            ...(opts.herdrStatusWatcherOptions?.maxSnippetChars !== undefined
+              ? { maxSnippetChars: opts.herdrStatusWatcherOptions.maxSnippetChars }
+              : {}),
+          }));
 
     for (const cfg of opts.providers ?? []) {
       this.adapters.set(cfg.id, new AcpProviderAdapter(cfg));
@@ -445,6 +502,13 @@ export class NodeAgent {
       generation: r.generation,
       lastEventSeq: r.lastEventSeq,
     }));
+  }
+
+  /** Triggers an immediate `herdr-core` status poll & snapshot push (useful for deterministic E2E tests). */
+  public async pollTerminalStatusNow(opts?: { forceFull?: boolean }): Promise<boolean> {
+    if (!this.herdrStatusWatcher) return false;
+    const res = await this.herdrStatusWatcher.pollOnce(opts);
+    return res.emitted;
   }
 
   public async start(waitForConnectedMs = 10_000): Promise<void> {
@@ -518,6 +582,7 @@ export class NodeAgent {
       waiter.reject(new Error(`NodeAgent ${this.identity.nodeId} stopped before connecting`));
     }
     this.stopHeartbeatAndPing();
+    this.herdrStatusWatcher?.stop();
     this.browser.stopIdleReaper();
     this.detachAllPtyStreams();
     this.activeBrowserStreamViewers.clear();
@@ -615,6 +680,7 @@ export class NodeAgent {
         }
         this.startHeartbeat();
         this.startPingMonitor(ws);
+        this.herdrStatusWatcher?.start({ forceFull: true });
         for (const waiter of this.readyWaiters.splice(0)) {
           waiter.resolve();
         }
@@ -639,6 +705,7 @@ export class NodeAgent {
       this.ws = null;
       this.registered = false;
       this.stopHeartbeatAndPing();
+      this.herdrStatusWatcher?.stop();
       this.detachAllPtyStreams();
       this.detachAllBrowserStreams();
       if (code === 4003) {
@@ -908,6 +975,7 @@ export class NodeAgent {
           let thinkingBuf = "";
           let thinkingStartedAt: number | null = null;
           let thinkingEndedAt: number | null = null;
+          const mutatingToolCallIds = new Set<string>();
 
           runState.completion = adapter
             .runTurn({
@@ -935,7 +1003,11 @@ export class NodeAgent {
               onEvent: (event) => {
                 runState.lastEventSeq++;
                 let outboundEvent = event;
-                if (event.type === "thinking_delta" && event.text) {
+                if (event.type === "tool_start") {
+                  if (isToolCallMutating({ name: event.name, toolCategory: event.toolCategory })) {
+                    mutatingToolCallIds.add(event.callId);
+                  }
+                } else if (event.type === "thinking_delta" && event.text) {
                   const nowTs = Date.now();
                   if (thinkingStartedAt === null) thinkingStartedAt = nowTs;
                   thinkingEndedAt = nowTs;
@@ -959,12 +1031,15 @@ export class NodeAgent {
                 const isEphemeralEvent =
                   outboundEvent.type === "text_delta" ||
                   outboundEvent.type === "thinking_delta" ||
-                  outboundEvent.type === "step_usage";
+                  outboundEvent.type === "step_usage" ||
+                  (outboundEvent.type === "acp_extension" && outboundEvent.ephemeral === true);
                 const wirePriority: WirePriority = isEphemeralEvent
                   ? "stream"
                   : outboundEvent.type === "done" ||
                       outboundEvent.type === "error" ||
-                      outboundEvent.type === "plan_update"
+                      outboundEvent.type === "plan_update" ||
+                      outboundEvent.type === "acp_extension" ||
+                      outboundEvent.type === "provider_failover"
                     ? "normal"
                     : "stream";
                 this.sendJson({
@@ -1048,6 +1123,17 @@ export class NodeAgent {
               },
             })
             .catch((err) => {
+              const classified =
+                err instanceof AcpTurnError
+                  ? err.classified
+                  : classifyProviderError(err, {
+                      aborted: abort.signal.aborted,
+                      provider: parsed.provider,
+                    });
+              const mutatingToolCalls =
+                err instanceof AcpTurnError
+                  ? Math.max(mutatingToolCallIds.size, err.mutatingToolCalls)
+                  : mutatingToolCallIds.size;
               runState.lastEventSeq++;
               this.sendJson({
                 jsonrpc: "2.0",
@@ -1060,9 +1146,15 @@ export class NodeAgent {
                   seq: runState.lastEventSeq,
                   event: {
                     type: "error",
-                    code: "ACP_TURN_FAILED",
-                    message: String(err),
-                    retryable: false,
+                    code: classified.errorClass === "user_abort" ? "ACP_TURN_ABORTED" : "ACP_TURN_FAILED",
+                    message: classified.summary || String(err),
+                    retryable: classified.retryableForFailover,
+                    errorClass: classified.errorClass,
+                    retryableForFailover: classified.retryableForFailover,
+                    ...(classified.retryAfterMs !== undefined
+                      ? { retryAfterMs: classified.retryAfterMs }
+                      : {}),
+                    mutatingToolCalls,
                   },
                 },
               });
@@ -1134,6 +1226,47 @@ export class NodeAgent {
           return;
         }
 
+        case "session.fork": {
+          const parsed = SessionForkRpcParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.cwd, this.allowedRoots);
+          if (parsed.targetCwd) {
+            assertPathWithinAllowedRoots(parsed.targetCwd, this.allowedRoots);
+          }
+          const adapter = this.adapters.get(parsed.provider);
+          if (!adapter) {
+            replyOk({
+              strategy: "continuity_brief",
+              nativeSessionRef: null,
+              reason: `provider_not_configured:${parsed.provider}`,
+            });
+            return;
+          }
+          const effectiveAcpPolicy: AcpPermissionPolicy =
+            parsed.acpPermissionPolicy ?? adapter.acpPermissionPolicy ?? this.acpPermissionPolicy;
+          const mergedMcpServers = mergeMcpServers(this.staticMcpServers, parsed.mcpServers);
+          const forked = await adapter.forkSession({
+            cwd: parsed.cwd,
+            targetCwd: parsed.targetCwd,
+            nativeSessionRef: parsed.nativeSessionRef,
+            atTurn: parsed.atTurn,
+            currentTurn: parsed.currentTurn,
+            systemPrompt: parsed.systemPrompt,
+            permissionLevel: parsed.permissionLevel,
+            acpPermissionPolicy: effectiveAcpPolicy,
+            sandbox: parsed.useSandbox
+              ? buildTurnSandboxSpec({
+                  cwd: parsed.cwd,
+                  requestedAllowedDomains: parsed.allowedDomains,
+                  providerAllowWriteDirs: adapter.sandboxAllowWriteDirs,
+                  nodeSandbox: this.sandboxPolicy,
+                })
+              : null,
+            mcpServers: mergedMcpServers,
+          });
+          replyOk(forked);
+          return;
+        }
+
         case "policy.approval_resolve": {
           const parsed = ApprovalResolutionSchema.parse(params);
           const pending = this.pendingApprovals.get(parsed.approvalId);
@@ -1166,6 +1299,58 @@ export class NodeAgent {
           assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
           const created = await createWorktree(parsed);
           replyOk(created);
+          return;
+        }
+
+        case "worktree.clone_cow": {
+          const parsed = WorktreeCloneCowParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.sourceWorktreePath, this.allowedRoots);
+          if (parsed.repoPath) {
+            assertPathWithinAllowedRoots(parsed.repoPath, this.allowedRoots);
+          }
+          if (!parsed.targetWorktreePath) {
+            replyErr("targetWorktreePath is required for worktree.clone_cow");
+            return;
+          }
+          assertPathWithinAllowedRoots(parsed.targetWorktreePath, this.allowedRoots);
+          const cloned = await cloneWorktreeCow({
+            repoPath: parsed.repoPath,
+            sourceWorktreePath: parsed.sourceWorktreePath,
+            targetWorktreePath: parsed.targetWorktreePath,
+            branch: parsed.branch,
+            baseRef: parsed.baseRef,
+            checkpointRef: parsed.checkpointRef,
+            includeUncommitted: parsed.includeUncommitted,
+            includePaths: parsed.includePaths,
+          });
+          let copiedCheckpoints = 0;
+          if (
+            parsed.copyCheckpointsFromSessionId &&
+            parsed.copyCheckpointsToSessionId &&
+            parsed.copyCheckpointsUpToTurn !== undefined
+          ) {
+            const cpRes = await copyCheckpoints(
+              cloned.repoPath,
+              parsed.copyCheckpointsFromSessionId,
+              parsed.copyCheckpointsToSessionId,
+              parsed.copyCheckpointsUpToTurn,
+            ).catch(() => ({ copiedCount: 0, checkpoints: [] }));
+            copiedCheckpoints = cpRes.copiedCount;
+          }
+          replyOk({ ...cloned, copiedCheckpoints });
+          return;
+        }
+
+        case "worktree.copy_checkpoints": {
+          const parsed = WorktreeCopyCheckpointsParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.repoPath, this.allowedRoots);
+          const cpRes = await copyCheckpoints(
+            parsed.repoPath,
+            parsed.fromSessionId,
+            parsed.toSessionId,
+            parsed.upToTurn,
+          );
+          replyOk(cpRes);
           return;
         }
 
@@ -1306,6 +1491,9 @@ export class NodeAgent {
             name: string;
             address: string;
             cwd?: string;
+            agent?: string;
+            state?: ReturnType<typeof normalizeHerdrTerminalState>;
+            turn?: number;
             status: string;
             backend: "herdr";
           }> = [];
@@ -1315,11 +1503,22 @@ export class NodeAgent {
               const name = t.name ?? t.address;
               if (seenNames.has(name)) continue;
               seenNames.add(name);
+              const normalizedState =
+                t.state !== undefined || t.status !== undefined
+                  ? normalizeHerdrTerminalState(t.state, t.status)
+                  : undefined;
+              const turn =
+                typeof t.turn === "number" && Number.isFinite(t.turn) && t.turn >= 0
+                  ? Math.trunc(t.turn)
+                  : undefined;
               herdrList.push({
                 name,
                 address: t.address,
-                cwd: t.cwd,
-                status: t.status ?? t.state ?? "running",
+                ...(t.cwd ? { cwd: t.cwd } : {}),
+                ...(t.agent ? { agent: t.agent } : {}),
+                ...(normalizedState ? { state: normalizedState } : {}),
+                ...(turn !== undefined ? { turn } : {}),
+                status: t.status ?? t.state ?? normalizedState ?? "running",
                 backend: "herdr",
               });
             }
@@ -1383,15 +1582,34 @@ export class NodeAgent {
           return;
         }
 
-        case "pty.write": {
-          const parsed = PtyWriteParamsSchema.parse(params);
+        case "pty.write":
+        case "pty.send": {
+          const rawObj =
+            params && typeof params === "object"
+              ? (params as {
+                  name?: unknown;
+                  target?: unknown;
+                  text?: unknown;
+                  enter?: unknown;
+                  appendNewline?: unknown;
+                })
+              : {};
+          const parsed = PtyWriteParamsSchema.parse({
+            name: rawObj.name ?? rawObj.target,
+            text: rawObj.text,
+            enter: rawObj.enter ?? rawObj.appendNewline ?? true,
+          });
           if (this.interactivePty.has(parsed.name)) {
             this.interactivePty.write(parsed.name, parsed.text, parsed.enter);
             replyOk({ ok: true, backend: "builtin" });
             return;
           }
           if (this.pty) {
-            await this.pty.send(parsed.name, parsed.text);
+            const payload =
+              parsed.enter && !parsed.text.endsWith("\n") && !parsed.text.endsWith("\r")
+                ? `${parsed.text}\n`
+                : parsed.text;
+            await this.pty.send(parsed.name, payload);
             replyOk({ ok: true, backend: "herdr" });
             return;
           }
@@ -1890,6 +2108,9 @@ export class NodeAgent {
               (findExecutableOnPath("hc") || findExecutableOnPath("herdr-core"))
             ) {
               this.pty = new HerdrPtyRuntime();
+              if (this.isConnected) {
+                void this.herdrStatusWatcher?.pollOnce({ forceFull: true });
+              }
             }
             const capabilities = await this.buildLiveCapabilities({ refreshDesktopCua: true });
             if (!this.stopped && this.ws === ws && ws.readyState === WebSocket.OPEN) {

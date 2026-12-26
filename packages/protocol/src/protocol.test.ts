@@ -935,7 +935,7 @@ describe("@nous/protocol schemas", () => {
     const now = Date.now();
 
     // 1. Edge kinds, tool categories, latency categories, and range enum
-    expect(SessionEdgeKindSchema.options).toEqual(["root", "delegation", "rollover"]);
+    expect(SessionEdgeKindSchema.options).toEqual(["root", "delegation", "rollover", "fork"]);
     expect(ToolCategorySchema.options).toEqual([
       "shell",
       "file_read",

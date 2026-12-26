@@ -1,6 +1,11 @@
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
+import {
+  CLOUD_PORT_FORBIDDEN_BY_BOUNDARY,
+  HubRelayConfigSchema,
+  isCloudPortAllowedForBoundary,
+} from "./cloud-port.js";
 import { DesktopCuaPolicySchema, normalizeDesktopCuaAppId } from "./desktop-cua.js";
 import { McpServerConfigSchema } from "./knowledge.js";
 import { AcpPermissionPolicySchema } from "./policy.js";
@@ -91,6 +96,8 @@ export const NousProfileConfigSchema = z.object({
     mcpServers: z.array(McpServerConfigSchema).default([]),
     webDistDir: z.string().min(1).optional(),
     allowedOrigins: z.array(z.string().min(1)).default([]),
+    /** Optional self-hosted E2EE blind relay (`home` / non-work profiles ONLY; strictly forbidden on `work` / `intranet_only`). */
+    relay: HubRelayConfigSchema.optional(),
   }),
   node: z.object({
     nodeId: z.string().min(1),
@@ -128,6 +135,17 @@ export const NousProfileConfigSchema = z.object({
     macosLaunchAgentLabel: z.string().min(1),
     windowsTaskName: z.string().min(1),
   }),
+}).superRefine((cfg, ctx) => {
+  if (
+    cfg.hub.relay?.enabled === true &&
+    !isCloudPortAllowedForBoundary(cfg.profile, cfg.networkBoundary)
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["hub", "relay", "enabled"],
+      message: `${CLOUD_PORT_FORBIDDEN_BY_BOUNDARY}: E2EE CloudPort relay cannot be enabled on profile "${cfg.profile}" with networkBoundary "${cfg.networkBoundary}"`,
+    });
+  }
 });
 export type NousProfileConfig = z.infer<typeof NousProfileConfigSchema>;
 
@@ -308,6 +326,50 @@ export function assertProfilesPhysicallyIsolated(
         if (pathsOverlap(b.paths.rootDir, a.paths[k])) {
           violations.push(`${pair} ${a.profile}.paths.${k} overlaps ${b.profile}.paths.rootDir`);
         }
+      }
+    }
+  }
+
+  // Layer 1 CloudPort boundary & key isolation checks:
+  // 1. No `work` or `intranet_only` profile may ever enable `hub.relay.enabled`.
+  // 2. If multiple non-work profiles enable `hub.relay`, they must not share identity keys or relay room bindings.
+  for (const prof of profiles) {
+    if (
+      prof.hub.relay?.enabled === true &&
+      !isCloudPortAllowedForBoundary(prof.profile, prof.networkBoundary)
+    ) {
+      violations.push(
+        `[${prof.profile}] ${CLOUD_PORT_FORBIDDEN_BY_BOUNDARY}: hub.relay.enabled is forbidden on profile "${prof.profile}" (networkBoundary="${prof.networkBoundary}")`,
+      );
+    }
+  }
+
+  const relayEnabledProfiles = profiles.filter((p) => p.hub.relay?.enabled === true);
+  for (let i = 0; i < relayEnabledProfiles.length; i++) {
+    for (let j = i + 1; j < relayEnabledProfiles.length; j++) {
+      const a = relayEnabledProfiles[i]!;
+      const b = relayEnabledProfiles[j]!;
+      const pair = `[${a.profile} <-> ${b.profile}]`;
+      const keyA = a.hub.relay?.hubIdentityKeyPath ?? join(a.paths.keysDir, "hub-relay-ed25519.pem");
+      const keyB = b.hub.relay?.hubIdentityKeyPath ?? join(b.paths.keysDir, "hub-relay-ed25519.pem");
+      if (pathsOverlap(keyA, keyB)) {
+        violations.push(
+          `${pair} shared or overlapping hub.relay.hubIdentityKeyPath: "${keyA}" vs "${keyB}"`,
+        );
+      }
+      if (pathsOverlap(keyA, b.paths.rootDir) || pathsOverlap(keyB, a.paths.rootDir)) {
+        violations.push(
+          `${pair} hub.relay.hubIdentityKeyPath crosses into another profile's rootDir`,
+        );
+      }
+      const urlA = a.hub.relay?.relayUrl?.trim().replace(/\/+$/, "").toLowerCase();
+      const urlB = b.hub.relay?.relayUrl?.trim().replace(/\/+$/, "").toLowerCase();
+      const roomA = a.hub.relay?.roomId?.trim();
+      const roomB = b.hub.relay?.roomId?.trim();
+      if (urlA && urlB && urlA === urlB && roomA && roomB && roomA === roomB) {
+        violations.push(
+          `${pair} shared hub.relay endpoint "${urlA}" and roomId "${roomA}"`,
+        );
       }
     }
   }

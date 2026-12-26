@@ -1,0 +1,825 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { Dispatch, MutableRefObject, SetStateAction } from "react";
+import { toast } from "sonner";
+import {
+  createDebouncedScheduler,
+  getHubApiToken,
+  isCrossOriginHub,
+  toWsUrl,
+  type LiveStepUsage,
+  type NodeSummary,
+  type SessionPlanSnapshot,
+  type SessionSummary,
+} from "../lib/api.js";
+import {
+  classifyDurableWsEvent,
+  nextWsReconnectDelayMs,
+  type ConnectionState,
+  type LiveRolloverEvent,
+  type MainRoute,
+  type SidebarSection,
+  type UiWsRefreshScope,
+} from "../lib/app-routing.js";
+import { createRafDeltaBatcher } from "../lib/chat-stream.js";
+import { isSessionTurnActive } from "../lib/rollback-ux.js";
+import { isTauriDesktop, sendNativeNotification, syncTrayStatus } from "../lib/tauri-bridge.js";
+import {
+  createWsHeartbeatWatchdog,
+  evaluateForegroundCatchUp,
+  pruneInactiveLiveSessionMap,
+  RUNNING_SESSION_RECONCILE_INTERVAL_MS,
+  shouldReconcileStaleRunningSessions,
+  type WsHeartbeatWatchdog,
+} from "../lib/ws-self-heal.js";
+import type { HubStateSnapshot } from "./useHubConnection.js";
+
+export interface UseHubWebSocketParams {
+  hubUrl: string;
+  connState: ConnectionState;
+  authEpoch: number;
+  activeProfile: string;
+  nodes: NodeSummary[];
+  sessions: SessionSummary[];
+  setSessions: Dispatch<SetStateAction<SessionSummary[]>>;
+  stateSnapshotRef: MutableRefObject<HubStateSnapshot>;
+  routeRef: MutableRefObject<MainRoute>;
+  inspectorOpenRef: MutableRefObject<boolean>;
+  inspectorChildSessionIdRef: MutableRefObject<string | null>;
+  navigateGuardedRef: MutableRefObject<
+    (
+      next: MainRoute,
+      opts?: { highlightTurnIndex?: number | null; sidebarSection?: SidebarSection | null },
+    ) => Promise<boolean>
+  >;
+  refreshAll: () => Promise<unknown>;
+  refreshSessions: (
+    targetUrl?: string,
+    opts?: { reloadOnAnyActiveSessionChange?: boolean },
+  ) => Promise<void>;
+  refreshWorkstreams: () => Promise<void>;
+  refreshInbox: () => Promise<void>;
+  refreshNodes: () => Promise<void>;
+  refreshProjects: () => Promise<void>;
+  refreshObservatory: () => Promise<void>;
+}
+
+export function useHubWebSocket({
+  hubUrl,
+  connState,
+  authEpoch,
+  activeProfile,
+  nodes,
+  sessions,
+  setSessions,
+  stateSnapshotRef,
+  routeRef,
+  inspectorOpenRef,
+  inspectorChildSessionIdRef,
+  navigateGuardedRef,
+  refreshAll,
+  refreshSessions,
+  refreshWorkstreams,
+  refreshInbox,
+  refreshNodes,
+  refreshProjects,
+  refreshObservatory,
+}: UseHubWebSocketParams) {
+  const [wsConnected, setWsConnected] = useState(false);
+  const [wsDisconnectedSince, setWsDisconnectedSince] = useState<number | null>(null);
+  const [showWsReconnectBanner, setShowWsReconnectBanner] = useState(false);
+
+  const [liveTextBySession, setLiveTextBySession] = useState<Record<string, string>>({});
+  const [liveThinkingBySession, setLiveThinkingBySession] = useState<Record<string, string>>({});
+  const [liveStepUsageBySession, setLiveStepUsageBySession] = useState<Record<string, LiveStepUsage>>({});
+  const [liveRolloverEvent, setLiveRolloverEvent] = useState<LiveRolloverEvent | null>(null);
+  const [eventTick, setEventTick] = useState(0);
+  const [takeoverEventTick, setTakeoverEventTick] = useState(0);
+  const [lastEventSessionId, setLastEventSessionId] = useState<string | null>(null);
+  const [workstreamEventTick, setWorkstreamEventTick] = useState(0);
+  const [lastEventWorkstreamId, setLastEventWorkstreamId] = useState<string | null>(null);
+  const [reconnectTick, setReconnectTick] = useState(0);
+  const [sessionCheckpointTickBySession, setSessionCheckpointTickBySession] = useState<
+    Record<string, number>
+  >({});
+
+  const manualWsReconnectRef = useRef<(() => void) | null>(null);
+  const wsHealthActionRef = useRef<{ pingOrReconnect: () => void } | null>(null);
+  const wsConnectedRef = useRef(wsConnected);
+  wsConnectedRef.current = wsConnected;
+  const lastSessionWsFrameAtRef = useRef<Map<string, number>>(new Map());
+  const hiddenSinceRef = useRef<number | null>(null);
+  const lastFocusCatchUpAtRef = useRef<number | null>(null);
+
+  const pruneLiveStateForSessions = useCallback((nextSessions: SessionSummary[]) => {
+    setLiveTextBySession((prev) => pruneInactiveLiveSessionMap(prev, nextSessions));
+    setLiveThinkingBySession((prev) => pruneInactiveLiveSessionMap(prev, nextSessions));
+    setLiveStepUsageBySession((prev) => pruneInactiveLiveSessionMap(prev, nextSessions));
+  }, []);
+
+  const triggerSessionReload = useCallback((sessionId: string) => {
+    setLastEventSessionId(sessionId);
+    setEventTick((t) => t + 1);
+  }, []);
+
+  const clearLiveStateForHubSwitch = useCallback(() => {
+    setLiveTextBySession({});
+    setLiveThinkingBySession({});
+    setLiveStepUsageBySession({});
+    lastSessionWsFrameAtRef.current.clear();
+  }, []);
+
+  // Show gentle reconnect banner only when WS remains disconnected > 3000ms (PR-A-P0-8)
+  useEffect(() => {
+    if (connState !== "connected" || wsConnected || wsDisconnectedSince === null) {
+      setShowWsReconnectBanner(false);
+      return;
+    }
+    const elapsed = Date.now() - wsDisconnectedSince;
+    if (elapsed >= 3000) {
+      setShowWsReconnectBanner(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowWsReconnectBanner(true), 3000 - elapsed);
+    return () => window.clearTimeout(timer);
+  }, [connState, wsConnected, wsDisconnectedSince]);
+
+  // Live Hub /ws/ui subscription with 60fps rAF delta coalescing, immediate plan_update in-place sync,
+  // scoped durable refreshes, exponential backoff & reconnect catch-up (P2-5, PR-A-P0-8, PR-B-1)
+  useEffect(() => {
+    if (connState !== "connected") return;
+    let closed = false;
+    let ws: WebSocket | null = null;
+    let activeWatchdog: WsHeartbeatWatchdog | null = null;
+    let reconnectTimer: number | null = null;
+    let hasOpenedOnce = false;
+    let reconnectAttempt = 0;
+
+    const pendingScopes = new Set<UiWsRefreshScope>();
+    const pendingEventSessionIds = new Set<string>();
+    let latestEventSessionIdInBatch: string | null = null;
+    let hasSessionEventTickInBatch = false;
+
+    const pendingEventWorkstreamIds = new Set<string>();
+    let latestEventWorkstreamIdInBatch: string | null = null;
+    let hasWorkstreamEventTickInBatch = false;
+    let hasWildcardWorkstreamInBatch = false;
+
+    const durableRefresh = createDebouncedScheduler(() => {
+      if (closed) return;
+
+      if (hasSessionEventTickInBatch) {
+        const activeInspectedChildId = inspectorOpenRef.current
+          ? inspectorChildSessionIdRef.current
+          : null;
+        const currentRouteSessionId =
+          routeRef.current.kind === "session" ? routeRef.current.sessionId : null;
+        const routeHit = Boolean(
+          currentRouteSessionId && pendingEventSessionIds.has(currentRouteSessionId),
+        );
+        const childHit = Boolean(
+          activeInspectedChildId &&
+            activeInspectedChildId !== currentRouteSessionId &&
+            pendingEventSessionIds.has(activeInspectedChildId),
+        );
+        const resolvedEventSid = routeHit
+          ? currentRouteSessionId
+          : childHit
+            ? activeInspectedChildId
+            : latestEventSessionIdInBatch;
+        pendingEventSessionIds.clear();
+        latestEventSessionIdInBatch = null;
+        hasSessionEventTickInBatch = false;
+
+        if (routeHit && childHit && activeInspectedChildId) {
+          pendingEventSessionIds.add(activeInspectedChildId);
+          latestEventSessionIdInBatch = activeInspectedChildId;
+          hasSessionEventTickInBatch = true;
+          durableRefresh.schedule();
+        }
+
+        setLastEventSessionId(resolvedEventSid);
+        setEventTick((t) => t + 1);
+      } else {
+        pendingEventSessionIds.clear();
+        latestEventSessionIdInBatch = null;
+      }
+
+      if (hasWorkstreamEventTickInBatch) {
+        const currentRouteWorkstreamId =
+          routeRef.current.kind === "workstream" ? routeRef.current.workstreamId : null;
+        const resolvedWsId = hasWildcardWorkstreamInBatch
+          ? null
+          : currentRouteWorkstreamId && pendingEventWorkstreamIds.has(currentRouteWorkstreamId)
+            ? currentRouteWorkstreamId
+            : latestEventWorkstreamIdInBatch;
+        pendingEventWorkstreamIds.clear();
+        latestEventWorkstreamIdInBatch = null;
+        hasWorkstreamEventTickInBatch = false;
+        hasWildcardWorkstreamInBatch = false;
+
+        setLastEventWorkstreamId(resolvedWsId);
+        setWorkstreamEventTick((t) => t + 1);
+      } else {
+        pendingEventWorkstreamIds.clear();
+        latestEventWorkstreamIdInBatch = null;
+        hasWildcardWorkstreamInBatch = false;
+      }
+
+      const scopes = new Set(pendingScopes);
+      pendingScopes.clear();
+
+      if (scopes.has("all")) {
+        void refreshAll();
+        return;
+      }
+      if (scopes.has("sessions")) void refreshSessions();
+      if (scopes.has("workstreams")) void refreshWorkstreams();
+      if (scopes.has("inbox")) void refreshInbox();
+      if (scopes.has("nodes")) void refreshNodes();
+      if (scopes.has("projects")) void refreshProjects();
+      if (scopes.has("observatory")) void refreshObservatory();
+    }, 250);
+
+    const deltaBatcher = createRafDeltaBatcher<{ sessionId: string; kind: "text" | "thinking"; text: string }>(
+      (batch) => {
+        if (closed) return;
+        const textAgg: Record<string, string> = {};
+        const thinkAgg: Record<string, string> = {};
+        for (const item of batch) {
+          if (item.kind === "text") {
+            textAgg[item.sessionId] = (textAgg[item.sessionId] ?? "") + item.text;
+          } else {
+            thinkAgg[item.sessionId] = (thinkAgg[item.sessionId] ?? "") + item.text;
+          }
+        }
+        if (Object.keys(textAgg).length > 0) {
+          setLiveTextBySession((prev) => {
+            const next = { ...prev };
+            for (const [sid, chunk] of Object.entries(textAgg)) {
+              next[sid] = (next[sid] ?? "") + chunk;
+            }
+            return next;
+          });
+        }
+        if (Object.keys(thinkAgg).length > 0) {
+          setLiveThinkingBySession((prev) => {
+            const next = { ...prev };
+            for (const [sid, chunk] of Object.entries(thinkAgg)) {
+              next[sid] = (next[sid] ?? "") + chunk;
+            }
+            return next;
+          });
+        }
+      },
+    );
+
+    const stepUsageBatcher = createRafDeltaBatcher<LiveStepUsage>((batch) => {
+      if (closed || batch.length === 0) return;
+      const latestBySession: Record<string, LiveStepUsage> = {};
+      for (const item of batch) {
+        latestBySession[item.sessionId] = item;
+      }
+      setLiveStepUsageBySession((prev) => ({ ...prev, ...latestBySession }));
+    });
+
+    const clearSessionLiveStepUsage = (sid: string) => {
+      stepUsageBatcher.flushNow();
+      setLiveStepUsageBySession((prev) => {
+        if (!(sid in prev)) return prev;
+        const next = { ...prev };
+        delete next[sid];
+        return next;
+      });
+    };
+
+    const handleDisconnect = (disconnectedSocket: WebSocket) => {
+      if (ws !== disconnectedSocket) return;
+      ws = null;
+      activeWatchdog?.stop();
+      activeWatchdog = null;
+      setWsConnected(false);
+      if (!closed) {
+        setWsDisconnectedSince((prev) => prev ?? Date.now());
+        const delay = nextWsReconnectDelayMs(reconnectAttempt);
+        reconnectAttempt += 1;
+        reconnectTimer = window.setTimeout(connect, delay);
+      }
+    };
+
+    const connect = () => {
+      if (closed) return;
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      activeWatchdog?.stop();
+      activeWatchdog = null;
+      const wsToken = isCrossOriginHub(hubUrl) ? getHubApiToken() : null;
+      const socket = new WebSocket(toWsUrl(hubUrl, "/ws/ui", wsToken));
+      ws = socket;
+      const watchdog = createWsHeartbeatWatchdog({
+        ws: socket,
+        onTimeoutClose: () => {
+          handleDisconnect(socket);
+        },
+      });
+      activeWatchdog = watchdog;
+      socket.onopen = () => {
+        if (closed || ws !== socket) return;
+        const wasReconnect = hasOpenedOnce;
+        hasOpenedOnce = true;
+        reconnectAttempt = 0;
+        setWsConnected(true);
+        setWsDisconnectedSince(null);
+        setShowWsReconnectBanner(false);
+        watchdog.start();
+        if (wasReconnect) {
+          deltaBatcher.cancel();
+          stepUsageBatcher.cancel();
+          setLiveTextBySession({});
+          setLiveThinkingBySession({});
+          setLiveStepUsageBySession({});
+          setReconnectTick((t) => t + 1);
+          void refreshAll();
+        }
+      };
+      socket.onclose = () => {
+        handleDisconnect(socket);
+      };
+      socket.onmessage = (msg) => {
+        if (closed || ws !== socket) return;
+        try {
+          type EphemeralInner = {
+            type?: string;
+            text?: string;
+            inputTokens?: number;
+            cachedTokens?: number;
+            uncachedInputTokens?: number;
+            outputTokens?: number;
+            currentContextTokens?: number;
+            turnIndex?: number;
+            stepIndex?: number;
+          };
+          const parsed = JSON.parse(String(msg.data)) as {
+            type?: string;
+            scope?: string;
+            event?: {
+              type?: string;
+              supportsPing?: boolean;
+              sessionId?: string;
+              workstreamId?: string | null;
+              rootSessionId?: string;
+              turnIndex?: number;
+              createdAt?: number;
+              timestamp?: number;
+              kind?: string;
+              payload?: {
+                state?: string;
+                workstreamId?: string | null;
+                toolName?: string;
+                summary?: string;
+                removed?: boolean;
+                snapshot?: SessionPlanSnapshot | null;
+                entries?: SessionPlanSnapshot["entries"];
+                planId?: string;
+                markdown?: string;
+                source?: SessionPlanSnapshot["source"];
+                fromSessionId?: string;
+                toSessionId?: string;
+                successorSessionId?: string;
+                logicalLaneId?: string;
+                generationIndex?: number;
+                rolloverReason?: string | null;
+                reason?: string | null;
+                continuityBrief?: string | null;
+                rolloverCount?: number;
+                rootSessionId?: string;
+                takeoverId?: string;
+                decisionId?: string;
+                title?: string;
+                question?: string;
+                id?: string;
+                nodeId?: string;
+                profileId?: string;
+                leaseId?: string;
+                origin?: string;
+                status?: string;
+                hintUrl?: string;
+                botName?: string;
+              };
+              delta?: EphemeralInner;
+              event?: EphemeralInner;
+            };
+          };
+          if (watchdog.noteFrame(parsed)) {
+            return;
+          }
+          if (parsed.scope === "system") {
+            return;
+          }
+          if (parsed.event?.sessionId) {
+            lastSessionWsFrameAtRef.current.set(parsed.event.sessionId, Date.now());
+          }
+          if (parsed.scope === "ephemeral" && parsed.event?.sessionId) {
+            const sid = parsed.event.sessionId;
+            const inner = parsed.event.delta ?? parsed.event.event;
+            if (inner?.type === "text_delta" && inner.text) {
+              deltaBatcher.push({ sessionId: sid, kind: "text", text: inner.text });
+            } else if (inner?.type === "thinking_delta" && inner.text) {
+              deltaBatcher.push({ sessionId: sid, kind: "thinking", text: inner.text });
+            } else if (inner?.type === "step_usage") {
+              const inputTokens = Number.isFinite(inner.inputTokens) ? Number(inner.inputTokens) : 0;
+              const cachedTokens = Number.isFinite(inner.cachedTokens) ? Number(inner.cachedTokens) : 0;
+              const uncachedInputTokens = Number.isFinite(inner.uncachedInputTokens)
+                ? Number(inner.uncachedInputTokens)
+                : Math.max(0, inputTokens - cachedTokens);
+              const outputTokens = Number.isFinite(inner.outputTokens) ? Number(inner.outputTokens) : 0;
+              const currentContextTokens = Number.isFinite(inner.currentContextTokens)
+                ? Number(inner.currentContextTokens)
+                : 0;
+              stepUsageBatcher.push({
+                sessionId: sid,
+                ...(parsed.event.rootSessionId ? { rootSessionId: parsed.event.rootSessionId } : {}),
+                inputTokens,
+                cachedTokens,
+                uncachedInputTokens,
+                outputTokens,
+                currentContextTokens,
+                ...(typeof inner.turnIndex === "number" ? { turnIndex: inner.turnIndex } : {}),
+                ...(typeof inner.stepIndex === "number" ? { stepIndex: inner.stepIndex } : {}),
+                updatedAt:
+                  typeof parsed.event.timestamp === "number" ? parsed.event.timestamp : Date.now(),
+              });
+            }
+          } else if (parsed.scope === "durable") {
+            const sid = parsed.event?.sessionId;
+            const kind = parsed.event?.kind;
+            const classification = classifyDurableWsEvent(parsed.event ?? {});
+
+            for (const scope of classification.scopes) {
+              pendingScopes.add(scope);
+            }
+            if (classification.incrementEventTick) {
+              hasSessionEventTickInBatch = true;
+              if (sid) {
+                pendingEventSessionIds.add(sid);
+                latestEventSessionIdInBatch = sid;
+              }
+            }
+            if (classification.incrementWorkstreamEventTick) {
+              hasWorkstreamEventTickInBatch = true;
+              if (classification.workstreamId) {
+                pendingEventWorkstreamIds.add(classification.workstreamId);
+                latestEventWorkstreamIdInBatch = classification.workstreamId;
+              } else {
+                hasWildcardWorkstreamInBatch = true;
+              }
+            }
+
+            if (kind === "plan_update" && sid) {
+              const rawPayload = parsed.event?.payload;
+              const nextSnapshot: SessionPlanSnapshot | null =
+                rawPayload?.removed === true
+                  ? null
+                  : rawPayload?.snapshot !== undefined
+                    ? rawPayload.snapshot
+                    : Array.isArray(rawPayload?.entries) && rawPayload.entries.length > 0
+                      ? {
+                          ...(rawPayload.planId ? { planId: rawPayload.planId } : {}),
+                          entries: rawPayload.entries,
+                          ...(rawPayload.markdown ? { markdown: rawPayload.markdown } : {}),
+                          source: rawPayload.source ?? "acp",
+                          turnIndex: parsed.event?.turnIndex ?? 0,
+                          updatedAt: parsed.event?.createdAt ?? Date.now(),
+                        }
+                      : null;
+              setSessions((prev) => {
+                let changed = false;
+                const next = prev.map((s) => {
+                  if (s.id !== sid) return s;
+                  changed = true;
+                  return { ...s, latestPlan: nextSnapshot };
+                });
+                return changed ? next : prev;
+              });
+              durableRefresh.schedule();
+              return;
+            }
+
+            const isTerminalCancel =
+              kind === "cancelled" ||
+              (kind === "job_state" && parsed.event?.payload?.state === "cancelled");
+            if (
+              sid &&
+              (kind === "usage" ||
+                kind === "turn_done" ||
+                kind === "assistant_final" ||
+                kind === "error" ||
+                isTerminalCancel ||
+                kind === "session_deleted" ||
+                kind === "session_rolled_over")
+            ) {
+              clearSessionLiveStepUsage(sid);
+            }
+            if (sid && (kind === "assistant_final" || kind === "error" || isTerminalCancel)) {
+              deltaBatcher.flushNow();
+              setLiveTextBySession((prev) => {
+                if (!(sid in prev)) return prev;
+                const next = { ...prev };
+                delete next[sid];
+                return next;
+              });
+              setLiveThinkingBySession((prev) => {
+                if (!(sid in prev)) return prev;
+                const next = { ...prev };
+                delete next[sid];
+                return next;
+              });
+            }
+
+            if (kind === "session_rolled_over") {
+              const rawPayload = parsed.event?.payload;
+              const fromSessionId = rawPayload?.fromSessionId || sid || "";
+              const toSessionId =
+                rawPayload?.toSessionId || rawPayload?.successorSessionId || "";
+              const activeRouteSessionId =
+                routeRef.current.kind === "session" ? routeRef.current.sessionId : null;
+              if (
+                toSessionId &&
+                activeRouteSessionId &&
+                (sid === activeRouteSessionId || fromSessionId === activeRouteSessionId)
+              ) {
+                setLiveRolloverEvent({
+                  fromSessionId: fromSessionId || activeRouteSessionId,
+                  toSessionId,
+                  ...(rawPayload?.logicalLaneId ? { logicalLaneId: rawPayload.logicalLaneId } : {}),
+                  ...(typeof rawPayload?.generationIndex === "number"
+                    ? { generationIndex: rawPayload.generationIndex }
+                    : {}),
+                  rolloverReason: rawPayload?.rolloverReason ?? rawPayload?.reason ?? null,
+                  continuityBrief: rawPayload?.continuityBrief ?? null,
+                  ...(typeof rawPayload?.rolloverCount === "number"
+                    ? { rolloverCount: rawPayload.rolloverCount }
+                    : {}),
+                  timestamp: parsed.event?.createdAt ?? Date.now(),
+                });
+              }
+              durableRefresh.schedule();
+              return;
+            }
+
+            if (kind === "approval_req") {
+              const summary = parsed.event?.payload?.summary || parsed.event?.payload?.toolName || "高危操作";
+              toast.warning("有新的 L2 操作等待你的审批", {
+                description: String(summary).slice(0, 90),
+                action: {
+                  label: "立即查看",
+                  onClick: () =>
+                    void navigateGuardedRef.current(
+                      sid ? { kind: "session", sessionId: sid } : { kind: "inbox" },
+                    ),
+                },
+              });
+              if (isTauriDesktop() || document.hidden) {
+                void sendNativeNotification("Nous · 待你审批 (L2)", String(summary).slice(0, 120));
+              }
+            } else if (kind === "decision_requested") {
+              const payload = parsed.event?.payload;
+              const titleText = String(payload?.title || "Bot 需要你做决策");
+              const questionText = String(payload?.question || titleText);
+              toast.info("Bot 发起结构化决策请求", {
+                description: questionText.slice(0, 110),
+                action: {
+                  label: "立即查看",
+                  onClick: () =>
+                    void navigateGuardedRef.current(
+                      sid ? { kind: "session", sessionId: sid } : { kind: "inbox" },
+                    ),
+                },
+              });
+              if (isTauriDesktop() || document.hidden) {
+                void sendNativeNotification("Nous · 待你决策", questionText.slice(0, 120));
+              }
+            } else if (kind === "browser_takeover_req") {
+              setTakeoverEventTick((t) => t + 1);
+              const payload = parsed.event?.payload;
+              const takeoverId =
+                typeof payload?.takeoverId === "string"
+                  ? payload.takeoverId
+                  : typeof payload?.id === "string"
+                    ? payload.id
+                    : undefined;
+              const targetNodeId = typeof payload?.nodeId === "string" ? payload.nodeId : undefined;
+              const targetProfileId =
+                typeof payload?.profileId === "string" ? payload.profileId : undefined;
+              const targetLeaseId = typeof payload?.leaseId === "string" ? payload.leaseId : undefined;
+              const reasonText = String(payload?.reason || "Bot 请求你接管浏览器完成登录或验证");
+              if (payload?.origin !== "human_interrupt") {
+                toast.warning("Bot 请求你接管浏览器", {
+                  description: `${targetProfileId ? `[${targetProfileId}] ` : ""}${reasonText}`.slice(
+                    0,
+                    110,
+                  ),
+                  action: {
+                    label: "立即接管",
+                    onClick: () =>
+                      void navigateGuardedRef.current({
+                        kind: "browser",
+                        ...(targetNodeId ? { nodeId: targetNodeId } : {}),
+                        ...(targetProfileId ? { profileId: targetProfileId } : {}),
+                        ...(targetLeaseId ? { leaseId: targetLeaseId } : {}),
+                        ...(takeoverId ? { takeoverId } : {}),
+                        mode: "interactive",
+                      }),
+                  },
+                });
+                if (isTauriDesktop() || document.hidden) {
+                  void sendNativeNotification(
+                    "Nous · 浏览器待你接管",
+                    `${targetProfileId ? `[${targetProfileId}] ` : ""}${reasonText}`.slice(0, 120),
+                  );
+                }
+              }
+            } else if (kind === "browser_takeover_res" || kind === "browser_takeovers_updated") {
+              setTakeoverEventTick((t) => t + 1);
+            } else if (sid && (kind === "checkpoint" || kind === "rollback")) {
+              setSessionCheckpointTickBySession((prev) => ({
+                ...prev,
+                [sid]: (prev[sid] ?? 0) + 1,
+              }));
+            }
+            durableRefresh.schedule();
+          }
+        } catch {
+          watchdog.noteFrame(null);
+        }
+      };
+    };
+
+    manualWsReconnectRef.current = () => {
+      if (closed) return;
+      reconnectAttempt = 0;
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      activeWatchdog?.stop();
+      activeWatchdog = null;
+      const prevSocket = ws;
+      ws = null;
+      prevSocket?.close();
+      connect();
+    };
+
+    wsHealthActionRef.current = {
+      pingOrReconnect: () => {
+        if (closed) return;
+        if (ws && ws.readyState === WebSocket.OPEN && activeWatchdog) {
+          activeWatchdog.sendPingNow();
+          return;
+        }
+        if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+          manualWsReconnectRef.current?.();
+        }
+      },
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      manualWsReconnectRef.current = null;
+      wsHealthActionRef.current = null;
+      activeWatchdog?.stop();
+      activeWatchdog = null;
+      durableRefresh.cancel();
+      deltaBatcher.cancel();
+      stepUsageBatcher.cancel();
+      if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+      ws?.close();
+    };
+  }, [
+    hubUrl,
+    connState,
+    authEpoch,
+    setSessions,
+    routeRef,
+    inspectorOpenRef,
+    inspectorChildSessionIdRef,
+    navigateGuardedRef,
+    refreshAll,
+    refreshSessions,
+    refreshWorkstreams,
+    refreshInbox,
+    refreshNodes,
+    refreshProjects,
+    refreshObservatory,
+  ]);
+
+  // Foreground catch-up (`visibilitychange`, `focus`, `online`)
+  useEffect(() => {
+    if (connState !== "connected") return;
+
+    const runCatchUp = (trigger: "visible" | "focus" | "online") => {
+      const now = Date.now();
+      const hasActive = stateSnapshotRef.current.sessions.some((s) =>
+        isSessionTurnActive(s.status),
+      );
+      const decision = evaluateForegroundCatchUp({
+        trigger,
+        now,
+        hiddenSince: hiddenSinceRef.current,
+        lastFocusCatchUpAt: lastFocusCatchUpAtRef.current,
+        hasActiveSession: hasActive,
+        wsConnected: wsConnectedRef.current,
+      });
+      if (trigger === "visible") {
+        hiddenSinceRef.current = null;
+      }
+      lastFocusCatchUpAtRef.current = decision.nextLastFocusAt;
+      if (decision.shouldPingOrReconnect) {
+        wsHealthActionRef.current?.pingOrReconnect();
+      }
+      if (decision.shouldRefreshAll) {
+        void refreshAll();
+      } else if (decision.shouldRefreshSessions) {
+        void refreshSessions(undefined, { reloadOnAnyActiveSessionChange: true });
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        hiddenSinceRef.current = hiddenSinceRef.current ?? Date.now();
+        return;
+      }
+      if (document.visibilityState === "visible") {
+        runCatchUp("visible");
+      }
+    };
+    const onFocus = () => runCatchUp("focus");
+    const onOnline = () => runCatchUp("online");
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("online", onOnline);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("online", onOnline);
+    };
+  }, [connState, stateSnapshotRef, refreshAll, refreshSessions]);
+
+  // Low-frequency fallback reconciliation while any session is active
+  const hasAnyActiveSession = useMemo(
+    () => sessions.some((s) => isSessionTurnActive(s.status)),
+    [sessions],
+  );
+  useEffect(() => {
+    if (connState !== "connected" || !hasAnyActiveSession) return;
+    const timer = window.setInterval(() => {
+      const activeRouteSessionId =
+        routeRef.current.kind === "session" ? routeRef.current.sessionId : null;
+      if (
+        shouldReconcileStaleRunningSessions({
+          sessions: stateSnapshotRef.current.sessions,
+          activeRouteSessionId,
+          lastWsFrameAtBySession: lastSessionWsFrameAtRef.current,
+          now: Date.now(),
+        })
+      ) {
+        void refreshSessions(undefined, { reloadOnAnyActiveSessionChange: true });
+      }
+    }, RUNNING_SESSION_RECONCILE_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [connState, hasAnyActiveSession, routeRef, stateSnapshotRef, refreshSessions]);
+
+  // Sync Tauri tray lamp
+  const onlineNodes = nodes.filter((n) => n.status === "online").length;
+  useEffect(() => {
+    const status = !wsConnected ? "offline" : onlineNodes > 0 ? "online" : "degraded";
+    const tooltip = `Nous (${activeProfile}) · ${wsConnected ? "Hub 在线" : "重连中"} · ${onlineNodes}/${nodes.length} 节点在线`;
+    void syncTrayStatus(status, tooltip);
+  }, [wsConnected, onlineNodes, nodes.length, activeProfile]);
+
+  return {
+    wsConnected,
+    showWsReconnectBanner,
+    onlineNodes,
+    liveTextBySession,
+    liveThinkingBySession,
+    liveStepUsageBySession,
+    setLiveStepUsageBySession,
+    liveRolloverEvent,
+    setLiveRolloverEvent,
+    eventTick,
+    takeoverEventTick,
+    lastEventSessionId,
+    workstreamEventTick,
+    lastEventWorkstreamId,
+    reconnectTick,
+    sessionCheckpointTickBySession,
+    manualWsReconnectRef,
+    pruneLiveStateForSessions,
+    triggerSessionReload,
+    clearLiveStateForHubSwitch,
+  };
+}

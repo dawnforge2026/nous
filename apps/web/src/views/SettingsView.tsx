@@ -2,12 +2,15 @@ import { useEffect, useRef, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
 import { toast } from "sonner";
 import {
+  Activity,
   AlertTriangle,
   Bookmark,
   Download,
+  KeyRound,
   Layers,
   Link2,
   Loader2,
+  Lock,
   LogOut,
   Monitor,
   Moon,
@@ -26,8 +29,18 @@ import {
 } from "lucide-react";
 import {
   deriveHubDisplayName,
+  fetchHubHookRuns,
+  fetchHubHooks,
+  fetchRelayPeers,
+  fetchRelayStatus,
   getHubApiToken,
+  pairRelayPeer,
+  revokeRelayPeer,
+  type HubHookRecord,
+  type HubHookRunRecord,
   type NodeSummary,
+  type RelayPeerRecord,
+  type RelayStatusResponse,
   type ResolvedTheme,
   type SavedHubBookmark,
   type ThemePreference,
@@ -77,6 +90,10 @@ export interface SettingsViewProps {
   onKnowledgeDirtyChange?: (dirty: boolean) => void;
   webBundleStatus?: WebBundleStatus | null;
   onWebBundleStatusChange?: (status: WebBundleStatus | null) => void;
+  /** Optional initial snapshots (used by SSR tests and immediate hydration). */
+  initialHooksData?: { hooks: HubHookRecord[]; runs: HubHookRunRecord[] };
+  initialRelayStatus?: RelayStatusResponse | null;
+  initialRelayPeers?: RelayPeerRecord[];
 }
 
 export function SettingsView({
@@ -102,6 +119,9 @@ export function SettingsView({
   onKnowledgeDirtyChange,
   webBundleStatus: webBundleStatusProp,
   onWebBundleStatusChange,
+  initialHooksData,
+  initialRelayStatus,
+  initialRelayPeers,
 }: SettingsViewProps) {
   const confirm = useConfirm();
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
@@ -135,6 +155,24 @@ export function SettingsView({
   const [bundleFollowBusy, setBundleFollowBusy] = useState(false);
   const [bundleResetBusy, setBundleResetBusy] = useState(false);
 
+  // Wave 3B: Hub Lifecycle Hooks audit state
+  const [hooksList, setHooksList] = useState<HubHookRecord[]>(() => initialHooksData?.hooks ?? []);
+  const [hookRuns, setHookRuns] = useState<HubHookRunRecord[]>(() => initialHooksData?.runs ?? []);
+  const [hooksLoading, setHooksLoading] = useState(false);
+
+  // Wave 3B: Layer 4 Hard Isolation — Optional Self-Hosted E2EE Relay state
+  // Strictly hidden whenever `relayStatus === null` or `relayStatus.allowed === false` (work / intranet_only).
+  const [relayStatus, setRelayStatus] = useState<RelayStatusResponse | null>(
+    () => initialRelayStatus ?? null,
+  );
+  const [relayPeers, setRelayPeers] = useState<RelayPeerRecord[]>(() => initialRelayPeers ?? []);
+  const [relayLoading, setRelayLoading] = useState(false);
+  const [relayRevokingId, setRelayRevokingId] = useState<string | null>(null);
+  const [showPairPeerForm, setShowPairPeerForm] = useState(false);
+  const [pairLabelDraft, setPairLabelDraft] = useState("");
+  const [pairKeyDraft, setPairKeyDraft] = useState("");
+  const [pairingPeer, setPairingPeer] = useState(false);
+
   useEffect(() => {
     setUrlDraft(hubUrl);
   }, [hubUrl]);
@@ -167,6 +205,103 @@ export function SettingsView({
       cancelled = true;
     };
   }, [isDesktop, onWebBundleStatusChange]);
+
+  async function refreshHooksAndAudit(signal?: AbortSignal) {
+    if (!hubUrl) return;
+    setHooksLoading(true);
+    try {
+      const [hooksRes, runsRes] = await Promise.all([
+        fetchHubHooks(hubUrl, signal),
+        fetchHubHookRuns(hubUrl, { limit: 20, signal }),
+      ]);
+      if (signal?.aborted) return;
+      setHooksList(hooksRes.hooks ?? []);
+      setHookRuns(runsRes.runs ?? []);
+    } catch {
+      // Ignore transient fetch errors during hub switch
+    } finally {
+      if (!signal?.aborted) setHooksLoading(false);
+    }
+  }
+
+  async function refreshRelayState(signal?: AbortSignal) {
+    if (!hubUrl) return;
+    setRelayLoading(true);
+    try {
+      const status = await fetchRelayStatus(hubUrl, signal);
+      if (signal?.aborted) return;
+      setRelayStatus(status);
+      if (status.allowed === true) {
+        const peersRes = await fetchRelayPeers(hubUrl, signal);
+        if (!signal?.aborted) {
+          setRelayPeers(peersRes.peers ?? []);
+        }
+      } else {
+        setRelayPeers([]);
+      }
+    } catch {
+      if (!signal?.aborted) {
+        setRelayStatus(null);
+        setRelayPeers([]);
+      }
+    } finally {
+      if (!signal?.aborted) setRelayLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!hubUrl) return;
+    const ctrl = new AbortController();
+    void refreshHooksAndAudit(ctrl.signal);
+    void refreshRelayState(ctrl.signal);
+    return () => {
+      ctrl.abort();
+    };
+  }, [hubUrl]);
+
+  async function handlePairRelayPeer(e: React.FormEvent) {
+    e.preventDefault();
+    const label = pairLabelDraft.trim();
+    const publicKeyPem = pairKeyDraft.trim();
+    if (!label || !publicKeyPem) {
+      toast.error("请输入设备名称和 Ed25519 公钥 PEM");
+      return;
+    }
+    setPairingPeer(true);
+    try {
+      const res = await pairRelayPeer(hubUrl, { label, publicKeyPem });
+      toast.success(`已配对远端设备 "${res.peer.label}" (${res.fingerprint.slice(0, 12)}…)`);
+      setPairLabelDraft("");
+      setPairKeyDraft("");
+      setShowPairPeerForm(false);
+      await refreshRelayState();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "配对远端设备失败");
+    } finally {
+      setPairingPeer(false);
+    }
+  }
+
+  async function handleRevokeRelayPeer(peer: RelayPeerRecord) {
+    const ok = await confirm({
+      title: `吊销远端设备「${peer.label}」？`,
+      description: "吊销后将立即断开其加密隧道并拒绝后续重连。",
+      detail: `${peer.peerId} · ${peer.fingerprint}`,
+      confirmLabel: "确认吊销 (Revoke)",
+      variant: "danger",
+    });
+    if (!ok) return;
+    setRelayRevokingId(peer.peerId);
+    try {
+      await revokeRelayPeer(hubUrl, peer.peerId);
+      toast.success(`已吊销设备 "${peer.label}"`);
+      await refreshRelayState();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "吊销设备失败");
+    } finally {
+      setRelayRevokingId(null);
+    }
+  }
 
   const networkKind = classifyHubNetwork(hubUrl);
   const normalizedCurrentHub = hubUrl.trim().replace(/\/$/, "");
@@ -927,6 +1062,307 @@ export function SettingsView({
                   />
                 )}
               </div>
+            )}
+
+            {/* Wave 3B: Hub Lifecycle Hooks (Guard + Observer) Read & Audit Card */}
+            <section
+              data-testid="hub-hooks-panel"
+              style={{
+                border: "1px solid var(--border-hairline)",
+                borderRadius: "var(--radius-md)",
+                padding: 18,
+                background: "var(--bg-surface)",
+                boxShadow: "var(--shadow-xs)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 12,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: 14 }}>
+                  <Activity size={15} color="var(--accent-primary)" />
+                  <span>Hub Lifecycle Hooks</span>
+                  <span className="ui-badge mono">{hooksList.length} hooks</span>
+                  <span className="ui-badge mono">{hookRuns.length} recent runs</span>
+                </div>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-xs"
+                  disabled={hooksLoading || !hubUrl}
+                  onClick={() => void refreshHooksAndAudit()}
+                >
+                  {hooksLoading ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
+                  <span>刷新审计</span>
+                </button>
+              </div>
+              <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
+                Guard Hook 在工具调用与回合提交前同步执行（仅支持单调收紧，不可降级 L2 或绕过 L0）；Observer Hook 异步旁路记录审计，绝不阻塞主链路。
+              </div>
+
+              {hooksList.length === 0 ? (
+                <div
+                  style={{
+                    fontSize: 12,
+                    color: "var(--text-muted)",
+                    padding: "10px 12px",
+                    borderRadius: "var(--radius-sm)",
+                    border: "1px dashed var(--border-hairline)",
+                  }}
+                >
+                  当前未注册运行时 Lifecycle Hooks（可通过 <code className="mono">POST /api/v1/hooks</code> 或 CLI <code className="mono">nous hooks list</code> 查看管理）。
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {hooksList.map((hook) => (
+                    <div
+                      key={hook.id}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        padding: "8px 10px",
+                        borderRadius: "var(--radius-sm)",
+                        border: "1px solid var(--border-hairline)",
+                        fontSize: 12,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span className="ui-badge mono">{hook.kind}</span>
+                        <strong className="mono">{hook.name || hook.id}</strong>
+                        <span style={{ color: "var(--text-muted)" }}>{hook.events.join(", ")}</span>
+                        {hook.toolPattern && (
+                          <code className="ui-badge mono">tool: {hook.toolPattern}</code>
+                        )}
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <span className="ui-badge mono">{hook.timeoutMs}ms</span>
+                        <span className="ui-badge mono">{hook.failPolicy}</span>
+                        <span className={`ui-badge ${hook.enabled ? "ui-badge-ok" : ""}`}>
+                          {hook.enabled ? "enabled" : "disabled"}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {hookRuns.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)" }}>
+                    最近执行审计（hub_hook_runs）
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 200, overflowY: "auto" }}>
+                    {hookRuns.slice(0, 12).map((run) => (
+                      <div
+                        key={run.id}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          padding: "6px 10px",
+                          borderRadius: "var(--radius-sm)",
+                          background: "var(--bg-muted, rgba(127, 127, 127, 0.06))",
+                          fontSize: 11.5,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span className="ui-badge mono">{run.outcome}</span>
+                          <code className="mono">{run.eventName}</code>
+                          <span className="mono" style={{ fontWeight: 600 }}>{run.hookId}</span>
+                          {run.toolName && <code className="mono" style={{ color: "var(--text-muted)" }}>{run.toolName}</code>}
+                          {run.reason && <span style={{ color: "var(--text-muted)" }}>· {run.reason}</span>}
+                        </div>
+                        <span className="mono" style={{ color: "var(--text-muted)" }}>{run.durationMs}ms</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Wave 3B Layer 4 Hard Isolation: Optional Self-Hosted E2EE Relay (STRICTLY HIDDEN on work / intranet_only Hubs) */}
+            {relayStatus?.allowed === true && (
+              <section
+                data-testid="e2ee-relay-panel"
+                style={{
+                  border: "1px solid var(--border-hairline)",
+                  borderRadius: "var(--radius-md)",
+                  padding: 18,
+                  background: "var(--bg-surface)",
+                  boxShadow: "var(--shadow-xs)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: 14, flexWrap: "wrap" }}>
+                    <Lock size={15} color="var(--accent-primary)" />
+                    <span>Optional Self-Hosted E2EE Relay</span>
+                    <span className={`ui-badge mono ${relayStatus.state === "connected" ? "ui-badge-ok" : ""}`}>
+                      {relayStatus.enabled ? relayStatus.state : "disabled"}
+                    </span>
+                    <span className="ui-badge mono">{relayStatus.portKind}</span>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-xs"
+                      onClick={() => setShowPairPeerForm((v) => !v)}
+                    >
+                      <Plus size={12} />
+                      <span>配对设备</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-xs"
+                      disabled={relayLoading}
+                      onClick={() => void refreshRelayState()}
+                    >
+                      {relayLoading ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
+                      <span>刷新</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
+                  仅限非工作域（<code className="mono">home</code>）使用的零知识端到端加密中继（Ed25519 + X25519 + AES-256-GCM）。盲中继仅转发密文帧，无法解密任何会话数据。
+                </div>
+
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                    padding: "10px 12px",
+                    borderRadius: "var(--radius-sm)",
+                    border: "1px solid var(--border-hairline)",
+                    fontSize: 12,
+                  }}
+                >
+                  <div>
+                    <span style={{ color: "var(--text-muted)" }}>Relay URL: </span>
+                    <code className="mono">{relayStatus.relayUrl || "未配置 (NullCloudPort)"}</code>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <KeyRound size={12} color="var(--text-muted)" />
+                    <span style={{ color: "var(--text-muted)" }}>Hub Ed25519 Fingerprint: </span>
+                    <code className="mono" style={{ wordBreak: "break-all" }}>
+                      {relayStatus.hubFingerprint || "未启用中继密钥"}
+                    </code>
+                  </div>
+                </div>
+
+                {showPairPeerForm && (
+                  <form
+                    onSubmit={(e) => void handlePairRelayPeer(e)}
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      padding: 12,
+                      borderRadius: "var(--radius-sm)",
+                      border: "1px solid var(--border-hairline)",
+                    }}
+                  >
+                    <input
+                      className="ui-input"
+                      placeholder="设备名称（例如 Personal Laptop）"
+                      value={pairLabelDraft}
+                      onChange={(e) => setPairLabelDraft(e.target.value)}
+                    />
+                    <textarea
+                      className="ui-input mono"
+                      rows={3}
+                      placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----"
+                      value={pairKeyDraft}
+                      onChange={(e) => setPairKeyDraft(e.target.value)}
+                    />
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <button
+                        type="submit"
+                        className="ui-btn ui-btn-primary ui-btn-sm"
+                        disabled={pairingPeer}
+                      >
+                        {pairingPeer ? <Loader2 size={13} className="spin" /> : <KeyRound size={13} />}
+                        <span>保存配对公钥</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-ghost ui-btn-sm"
+                        onClick={() => setShowPairPeerForm(false)}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {relayPeers.length === 0 ? (
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color: "var(--text-muted)",
+                      padding: "10px 12px",
+                      borderRadius: "var(--radius-sm)",
+                      border: "1px dashed var(--border-hairline)",
+                    }}
+                  >
+                    暂无已配对远端设备。
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {relayPeers.map((peer) => (
+                      <div
+                        key={peer.peerId}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          padding: "8px 10px",
+                          borderRadius: "var(--radius-sm)",
+                          border: "1px solid var(--border-hairline)",
+                          fontSize: 12,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <strong>{peer.label}</strong>
+                            <code className="ui-badge mono">{peer.peerId}</code>
+                            <span className={`ui-badge mono ${peer.status === "active" ? "ui-badge-ok" : ""}`}>
+                              {peer.status}
+                            </span>
+                          </div>
+                          <code className="mono" style={{ fontSize: 11, color: "var(--text-muted)", wordBreak: "break-all" }}>
+                            {peer.fingerprint}
+                          </code>
+                        </div>
+                        {peer.status === "active" && (
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn-xs"
+                            disabled={relayRevokingId === peer.peerId}
+                            onClick={() => void handleRevokeRelayPeer(peer)}
+                          >
+                            {relayRevokingId === peer.peerId ? (
+                              <Loader2 size={12} className="spin" />
+                            ) : (
+                              <Trash2 size={12} />
+                            )}
+                            <span>Revoke</span>
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
             )}
 
             {/* Appearance & Desktop Preferences */}

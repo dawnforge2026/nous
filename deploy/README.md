@@ -50,10 +50,29 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/dev.nous.work.all-in-o
 
 ## Windows (Task Scheduler Interactive Logon)
 
-> **NEVER** register `node-agent` as a Session 0 Windows Service. Session 0 breaks Chrome GPU/profiles, Windows DPAPI/Credential Manager, and optional `srt` windows-alpha.
+> **NEVER** register `node-agent` as a Session 0 Windows Service. Session 0 breaks Chrome GPU/profiles, Windows DPAPI/Credential Manager, native Desktop CUA (`windows-uia`), and optional `srt` windows-alpha.
 
 ```powershell
-# Register Interactive Logon tasks (LogonType=Interactive, RunLevel=Limited)
+# Zero-friction onboarding bootstrap (verifies persistent Node >= 22.12.0, runs doctor,
+# registers Interactive/Limited Task Scheduler task, and starts it immediately)
+pwsh -File deploy/windows/bootstrap-nous-node.ps1 -Profile work -Role node
+
+# Or register Interactive Logon tasks directly (LogonType=Interactive, RunLevel=Limited)
 pwsh -File deploy/windows/register-nous-task.ps1 -Profile work -Role all-in-one
 pwsh -File deploy/windows/register-nous-task.ps1 -Profile home -Role all-in-one
+```
+
+## Detached Self-Lifecycle Upgrades & Restarts (All 3 OSes)
+
+Once running, Hubs and Nodes support cross-platform detached restarts and anti-brick self-upgrades (online SQLite `.backup()`, strict `SHA256SUMS.txt` verification, 30s health watchdog with automatic rollback, and durable `pending_lifecycle_reports` post-restart session resume):
+
+```bash
+# Safe detached upgrade from an official GitHub Release (or --from-local <dir-or-ref>)
+nous lifecycle upgrade --from-release v0.8.0 --profile work --detached --health-timeout-sec 30 --json
+
+# Detached restart across Linux (systemd-run --user), macOS, or Windows
+nous lifecycle restart --profile work --target all --detached --health-timeout-sec 30 --json
+
+# Inspect progress, backup path, or rollback diagnostics (uses local fallback mid-restart)
+nous lifecycle status --profile work --local --json
 ```

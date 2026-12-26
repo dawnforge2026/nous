@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Command } from "cmdk";
+import { useImeCompositionGuard } from "../lib/ime.js";
 import {
   Activity,
   Archive,
@@ -222,6 +223,7 @@ export function CommandPalette({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const closedBySelectionRef = useRef(false);
   const userNavigatedRef = useRef(false);
+  const paletteIme = useImeCompositionGuard();
 
   // Capture focus on open, pull focus into input via rAF (fixes Windows WebView2 shortcut focus),
   // and restore previous focus cleanly on Esc / backdrop dismissal (P1-14 / PR-C-6).
@@ -470,6 +472,12 @@ export function CommandPalette({
               onValueChange={(next) => {
                 userNavigatedRef.current = false;
                 setQuery(next);
+              }}
+              {...paletteIme.compositionProps}
+              onKeyDownCapture={(e) => {
+                if (e.key === "Enter" && paletteIme.isImeEnterOrComposing(e)) {
+                  e.stopPropagation();
+                }
               }}
               placeholder="跳转需求、会话、Bot、项目，或输入关键词全文检索..."
               autoFocus

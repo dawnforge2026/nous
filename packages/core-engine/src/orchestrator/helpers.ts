@@ -1,0 +1,380 @@
+import { createHash } from "node:crypto";
+import type { PermissionLevel } from "@nous/protocol";
+import { resolveDefaultContextWindowTokens } from "../continuity.js";
+import {
+  DEFAULT_LONG_CONTEXT_ROLLOVER_HARD_STEPS,
+  DEFAULT_LONG_CONTEXT_ROLLOVER_SOFT_WARN_STEPS,
+  DEFAULT_STANDARD_ROLLOVER_HARD_STEPS,
+  DEFAULT_STANDARD_ROLLOVER_SOFT_WARN_STEPS,
+  LONG_CONTEXT_WINDOW_THRESHOLD_TOKENS,
+  type RolloverStepLimits,
+  type SessionRecord,
+} from "./types.js";
+
+const PERMISSION_RANK: Record<PermissionLevel, number> = { L0: 0, L1: 1, L2: 2 };
+
+export function narrowPermissionLevel(
+  requested: PermissionLevel | undefined,
+  policyCeiling: PermissionLevel,
+): PermissionLevel {
+  if (!requested) return policyCeiling;
+  return PERMISSION_RANK[requested] <= PERMISSION_RANK[policyCeiling] ? requested : policyCeiling;
+}
+
+/**
+ * Strips protocol/bridge wrappers, `<card ...>` tags, HTML comments (`<!-- ... -->`), routing tags
+ * (`[TIER:*]`, `[turn:...]`, `[CHILD_REPORT ...]`), execution notes, and markdown syntax to produce
+ * a clean human-readable preview.
+ * Strictly platform-agnostic (zero IM-channel or OS conditionals).
+ */
+export function cleanSessionPreviewText(raw: string): string {
+  if (!raw) return "";
+  let s = raw.replace(/\r\n/g, "\n");
+  // Strip fenced inline visual blocks (closed and unclosed trailing) BEFORE generic cleanup
+  s = s.replace(/```\s*(?:nous-visual|html-visual)[^\n]*\n[\s\S]*?```/gi, "[可视化卡片]");
+  s = s.replace(/```\s*(?:nous-visual|html-visual)[\s\S]*$/gi, "[可视化卡片]");
+  // Remove HTML comment payloads (e.g. <!-- OUTBOUND_DRAFT {...} -->)
+  s = s.replace(/<!--[\s\S]*?-->/g, " ");
+  // Remove machine card wrapper tags (`<card title="...">` / `</card>`)
+  s = s.replace(/<\/?card\b[^>]*>/gi, " ");
+  // Remove trailing or inline execution instruction parenthetical blocks
+  s = s.replace(/[（(]\s*执行说明\s*[:：][\s\S]*?[）)]/g, " ");
+  s = s.replace(/[（(]\s*执行说明\s*[:：][\s\S]*$/g, " ");
+  s = s.replace(/\(\s*Execution\s+(?:note|instructions?)\s*[:：][\s\S]*?\)/gi, " ");
+  s = s.replace(/(?:^|\n)\s*执行说明\s*[:：][\s\S]*$/g, "");
+  // Strip repeated leading routing / tier / turn / child-report / bridge header tags
+  let prev = "";
+  while (prev !== s) {
+    prev = s;
+    s = s.replace(/^\s*\[TIER:[^\]]*\]\s*/i, "");
+    s = s.replace(/^\s*\[turn:[^\]]*\]\s*/i, "");
+    s = s.replace(/^\s*\[CHILD_REPORT[^\]]*\]\s*/i, "");
+    s = s.replace(/^\s*\[SCHEDULED_WAKEUP[^\]]*\]\s*/i, "");
+    s = s.replace(/^\s*\[DECISION_ANSWERED[^\]]*\]\s*/i, "");
+    s = s.replace(/^\s*【来自[^】]*】\s*[:：]?\s*/u, "");
+    s = s.replace(/^\s*\[From\s+[^\]]+\]\s*[:：]?\s*/i, "");
+  }
+  // Also strip inline machine markers (`[TIER:*]`, `[turn:*]`) that appeared mid-prefix after tags
+  s = s.replace(/\[(?:TIER|turn):[^\]]*\]/gi, " ");
+  // Strip markdown code fences, links, inline emphasis, and leading heading/list punctuation
+  s = s.replace(/```[a-zA-Z0-9_-]*\n?/g, " ");
+  s = s.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+  s = s
+    .split("\n")
+    .map((line) => {
+      let l = line.trim();
+      if (/^\[OPTIONS\s*[:：][^\]\n]*\]$/i.test(l)) {
+        return "";
+      }
+      let lp = "";
+      while (lp !== l) {
+        lp = l;
+        l = l.replace(/^\s*【来自[^】]*】\s*[:：]?\s*/u, "");
+        l = l.replace(/^\s*(?:[#>*+-]+|\d+\.)\s+/, "");
+      }
+      return l.trim();
+    })
+    .filter((line) => line.length > 0)
+    .join("\n");
+  // Word-boundary-safe inline markdown cleanup: strip backticks and paired emphasis markers
+  // while strictly preserving intra-word underscores (e.g. feature_build_1a2b3c) and path tildes (~/.local/bin/nous).
+  s = s.replace(/`+/g, "");
+  s = s.replace(/\*\*\*([^*\n]+)\*\*\*/g, "$1");
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "$1");
+  s = s.replace(/\*(?!\s)([^*\n]+?)(?<!\s)\*/g, "$1");
+  s = s.replace(/~~([^~\n]+)~~/g, "$1");
+  s = s.replace(/(?<!\w)__([^_\n]+)__(?!\w)/g, "$1");
+  s = s.replace(/(?<!\w)_([^_\n]+)_(?!\w)/g, "$1");
+  return s.replace(/[ \t]+/g, " ").trim();
+}
+
+/**
+ * Sanitizes a raw prompt or title candidate by stripping machine wrappers (`<card title="...">`,
+ * `[TIER:*]`, `[turn:...]`, `【来自...】` bridge headers, HTML comments, markdown syntax) into a
+ * single readable line. Falls back to `<card title="...">` attribute when card inner body is empty.
+ */
+export function sanitizeSessionTitle(raw: string, maxChars?: number): string {
+  if (!raw) return "";
+  const cardTitleMatch = /<card\b[^>]*\btitle\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(raw);
+  const fallbackCardTitle = (cardTitleMatch?.[1] ?? cardTitleMatch?.[2] ?? "").trim();
+
+  const cleaned = cleanSessionPreviewText(raw);
+  const firstLine = cleaned
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  let compact = firstLine ? firstLine.replace(/\s+/g, " ").trim() : "";
+
+  if (!compact && fallbackCardTitle) {
+    compact = cleanSessionPreviewText(fallbackCardTitle).replace(/\s+/g, " ").trim();
+  }
+  if (!compact) return "";
+  if (typeof maxChars === "number" && Number.isFinite(maxChars) && maxChars > 0 && compact.length > maxChars) {
+    return `${compact.slice(0, Math.max(1, Math.trunc(maxChars) - 1)).trimEnd()}…`;
+  }
+  return compact;
+}
+
+export function deriveAutoSessionTitle(prompt: string, maxChars = 36): string | null {
+  if (/^\s*\[CHILD_REPORT\b/i.test(prompt)) {
+    return null;
+  }
+  const compact = sanitizeSessionTitle(prompt, maxChars);
+  return compact || null;
+}
+
+/**
+ * Collapses noisy raw shell commands, raw file paths, and multi-line scripts into canonical,
+ * single-line Observatory tool categories (max 48 chars) while preserving clean tool identifiers.
+ */
+export function normalizeObservatoryToolName(rawName: string): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) return "Tool";
+
+  const hasNewline = /[\r\n]/.test(trimmed);
+  const singleLine = trimmed.replace(/\s+/g, " ").trim();
+
+  // MCP tool naming patterns: mcp__server__tool, mcp:server:tool, or nous_*
+  const mcpDouble = /^mcp__([^_]+)__(.+)$/i.exec(singleLine);
+  if (mcpDouble?.[2]) {
+    const label = `MCP: ${mcpDouble[2].trim()}`;
+    return label.length <= 48 ? label : `${label.slice(0, 47).trimEnd()}…`;
+  }
+  const mcpColon = /^mcp:([^:]+):(.+)$/i.exec(singleLine);
+  if (mcpColon?.[2]) {
+    const label = `MCP: ${mcpColon[2].trim()}`;
+    return label.length <= 48 ? label : `${label.slice(0, 47).trimEnd()}…`;
+  }
+  if (/^nous_[a-z0-9_]+$/i.test(singleLine)) {
+    const label = `MCP: ${singleLine}`;
+    return label.length <= 48 ? label : `${label.slice(0, 47).trimEnd()}…`;
+  }
+  const mcpSlash = /^(?:nous-hub|mcp)[/:](.+)$/i.exec(singleLine);
+  if (mcpSlash?.[1]) {
+    const label = `MCP: ${mcpSlash[1].trim()}`;
+    return label.length <= 48 ? label : `${label.slice(0, 47).trimEnd()}…`;
+  }
+
+  // Raw multi-line scripts or shell invocations
+  if (
+    hasNewline ||
+    /^(?:bash|sh|zsh|shell|execute|exec|terminal|run_command|run_shell_command|command)$/i.test(singleLine) ||
+    /^(?:terminal|shell|run|exec|execute|command)\s*[:：]\s*\S+/i.test(singleLine) ||
+    /^(?:\/bin\/(?:ba|z)?sh|sh|bash|zsh|cmd(?:\.exe)?|pwsh|powershell(?:\.exe)?|terminal|shell|run|exec|execute)\s+/i.test(
+      singleLine,
+    ) ||
+    /^(?:cd|git|pnpm|npm|yarn|npx|ls|cat|rg|grep|find|curl|wget|python3?|node|cargo|mkdir|rm|cp|mv|echo|export|set|chmod|chown|tar|ssh|scp|docker|kubectl|sed|awk|head|tail|wc|env)\s+/i.test(
+      singleLine,
+    ) ||
+    /(?:&&|\|\||\$\(|<<|;\s*\w|\|\s*\w)/.test(singleLine)
+  ) {
+    return "Shell";
+  }
+
+  if (
+    /^(?:read_file|read|view_file|readfile|file_read|view_file_outline|view_code_item)$/i.test(singleLine) ||
+    /^(?:read|view|open|inspect)(?:\s*[:：]|\s+)\S+/i.test(singleLine)
+  ) {
+    return "Read File";
+  }
+
+  if (
+    /^(?:edit_file|write_file|write|edit|replace_file_content|multi_replace_file_content|apply_patch|patch|writefile|editfile|write_to_file|create_file|delete_file)$/i.test(
+      singleLine,
+    ) ||
+    /^(?:edit|write|update|create|modify|patch|delete|remove)(?:\s*[:：]|\s+)\S+/i.test(singleLine)
+  ) {
+    return "Edit File";
+  }
+
+  // Generic `File <path>` / `File: <path>` or raw filesystem paths (POSIX / relative / Windows)
+  if (
+    /^(?:file|fs|filesystem)$/i.test(singleLine) ||
+    /^file(?:\s*[:：]|\s+)\S+/i.test(singleLine) ||
+    /^(?:\/|\.{1,2}\/|[a-zA-Z]:\\)\S+/.test(singleLine) ||
+    /^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+\.[a-zA-Z0-9]{1,10}(?::\d+(?:-\d+)?)?$/.test(singleLine)
+  ) {
+    return "File";
+  }
+
+  if (
+    /^(?:grep_search|grep|find_by_name|glob|list_dir|search_files|ripgrep|find_files|search)$/i.test(singleLine) ||
+    /^(?:grep|glob|find|search|ripgrep|list_dir|list)(?:\s*[:：]|\s+)\S+/i.test(singleLine)
+  ) {
+    return "Search";
+  }
+
+  if (singleLine.length <= 48) return singleLine;
+  return `${singleLine.slice(0, 47).trimEnd()}…`;
+}
+
+export function classifyObservatoryToolCategory(normalizedName: string): string {
+  if (normalizedName === "Shell") return "Shell";
+  if (normalizedName === "File" || normalizedName === "Read File" || normalizedName === "Edit File") {
+    return "File";
+  }
+  if (normalizedName === "Search") return "Search";
+  if (normalizedName.startsWith("MCP:")) return "MCP";
+  return "Other";
+}
+
+function resolvePositiveInt(value: number | undefined, fallback: number): number {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 1) {
+    return Math.trunc(value);
+  }
+  return fallback;
+}
+
+/**
+ * Resolves context-window-aware step-count rollover thresholds so long-context models
+ * (>= 500k tokens, e.g. 1M Gemini windows) are not prematurely rolled over while their
+ * single-step context occupancy is still low and prompt cache hit rate is high.
+ */
+export function resolveRolloverStepThresholds(
+  effectiveWindowTokens: number,
+  overrides?: RolloverStepLimits,
+): { softWarnSteps: number; hardRolloverSteps: number } {
+  const longWindowThreshold = resolvePositiveInt(
+    overrides?.longContextWindowThresholdTokens,
+    LONG_CONTEXT_WINDOW_THRESHOLD_TOKENS,
+  );
+  if (effectiveWindowTokens >= longWindowThreshold) {
+    const hardRolloverSteps = resolvePositiveInt(
+      overrides?.longContextHardRolloverSteps,
+      DEFAULT_LONG_CONTEXT_ROLLOVER_HARD_STEPS,
+    );
+    const softWarnSteps = Math.min(
+      hardRolloverSteps,
+      resolvePositiveInt(
+        overrides?.longContextSoftWarnSteps,
+        DEFAULT_LONG_CONTEXT_ROLLOVER_SOFT_WARN_STEPS,
+      ),
+    );
+    return { softWarnSteps, hardRolloverSteps };
+  }
+  const hardRolloverSteps = resolvePositiveInt(
+    overrides?.standardHardRolloverSteps,
+    DEFAULT_STANDARD_ROLLOVER_HARD_STEPS,
+  );
+  const softWarnSteps = Math.min(
+    hardRolloverSteps,
+    resolvePositiveInt(
+      overrides?.standardSoftWarnSteps,
+      DEFAULT_STANDARD_ROLLOVER_SOFT_WARN_STEPS,
+    ),
+  );
+  return { softWarnSteps, hardRolloverSteps };
+}
+
+export function sha256Json(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+export function utf8ByteLength(text: string): number {
+  return Buffer.byteLength(text, "utf8");
+}
+
+export function escapeSqlLike(value: string): string {
+  return value.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
+}
+
+export function sanitizeSearchQuery(raw: string): string {
+  return raw.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "").trim();
+}
+
+export function computePercentile(sortedAsc: number[], p: number): number {
+  if (sortedAsc.length === 0) return 0;
+  if (sortedAsc.length === 1) return sortedAsc[0]!;
+  const idx = Math.ceil(p * sortedAsc.length) - 1;
+  return sortedAsc[Math.max(0, Math.min(sortedAsc.length - 1, idx))]!;
+}
+
+export function buildBoundaryAwareSnippet(content: string, tokens: string[], radius = 64): string {
+  const compact = content.replace(/\s+/g, " ").trim();
+  if (!compact) return "";
+
+  const cleanTokens = [...new Set(tokens.map((t) => t.trim()).filter(Boolean))].sort(
+    (a, b) => b.length - a.length,
+  );
+  const isAsciiWord = (ch: string | undefined): boolean => Boolean(ch && /[A-Za-z0-9_-]/.test(ch));
+  const isCjk = (ch: string | undefined): boolean =>
+    Boolean(ch && /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(ch));
+  const isBoundary = (ch: string | undefined): boolean =>
+    Boolean(ch && /[\s，。！？；：、,.!?;:()（）【】[\]《》「」『』—/|]/.test(ch));
+
+  const lowerCompact = compact.toLowerCase();
+  let bestIdx = -1;
+  let bestLen = 0;
+  for (const tok of cleanTokens) {
+    const idx = lowerCompact.indexOf(tok.toLowerCase());
+    if (idx >= 0 && (bestIdx < 0 || idx < bestIdx)) {
+      bestIdx = idx;
+      bestLen = tok.length;
+    }
+  }
+
+  let start: number;
+  let end: number;
+  if (bestIdx < 0) {
+    start = 0;
+    end = Math.min(compact.length, radius * 2);
+    if (end < compact.length && isAsciiWord(compact[end - 1]) && isAsciiWord(compact[end])) {
+      const limit = Math.min(compact.length, end + 32);
+      while (end < limit && isAsciiWord(compact[end])) end += 1;
+    }
+  } else {
+    start = Math.max(0, bestIdx - radius);
+    end = Math.min(compact.length, bestIdx + bestLen + radius);
+
+    // Expand start left so we NEVER slice inside an ASCII word/identifier
+    if (start > 0 && isAsciiWord(compact[start - 1]) && isAsciiWord(compact[start])) {
+      const floor = Math.max(0, start - 32);
+      while (start > floor && isAsciiWord(compact[start - 1])) start -= 1;
+    } else if (start > 0 && isCjk(compact[start])) {
+      // For CJK text, snap outward (up to 16 chars left) to a natural punctuation/whitespace boundary
+      const floor = Math.max(0, start - 16);
+      let found = -1;
+      for (let i = start - 1; i >= floor; i -= 1) {
+        if (isBoundary(compact[i])) {
+          found = i + 1;
+          break;
+        }
+      }
+      if (found >= 0) {
+        start = found;
+      }
+    }
+
+    // Expand end right so we NEVER slice inside an ASCII word/identifier
+    if (end < compact.length && isAsciiWord(compact[end - 1]) && isAsciiWord(compact[end])) {
+      const ceil = Math.min(compact.length, end + 32);
+      while (end < ceil && isAsciiWord(compact[end])) end += 1;
+    } else if (end < compact.length && isCjk(compact[end - 1])) {
+      // For CJK text, expand up to 16 chars right to reach natural punctuation/whitespace
+      const ceil = Math.min(compact.length, end + 16);
+      for (let i = end; i < ceil; i += 1) {
+        if (isBoundary(compact[i])) {
+          end = compact[i] === " " ? i : i + 1;
+          break;
+        }
+      }
+    }
+  }
+
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < compact.length ? "…" : "";
+  let slice = compact.slice(start, end).trim();
+
+  if (cleanTokens.length > 0 && bestIdx >= 0) {
+    const escaped = cleanTokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    const highlightRe = new RegExp(escaped.join("|"), "gi");
+    slice = slice.replace(highlightRe, (m) => `<mark>${m}</mark>`);
+  }
+
+  return `${prefix}${slice}${suffix}`;
+}
+
+export function resolveEffectiveContextWindowTokens(sess: SessionRecord): number {
+  if (sess.contextWindowTokens > 0) return sess.contextWindowTokens;
+  return resolveDefaultContextWindowTokens(sess.provider, sess.model);
+}

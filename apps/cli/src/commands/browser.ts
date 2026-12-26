@@ -1,0 +1,418 @@
+import {
+  BrowserActionNameSchema,
+  BrowserActionParamsSchema,
+  BrowserCloseTabParamsSchema,
+  BrowserFocusTabParamsSchema,
+  BrowserNavigateActionSchema,
+  BrowserNavigateParamsSchema,
+  BrowserTakeoverCancelInputSchema,
+  BrowserTakeoverCompleteInputSchema,
+  BrowserTakeoverStatusSchema,
+  type BrowserLeaseRequest,
+} from "@nous/protocol";
+import {
+  assertHttpOrHttpsUrl,
+  collectBrowserFiles,
+  parseBoundedIntOption,
+  printOut,
+  resolveOnlineNodeId,
+  type CliContext,
+} from "../cli-helpers.js";
+
+export function registerBrowserCommands(ctx: CliContext): void {
+  const { program, hubApi } = ctx;
+  const resolveBrowserNodeId = (explicitNodeId?: string) =>
+    resolveOnlineNodeId(hubApi, explicitNodeId, (caps) => Boolean(caps?.agentBrowser));
+
+  const browserCmd = program
+    .command("browser")
+    .description("Drive remote agent-browser profiles, tabs, takeovers, tab leases, 23 structured actions, and SSO probes");
+  const browserTakeoverStatusFilters = [
+    "open",
+    "all",
+    ...BrowserTakeoverStatusSchema.options,
+  ] as const;
+  const browserTakeoversCmd = browserCmd
+    .command("takeovers")
+    .alias("takeover")
+    .description("List, complete, or cancel async human browser takeover requests");
+  browserTakeoversCmd
+    .command("list")
+    .description("List browser human-takeover requests (defaults to open takeovers)")
+    .option(
+      "--status <status>",
+      `Status filter: ${browserTakeoverStatusFilters.join("|")}`,
+      "open",
+    )
+    .option("--session <sessionId>", "Filter by session ID")
+    .option("--node <nodeId>", "Filter by node ID")
+    .option("--profile <profileId>", "Filter by browser profile ID")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const status = String(opts.status ?? "open").trim();
+      if (!(browserTakeoverStatusFilters as readonly string[]).includes(status)) {
+        throw new Error(
+          `Invalid --status "${opts.status}": must be one of ${browserTakeoverStatusFilters.join(", ")}.`,
+        );
+      }
+      const qs = new URLSearchParams();
+      qs.set("status", status);
+      if (opts.session) qs.set("sessionId", String(opts.session).trim());
+      if (opts.node) qs.set("nodeId", String(opts.node).trim());
+      if (opts.profile) qs.set("profileId", String(opts.profile).trim());
+      printOut(await hubApi(`/api/v1/browser/takeovers?${qs.toString()}`), g.json);
+    });
+  browserTakeoversCmd
+    .command("complete <takeoverId>")
+    .description("Complete a human takeover and hand control back so Hub auto-resumes the Bot")
+    .option("--probe", "Run an in-place SSO health probe before resuming the Bot", false)
+    .option("--check-url <url>", "Optional http(s) URL to probe for SSO health")
+    .option("--login-pattern <regex>", "Optional URL substring/regex indicating expired login")
+    .option("--note <text>", "Optional resolution note passed to the resumed Bot turn")
+    .action(async (takeoverId: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const rawPayload: Record<string, unknown> = {
+        ...(opts.probe ? { runSsoProbe: true } : {}),
+        ...(opts.checkUrl !== undefined ? { checkUrl: String(opts.checkUrl).trim() } : {}),
+        ...(opts.loginPattern !== undefined ? { loginUrlPattern: String(opts.loginPattern) } : {}),
+        ...(opts.note !== undefined ? { note: String(opts.note) } : {}),
+      };
+      const parsed = BrowserTakeoverCompleteInputSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid browser takeover complete options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      if (parsed.data.checkUrl) {
+        assertHttpOrHttpsUrl(parsed.data.checkUrl, "browser takeover complete --check-url");
+      }
+      printOut(
+        await hubApi(`/api/v1/browser/takeovers/${encodeURIComponent(takeoverId)}/complete`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+        }),
+        g.json,
+      );
+    });
+  browserTakeoversCmd
+    .command("cancel <takeoverId>")
+    .description("Cancel an open human takeover request")
+    .option("--reason <text>", "Optional cancellation reason")
+    .action(async (takeoverId: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const rawPayload: Record<string, unknown> = {
+        ...(opts.reason !== undefined ? { reason: String(opts.reason) } : {}),
+      };
+      const parsed = BrowserTakeoverCancelInputSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid browser takeover cancel options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      printOut(
+        await hubApi(`/api/v1/browser/takeovers/${encodeURIComponent(takeoverId)}/cancel`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+        }),
+        g.json,
+      );
+    });
+  browserCmd
+    .command("profiles")
+    .description("List browser profiles, active leases, stream status, and cached SSO health on a node")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--include-size", "Compute on-disk profile directory sizes in bytes", false)
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const nodeId = await resolveBrowserNodeId(opts.node);
+      const qs = opts.includeSize ? "?includeSize=true" : "";
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/profiles${qs}`),
+        g.json,
+      );
+    });
+  const listBrowserTabs = async (opts: { node?: string; profile?: string }) => {
+    const g = program.opts<{ hub: string; json: boolean }>();
+    const profileId = opts.profile?.trim();
+    if (!profileId) {
+      throw new Error("Missing required option '--profile <profileId>'.");
+    }
+    const nodeId = await resolveBrowserNodeId(opts.node);
+    printOut(
+      await hubApi(
+        `/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/profiles/${encodeURIComponent(profileId)}/tabs`,
+      ),
+      g.json,
+    );
+  };
+  const browserTabsCmd = browserCmd
+    .command("tabs")
+    .description("List, focus, or close live tabs for a browser profile without cold-launching an idle Chrome daemon")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--profile <profileId>", "Browser profile ID")
+    .action(async (opts) => {
+      await listBrowserTabs(opts);
+    });
+  browserTabsCmd
+    .command("list")
+    .description("List live tabs for a browser profile without cold-launching an idle Chrome daemon")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--profile <profileId>", "Browser profile ID")
+    .action(async (opts) => {
+      const parentOpts = browserTabsCmd.opts<{ node?: string; profile?: string }>();
+      await listBrowserTabs({
+        node: opts.node ?? parentOpts.node,
+        profile: opts.profile ?? parentOpts.profile,
+      });
+    });
+  browserTabsCmd
+    .command("focus")
+    .description("Focus a specific live tab in a browser profile by tabId or label")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--profile <profileId>", "Browser profile ID")
+    .requiredOption("--target <tabId|label>", "Tab ID or label to focus")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const parentOpts = browserTabsCmd.opts<{ node?: string; profile?: string }>();
+      const profileId = (opts.profile ?? parentOpts.profile)?.trim();
+      if (!profileId) {
+        throw new Error("Missing required option '--profile <profileId>'.");
+      }
+      const parsed = BrowserFocusTabParamsSchema.safeParse({
+        profileId,
+        target: String(opts.target).trim(),
+      });
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid browser tabs focus options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      const nodeId = await resolveBrowserNodeId(opts.node ?? parentOpts.node);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/tabs/focus`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+        }),
+        g.json,
+      );
+    });
+  browserTabsCmd
+    .command("close")
+    .description("Close a specific live tab in a browser profile by tabId or label")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .option("--profile <profileId>", "Browser profile ID")
+    .requiredOption("--target <tabId|label>", "Tab ID or label to close")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const parentOpts = browserTabsCmd.opts<{ node?: string; profile?: string }>();
+      const profileId = (opts.profile ?? parentOpts.profile)?.trim();
+      if (!profileId) {
+        throw new Error("Missing required option '--profile <profileId>'.");
+      }
+      const parsed = BrowserCloseTabParamsSchema.safeParse({
+        profileId,
+        target: String(opts.target).trim(),
+      });
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid browser tabs close options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      const nodeId = await resolveBrowserNodeId(opts.node ?? parentOpts.node);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/tabs/close`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+        }),
+        g.json,
+      );
+    });
+  browserCmd
+    .command("navigate")
+    .description("Navigate the active or leased tab in a browser profile (open|back|forward|reload)")
+    .option("--node <nodeId>", "Target node ID (auto-selected when a single online node is connected)")
+    .requiredOption("--profile <profileId>", "Browser profile ID")
+    .requiredOption("--action <action>", BrowserNavigateActionSchema.options.join("|"))
+    .option("--url <url>", "Target http(s) URL (required when --action open)")
+    .option("--lease <leaseId>", "Optional active lease ID to navigate")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const rawPayload: Record<string, unknown> = {
+        profileId: String(opts.profile).trim(),
+        action: opts.action,
+        ...(opts.url !== undefined ? { url: String(opts.url).trim() } : {}),
+        ...(opts.lease !== undefined ? { leaseId: String(opts.lease).trim() } : {}),
+      };
+      const parsed = BrowserNavigateParamsSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid browser navigate options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      if (parsed.data.url) {
+        assertHttpOrHttpsUrl(parsed.data.url, "browser navigate --url");
+      }
+      const nodeId = await resolveBrowserNodeId(opts.node);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/browser/navigate`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+        }),
+        g.json,
+      );
+    });
+  browserCmd
+    .command("lease")
+    .description("Acquire a persistent profile tab lease or stateless --ephemeral domain-contained browser session")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--profile <profileId>")
+    .requiredOption("--session <sessionId>")
+    .option("--url <url>", "Initial URL to open")
+    .option("--allowed-domains <domains...>", "Optional domain allowlist")
+    .option(
+      "--ephemeral",
+      "Launch a stateless ephemeral browser session (enables strict native --allowed-domains containment without --profile)",
+      false,
+    )
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const allowedDomains = Array.isArray(opts.allowedDomains)
+        ? opts.allowedDomains
+            .flatMap((d: string) => d.split(","))
+            .map((d: string) => d.trim())
+            .filter(Boolean)
+        : [];
+      const payload: BrowserLeaseRequest = {
+        profileId: opts.profile,
+        sessionId: opts.session,
+        ...(opts.url ? { initialUrl: opts.url } : {}),
+        allowedDomains,
+        ...(opts.ephemeral ? { ephemeral: true } : {}),
+      };
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/lease`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }),
+        g.json,
+      );
+    });
+  browserCmd
+    .command("action")
+    .description("Execute one of the 23 structured browser actions on an active tab lease")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--lease <leaseId>")
+    .requiredOption("--action <action>", BrowserActionNameSchema.options.join("|"))
+    .option("--target <target>", "URL, @ref, CSS selector, key name, frame target, or wait target")
+    .option("--value <value>", "Text value for fill, insert_text, select, press, dialog, or wait")
+    .option("--selector <selector>", "Optional CSS selector scope (for snapshot -s or scroll --selector)")
+    .option("--direction <direction>", "Scroll direction: up|down|left|right")
+    .option("--amount <px>", "Scroll amount in pixels (1..20000)")
+    .option("--by <mode>", "Select match mode: value|label")
+    .option("--files <paths>", "File path(s) to upload (comma-separated or repeatable; max 10)", collectBrowserFiles)
+    .option("--wait-mode <mode>", "Wait mode: selector|text|url|load")
+    .option("--wait-state <state>", "Wait selector state: visible|hidden|attached|detached")
+    .option("--load-state <state>", "Wait load state: domcontentloaded|load|networkidle")
+    .option("--timeout-ms <ms>", "Wait timeout in milliseconds (1..30000)")
+    .option("--dialog-action <action>", "Dialog action: status|accept|dismiss")
+    .option("--filter <pattern>", "URL substring filter for network requests")
+    .option("--limit <n>", "Maximum entries to return for network requests (1..50)")
+    .option("--clear", "Clear buffered errors, console messages, or network requests", false)
+    .option("--full-page", "Capture full-page screenshot", false)
+    .option("--annotate", "Annotate interactive elements on screenshot", false)
+    .option("--delta", "Return delta snapshot diff", false)
+    .option("--no-observe", "Disable --observe error collection")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const rawPayload: Record<string, unknown> = {
+        leaseId: opts.lease,
+        action: opts.action,
+        ...(opts.target !== undefined ? { target: opts.target } : {}),
+        ...(opts.value !== undefined ? { value: opts.value } : {}),
+        delta: Boolean(opts.delta),
+        observe: opts.observe,
+        ...(opts.selector !== undefined ? { selector: opts.selector } : {}),
+        ...(opts.direction !== undefined ? { direction: opts.direction } : {}),
+        ...(opts.amount !== undefined
+          ? { amount: parseBoundedIntOption(opts.amount, "--amount", 1, 20_000) }
+          : {}),
+        ...(opts.by !== undefined ? { by: opts.by } : {}),
+        ...(opts.files !== undefined ? { files: opts.files } : {}),
+        ...(opts.waitMode !== undefined ? { waitMode: opts.waitMode } : {}),
+        ...(opts.waitState !== undefined ? { waitState: opts.waitState } : {}),
+        ...(opts.loadState !== undefined ? { loadState: opts.loadState } : {}),
+        ...(opts.timeoutMs !== undefined
+          ? { timeoutMs: parseBoundedIntOption(opts.timeoutMs, "--timeout-ms", 1, 30_000) }
+          : {}),
+        ...(opts.dialogAction !== undefined ? { dialogAction: opts.dialogAction } : {}),
+        ...(opts.filter !== undefined ? { filter: opts.filter } : {}),
+        ...(opts.limit !== undefined
+          ? { limit: parseBoundedIntOption(opts.limit, "--limit", 1, 50) }
+          : {}),
+        ...(opts.clear ? { clear: true } : {}),
+        ...(opts.fullPage ? { fullPage: true } : {}),
+        ...(opts.annotate ? { annotate: true } : {}),
+      };
+      const parsed = BrowserActionParamsSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid browser action options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/action`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+        }),
+        g.json,
+      );
+    });
+  browserCmd
+    .command("release")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--lease <leaseId>")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(
+          `/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/lease/${encodeURIComponent(opts.lease)}`,
+          { method: "DELETE" },
+        ),
+        g.json,
+      );
+    });
+  browserCmd
+    .command("sso-probe")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--profile <profileId>")
+    .requiredOption("--url <checkUrl>")
+    .option("--login-pattern <pattern>", "URL substring/regex indicating expired login", "/login")
+    .option("--expected-selector <selector>", "Optional selector/text expected when authenticated")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/browser/sso-probe`, {
+          method: "POST",
+          body: JSON.stringify({
+            profileId: opts.profile,
+            checkUrl: opts.url,
+            loginUrlPattern: opts.loginPattern,
+            ...(opts.expectedSelector ? { expectedSelector: opts.expectedSelector } : {}),
+          }),
+        }),
+        g.json,
+      );
+    });
+}

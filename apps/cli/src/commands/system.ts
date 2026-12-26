@@ -1,0 +1,423 @@
+import { resolve } from "node:path";
+import { createBlindRelayServer } from "@nous/cloud-relay";
+import { resolveBundledToolBinDirs, runDoctor, syncManifestDependencies } from "@nous/node-runtimes";
+import { LifecycleTargetSchema, RpcMethodSchemas } from "@nous/protocol";
+import { parseBoundedIntOption, printOut, type CliContext } from "../cli-helpers.js";
+import { runLifecycleCommand, runLifecycleStatusCommand } from "../lifecycle.js";
+import {
+  defaultProfilesBaseDir,
+  initProfile,
+  loadProfile,
+  renderDeploymentArtifact,
+  validateProfilesIsolation,
+  type DeployRole,
+  type DeployTargetOs,
+} from "../profiles.js";
+import {
+  installBundledSkills,
+  listBundledSkills,
+  readBundledSkill,
+  type SkillInstallTarget,
+} from "../skill-installer.js";
+import { CLI_SKILLS_MANUAL, CLI_VERSION } from "../skills-doc.js";
+
+export function registerSystemCommands(ctx: CliContext): void {
+  const { program, hubApi } = ctx;
+
+  program
+    .command("doctor")
+    .description("Check or sync local node dependencies against binary-manifest.json")
+    .option("--manifest <path>", "Path to binary-manifest.json", resolve("binary-manifest.json"))
+    .option("--sync", "Download & SHA-256 verify pinned binaries from binary-manifest.json", false)
+    .option("--dry-run", "Show planned --sync actions without mutating disk", false)
+    .option("--install-npm", "Also install pinned npm CLI packages during --sync", false)
+    .option("--bin-dir <dir>", "Target install directory for standalone binaries")
+    .action(async (opts) => {
+      const globalOpts = program.opts<{ json: boolean }>();
+      const extraBinDirs = resolveBundledToolBinDirs({
+        extraDirs: opts.binDir ? [resolve(opts.binDir)] : undefined,
+      });
+      if (opts.sync) {
+        const syncReport = await syncManifestDependencies({
+          manifestPath: opts.manifest,
+          extraBinDirs,
+          dryRun: Boolean(opts.dryRun),
+          installNpmPackages: Boolean(opts.installNpm),
+          installBinDir: opts.binDir ? resolve(opts.binDir) : undefined,
+        });
+        printOut(syncReport, globalOpts.json);
+        if (!syncReport.allSynced || !syncReport.doctor.healthy) process.exitCode = 1;
+        return;
+      }
+      const report = await runDoctor({
+        manifestPath: opts.manifest,
+        extraBinDirs,
+      });
+      printOut(report, globalOpts.json);
+      if (!report.healthy) process.exitCode = 1;
+    });
+  const profileCmd = program.command("profile").description("Manage physically isolated dual-instance profiles (work / home)");
+  profileCmd
+    .command("init")
+    .requiredOption("--profile <name>", "Profile name (e.g. work, home)")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .option("--host <host>", "Hub bind host")
+    .option("--port <port>", "Hub bind port")
+    .option("--node-id <id>", "Local Node ID")
+    .option("--web-dist <dir>", "Optional built Web PWA dist directory")
+    .option("--force", "Overwrite existing profile.json", false)
+    .action((opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const res = initProfile({
+        profile: opts.profile,
+        baseDir: opts.profilesRoot,
+        host: opts.host,
+        port: opts.port ? Number(opts.port) : undefined,
+        nodeId: opts.nodeId,
+        webDistDir: opts.webDist,
+        force: Boolean(opts.force),
+      });
+      printOut(res, g.json);
+    });
+  profileCmd
+    .command("show")
+    .requiredOption("--profile <name>", "Profile name")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .action((opts) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(loadProfile(opts.profile, opts.profilesRoot), g.json);
+    });
+  profileCmd
+    .command("validate")
+    .description("Verify 100% physical isolation across multiple profiles (zero shared DB/secrets/ports)")
+    .requiredOption("--profiles <list>", "Comma-separated profile names (e.g. work,home)")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .action((opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const names = String(opts.profiles)
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const report = validateProfilesIsolation(names, opts.profilesRoot);
+      printOut(report, g.json);
+      if (!report.isolated) process.exitCode = 1;
+    });
+  const deployCmd = program.command("deploy").description("Render 3-OS daemon templates (systemd --user / LaunchAgent / Task Scheduler InteractiveToken)");
+  deployCmd
+    .command("render")
+    .requiredOption("--profile <name>", "Isolated profile name (e.g. work, home)")
+    .requiredOption("--os <os>", "Target OS: linux | macos | windows")
+    .option("--role <role>", "Daemon role: hub | node | all-in-one", "all-in-one")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .option("--cli-entry <path>", "Explicit absolute path to Nous CLI entrypoint (defaults to installed dist/index.js)")
+    .option("--node-bin <path>", "Explicit persistent path to the node executable")
+    .action((opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const cfg = loadProfile(opts.profile, opts.profilesRoot);
+      const artifact = renderDeploymentArtifact({
+        profile: cfg,
+        os: opts.os as DeployTargetOs,
+        role: opts.role as DeployRole,
+        cliEntry: opts.cliEntry,
+        nodeBin: opts.nodeBin,
+      });
+      if (!g.json && artifact.warnings.length > 0) {
+        for (const w of artifact.warnings) {
+          console.error(`[nous deploy] ${w}`);
+        }
+      }
+      printOut(g.json ? artifact : artifact.content, g.json);
+    });
+  const lifecycleCmd = program
+    .command("lifecycle")
+    .description("Cross-platform detached self-restart & self-upgrade with anti-brick rollback and post-restart resume");
+  lifecycleCmd
+    .command("restart")
+    .description("Safely restart Nous Hub/Node services (optionally detached from current process tree)")
+    .option("--profile <name>", "Isolated profile name (defaults to NOUS_PROFILE or 'default')")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .option("--target <target>", "Target service scope: hub | node | all", "all")
+    .option("--detached", "Spawn detached maintenance runner outside current process tree", false)
+    .option("--operation-id <id>", "Optional operation ID (lcr_...) for correlation")
+    .option("--report-session <sessionId>", "Session ID to automatically resume after restart")
+    .option("--report-bot <botId>", "Origin Bot ID for post-restart report")
+    .option("--health-timeout-sec <sec>", "Health check watchdog timeout in seconds (1..600)", "30")
+    .option("--hub-health-url <url>", "Override Hub base URL polled for /api/v1/health")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean; token?: string }>();
+      const target = LifecycleTargetSchema.parse(String(opts.target).trim());
+      const healthTimeoutSec = parseBoundedIntOption(
+        opts.healthTimeoutSec,
+        "--health-timeout-sec",
+        1,
+        600,
+      );
+      const res = await runLifecycleCommand({
+        operationId: opts.operationId,
+        action: "restart",
+        profile: opts.profile,
+        profilesRoot: opts.profilesRoot,
+        target,
+        detached: Boolean(opts.detached),
+        reportSessionId: opts.reportSession,
+        reportBotId: opts.reportBot,
+        healthTimeoutSec,
+        hubHealthUrl: opts.hubHealthUrl,
+        token: g.token,
+      });
+      printOut(res, g.json);
+      if (!res.ok) process.exitCode = 1;
+    });
+  lifecycleCmd
+    .command("upgrade")
+    .description("Safely upgrade Nous from an official release (SHA-256 verified) or local build with anti-brick rollback")
+    .option("--from-release <tag>", "Official GitHub release tag (e.g. v0.8.0)")
+    .option("--from-local <dirOrRef>", "Local built runtime directory or Git ref")
+    .option("--release-base-url <url>", "Optional release download base URL override (mirror/testing)")
+    .option("--install-dir <dir>", "Override active Nous runtime installation directory")
+    .option("--profile <name>", "Isolated profile name (defaults to NOUS_PROFILE or 'default')")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .option("--target <target>", "Target service scope: hub | node | all", "all")
+    .option("--detached", "Spawn detached maintenance runner outside current process tree", false)
+    .option("--operation-id <id>", "Optional operation ID (lcr_...) for correlation")
+    .option("--report-session <sessionId>", "Session ID to automatically resume after upgrade/rollback")
+    .option("--report-bot <botId>", "Origin Bot ID for post-restart report")
+    .option("--health-timeout-sec <sec>", "Anti-brick health watchdog timeout in seconds (1..600)", "30")
+    .option("--no-rollback", "Disable automatic anti-brick rollback on health check failure")
+    .option("--hub-health-url <url>", "Override Hub base URL polled for /api/v1/health")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean; token?: string }>();
+      const target = LifecycleTargetSchema.parse(String(opts.target).trim());
+      const healthTimeoutSec = parseBoundedIntOption(
+        opts.healthTimeoutSec,
+        "--health-timeout-sec",
+        1,
+        600,
+      );
+      const res = await runLifecycleCommand({
+        operationId: opts.operationId,
+        action: "upgrade",
+        profile: opts.profile,
+        profilesRoot: opts.profilesRoot,
+        target,
+        fromRelease: opts.fromRelease,
+        fromLocal: opts.fromLocal,
+        releaseBaseUrl: opts.releaseBaseUrl,
+        installDir: opts.installDir,
+        detached: Boolean(opts.detached),
+        noRollback: opts.rollback === false,
+        reportSessionId: opts.reportSession,
+        reportBotId: opts.reportBot,
+        healthTimeoutSec,
+        hubHealthUrl: opts.hubHealthUrl,
+        token: g.token,
+      });
+      printOut(res, g.json);
+      if (!res.ok) process.exitCode = 1;
+    });
+  lifecycleCmd
+    .command("status [operationId]")
+    .description("Inspect lifecycle operation status (queries Hub API with automatic local log/SQLite fallback)")
+    .option("--profile <name>", "Isolated profile name (defaults to NOUS_PROFILE or 'default')")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .option("--local", "Read directly from local profile status JSON files and SQLite without calling Hub", false)
+    .option("--limit <n>", "Maximum operations to list", "20")
+    .action(async (operationId: string | undefined, opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const limit = parseBoundedIntOption(opts.limit, "--limit", 1, 100);
+      const res = await runLifecycleStatusCommand({
+        operationId,
+        profile: opts.profile,
+        profilesRoot: opts.profilesRoot,
+        localOnly: Boolean(opts.local),
+        limit,
+        fetchFromHub: (path) => hubApi(path),
+      });
+      printOut(res, g.json);
+    });
+  const skillsCmd = program.command("skills").description("Version-bound AI agent skill discovery & installer (agentskills.io)");
+  skillsCmd
+    .command("list")
+    .description("List bundled agentskills.io skills (single external entrypoint `nous` + internal meta-skills)")
+    .option("--skills-dir <dir>", "Optional custom skills directory")
+    .action((opts) => {
+      const globalOpts = program.opts<{ json: boolean }>();
+      const skills = listBundledSkills(opts.skillsDir);
+      printOut(
+        globalOpts.json
+          ? {
+              version: CLI_VERSION,
+              skills: skills.map(({ name, description, scope, references }) => ({
+                name,
+                description,
+                scope,
+                references,
+              })),
+            }
+          : skills.map((s) => `${s.name} [${s.scope}] — ${s.description}`).join("\n"),
+        globalOpts.json,
+      );
+    });
+  skillsCmd
+    .command("get [name]")
+    .description("Print the CLI manual (no args), a skill SKILL.md (`nous`), or a sub-reference (`nous/browser`)")
+    .option("--skills-dir <dir>", "Optional custom skills directory")
+    .action((name: string | undefined, opts) => {
+      const globalOpts = program.opts<{ json: boolean }>();
+      if (!name) {
+        printOut(
+          globalOpts.json ? { version: CLI_VERSION, markdown: CLI_SKILLS_MANUAL } : CLI_SKILLS_MANUAL,
+          globalOpts.json,
+        );
+        return;
+      }
+      const found = readBundledSkill(name, opts.skillsDir);
+      if (!found) {
+        throw new Error(`Unknown skill or reference "${name}". Run \`nous skills list\` to see available skills.`);
+      }
+      printOut(
+        globalOpts.json ? { version: CLI_VERSION, ...found } : found.markdown,
+        globalOpts.json,
+      );
+    });
+  skillsCmd
+    .command("install")
+    .description("Install the single `nous` agentskills.io skill (+ references/) into external AI tools")
+    .option("--target <target>", "claude | codex | antigravity | cursor | agents | all", "agents")
+    .option("--include-meta", "Also install internal platform meta-skills (bot-architect, skill-distiller)", false)
+    .option("--dir <dir>", "Override install directory directly")
+    .option("--project <dir>", "Project root when --target agents or all", process.cwd())
+    .option("--skills-dir <dir>", "Optional custom source skills directory")
+    .option("--no-force", "Skip overwriting existing SKILL.md files")
+    .action((opts) => {
+      const globalOpts = program.opts<{ json: boolean }>();
+      const res = installBundledSkills({
+        target: opts.target as SkillInstallTarget,
+        includeMeta: Boolean(opts.includeMeta),
+        customDir: opts.dir,
+        projectDir: opts.project,
+        skillsDir: opts.skillsDir,
+        force: opts.force,
+      });
+      printOut(res, globalOpts.json);
+    });
+  const hooksCmd = program
+    .command("hooks")
+    .description("Inspect Hub Lifecycle Hooks (Guard + Observer) and audit run history");
+  hooksCmd
+    .command("list")
+    .description("List registered Hub lifecycle hooks and summary statistics")
+    .action(async () => {
+      const g = program.opts<{ json: boolean }>();
+      const res = await hubApi("/api/v1/hooks");
+      printOut(res, g.json);
+    });
+  hooksCmd
+    .command("runs")
+    .description("Query persisted Hub hook execution audit runs (hub_hook_runs)")
+    .option("--event <eventName>", "Filter by hook event name (e.g. before_tool_call, after_turn)")
+    .option("--hook <hookId>", "Filter by hook ID")
+    .option("--session <sessionId>", "Filter by session ID")
+    .option("--outcome <outcome>", "Filter by outcome (allow|deny|escalate_l2|observed|timeout|error)")
+    .option("--limit <n>", "Maximum audit rows to return (1..500)", "50")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const limit = parseBoundedIntOption(opts.limit, "--limit", 1, 500);
+      const qs = new URLSearchParams();
+      qs.set("limit", String(limit));
+      if (opts.event) qs.set("event", String(opts.event).trim());
+      if (opts.hook) qs.set("hookId", String(opts.hook).trim());
+      if (opts.session) qs.set("sessionId", String(opts.session).trim());
+      if (opts.outcome) qs.set("outcome", String(opts.outcome).trim());
+      const res = await hubApi(`/api/v1/hooks/runs?${qs.toString()}`);
+      printOut(res, g.json);
+    });
+
+  const relayCmd = program
+    .command("relay")
+    .description("Manage home-only optional self-hosted E2EE Blind Relay (CloudPort)");
+  relayCmd
+    .command("status")
+    .description("Inspect Hub CloudPort / E2EE relay status and boundary allowance")
+    .action(async () => {
+      const g = program.opts<{ json: boolean }>();
+      const res = await hubApi("/api/v1/relay/status");
+      printOut(res, g.json);
+    });
+  relayCmd
+    .command("peers")
+    .description("List paired remote E2EE relay peers (forbidden on work/intranet_only hubs)")
+    .option("--status <status>", "Filter by status: all | active | revoked", "all")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = new URLSearchParams();
+      if (opts.status) qs.set("status", String(opts.status).trim());
+      const res = await hubApi(`/api/v1/relay/peers?${qs.toString()}`);
+      printOut(res, g.json);
+    });
+  relayCmd
+    .command("revoke <peerId>")
+    .description("Revoke a paired E2EE relay peer and immediately disconnect its tunnel")
+    .action(async (peerId: string) => {
+      const g = program.opts<{ json: boolean }>();
+      const res = await hubApi(`/api/v1/relay/peers/${encodeURIComponent(peerId)}/revoke`, {
+        method: "POST",
+      });
+      printOut(res, g.json);
+    });
+  relayCmd
+    .command("server")
+    .description("Start a standalone self-hosted zero-knowledge E2EE blind relay server")
+    .requiredOption("--port <port>", "TCP port to listen on (0..65535)")
+    .option("--host <host>", "Bind host address", "127.0.0.1")
+    .option("--max-frame-bytes <bytes>", "Maximum WebSocket frame size in bytes", "1048576")
+    .option("--idle-timeout-ms <ms>", "Idle connection timeout in ms (0 disables)", "300000")
+    .action(async (opts) => {
+      const port = parseBoundedIntOption(opts.port, "--port", 0, 65535);
+      const maxFrameBytes = parseBoundedIntOption(
+        opts.maxFrameBytes,
+        "--max-frame-bytes",
+        1024,
+        16_777_216,
+      );
+      const idleTimeoutMs = parseBoundedIntOption(
+        opts.idleTimeoutMs,
+        "--idle-timeout-ms",
+        0,
+        86_400_000,
+      );
+      const server = createBlindRelayServer({
+        host: String(opts.host).trim() || "127.0.0.1",
+        port,
+        maxFrameBytes,
+        idleTimeoutMs,
+      });
+      const info = await server.start();
+      console.log(
+        JSON.stringify({
+          status: "blind_relay_started",
+          ...info,
+        }),
+      );
+      const shutdown = () => {
+        void server.stop().finally(() => process.exit(0));
+      };
+      process.once("SIGINT", shutdown);
+      process.once("SIGTERM", shutdown);
+    });
+
+  program
+    .command("schema")
+    .description("Print supported RPC methods, CLI commands, and version metadata")
+    .action(() => {
+      printOut(
+        {
+          version: CLI_VERSION,
+          commands: program.commands.map((c) => c.name()),
+          bundledSkills: listBundledSkills().map((s) => s.name),
+          rpcMethods: Object.keys(RpcMethodSchemas),
+        },
+        true,
+      );
+    });
+}

@@ -1,10 +1,14 @@
 import type {
+  AcpAuthStatusState,
+  AcpExtensionKind,
   BrowserSsoStatus,
   BrowserTakeoverOrigin,
   BrowserTakeoverStatus,
   DecisionOption,
   DecisionStatus,
   DurableEventRecord,
+  FailoverErrorClass,
+  ProviderFailoverMode,
   SessionSummary,
   UploadedArtifactRef,
 } from "./api.js";
@@ -394,6 +398,42 @@ export interface TurnChildReportItem {
   createdAt: number;
 }
 
+export interface TurnFailoverItem {
+  eventId: string;
+  fromProvider: string;
+  fromModel: string;
+  toProvider: string;
+  toModel: string;
+  toEffort?: string;
+  errorClass: FailoverErrorClass;
+  reason: string;
+  mode: ProviderFailoverMode;
+  mutatingToolCalls: number;
+  attempt: number;
+  maxAttempts: number;
+  createdAt: number;
+}
+
+export interface TurnAcpExtensionItem {
+  eventId: string;
+  kind: AcpExtensionKind;
+  method: string;
+  provider?: string;
+  status?: string;
+  summary?: string;
+  compactionId?: string;
+  tokensBefore?: number;
+  tokensAfter?: number;
+  quotaRemaining?: number;
+  quotaLimit?: number;
+  quotaResetAt?: string | number;
+  quotaExhausted?: boolean;
+  authState?: AcpAuthStatusState;
+  data?: unknown;
+  truncated?: boolean;
+  createdAt: number;
+}
+
 export interface ConversationTurn {
   turnIndex: number;
   generation?: number;
@@ -407,6 +447,8 @@ export interface ConversationTurn {
   childReports: TurnChildReportItem[];
   steers: Array<{ eventId: string; text: string; createdAt: number }>;
   tools: ToolExecutionStep[];
+  failovers: TurnFailoverItem[];
+  acpExtensions: TurnAcpExtensionItem[];
   approvals: TurnApprovalItem[];
   takeovers: TurnTakeoverItem[];
   decisions: TurnDecisionItem[];
@@ -675,6 +717,8 @@ function isTurnNonEmpty(turn: ConversationTurn): boolean {
       turn.childReports.length > 0 ||
       turn.steers.length > 0 ||
       turn.tools.length > 0 ||
+      (turn.failovers?.length ?? 0) > 0 ||
+      (turn.acpExtensions?.length ?? 0) > 0 ||
       turn.approvals.length > 0 ||
       turn.takeovers.length > 0 ||
       turn.decisions.length > 0 ||
@@ -706,6 +750,8 @@ export function buildConversationTimeline(
         childReports: [],
         steers: [],
         tools: [],
+        failovers: [],
+        acpExtensions: [],
         approvals: [],
         takeovers: [],
         decisions: [],
@@ -1126,6 +1172,75 @@ export function buildConversationTimeline(
             ? { peakContextTokens: p.peakContextTokens }
             : {}),
         };
+        break;
+      }
+      case "provider_failover": {
+        const mode: ProviderFailoverMode =
+          p.mode === "same_turn_retry" ? "same_turn_retry" : "next_turn_handoff";
+        turn.failovers.push({
+          eventId: evt.eventId,
+          fromProvider: String(p.fromProvider ?? ""),
+          fromModel: String(p.fromModel ?? ""),
+          toProvider: String(p.toProvider ?? ""),
+          toModel: String(p.toModel ?? ""),
+          ...(typeof p.toEffort === "string" ? { toEffort: p.toEffort } : {}),
+          errorClass: (typeof p.errorClass === "string" ? p.errorClass : "unknown") as FailoverErrorClass,
+          reason: String(p.reason ?? ""),
+          mode,
+          mutatingToolCalls:
+            typeof p.mutatingToolCalls === "number" && Number.isFinite(p.mutatingToolCalls)
+              ? Math.max(0, Math.trunc(p.mutatingToolCalls))
+              : 0,
+          attempt:
+            typeof p.attempt === "number" && Number.isFinite(p.attempt)
+              ? Math.max(1, Math.trunc(p.attempt))
+              : 1,
+          maxAttempts:
+            typeof p.maxAttempts === "number" && Number.isFinite(p.maxAttempts)
+              ? Math.max(0, Math.trunc(p.maxAttempts))
+              : 2,
+          createdAt: typeof p.timestamp === "number" ? p.timestamp : evt.createdAt,
+        });
+        break;
+      }
+      case "acp_extension": {
+        const rawKind = String(p.kind ?? "vendor_ext");
+        const kind: AcpExtensionKind =
+          rawKind === "compaction_update" ||
+          rawKind === "quota_status" ||
+          rawKind === "auth_status"
+            ? rawKind
+            : "vendor_ext";
+        const rawAuth = typeof p.authState === "string" ? p.authState : undefined;
+        const authState: AcpAuthStatusState | undefined =
+          rawAuth === "valid" ||
+          rawAuth === "expiring" ||
+          rawAuth === "expired" ||
+          rawAuth === "reauth_required" ||
+          rawAuth === "unknown"
+            ? rawAuth
+            : undefined;
+        turn.acpExtensions.push({
+          eventId: evt.eventId,
+          kind,
+          method: String(p.method ?? rawKind),
+          ...(typeof p.provider === "string" ? { provider: p.provider } : {}),
+          ...(typeof p.status === "string" ? { status: p.status } : {}),
+          ...(typeof p.summary === "string" ? { summary: p.summary } : {}),
+          ...(typeof p.compactionId === "string" ? { compactionId: p.compactionId } : {}),
+          ...(typeof p.tokensBefore === "number" ? { tokensBefore: p.tokensBefore } : {}),
+          ...(typeof p.tokensAfter === "number" ? { tokensAfter: p.tokensAfter } : {}),
+          ...(typeof p.quotaRemaining === "number" ? { quotaRemaining: p.quotaRemaining } : {}),
+          ...(typeof p.quotaLimit === "number" ? { quotaLimit: p.quotaLimit } : {}),
+          ...(typeof p.quotaResetAt === "string" || typeof p.quotaResetAt === "number"
+            ? { quotaResetAt: p.quotaResetAt }
+            : {}),
+          ...(typeof p.quotaExhausted === "boolean" ? { quotaExhausted: p.quotaExhausted } : {}),
+          ...(authState ? { authState } : {}),
+          ...(p.data !== undefined ? { data: p.data } : {}),
+          ...(p.truncated === true ? { truncated: true } : {}),
+          createdAt: typeof p.timestamp === "number" ? p.timestamp : evt.createdAt,
+        });
         break;
       }
       case "error": {

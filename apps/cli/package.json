@@ -17,6 +17,7 @@
     "@nous/channel-sdk": "workspace:*",
     "@nous/channel-telegram": "workspace:*",
     "@nous/channel-webhook": "workspace:*",
+    "@nous/cloud-relay": "workspace:*",
     "@nous/core-engine": "workspace:*",
     "@nous/hub": "workspace:*",
     "@nous/node-agent": "workspace:*",

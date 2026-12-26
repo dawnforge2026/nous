@@ -1,0 +1,303 @@
+import { parseDelayDurationSeconds, printOut, type CliContext } from "../cli-helpers.js";
+import { normalizeRemotePathInput } from "../profiles.js";
+
+export function registerCronOpsCommands(ctx: CliContext): void {
+  const { program, hubApi } = ctx;
+
+  const cronCmd = program.command("cron").description("Manage Hub scheduled cron jobs and one-shot wakeups");
+  cronCmd
+    .command("list")
+    .option("--mode <mode>", "Filter by schedule mode (recurring|once)")
+    .option("--session <sessionId>", "Filter by target session ID")
+    .option("--bot <botId>", "Filter by Bot ID")
+    .option("--active", "Only show active pending jobs")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const qs = new URLSearchParams();
+      if (opts.mode) qs.set("mode", String(opts.mode));
+      if (opts.session) qs.set("sessionId", String(opts.session));
+      if (opts.bot) qs.set("botId", String(opts.bot));
+      if (opts.active) qs.set("activeOnly", "true");
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      printOut(await hubApi(`/api/v1/cron${suffix}`), g.json);
+    });
+  cronCmd
+    .command("add")
+    .requiredOption("--name <name>")
+    .option("--expr <cronExpr>", "5-field cron expression (required for recurring mode; UTC unless --timezone is specified)")
+    .option("--kind <kind>", "turn|compaction|webhook_ping", "turn")
+    .option("--timezone <iana>", "Optional IANA timezone (e.g. Asia/Shanghai, America/Los_Angeles)")
+    .option("--once", "Create a one-shot delayed wakeup instead of a recurring cron job")
+    .option("--in <duration>", "Relative delay for --once mode (e.g. 30s, 5m, 2h, 1d)")
+    .option("--at <iso>", "Absolute ISO-8601 timestamp for --once mode")
+    .option("--session <sessionId>", "Optional target session ID to resume when firing")
+    .option("--auto-delete", "Automatically delete the one-shot wakeup row after firing")
+    .option("--bot <botId>")
+    .option("--cwd <dir>")
+    .option("--prompt <text>")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const isOnce = Boolean(opts.once || opts.in || opts.at);
+      const body: Record<string, unknown> = {
+        name: opts.name,
+        kind: opts.kind ?? "turn",
+        ...(opts.bot ? { botId: opts.bot } : {}),
+        ...(opts.session ? { sessionId: opts.session } : {}),
+        ...(opts.cwd ? { cwd: normalizeRemotePathInput(opts.cwd) } : {}),
+        ...(opts.prompt !== undefined ? { prompt: opts.prompt } : {}),
+      };
+      if (isOnce) {
+        if (Boolean(opts.in) === Boolean(opts.at)) {
+          throw new Error("One-shot mode (--once) requires exactly one of --in <duration> or --at <ISO-8601>");
+        }
+        body.mode = "once";
+        if (opts.in) {
+          body.delaySeconds = parseDelayDurationSeconds(String(opts.in));
+        } else {
+          body.runAt = String(opts.at).trim();
+        }
+        if (opts.autoDelete) {
+          body.autoDelete = true;
+        }
+      } else {
+        if (!opts.expr) {
+          throw new Error("Recurring cron jobs require --expr <cronExpr> (or pass --once --in|--at)");
+        }
+        body.mode = "recurring";
+        body.cronExpr = opts.expr;
+        if (opts.timezone) body.timezone = opts.timezone;
+      }
+      printOut(
+        await hubApi("/api/v1/cron", {
+          method: "POST",
+          body: JSON.stringify(body),
+        }),
+        g.json,
+      );
+    });
+  cronCmd
+    .command("update <id>")
+    .description("Update an existing cron job (schedule, timezone, prompt, cwd, bot, enabled state)")
+    .option("--name <name>")
+    .option("--expr <cronExpr>", "5-field cron expression")
+    .option("--timezone <iana>", "IANA timezone (pass empty string to reset to UTC)")
+    .option("--bot <botId>")
+    .option("--cwd <dir>")
+    .option("--prompt <text>")
+    .option("--enable", "Enable the cron job")
+    .option("--disable", "Disable the cron job")
+    .action(async (id: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const patch: Record<string, unknown> = {};
+      if (opts.name !== undefined) patch.name = opts.name;
+      if (opts.expr !== undefined) patch.cronExpr = opts.expr;
+      if (opts.timezone !== undefined) patch.timezone = opts.timezone === "" ? null : opts.timezone;
+      if (opts.bot !== undefined) patch.botId = opts.bot;
+      if (opts.cwd !== undefined) patch.cwd = normalizeRemotePathInput(opts.cwd);
+      if (opts.prompt !== undefined) patch.prompt = opts.prompt;
+      if (opts.enable) patch.enabled = true;
+      if (opts.disable) patch.enabled = false;
+      printOut(
+        await hubApi(`/api/v1/cron/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: JSON.stringify(patch),
+        }),
+        g.json,
+      );
+    });
+  cronCmd
+    .command("run <id>")
+    .description("Manually trigger a Cron job immediately")
+    .action(async (id: string) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(await hubApi(`/api/v1/cron/${encodeURIComponent(id)}/run`, { method: "POST" }), g.json);
+    });
+  cronCmd.command("tick").action(async () => {
+    const g = program.opts<{ hub: string; json: boolean }>();
+    printOut(await hubApi("/api/v1/cron/tick", { method: "POST" }), g.json);
+  });
+  cronCmd.command("delete <id>").action(async (id: string) => {
+    const g = program.opts<{ hub: string; json: boolean }>();
+    printOut(await hubApi(`/api/v1/cron/${encodeURIComponent(id)}`, { method: "DELETE" }), g.json);
+  });
+  const providersCmd = program.command("providers").description("Inspect available ACP providers, model catalogs, and circuit-breaker health");
+  providersCmd.command("models").action(async () => {
+    const g = program.opts<{ json: boolean }>();
+    printOut(await hubApi("/api/v1/providers/models"), g.json);
+  });
+  providersCmd
+    .command("health")
+    .description("Inspect per-(node, provider, model) circuit-breaker status or manually reset tripped circuits")
+    .option("--node <nodeId>", "Filter/reset by Node ID")
+    .option("--provider <provider>", "Filter/reset by Provider ID")
+    .option("--model <model>", "Filter/reset by Model ID")
+    .option("--reset", "Reset matching circuit breakers back to closed", false)
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      if (opts.reset) {
+        const body: Record<string, string> = {};
+        if (opts.node) body.nodeId = String(opts.node);
+        if (opts.provider) body.provider = String(opts.provider);
+        if (opts.model) body.model = String(opts.model);
+        printOut(
+          await hubApi("/api/v1/providers/health/reset", {
+            method: "POST",
+            body: JSON.stringify(body),
+          }),
+          g.json,
+        );
+        return;
+      }
+      const qs = new URLSearchParams();
+      if (opts.node) qs.set("nodeId", String(opts.node));
+      if (opts.provider) qs.set("provider", String(opts.provider));
+      if (opts.model) qs.set("model", String(opts.model));
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      printOut(await hubApi(`/api/v1/providers/health${suffix}`), g.json);
+    });
+  const updatesCmd = program.command("updates").description("Check Hub-proxied Nous release updates");
+  updatesCmd
+    .command("latest")
+    .option("--force", "Bypass Hub 10-minute manifest cache", false)
+    .option("--endpoint <url>", "Optional custom intranet update manifest URL (http/https)")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = new URLSearchParams();
+      if (opts.force) qs.set("force", "1");
+      if (opts.endpoint) qs.set("endpoint", String(opts.endpoint));
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      printOut(await hubApi(`/api/v1/updates/latest${suffix}`), g.json);
+    });
+  const tracesCmd = program
+    .command("traces")
+    .alias("trace")
+    .description("Inspect full-tree multi-Bot collaboration topology, FinOps token quadrants, and anomalies");
+  tracesCmd
+    .command("get <rootSessionId>")
+    .description("Fetch the full collaboration & FinOps trace for a task tree (accepts any session in the tree)")
+    .action(async (rootSessionId: string) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(await hubApi(`/api/v1/traces/${encodeURIComponent(rootSessionId)}`), g.json);
+    });
+  const buildObservatoryQuery = (opts: { range?: string; bot?: string }) => {
+    const qs = new URLSearchParams();
+    if (opts.range) qs.set("range", String(opts.range));
+    if (opts.bot) qs.set("botId", String(opts.bot));
+    const encoded = qs.toString();
+    return encoded ? `/api/v1/observatory?${encoded}` : "/api/v1/observatory";
+  };
+  const obsCmd = program
+    .command("observatory")
+    .description("Read direct Hub SQLite telemetry and compact cold data")
+    .option("--range <range>", "Time range filter: today|24h|7d|30d|all")
+    .option("--bot <botId>", "Filter telemetry by Bot ID or name")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(await hubApi(buildObservatoryQuery(opts)), g.json);
+    });
+  obsCmd
+    .command("status")
+    .option("--range <range>", "Time range filter: today|24h|7d|30d|all")
+    .option("--bot <botId>", "Filter telemetry by Bot ID or name")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const parentOpts = obsCmd.opts<{ range?: string; bot?: string }>();
+      printOut(
+        await hubApi(
+          buildObservatoryQuery({
+            range: opts.range ?? parentOpts.range,
+            bot: opts.bot ?? parentOpts.bot,
+          }),
+        ),
+        g.json,
+      );
+    });
+  obsCmd
+    .command("compact")
+    .option("--days <days>", "Archive tool outputs older than N days", "30")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi("/api/v1/observatory/compact", {
+          method: "POST",
+          body: JSON.stringify({ olderThanDays: Number(opts.days) }),
+        }),
+        g.json,
+      );
+    });
+  obsCmd
+    .command("anomalies")
+    .description("List or scan native AgentOps runtime anomalies")
+    .option("--status <status>", "Filter by status: open|acknowledged|resolved|dismissed|all")
+    .option("--severity <severity>", "Filter by severity: info|warning|critical")
+    .option("--kind <kind>", "Filter by anomaly kind (e.g. TOOL_ERROR_LOOP, CACHE_COLLAPSE)")
+    .option("--bot <botId>", "Filter by Bot ID or name")
+    .option("--session <sessionId>", "Filter by Session ID")
+    .option("--window-hours <hours>", "Lookback window in hours")
+    .option("--limit <n>", "Max anomalies to return")
+    .option("--scan", "Trigger an on-demand SQLite anomaly scan first", false)
+    .option("--auto-distill", "With --scan, automatically distill trajectory friction drafts (respects L0 & dedup)", false)
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const parentOpts = obsCmd.opts<{ bot?: string }>();
+      const botId = opts.bot ?? parentOpts.bot;
+      const windowHours =
+        opts.windowHours !== undefined ? Number(opts.windowHours) : undefined;
+
+      let scanReceipt: Record<string, unknown> | undefined;
+      if (opts.scan) {
+        const scanBody: Record<string, unknown> = {
+          ...(opts.session ? { sessionId: String(opts.session) } : {}),
+          ...(botId ? { botId: String(botId) } : {}),
+          ...(windowHours !== undefined && Number.isFinite(windowHours) ? { windowHours } : {}),
+          ...(opts.autoDistill ? { autoDistill: true } : {}),
+        };
+        const res = (await hubApi("/api/v1/observatory/anomalies/scan", {
+          method: "POST",
+          body: JSON.stringify(scanBody),
+        })) as Record<string, unknown>;
+        if (!opts.status && !opts.severity && !opts.kind && !opts.limit) {
+          printOut(res, g.json);
+          return;
+        }
+        scanReceipt = {
+          scannedSessions: res.scannedSessions,
+          detectedCount: res.detectedCount,
+          createdCount: Array.isArray(res.created) ? res.created.length : 0,
+          updatedCount: Array.isArray(res.updated) ? res.updated.length : 0,
+          autoResolvedCount: Array.isArray(res.autoResolved) ? res.autoResolved.length : 0,
+        };
+      }
+
+      const qs = new URLSearchParams();
+      if (opts.status) qs.set("status", String(opts.status));
+      if (opts.severity) qs.set("severity", String(opts.severity));
+      if (opts.kind) qs.set("kind", String(opts.kind));
+      if (botId) qs.set("botId", String(botId));
+      if (opts.session) qs.set("sessionId", String(opts.session));
+      if (windowHours !== undefined && Number.isFinite(windowHours)) {
+        qs.set("windowHours", String(windowHours));
+      }
+      if (opts.limit !== undefined) qs.set("limit", String(Number(opts.limit)));
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      const listRes = (await hubApi(`/api/v1/observatory/anomalies${suffix}`)) as Record<
+        string,
+        unknown
+      >;
+      printOut(scanReceipt ? { ...listRes, scan: scanReceipt } : listRes, g.json);
+    });
+  obsCmd
+    .command("anomaly-status <id>")
+    .description("Update an AgentOps anomaly triage status")
+    .requiredOption("--status <status>", "Target status: open|acknowledged|resolved|dismissed")
+    .action(async (id: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/observatory/anomalies/${encodeURIComponent(id)}/status`, {
+          method: "POST",
+          body: JSON.stringify({ status: String(opts.status) }),
+        }),
+        g.json,
+      );
+    });
+}

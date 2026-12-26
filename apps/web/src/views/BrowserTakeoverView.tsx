@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import { useImeCompositionGuard } from "../lib/ime.js";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -279,6 +280,7 @@ export function BrowserTakeoverView({
   const urlEditingRef = useRef(false);
   const isComposingRef = useRef(false);
   const lastCompositionEndAtRef = useRef(0);
+  const pasteIme = useImeCompositionGuard();
   const lastMouseMoveAtRef = useRef(0);
   const deviceSizeRef = useRef<{ w: number; h: number }>({ w: 1280, h: 720 });
   const fpsCounterRef = useRef<{ count: number; windowStart: number }>({
@@ -3011,8 +3013,10 @@ export function BrowserTakeoverView({
                     value={pasteText}
                     disabled={!streaming || streamMode === "spectate"}
                     onChange={(e) => setPasteText(e.target.value)}
+                    {...pasteIme.compositionProps}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.nativeEvent.isComposing && pasteText) {
+                      if (pasteIme.isImeEnterOrComposing(e)) return;
+                      if (e.key === "Enter" && pasteText) {
                         e.preventDefault();
                         sendInsertText(pasteText);
                         setPasteText("");

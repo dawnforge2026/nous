@@ -333,7 +333,11 @@ describe("ws-self-heal: /ws/ui heartbeat watchdog, stale live-stream pruning & c
 
   it("App.tsx wires heartbeat watchdog, reconnect/Hub-switch pruning, visibility/focus/online, and 15s fallback", () => {
     const dir = dirname(fileURLToPath(import.meta.url));
-    const appSrc = readFileSync(join(dir, "..", "App.tsx"), "utf8");
+    const appSrc = [
+      readFileSync(join(dir, "..", "App.tsx"), "utf8"),
+      readFileSync(join(dir, "..", "hooks", "useHubWebSocket.ts"), "utf8"),
+      readFileSync(join(dir, "..", "hooks", "useHubConnection.ts"), "utf8"),
+    ].join("\n");
 
     expect(appSrc).toContain("createWsHeartbeatWatchdog");
     expect(appSrc).toContain("pruneInactiveLiveSessionMap");
@@ -343,8 +347,9 @@ describe("ws-self-heal: /ws/ui heartbeat watchdog, stale live-stream pruning & c
     expect(appSrc).toContain('document.addEventListener("visibilitychange"');
     expect(appSrc).toContain('window.addEventListener("focus"');
     expect(appSrc).toContain('window.addEventListener("online"');
-    // Reconnect + warm Hub switch + cold Hub switch = at least 3 full resets of liveTextBySession & liveThinkingBySession
-    expect(appSrc.match(/setLiveTextBySession\(\{\}\)/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
-    expect(appSrc.match(/setLiveThinkingBySession\(\{\}\)/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
+    // Reconnect reset + shared clearLiveStateForHubSwitch() invoked on BOTH warm & cold Hub switch = 3 full resets
+    expect(appSrc.match(/setLiveTextBySession\(\{\}\)/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
+    expect(appSrc.match(/setLiveThinkingBySession\(\{\}\)/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
+    expect(appSrc.match(/onClearLiveOnHubSwitchRef\.current\(\)/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
   });
 });

@@ -1,0 +1,239 @@
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { HubServer } from "@nous/hub";
+import { NodeAgent } from "@nous/node-agent";
+import {
+  BrowserBridge,
+  resolveAgentBrowserBinary,
+  resolveBundledToolBinDirs,
+  type DesktopCuaPolicyInput,
+} from "@nous/node-runtimes";
+import type { AcpServerLaunchConfig } from "@nous/provider-acp";
+import { createHubLifecycleLauncher } from "./lifecycle.js";
+import {
+  buildConfiguredChannelAdapters,
+  ensureProfileApiToken,
+  ensureProfileHmacSecret,
+  loadCredentialsEnvFile,
+  loadProfile,
+  resolveNodeProviders,
+} from "./profiles.js";
+
+export interface StartHubRuntimeOptions {
+  profile?: string;
+  profilesRoot?: string;
+  host?: string;
+  port?: number;
+  publicBaseUrl?: string;
+  defaultUseSandbox?: boolean;
+  allowInsecureDesktopCuaTransport?: boolean;
+  dbPath?: string;
+  webDistDir?: string;
+  apiToken?: string;
+  hmacSecret?: string;
+}
+
+export function parseOptionalBooleanEnv(raw: string | undefined): boolean | undefined {
+  const norm = raw?.trim().toLowerCase();
+  if (norm === "1" || norm === "true" || norm === "yes" || norm === "on") return true;
+  if (norm === "0" || norm === "false" || norm === "no" || norm === "off") return false;
+  return undefined;
+}
+
+export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
+  const profileCfg = opts.profile ? loadProfile(opts.profile, opts.profilesRoot) : null;
+  const credentials = profileCfg ? loadCredentialsEnvFile(profileCfg.paths.credentialsFile) : {};
+  const apiToken =
+    opts.apiToken ??
+    process.env.NOUS_API_TOKEN ??
+    credentials.NOUS_API_TOKEN ??
+    (profileCfg ? ensureProfileApiToken(profileCfg.paths.credentialsFile) : undefined);
+  const hmacSecret =
+    opts.hmacSecret ??
+    process.env.NOUS_HMAC_SECRET ??
+    credentials.NOUS_HMAC_SECRET ??
+    (profileCfg ? ensureProfileHmacSecret(profileCfg.paths.credentialsFile) : undefined);
+  const envSandbox = parseOptionalBooleanEnv(process.env.NOUS_DEFAULT_USE_SANDBOX);
+  const envAllowInsecureCua = parseOptionalBooleanEnv(
+    process.env.NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT,
+  );
+  const allowInsecureDesktopCuaTransport =
+    opts.allowInsecureDesktopCuaTransport ??
+    envAllowInsecureCua ??
+    profileCfg?.hub.allowInsecureDesktopCuaTransport ??
+    false;
+
+  if (allowInsecureDesktopCuaTransport) {
+    console.warn(
+      "[nous hub] WARNING: allowInsecureDesktopCuaTransport is enabled; Desktop CUA (computer.*) RPCs are allowed over non-loopback cleartext ws:// links. Use only on a trusted private LAN or terminate TLS via wss://.",
+    );
+  }
+
+  const hub = new HubServer({
+    host: opts.host ?? profileCfg?.hub.host ?? "127.0.0.1",
+    port: opts.port ?? profileCfg?.hub.port ?? 8787,
+    publicBaseUrl: opts.publicBaseUrl ?? profileCfg?.hub.publicBaseUrl,
+    defaultUseSandbox:
+      opts.defaultUseSandbox ?? (envSandbox !== undefined ? undefined : profileCfg?.hub.defaultUseSandbox),
+    allowInsecureDesktopCuaTransport,
+    dbPath: resolve(opts.dbPath ?? profileCfg?.paths.dbPath ?? join(homedir(), ".nous", "hub.sqlite")),
+    artifactDir: profileCfg?.paths.artifactDir,
+    knowledgeDir: profileCfg?.paths.knowledgeDir,
+    externalSkillDirs: profileCfg?.knowledge.externalSkillDirs,
+    nonOwnerMode: profileCfg?.channels.nonOwnerMode,
+    channelRoutes: profileCfg?.channels.routes,
+    mcpServers: profileCfg?.hub.mcpServers,
+    apiToken,
+    hmacSecret,
+    allowedOrigins: profileCfg?.hub.allowedOrigins,
+    webDistDir: opts.webDistDir
+      ? resolve(opts.webDistDir)
+      : profileCfg?.hub.webDistDir
+        ? resolve(profileCfg.hub.webDistDir)
+        : undefined,
+    profileName: profileCfg?.profile ?? opts.profile ?? "default",
+    profileLogsDir: profileCfg?.paths.logsDir,
+    networkBoundary: profileCfg?.networkBoundary,
+    relay: profileCfg?.hub.relay,
+    keysDir: profileCfg?.paths.keysDir,
+    lifecycleLauncher: createHubLifecycleLauncher({
+      profilesRoot: opts.profilesRoot,
+    }),
+  });
+
+  const artifactBridge = hub.createChannelArtifactBridge();
+  const { adapters, defaultBots, skipped } = buildConfiguredChannelAdapters(
+    profileCfg,
+    credentials,
+    artifactBridge,
+  );
+  for (const adapter of adapters) {
+    hub.registerChannel(adapter, { defaultBotId: defaultBots[adapter.id] });
+  }
+
+  const info = await hub.start();
+  return {
+    hub,
+    info,
+    profile: profileCfg?.profile ?? "default",
+    channelsRegistered: adapters.map((a) => a.id),
+    channelsSkipped: skipped,
+  };
+}
+
+export interface StartNodeRuntimeOptions {
+  profile?: string;
+  profilesRoot?: string;
+  hubWsUrl?: string;
+  nodeId?: string;
+  enrollToken?: string;
+  sandbox?: { allowedDomains?: string[]; allowWriteDirs?: string[] };
+  customProviders?: AcpServerLaunchConfig[];
+  lookupExecutable?: (name: string, extraDirs?: string[]) => string | null;
+  extraBinDirs?: string[];
+  agentBrowserBinary?: string;
+  desktopCuaPolicy?: DesktopCuaPolicyInput;
+  desktopCuaHelperPath?: string | null;
+  profileRootDir?: string;
+}
+
+export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
+  const profileCfg = opts.profile ? loadProfile(opts.profile, opts.profilesRoot) : null;
+  const credentials = profileCfg ? loadCredentialsEnvFile(profileCfg.paths.credentialsFile) : {};
+  const defaultDataDir = join(homedir(), ".nous");
+  const bundledBinDirs = resolveBundledToolBinDirs({ extraDirs: opts.extraBinDirs });
+  const agentBrowserPath = opts.agentBrowserBinary ?? resolveAgentBrowserBinary(bundledBinDirs);
+  const providers = resolveNodeProviders(profileCfg, {
+    extraBinDirs: bundledBinDirs,
+    customProviders: opts.customProviders,
+    lookupExecutable: opts.lookupExecutable,
+  });
+
+  const enrollToken =
+    opts.enrollToken ??
+    (profileCfg?.node.enrollTokenEnv
+      ? (credentials[profileCfg.node.enrollTokenEnv] ?? process.env[profileCfg.node.enrollTokenEnv])
+      : undefined) ??
+    process.env.NOUS_NODE_ENROLL_TOKEN ??
+    credentials.NOUS_NODE_ENROLL_TOKEN ??
+    process.env.NOUS_API_TOKEN ??
+    credentials.NOUS_API_TOKEN;
+
+  const nodeId = opts.nodeId ?? profileCfg?.node.nodeId ?? "node-local";
+  const agent = new NodeAgent({
+    nodeId,
+    name: profileCfg?.node.name,
+    hubWsUrl: opts.hubWsUrl ?? profileCfg?.node.hubWsUrl ?? "ws://127.0.0.1:8787/ws/node",
+    enrollToken,
+    keyDir: profileCfg?.paths.keysDir ?? join(defaultDataDir, "keys"),
+    allowedRoots: profileCfg?.node.allowedRoots,
+    sandbox: opts.sandbox ?? profileCfg?.node.sandbox,
+    acpPermissionPolicy: profileCfg?.node.acpPermissionPolicy,
+    l2CommandPatterns: profileCfg?.node.l2CommandPatterns,
+    mcpServers: profileCfg?.node.mcpServers,
+    providers,
+    desktopCuaPolicy: opts.desktopCuaPolicy ?? profileCfg?.node.desktopCua,
+    desktopCuaHelperPath: opts.desktopCuaHelperPath,
+    profileRootDir: opts.profileRootDir ?? profileCfg?.paths.rootDir,
+    browserBridge: new BrowserBridge({
+      ...(opts.agentBrowserBinary !== undefined ? { binaryPath: opts.agentBrowserBinary } : {}),
+      extraBinDirs: bundledBinDirs,
+      profilesDir: profileCfg?.paths.browserProfilesDir ?? join(defaultDataDir, "browser-profiles"),
+    }),
+  });
+  await agent.start();
+  return {
+    agent,
+    nodeId,
+    profile: profileCfg?.profile ?? "default",
+    providers: agent.listProviders(),
+    agentBrowserPath,
+  };
+}
+
+export interface StartAllInOneRuntimeOptions extends StartHubRuntimeOptions {
+  nodeId?: string;
+  enrollToken?: string;
+  customProviders?: AcpServerLaunchConfig[];
+  lookupExecutable?: (name: string, extraDirs?: string[]) => string | null;
+  extraBinDirs?: string[];
+  agentBrowserBinary?: string;
+  desktopCuaPolicy?: DesktopCuaPolicyInput;
+  desktopCuaHelperPath?: string | null;
+  profileRootDir?: string;
+}
+
+export async function startAllInOneRuntime(opts: StartAllInOneRuntimeOptions = {}) {
+  const hubStarted = await startHubRuntime(opts);
+  try {
+    const nodeStarted = await startNodeRuntime({
+      profile: opts.profile,
+      profilesRoot: opts.profilesRoot,
+      // Always dial loopback-normalized localWsNodeUrl (never 0.0.0.0, which fails on Windows)
+      hubWsUrl: hubStarted.info.localWsNodeUrl,
+      nodeId: opts.nodeId,
+      enrollToken: opts.enrollToken ?? hubStarted.hub.apiToken,
+      customProviders: opts.customProviders,
+      lookupExecutable: opts.lookupExecutable,
+      extraBinDirs: opts.extraBinDirs,
+      agentBrowserBinary: opts.agentBrowserBinary,
+      desktopCuaPolicy: opts.desktopCuaPolicy,
+      desktopCuaHelperPath: opts.desktopCuaHelperPath,
+      profileRootDir: opts.profileRootDir,
+    });
+    return {
+      ...hubStarted,
+      agent: nodeStarted.agent,
+      nodeId: nodeStarted.nodeId,
+      providers: nodeStarted.providers,
+      agentBrowserPath: nodeStarted.agentBrowserPath,
+      stop: async () => {
+        await nodeStarted.agent.stop();
+        await hubStarted.hub.stop();
+      },
+    };
+  } catch (err) {
+    await hubStarted.hub.stop();
+    throw err;
+  }
+}

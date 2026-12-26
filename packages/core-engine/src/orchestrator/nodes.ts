@@ -1,0 +1,530 @@
+import type {
+  ActiveRunReport,
+  NodeCapabilities,
+  Platform,
+} from "@nous/protocol";
+import type { DurableEventBroadcast } from "../event-bus.js";
+import type { OrchestratorContext } from "./context.js";
+import {
+  GuardrailError,
+  type AffectedBatchParent,
+  type BotRecord,
+  type NodeRecord,
+  type NodeTelemetryUpdate,
+  type ReconcileSummary,
+  type SessionRecord,
+  type StaleRunToCancel,
+} from "./types.js";
+
+export interface NodeServiceDeps {
+  advanceOpenBatchesForDisruptedChildInTx(childSessionId: string, reason: string, opts?: { excludeParentIds?: Set<string>; botNameHint?: string }): AffectedBatchParent[];
+  collectDescendantSessionIds(seedIds: string[]): string[];
+  deleteSessionIdsInTx(sessionIds: string[]): void;
+  getBot(botId: string): BotRecord | null;
+  getSession(sessionId: string): SessionRecord | null;
+  mergeAffectedBatchParents(entries: AffectedBatchParent[]): AffectedBatchParent[];
+}
+
+export class NodeService {
+  constructor(
+    private readonly ctx: OrchestratorContext,
+    private readonly deps: NodeServiceDeps,
+  ) {}
+
+  public upsertNode(params: {
+    id: string;
+    name: string;
+    platform: Platform;
+    arch: "x64" | "arm64";
+    publicKey: string;
+    capabilities: NodeCapabilities;
+    allowedRoots?: string[];
+    status?: "online" | "offline" | "draining";
+    cpuLoadPct?: number | null;
+    memoryUsedMb?: number | null;
+    agentVersion?: string | null;
+  }): NodeRecord {
+    const now = Date.now();
+    const status = params.status ?? "online";
+    const allowedRoots = params.allowedRoots ?? [];
+    const cpuLoadPct =
+      typeof params.cpuLoadPct === "number" && Number.isFinite(params.cpuLoadPct)
+        ? Math.max(0, Math.min(100, params.cpuLoadPct))
+        : null;
+    const memoryUsedMb =
+      typeof params.memoryUsedMb === "number" && Number.isFinite(params.memoryUsedMb)
+        ? Math.max(0, params.memoryUsedMb)
+        : null;
+    const agentVersion =
+      typeof params.agentVersion === "string" && params.agentVersion.trim().length > 0
+        ? params.agentVersion.trim().slice(0, 64)
+        : null;
+    this.ctx.coreDb.db
+      .prepare(
+        `INSERT INTO nodes (
+           id, name, platform, arch, public_key, status, capabilities, allowed_roots,
+           last_heartbeat, cpu_load_pct, memory_used_mb, agent_version, offline_dismissed_at, meta_json
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '{}')
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           platform = excluded.platform,
+           arch = excluded.arch,
+           public_key = excluded.public_key,
+           status = excluded.status,
+           capabilities = excluded.capabilities,
+           allowed_roots = excluded.allowed_roots,
+           last_heartbeat = excluded.last_heartbeat,
+           cpu_load_pct = COALESCE(excluded.cpu_load_pct, nodes.cpu_load_pct),
+           memory_used_mb = COALESCE(excluded.memory_used_mb, nodes.memory_used_mb),
+           agent_version = COALESCE(excluded.agent_version, nodes.agent_version),
+           offline_dismissed_at = CASE WHEN excluded.status = 'online' THEN NULL ELSE nodes.offline_dismissed_at END`,
+      )
+      .run(
+        params.id,
+        params.name,
+        params.platform,
+        params.arch,
+        params.publicKey,
+        status,
+        JSON.stringify(params.capabilities),
+        JSON.stringify(allowedRoots),
+        now,
+        cpuLoadPct,
+        memoryUsedMb,
+        agentVersion,
+      );
+    return this.getNode(params.id)!;
+  }
+
+  public getNode(nodeId: string): NodeRecord | null {
+    const row = this.ctx.coreDb.db
+      .prepare(
+        `SELECT id, name, platform, arch, public_key, status, capabilities, allowed_roots,
+                last_heartbeat, cpu_load_pct, memory_used_mb, agent_version, offline_dismissed_at
+         FROM nodes WHERE id = ?`,
+      )
+      .get(nodeId) as
+      | {
+          id: string;
+          name: string;
+          platform: Platform;
+          arch: "x64" | "arm64";
+          public_key: string;
+          status: "online" | "offline" | "draining";
+          capabilities: string;
+          allowed_roots: string;
+          last_heartbeat: number;
+          cpu_load_pct: number | null;
+          memory_used_mb: number | null;
+          agent_version: string | null;
+          offline_dismissed_at: number | null;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      name: row.name,
+      platform: row.platform,
+      arch: row.arch,
+      publicKey: row.public_key,
+      status: row.status,
+      capabilities: JSON.parse(row.capabilities) as NodeCapabilities,
+      allowedRoots: JSON.parse(row.allowed_roots) as string[],
+      lastHeartbeat: row.last_heartbeat,
+      cpuLoadPct: row.cpu_load_pct !== null && row.cpu_load_pct !== undefined ? Number(row.cpu_load_pct) : null,
+      memoryUsedMb:
+        row.memory_used_mb !== null && row.memory_used_mb !== undefined ? Number(row.memory_used_mb) : null,
+      agentVersion: row.agent_version ?? null,
+      offlineDismissedAt:
+        row.offline_dismissed_at !== null && row.offline_dismissed_at !== undefined
+          ? Number(row.offline_dismissed_at)
+          : null,
+    };
+  }
+
+  public listNodes(): NodeRecord[] {
+    const rows = this.ctx.coreDb.db.prepare("SELECT id FROM nodes ORDER BY id").all() as Array<{ id: string }>;
+    return rows.map((r) => this.getNode(r.id)!);
+  }
+
+  /**
+   * Lists non-online nodes that have NOT been dismissed from the Needs You inbox.
+   * Once a dismissed node reconnects online (`status = 'online'`), its dismissal clears automatically
+   * so any future offline transition will surface again.
+   */
+  public listOfflineNodesForInbox(): NodeRecord[] {
+    const rows = this.ctx.coreDb.db
+      .prepare("SELECT id FROM nodes WHERE status != 'online' AND offline_dismissed_at IS NULL ORDER BY id")
+      .all() as Array<{ id: string }>;
+    return rows.map((r) => this.getNode(r.id)!);
+  }
+
+  /**
+   * Dismisses an offline/draining node from the Needs You inbox until it transitions back online
+   * and later goes offline again.
+   */
+  public dismissOfflineNode(nodeId: string, now = Date.now()): { nodeId: string; dismissedAt: number } {
+    const existing = this.getNode(nodeId);
+    if (!existing) {
+      throw new GuardrailError("NODE_NOT_FOUND", `Unknown node: "${nodeId}"`);
+    }
+    if (existing.status === "online") {
+      throw new GuardrailError(
+        "NODE_ONLINE",
+        `Cannot dismiss online node "${nodeId}"; only offline nodes can be dismissed`,
+      );
+    }
+    this.ctx.coreDb.db
+      .prepare("UPDATE nodes SET offline_dismissed_at = ? WHERE id = ?")
+      .run(now, nodeId);
+    return { nodeId: existing.id, dismissedAt: now };
+  }
+
+  public markNodeOffline(nodeId: string): void {
+    this.ctx.coreDb.db
+      .prepare("UPDATE nodes SET status = 'offline' WHERE id = ?")
+      .run(nodeId);
+  }
+
+  public touchNodeHeartbeat(
+    nodeId: string,
+    nowOrTelemetry: number | (NodeTelemetryUpdate & { now?: number }) = Date.now(),
+    telemetryArg?: NodeTelemetryUpdate,
+  ): void {
+    const now =
+      typeof nowOrTelemetry === "number"
+        ? nowOrTelemetry
+        : (nowOrTelemetry?.now ?? Date.now());
+    const telemetry: NodeTelemetryUpdate | undefined =
+      typeof nowOrTelemetry === "number" ? telemetryArg : nowOrTelemetry;
+
+    const cpuLoadPct =
+      typeof telemetry?.cpuLoadPct === "number" && Number.isFinite(telemetry.cpuLoadPct)
+        ? Math.max(0, Math.min(100, telemetry.cpuLoadPct))
+        : null;
+    const memoryUsedMb =
+      typeof telemetry?.memoryUsedMb === "number" && Number.isFinite(telemetry.memoryUsedMb)
+        ? Math.max(0, telemetry.memoryUsedMb)
+        : null;
+    const agentVersion =
+      typeof telemetry?.agentVersion === "string" && telemetry.agentVersion.trim().length > 0
+        ? telemetry.agentVersion.trim().slice(0, 64)
+        : null;
+
+    this.ctx.coreDb.db
+      .prepare(
+        `UPDATE nodes SET
+           status = 'online',
+           last_heartbeat = ?,
+           cpu_load_pct = COALESCE(?, cpu_load_pct),
+           memory_used_mb = COALESCE(?, memory_used_mb),
+           agent_version = COALESCE(?, agent_version),
+           offline_dismissed_at = NULL
+         WHERE id = ?`,
+      )
+      .run(now, cpuLoadPct, memoryUsedMb, agentVersion, nodeId);
+  }
+
+  public recordNodeHeartbeat(
+    nodeId: string,
+    telemetry?: NodeTelemetryUpdate & { now?: number },
+  ): void {
+    this.touchNodeHeartbeat(nodeId, telemetry?.now ?? Date.now(), telemetry);
+  }
+
+  /**
+   * Deletes an obsolete offline node record.
+   * Rejects online nodes with `GuardrailError("NODE_ONLINE", ...)`.
+   * Rejects nodes still referenced by bots, projects, or sessions with `GuardrailError("NODE_IN_USE", ...)`
+   * unless `force: true` is passed to cascade-remove referencing projects/sessions (bots must still be reassigned first).
+   */
+  public deleteNode(
+    nodeId: string,
+    opts?: { force?: boolean },
+  ): {
+    deleted: boolean;
+    deletedSessionIds: string[];
+    deletedProjectIds: string[];
+    affectedBatchParents: AffectedBatchParent[];
+  } {
+    const existing = this.getNode(nodeId);
+    if (!existing) {
+      return { deleted: false, deletedSessionIds: [], deletedProjectIds: [], affectedBatchParents: [] };
+    }
+    if (existing.status === "online") {
+      throw new GuardrailError(
+        "NODE_ONLINE",
+        `Cannot delete online node "${nodeId}"; disconnect or mark it offline first`,
+      );
+    }
+
+    const deletedSessionIds: string[] = [];
+    const deletedProjectIds: string[] = [];
+    const rawAffectedParents: AffectedBatchParent[] = [];
+
+    this.ctx.coreDb.transaction(() => {
+      const botCount = Number(
+        (
+          this.ctx.coreDb.db
+            .prepare("SELECT COUNT(*) AS cnt FROM bots WHERE default_node_id = ?")
+            .get(nodeId) as { cnt: number }
+        ).cnt ?? 0,
+      );
+      const projectRows = this.ctx.coreDb.db
+        .prepare("SELECT id FROM projects WHERE node_id = ?")
+        .all(nodeId) as Array<{ id: string }>;
+      const sessionRows = this.ctx.coreDb.db
+        .prepare("SELECT id FROM sessions WHERE node_id = ?")
+        .all(nodeId) as Array<{ id: string }>;
+
+      if (botCount > 0) {
+        throw new GuardrailError(
+          "NODE_IN_USE",
+          `Cannot delete node "${nodeId}": ${botCount} bot(s) still use it as default_node_id`,
+        );
+      }
+
+      if (!opts?.force && (projectRows.length > 0 || sessionRows.length > 0)) {
+        const parts: string[] = [];
+        if (projectRows.length > 0) parts.push(`${projectRows.length} project(s)`);
+        if (sessionRows.length > 0) parts.push(`${sessionRows.length} session(s)`);
+        throw new GuardrailError(
+          "NODE_IN_USE",
+          `Cannot delete node "${nodeId}": still referenced by ${parts.join(" and ")}`,
+        );
+      }
+
+      if (sessionRows.length > 0) {
+        const toDelete = this.deps.collectDescendantSessionIds(sessionRows.map((r) => r.id));
+        const deletedSet = new Set(toDelete);
+        const botNameBySessionId = new Map<string, string>();
+        for (const sid of toDelete) {
+          const s = this.deps.getSession(sid);
+          const b = s ? this.deps.getBot(s.botId) : null;
+          botNameBySessionId.set(sid, b?.name ?? s?.botId ?? "child-bot");
+        }
+        this.deps.deleteSessionIdsInTx(toDelete);
+        deletedSessionIds.push(...toDelete);
+        for (const sid of toDelete) {
+          rawAffectedParents.push(
+            ...this.deps.advanceOpenBatchesForDisruptedChildInTx(sid, "deleted (node removed)", {
+              excludeParentIds: deletedSet,
+              botNameHint: botNameBySessionId.get(sid),
+            }),
+          );
+        }
+      }
+
+      if (projectRows.length > 0) {
+        for (const pr of projectRows) {
+          deletedProjectIds.push(pr.id);
+        }
+        this.ctx.coreDb.db.prepare("DELETE FROM projects WHERE node_id = ?").run(nodeId);
+      }
+
+      const now = Date.now();
+      this.ctx.coreDb.db
+        .prepare(
+          `UPDATE browser_takeovers
+           SET status = 'superseded',
+               resolved_by = COALESCE(resolved_by, 'system:node_deleted'),
+               resolution_note = COALESCE(resolution_note, 'Node deleted'),
+               updated_at = ?
+           WHERE node_id = ? AND status IN ('waiting_human', 'in_progress')`,
+        )
+        .run(now, nodeId);
+      this.ctx.coreDb.db.prepare("DELETE FROM browser_profiles_meta WHERE node_id = ?").run(nodeId);
+      this.ctx.coreDb.db.prepare("DELETE FROM worktrees WHERE node_id = ?").run(nodeId);
+      this.ctx.coreDb.db.prepare("DELETE FROM nodes WHERE id = ?").run(nodeId);
+    });
+
+    return {
+      deleted: true,
+      deletedSessionIds,
+      deletedProjectIds,
+      affectedBatchParents: this.deps.mergeAffectedBatchParents(rawAffectedParents),
+    };
+  }
+
+  /**
+   * Marks any node row whose `status = 'online'` and `last_heartbeat < now - timeoutMs` as `offline`
+   * (skipping nodes actively confirmed live via `isActiveLive`).
+   */
+  public expireStaleOnlineNodes(
+    timeoutMs: number,
+    now = Date.now(),
+    isActiveLive?: (nodeId: string) => boolean,
+  ): string[] {
+    const cutoff = now - timeoutMs;
+    const staleRows = this.ctx.coreDb.db
+      .prepare("SELECT id FROM nodes WHERE status = 'online' AND last_heartbeat < ?")
+      .all(cutoff) as Array<{ id: string }>;
+    const expired: string[] = [];
+    for (const row of staleRows) {
+      if (isActiveLive?.(row.id)) continue;
+      this.markNodeOffline(row.id);
+      expired.push(row.id);
+    }
+    return expired;
+  }
+
+  /**
+   * "Act only on proof" reconnect reconciliation:
+   * - Runs still reported alive by the reconnecting node are kept attached (NEVER re-dispatched!).
+   * - Runs previously `inflight`/`running` on this node that are ABSENT from `activeRuns` are
+   *   retired (outbox -> 'retired', job/session -> 'interrupted_unknown'), NEVER blindly replayed,
+   *   and advance any parent delegation batches awaiting those disrupted child sessions.
+   * - Active runs reported by the node whose Hub job/session is already cancelled, closed, unknown,
+   *   or behind `session.generation` are returned in `staleRunsToCancel` so Hub can cancel them.
+   */
+  public reconcileNodeRuns(nodeId: string, activeRuns: ActiveRunReport[]): ReconcileSummary {
+    const activeMap = new Map(activeRuns.map((r) => [r.runId, r]));
+    const reattachedRunIds: string[] = [];
+    const retiredRunIds: string[] = [];
+    const staleRunsToCancel: StaleRunToCancel[] = [];
+    const rawAffectedParents: AffectedBatchParent[] = [];
+    const published: DurableEventBroadcast[] = [];
+    const now = Date.now();
+
+    this.ctx.coreDb.transaction(() => {
+      this.ctx.coreDb.db
+        .prepare("UPDATE nodes SET status = 'online', last_heartbeat = ? WHERE id = ?")
+        .run(now, nodeId);
+
+      const inflightJobs = this.ctx.coreDb.db
+        .prepare(
+          `SELECT id, run_id, session_id, generation, state
+           FROM jobs
+           WHERE node_id = ? AND state IN ('running', 'waiting_approval', 'stalled')`,
+        )
+        .all(nodeId) as Array<{
+        id: string;
+        run_id: string;
+        session_id: string;
+        generation: number;
+        state: string;
+      }>;
+
+      for (const job of inflightJobs) {
+        const live = activeMap.get(job.run_id);
+        const sess = this.deps.getSession(job.session_id);
+        if (
+          live &&
+          live.sessionId === job.session_id &&
+          live.generation === job.generation &&
+          sess &&
+          sess.status !== "closed" &&
+          sess.generation === job.generation
+        ) {
+          reattachedRunIds.push(job.run_id);
+          if (job.state === "stalled") {
+            this.ctx.coreDb.db
+              .prepare("UPDATE jobs SET state = 'running', last_activity_at = ? WHERE id = ?")
+              .run(now, job.id);
+          } else {
+            this.ctx.coreDb.db
+              .prepare("UPDATE jobs SET last_activity_at = ? WHERE id = ?")
+              .run(now, job.id);
+          }
+        } else {
+          retiredRunIds.push(job.run_id);
+          this.ctx.coreDb.db
+            .prepare("UPDATE jobs SET state = 'interrupted_unknown', error_text = ?, finished_at = ? WHERE id = ?")
+            .run("Node reconnected without active run; retired without blind replay", now, job.id);
+          this.ctx.coreDb.db
+            .prepare(
+              `UPDATE outbox_effects SET status = 'retired', last_error = ?, updated_at = ?
+               WHERE run_id = ? AND effect_type = 'node.run_turn' AND status IN ('pending', 'inflight')`,
+            )
+            .run("Retired on node reconnect reconciliation", now, job.run_id);
+          this.ctx.coreDb.db
+            .prepare(
+              `UPDATE sessions SET status = 'interrupted_unknown', updated_at = ?
+               WHERE id = ? AND generation = ? AND status IN ('running', 'awaiting_approval')`,
+            )
+            .run(now, job.session_id, job.generation);
+          this.ctx.liveStepUsageBySession.delete(job.session_id);
+
+          const refreshedSess = this.deps.getSession(job.session_id);
+          if (refreshedSess) {
+            published.push(
+              this.ctx.appendEventInTx(
+                job.session_id,
+                refreshedSess.turnCount,
+                job.generation,
+                "job_state",
+                { runId: job.run_id, state: "interrupted_unknown", reason: "node_reconcile_missing" },
+                now,
+              ),
+            );
+          }
+          rawAffectedParents.push(
+            ...this.deps.advanceOpenBatchesForDisruptedChildInTx(
+              job.session_id,
+              "interrupted_unknown (node reconnected without active run)",
+            ),
+          );
+        }
+      }
+
+      // Inspect every active run reported by the node and flag cancelled/closed/unknown/stale runs for cancellation
+      const reattachedSet = new Set(reattachedRunIds);
+      for (const live of activeRuns) {
+        if (reattachedSet.has(live.runId)) continue;
+        const sess = this.deps.getSession(live.sessionId);
+        const job = this.ctx.coreDb.db
+          .prepare("SELECT id, session_id, generation, state FROM jobs WHERE run_id = ?")
+          .get(live.runId) as
+          | { id: string; session_id: string; generation: number; state: string }
+          | undefined;
+
+        const isUnknownSession = !sess;
+        const isClosedSession = sess?.status === "closed";
+        const isStaleSessionGen = Boolean(sess && live.generation < sess.generation);
+        const isUnknownOrMismatchedJob = !job || job.session_id !== live.sessionId;
+        const isTerminalJob = Boolean(
+          job &&
+            (job.state === "cancelled" ||
+              job.state === "failed" ||
+              job.state === "succeeded" ||
+              job.state === "stalled" ||
+              job.state === "interrupted_unknown"),
+        );
+        const isStaleJobGen = Boolean(job && live.generation < job.generation);
+
+        if (
+          isUnknownSession ||
+          isClosedSession ||
+          isStaleSessionGen ||
+          isUnknownOrMismatchedJob ||
+          isTerminalJob ||
+          isStaleJobGen
+        ) {
+          staleRunsToCancel.push({
+            sessionId: live.sessionId,
+            runId: live.runId,
+            generation: Math.max(sess?.generation ?? 0, job?.generation ?? 0, live.generation + 1),
+          });
+        }
+      }
+    });
+
+    for (const evt of published) {
+      this.ctx.eventBus.emitDurable(evt);
+    }
+
+    const affectedBatchParents = this.deps.mergeAffectedBatchParents(rawAffectedParents);
+    return { nodeId, reattachedRunIds, retiredRunIds, staleRunsToCancel, affectedBatchParents };
+  }
+
+  /**
+   * Returns true if at least one registered node currently reports Desktop CUA as available.
+   */
+  public hasClusterDesktopCuaCapability(): boolean {
+    return this.listNodes().some((n) => {
+      const dc = n.capabilities?.desktopCua;
+      return Boolean(dc && dc.available === true && dc.provider !== "none");
+    });
+  }
+}

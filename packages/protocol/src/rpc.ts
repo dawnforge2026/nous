@@ -42,6 +42,12 @@ import {
   ApprovalResolutionSchema,
   PermissionLevelSchema,
 } from "./policy.js";
+import {
+  SessionForkRpcParamsSchema,
+  WorktreeCloneCowParamsSchema,
+  WorktreeCopyCheckpointsParamsSchema,
+} from "./session-fork.js";
+import { PtyStatusSnapshotParamsSchema } from "./terminal-attention.js";
 
 export const WirePrioritySchema = z.enum(["control", "normal", "stream"]);
 export type WirePriority = z.infer<typeof WirePrioritySchema>;
@@ -335,11 +341,14 @@ export const RpcMethodSchemas = {
   "session.run_turn": RunTurnParamsSchema,
   "session.steer": SessionSteerParamsSchema,
   "session.cancel": SessionCancelParamsSchema,
+  "session.fork": SessionForkRpcParamsSchema,
   "session.event": SessionEventPushSchema,
   "policy.approval_request": ApprovalRequestSchema,
   "policy.approval_resolve": ApprovalResolutionSchema,
   "host.exec": HostExecParamsSchema,
   "worktree.create": WorktreeCreateParamsSchema,
+  "worktree.clone_cow": WorktreeCloneCowParamsSchema,
+  "worktree.copy_checkpoints": WorktreeCopyCheckpointsParamsSchema,
   "worktree.remove": WorktreeRemoveParamsSchema,
   "worktree.list": WorktreeListParamsSchema,
   "worktree.status": WorktreeStatusParamsSchema,
@@ -359,6 +368,7 @@ export const RpcMethodSchemas = {
   "pty.detach": PtyDetachParamsSchema,
   "pty.input": PtyInputParamsSchema,
   "pty.resize": PtyResizeParamsSchema,
+  "pty.status_snapshot": PtyStatusSnapshotParamsSchema,
   "browser.acquire": BrowserLeaseRequestSchema,
   "browser.action": BrowserActionParamsSchema,
   "browser.release": BrowserReleaseParamsSchema,

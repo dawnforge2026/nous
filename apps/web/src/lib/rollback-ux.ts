@@ -271,3 +271,66 @@ export function mergeReloadedSessionEvents(
     resetLoadedEarlier: false,
   };
 }
+
+export interface SessionForkPayload {
+  atTurn?: number;
+  title?: string;
+  cloneWorktree?: boolean;
+  newBranch?: string;
+  targetWorktreePath?: string;
+  includeUncommitted?: boolean;
+  provider?: string;
+  model?: string;
+}
+
+/**
+ * Pure guard determining whether a session can be non-destructively forked at `turnIndex`.
+ * Unlike destructive rollback, forking is allowed on closed/historical sessions and any valid
+ * turn `0 <= turnIndex <= session.turnCount`, only blocking while a checkpoint barrier is active.
+ */
+export function canForkSessionAtTurn(opts: {
+  session?: Pick<SessionSummary, "status" | "turnCount"> | null;
+  turnIndex?: number;
+}): boolean {
+  const { session, turnIndex } = opts;
+  if (!session) return false;
+  if (session.status === "checkpointing") return false;
+  if (turnIndex === undefined) return true;
+  return Number.isInteger(turnIndex) && turnIndex >= 0 && turnIndex <= session.turnCount;
+}
+
+/**
+ * Builds a clean, normalized `POST /api/v1/sessions/:id/fork` request payload.
+ */
+export function buildForkRequest(opts: {
+  atTurn?: number;
+  title?: string;
+  cloneWorktree?: boolean;
+  newBranch?: string;
+  targetWorktreePath?: string;
+  includeUncommitted?: boolean;
+  provider?: string;
+  model?: string;
+} = {}): SessionForkPayload {
+  const payload: SessionForkPayload = {};
+  if (typeof opts.atTurn === "number" && Number.isInteger(opts.atTurn) && opts.atTurn >= 0) {
+    payload.atTurn = opts.atTurn;
+  }
+  const title = opts.title?.trim();
+  if (title) payload.title = title;
+  if (opts.cloneWorktree === true) {
+    payload.cloneWorktree = true;
+    const branch = opts.newBranch?.trim();
+    if (branch) payload.newBranch = branch;
+    const targetPath = opts.targetWorktreePath?.trim();
+    if (targetPath) payload.targetWorktreePath = targetPath;
+    if (opts.includeUncommitted !== undefined) {
+      payload.includeUncommitted = opts.includeUncommitted;
+    }
+  }
+  const provider = opts.provider?.trim();
+  if (provider) payload.provider = provider;
+  const model = opts.model?.trim();
+  if (model) payload.model = model;
+  return payload;
+}

@@ -2,10 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
 import { toast } from "sonner";
+import { useImeCompositionGuard } from "../lib/ime.js";
 import {
   AlertTriangle,
   Archive,
   ArchiveRestore,
+  ArrowDown,
+  ArrowUp,
   BookOpen,
   Check,
   Clock,
@@ -26,11 +29,13 @@ import {
   RotateCcw,
   Save,
   Settings,
+  ShieldAlert,
   Sparkles,
   Trash2,
   X,
 } from "lucide-react";
 import {
+  fetchProviderHealth,
   formatByteSize,
   formatCompactNumber,
   formatNodeDisplay,
@@ -38,6 +43,7 @@ import {
   formatRelativeTime,
   getSessionDisplayTitle,
   hubFetch,
+  resetProviderCircuit,
   DEFAULT_MCP_TOOL_GROUPS,
   MCP_TOOL_GROUP_META,
   MCP_TOOL_GROUP_PRESETS,
@@ -46,12 +52,15 @@ import {
   utf8ByteLength,
   type BotSummary,
   type CronJobRecord,
+  type FailoverPolicy,
+  type FallbackProviderTarget,
   type KnowledgeTreeResponse,
   type McpToolGroup,
   type NodeSummary,
   type PermissionCapability,
   type ProjectSummary,
   type ProviderCatalogEntry,
+  type ProviderHealthEntry,
   type SessionSummary,
 } from "../lib/api.js";
 import { copyTextToClipboard, macDragRegionProps } from "../lib/platform.js";
@@ -352,6 +361,8 @@ export function BotHubView({
   const [skillDropdownOpen, setSkillDropdownOpen] = useState(false);
   const [packInputDraft, setPackInputDraft] = useState("");
   const [packDropdownOpen, setPackDropdownOpen] = useState(false);
+  const skillIme = useImeCompositionGuard();
+  const packIme = useImeCompositionGuard();
   const [hoveredPack, setHoveredPack] = useState<string | null>(null);
   const [maxDelegationDepth, setMaxDelegationDepth] = useState(String(bot.maxDelegationDepth ?? 3));
   const [tokenBudgetPerRoot, setTokenBudgetPerRoot] = useState(
@@ -361,6 +372,27 @@ export function BotHubView({
   );
   const [savingSettings, setSavingSettings] = useState(false);
   const [deletingBot, setDeletingBot] = useState(false);
+
+  // Provider Auto-Failover & Circuit Health state (v0.9.0 Wave 2A)
+  const [failoverEnabled, setFailoverEnabled] = useState(Boolean(bot.failoverPolicy?.enabled));
+  const [failoverMaxAttempts, setFailoverMaxAttempts] = useState(
+    String(bot.failoverPolicy?.maxFailoversPerTurn ?? 2),
+  );
+  const [failoverFailureThreshold, setFailoverFailureThreshold] = useState(
+    String(bot.failoverPolicy?.failureThreshold ?? 3),
+  );
+  const [failoverCooldownSec, setFailoverCooldownSec] = useState(
+    String(Math.round((bot.failoverPolicy?.cooldownMs ?? 60_000) / 1000)),
+  );
+  const [fallbackProvidersList, setFallbackProvidersList] = useState<FallbackProviderTarget[]>(() =>
+    (bot.fallbackProviders ?? []).map((t) => ({ ...t })),
+  );
+  const [newFallbackProvider, setNewFallbackProvider] = useState("");
+  const [newFallbackModel, setNewFallbackModel] = useState("");
+  const [newFallbackEffort, setNewFallbackEffort] = useState<"" | "low" | "medium" | "high" | "xhigh">("");
+  const [providerHealthEntries, setProviderHealthEntries] = useState<ProviderHealthEntry[]>([]);
+  const [loadingProviderHealth, setLoadingProviderHealth] = useState(false);
+  const [resettingCircuitKey, setResettingCircuitKey] = useState<string | null>(null);
 
   // Unified Create / Edit Cron modal state (P1-10)
   const [cronModalOpen, setCronModalOpen] = useState(false);
@@ -398,6 +430,16 @@ export function BotHubView({
         ? String(targetBot.tokenBudgetPerRoot)
         : String(DEFAULT_TOKEN_BUDGET_PER_ROOT),
     );
+    setFailoverEnabled(Boolean(targetBot.failoverPolicy?.enabled));
+    setFailoverMaxAttempts(String(targetBot.failoverPolicy?.maxFailoversPerTurn ?? 2));
+    setFailoverFailureThreshold(String(targetBot.failoverPolicy?.failureThreshold ?? 3));
+    setFailoverCooldownSec(
+      String(Math.round((targetBot.failoverPolicy?.cooldownMs ?? 60_000) / 1000)),
+    );
+    setFallbackProvidersList((targetBot.fallbackProviders ?? []).map((t) => ({ ...t })));
+    setNewFallbackProvider("");
+    setNewFallbackModel("");
+    setNewFallbackEffort("");
   }, []);
 
   // Keep current subTab when switching between Bots (P1-09); only sync when initialTab prop changes
@@ -417,6 +459,26 @@ export function BotHubView({
       cancelled = true;
     };
   }, [hubUrl]);
+
+  const loadProviderHealth = useCallback(async () => {
+    setLoadingProviderHealth(true);
+    try {
+      const res = await fetchProviderHealth(hubUrl, {
+        nodeId: defaultNodeId || bot.defaultNodeId,
+      });
+      setProviderHealthEntries(res.providers ?? []);
+    } catch {
+      // ignore transient health fetch error
+    } finally {
+      setLoadingProviderHealth(false);
+    }
+  }, [hubUrl, defaultNodeId, bot.defaultNodeId]);
+
+  useEffect(() => {
+    if (subTab === "settings") {
+      void loadProviderHealth();
+    }
+  }, [subTab, loadProviderHealth]);
 
   // Fetch available skills from knowledge tree & compiled context for Config multi-select pickers
   useEffect(() => {
@@ -503,6 +565,31 @@ export function BotHubView({
         ? baseBudget !== DEFAULT_TOKEN_BUDGET_PER_ROOT
         : curBudgetParsed !== baseBudget;
 
+    const baseFailoverEnabled = Boolean(bot.failoverPolicy?.enabled);
+    const baseFailoverMax = bot.failoverPolicy?.maxFailoversPerTurn ?? 2;
+    const baseFailoverThreshold = bot.failoverPolicy?.failureThreshold ?? 3;
+    const baseFailoverCooldownSec = Math.round((bot.failoverPolicy?.cooldownMs ?? 60_000) / 1000);
+    const baseFallbacksSig = JSON.stringify(
+      (bot.fallbackProviders ?? []).map((t) => ({
+        provider: t.provider,
+        model: t.model,
+        effort: t.effort ?? null,
+      })),
+    );
+    const curFallbacksSig = JSON.stringify(
+      fallbackProvidersList.map((t) => ({
+        provider: t.provider,
+        model: t.model,
+        effort: t.effort ?? null,
+      })),
+    );
+    const failoverChanged =
+      failoverEnabled !== baseFailoverEnabled ||
+      Number(failoverMaxAttempts) !== baseFailoverMax ||
+      Number(failoverFailureThreshold) !== baseFailoverThreshold ||
+      Number(failoverCooldownSec) !== baseFailoverCooldownSec ||
+      curFallbacksSig !== baseFallbacksSig;
+
     return (
       (name.trim() || baseName) !== baseName ||
       description.trim() !== baseDesc ||
@@ -518,7 +605,8 @@ export function BotHubView({
       !stringListsEqual(skillPacksList, basePacks) ||
       !stringListsEqual(curToolGroups, baseToolGroups) ||
       curDepth !== baseDepth ||
-      budgetChanged
+      budgetChanged ||
+      failoverChanged
     );
   }, [
     bot,
@@ -537,6 +625,11 @@ export function BotHubView({
     toolGroupsList,
     maxDelegationDepth,
     tokenBudgetPerRoot,
+    failoverEnabled,
+    failoverMaxAttempts,
+    failoverFailureThreshold,
+    failoverCooldownSec,
+    fallbackProvidersList,
   ]);
 
   configDirtyRef.current = isConfigDirty;
@@ -954,6 +1047,26 @@ export function BotHubView({
         a < b ? -1 : a > b ? 1 : 0,
       );
       const parsedDepth = parseMaxDelegationDepth(maxDelegationDepth, 3);
+      const parsedMaxFailovers = Math.max(0, Math.min(4, Math.trunc(Number(failoverMaxAttempts) || 0)));
+      const parsedThreshold = Math.max(1, Math.min(10, Math.trunc(Number(failoverFailureThreshold) || 3)));
+      const parsedCooldownMs = Math.max(
+        5_000,
+        Math.min(3_600_000, Math.trunc((Number(failoverCooldownSec) || 60) * 1000)),
+      );
+      const normalizedFallbacks: FallbackProviderTarget[] = fallbackProvidersList
+        .filter((f) => f.provider.trim() && f.model.trim())
+        .map((f, idx) => ({
+          provider: f.provider.trim(),
+          model: f.model.trim(),
+          ...(f.effort ? { effort: f.effort } : {}),
+          priority: idx + 1,
+        }));
+      const nextFailoverPolicy: Partial<FailoverPolicy> = {
+        enabled: failoverEnabled,
+        maxFailoversPerTurn: parsedMaxFailovers,
+        failureThreshold: parsedThreshold,
+        cooldownMs: parsedCooldownMs,
+      };
 
       await hubFetch(hubUrl, `/api/v1/bots/${encodeURIComponent(bot.id)}`, {
         method: "PATCH",
@@ -973,6 +1086,8 @@ export function BotHubView({
           toolGroups: normalizedToolGroups.length > 0 ? normalizedToolGroups : null,
           maxDelegationDepth: parsedDepth,
           ...(parsedBudget !== undefined ? { tokenBudgetPerRoot: parsedBudget } : {}),
+          fallbackProviders: normalizedFallbacks.length > 0 ? normalizedFallbacks : null,
+          failoverPolicy: nextFailoverPolicy,
         }),
       });
       toast.success(`已更新 ${name.trim() || bot.name} 的配置`);
@@ -2125,7 +2240,9 @@ export function BotHubView({
                           setSkillInputDraft(e.target.value);
                           setSkillDropdownOpen(true);
                         }}
+                        {...skillIme.compositionProps}
                         onKeyDown={(e) => {
+                          if (skillIme.isImeEnterOrComposing(e)) return;
                           if (e.key === "Enter") {
                             e.preventDefault();
                             addEnabledSkill(skillInputDraft);
@@ -2330,7 +2447,9 @@ export function BotHubView({
                           setPackInputDraft(e.target.value);
                           setPackDropdownOpen(true);
                         }}
+                        {...packIme.compositionProps}
                         onKeyDown={(e) => {
+                          if (packIme.isImeEnterOrComposing(e)) return;
                           if (e.key === "Enter") {
                             e.preventDefault();
                             addSkillPack(packInputDraft);
@@ -2501,6 +2620,346 @@ export function BotHubView({
                     </button>
                   );
                 })}
+              </div>
+            </section>
+
+            {/* Card 6: Provider Auto-Failover & Live Circuit Health (v0.9.0 Wave 2A) */}
+            <section
+              data-testid="bot-failover-section"
+              style={{
+                border: "1px solid var(--border-hairline)",
+                borderRadius: "var(--radius-md)",
+                padding: 16,
+                background: "var(--bg-surface)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 12,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <div>
+                  <div style={{ fontSize: 13.5, fontWeight: 650, display: "flex", alignItems: "center", gap: 6 }}>
+                    <ShieldAlert size={14} color="var(--accent-primary)" />
+                    <span>Provider 自动容灾与熔断健康 (Auto-Failover)</span>
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
+                    Zero-Mutation 安全闸门：仅当本轮 mutatingToolCalls === 0 时自动同轮重试；若已执行写/变更操作则切换至备用 Provider 供下轮接续（绝不重复执行副作用）。
+                  </div>
+                </div>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    data-testid="failover-enabled-toggle"
+                    checked={failoverEnabled}
+                    onChange={(e) => setFailoverEnabled(e.target.checked)}
+                  />
+                  <span>{failoverEnabled ? "已启用容灾" : "已关闭"}</span>
+                </label>
+              </div>
+
+              {/* Failover policy numeric parameters */}
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10 }}>
+                <div>
+                  <label style={{ display: "block", fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                    单轮最大重试次数 (0-4)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={4}
+                    className="ui-input mono"
+                    value={failoverMaxAttempts}
+                    onChange={(e) => setFailoverMaxAttempts(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: "block", fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                    熔断失败阈值 (1-10)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10}
+                    className="ui-input mono"
+                    value={failoverFailureThreshold}
+                    onChange={(e) => setFailoverFailureThreshold(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: "block", fontSize: 11.5, fontWeight: 600, marginBottom: 4 }}>
+                    熔断冷却时间 (秒, 5-3600)
+                  </label>
+                  <input
+                    type="number"
+                    min={5}
+                    max={3600}
+                    className="ui-input mono"
+                    value={failoverCooldownSec}
+                    onChange={(e) => setFailoverCooldownSec(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              {/* Ordered Fallback Providers list */}
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ fontSize: 12, fontWeight: 600 }}>有序备用 Provider 链 (fallbackProviders)</div>
+                {fallbackProvidersList.length === 0 ? (
+                  <div
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: "var(--radius-sm)",
+                      border: "1px dashed var(--border-hairline)",
+                      fontSize: 12,
+                      color: "var(--text-muted)",
+                    }}
+                  >
+                    尚未配置备用 Provider（遇 429 / 配额耗尽 / 5xx 时可按序切换）
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {fallbackProvidersList.map((entry, idx) => (
+                      <div
+                        key={`${entry.provider}:${entry.model}:${idx}`}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          padding: "6px 10px",
+                          borderRadius: "var(--radius-sm)",
+                          border: "1px solid var(--border-hairline)",
+                          background: "var(--bg-subtle)",
+                          fontSize: 12,
+                        }}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" }}>
+                          <span className="ui-badge mono">#{idx + 1}</span>
+                          <span className="mono" style={{ fontWeight: 600 }}>{entry.provider}</span>
+                          <span style={{ color: "var(--text-muted)" }}>/</span>
+                          <span className="mono">{entry.model}</span>
+                          {entry.effort && <span className="ui-badge mono">{entry.effort}</span>}
+                        </span>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn-ghost ui-btn-xs"
+                            disabled={idx === 0}
+                            title="上移优先级"
+                            onClick={() =>
+                              setFallbackProvidersList((prev) => {
+                                if (idx === 0) return prev;
+                                const next = [...prev];
+                                const cur = next[idx]!;
+                                next[idx] = next[idx - 1]!;
+                                next[idx - 1] = cur;
+                                return next;
+                              })
+                            }
+                          >
+                            <ArrowUp size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn-ghost ui-btn-xs"
+                            disabled={idx === fallbackProvidersList.length - 1}
+                            title="下移优先级"
+                            onClick={() =>
+                              setFallbackProvidersList((prev) => {
+                                if (idx >= prev.length - 1) return prev;
+                                const next = [...prev];
+                                const cur = next[idx]!;
+                                next[idx] = next[idx + 1]!;
+                                next[idx + 1] = cur;
+                                return next;
+                              })
+                            }
+                          >
+                            <ArrowDown size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn-ghost ui-btn-xs"
+                            title="移除备用 Provider"
+                            onClick={() =>
+                              setFallbackProvidersList((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                          >
+                            <X size={12} />
+                          </button>
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Add new fallback provider row */}
+                <div style={{ display: "grid", gridTemplateColumns: "minmax(140px, 1fr) minmax(160px, 1.2fr) 100px auto", gap: 6 }}>
+                  <select
+                    className="ui-select mono"
+                    value={newFallbackProvider}
+                    onChange={(e) => {
+                      const prov = e.target.value;
+                      setNewFallbackProvider(prov);
+                      const cat = providerCatalog.find((p) => p.id === prov);
+                      if (cat?.defaultModel && !newFallbackModel) {
+                        setNewFallbackModel(cat.defaultModel);
+                      }
+                    }}
+                  >
+                    <option value="">选择备用 Provider...</option>
+                    {providerOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label} ({opt.id})
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    className="ui-input mono"
+                    placeholder="备用模型 ID (如 claude-sonnet-4-6)"
+                    value={newFallbackModel}
+                    onChange={(e) => setNewFallbackModel(e.target.value)}
+                  />
+                  <select
+                    className="ui-select mono"
+                    value={newFallbackEffort}
+                    onChange={(e) =>
+                      setNewFallbackEffort(e.target.value as "" | "low" | "medium" | "high" | "xhigh")
+                    }
+                  >
+                    <option value="">继承 effort</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="xhigh">xhigh</option>
+                  </select>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-xs"
+                    style={{ height: 32, padding: "0 10px" }}
+                    disabled={!newFallbackProvider.trim() || !newFallbackModel.trim()}
+                    onClick={() => {
+                      const prov = newFallbackProvider.trim();
+                      const mod = newFallbackModel.trim();
+                      if (!prov || !mod) return;
+                      if (
+                        fallbackProvidersList.some(
+                          (item) => item.provider === prov && item.model === mod,
+                        )
+                      ) {
+                        toast.warning("该备用 Provider/Model 已存在");
+                        return;
+                      }
+                      setFallbackProvidersList((prev) => [
+                        ...prev,
+                        {
+                          provider: prov,
+                          model: mod,
+                          ...(newFallbackEffort ? { effort: newFallbackEffort } : {}),
+                        },
+                      ]);
+                      setNewFallbackProvider("");
+                      setNewFallbackModel("");
+                      setNewFallbackEffort("");
+                    }}
+                  >
+                    <Plus size={12} />
+                    <span>添加</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Live Circuit Breaker Health Pills */}
+              <div
+                style={{
+                  borderTop: "1px solid var(--border-hairline)",
+                  paddingTop: 10,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <span style={{ fontSize: 12, fontWeight: 600 }}>实时熔断器状态 (Circuit Health)</span>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    disabled={loadingProviderHealth}
+                    onClick={() => void loadProviderHealth()}
+                  >
+                    <RefreshCw size={11} className={loadingProviderHealth ? "animate-spin" : ""} />
+                    <span>刷新</span>
+                  </button>
+                </div>
+                {providerHealthEntries.length === 0 ? (
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    当前节点暂无熔断或失败记录，所有 Provider 处于健康状态 (closed)。
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {providerHealthEntries.map((entry) => {
+                      const key = `${entry.nodeId}:${entry.provider}:${entry.model}`;
+                      const badgeClass =
+                        entry.state === "open"
+                          ? "ui-badge-danger"
+                          : entry.state === "half_open"
+                            ? "ui-badge-warn"
+                            : "ui-badge-ok";
+                      return (
+                        <div
+                          key={key}
+                          data-testid={`circuit-pill-${entry.provider}`}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6,
+                            padding: "4px 8px",
+                            borderRadius: 999,
+                            border: "1px solid var(--border-hairline)",
+                            background: "var(--bg-subtle)",
+                            fontSize: 11.5,
+                          }}
+                        >
+                          <span className="mono" style={{ fontWeight: 600 }}>
+                            {entry.provider}/{entry.model}
+                          </span>
+                          <span className={`ui-badge ${badgeClass} mono`}>{entry.state}</span>
+                          {entry.lastErrorClass && entry.state !== "closed" && (
+                            <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                              {entry.lastErrorClass} ({entry.consecutiveFailures}/{entry.failureThreshold})
+                            </span>
+                          )}
+                          {entry.state !== "closed" && (
+                            <button
+                              type="button"
+                              className="ui-btn ui-btn-ghost ui-btn-xs"
+                              style={{ height: 20, padding: "0 6px", fontSize: 10.5 }}
+                              disabled={resettingCircuitKey === key}
+                              onClick={async () => {
+                                setResettingCircuitKey(key);
+                                try {
+                                  await resetProviderCircuit(hubUrl, {
+                                    nodeId: entry.nodeId,
+                                    provider: entry.provider,
+                                    model: entry.model,
+                                  });
+                                  toast.success(`已重置 ${entry.provider}/${entry.model} 熔断器`);
+                                  await loadProviderHealth();
+                                } catch (err) {
+                                  toast.error(err instanceof Error ? err.message : "重置熔断器失败");
+                                } finally {
+                                  setResettingCircuitKey(null);
+                                }
+                              }}
+                            >
+                              <RotateCcw size={10} />
+                              <span>重置</span>
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </section>
 

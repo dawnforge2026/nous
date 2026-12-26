@@ -1,0 +1,573 @@
+import type {
+  AcpPermissionPolicy,
+  BrowserSsoStatus,
+  BrowserTakeoverOrigin,
+  BrowserTakeoverRecord,
+  BrowserTakeoverStatus,
+  DecisionOptionInput,
+  DecisionRequestRecord,
+  DecisionStatus,
+  DelegationWakePolicy,
+  EffortLevel,
+  FailoverPolicy,
+  FallbackProviderTarget,
+  HookEventName,
+  HookKind,
+  HookRunOutcome,
+  HubHookRunRecord,
+  McpServerConfig,
+  McpToolGroup,
+  NodeCapabilities,
+  ObservatoryRange,
+  OutboxLane,
+  PermissionLevel,
+  Platform,
+  RelayPeerStatus,
+  SessionContextMode,
+  SessionEdgeKind,
+  SessionForkStrategy,
+  SessionPlanSnapshot,
+  SessionStatus,
+  TerminalAttentionRecord,
+  TerminalAttentionStatus,
+  WorkstreamRecord,
+} from "@nous/protocol";
+import type { ContinuityBriefGenerator } from "../continuity.js";
+
+/**
+ * Default reconnect revival window for dead-lettered control-lane effects (`policy.approval_resolve`,
+ * `node.cancel`): strictly covers NodeAgent's 310_000ms approval wait timeout.
+ */
+export const DEFAULT_CONTROL_REVIVAL_WINDOW_MS = 315_000;
+
+export interface ListSessionEventsOptions {
+  limit?: number;
+  afterSeq?: number;
+  beforeSeq?: number;
+  tail?: number;
+  includeSuperseded?: boolean;
+}
+
+export interface ObservatoryQueryOptions {
+  range?: ObservatoryRange;
+  rangeHours?: number;
+  botId?: string;
+  now?: number;
+}
+
+export interface LiveStepUsage {
+  sessionId: string;
+  rootSessionId?: string;
+  runId?: string;
+  generation?: number;
+  inputTokens: number;
+  cachedTokens: number;
+  uncachedInputTokens: number;
+  outputTokens: number;
+  currentContextTokens: number;
+  peakContextTokens?: number;
+  turnIndex?: number;
+  stepIndex?: number;
+  updatedAt?: number;
+}
+
+export const LONG_CONTEXT_WINDOW_THRESHOLD_TOKENS = 500_000;
+
+export const DEFAULT_STANDARD_ROLLOVER_SOFT_WARN_STEPS = 180;
+
+export const DEFAULT_STANDARD_ROLLOVER_HARD_STEPS = 250;
+
+export const DEFAULT_LONG_CONTEXT_ROLLOVER_SOFT_WARN_STEPS = 450;
+
+export const DEFAULT_LONG_CONTEXT_ROLLOVER_HARD_STEPS = 600;
+
+export interface RolloverStepLimits {
+  standardSoftWarnSteps?: number;
+  standardHardRolloverSteps?: number;
+  longContextSoftWarnSteps?: number;
+  longContextHardRolloverSteps?: number;
+  longContextWindowThresholdTokens?: number;
+}
+
+export interface CoreOrchestratorOptions {
+  generateContinuityBrief?: ContinuityBriefGenerator;
+  continuityBriefTimeoutMs?: number;
+  continuityBriefMaxChars?: number;
+  rolloverStepLimits?: RolloverStepLimits;
+  redactSecrets?: (text: string) => string;
+}
+
+export interface SubmitTurnParams {
+  callerId: string;
+  requestId: string;
+  sessionId: string;
+  userPrompt: string;
+  cwd?: string;
+  systemPrompt?: string;
+  systemContextUpdate?: string;
+  allowNewRootOnBudgetExceeded?: boolean;
+  precomputedContinuityBrief?: string;
+  parentJobId?: string;
+  cronJobId?: string;
+  artifacts?: unknown[];
+  permissionLevel?: PermissionLevel;
+  acpPermissionPolicy?: AcpPermissionPolicy;
+  mcpServers?: McpServerConfig[];
+  useSandbox?: boolean;
+  eventKind?: "user_msg" | "child_report";
+  eventMeta?: Record<string, unknown>;
+}
+
+export interface SubmitTurnResult {
+  deduplicated: boolean;
+  sessionId: string;
+  rolledOverFrom?: string;
+  rolloverReason?: string;
+  continuityBrief?: string;
+  newRootSessionId?: string;
+  handoffInjected?: boolean;
+  runId: string;
+  jobId: string;
+  turnIndex: number;
+  generation: number;
+}
+
+export interface NodeTelemetryUpdate {
+  cpuLoadPct?: number | null;
+  memoryUsedMb?: number | null;
+  agentVersion?: string | null;
+}
+
+export interface SessionSearchHit {
+  sessionId: string;
+  botId: string;
+  sessionTitle: string | null;
+  turnIndex: number;
+  role: string;
+  snippet: string;
+  content: string;
+}
+
+export interface PendingApprovalSummary {
+  approvalId: string;
+  sessionId: string;
+  botId: string;
+  nodeId: string;
+  sessionTitle: string | null;
+  toolName: string;
+  summary: string;
+  commandPreview?: string;
+  matchedRule?: string;
+  matchedSnippet?: string;
+  level: string;
+  source?: string;
+  rawInput?: unknown;
+  createdAt: number;
+}
+
+export interface FailedJobSummary {
+  jobId: string;
+  runId: string;
+  sessionId: string;
+  botId: string;
+  nodeId: string;
+  cronJobId?: string | null;
+  sessionTitle: string | null;
+  errorText: string | null;
+  dismissedAt: number | null;
+  finishedAt: number | null;
+  createdAt: number;
+}
+
+export interface JobRecord {
+  id: string;
+  runId: string;
+  sessionId: string;
+  parentJobId: string | null;
+  cronJobId: string | null;
+  nodeId: string;
+  generation: number;
+  permissionLevel: PermissionLevel;
+  state: string;
+  errorText: string | null;
+  dismissedAt: number | null;
+  createdAt: number;
+  finishedAt: number | null;
+}
+
+export interface JobsAutoDismissedNotification {
+  sessionId: string;
+  runId?: string | null;
+  cronJobId: string | null;
+  dismissedCount: number;
+  timestamp: number;
+}
+
+export interface ChannelBindingRecord {
+  channelId: string;
+  externalKey: string;
+  sessionId: string;
+  meta: Record<string, unknown>;
+  updatedAt: number;
+}
+
+export interface PendingChildReport {
+  id: string;
+  parentSessionId: string;
+  childSessionId: string;
+  botName: string;
+  status: string;
+  summaryText: string;
+  batchId?: string | null;
+  createdAt: number;
+}
+
+export interface DelegationBatchRecord {
+  id: string;
+  parentSessionId: string;
+  workstreamId: string | null;
+  wakePolicy: DelegationWakePolicy;
+  expectedSessions: string[];
+  completedSessions: string[];
+  status: "open" | "flushed" | "cancelled";
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type WorkstreamSummaryRecord = WorkstreamRecord & {
+  activeSessionCount: number;
+  totalSessionCount: number;
+  activeWorktreeCount: number;
+  docCount: number;
+};
+
+export interface NodeRecord {
+  id: string;
+  name: string;
+  platform: Platform;
+  arch: "x64" | "arm64";
+  publicKey: string;
+  status: "online" | "offline" | "draining";
+  capabilities: NodeCapabilities;
+  allowedRoots: string[];
+  lastHeartbeat: number;
+  cpuLoadPct?: number | null;
+  memoryUsedMb?: number | null;
+  agentVersion?: string | null;
+  offlineDismissedAt?: number | null;
+}
+
+export interface BotRecord {
+  id: string;
+  name: string;
+  slug: string;
+  description?: string;
+  defaultProjectId?: string | null;
+  defaultNodeId: string;
+  defaultProvider: string;
+  defaultModel: string;
+  defaultEffort: EffortLevel;
+  permissionPolicy: PermissionLevel;
+  acpPermissionPolicy?: AcpPermissionPolicy;
+  maxDelegationDepth: number;
+  tokenBudgetPerRoot: number;
+  homeDir: string;
+  enabledSkills: string[];
+  skillPacks: string[];
+  mcpServers: McpServerConfig[];
+  toolGroups?: McpToolGroup[];
+  fallbackProviders?: FallbackProviderTarget[];
+  failoverPolicy?: FailoverPolicy;
+  updatedAt: number;
+}
+
+export interface SessionRecord {
+  id: string;
+  botId: string;
+  nodeId: string;
+  parentSessionId: string | null;
+  rootSessionId: string;
+  edgeKind: SessionEdgeKind;
+  logicalLaneId: string;
+  delegationDepth: number;
+  entityKey: string | null;
+  title: string | null;
+  source: string | null;
+  projectId: string | null;
+  workstreamId: string | null;
+  stageTag: string | null;
+  contextMode: SessionContextMode;
+  worktreeId: string | null;
+  worktreePath: string | null;
+  branchName: string | null;
+  provider: string;
+  model: string;
+  effort: EffortLevel;
+  contextWindowTokens: number;
+  lastTurnInputTokens: number;
+  lastTurnContextTokens: number | null;
+  peakContextTokens: number;
+  nativeSessionRef: string | null;
+  generation: number;
+  status: SessionStatus;
+  turnCount: number;
+  stepCount: number;
+  totalInputTokens: number;
+  totalCachedTokens: number;
+  totalOutputTokens: number;
+  continuityBrief: string | null;
+  rolledOverTo: string | null;
+  forkedFromSessionId: string | null;
+  forkedAtTurn: number | null;
+  latestPlan: SessionPlanSnapshot | null;
+  effectiveToolGroups: McpToolGroup[] | null;
+  archived: boolean;
+  pinned: boolean;
+  firstUserPreview: string | null;
+  lastMessagePreview: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface OutboxEffectRow {
+  id: string;
+  lane: OutboxLane;
+  sessionId: string;
+  runId: string | null;
+  generation: number;
+  effectType: string;
+  target: string;
+  payload: unknown;
+  status: "pending" | "inflight" | "done" | "retired" | "dead";
+  attempts: number;
+  nextRetryAt: number;
+  lastError: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AffectedBatchParent {
+  parentSessionId: string;
+  batchId: string;
+  shouldWakeParent: boolean;
+}
+
+export interface StaleRunToCancel {
+  sessionId: string;
+  runId: string;
+  generation: number;
+}
+
+export interface ReconcileSummary {
+  nodeId: string;
+  reattachedRunIds: string[];
+  retiredRunIds: string[];
+  staleRunsToCancel: StaleRunToCancel[];
+  affectedBatchParents: AffectedBatchParent[];
+}
+
+export interface RolloverAssessment {
+  level: "ok" | "soft_warn" | "hard_rollover";
+  windowRatio: number;
+  stepCount: number;
+  reason?: string;
+}
+
+export const DEFAULT_BROWSER_TAKEOVER_TTL_MS = 24 * 60 * 60_000;
+
+export const MAX_PENDING_WAKEUPS_PER_SESSION = 20;
+
+export interface CreateDecisionRequestParams {
+  id?: string;
+  sessionId: string;
+  botId?: string;
+  title: string;
+  contextMd?: string;
+  question: string;
+  options: DecisionOptionInput[];
+  multiSelect?: boolean;
+  allowCustomText?: boolean;
+  turnIndex?: number;
+}
+
+export interface AnswerDecisionParams {
+  selectedOptionIds?: string[];
+  customText?: string;
+  answeredBy?: string;
+}
+
+export interface AnswerDecisionResult {
+  decision: DecisionRequestRecord;
+  shouldResume: boolean;
+  supersededReason?: string;
+}
+
+export interface DismissDecisionParams {
+  dismissedBy?: string;
+  reason?: string;
+}
+
+export interface DecisionListFilter {
+  status?: DecisionStatus | "all";
+  sessionId?: string;
+  botId?: string;
+  limit?: number;
+}
+
+export interface CreateBrowserTakeoverParams {
+  id?: string;
+  sessionId: string;
+  botId?: string;
+  nodeId: string;
+  profileId: string;
+  leaseId?: string;
+  tabLabel?: string;
+  origin: BrowserTakeoverOrigin;
+  reason: string;
+  hintUrl?: string;
+  checkUrl?: string;
+  loginUrlPattern?: string;
+  screenshotArtifactId?: string;
+  turnIndex?: number;
+  expiresInMs?: number;
+}
+
+export interface ResolveBrowserTakeoverParams {
+  status: "completed" | "cancelled";
+  resolvedBy: string;
+  resolutionNote?: string;
+  resolvedUrl?: string;
+  ssoStatus?: BrowserSsoStatus;
+}
+
+export interface ResolveBrowserTakeoverResult {
+  takeover: BrowserTakeoverRecord;
+  shouldResume: boolean;
+  supersededReason?: string;
+}
+
+export interface PendingBrowserTakeoverFilter {
+  sessionId?: string;
+  nodeId?: string;
+  profileId?: string;
+}
+
+export interface BrowserTakeoverListFilter {
+  status?: "open" | BrowserTakeoverStatus | "all";
+  sessionId?: string;
+  nodeId?: string;
+  profileId?: string;
+  limit?: number;
+}
+
+export interface ForkSessionParams {
+  sourceSessionId: string;
+  id?: string;
+  atTurn?: number;
+  title?: string;
+  provider?: string;
+  model?: string;
+  effort?: EffortLevel;
+  contextWindowTokens?: number;
+  nativeSessionRef?: string | null;
+  strategy?: SessionForkStrategy;
+  worktreeId?: string | null;
+  worktreePath?: string | null;
+  branchName?: string | null;
+  clonedWorktree?: boolean;
+  copiedCheckpoints?: number;
+  continuityBrief?: string | null;
+}
+
+export interface ForkSessionResult {
+  session: SessionRecord;
+  strategy: SessionForkStrategy;
+  copiedTurns: number;
+  copiedCheckpoints: number;
+  continuityBrief: string | null;
+}
+
+export interface TerminalAttentionListFilter {
+  status?: TerminalAttentionStatus | "all";
+  nodeId?: string;
+  limit?: number;
+}
+
+export interface ReconcileTerminalStatusOptions {
+  delta?: boolean;
+}
+
+export interface ReconcileTerminalStatusResult {
+  nodeId: string;
+  opened: TerminalAttentionRecord[];
+  updated: TerminalAttentionRecord[];
+  resolved: TerminalAttentionRecord[];
+  unchanged: number;
+  changed: boolean;
+  openItems: TerminalAttentionRecord[];
+}
+
+export interface RecordHookRunParams {
+  id?: string;
+  hookId: string;
+  hookKind: HookKind;
+  eventName: HookEventName;
+  sessionId?: string | null;
+  botId?: string | null;
+  toolName?: string | null;
+  outcome: HookRunOutcome;
+  reason?: string | null;
+  durationMs?: number;
+  createdAt?: number;
+}
+
+export interface HookRunListFilter {
+  eventName?: HookEventName;
+  hookId?: string;
+  hookKind?: HookKind;
+  sessionId?: string;
+  botId?: string;
+  toolName?: string;
+  outcome?: HookRunOutcome;
+  limit?: number;
+  offset?: number;
+}
+
+export interface HookRunListResult {
+  runs: HubHookRunRecord[];
+  total: number;
+}
+
+export interface PairRelayPeerParams {
+  peerId?: string;
+  label: string;
+  publicKeyPem: string;
+  fingerprint: string;
+  pairedAt?: number;
+}
+
+export interface RelayPeerListFilter {
+  status?: RelayPeerStatus | "all";
+}
+
+export interface SessionLifecycleEvent {
+  kind: "session_created" | "session_closed";
+  sessionId: string;
+  botId: string;
+  reason?: string;
+  timestamp: number;
+}
+
+export class IdempotencyConflictError extends Error {
+  constructor(callerId: string, requestId: string) {
+    super(`Idempotency conflict for (${callerId}, ${requestId}): payload hash mismatch`);
+    this.name = "IdempotencyConflictError";
+  }
+}
+
+export class GuardrailError extends Error {
+  constructor(public readonly code: string, message: string) {
+    super(message);
+    this.name = "GuardrailError";
+  }
+}

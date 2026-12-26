@@ -10,6 +10,8 @@ import {
 } from "@nous/node-runtimes";
 import {
   classifyToolCategory,
+  isToolCallMutating,
+  type AcpExtensionEventPayload,
   type AcpPermissionPolicy,
   type ApprovalDecision,
   type ArtifactRef,
@@ -25,7 +27,18 @@ import {
   type StepUsageEvent,
   type ToolCategory,
 } from "@nous/protocol";
+import {
+  extractAcpExtensionFromSessionUpdate,
+  extractAcpExtensionNotification,
+} from "./acp-extensions.js";
+import {
+  canUseNativeAcpFork,
+  executeAcpNativeFork,
+  type AcpForkSessionOptions,
+  type AcpForkSessionResult,
+} from "./acp-fork.js";
 import { sanitizeAgentEnv } from "./env-sanitizer.js";
+import { AcpTurnError, classifyProviderError } from "./error-classifier.js";
 
 export interface AcpServerLaunchConfig {
   id: string;
@@ -104,6 +117,8 @@ export interface AcpTurnResult {
   /** True when `nativeSessionRef` was reused/resumed without creating a blank session. */
   resumed: boolean;
   usage?: AcpUsageMetrics;
+  /** Number of conservatively mutating tool calls observed during this turn (Zero-Mutation Gate). */
+  mutatingToolCalls?: number;
 }
 
 export interface AcpSteerResult {
@@ -126,6 +141,7 @@ interface ActiveTurnContext {
   peakContextTokens: number | null;
   stepUsageCount: number;
   roundToolCallIds: Set<string>;
+  mutatingToolCallIds: Set<string>;
   explicitCumulative: boolean;
   priorRoundUsage: AcpUsageMetrics | null;
   queuedSteers: string[];
@@ -143,6 +159,7 @@ interface WarmProcessEntry {
   supportsNativeSystemPrompt: boolean;
   supportsSessionResumeMethod: boolean;
   supportsSessionLoadMethod: boolean;
+  supportsSessionForkMethod: boolean;
   supportsImagePrompt: boolean;
   stderrBuf: string;
   knownSessions: Set<string>;
@@ -165,6 +182,7 @@ const DEFAULT_CAPABILITIES: ProviderCapabilities = {
   supportsToolInterception: true,
   supportsNativeRollback: false,
   supportsMcpOverAcp: false,
+  supportsNativeFork: false,
 };
 
 const MAX_INLINE_IMAGE_ARTIFACT_BYTES = 10 * 1024 * 1024;
@@ -185,6 +203,7 @@ export function extractHonestCapabilities(init: acp.InitializeResponse): Provide
     supportsToolInterception: true, // Standard ACP client handles session/request_permission
     supportsNativeRollback: Boolean(sessCaps?.rewind || meta?.sessionRewind),
     supportsMcpOverAcp: Boolean(mcpCaps?.acp || mcpCaps?.http),
+    supportsNativeFork: Boolean(sessCaps?.fork),
   };
 }
 
@@ -1455,6 +1474,137 @@ export class AcpProviderAdapter {
   }
 
   /**
+   * Forks an existing native ACP session via `session/fork` when supported and forking at the
+   * latest turn, otherwise gracefully returns `{ strategy: "continuity_brief", nativeSessionRef: null }`
+   * so CoreOrchestrator seeds the forked session from deterministic turns `1..atTurn`.
+   */
+  public async forkSession(opts: AcpForkSessionOptions): Promise<AcpForkSessionResult> {
+    const precheck = canUseNativeAcpFork({
+      supportsNativeFork: true,
+      nativeSessionRef: opts.nativeSessionRef,
+      atTurn: opts.atTurn,
+      currentTurn: opts.currentTurn,
+    });
+    if (!precheck.allowed) {
+      return {
+        strategy: "continuity_brief",
+        nativeSessionRef: null,
+        ...(precheck.reason ? { reason: precheck.reason } : {}),
+      };
+    }
+
+    const effectiveAcpPolicy: AcpPermissionPolicy =
+      opts.acpPermissionPolicy ?? this.config.acpPermissionPolicy ?? "auto_l1";
+    const poolKey = computePoolKey(
+      this.config.id,
+      opts.cwd,
+      opts.sandbox,
+      opts.permissionLevel,
+      effectiveAcpPolicy,
+    );
+    const spawnArgs = resolveEffectiveSpawnArgs(
+      this.config,
+      opts.permissionLevel,
+      effectiveAcpPolicy,
+    );
+
+    let entry: WarmProcessEntry;
+    try {
+      entry = await this.acquireWarmProcess(
+        poolKey,
+        {
+          cwd: opts.cwd,
+          prompt: "",
+          sandbox: opts.sandbox,
+          permissionLevel: opts.permissionLevel,
+          acpPermissionPolicy: effectiveAcpPolicy,
+          onEvent: () => undefined,
+          signal: opts.signal,
+        },
+        spawnArgs,
+      );
+    } catch (err) {
+      return {
+        strategy: "continuity_brief",
+        nativeSessionRef: null,
+        reason: err instanceof Error ? `provider_unavailable: ${err.message}` : "provider_unavailable",
+      };
+    }
+
+    entry.inFlightCount++;
+    entry.lastUsedAt = Date.now();
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+
+    try {
+      const capCheck = canUseNativeAcpFork({
+        supportsNativeFork:
+          entry.supportsSessionForkMethod || Boolean(entry.capabilities.supportsNativeFork),
+        nativeSessionRef: opts.nativeSessionRef,
+        atTurn: opts.atTurn,
+        currentTurn: opts.currentTurn,
+      });
+      if (!capCheck.allowed) {
+        return {
+          strategy: "continuity_brief",
+          nativeSessionRef: null,
+          ...(capCheck.reason ? { reason: capCheck.reason } : {}),
+        };
+      }
+
+      const targetCwd = resolve(opts.targetCwd ?? opts.cwd);
+      const mcpServers = toAcpMcpServers(opts.mcpServers);
+      const res = await executeAcpNativeFork({
+        conn: entry.conn,
+        nativeSessionRef: opts.nativeSessionRef!.trim(),
+        targetCwd,
+        mcpServers,
+        systemPrompt: opts.systemPrompt,
+        supportsNativeSystemPrompt: entry.supportsNativeSystemPrompt,
+        signal: opts.signal,
+      });
+
+      if (res.strategy === "native_acp" && res.nativeSessionRef) {
+        if (targetCwd === entry.cwd) {
+          entry.knownSessions.add(res.nativeSessionRef);
+        }
+        if (res.configOptions) {
+          this.recordSessionConfigOptions(entry, res.nativeSessionRef, res.configOptions);
+        }
+        if (entry.supportsNativeSystemPrompt && opts.systemPrompt?.trim()) {
+          entry.systemPromptAppliedSessions.add(res.nativeSessionRef);
+        }
+      }
+
+      return {
+        strategy: res.strategy,
+        nativeSessionRef: res.nativeSessionRef,
+        ...(res.reason ? { reason: res.reason } : {}),
+      };
+    } finally {
+      entry.inFlightCount = Math.max(0, entry.inFlightCount - 1);
+      entry.lastUsedAt = Date.now();
+      const processDead =
+        !entry.alive ||
+        entry.conn.signal.aborted ||
+        entry.child.exitCode !== null ||
+        entry.child.signalCode !== null;
+      if (processDead) {
+        await this.evictProcess(poolKey, entry);
+      } else if (entry.inFlightCount === 0) {
+        entry.idleTimer = setTimeout(() => {
+          if (entry.inFlightCount === 0) {
+            void this.evictProcess(poolKey, entry);
+          }
+        }, this.idleTimeoutMs);
+        entry.idleTimer.unref?.();
+      }
+    }
+  }
+
+  /**
    * Shuts down all warm pooled and draining ACP processes cleanly and waits for child exit handles
    * (prevents Windows `EBUSY` directory locks on teardown).
    */
@@ -1517,7 +1667,17 @@ export class AcpProviderAdapter {
       opts.permissionLevel,
       effectiveAcpPolicy,
     );
-    const entry = await this.acquireWarmProcess(poolKey, opts, spawnArgs);
+    let entry: WarmProcessEntry;
+    try {
+      entry = await this.acquireWarmProcess(poolKey, opts, spawnArgs);
+    } catch (err) {
+      if (err instanceof AcpTurnError) throw err;
+      const classified = classifyProviderError(err, {
+        aborted: opts.signal?.aborted,
+        provider: this.config.id,
+      });
+      throw new AcpTurnError(err, classified, 0);
+    }
     if (opts.signal?.aborted) {
       return {
         stopReason: "cancelled",
@@ -1604,6 +1764,7 @@ export class AcpProviderAdapter {
         peakContextTokens: null,
         stepUsageCount: 0,
         roundToolCallIds: new Set(),
+        mutatingToolCallIds: new Set(),
         explicitCumulative: Boolean(this.config.explicitCumulative),
         priorRoundUsage: null,
         queuedSteers: [],
@@ -1718,6 +1879,7 @@ export class AcpProviderAdapter {
           pid: entry.pid,
           resumed,
           usage,
+          mutatingToolCalls: turnCtx.mutatingToolCallIds.size,
         };
       } catch (err) {
         if (opts.signal?.aborted && turnFailedTransport) {
@@ -1729,12 +1891,21 @@ export class AcpProviderAdapter {
             capabilities: entry.capabilities,
             pid: entry.pid,
             resumed,
+            mutatingToolCalls: turnCtx.mutatingToolCallIds.size,
           };
         }
         if (entry.conn.signal.aborted || entry.child.exitCode !== null || entry.child.signalCode !== null) {
           turnFailedTransport = true;
         }
-        throw err;
+        if (err instanceof AcpTurnError) throw err;
+        const classified = classifyProviderError(err, {
+          stderr: entry.stderrBuf,
+          aborted: opts.signal?.aborted,
+          exitCode: entry.child.exitCode,
+          signalCode: entry.child.signalCode,
+          provider: this.config.id,
+        });
+        throw new AcpTurnError(err, classified, turnCtx.mutatingToolCallIds.size);
       } finally {
         if (cancelGraceTimer) clearTimeout(cancelGraceTimer);
         opts.signal?.removeEventListener("abort", onAbort);
@@ -1743,7 +1914,15 @@ export class AcpProviderAdapter {
       }
     } catch (err) {
       turnFailedTransport = true;
-      throw err;
+      if (err instanceof AcpTurnError) throw err;
+      const classified = classifyProviderError(err, {
+        stderr: entry.stderrBuf,
+        aborted: opts.signal?.aborted,
+        exitCode: entry.child.exitCode,
+        signalCode: entry.child.signalCode,
+        provider: this.config.id,
+      });
+      throw new AcpTurnError(err, classified, 0);
     } finally {
       entry.inFlightCount = Math.max(0, entry.inFlightCount - 1);
       entry.lastUsedAt = Date.now();
@@ -1998,6 +2177,7 @@ export class AcpProviderAdapter {
       supportsNativeSystemPrompt: false,
       supportsSessionResumeMethod: false,
       supportsSessionLoadMethod: false,
+      supportsSessionForkMethod: false,
       supportsImagePrompt: false,
       stderrBuf: "",
       knownSessions: new Set(),
@@ -2021,6 +2201,23 @@ export class AcpProviderAdapter {
       Writable.toWeb(child.stdin),
       Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
     );
+
+    const emitExtensionToTurns = (
+      sessionIdHint: string | undefined,
+      payload: AcpExtensionEventPayload,
+    ) => {
+      const evt: CanonicalTurnEvent = { type: "acp_extension", ...payload };
+      if (sessionIdHint) {
+        const target = entry.activeTurnsBySession.get(sessionIdHint);
+        if (target) {
+          target.onEvent(evt);
+          return;
+        }
+      }
+      for (const activeTurn of entry.activeTurnsBySession.values()) {
+        activeTurn.onEvent(evt);
+      }
+    };
 
     const clientApp = acp
       .client({ name: "nous-node-agent" })
@@ -2141,6 +2338,13 @@ export class AcpProviderAdapter {
           }
           case "tool_call": {
             const toolCategory = resolveAcpToolCategory(u.name, u.title);
+            const toolKind =
+              typeof (u as Record<string, unknown>).kind === "string"
+                ? String((u as Record<string, unknown>).kind)
+                : undefined;
+            if (isToolCallMutating({ name: u.name, title: u.title, toolCategory, kind: toolKind })) {
+              turn.mutatingToolCallIds.add(u.toolCallId);
+            }
             const delegationInputMeta =
               toolCategory === "delegate" ? extractDelegationMetaFromToolInput(u.rawInput) : {};
             turn.roundToolCallIds.add(u.toolCallId);
@@ -2178,6 +2382,20 @@ export class AcpProviderAdapter {
                 ...(effTitle ? { title: effTitle } : {}),
                 toolCategory: effCategory,
               });
+            }
+            const updateToolKind =
+              typeof (u as Record<string, unknown>).kind === "string"
+                ? String((u as Record<string, unknown>).kind)
+                : undefined;
+            if (
+              isToolCallMutating({
+                name: effName,
+                title: effTitle,
+                toolCategory: effCategory,
+                kind: updateToolKind,
+              })
+            ) {
+              turn.mutatingToolCallIds.add(u.toolCallId);
             }
             emitFallbackPlanIfApplicable(u.toolCallId, effName, effTitle, u.rawInput);
             if (u.status === "completed" || u.status === "failed") {
@@ -2265,8 +2483,43 @@ export class AcpProviderAdapter {
             }
             break;
           }
-          default:
+          default: {
+            const ext = extractAcpExtensionFromSessionUpdate(u, this.config.id);
+            if (ext) {
+              turn.onEvent({ type: "acp_extension", ...ext });
+            }
             break;
+          }
+        }
+      })
+      .onNotification(acp.methods.client.auth.statusUpdate, async (ctx) => {
+        const extracted = extractAcpExtensionNotification(
+          acp.methods.client.auth.statusUpdate,
+          ctx.params,
+          this.config.id,
+        );
+        if (extracted) {
+          emitExtensionToTurns(extracted.sessionId, extracted.payload);
+        }
+      })
+      .onNotification(
+        "quota/status_update",
+        (raw: unknown) => raw,
+        async (ctx) => {
+          const extracted = extractAcpExtensionNotification(
+            "quota/status_update",
+            ctx.params,
+            this.config.id,
+          );
+          if (extracted) {
+            emitExtensionToTurns(extracted.sessionId, extracted.payload);
+          }
+        },
+      )
+      .onNotification("*", async (ctx) => {
+        const extracted = extractAcpExtensionNotification(ctx.method, ctx.params, this.config.id);
+        if (extracted) {
+          emitExtensionToTurns(extracted.sessionId, extracted.payload);
         }
       });
 
@@ -2338,6 +2591,7 @@ export class AcpProviderAdapter {
       entry.supportsNativeSystemPrompt = Boolean(sessCaps?.systemPrompt);
       entry.supportsSessionResumeMethod = Boolean(sessCaps?.resume);
       entry.supportsSessionLoadMethod = Boolean(caps?.loadSession);
+      entry.supportsSessionForkMethod = Boolean(sessCaps?.fork);
       entry.supportsImagePrompt = Boolean(promptCaps?.image);
 
       initialized = true;

@@ -1,0 +1,730 @@
+import type { ChannelGateway, NonOwnerPolicyMode } from "@nous/channel-sdk";
+import type {
+  AffectedBatchParent,
+  ArtifactStore,
+  BotRecord,
+  CircuitResetFilter,
+  ContinuityBriefGenerator,
+  CoreDatabase,
+  CoreEventBus,
+  CoreOrchestrator,
+  HubCronScheduler,
+  NodeRecord,
+  OutboxWorker,
+  SessionRecord,
+} from "@nous/core-engine";
+import type { BotKnowledgeTarget, KnowledgeRegistry } from "@nous/knowledge";
+import type {
+  ApprovalRequest,
+  ArtifactRef,
+  BrowserSsoHealth,
+  BrowserTabLease,
+  BrowserTakeoverRecord,
+  CanonicalTurnEvent,
+  ChannelRouteRule,
+  CloudPort,
+  CronJob,
+  DecisionRequestRecord,
+  DraftApprovalScope,
+  HubRelayConfigInput,
+  LifecycleAction,
+  LifecycleSourceKind,
+  LifecycleStatusFile,
+  LifecycleTarget,
+  McpServerConfig,
+  McpToolGroup,
+  NetworkBoundary,
+  NodeCapabilities,
+  OutboundResponse,
+  PendingLifecycleReportRecord,
+  ProjectRecord,
+  ProviderCatalogEntry,
+  ProviderFailoverMode,
+  ProviderHealthEntry,
+  RolloverChainResponse,
+  SessionContextMode,
+  SessionForkResponse,
+  SkillDraft,
+  TaskTraceResponse,
+  ToolCategory,
+  WorkstreamDoc,
+  WorkstreamDocSummary,
+  WorkstreamRecord,
+  WorkstreamWorktreeHealth,
+  WorktreeCloneCowResult,
+  WorktreeRecord,
+} from "@nous/protocol";
+import type {
+  EnrichedBrowserTakeover,
+  InteractiveProfileLock,
+  PausedBrowserLeaseEntry,
+} from "./browser-takeover-helpers.js";
+import type { ControlledToolGateway } from "./controlled-tools.js";
+import type { DesktopCuaMaterializedScreenshot } from "./desktop-cua-helpers.js";
+import type { HubHookRegistry } from "./hook-registry.js";
+import type { BrowserLeaseRegistry } from "./utils/browser-lease-registry.js";
+import type { UpdaterManifestService } from "./utils/updates.js";
+import type { WebBundleRegistry } from "./web-bundle.js";
+import type { BrowserStreamProxy } from "./ws/browser-stream.js";
+import type { EphemeralRunResolver, NodeTransportBridge } from "./ws/node-bridge.js";
+import type { PtyWsProxy } from "./ws/pty-proxy.js";
+import type { UiSocketHub } from "./ws/ui-socket.js";
+
+export type EnrichedSkillDraft = SkillDraft & {
+  sourceBotId: string | null;
+  sourceBotName: string | null;
+  sourceBotSlug: string | null;
+};
+
+export interface SuggestedWorkstreamDraft {
+  title: string;
+  summary: string;
+  contentMd: string;
+  targetScope: DraftApprovalScope;
+  kind: "skill" | "invariant";
+  sourceSessionId?: string;
+}
+
+export interface DelegatedTaskInput {
+  targetBot: string;
+  prompt: string;
+  cwd?: string;
+  nodeId?: string;
+  entityKey?: string;
+  targetSessionId?: string;
+  workstreamId?: string;
+  stageTag?: string;
+  contextMode?: SessionContextMode;
+  projectId?: string;
+  worktreeMode?: "new_worktree" | "existing_worktree" | "main_checkout";
+  createWorktree?: boolean;
+  worktreeId?: string;
+  branch?: string;
+  baseRef?: string;
+  worktreePath?: string;
+  useSandbox?: boolean;
+}
+
+export interface PreparedDelegatedTask {
+  targetBot: BotRecord;
+  childSess: SessionRecord;
+  prompt: string;
+  cwd: string;
+  useSandbox: boolean;
+  createdNewSession: boolean;
+  createdNewWorktree?: {
+    nodeId: string;
+    repoPath: string;
+    worktreePath: string;
+    worktreeId: string;
+  };
+}
+
+export interface HubLifecycleLaunchRequest {
+  operationId: string;
+  action: LifecycleAction;
+  profile: string;
+  target: LifecycleTarget;
+  sourceKind: LifecycleSourceKind;
+  fromVersion: string;
+  targetRef: string;
+  fromRelease?: string;
+  fromLocal?: string;
+  releaseBaseUrl?: string;
+  installDir?: string;
+  healthTimeoutSec: number;
+  noRollback: boolean;
+  detached: boolean;
+  reportSessionId?: string | null;
+  reportBotId?: string | null;
+  hubBaseUrl: string;
+}
+
+export interface HubLifecycleLaunchResult {
+  detached: boolean;
+  runnerPid?: number;
+  strategy?: string;
+  logPath?: string;
+  statusPath?: string;
+  unitName?: string;
+  taskName?: string;
+}
+
+export type HubLifecycleLauncher = (
+  req: HubLifecycleLaunchRequest,
+) => Promise<HubLifecycleLaunchResult>;
+
+export interface HubServerOptions {
+  host?: string;
+  port?: number;
+  /** Explicit reachable base URL advertised to remote nodes, MCP endpoints, and artifact links (e.g. http://192.168.1.10:8787). */
+  publicBaseUrl?: string;
+  dbPath: string;
+  artifactDir?: string;
+  knowledgeDir?: string;
+  /** Optional read-only external skill directories mounted into KnowledgeRegistry. */
+  externalSkillDirs?: string[];
+  /** Optional directory containing built `apps/web/dist` PWA static bundle. */
+  webDistDir?: string;
+  hmacSecret?: string;
+  /** Hub control-plane API Bearer token (defaults to NOUS_API_TOKEN or auto-generated secret). */
+  apiToken?: string;
+  /** Additional trusted browser Origins allowed by strict CORS & WebSocket checks. */
+  allowedOrigins?: string[];
+  /** Trusted node public keys (nodeId -> PEM). If allowAutoEnroll=true, new nodes enroll on first signed handshake. */
+  trustedNodeKeys?: Record<string, string>;
+  allowAutoEnroll?: boolean;
+  /** Require an enrollment token (`NOUS_API_TOKEN` or minted enroll token) for unknown nodes. Defaults to true when Hub binds non-loopback. */
+  requireNodeEnrollToken?: boolean;
+  outboxPollMs?: number;
+  outboxBaseRetryDelayMs?: number;
+  /** TTL after which an orphaned `inflight` turn on an offline node is reaped to `failed`. Default 5 minutes. */
+  staleInflightTurnTtlMs?: number;
+  nonOwnerMode?: NonOwnerPolicyMode;
+  defaultBotId?: string;
+  /** Declarative multi-channel routing rules (`channelId`, `conversationKey`, `mentionPattern` -> `botId`). */
+  channelRoutes?: ChannelRouteRule[];
+  /** Per-channel-instance default Bot mappings (`channelId` -> bot ID, name, or slug). */
+  channelDefaultBots?: Record<string, string>;
+  defaultCwd?: string;
+  defaultUseSandbox?: boolean;
+  approvalTimeoutMs?: number;
+  cronTickMs?: number;
+  /** Optional static Hub-level MCP servers injected into turns (never shadows `nous-hub`). */
+  mcpServers?: McpServerConfig[];
+  /** Interval for Hub -> Node WS ping frames to detect silent/half-open connections. Default 15_000ms (0 disables). */
+  nodePingIntervalMs?: number;
+  /** Consecutive missed pongs before Hub evicts a silent node socket. Default 2. */
+  nodeMaxMissedPongs?: number;
+  /** TTL after which an unresponsive online node is marked offline. Default 45_000ms. */
+  nodeHeartbeatTimeoutMs?: number;
+  /** Interval for Hub -> UI WS ping/pong heartbeat frames. Default 30_000ms (0 disables). */
+  uiPingIntervalMs?: number;
+  /** Max allowed upload size in bytes for `POST /api/v1/artifacts`. Default 50 MiB. */
+  maxArtifactUploadBytes?: number;
+  /** Optional override URL for `GET /api/v1/updates/latest` (defaults to GitHub Releases `latest.json`). */
+  updateManifestUrl?: string;
+  /** Optional DNS lookup resolver for `/api/v1/updates/latest` SSRF validation (defaults to `dns.promises.lookup`). */
+  updateDnsLookup?: (hostname: string) => Promise<Array<{ address: string; family?: number }>>;
+  /** Optional fetch implementation for `/api/v1/updates/latest` (defaults to global `fetch`). */
+  updateFetch?: typeof fetch;
+  /** Optional timeout (ms) for read-only coordinator closure synthesis turns. Default 25_000ms. */
+  closureSynthesisTimeoutMs?: number;
+  /** Optional custom async workstream closure synthesizer for `mode: "bot"` (primarily for deterministic testing). */
+  generateWorkstreamClosureSummary?: (ctx: {
+    workstream: WorkstreamRecord;
+    coordinatorBot: BotRecord;
+    deterministicSummary: string;
+    prompt: string;
+  }) => Promise<string | null>;
+  /** Optional async Fast-Tier Continuity Brief generator invoked outside SQLite tx before rollover. */
+  generateContinuityBrief?: ContinuityBriefGenerator;
+  /** Optional timeout (ms) for async Fast-Tier Continuity Brief generator before deterministic fallback. Default 8_000ms. */
+  continuityBriefTimeoutMs?: number;
+  /** Interval (ms) for periodic ArtifactStore.pruneExpired() sweep. Default 10 minutes (0 disables periodic timer). */
+  artifactPruneIntervalMs?: number;
+  /** Interval (ms) for periodic idle browser lease sweep. Default 60s (0 disables periodic timer). */
+  browserLeaseSweepIntervalMs?: number;
+  /** Idle TTL (ms) after which inactive browser leases without an active stream are reclaimed. Default 30 minutes. */
+  browserLeaseIdleTtlMs?: number;
+  /** Inactivity TTL (ms) after which an interactive browser profile lock auto-releases. Default 10 minutes. */
+  interactiveProfileLockTtlMs?: number;
+  /** Explicitly allow Desktop CUA (`computer.*`) RPCs over non-loopback cleartext `ws://` connections. Default false. */
+  allowInsecureDesktopCuaTransport?: boolean;
+  /** Optional profile name for lifecycle status/reports (defaults to NOUS_PROFILE or "default"). */
+  profileName?: string;
+  /** Optional profile network boundary (`intranet_only` | `local_only` | `lan`). Defaults to `intranet_only` for `work` profile and `local_only` otherwise. */
+  networkBoundary?: NetworkBoundary;
+  /** Optional self-hosted E2EE blind relay configuration (`home`/non-work ONLY; throws `CLOUD_PORT_FORBIDDEN_BY_BOUNDARY` on `work`/`intranet_only`). */
+  relay?: HubRelayConfigInput;
+  /** Optional directory for storing Hub identity keys (used by E2EE relay when enabled on non-work profiles). */
+  keysDir?: string;
+  /** Optional fetch implementation for webhook Lifecycle Hooks (useful for deterministic testing). */
+  hookWebhookFetch?: typeof fetch;
+  /** Optional profile logs directory for reading detached runner status JSON files (`lifecycle-<id>.status.json`). */
+  profileLogsDir?: string;
+  /** Override reported Hub version (defaults to HUB_VERSION; useful for deterministic lifecycle tests). */
+  hubVersion?: string;
+  /** Grace window (ms) after Hub start before scanning & resuming `pending_lifecycle_reports`. Default 6_000ms (0 disables timer). */
+  lifecycleResumeDelayMs?: number;
+  /** Detached lifecycle runner launcher injected by CLI runtime (or mocked in tests). */
+  lifecycleLauncher?: HubLifecycleLauncher;
+}
+
+export interface WorkstreamClosureReport {
+  closureSummary: string;
+  suggestedDrafts: SuggestedWorkstreamDraft[];
+  sources: { docCount: number; sessionCount: number; worktreeCount: number };
+}
+
+export interface HealthSnapshot {
+  ok: true;
+  version: string;
+  pid: number;
+  uptimeMs: number;
+  timestamp: number;
+  profile: string;
+  nodes: {
+    total: number;
+    online: number;
+    onlineIds: string[];
+  };
+}
+
+export interface TurnLifecycleServiceFacade {
+  buildSessionMcpConfig(sessionId: string): McpServerConfig;
+  enrichRolloverEventPayload(sessionId: string, rawPayload: unknown): Record<string, unknown>;
+  redactBriefText(text: string): string;
+  redactSessionContinuityBrief(session: SessionRecord): SessionRecord;
+  redactRolloverChainContinuityBriefs(chain: RolloverChainResponse): RolloverChainResponse;
+  redactTaskTraceContinuityBriefs(trace: TaskTraceResponse): TaskTraceResponse;
+  mergeLiveSessionUsage(session: SessionRecord): SessionRecord;
+  redactToolOutputString(raw: string): string;
+  enrichIncomingTurnEvent(sessionId: string, event: CanonicalTurnEvent): CanonicalTurnEvent;
+  computeWorkstreamBriefRefresh(
+    sess: SessionRecord | null | undefined,
+    explicitUpdate?: string,
+    opts?: { isWarmFollowup?: boolean },
+  ): { systemContextUpdate?: string; briefHash?: string };
+  submitTurnWithBriefRefresh(
+    params: Parameters<CoreOrchestrator["submitTurn"]>[0],
+  ): ReturnType<CoreOrchestrator["submitTurn"]>;
+  submitTurnWithBriefRefreshAsync(
+    params: Parameters<CoreOrchestrator["submitTurn"]>[0],
+  ): Promise<ReturnType<CoreOrchestrator["submitTurn"]>>;
+  resolveTurnArtifacts(
+    rawArtifacts: unknown[] | undefined,
+    reqBaseUrl?: string,
+    opts?: { skipUnknown?: boolean },
+  ): ArtifactRef[];
+  cleanupDeletedSessionMemory(sessionId: string): void;
+  buildProviderModelCatalog(): ProviderCatalogEntry[];
+}
+
+export interface DelegationServiceFacade {
+  validateDelegatedTask(
+    callerSess: SessionRecord,
+    task: DelegatedTaskInput,
+    batchNewWorktreeKeys?: Set<string>,
+  ): void;
+  prepareDelegatedTask(
+    callerSess: SessionRecord,
+    task: DelegatedTaskInput,
+  ): Promise<PreparedDelegatedTask>;
+  rollbackPreparedTask(
+    prepared: Pick<PreparedDelegatedTask, "childSess" | "createdNewSession" | "createdNewWorktree">,
+  ): Promise<void>;
+  resolveActiveParentSession(childSessionId: string): SessionRecord | null;
+  handleChildSessionTerminalEvent(
+    childSessionId: string,
+    status: "succeeded" | "failed",
+    summaryText: string,
+  ): void;
+  recordChildWakeupError(
+    parentSessionId: string,
+    reports: Array<{ id: string }>,
+    err: unknown,
+  ): void;
+  flushQueuedChildReportsIfIdle(parentSessionId: string): void;
+  wakeAffectedBatchParents(affected: AffectedBatchParent[] | undefined): void;
+}
+
+export interface WorkstreamServiceFacade {
+  resolveProjectByIdOrName(ref: string): ProjectRecord | null;
+  provisionProjectWorktree(params: {
+    project: ProjectRecord;
+    mode: "new_worktree" | "existing_worktree" | "main_checkout";
+    workstreamId?: string | null;
+    branch?: string;
+    baseRef?: string;
+    worktreePath?: string;
+    titleHint?: string;
+  }): Promise<{
+    worktreeId: string;
+    worktreePath: string;
+    branchName: string;
+    worktreeRecord?: WorktreeRecord;
+    worktreeInfo?: Record<string, unknown>;
+  }>;
+  buildActiveWorkstreamContext(sess: SessionRecord): string;
+  resolveWritableWorkstreamForMcp(
+    callerSessionId: string,
+    requestedWorkstreamId?: string,
+  ): { callerSess: SessionRecord; ws: WorkstreamRecord };
+  resolveWorkstreamForDocWriteMcp(
+    callerSessionId: string,
+    slug: string,
+    requestedWorkstreamId?: string,
+  ): { callerSess: SessionRecord; ws: WorkstreamRecord; existingDoc: WorkstreamDoc | null };
+  isReadOnlyOrNonOwnerSession(sessionId: string): boolean;
+  isSessionSelfOrDescendant(ancestorId: string, target: SessionRecord): boolean;
+  resolveAllowedRepoFilesRoots(
+    node: NodeRecord,
+    cwd: string,
+  ): { allowed: boolean; baseRoots?: string[] };
+  probeWorktreeHealth(wt: WorktreeRecord): Promise<WorkstreamWorktreeHealth>;
+  buildSuggestedClosureSummary(
+    ws: WorkstreamRecord,
+    docs: WorkstreamDocSummary[],
+    sessions: SessionRecord[],
+    worktreeHealths: WorkstreamWorktreeHealth[],
+  ): string;
+  buildWorkstreamClosureReport(ws: WorkstreamRecord): WorkstreamClosureReport;
+  runCoordinatorClosureSynthesis(
+    workstream: WorkstreamRecord,
+    deterministicReport: WorkstreamClosureReport,
+  ): Promise<{
+    closureSummary: string;
+    usedBotCoordinator: boolean;
+    fallbackReason: string | null;
+    note?: string;
+  }>;
+}
+
+export interface BrowserServiceFacade {
+  getActiveInteractiveProfileLock(
+    nodeId: string,
+    profileId: string,
+    now?: number,
+  ): InteractiveProfileLock | undefined;
+  acquireInteractiveProfileLock(
+    params: Omit<InteractiveProfileLock, "lastActiveAt"> & { now?: number },
+  ): InteractiveProfileLock;
+  releaseInteractiveProfileLockByViewer(
+    viewerId: string,
+    nodeId: string,
+    profileId: string,
+  ): void;
+  releaseInteractiveProfileLockForTakeover(
+    takeover: Pick<BrowserTakeoverRecord, "id" | "nodeId" | "profileId" | "leaseId">,
+  ): void;
+  clearInteractiveProfileLocksForNode(nodeId: string): void;
+  sweepStaleInteractiveProfileLocks(now?: number): number;
+  isInteractiveLockedByOther(nodeId: string, profileId: string, viewerId: string): boolean;
+  countFrozenSiblingBots(nodeId: string, profileId: string): number;
+  hydratePausedLeasesFromOpenTakeovers(): void;
+  unpauseLease(
+    leaseId: string | null | undefined,
+    takeoverId?: string,
+    opts?: { notifyNode?: boolean },
+  ): boolean;
+  cleanupSessionTakeoverRuntimeState(
+    sessionId: string,
+    opts?: { unpauseOnNode?: boolean },
+  ): boolean;
+  signTakeoverScreenshotUrl(artifactId?: string | null): string | undefined;
+  enrichTakeoverEventPayload(rawPayload: unknown): unknown;
+  enrichBrowserTakeover(rec: BrowserTakeoverRecord): EnrichedBrowserTakeover;
+  broadcastBrowserTakeoversUpdated(
+    action: string,
+    takeover?: BrowserTakeoverRecord,
+    extra?: Record<string, unknown>,
+  ): void;
+  applyNodeCapabilitiesUpdate(
+    nodeId: string,
+    capabilities: NodeCapabilities,
+    timestamp?: number,
+  ): NodeRecord | null;
+  persistSsoProbeMeta(
+    nodeId: string,
+    profileId: string,
+    rawResult: unknown,
+    opts?: { checkUrl?: string; loginUrlPattern?: string },
+  ): BrowserSsoHealth | null;
+  pushBrowserTakeoverCardToBoundChannels(takeover: BrowserTakeoverRecord): void;
+  dispatchPendingTakeoverResumes(sessionId: string): Promise<boolean>;
+  completeOrCancelBrowserTakeover(params: {
+    takeoverId: string;
+    decision: "complete" | "cancel";
+    resolvedBy: string;
+    note?: string;
+    runSsoProbe?: boolean;
+    checkUrl?: string;
+    loginUrlPattern?: string;
+  }): Promise<{
+    ok: true;
+    takeover: EnrichedBrowserTakeover;
+    resumed: boolean;
+    supersededReason?: string;
+    sso?: BrowserSsoHealth;
+  }>;
+  sweepBrowserTakeoversAndLocks(
+    now?: number,
+  ): Promise<{ expiredTakeoverIds: string[]; releasedLocks: number }>;
+  reclaimSessionBrowserLeases(sessionId: string): void;
+  reapIdleBrowserLeases(now?: number, maxIdleMs?: number): Promise<string[]>;
+  reconcileNodeBrowserLeases(nodeId: string, activeBrowserLeases: BrowserTabLease[]): void;
+  materializeBrowserActionResult(
+    result: unknown,
+    opts?: { sessionId?: string; baseUrl?: string },
+  ): Record<string, unknown>;
+  materializeDesktopCuaScreenshot(
+    rawResult: unknown,
+    opts: { nodeId: string; sessionId?: string; baseUrl?: string; ttlMs?: number },
+  ): DesktopCuaMaterializedScreenshot;
+}
+
+export interface DecisionServiceFacade {
+  enrichDecisionRequest(decision: DecisionRequestRecord): DecisionRequestRecord;
+  broadcastDecisionsUpdated(
+    action: string,
+    decision?: DecisionRequestRecord,
+    extra?: Record<string, unknown>,
+  ): void;
+  buildDecisionResumePrompt(decision: DecisionRequestRecord): string;
+  dispatchPendingDecisionResumes(sessionId: string): Promise<boolean>;
+  handleSessionBecameIdleForTakeovers(sessionId: string): boolean;
+}
+
+export interface KnowledgeServiceFacade {
+  botKnowledgeTarget(bot: BotRecord | null | undefined): BotKnowledgeTarget | undefined;
+  resolveSessionBotTarget(sessionId: string): BotKnowledgeTarget | undefined;
+  isSkillAllowedForBotTarget(skillName: string, target?: BotKnowledgeTarget): boolean;
+  enrichDraftWithSourceBot(draft: SkillDraft): EnrichedSkillDraft;
+  reviewAndApplySkillDraft(params: {
+    draftId: string;
+    approve: boolean;
+    scope?: DraftApprovalScope;
+    removeInvariantIds?: string[];
+  }): Promise<{
+    status: string;
+    draft?: EnrichedSkillDraft;
+    commitOid?: string;
+    relativePath?: string;
+    appliedScope?: DraftApprovalScope;
+    targetBotSlug?: string | null;
+    createdBot?: BotRecord;
+    error?: string;
+  }>;
+  pushDraftCardToBoundChannels(sessionId: string, draft: SkillDraft): void;
+}
+
+export interface LifecycleServiceFacade {
+  buildHealthSnapshot(): HealthSnapshot;
+  buildLifecycleStatusPayload(
+    operationId?: string,
+    limit?: number,
+  ):
+    | {
+        ok: boolean;
+        profile: string;
+        currentVersion: string;
+        nodes: HealthSnapshot["nodes"];
+        operation: PendingLifecycleReportRecord | null;
+        statusFile: LifecycleStatusFile | null;
+      }
+    | {
+        ok: boolean;
+        profile: string;
+        currentVersion: string;
+        nodes: HealthSnapshot["nodes"];
+        operations: Array<{
+          operationId: string;
+          report: PendingLifecycleReportRecord | null;
+          statusFile: LifecycleStatusFile | null;
+        }>;
+      }
+    | null;
+  launchLifecycleOperation(params: {
+    action: LifecycleAction;
+    profile?: string;
+    target: LifecycleTarget;
+    fromRelease?: string;
+    fromLocal?: string;
+    releaseBaseUrl?: string;
+    installDir?: string;
+    healthTimeoutSec: number;
+    noRollback: boolean;
+    detached: boolean;
+    reportSessionId?: string | null;
+    reportBotId?: string | null;
+  }): Promise<{
+    ok: true;
+    mode: "async_handoff";
+    operationId: string;
+    action: LifecycleAction;
+    profile: string;
+    target: LifecycleTarget;
+    sourceKind: LifecycleSourceKind;
+    fromVersion: string;
+    targetRef: string;
+    status: "pending";
+    detached: boolean;
+    runnerPid?: number;
+    strategy?: string;
+    logPath?: string;
+    statusPath?: string;
+    unitName?: string;
+    taskName?: string;
+  }>;
+  reconcileAndConsumePendingLifecycleReports(): Promise<{
+    processed: number;
+    resumedSessionIds: string[];
+    deferredIds: string[];
+  }>;
+  startStartupReconcileTimer(): void;
+  stopTimers(): void;
+}
+
+export interface OutboxAndEventsServiceFacade {
+  registerOutboxHandlers(): void;
+  wireDurableEventListeners(): () => void;
+  executeCronJob(
+    job: CronJob,
+    now: Date,
+    opts?: { manual?: boolean },
+  ): Promise<{ sessionId?: string; runId?: string; compacted?: number }>;
+  sanitizeApprovalRequestForPersistence(req: ApprovalRequest): ApprovalRequest;
+  enrichApprovalCardMarkdown(card: OutboundResponse, req: ApprovalRequest): OutboundResponse;
+}
+
+export interface FailoverServiceFacade {
+  clearSessionFailoverState(sessionId: string): void;
+  getProviderHealth(filter?: CircuitResetFilter): {
+    providers: ProviderHealthEntry[];
+    generatedAt: number;
+  };
+  resetProviderCircuit(filter?: CircuitResetFilter): {
+    ok: true;
+    resetCount: number;
+    clearedKeys: string[];
+    providers: ProviderHealthEntry[];
+  };
+  handleIncomingTurnEvent(params: {
+    sessionId: string;
+    runId: string;
+    generation: number;
+    event: CanonicalTurnEvent;
+    worktreePath?: string;
+  }): {
+    accepted: boolean;
+    reason?: string;
+    failoverTriggered?: boolean;
+    mode?: ProviderFailoverMode;
+  };
+}
+
+export interface SessionForkServiceFacade {
+  cloneWorktreeCow(
+    nodeId: string,
+    rawBody: unknown,
+  ): Promise<{ worktree: WorktreeRecord; clone: WorktreeCloneCowResult }>;
+  forkSession(
+    sessionId: string,
+    rawBody: unknown,
+  ): Promise<SessionForkResponse & { session: SessionRecord }>;
+}
+
+export interface HubServices {
+  turnLifecycle: TurnLifecycleServiceFacade;
+  failover: FailoverServiceFacade;
+  delegation: DelegationServiceFacade;
+  workstream: WorkstreamServiceFacade;
+  browser: BrowserServiceFacade;
+  decisions: DecisionServiceFacade;
+  knowledge: KnowledgeServiceFacade;
+  lifecycle: LifecycleServiceFacade;
+  outboxAndEvents: OutboxAndEventsServiceFacade;
+  sessionFork: SessionForkServiceFacade;
+}
+
+/**
+ * Shared runtime context passed to HTTP route registrars, MCP tool registrars,
+ * WebSocket handlers, and domain services.
+ */
+export interface HubContext {
+  // Core singletons
+  readonly coreDb: CoreDatabase;
+  readonly eventBus: CoreEventBus;
+  readonly orchestrator: CoreOrchestrator;
+  readonly outbox: OutboxWorker;
+  readonly artifacts: ArtifactStore;
+  readonly knowledge: KnowledgeRegistry;
+  readonly channels: ChannelGateway;
+  readonly tools: ControlledToolGateway;
+  readonly hooks: HubHookRegistry;
+  readonly cloudPort: CloudPort;
+  readonly cron: HubCronScheduler;
+  readonly browserLeases: BrowserLeaseRegistry;
+  readonly webBundles: WebBundleRegistry;
+  readonly updater: UpdaterManifestService;
+
+  // Transport & WS modules
+  readonly nodeBridge: NodeTransportBridge;
+  readonly uiSockets: UiSocketHub;
+  readonly browserStream: BrowserStreamProxy;
+  readonly ptyProxy: PtyWsProxy;
+
+  // Runtime config & URL/auth resolvers
+  readonly apiToken: string;
+  readonly cookieSecret: string;
+  readonly host: string;
+  readonly configuredPublicBaseUrl?: string;
+  readonly webDistDir?: string;
+  readonly profileName: string;
+  readonly networkBoundary: NetworkBoundary;
+  readonly cloudPortAllowed: boolean;
+  readonly profileLogsDir?: string;
+  readonly hubVersion: string;
+  readonly defaultBotId?: string;
+  readonly defaultCwd?: string;
+  readonly defaultUseSandbox: boolean;
+  readonly hasContinuityBriefGenerator: boolean;
+  readonly maxArtifactUploadBytes: number;
+  readonly closureSynthesisTimeoutMs: number;
+  readonly interactiveProfileLockTtlMs: number;
+  readonly browserLeaseIdleTtlMs: number;
+  readonly lifecycleResumeDelayMs: number;
+  readonly allowInsecureDesktopCuaTransport: boolean;
+  readonly staticMcpServers: McpServerConfig[];
+  readonly lifecycleLauncher?: HubLifecycleLauncher;
+  readonly generateWorkstreamClosureSummary?: HubServerOptions["generateWorkstreamClosureSummary"];
+
+  getBoundPort(): number;
+  getStartedAt(): number;
+  isServerRunning(): boolean;
+  getBaseUrl(): string;
+  getWsNodeUrl(): string;
+  getLocalHealthBaseUrl(): string;
+  resolveRequestBaseUrl(headers?: { host?: string; xForwardedProto?: string }): string;
+  isOriginAllowed(origin: string, requestHost?: string): boolean;
+  isControlRequestAuthorized(
+    headers: { authorization?: string; cookie?: string },
+    queryToken?: string | null,
+  ): boolean;
+
+  // UI & domain broadcasters
+  broadcastUi(payload: { scope: string; event: unknown }): void;
+  broadcastWorkstreamUpdate(
+    workstreamId: string,
+    action: string,
+    extra?: Record<string, unknown>,
+  ): void;
+  broadcastNodeStatus(
+    nodeId: string,
+    status: "online" | "offline",
+    extra?: {
+      lastHeartbeat?: number;
+      cpuLoadPct?: number | null;
+      memoryUsedMb?: number | null;
+      agentVersion?: string | null;
+      action?: string;
+      offlineDismissedAt?: number | null;
+    },
+  ): void;
+
+  // Shared mutable runtime state maps/sets
+  readonly sessionLastCwd: Map<string, string>;
+  readonly sessionBriefHashes: Map<string, string>;
+  readonly toolCallCategoriesBySession: Map<string, Map<string, ToolCategory>>;
+  readonly childReportFlushInFlight: Set<string>;
+  readonly doctorSyncInFlight: Set<string>;
+  readonly takeoverResumeInFlight: Set<string>;
+  readonly decisionResumeInFlight: Set<string>;
+  readonly interactiveProfileLocks: Map<string, InteractiveProfileLock>;
+  readonly pausedLeases: Map<string, PausedBrowserLeaseEntry>;
+  readonly ephemeralRunResolvers: Map<string, EphemeralRunResolver>;
+
+  // Bound domain services
+  readonly services: HubServices;
+}

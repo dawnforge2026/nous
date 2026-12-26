@@ -1,0 +1,656 @@
+import { GuardrailError, type CoreOrchestrator } from "@nous/core-engine";
+import {
+  GuardHookDecisionSchema,
+  HubHookDefinitionSchema,
+  HubHookUpdateInputSchema,
+  type GuardHookDecision,
+  type GuardHookEventName,
+  type HookEventName,
+  type HookRunOutcome,
+  type HubHookDefinition,
+  type HubHookDefinitionInput,
+  type HubHookRunRecord,
+  type HubHookSummaryStats,
+  type HubHookUpdateInput,
+  type PermissionLevel,
+} from "@nous/protocol";
+
+export interface GuardHookHandlerContext {
+  eventName: GuardHookEventName;
+  sessionId?: string;
+  botId?: string;
+  botSlug?: string | null;
+  botName?: string | null;
+  toolName?: string;
+  args?: Record<string, unknown>;
+  userPrompt?: string;
+  currentLevel?: PermissionLevel;
+  sessionPermission?: PermissionLevel;
+}
+
+export interface ObserverHookHandlerContext {
+  eventName: HookEventName;
+  sessionId?: string;
+  botId?: string;
+  botSlug?: string | null;
+  botName?: string | null;
+  toolName?: string;
+  payload?: Record<string, unknown>;
+}
+
+export type GuardHookHandlerOutput =
+  | GuardHookDecision
+  | { decision: GuardHookDecision; reason?: string };
+
+export type LocalGuardHookHandler = (
+  ctx: GuardHookHandlerContext,
+) => GuardHookHandlerOutput | Promise<GuardHookHandlerOutput>;
+
+export type LocalObserverHookHandler = (
+  ctx: ObserverHookHandlerContext,
+) => void | Promise<void>;
+
+export interface GuardEvaluationResult {
+  decision: GuardHookDecision;
+  hookId?: string;
+  reason?: string;
+  runs: HubHookRunRecord[];
+}
+
+export interface RegisteredHookSummary extends HubHookDefinition {
+  stats: HubHookSummaryStats;
+}
+
+interface StoredHookEntry {
+  def: HubHookDefinition;
+  localGuard?: LocalGuardHookHandler;
+  localObserver?: LocalObserverHookHandler;
+}
+
+class HookTimeoutError extends Error {
+  constructor(
+    public readonly hookId: string,
+    public readonly timeoutMs: number,
+  ) {
+    super(`Hook "${hookId}" exceeded timeout of ${timeoutMs}ms`);
+    this.name = "HookTimeoutError";
+  }
+}
+
+function emptyStats(): HubHookSummaryStats {
+  return {
+    totalRuns: 0,
+    allowCount: 0,
+    denyCount: 0,
+    escalateL2Count: 0,
+    observedCount: 0,
+    timeoutCount: 0,
+    errorCount: 0,
+    lastRunAt: null,
+  };
+}
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchesPattern(pattern: string | undefined, value: string | undefined): boolean {
+  if (!pattern) return true;
+  if (!value) return false;
+  const trimmed = pattern.trim();
+  if (!trimmed || trimmed === "*") return true;
+
+  // Explicit `/regex/flags` syntax
+  if (trimmed.startsWith("/") && trimmed.length >= 2) {
+    const lastSlash = trimmed.lastIndexOf("/");
+    if (lastSlash > 0) {
+      const body = trimmed.slice(1, lastSlash);
+      const flags = trimmed.slice(lastSlash + 1);
+      try {
+        const re = new RegExp(body, flags.replace(/[^gimsu]/g, ""));
+        return re.test(value);
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  // Glob syntax (`*` wildcard) -> anchored case-insensitive match
+  if (trimmed.includes("*")) {
+    const globRegex = new RegExp(
+      `^${trimmed.split("*").map(escapeRegExp).join(".*")}$`,
+      "i",
+    );
+    return globRegex.test(value);
+  }
+
+  return value.toLowerCase() === trimmed.toLowerCase();
+}
+
+function matchesInputFilter(pattern: string | undefined, text: string): boolean {
+  if (!pattern) return true;
+  const trimmed = pattern.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith("/") && trimmed.length >= 2) {
+    const lastSlash = trimmed.lastIndexOf("/");
+    if (lastSlash > 0) {
+      const body = trimmed.slice(1, lastSlash);
+      const flags = trimmed.slice(lastSlash + 1);
+      try {
+        const re = new RegExp(body, flags.replace(/[^gimsu]/g, ""));
+        return re.test(text);
+      } catch {
+        return false;
+      }
+    }
+  }
+  return text.toLowerCase().includes(trimmed.toLowerCase());
+}
+
+function matchesBotScope(
+  filterBotId: string | undefined,
+  ctx: { botId?: string; botSlug?: string | null; botName?: string | null },
+): boolean {
+  if (!filterBotId) return true;
+  const target = filterBotId.trim().toLowerCase();
+  if (!target) return true;
+  if (ctx.botId && ctx.botId.toLowerCase() === target) return true;
+  if (ctx.botSlug && ctx.botSlug.toLowerCase() === target) return true;
+  if (ctx.botName && ctx.botName.toLowerCase() === target) return true;
+  return false;
+}
+
+async function runWithTimeout<T>(
+  hookId: string,
+  timeoutMs: number,
+  fn: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | null = null;
+  try {
+    return await Promise.race([
+      fn(controller.signal),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new HookTimeoutError(hookId, timeoutMs));
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export interface HubHookRegistryOptions {
+  webhookFetch?: typeof fetch;
+}
+
+/**
+ * Hub Lifecycle Hook Registry & Runtime Dispatcher:
+ * - **Guard hooks** (`before_tool_call`, `before_turn`): run synchronously in priority order,
+ *   return `allow | deny | escalate_l2`, NEVER downgrade permissions, and respect `failPolicy`
+ *   (default `fail_closed`) on timeouts/errors.
+ * - **Observer hooks** (`after_tool_call`, `after_turn`, `session_created`, `session_closed`,
+ *   `approval_requested`, `approval_decided`): strictly fire-and-forget, timeout-guarded,
+ *   NEVER block or crash the main loop, and persist audit rows to SQLite `hub_hook_runs`.
+ */
+export class HubHookRegistry {
+  private readonly entries = new Map<string, StoredHookEntry>();
+  private readonly inFlightObservers = new Set<Promise<void>>();
+  private readonly webhookFetch: typeof fetch;
+  private disposed = false;
+
+  constructor(
+    private readonly orchestrator: CoreOrchestrator,
+    opts?: HubHookRegistryOptions,
+  ) {
+    this.webhookFetch = opts?.webhookFetch ?? globalThis.fetch.bind(globalThis);
+  }
+
+  public registerHook(
+    rawDef: HubHookDefinitionInput,
+    opts?: {
+      localGuard?: LocalGuardHookHandler;
+      localObserver?: LocalObserverHookHandler;
+      replace?: boolean;
+    },
+  ): HubHookDefinition {
+    const inferredHandlerType =
+      opts?.localGuard || opts?.localObserver ? "local" : rawDef.handlerType;
+    const def = HubHookDefinitionSchema.parse({
+      ...rawDef,
+      ...(inferredHandlerType ? { handlerType: inferredHandlerType } : {}),
+    });
+
+    if (!opts?.replace && this.entries.has(def.id)) {
+      throw new GuardrailError("HOOK_ALREADY_EXISTS", `Hook "${def.id}" is already registered`);
+    }
+    if (def.handlerType === "local") {
+      if (def.kind === "guard" && !opts?.localGuard) {
+        throw new GuardrailError(
+          "INVALID_LOCAL_HOOK",
+          `Local guard hook "${def.id}" requires a localGuard handler`,
+        );
+      }
+      if (def.kind === "observer" && !opts?.localObserver) {
+        throw new GuardrailError(
+          "INVALID_LOCAL_HOOK",
+          `Local observer hook "${def.id}" requires a localObserver handler`,
+        );
+      }
+    }
+
+    this.entries.set(def.id, {
+      def,
+      localGuard: opts?.localGuard,
+      localObserver: opts?.localObserver,
+    });
+    return def;
+  }
+
+  public updateHook(id: string, rawPatch: HubHookUpdateInput): HubHookDefinition | null {
+    const existing = this.entries.get(id);
+    if (!existing) return null;
+    const patch = HubHookUpdateInputSchema.parse(rawPatch);
+
+    const nextCandidate: Record<string, unknown> = {
+      ...existing.def,
+    };
+    const assignNullable = (key: keyof HubHookUpdateInput) => {
+      const val = patch[key];
+      if (val === undefined) return;
+      if (val === null) {
+        delete nextCandidate[key];
+      } else {
+        nextCandidate[key] = val;
+      }
+    };
+
+    assignNullable("name");
+    assignNullable("description");
+    assignNullable("reason");
+    assignNullable("webhookUrl");
+    assignNullable("toolPattern");
+    assignNullable("botId");
+    assignNullable("inputPattern");
+
+    if (patch.events !== undefined) nextCandidate.events = patch.events;
+    if (patch.decision !== undefined) nextCandidate.decision = patch.decision;
+    if (patch.timeoutMs !== undefined) nextCandidate.timeoutMs = patch.timeoutMs;
+    if (patch.failPolicy !== undefined) nextCandidate.failPolicy = patch.failPolicy;
+    if (patch.enabled !== undefined) nextCandidate.enabled = patch.enabled;
+    if (patch.priority !== undefined) nextCandidate.priority = patch.priority;
+
+    const validated = HubHookDefinitionSchema.parse(nextCandidate);
+    existing.def = validated;
+    return validated;
+  }
+
+  public removeHook(id: string): boolean {
+    return this.entries.delete(id);
+  }
+
+  public getHook(id: string): HubHookDefinition | null {
+    return this.entries.get(id)?.def ?? null;
+  }
+
+  public listHooks(): RegisteredHookSummary[] {
+    const statsByHook = this.orchestrator.getHookRunStatsByHook();
+    return [...this.entries.values()]
+      .map((entry) => ({
+        ...entry.def,
+        stats: statsByHook[entry.def.id] ?? emptyStats(),
+      }))
+      .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
+  }
+
+  public getSummary(): {
+    total: number;
+    enabled: number;
+    guardCount: number;
+    observerCount: number;
+    runStats: HubHookSummaryStats;
+  } {
+    let enabled = 0;
+    let guardCount = 0;
+    let observerCount = 0;
+    for (const { def } of this.entries.values()) {
+      if (def.enabled) enabled += 1;
+      if (def.kind === "guard") guardCount += 1;
+      else observerCount += 1;
+    }
+    return {
+      total: this.entries.size,
+      enabled,
+      guardCount,
+      observerCount,
+      runStats: this.orchestrator.getHookRunStats(),
+    };
+  }
+
+  private enrichBotIdentity<T extends { botId?: string; botSlug?: string | null; botName?: string | null }>(
+    ctx: T,
+  ): T {
+    if (!ctx.botId || (ctx.botSlug !== undefined && ctx.botName !== undefined)) {
+      return ctx;
+    }
+    const bot = this.orchestrator.getBot(ctx.botId);
+    if (!bot) return ctx;
+    return {
+      ...ctx,
+      botSlug: bot.slug,
+      botName: bot.name,
+    };
+  }
+
+  private getMatchingEntries(
+    kind: "guard" | "observer",
+    eventName: HookEventName,
+    ctx: {
+      botId?: string;
+      botSlug?: string | null;
+      botName?: string | null;
+      toolName?: string;
+      inputText?: string;
+    },
+  ): StoredHookEntry[] {
+    const matched: StoredHookEntry[] = [];
+    for (const entry of this.entries.values()) {
+      const { def } = entry;
+      if (!def.enabled) continue;
+      if (def.kind !== kind) continue;
+      if (!def.events.includes(eventName)) continue;
+      if (!matchesBotScope(def.botId, ctx)) continue;
+      if (def.toolPattern && !matchesPattern(def.toolPattern, ctx.toolName)) continue;
+      if (def.inputPattern && !matchesInputFilter(def.inputPattern, ctx.inputText ?? "")) continue;
+      matched.push(entry);
+    }
+    matched.sort((a, b) => a.def.priority - b.def.priority || a.def.id.localeCompare(b.def.id));
+    return matched;
+  }
+
+  private safeRecordRun(params: {
+    hookId: string;
+    hookKind: "guard" | "observer";
+    eventName: HookEventName;
+    sessionId?: string;
+    botId?: string;
+    toolName?: string;
+    outcome: HookRunOutcome;
+    reason?: string;
+    durationMs: number;
+  }): HubHookRunRecord | null {
+    if (this.disposed) return null;
+    try {
+      return this.orchestrator.recordHookRun({
+        hookId: params.hookId,
+        hookKind: params.hookKind,
+        eventName: params.eventName,
+        sessionId: params.sessionId ?? null,
+        botId: params.botId ?? null,
+        toolName: params.toolName ?? null,
+        outcome: params.outcome,
+        reason: params.reason ?? null,
+        durationMs: params.durationMs,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Synchronously evaluates all matching Guard hooks for `before_tool_call` or `before_turn`.
+   * Security narrowing order: `deny` > `escalate_l2` > `allow`.
+   * Timeout or error respects each hook's `failPolicy` (defaults to `fail_closed` -> `deny`).
+   */
+  public async evaluateGuard(
+    eventName: GuardHookEventName,
+    rawCtx: Omit<GuardHookHandlerContext, "eventName">,
+  ): Promise<GuardEvaluationResult> {
+    const ctx: GuardHookHandlerContext = this.enrichBotIdentity({
+      ...rawCtx,
+      eventName,
+    });
+    const inputText =
+      ctx.userPrompt ?? (ctx.args !== undefined ? JSON.stringify(ctx.args) : "");
+    const matching = this.getMatchingEntries("guard", eventName, {
+      botId: ctx.botId,
+      botSlug: ctx.botSlug,
+      botName: ctx.botName,
+      toolName: ctx.toolName,
+      inputText,
+    });
+
+    if (matching.length === 0) {
+      return { decision: "allow", runs: [] };
+    }
+
+    const runs: HubHookRunRecord[] = [];
+    let escalated: { hookId: string; reason?: string } | null = null;
+
+    for (const entry of matching) {
+      const { def } = entry;
+      const startedAt = Date.now();
+      try {
+        const result = await runWithTimeout(def.id, def.timeoutMs, async (signal) => {
+          if (def.handlerType === "declarative") {
+            return {
+              decision: def.decision ?? "allow",
+              reason: def.reason ?? `Matched declarative guard hook "${def.id}"`,
+            };
+          }
+          if (def.handlerType === "local" && entry.localGuard) {
+            const raw = await entry.localGuard(ctx);
+            if (typeof raw === "string") {
+              return { decision: GuardHookDecisionSchema.parse(raw), reason: def.reason };
+            }
+            return {
+              decision: GuardHookDecisionSchema.parse(raw.decision),
+              reason: raw.reason ?? def.reason,
+            };
+          }
+          if (def.handlerType === "webhook" && def.webhookUrl) {
+            const res = await this.webhookFetch(def.webhookUrl, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                hookId: def.id,
+                kind: "guard",
+                ...ctx,
+              }),
+              signal,
+            });
+            if (!res.ok) {
+              throw new Error(`Webhook HTTP ${res.status}`);
+            }
+            const body = (await res.json()) as { decision?: unknown; reason?: unknown };
+            return {
+              decision: GuardHookDecisionSchema.parse(body.decision),
+              reason: typeof body.reason === "string" ? body.reason : def.reason,
+            };
+          }
+          throw new Error(`Unsupported guard hook handlerType: ${def.handlerType}`);
+        });
+
+        const durationMs = Math.max(0, Date.now() - startedAt);
+        const rec = this.safeRecordRun({
+          hookId: def.id,
+          hookKind: "guard",
+          eventName,
+          sessionId: ctx.sessionId,
+          botId: ctx.botId,
+          toolName: ctx.toolName,
+          outcome: result.decision,
+          reason: result.reason,
+          durationMs,
+        });
+        if (rec) runs.push(rec);
+
+        if (result.decision === "deny") {
+          return {
+            decision: "deny",
+            hookId: def.id,
+            reason: result.reason ?? `Denied by guard hook "${def.id}"`,
+            runs,
+          };
+        }
+        if (result.decision === "escalate_l2" && !escalated) {
+          escalated = {
+            hookId: def.id,
+            reason: result.reason ?? `Escalated to L2 by guard hook "${def.id}"`,
+          };
+        }
+      } catch (err) {
+        const durationMs = Math.max(0, Date.now() - startedAt);
+        const isTimeout =
+          err instanceof HookTimeoutError ||
+          (err instanceof Error && err.name === "AbortError");
+        const outcome: HookRunOutcome = isTimeout ? "timeout" : "error";
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const reason = isTimeout
+          ? `Guard hook "${def.id}" timed out after ${def.timeoutMs}ms (${def.failPolicy})`
+          : `Guard hook "${def.id}" failed: ${errMsg} (${def.failPolicy})`;
+
+        const rec = this.safeRecordRun({
+          hookId: def.id,
+          hookKind: "guard",
+          eventName,
+          sessionId: ctx.sessionId,
+          botId: ctx.botId,
+          toolName: ctx.toolName,
+          outcome,
+          reason,
+          durationMs,
+        });
+        if (rec) runs.push(rec);
+
+        if (def.failPolicy === "fail_closed") {
+          return {
+            decision: "deny",
+            hookId: def.id,
+            reason,
+            runs,
+          };
+        }
+      }
+    }
+
+    if (escalated) {
+      return {
+        decision: "escalate_l2",
+        hookId: escalated.hookId,
+        reason: escalated.reason,
+        runs,
+      };
+    }
+
+    return { decision: "allow", runs };
+  }
+
+  /**
+   * Fires all matching Observer hooks asynchronously without blocking or throwing into callers.
+   */
+  public dispatchObserver(
+    eventName: HookEventName,
+    rawCtx: Omit<ObserverHookHandlerContext, "eventName">,
+  ): void {
+    if (this.disposed) return;
+    const ctx: ObserverHookHandlerContext = this.enrichBotIdentity({
+      ...rawCtx,
+      eventName,
+    });
+    const inputText = ctx.payload !== undefined ? JSON.stringify(ctx.payload) : "";
+    const matching = this.getMatchingEntries("observer", eventName, {
+      botId: ctx.botId,
+      botSlug: ctx.botSlug,
+      botName: ctx.botName,
+      toolName: ctx.toolName,
+      inputText,
+    });
+    if (matching.length === 0) return;
+
+    for (const entry of matching) {
+      const task = this.executeSingleObserver(entry, ctx).finally(() => {
+        this.inFlightObservers.delete(task);
+      });
+      this.inFlightObservers.add(task);
+    }
+  }
+
+  private async executeSingleObserver(
+    entry: StoredHookEntry,
+    ctx: ObserverHookHandlerContext,
+  ): Promise<void> {
+    const { def } = entry;
+    const startedAt = Date.now();
+    try {
+      await runWithTimeout(def.id, def.timeoutMs, async (signal) => {
+        if (def.handlerType === "declarative") {
+          return;
+        }
+        if (def.handlerType === "local" && entry.localObserver) {
+          await entry.localObserver(ctx);
+          return;
+        }
+        if (def.handlerType === "webhook" && def.webhookUrl) {
+          const res = await this.webhookFetch(def.webhookUrl, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              hookId: def.id,
+              kind: "observer",
+              ...ctx,
+            }),
+            signal,
+          });
+          if (!res.ok) {
+            throw new Error(`Webhook HTTP ${res.status}`);
+          }
+          return;
+        }
+      });
+
+      this.safeRecordRun({
+        hookId: def.id,
+        hookKind: "observer",
+        eventName: ctx.eventName,
+        sessionId: ctx.sessionId,
+        botId: ctx.botId,
+        toolName: ctx.toolName,
+        outcome: "observed",
+        reason: def.reason,
+        durationMs: Math.max(0, Date.now() - startedAt),
+      });
+    } catch (err) {
+      const isTimeout =
+        err instanceof HookTimeoutError ||
+        (err instanceof Error && err.name === "AbortError");
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.safeRecordRun({
+        hookId: def.id,
+        hookKind: "observer",
+        eventName: ctx.eventName,
+        sessionId: ctx.sessionId,
+        botId: ctx.botId,
+        toolName: ctx.toolName,
+        outcome: isTimeout ? "timeout" : "error",
+        reason: isTimeout
+          ? `Observer hook "${def.id}" timed out after ${def.timeoutMs}ms`
+          : `Observer hook "${def.id}" error: ${errMsg}`,
+        durationMs: Math.max(0, Date.now() - startedAt),
+      });
+    }
+  }
+
+  public async flushObservers(): Promise<void> {
+    if (this.inFlightObservers.size === 0) return;
+    await Promise.allSettled([...this.inFlightObservers]);
+  }
+
+  public async dispose(): Promise<void> {
+    this.disposed = true;
+    await this.flushObservers();
+  }
+}

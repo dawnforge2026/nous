@@ -1,0 +1,232 @@
+import type { Hono } from "hono";
+import { WebhookChannelAdapter } from "@nous/channel-webhook";
+import { GuardrailError, IdempotencyConflictError } from "@nous/core-engine";
+import { KnowledgeGuardError } from "@nous/knowledge";
+import {
+  SESSION_COOKIE_NAME,
+  signSessionCookie,
+  timingSafeTokenEqual,
+} from "../auth.js";
+import type { HubContext } from "../context.js";
+import {
+  acceptsGzipEncoding,
+  gzipAsync,
+  HUB_JSON_GZIP_MIN_BYTES,
+} from "../utils/http-helpers.js";
+import { NodeNotConnectedError } from "../ws/node-bridge.js";
+
+/**
+ * Registers global error handling, strict Origin CORS, pre-auth routes
+ * (`/health`, `/mcp/v1/sessions/:sessionId`, `POST/DELETE /api/v1/auth/session`,
+ * `POST /api/v1/webhooks/:channelId`), `/api/v1/*` JSON gzip compression
+ * (exempting `/api/v1/web-bundle/file`), and mandatory `/api/v1/*` control-plane auth
+ * (exempting signed `GET /api/v1/artifacts/:id?token=...`).
+ */
+export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): void {
+  app.onError((err, c) => {
+    if (err instanceof IdempotencyConflictError) {
+      return c.json({ error: "IDEMPOTENCY_CONFLICT", message: err.message }, 409);
+    }
+    if (err instanceof NodeNotConnectedError) {
+      return c.json({ error: "NODE_OFFLINE", message: err.message }, 503);
+    }
+    if (err instanceof KnowledgeGuardError) {
+      const status = err.code === "KNOWLEDGE_FILE_NOT_FOUND" ? 404 : 400;
+      return c.json({ error: err.code, message: err.message }, status);
+    }
+    if (err instanceof GuardrailError) {
+      const status =
+        err.code === "NODE_OFFLINE" || err.code === "LIFECYCLE_LAUNCHER_UNAVAILABLE"
+          ? 503
+          : err.code.endsWith("_NOT_FOUND")
+            ? 404
+            : err.code.startsWith("FORBIDDEN_") ||
+                err.code.endsWith("_FORBIDDEN") ||
+                err.code === "PERMISSION_DENIED"
+              ? 403
+              : 400;
+      return c.json({ error: err.code, message: err.message }, status);
+    }
+    if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+      return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+    }
+    console.error("[nous hub] Unhandled HTTP error:", err);
+    return c.json({ error: "INTERNAL_ERROR", message: "Internal server error" }, 500);
+  });
+
+  // Strict Origin allowlist CORS (never reflect arbitrary untrusted Origins)
+  app.use("*", async (c, next) => {
+    const origin = c.req.header("origin");
+    if (origin) {
+      if (ctx.isOriginAllowed(origin, c.req.header("host"))) {
+        c.header("Access-Control-Allow-Origin", origin);
+        c.header("Access-Control-Allow-Credentials", "true");
+        c.header("Vary", "Origin");
+        c.header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
+        c.header(
+          "Access-Control-Allow-Headers",
+          "content-type,authorization,idempotency-key,x-caller-id,x-session-id,x-filename",
+        );
+        if (c.req.method === "OPTIONS") {
+          return c.body(null, 204);
+        }
+      } else if (c.req.method === "OPTIONS") {
+        return c.json({ error: "CORS_ORIGIN_DENIED" }, 403);
+      }
+    } else if (c.req.method === "OPTIONS") {
+      return c.body(null, 204);
+    }
+    await next();
+  });
+
+  // Minimal liveness probe (zero topology/channel leakage)
+  app.get("/health", (c) =>
+    c.json({
+      ok: true,
+      timestamp: Date.now(),
+    }),
+  );
+
+  // Session-scoped MCP-over-ACP HTTP JSON-RPC 2.0 endpoint (credential-isolated Hub tools!)
+  app.post("/mcp/v1/sessions/:sessionId", async (c) => {
+    const sessionId = c.req.param("sessionId");
+    const auth = c.req.header("authorization") ?? "";
+    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    if (!ctx.tools.verifySessionToken(sessionId, token)) {
+      return c.json({ error: "UNAUTHORIZED_MCP_SESSION" }, 401);
+    }
+    const body = (await c.req.json()) as {
+      jsonrpc?: string;
+      id?: string | number | null;
+      method?: string;
+      params?: Record<string, unknown>;
+    };
+    const response = await ctx.tools.handleMcpJsonRpc(sessionId, body);
+    if (
+      body.id === undefined &&
+      typeof body.method === "string" &&
+      body.method.startsWith("notifications/")
+    ) {
+      return c.body(null, 202);
+    }
+    return c.json(response);
+  });
+
+  // One-time Token -> HttpOnly Session Cookie login endpoint for Web PWA / Tauri
+  app.post("/api/v1/auth/session", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { token?: string };
+    const provided = typeof body.token === "string" ? body.token.trim() : "";
+    if (!provided || !timingSafeTokenEqual(provided, ctx.apiToken)) {
+      return c.json({ error: "UNAUTHORIZED" }, 401);
+    }
+    const maxAgeSec = 7 * 24 * 60 * 60;
+    const expiresAt = Date.now() + maxAgeSec * 1000;
+    const signed = signSessionCookie(ctx.cookieSecret, expiresAt);
+    const isHttps =
+      c.req.header("x-forwarded-proto") === "https" || c.req.url.startsWith("https://");
+    const securePart = isHttps ? "; Secure" : "";
+    c.header(
+      "Set-Cookie",
+      `${SESSION_COOKIE_NAME}=${encodeURIComponent(signed)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${securePart}`,
+    );
+    return c.json({ ok: true, expiresAt });
+  });
+
+  app.delete("/api/v1/auth/session", (c) => {
+    c.header(
+      "Set-Cookie",
+      `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
+    );
+    return c.json({ ok: true });
+  });
+
+  // Webhook channel ingress (authenticates via per-webhook HMAC signature)
+  app.post("/api/v1/webhooks/:channelId", async (c) => {
+    const channelId = c.req.param("channelId");
+    const adapter = ctx.channels.getAdapter(channelId);
+    if (!adapter || !(adapter instanceof WebhookChannelAdapter)) {
+      return c.json({ error: "WEBHOOK_CHANNEL_NOT_FOUND" }, 404);
+    }
+    const rawBody = Buffer.from(await c.req.arrayBuffer());
+    const headers: Record<string, string | undefined> = {};
+    c.req.raw.headers.forEach((v, k) => {
+      headers[k.toLowerCase()] = v;
+    });
+    const res = await adapter.handleHttpRequest({ rawBody, headers });
+    if (!res.accepted) {
+      const status =
+        res.reason === "INVALID_JSON" ? 400 : res.reason === "ADAPTER_NOT_STARTED" ? 503 : 401;
+      return c.json({ error: res.reason ?? "REJECTED" }, status);
+    }
+    return c.json({ ok: true }, 202);
+  });
+
+  // Lightweight gzip response compression for JSON responses >= 2 KB on /api/v1/*
+  app.use("/api/v1/*", async (c, next) => {
+    await next();
+    if (c.req.path === "/api/v1/web-bundle/file") return;
+    if (!acceptsGzipEncoding(c.req.header("accept-encoding"))) return;
+    const res = c.res;
+    if (!res || res.status !== 200 || !res.body) return;
+    if (res.headers.has("content-encoding")) return;
+    const contentType = res.headers.get("content-type") ?? "";
+    if (!contentType.toLowerCase().includes("application/json")) return;
+    const declaredLength = Number(res.headers.get("content-length"));
+    if (
+      Number.isFinite(declaredLength) &&
+      declaredLength > 0 &&
+      declaredLength < HUB_JSON_GZIP_MIN_BYTES
+    ) {
+      return;
+    }
+    const rawBuf = Buffer.from(await res.arrayBuffer());
+    const headers = new Headers(res.headers);
+    if (rawBuf.byteLength < HUB_JSON_GZIP_MIN_BYTES) {
+      c.res = new Response(rawBuf, {
+        status: res.status,
+        statusText: res.statusText,
+        headers,
+      });
+      return;
+    }
+    const compressed = await gzipAsync(rawBuf);
+    headers.set("content-encoding", "gzip");
+    headers.set("content-length", String(compressed.byteLength));
+    const existingVary = headers.get("vary");
+    if (!existingVary) {
+      headers.set("vary", "Accept-Encoding");
+    } else if (!existingVary.toLowerCase().includes("accept-encoding")) {
+      headers.set("vary", `${existingVary}, Accept-Encoding`);
+    }
+    c.res = new Response(compressed, {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    });
+  });
+
+  // Mandatory control-plane authentication for all remaining /api/v1/* endpoints
+  app.use("/api/v1/*", async (c, next) => {
+    const reqPath = c.req.path;
+    // Signed artifact download URLs carry their own short-lived HMAC query token
+    if (
+      c.req.method === "GET" &&
+      /^\/api\/v1\/artifacts\/[^/]+$/.test(reqPath) &&
+      Boolean(c.req.query("token"))
+    ) {
+      await next();
+      return;
+    }
+    const authed = ctx.isControlRequestAuthorized({
+      authorization: c.req.header("authorization"),
+      cookie: c.req.header("cookie"),
+    });
+    if (!authed) {
+      return c.json(
+        { error: "UNAUTHORIZED", message: "Valid Hub API Bearer token or session cookie required" },
+        401,
+      );
+    }
+    await next();
+  });
+}
