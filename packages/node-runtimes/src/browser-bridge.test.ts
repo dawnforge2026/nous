@@ -2288,19 +2288,23 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true }));
 
     const server = createServer((_req, res) => {
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-      res.end(`<!doctype html><html><head><title>Ref Test</title></head><body>
-        <label for="cn-input">Message Input</label>
-        <input id="cn-input" type="text" aria-label="Message Input" placeholder="Type here" />
-        <button id="submit-btn" type="button">Submit Form</button>
-        <div id="dom-result">INITIAL</div>
-        <script>
-          document.getElementById('submit-btn').addEventListener('click', () => {
-            const val = document.getElementById('cn-input').value;
-            document.getElementById('dom-result').textContent = 'SUBMITTED:' + val;
-          });
-        </script>
-      </body></html>`);
+      // Simulate a slight response delay (like busy CI runners / real network) to verify
+      // acquireTabLease waits for initial navigation to commit before returning.
+      setTimeout(() => {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html><html><head><title>Ref Test</title></head><body>
+          <label for="cn-input">Message Input</label>
+          <input id="cn-input" type="text" aria-label="Message Input" placeholder="Type here" />
+          <button id="submit-btn" type="button">Submit Form</button>
+          <div id="dom-result">INITIAL</div>
+          <script>
+            document.getElementById('submit-btn').addEventListener('click', () => {
+              const val = document.getElementById('cn-input').value;
+              document.getElementById('dom-result').textContent = 'SUBMITTED:' + val;
+            });
+          </script>
+        </body></html>`);
+      }, 250);
     });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
     const pagePort = (server.address() as { port: number }).port;

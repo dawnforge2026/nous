@@ -32,6 +32,7 @@ import {
 } from "./platform/process-tree.js";
 
 const DEFAULT_CLI_TIMEOUT_MS = 45_000;
+const INITIAL_TAB_NAV_WAIT_TIMEOUT_MS = 10_000;
 const MAX_CLI_OUTPUT_BYTES = 16 * 1024 * 1024;
 const MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024;
 const DEFAULT_IDLE_LEASE_TTL_MS = 35 * 60 * 1000;
@@ -984,6 +985,32 @@ export class BrowserBridge {
         }
         await this.runForEphemeral(sessionName, allowedDomains, ["tab", label]);
         this.activeTabBySession.set(sessionName, label);
+        if (startUrl !== "about:blank") {
+          await this.waitForInitialTabNavigation(
+            () =>
+              this.runForEphemeral(sessionName, allowedDomains, ["get", "url"], {
+                timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS,
+              }),
+            () =>
+              this.runForEphemeral(sessionName, allowedDomains, ["eval", "--", "document.readyState"], {
+                timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS,
+              }),
+            () =>
+              this.runForEphemeral(
+                sessionName,
+                allowedDomains,
+                ["wait", "--url", "**://**"],
+                { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+              ),
+            () =>
+              this.runForEphemeral(
+                sessionName,
+                allowedDomains,
+                ["wait", "--load", "domcontentloaded"],
+                { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+              ),
+          );
+        }
 
         const postTabs = await this.tryListRawTabsEphemeral(sessionName, allowedDomains);
         targetId = postTabs?.find((t) => t.label === label)?.targetId;
@@ -1044,6 +1071,39 @@ export class BrowserBridge {
           ]);
           await this.runForProfile(profileKey, profileDir, ["tab", label]);
           this.activeTabBySession.set(sessionName, label);
+        }
+
+        if (startUrl !== "about:blank") {
+          await this.waitForInitialTabNavigation(
+            () =>
+              this.runForProfile(profileKey, profileDir, ["get", "url"], undefined, {
+                timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS,
+              }),
+            () =>
+              this.runForProfile(
+                profileKey,
+                profileDir,
+                ["eval", "--", "document.readyState"],
+                undefined,
+                { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+              ),
+            () =>
+              this.runForProfile(
+                profileKey,
+                profileDir,
+                ["wait", "--url", "**://**"],
+                undefined,
+                { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+              ),
+            () =>
+              this.runForProfile(
+                profileKey,
+                profileDir,
+                ["wait", "--load", "domcontentloaded"],
+                undefined,
+                { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+              ),
+          );
         }
 
         const postTabs = await this.tryListRawTabs(profileKey, profileDir);
@@ -2737,6 +2797,32 @@ export class BrowserBridge {
     } catch {
       this.activeTabBySession.delete(sessionName);
       return false;
+    }
+  }
+
+  private async waitForInitialTabNavigation(
+    getUrl: () => Promise<{ stdout: string; stderr: string }>,
+    getReadyState: () => Promise<{ stdout: string; stderr: string }>,
+    waitUrl: () => Promise<unknown>,
+    waitDomReady: () => Promise<unknown>,
+  ): Promise<void> {
+    // `agent-browser tab new -- <url>` is fire-and-forget (CDP Target.createTarget) and can
+    // return while the new tab is still on `about:blank` or mid-load (especially on busy
+    // Windows CI runners or slower servers). Only invoke `wait` when the tab is still on
+    // `about:blank` or `document.readyState === "loading"` so already-loaded pages and
+    // mock executors incur zero extra `wait` calls.
+    const urlRes = await getUrl().catch(() => null);
+    const currentUrl = urlRes?.stdout.trim() ?? "";
+    if (/^about:blank$/i.test(currentUrl)) {
+      await waitUrl().catch(() => undefined);
+      await waitDomReady().catch(() => undefined);
+      return;
+    }
+    if (looksLikeBrowserUrl(currentUrl)) {
+      const stateRes = await getReadyState().catch(() => null);
+      if (/^\s*["']?loading["']?\s*$/im.test(stateRes?.stdout ?? "")) {
+        await waitDomReady().catch(() => undefined);
+      }
     }
   }
 
