@@ -48,8 +48,10 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  answerDecision,
   bindSessionToWorkstream,
   cancelBrowserTakeover,
+  dismissDecision,
   fetchSessionEvents,
   fetchSessionRolloverChain,
   formatCompactNumber,
@@ -63,6 +65,7 @@ import {
   WORKSTREAM_STAGE_PRESETS,
   type BotSummary,
   type BrowserTakeoverRecord,
+  type DecisionRequestRecord,
   type DurableEventRecord,
   type LiveStepUsage,
   type NodeSummary,
@@ -98,8 +101,10 @@ import {
   type ToolExecutionStep,
   type TurnApprovalItem,
   type TurnChildReportItem,
+  type TurnDecisionItem,
   type TurnTakeoverItem,
 } from "../lib/chat-stream.js";
+import { DecisionCard } from "./DecisionCard.js";
 import {
   computeContextWaterLevel,
   formatRolloverBadge,
@@ -234,6 +239,8 @@ export interface ConversationStageProps {
   onPromoteToWorkstream?: (session: SessionSummary) => void;
   /** Optional live open browser takeovers from inbox for instant waiting_human -> in_progress status sync. */
   pendingTakeovers?: BrowserTakeoverRecord[];
+  /** Optional live pending decision cards from inbox for instant status sync. */
+  pendingDecisions?: DecisionRequestRecord[];
   /** Optional handler to deep-link into BrowserTakeoverView for a specific takeover/profile. */
   onOpenBrowserTakeover?: (params: BrowserTakeoverRouteParams) => void;
   onRefresh: () => void;
@@ -2164,25 +2171,35 @@ function BrowserTakeoverCard({
 type TurnChronologicalBlock =
   | { kind: "tools"; key: string; tools: ToolExecutionStep[] }
   | { kind: "approval"; key: string; approval: TurnApprovalItem }
-  | { kind: "takeover"; key: string; takeover: TurnTakeoverItem };
+  | { kind: "takeover"; key: string; takeover: TurnTakeoverItem }
+  | { kind: "decision"; key: string; decision: TurnDecisionItem };
 
 /**
- * Interleaves tool execution batches, L2 approval cards, and browser takeover cards in real
- * chronological `seq` order within a turn's unified Assistant Message Shell (PR-B-3 #1 / PR-2).
+ * Interleaves tool execution batches, L2 approval cards, browser takeover cards, and
+ * structured decision cards in real chronological `seq` order within a turn's unified Assistant Message Shell.
  */
 function buildChronologicalWorkBlocks(
   turn: ConversationTurn,
   turnEvents: DurableEventRecord[],
 ): TurnChronologicalBlock[] {
   const takeovers = turn.takeovers ?? [];
-  if (turn.tools.length === 0 && turn.approvals.length === 0 && takeovers.length === 0) return [];
-  if (turn.approvals.length === 0 && takeovers.length === 0) {
+  const decisions = turn.decisions ?? [];
+  if (
+    turn.tools.length === 0 &&
+    turn.approvals.length === 0 &&
+    takeovers.length === 0 &&
+    decisions.length === 0
+  ) {
+    return [];
+  }
+  if (turn.approvals.length === 0 && takeovers.length === 0 && decisions.length === 0) {
     return [{ kind: "tools", key: `tools_${turn.turnIndex}_0`, tools: turn.tools }];
   }
 
   const seqByEventId = new Map<string, number>();
   const seqByApprovalId = new Map<string, number>();
   const seqByTakeoverId = new Map<string, number>();
+  const seqByDecisionId = new Map<string, number>();
   for (const evt of turnEvents) {
     seqByEventId.set(evt.eventId, evt.seq);
     if (evt.kind === "approval_req") {
@@ -2191,13 +2208,17 @@ function buildChronologicalWorkBlocks(
     } else if (evt.kind === "browser_takeover_req") {
       const tid = String(evt.payload?.takeoverId ?? evt.payload?.id ?? "");
       if (tid && !seqByTakeoverId.has(tid)) seqByTakeoverId.set(tid, evt.seq);
+    } else if (evt.kind === "decision_requested") {
+      const did = String(evt.payload?.decisionId ?? evt.payload?.id ?? "");
+      if (did && !seqByDecisionId.has(did)) seqByDecisionId.set(did, evt.seq);
     }
   }
 
   type TaggedItem =
     | { kind: "tool"; seq: number; order: number; step: ToolExecutionStep }
     | { kind: "approval"; seq: number; order: number; approval: TurnApprovalItem }
-    | { kind: "takeover"; seq: number; order: number; takeover: TurnTakeoverItem };
+    | { kind: "takeover"; seq: number; order: number; takeover: TurnTakeoverItem }
+    | { kind: "decision"; seq: number; order: number; decision: TurnDecisionItem };
 
   const items: TaggedItem[] = [];
   turn.tools.forEach((step, idx) => {
@@ -2222,6 +2243,15 @@ function buildChronologicalWorkBlocks(
       seq: seqByTakeoverId.get(takeover.takeoverId) ?? (turn.tools.length + turn.approvals.length + idx),
       order: turn.tools.length + turn.approvals.length + idx,
       takeover,
+    });
+  });
+  decisions.forEach((decision, idx) => {
+    const base = turn.tools.length + turn.approvals.length + takeovers.length + idx;
+    items.push({
+      kind: "decision",
+      seq: seqByDecisionId.get(decision.decisionId) ?? base,
+      order: base,
+      decision,
     });
   });
 
@@ -2251,12 +2281,19 @@ function buildChronologicalWorkBlocks(
         key: `appr_${item.approval.approvalId}`,
         approval: item.approval,
       });
-    } else {
+    } else if (item.kind === "takeover") {
       flushTools();
       blocks.push({
         kind: "takeover",
         key: `takeover_${item.takeover.takeoverId}`,
         takeover: item.takeover,
+      });
+    } else {
+      flushTools();
+      blocks.push({
+        kind: "decision",
+        key: `decision_${item.decision.decisionId}`,
+        decision: item.decision,
       });
     }
   }
@@ -2517,6 +2554,7 @@ export function ConversationStage({
   onOpenWorkstream,
   onPromoteToWorkstream,
   pendingTakeovers = [],
+  pendingDecisions = [],
   onOpenBrowserTakeover,
   onRefresh,
   onOpenInspector,
@@ -2524,9 +2562,14 @@ export function ConversationStage({
 }: ConversationStageProps) {
   const confirm = useConfirm();
   const [cancellingTakeoverId, setCancellingTakeoverId] = useState<string | null>(null);
+  const [busyDecisionId, setBusyDecisionId] = useState<string | null>(null);
   const liveTakeoverStatusById = useMemo(
     () => new Map(pendingTakeovers.map((tk) => [tk.id, tk.status])),
     [pendingTakeovers],
+  );
+  const liveDecisionById = useMemo(
+    () => new Map(pendingDecisions.map((d) => [d.id, d])),
+    [pendingDecisions],
   );
 
   // Seamless continuous rollover stream identity & multi-generation stitching (§4.2, §4.3)
@@ -3979,6 +4022,38 @@ export function ConversationStage({
     }
   }
 
+  async function handleAnswerDecision(
+    decisionId: string,
+    payload: { selectedOptionIds?: string[]; customText?: string },
+  ) {
+    setBusyDecisionId(decisionId);
+    try {
+      const res = await answerDecision(hubUrl, decisionId, {
+        ...payload,
+        answeredBy: "owner-cockpit",
+      });
+      toast.success(res.resumed ? "已提交决策，Bot 正在恢复执行" : "已提交决策");
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "提交决策失败");
+    } finally {
+      setBusyDecisionId(null);
+    }
+  }
+
+  async function handleDismissDecision(decisionId: string) {
+    setBusyDecisionId(decisionId);
+    try {
+      await dismissDecision(hubUrl, decisionId, { dismissedBy: "owner-cockpit" });
+      toast.info("已忽略此决策卡片");
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "忽略决策失败");
+    } finally {
+      setBusyDecisionId(null);
+    }
+  }
+
   // Inline rollback MUST always use Radix ConfirmDialog (P0-01, P0-09)
   async function handleInlineRollback(cp: CheckpointSummary) {
     if (isRunning || sending || rollingBackTurn !== null) return;
@@ -4267,6 +4342,7 @@ export function ConversationStage({
         turn.delegations.length > 0 ||
         turn.approvals.length > 0 ||
         (turn.takeovers?.length ?? 0) > 0 ||
+        (turn.decisions?.length ?? 0) > 0 ||
         turn.assistantFinal ||
         turn.error ||
         turn.cancelled ||
@@ -4580,7 +4656,7 @@ export function ConversationStage({
                   )}
                   onResolve={(id, decision) => void handleResolveApproval(id, decision)}
                 />
-              ) : (
+              ) : block.kind === "takeover" ? (
                 <BrowserTakeoverCard
                   key={block.key}
                   hubUrl={hubUrl}
@@ -4597,6 +4673,31 @@ export function ConversationStage({
                   cancelling={cancellingTakeoverId === block.takeover.takeoverId}
                   onTakeover={onOpenBrowserTakeover}
                   onCancel={(id) => void handleCancelTakeover(id)}
+                />
+              ) : (
+                <DecisionCard
+                  key={block.key}
+                  theme={theme}
+                  busy={busyDecisionId === block.decision.decisionId}
+                  decision={{
+                    id: block.decision.decisionId,
+                    sessionId: segmentSessionId,
+                    title: block.decision.title,
+                    contextMd: block.decision.contextMd,
+                    question: block.decision.question,
+                    options: block.decision.options,
+                    multiSelect: block.decision.multiSelect,
+                    allowCustomText: block.decision.allowCustomText,
+                    status: liveDecisionById.get(block.decision.decisionId)?.status ?? block.decision.status,
+                    selectedOptionIds: block.decision.selectedOptionIds,
+                    selectedLabels: block.decision.selectedLabels,
+                    customText: block.decision.customText,
+                    answeredBy: block.decision.answeredBy,
+                    createdAt: block.decision.createdAt,
+                    answeredAt: block.decision.answeredAt,
+                  }}
+                  onAnswer={(id, payload) => void handleAnswerDecision(id, payload)}
+                  onDismiss={(id) => void handleDismissDecision(id)}
                 />
               ),
             )}

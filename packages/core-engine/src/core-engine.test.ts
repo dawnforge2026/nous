@@ -5822,11 +5822,11 @@ describe("@nous/core-engine", () => {
       .run(now, now);
     raw.close();
 
-    // First upgrade v11 -> v12
+    // First upgrade v11 -> current schema (>= v12)
     const migrated = new CoreDatabase(dbPath);
-    expect(SCHEMA_VERSION).toBe(12);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(12);
     const meta = migrated.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get() as { value: string };
-    expect(meta.value).toBe("12");
+    expect(meta.value).toBe(String(SCHEMA_VERSION));
 
     // Verify tables & indexes exist
     const tables = migrated.db
@@ -6346,5 +6346,126 @@ describe("@nous/core-engine", () => {
     ]);
 
     db.close();
+  });
+
+  it("v0.8.0 Wave 1: migrates DB v12 -> v13 idempotently, supports atomic one-shot wakeups, decision_requests lifecycle, and frozen session effectiveToolGroups", () => {
+    const dbPath = join(tmpdir(), `nous-v13-mig-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.db`);
+    tempDirs.push(dbPath, `${dbPath}-wal`, `${dbPath}-shm`);
+
+    // Seed a legacy v12 SQLite DB lacking cron_jobs one-shot columns, decision_requests, and sessions.effective_tool_groups_json
+    const raw = new DatabaseSync(dbPath);
+    const now = Date.now();
+    raw.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '12');
+      CREATE TABLE nodes (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, arch TEXT NOT NULL,
+        public_key TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'offline', capabilities TEXT NOT NULL DEFAULT '{}',
+        allowed_roots TEXT NOT NULL DEFAULT '[]', last_heartbeat INTEGER NOT NULL,
+        cpu_load_pct REAL, memory_used_mb REAL, agent_version TEXT, offline_dismissed_at INTEGER, meta_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE TABLE bots (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, default_node_id TEXT NOT NULL,
+        default_provider TEXT NOT NULL, default_model TEXT NOT NULL, default_effort TEXT NOT NULL DEFAULT 'medium',
+        permission_policy TEXT NOT NULL DEFAULT 'L1', max_delegation_depth INTEGER NOT NULL DEFAULT 3,
+        token_budget_per_root INTEGER NOT NULL DEFAULT 10000000, home_dir TEXT NOT NULL,
+        enabled_skills TEXT NOT NULL DEFAULT '[]', config_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, node_id TEXT NOT NULL, parent_session_id TEXT,
+        root_session_id TEXT NOT NULL, edge_kind TEXT NOT NULL DEFAULT 'root', logical_lane_id TEXT,
+        delegation_depth INTEGER NOT NULL DEFAULT 0, entity_key TEXT, title TEXT, source TEXT,
+        project_id TEXT, workstream_id TEXT, stage_tag TEXT, context_mode TEXT NOT NULL DEFAULT 'standard',
+        worktree_id TEXT, worktree_path TEXT, branch_name TEXT, provider TEXT NOT NULL, model TEXT NOT NULL,
+        effort TEXT NOT NULL DEFAULT 'medium', context_window_tokens INTEGER NOT NULL DEFAULT 200000,
+        last_turn_input_tokens INTEGER NOT NULL DEFAULT 0, last_turn_context_tokens INTEGER,
+        peak_context_tokens INTEGER NOT NULL DEFAULT 0, native_session_ref TEXT, generation INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'idle', turn_count INTEGER NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0,
+        total_input_tokens INTEGER NOT NULL DEFAULT 0, total_cached_tokens INTEGER NOT NULL DEFAULT 0,
+        total_output_tokens INTEGER NOT NULL DEFAULT 0, continuity_brief TEXT, rolled_over_to TEXT,
+        latest_plan_json TEXT, archived INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE cron_jobs (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, cron_expression TEXT NOT NULL, timezone TEXT,
+        kind TEXT NOT NULL, bot_id TEXT, session_id TEXT, cwd TEXT, prompt TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1, last_run_at INTEGER, created_at INTEGER NOT NULL
+      );
+    `);
+    raw
+      .prepare("INSERT INTO nodes (id, name, platform, arch, public_key, status, last_heartbeat) VALUES ('n1', 'Node1', 'linux', 'x64', 'pk', 'online', ?)")
+      .run(now);
+    raw
+      .prepare("INSERT INTO bots (id, name, default_node_id, default_provider, default_model, home_dir, updated_at) VALUES ('b1', 'Bot1', 'n1', 'codex-acp', 'gpt-5-codex', '/tmp', ?)")
+      .run(now);
+    raw
+      .prepare("INSERT INTO sessions (id, bot_id, node_id, root_session_id, logical_lane_id, provider, model, created_at, updated_at) VALUES ('s_legacy', 'b1', 'n1', 's_legacy', 's_legacy', 'codex-acp', 'gpt-5-codex', ?, ?)")
+      .run(now, now);
+    raw
+      .prepare("INSERT INTO cron_jobs (id, name, cron_expression, kind, bot_id, prompt, enabled, created_at) VALUES ('c_legacy', 'Daily', '0 9 * * *', 'turn', 'b1', 'Hi', 1, ?)")
+      .run(now);
+    raw.close();
+
+    // Upgrade v12 -> v13
+    const migrated = new CoreDatabase(dbPath);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(13);
+    const meta = migrated.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get() as { value: string };
+    expect(meta.value).toBe(String(SCHEMA_VERSION));
+
+    const orch = new CoreOrchestrator(migrated, new CoreEventBus());
+    // Legacy session has null effectiveToolGroups (graceful fallback)
+    expect(orch.getSession("s_legacy")?.effectiveToolGroups).toBeNull();
+    // Legacy recurring cron preserves scheduleMode='recurring'
+    expect(orch.getCronJob("c_legacy")?.scheduleMode).toBe("recurring");
+
+    // New session freezes effectiveToolGroups excluding 'computer' (no desktopCua node)
+    const fresh = orch.createSession({ botId: "b1" });
+    expect(fresh.effectiveToolGroups).toBeTruthy();
+    expect(fresh.effectiveToolGroups).not.toContain("computer");
+    expect(fresh.effectiveToolGroups).toContain("scheduling");
+    expect(fresh.effectiveToolGroups).toContain("decisions");
+
+    // Atomic one-shot claim fires strictly once
+    const runAt = Date.now() + 30_000;
+    const wkp = orch.createCronJob({
+      name: "Once",
+      scheduleMode: "once",
+      runAt,
+      kind: "turn",
+      botId: "b1",
+      sessionId: fresh.id,
+      prompt: "Check result",
+    });
+    expect(orch.claimOneShotCronJob(wkp.id, runAt - 1)).toBe(false);
+    expect(orch.claimOneShotCronJob(wkp.id, runAt)).toBe(true);
+    expect(orch.claimOneShotCronJob(wkp.id, runAt + 5_000)).toBe(false);
+    expect(orch.getCronJob(wkp.id)?.enabled).toBe(false);
+    expect(orch.getCronJob(wkp.id)?.firedAt).toBe(runAt);
+
+    // Direct owner reply auto-supersedes pending decision on that session
+    const dec = orch.createDecisionRequest({
+      sessionId: fresh.id,
+      title: "Pick path",
+      question: "Option A or B?",
+      options: [{ label: "A" }, { label: "B" }],
+    });
+    expect(orch.hasPendingDecision(fresh.id)).toBe(true);
+    orch.submitTurn({
+      callerId: "web",
+      requestId: "direct-reply-supersede",
+      sessionId: fresh.id,
+      cwd: "/tmp",
+      userPrompt: "Let's just do option C instead",
+    });
+    expect(orch.getDecisionRequest(dec.id)?.status).toBe("superseded");
+    expect(orch.hasPendingDecision(fresh.id)).toBe(false);
+
+    // Reopen DB to verify v13 migration idempotency
+    migrated.close();
+    const reopened = new CoreDatabase(dbPath);
+    const orch2 = new CoreOrchestrator(reopened, new CoreEventBus());
+    expect(orch2.getDecisionRequest(dec.id)?.status).toBe("superseded");
+    expect(orch2.getSession(fresh.id)?.effectiveToolGroups).toEqual(fresh.effectiveToolGroups);
+    reopened.close();
   });
 });

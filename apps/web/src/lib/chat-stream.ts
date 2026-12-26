@@ -2,6 +2,8 @@ import type {
   BrowserSsoStatus,
   BrowserTakeoverOrigin,
   BrowserTakeoverStatus,
+  DecisionOption,
+  DecisionStatus,
   DurableEventRecord,
   SessionSummary,
   UploadedArtifactRef,
@@ -365,6 +367,24 @@ export interface TurnTakeoverItem {
   resolvedAt?: number;
 }
 
+export interface TurnDecisionItem {
+  decisionId: string;
+  title: string;
+  contextMd?: string;
+  question: string;
+  options: DecisionOption[];
+  multiSelect: boolean;
+  allowCustomText: boolean;
+  status: DecisionStatus;
+  selectedOptionIds?: string[];
+  selectedLabels?: string[];
+  customText?: string;
+  answeredBy?: string;
+  reason?: string;
+  createdAt: number;
+  answeredAt?: number;
+}
+
 export interface TurnChildReportItem {
   eventId: string;
   botName: string;
@@ -389,6 +409,7 @@ export interface ConversationTurn {
   tools: ToolExecutionStep[];
   approvals: TurnApprovalItem[];
   takeovers: TurnTakeoverItem[];
+  decisions: TurnDecisionItem[];
   delegations: SessionSummary[];
   thinkingText?: string;
   thinkingDurationMs?: number;
@@ -627,6 +648,11 @@ function settleTurnAsCancelled(turn: ConversationTurn): void {
       tk.status = "cancelled";
     }
   }
+  for (const dec of turn.decisions) {
+    if (dec.status === "pending") {
+      dec.status = "superseded";
+    }
+  }
 }
 
 function settleTurnAsFailed(turn: ConversationTurn): void {
@@ -651,6 +677,7 @@ function isTurnNonEmpty(turn: ConversationTurn): boolean {
       turn.tools.length > 0 ||
       turn.approvals.length > 0 ||
       turn.takeovers.length > 0 ||
+      turn.decisions.length > 0 ||
       turn.delegations.length > 0 ||
       turn.thinkingText ||
       turn.assistantFinal ||
@@ -681,6 +708,7 @@ export function buildConversationTimeline(
         tools: [],
         approvals: [],
         takeovers: [],
+        decisions: [],
         delegations: [],
       };
       turns.set(turnIndex, t);
@@ -698,6 +726,18 @@ export function buildConversationTimeline(
       ssoStatus?: BrowserSsoStatus;
       resolutionNote?: string;
       resolvedAt: number;
+    }
+  >();
+  const resolvedDecisions = new Map<
+    string,
+    {
+      status: DecisionStatus;
+      selectedOptionIds?: string[];
+      selectedLabels?: string[];
+      customText?: string;
+      answeredBy?: string;
+      reason?: string;
+      answeredAt: number;
     }
   >();
   for (const evt of events) {
@@ -722,6 +762,37 @@ export function buildConversationTimeline(
             ? { resolutionNote: p.resolutionNote.trim() }
             : {}),
           resolvedAt: evt.createdAt,
+        });
+      }
+    } else if (evt.kind === "decision_answered" || evt.kind === "decision_dismissed") {
+      const p = evt.payload ?? {};
+      const id = String(p.decisionId ?? p.id ?? "");
+      if (id) {
+        const rawStatus = String(p.status ?? (evt.kind === "decision_answered" ? "answered" : "dismissed"));
+        const status: DecisionStatus =
+          rawStatus === "answered" || rawStatus === "dismissed" || rawStatus === "superseded"
+            ? rawStatus
+            : evt.kind === "decision_answered"
+              ? "answered"
+              : "dismissed";
+        resolvedDecisions.set(id, {
+          status,
+          ...(Array.isArray(p.selectedOptionIds)
+            ? { selectedOptionIds: p.selectedOptionIds.filter((x): x is string => typeof x === "string") }
+            : {}),
+          ...(Array.isArray(p.selectedLabels)
+            ? { selectedLabels: p.selectedLabels.filter((x): x is string => typeof x === "string") }
+            : {}),
+          ...(typeof p.customText === "string" && p.customText.trim()
+            ? { customText: p.customText.trim() }
+            : {}),
+          ...(typeof p.answeredBy === "string" && p.answeredBy.trim()
+            ? { answeredBy: p.answeredBy.trim() }
+            : {}),
+          ...(typeof p.reason === "string" && p.reason.trim()
+            ? { reason: p.reason.trim() }
+            : {}),
+          answeredAt: typeof p.answeredAt === "number" ? p.answeredAt : evt.createdAt,
         });
       }
     }
@@ -970,6 +1041,48 @@ export function buildConversationTimeline(
           turn.takeovers[existingIdx] = item;
         } else {
           turn.takeovers.push(item);
+        }
+        break;
+      }
+      case "decision_requested": {
+        const decisionId = String(p.decisionId ?? p.id ?? "");
+        if (!decisionId) break;
+        const resolved = resolvedDecisions.get(decisionId);
+        const rawOptions = Array.isArray(p.options) ? p.options : [];
+        const options: DecisionOption[] = rawOptions
+          .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
+          .map((o, idx) => ({
+            id: typeof o.id === "string" && o.id.trim() ? o.id.trim() : `opt_${idx + 1}`,
+            label: typeof o.label === "string" ? o.label : `Option ${idx + 1}`,
+            ...(typeof o.description === "string" && o.description.trim()
+              ? { description: o.description.trim() }
+              : {}),
+            ...(o.recommended === true ? { recommended: true } : {}),
+          }));
+        const item: TurnDecisionItem = {
+          decisionId,
+          title: String(p.title ?? "需要你做决策"),
+          ...(typeof p.contextMd === "string" && p.contextMd.trim()
+            ? { contextMd: p.contextMd.trim() }
+            : {}),
+          question: String(p.question ?? ""),
+          options,
+          multiSelect: Boolean(p.multiSelect),
+          allowCustomText: p.allowCustomText !== false,
+          status: resolved?.status ?? "pending",
+          ...(resolved?.selectedOptionIds ? { selectedOptionIds: resolved.selectedOptionIds } : {}),
+          ...(resolved?.selectedLabels ? { selectedLabels: resolved.selectedLabels } : {}),
+          ...(resolved?.customText ? { customText: resolved.customText } : {}),
+          ...(resolved?.answeredBy ? { answeredBy: resolved.answeredBy } : {}),
+          ...(resolved?.reason ? { reason: resolved.reason } : {}),
+          createdAt: evt.createdAt,
+          ...(resolved?.answeredAt ? { answeredAt: resolved.answeredAt } : {}),
+        };
+        const existingIdx = turn.decisions.findIndex((d) => d.decisionId === decisionId);
+        if (existingIdx >= 0) {
+          turn.decisions[existingIdx] = item;
+        } else {
+          turn.decisions.push(item);
         }
         break;
       }

@@ -38,11 +38,15 @@ import {
   formatRelativeTime,
   getSessionDisplayTitle,
   hubFetch,
+  MCP_TOOL_GROUP_META,
+  MCP_TOOL_GROUP_PRESETS,
+  MCP_TOOL_GROUPS,
   normalizePermissionCapability,
   utf8ByteLength,
   type BotSummary,
   type CronJobRecord,
   type KnowledgeTreeResponse,
+  type McpToolGroup,
   type NodeSummary,
   type PermissionCapability,
   type ProjectSummary,
@@ -340,6 +344,9 @@ export function BotHubView({
   const [skillPacksList, setSkillPacksList] = useState<string[]>(() =>
     normalizeStringList(bot.skillPacks ?? []),
   );
+  const [toolGroupsList, setToolGroupsList] = useState<McpToolGroup[]>(() =>
+    [...(bot.toolGroups ?? [])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+  );
   const [skillInputDraft, setSkillInputDraft] = useState("");
   const [skillDropdownOpen, setSkillDropdownOpen] = useState(false);
   const [packInputDraft, setPackInputDraft] = useState("");
@@ -381,6 +388,7 @@ export function BotHubView({
     setHomeDir(targetBot.homeDir);
     setEnabledSkillsList(normalizeStringList(targetBot.enabledSkills ?? []));
     setSkillPacksList(normalizeStringList(targetBot.skillPacks ?? []));
+    setToolGroupsList([...(targetBot.toolGroups ?? [])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
     setSkillInputDraft("");
     setPackInputDraft("");
     setMaxDelegationDepth(String(targetBot.maxDelegationDepth ?? 3));
@@ -479,6 +487,8 @@ export function BotHubView({
     const baseHome = bot.homeDir.trim();
     const baseSkills = normalizeStringList(bot.enabledSkills ?? []);
     const basePacks = normalizeStringList(bot.skillPacks ?? []);
+    const baseToolGroups = [...(bot.toolGroups ?? [])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const curToolGroups = [...toolGroupsList].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     const baseDepth = parseMaxDelegationDepth(bot.maxDelegationDepth ?? 3, 3);
     const baseBudget =
       bot.tokenBudgetPerRoot !== undefined && bot.tokenBudgetPerRoot !== null
@@ -505,6 +515,7 @@ export function BotHubView({
       homeDir.trim() !== baseHome ||
       !stringListsEqual(enabledSkillsList, baseSkills) ||
       !stringListsEqual(skillPacksList, basePacks) ||
+      !stringListsEqual(curToolGroups, baseToolGroups) ||
       curDepth !== baseDepth ||
       budgetChanged
     );
@@ -522,6 +533,7 @@ export function BotHubView({
     homeDir,
     enabledSkillsList,
     skillPacksList,
+    toolGroupsList,
     maxDelegationDepth,
     tokenBudgetPerRoot,
   ]);
@@ -888,6 +900,37 @@ export function BotHubView({
     );
   }
 
+  function toggleToolGroup(group: McpToolGroup) {
+    setToolGroupsList((prev) => {
+      if (prev.length === 0) {
+        // Transitioning from default (auto) to explicit subset
+        const next = new Set<McpToolGroup>(MCP_TOOL_GROUPS);
+        if (group !== "core") next.delete(group);
+        return [...next].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      }
+      if (group === "core") return prev; // core is always included in explicit toolGroups
+      const next = new Set<McpToolGroup>(prev);
+      next.add("core");
+      if (next.has(group)) {
+        next.delete(group);
+      } else {
+        next.add(group);
+      }
+      return [...next].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    });
+  }
+
+  function applyToolGroupPreset(preset: keyof typeof MCP_TOOL_GROUP_PRESETS | "default") {
+    if (preset === "default") {
+      setToolGroupsList([]);
+      return;
+    }
+    const groups = [...MCP_TOOL_GROUP_PRESETS[preset].groups].sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    setToolGroupsList(groups);
+  }
+
   async function handleSaveSettings(e: React.FormEvent) {
     e.preventDefault();
     if (!isConfigDirty) return;
@@ -902,6 +945,9 @@ export function BotHubView({
     try {
       const enabledSkills = normalizeStringList(enabledSkillsList);
       const skillPacks = normalizeStringList(skillPacksList);
+      const normalizedToolGroups = [...new Set(toolGroupsList)].sort((a, b) =>
+        a < b ? -1 : a > b ? 1 : 0,
+      );
       const parsedDepth = parseMaxDelegationDepth(maxDelegationDepth, 3);
 
       await hubFetch(hubUrl, `/api/v1/bots/${encodeURIComponent(bot.id)}`, {
@@ -919,6 +965,7 @@ export function BotHubView({
           homeDir: homeDir.trim(),
           enabledSkills,
           skillPacks,
+          toolGroups: normalizedToolGroups.length > 0 ? normalizedToolGroups : null,
           maxDelegationDepth: parsedDepth,
           ...(parsedBudget !== undefined ? { tokenBudgetPerRoot: parsedBudget } : {}),
         }),
@@ -1519,7 +1566,12 @@ export function BotHubView({
                 const promptText = job.prompt ?? "";
                 const isLongPrompt = promptText.length > 120 || promptText.includes("\n");
                 const isPromptExpanded = Boolean(expandedCronPrompts[job.id]);
-                const humanSchedule = describeCronExpression(job.cronExpr);
+                const isOnce = job.scheduleMode === "once";
+                const humanSchedule = isOnce
+                  ? job.runAt
+                    ? `一次性唤醒 · ${new Date(job.runAt).toLocaleString()}`
+                    : "一次性唤醒"
+                  : describeCronExpression(job.cronExpr);
 
                 return (
                   <div
@@ -1547,18 +1599,20 @@ export function BotHubView({
                         <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
                           <strong style={{ fontSize: 14 }}>{job.name}</strong>
                           <span className="ui-badge ui-badge-accent">{humanSchedule}</span>
-                          <span
-                            className="ui-badge mono"
-                            style={{
-                              maxWidth: "100%",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                            }}
-                          >
-                            {job.cronExpr} · {job.timezone || "UTC"}
-                          </span>
+                          {!isOnce && (
+                            <span
+                              className="ui-badge mono"
+                              style={{
+                                maxWidth: "100%",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                              }}
+                            >
+                              {job.cronExpr} · {job.timezone || "UTC"}
+                            </span>
+                          )}
                           <span className={`ui-badge ${job.enabled ? "ui-badge-ok" : ""}`}>
-                            {job.enabled ? "已启用" : "已暂停"}
+                            {isOnce && job.firedAt ? "已触发" : job.enabled ? "已启用" : "已暂停"}
                           </span>
                         </div>
                         <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4 }}>
@@ -2336,6 +2390,110 @@ export function BotHubView({
                     )}
                   </div>
                 </div>
+              </div>
+            </section>
+
+            {/* Card 5: Cache-Safe MCP Tool Groups Pruning (v0.8.0 Wave 1) */}
+            <section
+              data-testid="bot-tool-groups-section"
+              style={{
+                border: "1px solid var(--border-hairline)",
+                borderRadius: "var(--radius-md)",
+                padding: 16,
+                background: "var(--bg-surface)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 12,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <div>
+                  <div style={{ fontSize: 13.5, fontWeight: 650 }}>MCP 工具分组裁剪 (toolGroups)</div>
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
+                    在会话创建时冻结工具清单并按 ASCII 排序以保护 LLM KV Prefix Cache 命中率；修改仅对新会话生效。
+                  </div>
+                </div>
+                <span className="ui-badge mono">
+                  {toolGroupsList.length === 0 ? "默认 (自动检测)" : `已选 ${toolGroupsList.length} 组`}
+                </span>
+              </div>
+
+              {/* Preset buttons */}
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                <button
+                  type="button"
+                  className={`ui-btn ui-btn-xs ${toolGroupsList.length === 0 ? "ui-btn-primary" : ""}`}
+                  onClick={() => applyToolGroupPreset("default")}
+                >
+                  默认 (自动)
+                </button>
+                {(Object.keys(MCP_TOOL_GROUP_PRESETS) as Array<keyof typeof MCP_TOOL_GROUP_PRESETS>).map(
+                  (presetKey) => {
+                    const preset = MCP_TOOL_GROUP_PRESETS[presetKey];
+                    const sortedPreset = [...preset.groups].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+                    const isActive =
+                      toolGroupsList.length > 0 && stringListsEqual(toolGroupsList, sortedPreset);
+                    return (
+                      <button
+                        key={presetKey}
+                        type="button"
+                        className={`ui-btn ui-btn-xs ${isActive ? "ui-btn-primary" : ""}`}
+                        onClick={() => applyToolGroupPreset(presetKey)}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  },
+                )}
+              </div>
+
+              {/* Toggleable group chips */}
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 220px), 1fr))",
+                  gap: 8,
+                }}
+              >
+                {MCP_TOOL_GROUPS.map((grp) => {
+                  const meta = MCP_TOOL_GROUP_META[grp];
+                  const isDefaultAuto = toolGroupsList.length === 0;
+                  const enabled = isDefaultAuto || toolGroupsList.includes(grp);
+                  const lockedCore = !isDefaultAuto && grp === "core";
+                  return (
+                    <button
+                      key={grp}
+                      type="button"
+                      data-testid={`tool-group-chip-${grp}`}
+                      disabled={lockedCore}
+                      onClick={() => toggleToolGroup(grp)}
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        alignItems: "flex-start",
+                        gap: 3,
+                        padding: "8px 10px",
+                        borderRadius: "var(--radius-sm)",
+                        border: `1px solid ${enabled ? "var(--accent-primary)" : "var(--border-hairline)"}`,
+                        background: enabled ? "var(--accent-soft)" : "var(--bg-subtle)",
+                        color: "var(--text-primary)",
+                        textAlign: "left",
+                        cursor: lockedCore ? "default" : "pointer",
+                        opacity: enabled ? 1 : 0.65,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", gap: 6 }}>
+                        <span className="mono" style={{ fontSize: 12, fontWeight: 650 }}>
+                          {grp}
+                        </span>
+                        {enabled && <Check size={12} color="var(--accent-primary)" />}
+                      </div>
+                      <span style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.35 }}>
+                        {meta.description}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             </section>
 

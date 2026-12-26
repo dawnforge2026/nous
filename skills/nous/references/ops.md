@@ -49,9 +49,11 @@ nous updates latest [--force] [--endpoint <http(s)Url>] --json
 # Plan B Permissions: Bot capability is two-state (`L0` hard read-only vs `L1` read/write with mandatory Owner approval on L2; legacy `L2` maps to `L1`).
 # `--acp-policy bypass` relaxes local ACP prompts only — it NEVER overrides `L0` read-only limits or Hub `L2` tools, and delegation narrows permissions monotonically.
 # Root Token Budget: `--token-budget <n>` defaults to `10000000` (`0 = unlimited`) using cache-weighted effective token billing where cached tokens count at `0.1x`.
+# Cache-Safe MCP Tool Groups: `--tool-groups <csv|preset|clear>` (presets: all|coordinator|coder|ops-cua|readonly)
+# Frozen at session creation time with deterministic ASCII ordering & listChanged: false to preserve LLM KV Prefix Cache.
 nous bots create --name dev --node <nodeId> --provider codex-acp --model <model> --home <dir> \
-  --description "Backend specialist" --default-project <projectId> --policy L1 --acp-policy auto_l1 --token-budget 10000000 --json
-nous bots update dev --description "Lead backend engineer" --default-project <projectId|clear> --model <newModel> --effort high --acp-policy bypass --token-budget 0 --json
+  --description "Backend specialist" --default-project <projectId> --policy L1 --acp-policy auto_l1 --token-budget 10000000 --tool-groups coder --json
+nous bots update dev --description "Lead backend engineer" --default-project <projectId|clear> --model <newModel> --effort high --acp-policy bypass --token-budget 0 --tool-groups core,git,scheduling,decisions --json
 nous bots delete <botId> --json
 
 nous session list --active --json
@@ -68,6 +70,11 @@ nous session steer --session <sessionId> --text "Focus only on failing unit test
 nous search "query" [--bot <botId>] [--workstream <workstreamId>] [--no-archived] --json
 
 nous inbox --json
+nous inbox answer <decisionId> --option <optionId> [--text "Proceed with staging first"] --json
+nous inbox dismiss <decisionId> [--reason "Handled manually"] --json
+nous decisions list [--status pending|answered|dismissed|superseded|all] [--session <sessionId>] --json
+nous decisions answer <decisionId> --option opt_1 [--option opt_2] [--text "Extra note"] --json
+nous decisions dismiss <decisionId> --json
 nous approvals list [--session <sessionId>] --json
 nous jobs dismiss <jobId> --json
 nous jobs dismiss-failed [--ids <jobId1,jobId2>] --json
@@ -80,8 +87,10 @@ nous drafts list --status proposed --json
 # Skill/invariant drafts default to `--scope bot` (writes into the source Bot's private knowledge repo); pass `--scope global` to promote globally.
 nous drafts approve <draftId> [--scope bot|global] --json
 nous drafts reject <draftId> --json
-nous cron list --json
+nous cron list [--mode recurring|once] [--session <sessionId>] [--active] --json
 nous cron add --name morning-brief --expr "30 9 * * 1-5" --timezone Asia/Shanghai --kind turn --bot <botId> --prompt "Summarize overnight status" --json
+nous cron add --name check-ci --once --in 5m --session <sessionId> --prompt "Verify CI build result and continue" --json
+nous cron add --name deploy-followup --once --at "2026-12-27T09:00:00Z" --bot <botId> --prompt "Run post-deploy health check" --json
 nous cron update <cronId> --expr "0 10 * * 1-5" --timezone Asia/Shanghai --enable --json
 nous cron run <cronId> --json
 ```

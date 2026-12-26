@@ -12,6 +12,7 @@ import {
   ChevronDown,
   ChevronUp,
   Globe,
+  HelpCircle,
   Inbox,
   Layers,
   Loader2,
@@ -26,7 +27,9 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  answerDecision,
   cancelBrowserTakeover,
+  dismissDecision,
   dismissFailedJob,
   dismissFailedJobs,
   dismissOfflineNode,
@@ -39,12 +42,14 @@ import {
   retryFailedJob,
   type BotSummary,
   type BrowserTakeoverRecord,
+  type DecisionRequestRecord,
   type DraftReviewResponse,
   type FailedJobRecord,
   type InboxPayload,
   type NodeSummary,
   type SessionSummary,
 } from "../lib/api.js";
+import { DecisionCard } from "../components/DecisionCard.js";
 import {
   getTakeoverStatusMeta,
   resolveTakeoverThumbnailUrl,
@@ -54,7 +59,7 @@ import { macDragRegionProps } from "../lib/platform.js";
 import { foldRolloverChains } from "../lib/rollover-chains.js";
 import { MarkdownRenderer } from "../components/MarkdownRenderer.js";
 
-type InboxFilter = "all" | "takeovers" | "approvals" | "drafts" | "nodes" | "failed";
+type InboxFilter = "all" | "decisions" | "takeovers" | "approvals" | "drafts" | "nodes" | "failed";
 
 function NeedsYouTakeoverThumbnail({
   hubUrl,
@@ -196,6 +201,38 @@ export function NeedsYouView({
     }
   }
 
+  async function handleAnswerDecision(
+    decisionId: string,
+    payload: { selectedOptionIds?: string[]; customText?: string },
+  ) {
+    setBusyId(`decision:${decisionId}`);
+    try {
+      const res = await answerDecision(hubUrl, decisionId, {
+        ...payload,
+        answeredBy: "owner-inbox",
+      });
+      toast.success(res.resumed ? "已答复决策，Bot 已自动恢复执行" : "已答复决策");
+      triggerInboxRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "提交决策失败");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleDismissDecision(decisionId: string) {
+    setBusyId(`decision:${decisionId}`);
+    try {
+      await dismissDecision(hubUrl, decisionId, { dismissedBy: "owner-inbox" });
+      toast.info("已忽略此决策请求");
+      triggerInboxRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "忽略决策失败");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   async function handleReviewDraft(
     draftId: string,
     approve: boolean,
@@ -280,6 +317,7 @@ export function NeedsYouView({
     }
   }
 
+  const decisions: DecisionRequestRecord[] = inbox?.pendingDecisions ?? [];
   const takeovers = inbox?.pendingTakeovers ?? [];
   const approvals = inbox?.pendingApprovals ?? [];
   const drafts = inbox?.pendingDrafts ?? [];
@@ -287,10 +325,16 @@ export function NeedsYouView({
   const failedJobs = inbox?.failedJobs ?? [];
   const effectiveTotalCount = Math.max(
     inbox?.totalCount ?? 0,
-    takeovers.length + approvals.length + drafts.length + offlineNodes.length + failedJobs.length,
+    decisions.length +
+      takeovers.length +
+      approvals.length +
+      drafts.length +
+      offlineNodes.length +
+      failedJobs.length,
   );
   const visibleFailedJobs = showAllFailed ? failedJobs : failedJobs.slice(0, 8);
   const allClear =
+    decisions.length === 0 &&
     takeovers.length === 0 &&
     approvals.length === 0 &&
     drafts.length === 0 &&
@@ -307,13 +351,20 @@ export function NeedsYouView({
     [sessions],
   );
 
+  const showDecisions = (filter === "all" || filter === "decisions") && decisions.length > 0;
   const showTakeovers = (filter === "all" || filter === "takeovers") && takeovers.length > 0;
   const showApprovals = (filter === "all" || filter === "approvals") && approvals.length > 0;
   const showDrafts = (filter === "all" || filter === "drafts") && drafts.length > 0;
   const showNodes = (filter === "all" || filter === "nodes") && offlineNodes.length > 0;
   const showFailed = (filter === "all" || filter === "failed") && failedJobs.length > 0;
   const filterEmpty =
-    !allClear && !showTakeovers && !showApprovals && !showDrafts && !showNodes && !showFailed;
+    !allClear &&
+    !showDecisions &&
+    !showTakeovers &&
+    !showApprovals &&
+    !showDrafts &&
+    !showNodes &&
+    !showFailed;
 
   return (
     <div style={{ height: "100%", display: "flex", flexDirection: "column", minWidth: 0 }}>
@@ -385,7 +436,7 @@ export function NeedsYouView({
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "18px 24px 28px" }}>
         <div style={{ maxWidth: 880, margin: "0 auto", display: "flex", flexDirection: "column", gap: 18 }}>
           <p style={{ margin: 0, fontSize: 13, color: "var(--text-muted)" }}>
-            统一聚合全部节点的浏览器待接管、L2 高危审批、Agent 自沉淀知识提案、离线节点与异常任务。
+            统一聚合全部节点的待你决策卡片、浏览器待接管、L2 高危审批、Agent 自沉淀知识提案、离线节点与异常任务。
           </p>
 
           {/* Filter Segmented Control (P2-4 / PR-2) */}
@@ -395,6 +446,7 @@ export function NeedsYouView({
                 {(
                   [
                     { id: "all", label: `全部 (${effectiveTotalCount})` },
+                    { id: "decisions", label: `待决策 (${decisions.length})` },
                     { id: "takeovers", label: `待接管 (${takeovers.length})` },
                     { id: "approvals", label: `审批 (${approvals.length})` },
                     { id: "drafts", label: `提案 (${drafts.length})` },
@@ -575,6 +627,51 @@ export function NeedsYouView({
             >
               当前筛选分类下暂无待处理事项。
             </div>
+          )}
+
+          {/* Section -1: Pending Structured Decision Cards (v0.8.0 Wave 1) */}
+          {showDecisions && (
+            <section
+              data-testid="needs-you-decisions-section"
+              style={{ display: "flex", flexDirection: "column", gap: 10 }}
+            >
+              <div style={{ fontSize: 13, fontWeight: 650, display: "flex", alignItems: "center", gap: 7 }}>
+                <HelpCircle size={15} color="var(--accent-primary)" />
+                <span>待你决策 ({decisions.length})</span>
+              </div>
+              {decisions.map((item) => {
+                const botLabel =
+                  item.botName || botById.get(item.botId)?.name || item.botId || "Bot";
+                return (
+                  <DecisionCard
+                    key={item.id}
+                    theme={theme}
+                    busy={busyId === `decision:${item.id}`}
+                    decision={{
+                      id: item.id,
+                      sessionId: item.sessionId,
+                      botLabel,
+                      sessionTitle: item.sessionTitle,
+                      title: item.title,
+                      contextMd: item.contextMd,
+                      question: item.question,
+                      options: item.options,
+                      multiSelect: item.multiSelect,
+                      allowCustomText: item.allowCustomText,
+                      status: item.status,
+                      selectedOptionIds: item.selectedOptionIds,
+                      customText: item.customText,
+                      answeredBy: item.answeredBy,
+                      createdAt: item.createdAt,
+                      answeredAt: item.answeredAt,
+                    }}
+                    onOpenSession={onOpenSession}
+                    onAnswer={(id, payload) => void handleAnswerDecision(id, payload)}
+                    onDismiss={(id) => void handleDismissDecision(id)}
+                  />
+                );
+              })}
+            </section>
           )}
 
           {/* Section 0: Pending Browser Takeovers (v0.7.3 PR-2) */}

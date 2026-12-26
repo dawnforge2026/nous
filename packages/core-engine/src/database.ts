@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { resolveDefaultContextWindowTokens } from "./continuity.js";
 
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   continuity_brief         TEXT,
   rolled_over_to           TEXT,
   latest_plan_json         TEXT,
+  effective_tool_groups_json TEXT,
   archived                 INTEGER NOT NULL DEFAULT 0,
   pinned                   INTEGER NOT NULL DEFAULT 0,
   created_at               INTEGER NOT NULL,
@@ -221,12 +222,16 @@ CREATE VIRTUAL TABLE IF NOT EXISTS session_fts USING fts5(
   tokenize = 'trigram'
 );
 
--- 13. Hub 定时任务调度表
+-- 13. Hub 定时任务调度表（支持周期 recurring 与一次性 once 延迟自唤醒）
 CREATE TABLE IF NOT EXISTS cron_jobs (
   id               TEXT PRIMARY KEY,
   name             TEXT NOT NULL,
+  schedule_mode    TEXT NOT NULL DEFAULT 'recurring' CHECK(schedule_mode IN ('recurring', 'once')),
   cron_expression  TEXT NOT NULL,
   timezone         TEXT,
+  run_at           INTEGER,
+  auto_delete      INTEGER NOT NULL DEFAULT 0,
+  fired_at         INTEGER,
   kind             TEXT NOT NULL CHECK(kind IN ('turn', 'compaction', 'webhook_ping')),
   bot_id           TEXT,
   session_id       TEXT,
@@ -368,6 +373,30 @@ CREATE TABLE IF NOT EXISTS browser_profiles_meta (
   updated_at        INTEGER NOT NULL,
   PRIMARY KEY (node_id, profile_id)
 );
+
+-- 23. 结构化决策卡片状态机表（nous_ask_decision 异步暂停/回答自动恢复）
+CREATE TABLE IF NOT EXISTS decision_requests (
+  id                       TEXT PRIMARY KEY,
+  session_id               TEXT NOT NULL,
+  bot_id                   TEXT NOT NULL,
+  title                    TEXT NOT NULL,
+  context_md               TEXT,
+  question                 TEXT NOT NULL,
+  options_json             TEXT NOT NULL,
+  multi_select             INTEGER NOT NULL DEFAULT 0,
+  allow_custom_text        INTEGER NOT NULL DEFAULT 1,
+  status                   TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'answered', 'dismissed', 'superseded')),
+  selected_option_ids_json TEXT,
+  custom_text              TEXT,
+  answered_by              TEXT,
+  requested_generation     INTEGER NOT NULL DEFAULT 1,
+  turn_index               INTEGER,
+  resume_dispatched_at     INTEGER,
+  created_at               INTEGER NOT NULL,
+  answered_at              INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_decision_requests_status_created ON decision_requests(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_decision_requests_session_status ON decision_requests(session_id, status);
 `;
 
 export class CoreDatabase {
@@ -464,6 +493,9 @@ export class CoreDatabase {
     if (!sessionCols.some((c) => c.name === "peak_context_tokens")) {
       this.db.exec("ALTER TABLE sessions ADD COLUMN peak_context_tokens INTEGER NOT NULL DEFAULT 0;");
     }
+    if (!sessionCols.some((c) => c.name === "effective_tool_groups_json")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN effective_tool_groups_json TEXT;");
+    }
     const worktreeCols = this.db.prepare("PRAGMA table_info(worktrees)").all() as Array<{ name: string }>;
     if (!worktreeCols.some((c) => c.name === "workstream_id")) {
       this.db.exec("ALTER TABLE worktrees ADD COLUMN workstream_id TEXT;");
@@ -483,6 +515,20 @@ export class CoreDatabase {
     if (!cronCols.some((c) => c.name === "timezone")) {
       this.db.exec("ALTER TABLE cron_jobs ADD COLUMN timezone TEXT;");
     }
+    if (!cronCols.some((c) => c.name === "schedule_mode")) {
+      this.db.exec(
+        "ALTER TABLE cron_jobs ADD COLUMN schedule_mode TEXT NOT NULL DEFAULT 'recurring' CHECK(schedule_mode IN ('recurring', 'once'));",
+      );
+    }
+    if (!cronCols.some((c) => c.name === "run_at")) {
+      this.db.exec("ALTER TABLE cron_jobs ADD COLUMN run_at INTEGER;");
+    }
+    if (!cronCols.some((c) => c.name === "auto_delete")) {
+      this.db.exec("ALTER TABLE cron_jobs ADD COLUMN auto_delete INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!cronCols.some((c) => c.name === "fired_at")) {
+      this.db.exec("ALTER TABLE cron_jobs ADD COLUMN fired_at INTEGER;");
+    }
     const workstreamCols = this.db.prepare("PRAGMA table_info(workstreams)").all() as Array<{ name: string }>;
     if (!workstreamCols.some((c) => c.name === "phase")) {
       this.db.exec(
@@ -501,6 +547,8 @@ export class CoreDatabase {
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_pending_child_reports_batch ON pending_child_reports(batch_id);");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_state_dismissed ON jobs(state, dismissed_at);");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_cron_state_dismissed ON jobs(cron_job_id, state, dismissed_at);");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_cron_jobs_mode_enabled_run_at ON cron_jobs(schedule_mode, enabled, run_at);");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_cron_jobs_session_mode ON cron_jobs(session_id, schedule_mode, enabled);");
 
     const prevVersionRow = this.db
       .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")

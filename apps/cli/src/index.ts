@@ -34,6 +34,7 @@ import {
   DesktopCuaWindowsParamsSchema,
   NodeDoctorSyncParamsSchema,
   NodeDoctorSyncScopeSchema,
+  resolveToolGroupsInput,
   RollbackSessionRequestSchema,
   RpcMethodSchemas,
   type BrowserLeaseRequest,
@@ -891,6 +892,10 @@ export function buildCli(): Command {
     .option("--default-project <projectId>", "Optional default Project ID (or `clear`) for worktree delegation")
     .option("--skills <csv>", "Comma-separated enabled skill names")
     .option("--skill-packs <csv>", "Comma-separated enabled skill pack names")
+    .option(
+      "--tool-groups <csv>",
+      "Comma-separated MCP tool groups or presets (all|coordinator|coder|ops-cua|readonly; core,delegation,workstream,git,browser,computer,channel,scheduling,decisions)",
+    )
     .option("--effort <effort>", "low|medium|high|xhigh", "medium")
     .option("--policy <level>", "L0|L1 (Plan B: L0 read-only; L1 read/write with L2 approval; legacy L2 maps to L1)", "L1")
     .option("--acp-policy <policy>", "auto_l1|strict_ask|bypass (local ACP only; never overrides L0 or Hub L2)")
@@ -902,6 +907,10 @@ export function buildCli(): Command {
       const g = program.opts<{ hub: string; json: boolean }>();
       const tokenBudgetPerRoot =
         opts.tokenBudget !== undefined ? parseTokenBudgetOption(String(opts.tokenBudget)) : undefined;
+      const toolGroups =
+        opts.toolGroups !== undefined && String(opts.toolGroups).trim() && String(opts.toolGroups).trim() !== "clear"
+          ? resolveToolGroupsInput(splitCsv(String(opts.toolGroups)) ?? [])
+          : undefined;
       const res = await hubApi("/api/v1/bots", {
         method: "POST",
         body: JSON.stringify({
@@ -923,6 +932,7 @@ export function buildCli(): Command {
           permissionPolicy: opts.policy,
           ...(opts.acpPolicy ? { acpPermissionPolicy: opts.acpPolicy } : {}),
           ...(tokenBudgetPerRoot !== undefined ? { tokenBudgetPerRoot } : {}),
+          ...(toolGroups && toolGroups.length > 0 ? { toolGroups } : {}),
           homeDir: normalizeRemotePathInput(opts.home),
           enabledSkills: splitCsv(opts.skills),
           skillPacks: splitCsv(opts.skillPacks),
@@ -946,6 +956,10 @@ export function buildCli(): Command {
     .option("--home <dir>")
     .option("--skills <csv>", "Comma-separated enabled skill names (empty string clears)")
     .option("--skill-packs <csv>", "Comma-separated enabled skill pack names (empty string clears)")
+    .option(
+      "--tool-groups <csv>",
+      "Comma-separated MCP tool groups or presets (all|coordinator|coder|ops-cua|readonly), or `clear` to reset to default",
+    )
     .option("--max-delegation-depth <n>")
     .option(
       "--token-budget <n>",
@@ -975,6 +989,13 @@ export function buildCli(): Command {
       if (opts.home !== undefined) patch.homeDir = normalizeRemotePathInput(opts.home);
       if (opts.skills !== undefined) patch.enabledSkills = splitCsv(opts.skills) ?? [];
       if (opts.skillPacks !== undefined) patch.skillPacks = splitCsv(opts.skillPacks) ?? [];
+      if (opts.toolGroups !== undefined) {
+        const rawTg = String(opts.toolGroups).trim();
+        patch.toolGroups =
+          rawTg === "" || rawTg.toLowerCase() === "clear"
+            ? null
+            : resolveToolGroupsInput(splitCsv(rawTg) ?? []);
+      }
       if (opts.maxDelegationDepth !== undefined) {
         patch.maxDelegationDepth = Number(opts.maxDelegationDepth);
       }
@@ -1435,12 +1456,129 @@ export function buildCli(): Command {
       );
     });
 
-  program
+  const parseOptionIds = (raw: string[] | undefined): string[] => {
+    if (!raw || raw.length === 0) return [];
+    const out: string[] = [];
+    for (const entry of raw) {
+      for (const part of String(entry).split(",")) {
+        const clean = part.trim();
+        if (clean && !out.includes(clean)) out.push(clean);
+      }
+    }
+    return out;
+  };
+
+  const inboxCmd = program
     .command("inbox")
-    .description("View unified Needs You inbox (L2 approvals, knowledge drafts, offline nodes, failed jobs)")
+    .description("View unified Needs You inbox (pending decisions, L2 approvals, browser takeovers, knowledge drafts, offline nodes, failed jobs)")
     .action(async () => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(await hubApi("/api/v1/inbox"), g.json);
+    });
+  inboxCmd
+    .command("answer <decisionId>")
+    .description("Answer a pending structured Decision Card from the inbox and resume the session")
+    .option("--option <id>", "Selected option ID (repeatable or comma-separated)", (v, prev: string[]) => [...prev, v], [] as string[])
+    .option("--text <text>", "Optional custom freeform text answer")
+    .option("--by <name>", "Responder identifier", "cli-owner")
+    .action(async (decisionId: string, opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const selectedOptionIds = parseOptionIds(opts.option);
+      const customText = typeof opts.text === "string" && opts.text.trim() ? opts.text.trim() : undefined;
+      if (selectedOptionIds.length === 0 && !customText) {
+        throw new Error("Provide at least one --option <id> or --text '<text>'");
+      }
+      printOut(
+        await hubApi(`/api/v1/decisions/${encodeURIComponent(decisionId)}/answer`, {
+          method: "POST",
+          body: JSON.stringify({
+            ...(selectedOptionIds.length > 0 ? { selectedOptionIds } : {}),
+            ...(customText ? { customText } : {}),
+            answeredBy: opts.by,
+          }),
+        }),
+        g.json,
+      );
+    });
+  inboxCmd
+    .command("dismiss <decisionId>")
+    .description("Dismiss a pending Decision Card without resuming the session")
+    .option("--reason <text>", "Optional dismissal reason")
+    .option("--by <name>", "Responder identifier", "cli-owner")
+    .action(async (decisionId: string, opts) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/decisions/${encodeURIComponent(decisionId)}/dismiss`, {
+          method: "POST",
+          body: JSON.stringify({
+            ...(opts.reason ? { reason: opts.reason } : {}),
+            dismissedBy: opts.by,
+          }),
+        }),
+        g.json,
+      );
+    });
+
+  const decisionsCmd = program
+    .command("decisions")
+    .description("List, answer, or dismiss structured Decision Cards (nous_ask_decision)");
+  decisionsCmd
+    .command("list")
+    .option("--status <status>", "pending|answered|dismissed|superseded|all", "pending")
+    .option("--session <sessionId>", "Filter by session ID")
+    .option("--bot <botId>", "Filter by bot ID")
+    .option("--limit <n>", "Max results", "100")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = new URLSearchParams();
+      if (opts.status) qs.set("status", String(opts.status));
+      if (opts.session) qs.set("sessionId", String(opts.session));
+      if (opts.bot) qs.set("botId", String(opts.bot));
+      if (opts.limit) qs.set("limit", String(opts.limit));
+      printOut(await hubApi(`/api/v1/decisions?${qs.toString()}`), g.json);
+    });
+  decisionsCmd
+    .command("answer <decisionId>")
+    .description("Answer a pending Decision Card and automatically resume the target session")
+    .option("--option <id>", "Selected option ID (repeatable or comma-separated)", (v, prev: string[]) => [...prev, v], [] as string[])
+    .option("--text <text>", "Optional custom freeform text answer")
+    .option("--by <name>", "Responder identifier", "cli-owner")
+    .action(async (decisionId: string, opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const selectedOptionIds = parseOptionIds(opts.option);
+      const customText = typeof opts.text === "string" && opts.text.trim() ? opts.text.trim() : undefined;
+      if (selectedOptionIds.length === 0 && !customText) {
+        throw new Error("Provide at least one --option <id> or --text '<text>'");
+      }
+      printOut(
+        await hubApi(`/api/v1/decisions/${encodeURIComponent(decisionId)}/answer`, {
+          method: "POST",
+          body: JSON.stringify({
+            ...(selectedOptionIds.length > 0 ? { selectedOptionIds } : {}),
+            ...(customText ? { customText } : {}),
+            answeredBy: opts.by,
+          }),
+        }),
+        g.json,
+      );
+    });
+  decisionsCmd
+    .command("dismiss <decisionId>")
+    .description("Dismiss a pending Decision Card without resuming the session")
+    .option("--reason <text>", "Optional dismissal reason")
+    .option("--by <name>", "Responder identifier", "cli-owner")
+    .action(async (decisionId: string, opts) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/decisions/${encodeURIComponent(decisionId)}/dismiss`, {
+          method: "POST",
+          body: JSON.stringify({
+            ...(opts.reason ? { reason: opts.reason } : {}),
+            dismissedBy: opts.by,
+          }),
+        }),
+        g.json,
+      );
     });
 
   const projectsCmd = program.command("projects").description("Manage registered Git projects and one-click worktree sessions");
@@ -1873,34 +2011,97 @@ export function buildCli(): Command {
     );
   });
 
-  const cronCmd = program.command("cron").description("Manage Hub scheduled cron jobs");
-  cronCmd.command("list").action(async () => {
-    const g = program.opts<{ hub: string; json: boolean }>();
-    printOut(await hubApi("/api/v1/cron"), g.json);
-  });
+  const parseDelayDurationSeconds = (raw: string): number => {
+    const trimmed = raw.trim().toLowerCase();
+    const match = /^(\d+(?:\.\d+)?)\s*(s|sec|secs|m|min|mins|h|hr|hrs|d|day|days)?$/.exec(trimmed);
+    if (!match) {
+      throw new Error(
+        `Invalid duration "${raw}". Use formats like 30s, 5m, 2h, 1d, or plain seconds (e.g. 120).`,
+      );
+    }
+    const num = Number(match[1]);
+    const unit = match[2] ?? "s";
+    const multiplier = unit.startsWith("d")
+      ? 86_400
+      : unit.startsWith("h")
+        ? 3_600
+        : unit.startsWith("m")
+          ? 60
+          : 1;
+    const seconds = Math.round(num * multiplier);
+    if (!Number.isFinite(seconds) || seconds < 1 || seconds > 604_800) {
+      throw new Error(`Duration "${raw}" resolves to ${seconds}s; must be between 1s and 7d (604800s).`);
+    }
+    return seconds;
+  };
+
+  const cronCmd = program.command("cron").description("Manage Hub scheduled cron jobs and one-shot wakeups");
+  cronCmd
+    .command("list")
+    .option("--mode <mode>", "Filter by schedule mode (recurring|once)")
+    .option("--session <sessionId>", "Filter by target session ID")
+    .option("--bot <botId>", "Filter by Bot ID")
+    .option("--active", "Only show active pending jobs")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const qs = new URLSearchParams();
+      if (opts.mode) qs.set("mode", String(opts.mode));
+      if (opts.session) qs.set("sessionId", String(opts.session));
+      if (opts.bot) qs.set("botId", String(opts.bot));
+      if (opts.active) qs.set("activeOnly", "true");
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      printOut(await hubApi(`/api/v1/cron${suffix}`), g.json);
+    });
   cronCmd
     .command("add")
     .requiredOption("--name <name>")
-    .requiredOption("--expr <cronExpr>", "5-field cron expression (UTC unless --timezone is specified)")
-    .requiredOption("--kind <kind>", "turn|compaction|webhook_ping")
+    .option("--expr <cronExpr>", "5-field cron expression (required for recurring mode; UTC unless --timezone is specified)")
+    .option("--kind <kind>", "turn|compaction|webhook_ping", "turn")
     .option("--timezone <iana>", "Optional IANA timezone (e.g. Asia/Shanghai, America/Los_Angeles)")
+    .option("--once", "Create a one-shot delayed wakeup instead of a recurring cron job")
+    .option("--in <duration>", "Relative delay for --once mode (e.g. 30s, 5m, 2h, 1d)")
+    .option("--at <iso>", "Absolute ISO-8601 timestamp for --once mode")
+    .option("--session <sessionId>", "Optional target session ID to resume when firing")
+    .option("--auto-delete", "Automatically delete the one-shot wakeup row after firing")
     .option("--bot <botId>")
     .option("--cwd <dir>")
     .option("--prompt <text>")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const isOnce = Boolean(opts.once || opts.in || opts.at);
+      const body: Record<string, unknown> = {
+        name: opts.name,
+        kind: opts.kind ?? "turn",
+        ...(opts.bot ? { botId: opts.bot } : {}),
+        ...(opts.session ? { sessionId: opts.session } : {}),
+        ...(opts.cwd ? { cwd: normalizeRemotePathInput(opts.cwd) } : {}),
+        ...(opts.prompt !== undefined ? { prompt: opts.prompt } : {}),
+      };
+      if (isOnce) {
+        if (Boolean(opts.in) === Boolean(opts.at)) {
+          throw new Error("One-shot mode (--once) requires exactly one of --in <duration> or --at <ISO-8601>");
+        }
+        body.mode = "once";
+        if (opts.in) {
+          body.delaySeconds = parseDelayDurationSeconds(String(opts.in));
+        } else {
+          body.runAt = String(opts.at).trim();
+        }
+        if (opts.autoDelete) {
+          body.autoDelete = true;
+        }
+      } else {
+        if (!opts.expr) {
+          throw new Error("Recurring cron jobs require --expr <cronExpr> (or pass --once --in|--at)");
+        }
+        body.mode = "recurring";
+        body.cronExpr = opts.expr;
+        if (opts.timezone) body.timezone = opts.timezone;
+      }
       printOut(
         await hubApi("/api/v1/cron", {
           method: "POST",
-          body: JSON.stringify({
-            name: opts.name,
-            cronExpr: opts.expr,
-            ...(opts.timezone ? { timezone: opts.timezone } : {}),
-            kind: opts.kind,
-            botId: opts.bot,
-            cwd: opts.cwd ? normalizeRemotePathInput(opts.cwd) : undefined,
-            prompt: opts.prompt,
-          }),
+          body: JSON.stringify(body),
         }),
         g.json,
       );

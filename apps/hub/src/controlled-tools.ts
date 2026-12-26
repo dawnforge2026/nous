@@ -1,7 +1,7 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import type { CoreEventBus, CoreOrchestrator } from "@nous/core-engine";
 import { redactSecrets, redactUnknownPayload } from "@nous/knowledge";
-import type { ApprovalDecision, ControlledToolSpec, PermissionLevel } from "@nous/protocol";
+import type { ApprovalDecision, ControlledToolSpec, McpToolGroup, PermissionLevel } from "@nous/protocol";
 
 export interface ControlledToolContext {
   sessionId: string;
@@ -131,11 +131,46 @@ export class ControlledToolGateway {
     summarize?: (args: Record<string, unknown>) => ControlledToolSummary,
     opts?: { resolveLevel?: ControlledToolLevelResolver },
   ): void {
-    this.tools.set(spec.name, { spec, handler, summarize, resolveLevel: opts?.resolveLevel });
+    const normalizedSpec: ControlledToolSpec = {
+      ...spec,
+      group: spec.group ?? "core",
+    };
+    this.tools.set(normalizedSpec.name, {
+      spec: normalizedSpec,
+      handler,
+      summarize,
+      resolveLevel: opts?.resolveLevel,
+    });
   }
 
   public listTools(): ControlledToolSpec[] {
     return [...this.tools.values()].map((t) => t.spec);
+  }
+
+  /**
+   * Returns the cache-safe, session-frozen, deterministically ASCII-sorted MCP tool list
+   * for `sessionId` (intersecting frozen `effectiveToolGroups` with `L0` read-only filtering).
+   */
+  public listToolsForSession(sessionId: string): ControlledToolSpec[] {
+    const sess = this.orchestrator.getSession(sessionId);
+    if (!sess) return [];
+    const isReadOnlyL0 = this.orchestrator.getSessionEffectivePermission(sessionId) === "L0";
+    const allowedGroups: ReadonlySet<McpToolGroup> | null =
+      sess.effectiveToolGroups !== null ? new Set(sess.effectiveToolGroups) : null;
+
+    const visible: ControlledToolSpec[] = [];
+    for (const { spec } of this.tools.values()) {
+      const toolGroup: McpToolGroup = spec.group ?? "core";
+      if (allowedGroups !== null && !allowedGroups.has(toolGroup)) {
+        continue;
+      }
+      if (isReadOnlyL0 && PERM_RANK[spec.level] > 0) {
+        continue;
+      }
+      visible.push(spec);
+    }
+    visible.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    return visible;
   }
 
   public isPendingHubApproval(approvalId: string): boolean {
@@ -186,6 +221,23 @@ export class ControlledToolGateway {
       permissionLevel: sessionPerm,
       isReadOnlyL0: sessionPerm === "L0",
     };
+
+    // Hard L0 ceiling (e.g., non-owner group messages) CANNOT invoke base L1 or L2 tools
+    if (sessionPerm === "L0" && PERM_RANK[registered.spec.level] > 0) {
+      return {
+        ok: false,
+        error: `FORBIDDEN_BY_L0_POLICY: Tool "${toolName}" (${registered.spec.level}) is blocked in L0 read-only session`,
+      };
+    }
+
+    // Double defense: reject calls to tools outside the session's frozen effectiveToolGroups
+    const toolGroup: McpToolGroup = registered.spec.group ?? "core";
+    if (sess.effectiveToolGroups !== null && !sess.effectiveToolGroups.includes(toolGroup)) {
+      return {
+        ok: false,
+        error: `TOOL_NOT_ENABLED_FOR_SESSION: Tool "${toolName}" (group "${toolGroup}") is not enabled for session "${sessionId}"`,
+      };
+    }
 
     let effectiveLevel: PermissionLevel = registered.spec.level;
     let approvalScopeKey: string | undefined;
@@ -340,7 +392,7 @@ export class ControlledToolGateway {
         jsonrpc: "2.0",
         id,
         result: {
-          tools: this.listTools().map((t) => ({
+          tools: this.listToolsForSession(sessionId).map((t) => ({
             name: t.name,
             description: `[${t.level}] ${t.description}`,
             inputSchema: t.inputSchema,

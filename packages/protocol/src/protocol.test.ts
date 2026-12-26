@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   ApprovalRecordSchema,
   ApprovalRequestSchema,
+  AskDecisionInputSchema,
   assertProfilesPhysicallyIsolated,
   BinaryManifestSchema,
   BrowserActionNameSchema,
@@ -51,6 +52,12 @@ import {
   classifyToolCategory,
   computeTokenQuadrant,
   CronJobSchema,
+  DecisionAnswerInputSchema,
+  DecisionRequestRecordSchema,
+  MCP_TOOL_GROUPS,
+  MCP_TOOL_GROUP_PRESETS,
+  resolveToolGroupsInput,
+  ScheduleWakeupInputSchema,
   DelegationWakePolicySchema,
   DESKTOP_CUA_JSONRPC_ERROR_CODES,
   DESKTOP_CUA_PASSWORD_REDACTED,
@@ -2913,5 +2920,119 @@ describe("@nous/protocol schemas", () => {
       hub: legacyHub,
     });
     expect(parsedLegacy.hub.allowInsecureDesktopCuaTransport).toBe(false);
+  });
+
+  it("v0.8.0 Wave 1: validates one-shot wakeups, Decision Cards, and MCP toolGroups presets", () => {
+    // 1. MCP toolGroups & presets
+    expect(MCP_TOOL_GROUPS).toHaveLength(9);
+    expect(resolveToolGroupsInput(["coder"])).toEqual([
+      "core",
+      "decisions",
+      "git",
+      "scheduling",
+      "workstream",
+    ]);
+    expect(resolveToolGroupsInput(["readonly", "git", "git"])).toEqual(["core", "git"]);
+    expect(resolveToolGroupsInput(["all"])).toEqual(
+      [...MCP_TOOL_GROUPS].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+    );
+    expect(() => resolveToolGroupsInput(["nonexistent_group"])).toThrow(/Invalid MCP tool group/i);
+
+    // 2. One-shot CronJob & ScheduleWakeupInputSchema
+    const onceCron = CronJobSchema.parse({
+      id: "wkp_1",
+      name: "Check CI",
+      scheduleMode: "once",
+      cronExpr: "",
+      runAt: Date.now() + 60_000,
+      autoDelete: false,
+      firedAt: null,
+      kind: "turn",
+      sessionId: "sess_1",
+      prompt: "Check CI status",
+      enabled: true,
+      createdAt: Date.now(),
+    });
+    expect(onceCron.scheduleMode).toBe("once");
+    expect(onceCron.autoDelete).toBe(false);
+
+    expect(
+      ScheduleWakeupInputSchema.safeParse({ delaySeconds: 30, prompt: "Ping" }).success,
+    ).toBe(true);
+    expect(
+      ScheduleWakeupInputSchema.safeParse({
+        runAt: "2026-12-27T10:00:00Z",
+        prompt: "Ping",
+      }).success,
+    ).toBe(true);
+    // Reject both or neither
+    expect(
+      ScheduleWakeupInputSchema.safeParse({
+        delaySeconds: 30,
+        runAt: "2026-12-27T10:00:00Z",
+        prompt: "Both",
+      }).success,
+    ).toBe(false);
+    expect(ScheduleWakeupInputSchema.safeParse({ prompt: "Neither" }).success).toBe(false);
+    expect(ScheduleWakeupInputSchema.safeParse({ delaySeconds: 5, prompt: "Too short" }).success).toBe(
+      false,
+    );
+
+    // 3. Decision Cards schemas
+    const ask = AskDecisionInputSchema.parse({
+      title: "Release strategy",
+      question: "Deploy canary first?",
+      options: [
+        { id: "yes", label: "Yes, canary", recommended: true },
+        { id: "no", label: "Full rollout" },
+      ],
+    });
+    expect(ask.multiSelect).toBe(false);
+    expect(ask.allowCustomText).toBe(true);
+
+    // Reject < 2 options or > 300 char question
+    expect(
+      AskDecisionInputSchema.safeParse({
+        title: "Bad",
+        question: "Only one option",
+        options: [{ label: "A" }],
+      }).success,
+    ).toBe(false);
+    expect(
+      AskDecisionInputSchema.safeParse({
+        title: "Bad",
+        question: "x".repeat(301),
+        options: [{ label: "A" }, { label: "B" }],
+      }).success,
+    ).toBe(false);
+
+    const rec = DecisionRequestRecordSchema.parse({
+      id: "dec_1",
+      sessionId: "sess_1",
+      botId: "bot_1",
+      title: "Release strategy",
+      question: "Deploy canary first?",
+      options: [
+        { id: "yes", label: "Yes, canary", recommended: true },
+        { id: "no", label: "Full rollout" },
+      ],
+      multiSelect: false,
+      allowCustomText: true,
+      status: "pending",
+      requestedGeneration: 1,
+      createdAt: Date.now(),
+    });
+    expect(rec.status).toBe("pending");
+    expect(
+      DecisionAnswerInputSchema.parse({ selectedOptionIds: ["yes"], customText: "10% first" })
+        .selectedOptionIds,
+    ).toEqual(["yes"]);
+    expect(Object.keys(MCP_TOOL_GROUP_PRESETS)).toEqual([
+      "all",
+      "coordinator",
+      "coder",
+      "ops-cua",
+      "readonly",
+    ]);
   });
 });

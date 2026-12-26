@@ -68,20 +68,82 @@ export const McpServerConfigSchema = z.discriminatedUnion("type", [
 ]);
 export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;
 
+export const MCP_TOOL_GROUPS = [
+  "core",
+  "delegation",
+  "workstream",
+  "git",
+  "browser",
+  "computer",
+  "channel",
+  "scheduling",
+  "decisions",
+] as const;
+
+export const McpToolGroupSchema = z.enum(MCP_TOOL_GROUPS);
+export type McpToolGroup = z.infer<typeof McpToolGroupSchema>;
+
+export const MCP_TOOL_GROUP_PRESETS = {
+  all: [...MCP_TOOL_GROUPS],
+  coordinator: ["core", "delegation", "workstream", "channel", "scheduling", "decisions"],
+  coder: ["core", "workstream", "git", "scheduling", "decisions"],
+  "ops-cua": ["core", "browser", "computer", "channel", "scheduling", "decisions"],
+  readonly: ["core"],
+} as const satisfies Record<string, readonly McpToolGroup[]>;
+
+export type McpToolGroupPresetName = keyof typeof MCP_TOOL_GROUP_PRESETS;
+
+/**
+ * Expands a list of MCP tool group names or role preset names (`all`, `coordinator`,
+ * `coder`, `ops-cua`, `readonly`) into a deterministic, deduplicated, ASCII-sorted list.
+ * Throws if any token is unrecognized.
+ */
+export function resolveToolGroupsInput(tokens: readonly string[]): McpToolGroup[] {
+  const out = new Set<McpToolGroup>();
+  for (const raw of tokens) {
+    const clean = raw.trim().toLowerCase();
+    if (!clean) continue;
+    if (Object.prototype.hasOwnProperty.call(MCP_TOOL_GROUP_PRESETS, clean)) {
+      const preset = MCP_TOOL_GROUP_PRESETS[clean as McpToolGroupPresetName];
+      for (const g of preset) out.add(g);
+      continue;
+    }
+    const parsed = McpToolGroupSchema.safeParse(clean);
+    if (!parsed.success) {
+      throw new Error(
+        `Invalid MCP tool group or preset "${raw}". Valid groups: ${MCP_TOOL_GROUPS.join(", ")}; presets: ${Object.keys(MCP_TOOL_GROUP_PRESETS).join(", ")}`,
+      );
+    }
+    out.add(parsed.data);
+  }
+  return [...out].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
 export const ControlledToolSpecSchema = z.object({
   name: z.string().min(1),
   description: z.string().min(1),
   level: PermissionLevelSchema,
+  group: McpToolGroupSchema.optional(),
   inputSchema: z.record(z.string(), z.unknown()),
 });
 export type ControlledToolSpec = z.infer<typeof ControlledToolSpecSchema>;
 
+export const CronScheduleModeSchema = z.enum(["recurring", "once"]);
+export type CronScheduleMode = z.infer<typeof CronScheduleModeSchema>;
+
 export const CronJobSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
-  cronExpr: z.string().min(1),
+  scheduleMode: CronScheduleModeSchema.default("recurring"),
+  cronExpr: z.string(),
   /** Optional IANA timezone (e.g. "Asia/Shanghai"); defaults to UTC when omitted. */
   timezone: z.string().min(1).optional(),
+  /** Epoch milliseconds when a `scheduleMode: "once"` wakeup is scheduled to fire. */
+  runAt: z.number().int().positive().nullable().optional(),
+  /** When true, remove a `scheduleMode: "once"` row automatically upon firing. */
+  autoDelete: z.boolean().default(false),
+  /** Epoch milliseconds when a `scheduleMode: "once"` wakeup actually fired. */
+  firedAt: z.number().int().positive().nullable().optional(),
   kind: z.enum(["turn", "compaction", "webhook_ping"]),
   botId: z.string().min(1).optional(),
   sessionId: z.string().min(1).optional(),
@@ -92,6 +154,25 @@ export const CronJobSchema = z.object({
   createdAt: z.number().int().positive(),
 });
 export type CronJob = z.infer<typeof CronJobSchema>;
+
+export const ScheduleWakeupInputSchema = z
+  .object({
+    delaySeconds: z.number().finite().min(10).max(604_800).optional(),
+    runAt: z.string().trim().min(1).optional(),
+    prompt: z.string().trim().min(1).max(16_384),
+    title: z.string().trim().min(1).max(120).optional(),
+    targetSessionId: z.string().trim().min(1).optional(),
+    autoDelete: z.boolean().optional(),
+  })
+  .refine(
+    (val) => {
+      const hasDelay = val.delaySeconds !== undefined;
+      const hasRunAt = val.runAt !== undefined;
+      return hasDelay !== hasRunAt;
+    },
+    { message: "Exactly one of delaySeconds (10..604800) or runAt (ISO-8601) must be provided" },
+  );
+export type ScheduleWakeupInput = z.infer<typeof ScheduleWakeupInputSchema>;
 
 export const SKILL_SLUG_REGEX = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
