@@ -39,6 +39,7 @@ describe("@nous/git-workspace CoW cloning & zero-copy checkpoints (Wave 2B)", ()
   async function initRepo(): Promise<string> {
     const repo = mkTemp("nous-cow-repo");
     await runGit(repo, ["init", "-b", "main"]);
+    await runGit(repo, ["config", "core.autocrlf", "false"]);
     writeFileSync(join(repo, ".gitignore"), "node_modules/\n.env.local\nbuild-cache/\n");
     writeFileSync(join(repo, ".worktreeinclude"), ".env.local\nbuild-cache\n");
     writeFileSync(join(repo, "app.ts"), "export const v = 1;\n");

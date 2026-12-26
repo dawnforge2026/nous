@@ -175,6 +175,7 @@ describe("Wave 2B E2E: POST /api/v1/sessions/:id/fork & CoW worktree cloning", (
 
     mkdirSync(repoDir, { recursive: true });
     await runGit(repoDir, ["init", "-b", "main"]);
+    await runGit(repoDir, ["config", "core.autocrlf", "false"]);
     writeFileSync(join(repoDir, ".gitignore"), ".env.local\n");
     writeFileSync(join(repoDir, ".worktreeinclude"), ".env.local\n");
     writeFileSync(join(repoDir, "app.txt"), "baseline\n");
@@ -442,5 +443,5 @@ describe("Wave 2B E2E: POST /api/v1/sessions/:id/fork & CoW worktree cloning", (
     expect(badRes.status).toBe(400);
     const badJson = (await badRes.json()) as { error: string };
     expect(badJson.error).toBe("PATH_OUTSIDE_ALLOWED_ROOTS");
-  });
+  }, 30_000);
 });

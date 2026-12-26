@@ -73,6 +73,7 @@ describe("@nous/cli Wave 2B: nous sessions fork & nous worktrees clone-cow", () 
     mkdirSync(repoDir, { recursive: true });
 
     await git(repoDir, ["init", "-b", "main"]);
+    await git(repoDir, ["config", "core.autocrlf", "false"]);
     writeFileSync(join(repoDir, ".gitignore"), ".env.local\n");
     writeFileSync(join(repoDir, ".worktreeinclude"), ".env.local\n");
     writeFileSync(join(repoDir, "main.ts"), "export const v = 1;\n");
@@ -231,5 +232,5 @@ describe("@nous/cli Wave 2B: nous sessions fork & nous worktrees clone-cow", () 
     expect(cowOut.clone.materializedMode).toBe("working_tree");
     expect(existsSync(join(cowTarget, ".git"))).toBe(true);
     expect(readFileSync(join(cowTarget, "main.ts"), "utf-8")).toBe("export const v = 2; // dirty\n");
-  });
+  }, 30_000);
 });

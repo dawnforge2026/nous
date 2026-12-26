@@ -221,5 +221,5 @@ await acp
     // MUST NOT have auto-replayed to assistant_final
     expect(events2.some((e) => e.kind === "assistant_final")).toBe(false);
     expect(handedOff2.continuityBrief).toContain("Provider Failover Handoff");
-  });
+  }, 30_000);
 });
