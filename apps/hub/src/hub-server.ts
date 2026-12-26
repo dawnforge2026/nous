@@ -877,7 +877,7 @@ interface CachedLatestUpdate {
   fetchedAt: number;
 }
 
-export const HUB_VERSION = "0.7.5";
+export const HUB_VERSION = "0.8.0";
 
 const DEFAULT_UPDATE_MANIFEST_URL =
   "https://github.com/dawnforge2026/nous/releases/latest/download/latest.json";
