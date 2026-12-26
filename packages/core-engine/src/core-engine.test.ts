@@ -20,17 +20,23 @@ import {
   CoreDatabase,
   CoreEventBus,
   CoreOrchestrator,
+  DEFAULT_CONTINUITY_BRIEF_MAX_CHARS,
   DEFAULT_CONTROL_REVIVAL_WINDOW_MS,
   deriveAutoSessionTitle,
   GuardrailError,
   IdempotencyConflictError,
+  MAX_CONTINUITY_BRIEF_MAX_CHARS,
+  MIN_CONTINUITY_BRIEF_MAX_CHARS,
   OUTBOX_MAX_BACKOFF_MS,
   OutboxWorker,
   redactContinuitySecrets,
   resolveContinuityBrief,
+  resolveContinuityBriefMaxChars,
   resolveDefaultContextWindowTokens,
+  resolveRolloverStepThresholds,
   sanitizeSessionTitle,
   SCHEMA_VERSION,
+  stripPriorBriefMarkers,
 } from "./index.js";
 
 function setupEngine() {
@@ -6583,5 +6589,503 @@ describe("@nous/core-engine", () => {
     expect(orch.claimLifecycleReportForConsumption(pending2.id, { reconcileStatus: "succeeded" })).toBeNull();
 
     migrated.close();
+  });
+
+  it("scales rollover step thresholds for 1M-context models, preserves 200k step limits, and guards legacy cumulative cached usage", () => {
+    // Pure threshold helper checks (standard < 500k vs long-context >= 500k + custom overrides)
+    expect(resolveRolloverStepThresholds(200_000)).toEqual({ softWarnSteps: 180, hardRolloverSteps: 250 });
+    expect(resolveRolloverStepThresholds(499_999)).toEqual({ softWarnSteps: 180, hardRolloverSteps: 250 });
+    expect(resolveRolloverStepThresholds(500_000)).toEqual({ softWarnSteps: 450, hardRolloverSteps: 600 });
+    expect(resolveRolloverStepThresholds(1_000_000)).toEqual({ softWarnSteps: 450, hardRolloverSteps: 600 });
+    expect(
+      resolveRolloverStepThresholds(1_000_000, {
+        longContextSoftWarnSteps: 700,
+        longContextHardRolloverSteps: 520,
+      }),
+    ).toEqual({ softWarnSteps: 520, hardRolloverSteps: 520 });
+
+    const { db, orch, bot } = setupEngine();
+    orch.updateBot(bot.id, { tokenBudgetPerRoot: 0 });
+
+    // 1. 1M-window session (gemini-4-neon -> 1_000_000) at stepCount=300, peakContextTokens=120_000 -> level "ok"
+    const gemSess = orch.createSession({
+      botId: bot.id,
+      provider: "agy-acp",
+      model: "gemini-4-neon",
+      title: "Long-context 1M session",
+    });
+    expect(gemSess.contextWindowTokens).toBe(1_000_000);
+
+    db.db
+      .prepare("UPDATE sessions SET step_count = ?, peak_context_tokens = ?, last_turn_context_tokens = ? WHERE id = ?")
+      .run(300, 120_000, 120_000, gemSess.id);
+    const assess300 = orch.assessRollover(gemSess.id);
+    expect(assess300.level).toBe("ok");
+    expect(assess300.stepCount).toBe(300);
+    expect(assess300.windowRatio).toBeCloseTo(0.12, 4);
+
+    // 1M-window soft_warn at 450 steps, still soft_warn at 599, hard_rollover at 600
+    db.db.prepare("UPDATE sessions SET step_count = ? WHERE id = ?").run(450, gemSess.id);
+    const assess450 = orch.assessRollover(gemSess.id);
+    expect(assess450.level).toBe("soft_warn");
+    expect(assess450.reason).toContain("450");
+
+    db.db.prepare("UPDATE sessions SET step_count = ? WHERE id = ?").run(599, gemSess.id);
+    expect(orch.assessRollover(gemSess.id).level).toBe("soft_warn");
+
+    db.db.prepare("UPDATE sessions SET step_count = ? WHERE id = ?").run(600, gemSess.id);
+    const assess600 = orch.assessRollover(gemSess.id);
+    expect(assess600.level).toBe("hard_rollover");
+    expect(assess600.reason).toContain("600");
+
+    // 1M-window primary context-pressure trigger still hard-rolls at peakContextTokens=820_000 (82% >= 80%) even with low steps
+    db.db
+      .prepare("UPDATE sessions SET step_count = ?, peak_context_tokens = ?, last_turn_context_tokens = ? WHERE id = ?")
+      .run(40, 820_000, 820_000, gemSess.id);
+    const assess820k = orch.assessRollover(gemSess.id);
+    expect(assess820k.level).toBe("hard_rollover");
+    expect(assess820k.windowRatio).toBeCloseTo(0.82, 4);
+    expect(assess820k.reason).toContain("82.0%");
+
+    // 2. Standard 200k-window session still warns at 180 and hard-rolls at 250 steps
+    const stdSess = orch.createSession({
+      botId: bot.id,
+      provider: "claude-acp",
+      model: "claude-sonnet-4-6",
+      title: "Standard 200k session",
+    });
+    expect(stdSess.contextWindowTokens).toBe(200_000);
+
+    db.db
+      .prepare("UPDATE sessions SET step_count = ?, peak_context_tokens = ? WHERE id = ?")
+      .run(179, 50_000, stdSess.id);
+    expect(orch.assessRollover(stdSess.id).level).toBe("ok");
+
+    db.db.prepare("UPDATE sessions SET step_count = ? WHERE id = ?").run(180, stdSess.id);
+    const stdWarn = orch.assessRollover(stdSess.id);
+    expect(stdWarn.level).toBe("soft_warn");
+    expect(stdWarn.reason).toContain("180");
+
+    db.db.prepare("UPDATE sessions SET step_count = ? WHERE id = ?").run(250, stdSess.id);
+    const stdHard = orch.assessRollover(stdSess.id);
+    expect(stdHard.level).toBe("hard_rollover");
+    expect(stdHard.reason).toContain("250");
+
+    // 3. Legacy usage event fallback with huge cumulative multi-step cached inputTokens NEVER divides gross input by effectiveWindow
+    const legacySess = orch.createSession({
+      botId: bot.id,
+      provider: "gemini-acp",
+      model: "gemini-4-neon",
+      title: "Legacy cached usage session",
+    });
+    const legacyTurn = orch.submitTurn({
+      callerId: "test",
+      requestId: "legacy-usage-1",
+      sessionId: legacySess.id,
+      userPrompt: "Run 40 tool steps with 95% prompt cache hits",
+    });
+    // Simulate a legacy pre-v8 usage event without peakContextTokens + NULL last_turn_context_tokens + gross 6M input (5.88M cached)
+    db.db
+      .prepare(
+        `INSERT INTO session_events (event_id, session_id, turn_index, generation, kind, payload_json, superseded, created_at)
+         VALUES (?, ?, ?, ?, 'usage', ?, 0, ?)`,
+      )
+      .run(
+        "evt_legacy_usage_1",
+        legacySess.id,
+        legacyTurn.turnIndex,
+        legacyTurn.generation,
+        JSON.stringify({ inputTokens: 6_000_000, cachedTokens: 5_880_000, outputTokens: 15_000 }),
+        Date.now(),
+      );
+    db.db
+      .prepare(
+        "UPDATE sessions SET peak_context_tokens = 0, last_turn_context_tokens = NULL, last_turn_input_tokens = 6000000, step_count = 300 WHERE id = ?",
+      )
+      .run(legacySess.id);
+    const legacyAssess = orch.assessRollover(legacySess.id);
+    expect(legacyAssess.level).toBe("ok");
+    expect(legacyAssess.windowRatio).toBeCloseTo(135_000 / 1_000_000, 4);
+
+    // 4. Custom rolloverStepLimits override via CoreOrchestratorOptions
+    const customOrch = new CoreOrchestrator(db, new CoreEventBus(), {
+      rolloverStepLimits: {
+        longContextSoftWarnSteps: 310,
+        longContextHardRolloverSteps: 350,
+      },
+    });
+    db.db
+      .prepare("UPDATE sessions SET step_count = 350, peak_context_tokens = 120000 WHERE id = ?")
+      .run(gemSess.id);
+    const customAssess = customOrch.assessRollover(gemSess.id);
+    expect(customAssess.level).toBe("hard_rollover");
+    expect(customAssess.reason).toContain("350");
+
+    db.close();
+  });
+
+  it("raises default continuityBrief to 4500 chars, eliminates Prior Brief nesting across 3-gen chained rollovers, and preserves long conclusions with head+tail clipping", () => {
+    expect(DEFAULT_CONTINUITY_BRIEF_MAX_CHARS).toBe(4_500);
+    expect(resolveContinuityBriefMaxChars(undefined)).toBe(4_500);
+    expect(resolveContinuityBriefMaxChars(100)).toBe(MIN_CONTINUITY_BRIEF_MAX_CHARS);
+    expect(resolveContinuityBriefMaxChars(50_000)).toBe(MAX_CONTINUITY_BRIEF_MAX_CHARS);
+    expect(resolveContinuityBriefMaxChars(2_400)).toBe(2_400);
+
+    // Direct stripPriorBriefMarkers unit checks
+    expect(
+      stripPriorBriefMarkers(
+        "Prior Brief:\nPrior Brief:\n- Prior Brief: **Prior Brief:** Keep real task\nPrior Brief: **Important** detail\n- 承接目标: Prior Brief: Finish migration",
+      ),
+    ).toBe("- Keep real task\n**Important** detail\n- 承接目标: Finish migration");
+
+    const { db, orch, bot } = setupEngine();
+    orch.updateBot(bot.id, { tokenBudgetPerRoot: 0 });
+
+    // Seed Gen 1 with legacy nested "Prior Brief:" lines to ensure chained rollovers strip & never accumulate them
+    const gen1 = orch.createSession({
+      botId: bot.id,
+      provider: "gemini-acp",
+      model: "gemini-4-neon",
+      title: "3-Gen Rollover Continuity",
+      contextWindowTokens: 1_000_000,
+    });
+    db.db
+      .prepare("UPDATE sessions SET continuity_brief = ? WHERE id = ?")
+      .run("Prior Brief:\nPrior Brief:\nLegacy summary for ISSUE-512 on packages/core-engine/src/database.ts", gen1.id);
+
+    const makeLongConclusion = (genLabel: string, filePath: string, tailMarker: string): string =>
+      [
+        `[${genLabel}-START] Audited ${filePath} for PR #309 and commit 731fd4f.`,
+        "Detailed findings: ".concat(
+          Array.from({ length: 18 }, (_, i) => `Module check #${i + 1} verified cache-safe occupancy and state transition invariants cleanly.`).join(" "),
+        ),
+        `[${genLabel}-TAIL] ${tailMarker}`,
+      ].join("\n");
+
+    const gen1Conclusion = makeLongConclusion(
+      "GEN1",
+      "packages/core-engine/src/orchestrator.ts",
+      "Gen1 verdict: 1M threshold scaling verified with zero regressions.",
+    );
+    expect(gen1Conclusion.length).toBeGreaterThan(1_200);
+
+    const t1 = orch.submitTurn({
+      callerId: "test",
+      requestId: "chain-g1-t1",
+      sessionId: gen1.id,
+      userPrompt: "Harden rollover thresholds in packages/core-engine/src/orchestrator.ts for PR #309",
+    });
+    orch.ingestTurnEvent({
+      sessionId: gen1.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: {
+        type: "plan_update",
+        entries: [
+          { content: "Scale 1M step thresholds", status: "completed", priority: "high" },
+          { content: "Raise continuityBrief default to 4500 chars", status: "in_progress", priority: "high" },
+          { content: "Verify 3-generation rollover chain tests", status: "pending", priority: "medium" },
+        ],
+        source: "acp",
+      },
+    });
+    orch.ingestTurnEvent({
+      sessionId: gen1.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "usage", inputTokens: 1_000_000, cachedTokens: 200_000, outputTokens: 10_000, peakContextTokens: 830_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: gen1.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: gen1Conclusion },
+    });
+
+    // Rollover 1: Gen 1 -> Gen 2
+    const r1 = orch.submitTurn({
+      callerId: "test",
+      requestId: "chain-g2-t1",
+      sessionId: gen1.id,
+      userPrompt: "Proceed with continuity brief upgrade in packages/core-engine/src/continuity.ts",
+    });
+    expect(r1.rolledOverFrom).toBe(gen1.id);
+    const gen2Brief = r1.continuityBrief ?? "";
+    expect(gen2Brief.length).toBeLessThanOrEqual(4_500);
+    expect(gen2Brief).not.toMatch(/Prior Brief:/i);
+    expect(gen2Brief).toContain("[GEN1-START]");
+    expect(gen2Brief).toContain("[GEN1-TAIL] Gen1 verdict:");
+    expect(gen2Brief).toContain("packages/core-engine/src/orchestrator.ts");
+    expect(gen2Brief).toContain("Unfinished Plan Steps:");
+    expect(gen2Brief).toContain("Raise continuityBrief default to 4500 chars");
+
+    const gen2Conclusion = makeLongConclusion(
+      "GEN2",
+      "packages/core-engine/src/continuity.ts",
+      "Gen2 verdict: 4500-char budget & Prior Brief deduplication implemented.",
+    );
+    expect(gen2Conclusion.length).toBeGreaterThan(1_200);
+    orch.ingestTurnEvent({
+      sessionId: r1.sessionId,
+      runId: r1.runId,
+      generation: r1.generation,
+      event: { type: "usage", inputTokens: 1_100_000, cachedTokens: 300_000, outputTokens: 12_000, peakContextTokens: 840_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: r1.sessionId,
+      runId: r1.runId,
+      generation: r1.generation,
+      event: { type: "done", finalText: gen2Conclusion },
+    });
+
+    // Rollover 2: Gen 2 -> Gen 3
+    const r2 = orch.submitTurn({
+      callerId: "test",
+      requestId: "chain-g3-t1",
+      sessionId: r1.sessionId,
+      userPrompt: "Finalize verification in packages/core-engine/src/core-engine.test.ts",
+    });
+    expect(r2.rolledOverFrom).toBe(r1.sessionId);
+    const gen3Brief = r2.continuityBrief ?? "";
+    expect(gen3Brief.length).toBeLessThanOrEqual(4_500);
+    expect(gen3Brief).not.toMatch(/Prior Brief:/i);
+    expect(gen3Brief).toContain("[GEN2-START]");
+    expect(gen3Brief).toContain("[GEN2-TAIL] Gen2 verdict:");
+    expect(gen3Brief).toContain("packages/core-engine/src/continuity.ts");
+    expect(gen3Brief).toContain("Verify 3-generation rollover chain tests");
+
+    const gen3Conclusion = makeLongConclusion(
+      "GEN3",
+      "packages/core-engine/src/core-engine.test.ts",
+      "Gen3 verdict: Full 3-generation continuity handoff verified cleanly.",
+    );
+    expect(gen3Conclusion.length).toBeGreaterThan(1_200);
+    orch.ingestTurnEvent({
+      sessionId: r2.sessionId,
+      runId: r2.runId,
+      generation: r2.generation,
+      event: { type: "usage", inputTokens: 1_200_000, cachedTokens: 350_000, outputTokens: 14_000, peakContextTokens: 860_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: r2.sessionId,
+      runId: r2.runId,
+      generation: r2.generation,
+      event: { type: "done", finalText: gen3Conclusion },
+    });
+
+    // Rollover 3: Gen 3 -> Gen 4
+    const r3 = orch.submitTurn({
+      callerId: "test",
+      requestId: "chain-g4-t1",
+      sessionId: r2.sessionId,
+      userPrompt: "Produce final rollout summary",
+    });
+    expect(r3.rolledOverFrom).toBe(r2.sessionId);
+    const gen4Brief = r3.continuityBrief ?? "";
+    expect(gen4Brief.length).toBeGreaterThan(1_500); // proves 4500-char default preserves rich >1500-char brief instead of truncating at 1500
+    expect(gen4Brief.length).toBeLessThanOrEqual(4_500);
+    expect(gen4Brief).not.toMatch(/Prior Brief:/i);
+    expect(gen4Brief).not.toContain("- 承接目标: - 承接目标:");
+    expect(gen4Brief).toContain("## 当前目标");
+    expect(gen4Brief).toContain("## 已完成改动与产物");
+    expect(gen4Brief).toContain("## 阻塞与未决风险");
+    expect(gen4Brief).toContain("## 下一步动作");
+    expect(gen4Brief).toContain("[GEN3-START]");
+    expect(gen4Brief).toContain("[GEN3-TAIL] Gen3 verdict: Full 3-generation continuity handoff verified cleanly.");
+    expect(gen4Brief).toContain("packages/core-engine/src/core-engine.test.ts");
+    expect(gen4Brief).toContain("PR #309");
+    expect(gen4Brief).toContain("commit 731fd4f");
+    expect(gen4Brief).toContain("Unfinished Plan Steps:");
+    expect(gen4Brief).toContain("Verify 3-generation rollover chain tests");
+
+    // Huge single assistant reply (>5000 chars) preserves BOTH head and tail cleanly within 4500 chars
+    const hugeReply = [
+      "HEAD_FINDING: Root cause isolated in packages/core-engine/src/orchestrator.ts for PR #777.",
+      ...Array.from({ length: 70 }, (_, idx) => `Intermediate analysis detail line #${idx + 1}: verified token accounting, prompt cache ratios, and state invariants.`),
+      "TAIL_VERDICT: All regression suites passed and ready for handoff.",
+    ].join("\n");
+    expect(hugeReply.length).toBeGreaterThan(5_000);
+
+    const hugeBrief = buildDeterministicContinuityBrief({
+      title: "Huge Reply Preservation",
+      existingBrief: "Prior Brief:\nPrior Brief:\nLegacy context for ISSUE-888",
+      latestPlan: {
+        entries: [{ content: "Deploy verified fix", status: "pending", priority: "high" }],
+        source: "acp",
+        turnIndex: 1,
+        updatedAt: Date.now(),
+      },
+      events: [
+        { turnIndex: 1, kind: "user_msg", payload: { text: "Analyze huge trace and summarize verdict" } },
+        { turnIndex: 1, kind: "assistant_final", payload: { finalText: hugeReply } },
+      ],
+    });
+    expect(hugeBrief.length).toBeLessThanOrEqual(4_500);
+    expect(hugeBrief.length).toBeGreaterThan(2_000);
+    expect(hugeBrief).not.toMatch(/Prior Brief:/i);
+    expect(hugeBrief).toContain("HEAD_FINDING: Root cause isolated");
+    expect(hugeBrief).toContain("… [truncated] …");
+    expect(hugeBrief).toContain("TAIL_VERDICT: All regression suites passed and ready for handoff.");
+    expect(hugeBrief).toContain("packages/core-engine/src/orchestrator.ts");
+    expect(hugeBrief).toContain("PR #777");
+    expect(hugeBrief).toContain("Deploy verified fix");
+
+    // Empty-turn chained rollovers never duplicate `Prior Brief:` or nest `- 承接目标:`
+    const carriedGen2 = buildDeterministicContinuityBrief({
+      title: "Chained Goal",
+      existingBrief: "Prior Brief:\nPrior Brief:\n## 当前目标\n- 会话主题: Chained Goal\n- 最新需求 (T1): Keep original goal clean\n\n## 已完成改动与产物\n- T1 结论: Completed phase 1\n",
+      events: [],
+    });
+    const carriedGen3 = buildDeterministicContinuityBrief({
+      title: "Chained Goal",
+      existingBrief: carriedGen2,
+      events: [],
+    });
+    expect(carriedGen3).not.toMatch(/Prior Brief:/i);
+    expect(carriedGen3).not.toContain("- 承接目标: - 承接目标:");
+    expect(carriedGen3.match(/- 会话主题: Chained Goal/g)?.length).toBe(1);
+    expect(carriedGen3).toContain("Keep original goal clean");
+    expect(carriedGen3).toContain("Completed phase 1");
+
+    db.close();
+  });
+
+  it("honors custom continuityBriefMaxChars across deterministic, async, and precomputed rollover paths with 100% secret redaction", async () => {
+    const db = new CoreDatabase(":memory:");
+    const bus = new CoreEventBus();
+    const ghSecret = ["ghp", "CustomMaxCharsSecret1234567890"].join("_");
+    const bearerSecret = ["eyJhbGciOiJIUzI1NiJ9", "customBudgetSecretPayload"].join(".");
+    const customSecret = "SYNTHETIC_CUSTOM_SECRET_TOKEN_777";
+
+    const orch = new CoreOrchestrator(db, bus, {
+      continuityBriefMaxChars: 1_100,
+      redactSecrets: (text) => text.replaceAll(customSecret, "[REDACTED_CUSTOM]"),
+    });
+    orch.upsertNode({
+      id: "node-budget",
+      name: "Budget Node",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pk",
+      capabilities: { acpProviders: ["gemini-acp"], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+    });
+    const bot = orch.createBot({
+      id: "bot-budget",
+      name: "budget-bot",
+      defaultNodeId: "node-budget",
+      defaultProvider: "gemini-acp",
+      defaultModel: "gemini-4-neon",
+      homeDir: "/tmp",
+      tokenBudgetPerRoot: 0,
+    });
+
+    const sess = orch.createSession({
+      botId: bot.id,
+      title: "Custom Budget & Redaction",
+      contextWindowTokens: 100_000,
+    });
+    const t1 = orch.submitTurn({
+      callerId: "test",
+      requestId: "cb-1",
+      sessionId: sess.id,
+      userPrompt: `Verify packages/core-engine/src/continuity.ts with Authorization: Bearer ${bearerSecret}`,
+    });
+    const verboseReply = [
+      `Opening summary with token=${ghSecret} and custom=${customSecret} in packages/core-engine/src/orchestrator.ts.`,
+      ...Array.from({ length: 30 }, (_, i) => `Detailed observation #${i + 1}: checking deterministic budget compliance and secret stripping.`),
+      "Closing verdict: redaction verified.",
+    ].join("\n");
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "usage", inputTokens: 100_000, cachedTokens: 10_000, outputTokens: 2_000, peakContextTokens: 86_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: { type: "done", finalText: verboseReply },
+    });
+
+    // 1. Deterministic rollover honors continuityBriefMaxChars=1100 and strips every secret
+    const t2 = orch.submitTurn({
+      callerId: "test",
+      requestId: "cb-2",
+      sessionId: sess.id,
+      userPrompt: "Continue after capped rollover",
+    });
+    expect(t2.rolledOverFrom).toBe(sess.id);
+    const brief1 = t2.continuityBrief ?? "";
+    expect(brief1.length).toBeLessThanOrEqual(1_100);
+    expect(brief1).toContain("## 当前目标");
+    expect(brief1).toContain("## 已完成改动与产物");
+    expect(brief1).toContain("## 阻塞与未决风险");
+    expect(brief1).toContain("## 下一步动作");
+    expect(brief1).toContain("[REDACTED_SECRET]");
+    expect(brief1).toContain("[REDACTED_CUSTOM]");
+    for (const s of [ghSecret, bearerSecret, customSecret]) {
+      expect(brief1).not.toContain(s);
+    }
+
+    // 2. Precomputed brief & prepareContinuityBrief also honor continuityBriefMaxChars, strip Prior Brief:, and redact secrets
+    const prepared = await orch.prepareContinuityBrief(sess.id, { reason: "manual_check" });
+    expect(prepared.length).toBeLessThanOrEqual(1_100);
+    for (const s of [ghSecret, bearerSecret, customSecret]) {
+      expect(prepared).not.toContain(s);
+    }
+
+    orch.ingestTurnEvent({
+      sessionId: t2.sessionId,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: { type: "usage", inputTokens: 100_000, cachedTokens: 10_000, outputTokens: 2_000, peakContextTokens: 88_000 },
+    });
+    orch.ingestTurnEvent({
+      sessionId: t2.sessionId,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: { type: "done", finalText: "Done turn 2" },
+    });
+
+    const oversizedPrecomputed = `Prior Brief:\nPrior Brief:\n## 当前目标\n- Token ${ghSecret} ${customSecret}\n` + "x".repeat(3_000);
+    const t3 = orch.submitTurn({
+      callerId: "test",
+      requestId: "cb-3",
+      sessionId: t2.sessionId,
+      userPrompt: "Proceed with precomputed brief",
+      precomputedContinuityBrief: oversizedPrecomputed,
+    });
+    expect(t3.rolledOverFrom).toBe(t2.sessionId);
+    const brief2 = t3.continuityBrief ?? "";
+    expect(brief2.length).toBeLessThanOrEqual(1_100);
+    expect(brief2).not.toMatch(/Prior Brief:/i);
+    expect(brief2).toContain("[REDACTED_SECRET]");
+    expect(brief2).toContain("[REDACTED_CUSTOM]");
+    for (const s of [ghSecret, customSecret]) {
+      expect(brief2).not.toContain(s);
+    }
+
+    // 3. Larger custom budget (e.g. 6500 chars) allows briefs > 4500 chars when content is rich
+    let observedCtxMaxChars: number | undefined;
+    const largeBrief = await resolveContinuityBrief(
+      {
+        sessionId: "sess_large_budget",
+        maxChars: 6_500,
+        events: [{ turnIndex: 1, kind: "user_msg", payload: { text: "Keep rich report" } }],
+      },
+      async (ctx) => {
+        observedCtxMaxChars = ctx.maxChars;
+        return `Prior Brief:\n## 当前目标\n- Rich handoff ${ghSecret}\n` + "a".repeat(5_500);
+      },
+    );
+    expect(observedCtxMaxChars).toBe(6_500);
+    expect(largeBrief.length).toBeGreaterThan(4_500);
+    expect(largeBrief.length).toBeLessThanOrEqual(6_500);
+    expect(largeBrief).not.toMatch(/Prior Brief:/i);
+    expect(largeBrief).not.toContain(ghSecret);
+    expect(largeBrief).toContain("[REDACTED_SECRET]");
+
+    db.close();
   });
 });
