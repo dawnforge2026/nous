@@ -2,6 +2,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DiffFile } from "@git-diff-view/react";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
 vi.hoisted(() => {
@@ -86,6 +88,11 @@ import {
 } from "./components/ConversationStage.js";
 import { shouldAutoCollapseDiffFile } from "./components/DiffViewerPanel.js";
 import { resolveTraceAbortRecovery } from "./components/RightInspector.js";
+import {
+  resolveSessionPlanHeaderState,
+  SessionPlanBar,
+  summarizeSessionPlan,
+} from "./components/SessionPlanBar.js";
 import {
   isNewerSemver,
   scheduleStartupUpdateCheck,
@@ -3361,6 +3368,120 @@ describe("@nous/web cockpit utilities", () => {
     const botHubSrc = readFileSync(join(srcRoot, "views", "BotHubView.tsx"), "utf8");
     expect(botHubSrc).toContain("bot-tool-groups-section");
     expect(botHubSrc).toContain("MCP_TOOL_GROUP_PRESETS");
+  });
+
+  it("SessionPlanBar distinguishes running vs idle/stopped incomplete plans without misleading active labels", () => {
+    const partialWithInProgress = {
+      entries: [
+        { content: "排查 Windows 测试偶现失败", status: "completed" as const, priority: "medium" as const },
+        {
+          content: "运行三端回归测试",
+          activeForm: "正在运行三端回归测试",
+          status: "in_progress" as const,
+          priority: "high" as const,
+        },
+        { content: "提交 PR", status: "pending" as const, priority: "medium" as const },
+      ],
+      turnIndex: 2,
+      updatedAt: 1000,
+    };
+
+    const partialPendingOnly = {
+      entries: [
+        { content: "排查 Windows 测试偶现失败", status: "completed" as const, priority: "medium" as const },
+        { content: "运行三端回归测试", status: "completed" as const, priority: "high" as const },
+        { content: "提交 PR", status: "pending" as const, priority: "medium" as const },
+      ],
+      turnIndex: 3,
+      updatedAt: 2000,
+    };
+
+    // 1. Running session with partial completion keeps active label + spinner
+    const runningSummary = summarizeSessionPlan(partialWithInProgress, "running")!;
+    expect(resolveSessionPlanHeaderState(runningSummary, "running")).toEqual({
+      mode: "running",
+      isRunning: true,
+      label: "进行中 1/3",
+      stepPrefix: "· 当前：",
+      stepText: "正在运行三端回归测试",
+    });
+    const runningHtml = renderToStaticMarkup(
+      createElement(SessionPlanBar, {
+        plan: partialWithInProgress,
+        sessionStatus: "running",
+        defaultExpanded: true,
+      }),
+    );
+    expect(runningHtml).toContain('data-state="running"');
+    expect(runningHtml).toContain("进行中 1/3");
+    expect(runningHtml).toContain("· 当前：正在运行三端回归测试");
+    expect(runningHtml).toContain("animate-spin");
+
+    // 2. Idle session with pending remaining step renders stopped/incomplete label (never "进行中 / 当前")
+    const idlePendingSummary = summarizeSessionPlan(partialPendingOnly, "idle")!;
+    expect(resolveSessionPlanHeaderState(idlePendingSummary, "idle")).toEqual({
+      mode: "incomplete",
+      isRunning: false,
+      label: "未完成 2/3",
+      stepPrefix: "· 停在：",
+      stepText: "提交 PR",
+    });
+    const idlePendingHtml = renderToStaticMarkup(
+      createElement(SessionPlanBar, {
+        plan: partialPendingOnly,
+        sessionStatus: "idle",
+        defaultExpanded: true,
+      }),
+    );
+    expect(idlePendingHtml).toContain('data-state="incomplete"');
+    expect(idlePendingHtml).toContain("未完成 2/3");
+    expect(idlePendingHtml).toContain("· 停在：提交 PR");
+    expect(idlePendingHtml).not.toContain("进行中");
+    expect(idlePendingHtml).not.toContain("· 当前：");
+    expect(idlePendingHtml).not.toContain("animate-spin");
+
+    // 3. Idle/closed session with a stale `in_progress` plan entry (e.g. turn stopped on policy/hook block)
+    const idleStaleSummary = summarizeSessionPlan(partialWithInProgress, "idle")!;
+    expect(resolveSessionPlanHeaderState(idleStaleSummary, "idle")).toEqual({
+      mode: "incomplete",
+      isRunning: false,
+      label: "未完成 1/3",
+      stepPrefix: "· 停在：",
+      stepText: "运行三端回归测试",
+    });
+    const idleStaleHtml = renderToStaticMarkup(
+      createElement(SessionPlanBar, {
+        plan: partialWithInProgress,
+        sessionStatus: "idle",
+        defaultExpanded: true,
+      }),
+    );
+    expect(idleStaleHtml).toContain('data-state="incomplete"');
+    expect(idleStaleHtml).toContain("未完成 1/3");
+    expect(idleStaleHtml).toContain("· 停在：运行三端回归测试");
+    expect(idleStaleHtml).not.toContain("进行中");
+    expect(idleStaleHtml).not.toContain("· 当前：");
+    expect(idleStaleHtml).not.toContain("animate-spin");
+
+    // 4. Omitted sessionStatus falls back to plan entry inProgress state
+    expect(resolveSessionPlanHeaderState(runningSummary).mode).toBe("running");
+    expect(resolveSessionPlanHeaderState(idlePendingSummary).mode).toBe("incomplete");
+
+    // 5. Completed plans keep completed labels cleanly
+    const completedPlan = {
+      entries: partialPendingOnly.entries.map((e) => ({ ...e, status: "completed" as const })),
+      turnIndex: 4,
+      updatedAt: 3000,
+    };
+    const doneIdleHtml = renderToStaticMarkup(
+      createElement(SessionPlanBar, {
+        plan: completedPlan,
+        sessionStatus: "idle",
+      }),
+    );
+    expect(doneIdleHtml).toContain('data-state="idle_complete"');
+    expect(doneIdleHtml).toContain('data-complete="true"');
+    expect(doneIdleHtml).toContain("已完成 3/3");
   });
 });
 

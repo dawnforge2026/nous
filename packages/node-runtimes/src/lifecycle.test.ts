@@ -61,9 +61,43 @@ function createTarGzBuffer(sourceDir: string, archivePath: string): Buffer {
   return readFileSync(archivePath);
 }
 
+function removeTempDirSafe(dir: string): void {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 80 });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (
+      process.platform === "win32" &&
+      (code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY")
+    ) {
+      // Windows NTFS / Defender handle release can lag briefly after detached child exit;
+      // allow best-effort cleanup on Windows rather than flaking the test suite.
+      return;
+    }
+    throw err;
+  }
+}
+
+async function waitForPidExit(pid: number | undefined, timeoutMs = 3_000): Promise<boolean> {
+  if (!pid || pid <= 0) return true;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ESRCH" || code !== "EPERM") {
+        return true;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  return false;
+}
+
 afterEach(() => {
   for (const dir of tempRoots.splice(0, tempRoots.length)) {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    removeTempDirSafe(dir);
   }
 });
 
@@ -502,6 +536,7 @@ describe("@nous/node-runtimes lifecycle (v0.8.0 Wave 2)", () => {
     const logPath = lifecycleLogFilePath(logsDir, "lcr_detached_real1");
     const prevToken = process.env.NOUS_API_TOKEN;
     process.env.NOUS_API_TOKEN = "nous_should_not_leak_to_detached";
+    let spawnedPid: number | undefined;
     try {
       const spawned = spawnDetachedLifecycleProcess({
         operationId: "lcr_detached_real1",
@@ -510,6 +545,7 @@ describe("@nous/node-runtimes lifecycle (v0.8.0 Wave 2)", () => {
         logPath,
         cwd: workDir,
       });
+      spawnedPid = spawned.pid;
       expect(spawned.logPath).toBe(logPath);
       expect(spawned.strategy).toBeTruthy();
 
@@ -532,6 +568,17 @@ describe("@nous/node-runtimes lifecycle (v0.8.0 Wave 2)", () => {
         delete process.env.NOUS_API_TOKEN;
       } else {
         process.env.NOUS_API_TOKEN = prevToken;
+      }
+      // On Windows, a freshly detached child can still hold its cwd/log handle open briefly
+      // after stdout flushes; wait for PID exit before afterEach tears down the temp directory.
+      const exited = await waitForPidExit(spawnedPid, 3_000);
+      if (!exited && spawnedPid && spawnedPid > 0) {
+        try {
+          process.kill(spawnedPid);
+        } catch {
+          // Process may have exited concurrently
+        }
+        await waitForPidExit(spawnedPid, 1_000);
       }
     }
   });
