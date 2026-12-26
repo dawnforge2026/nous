@@ -5,12 +5,15 @@ import {
   AlertTriangle,
   Bookmark,
   Download,
+  Layers,
   Link2,
+  Loader2,
   LogOut,
   Monitor,
   Moon,
   Plus,
   Power,
+  RefreshCw,
   RotateCcw,
   Save,
   Server,
@@ -23,6 +26,7 @@ import {
 } from "lucide-react";
 import {
   deriveHubDisplayName,
+  getHubApiToken,
   type NodeSummary,
   type ResolvedTheme,
   type SavedHubBookmark,
@@ -32,9 +36,14 @@ import { classifyHubNetwork, isMacOS, macDragRegionProps } from "../lib/platform
 import {
   getAutostartEnabled,
   getConfiguredUpdaterEndpoint,
+  getWebBundleStatus,
+  resetWebBundleToBuiltin,
   setAutostartEnabled,
   setConfiguredUpdaterEndpoint,
+  setWebBundleFollowHub,
+  syncHubWebBundle,
   type LocalProfileSummary,
+  type WebBundleStatus,
 } from "../lib/tauri-bridge.js";
 import { BotKnowledgeEditor } from "../components/BotKnowledgeEditor.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
@@ -66,6 +75,8 @@ export interface SettingsViewProps {
   onDisconnect: () => Promise<void>;
   onCheckUpdates: () => void;
   onKnowledgeDirtyChange?: (dirty: boolean) => void;
+  webBundleStatus?: WebBundleStatus | null;
+  onWebBundleStatusChange?: (status: WebBundleStatus | null) => void;
 }
 
 export function SettingsView({
@@ -89,6 +100,8 @@ export function SettingsView({
   onDisconnect,
   onCheckUpdates,
   onKnowledgeDirtyChange,
+  webBundleStatus: webBundleStatusProp,
+  onWebBundleStatusChange,
 }: SettingsViewProps) {
   const confirm = useConfirm();
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
@@ -114,9 +127,23 @@ export function SettingsView({
   const [autostart, setAutostart] = useState<boolean | null>(null);
   const [autostartBusy, setAutostartBusy] = useState(false);
 
+  // Desktop Web-Bundle hot-reload state (only shown inside Tauri desktop shell)
+  const [bundleStatus, setBundleStatus] = useState<WebBundleStatus | null>(
+    () => webBundleStatusProp ?? null,
+  );
+  const [bundleSyncBusy, setBundleSyncBusy] = useState(false);
+  const [bundleFollowBusy, setBundleFollowBusy] = useState(false);
+  const [bundleResetBusy, setBundleResetBusy] = useState(false);
+
   useEffect(() => {
     setUrlDraft(hubUrl);
   }, [hubUrl]);
+
+  useEffect(() => {
+    if (webBundleStatusProp !== undefined) {
+      setBundleStatus(webBundleStatusProp);
+    }
+  }, [webBundleStatusProp]);
 
   useEffect(() => {
     if (!isDesktop) return;
@@ -128,10 +155,18 @@ export function SettingsView({
       .catch(() => {
         if (!cancelled) setAutostart(false);
       });
+    void getWebBundleStatus()
+      .then((status) => {
+        if (!cancelled && status) {
+          setBundleStatus(status);
+          onWebBundleStatusChange?.(status);
+        }
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, [isDesktop]);
+  }, [isDesktop, onWebBundleStatusChange]);
 
   const networkKind = classifyHubNetwork(hubUrl);
   const normalizedCurrentHub = hubUrl.trim().replace(/\/$/, "");
@@ -272,6 +307,83 @@ export function SettingsView({
       setAutostartBusy(false);
     }
   }
+
+  async function handleToggleWebBundleFollow() {
+    if (bundleFollowBusy) return;
+    setBundleFollowBusy(true);
+    try {
+      const next = !Boolean(bundleStatus?.followHub);
+      const updated = await setWebBundleFollowHub(next);
+      if (updated) {
+        setBundleStatus(updated);
+        onWebBundleStatusChange?.(updated);
+        toast.success(
+          next
+            ? "已开启跟随 Hub 自动热载，启动或切换 Hub 时将自动同步最新前端"
+            : "已关闭跟随 Hub 自动热载",
+        );
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "更改前端自动热载开关失败");
+    } finally {
+      setBundleFollowBusy(false);
+    }
+  }
+
+  async function handleSyncHubWebBundle() {
+    if (bundleSyncBusy) return;
+    setBundleSyncBusy(true);
+    try {
+      const res = await syncHubWebBundle(hubUrl, getHubApiToken(), true);
+      if (res.bundleStatus) {
+        setBundleStatus(res.bundleStatus);
+        onWebBundleStatusChange?.(res.bundleStatus);
+      }
+      if (res.status === "unavailable") {
+        toast.info(res.message);
+      } else if (res.status === "up_to_date") {
+        toast.success(res.message);
+      } else {
+        toast.success(res.message);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "同步 Hub 前端失败");
+    } finally {
+      setBundleSyncBusy(false);
+    }
+  }
+
+  async function handleResetWebBundle() {
+    if (bundleResetBusy) return;
+    setBundleResetBusy(true);
+    try {
+      const updated = await resetWebBundleToBuiltin();
+      if (updated) {
+        setBundleStatus(updated);
+        onWebBundleStatusChange?.(updated);
+      }
+      toast.success("正在恢复内置前端界面...");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "回退内置前端失败");
+    } finally {
+      setBundleResetBusy(false);
+    }
+  }
+
+  function formatBundleBuiltAt(iso?: string | null): string | null {
+    if (!iso) return null;
+    const ts = Date.parse(iso);
+    if (!Number.isFinite(ts)) return iso;
+    try {
+      return new Date(ts).toLocaleString();
+    } catch {
+      return iso;
+    }
+  }
+
+  const isHotReloadActive =
+    bundleStatus?.source === "hub" || Boolean(bundleStatus?.activeBundleId);
+  const formattedBundleBuiltAt = formatBundleBuiltAt(bundleStatus?.activeBuiltAt);
 
   return (
     <div style={{ height: "100%", display: "flex", flexDirection: "column", minWidth: 0 }}>
@@ -632,6 +744,168 @@ export function SettingsView({
                 <code className="mono">nous.updaterEndpoint</code>，桌面端和 Web 控制台更新检查将优先使用此源。
               </div>
             </section>
+
+            {/* Desktop Web-Bundle Hot-Reload from Hub (desktop-only, never shown in Web browsers) */}
+            {isDesktop && (
+              <section
+                data-testid="web-bundle-hot-reload-card"
+                style={{
+                  border: "1px solid var(--border-hairline)",
+                  borderRadius: "var(--radius-md)",
+                  padding: 18,
+                  background: "var(--bg-surface)",
+                  boxShadow: "var(--shadow-xs)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: 14, flexWrap: "wrap" }}>
+                    <Layers size={15} color="var(--accent-primary)" />
+                    <span>前端热载（跟随 Hub 最新界面）</span>
+                    {bundleStatus?.source === "hub" && bundleStatus.activeShortId ? (
+                      <span
+                        className="ui-badge ui-badge-ok mono"
+                        title={bundleStatus.activeHubUrl ?? undefined}
+                      >
+                        热载 Hub #{bundleStatus.activeShortId}
+                      </span>
+                    ) : (
+                      <span className="ui-badge mono">
+                        内置 v{bundleStatus?.builtinVersion || WEB_APP_VERSION}
+                      </span>
+                    )}
+                    {bundleStatus?.source === "hub" && formattedBundleBuiltAt && (
+                      <span style={{ fontSize: 11.5, color: "var(--text-muted)", fontWeight: 400 }}>
+                        构建于 {formattedBundleBuiltAt}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {bundleStatus?.lastRollbackReason && (
+                  <div
+                    role="alert"
+                    style={{
+                      display: "flex",
+                      alignItems: "flex-start",
+                      gap: 8,
+                      padding: "10px 12px",
+                      borderRadius: "var(--radius-sm)",
+                      background: "rgba(245, 158, 11, 0.1)",
+                      border: "1px solid rgba(245, 158, 11, 0.35)",
+                      color: "var(--status-warn)",
+                      fontSize: 12,
+                      lineHeight: 1.5,
+                    }}
+                  >
+                    <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+                    <div>
+                      <div style={{ fontWeight: 600 }}>已触发自动回滚保护</div>
+                      <div>{bundleStatus.lastRollbackReason}</div>
+                    </div>
+                  </div>
+                )}
+
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ flex: 1, minWidth: 220 }}>
+                    <div style={{ fontWeight: 600, fontSize: 13 }}>跟随当前 Hub 自动热载最新前端</div>
+                    <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.5 }}>
+                      默认关闭以保障稳定体验。开启后将在启动或切换 Hub 时自动比对清单、校验全量 SHA-256 并通过本地隔离协议 <code className="mono">nous-app</code> 热切界面（含 10 秒启动看门狗自动回滚）。
+                    </div>
+                  </div>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 9 }}>
+                    <span style={{ fontSize: 12, color: "var(--text-muted)", minWidth: 44, textAlign: "right" }}>
+                      {bundleStatus?.followHub ? "已开启" : "已关闭"}
+                    </span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(bundleStatus?.followHub)}
+                      aria-label="跟随当前 Hub 自动热载最新前端"
+                      disabled={bundleFollowBusy || bundleSyncBusy || bundleResetBusy}
+                      onClick={() => void handleToggleWebBundleFollow()}
+                      style={{
+                        position: "relative",
+                        width: 42,
+                        height: 24,
+                        padding: 0,
+                        borderRadius: 999,
+                        border: "1px solid transparent",
+                        background: bundleStatus?.followHub ? "var(--accent-btn-bg)" : "var(--border-strong)",
+                        opacity: bundleFollowBusy || bundleSyncBusy || bundleResetBusy ? 0.55 : 1,
+                        cursor:
+                          bundleFollowBusy || bundleSyncBusy || bundleResetBusy
+                            ? "not-allowed"
+                            : "pointer",
+                        transition: "background-color 160ms ease",
+                        flexShrink: 0,
+                      }}
+                    >
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          position: "absolute",
+                          top: 2,
+                          left: 2,
+                          width: 18,
+                          height: 18,
+                          borderRadius: 999,
+                          background: "#ffffff",
+                          boxShadow: "0 1px 3px rgba(0, 0, 0, 0.25)",
+                          transform: bundleStatus?.followHub ? "translateX(18px)" : "translateX(0)",
+                          transition: "transform 160ms ease",
+                        }}
+                      />
+                    </button>
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-primary ui-btn-sm"
+                    disabled={bundleSyncBusy || bundleResetBusy || !hubUrl}
+                    onClick={() => void handleSyncHubWebBundle()}
+                  >
+                    {bundleSyncBusy ? (
+                      <Loader2 size={13} className="spin" />
+                    ) : (
+                      <RefreshCw size={13} />
+                    )}
+                    <span>{bundleSyncBusy ? "同步校验中..." : "立即同步 Hub 前端"}</span>
+                  </button>
+                  {isHotReloadActive && (
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-sm"
+                      disabled={bundleResetBusy || bundleSyncBusy}
+                      onClick={() => void handleResetWebBundle()}
+                    >
+                      <RotateCcw size={13} />
+                      <span>{bundleResetBusy ? "回退中..." : "回退内置前端"}</span>
+                    </button>
+                  )}
+                </div>
+              </section>
+            )}
 
             {/* macOS Desktop CUA Permission Guide (hidden on Windows/Linux when no macOS nodes) */}
             {showMacCuaGuide && (

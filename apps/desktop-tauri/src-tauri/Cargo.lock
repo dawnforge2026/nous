@@ -2453,12 +2453,16 @@ dependencies = [
 
 [[package]]
 name = "nous-desktop"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "base64 0.23.1",
+ "hex",
  "keyring",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",

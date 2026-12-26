@@ -1,6 +1,6 @@
 [package]
 name = "nous-cua-win"
-version = "0.7.4"
+version = "0.7.5"
 description = "Standalone Windows Native Desktop CUA helper (COM MTA UIA + WGC/PrintWindow + PerMonitorV2)"
 authors = ["Nous Contributors"]
 edition = "2021"

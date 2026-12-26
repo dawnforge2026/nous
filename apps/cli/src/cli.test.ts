@@ -508,7 +508,7 @@ describe("@nous/cli", () => {
     expect(execFlags).toContain("--sandbox");
     expect(execFlags).toContain("--no-sandbox");
 
-    expect(CLI_VERSION).toBe("0.7.4");
+    expect(CLI_VERSION).toBe("0.7.5");
     expect(CLI_SKILLS_MANUAL).toContain("nous bots update");
     expect(CLI_SKILLS_MANUAL).toContain("--timezone <IANA>");
     expect(CLI_SKILLS_MANUAL).toContain("--tail <n>");
@@ -1357,7 +1357,7 @@ describe("@nous/cli", () => {
     };
 
     try {
-      expect(CLI_VERSION).toBe("0.7.4");
+      expect(CLI_VERSION).toBe("0.7.5");
       expect(CLI_SKILLS_MANUAL).toContain("nous nodes dismiss-offline");
       expect(CLI_SKILLS_MANUAL).toContain("nous nodes delete");
       expect(CLI_SKILLS_MANUAL).toContain("nous workstreams bind");

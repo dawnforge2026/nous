@@ -228,6 +228,7 @@ import {
   type DesktopCuaMaterializedScreenshot,
   type NodeTransportSecurityInfo,
 } from "./desktop-cua-helpers.js";
+import { WebBundleLimitError, WebBundleRegistry } from "./web-bundle.js";
 
 const STATIC_MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -815,7 +816,7 @@ interface CachedLatestUpdate {
   fetchedAt: number;
 }
 
-export const HUB_VERSION = "0.7.4";
+export const HUB_VERSION = "0.7.5";
 
 const DEFAULT_UPDATE_MANIFEST_URL =
   "https://github.com/dawnforge2026/nous/releases/latest/download/latest.json";
@@ -1553,6 +1554,7 @@ export class HubServer {
   private readonly defaultUseSandbox: boolean;
   private readonly hasContinuityBriefGenerator: boolean;
   private readonly webDistDir?: string;
+  private readonly webBundles: WebBundleRegistry;
   private readonly cookieSecret: string;
   private readonly extraAllowedOrigins: Set<string>;
   private readonly unsubscribeBus: () => void;
@@ -1644,6 +1646,10 @@ export class HubServer {
     this.defaultUseSandbox = opts.defaultUseSandbox ?? envDefaultSandbox ?? false;
     this.hasContinuityBriefGenerator = typeof opts.generateContinuityBrief === "function";
     this.webDistDir = opts.webDistDir ? resolve(opts.webDistDir) : undefined;
+    this.webBundles = new WebBundleRegistry({
+      webDistDir: this.webDistDir,
+      hubVersion: HUB_VERSION,
+    });
 
     const hmacSecret = opts.hmacSecret ?? randomUUID();
     this.apiToken = opts.apiToken ?? process.env.NOUS_API_TOKEN ?? generateApiToken();
@@ -2146,6 +2152,9 @@ export class HubServer {
       "tauri://localhost",
       "http://tauri.localhost",
       "https://tauri.localhost",
+      "nous-app://localhost",
+      "http://nous-app.localhost",
+      "https://nous-app.localhost",
     ]);
     if (port > 0) {
       defaults.add(`http://127.0.0.1:${port}`);
@@ -10767,6 +10776,7 @@ export class HubServer {
     // Lightweight gzip response compression for JSON responses >= 2 KB on /api/v1/*
     app.use("/api/v1/*", async (c, next) => {
       await next();
+      if (c.req.path === "/api/v1/web-bundle/file") return;
       if (!acceptsGzipEncoding(c.req.header("accept-encoding"))) return;
       const res = c.res;
       if (!res || res.status !== 200 || !res.body) return;
@@ -10829,6 +10839,37 @@ export class HubServer {
     });
 
     app.get("/api/v1/auth/status", (c) => c.json({ authenticated: true }));
+
+    // Hot-reloadable Web bundle distribution endpoints for Tauri desktop thin shell
+    app.get("/api/v1/web-bundle/manifest", (c) => {
+      try {
+        const manifest = this.webBundles.getManifest();
+        c.header("Cache-Control", "no-store");
+        return c.json(manifest, 200);
+      } catch (err) {
+        if (err instanceof WebBundleLimitError) {
+          return c.json({ error: "WEB_BUNDLE_LIMIT_EXCEEDED", message: err.message }, 500);
+        }
+        throw err;
+      }
+    });
+
+    app.get("/api/v1/web-bundle/file", (c) => {
+      const relPath = c.req.query("path");
+      const result = this.webBundles.readFile(relPath);
+      if (!result.ok) {
+        return c.json({ error: result.error, message: result.message }, result.status);
+      }
+      return new Response(new Uint8Array(result.bytes), {
+        status: 200,
+        headers: {
+          "content-type": result.mimeType,
+          "content-length": String(result.size),
+          "x-nous-file-sha256": result.sha256,
+          "cache-control": "no-store",
+        },
+      });
+    });
 
     app.get("/api/v1/nodes", (c) => c.json({ nodes: this.orchestrator.listNodes() }));
     app.post("/api/v1/nodes/enroll-token", async (c) => {
