@@ -99,6 +99,23 @@ pub struct MacOsCuaActionResult {
     pub message: String,
 }
 
+pub const MACOS_CUA_HELPER_BUNDLE_ID: &str = "dev.nous.cua-helper";
+
+/// Returns the fixed `/usr/bin/tccutil` invocations used to clear stale macOS TCC
+/// Accessibility and ScreenCapture entries for `NousCuaHelper.app` (zero shell interpolation).
+pub fn macos_cua_tcc_reset_commands() -> [(&'static str, [&'static str; 3]); 2] {
+    [
+        (
+            "/usr/bin/tccutil",
+            ["reset", "Accessibility", MACOS_CUA_HELPER_BUNDLE_ID],
+        ),
+        (
+            "/usr/bin/tccutil",
+            ["reset", "ScreenCapture", MACOS_CUA_HELPER_BUNDLE_ID],
+        ),
+    ]
+}
+
 /// Normalizes a macOS Desktop CUA permission identifier into `"accessibility"` or `"screen_recording"`.
 pub fn normalize_macos_cua_permission_kind(raw: &str) -> Result<&'static str, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -2114,6 +2131,60 @@ async fn reveal_cua_helper_in_finder() -> Result<MacOsCuaActionResult, String> {
     }
 }
 
+#[tauri::command]
+async fn reset_macos_cua_permissions() -> Result<MacOsCuaActionResult, String> {
+    #[cfg(target_os = "macos")]
+    {
+        return tauri::async_runtime::spawn_blocking(move || {
+            let mut failures: Vec<String> = Vec::new();
+            for (bin, args) in macos_cua_tcc_reset_commands() {
+                match std::process::Command::new(bin).args(args).output() {
+                    Ok(output) if output.status.success() => {}
+                    Ok(output) => {
+                        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                        let detail = if stderr.is_empty() {
+                            format!("exit={:?}", output.status.code())
+                        } else {
+                            stderr
+                        };
+                        failures.push(format!("{}: {}", args[1], detail));
+                    }
+                    Err(err) => {
+                        failures.push(format!("{}: {}", args[1], err));
+                    }
+                }
+            }
+
+            if failures.is_empty() {
+                Ok(MacOsCuaActionResult {
+                    ok: true,
+                    supported: true,
+                    helper_path: None,
+                    message: "已重置 NousCuaHelper (dev.nous.cua-helper) 的旧版辅助功能与屏幕录制授权缓存，请点击「一键申请」重新勾选后再点击「重新检测权限」。".to_string(),
+                })
+            } else {
+                Ok(MacOsCuaActionResult {
+                    ok: false,
+                    supported: true,
+                    helper_path: None,
+                    message: format!("重置旧版授权缓存失败（{}）", failures.join("；")),
+                })
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(MacOsCuaActionResult {
+            ok: false,
+            supported: false,
+            helper_path: None,
+            message: "macOS TCC permission reset is only available on macOS.".to_string(),
+        })
+    }
+}
+
 fn switch_profile(app: &AppHandle, profile: &str) {
     let hub_url =
         resolve_profile_hub_url_in(resolve_profiles_root_dir().as_deref(), profile, false);
@@ -2437,7 +2508,8 @@ pub fn run() {
             write_clipboard_text,
             open_macos_privacy_pane,
             trigger_macos_cua_permission_prompt,
-            reveal_cua_helper_in_finder
+            reveal_cua_helper_in_finder,
+            reset_macos_cua_permissions
         ])
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
@@ -3556,5 +3628,25 @@ mod tests {
             PathBuf::from("/Users/example/.nous/tools/NousCuaHelper.app")
         );
         assert!(!missing_exists);
+    }
+
+    #[test]
+    fn macos_cua_tcc_reset_command_specs_are_fixed_and_safe() {
+        let cmds = macos_cua_tcc_reset_commands();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            cmds[0],
+            (
+                "/usr/bin/tccutil",
+                ["reset", "Accessibility", "dev.nous.cua-helper"]
+            )
+        );
+        assert_eq!(
+            cmds[1],
+            (
+                "/usr/bin/tccutil",
+                ["reset", "ScreenCapture", "dev.nous.cua-helper"]
+            )
+        );
     }
 }

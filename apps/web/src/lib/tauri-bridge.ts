@@ -681,6 +681,32 @@ export async function revealCuaHelperInFinder(): Promise<MacOsCuaActionResult> {
 }
 
 /**
+ * Resets stale macOS TCC Accessibility & ScreenCapture cache entries for `NousCuaHelper`
+ * (`dev.nous.cua-helper`) via `/usr/bin/tccutil reset` so re-granting after an upgrade
+ * registers the new ad-hoc binary signature cleanly.
+ * Graceful no-op returning `{ ok: false, supported: false }` on Web and non-macOS platforms.
+ */
+export async function resetMacOsCuaPermissions(): Promise<MacOsCuaActionResult> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) {
+    return {
+      ok: false,
+      supported: false,
+      message: "仅 macOS 桌面客户端支持重置旧版授权缓存",
+    };
+  }
+  try {
+    return await internals.invoke<MacOsCuaActionResult>("reset_macos_cua_permissions");
+  } catch (err) {
+    return {
+      ok: false,
+      supported: true,
+      message: err instanceof Error ? err.message : String(err ?? "重置旧版授权缓存失败"),
+    };
+  }
+}
+
+/**
  * Subscribes to real OS absolute file paths dropped onto the Tauri v2 desktop window.
  * The Rust shell emits `window.dispatchEvent(new CustomEvent("nous:file-drop", { detail: { paths } }))`.
  */

@@ -103,6 +103,16 @@ import {
   getSessionStatusMeta,
   type FoldedSessionChain,
 } from "./lib/rollover-chains.js";
+import { isSessionTurnActive } from "./lib/rollback-ux.js";
+import {
+  createWsHeartbeatWatchdog,
+  detectSessionReconciliationChange,
+  evaluateForegroundCatchUp,
+  pruneInactiveLiveSessionMap,
+  RUNNING_SESSION_RECONCILE_INTERVAL_MS,
+  shouldReconcileStaleRunningSessions,
+  type WsHeartbeatWatchdog,
+} from "./lib/ws-self-heal.js";
 import {
   confirmAppQuit,
   confirmQuitAck,
@@ -744,6 +754,12 @@ function AppShell() {
   const inspectorChildSessionIdRef = useRef(inspectorChildSessionId);
   inspectorChildSessionIdRef.current = inspectorChildSessionId;
   const manualWsReconnectRef = useRef<(() => void) | null>(null);
+  const wsHealthActionRef = useRef<{ pingOrReconnect: () => void } | null>(null);
+  const wsConnectedRef = useRef(wsConnected);
+  wsConnectedRef.current = wsConnected;
+  const lastSessionWsFrameAtRef = useRef<Map<string, number>>(new Map());
+  const hiddenSinceRef = useRef<number | null>(null);
+  const lastFocusCatchUpAtRef = useRef<number | null>(null);
   const quitConfirmingRef = useRef(false);
 
   const hasUnsavedDrafts = useCallback(
@@ -982,18 +998,56 @@ function AppShell() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  // Authoritative session commit: updates sessions, prunes stale live streaming state for any
+  // non-active session, and triggers ConversationStage reload if the active route session finished
+  // (or changed during a stale-WS fallback poll).
+  const reconcileFreshSessions = useCallback(
+    (
+      nextSessions: SessionSummary[],
+      opts?: {
+        prevSessionsOverride?: SessionSummary[];
+        reloadOnAnyActiveSessionChange?: boolean;
+      },
+    ) => {
+      const prevSessions = opts?.prevSessionsOverride ?? stateSnapshotRef.current.sessions;
+      setSessions(nextSessions);
+      setLiveTextBySession((prev) => pruneInactiveLiveSessionMap(prev, nextSessions));
+      setLiveThinkingBySession((prev) => pruneInactiveLiveSessionMap(prev, nextSessions));
+      setLiveStepUsageBySession((prev) => pruneInactiveLiveSessionMap(prev, nextSessions));
+
+      const activeRouteSessionId =
+        routeRef.current.kind === "session" ? routeRef.current.sessionId : null;
+      const reconciliation = detectSessionReconciliationChange({
+        prevSessions,
+        nextSessions,
+        activeRouteSessionId,
+        reloadOnAnyActiveSessionChange: opts?.reloadOnAnyActiveSessionChange,
+      });
+      if (reconciliation.reloadSessionId) {
+        setLastEventSessionId(reconciliation.reloadSessionId);
+        setEventTick((t) => t + 1);
+      }
+    },
+    [],
+  );
+
   // Domain-scoped refresh helpers (P2-5: avoid hammering all 8 endpoints on single-entity mutations)
   const refreshSessions = useCallback(
-    async (targetUrl?: string) => {
+    async (
+      targetUrl?: string,
+      opts?: { reloadOnAnyActiveSessionChange?: boolean },
+    ) => {
       const base = (targetUrl ?? hubUrl).replace(/\/$/, "");
       try {
         const res = await hubFetch<{ sessions: SessionSummary[] }>(base, "/api/v1/sessions");
-        setSessions(res.sessions);
+        reconcileFreshSessions(res.sessions, {
+          reloadOnAnyActiveSessionChange: opts?.reloadOnAnyActiveSessionChange,
+        });
       } catch {
         // ignore transient refresh failure
       }
     },
-    [hubUrl],
+    [hubUrl, reconcileFreshSessions],
   );
 
   const refreshInbox = useCallback(
@@ -1199,7 +1253,9 @@ function AppShell() {
 
         setNodes(nextNodes);
         setBots(nextBots);
-        setSessions(nextSessions);
+        reconcileFreshSessions(nextSessions, {
+          ...(opts?.restoreRouteForHub ? { prevSessionsOverride: [] } : {}),
+        });
         setProjects(nextProjects);
         setWorkstreams(nextWorkstreams);
         setInbox(nextInbox);
@@ -1288,7 +1344,7 @@ function AppShell() {
         return "connection_error";
       }
     },
-    [refreshSecondaryAsync],
+    [reconcileFreshSessions, refreshSecondaryAsync],
   );
 
   // Resolves a Bearer/cookie auth token for a target Hub:
@@ -1359,6 +1415,10 @@ function AppShell() {
         setOverview(cached.overview);
         setDrafts(cached.drafts);
         setCronJobs(cached.cronJobs);
+        setLiveTextBySession({});
+        setLiveThinkingBySession({});
+        setLiveStepUsageBySession({});
+        lastSessionWsFrameAtRef.current.clear();
         setRoute(restoredRoute);
         hasInitialRoutedRef.current = true;
         setConnState("connected");
@@ -1452,6 +1512,10 @@ function AppShell() {
             savePersistedHubUrl(targetUrl);
             setHubUrl(targetUrl);
             hubUrlRef.current = targetUrl;
+            setLiveTextBySession({});
+            setLiveThinkingBySession({});
+            setLiveStepUsageBySession({});
+            lastSessionWsFrameAtRef.current.clear();
             setAuthEpoch((n) => n + 1);
           },
         });
@@ -2213,6 +2277,7 @@ function AppShell() {
     if (connState !== "connected") return;
     let closed = false;
     let ws: WebSocket | null = null;
+    let activeWatchdog: WsHeartbeatWatchdog | null = null;
     let reconnectTimer: number | null = null;
     let hasOpenedOnce = false;
     let reconnectAttempt = 0;
@@ -2355,15 +2420,38 @@ function AppShell() {
       });
     };
 
+    const handleDisconnect = (disconnectedSocket: WebSocket) => {
+      if (ws !== disconnectedSocket) return;
+      ws = null;
+      activeWatchdog?.stop();
+      activeWatchdog = null;
+      setWsConnected(false);
+      if (!closed) {
+        setWsDisconnectedSince((prev) => prev ?? Date.now());
+        const delay = nextWsReconnectDelayMs(reconnectAttempt);
+        reconnectAttempt += 1;
+        reconnectTimer = window.setTimeout(connect, delay);
+      }
+    };
+
     const connect = () => {
       if (closed) return;
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
+      activeWatchdog?.stop();
+      activeWatchdog = null;
       const wsToken = isCrossOriginHub(hubUrl) ? getHubApiToken() : null;
       const socket = new WebSocket(toWsUrl(hubUrl, "/ws/ui", wsToken));
       ws = socket;
+      const watchdog = createWsHeartbeatWatchdog({
+        ws: socket,
+        onTimeoutClose: () => {
+          handleDisconnect(socket);
+        },
+      });
+      activeWatchdog = watchdog;
       socket.onopen = () => {
         if (closed || ws !== socket) return;
         const wasReconnect = hasOpenedOnce;
@@ -2372,23 +2460,22 @@ function AppShell() {
         setWsConnected(true);
         setWsDisconnectedSince(null);
         setShowWsReconnectBanner(false);
+        watchdog.start();
         if (wasReconnect) {
+          deltaBatcher.cancel();
+          stepUsageBatcher.cancel();
+          setLiveTextBySession({});
+          setLiveThinkingBySession({});
           setLiveStepUsageBySession({});
           setReconnectTick((t) => t + 1);
           void refreshAll();
         }
       };
       socket.onclose = () => {
-        if (ws !== socket) return;
-        setWsConnected(false);
-        if (!closed) {
-          setWsDisconnectedSince((prev) => prev ?? Date.now());
-          const delay = nextWsReconnectDelayMs(reconnectAttempt);
-          reconnectAttempt += 1;
-          reconnectTimer = window.setTimeout(connect, delay);
-        }
+        handleDisconnect(socket);
       };
       socket.onmessage = (msg) => {
+        if (closed || ws !== socket) return;
         try {
           type EphemeralInner = {
             type?: string;
@@ -2402,8 +2489,11 @@ function AppShell() {
             stepIndex?: number;
           };
           const parsed = JSON.parse(String(msg.data)) as {
-            scope: string;
-            event: {
+            type?: string;
+            scope?: string;
+            event?: {
+              type?: string;
+              supportsPing?: boolean;
               sessionId?: string;
               workstreamId?: string | null;
               rootSessionId?: string;
@@ -2446,6 +2536,15 @@ function AppShell() {
               event?: EphemeralInner;
             };
           };
+          if (watchdog.noteFrame(parsed)) {
+            return;
+          }
+          if (parsed.scope === "system") {
+            return;
+          }
+          if (parsed.event?.sessionId) {
+            lastSessionWsFrameAtRef.current.set(parsed.event.sessionId, Date.now());
+          }
           if (parsed.scope === "ephemeral" && parsed.event?.sessionId) {
             const sid = parsed.event.sessionId;
             const inner = parsed.event.delta ?? parsed.event.event;
@@ -2504,7 +2603,7 @@ function AppShell() {
 
             // Immediate zero-debounce in-place update for live Plan Bar & sidebar progress (PR-B-1)
             if (kind === "plan_update" && sid) {
-              const rawPayload = parsed.event.payload;
+              const rawPayload = parsed.event?.payload;
               const nextSnapshot: SessionPlanSnapshot | null =
                 rawPayload?.removed === true
                   ? null
@@ -2516,8 +2615,8 @@ function AppShell() {
                           entries: rawPayload.entries,
                           ...(rawPayload.markdown ? { markdown: rawPayload.markdown } : {}),
                           source: rawPayload.source ?? "acp",
-                          turnIndex: parsed.event.turnIndex ?? 0,
-                          updatedAt: parsed.event.createdAt ?? Date.now(),
+                          turnIndex: parsed.event?.turnIndex ?? 0,
+                          updatedAt: parsed.event?.createdAt ?? Date.now(),
                         }
                       : null;
               setSessions((prev) => {
@@ -2535,7 +2634,7 @@ function AppShell() {
 
             const isTerminalCancel =
               kind === "cancelled" ||
-              (kind === "job_state" && parsed.event.payload?.state === "cancelled");
+              (kind === "job_state" && parsed.event?.payload?.state === "cancelled");
             if (
               sid &&
               (kind === "usage" ||
@@ -2565,7 +2664,7 @@ function AppShell() {
             }
 
             if (kind === "session_rolled_over") {
-              const rawPayload = parsed.event.payload;
+              const rawPayload = parsed.event?.payload;
               const fromSessionId = rawPayload?.fromSessionId || sid || "";
               const toSessionId =
                 rawPayload?.toSessionId || rawPayload?.successorSessionId || "";
@@ -2588,7 +2687,7 @@ function AppShell() {
                   ...(typeof rawPayload?.rolloverCount === "number"
                     ? { rolloverCount: rawPayload.rolloverCount }
                     : {}),
-                  timestamp: parsed.event.createdAt ?? Date.now(),
+                  timestamp: parsed.event?.createdAt ?? Date.now(),
                 });
               }
               durableRefresh.schedule();
@@ -2596,7 +2695,7 @@ function AppShell() {
             }
 
             if (kind === "approval_req") {
-              const summary = parsed.event.payload?.summary || parsed.event.payload?.toolName || "高危操作";
+              const summary = parsed.event?.payload?.summary || parsed.event?.payload?.toolName || "高危操作";
               toast.warning("有新的 L2 操作等待你的审批", {
                 description: String(summary).slice(0, 90),
                 action: {
@@ -2613,7 +2712,7 @@ function AppShell() {
               }
             } else if (kind === "browser_takeover_req") {
               setTakeoverEventTick((t) => t + 1);
-              const payload = parsed.event.payload;
+              const payload = parsed.event?.payload;
               const takeoverId =
                 typeof payload?.takeoverId === "string"
                   ? payload.takeoverId
@@ -2662,7 +2761,7 @@ function AppShell() {
             durableRefresh.schedule();
           }
         } catch {
-          // ignore non-JSON frame
+          watchdog.noteFrame(null);
         }
       };
     };
@@ -2674,16 +2773,34 @@ function AppShell() {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
+      activeWatchdog?.stop();
+      activeWatchdog = null;
       const prevSocket = ws;
       ws = null;
       prevSocket?.close();
       connect();
     };
 
+    wsHealthActionRef.current = {
+      pingOrReconnect: () => {
+        if (closed) return;
+        if (ws && ws.readyState === WebSocket.OPEN && activeWatchdog) {
+          activeWatchdog.sendPingNow();
+          return;
+        }
+        if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+          manualWsReconnectRef.current?.();
+        }
+      },
+    };
+
     connect();
     return () => {
       closed = true;
       manualWsReconnectRef.current = null;
+      wsHealthActionRef.current = null;
+      activeWatchdog?.stop();
+      activeWatchdog = null;
       durableRefresh.cancel();
       deltaBatcher.cancel();
       stepUsageBatcher.cancel();
@@ -2702,6 +2819,85 @@ function AppShell() {
     refreshProjects,
     refreshObservatory,
   ]);
+
+  // Foreground catch-up (`visibilitychange`, `focus`, `online`): probe/reconnect `/ws/ui` and
+  // reconcile session state after backgrounding (>5s) or while any session appears running.
+  useEffect(() => {
+    if (connState !== "connected") return;
+
+    const runCatchUp = (trigger: "visible" | "focus" | "online") => {
+      const now = Date.now();
+      const hasActive = stateSnapshotRef.current.sessions.some((s) =>
+        isSessionTurnActive(s.status),
+      );
+      const decision = evaluateForegroundCatchUp({
+        trigger,
+        now,
+        hiddenSince: hiddenSinceRef.current,
+        lastFocusCatchUpAt: lastFocusCatchUpAtRef.current,
+        hasActiveSession: hasActive,
+        wsConnected: wsConnectedRef.current,
+      });
+      if (trigger === "visible") {
+        hiddenSinceRef.current = null;
+      }
+      lastFocusCatchUpAtRef.current = decision.nextLastFocusAt;
+      if (decision.shouldPingOrReconnect) {
+        wsHealthActionRef.current?.pingOrReconnect();
+      }
+      if (decision.shouldRefreshAll) {
+        void refreshAll();
+      } else if (decision.shouldRefreshSessions) {
+        void refreshSessions(undefined, { reloadOnAnyActiveSessionChange: true });
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        hiddenSinceRef.current = hiddenSinceRef.current ?? Date.now();
+        return;
+      }
+      if (document.visibilityState === "visible") {
+        runCatchUp("visible");
+      }
+    };
+    const onFocus = () => runCatchUp("focus");
+    const onOnline = () => runCatchUp("online");
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("online", onOnline);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("online", onOnline);
+    };
+  }, [connState, refreshAll, refreshSessions]);
+
+  // Low-frequency fallback reconciliation while any session is active (`running` / `checkpointing`
+  // / `awaiting_approval`): heals UI even if `/ws/ui` goes silently half-open without firing `onclose`.
+  const hasAnyActiveSession = useMemo(
+    () => sessions.some((s) => isSessionTurnActive(s.status)),
+    [sessions],
+  );
+  useEffect(() => {
+    if (connState !== "connected" || !hasAnyActiveSession) return;
+    const timer = window.setInterval(() => {
+      const activeRouteSessionId =
+        routeRef.current.kind === "session" ? routeRef.current.sessionId : null;
+      if (
+        shouldReconcileStaleRunningSessions({
+          sessions: stateSnapshotRef.current.sessions,
+          activeRouteSessionId,
+          lastWsFrameAtBySession: lastSessionWsFrameAtRef.current,
+          now: Date.now(),
+        })
+      ) {
+        void refreshSessions(undefined, { reloadOnAnyActiveSessionChange: true });
+      }
+    }, RUNNING_SESSION_RECONCILE_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [connState, hasAnyActiveSession, refreshSessions]);
 
   // Sync Tauri tray lamp
   const onlineNodes = nodes.filter((n) => n.status === "online").length;

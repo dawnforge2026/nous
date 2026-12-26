@@ -23,7 +23,7 @@ jobs:
       matrix:
         include:
           - label: macos-arm64
-            os: macos-15-intel
+            os: macos-15
             rust_targets: aarch64-apple-darwin
             bundles: dmg,app
           - label: macos-x64
@@ -63,7 +63,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop-tauri/src-tauri
-          shared-key: release-rust-${{ matrix.label }}
+          shared-key: release-rust-${{ matrix.label }}-${{ runner.arch }}
 
       - name: Install Linux Tauri v2 bundling libraries
         if: runner.os == 'Linux'
@@ -328,7 +328,7 @@ jobs:
       matrix:
         include:
           - label: macos
-            os: macos-15-intel
+            os: macos-15
           - label: windows-x64
             os: windows-latest
             rust_target: x86_64-pc-windows-msvc

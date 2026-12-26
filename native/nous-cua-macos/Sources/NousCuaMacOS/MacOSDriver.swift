@@ -39,6 +39,7 @@ private struct WindowRecord {
     let cgWindowId: CGWindowID
     let info: WindowInfo
     let zIndex: Int
+    let isOnScreen: Bool
 }
 
 /// Live macOS implementation of `DesktopCuaDriver` built strictly on Apple system frameworks:
@@ -54,6 +55,8 @@ public final class MacOSDriver: DesktopCuaDriver {
     private var screenshotCounter: Int64 = 0
 
     private static let systemChromeBundleIds: Set<String> = WindowFilter.systemChromeBundleIds
+    private static let inactiveSpaceCaptureHint =
+        "Target window is on an inactive or fullscreen macOS Space where ScreenCaptureKit may reject capture. Call action \"focus\" on this window first (or operate from a regular Desktop Space) and retry."
 
     public init(cache: SnapshotCache = SnapshotCache()) {
         self.cache = cache
@@ -410,10 +413,13 @@ public final class MacOSDriver: DesktopCuaDriver {
             let windowId: String
             let pid: pid_t
             let rawTitle: String
+            let ownerName: String
             let title: String
             let identity: VerifiedAppIdentity
             let bounds: Rect
             let isOnScreen: Bool
+            let isAppHidden: Bool
+            let isMinimizedViaAX: Bool
             let minimized: Bool
         }
 
@@ -469,6 +475,7 @@ public final class MacOSDriver: DesktopCuaDriver {
                 ?? identity.appId
             let isHidden = runningApp?.isHidden ?? false
 
+            var axMinimized = false
             let decision = WindowFilter.evaluateCandidate(
                 layer: layer,
                 alpha: alpha,
@@ -484,7 +491,9 @@ public final class MacOSDriver: DesktopCuaDriver {
                 isOnScreen: isOnScreen,
                 isAppHidden: isHidden,
                 isMinimizedViaAX: {
-                    self.isWindowMinimizedViaAX(pid: ownerPidVal, title: rawTitle, bounds: bounds)
+                    let minVal = self.isWindowMinimizedViaAX(pid: ownerPidVal, title: rawTitle, bounds: bounds)
+                    axMinimized = minVal
+                    return minVal
                 }
             )
             guard case .keep(let minimized) = decision else {
@@ -500,14 +509,28 @@ public final class MacOSDriver: DesktopCuaDriver {
                     windowId: windowId,
                     pid: ownerPidVal,
                     rawTitle: rawTitle,
+                    ownerName: ownerName,
                     title: title,
                     identity: identity,
                     bounds: bounds,
                     isOnScreen: isOnScreen,
+                    isAppHidden: isHidden,
+                    isMinimizedViaAX: axMinimized,
                     minimized: minimized
                 )
             )
         }
+
+        provisional = WindowFilter.filterOffscreenAppKitBackingShells(
+            provisional,
+            ownerPid: { $0.pid },
+            bounds: { $0.bounds },
+            rawTitle: { $0.rawTitle },
+            ownerName: { $0.ownerName },
+            isOnScreen: { $0.isOnScreen },
+            isAppHidden: { $0.isAppHidden },
+            isMinimizedViaAX: { $0.isMinimizedViaAX }
+        )
 
         let focusedCandidates = provisional.map { item in
             FocusedWindowCandidate(
@@ -543,7 +566,12 @@ public final class MacOSDriver: DesktopCuaDriver {
                 focused: item.windowId == focusedWindowId,
                 elevated: item.identity.elevated ?? false
             )
-            let record = WindowRecord(cgWindowId: item.cgWindowId, info: info, zIndex: item.zIndex)
+            let record = WindowRecord(
+                cgWindowId: item.cgWindowId,
+                info: info,
+                zIndex: item.zIndex,
+                isOnScreen: item.isOnScreen
+            )
             records.append(record)
             byId[item.windowId] = record
         }
@@ -637,6 +665,15 @@ public final class MacOSDriver: DesktopCuaDriver {
         _ = AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, true as CFTypeRef)
 
         guard let axWindow = findAXWindow(axApp: axApp, targetTitle: win.title, targetBounds: win.bounds) else {
+            if !record.isOnScreen {
+                throw DesktopCuaFailure(
+                    code: .windowNotFound,
+                    message: "Target window \(win.windowId) is on an inactive or fullscreen macOS Space where Accessibility cannot query its window tree directly. Call action \"focus\" on this window first (or operate from a regular Desktop Space) and retry.",
+                    retryable: true,
+                    detail: "kAXWindowsAttribute only exposes windows on the currently active macOS Space (isOnScreen=false).",
+                    windowId: win.windowId
+                )
+            }
             throw DesktopCuaFailure(
                 code: .windowNotFound,
                 message: "Unable to resolve Accessibility window object for \(win.windowId).",
@@ -850,7 +887,8 @@ public final class MacOSDriver: DesktopCuaDriver {
             cgWindowId: record.cgWindowId,
             windowId: win.windowId,
             bounds: win.bounds,
-            dpiScale: win.dpiScale
+            dpiScale: win.dpiScale,
+            isOnScreen: record.isOnScreen
         )
 
         // Gather ALL redaction rectangles (password fields + overlapping hard-denylisted windows).
@@ -924,7 +962,8 @@ public final class MacOSDriver: DesktopCuaDriver {
         cgWindowId: CGWindowID,
         windowId: String,
         bounds: Rect,
-        dpiScale: Double
+        dpiScale: Double,
+        isOnScreen: Bool
     ) throws -> (image: CGImage, backend: String) {
         let semaphore = DispatchSemaphore(value: 0)
         let outcomeBox = LockedBox<Result<(CGImage, String), Error>?>(nil)
@@ -935,7 +974,8 @@ public final class MacOSDriver: DesktopCuaDriver {
                     cgWindowId: cgWindowId,
                     windowId: windowId,
                     bounds: bounds,
-                    dpiScale: dpiScale
+                    dpiScale: dpiScale,
+                    isOnScreen: isOnScreen
                 )
                 outcomeBox.set(.success(result))
             } catch {
@@ -946,19 +986,27 @@ public final class MacOSDriver: DesktopCuaDriver {
 
         let waitResult = semaphore.wait(timeout: .now() + .seconds(12))
         if waitResult == .timedOut {
+            let message = isOnScreen
+                ? "ScreenCaptureKit capture timed out for window \(windowId)."
+                : "ScreenCaptureKit capture timed out for window \(windowId). \(Self.inactiveSpaceCaptureHint)"
             throw DesktopCuaFailure(
                 code: .helperUnavailable,
-                message: "ScreenCaptureKit capture timed out for window \(windowId).",
+                message: message,
                 retryable: true,
+                detail: isOnScreen ? nil : "isOnScreen=false; window may be on an inactive or fullscreen macOS Space.",
                 windowId: windowId
             )
         }
 
         guard let finalOutcome = outcomeBox.get() else {
+            let message = isOnScreen
+                ? "ScreenCaptureKit returned no image for window \(windowId)."
+                : "ScreenCaptureKit returned no image for window \(windowId). \(Self.inactiveSpaceCaptureHint)"
             throw DesktopCuaFailure(
                 code: .helperUnavailable,
-                message: "ScreenCaptureKit returned no image for window \(windowId).",
+                message: message,
                 retryable: true,
+                detail: isOnScreen ? nil : "isOnScreen=false; window may be on an inactive or fullscreen macOS Space.",
                 windowId: windowId
             )
         }
@@ -967,6 +1015,23 @@ public final class MacOSDriver: DesktopCuaDriver {
         case .success(let pair):
             return pair
         case .failure(let failure as DesktopCuaFailure):
+            if !isOnScreen && failure.code != .permissionDenied && !failure.message.contains("Space") {
+                let enrichedDetail: String
+                if let existing = failure.detail, !existing.isEmpty {
+                    enrichedDetail = "\(existing) (isOnScreen=false; window is on an inactive or fullscreen macOS Space)"
+                } else {
+                    enrichedDetail = "isOnScreen=false; window is on an inactive or fullscreen macOS Space."
+                }
+                throw DesktopCuaFailure(
+                    code: failure.code,
+                    message: "\(failure.message) \(Self.inactiveSpaceCaptureHint)",
+                    retryable: true,
+                    detail: enrichedDetail,
+                    windowId: failure.windowId ?? windowId,
+                    appId: failure.appId,
+                    target: failure.target
+                )
+            }
             throw failure
         case .failure(let error):
             let nsErr = error as NSError
@@ -978,11 +1043,17 @@ public final class MacOSDriver: DesktopCuaDriver {
                     windowId: windowId
                 )
             }
+            let message = isOnScreen
+                ? "ScreenCaptureKit capture failed for window \(windowId)."
+                : "ScreenCaptureKit capture failed for window \(windowId). \(Self.inactiveSpaceCaptureHint)"
+            let detail = isOnScreen
+                ? nsErr.localizedDescription
+                : "\(nsErr.localizedDescription) (isOnScreen=false; window is on an inactive or fullscreen macOS Space)"
             throw DesktopCuaFailure(
                 code: .helperUnavailable,
-                message: "ScreenCaptureKit capture failed for window \(windowId).",
+                message: message,
                 retryable: true,
-                detail: nsErr.localizedDescription,
+                detail: detail,
                 windowId: windowId
             )
         }
@@ -992,14 +1063,19 @@ public final class MacOSDriver: DesktopCuaDriver {
         cgWindowId: CGWindowID,
         windowId: String,
         bounds: Rect,
-        dpiScale: Double
+        dpiScale: Double,
+        isOnScreen: Bool
     ) async throws -> (CGImage, String) {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard let scWindow = content.windows.first(where: { $0.windowID == cgWindowId }) else {
+            let message = isOnScreen
+                ? "Target window \(windowId) is not present in ScreenCaptureKit shareable content."
+                : "Target window \(windowId) is on an inactive or fullscreen macOS Space and is not present in ScreenCaptureKit shareable content. Call action \"focus\" on this window first (or operate from a regular Desktop Space) and retry."
             throw DesktopCuaFailure(
                 code: .windowNotFound,
-                message: "Target window \(windowId) is not present in ScreenCaptureKit shareable content.",
+                message: message,
                 retryable: true,
+                detail: isOnScreen ? nil : "isOnScreen=false; window is on an inactive or fullscreen macOS Space.",
                 windowId: windowId
             )
         }
@@ -1284,7 +1360,7 @@ public final class MacOSDriver: DesktopCuaDriver {
                     windowId: win.windowId
                 )
             }
-            return try executeMoveResize(window: win, bounds: targetBounds)
+            return try executeMoveResize(window: win, isOnScreen: record.isOnScreen, bounds: targetBounds)
 
         case .launchApp:
             return try executeLaunchApp(params: params)
@@ -1782,10 +1858,19 @@ public final class MacOSDriver: DesktopCuaDriver {
         )
     }
 
-    private func executeMoveResize(window: WindowInfo, bounds: Rect) throws -> ActionResult {
+    private func executeMoveResize(window: WindowInfo, isOnScreen: Bool, bounds: Rect) throws -> ActionResult {
         let axApp = AXUIElementCreateApplication(window.pid)
         _ = AXUIElementSetMessagingTimeout(axApp, 2.0)
         guard let axWindow = findAXWindow(axApp: axApp, targetTitle: window.title, targetBounds: window.bounds) else {
+            if !isOnScreen {
+                throw DesktopCuaFailure(
+                    code: .windowNotFound,
+                    message: "Target window \(window.windowId) is on an inactive or fullscreen macOS Space where Accessibility cannot resolve it for move_resize. Call action \"focus\" first (or operate from a regular Desktop Space) and retry.",
+                    retryable: true,
+                    detail: "kAXWindowsAttribute only exposes windows on the currently active macOS Space (isOnScreen=false).",
+                    windowId: window.windowId
+                )
+            }
             throw DesktopCuaFailure(
                 code: .windowNotFound,
                 message: "Unable to resolve AX window for move_resize.",
