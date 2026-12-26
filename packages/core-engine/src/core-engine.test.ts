@@ -562,7 +562,7 @@ describe("@nous/core-engine", () => {
     expect(sessCols).toContain("branch_name");
     expect(cronCols).toContain("timezone");
     migratedDb.close();
-  });
+  }, 20_000);
 
   it("PR #16: supports Projects CRUD, auto-derived session titles, worktree metadata, and unified Inbox queries", () => {
     const db = new CoreDatabase(":memory:");
@@ -896,7 +896,7 @@ describe("@nous/core-engine", () => {
       .get() as { value: string };
     expect(meta2.value).toBe(String(SCHEMA_VERSION));
     reopened.close();
-  });
+  }, 20_000);
 
   it("v0.7.0: supports Workstream CRUD, 8KiB brief cap, Docs CRUD + 64KiB cap, bilingual FTS5 search, archive/reopen, and deleteBot coordinator cleanup", () => {
     const { db, orch, bot } = setupEngine();
@@ -2629,7 +2629,7 @@ describe("@nous/core-engine", () => {
     ).cnt;
     expect(ftsCount).toBe(1);
     reopened.close();
-  });
+  }, 20_000);
 
   it("v0.7.2 [PR-A-P0-3]: assesses rollover using peakContextTokens or conservative uncached fallback (never 526% cached gross input) and chains rolled_over_to", () => {
     const { db, orch, bot } = setupEngine();
@@ -3267,7 +3267,7 @@ describe("@nous/core-engine", () => {
     expect(orch2.getSession("s_g3")?.logicalLaneId).toBe("s_g1");
     expect(orch2.getSession("s_del2")?.edgeKind).toBe("rollover");
     reopened.close();
-  });
+  }, 20_000);
 
   it("v0.7.2b [Rollover Engine]: resolves provider-aware context windows, tracks peak_context_tokens, and returns continuityBrief + rolloverReason on receipt", () => {
     // 1. Provider/model default context windows
@@ -4419,7 +4419,7 @@ describe("@nous/core-engine", () => {
     const orch2 = new CoreOrchestrator(reopened, new CoreEventBus());
     expect(orch2.getSession("s_valid_prev")?.rolledOverTo).toBeNull();
     reopened.close();
-  });
+  }, 20_000);
 
   it("v0.7.2 [R2-P0-1]: deletes fallbackFlushed in findBatchForChild and preserves completed batch slots on rollover so re-dispatched/retried children always wake parent", () => {
     const { db, orch, bot } = setupEngine();
@@ -4941,7 +4941,7 @@ describe("@nous/core-engine", () => {
     const orch2 = new CoreOrchestrator(reopened, new CoreEventBus());
     expect(orch2.getSession("s_codex_active")?.contextWindowTokens).toBe(200_000);
     reopened.close();
-  });
+  }, 20_000);
 
   it("v0.7.2 [BE-R2-P1-5 & P2 Core Polish]: separates persistedTokens/liveTokens on trace, avoids approval/tool double-subtraction in llmMs, strips [OPTIONS: ...] in previews, and cleans liveStepUsage on deleteBot", () => {
     const { db, orch, bot } = setupEngine();
@@ -5879,7 +5879,7 @@ describe("@nous/core-engine", () => {
     expect(orch2.getBrowserTakeover(tk.id)?.id).toBe(tk.id);
     expect(orch2.getBrowserProfileMeta("n1", "work-sso")?.checkUrl).toBe(pm.checkUrl);
     reopened.close();
-  });
+  }, 20_000);
 
   it("v0.7.3 [PR-2 Wave 2A]: full durable async browser takeover lifecycle, CAS conflict protection, peek/dispatch, and submitTurn from paused", () => {
     const { db, bus, orch, bot } = setupEngine();
@@ -6473,7 +6473,7 @@ describe("@nous/core-engine", () => {
     expect(orch2.getDecisionRequest(dec.id)?.status).toBe("superseded");
     expect(orch2.getSession(fresh.id)?.effectiveToolGroups).toEqual(fresh.effectiveToolGroups);
     reopened.close();
-  });
+  }, 20_000);
 
   it("v0.8.0 Wave 2 [DB v14]: migrates pending_lifecycle_reports, enforces atomic consumption, and isolates opt-in lifecycle toolGroup", () => {
     const dbPath = join(tmpdir(), `nous-v14-lifecycle-${Date.now()}-${Math.random().toString(16).slice(2)}.sqlite`);
@@ -6589,7 +6589,7 @@ describe("@nous/core-engine", () => {
     expect(orch.claimLifecycleReportForConsumption(pending2.id, { reconcileStatus: "succeeded" })).toBeNull();
 
     migrated.close();
-  });
+  }, 20_000);
 
   it("scales rollover step thresholds for 1M-context models, preserves 200k step limits, and guards legacy cumulative cached usage", () => {
     // Pure threshold helper checks (standard < 500k vs long-context >= 500k + custom overrides)

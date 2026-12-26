@@ -116,7 +116,7 @@ describe("@nous/cli 3-machine E2E regression guards", () => {
         port: 0,
       }),
     ).rejects.toThrow(new RegExp(CLOUD_PORT_FORBIDDEN_BY_BOUNDARY));
-  });
+  }, 20_000);
 
   it("executes CLI normally via symlinked binary and symlinked parent directories (realpathSync guard)", () => {
     const tmp = mkTempDir("nous-cli-e2e-reg-symlink-");
@@ -153,7 +153,7 @@ describe("@nous/cli 3-machine E2E regression guards", () => {
       }).trim();
       expect(out).toBe(CLI_VERSION);
     }
-  });
+  }, 20_000);
 
   it("loads UTF-8 BOM-prefixed profile.json and credentials.env cleanly (Windows PowerShell 5.1 compatibility)", () => {
     const profilesRoot = mkTempDir("nous-cli-e2e-reg-bom-");

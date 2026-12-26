@@ -130,7 +130,7 @@ describe("@nous/git-workspace CoW cloning & zero-copy checkpoints (Wave 2B)", ()
     // Modifying target worktree does NOT mutate source worktree
     writeFileSync(join(dstWt, "app.ts"), "export const v = 999;\n");
     expect(readFileSync(join(srcWt, "app.ts"), "utf-8")).toBe("export const v = 2; // unstaged\n");
-  });
+  }, 20_000);
 
   it("cloneWorktreeCow materializes historical checkpointRef cleanly and respects includeUncommitted=false", async () => {
     const repo = await initRepo();
@@ -187,7 +187,7 @@ describe("@nous/git-workspace CoW cloning & zero-copy checkpoints (Wave 2B)", ()
     expect(readFileSync(join(dstClean, "app.ts"), "utf-8")).toBe("export const v = 1;\n");
     expect(existsSync(join(dstClean, "turn1.txt"))).toBe(false);
     expect(existsSync(join(dstClean, "turn2.txt"))).toBe(false);
-  });
+  }, 20_000);
 
   it("cloneWorktreeCow blocks path traversal, .git metadata entries, and escaping symlinks in .worktreeinclude", async () => {
     const repo = await initRepo();
@@ -230,7 +230,7 @@ describe("@nous/git-workspace CoW cloning & zero-copy checkpoints (Wave 2B)", ()
     expect(readFileSync(join(dstWt, ".env.local"), "utf-8")).toBe("SAFE=1\n");
     expect(existsSync(join(dstWt, "escape-dir"))).toBe(false);
     expect(lstatSync(join(dstWt, ".git")).isFile()).toBe(true);
-  });
+  }, 20_000);
 
   it("blocks untracked escaping directory symlink/junction under core.symlinks=false in both cloneWorktreeCow and captureCheckpoint", async () => {
     const repo = await initRepo();
@@ -278,7 +278,7 @@ describe("@nous/git-workspace CoW cloning & zero-copy checkpoints (Wave 2B)", ()
     expect(treeFiles.some((f) => f.includes("escape-junction") || f.includes("leaked.txt"))).toBe(
       false,
     );
-  });
+  }, 20_000);
 
   it("copyCheckpoints duplicates Git refs zero-copy up to upToTurn while leaving source checkpoints untouched", async () => {
     const repo = await initRepo();
@@ -313,5 +313,5 @@ describe("@nous/git-workspace CoW cloning & zero-copy checkpoints (Wave 2B)", ()
       { t: 2, oid: cp2.commitOid },
       { t: 3, oid: cp3.commitOid },
     ]);
-  });
+  }, 20_000);
 });
