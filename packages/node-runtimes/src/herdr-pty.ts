@@ -62,8 +62,17 @@ export class HerdrPtyRuntime {
 
   public async list(): Promise<HerdrTerminalInfo[]> {
     const out = await this.runHc(["ls", "--json"]);
-    const parsed = JSON.parse(out) as { terminals?: HerdrTerminalInfo[] };
-    return parsed.terminals ?? [];
+    if (!out) return [];
+    const parsed = JSON.parse(out) as
+      | HerdrTerminalInfo[]
+      | { terminals?: HerdrTerminalInfo[] };
+    const rawList = Array.isArray(parsed) ? parsed : (parsed.terminals ?? []);
+    return rawList.map((entry) => ({
+      ...entry,
+      ...(entry.turn !== undefined && Number.isFinite(Number(entry.turn))
+        ? { turn: Math.trunc(Number(entry.turn)) }
+        : {}),
+    }));
   }
 
   public async read(target: string, lines = 100): Promise<string> {

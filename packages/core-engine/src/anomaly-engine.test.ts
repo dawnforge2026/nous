@@ -1,0 +1,561 @@
+import { mkdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  applyMigrationV16,
+  CoreDatabase,
+  CoreEventBus,
+  CoreOrchestrator,
+  SCHEMA_VERSION,
+} from "./index.js";
+
+describe("@nous/core-engine Wave 2C: SQLite v16 Migration & Native AgentOps Anomaly Engine", () => {
+  const dirs: string[] = [];
+
+  afterEach(() => {
+    for (const d of dirs.splice(0)) {
+      rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  function makeTempDbPath(prefix: string): string {
+    const dir = join(tmpdir(), `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+    mkdirSync(dir, { recursive: true });
+    dirs.push(dir);
+    return join(dir, "core.sqlite");
+  }
+
+  function createFixture() {
+    const coreDb = new CoreDatabase(":memory:");
+    const orch = new CoreOrchestrator(coreDb, new CoreEventBus());
+    orch.upsertNode({
+      id: "node-ops-1",
+      name: "Ops Runner",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pk-ops-1",
+      capabilities: {
+        acpProviders: ["codex-acp", "claude-acp"],
+        herdrCore: true,
+        agentBrowser: false,
+        osSandbox: "none",
+        cow: "none",
+      },
+      allowedRoots: ["/workspace"],
+      status: "online",
+    });
+    const bot = orch.createBot({
+      name: "ops-worker",
+      defaultNodeId: "node-ops-1",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5-codex",
+      homeDir: "/workspace/bots/ops-worker",
+    });
+    return { coreDb, orch, bot };
+  }
+
+  function insertRawEvent(
+    coreDb: CoreDatabase,
+    params: {
+      eventId: string;
+      sessionId: string;
+      turnIndex: number;
+      kind: string;
+      payload: Record<string, unknown>;
+      durationMs?: number | null;
+      createdAt: number;
+    },
+  ) {
+    coreDb.db
+      .prepare(
+        `INSERT INTO session_events (event_id, session_id, turn_index, generation, kind, payload_json, duration_ms, created_at)
+         VALUES (?, ?, ?, 1, ?, ?, ?, ?)`,
+      )
+      .run(
+        params.eventId,
+        params.sessionId,
+        params.turnIndex,
+        params.kind,
+        JSON.stringify(params.payload),
+        params.durationMs ?? null,
+        params.createdAt,
+      );
+  }
+
+  it("applies v16 migration idempotently on top of v14 and v15 DBs with partial unique open dedup index and skill_drafts columns", () => {
+    const dbPath = makeTempDbPath("nous-v16-mig");
+    // Simulate a legacy v14 database lacking agent_anomalies & new skill_drafts columns
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '14');
+      CREATE TABLE skill_drafts (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK(kind IN ('skill', 'invariant', 'bot_blueprint')),
+        source_session TEXT NOT NULL,
+        title TEXT NOT NULL,
+        content_md TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'proposed' CHECK(status IN ('proposed', 'approved', 'rejected', 'applied')),
+        created_at INTEGER NOT NULL,
+        reviewed_at INTEGER
+      );
+      INSERT INTO skill_drafts (id, kind, source_session, title, content_md, status, created_at)
+      VALUES ('draft_legacy', 'skill', 'sess_legacy', 'legacy-skill', 'body', 'proposed', 1000);
+    `);
+
+    // Standalone applyMigrationV16 works on top of v14 AND is 100% idempotent on repeat
+    applyMigrationV16(legacy);
+    applyMigrationV16(legacy);
+
+    // Also works on top of a simulated v15 schema_version
+    legacy.prepare("UPDATE schema_meta SET value = '15' WHERE key = 'schema_version'").run();
+    applyMigrationV16(legacy);
+
+    const draftCols = (
+      legacy.prepare("PRAGMA table_info(skill_drafts)").all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    expect(draftCols).toContain("source_kind");
+    expect(draftCols).toContain("anomaly_id");
+
+    const legacyRow = legacy
+      .prepare("SELECT source_kind, anomaly_id FROM skill_drafts WHERE id = 'draft_legacy'")
+      .get() as { source_kind: string; anomaly_id: string | null };
+    expect(legacyRow.source_kind).toBe("manual");
+    expect(legacyRow.anomaly_id).toBeNull();
+
+    // Verify partial unique dedup index blocks duplicate 'open' rows but allows new 'open' after 'resolved'
+    legacy
+      .prepare(
+        `INSERT INTO agent_anomalies (id, kind, severity, status, session_id, bot_id, fingerprint, title, summary, evidence_json, occurrence_count, first_seen_at, last_seen_at)
+         VALUES ('a1', 'TOOL_ERROR_LOOP', 'warning', 'open', 's1', 'b1', 'fp1', 't', 's', '{}', 1, 100, 100)`,
+      )
+      .run();
+    expect(() =>
+      legacy
+        .prepare(
+          `INSERT INTO agent_anomalies (id, kind, severity, status, session_id, bot_id, fingerprint, title, summary, evidence_json, occurrence_count, first_seen_at, last_seen_at)
+           VALUES ('a2', 'TOOL_ERROR_LOOP', 'warning', 'open', 's1', 'b1', 'fp1', 't', 's', '{}', 1, 200, 200)`,
+        )
+        .run(),
+    ).toThrow(/UNIQUE/i);
+
+    legacy.prepare("UPDATE agent_anomalies SET status = 'resolved', resolved_at = 250 WHERE id = 'a1'").run();
+    legacy
+      .prepare(
+        `INSERT INTO agent_anomalies (id, kind, severity, status, session_id, bot_id, fingerprint, title, summary, evidence_json, occurrence_count, first_seen_at, last_seen_at)
+         VALUES ('a3', 'TOOL_ERROR_LOOP', 'warning', 'open', 's1', 'b1', 'fp1', 't', 's', '{}', 1, 300, 300)`,
+      )
+      .run();
+    legacy.close();
+
+    // Full CoreDatabase bootstrap sets SCHEMA_VERSION >= 16
+    const fullDb = new CoreDatabase(dbPath);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(16);
+    const meta = fullDb.db
+      .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+      .get() as { value: string };
+    expect(meta.value).toBe(String(SCHEMA_VERSION));
+    fullDb.close();
+  });
+
+  it("triggers all 9 generic detectors accurately on synthetic trajectories and deduplicates repeated scans", () => {
+    const { coreDb, orch, bot } = createFixture();
+    const now = Date.now();
+
+    // 1. TOOL_ERROR_LOOP: 3 consecutive failures on the same tool
+    const sErrorLoop = orch.createSession({ botId: bot.id, title: "Error Loop Session" });
+    for (let i = 1; i <= 3; i++) {
+      insertRawEvent(coreDb, {
+        eventId: `el_c_${i}`,
+        sessionId: sErrorLoop.id,
+        turnIndex: 1,
+        kind: "tool_call",
+        payload: { type: "tool_start", callId: `el_${i}`, name: "bash", input: { command: "pnpm test" } },
+        createdAt: now - 60_000 + i * 1000,
+      });
+      insertRawEvent(coreDb, {
+        eventId: `el_r_${i}`,
+        sessionId: sErrorLoop.id,
+        turnIndex: 1,
+        kind: "tool_result",
+        payload: { type: "tool_end", callId: `el_${i}`, output: "Error: exit code 1", isError: true, durationMs: 500 },
+        durationMs: 500,
+        createdAt: now - 60_000 + i * 1000 + 500,
+      });
+    }
+
+    // 2. TOOL_THRASHING: 12 oscillating calls on 2 repeated targets (unique ratio = 2/12 = 0.167 < 0.35)
+    const sThrash = orch.createSession({ botId: bot.id, title: "Thrashing Session" });
+    for (let i = 0; i < 12; i++) {
+      const target = i % 2 === 0 ? "src/a.ts" : "src/b.ts";
+      insertRawEvent(coreDb, {
+        eventId: `th_c_${i}`,
+        sessionId: sThrash.id,
+        turnIndex: 1,
+        kind: "tool_call",
+        payload: { type: "tool_start", callId: `th_${i}`, name: "read_file", input: { path: target } },
+        createdAt: now - 50_000 + i * 500,
+      });
+    }
+    // Control session with 12 distinct targets must NOT trigger TOOL_THRASHING
+    const sCleanMulti = orch.createSession({ botId: bot.id, title: "Clean Multi Read" });
+    for (let i = 0; i < 12; i++) {
+      insertRawEvent(coreDb, {
+        eventId: `cm_c_${i}`,
+        sessionId: sCleanMulti.id,
+        turnIndex: 1,
+        kind: "tool_call",
+        payload: { type: "tool_start", callId: `cm_${i}`, name: "read_file", input: { path: `src/file_${i}.ts` } },
+        createdAt: now - 50_000 + i * 500,
+      });
+    }
+
+    // 3. CACHE_COLLAPSE: 2 consecutive large-input turns with cache hit < 0.25
+    const sCache = orch.createSession({ botId: bot.id, title: "Cache Collapse Session" });
+    insertRawEvent(coreDb, {
+      eventId: "cc_u_1",
+      sessionId: sCache.id,
+      turnIndex: 1,
+      kind: "usage",
+      payload: { type: "usage", inputTokens: 30_000, cachedTokens: 3_000, outputTokens: 1_000 },
+      createdAt: now - 40_000,
+    });
+    insertRawEvent(coreDb, {
+      eventId: "cc_u_2",
+      sessionId: sCache.id,
+      turnIndex: 2,
+      kind: "usage",
+      payload: { type: "usage", inputTokens: 35_000, cachedTokens: 2_000, outputTokens: 1_200 },
+      createdAt: now - 30_000,
+    });
+
+    // 4. TOKEN_BURN_SPIKE: single turn >= 150,000 uncached equivalent tokens
+    const sBurn = orch.createSession({ botId: bot.id, title: "Token Burn Session" });
+    insertRawEvent(coreDb, {
+      eventId: "tb_u_1",
+      sessionId: sBurn.id,
+      turnIndex: 1,
+      kind: "usage",
+      payload: { type: "usage", inputTokens: 180_000, cachedTokens: 10_000, outputTokens: 5_000 },
+      createdAt: now - 25_000,
+    });
+
+    // 5. FAILOVER_STORM: 3 provider_failover / turn_error events within 15 minutes
+    const sFailover = orch.createSession({ botId: bot.id, title: "Failover Storm Session" });
+    for (let i = 1; i <= 3; i++) {
+      insertRawEvent(coreDb, {
+        eventId: `fo_${i}`,
+        sessionId: sFailover.id,
+        turnIndex: i,
+        kind: i === 2 ? "turn_error" : "provider_failover",
+        payload: { code: "RATE_LIMITED", retryable: true, attempt: i },
+        createdAt: now - 10 * 60_000 + i * 60_000,
+      });
+    }
+
+    // 6. HIGH_ROLLOVER: 3 rollovers in a single logical lane within 24 hours
+    const sLane1 = orch.createSession({ botId: bot.id, title: "High Rollover Lane" });
+    for (let i = 2; i <= 4; i++) {
+      const nextId = `sess_ro_${i}`;
+      coreDb.db
+        .prepare(
+          `INSERT INTO sessions (id, bot_id, node_id, parent_session_id, root_session_id, edge_kind, logical_lane_id, provider, model, effort, status, created_at, updated_at)
+           VALUES (?, ?, 'node-ops-1', NULL, ?, 'rollover', ?, 'codex-acp', 'gpt-5-codex', 'medium', 'idle', ?, ?)`,
+        )
+        .run(nextId, bot.id, sLane1.rootSessionId, sLane1.id, now - (5 - i) * 3_600_000, now - (5 - i) * 3_600_000);
+    }
+
+    // 7. LONG_TOOL_RUN: tool_result exceeding 180,000ms
+    const sLongTool = orch.createSession({ botId: bot.id, title: "Long Tool Session" });
+    insertRawEvent(coreDb, {
+      eventId: "lt_c_1",
+      sessionId: sLongTool.id,
+      turnIndex: 1,
+      kind: "tool_call",
+      payload: { type: "tool_start", callId: "lt_call_1", name: "bash", input: { command: "cargo test" } },
+      createdAt: now - 250_000,
+    });
+    insertRawEvent(coreDb, {
+      eventId: "lt_r_1",
+      sessionId: sLongTool.id,
+      turnIndex: 1,
+      kind: "tool_result",
+      payload: { type: "tool_end", callId: "lt_call_1", output: "ok", isError: false, durationMs: 215_000 },
+      durationMs: 215_000,
+      createdAt: now - 35_000,
+    });
+
+    // 8. L2_APPROVAL_WAIT: awaiting_approval for >= 300,000ms
+    const sApproval = orch.createSession({ botId: bot.id, title: "Approval Wait Session" });
+    coreDb.db.prepare("UPDATE sessions SET status = 'awaiting_approval', updated_at = ? WHERE id = ?").run(now - 360_000, sApproval.id);
+    insertRawEvent(coreDb, {
+      eventId: "ap_req_1",
+      sessionId: sApproval.id,
+      turnIndex: 1,
+      kind: "approval_req",
+      payload: { approvalId: "appr_wait_1", toolName: "bash", createdAt: now - 360_000 },
+      createdAt: now - 360_000,
+    });
+
+    // 9. STALLED_RUN: running with no new session_events for >= 300,000ms
+    const sStalled = orch.createSession({ botId: bot.id, title: "Stalled Run Session" });
+    coreDb.db.prepare("UPDATE sessions SET status = 'running', updated_at = ? WHERE id = ?").run(now - 420_000, sStalled.id);
+    insertRawEvent(coreDb, {
+      eventId: "st_u_1",
+      sessionId: sStalled.id,
+      turnIndex: 1,
+      kind: "user_msg",
+      payload: { text: "Long task" },
+      createdAt: now - 420_000,
+    });
+
+    // First scan
+    const first = orch.scanAgentAnomalies({ now });
+    const detectedKinds = new Set(first.created.map((a) => a.kind));
+    expect(detectedKinds).toEqual(
+      new Set([
+        "TOOL_ERROR_LOOP",
+        "TOOL_THRASHING",
+        "CACHE_COLLAPSE",
+        "TOKEN_BURN_SPIKE",
+        "FAILOVER_STORM",
+        "HIGH_ROLLOVER",
+        "LONG_TOOL_RUN",
+        "L2_APPROVAL_WAIT",
+        "STALLED_RUN",
+      ]),
+    );
+    // Clean multi-read session must NOT have any anomaly
+    expect(first.created.some((a) => a.sessionId === sCleanMulti.id)).toBe(false);
+
+    // Second scan 5s later: deduplicates cleanly (0 created, updates occurrence_count to 2 & lastSeenAt)
+    const second = orch.scanAgentAnomalies({ now: now + 5_000 });
+    expect(second.created).toHaveLength(0);
+    expect(second.updated.length).toBe(first.created.length);
+    for (const u of second.updated) {
+      expect(u.occurrenceCount).toBe(2);
+      expect(u.lastSeenAt).toBe(now + 5_000);
+    }
+
+    // Status lifecycle updates + summary check
+    const target = second.anomalies.find((a) => a.kind === "TOOL_ERROR_LOOP")!;
+    const acked = orch.updateAgentAnomalyStatus(target.id, "acknowledged", now + 6_000);
+    expect(acked?.status).toBe("acknowledged");
+
+    // Re-scanning does NOT spam-reopen an acknowledged anomaly when no new event arrived
+    const third = orch.scanAgentAnomalies({ now: now + 7_000 });
+    expect(third.created.some((a) => a.kind === "TOOL_ERROR_LOOP")).toBe(false);
+
+    const summary = orch.getAgentAnomalySummary(24, { now: now + 7_000 });
+    expect(summary.total).toBe(9);
+    expect(summary.byStatus.acknowledged).toBe(1);
+    expect(summary.open).toBe(8);
+
+    coreDb.close();
+  });
+
+  it("auto-resolves transient STALLED_RUN and L2_APPROVAL_WAIT anomalies once recovered", () => {
+    const { coreDb, orch, bot } = createFixture();
+    const now = Date.now();
+
+    // Setup stalled run
+    const sStalled = orch.createSession({ botId: bot.id, title: "Recovering Stall" });
+    coreDb.db.prepare("UPDATE sessions SET status = 'running', updated_at = ? WHERE id = ?").run(now - 400_000, sStalled.id);
+    insertRawEvent(coreDb, {
+      eventId: "st_ev_1",
+      sessionId: sStalled.id,
+      turnIndex: 1,
+      kind: "user_msg",
+      payload: { text: "start" },
+      createdAt: now - 400_000,
+    });
+
+    // Setup pending decision wait
+    const sDecision = orch.createSession({ botId: bot.id, title: "Recovering Decision" });
+    const dec = orch.createDecisionRequest({
+      sessionId: sDecision.id,
+      botId: bot.id,
+      title: "Pick deployment target",
+      question: "Which cluster?",
+      options: [
+        { id: "a", label: "Cluster A" },
+        { id: "b", label: "Cluster B" },
+      ],
+    });
+    coreDb.db.prepare("UPDATE decision_requests SET created_at = ? WHERE id = ?").run(now - 400_000, dec.id);
+
+    const scan1 = orch.scanAgentAnomalies({ now });
+    expect(scan1.created.map((a) => a.kind).sort()).toEqual(["L2_APPROVAL_WAIT", "STALLED_RUN"]);
+
+    // Recover both: new event on stalled session + answer decision
+    insertRawEvent(coreDb, {
+      eventId: "st_ev_2",
+      sessionId: sStalled.id,
+      turnIndex: 1,
+      kind: "assistant_final",
+      payload: { type: "done", finalText: "Recovered" },
+      createdAt: now + 10_000,
+    });
+    coreDb.db.prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?").run(now + 10_000, sStalled.id);
+    orch.answerDecisionRequest(dec.id, { selectedOptionIds: ["a"], answeredBy: "owner" });
+
+    const scan2 = orch.scanAgentAnomalies({ now: now + 15_000 });
+    expect(scan2.autoResolved.map((a) => a.kind).sort()).toEqual(["L2_APPROVAL_WAIT", "STALLED_RUN"]);
+    for (const r of scan2.autoResolved) {
+      expect(r.status).toBe("resolved");
+      expect(r.resolvedAt).toBe(now + 15_000);
+    }
+    expect(orch.listAgentAnomalies({ status: "open" })).toHaveLength(0);
+
+    coreDb.close();
+  });
+
+  it("detects CACHE_COLLAPSE sudden baseline drop and TOKEN_BURN_SPIKE >= 2.5x bot 7-day median", () => {
+    const { coreDb, orch, bot } = createFixture();
+    const now = Date.now();
+
+    // Seed 5 baseline turns for this bot (~20,000 uncached equivalent tokens each)
+    const sBase = orch.createSession({ botId: bot.id, title: "Baseline" });
+    for (let i = 1; i <= 5; i++) {
+      insertRawEvent(coreDb, {
+        eventId: `base_u_${i}`,
+        sessionId: sBase.id,
+        turnIndex: i,
+        kind: "usage",
+        payload: { type: "usage", inputTokens: 100_000, cachedTokens: 88_000, outputTokens: 1_000 },
+        createdAt: now - i * 3_600_000,
+      });
+    }
+    // Median burn = 12_000 + 8_800 + 1_000 = 21_800.
+    // New session starts with high cache (85%) then suddenly collapses to 15% (drop = 70pp > 40pp) AND burns 75k (> 2.5 * 21_800 = 54_500)
+    const sSpike = orch.createSession({ botId: bot.id, title: "Baseline Drop + Relative Spike" });
+    insertRawEvent(coreDb, {
+      eventId: "sp_u_1",
+      sessionId: sSpike.id,
+      turnIndex: 1,
+      kind: "usage",
+      payload: { type: "usage", inputTokens: 40_000, cachedTokens: 34_000, outputTokens: 500 },
+      createdAt: now - 20_000,
+    });
+    insertRawEvent(coreDb, {
+      eventId: "sp_u_2",
+      sessionId: sSpike.id,
+      turnIndex: 2,
+      kind: "usage",
+      payload: { type: "usage", inputTokens: 80_000, cachedTokens: 12_000, outputTokens: 6_000 },
+      createdAt: now - 10_000,
+    });
+
+    const scan = orch.scanAgentAnomalies({ sessionId: sSpike.id, now });
+    const kinds = new Set(scan.created.map((a) => a.kind));
+    expect(kinds.has("CACHE_COLLAPSE")).toBe(true);
+    expect(kinds.has("TOKEN_BURN_SPIKE")).toBe(true);
+
+    const cacheAnom = scan.created.find((a) => a.kind === "CACHE_COLLAPSE")!;
+    expect(cacheAnom.evidence.trigger).toBe("baseline_drop");
+
+    const burnAnom = scan.created.find((a) => a.kind === "TOKEN_BURN_SPIKE")!;
+    expect(burnAnom.evidence.exceedsMedian).toBe(true);
+    expect(burnAnom.evidence.exceedsAbsolute).toBe(false);
+
+    coreDb.close();
+  });
+
+  it("detects sliding-window TOOL_ERROR_LOOP, in-flight LONG_TOOL_RUN, and cross-session bot FAILOVER_STORM", () => {
+    const { coreDb, orch, bot } = createFixture();
+    const now = Date.now();
+
+    // Sliding window TOOL_ERROR_LOOP: 4 errors out of 6 calls (not 3 consecutive)
+    const sWindow = orch.createSession({ botId: bot.id, title: "Window Error Loop" });
+    const outcomes = [true, true, false, true, true, false];
+    outcomes.forEach((isError, idx) => {
+      insertRawEvent(coreDb, {
+        eventId: `sw_c_${idx}`,
+        sessionId: sWindow.id,
+        turnIndex: 1,
+        kind: "tool_call",
+        payload: { type: "tool_start", callId: `sw_${idx}`, name: "edit_file", input: { path: "a.ts" } },
+        createdAt: now - 30_000 + idx * 1000,
+      });
+      insertRawEvent(coreDb, {
+        eventId: `sw_r_${idx}`,
+        sessionId: sWindow.id,
+        turnIndex: 1,
+        kind: "tool_result",
+        payload: {
+          type: "tool_end",
+          callId: `sw_${idx}`,
+          output: isError ? "Target not found" : "ok",
+          isError,
+          durationMs: 100,
+        },
+        durationMs: 100,
+        createdAt: now - 30_000 + idx * 1000 + 100,
+      });
+    });
+
+    // In-flight LONG_TOOL_RUN: tool_call started 200s ago with no tool_result yet on a running session
+    const sInflight = orch.createSession({ botId: bot.id, title: "In-flight Long Tool" });
+    coreDb.db.prepare("UPDATE sessions SET status = 'running', updated_at = ? WHERE id = ?").run(now - 200_000, sInflight.id);
+    insertRawEvent(coreDb, {
+      eventId: "if_c_1",
+      sessionId: sInflight.id,
+      turnIndex: 1,
+      kind: "tool_call",
+      payload: { type: "tool_start", callId: "inflight_1", name: "bash", input: { command: "pnpm build" } },
+      createdAt: now - 200_000,
+    });
+
+    // Cross-session bot FAILOVER_STORM: 2 failovers in session A + 1 failover in session B within 15m
+    const sBotA = orch.createSession({ botId: bot.id, title: "Bot Storm A" });
+    const sBotB = orch.createSession({ botId: bot.id, title: "Bot Storm B" });
+    insertRawEvent(coreDb, {
+      eventId: "bs_1",
+      sessionId: sBotA.id,
+      turnIndex: 1,
+      kind: "provider_failover",
+      payload: { from: "a", to: "b" },
+      createdAt: now - 5 * 60_000,
+    });
+    insertRawEvent(coreDb, {
+      eventId: "bs_2",
+      sessionId: sBotA.id,
+      turnIndex: 2,
+      kind: "error",
+      payload: { code: "UPSTREAM_503", message: "503 Service Unavailable", retryable: true },
+      createdAt: now - 4 * 60_000,
+    });
+    insertRawEvent(coreDb, {
+      eventId: "bs_3",
+      sessionId: sBotB.id,
+      turnIndex: 1,
+      kind: "turn_error",
+      payload: { code: "TIMEOUT", message: "Request timed out", retryable: true },
+      createdAt: now - 3 * 60_000,
+    });
+
+    const scan = orch.scanAgentAnomalies({ now });
+    const windowErr = scan.created.find(
+      (a) => a.sessionId === sWindow.id && a.kind === "TOOL_ERROR_LOOP",
+    );
+    expect(windowErr).toBeDefined();
+    expect(windowErr?.evidence.maxWindowErrors).toBe(4);
+
+    const inflightLong = scan.created.find(
+      (a) => a.sessionId === sInflight.id && a.kind === "LONG_TOOL_RUN",
+    );
+    expect(inflightLong).toBeDefined();
+    expect(inflightLong?.evidence.inFlight).toBe(true);
+
+    const botStorm = scan.created.find(
+      (a) => a.kind === "FAILOVER_STORM" && a.fingerprint === `failover_storm:bot:${bot.id}`,
+    );
+    expect(botStorm).toBeDefined();
+    expect(botStorm?.evidence.scope).toBe("bot");
+    expect(botStorm?.evidence.eventCount).toBe(3);
+
+    coreDb.close();
+  });
+});

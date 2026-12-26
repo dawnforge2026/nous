@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { ArrowUpRight, Bot, Check, CheckSquare, HelpCircle, Send, Sparkles, Square, X } from "lucide-react";
 import type { DecisionOption, DecisionStatus } from "../lib/api.js";
 import { formatRelativeTime } from "../lib/api.js";
+import { useImeCompositionGuard } from "../lib/ime.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 
 export interface DecisionCardData {
@@ -64,6 +65,7 @@ export function DecisionCard({
 }: DecisionCardProps) {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [customText, setCustomText] = useState("");
+  const customIme = useImeCompositionGuard();
 
   const isPending = decision.status === "pending";
   const statusMeta = getDecisionStatusBadge(decision.status);
@@ -294,23 +296,34 @@ export function DecisionCard({
           {/* Optional Custom Text Input + Submit / Dismiss actions */}
           <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 2 }}>
             {decision.allowCustomText && (
-              <input
-                type="text"
-                className="ui-input"
+              <textarea
+                rows={2}
+                className="ui-textarea"
                 data-testid="decision-custom-input"
                 placeholder={
                   decision.multiSelect
-                    ? "可选补充说明或自定义方案..."
-                    : "或者输入自定义回复（回车直接发送）..."
+                    ? "可选补充说明或自定义方案（Enter 换行，⌘/Ctrl+Enter 提交）..."
+                    : "或者输入自定义回复（Enter 换行，⌘/Ctrl+Enter 或点击按钮提交）..."
                 }
                 value={customText}
                 disabled={busy}
                 onChange={(e) => setCustomText(e.target.value)}
+                {...customIme.compositionProps}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && canSubmit && !e.shiftKey) {
+                  if (customIme.isImeEnterOrComposing(e)) return;
+                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && canSubmit) {
                     e.preventDefault();
                     handleSubmit();
                   }
+                }}
+                style={{
+                  width: "100%",
+                  resize: "vertical",
+                  minHeight: 56,
+                  maxHeight: 220,
+                  lineHeight: 1.5,
+                  fontSize: 13,
+                  fontFamily: "inherit",
                 }}
               />
             )}

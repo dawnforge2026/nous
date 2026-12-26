@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
+import { useImeCompositionGuard } from "../lib/ime.js";
 import {
   ChevronDown,
   ChevronUp,
@@ -71,6 +72,7 @@ export function TerminalView({
   const [newCwd, setNewCwd] = useState(defaultCwd || "");
   const [newCmd, setNewCmd] = useState("");
   const [cmdInput, setCmdInput] = useState("");
+  const stdinIme = useImeCompositionGuard();
   const [notice, setNotice] = useState<string | null>(null);
   const [spawning, setSpawning] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
@@ -772,7 +774,11 @@ export function TerminalView({
             placeholder={`实时流未就绪，可通过 HTTP 补发命令到 ${activeName}...`}
             value={cmdInput}
             onChange={(e) => setCmdInput(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && void handleWrite()}
+            {...stdinIme.compositionProps}
+            onKeyDown={(e) => {
+              if (stdinIme.isImeEnterOrComposing(e)) return;
+              if (e.key === "Enter") void handleWrite();
+            }}
           />
           <button
             type="button"

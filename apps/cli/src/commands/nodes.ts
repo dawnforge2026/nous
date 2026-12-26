@@ -1,0 +1,164 @@
+import { NodeDoctorSyncParamsSchema, NodeDoctorSyncScopeSchema } from "@nous/protocol";
+import { Command } from "commander";
+import { printOut, type CliContext } from "../cli-helpers.js";
+import { normalizeRemotePathInput } from "../profiles.js";
+
+export function registerNodesCommand(ctx: CliContext): void {
+  const { program, hubApi } = ctx;
+
+  const nodesCmd = program.command("nodes").description("Inspect and pair execution nodes");
+  nodesCmd.command("list").action(async () => {
+    const g = program.opts<{ json: boolean }>();
+    printOut(await hubApi("/api/v1/nodes"), g.json);
+  });
+  nodesCmd
+    .command("enroll-token")
+    .description("Mint a short-lived pairing token for onboarding a new remote Node Agent")
+    .option("--ttl <seconds>", "Token lifetime in seconds", "900")
+    .option("--max-uses <n>", "Maximum node enrollments permitted for this token", "1")
+    .option("--note <text>", "Optional operator note")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi("/api/v1/nodes/enroll-token", {
+          method: "POST",
+          body: JSON.stringify({
+            ttlSeconds: Number(opts.ttl),
+            maxUses: Number(opts.maxUses),
+            note: opts.note,
+          }),
+        }),
+        g.json,
+      );
+    });
+  nodesCmd
+    .command("repos")
+    .description("Discover primary Git repositories under a node's allowedRoots")
+    .requiredOption("--node <nodeId>")
+    .option("--depth <n>", "Max directory scan depth (0-4)", "2")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/git-repos?maxDepth=${Number(opts.depth)}`),
+        g.json,
+      );
+    });
+  nodesCmd
+    .command("delete <id>")
+    .description("Delete an offline execution node record (rejects online or in-use nodes unless --force on offline node)")
+    .option("--force", "Force cascade-delete referencing projects/sessions on an offline node", false)
+    .action(async (id: string, opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = opts.force ? "?force=true" : "";
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(id)}${qs}`, { method: "DELETE" }),
+        g.json,
+      );
+    });
+  nodesCmd
+    .command("dismiss-offline <nodeId>")
+    .description("Dismiss an offline node alert from the Needs You inbox until it reconnects and goes offline again")
+    .action(async (nodeId: string) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/dismiss-offline`, {
+          method: "POST",
+        }),
+        g.json,
+      );
+    });
+  nodesCmd
+    .command("files-tree")
+    .description("List read-only directory entries inside a repository on a connected node")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--cwd <dir>", "Repository or worktree root inside node allowedRoots")
+    .option("--path <relPath>", "Optional relative subdirectory path", "")
+    .option("--max-entries <n>", "Optional max entries cap")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = new URLSearchParams({ cwd: normalizeRemotePathInput(opts.cwd) });
+      if (opts.path) qs.set("path", String(opts.path));
+      if (opts.maxEntries !== undefined) qs.set("maxEntries", String(Number(opts.maxEntries)));
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/files/tree?${qs.toString()}`),
+        g.json,
+      );
+    });
+  nodesCmd
+    .command("files-content")
+    .description("Read a bounded file preview inside a repository on a connected node")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--cwd <dir>", "Repository or worktree root inside node allowedRoots")
+    .requiredOption("--path <relPath>", "Relative file path inside the repository")
+    .option("--max-bytes <n>", "Optional max bytes cap")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = new URLSearchParams({
+        cwd: normalizeRemotePathInput(opts.cwd),
+        path: String(opts.path),
+      });
+      if (opts.maxBytes !== undefined) qs.set("maxBytes", String(Number(opts.maxBytes)));
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/files/content?${qs.toString()}`),
+        g.json,
+      );
+    });
+  nodesCmd
+    .command("doctor-sync")
+    .description("Run Owner-only remote dependency sync (agent-browser / manifest binaries) on a connected node")
+    .requiredOption("--node <nodeId>", "Target online node ID")
+    .option("--scope <scope>", `Sync scope: ${NodeDoctorSyncScopeSchema.options.join("|")}`, "browser")
+    .option("--dry-run", "Preview planned sync actions without mutating disk on the remote node", false)
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const parsed = NodeDoctorSyncParamsSchema.safeParse({
+        scope: opts.scope,
+        dryRun: Boolean(opts.dryRun),
+      });
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(
+          `Invalid doctor-sync options: ${path}${issue?.message ?? parsed.error.message}`,
+        );
+      }
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/doctor/sync`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+        }),
+        g.json,
+      );
+    });
+}
+
+export function registerExecCommand(ctx: CliContext): void {
+  const { program, hubApi } = ctx;
+
+  program
+    .command("exec")
+    .description("Run non-interactive host.exec on any connected node")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--cwd <dir>")
+    .requiredOption("--cmd <command>")
+    .option("--args <args...>", "Command arguments")
+    .option("--sandbox", "Enable OS sandbox for this command")
+    .option("--no-sandbox", "Disable OS sandbox for this command")
+    .action(async (opts, cmd: Command) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const explicitSandbox =
+        cmd.getOptionValueSource("sandbox") === "cli" ? Boolean(opts.sandbox) : undefined;
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/exec`, {
+          method: "POST",
+          body: JSON.stringify({
+            command: opts.cmd,
+            args: opts.args ?? [],
+            cwd: normalizeRemotePathInput(opts.cwd),
+            ...(explicitSandbox !== undefined ? { useSandbox: explicitSandbox } : {}),
+          }),
+        }),
+        g.json,
+      );
+    });
+}

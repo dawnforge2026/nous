@@ -1,0 +1,341 @@
+import { RollbackSessionRequestSchema, type RollbackSessionRequest } from "@nous/protocol";
+import { parseNonNegativeIntOption, printOut, type CliContext } from "../cli-helpers.js";
+import { normalizeRemotePathInput } from "../profiles.js";
+
+export function registerGitPtyCommands(ctx: CliContext): void {
+  const { program, hubApi } = ctx;
+
+  const tmCmd = program.command("timemachine").description("Inspect Hidden Git Ref checkpoints, turn diffs, and atomic rollbacks");
+  tmCmd
+    .command("checkpoints")
+    .requiredOption("--session <sessionId>")
+    .option("--worktree <dir>", "Optional absolute worktree path to query refs live from node")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const qs = opts.worktree ? `?worktreePath=${encodeURIComponent(normalizeRemotePathInput(opts.worktree))}` : "";
+      printOut(await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/checkpoints${qs}`), g.json);
+    });
+  tmCmd
+    .command("diff")
+    .requiredOption("--session <sessionId>")
+    .option("--worktree <dir>")
+    .option("--from <ref>")
+    .option("--to <ref>")
+    .option("--mode <mode>", "Optional live diff mode: working_tree|staged|vs_base")
+    .option("--base <ref>", "Optional base ref for vs_base mode")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const params: Record<string, string> = {};
+      if (opts.worktree) params.worktreePath = normalizeRemotePathInput(opts.worktree);
+      if (opts.from) params.from = opts.from;
+      if (opts.to) params.to = opts.to;
+      if (opts.mode) params.mode = opts.mode;
+      if (opts.base) params.base = opts.base;
+      const qs = new URLSearchParams(params).toString();
+      printOut(await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/diff?${qs}`), g.json);
+    });
+  tmCmd
+    .command("rollback")
+    .description(
+      "Roll back a session to a target turn (supports non-worktree rollback, --chat-only, and auto-resolved checkpoint refs)",
+    )
+    .requiredOption("--session <sessionId>", "Session ID to roll back")
+    .option(
+      "--worktree <dir>",
+      "Optional absolute worktree path (omit for non-worktree rollback or to use the session's bound worktree)",
+    )
+    .requiredOption("--turn <n>", "Non-negative integer turn index to roll back to (0 = initial baseline / HEAD)")
+    .option(
+      "--ref <refName>",
+      "Optional Hidden Git Ref name (omit to auto-resolve the turn's latest checkpoint or HEAD for --turn 0)",
+    )
+    .option(
+      "--chat-only",
+      "Roll back conversation history only without restoring Git worktree files",
+      false,
+    )
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const targetTurnIndex = parseNonNegativeIntOption(opts.turn, "--turn");
+      const rawBody: RollbackSessionRequest = {
+        targetTurnIndex,
+        ...(opts.worktree ? { worktreePath: normalizeRemotePathInput(opts.worktree) } : {}),
+        ...(opts.ref ? { refName: String(opts.ref).trim() } : {}),
+        ...(opts.chatOnly ? { chatOnly: true } : {}),
+      };
+      const parsed = RollbackSessionRequestSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0];
+        const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+        throw new Error(`Invalid rollback options: ${path}${issue?.message ?? parsed.error.message}`);
+      }
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/rollback`, {
+          method: "POST",
+          body: JSON.stringify(parsed.data),
+        }),
+        g.json,
+      );
+    });
+  const wtCmd = program
+    .command("worktree")
+    .alias("worktrees")
+    .description("Manage isolated Git worktrees, live status, and live diffs on connected nodes");
+  wtCmd
+    .command("create")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--repo <dir>", "Absolute path to the base Git repository")
+    .requiredOption("--worktree <dir>", "Target path for the new Git worktree")
+    .requiredOption("--branch <branch>", "Branch name to create for the worktree")
+    .option("--base <ref>", "Optional base ref (defaults to HEAD)")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/worktrees`, {
+          method: "POST",
+          body: JSON.stringify({
+            repoPath: normalizeRemotePathInput(opts.repo),
+            worktreePath: normalizeRemotePathInput(opts.worktree),
+            branch: opts.branch,
+            baseRef: opts.base,
+          }),
+        }),
+        g.json,
+      );
+    });
+  wtCmd
+    .command("clone-cow")
+    .description("Clone an existing Git worktree cleanly into a new branch using CoW for .worktreeinclude caches")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--source <path>", "Absolute path to the source Git worktree")
+    .requiredOption("--branch <name>", "New branch name to create for the cloned worktree")
+    .option("--repo <dir>", "Optional base Git repository path")
+    .option("--target <path>", "Optional target path for the cloned worktree")
+    .option("--base <ref>", "Optional base Git ref (defaults to source worktree HEAD)")
+    .option("--checkpoint <ref>", "Optional historical checkpoint ref to materialize")
+    .option("--no-uncommitted", "Do not copy uncommitted changes from the source worktree")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/worktrees/clone-cow`, {
+          method: "POST",
+          body: JSON.stringify({
+            ...(opts.repo ? { repoPath: normalizeRemotePathInput(String(opts.repo)) } : {}),
+            sourceWorktreePath: normalizeRemotePathInput(String(opts.source)),
+            ...(opts.target ? { targetWorktreePath: normalizeRemotePathInput(String(opts.target)) } : {}),
+            branch: String(opts.branch).trim(),
+            ...(opts.base ? { baseRef: String(opts.base).trim() } : {}),
+            ...(opts.checkpoint ? { checkpointRef: String(opts.checkpoint).trim() } : {}),
+            ...(opts.uncommitted === false ? { includeUncommitted: false } : {}),
+          }),
+        }),
+        g.json,
+      );
+    });
+  wtCmd
+    .command("list")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--repo <dir>", "Absolute path to the base Git repository")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const qs = new URLSearchParams({ repoPath: normalizeRemotePathInput(opts.repo) }).toString();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/worktrees?${qs}`),
+        g.json,
+      );
+    });
+  wtCmd
+    .command("status")
+    .description("Inspect live Git branch, ahead/behind, and dirty file counts for a worktree")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--worktree <dir>", "Absolute path of the worktree")
+    .option("--repo <dir>", "Optional base Git repository path for merge-base inspection")
+    .option("--base <ref>", "Optional base branch/ref for aheadOfBase/mergedIntoBase checks")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const params: Record<string, string> = {
+        worktreePath: normalizeRemotePathInput(opts.worktree),
+      };
+      if (opts.repo) params.repoPath = normalizeRemotePathInput(opts.repo);
+      if (opts.base) params.baseRef = opts.base;
+      const qs = new URLSearchParams(params).toString();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/worktrees/status?${qs}`),
+        g.json,
+      );
+    });
+  wtCmd
+    .command("diff")
+    .description("Inspect live Git diff (working_tree | staged | vs_base) for a worktree")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--worktree <dir>", "Absolute path of the worktree")
+    .option("--mode <mode>", "working_tree|staged|vs_base", "working_tree")
+    .option("--base <ref>", "Base branch/ref for vs_base mode")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const params: Record<string, string> = {
+        worktreePath: normalizeRemotePathInput(opts.worktree),
+        mode: opts.mode,
+      };
+      if (opts.base) params.base = opts.base;
+      const qs = new URLSearchParams(params).toString();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/worktrees/live-diff?${qs}`),
+        g.json,
+      );
+    });
+  wtCmd
+    .command("remove")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--repo <dir>", "Absolute path to the base Git repository")
+    .requiredOption("--worktree <dir>", "Absolute path of the worktree to remove")
+    .option("--force", "Force removal even if dirty", false)
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/worktrees`, {
+          method: "DELETE",
+          body: JSON.stringify({
+            repoPath: normalizeRemotePathInput(opts.repo),
+            worktreePath: normalizeRemotePathInput(opts.worktree),
+            force: Boolean(opts.force),
+          }),
+        }),
+        g.json,
+      );
+    });
+  const ptyCmd = program.command("pty").description("Manage remote persistent interactive & herdr-core (hc) terminals");
+  ptyCmd
+    .command("list")
+    .requiredOption("--node <nodeId>")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/pty`), g.json);
+    });
+  ptyCmd
+    .command("run")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--name <name>")
+    .option("--cwd <dir>", "Optional working directory (defaults to node allowedRoot/home)")
+    .option("--cmd <command>", "Optional command (defaults to OS shell)")
+    .option("--args <args...>", "Command arguments")
+    .option("--mode <mode>", "auto|interactive|herdr", "auto")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/pty/run`, {
+          method: "POST",
+          body: JSON.stringify({
+            name: opts.name,
+            ...(opts.cwd ? { cwd: normalizeRemotePathInput(opts.cwd) } : {}),
+            ...(opts.cmd ? { command: [opts.cmd, ...(opts.args ?? [])] } : {}),
+            mode: opts.mode,
+          }),
+        }),
+        g.json,
+      );
+    });
+  ptyCmd
+    .command("read")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--name <name>")
+    .option("--lines <n>", "Number of lines to read", "120")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(
+          `/api/v1/nodes/${encodeURIComponent(opts.node)}/pty/${encodeURIComponent(opts.name)}/read?lines=${Number(opts.lines)}`,
+        ),
+        g.json,
+      );
+    });
+  ptyCmd
+    .command("write")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--name <name>")
+    .requiredOption("--text <text>")
+    .option("--no-enter", "Do not append Enter/newline")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(
+          `/api/v1/nodes/${encodeURIComponent(opts.node)}/pty/${encodeURIComponent(opts.name)}/write`,
+          {
+            method: "POST",
+            body: JSON.stringify({ text: opts.text, enter: opts.enter }),
+          },
+        ),
+        g.json,
+      );
+    });
+  ptyCmd
+    .command("kill")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--name <name>")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(
+          `/api/v1/nodes/${encodeURIComponent(opts.node)}/pty/${encodeURIComponent(opts.name)}`,
+          { method: "DELETE" },
+        ),
+        g.json,
+      );
+    });
+  ptyCmd
+    .command("attention")
+    .description("List herdr-core terminal agent attention items (waiting input / approval / errored)")
+    .option("--node <nodeId>", "Filter by node ID")
+    .option("--status <status>", "open|replied|dismissed|resolved|all", "open")
+    .option("--limit <n>", "Max results", "100")
+    .option("--json", "Output machine-readable JSON", false)
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const qs = new URLSearchParams();
+      if (opts.node) qs.set("nodeId", String(opts.node).trim());
+      if (opts.status) qs.set("status", String(opts.status).trim());
+      if (opts.limit) qs.set("limit", String(opts.limit).trim());
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      printOut(
+        await hubApi(`/api/v1/terminal-attention${suffix}`),
+        Boolean(opts.json || g.json),
+      );
+    });
+  ptyCmd
+    .command("attention-reply <id>")
+    .description("Send an owner-authenticated reply to a terminal attention item and mark it replied")
+    .requiredOption("--text <input>", "Reply text to write to the target terminal")
+    .option("--no-newline", "Do not append trailing newline")
+    .option("--json", "Output machine-readable JSON", false)
+    .action(async (id: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const text = String(opts.text ?? "");
+      if (!text.trim()) {
+        throw new Error("Reply --text must not be empty");
+      }
+      printOut(
+        await hubApi(`/api/v1/terminal-attention/${encodeURIComponent(id)}/reply`, {
+          method: "POST",
+          body: JSON.stringify({
+            text,
+            appendNewline: opts.newline !== false,
+          }),
+        }),
+        Boolean(opts.json || g.json),
+      );
+    });
+  ptyCmd
+    .command("attention-dismiss <id>")
+    .description("Dismiss a terminal attention item until a new prompt/turn fingerprint arrives")
+    .option("--json", "Output machine-readable JSON", false)
+    .action(async (id: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/terminal-attention/${encodeURIComponent(id)}/dismiss`, {
+          method: "POST",
+          body: JSON.stringify({}),
+        }),
+        Boolean(opts.json || g.json),
+      );
+    });
+}

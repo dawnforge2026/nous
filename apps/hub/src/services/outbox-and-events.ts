@@ -1,0 +1,891 @@
+import { randomUUID } from "node:crypto";
+import {
+  buildApprovalCard,
+  ChannelGateway,
+  isAuthorizedOwner,
+  resolveChannelRoute,
+} from "@nous/channel-sdk";
+import {
+  CONTROL_OUTBOX_MAX_ATTEMPTS,
+  GuardrailError,
+  isSilentNoReply,
+  OUTBOX_MAX_BACKOFF_MS,
+} from "@nous/core-engine";
+import {
+  distillSkillDraftFromFriction,
+  extractFrictionEntries,
+  findSimilarSkillOrDraft,
+  hasExplicitFrictionHeading,
+  redactSecrets,
+  redactUnknownPayload,
+} from "@nous/knowledge";
+import type {
+  ApprovalRequest,
+  ChannelRouteRule,
+  CronJob,
+  McpServerConfig,
+  OutboundResponse,
+} from "@nous/protocol";
+import type { HubContext, OutboxAndEventsServiceFacade } from "../context.js";
+import { sanitizeDesktopCuaToolInput } from "../desktop-cua-helpers.js";
+import { extractBindingChannelMeta, isWildcardBindHost } from "../utils/http-helpers.js";
+import { NodeNotConnectedError } from "../ws/node-bridge.js";
+
+export function broadcastWorkstreamUpdate(
+  broadcastUi: HubContext["broadcastUi"],
+  workstreamId: string,
+  action: string,
+  extra?: Record<string, unknown>,
+): void {
+  broadcastUi({
+    scope: "durable",
+    event: {
+      kind: "workstream_updated",
+      workstreamId,
+      payload: {
+        workstreamId,
+        action,
+        ...(extra ?? {}),
+      },
+      createdAt: Date.now(),
+    },
+  });
+}
+
+export function broadcastNodeStatus(
+  broadcastUi: HubContext["broadcastUi"],
+  nodeId: string,
+  status: "online" | "offline",
+  extra?: {
+    lastHeartbeat?: number;
+    cpuLoadPct?: number | null;
+    memoryUsedMb?: number | null;
+    agentVersion?: string | null;
+    action?: string;
+    offlineDismissedAt?: number | null;
+  },
+): void {
+  broadcastUi({
+    scope: "durable",
+    event: {
+      kind: "node_status",
+      payload: {
+        nodeId,
+        status,
+        ...(extra?.lastHeartbeat !== undefined ? { lastHeartbeat: extra.lastHeartbeat } : {}),
+        ...(extra?.cpuLoadPct !== undefined ? { cpuLoadPct: extra.cpuLoadPct } : {}),
+        ...(extra?.memoryUsedMb !== undefined ? { memoryUsedMb: extra.memoryUsedMb } : {}),
+        ...(extra?.agentVersion !== undefined ? { agentVersion: extra.agentVersion } : {}),
+        ...(extra?.action !== undefined ? { action: extra.action } : {}),
+        ...(extra?.offlineDismissedAt !== undefined
+          ? { offlineDismissedAt: extra.offlineDismissedAt }
+          : {}),
+      },
+      createdAt: Date.now(),
+    },
+  });
+}
+
+/**
+ * Wires CoreEventBus ephemeral/durable streams and auto-dismissed job notifications
+ * to `/ws/ui` clients, returning a single unsubscribe cleanup callback.
+ */
+export function wireUiEventBridges(ctx: HubContext): () => void {
+  const unsubEphemeral = ctx.eventBus.onDelta((evt) => {
+    const rootSessionId =
+      evt.rootSessionId ?? ctx.orchestrator.getSession(evt.sessionId)?.rootSessionId;
+    ctx.broadcastUi({
+      scope: "ephemeral",
+      event: rootSessionId ? { ...evt, rootSessionId } : evt,
+    });
+  });
+
+  const unsubDurable = ctx.eventBus.onDurable((evt) => {
+    if (evt.kind === "browser_takeover_req") {
+      ctx.broadcastUi({
+        scope: "durable",
+        event: {
+          ...evt,
+          payload: ctx.services.browser.enrichTakeoverEventPayload(evt.payload),
+        },
+      });
+      return;
+    }
+    if (evt.kind === "session_rolled_over") {
+      const enrichedPayload = ctx.services.turnLifecycle.enrichRolloverEventPayload(
+        evt.sessionId,
+        evt.payload,
+      );
+      const wsId =
+        typeof enrichedPayload.workstreamId === "string" && enrichedPayload.workstreamId
+          ? enrichedPayload.workstreamId
+          : (ctx.orchestrator.getSession(evt.sessionId)?.workstreamId ?? undefined);
+      ctx.broadcastUi({
+        scope: "durable",
+        event: {
+          ...evt,
+          ...(wsId ? { workstreamId: wsId } : {}),
+          payload: wsId ? { ...enrichedPayload, workstreamId: wsId } : enrichedPayload,
+        },
+      });
+      return;
+    }
+    const isWorkstreamRefreshKind =
+      evt.kind === "assistant_final" ||
+      evt.kind === "usage" ||
+      evt.kind === "plan_update" ||
+      evt.kind === "error" ||
+      evt.kind === "cancelled" ||
+      (evt.kind === "job_state" &&
+        typeof evt.payload === "object" &&
+        evt.payload !== null &&
+        !Array.isArray(evt.payload) &&
+        (evt.payload as { state?: unknown }).state === "cancelled");
+    if (isWorkstreamRefreshKind) {
+      const wsId = ctx.orchestrator.getSession(evt.sessionId)?.workstreamId;
+      if (wsId) {
+        const payloadWithWs =
+          evt.payload && typeof evt.payload === "object" && !Array.isArray(evt.payload)
+            ? { ...(evt.payload as Record<string, unknown>), workstreamId: wsId }
+            : evt.payload;
+        ctx.broadcastUi({
+          scope: "durable",
+          event: {
+            ...evt,
+            workstreamId: wsId,
+            payload: payloadWithWs,
+          },
+        });
+        return;
+      }
+    }
+    ctx.broadcastUi({ scope: "durable", event: evt });
+  });
+
+  const unsubJobsAutoDismissed = ctx.orchestrator.onJobsAutoDismissed((info) => {
+    ctx.broadcastUi({
+      scope: "durable",
+      event: {
+        kind: "jobs_updated",
+        sessionId: info.sessionId,
+        payload: {
+          action: "auto_dismiss",
+          sessionId: info.sessionId,
+          ...(info.cronJobId ? { cronJobId: info.cronJobId } : {}),
+          dismissedCount: info.dismissedCount,
+        },
+        createdAt: info.timestamp,
+      },
+    });
+  });
+
+  return () => {
+    unsubEphemeral();
+    unsubDurable();
+    unsubJobsAutoDismissed();
+  };
+}
+
+/**
+ * Builds the `ChannelGatewayHost` bridge connecting inbound IM envelopes,
+ * interactive approval/draft/takeover callbacks, and cancel commands to Hub services.
+ */
+export function createChannelGatewayHost(deps: {
+  getCtx: () => HubContext;
+  getChannelRoutes: () => ChannelRouteRule[];
+  channelDefaultBots: Map<string, string>;
+}): ConstructorParameters<typeof ChannelGateway>[0] {
+  return {
+    claimIdempotency: (channelId, key) =>
+      deps.getCtx().orchestrator.claimChannelIdempotency(channelId, key),
+    resolveOrCreateSession: async ({
+      channelId,
+      externalKey,
+      conversationKey,
+      threadKey,
+      envelope,
+    }) => {
+      const ctx = deps.getCtx();
+      const route = resolveChannelRoute({
+        rules: deps.getChannelRoutes(),
+        channelDefaultBots: Object.fromEntries(deps.channelDefaultBots),
+        hubDefaultBotId: ctx.defaultBotId,
+        channelId,
+        conversationKey,
+        text: envelope.text,
+      });
+      const routedBot = route ? ctx.orchestrator.getBotByNameOrId(route.botRef) : null;
+      const bindingKey =
+        route?.matchedMention && routedBot ? `${externalKey}::bot=${routedBot.id}` : externalKey;
+
+      const existing = ctx.orchestrator.getChannelBinding(channelId, bindingKey);
+      if (existing) {
+        const sess = ctx.orchestrator.getSession(existing.sessionId);
+        if (sess && sess.status !== "closed" && (!routedBot || sess.botId === routedBot.id)) {
+          const hasNonOwnerTraffic =
+            Boolean(existing.meta.hasNonOwnerTraffic) || !envelope.sender.isOwner;
+          if (
+            (envelope.channelMeta && Object.keys(envelope.channelMeta).length > 0) ||
+            (!envelope.sender.isOwner && !existing.meta.hasNonOwnerTraffic)
+          ) {
+            const prevChannelMeta = extractBindingChannelMeta(existing.meta) ?? {};
+            ctx.orchestrator.upsertChannelBinding(channelId, bindingKey, sess.id, {
+              ...existing.meta,
+              conversationKey,
+              threadKey,
+              ...(hasNonOwnerTraffic ? { hasNonOwnerTraffic: true } : {}),
+              ...(envelope.channelMeta
+                ? { channelMeta: { ...prevChannelMeta, ...envelope.channelMeta } }
+                : {}),
+            });
+          }
+          const bot = ctx.orchestrator.getBot(sess.botId);
+          return { sessionId: sess.id, cwd: ctx.defaultCwd ?? bot?.homeDir ?? process.cwd() };
+        }
+      }
+
+      const bot =
+        routedBot ??
+        (ctx.defaultBotId ? ctx.orchestrator.getBotByNameOrId(ctx.defaultBotId) : null) ??
+        ctx.orchestrator.listBots()[0];
+      if (!bot) {
+        throw new Error("No Bot configured on Hub to handle inbound channel message");
+      }
+      const session = ctx.orchestrator.createSession({
+        botId: bot.id,
+        entityKey: `${channelId}:${bindingKey}`,
+      });
+      ctx.orchestrator.upsertChannelBinding(channelId, bindingKey, session.id, {
+        conversationKey,
+        threadKey,
+        ...(!envelope.sender.isOwner ? { hasNonOwnerTraffic: true } : {}),
+        ...(envelope.channelMeta ? { channelMeta: envelope.channelMeta } : {}),
+      });
+      return { sessionId: session.id, cwd: ctx.defaultCwd ?? bot.homeDir };
+    },
+    submitTurn: async ({
+      callerId,
+      requestId,
+      sessionId,
+      cwd,
+      userPrompt,
+      attachments,
+      permissionLevel,
+    }) => {
+      const ctx = deps.getCtx();
+      const resolvedArtifacts = ctx.services.turnLifecycle.resolveTurnArtifacts(
+        attachments,
+        undefined,
+        { skipUnknown: true },
+      );
+      await ctx.services.turnLifecycle.submitTurnWithBriefRefreshAsync({
+        callerId,
+        requestId,
+        sessionId,
+        cwd,
+        userPrompt,
+        artifacts: resolvedArtifacts,
+        permissionLevel,
+        useSandbox: ctx.defaultUseSandbox,
+      });
+    },
+    resolveApproval: async ({ approvalId, sessionId, decision, resolvedBy }) => {
+      const ctx = deps.getCtx();
+      ctx.orchestrator.resolveApproval({
+        approvalId,
+        sessionId,
+        decision,
+        resolvedBy,
+        dispatchToNode: !ctx.tools.isPendingHubApproval(approvalId),
+      });
+    },
+    reviewSkillDraft: async ({ draftId, approve }) => {
+      return deps.getCtx().services.knowledge.reviewAndApplySkillDraft({ draftId, approve });
+    },
+    resolveBrowserTakeover: async ({ takeoverId, decision, note, resolvedBy, envelope }) => {
+      if (!isAuthorizedOwner(envelope)) {
+        return {
+          status: "forbidden",
+          error: "FORBIDDEN: Only the owner can resolve browser takeovers.",
+        };
+      }
+      try {
+        const outcome = await deps
+          .getCtx()
+          .services.browser.completeOrCancelBrowserTakeover({
+            takeoverId,
+            decision,
+            resolvedBy,
+            ...(note ? { note } : {}),
+            runSsoProbe: false,
+          });
+        if (outcome.supersededReason) {
+          return {
+            status: outcome.takeover.status,
+            message: `Browser takeover \`${takeoverId}\` was already superseded (${outcome.supersededReason}).`,
+          };
+        }
+        return {
+          status: outcome.takeover.status,
+          message:
+            decision === "complete"
+              ? `Browser takeover \`${takeoverId}\` completed.${outcome.resumed ? " Resuming Bot session." : ""}`
+              : `Browser takeover \`${takeoverId}\` cancelled.`,
+        };
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          return { status: "error", error: `${err.code}: ${err.message}` };
+        }
+        throw err;
+      }
+    },
+    cancelSession: async (sessionId, reason) => {
+      const ctx = deps.getCtx();
+      const openBefore = ctx.orchestrator.listPendingBrowserTakeovers({ sessionId });
+      const res = ctx.orchestrator.cancelSessionTree(sessionId, reason);
+      let takeoversChanged = openBefore.length > 0;
+      for (const cancelledId of res.cancelledSessionIds) {
+        ctx.services.browser.reclaimSessionBrowserLeases(cancelledId);
+        if (
+          ctx.services.browser.cleanupSessionTakeoverRuntimeState(cancelledId, {
+            unpauseOnNode: false,
+          })
+        ) {
+          takeoversChanged = true;
+        }
+      }
+      if (takeoversChanged) {
+        ctx.services.browser.broadcastBrowserTakeoversUpdated("cancelled", undefined, {
+          reason: "session_cancel",
+          sessionIds: res.cancelledSessionIds,
+        });
+      }
+      ctx.services.delegation.wakeAffectedBatchParents(res.affectedBatchParents);
+    },
+  };
+}
+
+export function sanitizeApprovalRequestForPersistence(req: ApprovalRequest): ApprovalRequest {
+  const sanitizedRawInput =
+    req.rawInput !== undefined
+      ? redactUnknownPayload(sanitizeDesktopCuaToolInput(req.toolName, req.rawInput))
+      : undefined;
+  return {
+    ...req,
+    summary: redactSecrets(req.summary),
+    ...(typeof req.commandPreview === "string"
+      ? { commandPreview: redactSecrets(req.commandPreview) }
+      : {}),
+    ...(typeof req.matchedSnippet === "string"
+      ? { matchedSnippet: redactSecrets(req.matchedSnippet) }
+      : {}),
+    ...(sanitizedRawInput !== undefined ? { rawInput: sanitizedRawInput } : {}),
+  };
+}
+
+export function enrichApprovalCardMarkdown(
+  card: OutboundResponse,
+  req: ApprovalRequest,
+): OutboundResponse {
+  const safeBaseMarkdown = redactSecrets(card.markdown);
+  const extraLines: string[] = [];
+  if (typeof req.matchedRule === "string" && req.matchedRule.trim().length > 0) {
+    extraLines.push(
+      `- **Matched Rule**: \`${req.matchedRule.trim().replace(/`/g, "'").slice(0, 120)}\``,
+    );
+  }
+  if (typeof req.matchedSnippet === "string" && req.matchedSnippet.trim().length > 0) {
+    const cleanSnippet = redactSecrets(req.matchedSnippet)
+      .replace(/[\r\n]+/g, " ")
+      .replace(/\s+/g, " ")
+      .replace(/`/g, "'")
+      .trim()
+      .slice(0, 200);
+    if (cleanSnippet) {
+      extraLines.push(`- **Trigger Line**: \`${cleanSnippet}\``);
+    }
+  }
+  if (extraLines.length === 0) {
+    return {
+      ...card,
+      markdown: safeBaseMarkdown,
+    };
+  }
+
+  const extraBlock = extraLines.join("\n");
+  const fenceIdx = safeBaseMarkdown.indexOf("\n```");
+  const enrichedMarkdown =
+    fenceIdx >= 0
+      ? `${safeBaseMarkdown.slice(0, fenceIdx)}\n${extraBlock}${safeBaseMarkdown.slice(fenceIdx)}`
+      : `${safeBaseMarkdown}\n${extraBlock}`;
+  return {
+    ...card,
+    markdown: redactSecrets(enrichedMarkdown),
+  };
+}
+
+export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
+  constructor(private readonly ctx: HubContext) {}
+
+  public sanitizeApprovalRequestForPersistence(req: ApprovalRequest): ApprovalRequest {
+    return sanitizeApprovalRequestForPersistence(req);
+  }
+
+  public enrichApprovalCardMarkdown(
+    card: OutboundResponse,
+    req: ApprovalRequest,
+  ): OutboundResponse {
+    return enrichApprovalCardMarkdown(card, req);
+  }
+
+  public wireDurableEventListeners(): () => void {
+    return this.ctx.eventBus.onDurable((evt) => {
+      if (evt.kind === "approval_req") {
+        const req = evt.payload as ApprovalRequest;
+        const bindings = this.ctx.orchestrator.listChannelBindingsBySession(evt.sessionId);
+        for (const b of bindings) {
+          if (!this.ctx.channels.getAdapter(b.channelId)) continue;
+          const convKey = String(
+            b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey,
+          );
+          const threadKey = typeof b.meta.threadKey === "string" ? b.meta.threadKey : undefined;
+          const channelMeta = extractBindingChannelMeta(b.meta);
+          const card = enrichApprovalCardMarkdown(buildApprovalCard(convKey, req, threadKey), req);
+          this.ctx.orchestrator.enqueueChannelOutbound(evt.sessionId, b.channelId, evt.generation, {
+            ...card,
+            ...(channelMeta ? { channelMeta } : {}),
+          });
+        }
+        return;
+      }
+
+      // [BE-P0-3] Worktree-bound coordinator sessions transition checkpointing -> idle on `checkpoint`
+      if (evt.kind === "checkpoint") {
+        if (!this.ctx.services.decisions.handleSessionBecameIdleForTakeovers(evt.sessionId)) {
+          this.ctx.services.delegation.flushQueuedChildReportsIfIdle(evt.sessionId);
+        }
+        return;
+      }
+
+      // [BE-P0-3] Also wake queued child reports if permanent checkpoint failure/recovery unlocked the session
+      if (evt.kind === "job_state") {
+        const payload = evt.payload as { reason?: string; state?: string };
+        if (payload.reason === "checkpoint_failed_unlocked") {
+          if (!this.ctx.services.decisions.handleSessionBecameIdleForTakeovers(evt.sessionId)) {
+            this.ctx.services.delegation.flushQueuedChildReportsIfIdle(evt.sessionId);
+          }
+        }
+        return;
+      }
+
+      if (evt.kind === "session_rolled_over") {
+        this.ctx.services.turnLifecycle.cleanupDeletedSessionMemory(evt.sessionId);
+        return;
+      }
+
+      if (evt.kind === "cancelled") {
+        this.ctx.services.browser.reclaimSessionBrowserLeases(evt.sessionId);
+        if (
+          this.ctx.services.browser.cleanupSessionTakeoverRuntimeState(evt.sessionId, {
+            unpauseOnNode: false,
+          })
+        ) {
+          this.ctx.services.browser.broadcastBrowserTakeoversUpdated("cancelled", undefined, {
+            reason: "session_cancelled",
+            sessionId: evt.sessionId,
+          });
+        }
+        return;
+      }
+
+      if (evt.kind === "assistant_final") {
+        const payload = evt.payload as { finalText?: string };
+        const finalText = payload.finalText ?? "";
+        const bindings = this.ctx.orchestrator.listChannelBindingsBySession(evt.sessionId);
+
+        // 1. Deliver final assistant reply back to bound IM channels (STRICT NO_REPLY sentinel filter!)
+        if (finalText.trim() && !isSilentNoReply(finalText)) {
+          for (const b of bindings) {
+            if (!this.ctx.channels.getAdapter(b.channelId)) continue;
+            const convKey = String(
+              b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey,
+            );
+            const threadKey = typeof b.meta.threadKey === "string" ? b.meta.threadKey : undefined;
+            const channelMeta = extractBindingChannelMeta(b.meta);
+            this.ctx.orchestrator.enqueueChannelOutbound(evt.sessionId, b.channelId, evt.generation, {
+              conversationKey: convKey,
+              threadKey,
+              markdown: finalText,
+              ...(channelMeta ? { channelMeta } : {}),
+            });
+          }
+        }
+
+        // 2. Meta-Evolution Friction Distillation (strictly explicit `## Friction` H2 + dedup; blocked for L0!)
+        const effPerm = this.ctx.orchestrator.getSessionEffectivePermission(evt.sessionId);
+        if (effPerm !== "L0" && hasExplicitFrictionHeading(finalText)) {
+          const frictions = extractFrictionEntries(finalText, evt.sessionId);
+          const target = this.ctx.services.knowledge.resolveSessionBotTarget(evt.sessionId);
+          const existingSkills = this.ctx.knowledge.listSkillIndex(target);
+          const pendingDrafts = this.ctx.orchestrator.listSkillDrafts("proposed");
+          for (const entry of frictions) {
+            const match = findSimilarSkillOrDraft(entry, existingSkills, pendingDrafts);
+            if (match?.kind === "pending_draft") {
+              continue; // Avoid duplicate draft spam
+            }
+            const proposal = distillSkillDraftFromFriction(entry, {
+              updateSkillName: match?.kind === "existing_skill" ? match.name : undefined,
+            });
+            const draft = this.ctx.orchestrator.createSkillDraft(proposal);
+            pendingDrafts.push(draft);
+            this.ctx.services.knowledge.pushDraftCardToBoundChannels(evt.sessionId, draft);
+          }
+        }
+
+        // 3. Browser Takeover async handoff: flush any takeover resolved while turn was finishing,
+        //    otherwise transition session cleanly into existing `paused` status if takeover is open.
+        if (this.ctx.services.decisions.handleSessionBecameIdleForTakeovers(evt.sessionId)) {
+          return;
+        }
+
+        // 4. Parent-child async wakeup + drain any child reports queued while this session was running
+        this.ctx.services.delegation.handleChildSessionTerminalEvent(
+          evt.sessionId,
+          "succeeded",
+          finalText,
+        );
+        this.ctx.services.delegation.flushQueuedChildReportsIfIdle(evt.sessionId);
+        return;
+      }
+
+      if (evt.kind === "error") {
+        const payload = evt.payload as { message?: string; code?: string; source?: string };
+        const msg = payload.message ?? payload.code ?? "Turn failed";
+        const bindings = this.ctx.orchestrator.listChannelBindingsBySession(evt.sessionId);
+        for (const b of bindings) {
+          if (!this.ctx.channels.getAdapter(b.channelId)) continue;
+          const convKey = String(
+            b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey,
+          );
+          const threadKey = typeof b.meta.threadKey === "string" ? b.meta.threadKey : undefined;
+          const channelMeta = extractBindingChannelMeta(b.meta);
+          this.ctx.orchestrator.enqueueChannelOutbound(evt.sessionId, b.channelId, evt.generation, {
+            conversationKey: convKey,
+            threadKey,
+            markdown: `⚠️ Turn failed: ${msg}`,
+            ...(channelMeta ? { channelMeta } : {}),
+          });
+        }
+
+        // [BE-P0-1] CRITICAL RECURSION GUARD: never re-trigger child wakeup from a child_wakeup or budget error!
+        if (payload.source !== "child_wakeup") {
+          this.ctx.services.delegation.handleChildSessionTerminalEvent(
+            evt.sessionId,
+            "failed",
+            msg,
+          );
+        }
+        if (payload.source !== "child_wakeup" && payload.code !== "ROOT_TOKEN_BUDGET_EXCEEDED") {
+          this.ctx.services.delegation.flushQueuedChildReportsIfIdle(evt.sessionId);
+        }
+      }
+    });
+  }
+
+  public async executeCronJob(
+    job: CronJob,
+    now: Date,
+    opts?: { manual?: boolean },
+  ): Promise<{ sessionId?: string; runId?: string; compacted?: number }> {
+    if (job.kind === "compaction") {
+      const compacted = this.ctx.orchestrator.compactColdToolResults(
+        30 * 24 * 60 * 60 * 1000,
+        now.getTime(),
+      );
+      return { compacted };
+    }
+    if (job.kind === "turn" && job.prompt) {
+      const isOnce = job.scheduleMode === "once";
+      let sessionId: string | undefined;
+      let cwd = job.cwd;
+
+      if (job.sessionId) {
+        const existing = this.ctx.orchestrator.getSession(job.sessionId);
+        if (existing && existing.status !== "closed" && existing.rolledOverTo === null) {
+          sessionId = existing.id;
+          const bot = this.ctx.orchestrator.getBot(existing.botId);
+          cwd =
+            cwd ??
+            this.ctx.sessionLastCwd.get(existing.id) ??
+            existing.worktreePath ??
+            bot?.homeDir;
+        }
+      }
+
+      if (!sessionId) {
+        const bot =
+          (job.botId ? this.ctx.orchestrator.getBot(job.botId) : null) ??
+          this.ctx.orchestrator.listBots()[0];
+        if (!bot) return {};
+        const created = this.ctx.orchestrator.createSession({
+          botId: bot.id,
+          entityKey: `${isOnce ? "wakeup" : "cron"}:${job.id}`,
+          title: isOnce ? `定时唤醒 · ${job.name}` : `定时任务 · ${job.name}`,
+          source: "cron",
+        });
+        sessionId = created.id;
+        cwd = cwd ?? bot.homeDir;
+      }
+
+      const userPrompt = isOnce
+        ? `[SCHEDULED_WAKEUP id=${job.id} title=${JSON.stringify(job.name)} scheduledAt=${
+            job.runAt ? new Date(job.runAt).toISOString() : now.toISOString()
+          } firedAt=${now.toISOString()}]\n${job.prompt}`
+        : job.prompt;
+
+      const receipt = await this.ctx.services.turnLifecycle.submitTurnWithBriefRefreshAsync({
+        callerId: `cron:${job.id}`,
+        cronJobId: job.id,
+        requestId: opts?.manual
+          ? `${job.id}_manual_${randomUUID().slice(0, 8)}`
+          : isOnce
+            ? `${job.id}_once_${job.runAt ?? now.getTime()}`
+            : `${job.id}_${Math.floor(now.getTime() / 60_000)}`,
+        sessionId,
+        cwd: cwd ?? this.ctx.defaultCwd ?? process.cwd(),
+        userPrompt,
+        useSandbox: this.ctx.defaultUseSandbox,
+      });
+      return { sessionId: receipt.sessionId, runId: receipt.runId };
+    }
+    return {};
+  }
+
+  public registerOutboxHandlers(): void {
+    this.ctx.outbox.register("node.run_turn", async (effect) => {
+      const payload = { ...(effect.payload as Record<string, unknown>) };
+      const sess = this.ctx.orchestrator.getSession(effect.sessionId);
+      const bot = sess ? this.ctx.orchestrator.getBot(sess.botId) : null;
+
+      // Merge static MCP servers (Hub profile -> Bot -> Turn) and always inject Hub's protected `nous-hub` MCP endpoint
+      const byName = new Map<string, McpServerConfig>();
+      const addStaticMcp = (list: McpServerConfig[]) => {
+        for (const srv of list) {
+          if (srv.name === "nous-hub") continue;
+          byName.set(srv.name, srv);
+        }
+      };
+      addStaticMcp(this.ctx.staticMcpServers);
+      if (bot?.mcpServers?.length) {
+        addStaticMcp(bot.mcpServers);
+      }
+      const turnMcp = Array.isArray(payload.mcpServers)
+        ? (payload.mcpServers as McpServerConfig[])
+        : [];
+      addStaticMcp(turnMcp);
+
+      const mergedMcp = [...byName.values()];
+      if (this.ctx.getBoundPort() > 0 || this.ctx.configuredPublicBaseUrl) {
+        mergedMcp.push(this.ctx.services.turnLifecycle.buildSessionMcpConfig(effect.sessionId));
+      }
+      if (mergedMcp.length > 0) {
+        payload.mcpServers = mergedMcp;
+      }
+
+      // Ensure Hub + any HTTP MCP server hostnames are present in allowedDomains
+      const existingDomains = Array.isArray(payload.allowedDomains)
+        ? [...(payload.allowedDomains as string[])]
+        : [];
+      const addAllowedHost = (urlStr: string) => {
+        try {
+          const hostname = new URL(urlStr).hostname;
+          if (hostname && !isWildcardBindHost(hostname) && !existingDomains.includes(hostname)) {
+            existingDomains.push(hostname);
+          }
+        } catch {
+          // Ignore malformed URLs
+        }
+      };
+      if (this.ctx.getBoundPort() > 0 || this.ctx.configuredPublicBaseUrl) {
+        addAllowedHost(this.ctx.getBaseUrl());
+      }
+      for (const srv of mergedMcp) {
+        if (srv.type === "http") {
+          addAllowedHost(srv.url);
+        }
+      }
+      if (existingDomains.length > 0) {
+        payload.allowedDomains = existingDomains;
+      }
+
+      // Refresh signed downloadUrls on any stored artifacts that lacked a reachable URL at submission time
+      if (Array.isArray(payload.artifacts) && payload.artifacts.length > 0) {
+        payload.artifacts = this.ctx.services.turnLifecycle.resolveTurnArtifacts(
+          payload.artifacts,
+          undefined,
+          { skipUnknown: true },
+        );
+      }
+
+      if (!payload.systemPrompt) {
+        const target = this.ctx.services.knowledge.botKnowledgeTarget(bot);
+        const compiled = this.ctx.knowledge.compileTurnContext(target);
+        if (compiled.warnings.length > 0) {
+          console.warn(
+            `[nous hub] Turn context warnings for session ${effect.sessionId}: ${compiled.warnings.join("; ")}`,
+          );
+        }
+        const workstreamSection = sess
+          ? this.ctx.services.workstream.buildActiveWorkstreamContext(sess)
+          : "";
+        payload.systemPrompt = workstreamSection
+          ? `${compiled.systemPromptSection}\n\n${workstreamSection}`
+          : compiled.systemPromptSection;
+      }
+      // Track Workstream briefMd hash even if turn was submitted directly via orchestrator.submitTurn,
+      // and attach incremental systemContextUpdate on Turn 2+ if briefMd changed since previous turn.
+      if (sess?.workstreamId) {
+        const existingUpdate =
+          typeof payload.systemContextUpdate === "string" && payload.systemContextUpdate.trim()
+            ? payload.systemContextUpdate
+            : undefined;
+        const isWarmFollowup = Boolean(payload.nativeSessionRef) || sess.turnCount >= 2;
+        const refresh = this.ctx.services.turnLifecycle.computeWorkstreamBriefRefresh(
+          sess,
+          existingUpdate,
+          { isWarmFollowup },
+        );
+        if (refresh.systemContextUpdate) {
+          payload.systemContextUpdate = refresh.systemContextUpdate;
+        }
+        if (refresh.briefHash) {
+          this.ctx.sessionBriefHashes.set(sess.id, refresh.briefHash);
+        }
+      }
+      if (typeof payload.cwd === "string" && payload.cwd) {
+        this.ctx.sessionLastCwd.set(effect.sessionId, payload.cwd);
+      }
+
+      await this.ctx.nodeBridge.callNodeRpc(effect.target, "session.run_turn", payload, {
+        priority: "normal",
+        timeoutMs: 15_000,
+      });
+      // Long-running turn completes when Node sends `session.event` with `done`/`error`
+      return { keepInflight: true };
+    });
+
+    this.ctx.outbox.register("node.cancel", async (effect) => {
+      // [BE-P1-2 / BE-NEW-P1-4] Throw NodeNotConnectedError with >=300s control-lane retry budget
+      if (!this.ctx.nodeBridge.isNodeConnected(effect.target)) {
+        throw new NodeNotConnectedError(
+          effect.target,
+          CONTROL_OUTBOX_MAX_ATTEMPTS,
+          OUTBOX_MAX_BACKOFF_MS,
+        );
+      }
+      try {
+        await this.ctx.nodeBridge.callNodeRpc(effect.target, "session.cancel", effect.payload, {
+          priority: "control",
+          timeoutMs: 10_000,
+        });
+      } catch (err) {
+        if (err instanceof NodeNotConnectedError) {
+          throw new NodeNotConnectedError(
+            effect.target,
+            CONTROL_OUTBOX_MAX_ATTEMPTS,
+            OUTBOX_MAX_BACKOFF_MS,
+          );
+        }
+        throw err;
+      }
+      return {};
+    });
+
+    this.ctx.outbox.register("policy.approval_resolve", async (effect) => {
+      // [BE-P1-2 / BE-NEW-P1-4] Throw NodeNotConnectedError with >=300s control-lane retry budget
+      if (!this.ctx.nodeBridge.isNodeConnected(effect.target)) {
+        throw new NodeNotConnectedError(
+          effect.target,
+          CONTROL_OUTBOX_MAX_ATTEMPTS,
+          OUTBOX_MAX_BACKOFF_MS,
+        );
+      }
+      try {
+        await this.ctx.nodeBridge.callNodeRpc(
+          effect.target,
+          "policy.approval_resolve",
+          effect.payload,
+          {
+            priority: "control",
+            timeoutMs: 10_000,
+          },
+        );
+      } catch (err) {
+        if (err instanceof NodeNotConnectedError) {
+          throw new NodeNotConnectedError(
+            effect.target,
+            CONTROL_OUTBOX_MAX_ATTEMPTS,
+            OUTBOX_MAX_BACKOFF_MS,
+          );
+        }
+        throw err;
+      }
+      return {};
+    });
+
+    this.ctx.outbox.register("git.checkpoint", async (effect) => {
+      const payload = effect.payload as {
+        sessionId: string;
+        runId: string;
+        worktreePath: string;
+        turnIndex: number;
+      };
+      const cp = await this.ctx.nodeBridge.callNodeRpc<{
+        refName: string;
+        commitOid: string;
+        prevRefName?: string;
+        filesChanged?: number;
+        additions?: number;
+        deletions?: number;
+        skippedUnchanged?: boolean;
+      }>(
+        effect.target,
+        "worktree.checkpoint",
+        {
+          sessionId: payload.sessionId,
+          worktreePath: payload.worktreePath,
+          turnIndex: payload.turnIndex,
+        },
+        { priority: "normal", timeoutMs: 30_000 },
+      );
+
+      this.ctx.orchestrator.ingestTurnEvent({
+        sessionId: payload.sessionId,
+        runId: payload.runId,
+        generation: effect.generation,
+        event: {
+          type: "checkpoint",
+          turnIndex: payload.turnIndex,
+          refName: cp.refName,
+          commitOid: cp.commitOid,
+          ...(cp.prevRefName ? { prevRefName: cp.prevRefName } : {}),
+          ...(typeof cp.filesChanged === "number" ? { filesChanged: cp.filesChanged } : {}),
+          ...(typeof cp.additions === "number" ? { additions: cp.additions } : {}),
+          ...(typeof cp.deletions === "number" ? { deletions: cp.deletions } : {}),
+          ...(typeof cp.skippedUnchanged === "boolean"
+            ? { skippedUnchanged: cp.skippedUnchanged }
+            : {}),
+        },
+      });
+      return {};
+    });
+
+    this.ctx.outbox.register("channel.send", async (effect) => {
+      if (!this.ctx.channels.getAdapter(effect.target)) {
+        return {};
+      }
+      await this.ctx.channels.send(effect.target, effect.payload as OutboundResponse);
+      return {};
+    });
+  }
+}

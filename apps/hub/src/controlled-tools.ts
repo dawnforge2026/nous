@@ -8,6 +8,7 @@ import {
   type McpToolGroup,
   type PermissionLevel,
 } from "@nous/protocol";
+import type { HubHookRegistry } from "./hook-registry.js";
 
 export interface ControlledToolContext {
   sessionId: string;
@@ -76,13 +77,16 @@ export class ControlledToolGateway {
   private readonly pendingApprovals = new Map<string, PendingHubApproval>();
   private readonly sessionAllowedL2 = new Set<string>();
   private readonly unsubscribeBus: () => void;
+  private hooks: HubHookRegistry | null = null;
 
   constructor(
     private readonly orchestrator: CoreOrchestrator,
     private readonly eventBus: CoreEventBus,
     private readonly hmacSecret: string,
     private readonly approvalTimeoutMs = 300_000,
+    hooks?: HubHookRegistry,
   ) {
+    this.hooks = hooks ?? null;
     this.unsubscribeBus = this.eventBus.onDurable((evt) => {
       if (evt.kind === "approval_res") {
         const p = evt.payload as { approvalId?: string; decision?: ApprovalDecision };
@@ -101,6 +105,10 @@ export class ControlledToolGateway {
         }
       }
     });
+  }
+
+  public setHookRegistry(hooks: HubHookRegistry | null): void {
+    this.hooks = hooks;
   }
 
   public dispose(): void {
@@ -290,6 +298,57 @@ export class ControlledToolGateway {
       };
     }
 
+    const toolStartedAt = Date.now();
+    let hookEscalationReason: string | undefined;
+    let hookEscalationId: string | undefined;
+
+    // Hub Lifecycle Guard hooks (`before_tool_call`):
+    // Strictly monotonic security narrowing ONLY — can deny or escalate L0/L1 -> L2,
+    // NEVER downgrade L2 -> L1 or bypass L0 read-only ceiling!
+    if (this.hooks) {
+      const guardResult = await this.hooks.evaluateGuard("before_tool_call", {
+        sessionId,
+        botId: sess.botId,
+        toolName,
+        args,
+        currentLevel: effectiveLevel,
+        sessionPermission: sessionPerm,
+      });
+      if (guardResult.decision === "deny") {
+        const denyError = `HOOK_DENIED: ${guardResult.reason ?? `Blocked by guard hook "${guardResult.hookId ?? "unknown"}"`}`;
+        this.hooks.dispatchObserver("after_tool_call", {
+          sessionId,
+          botId: sess.botId,
+          toolName,
+          payload: {
+            ok: false,
+            error: denyError,
+            blockedByHook: guardResult.hookId ?? null,
+            durationMs: Math.max(0, Date.now() - toolStartedAt),
+          },
+        });
+        return { ok: false, error: denyError };
+      }
+      if (guardResult.decision === "escalate_l2") {
+        if (PERM_RANK["L2"] > PERM_RANK[effectiveLevel]) {
+          effectiveLevel = "L2";
+        }
+        denyAllowSession = true;
+        hookEscalationId = guardResult.hookId;
+        hookEscalationReason =
+          guardResult.reason ?? `Escalated to L2 by guard hook "${guardResult.hookId ?? "unknown"}"`;
+      }
+      // Note: `allow` NEVER lowers `effectiveLevel` or overrides `L0` ceiling!
+    }
+
+    // Re-enforce hard L0 ceiling AFTER guard hooks (e.g. if guard escalated an L0 tool to L2)
+    if (sessionPerm === "L0" && PERM_RANK[effectiveLevel] > 0) {
+      return {
+        ok: false,
+        error: `FORBIDDEN_BY_L0_POLICY: Tool "${toolName}" (${effectiveLevel}) is blocked in L0 read-only session`,
+      };
+    }
+
     let approvalId: string | undefined;
 
     if (effectiveLevel === "L2") {
@@ -297,17 +356,24 @@ export class ControlledToolGateway {
       const sessionKey = `${sessionId}:${toolName}:${scopeKey}`;
       if (denyAllowSession || !this.sessionAllowedL2.has(sessionKey)) {
         approvalId = `hub_appr_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-        const defaultMatchedRule = approvalScopeKey
-          ? `hub_tool:${toolName}:${approvalScopeKey}`
-          : `hub_tool:${toolName}`;
+        const defaultMatchedRule = hookEscalationId
+          ? `hub_hook:${hookEscalationId}`
+          : approvalScopeKey
+            ? `hub_tool:${toolName}:${approvalScopeKey}`
+            : `hub_tool:${toolName}`;
         const baseDetails: ControlledToolSummary = registered.summarize?.(args) ?? {
           summary: `Execute Hub-controlled L2 tool ${toolName}`,
           commandPreview: redactSecrets(JSON.stringify(args)).slice(0, 400),
           matchedRule: defaultMatchedRule,
         };
-        const details: ControlledToolSummary = resolvedSummary
-          ? { ...baseDetails, summary: resolvedSummary }
-          : baseDetails;
+        const mergedSummary = hookEscalationReason
+          ? `${resolvedSummary ?? baseDetails.summary} (${hookEscalationReason})`
+          : (resolvedSummary ?? baseDetails.summary);
+        const details: ControlledToolSummary = {
+          ...baseDetails,
+          summary: mergedSummary,
+          ...(hookEscalationId ? { matchedRule: `hub_hook:${hookEscalationId}` } : {}),
+        };
         const safeSummary = redactSecrets(details.summary);
         const safeCommandPreview =
           typeof details.commandPreview === "string"
@@ -353,9 +419,21 @@ export class ControlledToolGateway {
         });
 
         if (decision === "reject") {
+          const rejectErr = `L2_APPROVAL_REJECTED: Owner rejected Hub-controlled tool "${toolName}"`;
+          this.hooks?.dispatchObserver("after_tool_call", {
+            sessionId,
+            botId: sess.botId,
+            toolName,
+            payload: {
+              ok: false,
+              error: rejectErr,
+              approvalId,
+              durationMs: Math.max(0, Date.now() - toolStartedAt),
+            },
+          });
           return {
             ok: false,
-            error: `L2_APPROVAL_REJECTED: Owner rejected Hub-controlled tool "${toolName}"`,
+            error: rejectErr,
             approvalId,
           };
         }
@@ -370,9 +448,31 @@ export class ControlledToolGateway {
         ...resolverCtx,
         approvalId,
       });
+      this.hooks?.dispatchObserver("after_tool_call", {
+        sessionId,
+        botId: sess.botId,
+        toolName,
+        payload: {
+          ok: true,
+          approvalId,
+          durationMs: Math.max(0, Date.now() - toolStartedAt),
+        },
+      });
       return { ok: true, result, approvalId };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err), approvalId };
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.hooks?.dispatchObserver("after_tool_call", {
+        sessionId,
+        botId: sess.botId,
+        toolName,
+        payload: {
+          ok: false,
+          error: errMsg,
+          approvalId,
+          durationMs: Math.max(0, Date.now() - toolStartedAt),
+        },
+      });
+      return { ok: false, error: errMsg, approvalId };
     }
   }
 

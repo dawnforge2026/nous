@@ -3,6 +3,7 @@ import * as Tabs from "@radix-ui/react-tabs";
 import { toast } from "sonner";
 import {
   Activity,
+  AlertTriangle,
   Archive,
   ArrowUpRight,
   Bot,
@@ -13,16 +14,27 @@ import {
   Play,
   RefreshCw,
   Rocket,
+  Search,
   Server,
   Sparkles,
   Trash2,
+  Wand2,
   X,
 } from "lucide-react";
 import {
+  distillSessionTrajectory,
   fetchObservatory,
+  fetchObservatoryAnomalies,
   formatDraftReviewFeedback,
   formatPlatformShort,
   hubFetch,
+  scanObservatoryAnomalies,
+  updateObservatoryAnomalyStatus,
+  type AgentAnomalyKind,
+  type AgentAnomalyRecord,
+  type AgentAnomalySeverity,
+  type AgentAnomalyStatus,
+  type AgentAnomalySummary,
   type BotSummary,
   type CronJobRecord,
   type DraftReviewResponse,
@@ -50,10 +62,106 @@ import { useConfirm } from "../components/ConfirmDialog.js";
 import { MarkdownRenderer } from "../components/MarkdownRenderer.js";
 import { describeCronExpression } from "./BotHubView.js";
 
-type ObservatorySubTab = "usage" | "cron" | "drafts";
+type ObservatorySubTab = "usage" | "anomalies" | "cron" | "drafts";
 export type ObservatoryWindowRange = Extract<ObservatoryRange, "today" | "7d" | "30d">;
 export type DailyChartMode = "net" | "gross";
 export type ObservatoryRecentRunFilter = "all" | "delegation" | "rollover" | "abnormal";
+
+/**
+ * Strictly generic open-source AgentOps anomaly metadata (all 9 platform anti-pattern kinds).
+ */
+export const AGENT_ANOMALY_KIND_META: Record<
+  AgentAnomalyKind,
+  { code: AgentAnomalyKind; label: string; description: string }
+> = {
+  TOOL_ERROR_LOOP: {
+    code: "TOOL_ERROR_LOOP",
+    label: "工具连续报错循环",
+    description: "同一工具在连续调用或滑动窗口内反复失败",
+  },
+  TOOL_THRASHING: {
+    code: "TOOL_THRASHING",
+    label: "高频工具抖动",
+    description: "单轮高频往返调用重复目标但缺乏有效推进",
+  },
+  CACHE_COLLAPSE: {
+    code: "CACHE_COLLAPSE",
+    label: "提示词缓存命中塌陷",
+    description: "大上下文场景下 KV 缓存命中率持续偏低或骤降",
+  },
+  TOKEN_BURN_SPIKE: {
+    code: "TOKEN_BURN_SPIKE",
+    label: "Token 消耗突刺",
+    description: "单轮非缓存等效消耗显著超过基线中位数或阈值",
+  },
+  FAILOVER_STORM: {
+    code: "FAILOVER_STORM",
+    label: "模型切流 / 重试风暴",
+    description: "15 分钟内频繁触发模型切换或可重试错误",
+  },
+  HIGH_ROLLOVER: {
+    code: "HIGH_ROLLOVER",
+    label: "高频上下文滚新",
+    description: "同一逻辑通道 24 小时内发生多次会话滚新",
+  },
+  LONG_TOOL_RUN: {
+    code: "LONG_TOOL_RUN",
+    label: "长耗时工具调用",
+    description: "单次工具调用执行时长超过安全阈值",
+  },
+  L2_APPROVAL_WAIT: {
+    code: "L2_APPROVAL_WAIT",
+    label: "L2 审批 / 决策阻塞",
+    description: "高危审批或结构化人工决策等待时长超限",
+  },
+  STALLED_RUN: {
+    code: "STALLED_RUN",
+    label: "运行态静默卡死",
+    description: "会话长期停留于 running/checkpointing 且无新事件",
+  },
+};
+
+function resolveWindowHoursForRange(range: ObservatoryWindowRange): number {
+  if (range === "today") return 24;
+  if (range === "30d") return 720;
+  return 168;
+}
+
+function getAnomalySeverityMeta(severity: AgentAnomalySeverity): {
+  label: string;
+  badgeClass: string;
+} {
+  if (severity === "critical") return { label: "严重", badgeClass: "ui-badge-danger" };
+  if (severity === "warning") return { label: "告警", badgeClass: "ui-badge-warn" };
+  return { label: "提示", badgeClass: "ui-badge-accent" };
+}
+
+function getAnomalyStatusMeta(status: AgentAnomalyStatus): {
+  label: string;
+  badgeClass: string;
+} {
+  if (status === "open") return { label: "待处理", badgeClass: "ui-badge-danger" };
+  if (status === "acknowledged") return { label: "已确认", badgeClass: "ui-badge-warn" };
+  if (status === "resolved") return { label: "已解决", badgeClass: "ui-badge-ok" };
+  return { label: "已忽略", badgeClass: "" };
+}
+
+function formatEvidenceValue(value: unknown): string {
+  if (value === null || value === undefined) return "—";
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : "—";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "string") return value.length > 96 ? `${value.slice(0, 95)}…` : value;
+  if (Array.isArray(value)) {
+    const joined = value.map((v) => String(v)).join(", ");
+    return joined.length > 96 ? `${joined.slice(0, 95)}…` : joined;
+  }
+  try {
+    const raw = JSON.stringify(value);
+    return raw.length > 96 ? `${raw.slice(0, 95)}…` : raw;
+  } catch {
+    return String(value);
+  }
+}
 
 export const OBSERVATORY_TIME_RANGES: ReadonlyArray<{
   id: ObservatoryWindowRange;
@@ -231,7 +339,54 @@ export function ObservatoryView({
   const [runningCronId, setRunningCronId] = useState<string | null>(null);
   const [expandedCronPrompts, setExpandedCronPrompts] = useState<Record<string, boolean>>({});
 
+  // AgentOps Anomalies state
+  const [anomalies, setAnomalies] = useState<AgentAnomalyRecord[]>([]);
+  const [anomalySummary, setAnomalySummary] = useState<AgentAnomalySummary | null>(null);
+  const [loadingAnomalies, setLoadingAnomalies] = useState(false);
+  const [scanningAnomalies, setScanningAnomalies] = useState(false);
+  const [busyAnomalyId, setBusyAnomalyId] = useState<string | null>(null);
+  const [distillingAnomalyId, setDistillingAnomalyId] = useState<string | null>(null);
+  const [anomalyStatusFilter, setAnomalyStatusFilter] = useState<AgentAnomalyStatus | "all">("open");
+  const [anomalySeverityFilter, setAnomalySeverityFilter] = useState<AgentAnomalySeverity | "all">("all");
+  const [anomalyKindFilter, setAnomalyKindFilter] = useState<AgentAnomalyKind | "all">("all");
+
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
+
+  const loadAnomalies = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoadingAnomalies(true);
+      try {
+        const res = await fetchObservatoryAnomalies(hubUrl, {
+          status: anomalyStatusFilter,
+          ...(anomalySeverityFilter !== "all" ? { severity: anomalySeverityFilter } : {}),
+          ...(anomalyKindFilter !== "all" ? { kind: anomalyKindFilter } : {}),
+          ...(selectedBotId ? { botId: selectedBotId } : {}),
+          windowHours: resolveWindowHoursForRange(range),
+          limit: 100,
+          signal,
+        });
+        if (!signal?.aborted) {
+          setAnomalies(res.anomalies);
+          setAnomalySummary(res.summary);
+        }
+      } catch (err) {
+        if (!signal?.aborted) {
+          toast.error(err instanceof Error ? err.message : "加载 AgentOps 异常诊断失败");
+        }
+      } finally {
+        if (!signal?.aborted) {
+          setLoadingAnomalies(false);
+        }
+      }
+    },
+    [hubUrl, range, selectedBotId, anomalyStatusFilter, anomalySeverityFilter, anomalyKindFilter],
+  );
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    void loadAnomalies(ctrl.signal);
+    return () => ctrl.abort();
+  }, [loadAnomalies]);
 
   const loadWindowedOverview = useCallback(
     async (signal?: AbortSignal) => {
@@ -265,7 +420,67 @@ export function ObservatoryView({
 
   async function handleManualRefresh() {
     onRefresh();
-    await loadWindowedOverview();
+    await Promise.all([loadWindowedOverview(), loadAnomalies()]);
+  }
+
+  async function handleScanAnomalies() {
+    setScanningAnomalies(true);
+    try {
+      const res = await scanObservatoryAnomalies(hubUrl, {
+        windowHours: resolveWindowHoursForRange(range),
+        ...(selectedBotId ? { botId: selectedBotId } : {}),
+      });
+      toast.success(
+        `扫描完成：检查 ${res.scannedSessions} 个会话，新增 ${res.created.length} 条、更新 ${res.updated.length} 条、自动恢复 ${res.autoResolved.length} 条`,
+      );
+      await loadAnomalies();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "执行异常扫描失败");
+    } finally {
+      setScanningAnomalies(false);
+    }
+  }
+
+  async function handleAnomalyStatusChange(anomalyId: string, status: AgentAnomalyStatus) {
+    setBusyAnomalyId(anomalyId);
+    try {
+      await updateObservatoryAnomalyStatus(hubUrl, anomalyId, status);
+      const labels: Record<AgentAnomalyStatus, string> = {
+        open: "已重新打开异常",
+        acknowledged: "已确认该异常",
+        resolved: "已标记为已解决",
+        dismissed: "已忽略该异常",
+      };
+      toast.success(labels[status]);
+      await loadAnomalies();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "更新异常状态失败");
+    } finally {
+      setBusyAnomalyId((cur) => (cur === anomalyId ? null : cur));
+    }
+  }
+
+  async function handleDistillAnomalyTrajectory(anomaly: AgentAnomalyRecord) {
+    setDistillingAnomalyId(anomaly.id);
+    try {
+      const res = await distillSessionTrajectory(hubUrl, anomaly.sessionId, {
+        anomalyId: anomaly.id,
+      });
+      if (res.createdDrafts.length > 0) {
+        toast.success(
+          `已从会话轨迹提炼 ${res.createdDrafts.length} 条防坑 Skill 草案，待你审批后才会写入知识库`,
+        );
+        onRefresh();
+      } else if (res.skipped.some((s) => s.reason === "duplicate_pending_draft")) {
+        toast.info("检测到相似待审草案（Jaccard >= 0.45 去重），已跳过重复生成");
+      } else {
+        toast.info("该会话尚未形成完整的「报错 -> 修复恢复」轨迹闭环，暂未生成草案");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "轨迹蒸馏失败");
+    } finally {
+      setDistillingAnomalyId((cur) => (cur === anomaly.id ? null : cur));
+    }
   }
 
   async function handleReviewDraft(
@@ -468,6 +683,8 @@ export function ObservatoryView({
     [drafts],
   );
 
+  const openAnomalyCount = anomalySummary?.open ?? 0;
+
   const openRunSession = useCallback(
     (run: ObservatoryRecentRun) => {
       const targetId = run.latestSessionId || run.rootSessionId;
@@ -559,13 +776,24 @@ export function ObservatoryView({
             <Tabs.List className="nous-scroll-tabs">
               {(
                 [
-                  { id: "usage", label: "用量与运行", icon: Activity, badge: null },
-                  { id: "cron", label: `定时任务 (${cronJobs.length})`, icon: Clock, badge: null },
+                  { id: "usage", label: "用量与运行", icon: Activity, badge: null, badgeClass: "ui-badge-warn" },
+                  {
+                    id: "anomalies",
+                    label: "AgentOps 异常诊断",
+                    icon: AlertTriangle,
+                    badge: openAnomalyCount > 0 ? `${openAnomalyCount} 待处理` : null,
+                    badgeClass:
+                      (anomalySummary?.openBySeverity?.critical ?? 0) > 0
+                        ? "ui-badge-danger"
+                        : "ui-badge-warn",
+                  },
+                  { id: "cron", label: `定时任务 (${cronJobs.length})`, icon: Clock, badge: null, badgeClass: "ui-badge-warn" },
                   {
                     id: "drafts",
                     label: `知识提案 (${drafts.length})`,
                     icon: Sparkles,
                     badge: proposedDraftCount > 0 ? `${proposedDraftCount} 待审` : null,
+                    badgeClass: "ui-badge-warn",
                   },
                 ] as const
               ).map((item) => {
@@ -596,7 +824,7 @@ export function ObservatoryView({
                     <span>{item.label}</span>
                     {item.badge && (
                       <span
-                        className="ui-badge ui-badge-warn"
+                        className={`ui-badge ${item.badgeClass}`}
                         style={{ padding: "1px 6px", fontSize: 10.5 }}
                       >
                         {item.badge}
@@ -1700,6 +1928,338 @@ export function ObservatoryView({
             </div>
           )}
 
+          {subTab === "anomalies" && (
+            <section
+              data-testid="observatory-anomalies-section"
+              style={{
+                border: "1px solid var(--border-hairline)",
+                borderRadius: "var(--radius-md)",
+                padding: 16,
+                background: "var(--bg-surface)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 14,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <AlertTriangle size={16} color="var(--status-warn)" />
+                  <h2 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>
+                    AgentOps 异常诊断 (Anomalies)
+                  </h2>
+                  <span className="ui-badge mono">
+                    待处理 {anomalySummary?.open ?? 0}
+                  </span>
+                  {(anomalySummary?.openBySeverity?.critical ?? 0) > 0 && (
+                    <span className="ui-badge ui-badge-danger mono">
+                      严重 {anomalySummary?.openBySeverity?.critical ?? 0}
+                    </span>
+                  )}
+                  {(anomalySummary?.openBySeverity?.warning ?? 0) > 0 && (
+                    <span className="ui-badge ui-badge-warn mono">
+                      告警 {anomalySummary?.openBySeverity?.warning ?? 0}
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-primary ui-btn-sm"
+                  data-testid="observatory-anomalies-scan-btn"
+                  disabled={scanningAnomalies}
+                  onClick={() => void handleScanAnomalies()}
+                >
+                  <Search size={13} />
+                  <span>{scanningAnomalies ? "扫描中..." : "立即扫描 (Scan)"}</span>
+                </button>
+              </div>
+
+              {/* Filters Row: Status + Severity + Kind */}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div className="nous-segmented" role="tablist" aria-label="异常状态筛选">
+                  {(
+                    [
+                      { id: "open", label: `待处理 (${anomalySummary?.byStatus?.open ?? 0})` },
+                      {
+                        id: "acknowledged",
+                        label: `已确认 (${anomalySummary?.byStatus?.acknowledged ?? 0})`,
+                      },
+                      { id: "resolved", label: `已解决 (${anomalySummary?.byStatus?.resolved ?? 0})` },
+                      { id: "dismissed", label: `已忽略 (${anomalySummary?.byStatus?.dismissed ?? 0})` },
+                      { id: "all", label: `全部 (${anomalySummary?.total ?? 0})` },
+                    ] as const
+                  ).map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={anomalyStatusFilter === st.id}
+                      className="nous-segmented-item"
+                      data-active={anomalyStatusFilter === st.id}
+                      onClick={() => setAnomalyStatusFilter(st.id)}
+                    >
+                      {st.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <select
+                    aria-label="严重级别筛选"
+                    className="ui-input"
+                    style={{ height: 30, fontSize: 12, padding: "0 8px", width: "auto" }}
+                    value={anomalySeverityFilter}
+                    onChange={(e) =>
+                      setAnomalySeverityFilter(e.target.value as AgentAnomalySeverity | "all")
+                    }
+                  >
+                    <option value="all">全部级别</option>
+                    <option value="critical">严重 (critical)</option>
+                    <option value="warning">告警 (warning)</option>
+                    <option value="info">提示 (info)</option>
+                  </select>
+
+                  <select
+                    aria-label="异常类型筛选"
+                    className="ui-input"
+                    style={{ height: 30, fontSize: 12, padding: "0 8px", width: "auto" }}
+                    value={anomalyKindFilter}
+                    onChange={(e) =>
+                      setAnomalyKindFilter(e.target.value as AgentAnomalyKind | "all")
+                    }
+                  >
+                    <option value="all">全部 9 类反模式</option>
+                    {(Object.keys(AGENT_ANOMALY_KIND_META) as AgentAnomalyKind[]).map((k) => (
+                      <option key={k} value={k}>
+                        {AGENT_ANOMALY_KIND_META[k].label} ({k})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Anomaly List */}
+              {loadingAnomalies && anomalies.length === 0 ? (
+                <div style={{ fontSize: 13, color: "var(--text-muted)", padding: "16px 0" }}>
+                  正在加载 AgentOps 异常诊断记录...
+                </div>
+              ) : anomalies.length === 0 ? (
+                <div
+                  style={{
+                    padding: "24px 16px",
+                    borderRadius: "var(--radius-sm)",
+                    border: "1px solid var(--border-hairline)",
+                    background: "var(--bg-subtle)",
+                    textAlign: "center",
+                    fontSize: 13,
+                    color: "var(--text-muted)",
+                  }}
+                >
+                  当前筛选条件下暂无异常记录。可点击右上角「立即扫描 (Scan)」基于 Hub SQLite 运行态遥测实时检测 9 类通用反模式。
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {anomalies.map((item) => {
+                    const kindMeta = AGENT_ANOMALY_KIND_META[item.kind];
+                    const sevMeta = getAnomalySeverityMeta(item.severity);
+                    const stMeta = getAnomalyStatusMeta(item.status);
+                    const botLabel =
+                      item.botName || botById.get(item.botId)?.name || item.botId;
+                    const evidenceEntries = Object.entries(item.evidence ?? {}).slice(0, 6);
+                    const isBusy = busyAnomalyId === item.id;
+                    const isDistilling = distillingAnomalyId === item.id;
+
+                    return (
+                      <div
+                        key={item.id}
+                        data-testid="observatory-anomaly-card"
+                        style={{
+                          border: `1px solid ${
+                            item.severity === "critical" && item.status === "open"
+                              ? "var(--status-danger)"
+                              : "var(--border-hairline)"
+                          }`,
+                          borderRadius: "var(--radius-md)",
+                          padding: 13,
+                          background: "var(--bg-canvas)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 9,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 6,
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <span className={`ui-badge ${sevMeta.badgeClass}`}>
+                              {sevMeta.label}
+                            </span>
+                            <span className="ui-badge mono" title={kindMeta?.description}>
+                              {kindMeta?.label ?? item.kind} · {item.kind}
+                            </span>
+                            <span className={`ui-badge ${stMeta.badgeClass}`}>
+                              {stMeta.label}
+                            </span>
+                            <span className="ui-badge mono" title="累计命中次数">
+                              ×{item.occurrenceCount}
+                            </span>
+                            <span className="ui-badge">
+                              <Bot size={10} /> {botLabel}
+                            </span>
+                            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                              最近 {formatRelativeTime(item.lastSeenAt)}
+                            </span>
+                          </div>
+
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn-ghost ui-btn-xs"
+                            onClick={() => {
+                              if (onOpenSessionWithTrace) {
+                                onOpenSessionWithTrace(item.sessionId);
+                              } else {
+                                onOpenSession?.(item.sessionId);
+                              }
+                            }}
+                          >
+                            <span>
+                              {item.sessionTitle
+                                ? sanitizeSessionTitle(item.sessionTitle)
+                                : item.sessionId}
+                            </span>
+                            <ArrowUpRight size={12} />
+                          </button>
+                        </div>
+
+                        <div>
+                          <div style={{ fontSize: 13.5, fontWeight: 600 }}>{item.title}</div>
+                          <div
+                            style={{
+                              fontSize: 12.5,
+                              color: "var(--text-secondary)",
+                              marginTop: 2,
+                              lineHeight: 1.5,
+                            }}
+                          >
+                            {item.summary}
+                          </div>
+                        </div>
+
+                        {evidenceEntries.length > 0 && (
+                          <div
+                            data-testid="observatory-anomaly-evidence"
+                            style={{
+                              display: "flex",
+                              flexWrap: "wrap",
+                              gap: 6,
+                              padding: "8px 10px",
+                              borderRadius: "var(--radius-sm)",
+                              background: "var(--bg-subtle)",
+                              border: "1px solid var(--border-hairline)",
+                              fontSize: 11.5,
+                            }}
+                          >
+                            {evidenceEntries.map(([k, v]) => (
+                              <span key={k} className="ui-badge mono">
+                                {k}: {formatEvidenceValue(v)}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          {item.status === "open" && (
+                            <button
+                              type="button"
+                              className="ui-btn ui-btn-xs"
+                              disabled={isBusy}
+                              onClick={() => void handleAnomalyStatusChange(item.id, "acknowledged")}
+                            >
+                              确认
+                            </button>
+                          )}
+                          {(item.status === "open" || item.status === "acknowledged") && (
+                            <>
+                              <button
+                                type="button"
+                                className="ui-btn ui-btn-xs"
+                                disabled={isBusy}
+                                onClick={() => void handleAnomalyStatusChange(item.id, "resolved")}
+                              >
+                                <Check size={11} /> 解决
+                              </button>
+                              <button
+                                type="button"
+                                className="ui-btn ui-btn-ghost ui-btn-xs"
+                                disabled={isBusy}
+                                onClick={() => void handleAnomalyStatusChange(item.id, "dismissed")}
+                              >
+                                <X size={11} /> 忽略
+                              </button>
+                            </>
+                          )}
+                          {(item.status === "resolved" || item.status === "dismissed") && (
+                            <button
+                              type="button"
+                              className="ui-btn ui-btn-ghost ui-btn-xs"
+                              disabled={isBusy}
+                              onClick={() => void handleAnomalyStatusChange(item.id, "open")}
+                            >
+                              重新打开
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn-primary ui-btn-xs"
+                            data-testid="observatory-anomaly-distill-btn"
+                            disabled={isDistilling}
+                            onClick={() => void handleDistillAnomalyTrajectory(item)}
+                            title="从关联会话的报错-修复轨迹自动提炼 Skill 草案（需你审批后生效）"
+                          >
+                            <Wand2 size={11} />
+                            <span>
+                              {isDistilling ? "提炼中..." : "提炼防坑 Skill 草案 (Distill)"}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          )}
+
           {subTab === "cron" && (
             <section
               style={{
@@ -1926,6 +2486,23 @@ export function ObservatoryView({
                         >
                           <strong style={{ fontSize: 13.5 }}>{d.title}</strong>
                           <span className="ui-badge">{d.kind}</span>
+                          {d.sourceKind === "trajectory_distill" && (
+                            <span
+                              className="ui-badge ui-badge-accent"
+                              data-testid="obs-draft-source-trajectory-badge"
+                            >
+                              轨迹自动蒸馏
+                            </span>
+                          )}
+                          {d.anomalyId && (
+                            <span
+                              className="ui-badge mono"
+                              data-testid="obs-draft-linked-anomaly-badge"
+                              title={`关联 AgentOps 异常：${d.anomalyId}`}
+                            >
+                              异常 {d.anomalyId}
+                            </span>
+                          )}
                           {sourceBotLabel && (
                             <span className="ui-badge">
                               <Bot size={10} /> {sourceBotLabel}

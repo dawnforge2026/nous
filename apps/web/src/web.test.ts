@@ -1,6 +1,38 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+function readModuleBundle(srcRoot: string, relPaths: readonly string[]): string {
+  const chunks: string[] = [];
+  for (const rel of relPaths) {
+    const abs = join(srcRoot, rel);
+    const st = statSync(abs);
+    if (st.isFile()) {
+      chunks.push(readFileSync(abs, "utf8"));
+    } else if (st.isDirectory()) {
+      for (const entry of readdirSync(abs, { withFileTypes: true }).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      )) {
+        if (entry.isFile() && /\.(?:ts|tsx)$/.test(entry.name) && !entry.name.endsWith(".test.ts")) {
+          chunks.push(readFileSync(join(abs, entry.name), "utf8"));
+        }
+      }
+    }
+  }
+  return chunks.join("\n");
+}
+
+function readAppBundle(srcRoot: string): string {
+  return readModuleBundle(srcRoot, ["App.tsx", "lib/app-routing.ts", "hooks", "components/layout"]);
+}
+
+function readConversationStageBundle(srcRoot: string): string {
+  return readModuleBundle(srcRoot, ["components/ConversationStage.tsx", "components/conversation"]);
+}
+
+function readRightInspectorBundle(srcRoot: string): string {
+  return readModuleBundle(srcRoot, ["components/RightInspector.tsx", "components/inspector"]);
+}
 import { DiffFile } from "@git-diff-view/react";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -1636,9 +1668,9 @@ describe("@nous/web cockpit utilities", () => {
     expect(hardcodedKeychainViolations).toEqual([]);
     expect(hardcodedDragRegionViolations).toEqual([]);
 
-    // Verify App.tsx wires macDragRegionProps, credentialStoreName, setWindowThemeChrome, confirmAppQuit,
-    // PanelRight (collapsed rail inspector icon), WorkstreamListView, rollover folding, and plan badges
-    const appSrc = readFileSync(join(srcRoot, "App.tsx"), "utf8");
+    // Verify App.tsx (and extracted hooks/layout modules) wires macDragRegionProps, credentialStoreName,
+    // setWindowThemeChrome, confirmAppQuit, PanelRight, WorkstreamListView, rollover folding, and plan badges
+    const appSrc = readAppBundle(srcRoot);
     expect(appSrc).toContain("macDragRegionProps(isMacOverlay)");
     expect(appSrc).toContain("credentialStoreName()");
     expect(appSrc).toContain("setWindowThemeChrome(");
@@ -1847,16 +1879,17 @@ describe("@nous/web cockpit utilities", () => {
     }
     expect(legacyPromoteViolations).toEqual([]);
 
-    // 2. App.tsx seamless rollover, live step_usage, sidebar ↻N badge, and Observatory trace drill-down wiring
-    const appSrc = readFileSync(join(srcRoot, "App.tsx"), "utf8");
+    // 2. App.tsx (and extracted hooks/layout) seamless rollover, live step_usage, sidebar ↻N badge, and Observatory trace drill-down wiring
+    const appSrc = readAppBundle(srcRoot);
     expect(appSrc).toContain("key={activeLogicalLaneKey}");
     expect(appSrc).not.toContain("key={activeSession.id}");
     expect(appSrc).toContain("liveStepUsage={");
     expect(appSrc).toContain("liveRolloverEvent={liveRolloverEvent}");
-    expect(appSrc).toContain("onSeamlessSessionRollover={handleSeamlessSessionRollover}");
-    expect(appSrc).toContain("liveStepUsageBySession={liveStepUsageBySession}");
-    expect(appSrc).toContain("initialFocusBotId={inspectorFocusBotId}");
-    expect(appSrc).toContain("onClearInitialFocusBotId={handleClearInitialFocusBotId}");
+    expect(appSrc).toContain("onSeamlessSessionRollover={cockpit.handleSeamlessSessionRollover}");
+    expect(appSrc).toContain("onSeamlessSessionRollover={onSeamlessSessionRollover}");
+    expect(appSrc).toContain("liveStepUsageBySession={ws.liveStepUsageBySession}");
+    expect(appSrc).toContain("initialFocusBotId={nav.inspectorFocusBotId}");
+    expect(appSrc).toContain("onClearInitialFocusBotId={nav.handleClearInitialFocusBotId}");
     expect(appSrc).toContain("onOpenSessionWithTrace={");
     expect(appSrc).toContain('inner?.type === "step_usage"');
     expect(appSrc).toContain('kind === "session_rolled_over"');
@@ -1960,9 +1993,9 @@ describe("@nous/web cockpit utilities", () => {
       }),
     ).toBe(true);
 
-    // 5. App.tsx wires workstreamEventTick/lastEventWorkstreamId/reconnectTick to WorkstreamView & lastEventSessionId/reconnectTick to ConversationStage
+    // 5. App.tsx (+ CenterStage/hooks) wires workstreamEventTick/lastEventWorkstreamId/reconnectTick to WorkstreamView & lastEventSessionId/reconnectTick to ConversationStage
     const srcRoot = dirname(fileURLToPath(import.meta.url));
-    const appSrc = readFileSync(join(srcRoot, "App.tsx"), "utf8");
+    const appSrc = readAppBundle(srcRoot);
     expect(appSrc).toContain("workstreamEventTick={workstreamEventTick}");
     expect(appSrc).toContain("lastEventWorkstreamId={lastEventWorkstreamId}");
     expect(appSrc).toContain("reconnectTick={reconnectTick}");
@@ -2134,9 +2167,9 @@ describe("@nous/web cockpit utilities", () => {
 
   it("v0.7.2 FE-P1-2 / FE-P1-5 / FE-P1-6 / DESKTOP-P1-1 / P2: verifies Dialog workstream picker, quit ACK handshake, Hub URL boolean return, approval hljs highlighting, and RightInspector child-tab gating", () => {
     const srcRoot = dirname(fileURLToPath(import.meta.url));
-    const appSrc = readFileSync(join(srcRoot, "App.tsx"), "utf8");
-    const stageSrc = readFileSync(join(srcRoot, "components", "ConversationStage.tsx"), "utf8");
-    const inspectorSrc = readFileSync(join(srcRoot, "components", "RightInspector.tsx"), "utf8");
+    const appSrc = readAppBundle(srcRoot);
+    const stageSrc = readConversationStageBundle(srcRoot);
+    const inspectorSrc = readRightInspectorBundle(srcRoot);
 
     // 1. DESKTOP-P1-1: confirmQuitAck() called immediately on "quit-requested" BEFORE hasUnsavedDrafts / confirmAppQuit
     const quitBranchStart = appSrc.indexOf('action === "quit-requested"');
@@ -2161,8 +2194,10 @@ describe("@nous/web cockpit utilities", () => {
 
     // 3. FE-P1-5 #1: App.tsx uses filterActiveFoldedChains and cascades archive/delete across rollover chain allIds
     expect(appSrc).toContain("filterActiveFoldedChains(");
-    expect(appSrc).toContain("handleArchiveSession(sess, chain.allIds)");
-    expect(appSrc).toContain("handleDeleteSession(sess, chain.allIds)");
+    expect(appSrc).toContain("onArchive(sess, chain.allIds)");
+    expect(appSrc).toContain("onDelete(sess, chain.allIds)");
+    expect(appSrc).toContain("onArchiveSession={cockpit.handleArchiveSession}");
+    expect(appSrc).toContain("onDeleteSession={cockpit.handleDeleteSession}");
 
     // 4. FE-P1-2: ConversationStage uses controlled Radix Dialog + rAF from mobile overflow DropdownMenu (no Popover)
     expect(stageSrc).toContain("@radix-ui/react-dialog");
@@ -2256,12 +2291,13 @@ describe("@nous/web cockpit utilities", () => {
     });
     expect(dupAfterTurnReceipt).toEqual({ action: "consume_only" });
 
-    // 5. Verify App.tsx and ConversationStage.tsx wiring
+    // 5. Verify App.tsx (+ hooks/layout) and ConversationStage.tsx (+ conversation/) wiring
     const srcRoot = dirname(fileURLToPath(import.meta.url));
-    const appSrc = readFileSync(join(srcRoot, "App.tsx"), "utf8");
-    const stageSrc = readFileSync(join(srcRoot, "components", "ConversationStage.tsx"), "utf8");
+    const appSrc = readAppBundle(srcRoot);
+    const stageSrc = readConversationStageBundle(srcRoot);
     expect(appSrc).toContain("const handleConsumeLiveRollover = useCallback(");
-    expect(appSrc).toContain("onConsumeLiveRollover={handleConsumeLiveRollover}");
+    expect(appSrc).toContain("onConsumeLiveRollover={cockpit.handleConsumeLiveRollover}");
+    expect(appSrc).toContain("onConsumeLiveRollover={onConsumeLiveRollover}");
     expect(appSrc).toContain("retainLiveRolloverOnRouteChange(prevEv, route.kind, routeSessionId)");
     expect(appSrc).not.toContain("prevEv.fromSessionId === routeSessionId");
     expect(stageSrc).toContain("onConsumeLiveRollover?: () => void;");
@@ -2280,7 +2316,7 @@ describe("@nous/web cockpit utilities", () => {
 
     // Verify the buggy `isForwardRolloverInSameLane` heuristic has been completely removed
     const srcRoot = dirname(fileURLToPath(import.meta.url));
-    const stageSrc = readFileSync(join(srcRoot, "components", "ConversationStage.tsx"), "utf8");
+    const stageSrc = readConversationStageBundle(srcRoot);
     expect(stageSrc).not.toContain("isForwardRolloverInSameLane");
     expect(stageSrc).toContain("resolveSessionPropSyncAction(session.id, activeStreamSessionIdRef.current)");
   });
@@ -2330,9 +2366,9 @@ describe("@nous/web cockpit utilities", () => {
       shouldResetRefreshing: true,
     });
 
-    // 4. Verify RightInspector.tsx wires resolveTraceAbortRecovery in BOTH ac.signal.aborted and tab cleanup
+    // 4. Verify RightInspector.tsx (+ inspector/) wires resolveTraceAbortRecovery in BOTH ac.signal.aborted and tab cleanup
     const srcRoot = dirname(fileURLToPath(import.meta.url));
-    const inspectorSrc = readFileSync(join(srcRoot, "components", "RightInspector.tsx"), "utf8");
+    const inspectorSrc = readRightInspectorBundle(srcRoot);
     const recoveryCalls = inspectorSrc.match(/resolveTraceAbortRecovery\(/g) ?? [];
     expect(recoveryCalls.length).toBeGreaterThanOrEqual(2);
     expect(inspectorSrc).toContain("if (ac.signal.aborted)");
@@ -2341,8 +2377,8 @@ describe("@nous/web cockpit utilities", () => {
 
   it("v0.7.2 FE-R2-P1-2 / FE-R2-P1-4 / P2 Visual: responsive RightInspector maximized grids, unified Sankey total, stripped [OPTIONS:], legacy -- water-level, and compact topbar title", () => {
     const srcRoot = dirname(fileURLToPath(import.meta.url));
-    const stageSrc = readFileSync(join(srcRoot, "components", "ConversationStage.tsx"), "utf8");
-    const inspectorSrc = readFileSync(join(srcRoot, "components", "RightInspector.tsx"), "utf8");
+    const stageSrc = readConversationStageBundle(srcRoot);
+    const inspectorSrc = readRightInspectorBundle(srcRoot);
 
     // 1. FE-R2-P1-2: RightInspector maximized upper & lower grids use responsive wrapping (never fixed 2-col overlap at 1024x680)
     const responsiveGridMatches =
@@ -2741,17 +2777,18 @@ describe("@nous/web cockpit utilities", () => {
     expect(isSessionTurnActive("paused")).toBe(false);
     expect(isSessionTurnActive("closed")).toBe(false);
 
-    // 5. Static wiring checks on ConversationStage.tsx for Part A invariants
+    // 5. Static wiring checks on ConversationStage (+ conversation/) for Part A invariants
     const srcRoot = dirname(fileURLToPath(import.meta.url));
-    const stageSrc = readFileSync(join(srcRoot, "components", "ConversationStage.tsx"), "utf8");
+    const stageSrc = readConversationStageBundle(srcRoot);
     expect(stageSrc).toContain("isSessionTurnActive(session.status)");
     expect(stageSrc).toContain("mergeReloadedSessionEvents(");
     expect(stageSrc).toContain("buildRollbackResendPlan(");
     expect(stageSrc).toContain("executeRollbackAndResend(");
     expect(stageSrc).toContain("disabled={rollingBackTurn !== null || isRunning || sending}");
+    expect(stageSrc).toContain("onRollbackAndResend: actions.handleRollbackAndResend");
 
-    // Every JSX call site of handleRollbackAndResend MUST pass turn.userEvent?.artifacts
-    const callSiteMatches = [...stageSrc.matchAll(/void handleRollbackAndResend\([\s\S]*?\)/g)];
+    // Every JSX call site of onRollbackAndResend MUST pass turn.userEvent?.artifacts
+    const callSiteMatches = [...stageSrc.matchAll(/void onRollbackAndResend\([\s\S]*?\)/g)];
     expect(callSiteMatches).toHaveLength(4);
     for (const m of callSiteMatches) {
       expect(m[0]).toContain("turn.userEvent?.artifacts");
@@ -3160,9 +3197,9 @@ describe("@nous/web cockpit utilities", () => {
       false,
     );
 
-    // Static integration checks across App.tsx and BrowserTakeoverView.tsx
+    // Static integration checks across App.tsx (+ hooks/layout) and BrowserTakeoverView.tsx
     const srcRoot = dirname(fileURLToPath(import.meta.url));
-    const appSrc = readFileSync(join(srcRoot, "App.tsx"), "utf8");
+    const appSrc = readAppBundle(srcRoot);
     const browserSrc = readFileSync(join(srcRoot, "views", "BrowserTakeoverView.tsx"), "utf8");
 
     expect(appSrc).toContain("shouldBypassNativeMenuActionForBrowserTakeover(action, document.activeElement)");
@@ -3482,6 +3519,38 @@ describe("@nous/web cockpit utilities", () => {
     expect(doneIdleHtml).toContain('data-state="idle_complete"');
     expect(doneIdleHtml).toContain('data-complete="true"');
     expect(doneIdleHtml).toContain("已完成 3/3");
+  });
+
+  it("Wave 1C: enforces slim shell bounds on App / ConversationStage / RightInspector and wires P0-2 Diff inline review comments", () => {
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+
+    // 1. Slim shell line-count bounds prevent god-file regressions
+    const appShellLines = readFileSync(join(srcRoot, "App.tsx"), "utf8").split("\n").length;
+    const stageShellLines = readFileSync(join(srcRoot, "components", "ConversationStage.tsx"), "utf8").split("\n").length;
+    const inspectorShellLines = readFileSync(join(srcRoot, "components", "RightInspector.tsx"), "utf8").split("\n").length;
+    expect(appShellLines).toBeLessThan(700);
+    expect(stageShellLines).toBeLessThan(500);
+    expect(inspectorShellLines).toBeLessThan(500);
+
+    // 2. P0-2 DiffViewerPanel integrates DiffViewWithMultiSelect, buildExtendDataForFile, and safe confirm dialog
+    const diffPanelSrc = readFileSync(join(srcRoot, "components", "DiffViewerPanel.tsx"), "utf8");
+    expect(diffPanelSrc).toContain("DiffViewWithMultiSelect");
+    expect(diffPanelSrc).toContain("diffViewAddWidget={true}");
+    expect(diffPanelSrc).toContain("enableMultiSelect={true}");
+    expect(diffPanelSrc).toContain("buildExtendDataForFile(");
+    expect(diffPanelSrc).toContain("formatDiffReviewPrompt(");
+    expect(diffPanelSrc).toContain("clearDiffReviewComments(");
+    expect(diffPanelSrc).toContain("queueMicrotask(");
+    expect(diffPanelSrc).not.toMatch(/\bwindow\.(?:confirm|alert|prompt)\b/);
+
+    // 3. End-to-end dispatch wiring with 409 steer -> turns fallback & seamless rollover handling
+    const inspectorBundle = readRightInspectorBundle(srcRoot);
+    const appBundle = readAppBundle(srcRoot);
+    expect(inspectorBundle).toContain("onSendReviewComments");
+    expect(inspectorBundle).toContain("reviewSessionId={reviewSessionId}");
+    expect(appBundle).toContain("handleSendDiffReviewComments");
+    expect(appBundle).toContain("err instanceof HubApiError && err.status === 409");
+    expect(appBundle).toContain("handleSeamlessSessionRollover(");
   });
 });
 

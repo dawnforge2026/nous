@@ -1,0 +1,998 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
+import {
+  fetchSessionEvents,
+  fetchSessionRolloverChain,
+  type DurableEventRecord,
+  type LiveStepUsage,
+  type RolloverChainGeneration,
+  type RolloverChainResponse,
+  type SessionSummary,
+  type TokenQuadrant,
+} from "../../lib/api.js";
+import { buildConversationTimeline } from "../../lib/chat-stream.js";
+import {
+  computeContextWaterLevel,
+  formatRolloverBadge,
+} from "../../lib/rollover-chains.js";
+import {
+  isSessionTurnActive,
+  mergeReloadedSessionEvents,
+} from "../../lib/rollback-ux.js";
+import type { RolloverChainInfo } from "./ConversationHeader.js";
+import {
+  evaluateLiveRolloverEvent,
+  filterDelegationChildSessions,
+  formatShortHM,
+  resolveSessionPropSyncAction,
+  shouldReloadConversationEvents,
+  type InPlaceRolloverTransition,
+  type LiveRolloverEvent,
+  type LoadedPriorSegment,
+} from "./helpers.js";
+
+export interface UseConversationStreamParams {
+  hubUrl: string;
+  session: SessionSummary;
+  childSessions: SessionSummary[];
+  liveText: string;
+  liveThinking: string;
+  eventTick: number;
+  lastEventSessionId?: string | null;
+  reconnectTick?: number;
+  highlightTurnIndex?: number | null;
+  rolloverSegments?: SessionSummary[];
+  liveStepUsage?: LiveStepUsage | null;
+  liveRolloverEvent?: LiveRolloverEvent | null;
+  onConsumeLiveRollover?: () => void;
+  onSeamlessSessionRollover?: (
+    nextSessionId: string,
+    prevSessionId: string,
+    meta?: {
+      rolloverReason?: string | null;
+      continuityBrief?: string | null;
+      logicalLaneId?: string;
+    },
+  ) => void;
+  onClearHighlightTurn?: () => void;
+  onOpenSession?: (sessionId: string) => void;
+  onRefresh: () => void;
+  onCleanSessionResetRef: { current: () => void };
+}
+
+export function useConversationStream({
+  hubUrl,
+  session,
+  childSessions,
+  liveText,
+  liveThinking,
+  eventTick,
+  lastEventSessionId,
+  reconnectTick,
+  highlightTurnIndex = null,
+  rolloverSegments,
+  liveStepUsage = null,
+  liveRolloverEvent = null,
+  onConsumeLiveRollover,
+  onSeamlessSessionRollover,
+  onClearHighlightTurn,
+  onOpenSession,
+  onRefresh,
+  onCleanSessionResetRef,
+}: UseConversationStreamParams) {
+  // Seamless continuous rollover stream identity & multi-generation stitching (§4.2, §4.3)
+  const [activeStreamSessionId, setActiveStreamSessionId] = useState<string>(session.id);
+  const activeStreamSessionIdRef = useRef<string>(session.id);
+  const streamLaneIdRef = useRef<string>(session.logicalLaneId?.trim() || session.id);
+  const [rolloverChain, setRolloverChain] = useState<RolloverChainResponse | null>(null);
+  const rolloverChainRef = useRef<RolloverChainResponse | null>(null);
+  rolloverChainRef.current = rolloverChain;
+
+  const [loadedPriorSegments, setLoadedPriorSegments] = useState<LoadedPriorSegment[]>([]);
+  const loadedPriorSegmentsRef = useRef<LoadedPriorSegment[]>([]);
+  loadedPriorSegmentsRef.current = loadedPriorSegments;
+
+  const [inPlaceTransitions, setInPlaceTransitions] = useState<
+    Record<string, InPlaceRolloverTransition>
+  >({});
+  const [loadingPriorGen, setLoadingPriorGen] = useState(false);
+  const loadingPriorGenRef = useRef(false);
+  const autoPreloadedForSessionRef = useRef<string | null>(null);
+  const autoTopLoadCooldownAtRef = useRef<number>(0);
+  const lastProcessedLiveRolloverKeyRef = useRef<string>("");
+
+  const [events, setEvents] = useState<DurableEventRecord[]>([]);
+  const eventsRef = useRef<DurableEventRecord[]>(events);
+  eventsRef.current = events;
+  const [loadingEvents, setLoadingEvents] = useState(true);
+  const [hasMoreEvents, setHasMoreEvents] = useState(false);
+  const [loadingEarlierEvents, setLoadingEarlierEvents] = useState(false);
+  const loadedEarlierRef = useRef(false);
+  const prependAnchorRef = useRef<{
+    prevScrollHeight: number;
+    prevScrollTop: number;
+    stickToBottom?: boolean;
+  } | null>(null);
+
+  const [optimisticMsg, setOptimisticMsg] = useState<{ text: string; createdAt: number } | null>(null);
+  const [runningElapsedMs, setRunningElapsedMs] = useState<number>(0);
+  const [flashedTurn, setFlashedTurn] = useState<number | null>(null);
+
+  // Smart scroll controller state (fixes StickToBottom hijack on expand — P0-12)
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const userAtBottomRef = useRef(true);
+  const initialScrollDoneRef = useRef(false);
+  const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
+  const runningStartRef = useRef<number | null>(null);
+
+  const isRunning =
+    isSessionTurnActive(session.status) ||
+    (activeStreamSessionId !== session.id && Boolean(optimisticMsg || liveText || liveThinking));
+
+  // Rollover segment awareness for predecessor dropdown & read-only banner (PR-A-P0-3)
+  const rolloverChainInfo: RolloverChainInfo = useMemo(() => {
+    const segments = rolloverSegments && rolloverSegments.length > 1 ? rolloverSegments : [];
+    const currentIdx = segments.findIndex((s) => s.id === activeStreamSessionId);
+    const latestSegment = segments.length > 0 ? segments[segments.length - 1]! : null;
+    const latestFromChain = rolloverChain?.latestSessionId ?? null;
+    const isViewingOlderSegment = Boolean(
+      (latestFromChain && latestFromChain !== activeStreamSessionId) ||
+        (latestSegment && latestSegment.id !== activeStreamSessionId && !latestFromChain) ||
+        (activeStreamSessionId === session.id && Boolean(session.rolledOverTo)),
+    );
+    const targetLatestSessionId =
+      latestFromChain && latestFromChain !== activeStreamSessionId
+        ? latestFromChain
+        : latestSegment && latestSegment.id !== activeStreamSessionId
+          ? latestSegment.id
+          : activeStreamSessionId === session.id
+            ? session.rolledOverTo ?? null
+            : null;
+    return {
+      segments,
+      currentIdx,
+      latestSegment,
+      isViewingOlderSegment,
+      targetLatestSessionId,
+    };
+  }, [rolloverSegments, rolloverChain?.latestSessionId, activeStreamSessionId, session.id, session.rolledOverTo]);
+
+  // Seamless in-place rollover handoff (freezes old generation into stitched history, inserts live divider,
+  // switches active stream target WITHOUT wiping onscreen messages or flashing blank — PR-A-P0-3 / §4.3)
+  const performSeamlessRolloverHandoff = useCallback(
+    (params: {
+      fromSessionId: string;
+      toSessionId: string;
+      rolloverReason?: string | null;
+      continuityBrief?: string | null;
+      logicalLaneId?: string;
+      generationIndex?: number;
+      timestamp?: number;
+      notifyParent: boolean;
+    }) => {
+      const { fromSessionId, toSessionId } = params;
+      if (!toSessionId || fromSessionId === toSessionId) return;
+      if (activeStreamSessionIdRef.current !== fromSessionId) return;
+
+      const ts = params.timestamp ?? Date.now();
+      const currentEventsSnapshot = eventsRef.current;
+      const prevChain = rolloverChainRef.current;
+      const existingFromGen = prevChain?.generations.find((g) => g.sessionId === fromSessionId);
+      const prevGenIndex =
+        existingFromGen?.generationIndex ??
+        (loadedPriorSegmentsRef.current.length > 0
+          ? loadedPriorSegmentsRef.current[loadedPriorSegmentsRef.current.length - 1]!.generationIndex + 1
+          : 1);
+      const nextGenIndex =
+        typeof params.generationIndex === "number" && params.generationIndex > prevGenIndex
+          ? params.generationIndex
+          : prevGenIndex + 1;
+
+      const uncachedFallback = Math.max(0, session.totalInputTokens - session.totalCachedTokens);
+      const frozenTokens: TokenQuadrant = existingFromGen?.tokens ?? {
+        grossInput: session.totalInputTokens,
+        cachedInput: session.totalCachedTokens,
+        uncachedInput: uncachedFallback,
+        output: session.totalOutputTokens,
+        weightedCostUnits: Math.round(
+          uncachedFallback * 1.0 + session.totalCachedTokens * 0.1 + session.totalOutputTokens * 4.0,
+        ),
+      };
+
+      const frozenGen: RolloverChainGeneration = existingFromGen
+        ? {
+            ...existingFromGen,
+            status: "closed",
+            rolledOverTo: toSessionId,
+            rolloverReason: params.rolloverReason ?? existingFromGen.rolloverReason,
+            continuityBrief: params.continuityBrief ?? existingFromGen.continuityBrief,
+            closedAt: ts,
+          }
+        : {
+            generationIndex: prevGenIndex,
+            sessionId: fromSessionId,
+            botId: session.botId,
+            nodeId: session.nodeId,
+            edgeKind: prevGenIndex === 1 ? "root" : "rollover",
+            title: session.title ?? null,
+            status: "closed",
+            provider: session.provider,
+            model: session.model,
+            turnCount: session.turnCount,
+            stepCount: session.stepCount ?? 0,
+            tokens: frozenTokens,
+            peakContextTokens: session.peakContextTokens ?? session.lastTurnContextTokens ?? 0,
+            contextWindowTokens: session.contextWindowTokens ?? 200_000,
+            rolledOverTo: toSessionId,
+            rolloverReason: params.rolloverReason ?? null,
+            continuityBrief: params.continuityBrief ?? null,
+            createdAt: session.createdAt,
+            updatedAt: ts,
+            closedAt: ts,
+          };
+
+      setLoadedPriorSegments((prev) => {
+        if (prev.some((seg) => seg.sessionId === fromSessionId)) {
+          return prev.map((seg) =>
+            seg.sessionId === fromSessionId
+              ? {
+                  ...seg,
+                  events: currentEventsSnapshot.length > 0 ? currentEventsSnapshot : seg.events,
+                  generation: frozenGen,
+                }
+              : seg,
+          );
+        }
+        return [
+          ...prev,
+          {
+            sessionId: fromSessionId,
+            generationIndex: prevGenIndex,
+            events: currentEventsSnapshot,
+            generation: frozenGen,
+          },
+        ].sort((a, b) => a.generationIndex - b.generationIndex);
+      });
+
+      const transitionKey = `${fromSessionId}->${toSessionId}`;
+      setInPlaceTransitions((prev) => ({
+        ...prev,
+        [transitionKey]: {
+          fromSessionId,
+          toSessionId,
+          toGenerationIndex: nextGenIndex,
+          rolloverReason: params.rolloverReason ?? null,
+          continuityBrief: params.continuityBrief ?? null,
+          timestamp: ts,
+          isJustNow: true,
+          priorMetrics: {
+            turnCount: frozenGen.turnCount,
+            stepCount: frozenGen.stepCount,
+            tokens: frozenGen.tokens,
+          },
+        },
+      }));
+
+      const resolvedLaneId =
+        params.logicalLaneId?.trim() ||
+        prevChain?.logicalLaneId ||
+        session.logicalLaneId?.trim() ||
+        streamLaneIdRef.current ||
+        fromSessionId;
+      streamLaneIdRef.current = resolvedLaneId;
+
+      const nextGenStub: RolloverChainGeneration = {
+        generationIndex: nextGenIndex,
+        sessionId: toSessionId,
+        botId: session.botId,
+        nodeId: session.nodeId,
+        edgeKind: "rollover",
+        title: session.title ?? null,
+        status: "running",
+        provider: session.provider,
+        model: session.model,
+        turnCount: 0,
+        stepCount: 0,
+        tokens: { grossInput: 0, cachedInput: 0, uncachedInput: 0, output: 0, weightedCostUnits: 0 },
+        peakContextTokens: 0,
+        contextWindowTokens: session.contextWindowTokens ?? 200_000,
+        rolledOverTo: null,
+        rolloverReason: null,
+        continuityBrief: params.continuityBrief ?? null,
+        createdAt: ts,
+        updatedAt: ts,
+        closedAt: null,
+      };
+
+      setRolloverChain((prev) => {
+        const baseGens = prev?.generations ? [...prev.generations] : [frozenGen];
+        const updatedGens = baseGens.map((g) => (g.sessionId === fromSessionId ? frozenGen : g));
+        if (!updatedGens.some((g) => g.sessionId === toSessionId)) {
+          updatedGens.push(nextGenStub);
+        }
+        return {
+          logicalLaneId: resolvedLaneId,
+          currentSessionId: toSessionId,
+          latestSessionId: toSessionId,
+          rolloverCount: Math.max(0, updatedGens.length - 1),
+          generations: updatedGens,
+        };
+      });
+
+      // Switch active stream target in-place WITHOUT wiping onscreen prior history or showing blank skeleton
+      activeStreamSessionIdRef.current = toSessionId;
+      autoPreloadedForSessionRef.current = toSessionId;
+      loadedEarlierRef.current = false;
+      setHasMoreEvents(false);
+      setLoadingEvents(false);
+      setActiveStreamSessionId(toSessionId);
+      setEvents([]);
+      userAtBottomRef.current = true;
+
+      if (params.notifyParent) {
+        if (onSeamlessSessionRollover) {
+          onSeamlessSessionRollover(toSessionId, fromSessionId, {
+            rolloverReason: params.rolloverReason ?? null,
+            continuityBrief: params.continuityBrief ?? null,
+            logicalLaneId: resolvedLaneId,
+          });
+        } else {
+          onOpenSession?.(toSessionId);
+        }
+      }
+      onRefresh();
+    },
+    [session, onSeamlessSessionRollover, onOpenSession, onRefresh],
+  );
+
+  // Sync `session.id` prop changes:
+  // - Same as `activeStreamSessionId` (post in-place rollover parent catch-up): preserve stitched history!
+  // - Any other `session.id` change (manual navigation, predecessor inspection, or「回到最新段」jumping Gen#1 -> Gen#3):
+  //   always perform a clean reset and load the true `rolloverChain` (FE-R2-P1-1).
+  useEffect(() => {
+    const incomingLane = session.logicalLaneId?.trim();
+    if (
+      resolveSessionPropSyncAction(session.id, activeStreamSessionIdRef.current) ===
+      "preserve_stitched"
+    ) {
+      if (incomingLane) {
+        streamLaneIdRef.current = incomingLane;
+      }
+      return;
+    }
+
+    activeStreamSessionIdRef.current = session.id;
+    streamLaneIdRef.current = incomingLane || session.id;
+    setActiveStreamSessionId(session.id);
+    setRolloverChain(null);
+    setLoadedPriorSegments([]);
+    setInPlaceTransitions({});
+    setLoadingPriorGen(false);
+    loadingPriorGenRef.current = false;
+    autoPreloadedForSessionRef.current = null;
+    lastProcessedLiveRolloverKeyRef.current = "";
+
+    initialScrollDoneRef.current = false;
+    userAtBottomRef.current = true;
+    loadedEarlierRef.current = false;
+    prependAnchorRef.current = null;
+    setLoadingEvents(true);
+    setHasMoreEvents(false);
+    setLoadingEarlierEvents(false);
+    setEvents([]);
+    setOptimisticMsg(null);
+    onCleanSessionResetRef.current();
+    setShowScrollBottomBtn(false);
+  }, [session.id, session.logicalLaneId, onCleanSessionResetRef]);
+
+  // React to live `/ws/ui` `session_rolled_over` events (e.g. IM bridge triggered background rollover)
+  useEffect(() => {
+    const decision = evaluateLiveRolloverEvent({
+      event: liveRolloverEvent,
+      activeStreamSessionId: activeStreamSessionIdRef.current,
+      lastProcessedKey: lastProcessedLiveRolloverKeyRef.current,
+    });
+    if (decision.action === "ignore") return;
+    if (decision.action === "consume_only") {
+      onConsumeLiveRollover?.();
+      return;
+    }
+    if (!liveRolloverEvent) return;
+    lastProcessedLiveRolloverKeyRef.current = decision.key;
+    onConsumeLiveRollover?.();
+    performSeamlessRolloverHandoff({
+      fromSessionId: liveRolloverEvent.fromSessionId,
+      toSessionId: liveRolloverEvent.toSessionId,
+      logicalLaneId: liveRolloverEvent.logicalLaneId,
+      generationIndex: liveRolloverEvent.generationIndex,
+      rolloverReason: liveRolloverEvent.rolloverReason ?? null,
+      continuityBrief: liveRolloverEvent.continuityBrief ?? null,
+      timestamp: liveRolloverEvent.timestamp ?? Date.now(),
+      notifyParent: true,
+    });
+  }, [liveRolloverEvent, onConsumeLiveRollover, performSeamlessRolloverHandoff]);
+
+  // Fetch full rollover chain `[Gen#1 .. Gen#N]` for the active stream session (§4.2)
+  useEffect(() => {
+    const controller = new AbortController();
+    const targetId = activeStreamSessionId;
+    void fetchSessionRolloverChain(hubUrl, targetId, { signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted || activeStreamSessionIdRef.current !== targetId) return;
+        setRolloverChain(res);
+        if (res.logicalLaneId) {
+          streamLaneIdRef.current = res.logicalLaneId;
+        }
+        if (res.generations.length > 0) {
+          const genById = new Map(res.generations.map((g) => [g.sessionId, g]));
+          setLoadedPriorSegments((prev) =>
+            prev.length === 0
+              ? prev
+              : prev.map((seg) => {
+                  const fresh = genById.get(seg.sessionId);
+                  return fresh ? { ...seg, generationIndex: fresh.generationIndex, generation: fresh } : seg;
+                }),
+          );
+        }
+      })
+      .catch(() => {
+        // Older Hub or transient network error — degrade cleanly without breaking chat stream
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [hubUrl, activeStreamSessionId, rolloverSegments?.length]);
+
+  const currentChainGenIdx = useMemo(() => {
+    if (!rolloverChain) return -1;
+    return rolloverChain.generations.findIndex((g) => g.sessionId === activeStreamSessionId);
+  }, [rolloverChain, activeStreamSessionId]);
+
+  const currentChainGen =
+    rolloverChain && currentChainGenIdx >= 0
+      ? (rolloverChain.generations[currentChainGenIdx] ?? null)
+      : null;
+
+  const priorChainGenerations = useMemo(() => {
+    if (!rolloverChain || currentChainGenIdx <= 0) return [];
+    return rolloverChain.generations.slice(0, currentChainGenIdx);
+  }, [rolloverChain, currentChainGenIdx]);
+
+  const unloadedPriorGenerations = useMemo(() => {
+    if (priorChainGenerations.length === 0) return [];
+    const loadedIds = new Set(loadedPriorSegments.map((s) => s.sessionId));
+    return priorChainGenerations.filter((g) => !loadedIds.has(g.sessionId));
+  }, [priorChainGenerations, loadedPriorSegments]);
+
+  // Scoped durable events reload for active stream session (FE-P1-1)
+  const eventsFetchAbortRef = useRef<AbortController | null>(null);
+  const lastFetchedTargetRef = useRef<{ hubUrl: string; sessionId: string } | null>(null);
+  const lastSeenEventTickRef = useRef<number>(eventTick);
+  const lastSeenReconnectTickRef = useRef<number | undefined>(reconnectTick);
+
+  useEffect(() => {
+    return () => {
+      eventsFetchAbortRef.current?.abort();
+      eventsFetchAbortRef.current = null;
+      lastFetchedTargetRef.current = null;
+    };
+  }, [hubUrl, activeStreamSessionId]);
+
+  useEffect(() => {
+    const prevTarget = lastFetchedTargetRef.current;
+    const targetChanged =
+      !prevTarget ||
+      prevTarget.hubUrl !== hubUrl ||
+      prevTarget.sessionId !== activeStreamSessionId;
+    const eventTickChanged = lastSeenEventTickRef.current !== eventTick;
+    const reconnectTickChanged =
+      reconnectTick !== undefined && lastSeenReconnectTickRef.current !== reconnectTick;
+
+    lastSeenEventTickRef.current = eventTick;
+    lastSeenReconnectTickRef.current = reconnectTick;
+
+    if (
+      !shouldReloadConversationEvents({
+        targetChanged,
+        eventTickChanged,
+        reconnectTickChanged,
+        activeStreamSessionId,
+        lastEventSessionId,
+      })
+    ) {
+      return;
+    }
+
+    lastFetchedTargetRef.current = { hubUrl, sessionId: activeStreamSessionId };
+    eventsFetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    eventsFetchAbortRef.current = controller;
+    const targetId = activeStreamSessionId;
+    void fetchSessionEvents(hubUrl, targetId, { tail: 300, signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted || activeStreamSessionIdRef.current !== targetId) return;
+        if (eventsFetchAbortRef.current === controller) {
+          eventsFetchAbortRef.current = null;
+        }
+        const incoming = res.events ?? [];
+        const preMerge = mergeReloadedSessionEvents(
+          eventsRef.current,
+          incoming,
+          loadedEarlierRef.current,
+        );
+        if (preMerge.resetLoadedEarlier) {
+          loadedEarlierRef.current = false;
+        }
+        setEvents((prev) => {
+          const merged = mergeReloadedSessionEvents(prev, incoming, loadedEarlierRef.current);
+          if (merged.resetLoadedEarlier) {
+            loadedEarlierRef.current = false;
+          }
+          return merged.events;
+        });
+        if (!loadedEarlierRef.current || preMerge.resetLoadedEarlier) {
+          setHasMoreEvents(Boolean(res.hasMore));
+        }
+        setLoadingEvents(false);
+        setOptimisticMsg((curr) => {
+          if (!curr) return null;
+          const matched = incoming.some(
+            (e) => e.kind === "user_msg" && String(e.payload.text ?? "").trim() === curr.text.trim(),
+          );
+          return matched ? null : curr;
+        });
+      })
+      .catch(() => {
+        if (eventsFetchAbortRef.current === controller) {
+          eventsFetchAbortRef.current = null;
+        }
+        if (!controller.signal.aborted && activeStreamSessionIdRef.current === targetId) {
+          setLoadingEvents(false);
+        }
+      });
+  }, [hubUrl, activeStreamSessionId, eventTick, lastEventSessionId, reconnectTick]);
+
+  // Upward lazy-loading of the next contiguous prior generation (Gen#K) with exact scroll preservation (§4.2 #1)
+  const handleLoadPriorGeneration = useCallback(
+    async (opts?: { silentAuto?: boolean; tail?: number }) => {
+      if (loadingPriorGenRef.current) return;
+      const chain = rolloverChainRef.current;
+      if (!chain) return;
+      const curIdx = chain.generations.findIndex((g) => g.sessionId === activeStreamSessionIdRef.current);
+      if (curIdx <= 0) return;
+      const loadedIds = new Set(loadedPriorSegmentsRef.current.map((s) => s.sessionId));
+      const remaining = chain.generations.slice(0, curIdx).filter((g) => !loadedIds.has(g.sessionId));
+      const targetGen = remaining[remaining.length - 1];
+      if (!targetGen) return;
+
+      const streamSessionSnapshot = activeStreamSessionIdRef.current;
+      loadingPriorGenRef.current = true;
+      setLoadingPriorGen(true);
+      try {
+        const res = await fetchSessionEvents(hubUrl, targetGen.sessionId, {
+          tail: opts?.tail ?? 300,
+        });
+        if (activeStreamSessionIdRef.current !== streamSessionSnapshot) return;
+        const container = scrollContainerRef.current;
+        if (container) {
+          prependAnchorRef.current = {
+            prevScrollHeight: container.scrollHeight,
+            prevScrollTop: container.scrollTop,
+            stickToBottom: Boolean(opts?.silentAuto && userAtBottomRef.current),
+          };
+        }
+        setLoadedPriorSegments((prev) => {
+          if (prev.some((seg) => seg.sessionId === targetGen.sessionId)) return prev;
+          return [
+            ...prev,
+            {
+              sessionId: targetGen.sessionId,
+              generationIndex: targetGen.generationIndex,
+              events: res.events ?? [],
+              generation: targetGen,
+            },
+          ].sort((a, b) => a.generationIndex - b.generationIndex);
+        });
+      } catch (err) {
+        prependAnchorRef.current = null;
+        if (!opts?.silentAuto) {
+          toast.error(err instanceof Error ? err.message : "加载更早的历史章节失败");
+        }
+      } finally {
+        loadingPriorGenRef.current = false;
+        setLoadingPriorGen(false);
+      }
+    },
+    [hubUrl],
+  );
+
+  // Auto-preload the immediately adjacent prior generation's tail once when opening a rolled-over session (§4.2 #1)
+  useEffect(() => {
+    if (
+      loadingEvents ||
+      rolloverChainInfo.isViewingOlderSegment ||
+      unloadedPriorGenerations.length === 0 ||
+      loadedPriorSegments.length > 0 ||
+      autoPreloadedForSessionRef.current === activeStreamSessionId
+    ) {
+      return;
+    }
+    autoPreloadedForSessionRef.current = activeStreamSessionId;
+    void handleLoadPriorGeneration({ silentAuto: true, tail: 150 });
+  }, [
+    loadingEvents,
+    rolloverChainInfo.isViewingOlderSegment,
+    unloadedPriorGenerations.length,
+    loadedPriorSegments.length,
+    activeStreamSessionId,
+    handleLoadPriorGeneration,
+  ]);
+
+  // Upward pagination handler preserving scroll position when prepending earlier messages (PR-B-3 #7)
+  const handleLoadEarlierEvents = useCallback(async () => {
+    if (loadingEarlierEvents || !hasMoreEvents || events.length === 0) return;
+    const earliestSeq = events[0]!.seq;
+    const container = scrollContainerRef.current;
+    setLoadingEarlierEvents(true);
+    try {
+      const res = await fetchSessionEvents(hubUrl, activeStreamSessionIdRef.current, {
+        beforeSeq: earliestSeq,
+        tail: 200,
+      });
+      const older = res.events ?? [];
+      if (container) {
+        prependAnchorRef.current = {
+          prevScrollHeight: container.scrollHeight,
+          prevScrollTop: container.scrollTop,
+        };
+      }
+      loadedEarlierRef.current = true;
+      setEvents((prev) => {
+        if (older.length === 0) return prev;
+        const bySeq = new Map<number, DurableEventRecord>();
+        for (const e of older) bySeq.set(e.seq, e);
+        for (const e of prev) bySeq.set(e.seq, e);
+        return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+      });
+      setHasMoreEvents(Boolean(res.hasMore) && older.length > 0);
+    } catch (err) {
+      prependAnchorRef.current = null;
+      toast.error(err instanceof Error ? err.message : "加载更早消息失败");
+    } finally {
+      setLoadingEarlierEvents(false);
+    }
+  }, [events, hasMoreEvents, hubUrl, loadingEarlierEvents]);
+
+  // Restore scroll offset immediately after older events or prior chapters are prepended so reading never jumps
+  useLayoutEffect(() => {
+    const anchor = prependAnchorRef.current;
+    const container = scrollContainerRef.current;
+    if (!anchor || !container) return;
+    prependAnchorRef.current = null;
+    if (anchor.stickToBottom) {
+      container.scrollTop = container.scrollHeight;
+      return;
+    }
+    const delta = container.scrollHeight - anchor.prevScrollHeight;
+    if (delta > 0) {
+      container.scrollTop = anchor.prevScrollTop + delta;
+    }
+  }, [events, loadedPriorSegments]);
+
+  // Context window single-step water-level calculation (§4.2 #3, P2 #1)
+  const contextWaterLevel = useMemo(() => {
+    const hasLiveStep = Boolean(
+      liveStepUsage && (!liveStepUsage.sessionId || liveStepUsage.sessionId === activeStreamSessionId),
+    );
+    const liveMatches = hasLiveStep ? liveStepUsage!.currentContextTokens : undefined;
+    const isSameSession = activeStreamSessionId === session.id;
+    const peak =
+      liveMatches ??
+      (isSameSession
+        ? (session.peakContextTokens ?? session.lastTurnContextTokens ?? currentChainGen?.peakContextTokens ?? 0)
+        : (currentChainGen?.peakContextTokens ?? 0));
+    const windowTokens =
+      session.contextWindowTokens ?? currentChainGen?.contextWindowTokens ?? 200_000;
+    const totalInputTokens = hasLiveStep
+      ? 0
+      : isSameSession
+        ? (session.totalInputTokens ?? currentChainGen?.tokens.grossInput ?? 0)
+        : (currentChainGen?.tokens.grossInput ?? 0);
+    const lastTurnInputTokens = hasLiveStep
+      ? 0
+      : isSameSession
+        ? (session.lastTurnInputTokens ?? 0)
+        : 0;
+    return computeContextWaterLevel(peak, windowTokens, {
+      totalInputTokens,
+      lastTurnInputTokens,
+    });
+  }, [
+    liveStepUsage,
+    activeStreamSessionId,
+    session.id,
+    session.peakContextTokens,
+    session.lastTurnContextTokens,
+    session.lastTurnInputTokens,
+    session.totalInputTokens,
+    session.contextWindowTokens,
+    currentChainGen?.peakContextTokens,
+    currentChainGen?.contextWindowTokens,
+    currentChainGen?.tokens.grossInput,
+  ]);
+
+  // Single live running stopwatch rendered strictly in the active Assistant Message Shell header (PR-B-3 #1)
+  useEffect(() => {
+    if (!isRunning) {
+      runningStartRef.current = null;
+      setRunningElapsedMs(0);
+      return;
+    }
+    if (runningStartRef.current === null) {
+      runningStartRef.current = Date.now();
+    }
+    const timer = window.setInterval(() => {
+      if (runningStartRef.current !== null) {
+        setRunningElapsedMs(Date.now() - runningStartRef.current);
+      }
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [isRunning]);
+
+  // Exclude any session belonging to the SAME rollover chain from inline「跨机委派」cards (FE-P1-5)
+  const delegationChildSessions = useMemo(
+    () =>
+      filterDelegationChildSessions(childSessions, {
+        session,
+        activeStreamSessionId,
+        rolloverSegments,
+        chainGenerationIds: rolloverChain?.generations.map((g) => g.sessionId),
+      }),
+    [childSessions, session, activeStreamSessionId, rolloverSegments, rolloverChain],
+  );
+
+  const turns = useMemo(
+    () => buildConversationTimeline(events, delegationChildSessions),
+    [events, delegationChildSessions],
+  );
+
+  const eventsByTurn = useMemo(() => {
+    const map = new Map<number, DurableEventRecord[]>();
+    for (const evt of events) {
+      const list = map.get(evt.turnIndex);
+      if (list) list.push(evt);
+      else map.set(evt.turnIndex, [evt]);
+    }
+    return map;
+  }, [events]);
+
+  // Pre-build structured timelines for stitched prior generations
+  const priorSegmentTimelines = useMemo(() => {
+    return loadedPriorSegments.map((seg) => {
+      const segTurns = buildConversationTimeline(seg.events, delegationChildSessions);
+      const segEventsByTurn = new Map<number, DurableEventRecord[]>();
+      for (const evt of seg.events) {
+        const list = segEventsByTurn.get(evt.turnIndex);
+        if (list) list.push(evt);
+        else segEventsByTurn.set(evt.turnIndex, [evt]);
+      }
+      return { seg, turns: segTurns, eventsByTurn: segEventsByTurn };
+    });
+  }, [loadedPriorSegments, delegationChildSessions]);
+
+  const hasLiveStream = Boolean(liveThinking || liveText || isRunning);
+  const lastTurn = turns.length > 0 ? turns[turns.length - 1]! : null;
+  const liveAttachesToLastTurn = Boolean(
+    hasLiveStream &&
+      !optimisticMsg &&
+      lastTurn &&
+      !lastTurn.assistantFinal &&
+      !lastTurn.error &&
+      !lastTurn.cancelled,
+  );
+  const latestFinalTurnIndex = useMemo(() => {
+    for (let i = turns.length - 1; i >= 0; i--) {
+      if (turns[i]!.assistantFinal) return turns[i]!.turnIndex;
+    }
+    return null;
+  }, [turns]);
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior });
+    userAtBottomRef.current = true;
+    setShowScrollBottomBtn(false);
+  }, []);
+
+  const handleContainerScroll = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const atBottom = distanceFromBottom < 72;
+    userAtBottomRef.current = atBottom;
+    const canScroll = el.scrollHeight > el.clientHeight + 80;
+    setShowScrollBottomBtn(!atBottom && canScroll);
+
+    // Auto-trigger loading next prior generation when user scrolls near the top (§4.2 #1)
+    if (
+      initialScrollDoneRef.current &&
+      canScroll &&
+      el.scrollTop <= 72 &&
+      !hasMoreEvents &&
+      !loadingEarlierEvents &&
+      !loadingPriorGenRef.current &&
+      unloadedPriorGenerations.length > 0
+    ) {
+      const now = Date.now();
+      if (now - autoTopLoadCooldownAtRef.current >= 650) {
+        autoTopLoadCooldownAtRef.current = now;
+        void handleLoadPriorGeneration();
+      }
+    }
+  }, [hasMoreEvents, loadingEarlierEvents, unloadedPriorGenerations.length, handleLoadPriorGeneration]);
+
+  // Initial scroll placement once events load: smoothly anchor completed long sessions to latest conclusion at bottom (PR-B-3 #2)
+  useEffect(() => {
+    if (loadingEvents || initialScrollDoneRef.current) return;
+    initialScrollDoneRef.current = true;
+    const el = scrollContainerRef.current;
+    if (!el) return;
+
+    if (highlightTurnIndex !== null && highlightTurnIndex !== undefined) {
+      return; // handled by highlight effect below
+    }
+
+    if (turns.length === 0 && loadedPriorSegments.length === 0) {
+      el.scrollTop = 0;
+      userAtBottomRef.current = true;
+      setShowScrollBottomBtn(false);
+      return;
+    }
+
+    const hasConclusionOrMultiple =
+      isRunning ||
+      turns.length > 1 ||
+      loadedPriorSegments.length > 0 ||
+      turns.some((t) => Boolean(t.assistantFinal || t.error));
+
+    window.requestAnimationFrame(() => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      const overflows = container.scrollHeight > container.clientHeight + 60;
+      if (hasConclusionOrMultiple && overflows) {
+        container.scrollTo({ top: container.scrollHeight, behavior: "smooth" });
+      } else if (hasConclusionOrMultiple) {
+        container.scrollTop = container.scrollHeight;
+      } else {
+        container.scrollTop = 0;
+      }
+      userAtBottomRef.current = true;
+      setShowScrollBottomBtn(false);
+    });
+  }, [loadingEvents, isRunning, turns, loadedPriorSegments.length, highlightTurnIndex]);
+
+  // Jump & highlight target turn when navigated from CommandPalette search (P1-14)
+  useEffect(() => {
+    if (loadingEvents || highlightTurnIndex === null || highlightTurnIndex === undefined) return;
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const target = el.querySelector<HTMLElement>(`[data-turn-index="${highlightTurnIndex}"]`);
+    if (target) {
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      setFlashedTurn(highlightTurnIndex);
+      const timer = window.setTimeout(() => {
+        setFlashedTurn(null);
+        onClearHighlightTurn?.();
+      }, 2400);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [loadingEvents, highlightTurnIndex, turns.length, onClearHighlightTurn]);
+
+  // ONLY auto-follow scroll during ACTIVE streaming or new optimistic turn — NEVER when expanding history (P0-12)
+  useEffect(() => {
+    if (!isRunning && !liveText && !liveThinking && !optimisticMsg) return;
+    if (!userAtBottomRef.current) return;
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [isRunning, liveText, liveThinking, optimisticMsg, turns.length]);
+
+  const effectiveRolloverCount = Math.max(
+    rolloverChain?.rolloverCount ?? 0,
+    rolloverChainInfo.segments.length > 1 ? rolloverChainInfo.segments.length - 1 : 0,
+  );
+  const rolloverBadgeLabel = formatRolloverBadge(effectiveRolloverCount);
+
+  const unloadedPriorAnchorLabel = useMemo(() => {
+    if (unloadedPriorGenerations.length === 0) return "";
+    const first = unloadedPriorGenerations[0]!;
+    const last = unloadedPriorGenerations[unloadedPriorGenerations.length - 1]!;
+    const startClock = formatShortHM(first.createdAt);
+    const endClock = formatShortHM(last.closedAt ?? last.updatedAt);
+    const timeRange =
+      startClock && endClock && startClock !== endClock
+        ? `${startClock}–${endClock}`
+        : startClock || endClock;
+    const genRange =
+      unloadedPriorGenerations.length === 1
+        ? `Gen#${first.generationIndex}`
+        : `Gen#${first.generationIndex} ~ Gen#${last.generationIndex}`;
+    return timeRange
+      ? `↑ 展开加载更早的历史章节（${genRange} · ${timeRange}）`
+      : `↑ 展开加载更早的历史章节（${genRange}）`;
+  }, [unloadedPriorGenerations]);
+
+  const resolveRolloverDividerMeta = useCallback(
+    (
+      fromGen: RolloverChainGeneration,
+      toSessionId: string,
+      toGenIndex: number,
+      toGen?: RolloverChainGeneration | null,
+    ) => {
+      const key = `${fromGen.sessionId}->${toSessionId}`;
+      const liveTrans = inPlaceTransitions[key];
+      return {
+        fromSessionId: fromGen.sessionId,
+        toSessionId,
+        toGenerationIndex: liveTrans?.toGenerationIndex ?? toGen?.generationIndex ?? toGenIndex,
+        timestamp: liveTrans?.timestamp ?? fromGen.closedAt ?? toGen?.createdAt ?? fromGen.updatedAt,
+        isJustNow: Boolean(liveTrans?.isJustNow),
+        rolloverReason: liveTrans?.rolloverReason ?? fromGen.rolloverReason ?? toGen?.rolloverReason ?? null,
+        continuityBrief:
+          liveTrans?.continuityBrief ?? fromGen.continuityBrief ?? toGen?.continuityBrief ?? null,
+        priorMetrics: liveTrans?.priorMetrics ?? {
+          turnCount: fromGen.turnCount,
+          stepCount: fromGen.stepCount,
+          tokens: fromGen.tokens,
+        },
+      };
+    },
+    [inPlaceTransitions],
+  );
+
+  return {
+    activeStreamSessionId,
+    activeStreamSessionIdRef,
+    rolloverChainRef,
+    loadedPriorSegments,
+    loadingPriorGen,
+    events,
+    loadingEvents,
+    hasMoreEvents,
+    loadingEarlierEvents,
+    loadedEarlierRef,
+    optimisticMsg,
+    setOptimisticMsg,
+    runningElapsedMs,
+    flashedTurn,
+    scrollContainerRef,
+    userAtBottomRef,
+    showScrollBottomBtn,
+    isRunning,
+    rolloverChainInfo,
+    currentChainGen,
+    priorChainGenerations,
+    unloadedPriorGenerations,
+    contextWaterLevel,
+    delegationChildSessions,
+    turns,
+    eventsByTurn,
+    priorSegmentTimelines,
+    hasLiveStream,
+    lastTurn,
+    liveAttachesToLastTurn,
+    latestFinalTurnIndex,
+    effectiveRolloverCount,
+    rolloverBadgeLabel,
+    unloadedPriorAnchorLabel,
+    lastProcessedLiveRolloverKeyRef,
+    performSeamlessRolloverHandoff,
+    handleLoadPriorGeneration,
+    handleLoadEarlierEvents,
+    scrollToBottom,
+    handleContainerScroll,
+    resolveRolloverDividerMeta,
+  };
+}

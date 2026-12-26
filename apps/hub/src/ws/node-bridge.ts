@@ -1,0 +1,852 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import type { WebSocket } from "ws";
+import {
+  CoreDatabase,
+  CoreOrchestrator,
+  DEFAULT_CONTROL_REVIVAL_WINDOW_MS,
+  OUTBOX_MAX_BACKOFF_MS,
+  OutboxWorker,
+  type AffectedBatchParent,
+  type OutboxRetryableError,
+} from "@nous/core-engine";
+import {
+  ApprovalRequestSchema,
+  BrowserStreamEventRpcSchema,
+  NodeCapabilitiesUpdateParamsSchema,
+  NodeHeartbeatParamsSchema,
+  NodeRegisterParamsSchema,
+  PtyStatusSnapshotParamsSchema,
+  RpcFrameSchema,
+  SessionEventPushSchema,
+  type ApprovalRequest,
+  type BrowserStreamEventRpc,
+  type BrowserStreamFrame,
+  type BrowserTabLease,
+  type CanonicalTurnEvent,
+  type NodeCapabilities,
+  type WirePriority,
+} from "@nous/protocol";
+import {
+  createChallengeNonce,
+  extractBearerToken,
+  timingSafeTokenEqual,
+  verifyChallengeSignature,
+} from "../auth.js";
+import { unwrapStreamFramePayload } from "../browser-takeover-helpers.js";
+import {
+  DesktopCuaHubError,
+  NodeRpcError,
+  type NodeTransportSecurityInfo,
+} from "../desktop-cua-helpers.js";
+
+/**
+ * Deterministic pre-dispatch connection error thrown when a target node is not connected.
+ * Tagged `outboxRetryable = true` so `OutboxWorker` can briefly retry `node.run_turn`,
+ * `node.cancel`, and `policy.approval_resolve` across transient reconnect windows without
+ * ever replaying ambiguous post-dispatch failures.
+ */
+export class NodeNotConnectedError extends Error implements OutboxRetryableError {
+  public readonly outboxRetryable = true;
+
+  constructor(
+    public readonly nodeId: string,
+    public readonly outboxMaxAttempts = 3,
+    public readonly outboxMaxBackoffMs = OUTBOX_MAX_BACKOFF_MS,
+  ) {
+    super(`Node ${nodeId} is not connected`);
+    this.name = "NodeNotConnectedError";
+  }
+}
+
+export interface ConnectedNode {
+  nodeId: string;
+  ws: WebSocket;
+  remoteAddress?: string;
+  isSecureTransport: boolean;
+  controlQueue: string[];
+  normalQueue: string[];
+  streamQueue: string[];
+  flushing: boolean;
+  missedPongs: number;
+  lastSeenAt: number;
+  lastPingSentAt: number;
+}
+
+export interface PendingRpc {
+  nodeId: string;
+  resolve: (result: unknown) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+export interface NodeEnrollTokenRecord {
+  expiresAt: number;
+  maxUses: number;
+  uses: number;
+  note?: string;
+}
+
+export type DesktopCuaRpcMethod =
+  | "computer.capabilities"
+  | "computer.apps"
+  | "computer.windows"
+  | "computer.preflight"
+  | "computer.snapshot"
+  | "computer.screenshot"
+  | "computer.action";
+
+export interface EphemeralRunResolver {
+  resolve: (text: string) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+export interface NodeTransportBridge {
+  isNodeConnected(nodeId: string): boolean;
+  listConnectedNodeIds(): string[];
+  callNodeRpc<T = unknown>(
+    nodeId: string,
+    method: string,
+    params: unknown,
+    opts?: { priority?: WirePriority; timeoutMs?: number },
+  ): Promise<T>;
+  sendNodeNotification(
+    nodeId: string,
+    method: string,
+    params: unknown,
+    priority?: WirePriority,
+  ): boolean;
+  assertDesktopCuaTransportAllowed(nodeId: string): void;
+  callDesktopCuaRpc<T = unknown>(
+    nodeId: string,
+    method: DesktopCuaRpcMethod,
+    params: unknown,
+    opts?: { priority?: WirePriority; timeoutMs?: number },
+  ): Promise<T>;
+  issueNodeEnrollToken(opts?: {
+    ttlMs?: number;
+    maxUses?: number;
+    note?: string;
+  }): { token: string; expiresAt: number; maxUses: number };
+  handleNodeSocket(
+    ws: WebSocket,
+    upgradeAuthHeader?: string,
+    transportInfo?: NodeTransportSecurityInfo,
+  ): void;
+  startHealthMonitor(): void;
+  stopHealthMonitor(): void;
+  closeAll(): void;
+}
+
+export interface NodeWsBridgeCallbacks {
+  broadcastNodeStatus: (
+    nodeId: string,
+    status: "online" | "offline",
+    extra?: {
+      lastHeartbeat?: number;
+      cpuLoadPct?: number | null;
+      memoryUsedMb?: number | null;
+      agentVersion?: string | null;
+      action?: string;
+      offlineDismissedAt?: number | null;
+    },
+  ) => void;
+  applyNodeCapabilitiesUpdate: (
+    nodeId: string,
+    capabilities: NodeCapabilities,
+    timestamp?: number,
+  ) => void;
+  enrichIncomingTurnEvent: (sessionId: string, event: CanonicalTurnEvent) => CanonicalTurnEvent;
+  handleIncomingTurnEvent?: (params: {
+    sessionId: string;
+    runId: string;
+    generation: number;
+    event: CanonicalTurnEvent;
+    worktreePath?: string;
+  }) => { accepted: boolean; reason?: string };
+  sanitizeApprovalRequestForPersistence: (req: ApprovalRequest) => ApprovalRequest;
+  reconcileNodeBrowserLeases: (nodeId: string, activeBrowserLeases: BrowserTabLease[]) => void;
+  onBrowserStreamFrame: (nodeId: string, frame: BrowserStreamFrame) => void;
+  onBrowserStreamEvent: (nodeId: string, event: BrowserStreamEventRpc) => void;
+  onBrowserStreamClosed: (
+    nodeId: string,
+    params: { profileId: string; viewerId?: string; reason?: string },
+  ) => void;
+  closeBrowserViewersForNode: (nodeId: string, reason: string) => void;
+  onPtyOutput: (nodeId: string, name: string, data: string) => void;
+  onPtyExit: (nodeId: string, name: string, exitCode: number | null) => void;
+  wakeAffectedBatchParents: (affected: AffectedBatchParent[] | undefined) => void;
+}
+
+export interface NodeWsBridgeOptions {
+  coreDb: CoreDatabase;
+  orchestrator: CoreOrchestrator;
+  outbox: OutboxWorker;
+  apiToken: string;
+  trustedKeys: Map<string, string>;
+  allowAutoEnroll: boolean;
+  requireNodeEnrollToken: boolean;
+  allowInsecureDesktopCuaTransport: boolean;
+  nodePingIntervalMs: number;
+  nodeMaxMissedPongs: number;
+  nodeHeartbeatTimeoutMs: number;
+  ephemeralRunResolvers: Map<string, EphemeralRunResolver>;
+  callbacks: NodeWsBridgeCallbacks;
+}
+
+/**
+ * WebSocket implementation of `NodeTransportBridge`:
+ * - Outbound-only reverse WS gateway (`/ws/node`) with Ed25519 challenge-response auth + non-loopback pairing guard
+ * - Reconnect reconciliation for active runs, browser tab leases, and dead-lettered control effects
+ * - 3-priority WS frame queues (`control` > `normal` > `stream`) + JSON-RPC 2.0 correlation
+ * - Desktop CUA transport security guard
+ */
+export class NodeWsBridge implements NodeTransportBridge {
+  private readonly nodes = new Map<string, ConnectedNode>();
+  private readonly pendingRpcs = new Map<string, PendingRpc>();
+  private readonly nodeEnrollTokens = new Map<string, NodeEnrollTokenRecord>();
+  private nodeHealthTimer: NodeJS.Timeout | null = null;
+
+  constructor(private readonly opts: NodeWsBridgeOptions) {}
+
+  public isNodeConnected(nodeId: string): boolean {
+    return this.nodes.has(nodeId);
+  }
+
+  public listConnectedNodeIds(): string[] {
+    return [...this.nodes.keys()];
+  }
+
+  /**
+   * Mints a short-lived pairing/enrollment token for registering a new remote node against a non-loopback Hub.
+   */
+  public issueNodeEnrollToken(opts: {
+    ttlMs?: number;
+    maxUses?: number;
+    note?: string;
+  } = {}): { token: string; expiresAt: number; maxUses: number } {
+    const ttlMs = Math.max(10_000, opts.ttlMs ?? 15 * 60_000);
+    const maxUses = Math.max(1, opts.maxUses ?? 1);
+    const token = `nous_enroll_${randomBytes(24).toString("hex")}`;
+    const expiresAt = Date.now() + ttlMs;
+    this.nodeEnrollTokens.set(token, { expiresAt, maxUses, uses: 0, note: opts.note });
+    return { token, expiresAt, maxUses };
+  }
+
+  private verifyAndConsumeNodeEnrollToken(provided: string | undefined): boolean {
+    const candidate = provided?.trim();
+    if (!candidate) return false;
+    if (timingSafeTokenEqual(candidate, this.opts.apiToken)) {
+      return true;
+    }
+    const now = Date.now();
+    let matchedKey: string | null = null;
+    for (const [token, rec] of this.nodeEnrollTokens.entries()) {
+      if (rec.expiresAt <= now) {
+        this.nodeEnrollTokens.delete(token);
+        continue;
+      }
+      if (timingSafeTokenEqual(candidate, token)) {
+        matchedKey = token;
+      }
+    }
+    if (!matchedKey) return false;
+    const rec = this.nodeEnrollTokens.get(matchedKey)!;
+    rec.uses += 1;
+    if (rec.uses >= rec.maxUses) {
+      this.nodeEnrollTokens.delete(matchedKey);
+    }
+    return true;
+  }
+
+  public assertDesktopCuaTransportAllowed(nodeId: string): void {
+    const conn = this.nodes.get(nodeId);
+    if (!conn || conn.ws.readyState !== conn.ws.OPEN) {
+      throw new NodeNotConnectedError(nodeId);
+    }
+    if (!conn.isSecureTransport && !this.opts.allowInsecureDesktopCuaTransport) {
+      throw new DesktopCuaHubError(
+        "INSECURE_TRANSPORT_BLOCKED",
+        `Refusing Desktop CUA RPC on non-loopback cleartext WebSocket for node "${nodeId}" (remote=${conn.remoteAddress ?? "unknown"}); connect via wss:// / TLS or explicitly enable allowInsecureDesktopCuaTransport (profile hub.allowInsecureDesktopCuaTransport, --allow-insecure-desktop-cua-transport, or NOUS_ALLOW_INSECURE_DESKTOP_CUA_TRANSPORT=1)`,
+      );
+    }
+  }
+
+  public async callDesktopCuaRpc<T = unknown>(
+    nodeId: string,
+    method: DesktopCuaRpcMethod,
+    params: unknown,
+    opts: { priority?: WirePriority; timeoutMs?: number } = {},
+  ): Promise<T> {
+    if (method !== "computer.capabilities") {
+      this.assertDesktopCuaTransportAllowed(nodeId);
+    }
+    return this.callNodeRpc<T>(nodeId, method, params, opts);
+  }
+
+  public async callNodeRpc<T = unknown>(
+    nodeId: string,
+    method: string,
+    params: unknown,
+    opts: { priority?: WirePriority; timeoutMs?: number } = {},
+  ): Promise<T> {
+    const conn = this.nodes.get(nodeId);
+    if (!conn || conn.ws.readyState !== conn.ws.OPEN) {
+      throw new NodeNotConnectedError(nodeId);
+    }
+
+    const id = `rpc_${randomUUID().slice(0, 12)}`;
+    const timeoutMs = opts.timeoutMs ?? 30_000;
+
+    return new Promise<T>((resolveRpc, rejectRpc) => {
+      const timer = setTimeout(() => {
+        this.pendingRpcs.delete(id);
+        rejectRpc(new Error(`RPC timeout (${timeoutMs}ms) calling ${method} on ${nodeId}`));
+      }, timeoutMs);
+
+      this.pendingRpcs.set(id, {
+        nodeId,
+        resolve: (v) => resolveRpc(v as T),
+        reject: rejectRpc,
+        timer,
+      });
+
+      this.enqueueFrame(
+        conn,
+        opts.priority ?? "normal",
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          priority: opts.priority ?? "normal",
+          method,
+          params,
+        }),
+      );
+    });
+  }
+
+  public sendNodeNotification(
+    nodeId: string,
+    method: string,
+    params: unknown,
+    priority: WirePriority = "normal",
+  ): boolean {
+    const conn = this.nodes.get(nodeId);
+    if (!conn) return false;
+    this.enqueueFrame(
+      conn,
+      priority,
+      JSON.stringify({ jsonrpc: "2.0", priority, method, params }),
+    );
+    return true;
+  }
+
+  public startHealthMonitor(): void {
+    if (this.nodeHealthTimer) return;
+    const healthIntervalMs =
+      this.opts.nodePingIntervalMs > 0
+        ? Math.min(
+            this.opts.nodePingIntervalMs,
+            Math.max(50, Math.floor(this.opts.nodeHeartbeatTimeoutMs / 2)),
+          )
+        : Math.max(50, Math.floor(this.opts.nodeHeartbeatTimeoutMs / 2));
+
+    this.nodeHealthTimer = setInterval(() => {
+      const now = Date.now();
+      for (const [nodeId, conn] of [...this.nodes.entries()]) {
+        if (conn.ws.readyState !== conn.ws.OPEN) {
+          this.evictDeadNode(nodeId, conn, `Node ${nodeId} socket is no longer open`);
+          continue;
+        }
+        const idleMs = now - conn.lastSeenAt;
+        if (
+          (this.opts.nodePingIntervalMs > 0 && conn.missedPongs >= this.opts.nodeMaxMissedPongs) ||
+          idleMs > this.opts.nodeHeartbeatTimeoutMs
+        ) {
+          this.evictDeadNode(
+            nodeId,
+            conn,
+            `Node ${nodeId} unresponsive (missedPongs=${conn.missedPongs}, idleMs=${idleMs})`,
+          );
+          continue;
+        }
+        if (
+          this.opts.nodePingIntervalMs > 0 &&
+          now - conn.lastPingSentAt >= Math.floor(this.opts.nodePingIntervalMs * 0.9)
+        ) {
+          conn.missedPongs += 1;
+          conn.lastPingSentAt = now;
+          try {
+            conn.ws.ping();
+          } catch {
+            this.evictDeadNode(nodeId, conn, `Node ${nodeId} ping send failed`);
+          }
+        }
+      }
+      this.opts.orchestrator.expireStaleOnlineNodes(
+        this.opts.nodeHeartbeatTimeoutMs,
+        now,
+        (id) => this.nodes.has(id),
+      );
+    }, healthIntervalMs);
+    this.nodeHealthTimer.unref?.();
+  }
+
+  public stopHealthMonitor(): void {
+    if (this.nodeHealthTimer) {
+      clearInterval(this.nodeHealthTimer);
+      this.nodeHealthTimer = null;
+    }
+  }
+
+  public closeAll(): void {
+    this.stopHealthMonitor();
+    for (const p of this.pendingRpcs.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error("Hub shutting down"));
+    }
+    this.pendingRpcs.clear();
+
+    for (const conn of this.nodes.values()) {
+      conn.ws.close();
+    }
+    this.nodes.clear();
+  }
+
+  public handleNodeSocket(
+    ws: WebSocket,
+    upgradeAuthHeader?: string,
+    transportInfo: NodeTransportSecurityInfo = { isSecureTransport: false },
+  ): void {
+    const nonce = createChallengeNonce();
+    let authedNodeId: string | null = null;
+    const upgradeBearer = extractBearerToken(upgradeAuthHeader);
+
+    ws.send(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        priority: "control",
+        method: "node.challenge",
+        params: { nonce },
+      }),
+    );
+
+    ws.on("pong", () => {
+      if (!authedNodeId) return;
+      const conn = this.nodes.get(authedNodeId);
+      if (conn && conn.ws === ws) {
+        const now = Date.now();
+        conn.missedPongs = 0;
+        conn.lastSeenAt = now;
+        this.opts.orchestrator.touchNodeHeartbeat(authedNodeId, now);
+      }
+    });
+
+    ws.on("error", () => {
+      // Close event cleans up node registration and pending RPCs
+    });
+
+    ws.on("message", (raw) => {
+      if (authedNodeId) {
+        const activeConn = this.nodes.get(authedNodeId);
+        if (activeConn && activeConn.ws === ws) {
+          activeConn.lastSeenAt = Date.now();
+          activeConn.missedPongs = 0;
+        }
+      }
+
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(raw.toString("utf-8")) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      // 1. Handle RPC response from Node
+      if (typeof msg.id === "string" && !("method" in msg)) {
+        const pending = this.pendingRpcs.get(msg.id);
+        if (!pending) return;
+        this.pendingRpcs.delete(msg.id);
+        clearTimeout(pending.timer);
+        if (msg.error) {
+          const e = msg.error as {
+            code?: number;
+            message?: string;
+            data?: Record<string, unknown>;
+          };
+          pending.reject(
+            new NodeRpcError(
+              e.message ?? "Remote node RPC error",
+              typeof e.code === "number" ? e.code : undefined,
+              e.data && typeof e.data === "object" && !Array.isArray(e.data) ? e.data : undefined,
+            ),
+          );
+        } else {
+          pending.resolve(msg.result);
+        }
+        return;
+      }
+
+      const frameParsed = RpcFrameSchema.safeParse(msg);
+      if (!frameParsed.success) return;
+      const frame = frameParsed.data;
+
+      // 2. First message must be signed `node.register`
+      if (!authedNodeId) {
+        if (frame.method !== "node.register") {
+          ws.close(4001, "Expected node.register");
+          return;
+        }
+        const reg = NodeRegisterParamsSchema.safeParse(frame.params);
+        const pubKey = (frame.params as { publicKey?: string } | undefined)?.publicKey;
+        if (!reg.success) {
+          ws.close(4002, "Invalid node.register payload");
+          return;
+        }
+
+        const existingNode = this.opts.orchestrator.getNode(reg.data.nodeId);
+        const knownPubKey = this.opts.trustedKeys.get(reg.data.nodeId) ?? existingNode?.publicKey;
+        let expectedPubKey = knownPubKey;
+
+        if (!knownPubKey) {
+          if (!this.opts.allowAutoEnroll) {
+            ws.close(4003, "Node auto-enrollment is disabled");
+            return;
+          }
+          if (this.opts.requireNodeEnrollToken) {
+            const providedEnrollToken = reg.data.enrollToken ?? upgradeBearer ?? undefined;
+            if (!this.verifyAndConsumeNodeEnrollToken(providedEnrollToken)) {
+              ws.close(4003, "Valid enrollToken required for first-time node registration");
+              return;
+            }
+          }
+          expectedPubKey = pubKey;
+        }
+
+        if (
+          !expectedPubKey ||
+          !verifyChallengeSignature(nonce, reg.data.nodeId, reg.data.challengeSignature, expectedPubKey)
+        ) {
+          ws.close(4003, "Ed25519 authentication failed");
+          return;
+        }
+
+        authedNodeId = reg.data.nodeId;
+        const registeredNode = this.opts.orchestrator.upsertNode({
+          id: reg.data.nodeId,
+          name: reg.data.name,
+          platform: reg.data.platform,
+          arch: reg.data.arch,
+          publicKey: expectedPubKey,
+          capabilities: reg.data.capabilities,
+          allowedRoots: reg.data.allowedRoots,
+          status: "online",
+          ...(reg.data.agentVersion ? { agentVersion: reg.data.agentVersion } : {}),
+        });
+
+        const reconcile = this.opts.orchestrator.reconcileNodeRuns(
+          reg.data.nodeId,
+          reg.data.activeRuns,
+        );
+
+        const prevConn = this.nodes.get(authedNodeId);
+        if (prevConn && prevConn.ws !== ws) {
+          prevConn.ws.close(4000, "Superseded by newer node connection");
+        }
+        const now = Date.now();
+        this.nodes.set(authedNodeId, {
+          nodeId: authedNodeId,
+          ws,
+          ...(transportInfo.remoteAddress ? { remoteAddress: transportInfo.remoteAddress } : {}),
+          isSecureTransport: transportInfo.isSecureTransport,
+          controlQueue: [],
+          normalQueue: [],
+          streamQueue: [],
+          flushing: false,
+          missedPongs: 0,
+          lastSeenAt: now,
+          lastPingSentAt: now,
+        });
+
+        if (frame.id !== undefined) {
+          ws.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: { ok: true, reconcile } }));
+        }
+
+        // [PR-C-6] Broadcast live node online status & telemetry to UI clients
+        this.opts.callbacks.broadcastNodeStatus(authedNodeId, "online", {
+          lastHeartbeat: registeredNode.lastHeartbeat,
+          cpuLoadPct: registeredNode.cpuLoadPct ?? null,
+          memoryUsedMb: registeredNode.memoryUsedMb ?? null,
+          agentVersion: registeredNode.agentVersion ?? null,
+        });
+
+        // [BE-P1-2] Actively kill zombie runs on the reconnected node that Hub already cancelled/closed/superseded
+        for (const stale of reconcile.staleRunsToCancel) {
+          void this.callNodeRpc(
+            authedNodeId,
+            "session.cancel",
+            {
+              sessionId: stale.sessionId,
+              runId: stale.runId,
+              newGeneration: stale.generation,
+              reason: "reconcile_stale_run",
+            },
+            { priority: "control", timeoutMs: 10_000 },
+          ).catch(() => undefined);
+        }
+
+        // Part B4: Bidirectional reconcile of active browser tab leases reported by reconnecting node
+        this.opts.callbacks.reconcileNodeBrowserLeases(authedNodeId, reg.data.activeBrowserLeases);
+
+        // [PR-A-P2] Revive recently dead-lettered control-lane effects (<=315s, covering NodeAgent 310s approval timeout)
+        this.opts.orchestrator.reviveRecentDeadControlEffects(
+          authedNodeId,
+          DEFAULT_CONTROL_REVIVAL_WINDOW_MS,
+          now,
+        );
+
+        // Immediately release backoff on queued control-lane outbox effects (node.cancel, policy.approval_resolve) for this node
+        this.opts.coreDb.db
+          .prepare(
+            `UPDATE outbox_effects SET next_retry_at = 0, updated_at = ?
+             WHERE target = ? AND lane = 'control' AND status = 'pending'`,
+          )
+          .run(now, authedNodeId);
+        void this.opts.outbox.drainLane("control");
+
+        // [BE-P1-1] Wake any parent delegation batches awaiting children retired to interrupted_unknown
+        this.opts.callbacks.wakeAffectedBatchParents(reconcile.affectedBatchParents);
+        return;
+      }
+
+      // 3. Authenticated Node notifications
+      switch (frame.method) {
+        case "node.heartbeat": {
+          const hb = NodeHeartbeatParamsSchema.safeParse(frame.params);
+          if (hb.success) {
+            // Always record Hub-side monotonic wall clock so cross-machine clock skew never expires healthy nodes
+            const now = Date.now();
+            this.opts.orchestrator.touchNodeHeartbeat(authedNodeId, now, {
+              ...(hb.data.cpuLoadPct !== undefined ? { cpuLoadPct: hb.data.cpuLoadPct } : {}),
+              ...(hb.data.memoryUsedMb !== undefined ? { memoryUsedMb: hb.data.memoryUsedMb } : {}),
+              ...(hb.data.agentVersion !== undefined ? { agentVersion: hb.data.agentVersion } : {}),
+            });
+            const updatedNode = this.opts.orchestrator.getNode(authedNodeId);
+            this.opts.callbacks.broadcastNodeStatus(authedNodeId, "online", {
+              lastHeartbeat: updatedNode?.lastHeartbeat ?? now,
+              cpuLoadPct: updatedNode?.cpuLoadPct ?? null,
+              memoryUsedMb: updatedNode?.memoryUsedMb ?? null,
+              agentVersion: updatedNode?.agentVersion ?? null,
+            });
+          }
+          break;
+        }
+        case "node.capabilities_update": {
+          const parsed = NodeCapabilitiesUpdateParamsSchema.safeParse(frame.params);
+          if (parsed.success) {
+            this.opts.callbacks.applyNodeCapabilitiesUpdate(
+              authedNodeId,
+              parsed.data.capabilities,
+              parsed.data.timestamp,
+            );
+          }
+          break;
+        }
+        case "session.event": {
+          const push = SessionEventPushSchema.safeParse(frame.params);
+          if (push.success) {
+            const ephem = this.opts.ephemeralRunResolvers.get(push.data.runId);
+            if (ephem) {
+              if (push.data.event.type === "done") {
+                clearTimeout(ephem.timer);
+                this.opts.ephemeralRunResolvers.delete(push.data.runId);
+                ephem.resolve(push.data.event.finalText);
+              } else if (push.data.event.type === "error") {
+                clearTimeout(ephem.timer);
+                this.opts.ephemeralRunResolvers.delete(push.data.runId);
+                ephem.reject(new Error(push.data.event.message));
+              }
+              break;
+            }
+            const worktreePath = (frame.params as { worktreePath?: string } | undefined)?.worktreePath;
+            if (this.opts.callbacks.handleIncomingTurnEvent) {
+              this.opts.callbacks.handleIncomingTurnEvent({
+                sessionId: push.data.sessionId,
+                runId: push.data.runId,
+                generation: push.data.generation,
+                event: push.data.event,
+                worktreePath,
+              });
+            } else {
+              const enrichedEvent = this.opts.callbacks.enrichIncomingTurnEvent(
+                push.data.sessionId,
+                push.data.event,
+              );
+              this.opts.orchestrator.ingestTurnEvent({
+                sessionId: push.data.sessionId,
+                runId: push.data.runId,
+                generation: push.data.generation,
+                event: enrichedEvent,
+                worktreePath,
+              });
+            }
+          }
+          break;
+        }
+        case "policy.approval_request": {
+          const req = ApprovalRequestSchema.safeParse(frame.params);
+          if (req.success) {
+            this.opts.orchestrator.recordApprovalRequest(
+              this.opts.callbacks.sanitizeApprovalRequestForPersistence(req.data),
+            );
+          }
+          break;
+        }
+        case "browser.stream_frame": {
+          const parsedFrame = unwrapStreamFramePayload(frame.params);
+          if (parsedFrame) {
+            this.opts.callbacks.onBrowserStreamFrame(authedNodeId, parsedFrame);
+          }
+          break;
+        }
+        case "browser.stream_event": {
+          const parsed = BrowserStreamEventRpcSchema.safeParse(frame.params);
+          if (parsed.success) {
+            this.opts.callbacks.onBrowserStreamEvent(authedNodeId, parsed.data);
+          }
+          break;
+        }
+        case "browser.stream_closed": {
+          const p = frame.params as
+            | { profileId?: string; viewerId?: string; reason?: string }
+            | undefined;
+          if (p?.profileId) {
+            this.opts.callbacks.onBrowserStreamClosed(authedNodeId, {
+              profileId: p.profileId,
+              ...(p.viewerId ? { viewerId: p.viewerId } : {}),
+              ...(p.reason ? { reason: p.reason } : {}),
+            });
+          }
+          break;
+        }
+        case "pty.output": {
+          const p = frame.params as { name?: string; data?: string } | undefined;
+          if (p?.name && typeof p.data === "string") {
+            this.opts.callbacks.onPtyOutput(authedNodeId, p.name, p.data);
+          }
+          break;
+        }
+        case "pty.exit": {
+          const p = frame.params as { name?: string; exitCode?: number | null } | undefined;
+          if (p?.name) {
+            this.opts.callbacks.onPtyExit(authedNodeId, p.name, p.exitCode ?? null);
+          }
+          break;
+        }
+        case "pty.status_snapshot": {
+          const parsed = PtyStatusSnapshotParamsSchema.safeParse(frame.params);
+          if (parsed.success) {
+            const now = Date.now();
+            const result = this.opts.orchestrator.reconcileTerminalStatusSnapshot(
+              authedNodeId,
+              parsed.data.terminals,
+              now,
+              { delta: parsed.data.delta },
+            );
+            if (result.changed) {
+              const node = this.opts.orchestrator.getNode(authedNodeId);
+              const nodeName = node?.name ?? authedNodeId;
+              const enrich = (item: (typeof result.openItems)[number]) => ({
+                ...item,
+                nodeName,
+              });
+              this.opts.orchestrator.eventBus.emitDurable({
+                seq: 0,
+                eventId: `ta_${randomUUID().slice(0, 12)}`,
+                sessionId: "",
+                turnIndex: 0,
+                generation: 0,
+                kind: "terminal_attention_updated",
+                payload: {
+                  nodeId: authedNodeId,
+                  nodeName,
+                  opened: result.opened.map(enrich),
+                  updated: result.updated.map(enrich),
+                  resolved: result.resolved.map(enrich),
+                  openCount: result.openItems.length,
+                },
+                createdAt: now,
+              });
+            }
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    });
+
+    ws.on("close", () => {
+      if (authedNodeId && this.nodes.get(authedNodeId)?.ws === ws) {
+        this.nodes.delete(authedNodeId);
+        this.opts.orchestrator.markNodeOffline(authedNodeId);
+        this.opts.callbacks.broadcastNodeStatus(authedNodeId, "offline");
+        this.rejectPendingRpcsForNode(authedNodeId, `Node ${authedNodeId} disconnected`);
+        this.opts.callbacks.closeBrowserViewersForNode(authedNodeId, "node_disconnected");
+      }
+    });
+  }
+
+  private rejectPendingRpcsForNode(nodeId: string, reason: string): void {
+    for (const [rpcId, pending] of [...this.pendingRpcs.entries()]) {
+      if (pending.nodeId !== nodeId) continue;
+      this.pendingRpcs.delete(rpcId);
+      clearTimeout(pending.timer);
+      pending.reject(new Error(reason));
+    }
+  }
+
+  private evictDeadNode(nodeId: string, conn: ConnectedNode, reason: string): void {
+    if (this.nodes.get(nodeId) === conn) {
+      this.nodes.delete(nodeId);
+    }
+    this.opts.orchestrator.markNodeOffline(nodeId);
+    this.opts.callbacks.broadcastNodeStatus(nodeId, "offline");
+    this.rejectPendingRpcsForNode(nodeId, reason);
+    this.opts.callbacks.closeBrowserViewersForNode(nodeId, "node_disconnected");
+    try {
+      conn.ws.terminate();
+    } catch {
+      // Ignore socket termination errors
+    }
+  }
+
+  private enqueueFrame(conn: ConnectedNode, priority: WirePriority, payload: string): void {
+    if (priority === "control") {
+      conn.controlQueue.push(payload);
+    } else if (priority === "stream") {
+      if (conn.streamQueue.length > 64) {
+        conn.streamQueue.shift(); // bounded backpressure: drop oldest stream frame, never starve control!
+      }
+      conn.streamQueue.push(payload);
+    } else {
+      conn.normalQueue.push(payload);
+    }
+    this.flushNodeQueue(conn);
+  }
+
+  private flushNodeQueue(conn: ConnectedNode): void {
+    if (conn.flushing || conn.ws.readyState !== conn.ws.OPEN) return;
+    conn.flushing = true;
+    try {
+      while (conn.ws.readyState === conn.ws.OPEN) {
+        const next =
+          conn.controlQueue.shift() ?? conn.normalQueue.shift() ?? conn.streamQueue.shift();
+        if (!next) break;
+        conn.ws.send(next);
+      }
+    } finally {
+      conn.flushing = false;
+    }
+  }
+}

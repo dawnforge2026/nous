@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
+import { useImeCompositionGuard } from "../lib/ime.js";
 import {
   Activity,
   AlertTriangle,
@@ -20,10 +21,12 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Send,
   Server,
   ServerOff,
   ShieldAlert,
   Sparkles,
+  Terminal,
   XCircle,
 } from "lucide-react";
 import {
@@ -33,12 +36,14 @@ import {
   dismissFailedJob,
   dismissFailedJobs,
   dismissOfflineNode,
+  dismissTerminalAttention,
   formatDraftReviewFeedback,
   formatNodeDisplay,
   formatRelativeTime,
   getSessionDisplayTitle,
   HubApiError,
   hubFetch,
+  replyTerminalAttention,
   retryFailedJob,
   type BotSummary,
   type BrowserTakeoverRecord,
@@ -48,6 +53,8 @@ import {
   type InboxPayload,
   type NodeSummary,
   type SessionSummary,
+  type TerminalAgentState,
+  type TerminalAttentionRecord,
 } from "../lib/api.js";
 import { DecisionCard } from "../components/DecisionCard.js";
 import {
@@ -59,7 +66,44 @@ import { macDragRegionProps } from "../lib/platform.js";
 import { foldRolloverChains } from "../lib/rollover-chains.js";
 import { MarkdownRenderer } from "../components/MarkdownRenderer.js";
 
-type InboxFilter = "all" | "decisions" | "takeovers" | "approvals" | "drafts" | "nodes" | "failed";
+type InboxFilter =
+  | "all"
+  | "decisions"
+  | "takeovers"
+  | "terminals"
+  | "approvals"
+  | "drafts"
+  | "nodes"
+  | "failed";
+
+export interface TerminalAttentionTarget {
+  nodeId: string;
+  terminalName: string;
+  terminalAddress: string;
+  cwd?: string | null;
+}
+
+export function getTerminalAttentionStateMeta(state: TerminalAgentState | string): {
+  label: string;
+  badgeClass: string;
+} {
+  switch (state) {
+    case "waiting_input":
+      return { label: "等待输入", badgeClass: "ui-badge-warn" };
+    case "needs_approval":
+      return { label: "待审批", badgeClass: "ui-badge-danger" };
+    case "errored":
+      return { label: "异常", badgeClass: "ui-badge-danger" };
+    case "running":
+      return { label: "运行中", badgeClass: "ui-badge-ok" };
+    case "idle":
+      return { label: "空闲", badgeClass: "" };
+    case "exited":
+      return { label: "已退出", badgeClass: "" };
+    default:
+      return { label: state || "未知", badgeClass: "" };
+  }
+}
 
 function NeedsYouTakeoverThumbnail({
   hubUrl,
@@ -112,6 +156,7 @@ export interface NeedsYouViewProps {
   topBarLeftInset?: number;
   onOpenSession: (sessionId: string) => void;
   onOpenBrowserTakeover?: (params: BrowserTakeoverRouteParams) => void;
+  onOpenTerminal?: (target: TerminalAttentionTarget) => void;
   onOpenNodes: () => void;
   onOpenObservatory?: () => void;
   onCreateNewChat?: () => void;
@@ -134,6 +179,7 @@ export function NeedsYouView({
   topBarLeftInset = 0,
   onOpenSession,
   onOpenBrowserTakeover,
+  onOpenTerminal,
   onOpenNodes,
   onOpenObservatory,
   onCreateNewChat,
@@ -144,6 +190,8 @@ export function NeedsYouView({
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
 
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [replyDraftById, setReplyDraftById] = useState<Record<string, string>>({});
+  const terminalReplyIme = useImeCompositionGuard();
   const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
   const [dismissingAllFailed, setDismissingAllFailed] = useState(false);
   const [showAllFailed, setShowAllFailed] = useState(false);
@@ -317,8 +365,45 @@ export function NeedsYouView({
     }
   }
 
+  async function handleReplyTerminalAttention(item: TerminalAttentionRecord) {
+    const text = (replyDraftById[item.id] ?? "").trim();
+    if (!text) {
+      toast.warning("请输入要发送到终端的回复内容");
+      return;
+    }
+    setBusyId(`terminal:${item.id}`);
+    try {
+      await replyTerminalAttention(hubUrl, item.id, { text, appendNewline: true });
+      setReplyDraftById((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      toast.success(`已向终端「${item.terminalName || item.terminalAddress}」发送回复`);
+      triggerInboxRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "发送终端回复失败");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleDismissTerminalAttention(item: TerminalAttentionRecord) {
+    setBusyId(`terminal:${item.id}`);
+    try {
+      await dismissTerminalAttention(hubUrl, item.id);
+      toast.info(`已忽略终端「${item.terminalName || item.terminalAddress}」的当前提醒`);
+      triggerInboxRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "忽略终端提醒失败");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   const decisions: DecisionRequestRecord[] = inbox?.pendingDecisions ?? [];
   const takeovers = inbox?.pendingTakeovers ?? [];
+  const terminalAttention: TerminalAttentionRecord[] = inbox?.pendingTerminalAttention ?? [];
   const approvals = inbox?.pendingApprovals ?? [];
   const drafts = inbox?.pendingDrafts ?? [];
   const offlineNodes = inbox?.offlineNodes ?? [];
@@ -327,6 +412,7 @@ export function NeedsYouView({
     inbox?.totalCount ?? 0,
     decisions.length +
       takeovers.length +
+      terminalAttention.length +
       approvals.length +
       drafts.length +
       offlineNodes.length +
@@ -336,6 +422,7 @@ export function NeedsYouView({
   const allClear =
     decisions.length === 0 &&
     takeovers.length === 0 &&
+    terminalAttention.length === 0 &&
     approvals.length === 0 &&
     drafts.length === 0 &&
     offlineNodes.length === 0 &&
@@ -353,6 +440,8 @@ export function NeedsYouView({
 
   const showDecisions = (filter === "all" || filter === "decisions") && decisions.length > 0;
   const showTakeovers = (filter === "all" || filter === "takeovers") && takeovers.length > 0;
+  const showTerminalAttention =
+    (filter === "all" || filter === "terminals") && terminalAttention.length > 0;
   const showApprovals = (filter === "all" || filter === "approvals") && approvals.length > 0;
   const showDrafts = (filter === "all" || filter === "drafts") && drafts.length > 0;
   const showNodes = (filter === "all" || filter === "nodes") && offlineNodes.length > 0;
@@ -361,6 +450,7 @@ export function NeedsYouView({
     !allClear &&
     !showDecisions &&
     !showTakeovers &&
+    !showTerminalAttention &&
     !showApprovals &&
     !showDrafts &&
     !showNodes &&
@@ -436,7 +526,7 @@ export function NeedsYouView({
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "18px 24px 28px" }}>
         <div style={{ maxWidth: 880, margin: "0 auto", display: "flex", flexDirection: "column", gap: 18 }}>
           <p style={{ margin: 0, fontSize: 13, color: "var(--text-muted)" }}>
-            统一聚合全部节点的待你决策卡片、浏览器待接管、L2 高危审批、Agent 自沉淀知识提案、离线节点与异常任务。
+            统一聚合全部节点的待你决策卡片、浏览器待接管、终端 Agent 待回复、L2 高危审批、Agent 自沉淀知识提案、离线节点与异常任务。
           </p>
 
           {/* Filter Segmented Control (P2-4 / PR-2) */}
@@ -448,6 +538,7 @@ export function NeedsYouView({
                     { id: "all", label: `全部 (${effectiveTotalCount})` },
                     { id: "decisions", label: `待决策 (${decisions.length})` },
                     { id: "takeovers", label: `待接管 (${takeovers.length})` },
+                    { id: "terminals", label: `终端待回复 (${terminalAttention.length})` },
                     { id: "approvals", label: `审批 (${approvals.length})` },
                     { id: "drafts", label: `提案 (${drafts.length})` },
                     { id: "nodes", label: `离线 (${offlineNodes.length})` },
@@ -798,6 +889,208 @@ export function NeedsYouView({
             </section>
           )}
 
+          {/* Section 0.5: Terminal Agent Attention (Wave 3A: herdr-core -> Needs You) */}
+          {showTerminalAttention && (
+            <section
+              data-testid="needs-you-terminal-attention-section"
+              style={{ display: "flex", flexDirection: "column", gap: 10 }}
+            >
+              <div style={{ fontSize: 13, fontWeight: 650, display: "flex", alignItems: "center", gap: 7 }}>
+                <Terminal size={15} color="var(--status-warn)" />
+                <span>终端 Agent 待回复 (Terminal Attention · {terminalAttention.length})</span>
+              </div>
+              {terminalAttention.map((item) => {
+                const stateMeta = getTerminalAttentionStateMeta(item.state);
+                const targetNode = nodeById.get(item.nodeId);
+                const nodeLabel =
+                  item.nodeName || (targetNode ? formatNodeDisplay(targetNode) : item.nodeId);
+                const terminalLabel = item.terminalName || item.terminalAddress;
+                const draft = replyDraftById[item.id] ?? "";
+                const isBusy = busyId === `terminal:${item.id}`;
+                const isDanger = item.state === "needs_approval" || item.state === "errored";
+
+                return (
+                  <div
+                    key={item.id}
+                    data-testid="needs-you-terminal-attention-card"
+                    style={{
+                      border: `1px solid ${isDanger ? "var(--status-danger)" : "var(--status-warn)"}`,
+                      borderRadius: "var(--radius-md)",
+                      padding: 15,
+                      background: isDanger ? "var(--status-danger-bg)" : "var(--status-warn-bg)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span
+                          className={`ui-badge ${stateMeta.badgeClass}`.trim()}
+                          data-testid="terminal-attention-state-badge"
+                        >
+                          {stateMeta.label}
+                        </span>
+                        {item.agentKind && (
+                          <span
+                            className="ui-badge ui-badge-accent mono"
+                            data-testid="terminal-attention-agent-badge"
+                          >
+                            {item.agentKind}
+                          </span>
+                        )}
+                        <strong className="mono" style={{ fontSize: 13 }}>
+                          {terminalLabel}
+                        </strong>
+                        {item.terminalName && item.terminalName !== item.terminalAddress && (
+                          <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                            ({item.terminalAddress})
+                          </span>
+                        )}
+                        {typeof item.turn === "number" && (
+                          <span
+                            className="ui-badge mono"
+                            data-testid="terminal-attention-turn-badge"
+                          >
+                            Turn #{item.turn}
+                          </span>
+                        )}
+                        <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                          {nodeLabel} · {formatRelativeTime(item.lastSeenAt)}
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        onClick={() => {
+                          if (onOpenTerminal) {
+                            onOpenTerminal({
+                              nodeId: item.nodeId,
+                              terminalName: terminalLabel,
+                              terminalAddress: item.terminalAddress,
+                              cwd: item.cwd,
+                            });
+                          } else {
+                            onOpenNodes();
+                          }
+                        }}
+                      >
+                        <Terminal size={12} />
+                        <span>跳入终端</span>
+                        <ArrowUpRight size={12} />
+                      </button>
+                    </div>
+
+                    {item.cwd && (
+                      <div
+                        className="mono"
+                        style={{
+                          fontSize: 11.5,
+                          color: "var(--text-muted)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={item.cwd}
+                      >
+                        {item.cwd}
+                      </div>
+                    )}
+
+                    {item.snippet && (
+                      <pre
+                        className="mono"
+                        data-testid="terminal-attention-snippet"
+                        style={{
+                          margin: 0,
+                          padding: "8px 11px",
+                          borderRadius: "var(--radius-sm)",
+                          background: "var(--bg-surface)",
+                          border: "1px solid var(--border-hairline)",
+                          fontSize: 12,
+                          lineHeight: 1.5,
+                          overflowX: "auto",
+                          maxHeight: 180,
+                          overflowY: "auto",
+                          whiteSpace: "pre-wrap",
+                          wordBreak: "break-word",
+                        }}
+                      >
+                        {item.snippet}
+                      </pre>
+                    )}
+
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (terminalReplyIme.isRecentlyComposing()) return;
+                        void handleReplyTerminalAttention(item);
+                      }}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <input
+                        type="text"
+                        className="ui-input mono"
+                        data-testid="terminal-attention-reply-input"
+                        placeholder="输入回复发送到该终端（如 y / 确认方案 / 具体指令）..."
+                        value={draft}
+                        disabled={isBusy}
+                        onChange={(e) =>
+                          setReplyDraftById((prev) => ({
+                            ...prev,
+                            [item.id]: e.target.value,
+                          }))
+                        }
+                        {...terminalReplyIme.compositionProps}
+                        onKeyDown={(e) => {
+                          terminalReplyIme.blockPostCompositionFormEnter(e);
+                        }}
+                        style={{
+                          flex: "1 1 240px",
+                          minWidth: 180,
+                          fontSize: 12.5,
+                          padding: "6px 10px",
+                          background: "var(--bg-surface)",
+                        }}
+                      />
+                      <button
+                        type="submit"
+                        className="ui-btn ui-btn-primary ui-btn-sm"
+                        disabled={isBusy || !draft.trim()}
+                      >
+                        {isBusy ? <Loader2 size={13} className="nous-spin" /> : <Send size={13} />}
+                        <span>{isBusy ? "发送中..." : "发送回复"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-ghost ui-btn-sm"
+                        disabled={isBusy}
+                        onClick={() => void handleDismissTerminalAttention(item)}
+                      >
+                        <BellOff size={13} />
+                        <span>忽略</span>
+                      </button>
+                    </form>
+                  </div>
+                );
+              })}
+            </section>
+          )}
+
           {/* Section 1: Pending L2 Approvals with matchedRule & matchedSnippet highlight (PR-A-P0-9) */}
           {showApprovals && (
             <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -975,6 +1268,27 @@ export function NeedsYouView({
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         <span className="ui-badge ui-badge-accent">{draft.kind}</span>
+                        {draft.sourceKind === "trajectory_distill" && (
+                          <span
+                            className="ui-badge ui-badge-warn"
+                            data-testid="draft-source-trajectory-badge"
+                            title="由轨迹摩擦蒸馏器自动提取（报错 -> 修复恢复闭环），需 Owner 审批后写入知识库"
+                          >
+                            轨迹自动蒸馏
+                          </span>
+                        )}
+                        {draft.sourceKind === "explicit_friction" && (
+                          <span className="ui-badge">显式 Friction 沉淀</span>
+                        )}
+                        {draft.anomalyId && (
+                          <span
+                            className="ui-badge mono"
+                            data-testid="draft-linked-anomaly-badge"
+                            title={`关联 AgentOps 异常：${draft.anomalyId}`}
+                          >
+                            异常 {draft.anomalyId}
+                          </span>
+                        )}
                         {sourceBotLabel && (
                           <span className="ui-badge" title={`来源 Bot：${sourceBotLabel}`}>
                             <Bot size={11} />

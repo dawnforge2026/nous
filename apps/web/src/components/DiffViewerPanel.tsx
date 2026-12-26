@@ -1,7 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { DiffModeEnum, DiffView } from "@git-diff-view/react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import * as Popover from "@radix-ui/react-popover";
+import { useImeCompositionGuard } from "../lib/ime.js";
+import {
+  DiffModeEnum,
+  DiffView,
+  DiffViewWithMultiSelect,
+  SplitSide,
+  type DiffViewWithMultiSelectProps,
+  type DiffViewWithMultiSelectRef,
+  type MultiSelectResult,
+} from "@git-diff-view/react";
 import {
   AlertTriangle,
+  Check,
   ChevronDown,
   ChevronRight,
   Columns2,
@@ -9,12 +20,30 @@ import {
   GitCommitHorizontal,
   ListTree,
   Loader2,
+  MessageSquarePlus,
+  MessageSquareText,
+  Pencil,
   RotateCcw,
   Rows2,
+  Send,
   Sparkles,
+  Trash2,
   WrapText,
+  X,
 } from "lucide-react";
 import { splitUnifiedDiffByFile, type UnifiedDiffFile } from "../lib/chat-stream.js";
+import {
+  buildExtendDataForFile,
+  clearDiffReviewComments,
+  extractDiffCodeSnippet,
+  formatDiffLineRange,
+  formatDiffReviewPrompt,
+  loadDiffReviewComments,
+  saveDiffReviewComments,
+  type DiffReviewComment,
+  type DiffReviewDispatchMode,
+  type DiffReviewSide,
+} from "../lib/diff-review.js";
 import { useConfirm } from "./ConfirmDialog.js";
 
 const AUTO_COLLAPSE_LINE_THRESHOLD = 400;
@@ -26,6 +55,10 @@ export const EXPAND_ALL_CONFIRM_FILE_THRESHOLD = 30;
 
 const LOCKFILE_RE =
   /(?:^|\/)(?:pnpm-lock\.yaml|package-lock\.json|yarn\.lock|Cargo\.lock|poetry\.lock|composer\.lock|Gemfile\.lock|Podfile\.lock|go\.sum)$|\.(?:min\.js|min\.css|map)$/i;
+
+type DiffWidgetHook = Parameters<
+  NonNullable<DiffViewWithMultiSelectProps<DiffReviewComment[]>["onCreateUseWidgetHook"]>
+>[0];
 
 export function shouldAutoCollapseDiffFile(file: UnifiedDiffFile): boolean {
   if (file.isBinary) return false;
@@ -102,6 +135,395 @@ export function formatLargeDiffBannerText(fileCount: number, defaultExpandedCoun
   return `大变更性能保护已启用：默认全部折叠，点击文件名按需渲染（共 ${fileCount} 个文件）。`;
 }
 
+interface InlineReviewComposerProps {
+  filePath: string;
+  side: DiffReviewSide;
+  startLine: number;
+  endLine: number;
+  onSubmit: (body: string) => void;
+  onCancel: () => void;
+}
+
+function InlineReviewComposer({
+  filePath,
+  side,
+  startLine,
+  endLine,
+  onSubmit,
+  onCancel,
+}: InlineReviewComposerProps) {
+  const [draft, setDraft] = useState("");
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const draftIme = useImeCompositionGuard();
+
+  useEffect(() => {
+    textareaRef.current?.focus();
+  }, []);
+
+  const rangeLabel = formatDiffLineRange(startLine, endLine, side);
+  const canSubmit = draft.trim().length > 0;
+
+  const commit = () => {
+    const clean = draft.trim();
+    if (!clean) return;
+    onSubmit(clean);
+  };
+
+  return (
+    <div
+      className="nous-diff-review-composer"
+      data-testid="diff-review-inline-composer"
+      onClick={(e) => e.stopPropagation()}
+    >
+      <div className="nous-diff-review-header">
+        <span className="nous-diff-review-range-pill mono">
+          <MessageSquarePlus size={11} />
+          <span>{rangeLabel}</span>
+        </span>
+        <span className="nous-diff-review-file-hint mono" title={filePath}>
+          {filePath}
+        </span>
+      </div>
+      <textarea
+        ref={textareaRef}
+        className="ui-textarea nous-diff-review-textarea"
+        rows={3}
+        value={draft}
+        placeholder="输入代码 Review 批注或修改要求… (⌘/Ctrl+Enter 添加，Esc 取消)"
+        onChange={(e) => setDraft(e.target.value)}
+        {...draftIme.compositionProps}
+        onKeyDown={(e) => {
+          if (draftIme.isImeEnterOrComposing(e)) return;
+          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+            e.preventDefault();
+            e.stopPropagation();
+            commit();
+            return;
+          }
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            onCancel();
+          }
+        }}
+      />
+      <div className="nous-diff-review-actions">
+        <span className="nous-diff-review-shortcut">⌘/Ctrl+Enter 保存 · Esc 取消</span>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" onClick={onCancel}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="ui-btn ui-btn-primary ui-btn-xs"
+            disabled={!canSubmit}
+            onClick={commit}
+          >
+            <Check size={12} />
+            <span>添加批注</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface InlineReviewCommentListProps {
+  comments: readonly DiffReviewComment[];
+  onEdit: (commentId: string, nextBody: string) => void;
+  onDelete: (commentId: string) => void;
+}
+
+function InlineReviewCommentList({
+  comments,
+  onEdit,
+  onDelete,
+}: InlineReviewCommentListProps) {
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState("");
+  const editIme = useImeCompositionGuard();
+
+  if (comments.length === 0) return null;
+
+  return (
+    <div className="nous-diff-review-list" onClick={(e) => e.stopPropagation()}>
+      {comments.map((comment) => {
+        const isEditing = editingId === comment.id;
+        const rangeLabel = formatDiffLineRange(comment.startLine, comment.endLine, comment.side);
+
+        return (
+          <div key={comment.id} className="nous-diff-review-card" data-testid="diff-review-comment-card">
+            <div className="nous-diff-review-card-top">
+              <span className="nous-diff-review-range-pill mono">
+                <MessageSquareText size={11} />
+                <span>{rangeLabel}</span>
+              </span>
+              {!isEditing && (
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    title="编辑批注"
+                    onClick={() => {
+                      setEditingId(comment.id);
+                      setEditDraft(comment.body);
+                    }}
+                  >
+                    <Pencil size={11} />
+                    <span>编辑</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    title="删除批注"
+                    style={{ color: "var(--status-danger)" }}
+                    onClick={() => onDelete(comment.id)}
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {isEditing ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
+                <textarea
+                  className="ui-textarea nous-diff-review-textarea"
+                  rows={3}
+                  autoFocus
+                  value={editDraft}
+                  onChange={(e) => setEditDraft(e.target.value)}
+                  {...editIme.compositionProps}
+                  onKeyDown={(e) => {
+                    if (editIme.isImeEnterOrComposing(e)) return;
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const clean = editDraft.trim();
+                      if (clean) {
+                        onEdit(comment.id, clean);
+                        setEditingId(null);
+                      }
+                      return;
+                    }
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setEditingId(null);
+                    }
+                  }}
+                />
+                <div className="nous-diff-review-actions">
+                  <span className="nous-diff-review-shortcut">⌘/Ctrl+Enter 保存 · Esc 取消</span>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      onClick={() => setEditingId(null)}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-primary ui-btn-xs"
+                      disabled={!editDraft.trim()}
+                      onClick={() => {
+                        const clean = editDraft.trim();
+                        if (!clean) return;
+                        onEdit(comment.id, clean);
+                        setEditingId(null);
+                      }}
+                    >
+                      <Check size={12} />
+                      <span>保存</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="nous-diff-review-card-body">{comment.body}</div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+interface ReviewableDiffFileBodyProps {
+  file: UnifiedDiffFile;
+  theme: "light" | "dark";
+  splitMode: boolean;
+  highlightEnabled: boolean;
+  wrapLines: boolean;
+  reviewEnabled: boolean;
+  fileComments: readonly DiffReviewComment[];
+  onAddComment: (input: {
+    file: UnifiedDiffFile;
+    side: DiffReviewSide;
+    startLine: number;
+    endLine: number;
+    body: string;
+  }) => void;
+  onEditComment: (commentId: string, nextBody: string) => void;
+  onDeleteComment: (commentId: string) => void;
+}
+
+const ReviewableDiffFileBody = memo(function ReviewableDiffFileBody({
+  file,
+  theme,
+  splitMode,
+  highlightEnabled,
+  wrapLines,
+  reviewEnabled,
+  fileComments,
+  onAddComment,
+  onEditComment,
+  onDeleteComment,
+}: ReviewableDiffFileBodyProps) {
+  const multiSelectRef = useRef<DiffViewWithMultiSelectRef | null>(null);
+  const widgetHookRef = useRef<DiffWidgetHook | null>(null);
+
+  const diffData = useMemo(
+    () => ({
+      oldFile: {
+        fileName: file.oldFileName || file.fileName,
+        fileLang: file.fileLang,
+      },
+      newFile: { fileName: file.fileName, fileLang: file.fileLang },
+      hunks: file.hunks,
+    }),
+    [file],
+  );
+
+  // CRITICAL `@git-diff-view/react@0.1.8` invariant:
+  // ALWAYS return `{ oldFile: {}, newFile: {} }` (never `undefined`) so deleting the last comment
+  // cleanly clears the library's internal reactivity store.
+  const extendData = useMemo(
+    () => buildExtendDataForFile(fileComments, file.fileName),
+    [fileComments, file.fileName],
+  );
+
+  const clearMultiSelection = useCallback(() => {
+    multiSelectRef.current?.clearSelection();
+    multiSelectRef.current?.setPreselectedLines({ old: [], new: [] });
+  }, []);
+
+  const handleCreateUseWidgetHook = useCallback((hook: DiffWidgetHook) => {
+    widgetHookRef.current = hook;
+  }, []);
+
+  const handleMultiSelectComplete = useCallback((result: MultiSelectResult) => {
+    if (result.range.endLineNumber <= result.range.startLineNumber) return;
+    const targetSide = result.range.side === "old" ? SplitSide.old : SplitSide.new;
+    const anchorLine = result.range.endLineNumber;
+    // Defer via queueMicrotask because DiffViewWithMultiSelect calls onMultiSelectComplete
+    // right BEFORE updating its internal multiResultRef with the final selected range.
+    queueMicrotask(() => {
+      widgetHookRef.current?.getReadonlyState().setWidget({
+        side: targetSide,
+        lineNumber: anchorLine,
+      });
+    });
+  }, []);
+
+  const renderWidgetLine = useCallback(
+    ({
+      lineNumber,
+      fromLineNumber,
+      side,
+      onClose,
+    }: {
+      lineNumber: number;
+      fromLineNumber: number;
+      side: SplitSide;
+      onClose: () => void;
+    }) => {
+      const reviewSide: DiffReviewSide = side === SplitSide.old ? "old" : "new";
+      const safeEnd =
+        Number.isFinite(lineNumber) && lineNumber >= 1 ? Math.floor(lineNumber) : 1;
+      const safeStart =
+        Number.isFinite(fromLineNumber) && fromLineNumber >= 1
+          ? Math.floor(fromLineNumber)
+          : safeEnd;
+      const startLine = Math.min(safeStart, safeEnd);
+      const endLine = Math.max(safeStart, safeEnd);
+
+      const handleClose = () => {
+        onClose();
+        clearMultiSelection();
+      };
+
+      return (
+        <InlineReviewComposer
+          filePath={file.fileName}
+          side={reviewSide}
+          startLine={startLine}
+          endLine={endLine}
+          onSubmit={(body) => {
+            onAddComment({
+              file,
+              side: reviewSide,
+              startLine,
+              endLine,
+              body,
+            });
+            handleClose();
+          }}
+          onCancel={handleClose}
+        />
+      );
+    },
+    [file, onAddComment, clearMultiSelection],
+  );
+
+  const renderExtendLine = useCallback(
+    ({ data }: { data: DiffReviewComment[] }) => {
+      if (!Array.isArray(data) || data.length === 0) return null;
+      return (
+        <InlineReviewCommentList
+          comments={data}
+          onEdit={onEditComment}
+          onDelete={onDeleteComment}
+        />
+      );
+    },
+    [onEditComment, onDeleteComment],
+  );
+
+  if (!reviewEnabled) {
+    return (
+      <DiffView
+        data={diffData}
+        diffViewTheme={theme}
+        diffViewMode={splitMode ? DiffModeEnum.Split : DiffModeEnum.Unified}
+        diffViewHighlight={highlightEnabled}
+        diffViewFontSize={12}
+        diffViewWrap={wrapLines}
+      />
+    );
+  }
+
+  return (
+    <DiffViewWithMultiSelect<DiffReviewComment[]>
+      ref={multiSelectRef}
+      data={diffData}
+      diffViewTheme={theme}
+      diffViewMode={splitMode ? DiffModeEnum.Split : DiffModeEnum.Unified}
+      diffViewHighlight={highlightEnabled}
+      diffViewFontSize={12}
+      diffViewWrap={wrapLines}
+      enableMultiSelect={true}
+      diffViewAddWidget={true}
+      extendData={extendData}
+      onCreateUseWidgetHook={handleCreateUseWidgetHook}
+      onMultiSelectComplete={handleMultiSelectComplete}
+      renderWidgetLine={renderWidgetLine}
+      renderExtendLine={renderExtendLine}
+    />
+  );
+});
+
 export interface DiffViewerPanelProps {
   rawDiff: string;
   theme: "light" | "dark";
@@ -116,7 +538,25 @@ export interface DiffViewerPanelProps {
   targetRefName?: string | null;
   onRollback?: () => Promise<void>;
   rollingBack?: boolean;
+  /** Active session ID enabling inline Diff review comments (P0-2). Omit for read-only Diff viewers. */
+  reviewSessionId?: string | null;
+  /** Current Hub URL used to namespace sessionStorage drafts cleanly across Hubs. */
+  reviewHubUrl?: string;
+  /** True when the active session has an in-flight turn (offers mid-run Steer vs new Turn dispatch). */
+  reviewSessionRunning?: boolean;
+  /** Human-readable diff scope label included in the formatted review prompt. */
+  reviewContextLabel?: string;
+  /** Optional git branch name included in the formatted review prompt. */
+  reviewBranchName?: string | null;
+  /** Dispatches formatted Markdown review comments to the active Agent session; resolves `true` on success. */
+  onSendReviewComments?: (payload: {
+    markdown: string;
+    commentCount: number;
+    mode: DiffReviewDispatchMode;
+  }) => Promise<boolean>;
 }
+
+const EMPTY_COMMENT_LIST: readonly DiffReviewComment[] = [];
 
 export function DiffViewerPanel({
   rawDiff,
@@ -130,6 +570,12 @@ export function DiffViewerPanel({
   targetRefName = null,
   onRollback,
   rollingBack = false,
+  reviewSessionId = null,
+  reviewHubUrl,
+  reviewSessionRunning = false,
+  reviewContextLabel,
+  reviewBranchName = null,
+  onSendReviewComments,
 }: DiffViewerPanelProps) {
   const confirm = useConfirm();
   const [splitMode, setSplitMode] = useState(false);
@@ -138,6 +584,33 @@ export function DiffViewerPanel({
   const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>({});
   const [highlightOverrides, setHighlightOverrides] = useState<Record<string, boolean>>({});
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  // Inline review comments state (P0-2)
+  const reviewEnabled = Boolean(reviewSessionId && onSendReviewComments);
+  const [reviewComments, setReviewComments] = useState<DiffReviewComment[]>(() =>
+    reviewSessionId ? loadDiffReviewComments(reviewHubUrl, reviewSessionId) : [],
+  );
+  const [dispatchMode, setDispatchMode] = useState<DiffReviewDispatchMode>(() =>
+    reviewSessionRunning ? "steer" : "turn",
+  );
+  const [sendingReview, setSendingReview] = useState(false);
+  const [reviewPopoverOpen, setReviewPopoverOpen] = useState(false);
+
+  // Reload sessionStorage drafts cleanly whenever session or Hub changes
+  useEffect(() => {
+    if (!reviewSessionId) {
+      setReviewComments([]);
+      setReviewPopoverOpen(false);
+      return;
+    }
+    setReviewComments(loadDiffReviewComments(reviewHubUrl, reviewSessionId));
+    setReviewPopoverOpen(false);
+  }, [reviewHubUrl, reviewSessionId]);
+
+  // Default to mid-run Steer when session transitions to running, and back to Turn when idle
+  useEffect(() => {
+    setDispatchMode(reviewSessionRunning ? "steer" : "turn");
+  }, [reviewSessionRunning]);
 
   const files = useMemo(() => splitUnifiedDiffByFile(rawDiff), [rawDiff]);
   const totals = useMemo(
@@ -151,6 +624,26 @@ export function DiffViewerPanel({
 
   const largeDiffMode = useMemo(() => isLargeDiff(files), [files]);
   const defaultExpandedKeys = useMemo(() => computeDefaultExpandedFileKeys(files), [files]);
+
+  const commentsByFile = useMemo(() => {
+    const map = new Map<string, DiffReviewComment[]>();
+    for (const c of reviewComments) {
+      const list = map.get(c.filePath);
+      if (list) list.push(c);
+      else map.set(c.filePath, [c]);
+    }
+    return map;
+  }, [reviewComments]);
+
+  const fileKeyByPath = useMemo(() => {
+    const map = new Map<string, string>();
+    files.forEach((f, idx) => {
+      if (!map.has(f.fileName)) {
+        map.set(f.fileName, `${f.fileName}_${idx}`);
+      }
+    });
+    return map;
+  }, [files]);
 
   // Prune stale collapse/highlight overrides when files are removed/cleared, preserving user state across silent updates
   useEffect(() => {
@@ -221,12 +714,140 @@ export function DiffViewerPanel({
     setExpandedOverrides(next);
   };
 
-  const scrollToFile = (key: string) => {
+  const scrollToFile = useCallback((key: string) => {
     setExpandedOverrides((prev) => ({ ...prev, [key]: true }));
     window.requestAnimationFrame(() => {
       cardRefs.current[key]?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
-  };
+  }, []);
+
+  const handleAddReviewComment = useCallback(
+    (input: {
+      file: UnifiedDiffFile;
+      side: DiffReviewSide;
+      startLine: number;
+      endLine: number;
+      body: string;
+    }) => {
+      if (!reviewSessionId) return;
+      const cleanBody = input.body.trim();
+      if (!cleanBody) return;
+      const now = Date.now();
+      const lo = Math.max(1, Math.min(input.startLine, input.endLine));
+      const hi = Math.max(lo, Math.max(input.startLine, input.endLine));
+      const snippet = extractDiffCodeSnippet(input.file.hunks, input.side, lo, hi);
+      const nextComment: DiffReviewComment = {
+        id: `drc_${now}_${Math.random().toString(36).slice(2, 7)}`,
+        sessionId: reviewSessionId,
+        filePath: input.file.fileName,
+        ...(input.file.oldFileName && input.file.oldFileName !== input.file.fileName
+          ? { oldFilePath: input.file.oldFileName }
+          : {}),
+        fileLang: input.file.fileLang || "plaintext",
+        side: input.side,
+        startLine: lo,
+        endLine: hi,
+        codeSnippet: snippet,
+        body: cleanBody,
+        createdAt: now,
+        updatedAt: now,
+      };
+      setReviewComments((prev) => {
+        const next = [...prev, nextComment];
+        saveDiffReviewComments(reviewHubUrl, reviewSessionId, next);
+        return next;
+      });
+    },
+    [reviewHubUrl, reviewSessionId],
+  );
+
+  const handleEditReviewComment = useCallback(
+    (commentId: string, nextBody: string) => {
+      if (!reviewSessionId) return;
+      const cleanBody = nextBody.trim();
+      if (!cleanBody) return;
+      const now = Date.now();
+      setReviewComments((prev) => {
+        const next = prev.map((c) =>
+          c.id === commentId ? { ...c, body: cleanBody, updatedAt: now } : c,
+        );
+        saveDiffReviewComments(reviewHubUrl, reviewSessionId, next);
+        return next;
+      });
+    },
+    [reviewHubUrl, reviewSessionId],
+  );
+
+  const handleDeleteReviewComment = useCallback(
+    (commentId: string) => {
+      if (!reviewSessionId) return;
+      setReviewComments((prev) => {
+        const next = prev.filter((c) => c.id !== commentId);
+        saveDiffReviewComments(reviewHubUrl, reviewSessionId, next);
+        return next;
+      });
+    },
+    [reviewHubUrl, reviewSessionId],
+  );
+
+  const handleClearAllReviewComments = useCallback(async () => {
+    if (!reviewSessionId || reviewComments.length === 0) return;
+    const ok = await confirm({
+      title: `清空全部 ${reviewComments.length} 条 Review 批注？`,
+      description: "清空后将移除当前会话尚未发送的所有行内 Diff 批注草稿，此操作不可撤销。",
+      confirmLabel: "清空全部",
+      variant: "danger",
+    });
+    if (!ok) return;
+    setReviewComments([]);
+    clearDiffReviewComments(reviewHubUrl, reviewSessionId);
+    setReviewPopoverOpen(false);
+  }, [confirm, reviewComments.length, reviewHubUrl, reviewSessionId]);
+
+  const handleSendReviewComments = useCallback(async () => {
+    if (!reviewEnabled || !reviewSessionId || !onSendReviewComments) return;
+    if (reviewComments.length === 0 || sendingReview) return;
+
+    const markdown = formatDiffReviewPrompt({
+      comments: reviewComments,
+      diffContextLabel: reviewContextLabel,
+      branchName: reviewBranchName,
+      mergeBaseOid,
+    });
+    if (!markdown) return;
+
+    const mode: DiffReviewDispatchMode = reviewSessionRunning ? dispatchMode : "turn";
+    setSendingReview(true);
+    try {
+      const ok = await onSendReviewComments({
+        markdown,
+        commentCount: reviewComments.length,
+        mode,
+      });
+      // Clear-on-success invariant: clear stored drafts ONLY after dispatch resolves `true`
+      if (ok) {
+        setReviewComments([]);
+        clearDiffReviewComments(reviewHubUrl, reviewSessionId);
+        setReviewPopoverOpen(false);
+      }
+    } catch {
+      // Preserve all drafts on unexpected error; caller surfaces toast error
+    } finally {
+      setSendingReview(false);
+    }
+  }, [
+    reviewEnabled,
+    reviewSessionId,
+    onSendReviewComments,
+    reviewComments,
+    sendingReview,
+    reviewContextLabel,
+    reviewBranchName,
+    mergeBaseOid,
+    reviewSessionRunning,
+    dispatchMode,
+    reviewHubUrl,
+  ]);
 
   async function handleConfirmRollback() {
     if (!onRollback || targetTurnIndex === null || !targetRefName) return;
@@ -242,6 +863,240 @@ export function DiffViewerPanel({
     await onRollback();
   }
 
+  const reviewActionBar = reviewEnabled ? (
+    <div
+      className="nous-diff-review-toolbar"
+      data-testid="diff-review-toolbar"
+    >
+      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
+        <Popover.Root open={reviewPopoverOpen} onOpenChange={setReviewPopoverOpen}>
+          <Popover.Trigger asChild>
+            <button
+              type="button"
+              className={`ui-btn ui-btn-xs ${reviewComments.length > 0 ? "ui-btn-ok" : ""}`}
+              title={
+                reviewComments.length > 0
+                  ? `查看或管理 ${reviewComments.length} 条待发送 Review 批注`
+                  : "悬停代码行点击 + 或拖动行号添加行内 Review 批注"
+              }
+            >
+              <MessageSquareText size={12} />
+              <span>待发批注</span>
+              <span
+                className={`ui-badge mono ${reviewComments.length > 0 ? "ui-badge-accent" : ""}`}
+                style={{ fontSize: 10.5 }}
+              >
+                {reviewComments.length}
+              </span>
+            </button>
+          </Popover.Trigger>
+          <Popover.Portal>
+            <Popover.Content
+              className="radix-menu"
+              sideOffset={6}
+              align="start"
+              style={{
+                width: 340,
+                maxWidth: "calc(100vw - 24px)",
+                padding: 8,
+                display: "flex",
+                flexDirection: "column",
+                gap: 6,
+                zIndex: 70,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  padding: "2px 4px 6px",
+                  borderBottom: "1px solid var(--border-hairline)",
+                }}
+              >
+                <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-primary)" }}>
+                  待发送 Review 批注 ({reviewComments.length})
+                </span>
+                {reviewComments.length > 0 && (
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    style={{ color: "var(--status-danger)" }}
+                    onClick={() => void handleClearAllReviewComments()}
+                  >
+                    <Trash2 size={11} />
+                    <span>清空全部</span>
+                  </button>
+                )}
+              </div>
+
+              {reviewComments.length === 0 ? (
+                <div style={{ padding: "10px 6px", fontSize: 12, color: "var(--text-muted)", lineHeight: 1.55 }}>
+                  暂无批注。悬停任意代码行点击左侧 <strong>+</strong>，或按住行号拖选多行即可添加行内 Review 批注。
+                </div>
+              ) : (
+                <div
+                  style={{
+                    maxHeight: 280,
+                    overflowY: "auto",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                  }}
+                >
+                  {reviewComments.map((c) => {
+                    const targetKey = fileKeyByPath.get(c.filePath);
+                    return (
+                      <div
+                        key={c.id}
+                        style={{
+                          display: "flex",
+                          alignItems: "flex-start",
+                          justifyContent: "space-between",
+                          gap: 6,
+                          padding: "6px 8px",
+                          borderRadius: "var(--radius-sm)",
+                          border: "1px solid var(--border-hairline)",
+                          background: "var(--bg-subtle)",
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (targetKey) {
+                              scrollToFile(targetKey);
+                              setReviewPopoverOpen(false);
+                            }
+                          }}
+                          disabled={!targetKey}
+                          title={targetKey ? `跳转到 ${c.filePath}` : `${c.filePath}（不在当前 Diff 视图中）`}
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            border: "none",
+                            background: "transparent",
+                            padding: 0,
+                            textAlign: "left",
+                            cursor: targetKey ? "pointer" : "default",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 3,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                            <span
+                              className="mono"
+                              style={{
+                                fontSize: 11,
+                                fontWeight: 600,
+                                color: "var(--text-primary)",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {c.filePath}
+                            </span>
+                            <span className="ui-badge ui-badge-accent mono" style={{ fontSize: 10, flexShrink: 0 }}>
+                              {formatDiffLineRange(c.startLine, c.endLine, c.side)}
+                            </span>
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11.5,
+                              color: "var(--text-secondary)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              display: "-webkit-box",
+                              WebkitLineClamp: 2,
+                              WebkitBoxOrient: "vertical",
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {c.body}
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          title="删除此批注"
+                          style={{ color: "var(--status-danger)", flexShrink: 0 }}
+                          onClick={() => handleDeleteReviewComment(c.id)}
+                        >
+                          <X size={12} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </Popover.Content>
+          </Popover.Portal>
+        </Popover.Root>
+
+        {reviewComments.length === 0 && (
+          <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+            悬停行号点击 + 或拖动多行添加 Review 批注
+          </span>
+        )}
+      </div>
+
+      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", flexShrink: 0 }}>
+        {reviewSessionRunning && reviewComments.length > 0 && (
+          <div className="nous-segmented" style={{ display: "inline-flex", gap: 2 }}>
+            <button
+              type="button"
+              className="nous-segmented-item"
+              data-active={dispatchMode === "steer" ? "true" : "false"}
+              style={{ fontSize: 11, padding: "2px 7px" }}
+              onClick={() => setDispatchMode("steer")}
+              title="将批注作为运行中实时纠偏指令发给正在执行的 Agent（若已结束则自动回退为新一轮）"
+            >
+              实时纠偏
+            </button>
+            <button
+              type="button"
+              className="nous-segmented-item"
+              data-active={dispatchMode === "turn" ? "true" : "false"}
+              style={{ fontSize: 11, padding: "2px 7px" }}
+              onClick={() => setDispatchMode("turn")}
+              title="作为新对话轮次发送给 Agent"
+            >
+              新开一轮
+            </button>
+          </div>
+        )}
+
+        <button
+          type="button"
+          className="ui-btn ui-btn-primary ui-btn-xs"
+          data-testid="diff-review-send-btn"
+          disabled={reviewComments.length === 0 || sendingReview}
+          onClick={() => void handleSendReviewComments()}
+          title={
+            reviewComments.length === 0
+              ? "先在代码行上添加至少一条批注"
+              : reviewSessionRunning && dispatchMode === "steer"
+                ? `通过实时纠偏发送 ${reviewComments.length} 条 Review 批注给 Agent`
+                : `一键将 ${reviewComments.length} 条 Review 批注发送给当前 Agent`
+          }
+        >
+          {sendingReview ? <Loader2 size={12} className="animate-spin" /> : <Send size={12} />}
+          <span>
+            {sendingReview
+              ? "发送中..."
+              : reviewComments.length === 0
+                ? "发送批注给 Agent"
+                : reviewSessionRunning && dispatchMode === "steer"
+                  ? `发送 ${reviewComments.length} 条批注 (纠偏)`
+                  : `发送 ${reviewComments.length} 条批注给 Agent`}
+          </span>
+        </button>
+      </div>
+    </div>
+  ) : null;
+
   // Only show full skeleton on initial load when no diff content is currently displayed
   if (loading && !rawDiff) {
     return (
@@ -255,25 +1110,31 @@ export function DiffViewerPanel({
 
   if (error && files.length === 0) {
     return (
-      <div
-        style={{
-          margin: 14,
-          padding: 12,
-          borderRadius: "var(--radius-md)",
-          background: "var(--status-danger-bg)",
-          color: "var(--status-danger)",
-          fontSize: 12,
-        }}
-      >
-        {error}
+      <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
+        {reviewComments.length > 0 && reviewActionBar}
+        <div
+          style={{
+            margin: 14,
+            padding: 12,
+            borderRadius: "var(--radius-md)",
+            background: "var(--status-danger-bg)",
+            color: "var(--status-danger)",
+            fontSize: 12,
+          }}
+        >
+          {error}
+        </div>
       </div>
     );
   }
 
   if (files.length === 0) {
     return (
-      <div style={{ padding: 24, textAlign: "center", color: "var(--text-muted)", fontSize: 13 }}>
-        {emptyMessage ?? "当前对比区间内无文件变更。"}
+      <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0 }}>
+        {reviewComments.length > 0 && reviewActionBar}
+        <div style={{ padding: 24, textAlign: "center", color: "var(--text-muted)", fontSize: 13 }}>
+          {emptyMessage ?? "当前对比区间内无文件变更。"}
+        </div>
       </div>
     );
   }
@@ -411,6 +1272,9 @@ export function DiffViewerPanel({
         </div>
       </div>
 
+      {/* Inline Review Comments Action Strip (P0-2) */}
+      {reviewActionBar}
+
       {/* Large-diff OOM protection info bar */}
       {largeDiffMode && (
         <div
@@ -450,6 +1314,9 @@ export function DiffViewerPanel({
         >
           {files.map((file, idx) => {
             const key = `${file.fileName}_${idx}`;
+            const fileCommentCount = reviewEnabled
+              ? (commentsByFile.get(file.fileName)?.length ?? 0)
+              : 0;
             return (
               <button
                 key={key}
@@ -483,12 +1350,18 @@ export function DiffViewerPanel({
                 >
                   {file.fileName}
                 </span>
-                <span className="mono" style={{ fontSize: 11, flexShrink: 0 }}>
+                <span className="mono" style={{ fontSize: 11, flexShrink: 0, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  {fileCommentCount > 0 && (
+                    <span className="ui-badge ui-badge-accent" title={`${fileCommentCount} 条待发批注`}>
+                      <MessageSquareText size={10} />
+                      <span>{fileCommentCount}</span>
+                    </span>
+                  )}
                   {file.isBinary ? (
                     <span className="ui-badge">Binary</span>
                   ) : (
                     <>
-                      <span style={{ color: "var(--status-ok)", marginRight: 5 }}>+{file.additions}</span>
+                      <span style={{ color: "var(--status-ok)" }}>+{file.additions}</span>
                       <span style={{ color: "var(--status-danger)" }}>-{file.deletions}</span>
                     </>
                   )}
@@ -518,6 +1391,9 @@ export function DiffViewerPanel({
           const totalLines = file.lineCount ?? file.additions + file.deletions;
           const isHugeHighlightFile = shouldDisableSyntaxHighlightByDefault(file);
           const highlightEnabled = isFileHighlightEnabled(file, key);
+          const fileComments = reviewEnabled
+            ? (commentsByFile.get(file.fileName) ?? EMPTY_COMMENT_LIST)
+            : EMPTY_COMMENT_LIST;
 
           return (
             <div
@@ -594,6 +1470,17 @@ export function DiffViewerPanel({
                 </button>
 
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                  {fileComments.length > 0 && (
+                    <span
+                      className="ui-badge ui-badge-accent mono"
+                      title={`该文件有 ${fileComments.length} 条待发送 Review 批注`}
+                      style={{ fontSize: 10.5 }}
+                    >
+                      <MessageSquareText size={10} />
+                      <span>{fileComments.length}</span>
+                    </span>
+                  )}
+
                   {expanded && isHugeHighlightFile && !file.isBinary && file.hunks.length > 0 && (
                     <button
                       type="button"
@@ -635,20 +1522,17 @@ export function DiffViewerPanel({
                   </div>
                 ) : (
                   <div style={{ overflowX: "auto" }}>
-                    <DiffView
-                      data={{
-                        oldFile: {
-                          fileName: file.oldFileName || file.fileName,
-                          fileLang: file.fileLang,
-                        },
-                        newFile: { fileName: file.fileName, fileLang: file.fileLang },
-                        hunks: file.hunks,
-                      }}
-                      diffViewTheme={theme}
-                      diffViewMode={splitMode ? DiffModeEnum.Split : DiffModeEnum.Unified}
-                      diffViewHighlight={highlightEnabled}
-                      diffViewFontSize={12}
-                      diffViewWrap={wrapLines}
+                    <ReviewableDiffFileBody
+                      file={file}
+                      theme={theme}
+                      splitMode={splitMode}
+                      highlightEnabled={highlightEnabled}
+                      wrapLines={wrapLines}
+                      reviewEnabled={reviewEnabled}
+                      fileComments={fileComments}
+                      onAddComment={handleAddReviewComment}
+                      onEditComment={handleEditReviewComment}
+                      onDeleteComment={handleDeleteReviewComment}
                     />
                   </div>
                 )

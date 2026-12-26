@@ -1,0 +1,49 @@
+import { Hono } from "hono";
+import type { HubContext } from "../context.js";
+import { registerBotRoutes } from "./bots.js";
+import { registerBrowserCuaRoutes } from "./browser-cua.js";
+import { registerCronDecisionsLifecycleRoutes } from "./cron-decisions-lifecycle.js";
+import { registerDesktopCuaRoutes } from "./desktop-cua.js";
+import {
+  registerHealthBootstrapRoutes,
+  registerSpaCatchAllRoute,
+} from "./health-bootstrap.js";
+import { registerHookRoutes } from "./hooks.js";
+import { registerKnowledgeRoutes } from "./knowledge.js";
+import { registerMiddlewareAndPreAuthRoutes } from "./middleware.js";
+import { registerNodeRoutes } from "./nodes.js";
+import { registerObservatoryRoutes } from "./observatory.js";
+import { registerProjectsAndWorkstreamsRoutes } from "./projects-workstreams.js";
+import { registerProviderRoutes } from "./providers.js";
+import { registerRelayRoutes } from "./relay.js";
+import { registerSessionRoutes } from "./sessions.js";
+import { registerWorktreesGitPtyRoutes } from "./worktrees-git-pty.js";
+
+/**
+ * Composes the Hub Hono application in strict middleware and route precedence order:
+ * 1. Global error handler, CORS, pre-auth routes, gzip middleware, mandatory `/api/v1/*` auth
+ * 2. Domain REST route registrars (with static `/search` before `:id`)
+ * 3. Optional built Web PWA SPA `*` catch-all LAST
+ */
+export function buildHubHttpApp(ctx: HubContext): Hono {
+  const app = new Hono();
+
+  registerMiddlewareAndPreAuthRoutes(app, ctx);
+  registerHealthBootstrapRoutes(app, ctx);
+  registerNodeRoutes(app, ctx);
+  registerBotRoutes(app, ctx);
+  registerProviderRoutes(app, ctx);
+  registerSessionRoutes(app, ctx);
+  registerProjectsAndWorkstreamsRoutes(app, ctx);
+  registerWorktreesGitPtyRoutes(app, ctx);
+  registerKnowledgeRoutes(app, ctx);
+  registerCronDecisionsLifecycleRoutes(app, ctx);
+  registerObservatoryRoutes(app, ctx);
+  registerBrowserCuaRoutes(app, ctx);
+  registerDesktopCuaRoutes(app, ctx);
+  registerHookRoutes(app, ctx);
+  registerRelayRoutes(app, ctx);
+  registerSpaCatchAllRoute(app, ctx);
+
+  return app;
+}

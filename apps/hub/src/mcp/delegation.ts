@@ -1,0 +1,443 @@
+import { randomUUID } from "node:crypto";
+import { redactSecrets } from "@nous/knowledge";
+import {
+  DelegationWakePolicySchema,
+  SessionContextModeSchema,
+  type DelegationWakePolicy,
+} from "@nous/protocol";
+import type {
+  DelegatedTaskInput,
+  HubContext,
+  PreparedDelegatedTask,
+} from "../context.js";
+
+/**
+ * Registers the 3 `delegation` MCP tools:
+ * - `nous_bot_delegate`
+ * - `nous_bot_delegate_batch`
+ * - `nous_session_send`
+ */
+export function registerDelegationMcpTools(ctx: HubContext): void {
+  // L1: Cross-Bot non-blocking task delegation with workstream inheritance, worktree provisioning & monotonic permission narrowing
+  ctx.tools.registerTool(
+    {
+      name: "nous_bot_delegate",
+      description:
+        "Delegate a task non-blocking to another Bot (on any connected Node) by creating or reusing a child session linked to the caller session. Inherits workstreamId, optionally provisions/reuses project worktrees, enforces monotonic permission narrowing, and wakes the parent when done.",
+      level: "L1",
+      group: "delegation",
+      inputSchema: {
+        type: "object",
+        properties: {
+          targetBot: { type: "string", description: "Target Bot ID, name, or slug" },
+          prompt: { type: "string", description: "Task prompt for the delegated Bot" },
+          cwd: {
+            type: "string",
+            description: "Optional working directory (defaults to worktree or target Bot homeDir)",
+          },
+          nodeId: { type: "string", description: "Optional override Node ID" },
+          entityKey: { type: "string", description: "Optional entity key for cycle detection" },
+          targetSessionId: {
+            type: "string",
+            description: "Optional existing child session ID to reuse",
+          },
+          workstreamId: {
+            type: "string",
+            description: "Optional workstream ID override (defaults to caller session workstreamId)",
+          },
+          stageTag: {
+            type: "string",
+            description: "Optional stage label (e.g. research, dev, bugfix, review)",
+          },
+          contextMode: { type: "string", enum: ["standard", "minimal"] },
+          projectId: {
+            type: "string",
+            description: "Optional project ID/name to provision or attach a worktree",
+          },
+          worktreeMode: {
+            type: "string",
+            enum: ["new_worktree", "existing_worktree", "main_checkout"],
+          },
+          createWorktree: { type: "boolean" },
+          branch: { type: "string" },
+          baseRef: { type: "string" },
+          worktreeId: { type: "string" },
+          worktreePath: { type: "string" },
+          useSandbox: { type: "boolean" },
+        },
+        required: ["targetBot", "prompt"],
+      },
+    },
+    async (args, toolCtx) => {
+      const callerSess = ctx.orchestrator.getSession(toolCtx.sessionId);
+      if (!callerSess) {
+        throw new Error(`SESSION_NOT_FOUND: ${toolCtx.sessionId}`);
+      }
+      const prepared = await ctx.services.delegation.prepareDelegatedTask(callerSess, {
+        targetBot: String(args.targetBot ?? ""),
+        prompt: String(args.prompt ?? ""),
+        cwd: typeof args.cwd === "string" ? args.cwd : undefined,
+        nodeId: typeof args.nodeId === "string" ? args.nodeId : undefined,
+        entityKey: typeof args.entityKey === "string" ? args.entityKey : undefined,
+        targetSessionId: typeof args.targetSessionId === "string" ? args.targetSessionId : undefined,
+        workstreamId: typeof args.workstreamId === "string" ? args.workstreamId : undefined,
+        stageTag: typeof args.stageTag === "string" ? args.stageTag : undefined,
+        contextMode:
+          args.contextMode === "standard" || args.contextMode === "minimal"
+            ? args.contextMode
+            : undefined,
+        projectId: typeof args.projectId === "string" ? args.projectId : undefined,
+        worktreeMode:
+          args.worktreeMode === "new_worktree" ||
+          args.worktreeMode === "existing_worktree" ||
+          args.worktreeMode === "main_checkout"
+            ? args.worktreeMode
+            : undefined,
+        createWorktree: typeof args.createWorktree === "boolean" ? args.createWorktree : undefined,
+        branch: typeof args.branch === "string" ? args.branch : undefined,
+        baseRef: typeof args.baseRef === "string" ? args.baseRef : undefined,
+        worktreeId: typeof args.worktreeId === "string" ? args.worktreeId : undefined,
+        worktreePath: typeof args.worktreePath === "string" ? args.worktreePath : undefined,
+        useSandbox: typeof args.useSandbox === "boolean" ? args.useSandbox : undefined,
+      });
+
+      let receipt;
+      try {
+        receipt = await ctx.services.turnLifecycle.submitTurnWithBriefRefreshAsync({
+          callerId: `delegate:${toolCtx.sessionId}`,
+          requestId: `del_${randomUUID().slice(0, 12)}`,
+          sessionId: prepared.childSess.id,
+          userPrompt: prepared.prompt,
+          cwd: prepared.cwd,
+          permissionLevel: toolCtx.permissionLevel,
+          useSandbox: prepared.useSandbox,
+        });
+      } catch (err) {
+        await ctx.services.delegation.rollbackPreparedTask(prepared);
+        throw err;
+      }
+
+      return {
+        toolCategory: "delegate" as const,
+        delegatedSessionId: receipt.sessionId,
+        childSessionId: receipt.sessionId,
+        runId: receipt.runId,
+        jobId: receipt.jobId,
+        targetBotId: prepared.targetBot.id,
+        targetBotName: prepared.targetBot.name,
+        targetNodeId: prepared.childSess.nodeId,
+        delegationDepth: prepared.childSess.delegationDepth,
+        workstreamId: prepared.childSess.workstreamId,
+        stageTag: prepared.childSess.stageTag,
+        contextMode: prepared.childSess.contextMode,
+        ...(prepared.childSess.projectId ? { projectId: prepared.childSess.projectId } : {}),
+        ...(prepared.childSess.worktreeId ? { worktreeId: prepared.childSess.worktreeId } : {}),
+        ...(prepared.childSess.worktreePath
+          ? { worktreePath: prepared.childSess.worktreePath }
+          : {}),
+        ...(prepared.childSess.branchName ? { branchName: prepared.childSess.branchName } : {}),
+      };
+    },
+  );
+
+  // L1: Batch parallel fan-out delegation with barrier wake policy (`wait_all_or_error` | `wait_all` | `immediate`)
+  ctx.tools.registerTool(
+    {
+      name: "nous_bot_delegate_batch",
+      description:
+        "Fan out multiple delegated Bot tasks in parallel as a coordinated batch. Controls parent wakeup with `wakePolicy` (`wait_all_or_error` default, `wait_all`, or `immediate`) and enforces monotonic permission narrowing.",
+      level: "L1",
+      group: "delegation",
+      inputSchema: {
+        type: "object",
+        properties: {
+          tasks: {
+            type: "array",
+            minItems: 1,
+            items: {
+              type: "object",
+              properties: {
+                targetBot: { type: "string" },
+                prompt: { type: "string" },
+                cwd: { type: "string" },
+                nodeId: { type: "string" },
+                entityKey: { type: "string" },
+                targetSessionId: { type: "string" },
+                workstreamId: { type: "string" },
+                stageTag: { type: "string" },
+                contextMode: { type: "string", enum: ["standard", "minimal"] },
+                projectId: { type: "string" },
+                worktreeMode: {
+                  type: "string",
+                  enum: ["new_worktree", "existing_worktree", "main_checkout"],
+                },
+                createWorktree: { type: "boolean" },
+                branch: { type: "string" },
+                baseRef: { type: "string" },
+                worktreePath: { type: "string" },
+                useSandbox: { type: "boolean" },
+              },
+              required: ["targetBot", "prompt"],
+            },
+          },
+          wakePolicy: {
+            type: "string",
+            enum: ["wait_all_or_error", "wait_all", "immediate"],
+            default: "wait_all_or_error",
+          },
+        },
+        required: ["tasks"],
+      },
+    },
+    async (args, toolCtx) => {
+      const callerSess = ctx.orchestrator.getSession(toolCtx.sessionId);
+      if (!callerSess) {
+        throw new Error(`SESSION_NOT_FOUND: ${toolCtx.sessionId}`);
+      }
+      const rawTasks = Array.isArray(args.tasks) ? args.tasks : [];
+      if (rawTasks.length === 0) {
+        throw new Error("tasks must be a non-empty array");
+      }
+      const wakePolicy: DelegationWakePolicy = DelegationWakePolicySchema.parse(
+        args.wakePolicy ?? "wait_all_or_error",
+      );
+
+      // Parse & pre-validate ALL tasks BEFORE creating any remote worktree or child session
+      const normalizedTasks: DelegatedTaskInput[] = rawTasks.map((item) => {
+        const obj = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
+        return {
+          targetBot: String(obj.targetBot ?? ""),
+          prompt: String(obj.prompt ?? ""),
+          cwd: typeof obj.cwd === "string" ? obj.cwd : undefined,
+          nodeId: typeof obj.nodeId === "string" ? obj.nodeId : undefined,
+          entityKey: typeof obj.entityKey === "string" ? obj.entityKey : undefined,
+          targetSessionId:
+            typeof obj.targetSessionId === "string" ? obj.targetSessionId : undefined,
+          workstreamId: typeof obj.workstreamId === "string" ? obj.workstreamId : undefined,
+          stageTag: typeof obj.stageTag === "string" ? obj.stageTag : undefined,
+          contextMode:
+            obj.contextMode !== undefined
+              ? SessionContextModeSchema.parse(obj.contextMode)
+              : undefined,
+          projectId: typeof obj.projectId === "string" ? obj.projectId : undefined,
+          worktreeMode:
+            obj.worktreeMode !== undefined
+              ? (obj.worktreeMode as DelegatedTaskInput["worktreeMode"])
+              : undefined,
+          createWorktree: typeof obj.createWorktree === "boolean" ? obj.createWorktree : undefined,
+          branch: typeof obj.branch === "string" ? obj.branch : undefined,
+          baseRef: typeof obj.baseRef === "string" ? obj.baseRef : undefined,
+          worktreeId: typeof obj.worktreeId === "string" ? obj.worktreeId : undefined,
+          worktreePath: typeof obj.worktreePath === "string" ? obj.worktreePath : undefined,
+          useSandbox: typeof obj.useSandbox === "boolean" ? obj.useSandbox : undefined,
+        };
+      });
+
+      const batchNewWorktreeKeys = new Set<string>();
+      for (const task of normalizedTasks) {
+        ctx.services.delegation.validateDelegatedTask(callerSess, task, batchNewWorktreeKeys);
+      }
+
+      // Prepare all child sessions & worktrees; roll back already-created worktrees/sessions on partial failure
+      const preparedList: PreparedDelegatedTask[] = [];
+      try {
+        for (const task of normalizedTasks) {
+          const prepared = await ctx.services.delegation.prepareDelegatedTask(callerSess, task);
+          preparedList.push(prepared);
+        }
+      } catch (err) {
+        for (const created of [...preparedList].reverse()) {
+          await ctx.services.delegation.rollbackPreparedTask(created);
+        }
+        throw err;
+      }
+
+      const batch = ctx.orchestrator.createDelegationBatch({
+        parentSessionId: toolCtx.sessionId,
+        workstreamId: callerSess.workstreamId ?? null,
+        wakePolicy,
+        expectedSessions: preparedList.map((p) => p.childSess.id),
+      });
+
+      const tasksOut: Array<Record<string, unknown>> = [];
+      try {
+        for (const prepared of preparedList) {
+          const receipt = await ctx.services.turnLifecycle.submitTurnWithBriefRefreshAsync({
+            callerId: `delegate_batch:${batch.id}:${toolCtx.sessionId}`,
+            requestId: `delb_${batch.id}_${randomUUID().slice(0, 8)}`,
+            sessionId: prepared.childSess.id,
+            userPrompt: prepared.prompt,
+            cwd: prepared.cwd,
+            permissionLevel: toolCtx.permissionLevel,
+            useSandbox: prepared.useSandbox,
+          });
+          tasksOut.push({
+            toolCategory: "delegate",
+            delegatedSessionId: receipt.sessionId,
+            batchId: batch.id,
+            childSessionId: receipt.sessionId,
+            runId: receipt.runId,
+            jobId: receipt.jobId,
+            targetBotId: prepared.targetBot.id,
+            targetBotName: prepared.targetBot.name,
+            targetNodeId: prepared.childSess.nodeId,
+            delegationDepth: prepared.childSess.delegationDepth,
+            workstreamId: prepared.childSess.workstreamId,
+            stageTag: prepared.childSess.stageTag,
+            contextMode: prepared.childSess.contextMode,
+            ...(prepared.childSess.projectId ? { projectId: prepared.childSess.projectId } : {}),
+            ...(prepared.childSess.worktreeId ? { worktreeId: prepared.childSess.worktreeId } : {}),
+            ...(prepared.childSess.worktreePath
+              ? { worktreePath: prepared.childSess.worktreePath }
+              : {}),
+            ...(prepared.childSess.branchName ? { branchName: prepared.childSess.branchName } : {}),
+          });
+        }
+      } catch (err) {
+        if (tasksOut.length === 0) {
+          ctx.coreDb.db
+            .prepare("UPDATE delegation_batches SET status = 'cancelled', updated_at = ? WHERE id = ?")
+            .run(Date.now(), batch.id);
+          for (const created of [...preparedList].reverse()) {
+            await ctx.services.delegation.rollbackPreparedTask(created);
+          }
+        } else {
+          let shouldWake = false;
+          for (let k = preparedList.length - 1; k >= tasksOut.length; k--) {
+            const unsubmitted = preparedList[k]!;
+            try {
+              const res = ctx.orchestrator.recordBatchChildCompletion(
+                batch.id,
+                unsubmitted.childSess.id,
+                "failed",
+              );
+              if (res.shouldWakeParent) shouldWake = true;
+            } catch {
+              // Ignore secondary bookkeeping error during unwind
+            }
+            await ctx.services.delegation.rollbackPreparedTask(unsubmitted);
+          }
+          if (shouldWake) {
+            ctx.services.delegation.flushQueuedChildReportsIfIdle(toolCtx.sessionId);
+          }
+        }
+        throw err;
+      }
+
+      const delegatedSessionIds = tasksOut
+        .map((t) => (typeof t.childSessionId === "string" ? t.childSessionId : ""))
+        .filter(Boolean);
+      return {
+        toolCategory: "delegate" as const,
+        batchId: batch.id,
+        ...(delegatedSessionIds[0] ? { delegatedSessionId: delegatedSessionIds[0] } : {}),
+        delegatedSessionIds,
+        wakePolicy: batch.wakePolicy,
+        tasks: tasksOut,
+      };
+    },
+  );
+
+  // L1: Send follow-up prompt (or live steer if running) to a session in the same root tree or workstream
+  ctx.tools.registerTool(
+    {
+      name: "nous_session_send",
+      description:
+        "Send a follow-up message to an existing session in the same session tree or workstream (steers live if running, otherwise submits a follow-up turn).",
+      level: "L1",
+      group: "delegation",
+      inputSchema: {
+        type: "object",
+        properties: {
+          sessionId: { type: "string" },
+          text: { type: "string" },
+          cwd: { type: "string" },
+          steerIfRunning: { type: "boolean" },
+          useSandbox: { type: "boolean" },
+        },
+        required: ["sessionId", "text"],
+      },
+    },
+    async (args, toolCtx) => {
+      const targetSessionId = String(args.sessionId ?? "").trim();
+      const text = String(args.text ?? "").trim();
+      if (!targetSessionId || !text) {
+        throw new Error("sessionId and text are required");
+      }
+      const caller = ctx.orchestrator.getSession(toolCtx.sessionId);
+      if (!caller) throw new Error(`SESSION_NOT_FOUND: ${toolCtx.sessionId}`);
+      const sess = ctx.orchestrator.getSession(targetSessionId);
+      if (!sess) throw new Error(`Unknown session: ${targetSessionId}`);
+
+      const sameRootTree = caller.rootSessionId === sess.rootSessionId;
+      const sameWorkstream =
+        Boolean(caller.workstreamId) && caller.workstreamId === sess.workstreamId;
+      if (!sameRootTree && !sameWorkstream) {
+        throw new Error(
+          `FORBIDDEN_SESSION_SCOPE: Target session "${targetSessionId}" is outside the caller's session tree (root=${caller.rootSessionId}) and workstream (${caller.workstreamId ?? "none"}).`,
+        );
+      }
+
+      const bot = ctx.orchestrator.getBot(sess.botId);
+
+      const active = ctx.orchestrator.getActiveRun(targetSessionId);
+      if (active && args.steerIfRunning !== false && ctx.nodeBridge.isNodeConnected(active.nodeId)) {
+        const steered = await ctx.nodeBridge.callNodeRpc<{ delivered: boolean; mode: string }>(
+          active.nodeId,
+          "session.steer",
+          {
+            sessionId: targetSessionId,
+            runId: active.runId,
+            generation: active.generation,
+            text,
+          },
+          { priority: "control", timeoutMs: 10_000 },
+        );
+        if (steered.delivered) {
+          ctx.orchestrator.recordSteerEvent({
+            sessionId: targetSessionId,
+            runId: active.runId,
+            generation: active.generation,
+            text,
+            mode: steered.mode,
+          });
+          return {
+            sessionId: targetSessionId,
+            mode: "steered",
+            steerMode: steered.mode,
+            delivered: steered.delivered,
+            runId: active.runId,
+          };
+        }
+      }
+
+      const cwd =
+        typeof args.cwd === "string" && args.cwd.trim()
+          ? args.cwd.trim()
+          : sess.worktreePath?.trim() || bot?.homeDir || ctx.defaultCwd || process.cwd();
+      const useSandbox =
+        typeof args.useSandbox === "boolean" ? args.useSandbox : ctx.defaultUseSandbox;
+
+      const receipt = await ctx.services.turnLifecycle.submitTurnWithBriefRefreshAsync({
+        callerId: `session_send:${toolCtx.sessionId}`,
+        requestId: `send_${randomUUID().slice(0, 12)}`,
+        sessionId: targetSessionId,
+        userPrompt: text,
+        cwd,
+        permissionLevel: toolCtx.permissionLevel,
+        useSandbox,
+      });
+      return {
+        sessionId: receipt.sessionId,
+        mode: "submitted_turn",
+        runId: receipt.runId,
+        jobId: receipt.jobId,
+        ...(receipt.rolledOverFrom ? { rolledOverFrom: receipt.rolledOverFrom } : {}),
+        ...(receipt.rolloverReason ? { rolloverReason: receipt.rolloverReason } : {}),
+        ...(receipt.continuityBrief
+          ? { continuityBrief: redactSecrets(receipt.continuityBrief) }
+          : {}),
+      };
+    },
+  );
+}

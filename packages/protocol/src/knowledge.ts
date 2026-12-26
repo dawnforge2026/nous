@@ -7,6 +7,13 @@ export type SkillDraftKind = z.infer<typeof SkillDraftKindSchema>;
 export const SkillDraftStatusSchema = z.enum(["proposed", "approved", "rejected", "applied"]);
 export type SkillDraftStatus = z.infer<typeof SkillDraftStatusSchema>;
 
+export const SkillDraftSourceKindSchema = z.enum([
+  "manual",
+  "explicit_friction",
+  "trajectory_distill",
+]);
+export type SkillDraftSourceKind = z.infer<typeof SkillDraftSourceKindSchema>;
+
 export const SkillDraftSchema = z.object({
   id: z.string().min(1),
   kind: SkillDraftKindSchema,
@@ -14,6 +21,8 @@ export const SkillDraftSchema = z.object({
   title: z.string().min(1),
   contentMd: z.string().min(1),
   status: SkillDraftStatusSchema,
+  sourceKind: SkillDraftSourceKindSchema.optional(),
+  anomalyId: z.string().min(1).nullable().optional(),
   createdAt: z.number().int().positive(),
   reviewedAt: z.number().int().positive().nullable().optional(),
 });

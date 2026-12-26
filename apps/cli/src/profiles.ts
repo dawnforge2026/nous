@@ -60,9 +60,13 @@ function safeChmod(targetPath: string, mode: number): void {
   }
 }
 
+export function stripUtf8Bom(raw: string): string {
+  return raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+}
+
 export function parseCredentialsEnv(raw: string): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const rawLine of raw.split(/\r?\n/)) {
+  for (const rawLine of stripUtf8Bom(raw).split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("#")) continue;
     const eqIdx = line.indexOf("=");
@@ -103,7 +107,9 @@ function ensureCredentialSecret(
   const secret = generate();
   mkdirSync(dirname(credentialsFile), { recursive: true });
   safeChmod(dirname(credentialsFile), 0o700);
-  const prev = existsSync(credentialsFile) ? readFileSync(credentialsFile, "utf-8") : "";
+  const prev = existsSync(credentialsFile)
+    ? stripUtf8Bom(readFileSync(credentialsFile, "utf-8"))
+    : "";
   const newline = prev.length > 0 && !prev.endsWith("\n") ? "\n" : "";
   writeFileSync(credentialsFile, `${prev}${newline}${envKey}=${secret}\n`, "utf-8");
   safeChmod(credentialsFile, 0o600);
@@ -289,7 +295,9 @@ export function initProfile(opts: {
 
   const cfgPath = profileConfigPath(cfg.profile, baseDir);
   if (existsSync(cfgPath) && !opts.force) {
-    const existing = NousProfileConfigSchema.parse(JSON.parse(readFileSync(cfgPath, "utf-8")));
+    const existing = NousProfileConfigSchema.parse(
+      JSON.parse(stripUtf8Bom(readFileSync(cfgPath, "utf-8"))),
+    );
     return { profile: existing, configPath: cfgPath, created: false };
   }
 
@@ -362,7 +370,9 @@ export function loadProfile(
 ): NousProfileConfig {
   const cfgPath = profileConfigPath(profile, baseDir);
   if (existsSync(cfgPath)) {
-    return NousProfileConfigSchema.parse(JSON.parse(readFileSync(cfgPath, "utf-8")));
+    return NousProfileConfigSchema.parse(
+      JSON.parse(stripUtf8Bom(readFileSync(cfgPath, "utf-8"))),
+    );
   }
   return buildDefaultProfileConfig(profile, { baseDir });
 }

@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
+  copyFileSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -11,18 +12,25 @@ import {
   rmSync,
   statSync,
   type Stats,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import type {
   CowStrategy,
   GitRepoCandidate,
+  WorktreeCloneCowMaterializedMode,
   WorktreeLiveDiffMode,
   WorktreeLiveDiffResult,
   WorktreeStatus,
   WorktreeStatusFile,
 } from "@nous/protocol";
+import {
+  assertSafeCheckpointRestoreRef,
+  materializeTreeishIntoWorktree,
+} from "./checkpoint.js";
 import { assertSafeGitRef, runGit } from "./git-exec.js";
 
 const execFileAsync = promisify(execFile);
@@ -45,6 +53,36 @@ export interface WorktreeInfo {
   headOid: string;
   cowStrategy: CowStrategy;
   copiedIncludes: string[];
+}
+
+export interface CloneWorktreeCowOptions {
+  /** Optional base Git repository path; auto-resolved via `git rev-parse --git-common-dir` when omitted. */
+  repoPath?: string;
+  sourceWorktreePath: string;
+  targetWorktreePath: string;
+  branch: string;
+  /** Base Git ref/commit for the new branch (defaults to source worktree HEAD). */
+  baseRef?: string;
+  /** Optional historical checkpoint ref (`HEAD` or `refs/agentos/checkpoints/...`) to materialize. */
+  checkpointRef?: string;
+  /** Snapshot & materialize source uncommitted edits via isolated GIT_INDEX_FILE (default true). */
+  includeUncommitted?: boolean;
+  /** Extra relative paths to CoW-copy (merged with `.worktreeinclude`). */
+  includePaths?: string[];
+  /** Optional CoW strategy override (defaults to empirical `detectCowStrategy` probe). */
+  cowStrategy?: CowStrategy;
+}
+
+export interface CloneWorktreeCowResult {
+  repoPath: string;
+  sourceWorktreePath: string;
+  worktreePath: string;
+  branch: string;
+  baseRef: string;
+  headOid: string;
+  cowStrategy: CowStrategy;
+  copiedIncludes: string[];
+  materializedMode: WorktreeCloneCowMaterializedMode;
 }
 
 function safeLstat(p: string): Stats | null {
@@ -290,6 +328,202 @@ function readWorktreeInclude(repoPath: string): string[] {
     .filter((line) => line.length > 0 && !line.startsWith("#"));
 }
 
+async function copyWorktreeIncludes(params: {
+  sourceRoot: string;
+  fallbackSourceRoot?: string;
+  targetWorktree: string;
+  includeEntries: Iterable<string>;
+  cowStrategy: CowStrategy;
+  replaceExistingDir?: boolean;
+}): Promise<string[]> {
+  const realPrimarySrc = realpathSync(params.sourceRoot);
+  const realFallbackSrc =
+    params.fallbackSourceRoot && resolve(params.fallbackSourceRoot) !== resolve(params.sourceRoot)
+      ? (() => {
+          try {
+            return realpathSync(params.fallbackSourceRoot);
+          } catch {
+            return undefined;
+          }
+        })()
+      : undefined;
+  const realWorktree = realpathSync(params.targetWorktree);
+  const copiedIncludes: string[] = [];
+
+  for (const rawRel of params.includeEntries) {
+    const trimmedRel = rawRel.trim();
+    if (!trimmedRel || trimmedRel.includes("\0") || isAbsolute(trimmedRel)) continue;
+
+    const dst = resolve(realWorktree, trimmedRel);
+    if (!isPathStrictlyInside(realWorktree, dst)) continue;
+    if (isGitMetadataPath(realWorktree, dst)) continue;
+    if (!isPathContainedWithoutSymlinks(realWorktree, dst)) continue;
+
+    // Resolve source entry from primary source root first; only fall back if absent (never if symlink/unsafe)
+    let chosenRoot: string | null = null;
+    let chosenRealSrc: string | null = null;
+    let chosenSrcStat: Stats | null = null;
+
+    const trySourceRoot = (root: string): "matched" | "missing" | "unsafe" => {
+      const candidate = resolve(root, trimmedRel);
+      if (!isPathStrictlyInside(root, candidate)) return "unsafe";
+      if (isGitMetadataPath(root, candidate)) return "unsafe";
+      if (!isPathContainedWithoutSymlinks(root, candidate)) return "unsafe";
+
+      let st: Stats | null;
+      try {
+        st = safeLstat(candidate);
+      } catch {
+        return "unsafe";
+      }
+      if (!st) return "missing";
+      if (st.isSymbolicLink()) return "unsafe";
+
+      let realCand: string;
+      try {
+        realCand = realpathSync(candidate);
+      } catch {
+        return "unsafe";
+      }
+      if (!isPathStrictlyInside(root, realCand) || isGitMetadataPath(root, realCand)) {
+        return "unsafe";
+      }
+      if (st.isDirectory() && containsUnsafeNestedSymlink(realCand, root)) {
+        return "unsafe";
+      }
+      chosenRoot = root;
+      chosenRealSrc = realCand;
+      chosenSrcStat = st;
+      return "matched";
+    };
+
+    const primaryResult = trySourceRoot(realPrimarySrc);
+    if (primaryResult === "unsafe") continue;
+    if (primaryResult === "missing" && realFallbackSrc) {
+      const fbResult = trySourceRoot(realFallbackSrc);
+      if (fbResult !== "matched") continue;
+    } else if (primaryResult !== "matched") {
+      continue;
+    }
+
+    if (!chosenRoot || !chosenRealSrc || !chosenSrcStat) continue;
+
+    let dstStat: Stats | null;
+    try {
+      dstStat = safeLstat(dst);
+    } catch {
+      continue;
+    }
+    if (dstStat?.isSymbolicLink()) continue;
+    if (dstStat?.isDirectory() && containsAnySymlink(dst)) continue;
+
+    mkdirSync(dirname(dst), { recursive: true });
+    if (!isPathContainedWithoutSymlinks(realWorktree, dst)) continue;
+
+    if (params.replaceExistingDir && (chosenSrcStat as Stats).isDirectory() && dstStat?.isDirectory()) {
+      rmSync(dst, { recursive: true, force: true });
+    }
+
+    await copyWithCow(chosenRealSrc, dst, params.cowStrategy, chosenRoot);
+    copiedIncludes.push(rawRel);
+  }
+
+  return copiedIncludes;
+}
+
+async function resolveGitMainRepoPath(worktreePath: string): Promise<string> {
+  const cwd = resolve(worktreePath);
+  const { stdout } = await runGit(cwd, ["rev-parse", "--git-common-dir"]);
+  const commonDir = resolve(cwd, stdout.trim());
+  if (basename(commonDir).toLowerCase() === ".git") {
+    return dirname(commonDir);
+  }
+  return commonDir;
+}
+
+async function snapshotWorktreeToTreeOid(
+  sourceWorktreePath: string,
+  excludeDirAbs?: string,
+): Promise<string> {
+  const cwd = resolve(sourceWorktreePath);
+  const tmpIndex = join(tmpdir(), `nous-cow-idx-${randomUUID()}`);
+  try {
+    // Preserve real index mtime (floored to whole seconds) for racy-git safety
+    const realIndexRel = (await runGit(cwd, ["rev-parse", "--git-path", "index"])).stdout.trim();
+    const realIndexAbs = resolve(cwd, realIndexRel);
+    if (existsSync(realIndexAbs)) {
+      const realIndexStat = statSync(realIndexAbs);
+      copyFileSync(realIndexAbs, tmpIndex);
+      utimesSync(
+        tmpIndex,
+        Math.floor(realIndexStat.atimeMs / 1000),
+        Math.floor(realIndexStat.mtimeMs / 1000),
+      );
+    }
+
+    const indexEnv = { GIT_INDEX_FILE: tmpIndex };
+    await runGit(cwd, ["add", "-u", "--", "."], indexEnv);
+
+    const { stdout: untrackedRaw } = await runGit(
+      cwd,
+      ["ls-files", "--others", "--exclude-standard", "-z"],
+      indexEnv,
+    );
+    const untracked = untrackedRaw.split("\0").filter(Boolean);
+    const eligible: string[] = [];
+    const normExclude = excludeDirAbs ? resolve(excludeDirAbs) : null;
+    const realSourceRoot = realpathSync(cwd);
+
+    for (const relPath of untracked) {
+      if (
+        relPath
+          .split(/[\\/]+/)
+          .filter(Boolean)
+          .some((seg) => seg.toLowerCase() === ".git")
+      ) {
+        continue;
+      }
+      const fullPath = resolve(cwd, relPath);
+      if (normExclude) {
+        const relToExclude = relative(normExclude, fullPath);
+        if (relToExclude === "" || (!relToExclude.startsWith("..") && !isAbsolute(relToExclude))) {
+          continue;
+        }
+      }
+      const st = safeLstat(fullPath);
+      if (!st) continue;
+      // Resolve realpath for ALL untracked entries (not just leaf symlinks):
+      // on Windows (core.symlinks=false), `git ls-files --others` descends into directory junctions,
+      // reporting `junction/secret.txt` whose leaf `lstat.isSymbolicLink()` is false while its
+      // realpath escapes `realSourceRoot`!
+      try {
+        const resolved = realpathSync(fullPath);
+        if (
+          !isPathStrictlyInside(realSourceRoot, resolved) ||
+          isGitMetadataPath(realSourceRoot, resolved)
+        ) {
+          continue;
+        }
+      } catch {
+        // Dangling symlink or unreadable target — skip safely
+        continue;
+      }
+      eligible.push(relPath);
+    }
+
+    // Stage untracked files in bounded chunks to avoid OS ARG_MAX limits
+    const CHUNK_SIZE = 200;
+    for (let i = 0; i < eligible.length; i += CHUNK_SIZE) {
+      const batch = eligible.slice(i, i + CHUNK_SIZE);
+      await runGit(cwd, ["add", "--", ...batch], indexEnv);
+    }
+
+    return (await runGit(cwd, ["write-tree"], indexEnv)).stdout.trim();
+  } finally {
+    rmSync(tmpIndex, { force: true });
+  }
+}
+
 export async function createWorktree(opts: CreateWorktreeOptions): Promise<WorktreeInfo> {
   const safeBranch = assertSafeGitRef(opts.branch, "branch");
   const safeBaseRef =
@@ -320,52 +554,12 @@ export async function createWorktree(opts: CreateWorktreeOptions): Promise<Workt
     ...(opts.includePaths ?? []),
   ]);
 
-  const realRepo = realpathSync(repoPath);
-  const realWorktree = realpathSync(worktreePath);
-  const copiedIncludes: string[] = [];
-  for (const rawRel of includeSet) {
-    const trimmedRel = rawRel.trim();
-    if (!trimmedRel || trimmedRel.includes("\0") || isAbsolute(trimmedRel)) continue;
-
-    const src = resolve(realRepo, trimmedRel);
-    const dst = resolve(realWorktree, trimmedRel);
-    if (!isPathStrictlyInside(realRepo, src) || !isPathStrictlyInside(realWorktree, dst)) continue;
-    if (isGitMetadataPath(realRepo, src) || isGitMetadataPath(realWorktree, dst)) continue;
-    if (!isPathContainedWithoutSymlinks(realRepo, src)) continue;
-
-    let srcStat: Stats | null;
-    try {
-      srcStat = safeLstat(src);
-    } catch {
-      continue;
-    }
-    if (!srcStat || srcStat.isSymbolicLink()) continue;
-
-    let realSrc: string;
-    try {
-      realSrc = realpathSync(src);
-    } catch {
-      continue;
-    }
-    if (!isPathStrictlyInside(realRepo, realSrc) || isGitMetadataPath(realRepo, realSrc)) continue;
-    if (srcStat.isDirectory() && containsUnsafeNestedSymlink(realSrc, realRepo)) continue;
-    if (!isPathContainedWithoutSymlinks(realWorktree, dst)) continue;
-
-    let dstStat: Stats | null;
-    try {
-      dstStat = safeLstat(dst);
-    } catch {
-      continue;
-    }
-    if (dstStat?.isSymbolicLink()) continue;
-    if (dstStat?.isDirectory() && containsAnySymlink(dst)) continue;
-
-    mkdirSync(dirname(dst), { recursive: true });
-    if (!isPathContainedWithoutSymlinks(realWorktree, dst)) continue;
-
-    await copyWithCow(realSrc, dst, cowStrategy, realRepo);
-    copiedIncludes.push(rawRel);
-  }
+  const copiedIncludes = await copyWorktreeIncludes({
+    sourceRoot: repoPath,
+    targetWorktree: worktreePath,
+    includeEntries: includeSet,
+    cowStrategy,
+  });
 
   const headOid = (await runGit(worktreePath, ["rev-parse", "HEAD"])).stdout.trim();
   return {
@@ -375,6 +569,131 @@ export async function createWorktree(opts: CreateWorktreeOptions): Promise<Workt
     cowStrategy,
     copiedIncludes,
   };
+}
+
+/**
+ * Clones an existing Git worktree into a brand-new independent Git worktree using CoW for
+ * `.worktreeinclude` caches and isolated-index Git plumbing for uncommitted/checkpoint state:
+ * - NEVER copies `.git` files/metadata from the source worktree; always creates the new worktree
+ *   via `git worktree add -b <branch> <targetWorktreePath> <baseRef>`.
+ * - When `checkpointRef` is provided, materializes that exact historical checkpoint tree into the
+ *   new worktree without mutating the source worktree.
+ * - Otherwise, when `includeUncommitted !== false`, snapshots the source working tree via an
+ *   isolated temporary `GIT_INDEX_FILE` (`git write-tree`) and materializes it into the new
+ *   worktree without touching the source staging area or HEAD.
+ * - Copies `.worktreeinclude` / `includePaths` entries using OS-native CoW (`cp -cR` on macOS APFS,
+ *   `cp -a --reflink=auto` on Linux, safe fallback copy on Windows/non-CoW FS), strictly skipping
+ *   `.git` and blocking path/symlink traversal.
+ */
+export async function cloneWorktreeCow(
+  opts: CloneWorktreeCowOptions,
+): Promise<CloneWorktreeCowResult> {
+  const safeBranch = assertSafeGitRef(opts.branch, "branch");
+  const safeBaseRef =
+    opts.baseRef !== undefined && opts.baseRef !== ""
+      ? assertSafeGitRef(opts.baseRef, "baseRef")
+      : undefined;
+  const safeCheckpointRef =
+    opts.checkpointRef !== undefined && opts.checkpointRef !== ""
+      ? assertSafeCheckpointRestoreRef(opts.checkpointRef)
+      : undefined;
+
+  const sourceWorktreePath = resolve(opts.sourceWorktreePath);
+  const targetWorktreePath = resolve(opts.targetWorktreePath);
+
+  if (!existsSync(sourceWorktreePath)) {
+    throw new Error(`Source worktree does not exist: ${sourceWorktreePath}`);
+  }
+  if (sourceWorktreePath === targetWorktreePath) {
+    throw new Error(`Target worktree path must differ from source worktree path: ${targetWorktreePath}`);
+  }
+  if (
+    targetWorktreePath
+      .split(/[\\/]+/)
+      .filter(Boolean)
+      .some((seg) => seg.toLowerCase() === ".git")
+  ) {
+    throw new Error(`Target worktree path must not contain a .git segment: ${targetWorktreePath}`);
+  }
+
+  const repoPath = opts.repoPath?.trim()
+    ? resolve(opts.repoPath)
+    : await resolveGitMainRepoPath(sourceWorktreePath);
+
+  const sourceHeadOid = (await runGit(sourceWorktreePath, ["rev-parse", "HEAD"])).stdout.trim();
+  const effectiveBaseRef = safeBaseRef ?? sourceHeadOid;
+
+  // Snapshot source working tree BEFORE `git worktree add` so nested targets can never pollute it
+  let snapshotTreeOid: string | null = null;
+  let baseTreeOid: string | null = null;
+  if (!safeCheckpointRef && opts.includeUncommitted !== false) {
+    baseTreeOid = (
+      await runGit(repoPath, ["rev-parse", `${effectiveBaseRef}^{tree}`])
+    ).stdout.trim();
+    snapshotTreeOid = await snapshotWorktreeToTreeOid(sourceWorktreePath, targetWorktreePath);
+  }
+
+  mkdirSync(dirname(targetWorktreePath), { recursive: true });
+  if (process.platform === "win32") {
+    await runGit(repoPath, ["config", "core.longpaths", "true"]).catch(() => undefined);
+  }
+
+  await runGit(repoPath, [
+    "worktree",
+    "add",
+    "-b",
+    safeBranch,
+    "--",
+    targetWorktreePath,
+    effectiveBaseRef,
+  ]);
+
+  try {
+    let materializedMode: WorktreeCloneCowMaterializedMode = "clean_head";
+    if (safeCheckpointRef) {
+      await materializeTreeishIntoWorktree(targetWorktreePath, safeCheckpointRef);
+      materializedMode = "checkpoint";
+    } else if (snapshotTreeOid && snapshotTreeOid !== baseTreeOid) {
+      await materializeTreeishIntoWorktree(targetWorktreePath, snapshotTreeOid);
+      materializedMode = "working_tree";
+    }
+
+    const cowStrategy = opts.cowStrategy ?? (await detectCowStrategy(dirname(targetWorktreePath)));
+    const includeSet = new Set<string>([
+      ...readWorktreeInclude(sourceWorktreePath),
+      ...readWorktreeInclude(repoPath),
+      ...(opts.includePaths ?? []),
+    ]);
+
+    const copiedIncludes = await copyWorktreeIncludes({
+      sourceRoot: sourceWorktreePath,
+      fallbackSourceRoot: repoPath !== sourceWorktreePath ? repoPath : undefined,
+      targetWorktree: targetWorktreePath,
+      includeEntries: includeSet,
+      cowStrategy,
+      replaceExistingDir: true,
+    });
+
+    const headOid = (await runGit(targetWorktreePath, ["rev-parse", "HEAD"])).stdout.trim();
+    return {
+      repoPath,
+      sourceWorktreePath,
+      worktreePath: targetWorktreePath,
+      branch: safeBranch,
+      baseRef: effectiveBaseRef,
+      headOid,
+      cowStrategy,
+      copiedIncludes,
+      materializedMode,
+    };
+  } catch (err) {
+    // Best-effort rollback of newly created worktree and branch on post-creation error
+    await runGit(repoPath, ["worktree", "remove", "--force", "--", targetWorktreePath]).catch(
+      () => undefined,
+    );
+    await runGit(repoPath, ["branch", "-D", safeBranch]).catch(() => undefined);
+    throw err;
+  }
 }
 
 export async function removeWorktree(params: {

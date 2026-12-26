@@ -2,8 +2,12 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { resolveDefaultContextWindowTokens } from "./continuity.js";
+import { applyMigrationV15 } from "./migrations/v15-session-fork.js";
+import { applyMigrationV16 } from "./migrations/v16-agentops-anomalies.js";
+import { applyMigrationV17 } from "./migrations/v17-terminal-attention.js";
+import { applyMigrationV18 } from "./migrations/v18-hooks-and-relay.js";
 
-export const SCHEMA_VERSION = 14;
+export const SCHEMA_VERSION = 18;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -53,7 +57,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   node_id                  TEXT NOT NULL REFERENCES nodes(id),
   parent_session_id        TEXT,
   root_session_id          TEXT NOT NULL,
-  edge_kind                TEXT NOT NULL DEFAULT 'root' CHECK(edge_kind IN ('root', 'delegation', 'rollover')),
+  edge_kind                TEXT NOT NULL DEFAULT 'root' CHECK(edge_kind IN ('root', 'delegation', 'rollover', 'fork')),
   logical_lane_id          TEXT,
   delegation_depth         INTEGER NOT NULL DEFAULT 0,
   entity_key               TEXT,
@@ -86,6 +90,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   rolled_over_to           TEXT,
   latest_plan_json         TEXT,
   effective_tool_groups_json TEXT,
+  forked_from_session_id   TEXT,
+  forked_at_turn           INTEGER,
   archived                 INTEGER NOT NULL DEFAULT 0,
   pinned                   INTEGER NOT NULL DEFAULT 0,
   created_at               INTEGER NOT NULL,
@@ -172,8 +178,9 @@ CREATE TABLE IF NOT EXISTS worktrees (
   worktree_path   TEXT NOT NULL,
   branch          TEXT NOT NULL,
   base_ref        TEXT NOT NULL,
-  cow_strategy    TEXT NOT NULL DEFAULT 'none' CHECK(cow_strategy IN ('apfs', 'reflink', 'none')),
-  status          TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'archived', 'cleaned')),
+  cow_strategy            TEXT NOT NULL DEFAULT 'none' CHECK(cow_strategy IN ('apfs', 'reflink', 'none')),
+  cloned_from_worktree_id TEXT,
+  status                  TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'archived', 'cleaned')),
   last_used_at    INTEGER NOT NULL,
   created_at      INTEGER NOT NULL
 );
@@ -748,12 +755,18 @@ export class CoreDatabase {
             "UPDATE sessions SET edge_kind = ?, logical_lane_id = ?, rolled_over_to = ? WHERE id = ?",
           );
           for (const s of allSessions) {
-            const expectedEdgeKind: "root" | "delegation" | "rollover" = rolloverTargets.has(s.id)
-              ? "rollover"
-              : s.parent_session_id && s.parent_session_id.trim().length > 0
-                ? "delegation"
-                : "root";
-            const expectedLaneId = resolveLogicalLaneId(s.id);
+            const expectedEdgeKind: "root" | "delegation" | "rollover" | "fork" =
+              s.edge_kind === "fork"
+                ? "fork"
+                : rolloverTargets.has(s.id)
+                  ? "rollover"
+                  : s.parent_session_id && s.parent_session_id.trim().length > 0
+                    ? "delegation"
+                    : "root";
+            const expectedLaneId =
+              s.edge_kind === "fork"
+                ? (s.logical_lane_id?.trim() || s.id)
+                : resolveLogicalLaneId(s.id);
             const expectedRolledOverTo = s.rolled_over_to ?? rolloverTargetBySource.get(s.id) ?? null;
             if (
               s.edge_kind !== expectedEdgeKind ||
@@ -812,6 +825,15 @@ export class CoreDatabase {
         }
       }
     }
+
+    // Idempotent v15 migration: transactional sessions rebuild for edge_kind='fork' + lineage columns + worktrees.cloned_from_worktree_id
+    applyMigrationV15(this.db);
+    // Idempotent v16 migration: agent_anomalies + skill_drafts.{source_kind,anomaly_id}
+    applyMigrationV16(this.db);
+    // Idempotent v17 migration: terminal_attention for herdr-core terminal agent inbox
+    applyMigrationV17(this.db);
+    // Idempotent v18 migration: hub_hook_runs + relay_peers
+    applyMigrationV18(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

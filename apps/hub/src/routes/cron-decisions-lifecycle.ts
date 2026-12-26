@@ -1,0 +1,462 @@
+import { randomUUID } from "node:crypto";
+import type { Hono } from "hono";
+import { CoreOrchestrator, GuardrailError } from "@nous/core-engine";
+import {
+  DecisionAnswerInputSchema,
+  DecisionDismissInputSchema,
+  LifecycleRestartRequestSchema,
+  LifecycleUpgradeRequestSchema,
+  type CronScheduleMode,
+  type DecisionStatus,
+} from "@nous/protocol";
+import type { HubContext } from "../context.js";
+import { DismissFailedJobsBodySchema } from "../utils/http-helpers.js";
+
+export function registerCronDecisionsLifecycleRoutes(app: Hono, ctx: HubContext): void {
+  // Native Self-Lifecycle Management REST API (owner token / cookie authenticated)
+  app.get("/api/v1/lifecycle/status", (c) => {
+    const operationId = c.req.query("operationId")?.trim() || undefined;
+    const rawLimit = Number(c.req.query("limit") ?? 20);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.trunc(rawLimit))) : 20;
+    const payload = ctx.services.lifecycle.buildLifecycleStatusPayload(operationId, limit);
+    if (operationId && !payload) {
+      return c.json(
+        {
+          error: "LIFECYCLE_OPERATION_NOT_FOUND",
+          message: `Unknown lifecycle operation: ${operationId}`,
+        },
+        404,
+      );
+    }
+    return c.json(payload);
+  });
+
+  app.get("/api/v1/lifecycle/status/:operationId", (c) => {
+    const operationId = c.req.param("operationId");
+    const payload = ctx.services.lifecycle.buildLifecycleStatusPayload(operationId, 1);
+    if (!payload) {
+      return c.json(
+        {
+          error: "LIFECYCLE_OPERATION_NOT_FOUND",
+          message: `Unknown lifecycle operation: ${operationId}`,
+        },
+        404,
+      );
+    }
+    return c.json(payload);
+  });
+
+  app.post("/api/v1/lifecycle/restart", async (c) => {
+    const raw = await c.req.json().catch(() => ({}));
+    const input = LifecycleRestartRequestSchema.parse(raw);
+    const receipt = await ctx.services.lifecycle.launchLifecycleOperation({
+      action: "restart",
+      profile: input.profile,
+      target: input.target,
+      healthTimeoutSec: input.healthTimeoutSec,
+      noRollback: false,
+      detached: input.detached,
+      reportSessionId: input.reportSessionId ?? null,
+      reportBotId: input.reportBotId ?? null,
+    });
+    return c.json(receipt, 202);
+  });
+
+  app.post("/api/v1/lifecycle/upgrade", async (c) => {
+    const raw = await c.req.json().catch(() => ({}));
+    const input = LifecycleUpgradeRequestSchema.parse(raw);
+    const receipt = await ctx.services.lifecycle.launchLifecycleOperation({
+      action: "upgrade",
+      profile: input.profile,
+      target: input.target,
+      fromRelease: input.fromRelease,
+      fromLocal: input.fromLocal,
+      releaseBaseUrl: input.releaseBaseUrl,
+      installDir: input.installDir,
+      healthTimeoutSec: input.healthTimeoutSec,
+      noRollback: input.noRollback,
+      detached: input.detached,
+      reportSessionId: input.reportSessionId ?? null,
+      reportBotId: input.reportBotId ?? null,
+    });
+    return c.json(receipt, 202);
+  });
+
+  // Structured Decision Cards API (`nous_ask_decision`)
+  app.get("/api/v1/decisions", (c) => {
+    try {
+      const rawStatus = c.req.query("status")?.trim();
+      const status = (rawStatus && rawStatus.length > 0 ? rawStatus : "all") as
+        | DecisionStatus
+        | "all";
+      const sessionId = c.req.query("sessionId")?.trim() || undefined;
+      const botId = c.req.query("botId")?.trim() || undefined;
+      const rawLimit = c.req.query("limit");
+      const limit = rawLimit !== undefined ? Number(rawLimit) : undefined;
+      const decisions = ctx.orchestrator
+        .listDecisionRequests({ status, sessionId, botId, limit })
+        .map((d) => ctx.services.decisions.enrichDecisionRequest(d));
+      return c.json({ decisions });
+    } catch (err) {
+      if (err instanceof Error && err.name === "ZodError") {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.get("/api/v1/decisions/:id", (c) => {
+    const dec = ctx.orchestrator.getDecisionRequest(c.req.param("id"));
+    if (!dec) {
+      return c.json(
+        { error: "DECISION_NOT_FOUND", message: `Unknown decision request: ${c.req.param("id")}` },
+        404,
+      );
+    }
+    return c.json({ decision: ctx.services.decisions.enrichDecisionRequest(dec) });
+  });
+
+  app.post("/api/v1/decisions/:id/answer", async (c) => {
+    try {
+      const decisionId = c.req.param("id");
+      const raw = (await c.req.json().catch(() => ({}))) as unknown;
+      const parsed = DecisionAnswerInputSchema.parse(raw ?? {});
+      const resolved = ctx.orchestrator.answerDecisionRequest(decisionId, {
+        selectedOptionIds: parsed.selectedOptionIds,
+        customText: parsed.customText,
+        answeredBy: parsed.answeredBy ?? "owner",
+      });
+      ctx.services.decisions.broadcastDecisionsUpdated("answered", resolved.decision);
+      let resumed = false;
+      if (resolved.shouldResume) {
+        resumed = await ctx.services.decisions.dispatchPendingDecisionResumes(
+          resolved.decision.sessionId,
+        );
+      }
+      return c.json({
+        ok: true,
+        decision: ctx.services.decisions.enrichDecisionRequest(resolved.decision),
+        resumed,
+        ...(resolved.supersededReason ? { supersededReason: resolved.supersededReason } : {}),
+      });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status =
+          err.code === "DECISION_NOT_FOUND"
+            ? 404
+            : err.code === "DECISION_ALREADY_RESOLVED"
+              ? 409
+              : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/decisions/:id/dismiss", async (c) => {
+    try {
+      const decisionId = c.req.param("id");
+      const raw = (await c.req.json().catch(() => ({}))) as unknown;
+      const parsed = DecisionDismissInputSchema.parse(raw ?? {});
+      const dismissed = ctx.orchestrator.dismissDecisionRequest(decisionId, {
+        dismissedBy: parsed.dismissedBy ?? "owner",
+        reason: parsed.reason,
+      });
+      ctx.services.decisions.broadcastDecisionsUpdated("dismissed", dismissed);
+      return c.json({
+        ok: true,
+        decision: ctx.services.decisions.enrichDecisionRequest(dismissed),
+        resumed: false,
+      });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status =
+          err.code === "DECISION_NOT_FOUND"
+            ? 404
+            : err.code === "DECISION_ALREADY_RESOLVED"
+              ? 409
+              : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  // Jobs dismiss & retry APIs
+  app.post("/api/v1/jobs/dismiss-failed", async (c) => {
+    try {
+      const raw = (await c.req.json().catch(() => ({}))) as unknown;
+      const parsed = DismissFailedJobsBodySchema.parse(raw ?? {});
+      const dismissedCount = ctx.orchestrator.dismissFailedJobs(parsed.jobIds);
+      ctx.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "jobs_updated",
+          payload: {
+            action: "dismiss_failed",
+            dismissedCount,
+            ...(parsed.jobIds ? { jobIds: parsed.jobIds } : {}),
+          },
+          createdAt: Date.now(),
+        },
+      });
+      return c.json({ ok: true, dismissedCount });
+    } catch (err) {
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/jobs/:id/dismiss", (c) => {
+    const jobId = c.req.param("id");
+    const dismissed = ctx.orchestrator.dismissJob(jobId);
+    if (!dismissed) {
+      return c.json({ error: "JOB_NOT_FOUND", message: `Unknown job: ${jobId}` }, 404);
+    }
+    ctx.broadcastUi({
+      scope: "durable",
+      event: {
+        kind: "jobs_updated",
+        payload: { action: "dismiss", jobId },
+        createdAt: Date.now(),
+      },
+    });
+    return c.json({ ok: true, jobId, dismissed: true });
+  });
+
+  app.post("/api/v1/jobs/:id/retry", async (c) => {
+    try {
+      const jobId = c.req.param("id");
+      const job = ctx.orchestrator.getJob(jobId);
+      if (!job) {
+        return c.json({ error: "JOB_NOT_FOUND", message: `Unknown job: ${jobId}` }, 404);
+      }
+
+      // If this failed job came from a scheduled cron job that still exists, re-run it cleanly.
+      if (job.cronJobId) {
+        const cronJob = ctx.orchestrator.getCronJob(job.cronJobId);
+        if (cronJob && cronJob.kind === "turn" && cronJob.prompt) {
+          const cronRes = await ctx.services.outboxAndEvents.executeCronJob(cronJob, new Date(), {
+            manual: true,
+          });
+          return c.json({
+            ok: true,
+            jobId,
+            sessionId: cronRes.sessionId ?? job.sessionId,
+            runId: cronRes.runId,
+            retriedVia: "cron",
+          });
+        }
+      }
+
+      const session = ctx.orchestrator.getSession(job.sessionId);
+      if (!session || session.archived || session.status === "closed") {
+        return c.json(
+          {
+            error: "SESSION_NOT_FOUND",
+            message: `Session "${job.sessionId}" is archived, closed, or no longer exists`,
+          },
+          404,
+        );
+      }
+      if (session.status === "running" || session.status === "checkpointing") {
+        return c.json(
+          {
+            error: "SESSION_BUSY",
+            message: `Session "${session.id}" is currently ${session.status}; wait for it to finish before retrying`,
+          },
+          409,
+        );
+      }
+      const bot = ctx.orchestrator.getBot(session.botId);
+      if (!bot) {
+        return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${session.botId}` }, 404);
+      }
+
+      const recentEvents = ctx.orchestrator.listSessionEvents(session.id, 100);
+      let lastUserPrompt: string | null = null;
+      let lastArtifacts: unknown[] | undefined;
+      for (let i = recentEvents.length - 1; i >= 0; i--) {
+        const ev = recentEvents[i];
+        if (ev && (ev.kind === "user_msg" || ev.kind === "child_report")) {
+          const payload =
+            ev.payload && typeof ev.payload === "object" && !Array.isArray(ev.payload)
+              ? (ev.payload as Record<string, unknown>)
+              : null;
+          const rawText =
+            typeof payload?.text === "string"
+              ? payload.text
+              : typeof payload?.userPrompt === "string"
+                ? payload.userPrompt
+                : "";
+          if (rawText.trim().length > 0) {
+            lastUserPrompt = rawText;
+            if (Array.isArray(payload?.artifacts) && payload.artifacts.length > 0) {
+              lastArtifacts = payload.artifacts;
+            }
+            break;
+          }
+        }
+      }
+
+      if (!lastUserPrompt) {
+        return c.json(
+          {
+            error: "NO_RETRYABLE_PROMPT",
+            message: "Could not locate the failed turn's original prompt in session history",
+          },
+          400,
+        );
+      }
+
+      const effectiveCwd =
+        ctx.sessionLastCwd.get(session.id) ?? session.worktreePath ?? bot.homeDir;
+      const receipt = await ctx.services.turnLifecycle.submitTurnWithBriefRefreshAsync({
+        callerId: "needs-you-retry",
+        requestId: `retry_${jobId}_${randomUUID().slice(0, 8)}`,
+        sessionId: session.id,
+        userPrompt: lastUserPrompt,
+        cwd: effectiveCwd,
+        ...(job.cronJobId ? { cronJobId: job.cronJobId } : {}),
+        ...(lastArtifacts ? { artifacts: lastArtifacts } : {}),
+        useSandbox: ctx.defaultUseSandbox,
+      });
+
+      return c.json({
+        ok: true,
+        jobId,
+        sessionId: receipt.sessionId,
+        runId: receipt.runId,
+        retriedVia: "session",
+      });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        return c.json({ error: err.code, message: err.message }, 409);
+      }
+      throw err;
+    }
+  });
+
+  // Hub Cron & One-Shot Wakeup API
+  app.get("/api/v1/cron", (c) => {
+    const modeParam = c.req.query("mode")?.trim() || c.req.query("scheduleMode")?.trim();
+    const scheduleMode: CronScheduleMode | undefined =
+      modeParam === "once" || modeParam === "recurring" ? modeParam : undefined;
+    const sessionId = c.req.query("sessionId")?.trim() || undefined;
+    const botId = c.req.query("botId")?.trim() || undefined;
+    const activeOnlyParam = c.req.query("activeOnly");
+    const activeOnly = activeOnlyParam === "true" || activeOnlyParam === "1";
+    const hasFilter = Boolean(scheduleMode || sessionId || botId || activeOnly);
+    return c.json({
+      jobs: ctx.orchestrator.listCronJobs(
+        hasFilter ? { scheduleMode, sessionId, botId, activeOnly } : undefined,
+      ),
+    });
+  });
+
+  app.post("/api/v1/cron", async (c) => {
+    try {
+      const raw = (await c.req.json()) as Record<string, unknown>;
+      const scheduleMode = (raw.scheduleMode ?? raw.mode ?? "recurring") as CronScheduleMode;
+      let resolvedRunAt: number | undefined;
+      if (typeof raw.runAt === "number" && Number.isFinite(raw.runAt)) {
+        resolvedRunAt = Math.trunc(raw.runAt);
+      } else if (typeof raw.runAt === "string" && raw.runAt.trim()) {
+        const parsedMs = Date.parse(raw.runAt.trim());
+        if (!Number.isFinite(parsedMs)) {
+          return c.json(
+            {
+              error: "INVALID_RUN_AT",
+              message: `Invalid ISO-8601 runAt timestamp: "${raw.runAt}"`,
+            },
+            400,
+          );
+        }
+        resolvedRunAt = parsedMs;
+      } else if (typeof raw.delaySeconds === "number" && Number.isFinite(raw.delaySeconds)) {
+        if (raw.delaySeconds < 1 || raw.delaySeconds > 604_800) {
+          return c.json(
+            { error: "INVALID_DELAY_SECONDS", message: "delaySeconds must be between 1 and 604800" },
+            400,
+          );
+        }
+        resolvedRunAt = Date.now() + Math.round(raw.delaySeconds * 1000);
+      }
+      const job = ctx.orchestrator.createCronJob({
+        ...(typeof raw.id === "string" ? { id: raw.id } : {}),
+        name: String(raw.name ?? (scheduleMode === "once" ? "Scheduled wakeup" : "")),
+        scheduleMode,
+        cronExpr: typeof raw.cronExpr === "string" ? raw.cronExpr : "",
+        ...(typeof raw.timezone === "string" ? { timezone: raw.timezone } : {}),
+        ...(resolvedRunAt !== undefined ? { runAt: resolvedRunAt } : {}),
+        ...(typeof raw.autoDelete === "boolean" ? { autoDelete: raw.autoDelete } : {}),
+        kind:
+          raw.kind === "turn" || raw.kind === "compaction" || raw.kind === "webhook_ping"
+            ? raw.kind
+            : "turn",
+        ...(typeof raw.botId === "string" ? { botId: raw.botId } : {}),
+        ...(typeof raw.sessionId === "string" ? { sessionId: raw.sessionId } : {}),
+        ...(typeof raw.cwd === "string" ? { cwd: raw.cwd } : {}),
+        ...(typeof raw.prompt === "string" ? { prompt: raw.prompt } : {}),
+        ...(typeof raw.enabled === "boolean" ? { enabled: raw.enabled } : {}),
+      });
+      return c.json({ job }, 201);
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        return c.json({ error: err.code, message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.patch("/api/v1/cron/:id", async (c) => {
+    try {
+      const id = c.req.param("id");
+      const body = (await c.req.json()) as Parameters<CoreOrchestrator["updateCronJob"]>[1];
+      const job = ctx.orchestrator.updateCronJob(id, body);
+      if (!job) {
+        return c.json({ error: "CRON_NOT_FOUND", message: `Unknown cron job: ${id}` }, 404);
+      }
+      return c.json({ job });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        return c.json({ error: err.code, message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/cron/:id/run", async (c) => {
+    const id = c.req.param("id");
+    const job = ctx.orchestrator.getCronJob(id);
+    if (!job) {
+      return c.json({ error: "CRON_NOT_FOUND", message: `Unknown cron job: ${id}` }, 404);
+    }
+    const now = new Date();
+    ctx.orchestrator.markCronJobRan(job.id, now.getTime());
+    const runInfo = await ctx.services.outboxAndEvents.executeCronJob(job, now, { manual: true });
+    return c.json({
+      ok: true,
+      job: ctx.orchestrator.getCronJob(id),
+      ...runInfo,
+    });
+  });
+
+  app.post("/api/v1/cron/tick", async (c) => {
+    const triggered = await ctx.cron.tick(new Date());
+    return c.json({ triggered });
+  });
+
+  app.delete("/api/v1/cron/:id", (c) => {
+    const ok = ctx.orchestrator.deleteCronJob(c.req.param("id"));
+    return c.json({ deleted: ok });
+  });
+}

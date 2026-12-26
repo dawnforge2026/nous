@@ -119,6 +119,8 @@ export function getSessionStatusMeta(status?: string | null): SessionStatusMeta 
 export interface RolloverChainableSession {
   id: string;
   status?: string;
+  edgeKind?: string | null;
+  parentSessionId?: string | null;
   rolledOverTo?: string | null;
   logicalLaneId?: string | null;
   updatedAt?: number;
@@ -212,10 +214,20 @@ export function foldRolloverChains<T extends RolloverChainableSession>(
   };
 
   // 1. Resolve explicit `logicalLaneId` memberships and propagate across `rolledOverTo` into unlabelled neighbors.
+  //    INVARIANT: `edgeKind === "fork"` sessions ALWAYS start their own independent logical lane
+  //    and are NEVER folded into their parent's rollover chain.
   const laneBySessionId = new Map<string, string>();
   for (const s of byId.values()) {
     const lane = s.logicalLaneId?.trim();
-    if (lane) {
+    if (s.edgeKind === "fork") {
+      const parentId = s.parentSessionId?.trim();
+      const laneOwner = lane ? byId.get(lane) : undefined;
+      const collidesWithParentLane =
+        !lane ||
+        (parentId && lane === parentId) ||
+        (lane !== s.id && laneOwner !== undefined && laneOwner.edgeKind !== "fork");
+      laneBySessionId.set(s.id, collidesWithParentLane ? s.id : lane);
+    } else if (lane) {
       laneBySessionId.set(s.id, lane);
     }
   }
@@ -227,6 +239,8 @@ export function foldRolloverChains<T extends RolloverChainableSession>(
       for (const s of byId.values()) {
         const targetId = s.rolledOverTo?.trim();
         if (!targetId || targetId === s.id || !byId.has(targetId)) continue;
+        const target = byId.get(targetId)!;
+        if (target.edgeKind === "fork") continue;
         const srcLane = laneBySessionId.get(s.id);
         const dstLane = laneBySessionId.get(targetId);
         if (srcLane && !dstLane) {

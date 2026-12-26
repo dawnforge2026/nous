@@ -1,0 +1,25 @@
+import type { HubContext } from "../context.js";
+import { registerBrowserCuaMcpTools } from "./browser-cua.js";
+import { registerChannelScheduleDecisionMcpTools } from "./channel-schedule-decision.js";
+import { registerDelegationMcpTools } from "./delegation.js";
+import { registerDesktopCuaMcpTools } from "./desktop-cua.js";
+import { registerKnowledgeCoreMcpTools } from "./knowledge-core.js";
+import { registerLifecycleMcpTools } from "./lifecycle.js";
+import { registerWorkstreamMcpTools } from "./workstream.js";
+import { registerWorktreeMcpTools } from "./worktree.js";
+
+/**
+ * Registers all 43 built-in credential-isolated Hub MCP tools in fixed canonical order.
+ * (`ControlledToolGateway.listToolsForSession` additionally enforces frozen `toolGroups`
+ * and deterministic ASCII sorting.)
+ */
+export function registerAllBuiltinMcpTools(ctx: HubContext): void {
+  registerKnowledgeCoreMcpTools(ctx); // core (5)
+  registerDelegationMcpTools(ctx); // delegation (3)
+  registerWorkstreamMcpTools(ctx); // workstream (8)
+  registerWorktreeMcpTools(ctx); // git (3)
+  registerChannelScheduleDecisionMcpTools(ctx); // channel (1) + scheduling (3) + decisions (1) = 5
+  registerBrowserCuaMcpTools(ctx); // browser (6)
+  registerDesktopCuaMcpTools(ctx); // computer (12)
+  registerLifecycleMcpTools(ctx); // lifecycle opt-in (1)
+}

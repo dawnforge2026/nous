@@ -139,6 +139,8 @@ export interface BotSummary {
   skillPacks?: string[];
   toolGroups?: McpToolGroup[];
   mcpServers?: Array<{ type: string; name: string; url?: string; command?: string; args?: string[] }>;
+  fallbackProviders?: FallbackProviderTarget[];
+  failoverPolicy?: FailoverPolicy;
   updatedAt?: number;
 }
 
@@ -165,7 +167,53 @@ export interface SessionPlanSnapshot {
   updatedAt: number;
 }
 
-export type SessionEdgeKind = "root" | "delegation" | "rollover";
+export type SessionEdgeKind = "root" | "delegation" | "rollover" | "fork";
+
+export type SessionForkStrategy = "native_acp" | "continuity_brief";
+
+export interface SessionForkRequest {
+  atTurn?: number;
+  title?: string;
+  cloneWorktree?: boolean;
+  newBranch?: string;
+  targetWorktreePath?: string;
+  includeUncommitted?: boolean;
+  provider?: string;
+  model?: string;
+}
+
+export interface WorktreeCloneCowRequest {
+  repoPath?: string;
+  sourceWorktreePath: string;
+  targetWorktreePath?: string;
+  branch: string;
+  baseRef?: string;
+  checkpointRef?: string;
+  includeUncommitted?: boolean;
+  includePaths?: string[];
+}
+
+export interface WorktreeCloneCowInfo {
+  repoPath: string;
+  sourceWorktreePath: string;
+  worktreePath: string;
+  branch: string;
+  baseRef: string;
+  headOid: string;
+  cowStrategy: "apfs" | "reflink" | "none" | string;
+  copiedIncludes: string[];
+  materializedMode: "checkpoint" | "working_tree" | "clean_head";
+  copiedCheckpoints: number;
+}
+
+export interface SessionForkResponse {
+  session: SessionSummary;
+  worktree?: WorktreeRecord;
+  worktreeInfo?: WorktreeCloneCowInfo;
+  strategy: SessionForkStrategy;
+  copiedTurns: number;
+  copiedCheckpoints: number;
+}
 
 export interface SessionSummary {
   id: string;
@@ -176,6 +224,8 @@ export interface SessionSummary {
   edgeKind?: SessionEdgeKind;
   logicalLaneId?: string | null;
   delegationDepth?: number;
+  forkedFromSessionId?: string | null;
+  forkedAtTurn?: number | null;
   title?: string | null;
   archived?: boolean;
   pinned?: boolean;
@@ -308,6 +358,7 @@ export interface WorktreeRecord {
   branch: string;
   baseRef: string;
   cowStrategy: "apfs" | "reflink" | "none" | string;
+  clonedFromWorktreeId?: string | null;
   status: WorktreeRecordStatus;
   lastUsedAt: number;
   createdAt: number;
@@ -451,12 +502,44 @@ export interface LatestUpdateFeedResponse {
   fetchedAt?: number;
 }
 
+export type TerminalAgentState =
+  | "running"
+  | "waiting_input"
+  | "needs_approval"
+  | "idle"
+  | "errored"
+  | "exited"
+  | "unknown";
+
+export type TerminalAttentionStatus = "open" | "replied" | "dismissed" | "resolved";
+
+export interface TerminalAttentionRecord {
+  id: string;
+  nodeId: string;
+  nodeName?: string;
+  terminalAddress: string;
+  terminalName?: string | null;
+  agentKind?: string | null;
+  state: TerminalAgentState;
+  turn?: number | null;
+  cwd?: string | null;
+  snippet?: string | null;
+  fingerprint: string;
+  status: TerminalAttentionStatus;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  resolvedAt?: number | null;
+}
+
 export interface PtyTerminalSummary {
   name: string;
   address?: string;
   cwd?: string;
   command?: string;
   pid?: number;
+  agent?: string;
+  state?: TerminalAgentState;
+  turn?: number;
   status: string;
   backend?: "herdr" | "builtin";
 }
@@ -506,6 +589,8 @@ export interface SkillDraftRecord {
   title: string;
   contentMd: string;
   status: "proposed" | "approved" | "rejected" | "applied";
+  sourceKind?: SkillDraftSourceKind;
+  anomalyId?: string | null;
   createdAt: number;
   reviewedAt?: number | null;
 }
@@ -802,6 +887,7 @@ export interface InboxPayload {
   pendingApprovals: PendingApprovalRecord[];
   pendingDecisions?: DecisionRequestRecord[];
   pendingTakeovers?: BrowserTakeoverRecord[];
+  pendingTerminalAttention?: TerminalAttentionRecord[];
   pendingDrafts: SkillDraftRecord[];
   offlineNodes: NodeSummary[];
   failedJobs: FailedJobRecord[];
@@ -950,6 +1036,8 @@ export interface TaskTraceSession {
   peakContextTokens: number;
   contextWindowTokens: number;
   rolledOverTo: string | null;
+  forkedFromSessionId?: string | null;
+  forkedAtTurn?: number | null;
   rolloverReason?: string | null;
   continuityBrief?: string | null;
   tokens: TokenQuadrant;
@@ -989,6 +1077,7 @@ export interface TaskTraceEdgeRound {
   fromSessionId: string;
   title: string | null;
   isContinuation: boolean;
+  forkedAtTurn?: number | null;
   createdAt: number;
   status: string;
 }
@@ -996,7 +1085,7 @@ export interface TaskTraceEdgeRound {
 export interface TaskTraceEdge {
   fromBotId: string;
   toBotId: string;
-  kind: "delegation";
+  kind: "delegation" | "fork";
   roundCount: number;
   reportCount: number;
   rounds: TaskTraceEdgeRound[];
@@ -2568,6 +2657,591 @@ export async function syncNodeDoctor(
     {
       method: "POST",
       body: JSON.stringify(params),
+    },
+  );
+}
+
+// ---------- Wave 2A: Provider Auto-Failover & ACP Extension Types / Helpers ----------
+
+export type FailoverErrorClass =
+  | "rate_limit"
+  | "quota_exhausted"
+  | "auth_expired"
+  | "service_unavailable"
+  | "provider_timeout"
+  | "process_crash"
+  | "user_abort"
+  | "permission_denied"
+  | "policy_blocked"
+  | "invalid_request"
+  | "unknown";
+
+export interface FallbackProviderTarget {
+  provider: string;
+  model: string;
+  effort?: "low" | "medium" | "high" | "xhigh";
+  priority?: number;
+}
+
+export interface FailoverPolicy {
+  enabled: boolean;
+  maxFailoversPerTurn: number;
+  cooldownMs: number;
+  failureThreshold: number;
+  retryableClasses: FailoverErrorClass[];
+}
+
+export type CircuitBreakerState = "closed" | "open" | "half_open";
+
+export interface ProviderHealthEntry {
+  nodeId: string;
+  provider: string;
+  model: string;
+  state: CircuitBreakerState;
+  consecutiveFailures: number;
+  failureThreshold: number;
+  cooldownMs: number;
+  lastErrorClass?: FailoverErrorClass | null;
+  lastErrorMessage?: string | null;
+  lastFailureAt?: number | null;
+  lastSuccessAt?: number | null;
+  openedAt?: number | null;
+  nextRetryAt?: number | null;
+}
+
+export interface ProviderHealthResponse {
+  providers: ProviderHealthEntry[];
+  generatedAt: number;
+}
+
+export type AcpExtensionKind = "compaction_update" | "quota_status" | "auth_status" | "vendor_ext";
+export type AcpAuthStatusState = "valid" | "expiring" | "expired" | "reauth_required" | "unknown";
+
+export interface AcpExtensionEventPayload {
+  kind: AcpExtensionKind;
+  method: string;
+  provider?: string;
+  status?: string;
+  summary?: string;
+  ephemeral?: boolean;
+  compactionId?: string;
+  tokensBefore?: number;
+  tokensAfter?: number;
+  quotaRemaining?: number;
+  quotaLimit?: number;
+  quotaResetAt?: string | number;
+  quotaExhausted?: boolean;
+  authState?: AcpAuthStatusState;
+  data?: unknown;
+  truncated?: boolean;
+  timestamp: number;
+}
+
+export type ProviderFailoverMode = "same_turn_retry" | "next_turn_handoff";
+
+export interface ProviderFailoverEventPayload {
+  fromProvider: string;
+  fromModel: string;
+  toProvider: string;
+  toModel: string;
+  toEffort?: "low" | "medium" | "high" | "xhigh";
+  errorClass: FailoverErrorClass;
+  reason: string;
+  mode: ProviderFailoverMode;
+  mutatingToolCalls: number;
+  attempt: number;
+  maxAttempts: number;
+  timestamp: number;
+}
+
+export async function fetchProviderHealth(
+  hubUrl: string,
+  filter?: { nodeId?: string; provider?: string; model?: string },
+): Promise<ProviderHealthResponse> {
+  const qs = new URLSearchParams();
+  if (filter?.nodeId) qs.set("nodeId", filter.nodeId);
+  if (filter?.provider) qs.set("provider", filter.provider);
+  if (filter?.model) qs.set("model", filter.model);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<ProviderHealthResponse>(hubUrl, `/api/v1/providers/health${suffix}`);
+}
+
+export async function resetProviderCircuit(
+  hubUrl: string,
+  filter?: { nodeId?: string; provider?: string; model?: string },
+): Promise<{
+  ok: true;
+  resetCount: number;
+  clearedKeys: string[];
+  providers: ProviderHealthEntry[];
+}> {
+  return await hubFetch<{
+    ok: true;
+    resetCount: number;
+    clearedKeys: string[];
+    providers: ProviderHealthEntry[];
+  }>(hubUrl, "/api/v1/providers/health/reset", {
+    method: "POST",
+    body: JSON.stringify(filter ?? {}),
+  });
+}
+
+export async function forkSession(
+  hubUrl: string,
+  sessionId: string,
+  payload: SessionForkRequest = {},
+): Promise<SessionForkResponse> {
+  return await hubFetch<SessionForkResponse>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/fork`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function cloneWorktreeCow(
+  hubUrl: string,
+  nodeId: string,
+  payload: WorktreeCloneCowRequest,
+): Promise<{ worktree: WorktreeRecord; clone: WorktreeCloneCowInfo }> {
+  return await hubFetch<{ worktree: WorktreeRecord; clone: WorktreeCloneCowInfo }>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/worktrees/clone-cow`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+// ============================================================================
+// v0.9.0 Wave 2C: Native AgentOps Anomalies & Trajectory Friction Distillation
+// ============================================================================
+
+export type SkillDraftSourceKind = "manual" | "explicit_friction" | "trajectory_distill";
+
+export type AgentAnomalyKind =
+  | "TOOL_ERROR_LOOP"
+  | "TOOL_THRASHING"
+  | "CACHE_COLLAPSE"
+  | "TOKEN_BURN_SPIKE"
+  | "FAILOVER_STORM"
+  | "HIGH_ROLLOVER"
+  | "LONG_TOOL_RUN"
+  | "L2_APPROVAL_WAIT"
+  | "STALLED_RUN";
+
+export type AgentAnomalySeverity = "info" | "warning" | "critical";
+export type AgentAnomalyStatus = "open" | "acknowledged" | "resolved" | "dismissed";
+
+export interface AgentAnomalyRecord {
+  id: string;
+  kind: AgentAnomalyKind;
+  severity: AgentAnomalySeverity;
+  status: AgentAnomalyStatus;
+  sessionId: string;
+  botId: string;
+  botName?: string | null;
+  botSlug?: string | null;
+  sessionTitle?: string | null;
+  rootSessionId?: string | null;
+  fingerprint: string;
+  title: string;
+  summary: string;
+  evidence: Record<string, unknown>;
+  occurrenceCount: number;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  resolvedAt?: number | null;
+}
+
+export interface AgentAnomalySummary {
+  windowHours?: number;
+  total: number;
+  open: number;
+  byStatus: Record<string, number>;
+  bySeverity: Record<string, number>;
+  byKind: Record<string, number>;
+  openBySeverity?: Record<string, number>;
+  openByKind?: Record<string, number>;
+}
+
+export interface AgentAnomalyListResponse {
+  generatedAt: number;
+  anomalies: AgentAnomalyRecord[];
+  summary: AgentAnomalySummary;
+}
+
+export interface TrajectoryDistillSkippedItem {
+  reason: "duplicate_pending_draft" | "forbidden_l0" | "no_recovery_arc";
+  matchedName?: string;
+  similarity?: number;
+  detail?: string;
+}
+
+export interface TrajectoryDistillResponse {
+  sessionId: string;
+  anomalyId?: string | null;
+  arcsDetected: number;
+  createdDrafts: SkillDraftRecord[];
+  proposals?: Array<{
+    kind: "skill_new" | "skill_update";
+    title: string;
+    sourceKind: "trajectory_distill";
+    anomalyId: string | null;
+    updateTargetSkill?: string;
+    dedupSimilarity?: number;
+  }>;
+  skipped: TrajectoryDistillSkippedItem[];
+}
+
+export interface AgentAnomalyScanResponse {
+  scannedSessions: number;
+  detectedCount: number;
+  created: AgentAnomalyRecord[];
+  updated: AgentAnomalyRecord[];
+  autoResolved: AgentAnomalyRecord[];
+  anomalies: AgentAnomalyRecord[];
+  summary: AgentAnomalySummary;
+  distilled?: {
+    createdDrafts: SkillDraftRecord[];
+    skipped: Array<TrajectoryDistillSkippedItem & { sessionId: string; anomalyId?: string | null }>;
+  };
+}
+
+export async function fetchObservatoryAnomalies(
+  hubUrl: string,
+  filter?: {
+    status?: AgentAnomalyStatus | "all";
+    severity?: AgentAnomalySeverity;
+    kind?: AgentAnomalyKind;
+    botId?: string;
+    sessionId?: string;
+    windowHours?: number;
+    limit?: number;
+    signal?: AbortSignal;
+  },
+): Promise<AgentAnomalyListResponse> {
+  const qs = new URLSearchParams();
+  if (filter?.status) qs.set("status", filter.status);
+  if (filter?.severity) qs.set("severity", filter.severity);
+  if (filter?.kind) qs.set("kind", filter.kind);
+  if (filter?.botId) qs.set("botId", filter.botId);
+  if (filter?.sessionId) qs.set("sessionId", filter.sessionId);
+  if (filter?.windowHours !== undefined) qs.set("windowHours", String(filter.windowHours));
+  if (filter?.limit !== undefined) qs.set("limit", String(filter.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<AgentAnomalyListResponse>(
+    hubUrl,
+    `/api/v1/observatory/anomalies${suffix}`,
+    filter?.signal ? { signal: filter.signal } : undefined,
+  );
+}
+
+export async function scanObservatoryAnomalies(
+  hubUrl: string,
+  body?: {
+    sessionId?: string;
+    botId?: string;
+    windowHours?: number;
+    limitSessions?: number;
+    autoDistill?: boolean;
+  },
+): Promise<AgentAnomalyScanResponse> {
+  return await hubFetch<AgentAnomalyScanResponse>(
+    hubUrl,
+    "/api/v1/observatory/anomalies/scan",
+    {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    },
+  );
+}
+
+export async function updateObservatoryAnomalyStatus(
+  hubUrl: string,
+  anomalyId: string,
+  status: AgentAnomalyStatus,
+): Promise<{ ok: boolean; anomaly: AgentAnomalyRecord }> {
+  return await hubFetch<{ ok: boolean; anomaly: AgentAnomalyRecord }>(
+    hubUrl,
+    `/api/v1/observatory/anomalies/${encodeURIComponent(anomalyId)}/status`,
+    {
+      method: "POST",
+      body: JSON.stringify({ status }),
+    },
+  );
+}
+
+export async function distillSessionTrajectory(
+  hubUrl: string,
+  sessionId: string,
+  body?: {
+    anomalyId?: string;
+    maxDrafts?: number;
+    dedupThreshold?: number;
+  },
+): Promise<TrajectoryDistillResponse> {
+  return await hubFetch<TrajectoryDistillResponse>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/distill-trajectory`,
+    {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    },
+  );
+}
+
+// ============================================================================
+// v0.9.0 Wave 3A: herdr-core Terminal Agent Attention Inbox APIs
+// ============================================================================
+
+export async function fetchTerminalAttention(
+  hubUrl: string,
+  filter?: {
+    status?: TerminalAttentionStatus | "all";
+    nodeId?: string;
+    limit?: number;
+    signal?: AbortSignal;
+  },
+): Promise<{ items: TerminalAttentionRecord[]; generatedAt: number }> {
+  const qs = new URLSearchParams();
+  if (filter?.status) qs.set("status", filter.status);
+  if (filter?.nodeId) qs.set("nodeId", filter.nodeId);
+  if (filter?.limit !== undefined) qs.set("limit", String(filter.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<{ items: TerminalAttentionRecord[]; generatedAt: number }>(
+    hubUrl,
+    `/api/v1/terminal-attention${suffix}`,
+    filter?.signal ? { signal: filter.signal } : undefined,
+  );
+}
+
+export async function replyTerminalAttention(
+  hubUrl: string,
+  id: string,
+  body: { text: string; appendNewline?: boolean },
+): Promise<{ ok: boolean; item: TerminalAttentionRecord }> {
+  return await hubFetch<{ ok: boolean; item: TerminalAttentionRecord }>(
+    hubUrl,
+    `/api/v1/terminal-attention/${encodeURIComponent(id)}/reply`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        text: body.text,
+        appendNewline: body.appendNewline ?? true,
+      }),
+    },
+  );
+}
+
+export async function dismissTerminalAttention(
+  hubUrl: string,
+  id: string,
+): Promise<{ ok: boolean; item: TerminalAttentionRecord }> {
+  return await hubFetch<{ ok: boolean; item: TerminalAttentionRecord }>(
+    hubUrl,
+    `/api/v1/terminal-attention/${encodeURIComponent(id)}/dismiss`,
+    {
+      method: "POST",
+      body: JSON.stringify({}),
+    },
+  );
+}
+
+// ---------- Wave 3B: Hub Lifecycle Hooks & Optional Self-Hosted E2EE Relay ----------
+
+export type HubHookKind = "guard" | "observer";
+export type HubHookEventName =
+  | "before_tool_call"
+  | "after_tool_call"
+  | "before_turn"
+  | "after_turn"
+  | "session_created"
+  | "session_closed"
+  | "approval_requested"
+  | "approval_decided";
+export type GuardHookDecision = "allow" | "deny" | "escalate_l2";
+export type HookRunOutcome = "allow" | "deny" | "escalate_l2" | "observed" | "timeout" | "error";
+
+export interface HubHookSummaryStats {
+  totalRuns: number;
+  allowCount: number;
+  denyCount: number;
+  escalateL2Count: number;
+  observedCount: number;
+  timeoutCount: number;
+  errorCount: number;
+  lastRunAt: number | null;
+}
+
+export interface HubHookRecord {
+  id: string;
+  name?: string;
+  description?: string;
+  kind: HubHookKind;
+  events: HubHookEventName[];
+  handlerType: "declarative" | "webhook" | "local";
+  decision?: GuardHookDecision;
+  reason?: string;
+  webhookUrl?: string;
+  toolPattern?: string;
+  botId?: string;
+  inputPattern?: string;
+  timeoutMs: number;
+  failPolicy: "fail_closed" | "fail_open";
+  enabled: boolean;
+  priority: number;
+  stats?: HubHookSummaryStats;
+}
+
+export interface HubHookListResponse {
+  hooks: HubHookRecord[];
+  summary: {
+    total: number;
+    enabled: number;
+    guardCount: number;
+    observerCount: number;
+    runStats: HubHookSummaryStats;
+  };
+}
+
+export interface HubHookRunRecord {
+  id: string;
+  hookId: string;
+  hookKind: HubHookKind;
+  eventName: HubHookEventName;
+  sessionId: string | null;
+  botId: string | null;
+  toolName: string | null;
+  outcome: HookRunOutcome;
+  reason: string | null;
+  durationMs: number;
+  createdAt: number;
+}
+
+export interface HubHookRunsResponse {
+  runs: HubHookRunRecord[];
+  total: number;
+}
+
+export interface RelayPeerRecord {
+  peerId: string;
+  label: string;
+  publicKeyPem: string;
+  fingerprint: string;
+  status: "active" | "revoked";
+  pairedAt: number;
+  lastSeenAt: number | null;
+  revokedAt: number | null;
+}
+
+export interface RelayStatusResponse {
+  allowed: boolean;
+  enabled: boolean;
+  portKind: "null" | "e2ee_relay";
+  state: "disabled" | "disconnected" | "connecting" | "connected" | "error";
+  reason?: string;
+  profile?: string;
+  networkBoundary?: string;
+  relayUrl?: string | null;
+  hubFingerprint?: string | null;
+  hubPublicKeyPem?: string | null;
+  connectedPeerIds: string[];
+  activePeerCount: number;
+  totalPeerCount: number;
+  lastError?: string | null;
+}
+
+export interface RelayPeersResponse {
+  peers: RelayPeerRecord[];
+}
+
+export async function fetchHubHooks(
+  hubUrl: string,
+  signal?: AbortSignal,
+): Promise<HubHookListResponse> {
+  return await hubFetch<HubHookListResponse>(
+    hubUrl,
+    "/api/v1/hooks",
+    signal ? { signal } : undefined,
+  );
+}
+
+export async function fetchHubHookRuns(
+  hubUrl: string,
+  filter?: {
+    eventName?: HubHookEventName;
+    hookId?: string;
+    sessionId?: string;
+    outcome?: HookRunOutcome;
+    limit?: number;
+    offset?: number;
+    signal?: AbortSignal;
+  },
+): Promise<HubHookRunsResponse> {
+  const qs = new URLSearchParams();
+  if (filter?.eventName) qs.set("event", filter.eventName);
+  if (filter?.hookId) qs.set("hookId", filter.hookId);
+  if (filter?.sessionId) qs.set("sessionId", filter.sessionId);
+  if (filter?.outcome) qs.set("outcome", filter.outcome);
+  if (filter?.limit !== undefined) qs.set("limit", String(filter.limit));
+  if (filter?.offset !== undefined) qs.set("offset", String(filter.offset));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<HubHookRunsResponse>(
+    hubUrl,
+    `/api/v1/hooks/runs${suffix}`,
+    filter?.signal ? { signal: filter.signal } : undefined,
+  );
+}
+
+export async function fetchRelayStatus(
+  hubUrl: string,
+  signal?: AbortSignal,
+): Promise<RelayStatusResponse> {
+  return await hubFetch<RelayStatusResponse>(
+    hubUrl,
+    "/api/v1/relay/status",
+    signal ? { signal } : undefined,
+  );
+}
+
+export async function fetchRelayPeers(
+  hubUrl: string,
+  signal?: AbortSignal,
+): Promise<RelayPeersResponse> {
+  return await hubFetch<RelayPeersResponse>(
+    hubUrl,
+    "/api/v1/relay/peers",
+    signal ? { signal } : undefined,
+  );
+}
+
+export async function pairRelayPeer(
+  hubUrl: string,
+  input: { peerId?: string; label: string; publicKeyPem: string },
+): Promise<{ peer: RelayPeerRecord; fingerprint: string }> {
+  return await hubFetch<{ peer: RelayPeerRecord; fingerprint: string }>(
+    hubUrl,
+    "/api/v1/relay/peers",
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+export async function revokeRelayPeer(
+  hubUrl: string,
+  peerId: string,
+): Promise<{ ok: boolean; peer: RelayPeerRecord }> {
+  return await hubFetch<{ ok: boolean; peer: RelayPeerRecord }>(
+    hubUrl,
+    `/api/v1/relay/peers/${encodeURIComponent(peerId)}/revoke`,
+    {
+      method: "POST",
     },
   );
 }

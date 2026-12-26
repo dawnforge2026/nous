@@ -1,0 +1,793 @@
+import {
+  classifyToolCategory,
+  computeTokenQuadrant,
+  ToolCategorySchema,
+  type ObservatoryBotUsage,
+  type ObservatoryCategoryLatency,
+  type ObservatoryDailyUsage,
+  type ObservatoryLatencyCategory,
+  type ObservatoryOverview,
+  type ObservatoryRange,
+  type ObservatoryRecentRun,
+  type ObservatoryToolStat,
+  type ToolCategory,
+} from "@nous/protocol";
+import type { OrchestratorContext } from "./context.js";
+import {
+  classifyObservatoryToolCategory,
+  computePercentile,
+  normalizeObservatoryToolName,
+} from "./helpers.js";
+import type {
+  BotRecord,
+  NodeRecord,
+  ObservatoryQueryOptions,
+  SessionRecord,
+} from "./types.js";
+
+export interface ObservatoryServiceDeps {
+  getBot(botId: string): BotRecord | null;
+  getBotByNameOrId(idOrName: string): BotRecord | null;
+  listNodes(): NodeRecord[];
+}
+
+export class ObservatoryService {
+  constructor(
+    private readonly ctx: OrchestratorContext,
+    private readonly deps: ObservatoryServiceDeps,
+  ) {}
+
+  private resolveObservatoryWindow(opts: ObservatoryQueryOptions | undefined, now: number): {
+    range?: ObservatoryRange;
+    rangeHours?: number;
+    sinceMs?: number;
+  } {
+    if (typeof opts?.rangeHours === "number" && Number.isFinite(opts.rangeHours) && opts.rangeHours > 0) {
+      return {
+        ...(opts.range ? { range: opts.range } : {}),
+        rangeHours: opts.rangeHours,
+        sinceMs: now - Math.round(opts.rangeHours * 3_600_000),
+      };
+    }
+    const range = opts?.range;
+    if (!range || range === "all") {
+      return range ? { range } : {};
+    }
+    if (range === "today") {
+      const d = new Date(now);
+      const startOfUtcDay = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+      const elapsedHours = Math.max(1 / 60, (now - startOfUtcDay) / 3_600_000);
+      return {
+        range: "today",
+        rangeHours: Number(elapsedHours.toFixed(2)),
+        sinceMs: startOfUtcDay,
+      };
+    }
+    if (range === "24h") {
+      return { range: "24h", rangeHours: 24, sinceMs: now - 24 * 3_600_000 };
+    }
+    if (range === "7d") {
+      return { range: "7d", rangeHours: 168, sinceMs: now - 168 * 3_600_000 };
+    }
+    if (range === "30d") {
+      return { range: "30d", rangeHours: 720, sinceMs: now - 720 * 3_600_000 };
+    }
+    return {};
+  }
+
+  /**
+   * Native Observatory overview reading directly from Hub SQLite event/session/job/node tables
+   * (zero external log scrapers or crawlers).
+   * Supports optional time-range (`range: today|24h|7d|30d|all` or `rangeHours`) and `botId` filtering,
+   * while exposing `dailyUsage[]`, `byBot[]`, `recentRuns[]`, and generic `toolLatencyByCategory[]`.
+   */
+  public getObservatoryOverview(opts?: ObservatoryQueryOptions): ObservatoryOverview {
+    const now = opts?.now ?? Date.now();
+    const { range, rangeHours, sinceMs } = this.resolveObservatoryWindow(opts, now);
+    const rawBotRef = typeof opts?.botId === "string" && opts.botId.trim().length > 0 ? opts.botId.trim() : undefined;
+    const resolvedBot = rawBotRef ? this.deps.getBotByNameOrId(rawBotRef) : null;
+    const botId = resolvedBot ? resolvedBot.id : rawBotRef;
+
+    let totalInput = 0;
+    let totalCached = 0;
+    let totalOutput = 0;
+
+    // Daily usage accumulation (YYYY-MM-DD UTC)
+    const dailyMap = new Map<
+      string,
+      {
+        grossInput: number;
+        cachedInput: number;
+        uncachedInput: number;
+        output: number;
+        steps: number;
+        sessionIds: Set<string>;
+      }
+    >();
+    const ensureDay = (ts: number) => {
+      const date = new Date(ts).toISOString().slice(0, 10);
+      let entry = dailyMap.get(date);
+      if (!entry) {
+        entry = { grossInput: 0, cachedInput: 0, uncachedInput: 0, output: 0, steps: 0, sessionIds: new Set() };
+        dailyMap.set(date, entry);
+      }
+      return entry;
+    };
+
+    // Per-bot usage accumulation
+    const botAggMap = new Map<
+      string,
+      {
+        grossInput: number;
+        cachedInput: number;
+        output: number;
+        sessionIds: Set<string>;
+      }
+    >();
+    const ensureBotAgg = (bid: string) => {
+      let entry = botAggMap.get(bid);
+      if (!entry) {
+        entry = { grossInput: 0, cachedInput: 0, output: 0, sessionIds: new Set() };
+        botAggMap.set(bid, entry);
+      }
+      return entry;
+    };
+
+    // Always inspect usage events within window for dailyUsage (and for filtered tokens/byBot)
+    const usageConditions = ["e.kind = 'usage'", "e.superseded = 0"];
+    const usageArgs: Array<string | number> = [];
+    if (sinceMs !== undefined) {
+      usageConditions.push("e.created_at >= ?");
+      usageArgs.push(sinceMs);
+    }
+    if (botId) {
+      usageConditions.push("s.bot_id = ?");
+      usageArgs.push(botId);
+    }
+    const usageRows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT e.session_id, e.payload_json, e.created_at, s.bot_id
+         FROM session_events e
+         JOIN sessions s ON s.id = e.session_id
+         WHERE ${usageConditions.join(" AND ")}`,
+      )
+      .all(...usageArgs) as Array<{
+      session_id: string;
+      payload_json: string;
+      created_at: number;
+      bot_id: string;
+    }>;
+
+    const sessionsWithUsageEvents = new Set<string>();
+    for (const r of usageRows) {
+      try {
+        const p = JSON.parse(r.payload_json) as {
+          inputTokens?: number;
+          cachedTokens?: number;
+          outputTokens?: number;
+        };
+        const q = computeTokenQuadrant({
+          inputTokens: typeof p.inputTokens === "number" ? p.inputTokens : 0,
+          cachedTokens: typeof p.cachedTokens === "number" ? p.cachedTokens : 0,
+          outputTokens: typeof p.outputTokens === "number" ? p.outputTokens : 0,
+        });
+        sessionsWithUsageEvents.add(r.session_id);
+        const day = ensureDay(Number(r.created_at));
+        day.grossInput += q.grossInput;
+        day.cachedInput += q.cachedInput;
+        day.uncachedInput += q.uncachedInput;
+        day.output += q.output;
+        day.sessionIds.add(r.session_id);
+
+        if (sinceMs !== undefined) {
+          totalInput += q.grossInput;
+          totalCached += q.cachedInput;
+          totalOutput += q.output;
+          const b = ensureBotAgg(r.bot_id);
+          b.grossInput += q.grossInput;
+          b.cachedInput += q.cachedInput;
+          b.output += q.output;
+          b.sessionIds.add(r.session_id);
+        }
+      } catch {
+        // ignore malformed row
+      }
+    }
+
+    if (sinceMs === undefined) {
+      const tokSql = botId
+        ? `SELECT id, bot_id, total_input_tokens, total_cached_tokens, total_output_tokens, updated_at
+           FROM sessions WHERE bot_id = ?`
+        : `SELECT id, bot_id, total_input_tokens, total_cached_tokens, total_output_tokens, updated_at
+           FROM sessions`;
+      const sessTokRows = (
+        botId ? this.ctx.coreDb.db.prepare(tokSql).all(botId) : this.ctx.coreDb.db.prepare(tokSql).all()
+      ) as Array<{
+        id: string;
+        bot_id: string;
+        total_input_tokens: number;
+        total_cached_tokens: number;
+        total_output_tokens: number;
+        updated_at: number;
+      }>;
+      for (const s of sessTokRows) {
+        const q = computeTokenQuadrant({
+          inputTokens: Number(s.total_input_tokens ?? 0),
+          cachedTokens: Number(s.total_cached_tokens ?? 0),
+          outputTokens: Number(s.total_output_tokens ?? 0),
+        });
+        totalInput += q.grossInput;
+        totalCached += q.cachedInput;
+        totalOutput += q.output;
+        const b = ensureBotAgg(s.bot_id);
+        b.grossInput += q.grossInput;
+        b.cachedInput += q.cachedInput;
+        b.output += q.output;
+        b.sessionIds.add(s.id);
+
+        // Preserve legacy rows that hold token totals without matching session_events rows
+        if (!sessionsWithUsageEvents.has(s.id) && (q.grossInput > 0 || q.output > 0)) {
+          const day = ensureDay(Number(s.updated_at));
+          day.grossInput += q.grossInput;
+          day.cachedInput += q.cachedInput;
+          day.uncachedInput += q.uncachedInput;
+          day.output += q.output;
+          day.sessionIds.add(s.id);
+        }
+      }
+    }
+
+    const sessConditions: string[] = [];
+    const sessArgs: Array<string | number> = [];
+    if (botId) {
+      sessConditions.push("bot_id = ?");
+      sessArgs.push(botId);
+    }
+    if (sinceMs !== undefined) {
+      sessConditions.push("updated_at >= ?");
+      sessArgs.push(sinceMs);
+    }
+    const sessWhere = sessConditions.length > 0 ? `WHERE ${sessConditions.join(" AND ")}` : "";
+    const activeWindowSessions = this.ctx.coreDb.db
+      .prepare(`SELECT id, bot_id, status, root_session_id, updated_at FROM sessions ${sessWhere}`)
+      .all(...sessArgs) as Array<{
+      id: string;
+      bot_id: string;
+      status: string;
+      root_session_id: string;
+      updated_at: number;
+    }>;
+
+    const sessionsByStatus: Record<string, number> = {};
+    let totalSessions = 0;
+    const qualifyingRootIds = new Map<string, number>();
+    for (const s of activeWindowSessions) {
+      sessionsByStatus[s.status] = (sessionsByStatus[s.status] ?? 0) + 1;
+      totalSessions += 1;
+      if (sinceMs !== undefined) {
+        ensureBotAgg(s.bot_id).sessionIds.add(s.id);
+      }
+      const prevUpdated = qualifyingRootIds.get(s.root_session_id) ?? 0;
+      if (Number(s.updated_at) > prevUpdated) {
+        qualifyingRootIds.set(s.root_session_id, Number(s.updated_at));
+      }
+    }
+
+    const jobConditions: string[] = [];
+    const jobArgs: Array<string | number> = [];
+    if (botId) {
+      jobConditions.push("s.bot_id = ?");
+      jobArgs.push(botId);
+    }
+    if (sinceMs !== undefined) {
+      jobConditions.push("j.created_at >= ?");
+      jobArgs.push(sinceMs);
+    }
+    const jobWhere = jobConditions.length > 0 ? `WHERE ${jobConditions.join(" AND ")}` : "";
+    const jobStateRows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT j.state, COUNT(*) AS cnt
+         FROM jobs j
+         JOIN sessions s ON s.id = j.session_id
+         ${jobWhere}
+         GROUP BY j.state`,
+      )
+      .all(...jobArgs) as Array<{ state: string; cnt: number }>;
+    const jobsByState: Record<string, number> = {};
+    let totalJobs = 0;
+    for (const r of jobStateRows) {
+      const c = Number(r.cnt);
+      jobsByState[String(r.state)] = c;
+      totalJobs += c;
+    }
+
+    const draftConditions: string[] = [];
+    const draftArgs: Array<string | number> = [];
+    if (botId) {
+      draftConditions.push("s.bot_id = ?");
+      draftArgs.push(botId);
+    }
+    if (sinceMs !== undefined) {
+      draftConditions.push("d.created_at >= ?");
+      draftArgs.push(sinceMs);
+    }
+    const draftWhere = draftConditions.length > 0 ? `WHERE ${draftConditions.join(" AND ")}` : "";
+    const draftRows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT d.status, COUNT(*) AS cnt
+         FROM skill_drafts d
+         LEFT JOIN sessions s ON s.id = d.source_session
+         ${draftWhere}
+         GROUP BY d.status`,
+      )
+      .all(...draftArgs) as Array<{ status: string; cnt: number }>;
+    const draftCounts = { proposed: 0, applied: 0, rejected: 0 };
+    for (const r of draftRows) {
+      if (r.status === "proposed") draftCounts.proposed = Number(r.cnt);
+      else if (r.status === "applied") draftCounts.applied = Number(r.cnt);
+      else if (r.status === "rejected") draftCounts.rejected = Number(r.cnt);
+    }
+
+    // Build tool call duration breakdown + generic protocol category P50/P95 latency & daily step counts
+    const toolCallConditions = ["e.kind = 'tool_call'", "e.superseded = 0"];
+    const toolCallArgs: Array<string | number> = [];
+    if (botId) {
+      toolCallConditions.push("s.bot_id = ?");
+      toolCallArgs.push(botId);
+    }
+    if (sinceMs !== undefined) {
+      // Look slightly before sinceMs so long-running tools finishing inside window still resolve their name
+      toolCallConditions.push("e.created_at >= ?");
+      toolCallArgs.push(sinceMs - 3_600_000);
+    }
+    const callNames = new Map<string, string>();
+    const callCategories = new Map<string, ToolCategory>();
+    const toolCallRows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT e.session_id, e.payload_json, e.created_at
+         FROM session_events e
+         JOIN sessions s ON s.id = e.session_id
+         WHERE ${toolCallConditions.join(" AND ")}
+         ORDER BY e.seq DESC
+         LIMIT 10000`,
+      )
+      .all(...toolCallArgs) as Array<{ session_id: string; payload_json: string; created_at: number }>;
+    for (const r of toolCallRows) {
+      if (sinceMs === undefined || Number(r.created_at) >= sinceMs) {
+        const day = ensureDay(Number(r.created_at));
+        day.steps += 1;
+        day.sessionIds.add(r.session_id);
+      }
+      try {
+        const p = JSON.parse(r.payload_json) as {
+          callId?: string;
+          name?: string;
+          toolCategory?: unknown;
+        };
+        if (p.callId && p.name) {
+          callNames.set(`${r.session_id}::${p.callId}`, p.name);
+          callNames.set(p.callId, p.name);
+          const parsedCat = ToolCategorySchema.safeParse(p.toolCategory);
+          const cat: ToolCategory = parsedCat.success ? parsedCat.data : classifyToolCategory(p.name);
+          callCategories.set(`${r.session_id}::${p.callId}`, cat);
+          callCategories.set(p.callId, cat);
+        }
+      } catch {
+        // ignore malformed row
+      }
+    }
+
+    const toolResConditions = ["e.kind = 'tool_result'", "e.superseded = 0"];
+    const toolResArgs: Array<string | number> = [];
+    if (botId) {
+      toolResConditions.push("s.bot_id = ?");
+      toolResArgs.push(botId);
+    }
+    if (sinceMs !== undefined) {
+      toolResConditions.push("e.created_at >= ?");
+      toolResArgs.push(sinceMs);
+    }
+    const toolBuckets = new Map<string, { calls: number; errors: number; totalMs: number; maxMs: number }>();
+    const categoryBuckets = new Map<
+      ObservatoryLatencyCategory,
+      { durations: number[]; errors: number; totalMs: number }
+    >();
+    const recordCategorySample = (cat: ObservatoryLatencyCategory, durMs: number, isError: boolean) => {
+      let b = categoryBuckets.get(cat);
+      if (!b) {
+        b = { durations: [], errors: 0, totalMs: 0 };
+        categoryBuckets.set(cat, b);
+      }
+      const cleanDur = Math.max(0, Math.round(Number.isFinite(durMs) ? durMs : 0));
+      b.durations.push(cleanDur);
+      b.totalMs += cleanDur;
+      if (isError) b.errors += 1;
+    };
+
+    const toolResRows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT e.session_id, e.payload_json, e.duration_ms
+         FROM session_events e
+         JOIN sessions s ON s.id = e.session_id
+         WHERE ${toolResConditions.join(" AND ")}
+         ORDER BY e.seq DESC
+         LIMIT 10000`,
+      )
+      .all(...toolResArgs) as Array<{ session_id: string; payload_json: string; duration_ms: number | null }>;
+    for (const r of toolResRows) {
+      try {
+        const p = JSON.parse(r.payload_json) as {
+          callId?: string;
+          isError?: boolean;
+          durationMs?: number;
+          toolCategory?: unknown;
+        };
+        const rawName =
+          (p.callId ? (callNames.get(`${r.session_id}::${p.callId}`) ?? callNames.get(p.callId)) : undefined) ??
+          "tool";
+        const name = normalizeObservatoryToolName(rawName);
+        const dur = Number(r.duration_ms ?? p.durationMs ?? 0);
+        const cur = toolBuckets.get(name) ?? { calls: 0, errors: 0, totalMs: 0, maxMs: 0 };
+        cur.calls += 1;
+        if (p.isError) cur.errors += 1;
+        cur.totalMs += dur;
+        if (dur > cur.maxMs) cur.maxMs = dur;
+        toolBuckets.set(name, cur);
+
+        const parsedResCat = ToolCategorySchema.safeParse(p.toolCategory);
+        const cat: ObservatoryLatencyCategory = parsedResCat.success
+          ? parsedResCat.data
+          : ((p.callId
+              ? (callCategories.get(`${r.session_id}::${p.callId}`) ?? callCategories.get(p.callId))
+              : undefined) ?? classifyToolCategory(rawName));
+        recordCategorySample(cat, dur, Boolean(p.isError));
+      } catch {
+        // ignore
+      }
+    }
+
+    // Include `approval_wait` latency dimension from approval_req <-> approval_res pairs
+    const apprConditions = ["e.kind IN ('approval_req', 'approval_res')", "e.superseded = 0"];
+    const apprArgs: Array<string | number> = [];
+    if (botId) {
+      apprConditions.push("s.bot_id = ?");
+      apprArgs.push(botId);
+    }
+    if (sinceMs !== undefined) {
+      apprConditions.push("e.created_at >= ?");
+      apprArgs.push(sinceMs - 3_600_000);
+    }
+    const apprRows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT e.session_id, e.seq, e.kind, e.payload_json, e.created_at, s.status
+         FROM session_events e
+         JOIN sessions s ON s.id = e.session_id
+         WHERE ${apprConditions.join(" AND ")}
+         ORDER BY e.seq DESC
+         LIMIT 5000`,
+      )
+      .all(...apprArgs) as Array<{
+      session_id: string;
+      seq: number;
+      kind: string;
+      payload_json: string;
+      created_at: number;
+      status: string;
+    }>;
+    apprRows.reverse();
+    const obsApprovalReqs = new Map<
+      string,
+      { createdAt: number; status: string; resolved: boolean }
+    >();
+    for (const r of apprRows) {
+      try {
+        const p = JSON.parse(r.payload_json) as {
+          approvalId?: string;
+          createdAt?: number;
+          resolvedAt?: number;
+          decision?: string;
+        };
+        const aid = typeof p.approvalId === "string" && p.approvalId.trim() ? p.approvalId.trim() : `seq_${r.seq}`;
+        const key = `${r.session_id}::${aid}`;
+        if (r.kind === "approval_req") {
+          const reqTs = typeof p.createdAt === "number" && Number.isFinite(p.createdAt) ? p.createdAt : Number(r.created_at);
+          obsApprovalReqs.set(key, { createdAt: reqTs, status: r.status, resolved: false });
+        } else if (r.kind === "approval_res") {
+          const req = obsApprovalReqs.get(key);
+          const resTs = typeof p.resolvedAt === "number" && Number.isFinite(p.resolvedAt) ? p.resolvedAt : Number(r.created_at);
+          if (req && !req.resolved) {
+            req.resolved = true;
+            if (sinceMs === undefined || resTs >= sinceMs) {
+              recordCategorySample("approval_wait", Math.max(0, resTs - req.createdAt), p.decision === "reject");
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    for (const req of obsApprovalReqs.values()) {
+      if (!req.resolved && req.status === "awaiting_approval" && (sinceMs === undefined || req.createdAt >= sinceMs)) {
+        recordCategorySample("approval_wait", Math.max(0, now - req.createdAt), false);
+      }
+    }
+
+    const toolStats: ObservatoryToolStat[] = [...toolBuckets.entries()]
+      .map(([toolName, b]) => ({
+        toolName,
+        category: classifyObservatoryToolCategory(toolName),
+        calls: b.calls,
+        errors: b.errors,
+        avgDurationMs: b.calls > 0 ? Math.round(b.totalMs / b.calls) : 0,
+        maxDurationMs: b.maxMs,
+      }))
+      .sort((a, b) => b.calls - a.calls);
+
+    const toolLatencyByCategory: ObservatoryCategoryLatency[] = [...categoryBuckets.entries()]
+      .map(([category, b]) => {
+        const sorted = [...b.durations].sort((a, c) => a - c);
+        const calls = sorted.length;
+        return {
+          category,
+          calls,
+          p50Ms: computePercentile(sorted, 0.5),
+          p95Ms: computePercentile(sorted, 0.95),
+          avgMs: calls > 0 ? Math.round(b.totalMs / calls) : 0,
+          errorRate: calls > 0 ? Number((b.errors / calls).toFixed(4)) : 0,
+        };
+      })
+      .sort((a, b) => (b.calls !== a.calls ? b.calls - a.calls : b.p95Ms - a.p95Ms));
+
+    const dailyUsage: ObservatoryDailyUsage[] = [...dailyMap.entries()]
+      .map(([date, d]) => ({
+        date,
+        uncachedInput: d.uncachedInput,
+        cachedInput: d.cachedInput,
+        output: d.output,
+        grossInput: d.grossInput,
+        steps: d.steps,
+        sessions: d.sessionIds.size,
+      }))
+      .sort((a, b) => a.date.localeCompare(b.date));
+
+    const botCache = new Map<string, BotRecord | null>();
+    const getBotCached = (id: string): BotRecord | null => {
+      if (!botCache.has(id)) botCache.set(id, this.deps.getBot(id));
+      return botCache.get(id) ?? null;
+    };
+
+    const byBot: ObservatoryBotUsage[] = [...botAggMap.entries()]
+      .map(([bid, b]) => {
+        const botRec = getBotCached(bid);
+        const q = computeTokenQuadrant({
+          inputTokens: b.grossInput,
+          cachedTokens: b.cachedInput,
+          outputTokens: b.output,
+        });
+        return {
+          botId: bid,
+          name: botRec?.name ?? bid,
+          slug: botRec?.slug ?? bid,
+          sessionCount: b.sessionIds.size,
+          uncachedInput: q.uncachedInput,
+          cachedInput: q.cachedInput,
+          output: q.output,
+          grossInput: q.grossInput,
+          cacheHitRatio: q.grossInput > 0 ? Math.min(1, q.cachedInput / q.grossInput) : 0,
+          weightedCostUnits: q.weightedCostUnits,
+        };
+      })
+      .sort((a, b) =>
+        b.uncachedInput !== a.uncachedInput
+          ? b.uncachedInput - a.uncachedInput
+          : b.weightedCostUnits - a.weightedCostUnits,
+      );
+
+    // Recent runs grouped by root_session_id (most recent 50 task trees matching window/bot filters)
+    const topRootIds = [...qualifyingRootIds.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 50)
+      .map(([rid]) => rid);
+    const recentRuns: ObservatoryRecentRun[] = [];
+    if (topRootIds.length > 0) {
+      const rootPlaceholders = topRootIds.map(() => "?").join(", ");
+      const treeRows = this.ctx.coreDb.db
+        .prepare(
+          `SELECT * FROM sessions
+           WHERE root_session_id IN (${rootPlaceholders})
+           ORDER BY created_at ASC, id ASC`,
+        )
+        .all(...topRootIds) as Array<Record<string, unknown>>;
+      const treeSessions = treeRows.map((r) => this.ctx.mapSessionRow(r));
+      const allTreeSessionIds = treeSessions.map((s) => s.id);
+      const treeSessPlaceholders = allTreeSessionIds.map(() => "?").join(", ");
+      const treeJobRows =
+        allTreeSessionIds.length > 0
+          ? (this.ctx.coreDb.db
+              .prepare(
+                `SELECT session_id, state, created_at
+                 FROM jobs
+                 WHERE session_id IN (${treeSessPlaceholders})
+                 ORDER BY created_at DESC`,
+              )
+              .all(...allTreeSessionIds) as Array<{ session_id: string; state: string; created_at: number }>)
+          : [];
+      const jobStatesBySession = new Map<string, string[]>();
+      for (const jr of treeJobRows) {
+        const list = jobStatesBySession.get(jr.session_id) ?? [];
+        list.push(jr.state);
+        jobStatesBySession.set(jr.session_id, list);
+      }
+
+      const sessionsByRoot = new Map<string, SessionRecord[]>();
+      for (const s of treeSessions) {
+        const list = sessionsByRoot.get(s.rootSessionId) ?? [];
+        list.push(s);
+        sessionsByRoot.set(s.rootSessionId, list);
+      }
+
+      for (const rootId of topRootIds) {
+        const group = sessionsByRoot.get(rootId);
+        if (!group || group.length === 0) continue;
+        const rootSess = group.find((s) => s.id === rootId) ?? group[0]!;
+        const latestSess = [...group].sort((a, b) => {
+          if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
+          if (a.status !== "closed" && b.status === "closed") return -1;
+          if (b.status !== "closed" && a.status === "closed") return 1;
+          return b.createdAt - a.createdAt;
+        })[0]!;
+
+        const seenBots = new Map<string, { botId: string; name: string }>();
+        // Root bot first
+        seenBots.set(rootSess.botId, {
+          botId: rootSess.botId,
+          name: getBotCached(rootSess.botId)?.name ?? rootSess.botId,
+        });
+        let delegationCount = 0;
+        let rolloverCount = 0;
+        let stepCount = 0;
+        let grossInput = 0;
+        let cachedInput = 0;
+        let uncachedInput = 0;
+        let output = 0;
+        let startedAt = group[0]!.createdAt;
+        let updatedAt = group[0]!.updatedAt;
+        let hasActiveRunning = false;
+        let hasAwaitingApproval = false;
+        let hasFailedJob = false;
+        let hasCancelledJob = false;
+        let hasInterrupted = false;
+
+        for (const s of group) {
+          if (!seenBots.has(s.botId)) {
+            seenBots.set(s.botId, {
+              botId: s.botId,
+              name: getBotCached(s.botId)?.name ?? s.botId,
+            });
+          }
+          if (s.edgeKind === "delegation") delegationCount += 1;
+          if (s.edgeKind === "rollover") rolloverCount += 1;
+          stepCount += s.stepCount;
+          if (s.createdAt < startedAt) startedAt = s.createdAt;
+          if (s.updatedAt > updatedAt) updatedAt = s.updatedAt;
+          if (s.status === "running" || s.status === "checkpointing") hasActiveRunning = true;
+          if (s.status === "awaiting_approval") hasAwaitingApproval = true;
+          if (s.status === "interrupted_unknown") hasInterrupted = true;
+
+          const states = jobStatesBySession.get(s.id) ?? [];
+          for (const st of states) {
+            if (st === "failed" || st === "stalled") hasFailedJob = true;
+            else if (st === "cancelled") hasCancelledJob = true;
+            else if (st === "interrupted_unknown") hasInterrupted = true;
+          }
+
+          const live = this.ctx.liveStepUsageBySession.get(s.id);
+          const q = computeTokenQuadrant({
+            inputTokens: s.totalInputTokens + (live?.inputTokens ?? 0),
+            cachedTokens: s.totalCachedTokens + (live?.cachedTokens ?? 0),
+            outputTokens: s.totalOutputTokens + (live?.outputTokens ?? 0),
+          });
+          grossInput += q.grossInput;
+          cachedInput += q.cachedInput;
+          uncachedInput += q.uncachedInput;
+          output += q.output;
+        }
+
+        const isAbnormal = hasFailedJob || hasCancelledJob || hasInterrupted;
+        const status = hasAwaitingApproval
+          ? "awaiting_approval"
+          : hasActiveRunning
+            ? "running"
+            : hasFailedJob
+              ? "failed"
+              : hasInterrupted
+                ? "interrupted_unknown"
+                : hasCancelledJob
+                  ? "cancelled"
+                  : latestSess.status;
+
+        recentRuns.push({
+          rootSessionId: rootId,
+          latestSessionId: latestSess.id,
+          title: rootSess.title ?? latestSess.title ?? null,
+          status,
+          bots: [...seenBots.values()],
+          sessionCount: group.length,
+          delegationCount,
+          rolloverCount,
+          stepCount,
+          uncachedInput,
+          cachedInput,
+          output,
+          cacheHitRatio: grossInput > 0 ? Math.min(1, cachedInput / grossInput) : 0,
+          hasDelegation: delegationCount > 0 || seenBots.size > 1,
+          hasRollover: rolloverCount > 0,
+          isAbnormal,
+          startedAt,
+          updatedAt,
+        });
+      }
+      recentRuns.sort((a, b) => b.updatedAt - a.updatedAt);
+    }
+
+    const nodes = this.deps.listNodes().map((n) => ({
+      id: n.id,
+      name: n.name,
+      platform: n.platform,
+      arch: n.arch,
+      status: n.status,
+      lastHeartbeat: n.lastHeartbeat,
+      capabilities: n.capabilities,
+      cpuLoadPct: n.cpuLoadPct ?? null,
+      memoryUsedMb: n.memoryUsedMb ?? null,
+      agentVersion: n.agentVersion ?? null,
+    }));
+
+    const totalQuadrant = computeTokenQuadrant({
+      inputTokens: totalInput,
+      cachedTokens: totalCached,
+      outputTokens: totalOutput,
+    });
+
+    const hasFilters = range !== undefined || rangeHours !== undefined || botId !== undefined;
+    return {
+      generatedAt: now,
+      ...(hasFilters
+        ? {
+            filters: {
+              ...(range !== undefined ? { range } : {}),
+              ...(rangeHours !== undefined ? { rangeHours } : {}),
+              ...(botId !== undefined ? { botId } : {}),
+            },
+          }
+        : {}),
+      tokens: {
+        totalInput: totalQuadrant.grossInput,
+        totalCached: totalQuadrant.cachedInput,
+        totalOutput: totalQuadrant.output,
+        cacheHitRatio: totalQuadrant.grossInput > 0 ? Math.min(1, totalQuadrant.cachedInput / totalQuadrant.grossInput) : 0,
+        uncachedInput: totalQuadrant.uncachedInput,
+        weightedCostUnits: totalQuadrant.weightedCostUnits,
+      },
+      sessions: {
+        total: totalSessions,
+        byStatus: sessionsByStatus,
+      },
+      jobs: {
+        total: totalJobs,
+        byState: jobsByState,
+      },
+      drafts: draftCounts,
+      toolStats,
+      nodes,
+      dailyUsage,
+      byBot,
+      recentRuns,
+      toolLatencyByCategory,
+    };
+  }
+
+  public getObservatoryStats(opts?: ObservatoryQueryOptions): ObservatoryOverview {
+    return this.getObservatoryOverview(opts);
+  }
+}

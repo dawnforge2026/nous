@@ -1,0 +1,826 @@
+import { sanitizeTakeoverUrl } from "@nous/channel-sdk";
+import { redactSecrets } from "@nous/knowledge";
+import {
+  BrowserActionNameSchema,
+  BrowserActionParamsSchema,
+  BrowserLeaseRequestSchema,
+  BrowserSsoProbeParamsSchema,
+  BrowserTakeoverRequestInputSchema,
+  type ArtifactRef,
+  type BrowserActionParams,
+} from "@nous/protocol";
+import {
+  BROWSER_TAKEOVER_PAUSED_INSTRUCTION,
+  BROWSER_TAKEOVER_REQUEST_INSTRUCTION,
+} from "../browser-takeover-helpers.js";
+import type { HubContext } from "../context.js";
+import {
+  BROWSER_SCREENSHOT_ARTIFACT_TTL_MS,
+  MAX_LEASES_PER_SESSION,
+  normalizeBrowserAllowedDomains,
+  STALE_BROWSER_LEASE_RE,
+  unwrapAcquiredBrowserLease,
+  type TrackedBrowserLease,
+} from "../utils/browser-lease-registry.js";
+
+/**
+ * Registers the 6 `browser` MCP tools:
+ * - `nous_browser_open`
+ * - `nous_browser_act`
+ * - `nous_browser_inspect`
+ * - `nous_browser_sso_probe`
+ * - `nous_browser_close`
+ * - `nous_browser_request_takeover`
+ */
+export function registerBrowserCuaMcpTools(ctx: HubContext): void {
+  const resolveBrowserNodeId = (args: Record<string, unknown>, sessionId: string): string => {
+    const sess = ctx.orchestrator.getSession(sessionId);
+    const explicit =
+      typeof args.nodeId === "string" && args.nodeId.trim().length > 0 ? args.nodeId.trim() : "";
+    const targetNodeId = explicit || sess?.nodeId || "";
+    if (!targetNodeId) {
+      throw new Error("NODE_REQUIRED: Unable to determine target nodeId for browser tool");
+    }
+    return targetNodeId;
+  };
+
+  // 1. L1: Open URL in a managed browser tab lease (reuses matching lease or acquires up to MAX_LEASES_PER_SESSION)
+  ctx.tools.registerTool(
+    {
+      name: "nous_browser_open",
+      description:
+        "Open a URL in a session-scoped browser tab lease on a Node (defaults to caller session's Node), reusing an identical (nodeId, profileId, allowedDomains, ephemeral) lease when present, and return an interactive accessibility snapshot (`snapshot -i`).",
+      level: "L1",
+      group: "browser",
+      inputSchema: {
+        type: "object",
+        properties: {
+          nodeId: {
+            type: "string",
+            description: "Optional target Node ID (defaults to current session's Node)",
+          },
+          profileId: {
+            type: "string",
+            description: "Persistent browser profile ID (e.g. 'work-sso', 'default')",
+          },
+          url: { type: "string", description: "Target http(s) URL to open" },
+          allowedDomains: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional domain allowlist enforced for this browser lease",
+          },
+          ephemeral: {
+            type: "boolean",
+            description:
+              "When true, use an isolated non-persistent session with strict native domain containment",
+          },
+        },
+        required: ["profileId", "url"],
+      },
+    },
+    async (args, toolCtx) => {
+      const profileId = typeof args.profileId === "string" ? args.profileId.trim() : "";
+      if (!profileId) {
+        throw new Error("INVALID_ARGUMENT: `profileId` must be a non-empty string");
+      }
+      const rawUrl = typeof args.url === "string" ? args.url.trim() : "";
+      if (!rawUrl) {
+        throw new Error("INVALID_ARGUMENT: `url` must be a non-empty URL string");
+      }
+      if (
+        args.allowedDomains !== undefined &&
+        (!Array.isArray(args.allowedDomains) ||
+          args.allowedDomains.some((d) => typeof d !== "string"))
+      ) {
+        throw new Error("INVALID_ARGUMENT: `allowedDomains` must be an array of strings");
+      }
+      if (args.ephemeral !== undefined && typeof args.ephemeral !== "boolean") {
+        throw new Error("INVALID_ARGUMENT: `ephemeral` must be a boolean");
+      }
+      const allowedDomains = normalizeBrowserAllowedDomains(
+        args.allowedDomains as string[] | undefined,
+      );
+      const ephemeral = args.ephemeral === true;
+      const leaseReq = BrowserLeaseRequestSchema.parse({
+        profileId,
+        sessionId: toolCtx.sessionId,
+        initialUrl: rawUrl,
+        allowedDomains,
+        ...(ephemeral ? { ephemeral: true } : {}),
+      });
+      const targetNodeId = resolveBrowserNodeId(args, toolCtx.sessionId);
+
+      let activeLease = ctx.browserLeases.findReusable({
+        sessionId: toolCtx.sessionId,
+        nodeId: targetNodeId,
+        profileId: leaseReq.profileId,
+        allowedDomains,
+        ephemeral,
+      });
+
+      if (activeLease) {
+        const pausedEntry = ctx.pausedLeases.get(activeLease.leaseId);
+        if (pausedEntry) {
+          return {
+            paused: true,
+            takeoverId: pausedEntry.takeoverId,
+            leaseId: activeLease.leaseId,
+            nodeId: activeLease.nodeId,
+            profileId: activeLease.profileId,
+            mode: "async_handoff",
+            instruction: BROWSER_TAKEOVER_PAUSED_INSTRUCTION,
+          };
+        }
+      }
+      if (
+        !ephemeral &&
+        ctx.services.browser.getActiveInteractiveProfileLock(targetNodeId, leaseReq.profileId)
+      ) {
+        throw new Error(
+          `PROFILE_IN_HUMAN_TAKEOVER: Browser profile "${leaseReq.profileId}" on node "${targetNodeId}" is currently locked for interactive human takeover. Retry after human takeover finishes.`,
+        );
+      }
+
+      let reused = false;
+
+      if (activeLease) {
+        try {
+          const openParams = BrowserActionParamsSchema.parse({
+            leaseId: activeLease.leaseId,
+            action: "open",
+            target: rawUrl,
+            observe: false,
+          });
+          await ctx.nodeBridge.callNodeRpc(targetNodeId, "browser.action", openParams, {
+            timeoutMs: 45_000,
+          });
+          ctx.browserLeases.touch(activeLease.leaseId, { url: rawUrl });
+          reused = true;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (STALE_BROWSER_LEASE_RE.test(msg)) {
+            ctx.browserLeases.delete(activeLease.leaseId);
+            ctx.pausedLeases.delete(activeLease.leaseId);
+            activeLease = undefined;
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      if (!activeLease) {
+        if (ctx.browserLeases.countBySession(toolCtx.sessionId) >= MAX_LEASES_PER_SESSION) {
+          throw new Error(
+            `BROWSER_LEASE_LIMIT_EXCEEDED: Session "${toolCtx.sessionId}" already holds ${MAX_LEASES_PER_SESSION} active browser leases (max ${MAX_LEASES_PER_SESSION}). Close an unused lease with nous_browser_close first.`,
+          );
+        }
+        const acquiredRaw = await ctx.nodeBridge.callNodeRpc<unknown>(
+          targetNodeId,
+          "browser.acquire",
+          leaseReq,
+          { timeoutMs: 45_000 },
+        );
+        const acquired = unwrapAcquiredBrowserLease(acquiredRaw);
+        if (!acquired) {
+          throw new Error(
+            "BROWSER_ACQUIRE_INVALID_RESPONSE: Node returned browser.acquire response without leaseId",
+          );
+        }
+        activeLease = ctx.browserLeases.register({
+          leaseId: acquired.leaseId,
+          nodeId: targetNodeId,
+          profileId: acquired.profileId ?? leaseReq.profileId,
+          sessionId: toolCtx.sessionId,
+          allowedDomains,
+          ephemeral,
+          lastUsedAt: Date.now(),
+          source: "mcp",
+          tabIndex: acquired.tabIndex,
+          targetId: acquired.targetId,
+          url: acquired.url ?? rawUrl,
+        });
+      }
+
+      const snapParams = BrowserActionParamsSchema.parse({
+        leaseId: activeLease.leaseId,
+        action: "snapshot",
+        delta: false,
+      });
+      const snapRaw = await ctx.nodeBridge.callNodeRpc<{ output?: string }>(
+        targetNodeId,
+        "browser.action",
+        snapParams,
+        { timeoutMs: 45_000 },
+      );
+      ctx.browserLeases.touch(activeLease.leaseId);
+
+      return {
+        leaseId: activeLease.leaseId,
+        nodeId: targetNodeId,
+        profileId: activeLease.profileId,
+        url: activeLease.url ?? rawUrl,
+        reused,
+        snapshot: typeof snapRaw?.output === "string" ? redactSecrets(snapRaw.output) : "",
+      };
+    },
+  );
+
+  // 2. L1 (escalates to L2 on action === "upload"): Execute structured browser action on owned lease
+  ctx.tools.registerTool(
+    {
+      name: "nous_browser_act",
+      description:
+        "Execute a structured browser action on a session-owned browser lease (defaults to the caller session's most recently used active lease). Local file upload (`action: 'upload'`) escalates to Owner L2 approval.",
+      level: "L1",
+      group: "browser",
+      inputSchema: {
+        type: "object",
+        properties: {
+          leaseId: {
+            type: "string",
+            description: "Optional lease ID (defaults to session's most recent active lease)",
+          },
+          action: { type: "string", enum: [...BrowserActionNameSchema.options] },
+          target: { type: "string" },
+          value: { type: "string" },
+          observe: { type: "boolean" },
+          delta: { type: "boolean" },
+          selector: { type: "string" },
+          direction: { type: "string", enum: ["up", "down", "left", "right"] },
+          amount: { type: "integer", minimum: 1, maximum: 20_000 },
+          by: { type: "string", enum: ["value", "label"] },
+          files: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 10 },
+          waitMode: { type: "string", enum: ["selector", "text", "url", "load"] },
+          waitState: { type: "string", enum: ["visible", "hidden", "attached", "detached"] },
+          loadState: { type: "string", enum: ["domcontentloaded", "load", "networkidle"] },
+          timeoutMs: { type: "integer", minimum: 1, maximum: 30_000 },
+          dialogAction: { type: "string", enum: ["status", "accept", "dismiss"] },
+          filter: { type: "string" },
+          limit: { type: "integer", minimum: 1, maximum: 50 },
+          clear: { type: "boolean" },
+          fullPage: { type: "boolean" },
+          annotate: { type: "boolean" },
+        },
+        required: ["action"],
+      },
+    },
+    async (args, toolCtx) => {
+      const explicitLeaseId =
+        typeof args.leaseId === "string" && args.leaseId.trim().length > 0
+          ? args.leaseId.trim()
+          : undefined;
+      const lease = ctx.browserLeases.resolveForSession(toolCtx.sessionId, explicitLeaseId);
+
+      const pausedEntry = ctx.pausedLeases.get(lease.leaseId);
+      if (pausedEntry) {
+        return {
+          paused: true,
+          takeoverId: pausedEntry.takeoverId,
+          leaseId: lease.leaseId,
+          nodeId: lease.nodeId,
+          profileId: lease.profileId,
+          mode: "async_handoff",
+          instruction: BROWSER_TAKEOVER_PAUSED_INSTRUCTION,
+        };
+      }
+      if (
+        !lease.ephemeral &&
+        ctx.services.browser.getActiveInteractiveProfileLock(lease.nodeId, lease.profileId)
+      ) {
+        throw new Error(
+          `PROFILE_IN_HUMAN_TAKEOVER: Browser profile "${lease.profileId}" on node "${lease.nodeId}" is currently locked for interactive human takeover. Retry after human takeover finishes.`,
+        );
+      }
+
+      const candidate: Record<string, unknown> = {
+        leaseId: lease.leaseId,
+        action: args.action,
+      };
+      const optionalFields: Array<keyof BrowserActionParams> = [
+        "target",
+        "value",
+        "observe",
+        "delta",
+        "selector",
+        "direction",
+        "amount",
+        "by",
+        "files",
+        "waitMode",
+        "waitState",
+        "loadState",
+        "timeoutMs",
+        "dialogAction",
+        "filter",
+        "limit",
+        "clear",
+        "fullPage",
+        "annotate",
+      ];
+      for (const field of optionalFields) {
+        if (args[field] !== undefined) {
+          candidate[field] = args[field];
+        }
+      }
+      if (
+        candidate.action === "open" &&
+        candidate.target === undefined &&
+        typeof candidate.value === "string"
+      ) {
+        candidate.target = candidate.value;
+      }
+      const params = BrowserActionParamsSchema.parse(candidate);
+      if (params.action === "upload" && (!params.files || params.files.length === 0)) {
+        throw new Error(
+          "INVALID_ARGUMENT: `nous_browser_act` with action 'upload' requires non-empty `files`",
+        );
+      }
+
+      const rawRes = await ctx.nodeBridge.callNodeRpc<Record<string, unknown>>(
+        lease.nodeId,
+        "browser.action",
+        params,
+        { timeoutMs: 45_000 },
+      );
+      const navigatedUrl =
+        params.action === "open"
+          ? typeof params.target === "string"
+            ? params.target
+            : typeof params.value === "string"
+              ? params.value
+              : undefined
+          : undefined;
+      ctx.browserLeases.touch(
+        lease.leaseId,
+        navigatedUrl !== undefined ? { url: navigatedUrl } : undefined,
+      );
+      return ctx.services.browser.materializeBrowserActionResult(rawRes, {
+        sessionId: toolCtx.sessionId,
+      });
+    },
+    (args) => {
+      const filesList = Array.isArray(args.files)
+        ? args.files.map((f) => String(f)).filter(Boolean)
+        : [];
+      const previewFiles =
+        filesList.length > 0
+          ? filesList.slice(0, 5).join(", ") +
+            (filesList.length > 5 ? ` (+${filesList.length - 5} more)` : "")
+          : "(unspecified)";
+      return {
+        summary: `Upload local file(s) to browser: ${previewFiles}`,
+        commandPreview: `nous_browser_act(action=upload, target=${String(args.target ?? "")}, files=[${previewFiles}])`,
+        matchedRule: "hub_tool:nous_browser_act:upload",
+        matchedSnippet: previewFiles,
+      };
+    },
+    {
+      resolveLevel: (args) => {
+        const action = typeof args.action === "string" ? args.action.trim() : "";
+        if (action === "upload") {
+          const filesList = Array.isArray(args.files)
+            ? args.files.map((f) => String(f)).filter(Boolean)
+            : [];
+          const previewFiles =
+            filesList.length > 0
+              ? filesList.slice(0, 5).join(", ") +
+                (filesList.length > 5 ? ` (+${filesList.length - 5} more)` : "")
+              : "(unspecified)";
+          return {
+            level: "L2",
+            approvalScopeKey: "upload",
+            summary: `Upload local file(s) to browser: ${previewFiles}`,
+          };
+        }
+        return "L1";
+      },
+    },
+  );
+
+  // 3. L1: Inspect current page state (snapshot, screenshot -> ArtifactRef, errors, console, network, url)
+  ctx.tools.registerTool(
+    {
+      name: "nous_browser_inspect",
+      description:
+        "Inspect an owned browser lease: 'snapshot', 'screenshot' (stored in ArtifactStore returning compact ArtifactRef, never raw base64), 'errors', 'console', 'network' (redacted summaries), or 'url'.",
+      level: "L1",
+      group: "browser",
+      inputSchema: {
+        type: "object",
+        properties: {
+          leaseId: {
+            type: "string",
+            description: "Optional lease ID (defaults to session's most recent active lease)",
+          },
+          kind: {
+            type: "string",
+            enum: ["snapshot", "screenshot", "errors", "console", "network", "url"],
+          },
+          delta: { type: "boolean" },
+          selector: { type: "string" },
+          filter: { type: "string" },
+          limit: { type: "integer", minimum: 1, maximum: 50 },
+          clear: { type: "boolean" },
+          fullPage: { type: "boolean" },
+          annotate: { type: "boolean" },
+        },
+        required: ["kind"],
+      },
+    },
+    async (args, toolCtx) => {
+      const kind = typeof args.kind === "string" ? args.kind.trim() : "";
+      const validKinds = new Set([
+        "snapshot",
+        "screenshot",
+        "errors",
+        "console",
+        "network",
+        "url",
+      ]);
+      if (!validKinds.has(kind)) {
+        throw new Error(
+          `INVALID_ARGUMENT: \`kind\` must be one of snapshot, screenshot, errors, console, network, url (got "${kind}")`,
+        );
+      }
+      const explicitLeaseId =
+        typeof args.leaseId === "string" && args.leaseId.trim().length > 0
+          ? args.leaseId.trim()
+          : undefined;
+      const lease = ctx.browserLeases.resolveForSession(toolCtx.sessionId, explicitLeaseId);
+
+      const pausedEntry = ctx.pausedLeases.get(lease.leaseId);
+      if (pausedEntry) {
+        return {
+          paused: true,
+          takeoverId: pausedEntry.takeoverId,
+          leaseId: lease.leaseId,
+          nodeId: lease.nodeId,
+          profileId: lease.profileId,
+          mode: "async_handoff",
+          instruction: BROWSER_TAKEOVER_PAUSED_INSTRUCTION,
+        };
+      }
+      if (
+        !lease.ephemeral &&
+        ctx.services.browser.getActiveInteractiveProfileLock(lease.nodeId, lease.profileId)
+      ) {
+        throw new Error(
+          `PROFILE_IN_HUMAN_TAKEOVER: Browser profile "${lease.profileId}" on node "${lease.nodeId}" is currently locked for interactive human takeover. Retry after human takeover finishes.`,
+        );
+      }
+
+      const mappedAction: BrowserActionParams["action"] =
+        kind === "url" ? "get_url" : (kind as BrowserActionParams["action"]);
+      const params = BrowserActionParamsSchema.parse({
+        leaseId: lease.leaseId,
+        action: mappedAction,
+        ...(args.delta !== undefined ? { delta: args.delta } : {}),
+        ...(args.selector !== undefined ? { selector: args.selector } : {}),
+        ...(args.filter !== undefined ? { filter: args.filter } : {}),
+        ...(args.limit !== undefined ? { limit: args.limit } : {}),
+        ...(args.clear !== undefined ? { clear: args.clear } : {}),
+        ...(args.fullPage !== undefined ? { fullPage: args.fullPage } : {}),
+        ...(args.annotate !== undefined ? { annotate: args.annotate } : {}),
+      });
+
+      const rawRes = await ctx.nodeBridge.callNodeRpc<Record<string, unknown>>(
+        lease.nodeId,
+        "browser.action",
+        params,
+        { timeoutMs: 45_000 },
+      );
+      ctx.browserLeases.touch(lease.leaseId);
+
+      const materialized = ctx.services.browser.materializeBrowserActionResult(rawRes, {
+        sessionId: toolCtx.sessionId,
+      });
+      if (
+        kind === "screenshot" &&
+        materialized.artifact &&
+        typeof materialized.artifact === "object"
+      ) {
+        const artifactRef = materialized.artifact as ArtifactRef;
+        return {
+          leaseId: lease.leaseId,
+          nodeId: lease.nodeId,
+          profileId: lease.profileId,
+          kind: "screenshot",
+          ...artifactRef,
+          artifact: artifactRef,
+          screenshot: artifactRef,
+          ...(materialized.annotations !== undefined
+            ? { annotations: materialized.annotations }
+            : {}),
+        };
+      }
+      return {
+        leaseId: lease.leaseId,
+        nodeId: lease.nodeId,
+        profileId: lease.profileId,
+        kind,
+        ...materialized,
+      };
+    },
+  );
+
+  // 4. L1: Probe SSO login health for a browser profile
+  ctx.tools.registerTool(
+    {
+      name: "nous_browser_sso_probe",
+      description:
+        "Probe whether a persistent browser profile's SSO session is healthy or expired on a Node (defaults to caller session's Node).",
+      level: "L1",
+      group: "browser",
+      inputSchema: {
+        type: "object",
+        properties: {
+          nodeId: {
+            type: "string",
+            description: "Optional target Node ID (defaults to current session's Node)",
+          },
+          profileId: { type: "string" },
+          checkUrl: { type: "string" },
+          loginUrlPattern: { type: "string" },
+          expectedSelector: { type: "string" },
+          leaseId: {
+            type: "string",
+            description: "Optional session-owned active leaseId to probe in-place",
+          },
+        },
+        required: ["profileId", "checkUrl"],
+      },
+    },
+    async (args, toolCtx) => {
+      const explicitLeaseId =
+        typeof args.leaseId === "string" && args.leaseId.trim().length > 0
+          ? args.leaseId.trim()
+          : undefined;
+      let targetNodeId: string;
+      if (explicitLeaseId) {
+        const ownedLease = ctx.browserLeases.resolveForSession(toolCtx.sessionId, explicitLeaseId);
+        targetNodeId = ownedLease.nodeId;
+      } else {
+        targetNodeId = resolveBrowserNodeId(args, toolCtx.sessionId);
+      }
+      const params = BrowserSsoProbeParamsSchema.parse({
+        profileId: args.profileId,
+        checkUrl: args.checkUrl,
+        ...(args.loginUrlPattern !== undefined ? { loginUrlPattern: args.loginUrlPattern } : {}),
+        ...(args.expectedSelector !== undefined ? { expectedSelector: args.expectedSelector } : {}),
+        ...(explicitLeaseId ? { leaseId: explicitLeaseId } : {}),
+      });
+      const res = await ctx.nodeBridge.callNodeRpc(targetNodeId, "browser.sso_probe", params, {
+        timeoutMs: 45_000,
+      });
+      ctx.services.browser.persistSsoProbeMeta(targetNodeId, params.profileId, res, {
+        checkUrl: params.checkUrl,
+        loginUrlPattern: params.loginUrlPattern,
+      });
+      return res;
+    },
+  );
+
+  // 5. L1: Close/release one or all owned browser leases for the current session
+  ctx.tools.registerTool(
+    {
+      name: "nous_browser_close",
+      description:
+        "Release one session-owned browser tab lease (by leaseId or most recent active lease) or all leases owned by the current session (`closeAll: true`).",
+      level: "L1",
+      group: "browser",
+      inputSchema: {
+        type: "object",
+        properties: {
+          leaseId: { type: "string" },
+          closeAll: { type: "boolean" },
+        },
+      },
+    },
+    async (args, toolCtx) => {
+      if (args.closeAll !== undefined && typeof args.closeAll !== "boolean") {
+        throw new Error("INVALID_ARGUMENT: `closeAll` must be a boolean");
+      }
+      if (args.closeAll === true) {
+        const owned = ctx.browserLeases.deleteBySession(toolCtx.sessionId);
+        const releasedLeaseIds: string[] = [];
+        for (const lease of owned) {
+          ctx.pausedLeases.delete(lease.leaseId);
+          if (ctx.nodeBridge.isNodeConnected(lease.nodeId)) {
+            await ctx.nodeBridge
+              .callNodeRpc(
+                lease.nodeId,
+                "browser.release",
+                { leaseId: lease.leaseId },
+                { priority: "control", timeoutMs: 15_000 },
+              )
+              .catch(() => undefined);
+          }
+          releasedLeaseIds.push(lease.leaseId);
+        }
+        return {
+          ok: true,
+          releasedLeaseIds,
+          count: releasedLeaseIds.length,
+        };
+      }
+
+      const explicitLeaseId =
+        typeof args.leaseId === "string" && args.leaseId.trim().length > 0
+          ? args.leaseId.trim()
+          : undefined;
+      const lease = ctx.browserLeases.resolveForSession(toolCtx.sessionId, explicitLeaseId);
+      ctx.browserLeases.delete(lease.leaseId);
+      ctx.pausedLeases.delete(lease.leaseId);
+      const res = await ctx.nodeBridge.callNodeRpc<Record<string, unknown>>(
+        lease.nodeId,
+        "browser.release",
+        { leaseId: lease.leaseId },
+        { priority: "control", timeoutMs: 15_000 },
+      );
+      return {
+        ok: true,
+        leaseId: lease.leaseId,
+        releasedLeaseIds: [lease.leaseId],
+        ...(res && typeof res === "object" ? res : {}),
+      };
+    },
+  );
+
+  // 6. L1: Durable async human browser takeover handoff (NEVER blocks; pauses lease & notifies Cockpit/Needs You/IM)
+  ctx.tools.registerTool(
+    {
+      name: "nous_browser_request_takeover",
+      description:
+        "Request durable async human takeover of a browser profile/tab (e.g. for SSO login, QR scan, 2FA, or CAPTCHA). Returns immediately with an async_handoff receipt; stop browser calls and end your turn so Hub pauses the session and resumes automatically once the human hands back control.",
+      level: "L1",
+      group: "browser",
+      inputSchema: {
+        type: "object",
+        properties: {
+          nodeId: {
+            type: "string",
+            description: "Optional target Node ID (defaults to lease or session Node)",
+          },
+          profileId: {
+            type: "string",
+            description: "Persistent browser profile ID (e.g. 'work-sso')",
+          },
+          leaseId: {
+            type: "string",
+            description: "Optional session-owned browser lease ID to pause",
+          },
+          reason: {
+            type: "string",
+            description: "Clear explanation of why human takeover is required",
+          },
+          hintUrl: { type: "string", description: "Optional current page URL for context" },
+          checkUrl: {
+            type: "string",
+            description: "Optional URL used to verify SSO login health after takeover",
+          },
+          loginUrlPattern: {
+            type: "string",
+            description: "Optional URL substring/pattern indicating unauthenticated login page",
+          },
+        },
+        required: ["profileId", "reason"],
+      },
+    },
+    async (args, toolCtx) => {
+      const parsed = BrowserTakeoverRequestInputSchema.safeParse(args);
+      if (!parsed.success) {
+        throw new Error(
+          `INVALID_ARGUMENT: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}`,
+        );
+      }
+      const input = parsed.data;
+      const sess = ctx.orchestrator.getSession(toolCtx.sessionId);
+      if (!sess) {
+        throw new Error(`SESSION_NOT_FOUND: Unknown session "${toolCtx.sessionId}"`);
+      }
+
+      let targetNodeId: string;
+      let lease: TrackedBrowserLease | undefined;
+      if (input.leaseId) {
+        lease = ctx.browserLeases.resolveForSession(toolCtx.sessionId, input.leaseId);
+        targetNodeId = lease.nodeId;
+      } else {
+        targetNodeId = resolveBrowserNodeId(args, toolCtx.sessionId);
+        lease = ctx.browserLeases
+          .listBySession(toolCtx.sessionId)
+          .find((l) => l.nodeId === targetNodeId && l.profileId === input.profileId);
+      }
+
+      // Best-effort redacted JPEG thumbnail before pausing (non-fatal if no lease or capture fails)
+      let screenshotArtifactId: string | undefined;
+      if (lease && ctx.nodeBridge.isNodeConnected(targetNodeId)) {
+        try {
+          const shotRes = await ctx.nodeBridge.callNodeRpc<Record<string, unknown>>(
+            targetNodeId,
+            "browser.action",
+            BrowserActionParamsSchema.parse({
+              leaseId: lease.leaseId,
+              action: "screenshot",
+              observe: false,
+            }),
+            { timeoutMs: 10_000 },
+          );
+          const shotRaw = shotRes?.screenshot;
+          if (
+            shotRaw &&
+            typeof shotRaw === "object" &&
+            !Array.isArray(shotRaw) &&
+            typeof (shotRaw as { base64?: unknown }).base64 === "string" &&
+            (shotRaw as { base64: string }).base64.length > 0
+          ) {
+            const shot = shotRaw as { base64: string; mimeType?: unknown };
+            const mimeType =
+              typeof shot.mimeType === "string" && shot.mimeType.trim().length > 0
+                ? shot.mimeType.trim()
+                : "image/jpeg";
+            const stored = ctx.artifacts.put({
+              data: Buffer.from(shot.base64, "base64"),
+              mimeType,
+              sessionId: toolCtx.sessionId,
+              ttlMs: BROWSER_SCREENSHOT_ARTIFACT_TTL_MS,
+            });
+            screenshotArtifactId = stored.id;
+          }
+        } catch {
+          // Non-fatal thumbnail capture
+        }
+      }
+
+      const rawHintUrl = input.hintUrl ?? lease?.url;
+      const redactedHintUrl = rawHintUrl
+        ? (sanitizeTakeoverUrl(rawHintUrl) ?? redactSecrets(rawHintUrl))
+        : undefined;
+      const safeCheckUrl = input.checkUrl
+        ? (sanitizeTakeoverUrl(input.checkUrl) ?? input.checkUrl)
+        : undefined;
+
+      const takeover = ctx.orchestrator.createBrowserTakeover({
+        sessionId: toolCtx.sessionId,
+        botId: sess.botId,
+        nodeId: targetNodeId,
+        profileId: input.profileId,
+        ...(lease ? { leaseId: lease.leaseId } : {}),
+        origin: "bot_request",
+        reason: redactSecrets(input.reason),
+        ...(redactedHintUrl ? { hintUrl: redactedHintUrl } : {}),
+        ...(safeCheckUrl ? { checkUrl: safeCheckUrl } : {}),
+        ...(input.loginUrlPattern ? { loginUrlPattern: input.loginUrlPattern } : {}),
+        ...(screenshotArtifactId ? { screenshotArtifactId } : {}),
+      });
+
+      if (lease) {
+        ctx.pausedLeases.set(lease.leaseId, {
+          takeoverId: takeover.id,
+          sessionId: toolCtx.sessionId,
+          nodeId: targetNodeId,
+          profileId: input.profileId,
+          pausedAt: Date.now(),
+        });
+        if (ctx.nodeBridge.isNodeConnected(targetNodeId)) {
+          await ctx.nodeBridge
+            .callNodeRpc(
+              targetNodeId,
+              "browser.pause_lease",
+              { leaseId: lease.leaseId, takeoverId: takeover.id },
+              { priority: "control", timeoutMs: 10_000 },
+            )
+            .catch(() => undefined);
+        }
+      }
+
+      if (safeCheckUrl !== undefined || input.loginUrlPattern !== undefined) {
+        try {
+          ctx.orchestrator.upsertBrowserProfileMeta(targetNodeId, input.profileId, {
+            ...(safeCheckUrl !== undefined ? { checkUrl: safeCheckUrl } : {}),
+            ...(input.loginUrlPattern !== undefined
+              ? { loginUrlPattern: input.loginUrlPattern }
+              : {}),
+          });
+        } catch {
+          // Non-fatal metadata upsert
+        }
+      }
+
+      ctx.services.browser.broadcastBrowserTakeoversUpdated("created", takeover);
+      ctx.services.browser.pushBrowserTakeoverCardToBoundChannels(takeover);
+
+      return {
+        takeoverId: takeover.id,
+        status: takeover.status,
+        leaseId: takeover.leaseId ?? null,
+        nodeId: takeover.nodeId,
+        profileId: takeover.profileId,
+        mode: "async_handoff",
+        ...(takeover.screenshotArtifactId
+          ? { screenshotArtifactId: takeover.screenshotArtifactId }
+          : {}),
+        instruction: BROWSER_TAKEOVER_REQUEST_INSTRUCTION,
+      };
+    },
+  );
+}

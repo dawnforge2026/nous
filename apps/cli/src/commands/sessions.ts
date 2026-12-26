@@ -1,0 +1,325 @@
+import { Command } from "commander";
+import { parseNonNegativeIntOption, printOut, splitCsv, type CliContext } from "../cli-helpers.js";
+import { normalizeRemotePathInput } from "../profiles.js";
+
+export function registerSessionCommands(ctx: CliContext): void {
+  const { program, hubApi } = ctx;
+
+  const sessCmd = program.command("session").alias("sessions").description("Manage sessions and turns");
+  sessCmd
+    .command("list")
+    .description("List sessions with previews, pin, and archive state")
+    .option("--archived", "Show only archived sessions")
+    .option("--active", "Show only non-archived sessions")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = opts.archived ? "?archived=true" : opts.active ? "?archived=false" : "";
+      printOut(await hubApi(`/api/v1/sessions${qs}`), g.json);
+    });
+  sessCmd
+    .command("create")
+    .requiredOption("--bot <botId>")
+    .option("--node <nodeId>")
+    .option("--entity <key>")
+    .option("--title <title>", "Optional human-readable session title")
+    .option("--worktree <id>", "Managed worktree ID to enable automatic per-turn checkpoints")
+    .option("--workstream <workstreamId>", "Optional Workstream ID to bind this session to")
+    .option("--stage <tag>", "Optional stage tag within the Workstream")
+    .option("--context-mode <mode>", "Workstream context injection mode: standard|minimal")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi("/api/v1/sessions", {
+          method: "POST",
+          body: JSON.stringify({
+            botId: opts.bot,
+            nodeId: opts.node,
+            entityKey: opts.entity,
+            title: opts.title,
+            worktreeId: opts.worktree,
+            ...(opts.workstream ? { workstreamId: opts.workstream } : {}),
+            ...(opts.stage ? { stageTag: opts.stage } : {}),
+            ...(opts.contextMode ? { contextMode: opts.contextMode } : {}),
+          }),
+        }),
+        g.json,
+      );
+    });
+  sessCmd
+    .command("get")
+    .description("Inspect a single session including latestPlan, edgeKind, logicalLaneId, rolledOverTo, and peakContextTokens")
+    .requiredOption("--session <sessionId>")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}`), g.json);
+    });
+  sessCmd
+    .command("rollover-chain [sessionId]")
+    .description("Inspect ordered same-Bot rollover generations, continuity briefs, and token quadrants for a logical lane")
+    .option("--session <sessionId>", "Session ID (alternative to positional <sessionId>)")
+    .action(async (sessionId: string | undefined, opts: { session?: string }) => {
+      const g = program.opts<{ json: boolean }>();
+      const resolvedId = (sessionId ?? opts.session ?? "").trim();
+      if (!resolvedId) {
+        throw new Error("sessionId is required (pass `nous session rollover-chain <sessionId>` or `--session <sessionId>`)");
+      }
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(resolvedId)}/rollover-chain`),
+        g.json,
+      );
+    });
+  sessCmd
+    .command("update")
+    .description("Update metadata (title, archive, pin, workstream, stage, context-mode) on an existing session")
+    .requiredOption("--session <sessionId>")
+    .option("--title <title>", "New human-readable title (empty string clears)")
+    .option("--archive", "Mark session as archived")
+    .option("--unarchive", "Restore session from archive")
+    .option("--pin", "Pin session to top")
+    .option("--unpin", "Unpin session")
+    .option("--workstream <workstreamId>", "Attach session to a workstream ID (or `clear` to detach)")
+    .option("--include-subtree", "When changing --workstream, bind/unbind the entire rootSessionId subtree", false)
+    .option("--stage <tag>", "Stage tag within the workstream (or `clear` to unset)")
+    .option("--context-mode <mode>", "Workstream context injection mode: standard|minimal")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const patch: Record<string, unknown> = {};
+      if (opts.title !== undefined) patch.title = opts.title === "" ? null : opts.title;
+      if (opts.archive) patch.archived = true;
+      if (opts.unarchive) patch.archived = false;
+      if (opts.pin) patch.pinned = true;
+      if (opts.unpin) patch.pinned = false;
+      if (opts.workstream !== undefined) {
+        patch.workstreamId = opts.workstream === "clear" || opts.workstream === "" ? null : opts.workstream;
+        if (opts.includeSubtree) patch.includeSubtree = true;
+      }
+      if (opts.stage !== undefined) {
+        patch.stageTag = opts.stage === "clear" || opts.stage === "" ? null : opts.stage;
+      }
+      if (opts.contextMode !== undefined) {
+        patch.contextMode = opts.contextMode;
+      }
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}`, {
+          method: "PATCH",
+          body: JSON.stringify(patch),
+        }),
+        g.json,
+      );
+    });
+  sessCmd
+    .command("delete")
+    .description("Permanently delete a session and its events/child delegation sessions")
+    .requiredOption("--session <sessionId>")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}`, { method: "DELETE" }),
+        g.json,
+      );
+    });
+  sessCmd
+    .command("send")
+    .requiredOption("--session <sessionId>")
+    .requiredOption("--cwd <dir>")
+    .requiredOption("--prompt <text>")
+    .option("--request-id <id>", "Idempotency key")
+    .option("--artifact <artifactIds...>", "Hub Artifact IDs to attach to this turn (e.g. images/files)")
+    .option("--acp-policy <policy>", "Optional per-turn ACP permission policy (auto_l1|strict_ask|bypass)")
+    .option(
+      "--allow-new-root",
+      "Rotate to a fresh root session when ROOT_TOKEN_BUDGET_EXCEEDED (preserves unconsumed child reports and IM bindings)",
+      false,
+    )
+    .option("--sandbox", "Enable OS sandbox for this turn")
+    .option("--no-sandbox", "Disable OS sandbox for this turn")
+    .action(async (opts, cmd: Command) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const explicitSandbox =
+        cmd.getOptionValueSource("sandbox") === "cli" ? Boolean(opts.sandbox) : undefined;
+      const artifacts = Array.isArray(opts.artifact)
+        ? (opts.artifact as string[]).map((artifactId) => ({ artifactId }))
+        : undefined;
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/turns`, {
+          method: "POST",
+          headers: opts.requestId ? { "idempotency-key": opts.requestId, "x-caller-id": "cli" } : { "x-caller-id": "cli" },
+          body: JSON.stringify({
+            userPrompt: opts.prompt,
+            cwd: normalizeRemotePathInput(opts.cwd),
+            ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
+            ...(opts.acpPolicy ? { acpPermissionPolicy: opts.acpPolicy } : {}),
+            ...(opts.allowNewRoot ? { allowNewRootOnBudgetExceeded: true } : {}),
+            ...(explicitSandbox !== undefined ? { useSandbox: explicitSandbox } : {}),
+          }),
+        }),
+        g.json,
+      );
+    });
+  sessCmd
+    .command("events")
+    .requiredOption("--session <sessionId>")
+    .option("--limit <n>", "Max events to return")
+    .option("--after-seq <n>", "Return events strictly after this seq cursor (for incremental polling)")
+    .option("--before-seq <n>", "Return earlier events strictly before this seq cursor (backwards pagination)")
+    .option("--tail <n>", "Return the latest N events in chronological order")
+    .option("--include-superseded", "Include post-rollback superseded events")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const qs = new URLSearchParams();
+      if (opts.tail !== undefined) qs.set("tail", String(opts.tail));
+      if (opts.afterSeq !== undefined) qs.set("afterSeq", String(opts.afterSeq));
+      if (opts.beforeSeq !== undefined) qs.set("beforeSeq", String(opts.beforeSeq));
+      if (opts.limit !== undefined) qs.set("limit", String(opts.limit));
+      else if (opts.tail === undefined) qs.set("limit", "100");
+      if (opts.includeSuperseded) qs.set("includeSuperseded", "1");
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/events?${qs.toString()}`),
+        g.json,
+      );
+    });
+  sessCmd
+    .command("switch-model")
+    .requiredOption("--session <sessionId>")
+    .requiredOption("--model <model>")
+    .option("--provider <provider>")
+    .option("--effort <effort>")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/sessions/${opts.session}/switch-model`, {
+          method: "POST",
+          body: JSON.stringify({ provider: opts.provider, model: opts.model, effort: opts.effort }),
+        }),
+        g.json,
+      );
+    });
+  sessCmd
+    .command("steer")
+    .description("Send live mid-turn steering instruction (and optional artifacts) to an in-flight session run")
+    .requiredOption("--session <sessionId>")
+    .option("--text <text>", "Steering instruction text")
+    .option("--artifact <artifactIds...>", "Optional Hub Artifact IDs to attach")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const artifacts = Array.isArray(opts.artifact)
+        ? (opts.artifact as string[]).map((artifactId) => ({ artifactId }))
+        : undefined;
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/steer`, {
+          method: "POST",
+          body: JSON.stringify({
+            ...(opts.text ? { text: opts.text } : {}),
+            ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
+          }),
+        }),
+        g.json,
+      );
+    });
+  sessCmd
+    .command("cancel")
+    .requiredOption("--session <sessionId>")
+    .option("--reason <reason>", "Cancellation reason", "cli_cancelled")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/sessions/${opts.session}/cancel`, {
+          method: "POST",
+          body: JSON.stringify({ reason: opts.reason }),
+        }),
+        g.json,
+      );
+    });
+  sessCmd
+    .command("fork <sessionId>")
+    .description("Non-destructively fork a session (optionally at an earlier turn or with a CoW cloned worktree)")
+    .option("--at-turn <n>", "Turn index to fork at (defaults to latest turn)")
+    .option("--title <title>", "Optional custom title for the forked session")
+    .option("--clone-worktree", "Clone the session's Git worktree using CoW into a new independent branch", false)
+    .option("--branch <name>", "Branch name for the cloned worktree (implies --clone-worktree when combined)")
+    .option("--target <path>", "Optional target path for the cloned worktree")
+    .option("--no-uncommitted", "Exclude uncommitted working-tree changes when cloning the worktree")
+    .option("--provider <provider>", "Optional provider override for the forked session")
+    .option("--model <model>", "Optional model override for the forked session")
+    .action(async (sessionId: string, opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const atTurn =
+        opts.atTurn !== undefined ? parseNonNegativeIntOption(opts.atTurn, "--at-turn") : undefined;
+      const body: Record<string, unknown> = {
+        ...(atTurn !== undefined ? { atTurn } : {}),
+        ...(opts.title ? { title: String(opts.title).trim() } : {}),
+        ...(opts.cloneWorktree ? { cloneWorktree: true } : {}),
+        ...(opts.branch ? { newBranch: String(opts.branch).trim() } : {}),
+        ...(opts.target ? { targetWorktreePath: normalizeRemotePathInput(String(opts.target)) } : {}),
+        ...(opts.uncommitted === false ? { includeUncommitted: false } : {}),
+        ...(opts.provider ? { provider: String(opts.provider).trim() } : {}),
+        ...(opts.model ? { model: String(opts.model).trim() } : {}),
+      };
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(sessionId)}/fork`, {
+          method: "POST",
+          body: JSON.stringify(body),
+        }),
+        g.json,
+      );
+    });
+  const approvalsCmd = program.command("approvals").description("Inspect pending L2 approval requests");
+  approvalsCmd
+    .command("list")
+    .option("--session <sessionId>", "Filter pending approvals by session ID")
+    .option("--limit <n>", "Maximum approvals to return", "50")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = new URLSearchParams();
+      if (opts.session) qs.set("sessionId", String(opts.session));
+      if (opts.limit !== undefined) qs.set("limit", String(Number(opts.limit)));
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      printOut(await hubApi(`/api/v1/approvals${suffix}`), g.json);
+    });
+  const jobsCmd = program.command("jobs").description("Dismiss acknowledged failed/stalled execution jobs");
+  jobsCmd
+    .command("dismiss <jobId>")
+    .description("Dismiss a single failed/stalled job from Needs You")
+    .action(async (jobId: string) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/jobs/${encodeURIComponent(jobId)}/dismiss`, { method: "POST" }),
+        g.json,
+      );
+    });
+  jobsCmd
+    .command("dismiss-failed")
+    .description("Dismiss all (or selected) failed/stalled jobs from Needs You")
+    .option("--ids <csv>", "Optional comma-separated job IDs to dismiss")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const jobIds = splitCsv(opts.ids);
+      printOut(
+        await hubApi("/api/v1/jobs/dismiss-failed", {
+          method: "POST",
+          body: JSON.stringify(jobIds && jobIds.length > 0 ? { jobIds } : {}),
+        }),
+        g.json,
+      );
+    });
+  program
+    .command("approve")
+    .requiredOption("--approval <approvalId>")
+    .requiredOption("--session <sessionId>")
+    .requiredOption("--decision <decision>", "allow_once|allow_session|reject")
+    .option("--by <actor>", "Approver identity", "owner-cli")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/approvals/${opts.approval}/resolve`, {
+          method: "POST",
+          body: JSON.stringify({
+            sessionId: opts.session,
+            decision: opts.decision,
+            resolvedBy: opts.by,
+          }),
+        }),
+        g.json,
+      );
+    });
+}

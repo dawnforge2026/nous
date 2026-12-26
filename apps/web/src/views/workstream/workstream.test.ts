@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -730,10 +730,25 @@ describe("Workstream v2 helpers (PR-A-P0-3 & PR-B-2)", () => {
 
   it("[v0.7.2b Wave 3a] verifies Workstream 协作与成本 tab, RightInspector 委派协作 v3 dual-mode panel, and ConversationStage continuous rollover stream & water-level bar", () => {
     const workstreamDir = dirname(fileURLToPath(import.meta.url));
+    const readComponentBundle = (shellRel: string, dirRel: string) => {
+      const shell = readFileSync(join(workstreamDir, shellRel), "utf8");
+      const dirAbs = join(workstreamDir, dirRel);
+      const parts = readdirSync(dirAbs, { withFileTypes: true })
+        .filter((e) => e.isFile() && /\.(?:ts|tsx)$/.test(e.name) && !e.name.endsWith(".test.ts"))
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((e) => readFileSync(join(dirAbs, e.name), "utf8"));
+      return [shell, ...parts].join("\n");
+    };
     const viewSource = readFileSync(join(workstreamDir, "..", "WorkstreamView.tsx"), "utf8");
     const traceTabSource = readFileSync(join(workstreamDir, "WorkstreamTraceTab.tsx"), "utf8");
-    const inspectorSource = readFileSync(join(workstreamDir, "..", "..", "components", "RightInspector.tsx"), "utf8");
-    const stageSource = readFileSync(join(workstreamDir, "..", "..", "components", "ConversationStage.tsx"), "utf8");
+    const inspectorSource = readComponentBundle(
+      "../../components/RightInspector.tsx",
+      "../../components/inspector",
+    );
+    const stageSource = readComponentBundle(
+      "../../components/ConversationStage.tsx",
+      "../../components/conversation",
+    );
 
     // 1. WorkstreamView + WorkstreamTraceTab
     expect(viewSource.split("\n").length).toBeLessThan(400);

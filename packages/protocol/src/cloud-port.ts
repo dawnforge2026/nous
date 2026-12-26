@@ -1,0 +1,160 @@
+import { z } from "zod";
+
+/**
+ * Hard isolation error code emitted across all 4 enforcement layers whenever
+ * E2EE CloudPort Relay is attempted on a `work` profile or `intranet_only` boundary.
+ */
+export const CLOUD_PORT_FORBIDDEN_BY_BOUNDARY = "CLOUD_PORT_FORBIDDEN_BY_BOUNDARY" as const;
+
+export function isCloudPortAllowedForBoundary(
+  profile: string,
+  networkBoundary: string,
+): boolean {
+  const normProfile = profile.trim().toLowerCase();
+  const normBoundary = networkBoundary.trim().toLowerCase();
+  if (normProfile === "work" || normBoundary === "intranet_only") {
+    return false;
+  }
+  return true;
+}
+
+export function isLoopbackHostname(hostname: string): boolean {
+  const norm = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return norm === "127.0.0.1" || norm === "localhost" || norm === "::1";
+}
+
+export const HubRelayConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    /** Self-hosted blind relay WebSocket URL (`wss://` required; loopback `ws://127.0.0.1` permitted only when `allowLocalInsecureWs: true`). */
+    relayUrl: z.string().url().optional(),
+    /** Optional path to Hub's long-term Ed25519 identity private key PEM (`0600`). */
+    hubIdentityKeyPath: z.string().min(1).optional(),
+    /** Explicitly allow cleartext `ws://` ONLY for loopback (`127.0.0.1` / `localhost` / `::1`) local tests. Defaults to `false`. */
+    allowLocalInsecureWs: z.boolean().default(false),
+    /** Optional room ID on the blind relay (defaults to Hub's Ed25519 public key SHA-256 fingerprint). */
+    roomId: z.string().min(1).max(128).optional(),
+    /** Optional reconnect delay in milliseconds (default 3000ms). */
+    reconnectIntervalMs: z.number().int().min(200).max(60_000).default(3_000),
+  })
+  .superRefine((val, ctx) => {
+    if (!val.relayUrl) return;
+    let parsed: URL;
+    try {
+      parsed = new URL(val.relayUrl);
+    } catch {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["relayUrl"],
+        message: "relayUrl must be a valid wss:// or ws:// WebSocket URL",
+      });
+      return;
+    }
+    if (parsed.protocol !== "wss:" && parsed.protocol !== "ws:") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["relayUrl"],
+        message: `relayUrl must use wss:// (or loopback ws:// with allowLocalInsecureWs=true); got "${parsed.protocol}"`,
+      });
+      return;
+    }
+    if (parsed.protocol === "ws:") {
+      if (!isLoopbackHostname(parsed.hostname)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["relayUrl"],
+          message: `Cleartext ws:// relayUrl is forbidden for non-loopback host "${parsed.hostname}"; use wss://`,
+        });
+      } else if (!val.allowLocalInsecureWs) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["relayUrl"],
+          message:
+            "Loopback ws:// relayUrl requires allowLocalInsecureWs=true; otherwise use wss://",
+        });
+      }
+    }
+  });
+export type HubRelayConfig = z.infer<typeof HubRelayConfigSchema>;
+export type HubRelayConfigInput = z.input<typeof HubRelayConfigSchema>;
+
+export const RelayPeerStatusSchema = z.enum(["active", "revoked"]);
+export type RelayPeerStatus = z.infer<typeof RelayPeerStatusSchema>;
+
+export const RelayPeerRecordSchema = z.object({
+  peerId: z.string().min(1),
+  label: z.string().min(1).max(160),
+  publicKeyPem: z.string().min(1),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/, "Expected 64-character lowercase SHA-256 hex"),
+  status: RelayPeerStatusSchema,
+  pairedAt: z.number().int().positive(),
+  lastSeenAt: z.number().int().positive().nullable(),
+  revokedAt: z.number().int().positive().nullable(),
+});
+export type RelayPeerRecord = z.infer<typeof RelayPeerRecordSchema>;
+
+export const PairRelayPeerInputSchema = z.object({
+  peerId: z
+    .string()
+    .min(1)
+    .max(128)
+    .regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/, "Invalid peerId format")
+    .optional(),
+  label: z.string().trim().min(1).max(160),
+  publicKeyPem: z.string().trim().min(1),
+});
+export type PairRelayPeerInput = z.infer<typeof PairRelayPeerInputSchema>;
+
+export const CloudPortKindSchema = z.enum(["null", "e2ee_relay"]);
+export type CloudPortKind = z.infer<typeof CloudPortKindSchema>;
+
+export const CloudPortConnectionStateSchema = z.enum([
+  "disabled",
+  "disconnected",
+  "connecting",
+  "connected",
+  "error",
+]);
+export type CloudPortConnectionState = z.infer<typeof CloudPortConnectionStateSchema>;
+
+export const CloudPortStatusSchema = z.object({
+  allowed: z.boolean(),
+  enabled: z.boolean(),
+  portKind: CloudPortKindSchema,
+  state: CloudPortConnectionStateSchema,
+  reason: z.string().optional(),
+  relayUrl: z.string().nullable().optional(),
+  hubFingerprint: z.string().nullable().optional(),
+  hubPublicKeyPem: z.string().nullable().optional(),
+  connectedPeerIds: z.array(z.string()).default([]),
+  activePeerCount: z.number().int().nonnegative().default(0),
+  totalPeerCount: z.number().int().nonnegative().default(0),
+  lastError: z.string().nullable().optional(),
+});
+export type CloudPortStatus = z.infer<typeof CloudPortStatusSchema>;
+
+export interface CloudPortEnvelope {
+  type: string;
+  id?: string;
+  payload: unknown;
+  timestamp: number;
+}
+
+/**
+ * Hexagonal Port interface for optional outbound E2EE blind-relay connectivity.
+ *
+ * Security invariant:
+ * - On `work` profiles or `networkBoundary === "intranet_only"`, Hub MUST unconditionally bind
+ *   `NullCloudPort` (zero sockets, zero outbound connections) and reject `relay.enabled === true`
+ *   with `CLOUD_PORT_FORBIDDEN_BY_BOUNDARY`.
+ */
+export interface CloudPort {
+  readonly kind: CloudPortKind;
+  isEnabled(): boolean;
+  getStatus(): CloudPortStatus;
+  start(): Promise<void>;
+  stop(): Promise<void>;
+  sendToPeer(peerId: string, envelope: CloudPortEnvelope): Promise<boolean>;
+  disconnectPeer(peerId: string, reason?: string): void;
+  onPeerMessage(handler: (peerId: string, envelope: CloudPortEnvelope) => void): () => void;
+}

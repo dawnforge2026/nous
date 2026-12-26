@@ -6,6 +6,11 @@ import {
   SessionPlanSourceSchema,
   ToolCategorySchema,
 } from "./common.js";
+import {
+  AcpExtensionEventPayloadSchema,
+  FailoverErrorClassSchema,
+  ProviderFailoverEventPayloadSchema,
+} from "./failover.js";
 
 /**
  * Ephemeral live mid-turn step usage update (EventBus / WS only — NEVER persisted per-step in SQLite).
@@ -24,6 +29,21 @@ export const StepUsageEventSchema = z.object({
 });
 export type StepUsageEvent = z.infer<typeof StepUsageEventSchema>;
 
+export const AcpExtensionTurnEventSchema = AcpExtensionEventPayloadSchema.extend({
+  type: z.literal("acp_extension"),
+});
+export type AcpExtensionTurnEvent = z.infer<typeof AcpExtensionTurnEventSchema>;
+
+export const ProviderFailoverTurnEventSchema = ProviderFailoverEventPayloadSchema.extend({
+  type: z.literal("provider_failover"),
+});
+export type ProviderFailoverTurnEvent = z.infer<typeof ProviderFailoverTurnEventSchema>;
+
+export const EphemeralAcpExtensionTurnEventSchema = AcpExtensionEventPayloadSchema.extend({
+  type: z.literal("acp_extension"),
+  ephemeral: z.literal(true),
+});
+
 /**
  * Ephemeral high-frequency streaming deltas & live step usage (EventBus / WS only — NEVER persisted per-chunk in SQLite).
  */
@@ -31,6 +51,7 @@ export const EphemeralDeltaEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("text_delta"), text: z.string() }),
   z.object({ type: z.literal("thinking_delta"), text: z.string() }),
   StepUsageEventSchema,
+  EphemeralAcpExtensionTurnEventSchema,
 ]);
 export type EphemeralDeltaEvent = z.infer<typeof EphemeralDeltaEventSchema>;
 
@@ -92,6 +113,8 @@ export const CanonicalTurnEventSchema = z.discriminatedUnion("type", [
   ToolResultEventSchema,
   TurnUsageEventSchema,
   PlanUpdateEventSchema,
+  AcpExtensionTurnEventSchema,
+  ProviderFailoverTurnEventSchema,
   z.object({
     type: z.literal("model_switch"),
     fromProvider: z.string(),
@@ -124,6 +147,10 @@ export const CanonicalTurnEventSchema = z.discriminatedUnion("type", [
     code: z.string().min(1),
     message: z.string(),
     retryable: z.boolean(),
+    errorClass: FailoverErrorClassSchema.optional(),
+    retryableForFailover: z.boolean().optional(),
+    retryAfterMs: z.number().int().nonnegative().optional(),
+    mutatingToolCalls: z.number().int().nonnegative().optional(),
   }),
 ]);
 export type CanonicalTurnEvent = z.infer<typeof CanonicalTurnEventSchema>;
