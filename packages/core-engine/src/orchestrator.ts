@@ -1,11 +1,15 @@
 import type {
   AcpPermissionPolicy,
+  ActiveApprovalGrant,
   ActiveRunReport,
   AgentAnomaly,
   AgentAnomalyStatus,
   AgentAnomalySummary,
   ApprovalDecision,
+  ApprovalGrantRecord,
+  ApprovalGrantScopeKind,
   ApprovalRequest,
+  ApprovalRulesConfigInput,
   BrowserProfileMeta,
   BrowserProfileMetaUpsert,
   BrowserTakeoverRecord,
@@ -16,6 +20,7 @@ import type {
   DecisionRequestRecord,
   DelegationWakePolicy,
   EffortLevel,
+  ExternalDelegationRecord,
   FailoverErrorClass,
   FailoverPolicy,
   FallbackProviderTarget,
@@ -41,7 +46,9 @@ import type {
   RelayPeerRecord,
   RollbackSkipReason,
   RolloverChainResponse,
+  SessionArchivePreview,
   SessionContextMode,
+  SessionWorktreeRecord,
   SkillDraft,
   SkillDraftKind,
   SkillDraftSourceKind,
@@ -68,12 +75,28 @@ import {
   type AgentAnomalyScanOptions,
   type AgentAnomalyScanResult,
 } from "./orchestrator/anomaly-engine.js";
+import {
+  ApprovalGrantService,
+  type ListApprovalGrantsFilter,
+  type UpsertApprovalGrantParams,
+} from "./orchestrator/approval-grants.js";
 import { BotProjectService } from "./orchestrator/bots-projects.js";
 import { BrowserTakeoverService } from "./orchestrator/browser-takeovers.js";
 import { ChannelCronDraftService } from "./orchestrator/channels-cron-drafts.js";
 import { OrchestratorContext } from "./orchestrator/context.js";
 import { DecisionService } from "./orchestrator/decisions.js";
 import { DelegationService } from "./orchestrator/delegations.js";
+import {
+  ExternalDelegationService,
+  generateExternalCallbackToken,
+  hashExternalCallbackToken,
+  verifyExternalCallbackTokenHash,
+  type CreateExternalDelegationParams,
+  type CreateExternalDelegationResult,
+  type ListExternalDelegationsFilter,
+  type UpdateExternalDelegationParams,
+  type UpdateExternalDelegationResult,
+} from "./orchestrator/external-delegations.js";
 import {
   FailoverService,
   type ApplyFailoverTransitionParams,
@@ -92,7 +115,28 @@ import { ObservatoryService } from "./orchestrator/observatory.js";
 import { OutboxService } from "./orchestrator/outbox.js";
 import { RolloverService } from "./orchestrator/rollover.js";
 import { SessionControlService } from "./orchestrator/session-control.js";
+import {
+  SessionDerivedStateService,
+  computeSessionDerivedState,
+  type SessionDerivedStateResult,
+  type SessionDerivedStateSignals,
+} from "./orchestrator/session-derived-state.js";
 import { SessionForkService } from "./orchestrator/session-fork.js";
+import {
+  SessionTitleService,
+  deriveGoalSessionTitle,
+  deriveTitleFromContinuityBrief,
+  deriveTitleFromDelegationPrompts,
+  deriveTitleFromPlanSnapshot,
+  isWeakOrCasualSessionTitle,
+  type SessionTitleAutoTrigger,
+} from "./orchestrator/session-title.js";
+import {
+  SessionWorktreeService,
+  type RelatedSessionWorkspaceCandidate,
+  type UpsertSessionWorktreeParams,
+  type UpsertSessionWorktreeResult,
+} from "./orchestrator/session-worktrees.js";
 import { SessionService } from "./orchestrator/sessions.js";
 import { TerminalAttentionService } from "./orchestrator/terminal-attention.js";
 import { TraceService } from "./orchestrator/traces.js";
@@ -137,6 +181,7 @@ import {
   type ResolveBrowserTakeoverResult,
   type RolloverAssessment,
   type SessionLifecycleEvent,
+  type SessionMetricsUpdatedNotification,
   type SessionRecord,
   type SessionSearchHit,
   type SubmitTurnParams,
@@ -171,6 +216,38 @@ export {
   type AgentAnomalyScanResult,
 } from "./orchestrator/anomaly-engine.js";
 export {
+  type ListApprovalGrantsFilter,
+  type UpsertApprovalGrantParams,
+} from "./orchestrator/approval-grants.js";
+export {
+  computeSessionDerivedState,
+  type SessionDerivedStateResult,
+  type SessionDerivedStateSignals,
+} from "./orchestrator/session-derived-state.js";
+export {
+  deriveGoalSessionTitle,
+  deriveTitleFromContinuityBrief,
+  deriveTitleFromDelegationPrompts,
+  deriveTitleFromPlanSnapshot,
+  isWeakOrCasualSessionTitle,
+  type SessionTitleAutoTrigger,
+} from "./orchestrator/session-title.js";
+export {
+  type RelatedSessionWorkspaceCandidate,
+  type UpsertSessionWorktreeParams,
+  type UpsertSessionWorktreeResult,
+} from "./orchestrator/session-worktrees.js";
+export {
+  generateExternalCallbackToken,
+  hashExternalCallbackToken,
+  verifyExternalCallbackTokenHash,
+  type CreateExternalDelegationParams,
+  type CreateExternalDelegationResult,
+  type ListExternalDelegationsFilter,
+  type UpdateExternalDelegationParams,
+  type UpdateExternalDelegationResult,
+} from "./orchestrator/external-delegations.js";
+export {
   narrowPermissionLevel,
   cleanSessionPreviewText,
   sanitizeSessionTitle,
@@ -192,11 +269,16 @@ export class CoreOrchestrator {
   private readonly botsProjects: BotProjectService;
   private readonly workstreams: WorkstreamService;
   private readonly delegations: DelegationService;
+  private readonly externalDelegations: ExternalDelegationService;
   private readonly sessions: SessionService;
+  private readonly sessionDerivedState: SessionDerivedStateService;
+  private readonly sessionTitle: SessionTitleService;
   private readonly rollover: RolloverService;
+  private readonly approvalGrants: ApprovalGrantService;
   private readonly turns: TurnService;
   private readonly sessionControl: SessionControlService;
   private readonly sessionFork: SessionForkService;
+  private readonly sessionWorktrees: SessionWorktreeService;
   private readonly historySearch: HistorySearchService;
   private readonly channelsCronDrafts: ChannelCronDraftService;
   private readonly outbox: OutboxService;
@@ -245,14 +327,46 @@ export class CoreOrchestrator {
       getBot: (botId) => this.botsProjects.getBot(botId),
       getSession: (sessionId) => this.sessions.getSession(sessionId),
     });
+    this.externalDelegations = new ExternalDelegationService(this.ctx, {
+      getSession: (sessionId) => this.sessions.getSession(sessionId),
+      getWorkstream: (id) => this.workstreams.getWorkstream(id),
+    });
     this.sessions = new SessionService(this.ctx, {
       advanceOpenBatchesForDisruptedChildInTx: (childSessionId, reason, opts) => this.delegations.advanceOpenBatchesForDisruptedChildInTx(childSessionId, reason, opts),
+      attachDerivedStates: (sessions) => this.sessionDerivedState.attachDerivedStates(sessions),
+      clearPrimarySessionWorktreeInTx: (sessionId) => this.sessionWorktrees.clearPrimaryInTx(sessionId),
       computeEffectiveToolGroups: (bot) => this.botsProjects.computeEffectiveToolGroups(bot),
       getBot: (botId) => this.botsProjects.getBot(botId),
+      getProject: (id) => this.botsProjects.getProject(id),
       getSessionEffectivePermission: (sessionId) => this.turns.getSessionEffectivePermission(sessionId),
       getWorkstream: (id) => this.workstreams.getWorkstream(id),
+      getWorktree: (id) => this.workstreams.getWorktree(id),
       listChannelBindingsBySession: (sessionId) => this.channelsCronDrafts.listChannelBindingsBySession(sessionId),
       mergeAffectedBatchParents: (entries) => this.delegations.mergeAffectedBatchParents(entries),
+      recordManualTitleUpdateInTx: (session, nextTitle, now) =>
+        this.sessionTitle.recordTitleUpdateEventInTx(session, nextTitle, {
+          source: "manual",
+          locked: nextTitle !== null,
+          now,
+        }),
+      upsertSessionWorktreeInTx: (params) => this.sessionWorktrees.upsertSessionWorktreeInTx(params),
+    });
+    this.sessionDerivedState = new SessionDerivedStateService(this.ctx, {
+      listPendingApprovals: (limit) => this.turns.listPendingApprovals(limit),
+    });
+    this.sessionTitle = new SessionTitleService(this.ctx, {
+      getSession: (sessionId) => this.sessions.getSession(sessionId),
+      getWorkstream: (id) => this.workstreams.getWorkstream(id),
+    });
+    this.sessionWorktrees = new SessionWorktreeService(this.ctx, {
+      collectDescendantSessionIds: (seedIds) => this.sessions.collectDescendantSessionIds(seedIds),
+      getNode: (nodeId) => this.nodes.getNode(nodeId),
+      getProject: (id) => this.botsProjects.getProject(id),
+      getSession: (sessionId) => this.sessions.getSession(sessionId),
+      getWorktree: (id) => this.workstreams.getWorktree(id),
+      listProjects: () => this.botsProjects.listProjects(),
+      listSessionsByWorkstream: (workstreamId) => this.sessions.listSessionsByWorkstream(workstreamId),
+      listWorktrees: (opts) => this.workstreams.listWorktrees(opts),
     });
     this.rollover = new RolloverService(this.ctx, {
       computeEffectiveToolGroups: (bot) => this.botsProjects.computeEffectiveToolGroups(bot),
@@ -260,17 +374,23 @@ export class CoreOrchestrator {
       getSession: (sessionId) => this.sessions.getSession(sessionId),
       getWorkstream: (id) => this.workstreams.getWorkstream(id),
       listSessionEvents: (sessionId, limitOrOpts, beforeSeqArg) => this.historySearch.listSessionEvents(sessionId, limitOrOpts, beforeSeqArg),
+      maybeAutoEvolveTitleInTx: (params) => this.sessionTitle.maybeAutoEvolveTitleInTx(params),
+    });
+    this.approvalGrants = new ApprovalGrantService(this.ctx, {
+      getSession: (sessionId) => this.sessions.getSession(sessionId),
     });
     this.turns = new TurnService(this.ctx, {
       assessRollover: (sessionId) => this.assessRollover(sessionId),
       getBot: (botId) => this.getBot(botId),
       getRootTreeTokenUsage: (rootSessionId) => this.getRootTreeTokenUsage(rootSessionId),
       getSession: (sessionId) => this.getSession(sessionId),
+      maybeAutoEvolveTitleInTx: (params) => this.sessionTitle.maybeAutoEvolveTitleInTx(params),
       prepareContinuityBrief: (sessionId, opts) => this.prepareContinuityBrief(sessionId, opts),
       recordAcpExtensionEvent: (params) => this.failover.recordAcpExtensionEvent(params),
       recordProviderSuccess: (target, now) => this.failover.recordProviderSuccess(target, now),
       rolloverSessionInTx: (params) => this.rollover.rolloverSessionInTx(params),
       submitTurn: (params) => this.submitTurn(params),
+      upsertApprovalGrantInTx: (params) => this.approvalGrants.upsertGrantInTx(params),
     });
     this.sessionControl = new SessionControlService(this.ctx, {
       advanceOpenBatchesForDisruptedChildInTx: (childSessionId, reason, opts) => this.delegations.advanceOpenBatchesForDisruptedChildInTx(childSessionId, reason, opts),
@@ -295,6 +415,7 @@ export class CoreOrchestrator {
       getNode: (nodeId) => this.nodes.getNode(nodeId),
       getSession: (sessionId) => this.sessions.getSession(sessionId),
       getWorkstream: (id) => this.workstreams.getWorkstream(id),
+      listExternalDelegationsForTrace: (opts) => this.externalDelegations.listForTrace(opts),
     });
     this.observatory = new ObservatoryService(this.ctx, {
       getBot: (botId) => this.botsProjects.getBot(botId),
@@ -327,6 +448,12 @@ export class CoreOrchestrator {
     listener: (info: JobsAutoDismissedNotification) => void,
   ): () => void {
     return this.ctx.onJobsAutoDismissed(listener);
+  }
+
+  public onSessionMetricsUpdated(
+    listener: (info: SessionMetricsUpdatedNotification) => void,
+  ): () => void {
+    return this.ctx.onSessionMetricsUpdated(listener);
   }
 
   public onSessionLifecycle(listener: (evt: SessionLifecycleEvent) => void): () => void {
@@ -425,6 +552,7 @@ export class CoreOrchestrator {
     defaultEffort?: EffortLevel;
     permissionPolicy?: PermissionLevel;
     acpPermissionPolicy?: AcpPermissionPolicy;
+    approvalRules?: ApprovalRulesConfigInput | null;
     maxDelegationDepth?: number;
     tokenBudgetPerRoot?: number;
     homeDir: string;
@@ -451,6 +579,7 @@ export class CoreOrchestrator {
       defaultEffort?: EffortLevel;
       permissionPolicy?: PermissionLevel;
       acpPermissionPolicy?: AcpPermissionPolicy | null;
+      approvalRules?: ApprovalRulesConfigInput | null;
       maxDelegationDepth?: number;
       tokenBudgetPerRoot?: number;
       homeDir?: string;
@@ -606,6 +735,43 @@ export class CoreOrchestrator {
     return this.workstreams.markWorktreeStatus(id, status);
   }
 
+  public upsertSessionWorktree(params: UpsertSessionWorktreeParams): UpsertSessionWorktreeResult {
+    return this.sessionWorktrees.upsertSessionWorktree(params);
+  }
+
+  public listSessionWorktrees(sessionId: string): SessionWorktreeRecord[] {
+    return this.sessionWorktrees.listSessionWorktrees(sessionId);
+  }
+
+  public getSessionWorktree(sessionId: string, worktreePath: string): SessionWorktreeRecord | null {
+    return this.sessionWorktrees.getSessionWorktree(sessionId, worktreePath);
+  }
+
+  public removeSessionWorktree(sessionId: string, worktreePath: string): boolean {
+    return this.sessionWorktrees.removeSessionWorktree(sessionId, worktreePath);
+  }
+
+  public collectRelatedSessionWorktrees(
+    sessionId: string,
+    opts?: { includeRelated?: boolean },
+  ): RelatedSessionWorkspaceCandidate[] {
+    return this.sessionWorktrees.collectRelatedSessionWorktrees(sessionId, opts);
+  }
+
+  public resolveDefaultBaseRefForSessionWorktree(params: {
+    sessionId: string;
+    nodeId?: string;
+    worktreePath: string;
+  }): {
+    baseRef: string;
+    nodeId: string;
+    worktreeId: string | null;
+    projectId: string | null;
+    repoPath: string | null;
+  } {
+    return this.sessionWorktrees.resolveDefaultBaseRefForSessionWorktree(params);
+  }
+
   public hasClusterDesktopCuaCapability(): boolean { return this.nodes.hasClusterDesktopCuaCapability(); }
 
   public computeEffectiveToolGroups(bot: BotRecord): McpToolGroup[] {
@@ -652,6 +818,27 @@ export class CoreOrchestrator {
 
   public forkSession(params: ForkSessionParams): ForkSessionResult {
     const forked = this.sessionFork.forkSession(params);
+    if (forked.session.worktreePath) {
+      const wt = forked.session.worktreeId
+        ? this.workstreams.getWorktree(forked.session.worktreeId)
+        : null;
+      const proj = forked.session.projectId
+        ? this.botsProjects.getProject(forked.session.projectId)
+        : null;
+      this.sessionWorktrees.upsertSessionWorktree({
+        sessionId: forked.session.id,
+        nodeId: forked.session.nodeId,
+        repoPath: wt?.repoPath ?? proj?.repoPath ?? forked.session.worktreePath,
+        worktreePath: forked.session.worktreePath,
+        projectId: forked.session.projectId,
+        worktreeId: forked.session.worktreeId,
+        branchName: forked.session.branchName,
+        baseRef: wt?.baseRef?.trim() || proj?.defaultBranch || null,
+        isPrimary: true,
+        source: "fork",
+        now: forked.session.createdAt,
+      });
+    }
     this.emitSessionLifecycle({
       kind: "session_created",
       sessionId: forked.session.id,
@@ -671,6 +858,12 @@ export class CoreOrchestrator {
       workstreamId?: string | null;
       stageTag?: string | null;
       contextMode?: SessionContextMode;
+      projectId?: string | null;
+      worktreeId?: string | null;
+      worktreePath?: string | null;
+      branchName?: string | null;
+      repoPath?: string | null;
+      baseRef?: string | null;
     },
   ): SessionRecord | null {
     const prev = patch.archived === true ? this.sessions.getSession(sessionId) : null;
@@ -871,8 +1064,66 @@ export class CoreOrchestrator {
     resolvedBy: string;
     reason?: string;
     dispatchToNode?: boolean;
-  }): { generation: number; nodeId: string } {
+  }): { generation: number; nodeId: string; grant?: ApprovalGrantRecord } {
     return this.turns.resolveApproval(params);
+  }
+
+  public grantApproval(params: UpsertApprovalGrantParams): ApprovalGrantRecord {
+    return this.approvalGrants.grantApproval(params);
+  }
+
+  public getApprovalGrant(grantId: string): ApprovalGrantRecord | null {
+    return this.approvalGrants.getGrant(grantId);
+  }
+
+  public revokeApprovalGrant(grantId: string): boolean {
+    return this.approvalGrants.revokeGrant(grantId);
+  }
+
+  public revokeApprovalGrantsForScope(
+    scopeKind: ApprovalGrantScopeKind,
+    scopeId: string,
+  ): number {
+    return this.approvalGrants.revokeGrantsForScope(scopeKind, scopeId);
+  }
+
+  public listApprovalGrants(filter?: ListApprovalGrantsFilter): ApprovalGrantRecord[] {
+    return this.approvalGrants.listGrants(filter);
+  }
+
+  public listActiveApprovalGrantsForSession(
+    sessionId: string,
+    opts?: { includeExpired?: boolean; now?: number },
+  ): ApprovalGrantRecord[] {
+    return this.approvalGrants.listActiveGrantsForSession(sessionId, opts);
+  }
+
+  public listActiveWireApprovalGrantsForSession(
+    sessionId: string,
+    now?: number,
+  ): ActiveApprovalGrant[] {
+    return this.approvalGrants.toActiveWireGrants(
+      this.approvalGrants.listActiveGrantsForSession(sessionId, { now }),
+    );
+  }
+
+  public hasMatchingApprovalGrant(
+    sessionId: string,
+    matchedRule: string,
+    targetScope = "*",
+    now = Date.now(),
+  ): boolean {
+    return this.approvalGrants.hasMatchingGrantForSession(sessionId, matchedRule, targetScope, now);
+  }
+
+  public copyInheritedSoftGrants(params: {
+    fromSessionId: string;
+    toSessionId: string;
+    requestedRules: string[];
+    grantedBy: string;
+    now?: number;
+  }): ApprovalGrantRecord[] {
+    return this.approvalGrants.copyInheritedSoftGrants(params);
   }
 
   public switchModel(params: {
@@ -921,8 +1172,24 @@ export class CoreOrchestrator {
     nodeId: string;
     generation: number;
     state: string;
+    createdAt: number;
   } | null {
     return this.turns.getActiveRun(sessionId);
+  }
+
+  public getActiveTurnStartedAt(sessionId: string): number | null {
+    return this.turns.getActiveTurnStartedAt(sessionId);
+  }
+
+  public getActiveTurnStartedAtMap(sessionIds: readonly string[]): Map<string, number> {
+    return this.turns.getActiveTurnStartedAtMap(sessionIds);
+  }
+
+  public flushLiveStepUsage(
+    sessionId: string,
+    now = Date.now(),
+  ): SessionMetricsUpdatedNotification | null {
+    return this.turns.flushLiveStepUsage(sessionId, now);
   }
 
   public recordSteerEvent(params: {
@@ -1105,14 +1372,75 @@ export class CoreOrchestrator {
   public listCronJobs(filter?: {
     scheduleMode?: CronScheduleMode;
     sessionId?: string;
+    sessionIds?: readonly string[];
     botId?: string;
     activeOnly?: boolean;
+    excludeFiredOnce?: boolean;
   }): CronJob[] {
     return this.channelsCronDrafts.listCronJobs(filter);
   }
 
   public claimOneShotCronJob(id: string, now = Date.now()): boolean {
     return this.channelsCronDrafts.claimOneShotCronJob(id, now);
+  }
+
+  public claimManualOneShotCronJob(
+    id: string,
+    now = Date.now(),
+  ): { claimed: boolean; deleted: boolean; job: CronJob | null } {
+    return this.channelsCronDrafts.claimManualOneShotCronJob(id, now);
+  }
+
+  public cancelPendingWakeupsForSessions(sessionIds: readonly string[]): number {
+    return this.channelsCronDrafts.cancelPendingWakeupsForSessions(sessionIds);
+  }
+
+  public computeSessionDerivedState(sessionId: string): SessionDerivedStateResult | null {
+    const sess = this.sessions.getSession(sessionId);
+    if (!sess) return null;
+    return this.sessionDerivedState.computeSessionDerivedState(sess);
+  }
+
+  public attachSessionDerivedStates(sessions: SessionRecord[]): SessionRecord[] {
+    return this.sessionDerivedState.attachDerivedStates(sessions);
+  }
+
+  public getSessionWithDerivedState(sessionId: string): SessionRecord | null {
+    const sess = this.sessions.getSession(sessionId);
+    if (!sess) return null;
+    return this.sessionDerivedState.attachDerivedStates([sess])[0]!;
+  }
+
+  public computeArchiveLeakGuardSummary(
+    primarySessionId: string,
+    seedSessionIds: readonly string[] = [primarySessionId],
+  ): SessionArchivePreview {
+    return this.sessionDerivedState.computeArchiveLeakGuardSummary(primarySessionId, seedSessionIds);
+  }
+
+  public isSessionTitleManuallyLocked(sessionId: string): boolean {
+    const sess = this.sessions.getSession(sessionId);
+    if (!sess) return false;
+    return this.sessionTitle.isSessionTitleManuallyLocked(sess);
+  }
+
+  public maybeAutoEvolveTitleForDelegationBatch(
+    parentSessionId: string,
+    prompts: readonly string[],
+  ): { updated: boolean; title: string | null } {
+    return this.sessionTitle.maybeAutoEvolveTitleForDelegationBatch(parentSessionId, prompts);
+  }
+
+  public refreshSessionTitleFromGoal(sessionId: string): {
+    updated: boolean;
+    session: SessionRecord;
+    title: string | null;
+  } {
+    const res = this.sessionTitle.refreshTitleFromCurrentGoal(sessionId);
+    return {
+      ...res,
+      session: this.sessionDerivedState.attachDerivedStates([res.session])[0]!,
+    };
   }
 
   public cancelOneShotWakeup(
@@ -1582,5 +1910,48 @@ export class CoreOrchestrator {
 
   public revokeRelayPeer(peerId: string, now?: number): RelayPeerRecord | null {
     return this.hooksAndRelay.revokeRelayPeer(peerId, now);
+  }
+
+  // ---------- Cross-Hub Federation External Delegations (SQLite v21) ----------
+
+  public createExternalDelegation(
+    params: CreateExternalDelegationParams,
+  ): CreateExternalDelegationResult {
+    return this.externalDelegations.createExternalDelegation(params);
+  }
+
+  public getExternalDelegation(id: string): ExternalDelegationRecord | null {
+    return this.externalDelegations.getExternalDelegation(id);
+  }
+
+  public verifyExternalDelegationCallbackToken(
+    id: string,
+    providedToken: string,
+  ): ExternalDelegationRecord | null {
+    return this.externalDelegations.verifyCallbackToken(id, providedToken);
+  }
+
+  public listExternalDelegations(
+    filter?: ListExternalDelegationsFilter,
+  ): ExternalDelegationRecord[] {
+    return this.externalDelegations.listExternalDelegations(filter);
+  }
+
+  public listExternalDelegationsForSession(
+    sessionId: string,
+    opts?: { scope?: "session" | "root" },
+  ): ExternalDelegationRecord[] {
+    return this.externalDelegations.listExternalDelegationsForSession(sessionId, opts);
+  }
+
+  public updateExternalDelegation(
+    id: string,
+    params: UpdateExternalDelegationParams,
+  ): UpdateExternalDelegationResult | null {
+    return this.externalDelegations.updateExternalDelegation(id, params);
+  }
+
+  public resolveActiveExternalDelegationParent(parentSessionId: string): SessionRecord | null {
+    return this.externalDelegations.resolveActiveParentSession(parentSessionId);
   }
 }

@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
-import { GitBranch } from "lucide-react";
+import { toast } from "sonner";
+import { GitBranch, Layers, Plus } from "lucide-react";
 import {
+  bindSessionToWorkstream,
   formatCompactNumber,
   formatNodeDisplay,
   hubFetch,
@@ -8,8 +10,9 @@ import {
   type NodeSummary,
   type ProjectSummary,
   type SessionSummary,
+  type WorkstreamSummary,
 } from "../../lib/api.js";
-import { getSessionStatusMeta } from "../../lib/rollover-chains.js";
+import { getSessionDerivedStateMeta } from "../../lib/rollover-chains.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
 
 export interface InspectorInfoPaneProps {
@@ -20,6 +23,10 @@ export interface InspectorInfoPaneProps {
   bot: BotSummary | null;
   node: NodeSummary | null;
   project: ProjectSummary | null;
+  workstreams?: WorkstreamSummary[];
+  onOpenWorkstream?: (workstreamId: string) => void;
+  onPromoteToWorkstream?: (session: SessionSummary) => void;
+  onRefresh?: () => void;
   onOpenFile: (filePath: string) => void;
   onEditBotKnowledge: (botId: string) => void;
 }
@@ -32,11 +39,18 @@ export function InspectorInfoPane({
   bot,
   node,
   project,
+  workstreams = [],
+  onOpenWorkstream,
+  onPromoteToWorkstream,
+  onRefresh,
   onOpenFile,
   onEditBotKnowledge,
 }: InspectorInfoPaneProps) {
   const [soulPreview, setSoulPreview] = useState<string>("");
   const [invariantsPreview, setInvariantsPreview] = useState<string>("");
+  const [showQuickBind, setShowQuickBind] = useState(false);
+  const [selectedWsId, setSelectedWsId] = useState("");
+  const [bindingWs, setBindingWs] = useState(false);
 
   useEffect(() => {
     if (!active || !bot) return;
@@ -59,7 +73,27 @@ export function InspectorInfoPane({
 
   if (!active) return null;
 
-  const activeSessionMeta = session ? getSessionStatusMeta(session.status) : null;
+  const activeSessionMeta = session ? getSessionDerivedStateMeta(session) : null;
+  const linkedWorkstream = session?.workstreamId
+    ? workstreams.find((w) => w.id === session.workstreamId) ?? null
+    : null;
+  const activeWorkstreams = workstreams.filter((w) => w.status === "active");
+
+  async function handleQuickBindWorkstream() {
+    if (!session || !selectedWsId || bindingWs) return;
+    setBindingWs(true);
+    try {
+      await bindSessionToWorkstream(hubUrl, selectedWsId, session.id, true);
+      toast.success("已关联会话到需求");
+      setShowQuickBind(false);
+      setSelectedWsId("");
+      onRefresh?.();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "关联需求失败");
+    } finally {
+      setBindingWs(false);
+    }
+  }
 
   return (
     <div
@@ -133,6 +167,83 @@ export function InspectorInfoPane({
               {formatCompactNumber(session.totalInputTokens)} in /{" "}
               {formatCompactNumber(session.totalOutputTokens)} out
             </span>
+          </div>
+
+          <div
+            style={{
+              marginTop: 4,
+              paddingTop: 8,
+              borderTop: "1px solid var(--border-hairline)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <span style={{ color: "var(--text-muted)", display: "inline-flex", alignItems: "center", gap: 4 }}>
+                <Layers size={12} /> 所属需求
+              </span>
+              {session.workstreamId ? (
+                <button
+                  type="button"
+                  className="ui-badge ui-badge-accent"
+                  style={{ border: "none", cursor: onOpenWorkstream ? "pointer" : "default", maxWidth: 180, overflow: "hidden" }}
+                  onClick={() => onOpenWorkstream?.(session.workstreamId!)}
+                >
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {linkedWorkstream?.title ?? session.workstreamId}
+                  </span>
+                </button>
+              ) : (
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  {activeWorkstreams.length > 0 && (
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      onClick={() => setShowQuickBind((v) => !v)}
+                    >
+                      关联已有
+                    </button>
+                  )}
+                  {onPromoteToWorkstream && (
+                    <button
+                      type="button"
+                      data-testid="inspector-promote-workstream-btn"
+                      className="ui-btn ui-btn-xs"
+                      onClick={() => onPromoteToWorkstream(session)}
+                    >
+                      <Plus size={11} />
+                      <span>关联 / 升级为需求</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+            {!session.workstreamId && showQuickBind && activeWorkstreams.length > 0 && (
+              <div style={{ display: "flex", gap: 6 }}>
+                <select
+                  className="ui-select"
+                  style={{ height: 28, fontSize: 12, flex: 1 }}
+                  value={selectedWsId}
+                  onChange={(e) => setSelectedWsId(e.target.value)}
+                >
+                  <option value="">选择已有需求...</option>
+                  {activeWorkstreams.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.title}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-primary ui-btn-xs"
+                  disabled={!selectedWsId || bindingWs}
+                  onClick={() => void handleQuickBindWorkstream()}
+                >
+                  {bindingWs ? "绑定中..." : "关联"}
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}

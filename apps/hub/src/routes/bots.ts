@@ -1,5 +1,6 @@
 import type { Hono } from "hono";
 import { CoreOrchestrator, GuardrailError } from "@nous/core-engine";
+import { ApprovalRulesConfigSchema } from "@nous/protocol";
 import type { HubContext } from "../context.js";
 
 export function registerBotRoutes(app: Hono, ctx: HubContext): void {
@@ -35,6 +36,52 @@ export function registerBotRoutes(app: Hono, ctx: HubContext): void {
         return c.json({ error: err.code, message: err.message }, 400);
       }
       if (err instanceof Error && err.name === "ZodError") {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.get("/api/v1/bots/:id/approval-rules", (c) => {
+    const botRef = c.req.param("id");
+    const bot = ctx.orchestrator.getBotByNameOrId(botRef);
+    if (!bot) {
+      return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${botRef}` }, 404);
+    }
+    return c.json({
+      botId: bot.id,
+      approvalRules: bot.approvalRules ?? ApprovalRulesConfigSchema.parse({}),
+    });
+  });
+
+  app.post("/api/v1/bots/:id/approval-rules", async (c) => {
+    try {
+      const botRef = c.req.param("id");
+      const raw = (await c.req.json()) as Record<string, unknown>;
+      const rulesPayload =
+        raw && typeof raw === "object" && "approvalRules" in raw
+          ? raw.approvalRules
+          : raw;
+      const bot = ctx.orchestrator.updateBot(botRef, {
+        approvalRules:
+          rulesPayload === null
+            ? null
+            : ApprovalRulesConfigSchema.parse(rulesPayload ?? {}),
+      });
+      if (!bot) {
+        return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${botRef}` }, 404);
+      }
+      return c.json({
+        ok: true,
+        botId: bot.id,
+        approvalRules: bot.approvalRules ?? ApprovalRulesConfigSchema.parse({}),
+        bot,
+      });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        return c.json({ error: err.code, message: err.message }, 400);
+      }
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
         return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
       }
       throw err;

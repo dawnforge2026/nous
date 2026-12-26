@@ -1,13 +1,14 @@
 import { useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, ShieldAlert } from "lucide-react";
+import type { ApprovalDecision } from "../../lib/api.js";
 import type { TurnApprovalItem } from "../../lib/chat-stream.js";
 import { highlightApprovalCommandLines } from "./helpers.js";
 
 /**
- * Structured L2 Approval Card (PR-B-3 #5, P2):
- * - Clear Chinese summary + `matchedRule` badge
+ * Structured L2 Approval Card (PR-B-3 #5, P2, Wave A1):
+ * - Risk tier badge (`高危必审` vs `常规审批`), `matchedRule` badge, and scoped `grantScopeHint`
  * - Syntax-highlighted monospace command viewer (collapsible > 10 lines) highlighting `matchedSnippet` line with `▶`
- * - Zero duplicate bottom `commandPreview`
+ * - Hard L2 (`denyAllowSession`) shows only `仅本次允许` + `拒绝`; Soft L2 adds `本会话允许同类（<rule>）` + `本任务树允许`
  */
 export function StructuredApprovalCard({
   approval,
@@ -16,18 +17,21 @@ export function StructuredApprovalCard({
 }: {
   approval: TurnApprovalItem;
   isCancelled: boolean;
-  onResolve: (approvalId: string, decision: "allow_once" | "allow_session" | "reject") => void;
+  onResolve: (approvalId: string, decision: ApprovalDecision) => void;
 }) {
   const isPending = !approval.resolvedDecision && !isCancelled;
+  const isHardL2 = Boolean(approval.denyAllowSession === true || approval.riskTier === "hard_l2");
   const decisionLabel = isCancelled
     ? "已中止（失效）"
     : approval.resolvedDecision === "allow_once"
       ? "已允许（本次）"
       : approval.resolvedDecision === "allow_session"
         ? "已允许（本会话）"
-        : approval.resolvedDecision === "reject"
-          ? "已拒绝"
-          : approval.resolvedDecision;
+        : approval.resolvedDecision === "allow_tree"
+          ? "已允许（本任务树）"
+          : approval.resolvedDecision === "reject"
+            ? "已拒绝"
+            : approval.resolvedDecision;
 
   const { summaryText, commandLines, highlightedLines, matchedLineSet, firstMatchedIdx } = useMemo(() => {
     const rawCmd = (approval.commandPreview ?? approval.matchedSnippet ?? "").replace(/\r\n/g, "\n").trim();
@@ -112,18 +116,39 @@ export function StructuredApprovalCard({
         <span style={{ display: "inline-flex", alignItems: "center", gap: 7, fontWeight: 600, fontSize: 13, flexWrap: "wrap" }}>
           <ShieldAlert
             size={15}
-            color={isPending ? "var(--status-warn)" : "var(--text-muted)"}
+            color={isPending ? (isHardL2 ? "var(--status-danger)" : "var(--status-warn)") : "var(--text-muted)"}
             style={{ flexShrink: 0 }}
           />
           <span>L2 人工审批 · {approval.toolName}</span>
+          <span
+            className={`ui-badge ${isHardL2 ? "ui-badge-danger" : "ui-badge-warn"}`}
+            data-testid="approval-risk-tier"
+            title={
+              isHardL2
+                ? "高危必审（Hard L2）：不支持会话/任务树免审缓存，每次执行必须人工确认"
+                : "常规审批（Soft L2）：可按规则/分支作用域授权本会话或本任务树复用"
+            }
+          >
+            {isHardL2 ? "高危必审" : "常规审批"}
+          </span>
           {approval.matchedRule && (
-            <span className="ui-badge ui-badge-warn mono" title="命中的高危拦截规则">
+            <span className="ui-badge ui-badge-warn mono" title="命中的安全策略规则">
               {approval.matchedRule}
+            </span>
+          )}
+          {approval.grantScopeHint && (
+            <span
+              className="ui-badge mono"
+              data-testid="approval-scope-hint"
+              title="授权作用域提示"
+              style={{ fontSize: 10.5 }}
+            >
+              {approval.grantScopeHint}
             </span>
           )}
         </span>
         {isPending ? (
-          <span className="ui-badge ui-badge-warn">等待确认</span>
+          <span className={`ui-badge ${isHardL2 ? "ui-badge-danger" : "ui-badge-warn"}`}>等待确认</span>
         ) : (
           <span className="ui-badge">{decisionLabel}</span>
         )}
@@ -269,7 +294,7 @@ export function StructuredApprovalCard({
       )}
 
       {isPending && (
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <button
             type="button"
             className="ui-btn ui-btn-primary ui-btn-sm"
@@ -277,13 +302,28 @@ export function StructuredApprovalCard({
           >
             仅本次允许
           </button>
-          <button
-            type="button"
-            className="ui-btn ui-btn-sm"
-            onClick={() => onResolve(approval.approvalId, "allow_session")}
-          >
-            本会话允许
-          </button>
+          {!isHardL2 && (
+            <>
+              <button
+                type="button"
+                className="ui-btn ui-btn-sm"
+                data-testid="approval-allow-session-btn"
+                onClick={() => onResolve(approval.approvalId, "allow_session")}
+              >
+                {approval.matchedRule
+                  ? `本会话允许同类（${approval.matchedRule}）`
+                  : "本会话允许同类"}
+              </button>
+              <button
+                type="button"
+                className="ui-btn ui-btn-sm"
+                data-testid="approval-allow-tree-btn"
+                onClick={() => onResolve(approval.approvalId, "allow_tree")}
+              >
+                本任务树允许
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="ui-btn ui-btn-danger ui-btn-sm"
@@ -291,6 +331,11 @@ export function StructuredApprovalCard({
           >
             拒绝
           </button>
+          {isHardL2 && (
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              高危操作仅支持单次确认，不可跨次授权
+            </span>
+          )}
         </div>
       )}
     </div>

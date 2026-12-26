@@ -1,8 +1,8 @@
 import type { Dispatch, SetStateAction } from "react";
 import { toast } from "sonner";
 import {
-  getSessionDisplayTitle,
-  hubFetch,
+  bindSessionToWorkstream,
+  buildWorkstreamPrefillFromSession,
   type BotSummary,
   type NodeSummary,
   type ProjectSummary,
@@ -160,10 +160,18 @@ export function CockpitModals({
         bots={bots}
         initialTitle={
           promoteSessionDraft
-            ? getSessionDisplayTitle(
+            ? buildWorkstreamPrefillFromSession(
                 promoteSessionDraft,
                 botById.get(promoteSessionDraft.botId)?.name,
-              )
+              ).title
+            : ""
+        }
+        initialBriefMd={
+          promoteSessionDraft
+            ? buildWorkstreamPrefillFromSession(
+                promoteSessionDraft,
+                botById.get(promoteSessionDraft.botId)?.name,
+              ).briefMd
             : ""
         }
         initialCoordinatorBotId={promoteSessionDraft?.botId ?? ""}
@@ -171,17 +179,14 @@ export function CockpitModals({
           const promoted = promoteSessionDraft;
           setPromoteSessionDraft(null);
           if (promoted) {
-            void hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(promoted.id)}`, {
-              method: "PATCH",
-              body: JSON.stringify({ workstreamId: ws.id }),
-            })
+            void bindSessionToWorkstream(hubUrl, ws.id, promoted.id, true)
               .then(() => {
-                toast.success(`已将当前会话归入新事项「${ws.title}」`);
+                toast.success(`已将当前会话及关联工作区归入新需求「${ws.title}」`);
                 void onRefreshSessions();
                 void onRefreshWorkstreams();
               })
               .catch((err) => {
-                toast.error(err instanceof Error ? err.message : "自动绑定会话到新事项失败");
+                toast.error(err instanceof Error ? err.message : "自动绑定会话到新需求失败");
                 void onRefreshWorkstreams();
               });
             return;

@@ -1,13 +1,109 @@
-import { Archive, MessageSquare, Pencil, Pin, PinOff, Trash2 } from "lucide-react";
+import {
+  Archive,
+  Globe,
+  HelpCircle,
+  MessageSquare,
+  Pencil,
+  Pin,
+  PinOff,
+  ShieldAlert,
+  Sparkles,
+  Terminal,
+  Trash2,
+} from "lucide-react";
+import type {
+  SessionAttentionSummary,
+  WorkstreamAttentionSummary,
+} from "../../hooks/useCockpitSessions.js";
 import { getSessionDisplayTitle, type SessionSummary } from "../../lib/api.js";
 import type { MainRoute, SidebarSection } from "../../lib/app-routing.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
 import {
   formatRolloverBadge,
-  getSessionStatusMeta,
+  getSessionDerivedStateMeta,
+  resolveEffectiveDerivedState,
   type FoldedSessionChain,
 } from "../../lib/rollover-chains.js";
 import { summarizeSessionPlan } from "../SessionPlanBar.js";
+
+export type SidebarAttentionBadgeInput =
+  | SessionAttentionSummary
+  | (WorkstreamAttentionSummary & { childTotal?: number });
+
+export function formatSidebarAttentionLabel(
+  attention: SidebarAttentionBadgeInput,
+  compact = false,
+): string {
+  if (compact) return String(attention.total);
+  if (attention.childTotal && attention.childTotal === attention.total) {
+    return `子·${attention.total}`;
+  }
+  const activeKinds = [
+    attention.decisions > 0 ? `${attention.decisions} 决策` : null,
+    attention.approvals > 0 ? `${attention.approvals} 审批` : null,
+    attention.takeovers > 0 ? `${attention.takeovers} 接管` : null,
+    attention.drafts > 0 ? `${attention.drafts} 提案` : null,
+    attention.terminals > 0 ? `${attention.terminals} 终端` : null,
+  ].filter((x): x is string => Boolean(x));
+  if (activeKinds.length === 1) {
+    return activeKinds[0]!;
+  }
+  return `待处理 ${attention.total}`;
+}
+
+export function SidebarAttentionBadge({
+  attention,
+  compact = false,
+  testId = "sidebar-attention-badge",
+  derivedStateAttr,
+}: {
+  attention: SidebarAttentionBadgeInput;
+  compact?: boolean;
+  testId?: string;
+  derivedStateAttr?: string;
+}) {
+  if (!attention || attention.total <= 0) return null;
+
+  const isWarn =
+    attention.approvals > 0 || attention.takeovers > 0 || attention.terminals > 0;
+  const badgeClass = isWarn ? "ui-badge-warn" : "ui-badge-accent";
+  const label = formatSidebarAttentionLabel(attention, compact);
+  const icon =
+    attention.approvals > 0 ? (
+      <ShieldAlert size={10} style={{ flexShrink: 0 }} />
+    ) : attention.takeovers > 0 ? (
+      <Globe size={10} style={{ flexShrink: 0 }} />
+    ) : attention.terminals > 0 ? (
+      <Terminal size={10} style={{ flexShrink: 0 }} />
+    ) : attention.decisions > 0 ? (
+      <HelpCircle size={10} style={{ flexShrink: 0 }} />
+    ) : (
+      <Sparkles size={10} style={{ flexShrink: 0 }} />
+    );
+
+  return (
+    <span
+      data-testid={testId}
+      data-derived-state={derivedStateAttr}
+      data-attention-count={attention.total}
+      className={`ui-badge ${badgeClass}`}
+      style={{
+        padding: compact ? "0 4px" : "0 5px",
+        fontSize: 10,
+        lineHeight: "16px",
+        flexShrink: 0,
+        whiteSpace: "nowrap",
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 3,
+      }}
+      title={attention.breakdownText || `待你处理 (${attention.total})`}
+    >
+      {icon}
+      <span>{label}</span>
+    </span>
+  );
+}
 
 export function PlanMiniBadge({ sess }: { sess: SessionSummary }) {
   if (
@@ -46,6 +142,8 @@ export interface SidebarSessionRowProps {
   indent?: number;
   active: boolean;
   botName?: string;
+  /** Optional all-type pending attention summary (direct + delegated child rollup). */
+  attention?: SessionAttentionSummary | null;
   isRenaming: boolean;
   renameDraft: string;
   onChangeRenameDraft: (val: string) => void;
@@ -65,6 +163,7 @@ export function SidebarSessionRow({
   indent = 0,
   active,
   botName,
+  attention = null,
   isRenaming,
   renameDraft,
   onChangeRenameDraft,
@@ -79,14 +178,23 @@ export function SidebarSessionRow({
   const renameIme = useImeCompositionGuard();
   const sess = chain.latest;
   const title = getSessionDisplayTitle(sess, botName);
-  const statusMeta = getSessionStatusMeta(sess.status);
-  const showStatusDot =
-    sess.status === "running" ||
-    sess.status === "awaiting_approval" ||
-    sess.status === "checkpointing" ||
-    sess.status === "paused" ||
-    sess.status === "interrupted_unknown" ||
-    sess.status === "closed";
+  const hasLiveAttention = Boolean(attention && attention.total > 0);
+  const baseDerivedState = resolveEffectiveDerivedState(sess);
+  const derivedState =
+    hasLiveAttention && baseDerivedState !== "closed" ? "needs_you" : baseDerivedState;
+  const derivedMeta = getSessionDerivedStateMeta(derivedState);
+  const showStatusDot = derivedState !== "idle";
+  const showDerivedPill = derivedMeta.showPillInSidebar;
+  const statusTooltip =
+    hasLiveAttention && attention
+      ? `${derivedMeta.label} (${attention.breakdownText || attention.total})`
+      : derivedState === "waiting_wakeup" && sess.pendingWakeupsCount
+        ? `${derivedMeta.label} (${sess.pendingWakeupsCount})`
+        : derivedState === "waiting_delegation" && sess.activeDelegationsCount
+          ? `${derivedMeta.label} (${sess.activeDelegationsCount})`
+          : derivedState === "needs_you" && sess.pendingAttentionCount
+            ? `${derivedMeta.label} (${sess.pendingAttentionCount})`
+            : derivedMeta.label;
 
   const rolloverBadge = formatRolloverBadge(chain.rolloverCount);
 
@@ -150,31 +258,54 @@ export function SidebarSessionRow({
             }}
             title={
               chain.rolloverCount > 0
-                ? `${title} · ${statusMeta.label} · Gen#${chain.generationIndex} (${rolloverBadge})`
-                : `${title} · ${statusMeta.label}`
+                ? `${title} · ${statusTooltip} · Gen#${chain.generationIndex} (${rolloverBadge})`
+                : `${title} · ${statusTooltip}`
             }
           >
             {sess.pinned ? (
               <Pin size={11} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
             ) : showStatusDot ? (
               <span
-                className={`status-dot ${statusMeta.dotClass}`}
+                className={`status-dot ${derivedMeta.dotClass}`}
                 style={{ flexShrink: 0 }}
-                title={statusMeta.label}
+                title={statusTooltip}
               />
             ) : (
               <MessageSquare size={11} style={{ flexShrink: 0, opacity: 0.7 }} />
             )}
-            {sess.pinned && showStatusDot && sess.status !== "closed" && (
+            {sess.pinned && showStatusDot && derivedState !== "closed" && (
               <span
-                className={`status-dot ${statusMeta.dotClass}`}
+                className={`status-dot ${derivedMeta.dotClass}`}
                 style={{ flexShrink: 0 }}
-                title={statusMeta.label}
+                title={statusTooltip}
               />
             )}
             <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }}>
               {title}
             </span>
+            {hasLiveAttention && attention ? (
+              <SidebarAttentionBadge
+                attention={attention}
+                testId="sidebar-attention-badge"
+                derivedStateAttr={derivedState}
+              />
+            ) : showDerivedPill ? (
+              <span
+                data-testid="sidebar-derived-state-pill"
+                data-derived-state={derivedState}
+                className={`ui-badge ${derivedMeta.badgeClass}`}
+                style={{
+                  padding: "0 5px",
+                  fontSize: 10,
+                  lineHeight: "16px",
+                  flexShrink: 0,
+                  whiteSpace: "nowrap",
+                }}
+                title={statusTooltip}
+              >
+                {derivedMeta.shortLabel}
+              </span>
+            ) : null}
             <PlanMiniBadge sess={sess} />
             {chain.rolloverCount > 0 && (
               <span

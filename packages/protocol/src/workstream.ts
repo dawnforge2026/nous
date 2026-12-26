@@ -170,6 +170,7 @@ export const WorkstreamArchiveInputSchema = z.object({
     .optional(),
   closeSessions: z.boolean().default(true),
   cancelRunningSessions: z.boolean().default(false),
+  cancelPendingWakeups: z.boolean().default(false),
   removeWorktreeIds: z.array(z.string().min(1)).optional(),
   forceWorktreeIds: z.array(z.string().min(1)).optional(),
 });
@@ -180,6 +181,9 @@ export const WorkstreamArchivePreviewSchema = z.object({
   activeSessionCount: z.number().int().nonnegative(),
   runningSessionCount: z.number().int().nonnegative(),
   totalSessionCount: z.number().int().nonnegative(),
+  pendingWakeupsCount: z.number().int().nonnegative().default(0),
+  pendingDecisionsCount: z.number().int().nonnegative().default(0),
+  activeDelegationsCount: z.number().int().nonnegative().default(0),
   worktrees: z.array(WorkstreamWorktreeHealthSchema),
   suggestedClosureSummary: z.string(),
 });

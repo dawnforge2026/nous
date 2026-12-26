@@ -12,9 +12,12 @@ import {
   WorktreeRemoveParamsSchema,
   type RepoListFilesResult,
   type RepoReadFileResult,
+  type SessionWorkspaceEntry,
+  type SessionWorkspaceLiveGit,
   type TerminalAttentionRecord,
   type TerminalAttentionStatus,
   type WorktreeLiveDiffResult,
+  type WorktreeStatus,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
 import {
@@ -26,7 +29,178 @@ import {
   normalizeRemotePath,
 } from "../utils/path-git.js";
 
+function extractRemoteBasename(rawPath: string): string {
+  const clean = rawPath.trim().replace(/[\\/]+$/, "");
+  if (!clean) return rawPath;
+  const sepIdx = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
+  return sepIdx >= 0 ? clean.slice(sepIdx + 1) || clean : clean;
+}
+
+function dedupRefs(refs: Array<string | null | undefined>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const r of refs) {
+    const clean = typeof r === "string" ? r.trim() : "";
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+const MAX_LIVE_WORKSPACE_PROBES = 20;
+
 export function registerWorktreesGitPtyRoutes(app: Hono, ctx: HubContext): void {
+  // ---------- Dynamic Session Workspaces / Multi-Repo Aggregation ----------
+
+  app.get("/api/v1/sessions/:id/workspaces", async (c) => {
+    const sessionId = c.req.param("id");
+    const sess = ctx.orchestrator.getSession(sessionId);
+    if (!sess) {
+      return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+    }
+
+    const includeRelated =
+      c.req.query("includeRelated") === "true" || c.req.query("includeRelated") === "1";
+    const includeLive =
+      c.req.query("live") !== "false" && c.req.query("live") !== "0";
+
+    const candidates = ctx.orchestrator.collectRelatedSessionWorktrees(sessionId, {
+      includeRelated,
+    });
+    const nodesById = new Map(ctx.orchestrator.listNodes().map((n) => [n.id, n]));
+    const botsById = new Map(ctx.orchestrator.listBots().map((b) => [b.id, b]));
+
+    const workspaces: SessionWorkspaceEntry[] = await Promise.all(
+      candidates.map(async (cand, idx): Promise<SessionWorkspaceEntry> => {
+        const rec = cand.record;
+        const node = nodesById.get(rec.nodeId) ?? null;
+        const nodeOnline = Boolean(node && ctx.nodeBridge.isNodeConnected(node.id));
+        const ownerBot = cand.ownerSession ? botsById.get(cand.ownerSession.botId) ?? null : null;
+        const effectiveBaseRef =
+          cand.resolvedBaseRef ?? cand.projectRecord?.defaultBranch ?? null;
+
+        let liveStatus: WorktreeStatus | null = null;
+        if (
+          includeLive &&
+          idx < MAX_LIVE_WORKSPACE_PROBES &&
+          node &&
+          nodeOnline &&
+          isPathPlatformCompatible(node.platform, rec.worktreePath) &&
+          (node.allowedRoots.length === 0 ||
+            isUnderRemoteRoot(node.platform, rec.worktreePath, node.allowedRoots))
+        ) {
+          liveStatus = await ctx.nodeBridge
+            .callNodeRpc<WorktreeStatus>(
+              node.id,
+              "worktree.status",
+              {
+                worktreePath: rec.worktreePath,
+                ...(rec.repoPath ? { repoPath: rec.repoPath } : {}),
+                ...(effectiveBaseRef ? { baseRef: effectiveBaseRef } : {}),
+                includeRefs: true,
+              },
+              { priority: "normal", timeoutMs: 8_000 },
+            )
+            .catch(() => null);
+        }
+
+        const effectiveRepoPath = liveStatus?.repoPath?.trim() || rec.repoPath;
+        const repoName =
+          cand.projectRecord?.name || extractRemoteBasename(effectiveRepoPath || rec.worktreePath);
+        const exists = liveStatus ? liveStatus.exists !== false : true;
+        const currentBranch = liveStatus
+          ? exists
+            ? liveStatus.branch || null
+            : null
+          : rec.branchName;
+        const dirtyCount = liveStatus
+          ? Array.isArray(liveStatus.files)
+            ? liveStatus.files.length
+            : (liveStatus.stagedCount ?? 0) +
+              (liveStatus.unstagedCount ?? 0) +
+              (liveStatus.untrackedCount ?? 0)
+          : 0;
+        const ahead = liveStatus
+          ? liveStatus.upstream
+            ? liveStatus.ahead
+            : (liveStatus.aheadOfBase ?? liveStatus.ahead ?? 0)
+          : 0;
+        const behind = liveStatus
+          ? liveStatus.upstream
+            ? liveStatus.behind
+            : (liveStatus.behindOfBase ?? liveStatus.behind ?? 0)
+          : 0;
+        const availableBaseRefs = dedupRefs([
+          effectiveBaseRef,
+          "HEAD",
+          cand.projectRecord?.defaultBranch,
+          liveStatus?.upstream,
+          ...(liveStatus?.availableBaseRefs ?? []),
+        ]);
+
+        const liveGit: SessionWorkspaceLiveGit | null = liveStatus
+          ? {
+              exists,
+              currentBranch,
+              headOid: liveStatus.headOid ?? null,
+              upstream: liveStatus.upstream ?? null,
+              ahead,
+              behind,
+              aheadOfBase: liveStatus.aheadOfBase ?? null,
+              behindOfBase: liveStatus.behindOfBase ?? null,
+              mergedIntoBase: liveStatus.mergedIntoBase ?? null,
+              baseRef: effectiveBaseRef ?? "HEAD",
+              dirtyCount,
+              stagedCount: liveStatus.stagedCount ?? 0,
+              unstagedCount: liveStatus.unstagedCount ?? 0,
+              untrackedCount: liveStatus.untrackedCount ?? 0,
+              clean: liveStatus.clean,
+              availableBaseRefs,
+            }
+          : null;
+
+        return {
+          sessionId: rec.sessionId,
+          sessionTitle: cand.ownerSession?.title ?? null,
+          botId: cand.ownerSession?.botId ?? null,
+          botName: ownerBot?.name ?? cand.ownerSession?.botId ?? null,
+          origin: cand.origin,
+          nodeId: rec.nodeId,
+          nodeName: node?.name ?? rec.nodeId,
+          nodeOnline,
+          repoPath: effectiveRepoPath,
+          repoName,
+          worktreePath: rec.worktreePath,
+          projectId: rec.projectId,
+          projectName: cand.projectRecord?.name ?? null,
+          worktreeId: rec.worktreeId,
+          branchName: rec.branchName,
+          baseRef: effectiveBaseRef ?? "HEAD",
+          isPrimary: cand.origin === "session" && rec.isPrimary,
+          source: rec.source,
+          firstSeenAt: rec.firstSeenAt,
+          lastSeenAt: rec.lastSeenAt,
+          currentBranch,
+          ahead,
+          behind,
+          aheadOfBase: liveStatus?.aheadOfBase ?? null,
+          behindOfBase: liveStatus?.behindOfBase ?? null,
+          dirtyCount,
+          availableBaseRefs,
+          liveGit,
+        };
+      }),
+    );
+
+    return c.json({
+      sessionId,
+      primaryWorktreePath: sess.worktreePath,
+      workspaces,
+      generatedAt: Date.now(),
+    });
+  });
+
   // ---------- Managed Git Worktrees & Repo Discovery (Node RPC Bridge) ----------
 
   app.post("/api/v1/nodes/:nodeId/worktrees", async (c) => {

@@ -461,6 +461,22 @@ export class DelegationService implements DelegationServiceFacade {
     const useSandbox =
       typeof task.useSandbox === "boolean" ? task.useSandbox : this.ctx.defaultUseSandbox;
 
+    // Strictly intersection-checked Soft L2 grant inheritance (never self-mints unapproved or Hard L2 grants)
+    let inheritedSoftGrants: string[] | undefined;
+    if (Array.isArray(task.inheritedSoftGrants) && task.inheritedSoftGrants.length > 0) {
+      const copied = this.ctx.orchestrator.copyInheritedSoftGrants({
+        fromSessionId: callerSess.id,
+        toSessionId: childSess.id,
+        requestedRules: task.inheritedSoftGrants,
+        grantedBy: `delegate:${callerSess.id}`,
+      });
+      if (copied.length > 0) {
+        inheritedSoftGrants = copied.map((g) =>
+          g.targetScope === "*" ? g.matchedRule : `${g.matchedRule}:${g.targetScope}`,
+        );
+      }
+    }
+
     return {
       targetBot,
       childSess,
@@ -468,6 +484,7 @@ export class DelegationService implements DelegationServiceFacade {
       cwd,
       useSandbox,
       createdNewSession,
+      ...(inheritedSoftGrants ? { inheritedSoftGrants } : {}),
       ...(createdNewWorktree ? { createdNewWorktree } : {}),
     };
   }

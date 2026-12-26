@@ -120,6 +120,43 @@ export const MCP_TOOL_GROUP_PRESETS: Record<
   readonly: { label: "Read-only", groups: ["core"] },
 };
 
+export type ApprovalDecision = "allow_once" | "allow_session" | "allow_tree" | "reject";
+export type ApprovalRiskTier = "hard_l2" | "soft_l2";
+export type ApprovalRuleOverrideMode =
+  | "allow_l1"
+  | "ask_once"
+  | "ask_session"
+  | "ask_tree"
+  | "hard_l2";
+export type ApprovalGrantScopeKind = "lane" | "tree" | "bot";
+
+export const DEFAULT_PROTECTED_BRANCH_PATTERNS: readonly string[] = [
+  "main",
+  "master",
+  "dev",
+  "develop",
+  "release/*",
+  "online*",
+];
+
+export interface ApprovalRulesConfig {
+  safeCleanRoots: string[];
+  protectedBranchPatterns: string[];
+  ruleOverrides: Record<string, ApprovalRuleOverrideMode>;
+}
+
+export interface ApprovalGrantRecord {
+  id: string;
+  scopeKind: ApprovalGrantScopeKind;
+  scopeId: string;
+  botId?: string | null;
+  matchedRule: string;
+  targetScope: string;
+  grantedBy: string;
+  createdAt: number;
+  expiresAt?: number | null;
+}
+
 export interface BotSummary {
   id: string;
   name: string;
@@ -132,6 +169,7 @@ export interface BotSummary {
   defaultEffort: string;
   permissionPolicy: string;
   acpPermissionPolicy?: "auto_l1" | "strict_ask" | "bypass";
+  approvalRules?: ApprovalRulesConfig;
   maxDelegationDepth?: number;
   tokenBudgetPerRoot?: number;
   homeDir: string;
@@ -165,6 +203,29 @@ export interface SessionPlanSnapshot {
   source?: SessionPlanSource;
   turnIndex: number;
   updatedAt: number;
+  priorCompletedCount?: number;
+  priorCompletedSummaries?: string[];
+}
+
+export type SessionDerivedState =
+  | "running"
+  | "needs_you"
+  | "waiting_wakeup"
+  | "waiting_delegation"
+  | "idle"
+  | "error"
+  | "closed";
+
+export interface SessionArchivePreview {
+  sessionId: string;
+  chainSessionIds: string[];
+  running: boolean;
+  pendingWakeupsCount: number;
+  pendingDecisionsCount: number;
+  pendingApprovalsCount: number;
+  pendingTakeoversCount: number;
+  activeDelegationsCount: number;
+  hasRisks: boolean;
 }
 
 export type SessionEdgeKind = "root" | "delegation" | "rollover" | "fork";
@@ -251,11 +312,17 @@ export interface SessionSummary {
   effectiveToolGroups?: McpToolGroup[] | null;
   generation: number;
   status: string;
+  derivedState?: SessionDerivedState;
+  pendingWakeupsCount?: number;
+  nextWakeupAt?: number | null;
+  activeDelegationsCount?: number;
+  pendingAttentionCount?: number;
   turnCount: number;
   stepCount?: number;
   totalInputTokens: number;
   totalCachedTokens: number;
   totalOutputTokens: number;
+  activeTurnStartedAt?: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -378,6 +445,9 @@ export interface WorkstreamArchivePreview {
   activeSessionCount: number;
   runningSessionCount: number;
   totalSessionCount: number;
+  pendingWakeupsCount?: number;
+  pendingDecisionsCount?: number;
+  activeDelegationsCount?: number;
   worktrees: WorkstreamWorktreeHealth[];
   suggestedClosureSummary: string;
 }
@@ -385,6 +455,7 @@ export interface WorkstreamArchivePreview {
 export interface WorkstreamArchiveResult {
   workstream: WorkstreamRecord;
   archivedSessionIds: string[];
+  cancelledWakeupsCount?: number;
   removedWorktreeIds: string[];
   failedWorktrees: Array<{ worktreeId: string; worktreePath?: string; error: string }>;
 }
@@ -442,9 +513,70 @@ export interface WorktreeLiveDiffResponse {
   baseRef?: string;
   mergeBaseOid?: string;
   truncated?: boolean;
+  worktreePath?: string;
+  nodeId?: string;
 }
 
 export type WorktreeLiveDiffResult = WorktreeLiveDiffResponse;
+
+export type SessionWorkspaceOrigin = "session" | "child" | "workstream";
+
+export interface SessionWorkspaceLiveGit {
+  exists: boolean;
+  currentBranch: string | null;
+  headOid?: string | null;
+  upstream?: string | null;
+  ahead: number;
+  behind: number;
+  aheadOfBase?: number | null;
+  behindOfBase?: number | null;
+  mergedIntoBase?: boolean | null;
+  baseRef: string | null;
+  dirtyCount: number;
+  stagedCount: number;
+  unstagedCount: number;
+  untrackedCount: number;
+  clean: boolean;
+  availableBaseRefs: string[];
+}
+
+export interface SessionWorkspaceSummary {
+  sessionId: string;
+  sessionTitle?: string | null;
+  botId?: string | null;
+  botName?: string | null;
+  origin: SessionWorkspaceOrigin;
+  nodeId: string;
+  nodeName?: string | null;
+  nodeOnline?: boolean;
+  repoPath: string;
+  repoName: string;
+  worktreePath: string;
+  projectId: string | null;
+  projectName?: string | null;
+  worktreeId: string | null;
+  branchName: string | null;
+  baseRef: string | null;
+  isPrimary: boolean;
+  source: string;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  currentBranch: string | null;
+  ahead: number;
+  behind: number;
+  aheadOfBase?: number | null;
+  behindOfBase?: number | null;
+  dirtyCount: number;
+  availableBaseRefs: string[];
+  liveGit?: SessionWorkspaceLiveGit | null;
+}
+
+export interface SessionWorkspacesResponse {
+  sessionId: string;
+  primaryWorktreePath: string | null;
+  workspaces: SessionWorkspaceSummary[];
+  generatedAt: number;
+}
 
 export interface RepoFileEntry {
   name: string;
@@ -575,8 +707,11 @@ export interface DurableEventRecord {
 }
 
 export interface SessionEventsResponse {
+  session?: SessionSummary | null;
   events: DurableEventRecord[];
   hasMore?: boolean;
+  liveThinking?: string;
+  activeTurnStartedAt?: number | null;
 }
 
 export interface SkillDraftRecord {
@@ -606,6 +741,9 @@ export interface PendingApprovalRecord {
   commandPreview?: string;
   matchedRule?: string;
   matchedSnippet?: string;
+  denyAllowSession?: boolean;
+  riskTier?: ApprovalRiskTier;
+  grantScopeHint?: string;
   level: string;
   source?: string;
   rawInput?: unknown;
@@ -1121,6 +1259,76 @@ export interface TaskTraceSummary {
   tokens: TokenQuadrant;
 }
 
+export type ExternalDelegationStatus =
+  | "pending"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type ExternalDelegationWakePolicy = "immediate" | "wait_all";
+
+export interface ExternalDelegationRecord {
+  id: string;
+  parentSessionId: string;
+  rootSessionId: string;
+  workstreamId?: string | null;
+  batchKey?: string | null;
+  wakePolicy?: ExternalDelegationWakePolicy;
+  targetHubLabel: string;
+  targetProfile?: string | null;
+  targetBotName: string;
+  remoteSessionId: string;
+  remoteHubUrl?: string | null;
+  title: string;
+  branchName?: string | null;
+  status: ExternalDelegationStatus;
+  stepCount: number;
+  summary?: string | null;
+  prUrl?: string | null;
+  wakeParentOnComplete: boolean;
+  wakeDispatchedAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number | null;
+}
+
+export interface ExternalDelegationCreateInput {
+  workstreamId?: string | null;
+  batchKey?: string | null;
+  wakePolicy?: ExternalDelegationWakePolicy;
+  targetHubLabel: string;
+  targetProfile?: string | null;
+  targetBotName: string;
+  remoteSessionId: string;
+  remoteHubUrl?: string | null;
+  title: string;
+  branchName?: string | null;
+  status?: ExternalDelegationStatus;
+  stepCount?: number;
+  summary?: string | null;
+  prUrl?: string | null;
+  wakeParentOnComplete?: boolean;
+}
+
+export interface ExternalDelegationUpdateInput {
+  title?: string;
+  status?: ExternalDelegationStatus;
+  stepCount?: number;
+  summary?: string | null;
+  branchName?: string | null;
+  prUrl?: string | null;
+  remoteHubUrl?: string | null;
+  wakeParentOnComplete?: boolean;
+}
+
+export interface ExternalDelegationCreateResponse {
+  delegation: ExternalDelegationRecord;
+  externalDelegationId: string;
+  callbackUrl: string;
+  callbackToken: string;
+}
+
 export interface TaskTraceResponse {
   rootSessionId: string;
   workstreamId?: string;
@@ -1130,6 +1338,7 @@ export interface TaskTraceResponse {
   bots: TaskTraceBot[];
   edges: TaskTraceEdge[];
   anomalies: TaskTraceAnomaly[];
+  externalDelegations?: ExternalDelegationRecord[];
 }
 
 export interface RolloverChainGeneration {
@@ -2139,6 +2348,142 @@ export async function fetchRepoFile(
   );
 }
 
+// ============================================================================
+// Wave B1: Universal Node-Wide / Session-Scoped File Preview & External Open
+// ============================================================================
+
+export type FilePreviewKind = "markdown" | "text" | "image" | "pdf" | "binary";
+
+export interface FilePreviewResponse {
+  nodeId?: string;
+  path: string;
+  name: string;
+  ext: string;
+  kind: FilePreviewKind;
+  mimeType: string;
+  language?: string;
+  size: number;
+  mtimeMs?: number;
+  truncated: boolean;
+  tooLarge: boolean;
+  maxBytes: number;
+  lineCount?: number;
+  content?: string;
+  rawUrl?: string;
+}
+
+export interface FileOpenExternalResult {
+  ok: boolean;
+  opened: boolean;
+  path: string;
+  app: "vscode" | "default";
+  command?: string;
+  reason?: string;
+  message?: string;
+}
+
+export interface FilePreviewTarget {
+  nodeId?: string | null;
+  sessionId?: string | null;
+}
+
+function buildFilePreviewEndpointPath(
+  target: FilePreviewTarget,
+  action: "preview" | "raw" | "open",
+): string {
+  if (target.sessionId?.trim()) {
+    return `/api/v1/sessions/${encodeURIComponent(target.sessionId.trim())}/files/${action}`;
+  }
+  if (target.nodeId?.trim()) {
+    return `/api/v1/nodes/${encodeURIComponent(target.nodeId.trim())}/files/${action}`;
+  }
+  throw new HubApiError(400, "缺少目标节点或会话 ID，无法预览文件", "MISSING_TARGET");
+}
+
+export async function fetchFilePreview(
+  hubUrl: string,
+  target: FilePreviewTarget,
+  path: string,
+  opts?: { cwd?: string | null; signal?: AbortSignal },
+): Promise<FilePreviewResponse> {
+  const qs = new URLSearchParams();
+  qs.set("path", path);
+  if (opts?.cwd?.trim()) {
+    qs.set("cwd", opts.cwd.trim());
+  }
+  const endpoint = buildFilePreviewEndpointPath(target, "preview");
+  return await hubFetch<FilePreviewResponse>(
+    hubUrl,
+    `${endpoint}?${qs.toString()}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function fetchFilePreviewRawBlob(
+  hubUrl: string,
+  target: FilePreviewTarget,
+  path: string,
+  opts?: { cwd?: string | null; download?: boolean; signal?: AbortSignal },
+): Promise<{ blob: Blob; contentType: string }> {
+  const qs = new URLSearchParams();
+  qs.set("path", path);
+  if (opts?.cwd?.trim()) {
+    qs.set("cwd", opts.cwd.trim());
+  }
+  if (opts?.download) {
+    qs.set("download", "1");
+  }
+  const endpoint = buildFilePreviewEndpointPath(target, "raw");
+  const token = getHubApiToken();
+  const res = await fetch(`${hubUrl.replace(/\/$/, "")}${endpoint}?${qs.toString()}`, {
+    method: "GET",
+    credentials: "include",
+    signal: opts?.signal,
+    headers: {
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    },
+  });
+  if (!res.ok) {
+    let errMsg = `读取文件失败 (HTTP ${res.status})`;
+    let errCode: string | undefined;
+    try {
+      const payload = (await res.json()) as { error?: string; message?: string };
+      if (payload.message) errMsg = payload.message;
+      if (payload.error) errCode = payload.error;
+    } catch {
+      // ignore non-json error body
+    }
+    throw new HubApiError(res.status, errMsg, errCode);
+  }
+  const blob = await res.blob();
+  const contentType = res.headers.get("content-type") ?? blob.type ?? "application/octet-stream";
+  return { blob, contentType };
+}
+
+export async function openFileInExternalApp(
+  hubUrl: string,
+  target: FilePreviewTarget,
+  body: {
+    path: string;
+    cwd?: string | null;
+    app: "vscode" | "default";
+    line?: number;
+    column?: number;
+  },
+): Promise<FileOpenExternalResult> {
+  const endpoint = buildFilePreviewEndpointPath(target, "open");
+  return await hubFetch<FileOpenExternalResult>(hubUrl, endpoint, {
+    method: "POST",
+    body: JSON.stringify({
+      path: body.path,
+      ...(body.cwd?.trim() ? { cwd: body.cwd.trim() } : {}),
+      app: body.app,
+      ...(body.line !== undefined ? { line: body.line } : {}),
+      ...(body.column !== undefined ? { column: body.column } : {}),
+    }),
+  });
+}
+
 export async function deleteNode(
   hubUrl: string,
   nodeId: string,
@@ -2320,6 +2665,49 @@ export async function fetchSessionRolloverChain(
     `/api/v1/sessions/${encodeURIComponent(sessionId)}/rollover-chain`,
     opts?.signal ? { signal: opts.signal } : undefined,
   );
+}
+
+export async function fetchSessionExternalDelegations(
+  hubUrl: string,
+  sessionId: string,
+  opts?: { scope?: "session" | "root"; signal?: AbortSignal },
+): Promise<{ externalDelegations: ExternalDelegationRecord[] }> {
+  const qs = opts?.scope ? `?scope=${encodeURIComponent(opts.scope)}` : "";
+  return await hubFetch<{ externalDelegations: ExternalDelegationRecord[] }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/external-delegations${qs}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function createSessionExternalDelegation(
+  hubUrl: string,
+  sessionId: string,
+  input: ExternalDelegationCreateInput,
+): Promise<ExternalDelegationCreateResponse> {
+  return await hubFetch<ExternalDelegationCreateResponse>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/external-delegations`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+export async function updateExternalDelegation(
+  hubUrl: string,
+  id: string,
+  patch: ExternalDelegationUpdateInput,
+): Promise<{ delegation: ExternalDelegationRecord; wokeParent?: boolean; wokeSessionId?: string }> {
+  return await hubFetch<{
+    delegation: ExternalDelegationRecord;
+    wokeParent?: boolean;
+    wokeSessionId?: string;
+  }>(hubUrl, `/api/v1/external-delegations/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
 }
 
 export async function fetchObservatory(
@@ -3244,6 +3632,166 @@ export async function revokeRelayPeer(
       method: "POST",
     },
   );
+}
+
+// ---------- Wave A1: Approval Engine Grants & Fine-Grained Rules ----------
+
+export async function fetchApprovalGrants(
+  hubUrl: string,
+  filter?: {
+    sessionId?: string;
+    botId?: string;
+    scopeKind?: ApprovalGrantScopeKind;
+    scopeId?: string;
+    includeExpired?: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<{ grants: ApprovalGrantRecord[] }> {
+  const qs = new URLSearchParams();
+  if (filter?.sessionId) qs.set("sessionId", filter.sessionId);
+  if (filter?.botId) qs.set("botId", filter.botId);
+  if (filter?.scopeKind) qs.set("scopeKind", filter.scopeKind);
+  if (filter?.scopeId) qs.set("scopeId", filter.scopeId);
+  if (filter?.includeExpired) qs.set("includeExpired", "true");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<{ grants: ApprovalGrantRecord[] }>(
+    hubUrl,
+    `/api/v1/approval-grants${suffix}`,
+    filter?.signal ? { signal: filter.signal } : undefined,
+  );
+}
+
+export async function revokeApprovalGrant(
+  hubUrl: string,
+  grantId: string,
+): Promise<{ ok: boolean; id: string; revoked: boolean }> {
+  return await hubFetch<{ ok: boolean; id: string; revoked: boolean }>(
+    hubUrl,
+    `/api/v1/approval-grants/${encodeURIComponent(grantId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export async function updateBotApprovalRules(
+  hubUrl: string,
+  botId: string,
+  approvalRules: ApprovalRulesConfig | null,
+): Promise<{ ok: boolean; botId: string; approvalRules: ApprovalRulesConfig; bot: BotSummary }> {
+  return await hubFetch<{
+    ok: boolean;
+    botId: string;
+    approvalRules: ApprovalRulesConfig;
+    bot: BotSummary;
+  }>(hubUrl, `/api/v1/bots/${encodeURIComponent(botId)}/approval-rules`, {
+    method: "POST",
+    body: JSON.stringify({ approvalRules }),
+  });
+}
+
+// ---------- Wave A3: Session Archive Preview, Auto-Title, Scoped Wakeups & Workstream Upgrade ----------
+
+export async function fetchSessionArchivePreview(
+  hubUrl: string,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<SessionArchivePreview> {
+  return await hubFetch<SessionArchivePreview>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/archive-preview`,
+    signal ? { signal } : undefined,
+  );
+}
+
+export async function refreshSessionTitleFromGoal(
+  hubUrl: string,
+  sessionId: string,
+): Promise<{ ok: boolean; updated: boolean; title: string | null; session: SessionSummary }> {
+  return await hubFetch<{ ok: boolean; updated: boolean; title: string | null; session: SessionSummary }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/refresh-title`,
+    {
+      method: "POST",
+    },
+  );
+}
+
+export async function fetchSessionWakeups(
+  hubUrl: string,
+  sessionId: string,
+  opts?: { includeRolloverChain?: boolean; includeCompleted?: boolean; signal?: AbortSignal },
+): Promise<{ jobs: CronJobRecord[] }> {
+  const qs = new URLSearchParams();
+  qs.set("sessionId", sessionId);
+  if (opts?.includeRolloverChain !== false) qs.set("includeRolloverChain", "true");
+  if (opts?.includeCompleted) qs.set("includeCompleted", "true");
+  return await hubFetch<{ jobs: CronJobRecord[] }>(
+    hubUrl,
+    `/api/v1/cron?${qs.toString()}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function triggerCronJobNow(
+  hubUrl: string,
+  cronJobId: string,
+): Promise<{ ok: boolean; job?: CronJobRecord | null; deleted?: boolean; sessionId?: string; runId?: string }> {
+  return await hubFetch<{
+    ok: boolean;
+    job?: CronJobRecord | null;
+    deleted?: boolean;
+    sessionId?: string;
+    runId?: string;
+  }>(hubUrl, `/api/v1/cron/${encodeURIComponent(cronJobId)}/run`, {
+    method: "POST",
+  });
+}
+
+export async function deleteCronJob(
+  hubUrl: string,
+  cronJobId: string,
+): Promise<{ deleted: boolean }> {
+  return await hubFetch<{ deleted: boolean }>(
+    hubUrl,
+    `/api/v1/cron/${encodeURIComponent(cronJobId)}`,
+    { method: "DELETE" },
+  );
+}
+
+/**
+ * Builds pre-filled Workstream creation fields from an existing session (title, summary/plan/brief,
+ * and associated worktree/branch metadata) for 1-click Session -> Workstream promotion.
+ */
+export function buildWorkstreamPrefillFromSession(
+  session: SessionSummary & { continuityBrief?: string | null },
+  botName?: string,
+): { title: string; briefMd: string; coordinatorBotId: string } {
+  const title = getSessionDisplayTitle(session, botName);
+  const sections: string[] = [];
+
+  if (session.continuityBrief?.trim()) {
+    sections.push(session.continuityBrief.trim().slice(0, 2400));
+  } else if (session.latestPlan && session.latestPlan.entries.length > 0) {
+    const planLines = session.latestPlan.entries.slice(0, 12).map((e) => {
+      const box = e.status === "completed" ? "[x]" : e.status === "in_progress" ? "[-]" : "[ ]";
+      return `- ${box} ${e.content}`;
+    });
+    sections.push(`## 当前目标与步骤\n${planLines.join("\n")}`);
+  } else if (session.firstUserPreview?.trim()) {
+    sections.push(`## 初始背景\n${session.firstUserPreview.trim()}`);
+  }
+
+  const metaLines: string[] = [];
+  if (session.branchName) metaLines.push(`- 关联分支：\`${session.branchName}\``);
+  if (session.worktreePath) metaLines.push(`- 关联 Worktree：\`${session.worktreePath}\``);
+  if (metaLines.length > 0) {
+    sections.push(`## 代码工作区\n${metaLines.join("\n")}`);
+  }
+
+  return {
+    title,
+    briefMd: sections.join("\n\n").slice(0, WORKSTREAM_BRIEF_MAX_BYTES),
+    coordinatorBotId: session.botId,
+  };
 }
 
 

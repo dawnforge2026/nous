@@ -8,6 +8,92 @@ import {
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
 
+const RAW_INTERNAL_ID_RE =
+  /\b(?:(?:sess|dec|wkp|cron|ws|job|run|eff|evt|batch|btk|appr|wt)_[a-f0-9_-]{6,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{40})\b/gi;
+const PROSE_NUMBERED_OPTIONS_RE =
+  /(?:^|[\n\r]|\s)(?:1[.)、]|（1）|\(1\))\s+\S+[\s\S]{1,400}(?:[\n\r]|\s)(?:2[.)、]|（2）|\(2\))\s+\S+/u;
+
+export interface DecisionQualityLintResult {
+  hardErrors: string[];
+  warnings: string[];
+}
+
+/**
+ * Evaluates user-facing quality of a `nous_ask_decision` payload:
+ * - Hard-rejects prose-only choices with empty/insufficient `options` when `allowCustomText: false`
+ *   (or numbered choices embedded in prose while passing 0 structured options).
+ * - Returns non-breaking warnings for verbose questions, leaked internal IDs/UUIDs/40-char git SHAs,
+ *   or redundant numbered choices in prose.
+ */
+export function lintDecisionCardQuality(rawArgs: Record<string, unknown>): DecisionQualityLintResult {
+  const hardErrors: string[] = [];
+  const warnings: string[] = [];
+
+  const title = typeof rawArgs.title === "string" ? rawArgs.title.trim() : "";
+  const question = typeof rawArgs.question === "string" ? rawArgs.question.trim() : "";
+  const contextMd = typeof rawArgs.contextMd === "string" ? rawArgs.contextMd.trim() : "";
+  const rawOptions = Array.isArray(rawArgs.options) ? rawArgs.options : [];
+  const allowCustomText = rawArgs.allowCustomText !== false;
+
+  const hasNumberedOptionsInQuestion = PROSE_NUMBERED_OPTIONS_RE.test(question);
+  const hasNumberedOptionsInContext = PROSE_NUMBERED_OPTIONS_RE.test(contextMd);
+
+  if (rawOptions.length === 0) {
+    if (!allowCustomText) {
+      hardErrors.push(
+        "options cannot be empty when allowCustomText is false; provide 2..8 structured options",
+      );
+    }
+    if (hasNumberedOptionsInQuestion || hasNumberedOptionsInContext) {
+      const msg =
+        "Detected numbered options (1. ... 2. ...) in prose while passing 0 structured options; move choices into the structured `options` array";
+      hardErrors.push(msg);
+      warnings.push(msg);
+    }
+  } else if (rawOptions.length < 2 && !allowCustomText) {
+    hardErrors.push(
+      "options must contain at least 2 structured choices when allowCustomText is false",
+    );
+  } else if (hasNumberedOptionsInQuestion) {
+    warnings.push(
+      "Avoid duplicating numbered choices (1. ... 2. ...) inside `question` prose when structured `options` are already provided.",
+    );
+  }
+
+  if (question.length > 500) {
+    warnings.push(
+      `question is ${question.length} characters (> 500); keep the decision question concise and move background details into contextMd.`,
+    );
+  } else if (question.length > 220) {
+    warnings.push(
+      `question is ${question.length} characters; keep user-facing decision questions concise (<= 220 chars) and put detailed context in contextMd.`,
+    );
+  }
+
+  const leakedIds = new Set<string>();
+  const scanForIds = (text: string) => {
+    if (!text) return;
+    for (const match of text.matchAll(RAW_INTERNAL_ID_RE)) {
+      if (match[0]) leakedIds.add(match[0]);
+    }
+  };
+  scanForIds(title);
+  scanForIds(question);
+  for (const opt of rawOptions) {
+    if (opt && typeof opt === "object" && typeof (opt as { label?: unknown }).label === "string") {
+      scanForIds((opt as { label: string }).label);
+    }
+  }
+  if (leakedIds.size > 0) {
+    const sample = [...leakedIds].slice(0, 3).join(", ");
+    warnings.push(
+      `Avoid exposing raw internal IDs, UUIDs, or 40-char hashes in user-facing title/question/options (found: ${sample}). Use human-readable labels instead.`,
+    );
+  }
+
+  return { hardErrors, warnings };
+}
+
 /**
  * Registers the 5 `channel` (1) + `scheduling` (3) + `decisions` (1) MCP tools:
  * - `nous_channel_send`
@@ -56,7 +142,14 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
     (args) => ({
       summary: `${args.isExternalGroup ? "[EXTERNAL GROUP DOUBLE-CONFIRM] " : ""}Send outbound message via channel "${String(args.channelId)}" to "${String(args.conversationKey)}"`,
       commandPreview: String(args.markdown ?? "").slice(0, 300),
+      matchedRule: "hub_tool:nous_channel_send",
     }),
+    {
+      resolveLevel: () => ({
+        level: "L2",
+        denyAllowSession: true,
+      }),
+    },
   );
 
   // ---------- Scheduling Tools (One-Shot Delayed Wakeups) ----------
@@ -97,7 +190,7 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
           autoDelete: {
             type: "boolean",
             description:
-              "Optional: remove row automatically after firing (default false, keeps audit history).",
+              "Optional: remove row automatically after firing (default true; audit event is always preserved in session history).",
           },
         },
         required: ["prompt"],
@@ -170,12 +263,27 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
           scheduleMode: "once",
           cronExpr: "",
           runAt: runAtMs,
-          autoDelete: input.autoDelete ?? false,
+          autoDelete: input.autoDelete ?? true,
           kind: "turn",
           botId: targetSess.botId,
           sessionId: targetSess.id,
           ...(cwd ? { cwd } : {}),
           prompt: input.prompt,
+        });
+
+        ctx.broadcastUi({
+          scope: "durable",
+          event: {
+            kind: "cron_updated",
+            sessionId: job.sessionId ?? targetSess.id,
+            payload: {
+              action: "created",
+              cronJobId: job.id,
+              scheduleMode: "once",
+              sessionId: job.sessionId ?? targetSess.id,
+            },
+            createdAt: Date.now(),
+          },
         });
 
         return {
@@ -184,6 +292,7 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
           runAt: new Date(job.runAt!).toISOString(),
           runAtMs: job.runAt,
           targetSessionId: job.sessionId ?? targetSess.id,
+          autoDelete: job.autoDelete,
           mode: "once" as const,
         };
       } catch (err) {
@@ -274,6 +383,22 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
           sessionId: toolCtx.sessionId,
           botId: toolCtx.botId,
         });
+        if (res.cancelled) {
+          ctx.broadcastUi({
+            scope: "durable",
+            event: {
+              kind: "cron_updated",
+              ...(res.job.sessionId ? { sessionId: res.job.sessionId } : {}),
+              payload: {
+                action: "cancelled",
+                cronJobId: res.job.id,
+                scheduleMode: "once",
+                ...(res.job.sessionId ? { sessionId: res.job.sessionId } : {}),
+              },
+              createdAt: Date.now(),
+            },
+          });
+        }
         return {
           ok: true,
           wakeupId: res.job.id,
@@ -341,11 +466,18 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
       },
     },
     async (args, toolCtx) => {
+      const quality = lintDecisionCardQuality(args);
+      if (quality.hardErrors.length > 0) {
+        throw new Error(`INVALID_ARGUMENT: ${quality.hardErrors.join("; ")}`);
+      }
       const parsed = AskDecisionInputSchema.safeParse(args);
       if (!parsed.success) {
-        throw new Error(
-          `INVALID_ARGUMENT: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}`,
-        );
+        const schemaMsg = parsed.error.issues
+          .map((i) => `${i.path.join(".") || "args"}: ${i.message}`)
+          .join("; ");
+        const hintSuffix =
+          quality.warnings.length > 0 ? ` | Quality hints: ${quality.warnings.join("; ")}` : "";
+        throw new Error(`INVALID_ARGUMENT: ${schemaMsg}${hintSuffix}`);
       }
       const input = parsed.data;
       const safeTitle = redactSecrets(input.title);
@@ -384,6 +516,7 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
         mode: "async_handoff" as const,
         decisionId: decision.id,
         status: decision.status,
+        ...(quality.warnings.length > 0 ? { qualityWarnings: quality.warnings } : {}),
         instruction:
           "Decision card sent to owner. Stop further tool calls and end your turn; Hub will automatically resume this session once the owner answers.",
       };

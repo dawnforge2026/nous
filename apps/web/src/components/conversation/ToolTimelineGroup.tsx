@@ -14,9 +14,12 @@ import {
 import {
   formatDurationHuman,
   formatToolPayload,
+  groupSubagentToolSteps,
   type ToolExecutionStep,
 } from "../../lib/chat-stream.js";
 import { cleanToolDisplayPath, summarizeToolsByCategory } from "./helpers.js";
+import { SubagentSwimlanes } from "./SubagentSwimlanes.js";
+export { SubagentSwimlanes } from "./SubagentSwimlanes.js";
 export {
   AcpExtensionChipList,
   ProviderFailoverBanner,
@@ -49,13 +52,16 @@ export function ToolTimelineGroup({ tools }: { tools: ToolExecutionStep[] }) {
 
   if (tools.length === 0) return null;
 
-  const totalMs = tools.reduce((acc, t) => acc + (t.durationMs ?? 0), 0);
-  const runningStep = tools.find((t) => t.status === "running");
-  const cancelledCount = tools.filter((t) => t.status === "cancelled").length;
-  const errorCount = tools.filter((t) => t.status === "error").length;
-  const categorySummary = summarizeToolsByCategory(tools);
+  const { parentTools, lanes: subagentLanes } = groupSubagentToolSteps(tools);
+  if (parentTools.length === 0 && subagentLanes.length === 0) return null;
 
-  return (
+  const totalMs = parentTools.reduce((acc, t) => acc + (t.durationMs ?? 0), 0);
+  const runningStep = parentTools.find((t) => t.status === "running");
+  const cancelledCount = parentTools.filter((t) => t.status === "cancelled").length;
+  const errorCount = parentTools.filter((t) => t.status === "error").length;
+  const categorySummary = summarizeToolsByCategory(parentTools);
+
+  const parentGroupEl = parentTools.length > 0 ? (
     <div
       style={{
         border: "1px solid var(--border-hairline)",
@@ -115,8 +121,8 @@ export function ToolTimelineGroup({ tools }: { tools: ToolExecutionStep[] }) {
             {runningStep
               ? `执行中 · ${cleanToolDisplayPath(runningStep.label)}`
               : cancelledCount > 0
-                ? `已中止 (${tools.length} 步)`
-                : `${tools.length} 步工具${totalMs > 0 ? ` · ${formatDurationHuman(totalMs)}` : ""}`}
+                ? `已中止 (${parentTools.length} 步)`
+                : `${parentTools.length} 步工具${totalMs > 0 ? ` · ${formatDurationHuman(totalMs)}` : ""}`}
           </span>
           <span
             className="mono"
@@ -160,7 +166,7 @@ export function ToolTimelineGroup({ tools }: { tools: ToolExecutionStep[] }) {
             flexDirection: "column",
           }}
         >
-          {tools.map((step) => {
+          {parentTools.map((step) => {
             const open = Boolean(expandedSteps[step.id]);
             const isCancelled = step.status === "cancelled";
             const formattedInput = step.input !== undefined ? formatToolPayload(step.input) : "";
@@ -302,6 +308,17 @@ export function ToolTimelineGroup({ tools }: { tools: ToolExecutionStep[] }) {
           })}
         </div>
       )}
+    </div>
+  ) : null;
+
+  if (subagentLanes.length === 0) {
+    return parentGroupEl;
+  }
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      {parentGroupEl}
+      <SubagentSwimlanes lanes={subagentLanes} />
     </div>
   );
 }

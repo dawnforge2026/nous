@@ -727,7 +727,7 @@ export class HubServer {
         return rawTurnLifecycle.submitTurnWithBriefRefreshAsync(nextParams);
       },
       resolveTurnArtifacts: (a, b, o) => rawTurnLifecycle.resolveTurnArtifacts(a, b, o),
-      cleanupDeletedSessionMemory: (sid) => rawTurnLifecycle.cleanupDeletedSessionMemory(sid),
+      cleanupDeletedSessionMemory: (sid, opts) => rawTurnLifecycle.cleanupDeletedSessionMemory(sid, opts),
       buildProviderModelCatalog: () => rawTurnLifecycle.buildProviderModelCatalog(),
     };
     services.failover = new HubFailoverService(this.ctx);

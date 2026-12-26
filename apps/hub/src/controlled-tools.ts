@@ -2,6 +2,8 @@ import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import type { CoreEventBus, CoreOrchestrator } from "@nous/core-engine";
 import { redactSecrets, redactUnknownPayload } from "@nous/knowledge";
 import {
+  formatApprovalGrantScopeHint,
+  isHardL2Rule,
   isOptInMcpToolGroup,
   type ApprovalDecision,
   type ControlledToolSpec,
@@ -63,6 +65,12 @@ interface PendingHubApproval {
   timer: NodeJS.Timeout;
 }
 
+interface McpSessionReadinessState {
+  initializedAt: number | null;
+  toolsListedAt: number | null;
+  toolCount: number;
+}
+
 const PERM_RANK: Record<PermissionLevel, number> = { L0: 0, L1: 1, L2: 2 };
 
 /**
@@ -76,6 +84,7 @@ export class ControlledToolGateway {
   private readonly tools = new Map<string, RegisteredTool>();
   private readonly pendingApprovals = new Map<string, PendingHubApproval>();
   private readonly sessionAllowedL2 = new Set<string>();
+  private readonly mcpSessionReadiness = new Map<string, McpSessionReadinessState>();
   private readonly unsubscribeBus: () => void;
   private hooks: HubHookRegistry | null = null;
 
@@ -119,17 +128,31 @@ export class ControlledToolGateway {
     }
     this.pendingApprovals.clear();
     this.sessionAllowedL2.clear();
+    this.mcpSessionReadiness.clear();
   }
 
   /**
-   * Releases per-session cached L2 allow_session entries and rejects any pending Hub approvals
-   * belonging to a deleted or closed session.
+   * Releases per-session cached L2 allow_session entries, MCP readiness state, and rejects any pending
+   * Hub approvals belonging to a deleted or closed session. When `preserveLaneGrants` is false (default),
+   * also revokes persisted lane-scoped grants for the session's logical lane.
    */
-  public clearSessionState(sessionId: string): void {
+  public clearSessionState(
+    sessionId: string,
+    opts?: { preserveLaneGrants?: boolean },
+  ): void {
+    this.mcpSessionReadiness.delete(sessionId);
     const prefix = `${sessionId}:`;
     for (const key of [...this.sessionAllowedL2]) {
       if (key.startsWith(prefix)) {
         this.sessionAllowedL2.delete(key);
+      }
+    }
+    if (!opts?.preserveLaneGrants) {
+      const sess = this.orchestrator.getSession(sessionId);
+      const laneId = sess?.logicalLaneId || sessionId;
+      this.orchestrator.revokeApprovalGrantsForScope("lane", laneId);
+      if (laneId !== sessionId) {
+        this.orchestrator.revokeApprovalGrantsForScope("lane", sessionId);
       }
     }
     for (const pending of [...this.pendingApprovals.values()]) {
@@ -354,32 +377,42 @@ export class ControlledToolGateway {
     if (effectiveLevel === "L2") {
       const scopeKey = approvalScopeKey ?? "*";
       const sessionKey = `${sessionId}:${toolName}:${scopeKey}`;
-      if (denyAllowSession || !this.sessionAllowedL2.has(sessionKey)) {
+      const defaultMatchedRule = hookEscalationId
+        ? `hub_hook:${hookEscalationId}`
+        : approvalScopeKey
+          ? `hub_tool:${toolName}:${approvalScopeKey}`
+          : `hub_tool:${toolName}`;
+      const baseDetails: ControlledToolSummary = registered.summarize?.(args) ?? {
+        summary: `Execute Hub-controlled L2 tool ${toolName}`,
+        commandPreview: redactSecrets(JSON.stringify(args)).slice(0, 400),
+        matchedRule: defaultMatchedRule,
+      };
+      const mergedSummary = hookEscalationReason
+        ? `${resolvedSummary ?? baseDetails.summary} (${hookEscalationReason})`
+        : (resolvedSummary ?? baseDetails.summary);
+      const details: ControlledToolSummary = {
+        ...baseDetails,
+        summary: mergedSummary,
+        ...(hookEscalationId ? { matchedRule: `hub_hook:${hookEscalationId}` } : {}),
+      };
+      const matchedRule = details.matchedRule?.trim() || defaultMatchedRule;
+      const effectiveDenyAllowSession =
+        denyAllowSession || isHardL2Rule(matchedRule) || isHardL2Rule(toolName);
+      const riskTier = effectiveDenyAllowSession ? ("hard_l2" as const) : ("soft_l2" as const);
+      const grantScopeHint = formatApprovalGrantScopeHint(matchedRule, scopeKey);
+
+      const hasCachedGrant =
+        !effectiveDenyAllowSession &&
+        (this.sessionAllowedL2.has(sessionKey) ||
+          this.orchestrator.hasMatchingApprovalGrant(sessionId, matchedRule, scopeKey));
+
+      if (!hasCachedGrant) {
         approvalId = `hub_appr_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-        const defaultMatchedRule = hookEscalationId
-          ? `hub_hook:${hookEscalationId}`
-          : approvalScopeKey
-            ? `hub_tool:${toolName}:${approvalScopeKey}`
-            : `hub_tool:${toolName}`;
-        const baseDetails: ControlledToolSummary = registered.summarize?.(args) ?? {
-          summary: `Execute Hub-controlled L2 tool ${toolName}`,
-          commandPreview: redactSecrets(JSON.stringify(args)).slice(0, 400),
-          matchedRule: defaultMatchedRule,
-        };
-        const mergedSummary = hookEscalationReason
-          ? `${resolvedSummary ?? baseDetails.summary} (${hookEscalationReason})`
-          : (resolvedSummary ?? baseDetails.summary);
-        const details: ControlledToolSummary = {
-          ...baseDetails,
-          summary: mergedSummary,
-          ...(hookEscalationId ? { matchedRule: `hub_hook:${hookEscalationId}` } : {}),
-        };
         const safeSummary = redactSecrets(details.summary);
         const safeCommandPreview =
           typeof details.commandPreview === "string"
             ? redactSecrets(details.commandPreview).slice(0, 400)
             : undefined;
-        const matchedRule = details.matchedRule?.trim() || defaultMatchedRule;
         const rawSnippet = details.matchedSnippet ?? details.commandPreview;
         const matchedSnippet =
           typeof rawSnippet === "string" && rawSnippet.trim().length > 0
@@ -413,6 +446,9 @@ export class ControlledToolGateway {
             ...(safeCommandPreview !== undefined ? { commandPreview: safeCommandPreview } : {}),
             matchedRule,
             ...(matchedSnippet ? { matchedSnippet } : {}),
+            denyAllowSession: effectiveDenyAllowSession,
+            riskTier,
+            grantScopeHint,
             rawInput: safeRawInput,
             createdAt: Date.now(),
           });
@@ -437,7 +473,10 @@ export class ControlledToolGateway {
             approvalId,
           };
         }
-        if (decision === "allow_session" && !denyAllowSession) {
+        if (
+          (decision === "allow_session" || decision === "allow_tree") &&
+          !effectiveDenyAllowSession
+        ) {
           this.sessionAllowedL2.add(sessionKey);
         }
       }
@@ -476,6 +515,40 @@ export class ControlledToolGateway {
     }
   }
 
+  public getMcpSessionReadiness(sessionId: string): {
+    sessionExists: boolean;
+    initialized: boolean;
+    toolsListed: boolean;
+    toolCount: number;
+    initializedAt: number | null;
+    toolsListedAt: number | null;
+  } {
+    const sess = this.orchestrator.getSession(sessionId);
+    const state = this.mcpSessionReadiness.get(sessionId);
+    const availableCount = sess ? this.listToolsForSession(sessionId).length : 0;
+    return {
+      sessionExists: Boolean(sess),
+      initialized: Boolean(state?.initializedAt),
+      toolsListed: Boolean(state?.toolsListedAt),
+      toolCount: state?.toolsListedAt ? state.toolCount : availableCount,
+      initializedAt: state?.initializedAt ?? null,
+      toolsListedAt: state?.toolsListedAt ?? null,
+    };
+  }
+
+  private touchMcpReadiness(sessionId: string): McpSessionReadinessState {
+    let state = this.mcpSessionReadiness.get(sessionId);
+    if (!state) {
+      if (this.mcpSessionReadiness.size >= 1024) {
+        const oldest = this.mcpSessionReadiness.keys().next().value;
+        if (oldest !== undefined) this.mcpSessionReadiness.delete(oldest);
+      }
+      state = { initializedAt: null, toolsListedAt: null, toolCount: 0 };
+      this.mcpSessionReadiness.set(sessionId, state);
+    }
+    return state;
+  }
+
   /**
    * Standard MCP JSON-RPC 2.0 over HTTP dispatcher (`initialize`, `tools/list`, `tools/call`).
    */
@@ -487,6 +560,8 @@ export class ControlledToolGateway {
     const method = body.method ?? "";
 
     if (method === "initialize") {
+      const state = this.touchMcpReadiness(sessionId);
+      state.initializedAt = Date.now();
       return {
         jsonrpc: "2.0",
         id,
@@ -499,15 +574,25 @@ export class ControlledToolGateway {
     }
 
     if (method === "ping" || method.startsWith("notifications/")) {
+      if (method === "notifications/initialized") {
+        const state = this.touchMcpReadiness(sessionId);
+        if (!state.initializedAt) state.initializedAt = Date.now();
+      }
       return { jsonrpc: "2.0", id, result: {} };
     }
 
     if (method === "tools/list") {
+      const sessionTools = this.listToolsForSession(sessionId);
+      const state = this.touchMcpReadiness(sessionId);
+      const now = Date.now();
+      if (!state.initializedAt) state.initializedAt = now;
+      state.toolsListedAt = now;
+      state.toolCount = sessionTools.length;
       return {
         jsonrpc: "2.0",
         id,
         result: {
-          tools: this.listToolsForSession(sessionId).map((t) => ({
+          tools: sessionTools.map((t) => ({
             name: t.name,
             description: `[${t.level}] ${t.description}`,
             inputSchema: t.inputSchema,

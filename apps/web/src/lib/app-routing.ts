@@ -331,6 +331,22 @@ export function classifyDurableWsEvent(event: {
       workstreamId: explicitWsId,
     };
   }
+  if (kind === "session_title_updated") {
+    return {
+      scopes: hasExplicitWsField ? ["sessions", "workstreams"] : ["sessions"],
+      incrementEventTick: false,
+      incrementWorkstreamEventTick: false,
+      workstreamId: explicitWsId,
+    };
+  }
+  if (kind === "cron_updated") {
+    return {
+      scopes: ["sessions", "observatory"],
+      incrementEventTick: true,
+      incrementWorkstreamEventTick: false,
+      workstreamId: explicitWsId,
+    };
+  }
   if (kind === "session_rolled_over") {
     return {
       scopes: ["sessions", "workstreams", "observatory"],
@@ -400,7 +416,7 @@ export function classifyDurableWsEvent(event: {
       workstreamId: explicitWsId,
     };
   }
-  if (kind === "provider_health_updated") {
+  if (kind === "provider_health_updated" || kind === "session_metrics_updated") {
     return {
       scopes: [],
       incrementEventTick: false,
@@ -411,6 +427,8 @@ export function classifyDurableWsEvent(event: {
   if (
     kind === "tool_call" ||
     kind === "tool_result" ||
+    kind === "subagent_spawn" ||
+    kind === "subagent_done" ||
     kind === "checkpoint" ||
     kind === "user_msg" ||
     kind === "steer" ||

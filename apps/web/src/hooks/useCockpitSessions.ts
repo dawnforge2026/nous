@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import { toast } from "sonner";
 import {
+  fetchSessionArchivePreview,
   getSessionDisplayTitle,
   HubApiError,
   hubFetch,
@@ -12,6 +13,7 @@ import {
   type NodeSummary,
   type ProjectSummary,
   type SessionSummary,
+  type TerminalAttentionRecord,
   type WorkstreamSummary,
 } from "../lib/api.js";
 import type { DiffReviewDispatchMode } from "../lib/diff-review.js";
@@ -28,6 +30,535 @@ import { filterActiveFoldedChains, foldRolloverChains } from "../lib/rollover-ch
 import { isTauriDesktop, setBadgeCount, setWindowTitle } from "../lib/tauri-bridge.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 import type { InspectorDiffMode, InspectorTab } from "../components/RightInspector.js";
+
+export type AttentionItemKind =
+  | "approval"
+  | "decision"
+  | "takeover"
+  | "draft"
+  | "terminal";
+
+export interface SessionAttentionCounts {
+  approvals: number;
+  decisions: number;
+  takeovers: number;
+  drafts: number;
+  terminals: number;
+  total: number;
+}
+
+export interface ChildAttentionSource {
+  sessionId: string;
+  botId?: string;
+  botName: string;
+  sessionTitle?: string | null;
+  counts: SessionAttentionCounts;
+}
+
+export interface SessionAttentionSummary {
+  total: number;
+  approvals: number;
+  decisions: number;
+  takeovers: number;
+  drafts: number;
+  terminals: number;
+  direct: SessionAttentionCounts;
+  childTotal: number;
+  childSources: ChildAttentionSource[];
+  breakdownText: string;
+}
+
+export interface WorkstreamAttentionSummary {
+  workstreamId: string;
+  total: number;
+  approvals: number;
+  decisions: number;
+  takeovers: number;
+  drafts: number;
+  terminals: number;
+  breakdownText: string;
+}
+
+export interface AggregatedAttentionResult {
+  attentionBySessionId: Map<string, SessionAttentionSummary>;
+  attentionByWorkstreamId: Map<string, WorkstreamAttentionSummary>;
+  totalWorkstreamAttention: number;
+  globalAttentionCounts: SessionAttentionCounts;
+  pendingApprovalsByWorkstreamId: Map<string, number>;
+  pendingApprovalSessionIds: Set<string>;
+  totalWorkstreamPendingApprovals: number;
+}
+
+function emptyAttentionCounts(): SessionAttentionCounts {
+  return {
+    approvals: 0,
+    decisions: 0,
+    takeovers: 0,
+    drafts: 0,
+    terminals: 0,
+    total: 0,
+  };
+}
+
+function incrementAttentionKind(counts: SessionAttentionCounts, kind: AttentionItemKind): void {
+  if (kind === "approval") counts.approvals += 1;
+  else if (kind === "decision") counts.decisions += 1;
+  else if (kind === "takeover") counts.takeovers += 1;
+  else if (kind === "draft") counts.drafts += 1;
+  else counts.terminals += 1;
+  counts.total += 1;
+}
+
+function addAttentionCounts(target: SessionAttentionCounts, src: SessionAttentionCounts): void {
+  target.approvals += src.approvals;
+  target.decisions += src.decisions;
+  target.takeovers += src.takeovers;
+  target.drafts += src.drafts;
+  target.terminals += src.terminals;
+  target.total += src.total;
+}
+
+export function formatAttentionBreakdown(
+  counts: Pick<
+    SessionAttentionCounts,
+    "decisions" | "approvals" | "takeovers" | "drafts" | "terminals"
+  >,
+  childSources?: readonly ChildAttentionSource[],
+): string {
+  const parts: string[] = [];
+  if (counts.decisions > 0) parts.push(`${counts.decisions} 决策`);
+  if (counts.approvals > 0) parts.push(`${counts.approvals} 审批`);
+  if (counts.takeovers > 0) parts.push(`${counts.takeovers} 接管`);
+  if (counts.drafts > 0) parts.push(`${counts.drafts} 提案`);
+  if (counts.terminals > 0) parts.push(`${counts.terminals} 终端`);
+  const base = parts.join(" · ");
+  if (childSources && childSources.length > 0) {
+    const names = [...new Set(childSources.map((c) => c.botName).filter(Boolean))];
+    const childHint =
+      names.length === 1
+        ? `子会话 · ${names[0]} 待你处理`
+        : names.length > 1
+          ? `子会话 · ${names.slice(0, 2).join("、")}${names.length > 2 ? "…" : ""} 待你处理`
+          : `子会话 (${childSources.length}) 待你处理`;
+    return base ? `${base} · ${childHint}` : childHint;
+  }
+  return base;
+}
+
+interface RawAttentionItem {
+  itemKey: string;
+  kind: AttentionItemKind;
+  sessionId?: string;
+  botId?: string;
+  botName?: string;
+}
+
+function extractTerminalAttentionList(inbox: InboxPayload | null): TerminalAttentionRecord[] {
+  if (!inbox) return [];
+  const legacyPlural = (
+    inbox as InboxPayload & { pendingTerminalAttentions?: TerminalAttentionRecord[] }
+  ).pendingTerminalAttentions;
+  return inbox.pendingTerminalAttention ?? legacyPlural ?? [];
+}
+
+/**
+ * Pure all-type attention aggregator for Wave B2:
+ * - Aggregates pendingApprovals, pendingDecisions, pendingTakeovers, pendingDrafts, and pendingTerminalAttention(s).
+ * - Builds per-session (`attentionBySessionId`) and per-Workstream (`attentionByWorkstreamId`) maps.
+ * - Rolls up delegated child/descendant sessions' pending items onto their parent/root session (and rollover chain
+ *   segments), preserving child `sessionId` and `botName` provenance without crossing `edgeKind === "fork"`
+ *   or double-counting Workstream items.
+ */
+export function aggregateInboxAttention(params: {
+  inbox: InboxPayload | null;
+  sessions: readonly SessionSummary[];
+  bots: readonly BotSummary[];
+  activeWorkstreams?: readonly WorkstreamSummary[];
+}): AggregatedAttentionResult {
+  const { inbox, sessions, bots, activeWorkstreams } = params;
+  const sessionById = new Map<string, SessionSummary>(sessions.map((s) => [s.id, s]));
+  const botById = new Map<string, BotSummary>(bots.map((b) => [b.id, b]));
+  const foldedChains = foldRolloverChains(sessions);
+  const chainBySessionId = new Map<string, string[]>();
+  for (const chain of foldedChains) {
+    for (const id of chain.allIds) {
+      chainBySessionId.set(id, chain.allIds);
+    }
+  }
+
+  const rawItems: RawAttentionItem[] = [];
+  if (inbox) {
+    for (const appr of inbox.pendingApprovals ?? []) {
+      rawItems.push({
+        itemKey: `approval:${appr.approvalId}`,
+        kind: "approval",
+        sessionId: appr.sessionId?.trim() || undefined,
+        botId: appr.botId?.trim() || undefined,
+      });
+    }
+    for (const dec of inbox.pendingDecisions ?? []) {
+      if (dec.status && dec.status !== "pending") continue;
+      rawItems.push({
+        itemKey: `decision:${dec.id}`,
+        kind: "decision",
+        sessionId: dec.sessionId?.trim() || undefined,
+        botId: dec.botId?.trim() || undefined,
+        botName: dec.botName?.trim() || undefined,
+      });
+    }
+    for (const tk of inbox.pendingTakeovers ?? []) {
+      if (tk.status && tk.status !== "waiting_human" && tk.status !== "in_progress") continue;
+      rawItems.push({
+        itemKey: `takeover:${tk.id}`,
+        kind: "takeover",
+        sessionId: tk.sessionId?.trim() || undefined,
+        botId: tk.botId?.trim() || undefined,
+        botName: tk.botName?.trim() || undefined,
+      });
+    }
+    for (const draft of inbox.pendingDrafts ?? []) {
+      if (draft.status && draft.status !== "proposed") continue;
+      const draftSessId =
+        draft.sourceSession?.trim() ||
+        (draft as { sessionId?: string }).sessionId?.trim() ||
+        undefined;
+      rawItems.push({
+        itemKey: `draft:${draft.id}`,
+        kind: "draft",
+        sessionId: draftSessId,
+        botId: draft.sourceBotId?.trim() || undefined,
+        botName: draft.sourceBotName?.trim() || undefined,
+      });
+    }
+    for (const term of extractTerminalAttentionList(inbox)) {
+      if (term.status && term.status !== "open") continue;
+      const termSessId =
+        (term as TerminalAttentionRecord & { sessionId?: string; sourceSessionId?: string })
+          .sessionId?.trim() ||
+        (term as TerminalAttentionRecord & { sourceSessionId?: string }).sourceSessionId?.trim() ||
+        undefined;
+      rawItems.push({
+        itemKey: `terminal:${term.id}`,
+        kind: "terminal",
+        sessionId: termSessId,
+      });
+    }
+  }
+
+  interface SessionAccumulator {
+    direct: SessionAttentionCounts;
+    directKeys: Set<string>;
+    childMap: Map<
+      string,
+      {
+        sessionId: string;
+        botId?: string;
+        botName: string;
+        sessionTitle?: string | null;
+        counts: SessionAttentionCounts;
+        keys: Set<string>;
+      }
+    >;
+  }
+
+  const sessionAccMap = new Map<string, SessionAccumulator>();
+  const ensureSessionAcc = (sid: string): SessionAccumulator => {
+    let acc = sessionAccMap.get(sid);
+    if (!acc) {
+      acc = {
+        direct: emptyAttentionCounts(),
+        directKeys: new Set(),
+        childMap: new Map(),
+      };
+      sessionAccMap.set(sid, acc);
+    }
+    return acc;
+  };
+
+  interface WorkstreamAccumulator {
+    counts: SessionAttentionCounts;
+    keys: Set<string>;
+  }
+  const wsAccMap = new Map<string, WorkstreamAccumulator>();
+  const ensureWsAcc = (wid: string): WorkstreamAccumulator => {
+    let acc = wsAccMap.get(wid);
+    if (!acc) {
+      acc = { counts: emptyAttentionCounts(), keys: new Set() };
+      wsAccMap.set(wid, acc);
+    }
+    return acc;
+  };
+
+  const globalAttentionCounts = emptyAttentionCounts();
+  const seenGlobalKeys = new Set<string>();
+  const pendingApprovalSessionIds = new Set<string>();
+
+  for (const item of rawItems) {
+    if (seenGlobalKeys.has(item.itemKey)) continue;
+    seenGlobalKeys.add(item.itemKey);
+    incrementAttentionKind(globalAttentionCounts, item.kind);
+
+    const srcSid = item.sessionId;
+    if (!srcSid) continue;
+
+    // 1. Direct attribution on source session
+    const srcAcc = ensureSessionAcc(srcSid);
+    if (!srcAcc.directKeys.has(item.itemKey)) {
+      srcAcc.directKeys.add(item.itemKey);
+      incrementAttentionKind(srcAcc.direct, item.kind);
+    }
+    if (item.kind === "approval") {
+      pendingApprovalSessionIds.add(srcSid);
+    }
+
+    const srcSess = sessionById.get(srcSid);
+    const srcChainIdSet = new Set(chainBySessionId.get(srcSid) ?? [srcSid]);
+    const srcBotId = srcSess?.botId ?? item.botId;
+    const srcBotName =
+      item.botName ||
+      (srcBotId ? botById.get(srcBotId)?.name : undefined) ||
+      srcBotId ||
+      "Bot";
+    const srcSessionTitle = srcSess?.title ?? srcSess?.firstUserPreview ?? null;
+
+    // 2. Walk up delegation ancestors (crossing rollover transparently, NEVER crossing forks)
+    const ancestorTargets = new Set<string>();
+    let resolvedWorkstreamId: string | null = srcSess?.workstreamId?.trim() || null;
+
+    if (srcSess) {
+      const visited = new Set<string>([srcSid]);
+      let curr: SessionSummary | undefined = srcSess;
+
+      while (curr) {
+        if (!resolvedWorkstreamId && curr.workstreamId?.trim()) {
+          resolvedWorkstreamId = curr.workstreamId.trim();
+        }
+        // Forked sessions are independent branches: never roll up to fork origin
+        if (curr.edgeKind === "fork") {
+          break;
+        }
+
+        const currChainIdSet = new Set(chainBySessionId.get(curr.id) ?? [curr.id]);
+        const parentId = curr.parentSessionId?.trim();
+        const rootId = curr.rootSessionId?.trim();
+
+        if (parentId && !visited.has(parentId)) {
+          visited.add(parentId);
+          const isSameChainRollover =
+            curr.edgeKind === "rollover" && currChainIdSet.has(parentId);
+          if (!isSameChainRollover && !srcChainIdSet.has(parentId)) {
+            const parentChainIds = chainBySessionId.get(parentId) ?? [parentId];
+            for (const targetId of parentChainIds) {
+              if (!srcChainIdSet.has(targetId)) {
+                ancestorTargets.add(targetId);
+              }
+            }
+          }
+          const parentSess = sessionById.get(parentId);
+          if (parentSess) {
+            curr = parentSess;
+            continue;
+          }
+          // Parent missing from sessions list: fall back to rootSessionId if distinct
+          if (
+            rootId &&
+            rootId !== curr.id &&
+            !visited.has(rootId) &&
+            !srcChainIdSet.has(rootId)
+          ) {
+            visited.add(rootId);
+            const rootChainIds = chainBySessionId.get(rootId) ?? [rootId];
+            for (const targetId of rootChainIds) {
+              if (!srcChainIdSet.has(targetId)) {
+                ancestorTargets.add(targetId);
+              }
+            }
+            curr = sessionById.get(rootId);
+            continue;
+          }
+          break;
+        }
+
+        if (
+          curr.edgeKind !== "rollover" &&
+          rootId &&
+          rootId !== curr.id &&
+          !visited.has(rootId) &&
+          !srcChainIdSet.has(rootId)
+        ) {
+          visited.add(rootId);
+          const rootChainIds = chainBySessionId.get(rootId) ?? [rootId];
+          for (const targetId of rootChainIds) {
+            if (!srcChainIdSet.has(targetId)) {
+              ancestorTargets.add(targetId);
+            }
+          }
+          curr = sessionById.get(rootId);
+          continue;
+        }
+
+        break;
+      }
+    }
+
+    // 3. Apply child rollup to every discovered ancestor session
+    for (const ancId of ancestorTargets) {
+      const ancAcc = ensureSessionAcc(ancId);
+      let childEntry = ancAcc.childMap.get(srcSid);
+      if (!childEntry) {
+        childEntry = {
+          sessionId: srcSid,
+          ...(srcBotId ? { botId: srcBotId } : {}),
+          botName: srcBotName,
+          sessionTitle: srcSessionTitle,
+          counts: emptyAttentionCounts(),
+          keys: new Set(),
+        };
+        ancAcc.childMap.set(srcSid, childEntry);
+      }
+      if (!childEntry.keys.has(item.itemKey)) {
+        childEntry.keys.add(item.itemKey);
+        incrementAttentionKind(childEntry.counts, item.kind);
+      }
+      if (item.kind === "approval") {
+        pendingApprovalSessionIds.add(ancId);
+      }
+      if (!resolvedWorkstreamId) {
+        const ancWs = sessionById.get(ancId)?.workstreamId?.trim();
+        if (ancWs) resolvedWorkstreamId = ancWs;
+      }
+    }
+
+    // 4. Attribute to Workstream (strictly deduplicated by itemKey)
+    if (resolvedWorkstreamId) {
+      const wsAcc = ensureWsAcc(resolvedWorkstreamId);
+      if (!wsAcc.keys.has(item.itemKey)) {
+        wsAcc.keys.add(item.itemKey);
+        incrementAttentionKind(wsAcc.counts, item.kind);
+      }
+    }
+  }
+
+  // Finalize per-session attention map
+  const attentionBySessionId = new Map<string, SessionAttentionSummary>();
+  for (const [sid, acc] of sessionAccMap.entries()) {
+    const childSources: ChildAttentionSource[] = [];
+    const combined = { ...acc.direct };
+    let childTotal = 0;
+
+    for (const child of acc.childMap.values()) {
+      childSources.push({
+        sessionId: child.sessionId,
+        ...(child.botId ? { botId: child.botId } : {}),
+        botName: child.botName,
+        sessionTitle: child.sessionTitle,
+        counts: { ...child.counts },
+      });
+      addAttentionCounts(combined, child.counts);
+      childTotal += child.counts.total;
+    }
+
+    if (combined.total > 0) {
+      attentionBySessionId.set(sid, {
+        ...combined,
+        direct: { ...acc.direct },
+        childTotal,
+        childSources,
+        breakdownText: formatAttentionBreakdown(combined, childSources),
+      });
+    }
+  }
+
+  // Finalize per-Workstream attention map + backwards-compatible approval counts
+  const attentionByWorkstreamId = new Map<string, WorkstreamAttentionSummary>();
+  const pendingApprovalsByWorkstreamId = new Map<string, number>();
+
+  for (const [wid, acc] of wsAccMap.entries()) {
+    if (acc.counts.total > 0) {
+      attentionByWorkstreamId.set(wid, {
+        workstreamId: wid,
+        ...acc.counts,
+        breakdownText: formatAttentionBreakdown(acc.counts),
+      });
+    }
+    if (acc.counts.approvals > 0) {
+      pendingApprovalsByWorkstreamId.set(wid, acc.counts.approvals);
+    }
+  }
+
+  let totalWorkstreamAttention = 0;
+  let totalWorkstreamPendingApprovals = 0;
+  if (activeWorkstreams) {
+    for (const ws of activeWorkstreams) {
+      totalWorkstreamAttention += attentionByWorkstreamId.get(ws.id)?.total ?? 0;
+      totalWorkstreamPendingApprovals += pendingApprovalsByWorkstreamId.get(ws.id) ?? 0;
+    }
+  } else {
+    for (const wsSummary of attentionByWorkstreamId.values()) {
+      totalWorkstreamAttention += wsSummary.total;
+      totalWorkstreamPendingApprovals += wsSummary.approvals;
+    }
+  }
+
+  return {
+    attentionBySessionId,
+    attentionByWorkstreamId,
+    totalWorkstreamAttention,
+    globalAttentionCounts,
+    pendingApprovalsByWorkstreamId,
+    pendingApprovalSessionIds,
+    totalWorkstreamPendingApprovals,
+  };
+}
+
+/**
+ * Merges attention summaries across all segments of a folded rollover chain `[S1 ... Sk]`
+ * without double-counting shared rolled-up delegated child sessions.
+ */
+export function resolveChainAttention(
+  chainAllIds: readonly string[],
+  attentionBySessionId: ReadonlyMap<string, SessionAttentionSummary> | undefined,
+): SessionAttentionSummary | null {
+  if (!attentionBySessionId || chainAllIds.length === 0) return null;
+  if (chainAllIds.length === 1) {
+    return attentionBySessionId.get(chainAllIds[0]!) ?? null;
+  }
+
+  const chainIdSet = new Set(chainAllIds);
+  const direct = emptyAttentionCounts();
+  const childBySessionId = new Map<string, ChildAttentionSource>();
+
+  for (const sid of chainIdSet) {
+    const entry = attentionBySessionId.get(sid);
+    if (!entry) continue;
+    addAttentionCounts(direct, entry.direct);
+    for (const child of entry.childSources) {
+      if (chainIdSet.has(child.sessionId)) continue;
+      if (!childBySessionId.has(child.sessionId)) {
+        childBySessionId.set(child.sessionId, child);
+      }
+    }
+  }
+
+  const combined = { ...direct };
+  const childSources: ChildAttentionSource[] = [];
+  let childTotal = 0;
+  for (const child of childBySessionId.values()) {
+    childSources.push(child);
+    addAttentionCounts(combined, child.counts);
+    childTotal += child.counts.total;
+  }
+
+  if (combined.total <= 0) return null;
+
+  return {
+    ...combined,
+    direct,
+    childTotal,
+    childSources,
+    breakdownText: formatAttentionBreakdown(combined, childSources),
+  };
+}
 
 export interface UseCockpitSessionsParams {
   hubUrl: string;
@@ -297,7 +828,7 @@ export function useCockpitSessions({
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
   const pendingTakeoverCount = inbox?.pendingTakeovers?.length ?? 0;
-  const pendingTerminalAttentionCount = inbox?.pendingTerminalAttention?.length ?? 0;
+  const pendingTerminalAttentionCount = extractTerminalAttentionList(inbox).length;
   const inboxBadgeCount = inbox
     ? Math.max(
         inbox.totalCount ?? 0,
@@ -311,31 +842,24 @@ export function useCockpitSessions({
       )
     : 0;
 
-  const { pendingApprovalsByWorkstreamId, pendingApprovalSessionIds, totalWorkstreamPendingApprovals } =
-    useMemo(() => {
-      const wsCountMap = new Map<string, number>();
-      const sessIdSet = new Set<string>();
-      const sessionWsMap = new Map<string, string>();
-      for (const s of sessions) {
-        if (s.workstreamId) sessionWsMap.set(s.id, s.workstreamId);
-      }
-      for (const appr of inbox?.pendingApprovals ?? []) {
-        sessIdSet.add(appr.sessionId);
-        const wsId = sessionWsMap.get(appr.sessionId);
-        if (wsId) {
-          wsCountMap.set(wsId, (wsCountMap.get(wsId) ?? 0) + 1);
-        }
-      }
-      let total = 0;
-      for (const ws of activeWorkstreams) {
-        total += wsCountMap.get(ws.id) ?? 0;
-      }
-      return {
-        pendingApprovalsByWorkstreamId: wsCountMap,
-        pendingApprovalSessionIds: sessIdSet,
-        totalWorkstreamPendingApprovals: total,
-      };
-    }, [inbox?.pendingApprovals, sessions, activeWorkstreams]);
+  const {
+    attentionBySessionId,
+    attentionByWorkstreamId,
+    totalWorkstreamAttention,
+    globalAttentionCounts,
+    pendingApprovalsByWorkstreamId,
+    pendingApprovalSessionIds,
+    totalWorkstreamPendingApprovals,
+  } = useMemo(
+    () =>
+      aggregateInboxAttention({
+        inbox,
+        sessions,
+        bots,
+        activeWorkstreams,
+      }),
+    [inbox, sessions, bots, activeWorkstreams],
+  );
 
   const nonArchivedSessions = useMemo(
     () =>
@@ -613,12 +1137,55 @@ export function useCockpitSessions({
       const nextArchived = !sess.archived;
       const rawIds = fullChainIdsBySessionId.get(sess.id) ?? chainAllIds ?? [sess.id];
       const targetIds = [...new Set(rawIds.length > 0 ? rawIds : [sess.id])];
+      let cancelPendingWakeups = false;
+
+      if (nextArchived) {
+        try {
+          const preview = await fetchSessionArchivePreview(hubUrl, sess.id);
+          if (preview.hasRisks) {
+            const title = getSessionDisplayTitle(sess, botById.get(sess.botId)?.name);
+            const items: string[] = [];
+            if (preview.pendingWakeupsCount > 0) {
+              items.push(`${preview.pendingWakeupsCount} 个尚未触发的定时唤醒（确认归档将自动取消）`);
+            }
+            if (preview.pendingDecisionsCount > 0) {
+              items.push(`${preview.pendingDecisionsCount} 张待回答决策卡`);
+            }
+            if (preview.pendingApprovalsCount > 0 || preview.pendingTakeoversCount > 0) {
+              items.push(
+                `${preview.pendingApprovalsCount + preview.pendingTakeoversCount} 项待审批/人工接管请求`,
+              );
+            }
+            if (preview.activeDelegationsCount > 0) {
+              items.push(`${preview.activeDelegationsCount} 个运行中的委派子会话`);
+            }
+            if (preview.running) {
+              items.push("当前会话仍有运行中的回合");
+            }
+            const ok = await confirm({
+              title: `确认归档会话「${title}」？`,
+              description: `检测到以下未结异步项，归档可能导致状态中断：\n• ${items.join("\n• ")}`,
+              confirmLabel:
+                preview.pendingWakeupsCount > 0 ? "归档并取消唤醒" : "确认归档",
+              variant: "danger",
+            });
+            if (!ok) return;
+            cancelPendingWakeups = preview.pendingWakeupsCount > 0;
+          }
+        } catch {
+          // Graceful fallback for older hubs without archive-preview endpoint
+        }
+      }
+
       try {
         const results = await Promise.allSettled(
           targetIds.map((id) =>
             hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(id)}`, {
               method: "PATCH",
-              body: JSON.stringify({ archived: nextArchived }),
+              body: JSON.stringify({
+                archived: nextArchived,
+                ...(nextArchived && cancelPendingWakeups ? { cancelPendingWakeups: true } : {}),
+              }),
             }),
           ),
         );
@@ -644,7 +1211,7 @@ export function useCockpitSessions({
         toast.error(err instanceof Error ? err.message : "归档会话失败");
       }
     },
-    [fullChainIdsBySessionId, hubUrl, navigateGuarded, refreshSessions, route],
+    [botById, confirm, fullChainIdsBySessionId, hubUrl, navigateGuarded, refreshSessions, route],
   );
 
   const handleCommitRenameSession = useCallback(
@@ -832,6 +1399,10 @@ export function useCockpitSessions({
     botById,
     pendingTakeoverCount,
     inboxBadgeCount,
+    attentionBySessionId,
+    attentionByWorkstreamId,
+    totalWorkstreamAttention,
+    globalAttentionCounts,
     pendingApprovalsByWorkstreamId,
     pendingApprovalSessionIds,
     totalWorkstreamPendingApprovals,

@@ -38,8 +38,10 @@ import {
 import { McpServerConfigSchema } from "./knowledge.js";
 import {
   AcpPermissionPolicySchema,
+  ActiveApprovalGrantSchema,
   ApprovalRequestSchema,
   ApprovalResolutionSchema,
+  ApprovalRulesConfigSchema,
   PermissionLevelSchema,
 } from "./policy.js";
 import {
@@ -67,6 +69,7 @@ export const NodeRegisterParamsSchema = z.object({
   arch: ArchSchema,
   capabilities: NodeCapabilitiesSchema,
   allowedRoots: z.array(z.string()).default([]),
+  readOnlyRoots: z.array(z.string()).default([]),
   /** Reconnect reconciliation payload: Hub never blindly replays in-flight turns without checking this list. */
   activeRuns: z.array(ActiveRunReportSchema).default([]),
   /** Reconnect reconciliation payload: Hub reconciles live browser tab leases on node registration. */
@@ -100,6 +103,14 @@ export const RunTurnParamsSchema = z.object({
   cwd: z.string().min(1),
   /** Non-empty ONLY when this session is explicitly bound to a managed Git worktree. */
   worktreeId: z.string().min(1).optional(),
+  /** Optional logical rollover lane ID (shared across Auto-Rollover segments for scoped `allow_session` grants). */
+  logicalLaneId: z.string().min(1).optional(),
+  /** Optional root session ID (shared across delegated task trees for scoped `allow_tree` grants). */
+  rootSessionId: z.string().min(1).optional(),
+  /** Optional workstream ID bound to this session. */
+  workstreamId: z.string().min(1).optional(),
+  /** Optional current Git branch name (used to classify bare `git push` safely when known). */
+  currentBranch: z.string().min(1).optional(),
   systemPrompt: z.string().optional(),
   /** Optional compact system context delta injected when resuming a warm native session (Turn 2+). */
   systemContextUpdate: z.string().optional(),
@@ -108,6 +119,10 @@ export const RunTurnParamsSchema = z.object({
   permissionLevel: PermissionLevelSchema.default("L1"),
   /** Optional per-Bot/per-turn ACP permission policy override (`auto_l1` | `strict_ask` | `bypass`). */
   acpPermissionPolicy: AcpPermissionPolicySchema.optional(),
+  /** Optional Bot-level fine-grained approval rules merged with Node-level approval rules. */
+  approvalRules: ApprovalRulesConfigSchema.optional(),
+  /** Active persisted Soft L2 approval grants synced from Hub SQLite for this session's lane/tree/bot. */
+  activeApprovalGrants: z.array(ActiveApprovalGrantSchema).default([]),
   useSandbox: z.boolean().default(false),
   allowedDomains: z.array(z.string()).default([]),
   mcpServers: z.array(McpServerConfigSchema).default([]),
@@ -238,6 +253,7 @@ export const WorktreeStatusParamsSchema = z.object({
   worktreePath: z.string().min(1),
   repoPath: z.string().min(1).optional(),
   baseRef: z.string().min(1).optional(),
+  includeRefs: z.boolean().optional(),
 });
 export type WorktreeStatusParams = z.infer<typeof WorktreeStatusParamsSchema>;
 

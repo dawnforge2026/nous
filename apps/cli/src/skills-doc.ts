@@ -52,7 +52,10 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous session events --session <sessionId> [--tail <n>] [--after-seq <n>] [--before-seq <n>] [--limit <n>] [--include-superseded] --json\`
 - \`nous session switch-model --session <sessionId> --model <model> [--provider <provider>] [--effort low|medium|high|xhigh] --json\`
 - \`nous session cancel --session <sessionId> --json\`
-- \`nous approve --approval <approvalId> --session <sessionId> --decision allow_once|allow_session|reject --json\`
+- \`nous approve --approval <approvalId> --session <sessionId> --decision allow_once|allow_session|allow_tree|reject --json\`
+- \`nous approval-grants list [--session <sessionId>] [--bot <botId>] [--scope-kind lane|tree|bot] --json\`
+- \`nous approval-grants revoke <grantId> --json\`
+- \`nous bots approval-rules <botIdOrName> [--safe-clean-roots <csv>] [--protected-branches <csv>] [--rule-override rule=mode] --json\`
 - \`nous exec --node <nodeId> --cwd <absPath> --cmd <binary> [--args "..."] [--sandbox|--no-sandbox] --json\`
 - Pass \`--token <token>\` or set \`NOUS_API_TOKEN\` (auto-loaded from profile \`0600 credentials.env\` when \`NOUS_PROFILE\` is set).
 

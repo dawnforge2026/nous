@@ -8,6 +8,9 @@ import {
   ChevronRight,
   Clock,
   Copy,
+  ExternalLink,
+  GitBranch,
+  Globe,
   Loader2,
   OctagonX,
   RefreshCw,
@@ -16,6 +19,7 @@ import {
   Zap,
 } from "lucide-react";
 import type {
+  ExternalDelegationRecord,
   TaskTraceAnomaly,
   TaskTraceBot,
   TaskTraceResponse,
@@ -23,11 +27,14 @@ import type {
 } from "../../lib/api.js";
 import {
   computeCacheHitPercent,
+  extractNativeSubagentLanesFromTurns,
   formatToolPayload,
+  groupSubagentToolSteps,
   parseChannelMessage,
   type ConversationTurn,
   type ToolExecutionStep,
 } from "../../lib/chat-stream.js";
+import { SubagentSwimlanes } from "../conversation/SubagentSwimlanes.js";
 import { copyTextToClipboard } from "../../lib/platform.js";
 import {
   extractQuickReplyOptions,
@@ -41,7 +48,13 @@ import {
   type TokenMetricMode,
 } from "../../lib/rollover-chains.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
-import { TaskCollaborationGraph } from "../TaskCollaborationGraph.js";
+import {
+  formatExternalPrChipLabel,
+  getExternalDelegationStatusMeta,
+  isSafeExternalHttpUrl,
+  resolveRemoteSessionOpenUrl,
+  TaskCollaborationGraph,
+} from "../TaskCollaborationGraph.js";
 import {
   computeTokenSankeyFlowTotal,
   getBotVizColor,
@@ -56,12 +69,15 @@ export function ChildTurnToolsCompact({ tools }: { tools: ToolExecutionStep[] })
   const [stepOpen, setStepOpen] = useState<Record<string, boolean>>({});
   if (tools.length === 0) return null;
 
-  const running = tools.find((t) => t.status === "running");
-  const cancelled = !running && tools.some((t) => t.status === "cancelled");
-  const errCount = tools.filter((t) => t.status === "error").length;
-  const totalMs = tools.reduce((acc, t) => acc + (t.durationMs ?? 0), 0);
+  const { parentTools, lanes: subagentLanes } = groupSubagentToolSteps(tools);
+  if (parentTools.length === 0 && subagentLanes.length === 0) return null;
 
-  return (
+  const running = parentTools.find((t) => t.status === "running");
+  const cancelled = !running && parentTools.some((t) => t.status === "cancelled");
+  const errCount = parentTools.filter((t) => t.status === "error").length;
+  const totalMs = parentTools.reduce((acc, t) => acc + (t.durationMs ?? 0), 0);
+
+  const parentEl = parentTools.length > 0 ? (
     <div
       style={{
         border: "1px solid var(--border-hairline)",
@@ -100,8 +116,8 @@ export function ChildTurnToolsCompact({ tools }: { tools: ToolExecutionStep[] })
             {running
               ? `执行中 · ${running.label}`
               : cancelled
-                ? `已中止 (${tools.length} 步工具)`
-                : `工具调用 ${tools.length} 步${totalMs > 0 ? ` · ${formatDurationHuman(totalMs)}` : ""}`}
+                ? `已中止 (${parentTools.length} 步工具)`
+                : `工具调用 ${parentTools.length} 步${totalMs > 0 ? ` · ${formatDurationHuman(totalMs)}` : ""}`}
           </span>
           {errCount > 0 && (
             <span className="ui-badge ui-badge-danger" style={{ flexShrink: 0 }}>
@@ -114,7 +130,7 @@ export function ChildTurnToolsCompact({ tools }: { tools: ToolExecutionStep[] })
 
       {open && (
         <div style={{ borderTop: "1px solid var(--border-hairline)", background: "var(--bg-surface)" }}>
-          {tools.map((step) => {
+          {parentTools.map((step) => {
             const expanded = Boolean(stepOpen[step.id]);
             return (
               <div key={step.id} style={{ borderBottom: "1px solid var(--border-hairline)" }}>
@@ -210,6 +226,14 @@ export function ChildTurnToolsCompact({ tools }: { tools: ToolExecutionStep[] })
           })}
         </div>
       )}
+    </div>
+  ) : null;
+
+  if (subagentLanes.length === 0) return parentEl;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+      {parentEl}
+      <SubagentSwimlanes lanes={subagentLanes} compact={true} />
     </div>
   );
 }
@@ -449,11 +473,26 @@ export function InspectorCollaborationPanel({
   onOpenFile,
 }: InspectorCollaborationPanelProps) {
   const [copiedRoot, setCopiedRoot] = useState(false);
+  const [selectedExternalId, setSelectedExternalId] = useState<string | null>(null);
+
+  const externalDelegations = trace.externalDelegations ?? [];
+  const runningExternalCount = useMemo(
+    () => externalDelegations.filter((d) => d.status === "running" || d.status === "pending").length,
+    [externalDelegations],
+  );
+  const selectedExternalDelegation: ExternalDelegationRecord | null = useMemo(() => {
+    if (!selectedExternalId) return null;
+    return externalDelegations.find((d) => d.id === selectedExternalId) ?? null;
+  }, [externalDelegations, selectedExternalId]);
 
   const selectedBotColor = getBotVizColor(selectedBotIndex >= 0 ? selectedBotIndex : 0);
   const botSessionsNewestFirst = useMemo(
     () => (selectedBot ? [...selectedBot.sessions].reverse() : []),
     [selectedBot],
+  );
+  const nativeSubagentLanes = useMemo(
+    () => extractNativeSubagentLanesFromTurns(childTurns),
+    [childTurns],
   );
 
   const botAnomalies = useMemo(() => {
@@ -530,6 +569,24 @@ export function InspectorCollaborationPanel({
         {rolloverBadgeText && (
           <span className="ui-badge mono" title={`整棵任务树累计滚新 ${trace.summary.rolloverCount} 次`}>
             {rolloverBadgeText}
+          </span>
+        )}
+        {externalDelegations.length > 0 && (
+          <span
+            className="ui-badge mono"
+            title={`跨 Hub 联邦外派任务共 ${externalDelegations.length} 项${runningExternalCount > 0 ? `（${runningExternalCount} 项进行中）` : ""}`}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 4,
+              border: "1px dashed #d97706",
+              color: "#b45309",
+            }}
+          >
+            <Globe size={10} />
+            <span>
+              {`联邦 ${externalDelegations.length}${runningExternalCount > 0 ? ` · ${runningExternalCount} 运行中` : ""}`}
+            </span>
           </span>
         )}
       </div>
@@ -611,6 +668,101 @@ export function InspectorCollaborationPanel({
     </div>
   );
 
+  const selectedExternalDetailCard = selectedExternalDelegation ? (() => {
+    const ext = selectedExternalDelegation;
+    const stMeta = getExternalDelegationStatusMeta(ext.status);
+    const remoteUrl = resolveRemoteSessionOpenUrl(ext);
+    const safePr = ext.prUrl && isSafeExternalHttpUrl(ext.prUrl) ? ext.prUrl : null;
+    return (
+      <div
+        data-external-detail-id={ext.id}
+        style={{
+          border: "1px dashed #d97706",
+          borderRadius: "var(--radius-md)",
+          background: "color-mix(in srgb, #f59e0b 5%, var(--bg-surface))",
+          padding: "9px 11px",
+          display: "flex",
+          flexDirection: "column",
+          gap: 6,
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
+            <Globe size={12} color="#b45309" />
+            <span style={{ fontSize: 12.5, fontWeight: 650, color: "var(--text-primary)" }}>
+              {`${ext.targetHubLabel} / ${ext.targetBotName}`}
+            </span>
+            <span className={`ui-badge ${stMeta.badgeClass}`.trim()} style={{ fontSize: 10.5 }}>
+              {stMeta.label}
+            </span>
+            <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              {`${ext.stepCount} 步`}
+            </span>
+          </div>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            {remoteUrl && (
+              <a
+                href={remoteUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="ui-btn ui-btn-xs"
+                style={{ display: "inline-flex", alignItems: "center", gap: 4, textDecoration: "none" }}
+              >
+                <span>打开远端会话</span>
+                <ExternalLink size={10} />
+              </a>
+            )}
+            <button
+              type="button"
+              className="ui-btn ui-btn-ghost ui-btn-xs"
+              onClick={() => setSelectedExternalId(null)}
+            >
+              收起
+            </button>
+          </div>
+        </div>
+        <div style={{ fontSize: 12, fontWeight: 500, color: "var(--text-primary)" }}>{ext.title}</div>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: 11, color: "var(--text-muted)" }}>
+          <span className="mono">{`remote:${ext.remoteSessionId}`}</span>
+          {ext.branchName && (
+            <span className="ui-badge mono" style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 10.5 }}>
+              <GitBranch size={10} />
+              <span>{ext.branchName}</span>
+            </span>
+          )}
+          {safePr && (
+            <a
+              href={safePr}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="ui-badge ui-badge-accent mono"
+              style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 10.5, textDecoration: "none" }}
+            >
+              <span>{formatExternalPrChipLabel(safePr)}</span>
+              <ExternalLink size={10} />
+            </a>
+          )}
+        </div>
+        {ext.summary && (
+          <div
+            style={{
+              fontSize: 12,
+              lineHeight: 1.5,
+              color: "var(--text-secondary)",
+              background: "var(--bg-subtle)",
+              borderRadius: "var(--radius-sm)",
+              padding: "6px 8px",
+              whiteSpace: "pre-wrap",
+              wordBreak: "break-word",
+            }}
+          >
+            {ext.summary}
+          </div>
+        )}
+      </div>
+    );
+  })() : null;
+
   // =========================================================================
   // Maximized Mode (Full-Screen 2x2 Linked Layout)
   // =========================================================================
@@ -667,10 +819,15 @@ export function InspectorCollaborationPanel({
                 trace={trace}
                 activeSessionId={activeSessionId}
                 selectedBotId={selectedBot?.botId ?? null}
+                selectedExternalDelegationId={selectedExternalId}
                 metric={metric}
                 mode="expanded"
                 onSelectBot={onSelectBot}
+                onSelectExternalDelegation={(id) =>
+                  setSelectedExternalId((prev) => (prev === id ? null : id))
+                }
               />
+              {selectedExternalDetailCard}
             </section>
 
             <section
@@ -759,6 +916,11 @@ export function InspectorCollaborationPanel({
                 </div>
 
                 {anomalyBadgesRow}
+
+                {/* Native Provider Subagents surfaced alongside cross-bot delegations */}
+                {nativeSubagentLanes.length > 0 && (
+                  <SubagentSwimlanes lanes={nativeSubagentLanes} compact={false} />
+                )}
 
                 {/* Selected Bot Generation / Session List */}
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -1072,10 +1234,15 @@ export function InspectorCollaborationPanel({
             trace={trace}
             activeSessionId={activeSessionId}
             selectedBotId={selectedBot?.botId ?? null}
+            selectedExternalDelegationId={selectedExternalId}
             metric={metric}
             mode="compact"
             onSelectBot={onSelectBot}
+            onSelectExternalDelegation={(id) =>
+              setSelectedExternalId((prev) => (prev === id ? null : id))
+            }
           />
+          {selectedExternalDetailCard}
           <TokenFinOpsSankey
             trace={trace}
             metric={metric}
@@ -1231,6 +1398,11 @@ export function InspectorCollaborationPanel({
             </div>
 
             {anomalyBadgesRow}
+
+            {/* Native Provider Subagents surfaced alongside cross-bot delegations */}
+            {nativeSubagentLanes.length > 0 && (
+              <SubagentSwimlanes lanes={nativeSubagentLanes} compact={true} />
+            )}
 
             {/* Selected Session Full Event / Conversation Stream */}
             <div style={{ borderTop: "1px solid var(--border-hairline)", paddingTop: 10 }}>

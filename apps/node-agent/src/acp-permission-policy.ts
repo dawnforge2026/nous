@@ -1,4 +1,19 @@
-import type { AcpPermissionPolicy, ApprovalDecision, PermissionLevel } from "@nous/protocol";
+import { posix, win32 } from "node:path";
+import {
+  DEFAULT_PROTECTED_BRANCH_PATTERNS,
+  formatApprovalGrantScopeHint,
+  inspectApprovalRuleOverrides,
+  isHardL2Rule,
+  parseApprovalTargetScope,
+  type AcpPermissionPolicy,
+  type ApprovalDecision,
+  type ApprovalRiskTier,
+  type ApprovalRuleOverride,
+  type ApprovalRulesConfig,
+  type PermissionLevel,
+} from "@nous/protocol";
+import { resolveCanonicalPath, type AllowedRootsCheckOptions } from "./allowed-roots.js";
+import { evaluateReadOnlyRootsForAcpRequest } from "./readonly-guard.js";
 
 export interface AcpPermissionPromptInput {
   title: string;
@@ -10,7 +25,19 @@ export interface AcpPermissionEvaluationInput {
   permissionLevel: PermissionLevel;
   policy: AcpPermissionPolicy;
   req: AcpPermissionPromptInput;
+  /** Optional turn working directory for `readOnlyRoots` relative-path enforcement. */
+  cwd?: string;
+  /** Optional profile-level read-only directories (writes/edits/mutating shell commands hard-denied). */
+  readOnlyRoots?: readonly string[];
   customL2Patterns?: string[];
+  /** Optional merged Node + Bot fine-grained approval rules (`safeCleanRoots`, `protectedBranchPatterns`, `ruleOverrides`). */
+  approvalRules?: ApprovalRulesConfig;
+  /** Optional current Git branch name for classifying bare `git push` safely. */
+  currentBranch?: string;
+  /** Optional callback to check whether a scoped Soft L2 grant already covers `(matchedRule, targetScope)`. */
+  isSoftGrantActive?: (matchedRule: string, targetScope: string) => boolean;
+  /** Optional filesystem overrides for deterministic path tests. */
+  pathOpts?: AllowedRootsCheckOptions;
 }
 
 export type AcpPermissionVerdict =
@@ -22,6 +49,9 @@ export type AcpPermissionVerdict =
       reason: string;
       matchedRule?: string;
       matchedSnippet?: string;
+      denyAllowSession?: boolean;
+      riskTier?: ApprovalRiskTier;
+      grantScopeHint?: string;
     };
 
 const SHELL_INPUT_KEYS = ["command", "cmd", "CommandLine", "script"] as const;
@@ -38,41 +68,64 @@ const TITLE_SHELL_PREFIX_RE = /^(?:run\s+shell|execute|command|bash|shell)\s*:\s
 interface HighRiskL2Rule {
   id: string;
   pattern: RegExp;
+  riskTier: ApprovalRiskTier;
+  /** If true, match against unmasked SQL client lines as well as masked lines. */
+  preserveSqlQuotes?: boolean;
 }
 
-/**
- * Default high-risk command rules that require synchronous Owner L2 approval under `auto_l1`.
- * Recursive-force `rm` (`rm_recursive_force`) is evaluated via dedicated segment-aware `/tmp/<subdir>` validation below.
- */
 const GIT_OPT_ARG_SRC = `(?:[^\\s"'\`;&|]|"[^"\\r\\n]*"|'[^'\\r\\n]*')+`;
 const GIT_GLOBAL_OPTS_SRC = `(?:\\s+(?:(?:-[Cc]|--(?:git-dir|work-tree|namespace|config-env|super-prefix|attr-source))\\s+${GIT_OPT_ARG_SRC}|(?:-[Cc]${GIT_OPT_ARG_SRC}|--(?:git-dir|work-tree|namespace|config-env|super-prefix|exec-path|attr-source)=${GIT_OPT_ARG_SRC})|(?:-[pP]|--(?:no-pager|paginate|bare|no-replace-objects|no-lazy-fetch|no-optional-locks|no-advice|exec-path|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs))))*`;
 
 const GIT_SUBCMD_FLAGS_SRC = `(?:\\s+(?:-[a-zA-Z]+|--[a-z][a-z0-9-]*(?:=[^\\s"'\`;&|]+)?))*`;
 const SHELL_ENV_PREFIX_SRC = `(?:(?:(?:\\/[a-z0-9._-]+)+\\/)?env(?:\\s+(?:-[a-zA-Z0-9-]+|[A-Za-z_][A-Za-z0-9_]*=[^\\s;&|]*))*\\s+)?`;
+const SHELL_ASSIGN_PREFIX_SRC = `(?:[A-Za-z_][A-Za-z0-9_]*=(?:[^\\s"'\`;&|]*|"[^"\\r\\n]*"|'[^'\\r\\n]*')\\s+)*`;
+const CMD_POS_PREFIX_SRC = `(?:^|[;&|]\\s*)${SHELL_ASSIGN_PREFIX_SRC}${SHELL_ENV_PREFIX_SRC}(?:(?:\\/[a-z0-9._-]+)+\\/)?`;
 
+/**
+ * Default high-risk command rules evaluated against quote-aware, command-position-anchored shell text.
+ * - `git push` is classified separately into `git_push_dangerous` (Hard L2) vs `git_push_feature` (Soft L2).
+ * - `rm -rf`, PowerShell `Remove-Item -Recurse -Force`, and Windows `rmdir /s` are evaluated separately
+ *   with cross-platform safe temp/clean root validation.
+ */
 const DEFAULT_HIGH_RISK_L2_RULES: readonly HighRiskL2Rule[] = [
-  { id: "git_push", pattern: new RegExp(`\\bgit${GIT_GLOBAL_OPTS_SRC}\\s+push\\b`, "i") },
   {
     id: "git_reset_hard",
-    pattern: new RegExp(`\\bgit${GIT_GLOBAL_OPTS_SRC}\\s+reset${GIT_SUBCMD_FLAGS_SRC}\\s+--hard\\b`, "i"),
+    riskTier: "hard_l2",
+    pattern: new RegExp(
+      `\\bgit${GIT_GLOBAL_OPTS_SRC}\\s+reset${GIT_SUBCMD_FLAGS_SRC}\\s+--hard\\b`,
+      "i",
+    ),
   },
   {
     id: "git_clean_force",
+    riskTier: "hard_l2",
     pattern: new RegExp(
       `\\bgit${GIT_GLOBAL_OPTS_SRC}\\s+clean${GIT_SUBCMD_FLAGS_SRC}\\s+(?:-[a-zA-Z]*f[a-zA-Z]*|--force\\b)`,
       "i",
     ),
   },
-  { id: "powershell_remove_item_force", pattern: /\b(?:remove-item|ri)\b.*(?:-recurse|-force)/i },
-  { id: "windows_rmdir_s", pattern: /\brmdir\s+\/s\b/i },
-  { id: "privilege_escalation", pattern: /(?:^|[;&|]\s*)(?:sudo|doas)\s+/i },
+  {
+    id: "privilege_escalation",
+    riskTier: "hard_l2",
+    pattern: new RegExp(`${CMD_POS_PREFIX_SRC}(?:sudo|doas)\\s+`, "i"),
+  },
   {
     id: "system_destructive_cmd",
-    pattern: /\b(?:mkfs(?:\.[a-z0-9]+)?|dd\s+if=|shutdown\b|reboot\b|halt\b|poweroff\b)/i,
+    riskTier: "hard_l2",
+    // Strictly anchored to shell command position (never matches `srv.shutdown`, `--shutdown`, `->halt`, `::reboot`, etc.)
+    pattern: new RegExp(
+      `${CMD_POS_PREFIX_SRC}(?:mkfs(?:\\.[a-z0-9]+)?(?=$|[\\s;&|]|\\$IFS|\\$\\{IFS)|dd(?:\\s+[^;&|\\r\\n]*?)?\\s+if=|(?:shutdown|reboot|halt|poweroff)(?=$|[\\s;&|]))`,
+      "i",
+    ),
   },
-  { id: "chmod_recursive_777", pattern: /\bchmod\s+-R\s+777\b/i },
+  {
+    id: "chmod_recursive_777",
+    riskTier: "hard_l2",
+    pattern: new RegExp(`${CMD_POS_PREFIX_SRC}chmod\\s+-[a-zA-Z]*R[a-zA-Z]*\\s+777\\b`, "i"),
+  },
   {
     id: "remote_script_pipe_shell",
+    riskTier: "hard_l2",
     pattern: new RegExp(
       `\\b(?:curl|wget)\\b(?:[^;\\r\\n|"']|\\|(?!\\|)|"[^"\\r\\n]*"|'[^'\\r\\n]*')*(?<!\\|)\\|(?!\\|)&?\\s*${SHELL_ENV_PREFIX_SRC}(?:(?:\\/[a-z0-9._-]+)+\\/)?(?:ba|z|da|k)?sh\\b`,
       "i",
@@ -80,6 +133,7 @@ const DEFAULT_HIGH_RISK_L2_RULES: readonly HighRiskL2Rule[] = [
   },
   {
     id: "remote_script_process_sub",
+    riskTier: "hard_l2",
     pattern: new RegExp(
       `(?:^|[\\s;&|])${SHELL_ENV_PREFIX_SRC}(?:(?:\\/[a-z0-9._-]+)+\\/)?(?:ba|z|da|k)?sh\\b[^\\r\\n;&]*<\\(\\s*(?:curl|wget)\\b`,
       "i",
@@ -87,39 +141,43 @@ const DEFAULT_HIGH_RISK_L2_RULES: readonly HighRiskL2Rule[] = [
   },
   {
     id: "remote_script_eval",
+    riskTier: "hard_l2",
     pattern: /\beval\b[^\r\n;&]*(?:\$\(\s*(?:curl|wget)\b|`\s*(?:curl|wget)\b)/i,
   },
-  { id: "sql_destructive_ddl", pattern: /\b(?:drop\s+(?:table|database)|truncate\s+table)\b/i },
+  {
+    id: "sql_destructive_ddl",
+    riskTier: "hard_l2",
+    preserveSqlQuotes: true,
+    pattern: /\b(?:drop\s+(?:table|database)|truncate\s+table)\b/i,
+  },
 ];
 
 const RECURSIVE_FORCE_RM_FAST_RE =
   /\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|-r\s+-f|-f\s+-r|--recursive\s+--force|--force\s+--recursive)\b/i;
 
 /**
- * Shell metacharacters forbidden anywhere inside an `rm` segment exempted as L1 `/tmp/<subdir>`:
+ * Shell metacharacters forbidden anywhere inside an `rm` segment exempted as L1 safe clean target:
  * quotes, escapes, variable/command expansion, globs, braces, subshells, redirections, comments, NUL.
  */
 const FORBIDDEN_RM_SEGMENT_META_RE = /['"`\\$(){}[\]*?~!<>\0#]/;
+const FORBIDDEN_WIN_CLEAN_META_RE = /['"`$(){}[\]*?~!<>\0#]/;
 
 const ALLOWED_RM_SHORT_FLAG_RE = /^-[rfRvdiI]+$/;
 const ALLOWED_RM_LONG_FLAGS = new Set(["--recursive", "--force", "--verbose", "--dir"]);
-const SAFE_TMP_PATH_SEGMENT_RE = /^[A-Za-z0-9._@+:-]+$/;
+const SAFE_PATH_SEGMENT_RE = /^[A-Za-z0-9._@+:-]+$/;
 
 const POLICY_SECRET_PATTERNS: ReadonlyArray<{
   regex: RegExp;
   replacement: string;
 }> = [
-  // Full PEM private key blocks (single-line or multi-line)
   {
     regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
     replacement: "[REDACTED_SECRET]",
   },
-  // Truncated PEM private key headers/blocks (missing END delimiter)
   {
     regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[A-Za-z0-9+/=\s\\-]*/g,
     replacement: "[REDACTED_SECRET]",
   },
-  // GitHub tokens (ghp_/gho_/ghu_/ghs_/ghr_ 12+ chars and fine-grained github_pat_)
   {
     regex: /\bgh[pousr]_[A-Za-z0-9_]{12,}\b/g,
     replacement: "[REDACTED_SECRET]",
@@ -128,37 +186,30 @@ const POLICY_SECRET_PATTERNS: ReadonlyArray<{
     regex: /\bgithub_pat_[A-Za-z0-9_]{12,}\b/g,
     replacement: "[REDACTED_SECRET]",
   },
-  // Telegram bot tokens (bare or Telegram Bot API `/bot<token>` URL form)
   {
     regex: /(?<![A-Za-z0-9_])(bot)?\d{8,12}:[A-Za-z0-9_-]{30,}\b/g,
     replacement: "$1[REDACTED_SECRET]",
   },
-  // OpenAI / Anthropic API keys (sk-)
   {
     regex: /\bsk-[A-Za-z0-9_-]{16,}\b/g,
     replacement: "[REDACTED_SECRET]",
   },
-  // Slack tokens
   {
     regex: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
     replacement: "[REDACTED_SECRET]",
   },
-  // AWS access keys
   {
     regex: /\bAKIA[0-9A-Z]{16}\b/g,
     replacement: "[REDACTED_SECRET]",
   },
-  // Nous Hub hex API tokens
   {
     regex: /\bnous_[a-f0-9]{16,}\b/g,
     replacement: "[REDACTED_SECRET]",
   },
-  // URL embedded credentials (https://user:pass@host)
   {
     regex: /(https?:\/\/[^/\s:@]+:)(?!\[REDACTED)([^@\s]+)(@)/gi,
     replacement: "$1[REDACTED_SECRET]$3",
   },
-  // Bearer / Authorization Token headers
   {
     regex: /\b(Bearer\s+)(?!\$|\[REDACTED)[A-Za-z0-9._~+/-]{8,}=*/gi,
     replacement: "$1[REDACTED_SECRET]",
@@ -167,7 +218,6 @@ const POLICY_SECRET_PATTERNS: ReadonlyArray<{
     regex: /\b(Authorization\s*:\s*Token\s+)(?!\$|\[REDACTED)[A-Za-z0-9._~+/-]{8,}=*/gi,
     replacement: "$1[REDACTED_SECRET]",
   },
-  // Explicit credential assignments (password, token, secret, api_key, etc.)
   {
     regex:
       /((?:[A-Z0-9_-]*[_-])?(?:api[_-]?key|app[_-]?secret|bot[_-]?token|auth[_-]?token|access[_-]?token|private[_-]?key|secret|token|password|passwd|credential)\s*[:=]\s*["']?)(?!\$|\[REDACTED)([^\s"'`;&|]{6,})(["']?)/gi,
@@ -339,7 +389,7 @@ function formatMatchedSnippet(rawLine: string, matchIndex = 0, matchLength = 0):
   const leadTrim = redactedLine.length - redactedLine.trimStart().length;
   const relStart = Math.max(0, effectiveIndex - leadTrim);
   const relEnd = Math.min(collapsed.length, relStart + Math.max(1, effectiveLength));
-  const targetLen = MAX_MATCHED_SNIPPET_CHARS - 2; // room for leading/trailing ellipsis
+  const targetLen = MAX_MATCHED_SNIPPET_CHARS - 2;
   let start = Math.max(0, Math.floor((relStart + relEnd) / 2 - targetLen / 2));
   if (start + targetLen > collapsed.length) {
     start = Math.max(0, collapsed.length - targetLen);
@@ -350,12 +400,20 @@ function formatMatchedSnippet(rawLine: string, matchIndex = 0, matchLength = 0):
   return `${prefix}${collapsed.slice(start, end)}${suffix}`.slice(0, MAX_MATCHED_SNIPPET_CHARS);
 }
 
+function areSafeSegments(segments: string[]): boolean {
+  if (segments.length === 0) return false;
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") return false;
+    if (!SAFE_PATH_SEGMENT_RE.test(seg)) return false;
+  }
+  return true;
+}
+
 /**
  * Returns `true` ONLY when `target` is a strictly safe subdirectory path beneath `/tmp/`:
  * - Starts with `/tmp/` followed by at least one non-empty path segment (e.g. `/tmp/build-dir`, `/tmp/a/b`)
- * - Rejects any trailing `/` (blocks symlink directory traversal such as `/tmp/ok/`),
- *   `/tmp`, `/tmp/`, `/tmp///`, `/tmp/.`, `/tmp/./`, any `.` or `..` path segment,
- *   empty internal segments (`//`), wildcards/globs, variable/command expansions, quotes, and escapes.
+ * - Rejects any trailing `/`, `/tmp`, `/tmp/`, `/tmp///`, `.` or `..` segments, empty internal segments (`//`),
+ *   wildcards/globs, variable/command expansions, quotes, and escapes.
  */
 export function isSafeTmpSubdirTarget(target: string): boolean {
   if (target.endsWith("/")) return false;
@@ -363,13 +421,120 @@ export function isSafeTmpSubdirTarget(target: string): boolean {
   if (/(^|\/)\.\.?(\/|$)/.test(target)) return false;
   const rest = target.slice("/tmp/".length);
   if (rest.length === 0) return false;
-  const segments = rest.split("/");
-  if (segments.length === 0) return false;
-  for (const seg of segments) {
-    if (!seg || seg === "." || seg === "..") return false;
-    if (!SAFE_TMP_PATH_SEGMENT_RE.test(seg)) return false;
+  return areSafeSegments(rest.split("/"));
+}
+
+function isWindowsStylePath(p: string): boolean {
+  return /^[a-zA-Z]:[\\/]/.test(p) || /^%(?:TEMP|TMP)%[\\/]/i.test(p);
+}
+
+/**
+ * Cross-platform fail-closed validator for safe recursive delete targets:
+ * - POSIX `/tmp/<subdir>`
+ * - macOS `/private/tmp/<subdir>`, `/var/folders/<x>/<y>/T/<subdir>`, `/private/var/folders/<x>/<y>/T/<subdir>`
+ * - Windows `<Drive>:\Windows\Temp\<subdir>`, `<Drive>:\Users\<user>\AppData\Local\Temp\<subdir>`, `%TEMP%\<subdir>`, `%TMP%\<subdir>`
+ * - Configured `safeCleanRoots` (strict child only — NEVER deleting the root itself, NEVER allowing trailing slash,
+ *   `..`, wildcards, empty segments, or symlink escapes outside the canonical root!).
+ */
+export function isSafeCleanTarget(
+  target: string,
+  safeCleanRoots?: readonly string[],
+  pathOpts?: AllowedRootsCheckOptions,
+): boolean {
+  if (!target || target.endsWith("/") || target.endsWith("\\")) return false;
+  if (FORBIDDEN_WIN_CLEAN_META_RE.test(target)) return false;
+
+  // 1. Windows `%TEMP%\<subdir>` or `%TMP%\<subdir>` (strict child only, no extra `%`)
+  const envTempMatch = /^%(?:TEMP|TMP)%([\\/])(.+)$/i.exec(target);
+  if (envTempMatch) {
+    const rest = envTempMatch[2]!;
+    if (rest.includes("%") || rest.includes("//") || rest.includes("\\\\")) return false;
+    return areSafeSegments(rest.split(/[\\/]/));
   }
-  return true;
+  if (target.includes("%")) return false;
+
+  // 2. Built-in POSIX / macOS temp roots (must NOT contain backslashes)
+  if (!target.includes("\\")) {
+    if (isSafeTmpSubdirTarget(target)) return true;
+
+    if (target.startsWith("/private/tmp/")) {
+      const rest = target.slice("/private/tmp/".length);
+      if (areSafeSegments(rest.split("/"))) return true;
+    }
+
+    const macVarFoldersMatch = /^\/(?:private\/)?var\/folders\/([^/]+)\/([^/]+)\/T\/(.+)$/.exec(target);
+    if (macVarFoldersMatch) {
+      const [, segA, segB, rest] = macVarFoldersMatch;
+      if (
+        segA &&
+        segB &&
+        rest &&
+        areSafeSegments([segA, segB, ...rest.split("/")])
+      ) {
+        return true;
+      }
+    }
+  }
+
+  // 3. Built-in Windows temp roots (`C:\Windows\Temp\<subdir>` and `C:\Users\<user>\AppData\Local\Temp\<subdir>`)
+  if (/^[a-zA-Z]:[\\/]/.test(target)) {
+    if (target.includes("//") || target.includes("\\\\")) return false;
+    const winTempMatch = /^[a-zA-Z]:[\\/]Windows[\\/]Temp[\\/](.+)$/i.exec(target);
+    if (winTempMatch) {
+      if (areSafeSegments(winTempMatch[1]!.split(/[\\/]/))) return true;
+    }
+    const winUserTempMatch =
+      /^[a-zA-Z]:[\\/]Users[\\/]([^\\/]+)[\\/]AppData[\\/]Local[\\/]Temp[\\/](.+)$/i.exec(target);
+    if (winUserTempMatch) {
+      const userSeg = winUserTempMatch[1]!;
+      const rest = winUserTempMatch[2]!;
+      if (areSafeSegments([userSeg, ...rest.split(/[\\/]/)])) return true;
+    }
+  }
+
+  // 4. Declarative `safeCleanRoots` (must be strict child, canonicalized against symlink/traversal escapes)
+  const cleanRoots = (safeCleanRoots ?? []).map((r) => r.trim()).filter(Boolean);
+  if (cleanRoots.length === 0) return false;
+
+  // Reject any raw `..` / `.` segments or double slashes BEFORE canonicalization
+  const targetIsWin = isWindowsStylePath(target);
+  if (!targetIsWin && (!target.startsWith("/") || target.includes("\\") || target.includes("//"))) {
+    return false;
+  }
+  if (targetIsWin && (target.includes("//") || target.includes("\\\\"))) {
+    return false;
+  }
+  const rawParts = targetIsWin
+    ? target.slice(3).split(/[\\/]/)
+    : target.slice(1).split("/");
+  if (!areSafeSegments(rawParts)) return false;
+
+  const normTarget = resolveCanonicalPath(target, pathOpts);
+  for (const rawRoot of cleanRoots) {
+    const rootIsWin = isWindowsStylePath(rawRoot);
+    if (rootIsWin !== targetIsWin) continue;
+    const normRoot = resolveCanonicalPath(rawRoot, pathOpts);
+    const pathMod = rootIsWin ? win32 : posix;
+    const cmpRoot = rootIsWin ? normRoot.toLowerCase() : normRoot;
+    const cmpTarget = rootIsWin ? normTarget.toLowerCase() : normTarget;
+    const rel = pathMod.relative(cmpRoot, cmpTarget);
+    if (
+      rel === "" ||
+      rel === "." ||
+      rel === ".." ||
+      rel.startsWith("..") ||
+      pathMod.isAbsolute(rel) ||
+      /^[a-zA-Z]:/.test(rel)
+    ) {
+      continue;
+    }
+    const relSegs = rel.split(/[\\/]/);
+    if (areSafeSegments(relSegs)) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function hasRecursiveForceRmDirect(segment: string): boolean {
@@ -390,7 +555,6 @@ function hasRecursiveForceRm(segment: string): boolean {
   if (hasRecursiveForceRmDirect(segment)) {
     return true;
   }
-  // Catch obfuscated shell quoting/escaping such as `r"m" -rf /var/data`, `rm -""rf /var/data`, or `r\m -rf /var/data`
   if (/['"\\]/.test(segment)) {
     const deobfuscated = segment
       .replace(/['"]/g, "")
@@ -423,11 +587,17 @@ function hasIfsObfuscatedHighRiskCommand(segment: string): boolean {
   return false;
 }
 
-/**
- * Fail-closed check for `rm` combined with unquoted `${...}` / `$(...)` parameter or command
- * expansion (or `$VAR` glued directly to `rm` without whitespace), such as `rm${u:- }-rf${u:- }/`.
- * Quoted expansions like `rm -f "${TMP_FILE}"` remain allowed.
- */
+function isDoubleQuoteEscapable(next: string | undefined): boolean {
+  return (
+    next === '"' ||
+    next === "\\" ||
+    next === "$" ||
+    next === "`" ||
+    next === "\n" ||
+    next === "\r"
+  );
+}
+
 function hasRmWithUnquotedExpansion(segment: string): boolean {
   let quote: "'" | '"' | null = null;
   let escaped = false;
@@ -444,17 +614,12 @@ function hasRmWithUnquotedExpansion(segment: string): boolean {
       continue;
     }
     if (quote === "'") {
-      if (ch === "'") {
-        quote = null;
-      }
+      if (ch === "'") quote = null;
       continue;
     }
     if (quote === '"') {
-      if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        quote = null;
-      }
+      if (ch === "\\" && isDoubleQuoteEscapable(segment[i + 1])) escaped = true;
+      else if (ch === '"') quote = null;
       continue;
     }
     if (ch === "\\") {
@@ -480,7 +645,6 @@ function hasRmWithUnquotedExpansion(segment: string): boolean {
     return true;
   }
 
-  // Also catch quoted-verb obfuscation like `r"m"${u:- }-rf /` at command position
   const firstWordMatch = /^\s*(?:[A-Za-z_][A-Za-z0-9_]*=[^\s]*\s+)*([^\s$]+)/.exec(segment);
   if (firstWordMatch) {
     const deobfVerb = firstWordMatch[1]!
@@ -497,9 +661,13 @@ function hasRmWithUnquotedExpansion(segment: string): boolean {
 /**
  * Fail-closed validator for a single shell command segment matching recursive-force `rm`.
  * Returns `true` ONLY if the segment is a plain `rm` invocation with allowed flags whose
- * EVERY target operand strictly passes `isSafeTmpSubdirTarget`.
+ * EVERY target operand strictly passes `isSafeCleanTarget`.
  */
-function isSafeRmTmpSubdirSegment(segment: string): boolean {
+function isSafeRmCleanSegment(
+  segment: string,
+  safeCleanRoots?: readonly string[],
+  pathOpts?: AllowedRootsCheckOptions,
+): boolean {
   const trimmed = segment.trim();
   if (!trimmed) return false;
   if (FORBIDDEN_RM_SEGMENT_META_RE.test(trimmed)) return false;
@@ -527,7 +695,7 @@ function isSafeRmTmpSubdirSegment(segment: string): boolean {
         if (ALLOWED_RM_SHORT_FLAG_RE.test(tok) || ALLOWED_RM_LONG_FLAGS.has(tok)) {
           continue;
         }
-        return false; // Unknown or dangerous flag (e.g. --no-preserve-root)
+        return false;
       }
     }
     seenOperand = true;
@@ -535,34 +703,444 @@ function isSafeRmTmpSubdirSegment(segment: string): boolean {
   }
 
   if (targets.length === 0) return false;
-  return targets.every((t) => isSafeTmpSubdirTarget(t));
+  return targets.every((t) => isSafeCleanTarget(t, safeCleanRoots, pathOpts));
+}
+
+const POWERSHELL_REMOVE_ITEM_CMD_RE =
+  /^\s*(?:(?:powershell|pwsh)(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*)?(?:remove-item|ri)(?=\s)/i;
+
+function evaluatePowerShellRemoveItemSegment(
+  rawSegment: string,
+  maskedSegment: string,
+  safeCleanRoots?: readonly string[],
+  pathOpts?: AllowedRootsCheckOptions,
+): boolean {
+  if (!POWERSHELL_REMOVE_ITEM_CMD_RE.test(maskedSegment)) {
+    return false;
+  }
+  const hasPowerShellFlag = /\s-(?:recurse|force)\b/i.test(maskedSegment);
+  if (!hasPowerShellFlag) {
+    return false;
+  }
+
+  // Check whether EVERY target path in the raw segment is strictly within safe temp / safeCleanRoots
+  const trimmed = rawSegment.trim();
+  if (FORBIDDEN_WIN_CLEAN_META_RE.test(trimmed)) {
+    return true; // Unsafe metachars/globs -> Soft L2
+  }
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  let i = 0;
+  // Skip optional powershell / pwsh launcher prefix
+  if (/^(?:powershell|pwsh)(?:\.exe)?$/i.test(tokens[0] ?? "")) {
+    i++;
+    while (i < tokens.length && tokens[i]!.startsWith("-")) i++;
+  }
+  if (!/^(?:remove-item|ri)$/i.test(tokens[i] ?? "")) {
+    return true;
+  }
+  i++;
+
+  const targets: string[] = [];
+  for (; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    const lower = tok.toLowerCase();
+    if (lower === "-recurse" || lower === "-force" || lower === "-verbose" || lower === "-confirm:$false") {
+      continue;
+    }
+    if ((lower === "-path" || lower === "-literalpath") && tokens[i + 1]) {
+      targets.push(tokens[i + 1]!);
+      i++;
+      continue;
+    }
+    if (lower.startsWith("-path:") || lower.startsWith("-literalpath:")) {
+      targets.push(tok.slice(tok.indexOf(":") + 1));
+      continue;
+    }
+    if (tok.startsWith("-")) {
+      return true; // Unknown flag -> fail-closed to Soft L2
+    }
+    targets.push(tok);
+  }
+
+  if (targets.length === 0) return true;
+  const allSafe = targets.every((t) => isSafeCleanTarget(t, safeCleanRoots, pathOpts));
+  return !allSafe;
+}
+
+const WINDOWS_RMDIR_S_CMD_RE =
+  /^\s*(?:cmd(?:\.exe)?\s+\/c\s+)?(?:rmdir|rd)\s+(?:\/[sq]\s+)*\/s\b/i;
+
+function evaluateWindowsRmdirSegment(
+  rawSegment: string,
+  maskedSegment: string,
+  safeCleanRoots?: readonly string[],
+  pathOpts?: AllowedRootsCheckOptions,
+): boolean {
+  if (!WINDOWS_RMDIR_S_CMD_RE.test(maskedSegment)) {
+    return false;
+  }
+  const trimmed = rawSegment.trim();
+  if (FORBIDDEN_WIN_CLEAN_META_RE.test(trimmed)) {
+    return true;
+  }
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  let i = 0;
+  if (/^cmd(?:\.exe)?$/i.test(tokens[0] ?? "") && /^\/c$/i.test(tokens[1] ?? "")) {
+    i = 2;
+  }
+  if (!/^(?:rmdir|rd)$/i.test(tokens[i] ?? "")) {
+    return true;
+  }
+  i++;
+  const targets: string[] = [];
+  for (; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (/^\/[sq]$/i.test(tok)) continue;
+    if (tok.startsWith("/")) return true;
+    targets.push(tok);
+  }
+  if (targets.length === 0) return true;
+  return !targets.every((t) => isSafeCleanTarget(t, safeCleanRoots, pathOpts));
+}
+
+function globMatchesBranch(pattern: string, branch: string): boolean {
+  const cleanPat = pattern.trim();
+  if (!cleanPat) return false;
+  const escaped = cleanPat.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${escaped}$`, "i").test(branch.trim());
+}
+
+function isProtectedBranch(branch: string, protectedBranchPatterns: readonly string[]): boolean {
+  const clean = branch.trim().replace(/^refs\/heads\//i, "");
+  if (!clean) return true;
+  const patterns =
+    protectedBranchPatterns.length > 0
+      ? protectedBranchPatterns
+      : DEFAULT_PROTECTED_BRANCH_PATTERNS;
+  return patterns.some((p) => globMatchesBranch(p, clean));
+}
+
+function tokenizeSimpleShellWords(segment: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  let has = false;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      has = true;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else cur += ch;
+      has = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && isDoubleQuoteEscapable(segment[i + 1])) escaped = true;
+      else if (ch === '"') quote = null;
+      else cur += ch;
+      has = true;
+      continue;
+    }
+    if (ch === "\\") {
+      const next = segment[i + 1];
+      if (
+        /(?:^|=)[a-zA-Z]:/.test(cur) ||
+        cur.startsWith("\\\\") ||
+        cur.includes("=\\\\") ||
+        (next && /[A-Za-z0-9._~-]/.test(next) && cur.includes("\\"))
+      ) {
+        cur += ch;
+        has = true;
+        continue;
+      }
+      escaped = true;
+      has = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      has = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (has) {
+        out.push(cur);
+        cur = "";
+        has = false;
+      }
+      continue;
+    }
+    cur += ch;
+    has = true;
+  }
+  if (has) out.push(cur);
+  return out;
+}
+
+const GIT_PUSH_DETECT_RE = new RegExp(`\\bgit${GIT_GLOBAL_OPTS_SRC}\\s+push\\b`, "i");
+
+interface GitPushClassification {
+  ruleId: "git_push_dangerous" | "git_push_feature";
+  riskTier: ApprovalRiskTier;
+  targetScope: string;
+}
+
+const GIT_GLOBAL_VALUE_FLAGS = new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--config-env",
+  "--super-prefix",
+  "--attr-source",
+]);
+
+const GIT_PUSH_VALUE_FLAGS = new Set([
+  "-o",
+  "--push-option",
+  "--receive-pack",
+  "--exec",
+  "--repo",
+  "--signed",
+]);
+
+function classifyGitPushSegment(
+  rawSegment: string,
+  maskedSegment: string,
+  protectedBranchPatterns: readonly string[],
+  currentBranch?: string,
+): GitPushClassification | null {
+  if (!GIT_PUSH_DETECT_RE.test(maskedSegment)) {
+    return null;
+  }
+
+  const tokens = tokenizeSimpleShellWords(rawSegment);
+  // Locate `git` verb (skip leading env vars / env / command wrappers)
+  let gitIdx = -1;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) continue;
+    const base = t.replace(/^.*[/\\]/, "").toLowerCase();
+    if (base === "env" || base === "command" || base === "builtin") {
+      if (base === "env") {
+        while (
+          i + 1 < tokens.length &&
+          (tokens[i + 1]!.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i + 1]!))
+        ) {
+          i++;
+        }
+      }
+      continue;
+    }
+    if (base === "git" || base === "git.exe") {
+      gitIdx = i;
+      break;
+    }
+    // Check if `git` appeared inside a wrapper like `bash -c "git push ..."`
+    if (base === "sh" || base === "bash" || base === "zsh" || base === "dash" || base === "ksh") {
+      const cIdx = tokens.findIndex((x) => x === "-c" || x === "-lc");
+      if (cIdx >= 0 && tokens[cIdx + 1]) {
+        const innerTokens = tokenizeSimpleShellWords(tokens[cIdx + 1]!);
+        const innerGit = innerTokens.findIndex((x) => /^(?:.*[/\\])?git(?:\.exe)?$/i.test(x));
+        if (innerGit >= 0) {
+          return classifyGitPushTokens(
+            innerTokens.slice(innerGit + 1),
+            protectedBranchPatterns,
+            currentBranch,
+          );
+        }
+      }
+    }
+    break;
+  }
+
+  if (gitIdx < 0) {
+    return { ruleId: "git_push_dangerous", riskTier: "hard_l2", targetScope: "*" };
+  }
+
+  return classifyGitPushTokens(tokens.slice(gitIdx + 1), protectedBranchPatterns, currentBranch);
+}
+
+function classifyGitPushTokens(
+  afterGit: string[],
+  protectedBranchPatterns: readonly string[],
+  currentBranch?: string,
+): GitPushClassification | null {
+  let idx = 0;
+  while (idx < afterGit.length) {
+    const a = afterGit[idx]!;
+    if (GIT_GLOBAL_VALUE_FLAGS.has(a)) {
+      idx += 2;
+      continue;
+    }
+    if (a.startsWith("-")) {
+      idx++;
+      continue;
+    }
+    break;
+  }
+
+  if ((afterGit[idx] ?? "").toLowerCase() !== "push") {
+    return null;
+  }
+
+  const pushArgs = afterGit.slice(idx + 1);
+  let dangerousFlag = false;
+  let hasRepoFlag = false;
+  const positional: string[] = [];
+  let afterDoubleDash = false;
+
+  for (let i = 0; i < pushArgs.length; i++) {
+    const a = pushArgs[i]!;
+    if (!afterDoubleDash && a === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && a.startsWith("-")) {
+      const lower = a.toLowerCase();
+      if (
+        lower === "--force" ||
+        lower === "-f" ||
+        lower === "--force-with-lease" ||
+        lower.startsWith("--force-with-lease=") ||
+        lower === "--force-if-includes" ||
+        lower === "--delete" ||
+        lower === "-d" ||
+        lower === "--mirror" ||
+        lower === "--all" ||
+        lower === "--prune" ||
+        lower === "--tags"
+      ) {
+        dangerousFlag = true;
+        continue;
+      }
+      if (!a.startsWith("--") && a.length > 2 && /[fd]/i.test(a.slice(1))) {
+        dangerousFlag = true;
+        continue;
+      }
+      if (lower === "--repo" && pushArgs[i + 1]) {
+        hasRepoFlag = true;
+        i++;
+        continue;
+      }
+      if (lower.startsWith("--repo=")) {
+        hasRepoFlag = true;
+        continue;
+      }
+      if (GIT_PUSH_VALUE_FLAGS.has(lower) && pushArgs[i + 1]) {
+        i++;
+        continue;
+      }
+      continue;
+    }
+    positional.push(a);
+  }
+
+  if (dangerousFlag) {
+    return { ruleId: "git_push_dangerous", riskTier: "hard_l2", targetScope: "*" };
+  }
+
+  const refspecs = hasRepoFlag ? positional : positional.slice(1);
+  if (refspecs.length === 0) {
+    // Bare `git push` or `git push origin`: allow Soft L2 ONLY if currentBranch is known and non-protected
+    const cleanBranch = currentBranch?.trim().replace(/^refs\/heads\//i, "");
+    if (cleanBranch && !isProtectedBranch(cleanBranch, protectedBranchPatterns)) {
+      return {
+        ruleId: "git_push_feature",
+        riskTier: "soft_l2",
+        targetScope: cleanBranch,
+      };
+    }
+    return { ruleId: "git_push_dangerous", riskTier: "hard_l2", targetScope: "*" };
+  }
+
+  const targetBranches: string[] = [];
+  for (const rawRef of refspecs) {
+    const ref = rawRef.trim();
+    if (!ref) continue;
+    // Leading `+` = force push; leading `:` = delete remote branch
+    if (ref.startsWith("+") || ref.startsWith(":")) {
+      return { ruleId: "git_push_dangerous", riskTier: "hard_l2", targetScope: "*" };
+    }
+    const colonIdx = ref.indexOf(":");
+    const rawTarget = colonIdx >= 0 ? ref.slice(colonIdx + 1).trim() : ref;
+    if (!rawTarget) {
+      return { ruleId: "git_push_dangerous", riskTier: "hard_l2", targetScope: "*" };
+    }
+    if (rawTarget.toLowerCase().startsWith("refs/tags/")) {
+      return { ruleId: "git_push_dangerous", riskTier: "hard_l2", targetScope: "*" };
+    }
+    let normalizedBranch = rawTarget.replace(/^refs\/heads\//i, "");
+    if (normalizedBranch === "HEAD" || normalizedBranch === "@") {
+      const cleanCurrent = currentBranch?.trim().replace(/^refs\/heads\//i, "");
+      if (!cleanCurrent) {
+        return { ruleId: "git_push_dangerous", riskTier: "hard_l2", targetScope: "*" };
+      }
+      normalizedBranch = cleanCurrent;
+    }
+    if (isProtectedBranch(normalizedBranch, protectedBranchPatterns)) {
+      return { ruleId: "git_push_dangerous", riskTier: "hard_l2", targetScope: "*" };
+    }
+    targetBranches.push(normalizedBranch);
+  }
+
+  if (targetBranches.length === 0) {
+    return { ruleId: "git_push_dangerous", riskTier: "hard_l2", targetScope: "*" };
+  }
+
+  return {
+    ruleId: "git_push_feature",
+    riskTier: "soft_l2",
+    targetScope: targetBranches.join(","),
+  };
 }
 
 function joinBackslashContinuations(text: string): string {
-  // Only join an odd trailing backslash before newline (even backslashes escape the backslash itself)
   return text.replace(/(?<!\\)((?:\\\\)*)\\\r?\n/g, "$1 ");
 }
 
 function spliceBackslashContinuations(text: string): string {
-  // POSIX shell splicing removes `\<newline>` completely (catches `r\\\nm -rf /var/data`)
   return text.replace(/(?<!\\)((?:\\\\)*)\\\r?\n/g, "$1");
+}
+
+interface ShellSegmentToken {
+  text: string;
+  separatorAfter: string;
+  startIndex: number;
 }
 
 interface ShellSegmentSplit {
   segments: string[];
+  detailedSegments: ShellSegmentToken[];
   hasUnclosedQuote: boolean;
 }
 
 /**
  * Character-by-character quote-aware shell segment splitter.
  * Tracks `'...'`, `"..."`, and `\` escapes outside single quotes (and inside double quotes)
- * so operators inside quoted arguments (e.g. `rm -r "a && b" -f /var/data`) never split the command.
+ * so operators inside quoted arguments never split the command, and records exact separators & offsets.
  */
 function splitShellSegments(line: string): ShellSegmentSplit {
   const segments: string[] = [];
+  const detailedSegments: ShellSegmentToken[] = [];
   let current = "";
+  let segStart = 0;
   let quote: "'" | '"' | null = null;
   let escaped = false;
+
+  const flush = (sep: string, nextStart: number) => {
+    segments.push(current);
+    detailedSegments.push({ text: current, separatorAfter: sep, startIndex: segStart });
+    current = "";
+    segStart = nextStart;
+  };
 
   for (let i = 0; i < line.length; i++) {
     const ch = line[i]!;
@@ -573,18 +1151,13 @@ function splitShellSegments(line: string): ShellSegmentSplit {
     }
     if (quote === "'") {
       current += ch;
-      if (ch === "'") {
-        quote = null;
-      }
+      if (ch === "'") quote = null;
       continue;
     }
     if (quote === '"') {
       current += ch;
-      if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        quote = null;
-      }
+      if (ch === "\\" && isDoubleQuoteEscapable(line[i + 1])) escaped = true;
+      else if (ch === '"') quote = null;
       continue;
     }
 
@@ -599,34 +1172,182 @@ function splitShellSegments(line: string): ShellSegmentSplit {
       continue;
     }
     if (ch === "#" && (i === 0 || /[\s;&|]/.test(line[i - 1]!))) {
-      // Unquoted shell comment runs to end of line; keep text for meta inspection without quote tracking
       current += line.slice(i);
       break;
     }
-    if ((ch === "&" && line[i + 1] === "&") || (ch === "|" && line[i + 1] === "|")) {
-      segments.push(current);
-      current = "";
+    if (
+      (ch === "&" && line[i + 1] === "&") ||
+      (ch === "|" && (line[i + 1] === "|" || line[i + 1] === "&"))
+    ) {
+      flush(line.slice(i, i + 2), i + 2);
       i += 1;
       continue;
     }
     if (ch === ";" || ch === "|" || ch === "&") {
-      segments.push(current);
-      current = "";
+      // Keep `>&1` / `2>&1` / `&>` redirection syntax inside the current segment
+      if (ch === "&" && (line[i - 1] === ">" || line[i + 1] === ">")) {
+        current += ch;
+        continue;
+      }
+      flush(ch, i + 1);
       continue;
     }
     current += ch;
   }
 
+  detailedSegments.push({ text: current, separatorAfter: "", startIndex: segStart });
   segments.push(current);
   return {
     segments,
+    detailedSegments,
     hasUnclosedQuote: quote !== null,
   };
+}
+
+const DATA_HEREDOC_CONSUMERS = new Set([
+  "cat",
+  "tee",
+  "python",
+  "python3",
+  "node",
+  "tsx",
+  "ts-node",
+  "deno",
+  "bun",
+  "ruby",
+  "perl",
+  "jq",
+  "awk",
+  "gawk",
+  "mawk",
+  "sed",
+  "grep",
+  "rg",
+  "wc",
+  "sort",
+  "head",
+  "tail",
+  "tr",
+  "cut",
+  "base64",
+  "xxd",
+  "diff",
+  "patch",
+  "git",
+  "gh",
+]);
+
+const EXEC_HEREDOC_CONSUMERS = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+  "fish",
+  "ash",
+  "csh",
+  "tcsh",
+  "powershell",
+  "pwsh",
+  "cmd",
+  "eval",
+  "source",
+  ".",
+  "ssh",
+  "sudo",
+  "doas",
+  "su",
+  "xargs",
+  "psql",
+  "mysql",
+  "mariadb",
+  "sqlite3",
+  "sqlcmd",
+  "clickhouse-client",
+  "duckdb",
+]);
+
+function extractSegmentCommandVerb(seg: string): string {
+  const words = tokenizeSimpleShellWords(seg);
+  let i = 0;
+  while (i < words.length) {
+    const w = words[i]!;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
+      i++;
+      continue;
+    }
+    const base = w.replace(/^.*[/\\]/, "").toLowerCase().replace(/\.exe$/, "");
+    if (base === "env") {
+      i++;
+      while (
+        i < words.length &&
+        (words[i]!.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]!))
+      ) {
+        i++;
+      }
+      continue;
+    }
+    if (base === "command" || base === "builtin" || base === "nohup" || base === "time") {
+      i++;
+      continue;
+    }
+    return base;
+  }
+  return "";
+}
+
+function isDataHeredocConsumerVerb(verb: string): boolean {
+  if (!verb) return false;
+  if (DATA_HEREDOC_CONSUMERS.has(verb)) return true;
+  if (/^python3(?:\.\d+)+$/.test(verb)) return true;
+  return false;
+}
+
+/**
+ * Classifies whether a heredoc introduced on `headingLine` feeds a non-shell data consumer
+ * (`cat`, `tee`, `python3`, `node`, `ruby`, `perl`, `jq`, `awk`, `sed`, or pure file redirection)
+ * vs an execution consumer (`sh`, `bash`, `zsh`, `powershell`, `eval`, `ssh`, SQL clients, or
+ * piped downstream into a shell like `cat <<'EOF' | bash`). Fail-closed!
+ */
+function classifyHeadingLineHeredocAsData(headingLine: string): boolean {
+  const { detailedSegments } = splitShellSegments(headingLine);
+  // Locate the segment containing `<<`
+  let hdSegIdx = -1;
+  for (let i = 0; i < detailedSegments.length; i++) {
+    if (/(?<!<)<<(?!<)/.test(detailedSegments[i]!.text)) {
+      hdSegIdx = i;
+      break;
+    }
+  }
+  if (hdSegIdx < 0) return false;
+
+  const hdSeg = detailedSegments[hdSegIdx]!;
+  const verb = extractSegmentCommandVerb(hdSeg.text);
+
+  // Explicit shell/SQL executors are NEVER data heredocs
+  if (EXEC_HEREDOC_CONSUMERS.has(verb)) return false;
+
+  // Check downstream piped segments (`|` or `|&`) after the heredoc command: if ANY pipes into a shell/exec consumer -> NOT data heredoc!
+  for (let j = hdSegIdx; j < detailedSegments.length - 1; j++) {
+    const sep = detailedSegments[j]!.separatorAfter;
+    if (sep !== "|" && sep !== "|&") break;
+    const nextVerb = extractSegmentCommandVerb(detailedSegments[j + 1]!.text);
+    if (!nextVerb || EXEC_HEREDOC_CONSUMERS.has(nextVerb)) {
+      return false;
+    }
+  }
+
+  // Must be a known non-shell data consumer (or pure redirection `<<'EOF' > file` with no command verb)
+  if (!verb && />/.test(hdSeg.text)) {
+    return true;
+  }
+  return isDataHeredocConsumerVerb(verb);
 }
 
 interface LogicalLineEntry {
   text: string;
   isHeredocBody: boolean;
+  isDataHeredoc: boolean;
 }
 
 function splitShellLogicalLines(text: string): {
@@ -634,12 +1355,27 @@ function splitShellLogicalLines(text: string): {
   hasUnclosedQuote: boolean;
 } {
   const lines: LogicalLineEntry[] = [];
-  const pendingHeredocs: Array<{ delimiter: string; stripTabs: boolean }> = [];
-  let activeHeredoc: { delimiter: string; stripTabs: boolean } | null = null;
+  const pendingHeredocs: Array<{ delimiter: string; stripTabs: boolean; isDataHeredoc: boolean }> = [];
+  let pendingForCurrentLine: Array<{ delimiter: string; stripTabs: boolean }> = [];
+  let activeHeredoc: { delimiter: string; stripTabs: boolean; isDataHeredoc: boolean } | null = null;
   let current = "";
   let quote: "'" | '"' | null = null;
   let escaped = false;
   let inComment = false;
+
+  const finishHeadingLine = () => {
+    lines.push({ text: current, isHeredocBody: false, isDataHeredoc: false });
+    if (pendingForCurrentLine.length > 0) {
+      const isData = classifyHeadingLineHeredocAsData(current);
+      for (const hd of pendingForCurrentLine) {
+        pendingHeredocs.push({ ...hd, isDataHeredoc: isData });
+      }
+      pendingForCurrentLine = [];
+    }
+    current = "";
+    inComment = false;
+    activeHeredoc = pendingHeredocs.shift() ?? null;
+  };
 
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
@@ -652,7 +1388,11 @@ function splitShellLogicalLines(text: string): {
       if (cmpLine === activeHeredoc.delimiter) {
         activeHeredoc = pendingHeredocs.shift() ?? null;
       } else {
-        lines.push({ text: rawBodyLine, isHeredocBody: true });
+        lines.push({
+          text: rawBodyLine,
+          isHeredocBody: true,
+          isDataHeredoc: activeHeredoc.isDataHeredoc,
+        });
       }
       if (nlIdx < 0) break;
       i = nlIdx;
@@ -661,18 +1401,12 @@ function splitShellLogicalLines(text: string): {
 
     if (inComment) {
       if (ch === "\r" && text[i + 1] === "\n") {
-        lines.push({ text: current, isHeredocBody: false });
-        current = "";
-        inComment = false;
-        activeHeredoc = pendingHeredocs.shift() ?? null;
+        finishHeadingLine();
         i += 1;
         continue;
       }
       if (ch === "\n") {
-        lines.push({ text: current, isHeredocBody: false });
-        current = "";
-        inComment = false;
-        activeHeredoc = pendingHeredocs.shift() ?? null;
+        finishHeadingLine();
         continue;
       }
       current += ch;
@@ -686,18 +1420,13 @@ function splitShellLogicalLines(text: string): {
     }
     if (quote === "'") {
       current += ch;
-      if (ch === "'") {
-        quote = null;
-      }
+      if (ch === "'") quote = null;
       continue;
     }
     if (quote === '"') {
       current += ch;
-      if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        quote = null;
-      }
+      if (ch === "\\" && isDoubleQuoteEscapable(text[i + 1])) escaped = true;
+      else if (ch === '"') quote = null;
       continue;
     }
 
@@ -722,28 +1451,24 @@ function splitShellLogicalLines(text: string): {
       if (hdMatch) {
         const delim = hdMatch[2] ?? hdMatch[3] ?? hdMatch[4];
         if (delim) {
-          pendingHeredocs.push({ delimiter: delim, stripTabs: hdMatch[1] === "-" });
+          pendingForCurrentLine.push({ delimiter: delim, stripTabs: hdMatch[1] === "-" });
         }
       }
     }
     if (ch === "\r" && text[i + 1] === "\n") {
-      lines.push({ text: current, isHeredocBody: false });
-      current = "";
-      activeHeredoc = pendingHeredocs.shift() ?? null;
+      finishHeadingLine();
       i += 1;
       continue;
     }
     if (ch === "\n") {
-      lines.push({ text: current, isHeredocBody: false });
-      current = "";
-      activeHeredoc = pendingHeredocs.shift() ?? null;
+      finishHeadingLine();
       continue;
     }
     current += ch;
   }
 
   if (current.length > 0) {
-    lines.push({ text: current, isHeredocBody: false });
+    lines.push({ text: current, isHeredocBody: false, isDataHeredoc: false });
   }
 
   return {
@@ -752,9 +1477,182 @@ function splitShellLogicalLines(text: string): {
   };
 }
 
+const INLINE_SHELL_EXEC_VERBS = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+  "fish",
+  "ash",
+  "eval",
+  "powershell",
+  "pwsh",
+  "cmd",
+  "ssh",
+]);
+
+const INLINE_SQL_CLIENT_VERBS = new Set([
+  "psql",
+  "mysql",
+  "mariadb",
+  "sqlite3",
+  "sqlcmd",
+  "clickhouse-client",
+  "duckdb",
+]);
+
+/**
+ * Replaces standalone quoted string literals (like `rg "git push"`, `git commit -m "rm -rf"`,
+ * `echo "shutdown"`) and unquoted `# ...` shell comments with equal-length placeholder characters
+ * so command-verb regexes do not false-positive on data strings while preserving exact character
+ * offsets for `formatMatchedSnippet`.
+ *
+ * Security guarantees:
+ * - Inline shell executors (`bash -c`, `sh -c`, `eval`, `pwsh -c`, `cmd /c`, `ssh`) keep quoted payloads UNMASKED.
+ * - Non-standalone word-glued quotes (`r"m"`, `-""rf`, `mkf"s"`) stay UNMASKED so obfuscation is caught.
+ * - Unescaped `$(...)` and `` `...` `` command substitutions inside double quotes stay UNMASKED!
+ */
+function maskShellSegmentForRuleScan(
+  segment: string,
+  opts: { preserveSqlQuotes?: boolean } = {},
+): string {
+  const verb = extractSegmentCommandVerb(segment);
+  if (INLINE_SHELL_EXEC_VERBS.has(verb)) {
+    return segment;
+  }
+  if (opts.preserveSqlQuotes && INLINE_SQL_CLIENT_VERBS.has(verb)) {
+    return segment;
+  }
+
+  const chars = segment.split("");
+  let i = 0;
+  let escaped = false;
+
+  while (i < chars.length) {
+    const ch = chars[i]!;
+    if (escaped) {
+      escaped = false;
+      i++;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      i++;
+      continue;
+    }
+    // Unquoted shell comment -> replace with spaces
+    if (ch === "#" && (i === 0 || /[\s;&|]/.test(chars[i - 1]!))) {
+      for (let k = i; k < chars.length; k++) {
+        chars[k] = " ";
+      }
+      break;
+    }
+    if (ch === "'" || ch === '"') {
+      const q = ch;
+      const openIdx = i;
+      let closeIdx = -1;
+      let innerEsc = false;
+      for (let j = openIdx + 1; j < chars.length; j++) {
+        const c = chars[j]!;
+        if (q === '"' && innerEsc) {
+          innerEsc = false;
+          continue;
+        }
+        if (q === '"' && c === "\\") {
+          innerEsc = true;
+          continue;
+        }
+        if (c === q) {
+          closeIdx = j;
+          break;
+        }
+      }
+      if (closeIdx < 0) {
+        // Unclosed quote: do NOT mask
+        break;
+      }
+
+      const prevCh = openIdx > 0 ? chars[openIdx - 1]! : "";
+      const nextCh = closeIdx + 1 < chars.length ? chars[closeIdx + 1]! : "";
+      const isStandalone =
+        (openIdx === 0 || /[\s=,:;(]/.test(prevCh)) &&
+        (closeIdx + 1 === chars.length || /[\s;&|<>),]/.test(nextCh));
+
+      if (isStandalone) {
+        if (q === "'") {
+          for (let k = openIdx + 1; k < closeIdx; k++) {
+            chars[k] = chars[k] === "\n" ? "\n" : "_";
+          }
+        } else {
+          // Inside double quotes: mask literal text, but KEEP unescaped `$(...)` and `` `...` `` executable!
+          let k = openIdx + 1;
+          let dqEsc = false;
+          while (k < closeIdx) {
+            const c = chars[k]!;
+            if (dqEsc) {
+              chars[k] = "_";
+              dqEsc = false;
+              k++;
+              continue;
+            }
+            if (c === "\\") {
+              chars[k] = "_";
+              dqEsc = true;
+              k++;
+              continue;
+            }
+            if (c === "$" && k + 1 < closeIdx && chars[k + 1] === "(") {
+              // Skip balanced $(...) so embedded commands stay visible to rules
+              let depth = 1;
+              k += 2;
+              while (k < closeIdx && depth > 0) {
+                if (chars[k] === "(") depth++;
+                else if (chars[k] === ")") depth--;
+                k++;
+              }
+              continue;
+            }
+            if (c === "`") {
+              k++;
+              while (k < closeIdx && chars[k] !== "`") k++;
+              if (k < closeIdx) k++;
+              continue;
+            }
+            chars[k] = c === "\n" ? "\n" : "_";
+            k++;
+          }
+        }
+      }
+
+      i = closeIdx + 1;
+      continue;
+    }
+
+    i++;
+  }
+
+  return chars.join("");
+}
+
+function buildMaskedLine(
+  detailedSegments: ShellSegmentToken[],
+  opts: { preserveSqlQuotes?: boolean } = {},
+): string {
+  let out = "";
+  for (const seg of detailedSegments) {
+    out += maskShellSegmentForRuleScan(seg.text, opts) + seg.separatorAfter;
+  }
+  return out;
+}
+
 interface L2PatternMatch {
   matchedRule: string;
   matchedSnippet?: string;
+  riskTier: ApprovalRiskTier;
+  denyAllowSession: boolean;
+  grantScopeHint: string;
+  targetScope: string;
 }
 
 function matchCustomPatternOnText(text: string, rawPattern: string): { index: number; length: number } | null {
@@ -783,80 +1681,262 @@ function matchCustomPatternOnText(text: string, rawPattern: string): { index: nu
   return null;
 }
 
+interface ScanOptions {
+  isShellContext: boolean;
+  safeCleanRoots: readonly string[];
+  protectedBranchPatterns: readonly string[];
+  ruleOverrides: Record<string, ApprovalRuleOverride>;
+  currentBranch?: string;
+  isSoftGrantActive?: (matchedRule: string, targetScope: string) => boolean;
+  pathOpts?: AllowedRootsCheckOptions;
+}
+
+function resolveMatchWithOverrides(
+  rawMatch: {
+    matchedRule: string;
+    matchedSnippet?: string;
+    baseRiskTier: ApprovalRiskTier;
+    targetScope?: string;
+  },
+  opts: ScanOptions,
+): { kind: "escalate"; match: L2PatternMatch } | { kind: "allow_continue" } {
+  const matchedRule = rawMatch.matchedRule;
+  const targetScope = rawMatch.targetScope?.trim() || "*";
+  const grantScopeHint = formatApprovalGrantScopeHint(matchedRule, targetScope);
+
+  // Immutable Hard L2 tier: can NEVER be downgraded by `ruleOverrides` or bypassed by grants
+  if (rawMatch.baseRiskTier === "hard_l2" || isHardL2Rule(matchedRule)) {
+    return {
+      kind: "escalate",
+      match: {
+        matchedRule,
+        ...(rawMatch.matchedSnippet ? { matchedSnippet: rawMatch.matchedSnippet } : {}),
+        riskTier: "hard_l2",
+        denyAllowSession: true,
+        grantScopeHint,
+        targetScope,
+      },
+    };
+  }
+
+  // Soft L2 rule: consult sanitized `ruleOverrides` and active scoped grants
+  const override = opts.ruleOverrides[matchedRule];
+  if (override === "allow_l1") {
+    return { kind: "allow_continue" };
+  }
+  if (override === "hard_l2" || override === "ask_once") {
+    return {
+      kind: "escalate",
+      match: {
+        matchedRule,
+        ...(rawMatch.matchedSnippet ? { matchedSnippet: rawMatch.matchedSnippet } : {}),
+        riskTier: override === "hard_l2" ? "hard_l2" : "soft_l2",
+        denyAllowSession: true,
+        grantScopeHint,
+        targetScope,
+      },
+    };
+  }
+
+  // Soft L2 with session/tree grant check
+  if (opts.isSoftGrantActive && opts.isSoftGrantActive(matchedRule, targetScope)) {
+    return { kind: "allow_continue" };
+  }
+
+  return {
+    kind: "escalate",
+    match: {
+      matchedRule,
+      ...(rawMatch.matchedSnippet ? { matchedSnippet: rawMatch.matchedSnippet } : {}),
+      riskTier: "soft_l2",
+      denyAllowSession: false,
+      grantScopeHint,
+      targetScope,
+    },
+  };
+}
+
 function scanNormalizedTextForL2(
   normalizedText: string,
   customPatterns: string[] | undefined,
-  opts: { isShellContext: boolean },
+  opts: ScanOptions,
 ): L2PatternMatch | null {
   const { lines, hasUnclosedQuote: hasScriptUnclosedQuote } = splitShellLogicalLines(normalizedText);
+  let firstSoftMatch: L2PatternMatch | null = null;
 
-  // 1. Logical-line scan for built-in rules, quote-aware segment recursive-force `rm`, & custom patterns
+  const consider = (raw: {
+    matchedRule: string;
+    matchedSnippet?: string;
+    baseRiskTier: ApprovalRiskTier;
+    targetScope?: string;
+  }): L2PatternMatch | null => {
+    const resolved = resolveMatchWithOverrides(raw, opts);
+    if (resolved.kind === "allow_continue") {
+      return null;
+    }
+    if (resolved.match.riskTier === "hard_l2") {
+      return resolved.match;
+    }
+    if (!firstSoftMatch) {
+      firstSoftMatch = resolved.match;
+    }
+    return null;
+  };
+
   for (const entry of lines) {
     const line = entry.text;
     if (!line.trim()) continue;
 
-    // Built-in line rules (evaluated before splitting so pipes like `curl ... | sh` stay intact)
+    // Data heredocs (feeding `cat`, `tee`, `python3`, `node`, `ruby`, `perl`, `jq`, `awk`, `sed`, or file redirection)
+    // contain non-shell text/code data and MUST NOT trigger shell-command L2 rules!
+    if (entry.isHeredocBody && entry.isDataHeredoc) {
+      continue;
+    }
+
+    const split = splitShellSegments(line);
+    const maskedLine = buildMaskedLine(split.detailedSegments, { preserveSqlQuotes: false });
+    const maskedSqlLine = buildMaskedLine(split.detailedSegments, { preserveSqlQuotes: true });
+
+    // 1. Built-in line rules (evaluated before segment checks so multi-stage pipes like `curl ... | sh` stay intact)
     for (const rule of DEFAULT_HIGH_RISK_L2_RULES) {
-      const m = rule.pattern.exec(line);
+      const targetLine = rule.preserveSqlQuotes ? maskedSqlLine : maskedLine;
+      const m = rule.pattern.exec(targetLine);
       if (m) {
-        return {
+        const hardHit = consider({
           matchedRule: rule.id,
           matchedSnippet: formatMatchedSnippet(line, m.index, m[0].length),
-        };
+          baseRiskTier: rule.riskTier,
+        });
+        if (hardHit) return hardHit;
       }
     }
 
-    // Quote-aware segment checks (`&&`, `||`, `;`, `|`, `&`): recursive-force `rm` and `$IFS` obfuscation
-    const split = splitShellSegments(line);
-    for (const seg of split.segments) {
-      const trimmedSeg = seg.trim();
+    // 2. Quote-aware segment checks (`&&`, `||`, `;`, `|`, `&`):
+    //    `git push` split, recursive-force `rm`, PowerShell `Remove-Item`, Windows `rmdir /s`, `$IFS` & `rm` expansion
+    for (const segTok of split.detailedSegments) {
+      const trimmedSeg = segTok.text.trim();
       if (!trimmedSeg) continue;
-      if (hasRecursiveForceRm(trimmedSeg) && !isSafeRmTmpSubdirSegment(trimmedSeg)) {
-        return {
+      const maskedSeg = maskShellSegmentForRuleScan(trimmedSeg);
+
+      // 2a. `git push` -> `git_push_dangerous` (Hard L2) vs `git_push_feature` (Soft L2)
+      const gitPush = classifyGitPushSegment(
+        trimmedSeg,
+        maskedSeg,
+        opts.protectedBranchPatterns,
+        opts.currentBranch,
+      );
+      if (gitPush) {
+        // Use original `line` when line contains multiple segments with secret context or `trimmedSeg`
+        const pushIdx = maskedLine.indexOf(maskedSeg, segTok.startIndex);
+        const snippet = formatMatchedSnippet(
+          line,
+          pushIdx >= 0 ? pushIdx : segTok.startIndex,
+          trimmedSeg.length,
+        );
+        const hardHit = consider({
+          matchedRule: gitPush.ruleId,
+          matchedSnippet: snippet,
+          baseRiskTier: gitPush.riskTier,
+          targetScope: gitPush.targetScope,
+        });
+        if (hardHit) return hardHit;
+      }
+
+      // 2b. Recursive-force `rm` (exempting strictly bounded cross-platform temp & `safeCleanRoots` subdirs).
+      //     When combined with unquoted `${...}` / `$(...)` expansion, escalate directly to Hard L2 so Soft L2 grants cannot bypass it.
+      const matchedRecursiveForceRm =
+        hasRecursiveForceRm(maskedSeg) &&
+        !isSafeRmCleanSegment(trimmedSeg, opts.safeCleanRoots, opts.pathOpts);
+      if (matchedRecursiveForceRm) {
+        const hasExpansion = hasRmWithUnquotedExpansion(trimmedSeg);
+        const hardHit = consider({
           matchedRule: "rm_recursive_force",
           matchedSnippet: formatMatchedSnippet(trimmedSeg),
-        };
+          baseRiskTier: hasExpansion ? "hard_l2" : "soft_l2",
+        });
+        if (hardHit) return hardHit;
       }
-      if (hasIfsObfuscatedHighRiskCommand(trimmedSeg)) {
-        return {
+
+      // 2c. PowerShell `Remove-Item` / `ri` with `-Recurse` / `-Force` (command-position anchored, exempting safe clean roots)
+      if (
+        evaluatePowerShellRemoveItemSegment(
+          trimmedSeg,
+          maskedSeg,
+          opts.safeCleanRoots,
+          opts.pathOpts,
+        )
+      ) {
+        const hardHit = consider({
+          matchedRule: "powershell_remove_item_force",
+          matchedSnippet: formatMatchedSnippet(trimmedSeg),
+          baseRiskTier: "soft_l2",
+        });
+        if (hardHit) return hardHit;
+      }
+
+      // 2d. Windows `rmdir /s` (exempting safe clean roots)
+      if (evaluateWindowsRmdirSegment(trimmedSeg, maskedSeg, opts.safeCleanRoots, opts.pathOpts)) {
+        const hardHit = consider({
+          matchedRule: "windows_rmdir_s",
+          matchedSnippet: formatMatchedSnippet(trimmedSeg),
+          baseRiskTier: "soft_l2",
+        });
+        if (hardHit) return hardHit;
+      }
+
+      // 2e. `$IFS` obfuscation with high-risk command verbs (Hard L2)
+      if (hasIfsObfuscatedHighRiskCommand(maskedSeg)) {
+        const hardHit = consider({
           matchedRule: "ifs_obfuscated_high_risk_cmd",
           matchedSnippet: formatMatchedSnippet(trimmedSeg),
-        };
+          baseRiskTier: "hard_l2",
+        });
+        if (hardHit) return hardHit;
       }
-      if (hasRmWithUnquotedExpansion(trimmedSeg)) {
-        return {
+
+      // 2f. `rm` with unquoted `${...}` / `$(...)` expansion when not already matched by `rm_recursive_force` (Hard L2)
+      if (!matchedRecursiveForceRm && hasRmWithUnquotedExpansion(trimmedSeg)) {
+        const hardHit = consider({
           matchedRule: "rm_unquoted_expansion",
           matchedSnippet: formatMatchedSnippet(trimmedSeg),
-        };
+          baseRiskTier: "hard_l2",
+        });
+        if (hardHit) return hardHit;
       }
     }
 
-    // Fail-closed on unclosed quotes inside a shell command line (or any line invoking `rm`)
+    // 3. Fail-closed on unclosed quotes inside a shell command line (or any line invoking `rm`)
     if (split.hasUnclosedQuote) {
       if (/\brm\b/i.test(line)) {
-        return {
+        const hardHit = consider({
           matchedRule: "rm_recursive_force",
           matchedSnippet: formatMatchedSnippet(line),
-        };
+          baseRiskTier: "soft_l2",
+        });
+        if (hardHit) return hardHit;
       }
       if (opts.isShellContext && !entry.isHeredocBody) {
-        return {
+        const hardHit = consider({
           matchedRule: "unclosed_shell_quote",
           matchedSnippet: formatMatchedSnippet(line),
-        };
+          baseRiskTier: "soft_l2",
+        });
+        if (hardHit) return hardHit;
       }
     }
 
-    // Custom L2 patterns (line-level first so snippet pinpoints exact offending line)
+    // 4. Custom L2 patterns (line-level first so snippet pinpoints exact offending line)
     for (const pat of customPatterns ?? []) {
       const clean = pat.trim();
       if (!clean) continue;
       const m = matchCustomPatternOnText(line, clean);
       if (m) {
-        return {
+        const hardHit = consider({
           matchedRule: `custom_l2_pattern:${clean.slice(0, 100)}`,
           matchedSnippet: formatMatchedSnippet(line, m.index, m.length),
-        };
+          baseRiskTier: "soft_l2",
+        });
+        if (hardHit) return hardHit;
       }
     }
   }
@@ -864,39 +1944,53 @@ function scanNormalizedTextForL2(
   // Fail-closed if an unclosed quote spanned across the script
   if (hasScriptUnclosedQuote) {
     if (/\brm\b/i.test(normalizedText)) {
-      return {
+      const hardHit = consider({
         matchedRule: "rm_recursive_force",
         matchedSnippet: formatMatchedSnippet(normalizedText.replace(/\r?\n/g, " ")),
-      };
+        baseRiskTier: "soft_l2",
+      });
+      if (hardHit) return hardHit;
     }
     if (opts.isShellContext) {
-      return {
+      const hardHit = consider({
         matchedRule: "unclosed_shell_quote",
         matchedSnippet: formatMatchedSnippet(normalizedText.replace(/\r?\n/g, " ")),
-      };
+        baseRiskTier: "soft_l2",
+      });
+      if (hardHit) return hardHit;
     }
   }
 
-  // 2. Fallback multi-line custom pattern check (e.g. a custom regex spanning newlines)
+  // Fallback multi-line custom pattern check (skipping data heredoc bodies)
+  const nonDataHeredocText = lines
+    .filter((l) => !(l.isHeredocBody && l.isDataHeredoc))
+    .map((l) => l.text)
+    .join("\n");
   for (const pat of customPatterns ?? []) {
     const clean = pat.trim();
     if (!clean) continue;
-    const m = matchCustomPatternOnText(normalizedText, clean);
+    const m = matchCustomPatternOnText(nonDataHeredocText, clean);
     if (m) {
-      return {
+      const hardHit = consider({
         matchedRule: `custom_l2_pattern:${clean.slice(0, 100)}`,
-        matchedSnippet: formatMatchedSnippet(normalizedText.replace(/\r?\n/g, " "), m.index, m.length),
-      };
+        matchedSnippet: formatMatchedSnippet(
+          nonDataHeredocText.replace(/\r?\n/g, " "),
+          m.index,
+          m.length,
+        ),
+        baseRiskTier: "soft_l2",
+      });
+      if (hardHit) return hardHit;
     }
   }
 
-  return null;
+  return firstSoftMatch;
 }
 
 function findHighRiskL2MatchInText(
   text: string,
   customPatterns: string[] | undefined,
-  opts: { isShellContext: boolean },
+  opts: ScanOptions,
 ): L2PatternMatch | null {
   const joined = joinBackslashContinuations(text);
   const joinedMatch = scanNormalizedTextForL2(joined, customPatterns, opts);
@@ -919,9 +2013,13 @@ function findHighRiskL2Match(
   fullCommand: string | undefined,
   title: string,
   customPatterns: string[] | undefined,
+  opts: Omit<ScanOptions, "isShellContext">,
 ): L2PatternMatch | null {
   if (fullCommand && fullCommand.trim()) {
-    const cmdMatch = findHighRiskL2MatchInText(fullCommand, customPatterns, { isShellContext: true });
+    const cmdMatch = findHighRiskL2MatchInText(fullCommand, customPatterns, {
+      ...opts,
+      isShellContext: true,
+    });
     if (cmdMatch) return cmdMatch;
   }
 
@@ -933,39 +2031,53 @@ function findHighRiskL2Match(
     if (residualTitle === fullCommand.trim()) {
       return null;
     }
-    // Strip the already-verified-safe command string if embedded verbatim inside a human prose title
     if (residualTitle.includes(fullCommand.trim())) {
       residualTitle = residualTitle.replace(fullCommand.trim(), "").trim();
     }
   }
   if (!residualTitle) return null;
 
-  return findHighRiskL2MatchInText(residualTitle, customPatterns, { isShellContext: false });
+  return findHighRiskL2MatchInText(residualTitle, customPatterns, {
+    ...opts,
+    isShellContext: false,
+  });
 }
 
 /**
- * Evaluates an incoming ACP `session/request_permission` prompt according to:
+ * Evaluates an incoming ACP `session/request_permission` prompt under the unified 4-Tier Permission Model:
  * 1. Unconditional exemption for Hub's own `nous-hub` MCP tools (authoritatively governed by Hub `ControlledToolGateway`).
- * 2. Hard `L0` read-only ceiling (allows only read/search tools; rejects all writes/executions regardless of policy).
- * 3. `bypass` -> auto-allows L1/L2 requests.
- * 4. `strict_ask` -> escalates all non-exempt L1/L2 requests to Owner L2 approval.
- * 5. `auto_l1` (default) -> auto-allows standard local dev/read/edit commands (including strictly bounded `rm -rf /tmp/<subdir>`)
- *    and escalates high-risk L2 patterns with structured `matchedRule` and `matchedSnippet`.
+ * 2. Tier 1 Hard Deny (non-approvable, overrides `bypass`):
+ *    - `L0` read-only ceiling (allows only read/search tools; rejects all writes/executions).
+ *    - Profile `readOnlyRoots` guard (hard-denies file writes/edits/deletes and mutating shell commands targeting `readOnlyRoots`).
+ * 3. Explicit `bypass` mode -> auto-allows remaining L1/L2 requests.
+ * 4. Explicit `strict_ask` mode -> escalates all non-exempt L1/L2 requests (preserving Hard L2 `denyAllowSession` if matched).
+ * 5. Default `auto_l1` -> semantic, context-aware evaluation classifying Hard L2 (`denyAllowSession: true`),
+ *    Soft L2 (supporting scoped grants & `ruleOverrides`), and Auto L1 (data heredocs, quoted strings, safe temp/clean roots).
  */
 export function evaluateAcpPermissionRequest(
   input: AcpPermissionEvaluationInput,
 ): AcpPermissionVerdict {
-  const { permissionLevel, policy, req, customL2Patterns } = input;
+  const {
+    permissionLevel,
+    policy,
+    req,
+    cwd,
+    readOnlyRoots,
+    customL2Patterns,
+    approvalRules,
+    currentBranch,
+    isSoftGrantActive,
+    pathOpts,
+  } = input;
   const fullCommand = extractFullAcpCommand(req);
   const commandPreview = fullCommand ? redactPolicySnippet(fullCommand).slice(0, 400) : undefined;
 
   // 1. Hub-hosted MCP tools (`nous_bot_delegate`, `nous_session_status`, `nous_knowledge_*`, etc.)
-  // are always allowed at Node ACP layer because Hub's ControlledToolGateway enforces L0/L1/L2 + secrets.
   if (isNousHubMcpToolCall(req)) {
     return { action: "allow", decision: "allow_once", reason: "hub_mcp_exempt" };
   }
 
-  // 2. Hard L0 read-only ceiling (non-owner IM / L0 bots) can NEVER execute shell commands or write files.
+  // 2a. Hard L0 read-only ceiling (non-owner IM / L0 bots)
   if (permissionLevel === "L0") {
     if (isReadOnlyAcpTool(req)) {
       return { action: "allow", decision: "allow_once", reason: "l0_readonly_allowed" };
@@ -973,13 +2085,54 @@ export function evaluateAcpPermissionRequest(
     return { action: "reject", decision: "reject", reason: "l0_write_or_exec_denied" };
   }
 
-  // 3. Explicit bypass mode
+  // 2b. Profile-level `readOnlyRoots` Hard Deny (cannot be bypassed by `bypass` or L2 approval)
+  if (readOnlyRoots && readOnlyRoots.length > 0) {
+    const roVerdict = evaluateReadOnlyRootsForAcpRequest({
+      req,
+      cwd,
+      readOnlyRoots,
+      pathOpts,
+    });
+    if (roVerdict.blocked) {
+      return { action: "reject", decision: "reject", reason: "readonly_root_write_denied" };
+    }
+  }
+
+  // 3. Explicit bypass mode (still subject to L0 & readOnlyRoots Hard Deny above)
   if (policy === "bypass") {
     return { action: "allow", decision: "allow_once", reason: "policy_bypass" };
   }
 
-  // 4. Explicit strict_ask mode -> escalate everything non-exempt to Owner L2 approval
+  const safeCleanRoots = approvalRules?.safeCleanRoots ?? [];
+  const protectedBranchPatterns =
+    approvalRules?.protectedBranchPatterns && approvalRules.protectedBranchPatterns.length > 0
+      ? approvalRules.protectedBranchPatterns
+      : DEFAULT_PROTECTED_BRANCH_PATTERNS;
+  const { sanitized: sanitizedOverrides } = inspectApprovalRuleOverrides(
+    approvalRules?.ruleOverrides,
+  );
+
+  // 4. Explicit strict_ask mode -> escalate everything non-exempt; preserve Hard L2 tier if matched
   if (policy === "strict_ask") {
+    const hardCheck = findHighRiskL2Match(fullCommand, req.title, customL2Patterns, {
+      safeCleanRoots,
+      protectedBranchPatterns,
+      ruleOverrides: sanitizedOverrides,
+      currentBranch,
+      pathOpts,
+    });
+    if (hardCheck && hardCheck.riskTier === "hard_l2") {
+      return {
+        action: "ask_l2",
+        commandPreview,
+        reason: "policy_strict_ask",
+        matchedRule: hardCheck.matchedRule,
+        ...(hardCheck.matchedSnippet ? { matchedSnippet: hardCheck.matchedSnippet } : {}),
+        riskTier: "hard_l2",
+        denyAllowSession: true,
+        grantScopeHint: hardCheck.grantScopeHint,
+      };
+    }
     const firstNonEmptyLine = (fullCommand ?? req.title)
       .split(/\r?\n/)
       .find((l) => l.trim().length > 0);
@@ -990,11 +2143,21 @@ export function evaluateAcpPermissionRequest(
       reason: "policy_strict_ask",
       matchedRule: "policy_strict_ask",
       ...(matchedSnippet ? { matchedSnippet } : {}),
+      riskTier: "soft_l2",
+      denyAllowSession: false,
+      grantScopeHint: "rule:policy_strict_ask",
     };
   }
 
-  // 5. Default `auto_l1`: escalate high-risk L2 patterns; auto-allow standard local dev & read/edit tools
-  const l2Match = findHighRiskL2Match(fullCommand, req.title, customL2Patterns);
+  // 5. Default `auto_l1`: escalate Hard L2 & ungranted Soft L2; auto-allow everything else
+  const l2Match = findHighRiskL2Match(fullCommand, req.title, customL2Patterns, {
+    safeCleanRoots,
+    protectedBranchPatterns,
+    ruleOverrides: sanitizedOverrides,
+    currentBranch,
+    isSoftGrantActive,
+    pathOpts,
+  });
   if (l2Match) {
     return {
       action: "ask_l2",
@@ -1002,8 +2165,13 @@ export function evaluateAcpPermissionRequest(
       reason: "high_risk_l2_pattern",
       matchedRule: l2Match.matchedRule,
       ...(l2Match.matchedSnippet ? { matchedSnippet: l2Match.matchedSnippet } : {}),
+      riskTier: l2Match.riskTier,
+      denyAllowSession: l2Match.denyAllowSession,
+      grantScopeHint: l2Match.grantScopeHint,
     };
   }
 
   return { action: "allow", decision: "allow_once", reason: "auto_l1_allowed" };
 }
+
+export { parseApprovalTargetScope };

@@ -6,11 +6,251 @@ export type PermissionLevel = z.infer<typeof PermissionLevelSchema>;
 export const AcpPermissionPolicySchema = z.enum(["auto_l1", "strict_ask", "bypass"]);
 export type AcpPermissionPolicy = z.infer<typeof AcpPermissionPolicySchema>;
 
-export const ApprovalDecisionSchema = z.enum(["allow_once", "allow_session", "reject"]);
+export const ApprovalDecisionSchema = z.enum([
+  "allow_once",
+  "allow_session",
+  "allow_tree",
+  "reject",
+]);
 export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
+
+export const ApprovalRiskTierSchema = z.enum(["hard_l2", "soft_l2"]);
+export type ApprovalRiskTier = z.infer<typeof ApprovalRiskTierSchema>;
+
+export const ApprovalRuleOverrideSchema = z.enum([
+  "allow_l1",
+  "ask_once",
+  "ask_session",
+  "ask_tree",
+  "hard_l2",
+]);
+export type ApprovalRuleOverride = z.infer<typeof ApprovalRuleOverrideSchema>;
+
+export const ApprovalGrantScopeKindSchema = z.enum(["lane", "tree", "bot"]);
+export type ApprovalGrantScopeKind = z.infer<typeof ApprovalGrantScopeKindSchema>;
 
 export const ApprovalSourceSchema = z.enum(["acp_permission_request", "hub_controlled_tool"]);
 export type ApprovalSource = z.infer<typeof ApprovalSourceSchema>;
+
+/**
+ * Immutable Hard L2 rules (`denyAllowSession: true`, MUST confirm every time).
+ * `ruleOverrides` can NEVER downgrade any rule in this set (strictly monotonic).
+ */
+export const HARD_L2_RULE_IDS = [
+  "privilege_escalation",
+  "git_push_dangerous",
+  "git_reset_hard",
+  "git_clean_force",
+  "remote_script_pipe_shell",
+  "remote_script_process_sub",
+  "remote_script_eval",
+  "system_destructive_cmd",
+  "chmod_recursive_777",
+  "sql_destructive_ddl",
+  "ifs_obfuscated_high_risk_cmd",
+  "rm_unquoted_expansion",
+  "nous_channel_send",
+  "nous_lifecycle_manage",
+  "hub_tool:nous_channel_send",
+  "hub_tool:nous_lifecycle_manage",
+] as const;
+
+const HARD_L2_RULE_SET: ReadonlySet<string> = new Set(HARD_L2_RULE_IDS);
+
+/**
+ * Configurable Soft L2 rules (support scoped `allow_session` / `allow_tree` grants
+ * and declarative Node/Bot `ruleOverrides`).
+ */
+export const SOFT_L2_RULE_IDS = [
+  "git_push_feature",
+  "rm_recursive_force",
+  "powershell_remove_item_force",
+  "windows_rmdir_s",
+  "unclosed_shell_quote",
+  "hub_tool:nous_worktree_remove",
+  "hub_tool:nous_browser_act:upload",
+] as const;
+
+export const DEFAULT_PROTECTED_BRANCH_PATTERNS = [
+  "main",
+  "master",
+  "dev",
+  "develop",
+  "release/*",
+  "online*",
+] as const;
+
+/**
+ * Returns `true` when `matchedRule` belongs to the immutable Hard L2 tier
+ * (never cacheable via `allow_session`/`allow_tree`, never downgradable via `ruleOverrides`).
+ */
+export function isHardL2Rule(matchedRule: string | undefined | null): boolean {
+  const norm = matchedRule?.trim();
+  if (!norm) return false;
+  if (HARD_L2_RULE_SET.has(norm)) return true;
+  if (
+    norm.startsWith("hub_tool:nous_channel_send:") ||
+    norm.startsWith("hub_tool:nous_lifecycle_manage:") ||
+    norm.startsWith("hub_hook:")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Parses a structured `grantScopeHint` (e.g. `rule:git_push_feature:fix/foo` or `rule:rm_recursive_force`)
+ * into its `targetScope` string (defaults to `"*"` when unscoped).
+ */
+export function parseApprovalTargetScope(
+  matchedRule: string | undefined | null,
+  grantScopeHint: string | undefined | null,
+): string {
+  const hint = grantScopeHint?.trim();
+  const rule = matchedRule?.trim();
+  if (!hint) return "*";
+  if (rule) {
+    const prefix = `rule:${rule}:`;
+    if (hint.startsWith(prefix)) {
+      const rest = hint.slice(prefix.length).trim();
+      return rest.length > 0 ? rest : "*";
+    }
+    if (hint === `rule:${rule}`) {
+      return "*";
+    }
+  }
+  if (hint.startsWith("rule:")) {
+    const afterRule = hint.slice("rule:".length);
+    const colonIdx = afterRule.indexOf(":");
+    if (colonIdx >= 0) {
+      const rest = afterRule.slice(colonIdx + 1).trim();
+      return rest.length > 0 ? rest : "*";
+    }
+    return "*";
+  }
+  return hint;
+}
+
+/**
+ * Formats a canonical `grantScopeHint` string from `matchedRule` and optional `targetScope`.
+ */
+export function formatApprovalGrantScopeHint(
+  matchedRule: string,
+  targetScope?: string | null,
+): string {
+  const cleanRule = matchedRule.trim();
+  const cleanTarget = targetScope?.trim();
+  if (!cleanTarget || cleanTarget === "*") {
+    return `rule:${cleanRule}`;
+  }
+  return `rule:${cleanRule}:${cleanTarget}`;
+}
+
+export const ApprovalRulesConfigSchema = z.object({
+  safeCleanRoots: z.array(z.string().min(1)).default([]),
+  protectedBranchPatterns: z
+    .array(z.string().min(1))
+    .default([...DEFAULT_PROTECTED_BRANCH_PATTERNS]),
+  ruleOverrides: z.record(z.string().min(1), ApprovalRuleOverrideSchema).default({}),
+});
+export type ApprovalRulesConfig = z.infer<typeof ApprovalRulesConfigSchema>;
+export type ApprovalRulesConfigInput = z.input<typeof ApprovalRulesConfigSchema>;
+
+/**
+ * Monotonic sanitizer for `ruleOverrides`: Hard L2 rules can NEVER be downgraded
+ * below `"hard_l2"`. Returns sanitized overrides plus any rejected Hard L2 rule IDs.
+ */
+export function inspectApprovalRuleOverrides(
+  overrides: Record<string, ApprovalRuleOverride> | undefined,
+): {
+  sanitized: Record<string, ApprovalRuleOverride>;
+  blockedHardL2Downgrades: string[];
+} {
+  const sanitized: Record<string, ApprovalRuleOverride> = {};
+  const blockedHardL2Downgrades: string[] = [];
+  for (const [rawRule, mode] of Object.entries(overrides ?? {})) {
+    const rule = rawRule.trim();
+    if (!rule) continue;
+    if (isHardL2Rule(rule) && mode !== "hard_l2") {
+      blockedHardL2Downgrades.push(rule);
+      sanitized[rule] = "hard_l2";
+      continue;
+    }
+    sanitized[rule] = mode;
+  }
+  return { sanitized, blockedHardL2Downgrades };
+}
+
+/**
+ * Merges Node-level and Bot-level `ApprovalRulesConfig` with strict monotonic protection:
+ * - `safeCleanRoots`: deduplicated union (Node + Bot)
+ * - `protectedBranchPatterns`: deduplicated union (defaults + Node + Bot, so Bot can only add or keep protection)
+ * - `ruleOverrides`: Bot overrides Soft L2 defaults from Node; Hard L2 rules remain immutable `"hard_l2"`.
+ */
+export function mergeApprovalRulesConfig(
+  nodeRules?: ApprovalRulesConfig | null,
+  botRules?: ApprovalRulesConfig | null,
+): ApprovalRulesConfig {
+  const safeCleanRoots = [
+    ...new Set(
+      [...(nodeRules?.safeCleanRoots ?? []), ...(botRules?.safeCleanRoots ?? [])]
+        .map((r) => r.trim())
+        .filter(Boolean),
+    ),
+  ];
+
+  const basePatterns =
+    nodeRules?.protectedBranchPatterns && nodeRules.protectedBranchPatterns.length > 0
+      ? nodeRules.protectedBranchPatterns
+      : [...DEFAULT_PROTECTED_BRANCH_PATTERNS];
+  const botPatterns =
+    botRules?.protectedBranchPatterns && botRules.protectedBranchPatterns.length > 0
+      ? botRules.protectedBranchPatterns
+      : [];
+  const protectedBranchPatterns = [
+    ...new Set(
+      [...basePatterns, ...botPatterns].map((p) => p.trim()).filter(Boolean),
+    ),
+  ];
+
+  const mergedRawOverrides: Record<string, ApprovalRuleOverride> = {
+    ...(nodeRules?.ruleOverrides ?? {}),
+    ...(botRules?.ruleOverrides ?? {}),
+  };
+  const { sanitized } = inspectApprovalRuleOverrides(mergedRawOverrides);
+
+  return {
+    safeCleanRoots,
+    protectedBranchPatterns:
+      protectedBranchPatterns.length > 0
+        ? protectedBranchPatterns
+        : [...DEFAULT_PROTECTED_BRANCH_PATTERNS],
+    ruleOverrides: sanitized,
+  };
+}
+
+export const ApprovalGrantRecordSchema = z.object({
+  id: z.string().min(1),
+  scopeKind: ApprovalGrantScopeKindSchema,
+  scopeId: z.string().min(1),
+  botId: z.string().min(1).nullable().optional(),
+  matchedRule: z.string().min(1),
+  targetScope: z.string().min(1).default("*"),
+  grantedBy: z.string().min(1),
+  createdAt: z.number().int().positive(),
+  expiresAt: z.number().int().positive().nullable().optional(),
+});
+export type ApprovalGrantRecord = z.infer<typeof ApprovalGrantRecordSchema>;
+
+export const ActiveApprovalGrantSchema = z.object({
+  id: z.string().min(1).optional(),
+  scopeKind: ApprovalGrantScopeKindSchema,
+  scopeId: z.string().min(1),
+  matchedRule: z.string().min(1),
+  targetScope: z.string().min(1).default("*"),
+  expiresAt: z.number().int().positive().nullable().optional(),
+});
+export type ActiveApprovalGrant = z.infer<typeof ActiveApprovalGrantSchema>;
 
 export const ApprovalRequestSchema = z.object({
   approvalId: z.string().min(1),
@@ -26,6 +266,12 @@ export const ApprovalRequestSchema = z.object({
   matchedRule: z.string().min(1).optional(),
   /** Specific command or script line snippet matching `matchedRule`. */
   matchedSnippet: z.string().min(1).optional(),
+  /** When true (Hard L2), `allow_session` and `allow_tree` are disallowed; owner must confirm every time. */
+  denyAllowSession: z.boolean().optional(),
+  /** Policy risk tier classification (`hard_l2` vs `soft_l2`). */
+  riskTier: ApprovalRiskTierSchema.optional(),
+  /** Canonical scope hint for scoped Soft L2 grants (e.g. `rule:git_push_feature:fix/foo`). */
+  grantScopeHint: z.string().min(1).optional(),
   rawInput: z.unknown().optional(),
   createdAt: z.number().int().positive(),
 });
@@ -42,6 +288,9 @@ export const ApprovalRecordSchema = z.object({
   commandPreview: z.string().optional(),
   matchedRule: z.string().min(1).optional(),
   matchedSnippet: z.string().min(1).optional(),
+  denyAllowSession: z.boolean().optional(),
+  riskTier: ApprovalRiskTierSchema.optional(),
+  grantScopeHint: z.string().min(1).optional(),
   level: z.string().min(1),
   source: z.string().optional(),
   rawInput: z.unknown().optional(),
@@ -57,6 +306,10 @@ export const ApprovalResolutionSchema = z.object({
   resolvedBy: z.string().min(1),
   reason: z.string().optional(),
   resolvedAt: z.number().int().positive(),
+  /** Optional persisted Soft L2 grant synced immediately to NodeAgent on resolution. */
+  grant: ActiveApprovalGrantSchema.optional(),
+  logicalLaneId: z.string().min(1).optional(),
+  rootSessionId: z.string().min(1).optional(),
 });
 export type ApprovalResolution = z.infer<typeof ApprovalResolutionSchema>;
 

@@ -10,7 +10,10 @@ import {
   type SessionSummary,
   type TokenQuadrant,
 } from "../../lib/api.js";
-import { buildConversationTimeline } from "../../lib/chat-stream.js";
+import {
+  buildConversationTimeline,
+  type ConversationTurn,
+} from "../../lib/chat-stream.js";
 import {
   computeContextWaterLevel,
   formatRolloverBadge,
@@ -58,6 +61,76 @@ export interface UseConversationStreamParams {
   onOpenSession?: (sessionId: string) => void;
   onRefresh: () => void;
   onCleanSessionResetRef: { current: () => void };
+}
+
+/**
+ * Resolves the authoritative start timestamp (epoch ms) for a running turn's elapsed stopwatch
+ * so switching tabs, switching sessions, or refreshing the browser preserves continuous elapsed time
+ * matching the final persisted `turnDurationMs` (`assistantFinal.createdAt - userEvent.createdAt`).
+ */
+export function resolveRunningTurnStartMs(params: {
+  isRunning: boolean;
+  serverActiveTurnStartedAt?: number | null;
+  sessionActiveTurnStartedAt?: number | null;
+  lastTurn?: Pick<
+    ConversationTurn,
+    "userEvent" | "childReports" | "assistantFinal" | "error" | "cancelled"
+  > | null;
+  optimisticCreatedAt?: number | null;
+  fallbackAnchorMs?: number | null;
+  now?: number;
+}): number | null {
+  if (!params.isRunning) return null;
+  if (
+    typeof params.serverActiveTurnStartedAt === "number" &&
+    Number.isFinite(params.serverActiveTurnStartedAt) &&
+    params.serverActiveTurnStartedAt > 0
+  ) {
+    return params.serverActiveTurnStartedAt;
+  }
+  if (
+    typeof params.sessionActiveTurnStartedAt === "number" &&
+    Number.isFinite(params.sessionActiveTurnStartedAt) &&
+    params.sessionActiveTurnStartedAt > 0
+  ) {
+    return params.sessionActiveTurnStartedAt;
+  }
+  const lt = params.lastTurn;
+  if (lt && !lt.assistantFinal && !lt.error && !lt.cancelled) {
+    if (lt.userEvent?.createdAt && lt.userEvent.createdAt > 0) {
+      return lt.userEvent.createdAt;
+    }
+    const firstReportTs = lt.childReports?.[0]?.createdAt;
+    if (firstReportTs && firstReportTs > 0) {
+      return firstReportTs;
+    }
+  }
+  if (
+    typeof params.optimisticCreatedAt === "number" &&
+    Number.isFinite(params.optimisticCreatedAt) &&
+    params.optimisticCreatedAt > 0
+  ) {
+    return params.optimisticCreatedAt;
+  }
+  return params.fallbackAnchorMs ?? params.now ?? Date.now();
+}
+
+/**
+ * Merges Hub's replayed in-memory `liveThinking` snapshot with subsequent live WS `thinking_delta`
+ * chunks without duplicating overlapping text across view switches or WS reconnects.
+ */
+export function mergeLiveThinkingSnapshot(replayed: string, liveFromWs: string): string {
+  if (!replayed) return liveFromWs;
+  if (!liveFromWs) return replayed;
+  if (liveFromWs.startsWith(replayed) || liveFromWs.includes(replayed)) return liveFromWs;
+  if (replayed.startsWith(liveFromWs) || replayed.endsWith(liveFromWs)) return replayed;
+  const maxOverlap = Math.min(replayed.length, liveFromWs.length, 4096);
+  for (let len = maxOverlap; len > 0; len--) {
+    if (replayed.endsWith(liveFromWs.slice(0, len))) {
+      return replayed + liveFromWs.slice(len);
+    }
+  }
+  return `${replayed}${liveFromWs}`;
 }
 
 export function useConversationStream({
@@ -116,6 +189,8 @@ export function useConversationStream({
 
   const [optimisticMsg, setOptimisticMsg] = useState<{ text: string; createdAt: number } | null>(null);
   const [runningElapsedMs, setRunningElapsedMs] = useState<number>(0);
+  const [serverActiveTurnStartedAt, setServerActiveTurnStartedAt] = useState<number | null>(null);
+  const [replayedLiveThinking, setReplayedLiveThinking] = useState<string>("");
   const [flashedTurn, setFlashedTurn] = useState<number | null>(null);
 
   // Smart scroll controller state (fixes StickToBottom hijack on expand — P0-12)
@@ -127,7 +202,13 @@ export function useConversationStream({
 
   const isRunning =
     isSessionTurnActive(session.status) ||
-    (activeStreamSessionId !== session.id && Boolean(optimisticMsg || liveText || liveThinking));
+    (activeStreamSessionId !== session.id &&
+      Boolean(optimisticMsg || liveText || liveThinking || replayedLiveThinking));
+
+  const effectiveLiveThinking = useMemo(
+    () => (isRunning ? mergeLiveThinkingSnapshot(replayedLiveThinking, liveThinking) : ""),
+    [isRunning, replayedLiveThinking, liveThinking],
+  );
 
   // Rollover segment awareness for predecessor dropdown & read-only banner (PR-A-P0-3)
   const rolloverChainInfo: RolloverChainInfo = useMemo(() => {
@@ -381,6 +462,9 @@ export function useConversationStream({
     setLoadingEarlierEvents(false);
     setEvents([]);
     setOptimisticMsg(null);
+    setServerActiveTurnStartedAt(null);
+    setReplayedLiveThinking("");
+    runningStartRef.current = null;
     onCleanSessionResetRef.current();
     setShowScrollBottomBtn(false);
   }, [session.id, session.logicalLaneId, onCleanSessionResetRef]);
@@ -533,6 +617,15 @@ export function useConversationStream({
         if (!loadedEarlierRef.current || preMerge.resetLoadedEarlier) {
           setHasMoreEvents(Boolean(res.hasMore));
         }
+        const nextActiveStart =
+          typeof res.activeTurnStartedAt === "number" && res.activeTurnStartedAt > 0
+            ? res.activeTurnStartedAt
+            : typeof res.session?.activeTurnStartedAt === "number" &&
+                res.session.activeTurnStartedAt > 0
+              ? res.session.activeTurnStartedAt
+              : null;
+        setServerActiveTurnStartedAt(nextActiveStart);
+        setReplayedLiveThinking(typeof res.liveThinking === "string" ? res.liveThinking : "");
         setLoadingEvents(false);
         setOptimisticMsg((curr) => {
           if (!curr) return null;
@@ -721,22 +814,12 @@ export function useConversationStream({
     currentChainGen?.tokens.grossInput,
   ]);
 
-  // Single live running stopwatch rendered strictly in the active Assistant Message Shell header (PR-B-3 #1)
+  // Clear replayed live thinking & turn start anchor once the session settles to idle/closed
   useEffect(() => {
     if (!isRunning) {
-      runningStartRef.current = null;
-      setRunningElapsedMs(0);
-      return;
+      setReplayedLiveThinking("");
+      setServerActiveTurnStartedAt(null);
     }
-    if (runningStartRef.current === null) {
-      runningStartRef.current = Date.now();
-    }
-    const timer = window.setInterval(() => {
-      if (runningStartRef.current !== null) {
-        setRunningElapsedMs(Date.now() - runningStartRef.current);
-      }
-    }, 250);
-    return () => window.clearInterval(timer);
   }, [isRunning]);
 
   // Exclude any session belonging to the SAME rollover chain from inline「跨机委派」cards (FE-P1-5)
@@ -780,7 +863,7 @@ export function useConversationStream({
     });
   }, [loadedPriorSegments, delegationChildSessions]);
 
-  const hasLiveStream = Boolean(liveThinking || liveText || isRunning);
+  const hasLiveStream = Boolean(effectiveLiveThinking || liveText || isRunning);
   const lastTurn = turns.length > 0 ? turns[turns.length - 1]! : null;
   const liveAttachesToLastTurn = Boolean(
     hasLiveStream &&
@@ -790,6 +873,46 @@ export function useConversationStream({
       !lastTurn.error &&
       !lastTurn.cancelled,
   );
+
+  // Single live running stopwatch anchored to the persisted turn start timestamp
+  // (survives tab/session switches and browser refresh without resetting to 0s).
+  const anchoredTurnStartMs = useMemo(
+    () =>
+      resolveRunningTurnStartMs({
+        isRunning,
+        serverActiveTurnStartedAt,
+        sessionActiveTurnStartedAt:
+          activeStreamSessionId === session.id ? session.activeTurnStartedAt : null,
+        lastTurn,
+        optimisticCreatedAt: optimisticMsg?.createdAt ?? null,
+        fallbackAnchorMs: runningStartRef.current,
+      }),
+    [
+      isRunning,
+      serverActiveTurnStartedAt,
+      activeStreamSessionId,
+      session.id,
+      session.activeTurnStartedAt,
+      lastTurn,
+      optimisticMsg?.createdAt,
+    ],
+  );
+
+  useEffect(() => {
+    if (!isRunning || anchoredTurnStartMs === null) {
+      runningStartRef.current = null;
+      setRunningElapsedMs(0);
+      return;
+    }
+    runningStartRef.current = anchoredTurnStartMs;
+    setRunningElapsedMs(Math.max(0, Date.now() - anchoredTurnStartMs));
+    const timer = window.setInterval(() => {
+      if (runningStartRef.current !== null) {
+        setRunningElapsedMs(Math.max(0, Date.now() - runningStartRef.current));
+      }
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [isRunning, anchoredTurnStartMs]);
   const latestFinalTurnIndex = useMemo(() => {
     for (let i = turns.length - 1; i >= 0; i--) {
       if (turns[i]!.assistantFinal) return turns[i]!.turnIndex;
@@ -892,12 +1015,12 @@ export function useConversationStream({
 
   // ONLY auto-follow scroll during ACTIVE streaming or new optimistic turn — NEVER when expanding history (P0-12)
   useEffect(() => {
-    if (!isRunning && !liveText && !liveThinking && !optimisticMsg) return;
+    if (!isRunning && !liveText && !effectiveLiveThinking && !optimisticMsg) return;
     if (!userAtBottomRef.current) return;
     const el = scrollContainerRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [isRunning, liveText, liveThinking, optimisticMsg, turns.length]);
+  }, [isRunning, liveText, effectiveLiveThinking, optimisticMsg, turns.length]);
 
   const effectiveRolloverCount = Math.max(
     rolloverChain?.rolloverCount ?? 0,
@@ -966,6 +1089,7 @@ export function useConversationStream({
     optimisticMsg,
     setOptimisticMsg,
     runningElapsedMs,
+    effectiveLiveThinking,
     flashedTurn,
     scrollContainerRef,
     userAtBottomRef,

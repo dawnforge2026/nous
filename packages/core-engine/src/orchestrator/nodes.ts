@@ -444,7 +444,7 @@ export class NodeService {
                WHERE id = ? AND generation = ? AND status IN ('running', 'awaiting_approval')`,
             )
             .run(now, job.session_id, job.generation);
-          this.ctx.liveStepUsageBySession.delete(job.session_id);
+          this.ctx.clearLiveStepState(job.session_id);
 
           const refreshedSess = this.deps.getSession(job.session_id);
           if (refreshedSess) {

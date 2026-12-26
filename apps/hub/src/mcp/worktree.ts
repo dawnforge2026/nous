@@ -146,10 +146,31 @@ export function registerWorktreeMcpTools(ctx: HubContext): void {
         status: "active",
       });
 
+      let sessionWorktree = null;
+      let boundToSession = false;
+      if (sess) {
+        const synced = ctx.orchestrator.upsertSessionWorktree({
+          sessionId: sess.id,
+          nodeId: targetNodeId,
+          repoPath: params.repoPath,
+          worktreePath: record.worktreePath,
+          projectId: record.projectId ?? matchedProject?.id ?? sess.projectId ?? null,
+          worktreeId: record.id,
+          branchName: record.branch,
+          baseRef: record.baseRef || matchedProject?.defaultBranch || null,
+          setPrimaryIfUnbound: targetNodeId === sess.nodeId,
+          source: "mcp_worktree_create",
+        });
+        sessionWorktree = synced.record;
+        boundToSession = synced.promotedPrimary;
+      }
+
       return {
         ...(created && typeof created === "object" ? created : {}),
         worktreeId: record.id,
         worktreeRecord: record,
+        boundToSession,
+        ...(sessionWorktree ? { sessionWorktree } : {}),
       };
     },
   );

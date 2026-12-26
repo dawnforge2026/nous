@@ -1,5 +1,7 @@
 import type {
   AcpPermissionPolicy,
+  ApprovalRiskTier,
+  ApprovalRulesConfig,
   BrowserSsoStatus,
   BrowserTakeoverOrigin,
   BrowserTakeoverRecord,
@@ -24,6 +26,7 @@ import type {
   Platform,
   RelayPeerStatus,
   SessionContextMode,
+  SessionDerivedState,
   SessionEdgeKind,
   SessionForkStrategy,
   SessionPlanSnapshot,
@@ -66,10 +69,32 @@ export interface LiveStepUsage {
   outputTokens: number;
   currentContextTokens: number;
   peakContextTokens?: number;
+  flushedInputTokens?: number;
+  flushedCachedTokens?: number;
+  flushedOutputTokens?: number;
+  subagentStepCount?: number;
   turnIndex?: number;
   stepIndex?: number;
   updatedAt?: number;
 }
+
+export interface SessionMetricsUpdatedNotification {
+  sessionId: string;
+  rootSessionId: string;
+  runId?: string;
+  totalInputTokens: number;
+  totalCachedTokens: number;
+  totalOutputTokens: number;
+  lastTurnInputTokens: number;
+  lastTurnContextTokens: number | null;
+  peakContextTokens: number;
+  stepCount: number;
+  subagentStepCount?: number;
+  timestamp: number;
+}
+
+export const DEFAULT_LIVE_USAGE_FLUSH_INTERVAL_MS = 12_000;
+export const DEFAULT_LIVE_USAGE_FLUSH_STEP_THRESHOLD = 5;
 
 export const LONG_CONTEXT_WINDOW_THRESHOLD_TOKENS = 500_000;
 
@@ -94,6 +119,8 @@ export interface CoreOrchestratorOptions {
   continuityBriefTimeoutMs?: number;
   continuityBriefMaxChars?: number;
   rolloverStepLimits?: RolloverStepLimits;
+  liveUsageFlushIntervalMs?: number;
+  liveUsageFlushStepThreshold?: number;
   redactSecrets?: (text: string) => string;
 }
 
@@ -159,6 +186,9 @@ export interface PendingApprovalSummary {
   commandPreview?: string;
   matchedRule?: string;
   matchedSnippet?: string;
+  denyAllowSession?: boolean;
+  riskTier?: ApprovalRiskTier;
+  grantScopeHint?: string;
   level: string;
   source?: string;
   rawInput?: unknown;
@@ -269,6 +299,7 @@ export interface BotRecord {
   defaultEffort: EffortLevel;
   permissionPolicy: PermissionLevel;
   acpPermissionPolicy?: AcpPermissionPolicy;
+  approvalRules?: ApprovalRulesConfig;
   maxDelegationDepth: number;
   tokenBudgetPerRoot: number;
   homeDir: string;
@@ -310,6 +341,11 @@ export interface SessionRecord {
   nativeSessionRef: string | null;
   generation: number;
   status: SessionStatus;
+  derivedState?: SessionDerivedState;
+  pendingWakeupsCount?: number;
+  nextWakeupAt?: number | null;
+  activeDelegationsCount?: number;
+  pendingAttentionCount?: number;
   turnCount: number;
   stepCount: number;
   totalInputTokens: number;

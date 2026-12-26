@@ -476,8 +476,10 @@ export class ChannelCronDraftService {
   public listCronJobs(filter?: {
     scheduleMode?: CronScheduleMode;
     sessionId?: string;
+    sessionIds?: readonly string[];
     botId?: string;
     activeOnly?: boolean;
+    excludeFiredOnce?: boolean;
   }): CronJob[] {
     const conditions: string[] = [];
     const args: Array<string | number> = [];
@@ -485,7 +487,13 @@ export class ChannelCronDraftService {
       conditions.push("schedule_mode = ?");
       args.push(filter.scheduleMode);
     }
-    if (filter?.sessionId) {
+    const cleanSessionIds = filter?.sessionIds
+      ? [...new Set(filter.sessionIds.map((s) => s.trim()).filter(Boolean))]
+      : [];
+    if (cleanSessionIds.length > 0) {
+      conditions.push(`session_id IN (${cleanSessionIds.map(() => "?").join(", ")})`);
+      args.push(...cleanSessionIds);
+    } else if (filter?.sessionId) {
       conditions.push("session_id = ?");
       args.push(filter.sessionId);
     }
@@ -496,12 +504,75 @@ export class ChannelCronDraftService {
     if (filter?.activeOnly) {
       conditions.push("enabled = 1");
       conditions.push("fired_at IS NULL");
+    } else if (filter?.excludeFiredOnce) {
+      conditions.push("NOT (schedule_mode = 'once' AND (fired_at IS NOT NULL OR enabled = 0))");
     }
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const rows = this.ctx.coreDb.db
       .prepare(`SELECT * FROM cron_jobs ${whereClause} ORDER BY created_at DESC`)
       .all(...args) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapCronJobRow(r));
+  }
+
+  /**
+   * Atomically claims a pending `schedule_mode = 'once'` job when manually triggered early
+   * ("trigger now") so a subsequent scheduler tick can NEVER double-fire it.
+   */
+  public claimManualOneShotCronJob(
+    id: string,
+    now = Date.now(),
+  ): { claimed: boolean; deleted: boolean; job: CronJob | null } {
+    return this.ctx.coreDb.transaction(() => {
+      const existing = this.getCronJob(id);
+      if (!existing || existing.scheduleMode !== "once") {
+        return { claimed: false, deleted: false, job: existing };
+      }
+      if (!existing.enabled || (existing.firedAt !== null && existing.firedAt !== undefined)) {
+        return { claimed: false, deleted: false, job: existing };
+      }
+      if (existing.autoDelete) {
+        const info = this.ctx.coreDb.db
+          .prepare(
+            `DELETE FROM cron_jobs
+             WHERE id = ? AND schedule_mode = 'once' AND enabled = 1 AND fired_at IS NULL`,
+          )
+          .run(id);
+        return { claimed: Number(info.changes) > 0, deleted: Number(info.changes) > 0, job: null };
+      }
+      const info = this.ctx.coreDb.db
+        .prepare(
+          `UPDATE cron_jobs
+           SET enabled = 0, fired_at = ?, last_run_at = ?
+           WHERE id = ? AND schedule_mode = 'once' AND enabled = 1 AND fired_at IS NULL`,
+        )
+        .run(now, now, id);
+      return {
+        claimed: Number(info.changes) > 0,
+        deleted: false,
+        job: this.getCronJob(id),
+      };
+    });
+  }
+
+  /**
+   * Cancels (disables) all pending unfired one-shot wakeups bound to the specified session IDs.
+   * Used by archive leak-guard when the user opts to cancel pending wakeups on archive.
+   */
+  public cancelPendingWakeupsForSessions(sessionIds: readonly string[]): number {
+    const clean = [...new Set(sessionIds.map((s) => s.trim()).filter(Boolean))];
+    if (clean.length === 0) return 0;
+    const placeholders = clean.map(() => "?").join(", ");
+    const info = this.ctx.coreDb.db
+      .prepare(
+        `UPDATE cron_jobs
+         SET enabled = 0
+         WHERE schedule_mode = 'once'
+           AND enabled = 1
+           AND fired_at IS NULL
+           AND session_id IN (${placeholders})`,
+      )
+      .run(...clean);
+    return Number(info.changes);
   }
 
   /**

@@ -95,6 +95,10 @@ nous decisions list [--status pending|answered|dismissed|superseded|all] [--sess
 nous decisions answer <decisionId> --option opt_1 [--option opt_2] [--text "Extra note"] --json
 nous decisions dismiss <decisionId> --json
 nous approvals list [--session <sessionId>] --json
+nous approve --approval <approvalId> --session <sessionId> --decision allow_once|allow_session|allow_tree|reject --json
+nous approval-grants list [--session <sessionId>] [--bot <botId>] [--scope-kind lane|tree|bot] --json
+nous approval-grants revoke <grantId> --json
+nous bots approval-rules <botIdOrName> [--safe-clean-roots <csv>] [--protected-branches <csv>] [--rule-override rule=mode] --json
 nous jobs dismiss <jobId> --json
 nous jobs dismiss-failed [--ids <jobId1,jobId2>] --json
 nous knowledge context --json

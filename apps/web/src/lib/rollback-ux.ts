@@ -334,3 +334,379 @@ export function buildForkRequest(opts: {
   if (model) payload.model = model;
   return payload;
 }
+
+// =========================================================================
+// Wave B3: Composer Rollback-Edit Mode (Draft Stash + Full Attachments)
+// & Rollback-Only Backfill Helpers
+// =========================================================================
+
+export interface StashedComposerAttachment {
+  id: string;
+  kind: "artifact" | "local_path";
+  label: string;
+  previewUrl?: string;
+  artifact?: UploadedArtifactRef;
+  localPath?: string;
+}
+
+export interface ComposerDraftSnapshot<TAttachment = StashedComposerAttachment> {
+  text: string;
+  attachments: TAttachment[];
+}
+
+export interface RollbackEditSession<TAttachment = StashedComposerAttachment> {
+  turnIndex: number;
+  /** Number of subsequent turns strictly after `turnIndex` that will be rolled back on submit. */
+  subsequentTurnCount: number;
+  /** Original prompt text loaded from the target turn. */
+  originalPrompt: string;
+  /** Unsent composer draft stashed before entering rollback-edit mode (restored verbatim on cancel). */
+  stashedDraft: ComposerDraftSnapshot<TAttachment>;
+}
+
+export type TurnRollbackPreviewState = "none" | "editing_target" | "will_rollback";
+
+const RASTER_PREVIEW_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+  "image/bmp",
+]);
+const RASTER_PREVIEW_EXT_RE = /\.(?:png|jpe?g|webp|gif|avif|bmp)$/i;
+
+function resolvePreviewUrlForArtifact(art: UploadedArtifactRef, hubUrl?: string): string | undefined {
+  const baseMime = (art.mime || "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (baseMime === "image/svg+xml" || /\.svg$/i.test(art.filename || "")) return undefined;
+  const isRaster =
+    RASTER_PREVIEW_MIMES.has(baseMime) ||
+    ((!baseMime || baseMime === "application/octet-stream") &&
+      RASTER_PREVIEW_EXT_RE.test(art.filename || ""));
+  if (!isRaster) return undefined;
+  const raw = art.downloadUrl?.trim();
+  if (!raw) return undefined;
+  if (/^(?:https?:|blob:|data:)/i.test(raw)) return raw;
+  if (raw.startsWith("/") && hubUrl?.trim()) {
+    return `${hubUrl.trim().replace(/\/+$/, "")}${raw}`;
+  }
+  return raw;
+}
+
+/**
+ * Converts persisted turn `UploadedArtifactRef[]` into editable attachment chips for
+ * `<ConversationComposer>`, preserving full `UploadedArtifactRef` payloads and image previews.
+ */
+export function artifactsToComposerAttachments(
+  artifacts: readonly UploadedArtifactRef[],
+  hubUrl?: string,
+  idPrefix = "edit_art",
+): StashedComposerAttachment[] {
+  const seen = new Set<string>();
+  const list: StashedComposerAttachment[] = [];
+  for (let i = 0; i < artifacts.length; i++) {
+    const art = artifacts[i]!;
+    if (!art.artifactId || seen.has(art.artifactId)) continue;
+    seen.add(art.artifactId);
+    const previewUrl = resolvePreviewUrlForArtifact(art, hubUrl);
+    list.push({
+      id: `${idPrefix}_${art.artifactId}_${i}`,
+      kind: "artifact",
+      label: art.filename || art.mime || art.artifactId,
+      ...(previewUrl ? { previewUrl } : {}),
+      artifact: { ...art },
+    });
+  }
+  return list;
+}
+
+/**
+ * Enters Composer Rollback-Edit Mode for `targetTurnIndex`:
+ * - Stashes the user's current unsent draft (text + attachments) so Cancel restores it verbatim.
+ * - If already editing another turn, preserves the original `existingEdit.stashedDraft`.
+ * - Backfills the target turn's prompt text and editable attachment chips.
+ */
+export function enterRollbackEditMode<
+  TAttachment extends StashedComposerAttachment = StashedComposerAttachment,
+>(opts: {
+  currentDraft: ComposerDraftSnapshot<TAttachment>;
+  existingEdit?: RollbackEditSession<TAttachment> | null;
+  targetTurnIndex: number;
+  targetPrompt: string;
+  targetArtifacts?: readonly UploadedArtifactRef[];
+  allTurnIndices: readonly number[];
+  hubUrl?: string;
+}): {
+  editSession: RollbackEditSession<TAttachment>;
+  nextPrompt: string;
+  nextAttachments: TAttachment[];
+} {
+  const stashedDraft: ComposerDraftSnapshot<TAttachment> = opts.existingEdit
+    ? opts.existingEdit.stashedDraft
+    : {
+        text: opts.currentDraft.text,
+        attachments: [...opts.currentDraft.attachments],
+      };
+
+  const subsequentTurnCount = opts.allTurnIndices.filter(
+    (idx) => idx > opts.targetTurnIndex,
+  ).length;
+
+  const nextAttachments = artifactsToComposerAttachments(
+    opts.targetArtifacts ?? [],
+    opts.hubUrl,
+    `edit_t${opts.targetTurnIndex}`,
+  ) as TAttachment[];
+
+  return {
+    editSession: {
+      turnIndex: opts.targetTurnIndex,
+      subsequentTurnCount,
+      originalPrompt: opts.targetPrompt,
+      stashedDraft,
+    },
+    nextPrompt: opts.targetPrompt,
+    nextAttachments,
+  };
+}
+
+/**
+ * Cancels Composer Rollback-Edit Mode and returns the exact stashed draft snapshot to restore.
+ */
+export function cancelRollbackEditMode<TAttachment = StashedComposerAttachment>(
+  editSession: RollbackEditSession<TAttachment>,
+): ComposerDraftSnapshot<TAttachment> {
+  return {
+    text: editSession.stashedDraft.text,
+    attachments: [...editSession.stashedDraft.attachments],
+  };
+}
+
+/**
+ * Formats the primary composer rollback-edit banner copy:
+ * `"正在编辑第 N 轮 · 发送后将回退其后 M 轮对话"`.
+ */
+export function formatRollbackEditBannerText(
+  editSession: Pick<RollbackEditSession, "turnIndex" | "subsequentTurnCount">,
+): string {
+  return `正在编辑第 ${editSession.turnIndex} 轮 · 发送后将回退其后 ${editSession.subsequentTurnCount} 轮对话`;
+}
+
+/**
+ * Classifies how each timeline turn should render while Composer Rollback-Edit Mode is active:
+ * - `"editing_target"`: target turn's user bubble stays highlighted, while its response is dimmed.
+ * - `"will_rollback"`: subsequent turns (`turnIndex > editTargetTurn`) are dimmed with badge.
+ */
+export function getTurnRollbackPreviewState(
+  turnIndex: number,
+  rollbackEditTurnIndex: number | null | undefined,
+  isCurrentSegment: boolean,
+): TurnRollbackPreviewState {
+  if (!isCurrentSegment || rollbackEditTurnIndex === null || rollbackEditTurnIndex === undefined) {
+    return "none";
+  }
+  if (turnIndex === rollbackEditTurnIndex) return "editing_target";
+  if (turnIndex > rollbackEditTurnIndex) return "will_rollback";
+  return "none";
+}
+
+export interface RecalledTurnMessage {
+  turnIndex: number;
+  text: string;
+  artifacts: UploadedArtifactRef[];
+}
+
+/**
+ * Resolves the first user turn that will be recalled when rolling back to `targetTurnIndex`
+ * (keeping turns `<= targetTurnIndex` and reverting turns `> targetTurnIndex`).
+ */
+export function resolveRecalledTurnForRollback(
+  turns: ReadonlyArray<{
+    turnIndex: number;
+    userEvent?: { text: string; artifacts: UploadedArtifactRef[] };
+  }>,
+  targetTurnIndex: number,
+  extractCleanBody?: (rawText: string) => string,
+): RecalledTurnMessage | null {
+  const recalled = turns
+    .filter((t) => t.turnIndex > targetTurnIndex && Boolean(t.userEvent))
+    .sort((a, b) => a.turnIndex - b.turnIndex)[0];
+  if (!recalled?.userEvent) return null;
+  const raw = recalled.userEvent.text ?? "";
+  const text = (extractCleanBody ? extractCleanBody(raw) : raw).trim();
+  const artifacts = recalled.userEvent.artifacts ?? [];
+  if (!text && artifacts.length === 0) return null;
+  return {
+    turnIndex: recalled.turnIndex,
+    text,
+    artifacts: artifacts.map((a) => ({ ...a })),
+  };
+}
+
+export interface RollbackOnlyPlan {
+  mode: RollbackConfirmMode;
+  hasWorktree: boolean;
+  targetTurnIndex: number;
+  targetRefName?: string;
+  payload: RollbackSessionPayload;
+  recalledTurn: RecalledTurnMessage | null;
+  confirm: {
+    title: string;
+    description: string;
+    detail?: string;
+    confirmLabel: string;
+    variant: "danger";
+  };
+}
+
+/**
+ * Builds the worktree-aware `/rollback` payload and confirmation copy for Rollback-Only
+ * actions ("从此轮回滚" on a checkpoint bar or "仅回退" on any turn), with optional
+ * recalled-message backfill metadata.
+ */
+export function buildRollbackOnlyPlan(opts: {
+  targetTurnIndex: number;
+  worktreePath?: string | null;
+  checkpoint?: {
+    turnIndex: number;
+    refName: string;
+    commitOid: string;
+    filesChanged?: number;
+  } | null;
+  targetCheckpointRefName?: string | null;
+  recalledTurn?: RecalledTurnMessage | null;
+  sessionStatus?: string;
+}): RollbackOnlyPlan {
+  const targetTurnIndex = Math.max(0, Math.floor(opts.targetTurnIndex));
+  const trimmedWorktreePath = opts.worktreePath?.trim() || "";
+  const hasWorktree = Boolean(trimmedWorktreePath);
+  const explicitRef =
+    opts.checkpoint?.refName?.trim() || opts.targetCheckpointRefName?.trim() || undefined;
+  const targetRefName = hasWorktree
+    ? explicitRef ?? (targetTurnIndex === 0 ? "HEAD" : undefined)
+    : explicitRef;
+
+  const payload: RollbackSessionPayload = hasWorktree
+    ? {
+        targetTurnIndex,
+        ...(targetRefName ? { refName: targetRefName } : {}),
+        worktreePath: trimmedWorktreePath,
+      }
+    : {
+        targetTurnIndex,
+        ...(opts.checkpoint?.refName?.trim() ? { refName: opts.checkpoint.refName.trim() } : {}),
+      };
+
+  let mode: RollbackConfirmMode;
+  let title: string;
+  let description: string;
+  let detail: string | undefined;
+
+  if (opts.checkpoint) {
+    mode = hasWorktree || Boolean(targetRefName) ? "worktree_with_checkpoint" : "chat_only";
+    const filesHint =
+      opts.checkpoint.filesChanged !== undefined
+        ? `（本轮快照记录变更 ${opts.checkpoint.filesChanged} 个文件）`
+        : "";
+    title = `回滚工作区到第 ${opts.checkpoint.turnIndex} 轮快照？`;
+    description = `将使用 Git 时光机原子恢复工作区到此轮结束时的状态${filesHint}，后续轮次的对话与代码变更将被回退。`;
+    detail = `Turn ${opts.checkpoint.turnIndex} · ${opts.checkpoint.commitOid.slice(0, 7)} (${opts.checkpoint.refName})`;
+  } else if (!hasWorktree) {
+    mode = "chat_only";
+    const targetDesc =
+      targetTurnIndex === 0
+        ? "会话初始状态（将撤回第 1 轮起的对话记录）"
+        : `第 ${targetTurnIndex} 轮结束状态（将撤回其后的对话记录）`;
+    title = targetTurnIndex === 0 ? "回退到会话初始状态？" : `仅回退至第 ${targetTurnIndex} 轮？`;
+    description = `系统将回滚会话对话记录至${targetDesc}，不会自动重新发送。`;
+  } else if (targetRefName) {
+    mode = "worktree_with_checkpoint";
+    const targetDesc =
+      targetTurnIndex === 0
+        ? "初始 HEAD 基线（将撤销第 1 轮起的代码与对话变更）"
+        : `第 ${targetTurnIndex} 轮结束状态（将撤销其后的代码与对话变更）`;
+    title = targetTurnIndex === 0 ? "回退至初始 HEAD 基线？" : `回退至第 ${targetTurnIndex} 轮？`;
+    description = `系统将原子回滚会话状态与 Git 工作区至${targetDesc}，不会自动重新发送。`;
+    detail = `Turn ${targetTurnIndex} · ${targetRefName}`;
+  } else {
+    mode = "worktree_missing_checkpoint";
+    title = `仅回退对话至第 ${targetTurnIndex} 轮？`;
+    description = `第 ${targetTurnIndex} 轮无代码快照，本次仅回滚对话至第 ${targetTurnIndex} 轮结束状态、工作区文件保持不变，不会自动重新发送。`;
+  }
+
+  if (opts.sessionStatus === "awaiting_approval") {
+    description += "（当前待处理的高危操作审批将被自动取消。）";
+  }
+
+  if (!detail && opts.recalledTurn?.text) {
+    const clean = opts.recalledTurn.text.trim();
+    detail = clean.length > 120 ? `${clean.slice(0, 120)}…` : clean;
+  }
+
+  return {
+    mode,
+    hasWorktree,
+    targetTurnIndex,
+    ...(targetRefName ? { targetRefName } : {}),
+    payload,
+    recalledTurn: opts.recalledTurn ?? null,
+    confirm: {
+      title,
+      description,
+      ...(detail ? { detail } : {}),
+      confirmLabel: "确认回滚",
+      variant: "danger",
+    },
+  };
+}
+
+export function formatRollbackOnlySuccessToast(
+  targetTurnIndex: number,
+  opts: {
+    restored?: RollbackRestoreSummary;
+    backfilled: boolean;
+    hasCheckpoint?: boolean;
+  },
+): string {
+  const backfillSuffix = opts.backfilled ? "，并将撤回消息回填至输入框" : "";
+  if (opts.restored?.reason === "no_checkpoint_for_turn") {
+    return `已回滚对话至第 ${targetTurnIndex} 轮${backfillSuffix}（该轮无代码快照，工作区文件保持不变）`;
+  }
+  if (opts.hasCheckpoint) {
+    return `工作区已原子恢复到第 ${targetTurnIndex} 轮快照${backfillSuffix}`;
+  }
+  return `已回退至第 ${targetTurnIndex} 轮${backfillSuffix}`;
+}
+
+export async function executeRollbackOnly(opts: {
+  targetTurnIndex: number;
+  backfillToComposer: boolean;
+  recalledTurn: RecalledTurnMessage | null;
+  hasCheckpoint?: boolean;
+  performRollback: () => Promise<RollbackSessionResponse | void>;
+  onRollbackSucceeded: () => void;
+  onBackfillComposer: (recalled: RecalledTurnMessage) => void;
+  onSuccessToast: (message: string) => void;
+  onErrorToast: (message: string) => void;
+}): Promise<{ rolledBack: boolean; backfilled: boolean }> {
+  try {
+    const res = await opts.performRollback();
+    opts.onRollbackSucceeded();
+    const shouldBackfill = Boolean(opts.backfillToComposer && opts.recalledTurn);
+    if (shouldBackfill && opts.recalledTurn) {
+      opts.onBackfillComposer(opts.recalledTurn);
+    }
+    opts.onSuccessToast(
+      formatRollbackOnlySuccessToast(opts.targetTurnIndex, {
+        restored: res && typeof res === "object" ? res.restored : undefined,
+        backfilled: shouldBackfill,
+        hasCheckpoint: opts.hasCheckpoint,
+      }),
+    );
+    return { rolledBack: true, backfilled: shouldBackfill };
+  } catch (err) {
+    opts.onErrorToast(err instanceof Error ? err.message : "回滚失败");
+    return { rolledBack: false, backfilled: false };
+  }
+}

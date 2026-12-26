@@ -8,7 +8,7 @@ import {
 } from "./cloud-port.js";
 import { DesktopCuaPolicySchema, normalizeDesktopCuaAppId } from "./desktop-cua.js";
 import { McpServerConfigSchema } from "./knowledge.js";
-import { AcpPermissionPolicySchema } from "./policy.js";
+import { AcpPermissionPolicySchema, ApprovalRulesConfigSchema } from "./policy.js";
 
 export const ProfileNameSchema = z
   .string()
@@ -106,12 +106,16 @@ export const NousProfileConfigSchema = z.object({
     /** Optional env var name holding a pairing/enroll token in 0600 credentials.env (defaults to NOUS_NODE_ENROLL_TOKEN / NOUS_API_TOKEN). */
     enrollTokenEnv: z.string().min(1).optional(),
     allowedRoots: z.array(z.string().min(1)).default([]),
+    /** Optional profile-level read-only directories: reads remain allowed while writes/edits/worktree mutations are hard-denied. */
+    readOnlyRoots: z.array(z.string().min(1)).default([]),
     /** Extra sandbox allowlists merged when a turn explicitly enables useSandbox=true. */
     sandbox: NodeSandboxPolicySchema.default({ allowedDomains: [], allowWriteDirs: [] }),
     /** Default Node-level ACP permission policy (`auto_l1` | `strict_ask` | `bypass`). */
     acpPermissionPolicy: AcpPermissionPolicySchema.default("auto_l1"),
     /** Optional additional high-risk shell patterns that trigger L2 approval under `auto_l1`. */
     l2CommandPatterns: z.array(z.string().min(1)).default([]),
+    /** Optional Node-level fine-grained approval rules (`safeCleanRoots`, `protectedBranchPatterns`, `ruleOverrides`). */
+    approvalRules: ApprovalRulesConfigSchema.optional(),
     /** Optional machine-local static MCP servers merged into ACP turns on this Node. */
     mcpServers: z.array(McpServerConfigSchema).default([]),
     providers: z.array(ProfileProviderConfigSchema).default([]),

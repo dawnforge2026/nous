@@ -1,0 +1,376 @@
+import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import WebSocket from "ws";
+import { afterEach, describe, expect, it } from "vitest";
+import { generateEd25519KeyPair, signChallenge } from "./auth.js";
+import { HubServer } from "./hub-server.js";
+
+const HOST_PLATFORM =
+  process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
+
+describe("@nous/hub Wave B1: authenticated /files/preview, /files/raw, /files/open & allowedRoots security", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    for (const fn of cleanups.splice(0).reverse()) {
+      try {
+        await fn();
+      } catch {
+        // continue cleaning up
+      }
+    }
+  });
+
+  function makeDir(prefix: string): string {
+    const dir = join(tmpdir(), `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+    mkdirSync(dir, { recursive: true });
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+    return realpathSync(dir);
+  }
+
+  async function startHub() {
+    const dir = makeDir("nous-b1-hub");
+    const apiToken = "wave-b1-hub-secret-token";
+    const hub = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: join(dir, "hub.sqlite"),
+      artifactDir: join(dir, "artifacts"),
+      knowledgeDir: join(dir, "knowledge"),
+      apiToken,
+      allowAutoEnroll: true,
+      requireNodeEnrollToken: false,
+      outboxPollMs: 40,
+      cronTickMs: 60_000,
+      nodePingIntervalMs: 0,
+      uiPingIntervalMs: 0,
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      lifecycleResumeDelayMs: 0,
+    });
+    const info = await hub.start();
+    cleanups.push(() => hub.stop());
+    const headers = {
+      authorization: `Bearer ${apiToken}`,
+      "content-type": "application/json",
+    };
+    return { hub, info, headers, dir };
+  }
+
+  async function connectMockNode(opts: {
+    wsUrl: string;
+    nodeId: string;
+    allowedRoots: string[];
+    onRpc: (method: string, params: Record<string, unknown>) => unknown | Promise<unknown>;
+  }) {
+    const keyPair = generateEd25519KeyPair();
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const ws = new WebSocket(opts.wsUrl);
+    cleanups.push(() => {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Node ${opts.nodeId} handshake timeout`)), 5000);
+      ws.on("message", async (raw) => {
+        const msg = JSON.parse(raw.toString("utf-8")) as {
+          id?: string;
+          method?: string;
+          params?: Record<string, unknown>;
+          result?: { ok?: boolean };
+        };
+        if (msg.method === "node.challenge" && typeof msg.params?.nonce === "string") {
+          const sig = signChallenge(msg.params.nonce, opts.nodeId, keyPair.privateKeyPem);
+          ws.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: `reg-${opts.nodeId}`,
+              priority: "control",
+              method: "node.register",
+              params: {
+                nodeId: opts.nodeId,
+                name: opts.nodeId,
+                platform: HOST_PLATFORM,
+                arch: "x64",
+                publicKey: keyPair.publicKeyPem,
+                challengeSignature: sig,
+                capabilities: {
+                  acpProviders: ["codex-acp"],
+                  herdrCore: false,
+                  agentBrowser: false,
+                  osSandbox: "none",
+                  cow: "none",
+                },
+                allowedRoots: opts.allowedRoots,
+                activeRuns: [],
+              },
+            }),
+          );
+          return;
+        }
+        if (msg.id === `reg-${opts.nodeId}` && msg.result?.ok) {
+          clearTimeout(timer);
+          resolve();
+          return;
+        }
+        if (msg.id && msg.method) {
+          const params = msg.params ?? {};
+          calls.push({ method: msg.method, params });
+          try {
+            const result = await opts.onRpc(msg.method, params);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
+          } catch (err) {
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+              }),
+            );
+          }
+        }
+      });
+      ws.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    return { ws, calls };
+  }
+
+  it("enforces authentication, allowedRoots 403, symlink escape 403, nosniff + sandbox CSP headers, and session-scoped preview without git worktree", async () => {
+    const { info, headers } = await startHub();
+    const rootBase = makeDir("b1-files");
+    const allowedDir = join(rootBase, "allowed");
+    const outsideDir = join(rootBase, "outside");
+    mkdirSync(allowedDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+
+    const mdPath = join(allowedDir, "report.md");
+    const svgPath = join(allowedDir, "chart.svg");
+    const pdfPath = join(allowedDir, "manual.pdf");
+    const outsidePath = join(outsideDir, "secret.txt");
+    const symlinkEscapePath = join(allowedDir, "escape.txt");
+
+    const svgBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "utf-8");
+    const pdfBytes = Buffer.from("%PDF-1.7\n%%EOF\n", "ascii");
+    writeFileSync(mdPath, "# Report\nLine 2\nLine 3\n", "utf-8");
+    writeFileSync(svgPath, svgBytes);
+    writeFileSync(pdfPath, pdfBytes);
+    writeFileSync(outsidePath, "top-secret", "utf-8");
+    symlinkSync(outsidePath, symlinkEscapePath);
+
+    const { calls } = await connectMockNode({
+      wsUrl: info.wsNodeUrl,
+      nodeId: "node_b1",
+      allowedRoots: [allowedDir],
+      onRpc: (method, params) => {
+        if (method === "fs.read_preview") {
+          const requestedPath = String(params.path ?? "");
+          const mode = params.mode === "raw" ? "raw" : "preview";
+          if (requestedPath === symlinkEscapePath) {
+            throw new Error(
+              `PATH_OUTSIDE_ALLOWED_ROOTS: "${requestedPath}" resolves outside allowedRoots`,
+            );
+          }
+          if (requestedPath === mdPath || (requestedPath === "report.md" && params.cwd === allowedDir)) {
+            return {
+              path: mdPath,
+              name: "report.md",
+              ext: ".md",
+              kind: "markdown",
+              mimeType: "text/markdown; charset=utf-8",
+              language: "markdown",
+              size: 23,
+              mtimeMs: Date.now(),
+              truncated: false,
+              tooLarge: false,
+              maxBytes: 2 * 1024 * 1024,
+              lineCount: 4,
+              content: "# Report\nLine 2\nLine 3\n",
+            };
+          }
+          if (requestedPath === svgPath) {
+            return {
+              path: svgPath,
+              name: "chart.svg",
+              ext: ".svg",
+              kind: "image",
+              mimeType: "image/svg+xml",
+              size: svgBytes.byteLength,
+              mtimeMs: Date.now(),
+              truncated: false,
+              tooLarge: false,
+              maxBytes: 10 * 1024 * 1024,
+              ...(mode === "raw" ? { rawBase64: svgBytes.toString("base64") } : {}),
+            };
+          }
+          if (requestedPath === pdfPath) {
+            return {
+              path: pdfPath,
+              name: "manual.pdf",
+              ext: ".pdf",
+              kind: "pdf",
+              mimeType: "application/pdf",
+              size: pdfBytes.byteLength,
+              mtimeMs: Date.now(),
+              truncated: false,
+              tooLarge: false,
+              maxBytes: 10 * 1024 * 1024,
+              ...(mode === "raw" ? { rawBase64: pdfBytes.toString("base64") } : {}),
+            };
+          }
+          throw new Error(`FILE_NOT_FOUND: ${requestedPath}`);
+        }
+        if (method === "fs.open_external") {
+          return {
+            ok: true,
+            opened: true,
+            path: String(params.path ?? ""),
+            app: params.app === "vscode" ? "vscode" : "default",
+            command: "/usr/local/bin/code",
+          };
+        }
+        throw new Error(`Unexpected RPC ${method}`);
+      },
+    });
+
+    // 1. Unauthenticated access to /files/preview and /files/raw must return 401
+    const unauthPreview = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node_b1/files/preview?path=${encodeURIComponent(mdPath)}`,
+    );
+    expect(unauthPreview.status).toBe(401);
+
+    const unauthRaw = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node_b1/files/raw?path=${encodeURIComponent(svgPath)}`,
+    );
+    expect(unauthRaw.status).toBe(401);
+
+    // 2. Authenticated /files/preview returns markdown payload + nosniff
+    const previewRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node_b1/files/preview?path=${encodeURIComponent(mdPath)}`,
+      { headers },
+    );
+    expect(previewRes.status).toBe(200);
+    expect(previewRes.headers.get("x-content-type-options")).toBe("nosniff");
+    const previewJson = (await previewRes.json()) as {
+      kind: string;
+      path: string;
+      content: string;
+      rawUrl: string;
+    };
+    expect(previewJson.kind).toBe("markdown");
+    expect(previewJson.path).toBe(mdPath);
+    expect(previewJson.content).toContain("# Report");
+    expect(previewJson.rawUrl).toContain("/api/v1/nodes/node_b1/files/raw?path=");
+
+    // 3. Authenticated /files/raw serves SVG & PDF with strict sandbox CSP + nosniff
+    const svgRawRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node_b1/files/raw?path=${encodeURIComponent(svgPath)}`,
+      { headers },
+    );
+    expect(svgRawRes.status).toBe(200);
+    expect(svgRawRes.headers.get("content-type")).toBe("image/svg+xml");
+    expect(svgRawRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(svgRawRes.headers.get("content-security-policy")).toContain("sandbox");
+    expect(Buffer.from(await svgRawRes.arrayBuffer()).equals(svgBytes)).toBe(true);
+
+    const pdfRawRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node_b1/files/raw?path=${encodeURIComponent(pdfPath)}`,
+      { headers },
+    );
+    expect(pdfRawRes.status).toBe(200);
+    expect(pdfRawRes.headers.get("content-type")).toBe("application/pdf");
+    expect(pdfRawRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(pdfRawRes.headers.get("content-security-policy")).toContain("sandbox");
+    expect(Buffer.from(await pdfRawRes.arrayBuffer()).equals(pdfBytes)).toBe(true);
+
+    // 4. Paths outside allowedRoots return 403 PATH_OUTSIDE_ALLOWED_ROOTS on preview, raw, and open
+    const outsidePreview = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node_b1/files/preview?path=${encodeURIComponent(outsidePath)}`,
+      { headers },
+    );
+    expect(outsidePreview.status).toBe(403);
+    expect(((await outsidePreview.json()) as { error: string }).error).toBe(
+      "PATH_OUTSIDE_ALLOWED_ROOTS",
+    );
+
+    const outsideRaw = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node_b1/files/raw?path=${encodeURIComponent(outsidePath)}`,
+      { headers },
+    );
+    expect(outsideRaw.status).toBe(403);
+
+    const outsideOpen = await fetch(`${info.baseUrl}/api/v1/nodes/node_b1/files/open`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ path: outsidePath, app: "vscode" }),
+    });
+    expect(outsideOpen.status).toBe(403);
+
+    // 5. Symlink escape inside allowedRoots caught by node realpathSync -> Hub maps to 403!
+    const symlinkRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node_b1/files/preview?path=${encodeURIComponent(symlinkEscapePath)}`,
+      { headers },
+    );
+    expect(symlinkRes.status).toBe(403);
+    expect(((await symlinkRes.json()) as { error: string }).error).toBe(
+      "PATH_OUTSIDE_ALLOWED_ROOTS",
+    );
+
+    // 6. Session without git worktree can preview relative paths (resolved via bot.homeDir) and open externally
+    const createBotRes = await fetch(`${info.baseUrl}/api/v1/bots`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        name: "preview-bot",
+        defaultNodeId: "node_b1",
+        defaultProvider: "codex-acp",
+        defaultModel: "gpt-5.4",
+        homeDir: allowedDir,
+      }),
+    });
+    expect(createBotRes.status).toBe(201);
+    const createdBot = ((await createBotRes.json()) as { bot: { id: string } }).bot;
+
+    const createSessRes = await fetch(`${info.baseUrl}/api/v1/sessions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        botId: createdBot.id,
+        nodeId: "node_b1",
+        title: "No Worktree Session",
+      }),
+    });
+    expect(createSessRes.status).toBe(201);
+    const createdSess = ((await createSessRes.json()) as { session: { id: string } }).session;
+
+    const sessPreviewRes = await fetch(
+      `${info.baseUrl}/api/v1/sessions/${encodeURIComponent(createdSess.id)}/files/preview?path=report.md`,
+      { headers },
+    );
+    expect(sessPreviewRes.status).toBe(200);
+    const sessPreview = (await sessPreviewRes.json()) as { path: string; kind: string; rawUrl: string };
+    expect(sessPreview.path).toBe(mdPath);
+    expect(sessPreview.kind).toBe("markdown");
+    expect(sessPreview.rawUrl).toContain(`/api/v1/sessions/${createdSess.id}/files/raw`);
+
+    const openRes = await fetch(
+      `${info.baseUrl}/api/v1/sessions/${encodeURIComponent(createdSess.id)}/files/open`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ path: mdPath, app: "vscode", line: 12 }),
+      },
+    );
+    expect(openRes.status).toBe(200);
+    expect(await openRes.json()).toMatchObject({ ok: true, opened: true, app: "vscode" });
+    expect(calls.some((c) => c.method === "fs.open_external" && c.params.line === 12)).toBe(true);
+  });
+});

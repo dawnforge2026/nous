@@ -14,7 +14,7 @@ pub const WEB_BUNDLE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 pub const WEB_BUNDLE_MAX_CACHED_VERSIONS: usize = 3;
 pub const WEB_BUNDLE_BOOT_TIMEOUT_MS: u64 = 10_000;
 pub const WEB_PREFS_MAX_VALUE_BYTES: usize = 64 * 1024; // 64 KiB per key
-pub const NOUS_APP_DEFAULT_CSP: &str = "default-src 'self'; connect-src 'self' http: https: ws: wss:; img-src 'self' http: https: data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' data: about: blob: nous-visual: http://nous-visual.localhost https://nous-visual.localhost;";
+pub const NOUS_APP_DEFAULT_CSP: &str = "default-src 'self'; connect-src 'self' http: https: ws: wss:; img-src 'self' http: https: data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' data: about: blob: http: https: nous-visual: http://nous-visual.localhost https://nous-visual.localhost;";
 
 /// Strict allowlist of non-secret frontend `localStorage` preference keys bridged across
 /// `tauri://localhost` <-> `nous-app://localhost` origin transitions.

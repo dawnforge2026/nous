@@ -102,30 +102,23 @@ export function buildApprovalCard(
   threadKey?: string,
 ): OutboundResponse {
   const preview = req.commandPreview ? `\n\`\`\`\n${req.commandPreview}\n\`\`\`` : "";
-  return {
-    conversationKey,
-    threadKey,
-    markdown: [
-      `### L2 Approval Required · \`${req.toolName}\``,
-      `- **Session**: \`${req.sessionId}\``,
-      `- **Source**: \`${req.source}\``,
-      `- **Summary**: ${req.summary}`,
-      preview,
-    ]
-      .filter(Boolean)
-      .join("\n"),
-    actions: [
-      {
-        id: `approve_once:${req.approvalId}`,
-        label: "Allow Once",
-        style: "primary",
-        payload: {
-          kind: "approval",
-          approvalId: req.approvalId,
-          sessionId: req.sessionId,
-          decision: "allow_once",
-        },
+  const isHardL2 = Boolean(req.denyAllowSession || req.riskTier === "hard_l2");
+  const tierLabel = isHardL2 ? "Hard L2 (Must Confirm Each Time)" : "Soft L2";
+  const actions: NonNullable<OutboundResponse["actions"]> = [
+    {
+      id: `approve_once:${req.approvalId}`,
+      label: "Allow Once",
+      style: "primary",
+      payload: {
+        kind: "approval",
+        approvalId: req.approvalId,
+        sessionId: req.sessionId,
+        decision: "allow_once",
       },
+    },
+  ];
+  if (!isHardL2) {
+    actions.push(
       {
         id: `approve_session:${req.approvalId}`,
         label: "Allow Session",
@@ -138,17 +131,45 @@ export function buildApprovalCard(
         },
       },
       {
-        id: `reject:${req.approvalId}`,
-        label: "Reject",
-        style: "danger",
+        id: `approve_tree:${req.approvalId}`,
+        label: "Allow Tree",
+        style: "default",
         payload: {
           kind: "approval",
           approvalId: req.approvalId,
           sessionId: req.sessionId,
-          decision: "reject",
+          decision: "allow_tree",
         },
       },
-    ],
+    );
+  }
+  actions.push({
+    id: `reject:${req.approvalId}`,
+    label: "Reject",
+    style: "danger",
+    payload: {
+      kind: "approval",
+      approvalId: req.approvalId,
+      sessionId: req.sessionId,
+      decision: "reject",
+    },
+  });
+
+  return {
+    conversationKey,
+    threadKey,
+    markdown: [
+      `### L2 Approval Required · \`${req.toolName}\``,
+      `- **Session**: \`${req.sessionId}\``,
+      `- **Tier**: \`${tierLabel}\``,
+      `- **Source**: \`${req.source}\``,
+      ...(req.grantScopeHint ? [`- **Scope**: \`${req.grantScopeHint}\``] : []),
+      `- **Summary**: ${req.summary}`,
+      preview,
+    ]
+      .filter(Boolean)
+      .join("\n"),
+    actions,
   };
 }
 
@@ -615,7 +636,8 @@ export class ChannelGateway {
 
   private parseTextSlashCommand(text: string): Record<string, unknown> | null {
     const trimmed = text.trim();
-    const approveMatch = /^\/approve\s+(\S+)(?:\s+(allow_once|allow_session))?(?:\s+(\S+))?$/i.exec(trimmed);
+    const approveMatch =
+      /^\/approve\s+(\S+)(?:\s+(allow_once|allow_session|allow_tree))?(?:\s+(\S+))?$/i.exec(trimmed);
     if (approveMatch) {
       return {
         kind: "approval",

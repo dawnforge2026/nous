@@ -1074,7 +1074,7 @@ export class FailoverService {
             now,
             sess.id,
           );
-        this.ctx.liveStepUsageBySession.delete(sess.id);
+        this.ctx.clearLiveStepState(sess.id);
 
         // Retire failed run's job & outbox so it never pollutes Failed Jobs inbox
         const prevJobRow = this.ctx.coreDb.db

@@ -101,6 +101,7 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
   const [submittingDrafts, setSubmittingDrafts] = useState(false);
   const [closeSessions, setCloseSessions] = useState(true);
   const [cancelRunningSessions, setCancelRunningSessions] = useState(false);
+  const [cancelPendingWakeups, setCancelPendingWakeups] = useState(true);
   const [archiving, setArchiving] = useState(false);
   const [reopenRestoreSessions, setReopenRestoreSessions] = useState(true);
   const [deletingWorkstream, setDeletingWorkstream] = useState(false);
@@ -260,6 +261,19 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
     if (cancelRunningSessions && (archivePreview?.runningSessionCount ?? 0) > 0) {
       warningParts.push(`中止 ${archivePreview?.runningSessionCount} 个仍在运行的会话`);
     }
+    if ((archivePreview?.pendingWakeupsCount ?? 0) > 0) {
+      warningParts.push(
+        cancelPendingWakeups
+          ? `取消 ${archivePreview?.pendingWakeupsCount} 个尚未触发的定时唤醒`
+          : `注意：仍有 ${archivePreview?.pendingWakeupsCount} 个未触发定时唤醒将保持生效`,
+      );
+    }
+    if ((archivePreview?.pendingDecisionsCount ?? 0) > 0) {
+      warningParts.push(`自动关闭 ${archivePreview?.pendingDecisionsCount} 张未回答决策卡`);
+    }
+    if ((archivePreview?.activeDelegationsCount ?? 0) > 0) {
+      warningParts.push(`注意：仍有 ${archivePreview?.activeDelegationsCount} 个活跃委派子会话`);
+    }
     if (removeWorktreeIds.length > 0) {
       warningParts.push(
         `清理 ${removeWorktreeIds.length} 个 Worktree 目录${forceWorktreeIds.length > 0 ? `（含 ${forceWorktreeIds.length} 个强制清理）` : ""}`,
@@ -288,6 +302,8 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
             closureSummary: closureSummaryDraft.trim() || undefined,
             closeSessions,
             cancelRunningSessions,
+            cancelPendingWakeups:
+              (archivePreview?.pendingWakeupsCount ?? 0) > 0 ? cancelPendingWakeups : false,
             removeWorktreeIds,
             forceWorktreeIds,
           }),
@@ -599,6 +615,51 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
             </div>
           )}
 
+          {/* Archive Leak-Guard Banner: surface pending wakeups, decisions & active delegations before archiving */}
+          {archivePreview &&
+            ((archivePreview.pendingWakeupsCount ?? 0) > 0 ||
+              (archivePreview.pendingDecisionsCount ?? 0) > 0 ||
+              (archivePreview.activeDelegationsCount ?? 0) > 0) && (
+              <div
+                data-testid="workstream-archive-leak-guard"
+                style={{
+                  border: "1px solid var(--status-warn)",
+                  borderRadius: "var(--radius-md, 10px)",
+                  padding: "11px 14px",
+                  background: "var(--status-warn-bg)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  fontSize: 12.5,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650, color: "var(--status-warn)" }}>
+                  <ShieldAlert size={15} />
+                  <span>归档防遗漏提醒（检测到未结异步项）</span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  {(archivePreview.pendingWakeupsCount ?? 0) > 0 && (
+                    <span className="ui-badge ui-badge-info mono">
+                      未触发唤醒：{archivePreview.pendingWakeupsCount}
+                    </span>
+                  )}
+                  {(archivePreview.pendingDecisionsCount ?? 0) > 0 && (
+                    <span className="ui-badge ui-badge-warn mono">
+                      待回答决策卡：{archivePreview.pendingDecisionsCount}
+                    </span>
+                  )}
+                  {(archivePreview.activeDelegationsCount ?? 0) > 0 && (
+                    <span className="ui-badge ui-badge-delegation mono">
+                      活跃委派子会话：{archivePreview.activeDelegationsCount}
+                    </span>
+                  )}
+                </div>
+                <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                  归档前请确认是否需要一并取消未触发的定时唤醒，避免归档后孤立唤醒或遗漏人工决策。
+                </div>
+              </div>
+            )}
+
           {/* Closure Summary Editor & AI Distillation Trigger */}
           <section
             style={{
@@ -750,6 +811,29 @@ export const WorkstreamArchiveTab = memo(function WorkstreamArchiveTab({
                   />
                   <span>
                     强制中止当前正在运行的 {archivePreview?.runningSessionCount} 个会话后再归档
+                  </span>
+                </label>
+              )}
+
+              {(archivePreview?.pendingWakeupsCount ?? 0) > 0 && (
+                <label
+                  data-testid="workstream-archive-cancel-wakeups-checkbox"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 7,
+                    fontSize: 12.5,
+                    cursor: "pointer",
+                    color: "#0284c7",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={cancelPendingWakeups}
+                    onChange={(e) => setCancelPendingWakeups(e.target.checked)}
+                  />
+                  <span>
+                    归档时同时取消 {archivePreview?.pendingWakeupsCount} 个尚未触发的定时唤醒
                   </span>
                 </label>
               )}

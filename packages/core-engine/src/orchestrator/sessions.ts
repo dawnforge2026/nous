@@ -4,13 +4,17 @@ import {
   type EffortLevel,
   type McpToolGroup,
   type PermissionLevel,
+  type ProjectRecord,
   type SessionContextMode,
   type SessionEdgeKind,
   type WorkstreamRecord,
+  type WorktreeRecord,
 } from "@nous/protocol";
 import { resolveDefaultContextWindowTokens } from "../continuity.js";
+import type { DurableEventBroadcast } from "../event-bus.js";
 import type { OrchestratorContext } from "./context.js";
 import { cleanSessionPreviewText, deriveAutoSessionTitle } from "./helpers.js";
+import type { UpsertSessionWorktreeParams } from "./session-worktrees.js";
 import {
   GuardrailError,
   type AffectedBatchParent,
@@ -21,12 +25,20 @@ import {
 
 export interface SessionServiceDeps {
   advanceOpenBatchesForDisruptedChildInTx(childSessionId: string, reason: string, opts?: { excludeParentIds?: Set<string>; botNameHint?: string }): AffectedBatchParent[];
+  attachDerivedStates?(sessions: SessionRecord[]): SessionRecord[];
+  clearPrimarySessionWorktreeInTx(sessionId: string): void;
   computeEffectiveToolGroups(bot: BotRecord): McpToolGroup[];
   getBot(botId: string): BotRecord | null;
+  getProject(id: string): ProjectRecord | null;
   getSessionEffectivePermission(sessionId: string): PermissionLevel;
   getWorkstream(id: string): WorkstreamRecord | null;
+  getWorktree(id: string): WorktreeRecord | null;
   listChannelBindingsBySession(sessionId: string): ChannelBindingRecord[];
   mergeAffectedBatchParents(entries: AffectedBatchParent[]): AffectedBatchParent[];
+  recordManualTitleUpdateInTx?(session: SessionRecord, nextTitle: string | null, now: number): DurableEventBroadcast;
+  upsertSessionWorktreeInTx(params: UpsertSessionWorktreeParams): {
+    promotedPrimary: boolean;
+  };
 }
 
 export class SessionService {
@@ -177,6 +189,25 @@ export class SessionService {
         now,
       );
 
+    const createdWorktreePath = params.worktreePath?.trim() || null;
+    if (createdWorktreePath) {
+      const wtRec = params.worktreeId ? this.deps.getWorktree(params.worktreeId) : null;
+      const projRec = params.projectId ? this.deps.getProject(params.projectId) : null;
+      this.deps.upsertSessionWorktreeInTx({
+        sessionId: id,
+        nodeId: params.nodeId ?? bot.defaultNodeId,
+        repoPath: wtRec?.repoPath ?? projRec?.repoPath ?? createdWorktreePath,
+        worktreePath: createdWorktreePath,
+        projectId: params.projectId ?? wtRec?.projectId ?? null,
+        worktreeId: params.worktreeId ?? wtRec?.id ?? null,
+        branchName: params.branchName ?? wtRec?.branch ?? null,
+        baseRef: wtRec?.baseRef?.trim() || projRec?.defaultBranch || null,
+        isPrimary: true,
+        source: params.projectId ? "project_session" : "session_init",
+        now,
+      });
+    }
+
     return this.getSession(id)!;
   }
 
@@ -189,6 +220,12 @@ export class SessionService {
       workstreamId?: string | null;
       stageTag?: string | null;
       contextMode?: SessionContextMode;
+      projectId?: string | null;
+      worktreeId?: string | null;
+      worktreePath?: string | null;
+      branchName?: string | null;
+      repoPath?: string | null;
+      baseRef?: string | null;
     },
   ): SessionRecord | null {
     const existing = this.getSession(sessionId);
@@ -231,12 +268,125 @@ export class SessionService {
         ? existing.contextMode
         : SessionContextModeSchema.parse(patch.contextMode);
 
+    const hasWorkspacePatch =
+      patch.projectId !== undefined ||
+      patch.worktreeId !== undefined ||
+      patch.worktreePath !== undefined ||
+      patch.branchName !== undefined ||
+      patch.repoPath !== undefined ||
+      patch.baseRef !== undefined;
+
+    let nextProjectId: string | null = existing.projectId;
+    let nextWorktreeId: string | null = existing.worktreeId;
+    let nextWorktreePath: string | null = existing.worktreePath;
+    let nextBranchName: string | null = existing.branchName;
+    let resolvedRepoPath: string | null = patch.repoPath?.trim() || null;
+    let resolvedBaseRef: string | null | undefined =
+      patch.baseRef === undefined ? undefined : patch.baseRef === null ? null : patch.baseRef.trim() || null;
+
+    if (hasWorkspacePatch) {
+      let matchedProj: ProjectRecord | null = null;
+      if (patch.projectId === null) {
+        nextProjectId = null;
+      } else if (patch.projectId !== undefined) {
+        const cleanProjId = patch.projectId.trim();
+        if (!cleanProjId) {
+          nextProjectId = null;
+        } else {
+          matchedProj = this.deps.getProject(cleanProjId);
+          if (!matchedProj) {
+            throw new GuardrailError("PROJECT_NOT_FOUND", `Unknown project: ${cleanProjId}`);
+          }
+          if (matchedProj.nodeId !== existing.nodeId) {
+            throw new GuardrailError(
+              "NODE_MISMATCH",
+              `Project "${matchedProj.id}" belongs to node "${matchedProj.nodeId}", not session node "${existing.nodeId}"`,
+            );
+          }
+          nextProjectId = matchedProj.id;
+        }
+      }
+
+      let matchedWt: WorktreeRecord | null = null;
+      if (patch.worktreeId === null) {
+        nextWorktreeId = null;
+      } else if (patch.worktreeId !== undefined) {
+        const cleanWtId = patch.worktreeId.trim();
+        if (!cleanWtId) {
+          nextWorktreeId = null;
+        } else {
+          matchedWt = this.deps.getWorktree(cleanWtId);
+          if (!matchedWt) {
+            throw new GuardrailError("WORKTREE_NOT_FOUND", `Unknown worktree: ${cleanWtId}`);
+          }
+          if (matchedWt.nodeId !== existing.nodeId) {
+            throw new GuardrailError(
+              "NODE_MISMATCH",
+              `Worktree "${matchedWt.id}" belongs to node "${matchedWt.nodeId}", not session node "${existing.nodeId}"`,
+            );
+          }
+          nextWorktreeId = matchedWt.id;
+        }
+      }
+
+      if (patch.worktreePath === null) {
+        nextWorktreePath = null;
+        if (patch.worktreeId === undefined) nextWorktreeId = null;
+        if (patch.branchName === undefined) nextBranchName = null;
+      } else if (patch.worktreePath !== undefined) {
+        const cleanWtPath = patch.worktreePath.trim() || null;
+        nextWorktreePath = cleanWtPath;
+        if (cleanWtPath !== existing.worktreePath && patch.worktreeId === undefined) {
+          nextWorktreeId = matchedWt?.id ?? null;
+        }
+        if (cleanWtPath !== existing.worktreePath && patch.projectId === undefined && !matchedWt?.projectId) {
+          nextProjectId = null;
+        }
+      } else if (matchedWt) {
+        nextWorktreePath = matchedWt.worktreePath;
+      } else if (matchedProj) {
+        nextWorktreePath = matchedProj.repoPath;
+        if (patch.worktreeId === undefined) nextWorktreeId = null;
+      }
+
+      if (matchedWt) {
+        if (patch.projectId === undefined && matchedWt.projectId) {
+          nextProjectId = matchedWt.projectId;
+        }
+        if (!resolvedRepoPath) resolvedRepoPath = matchedWt.repoPath;
+        if (resolvedBaseRef === undefined && matchedWt.baseRef.trim()) {
+          resolvedBaseRef = matchedWt.baseRef.trim();
+        }
+      }
+
+      if (matchedProj) {
+        if (!resolvedRepoPath) resolvedRepoPath = matchedProj.repoPath;
+        if (resolvedBaseRef === undefined && matchedProj.defaultBranch.trim()) {
+          resolvedBaseRef = matchedProj.defaultBranch.trim();
+        }
+      }
+
+      if (patch.branchName === null) {
+        nextBranchName = null;
+      } else if (patch.branchName !== undefined) {
+        nextBranchName = patch.branchName.trim() || null;
+      } else if (matchedWt) {
+        nextBranchName = matchedWt.branch;
+      } else if (matchedProj) {
+        nextBranchName = matchedProj.defaultBranch;
+      } else if (nextWorktreePath && nextWorktreePath !== existing.worktreePath) {
+        nextBranchName = null;
+      }
+    }
+
     const now = Date.now();
+    let titleEvent: DurableEventBroadcast | null = null;
     this.ctx.coreDb.transaction(() => {
       this.ctx.coreDb.db
         .prepare(
           `UPDATE sessions
-           SET title = ?, archived = ?, pinned = ?, workstream_id = ?, stage_tag = ?, context_mode = ?, updated_at = ?
+           SET title = ?, archived = ?, pinned = ?, workstream_id = ?, stage_tag = ?, context_mode = ?,
+               project_id = ?, worktree_id = ?, worktree_path = ?, branch_name = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
@@ -246,9 +396,36 @@ export class SessionService {
           nextWorkstreamId,
           nextStageTag,
           nextContextMode,
+          nextProjectId,
+          nextWorktreeId,
+          nextWorktreePath,
+          nextBranchName,
           now,
           sessionId,
         );
+      if (patch.title !== undefined && nextTitle !== existing.title && this.deps.recordManualTitleUpdateInTx) {
+        titleEvent = this.deps.recordManualTitleUpdateInTx(existing, nextTitle, now);
+      }
+      if (hasWorkspacePatch) {
+        if (nextWorktreePath) {
+          this.deps.upsertSessionWorktreeInTx({
+            sessionId,
+            nodeId: existing.nodeId,
+            repoPath: resolvedRepoPath ?? nextWorktreePath,
+            worktreePath: nextWorktreePath,
+            projectId: patch.projectId !== undefined ? nextProjectId : undefined,
+            worktreeId: patch.worktreeId !== undefined ? nextWorktreeId : undefined,
+            branchName: nextBranchName,
+            ...(resolvedBaseRef !== undefined ? { baseRef: resolvedBaseRef } : {}),
+            isPrimary: true,
+            replaceSessionFields: true,
+            source: "manual",
+            now,
+          });
+        } else {
+          this.deps.clearPrimarySessionWorktreeInTx(sessionId);
+        }
+      }
       if (nextArchived && !existing.archived) {
         this.ctx.coreDb.db
           .prepare(
@@ -271,8 +448,16 @@ export class SessionService {
           .run(now, sessionId);
       }
     });
+    if (titleEvent) {
+      this.ctx.eventBus.emitDurable(titleEvent);
+    }
     const updated = this.getSession(sessionId);
-    return updated ? this.attachSessionPreviews([updated])[0]! : null;
+    if (!updated) return null;
+    const withPreviews = this.attachSessionPreviews([updated]);
+    const withDerived = this.deps.attachDerivedStates
+      ? this.deps.attachDerivedStates(withPreviews)
+      : withPreviews;
+    return withDerived[0]!;
   }
 
   public updateSessionTitle(sessionId: string, title: string | null): SessionRecord | null {
@@ -457,6 +642,7 @@ export class SessionService {
     const delBatches = this.ctx.coreDb.db.prepare("DELETE FROM delegation_batches WHERE parent_session_id = ?");
     const delTakeovers = this.ctx.coreDb.db.prepare("DELETE FROM browser_takeovers WHERE session_id = ?");
     const delDecisions = this.ctx.coreDb.db.prepare("DELETE FROM decision_requests WHERE session_id = ?");
+    const delSessionWorktrees = this.ctx.coreDb.db.prepare("DELETE FROM session_worktrees WHERE session_id = ?");
     const clearArtifacts = this.ctx.coreDb.db.prepare("UPDATE artifacts SET session_id = NULL WHERE session_id = ?");
     const clearCron = this.ctx.coreDb.db.prepare("UPDATE cron_jobs SET session_id = NULL WHERE session_id = ?");
     const clearRolledOverTo = this.ctx.coreDb.db.prepare(
@@ -477,6 +663,7 @@ export class SessionService {
       delBatches.run(id);
       delTakeovers.run(id);
       delDecisions.run(id);
+      delSessionWorktrees.run(id);
       clearArtifacts.run(id);
       clearCron.run(id);
       clearRolledOverTo.run(id);
@@ -484,8 +671,17 @@ export class SessionService {
     }
     for (const id of sessionIds) {
       delSession.run(id);
-      this.ctx.liveStepUsageBySession.delete(id);
+      this.ctx.clearLiveStepState(id);
     }
+    // Prune orphaned lane/tree approval grants whose owning sessions no longer exist
+    this.ctx.coreDb.db.exec(`
+      DELETE FROM approval_grants
+      WHERE (scope_kind = 'lane'
+             AND NOT EXISTS (SELECT 1 FROM sessions WHERE logical_lane_id = approval_grants.scope_id OR id = approval_grants.scope_id))
+         OR (scope_kind = 'tree'
+             AND scope_id NOT LIKE 'ws:%'
+             AND NOT EXISTS (SELECT 1 FROM sessions WHERE root_session_id = approval_grants.scope_id));
+    `);
   }
 
   public deleteSession(
@@ -515,7 +711,7 @@ export class SessionService {
       }
     });
     for (const id of deletedSessionIds) {
-      this.ctx.liveStepUsageBySession.delete(id);
+      this.ctx.clearLiveStepState(id);
     }
     return {
       deleted: true,
@@ -662,14 +858,20 @@ export class SessionService {
     const rows = this.ctx.coreDb.db
       .prepare(`SELECT * FROM sessions ${whereClause} ORDER BY pinned DESC, updated_at DESC`)
       .all(...args) as Array<Record<string, unknown>>;
-    return this.attachSessionPreviews(rows.map((r) => this.ctx.mapSessionRow(r)));
+    const withPreviews = this.attachSessionPreviews(rows.map((r) => this.ctx.mapSessionRow(r)));
+    return this.deps.attachDerivedStates
+      ? this.deps.attachDerivedStates(withPreviews)
+      : withPreviews;
   }
 
   public listSessionsByWorkstream(workstreamId: string): SessionRecord[] {
     const rows = this.ctx.coreDb.db
       .prepare("SELECT * FROM sessions WHERE workstream_id = ? ORDER BY pinned DESC, updated_at DESC")
       .all(workstreamId) as Array<Record<string, unknown>>;
-    return this.attachSessionPreviews(rows.map((r) => this.ctx.mapSessionRow(r)));
+    const withPreviews = this.attachSessionPreviews(rows.map((r) => this.ctx.mapSessionRow(r)));
+    return this.deps.attachDerivedStates
+      ? this.deps.attachDerivedStates(withPreviews)
+      : withPreviews;
   }
 
   public listChildSessions(parentSessionId: string): SessionRecord[] {

@@ -1,8 +1,11 @@
 import {
+  ApprovalRuleOverrideSchema,
   DEFAULT_FAILOVER_POLICY,
+  DEFAULT_PROTECTED_BRANCH_PATTERNS,
   FailoverErrorClassSchema,
   FallbackProviderTargetSchema,
   resolveToolGroupsInput,
+  type ApprovalRuleOverride,
   type EffortLevel,
   type FailoverErrorClass,
   type FallbackProviderTarget,
@@ -324,6 +327,81 @@ export function registerBotsCommands(ctx: CliContext): void {
         body: JSON.stringify(patch),
       });
       printOut(updated, g.json);
+    });
+  botsCmd
+    .command("approval-rules <idOrName>")
+    .description("Inspect or configure a Bot's fine-grained approvalRules (safeCleanRoots, protectedBranchPatterns, Soft L2 ruleOverrides)")
+    .option("--safe-clean-roots <csv>", "Comma-separated safeCleanRoots directories (empty string clears)")
+    .option("--protected-branches <csv>", "Comma-separated protectedBranchPatterns globs")
+    .option("--rule-override <csv>", "Comma-separated Soft L2 rule overrides (`rule=allow_l1|ask_once|ask_session|ask_tree|hard_l2`)")
+    .option("--clear", "Reset Bot approvalRules back to defaults", false)
+    .action(async (idOrName: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const hasMutation =
+        Boolean(opts.clear) ||
+        opts.safeCleanRoots !== undefined ||
+        opts.protectedBranches !== undefined ||
+        opts.ruleOverride !== undefined;
+      if (!hasMutation) {
+        printOut(await hubApi(`/api/v1/bots/${encodeURIComponent(idOrName)}/approval-rules`), g.json);
+        return;
+      }
+      if (opts.clear) {
+        printOut(
+          await hubApi(`/api/v1/bots/${encodeURIComponent(idOrName)}/approval-rules`, {
+            method: "POST",
+            body: JSON.stringify({ approvalRules: null }),
+          }),
+          g.json,
+        );
+        return;
+      }
+      const existing = (await hubApi(
+        `/api/v1/bots/${encodeURIComponent(idOrName)}/approval-rules`,
+      )) as {
+        approvalRules?: {
+          safeCleanRoots?: string[];
+          protectedBranchPatterns?: string[];
+          ruleOverrides?: Record<string, ApprovalRuleOverride>;
+        };
+      };
+      const nextSafeCleanRoots =
+        opts.safeCleanRoots !== undefined
+          ? (splitCsv(String(opts.safeCleanRoots)) ?? [])
+          : (existing.approvalRules?.safeCleanRoots ?? []);
+      const nextProtected =
+        opts.protectedBranches !== undefined
+          ? (splitCsv(String(opts.protectedBranches)) ?? [...DEFAULT_PROTECTED_BRANCH_PATTERNS])
+          : (existing.approvalRules?.protectedBranchPatterns ?? [...DEFAULT_PROTECTED_BRANCH_PATTERNS]);
+      const nextOverrides: Record<string, ApprovalRuleOverride> = {
+        ...(existing.approvalRules?.ruleOverrides ?? {}),
+      };
+      if (opts.ruleOverride !== undefined) {
+        for (const item of splitCsv(String(opts.ruleOverride)) ?? []) {
+          const eqIdx = item.indexOf("=");
+          if (eqIdx <= 0) {
+            throw new Error(`Invalid --rule-override entry "${item}": expected rule=mode`);
+          }
+          const rule = item.slice(0, eqIdx).trim();
+          const mode = item.slice(eqIdx + 1).trim();
+          if (!mode || mode === "default" || mode === "clear") {
+            delete nextOverrides[rule];
+          } else {
+            nextOverrides[rule] = ApprovalRuleOverrideSchema.parse(mode);
+          }
+        }
+      }
+      printOut(
+        await hubApi(`/api/v1/bots/${encodeURIComponent(idOrName)}/approval-rules`, {
+          method: "POST",
+          body: JSON.stringify({
+            safeCleanRoots: nextSafeCleanRoots,
+            protectedBranchPatterns: nextProtected,
+            ruleOverrides: nextOverrides,
+          }),
+        }),
+        g.json,
+      );
     });
   botsCmd
     .command("delete <idOrName>")

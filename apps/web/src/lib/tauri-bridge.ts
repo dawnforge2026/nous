@@ -182,6 +182,38 @@ export async function openExternalUrl(url: string): Promise<boolean> {
   return false;
 }
 
+/**
+ * Registers an `http(s)://` origin in Tauri's bounded in-memory Webpage Preview allowlist so
+ * macOS WKWebView and Linux WebKitGTK allow the sandboxed preview `<iframe>` subframe without
+ * weakening `on_new_window` popup security. Clean no-op returning `true` on standard Web browsers.
+ */
+export async function allowWebPreviewUrl(url: string): Promise<boolean> {
+  const trimmed = url.trim();
+  if (!isAllowedExternalHttpUrl(trimmed)) {
+    return false;
+  }
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return true;
+  try {
+    return await internals.invoke<boolean>("allow_web_preview_url", { url: trimmed });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Clears Tauri's in-memory Webpage Preview origin allowlist (clean no-op outside Tauri desktop).
+ */
+export async function clearWebPreviewAllowlist(): Promise<void> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return;
+  try {
+    await internals.invoke("clear_web_preview_allowlist");
+  } catch {
+    // Ignore when unavailable
+  }
+}
+
 export interface SaveHubCredentialResult {
   ok: boolean;
   error?: string;

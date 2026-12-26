@@ -4,6 +4,11 @@ import { registerBotRoutes } from "./bots.js";
 import { registerBrowserCuaRoutes } from "./browser-cua.js";
 import { registerCronDecisionsLifecycleRoutes } from "./cron-decisions-lifecycle.js";
 import { registerDesktopCuaRoutes } from "./desktop-cua.js";
+import { registerFilesPreviewRoutes } from "./files-preview.js";
+import {
+  registerFederationCallbackRoute,
+  registerFederationRoutes,
+} from "./federation.js";
 import {
   registerHealthBootstrapRoutes,
   registerSpaCatchAllRoute,
@@ -28,6 +33,7 @@ import { registerWorktreesGitPtyRoutes } from "./worktrees-git-pty.js";
 export function buildHubHttpApp(ctx: HubContext): Hono {
   const app = new Hono();
 
+  registerFederationCallbackRoute(app, ctx);
   registerMiddlewareAndPreAuthRoutes(app, ctx);
   registerHealthBootstrapRoutes(app, ctx);
   registerNodeRoutes(app, ctx);
@@ -36,6 +42,7 @@ export function buildHubHttpApp(ctx: HubContext): Hono {
   registerSessionRoutes(app, ctx);
   registerProjectsAndWorkstreamsRoutes(app, ctx);
   registerWorktreesGitPtyRoutes(app, ctx);
+  registerFilesPreviewRoutes(app, ctx);
   registerKnowledgeRoutes(app, ctx);
   registerCronDecisionsLifecycleRoutes(app, ctx);
   registerObservatoryRoutes(app, ctx);
@@ -43,6 +50,7 @@ export function buildHubHttpApp(ctx: HubContext): Hono {
   registerDesktopCuaRoutes(app, ctx);
   registerHookRoutes(app, ctx);
   registerRelayRoutes(app, ctx);
+  registerFederationRoutes(app, ctx);
   registerSpaCatchAllRoute(app, ctx);
 
   return app;

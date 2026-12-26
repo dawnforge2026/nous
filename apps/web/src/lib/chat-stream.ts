@@ -12,6 +12,7 @@ import type {
   SessionSummary,
   UploadedArtifactRef,
 } from "./api.js";
+import { formatDurationHuman } from "./rollover-chains.js";
 export {
   extractQuickReplyOptions,
   foldRolloverChains,
@@ -316,6 +317,29 @@ export interface ToolExecutionStep {
   durationMs?: number;
   status: "running" | "done" | "error" | "cancelled";
   delegatedSessionId?: string;
+  isSubagentTool?: boolean;
+  subagentId?: string;
+  subagentRole?: string;
+  subagentPromptPreview?: string;
+  subagentStatus?: "running" | "done" | "error" | "cancelled";
+  subagentStartedAt?: number;
+  subagentFinishedAt?: number;
+  subagentSummaryPreview?: string;
+  createdAt?: number;
+}
+
+export interface NativeSubagentLane {
+  subagentId: string;
+  role: string;
+  agentType?: string;
+  promptPreview?: string;
+  parentCallId?: string;
+  status: "running" | "done" | "error" | "cancelled";
+  startedAt: number;
+  finishedAt?: number;
+  durationMs?: number;
+  summaryPreview?: string;
+  tools: ToolExecutionStep[];
 }
 
 export interface CheckpointSummary {
@@ -343,6 +367,9 @@ export interface TurnApprovalItem {
   commandPreview?: string;
   matchedRule?: string;
   matchedSnippet?: string;
+  denyAllowSession?: boolean;
+  riskTier?: "hard_l2" | "soft_l2";
+  grantScopeHint?: string;
   level: string;
   resolvedDecision?: string;
   cancelled?: boolean;
@@ -434,6 +461,14 @@ export interface TurnAcpExtensionItem {
   createdAt: number;
 }
 
+export interface TurnNarrationSegment {
+  id: string;
+  seq: number;
+  text: string;
+  createdAt: number;
+  phaseLabel?: string;
+}
+
 export interface ConversationTurn {
   turnIndex: number;
   generation?: number;
@@ -445,8 +480,15 @@ export interface ConversationTurn {
     createdAt: number;
   };
   childReports: TurnChildReportItem[];
-  steers: Array<{ eventId: string; text: string; createdAt: number }>;
+  steers: Array<{
+    eventId: string;
+    text: string;
+    artifacts?: UploadedArtifactRef[];
+    createdAt: number;
+  }>;
   tools: ToolExecutionStep[];
+  narrationSegments?: TurnNarrationSegment[];
+  subagents?: NativeSubagentLane[];
   failovers: TurnFailoverItem[];
   acpExtensions: TurnAcpExtensionItem[];
   approvals: TurnApprovalItem[];
@@ -459,6 +501,7 @@ export interface ConversationTurn {
     eventId: string;
     seq: number;
     finalText: string;
+    artifacts?: UploadedArtifactRef[];
     createdAt: number;
   };
   error?: {
@@ -672,11 +715,298 @@ function normalizeSsoStatus(raw: unknown): BrowserSsoStatus | undefined {
   return undefined;
 }
 
+const SUBAGENT_UUID_PREFIX_RE =
+  /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i;
+const SUBAGENT_HEX32_PREFIX_RE = /^([0-9a-f]{32}):(.+)$/i;
+const SUBAGENT_NAMED_PREFIX_RE =
+  /^((?:subagent|agent|swarm|worker)[-_][a-zA-Z0-9_-]{3,64}):(.+)$/i;
+const NATIVE_SUBAGENT_SPAWN_TOOL_RE =
+  /(?:^|[:/__])(?:invoke_subagent|spawn_subagent|launch_subagent|subagent|swarm)$|^(?:Agent|Task)$/i;
+const SUBAGENT_OUTPUT_UUID_RE =
+  /(?:conversation[_ ]?id|subagent[_ ]?id|agent[_ ]?id|worker[_ ]?id)\s*[:=]\s*["'`]?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}|(?:subagent|agent|swarm|worker)[-_][a-zA-Z0-9_-]{3,64})/i;
+const GENUINE_BOT_DELEGATION_TOOL_RE =
+  /(?:^|[:/__])(?:nous_bot_delegate(?:_batch)?|bot_delegate|delegate_task|delegate_to_bot|delegate)$/i;
+
+export function parseSubagentCallIdPrefix(
+  callId: string | undefined | null,
+): { subagentId: string; innerCallId: string } | null {
+  if (typeof callId !== "string" || !callId.includes(":")) return null;
+  const trimmed = callId.trim();
+  const m =
+    SUBAGENT_UUID_PREFIX_RE.exec(trimmed) ??
+    SUBAGENT_HEX32_PREFIX_RE.exec(trimmed) ??
+    SUBAGENT_NAMED_PREFIX_RE.exec(trimmed);
+  if (!m?.[1] || !m[2]) return null;
+  return { subagentId: m[1].trim(), innerCallId: m[2].trim() };
+}
+
+function formatFallbackSubagentRole(subagentId: string): string {
+  const clean = subagentId.trim();
+  if (clean.length <= 16) return clean;
+  return `Subagent ${clean.slice(0, 8)}`;
+}
+
+function extractSpawnToolSubagentInfo(step: ToolExecutionStep): {
+  subagentId?: string;
+  role?: string;
+  promptPreview?: string;
+} | null {
+  if (!NATIVE_SUBAGENT_SPAWN_TOOL_RE.test(step.name.trim())) return null;
+  const unwrapped = unwrapToolInput(step.input);
+  const pick = (...keys: string[]): string | undefined => {
+    for (const k of keys) {
+      const v = unwrapped[k];
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+    return undefined;
+  };
+  const role =
+    step.subagentRole ||
+    pick("Role", "role", "name", "Name", "description", "subagent_type", "TypeName", "type");
+  const promptPreview =
+    step.subagentPromptPreview ||
+    pick("Prompt", "prompt", "brief", "Brief", "task", "Task")?.replace(/\s+/g, " ").slice(0, 220);
+  let subagentId = step.subagentId || pick("subagentId", "conversationId", "agentId");
+  if (!subagentId && step.output) {
+    const outObj = unwrapToolInput(step.output);
+    for (const k of ["subagentId", "conversationId", "conversation_id", "agentId", "workerId"]) {
+      const v = outObj[k];
+      if (typeof v === "string" && v.trim()) {
+        subagentId = v.trim();
+        break;
+      }
+    }
+    if (!subagentId) {
+      const m = SUBAGENT_OUTPUT_UUID_RE.exec(step.output);
+      if (m?.[1]) subagentId = m[1];
+    }
+  }
+  return {
+    ...(subagentId ? { subagentId } : {}),
+    ...(role ? { role } : {}),
+    ...(promptPreview ? { promptPreview } : {}),
+  };
+}
+
+/**
+ * Separates parent conversation tool steps from provider-native subagent child tool steps
+ * (`isSubagentTool === true` or `<uuid>:<innerCallId>` prefixed callIds) and groups child steps
+ * into parallel `NativeSubagentLane[]` swimlanes with isolated step counts, status, and durations.
+ */
+export function groupSubagentToolSteps(
+  tools: readonly ToolExecutionStep[],
+  explicitLanes?: readonly NativeSubagentLane[],
+): { parentTools: ToolExecutionStep[]; lanes: NativeSubagentLane[] } {
+  const parentTools: ToolExecutionStep[] = [];
+  const lanesById = new Map<string, NativeSubagentLane>();
+  const laneOrder: string[] = [];
+
+  const ensureLane = (
+    subagentId: string,
+    seed?: Partial<Omit<NativeSubagentLane, "subagentId" | "tools">>,
+  ): NativeSubagentLane => {
+    let lane = lanesById.get(subagentId);
+    if (!lane) {
+      lane = {
+        subagentId,
+        role: seed?.role?.trim() || formatFallbackSubagentRole(subagentId),
+        ...(seed?.agentType ? { agentType: seed.agentType } : {}),
+        ...(seed?.promptPreview ? { promptPreview: seed.promptPreview } : {}),
+        ...(seed?.parentCallId ? { parentCallId: seed.parentCallId } : {}),
+        status: seed?.status ?? "running",
+        startedAt: seed?.startedAt ?? 0,
+        ...(seed?.finishedAt ? { finishedAt: seed.finishedAt } : {}),
+        ...(seed?.durationMs !== undefined ? { durationMs: seed.durationMs } : {}),
+        ...(seed?.summaryPreview ? { summaryPreview: seed.summaryPreview } : {}),
+        tools: [],
+      };
+      lanesById.set(subagentId, lane);
+      laneOrder.push(subagentId);
+      return lane;
+    }
+    if (seed?.role && (!lane.role || lane.role === formatFallbackSubagentRole(subagentId))) {
+      lane.role = seed.role.trim();
+    }
+    if (seed?.agentType && !lane.agentType) lane.agentType = seed.agentType;
+    if (seed?.promptPreview && !lane.promptPreview) lane.promptPreview = seed.promptPreview;
+    if (seed?.parentCallId && !lane.parentCallId) lane.parentCallId = seed.parentCallId;
+    if (seed?.summaryPreview && !lane.summaryPreview) lane.summaryPreview = seed.summaryPreview;
+    if (seed?.startedAt && (!lane.startedAt || seed.startedAt < lane.startedAt)) {
+      lane.startedAt = seed.startedAt;
+    }
+    if (seed?.finishedAt && (!lane.finishedAt || seed.finishedAt > lane.finishedAt)) {
+      lane.finishedAt = seed.finishedAt;
+    }
+    if (seed?.durationMs !== undefined && lane.durationMs === undefined) {
+      lane.durationMs = seed.durationMs;
+    }
+    if (seed?.status && lane.status === "running" && seed.status !== "running") {
+      lane.status = seed.status;
+    }
+    return lane;
+  };
+
+  for (const explicit of explicitLanes ?? []) {
+    const lane = ensureLane(explicit.subagentId, explicit);
+    if (explicit.tools.length > 0) {
+      const seenIds = new Set(lane.tools.map((t) => t.id));
+      for (const t of explicit.tools) {
+        if (!seenIds.has(t.id)) {
+          lane.tools.push(t);
+          seenIds.add(t.id);
+        }
+      }
+    }
+  }
+
+  // First pass: capture spawn tool metadata so child steps inherit role & promptPreview
+  const spawnMetaBySubagentId = new Map<
+    string,
+    {
+      role?: string;
+      promptPreview?: string;
+      parentCallId: string;
+      startedAt?: number;
+      finishedAt?: number;
+      status?: NativeSubagentLane["status"];
+      summaryPreview?: string;
+    }
+  >();
+  for (const step of tools) {
+    const parsedPrefix = parseSubagentCallIdPrefix(step.callId);
+    const isChild = Boolean(step.isSubagentTool || parsedPrefix);
+    if (isChild) continue;
+    const spawnInfo = extractSpawnToolSubagentInfo(step);
+    if (spawnInfo?.subagentId) {
+      spawnMetaBySubagentId.set(spawnInfo.subagentId, {
+        ...(spawnInfo.role ? { role: spawnInfo.role } : {}),
+        ...(spawnInfo.promptPreview ? { promptPreview: spawnInfo.promptPreview } : {}),
+        parentCallId: step.callId,
+        ...(step.subagentStartedAt ?? step.createdAt
+          ? { startedAt: step.subagentStartedAt ?? step.createdAt }
+          : {}),
+        ...(step.subagentFinishedAt ? { finishedAt: step.subagentFinishedAt } : {}),
+        ...(step.subagentStatus ? { status: step.subagentStatus } : {}),
+        ...(step.subagentSummaryPreview ? { summaryPreview: step.subagentSummaryPreview } : {}),
+      });
+    }
+  }
+
+  // Second pass: partition parent tools vs subagent child tools
+  for (const step of tools) {
+    const parsedPrefix = parseSubagentCallIdPrefix(step.callId);
+    const isChild = Boolean(step.isSubagentTool || parsedPrefix);
+    const subId = isChild ? (step.subagentId || parsedPrefix?.subagentId) : undefined;
+    if (isChild && subId) {
+      const spawnMeta = spawnMetaBySubagentId.get(subId);
+      const lane = ensureLane(subId, {
+        role: step.subagentRole || spawnMeta?.role,
+        promptPreview: step.subagentPromptPreview || spawnMeta?.promptPreview,
+        parentCallId: spawnMeta?.parentCallId,
+        startedAt: step.subagentStartedAt ?? spawnMeta?.startedAt ?? step.createdAt ?? 0,
+        finishedAt: step.subagentFinishedAt ?? spawnMeta?.finishedAt,
+        status: step.subagentStatus ?? spawnMeta?.status,
+        summaryPreview: step.subagentSummaryPreview ?? spawnMeta?.summaryPreview,
+      });
+      if (!lane.tools.some((t) => t.id === step.id)) {
+        lane.tools.push(step);
+      }
+      continue;
+    }
+    parentTools.push(step);
+  }
+
+  // Ensure any spawned subagent with explicit subagentStatus/metadata (even before child tools arrive)
+  // is surfaced if it already has an explicit lane OR has a known subagentId from spawn metadata
+  for (const [subId, meta] of spawnMetaBySubagentId.entries()) {
+    if (lanesById.has(subId) || meta.status) {
+      ensureLane(subId, {
+        role: meta.role,
+        promptPreview: meta.promptPreview,
+        parentCallId: meta.parentCallId,
+        startedAt: meta.startedAt ?? 0,
+        finishedAt: meta.finishedAt,
+        status: meta.status ?? "running",
+        summaryPreview: meta.summaryPreview,
+      });
+    }
+  }
+
+  const lanes = laneOrder.map((id) => {
+    const lane = lanesById.get(id)!;
+    // Derive lane status & duration from tools when not explicitly finalized
+    const hasRunning = lane.tools.some((t) => t.status === "running");
+    const hasCancelled = lane.tools.some((t) => t.status === "cancelled");
+    const allErrored = lane.tools.length > 0 && lane.tools.every((t) => t.status === "error");
+    if (hasRunning) {
+      lane.status = "running";
+    } else if (lane.status === "running" && lane.tools.length > 0) {
+      lane.status = hasCancelled ? "cancelled" : allErrored ? "error" : "done";
+    }
+    if (lane.durationMs === undefined) {
+      if (lane.startedAt > 0 && lane.finishedAt && lane.finishedAt >= lane.startedAt) {
+        lane.durationMs = lane.finishedAt - lane.startedAt;
+      } else {
+        const summed = lane.tools.reduce((acc, t) => acc + (t.durationMs ?? 0), 0);
+        if (summed > 0) lane.durationMs = summed;
+      }
+    }
+    return lane;
+  });
+
+  return { parentTools, lanes };
+}
+
+/**
+ * Extracts all native provider subagent lanes across a session's conversation turns
+ * (for surfacing alongside cross-bot delegations in `InspectorCollaborationPanel`).
+ */
+export function extractNativeSubagentLanesFromTurns(
+  turns: readonly ConversationTurn[],
+): NativeSubagentLane[] {
+  const mergedById = new Map<string, NativeSubagentLane>();
+  const order: string[] = [];
+  for (const turn of turns) {
+    const { lanes } = groupSubagentToolSteps(turn.tools, turn.subagents);
+    for (const lane of lanes) {
+      const existing = mergedById.get(lane.subagentId);
+      if (!existing) {
+        mergedById.set(lane.subagentId, { ...lane, tools: [...lane.tools] });
+        order.push(lane.subagentId);
+      } else {
+        const seen = new Set(existing.tools.map((t) => t.id));
+        for (const t of lane.tools) {
+          if (!seen.has(t.id)) {
+            existing.tools.push(t);
+            seen.add(t.id);
+          }
+        }
+        if (lane.role && existing.role === formatFallbackSubagentRole(lane.subagentId)) {
+          existing.role = lane.role;
+        }
+        if (lane.promptPreview && !existing.promptPreview) existing.promptPreview = lane.promptPreview;
+        if (lane.summaryPreview && !existing.summaryPreview) existing.summaryPreview = lane.summaryPreview;
+        if (lane.status !== "running") existing.status = lane.status;
+        if (lane.durationMs !== undefined) existing.durationMs = lane.durationMs;
+      }
+    }
+  }
+  return order.map((id) => mergedById.get(id)!);
+}
+
 function settleTurnAsCancelled(turn: ConversationTurn): void {
   turn.cancelled = true;
   for (const step of turn.tools) {
     if (step.status === "running") {
       step.status = "cancelled";
+    }
+    if (step.subagentStatus === "running") {
+      step.subagentStatus = "cancelled";
+    }
+  }
+  for (const lane of turn.subagents ?? []) {
+    if (lane.status === "running") {
+      lane.status = "cancelled";
     }
   }
   for (const appr of turn.approvals) {
@@ -702,6 +1032,14 @@ function settleTurnAsFailed(turn: ConversationTurn): void {
     if (step.status === "running") {
       step.status = "error";
     }
+    if (step.subagentStatus === "running") {
+      step.subagentStatus = "error";
+    }
+  }
+  for (const lane of turn.subagents ?? []) {
+    if (lane.status === "running") {
+      lane.status = "error";
+    }
   }
   for (const appr of turn.approvals) {
     if (!appr.resolvedDecision) {
@@ -717,6 +1055,8 @@ function isTurnNonEmpty(turn: ConversationTurn): boolean {
       turn.childReports.length > 0 ||
       turn.steers.length > 0 ||
       turn.tools.length > 0 ||
+      (turn.narrationSegments?.length ?? 0) > 0 ||
+      (turn.subagents?.length ?? 0) > 0 ||
       (turn.failovers?.length ?? 0) > 0 ||
       (turn.acpExtensions?.length ?? 0) > 0 ||
       turn.approvals.length > 0 ||
@@ -750,6 +1090,8 @@ export function buildConversationTimeline(
         childReports: [],
         steers: [],
         tools: [],
+        narrationSegments: [],
+        subagents: [],
         failovers: [],
         acpExtensions: [],
         approvals: [],
@@ -849,6 +1191,7 @@ export function buildConversationTimeline(
   for (const evt of events) {
     const p = evt.payload ?? {};
     if (p.superseded === true) continue;
+    if (evt.kind === "session_title_updated") continue;
 
     // Handle explicit rollback truncation (P0-09): drop all turns > targetTurnIndex
     if (evt.kind === "rollback") {
@@ -970,17 +1313,139 @@ export function buildConversationTimeline(
         break;
       }
       case "steer": {
+        const rawArtifacts = Array.isArray(p.artifacts)
+          ? (p.artifacts as UploadedArtifactRef[])
+          : undefined;
         turn.steers.push({
           eventId: evt.eventId,
           text: String(p.text ?? ""),
+          ...(rawArtifacts && rawArtifacts.length > 0 ? { artifacts: rawArtifacts } : {}),
           createdAt: evt.createdAt,
         });
+        break;
+      }
+      case "subagent_spawn": {
+        const subagentId = typeof p.subagentId === "string" ? p.subagentId.trim() : "";
+        if (!subagentId) break;
+        const role =
+          typeof p.role === "string" && p.role.trim()
+            ? p.role.trim()
+            : formatFallbackSubagentRole(subagentId);
+        const agentType = typeof p.agentType === "string" && p.agentType.trim() ? p.agentType.trim() : undefined;
+        const promptPreview =
+          typeof p.promptPreview === "string" && p.promptPreview.trim() ? p.promptPreview.trim() : undefined;
+        const parentCallId =
+          typeof p.parentCallId === "string" && p.parentCallId.trim() ? p.parentCallId.trim() : undefined;
+        turn.subagents = turn.subagents ?? [];
+        const existing = turn.subagents.find((s) => s.subagentId === subagentId);
+        if (existing) {
+          if (role && existing.role === formatFallbackSubagentRole(subagentId)) existing.role = role;
+          if (agentType && !existing.agentType) existing.agentType = agentType;
+          if (promptPreview && !existing.promptPreview) existing.promptPreview = promptPreview;
+          if (parentCallId && !existing.parentCallId) existing.parentCallId = parentCallId;
+        } else {
+          turn.subagents.push({
+            subagentId,
+            role,
+            ...(agentType ? { agentType } : {}),
+            ...(promptPreview ? { promptPreview } : {}),
+            ...(parentCallId ? { parentCallId } : {}),
+            status: "running",
+            startedAt: evt.createdAt,
+            tools: [],
+          });
+        }
+        // Backfill spawn metadata onto matching tool steps already recorded in this turn
+        for (const step of turn.tools) {
+          if (step.subagentId === subagentId || (parentCallId && step.callId === parentCallId)) {
+            step.subagentId = subagentId;
+            if (role && !step.subagentRole) step.subagentRole = role;
+            if (promptPreview && !step.subagentPromptPreview) step.subagentPromptPreview = promptPreview;
+            if (!step.subagentStartedAt) step.subagentStartedAt = evt.createdAt;
+            if (!step.subagentStatus) step.subagentStatus = "running";
+          }
+        }
+        break;
+      }
+      case "subagent_done": {
+        const subagentId = typeof p.subagentId === "string" ? p.subagentId.trim() : "";
+        if (!subagentId) break;
+        const rawStatus = typeof p.status === "string" ? p.status.trim().toLowerCase() : "completed";
+        const mappedStatus: NativeSubagentLane["status"] =
+          rawStatus === "failed" || rawStatus === "error"
+            ? "error"
+            : rawStatus === "cancelled" || rawStatus === "canceled"
+              ? "cancelled"
+              : "done";
+        const durationMs = typeof p.durationMs === "number" && Number.isFinite(p.durationMs) ? p.durationMs : undefined;
+        const summaryPreview =
+          typeof p.summaryPreview === "string" && p.summaryPreview.trim()
+            ? p.summaryPreview.trim()
+            : undefined;
+        const parentCallId =
+          typeof p.parentCallId === "string" && p.parentCallId.trim() ? p.parentCallId.trim() : undefined;
+        turn.subagents = turn.subagents ?? [];
+        const existing = turn.subagents.find((s) => s.subagentId === subagentId);
+        if (existing) {
+          existing.status = mappedStatus;
+          existing.finishedAt = evt.createdAt;
+          if (durationMs !== undefined) existing.durationMs = durationMs;
+          if (summaryPreview) existing.summaryPreview = summaryPreview;
+          if (typeof p.role === "string" && p.role.trim() && existing.role === formatFallbackSubagentRole(subagentId)) {
+            existing.role = p.role.trim();
+          }
+        } else {
+          turn.subagents.push({
+            subagentId,
+            role:
+              typeof p.role === "string" && p.role.trim()
+                ? p.role.trim()
+                : formatFallbackSubagentRole(subagentId),
+            ...(parentCallId ? { parentCallId } : {}),
+            status: mappedStatus,
+            startedAt: durationMs !== undefined ? Math.max(0, evt.createdAt - durationMs) : evt.createdAt,
+            finishedAt: evt.createdAt,
+            ...(durationMs !== undefined ? { durationMs } : {}),
+            ...(summaryPreview ? { summaryPreview } : {}),
+            tools: [],
+          });
+        }
+        for (const step of turn.tools) {
+          if (step.subagentId === subagentId || (parentCallId && step.callId === parentCallId)) {
+            step.subagentStatus = mappedStatus;
+            step.subagentFinishedAt = evt.createdAt;
+            if (summaryPreview) step.subagentSummaryPreview = summaryPreview;
+          }
+        }
         break;
       }
       case "tool_call": {
         const callId = String(p.callId ?? evt.eventId);
         const name = String(p.name ?? "tool");
         const desc = describeToolCall(name, p.input);
+        const parsedPrefix = parseSubagentCallIdPrefix(callId);
+        const isSubagentTool = Boolean(p.isSubagentTool === true || parsedPrefix);
+        const subagentId =
+          (typeof p.subagentId === "string" && p.subagentId.trim() ? p.subagentId.trim() : undefined) ??
+          parsedPrefix?.subagentId;
+        const knownLane = subagentId
+          ? (turn.subagents ?? []).find((s) => s.subagentId === subagentId)
+          : undefined;
+        const subagentRole =
+          (typeof p.subagentRole === "string" && p.subagentRole.trim()
+            ? p.subagentRole.trim()
+            : undefined) ?? knownLane?.role;
+        const subagentPromptPreview =
+          (typeof p.subagentPromptPreview === "string" && p.subagentPromptPreview.trim()
+            ? p.subagentPromptPreview.trim()
+            : undefined) ?? knownLane?.promptPreview;
+        const explicitDelegatedId =
+          !isSubagentTool &&
+          typeof p.delegatedSessionId === "string" &&
+          p.delegatedSessionId.trim() &&
+          p.delegatedSessionId.trim() !== evt.sessionId
+            ? p.delegatedSessionId.trim()
+            : undefined;
         const step: ToolExecutionStep = {
           id: evt.eventId,
           callId,
@@ -990,6 +1455,13 @@ export function buildConversationTimeline(
           category: desc.category,
           input: p.input,
           status: "running",
+          createdAt: evt.createdAt,
+          ...(explicitDelegatedId ? { delegatedSessionId: explicitDelegatedId } : {}),
+          ...(isSubagentTool ? { isSubagentTool: true } : {}),
+          ...(subagentId ? { subagentId } : {}),
+          ...(subagentRole ? { subagentRole } : {}),
+          ...(subagentPromptPreview ? { subagentPromptPreview } : {}),
+          ...(knownLane ? { subagentStatus: knownLane.status, subagentStartedAt: knownLane.startedAt } : {}),
         };
         turn.tools.push(step);
         toolsByCallId.set(callId, step);
@@ -1001,14 +1473,42 @@ export function buildConversationTimeline(
         const output = typeof p.output === "string" ? p.output : JSON.stringify(p.output ?? "");
         const isError = Boolean(p.isError);
         const durationMs = typeof p.durationMs === "number" ? p.durationMs : undefined;
+        const parsedPrefix = parseSubagentCallIdPrefix(callId);
+        const isSubagentTool = Boolean(p.isSubagentTool === true || parsedPrefix || existing?.isSubagentTool);
+        const subagentId =
+          (typeof p.subagentId === "string" && p.subagentId.trim() ? p.subagentId.trim() : undefined) ??
+          existing?.subagentId ??
+          parsedPrefix?.subagentId;
+        const subagentRole =
+          (typeof p.subagentRole === "string" && p.subagentRole.trim()
+            ? p.subagentRole.trim()
+            : undefined) ?? existing?.subagentRole;
         if (existing) {
           existing.output = output;
           existing.isError = isError;
           existing.durationMs = durationMs;
           existing.status = isError ? "error" : "done";
-          const m = /\b(sess_[a-zA-Z0-9]+)\b/.exec(output);
-          if (existing.category === "delegate" && m) {
-            existing.delegatedSessionId = m[1];
+          if (isSubagentTool) existing.isSubagentTool = true;
+          if (subagentId) existing.subagentId = subagentId;
+          if (subagentRole) existing.subagentRole = subagentRole;
+          const explicitDelegated =
+            !isSubagentTool &&
+            typeof p.delegatedSessionId === "string" &&
+            p.delegatedSessionId.trim() &&
+            p.delegatedSessionId.trim() !== evt.sessionId
+              ? p.delegatedSessionId.trim()
+              : undefined;
+          if (explicitDelegated) {
+            existing.delegatedSessionId = explicitDelegated;
+          } else if (
+            !isSubagentTool &&
+            existing.category === "delegate" &&
+            GENUINE_BOT_DELEGATION_TOOL_RE.test(existing.name.trim())
+          ) {
+            const m = /\b(sess_[a-zA-Z0-9]+)\b/.exec(output);
+            if (m && m[1] !== evt.sessionId) {
+              existing.delegatedSessionId = m[1];
+            }
           }
         } else {
           turn.tools.push({
@@ -1023,6 +1523,10 @@ export function buildConversationTimeline(
             isError,
             durationMs,
             status: isError ? "error" : "done",
+            createdAt: evt.createdAt,
+            ...(isSubagentTool ? { isSubagentTool: true } : {}),
+            ...(subagentId ? { subagentId } : {}),
+            ...(subagentRole ? { subagentRole } : {}),
           });
         }
         break;
@@ -1038,6 +1542,15 @@ export function buildConversationTimeline(
           ...(typeof p.matchedRule === "string" && p.matchedRule.trim() ? { matchedRule: p.matchedRule.trim() } : {}),
           ...(typeof p.matchedSnippet === "string" && p.matchedSnippet.trim()
             ? { matchedSnippet: p.matchedSnippet.trim() }
+            : {}),
+          ...(typeof p.denyAllowSession === "boolean"
+            ? { denyAllowSession: p.denyAllowSession }
+            : {}),
+          ...(p.riskTier === "hard_l2" || p.riskTier === "soft_l2"
+            ? { riskTier: p.riskTier }
+            : {}),
+          ...(typeof p.grantScopeHint === "string" && p.grantScopeHint.trim()
+            ? { grantScopeHint: p.grantScopeHint.trim() }
             : {}),
           level: String(p.level ?? "L2"),
           resolvedDecision: resolvedApprovals.get(approvalId),
@@ -1132,11 +1645,69 @@ export function buildConversationTimeline(
         }
         break;
       }
+      case "assistant_narration":
+      case "assistant_segment":
+      case "assistant_phase":
+      case "narration":
+      case "text_segment": {
+        const segText = String(p.text ?? p.content ?? p.markdown ?? p.delta ?? "").trim();
+        if (!segText) break;
+        const phaseLabel =
+          typeof p.phaseLabel === "string" && p.phaseLabel.trim()
+            ? p.phaseLabel.trim()
+            : typeof p.label === "string" && p.label.trim()
+              ? p.label.trim()
+              : undefined;
+        turn.narrationSegments = turn.narrationSegments ?? [];
+        turn.narrationSegments.push({
+          id: evt.eventId,
+          seq: typeof p.seq === "number" && Number.isFinite(p.seq) ? p.seq : evt.seq,
+          text: segText,
+          createdAt: typeof p.timestamp === "number" && Number.isFinite(p.timestamp) ? p.timestamp : evt.createdAt,
+          ...(phaseLabel ? { phaseLabel } : {}),
+        });
+        break;
+      }
       case "assistant_final": {
+        const rawArtifacts = Array.isArray(p.artifacts)
+          ? (p.artifacts as UploadedArtifactRef[])
+          : undefined;
+        if (Array.isArray(p.segments) && (!turn.narrationSegments || turn.narrationSegments.length === 0)) {
+          const rawSegments: unknown[] = p.segments;
+          const parsedSegments: TurnNarrationSegment[] = [];
+          rawSegments.forEach((rawSeg, idx) => {
+            if (!rawSeg || typeof rawSeg !== "object") return;
+            const s = rawSeg as Record<string, unknown>;
+            const segText = String(s.text ?? s.content ?? "").trim();
+            if (!segText) return;
+            const segLabel =
+              typeof s.phaseLabel === "string" && s.phaseLabel.trim()
+                ? s.phaseLabel.trim()
+                : typeof s.label === "string" && s.label.trim()
+                  ? s.label.trim()
+                  : undefined;
+            parsedSegments.push({
+              id: typeof s.id === "string" && s.id.trim() ? s.id.trim() : `${evt.eventId}_seg_${idx}`,
+              seq: typeof s.seq === "number" && Number.isFinite(s.seq) ? s.seq : evt.seq - rawSegments.length + idx,
+              text: segText,
+              createdAt:
+                typeof s.createdAt === "number" && Number.isFinite(s.createdAt)
+                  ? s.createdAt
+                  : typeof s.timestamp === "number" && Number.isFinite(s.timestamp)
+                    ? s.timestamp
+                    : evt.createdAt,
+              ...(segLabel ? { phaseLabel: segLabel } : {}),
+            });
+          });
+          if (parsedSegments.length >= 2 || (parsedSegments.length === 1 && turn.tools.length > 0)) {
+            turn.narrationSegments = parsedSegments;
+          }
+        }
         turn.assistantFinal = {
           eventId: evt.eventId,
           seq: evt.seq,
           finalText: String(p.finalText ?? ""),
+          ...(rawArtifacts && rawArtifacts.length > 0 ? { artifacts: rawArtifacts } : {}),
           createdAt: evt.createdAt,
         };
         if (typeof p.thinkingText === "string" && p.thinkingText.trim()) {
@@ -1147,6 +1718,13 @@ export function buildConversationTimeline(
         }
         for (const step of turn.tools) {
           if (step.status === "running") step.status = "done";
+          if (step.subagentStatus === "running") step.subagentStatus = "done";
+        }
+        for (const lane of turn.subagents ?? []) {
+          if (lane.status === "running") {
+            lane.status = "done";
+            lane.finishedAt = evt.createdAt;
+          }
         }
         break;
       }
@@ -1287,6 +1865,284 @@ export function buildConversationTimeline(
   }
 
   return ordered;
+}
+
+export interface PhaseTimeAnchor {
+  clockTime: string;
+  relativeOffset: string;
+  combined: string;
+}
+
+function formatClockHMS(ts?: number): string {
+  if (!ts || !Number.isFinite(ts) || ts <= 0) return "";
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+/**
+ * Formats a concise chronological time anchor (`+12s · 14:23:12`) for phased narration
+ * and tool-burst resume separators inside long multi-step turns.
+ */
+export function formatPhaseTimeAnchor(
+  createdAt?: number,
+  turnStartAt?: number,
+): PhaseTimeAnchor {
+  const clockTime = formatClockHMS(createdAt);
+  let relativeOffset = "";
+  if (
+    typeof createdAt === "number" &&
+    Number.isFinite(createdAt) &&
+    createdAt > 0 &&
+    typeof turnStartAt === "number" &&
+    Number.isFinite(turnStartAt) &&
+    turnStartAt > 0 &&
+    createdAt >= turnStartAt
+  ) {
+    const deltaMs = createdAt - turnStartAt;
+    if (deltaMs >= 1000) {
+      relativeOffset = `+${formatDurationHuman(deltaMs)}`;
+    } else if (deltaMs > 0) {
+      relativeOffset = `+${Math.round(deltaMs)}ms`;
+    } else {
+      relativeOffset = "+0s";
+    }
+  }
+  const combined =
+    relativeOffset && clockTime
+      ? `${relativeOffset} · ${clockTime}`
+      : relativeOffset || clockTime;
+  return { clockTime, relativeOffset, combined };
+}
+
+export type PhasedTurnBlock =
+  | {
+      kind: "tools";
+      key: string;
+      tools: ToolExecutionStep[];
+      burstIndex: number;
+      startedAt?: number;
+      endedAt?: number;
+    }
+  | {
+      kind: "narration";
+      key: string;
+      segment: TurnNarrationSegment;
+      phaseIndex: number;
+      anchor: PhaseTimeAnchor;
+      precededByTools: boolean;
+    }
+  | { kind: "approval"; key: string; approval: TurnApprovalItem }
+  | { kind: "takeover"; key: string; takeover: TurnTakeoverItem }
+  | { kind: "decision"; key: string; decision: TurnDecisionItem };
+
+export interface PhasedTurnTimeline {
+  blocks: PhasedTurnBlock[];
+  narrationCount: number;
+  toolBurstCount: number;
+  shouldShowFinalPhaseAnchor: boolean;
+  finalPhaseAnchor: PhaseTimeAnchor | null;
+}
+
+/**
+ * Interleaves tool execution batches, phased narration segments, L2 approval cards,
+ * browser takeover cards, and decision cards in strict chronological `seq` order while
+ * preserving exact relative order of existing tool/approval/takeover/decision cards.
+ */
+export function buildPhasedChronologicalBlocks(
+  turn: ConversationTurn,
+  turnEvents: readonly DurableEventRecord[],
+): PhasedTurnTimeline {
+  const narrations = turn.narrationSegments ?? [];
+  const takeovers = turn.takeovers ?? [];
+  const decisions = turn.decisions ?? [];
+  const turnStartAt =
+    turn.userEvent?.createdAt ??
+    turnEvents[0]?.createdAt ??
+    turn.tools[0]?.createdAt ??
+    narrations[0]?.createdAt;
+
+  if (
+    turn.tools.length === 0 &&
+    narrations.length === 0 &&
+    turn.approvals.length === 0 &&
+    takeovers.length === 0 &&
+    decisions.length === 0
+  ) {
+    return {
+      blocks: [],
+      narrationCount: 0,
+      toolBurstCount: 0,
+      shouldShowFinalPhaseAnchor: false,
+      finalPhaseAnchor: null,
+    };
+  }
+
+  const seqByEventId = new Map<string, number>();
+  const seqByApprovalId = new Map<string, number>();
+  const seqByTakeoverId = new Map<string, number>();
+  const seqByDecisionId = new Map<string, number>();
+  for (const evt of turnEvents) {
+    seqByEventId.set(evt.eventId, evt.seq);
+    if (evt.kind === "approval_req") {
+      const aid = String(evt.payload?.approvalId ?? "");
+      if (aid && !seqByApprovalId.has(aid)) seqByApprovalId.set(aid, evt.seq);
+    } else if (evt.kind === "browser_takeover_req") {
+      const tid = String(evt.payload?.takeoverId ?? evt.payload?.id ?? "");
+      if (tid && !seqByTakeoverId.has(tid)) seqByTakeoverId.set(tid, evt.seq);
+    } else if (evt.kind === "decision_requested") {
+      const did = String(evt.payload?.decisionId ?? evt.payload?.id ?? "");
+      if (did && !seqByDecisionId.has(did)) seqByDecisionId.set(did, evt.seq);
+    }
+  }
+
+  type TaggedItem =
+    | { kind: "tool"; seq: number; order: number; step: ToolExecutionStep }
+    | { kind: "narration"; seq: number; order: number; segment: TurnNarrationSegment }
+    | { kind: "approval"; seq: number; order: number; approval: TurnApprovalItem }
+    | { kind: "takeover"; seq: number; order: number; takeover: TurnTakeoverItem }
+    | { kind: "decision"; seq: number; order: number; decision: TurnDecisionItem };
+
+  const items: TaggedItem[] = [];
+  turn.tools.forEach((step, idx) => {
+    items.push({
+      kind: "tool",
+      seq: seqByEventId.get(step.id) ?? idx,
+      order: idx,
+      step,
+    });
+  });
+  narrations.forEach((segment, idx) => {
+    const base = turn.tools.length + idx;
+    items.push({
+      kind: "narration",
+      seq: seqByEventId.get(segment.id) ?? segment.seq ?? base,
+      order: base,
+      segment,
+    });
+  });
+  turn.approvals.forEach((approval, idx) => {
+    const base = turn.tools.length + narrations.length + idx;
+    items.push({
+      kind: "approval",
+      seq: seqByApprovalId.get(approval.approvalId) ?? base,
+      order: base,
+      approval,
+    });
+  });
+  takeovers.forEach((takeover, idx) => {
+    const base = turn.tools.length + narrations.length + turn.approvals.length + idx;
+    items.push({
+      kind: "takeover",
+      seq: seqByTakeoverId.get(takeover.takeoverId) ?? base,
+      order: base,
+      takeover,
+    });
+  });
+  decisions.forEach((decision, idx) => {
+    const base =
+      turn.tools.length + narrations.length + turn.approvals.length + takeovers.length + idx;
+    items.push({
+      kind: "decision",
+      seq: seqByDecisionId.get(decision.decisionId) ?? base,
+      order: base,
+      decision,
+    });
+  });
+
+  items.sort((a, b) => a.seq - b.seq || a.order - b.order);
+
+  const blocks: PhasedTurnBlock[] = [];
+  let pendingTools: ToolExecutionStep[] = [];
+  let toolBurstCount = 0;
+  let narrationCount = 0;
+
+  const flushTools = () => {
+    if (pendingTools.length > 0) {
+      toolBurstCount += 1;
+      const startedAt = pendingTools[0]?.createdAt;
+      const lastStep = pendingTools[pendingTools.length - 1];
+      const endedAt =
+        lastStep?.createdAt !== undefined
+          ? lastStep.createdAt + (lastStep.durationMs ?? 0)
+          : undefined;
+      blocks.push({
+        kind: "tools",
+        key: `tools_${turn.turnIndex}_${blocks.length}`,
+        tools: pendingTools,
+        burstIndex: toolBurstCount,
+        ...(startedAt !== undefined ? { startedAt } : {}),
+        ...(endedAt !== undefined ? { endedAt } : {}),
+      });
+      pendingTools = [];
+    }
+  };
+
+  for (const item of items) {
+    if (item.kind === "tool") {
+      pendingTools.push(item.step);
+    } else if (item.kind === "narration") {
+      const hadToolsBefore = pendingTools.length > 0 || toolBurstCount > 0;
+      flushTools();
+      narrationCount += 1;
+      blocks.push({
+        kind: "narration",
+        key: `narration_${item.segment.id}`,
+        segment: item.segment,
+        phaseIndex: narrationCount,
+        anchor: formatPhaseTimeAnchor(item.segment.createdAt, turnStartAt),
+        precededByTools: hadToolsBefore,
+      });
+    } else if (item.kind === "approval") {
+      flushTools();
+      blocks.push({
+        kind: "approval",
+        key: `appr_${item.approval.approvalId}`,
+        approval: item.approval,
+      });
+    } else if (item.kind === "takeover") {
+      flushTools();
+      blocks.push({
+        kind: "takeover",
+        key: `takeover_${item.takeover.takeoverId}`,
+        takeover: item.takeover,
+      });
+    } else {
+      flushTools();
+      blocks.push({
+        kind: "decision",
+        key: `decision_${item.decision.decisionId}`,
+        decision: item.decision,
+      });
+    }
+  }
+  flushTools();
+
+  const turnDurationMs =
+    turnStartAt && turn.assistantFinal?.createdAt
+      ? Math.max(0, turn.assistantFinal.createdAt - turnStartAt)
+      : 0;
+  const shouldShowFinalPhaseAnchor = Boolean(
+    turn.assistantFinal &&
+      (narrationCount > 0 ||
+        toolBurstCount >= 2 ||
+        (blocks.length >= 2 && turn.tools.length > 0) ||
+        (turn.tools.length >= 2 && turnDurationMs >= 5_000)),
+  );
+  const finalPhaseAnchor =
+    shouldShowFinalPhaseAnchor && turn.assistantFinal
+      ? formatPhaseTimeAnchor(turn.assistantFinal.createdAt, turnStartAt)
+      : null;
+
+  return {
+    blocks,
+    narrationCount,
+    toolBurstCount,
+    shouldShowFinalPhaseAnchor,
+    finalPhaseAnchor,
+  };
 }
 
 export interface UnifiedDiffFile {

@@ -63,6 +63,10 @@ export const ToolCallEventSchema = z.object({
   toolCategory: ToolCategorySchema.optional(),
   delegatedSessionId: z.string().min(1).optional(),
   batchId: z.string().min(1).optional(),
+  isSubagentTool: z.boolean().optional(),
+  subagentId: z.string().min(1).optional(),
+  subagentRole: z.string().min(1).max(128).optional(),
+  subagentPromptPreview: z.string().max(320).optional(),
 });
 export type ToolCallEvent = z.infer<typeof ToolCallEventSchema>;
 
@@ -75,8 +79,32 @@ export const ToolResultEventSchema = z.object({
   toolCategory: ToolCategorySchema.optional(),
   delegatedSessionId: z.string().min(1).optional(),
   batchId: z.string().min(1).optional(),
+  isSubagentTool: z.boolean().optional(),
+  subagentId: z.string().min(1).optional(),
+  subagentRole: z.string().min(1).max(128).optional(),
 });
 export type ToolResultEvent = z.infer<typeof ToolResultEventSchema>;
+
+export const SubagentSpawnEventSchema = z.object({
+  type: z.literal("subagent_spawn"),
+  subagentId: z.string().min(1),
+  parentCallId: z.string().min(1).optional(),
+  role: z.string().min(1).max(128).optional(),
+  agentType: z.string().min(1).max(64).optional(),
+  promptPreview: z.string().max(320).optional(),
+});
+export type SubagentSpawnEvent = z.infer<typeof SubagentSpawnEventSchema>;
+
+export const SubagentDoneEventSchema = z.object({
+  type: z.literal("subagent_done"),
+  subagentId: z.string().min(1),
+  parentCallId: z.string().min(1).optional(),
+  role: z.string().min(1).max(128).optional(),
+  status: z.enum(["completed", "failed", "cancelled"]).default("completed"),
+  durationMs: z.number().int().nonnegative().optional(),
+  summaryPreview: z.string().max(400).optional(),
+});
+export type SubagentDoneEvent = z.infer<typeof SubagentDoneEventSchema>;
 
 export const TurnUsageEventSchema = z.object({
   type: z.literal("usage"),
@@ -111,6 +139,8 @@ export const CanonicalTurnEventSchema = z.discriminatedUnion("type", [
   StepUsageEventSchema,
   ToolCallEventSchema,
   ToolResultEventSchema,
+  SubagentSpawnEventSchema,
+  SubagentDoneEventSchema,
   TurnUsageEventSchema,
   PlanUpdateEventSchema,
   AcpExtensionTurnEventSchema,

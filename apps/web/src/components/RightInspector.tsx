@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Clock,
   FolderOpen,
   GitCompare,
+  Globe,
   Info,
   Maximize2,
   Minimize2,
@@ -12,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { macDragRegionProps } from "../lib/platform.js";
+import { decodeWebPreviewDispatch } from "./MarkdownRenderer.js";
 import {
   extractDelegatedChildIdsFromEvents,
   normalizeRepoRelPath,
@@ -26,7 +29,9 @@ import { InspectorCollaborationPanel } from "./inspector/InspectorCollaborationP
 import { InspectorDiffPane } from "./inspector/InspectorDiffPane.js";
 import { InspectorFilesPane } from "./inspector/InspectorFilesPane.js";
 import { InspectorInfoPane } from "./inspector/InspectorInfoPane.js";
+import { InspectorSchedulePane } from "./inspector/InspectorSchedulePane.js";
 import { InspectorTerminalPane } from "./inspector/InspectorTerminalPane.js";
+import { InspectorWebPreviewPane } from "./inspector/InspectorWebPreviewPane.js";
 import { useInspectorCollaboration } from "./inspector/useInspectorCollaboration.js";
 
 export {
@@ -54,10 +59,13 @@ export function RightInspector({
   project = null,
   nodes,
   bots: _bots,
+  workstreams = [],
   childSessions,
   activeChildSessionId,
   onSelectChildSession,
   onPromoteChildToMain,
+  onOpenWorkstream,
+  onPromoteToWorkstream,
   initialDiffRange,
   initialWorktreePath = null,
   initialDiffMode,
@@ -69,6 +77,8 @@ export function RightInspector({
   allSessions,
   initialFilePath = null,
   onClearInitialFilePath,
+  initialWebUrl = null,
+  onClearInitialWebUrl,
   initialTerminalName = null,
   onClearInitialTerminalName,
   liveStepUsageBySession,
@@ -100,9 +110,13 @@ export function RightInspector({
     [tab, onChangeTab],
   );
 
-  // Pending file to open in the Files tab (from initialFilePath or Markdown click)
+  // Pending file or webpage URL to open in Files / Web Preview tabs (from initial props or Markdown clicks)
   const [pendingOpenFilePath, setPendingOpenFilePath] = useState<string | null>(null);
+  const [pendingWebPreviewUrl, setPendingWebPreviewUrl] = useState<string | null>(null);
   const lastConsumedInitialFilePathRef = useRef<string | null>(null);
+  const lastConsumedInitialWebUrlRef = useRef<string | null>(null);
+  const incomingWebDispatch = decodeWebPreviewDispatch(initialFilePath);
+  const effectiveActiveTab: InspectorTab = incomingWebDispatch ? "web" : activeTab;
 
   useEffect(() => {
     const raw = initialFilePath?.trim() ?? "";
@@ -112,23 +126,52 @@ export function RightInspector({
     }
     if (raw === lastConsumedInitialFilePathRef.current) return;
     lastConsumedInitialFilePathRef.current = raw;
-    const normalized = normalizeRepoRelPath(raw);
-    if (normalized) {
-      setPendingOpenFilePath(normalized);
+    const webUrl = decodeWebPreviewDispatch(raw);
+    if (webUrl) {
+      setPendingWebPreviewUrl(webUrl);
+      handleSelectTab("web");
+    } else {
+      setPendingOpenFilePath(raw);
       handleSelectTab("files");
     }
     onClearInitialFilePath?.();
   }, [initialFilePath, handleSelectTab, onClearInitialFilePath]);
 
+  useEffect(() => {
+    const raw = initialWebUrl?.trim() ?? "";
+    if (!raw) {
+      lastConsumedInitialWebUrlRef.current = null;
+      return;
+    }
+    if (raw === lastConsumedInitialWebUrlRef.current) return;
+    lastConsumedInitialWebUrlRef.current = raw;
+    setPendingWebPreviewUrl(raw);
+    handleSelectTab("web");
+    onClearInitialWebUrl?.();
+  }, [initialWebUrl, handleSelectTab, onClearInitialWebUrl]);
+
+  const handleOpenWebPreview = useCallback(
+    (url: string) => {
+      setPendingWebPreviewUrl(url);
+      handleSelectTab("web");
+    },
+    [handleSelectTab],
+  );
+
   const handleOpenFileFromMarkdown = useCallback(
     (filePath: string) => {
-      const normalized = normalizeRepoRelPath(filePath);
-      if (!normalized) return;
-      setPendingOpenFilePath(normalized);
+      const webUrl = decodeWebPreviewDispatch(filePath);
+      if (webUrl) {
+        handleOpenWebPreview(webUrl);
+        return;
+      }
+      const trimmed = filePath.trim();
+      if (!trimmed) return;
+      setPendingOpenFilePath(trimmed);
       handleSelectTab("files");
-      onOpenFile?.(normalized);
+      onOpenFile?.(trimmed);
     },
-    [handleSelectTab, onOpenFile],
+    [handleOpenWebPreview, handleSelectTab, onOpenFile],
   );
 
   // Effective target resolution (PR-A-P0-4: cleanly switches back to session worktree when initialWorktreePath clears)
@@ -164,8 +207,15 @@ export function RightInspector({
   const tabs: Array<{ id: InspectorTab; label: string; icon: typeof GitCompare; badge?: string | number }> = [
     { id: "diff", label: "Diff", icon: GitCompare },
     { id: "child", label: "委派协作", icon: Sparkles, badge: collab.childTabBadge },
+    {
+      id: "schedule",
+      label: "定时 / 唤醒",
+      icon: Clock,
+      badge: session?.pendingWakeupsCount ? session.pendingWakeupsCount : undefined,
+    },
     { id: "terminal", label: "终端", icon: Terminal },
     { id: "files", label: "文件", icon: FolderOpen },
+    { id: "web", label: "网页预览", icon: Globe },
     { id: "info", label: "速览", icon: Info },
   ];
 
@@ -213,7 +263,7 @@ export function RightInspector({
         >
           {tabs.map((item) => {
             const Icon = item.icon;
-            const active = activeTab === item.id;
+            const active = effectiveActiveTab === item.id;
             const hovered = !active && hoveredTab === item.id;
             return (
               <button
@@ -375,6 +425,14 @@ export function RightInspector({
           </div>
         )}
 
+        <InspectorSchedulePane
+          active={activeTab === "schedule"}
+          hubUrl={hubUrl}
+          session={session}
+          eventTick={eventTick}
+          onRefresh={onRefresh}
+        />
+
         {activeTab === "terminal" && (
           <InspectorTerminalPane
             hubUrl={hubUrl}
@@ -386,17 +444,25 @@ export function RightInspector({
           />
         )}
 
-        {activeTab === "files" && (
-          <InspectorFilesPane
-            hubUrl={hubUrl}
-            nodeId={effectiveNodeId}
-            cwd={effectiveWorktreePath}
-            maximized={maximized}
-            active={activeTab === "files"}
-            requestedFilePath={pendingOpenFilePath}
-            onConsumedRequestedFilePath={() => setPendingOpenFilePath(null)}
-          />
-        )}
+        <InspectorFilesPane
+          hubUrl={hubUrl}
+          theme={theme}
+          sessionId={session?.id ?? null}
+          nodeId={effectiveNodeId ?? bot?.defaultNodeId ?? nodes[0]?.id ?? null}
+          cwd={effectiveWorktreePath}
+          maximized={maximized}
+          active={effectiveActiveTab === "files"}
+          requestedFilePath={pendingOpenFilePath}
+          onConsumedRequestedFilePath={() => setPendingOpenFilePath(null)}
+          onOpenFile={handleOpenFileFromMarkdown}
+          onOpenWebPreview={handleOpenWebPreview}
+        />
+
+        <InspectorWebPreviewPane
+          active={effectiveActiveTab === "web"}
+          requestedUrl={pendingWebPreviewUrl}
+          onConsumedRequestedUrl={() => setPendingWebPreviewUrl(null)}
+        />
 
         <InspectorInfoPane
           active={activeTab === "info"}
@@ -406,6 +472,10 @@ export function RightInspector({
           bot={bot}
           node={node}
           project={project}
+          workstreams={workstreams}
+          onOpenWorkstream={onOpenWorkstream}
+          onPromoteToWorkstream={onPromoteToWorkstream}
+          onRefresh={onRefresh}
           onOpenFile={handleOpenFileFromMarkdown}
           onEditBotKnowledge={onEditBotKnowledge}
         />

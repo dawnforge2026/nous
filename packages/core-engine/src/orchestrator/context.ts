@@ -13,18 +13,45 @@ import type {
   CoreOrchestratorOptions,
   JobsAutoDismissedNotification,
   LiveStepUsage,
+  SessionMetricsUpdatedNotification,
   SessionRecord,
 } from "./types.js";
+
+export interface LiveStepFlushState {
+  runId: string;
+  flushedInputTokens: number;
+  flushedCachedTokens: number;
+  flushedOutputTokens: number;
+  flushedPeakContextTokens: number;
+  startedAt: number;
+  lastFlushedAt: number;
+  toolStepsSinceFlush: number;
+  usageStepsSinceFlush: number;
+  subagentStepCount: number;
+}
 
 export class OrchestratorContext {
   public readonly liveStepUsageBySession = new Map<
     string,
-    LiveStepUsage & { peakContextTokens: number; updatedAt: number }
+    LiveStepUsage & {
+      peakContextTokens: number;
+      flushedInputTokens: number;
+      flushedCachedTokens: number;
+      flushedOutputTokens: number;
+      subagentStepCount: number;
+      updatedAt: number;
+    }
   >();
+  public readonly liveStepFlushBySession = new Map<string, LiveStepFlushState>();
+  /** Bounded FIFO set of `(sessionId:runId:turnIndex)` keys whose final `usage` has been reconciled. */
+  public readonly reconciledUsageRunIds = new Set<string>();
   /** Tracks conservatively mutating tool call IDs per active runId for Zero-Mutation Failover Gate. */
   public readonly mutatingToolCallsByRun = new Map<string, Set<string>>();
   private readonly jobsAutoDismissedListeners = new Set<
     (info: JobsAutoDismissedNotification) => void
+  >();
+  private readonly sessionMetricsUpdatedListeners = new Set<
+    (info: SessionMetricsUpdatedNotification) => void
   >();
 
   constructor(
@@ -32,6 +59,30 @@ export class OrchestratorContext {
     public readonly eventBus: CoreEventBus,
     public readonly options: CoreOrchestratorOptions,
   ) {}
+
+  public clearLiveStepState(sessionId: string): void {
+    this.liveStepUsageBySession.delete(sessionId);
+    this.liveStepFlushBySession.delete(sessionId);
+  }
+
+  public onSessionMetricsUpdated(
+    listener: (info: SessionMetricsUpdatedNotification) => void,
+  ): () => void {
+    this.sessionMetricsUpdatedListeners.add(listener);
+    return () => {
+      this.sessionMetricsUpdatedListeners.delete(listener);
+    };
+  }
+
+  public emitSessionMetricsUpdated(info: SessionMetricsUpdatedNotification): void {
+    for (const listener of this.sessionMetricsUpdatedListeners) {
+      try {
+        listener(info);
+      } catch {
+        // isolate subscriber errors
+      }
+    }
+  }
 
   public onJobsAutoDismissed(
     listener: (info: JobsAutoDismissedNotification) => void,

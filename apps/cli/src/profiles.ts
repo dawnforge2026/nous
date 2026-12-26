@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FeishuChannelAdapter } from "@nous/channel-feishu";
 import type { ArtifactBridge, ChannelAdapter } from "@nous/channel-sdk";
@@ -377,13 +377,191 @@ export function loadProfile(
   return buildDefaultProfileConfig(profile, { baseDir });
 }
 
+function isRecognizedAbsolutePath(rawPath: string): boolean {
+  return (
+    rawPath.startsWith("/") ||
+    /^[a-zA-Z]:[\\/]/.test(rawPath) ||
+    rawPath.startsWith("\\\\")
+  );
+}
+
+function canonicalizeProfilePath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return trimmed;
+  if (/^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith("\\\\")) {
+    return trimmed.replace(/[\\/]+$/, "");
+  }
+  const abs = resolve(trimmed);
+  try {
+    if (existsSync(abs)) {
+      return realpathSync(abs);
+    }
+  } catch {
+    // Fall back to resolved path when target does not exist yet
+  }
+  return abs;
+}
+
+function profilePathsOverlap(a: string, b: string): boolean {
+  const isWinA = /^[a-zA-Z]:[\\/]/.test(a) || a.startsWith("\\\\");
+  const isWinB = /^[a-zA-Z]:[\\/]/.test(b) || b.startsWith("\\\\");
+  if (isWinA !== isWinB) return false;
+  const normA = canonicalizeProfilePath(a);
+  const normB = canonicalizeProfilePath(b);
+  const cmpA = process.platform === "win32" || process.platform === "darwin" || isWinA ? normA.toLowerCase() : normA;
+  const cmpB = process.platform === "win32" || process.platform === "darwin" || isWinB ? normB.toLowerCase() : normB;
+  if (cmpA === cmpB) return true;
+  if (isWinA) {
+    const slashA = cmpA.replace(/\\/g, "/").replace(/\/+$/, "");
+    const slashB = cmpB.replace(/\\/g, "/").replace(/\/+$/, "");
+    return slashB.startsWith(`${slashA}/`) || slashA.startsWith(`${slashB}/`);
+  }
+  const relAB = relative(cmpA, cmpB);
+  const relBA = relative(cmpB, cmpA);
+  const bInsideA = relAB !== "" && !relAB.startsWith("..") && !isAbsolute(relAB);
+  const aInsideB = relBA !== "" && !relBA.startsWith("..") && !isAbsolute(relBA);
+  return bInsideA || aInsideB;
+}
+
+function isProfilePathInside(child: string, parent: string): boolean {
+  const isWinC = /^[a-zA-Z]:[\\/]/.test(child) || child.startsWith("\\\\");
+  const isWinP = /^[a-zA-Z]:[\\/]/.test(parent) || parent.startsWith("\\\\");
+  if (isWinC !== isWinP) return false;
+  const normC = canonicalizeProfilePath(child);
+  const normP = canonicalizeProfilePath(parent);
+  const cmpC = process.platform === "win32" || process.platform === "darwin" || isWinC ? normC.toLowerCase() : normC;
+  const cmpP = process.platform === "win32" || process.platform === "darwin" || isWinP ? normP.toLowerCase() : normP;
+  if (cmpC === cmpP) return true;
+  if (isWinC) {
+    const slashC = cmpC.replace(/\\/g, "/").replace(/\/+$/, "");
+    const slashP = cmpP.replace(/\\/g, "/").replace(/\/+$/, "");
+    return slashC.startsWith(`${slashP}/`);
+  }
+  const rel = relative(cmpP, cmpC);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+export interface ProfileReadOnlyValidationEntry {
+  profile: string;
+  readOnlyRoots: string[];
+  canonicalReadOnlyRoots: string[];
+}
+
 export function validateProfilesIsolation(
   profileNames: string[],
   baseDir = defaultProfilesBaseDir(),
-): ProfileIsolationReport & { profiles: NousProfileConfig[] } {
+): ProfileIsolationReport & {
+  profiles: NousProfileConfig[];
+  warnings: string[];
+  readOnlyChecks: ProfileReadOnlyValidationEntry[];
+} {
   const profiles = profileNames.map((name) => loadProfile(name, baseDir));
   const report = assertProfilesPhysicallyIsolated(profiles);
-  return { ...report, profiles };
+  const violations = [...report.violations];
+  const warnings: string[] = [];
+  const readOnlyChecks: ProfileReadOnlyValidationEntry[] = [];
+
+  for (const prof of profiles) {
+    const rawRoRoots = prof.node.readOnlyRoots ?? [];
+    const canonicalRoRoots: string[] = [];
+    const seenCanonical = new Set<string>();
+
+    for (const raw of rawRoRoots) {
+      const trimmed = raw.trim();
+      if (!trimmed || !isRecognizedAbsolutePath(trimmed)) {
+        violations.push(
+          `[${prof.profile}] node.readOnlyRoots entry "${raw}" must be an absolute path`,
+        );
+        continue;
+      }
+      if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(trimmed)) {
+        warnings.push(
+          `[${prof.profile}] node.readOnlyRoots entry "${raw}" contains ".." traversal segments; normalize to canonical path`,
+        );
+      }
+      const canonical = canonicalizeProfilePath(trimmed);
+      const dedupeKey =
+        process.platform === "win32" || process.platform === "darwin"
+          ? canonical.toLowerCase()
+          : canonical;
+      if (seenCanonical.has(dedupeKey)) {
+        warnings.push(
+          `[${prof.profile}] duplicate canonical node.readOnlyRoots entry "${canonical}"`,
+        );
+      } else {
+        seenCanonical.add(dedupeKey);
+        canonicalRoRoots.push(canonical);
+      }
+
+      // Warn if readOnlyRoots overlaps the profile's own runtime writable directories or sandbox allowWriteDirs
+      const writableDirs = [
+        { label: "paths.rootDir", dir: prof.paths.rootDir },
+        { label: "paths.artifactDir", dir: prof.paths.artifactDir },
+        { label: "paths.logsDir", dir: prof.paths.logsDir },
+        { label: "paths.knowledgeDir", dir: prof.paths.knowledgeDir },
+        ...(prof.node.sandbox?.allowWriteDirs ?? []).map((dir) => ({
+          label: "node.sandbox.allowWriteDirs",
+          dir,
+        })),
+      ];
+      for (const wd of writableDirs) {
+        if (profilePathsOverlap(canonical, wd.dir)) {
+          warnings.push(
+            `[${prof.profile}] node.readOnlyRoots "${canonical}" overlaps writable ${wd.label} "${wd.dir}"`,
+          );
+        }
+      }
+
+      // Warn if readOnlyRoots is not covered by allowedRoots (when allowedRoots is non-empty)
+      if (
+        prof.node.allowedRoots.length > 0 &&
+        !prof.node.allowedRoots.some((allowed) => isProfilePathInside(canonical, allowed))
+      ) {
+        warnings.push(
+          `[${prof.profile}] node.readOnlyRoots "${canonical}" is outside node.allowedRoots; agents cannot read it unless its parent is included in allowedRoots`,
+        );
+      }
+    }
+
+    readOnlyChecks.push({
+      profile: prof.profile,
+      readOnlyRoots: [...rawRoRoots],
+      canonicalReadOnlyRoots: canonicalRoRoots,
+    });
+  }
+
+  // Multi-profile write boundary consistency check:
+  // Warn when two co-resident profiles share a writable allowedRoot without readOnlyRoots isolation.
+  for (let i = 0; i < profiles.length; i++) {
+    for (let j = i + 1; j < profiles.length; j++) {
+      const a = profiles[i]!;
+      const b = profiles[j]!;
+      for (const rootA of a.node.allowedRoots) {
+        for (const rootB of b.node.allowedRoots) {
+          if (!profilePathsOverlap(rootA, rootB)) continue;
+          const aGuardsB = (a.node.readOnlyRoots ?? []).some((ro) =>
+            isProfilePathInside(rootB, ro) || isProfilePathInside(ro, rootB),
+          );
+          const bGuardsA = (b.node.readOnlyRoots ?? []).some((ro) =>
+            isProfilePathInside(rootA, ro) || isProfilePathInside(ro, rootA),
+          );
+          if (!aGuardsB && !bGuardsA) {
+            warnings.push(
+              `[${a.profile} <-> ${b.profile}] overlapping writable node.allowedRoots ("${rootA}" vs "${rootB}") with no readOnlyRoots boundary on either profile`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    isolated: violations.length === 0,
+    violations,
+    warnings,
+    readOnlyChecks,
+    profiles,
+  };
 }
 
 export type DeployTargetOs = "linux" | "macos" | "windows";

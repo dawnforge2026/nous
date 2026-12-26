@@ -526,6 +526,22 @@ a:focus-visible,
   background: var(--accent-soft);
   color: var(--accent-primary);
 }
+.ui-badge-info {
+  background: color-mix(in srgb, #0ea5e9 14%, transparent);
+  color: #0284c7;
+}
+[data-theme="dark"] .ui-badge-info {
+  background: color-mix(in srgb, #38bdf8 18%, transparent);
+  color: #38bdf8;
+}
+.ui-badge-delegation {
+  background: color-mix(in srgb, #8b5cf6 14%, transparent);
+  color: #7c3aed;
+}
+[data-theme="dark"] .ui-badge-delegation {
+  background: color-mix(in srgb, #a78bfa 18%, transparent);
+  color: #c4b5fd;
+}
 
 .status-dot {
   width: 7px;
@@ -543,6 +559,13 @@ a:focus-visible,
 }
 .status-dot.warn {
   background: var(--status-warn);
+}
+.status-dot.info {
+  background: #0ea5e9;
+}
+.status-dot.delegation {
+  background: #8b5cf6;
+  animation: nous-pulse 1.8s ease-in-out infinite;
 }
 .status-dot.offline {
   background: var(--text-faint);
@@ -1525,6 +1548,11 @@ a:focus-visible,
 }
 .nous-plan-bar[data-complete="true"] {
   background: color-mix(in srgb, var(--bg-subtle) 65%, var(--bg-canvas));
+}
+.nous-plan-bar[data-state="waiting_wakeup"] {
+  background: color-mix(in srgb, #0ea5e9 10%, var(--bg-subtle));
+  border-top-color: color-mix(in srgb, #0ea5e9 28%, var(--border-hairline));
+  border-bottom-color: color-mix(in srgb, #0ea5e9 28%, var(--border-hairline));
 }
 .nous-plan-bar-header {
   width: 100%;

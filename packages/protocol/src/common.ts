@@ -51,6 +51,17 @@ export const SessionStatusSchema = z.enum([
 ]);
 export type SessionStatus = z.infer<typeof SessionStatusSchema>;
 
+export const SessionDerivedStateSchema = z.enum([
+  "running",
+  "needs_you",
+  "waiting_wakeup",
+  "waiting_delegation",
+  "idle",
+  "error",
+  "closed",
+]);
+export type SessionDerivedState = z.infer<typeof SessionDerivedStateSchema>;
+
 export const OutboxLaneSchema = z.enum(["control", "turn", "checkpoint", "channel"]);
 export type OutboxLane = z.infer<typeof OutboxLaneSchema>;
 
@@ -132,8 +143,107 @@ export const SessionUpdateInputSchema = z.object({
   workstreamId: z.string().trim().min(1).nullable().optional(),
   stageTag: z.string().max(64).nullable().optional(),
   contextMode: SessionContextModeSchema.optional(),
+  cancelPendingWakeups: z.boolean().optional(),
+  projectId: z.string().trim().min(1).nullable().optional(),
+  worktreeId: z.string().trim().min(1).nullable().optional(),
+  worktreePath: z.string().trim().min(1).nullable().optional(),
+  branchName: z.string().trim().min(1).max(200).nullable().optional(),
+  repoPath: z.string().trim().min(1).nullable().optional(),
+  baseRef: z.string().trim().min(1).max(200).nullable().optional(),
 });
 export type SessionUpdateInput = z.infer<typeof SessionUpdateInputSchema>;
+
+export const SessionArchivePreviewSchema = z.object({
+  sessionId: z.string().min(1),
+  chainSessionIds: z.array(z.string().min(1)),
+  running: z.boolean(),
+  pendingWakeupsCount: z.number().int().nonnegative(),
+  pendingDecisionsCount: z.number().int().nonnegative(),
+  pendingApprovalsCount: z.number().int().nonnegative(),
+  pendingTakeoversCount: z.number().int().nonnegative(),
+  activeDelegationsCount: z.number().int().nonnegative(),
+  hasRisks: z.boolean(),
+});
+export type SessionArchivePreview = z.infer<typeof SessionArchivePreviewSchema>;
+
+export const SessionWorktreeRecordSchema = z.object({
+  sessionId: z.string().min(1),
+  nodeId: z.string().min(1),
+  repoPath: z.string().min(1),
+  worktreePath: z.string().min(1),
+  projectId: z.string().nullable(),
+  worktreeId: z.string().nullable(),
+  branchName: z.string().nullable(),
+  baseRef: z.string().nullable(),
+  isPrimary: z.boolean(),
+  source: z.string().min(1),
+  firstSeenAt: z.number().int().positive(),
+  lastSeenAt: z.number().int().positive(),
+});
+export type SessionWorktreeRecord = z.infer<typeof SessionWorktreeRecordSchema>;
+
+export const SessionWorkspaceOriginSchema = z.enum(["session", "child", "workstream"]);
+export type SessionWorkspaceOrigin = z.infer<typeof SessionWorkspaceOriginSchema>;
+
+export const SessionWorkspaceLiveGitSchema = z.object({
+  exists: z.boolean(),
+  currentBranch: z.string().nullable(),
+  headOid: z.string().nullable().optional(),
+  upstream: z.string().nullable().optional(),
+  ahead: z.number().int().nonnegative(),
+  behind: z.number().int().nonnegative(),
+  aheadOfBase: z.number().int().nonnegative().nullable().optional(),
+  behindOfBase: z.number().int().nonnegative().nullable().optional(),
+  mergedIntoBase: z.boolean().nullable().optional(),
+  baseRef: z.string().nullable(),
+  dirtyCount: z.number().int().nonnegative(),
+  stagedCount: z.number().int().nonnegative(),
+  unstagedCount: z.number().int().nonnegative(),
+  untrackedCount: z.number().int().nonnegative(),
+  clean: z.boolean(),
+  availableBaseRefs: z.array(z.string()),
+});
+export type SessionWorkspaceLiveGit = z.infer<typeof SessionWorkspaceLiveGitSchema>;
+
+export const SessionWorkspaceEntrySchema = z.object({
+  sessionId: z.string().min(1),
+  sessionTitle: z.string().nullable().optional(),
+  botId: z.string().nullable().optional(),
+  botName: z.string().nullable().optional(),
+  origin: SessionWorkspaceOriginSchema,
+  nodeId: z.string().min(1),
+  nodeName: z.string().nullable().optional(),
+  nodeOnline: z.boolean().optional(),
+  repoPath: z.string().min(1),
+  repoName: z.string().min(1),
+  worktreePath: z.string().min(1),
+  projectId: z.string().nullable(),
+  projectName: z.string().nullable().optional(),
+  worktreeId: z.string().nullable(),
+  branchName: z.string().nullable(),
+  baseRef: z.string().nullable(),
+  isPrimary: z.boolean(),
+  source: z.string().min(1),
+  firstSeenAt: z.number().int().positive(),
+  lastSeenAt: z.number().int().positive(),
+  currentBranch: z.string().nullable(),
+  ahead: z.number().int().nonnegative(),
+  behind: z.number().int().nonnegative(),
+  aheadOfBase: z.number().int().nonnegative().nullable().optional(),
+  behindOfBase: z.number().int().nonnegative().nullable().optional(),
+  dirtyCount: z.number().int().nonnegative(),
+  availableBaseRefs: z.array(z.string()),
+  liveGit: SessionWorkspaceLiveGitSchema.nullable().optional(),
+});
+export type SessionWorkspaceEntry = z.infer<typeof SessionWorkspaceEntrySchema>;
+
+export const SessionWorkspacesResponseSchema = z.object({
+  sessionId: z.string().min(1),
+  primaryWorktreePath: z.string().nullable(),
+  workspaces: z.array(SessionWorkspaceEntrySchema),
+  generatedAt: z.number().int().positive(),
+});
+export type SessionWorkspacesResponse = z.infer<typeof SessionWorkspacesResponseSchema>;
 
 export const WorktreeStatusFileSchema = z.object({
   path: z.string().min(1),
@@ -153,12 +263,15 @@ export const WorktreeStatusSchema = z.object({
   ahead: z.number().int().nonnegative(),
   behind: z.number().int().nonnegative(),
   aheadOfBase: z.number().int().nonnegative().optional(),
+  behindOfBase: z.number().int().nonnegative().optional(),
   mergedIntoBase: z.boolean().optional(),
   stagedCount: z.number().int().nonnegative(),
   unstagedCount: z.number().int().nonnegative(),
   untrackedCount: z.number().int().nonnegative(),
   clean: z.boolean(),
   files: z.array(WorktreeStatusFileSchema),
+  availableBaseRefs: z.array(z.string()).optional(),
+  repoPath: z.string().min(1).optional(),
 });
 export type WorktreeStatus = z.infer<typeof WorktreeStatusSchema>;
 
@@ -222,6 +335,8 @@ export const SessionPlanSnapshotSchema = z.object({
   source: SessionPlanSourceSchema.default("acp"),
   turnIndex: z.number().int().nonnegative(),
   updatedAt: z.number().int().positive(),
+  priorCompletedCount: z.number().int().nonnegative().optional(),
+  priorCompletedSummaries: z.array(z.string().max(256)).max(64).optional(),
 });
 export type SessionPlanSnapshot = z.infer<typeof SessionPlanSnapshotSchema>;
 
@@ -275,6 +390,108 @@ export type ObservatoryLatencyCategory = z.infer<typeof ObservatoryLatencyCatego
 
 export const ObservatoryRangeSchema = z.enum(["today", "24h", "7d", "30d", "all"]);
 export type ObservatoryRange = z.infer<typeof ObservatoryRangeSchema>;
+
+export interface ParsedSubagentCallId {
+  subagentId: string;
+  innerCallId: string;
+}
+
+const SUBAGENT_UUID_CALL_ID_RE =
+  /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i;
+const SUBAGENT_HEX32_CALL_ID_RE = /^([0-9a-f]{32}):(.+)$/i;
+const SUBAGENT_NAMED_CALL_ID_RE =
+  /^((?:subagent|agent|swarm|worker)[-_][a-zA-Z0-9_-]{3,64}):(.+)$/i;
+
+/**
+ * Parses provider-native subagent prefixed tool call IDs such as
+ * `<subagentConversationUuid>:<innerCallId>` or `subagent_<id>:<innerCallId>`.
+ * Returns `null` for ordinary parent tool call IDs.
+ */
+export function parseSubagentCallId(callId: string | null | undefined): ParsedSubagentCallId | null {
+  if (typeof callId !== "string") return null;
+  const trimmed = callId.trim();
+  if (!trimmed || !trimmed.includes(":")) return null;
+  const m =
+    SUBAGENT_UUID_CALL_ID_RE.exec(trimmed) ??
+    SUBAGENT_HEX32_CALL_ID_RE.exec(trimmed) ??
+    SUBAGENT_NAMED_CALL_ID_RE.exec(trimmed);
+  if (!m) return null;
+  const subagentId = m[1]!.trim();
+  const innerCallId = m[2]!.trim();
+  if (!subagentId || !innerCallId) return null;
+  return { subagentId, innerCallId };
+}
+
+/**
+ * Returns true ONLY for genuine cross-bot delegation tools (never for scheduling/wakeup,
+ * session status/send, or native provider subagent spawn tools).
+ */
+export function isGenuineDelegationToolName(
+  name?: string | null,
+  title?: string | null,
+): boolean {
+  const candidates = [name, title]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => v.replace(/\s+/g, " ").trim());
+  for (const c of candidates) {
+    if (
+      /(?:^|[:/__])(?:nous_bot_delegate(?:_batch)?|bot_delegate|delegate_task|delegate_to_bot|delegate)$/i.test(
+        c,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Detects provider-native subagent spawn/orchestration tools (`invoke_subagent`, `spawn_subagent`,
+ * `swarm`, Claude `Agent` / `Task`). Distinguishes them from cross-bot `nous_bot_delegate`.
+ */
+export function isNativeSubagentSpawnTool(
+  name?: string | null,
+  title?: string | null,
+  rawInput?: unknown,
+): boolean {
+  const candidates = [name, title]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => v.replace(/\s+/g, " ").trim());
+  if (candidates.length === 0) return false;
+  const inputObj =
+    rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
+      ? (rawInput as Record<string, unknown>)
+      : null;
+
+  for (const c of candidates) {
+    if (/(?:^|[:/__])(?:invoke_subagent|spawn_subagent|launch_subagent|subagent)$/i.test(c)) {
+      return true;
+    }
+    if (/(?:^|[:/__])swarm$/i.test(c)) {
+      const action = typeof inputObj?.action === "string" ? inputObj.action.trim().toLowerCase() : "";
+      if (!action || action === "add" || action === "spawn") {
+        return true;
+      }
+      return false;
+    }
+    if (/^(?:Agent|Task)$/.test(c) || /(?:^|[:/__])(?:claude_agent|agent_task)$/i.test(c)) {
+      return true;
+    }
+    if (/^(?:agent|task)$/i.test(c) && inputObj) {
+      if (
+        typeof inputObj.subagent_type === "string" ||
+        typeof inputObj.TypeName === "string" ||
+        typeof inputObj.Role === "string" ||
+        typeof inputObj.role === "string" ||
+        typeof inputObj.prompt === "string" ||
+        typeof inputObj.Prompt === "string"
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 /**
  * Pure, zero-dependency generic protocol classifier mapping raw tool identifiers or command previews
@@ -410,6 +627,11 @@ export const SessionRecordSchema = z.object({
   nativeSessionRef: z.string().nullable(),
   generation: z.number().int().positive(),
   status: SessionStatusSchema,
+  derivedState: SessionDerivedStateSchema.optional(),
+  pendingWakeupsCount: z.number().int().nonnegative().optional(),
+  nextWakeupAt: z.number().int().positive().nullable().optional(),
+  activeDelegationsCount: z.number().int().nonnegative().optional(),
+  pendingAttentionCount: z.number().int().nonnegative().optional(),
   turnCount: z.number().int().nonnegative(),
   stepCount: z.number().int().nonnegative(),
   totalInputTokens: z.number().int().nonnegative(),
@@ -425,6 +647,7 @@ export const SessionRecordSchema = z.object({
   pinned: z.boolean(),
   firstUserPreview: z.string().nullable(),
   lastMessagePreview: z.string().nullable(),
+  activeTurnStartedAt: z.number().int().positive().nullable().optional(),
   createdAt: z.number().int().positive(),
   updatedAt: z.number().int().positive(),
 });

@@ -243,15 +243,20 @@ export function tryParseJsonObject(raw: unknown): Record<string, unknown> | null
 
 export function extractDelegationLinkageFromRaw(
   raw: unknown,
-): { delegatedSessionId?: string; batchId?: string } {
+  opts?: { allowTargetSessionId?: boolean; excludeSessionId?: string },
+): { delegatedSessionId?: string; batchId?: string; explicitDelegateCategory?: boolean } {
   const rec = tryParseJsonObject(raw);
   if (!rec) return {};
+  const allowTarget = opts?.allowTargetSessionId === true;
+  const explicitDelegateCategory = rec.toolCategory === "delegate";
   let delegatedSessionId =
     typeof rec.delegatedSessionId === "string" && rec.delegatedSessionId.trim().length > 0
       ? rec.delegatedSessionId.trim()
       : typeof rec.childSessionId === "string" && rec.childSessionId.trim().length > 0
         ? rec.childSessionId.trim()
-        : typeof rec.targetSessionId === "string" && rec.targetSessionId.trim().length > 0
+        : allowTarget &&
+            typeof rec.targetSessionId === "string" &&
+            rec.targetSessionId.trim().length > 0
           ? rec.targetSessionId.trim()
           : undefined;
   if (!delegatedSessionId && Array.isArray(rec.tasks)) {
@@ -271,11 +276,15 @@ export function extractDelegationLinkageFromRaw(
       }
     }
   }
+  if (delegatedSessionId && opts?.excludeSessionId && delegatedSessionId === opts.excludeSessionId) {
+    delegatedSessionId = undefined;
+  }
   const batchId =
     typeof rec.batchId === "string" && rec.batchId.trim().length > 0 ? rec.batchId.trim() : undefined;
   return {
     ...(delegatedSessionId ? { delegatedSessionId } : {}),
     ...(batchId ? { batchId } : {}),
+    ...(explicitDelegateCategory ? { explicitDelegateCategory: true } : {}),
   };
 }
 

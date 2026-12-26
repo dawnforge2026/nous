@@ -761,9 +761,16 @@ export function useInspectorCollaboration({
 
   const childTurns = useMemo(() => buildConversationTimeline(childEvents), [childEvents]);
 
+  const externalDelegations = useMemo(
+    () => liveTrace?.externalDelegations ?? [],
+    [liveTrace?.externalDelegations],
+  );
+
   const childTabBadge: string | number | undefined =
-    liveTrace && liveTrace.summary.sessionCount > 0
-      ? `${liveTrace.summary.botCount}·${liveTrace.summary.sessionCount}`
+    liveTrace && (liveTrace.summary.sessionCount > 0 || externalDelegations.length > 0)
+      ? externalDelegations.length > 0
+        ? `${liveTrace.summary.botCount}·${liveTrace.summary.sessionCount}+${externalDelegations.length}`
+        : `${liveTrace.summary.botCount}·${liveTrace.summary.sessionCount}`
       : aggregatedChildSessions.length > 0
         ? aggregatedChildSessions.length
         : undefined;
@@ -789,6 +796,7 @@ export function useInspectorCollaboration({
     handleSelectTraceBot,
     handleSelectTraceSession,
     refreshTrace,
+    externalDelegations,
     childTurns,
     childLoading,
     refreshChildEvents,

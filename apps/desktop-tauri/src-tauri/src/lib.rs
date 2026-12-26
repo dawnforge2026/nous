@@ -45,6 +45,7 @@ pub const MAX_DROPPED_FILE_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB
 const MAX_TRACKED_DROPPED_PATHS: usize = 256;
 pub const INLINE_VISUAL_MAX_ENTRIES: usize = 128;
 pub const INLINE_VISUAL_MAX_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+pub const WEB_PREVIEW_ALLOWLIST_MAX_ORIGINS: usize = 64;
 pub const INLINE_VISUAL_CSP: &str =
     "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;";
 pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
@@ -537,11 +538,110 @@ struct PendingUpdate {
     update: tauri_plugin_updater::Update,
 }
 
+#[derive(Default)]
+struct WebPreviewAllowlistInner {
+    origins: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+/// Normalizes an external `http://` or `https://` URL into a canonical `scheme://host:port`
+/// origin key for the built-in Webpage Preview iframe allowlist.
+pub fn normalize_web_preview_origin(raw: &str) -> Option<String> {
+    if !is_allowed_external_url(raw) {
+        return None;
+    }
+    let parsed = Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some(format!("{}://{}:{}", parsed.scheme(), host, port))
+}
+
+/// Bounded LRU origin allowlist backing the Inspector "Webpage Preview" sandboxed `<iframe>`
+/// on WKWebView (macOS) and WebKitGTK (Linux), where `on_navigation` also fires for iframe
+/// subframes. Never weakens `on_new_window` popup blocking or `is_internal_app_navigation_url`.
+pub struct WebPreviewAllowlist {
+    max_entries: usize,
+    inner: Mutex<WebPreviewAllowlistInner>,
+}
+
+impl Default for WebPreviewAllowlist {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WebPreviewAllowlist {
+    pub fn new() -> Self {
+        Self::with_capacity(WEB_PREVIEW_ALLOWLIST_MAX_ORIGINS)
+    }
+
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            inner: Mutex::new(WebPreviewAllowlistInner::default()),
+        }
+    }
+
+    pub fn allow_url(&self, raw: &str) -> Result<String, String> {
+        let origin = normalize_web_preview_origin(raw).ok_or_else(|| {
+            "Refused to preview URL with disallowed scheme or internal origin (only http/https permitted)".to_string()
+        })?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "WebPreviewAllowlist lock poisoned".to_string())?;
+        if guard.origins.contains(&origin) {
+            if let Some(pos) = guard.order.iter().position(|o| o == &origin) {
+                if let Some(existing) = guard.order.remove(pos) {
+                    guard.order.push_back(existing);
+                }
+            }
+            return Ok(origin);
+        }
+        while guard.order.len() >= self.max_entries {
+            if let Some(evicted) = guard.order.pop_front() {
+                guard.origins.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        guard.origins.insert(origin.clone());
+        guard.order.push_back(origin.clone());
+        Ok(origin)
+    }
+
+    pub fn is_allowed_url(&self, url: &Url) -> bool {
+        let Some(origin) = normalize_web_preview_origin(url.as_str()) else {
+            return false;
+        };
+        self.inner
+            .lock()
+            .map(|g| g.origins.contains(&origin))
+            .unwrap_or(false)
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.origins.clear();
+            guard.order.clear();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|g| g.origins.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 pub struct DesktopState {
     profile: Mutex<String>,
     hub_url: Mutex<String>,
     dropped_files: DroppedFileAllowlist,
     inline_visuals: InlineVisualStore,
+    web_preview_allowlist: WebPreviewAllowlist,
     drag_hover_active: AtomicBool,
     is_quitting: AtomicBool,
     pending_update: Mutex<Option<PendingUpdate>>,
@@ -1516,6 +1616,18 @@ fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
     app.opener()
         .open_url(trimmed, None::<&str>)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn allow_web_preview_url(state: State<'_, DesktopState>, url: String) -> Result<bool, String> {
+    state.web_preview_allowlist.allow_url(&url)?;
+    Ok(true)
+}
+
+#[tauri::command]
+fn clear_web_preview_allowlist(state: State<'_, DesktopState>) -> Result<(), String> {
+    state.web_preview_allowlist.clear();
+    Ok(())
 }
 
 /// Validates and normalizes `save_hub_credential` inputs without touching the OS keyring.
@@ -2771,6 +2883,7 @@ pub fn run() {
             hub_url: Mutex::new(initial_hub_url),
             dropped_files: DroppedFileAllowlist::new(),
             inline_visuals: InlineVisualStore::new(),
+            web_preview_allowlist: WebPreviewAllowlist::new(),
             drag_hover_active: AtomicBool::new(false),
             is_quitting: AtomicBool::new(false),
             pending_update: Mutex::new(None),
@@ -2783,6 +2896,8 @@ pub fn run() {
             set_tray_status,
             toggle_main_window,
             open_external_url,
+            allow_web_preview_url,
+            clear_web_preview_allowlist,
             save_hub_credential,
             load_hub_credential,
             delete_hub_credential,
@@ -2887,6 +3002,14 @@ pub fn run() {
                             }
                         }
                         return false;
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    if matches!(url.scheme(), "http" | "https")
+                        && app_for_nav
+                            .try_state::<DesktopState>()
+                            .is_some_and(|s| s.web_preview_allowlist.is_allowed_url(url))
+                    {
+                        return true;
                     }
                     if is_allowed_external_url(url.as_str()) {
                         let _ = app_for_nav.opener().open_url(url.as_str(), None::<&str>);
@@ -4022,5 +4145,48 @@ mod tests {
                 ["reset", "ScreenCapture", "dev.nous.cua-helper"]
             )
         );
+    }
+
+    #[test]
+    fn web_preview_allowlist_validates_http_origins_and_enforces_lru_cap() {
+        let list = WebPreviewAllowlist::with_capacity(2);
+        assert!(list.is_empty());
+
+        // Rejects dangerous and internal schemes/hosts
+        for blocked in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<h1>hi</h1>",
+            "vbscript:msgbox(1)",
+            "nous-visual://localhost/abc",
+            "http://tauri.localhost/",
+            "http://nous-app.localhost/",
+            "http://nous-visual.localhost/abc",
+        ] {
+            assert!(
+                list.allow_url(blocked).is_err(),
+                "expected web preview allowlist to reject {}",
+                blocked
+            );
+        }
+
+        let origin1 = list.allow_url("http://localhost:5173/docs").unwrap();
+        assert_eq!(origin1, "http://localhost:5173");
+        assert!(list.is_allowed_url(&Url::parse("http://localhost:5173/other/page").unwrap()));
+        assert!(!list.is_allowed_url(&Url::parse("http://localhost:3000/").unwrap()));
+
+        let origin2 = list.allow_url("https://docs.example.com/guide").unwrap();
+        assert_eq!(origin2, "https://docs.example.com:443");
+        assert_eq!(list.len(), 2);
+
+        // Adding a third origin evicts the oldest one
+        list.allow_url("https://another.example.com/").unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(!list.is_allowed_url(&Url::parse("http://localhost:5173/docs").unwrap()));
+        assert!(list.is_allowed_url(&Url::parse("https://docs.example.com/api").unwrap()));
+        assert!(list.is_allowed_url(&Url::parse("https://another.example.com/page").unwrap()));
+
+        list.clear();
+        assert!(list.is_empty());
     }
 }
