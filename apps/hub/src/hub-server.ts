@@ -9917,8 +9917,16 @@ export class HubServer {
     ws.on("pong", () => {
       this.uiClientAlive.set(ws, true);
     });
-    ws.on("message", () => {
+    ws.on("message", (raw) => {
       this.uiClientAlive.set(ws, true);
+      try {
+        const msg = JSON.parse(raw.toString("utf-8")) as { type?: unknown };
+        if (msg.type === "ping" && ws.readyState === ws.OPEN) {
+          ws.send(JSON.stringify({ type: "pong" }));
+        }
+      } catch {
+        // Ignore malformed or non-JSON client frames on /ws/ui
+      }
     });
     ws.send(
       JSON.stringify({
@@ -9926,6 +9934,7 @@ export class HubServer {
         event: {
           type: "hello",
           connectedNodes: [...this.nodes.keys()],
+          supportsPing: true,
           timestamp: Date.now(),
         },
       }),

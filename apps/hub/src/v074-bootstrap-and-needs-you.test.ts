@@ -239,4 +239,37 @@ describe("v0.7.4 Hub /api/v1/bootstrap, gzip compression, auto-dismiss WS & job 
 
     client.close();
   });
+
+  it("replies {\"type\":\"pong\"} to client {\"type\":\"ping\"} frames on /ws/ui and advertises supportsPing in hello", async () => {
+    const { info, token } = await startTestHub();
+    const wsUrl = `${info.baseUrl.replace(/^http/, "ws")}/ws/ui?token=${encodeURIComponent(token)}`;
+    const client = new WebSocket(wsUrl);
+
+    const nextJsonMessage = () =>
+      new Promise<Record<string, unknown>>((resolveMsg, rejectMsg) => {
+        const timer = setTimeout(() => rejectMsg(new Error("Timed out waiting for /ws/ui frame")), 3000);
+        client.once("message", (raw) => {
+          clearTimeout(timer);
+          resolveMsg(JSON.parse(raw.toString("utf8")) as Record<string, unknown>);
+        });
+      });
+
+    const helloPromise = nextJsonMessage();
+    await new Promise<void>((resolveOpen, rejectOpen) => {
+      client.once("open", () => resolveOpen());
+      client.once("error", rejectOpen);
+    });
+
+    const hello = await helloPromise;
+    expect(hello.scope).toBe("system");
+    expect((hello.event as { type?: string; supportsPing?: boolean }).type).toBe("hello");
+    expect((hello.event as { type?: string; supportsPing?: boolean }).supportsPing).toBe(true);
+
+    const pongPromise = nextJsonMessage();
+    client.send(JSON.stringify({ type: "ping" }));
+    const pong = await pongPromise;
+    expect(pong).toEqual({ type: "pong" });
+
+    client.close();
+  });
 });
