@@ -32,6 +32,7 @@ import {
   DesktopCuaScrollDirectionSchema,
   DesktopCuaSnapshotParamsSchema,
   DesktopCuaWindowsParamsSchema,
+  LifecycleTargetSchema,
   NodeDoctorSyncParamsSchema,
   NodeDoctorSyncScopeSchema,
   resolveToolGroupsInput,
@@ -63,6 +64,11 @@ import {
   type SkillInstallTarget,
 } from "./skill-installer.js";
 import { CLI_SKILLS_MANUAL, CLI_VERSION } from "./skills-doc.js";
+import {
+  createHubLifecycleLauncher,
+  runLifecycleCommand,
+  runLifecycleStatusCommand,
+} from "./lifecycle.js";
 
 function defaultHubUrl(): string {
   return process.env.NOUS_HUB_URL ?? "http://127.0.0.1:8787";
@@ -179,6 +185,11 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
       : profileCfg?.hub.webDistDir
         ? resolve(profileCfg.hub.webDistDir)
         : undefined,
+    profileName: profileCfg?.profile ?? opts.profile ?? "default",
+    profileLogsDir: profileCfg?.paths.logsDir,
+    lifecycleLauncher: createHubLifecycleLauncher({
+      profilesRoot: opts.profilesRoot,
+    }),
   });
 
   const artifactBridge = hub.createChannelArtifactBridge();
@@ -527,6 +538,114 @@ export function buildCli(): Command {
         }
       }
       printOut(g.json ? artifact : artifact.content, g.json);
+    });
+
+  const lifecycleCmd = program
+    .command("lifecycle")
+    .description("Cross-platform detached self-restart & self-upgrade with anti-brick rollback and post-restart resume");
+  lifecycleCmd
+    .command("restart")
+    .description("Safely restart Nous Hub/Node services (optionally detached from current process tree)")
+    .option("--profile <name>", "Isolated profile name (defaults to NOUS_PROFILE or 'default')")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .option("--target <target>", "Target service scope: hub | node | all", "all")
+    .option("--detached", "Spawn detached maintenance runner outside current process tree", false)
+    .option("--operation-id <id>", "Optional operation ID (lcr_...) for correlation")
+    .option("--report-session <sessionId>", "Session ID to automatically resume after restart")
+    .option("--report-bot <botId>", "Origin Bot ID for post-restart report")
+    .option("--health-timeout-sec <sec>", "Health check watchdog timeout in seconds (1..600)", "30")
+    .option("--hub-health-url <url>", "Override Hub base URL polled for /api/v1/health")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean; token?: string }>();
+      const target = LifecycleTargetSchema.parse(String(opts.target).trim());
+      const healthTimeoutSec = parseBoundedIntOption(
+        opts.healthTimeoutSec,
+        "--health-timeout-sec",
+        1,
+        600,
+      );
+      const res = await runLifecycleCommand({
+        operationId: opts.operationId,
+        action: "restart",
+        profile: opts.profile,
+        profilesRoot: opts.profilesRoot,
+        target,
+        detached: Boolean(opts.detached),
+        reportSessionId: opts.reportSession,
+        reportBotId: opts.reportBot,
+        healthTimeoutSec,
+        hubHealthUrl: opts.hubHealthUrl,
+        token: g.token,
+      });
+      printOut(res, g.json);
+      if (!res.ok) process.exitCode = 1;
+    });
+  lifecycleCmd
+    .command("upgrade")
+    .description("Safely upgrade Nous from an official release (SHA-256 verified) or local build with anti-brick rollback")
+    .option("--from-release <tag>", "Official GitHub release tag (e.g. v0.8.0)")
+    .option("--from-local <dirOrRef>", "Local built runtime directory or Git ref")
+    .option("--release-base-url <url>", "Optional release download base URL override (mirror/testing)")
+    .option("--install-dir <dir>", "Override active Nous runtime installation directory")
+    .option("--profile <name>", "Isolated profile name (defaults to NOUS_PROFILE or 'default')")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .option("--target <target>", "Target service scope: hub | node | all", "all")
+    .option("--detached", "Spawn detached maintenance runner outside current process tree", false)
+    .option("--operation-id <id>", "Optional operation ID (lcr_...) for correlation")
+    .option("--report-session <sessionId>", "Session ID to automatically resume after upgrade/rollback")
+    .option("--report-bot <botId>", "Origin Bot ID for post-restart report")
+    .option("--health-timeout-sec <sec>", "Anti-brick health watchdog timeout in seconds (1..600)", "30")
+    .option("--no-rollback", "Disable automatic anti-brick rollback on health check failure")
+    .option("--hub-health-url <url>", "Override Hub base URL polled for /api/v1/health")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean; token?: string }>();
+      const target = LifecycleTargetSchema.parse(String(opts.target).trim());
+      const healthTimeoutSec = parseBoundedIntOption(
+        opts.healthTimeoutSec,
+        "--health-timeout-sec",
+        1,
+        600,
+      );
+      const res = await runLifecycleCommand({
+        operationId: opts.operationId,
+        action: "upgrade",
+        profile: opts.profile,
+        profilesRoot: opts.profilesRoot,
+        target,
+        fromRelease: opts.fromRelease,
+        fromLocal: opts.fromLocal,
+        releaseBaseUrl: opts.releaseBaseUrl,
+        installDir: opts.installDir,
+        detached: Boolean(opts.detached),
+        noRollback: opts.rollback === false,
+        reportSessionId: opts.reportSession,
+        reportBotId: opts.reportBot,
+        healthTimeoutSec,
+        hubHealthUrl: opts.hubHealthUrl,
+        token: g.token,
+      });
+      printOut(res, g.json);
+      if (!res.ok) process.exitCode = 1;
+    });
+  lifecycleCmd
+    .command("status [operationId]")
+    .description("Inspect lifecycle operation status (queries Hub API with automatic local log/SQLite fallback)")
+    .option("--profile <name>", "Isolated profile name (defaults to NOUS_PROFILE or 'default')")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .option("--local", "Read directly from local profile status JSON files and SQLite without calling Hub", false)
+    .option("--limit <n>", "Maximum operations to list", "20")
+    .action(async (operationId: string | undefined, opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const limit = parseBoundedIntOption(opts.limit, "--limit", 1, 100);
+      const res = await runLifecycleStatusCommand({
+        operationId,
+        profile: opts.profile,
+        profilesRoot: opts.profilesRoot,
+        localOnly: Boolean(opts.local),
+        limit,
+        fetchFromHub: (path) => hubApi(path),
+      });
+      printOut(res, g.json);
     });
 
   const skillsCmd = program.command("skills").description("Version-bound AI agent skill discovery & installer (agentskills.io)");

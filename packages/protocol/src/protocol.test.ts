@@ -54,8 +54,17 @@ import {
   CronJobSchema,
   DecisionAnswerInputSchema,
   DecisionRequestRecordSchema,
+  DEFAULT_MCP_TOOL_GROUPS,
+  HubHealthResponseSchema,
+  isOptInMcpToolGroup,
+  LifecycleManageToolInputSchema,
+  LifecycleRestartRequestSchema,
+  LifecycleStatusFileSchema,
+  LifecycleUpgradeRequestSchema,
   MCP_TOOL_GROUPS,
   MCP_TOOL_GROUP_PRESETS,
+  OPT_IN_MCP_TOOL_GROUPS,
+  PendingLifecycleReportRecordSchema,
   resolveToolGroupsInput,
   ScheduleWakeupInputSchema,
   DelegationWakePolicySchema,
@@ -2923,8 +2932,12 @@ describe("@nous/protocol schemas", () => {
   });
 
   it("v0.8.0 Wave 1: validates one-shot wakeups, Decision Cards, and MCP toolGroups presets", () => {
-    // 1. MCP toolGroups & presets
-    expect(MCP_TOOL_GROUPS).toHaveLength(9);
+    // 1. MCP toolGroups & presets (lifecycle is privileged opt-in, excluded from default/all preset)
+    expect(MCP_TOOL_GROUPS).toHaveLength(10);
+    expect(DEFAULT_MCP_TOOL_GROUPS).toHaveLength(9);
+    expect(OPT_IN_MCP_TOOL_GROUPS).toEqual(["lifecycle"]);
+    expect(isOptInMcpToolGroup("lifecycle")).toBe(true);
+    expect(isOptInMcpToolGroup("core")).toBe(false);
     expect(resolveToolGroupsInput(["coder"])).toEqual([
       "core",
       "decisions",
@@ -2934,8 +2947,10 @@ describe("@nous/protocol schemas", () => {
     ]);
     expect(resolveToolGroupsInput(["readonly", "git", "git"])).toEqual(["core", "git"]);
     expect(resolveToolGroupsInput(["all"])).toEqual(
-      [...MCP_TOOL_GROUPS].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+      [...DEFAULT_MCP_TOOL_GROUPS].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
     );
+    expect(resolveToolGroupsInput(["all"])).not.toContain("lifecycle");
+    expect(resolveToolGroupsInput(["all", "lifecycle"])).toContain("lifecycle");
     expect(() => resolveToolGroupsInput(["nonexistent_group"])).toThrow(/Invalid MCP tool group/i);
 
     // 2. One-shot CronJob & ScheduleWakeupInputSchema
@@ -3034,5 +3049,75 @@ describe("@nous/protocol schemas", () => {
       "ops-cua",
       "readonly",
     ]);
+  });
+
+  it("v0.8.0 Wave 2: validates self-lifecycle reports, status JSON, REST requests, and MCP tool schemas", () => {
+    const now = Date.now();
+    const report = PendingLifecycleReportRecordSchema.parse({
+      id: "lcr_test-uuid-1234",
+      action: "upgrade",
+      profile: "work",
+      sourceKind: "release",
+      fromVersion: "0.7.5",
+      targetRef: "v0.8.0",
+      originSessionId: "sess_origin_1",
+      originBotId: "bot_maint",
+      status: "pending",
+      createdAt: now,
+    });
+    expect(report.consumedAt).toBeNull();
+    expect(report.summaryMd).toBeNull();
+
+    const statusFile = LifecycleStatusFileSchema.parse({
+      operationId: "lcr_test-uuid-1234",
+      action: "upgrade",
+      profile: "work",
+      target: "all",
+      sourceKind: "release",
+      fromVersion: "0.7.5",
+      targetRef: "v0.8.0",
+      phase: "verifying",
+      runnerPid: 4242,
+      detached: true,
+      startedAt: now,
+      updatedAt: now,
+    });
+    expect(statusFile.phase).toBe("verifying");
+
+    const restartReq = LifecycleRestartRequestSchema.parse({});
+    expect(restartReq.target).toBe("all");
+    expect(restartReq.detached).toBe(true);
+    expect(restartReq.healthTimeoutSec).toBe(30);
+
+    expect(LifecycleUpgradeRequestSchema.safeParse({ fromRelease: "v0.8.0" }).success).toBe(true);
+    expect(LifecycleUpgradeRequestSchema.safeParse({ fromLocal: "/opt/nous-next" }).success).toBe(true);
+    expect(LifecycleUpgradeRequestSchema.safeParse({}).success).toBe(false);
+    expect(
+      LifecycleUpgradeRequestSchema.safeParse({
+        fromRelease: "v0.8.0",
+        fromLocal: "/opt/nous-next",
+      }).success,
+    ).toBe(false);
+
+    expect(LifecycleManageToolInputSchema.safeParse({ action: "status" }).success).toBe(true);
+    expect(LifecycleManageToolInputSchema.safeParse({ action: "restart" }).success).toBe(true);
+    expect(
+      LifecycleManageToolInputSchema.safeParse({ action: "restart", fromRelease: "v0.8.0" }).success,
+    ).toBe(false);
+    expect(
+      LifecycleManageToolInputSchema.safeParse({ action: "upgrade", fromRelease: "v0.8.0" }).success,
+    ).toBe(true);
+    expect(LifecycleManageToolInputSchema.safeParse({ action: "upgrade" }).success).toBe(false);
+
+    const health = HubHealthResponseSchema.parse({
+      ok: true,
+      version: "0.7.5",
+      pid: 1234,
+      uptimeMs: 500,
+      timestamp: now,
+      profile: "work",
+      nodes: { total: 1, online: 1, onlineIds: ["node-1"] },
+    });
+    expect(health.nodes.online).toBe(1);
   });
 });

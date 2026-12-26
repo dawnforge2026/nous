@@ -56,9 +56,23 @@ export type McpToolGroup =
   | "computer"
   | "channel"
   | "scheduling"
-  | "decisions";
+  | "decisions"
+  | "lifecycle";
 
 export const MCP_TOOL_GROUPS: readonly McpToolGroup[] = [
+  "core",
+  "delegation",
+  "workstream",
+  "git",
+  "browser",
+  "computer",
+  "channel",
+  "scheduling",
+  "decisions",
+  "lifecycle",
+];
+
+export const DEFAULT_MCP_TOOL_GROUPS: readonly McpToolGroup[] = [
   "core",
   "delegation",
   "workstream",
@@ -80,13 +94,17 @@ export const MCP_TOOL_GROUP_META: Record<McpToolGroup, { label: string; descript
   channel: { label: "Channel", description: "IM 外部通道消息外发（L2 审批）" },
   scheduling: { label: "Scheduling", description: "一次性延迟自唤醒定时器" },
   decisions: { label: "Decisions", description: "结构化人工决策卡片 (nous_ask_decision)" },
+  lifecycle: {
+    label: "Lifecycle (Opt-In)",
+    description: "特权自升级/自重启 (nous_lifecycle_manage，默认关闭，始终需 L2 审批)",
+  },
 };
 
 export const MCP_TOOL_GROUP_PRESETS: Record<
   "all" | "coordinator" | "coder" | "ops-cua" | "readonly",
   { label: string; groups: readonly McpToolGroup[] }
 > = {
-  all: { label: "全部 (All)", groups: MCP_TOOL_GROUPS },
+  all: { label: "全部 (All)", groups: DEFAULT_MCP_TOOL_GROUPS },
   coordinator: {
     label: "Coordinator",
     groups: ["core", "delegation", "workstream", "channel", "scheduling", "decisions"],

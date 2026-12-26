@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { resolveDefaultContextWindowTokens } from "./continuity.js";
 
-export const SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 14;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -397,6 +397,25 @@ CREATE TABLE IF NOT EXISTS decision_requests (
 );
 CREATE INDEX IF NOT EXISTS idx_decision_requests_status_created ON decision_requests(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_decision_requests_session_status ON decision_requests(session_id, status);
+
+-- 24. 自生命周期维护报告表（跨重启持久状态机 + 恢复会话自动回报）
+CREATE TABLE IF NOT EXISTS pending_lifecycle_reports (
+  id                TEXT PRIMARY KEY,
+  action            TEXT NOT NULL CHECK(action IN ('upgrade', 'restart')),
+  profile           TEXT NOT NULL,
+  source_kind       TEXT NOT NULL CHECK(source_kind IN ('release', 'local_dist', 'restart_only')),
+  from_version      TEXT NOT NULL,
+  target_ref        TEXT NOT NULL,
+  origin_session_id TEXT,
+  origin_bot_id     TEXT,
+  status            TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'succeeded', 'rolled_back', 'failed', 'consumed')),
+  summary_md        TEXT,
+  log_path          TEXT,
+  created_at        INTEGER NOT NULL,
+  completed_at      INTEGER,
+  consumed_at       INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_pending_lifecycle_reports_status_consumed ON pending_lifecycle_reports(status, consumed_at, created_at);
 `;
 
 export class CoreDatabase {

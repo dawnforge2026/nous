@@ -1,11 +1,11 @@
 import { serve, type ServerType } from "@hono/node-server";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { isIP, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { extname, join, normalize, posix, resolve, sep, win32 } from "node:path";
+import { basename, extname, join, normalize, posix, resolve, sep, win32 } from "node:path";
 import { promisify } from "node:util";
 import { gzip } from "node:zlib";
 import { Hono } from "hono";
@@ -102,6 +102,10 @@ import {
   DraftApprovalScopeSchema,
   HostExecParamsSchema,
   KnowledgeFileWriteInputSchema,
+  LifecycleManageToolInputSchema,
+  LifecycleRestartRequestSchema,
+  LifecycleStatusFileSchema,
+  LifecycleUpgradeRequestSchema,
   McpServerConfigSchema,
   NodeCapabilitiesUpdateParamsSchema,
   NodeDoctorSyncParamsSchema,
@@ -162,10 +166,16 @@ import {
   type DesktopCuaSnapshotResult,
   type DesktopCuaWindowsResult,
   type DraftApprovalScope,
+  type LifecycleAction,
+  type LifecycleSourceKind,
+  type LifecycleStatusFile,
+  type LifecycleTarget,
+  type LifecycleTerminalReportStatus,
   type McpServerConfig,
   type NodeCapabilities,
   type ObservatoryRange,
   type OutboundResponse,
+  type PendingLifecycleReportRecord,
   type PermissionLevel,
   type ProjectRecord,
   type ProviderCatalogEntry,
@@ -593,7 +603,51 @@ export interface HubServerOptions {
   interactiveProfileLockTtlMs?: number;
   /** Explicitly allow Desktop CUA (`computer.*`) RPCs over non-loopback cleartext `ws://` connections. Default false. */
   allowInsecureDesktopCuaTransport?: boolean;
+  /** Optional profile name for lifecycle status/reports (defaults to NOUS_PROFILE or "default"). */
+  profileName?: string;
+  /** Optional profile logs directory for reading detached runner status JSON files (`lifecycle-<id>.status.json`). */
+  profileLogsDir?: string;
+  /** Override reported Hub version (defaults to HUB_VERSION; useful for deterministic lifecycle tests). */
+  hubVersion?: string;
+  /** Grace window (ms) after Hub start before scanning & resuming `pending_lifecycle_reports`. Default 6_000ms (0 disables timer). */
+  lifecycleResumeDelayMs?: number;
+  /** Detached lifecycle runner launcher injected by CLI runtime (or mocked in tests). */
+  lifecycleLauncher?: HubLifecycleLauncher;
 }
+
+export interface HubLifecycleLaunchRequest {
+  operationId: string;
+  action: LifecycleAction;
+  profile: string;
+  target: LifecycleTarget;
+  sourceKind: LifecycleSourceKind;
+  fromVersion: string;
+  targetRef: string;
+  fromRelease?: string;
+  fromLocal?: string;
+  releaseBaseUrl?: string;
+  installDir?: string;
+  healthTimeoutSec: number;
+  noRollback: boolean;
+  detached: boolean;
+  reportSessionId?: string | null;
+  reportBotId?: string | null;
+  hubBaseUrl: string;
+}
+
+export interface HubLifecycleLaunchResult {
+  detached: boolean;
+  runnerPid?: number;
+  strategy?: string;
+  logPath?: string;
+  statusPath?: string;
+  unitName?: string;
+  taskName?: string;
+}
+
+export type HubLifecycleLauncher = (
+  req: HubLifecycleLaunchRequest,
+) => Promise<HubLifecycleLaunchResult>;
 
 export const MAX_LEASES_PER_SESSION = 5;
 export {
@@ -1496,6 +1550,16 @@ export class HubServer {
   private uiHeartbeatTimer: NodeJS.Timeout | null = null;
   private artifactPruneTimer: NodeJS.Timeout | null = null;
   private browserLeaseSweepTimer: NodeJS.Timeout | null = null;
+  private lifecycleStartupTimer: NodeJS.Timeout | null = null;
+  private lifecycleRetryTimer: NodeJS.Timeout | null = null;
+  private lifecycleRetryAttempts = 0;
+  private lifecycleReconcileInFlight = false;
+  private startedAt = Date.now();
+  private readonly profileName: string;
+  private readonly profileLogsDir?: string;
+  private readonly hubVersion: string;
+  private readonly lifecycleResumeDelayMs: number;
+  private readonly lifecycleLauncher?: HubLifecycleLauncher;
   private readonly nodes = new Map<string, ConnectedNode>();
   private readonly uiClients = new Set<WebSocket>();
   private readonly uiClientAlive = new WeakMap<WebSocket, boolean>();
@@ -1655,9 +1719,17 @@ export class HubServer {
     this.defaultUseSandbox = opts.defaultUseSandbox ?? envDefaultSandbox ?? false;
     this.hasContinuityBriefGenerator = typeof opts.generateContinuityBrief === "function";
     this.webDistDir = opts.webDistDir ? resolve(opts.webDistDir) : undefined;
+    this.profileName = opts.profileName?.trim() || process.env.NOUS_PROFILE?.trim() || "default";
+    this.profileLogsDir = opts.profileLogsDir ? resolve(opts.profileLogsDir) : undefined;
+    this.hubVersion = opts.hubVersion?.trim() || HUB_VERSION;
+    this.lifecycleResumeDelayMs =
+      opts.lifecycleResumeDelayMs !== undefined
+        ? Math.max(0, Math.trunc(opts.lifecycleResumeDelayMs))
+        : 6_000;
+    this.lifecycleLauncher = opts.lifecycleLauncher;
     this.webBundles = new WebBundleRegistry({
       webDistDir: this.webDistDir,
-      hubVersion: HUB_VERSION,
+      hubVersion: this.hubVersion,
     });
 
     const hmacSecret = opts.hmacSecret ?? randomUUID();
@@ -2483,6 +2555,16 @@ export class HubServer {
       this.browserLeaseSweepTimer.unref?.();
     }
 
+    this.startedAt = Date.now();
+    this.lifecycleRetryAttempts = 0;
+    if (this.lifecycleResumeDelayMs > 0) {
+      this.lifecycleStartupTimer = setTimeout(() => {
+        this.lifecycleStartupTimer = null;
+        void this.reconcileAndConsumePendingLifecycleReports().catch(() => undefined);
+      }, this.lifecycleResumeDelayMs);
+      this.lifecycleStartupTimer.unref?.();
+    }
+
     return {
       host: this.host,
       port: this.boundPort,
@@ -2512,6 +2594,14 @@ export class HubServer {
     if (this.browserLeaseSweepTimer) {
       clearInterval(this.browserLeaseSweepTimer);
       this.browserLeaseSweepTimer = null;
+    }
+    if (this.lifecycleStartupTimer) {
+      clearTimeout(this.lifecycleStartupTimer);
+      this.lifecycleStartupTimer = null;
+    }
+    if (this.lifecycleRetryTimer) {
+      clearTimeout(this.lifecycleRetryTimer);
+      this.lifecycleRetryTimer = null;
     }
     this.cron.stop();
     this.outbox.stop();
@@ -9430,6 +9520,570 @@ export class HubServer {
         };
       },
     );
+
+    // ---------- Privileged Opt-In Self-Lifecycle Management Tool (`lifecycle` group) ----------
+
+    this.tools.registerTool(
+      {
+        name: "nous_lifecycle_manage",
+        description:
+          "Manage Nous self-lifecycle operations (status, detached restart, or detached upgrade with anti-brick rollback and post-restart session resume). Gated behind explicit `lifecycle` toolGroup opt-in; hard-blocked for L0; restart and upgrade ALWAYS require explicit owner L2 approval.",
+        level: "L1",
+        group: "lifecycle",
+        inputSchema: {
+          type: "object",
+          properties: {
+            action: {
+              type: "string",
+              enum: ["status", "restart", "upgrade"],
+              description: "Lifecycle action: status (read-only), restart (L2), or upgrade (L2).",
+            },
+            operationId: {
+              type: "string",
+              description: "Optional operation ID (lcr_...) for action='status'.",
+            },
+            target: {
+              type: "string",
+              enum: ["hub", "node", "all"],
+              description: "Target service scope (default 'all').",
+            },
+            fromRelease: {
+              type: "string",
+              description: "Official release tag (e.g. 'v0.8.0') for action='upgrade'. Mutually exclusive with fromLocal.",
+            },
+            fromLocal: {
+              type: "string",
+              description: "Local built runtime directory or Git ref for action='upgrade'. Mutually exclusive with fromRelease.",
+            },
+            healthTimeoutSec: {
+              type: "number",
+              minimum: 1,
+              maximum: 600,
+              description: "Anti-brick health watchdog timeout in seconds (default 30).",
+            },
+            noRollback: {
+              type: "boolean",
+              description: "Disable automatic anti-brick rollback on upgrade health failure (default false).",
+            },
+          },
+          required: ["action"],
+        },
+      },
+      async (args, ctx) => {
+        const parsed = LifecycleManageToolInputSchema.safeParse(args);
+        if (!parsed.success) {
+          throw new Error(
+            `INVALID_ARGUMENT: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}`,
+          );
+        }
+        const input = parsed.data;
+        if (input.action === "status") {
+          const payload = this.buildLifecycleStatusPayload(input.operationId, 10);
+          if (input.operationId && !payload) {
+            throw new Error(`LIFECYCLE_OPERATION_NOT_FOUND: Unknown operation "${input.operationId}"`);
+          }
+          return payload;
+        }
+
+        const receipt = await this.launchLifecycleOperation({
+          action: input.action,
+          profile: this.profileName,
+          target: input.target,
+          fromRelease: input.fromRelease,
+          fromLocal: input.fromLocal,
+          healthTimeoutSec: input.healthTimeoutSec,
+          noRollback: input.noRollback,
+          detached: true,
+          reportSessionId: ctx.sessionId,
+          reportBotId: ctx.botId,
+        });
+
+        return {
+          ...receipt,
+          instruction:
+            input.action === "upgrade"
+              ? "Detached self-upgrade launched with anti-brick watchdog and rollback protection. Stop further tool calls and end your turn gracefully; Hub will automatically resume this session with the verified outcome (or rollback diagnostics) after restart."
+              : "Detached self-restart launched. Stop further tool calls and end your turn gracefully; Hub will automatically resume this session once services come back healthy.",
+        };
+      },
+      (args) => {
+        const action = typeof args.action === "string" ? args.action.trim() : "unknown";
+        const target = typeof args.target === "string" ? args.target.trim() : "all";
+        const ref =
+          typeof args.fromRelease === "string" && args.fromRelease.trim()
+            ? `release:${args.fromRelease.trim()}`
+            : typeof args.fromLocal === "string" && args.fromLocal.trim()
+              ? `local:${args.fromLocal.trim()}`
+              : "restart";
+        return {
+          summary:
+            action === "upgrade"
+              ? `Self-upgrade Nous (${ref}, target=${target}, rollback=${args.noRollback === true ? "disabled" : "enabled"})`
+              : `Self-restart Nous (target=${target})`,
+          commandPreview: `nous_lifecycle_manage(action=${action}, target=${target}, source=${ref})`,
+          matchedRule: `hub_tool:nous_lifecycle_manage:${action}`,
+          matchedSnippet: `${action}:${target}:${ref}`,
+        };
+      },
+      {
+        resolveLevel: (args) => {
+          const parsed = LifecycleManageToolInputSchema.safeParse(args);
+          if (!parsed.success) {
+            throw new Error(
+              `INVALID_ARGUMENT: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}`,
+            );
+          }
+          if (parsed.data.action === "status") {
+            return "L1";
+          }
+          const ref = parsed.data.fromRelease ?? parsed.data.fromLocal ?? "restart";
+          return {
+            level: "L2",
+            approvalScopeKey: parsed.data.action,
+            denyAllowSession: true,
+            summary:
+              parsed.data.action === "upgrade"
+                ? `Self-upgrade Nous (${ref}, target=${parsed.data.target})`
+                : `Self-restart Nous (target=${parsed.data.target})`,
+          };
+        },
+      },
+    );
+  }
+
+  // ---------- Self-Lifecycle Execution, Status & Post-Restart Resume ----------
+
+  private get localHealthBaseUrl(): string {
+    const dialHost = isWildcardBindHost(this.host) ? "127.0.0.1" : this.host;
+    return `http://${dialHost}:${this.boundPort}`;
+  }
+
+  private readLifecycleStatusFile(operationId: string): LifecycleStatusFile | null {
+    if (!this.profileLogsDir) return null;
+    const safeId = basename(operationId.trim());
+    const filePath = join(this.profileLogsDir, `lifecycle-${safeId}.status.json`);
+    if (!existsSync(filePath)) return null;
+    try {
+      const parsed = LifecycleStatusFileSchema.safeParse(JSON.parse(readFileSync(filePath, "utf-8")));
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private listLifecycleStatusFilesOnDisk(limit = 50): LifecycleStatusFile[] {
+    if (!this.profileLogsDir || !existsSync(this.profileLogsDir)) return [];
+    const out: LifecycleStatusFile[] = [];
+    for (const name of readdirSync(this.profileLogsDir)) {
+      if (!name.startsWith("lifecycle-") || !name.endsWith(".status.json")) continue;
+      try {
+        const parsed = LifecycleStatusFileSchema.safeParse(
+          JSON.parse(readFileSync(join(this.profileLogsDir, name), "utf-8")),
+        );
+        if (parsed.success) out.push(parsed.data);
+      } catch {
+        // Ignore partial/malformed files
+      }
+    }
+    out.sort((a, b) => b.startedAt - a.startedAt);
+    return out.slice(0, Math.max(1, Math.min(200, Math.trunc(limit))));
+  }
+
+  private isPidAlive(pid?: number): boolean {
+    if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private readBoundedLogExcerpt(logPath: string | null | undefined, maxBytes = 2048): string | null {
+    if (!logPath || !existsSync(logPath)) return null;
+    try {
+      const raw = readFileSync(logPath, "utf-8");
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      const tail = trimmed.length > maxBytes ? trimmed.slice(-maxBytes) : trimmed;
+      return redactSecrets(tail);
+    } catch {
+      return null;
+    }
+  }
+
+  private buildHealthSnapshot() {
+    const allNodes = this.orchestrator.listNodes();
+    const onlineNodes = allNodes.filter((n) => n.status === "online");
+    return {
+      ok: true as const,
+      version: this.hubVersion,
+      pid: process.pid,
+      uptimeMs: Math.max(0, Date.now() - this.startedAt),
+      timestamp: Date.now(),
+      profile: this.profileName,
+      nodes: {
+        total: allNodes.length,
+        online: onlineNodes.length,
+        onlineIds: onlineNodes.map((n) => n.id),
+      },
+    };
+  }
+
+  private buildLifecycleStatusPayload(operationId?: string, limit = 20) {
+    const health = this.buildHealthSnapshot();
+    if (operationId?.trim()) {
+      const id = operationId.trim();
+      const report = this.orchestrator.getPendingLifecycleReport(id);
+      const statusFile = this.readLifecycleStatusFile(id);
+      if (!report && !statusFile) return null;
+      return {
+        ok: true,
+        profile: this.profileName,
+        currentVersion: this.hubVersion,
+        nodes: health.nodes,
+        operation: report,
+        statusFile,
+      };
+    }
+
+    const reports = this.orchestrator.listPendingLifecycleReports({ limit });
+    const diskFiles = this.listLifecycleStatusFilesOnDisk(limit);
+    const diskById = new Map(diskFiles.map((f) => [f.operationId, f]));
+    const seenIds = new Set<string>();
+    const operations: Array<{
+      operationId: string;
+      report: PendingLifecycleReportRecord | null;
+      statusFile: LifecycleStatusFile | null;
+    }> = [];
+
+    for (const report of reports) {
+      seenIds.add(report.id);
+      operations.push({
+        operationId: report.id,
+        report,
+        statusFile: diskById.get(report.id) ?? this.readLifecycleStatusFile(report.id),
+      });
+    }
+    for (const statusFile of diskFiles) {
+      if (seenIds.has(statusFile.operationId)) continue;
+      operations.push({
+        operationId: statusFile.operationId,
+        report: null,
+        statusFile,
+      });
+    }
+
+    return {
+      ok: true,
+      profile: this.profileName,
+      currentVersion: this.hubVersion,
+      nodes: health.nodes,
+      operations: operations.slice(0, limit),
+    };
+  }
+
+  private async launchLifecycleOperation(params: {
+    action: LifecycleAction;
+    profile?: string;
+    target: LifecycleTarget;
+    fromRelease?: string;
+    fromLocal?: string;
+    releaseBaseUrl?: string;
+    installDir?: string;
+    healthTimeoutSec: number;
+    noRollback: boolean;
+    detached: boolean;
+    reportSessionId?: string | null;
+    reportBotId?: string | null;
+  }) {
+    if (!this.lifecycleLauncher) {
+      throw new GuardrailError(
+        "LIFECYCLE_LAUNCHER_UNAVAILABLE",
+        "Detached lifecycle runner is not configured on this Hub instance; start Hub via `nous hub start` or `nous all-in-one`.",
+      );
+    }
+
+    const operationId = `lcr_${randomUUID()}`;
+    const profile = params.profile?.trim() || this.profileName;
+    const sourceKind: LifecycleSourceKind =
+      params.action === "restart"
+        ? "restart_only"
+        : params.fromRelease
+          ? "release"
+          : "local_dist";
+    const targetRef =
+      params.action === "restart"
+        ? this.hubVersion
+        : (params.fromRelease?.trim() || params.fromLocal?.trim() || this.hubVersion);
+
+    let originBotId = params.reportBotId?.trim() || null;
+    const originSessionId = params.reportSessionId?.trim() || null;
+    if (originSessionId && !originBotId) {
+      originBotId = this.orchestrator.getSession(originSessionId)?.botId ?? null;
+    }
+
+    // Persist durable report BEFORE spawning runner so pre-upgrade SQLite `.backup()` includes it!
+    this.orchestrator.createPendingLifecycleReport({
+      id: operationId,
+      action: params.action,
+      profile,
+      sourceKind,
+      fromVersion: this.hubVersion,
+      targetRef,
+      originSessionId,
+      originBotId,
+      status: "pending",
+    });
+
+    try {
+      const launched = await this.lifecycleLauncher({
+        operationId,
+        action: params.action,
+        profile,
+        target: params.target,
+        sourceKind,
+        fromVersion: this.hubVersion,
+        targetRef,
+        ...(params.fromRelease ? { fromRelease: params.fromRelease } : {}),
+        ...(params.fromLocal ? { fromLocal: params.fromLocal } : {}),
+        ...(params.releaseBaseUrl ? { releaseBaseUrl: params.releaseBaseUrl } : {}),
+        ...(params.installDir ? { installDir: params.installDir } : {}),
+        healthTimeoutSec: params.healthTimeoutSec,
+        noRollback: params.noRollback,
+        detached: params.detached,
+        reportSessionId: originSessionId,
+        reportBotId: originBotId,
+        hubBaseUrl: this.localHealthBaseUrl,
+      });
+
+      if (launched.logPath) {
+        this.orchestrator.updatePendingLifecycleReport(operationId, {
+          logPath: launched.logPath,
+        });
+      }
+
+      return {
+        ok: true as const,
+        mode: "async_handoff" as const,
+        operationId,
+        action: params.action,
+        profile,
+        target: params.target,
+        sourceKind,
+        fromVersion: this.hubVersion,
+        targetRef,
+        status: "pending" as const,
+        detached: launched.detached,
+        ...(launched.runnerPid !== undefined ? { runnerPid: launched.runnerPid } : {}),
+        ...(launched.strategy ? { strategy: launched.strategy } : {}),
+        ...(launched.logPath ? { logPath: launched.logPath } : {}),
+        ...(launched.statusPath ? { statusPath: launched.statusPath } : {}),
+        ...(launched.unitName ? { unitName: launched.unitName } : {}),
+        ...(launched.taskName ? { taskName: launched.taskName } : {}),
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.orchestrator.updatePendingLifecycleReport(operationId, {
+        status: "failed",
+        summaryMd: `Failed to spawn detached lifecycle runner: ${redactSecrets(msg)}`,
+        completedAt: Date.now(),
+      });
+      throw err;
+    }
+  }
+
+  private resolveResumeTargetSession(originSessionId: string): SessionRecord | null {
+    const visited = new Set<string>();
+    let cursor = this.orchestrator.getSession(originSessionId);
+    while (cursor && cursor.status === "closed" && cursor.rolledOverTo && !visited.has(cursor.id)) {
+      visited.add(cursor.id);
+      cursor = this.orchestrator.getSession(cursor.rolledOverTo);
+    }
+    if (!cursor || cursor.status === "closed") return null;
+    return cursor;
+  }
+
+  private buildLifecycleResumePrompt(
+    report: PendingLifecycleReportRecord,
+    statusFile: LifecycleStatusFile | null,
+  ): string {
+    const allNodes = this.orchestrator.listNodes();
+    const onlineNodes = allNodes.filter((n) => n.status === "online");
+    const nodeSummary =
+      allNodes.length === 0
+        ? "No nodes registered yet."
+        : allNodes
+            .map(
+              (n) =>
+                `- ${n.id} (${n.platform}/${n.arch}): ${n.status}${n.agentVersion ? ` v${n.agentVersion}` : ""}`,
+            )
+            .join("\n");
+
+    const rollbackLine =
+      report.status === "rolled_back"
+        ? `ROLLED_BACK (anti-brick watchdog restored previous version ${this.hubVersion}${statusFile?.rollbackReason ? `; reason: ${redactSecrets(statusFile.rollbackReason)}` : ""})`
+        : statusFile?.rolledBack
+          ? `ROLLBACK_ATTEMPTED (verified=${String(statusFile.rollbackVerified ?? false)})`
+          : "none";
+
+    const lines: string[] = [
+      `[LIFECYCLE_REPORT operationId=${report.id} action=${report.action} status=${report.status}]`,
+      `Profile: ${report.profile}`,
+      `Version transition: ${report.fromVersion} -> ${this.hubVersion} (targetRef=${report.targetRef}, sourceKind=${report.sourceKind})`,
+      `Rollback status: ${rollbackLine}`,
+      `Online nodes (${onlineNodes.length}/${allNodes.length}):`,
+      nodeSummary,
+    ];
+
+    if (report.summaryMd?.trim()) {
+      lines.push("", "Lifecycle summary:", redactSecrets(report.summaryMd.trim()));
+    }
+
+    const logExcerpt = this.readBoundedLogExcerpt(report.logPath ?? statusFile?.logPath);
+    if (logExcerpt) {
+      lines.push("", `Log excerpt (${report.logPath ?? statusFile?.logPath}):`, "```text", logExcerpt, "```");
+    }
+
+    lines.push(
+      "",
+      "Verify the running version, node status, and lifecycle outcome above, then report the verified result to the owner.",
+    );
+    return lines.join("\n");
+  }
+
+  /**
+   * Scans unconsumed `pending_lifecycle_reports` after Hub startup (reconciling in-flight `pending`
+   * records against current running version + detached runner status JSON), atomically marks
+   * `consumed_at = now` before dispatch, and resumes `origin_session_id` with full diagnostics.
+   */
+  public async reconcileAndConsumePendingLifecycleReports(): Promise<{
+    processed: number;
+    resumedSessionIds: string[];
+    deferredIds: string[];
+  }> {
+    if (this.lifecycleReconcileInFlight) {
+      return { processed: 0, resumedSessionIds: [], deferredIds: [] };
+    }
+    this.lifecycleReconcileInFlight = true;
+    let processed = 0;
+    const resumedSessionIds: string[] = [];
+    const deferredIds: string[] = [];
+
+    try {
+      const unconsumed = this.orchestrator.listUnconsumedLifecycleReports(50);
+      for (const report of unconsumed) {
+        const statusFile = this.readLifecycleStatusFile(report.id);
+        let reconcileStatus: LifecycleTerminalReportStatus | undefined;
+        let summaryMd: string | null | undefined = report.summaryMd;
+        let logPath: string | null | undefined = report.logPath ?? statusFile?.logPath ?? null;
+        let completedAt: number | null | undefined = report.completedAt;
+
+        if (report.status === "pending") {
+          if (
+            statusFile &&
+            (statusFile.phase === "succeeded" ||
+              statusFile.phase === "rolled_back" ||
+              statusFile.phase === "failed")
+          ) {
+            reconcileStatus = statusFile.phase;
+            summaryMd = statusFile.summaryMd ?? report.summaryMd;
+            completedAt = statusFile.completedAt ?? Date.now();
+          } else if (
+            statusFile &&
+            this.isPidAlive(statusFile.runnerPid) &&
+            Date.now() - statusFile.updatedAt < 600_000
+          ) {
+            // Detached runner is still verifying health or rolling back — defer cleanly
+            deferredIds.push(report.id);
+            continue;
+          } else {
+            // Runner has exited or no live status file; reconcile against running Hub version
+            if (statusFile?.rolledBack) {
+              reconcileStatus = "rolled_back";
+              summaryMd =
+                statusFile.summaryMd ??
+                `Reconciled on Hub startup: rollback recorded (${statusFile.rollbackReason ?? "health failure"}), running ${this.hubVersion}.`;
+            } else if (report.action === "restart") {
+              reconcileStatus = "succeeded";
+              summaryMd = `Reconciled on Hub startup: restart completed, Hub healthy on ${this.hubVersion}.`;
+            } else {
+              const curNorm = this.hubVersion.replace(/^v/i, "");
+              const fromNorm = report.fromVersion.replace(/^v/i, "");
+              const targetNorm = report.targetRef.replace(/^v/i, "");
+              if (curNorm === targetNorm || curNorm !== fromNorm) {
+                reconcileStatus = "succeeded";
+                summaryMd = `Reconciled on Hub startup: version transitioned ${report.fromVersion} -> ${this.hubVersion}.`;
+              } else {
+                reconcileStatus = "failed";
+                summaryMd = `Reconciled on Hub startup: detached runner exited and Hub remains on ${this.hubVersion} (expected ${report.targetRef}).`;
+              }
+            }
+            completedAt = Date.now();
+          }
+        } else if (statusFile?.summaryMd && !summaryMd) {
+          summaryMd = statusFile.summaryMd;
+        }
+
+        // Atomic mark consumed_at = now BEFORE dispatching resume turn (exact-once guarantee!)
+        const claimed = this.orchestrator.claimLifecycleReportForConsumption(report.id, {
+          now: Date.now(),
+          ...(reconcileStatus ? { reconcileStatus } : {}),
+          summaryMd,
+          logPath,
+          completedAt,
+        });
+        if (!claimed) continue;
+        processed += 1;
+
+        if (!claimed.originSessionId) continue;
+        const targetSess = this.resolveResumeTargetSession(claimed.originSessionId);
+        if (!targetSess) continue;
+
+        const bot = this.orchestrator.getBot(targetSess.botId);
+        const cwd =
+          this.sessionLastCwd.get(targetSess.id) ??
+          (targetSess.worktreePath?.trim() || undefined) ??
+          (bot?.homeDir?.trim() || undefined) ??
+          this.defaultCwd ??
+          process.cwd();
+        const userPrompt = this.buildLifecycleResumePrompt(claimed, statusFile);
+
+        try {
+          await this.submitTurnWithBriefRefreshAsync({
+            callerId: "hub:lifecycle_resume",
+            requestId: `lifecycle_resume_${claimed.id}`,
+            sessionId: targetSess.id,
+            cwd,
+            userPrompt,
+            useSandbox: this.defaultUseSandbox,
+          });
+          resumedSessionIds.push(targetSess.id);
+        } catch (err) {
+          console.error(
+            `[nous hub] Failed to dispatch lifecycle resume turn for ${claimed.id} -> ${targetSess.id}:`,
+            err,
+          );
+        }
+      }
+
+      if (deferredIds.length > 0 && this.lifecycleRetryAttempts < 60 && this.server) {
+        this.lifecycleRetryAttempts += 1;
+        const retryDelayMs = Math.min(2_000, Math.max(100, this.lifecycleResumeDelayMs || 1_000));
+        if (this.lifecycleRetryTimer) {
+          clearTimeout(this.lifecycleRetryTimer);
+        }
+        this.lifecycleRetryTimer = setTimeout(() => {
+          this.lifecycleRetryTimer = null;
+          void this.reconcileAndConsumePendingLifecycleReports().catch(() => undefined);
+        }, retryDelayMs);
+        this.lifecycleRetryTimer.unref?.();
+      }
+    } finally {
+      this.lifecycleReconcileInFlight = false;
+    }
+
+    return { processed, resumedSessionIds, deferredIds };
   }
 
   // ---------- Parent-Child Async Wakeup & Coalescing ----------
@@ -11261,7 +11915,7 @@ export class HubServer {
       }
       if (err instanceof GuardrailError) {
         const status =
-          err.code === "NODE_OFFLINE"
+          err.code === "NODE_OFFLINE" || err.code === "LIFECYCLE_LAUNCHER_UNAVAILABLE"
             ? 503
             : err.code.endsWith("_NOT_FOUND")
               ? 404
@@ -11452,6 +12106,72 @@ export class HubServer {
     });
 
     app.get("/api/v1/auth/status", (c) => c.json({ authenticated: true }));
+
+    // Authenticated control-plane health & lifecycle telemetry endpoint
+    app.get("/api/v1/health", (c) => c.json(this.buildHealthSnapshot()));
+
+    // Native Self-Lifecycle Management REST API (owner token / cookie authenticated)
+    app.get("/api/v1/lifecycle/status", (c) => {
+      const operationId = c.req.query("operationId")?.trim() || undefined;
+      const rawLimit = Number(c.req.query("limit") ?? 20);
+      const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.trunc(rawLimit))) : 20;
+      const payload = this.buildLifecycleStatusPayload(operationId, limit);
+      if (operationId && !payload) {
+        return c.json(
+          { error: "LIFECYCLE_OPERATION_NOT_FOUND", message: `Unknown lifecycle operation: ${operationId}` },
+          404,
+        );
+      }
+      return c.json(payload);
+    });
+
+    app.get("/api/v1/lifecycle/status/:operationId", (c) => {
+      const operationId = c.req.param("operationId");
+      const payload = this.buildLifecycleStatusPayload(operationId, 1);
+      if (!payload) {
+        return c.json(
+          { error: "LIFECYCLE_OPERATION_NOT_FOUND", message: `Unknown lifecycle operation: ${operationId}` },
+          404,
+        );
+      }
+      return c.json(payload);
+    });
+
+    app.post("/api/v1/lifecycle/restart", async (c) => {
+      const raw = await c.req.json().catch(() => ({}));
+      const input = LifecycleRestartRequestSchema.parse(raw);
+      const receipt = await this.launchLifecycleOperation({
+        action: "restart",
+        profile: input.profile,
+        target: input.target,
+        healthTimeoutSec: input.healthTimeoutSec,
+        noRollback: false,
+        detached: input.detached,
+        reportSessionId: input.reportSessionId ?? null,
+        reportBotId: input.reportBotId ?? null,
+      });
+      return c.json(receipt, 202);
+    });
+
+    app.post("/api/v1/lifecycle/upgrade", async (c) => {
+      const raw = await c.req.json().catch(() => ({}));
+      const input = LifecycleUpgradeRequestSchema.parse(raw);
+      const receipt = await this.launchLifecycleOperation({
+        action: "upgrade",
+        profile: input.profile,
+        target: input.target,
+        fromRelease: input.fromRelease,
+        fromLocal: input.fromLocal,
+        releaseBaseUrl: input.releaseBaseUrl,
+        installDir: input.installDir,
+        healthTimeoutSec: input.healthTimeoutSec,
+        noRollback: input.noRollback,
+        detached: input.detached,
+        reportSessionId: input.reportSessionId ?? null,
+        reportBotId: input.reportBotId ?? null,
+      });
+      return c.json(receipt, 202);
+    });
 
     // Hot-reloadable Web bundle distribution endpoints for Tauri desktop thin shell
     app.get("/api/v1/web-bundle/manifest", (c) => {
