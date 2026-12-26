@@ -112,9 +112,12 @@ import {
 import {
   buildCoreHandoffPrompt,
   buildDeterministicContinuityBrief,
+  clipContinuityBriefText,
   redactContinuitySecrets,
   resolveContinuityBrief,
+  resolveContinuityBriefMaxChars,
   resolveDefaultContextWindowTokens,
+  stripPriorBriefMarkers,
   type ContinuityBriefContext,
   type ContinuityBriefGenerator,
   type HandoffTurnSummary,
@@ -367,9 +370,73 @@ export interface LiveStepUsage {
   updatedAt?: number;
 }
 
+export const LONG_CONTEXT_WINDOW_THRESHOLD_TOKENS = 500_000;
+export const DEFAULT_STANDARD_ROLLOVER_SOFT_WARN_STEPS = 180;
+export const DEFAULT_STANDARD_ROLLOVER_HARD_STEPS = 250;
+export const DEFAULT_LONG_CONTEXT_ROLLOVER_SOFT_WARN_STEPS = 450;
+export const DEFAULT_LONG_CONTEXT_ROLLOVER_HARD_STEPS = 600;
+
+export interface RolloverStepLimits {
+  standardSoftWarnSteps?: number;
+  standardHardRolloverSteps?: number;
+  longContextSoftWarnSteps?: number;
+  longContextHardRolloverSteps?: number;
+  longContextWindowThresholdTokens?: number;
+}
+
+function resolvePositiveInt(value: number | undefined, fallback: number): number {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 1) {
+    return Math.trunc(value);
+  }
+  return fallback;
+}
+
+/**
+ * Resolves context-window-aware step-count rollover thresholds so long-context models
+ * (>= 500k tokens, e.g. 1M Gemini windows) are not prematurely rolled over while their
+ * single-step context occupancy is still low and prompt cache hit rate is high.
+ */
+export function resolveRolloverStepThresholds(
+  effectiveWindowTokens: number,
+  overrides?: RolloverStepLimits,
+): { softWarnSteps: number; hardRolloverSteps: number } {
+  const longWindowThreshold = resolvePositiveInt(
+    overrides?.longContextWindowThresholdTokens,
+    LONG_CONTEXT_WINDOW_THRESHOLD_TOKENS,
+  );
+  if (effectiveWindowTokens >= longWindowThreshold) {
+    const hardRolloverSteps = resolvePositiveInt(
+      overrides?.longContextHardRolloverSteps,
+      DEFAULT_LONG_CONTEXT_ROLLOVER_HARD_STEPS,
+    );
+    const softWarnSteps = Math.min(
+      hardRolloverSteps,
+      resolvePositiveInt(
+        overrides?.longContextSoftWarnSteps,
+        DEFAULT_LONG_CONTEXT_ROLLOVER_SOFT_WARN_STEPS,
+      ),
+    );
+    return { softWarnSteps, hardRolloverSteps };
+  }
+  const hardRolloverSteps = resolvePositiveInt(
+    overrides?.standardHardRolloverSteps,
+    DEFAULT_STANDARD_ROLLOVER_HARD_STEPS,
+  );
+  const softWarnSteps = Math.min(
+    hardRolloverSteps,
+    resolvePositiveInt(
+      overrides?.standardSoftWarnSteps,
+      DEFAULT_STANDARD_ROLLOVER_SOFT_WARN_STEPS,
+    ),
+  );
+  return { softWarnSteps, hardRolloverSteps };
+}
+
 export interface CoreOrchestratorOptions {
   generateContinuityBrief?: ContinuityBriefGenerator;
   continuityBriefTimeoutMs?: number;
+  continuityBriefMaxChars?: number;
+  rolloverStepLimits?: RolloverStepLimits;
   redactSecrets?: (text: string) => string;
 }
 
@@ -3927,11 +3994,11 @@ export class CoreOrchestrator {
     if (sess.peakContextTokens > 0) {
       return sess.peakContextTokens;
     }
-    if (sess.lastTurnContextTokens !== null && sess.lastTurnContextTokens !== undefined) {
-      return Math.max(0, sess.lastTurnContextTokens);
+    if (typeof sess.lastTurnContextTokens === "number" && sess.lastTurnContextTokens > 0) {
+      return sess.lastTurnContextTokens;
     }
     // Pre-v8 compatibility: inspect latest non-superseded usage event so pre-v8 sessions never divide
-    // cumulative multi-tool gross input (including prompt cache) by context_window_tokens.
+    // cumulative multi-tool gross input (including prompt cache reads across steps) by effectiveWindow.
     const latestUsage = this.coreDb.db
       .prepare(
         `SELECT payload_json FROM session_events
@@ -3943,12 +4010,24 @@ export class CoreOrchestrator {
       try {
         const p = JSON.parse(latestUsage.payload_json) as {
           peakContextTokens?: unknown;
+          currentContextTokens?: unknown;
           inputTokens?: unknown;
           cachedTokens?: unknown;
           outputTokens?: unknown;
         };
-        if (typeof p.peakContextTokens === "number" && Number.isFinite(p.peakContextTokens)) {
-          return Math.max(0, Math.trunc(p.peakContextTokens));
+        if (
+          typeof p.peakContextTokens === "number" &&
+          Number.isFinite(p.peakContextTokens) &&
+          p.peakContextTokens > 0
+        ) {
+          return Math.trunc(p.peakContextTokens);
+        }
+        if (
+          typeof p.currentContextTokens === "number" &&
+          Number.isFinite(p.currentContextTokens) &&
+          p.currentContextTokens > 0
+        ) {
+          return Math.trunc(p.currentContextTokens);
         }
         const rawInput = typeof p.inputTokens === "number" && Number.isFinite(p.inputTokens) ? p.inputTokens : 0;
         const cached = typeof p.cachedTokens === "number" && Number.isFinite(p.cachedTokens) ? p.cachedTokens : 0;
@@ -3959,6 +4038,9 @@ export class CoreOrchestrator {
         // Fall through to legacy column if malformed
       }
     }
+    if (sess.lastTurnContextTokens !== null && sess.lastTurnContextTokens !== undefined) {
+      return Math.max(0, sess.lastTurnContextTokens);
+    }
     return Math.max(0, sess.lastTurnInputTokens);
   }
 
@@ -3967,14 +4049,22 @@ export class CoreOrchestrator {
     return resolveDefaultContextWindowTokens(sess.provider, sess.model);
   }
 
+  private resolveEffectiveContinuityBriefMaxChars(override?: number): number {
+    return resolveContinuityBriefMaxChars(override ?? this.options.continuityBriefMaxChars);
+  }
+
   public assessRollover(sessionId: string): RolloverAssessment {
     const sess = this.getSession(sessionId);
     if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${sessionId}`);
     const contextTokens = this.resolveRolloverContextTokens(sess);
     const effectiveWindow = this.resolveEffectiveContextWindowTokens(sess);
     const windowRatio = effectiveWindow > 0 ? contextTokens / effectiveWindow : 0;
+    const { softWarnSteps, hardRolloverSteps } = resolveRolloverStepThresholds(
+      effectiveWindow,
+      this.options.rolloverStepLimits,
+    );
 
-    if (windowRatio >= 0.8 || sess.stepCount >= 250) {
+    if (windowRatio >= 0.8 || sess.stepCount >= hardRolloverSteps) {
       return {
         level: "hard_rollover",
         windowRatio,
@@ -3982,10 +4072,10 @@ export class CoreOrchestrator {
         reason:
           windowRatio >= 0.8
             ? `Context window ratio ${(windowRatio * 100).toFixed(1)}% >= 80%`
-            : `Step count ${sess.stepCount} >= 250`,
+            : `Step count ${sess.stepCount} >= ${hardRolloverSteps}`,
       };
     }
-    if (windowRatio >= 0.65 || sess.stepCount >= 180) {
+    if (windowRatio >= 0.65 || sess.stepCount >= softWarnSteps) {
       return {
         level: "soft_warn",
         windowRatio,
@@ -3993,7 +4083,7 @@ export class CoreOrchestrator {
         reason:
           windowRatio >= 0.65
             ? `Context window ratio ${(windowRatio * 100).toFixed(1)}% >= 65%`
-            : `Step count ${sess.stepCount} >= 180`,
+            : `Step count ${sess.stepCount} >= ${softWarnSteps}`,
       };
     }
     return { level: "ok", windowRatio, stepCount: sess.stepCount };
@@ -4014,7 +4104,7 @@ export class CoreOrchestrator {
       workstreamBriefMd: workstream?.briefMd ?? null,
       latestPlan: sess.latestPlan,
       events: recentEvents,
-      maxChars: opts?.maxChars ?? 1500,
+      maxChars: this.resolveEffectiveContinuityBriefMaxChars(opts?.maxChars),
     };
   }
 
@@ -4079,15 +4169,23 @@ export class CoreOrchestrator {
       }
     }
 
+    const briefMaxChars = this.resolveEffectiveContinuityBriefMaxChars();
     const cleanPrecomputed =
       typeof precomputedBrief === "string" && precomputedBrief.trim().length > 0
-        ? this.redactContinuityText(precomputedBrief.trim()).slice(0, 1500)
+        ? (() => {
+            const normalized = stripPriorBriefMarkers(
+              this.redactContinuityText(precomputedBrief.trim()),
+            );
+            return normalized.length > 0
+              ? clipContinuityBriefText(normalized, briefMaxChars)
+              : undefined;
+          })()
         : undefined;
     const brief =
       cleanPrecomputed ??
       this.redactContinuityText(
         buildDeterministicContinuityBrief(
-          this.buildContinuityBriefContext(initialSess, { reason, maxChars: 1500 }),
+          this.buildContinuityBriefContext(initialSess, { reason, maxChars: briefMaxChars }),
           { redact: this.options.redactSecrets },
         ),
       );
@@ -4886,8 +4984,8 @@ export class CoreOrchestrator {
               : undefined;
           // Single-call context occupancy for rollover assessment (never divide cumulative cached gross input by window)
           const contextOccupancyTokens =
-            typeof ev.peakContextTokens === "number" && Number.isFinite(ev.peakContextTokens)
-              ? Math.max(0, Math.trunc(ev.peakContextTokens))
+            typeof ev.peakContextTokens === "number" && Number.isFinite(ev.peakContextTokens) && ev.peakContextTokens > 0
+              ? Math.trunc(ev.peakContextTokens)
               : livePeak !== undefined
                 ? livePeak
                 : Math.max(0, effectiveInputTokens - ev.cachedTokens) + ev.outputTokens;
@@ -5526,8 +5624,12 @@ export class CoreOrchestrator {
               : 0;
           const effectiveInput = cached > rawInput ? rawInput + cached : rawInput;
           restoredInputTokens = effectiveInput;
-          if (typeof p.peakContextTokens === "number" && Number.isFinite(p.peakContextTokens)) {
-            restoredContextTokens = Math.max(0, Math.trunc(p.peakContextTokens));
+          if (
+            typeof p.peakContextTokens === "number" &&
+            Number.isFinite(p.peakContextTokens) &&
+            p.peakContextTokens > 0
+          ) {
+            restoredContextTokens = Math.trunc(p.peakContextTokens);
           } else {
             restoredContextTokens = Math.max(0, Math.trunc(Math.max(0, effectiveInput - cached) + output));
           }

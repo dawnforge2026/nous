@@ -34,6 +34,23 @@ export interface ContinuityBriefContext {
 export type ContinuityBriefGenerator = (ctx: ContinuityBriefContext) => Promise<string | null>;
 
 export const DEFAULT_CONTINUITY_BRIEF_TIMEOUT_MS = 8_000;
+export const DEFAULT_CONTINUITY_BRIEF_MAX_CHARS = 4_500;
+export const MIN_CONTINUITY_BRIEF_MAX_CHARS = 500;
+export const MAX_CONTINUITY_BRIEF_MAX_CHARS = 12_000;
+
+/**
+ * Resolves and clamps the Continuity Brief character budget to a sensible range
+ * (`[500, 12000]`, default `4500`).
+ */
+export function resolveContinuityBriefMaxChars(maxChars?: number): number {
+  if (typeof maxChars !== "number" || !Number.isFinite(maxChars)) {
+    return DEFAULT_CONTINUITY_BRIEF_MAX_CHARS;
+  }
+  return Math.min(
+    MAX_CONTINUITY_BRIEF_MAX_CHARS,
+    Math.max(MIN_CONTINUITY_BRIEF_MAX_CHARS, Math.trunc(maxChars)),
+  );
+}
 
 export interface ContinuityBriefBuildOptions {
   redact?: (text: string) => string;
@@ -185,11 +202,21 @@ function clipClean(text: string, maxLen: number): string {
   const budget = maxLen - 1; // reserve 1 char for '…'
   const candidate = clean.slice(0, budget);
 
-  // Prefer breaking on newline or sentence boundary in the trailing 30% of the window
+  // Prefer breaking on newline, sentence punctuation, or whitespace in the trailing 35% of the window
   const minBreak = Math.floor(budget * 0.65);
   const lastNewline = candidate.lastIndexOf("\n");
   if (lastNewline >= minBreak) {
     return `${candidate.slice(0, lastNewline).trimEnd()}…`;
+  }
+  const lastSentence = Math.max(
+    candidate.lastIndexOf("。"),
+    candidate.lastIndexOf("！"),
+    candidate.lastIndexOf("？"),
+    candidate.lastIndexOf("；"),
+    candidate.lastIndexOf(". "),
+  );
+  if (lastSentence >= minBreak) {
+    return `${candidate.slice(0, lastSentence + 1).trimEnd()}…`;
   }
   const lastSpace = candidate.lastIndexOf(" ");
   if (lastSpace >= minBreak) {
@@ -198,11 +225,132 @@ function clipClean(text: string, maxLen: number): string {
   return `${candidate.trimEnd()}…`;
 }
 
+/**
+ * Clips a Continuity Brief string gracefully to `maxChars` near line/sentence/word boundaries.
+ */
+export function clipContinuityBriefText(text: string, maxChars: number): string {
+  return clipClean(text, maxChars);
+}
+
+/**
+ * Preserves both the structured opening (~60%) and final concluding summary (~40%) of a long
+ * assistant reply instead of blindly truncating the tail.
+ */
+function clipHeadTail(text: string, maxLen: number): string {
+  const clean = text.trim();
+  if (maxLen <= 0) return "";
+  if (clean.length <= maxLen) return clean;
+  if (maxLen < 240) return clipClean(clean, maxLen);
+
+  const separator = "\n… [truncated] …\n";
+  const contentBudget = maxLen - separator.length;
+  const headBudget = Math.floor(contentBudget * 0.6);
+  const tailBudget = contentBudget - headBudget;
+
+  const headRaw = clean.slice(0, headBudget);
+  const headMinBreak = Math.floor(headBudget * 0.65);
+  let headCut = headBudget;
+  const headNl = headRaw.lastIndexOf("\n");
+  if (headNl >= headMinBreak) {
+    headCut = headNl;
+  } else {
+    const headSent = Math.max(
+      headRaw.lastIndexOf("。"),
+      headRaw.lastIndexOf("！"),
+      headRaw.lastIndexOf("？"),
+      headRaw.lastIndexOf("；"),
+      headRaw.lastIndexOf(". "),
+    );
+    if (headSent >= headMinBreak) {
+      headCut = headSent + 1;
+    } else {
+      const headSpace = headRaw.lastIndexOf(" ");
+      if (headSpace >= headMinBreak) {
+        headCut = headSpace;
+      }
+    }
+  }
+  const head = headRaw.slice(0, headCut).trimEnd();
+
+  const tailRaw = clean.slice(clean.length - tailBudget);
+  const tailMaxShift = Math.floor(tailBudget * 0.35);
+  let tailStart = 0;
+  const tailNl = tailRaw.indexOf("\n");
+  if (tailNl >= 0 && tailNl <= tailMaxShift) {
+    tailStart = tailNl + 1;
+  } else {
+    const tailSpace = tailRaw.indexOf(" ");
+    if (tailSpace >= 0 && tailSpace <= tailMaxShift) {
+      tailStart = tailSpace + 1;
+    }
+  }
+  const tail = tailRaw.slice(tailStart).trimStart();
+
+  if (!head || !tail) {
+    return clipClean(clean, maxLen);
+  }
+  const combined = `${head}${separator}${tail}`;
+  return combined.length <= maxLen ? combined : clipClean(combined, maxLen);
+}
+
 const FILE_PATH_REGEX =
   /(?:^|[\s(`"'[({,:])((?:\/[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+)|(?:[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+\.[a-zA-Z0-9]{1,10}))(?=$|[\s)`"'\]},:;?#])/g;
 
 const IDENTIFIER_REGEX =
-  /\b(?:PR\s*#\d+|#\d{1,7}|[A-Z]{2,10}-\d{1,7}|v\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?)\b/g;
+  /\b(?:PR\s*#\d+|#\d{1,7}|[A-Z]{2,10}-\d{1,7}|v\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?|[cC]ommit\s+[0-9a-f]{7,12})\b/g;
+
+const CANONICAL_SECTION_HEADINGS = [
+  "当前目标",
+  "已完成改动与产物",
+  "阻塞与未决风险",
+  "下一步动作",
+] as const;
+
+const PRIOR_BRIEF_LABEL_PATTERN =
+  "(?:\\*\\*prior\\s+brief\\s*[:：]\\s*\\*\\*|\\*\\*prior\\s+brief\\*\\*\\s*[:：]|\\*prior\\s+brief\\s*[:：]\\s*\\*|\\*prior\\s+brief\\*\\s*[:：]|prior\\s+brief\\s*[:：])";
+const STANDALONE_PRIOR_BRIEF_LINE_RE = new RegExp(
+  `^\\s*(?:[-*+]\\s+|#+\\s+)?${PRIOR_BRIEF_LABEL_PATTERN}\\s*$`,
+  "i",
+);
+const LEADING_PRIOR_BRIEF_PREFIX_RE = new RegExp(
+  `^(\\s*(?:[-*+]\\s+)?)${PRIOR_BRIEF_LABEL_PATTERN}\\s*`,
+  "i",
+);
+const NESTED_PRIOR_BRIEF_PREFIX_RE = new RegExp(
+  `^(\\s*[-*+]\\s*(?:承接目标|承接进展)\\s*[:：]\\s*)${PRIOR_BRIEF_LABEL_PATTERN}\\s*`,
+  "i",
+);
+
+/**
+ * Normalizes & deduplicates legacy or recursively chained `Prior Brief:` markers
+ * so multi-generation rollovers never accumulate nested `Prior Brief:\nPrior Brief:\n...` lines.
+ */
+export function stripPriorBriefMarkers(text: string): string {
+  if (!text) return "";
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const cleanedLines: string[] = [];
+  for (const rawLine of lines) {
+    let line = rawLine;
+    let prev = "";
+    while (prev !== line) {
+      prev = line;
+      if (STANDALONE_PRIOR_BRIEF_LINE_RE.test(line)) {
+        line = "";
+        break;
+      }
+      line = line.replace(LEADING_PRIOR_BRIEF_PREFIX_RE, "$1");
+      line = line.replace(NESTED_PRIOR_BRIEF_PREFIX_RE, "$1");
+      if (/^\s*[-*+]\s*(?:承接目标|承接进展)\s*[:：]\s*$/i.test(line)) {
+        line = "";
+        break;
+      }
+    }
+    if (line.trim().length > 0) {
+      cleanedLines.push(line);
+    }
+  }
+  return cleanedLines.join("\n").trim();
+}
 
 function extractFilePathsFromText(text: string, into: Set<string>): void {
   if (!text) return;
@@ -251,24 +399,120 @@ function extractPathsFromToolInput(input: unknown, into: Set<string>): void {
 
 function extractSectionFromBrief(brief: string, heading: string): string {
   const escaped = heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const re = new RegExp(`^##\\s*${escaped}\\s*\\n([\\s\\S]*?)(?=^##\\s|$)`, "m");
+  const allHeadings = CANONICAL_SECTION_HEADINGS.map((h) =>
+    h.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+  ).join("|");
+  // Use `(?![\\s\\S])` for true end-of-string because the `/m` flag makes `$` match every line ending.
+  const re = new RegExp(
+    `^##\\s*${escaped}\\s*\\n([\\s\\S]*?)(?=^##\\s*(?:${allHeadings})\\s*$|(?![\\s\\S]))`,
+    "m",
+  );
   const match = re.exec(brief);
   return match?.[1]?.trim() ?? "";
 }
 
+function unwrapPriorGoalLine(rawLine: string): {
+  kind: "workstream" | "title" | "carried" | "latest" | "initial" | "other";
+  text: string;
+} {
+  let line = stripPriorBriefMarkers(rawLine).trim();
+  let prev = "";
+  let wasCarried = false;
+  while (prev !== line) {
+    prev = line;
+    line = line.replace(/^[-*+]\s+/, "").trim();
+    if (/^承接目标\s*[:：]\s*/.test(line)) {
+      wasCarried = true;
+      line = line.replace(/^承接目标\s*[:：]\s*/, "").trim();
+    }
+  }
+  if (/^Workstream(?:「[^」]*」)?\s*(?:[:：]|$)/.test(line)) {
+    return { kind: "workstream", text: line };
+  }
+  if (/^会话主题\s*[:：]/.test(line)) {
+    return { kind: "title", text: line };
+  }
+  if (/^最新需求\s*\(T\d+\)\s*[:：]\s*/.test(line)) {
+    return { kind: "latest", text: line.replace(/^最新需求\s*\(T\d+\)\s*[:：]\s*/, "").trim() };
+  }
+  if (/^初始目标\s*\(T\d+\)\s*[:：]\s*/.test(line)) {
+    return { kind: "initial", text: line.replace(/^初始目标\s*\(T\d+\)\s*[:：]\s*/, "").trim() };
+  }
+  return { kind: wasCarried ? "carried" : "other", text: line };
+}
+
+function extractCarriedGoalFromBrief(normalizedBrief: string): string {
+  if (!normalizedBrief) return "";
+  const priorGoalSection = extractSectionFromBrief(normalizedBrief, "当前目标");
+  if (priorGoalSection) {
+    const parsed = priorGoalSection
+      .split("\n")
+      .map((l) => unwrapPriorGoalLine(l))
+      .filter(
+        (item) =>
+          item.text.length > 0 &&
+          item.kind !== "workstream" &&
+          item.kind !== "title" &&
+          item.text !== "延续上一代会话上下文，继续当前任务。",
+      );
+    const preferred =
+      parsed.find((item) => item.kind === "initial") ??
+      parsed.find((item) => item.kind === "carried") ??
+      parsed.find((item) => item.kind === "latest") ??
+      parsed[0];
+    return preferred?.text ?? "";
+  }
+
+  // Unstructured / legacy brief fallback: strip legacy section labels and pick first meaningful line
+  const firstMeaningful = normalizedBrief
+    .split("\n")
+    .map((l) => l.replace(/^[-*+]\s+/, "").trim())
+    .find(
+      (l) =>
+        l.length > 0 &&
+        !/^##\s/.test(l) &&
+        !/^(?:Recent Progress|Recent Tools)\s*[:：]?\s*$/i.test(l),
+    );
+  return firstMeaningful ?? "";
+}
+
+function extractPriorProgressLines(normalizedBrief: string): string[] {
+  if (!normalizedBrief) return [];
+  const section = extractSectionFromBrief(normalizedBrief, "已完成改动与产物");
+  const rawLines = section
+    ? section.split("\n")
+    : (() => {
+        const legacyMatch = /(?:^|\n)Recent Progress\s*[:：]\s*\n([\s\S]*?)(?=\nRecent Tools\s*[:：]|$)/i.exec(
+          normalizedBrief,
+        );
+        return legacyMatch?.[1] ? legacyMatch[1].split("\n") : [];
+      })();
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of rawLines) {
+    const cleaned = stripPriorBriefMarkers(raw).trim();
+    if (!cleaned || cleaned === "- 尚无已落盘的代码改动或阶段结论。") continue;
+    const formatted = /^[-*+]\s/.test(cleaned) ? cleaned : `- ${cleaned}`;
+    if (seen.has(formatted)) continue;
+    seen.add(formatted);
+    out.push(formatted);
+  }
+  return out;
+}
+
 /**
- * Deterministically builds a structured, high-signal Continuity Brief (<= 1,500 chars by default)
+ * Deterministically builds a structured, high-signal Continuity Brief (<= 4,500 chars by default)
  * with 4 explicit sections (`## 当前目标`, `## 已完成改动与产物`, `## 阻塞与未决风险`, `## 下一步动作`).
- * Preserves full file paths, issue/PR identifiers, error traces, unfinished `latestPlan` steps,
- * and — when bound to a Workstream — incorporates Workstream `briefMd` and the last 2 full turn
- * conclusions without destructive mid-sentence truncation.
+ * Preserves full file paths, commit/issue/PR identifiers, error traces, unfinished `latestPlan` steps,
+ * deduplicates chained `Prior Brief:` markers, and — when bound to a Workstream — incorporates
+ * Workstream `briefMd` and recent full turn conclusions with structured head + tail preservation.
  */
 export function buildDeterministicContinuityBrief(
   params: ContinuityBriefContext,
   opts?: ContinuityBriefBuildOptions,
 ): string {
-  const maxChars = Math.max(200, params.maxChars ?? 1500);
-  const events = params.events.slice(-60);
+  const maxChars = resolveContinuityBriefMaxChars(params.maxChars);
+  const events = params.events.slice(-100);
   const redact = (value: string): string => {
     let out = redactContinuitySecrets(value);
     if (opts?.redact) {
@@ -320,13 +564,13 @@ export function buildDeterministicContinuityBrief(
           .filter((l) => l.trim().length > 0)
           .slice(0, 3)
           .join(" | ");
-        blockers.push(`T${evt.turnIndex} ToolError: ${clipClean(firstErrLines || "tool execution failed", 220)}`);
+        blockers.push(`T${evt.turnIndex} ToolError: ${clipClean(firstErrLines || "tool execution failed", 260)}`);
       }
     } else if (evt.kind === "error") {
       const code = typeof p.code === "string" ? redact(p.code) : "ERROR";
       const message = typeof p.message === "string" ? normalizeWhitespace(redact(p.message)) : "unknown error";
       extractFilePathsFromText(message, filePaths);
-      blockers.push(`T${evt.turnIndex} [${code}]: ${clipClean(message, 220)}`);
+      blockers.push(`T${evt.turnIndex} [${code}]: ${clipClean(message, 260)}`);
     } else if (evt.kind === "approval_res" && p.decision === "reject") {
       const reason = typeof p.reason === "string" && p.reason.trim() ? `: ${redact(p.reason.trim())}` : "";
       blockers.push(`T${evt.turnIndex} L2 approval rejected${reason}`);
@@ -340,7 +584,9 @@ export function buildDeterministicContinuityBrief(
   const safeWorkstreamTitle = params.workstreamTitle?.trim() ? redact(params.workstreamTitle.trim()) : "";
   const safeWorkstreamBriefMd = params.workstreamBriefMd?.trim() ? redact(params.workstreamBriefMd) : "";
   const safeTitle = params.title?.trim() ? redact(params.title.trim()) : "";
-  const safeExistingBrief = params.existingBrief?.trim() ? redact(params.existingBrief) : "";
+  const safeExistingBrief = params.existingBrief?.trim()
+    ? stripPriorBriefMarkers(redact(params.existingBrief))
+    : "";
   const safeRolloverReason = params.rolloverReason?.trim() ? redact(params.rolloverReason.trim()) : "";
 
   if (safeWorkstreamBriefMd) {
@@ -349,6 +595,10 @@ export function buildDeterministicContinuityBrief(
   }
   if (safeTitle) {
     extractIdentifiersFromText(safeTitle, identifiers);
+  }
+  if (safeExistingBrief) {
+    extractFilePathsFromText(safeExistingBrief, filePaths);
+    extractIdentifiersFromText(safeExistingBrief, identifiers);
   }
 
   // --- Section 1: ## 当前目标 ---
@@ -368,12 +618,51 @@ export function buildDeterministicContinuityBrief(
   const firstUser = userMessages[0];
   if (latestUser) {
     goalLines.push(`- 最新需求 (T${latestUser.turnIndex}): ${latestUser.text}`);
+    if (firstUser && firstUser.turnIndex !== latestUser.turnIndex && !safeWorkstreamBriefMd) {
+      goalLines.push(`- 初始目标 (T${firstUser.turnIndex}): ${clipClean(firstUser.text, 220)}`);
+    } else if (safeExistingBrief && !safeWorkstreamBriefMd) {
+      const carriedGoal = extractCarriedGoalFromBrief(safeExistingBrief);
+      if (
+        carriedGoal &&
+        carriedGoal !== latestUser.text &&
+        carriedGoal !== safeTitle &&
+        !latestUser.text.includes(carriedGoal)
+      ) {
+        goalLines.push(`- 承接目标: ${clipClean(carriedGoal, 240)}`);
+      }
+    }
   } else if (safeExistingBrief) {
-    const priorGoal = extractSectionFromBrief(safeExistingBrief, "当前目标");
-    goalLines.push(`- 承接目标: ${priorGoal || normalizeWhitespace(safeExistingBrief)}`);
-  }
-  if (firstUser && latestUser && firstUser.turnIndex !== latestUser.turnIndex && !safeWorkstreamBriefMd) {
-    goalLines.push(`- 初始目标 (T${firstUser.turnIndex}): ${clipClean(firstUser.text, 160)}`);
+    const priorGoalSection = extractSectionFromBrief(safeExistingBrief, "当前目标");
+    let addedPriorGoal = false;
+    if (priorGoalSection) {
+      const seenGoals = new Set<string>();
+      for (const rawLine of priorGoalSection.split("\n")) {
+        const parsed = unwrapPriorGoalLine(rawLine);
+        if (!parsed.text || parsed.text === "延续上一代会话上下文，继续当前任务。") continue;
+        if (parsed.kind === "workstream" && (safeWorkstreamTitle || safeWorkstreamBriefMd)) continue;
+        if (parsed.kind === "title" && safeTitle) continue;
+        if (seenGoals.has(parsed.text)) continue;
+        seenGoals.add(parsed.text);
+        if (parsed.kind === "workstream" || parsed.kind === "title") {
+          goalLines.push(`- ${parsed.text}`);
+        } else {
+          goalLines.push(
+            !addedPriorGoal
+              ? `- 承接目标: ${clipClean(parsed.text, 360)}`
+              : `- ${clipClean(parsed.text, 260)}`,
+          );
+          addedPriorGoal = true;
+        }
+        if (seenGoals.size >= 3) break;
+      }
+    }
+    if (!addedPriorGoal && !safeWorkstreamBriefMd) {
+      const carriedFallback = extractCarriedGoalFromBrief(safeExistingBrief);
+      const fallbackText = carriedFallback || normalizeWhitespace(safeExistingBrief);
+      if (fallbackText && fallbackText !== safeTitle) {
+        goalLines.push(`- 承接目标: ${clipClean(fallbackText, 400)}`);
+      }
+    }
   }
   if (goalLines.length === 0) {
     goalLines.push("- 延续上一代会话上下文，继续当前任务。");
@@ -385,21 +674,28 @@ export function buildDeterministicContinuityBrief(
   for (const item of lastTwoConclusions) {
     progressLines.push(`- T${item.turnIndex} 结论: ${item.text}`);
   }
+  if (assistantConclusions.length === 0 && safeExistingBrief) {
+    const priorProgressLines = extractPriorProgressLines(safeExistingBrief).filter(
+      (line) =>
+        !line.startsWith("- 关键文件:") &&
+        !line.startsWith("- 关联标识:") &&
+        !line.startsWith("- Checkpoints:"),
+    );
+    if (priorProgressLines.length > 0) {
+      progressLines.push(...priorProgressLines.slice(0, 3));
+    }
+  }
   if (filePaths.size > 0) {
-    progressLines.push(`- 关键文件: ${[...filePaths].slice(0, 10).map((p) => redact(p)).join(", ")}`);
+    progressLines.push(`- 关键文件: ${[...filePaths].slice(0, 12).map((p) => redact(p)).join(", ")}`);
   }
   if (identifiers.size > 0) {
-    progressLines.push(`- 关联标识: ${[...identifiers].slice(0, 10).join(", ")}`);
+    progressLines.push(`- 关联标识: ${[...identifiers].slice(0, 12).join(", ")}`);
   }
   if (checkpoints.length > 0) {
     progressLines.push(`- Checkpoints: ${checkpoints.slice(-4).join(", ")}`);
   }
   if (progressLines.length === 0 && toolNames.size > 0) {
-    progressLines.push(`- 已执行工具: ${[...toolNames].slice(0, 8).join(", ")}`);
-  }
-  if (progressLines.length === 0 && safeExistingBrief) {
-    const priorProgress = extractSectionFromBrief(safeExistingBrief, "已完成改动与产物");
-    if (priorProgress) progressLines.push(priorProgress);
+    progressLines.push(`- 已执行工具: ${[...toolNames].slice(0, 10).join(", ")}`);
   }
   if (progressLines.length === 0) {
     progressLines.push("- 尚无已落盘的代码改动或阶段结论。");
@@ -437,10 +733,10 @@ export function buildDeterministicContinuityBrief(
   }
 
   const rawSections: Array<{ heading: string; body: string; minWeight: number }> = [
-    { heading: "## 当前目标", body: goalLines.join("\n"), minWeight: 0.24 },
-    { heading: "## 已完成改动与产物", body: progressLines.join("\n"), minWeight: 0.42 },
-    { heading: "## 阻塞与未决风险", body: blockerLines.join("\n"), minWeight: 0.16 },
-    { heading: "## 下一步动作", body: nextLines.join("\n"), minWeight: 0.18 },
+    { heading: "## 当前目标", body: goalLines.join("\n"), minWeight: 0.20 },
+    { heading: "## 已完成改动与产物", body: progressLines.join("\n"), minWeight: 0.50 },
+    { heading: "## 阻塞与未决风险", body: blockerLines.join("\n"), minWeight: 0.14 },
+    { heading: "## 下一步动作", body: nextLines.join("\n"), minWeight: 0.16 },
   ];
 
   const renderAll = (bodies: string[]): string =>
@@ -458,7 +754,7 @@ export function buildDeterministicContinuityBrief(
     rawSections.reduce((sum, s) => sum + s.heading.length + 1, 0) + (rawSections.length - 1) * 2;
   const availableBodyBudget = Math.max(40, maxChars - headingsOverhead);
 
-  // Give shorter sections what they actually need first, then distribute remaining budget proportionally
+  // Give shorter sections what they actually need first, then distribute remaining budget by weight
   const allocations = rawSections.map((s) => Math.floor(availableBodyBudget * s.minWeight));
   let spare = availableBodyBudget - allocations.reduce((a, b) => a + b, 0);
 
@@ -474,15 +770,20 @@ export function buildDeterministicContinuityBrief(
     }
   }
 
-  // Distribute spare budget to sections that exceeded their initial allocation
+  // Distribute spare budget proportionally by section weight so `## 已完成改动与产物` gets priority
   let safety = 0;
-  while (spare > 0 && needsMore.length > 0 && safety < 8) {
+  while (spare > 0 && needsMore.length > 0 && safety < 10) {
     safety += 1;
-    const share = Math.max(1, Math.floor(spare / needsMore.length));
+    const totalWeight = needsMore.reduce((sum, idx) => sum + rawSections[idx]!.minWeight, 0);
+    const roundSpare = spare;
     for (let k = needsMore.length - 1; k >= 0 && spare > 0; k--) {
       const idx = needsMore[k]!;
       const deficit = fullBodies[idx]!.length - allocations[idx]!;
-      const add = Math.min(deficit, share, spare);
+      const weightedShare =
+        totalWeight > 0
+          ? Math.max(1, Math.floor((roundSpare * rawSections[idx]!.minWeight) / totalWeight))
+          : Math.max(1, Math.floor(roundSpare / needsMore.length));
+      const add = Math.min(deficit, weightedShare, spare);
       allocations[idx]! += add;
       spare -= add;
       if (allocations[idx]! >= fullBodies[idx]!.length) {
@@ -491,34 +792,62 @@ export function buildDeterministicContinuityBrief(
     }
   }
 
-  // For Section 2 (progress), preserve trailing metadata lines (paths / identifiers) + latest turn conclusion
+  // For Section 2 (progress), preserve key metadata lines (paths / identifiers / checkpoints) + latest
+  // assistant conclusion with structured head + tail preservation (up to ~1800–2200+ chars when space permits).
   const trimmedBodies = rawSections.map((_, idx) => {
     const budget = allocations[idx]!;
     const rawBody = fullBodies[idx]!;
     if (rawBody.length <= budget) return rawBody;
 
-    if (idx === 1 && progressLines.length > 1) {
-      // Keep key metadata lines (关键文件 / 关联标识 / Checkpoints) plus latest conclusion first
+    if (idx === 1) {
       const metaLines = progressLines.filter(
         (l) => l.startsWith("- 关键文件:") || l.startsWith("- 关联标识:") || l.startsWith("- Checkpoints:"),
       );
       const conclusionLines = progressLines.filter((l) => !metaLines.includes(l));
       const metaText = metaLines.join("\n");
-      if (metaText.length > 0 && metaText.length + 40 < budget) {
-        const conclusionBudget = budget - metaText.length - 1;
-        // Prefer latest conclusion (last element) so newest turn conclusion is never evicted
-        const latestConcl = conclusionLines[conclusionLines.length - 1] ?? "";
-        const prevConcl = conclusionLines.length > 1 ? conclusionLines[conclusionLines.length - 2]! : "";
-        let keptConclusions: string;
-        if (prevConcl && latestConcl.length + prevConcl.length + 1 <= conclusionBudget) {
+      let keptMeta = "";
+      if (metaText.length > 0 && budget >= 160) {
+        const metaCap = Math.min(metaText.length, Math.max(80, Math.floor(budget * 0.35)));
+        keptMeta = metaText.length <= metaCap ? metaText : clipClean(metaText, metaCap);
+      }
+      const conclusionBudget = Math.max(
+        40,
+        budget - (keptMeta ? keptMeta.length + 1 : 0),
+      );
+
+      let keptConclusions = "";
+      if (conclusionLines.length === 1) {
+        keptConclusions = clipHeadTail(conclusionLines[0]!, conclusionBudget);
+      } else if (conclusionLines.length === 2) {
+        const latestConcl = conclusionLines[1]!;
+        const prevConcl = conclusionLines[0]!;
+        if (latestConcl.length + prevConcl.length + 1 <= conclusionBudget) {
           keptConclusions = `${prevConcl}\n${latestConcl}`;
-        } else if (prevConcl && conclusionBudget > latestConcl.length + 60) {
-          const prevAllowance = conclusionBudget - latestConcl.length - 1;
-          keptConclusions = `${clipClean(prevConcl, prevAllowance)}\n${latestConcl}`;
         } else {
-          keptConclusions = clipClean(latestConcl, conclusionBudget);
+          // Prioritize the newest conclusion cleanly (up to ~2200 chars or >=78% of conclusionBudget)
+          const preferredLatestCap = Math.min(
+            latestConcl.length,
+            Math.max(Math.min(2_200, conclusionBudget), Math.floor(conclusionBudget * 0.78)),
+          );
+          const remainingForPrev = conclusionBudget - preferredLatestCap - 1;
+          if (remainingForPrev >= 180) {
+            const clippedLatest =
+              latestConcl.length <= preferredLatestCap
+                ? latestConcl
+                : clipHeadTail(latestConcl, preferredLatestCap);
+            const clippedPrev = clipHeadTail(prevConcl, remainingForPrev);
+            keptConclusions = `${clippedPrev}\n${clippedLatest}`;
+          } else {
+            keptConclusions = clipHeadTail(latestConcl, conclusionBudget);
+          }
         }
-        return `${keptConclusions}\n${metaText}`;
+      } else if (conclusionLines.length > 2) {
+        keptConclusions = clipHeadTail(conclusionLines.join("\n"), conclusionBudget);
+      }
+
+      const assembled = [keptConclusions, keptMeta].filter((part) => part.length > 0).join("\n");
+      if (assembled.length > 0) {
+        return assembled.length <= budget ? assembled : clipClean(assembled, budget);
       }
     }
 
@@ -540,7 +869,8 @@ export async function resolveContinuityBrief(
   generator?: ContinuityBriefGenerator,
   opts?: ResolveContinuityBriefOptions,
 ): Promise<string> {
-  const maxChars = Math.max(200, ctx.maxChars ?? 1500);
+  const maxChars = resolveContinuityBriefMaxChars(ctx.maxChars);
+  const resolvedCtx: ContinuityBriefContext = { ...ctx, maxChars };
   const applyRedaction = (value: string): string => {
     let out = redactContinuitySecrets(value);
     if (opts?.redact) {
@@ -556,7 +886,7 @@ export async function resolveContinuityBrief(
         : DEFAULT_CONTINUITY_BRIEF_TIMEOUT_MS;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const genPromise = Promise.resolve().then(() => generator(ctx));
+      const genPromise = Promise.resolve().then(() => generator(resolvedCtx));
       // Prevent unhandled rejection if generator rejects after timeout wins Promise.race
       genPromise.catch(() => {});
       const timeoutPromise = new Promise<never>((_, reject) => {
@@ -569,7 +899,10 @@ export async function resolveContinuityBrief(
       });
       const generated = await Promise.race([genPromise, timeoutPromise]);
       if (typeof generated === "string" && generated.trim().length > 0) {
-        return clipClean(applyRedaction(generated.trim()), maxChars);
+        const cleaned = stripPriorBriefMarkers(applyRedaction(generated.trim()));
+        if (cleaned.length > 0) {
+          return clipClean(cleaned, maxChars);
+        }
       }
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -582,7 +915,7 @@ export async function resolveContinuityBrief(
       }
     }
   }
-  return applyRedaction(buildDeterministicContinuityBrief(ctx, { redact: opts?.redact }));
+  return applyRedaction(buildDeterministicContinuityBrief(resolvedCtx, { redact: opts?.redact }));
 }
 
 /**
