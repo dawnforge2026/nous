@@ -1,8 +1,10 @@
+pub mod web_bundle;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -13,7 +15,7 @@ use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, DragDropEvent, LogicalSize, Manager, PhysicalPosition, State, Theme,
-    UserAttentionType, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    UserAttentionType, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -22,6 +24,11 @@ use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 use tauri_plugin_window_state::StateFlags;
 use url::Url;
+use web_bundle::{
+    format_builtin_app_url, format_nous_app_url, is_nous_app_origin_url, now_iso8601,
+    SyncWebBundleResult, WebBundleStatus, WebBundleStore, NOUS_APP_DEFAULT_CSP, NOUS_APP_SCHEME,
+    WEB_BUNDLE_BOOT_TIMEOUT_MS,
+};
 
 const TRAY_ID: &str = "nous-tray";
 const KEYRING_SERVICE: &str = "dev.nous.cockpit.hub";
@@ -648,8 +655,10 @@ fn is_internal_pseudo_host(host: &str) -> bool {
     let lower = host.to_ascii_lowercase();
     lower == "tauri.localhost"
         || lower == "nous-visual.localhost"
+        || lower == "nous-app.localhost"
         || lower.ends_with(".tauri.localhost")
         || lower.ends_with(".nous-visual.localhost")
+        || lower.ends_with(".nous-app.localhost")
 }
 
 /// Strictly allows only `http://` and `https://` URLs with a valid external host for external
@@ -687,16 +696,16 @@ pub fn is_internal_app_navigation_url_with_dev(url: &Url, allow_dev_server: bool
         return true;
     }
     match url.scheme() {
-        "tauri" => url.host_str() == Some("localhost"),
-        "http" | "https" => {
-            if url.host_str() == Some("tauri.localhost") {
+        "tauri" | NOUS_APP_SCHEME => url.host_str() == Some("localhost"),
+        "http" => {
+            if matches!(url.host_str(), Some("tauri.localhost" | "nous-app.localhost")) {
                 return true;
             }
             allow_dev_server
-                && url.scheme() == "http"
                 && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
                 && url.port() == Some(5173)
         }
+        "https" => url.host_str() == Some("tauri.localhost"),
         _ => false,
     }
 }
@@ -2185,6 +2194,276 @@ async fn reset_macos_cua_permissions() -> Result<MacOsCuaActionResult, String> {
     }
 }
 
+fn build_nous_app_http_response(
+    app: &AppHandle,
+    request: &tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    let csp = app
+        .config()
+        .app
+        .security
+        .csp
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| NOUS_APP_DEFAULT_CSP.to_string());
+
+    let method = request.method().as_str();
+    let uri_path = request.uri().path();
+    let resolver = app.asset_resolver();
+
+    let response_data = if let Some(store) = app.try_state::<Arc<WebBundleStore>>() {
+        store.serve_protocol_request(method, uri_path, &csp, |rel_path| {
+            resolver
+                .get(rel_path.to_string())
+                .map(|asset| (asset.bytes, asset.mime_type))
+        })
+    } else {
+        let fallback_rel = uri_path.trim_start_matches('/');
+        let key = if fallback_rel.is_empty() {
+            "index.html"
+        } else {
+            fallback_rel
+        };
+        if let Some(asset) = resolver
+            .get(key.to_string())
+            .or_else(|| resolver.get("index.html".to_string()))
+        {
+            let is_html = asset.mime_type.starts_with("text/html");
+            web_bundle::NousAppResponseData {
+                status: 200,
+                content_type: asset.mime_type,
+                csp: if is_html { Some(csp) } else { None },
+                cache_control: if is_html { "no-store" } else { "no-cache" },
+                body: if method == "HEAD" {
+                    Vec::new()
+                } else {
+                    asset.bytes
+                },
+            }
+        } else {
+            web_bundle::NousAppResponseData {
+                status: 404,
+                content_type: "text/plain; charset=utf-8".to_string(),
+                csp: None,
+                cache_control: "no-store",
+                body: if method == "HEAD" {
+                    Vec::new()
+                } else {
+                    b"Not Found".to_vec()
+                },
+            }
+        }
+    };
+
+    let status = tauri::http::StatusCode::from_u16(response_data.status)
+        .unwrap_or(tauri::http::StatusCode::INTERNAL_SERVER_ERROR);
+    let mut builder = tauri::http::Response::builder()
+        .status(status)
+        .header("Content-Type", response_data.content_type)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Cache-Control", response_data.cache_control);
+    if let Some(csp_header) = response_data.csp {
+        builder = builder.header("Content-Security-Policy", csp_header);
+    }
+    builder
+        .body(response_data.body)
+        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+}
+
+fn is_main_window_on_nous_app(app: &AppHandle) -> Option<bool> {
+    app.get_webview_window("main")
+        .and_then(|win| win.url().ok())
+        .map(|url| is_nous_app_origin_url(&url))
+}
+
+fn navigate_main_window_to_url(app: &AppHandle, target_url: &str, reload_if_same_origin: bool) {
+    let Ok(parsed) = Url::parse(target_url) else {
+        return;
+    };
+    if let Some(win) = app.get_webview_window("main") {
+        if reload_if_same_origin
+            && win
+                .url()
+                .ok()
+                .is_some_and(|cur| is_nous_app_origin_url(&cur))
+            && is_nous_app_origin_url(&parsed)
+        {
+            if win.reload().is_ok() {
+                return;
+            }
+        }
+        let _ = win.navigate(parsed);
+    }
+}
+
+fn arm_web_bundle_boot_watchdog(
+    app: &AppHandle,
+    store: &Arc<WebBundleStore>,
+    bundle_id: &str,
+) {
+    let generation = store.watchdog.arm(bundle_id);
+    let app_handle = app.clone();
+    let store_clone = Arc::clone(store);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(WEB_BUNDLE_BOOT_TIMEOUT_MS));
+        if let Some(failed_id) = store_clone.watchdog.should_rollback(generation) {
+            let short_id = &failed_id[..12.min(failed_id.len())];
+            let reason = format!(
+                "热载前端 #{} 在 10 秒内未完成启动确认（可能发生脚本异常或白屏），已自动回退至内置前端",
+                short_id
+            );
+            let _ = store_clone.reset_to_builtin(Some(reason), Some(now_iso8601()));
+            navigate_main_window_to_url(&app_handle, format_builtin_app_url(), false);
+        }
+    });
+}
+
+fn resolve_hub_token_for_web_bundle(hub_url: &str, explicit_token: Option<String>) -> Option<String> {
+    if let Some(tok) = explicit_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(tok.to_string());
+    }
+    let normalized = normalize_hub_credential_key(hub_url)?;
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &normalized) {
+        if let Ok(secret) = entry.get_password() {
+            let trimmed = secret.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    let profiles_root = resolve_profiles_root_dir();
+    let profiles = discover_local_profiles_in(profiles_root.as_deref());
+    for prof in profiles {
+        if normalize_hub_credential_key(&prof.hub_url).as_deref() == Some(normalized.as_str()) {
+            if let Some(tok) = read_profile_api_token_in(profiles_root.as_deref(), &prof.profile) {
+                return Some(tok);
+            }
+        }
+    }
+    None
+}
+
+fn trigger_safe_mode_builtin_reset(app: &AppHandle) {
+    if let Some(store) = app.try_state::<Arc<WebBundleStore>>() {
+        let _ = store.reset_to_builtin(None, None);
+    }
+    focus_main_window(app);
+    navigate_main_window_to_url(app, format_builtin_app_url(), false);
+}
+
+#[tauri::command]
+fn get_web_bundle_status(
+    app: AppHandle,
+    store: State<'_, Arc<WebBundleStore>>,
+) -> WebBundleStatus {
+    store.status(is_main_window_on_nous_app(&app))
+}
+
+#[tauri::command]
+async fn sync_hub_web_bundle(
+    app: AppHandle,
+    store: State<'_, Arc<WebBundleStore>>,
+    hub_url: String,
+    token: Option<String>,
+    force_reload: Option<bool>,
+) -> Result<SyncWebBundleResult, String> {
+    let trimmed_url = hub_url.trim().trim_end_matches('/').to_string();
+    if !is_allowed_external_url(&trimmed_url) {
+        return Err("Invalid Hub URL: expected http:// or https://".to_string());
+    }
+
+    let url_for_token = trimmed_url.clone();
+    let resolved_token = tauri::async_runtime::spawn_blocking(move || {
+        resolve_hub_token_for_web_bundle(&url_for_token, token)
+    })
+    .await
+    .unwrap_or(None);
+
+    let currently_on_hub = is_main_window_on_nous_app(&app).unwrap_or(false);
+    let store_arc = Arc::clone(store.inner());
+    let (status_kind, reloaded, message, bundle_status) = web_bundle::fetch_and_install_hub_bundle(
+        &store_arc,
+        &trimmed_url,
+        resolved_token.as_deref(),
+        force_reload.unwrap_or(false),
+        currently_on_hub,
+    )
+    .await?;
+
+    if reloaded {
+        if let Some(active_id) = bundle_status.active_bundle_id.clone() {
+            let app_handle = app.clone();
+            let store_for_nav = Arc::clone(&store_arc);
+            std::thread::spawn(move || {
+                // Yield briefly so the IPC response resolves cleanly in the WebView before reload.
+                std::thread::sleep(Duration::from_millis(60));
+                arm_web_bundle_boot_watchdog(&app_handle, &store_for_nav, &active_id);
+                navigate_main_window_to_url(&app_handle, format_nous_app_url(), true);
+            });
+        }
+    }
+
+    Ok(SyncWebBundleResult {
+        status: status_kind,
+        reloaded,
+        message,
+        bundle_status,
+    })
+}
+
+#[tauri::command]
+fn set_web_bundle_follow_hub(
+    app: AppHandle,
+    store: State<'_, Arc<WebBundleStore>>,
+    enabled: bool,
+) -> Result<WebBundleStatus, String> {
+    let _ = store.set_follow_hub(enabled)?;
+    Ok(store.status(is_main_window_on_nous_app(&app)))
+}
+
+#[tauri::command]
+fn reset_web_bundle_to_builtin(
+    app: AppHandle,
+    store: State<'_, Arc<WebBundleStore>>,
+) -> Result<WebBundleStatus, String> {
+    let status = store.reset_to_builtin(None, None)?;
+    let should_navigate = is_main_window_on_nous_app(&app).unwrap_or(true);
+    if should_navigate {
+        let app_handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            navigate_main_window_to_url(&app_handle, format_builtin_app_url(), false);
+        });
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+fn confirm_web_bundle_boot(
+    app: AppHandle,
+    store: State<'_, Arc<WebBundleStore>>,
+) -> WebBundleStatus {
+    let _ = store.watchdog.confirm();
+    store.status(is_main_window_on_nous_app(&app))
+}
+
+#[tauri::command]
+fn save_web_prefs_bridge(
+    store: State<'_, Arc<WebBundleStore>>,
+    entries: HashMap<String, String>,
+) -> Result<usize, String> {
+    store.prefs_bridge.save(entries)
+}
+
+#[tauri::command]
+fn take_web_prefs_bridge(store: State<'_, Arc<WebBundleStore>>) -> HashMap<String, String> {
+    store.prefs_bridge.take()
+}
+
 fn switch_profile(app: &AppHandle, profile: &str) {
     let hub_url =
         resolve_profile_hub_url_in(resolve_profiles_root_dir().as_deref(), profile, false);
@@ -2236,9 +2515,17 @@ fn build_tray_menu(
         MenuItem::with_id(app, "tray:settings", "打开设置...", true, None::<&str>)?;
     let updates_item =
         MenuItem::with_id(app, "tray:check_updates", "检查更新...", true, None::<&str>)?;
+    let reset_bundle_item = MenuItem::with_id(
+        app,
+        "tray:reset_web_bundle",
+        "恢复内置前端（安全模式）",
+        true,
+        None::<&str>,
+    )?;
     menu.append(&new_session_item)?;
     menu.append(&settings_item)?;
     menu.append(&updates_item)?;
+    menu.append(&reset_bundle_item)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
 
     let quit_item = MenuItem::with_id(app, "tray:quit", "退出 Nous", true, None::<&str>)?;
@@ -2257,6 +2544,13 @@ fn build_app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(app, "app:settings", "设置...", true, Some("CmdOrCtrl+,"))?,
             &MenuItem::with_id(app, "app:check_updates", "检查更新...", true, None::<&str>)?,
+            &MenuItem::with_id(
+                app,
+                "app:reset_web_bundle",
+                "恢复内置前端（安全模式）",
+                true,
+                None::<&str>,
+            )?,
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::services(app, Some("服务"))?,
             &PredefinedMenuItem::separator(app)?,
@@ -2412,6 +2706,7 @@ fn dispatch_tray_menu_event(app: &AppHandle, id: &str) {
         "tray:new_session" => emit_native_action(app, "new-session"),
         "tray:settings" => emit_native_action(app, "open-settings"),
         "tray:check_updates" => trigger_update_check(app),
+        "tray:reset_web_bundle" => trigger_safe_mode_builtin_reset(app),
         "tray:quit" => request_app_quit(app),
         _ => {}
     }
@@ -2426,6 +2721,7 @@ fn dispatch_app_menu_event(app: &AppHandle, id: &str) {
         "app:command_palette" => emit_native_action(app, "open-command-palette"),
         "app:reload_data" => emit_native_action(app, "reload-data"),
         "app:check_updates" => trigger_update_check(app),
+        "app:reset_web_bundle" => trigger_safe_mode_builtin_reset(app),
         "app:show_main" => focus_main_window(app),
         "app:quit" => request_app_quit(app),
         _ => {}
@@ -2445,6 +2741,9 @@ pub fn run() {
     }));
 
     let app = builder
+        .register_uri_scheme_protocol(NOUS_APP_SCHEME, |ctx, request| {
+            build_nous_app_http_response(ctx.app_handle(), &request)
+        })
         .register_uri_scheme_protocol("nous-visual", |ctx, request| {
             let state = ctx.app_handle().try_state::<DesktopState>();
             build_inline_visual_http_response(
@@ -2509,7 +2808,14 @@ pub fn run() {
             open_macos_privacy_pane,
             trigger_macos_cua_permission_prompt,
             reveal_cua_helper_in_finder,
-            reset_macos_cua_permissions
+            reset_macos_cua_permissions,
+            get_web_bundle_status,
+            sync_hub_web_bundle,
+            set_web_bundle_follow_hub,
+            reset_web_bundle_to_builtin,
+            confirm_web_bundle_boot,
+            save_web_prefs_bridge,
+            take_web_prefs_bridge
         ])
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
@@ -2518,15 +2824,36 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            // Initialize persistent Web Bundle cache store under `<app_data_dir>/web-bundles/`.
+            let web_bundles_root = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("dev.nous.cockpit"))
+                .join("web-bundles");
+            let web_bundle_store = Arc::new(WebBundleStore::new(
+                web_bundles_root,
+                env!("CARGO_PKG_VERSION").to_string(),
+            ));
+            app.manage(Arc::clone(&web_bundle_store));
+
             // Create the main window programmatically from tauri.conf.json so we can attach
             // strict external-link guards (`on_new_window` + `on_navigation`) and work-area clamping.
-            let win_config = app
+            let mut win_config = app
                 .config()
                 .app
                 .windows
                 .first()
                 .cloned()
                 .ok_or("Missing main window configuration in tauri.conf.json")?;
+
+            let cold_boot_bundle_id = web_bundle_store
+                .active_bundle_dir()
+                .and_then(|_| web_bundle_store.active_bundle_id());
+            if cold_boot_bundle_id.is_some() {
+                if let Ok(nous_app_url) = Url::parse(format_nous_app_url()) {
+                    win_config.url = WebviewUrl::External(nous_app_url);
+                }
+            }
 
             let app_for_new_win = app.handle().clone();
             let app_for_nav = app.handle().clone();
@@ -2567,6 +2894,11 @@ pub fn run() {
                     false
                 })
                 .build()?;
+
+            // Arm 10s auto-rollback watchdog when cold-booting into a hot-reloaded Hub bundle.
+            if let Some(bundle_id) = cold_boot_bundle_id {
+                arm_web_bundle_boot_watchdog(app.handle(), &web_bundle_store, &bundle_id);
+            }
 
             // Clamp initial/restored window safely inside the active monitor's usable work area
             // (prevents Windows 1279x727 taskbar clipping and off-screen restores).
@@ -3464,6 +3796,48 @@ mod tests {
             assert!(!is_allowed_external_url(raw));
         }
         assert!(!is_allowed_external_url("http://tauri.localhost/"));
+        assert!(!is_allowed_external_url("http://nous-app.localhost/"));
+        assert!(!is_allowed_external_url("https://nous-app.localhost/"));
+        assert!(!is_allowed_external_url("nous-app://localhost/"));
+    }
+
+    #[test]
+    fn allows_nous_app_internal_origins_and_blocks_external_or_untrusted_variants() {
+        for allowed in [
+            "nous-app://localhost/",
+            "nous-app://localhost/index.html",
+            "http://nous-app.localhost/",
+            "http://nous-app.localhost/settings",
+        ] {
+            let parsed = Url::parse(allowed).unwrap();
+            assert!(
+                is_internal_app_navigation_url_with_dev(&parsed, false),
+                "expected allowed internal origin: {}",
+                allowed
+            );
+            assert!(is_internal_app_navigation_url_with_dev(&parsed, true));
+            assert!(is_internal_app_navigation_url(&parsed));
+            assert!(
+                !is_allowed_external_url(allowed),
+                "internal origin must never open in external browser: {}",
+                allowed
+            );
+        }
+
+        for blocked in [
+            "nous-app://evil.example/",
+            "https://nous-app.localhost/",
+            "http://evil.nous-app.localhost/",
+            "http://nous-app.evil.example/",
+        ] {
+            let parsed = Url::parse(blocked).unwrap();
+            assert!(
+                !is_internal_app_navigation_url_with_dev(&parsed, false),
+                "expected blocked origin: {}",
+                blocked
+            );
+            assert!(!is_internal_app_navigation_url_with_dev(&parsed, true));
+        }
     }
 
     #[test]

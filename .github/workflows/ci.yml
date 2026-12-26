@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -33,6 +34,8 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
@@ -59,27 +62,6 @@ jobs:
             git fetch --no-tags --depth=1 origin "${HEAD_SHA}" || true
           fi
 
-          CHANGED_FILES=""
-          if git diff --name-only "${BASE_SHA}...${HEAD_SHA}" > /tmp/changed_files.txt 2>/dev/null; then
-            CHANGED_FILES="$(cat /tmp/changed_files.txt)"
-          elif git diff --name-only "${BASE_SHA}" "${HEAD_SHA}" > /tmp/changed_files.txt 2>/dev/null; then
-            CHANGED_FILES="$(cat /tmp/changed_files.txt)"
-          else
-            echo "::warning::Unable to compute git diff for PR; falling back to full 3-OS matrix."
-            {
-              echo "run_macos=true"
-              echo "run_windows=true"
-              echo "run_tauri_rust=true"
-              echo "run_win_cua_rust=true"
-              echo "preview_macos_cua=false"
-              echo "preview_win_cua=false"
-            } >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-
-          echo "=== Changed files ==="
-          echo "${CHANGED_FILES}"
-
           run_macos=false
           run_windows=false
           run_tauri_rust=false
@@ -87,50 +69,87 @@ jobs:
           preview_macos_cua=false
           preview_win_cua=false
 
-          while IFS= read -r file; do
-            [ -z "${file}" ] && continue
-            case "${file}" in
-              .github/workflows/*|pnpm-lock.yaml|Cargo.lock|*/Cargo.lock)
-                run_macos=true
-                run_windows=true
-                run_tauri_rust=true
-                run_win_cua_rust=true
-                ;;
-            esac
-            case "${file}" in
-              native/nous-cua-macos/*)
-                run_macos=true
-                preview_macos_cua=true
-                ;;
-            esac
-            case "${file}" in
-              native/nous-cua-win/*)
-                run_windows=true
-                run_win_cua_rust=true
-                preview_win_cua=true
-                ;;
-            esac
-            case "${file}" in
-              apps/desktop-tauri/*)
-                run_macos=true
-                run_windows=true
-                run_tauri_rust=true
-                ;;
-            esac
-            case "${file}" in
-              packages/protocol/*)
-                run_macos=true
-                run_windows=true
-                run_win_cua_rust=true
-                ;;
-            esac
-            case "${file}" in
-              packages/node-runtimes/*)
-                run_macos=true
-                run_windows=true
-                ;;
-            esac
-          done <<< "${CHANGED_FILES}"
+          CHANGED_FILES=""
+          DIFF_OK=true
+          if git diff --name-only "${BASE_SHA}...${HEAD_SHA}" > /tmp/changed_files.txt 2>/dev/null; then
+            CHANGED_FILES="$(cat /tmp/changed_files.txt)"
+          elif git diff --name-only "${BASE_SHA}" "${HEAD_SHA}" > /tmp/changed_files.txt 2>/dev/null; then
+            CHANGED_FILES="$(cat /tmp/changed_files.txt)"
+          else
+            DIFF_OK=false
+            echo "::warning::Unable to compute git diff for PR; falling back to full 3-OS matrix."
+            run_macos=true
+            run_windows=true
+            run_tauri_rust=true
+            run_win_cua_rust=true
+          fi
+
+          if [ "${DIFF_OK}" = "true" ]; then
+            echo "=== Changed files ==="
+            echo "${CHANGED_FILES}"
+
+            while IFS= read -r file; do
+              [ -z "${file}" ] && continue
+              case "${file}" in
+                .github/workflows/*|pnpm-lock.yaml|Cargo.lock|*/Cargo.lock)
+                  run_macos=true
+                  run_windows=true
+                  run_tauri_rust=true
+                  run_win_cua_rust=true
+                  ;;
+              esac
+              case "${file}" in
+                native/nous-cua-macos/*)
+                  run_macos=true
+                  preview_macos_cua=true
+                  ;;
+              esac
+              case "${file}" in
+                native/nous-cua-win/*)
+                  run_windows=true
+                  run_win_cua_rust=true
+                  preview_win_cua=true
+                  ;;
+              esac
+              case "${file}" in
+                apps/desktop-tauri/*)
+                  run_macos=true
+                  run_windows=true
+                  run_tauri_rust=true
+                  ;;
+              esac
+              case "${file}" in
+                packages/protocol/*)
+                  run_macos=true
+                  run_windows=true
+                  run_win_cua_rust=true
+                  ;;
+              esac
+              case "${file}" in
+                packages/node-runtimes/*)
+                  run_macos=true
+                  run_windows=true
+                  ;;
+              esac
+            done <<< "${CHANGED_FILES}"
+          fi
+
+          # Draft PR fast-skip: run fast verify-ubuntu only unless labeled `run-full-ci`.
+          if [ "${PR_DRAFT}" = "true" ]; then
+            has_full_ci_label=false
+            if printf '%s' "${PR_LABELS_JSON:-[]}" | jq -e 'if type == "array" then index("run-full-ci") != null else false end' >/dev/null 2>&1; then
+              has_full_ci_label=true
+            fi
+            if [ "${has_full_ci_label}" = "false" ]; then
+              run_macos=false
+              run_windows=false
+              preview_macos_cua=false
+              preview_win_cua=false
+              echo "Draft PR without 'run-full-ci' label: fast-skipping macOS/Windows runners (verify-ubuntu still runs)."
+            else
+              echo "Draft PR carries 'run-full-ci' label: honoring full path-filtered 3-OS matrix."
+            fi
+          fi
 
           {
             echo "run_macos=${run_macos}"

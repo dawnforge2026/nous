@@ -1289,7 +1289,12 @@ export function savePersistedTheme(theme: ThemePreference): void {
 export function defaultHubBaseUrl(): string {
   const saved = loadPersistedHubUrl();
   if (saved) return saved;
-  if (typeof window !== "undefined" && window.location.protocol.startsWith("http")) {
+  if (
+    typeof window !== "undefined" &&
+    window.location.protocol.startsWith("http") &&
+    window.location.hostname !== "tauri.localhost" &&
+    window.location.hostname !== "nous-app.localhost"
+  ) {
     return window.location.origin;
   }
   return "http://127.0.0.1:8787";

@@ -805,3 +805,217 @@ export function subscribeNativeAction(onAction: (action: NativeMenuAction) => vo
   window.addEventListener("nous:native-action", handler);
   return () => window.removeEventListener("nous:native-action", handler);
 }
+
+// ---------------------------------------------------------------------------
+// Desktop Web-Bundle Hot-Reload (`nous-app` protocol) & Cross-Origin Prefs Bridge
+// ---------------------------------------------------------------------------
+
+export type WebBundleSource = "builtin" | "hub";
+
+export interface WebBundleStatus {
+  source: WebBundleSource;
+  builtinVersion: string;
+  followHub: boolean;
+  activeBundleId: string | null;
+  activeShortId: string | null;
+  activeHubUrl: string | null;
+  activeHubVersion: string | null;
+  activeBuiltAt: string | null;
+  activeFileCount: number | null;
+  activeTotalBytes: number | null;
+  lastSyncedAt: string | null;
+  lastRollbackReason: string | null;
+  lastRollbackAt: string | null;
+  pendingBootConfirm: boolean;
+  cachedBundleCount: number;
+}
+
+export interface SyncWebBundleResult {
+  status: "updated" | "up_to_date" | "unavailable";
+  reloaded: boolean;
+  message: string;
+  bundleStatus: WebBundleStatus | null;
+}
+
+/**
+ * Non-secret `localStorage` preference keys bridged across `tauri://localhost` <-> `nous-app://localhost`.
+ * Hub API credentials are stored in OS Keychain / Credential Manager and are NEVER placed here.
+ */
+export const WEB_PREFS_BRIDGE_KEYS: readonly string[] = [
+  "nous_hub_base_url",
+  "nous_saved_hubs_v1",
+  "nous_panel_sizes_v1",
+  "nous_cockpit_theme",
+  "nous.updaterEndpoint",
+  "nous.hubUrl",
+  "nous.savedHubs",
+  "nous.panelSize",
+  "nous.theme",
+];
+
+const WEB_PREFS_ALIAS_TO_PRIMARY: Readonly<Record<string, string>> = {
+  "nous.hubUrl": "nous_hub_base_url",
+  "nous.savedHubs": "nous_saved_hubs_v1",
+  "nous.panelSize": "nous_panel_sizes_v1",
+  "nous.theme": "nous_cockpit_theme",
+};
+
+/**
+ * Snapshots allowlisted non-secret preference entries currently stored in `window.localStorage`.
+ */
+export function collectLocalWebPrefs(): Record<string, string> {
+  if (typeof window === "undefined") return {};
+  const entries: Record<string, string> = {};
+  try {
+    for (const key of WEB_PREFS_BRIDGE_KEYS) {
+      const val = window.localStorage.getItem(key);
+      if (typeof val === "string" && val.length > 0) {
+        entries[key] = val;
+      }
+    }
+  } catch {
+    // Ignore storage restrictions
+  }
+  return entries;
+}
+
+/**
+ * Stashes allowlisted `localStorage` preference entries in the Rust shell before switching
+ * between `tauri://localhost` and `nous-app://localhost`.
+ */
+export async function saveWebPrefsBridge(
+  entries?: Record<string, string>,
+): Promise<number> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return 0;
+  const payload = entries ?? collectLocalWebPrefs();
+  if (Object.keys(payload).length === 0) return 0;
+  try {
+    return await internals.invoke<number>("save_web_prefs_bridge", { entries: payload });
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Consumes stashed preference entries from the Rust shell (one-shot take).
+ */
+export async function takeWebPrefsBridge(): Promise<Record<string, string>> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return {};
+  try {
+    const entries = await internals.invoke<Record<string, string>>("take_web_prefs_bridge");
+    return entries && typeof entries === "object" ? entries : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Consumes any bridged preference entries on startup and restores them into `window.localStorage`
+ * before React initializes state.
+ */
+export async function restoreWebPrefsFromBridge(): Promise<Record<string, string>> {
+  const entries = await takeWebPrefsBridge();
+  const keys = Object.keys(entries);
+  if (keys.length === 0 || typeof window === "undefined") return entries;
+  try {
+    for (const [key, val] of Object.entries(entries)) {
+      if (!WEB_PREFS_BRIDGE_KEYS.includes(key) || typeof val !== "string" || val.length === 0) {
+        continue;
+      }
+      window.localStorage.setItem(key, val);
+      const primaryKey = WEB_PREFS_ALIAS_TO_PRIMARY[key];
+      if (primaryKey && !entries[primaryKey]) {
+        window.localStorage.setItem(primaryKey, val);
+      }
+    }
+  } catch {
+    // Ignore storage restrictions
+  }
+  return entries;
+}
+
+/**
+ * Queries current Desktop Web-Bundle status (builtin vs hot-reloaded Hub bundle, auto-follow toggle,
+ * cached version count, and last auto-rollback reason). Returns `null` outside Tauri desktop.
+ */
+export async function getWebBundleStatus(): Promise<WebBundleStatus | null> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return null;
+  try {
+    return await internals.invoke<WebBundleStatus>("get_web_bundle_status");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Confirms to the Rust shell that the React cockpit mounted cleanly, disarming the 10-second
+ * auto-rollback boot watchdog. No-op returning `null` outside Tauri desktop.
+ */
+export async function confirmWebBundleBoot(): Promise<WebBundleStatus | null> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return null;
+  try {
+    return await internals.invoke<WebBundleStatus>("confirm_web_bundle_boot");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Enables or disables automatic frontend hot-reload following the connected Hub.
+ */
+export async function setWebBundleFollowHub(enabled: boolean): Promise<WebBundleStatus | null> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return null;
+  return await internals.invoke<WebBundleStatus>("set_web_bundle_follow_hub", {
+    enabled: Boolean(enabled),
+  });
+}
+
+/**
+ * Downloads, SHA-256 verifies, and switches the Desktop WebView to the latest Web bundle served by
+ * `hubUrl`. Automatically snapshots non-secret `localStorage` preferences into the cross-origin
+ * bridge beforehand so user settings survive the `tauri://` -> `nous-app://` transition seamlessly.
+ */
+export async function syncHubWebBundle(
+  hubUrl: string,
+  token?: string | null,
+  forceReload = false,
+): Promise<SyncWebBundleResult> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) {
+    return {
+      status: "unavailable",
+      reloaded: false,
+      message: "仅桌面客户端支持从 Hub 热载前端界面",
+      bundleStatus: null,
+    };
+  }
+  const cleanUrl = hubUrl.trim().replace(/\/$/, "");
+  if (!cleanUrl) {
+    throw new Error("Hub 地址不能为空");
+  }
+  await saveWebPrefsBridge();
+  const args: Record<string, unknown> = {
+    hubUrl: cleanUrl,
+    forceReload: Boolean(forceReload),
+  };
+  if (token && token.trim().length > 0) {
+    args.token = token.trim();
+  }
+  return await internals.invoke<SyncWebBundleResult>("sync_hub_web_bundle", args);
+}
+
+/**
+ * Reverts the Desktop WebView back to the embedded built-in frontend (`tauri://localhost`),
+ * preserving allowlisted `localStorage` preferences across the origin switch.
+ */
+export async function resetWebBundleToBuiltin(): Promise<WebBundleStatus | null> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return null;
+  await saveWebPrefsBridge();
+  return await internals.invoke<WebBundleStatus>("reset_web_bundle_to_builtin");
+}

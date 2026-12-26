@@ -116,8 +116,10 @@ import {
 import {
   confirmAppQuit,
   confirmQuitAck,
+  confirmWebBundleBoot,
   getDesktopRuntimeInfo,
   getLocalProfileCredentials,
+  getWebBundleStatus,
   isTauriDesktop,
   loadHubCredential,
   saveHubCredential,
@@ -128,9 +130,11 @@ import {
   setWindowTitle,
   subscribeNativeAction,
   subscribeNativeProfileSwitch,
+  syncHubWebBundle,
   syncTrayStatus,
   type DesktopRuntimeInfo,
   type LocalProfileSummary,
+  type WebBundleStatus,
 } from "./lib/tauri-bridge.js";
 import {
   shouldBypassGlobalShortcutForBrowserTakeover,
@@ -639,6 +643,9 @@ function AppShell() {
     Record<string, number>
   >({});
   const [updateCheckTick, setUpdateCheckTick] = useState(0);
+  const [webBundleStatus, setWebBundleStatus] = useState<WebBundleStatus | null>(null);
+  const webBundleRollbackToastedRef = useRef(false);
+  const webBundleAutoCheckKeyRef = useRef<string | null>(null);
 
   // Navigation (URL Hash synchronized, PR-C-1), Sidebar trees & Workbench layout
   const initialHashRouteRef = useRef<MainRoute | null | undefined>(undefined);
@@ -1696,6 +1703,53 @@ function AppShell() {
       cancelled = true;
     };
   }, []);
+
+  // Confirm healthy React boot to disarm the 10s desktop hot-reload watchdog & load bundle status.
+  useEffect(() => {
+    if (!isTauriDesktop()) return;
+    let cancelled = false;
+    void (async () => {
+      const confirmed = (await confirmWebBundleBoot()) ?? (await getWebBundleStatus());
+      if (cancelled || !confirmed) return;
+      setWebBundleStatus(confirmed);
+      if (confirmed.lastRollbackReason && !webBundleRollbackToastedRef.current) {
+        webBundleRollbackToastedRef.current = true;
+        toast.warning(confirmed.lastRollbackReason, { duration: 8_000 });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Auto-follow connected Hub Web bundle when user opted in (`followHub === true`).
+  useEffect(() => {
+    if (!isTauriDesktop()) return;
+    if (connState !== "connected" || !webBundleStatus?.followHub) return;
+    const normalizedHub = normalizeHubCacheKey(hubUrl);
+    if (!normalizedHub) return;
+    const checkKey = `${normalizedHub}::${webBundleStatus.activeBundleId ?? "builtin"}`;
+    if (webBundleAutoCheckKeyRef.current === checkKey) return;
+    webBundleAutoCheckKeyRef.current = checkKey;
+
+    let cancelled = false;
+    void syncHubWebBundle(normalizedHub, getHubApiToken(), false)
+      .then((res) => {
+        if (cancelled) return;
+        if (res.bundleStatus) {
+          setWebBundleStatus(res.bundleStatus);
+        }
+        if (res.reloaded) {
+          toast.info(res.message);
+        }
+      })
+      .catch(() => {
+        // Silent degradation if target Hub does not expose /api/v1/web-bundle/* or is temporarily unreachable
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [connState, hubUrl, webBundleStatus?.followHub, webBundleStatus?.activeBundleId]);
 
   // Native Tauri Tray profile switching — instant cached switch + race-safe revalidation
   useEffect(() => {
@@ -5259,6 +5313,8 @@ function AppShell() {
             onDisconnect={handleDisconnect}
             onCheckUpdates={() => setUpdateCheckTick((t) => t + 1)}
             onKnowledgeDirtyChange={handleKnowledgeDirtyChange}
+            webBundleStatus={webBundleStatus}
+            onWebBundleStatusChange={setWebBundleStatus}
           />
         )}
       </div>

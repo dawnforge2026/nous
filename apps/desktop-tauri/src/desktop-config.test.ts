@@ -267,6 +267,12 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
 
     // Windows unsigned fallback must emit a GitHub Actions ::warning annotation
     expect(releaseYml).toContain('Write-Host "::warning title=Windows Signing Skipped::');
+
+    // CI workflow fast-skips heavy macOS/Windows runners for Draft PRs unless labeled `run-full-ci`
+    expect(ciYml).toContain("types: [opened, synchronize, reopened, ready_for_review, labeled]");
+    expect(ciYml).toContain("PR_DRAFT: ${{ github.event.pull_request.draft }}");
+    expect(ciYml).toContain("PR_LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}");
+    expect(ciYml).toContain('index("run-full-ci") != null');
   });
 
   it("routes macOS Cmd+Q through custom app:quit and registers QuitGuardState + confirm_quit_ack", () => {
@@ -276,5 +282,24 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(libRs).toContain('"app:quit" => request_app_quit(app)');
     expect(libRs).toContain("fn confirm_quit_ack(");
     expect(libRs).toContain(".manage(QuitGuardState::new())");
+  });
+
+  it("registers nous-app custom protocol, safe-mode reset menus, and all 7 Web-Bundle IPC commands", () => {
+    const libRs = readFileSync(join(TAURI_DIR, "src", "lib.rs"), "utf-8");
+    expect(libRs).toContain(".register_uri_scheme_protocol(NOUS_APP_SCHEME,");
+    expect(libRs).toContain('"tray:reset_web_bundle"');
+    expect(libRs).toContain('"app:reset_web_bundle"');
+    expect(libRs).toContain("恢复内置前端（安全模式）");
+    for (const cmd of [
+      "get_web_bundle_status",
+      "sync_hub_web_bundle",
+      "set_web_bundle_follow_hub",
+      "reset_web_bundle_to_builtin",
+      "confirm_web_bundle_boot",
+      "save_web_prefs_bridge",
+      "take_web_prefs_bridge",
+    ]) {
+      expect(libRs).toContain(cmd);
+    }
   });
 });
