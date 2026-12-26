@@ -32,6 +32,7 @@ import {
 } from "./platform/process-tree.js";
 
 const DEFAULT_CLI_TIMEOUT_MS = 45_000;
+const INITIAL_TAB_NAV_WAIT_TIMEOUT_MS = 10_000;
 const MAX_CLI_OUTPUT_BYTES = 16 * 1024 * 1024;
 const MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024;
 const DEFAULT_IDLE_LEASE_TTL_MS = 35 * 60 * 1000;
@@ -40,6 +41,8 @@ const MAX_VIEWERS_PER_PROFILE = 8;
 const DEFAULT_VIEWER_ID = "default";
 const MAX_WS_CHAR_INSERT_LENGTH = 256;
 const INSERT_TEXT_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const SESSION_RESET_ERROR_RE =
+  /timed out|not launched|closed|disconnected|daemon|socket|econn|epipe|target.*not found|browser.*exit|session/i;
 const ALLOWED_POINTER_ACTIONS = new Set([
   "move",
   "click",
@@ -258,6 +261,12 @@ function makeAbortError(reason?: unknown): Error {
   );
   err.name = "AbortError";
   return err;
+}
+
+function isSessionResetError(err: unknown): boolean {
+  if (err instanceof Error && err.name === "AbortError") return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return SESSION_RESET_ERROR_RE.test(msg);
 }
 
 function sanitizeInsertTextError(err: unknown, sensitiveText: string): Error {
@@ -590,6 +599,8 @@ export class BrowserBridge {
   private readonly pausedLeases = new Map<string, { takeoverId?: string; pausedAt: number }>();
   private readonly lastSsoHealth = new Map<string, BrowserSsoHealth>();
   private readonly activeSessionAborts = new Map<string, Set<AbortController>>();
+  /** Tracks the currently focused tab label per daemon session to avoid redundant `tab <label>` calls that wipe `@eN` refs. */
+  private readonly activeTabBySession = new Map<string, string>();
   private idleReaperTimer: ReturnType<typeof setInterval> | null = null;
   private tabCounter = 0;
 
@@ -852,6 +863,7 @@ export class BrowserBridge {
       }
 
       const rawTabs = (await this.tryListRawTabs(profileKey, profileDir)) ?? [];
+      this.syncActiveTabFromRawTabs(profileKey, rawTabs);
       const tabs = this.enrichRawTabs(profileKey, rawTabs);
 
       return {
@@ -950,6 +962,7 @@ export class BrowserBridge {
 
       if (ephemeral) {
         sessionName = `nous_${this.instanceHash}_eph_${leaseId.replace(/^lease_/, "")}`;
+        this.activeTabBySession.delete(sessionName);
         await this.runForEphemeral(sessionName, allowedDomains, ["open", "--", "about:blank"]);
         const initialTabs = await this.tryListRawTabsEphemeral(sessionName, allowedDomains);
         const blankTab = initialTabs?.find((t) => t.url === "about:blank") ?? initialTabs?.[0];
@@ -971,6 +984,33 @@ export class BrowserBridge {
           ]).catch(() => undefined);
         }
         await this.runForEphemeral(sessionName, allowedDomains, ["tab", label]);
+        this.activeTabBySession.set(sessionName, label);
+        if (startUrl !== "about:blank") {
+          await this.waitForInitialTabNavigation(
+            () =>
+              this.runForEphemeral(sessionName, allowedDomains, ["get", "url"], {
+                timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS,
+              }),
+            () =>
+              this.runForEphemeral(sessionName, allowedDomains, ["eval", "--", "document.readyState"], {
+                timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS,
+              }),
+            () =>
+              this.runForEphemeral(
+                sessionName,
+                allowedDomains,
+                ["wait", "--url", "**://**"],
+                { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+              ),
+            () =>
+              this.runForEphemeral(
+                sessionName,
+                allowedDomains,
+                ["wait", "--load", "domcontentloaded"],
+                { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+              ),
+          );
+        }
 
         const postTabs = await this.tryListRawTabsEphemeral(sessionName, allowedDomains);
         targetId = postTabs?.find((t) => t.label === label)?.targetId;
@@ -982,6 +1022,7 @@ export class BrowserBridge {
           ]).catch(() => null);
           const actualUrl = currentUrlRes?.stdout.trim();
           if (actualUrl && looksLikeBrowserUrl(actualUrl) && !isUrlAllowedByDomains(actualUrl, allowedDomains)) {
+            this.activeTabBySession.delete(sessionName);
             await this.runForEphemeral(sessionName, allowedDomains, ["close"]).catch(() => undefined);
             throw new BrowserGuardError(
               "BROWSER_DOMAIN_BLOCKED",
@@ -991,6 +1032,7 @@ export class BrowserBridge {
         }
       } else {
         sessionName = this.getSessionName(profileKey);
+        this.activeTabBySession.delete(sessionName);
         const profileDir = join(this.profilesDir, profileKey);
         mkdirSync(profileDir, { recursive: true });
 
@@ -1017,6 +1059,7 @@ export class BrowserBridge {
             ]).catch(() => undefined);
           }
           await this.runForProfile(profileKey, profileDir, ["tab", label]);
+          this.activeTabBySession.set(sessionName, label);
         } else {
           await this.runForProfile(profileKey, profileDir, [
             "tab",
@@ -1027,6 +1070,40 @@ export class BrowserBridge {
             startUrl,
           ]);
           await this.runForProfile(profileKey, profileDir, ["tab", label]);
+          this.activeTabBySession.set(sessionName, label);
+        }
+
+        if (startUrl !== "about:blank") {
+          await this.waitForInitialTabNavigation(
+            () =>
+              this.runForProfile(profileKey, profileDir, ["get", "url"], undefined, {
+                timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS,
+              }),
+            () =>
+              this.runForProfile(
+                profileKey,
+                profileDir,
+                ["eval", "--", "document.readyState"],
+                undefined,
+                { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+              ),
+            () =>
+              this.runForProfile(
+                profileKey,
+                profileDir,
+                ["wait", "--url", "**://**"],
+                undefined,
+                { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+              ),
+            () =>
+              this.runForProfile(
+                profileKey,
+                profileDir,
+                ["wait", "--load", "domcontentloaded"],
+                undefined,
+                { timeoutMs: INITIAL_TAB_NAV_WAIT_TIMEOUT_MS },
+              ),
+          );
         }
 
         const postTabs = await this.tryListRawTabs(profileKey, profileDir);
@@ -1039,6 +1116,7 @@ export class BrowserBridge {
           ]).catch(() => null);
           const actualUrl = currentUrlRes?.stdout.trim();
           if (actualUrl && looksLikeBrowserUrl(actualUrl) && !isUrlAllowedByDomains(actualUrl, allowedDomains)) {
+            this.activeTabBySession.delete(sessionName);
             await this.runForProfile(profileKey, profileDir, ["tab", "close", label]).catch(
               () => undefined,
             );
@@ -1123,8 +1201,10 @@ export class BrowserBridge {
         lease.lastUsedAt = Date.now();
         const runOpts: BrowserCliRunOptions = { signal: controller.signal };
 
-        // Focus this lease's dedicated tab before acting
-        await this.runForLease(lease, ["tab", lease.label], runOpts);
+        // Focus this lease's dedicated tab ONLY when switching away from another tab
+        // (or when focus state is unknown). Redundant `tab <label>` calls on an already-focused
+        // tab wipe agent-browser's `@eN` document ref map!
+        await this.ensureLeaseTabFocused(lease, runOpts);
 
         const needsDomainContainment =
           lease.allowedDomains.length > 0 && NAVIGATION_CAPABLE_ACTIONS.has(params.action);
@@ -1473,6 +1553,9 @@ export class BrowserBridge {
             output: shouldRedactOutput ? redactBrowserText(stdout) : stdout,
           };
         } catch (err) {
+          if (isSessionResetError(err)) {
+            this.activeTabBySession.delete(lease.sessionName);
+          }
           if (params.action === "insert_text") {
             throw sanitizeInsertTextError(err, params.value ?? "");
           }
@@ -1507,6 +1590,7 @@ export class BrowserBridge {
 
       this.leases.delete(leaseId);
       this.pausedLeases.delete(leaseId);
+      this.activeTabBySession.delete(lease.sessionName);
 
       if (lease.ephemeral) {
         await this.runForEphemeral(lease.sessionName, lease.allowedDomains, ["close"]).catch(
@@ -1525,6 +1609,7 @@ export class BrowserBridge {
 
       if (closeProfileIfLast && (!set || set.size === 0)) {
         this.profileLeases.delete(lease.profileId);
+        this.activeTabBySession.delete(lease.sessionName);
         await this.stopStream(lease.profileId);
         await this.runForProfile(lease.profileId, profileDir, ["close"]).catch(() => undefined);
       }
@@ -1545,12 +1630,15 @@ export class BrowserBridge {
 
     return this.withProfileLock(profileKey, async () => {
       const profileDir = join(this.profilesDir, profileKey);
+      const sessionName = this.getSessionName(profileKey);
       const matchedLease = this.findProfileLeaseByTarget(profileKey, safeTarget);
       const cliTarget =
         matchedLease && matchedLease.leaseId === safeTarget ? matchedLease.label : safeTarget;
+      this.activeTabBySession.delete(sessionName);
       await this.runForProfile(profileKey, profileDir, ["tab", cliTarget]);
       if (matchedLease) {
         matchedLease.lastUsedAt = Date.now();
+        this.activeTabBySession.set(sessionName, matchedLease.label);
       }
       return {
         profileId: profileKey,
@@ -1573,10 +1661,12 @@ export class BrowserBridge {
 
     return this.withProfileLock(profileKey, async () => {
       const profileDir = join(this.profilesDir, profileKey);
+      const sessionName = this.getSessionName(profileKey);
       const matchedLease = this.findProfileLeaseByTarget(profileKey, safeTarget);
       const cliTarget =
         matchedLease && matchedLease.leaseId === safeTarget ? matchedLease.label : safeTarget;
 
+      this.activeTabBySession.delete(sessionName);
       await this.runForProfile(profileKey, profileDir, ["tab", "close", cliTarget]);
 
       if (matchedLease) {
@@ -1657,7 +1747,7 @@ export class BrowserBridge {
           throw new Error(`Unknown or released browser tab lease: ${lease.leaseId}`);
         }
         lease.lastUsedAt = Date.now();
-        await this.runForLease(lease, ["tab", lease.label]);
+        await this.ensureLeaseTabFocused(lease);
         const preActionTabs =
           lease.allowedDomains.length > 0 ? await this.tryListRawTabsForLease(lease) : null;
         const { stdout } = await this.runForLease(lease, args);
@@ -1735,7 +1825,7 @@ export class BrowserBridge {
             throw new Error(`Unknown or released browser tab lease: ${existingLease.leaseId}`);
           }
           existingLease.lastUsedAt = Date.now();
-          await this.runForLease(existingLease, ["tab", existingLease.label]);
+          await this.ensureLeaseTabFocused(existingLease);
 
           const initialUrlRes = await this.runForLease(existingLease, ["get", "url"]);
           let rawUrl = initialUrlRes.stdout.trim();
@@ -1767,9 +1857,12 @@ export class BrowserBridge {
 
         try {
           const profileDir = join(this.profilesDir, profileKey);
+          const sessionName = this.getSessionName(profileKey);
           result = await this.withProfileLock(profileKey, async () => {
             if (internalLease) {
+              this.activeTabBySession.delete(sessionName);
               await this.runForProfile(profileKey, profileDir, ["tab", internalLease.label]);
+              this.activeTabBySession.set(sessionName, internalLease.label);
             }
             const urlRes = await this.runForProfile(profileKey, profileDir, ["get", "url"]);
             const rawUrl = urlRes.stdout.trim();
@@ -2126,6 +2219,7 @@ export class BrowserBridge {
     this.leases.clear();
     this.pausedLeases.clear();
     this.profileLeases.clear();
+    this.activeTabBySession.clear();
     for (const profileId of profileIds) {
       const profileDir = join(this.profilesDir, profileId);
       await this.runForProfile(profileId, profileDir, ["close"]).catch(() => undefined);
@@ -2359,6 +2453,7 @@ export class BrowserBridge {
         const rawTabs = Array.isArray(msg.tabs)
           ? msg.tabs.filter((t): t is RawAgentBrowserTab => Boolean(t && typeof t === "object"))
           : [];
+        this.syncActiveTabFromRawTabs(active.profileId, rawTabs);
         const enrichedTabs: BrowserStreamTabInfo[] = this.enrichRawTabs(
           active.profileId,
           rawTabs,
@@ -2674,6 +2769,7 @@ export class BrowserBridge {
     profileDir: string,
     runOpts?: BrowserCliRunOptions,
   ): Promise<boolean> {
+    const sessionName = this.getSessionName(profileKey);
     try {
       const { stdout } = await this.runForProfile(
         profileKey,
@@ -2683,13 +2779,81 @@ export class BrowserBridge {
         runOpts,
       );
       const parsed = tryParseJson(stdout);
-      if (!parsed || typeof parsed !== "object") return false;
+      if (!parsed || typeof parsed !== "object") {
+        this.activeTabBySession.delete(sessionName);
+        return false;
+      }
       const obj = parsed as { success?: boolean; data?: { cdpUrl?: unknown } | null; cdpUrl?: unknown };
-      if (obj.success === false) return false;
+      if (obj.success === false) {
+        this.activeTabBySession.delete(sessionName);
+        return false;
+      }
       const cdpUrl = obj.data?.cdpUrl ?? obj.cdpUrl;
-      return typeof cdpUrl === "string" && cdpUrl.length > 0;
+      const alive = typeof cdpUrl === "string" && cdpUrl.length > 0;
+      if (!alive) {
+        this.activeTabBySession.delete(sessionName);
+      }
+      return alive;
     } catch {
+      this.activeTabBySession.delete(sessionName);
       return false;
+    }
+  }
+
+  private async waitForInitialTabNavigation(
+    getUrl: () => Promise<{ stdout: string; stderr: string }>,
+    getReadyState: () => Promise<{ stdout: string; stderr: string }>,
+    waitUrl: () => Promise<unknown>,
+    waitDomReady: () => Promise<unknown>,
+  ): Promise<void> {
+    // `agent-browser tab new -- <url>` is fire-and-forget (CDP Target.createTarget) and can
+    // return while the new tab is still on `about:blank` or mid-load (especially on busy
+    // Windows CI runners or slower servers). Only invoke `wait` when the tab is still on
+    // `about:blank` or `document.readyState === "loading"` so already-loaded pages and
+    // mock executors incur zero extra `wait` calls.
+    const urlRes = await getUrl().catch(() => null);
+    const currentUrl = urlRes?.stdout.trim() ?? "";
+    if (/^about:blank$/i.test(currentUrl)) {
+      await waitUrl().catch(() => undefined);
+      await waitDomReady().catch(() => undefined);
+      return;
+    }
+    if (looksLikeBrowserUrl(currentUrl)) {
+      const stateRes = await getReadyState().catch(() => null);
+      if (/^\s*["']?loading["']?\s*$/im.test(stateRes?.stdout ?? "")) {
+        await waitDomReady().catch(() => undefined);
+      }
+    }
+  }
+
+  private async ensureLeaseTabFocused(
+    lease: InternalLease,
+    runOpts?: BrowserCliRunOptions,
+  ): Promise<void> {
+    if (this.activeTabBySession.get(lease.sessionName) === lease.label) {
+      return;
+    }
+    this.activeTabBySession.delete(lease.sessionName);
+    await this.runForLease(lease, ["tab", lease.label], runOpts);
+    this.activeTabBySession.set(lease.sessionName, lease.label);
+  }
+
+  private syncActiveTabFromRawTabs(profileKey: string, rawTabs: RawAgentBrowserTab[]): void {
+    if (rawTabs.length === 0) return;
+    const activeRaw = rawTabs.find((t) => Boolean(t.active));
+    if (!activeRaw) return;
+    const sessionName = this.getSessionName(profileKey);
+    const matched = [...this.leases.values()].find(
+      (l) =>
+        !l.ephemeral &&
+        l.profileId === profileKey &&
+        ((activeRaw.label && l.label === activeRaw.label) ||
+          (activeRaw.targetId && l.targetId && l.targetId === activeRaw.targetId)),
+    );
+    if (matched) {
+      this.activeTabBySession.set(sessionName, matched.label);
+    } else {
+      this.activeTabBySession.delete(sessionName);
     }
   }
 
@@ -2798,10 +2962,15 @@ export class BrowserBridge {
         const tabUrl = (tab.url ?? "").trim();
         if (tabUrl && tabUrl !== "about:blank" && !isUrlAllowedByDomains(tabUrl, lease.allowedDomains)) {
           const handle = tab.targetId || tab.tabId || tab.label;
+          this.activeTabBySession.delete(lease.sessionName);
           if (handle) {
             await this.runForLease(lease, ["tab", "close", handle], runOpts).catch(() => undefined);
           }
-          await this.runForLease(lease, ["tab", lease.label], runOpts).catch(() => undefined);
+          await this.runForLease(lease, ["tab", lease.label], runOpts)
+            .then(() => {
+              this.activeTabBySession.set(lease.sessionName, lease.label);
+            })
+            .catch(() => undefined);
           throw new BrowserGuardError(
             "BROWSER_DOMAIN_BLOCKED",
             `Popup tab "${redactBrowserUrl(tabUrl)}" blocked (outside allowedDomains [${lease.allowedDomains.join(", ")}])`,
@@ -2881,11 +3050,21 @@ export class BrowserBridge {
   ): Promise<{ stdout: string; stderr: string }> {
     // STRICT: NEVER pass --allowed-domains or AGENT_BROWSER_ALLOWED_DOMAINS with --profile!
     const sessionName = this.getSessionName(profileKey);
-    return this.executor.run(
-      ["--session", sessionName, "--profile", profileDir, ...args],
-      env,
-      runOpts,
-    );
+    if (args[0] === "close") {
+      this.activeTabBySession.delete(sessionName);
+    }
+    try {
+      return await this.executor.run(
+        ["--session", sessionName, "--profile", profileDir, ...args],
+        env,
+        runOpts,
+      );
+    } catch (err) {
+      if (isSessionResetError(err)) {
+        this.activeTabBySession.delete(sessionName);
+      }
+      throw err;
+    }
   }
 
   private async runForEphemeral(
@@ -2894,11 +3073,21 @@ export class BrowserBridge {
     args: string[],
     runOpts?: BrowserCliRunOptions,
   ): Promise<{ stdout: string; stderr: string }> {
+    if (args[0] === "close") {
+      this.activeTabBySession.delete(sessionName);
+    }
     const prefix = ["--session", sessionName];
     if (allowedDomains.length > 0) {
       prefix.push("--allowed-domains", allowedDomains.join(","));
     }
-    return this.executor.run([...prefix, ...args], undefined, runOpts);
+    try {
+      return await this.executor.run([...prefix, ...args], undefined, runOpts);
+    } catch (err) {
+      if (isSessionResetError(err)) {
+        this.activeTabBySession.delete(sessionName);
+      }
+      throw err;
+    }
   }
 
   private async runForLease(

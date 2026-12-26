@@ -20,6 +20,7 @@ jobs:
       run_windows: ${{ steps.filter.outputs.run_windows }}
       run_tauri_rust: ${{ steps.filter.outputs.run_tauri_rust }}
       run_win_cua_rust: ${{ steps.filter.outputs.run_win_cua_rust }}
+      run_linux_cua_rust: ${{ steps.filter.outputs.run_linux_cua_rust }}
       preview_macos_cua: ${{ steps.filter.outputs.preview_macos_cua }}
       preview_win_cua: ${{ steps.filter.outputs.preview_win_cua }}
     steps:
@@ -48,6 +49,7 @@ jobs:
               echo "run_windows=true"
               echo "run_tauri_rust=true"
               echo "run_win_cua_rust=true"
+              echo "run_linux_cua_rust=true"
               echo "preview_macos_cua=false"
               echo "preview_win_cua=false"
             } >> "${GITHUB_OUTPUT}"
@@ -66,6 +68,7 @@ jobs:
           run_windows=false
           run_tauri_rust=false
           run_win_cua_rust=false
+          run_linux_cua_rust=false
           preview_macos_cua=false
           preview_win_cua=false
 
@@ -82,6 +85,7 @@ jobs:
             run_windows=true
             run_tauri_rust=true
             run_win_cua_rust=true
+            run_linux_cua_rust=true
           fi
 
           if [ "${DIFF_OK}" = "true" ]; then
@@ -96,6 +100,7 @@ jobs:
                   run_windows=true
                   run_tauri_rust=true
                   run_win_cua_rust=true
+                  run_linux_cua_rust=true
                   ;;
               esac
               case "${file}" in
@@ -112,6 +117,11 @@ jobs:
                   ;;
               esac
               case "${file}" in
+                native/nous-cua-linux/*)
+                  run_linux_cua_rust=true
+                  ;;
+              esac
+              case "${file}" in
                 apps/desktop-tauri/*)
                   run_macos=true
                   run_windows=true
@@ -123,6 +133,7 @@ jobs:
                   run_macos=true
                   run_windows=true
                   run_win_cua_rust=true
+                  run_linux_cua_rust=true
                   ;;
               esac
               case "${file}" in
@@ -156,11 +167,12 @@ jobs:
             echo "run_windows=${run_windows}"
             echo "run_tauri_rust=${run_tauri_rust}"
             echo "run_win_cua_rust=${run_win_cua_rust}"
+            echo "run_linux_cua_rust=${run_linux_cua_rust}"
             echo "preview_macos_cua=${preview_macos_cua}"
             echo "preview_win_cua=${preview_win_cua}"
           } >> "${GITHUB_OUTPUT}"
 
-          echo "Matrix decisions: run_macos=${run_macos} run_windows=${run_windows} run_tauri_rust=${run_tauri_rust} run_win_cua_rust=${run_win_cua_rust} preview_macos_cua=${preview_macos_cua} preview_win_cua=${preview_win_cua}"
+          echo "Matrix decisions: run_macos=${run_macos} run_windows=${run_windows} run_tauri_rust=${run_tauri_rust} run_win_cua_rust=${run_win_cua_rust} run_linux_cua_rust=${run_linux_cua_rust} preview_macos_cua=${preview_macos_cua} preview_win_cua=${preview_win_cua}"
 
   verify-ubuntu:
     name: Verify (ubuntu-latest)
@@ -197,12 +209,13 @@ jobs:
           sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
 
       - name: Restore Rust Cargo cache
-        if: needs.changes.outputs.run_tauri_rust == 'true' || needs.changes.outputs.run_win_cua_rust == 'true'
+        if: needs.changes.outputs.run_tauri_rust == 'true' || needs.changes.outputs.run_win_cua_rust == 'true' || needs.changes.outputs.run_linux_cua_rust == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             apps/desktop-tauri/src-tauri
             native/nous-cua-win
+            native/nous-cua-linux
           shared-key: ci-rust-${{ runner.os }}-${{ runner.arch }}
 
       - name: Compile & test Tauri v2 desktop thin shell (Linux Rust)
@@ -212,6 +225,10 @@ jobs:
       - name: Compile & test Windows native CUA helper (Linux Rust)
         if: needs.changes.outputs.run_win_cua_rust == 'true'
         run: cargo test --manifest-path native/nous-cua-win/Cargo.toml
+
+      - name: Compile & test Linux native CUA helper (Linux Rust)
+        if: needs.changes.outputs.run_linux_cua_rust == 'true'
+        run: cargo test --manifest-path native/nous-cua-linux/Cargo.toml
 
   verify-macos:
     name: Verify (macos-15)

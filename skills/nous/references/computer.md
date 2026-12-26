@@ -1,6 +1,6 @@
 # Nous Native Desktop CUA (`nous_computer_*` MCP + `nous computer` CLI)
 
-Use Nous Native Desktop CUA for opt-in accessibility tree inspection, redacted window screenshots, and structured native GUI actions on connected macOS (`macos-ax` via `NousCuaHelper.app`) and Windows (`windows-uia` via `nous-cua-win.exe`) nodes.
+Use Nous Native Desktop CUA for opt-in accessibility tree inspection, redacted window screenshots, and structured native GUI actions on connected macOS (`macos-ax` via `NousCuaHelper.app`), Windows (`windows-uia` via `nous-cua-win.exe`), and Linux (`linux-atspi` via `nous-cua-linux`) nodes.
 
 > **Opt-in by default**: `profile.json` sets `node.desktopCua.enabled: false` by default (`DESKTOP_CUA_DISABLED`). Only enable it on nodes where native GUI control is explicitly desired.
 
@@ -91,3 +91,8 @@ nous computer action --action launch_app --app com.apple.iphonesimulator [--node
 - **Task Scheduler `InteractiveToken` Only**: `node-agent` and `nous-cua-win.exe` MUST run in the interactive user desktop session via Task Scheduler `InteractiveToken` — **never** as a non-interactive Session 0 Windows Service (Session 0 deterministically returns `WINDOWS_SESSION_0_UNSUPPORTED`).
 - **DPI & Hybrid Capture**: Embeds a `PerMonitorV2` DPI-awareness manifest, aligns window geometry with `DWMWA_EXTENDED_FRAME_BOUNDS` (`image_px` / `window_norm` reverse mapping eliminates high-DPI click drift), runs COM MTA with `IUIAutomationCacheRequest` caching, and uses WGC (`CreateFreeThreaded`) + `PrintWindow` hybrid capture.
 - **UIPI & Lock Guards**: Medium Integrity Level processes cannot drive elevated (Administrator / High IL) windows and deterministically return `ELEVATION_REQUIRED` instead of silently dropping input. Screen lock, disconnected RDP sessions, UAC Secure Desktop, protected windows, or minimized windows return `DESKTOP_SESSION_LOCKED`, `DESKTOP_SESSION_DISCONNECTED`, `SECURE_DESKTOP_ACTIVE`, `CAPTURE_PROTECTED`, or `WINDOW_MINIMIZED`.
+
+### Linux (`nous-cua-linux`, X11 + AT-SPI2)
+- **Pure-Rust Zero-C-Dev Helper**: Standalone binary (`~/.nous/tools/nous-cua-linux`, `~/.local/bin/nous-cua-linux`, or `native/nous-cua-linux/target/release/nous-cua-linux`) built with pure-Rust `x11rb` (X11 EWMH/XTest/GetImage) and `zbus` (AT-SPI2 D-Bus).
+- **Systemd-Friendly Discovery**: Automatically discovers `DISPLAY` (`/tmp/.X11-unix/X*`), `XAUTHORITY` (`/run/user/$UID/gdm/Xauthority` or `~/.Xauthority`), session D-Bus, and AT-SPI2 bus (`org.a11y.Bus.GetAddress`), and reports screen lock (`DESKTOP_SESSION_LOCKED`) or headless sessions (`NO_ACTIVE_DISPLAY`).
+- **UTF-8 / Chinese Input & Password Safety**: Uses AT-SPI2 `EditableText` / `Action` when available and falls back to XTest + pure-Rust X11 UTF-8 clipboard paste (`Ctrl+V`, or `Ctrl+Shift+V` on terminals) with automatic save/restore; scrubs `password-text` nodes to `[REDACTED_PASSWORD]` and blocks Linux password managers/keyrings (`1password`, `bitwarden`, `keepassxc`, `seahorse`, `gnome-keyring`, `kwalletmanager`, polkit agents).

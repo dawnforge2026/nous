@@ -677,7 +677,9 @@ export class NodeAgent {
             ? ("macos-ax" as const)
             : process.platform === "win32"
               ? ("windows-uia" as const)
-              : ("none" as const),
+              : process.platform === "linux"
+                ? ("linux-atspi" as const)
+                : ("none" as const),
         backgroundInput: false,
         unavailableReason: "HELPER_UNAVAILABLE" as const,
       })),
