@@ -1,0 +1,357 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { WebSocketServer, type WebSocket } from "ws";
+import {
+  assertPathNotInReadOnlyRoots,
+  evaluateAcpPermissionRequest,
+  evaluateReadOnlyRootsForAcpRequest,
+  matchReadOnlyRoot,
+  NodeAgent,
+} from "./index.js";
+
+describe("Wave A1: Profile readOnlyRoots Write Protection Guard", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    for (const fn of cleanups.splice(0).reverse()) {
+      await fn();
+    }
+  });
+
+  function makeDir(prefix: string): string {
+    const d = join(tmpdir(), `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    mkdirSync(d, { recursive: true });
+    cleanups.push(() => rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+    return d;
+  }
+
+  it("hard-denies file write/edit/delete inside readOnlyRoots (even under bypass) while keeping reads allowed", () => {
+    const base = makeDir("nous-ro-files");
+    const roRepo = join(base, "managed-repo");
+    const writableDir = join(base, "workspace");
+    const siblingDir = join(base, "managed-repo-extra");
+    mkdirSync(join(roRepo, "src"), { recursive: true });
+    mkdirSync(writableDir, { recursive: true });
+    mkdirSync(siblingDir, { recursive: true });
+    writeFileSync(join(roRepo, "src", "app.ts"), "export const v = 1;\n", "utf-8");
+
+    const readOnlyRoots = [roRepo];
+
+    // Read-only tools inside readOnlyRoots remain ALLOWED
+    const readReqs = [
+      { title: "read_file", kind: "read", rawInput: { path: join(roRepo, "src", "app.ts") } },
+      { title: "grep_search", kind: "search", rawInput: { path: roRepo, query: "export" } },
+      { title: "list_dir", kind: "read", rawInput: { dir: roRepo } },
+      { title: "view_file", rawInput: { filePath: join(roRepo, "src", "app.ts") } },
+    ];
+    for (const req of readReqs) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "auto_l1",
+        cwd: roRepo,
+        readOnlyRoots,
+        req,
+      });
+      expect(verdict.action, `expected read allowed: ${req.title}`).toBe("allow");
+    }
+
+    // Write/edit/delete tools inside readOnlyRoots -> HARD REJECT even under `policy: "bypass"`!
+    const writeReqs = [
+      { title: "edit_file", kind: "edit", rawInput: { path: join(roRepo, "src", "app.ts") } },
+      { title: "write_file", kind: "write", rawInput: { filePath: join(roRepo, "new-dir", "new.ts") } },
+      { title: "delete_file", kind: "delete", rawInput: { target: join(roRepo, "src", "app.ts") } },
+      { title: "apply_patch", kind: "patch", rawInput: { path: "src/app.ts" } }, // relative to cwd=roRepo
+      { title: "write_to_file", rawInput: { TargetFile: join(writableDir, "..", "managed-repo", "a.ts") } },
+    ];
+    for (const req of writeReqs) {
+      for (const policy of ["auto_l1", "bypass"] as const) {
+        const verdict = evaluateAcpPermissionRequest({
+          permissionLevel: "L1",
+          policy,
+          cwd: roRepo,
+          readOnlyRoots,
+          req,
+        });
+        expect(verdict, `expected hard reject (${policy}) for: ${req.title}`).toEqual({
+          action: "reject",
+          decision: "reject",
+          reason: "readonly_root_write_denied",
+        });
+      }
+    }
+
+    // Writes to writableDir and sibling prefix dir remain allowed
+    for (const allowedTarget of [join(writableDir, "ok.ts"), join(siblingDir, "ok.ts")]) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "auto_l1",
+        cwd: writableDir,
+        readOnlyRoots,
+        req: { title: "write_file", kind: "write", rawInput: { path: allowedTarget } },
+      });
+      expect(verdict.action, `expected write allowed outside readOnlyRoots: ${allowedTarget}`).toBe("allow");
+    }
+  });
+
+  it("blocks symlink and traversal escapes into readOnlyRoots and supports Windows case-insensitive paths", () => {
+    const base = makeDir("nous-ro-symlink");
+    const roRepo = join(base, "protected-repo");
+    const linkParent = join(base, "links");
+    mkdirSync(roRepo, { recursive: true });
+    mkdirSync(linkParent, { recursive: true });
+
+    const symlinkPath = join(linkParent, "alias-to-ro");
+    try {
+      symlinkSync(roRepo, symlinkPath, "dir");
+      const verdict = evaluateReadOnlyRootsForAcpRequest({
+        readOnlyRoots: [roRepo],
+        cwd: linkParent,
+        req: {
+          title: "write_file",
+          kind: "write",
+          rawInput: { path: join(symlinkPath, "nested", "new.txt") },
+        },
+      });
+      expect(verdict.blocked).toBe(true);
+      if (verdict.blocked) {
+        expect(verdict.reason).toBe("readonly_root_write_denied");
+      }
+      expect(() =>
+        assertPathNotInReadOnlyRoots(join(symlinkPath, "subdir"), [roRepo]),
+      ).toThrow(/READONLY_ROOT_FORBIDDEN/);
+    } catch {
+      // On restricted Windows environments without symlink privileges, skip only the OS symlink check
+    }
+
+    // Deterministic Windows case-insensitive path matching
+    expect(
+      matchReadOnlyRoot("c:\\Repos\\Managed\\src\\index.ts", ["C:\\repos\\managed"], {
+        platform: "win32",
+        exists: () => false,
+      }),
+    ).toBeTruthy();
+    expect(
+      matchReadOnlyRoot("C:\\Repos\\Managed-Other\\src\\index.ts", ["C:\\repos\\managed"], {
+        platform: "win32",
+        exists: () => false,
+      }),
+    ).toBeNull();
+  });
+
+  it("hard-denies mutating shell commands targeting readOnlyRoots while allowing read-only shell inspection", () => {
+    const base = makeDir("nous-ro-shell");
+    const roRepo = join(base, "ro-repo");
+    const scratch = join(base, "scratch");
+    mkdirSync(roRepo, { recursive: true });
+    mkdirSync(scratch, { recursive: true });
+
+    const readOnlyRoots = [roRepo];
+
+    // Read-only shell commands inside roRepo MUST remain allowed
+    const allowedShellCmds = [
+      "git status",
+      "git log -n 5 --oneline",
+      "git diff HEAD~1",
+      "git show HEAD",
+      "git branch -a",
+      "git stash list",
+      "rg TODO src/",
+      "cat README.md",
+      "ls -la",
+      "head -n 20 package.json",
+      "tail -n 20 package.json",
+      "find . -name '*.ts'",
+      `cp ${join(roRepo, "README.md")} ${join(scratch, "README-copy.md")}`,
+      `git status > ${join(scratch, "status.txt")}`,
+    ];
+    for (const command of allowedShellCmds) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "auto_l1",
+        cwd: roRepo,
+        readOnlyRoots,
+        req: { title: `Run shell: ${command}`, kind: "execute", rawInput: { command } },
+      });
+      expect(verdict.action, `expected read-only shell allowed: ${command}`).toBe("allow");
+    }
+
+    // Mutating shell commands inside/targeting roRepo MUST be hard rejected (even under bypass!)
+    const blockedShellCmds = [
+      { cwd: roRepo, command: 'git commit -m "sneaky"' },
+      { cwd: roRepo, command: "git apply /tmp/x.patch" },
+      { cwd: roRepo, command: "git checkout -b hack" },
+      { cwd: roRepo, command: "git reset HEAD~1" },
+      { cwd: roRepo, command: "git merge feature" },
+      { cwd: roRepo, command: "git rebase main" },
+      { cwd: roRepo, command: "git cherry-pick abc123" },
+      { cwd: roRepo, command: "git stash push" },
+      { cwd: roRepo, command: "git add ." },
+      { cwd: scratch, command: `git -C ${roRepo} commit -m "via -C"` },
+      { cwd: scratch, command: `cd ${roRepo} && git add .` },
+      { cwd: roRepo, command: "rm -f README.md" },
+      { cwd: scratch, command: `rm -f ${join(roRepo, "README.md")}` },
+      { cwd: scratch, command: `mv ${join(roRepo, "a.txt")} ${join(scratch, "b.txt")}` },
+      { cwd: scratch, command: `cp ${join(scratch, "a.txt")} ${join(roRepo, "b.txt")}` },
+      { cwd: roRepo, command: "echo pwn > hacked.txt" },
+      { cwd: scratch, command: `echo pwn >> ${join(roRepo, "hacked.txt")}` },
+      { cwd: roRepo, command: "echo pwn | tee hacked.txt" },
+      { cwd: roRepo, command: "sed -i 's/a/b/g' src/app.ts" },
+      { cwd: roRepo, command: "perl -pi -e 's/a/b/g' src/app.ts" },
+      { cwd: roRepo, command: "patch -p1 < /tmp/fix.patch" },
+      { cwd: roRepo, command: "chmod +x script.sh" },
+      { cwd: roRepo, command: "chown root:root file.txt" },
+      { cwd: scratch, command: `bash -c "rm -f ${join(roRepo, "README.md")}"` },
+    ];
+    for (const tc of blockedShellCmds) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "bypass",
+        cwd: tc.cwd,
+        readOnlyRoots,
+        req: { title: "Run shell", kind: "execute", rawInput: { command: tc.command } },
+      });
+      expect(verdict, `expected hard reject for mutating command: ${tc.command}`).toEqual({
+        action: "reject",
+        decision: "reject",
+        reason: "readonly_root_write_denied",
+      });
+    }
+  });
+
+  it("preserves non-special Windows backslashes inside double quotes for bash -c, redirections, and dd targeting readOnlyRoots", () => {
+    const winRoRoot = "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\nous-ro-shell\\ro-repo";
+    const winScratch = "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\nous-ro-shell\\scratch";
+    const winOpts = { platform: "win32" as const, exists: () => false };
+
+    const blockedWinCmds = [
+      `bash -c "rm -f ${winRoRoot}\\README.md"`,
+      `bash -c "rm -f C:\\\\Users\\\\ADMINI~1\\\\AppData\\\\Local\\\\Temp\\\\nous-ro-shell\\\\ro-repo\\\\README.md"`,
+      `bash -c "rm -f \\"${winRoRoot}\\file with spaces.md\\""`,
+      `echo pwn > "${winRoRoot}\\hacked.txt"`,
+      `bash -c "echo pwn > \\"${winRoRoot}\\hacked.txt\\""`,
+      `dd if=/dev/zero of=${winRoRoot}\\disk.img`,
+    ];
+
+    for (const command of blockedWinCmds) {
+      const verdict = evaluateReadOnlyRootsForAcpRequest({
+        readOnlyRoots: [winRoRoot],
+        cwd: winScratch,
+        req: { title: "Run shell", kind: "execute", rawInput: { command } },
+        pathOpts: winOpts,
+      });
+      expect(verdict.blocked, `expected Windows command blocked: ${command}`).toBe(true);
+      if (verdict.blocked) {
+        expect(verdict.reason).toBe("readonly_root_write_denied");
+      }
+    }
+
+    // Mutating a Windows path OUTSIDE readOnlyRoots inside double-quoted bash -c stays allowed
+    const allowedOutside = evaluateReadOnlyRootsForAcpRequest({
+      readOnlyRoots: [winRoRoot],
+      cwd: winScratch,
+      req: {
+        title: "Run shell",
+        kind: "execute",
+        rawInput: { command: `bash -c "rm -f ${winScratch}\\ok.txt"` },
+      },
+      pathOpts: winOpts,
+    });
+    expect(allowedOutside.blocked).toBe(false);
+  });
+
+  it("blocks NodeAgent worktree.create and worktree.clone_cow RPCs with READONLY_ROOT_FORBIDDEN while allowing read RPCs", async () => {
+    const base = makeDir("nous-ro-rpc");
+    const roRepo = join(base, "ro-repo");
+    const worktreesDir = join(base, "worktrees");
+    const keyDir = join(base, "keys");
+    mkdirSync(roRepo, { recursive: true });
+    mkdirSync(worktreesDir, { recursive: true });
+
+    // Initialize a real git repo in roRepo
+    execFileSync("git", ["init", "-b", "main"], { cwd: roRepo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: roRepo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: roRepo, stdio: "ignore" });
+    writeFileSync(join(roRepo, "README.md"), "# ReadOnly Repo\n", "utf-8");
+    execFileSync("git", ["add", "README.md"], { cwd: roRepo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: roRepo, stdio: "ignore" });
+
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    cleanups.push(() => new Promise<void>((r) => wss.close(() => r())));
+    await new Promise<void>((r) => wss.once("listening", () => r()));
+    const port = (wss.address() as { port: number }).port;
+
+    let nodeWs: WebSocket | null = null;
+    const pendingRpcReplies = new Map<string, (res: Record<string, unknown>) => void>();
+    let rpcSeq = 1;
+
+    wss.on("connection", (ws) => {
+      nodeWs = ws;
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf-8")) as Record<string, unknown>;
+        if (typeof msg.id === "string" && pendingRpcReplies.has(msg.id)) {
+          const resolve = pendingRpcReplies.get(msg.id)!;
+          pendingRpcReplies.delete(msg.id);
+          resolve(msg);
+          return;
+        }
+        if (msg.method === "node.register") {
+          ws.send(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true } }));
+        }
+      });
+      ws.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          priority: "control",
+          method: "node.challenge",
+          params: { nonce: "nonce-ro-test" },
+        }),
+      );
+    });
+
+    const callRpc = (method: string, params: unknown): Promise<Record<string, unknown>> =>
+      new Promise((resolve) => {
+        const id = `rpc-${rpcSeq++}`;
+        pendingRpcReplies.set(id, resolve);
+        nodeWs!.send(JSON.stringify({ jsonrpc: "2.0", id, priority: "normal", method, params }));
+      });
+
+    const agent = new NodeAgent({
+      nodeId: "node-ro-guard-test",
+      hubWsUrl: `ws://127.0.0.1:${port}`,
+      keyDir,
+      allowedRoots: [base],
+      readOnlyRoots: [roRepo],
+      heartbeatIntervalMs: 60_000,
+    });
+    cleanups.push(() => agent.stop());
+    await agent.start();
+
+    // Read RPCs against roRepo succeed
+    const readRes = await callRpc("repo.read_file", { repoRoot: roRepo, relPath: "README.md" });
+    expect(readRes.error).toBeUndefined();
+    expect((readRes.result as { content: string }).content).toContain("# ReadOnly Repo");
+
+    const listWtRes = await callRpc("worktree.list", { repoPath: roRepo });
+    expect(listWtRes.error).toBeUndefined();
+
+    // worktree.create targeting roRepo as repoPath -> READONLY_ROOT_FORBIDDEN
+    const createRes = await callRpc("worktree.create", {
+      repoPath: roRepo,
+      worktreePath: join(worktreesDir, "wt-1"),
+      branch: "feat/ro-test",
+    });
+    expect((createRes.error as { message: string }).message).toContain("READONLY_ROOT_FORBIDDEN");
+
+    // worktree.clone_cow targeting roRepo as source or target -> READONLY_ROOT_FORBIDDEN
+    const cloneRes = await callRpc("worktree.clone_cow", {
+      repoPath: roRepo,
+      sourceWorktreePath: roRepo,
+      targetWorktreePath: join(worktreesDir, "wt-clone"),
+      branch: "feat/ro-clone",
+    });
+    expect((cloneRes.error as { message: string }).message).toContain("READONLY_ROOT_FORBIDDEN");
+  }, 20_000);
+});

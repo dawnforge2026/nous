@@ -146,7 +146,7 @@ export class OutboxService {
                    WHERE id = ?`,
                 )
                 .run(now, sess.id);
-              this.ctx.liveStepUsageBySession.delete(sess.id);
+              this.ctx.clearLiveStepState(sess.id);
             }
             published.push(
               this.ctx.appendEventInTx(

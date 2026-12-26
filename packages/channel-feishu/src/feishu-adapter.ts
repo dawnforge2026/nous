@@ -102,6 +102,58 @@ export const FEISHU_CAPABILITIES: ChannelCapabilities = {
 const MAX_MERGE_FORWARD_DEPTH = 4;
 const MAX_THREAD_REPLY_TARGETS = 5_000;
 const CARD_ACTION_CALLBACK_BUDGET_MS = 1_500;
+export const MAX_POST_EMBEDDED_IMAGES = 10;
+export const MAX_INBOUND_IMAGE_BYTES = 20 * 1024 * 1024;
+
+function detectImageMimeFromBytes(data: Buffer, fallback = "image/png"): string {
+  if (data.byteLength >= 8) {
+    if (
+      data[0] === 0x89 &&
+      data[1] === 0x50 &&
+      data[2] === 0x4e &&
+      data[3] === 0x47 &&
+      data[4] === 0x0d &&
+      data[5] === 0x0a &&
+      data[6] === 0x1a &&
+      data[7] === 0x0a
+    ) {
+      return "image/png";
+    }
+    if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) {
+      return "image/jpeg";
+    }
+    if (
+      data[0] === 0x47 &&
+      data[1] === 0x49 &&
+      data[2] === 0x46 &&
+      data[3] === 0x38
+    ) {
+      return "image/gif";
+    }
+    if (
+      data.byteLength >= 12 &&
+      data[0] === 0x52 &&
+      data[1] === 0x49 &&
+      data[2] === 0x46 &&
+      data[3] === 0x46 &&
+      data[8] === 0x57 &&
+      data[9] === 0x45 &&
+      data[10] === 0x42 &&
+      data[11] === 0x50
+    ) {
+      return "image/webp";
+    }
+  }
+  return fallback;
+}
+
+function imageExtensionForMime(mimeType: string): string {
+  const base = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (base === "image/jpeg" || base === "image/jpg") return "jpg";
+  if (base === "image/webp") return "webp";
+  if (base === "image/gif") return "gif";
+  return "png";
+}
 
 interface LarkApiResponseLike {
   code?: number;
@@ -376,9 +428,10 @@ export function createLarkSdkTransport(opts: {
       for await (const chunk of stream) {
         chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
       }
+      const data = Buffer.concat(chunks);
       return {
-        data: Buffer.concat(chunks),
-        mimeType: type === "image" ? "image/png" : "application/octet-stream",
+        data,
+        mimeType: type === "image" ? detectImageMimeFromBytes(data, "image/png") : "application/octet-stream",
       };
     },
 
@@ -837,17 +890,24 @@ export class FeishuChannelAdapter implements ChannelAdapter {
             fileKey: parsed.image_key,
             type: "image",
           });
-          const uploaded = await this.artifactBridge.upload({
-            data: resource.data,
-            mimeType: resource.mimeType,
-            filename: resource.filename ?? `${parsed.image_key}.png`,
-          });
-          attachments.push({
-            kind: "image",
-            artifactId: uploaded.artifactId,
-            mime: uploaded.mimeType,
-            filename: resource.filename ?? `${parsed.image_key}.png`,
-          });
+          if (resource.data.byteLength <= MAX_INBOUND_IMAGE_BYTES) {
+            const filename =
+              resource.filename ??
+              `${parsed.image_key}.${imageExtensionForMime(resource.mimeType)}`;
+            const uploaded = await this.artifactBridge.upload({
+              data: resource.data,
+              mimeType: resource.mimeType,
+              filename,
+            });
+            attachments.push({
+              kind: "image",
+              artifactId: uploaded.artifactId,
+              mime: uploaded.mimeType,
+              filename,
+            });
+          } else {
+            text = "[image: skipped oversized attachment]";
+          }
         } catch {
           text = "[image: download failed]";
         }
@@ -878,7 +938,37 @@ export class FeishuChannelAdapter implements ChannelAdapter {
         }
       }
     } else if (evt.messageType === "post") {
-      text = extractPostPlainText(parsed);
+      const extracted = extractPostContent(parsed);
+      if (extracted.imageKeys.length > 0 && this.transport.downloadResource && this.artifactBridge) {
+        for (const imageKey of extracted.imageKeys) {
+          try {
+            const resource = await this.transport.downloadResource({
+              messageId: evt.messageId,
+              fileKey: imageKey,
+              type: "image",
+            });
+            if (resource.data.byteLength > MAX_INBOUND_IMAGE_BYTES) {
+              continue;
+            }
+            const filename =
+              resource.filename ?? `${imageKey}.${imageExtensionForMime(resource.mimeType)}`;
+            const uploaded = await this.artifactBridge.upload({
+              data: resource.data,
+              mimeType: resource.mimeType,
+              filename,
+            });
+            attachments.push({
+              kind: "image",
+              artifactId: uploaded.artifactId,
+              mime: uploaded.mimeType,
+              filename,
+            });
+          } catch {
+            // Non-fatal: continue downloading remaining embedded post images and preserve text
+          }
+        }
+      }
+      text = extracted.text || (attachments.length > 0 ? "[image]" : "[post]");
     } else if (evt.messageType === "merge_forward") {
       text = await this.expandMergeForward(evt.messageId, 0, new Set());
     } else {
@@ -1005,22 +1095,102 @@ export class FeishuChannelAdapter implements ChannelAdapter {
   }
 }
 
-function extractPostPlainText(post: Record<string, unknown>): string {
-  const lines: string[] = [];
-  if (typeof post.title === "string" && post.title.trim()) {
-    lines.push(post.title.trim());
+function resolvePostLocaleBody(post: Record<string, unknown>): Record<string, unknown> {
+  if (Array.isArray(post.content) || typeof post.title === "string") {
+    return post;
   }
-  const content = post.content;
+  const preferredKeys = ["zh_cn", "en_us", "ja_jp"];
+  for (const key of preferredKeys) {
+    const cand = post[key];
+    if (cand && typeof cand === "object" && !Array.isArray(cand)) {
+      const rec = cand as Record<string, unknown>;
+      if (Array.isArray(rec.content) || typeof rec.title === "string") {
+        return rec;
+      }
+    }
+  }
+  for (const value of Object.values(post)) {
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      const rec = value as Record<string, unknown>;
+      if (Array.isArray(rec.content) || typeof rec.title === "string") {
+        return rec;
+      }
+    }
+  }
+  return post;
+}
+
+export function extractPostContent(
+  post: Record<string, unknown>,
+  maxImages = MAX_POST_EMBEDDED_IMAGES,
+): { text: string; imageKeys: string[] } {
+  const body = resolvePostLocaleBody(post);
+  const lines: string[] = [];
+  const imageKeys: string[] = [];
+  const seenImageKeys = new Set<string>();
+
+  if (typeof body.title === "string" && body.title.trim()) {
+    lines.push(body.title.trim());
+  }
+
+  const content = body.content;
   if (Array.isArray(content)) {
     for (const row of content) {
       if (!Array.isArray(row)) continue;
-      const rowText = row
-        .map((node: Record<string, unknown>) =>
-          typeof node.text === "string" ? node.text : "",
-        )
-        .join("");
-      if (rowText.trim()) lines.push(rowText.trim());
+      const fragments: string[] = [];
+      for (const rawNode of row) {
+        if (!rawNode || typeof rawNode !== "object" || Array.isArray(rawNode)) continue;
+        const node = rawNode as Record<string, unknown>;
+        const tag = typeof node.tag === "string" ? node.tag.trim().toLowerCase() : "";
+
+        if (tag === "img" || (!tag && typeof node.image_key === "string")) {
+          const imageKey = typeof node.image_key === "string" ? node.image_key.trim() : "";
+          if (imageKey && !seenImageKeys.has(imageKey) && imageKeys.length < maxImages) {
+            seenImageKeys.add(imageKey);
+            imageKeys.push(imageKey);
+          }
+          continue;
+        }
+
+        if (tag === "a") {
+          const label = typeof node.text === "string" ? node.text.trim() : "";
+          const href = typeof node.href === "string" ? node.href.trim() : "";
+          if (label && href && label !== href) {
+            fragments.push(`${label} (${href})`);
+          } else if (label || href) {
+            fragments.push(label || href);
+          }
+          continue;
+        }
+
+        if (tag === "at") {
+          const userName =
+            typeof node.user_name === "string" && node.user_name.trim()
+              ? `@${node.user_name.trim()}`
+              : typeof node.text === "string"
+                ? node.text
+                : "";
+          if (userName) fragments.push(userName);
+          continue;
+        }
+
+        if (typeof node.text === "string") {
+          fragments.push(node.text);
+        }
+      }
+      const rowText = fragments.join("").trim();
+      if (rowText) {
+        lines.push(rowText);
+      }
     }
   }
-  return lines.join("\n") || "[post]";
+
+  return {
+    text: lines.join("\n"),
+    imageKeys,
+  };
+}
+
+function extractPostPlainText(post: Record<string, unknown>): string {
+  return extractPostContent(post).text || "[post]";
 }

@@ -682,10 +682,13 @@ export class ObservatoryService {
           }
 
           const live = this.ctx.liveStepUsageBySession.get(s.id);
+          const unflushedIn = live ? Math.max(0, live.inputTokens - (live.flushedInputTokens ?? 0)) : 0;
+          const unflushedCached = live ? Math.max(0, live.cachedTokens - (live.flushedCachedTokens ?? 0)) : 0;
+          const unflushedOut = live ? Math.max(0, live.outputTokens - (live.flushedOutputTokens ?? 0)) : 0;
           const q = computeTokenQuadrant({
-            inputTokens: s.totalInputTokens + (live?.inputTokens ?? 0),
-            cachedTokens: s.totalCachedTokens + (live?.cachedTokens ?? 0),
-            outputTokens: s.totalOutputTokens + (live?.outputTokens ?? 0),
+            inputTokens: s.totalInputTokens + unflushedIn,
+            cachedTokens: s.totalCachedTokens + unflushedCached,
+            outputTokens: s.totalOutputTokens + unflushedOut,
           });
           grossInput += q.grossInput;
           cachedInput += q.cachedInput;

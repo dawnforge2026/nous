@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  parseSubagentCallId,
   SessionPlanSnapshotSchema,
   type McpToolGroup,
   type PermissionLevel,
@@ -283,7 +284,13 @@ export class SessionForkService {
         const finalPayloadJson = JSON.stringify(finalPayload);
 
         if (row.kind === "tool_call") {
-          stepCount += 1;
+          const isSubagent = Boolean(
+            payloadObj?.isSubagentTool === true ||
+              (typeof payloadObj?.callId === "string" && parseSubagentCallId(payloadObj.callId)),
+          );
+          if (!isSubagent) {
+            stepCount += 1;
+          }
         } else if (row.kind === "usage" && payloadObj) {
           const rawInput =
             typeof payloadObj.inputTokens === "number" && Number.isFinite(payloadObj.inputTokens)

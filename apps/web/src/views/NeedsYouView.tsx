@@ -45,6 +45,7 @@ import {
   hubFetch,
   replyTerminalAttention,
   retryFailedJob,
+  type ApprovalDecision,
   type BotSummary,
   type BrowserTakeoverRecord,
   type DecisionRequestRecord,
@@ -211,7 +212,7 @@ export function NeedsYouView({
   async function handleResolveApproval(
     approvalId: string,
     sessionId: string,
-    decision: "allow_once" | "allow_session" | "reject",
+    decision: ApprovalDecision,
   ) {
     setBusyId(approvalId);
     try {
@@ -219,7 +220,15 @@ export function NeedsYouView({
         method: "POST",
         body: JSON.stringify({ sessionId, decision, resolvedBy: "owner-cockpit" }),
       });
-      toast.success(decision === "reject" ? "已拒绝操作" : "已批准操作");
+      toast.success(
+        decision === "reject"
+          ? "已拒绝操作"
+          : decision === "allow_tree"
+            ? "已批准操作（本任务树生效）"
+            : decision === "allow_session"
+              ? "已批准操作（本会话生效）"
+              : "已批准操作",
+      );
       triggerInboxRefresh();
     } catch (err) {
       const isSessionMissing =
@@ -1102,15 +1111,17 @@ export function NeedsYouView({
                 const snippet = item.matchedSnippet?.trim() || "";
                 const commandPreview = item.commandPreview?.trim() || "";
                 const showSeparateCommand = Boolean(commandPreview && commandPreview !== snippet);
+                const isHardL2 = Boolean(item.denyAllowSession === true || item.riskTier === "hard_l2");
 
                 return (
                   <div
                     key={item.approvalId}
+                    data-testid="needs-you-approval-card"
                     style={{
-                      border: "1px solid var(--status-warn)",
+                      border: `1px solid ${isHardL2 ? "var(--status-danger)" : "var(--status-warn)"}`,
                       borderRadius: "var(--radius-md)",
                       padding: 15,
-                      background: "var(--status-warn-bg)",
+                      background: isHardL2 ? "var(--status-danger-bg)" : "var(--status-warn-bg)",
                       display: "flex",
                       flexDirection: "column",
                       gap: 10,
@@ -1119,6 +1130,12 @@ export function NeedsYouView({
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         <strong style={{ fontSize: 13.5 }}>{item.toolName}</strong>
+                        <span
+                          className={`ui-badge ${isHardL2 ? "ui-badge-danger" : "ui-badge-warn"}`}
+                          data-testid="approval-risk-tier"
+                        >
+                          {isHardL2 ? "高危必审" : "常规审批"}
+                        </span>
                         <span className="ui-badge">{botById.get(item.botId)?.name ?? item.botId}</span>
                         {item.matchedRule && (
                           <span
@@ -1127,6 +1144,15 @@ export function NeedsYouView({
                             title={`触发安全策略规则：${item.matchedRule}`}
                           >
                             规则: {item.matchedRule}
+                          </span>
+                        )}
+                        {item.grantScopeHint && (
+                          <span
+                            className="ui-badge mono"
+                            data-testid="approval-scope-hint"
+                            title="授权作用域提示"
+                          >
+                            {item.grantScopeHint}
                           </span>
                         )}
                         <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
@@ -1203,7 +1229,7 @@ export function NeedsYouView({
                       </pre>
                     )}
 
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <button
                         type="button"
                         className="ui-btn ui-btn-primary ui-btn-sm"
@@ -1212,14 +1238,30 @@ export function NeedsYouView({
                       >
                         仅本次允许
                       </button>
-                      <button
-                        type="button"
-                        className="ui-btn ui-btn-sm"
-                        disabled={busyId === item.approvalId}
-                        onClick={() => void handleResolveApproval(item.approvalId, item.sessionId, "allow_session")}
-                      >
-                        本会话允许
-                      </button>
+                      {!isHardL2 && (
+                        <>
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn-sm"
+                            data-testid="approval-allow-session-btn"
+                            disabled={busyId === item.approvalId}
+                            onClick={() => void handleResolveApproval(item.approvalId, item.sessionId, "allow_session")}
+                          >
+                            {item.matchedRule
+                              ? `本会话允许同类（${item.matchedRule}）`
+                              : "本会话允许同类"}
+                          </button>
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn-sm"
+                            data-testid="approval-allow-tree-btn"
+                            disabled={busyId === item.approvalId}
+                            onClick={() => void handleResolveApproval(item.approvalId, item.sessionId, "allow_tree")}
+                          >
+                            本任务树允许
+                          </button>
+                        </>
+                      )}
                       <button
                         type="button"
                         className="ui-btn ui-btn-danger ui-btn-sm"
@@ -1228,6 +1270,11 @@ export function NeedsYouView({
                       >
                         拒绝
                       </button>
+                      {isHardL2 && (
+                        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          高危操作仅支持单次确认
+                        </span>
+                      )}
                     </div>
                   </div>
                 );

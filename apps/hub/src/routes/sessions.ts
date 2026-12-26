@@ -8,21 +8,61 @@ import {
 } from "@nous/core-engine";
 import { redactSecrets } from "@nous/knowledge";
 import {
+  ApprovalGrantScopeKindSchema,
   ApprovalResolutionSchema,
   RollbackSessionRequestSchema,
   SessionUpdateInputSchema,
   WorktreeLiveDiffModeSchema,
   type RollbackRestoreSummary,
   type WorktreeLiveDiffResult,
+  type WorktreeStatus,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
 import { SubmitTurnRequestSchema } from "../utils/http-helpers.js";
 import {
   assertSafeGitRef,
   classifyNodeFsRpcError,
+  hasGitPathSegment,
   isPathPlatformCompatible,
   isUnderRemoteRoot,
+  normalizeRemotePath,
 } from "../utils/path-git.js";
+
+function resignEventPayloadArtifacts(
+  payload: unknown,
+  reqBaseUrl: string,
+  ctx: HubContext,
+): unknown {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return payload;
+  }
+  const obj = payload as Record<string, unknown>;
+  if (!Array.isArray(obj.artifacts) || obj.artifacts.length === 0) {
+    return payload;
+  }
+  let changed = false;
+  const refreshed = obj.artifacts.map((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      return entry;
+    }
+    const rec = entry as Record<string, unknown>;
+    const artifactId = typeof rec.artifactId === "string" ? rec.artifactId.trim() : "";
+    if (!artifactId) return entry;
+    const stored = ctx.artifacts.getMeta(artifactId);
+    if (!stored) return entry;
+    const freshToken = ctx.artifacts.signToken(stored.id);
+    const freshUrl = `${reqBaseUrl}/api/v1/artifacts/${encodeURIComponent(stored.id)}?token=${encodeURIComponent(freshToken)}`;
+    changed = true;
+    return {
+      ...rec,
+      mime: typeof rec.mime === "string" && rec.mime.trim() ? rec.mime : stored.mimeType,
+      byteSize: typeof rec.byteSize === "number" ? rec.byteSize : stored.byteSize,
+      sha256: typeof rec.sha256 === "string" && rec.sha256.trim() ? rec.sha256 : stored.sha256,
+      downloadUrl: freshUrl,
+    };
+  });
+  return changed ? { ...obj, artifacts: refreshed } : payload;
+}
 
 export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
   // MUST be registered BEFORE /api/v1/sessions/:id!
@@ -50,6 +90,9 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     });
   });
 
+  const isActiveTurnStatus = (status: string): boolean =>
+    status === "running" || status === "awaiting_approval" || status === "checkpointing";
+
   app.get("/api/v1/sessions", (c) => {
     const archivedParam = c.req.query("archived");
     const archived =
@@ -64,17 +107,22 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       ? (ctx.orchestrator.getBotByNameOrId(rawBotId)?.id ?? rawBotId)
       : undefined;
     const hasOpts = archived !== undefined || Boolean(workstreamId) || Boolean(botId);
-    const sessions = ctx.orchestrator
-      .listSessions(
-        hasOpts
-          ? {
-              ...(archived !== undefined ? { archived } : {}),
-              ...(workstreamId ? { workstreamId } : {}),
-              ...(botId ? { botId } : {}),
-            }
-          : undefined,
-      )
-      .map((s) => ctx.services.turnLifecycle.mergeLiveSessionUsage(s));
+    const rawSessions = ctx.orchestrator.listSessions(
+      hasOpts
+        ? {
+            ...(archived !== undefined ? { archived } : {}),
+            ...(workstreamId ? { workstreamId } : {}),
+            ...(botId ? { botId } : {}),
+          }
+        : undefined,
+    );
+    const activeIds = rawSessions.filter((s) => isActiveTurnStatus(s.status)).map((s) => s.id);
+    const activeStarts = ctx.orchestrator.getActiveTurnStartedAtMap(activeIds);
+    const sessions = rawSessions.map((s) => {
+      const merged = ctx.services.turnLifecycle.mergeLiveSessionUsage(s);
+      const startedAt = activeStarts.get(s.id);
+      return startedAt !== undefined ? { ...merged, activeTurnStartedAt: startedAt } : merged;
+    });
     return c.json({ sessions });
   });
 
@@ -84,7 +132,52 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     if (!session) {
       return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
     }
-    return c.json({ session: ctx.services.turnLifecycle.mergeLiveSessionUsage(session) });
+    const merged = ctx.services.turnLifecycle.mergeLiveSessionUsage(session);
+    const activeTurnStartedAt = isActiveTurnStatus(session.status)
+      ? ctx.orchestrator.getActiveTurnStartedAt(sessionId)
+      : null;
+    const liveSnapshot = isActiveTurnStatus(session.status)
+      ? ctx.services.outboxAndEvents.getLiveThinkingSnapshot(sessionId)
+      : null;
+    return c.json({
+      session: {
+        ...merged,
+        ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
+      },
+      ...(liveSnapshot?.thinkingText ? { liveThinking: liveSnapshot.thinkingText } : {}),
+      ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
+    });
+  });
+
+  app.get("/api/v1/sessions/:id/archive-preview", (c) => {
+    const sessionId = c.req.param("id");
+    const session = ctx.orchestrator.getSession(sessionId);
+    if (!session) {
+      return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+    }
+    const preview = ctx.orchestrator.computeArchiveLeakGuardSummary(sessionId, [sessionId]);
+    return c.json(preview);
+  });
+
+  app.post("/api/v1/sessions/:id/refresh-title", (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const result = ctx.orchestrator.refreshSessionTitleFromGoal(sessionId);
+      return c.json({
+        ok: true,
+        updated: result.updated,
+        title: result.title,
+        session: ctx.services.turnLifecycle.mergeLiveSessionUsage(result.session),
+      });
+    } catch (err) {
+      if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
+        return c.json({ error: err.code, message: err.message }, 404);
+      }
+      if (err instanceof GuardrailError) {
+        return c.json({ error: err.code, message: err.message }, 400);
+      }
+      throw err;
+    }
   });
 
   app.get("/api/v1/sessions/:id/rollover-chain", (c) => {
@@ -161,27 +254,126 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         }
       }
 
+      if (parsed.baseRef) {
+        assertSafeGitRef(parsed.baseRef, "baseRef");
+      }
+      if (parsed.branchName) {
+        assertSafeGitRef(parsed.branchName, "branchName");
+      }
+
+      const sessionNode = ctx.orchestrator.getNode(existing.nodeId);
+      const validateNodePath = (candidate: string, label: string) => {
+        if (
+          hasGitPathSegment(candidate) ||
+          (sessionNode && hasGitPathSegment(normalizeRemotePath(sessionNode.platform, candidate)))
+        ) {
+          return c.json(
+            {
+              error: "INVALID_PATH",
+              message: `${label} "${candidate}" contains a disallowed .git path segment.`,
+            },
+            400,
+          );
+        }
+        if (
+          sessionNode &&
+          (!isPathPlatformCompatible(sessionNode.platform, candidate) ||
+            (sessionNode.allowedRoots.length > 0 &&
+              !isUnderRemoteRoot(sessionNode.platform, candidate, sessionNode.allowedRoots)))
+        ) {
+          return c.json(
+            {
+              error: "PATH_OUTSIDE_ALLOWED_ROOTS",
+              message: `${label} "${candidate}" is outside allowedRoots for node "${sessionNode.id}".`,
+            },
+            400,
+          );
+        }
+        return null;
+      };
+
+      if (typeof parsed.worktreePath === "string") {
+        const pathErr = validateNodePath(parsed.worktreePath, "Worktree path");
+        if (pathErr) return pathErr;
+      }
+      if (typeof parsed.repoPath === "string") {
+        const pathErr = validateNodePath(parsed.repoPath, "Repository path");
+        if (pathErr) return pathErr;
+      }
+
+      // Best-effort live Git inspection when binding a worktree path on an online node
+      let enrichedPatch = parsed;
+      if (
+        typeof parsed.worktreePath === "string" &&
+        sessionNode &&
+        ctx.nodeBridge.isNodeConnected(sessionNode.id) &&
+        (parsed.branchName === undefined || parsed.repoPath === undefined)
+      ) {
+        const liveStatus = await ctx.nodeBridge
+          .callNodeRpc<WorktreeStatus>(
+            sessionNode.id,
+            "worktree.status",
+            { worktreePath: parsed.worktreePath, includeRefs: true },
+            { priority: "normal", timeoutMs: 5_000 },
+          )
+          .catch(() => null);
+        if (liveStatus && liveStatus.exists !== false) {
+          enrichedPatch = {
+            ...parsed,
+            ...(parsed.branchName === undefined && liveStatus.branch
+              ? { branchName: liveStatus.branch }
+              : {}),
+            ...(parsed.repoPath === undefined && liveStatus.repoPath
+              ? { repoPath: liveStatus.repoPath }
+              : {}),
+          };
+        }
+      }
+
       let updatedSessionIds: string[] | undefined;
       let session: SessionRecord | null;
-      if (parsed.workstreamId !== undefined && includeSubtree) {
+      if (enrichedPatch.workstreamId !== undefined && includeSubtree) {
         const bindRes = ctx.orchestrator.bindSessionToWorkstream(
           sessionId,
-          parsed.workstreamId ?? null,
+          enrichedPatch.workstreamId ?? null,
           { includeSubtree: true },
         );
         updatedSessionIds = bindRes.updatedSessionIds;
-        const { workstreamId: _ignoredWsId, ...restPatch } = parsed;
+        const { workstreamId: _ignoredWsId, ...restPatch } = enrichedPatch;
         session =
           Object.keys(restPatch).length > 0
             ? ctx.orchestrator.updateSession(sessionId, restPatch)
             : ctx.orchestrator.getSession(sessionId);
       } else {
-        session = ctx.orchestrator.updateSession(sessionId, parsed);
+        session = ctx.orchestrator.updateSession(sessionId, enrichedPatch);
       }
       if (!session) {
         return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
       }
+      let cancelledWakeupsCount = 0;
       if (parsed.archived === true && session.archived) {
+        if (parsed.cancelPendingWakeups === true) {
+          const leak = ctx.orchestrator.computeArchiveLeakGuardSummary(sessionId, [sessionId]);
+          cancelledWakeupsCount = ctx.orchestrator.cancelPendingWakeupsForSessions(
+            leak.chainSessionIds,
+          );
+          if (cancelledWakeupsCount > 0) {
+            ctx.broadcastUi({
+              scope: "durable",
+              event: {
+                kind: "cron_updated",
+                sessionId,
+                payload: {
+                  action: "cancelled",
+                  reason: "session_archived",
+                  sessionId,
+                  cancelledWakeupsCount,
+                },
+                createdAt: Date.now(),
+              },
+            });
+          }
+        }
         ctx.services.browser.reclaimSessionBrowserLeases(sessionId);
         if (
           ctx.services.browser.cleanupSessionTakeoverRuntimeState(sessionId, {
@@ -207,8 +399,9 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         }
       }
       return c.json({
-        session,
+        session: ctx.services.turnLifecycle.mergeLiveSessionUsage(session),
         ...(updatedSessionIds ? { updatedSessionIds } : {}),
+        ...(cancelledWakeupsCount > 0 ? { cancelledWakeupsCount } : {}),
       });
     } catch (err) {
       if (err instanceof GuardrailError) {
@@ -525,38 +718,50 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
           }) > 0
         : false;
     const rawSession = ctx.orchestrator.getSession(sessionId);
-    const safeSession = rawSession
-      ? ctx.services.turnLifecycle.redactSessionContinuityBrief(rawSession)
+    const isRunningSession = Boolean(rawSession && isActiveTurnStatus(rawSession.status));
+    const activeTurnStartedAt = isRunningSession
+      ? ctx.orchestrator.getActiveTurnStartedAt(sessionId)
       : null;
+    const liveSnapshot = isRunningSession
+      ? ctx.services.outboxAndEvents.getLiveThinkingSnapshot(sessionId)
+      : null;
+    const safeSession = rawSession
+      ? {
+          ...ctx.services.turnLifecycle.mergeLiveSessionUsage(rawSession),
+          ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
+        }
+      : null;
+    const reqBaseUrl = ctx.resolveRequestBaseUrl({
+      host: c.req.header("host"),
+      xForwardedProto: c.req.header("x-forwarded-proto"),
+    });
     const safeEvents = events.map((ev) => {
+      let nextPayload: unknown = ev.payload;
       if (
         ev.kind === "session_rolled_over" &&
-        ev.payload &&
-        typeof ev.payload === "object" &&
-        !Array.isArray(ev.payload) &&
-        typeof (ev.payload as { continuityBrief?: unknown }).continuityBrief === "string"
+        nextPayload &&
+        typeof nextPayload === "object" &&
+        !Array.isArray(nextPayload) &&
+        typeof (nextPayload as { continuityBrief?: unknown }).continuityBrief === "string"
       ) {
-        const p = ev.payload as Record<string, unknown>;
-        return {
-          ...ev,
-          payload: {
-            ...p,
-            continuityBrief: redactSecrets(String(p.continuityBrief)),
-          },
+        const p = nextPayload as Record<string, unknown>;
+        nextPayload = {
+          ...p,
+          continuityBrief: redactSecrets(String(p.continuityBrief)),
         };
       }
       if (ev.kind === "browser_takeover_req") {
-        return {
-          ...ev,
-          payload: ctx.services.browser.enrichTakeoverEventPayload(ev.payload),
-        };
+        nextPayload = ctx.services.browser.enrichTakeoverEventPayload(nextPayload);
       }
-      return ev;
+      nextPayload = resignEventPayloadArtifacts(nextPayload, reqBaseUrl, ctx);
+      return nextPayload === ev.payload ? ev : { ...ev, payload: nextPayload };
     });
     return c.json({
       session: safeSession,
       events: safeEvents,
       hasMore,
+      ...(liveSnapshot?.thinkingText ? { liveThinking: liveSnapshot.thinkingText } : {}),
+      ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
     });
   });
 
@@ -592,6 +797,48 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     return c.json({ ok: true, ...res });
   });
 
+  app.get("/api/v1/approval-grants", (c) => {
+    const sessionId = c.req.query("sessionId")?.trim() || undefined;
+    const rawBotId = c.req.query("botId")?.trim() || undefined;
+    const botId = rawBotId
+      ? (ctx.orchestrator.getBotByNameOrId(rawBotId)?.id ?? rawBotId)
+      : undefined;
+    const rawScopeKind = c.req.query("scopeKind")?.trim() || undefined;
+    const scopeKind = rawScopeKind
+      ? ApprovalGrantScopeKindSchema.safeParse(rawScopeKind)
+      : null;
+    if (scopeKind && !scopeKind.success) {
+      return c.json(
+        { error: "VALIDATION_ERROR", message: `Invalid scopeKind: ${rawScopeKind}` },
+        400,
+      );
+    }
+    const scopeId = c.req.query("scopeId")?.trim() || undefined;
+    const includeExpired =
+      c.req.query("includeExpired") === "true" || c.req.query("includeExpired") === "1";
+
+    const grants = ctx.orchestrator.listApprovalGrants({
+      ...(sessionId ? { sessionId } : {}),
+      ...(botId ? { botId } : {}),
+      ...(scopeKind?.success ? { scopeKind: scopeKind.data } : {}),
+      ...(scopeId ? { scopeId } : {}),
+      includeExpired,
+    });
+    return c.json({ grants });
+  });
+
+  app.delete("/api/v1/approval-grants/:id", (c) => {
+    const grantId = c.req.param("id");
+    const revoked = ctx.orchestrator.revokeApprovalGrant(grantId);
+    if (!revoked) {
+      return c.json(
+        { error: "APPROVAL_GRANT_NOT_FOUND", message: `Unknown approval grant: ${grantId}` },
+        404,
+      );
+    }
+    return c.json({ ok: true, id: grantId, revoked: true });
+  });
+
   // ---------- Phase 3: Turn Diff & Edit-from-Here Time Machine ----------
 
   app.get("/api/v1/sessions/:id/checkpoints", async (c) => {
@@ -621,6 +868,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       const sess = ctx.orchestrator.getSession(sessionId);
       if (!sess) return c.json({ error: "SESSION_NOT_FOUND" }, 404);
       const worktreePath = (c.req.query("worktreePath") || sess.worktreePath || "").trim();
+      const requestedNodeId = c.req.query("nodeId")?.trim() || undefined;
       const modeParam = c.req.query("mode");
       const baseParam = c.req.query("base") ?? c.req.query("baseRef") ?? undefined;
       const fromRef = c.req.query("from") ?? "";
@@ -628,7 +876,16 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       if (!worktreePath) {
         return c.json({ error: "MISSING_DIFF_PARAMS" }, 400);
       }
-      const node = ctx.orchestrator.getNode(sess.nodeId);
+      const worktreeDefaults = ctx.orchestrator.resolveDefaultBaseRefForSessionWorktree({
+        sessionId,
+        ...(requestedNodeId ? { nodeId: requestedNodeId } : {}),
+        worktreePath,
+      });
+      const targetNodeId = requestedNodeId || worktreeDefaults.nodeId || sess.nodeId;
+      const node = ctx.orchestrator.getNode(targetNodeId);
+      if (requestedNodeId && !node) {
+        return c.json({ error: "NODE_NOT_FOUND", message: `Unknown node: ${requestedNodeId}` }, 404);
+      }
       if (node) {
         if (
           !isPathPlatformCompatible(node.platform, worktreePath) ||
@@ -644,25 +901,37 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
           );
         }
       }
-      if (modeParam || toRef === "WORKING_TREE") {
+      if (modeParam || toRef === "WORKING_TREE" || baseParam !== undefined) {
         const mode = modeParam
           ? WorktreeLiveDiffModeSchema.parse(modeParam)
-          : fromRef && fromRef !== "HEAD"
+          : baseParam !== undefined && baseParam !== ""
             ? "vs_base"
-            : "working_tree";
-        const rawBaseRef = baseParam || (mode === "vs_base" && fromRef ? fromRef : undefined);
+            : fromRef && fromRef !== "HEAD"
+              ? "vs_base"
+              : "working_tree";
+        const explicitBase = baseParam?.trim() || undefined;
+        const rawBaseRef =
+          mode === "vs_base"
+            ? explicitBase ||
+              (fromRef && fromRef !== "HEAD" ? fromRef : undefined) ||
+              worktreeDefaults.baseRef ||
+              "HEAD"
+            : explicitBase;
         const baseRef =
           rawBaseRef !== undefined && rawBaseRef !== ""
             ? assertSafeGitRef(rawBaseRef, "baseRef")
             : undefined;
         const res = await ctx.nodeBridge.callNodeRpc<WorktreeLiveDiffResult>(
-          sess.nodeId,
+          targetNodeId,
           "worktree.live_diff",
           { worktreePath, mode, ...(baseRef ? { baseRef } : {}) },
           { priority: "normal", timeoutMs: 20_000 },
         );
         return c.json({
           ...res,
+          worktreePath,
+          nodeId: targetNodeId,
+          ...(res.baseRef ?? baseRef ? { baseRef: res.baseRef ?? baseRef } : {}),
           ...(res.mergeBaseOid !== undefined ? { mergeBaseOid: res.mergeBaseOid } : {}),
         });
       }
@@ -672,7 +941,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       const safeFromRef = assertSafeGitRef(fromRef, "fromRef");
       const safeToRef = assertSafeGitRef(toRef, "toRef");
       const res = await ctx.nodeBridge.callNodeRpc(
-        sess.nodeId,
+        targetNodeId,
         "worktree.diff",
         { worktreePath, fromRef: safeFromRef, toRef: safeToRef },
         { priority: "normal", timeoutMs: 15_000 },

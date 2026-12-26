@@ -4,15 +4,22 @@ import { toast } from "sonner";
 import {
   answerDecision,
   bindSessionToWorkstream,
+  buildWorkstreamPrefillFromSession,
   cancelBrowserTakeover,
+  deleteCronJob,
   dismissDecision,
+  fetchSessionWakeups,
   forkSession,
   formatPermissionBadge,
   hubFetch,
   isCrossOriginHub,
   normalizePermissionCapability,
+  refreshSessionTitleFromGoal,
+  triggerCronJobNow,
   uploadArtifact,
+  type ApprovalDecision,
   type BotSummary,
+  type CronJobRecord,
   type NodeSummary,
   type PermissionCapability,
   type ProviderCatalogEntry,
@@ -20,14 +27,32 @@ import {
   type SessionContextMode,
   type SessionSummary,
   type UploadedArtifactRef,
+  type WorkstreamRecord,
 } from "../../lib/api.js";
-import type { CheckpointSummary, ConversationTurn } from "../../lib/chat-stream.js";
+import {
+  parseChannelMessage,
+  type CheckpointSummary,
+  type ConversationTurn,
+} from "../../lib/chat-stream.js";
+import {
+  loadComposerSendShortcut,
+  saveComposerSendShortcut,
+  type ComposerSendShortcut,
+} from "../../lib/ime.js";
 import { copyTextToClipboard, formatShortcut } from "../../lib/platform.js";
 import {
+  artifactsToComposerAttachments,
   buildForkRequest,
+  buildRollbackOnlyPlan,
   buildRollbackResendPlan,
+  cancelRollbackEditMode,
   canForkSessionAtTurn,
+  enterRollbackEditMode,
   executeRollbackAndResend,
+  executeRollbackOnly,
+  resolveRecalledTurnForRollback,
+  type RollbackEditSession,
+  type RollbackOnlyPlan,
   type RollbackSessionResponse,
 } from "../../lib/rollback-ux.js";
 import {
@@ -151,6 +176,9 @@ export function useConversationActions({
   const [sending, setSending] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(session.title ?? "");
+  const [refreshingTitle, setRefreshingTitle] = useState(false);
+  const [sessionWakeups, setSessionWakeups] = useState<CronJobRecord[]>([]);
+  const [wakeupActionBusy, setWakeupActionBusy] = useState(false);
   const [customModelInput, setCustomModelInput] = useState(session.model);
   const [providerCatalog, setProviderCatalog] = useState<ProviderCatalogEntry[]>([]);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -176,8 +204,27 @@ export function useConversationActions({
     setWorkstreamModalOpen(true);
   }, [session.workstreamId, session.stageTag, session.contextMode]);
 
-  // Inline Edit-from-Here state
+  // Composer Rollback-Edit Mode state (stashes unsent draft + full editable attachments)
   const [editingTurn, setEditingTurn] = useState<{ turnIndex: number; text: string } | null>(null);
+  const [rollbackEdit, setRollbackEdit] = useState<RollbackEditSession<PendingAttachment> | null>(
+    null,
+  );
+  const rollbackEditRef = useRef<RollbackEditSession<PendingAttachment> | null>(null);
+  rollbackEditRef.current = rollbackEdit;
+
+  // Rollback-Only confirmation dialog state (with default-on composer backfill toggle)
+  const [rollbackOnlyPlan, setRollbackOnlyPlan] = useState<RollbackOnlyPlan | null>(null);
+  const [rollbackOnlyHasCheckpoint, setRollbackOnlyHasCheckpoint] = useState(false);
+  const [rollbackBackfillChecked, setRollbackBackfillChecked] = useState(true);
+
+  // Persisted send-shortcut preference ("enter" | "mod_enter")
+  const [sendShortcut, setSendShortcutState] = useState<ComposerSendShortcut>(() =>
+    loadComposerSendShortcut(),
+  );
+  const handleChangeSendShortcut = useCallback((next: ComposerSendShortcut) => {
+    setSendShortcutState(next);
+    saveComposerSendShortcut(next);
+  }, []);
 
   // Non-destructive Session Fork dialog state
   const [forkModalOpen, setForkModalOpen] = useState(false);
@@ -253,6 +300,97 @@ export function useConversationActions({
     el.style.height = "auto";
     el.style.height = `${Math.min(200, Math.max(44, el.scrollHeight))}px`;
   }, []);
+
+  const focusComposerEnd = useCallback(() => {
+    if (typeof window === "undefined") return;
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      const len = el.value.length;
+      try {
+        el.setSelectionRange(len, len);
+      } catch {
+        // Ignore selection range errors on detached/unsupported elements
+      }
+    });
+  }, []);
+
+  const revokeUnusedAttachmentUrls = useCallback(
+    (items: readonly PendingAttachment[], keepIds?: ReadonlySet<string>) => {
+      for (const att of items) {
+        if (keepIds?.has(att.id)) continue;
+        if (att.previewUrl) {
+          activeBlobUrlsRef.current.delete(att.previewUrl);
+          revokeAttachmentPreviewUrl(att.previewUrl);
+        }
+      }
+    },
+    [],
+  );
+
+  const resetRollbackEditState = useCallback(() => {
+    const prev = rollbackEditRef.current;
+    if (prev) {
+      revokeUnusedAttachmentUrls(prev.stashedDraft.attachments);
+    }
+    setRollbackEdit(null);
+    setEditingTurn(null);
+    setRollbackOnlyPlan(null);
+    setRollbackOnlyHasCheckpoint(false);
+    setRollbackBackfillChecked(true);
+  }, [revokeUnusedAttachmentUrls]);
+
+  const startRollbackEdit = useCallback(
+    (target: { turnIndex: number; text: string; artifacts?: UploadedArtifactRef[] }) => {
+      if (isRunning || sending || rollingBackTurn !== null) return;
+      const existing = rollbackEditRef.current;
+      const res = enterRollbackEditMode<PendingAttachment>({
+        currentDraft: { text: prompt, attachments },
+        existingEdit: existing,
+        targetTurnIndex: target.turnIndex,
+        targetPrompt: target.text,
+        targetArtifacts: target.artifacts ?? [],
+        allTurnIndices: turns.map((t) => t.turnIndex),
+        hubUrl,
+      });
+      if (existing) {
+        // Switching rollback-edit target: revoke temporary blobs from previous edit session only
+        const stashedIds = new Set(existing.stashedDraft.attachments.map((a) => a.id));
+        revokeUnusedAttachmentUrls(attachments, stashedIds);
+      }
+      setRollbackEdit(res.editSession);
+      setEditingTurn({ turnIndex: target.turnIndex, text: target.text });
+      setPromptProgrammatically(res.nextPrompt);
+      setAttachments(res.nextAttachments);
+      focusComposerEnd();
+    },
+    [
+      isRunning,
+      sending,
+      rollingBackTurn,
+      prompt,
+      attachments,
+      turns,
+      hubUrl,
+      revokeUnusedAttachmentUrls,
+      setPromptProgrammatically,
+      focusComposerEnd,
+    ],
+  );
+
+  const cancelRollbackEdit = useCallback(() => {
+    const active = rollbackEditRef.current;
+    if (!active) return;
+    const restored = cancelRollbackEditMode(active);
+    const restoredIds = new Set(restored.attachments.map((a) => a.id));
+    revokeUnusedAttachmentUrls(attachments, restoredIds);
+    setRollbackEdit(null);
+    setEditingTurn(null);
+    setPromptProgrammatically(restored.text);
+    setAttachments(restored.attachments);
+    focusComposerEnd();
+  }, [attachments, revokeUnusedAttachmentUrls, setPromptProgrammatically, focusComposerEnd]);
 
   // Cache desktop platform for smart cross-node drag-drop detection (P0-05)
   useEffect(() => {
@@ -674,6 +812,16 @@ export function useConversationActions({
         ? [rawText, ...localPaths.map((p) => `[本地文件] ${p}`)].filter(Boolean).join("\n")
         : rawText || "请查看附加的文件/截图。";
 
+    if (rollbackEditRef.current) {
+      await handleRollbackAndResend(
+        rollbackEditRef.current.turnIndex,
+        composedText,
+        "编辑重发",
+        artifactRefs,
+      );
+      return;
+    }
+
     setSending(true);
     try {
       if (isRunning) {
@@ -728,7 +876,7 @@ export function useConversationActions({
 
   async function handleResolveApproval(
     approvalId: string,
-    decision: "allow_once" | "allow_session" | "reject",
+    decision: ApprovalDecision,
   ) {
     try {
       await hubFetch(hubUrl, `/api/v1/approvals/${encodeURIComponent(approvalId)}/resolve`, {
@@ -742,9 +890,11 @@ export function useConversationActions({
       toast.success(
         decision === "reject"
           ? "已拒绝该 L2 操作"
-          : decision === "allow_session"
-            ? "已批准（本会话生效）"
-            : "已批准（仅本次）",
+          : decision === "allow_tree"
+            ? "已批准（本任务树生效）"
+            : decision === "allow_session"
+              ? "已批准（本会话生效）"
+              : "已批准（仅本次）",
       );
       onRefresh();
     } catch (err) {
@@ -797,48 +947,94 @@ export function useConversationActions({
     }
   }
 
-  // Inline rollback MUST always use Radix ConfirmDialog (P0-01, P0-09)
-  async function handleInlineRollback(cp: CheckpointSummary) {
+  // Rollback-Only from checkpoint bar ("从此轮回滚") or turn action ("仅回退")
+  // Opens controlled Radix Dialog with default-checked "同时将撤回消息回填至输入框" option
+  function openRollbackOnlyFromCheckpoint(cp: CheckpointSummary) {
     if (isRunning || sending || rollingBackTurn !== null) return;
-    const filesHint =
-      cp.filesChanged !== undefined ? `（本轮快照记录变更 ${cp.filesChanged} 个文件）` : "";
-    const ok = await confirm({
-      title: `回滚工作区到第 ${cp.turnIndex} 轮快照？`,
-      description: `将使用 Git 时光机原子恢复工作区到此轮结束时的状态${filesHint}，后续轮次的对话与代码变更将被回退。`,
-      detail: `Turn ${cp.turnIndex} · ${cp.commitOid.slice(0, 7)} (${cp.refName})`,
-      confirmLabel: "确认回滚",
-      variant: "danger",
+    const recalledTurn = resolveRecalledTurnForRollback(turns, cp.turnIndex, (raw) =>
+      parseChannelMessage(raw).body,
+    );
+    const plan = buildRollbackOnlyPlan({
+      targetTurnIndex: cp.turnIndex,
+      worktreePath: session.worktreePath,
+      checkpoint: cp,
+      recalledTurn,
+      sessionStatus: session.status,
     });
-    if (!ok) return;
+    setRollbackOnlyPlan(plan);
+    setRollbackOnlyHasCheckpoint(true);
+    setRollbackBackfillChecked(Boolean(recalledTurn));
+  }
 
-    setRollingBackTurn(cp.turnIndex);
+  function openRollbackOnlyFromTurn(turnIndex: number) {
+    if (isRunning || sending || rollingBackTurn !== null) return;
+    const targetTurnIndex = Math.max(0, turnIndex - 1);
+    const prevTurn = turns.find((t) => t.turnIndex === targetTurnIndex);
+    const recalledTurn = resolveRecalledTurnForRollback(turns, targetTurnIndex, (raw) =>
+      parseChannelMessage(raw).body,
+    );
+    const plan = buildRollbackOnlyPlan({
+      targetTurnIndex,
+      worktreePath: session.worktreePath,
+      targetCheckpointRefName: prevTurn?.checkpoint?.refName,
+      recalledTurn,
+      sessionStatus: session.status,
+    });
+    setRollbackOnlyPlan(plan);
+    setRollbackOnlyHasCheckpoint(false);
+    setRollbackBackfillChecked(Boolean(recalledTurn));
+  }
+
+  async function handleConfirmRollbackOnly() {
+    if (!rollbackOnlyPlan || isRunning || sending || rollingBackTurn !== null) return;
+    const plan = rollbackOnlyPlan;
+    const shouldBackfill = rollbackBackfillChecked && Boolean(plan.recalledTurn);
+    const hasCheckpoint = rollbackOnlyHasCheckpoint;
+    setRollingBackTurn(plan.targetTurnIndex);
     try {
-      const trimmedWorktreePath = session.worktreePath?.trim() || "";
-      const res = await hubFetch<RollbackSessionResponse>(
-        hubUrl,
-        `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}/rollback`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            targetTurnIndex: cp.turnIndex,
-            refName: cp.refName,
-            ...(trimmedWorktreePath ? { worktreePath: trimmedWorktreePath } : {}),
-          }),
+      await executeRollbackOnly({
+        targetTurnIndex: plan.targetTurnIndex,
+        backfillToComposer: shouldBackfill,
+        recalledTurn: plan.recalledTurn,
+        hasCheckpoint,
+        performRollback: () =>
+          hubFetch<RollbackSessionResponse>(
+            hubUrl,
+            `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}/rollback`,
+            {
+              method: "POST",
+              body: JSON.stringify(plan.payload),
+            },
+          ),
+        onRollbackSucceeded: () => {
+          loadedEarlierRef.current = false;
+          resetRollbackEditState();
+          onRefresh();
         },
-      );
-      loadedEarlierRef.current = false;
-      setEditingTurn(null);
-      toast.success(
-        res?.restored?.reason === "no_checkpoint_for_turn"
-          ? `已回滚对话至第 ${cp.turnIndex} 轮（该轮无代码快照，工作区文件保持不变）`
-          : `工作区已原子恢复到第 ${cp.turnIndex} 轮快照`,
-      );
-      onRefresh();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "回滚失败");
+        onBackfillComposer: (recalled) => {
+          clearAllAttachments();
+          setPromptProgrammatically(recalled.text);
+          if (recalled.artifacts.length > 0) {
+            setAttachments(
+              artifactsToComposerAttachments(
+                recalled.artifacts,
+                hubUrl,
+                `recalled_t${recalled.turnIndex}`,
+              ) as PendingAttachment[],
+            );
+          }
+          focusComposerEnd();
+        },
+        onSuccessToast: (message) => toast.success(message),
+        onErrorToast: (message) => toast.error(message),
+      });
     } finally {
       setRollingBackTurn(null);
     }
+  }
+
+  async function handleInlineRollback(cp: CheckpointSummary) {
+    openRollbackOnlyFromCheckpoint(cp);
   }
 
   // True "Edit from Here" and "Retry" — rolls back to turnIndex - 1 (worktree-aware 3-way confirm, partial-failure recovery & attachment preservation)
@@ -865,6 +1061,7 @@ export function useConversationActions({
     const ok = await confirm(plan.confirm);
     if (!ok) return;
 
+    const wasComposerRollbackEdit = Boolean(rollbackEditRef.current);
     setSending(true);
     try {
       await executeRollbackAndResend({
@@ -883,7 +1080,16 @@ export function useConversationActions({
           ),
         sendPrompt: (promptText, artifactRefs) => sendTurnPrompt(promptText, artifactRefs),
         onRollbackSucceeded: () => {
+          const prevEdit = rollbackEditRef.current;
+          if (prevEdit) {
+            revokeUnusedAttachmentUrls(prevEdit.stashedDraft.attachments);
+          }
+          setRollbackEdit(null);
           setEditingTurn(null);
+          if (wasComposerRollbackEdit) {
+            setPromptProgrammatically("");
+            clearAllAttachments();
+          }
           loadedEarlierRef.current = false;
         },
         onResendFailedAfterRollback: (draftPrompt, draftArtifacts) => {
@@ -898,16 +1104,11 @@ export function useConversationActions({
                   .filter((a) => a.kind === "artifact" && a.artifact)
                   .map((a) => a.artifact!.artifactId),
               );
-              const restored: PendingAttachment[] = [];
-              for (const art of draftArtifacts) {
-                if (existingIds.has(art.artifactId)) continue;
-                restored.push({
-                  id: `retry_${art.artifactId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-                  kind: "artifact",
-                  label: art.filename || art.mime,
-                  artifact: art,
-                });
-              }
+              const restored = artifactsToComposerAttachments(
+                draftArtifacts.filter((art) => !existingIds.has(art.artifactId)),
+                hubUrl,
+                `retry_${Date.now()}`,
+              ) as PendingAttachment[];
               return restored.length > 0 ? [...prev, ...restored] : prev;
             });
           }
@@ -941,6 +1142,129 @@ export function useConversationActions({
     setSlashActiveIdx(0);
   }, [prompt]);
 
+  useEffect(() => {
+    const shouldFetchWakeups =
+      (session.pendingWakeupsCount ?? 0) > 0 || session.derivedState === "waiting_wakeup";
+    if (!shouldFetchWakeups) {
+      setSessionWakeups([]);
+      return;
+    }
+    const ctrl = new AbortController();
+    void fetchSessionWakeups(hubUrl, session.id, {
+      includeRolloverChain: true,
+      signal: ctrl.signal,
+    })
+      .then((res) => {
+        const active = res.jobs
+          .filter((j) => j.scheduleMode === "once" && j.enabled && !j.firedAt)
+          .sort((a, b) => (a.runAt ?? Number.MAX_SAFE_INTEGER) - (b.runAt ?? Number.MAX_SAFE_INTEGER));
+        setSessionWakeups(active);
+      })
+      .catch(() => undefined);
+    return () => ctrl.abort();
+  }, [hubUrl, session.id, session.pendingWakeupsCount, session.nextWakeupAt, session.derivedState]);
+
+  const activeSessionWakeup = useMemo(() => {
+    const nextJob = sessionWakeups[0];
+    if (nextJob && typeof nextJob.runAt === "number" && nextJob.runAt > 0) {
+      return {
+        id: nextJob.id,
+        name: nextJob.name,
+        runAt: nextJob.runAt,
+        count: Math.max(sessionWakeups.length, session.pendingWakeupsCount ?? 1),
+      };
+    }
+    if (typeof session.nextWakeupAt === "number" && session.nextWakeupAt > 0) {
+      return {
+        runAt: session.nextWakeupAt,
+        count: session.pendingWakeupsCount ?? 1,
+      };
+    }
+    return null;
+  }, [sessionWakeups, session.nextWakeupAt, session.pendingWakeupsCount]);
+
+  async function handleTriggerWakeupNow() {
+    const target = sessionWakeups[0];
+    if (!target || wakeupActionBusy) {
+      onOpenInspector("schedule");
+      return;
+    }
+    setWakeupActionBusy(true);
+    try {
+      await triggerCronJobNow(hubUrl, target.id);
+      toast.success(`已立即唤醒「${target.name}」`);
+      setSessionWakeups((prev) => prev.filter((j) => j.id !== target.id));
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "立即唤醒失败");
+    } finally {
+      setWakeupActionBusy(false);
+    }
+  }
+
+  async function handleCancelWakeup() {
+    const target = sessionWakeups[0];
+    if (!target || wakeupActionBusy) {
+      onOpenInspector("schedule");
+      return;
+    }
+    setWakeupActionBusy(true);
+    try {
+      await deleteCronJob(hubUrl, target.id);
+      toast.success(`已取消定时唤醒「${target.name}」`);
+      setSessionWakeups((prev) => prev.filter((j) => j.id !== target.id));
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "取消唤醒失败");
+    } finally {
+      setWakeupActionBusy(false);
+    }
+  }
+
+  async function handleRefreshTitleFromGoal() {
+    if (refreshingTitle) return;
+    setRefreshingTitle(true);
+    try {
+      const res = await refreshSessionTitleFromGoal(hubUrl, activeStreamSessionIdRef.current);
+      if (res.updated && res.title) {
+        setTitleDraft(res.title);
+        toast.success(`已按当前目标更新标题：${res.title}`);
+        onRefresh();
+      } else {
+        toast.info("当前标题已匹配最新目标，无需更新");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "按当前目标更新标题失败");
+    } finally {
+      setRefreshingTitle(false);
+    }
+  }
+
+  async function handleQuickUpgradeToWorkstream() {
+    if (savingWsLink) return;
+    setSavingWsLink(true);
+    try {
+      const prefill = buildWorkstreamPrefillFromSession(session, bot?.name);
+      const created = await hubFetch<{ workstream: WorkstreamRecord }>(hubUrl, "/api/v1/workstreams", {
+        method: "POST",
+        body: JSON.stringify({
+          title: prefill.title,
+          phase: "in_progress",
+          coordinatorBotId: prefill.coordinatorBotId || null,
+          ...(prefill.briefMd ? { briefMd: prefill.briefMd } : {}),
+        }),
+      });
+      await bindSessionToWorkstream(hubUrl, created.workstream.id, session.id, true);
+      setWorkstreamModalOpen(false);
+      toast.success(`已一键升级并关联需求「${created.workstream.title}」`);
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "一键升级为需求失败");
+    } finally {
+      setSavingWsLink(false);
+    }
+  }
+
   const botCapability = normalizePermissionCapability(bot?.permissionPolicy);
   const botPermissionCeiling = PERMISSION_RANK[botCapability];
   const botPermissionBadge = formatPermissionBadge(bot?.permissionPolicy);
@@ -961,6 +1285,9 @@ export function useConversationActions({
     setEditingTitle,
     titleDraft,
     setTitleDraft,
+    refreshingTitle,
+    activeSessionWakeup,
+    wakeupActionBusy,
     customModelInput,
     setCustomModelInput,
     copiedKey,
@@ -983,6 +1310,19 @@ export function useConversationActions({
     openWorkstreamModal,
     editingTurn,
     setEditingTurn,
+    rollbackEdit,
+    startRollbackEdit,
+    cancelRollbackEdit,
+    resetRollbackEditState,
+    rollbackOnlyPlan,
+    setRollbackOnlyPlan,
+    rollbackBackfillChecked,
+    setRollbackBackfillChecked,
+    openRollbackOnlyFromCheckpoint,
+    openRollbackOnlyFromTurn,
+    handleConfirmRollbackOnly,
+    sendShortcut,
+    handleChangeSendShortcut,
     forkModalOpen,
     setForkModalOpen,
     forkTargetTurn,
@@ -1010,6 +1350,10 @@ export function useConversationActions({
     handleUploadFiles,
     handlePaste,
     handleSaveTitle,
+    handleRefreshTitleFromGoal,
+    handleQuickUpgradeToWorkstream,
+    handleTriggerWakeupNow,
+    handleCancelWakeup,
     handleSaveWorkstreamLink,
     handleDetachWorkstream,
     handleSwitchModel,

@@ -406,6 +406,13 @@ export function useHubWebSocket({
                 status?: string;
                 hintUrl?: string;
                 botName?: string;
+                totalInputTokens?: number;
+                totalCachedTokens?: number;
+                totalOutputTokens?: number;
+                lastTurnInputTokens?: number;
+                lastTurnContextTokens?: number | null;
+                peakContextTokens?: number;
+                stepCount?: number;
               };
               delta?: EphemeralInner;
               event?: EphemeralInner;
@@ -474,6 +481,60 @@ export function useHubWebSocket({
               } else {
                 hasWildcardWorkstreamInBatch = true;
               }
+            }
+
+            if (kind === "session_metrics_updated" && sid) {
+              const p = parsed.event?.payload;
+              if (p) {
+                setSessions((prev) => {
+                  let changed = false;
+                  const next = prev.map((s) => {
+                    if (s.id !== sid) return s;
+                    changed = true;
+                    return {
+                      ...s,
+                      ...(typeof p.totalInputTokens === "number"
+                        ? { totalInputTokens: p.totalInputTokens }
+                        : {}),
+                      ...(typeof p.totalCachedTokens === "number"
+                        ? { totalCachedTokens: p.totalCachedTokens }
+                        : {}),
+                      ...(typeof p.totalOutputTokens === "number"
+                        ? { totalOutputTokens: p.totalOutputTokens }
+                        : {}),
+                      ...(typeof p.lastTurnInputTokens === "number"
+                        ? { lastTurnInputTokens: p.lastTurnInputTokens }
+                        : {}),
+                      ...(p.lastTurnContextTokens !== undefined
+                        ? { lastTurnContextTokens: p.lastTurnContextTokens }
+                        : {}),
+                      ...(typeof p.peakContextTokens === "number"
+                        ? { peakContextTokens: p.peakContextTokens }
+                        : {}),
+                      ...(typeof p.stepCount === "number" ? { stepCount: p.stepCount } : {}),
+                    };
+                  });
+                  return changed ? next : prev;
+                });
+              }
+              return;
+            }
+
+            if (kind === "session_title_updated" && sid) {
+              const nextTitle = parsed.event?.payload?.title;
+              if (typeof nextTitle === "string" || nextTitle === null) {
+                setSessions((prev) => {
+                  let changed = false;
+                  const next = prev.map((s) => {
+                    if (s.id !== sid) return s;
+                    changed = true;
+                    return { ...s, title: nextTitle };
+                  });
+                  return changed ? next : prev;
+                });
+              }
+              durableRefresh.schedule();
+              return;
             }
 
             if (kind === "plan_update" && sid) {

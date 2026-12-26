@@ -1,14 +1,18 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Circle,
+  Clock,
   FileText,
   ListChecks,
   Loader2,
+  Play,
+  X,
 } from "lucide-react";
-import type { PlanEntry, SessionPlanSnapshot } from "../lib/api.js";
+import type { PlanEntry, SessionDerivedState, SessionPlanSnapshot } from "../lib/api.js";
+import { formatLocalTimeHm, formatWakeupCountdown } from "../lib/rollover-chains.js";
 
 export interface SessionPlanSummary {
   total: number;
@@ -20,28 +24,34 @@ export interface SessionPlanSummary {
   allCompleted: boolean;
   isIdleComplete: boolean;
   badgeText: string;
+  priorCompleted: number;
+  priorCompletedSummaries: string[];
 }
 
 /**
  * Computes consistent progress metrics for both `<SessionPlanBar />` above the Composer
  * and compact sidebar/Workstream `2/5` progress badges (PR-B-1).
+ * Across Rollover chains, merges `priorCompletedCount` so total progress stays continuous
+ * (e.g. `3/6` rather than resetting to `0/3`).
  */
 export function summarizeSessionPlan(
   plan: SessionPlanSnapshot | null | undefined,
   sessionStatus?: string,
+  fallbackPriorCompletedCount?: number,
+  fallbackPriorCompletedSummaries?: readonly string[],
 ): SessionPlanSummary | null {
   if (!plan || !Array.isArray(plan.entries) || plan.entries.length === 0) {
     return null;
   }
 
-  let completed = 0;
+  let completedInCurrent = 0;
   let inProgress = 0;
   let pending = 0;
   let currentEntry: PlanEntry | null = null;
 
   for (const entry of plan.entries) {
     if (entry.status === "completed") {
-      completed += 1;
+      completedInCurrent += 1;
     } else if (entry.status === "in_progress") {
       inProgress += 1;
       if (!currentEntry) currentEntry = entry;
@@ -54,7 +64,22 @@ export function summarizeSessionPlan(
     currentEntry = plan.entries.find((e) => e.status === "pending") ?? null;
   }
 
-  const total = plan.entries.length;
+  const rawPriorCount =
+    typeof plan.priorCompletedCount === "number" && plan.priorCompletedCount > 0
+      ? Math.trunc(plan.priorCompletedCount)
+      : typeof fallbackPriorCompletedCount === "number" && fallbackPriorCompletedCount > 0
+        ? Math.trunc(fallbackPriorCompletedCount)
+        : 0;
+  const priorCompleted = Math.max(0, rawPriorCount);
+  const priorCompletedSummaries =
+    Array.isArray(plan.priorCompletedSummaries) && plan.priorCompletedSummaries.length > 0
+      ? plan.priorCompletedSummaries
+      : priorCompleted > 0 && Array.isArray(fallbackPriorCompletedSummaries)
+        ? [...fallbackPriorCompletedSummaries]
+        : [];
+
+  const total = plan.entries.length + priorCompleted;
+  const completed = completedInCurrent + priorCompleted;
   const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
   const allCompleted = completed === total && total > 0;
   const isIdleComplete = allCompleted && (sessionStatus === "idle" || sessionStatus === "closed");
@@ -69,27 +94,41 @@ export function summarizeSessionPlan(
     allCompleted,
     isIdleComplete,
     badgeText: `${completed}/${total}`,
+    priorCompleted,
+    priorCompletedSummaries,
   };
 }
 
 export interface SessionPlanHeaderState {
-  mode: "idle_complete" | "completed" | "running" | "incomplete";
+  mode: "idle_complete" | "completed" | "running" | "waiting_wakeup" | "incomplete";
   isRunning: boolean;
   label: string;
   stepPrefix: string | null;
   stepText: string;
 }
 
+export interface SessionWakeupPreview {
+  id?: string;
+  name?: string;
+  runAt: number;
+  count?: number;
+}
+
 /**
  * Resolves header state and copy for `<SessionPlanBar />`:
- * - Distinguishes active turns (`进行中 {completed}/{total} · 当前：...`) from idle/stopped
- *   sessions with incomplete steps (`未完成 {completed}/{total} · 停在：...`).
- * - When `sessionStatus` is explicitly provided, defers to session lifecycle state rather than
- *   stale `in_progress` plan entries left behind after a turn stops early.
+ * - Distinguishes active turns (`进行中 {completed}/{total} · 当前：...`),
+ *   waiting scheduled wakeups (`等待定时唤醒 · HH:MM（倒计时）`), and stopped incomplete
+ *   plans (`未完成 {completed}/{total} · 停在：...`).
+ * - Across Rollover chains with `priorCompleted > 0`, displays continuous `总进度 {completed}/{total}`.
  */
 export function resolveSessionPlanHeaderState(
   summary: SessionPlanSummary,
   sessionStatus?: string,
+  opts?: {
+    derivedState?: SessionDerivedState | null;
+    nextWakeupAt?: number | null;
+    nowMs?: number;
+  },
 ): SessionPlanHeaderState {
   const normalizedStatus = typeof sessionStatus === "string" ? sessionStatus.trim() : "";
   const isRunning = normalizedStatus
@@ -98,7 +137,14 @@ export function resolveSessionPlanHeaderState(
       normalizedStatus === "awaiting_approval"
     : summary.inProgress > 0;
 
-  if (summary.isIdleComplete) {
+  const hasPendingWakeup =
+    opts?.derivedState === "waiting_wakeup" ||
+    ((!normalizedStatus || normalizedStatus === "idle") &&
+      typeof opts?.nextWakeupAt === "number" &&
+      Number.isFinite(opts.nextWakeupAt) &&
+      opts.nextWakeupAt > 0);
+
+  if (summary.isIdleComplete && !hasPendingWakeup) {
     return {
       mode: "idle_complete",
       isRunning: false,
@@ -108,7 +154,7 @@ export function resolveSessionPlanHeaderState(
     };
   }
 
-  if (summary.allCompleted) {
+  if (summary.allCompleted && !hasPendingWakeup) {
     return {
       mode: "completed",
       isRunning,
@@ -118,6 +164,11 @@ export function resolveSessionPlanHeaderState(
     };
   }
 
+  const ratioLabel =
+    summary.priorCompleted > 0
+      ? `总进度 ${summary.completed}/${summary.total}`
+      : `${summary.completed}/${summary.total}`;
+
   if (isRunning) {
     const stepText = summary.currentEntry
       ? summary.currentEntry.activeForm?.trim() || summary.currentEntry.content
@@ -125,9 +176,26 @@ export function resolveSessionPlanHeaderState(
     return {
       mode: "running",
       isRunning: true,
-      label: `进行中 ${summary.completed}/${summary.total}`,
+      label: summary.priorCompleted > 0 ? `进行中 · ${ratioLabel}` : `进行中 ${ratioLabel}`,
       stepPrefix: stepText ? "· 当前：" : null,
       stepText,
+    };
+  }
+
+  if (hasPendingWakeup) {
+    const hm = opts?.nextWakeupAt ? formatLocalTimeHm(opts.nextWakeupAt) : "";
+    const countdown = opts?.nextWakeupAt
+      ? formatWakeupCountdown(opts.nextWakeupAt, opts.nowMs)
+      : "";
+    const wakeupLabel = hm
+      ? `等待定时唤醒 · ${hm}（${countdown}）`
+      : "等待定时唤醒";
+    return {
+      mode: "waiting_wakeup",
+      isRunning: false,
+      label: wakeupLabel,
+      stepPrefix: summary.total > 0 ? "· " : null,
+      stepText: summary.total > 0 ? ratioLabel : "",
     };
   }
 
@@ -137,7 +205,7 @@ export function resolveSessionPlanHeaderState(
   return {
     mode: "incomplete",
     isRunning: false,
-    label: `未完成 ${summary.completed}/${summary.total}`,
+    label: summary.priorCompleted > 0 ? `未完成 · ${ratioLabel}` : `未完成 ${ratioLabel}`,
     stepPrefix: stepText ? "· 停在：" : null,
     stepText,
   };
@@ -146,55 +214,202 @@ export function resolveSessionPlanHeaderState(
 export interface SessionPlanBarProps {
   plan: SessionPlanSnapshot | null | undefined;
   sessionStatus?: string;
+  sessionDerivedState?: SessionDerivedState | null;
+  pendingWakeup?: SessionWakeupPreview | null;
+  priorCompletedCount?: number;
+  priorCompletedSummaries?: readonly string[];
+  wakeupActionBusy?: boolean;
+  onTriggerWakeupNow?: () => void | Promise<void>;
+  onCancelWakeup?: () => void | Promise<void>;
+  onOpenScheduleInspector?: () => void;
   defaultExpanded?: boolean;
+  nowMs?: number;
 }
 
 /**
- * Sticky micro-level task progress bar rendered directly above the Conversation Composer (PR-B-1).
- * - Collapsed default: compact 32px single line with status icon, progress ratio, active step label,
- *   thin progress track, and expand chevron.
- * - Expanded: max-height 220px internally scrolled checklist with status icons, high-priority badges,
- *   and an optional raw Markdown toggle when `plan.markdown` is present.
+ * Sticky micro-level task progress & waiting-wakeup bar rendered directly above the Conversation Composer.
  */
 export function SessionPlanBar({
   plan,
   sessionStatus,
+  sessionDerivedState,
+  pendingWakeup = null,
+  priorCompletedCount,
+  priorCompletedSummaries,
+  wakeupActionBusy = false,
+  onTriggerWakeupNow,
+  onCancelWakeup,
+  onOpenScheduleInspector,
   defaultExpanded = false,
+  nowMs,
 }: SessionPlanBarProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [showMarkdown, setShowMarkdown] = useState(false);
+  const [tickNow, setTickNow] = useState(() => nowMs ?? Date.now());
 
-  const summary = summarizeSessionPlan(plan, sessionStatus);
-  if (!plan || !summary) return null;
+  const activeWakeupAt =
+    pendingWakeup && typeof pendingWakeup.runAt === "number" && pendingWakeup.runAt > 0
+      ? pendingWakeup.runAt
+      : null;
+  const isWaitingWakeupContext =
+    sessionDerivedState === "waiting_wakeup" ||
+    ((!sessionStatus || sessionStatus === "idle") && activeWakeupAt !== null);
 
-  const headerState = resolveSessionPlanHeaderState(summary, sessionStatus);
+  useEffect(() => {
+    if (nowMs !== undefined) {
+      setTickNow(nowMs);
+      return;
+    }
+    if (!isWaitingWakeupContext || !activeWakeupAt) return;
+    setTickNow(Date.now());
+    const timer = setInterval(() => setTickNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, [isWaitingWakeupContext, activeWakeupAt, nowMs]);
+
+  const effectiveNow = nowMs ?? tickNow;
+  const summary = summarizeSessionPlan(
+    plan,
+    sessionStatus,
+    priorCompletedCount,
+    priorCompletedSummaries,
+  );
+
+  // Render standalone cyan/blue wakeup bar even when no micro-plan is attached yet
+  if (!plan || !summary) {
+    if (!isWaitingWakeupContext) return null;
+    const hm = activeWakeupAt ? formatLocalTimeHm(activeWakeupAt) : "";
+    const countdown = activeWakeupAt ? formatWakeupCountdown(activeWakeupAt, effectiveNow) : "";
+    const wakeupLabel = hm ? `等待定时唤醒 · ${hm}（${countdown}）` : "等待定时唤醒";
+    const extraCount = (pendingWakeup?.count ?? 1) > 1 ? pendingWakeup!.count! : 0;
+
+    return (
+      <div
+        className="nous-plan-bar"
+        data-testid="session-plan-bar"
+        data-expanded="false"
+        data-complete="false"
+        data-state="waiting_wakeup"
+      >
+        <div
+          className="nous-plan-bar-header"
+          style={{ cursor: onOpenScheduleInspector ? "pointer" : "default" }}
+          onClick={() => onOpenScheduleInspector?.()}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
+            <Clock size={14} style={{ color: "#0284c7", flexShrink: 0 }} />
+            <span
+              style={{
+                fontSize: 12,
+                fontWeight: 600,
+                color: "#0284c7",
+                flexShrink: 0,
+                fontVariantNumeric: "tabular-nums",
+              }}
+            >
+              {wakeupLabel}
+            </span>
+            {pendingWakeup?.name && (
+              <span
+                style={{
+                  fontSize: 12,
+                  color: "var(--text-secondary)",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  minWidth: 0,
+                }}
+                title={pendingWakeup.name}
+              >
+                · {pendingWakeup.name}
+              </span>
+            )}
+            {extraCount > 1 && (
+              <span className="ui-badge ui-badge-info mono" style={{ flexShrink: 0, fontSize: 10 }}>
+                共 {extraCount} 项
+              </span>
+            )}
+          </div>
+          <div
+            style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {onTriggerWakeupNow && (
+              <button
+                type="button"
+                data-testid="planbar-trigger-wakeup-btn"
+                className="ui-btn ui-btn-xs"
+                disabled={wakeupActionBusy}
+                onClick={() => void onTriggerWakeupNow()}
+                style={{ height: 22, padding: "0 8px", fontSize: 11 }}
+              >
+                <Play size={10} />
+                <span>立即唤醒</span>
+              </button>
+            )}
+            {onCancelWakeup && (
+              <button
+                type="button"
+                data-testid="planbar-cancel-wakeup-btn"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                disabled={wakeupActionBusy}
+                onClick={() => void onCancelWakeup()}
+                style={{ height: 22, padding: "0 7px", fontSize: 11, color: "var(--text-muted)" }}
+              >
+                <X size={11} />
+                <span>取消唤醒</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const headerState = resolveSessionPlanHeaderState(summary, sessionStatus, {
+    derivedState: sessionDerivedState,
+    nextWakeupAt: activeWakeupAt,
+    nowMs: effectiveNow,
+  });
   const { isRunning } = headerState;
+  const isWaitingWakeup = headerState.mode === "waiting_wakeup";
   const hasRawMarkdown = Boolean(plan.markdown && plan.markdown.trim().length > 0);
+  const extraCount = (pendingWakeup?.count ?? 1) > 1 ? pendingWakeup!.count! : 0;
 
   return (
     <div
       className="nous-plan-bar"
       data-testid="session-plan-bar"
       data-expanded={expanded ? "true" : "false"}
-      data-complete={summary.isIdleComplete ? "true" : "false"}
+      data-complete={summary.isIdleComplete && !isWaitingWakeup ? "true" : "false"}
       data-state={headerState.mode}
     >
-      <button
-        type="button"
+      <div
         className="nous-plan-bar-header"
-        aria-expanded={expanded}
-        onClick={() => setExpanded((v) => !v)}
+        style={{ paddingRight: 10 }}
       >
-        <div
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
           style={{
+            border: "none",
+            background: "transparent",
+            padding: 0,
+            margin: 0,
             display: "flex",
             alignItems: "center",
             gap: 7,
             minWidth: 0,
             flex: 1,
+            height: "100%",
+            cursor: "pointer",
+            textAlign: "left",
+            color: "inherit",
           }}
         >
-          {summary.allCompleted ? (
+          {isWaitingWakeup ? (
+            <Clock size={14} style={{ color: "#0284c7", flexShrink: 0 }} />
+          ) : summary.allCompleted ? (
             <CheckCircle2 size={14} style={{ color: "var(--status-ok)", flexShrink: 0 }} />
           ) : isRunning ? (
             <Loader2
@@ -241,7 +456,11 @@ export function SessionPlanBar({
               <span
                 style={{
                   fontWeight: 600,
-                  color: isRunning ? "var(--text-primary)" : "var(--status-warn)",
+                  color: isWaitingWakeup
+                    ? "#0284c7"
+                    : isRunning
+                      ? "var(--text-primary)"
+                      : "var(--status-warn)",
                   flexShrink: 0,
                   fontVariantNumeric: "tabular-nums",
                 }}
@@ -263,28 +482,67 @@ export function SessionPlanBar({
                   {headerState.stepText}
                 </span>
               )}
+              {isWaitingWakeup && extraCount > 1 && (
+                <span className="ui-badge ui-badge-info mono" style={{ flexShrink: 0, fontSize: 10 }}>
+                  共 {extraCount} 项
+                </span>
+              )}
             </span>
           )}
-        </div>
+        </button>
 
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-          {!summary.isIdleComplete && (
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          {isWaitingWakeup && onTriggerWakeupNow && (
+            <button
+              type="button"
+              data-testid="planbar-trigger-wakeup-btn"
+              className="ui-btn ui-btn-xs"
+              disabled={wakeupActionBusy}
+              onClick={() => void onTriggerWakeupNow()}
+              style={{ height: 22, padding: "0 8px", fontSize: 11 }}
+            >
+              <Play size={10} />
+              <span>立即唤醒</span>
+            </button>
+          )}
+          {isWaitingWakeup && onCancelWakeup && (
+            <button
+              type="button"
+              data-testid="planbar-cancel-wakeup-btn"
+              className="ui-btn ui-btn-ghost ui-btn-xs"
+              disabled={wakeupActionBusy}
+              onClick={() => void onCancelWakeup()}
+              style={{ height: 22, padding: "0 7px", fontSize: 11, color: "var(--text-muted)" }}
+            >
+              <X size={11} />
+              <span>取消唤醒</span>
+            </button>
+          )}
+          {!(summary.isIdleComplete && !isWaitingWakeup) && (
             <div className="nous-plan-progress-track" aria-hidden="true">
               <div
                 className="nous-plan-progress-fill"
                 style={{
                   width: `${summary.pct}%`,
-                  background: summary.allCompleted
-                    ? "var(--status-ok)"
-                    : isRunning
-                      ? "var(--accent-primary)"
-                      : "var(--status-warn)",
+                  background: isWaitingWakeup
+                    ? "#0ea5e9"
+                    : summary.allCompleted
+                      ? "var(--status-ok)"
+                      : isRunning
+                        ? "var(--accent-primary)"
+                        : "var(--status-warn)",
                 }}
               />
             </div>
           )}
-          <span
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
             style={{
+              border: "none",
+              background: "transparent",
+              padding: 0,
+              cursor: "pointer",
               display: "inline-flex",
               alignItems: "center",
               gap: 3,
@@ -294,12 +552,67 @@ export function SessionPlanBar({
           >
             <span>{expanded ? "收起" : "展开"}</span>
             {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-          </span>
+          </button>
         </div>
-      </button>
+      </div>
 
       {expanded && (
         <div className="nous-plan-bar-body">
+          {summary.priorCompleted > 0 && (
+            <div
+              data-testid="planbar-prior-summary"
+              style={{
+                padding: "6px 12px",
+                borderBottom: "1px solid var(--border-hairline)",
+                background: "var(--bg-subtle)",
+                fontSize: 11.5,
+                color: "var(--text-muted)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 4,
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 550 }}>
+                <CheckCircle2 size={12} style={{ color: "var(--status-ok)", flexShrink: 0 }} />
+                <span>
+                  前序章节已完成 {summary.priorCompleted} 步（总进度 {summary.completed}/{summary.total}）
+                </span>
+              </div>
+              {summary.priorCompletedSummaries.length > 0 && (
+                <div
+                  style={{
+                    paddingLeft: 18,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 2,
+                    fontSize: 11,
+                  }}
+                >
+                  {summary.priorCompletedSummaries.slice(-5).map((item, idx) => (
+                    <span
+                      key={`prior_${idx}`}
+                      style={{
+                        textDecoration: "line-through",
+                        opacity: 0.85,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                      title={item}
+                    >
+                      {item}
+                    </span>
+                  ))}
+                  {summary.priorCompletedSummaries.length > 5 && (
+                    <span style={{ opacity: 0.7 }}>
+                      …以及更早完成的 {summary.priorCompletedSummaries.length - 5} 步
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           {hasRawMarkdown && (
             <div
               style={{

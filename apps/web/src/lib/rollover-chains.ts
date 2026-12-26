@@ -7,7 +7,12 @@
  * - Quick-reply option extraction (`extractQuickReplyOptions`)
  */
 
-import type { LiveStepUsage, TaskTraceResponse, TokenQuadrant } from "./api.js";
+import type {
+  LiveStepUsage,
+  SessionDerivedState,
+  TaskTraceResponse,
+  TokenQuadrant,
+} from "./api.js";
 
 export type SessionStatusValue =
   | "idle"
@@ -114,6 +119,153 @@ export function getSessionStatusMeta(status?: string | null): SessionStatusMeta 
     isTerminal: false,
     isAttention: false,
   };
+}
+
+export interface SessionDerivedStateMeta {
+  state: SessionDerivedState;
+  label: string;
+  shortLabel: string;
+  dotClass: "online" | "running" | "warn" | "info" | "delegation" | "offline" | "danger";
+  badgeClass:
+    | ""
+    | "ui-badge-ok"
+    | "ui-badge-warn"
+    | "ui-badge-info"
+    | "ui-badge-delegation"
+    | "ui-badge-danger"
+    | "ui-badge-accent";
+  showPillInSidebar: boolean;
+}
+
+export const SESSION_DERIVED_STATE_META: Record<SessionDerivedState, SessionDerivedStateMeta> = {
+  running: {
+    state: "running",
+    label: "运行中",
+    shortLabel: "运行中",
+    dotClass: "running",
+    badgeClass: "ui-badge-accent",
+    showPillInSidebar: true,
+  },
+  needs_you: {
+    state: "needs_you",
+    label: "待你处理",
+    shortLabel: "待你处理",
+    dotClass: "warn",
+    badgeClass: "ui-badge-warn",
+    showPillInSidebar: true,
+  },
+  waiting_wakeup: {
+    state: "waiting_wakeup",
+    label: "等待唤醒",
+    shortLabel: "等待唤醒",
+    dotClass: "info",
+    badgeClass: "ui-badge-info",
+    showPillInSidebar: true,
+  },
+  waiting_delegation: {
+    state: "waiting_delegation",
+    label: "等待委派",
+    shortLabel: "等待委派",
+    dotClass: "delegation",
+    badgeClass: "ui-badge-delegation",
+    showPillInSidebar: true,
+  },
+  error: {
+    state: "error",
+    label: "异常",
+    shortLabel: "异常",
+    dotClass: "danger",
+    badgeClass: "ui-badge-danger",
+    showPillInSidebar: true,
+  },
+  idle: {
+    state: "idle",
+    label: "空闲",
+    shortLabel: "空闲",
+    dotClass: "online",
+    badgeClass: "",
+    showPillInSidebar: false,
+  },
+  closed: {
+    state: "closed",
+    label: "已结束",
+    shortLabel: "已结束",
+    dotClass: "offline",
+    badgeClass: "",
+    showPillInSidebar: false,
+  },
+};
+
+export function resolveEffectiveDerivedState(session: {
+  status?: string | null;
+  derivedState?: SessionDerivedState | null;
+  pendingWakeupsCount?: number;
+  activeDelegationsCount?: number;
+  pendingAttentionCount?: number;
+}): SessionDerivedState {
+  if (session.derivedState && session.derivedState in SESSION_DERIVED_STATE_META) {
+    return session.derivedState;
+  }
+  const st = (session.status ?? "").trim();
+  if (st === "closed") return "closed";
+  if ((session.pendingAttentionCount ?? 0) > 0 || st === "awaiting_approval") return "needs_you";
+  if (st === "running" || st === "checkpointing") return "running";
+  if ((session.activeDelegationsCount ?? 0) > 0) return "waiting_delegation";
+  if ((session.pendingWakeupsCount ?? 0) > 0) return "waiting_wakeup";
+  if (st === "interrupted_unknown") return "error";
+  return "idle";
+}
+
+export function getSessionDerivedStateMeta(
+  sessionOrState:
+    | SessionDerivedState
+    | {
+        status?: string | null;
+        derivedState?: SessionDerivedState | null;
+        pendingWakeupsCount?: number;
+        activeDelegationsCount?: number;
+        pendingAttentionCount?: number;
+      },
+): SessionDerivedStateMeta {
+  const state =
+    typeof sessionOrState === "string"
+      ? sessionOrState
+      : resolveEffectiveDerivedState(sessionOrState);
+  return SESSION_DERIVED_STATE_META[state] ?? SESSION_DERIVED_STATE_META.idle;
+}
+
+export function formatLocalDateTimeCompact(tsMs: number): string {
+  const d = new Date(tsMs);
+  if (Number.isNaN(d.getTime())) return "--";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function formatLocalTimeHm(tsMs: number): string {
+  const d = new Date(tsMs);
+  if (Number.isNaN(d.getTime())) return "--:--";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function formatWakeupCountdown(runAtMs: number, nowMs = Date.now()): string {
+  const diffMs = Math.max(0, runAtMs - nowMs);
+  if (diffMs < 1_000) return "即将触发";
+  const totalSec = Math.ceil(diffMs / 1000);
+  if (totalSec < 60) return `${totalSec}秒后`;
+  const totalMin = Math.floor(totalSec / 60);
+  const remSec = totalSec % 60;
+  if (totalMin < 60) {
+    return remSec > 0 ? `${totalMin}分${remSec}秒后` : `${totalMin}分钟后`;
+  }
+  const hours = Math.floor(totalMin / 60);
+  const remMin = totalMin % 60;
+  if (hours < 24) {
+    return remMin > 0 ? `${hours}小时${remMin}分后` : `${hours}小时后`;
+  }
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `${days}天${remHours}小时后` : `${days}天后`;
 }
 
 export interface RolloverChainableSession {

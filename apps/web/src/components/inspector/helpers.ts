@@ -6,11 +6,12 @@ import type {
   ProjectSummary,
   RepoFileEntry,
   SessionSummary,
+  WorkstreamSummary,
 } from "../../lib/api.js";
 import { describeToolCall, parseChildReport } from "../../lib/chat-stream.js";
 import type { DiffReviewDispatchMode } from "../../lib/diff-review.js";
 
-export type InspectorTab = "diff" | "child" | "terminal" | "files" | "info";
+export type InspectorTab = "diff" | "child" | "schedule" | "terminal" | "files" | "web" | "info";
 export type InspectorDiffMode = "working_tree" | "staged" | "vs_base" | "checkpoint";
 
 export interface TraceAbortRecoveryInput {
@@ -80,10 +81,13 @@ export interface RightInspectorProps {
   project?: ProjectSummary | null;
   nodes: NodeSummary[];
   bots: BotSummary[];
+  workstreams?: WorkstreamSummary[];
   childSessions: SessionSummary[];
   activeChildSessionId: string | null;
   onSelectChildSession: (id: string) => void;
   onPromoteChildToMain: (id: string) => void;
+  onOpenWorkstream?: (workstreamId: string) => void;
+  onPromoteToWorkstream?: (session: SessionSummary) => void;
   initialDiffRange?: { fromRef?: string; toRef?: string; turnIndex?: number } | null;
   initialWorktreePath?: string | null;
   initialDiffMode?: InspectorDiffMode;
@@ -98,10 +102,14 @@ export interface RightInspectorProps {
   rolloverChainSessionIds?: string[];
   /** Optional full session list used to union delegated children across rollover chains and event references (PR-C-4). */
   allSessions?: SessionSummary[];
-  /** Optional repo-relative file path to automatically switch to the Files tab and preview (PR-C-4). */
+  /** Optional file path / ref (supports repo-relative, absolute, `file://`, and `#Lstart-Lend`) to preview in the Files tab. */
   initialFilePath?: string | null;
   /** Called once `initialFilePath` has been consumed by the Files tab. */
   onClearInitialFilePath?: () => void;
+  /** Optional `http(s)://` URL to automatically open in the Built-in Webpage Preview tab. */
+  initialWebUrl?: string | null;
+  /** Called once `initialWebUrl` has been consumed by the Web Preview tab. */
+  onClearInitialWebUrl?: () => void;
   /** Optional terminal name/address to auto-attach when opening Terminal tab from Needs You. */
   initialTerminalName?: string | null;
   /** Called once `initialTerminalName` has been consumed by the Terminal tab. */

@@ -18,6 +18,7 @@ import {
   Pencil,
   Plus,
   Settings,
+  Sparkles,
   Terminal,
   X,
 } from "lucide-react";
@@ -36,7 +37,11 @@ import { formatRelativeTime, getSessionStatusMeta } from "../../lib/chat-stream.
 import { useImeCompositionGuard } from "../../lib/ime.js";
 import { macDragRegionProps } from "../../lib/platform.js";
 import { canForkSessionAtTurn } from "../../lib/rollback-ux.js";
-import type { ContextWaterLevel } from "../../lib/rollover-chains.js";
+import {
+  getSessionDerivedStateMeta,
+  resolveEffectiveDerivedState,
+  type ContextWaterLevel,
+} from "../../lib/rollover-chains.js";
 import type { BotHubSubTab } from "../../views/BotHubView.js";
 import type { InspectorTab } from "../RightInspector.js";
 import type { InspectorOpenContext } from "./helpers.js";
@@ -63,6 +68,9 @@ export interface ConversationHeaderProps {
   titleDraft: string;
   setTitleDraft: (v: string) => void;
   onSaveTitle: () => Promise<void>;
+  refreshingTitle?: boolean;
+  onRefreshTitleFromGoal?: () => Promise<void>;
+  onQuickUpgradeToWorkstream?: () => Promise<void>;
   linkedWorkstream: WorkstreamSummary | null;
   selectableWorkstreams: WorkstreamSummary[];
   delegationChildCount: number;
@@ -119,6 +127,9 @@ export function ConversationHeader({
   titleDraft,
   setTitleDraft,
   onSaveTitle,
+  refreshingTitle = false,
+  onRefreshTitleFromGoal,
+  onQuickUpgradeToWorkstream,
   linkedWorkstream,
   selectableWorkstreams,
   delegationChildCount,
@@ -161,7 +172,8 @@ export function ConversationHeader({
   onOpenInspector,
 }: ConversationHeaderProps) {
   const dragProps = useMemo(() => macDragRegionProps(Boolean(isMacOverlay)), [isMacOverlay]);
-  const sessionStatusMeta = useMemo(() => getSessionStatusMeta(session.status), [session.status]);
+  const derivedState = useMemo(() => resolveEffectiveDerivedState(session), [session]);
+  const derivedStateMeta = useMemo(() => getSessionDerivedStateMeta(derivedState), [derivedState]);
   const titleIme = useImeCompositionGuard();
   const displayTitle = getSessionDisplayTitle(session, bot?.name);
   const forkSourceSessionId =
@@ -343,6 +355,23 @@ export function ConversationHeader({
                 </button>
               )}
 
+              {!editingTitle && onRefreshTitleFromGoal && (
+                <button
+                  type="button"
+                  data-testid="refresh-title-from-goal-btn"
+                  className="ui-btn ui-btn-ghost ui-btn-xs nous-chat-topbar-meta"
+                  disabled={refreshingTitle}
+                  onClick={() => void onRefreshTitleFromGoal()}
+                  title="按当前目标更新标题（基于当前计划、续接摘要或需求目标，零模型开销）"
+                  style={{ height: 22, padding: "0 5px", flexShrink: 0, color: "var(--text-muted)" }}
+                >
+                  <Sparkles size={11} />
+                  <span className="hidden lg:inline">
+                    {refreshingTitle ? "更新中..." : "按目标更新标题"}
+                  </span>
+                </button>
+              )}
+
               {session.workstreamId && (
                 <button
                   type="button"
@@ -365,15 +394,35 @@ export function ConversationHeader({
                 </button>
               )}
 
-              {/* Calm status pill aligned with SessionStatusSchema — single live stopwatch stays in assistant shell */}
-              {session.status !== "idle" && (
-                <span
-                  className={`ui-badge ${sessionStatusMeta.badgeClass}`}
-                  style={{ flexShrink: 0, display: "inline-flex", alignItems: "center", gap: 4 }}
+              {/* Calm status pill aligned with SessionDerivedState */}
+              {derivedState !== "idle" && (
+                <button
+                  type="button"
+                  data-testid="header-derived-state-pill"
+                  data-derived-state={derivedState}
+                  className={`ui-badge ${derivedStateMeta.badgeClass}`}
+                  style={{
+                    border: "none",
+                    cursor: derivedState === "waiting_wakeup" ? "pointer" : "default",
+                    flexShrink: 0,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                  }}
+                  onClick={() => {
+                    if (derivedState === "waiting_wakeup") {
+                      onOpenInspector("schedule");
+                    }
+                  }}
+                  title={
+                    derivedState === "waiting_wakeup"
+                      ? "点击查看当前会话的定时 / 唤醒任务"
+                      : derivedStateMeta.label
+                  }
                 >
-                  <span className={`status-dot ${sessionStatusMeta.dotClass}`} style={{ width: 6, height: 6 }} />
-                  <span>{sessionStatusMeta.shortLabel}</span>
-                </span>
+                  <span className={`status-dot ${derivedStateMeta.dotClass}`} style={{ width: 6, height: 6 }} />
+                  <span>{derivedStateMeta.shortLabel}</span>
+                </button>
               )}
               {rolloverBadgeLabel && (
                 <span
@@ -749,12 +798,19 @@ export function ConversationHeader({
           {/* Workstream Link Button & Controlled Dialog (desktop + 390x844 mobile safe — FE-P1-2) */}
           <button
             type="button"
+            data-testid="header-workstream-upgrade-btn"
             className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
-            title={session.workstreamId ? "调整所属需求 / 阶段标签 / 上下文模式" : "归入或升级为需求"}
+            title={
+              session.workstreamId
+                ? "调整所属需求 / 阶段标签 / 上下文模式"
+                : "关联已有需求，或一键升级为新需求（Workstream）"
+            }
             onClick={onOpenWorkstreamModal}
           >
             <Layers size={14} color={session.workstreamId ? "var(--accent-primary)" : undefined} />
-            <span className="hidden sm:inline">{session.workstreamId ? "需求" : "归入需求"}</span>
+            <span className="hidden sm:inline">
+              {session.workstreamId ? "需求" : "关联 / 升级为需求"}
+            </span>
           </button>
 
           <Dialog.Root
@@ -918,20 +974,32 @@ export function ConversationHeader({
                     flexWrap: "wrap",
                   }}
                 >
-                  {onPromoteToWorkstream ? (
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-ghost ui-btn-sm"
-                      onClick={() => {
-                        setWorkstreamModalOpen(false);
-                        onPromoteToWorkstream(session);
-                      }}
-                    >
-                      <Plus size={13} /> 升级为新需求
-                    </button>
-                  ) : (
-                    <span />
-                  )}
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    {onQuickUpgradeToWorkstream && !session.workstreamId && (
+                      <button
+                        type="button"
+                        data-testid="quick-upgrade-workstream-btn"
+                        className="ui-btn ui-btn-sm"
+                        disabled={savingWsLink}
+                        onClick={() => void onQuickUpgradeToWorkstream()}
+                        title="自动预填当前会话标题、摘要与关联 Worktree，一键创建并绑定新需求"
+                      >
+                        <Sparkles size={13} /> 一键升级为新需求
+                      </button>
+                    )}
+                    {onPromoteToWorkstream && (
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-ghost ui-btn-sm"
+                        onClick={() => {
+                          setWorkstreamModalOpen(false);
+                          onPromoteToWorkstream(session);
+                        }}
+                      >
+                        <Plus size={13} /> 自定义新建需求
+                      </button>
+                    )}
+                  </div>
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                     <Dialog.Close asChild>
                       <button type="button" className="ui-btn ui-btn-ghost ui-btn-sm" disabled={savingWsLink}>
@@ -1009,6 +1077,25 @@ export function ConversationHeader({
                 >
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                     <Pencil size={13} /> 重命名会话
+                  </span>
+                </DropdownMenu.Item>
+                {onRefreshTitleFromGoal && (
+                  <DropdownMenu.Item
+                    className="radix-menu-item nous-touch-target"
+                    onSelect={() => void onRefreshTitleFromGoal()}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <Sparkles size={13} /> 按当前目标更新标题
+                    </span>
+                  </DropdownMenu.Item>
+                )}
+                <DropdownMenu.Item
+                  className="radix-menu-item nous-touch-target"
+                  onSelect={() => onOpenInspector("schedule")}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <Clock size={13} /> 定时 / 唤醒
+                    {session.pendingWakeupsCount ? ` (${session.pendingWakeupsCount})` : ""}
                   </span>
                 </DropdownMenu.Item>
                 {onOpenForkModal && canForkHeader && (

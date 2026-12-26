@@ -9,6 +9,8 @@ import { redactSecrets, redactUnknownPayload } from "@nous/knowledge";
 import {
   ArtifactRefSchema,
   classifyToolCategory,
+  isGenuineDelegationToolName,
+  parseSubagentCallId,
   type ArtifactRef,
   type CanonicalTurnEvent,
   type McpServerConfig,
@@ -26,6 +28,8 @@ import {
 } from "../utils/http-helpers.js";
 
 export class TurnLifecycleService implements TurnLifecycleServiceFacade {
+  private readonly toolCallNamesBySession = new Map<string, Map<string, string>>();
+
   constructor(private readonly ctx: HubContext) {}
 
   /**
@@ -161,9 +165,16 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
   }
 
   public mergeLiveSessionUsage(session: SessionRecord): SessionRecord {
-    const safeSession = this.redactSessionContinuityBrief(session);
+    const redacted = this.redactSessionContinuityBrief(session);
+    const safeSession =
+      redacted.derivedState !== undefined
+        ? redacted
+        : this.ctx.orchestrator.attachSessionDerivedStates([redacted])[0]!;
     const live = this.ctx.orchestrator.getLiveStepUsage(safeSession.id);
     if (!live) return safeSession;
+    const unflushedInput = Math.max(0, live.inputTokens - (live.flushedInputTokens ?? 0));
+    const unflushedCached = Math.max(0, live.cachedTokens - (live.flushedCachedTokens ?? 0));
+    const unflushedOutput = Math.max(0, live.outputTokens - (live.flushedOutputTokens ?? 0));
     const basePeak =
       safeSession.peakContextTokens > 0
         ? safeSession.peakContextTokens
@@ -175,9 +186,9 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
     );
     return {
       ...safeSession,
-      totalInputTokens: safeSession.totalInputTokens + live.inputTokens,
-      totalCachedTokens: safeSession.totalCachedTokens + live.cachedTokens,
-      totalOutputTokens: safeSession.totalOutputTokens + live.outputTokens,
+      totalInputTokens: safeSession.totalInputTokens + unflushedInput,
+      totalCachedTokens: safeSession.totalCachedTokens + unflushedCached,
+      totalOutputTokens: safeSession.totalOutputTokens + unflushedOutput,
       lastTurnInputTokens: live.inputTokens > 0 ? live.inputTokens : safeSession.lastTurnInputTokens,
       lastTurnContextTokens:
         live.currentContextTokens > 0 ? live.currentContextTokens : safeSession.lastTurnContextTokens,
@@ -208,6 +219,9 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
   ): CanonicalTurnEvent {
     if (event.type === "tool_start") {
       const toolCategory: ToolCategory = event.toolCategory ?? classifyToolCategory(event.name);
+      const parsedSubagent = parseSubagentCallId(event.callId);
+      const isSubagentTool = Boolean(event.isSubagentTool || parsedSubagent);
+      const subagentId = event.subagentId ?? parsedSubagent?.subagentId;
       let callMap = this.ctx.toolCallCategoriesBySession.get(sessionId);
       if (!callMap) {
         callMap = new Map<string, ToolCategory>();
@@ -219,17 +233,45 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
       }
       callMap.set(event.callId, toolCategory);
 
-      const inputLinkage =
-        toolCategory === "delegate" ? extractDelegationLinkageFromRaw(event.input) : {};
-      const delegatedSessionId = event.delegatedSessionId ?? inputLinkage.delegatedSessionId;
-      const batchId = event.batchId ?? inputLinkage.batchId;
+      let nameMap = this.toolCallNamesBySession.get(sessionId);
+      if (!nameMap) {
+        nameMap = new Map<string, string>();
+        this.toolCallNamesBySession.set(sessionId, nameMap);
+      }
+      if (nameMap.size > 256) {
+        const oldestNameKey = nameMap.keys().next().value;
+        if (oldestNameKey !== undefined) nameMap.delete(oldestNameKey);
+      }
+      nameMap.set(event.callId, event.name);
+
+      const isGenuineDelegate = !isSubagentTool && isGenuineDelegationToolName(event.name);
+      const inputLinkage = isGenuineDelegate
+        ? extractDelegationLinkageFromRaw(event.input, {
+            allowTargetSessionId: true,
+            excludeSessionId: sessionId,
+          })
+        : {};
+      const rawDelegated = event.delegatedSessionId ?? inputLinkage.delegatedSessionId;
+      const delegatedSessionId =
+        isGenuineDelegate && rawDelegated && rawDelegated !== sessionId ? rawDelegated : undefined;
+      const batchId = isGenuineDelegate ? (event.batchId ?? inputLinkage.batchId) : undefined;
+      const {
+        delegatedSessionId: _origDelegated,
+        batchId: _origBatch,
+        ...restStartEvent
+      } = event;
       return {
-        ...event,
+        ...restStartEvent,
         name: redactSecrets(event.name),
         input: redactUnknownPayload(sanitizeDesktopCuaToolInput(event.name, event.input)),
         toolCategory,
         ...(delegatedSessionId ? { delegatedSessionId } : {}),
         ...(batchId ? { batchId } : {}),
+        ...(isSubagentTool ? { isSubagentTool: true } : {}),
+        ...(subagentId ? { subagentId } : {}),
+        ...(event.subagentPromptPreview
+          ? { subagentPromptPreview: redactSecrets(event.subagentPromptPreview) }
+          : {}),
       };
     }
 
@@ -238,27 +280,77 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
       const cachedCategory = callMap?.get(event.callId);
       callMap?.delete(event.callId);
 
-      const outputLinkage = extractDelegationLinkageFromRaw(event.output);
-      const hasDelegationLinkage = Boolean(
-        event.delegatedSessionId ||
-          event.batchId ||
-          outputLinkage.delegatedSessionId ||
-          outputLinkage.batchId,
-      );
+      const nameMap = this.toolCallNamesBySession.get(sessionId);
+      const cachedToolName = nameMap?.get(event.callId);
+      nameMap?.delete(event.callId);
+
+      const parsedSubagent = parseSubagentCallId(event.callId);
+      const isSubagentTool = Boolean(event.isSubagentTool || parsedSubagent);
+      const subagentId = event.subagentId ?? parsedSubagent?.subagentId;
+      const isGenuineDelegateTool =
+        !isSubagentTool &&
+        (isGenuineDelegationToolName(cachedToolName) ||
+          (!cachedToolName &&
+            (event.toolCategory === "delegate" || cachedCategory === "delegate")));
+
+      // NEVER extract `targetSessionId` from tool outputs (prevents `nous_schedule_wakeup` self-delegation!)
+      // and NEVER extract delegation linkage from non-delegation tools unless the result explicitly carries
+      // `toolCategory === "delegate"` or `delegatedSessionId` / `childSessionId`.
+      const rawOutputLinkage = !isSubagentTool
+        ? extractDelegationLinkageFromRaw(event.output, {
+            allowTargetSessionId: false,
+            excludeSessionId: sessionId,
+          })
+        : {};
+      const allowOutputLinkage =
+        !isSubagentTool &&
+        (isGenuineDelegateTool ||
+          Boolean(rawOutputLinkage.explicitDelegateCategory) ||
+          (!cachedToolName && Boolean(rawOutputLinkage.delegatedSessionId || rawOutputLinkage.batchId)));
+      const outputLinkage = allowOutputLinkage ? rawOutputLinkage : {};
+
+      const rawDelegated =
+        (isGenuineDelegateTool || allowOutputLinkage ? event.delegatedSessionId : undefined) ??
+        outputLinkage.delegatedSessionId;
+      const delegatedSessionId =
+        rawDelegated && rawDelegated !== sessionId ? rawDelegated : undefined;
+      const batchId =
+        (isGenuineDelegateTool || allowOutputLinkage ? event.batchId : undefined) ??
+        outputLinkage.batchId;
+      const hasDelegationLinkage = Boolean(delegatedSessionId || batchId);
       const toolCategory: ToolCategory | undefined =
         event.toolCategory ?? cachedCategory ?? (hasDelegationLinkage ? "delegate" : undefined);
-      const delegatedSessionId = event.delegatedSessionId ?? outputLinkage.delegatedSessionId;
-      const batchId = event.batchId ?? outputLinkage.batchId;
       const redactedOutput =
         typeof event.output === "string"
           ? this.redactToolOutputString(event.output)
           : JSON.stringify(redactUnknownPayload(event.output));
+      const {
+        delegatedSessionId: _origEndDelegated,
+        batchId: _origEndBatch,
+        ...restEndEvent
+      } = event;
       return {
-        ...event,
+        ...restEndEvent,
         output: redactedOutput,
         ...(toolCategory ? { toolCategory } : {}),
         ...(delegatedSessionId ? { delegatedSessionId } : {}),
         ...(batchId ? { batchId } : {}),
+        ...(isSubagentTool ? { isSubagentTool: true } : {}),
+        ...(subagentId ? { subagentId } : {}),
+      };
+    }
+
+    if (event.type === "subagent_spawn") {
+      return {
+        ...event,
+        ...(event.promptPreview ? { promptPreview: redactSecrets(event.promptPreview) } : {}),
+      };
+    }
+
+    if (event.type === "subagent_done") {
+      return {
+        ...event,
+        ...(event.summaryPreview ? { summaryPreview: redactSecrets(event.summaryPreview) } : {}),
       };
     }
 
@@ -279,6 +371,7 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
 
     if (event.type === "done" || event.type === "error") {
       this.ctx.toolCallCategoriesBySession.delete(sessionId);
+      this.toolCallNamesBySession.delete(sessionId);
     }
     return event;
   }
@@ -422,12 +515,17 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
     return resolved;
   }
 
-  public cleanupDeletedSessionMemory(sessionId: string): void {
+  public cleanupDeletedSessionMemory(
+    sessionId: string,
+    opts?: { preserveLaneGrants?: boolean },
+  ): void {
     this.ctx.sessionLastCwd.delete(sessionId);
     this.ctx.sessionBriefHashes.delete(sessionId);
     this.ctx.toolCallCategoriesBySession.delete(sessionId);
+    this.toolCallNamesBySession.delete(sessionId);
+    this.ctx.services.outboxAndEvents.clearLiveThinkingSnapshot(sessionId);
     this.ctx.services.failover.clearSessionFailoverState(sessionId);
-    this.ctx.tools.clearSessionState(sessionId);
+    this.ctx.tools.clearSessionState(sessionId, opts);
     this.ctx.services.browser.reclaimSessionBrowserLeases(sessionId);
     this.ctx.services.browser.cleanupSessionTakeoverRuntimeState(sessionId, {
       unpauseOnNode: false,

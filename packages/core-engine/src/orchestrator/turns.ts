@@ -1,10 +1,16 @@
 import { randomUUID } from "node:crypto";
 import {
   classifyToolCategory,
+  isHardL2Rule,
   isToolCallMutating,
+  parseApprovalTargetScope,
+  parseSubagentCallId,
   type AcpExtensionEventPayload,
+  type ActiveApprovalGrant,
   type ApprovalDecision,
+  type ApprovalGrantRecord,
   type ApprovalRequest,
+  type ApprovalRiskTier,
   type CanonicalTurnEvent,
   type PermissionLevel,
   type SessionPlanSnapshot,
@@ -13,9 +19,11 @@ import {
 } from "@nous/protocol";
 import { buildCoreHandoffPrompt, type HandoffTurnSummary } from "../continuity.js";
 import { CoreEventBus, type DurableEventBroadcast } from "../event-bus.js";
-import type { OrchestratorContext } from "./context.js";
+import type { LiveStepFlushState, OrchestratorContext } from "./context.js";
 import { deriveAutoSessionTitle, narrowPermissionLevel, sha256Json } from "./helpers.js";
 import {
+  DEFAULT_LIVE_USAGE_FLUSH_INTERVAL_MS,
+  DEFAULT_LIVE_USAGE_FLUSH_STEP_THRESHOLD,
   GuardrailError,
   IdempotencyConflictError,
   type BotRecord,
@@ -23,6 +31,7 @@ import {
   type LiveStepUsage,
   type PendingApprovalSummary,
   type RolloverAssessment,
+  type SessionMetricsUpdatedNotification,
   type SessionRecord,
   type SubmitTurnParams,
   type SubmitTurnResult,
@@ -34,6 +43,12 @@ export interface TurnServiceDeps {
   getRootTreeTokenUsage(rootSessionId: string): number;
   getSession(sessionId: string): SessionRecord | null;
   prepareContinuityBrief(sessionId: string, opts?: { reason?: string; maxChars?: number }): Promise<string>;
+  maybeAutoEvolveTitleInTx?(params: {
+    session: SessionRecord;
+    trigger: "plan_update";
+    plan?: SessionPlanSnapshot | null;
+    now: number;
+  }): { updated: boolean; title: string | null; event?: DurableEventBroadcast };
   recordAcpExtensionEvent?(params: {
     sessionId: string;
     runId: string;
@@ -53,9 +68,20 @@ export interface TurnServiceDeps {
     brief: string;
     event: DurableEventBroadcast;
     carriedPlanEvent?: DurableEventBroadcast;
+    titleUpdatedEvent?: DurableEventBroadcast;
     newRootSessionId?: string;
   };
   submitTurn(params: SubmitTurnParams): SubmitTurnResult;
+  upsertApprovalGrantInTx?(params: {
+    scopeKind: "lane" | "tree" | "bot";
+    scopeId: string;
+    botId?: string | null;
+    matchedRule: string;
+    targetScope?: string;
+    grantedBy: string;
+    expiresAt?: number | null;
+    now?: number;
+  }): ApprovalGrantRecord;
 }
 
 export class TurnService {
@@ -185,6 +211,7 @@ export class TurnService {
         });
         published.push(rolled.event);
         if (rolled.carriedPlanEvent) published.push(rolled.carriedPlanEvent);
+        if (rolled.titleUpdatedEvent) published.push(rolled.titleUpdatedEvent);
         activeSess = rolled.successor;
         rolledOverFrom = initialSess.id;
         rolloverReason = reason;
@@ -224,6 +251,7 @@ export class TurnService {
           });
           published.push(rolled.event);
           if (rolled.carriedPlanEvent) published.push(rolled.carriedPlanEvent);
+          if (rolled.titleUpdatedEvent) published.push(rolled.titleUpdatedEvent);
           activeSess = rolled.successor;
           rolledOverFrom = initialSess.id;
           rolloverReason = reason;
@@ -483,9 +511,159 @@ export class TurnService {
     return result;
   }
 
+  private get liveUsageFlushIntervalMs(): number {
+    const raw = this.ctx.options.liveUsageFlushIntervalMs;
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0
+      ? Math.trunc(raw)
+      : DEFAULT_LIVE_USAGE_FLUSH_INTERVAL_MS;
+  }
+
+  private get liveUsageFlushStepThreshold(): number {
+    const raw = this.ctx.options.liveUsageFlushStepThreshold;
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0
+      ? Math.trunc(raw)
+      : DEFAULT_LIVE_USAGE_FLUSH_STEP_THRESHOLD;
+  }
+
+  private ensureLiveStepFlushState(
+    sessionId: string,
+    runId: string,
+    now: number,
+  ): LiveStepFlushState {
+    const existing = this.ctx.liveStepFlushBySession.get(sessionId);
+    if (existing && (!runId || !existing.runId || existing.runId === runId)) {
+      if (runId && !existing.runId) {
+        existing.runId = runId;
+      }
+      return existing;
+    }
+    // Anchor initial flush window to the active job's created_at when available so a slow first
+    // step_usage arriving >12s after turn launch flushes promptly without waiting another 12s.
+    let startedAt = now;
+    if (runId) {
+      const jobRow = this.ctx.coreDb.db
+        .prepare("SELECT created_at FROM jobs WHERE run_id = ?")
+        .get(runId) as { created_at?: number } | undefined;
+      if (typeof jobRow?.created_at === "number" && Number.isFinite(jobRow.created_at) && jobRow.created_at <= now) {
+        startedAt = jobRow.created_at;
+      }
+    }
+    const created: LiveStepFlushState = {
+      runId,
+      flushedInputTokens: 0,
+      flushedCachedTokens: 0,
+      flushedOutputTokens: 0,
+      flushedPeakContextTokens: 0,
+      startedAt,
+      lastFlushedAt: 0,
+      toolStepsSinceFlush: 0,
+      usageStepsSinceFlush: 0,
+      subagentStepCount: 0,
+    };
+    this.ctx.liveStepFlushBySession.set(sessionId, created);
+    return created;
+  }
+
+  private flushLiveStepUsageInDb(
+    sessionId: string,
+    now: number,
+  ): SessionMetricsUpdatedNotification | null {
+    const live = this.ctx.liveStepUsageBySession.get(sessionId);
+    const flush = this.ctx.liveStepFlushBySession.get(sessionId);
+    if (!live || !flush) return null;
+
+    const deltaIn = Math.max(0, live.inputTokens - flush.flushedInputTokens);
+    const deltaCached = Math.max(0, live.cachedTokens - flush.flushedCachedTokens);
+    const deltaOut = Math.max(0, live.outputTokens - flush.flushedOutputTokens);
+    const peakCandidate = Math.max(live.currentContextTokens, live.peakContextTokens ?? 0);
+    const contextCandidate = live.currentContextTokens;
+
+    if (
+      deltaIn === 0 &&
+      deltaCached === 0 &&
+      deltaOut === 0 &&
+      peakCandidate <= flush.flushedPeakContextTokens
+    ) {
+      flush.lastFlushedAt = now;
+      flush.toolStepsSinceFlush = 0;
+      flush.usageStepsSinceFlush = 0;
+      return null;
+    }
+
+    this.ctx.coreDb.db
+      .prepare(
+        `UPDATE sessions SET
+           total_input_tokens = total_input_tokens + ?,
+           total_cached_tokens = total_cached_tokens + ?,
+           total_output_tokens = total_output_tokens + ?,
+           last_turn_input_tokens = CASE WHEN ? > 0 THEN ? ELSE last_turn_input_tokens END,
+           last_turn_context_tokens = CASE WHEN ? > 0 THEN ? ELSE last_turn_context_tokens END,
+           peak_context_tokens = MAX(peak_context_tokens, ?),
+           updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        deltaIn,
+        deltaCached,
+        deltaOut,
+        live.inputTokens,
+        live.inputTokens,
+        contextCandidate,
+        contextCandidate,
+        peakCandidate,
+        now,
+        sessionId,
+      );
+
+    flush.flushedInputTokens += deltaIn;
+    flush.flushedCachedTokens += deltaCached;
+    flush.flushedOutputTokens += deltaOut;
+    flush.flushedPeakContextTokens = Math.max(flush.flushedPeakContextTokens, peakCandidate);
+    flush.lastFlushedAt = now;
+    flush.toolStepsSinceFlush = 0;
+    flush.usageStepsSinceFlush = 0;
+
+    live.flushedInputTokens = flush.flushedInputTokens;
+    live.flushedCachedTokens = flush.flushedCachedTokens;
+    live.flushedOutputTokens = flush.flushedOutputTokens;
+
+    const updated = this.deps.getSession(sessionId);
+    if (!updated) return null;
+    return {
+      sessionId: updated.id,
+      rootSessionId: updated.rootSessionId,
+      ...(flush.runId ? { runId: flush.runId } : {}),
+      totalInputTokens: updated.totalInputTokens,
+      totalCachedTokens: updated.totalCachedTokens,
+      totalOutputTokens: updated.totalOutputTokens,
+      lastTurnInputTokens: updated.lastTurnInputTokens,
+      lastTurnContextTokens: updated.lastTurnContextTokens,
+      peakContextTokens: updated.peakContextTokens,
+      stepCount: updated.stepCount,
+      ...(flush.subagentStepCount > 0 ? { subagentStepCount: flush.subagentStepCount } : {}),
+      timestamp: now,
+    };
+  }
+
   /**
-   * Records in-memory mid-turn `step_usage` for a running session and emits it over the ephemeral
-   * EventBus hot path (NEVER writes a row to SQLite `session_events`).
+   * Forces a flush of any unflushed live `step_usage` metrics for `sessionId` to SQLite `sessions`.
+   * Returns the emitted metrics snapshot or `null` if nothing needed flushing.
+   */
+  public flushLiveStepUsage(
+    sessionId: string,
+    now = Date.now(),
+  ): SessionMetricsUpdatedNotification | null {
+    const notification = this.flushLiveStepUsageInDb(sessionId, now);
+    if (notification) {
+      this.ctx.emitSessionMetricsUpdated(notification);
+    }
+    return notification;
+  }
+
+  /**
+   * Records in-memory mid-turn `step_usage` for a running session, emits it over the ephemeral
+   * EventBus hot path (NEVER writes a row to SQLite `session_events`), and performs throttled
+   * flushing to SQLite `sessions` columns (~12s or 5 steps) without ever double-counting on final `usage`.
    */
   public recordLiveStepUsage(
     sessionId: string,
@@ -514,19 +692,23 @@ export class TurnService {
     );
 
     const prev = this.ctx.liveStepUsageBySession.get(sessionId);
-    const sameRun = prev && (!usage.runId || !prev.runId || prev.runId === usage.runId);
+    const resolvedRunId = usage.runId ?? prev?.runId ?? "";
+    const sameRun = Boolean(prev && (!resolvedRunId || !prev.runId || prev.runId === resolvedRunId));
+    const flushState = this.ensureLiveStepFlushState(sessionId, resolvedRunId, now);
+    flushState.usageStepsSinceFlush += 1;
+
     const peakContextTokens = Math.max(
-      sameRun ? prev.peakContextTokens : 0,
+      sameRun ? prev!.peakContextTokens : 0,
       usage.peakContextTokens !== undefined && Number.isFinite(usage.peakContextTokens)
         ? Math.max(0, Math.trunc(usage.peakContextTokens))
         : 0,
       currentContextTokens,
     );
 
-    const entry: LiveStepUsage & { peakContextTokens: number; updatedAt: number } = {
+    const entry = {
       sessionId,
       rootSessionId: usage.rootSessionId ?? sess.rootSessionId,
-      runId: usage.runId ?? prev?.runId ?? "",
+      runId: resolvedRunId,
       generation: usage.generation ?? sess.generation,
       inputTokens,
       cachedTokens,
@@ -534,11 +716,28 @@ export class TurnService {
       outputTokens,
       currentContextTokens,
       peakContextTokens,
+      flushedInputTokens: flushState.flushedInputTokens,
+      flushedCachedTokens: flushState.flushedCachedTokens,
+      flushedOutputTokens: flushState.flushedOutputTokens,
+      subagentStepCount: flushState.subagentStepCount,
       ...(usage.turnIndex !== undefined ? { turnIndex: usage.turnIndex } : {}),
       ...(usage.stepIndex !== undefined ? { stepIndex: usage.stepIndex } : {}),
       updatedAt: now,
     };
     this.ctx.liveStepUsageBySession.set(sessionId, entry);
+
+    const elapsedSinceFlush =
+      flushState.lastFlushedAt > 0 ? now - flushState.lastFlushedAt : now - flushState.startedAt;
+    const shouldFlush =
+      elapsedSinceFlush >= this.liveUsageFlushIntervalMs ||
+      flushState.toolStepsSinceFlush >= this.liveUsageFlushStepThreshold ||
+      flushState.usageStepsSinceFlush >= this.liveUsageFlushStepThreshold;
+    if (shouldFlush) {
+      const metricsNotice = this.flushLiveStepUsageInDb(sessionId, now);
+      if (metricsNotice) {
+        this.ctx.emitSessionMetricsUpdated(metricsNotice);
+      }
+    }
 
     this.ctx.eventBus.emitDelta({
       sessionId,
@@ -567,7 +766,7 @@ export class TurnService {
   }
 
   public clearLiveStepUsage(sessionId: string): void {
-    this.ctx.liveStepUsageBySession.delete(sessionId);
+    this.ctx.clearLiveStepState(sessionId);
   }
 
   public ingestTurnEvent(params: {
@@ -637,6 +836,7 @@ export class TurnService {
 
     const published: DurableEventBroadcast[] = [];
     const autoDismissed: JobsAutoDismissedNotification[] = [];
+    let metricsNotification: SessionMetricsUpdatedNotification | null = null;
     this.ctx.coreDb.transaction(() => {
       // Re-verify generation inside write lock
       const locked = this.deps.getSession(params.sessionId);
@@ -650,6 +850,9 @@ export class TurnService {
       switch (ev.type) {
         case "tool_start": {
           const toolCategory: ToolCategory = ev.toolCategory ?? classifyToolCategory(ev.name);
+          const parsedSubagent = parseSubagentCallId(ev.callId);
+          const isSubagentTool = Boolean(ev.isSubagentTool || parsedSubagent);
+          const subagentId = ev.subagentId ?? parsedSubagent?.subagentId;
           if (isToolCallMutating({ name: ev.name, toolCategory })) {
             let mutSet = this.ctx.mutatingToolCallsByRun.get(params.runId);
             if (!mutSet) {
@@ -658,32 +861,84 @@ export class TurnService {
             }
             mutSet.add(ev.callId);
           }
-          this.ctx.coreDb.db
-            .prepare("UPDATE sessions SET step_count = step_count + 1, updated_at = ? WHERE id = ?")
-            .run(now, locked.id);
+          const flushState = this.ensureLiveStepFlushState(locked.id, params.runId, now);
+          if (isSubagentTool) {
+            flushState.subagentStepCount += 1;
+            const live = this.ctx.liveStepUsageBySession.get(locked.id);
+            if (live) {
+              live.subagentStepCount = flushState.subagentStepCount;
+            }
+            // Isolated subagent tool calls NEVER increment parent session `step_count`!
+            this.ctx.coreDb.db
+              .prepare("UPDATE sessions SET updated_at = ? WHERE id = ?")
+              .run(now, locked.id);
+          } else {
+            this.ctx.coreDb.db
+              .prepare("UPDATE sessions SET step_count = step_count + 1, updated_at = ? WHERE id = ?")
+              .run(now, locked.id);
+          }
+          flushState.toolStepsSinceFlush += 1;
+          if (
+            this.ctx.liveStepUsageBySession.has(locked.id) &&
+            (flushState.toolStepsSinceFlush >= this.liveUsageFlushStepThreshold ||
+              (flushState.lastFlushedAt > 0
+                ? now - flushState.lastFlushedAt
+                : now - flushState.startedAt) >= this.liveUsageFlushIntervalMs)
+          ) {
+            metricsNotification = this.flushLiveStepUsageInDb(locked.id, now);
+          }
           published.push(
             this.ctx.appendEventInTx(
               locked.id,
               locked.turnCount,
               params.generation,
               "tool_call",
-              { ...ev, toolCategory },
+              {
+                ...ev,
+                toolCategory,
+                ...(isSubagentTool ? { isSubagentTool: true } : {}),
+                ...(subagentId ? { subagentId } : {}),
+                ...(isSubagentTool ? { subagentStepCount: flushState.subagentStepCount } : {}),
+              },
               now,
             ),
           );
           break;
         }
 
-        case "tool_end":
+        case "tool_end": {
+          const parsedSubagent = parseSubagentCallId(ev.callId);
+          const isSubagentTool = Boolean(ev.isSubagentTool || parsedSubagent);
+          const subagentId = ev.subagentId ?? parsedSubagent?.subagentId;
           published.push(
             this.ctx.appendEventInTx(
               locked.id,
               locked.turnCount,
               params.generation,
               "tool_result",
-              ev,
+              {
+                ...ev,
+                ...(isSubagentTool ? { isSubagentTool: true } : {}),
+                ...(subagentId ? { subagentId } : {}),
+              },
               now,
               ev.durationMs,
+            ),
+          );
+          break;
+        }
+
+        case "subagent_spawn":
+        case "subagent_done":
+          published.push(
+            this.ctx.appendEventInTx(
+              locked.id,
+              locked.turnCount,
+              params.generation,
+              ev.type,
+              ev,
+              now,
+              ev.type === "subagent_done" ? ev.durationMs : undefined,
             ),
           );
           break;
@@ -704,15 +959,33 @@ export class TurnService {
               : livePeak !== undefined
                 ? livePeak
                 : Math.max(0, effectiveInputTokens - ev.cachedTokens) + ev.outputTokens;
+          const usageKey = params.runId
+            ? `${locked.id}:${params.runId}:${locked.turnCount}:${effectiveInputTokens}:${ev.cachedTokens}:${ev.outputTokens}:${contextOccupancyTokens}`
+            : null;
+          if (usageKey && this.ctx.reconciledUsageRunIds.has(usageKey)) {
+            break;
+          }
+
+          const flushState = this.ctx.liveStepFlushBySession.get(locked.id);
+          const matchesFlushRun = Boolean(
+            flushState && (!flushState.runId || !params.runId || flushState.runId === params.runId),
+          );
+          const alreadyFlushedIn = matchesFlushRun ? flushState!.flushedInputTokens : 0;
+          const alreadyFlushedCached = matchesFlushRun ? flushState!.flushedCachedTokens : 0;
+          const alreadyFlushedOut = matchesFlushRun ? flushState!.flushedOutputTokens : 0;
+          const reconcileIn = effectiveInputTokens - alreadyFlushedIn;
+          const reconcileCached = ev.cachedTokens - alreadyFlushedCached;
+          const reconcileOut = ev.outputTokens - alreadyFlushedOut;
+
           this.ctx.coreDb.db
             .prepare(
               `UPDATE sessions SET
                  last_turn_input_tokens = ?,
                  last_turn_context_tokens = ?,
                  peak_context_tokens = ?,
-                 total_input_tokens = total_input_tokens + ?,
-                 total_cached_tokens = total_cached_tokens + ?,
-                 total_output_tokens = total_output_tokens + ?,
+                 total_input_tokens = MAX(0, total_input_tokens + ?),
+                 total_cached_tokens = MAX(0, total_cached_tokens + ?),
+                 total_output_tokens = MAX(0, total_output_tokens + ?),
                  updated_at = ?
                WHERE id = ?`,
             )
@@ -720,14 +993,21 @@ export class TurnService {
               effectiveInputTokens,
               contextOccupancyTokens,
               contextOccupancyTokens,
-              effectiveInputTokens,
-              ev.cachedTokens,
-              ev.outputTokens,
+              reconcileIn,
+              reconcileCached,
+              reconcileOut,
               now,
               locked.id,
             );
-          // Clear in-memory live step usage now that durable turn usage is committed (prevents double-counting)
-          this.ctx.liveStepUsageBySession.delete(locked.id);
+          if (usageKey) {
+            this.ctx.reconciledUsageRunIds.add(usageKey);
+            if (this.ctx.reconciledUsageRunIds.size > 512) {
+              const oldest = this.ctx.reconciledUsageRunIds.values().next().value;
+              if (oldest !== undefined) this.ctx.reconciledUsageRunIds.delete(oldest);
+            }
+          }
+          // Clear in-memory live step usage & flush tracker now that durable turn usage is reconciled
+          this.ctx.clearLiveStepState(locked.id);
           published.push(
             this.ctx.appendEventInTx(
               locked.id,
@@ -758,6 +1038,27 @@ export class TurnService {
           }));
           const source = ev.source ?? "acp";
           const shouldClear = ev.removed === true || (normalizedEntries.length === 0 && !trimmedMarkdown);
+          // Preserve rollover predecessor completed counts unless the plan was cleared or replaced by a different planId
+          let inheritedPriorCount = 0;
+          let inheritedPriorSummaries: string[] = [];
+          if (!shouldClear && locked.latestPlan?.priorCompletedCount && locked.latestPlan.priorCompletedCount > 0) {
+            const samePlanId =
+              !normalizedPlanId ||
+              !locked.latestPlan.planId ||
+              normalizedPlanId === locked.latestPlan.planId;
+            if (samePlanId) {
+              const entryNormSet = new Set(
+                normalizedEntries.map((e) => e.content.trim().toLowerCase()),
+              );
+              const prevSummaries = locked.latestPlan.priorCompletedSummaries ?? [];
+              const remainingSummaries = prevSummaries.filter(
+                (s) => !entryNormSet.has(s.trim().toLowerCase()),
+              );
+              const dupCount = Math.max(0, prevSummaries.length - remainingSummaries.length);
+              inheritedPriorCount = Math.max(0, locked.latestPlan.priorCompletedCount - dupCount);
+              inheritedPriorSummaries = remainingSummaries;
+            }
+          }
           const snapshot: SessionPlanSnapshot | null = shouldClear
             ? null
             : {
@@ -767,6 +1068,10 @@ export class TurnService {
                 source,
                 turnIndex: locked.turnCount,
                 updatedAt: now,
+                ...(inheritedPriorCount > 0 ? { priorCompletedCount: inheritedPriorCount } : {}),
+                ...(inheritedPriorCount > 0 && inheritedPriorSummaries.length > 0
+                  ? { priorCompletedSummaries: inheritedPriorSummaries }
+                  : {}),
               };
           this.ctx.coreDb.db
             .prepare("UPDATE sessions SET latest_plan_json = ?, updated_at = ? WHERE id = ?")
@@ -788,6 +1093,17 @@ export class TurnService {
               now,
             ),
           );
+          if (snapshot && snapshot.entries.length >= 2 && this.deps.maybeAutoEvolveTitleInTx) {
+            const evolved = this.deps.maybeAutoEvolveTitleInTx({
+              session: locked,
+              trigger: "plan_update",
+              plan: snapshot,
+              now,
+            });
+            if (evolved.event) {
+              published.push(evolved.event);
+            }
+          }
           break;
         }
 
@@ -810,7 +1126,7 @@ export class TurnService {
                WHERE id = ?`,
             )
             .run(nextStatus, ev.nativeSessionRef ?? null, now, locked.id);
-          this.ctx.liveStepUsageBySession.delete(locked.id);
+          this.ctx.clearLiveStepState(locked.id);
 
           this.ctx.coreDb.db
             .prepare(
@@ -907,7 +1223,7 @@ export class TurnService {
                WHERE id = ?`,
             )
             .run(now, locked.id);
-          this.ctx.liveStepUsageBySession.delete(locked.id);
+          this.ctx.clearLiveStepState(locked.id);
           this.ctx.mutatingToolCallsByRun.delete(params.runId);
           this.ctx.coreDb.db
             .prepare("UPDATE jobs SET state = 'failed', error_text = ?, finished_at = ? WHERE run_id = ?")
@@ -933,6 +1249,9 @@ export class TurnService {
     }
     for (const item of autoDismissed) {
       this.ctx.emitJobsAutoDismissed(item);
+    }
+    if (metricsNotification) {
+      this.ctx.emitSessionMetricsUpdated(metricsNotification);
     }
 
     return { accepted: true };
@@ -963,6 +1282,28 @@ export class TurnService {
     return true;
   }
 
+  private findApprovalRequestPayloadInTx(
+    sessionId: string,
+    approvalId: string,
+  ): ApprovalRequest | null {
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT payload_json FROM session_events
+         WHERE session_id = ? AND kind = 'approval_req'
+         ORDER BY seq DESC LIMIT 100`,
+      )
+      .all(sessionId) as Array<{ payload_json: string }>;
+    for (const row of rows) {
+      try {
+        const p = JSON.parse(row.payload_json) as ApprovalRequest;
+        if (p.approvalId === approvalId) return p;
+      } catch {
+        // ignore malformed json
+      }
+    }
+    return null;
+  }
+
   public resolveApproval(params: {
     approvalId: string;
     sessionId: string;
@@ -970,11 +1311,12 @@ export class TurnService {
     resolvedBy: string;
     reason?: string;
     dispatchToNode?: boolean;
-  }): { generation: number; nodeId: string } {
+  }): { generation: number; nodeId: string; grant?: ApprovalGrantRecord } {
     const sess = this.deps.getSession(params.sessionId);
     if (!sess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
     const now = Date.now();
     let published: DurableEventBroadcast | null = null;
+    let persistedGrant: ApprovalGrantRecord | undefined;
 
     this.ctx.coreDb.transaction(() => {
       this.ctx.coreDb.db
@@ -984,6 +1326,46 @@ export class TurnService {
         .prepare("UPDATE jobs SET state = 'running', last_activity_at = ? WHERE session_id = ? AND state = 'waiting_approval'")
         .run(now, sess.id);
 
+      const originalReq = this.findApprovalRequestPayloadInTx(sess.id, params.approvalId);
+      const matchedRule = originalReq?.matchedRule?.trim();
+      const isHardL2 = Boolean(
+        originalReq?.denyAllowSession === true ||
+          originalReq?.riskTier === "hard_l2" ||
+          (matchedRule ? isHardL2Rule(matchedRule) : false),
+      );
+
+      let wireGrant: ActiveApprovalGrant | undefined;
+      if (
+        !isHardL2 &&
+        matchedRule &&
+        (params.decision === "allow_session" || params.decision === "allow_tree") &&
+        this.deps.upsertApprovalGrantInTx
+      ) {
+        const targetScope = parseApprovalTargetScope(matchedRule, originalReq?.grantScopeHint);
+        const scopeKind = params.decision === "allow_tree" ? "tree" : "lane";
+        const scopeId =
+          scopeKind === "tree" ? sess.rootSessionId : sess.logicalLaneId || sess.id;
+        persistedGrant = this.deps.upsertApprovalGrantInTx({
+          scopeKind,
+          scopeId,
+          botId: sess.botId,
+          matchedRule,
+          targetScope,
+          grantedBy: params.resolvedBy,
+          now,
+        });
+        wireGrant = {
+          id: persistedGrant.id,
+          scopeKind: persistedGrant.scopeKind,
+          scopeId: persistedGrant.scopeId,
+          matchedRule: persistedGrant.matchedRule,
+          targetScope: persistedGrant.targetScope,
+          ...(persistedGrant.expiresAt !== undefined && persistedGrant.expiresAt !== null
+            ? { expiresAt: persistedGrant.expiresAt }
+            : {}),
+        };
+      }
+
       const resolution = {
         approvalId: params.approvalId,
         sessionId: sess.id,
@@ -992,6 +1374,9 @@ export class TurnService {
         resolvedBy: params.resolvedBy,
         reason: params.reason,
         resolvedAt: now,
+        ...(wireGrant ? { grant: wireGrant } : {}),
+        logicalLaneId: sess.logicalLaneId || sess.id,
+        rootSessionId: sess.rootSessionId,
       };
       published = this.ctx.appendEventInTx(
         sess.id,
@@ -1014,7 +1399,11 @@ export class TurnService {
     });
 
     if (published) this.ctx.eventBus.emitDurable(published);
-    return { generation: sess.generation, nodeId: sess.nodeId };
+    return {
+      generation: sess.generation,
+      nodeId: sess.nodeId,
+      ...(persistedGrant ? { grant: persistedGrant } : {}),
+    };
   }
 
   /**
@@ -1072,6 +1461,15 @@ export class TurnService {
           ...(typeof p.matchedSnippet === "string" && p.matchedSnippet.trim().length > 0
             ? { matchedSnippet: p.matchedSnippet }
             : {}),
+          ...(typeof p.denyAllowSession === "boolean"
+            ? { denyAllowSession: p.denyAllowSession }
+            : {}),
+          ...(p.riskTier === "hard_l2" || p.riskTier === "soft_l2"
+            ? { riskTier: p.riskTier as ApprovalRiskTier }
+            : {}),
+          ...(typeof p.grantScopeHint === "string" && p.grantScopeHint.trim().length > 0
+            ? { grantScopeHint: p.grantScopeHint }
+            : {}),
           level: String(p.level ?? "L2"),
           ...(typeof p.source === "string" ? { source: p.source } : {}),
           ...(p.rawInput !== undefined ? { rawInput: p.rawInput } : {}),
@@ -1091,15 +1489,16 @@ export class TurnService {
     nodeId: string;
     generation: number;
     state: string;
+    createdAt: number;
   } | null {
     const row = this.ctx.coreDb.db
       .prepare(
-        `SELECT id, run_id, node_id, generation, state FROM jobs
+        `SELECT id, run_id, node_id, generation, state, created_at FROM jobs
          WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval')
          ORDER BY created_at DESC LIMIT 1`,
       )
       .get(sessionId) as
-      | { id: string; run_id: string; node_id: string; generation: number; state: string }
+      | { id: string; run_id: string; node_id: string; generation: number; state: string; created_at: number }
       | undefined;
     if (!row) return null;
     return {
@@ -1108,7 +1507,49 @@ export class TurnService {
       nodeId: row.node_id,
       generation: row.generation,
       state: row.state,
+      createdAt: Number(row.created_at),
     };
+  }
+
+  /**
+   * Resolves the authoritative start timestamp (epoch ms) of the active running turn for `sessionId`
+   * by reading the active job's `created_at` (matching the persisted `user_msg`/`child_report` event timestamp).
+   */
+  public getActiveTurnStartedAt(sessionId: string): number | null {
+    const row = this.ctx.coreDb.db
+      .prepare(
+        `SELECT created_at FROM jobs
+         WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval', 'checkpointing')
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(sessionId) as { created_at?: number } | undefined;
+    return typeof row?.created_at === "number" && Number.isFinite(row.created_at) && row.created_at > 0
+      ? Number(row.created_at)
+      : null;
+  }
+
+  /**
+   * Batched lookup of active turn start timestamps for a set of running session IDs.
+   */
+  public getActiveTurnStartedAtMap(sessionIds: readonly string[]): Map<string, number> {
+    const out = new Map<string, number>();
+    if (sessionIds.length === 0) return out;
+    const placeholders = sessionIds.map(() => "?").join(", ");
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT session_id, MAX(created_at) AS started_at
+         FROM jobs
+         WHERE session_id IN (${placeholders})
+           AND state IN ('queued', 'running', 'waiting_approval', 'checkpointing')
+         GROUP BY session_id`,
+      )
+      .all(...sessionIds) as Array<{ session_id: string; started_at: number }>;
+    for (const r of rows) {
+      if (typeof r.started_at === "number" && Number.isFinite(r.started_at) && r.started_at > 0) {
+        out.set(String(r.session_id), Number(r.started_at));
+      }
+    }
+    return out;
   }
 
   public recordSteerEvent(params: {

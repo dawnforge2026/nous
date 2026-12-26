@@ -13,7 +13,12 @@ import {
 import { formatDurationHuman, type ConversationTurn } from "../../lib/chat-stream.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
 import type { LoadedPriorSegment } from "./helpers.js";
-import { RolloverChapterDivider } from "./RolloverChapterDivider.js";
+import {
+  RolloverChapterDivider,
+  type RolloverDelegationSummary,
+  type RolloverPlanProgressSummary,
+  type RolloverPriorMetrics,
+} from "./RolloverChapterDivider.js";
 import { ThinkingBlock } from "./ToolTimelineGroup.js";
 import { ConversationTurnBlock, type ConversationTurnBlockProps } from "./TurnBlock.js";
 
@@ -36,11 +41,10 @@ export interface RolloverDividerMeta {
   isJustNow: boolean;
   rolloverReason: string | null;
   continuityBrief: string | null;
-  priorMetrics?: {
-    turnCount?: number;
-    stepCount?: number;
-    tokens?: TokenQuadrant;
-  } | null;
+  priorMetrics?: RolloverPriorMetrics | null;
+  priorPlanProgress?: RolloverPlanProgressSummary | null;
+  priorDelegations?: RolloverDelegationSummary[];
+  onOpenChildSession?: (childSessionId: string, focusBotId?: string) => void;
 }
 
 export interface ConversationStreamListProps {

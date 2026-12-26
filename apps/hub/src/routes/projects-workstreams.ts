@@ -656,6 +656,14 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
         s.status === "checkpointing",
     ).length;
 
+    const leakGuard =
+      sessions.length > 0
+        ? ctx.orchestrator.computeArchiveLeakGuardSummary(
+            sessions[0]!.id,
+            sessions.map((s) => s.id),
+          )
+        : null;
+
     const suggestedClosureSummary = ctx.services.workstream.buildSuggestedClosureSummary(
       workstream,
       docs,
@@ -668,6 +676,9 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
       activeSessionCount,
       runningSessionCount,
       totalSessionCount: sessions.length,
+      pendingWakeupsCount: leakGuard?.pendingWakeupsCount ?? 0,
+      pendingDecisionsCount: leakGuard?.pendingDecisionsCount ?? 0,
+      activeDelegationsCount: leakGuard?.activeDelegationsCount ?? 0,
       worktrees: worktreeHealths,
       suggestedClosureSummary,
     };
@@ -797,6 +808,36 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
         }
       }
 
+      let cancelledWakeupsCount = 0;
+      if (parsed.cancelPendingWakeups) {
+        const wsSessions = ctx.orchestrator.listSessionsByWorkstream(id);
+        if (wsSessions.length > 0) {
+          const summary = ctx.orchestrator.computeArchiveLeakGuardSummary(
+            wsSessions[0]!.id,
+            wsSessions.map((s) => s.id),
+          );
+          cancelledWakeupsCount = ctx.orchestrator.cancelPendingWakeupsForSessions(
+            summary.chainSessionIds,
+          );
+          if (cancelledWakeupsCount > 0) {
+            ctx.broadcastUi({
+              scope: "durable",
+              event: {
+                kind: "cron_updated",
+                workstreamId: id,
+                payload: {
+                  action: "cancelled",
+                  reason: "workstream_archived",
+                  workstreamId: id,
+                  cancelledWakeupsCount,
+                },
+                createdAt: Date.now(),
+              },
+            });
+          }
+        }
+      }
+
       const archived = ctx.orchestrator.archiveWorkstream(id, {
         closureSummary: parsed.closureSummary,
         closeSessions: parsed.closeSessions,
@@ -832,6 +873,7 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
       return c.json({
         workstream: archived.workstream,
         archivedSessionIds: archived.archivedSessionIds,
+        cancelledWakeupsCount,
         removedWorktreeIds,
         failedWorktrees,
       });

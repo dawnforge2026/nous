@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  parseSubagentCallId,
   SessionPlanSnapshotSchema,
   type EffortLevel,
   type PermissionLevel,
@@ -367,15 +368,26 @@ export class SessionControlService {
         }
       }
 
-      // Recompute step_count from non-superseded tool_call events at or before targetTurn
-      const stepCountRow = this.ctx.coreDb.db
+      // Recompute parent step_count from non-superseded tool_call events at or before targetTurn
+      // (excluding isolated provider-native subagent tool calls!)
+      const toolCallRows = this.ctx.coreDb.db
         .prepare(
-          `SELECT COUNT(*) AS cnt
+          `SELECT payload_json
            FROM session_events
            WHERE session_id = ? AND turn_index <= ? AND superseded = 0 AND kind = 'tool_call'`,
         )
-        .get(sess.id, params.targetTurn) as { cnt: number } | undefined;
-      const restoredStepCount = Number(stepCountRow?.cnt ?? 0);
+        .all(sess.id, params.targetTurn) as Array<{ payload_json: string }>;
+      let restoredStepCount = 0;
+      for (const row of toolCallRows) {
+        try {
+          const p = JSON.parse(row.payload_json) as { isSubagentTool?: unknown; callId?: unknown };
+          if (p.isSubagentTool === true) continue;
+          if (typeof p.callId === "string" && parseSubagentCallId(p.callId)) continue;
+        } catch {
+          // treat malformed payload conservatively as parent tool call
+        }
+        restoredStepCount += 1;
+      }
 
       this.ctx.coreDb.db
         .prepare(
@@ -404,7 +416,7 @@ export class SessionControlService {
           now,
           sess.id,
         );
-      this.ctx.liveStepUsageBySession.delete(sess.id);
+      this.ctx.clearLiveStepState(sess.id);
 
       const trimmedRefName = params.refName?.trim();
       published = this.ctx.appendEventInTx(
@@ -476,7 +488,7 @@ export class SessionControlService {
         this.ctx.coreDb.db
           .prepare("UPDATE sessions SET generation = ?, status = 'idle', updated_at = ? WHERE id = ?")
           .run(nextGen, now, s.id);
-        this.ctx.liveStepUsageBySession.delete(s.id);
+        this.ctx.clearLiveStepState(s.id);
 
         this.ctx.coreDb.db
           .prepare(

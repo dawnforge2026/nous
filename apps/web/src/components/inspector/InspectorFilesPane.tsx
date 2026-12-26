@@ -5,23 +5,43 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
+  Code2,
   Copy,
+  Download,
+  ExternalLink,
+  Eye,
   FileCode2,
+  FileImage,
+  FileText,
   Folder,
   FolderOpen,
   ListTree,
   Loader2,
+  Maximize,
   RefreshCw,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import {
+  fetchFilePreview,
+  fetchFilePreviewRawBlob,
   fetchRepoFile,
   fetchRepoTree,
   formatByteSize,
-  type RepoFileContent,
+  HubApiError,
+  openFileInExternalApp,
+  type FilePreviewKind,
+  type FilePreviewResponse,
   type RepoFileEntry,
 } from "../../lib/api.js";
 import { copyTextToClipboard } from "../../lib/platform.js";
+import {
+  formatClickableFileRef,
+  MarkdownRenderer,
+  parseClickableFileRef,
+} from "../MarkdownRenderer.js";
 import {
   getAncestorDirPaths,
   getPathBasename,
@@ -30,24 +50,141 @@ import {
   sortRepoEntries,
 } from "./helpers.js";
 
+export interface LineHighlightRange {
+  startLine: number;
+  endLine: number;
+}
+
+export interface RecentPreviewFileItem {
+  path: string;
+  name: string;
+  kind?: FilePreviewKind;
+  openedAt: number;
+}
+
+export type MarkdownViewMode = "rendered" | "source";
+
+export const FILE_PREVIEW_ZOOM_LEVELS = [25, 50, 75, 100, 125, 150, 200, 300] as const;
+const MAX_RECENT_FILES = 16;
+
+/**
+ * Normalizes optional 1-indexed `#Lstart-Lend` line numbers into a bounded range.
+ */
+export function normalizeLineHighlightRange(
+  startLine?: number,
+  endLine?: number,
+  totalLines?: number,
+): LineHighlightRange | null {
+  if (typeof startLine !== "number" || !Number.isFinite(startLine) || startLine < 1) {
+    return null;
+  }
+  const safeStart = Math.trunc(startLine);
+  const rawEnd =
+    typeof endLine === "number" && Number.isFinite(endLine) && endLine >= safeStart
+      ? Math.trunc(endLine)
+      : safeStart;
+  if (typeof totalLines === "number" && Number.isFinite(totalLines) && totalLines >= 1) {
+    const cappedStart = Math.min(safeStart, Math.trunc(totalLines));
+    const cappedEnd = Math.min(Math.max(cappedStart, rawEnd), Math.trunc(totalLines));
+    return { startLine: cappedStart, endLine: cappedEnd };
+  }
+  return { startLine: safeStart, endLine: rawEnd };
+}
+
+/**
+ * Chooses the default Markdown view mode:
+ * - `"source"` when a specific line-range highlight (`#Lstart-Lend`) was requested so the user
+ *   immediately sees the highlighted source lines.
+ * - `"rendered"` otherwise so Markdown docs open cleanly in rendered preview.
+ */
+export function resolveInitialMarkdownViewMode(
+  kind: FilePreviewKind,
+  highlightRange: LineHighlightRange | null,
+): MarkdownViewMode {
+  if (kind === "markdown" && !highlightRange) {
+    return "rendered";
+  }
+  return "source";
+}
+
+/**
+ * Prepends or promotes `item` in a bounded recent-opened-files list (case-sensitive dedup by path).
+ */
+export function upsertRecentPreviewFiles(
+  list: readonly RecentPreviewFileItem[],
+  item: RecentPreviewFileItem,
+  maxItems = MAX_RECENT_FILES,
+): RecentPreviewFileItem[] {
+  const cleanPath = item.path.trim();
+  if (!cleanPath) return [...list];
+  const filtered = list.filter((entry) => entry.path !== cleanPath);
+  return [item, ...filtered].slice(0, Math.max(1, maxItems));
+}
+
+/**
+ * Splits an absolute or relative file path into breadcrumb display segments.
+ */
+export function buildBreadcrumbSegments(rawPath: string): string[] {
+  const normalized = rawPath.trim().replace(/\\/g, "/");
+  if (!normalized) return [];
+  const parts = normalized.split("/").filter(Boolean);
+  return parts;
+}
+
 export interface InspectorFilesPaneProps {
   hubUrl: string;
+  theme?: "light" | "dark";
+  sessionId?: string | null;
   nodeId: string | null;
   cwd: string | null;
   maximized: boolean;
   active: boolean;
   requestedFilePath: string | null;
   onConsumedRequestedFilePath: () => void;
+  onOpenFile?: (filePath: string) => void;
+  onOpenWebPreview?: (url: string) => void;
+}
+
+function revokeBlobUrl(url: string | null): void {
+  if (url && url.startsWith("blob:") && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore already-revoked object URLs
+    }
+  }
+}
+
+function isAbsoluteFilePath(rawPath: string): boolean {
+  const t = rawPath.trim();
+  return t.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(t) || t.startsWith("\\\\");
+}
+
+function inferRelativeToCwd(filePath: string, cwd: string | null): string | null {
+  if (!cwd) return null;
+  const normFile = filePath.replace(/\\/g, "/");
+  const normCwd = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!isAbsoluteFilePath(normFile)) {
+    return normalizeRepoRelPath(normFile) || null;
+  }
+  if (normFile.startsWith(`${normCwd}/`)) {
+    return normalizeRepoRelPath(normFile.slice(normCwd.length + 1)) || null;
+  }
+  return null;
 }
 
 export function InspectorFilesPane({
   hubUrl,
+  theme = "light",
+  sessionId = null,
   nodeId,
   cwd,
   maximized,
   active,
   requestedFilePath,
   onConsumedRequestedFilePath,
+  onOpenFile,
+  onOpenWebPreview,
 }: InspectorFilesPaneProps) {
   const [dirEntries, setDirEntries] = useState<Record<string, RepoFileEntry[]>>({});
   const [dirTruncated, setDirTruncated] = useState<Record<string, boolean>>({});
@@ -58,10 +195,22 @@ export function InspectorFilesPane({
   const [treeCollapsed, setTreeCollapsed] = useState(false);
 
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
-  const [fileContent, setFileContent] = useState<RepoFileContent | null>(null);
+  const [preview, setPreview] = useState<FilePreviewResponse | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
+  const [highlightRange, setHighlightRange] = useState<LineHighlightRange | null>(null);
+  const [markdownMode, setMarkdownMode] = useState<MarkdownViewMode>("rendered");
+
+  const [rawBlobUrl, setRawBlobUrl] = useState<string | null>(null);
+  const [rawLoading, setRawLoading] = useState(false);
+  const [rawError, setRawError] = useState<string | null>(null);
+  const [imageDims, setImageDims] = useState<{ width: number; height: number } | null>(null);
+  const [imageZoomPct, setImageZoomPct] = useState<number | "fit">("fit");
+
+  const [recentFiles, setRecentFiles] = useState<RecentPreviewFileItem[]>([]);
+  const [quickOpenInput, setQuickOpenInput] = useState("");
   const [copiedPath, setCopiedPath] = useState(false);
+  const [openingApp, setOpeningApp] = useState<"vscode" | "default" | null>(null);
 
   const dirEntriesRef = useRef(dirEntries);
   dirEntriesRef.current = dirEntries;
@@ -69,31 +218,52 @@ export function InspectorFilesPane({
   expandedDirsRef.current = expandedDirs;
   const selectedFilePathRef = useRef(selectedFilePath);
   selectedFilePathRef.current = selectedFilePath;
-  const fileContentRef = useRef(fileContent);
-  fileContentRef.current = fileContent;
+  const previewRef = useRef(preview);
+  previewRef.current = preview;
   const fileLoadingRef = useRef(fileLoading);
   fileLoadingRef.current = fileLoading;
+  const rawBlobUrlRef = useRef<string | null>(null);
+  const highlightedRowRef = useRef<HTMLTableRowElement | null>(null);
 
   const targetScopeRef = useRef<string>("");
   const fileReqSeqRef = useRef(0);
   const fileAbortRef = useRef<AbortController | null>(null);
+  const rawAbortRef = useRef<AbortController | null>(null);
   const treeAbortsRef = useRef<Map<string, AbortController>>(new Map());
 
-  const targetKey = nodeId && cwd ? `${hubUrl}|${nodeId}|${cwd}` : "";
+  const hasNodeTarget = Boolean(nodeId || sessionId);
+  const hasRepoTree = Boolean(nodeId && cwd);
+  const targetKey = `${hubUrl}|${nodeId ?? ""}|${sessionId ?? ""}|${cwd ?? ""}`;
+
+  const clearRawBlob = useCallback(() => {
+    rawAbortRef.current?.abort();
+    rawAbortRef.current = null;
+    if (rawBlobUrlRef.current) {
+      revokeBlobUrl(rawBlobUrlRef.current);
+      rawBlobUrlRef.current = null;
+    }
+    setRawBlobUrl(null);
+    setRawLoading(false);
+    setRawError(null);
+    setImageDims(null);
+  }, []);
 
   const abortAllRequests = useCallback(() => {
     fileAbortRef.current?.abort();
     fileAbortRef.current = null;
+    rawAbortRef.current?.abort();
+    rawAbortRef.current = null;
     for (const ac of treeAbortsRef.current.values()) {
       ac.abort();
     }
     treeAbortsRef.current.clear();
   }, []);
 
-  // Reset browser cache whenever target node or worktree/repo changes
+  // Reset repo tree cache whenever target scope changes (preserve recent files for same node)
   useEffect(() => {
     targetScopeRef.current = targetKey;
     abortAllRequests();
+    clearRawBlob();
     fileReqSeqRef.current += 1;
     setDirEntries({});
     setDirTruncated({});
@@ -103,13 +273,15 @@ export function InspectorFilesPane({
     setActiveDirPath("");
     setTreeCollapsed(false);
     setSelectedFilePath(null);
-    setFileContent(null);
+    setPreview(null);
     setFileLoading(false);
     setFileError(null);
+    setHighlightRange(null);
     return () => {
       abortAllRequests();
+      clearRawBlob();
     };
-  }, [targetKey, abortAllRequests]);
+  }, [targetKey, abortAllRequests, clearRawBlob]);
 
   const loadDirectory = useCallback(
     async (dirPath: string, opts?: { force?: boolean }) => {
@@ -157,58 +329,37 @@ export function InspectorFilesPane({
     [hubUrl, nodeId, cwd],
   );
 
-  const openFilePreview = useCallback(
-    async (rawPath: string, opts?: { force?: boolean; expandAncestors?: boolean }) => {
-      if (!nodeId || !cwd) return;
-      const relPath = normalizeRepoRelPath(rawPath);
-      if (!relPath) return;
-
-      const scopeSnapshot = targetScopeRef.current;
-      const ancestors = getAncestorDirPaths(relPath);
-      const parentDir = ancestors[ancestors.length - 1] ?? "";
-      setActiveDirPath(parentDir);
-
-      if (opts?.expandAncestors) {
-        const toExpand: Record<string, boolean> = {};
-        for (const anc of ancestors) {
-          if (anc) toExpand[anc] = true;
-        }
-        if (Object.keys(toExpand).length > 0) {
-          setExpandedDirs((prev) => ({ ...prev, ...toExpand }));
-        }
-        for (const anc of ancestors) {
-          if (!(anc in dirEntriesRef.current)) {
-            void loadDirectory(anc);
-          }
-        }
-      }
-
-      if (
-        !opts?.force &&
-        selectedFilePathRef.current === relPath &&
-        (fileLoadingRef.current || fileContentRef.current?.path === relPath)
-      ) {
-        return;
-      }
-
-      fileAbortRef.current?.abort();
+  const loadRawBinaryPreview = useCallback(
+    async (canonicalPath: string, kind: FilePreviewKind, seq: number, scopeSnapshot: string) => {
+      if (!hasNodeTarget) return;
+      clearRawBlob();
       const ac = new AbortController();
-      fileAbortRef.current = ac;
-      const seq = ++fileReqSeqRef.current;
-
-      setSelectedFilePath(relPath);
-      setFileLoading(true);
-      setFileError(null);
-      if (fileContentRef.current?.path !== relPath) {
-        setFileContent(null);
-      }
-
+      rawAbortRef.current = ac;
+      setRawLoading(true);
+      setRawError(null);
       try {
-        const res = await fetchRepoFile(hubUrl, nodeId, cwd, relPath, { signal: ac.signal });
-        if (ac.signal.aborted || seq !== fileReqSeqRef.current || targetScopeRef.current !== scopeSnapshot) {
+        const { blob, contentType } = await fetchFilePreviewRawBlob(
+          hubUrl,
+          { sessionId, nodeId },
+          canonicalPath,
+          { cwd, signal: ac.signal },
+        );
+        if (
+          ac.signal.aborted ||
+          seq !== fileReqSeqRef.current ||
+          targetScopeRef.current !== scopeSnapshot
+        ) {
           return;
         }
-        setFileContent(res);
+        const typedBlob =
+          kind === "pdf" && !blob.type.includes("pdf")
+            ? new Blob([blob], { type: "application/pdf" })
+            : blob.type
+              ? blob
+              : new Blob([blob], { type: contentType });
+        const url = URL.createObjectURL(typedBlob);
+        rawBlobUrlRef.current = url;
+        setRawBlobUrl(url);
       } catch (err) {
         if (
           isAbortError(err) ||
@@ -218,7 +369,160 @@ export function InspectorFilesPane({
         ) {
           return;
         }
-        setFileContent(null);
+        setRawError(err instanceof Error ? err.message : "加载二进制预览失败");
+      } finally {
+        if (seq === fileReqSeqRef.current && targetScopeRef.current === scopeSnapshot) {
+          setRawLoading(false);
+        }
+      }
+    },
+    [hubUrl, sessionId, nodeId, cwd, hasNodeTarget, clearRawBlob],
+  );
+
+  const openFilePreview = useCallback(
+    async (
+      rawInput: string,
+      opts?: { force?: boolean; expandAncestors?: boolean },
+    ) => {
+      if (!hasNodeTarget) return;
+      const trimmed = rawInput.trim();
+      if (!trimmed) return;
+
+      const parsedRef = parseClickableFileRef(trimmed, { allowBareKnownFiles: true });
+      const targetPath = parsedRef?.path ?? trimmed;
+      const nextHighlight = normalizeLineHighlightRange(parsedRef?.startLine, parsedRef?.endLine);
+
+      const scopeSnapshot = targetScopeRef.current;
+      const relInRepo = inferRelativeToCwd(targetPath, cwd);
+
+      if (relInRepo && hasRepoTree) {
+        const ancestors = getAncestorDirPaths(relInRepo);
+        const parentDir = ancestors[ancestors.length - 1] ?? "";
+        setActiveDirPath(parentDir);
+        if (opts?.expandAncestors) {
+          const toExpand: Record<string, boolean> = {};
+          for (const anc of ancestors) {
+            if (anc) toExpand[anc] = true;
+          }
+          if (Object.keys(toExpand).length > 0) {
+            setExpandedDirs((prev) => ({ ...prev, ...toExpand }));
+          }
+          for (const anc of ancestors) {
+            if (!(anc in dirEntriesRef.current)) {
+              void loadDirectory(anc);
+            }
+          }
+        }
+      }
+
+      // If the same file is already loaded and only line highlight changed, update highlight smoothly!
+      if (
+        !opts?.force &&
+        previewRef.current &&
+        (selectedFilePathRef.current === targetPath || previewRef.current.path === targetPath) &&
+        !fileLoadingRef.current
+      ) {
+        setHighlightRange(nextHighlight);
+        if (previewRef.current.kind === "markdown" && nextHighlight) {
+          setMarkdownMode("source");
+        }
+        return;
+      }
+
+      fileAbortRef.current?.abort();
+      const ac = new AbortController();
+      fileAbortRef.current = ac;
+      const seq = ++fileReqSeqRef.current;
+
+      clearRawBlob();
+      setSelectedFilePath(targetPath);
+      setHighlightRange(nextHighlight);
+      setImageZoomPct("fit");
+      setFileLoading(true);
+      setFileError(null);
+      if (previewRef.current?.path !== targetPath) {
+        setPreview(null);
+      }
+
+      try {
+        let result: FilePreviewResponse;
+        try {
+          result = await fetchFilePreview(
+            hubUrl,
+            { sessionId, nodeId },
+            targetPath,
+            { cwd: isAbsoluteFilePath(targetPath) ? undefined : cwd, signal: ac.signal },
+          );
+        } catch (err) {
+          // Graceful backward compatibility with older Hubs lacking `/files/preview`
+          if (
+            err instanceof HubApiError &&
+            err.status === 404 &&
+            nodeId &&
+            cwd &&
+            relInRepo
+          ) {
+            const legacy = await fetchRepoFile(hubUrl, nodeId, cwd, relInRepo, {
+              signal: ac.signal,
+            });
+            const extMatch = /\.[^./\\]+$/.exec(legacy.path);
+            const ext = extMatch ? extMatch[0].toLowerCase() : "";
+            const isMd = ext === ".md" || ext === ".markdown" || ext === ".mdx";
+            result = {
+              nodeId,
+              path: legacy.path,
+              name: getPathBasename(legacy.path),
+              ext,
+              kind: legacy.binary ? "binary" : isMd ? "markdown" : "text",
+              mimeType: legacy.binary
+                ? "application/octet-stream"
+                : isMd
+                  ? "text/markdown; charset=utf-8"
+                  : "text/plain; charset=utf-8",
+              size: legacy.size,
+              truncated: legacy.truncated,
+              tooLarge: false,
+              maxBytes: 256 * 1024,
+              content: legacy.binary ? undefined : legacy.content,
+            };
+          } else {
+            throw err;
+          }
+        }
+
+        if (
+          ac.signal.aborted ||
+          seq !== fileReqSeqRef.current ||
+          targetScopeRef.current !== scopeSnapshot
+        ) {
+          return;
+        }
+
+        setPreview(result);
+        setSelectedFilePath(result.path);
+        setMarkdownMode(resolveInitialMarkdownViewMode(result.kind, nextHighlight));
+        setRecentFiles((prev) =>
+          upsertRecentPreviewFiles(prev, {
+            path: result.path,
+            name: result.name || getPathBasename(result.path),
+            kind: result.kind,
+            openedAt: Date.now(),
+          }),
+        );
+
+        if ((result.kind === "image" || result.kind === "pdf") && !result.tooLarge) {
+          void loadRawBinaryPreview(result.path, result.kind, seq, scopeSnapshot);
+        }
+      } catch (err) {
+        if (
+          isAbortError(err) ||
+          ac.signal.aborted ||
+          seq !== fileReqSeqRef.current ||
+          targetScopeRef.current !== scopeSnapshot
+        ) {
+          return;
+        }
+        setPreview(null);
         setFileError(err instanceof Error ? err.message : "读取文件内容失败");
       } finally {
         if (seq === fileReqSeqRef.current && targetScopeRef.current === scopeSnapshot) {
@@ -226,26 +530,55 @@ export function InspectorFilesPane({
         }
       }
     },
-    [hubUrl, nodeId, cwd, loadDirectory],
+    [hasNodeTarget, hasRepoTree, hubUrl, sessionId, nodeId, cwd, loadDirectory, clearRawBlob, loadRawBinaryPreview],
   );
 
-  // Lazy-load root directory when Files tab becomes active
+  // Lazy-load repo root directory when Files tab becomes active and a repo cwd is bound
   useEffect(() => {
-    if (!active || !nodeId || !cwd) return;
+    if (!active || !hasRepoTree) return;
     if (!("" in dirEntriesRef.current)) {
       void loadDirectory("");
     }
-  }, [active, nodeId, cwd, loadDirectory]);
+  }, [active, hasRepoTree, loadDirectory]);
 
-  // Consume requested file path (from initialFilePath or Markdown click)
+  // Consume requested file path (from initialFilePath or Markdown click, preserving #Lstart-Lend)
   useEffect(() => {
-    if (!active || !requestedFilePath || !nodeId || !cwd) return;
-    const normalized = normalizeRepoRelPath(requestedFilePath);
+    if (!active || !requestedFilePath || !hasNodeTarget) return;
+    const raw = requestedFilePath.trim();
     onConsumedRequestedFilePath();
-    if (!normalized) return;
+    if (!raw) return;
     setTreeCollapsed(false);
-    void openFilePreview(normalized, { expandAncestors: true });
-  }, [active, requestedFilePath, nodeId, cwd, onConsumedRequestedFilePath, openFilePreview]);
+    void openFilePreview(raw, { expandAncestors: true });
+  }, [active, requestedFilePath, hasNodeTarget, onConsumedRequestedFilePath, openFilePreview]);
+
+  const codeLines = useMemo(() => {
+    if (!preview || (preview.kind !== "text" && preview.kind !== "markdown")) return [];
+    const text = preview.content ?? "";
+    if (text.length === 0) return [];
+    return text.replace(/\r\n/g, "\n").split("\n");
+  }, [preview]);
+
+  const effectiveHighlight = useMemo(
+    () =>
+      highlightRange
+        ? normalizeLineHighlightRange(
+            highlightRange.startLine,
+            highlightRange.endLine,
+            codeLines.length > 0 ? codeLines.length : undefined,
+          )
+        : null,
+    [highlightRange, codeLines.length],
+  );
+
+  // Smoothly auto-scroll to highlighted `startLine` when source lines render
+  useEffect(() => {
+    if (!effectiveHighlight) return;
+    if (preview?.kind === "markdown" && markdownMode === "rendered") return;
+    const rowEl = highlightedRowRef.current;
+    if (rowEl && typeof rowEl.scrollIntoView === "function") {
+      rowEl.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [effectiveHighlight, preview?.path, preview?.kind, markdownMode, codeLines.length]);
 
   const handleToggleDir = useCallback(
     (dirPath: string) => {
@@ -259,18 +592,26 @@ export function InspectorFilesPane({
     [loadDirectory],
   );
 
-  const handleRefreshTree = useCallback(() => {
-    if (!nodeId || !cwd) return;
-    void loadDirectory("", { force: true });
-    for (const [dirPath, isOpen] of Object.entries(expandedDirsRef.current)) {
-      if (isOpen) {
-        void loadDirectory(dirPath, { force: true });
+  const handleRefresh = useCallback(() => {
+    if (hasRepoTree) {
+      void loadDirectory("", { force: true });
+      for (const [dirPath, isOpen] of Object.entries(expandedDirsRef.current)) {
+        if (isOpen) {
+          void loadDirectory(dirPath, { force: true });
+        }
       }
     }
     if (selectedFilePathRef.current) {
-      void openFilePreview(selectedFilePathRef.current, { force: true });
+      const target = effectiveHighlight
+        ? formatClickableFileRef({
+            path: selectedFilePathRef.current,
+            startLine: effectiveHighlight.startLine,
+            endLine: effectiveHighlight.endLine,
+          })
+        : selectedFilePathRef.current;
+      void openFilePreview(target, { force: true });
     }
-  }, [nodeId, cwd, loadDirectory, openFilePreview]);
+  }, [hasRepoTree, loadDirectory, openFilePreview, effectiveHighlight]);
 
   const handleBreadcrumbClick = useCallback(
     (dirPath: string) => {
@@ -278,13 +619,15 @@ export function InspectorFilesPane({
       setActiveDirPath(dirPath);
       if (!dirPath) {
         setSelectedFilePath(null);
-        setFileContent(null);
+        setPreview(null);
         setFileError(null);
-        if (!("" in dirEntriesRef.current)) {
+        clearRawBlob();
+        if (hasRepoTree && !("" in dirEntriesRef.current)) {
           void loadDirectory("");
         }
         return;
       }
+      if (!hasRepoTree) return;
       const parts = dirPath.split("/").filter(Boolean);
       const toExpand: Record<string, boolean> = {};
       for (let i = 0; i < parts.length; i++) {
@@ -296,34 +639,85 @@ export function InspectorFilesPane({
       }
       setExpandedDirs((prev) => ({ ...prev, ...toExpand }));
     },
-    [loadDirectory],
+    [hasRepoTree, loadDirectory, clearRawBlob],
   );
 
-  const handleCopyRelPath = useCallback(async () => {
-    if (!selectedFilePath) return;
-    const ok = await copyTextToClipboard(selectedFilePath);
+  const displayFullPath = preview?.path ?? selectedFilePath ?? "";
+
+  const handleCopyPath = useCallback(async () => {
+    if (!displayFullPath) return;
+    const copyText = effectiveHighlight
+      ? formatClickableFileRef({
+          path: displayFullPath,
+          startLine: effectiveHighlight.startLine,
+          endLine: effectiveHighlight.endLine,
+        })
+      : displayFullPath;
+    const ok = await copyTextToClipboard(copyText);
     if (ok) {
       setCopiedPath(true);
-      toast.success("已复制相对路径");
+      toast.success("已复制文件路径");
       window.setTimeout(() => setCopiedPath(false), 1600);
     } else {
       toast.error("复制路径失败");
     }
-  }, [selectedFilePath]);
+  }, [displayFullPath, effectiveHighlight]);
 
-  const codeLines = useMemo(() => {
-    if (!fileContent || fileContent.binary) return [];
-    if (fileContent.content.length === 0) return [];
-    return fileContent.content.replace(/\r\n/g, "\n").split("\n");
-  }, [fileContent]);
+  const handleOpenExternalApp = useCallback(
+    async (app: "vscode" | "default") => {
+      if (!displayFullPath || !hasNodeTarget) return;
+      setOpeningApp(app);
+      try {
+        const res = await openFileInExternalApp(
+          hubUrl,
+          { sessionId, nodeId },
+          {
+            path: displayFullPath,
+            cwd: isAbsoluteFilePath(displayFullPath) ? undefined : cwd,
+            app,
+            ...(effectiveHighlight ? { line: effectiveHighlight.startLine } : {}),
+          },
+        );
+        if (res.opened) {
+          toast.success(app === "vscode" ? "已在 VS Code 中打开" : "已通过系统默认应用打开");
+        } else {
+          toast.info(res.message || "远端节点不支持直接唤起桌面应用，请点击「复制路径」在本地打开");
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "外部打开失败，可尝试复制路径");
+      } finally {
+        setOpeningApp(null);
+      }
+    },
+    [displayFullPath, hasNodeTarget, hubUrl, sessionId, nodeId, cwd, effectiveHighlight],
+  );
 
-  if (!nodeId || !cwd) {
+  const handleNestedFileClick = useCallback(
+    (nestedPath: string) => {
+      if (onOpenFile) {
+        onOpenFile(nestedPath);
+      } else {
+        void openFilePreview(nestedPath, { expandAncestors: true });
+      }
+    },
+    [onOpenFile, openFilePreview],
+  );
+
+  const stepImageZoom = (delta: number) => {
+    const current = imageZoomPct === "fit" ? 100 : imageZoomPct;
+    const idx = FILE_PREVIEW_ZOOM_LEVELS.findIndex((z) => z >= current);
+    const baseIdx = idx === -1 ? FILE_PREVIEW_ZOOM_LEVELS.length - 1 : idx;
+    const nextIdx = Math.max(0, Math.min(FILE_PREVIEW_ZOOM_LEVELS.length - 1, baseIdx + delta));
+    setImageZoomPct(FILE_PREVIEW_ZOOM_LEVELS[nextIdx]!);
+  };
+
+  if (!hasNodeTarget) {
     return (
       <div
         style={{
           flex: 1,
           minHeight: 0,
-          display: "flex",
+          display: active ? "flex" : "none",
           flexDirection: "column",
           alignItems: "center",
           justifyContent: "center",
@@ -349,18 +743,24 @@ export function InspectorFilesPane({
           <FolderOpen size={18} />
         </div>
         <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-primary)" }}>
-          当前视图未关联代码仓库
+          未绑定目标节点
         </div>
         <div style={{ fontSize: 12.5, lineHeight: 1.65, maxWidth: 320 }}>
-          打开绑定了项目 Worktree 的会话，或在左侧 <strong>Projects 项目</strong> 中选择仓库后，即可只读浏览目录树与代码文件。
+          请先打开任意会话或项目，即可预览节点允许目录（<code className="mono">allowedRoots</code>）下的 Markdown、代码、图片与 PDF 文件。
         </div>
       </div>
     );
   }
 
-  const repoLabel = getPathBasename(cwd);
-  const breadcrumbTarget = selectedFilePath ?? activeDirPath;
-  const breadcrumbParts = breadcrumbTarget ? breadcrumbTarget.split("/").filter(Boolean) : [];
+  const repoLabel = cwd ? getPathBasename(cwd) : "";
+  const relSelectedInRepo = selectedFilePath ? inferRelativeToCwd(selectedFilePath, cwd) : null;
+  const repoBreadcrumbParts =
+    hasRepoTree && (relSelectedInRepo || (!selectedFilePath && activeDirPath))
+      ? (relSelectedInRepo ?? activeDirPath).split("/").filter(Boolean)
+      : [];
+  const fullPathBreadcrumbParts =
+    !relSelectedInRepo && displayFullPath ? buildBreadcrumbSegments(displayFullPath) : [];
+
   const rootEntries = dirEntries[""] ?? [];
   const rootLoading = Boolean(dirLoading[""]);
   const rootError = dirErrors[""] ?? null;
@@ -437,7 +837,7 @@ export function InspectorFilesPane({
           const entryPath = entry.path || (dirPath ? `${dirPath}/${entry.name}` : entry.name);
           const isDir = entry.kind === "dir";
           const isExpanded = isDir && Boolean(expandedDirs[entryPath]);
-          const isSelected = !isDir && selectedFilePath === entryPath;
+          const isSelected = !isDir && relSelectedInRepo === entryPath;
           const isEntryLoading = isDir && Boolean(dirLoading[entryPath]);
 
           return (
@@ -548,12 +948,109 @@ export function InspectorFilesPane({
     );
   };
 
-  const showPreviewPane = maximized || Boolean(selectedFilePath);
-  const showTreePane = maximized || !selectedFilePath || !treeCollapsed;
+  const showTreePane = hasRepoTree && (maximized || !selectedFilePath || !treeCollapsed);
+  const showPreviewPane = !hasRepoTree || maximized || Boolean(selectedFilePath);
+
+  const fileIcon =
+    preview?.kind === "image" ? (
+      <FileImage size={13} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+    ) : preview?.kind === "markdown" || preview?.kind === "pdf" ? (
+      <FileText size={13} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+    ) : (
+      <FileCode2 size={13} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+    );
+
+  const renderSourceLinesTable = () => {
+    if (codeLines.length === 0) {
+      return (
+        <div style={{ padding: 20, fontSize: 12, color: "var(--text-faint)", fontStyle: "italic" }}>
+          （空文件）
+        </div>
+      );
+    }
+    return (
+      <table
+        className="mono"
+        data-testid="file-preview-source-table"
+        style={{
+          width: "100%",
+          borderCollapse: "collapse",
+          fontSize: 12,
+          lineHeight: 1.55,
+          tabSize: 2,
+        }}
+      >
+        <tbody>
+          {codeLines.map((line, idx) => {
+            const lineNum = idx + 1;
+            const isHighlighted = Boolean(
+              effectiveHighlight &&
+                lineNum >= effectiveHighlight.startLine &&
+                lineNum <= effectiveHighlight.endLine,
+            );
+            const isStartRow = Boolean(effectiveHighlight && lineNum === effectiveHighlight.startLine);
+            return (
+              <tr
+                key={idx}
+                ref={isStartRow ? highlightedRowRef : undefined}
+                data-line={lineNum}
+                data-highlighted={isHighlighted ? "true" : "false"}
+                style={{
+                  background: isHighlighted
+                    ? "color-mix(in srgb, var(--accent-primary) 14%, transparent)"
+                    : undefined,
+                }}
+              >
+                <td
+                  onClick={() => setHighlightRange({ startLine: lineNum, endLine: lineNum })}
+                  title={`点击高亮第 ${lineNum} 行`}
+                  style={{
+                    width: 1,
+                    minWidth: 40,
+                    padding: "0 10px 0 8px",
+                    textAlign: "right",
+                    verticalAlign: "top",
+                    color: isHighlighted ? "var(--accent-primary)" : "var(--text-faint)",
+                    fontWeight: isHighlighted ? 700 : 400,
+                    borderRight: "1px solid var(--border-hairline)",
+                    borderLeft: isHighlighted
+                      ? "3px solid var(--accent-primary)"
+                      : "3px solid transparent",
+                    background: isHighlighted
+                      ? "color-mix(in srgb, var(--accent-primary) 18%, var(--bg-subtle))"
+                      : "var(--bg-subtle)",
+                    userSelect: "none",
+                    WebkitUserSelect: "none",
+                    fontSize: 11,
+                    cursor: "pointer",
+                  }}
+                >
+                  {lineNum}
+                </td>
+                <td
+                  style={{
+                    padding: "0 12px",
+                    whiteSpace: "pre",
+                    color: "var(--text-primary)",
+                    verticalAlign: "top",
+                  }}
+                >
+                  {line || " "}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    );
+  };
 
   return (
-    <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
-      {/* Breadcrumb & Toolbar */}
+    <div
+      data-testid="inspector-files-pane"
+      style={{ flex: 1, minHeight: 0, display: active ? "flex" : "none", flexDirection: "column" }}
+    >
+      {/* Top Breadcrumb & Universal Toolbar */}
       <div
         style={{
           padding: "7px 10px",
@@ -578,61 +1075,105 @@ export function InspectorFilesPane({
             fontSize: 11.5,
           }}
         >
-          <button
-            type="button"
-            className="ui-btn ui-btn-ghost ui-btn-xs mono"
-            style={{
-              height: 22,
-              padding: "0 5px",
-              fontSize: 11.5,
-              color: breadcrumbParts.length === 0 ? "var(--accent-primary)" : "var(--text-secondary)",
-              fontWeight: breadcrumbParts.length === 0 ? 600 : 500,
-              flexShrink: 0,
-            }}
-            title={cwd}
-            onClick={() => handleBreadcrumbClick("")}
-          >
-            {repoLabel}
-          </button>
-          {breadcrumbParts.map((part, idx) => {
-            const segPath = breadcrumbParts.slice(0, idx + 1).join("/");
-            const isLast = idx === breadcrumbParts.length - 1;
-            const isFileLeaf = isLast && selectedFilePath === segPath;
-            return (
-              <span
-                key={segPath}
-                style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}
+          {hasRepoTree && (repoBreadcrumbParts.length > 0 || !displayFullPath) ? (
+            <>
+              <button
+                type="button"
+                className="ui-btn ui-btn-ghost ui-btn-xs mono"
+                style={{
+                  height: 22,
+                  padding: "0 5px",
+                  fontSize: 11.5,
+                  color: repoBreadcrumbParts.length === 0 ? "var(--accent-primary)" : "var(--text-secondary)",
+                  fontWeight: repoBreadcrumbParts.length === 0 ? 600 : 500,
+                  flexShrink: 0,
+                }}
+                title={cwd ?? undefined}
+                onClick={() => handleBreadcrumbClick("")}
               >
+                {repoLabel}
+              </button>
+              {repoBreadcrumbParts.map((part, idx) => {
+                const segPath = repoBreadcrumbParts.slice(0, idx + 1).join("/");
+                const isLast = idx === repoBreadcrumbParts.length - 1;
+                const isFileLeaf = isLast && relSelectedInRepo === segPath;
+                return (
+                  <span
+                    key={segPath}
+                    style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}
+                  >
+                    <span style={{ color: "var(--text-faint)" }}>/</span>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs mono"
+                      style={{
+                        height: 22,
+                        padding: "0 5px",
+                        fontSize: 11.5,
+                        color: isLast ? "var(--accent-primary)" : "var(--text-secondary)",
+                        fontWeight: isLast ? 600 : 500,
+                      }}
+                      onClick={() => {
+                        if (isFileLeaf) return;
+                        handleBreadcrumbClick(segPath);
+                      }}
+                    >
+                      {part}
+                    </button>
+                  </span>
+                );
+              })}
+            </>
+          ) : fullPathBreadcrumbParts.length > 0 ? (
+            <div
+              className="mono"
+              title={displayFullPath}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 2,
+                fontSize: 11.5,
+                color: "var(--text-secondary)",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {displayFullPath.startsWith("/") && (
                 <span style={{ color: "var(--text-faint)" }}>/</span>
-                <button
-                  type="button"
-                  className="ui-btn ui-btn-ghost ui-btn-xs mono"
-                  style={{
-                    height: 22,
-                    padding: "0 5px",
-                    fontSize: 11.5,
-                    color: isLast ? "var(--accent-primary)" : "var(--text-secondary)",
-                    fontWeight: isLast ? 600 : 500,
-                  }}
-                  onClick={() => {
-                    if (isFileLeaf) return;
-                    handleBreadcrumbClick(segPath);
-                  }}
-                >
-                  {part}
-                </button>
-              </span>
-            );
-          })}
+              )}
+              {fullPathBreadcrumbParts.map((part, idx) => {
+                const isLast = idx === fullPathBreadcrumbParts.length - 1;
+                return (
+                  <span
+                    key={`${idx}_${part}`}
+                    style={{ display: "inline-flex", alignItems: "center", gap: 2 }}
+                  >
+                    {idx > 0 && <span style={{ color: "var(--text-faint)" }}>/</span>}
+                    <span
+                      style={{
+                        color: isLast ? "var(--accent-primary)" : "var(--text-secondary)",
+                        fontWeight: isLast ? 600 : 400,
+                      }}
+                    >
+                      {part}
+                    </span>
+                  </span>
+                );
+              })}
+            </div>
+          ) : (
+            <span style={{ fontSize: 11.5, color: "var(--text-muted)", fontWeight: 500 }}>
+              通用文件预览
+            </span>
+          )}
         </div>
 
         <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-          {!maximized && selectedFilePath && (
+          {hasRepoTree && !maximized && selectedFilePath && (
             <button
               type="button"
               className={`ui-btn ui-btn-xs ${!treeCollapsed ? "ui-btn-primary" : ""}`}
               onClick={() => setTreeCollapsed((v) => !v)}
-              title={treeCollapsed ? "展开目录树" : "折叠目录树以专注阅读代码"}
+              title={treeCollapsed ? "展开目录树" : "折叠目录树以专注阅读"}
             >
               <ListTree size={12} />
               <span>{treeCollapsed ? "目录" : "收起树"}</span>
@@ -641,15 +1182,105 @@ export function InspectorFilesPane({
           <button
             type="button"
             className="ui-btn ui-btn-xs"
-            onClick={handleRefreshTree}
-            title="刷新目录树与当前文件"
+            onClick={handleRefresh}
+            title="刷新"
           >
             <RefreshCw size={12} className={rootLoading || fileLoading ? "animate-spin" : ""} />
           </button>
         </div>
       </div>
 
-      {/* Main Split: Side-by-side when maximized, vertical stack when compact */}
+      {/* Quick Path Open + Recent Files Bar (always available when no worktree; also shown when recent files exist) */}
+      {(!hasRepoTree || recentFiles.length > 0) && (
+        <div
+          style={{
+            padding: "6px 10px",
+            borderBottom: "1px solid var(--border-hairline)",
+            background: "var(--bg-subtle)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 6,
+            flexShrink: 0,
+          }}
+        >
+          {!hasRepoTree && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (quickOpenInput.trim()) {
+                  void openFilePreview(quickOpenInput.trim());
+                }
+              }}
+              style={{ display: "flex", alignItems: "center", gap: 5 }}
+            >
+              <input
+                type="text"
+                className="ui-input mono"
+                value={quickOpenInput}
+                onChange={(e) => setQuickOpenInput(e.target.value)}
+                placeholder="输入本地文件路径或 file:// 链接（支持 #L12-L34）"
+                aria-label="打开文件路径"
+                style={{ flex: 1, minWidth: 0, height: 26, padding: "0 8px", fontSize: 11.5 }}
+              />
+              <button type="submit" className="ui-btn ui-btn-xs" style={{ height: 26, flexShrink: 0 }}>
+                预览
+              </button>
+            </form>
+          )}
+          {recentFiles.length > 0 && (
+            <div
+              data-testid="recent-preview-files"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 5,
+                overflowX: "auto",
+                scrollbarWidth: "none",
+                fontSize: 11,
+              }}
+            >
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 3,
+                  color: "var(--text-faint)",
+                  flexShrink: 0,
+                }}
+              >
+                <Clock size={11} />
+                <span>最近打开</span>
+              </span>
+              {recentFiles.map((item) => {
+                const isCur = item.path === displayFullPath;
+                return (
+                  <button
+                    key={item.path}
+                    type="button"
+                    className={`ui-btn ui-btn-xs mono ${isCur ? "ui-btn-primary" : "ui-btn-ghost"}`}
+                    title={item.path}
+                    onClick={() => void openFilePreview(item.path)}
+                    style={{
+                      height: 22,
+                      padding: "0 7px",
+                      fontSize: 11,
+                      flexShrink: 0,
+                      maxWidth: 180,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {item.name}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Main Split: Repo Tree (when bound) + Universal Previewer */}
       <div
         style={{
           flex: 1,
@@ -659,7 +1290,7 @@ export function InspectorFilesPane({
           overflow: "hidden",
         }}
       >
-        {/* Directory Tree Pane */}
+        {/* Directory Tree Pane (only when bound to a repo/worktree) */}
         {showTreePane && (
           <div
             style={{
@@ -673,9 +1304,9 @@ export function InspectorFilesPane({
                   }
                 : selectedFilePath
                   ? {
-                      height: "36%",
-                      minHeight: 130,
-                      maxHeight: 260,
+                      height: "32%",
+                      minHeight: 120,
+                      maxHeight: 240,
                       borderBottom: "1px solid var(--border-hairline)",
                       flexShrink: 0,
                     }
@@ -725,7 +1356,7 @@ export function InspectorFilesPane({
           </div>
         )}
 
-        {/* Read-only Code Preview Pane */}
+        {/* Universal File Preview Pane */}
         {showPreviewPane && (
           <div
             style={{
@@ -748,15 +1379,21 @@ export function InspectorFilesPane({
                   gap: 8,
                   color: "var(--text-muted)",
                   fontSize: 12.5,
-                  padding: 20,
+                  padding: 24,
+                  textAlign: "center",
                 }}
               >
-                <FileCode2 size={20} style={{ opacity: 0.65 }} />
-                <span>点击左侧文件查看只读源码预览</span>
+                <FileCode2 size={22} style={{ opacity: 0.65 }} />
+                <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                  {hasRepoTree ? "点击左侧文件查看预览" : "点击对话中的文件链接即可在此预览"}
+                </div>
+                <div style={{ fontSize: 12, lineHeight: 1.6, maxWidth: 320 }}>
+                  支持 Markdown 渲染/源码切换、代码行号高亮（<code className="mono">#L12-L34</code>）、图片缩放与 PDF 内嵌预览；无需绑定 Git Worktree 也可使用。
+                </div>
               </div>
             ) : (
               <>
-                {/* File Header */}
+                {/* File Preview Action Header */}
                 <div
                   style={{
                     padding: "6px 10px",
@@ -766,6 +1403,7 @@ export function InspectorFilesPane({
                     alignItems: "center",
                     justifyContent: "space-between",
                     gap: 8,
+                    flexWrap: "wrap",
                     flexShrink: 0,
                   }}
                 >
@@ -775,13 +1413,13 @@ export function InspectorFilesPane({
                       alignItems: "center",
                       gap: 6,
                       minWidth: 0,
-                      flex: 1,
+                      flex: "1 1 180px",
                     }}
                   >
-                    <FileCode2 size={13} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                    {fileIcon}
                     <span
                       className="mono"
-                      title={selectedFilePath}
+                      title={displayFullPath}
                       style={{
                         fontSize: 11.5,
                         fontWeight: 600,
@@ -790,26 +1428,114 @@ export function InspectorFilesPane({
                         whiteSpace: "nowrap",
                       }}
                     >
-                      {selectedFilePath}
+                      {preview?.name ?? getPathBasename(displayFullPath)}
                     </span>
-                    {fileContent && (
+                    {preview && (
                       <span className="ui-badge mono" style={{ fontSize: 10.5, flexShrink: 0 }}>
-                        {formatByteSize(fileContent.size)}
+                        {formatByteSize(preview.size)}
                       </span>
                     )}
-                    {fileContent && !fileContent.binary && (
+                    {preview && (preview.kind === "text" || preview.kind === "markdown") && (
                       <span className="ui-badge mono" style={{ fontSize: 10.5, flexShrink: 0 }}>
                         {codeLines.length} 行
                       </span>
                     )}
+                    {preview?.kind === "image" && imageDims && (
+                      <span className="ui-badge mono" style={{ fontSize: 10.5, flexShrink: 0 }}>
+                        {imageDims.width} × {imageDims.height}
+                      </span>
+                    )}
+                    {effectiveHighlight && (
+                      <span className="ui-badge ui-badge-accent mono" style={{ fontSize: 10.5, flexShrink: 0 }}>
+                        {effectiveHighlight.startLine === effectiveHighlight.endLine
+                          ? `L${effectiveHighlight.startLine}`
+                          : `L${effectiveHighlight.startLine}-L${effectiveHighlight.endLine}`}
+                      </span>
+                    )}
                   </div>
 
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", flexShrink: 0 }}>
+                    {/* Markdown Rendered / Source Toggle */}
+                    {preview?.kind === "markdown" && (
+                      <div
+                        role="group"
+                        aria-label="Markdown 预览模式"
+                        data-testid="markdown-view-toggle"
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          border: "1px solid var(--border-hairline)",
+                          borderRadius: "var(--radius-sm)",
+                          overflow: "hidden",
+                        }}
+                      >
+                        <button
+                          type="button"
+                          className={`ui-btn ui-btn-xs ${markdownMode === "rendered" ? "ui-btn-primary" : "ui-btn-ghost"}`}
+                          style={{ border: "none", borderRadius: 0, height: 22 }}
+                          onClick={() => setMarkdownMode("rendered")}
+                        >
+                          <Eye size={11} />
+                          <span>渲染预览</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={`ui-btn ui-btn-xs ${markdownMode === "source" ? "ui-btn-primary" : "ui-btn-ghost"}`}
+                          style={{ border: "none", borderRadius: 0, height: 22 }}
+                          onClick={() => setMarkdownMode("source")}
+                        >
+                          <Code2 size={11} />
+                          <span>源码</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Image Zoom Controls */}
+                    {preview?.kind === "image" && rawBlobUrl && (
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          onClick={() => stepImageZoom(-1)}
+                          title="缩小"
+                          aria-label="缩小"
+                        >
+                          <ZoomOut size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-ghost ui-btn-xs mono"
+                          onClick={() => setImageZoomPct((z) => (z === "fit" ? 100 : "fit"))}
+                          title="切换适应窗口 / 100%"
+                        >
+                          {imageZoomPct === "fit" ? "适应" : `${imageZoomPct}%`}
+                        </button>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          onClick={() => stepImageZoom(1)}
+                          title="放大"
+                          aria-label="放大"
+                        >
+                          <ZoomIn size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          onClick={() => setImageZoomPct("fit")}
+                          title="适应画布"
+                          aria-label="适应画布"
+                        >
+                          <Maximize size={11} />
+                        </button>
+                      </div>
+                    )}
+
                     <button
                       type="button"
                       className="ui-btn ui-btn-ghost ui-btn-xs"
-                      onClick={() => void handleCopyRelPath()}
-                      title="复制相对路径"
+                      onClick={() => void handleCopyPath()}
+                      title="复制完整路径"
                     >
                       {copiedPath ? <Check size={12} /> : <Copy size={12} />}
                       <span>{copiedPath ? "已复制" : "复制路径"}</span>
@@ -817,10 +1543,40 @@ export function InspectorFilesPane({
                     <button
                       type="button"
                       className="ui-btn ui-btn-ghost ui-btn-xs"
+                      disabled={openingApp !== null}
+                      onClick={() => void handleOpenExternalApp("vscode")}
+                      title="在 VS Code 中打开"
+                    >
+                      {openingApp === "vscode" ? (
+                        <Loader2 size={11} className="animate-spin" />
+                      ) : (
+                        <Code2 size={11} />
+                      )}
+                      <span>在 VS Code 中打开</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      disabled={openingApp !== null}
+                      onClick={() => void handleOpenExternalApp("default")}
+                      title="系统默认打开"
+                    >
+                      {openingApp === "default" ? (
+                        <Loader2 size={11} className="animate-spin" />
+                      ) : (
+                        <ExternalLink size={11} />
+                      )}
+                      <span>系统默认打开</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
                       onClick={() => {
                         setSelectedFilePath(null);
-                        setFileContent(null);
+                        setPreview(null);
                         setFileError(null);
+                        setHighlightRange(null);
+                        clearRawBlob();
                         setTreeCollapsed(false);
                       }}
                       title="关闭预览"
@@ -832,7 +1588,7 @@ export function InspectorFilesPane({
                 </div>
 
                 {/* Truncated File Banner */}
-                {fileContent?.truncated && !fileContent.binary && (
+                {preview?.truncated && (preview.kind === "text" || preview.kind === "markdown") && (
                   <div
                     style={{
                       padding: "6px 10px",
@@ -848,7 +1604,8 @@ export function InspectorFilesPane({
                   >
                     <AlertTriangle size={12} style={{ flexShrink: 0 }} />
                     <span>
-                      文件内容较大，仅展示前段只读预览（已截断，完整大小 {formatByteSize(fileContent.size)}）
+                      文件内容超过 {formatByteSize(preview.maxBytes)} 上限，仅展示前段只读预览（完整大小{" "}
+                      {formatByteSize(preview.size)}）
                     </span>
                   </div>
                 )}
@@ -859,10 +1616,15 @@ export function InspectorFilesPane({
                     flex: 1,
                     minHeight: 0,
                     overflow: "auto",
-                    background: "var(--bg-code)",
+                    background:
+                      preview?.kind === "markdown" && markdownMode === "rendered"
+                        ? "var(--bg-surface)"
+                        : "var(--bg-code)",
+                    display: "flex",
+                    flexDirection: "column",
                   }}
                 >
-                  {fileLoading && !fileContent ? (
+                  {fileLoading && !preview ? (
                     <div style={{ padding: 14, display: "flex", flexDirection: "column", gap: 8 }}>
                       <div className="nous-skeleton" style={{ height: 14, width: "70%" }} />
                       <div className="nous-skeleton" style={{ height: 14, width: "92%" }} />
@@ -884,18 +1646,189 @@ export function InspectorFilesPane({
                       }}
                     >
                       <span>{fileError}</span>
-                      <button
-                        type="button"
-                        className="ui-btn ui-btn-xs"
-                        style={{ alignSelf: "flex-start" }}
-                        onClick={() => void openFilePreview(selectedFilePath, { force: true })}
-                      >
-                        重试读取
-                      </button>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-xs"
+                          onClick={() => void openFilePreview(selectedFilePath, { force: true })}
+                        >
+                          重试读取
+                        </button>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-xs"
+                          onClick={() => void handleCopyPath()}
+                        >
+                          复制路径
+                        </button>
+                      </div>
                     </div>
-                  ) : fileContent?.binary ? (
+                  ) : preview?.tooLarge ? (
                     <div
                       style={{
+                        flex: 1,
+                        padding: 28,
+                        display: "flex",
+                        flexDirection: "column",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        textAlign: "center",
+                        gap: 10,
+                        color: "var(--text-muted)",
+                      }}
+                    >
+                      <AlertTriangle size={22} color="var(--status-warn)" />
+                      <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-primary)" }}>
+                        文件体积超出内嵌预览上限（{formatByteSize(preview.maxBytes)}）
+                      </div>
+                      <div className="mono" style={{ fontSize: 11.5 }}>
+                        {preview.path} · {formatByteSize(preview.size)}
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-xs"
+                          onClick={() => void handleOpenExternalApp("default")}
+                        >
+                          <ExternalLink size={12} />
+                          <span>系统默认打开</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-xs"
+                          onClick={() => void handleCopyPath()}
+                        >
+                          <Copy size={12} />
+                          <span>复制路径</span>
+                        </button>
+                      </div>
+                    </div>
+                  ) : preview?.kind === "image" ? (
+                    <div
+                      data-testid="file-preview-image-container"
+                      style={{
+                        flex: 1,
+                        minHeight: 0,
+                        overflow: "auto",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        padding: 16,
+                      }}
+                    >
+                      {rawLoading && !rawBlobUrl ? (
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--text-muted)", fontSize: 12 }}>
+                          <Loader2 size={14} className="animate-spin" />
+                          <span>正在加载图片...</span>
+                        </div>
+                      ) : rawError ? (
+                        <div style={{ color: "var(--status-danger)", fontSize: 12 }}>{rawError}</div>
+                      ) : rawBlobUrl ? (
+                        <img
+                          src={rawBlobUrl}
+                          alt={preview.name}
+                          onLoad={(e) => {
+                            setImageDims({
+                              width: e.currentTarget.naturalWidth,
+                              height: e.currentTarget.naturalHeight,
+                            });
+                          }}
+                          style={
+                            imageZoomPct === "fit"
+                              ? {
+                                  maxWidth: "100%",
+                                  maxHeight: "100%",
+                                  objectFit: "contain",
+                                  borderRadius: "var(--radius-sm)",
+                                  boxShadow: "var(--shadow-sm)",
+                                }
+                              : {
+                                  width: imageDims
+                                    ? `${Math.round((imageDims.width * imageZoomPct) / 100)}px`
+                                    : `${imageZoomPct}%`,
+                                  height: "auto",
+                                  borderRadius: "var(--radius-sm)",
+                                  boxShadow: "var(--shadow-sm)",
+                                }
+                          }
+                        />
+                      ) : null}
+                    </div>
+                  ) : preview?.kind === "pdf" ? (
+                    <div
+                      data-testid="file-preview-pdf-container"
+                      style={{
+                        flex: 1,
+                        minHeight: 0,
+                        display: "flex",
+                        flexDirection: "column",
+                      }}
+                    >
+                      {rawLoading && !rawBlobUrl ? (
+                        <div
+                          style={{
+                            flex: 1,
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            gap: 6,
+                            color: "var(--text-muted)",
+                            fontSize: 12,
+                          }}
+                        >
+                          <Loader2 size={14} className="animate-spin" />
+                          <span>正在加载 PDF 文档...</span>
+                        </div>
+                      ) : rawError ? (
+                        <div style={{ padding: 16, color: "var(--status-danger)", fontSize: 12 }}>
+                          {rawError}
+                        </div>
+                      ) : rawBlobUrl ? (
+                        <>
+                          <div
+                            style={{
+                              padding: "5px 10px",
+                              borderBottom: "1px solid var(--border-hairline)",
+                              background: "var(--bg-subtle)",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                              fontSize: 11.5,
+                              color: "var(--text-muted)",
+                              flexShrink: 0,
+                            }}
+                          >
+                            <span>若当前 WebView 不支持内嵌 PDF 渲染，可使用外部打开或下载查看。</span>
+                            <a
+                              href={rawBlobUrl}
+                              download={preview.name}
+                              className="ui-btn ui-btn-xs"
+                              style={{ textDecoration: "none", flexShrink: 0 }}
+                            >
+                              <Download size={11} />
+                              <span>下载 PDF</span>
+                            </a>
+                          </div>
+                          <object
+                            data={rawBlobUrl}
+                            type="application/pdf"
+                            aria-label={preview.name}
+                            style={{ flex: 1, width: "100%", height: "100%", border: "none" }}
+                          >
+                            <iframe
+                              src={rawBlobUrl}
+                              title={preview.name}
+                              style={{ width: "100%", height: "100%", border: "none" }}
+                            />
+                          </object>
+                        </>
+                      ) : null}
+                    </div>
+                  ) : preview?.kind === "binary" ? (
+                    <div
+                      style={{
+                        flex: 1,
                         padding: 28,
                         display: "flex",
                         flexDirection: "column",
@@ -911,65 +1844,42 @@ export function InspectorFilesPane({
                         二进制文件不支持文本预览
                       </div>
                       <div className="mono" style={{ fontSize: 11.5 }}>
-                        {fileContent.path} · {formatByteSize(fileContent.size)}
+                        {preview.path} · {preview.mimeType} · {formatByteSize(preview.size)}
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 4 }}>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-xs"
+                          onClick={() => void handleOpenExternalApp("default")}
+                        >
+                          <ExternalLink size={12} />
+                          <span>系统默认打开</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-xs"
+                          onClick={() => void handleCopyPath()}
+                        >
+                          <Copy size={12} />
+                          <span>复制路径</span>
+                        </button>
                       </div>
                     </div>
-                  ) : fileContent && codeLines.length === 0 ? (
+                  ) : preview?.kind === "markdown" && markdownMode === "rendered" ? (
                     <div
-                      style={{
-                        padding: 20,
-                        fontSize: 12,
-                        color: "var(--text-faint)",
-                        fontStyle: "italic",
-                      }}
+                      data-testid="file-preview-markdown-rendered"
+                      style={{ padding: "14px 18px", flex: 1, minHeight: 0 }}
                     >
-                      （空文件）
+                      <MarkdownRenderer
+                        content={preview.content ?? ""}
+                        eventId={`file_preview_${preview.path}`}
+                        theme={theme}
+                        onFileClick={handleNestedFileClick}
+                        onWebPreviewClick={onOpenWebPreview}
+                      />
                     </div>
-                  ) : fileContent ? (
-                    <table
-                      className="mono"
-                      style={{
-                        width: "100%",
-                        borderCollapse: "collapse",
-                        fontSize: 12,
-                        lineHeight: 1.55,
-                        tabSize: 2,
-                      }}
-                    >
-                      <tbody>
-                        {codeLines.map((line, idx) => (
-                          <tr key={idx}>
-                            <td
-                              style={{
-                                width: 1,
-                                minWidth: 38,
-                                padding: "0 10px 0 8px",
-                                textAlign: "right",
-                                verticalAlign: "top",
-                                color: "var(--text-faint)",
-                                borderRight: "1px solid var(--border-hairline)",
-                                background: "var(--bg-subtle)",
-                                userSelect: "none",
-                                WebkitUserSelect: "none",
-                                fontSize: 11,
-                              }}
-                            >
-                              {idx + 1}
-                            </td>
-                            <td
-                              style={{
-                                padding: "0 12px",
-                                whiteSpace: "pre",
-                                color: "var(--text-primary)",
-                                verticalAlign: "top",
-                              }}
-                            >
-                              {line || " "}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                  ) : preview ? (
+                    renderSourceLinesTable()
                   ) : null}
                 </div>
               </>

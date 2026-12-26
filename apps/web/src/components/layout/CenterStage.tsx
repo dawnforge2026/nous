@@ -448,8 +448,11 @@ export function CenterStage({
             isMacOverlay={isMacOverlay}
             inspectorOpen={inspectorOpen}
             rolloverSegments={activeRolloverSegments}
+            pendingApprovals={inbox?.pendingApprovals ?? []}
             pendingTakeovers={inbox?.pendingTakeovers ?? []}
             pendingDecisions={inbox?.pendingDecisions ?? []}
+            pendingDrafts={inbox?.pendingDrafts ?? []}
+            allSessions={sessions}
             onOpenFile={onOpenInspectorFile}
             onClearHighlightTurn={() => setHighlightTurnIndex(null)}
             onSeamlessSessionRollover={onSeamlessSessionRollover}

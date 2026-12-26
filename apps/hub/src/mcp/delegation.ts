@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { redactSecrets } from "@nous/knowledge";
 import {
   DelegationWakePolicySchema,
+  ExternalDelegationCreateInputSchema,
+  ExternalDelegationUpdateInputSchema,
   SessionContextModeSchema,
   type DelegationWakePolicy,
 } from "@nous/protocol";
@@ -10,12 +12,18 @@ import type {
   HubContext,
   PreparedDelegatedTask,
 } from "../context.js";
+import {
+  broadcastExternalDelegationUpdated,
+  buildExternalDelegationCallbackUrl,
+  dispatchExternalDelegationWakeup,
+} from "../routes/federation.js";
 
 /**
- * Registers the 3 `delegation` MCP tools:
+ * Registers the 4 `delegation` MCP tools:
  * - `nous_bot_delegate`
  * - `nous_bot_delegate_batch`
  * - `nous_session_send`
+ * - `nous_external_delegation_track`
  */
 export function registerDelegationMcpTools(ctx: HubContext): void {
   // L1: Cross-Bot non-blocking task delegation with workstream inheritance, worktree provisioning & monotonic permission narrowing
@@ -64,6 +72,12 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
           worktreeId: { type: "string" },
           worktreePath: { type: "string" },
           useSandbox: { type: "boolean" },
+          inheritedSoftGrants: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              "Optional list of Soft L2 rule IDs to inherit from the caller session (strictly intersection-checked against owner-approved active caller grants; Hard L2 rules are never inherited).",
+          },
         },
         required: ["targetBot", "prompt"],
       },
@@ -99,6 +113,9 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
         worktreeId: typeof args.worktreeId === "string" ? args.worktreeId : undefined,
         worktreePath: typeof args.worktreePath === "string" ? args.worktreePath : undefined,
         useSandbox: typeof args.useSandbox === "boolean" ? args.useSandbox : undefined,
+        inheritedSoftGrants: Array.isArray(args.inheritedSoftGrants)
+          ? args.inheritedSoftGrants.filter((x): x is string => typeof x === "string")
+          : undefined,
       });
 
       let receipt;
@@ -136,6 +153,9 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
           ? { worktreePath: prepared.childSess.worktreePath }
           : {}),
         ...(prepared.childSess.branchName ? { branchName: prepared.childSess.branchName } : {}),
+        ...(prepared.inheritedSoftGrants && prepared.inheritedSoftGrants.length > 0
+          ? { inheritedSoftGrants: prepared.inheritedSoftGrants }
+          : {}),
       };
     },
   );
@@ -176,6 +196,10 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
                 baseRef: { type: "string" },
                 worktreePath: { type: "string" },
                 useSandbox: { type: "boolean" },
+                inheritedSoftGrants: {
+                  type: "array",
+                  items: { type: "string" },
+                },
               },
               required: ["targetBot", "prompt"],
             },
@@ -230,6 +254,9 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
           worktreeId: typeof obj.worktreeId === "string" ? obj.worktreeId : undefined,
           worktreePath: typeof obj.worktreePath === "string" ? obj.worktreePath : undefined,
           useSandbox: typeof obj.useSandbox === "boolean" ? obj.useSandbox : undefined,
+          inheritedSoftGrants: Array.isArray(obj.inheritedSoftGrants)
+            ? obj.inheritedSoftGrants.filter((x): x is string => typeof x === "string")
+            : undefined,
         };
       });
 
@@ -291,6 +318,9 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
               ? { worktreePath: prepared.childSess.worktreePath }
               : {}),
             ...(prepared.childSess.branchName ? { branchName: prepared.childSess.branchName } : {}),
+            ...(prepared.inheritedSoftGrants && prepared.inheritedSoftGrants.length > 0
+              ? { inheritedSoftGrants: prepared.inheritedSoftGrants }
+              : {}),
           });
         }
       } catch (err) {
@@ -327,6 +357,10 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
       const delegatedSessionIds = tasksOut
         .map((t) => (typeof t.childSessionId === "string" ? t.childSessionId : ""))
         .filter(Boolean);
+      ctx.orchestrator.maybeAutoEvolveTitleForDelegationBatch(
+        toolCtx.sessionId,
+        normalizedTasks.map((t) => t.prompt),
+      );
       return {
         toolCategory: "delegate" as const,
         batchId: batch.id,
@@ -437,6 +471,222 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
         ...(receipt.continuityBrief
           ? { continuityBrief: redactSecrets(receipt.continuityBrief) }
           : {}),
+      };
+    },
+  );
+
+  // L1: Register or update a tracked cross-hub / cross-profile external delegation with scoped callback token
+  ctx.tools.registerTool(
+    {
+      name: "nous_external_delegation_track",
+      description:
+        "Register or update a tracked cross-profile / cross-hub external delegation. On creation, returns a per-delegation `externalDelegationId`, `callbackUrl`, and one-time scoped `callbackToken` so an external dispatch bridge can push progress and wake the parent session on completion without any Hub admin credentials.",
+      level: "L1",
+      group: "delegation",
+      inputSchema: {
+        type: "object",
+        properties: {
+          externalDelegationId: {
+            type: "string",
+            description:
+              "Optional existing external delegation ID to update (omit to register a new tracked external delegation).",
+          },
+          targetHubLabel: {
+            type: "string",
+            description: 'Human label for the external Hub/domain (e.g. "Maintainer Hub"). Required on creation.',
+          },
+          targetProfile: {
+            type: "string",
+            description: "Optional profile name on the external Hub.",
+          },
+          targetBotName: {
+            type: "string",
+            description: "Target bot name on the external Hub. Required on creation.",
+          },
+          remoteSessionId: {
+            type: "string",
+            description: "Remote session ID on the external Hub. Required on creation.",
+          },
+          remoteHubUrl: {
+            type: "string",
+            description:
+              "Optional http(s):// URL for UI jump link only (no credentials allowed).",
+          },
+          title: {
+            type: "string",
+            description: "Concise sanitized task title. Required on creation.",
+          },
+          branchName: {
+            type: "string",
+            description: "Optional Git branch name for the external task.",
+          },
+          batchKey: {
+            type: "string",
+            description: "Optional batch key to group concurrent external delegations for `wait_all` wakeup.",
+          },
+          wakePolicy: {
+            type: "string",
+            enum: ["immediate", "wait_all"],
+            default: "immediate",
+          },
+          status: {
+            type: "string",
+            enum: ["pending", "running", "completed", "failed", "cancelled"],
+          },
+          stepCount: {
+            type: "integer",
+            minimum: 0,
+          },
+          summary: {
+            type: "string",
+            description: "Optional sanitized progress or completion summary (capped at 2000 chars).",
+          },
+          prUrl: {
+            type: "string",
+            description: "Optional http(s):// pull request URL.",
+          },
+          wakeParentOnComplete: {
+            type: "boolean",
+            default: true,
+          },
+          workstreamId: {
+            type: "string",
+            description: "Optional workstream ID override (defaults to caller session workstreamId).",
+          },
+        },
+      },
+    },
+    async (args, toolCtx) => {
+      const callerSess = ctx.orchestrator.getSession(toolCtx.sessionId);
+      if (!callerSess) {
+        throw new Error(`SESSION_NOT_FOUND: ${toolCtx.sessionId}`);
+      }
+
+      const existingId =
+        typeof args.externalDelegationId === "string" && args.externalDelegationId.trim().length > 0
+          ? args.externalDelegationId.trim()
+          : null;
+
+      if (existingId) {
+        const existing = ctx.orchestrator.getExternalDelegation(existingId);
+        if (!existing) {
+          throw new Error(`EXTERNAL_DELEGATION_NOT_FOUND: Unknown external delegation ${existingId}`);
+        }
+        const sameRootTree = existing.rootSessionId === callerSess.rootSessionId;
+        const sameWorkstream =
+          Boolean(callerSess.workstreamId) && existing.workstreamId === callerSess.workstreamId;
+        if (!sameRootTree && !sameWorkstream) {
+          throw new Error(
+            `FORBIDDEN_SESSION_SCOPE: External delegation "${existingId}" is outside the caller's session tree (root=${callerSess.rootSessionId}) and workstream (${callerSess.workstreamId ?? "none"}).`,
+          );
+        }
+
+        const patch = ExternalDelegationUpdateInputSchema.parse({
+          ...(args.title !== undefined ? { title: String(args.title) } : {}),
+          ...(args.status !== undefined ? { status: args.status } : {}),
+          ...(args.stepCount !== undefined ? { stepCount: Number(args.stepCount) } : {}),
+          ...(args.summary !== undefined
+            ? { summary: args.summary === null ? null : redactSecrets(String(args.summary)) }
+            : {}),
+          ...(args.branchName !== undefined
+            ? { branchName: args.branchName === null ? null : String(args.branchName) }
+            : {}),
+          ...(args.prUrl !== undefined
+            ? { prUrl: args.prUrl === null ? null : String(args.prUrl) }
+            : {}),
+          ...(args.remoteHubUrl !== undefined
+            ? { remoteHubUrl: args.remoteHubUrl === null ? null : String(args.remoteHubUrl) }
+            : {}),
+          ...(typeof args.wakeParentOnComplete === "boolean"
+            ? { wakeParentOnComplete: args.wakeParentOnComplete }
+            : {}),
+        });
+
+        const updated = ctx.orchestrator.updateExternalDelegation(existingId, {
+          ...patch,
+          ...(patch.title !== undefined ? { title: redactSecrets(patch.title) } : {}),
+          evaluateWakeup: true,
+        });
+        if (!updated) {
+          throw new Error(`EXTERNAL_DELEGATION_NOT_FOUND: Unknown external delegation ${existingId}`);
+        }
+
+        broadcastExternalDelegationUpdated(ctx, updated.record, "updated");
+
+        let wakeup: Awaited<ReturnType<typeof dispatchExternalDelegationWakeup>> | undefined;
+        if (updated.shouldWakeParent) {
+          wakeup = await dispatchExternalDelegationWakeup(
+            ctx,
+            updated.record.parentSessionId,
+            updated.wakeRecords,
+          );
+        }
+
+        return {
+          toolCategory: "delegate" as const,
+          action: "updated" as const,
+          externalDelegationId: updated.record.id,
+          callbackUrl: buildExternalDelegationCallbackUrl(ctx, updated.record.id),
+          delegation: updated.record,
+          ...(wakeup
+            ? {
+                wokeParent: wakeup.woke,
+                ...(wakeup.targetSessionId ? { wokeSessionId: wakeup.targetSessionId } : {}),
+                wakeupMode: wakeup.mode,
+              }
+            : {}),
+        };
+      }
+
+      const input = ExternalDelegationCreateInputSchema.parse({
+        ...(args.workstreamId !== undefined
+          ? { workstreamId: args.workstreamId === null ? null : String(args.workstreamId) }
+          : {}),
+        ...(args.batchKey !== undefined
+          ? { batchKey: args.batchKey === null ? null : String(args.batchKey) }
+          : {}),
+        ...(args.wakePolicy !== undefined ? { wakePolicy: args.wakePolicy } : {}),
+        targetHubLabel: String(args.targetHubLabel ?? ""),
+        ...(args.targetProfile !== undefined
+          ? { targetProfile: args.targetProfile === null ? null : String(args.targetProfile) }
+          : {}),
+        targetBotName: String(args.targetBotName ?? ""),
+        remoteSessionId: String(args.remoteSessionId ?? ""),
+        ...(args.remoteHubUrl !== undefined
+          ? { remoteHubUrl: args.remoteHubUrl === null ? null : String(args.remoteHubUrl) }
+          : {}),
+        title: redactSecrets(String(args.title ?? "")),
+        ...(args.branchName !== undefined
+          ? { branchName: args.branchName === null ? null : String(args.branchName) }
+          : {}),
+        ...(args.status !== undefined ? { status: args.status } : {}),
+        ...(args.stepCount !== undefined ? { stepCount: Number(args.stepCount) } : {}),
+        ...(args.summary !== undefined
+          ? { summary: args.summary === null ? null : redactSecrets(String(args.summary)) }
+          : {}),
+        ...(args.prUrl !== undefined
+          ? { prUrl: args.prUrl === null ? null : String(args.prUrl) }
+          : {}),
+        ...(typeof args.wakeParentOnComplete === "boolean"
+          ? { wakeParentOnComplete: args.wakeParentOnComplete }
+          : {}),
+      });
+
+      const created = ctx.orchestrator.createExternalDelegation({
+        ...input,
+        parentSessionId: callerSess.id,
+      });
+      const callbackUrl = buildExternalDelegationCallbackUrl(ctx, created.record.id);
+
+      broadcastExternalDelegationUpdated(ctx, created.record, "created");
+
+      return {
+        toolCategory: "delegate" as const,
+        action: "created" as const,
+        externalDelegationId: created.record.id,
+        callbackUrl,
+        callbackToken: created.callbackToken,
+        delegation: created.record,
       };
     },
   );

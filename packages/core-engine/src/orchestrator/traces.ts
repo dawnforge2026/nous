@@ -2,6 +2,7 @@ import {
   classifyToolCategory,
   computeTokenQuadrant,
   ToolCategorySchema,
+  type ExternalDelegationRecord,
   type RolloverChainGeneration,
   type RolloverChainResponse,
   type SessionStatus,
@@ -29,6 +30,11 @@ export interface TraceServiceDeps {
   getNode(nodeId: string): NodeRecord | null;
   getSession(sessionId: string): SessionRecord | null;
   getWorkstream(id: string): WorkstreamRecord | null;
+  listExternalDelegationsForTrace?(opts: {
+    rootSessionIds: string[];
+    sessionIds?: string[];
+    workstreamId?: string;
+  }): ExternalDelegationRecord[];
 }
 
 export class TraceService {
@@ -178,10 +184,13 @@ export class TraceService {
 
     const generations: RolloverChainGeneration[] = ordered.map((s, idx) => {
       const live = this.ctx.liveStepUsageBySession.get(s.id);
+      const unflushedIn = live ? Math.max(0, live.inputTokens - (live.flushedInputTokens ?? 0)) : 0;
+      const unflushedCached = live ? Math.max(0, live.cachedTokens - (live.flushedCachedTokens ?? 0)) : 0;
+      const unflushedOut = live ? Math.max(0, live.outputTokens - (live.flushedOutputTokens ?? 0)) : 0;
       const tokens = computeTokenQuadrant({
-        inputTokens: s.totalInputTokens + (live?.inputTokens ?? 0),
-        cachedTokens: s.totalCachedTokens + (live?.cachedTokens ?? 0),
-        outputTokens: s.totalOutputTokens + (live?.outputTokens ?? 0),
+        inputTokens: s.totalInputTokens + unflushedIn,
+        cachedTokens: s.totalCachedTokens + unflushedCached,
+        outputTokens: s.totalOutputTokens + unflushedOut,
       });
       const basePeak = s.peakContextTokens > 0 ? s.peakContextTokens : Math.max(0, s.lastTurnContextTokens ?? 0);
       const peakContextTokens = Math.max(basePeak, live?.currentContextTokens ?? 0, live?.peakContextTokens ?? 0);
@@ -253,6 +262,13 @@ export class TraceService {
       weightedCostUnits: 0,
     };
 
+    const traceExternalDelegations =
+      this.deps.listExternalDelegationsForTrace?.({
+        rootSessionIds: [params.rootSessionId, ...(params.rootSessionIds ?? [])],
+        sessionIds: params.sessions.map((s) => s.id),
+        ...(params.workstreamId ? { workstreamId: params.workstreamId } : {}),
+      }) ?? [];
+
     if (params.sessions.length === 0) {
       return {
         rootSessionId: params.rootSessionId,
@@ -273,6 +289,7 @@ export class TraceService {
         bots: [],
         edges: [],
         anomalies: [],
+        externalDelegations: traceExternalDelegations,
       };
     }
 
@@ -619,6 +636,9 @@ export class TraceService {
     // Build per-session trace items (exposing separated persistedTokens & liveTokens alongside combined tokens)
     const traceSessions: TaskTraceSession[] = sessions.map((s) => {
       const live = this.ctx.liveStepUsageBySession.get(s.id);
+      const unflushedIn = live ? Math.max(0, live.inputTokens - (live.flushedInputTokens ?? 0)) : 0;
+      const unflushedCached = live ? Math.max(0, live.cachedTokens - (live.flushedCachedTokens ?? 0)) : 0;
+      const unflushedOut = live ? Math.max(0, live.outputTokens - (live.flushedOutputTokens ?? 0)) : 0;
       const persistedTokens = computeTokenQuadrant({
         inputTokens: s.totalInputTokens,
         cachedTokens: s.totalCachedTokens,
@@ -626,9 +646,9 @@ export class TraceService {
       });
       const liveTokens = live
         ? computeTokenQuadrant({
-            inputTokens: live.inputTokens,
-            cachedTokens: live.cachedTokens,
-            outputTokens: live.outputTokens,
+            inputTokens: unflushedIn,
+            cachedTokens: unflushedCached,
+            outputTokens: unflushedOut,
           })
         : undefined;
       const tokens = liveTokens
@@ -1027,6 +1047,7 @@ export class TraceService {
       bots,
       edges,
       anomalies,
+      externalDelegations: traceExternalDelegations,
     };
   }
 

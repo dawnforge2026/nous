@@ -254,11 +254,12 @@ describe("v0.8.0 Wave 1: One-shot wakeups, Decision Cards (nous_ask_decision) & 
     });
     expect(badTooShort.isError).toBe(true);
 
-    // 3. Valid schedule via delaySeconds
+    // 3. Valid schedule via delaySeconds (explicit autoDelete: false for audit retention assertion)
     const sched1 = await callMcpTool(baseUrl, hub, sessA.id, "nous_schedule_wakeup", {
       delaySeconds: 60,
       title: "Check CI run",
       prompt: "Check CI pipeline status and summarize failures.",
+      autoDelete: false,
     });
     expect(sched1.isError).toBe(false);
     expect(sched1.data?.ok).toBe(true);

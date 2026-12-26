@@ -1,6 +1,12 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { GitFork, Server, X } from "lucide-react";
-import type { TaskTraceBot, TaskTraceEdge, TaskTraceResponse } from "../lib/api.js";
+import { ExternalLink, GitBranch, GitFork, Globe, Server, X } from "lucide-react";
+import type {
+  ExternalDelegationRecord,
+  ExternalDelegationStatus,
+  TaskTraceBot,
+  TaskTraceEdge,
+  TaskTraceResponse,
+} from "../lib/api.js";
 import {
   formatTokenCompact,
   getTokenMetricValue,
@@ -14,9 +20,11 @@ export interface TaskCollaborationGraphProps {
   trace: TaskTraceResponse;
   activeSessionId?: string | null;
   selectedBotId?: string | null;
+  selectedExternalDelegationId?: string | null;
   metric: TokenMetricMode;
   mode: "compact" | "expanded";
   onSelectBot: (botId: string) => void;
+  onSelectExternalDelegation?: (delegationId: string) => void;
 }
 
 export interface CollaborationHostBoxLayout {
@@ -51,6 +59,39 @@ export interface CollaborationEdgeLayout {
   badgeY: number;
 }
 
+export interface CollaborationFederationDomainLayout {
+  domainId: string;
+  targetHubLabel: string;
+  targetProfile: string | null;
+  delegationCount: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CollaborationExternalNodeLayout {
+  delegation: ExternalDelegationRecord;
+  domainId: string;
+  parentBotId: string | null;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CollaborationFederationEdgeLayout {
+  id: string;
+  fromBotId: string;
+  fromBotName: string;
+  toDomainId: string;
+  targetHubLabel: string;
+  delegationCount: number;
+  path: string;
+  badgeX: number;
+  badgeY: number;
+}
+
 export interface CollaborationGraphLayout {
   mode: "compact" | "expanded";
   width: number;
@@ -58,6 +99,75 @@ export interface CollaborationGraphLayout {
   hosts: CollaborationHostBoxLayout[];
   nodes: CollaborationBotNodeLayout[];
   edges: CollaborationEdgeLayout[];
+  federationDomains: CollaborationFederationDomainLayout[];
+  externalNodes: CollaborationExternalNodeLayout[];
+  federationEdges: CollaborationFederationEdgeLayout[];
+}
+
+/**
+ * Strictly validates an `http://` or `https://` URL without embedded userinfo
+ * credentials (`user:pass@`) before rendering an external UI jump link.
+ */
+export function isSafeExternalHttpUrl(raw: string | null | undefined): boolean {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves a safe jump URL for the "打开远端会话" button.
+ * - Rejects non-http(s) URLs and any URL containing embedded credentials.
+ * - If `remoteHubUrl` is a base Hub origin (`http://host:port` or `https://host/`), appends
+ *   `/#/session/<remoteSessionId>` so the user lands directly on the remote session.
+ */
+export function resolveRemoteSessionOpenUrl(
+  delegation: Pick<ExternalDelegationRecord, "remoteHubUrl" | "remoteSessionId">,
+): string | null {
+  const raw = delegation.remoteHubUrl?.trim();
+  if (!raw || !isSafeExternalHttpUrl(raw)) return null;
+  try {
+    const parsed = new URL(raw);
+    const sid = delegation.remoteSessionId.trim();
+    if (sid && !parsed.hash && !parsed.search && (parsed.pathname === "/" || parsed.pathname === "")) {
+      return `${parsed.origin}/#/session/${encodeURIComponent(sid)}`;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function getExternalDelegationStatusMeta(status: ExternalDelegationStatus): {
+  label: string;
+  badgeClass: string;
+  dotColor: string;
+} {
+  switch (status) {
+    case "running":
+      return { label: "运行中", badgeClass: "ui-badge-accent", dotColor: "#3b82f6" };
+    case "completed":
+      return { label: "已完成", badgeClass: "ui-badge-ok", dotColor: "#10b981" };
+    case "failed":
+      return { label: "失败", badgeClass: "ui-badge-danger", dotColor: "#ef4444" };
+    case "cancelled":
+      return { label: "已取消", badgeClass: "", dotColor: "#64748b" };
+    case "pending":
+    default:
+      return { label: "等待中", badgeClass: "", dotColor: "#94a3b8" };
+  }
+}
+
+export function formatExternalPrChipLabel(prUrl: string): string {
+  const match = /\/pull\/(\d+)/i.exec(prUrl) ?? /\/merge_requests\/(\d+)/i.exec(prUrl);
+  return match?.[1] ? `PR #${match[1]}` : "PR";
 }
 
 function evalCubicBezier(
@@ -139,7 +249,9 @@ export function computeCollaborationGraphLayout(
   const minWidth = effectiveMode === "compact" ? 280 : COLLAB_EXPANDED_MIN_WIDTH;
   const width = Math.max(minWidth, Math.round(containerWidth ?? defaultWidth));
 
-  if (trace.bots.length === 0) {
+  const externalDelegations = trace.externalDelegations ?? [];
+
+  if (trace.bots.length === 0 && externalDelegations.length === 0) {
     return {
       mode: effectiveMode,
       width,
@@ -147,6 +259,32 @@ export function computeCollaborationGraphLayout(
       hosts: [],
       nodes: [],
       edges: [],
+      federationDomains: [],
+      externalNodes: [],
+      federationEdges: [],
+    };
+  }
+
+  if (trace.bots.length === 0 && externalDelegations.length > 0) {
+    const outerPad = effectiveMode === "compact" ? 4 : 6;
+    const fed = computeFederationDomainLayouts({
+      externalDelegations,
+      localNodes: [],
+      mode: effectiveMode,
+      layoutWidth: width,
+      startY: outerPad,
+      outerPad,
+    });
+    return {
+      mode: effectiveMode,
+      width,
+      height: Math.max(96, fed.bottomY + outerPad),
+      hosts: [],
+      nodes: [],
+      edges: [],
+      federationDomains: fed.federationDomains,
+      externalNodes: fed.externalNodes,
+      federationEdges: fed.federationEdges,
     };
   }
 
@@ -231,15 +369,39 @@ export function computeCollaborationGraphLayout(
       cursorY += hostH + hostGapY;
     }
 
-    const totalHeight = Math.max(96, cursorY - hostGapY + outerPad);
+    const localHeight = Math.max(96, cursorY - hostGapY + outerPad);
     const edges = computeEdgeLayouts(trace.edges, nodes, hosts);
+    if (externalDelegations.length === 0) {
+      return {
+        mode: effectiveMode,
+        width,
+        height: localHeight,
+        hosts,
+        nodes,
+        edges,
+        federationDomains: [],
+        externalNodes: [],
+        federationEdges: [],
+      };
+    }
+    const fed = computeFederationDomainLayouts({
+      externalDelegations,
+      localNodes: nodes,
+      mode: effectiveMode,
+      layoutWidth: width,
+      startY: localHeight - outerPad + 46,
+      outerPad,
+    });
     return {
       mode: effectiveMode,
       width,
-      height: totalHeight,
+      height: Math.max(localHeight, fed.bottomY + outerPad),
       hosts,
       nodes,
       edges,
+      federationDomains: fed.federationDomains,
+      externalNodes: fed.externalNodes,
+      federationEdges: fed.federationEdges,
     };
   }
 
@@ -296,15 +458,39 @@ export function computeCollaborationGraphLayout(
       });
     });
 
-    const totalHeight = hostH + outerPad * 2;
+    const localHeight = hostH + outerPad * 2;
     const edges = computeEdgeLayouts(trace.edges, nodes, hosts);
+    if (externalDelegations.length === 0) {
+      return {
+        mode: effectiveMode,
+        width,
+        height: localHeight,
+        hosts,
+        nodes,
+        edges,
+        federationDomains: [],
+        externalNodes: [],
+        federationEdges: [],
+      };
+    }
+    const fed = computeFederationDomainLayouts({
+      externalDelegations,
+      localNodes: nodes,
+      mode: effectiveMode,
+      layoutWidth: width,
+      startY: localHeight - outerPad + 46,
+      outerPad,
+    });
     return {
       mode: effectiveMode,
       width,
-      height: totalHeight,
+      height: Math.max(localHeight, fed.bottomY + outerPad),
       hosts,
       nodes,
       edges,
+      federationDomains: fed.federationDomains,
+      externalNodes: fed.externalNodes,
+      federationEdges: fed.federationEdges,
     };
   }
 
@@ -373,15 +559,217 @@ export function computeCollaborationGraphLayout(
     cursorY += rowHeight + hostGapY;
   }
 
-  const totalHeight = Math.max(120, cursorY - hostGapY + outerPad);
+  const localHeight = Math.max(120, cursorY - hostGapY + outerPad);
   const edges = computeEdgeLayouts(trace.edges, nodes, hosts);
+  if (externalDelegations.length === 0) {
+    return {
+      mode: effectiveMode,
+      width: layoutWidth,
+      height: localHeight,
+      hosts,
+      nodes,
+      edges,
+      federationDomains: [],
+      externalNodes: [],
+      federationEdges: [],
+    };
+  }
+  const fed = computeFederationDomainLayouts({
+    externalDelegations,
+    localNodes: nodes,
+    mode: effectiveMode,
+    layoutWidth,
+    startY: localHeight - outerPad + 46,
+    outerPad,
+  });
   return {
     mode: effectiveMode,
     width: layoutWidth,
-    height: totalHeight,
+    height: Math.max(localHeight, fed.bottomY + outerPad),
     hosts,
     nodes,
     edges,
+    federationDomains: fed.federationDomains,
+    externalNodes: fed.externalNodes,
+    federationEdges: fed.federationEdges,
+  };
+}
+
+function computeFederationDomainLayouts(params: {
+  externalDelegations: readonly ExternalDelegationRecord[];
+  localNodes: readonly CollaborationBotNodeLayout[];
+  mode: "compact" | "expanded";
+  layoutWidth: number;
+  startY: number;
+  outerPad: number;
+}): {
+  federationDomains: CollaborationFederationDomainLayout[];
+  externalNodes: CollaborationExternalNodeLayout[];
+  federationEdges: CollaborationFederationEdgeLayout[];
+  bottomY: number;
+} {
+  const { externalDelegations, localNodes, mode, layoutWidth, startY, outerPad } = params;
+  if (externalDelegations.length === 0) {
+    return { federationDomains: [], externalNodes: [], federationEdges: [], bottomY: startY };
+  }
+
+  const domainOrder: string[] = [];
+  const domainGroups = new Map<
+    string,
+    {
+      label: string;
+      profile: string | null;
+      items: ExternalDelegationRecord[];
+    }
+  >();
+
+  for (const item of externalDelegations) {
+    const label = item.targetHubLabel.trim() || "External Hub";
+    const existing = domainGroups.get(label);
+    if (existing) {
+      existing.items.push(item);
+      if (!existing.profile && item.targetProfile?.trim()) {
+        existing.profile = item.targetProfile.trim();
+      }
+    } else {
+      domainOrder.push(label);
+      domainGroups.set(label, {
+        label,
+        profile: item.targetProfile?.trim() || null,
+        items: [item],
+      });
+    }
+  }
+
+  const resolveParentNode = (
+    delegation: ExternalDelegationRecord,
+  ): CollaborationBotNodeLayout | null => {
+    const direct = localNodes.find((n) =>
+      n.bot.sessions.some((s) => s.sessionId === delegation.parentSessionId),
+    );
+    if (direct) return direct;
+    const byRoot = localNodes.find((n) =>
+      n.bot.sessions.some((s) => s.sessionId === delegation.rootSessionId),
+    );
+    return byRoot ?? localNodes[0] ?? null;
+  };
+
+  const domainW = Math.max(240, layoutWidth - outerPad * 2);
+  const domainPadX = 10;
+  const domainHeaderH = 38;
+  const domainPadBottom = 10;
+  const domainGapY = 24;
+  const cardGapX = 10;
+  const cardGapY = 10;
+  const cardH = 108;
+  const innerW = domainW - domainPadX * 2;
+
+  const federationDomains: CollaborationFederationDomainLayout[] = [];
+  const externalNodes: CollaborationExternalNodeLayout[] = [];
+  const edgeBuckets = new Map<
+    string,
+    {
+      fromNode: CollaborationBotNodeLayout;
+      domain: CollaborationFederationDomainLayout;
+      count: number;
+    }
+  >();
+
+  let cursorY = startY;
+  domainOrder.forEach((label, domainIdx) => {
+    const group = domainGroups.get(label)!;
+    const domainId = `fed-domain:${domainIdx}:${label}`;
+    const cols = mode === "expanded" && group.items.length >= 2 && innerW >= 460 ? 2 : 1;
+    const rows = Math.ceil(group.items.length / cols);
+    const cardW =
+      cols === 1
+        ? innerW
+        : Math.max(210, Math.floor((innerW - cardGapX * (cols - 1)) / cols));
+    const domainH =
+      domainHeaderH + rows * cardH + Math.max(0, rows - 1) * cardGapY + domainPadBottom;
+
+    const domainLayout: CollaborationFederationDomainLayout = {
+      domainId,
+      targetHubLabel: group.label,
+      targetProfile: group.profile,
+      delegationCount: group.items.length,
+      x: outerPad,
+      y: cursorY,
+      width: domainW,
+      height: domainH,
+    };
+    federationDomains.push(domainLayout);
+
+    group.items.forEach((delegation, idx) => {
+      const row = Math.floor(idx / cols);
+      const col = idx % cols;
+      const parentNode = resolveParentNode(delegation);
+
+      externalNodes.push({
+        delegation,
+        domainId,
+        parentBotId: parentNode?.bot.botId ?? null,
+        x: outerPad + domainPadX + col * (cardW + cardGapX),
+        y: cursorY + domainHeaderH + row * (cardH + cardGapY),
+        width: cardW,
+        height: cardH,
+      });
+
+      if (parentNode) {
+        const edgeKey = `${parentNode.bot.botId}=>${domainId}`;
+        const bucket = edgeBuckets.get(edgeKey);
+        if (bucket) {
+          bucket.count += 1;
+        } else {
+          edgeBuckets.set(edgeKey, {
+            fromNode: parentNode,
+            domain: domainLayout,
+            count: 1,
+          });
+        }
+      }
+    });
+
+    cursorY += domainH + domainGapY;
+  });
+
+  const federationEdges: CollaborationFederationEdgeLayout[] = [];
+  const edgeEntries = [...edgeBuckets.values()];
+  edgeEntries.forEach((entry, idx) => {
+    const { fromNode, domain, count } = entry;
+    const x1 = fromNode.x + fromNode.width / 2;
+    const y1 = fromNode.y + fromNode.height;
+    // Land on the right half of the federation domain top border to clear the top-left header badge
+    const targetMinX = Math.min(domain.x + domain.width - 28, domain.x + Math.max(150, domain.width * 0.52));
+    const spreadOffset = edgeEntries.length > 1 ? (idx - (edgeEntries.length - 1) / 2) * 28 : 0;
+    const x2 = Math.max(
+      targetMinX,
+      Math.min(domain.x + domain.width - 22, x1 + spreadOffset),
+    );
+    const y2 = domain.y;
+    const midY = (y1 + y2) / 2;
+    const path = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${x1.toFixed(1)} ${midY.toFixed(1)}, ${x2.toFixed(1)} ${midY.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+    const badgeX = evalCubicBezier(x1, x1, x2, x2, 0.5);
+    const badgeY = evalCubicBezier(y1, midY, midY, y2, 0.5);
+
+    federationEdges.push({
+      id: `fed-edge:${fromNode.bot.botId}->${domain.domainId}:${idx}`,
+      fromBotId: fromNode.bot.botId,
+      fromBotName: fromNode.bot.name,
+      toDomainId: domain.domainId,
+      targetHubLabel: domain.targetHubLabel,
+      delegationCount: count,
+      path,
+      badgeX,
+      badgeY,
+    });
+  });
+
+  return {
+    federationDomains,
+    externalNodes,
+    federationEdges,
+    bottomY: Math.max(startY, cursorY - domainGapY),
   };
 }
 
@@ -653,14 +1041,17 @@ export function TaskCollaborationGraph({
   trace,
   activeSessionId,
   selectedBotId,
+  selectedExternalDelegationId,
   metric,
   mode,
   onSelectBot,
+  onSelectExternalDelegation,
 }: TaskCollaborationGraphProps) {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const blueArrowId = `nous-arrow-blue-${uid}`;
   const greenArrowId = `nous-arrow-green-${uid}`;
   const purpleArrowId = `nous-arrow-purple-${uid}`;
+  const amberArrowId = `nous-arrow-amber-${uid}`;
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [measuredWidth, setMeasuredWidth] = useState<number | undefined>(undefined);
@@ -706,8 +1097,9 @@ export function TaskCollaborationGraph({
     : null;
 
   const metricLabel = TOKEN_METRIC_LABELS[metric];
+  const hasExternalDelegations = (trace.externalDelegations?.length ?? 0) > 0;
 
-  if (trace.bots.length === 0) {
+  if (trace.bots.length === 0 && !hasExternalDelegations) {
     return (
       <div
         style={{
@@ -772,6 +1164,19 @@ export function TaskCollaborationGraph({
           />
           虚线=分叉 (Fork)
         </span>
+        {hasExternalDelegations && (
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <span
+              style={{
+                width: 14,
+                height: 0,
+                borderTop: "2px dashed #d97706",
+                display: "inline-block",
+              }}
+            />
+            虚线框=联邦外部域
+          </span>
+        )}
         <span>↻=滚新</span>
       </div>
 
@@ -808,6 +1213,60 @@ export function TaskCollaborationGraph({
                 <div className="nous-trace-host-header" title={host.label}>
                   <Server size={10} style={{ flexShrink: 0, opacity: 0.8 }} />
                   <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{host.label}</span>
+                </div>
+              </div>
+            ))}
+
+            {/* Layer 1b: Dashed Cross-Hub Federation Domain frames */}
+            {layout.federationDomains.map((domain) => (
+              <div
+                key={domain.domainId}
+                className="nous-trace-federation-domain"
+                data-federation-domain={domain.targetHubLabel}
+                style={{
+                  position: "absolute",
+                  left: domain.x,
+                  top: domain.y,
+                  width: domain.width,
+                  height: domain.height,
+                  border: "1.5px dashed #d97706",
+                  borderRadius: "var(--radius-md)",
+                  background: "color-mix(in srgb, #f59e0b 6%, var(--bg-subtle))",
+                  pointerEvents: "none",
+                }}
+              >
+                <div
+                  className="nous-trace-federation-header"
+                  title={`联邦外部域 · ${domain.targetHubLabel}${domain.targetProfile ? ` (${domain.targetProfile})` : ""}`}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 5,
+                    position: "absolute",
+                    top: 7,
+                    left: 8,
+                    maxWidth: "calc(100% - 16px)",
+                    padding: "2px 8px",
+                    borderRadius: 999,
+                    background: "var(--bg-surface)",
+                    border: "1px dashed #d97706",
+                    color: "#b45309",
+                    fontSize: "var(--font-size-xs)",
+                    fontWeight: 600,
+                    whiteSpace: "nowrap",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                  }}
+                >
+                  <Globe size={11} style={{ flexShrink: 0 }} />
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                    {`联邦外部域 · ${domain.targetHubLabel}`}
+                  </span>
+                  {domain.targetProfile && (
+                    <span className="mono" style={{ opacity: 0.78, fontWeight: 500, flexShrink: 0 }}>
+                      {domain.targetProfile}
+                    </span>
+                  )}
                 </div>
               </div>
             ))}
@@ -862,6 +1321,17 @@ export function TaskCollaborationGraph({
             >
               <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#8b5cf6" />
             </marker>
+            <marker
+              id={amberArrowId}
+              viewBox="0 0 10 10"
+              refX="8.5"
+              refY="5"
+              markerWidth="6"
+              markerHeight="6"
+              orient="auto-start-reverse"
+            >
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#d97706" />
+            </marker>
           </defs>
 
           {layout.edges.map((item) => {
@@ -897,6 +1367,19 @@ export function TaskCollaborationGraph({
               </g>
             );
           })}
+
+          {layout.federationEdges.map((item) => (
+            <g key={item.id} data-edge-kind="federation">
+              <path
+                d={item.path}
+                fill="none"
+                stroke="#d97706"
+                strokeWidth={1.7}
+                strokeDasharray="6 4"
+                markerEnd={`url(#${amberArrowId})`}
+              />
+            </g>
+          ))}
         </svg>
 
         {/* Layer 3: Interactive Bot cards */}
@@ -1147,6 +1630,260 @@ export function TaskCollaborationGraph({
               {isForkEdge && <GitFork size={10} style={{ flexShrink: 0 }} />}
               <span>{badgeText}</span>
             </button>
+          );
+        })}
+
+        {/* Layer 4b: Dashed Federation Edge badges */}
+        {layout.federationEdges.map((item) => (
+          <span
+            key={`fed-badge:${item.id}`}
+            className="nous-trace-edge-badge"
+            data-edge-kind="federation"
+            title={`${item.fromBotName} ⇢ 联邦外部域 · ${item.targetHubLabel}（${item.delegationCount} 项外派任务）`}
+            style={{
+              left: item.badgeX,
+              top: item.badgeY,
+              borderColor: "#d97706",
+              borderStyle: "dashed",
+              color: "#b45309",
+              pointerEvents: "none",
+            }}
+          >
+            {`跨 Hub ×${item.delegationCount}`}
+          </span>
+        ))}
+
+        {/* Layer 5: External Federation Delegation cards */}
+        {layout.externalNodes.map((extNode) => {
+          const d = extNode.delegation;
+          const statusMeta = getExternalDelegationStatusMeta(d.status);
+          const remoteOpenUrl = resolveRemoteSessionOpenUrl(d);
+          const safePrUrl = d.prUrl && isSafeExternalHttpUrl(d.prUrl) ? d.prUrl : null;
+          const isSelectedExt = selectedExternalDelegationId === d.id;
+          return (
+            <div
+              key={d.id}
+              className="nous-trace-external-node"
+              data-external-delegation-id={d.id}
+              data-external-status={d.status}
+              data-selected={isSelectedExt ? "true" : "false"}
+              role={onSelectExternalDelegation ? "button" : undefined}
+              tabIndex={onSelectExternalDelegation ? 0 : undefined}
+              onClick={onSelectExternalDelegation ? () => onSelectExternalDelegation(d.id) : undefined}
+              onKeyDown={
+                onSelectExternalDelegation
+                  ? (e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onSelectExternalDelegation(d.id);
+                      }
+                    }
+                  : undefined
+              }
+              title={[
+                `${d.targetHubLabel} / ${d.targetBotName} · ${d.title}`,
+                `状态：${statusMeta.label} · ${d.stepCount} 步 · remote:${d.remoteSessionId}`,
+                ...(d.branchName ? [`分支：${d.branchName}`] : []),
+                ...(d.summary ? [`摘要：${d.summary}`] : []),
+              ].join("\n")}
+              style={{
+                position: "absolute",
+                left: extNode.x,
+                top: extNode.y,
+                width: extNode.width,
+                height: extNode.height,
+                display: "flex",
+                flexDirection: "column",
+                justifyContent: "space-between",
+                gap: 5,
+                padding: "8px 10px",
+                borderRadius: "var(--radius-md)",
+                border: isSelectedExt
+                  ? "1.5px solid #d97706"
+                  : "1px dashed color-mix(in srgb, #d97706 60%, var(--border-strong))",
+                background: "var(--bg-surface)",
+                color: "var(--text-primary)",
+                boxShadow: isSelectedExt
+                  ? "0 0 0 2px color-mix(in srgb, #f59e0b 25%, transparent)"
+                  : "var(--shadow-xs)",
+                cursor: onSelectExternalDelegation ? "pointer" : "default",
+                overflow: "hidden",
+              }}
+            >
+              {/* Row 1: Remote bot name + status badge + step count */}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 6,
+                  minWidth: 0,
+                }}
+              >
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 5,
+                    minWidth: 0,
+                    flex: 1,
+                  }}
+                >
+                  <span
+                    style={{
+                      width: 8,
+                      height: 8,
+                      borderRadius: 999,
+                      background: statusMeta.dotColor,
+                      flexShrink: 0,
+                    }}
+                  />
+                  <span
+                    style={{
+                      fontSize: "var(--font-size-sm)",
+                      fontWeight: 650,
+                      color: "var(--text-primary)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {d.targetBotName}
+                  </span>
+                </span>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                  <span
+                    className={`ui-badge ${statusMeta.badgeClass}`.trim()}
+                    style={{ padding: "0 5px", fontSize: 10 }}
+                  >
+                    {statusMeta.label}
+                  </span>
+                  <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                    {`${d.stepCount} 步`}
+                  </span>
+                </span>
+              </div>
+
+              {/* Row 2: Task title */}
+              <div
+                style={{
+                  fontSize: 12,
+                  fontWeight: 500,
+                  color: "var(--text-secondary)",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  lineHeight: 1.35,
+                }}
+              >
+                {d.title}
+              </div>
+
+              {/* Row 3: Branch/PR chips + 打开远端会话 button */}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 6,
+                  minWidth: 0,
+                }}
+              >
+                <div
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    minWidth: 0,
+                    overflow: "hidden",
+                    flex: 1,
+                  }}
+                >
+                  {d.branchName && (
+                    <span
+                      className="ui-badge mono"
+                      title={d.branchName}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 3,
+                        fontSize: 10,
+                        padding: "0 5px",
+                        maxWidth: 136,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      <GitBranch size={9} style={{ flexShrink: 0 }} />
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                        {d.branchName}
+                      </span>
+                    </span>
+                  )}
+                  {safePrUrl && (
+                    <a
+                      href={safePrUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="ui-badge ui-badge-accent mono"
+                      onClick={(e) => e.stopPropagation()}
+                      title={safePrUrl}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 3,
+                        fontSize: 10,
+                        padding: "0 5px",
+                        textDecoration: "none",
+                        flexShrink: 0,
+                      }}
+                    >
+                      <span>{formatExternalPrChipLabel(safePrUrl)}</span>
+                      <ExternalLink size={9} />
+                    </a>
+                  )}
+                  {!d.branchName && !safePrUrl && (
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 10,
+                        color: "var(--text-faint)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {d.remoteSessionId.slice(0, 16)}
+                    </span>
+                  )}
+                </div>
+
+                {remoteOpenUrl && (
+                  <a
+                    href={remoteOpenUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="ui-btn ui-btn-xs"
+                    onClick={(e) => e.stopPropagation()}
+                    title={`在新标签页打开远端会话：${remoteOpenUrl}`}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                      fontSize: 10.5,
+                      padding: "2px 7px",
+                      textDecoration: "none",
+                      flexShrink: 0,
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    <span>打开远端会话</span>
+                    <ExternalLink size={10} />
+                  </a>
+                )}
+              </div>
+            </div>
           );
         })}
           </div>

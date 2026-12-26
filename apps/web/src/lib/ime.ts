@@ -1,4 +1,120 @@
 import { useCallback, useMemo, useRef, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { isMacOS } from "./platform.js";
+
+/**
+ * Persisted send-shortcut preference for `<ConversationComposer>`:
+ * - `"enter"`: `Enter` sends, `Shift+Enter` inserts a newline (default for backward compatibility).
+ * - `"mod_enter"`: `⌘/Ctrl+Enter` sends, `Enter` inserts a newline.
+ */
+export type ComposerSendShortcut = "enter" | "mod_enter";
+
+export const COMPOSER_SEND_SHORTCUT_STORAGE_KEY = "nous.composer.sendShortcut";
+
+export function normalizeComposerSendShortcut(raw: unknown): ComposerSendShortcut {
+  return raw === "mod_enter" ? "mod_enter" : "enter";
+}
+
+export function loadComposerSendShortcut(
+  storage?: Pick<Storage, "getItem"> | null,
+): ComposerSendShortcut {
+  try {
+    const target =
+      storage !== undefined
+        ? storage
+        : typeof window !== "undefined"
+          ? window.localStorage
+          : null;
+    if (!target) return "enter";
+    return normalizeComposerSendShortcut(target.getItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY));
+  } catch {
+    return "enter";
+  }
+}
+
+export function saveComposerSendShortcut(
+  pref: ComposerSendShortcut,
+  storage?: Pick<Storage, "setItem"> | null,
+): void {
+  try {
+    const target =
+      storage !== undefined
+        ? storage
+        : typeof window !== "undefined"
+          ? window.localStorage
+          : null;
+    if (!target) return;
+    target.setItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY, normalizeComposerSendShortcut(pref));
+  } catch {
+    // Ignore storage quota or restricted webview storage errors
+  }
+}
+
+export interface SendShortcutKeyEventLike extends ImeKeyEventLike {
+  shiftKey?: boolean;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+}
+
+/**
+ * Evaluates whether a composer `keydown` event should trigger Send/Steer under the
+ * configured `ComposerSendShortcut` mode while ALWAYS enforcing CJK IME composition
+ * and 80ms Safari/macOS WKWebView post-`compositionend` ghost-Enter protection first.
+ */
+export function shouldTriggerComposerSend(
+  e: SendShortcutKeyEventLike,
+  mode: ComposerSendShortcut,
+  imeState?: ImeCompositionState,
+  guardMs: number = IME_POST_COMPOSITION_ENTER_GUARD_MS,
+): boolean {
+  if (isImeComposingKeyEvent(e, imeState, guardMs)) {
+    return false;
+  }
+  if (e.key !== "Enter") return false;
+  if (mode === "mod_enter") {
+    return Boolean((e.metaKey || e.ctrlKey) && !e.altKey);
+  }
+  return !e.shiftKey && !e.altKey;
+}
+
+export interface SendShortcutLabels {
+  modLabel: "⌘" | "Ctrl";
+  compactPillLabel: string;
+  sendComboLabel: string;
+  newlineComboLabel: string;
+  hintText: string;
+  enterOptionLabel: string;
+  modEnterOptionLabel: string;
+}
+
+export function formatSendShortcutLabels(
+  mode: ComposerSendShortcut,
+  macOverride?: boolean,
+): SendShortcutLabels {
+  const mac = macOverride ?? isMacOS();
+  const modLabel: "⌘" | "Ctrl" = mac ? "⌘" : "Ctrl";
+  const modCombo = `${modLabel}+Enter`;
+  if (mode === "mod_enter") {
+    return {
+      modLabel,
+      compactPillLabel: `${modCombo} 发送`,
+      sendComboLabel: modCombo,
+      newlineComboLabel: "Enter",
+      hintText: `${modCombo} 发送，Enter 换行`,
+      enterOptionLabel: "Enter 发送 / Shift+Enter 换行",
+      modEnterOptionLabel: `${modCombo} 发送 / Enter 换行`,
+    };
+  }
+  return {
+    modLabel,
+    compactPillLabel: "Enter 发送",
+    sendComboLabel: "Enter",
+    newlineComboLabel: "Shift+Enter",
+    hintText: "Enter 发送，Shift+Enter 换行",
+    enterOptionLabel: "Enter 发送 / Shift+Enter 换行",
+    modEnterOptionLabel: `${modCombo} 发送 / Enter 换行`,
+  };
+}
 
 /**
  * Guard window (ms) after `compositionend` during which a trailing `Enter` keydown

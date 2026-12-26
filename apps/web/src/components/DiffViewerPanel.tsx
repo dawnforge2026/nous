@@ -534,6 +534,8 @@ export interface DiffViewerPanelProps {
   emptyMessage?: string;
   /** Optional merge-base commit OID returned for `vs_base` diffs (PR-A-P0-1). */
   mergeBaseOid?: string | null;
+  /** Optional active base ref label shown alongside `mergeBaseOid` (e.g. `origin/release/v22.3.0`). */
+  baseRefLabel?: string | null;
   targetTurnIndex?: number | null;
   targetRefName?: string | null;
   onRollback?: () => Promise<void>;
@@ -566,6 +568,7 @@ export function DiffViewerPanel({
   error = null,
   emptyMessage,
   mergeBaseOid = null,
+  baseRefLabel = null,
   targetTurnIndex = null,
   targetRefName = null,
   onRollback,
@@ -1192,11 +1195,11 @@ export function DiffViewerPanel({
           {shortMergeBase && (
             <span
               className="ui-badge mono"
-              title={`三点对比基准 merge-base: ${mergeBaseOid}`}
+              title={`三点对比基准${baseRefLabel ? ` (${baseRefLabel})` : ""} merge-base: ${mergeBaseOid}`}
               style={{ fontSize: 11 }}
             >
               <GitCommitHorizontal size={11} />
-              <span>base {shortMergeBase}</span>
+              <span>{baseRefLabel ? `${baseRefLabel} · ${shortMergeBase}` : `base ${shortMergeBase}`}</span>
             </span>
           )}
           {showInlineRefreshSpinner && (

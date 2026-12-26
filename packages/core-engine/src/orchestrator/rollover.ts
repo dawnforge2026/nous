@@ -30,6 +30,13 @@ export interface RolloverServiceDeps {
   getSession(sessionId: string): SessionRecord | null;
   getWorkstream(id: string): WorkstreamRecord | null;
   listSessionEvents(sessionId: string, limitOrOpts?: number | ListSessionEventsOptions, beforeSeqArg?: number): DurableEventBroadcast[];
+  maybeAutoEvolveTitleInTx?(params: {
+    session: SessionRecord;
+    trigger: "rollover";
+    plan?: SessionPlanSnapshot | null;
+    continuityBrief?: string | null;
+    now: number;
+  }): { updated: boolean; title: string | null; event?: DurableEventBroadcast };
 }
 
 export class RolloverService {
@@ -189,14 +196,25 @@ export class RolloverService {
     brief: string;
     event: DurableEventBroadcast;
     carriedPlanEvent?: DurableEventBroadcast;
+    titleUpdatedEvent?: DurableEventBroadcast;
     newRootSessionId?: string;
   } {
     const { initialSess, reason, newRoot, now, precomputedBrief } = params;
 
-    // Carry unfinished micro-plan entries into successor session
+    // Carry unfinished micro-plan entries into successor session while preserving prior completed step counts
     let carriedPlan: SessionPlanSnapshot | null = null;
     if (initialSess.latestPlan && initialSess.latestPlan.entries.length > 0) {
+      const completedEntries = initialSess.latestPlan.entries.filter((entry) => entry.status === "completed");
       const unfinished = initialSess.latestPlan.entries.filter((entry) => entry.status !== "completed");
+      const prevPriorCount = Math.max(0, initialSess.latestPlan.priorCompletedCount ?? 0);
+      const prevPriorSummaries = Array.isArray(initialSess.latestPlan.priorCompletedSummaries)
+        ? initialSess.latestPlan.priorCompletedSummaries
+        : [];
+      const priorCompletedCount = prevPriorCount + completedEntries.length;
+      const priorCompletedSummaries = [
+        ...prevPriorSummaries,
+        ...completedEntries.map((entry) => entry.content.slice(0, 256)),
+      ].slice(-64);
       if (unfinished.length > 0) {
         carriedPlan = {
           ...(initialSess.latestPlan.planId ? { planId: initialSess.latestPlan.planId.slice(0, 128) } : {}),
@@ -208,6 +226,8 @@ export class RolloverService {
           source: initialSess.latestPlan.source,
           turnIndex: 0,
           updatedAt: now,
+          ...(priorCompletedCount > 0 ? { priorCompletedCount } : {}),
+          ...(priorCompletedSummaries.length > 0 ? { priorCompletedSummaries } : {}),
         };
       }
     }
@@ -240,9 +260,17 @@ export class RolloverService {
     const nextLogicalLaneId = initialSess.logicalLaneId || initialSess.id;
 
     const rolloverBot = this.deps.getBot(initialSess.botId);
-    const nextEffectiveToolGroups = rolloverBot
+    const computedGroups = rolloverBot
       ? this.deps.computeEffectiveToolGroups(rolloverBot)
-      : initialSess.effectiveToolGroups;
+      : null;
+    const nextEffectiveToolGroups: McpToolGroup[] =
+      computedGroups && computedGroups.length > 0
+        ? computedGroups
+        : initialSess.effectiveToolGroups && initialSess.effectiveToolGroups.length > 0
+          ? [...new Set<McpToolGroup>(["core", ...initialSess.effectiveToolGroups])].sort((a, b) =>
+              a < b ? -1 : a > b ? 1 : 0,
+            )
+          : ["core"];
 
     this.ctx.coreDb.db
       .prepare(
@@ -382,7 +410,7 @@ export class RolloverService {
          WHERE session_id = ? AND status = 'pending'`,
       )
       .run(now, initialSess.id);
-    this.ctx.liveStepUsageBySession.delete(initialSess.id);
+    this.ctx.clearLiveStepState(initialSess.id);
 
     const event = this.ctx.appendEventInTx(
       initialSess.id,
@@ -401,11 +429,21 @@ export class RolloverService {
       now,
     );
 
+    const successorBeforeTitle = this.deps.getSession(nextSessionId)!;
+    const evolvedTitle = this.deps.maybeAutoEvolveTitleInTx?.({
+      session: successorBeforeTitle,
+      trigger: "rollover",
+      plan: carriedPlan,
+      continuityBrief: brief,
+      now,
+    });
+
     return {
       successor: this.deps.getSession(nextSessionId)!,
       brief,
       event,
       ...(carriedPlanEvent ? { carriedPlanEvent } : {}),
+      ...(evolvedTitle?.event ? { titleUpdatedEvent: evolvedTitle.event } : {}),
       ...(newRoot ? { newRootSessionId: nextSessionId } : {}),
     };
   }

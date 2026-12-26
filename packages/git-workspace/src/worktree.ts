@@ -742,6 +742,8 @@ function splitLeadingSpaces(line: string, count: number): string[] {
 export interface GetWorktreeStatusOptions {
   repoPath?: string;
   baseRef?: string;
+  /** When true, also returns `availableBaseRefs` (local + origin branches) and resolved `repoPath`. */
+  includeRefs?: boolean;
 }
 
 /**
@@ -900,6 +902,7 @@ export async function getWorktreeStatus(
   }
 
   let aheadOfBase: number | undefined;
+  let behindOfBase: number | undefined;
   let mergedIntoBase: boolean | undefined;
   if (safeBaseRef && headOid) {
     const requestedRepo = opts?.repoPath?.trim() ? resolve(opts.repoPath) : undefined;
@@ -916,12 +919,18 @@ export async function getWorktreeStatus(
         try {
           const { stdout: countRaw } = await runGit(baseCheckCwd, [
             "rev-list",
+            "--left-right",
             "--count",
-            `${baseOid}..${headOid}`,
+            `${baseOid}...${headOid}`,
           ]);
-          const parsedCount = Number.parseInt(countRaw.trim(), 10);
-          if (Number.isFinite(parsedCount) && parsedCount >= 0) {
-            aheadOfBase = parsedCount;
+          const parts = countRaw.trim().split(/\s+/);
+          const parsedBehind = Number.parseInt(parts[0] ?? "", 10);
+          const parsedAhead = Number.parseInt(parts[1] ?? "", 10);
+          if (Number.isFinite(parsedBehind) && parsedBehind >= 0) {
+            behindOfBase = parsedBehind;
+          }
+          if (Number.isFinite(parsedAhead) && parsedAhead >= 0) {
+            aheadOfBase = parsedAhead;
           }
         } catch {
           // ignore if commit range cannot be computed
@@ -942,6 +951,38 @@ export async function getWorktreeStatus(
     }
   }
 
+  let availableBaseRefs: string[] | undefined;
+  let resolvedRepoPath: string | undefined;
+  if (opts?.includeRefs) {
+    const refSet = new Set<string>();
+    if (safeBaseRef) refSet.add(safeBaseRef);
+    refSet.add("HEAD");
+    if (upstream) refSet.add(upstream);
+    try {
+      const { stdout: refsRaw } = await runGit(cwd, [
+        "for-each-ref",
+        "--sort=-committerdate",
+        "--format=%(refname:short)",
+        "refs/heads",
+        "refs/remotes/origin",
+      ]);
+      for (const rawLine of refsRaw.split(/\r?\n/)) {
+        const ref = rawLine.trim();
+        if (!ref || ref === "origin" || ref === "origin/HEAD") continue;
+        refSet.add(ref);
+        if (refSet.size >= 48) break;
+      }
+    } catch {
+      // non-fatal: keep baseRef/HEAD/upstream
+    }
+    availableBaseRefs = [...refSet];
+    try {
+      resolvedRepoPath = await resolveGitMainRepoPath(cwd);
+    } catch {
+      // non-fatal
+    }
+  }
+
   return {
     worktreePath: cwd,
     branch,
@@ -951,12 +992,15 @@ export async function getWorktreeStatus(
     ahead,
     behind,
     ...(aheadOfBase !== undefined ? { aheadOfBase } : {}),
+    ...(behindOfBase !== undefined ? { behindOfBase } : {}),
     ...(mergedIntoBase !== undefined ? { mergedIntoBase } : {}),
     stagedCount,
     unstagedCount,
     untrackedCount,
     clean: files.length === 0,
     files,
+    ...(availableBaseRefs ? { availableBaseRefs } : {}),
+    ...(resolvedRepoPath ? { repoPath: resolvedRepoPath } : {}),
   };
 }
 

@@ -11,6 +11,8 @@ import {
   ArrowUp,
   BookOpen,
   Check,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Copy,
   FileCode2,
@@ -45,11 +47,14 @@ import {
   hubFetch,
   resetProviderCircuit,
   DEFAULT_MCP_TOOL_GROUPS,
+  DEFAULT_PROTECTED_BRANCH_PATTERNS,
   MCP_TOOL_GROUP_META,
   MCP_TOOL_GROUP_PRESETS,
   MCP_TOOL_GROUPS,
   normalizePermissionCapability,
   utf8ByteLength,
+  type ApprovalRuleOverrideMode,
+  type ApprovalRulesConfig,
   type BotSummary,
   type CronJobRecord,
   type FailoverPolicy,
@@ -280,6 +285,48 @@ const SKILL_SCOPE_LABELS: Record<SkillCatalogItem["scope"], string> = {
   external: "外部",
 };
 
+const CONFIGURABLE_SOFT_L2_RULES: ReadonlyArray<{
+  id: string;
+  label: string;
+  description: string;
+}> = [
+  {
+    id: "git_push_feature",
+    label: "特性分支推送 (git_push_feature)",
+    description: "非强推且目标分支不在受保护分支清单内的常规 git push（如 feat/*、fix/*）",
+  },
+  {
+    id: "rm_recursive_force",
+    label: "递归强删 (rm_recursive_force)",
+    description: "安全临时目录 / safeCleanRoots 之外的 rm -rf 操作",
+  },
+  {
+    id: "powershell_remove_item_force",
+    label: "PowerShell 递归强删 (powershell_remove_item_force)",
+    description: "安全临时目录 / safeCleanRoots 之外的 Remove-Item -Recurse -Force",
+  },
+  {
+    id: "windows_rmdir_s",
+    label: "Windows 目录强删 (windows_rmdir_s)",
+    description: "安全临时目录 / safeCleanRoots 之外的 rmdir /s 操作",
+  },
+];
+
+function parseMultilineOrCsvList(raw: string): string[] {
+  return normalizeStringList(raw.split(/[\r\n,，]+/));
+}
+
+function normalizeRuleOverridesRecord(
+  raw?: Record<string, ApprovalRuleOverrideMode>,
+): Record<string, ApprovalRuleOverrideMode> {
+  const out: Record<string, ApprovalRuleOverrideMode> = {};
+  for (const key of Object.keys(raw ?? {}).sort()) {
+    const val = raw?.[key];
+    if (val) out[key] = val;
+  }
+  return out;
+}
+
 export function BotHubView({
   hubUrl,
   bot,
@@ -347,6 +394,22 @@ export function BotHubView({
   const [acpPermissionPolicy, setAcpPermissionPolicy] = useState<"auto_l1" | "strict_ask" | "bypass">(
     bot.acpPermissionPolicy ?? "auto_l1",
   );
+  // Fine-grained Approval Rules state (Wave A1)
+  const [approvalRulesOpen, setApprovalRulesOpen] = useState(false);
+  const [safeCleanRootsText, setSafeCleanRootsText] = useState(() =>
+    (bot.approvalRules?.safeCleanRoots ?? []).join("\n"),
+  );
+  const [protectedBranchesText, setProtectedBranchesText] = useState(() =>
+    (
+      bot.approvalRules?.protectedBranchPatterns &&
+      bot.approvalRules.protectedBranchPatterns.length > 0
+        ? bot.approvalRules.protectedBranchPatterns
+        : [...DEFAULT_PROTECTED_BRANCH_PATTERNS]
+    ).join(", "),
+  );
+  const [softRuleOverrides, setSoftRuleOverrides] = useState<
+    Record<string, ApprovalRuleOverrideMode>
+  >(() => normalizeRuleOverridesRecord(bot.approvalRules?.ruleOverrides));
   const [homeDir, setHomeDir] = useState(bot.homeDir);
   const [enabledSkillsList, setEnabledSkillsList] = useState<string[]>(() =>
     normalizeStringList(bot.enabledSkills ?? []),
@@ -406,6 +469,7 @@ export function BotHubView({
   const [cronBusy, setCronBusy] = useState(false);
   const [runningCronId, setRunningCronId] = useState<string | null>(null);
   const [expandedCronPrompts, setExpandedCronPrompts] = useState<Record<string, boolean>>({});
+  const [botCronScope, setBotCronScope] = useState<"recurring" | "once">("recurring");
 
   const resetConfigFormFromBot = useCallback((targetBot: BotSummary) => {
     setName(targetBot.name);
@@ -418,6 +482,16 @@ export function BotHubView({
     setDefaultEffort(targetBot.defaultEffort);
     setPermissionPolicy(normalizePermissionCapability(targetBot.permissionPolicy));
     setAcpPermissionPolicy(targetBot.acpPermissionPolicy ?? "auto_l1");
+    setSafeCleanRootsText((targetBot.approvalRules?.safeCleanRoots ?? []).join("\n"));
+    setProtectedBranchesText(
+      (
+        targetBot.approvalRules?.protectedBranchPatterns &&
+        targetBot.approvalRules.protectedBranchPatterns.length > 0
+          ? targetBot.approvalRules.protectedBranchPatterns
+          : [...DEFAULT_PROTECTED_BRANCH_PATTERNS]
+      ).join(", "),
+    );
+    setSoftRuleOverrides(normalizeRuleOverridesRecord(targetBot.approvalRules?.ruleOverrides));
     setHomeDir(targetBot.homeDir);
     setEnabledSkillsList(normalizeStringList(targetBot.enabledSkills ?? []));
     setSkillPacksList(normalizeStringList(targetBot.skillPacks ?? []));
@@ -583,12 +657,33 @@ export function BotHubView({
         effort: t.effort ?? null,
       })),
     );
-    const failoverChanged =
+    const baseFailoverSigChanged =
       failoverEnabled !== baseFailoverEnabled ||
       Number(failoverMaxAttempts) !== baseFailoverMax ||
       Number(failoverFailureThreshold) !== baseFailoverThreshold ||
       Number(failoverCooldownSec) !== baseFailoverCooldownSec ||
       curFallbacksSig !== baseFallbacksSig;
+
+    const baseSafeCleanRoots = normalizeStringList(bot.approvalRules?.safeCleanRoots ?? []);
+    const curSafeCleanRoots = parseMultilineOrCsvList(safeCleanRootsText);
+    const baseProtectedBranches = normalizeStringList(
+      bot.approvalRules?.protectedBranchPatterns &&
+        bot.approvalRules.protectedBranchPatterns.length > 0
+        ? bot.approvalRules.protectedBranchPatterns
+        : [...DEFAULT_PROTECTED_BRANCH_PATTERNS],
+    );
+    const curProtectedBranches = parseMultilineOrCsvList(protectedBranchesText);
+    const baseOverridesSig = JSON.stringify(
+      normalizeRuleOverridesRecord(bot.approvalRules?.ruleOverrides),
+    );
+    const curOverridesSig = JSON.stringify(normalizeRuleOverridesRecord(softRuleOverrides));
+    const approvalRulesChanged =
+      !stringListsEqual(curSafeCleanRoots, baseSafeCleanRoots) ||
+      !stringListsEqual(
+        curProtectedBranches.length > 0 ? curProtectedBranches : [...DEFAULT_PROTECTED_BRANCH_PATTERNS],
+        baseProtectedBranches,
+      ) ||
+      curOverridesSig !== baseOverridesSig;
 
     return (
       (name.trim() || baseName) !== baseName ||
@@ -606,7 +701,8 @@ export function BotHubView({
       !stringListsEqual(curToolGroups, baseToolGroups) ||
       curDepth !== baseDepth ||
       budgetChanged ||
-      failoverChanged
+      baseFailoverSigChanged ||
+      approvalRulesChanged
     );
   }, [
     bot,
@@ -619,6 +715,9 @@ export function BotHubView({
     defaultEffort,
     permissionPolicy,
     acpPermissionPolicy,
+    safeCleanRootsText,
+    protectedBranchesText,
+    softRuleOverrides,
     homeDir,
     enabledSkillsList,
     skillPacksList,
@@ -682,7 +781,18 @@ export function BotHubView({
   }, [foldedAllChains]);
   const visibleChains = showArchived ? foldedAllChains : foldedActiveChains;
 
-  const botCrons = useMemo(() => cronJobs.filter((j) => j.botId === bot.id), [cronJobs, bot.id]);
+  const botRecurringCrons = useMemo(
+    () => cronJobs.filter((j) => j.botId === bot.id && j.scheduleMode !== "once"),
+    [cronJobs, bot.id],
+  );
+  const botActiveWakeups = useMemo(
+    () =>
+      cronJobs.filter(
+        (j) => j.botId === bot.id && j.scheduleMode === "once" && j.enabled && !j.firedAt,
+      ),
+    [cronJobs, bot.id],
+  );
+  const botCrons = botCronScope === "once" ? botActiveWakeups : botRecurringCrons;
 
   // Suggested Skill Packs collected from current Bot and sibling Bots
   const knownSkillPacks = useMemo(() => {
@@ -1067,6 +1177,17 @@ export function BotHubView({
         failureThreshold: parsedThreshold,
         cooldownMs: parsedCooldownMs,
       };
+      const parsedSafeCleanRoots = parseMultilineOrCsvList(safeCleanRootsText);
+      const parsedProtectedBranches = parseMultilineOrCsvList(protectedBranchesText);
+      const normalizedOverrides = normalizeRuleOverridesRecord(softRuleOverrides);
+      const nextApprovalRules: ApprovalRulesConfig = {
+        safeCleanRoots: parsedSafeCleanRoots,
+        protectedBranchPatterns:
+          parsedProtectedBranches.length > 0
+            ? parsedProtectedBranches
+            : [...DEFAULT_PROTECTED_BRANCH_PATTERNS],
+        ruleOverrides: normalizedOverrides,
+      };
 
       await hubFetch(hubUrl, `/api/v1/bots/${encodeURIComponent(bot.id)}`, {
         method: "PATCH",
@@ -1080,6 +1201,7 @@ export function BotHubView({
           defaultEffort,
           permissionPolicy,
           acpPermissionPolicy,
+          approvalRules: nextApprovalRules,
           homeDir: homeDir.trim(),
           enabledSkills,
           skillPacks,
@@ -1404,7 +1526,7 @@ export function BotHubView({
                 [
                   { id: "chats", label: `对话 (${foldedActiveChains.length})`, icon: MessageSquare },
                   { id: "knowledge", label: "知识与技能 (SOUL & Skills)", icon: BookOpen },
-                  { id: "cron", label: `定时任务 (${botCrons.length})`, icon: Clock },
+                  { id: "cron", label: `定时任务 (${botRecurringCrons.length})`, icon: Clock },
                   {
                     id: "settings",
                     label: isConfigDirty ? "配置 (未保存)" : "配置 (Model / Node)",
@@ -1653,19 +1775,43 @@ export function BotHubView({
           <div style={{ maxWidth: 840, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 14 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
               <div>
-                <div style={{ fontSize: 14, fontWeight: 650 }}>{bot.name} 的定时任务 ({botCrons.length})</div>
+                <div style={{ fontSize: 14, fontWeight: 650 }}>
+                  {botCronScope === "once"
+                    ? `${bot.name} 的待触发一次性唤醒 (${botActiveWakeups.length})`
+                    : `${bot.name} 的定时任务 (${botRecurringCrons.length})`}
+                </div>
                 <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
                   按 Cron 计划自动向 {bot.name} 发送指令，支持手动试跑与即时启停。
                 </div>
               </div>
-              <button
-                type="button"
-                className="ui-btn ui-btn-primary ui-btn-sm"
-                onClick={openCreateCronModal}
-              >
-                <Plus size={13} />
-                <span>新建定时任务</span>
-              </button>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <div className="nous-segmented" role="group" aria-label="Bot 定时类型筛选">
+                  <button
+                    type="button"
+                    className="nous-segmented-item"
+                    data-active={botCronScope === "recurring"}
+                    onClick={() => setBotCronScope("recurring")}
+                  >
+                    周期定时 ({botRecurringCrons.length})
+                  </button>
+                  <button
+                    type="button"
+                    className="nous-segmented-item"
+                    data-active={botCronScope === "once"}
+                    onClick={() => setBotCronScope("once")}
+                  >
+                    一次性唤醒 ({botActiveWakeups.length})
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-primary ui-btn-sm"
+                  onClick={openCreateCronModal}
+                >
+                  <Plus size={13} />
+                  <span>新建定时任务</span>
+                </button>
+              </div>
             </div>
 
             {botCrons.length === 0 ? (
@@ -2117,6 +2263,175 @@ export function BotHubView({
                     <code className="mono">0</code> 表示无上限（unlimited）。
                   </div>
                 </div>
+              </div>
+
+              {/* Collapsible Fine-Grained Approval Rules (Wave A1) */}
+              <div
+                data-testid="bot-approval-rules-section"
+                style={{
+                  marginTop: 4,
+                  borderTop: "1px solid var(--border-hairline)",
+                  paddingTop: 12,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
+                }}
+              >
+                <button
+                  type="button"
+                  data-testid="toggle-approval-rules-btn"
+                  onClick={() => setApprovalRulesOpen((v) => !v)}
+                  style={{
+                    border: "none",
+                    background: "transparent",
+                    padding: 0,
+                    cursor: "pointer",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    color: "var(--text-primary)",
+                    textAlign: "left",
+                  }}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 650 }}>
+                    {approvalRulesOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                    <span>细粒度审批规则（Approval Rules）</span>
+                  </span>
+                  <span className="ui-badge mono" style={{ fontSize: 11 }}>
+                    {Object.keys(softRuleOverrides).length > 0 || parseMultilineOrCsvList(safeCleanRootsText).length > 0
+                      ? `${Object.keys(softRuleOverrides).length} 项覆盖 · ${parseMultilineOrCsvList(safeCleanRootsText).length} 个清理根目录`
+                      : "沿用默认规则"}
+                  </span>
+                </button>
+
+                {approvalRulesOpen && (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 12,
+                      padding: 12,
+                      borderRadius: "var(--radius-sm)",
+                      border: "1px solid var(--border-hairline)",
+                      background: "var(--bg-subtle)",
+                    }}
+                  >
+                    <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.5 }}>
+                      仅允许为常规审批（Soft L2）规则配置自定义策略。高危必审（Hard L2，如{" "}
+                      <code className="mono">sudo</code>、<code className="mono">git push --force</code>、受保护分支推送、
+                      <code className="mono">git reset --hard</code>、<code className="mono">curl | sh</code>、
+                      <code className="mono">nous_channel_send</code>、<code className="mono">nous_lifecycle_manage</code>）
+                      永远不可降级。
+                    </div>
+
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))",
+                        gap: 12,
+                      }}
+                    >
+                      <div>
+                        <label
+                          htmlFor="bot-safe-clean-roots-input"
+                          style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}
+                        >
+                          安全清理根目录 (safeCleanRoots)
+                        </label>
+                        <textarea
+                          id="bot-safe-clean-roots-input"
+                          className="ui-textarea mono"
+                          rows={3}
+                          placeholder="/workspace/.cache&#10;/data/builds"
+                          value={safeCleanRootsText}
+                          onChange={(e) => setSafeCleanRootsText(e.target.value)}
+                          style={{ fontSize: 12 }}
+                        />
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 3 }}>
+                          每行或逗号分隔一个绝对路径；仅放行其严格子目录的递归删除，绝不允许删除根目录本身或{" "}
+                          <code className="mono">..</code>/通配符/符号链接逃逸。
+                        </div>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="bot-protected-branches-input"
+                          style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}
+                        >
+                          受保护分支模式 (protectedBranchPatterns)
+                        </label>
+                        <textarea
+                          id="bot-protected-branches-input"
+                          className="ui-textarea mono"
+                          rows={3}
+                          placeholder="main, master, dev, develop, release/*, online*"
+                          value={protectedBranchesText}
+                          onChange={(e) => setProtectedBranchesText(e.target.value)}
+                          style={{ fontSize: 12 }}
+                        />
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 3 }}>
+                          推送到匹配分支将触发高危必审 <code className="mono">git_push_dangerous</code>（Hard L2）。
+                        </div>
+                      </div>
+                    </div>
+
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                      <div style={{ fontSize: 12, fontWeight: 600 }}>常规审批规则覆盖 (Soft L2 ruleOverrides)</div>
+                      {CONFIGURABLE_SOFT_L2_RULES.map((rule) => {
+                        const currentVal = softRuleOverrides[rule.id] ?? "";
+                        return (
+                          <div
+                            key={rule.id}
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                              flexWrap: "wrap",
+                              padding: "8px 10px",
+                              borderRadius: "var(--radius-sm)",
+                              border: "1px solid var(--border-hairline)",
+                              background: "var(--bg-surface)",
+                            }}
+                          >
+                            <div style={{ flex: "1 1 220px", minWidth: 0 }}>
+                              <div style={{ fontSize: 12, fontWeight: 600 }}>{rule.label}</div>
+                              <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                                {rule.description}
+                              </div>
+                            </div>
+                            <select
+                              data-testid={`rule-override-select-${rule.id}`}
+                              className="ui-select"
+                              style={{ width: 175, fontSize: 12 }}
+                              value={currentVal}
+                              onChange={(e) => {
+                                const next = e.target.value as "" | ApprovalRuleOverrideMode;
+                                setSoftRuleOverrides((prev) => {
+                                  const copy = { ...prev };
+                                  if (!next) {
+                                    delete copy[rule.id];
+                                  } else {
+                                    copy[rule.id] = next;
+                                  }
+                                  return copy;
+                                });
+                              }}
+                            >
+                              <option value="">沿用默认</option>
+                              <option value="allow_l1">免审放行 L1</option>
+                              <option value="ask_tree">按任务树审批</option>
+                              <option value="ask_session">按会话审批</option>
+                              <option value="ask_once">每次审批</option>
+                              <option value="hard_l2">升级为高危必审</option>
+                            </select>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             </section>
 

@@ -6,8 +6,11 @@ import { applyMigrationV15 } from "./migrations/v15-session-fork.js";
 import { applyMigrationV16 } from "./migrations/v16-agentops-anomalies.js";
 import { applyMigrationV17 } from "./migrations/v17-terminal-attention.js";
 import { applyMigrationV18 } from "./migrations/v18-hooks-and-relay.js";
+import { applyMigrationV19 } from "./migrations/v19-approval-grants.js";
+import { applyMigrationV20 } from "./migrations/v20-session-worktrees.js";
+import { applyMigrationV21 } from "./migrations/v21-external-delegations.js";
 
-export const SCHEMA_VERSION = 18;
+export const SCHEMA_VERSION = 21;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -834,6 +837,12 @@ export class CoreDatabase {
     applyMigrationV17(this.db);
     // Idempotent v18 migration: hub_hook_runs + relay_peers
     applyMigrationV18(this.db);
+    // Idempotent v19 migration: approval_grants for scoped Soft L2 session/tree/bot grants
+    applyMigrationV19(this.db);
+    // Idempotent v20 migration: session_worktrees for dynamic multi-repo diff/worktree binding
+    applyMigrationV20(this.db);
+    // Idempotent v21 migration: external_delegations for cross-profile / cross-hub federation tracking
+    applyMigrationV21(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

@@ -4,6 +4,7 @@ import {
   SessionStatusSchema,
   ToolCategorySchema,
 } from "./common.js";
+import { ExternalDelegationRecordSchema } from "./federation.js";
 
 /**
  * Four-quadrant token accounting plus billing-equivalent weighted cost units:
@@ -160,6 +161,7 @@ export const TaskTraceResponseSchema = z.object({
   bots: z.array(TaskTraceBotSchema),
   edges: z.array(TaskTraceEdgeSchema),
   anomalies: z.array(TaskTraceAnomalySchema),
+  externalDelegations: z.array(ExternalDelegationRecordSchema).default([]),
 });
 export type TaskTraceResponse = z.infer<typeof TaskTraceResponseSchema>;
 

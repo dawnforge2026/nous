@@ -1,0 +1,1183 @@
+import { useEffect, useMemo, useState } from "react";
+import { toast } from "sonner";
+import {
+  ArrowUpRight,
+  Bot,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Globe,
+  HelpCircle,
+  ShieldAlert,
+  Sparkles,
+  XCircle,
+} from "lucide-react";
+import {
+  answerDecision,
+  cancelBrowserTakeover,
+  dismissDecision,
+  formatDraftReviewFeedback,
+  formatNodeDisplay,
+  formatRelativeTime,
+  HubApiError,
+  hubFetch,
+  type ApprovalDecision,
+  type BotSummary,
+  type BrowserTakeoverRecord,
+  type DecisionRequestRecord,
+  type DraftReviewResponse,
+  type NodeSummary,
+  type PendingApprovalRecord,
+  type SessionSummary,
+  type SkillDraftRecord,
+} from "../../lib/api.js";
+import type { BrowserTakeoverRouteParams } from "../../lib/browser-takeover-ux.js";
+import type { TurnApprovalItem, TurnTakeoverItem } from "../../lib/chat-stream.js";
+import { DecisionCard } from "../DecisionCard.js";
+import { MarkdownRenderer } from "../MarkdownRenderer.js";
+import { BrowserTakeoverCard } from "./BrowserTakeoverCard.js";
+import { StructuredApprovalCard } from "./StructuredApprovalCard.js";
+
+export interface DockItemProvenance {
+  isChildSession: boolean;
+  sessionId: string;
+  botId?: string;
+  botName: string;
+  sessionTitle?: string | null;
+}
+
+export type SessionDockItem =
+  | {
+      key: string;
+      kind: "approval";
+      label: string;
+      createdAt: number;
+      provenance: DockItemProvenance;
+      approval: PendingApprovalRecord;
+    }
+  | {
+      key: string;
+      kind: "takeover";
+      label: string;
+      createdAt: number;
+      provenance: DockItemProvenance;
+      takeover: BrowserTakeoverRecord;
+    }
+  | {
+      key: string;
+      kind: "decision";
+      label: string;
+      createdAt: number;
+      provenance: DockItemProvenance;
+      decision: DecisionRequestRecord;
+    }
+  | {
+      key: string;
+      kind: "draft";
+      label: string;
+      createdAt: number;
+      provenance: DockItemProvenance;
+      draft: SkillDraftRecord;
+    };
+
+const KIND_PRIORITY: Record<SessionDockItem["kind"], number> = {
+  approval: 0,
+  takeover: 1,
+  decision: 2,
+  draft: 3,
+};
+
+export interface CollectSessionDockItemsParams {
+  session: SessionSummary;
+  activeStreamSessionId?: string;
+  rolloverSegments?: readonly Pick<SessionSummary, "id">[];
+  rolloverChainIds?: readonly string[];
+  childSessions?: readonly SessionSummary[];
+  allSessions?: readonly SessionSummary[];
+  bots?: readonly BotSummary[];
+  pendingApprovals?: readonly PendingApprovalRecord[];
+  pendingDecisions?: readonly DecisionRequestRecord[];
+  pendingTakeovers?: readonly BrowserTakeoverRecord[];
+  pendingDrafts?: readonly SkillDraftRecord[];
+}
+
+/**
+ * Pure selector collecting all pending approvals, decisions, browser takeovers, and
+ * knowledge evolution drafts belonging to the current session, its rollover chain,
+ * or any of its delegated child/descendant sessions (excluding independent forks).
+ */
+export function collectSessionDockItems(
+  params: CollectSessionDockItemsParams,
+): SessionDockItem[] {
+  const {
+    session,
+    activeStreamSessionId,
+    rolloverSegments = [],
+    rolloverChainIds = [],
+    childSessions = [],
+    allSessions = [],
+    bots = [],
+    pendingApprovals = [],
+    pendingDecisions = [],
+    pendingTakeovers = [],
+    pendingDrafts = [],
+  } = params;
+
+  const botById = new Map<string, BotSummary>(bots.map((b) => [b.id, b]));
+  const currentChainIdSet = new Set<string>([session.id]);
+  if (activeStreamSessionId) currentChainIdSet.add(activeStreamSessionId);
+  for (const seg of rolloverSegments) {
+    if (seg.id) currentChainIdSet.add(seg.id);
+  }
+  for (const id of rolloverChainIds) {
+    if (id) currentChainIdSet.add(id);
+  }
+  if (session.rolledOverTo?.trim()) {
+    currentChainIdSet.add(session.rolledOverTo.trim());
+  }
+
+  const sessionById = new Map<string, SessionSummary>();
+  sessionById.set(session.id, session);
+  for (const s of childSessions) {
+    if (!sessionById.has(s.id)) sessionById.set(s.id, s);
+  }
+  for (const s of allSessions) {
+    if (!sessionById.has(s.id)) sessionById.set(s.id, s);
+  }
+
+  // Discover all delegated child / descendant sessions (including rolled-over child segments),
+  // strictly excluding independent forked branches (`edgeKind === "fork"`).
+  const delegatedChildIdSet = new Set<string>();
+  const activeLaneId = session.logicalLaneId?.trim() || null;
+
+  for (const cs of childSessions) {
+    if (currentChainIdSet.has(cs.id)) continue;
+    if (cs.edgeKind === "fork" || cs.edgeKind === "rollover") continue;
+    if (activeLaneId && cs.logicalLaneId?.trim() === activeLaneId) continue;
+    delegatedChildIdSet.add(cs.id);
+  }
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const s of sessionById.values()) {
+      if (currentChainIdSet.has(s.id) || delegatedChildIdSet.has(s.id)) continue;
+      if (s.edgeKind === "fork") continue;
+      if (activeLaneId && s.logicalLaneId?.trim() === activeLaneId) continue;
+
+      const parentId = s.parentSessionId?.trim();
+      const rootId = s.rootSessionId?.trim();
+      const isDirectChildOfChain =
+        Boolean(parentId && currentChainIdSet.has(parentId)) && s.edgeKind !== "rollover";
+      const isDescendantOfChild = Boolean(parentId && delegatedChildIdSet.has(parentId));
+      const isRootedInChain =
+        Boolean(rootId && currentChainIdSet.has(rootId)) && s.edgeKind !== "rollover";
+
+      if (isDirectChildOfChain || isDescendantOfChild || isRootedInChain) {
+        delegatedChildIdSet.add(s.id);
+        changed = true;
+      }
+    }
+  }
+
+  const resolveProvenance = (
+    targetSessionId: string | undefined | null,
+    fallbackBotId?: string | null,
+    fallbackBotName?: string | null,
+    fallbackSessionTitle?: string | null,
+  ): DockItemProvenance | null => {
+    const sid = targetSessionId?.trim();
+    if (!sid) return null;
+    const isDirect = currentChainIdSet.has(sid);
+    const isChild = !isDirect && delegatedChildIdSet.has(sid);
+    if (!isDirect && !isChild) return null;
+
+    const targetSess = sessionById.get(sid);
+    const botId = targetSess?.botId ?? fallbackBotId?.trim() ?? undefined;
+    const botName =
+      fallbackBotName?.trim() ||
+      (botId ? botById.get(botId)?.name : undefined) ||
+      botId ||
+      "Bot";
+    const sessionTitle =
+      fallbackSessionTitle ?? targetSess?.title ?? targetSess?.firstUserPreview ?? null;
+    return {
+      isChildSession: isChild,
+      sessionId: sid,
+      ...(botId ? { botId } : {}),
+      botName,
+      sessionTitle,
+    };
+  };
+
+  const items: SessionDockItem[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const appr of pendingApprovals) {
+    const key = `approval:${appr.approvalId}`;
+    if (seenKeys.has(key)) continue;
+    const prov = resolveProvenance(appr.sessionId, appr.botId, undefined, appr.sessionTitle);
+    if (!prov) continue;
+    seenKeys.add(key);
+    items.push({
+      key,
+      kind: "approval",
+      label: appr.toolName || "L2 审批",
+      createdAt: appr.createdAt,
+      provenance: prov,
+      approval: appr,
+    });
+  }
+
+  for (const tk of pendingTakeovers) {
+    if (tk.status && tk.status !== "waiting_human" && tk.status !== "in_progress") continue;
+    const key = `takeover:${tk.id}`;
+    if (seenKeys.has(key)) continue;
+    const prov = resolveProvenance(tk.sessionId, tk.botId, tk.botName, tk.sessionTitle);
+    if (!prov) continue;
+    seenKeys.add(key);
+    items.push({
+      key,
+      kind: "takeover",
+      label: tk.profileId || "浏览器接管",
+      createdAt: tk.createdAt,
+      provenance: prov,
+      takeover: tk,
+    });
+  }
+
+  for (const dec of pendingDecisions) {
+    if (dec.status && dec.status !== "pending") continue;
+    const key = `decision:${dec.id}`;
+    if (seenKeys.has(key)) continue;
+    const prov = resolveProvenance(dec.sessionId, dec.botId, dec.botName, dec.sessionTitle);
+    if (!prov) continue;
+    seenKeys.add(key);
+    items.push({
+      key,
+      kind: "decision",
+      label: dec.title || "待你决策",
+      createdAt: dec.createdAt,
+      provenance: prov,
+      decision: dec,
+    });
+  }
+
+  for (const draft of pendingDrafts) {
+    if (draft.status && draft.status !== "proposed") continue;
+    const key = `draft:${draft.id}`;
+    if (seenKeys.has(key)) continue;
+    const draftSessionId =
+      draft.sourceSession?.trim() || (draft as { sessionId?: string }).sessionId?.trim();
+    const prov = resolveProvenance(
+      draftSessionId,
+      draft.sourceBotId,
+      draft.sourceBotName || draft.sourceBotSlug,
+      null,
+    );
+    if (!prov) continue;
+    seenKeys.add(key);
+    items.push({
+      key,
+      kind: "draft",
+      label: draft.title || "知识提案",
+      createdAt: draft.createdAt,
+      provenance: prov,
+      draft,
+    });
+  }
+
+  items.sort(
+    (a, b) =>
+      KIND_PRIORITY[a.kind] - KIND_PRIORITY[b.kind] ||
+      Number(a.provenance.isChildSession) - Number(b.provenance.isChildSession) ||
+      a.createdAt - b.createdAt,
+  );
+
+  return items;
+}
+
+function toTurnApprovalItem(appr: PendingApprovalRecord): TurnApprovalItem {
+  return {
+    approvalId: appr.approvalId,
+    toolName: appr.toolName,
+    summary: appr.summary,
+    ...(appr.commandPreview ? { commandPreview: appr.commandPreview } : {}),
+    ...(appr.matchedRule ? { matchedRule: appr.matchedRule } : {}),
+    ...(appr.matchedSnippet ? { matchedSnippet: appr.matchedSnippet } : {}),
+    ...(appr.denyAllowSession !== undefined ? { denyAllowSession: appr.denyAllowSession } : {}),
+    ...(appr.riskTier ? { riskTier: appr.riskTier } : {}),
+    ...(appr.grantScopeHint ? { grantScopeHint: appr.grantScopeHint } : {}),
+    level: appr.level || "L2",
+    createdAt: appr.createdAt,
+  };
+}
+
+function toTurnTakeoverItem(tk: BrowserTakeoverRecord): TurnTakeoverItem {
+  return {
+    takeoverId: tk.id,
+    nodeId: tk.nodeId,
+    profileId: tk.profileId,
+    ...(tk.leaseId ? { leaseId: tk.leaseId } : {}),
+    ...(tk.tabLabel ? { tabLabel: tk.tabLabel } : {}),
+    origin: tk.origin,
+    status: tk.status,
+    reason: tk.reason,
+    ...(tk.hintUrl ? { hintUrl: tk.hintUrl } : {}),
+    ...(tk.checkUrl ? { checkUrl: tk.checkUrl } : {}),
+    ...(tk.loginUrlPattern ? { loginUrlPattern: tk.loginUrlPattern } : {}),
+    ...(tk.screenshotArtifactId ? { screenshotArtifactId: tk.screenshotArtifactId } : {}),
+    ...(tk.screenshotUrl ? { screenshotUrl: tk.screenshotUrl } : {}),
+    createdAt: tk.createdAt,
+  };
+}
+
+export interface DockResolveApprovalArgs {
+  hubUrl: string;
+  approvalId: string;
+  sessionId: string;
+  decision: ApprovalDecision;
+  onResolveApproval?: (
+    approvalId: string,
+    sessionId: string,
+    decision: ApprovalDecision,
+  ) => void | Promise<void>;
+  onRefresh?: () => void;
+}
+
+export async function dispatchDockResolveApproval({
+  hubUrl,
+  approvalId,
+  sessionId,
+  decision,
+  onResolveApproval,
+  onRefresh,
+}: DockResolveApprovalArgs): Promise<void> {
+  if (onResolveApproval) {
+    await onResolveApproval(approvalId, sessionId, decision);
+    return;
+  }
+  try {
+    await hubFetch(hubUrl, `/api/v1/approvals/${encodeURIComponent(approvalId)}/resolve`, {
+      method: "POST",
+      body: JSON.stringify({
+        sessionId,
+        decision,
+        resolvedBy: "owner-cockpit-dock",
+      }),
+    });
+    toast.success(
+      decision === "reject"
+        ? "已拒绝该 L2 操作"
+        : decision === "allow_tree"
+          ? "已批准（本任务树生效）"
+          : decision === "allow_session"
+            ? "已批准（本会话生效）"
+            : "已批准（仅本次）",
+    );
+    onRefresh?.();
+  } catch (err) {
+    const isSessionMissing =
+      (err instanceof HubApiError && (err.status === 404 || err.code === "SESSION_NOT_FOUND")) ||
+      (err instanceof Error && /SESSION_NOT_FOUND|Unknown session|\b404\b/i.test(err.message));
+    if (isSessionMissing) {
+      toast.info("该会话已删除，已自动刷新待处理列表");
+      onRefresh?.();
+    } else {
+      toast.error(err instanceof Error ? err.message : "审批处理失败");
+    }
+  }
+}
+
+export async function dispatchDockAnswerDecision(args: {
+  hubUrl: string;
+  decisionId: string;
+  payload: { selectedOptionIds?: string[]; customText?: string };
+  onAnswerDecision?: (
+    decisionId: string,
+    payload: { selectedOptionIds?: string[]; customText?: string },
+  ) => void | Promise<void>;
+  onRefresh?: () => void;
+}): Promise<void> {
+  if (args.onAnswerDecision) {
+    await args.onAnswerDecision(args.decisionId, args.payload);
+    return;
+  }
+  try {
+    const res = await answerDecision(args.hubUrl, args.decisionId, {
+      ...args.payload,
+      answeredBy: "owner-cockpit-dock",
+    });
+    toast.success(res.resumed ? "已提交决策，Bot 正在恢复执行" : "已提交决策");
+    args.onRefresh?.();
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : "提交决策失败");
+  }
+}
+
+export async function dispatchDockDismissDecision(args: {
+  hubUrl: string;
+  decisionId: string;
+  onDismissDecision?: (decisionId: string) => void | Promise<void>;
+  onRefresh?: () => void;
+}): Promise<void> {
+  if (args.onDismissDecision) {
+    await args.onDismissDecision(args.decisionId);
+    return;
+  }
+  try {
+    await dismissDecision(args.hubUrl, args.decisionId, { dismissedBy: "owner-cockpit-dock" });
+    toast.info("已忽略此决策卡片");
+    args.onRefresh?.();
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : "忽略决策失败");
+  }
+}
+
+export async function dispatchDockCancelTakeover(args: {
+  hubUrl: string;
+  takeoverId: string;
+  onCancelTakeover?: (takeoverId: string) => void | Promise<void>;
+  onRefresh?: () => void;
+}): Promise<void> {
+  if (args.onCancelTakeover) {
+    await args.onCancelTakeover(args.takeoverId);
+    return;
+  }
+  try {
+    await cancelBrowserTakeover(args.hubUrl, args.takeoverId, {
+      reason: "cockpit_dock_cancelled",
+    });
+    toast.info("已取消浏览器人工接管请求");
+    args.onRefresh?.();
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : "取消接管失败");
+  }
+}
+
+export async function dispatchDockReviewDraft(args: {
+  hubUrl: string;
+  draftId: string;
+  approve: boolean;
+  scope?: "bot" | "global";
+  onReviewDraft?: (
+    draftId: string,
+    approve: boolean,
+    scope?: "bot" | "global",
+  ) => void | Promise<void>;
+  onRefresh?: () => void;
+}): Promise<void> {
+  if (args.onReviewDraft) {
+    await args.onReviewDraft(args.draftId, args.approve, args.scope);
+    return;
+  }
+  try {
+    const res = await hubFetch<DraftReviewResponse>(
+      args.hubUrl,
+      `/api/v1/drafts/${encodeURIComponent(args.draftId)}/review`,
+      {
+        method: "POST",
+        body: JSON.stringify({ approve: args.approve, ...(args.scope ? { scope: args.scope } : {}) }),
+      },
+    );
+    const feedback = formatDraftReviewFeedback({
+      approve: args.approve,
+      requestedScope: args.scope,
+      res,
+    });
+    if (feedback.variant === "warning") {
+      toast.warning(feedback.message);
+    } else {
+      toast.success(feedback.message);
+    }
+    args.onRefresh?.();
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : "审核知识提案失败");
+  }
+}
+
+export interface SessionActionDockProps {
+  hubUrl: string;
+  theme?: "light" | "dark";
+  session: SessionSummary;
+  activeStreamSessionId?: string;
+  rolloverSegments?: readonly Pick<SessionSummary, "id">[];
+  rolloverChainIds?: readonly string[];
+  childSessions?: readonly SessionSummary[];
+  allSessions?: readonly SessionSummary[];
+  bots?: readonly BotSummary[];
+  nodes?: readonly NodeSummary[];
+  pendingApprovals?: readonly PendingApprovalRecord[];
+  pendingDecisions?: readonly DecisionRequestRecord[];
+  pendingTakeovers?: readonly BrowserTakeoverRecord[];
+  pendingDrafts?: readonly SkillDraftRecord[];
+  defaultCollapsed?: boolean;
+  initialActiveKey?: string | null;
+  onInspectChildSession?: (childSessionId: string, focusBotId?: string) => void;
+  onOpenSession?: (sessionId: string) => void;
+  onOpenBrowserTakeover?: (params: BrowserTakeoverRouteParams) => void;
+  onResolveApproval?: (
+    approvalId: string,
+    sessionId: string,
+    decision: ApprovalDecision,
+  ) => void | Promise<void>;
+  onAnswerDecision?: (
+    decisionId: string,
+    payload: { selectedOptionIds?: string[]; customText?: string },
+  ) => void | Promise<void>;
+  onDismissDecision?: (decisionId: string) => void | Promise<void>;
+  onCancelTakeover?: (takeoverId: string) => void | Promise<void>;
+  onReviewDraft?: (
+    draftId: string,
+    approve: boolean,
+    scope?: "bot" | "global",
+  ) => void | Promise<void>;
+  onRefresh?: () => void;
+}
+
+/**
+ * Sticky collapsible Action Dock pinned directly above the bottom composer inside ConversationStage.
+ * Surfaces pending Decisions, 4-tier L2 Approvals, Browser Takeovers, and Knowledge Drafts for the
+ * current session, its rollover chain, and delegated child sessions so the owner can resolve them in place.
+ */
+export function SessionActionDock({
+  hubUrl,
+  theme = "light",
+  session,
+  activeStreamSessionId,
+  rolloverSegments,
+  rolloverChainIds,
+  childSessions = [],
+  allSessions = [],
+  bots = [],
+  nodes = [],
+  pendingApprovals = [],
+  pendingDecisions = [],
+  pendingTakeovers = [],
+  pendingDrafts = [],
+  defaultCollapsed = false,
+  initialActiveKey = null,
+  onInspectChildSession,
+  onOpenSession,
+  onOpenBrowserTakeover,
+  onResolveApproval,
+  onAnswerDecision,
+  onDismissDecision,
+  onCancelTakeover,
+  onReviewDraft,
+  onRefresh,
+}: SessionActionDockProps) {
+  const [collapsed, setCollapsed] = useState(defaultCollapsed);
+  const [activeKey, setActiveKey] = useState<string | null>(initialActiveKey);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+
+  const items = useMemo(
+    () =>
+      collectSessionDockItems({
+        session,
+        activeStreamSessionId,
+        rolloverSegments,
+        rolloverChainIds,
+        childSessions,
+        allSessions,
+        bots,
+        pendingApprovals,
+        pendingDecisions,
+        pendingTakeovers,
+        pendingDrafts,
+      }),
+    [
+      session,
+      activeStreamSessionId,
+      rolloverSegments,
+      rolloverChainIds,
+      childSessions,
+      allSessions,
+      bots,
+      pendingApprovals,
+      pendingDecisions,
+      pendingTakeovers,
+      pendingDrafts,
+    ],
+  );
+
+  const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+
+  useEffect(() => {
+    if (items.length === 0) {
+      setActiveKey(null);
+      return;
+    }
+    if (!activeKey || !items.some((item) => item.key === activeKey)) {
+      setActiveKey(items[0]!.key);
+    }
+  }, [items, activeKey]);
+
+  if (items.length === 0) return null;
+
+  const activeItem = items.find((item) => item.key === activeKey) ?? items[0]!;
+  const childItemCount = items.filter((item) => item.provenance.isChildSession).length;
+
+  const countByKind = {
+    approval: items.filter((i) => i.kind === "approval").length,
+    takeover: items.filter((i) => i.kind === "takeover").length,
+    decision: items.filter((i) => i.kind === "decision").length,
+    draft: items.filter((i) => i.kind === "draft").length,
+  };
+  const summaryParts: string[] = [];
+  if (countByKind.decision > 0) summaryParts.push(`${countByKind.decision} 决策`);
+  if (countByKind.approval > 0) summaryParts.push(`${countByKind.approval} 审批`);
+  if (countByKind.takeover > 0) summaryParts.push(`${countByKind.takeover} 接管`);
+  if (countByKind.draft > 0) summaryParts.push(`${countByKind.draft} 提案`);
+  const summaryText = summaryParts.join(" · ");
+
+  const hasUrgentWarn = countByKind.approval > 0 || countByKind.takeover > 0;
+  const accentColor = hasUrgentWarn ? "var(--status-warn)" : "var(--accent-primary)";
+  const headerTint = hasUrgentWarn
+    ? "color-mix(in srgb, var(--status-warn-bg) 75%, var(--bg-subtle))"
+    : "color-mix(in srgb, var(--accent-soft) 72%, var(--bg-subtle))";
+
+  async function handleResolveApproval(
+    itemKey: string,
+    approvalId: string,
+    targetSessionId: string,
+    decision: ApprovalDecision,
+  ) {
+    setBusyKey(itemKey);
+    try {
+      await dispatchDockResolveApproval({
+        hubUrl,
+        approvalId,
+        sessionId: targetSessionId,
+        decision,
+        onResolveApproval,
+        onRefresh,
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleAnswerDecision(
+    itemKey: string,
+    decisionId: string,
+    payload: { selectedOptionIds?: string[]; customText?: string },
+  ) {
+    setBusyKey(itemKey);
+    try {
+      await dispatchDockAnswerDecision({
+        hubUrl,
+        decisionId,
+        payload,
+        onAnswerDecision,
+        onRefresh,
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleDismissDecision(itemKey: string, decisionId: string) {
+    setBusyKey(itemKey);
+    try {
+      await dispatchDockDismissDecision({
+        hubUrl,
+        decisionId,
+        onDismissDecision,
+        onRefresh,
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleCancelTakeover(itemKey: string, takeoverId: string) {
+    setBusyKey(itemKey);
+    try {
+      await dispatchDockCancelTakeover({
+        hubUrl,
+        takeoverId,
+        onCancelTakeover,
+        onRefresh,
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleReviewDraft(
+    itemKey: string,
+    draftId: string,
+    approve: boolean,
+    scope?: "bot" | "global",
+  ) {
+    setBusyKey(itemKey);
+    try {
+      await dispatchDockReviewDraft({
+        hubUrl,
+        draftId,
+        approve,
+        scope,
+        onReviewDraft,
+        onRefresh,
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  const renderItemKindIcon = (kind: SessionDockItem["kind"], size = 12) => {
+    if (kind === "approval") return <ShieldAlert size={size} style={{ flexShrink: 0 }} />;
+    if (kind === "takeover") return <Globe size={size} style={{ flexShrink: 0 }} />;
+    if (kind === "decision") return <HelpCircle size={size} style={{ flexShrink: 0 }} />;
+    return <Sparkles size={size} style={{ flexShrink: 0 }} />;
+  };
+
+  return (
+    <section
+      data-testid="session-action-dock"
+      data-item-count={items.length}
+      data-collapsed={collapsed ? "true" : "false"}
+      aria-label="会话待你处理操作坞"
+      style={{
+        flexShrink: 0,
+        borderTop: `1px solid ${accentColor}`,
+        borderBottom: "1px solid var(--border-hairline)",
+        background: "var(--bg-surface)",
+        boxShadow: "0 -2px 10px rgba(15, 23, 42, 0.04)",
+      }}
+    >
+      {/* Compact Header Bar */}
+      <div
+        style={{
+          background: headerTint,
+          padding: "5px 14px",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 10,
+          minHeight: 34,
+        }}
+      >
+        <div
+          style={{
+            maxWidth: 780,
+            width: "100%",
+            margin: "0 auto",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            minWidth: 0,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flexWrap: "wrap" }}>
+            <span
+              className={`ui-badge ${hasUrgentWarn ? "ui-badge-warn" : "ui-badge-accent"}`}
+              data-testid="action-dock-count-badge"
+              style={{ fontWeight: 650 }}
+            >
+              {hasUrgentWarn ? <ShieldAlert size={11} /> : <HelpCircle size={11} />}
+              <span>待你处理 ({items.length})</span>
+            </span>
+            {summaryText && (
+              <span
+                data-testid="action-dock-summary"
+                style={{ fontSize: 11.5, color: "var(--text-secondary)", fontWeight: 500 }}
+              >
+                {summaryText}
+              </span>
+            )}
+            {childItemCount > 0 && (
+              <span
+                className="ui-badge ui-badge-delegation"
+                data-testid="action-dock-child-summary-badge"
+                style={{ fontSize: 10.5 }}
+              >
+                含 {childItemCount} 项子会话待处理
+              </span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            data-testid="action-dock-toggle-btn"
+            className="ui-btn ui-btn-ghost ui-btn-xs"
+            aria-expanded={!collapsed}
+            onClick={() => setCollapsed((v) => !v)}
+            style={{ height: 22, padding: "0 7px", fontSize: 11.5, flexShrink: 0 }}
+          >
+            <span>{collapsed ? "展开处理" : "收起"}</span>
+            {collapsed ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+          </button>
+        </div>
+      </div>
+
+      {/* Expandable Dock Content */}
+      {!collapsed && (
+        <div
+          style={{
+            maxWidth: 780,
+            margin: "0 auto",
+            padding: "8px 14px 10px",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+          }}
+        >
+          {/* Stacked Pill Switcher when multiple pending items exist */}
+          {items.length > 1 && (
+            <div
+              data-testid="action-dock-switcher"
+              role="tablist"
+              aria-label="切换待处理事项"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                overflowX: "auto",
+                paddingBottom: 2,
+              }}
+            >
+              {items.map((item, idx) => {
+                const isSelected = item.key === activeItem.key;
+                const isWarnKind = item.kind === "approval" || item.kind === "takeover";
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelected}
+                    data-testid="action-dock-pill"
+                    data-dock-item-key={item.key}
+                    data-active={isSelected ? "true" : "false"}
+                    onClick={() => setActiveKey(item.key)}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 5,
+                      padding: "4px 9px",
+                      borderRadius: 999,
+                      border: `1px solid ${
+                        isSelected
+                          ? isWarnKind
+                            ? "var(--status-warn)"
+                            : "var(--accent-primary)"
+                          : "var(--border-hairline)"
+                      }`,
+                      background: isSelected
+                        ? isWarnKind
+                          ? "var(--status-warn-bg)"
+                          : "var(--accent-soft)"
+                        : "var(--bg-subtle)",
+                      color: isSelected
+                        ? isWarnKind
+                          ? "var(--status-warn)"
+                          : "var(--accent-primary)"
+                        : "var(--text-secondary)",
+                      fontSize: 11.5,
+                      fontWeight: isSelected ? 650 : 500,
+                      cursor: "pointer",
+                      whiteSpace: "nowrap",
+                      flexShrink: 0,
+                      maxWidth: 240,
+                    }}
+                    title={
+                      item.provenance.isChildSession
+                        ? `来自委派子会话 · ${item.provenance.botName} · ${item.label}`
+                        : item.label
+                    }
+                  >
+                    <span className="mono" style={{ opacity: 0.72, fontSize: 10.5 }}>
+                      {idx + 1}
+                    </span>
+                    {renderItemKindIcon(item.kind, 11)}
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {item.label}
+                    </span>
+                    {item.provenance.isChildSession && (
+                      <span
+                        className="ui-badge ui-badge-delegation"
+                        style={{ padding: "0 4px", fontSize: 9.5, lineHeight: "14px" }}
+                      >
+                        {item.provenance.botName}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Active Card Viewport (bounded so it never overwhelms conversation viewport) */}
+          <div
+            data-testid="action-dock-active-panel"
+            style={{
+              maxHeight: "42vh",
+              overflowY: "auto",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+          >
+            {/* Child-Session Provenance Banner */}
+            {activeItem.provenance.isChildSession && (
+              <div
+                data-testid="action-dock-child-banner"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  flexWrap: "wrap",
+                  padding: "6px 10px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "color-mix(in srgb, #8b5cf6 10%, var(--bg-subtle))",
+                  border: "1px solid color-mix(in srgb, #8b5cf6 28%, var(--border-hairline))",
+                  fontSize: 12,
+                }}
+              >
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    minWidth: 0,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span className="ui-badge ui-badge-delegation" style={{ fontWeight: 600 }}>
+                    <Bot size={11} />
+                    <span>来自委派子会话 · {activeItem.provenance.botName}</span>
+                  </span>
+                  {activeItem.provenance.sessionTitle && (
+                    <span
+                      style={{
+                        color: "var(--text-secondary)",
+                        fontSize: 11.5,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        maxWidth: 260,
+                      }}
+                    >
+                      {activeItem.provenance.sessionTitle}
+                    </span>
+                  )}
+                  <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    可在此直接处理，无需切走当前会话
+                  </span>
+                </span>
+
+                {(onInspectChildSession || onOpenSession) && (
+                  <button
+                    type="button"
+                    data-testid="action-dock-inspect-child-btn"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    style={{ height: 22, padding: "0 7px", fontSize: 11 }}
+                    onClick={() => {
+                      if (onInspectChildSession) {
+                        onInspectChildSession(
+                          activeItem.provenance.sessionId,
+                          activeItem.provenance.botId,
+                        );
+                      } else if (onOpenSession) {
+                        onOpenSession(activeItem.provenance.sessionId);
+                      }
+                    }}
+                  >
+                    <span>查看子会话</span>
+                    <ArrowUpRight size={11} />
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Render Active Card */}
+            {activeItem.kind === "decision" && (
+              <DecisionCard
+                key={activeItem.key}
+                theme={theme}
+                busy={busyKey === activeItem.key}
+                decision={{
+                  id: activeItem.decision.id,
+                  sessionId: activeItem.decision.sessionId,
+                  botLabel: activeItem.provenance.isChildSession
+                    ? activeItem.provenance.botName
+                    : undefined,
+                  title: activeItem.decision.title,
+                  contextMd: activeItem.decision.contextMd,
+                  question: activeItem.decision.question,
+                  options: activeItem.decision.options,
+                  multiSelect: activeItem.decision.multiSelect,
+                  allowCustomText: activeItem.decision.allowCustomText,
+                  status: activeItem.decision.status,
+                  selectedOptionIds: activeItem.decision.selectedOptionIds,
+                  customText: activeItem.decision.customText,
+                  answeredBy: activeItem.decision.answeredBy,
+                  createdAt: activeItem.decision.createdAt,
+                  answeredAt: activeItem.decision.answeredAt,
+                }}
+                onAnswer={(id, payload) => void handleAnswerDecision(activeItem.key, id, payload)}
+                onDismiss={(id) => void handleDismissDecision(activeItem.key, id)}
+              />
+            )}
+
+            {activeItem.kind === "approval" && (
+              <StructuredApprovalCard
+                key={activeItem.key}
+                approval={toTurnApprovalItem(activeItem.approval)}
+                isCancelled={false}
+                onResolve={(id, decision) =>
+                  void handleResolveApproval(
+                    activeItem.key,
+                    id,
+                    activeItem.approval.sessionId,
+                    decision,
+                  )
+                }
+              />
+            )}
+
+            {activeItem.kind === "takeover" && (
+              <BrowserTakeoverCard
+                key={activeItem.key}
+                hubUrl={hubUrl}
+                takeover={toTurnTakeoverItem(activeItem.takeover)}
+                nodeLabel={(() => {
+                  const targetNode = nodeById.get(activeItem.takeover.nodeId);
+                  return (
+                    activeItem.takeover.nodeName ||
+                    (targetNode ? formatNodeDisplay(targetNode) : activeItem.takeover.nodeId)
+                  );
+                })()}
+                cancelling={busyKey === activeItem.key}
+                onTakeover={onOpenBrowserTakeover}
+                onCancel={(id) => void handleCancelTakeover(activeItem.key, id)}
+              />
+            )}
+
+            {activeItem.kind === "draft" && (
+              <div
+                key={activeItem.key}
+                data-testid="action-dock-draft-card"
+                data-draft-id={activeItem.draft.id}
+                style={{
+                  border: "1px solid var(--accent-primary)",
+                  borderRadius: "var(--radius-md)",
+                  padding: "11px 14px",
+                  background: "var(--bg-surface)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 9,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                    <Sparkles size={14} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+                    <span className="ui-badge ui-badge-accent">{activeItem.draft.kind}</span>
+                    <strong style={{ fontSize: 13 }}>{activeItem.draft.title}</strong>
+                    <span className="ui-badge">
+                      <Bot size={11} />
+                      <span>{activeItem.provenance.botName}</span>
+                    </span>
+                  </div>
+                  <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    {formatRelativeTime(activeItem.draft.createdAt)}
+                  </span>
+                </div>
+
+                <div
+                  style={{
+                    maxHeight: 160,
+                    overflowY: "auto",
+                    padding: "8px 10px",
+                    borderRadius: "var(--radius-sm)",
+                    background: "var(--bg-subtle)",
+                    border: "1px solid var(--border-hairline)",
+                    fontSize: 12.5,
+                  }}
+                >
+                  <MarkdownRenderer
+                    content={activeItem.draft.contentMd}
+                    eventId={`dock_draft_${activeItem.draft.id}`}
+                    theme={theme}
+                  />
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  {activeItem.draft.kind === "skill" || activeItem.draft.kind === "invariant" ? (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="dock-draft-approve-bot-btn"
+                        className="ui-btn ui-btn-primary ui-btn-sm"
+                        disabled={busyKey === activeItem.key}
+                        onClick={() =>
+                          void handleReviewDraft(activeItem.key, activeItem.draft.id, true, "bot")
+                        }
+                      >
+                        <CheckCircle2 size={13} />
+                        <span>批准归入该 Bot 私有库</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="dock-draft-approve-global-btn"
+                        className="ui-btn ui-btn-sm"
+                        disabled={busyKey === activeItem.key}
+                        onClick={() =>
+                          void handleReviewDraft(
+                            activeItem.key,
+                            activeItem.draft.id,
+                            true,
+                            "global",
+                          )
+                        }
+                      >
+                        <Globe size={13} />
+                        <span>提升为全局</span>
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="dock-draft-approve-btn"
+                      className="ui-btn ui-btn-primary ui-btn-sm"
+                      disabled={busyKey === activeItem.key}
+                      onClick={() =>
+                        void handleReviewDraft(activeItem.key, activeItem.draft.id, true)
+                      }
+                    >
+                      <CheckCircle2 size={13} />
+                      <span>批准并提交 Git</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="dock-draft-reject-btn"
+                    className="ui-btn ui-btn-danger-ghost ui-btn-sm"
+                    disabled={busyKey === activeItem.key}
+                    onClick={() =>
+                      void handleReviewDraft(activeItem.key, activeItem.draft.id, false)
+                    }
+                  >
+                    <XCircle size={13} />
+                    <span>驳回</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

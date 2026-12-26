@@ -70,7 +70,9 @@ import {
   GitDiscoverReposParamsSchema,
   HostExecParamsSchema,
   isToolCallMutating,
+  mergeApprovalRulesConfig,
   NodeDoctorSyncParamsSchema,
+  parseApprovalTargetScope,
   PtyAttachParamsSchema,
   PtyDetachParamsSchema,
   PtyInputParamsSchema,
@@ -99,6 +101,8 @@ import {
   type AcpPermissionPolicy,
   type ActiveRunReport,
   type ApprovalDecision,
+  type ApprovalRiskTier,
+  type ApprovalRulesConfig,
   type McpServerConfig,
   type NodeCapabilities,
   type WirePriority,
@@ -111,8 +115,12 @@ import {
 } from "@nous/provider-acp";
 import { evaluateAcpPermissionRequest, redactPolicySnippet } from "./acp-permission-policy.js";
 import { assertPathWithinAllowedRoots } from "./allowed-roots.js";
+import { NodeApprovalGrantStore } from "./approval-grants.js";
 import { validateBrowserUploadFiles } from "./browser-upload-guard.js";
+import { openFileExternally, readFilePreview } from "./file-preview.js";
 import { loadOrCreateNodeIdentity, signNodeChallenge, type NodeIdentity } from "./identity.js";
+import { assertPathNotInReadOnlyRoots } from "./readonly-guard.js";
+import { ThinkingTimer } from "./thinking-timer.js";
 
 /** Current NodeAgent package/runtime version reported on `node.register` and `node.heartbeat`. */
 export const NODE_AGENT_VERSION = "0.8.0";
@@ -133,12 +141,16 @@ export interface NodeAgentOptions {
   keyDir?: string;
   identity?: NodeIdentity;
   allowedRoots?: string[];
+  /** Optional profile-level read-only directories (reads allowed, writes/edits/worktree mutations hard-denied). */
+  readOnlyRoots?: string[];
   /** Optional extra sandbox allowlists merged when a turn explicitly enables useSandbox=true. */
   sandbox?: NodeSandboxAllowlistOptions;
   /** Default Node-level ACP permission policy (`auto_l1` | `strict_ask` | `bypass`). Defaults to `auto_l1`. */
   acpPermissionPolicy?: AcpPermissionPolicy;
   /** Optional additional high-risk shell command patterns triggering L2 approval under `auto_l1`. */
   l2CommandPatterns?: string[];
+  /** Optional Node-level fine-grained approval rules (`safeCleanRoots`, `protectedBranchPatterns`, `ruleOverrides`). */
+  approvalRules?: ApprovalRulesConfig;
   /** Optional machine-local static MCP servers merged into every ACP turn (never shadows `nous-hub`). */
   mcpServers?: McpServerConfig[];
   providers?: AcpServerLaunchConfig[];
@@ -212,6 +224,13 @@ interface ActiveRunState {
 
 interface PendingApprovalEntry {
   runId: string;
+  sessionId: string;
+  logicalLaneId?: string;
+  rootSessionId?: string;
+  matchedRule?: string;
+  targetScope: string;
+  denyAllowSession: boolean;
+  riskTier?: ApprovalRiskTier;
   settle: (decision: ApprovalDecision) => void;
   timer: NodeJS.Timeout;
 }
@@ -370,10 +389,13 @@ export class NodeAgent {
   /** Highest generation established by `session.cancel` per session, fencing stale late `session.run_turn` RPCs. */
   private readonly fencedGenerations = new Map<string, number>();
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
+  private readonly approvalGrants = new NodeApprovalGrantStore();
   private readonly allowedRoots: string[];
+  private readonly readOnlyRoots: string[];
   private readonly sandboxPolicy: NodeSandboxAllowlistOptions;
   private readonly acpPermissionPolicy: AcpPermissionPolicy;
   private readonly l2CommandPatterns: string[];
+  private readonly approvalRules?: ApprovalRulesConfig;
   private readonly staticMcpServers: McpServerConfig[];
   private readonly name: string;
   private readonly agentVersion: string;
@@ -407,12 +429,14 @@ export class NodeAgent {
     this.hubWsUrl = opts.hubWsUrl;
     this.enrollToken = opts.enrollToken?.trim() || undefined;
     this.allowedRoots = opts.allowedRoots ?? [];
+    this.readOnlyRoots = opts.readOnlyRoots ?? [];
     this.sandboxPolicy = {
       allowedDomains: [...(opts.sandbox?.allowedDomains ?? [])],
       allowWriteDirs: [...(opts.sandbox?.allowWriteDirs ?? [])],
     };
     this.acpPermissionPolicy = opts.acpPermissionPolicy ?? "auto_l1";
     this.l2CommandPatterns = [...(opts.l2CommandPatterns ?? [])];
+    this.approvalRules = opts.approvalRules;
     this.staticMcpServers = [...(opts.mcpServers ?? [])];
     this.capabilitiesOverride = opts.capabilitiesOverride;
     this.heartbeatIntervalMs = opts.heartbeatIntervalMs ?? 10_000;
@@ -792,6 +816,7 @@ export class NodeAgent {
         publicKey: this.identity.publicKeyPem,
         capabilities,
         allowedRoots: this.allowedRoots,
+        readOnlyRoots: this.readOnlyRoots,
         activeRuns: this.listActiveRuns(),
         activeBrowserLeases: this.browser.listLeases(),
         challengeSignature: sig,
@@ -970,11 +995,21 @@ export class NodeAgent {
           const isManagedWorktree = Boolean(parsed.worktreeId) && existsSync(join(parsed.cwd, ".git"));
           const effectiveAcpPolicy: AcpPermissionPolicy =
             parsed.acpPermissionPolicy ?? adapter.acpPermissionPolicy ?? this.acpPermissionPolicy;
+          const mergedApprovalRules = mergeApprovalRulesConfig(
+            this.approvalRules,
+            parsed.approvalRules,
+          );
+          this.approvalGrants.syncTurnGrants(
+            {
+              sessionId: parsed.sessionId,
+              logicalLaneId: parsed.logicalLaneId,
+              rootSessionId: parsed.rootSessionId,
+              workstreamId: parsed.workstreamId,
+            },
+            parsed.activeApprovalGrants,
+          );
           const mergedMcpServers = mergeMcpServers(this.staticMcpServers, parsed.mcpServers);
-          const MAX_THINKING_CHARS = 16_384;
-          let thinkingBuf = "";
-          let thinkingStartedAt: number | null = null;
-          let thinkingEndedAt: number | null = null;
+          const thinkingTimer = new ThinkingTimer();
           const mutatingToolCallIds = new Set<string>();
 
           runState.completion = adapter
@@ -1004,27 +1039,21 @@ export class NodeAgent {
                 runState.lastEventSeq++;
                 let outboundEvent = event;
                 if (event.type === "tool_start") {
+                  thinkingTimer.closeSegment();
                   if (isToolCallMutating({ name: event.name, toolCategory: event.toolCategory })) {
                     mutatingToolCallIds.add(event.callId);
                   }
+                } else if (event.type === "text_delta") {
+                  thinkingTimer.closeSegment();
                 } else if (event.type === "thinking_delta" && event.text) {
-                  const nowTs = Date.now();
-                  if (thinkingStartedAt === null) thinkingStartedAt = nowTs;
-                  thinkingEndedAt = nowTs;
-                  if (thinkingBuf.length < MAX_THINKING_CHARS) {
-                    thinkingBuf += event.text.slice(0, MAX_THINKING_CHARS - thinkingBuf.length);
-                  }
+                  thinkingTimer.onThinkingDelta(event.text);
                 } else if (event.type === "done") {
-                  const trimmedThinking = thinkingBuf.trim();
-                  if (trimmedThinking && event.thinkingText === undefined) {
-                    const durationMs =
-                      thinkingStartedAt !== null && thinkingEndedAt !== null
-                        ? Math.max(0, thinkingEndedAt - thinkingStartedAt)
-                        : undefined;
+                  const finalized = thinkingTimer.finalize();
+                  if (finalized && event.thinkingText === undefined) {
                     outboundEvent = {
                       ...event,
-                      thinkingText: trimmedThinking.slice(0, MAX_THINKING_CHARS),
-                      ...(durationMs !== undefined ? { thinkingDurationMs: durationMs } : {}),
+                      thinkingText: finalized.thinkingText,
+                      thinkingDurationMs: finalized.thinkingDurationMs,
                     };
                   }
                 }
@@ -1038,6 +1067,8 @@ export class NodeAgent {
                   : outboundEvent.type === "done" ||
                       outboundEvent.type === "error" ||
                       outboundEvent.type === "plan_update" ||
+                      outboundEvent.type === "subagent_spawn" ||
+                      outboundEvent.type === "subagent_done" ||
                       outboundEvent.type === "acp_extension" ||
                       outboundEvent.type === "provider_failover"
                     ? "normal"
@@ -1061,7 +1092,20 @@ export class NodeAgent {
                   permissionLevel: parsed.permissionLevel,
                   policy: effectiveAcpPolicy,
                   req,
+                  cwd: parsed.cwd,
+                  readOnlyRoots: this.readOnlyRoots,
                   customL2Patterns: this.l2CommandPatterns,
+                  approvalRules: mergedApprovalRules,
+                  currentBranch: parsed.currentBranch,
+                  isSoftGrantActive: (matchedRule, targetScope) =>
+                    this.approvalGrants.hasMatchingGrant({
+                      sessionId: parsed.sessionId,
+                      logicalLaneId: parsed.logicalLaneId,
+                      rootSessionId: parsed.rootSessionId,
+                      workstreamId: parsed.workstreamId,
+                      matchedRule,
+                      targetScope,
+                    }),
                 });
                 if (verdict.action === "allow") {
                   return verdict.decision;
@@ -1071,6 +1115,10 @@ export class NodeAgent {
                 }
 
                 const approvalId = `appr_${randomUUID().slice(0, 12)}`;
+                const targetScope = parseApprovalTargetScope(
+                  verdict.matchedRule,
+                  verdict.grantScopeHint,
+                );
                 return new Promise<ApprovalDecision>((resolveDecision) => {
                   let settled = false;
                   const settle = (decision: ApprovalDecision) => {
@@ -1094,6 +1142,13 @@ export class NodeAgent {
 
                   this.pendingApprovals.set(approvalId, {
                     runId: parsed.runId,
+                    sessionId: parsed.sessionId,
+                    logicalLaneId: parsed.logicalLaneId,
+                    rootSessionId: parsed.rootSessionId,
+                    matchedRule: verdict.matchedRule,
+                    targetScope,
+                    denyAllowSession: Boolean(verdict.denyAllowSession),
+                    riskTier: verdict.riskTier,
                     settle,
                     timer,
                   });
@@ -1115,6 +1170,11 @@ export class NodeAgent {
                       ...(verdict.commandPreview ? { commandPreview: verdict.commandPreview } : {}),
                       ...(verdict.matchedRule ? { matchedRule: verdict.matchedRule } : {}),
                       ...(verdict.matchedSnippet ? { matchedSnippet: verdict.matchedSnippet } : {}),
+                      ...(verdict.denyAllowSession !== undefined
+                        ? { denyAllowSession: verdict.denyAllowSession }
+                        : {}),
+                      ...(verdict.riskTier ? { riskTier: verdict.riskTier } : {}),
+                      ...(verdict.grantScopeHint ? { grantScopeHint: verdict.grantScopeHint } : {}),
                       rawInput: req.rawInput,
                       createdAt: Date.now(),
                     },
@@ -1210,6 +1270,7 @@ export class NodeAgent {
           }
           if (parsed.reason === "session_deleted" || parsed.reason === "bot_deleted") {
             this.fencedGenerations.delete(parsed.sessionId);
+            this.approvalGrants.clearSession(parsed.sessionId);
           } else {
             const prevFence = this.fencedGenerations.get(parsed.sessionId) ?? 0;
             if (parsed.newGeneration > prevFence) {
@@ -1270,6 +1331,27 @@ export class NodeAgent {
         case "policy.approval_resolve": {
           const parsed = ApprovalResolutionSchema.parse(params);
           const pending = this.pendingApprovals.get(parsed.approvalId);
+          if (parsed.grant) {
+            this.approvalGrants.recordGrant(parsed.grant);
+          } else if (
+            pending &&
+            !pending.denyAllowSession &&
+            pending.riskTier !== "hard_l2" &&
+            pending.matchedRule &&
+            (parsed.decision === "allow_session" || parsed.decision === "allow_tree")
+          ) {
+            const scopeKind = parsed.decision === "allow_tree" ? "tree" : "lane";
+            const scopeId =
+              scopeKind === "tree"
+                ? (parsed.rootSessionId ?? pending.rootSessionId ?? parsed.sessionId)
+                : (parsed.logicalLaneId ?? pending.logicalLaneId ?? parsed.sessionId);
+            this.approvalGrants.recordGrant({
+              scopeKind,
+              scopeId,
+              matchedRule: pending.matchedRule,
+              targetScope: pending.targetScope,
+            });
+          }
           if (pending) {
             this.pendingApprovals.delete(parsed.approvalId);
             clearTimeout(pending.timer);
@@ -1297,6 +1379,8 @@ export class NodeAgent {
           const parsed = WorktreeCreateParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.repoPath, this.allowedRoots);
           assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          assertPathNotInReadOnlyRoots(parsed.repoPath, this.readOnlyRoots);
+          assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
           const created = await createWorktree(parsed);
           replyOk(created);
           return;
@@ -1313,6 +1397,11 @@ export class NodeAgent {
             return;
           }
           assertPathWithinAllowedRoots(parsed.targetWorktreePath, this.allowedRoots);
+          assertPathNotInReadOnlyRoots(parsed.sourceWorktreePath, this.readOnlyRoots);
+          if (parsed.repoPath) {
+            assertPathNotInReadOnlyRoots(parsed.repoPath, this.readOnlyRoots);
+          }
+          assertPathNotInReadOnlyRoots(parsed.targetWorktreePath, this.readOnlyRoots);
           const cloned = await cloneWorktreeCow({
             repoPath: parsed.repoPath,
             sourceWorktreePath: parsed.sourceWorktreePath,
@@ -1358,6 +1447,8 @@ export class NodeAgent {
           const parsed = WorktreeRemoveParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.repoPath, this.allowedRoots);
           assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          assertPathNotInReadOnlyRoots(parsed.repoPath, this.readOnlyRoots);
+          assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
           await Promise.allSettled(
             [...this.adapters.values()].map((adapter) =>
               adapter.evictIdleWorkersForPath(parsed.worktreePath),
@@ -1385,6 +1476,7 @@ export class NodeAgent {
           const status = await getWorktreeStatus(parsed.worktreePath, {
             ...(parsed.repoPath ? { repoPath: parsed.repoPath } : {}),
             ...(parsed.baseRef ? { baseRef: parsed.baseRef } : {}),
+            ...(parsed.includeRefs ? { includeRefs: true } : {}),
           });
           replyOk(status);
           return;
@@ -1434,6 +1526,22 @@ export class NodeAgent {
           return;
         }
 
+        case "fs.read_preview": {
+          const preview = readFilePreview(params, {
+            allowedRoots: this.allowedRoots,
+          });
+          replyOk(preview);
+          return;
+        }
+
+        case "fs.open_external": {
+          const opened = await openFileExternally(params, {
+            allowedRoots: this.allowedRoots,
+          });
+          replyOk(opened);
+          return;
+        }
+
         case "worktree.checkpoint": {
           const parsed = WorktreeCheckpointParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
@@ -1461,6 +1569,7 @@ export class NodeAgent {
         case "worktree.restore": {
           const parsed = WorktreeRestoreParamsSchema.parse(params);
           assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
           const res = await restoreCheckpoint(parsed.worktreePath, parsed.refName);
           let prunedCheckpoints = 0;
           if (parsed.sessionId && parsed.pruneAfterTurn !== undefined) {

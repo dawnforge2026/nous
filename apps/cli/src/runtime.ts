@@ -127,6 +127,7 @@ export interface StartNodeRuntimeOptions {
   hubWsUrl?: string;
   nodeId?: string;
   enrollToken?: string;
+  readOnlyRoots?: string[];
   sandbox?: { allowedDomains?: string[]; allowWriteDirs?: string[] };
   customProviders?: AcpServerLaunchConfig[];
   lookupExecutable?: (name: string, extraDirs?: string[]) => string | null;
@@ -167,9 +168,11 @@ export async function startNodeRuntime(opts: StartNodeRuntimeOptions = {}) {
     enrollToken,
     keyDir: profileCfg?.paths.keysDir ?? join(defaultDataDir, "keys"),
     allowedRoots: profileCfg?.node.allowedRoots,
+    readOnlyRoots: opts.readOnlyRoots ?? profileCfg?.node.readOnlyRoots,
     sandbox: opts.sandbox ?? profileCfg?.node.sandbox,
     acpPermissionPolicy: profileCfg?.node.acpPermissionPolicy,
     l2CommandPatterns: profileCfg?.node.l2CommandPatterns,
+    approvalRules: profileCfg?.node.approvalRules,
     mcpServers: profileCfg?.node.mcpServers,
     providers,
     desktopCuaPolicy: opts.desktopCuaPolicy ?? profileCfg?.node.desktopCua,

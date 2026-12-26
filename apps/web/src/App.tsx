@@ -34,6 +34,7 @@ import { RightInspector } from "./components/RightInspector.js";
 import { CenterStage } from "./components/layout/CenterStage.js";
 import { CockpitModals } from "./components/layout/CockpitModals.js";
 import { CockpitSidebar, CollapsedSidebarRail } from "./components/layout/CockpitSidebar.js";
+import { NeedsYouDrawer } from "./components/layout/NeedsYouDrawer.js";
 import { useCockpitNavigation } from "./hooks/useCockpitNavigation.js";
 import { useCockpitSessions } from "./hooks/useCockpitSessions.js";
 import { useCockpitShortcuts } from "./hooks/useCockpitShortcuts.js";
@@ -80,6 +81,7 @@ function AppShell() {
 
   const [sidebarHidden, setSidebarHidden] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [needsYouDrawerOpen, setNeedsYouDrawerOpen] = useState(false);
   const [hubSwitcherOpen, setHubSwitcherOpen] = useState(false);
   const [updateCheckTick, setUpdateCheckTick] = useState(0);
   const savedPanelSizes = useMemo(() => loadPanelSizePrefs(), []);
@@ -290,9 +292,14 @@ function AppShell() {
       botById={cockpit.botById}
       inboxBadgeCount={cockpit.inboxBadgeCount}
       pendingTakeoverCount={cockpit.pendingTakeoverCount}
+      attentionBySessionId={cockpit.attentionBySessionId}
+      attentionByWorkstreamId={cockpit.attentionByWorkstreamId}
+      totalWorkstreamAttention={cockpit.totalWorkstreamAttention}
       pendingApprovalsByWorkstreamId={cockpit.pendingApprovalsByWorkstreamId}
       pendingApprovalSessionIds={cockpit.pendingApprovalSessionIds}
       totalWorkstreamPendingApprovals={cockpit.totalWorkstreamPendingApprovals}
+      needsYouDrawerOpen={needsYouDrawerOpen && nav.route.kind !== "inbox"}
+      onOpenNeedsYouDrawer={() => setNeedsYouDrawerOpen((v) => !v)}
       wsConnected={ws.wsConnected}
       onlineNodes={ws.onlineNodes}
       renamingSessionId={cockpit.renamingSessionId}
@@ -440,6 +447,7 @@ function AppShell() {
       project={cockpit.activeProject}
       nodes={conn.nodes}
       bots={conn.bots}
+      workstreams={conn.workstreams}
       eventTick={ws.eventTick}
       sessionCheckpointTick={
         cockpit.activeSession ? (ws.sessionCheckpointTickBySession[cockpit.activeSession.id] ?? 0) : 0
@@ -474,6 +482,13 @@ function AppShell() {
       onClearInitialTerminalName={nav.handleClearInitialTerminalName}
       lastEventSessionId={ws.lastEventSessionId}
       onOpenFile={nav.handleOpenInspectorFile}
+      onOpenWorkstream={(wid) =>
+        void nav.navigateGuarded({ kind: "workstream", workstreamId: wid }, { highlightTurnIndex: null })
+      }
+      onPromoteToWorkstream={(sess) => {
+        setPromoteSessionDraft(sess);
+        setCreateWorkstreamOpen(true);
+      }}
       onSendReviewComments={cockpit.handleSendDiffReviewComments}
       onEditBotKnowledge={(bid) => {
         void nav.navigateGuarded({ kind: "bot", botId: bid, subTab: "knowledge" }).then((ok) => {
@@ -492,12 +507,15 @@ function AppShell() {
       isMacOverlay={isMacOverlay}
       route={nav.route}
       inboxBadgeCount={cockpit.inboxBadgeCount}
+      totalWorkstreamAttention={cockpit.totalWorkstreamAttention}
       totalWorkstreamPendingApprovals={cockpit.totalWorkstreamPendingApprovals}
       pendingTakeoverCount={cockpit.pendingTakeoverCount}
       wsConnected={ws.wsConnected}
       onlineNodes={ws.onlineNodes}
       totalNodes={conn.nodes.length}
       inspectorOpen={nav.inspectorOpen}
+      needsYouDrawerOpen={needsYouDrawerOpen && nav.route.kind !== "inbox"}
+      onOpenNeedsYouDrawer={() => setNeedsYouDrawerOpen((v) => !v)}
       onExpandSidebar={() => setSidebarHidden(false)}
       onOpenCmdk={() => setCmdkOpen(true)}
       onNavigate={nav.navigateAndCloseDrawer}
@@ -615,6 +633,18 @@ function AppShell() {
           </>
         )}
       </div>
+
+      <NeedsYouDrawer
+        open={needsYouDrawerOpen && nav.route.kind !== "inbox"}
+        onClose={() => setNeedsYouDrawerOpen(false)}
+        onExpandFullView={() => { setNeedsYouDrawerOpen(false); nav.navigateAndCloseDrawer({ kind: "inbox" }); }}
+        hubUrl={conn.hubUrl} inbox={conn.inbox} bots={conn.bots} nodes={conn.nodes} theme={resolvedTheme}
+        onOpenSession={(sid) => { setNeedsYouDrawerOpen(false); void nav.navigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null }); }}
+        onOpenBrowserTakeover={(params) => { setNeedsYouDrawerOpen(false); nav.navigateAndCloseDrawer({ kind: "browser", ...params }); }}
+        onOpenTerminal={(t) => { setNeedsYouDrawerOpen(false); nav.openInspector("terminal", { nodeId: t.nodeId, terminalName: t.terminalName, ...(t.cwd ? { worktreePath: t.cwd } : {}) }); }}
+        onOpenNodes={() => { setNeedsYouDrawerOpen(false); void nav.navigateGuarded({ kind: "nodes" }); }}
+        onRefresh={() => { void conn.refreshInbox(); void conn.refreshSessions(); }}
+      />
 
       <CockpitModals
         hubUrl={conn.hubUrl}

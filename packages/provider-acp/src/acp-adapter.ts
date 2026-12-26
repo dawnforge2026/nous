@@ -10,7 +10,10 @@ import {
 } from "@nous/node-runtimes";
 import {
   classifyToolCategory,
+  isGenuineDelegationToolName,
+  isNativeSubagentSpawnTool,
   isToolCallMutating,
+  parseSubagentCallId,
   type AcpExtensionEventPayload,
   type AcpPermissionPolicy,
   type ApprovalDecision,
@@ -126,14 +129,42 @@ export interface AcpSteerResult {
   mode: "native_steer" | "prompt_followup" | "not_running";
 }
 
+interface TrackedSubagentState {
+  subagentId: string;
+  parentCallId?: string;
+  role?: string;
+  agentType?: string;
+  promptPreview?: string;
+  startedAt: number;
+  spawnEmitted: boolean;
+  doneEmitted: boolean;
+  isAsyncLauncher: boolean;
+}
+
+interface PendingSubagentSpawnMeta {
+  role?: string;
+  agentType?: string;
+  promptPreview?: string;
+  isAsyncLauncher: boolean;
+  startedAt: number;
+  subagentId?: string;
+}
+
 interface ActiveTurnContext {
   runId: string;
   sessionId: string;
+  hubSessionId?: string;
   onEvent: (event: CanonicalTurnEvent) => void;
   onApprovalRequest?: (req: AcpApprovalPrompt) => Promise<ApprovalDecision>;
   textChunks: string[];
   toolStartTimes: Map<string, number>;
   toolNamesByCallId: Map<string, { name?: string; title?: string; toolCategory?: ToolCategory }>;
+  toolSubagentMetaByCallId: Map<
+    string,
+    { isSubagentTool: boolean; subagentId: string; subagentRole?: string }
+  >;
+  subagentsById: Map<string, TrackedSubagentState>;
+  subagentSpawnByParentCallId: Map<string, PendingSubagentSpawnMeta>;
   lastToolPlanSignatureByCallId: Map<string, string>;
   hasNativePlan: boolean;
   usageUpdates: AcpUsageMetrics[];
@@ -163,6 +194,7 @@ interface WarmProcessEntry {
   supportsImagePrompt: boolean;
   stderrBuf: string;
   knownSessions: Set<string>;
+  sessionHubMcpUrls: Map<string, string>;
   sessionConfigOptions: Map<string, acp.SessionConfigOption[]>;
   appliedOptions: Map<string, { model?: string; effort?: string }>;
   systemPromptAppliedSessions: Set<string>;
@@ -211,15 +243,11 @@ function mapDecisionToAcpOption(
   decision: ApprovalDecision,
   options: Array<{ optionId: string; name: string; kind: string }>,
 ): string {
-  if (decision === "allow_session") {
-    return (
-      options.find((o) => o.kind === "allow_always")?.optionId ??
-      options.find((o) => o.kind === "allow_once")?.optionId ??
-      options[0]?.optionId ??
-      "allow_once"
-    );
-  }
-  if (decision === "allow_once") {
+  // Always map approved decisions (`allow_once` / `allow_session` / `allow_tree`) to `allow_once`
+  // at the ACP subprocess boundary so Nous's own fine-grained 4-tier policy, scoped grant cache,
+  // and `readOnlyRoots` guard continue intercepting subsequent commands instead of delegating a
+  // blanket `allow_always` to the external ACP CLI.
+  if (decision === "allow_once" || decision === "allow_session" || decision === "allow_tree") {
     return (
       options.find((o) => o.kind === "allow_once")?.optionId ??
       options.find((o) => o.kind === "allow_always")?.optionId ??
@@ -912,17 +940,72 @@ function tryParseJsonRecord(raw: unknown): Record<string, unknown> | null {
   return null;
 }
 
-function extractDelegationMetaFromToolInput(
+/**
+ * Extracts the Hub session ID embedded in the `nous-hub` HTTP MCP server URL
+ * (`/mcp/v1/sessions/:sessionId`), enabling self-referential delegation guards inside ACP parsing.
+ */
+export function extractHubSessionIdFromMcpServers(
+  mcpServers?: readonly McpServerConfig[],
+): string | undefined {
+  for (const srv of mcpServers ?? []) {
+    if (srv.type !== "http" || srv.name !== "nous-hub") continue;
+    const m = /\/mcp\/v1\/sessions\/([^/?#]+)/.exec(srv.url);
+    if (m?.[1]) {
+      try {
+        const decoded = decodeURIComponent(m[1]).trim();
+        if (decoded) return decoded;
+      } catch {
+        const raw = m[1].trim();
+        if (raw) return raw;
+      }
+    }
+  }
+  return undefined;
+}
+
+const NON_DELEGATION_SESSION_TOOLS_RE =
+  /(?:^|[:/__])(?:nous_schedule_[a-z0-9_]+|nous_session_[a-z0-9_]+|nous_workstream_[a-z0-9_]+|nous_browser_[a-z0-9_]+|nous_computer_[a-z0-9_]+|nous_knowledge_[a-z0-9_]+|nous_ask_decision|invoke_subagent|spawn_subagent|manage_subagents|swarm)$/i;
+
+function isNonDelegationToolName(name?: string | null, title?: string | null): boolean {
+  for (const raw of [name, title]) {
+    if (typeof raw !== "string") continue;
+    const norm = raw.replace(/\s+/g, " ").trim();
+    if (norm && NON_DELEGATION_SESSION_TOOLS_RE.test(norm)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Extracts cross-bot delegation linkage from tool inputs ONLY for genuine delegation tools
+ * (`nous_bot_delegate`, `nous_bot_delegate_batch`, etc.), NEVER for scheduling/wakeup or
+ * session-status tools, and strictly guards against self-referential `currentSessionId`.
+ */
+export function extractDelegationMetaFromToolInput(
   rawInput: unknown,
+  opts?: { toolName?: string | null; toolTitle?: string | null; currentSessionId?: string },
 ): { delegatedSessionId?: string; batchId?: string } {
+  if (isNonDelegationToolName(opts?.toolName, opts?.toolTitle)) return {};
+  if ((opts?.toolName || opts?.toolTitle) && !isGenuineDelegationToolName(opts.toolName, opts.toolTitle)) {
+    return {};
+  }
   const rec = tryParseJsonRecord(rawInput);
   if (!rec) return {};
-  const delegatedSessionId =
+  const allowTargetSessionId = isGenuineDelegationToolName(opts?.toolName, opts?.toolTitle);
+  let delegatedSessionId =
     typeof rec.delegatedSessionId === "string" && rec.delegatedSessionId.trim().length > 0
       ? rec.delegatedSessionId.trim()
-      : typeof rec.targetSessionId === "string" && rec.targetSessionId.trim().length > 0
-        ? rec.targetSessionId.trim()
-        : undefined;
+      : typeof rec.childSessionId === "string" && rec.childSessionId.trim().length > 0
+        ? rec.childSessionId.trim()
+        : allowTargetSessionId &&
+            typeof rec.targetSessionId === "string" &&
+            rec.targetSessionId.trim().length > 0
+          ? rec.targetSessionId.trim()
+          : undefined;
+  if (delegatedSessionId && opts?.currentSessionId && delegatedSessionId === opts.currentSessionId) {
+    delegatedSessionId = undefined;
+  }
   const batchId =
     typeof rec.batchId === "string" && rec.batchId.trim().length > 0 ? rec.batchId.trim() : undefined;
   return {
@@ -931,11 +1014,34 @@ function extractDelegationMetaFromToolInput(
   };
 }
 
-function extractDelegationMetaFromToolOutput(
+/**
+ * Extracts cross-bot delegation linkage from tool outputs ONLY for genuine delegation tools
+ * or explicit `toolCategory === "delegate"` / `delegatedSessionId` / `childSessionId` results.
+ * NEVER extracts `targetSessionId` (preventing `nous_schedule_wakeup` self-delegation pollution)
+ * and strictly discards self-referential `delegatedSessionId === currentSessionId`.
+ */
+export function extractDelegationMetaFromToolOutput(
   rawOutput: unknown,
+  opts?: {
+    toolName?: string | null;
+    toolTitle?: string | null;
+    toolCategory?: ToolCategory;
+    currentSessionId?: string;
+  },
 ): { delegatedSessionId?: string; batchId?: string } {
+  if (isNonDelegationToolName(opts?.toolName, opts?.toolTitle)) return {};
   const rec = tryParseJsonRecord(rawOutput);
   if (!rec) return {};
+  const isExplicitDelegateResult =
+    rec.toolCategory === "delegate" ||
+    typeof rec.delegatedSessionId === "string" ||
+    typeof rec.childSessionId === "string" ||
+    typeof rec.batchId === "string";
+  const isGenuineTool = isGenuineDelegationToolName(opts?.toolName, opts?.toolTitle);
+  if (!isGenuineTool && !isExplicitDelegateResult) {
+    return {};
+  }
+
   let delegatedSessionId =
     typeof rec.delegatedSessionId === "string" && rec.delegatedSessionId.trim().length > 0
       ? rec.delegatedSessionId.trim()
@@ -959,12 +1065,297 @@ function extractDelegationMetaFromToolOutput(
       }
     }
   }
+  if (delegatedSessionId && opts?.currentSessionId && delegatedSessionId === opts.currentSessionId) {
+    delegatedSessionId = undefined;
+  }
   const batchId =
     typeof rec.batchId === "string" && rec.batchId.trim().length > 0 ? rec.batchId.trim() : undefined;
   return {
     ...(delegatedSessionId ? { delegatedSessionId } : {}),
     ...(batchId ? { batchId } : {}),
   };
+}
+
+const SUBAGENT_ID_TEXT_RE =
+  /(?:conversation[_ ]?id|subagent[_ ]?id|agent[_ ]?id|worker[_ ]?id)\s*[:=]\s*["'`]?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}|(?:subagent|agent|swarm|worker)[-_][a-zA-Z0-9_-]{3,64})/i;
+const SUBAGENT_UUID_FALLBACK_RE =
+  /\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i;
+
+function pickNonEmptyString(rec: Record<string, unknown> | null, keys: readonly string[]): string | undefined {
+  if (!rec) return undefined;
+  for (const key of keys) {
+    const val = rec[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Extracts structured role, type, and prompt preview metadata from a native subagent spawn tool input.
+ */
+export function extractSubagentSpawnInputMeta(
+  name: string | null | undefined,
+  title: string | null | undefined,
+  rawInput: unknown,
+): PendingSubagentSpawnMeta & { explicitSubagentId?: string } {
+  const rec = tryParseJsonRecord(rawInput);
+  const role = pickNonEmptyString(rec, [
+    "Role",
+    "role",
+    "name",
+    "Name",
+    "description",
+    "Description",
+    "subagent_type",
+    "TypeName",
+    "typeName",
+    "type",
+  ])?.slice(0, 128);
+  const agentType = pickNonEmptyString(rec, ["TypeName", "typeName", "subagent_type", "type"])?.slice(
+    0,
+    64,
+  );
+  const rawPrompt = pickNonEmptyString(rec, [
+    "Prompt",
+    "prompt",
+    "brief",
+    "Brief",
+    "task",
+    "Task",
+    "instruction",
+    "description",
+  ]);
+  const promptPreview = rawPrompt ? rawPrompt.replace(/\s+/g, " ").trim().slice(0, 280) : undefined;
+  const explicitSubagentId = pickNonEmptyString(rec, [
+    "subagentId",
+    "subagent_id",
+    "conversationId",
+    "conversation_id",
+    "agentId",
+    "agent_id",
+  ]);
+
+  const candidates = [name, title]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => v.trim());
+  const isAsyncLauncher = candidates.some((c) =>
+    /(?:^|[:/__])(?:invoke_subagent|spawn_subagent|launch_subagent|swarm)$/i.test(c),
+  );
+
+  return {
+    ...(role ? { role } : {}),
+    ...(agentType ? { agentType } : {}),
+    ...(promptPreview ? { promptPreview } : {}),
+    isAsyncLauncher,
+    startedAt: Date.now(),
+    ...(explicitSubagentId ? { explicitSubagentId } : {}),
+  };
+}
+
+/**
+ * Extracts the spawned subagent identifier (`conversationId` / `subagentId` / `agentId` / UUID)
+ * from a subagent spawn tool's output payload.
+ */
+export function extractSubagentIdFromOutput(rawOutput: unknown): string | undefined {
+  const rec = tryParseJsonRecord(rawOutput);
+  const direct = pickNonEmptyString(rec, [
+    "subagentId",
+    "subagent_id",
+    "conversationId",
+    "conversation_id",
+    "agentId",
+    "agent_id",
+    "workerId",
+    "worker_id",
+  ]);
+  if (direct) return direct;
+
+  const rawText =
+    typeof rawOutput === "string"
+      ? rawOutput
+      : rawOutput !== undefined && rawOutput !== null
+        ? JSON.stringify(rawOutput)
+        : "";
+  if (!rawText) return undefined;
+  const labeled = SUBAGENT_ID_TEXT_RE.exec(rawText);
+  if (labeled?.[1]) return labeled[1];
+  const uuid = SUBAGENT_UUID_FALLBACK_RE.exec(rawText);
+  if (uuid?.[1]) return uuid[1];
+  return undefined;
+}
+
+function extractSubagentSummaryPreview(rawOutput: unknown): string | undefined {
+  const rawText =
+    typeof rawOutput === "string"
+      ? rawOutput
+      : rawOutput !== undefined && rawOutput !== null
+        ? JSON.stringify(rawOutput)
+        : "";
+  const cleaned = rawText.replace(/\s+/g, " ").trim();
+  return cleaned ? cleaned.slice(0, 380) : undefined;
+}
+
+function extractSubagentMetaFromUpdateEnvelope(
+  toolCallId: string,
+  rawMeta: unknown,
+  rawInput: unknown,
+  spawnByParentCallId: Map<string, PendingSubagentSpawnMeta>,
+  isSpawnTool: boolean,
+): { subagentId: string; role?: string } | null {
+  const parsed = parseSubagentCallId(toolCallId);
+  if (parsed) {
+    const metaObj =
+      rawMeta && typeof rawMeta === "object" && !Array.isArray(rawMeta)
+        ? (rawMeta as Record<string, unknown>)
+        : null;
+    const role = pickNonEmptyString(metaObj, ["subagentRole", "role", "Role"])?.slice(0, 128);
+    return { subagentId: parsed.subagentId, ...(role ? { role } : {}) };
+  }
+  if (isSpawnTool) return null;
+
+  const metaObj =
+    rawMeta && typeof rawMeta === "object" && !Array.isArray(rawMeta)
+      ? (rawMeta as Record<string, unknown>)
+      : null;
+  const metaSubagentId = pickNonEmptyString(metaObj, [
+    "subagentId",
+    "subagent_id",
+    "conversationId",
+    "conversation_id",
+    "agentId",
+    "agent_id",
+  ]);
+  if (metaSubagentId) {
+    const role = pickNonEmptyString(metaObj, ["subagentRole", "role", "Role"])?.slice(0, 128);
+    return { subagentId: metaSubagentId, ...(role ? { role } : {}) };
+  }
+
+  const parentToolCallId = pickNonEmptyString(metaObj, [
+    "parentToolCallId",
+    "parent_tool_call_id",
+    "parentCallId",
+  ]);
+  if (parentToolCallId) {
+    const parentSpawn = spawnByParentCallId.get(parentToolCallId);
+    if (parentSpawn) {
+      const id = parentSpawn.subagentId ?? parentToolCallId;
+      parentSpawn.subagentId = id;
+      return { subagentId: id, ...(parentSpawn.role ? { role: parentSpawn.role } : {}) };
+    }
+  }
+
+  const inputObj = tryParseJsonRecord(rawInput);
+  const inputSubagentId = pickNonEmptyString(inputObj, ["subagentId", "subagent_id"]);
+  if (inputSubagentId) {
+    const role = pickNonEmptyString(inputObj, ["subagentRole", "role", "Role"])?.slice(0, 128);
+    return { subagentId: inputSubagentId, ...(role ? { role } : {}) };
+  }
+  return null;
+}
+
+const DEFAULT_HUB_MCP_INIT_GRACE_MS = 250;
+const DEFAULT_HUB_MCP_READY_TIMEOUT_MS = 3_000;
+const DEFAULT_HUB_MCP_POLL_INTERVAL_MS = 50;
+
+/**
+ * Waits briefly after `session/new` for an async ACP client to complete its initial
+ * `initialize` + `tools/list` HTTP MCP handshake against Hub's `nous-hub` endpoint,
+ * eliminating fresh-session / post-rollover `tool <name> is not enabled for server nous-hub` races.
+ *
+ * Returns immediately (< 2ms) when:
+ * - No `nous-hub` HTTP MCP server is configured
+ * - The Hub `/ready` endpoint is unsupported (older Hub / mock URL)
+ * - `tools/list` has already completed during `session/new`
+ * - The ACP client is lazy and does not initiate `initialize` within `initGraceMs`
+ */
+export async function waitForHubMcpToolsReady(
+  mcpServers: readonly McpServerConfig[] | undefined,
+  opts?: {
+    signal?: AbortSignal;
+    initGraceMs?: number;
+    readyTimeoutMs?: number;
+    pollIntervalMs?: number;
+    fetchImpl?: typeof fetch;
+  },
+): Promise<{ waited: boolean; toolsListed: boolean; initialized: boolean }> {
+  const hubMcp = (mcpServers ?? []).find(
+    (srv): srv is Extract<McpServerConfig, { type: "http" }> =>
+      srv.type === "http" &&
+      srv.name === "nous-hub" &&
+      /\/mcp\/v1\/sessions\/[^/?#]+$/.test(srv.url),
+  );
+  if (!hubMcp || opts?.signal?.aborted) {
+    return { waited: false, toolsListed: false, initialized: false };
+  }
+
+  const fetchFn = opts?.fetchImpl ?? fetch;
+  const readyUrl = `${hubMcp.url}/ready`;
+  const headers: Record<string, string> = {};
+  for (const h of hubMcp.headers) {
+    headers[h.name] = h.value;
+  }
+
+  const initGraceMs = Math.max(0, opts?.initGraceMs ?? DEFAULT_HUB_MCP_INIT_GRACE_MS);
+  const readyTimeoutMs = Math.max(initGraceMs, opts?.readyTimeoutMs ?? DEFAULT_HUB_MCP_READY_TIMEOUT_MS);
+  const pollIntervalMs = Math.max(10, opts?.pollIntervalMs ?? DEFAULT_HUB_MCP_POLL_INTERVAL_MS);
+  const startedAt = Date.now();
+  let waited = false;
+  let sawInitialized = false;
+
+  const sleep = (ms: number): Promise<void> =>
+    new Promise((resolveSleep) => {
+      if (opts?.signal?.aborted) {
+        resolveSleep();
+        return;
+      }
+      const timer = setTimeout(() => {
+        opts?.signal?.removeEventListener("abort", onAbort);
+        resolveSleep();
+      }, ms);
+      timer.unref?.();
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolveSleep();
+      };
+      opts?.signal?.addEventListener("abort", onAbort, { once: true });
+    });
+
+  while (!opts?.signal?.aborted) {
+    let statusObj: { initialized?: boolean; toolsListed?: boolean } | null = null;
+    try {
+      const res = await fetchFn(readyUrl, {
+        method: "GET",
+        headers,
+        signal: opts?.signal ?? AbortSignal.timeout(1500),
+      });
+      if (!res.ok) {
+        return { waited, toolsListed: false, initialized: sawInitialized };
+      }
+      const data = (await res.json()) as { initialized?: boolean; toolsListed?: boolean };
+      statusObj = data;
+    } catch {
+      return { waited, toolsListed: false, initialized: sawInitialized };
+    }
+
+    if (statusObj.toolsListed === true) {
+      return { waited, toolsListed: true, initialized: true };
+    }
+    if (statusObj.initialized === true) {
+      sawInitialized = true;
+    }
+
+    const elapsed = Date.now() - startedAt;
+    const deadline = sawInitialized ? readyTimeoutMs : initGraceMs;
+    if (elapsed >= deadline) {
+      return { waited, toolsListed: false, initialized: sawInitialized };
+    }
+    waited = true;
+    await sleep(Math.min(pollIntervalMs, deadline - elapsed));
+  }
+
+  return { waited, toolsListed: false, initialized: sawInitialized };
 }
 
 /**
@@ -1719,6 +2110,23 @@ export class AcpProviderAdapter {
         };
       }
 
+      // On fresh sessions (including post-rollover), wait briefly for async HTTP MCP tools/list
+      // readiness so the first Hub MCP tool call never races capability registration.
+      if (!resumed && entry.capabilities.supportsMcpOverAcp && opts.mcpServers?.length) {
+        await waitForHubMcpToolsReady(opts.mcpServers, { signal: opts.signal });
+      }
+
+      if (opts.signal?.aborted) {
+        return {
+          stopReason: "cancelled",
+          finalText: "",
+          sessionId,
+          capabilities: entry.capabilities,
+          pid: entry.pid,
+          resumed,
+        };
+      }
+
       // Apply model & effort config options if requested and changed
       await this.applySessionConfigOptions(entry, sessionId, opts.model, opts.effort, opts.signal);
 
@@ -1752,11 +2160,15 @@ export class AcpProviderAdapter {
       const turnCtx: ActiveTurnContext = {
         runId,
         sessionId,
+        hubSessionId: extractHubSessionIdFromMcpServers(opts.mcpServers),
         onEvent: opts.onEvent,
         onApprovalRequest: opts.onApprovalRequest,
         textChunks: [],
         toolStartTimes: new Map(),
         toolNamesByCallId: new Map(),
+        toolSubagentMetaByCallId: new Map(),
+        subagentsById: new Map(),
+        subagentSpawnByParentCallId: new Map(),
         lastToolPlanSignatureByCallId: new Map(),
         hasNativePlan: false,
         usageUpdates: [],
@@ -1861,6 +2273,22 @@ export class AcpProviderAdapter {
             ...(usage.peakContextTokens !== undefined
               ? { peakContextTokens: usage.peakContextTokens }
               : {}),
+          });
+        }
+
+        // Settle any still-open async native subagents before finalizing the parent turn
+        const settleStatus = promptRes.stopReason === "cancelled" ? "cancelled" : "completed";
+        const settleNow = Date.now();
+        for (const sub of turnCtx.subagentsById.values()) {
+          if (sub.doneEmitted) continue;
+          sub.doneEmitted = true;
+          opts.onEvent({
+            type: "subagent_done",
+            subagentId: sub.subagentId,
+            ...(sub.parentCallId ? { parentCallId: sub.parentCallId } : {}),
+            ...(sub.role ? { role: sub.role } : {}),
+            status: settleStatus,
+            durationMs: Math.max(0, settleNow - sub.startedAt),
           });
         }
 
@@ -2181,6 +2609,7 @@ export class AcpProviderAdapter {
       supportsImagePrompt: false,
       stderrBuf: "",
       knownSessions: new Set(),
+      sessionHubMcpUrls: new Map(),
       sessionConfigOptions: new Map(),
       appliedOptions: new Map(),
       systemPromptAppliedSessions: new Set(),
@@ -2342,12 +2771,117 @@ export class AcpProviderAdapter {
               typeof (u as Record<string, unknown>).kind === "string"
                 ? String((u as Record<string, unknown>).kind)
                 : undefined;
+            const rawMeta = (u as Record<string, unknown>)._meta;
             if (isToolCallMutating({ name: u.name, title: u.title, toolCategory, kind: toolKind })) {
               turn.mutatingToolCallIds.add(u.toolCallId);
             }
+
+            const isSpawnTool = isNativeSubagentSpawnTool(u.name, u.title, u.rawInput);
+            const subagentChildCtx = extractSubagentMetaFromUpdateEnvelope(
+              u.toolCallId,
+              rawMeta,
+              u.rawInput,
+              turn.subagentSpawnByParentCallId,
+              isSpawnTool,
+            );
+
+            let subagentRole: string | undefined;
+            let subagentPromptPreview: string | undefined;
+            let subagentId: string | undefined;
+            let isSubagentTool = false;
+
+            if (subagentChildCtx) {
+              isSubagentTool = true;
+              subagentId = subagentChildCtx.subagentId;
+              let state = turn.subagentsById.get(subagentId);
+              if (!state) {
+                state = {
+                  subagentId,
+                  ...(subagentChildCtx.role ? { role: subagentChildCtx.role } : {}),
+                  startedAt: Date.now(),
+                  spawnEmitted: false,
+                  doneEmitted: false,
+                  isAsyncLauncher: true,
+                };
+                turn.subagentsById.set(subagentId, state);
+              } else if (!state.role && subagentChildCtx.role) {
+                state.role = subagentChildCtx.role;
+              }
+              subagentRole = state.role;
+              if (!state.spawnEmitted) {
+                state.spawnEmitted = true;
+                turn.onEvent({
+                  type: "subagent_spawn",
+                  subagentId: state.subagentId,
+                  ...(state.parentCallId ? { parentCallId: state.parentCallId } : {}),
+                  ...(state.role ? { role: state.role } : {}),
+                  ...(state.agentType ? { agentType: state.agentType } : {}),
+                  ...(state.promptPreview ? { promptPreview: state.promptPreview } : {}),
+                });
+              }
+              turn.toolSubagentMetaByCallId.set(u.toolCallId, {
+                isSubagentTool: true,
+                subagentId,
+                ...(subagentRole ? { subagentRole } : {}),
+              });
+            } else if (isSpawnTool) {
+              const spawnMeta = extractSubagentSpawnInputMeta(u.name, u.title, u.rawInput);
+              turn.subagentSpawnByParentCallId.set(u.toolCallId, {
+                ...(spawnMeta.role ? { role: spawnMeta.role } : {}),
+                ...(spawnMeta.agentType ? { agentType: spawnMeta.agentType } : {}),
+                ...(spawnMeta.promptPreview ? { promptPreview: spawnMeta.promptPreview } : {}),
+                isAsyncLauncher: spawnMeta.isAsyncLauncher,
+                startedAt: spawnMeta.startedAt,
+                ...(spawnMeta.explicitSubagentId ? { subagentId: spawnMeta.explicitSubagentId } : {}),
+              });
+              subagentRole = spawnMeta.role;
+              subagentPromptPreview = spawnMeta.promptPreview;
+              if (spawnMeta.explicitSubagentId) {
+                subagentId = spawnMeta.explicitSubagentId;
+                const existing = turn.subagentsById.get(subagentId);
+                const state: TrackedSubagentState = existing ?? {
+                  subagentId,
+                  parentCallId: u.toolCallId,
+                  ...(spawnMeta.role ? { role: spawnMeta.role } : {}),
+                  ...(spawnMeta.agentType ? { agentType: spawnMeta.agentType } : {}),
+                  ...(spawnMeta.promptPreview ? { promptPreview: spawnMeta.promptPreview } : {}),
+                  startedAt: spawnMeta.startedAt,
+                  spawnEmitted: false,
+                  doneEmitted: false,
+                  isAsyncLauncher: spawnMeta.isAsyncLauncher,
+                };
+                if (existing) {
+                  state.parentCallId = state.parentCallId ?? u.toolCallId;
+                  if (spawnMeta.role) state.role = spawnMeta.role;
+                  if (spawnMeta.agentType) state.agentType = spawnMeta.agentType;
+                  if (spawnMeta.promptPreview) state.promptPreview = spawnMeta.promptPreview;
+                }
+                turn.subagentsById.set(subagentId, state);
+                if (!state.spawnEmitted) {
+                  state.spawnEmitted = true;
+                  turn.onEvent({
+                    type: "subagent_spawn",
+                    subagentId: state.subagentId,
+                    parentCallId: u.toolCallId,
+                    ...(state.role ? { role: state.role } : {}),
+                    ...(state.agentType ? { agentType: state.agentType } : {}),
+                    ...(state.promptPreview ? { promptPreview: state.promptPreview } : {}),
+                  });
+                }
+              }
+            }
+
             const delegationInputMeta =
-              toolCategory === "delegate" ? extractDelegationMetaFromToolInput(u.rawInput) : {};
-            turn.roundToolCallIds.add(u.toolCallId);
+              !isSubagentTool && !isSpawnTool && toolCategory === "delegate"
+                ? extractDelegationMetaFromToolInput(u.rawInput, {
+                    toolName: u.name,
+                    toolTitle: u.title,
+                    currentSessionId: turn.hubSessionId,
+                  })
+                : {};
+            if (!isSubagentTool) {
+              turn.roundToolCallIds.add(u.toolCallId);
+            }
             turn.toolStartTimes.set(u.toolCallId, Date.now());
             turn.toolNamesByCallId.set(u.toolCallId, {
               ...(u.name ? { name: u.name } : {}),
@@ -2364,12 +2898,17 @@ export class AcpProviderAdapter {
                 ? { delegatedSessionId: delegationInputMeta.delegatedSessionId }
                 : {}),
               ...(delegationInputMeta.batchId ? { batchId: delegationInputMeta.batchId } : {}),
+              ...(isSubagentTool ? { isSubagentTool: true } : {}),
+              ...(subagentId ? { subagentId } : {}),
+              ...(subagentRole ? { subagentRole } : {}),
+              ...(subagentPromptPreview ? { subagentPromptPreview } : {}),
             });
-            emitFallbackPlanIfApplicable(u.toolCallId, u.name, u.title, u.rawInput);
+            if (!isSubagentTool) {
+              emitFallbackPlanIfApplicable(u.toolCallId, u.name, u.title, u.rawInput);
+            }
             break;
           }
           case "tool_call_update": {
-            turn.roundToolCallIds.add(u.toolCallId);
             const prevMeta = turn.toolNamesByCallId.get(u.toolCallId);
             const effName = u.name ?? prevMeta?.name;
             const effTitle = u.title ?? prevMeta?.title;
@@ -2383,6 +2922,25 @@ export class AcpProviderAdapter {
                 toolCategory: effCategory,
               });
             }
+
+            let trackedChildMeta = turn.toolSubagentMetaByCallId.get(u.toolCallId);
+            if (!trackedChildMeta) {
+              const parsed = parseSubagentCallId(u.toolCallId);
+              if (parsed) {
+                const state = turn.subagentsById.get(parsed.subagentId);
+                trackedChildMeta = {
+                  isSubagentTool: true,
+                  subagentId: parsed.subagentId,
+                  ...(state?.role ? { subagentRole: state.role } : {}),
+                };
+                turn.toolSubagentMetaByCallId.set(u.toolCallId, trackedChildMeta);
+              }
+            }
+            const isSubagentTool = Boolean(trackedChildMeta?.isSubagentTool);
+            if (!isSubagentTool) {
+              turn.roundToolCallIds.add(u.toolCallId);
+            }
+
             const updateToolKind =
               typeof (u as Record<string, unknown>).kind === "string"
                 ? String((u as Record<string, unknown>).kind)
@@ -2397,11 +2955,91 @@ export class AcpProviderAdapter {
             ) {
               turn.mutatingToolCallIds.add(u.toolCallId);
             }
-            emitFallbackPlanIfApplicable(u.toolCallId, effName, effTitle, u.rawInput);
+            if (!isSubagentTool) {
+              emitFallbackPlanIfApplicable(u.toolCallId, effName, effTitle, u.rawInput);
+            }
             if (u.status === "completed" || u.status === "failed") {
               const started = turn.toolStartTimes.get(u.toolCallId) ?? Date.now();
+              const durationMs = Math.max(0, Date.now() - started);
+
+              let resolvedSubagentId = trackedChildMeta?.subagentId;
+              let resolvedSubagentRole =
+                trackedChildMeta?.subagentRole ??
+                (resolvedSubagentId ? turn.subagentsById.get(resolvedSubagentId)?.role : undefined);
+
+              const spawnMeta = !isSubagentTool
+                ? turn.subagentSpawnByParentCallId.get(u.toolCallId)
+                : undefined;
+              if (spawnMeta) {
+                const outputSubagentId = extractSubagentIdFromOutput(u.rawOutput);
+                const subId =
+                  outputSubagentId ??
+                  spawnMeta.subagentId ??
+                  (!spawnMeta.isAsyncLauncher ? u.toolCallId : undefined);
+                if (subId) {
+                  spawnMeta.subagentId = subId;
+                  resolvedSubagentId = subId;
+                  const existing = turn.subagentsById.get(subId);
+                  const hadRoleBefore = Boolean(existing?.role);
+                  const state: TrackedSubagentState = existing ?? {
+                    subagentId: subId,
+                    parentCallId: u.toolCallId,
+                    ...(spawnMeta.role ? { role: spawnMeta.role } : {}),
+                    ...(spawnMeta.agentType ? { agentType: spawnMeta.agentType } : {}),
+                    ...(spawnMeta.promptPreview ? { promptPreview: spawnMeta.promptPreview } : {}),
+                    startedAt: spawnMeta.startedAt,
+                    spawnEmitted: false,
+                    doneEmitted: false,
+                    isAsyncLauncher: spawnMeta.isAsyncLauncher,
+                  };
+                  if (existing) {
+                    state.parentCallId = state.parentCallId ?? u.toolCallId;
+                    if (spawnMeta.role) state.role = spawnMeta.role;
+                    if (spawnMeta.agentType) state.agentType = spawnMeta.agentType;
+                    if (spawnMeta.promptPreview) state.promptPreview = spawnMeta.promptPreview;
+                  }
+                  turn.subagentsById.set(subId, state);
+                  resolvedSubagentRole = state.role;
+
+                  // Emit subagent_spawn on first discovery OR when spawn output newly enriches an earlier bare child-tool spawn
+                  if (!state.spawnEmitted || (!hadRoleBefore && Boolean(state.role))) {
+                    state.spawnEmitted = true;
+                    turn.onEvent({
+                      type: "subagent_spawn",
+                      subagentId: state.subagentId,
+                      parentCallId: u.toolCallId,
+                      ...(state.role ? { role: state.role } : {}),
+                      ...(state.agentType ? { agentType: state.agentType } : {}),
+                      ...(state.promptPreview ? { promptPreview: state.promptPreview } : {}),
+                    });
+                  }
+
+                  // For synchronous subagent tools (e.g. Claude Agent/Task) or failed launches, finalize immediately
+                  if ((!spawnMeta.isAsyncLauncher || u.status === "failed") && !state.doneEmitted) {
+                    state.doneEmitted = true;
+                    const summaryPreview = extractSubagentSummaryPreview(u.rawOutput);
+                    turn.onEvent({
+                      type: "subagent_done",
+                      subagentId: state.subagentId,
+                      parentCallId: u.toolCallId,
+                      ...(state.role ? { role: state.role } : {}),
+                      status: u.status === "failed" ? "failed" : "completed",
+                      durationMs,
+                      ...(summaryPreview ? { summaryPreview } : {}),
+                    });
+                  }
+                }
+              }
+
               const delegationOutputMeta =
-                effCategory === "delegate" ? extractDelegationMetaFromToolOutput(u.rawOutput) : {};
+                !isSubagentTool && !spawnMeta
+                  ? extractDelegationMetaFromToolOutput(u.rawOutput, {
+                      toolName: effName,
+                      toolTitle: effTitle,
+                      toolCategory: effCategory,
+                      currentSessionId: turn.hubSessionId,
+                    })
+                  : {};
               turn.onEvent({
                 type: "tool_end",
                 callId: u.toolCallId,
@@ -2410,12 +3048,15 @@ export class AcpProviderAdapter {
                     ? u.rawOutput
                     : JSON.stringify(u.rawOutput ?? {}),
                 isError: u.status === "failed",
-                durationMs: Math.max(0, Date.now() - started),
+                durationMs,
                 toolCategory: effCategory,
                 ...(delegationOutputMeta.delegatedSessionId
                   ? { delegatedSessionId: delegationOutputMeta.delegatedSessionId }
                   : {}),
                 ...(delegationOutputMeta.batchId ? { batchId: delegationOutputMeta.batchId } : {}),
+                ...(isSubagentTool ? { isSubagentTool: true } : {}),
+                ...(resolvedSubagentId ? { subagentId: resolvedSubagentId } : {}),
+                ...(resolvedSubagentRole ? { subagentRole: resolvedSubagentRole } : {}),
               });
             }
             break;
@@ -2678,9 +3319,17 @@ export class AcpProviderAdapter {
           }
         : undefined;
 
-    // 1. Already live in this warm ACP process -> direct reuse with zero overhead
+    const requestedHubMcpUrl = (opts.mcpServers ?? []).find(
+      (srv): srv is Extract<McpServerConfig, { type: "http" }> =>
+        srv.type === "http" && srv.name === "nous-hub",
+    )?.url;
+
+    // 1. Already live in this warm ACP process -> direct reuse ONLY if Hub MCP session URL matches
     if (opts.nativeSessionRef && entry.knownSessions.has(opts.nativeSessionRef)) {
-      return { sessionId: opts.nativeSessionRef, resumed: true };
+      const boundHubUrl = entry.sessionHubMcpUrls.get(opts.nativeSessionRef);
+      if (!requestedHubMcpUrl || !boundHubUrl || boundHubUrl === requestedHubMcpUrl) {
+        return { sessionId: opts.nativeSessionRef, resumed: true };
+      }
     }
 
     // 2. Try native resume / loadSession when agent advertises support
@@ -2698,6 +3347,9 @@ export class AcpProviderAdapter {
             req as acp.ResumeSessionRequest,
           )) as acp.ResumeSessionResponse | undefined;
           entry.knownSessions.add(opts.nativeSessionRef);
+          if (requestedHubMcpUrl) {
+            entry.sessionHubMcpUrls.set(opts.nativeSessionRef, requestedHubMcpUrl);
+          }
           this.recordSessionConfigOptions(entry, opts.nativeSessionRef, resp?.configOptions);
           if (nativeSystemPrompt) {
             entry.systemPromptAppliedSessions.add(opts.nativeSessionRef);
@@ -2721,6 +3373,9 @@ export class AcpProviderAdapter {
             req as acp.LoadSessionRequest,
           )) as acp.LoadSessionResponse | undefined;
           entry.knownSessions.add(opts.nativeSessionRef);
+          if (requestedHubMcpUrl) {
+            entry.sessionHubMcpUrls.set(opts.nativeSessionRef, requestedHubMcpUrl);
+          }
           this.recordSessionConfigOptions(entry, opts.nativeSessionRef, resp?.configOptions);
           if (nativeSystemPrompt) {
             entry.systemPromptAppliedSessions.add(opts.nativeSessionRef);
@@ -2743,6 +3398,9 @@ export class AcpProviderAdapter {
       newReq as acp.NewSessionRequest,
     );
     entry.knownSessions.add(created.sessionId);
+    if (requestedHubMcpUrl) {
+      entry.sessionHubMcpUrls.set(created.sessionId, requestedHubMcpUrl);
+    }
     this.recordSessionConfigOptions(entry, created.sessionId, created.configOptions);
     if (nativeSystemPrompt) {
       entry.systemPromptAppliedSessions.add(created.sessionId);

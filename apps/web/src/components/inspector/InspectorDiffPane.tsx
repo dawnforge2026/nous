@@ -1,16 +1,204 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import * as Popover from "@radix-ui/react-popover";
 import { toast } from "sonner";
-import { RefreshCw } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  FolderGit2,
+  GitBranch,
+  GitCompare,
+  Link2,
+  Loader2,
+  RefreshCw,
+} from "lucide-react";
 import {
   hubFetch,
+  type ProjectSummary,
   type SessionSummary,
+  type SessionWorkspaceOrigin,
+  type SessionWorkspaceSummary,
+  type SessionWorkspacesResponse,
   type WorktreeLiveDiffResponse,
 } from "../../lib/api.js";
 import { resolveCheckpointDiffRefs } from "../../lib/chat-stream.js";
 import type { DiffReviewDispatchMode } from "../../lib/diff-review.js";
+import { useImeCompositionGuard } from "../../lib/ime.js";
 import { isSessionTurnActive } from "../../lib/rollback-ux.js";
 import { DiffViewerPanel } from "../DiffViewerPanel.js";
-import type { CheckpointItem, InspectorDiffMode } from "./helpers.js";
+import { getPathBasename, type CheckpointItem, type InspectorDiffMode } from "./helpers.js";
+
+const CUSTOM_REF_SENTINEL = "__nous_custom_ref__";
+
+export function workspaceSelectionKey(nodeId: string, worktreePath: string): string {
+  return `${nodeId.trim()}::${worktreePath.trim()}`;
+}
+
+export function formatWorkspaceOriginBadge(
+  origin: SessionWorkspaceOrigin,
+  isPrimary: boolean,
+): { label: string; className: string } {
+  if (origin === "child") {
+    return { label: "子会话", className: "ui-badge ui-badge-accent" };
+  }
+  if (origin === "workstream") {
+    return { label: "同事项", className: "ui-badge" };
+  }
+  if (isPrimary) {
+    return { label: "主工作区", className: "ui-badge ui-badge-ok" };
+  }
+  return { label: "会话关联", className: "ui-badge" };
+}
+
+export function buildSyntheticWorkspaceSummary(params: {
+  session: SessionSummary | null;
+  nodeId: string;
+  worktreePath: string;
+  baseRef: string;
+}): SessionWorkspaceSummary {
+  const { session, nodeId, worktreePath, baseRef } = params;
+  const now = Date.now();
+  return {
+    sessionId: session?.id ?? "standalone",
+    sessionTitle: session?.title ?? null,
+    botId: session?.botId ?? null,
+    origin: "session",
+    nodeId,
+    repoPath: worktreePath,
+    repoName: getPathBasename(worktreePath),
+    worktreePath,
+    projectId: session?.projectId ?? null,
+    worktreeId: session?.worktreeId ?? null,
+    branchName: session?.branchName ?? null,
+    baseRef: baseRef || "HEAD",
+    isPrimary: Boolean(session && session.worktreePath === worktreePath),
+    source: "session_init",
+    firstSeenAt: session?.createdAt ?? now,
+    lastSeenAt: session?.updatedAt ?? now,
+    currentBranch: session?.branchName ?? null,
+    ahead: 0,
+    behind: 0,
+    dirtyCount: 0,
+    availableBaseRefs: baseRef && baseRef !== "HEAD" ? [baseRef, "HEAD"] : ["HEAD"],
+    liveGit: null,
+  };
+}
+
+export function resolveActiveDiffWorkspace(params: {
+  workspaces: readonly SessionWorkspaceSummary[];
+  selectedKey: string | null;
+  initialWorktreePath: string | null;
+  effectiveNodeId: string | null;
+  effectiveWorktreePath: string | null;
+  effectiveBaseRef: string;
+  session: SessionSummary | null;
+}): SessionWorkspaceSummary | null {
+  const {
+    workspaces,
+    selectedKey,
+    initialWorktreePath,
+    effectiveNodeId,
+    effectiveWorktreePath,
+    effectiveBaseRef,
+    session,
+  } = params;
+
+  if (selectedKey) {
+    const matchedSelected = workspaces.find(
+      (w) => workspaceSelectionKey(w.nodeId, w.worktreePath) === selectedKey,
+    );
+    if (matchedSelected) return matchedSelected;
+  }
+
+  if (initialWorktreePath) {
+    const matchedInitial = workspaces.find(
+      (w) =>
+        w.worktreePath === initialWorktreePath &&
+        (!effectiveNodeId || w.nodeId === effectiveNodeId),
+    );
+    if (matchedInitial) return matchedInitial;
+    if (effectiveNodeId) {
+      return buildSyntheticWorkspaceSummary({
+        session,
+        nodeId: effectiveNodeId,
+        worktreePath: initialWorktreePath,
+        baseRef: effectiveBaseRef,
+      });
+    }
+  }
+
+  if (workspaces.length > 0) {
+    return workspaces[0]!;
+  }
+
+  if (effectiveWorktreePath && effectiveNodeId) {
+    return buildSyntheticWorkspaceSummary({
+      session,
+      nodeId: effectiveNodeId,
+      worktreePath: effectiveWorktreePath,
+      baseRef: effectiveBaseRef,
+    });
+  }
+
+  return null;
+}
+
+export function resolveEffectiveBaseRefForWorkspace(params: {
+  workspace: SessionWorkspaceSummary | null;
+  baseRefOverrides: Readonly<Record<string, string>>;
+  fallbackBaseRef: string;
+}): string {
+  const { workspace, baseRefOverrides, fallbackBaseRef } = params;
+  if (workspace) {
+    const key = workspaceSelectionKey(workspace.nodeId, workspace.worktreePath);
+    const override = baseRefOverrides[key]?.trim();
+    if (override) return override;
+    const wtBase = workspace.baseRef?.trim();
+    if (wtBase) return wtBase;
+  }
+  const fb = fallbackBaseRef?.trim();
+  return fb || "HEAD";
+}
+
+export function buildBaseRefOptions(params: {
+  workspace: SessionWorkspaceSummary | null;
+  fallbackBaseRef: string;
+  activeBaseRef: string;
+}): Array<{ value: string; label: string }> {
+  const { workspace, fallbackBaseRef, activeBaseRef } = params;
+  const defaultRef = workspace?.baseRef?.trim() || fallbackBaseRef?.trim() || "HEAD";
+  const options: Array<{ value: string; label: string }> = [];
+  const seen = new Set<string>();
+
+  const pushRef = (ref: string | null | undefined, isDefault = false) => {
+    const clean = typeof ref === "string" ? ref.trim() : "";
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    options.push({
+      value: clean,
+      label: isDefault && clean !== "HEAD" ? `${clean} (默认)` : clean,
+    });
+  };
+
+  pushRef(defaultRef, true);
+  pushRef(activeBaseRef, false);
+  pushRef("HEAD", false);
+
+  const liveRefs =
+    workspace?.availableBaseRefs && workspace.availableBaseRefs.length > 0
+      ? workspace.availableBaseRefs
+      : workspace?.liveGit?.availableBaseRefs ?? [];
+  if (liveRefs.length > 0) {
+    for (const ref of liveRefs) {
+      pushRef(ref, false);
+    }
+  } else {
+    pushRef(fallbackBaseRef, false);
+    pushRef("main", false);
+    pushRef("dev", false);
+  }
+
+  return options;
+}
 
 export interface InspectorDiffPaneProps {
   active: boolean;
@@ -47,7 +235,93 @@ export function InspectorDiffPane({
   onSendReviewComments,
   onRefresh,
 }: InspectorDiffPaneProps) {
-  const hasSessionCheckpointsSupport = Boolean(session && session.worktreePath && !initialWorktreePath);
+  const [workspaces, setWorkspaces] = useState<SessionWorkspaceSummary[]>([]);
+  const [workspacesLoading, setWorkspacesLoading] = useState(false);
+  const [selectedWorkspaceKey, setSelectedWorkspaceKey] = useState<string | null>(null);
+  const [baseRefOverrides, setBaseRefOverrides] = useState<Record<string, string>>({});
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [bindPanelOpen, setBindPanelOpen] = useState(false);
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [projectsLoading, setProjectsLoading] = useState(false);
+  const [bindPathDraft, setBindPathDraft] = useState("");
+  const [bindBaseRefDraft, setBindBaseRefDraft] = useState("");
+  const [bindingWorkspace, setBindingWorkspace] = useState(false);
+  const [customRefOpen, setCustomRefOpen] = useState(false);
+  const [customRefDraft, setCustomRefDraft] = useState("");
+
+  const bindPathIme = useImeCompositionGuard();
+  const bindBaseIme = useImeCompositionGuard();
+  const customRefIme = useImeCompositionGuard();
+
+  const activeWorkspace = useMemo(
+    () =>
+      resolveActiveDiffWorkspace({
+        workspaces,
+        selectedKey: selectedWorkspaceKey,
+        initialWorktreePath,
+        effectiveNodeId,
+        effectiveWorktreePath,
+        effectiveBaseRef,
+        session,
+      }),
+    [
+      workspaces,
+      selectedWorkspaceKey,
+      initialWorktreePath,
+      effectiveNodeId,
+      effectiveWorktreePath,
+      effectiveBaseRef,
+      session,
+    ],
+  );
+
+  const targetNodeId = activeWorkspace?.nodeId ?? effectiveNodeId;
+  const targetWorktreePath = activeWorkspace?.worktreePath ?? effectiveWorktreePath;
+  const targetWorkspaceKey =
+    targetNodeId && targetWorktreePath
+      ? workspaceSelectionKey(targetNodeId, targetWorktreePath)
+      : null;
+
+  const activeBaseRef = useMemo(
+    () =>
+      resolveEffectiveBaseRefForWorkspace({
+        workspace: activeWorkspace,
+        baseRefOverrides,
+        fallbackBaseRef: effectiveBaseRef,
+      }),
+    [activeWorkspace, baseRefOverrides, effectiveBaseRef],
+  );
+
+  const baseRefOptions = useMemo(
+    () =>
+      buildBaseRefOptions({
+        workspace: activeWorkspace,
+        fallbackBaseRef: effectiveBaseRef,
+        activeBaseRef,
+      }),
+    [activeWorkspace, effectiveBaseRef, activeBaseRef],
+  );
+
+  const liveBranchName =
+    activeWorkspace?.currentBranch ??
+    activeWorkspace?.liveGit?.currentBranch ??
+    activeWorkspace?.branchName ??
+    session?.branchName ??
+    null;
+  const liveAhead = activeWorkspace?.liveGit?.ahead ?? activeWorkspace?.ahead ?? 0;
+  const liveBehind = activeWorkspace?.liveGit?.behind ?? activeWorkspace?.behind ?? 0;
+  const liveDirtyCount = activeWorkspace?.liveGit?.dirtyCount ?? activeWorkspace?.dirtyCount ?? 0;
+
+  const isPrimarySessionWorktree = Boolean(
+    session &&
+      session.worktreePath &&
+      targetWorktreePath === session.worktreePath &&
+      targetNodeId === session.nodeId,
+  );
+  const hasSessionCheckpointsSupport = Boolean(
+    isPrimarySessionWorktree && (!initialWorktreePath || initialWorktreePath === session?.worktreePath),
+  );
+
   const [diffMode, setDiffMode] = useState<InspectorDiffMode>(() => {
     if (initialDiffMode && (hasSessionCheckpointsSupport || initialDiffMode !== "checkpoint")) {
       return initialDiffMode;
@@ -67,6 +341,7 @@ export function InspectorDiffPane({
   const [diffError, setDiffError] = useState<string | null>(null);
   const [rollingBack, setRollingBack] = useState(false);
   const diffReqSeqRef = useRef(0);
+  const workspacesReqSeqRef = useRef(0);
   const loadedDiffTargetRef = useRef<string>("");
   const fromRefRef = useRef(fromRef);
   fromRefRef.current = fromRef;
@@ -74,7 +349,86 @@ export function InspectorDiffPane({
   toRefRef.current = toRef;
   const prevInitialDiffRangeRef = useRef(initialDiffRange);
 
-  // Sync diff mode cleanly when caller updates initialDiffMode / initialDiffRange / initialWorktreePath
+  // Reset per-session workspace switcher & baseRef overrides when switching sessions
+  useEffect(() => {
+    setWorkspaces([]);
+    setSelectedWorkspaceKey(null);
+    setBaseRefOverrides({});
+    setBindPanelOpen(false);
+    setSwitcherOpen(false);
+    setCustomRefOpen(false);
+    setCustomRefDraft("");
+  }, [session?.id]);
+
+  // Reset selectedWorkspaceKey if caller opens a specific initialWorktreePath
+  useEffect(() => {
+    if (initialWorktreePath) {
+      setSelectedWorkspaceKey(null);
+    }
+  }, [initialWorktreePath]);
+
+  const loadSessionWorkspaces = useCallback(
+    async (sessionId: string) => {
+      const seq = ++workspacesReqSeqRef.current;
+      setWorkspacesLoading(true);
+      try {
+        const res = await hubFetch<SessionWorkspacesResponse>(
+          hubUrl,
+          `/api/v1/sessions/${encodeURIComponent(sessionId)}/workspaces?includeRelated=true`,
+        );
+        if (seq !== workspacesReqSeqRef.current) return;
+        setWorkspaces(Array.isArray(res.workspaces) ? res.workspaces : []);
+      } catch {
+        if (seq !== workspacesReqSeqRef.current) return;
+        // Graceful degradation: InspectorDiffPane still falls back to session/project props
+      } finally {
+        if (seq === workspacesReqSeqRef.current) {
+          setWorkspacesLoading(false);
+        }
+      }
+    },
+    [hubUrl],
+  );
+
+  useEffect(() => {
+    if (!active || !session?.id) return;
+    void loadSessionWorkspaces(session.id);
+  }, [
+    active,
+    session?.id,
+    session?.worktreePath,
+    session?.branchName,
+    session?.workstreamId,
+    session?.turnCount,
+    sessionCheckpointTick,
+    loadSessionWorkspaces,
+  ]);
+
+  // Load registered projects lazily when opening the Bind Workspace panel
+  useEffect(() => {
+    if (!bindPanelOpen || !session) return;
+    let cancelled = false;
+    setProjectsLoading(true);
+    void hubFetch<{ projects: ProjectSummary[] }>(hubUrl, "/api/v1/projects")
+      .then((res) => {
+        if (!cancelled) {
+          const all = Array.isArray(res.projects) ? res.projects : [];
+          // Prefer projects on the session's node
+          setProjects(all.filter((p) => p.nodeId === session.nodeId));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setProjects([]);
+      })
+      .finally(() => {
+        if (!cancelled) setProjectsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [bindPanelOpen, hubUrl, session?.id, session?.nodeId]);
+
+  // Sync diff mode cleanly when caller updates initialDiffMode / initialDiffRange / worktree target
   useEffect(() => {
     if (!hasSessionCheckpointsSupport) {
       if (initialDiffMode && initialDiffMode !== "checkpoint") {
@@ -100,7 +454,7 @@ export function InspectorDiffPane({
     setDiffError(null);
     setFromRef("HEAD");
     setToRef("");
-  }, [session?.id, effectiveWorktreePath]);
+  }, [session?.id, targetNodeId, targetWorktreePath]);
 
   // Clear cached mergeBaseOid when leaving vs_base mode
   useEffect(() => {
@@ -154,11 +508,11 @@ export function InspectorDiffPane({
 
   const loadLiveWorktreeDiff = useCallback(
     async (
-      targetNodeId: string,
-      worktreePath: string,
+      nodeIdArg: string,
+      worktreePathArg: string,
       mode: "working_tree" | "staged" | "vs_base",
       baseRef?: string,
-      opts?: { silent?: boolean },
+      opts?: { silent?: boolean; sessionId?: string | null },
     ) => {
       const silent = Boolean(opts?.silent);
       const seq = ++diffReqSeqRef.current;
@@ -169,14 +523,21 @@ export function InspectorDiffPane({
       }
       setDiffError(null);
       try {
-        const qs = new URLSearchParams({ worktreePath, mode });
+        const qs = new URLSearchParams({ worktreePath: worktreePathArg, mode });
         if (mode === "vs_base" && baseRef) {
-          qs.set("base", baseRef);
+          qs.set("baseRef", baseRef);
         }
-        const res = await hubFetch<WorktreeLiveDiffResponse>(
-          hubUrl,
-          `/api/v1/nodes/${encodeURIComponent(targetNodeId)}/worktrees/live-diff?${qs.toString()}`,
-        );
+        let endpoint: string;
+        if (opts?.sessionId) {
+          qs.set("nodeId", nodeIdArg);
+          endpoint = `/api/v1/sessions/${encodeURIComponent(opts.sessionId)}/diff?${qs.toString()}`;
+        } else {
+          if (mode === "vs_base" && baseRef) {
+            qs.set("base", baseRef);
+          }
+          endpoint = `/api/v1/nodes/${encodeURIComponent(nodeIdArg)}/worktrees/live-diff?${qs.toString()}`;
+        }
+        const res = await hubFetch<WorktreeLiveDiffResponse>(hubUrl, endpoint);
         if (seq !== diffReqSeqRef.current) return;
         const nextDiff = res.diff ?? "";
         setRawDiff((prev) => (prev === nextDiff ? prev : nextDiff));
@@ -198,11 +559,11 @@ export function InspectorDiffPane({
     [hubUrl],
   );
 
-  // Auto-load & silent background refresh ONLY when active session/worktree/mode/turnCount/checkpoint changes
+  // Auto-load & silent background refresh ONLY when active session/worktree/mode/baseRef/turnCount/checkpoint changes
   // (NEVER subscribes to global eventTick so activity on other bots/sessions cannot flicker this Diff drawer)
   useEffect(() => {
     if (!active) return;
-    if (!effectiveWorktreePath || !effectiveNodeId) {
+    if (!targetWorktreePath || !targetNodeId) {
       loadedDiffTargetRef.current = "";
       setRawDiff("");
       setLiveDiffMergeBaseOid(null);
@@ -214,13 +575,14 @@ export function InspectorDiffPane({
     let cancelled = false;
     const effectiveMode: InspectorDiffMode =
       diffMode === "checkpoint" && !hasSessionCheckpointsSupport ? "working_tree" : diffMode;
-    const targetKey = `${session?.id ?? ""}|${effectiveNodeId}|${effectiveWorktreePath}|${effectiveMode}`;
+    const targetKey = `${session?.id ?? ""}|${targetNodeId}|${targetWorktreePath}|${effectiveMode}|${effectiveMode === "vs_base" ? activeBaseRef : ""}`;
     const silent = loadedDiffTargetRef.current === targetKey;
     loadedDiffTargetRef.current = targetKey;
 
     if (effectiveMode !== "checkpoint") {
-      void loadLiveWorktreeDiff(effectiveNodeId, effectiveWorktreePath, effectiveMode, effectiveBaseRef, {
+      void loadLiveWorktreeDiff(targetNodeId, targetWorktreePath, effectiveMode, activeBaseRef, {
         silent,
+        sessionId: session?.id ?? null,
       });
       if (hasSessionCheckpointsSupport && session) {
         void hubFetch<{ checkpoints: CheckpointItem[] }>(
@@ -288,15 +650,75 @@ export function InspectorDiffPane({
     session?.worktreePath,
     session?.turnCount,
     sessionCheckpointTick,
-    effectiveNodeId,
-    effectiveWorktreePath,
-    effectiveBaseRef,
+    targetNodeId,
+    targetWorktreePath,
+    activeBaseRef,
     hasSessionCheckpointsSupport,
     hubUrl,
     initialDiffRange,
     loadCheckpointDiff,
     loadLiveWorktreeDiff,
   ]);
+
+  async function handleBindWorkspace(payload: {
+    projectId?: string;
+    worktreePath?: string;
+    baseRef?: string;
+  }) {
+    if (!session) return;
+    setBindingWorkspace(true);
+    try {
+      const res = await hubFetch<{ session: SessionSummary }>(
+        hubUrl,
+        `/api/v1/sessions/${encodeURIComponent(session.id)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(payload),
+        },
+      );
+      toast.success("工作区已绑定到当前会话");
+      setBindPanelOpen(false);
+      setSwitcherOpen(false);
+      setBindPathDraft("");
+      setBindBaseRefDraft("");
+      if (res.session?.worktreePath) {
+        setSelectedWorkspaceKey(
+          workspaceSelectionKey(res.session.nodeId, res.session.worktreePath),
+        );
+      }
+      await loadSessionWorkspaces(session.id);
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "绑定工作区失败");
+    } finally {
+      setBindingWorkspace(false);
+    }
+  }
+
+  function handleSelectBaseRef(nextRef: string) {
+    if (nextRef === CUSTOM_REF_SENTINEL) {
+      setCustomRefDraft(activeBaseRef);
+      setCustomRefOpen(true);
+      return;
+    }
+    const clean = nextRef.trim();
+    if (!clean || !targetWorkspaceKey) return;
+    setCustomRefOpen(false);
+    setBaseRefOverrides((prev) => ({ ...prev, [targetWorkspaceKey]: clean }));
+    if (diffMode !== "vs_base") {
+      setDiffMode("vs_base");
+    }
+  }
+
+  function handleApplyCustomRef() {
+    const clean = customRefDraft.trim();
+    if (!clean || !targetWorkspaceKey) return;
+    setBaseRefOverrides((prev) => ({ ...prev, [targetWorkspaceKey]: clean }));
+    setCustomRefOpen(false);
+    if (diffMode !== "vs_base") {
+      setDiffMode("vs_base");
+    }
+  }
 
   async function handleRollbackToRef() {
     if (!session || !toRef || toRef === "WORKING_TREE") return;
@@ -323,7 +745,10 @@ export function InspectorDiffPane({
   }
 
   function handleManualRefreshDiff() {
-    if (!effectiveWorktreePath || !effectiveNodeId) return;
+    if (session?.id) {
+      void loadSessionWorkspaces(session.id);
+    }
+    if (!targetWorktreePath || !targetNodeId) return;
     const silent = loadedDiffTargetRef.current !== "";
     if (diffMode === "checkpoint" && hasSessionCheckpointsSupport) {
       if (session && fromRef && toRef) {
@@ -331,8 +756,9 @@ export function InspectorDiffPane({
       }
     } else {
       const liveMode = diffMode === "checkpoint" ? "working_tree" : diffMode;
-      void loadLiveWorktreeDiff(effectiveNodeId, effectiveWorktreePath, liveMode, effectiveBaseRef, {
+      void loadLiveWorktreeDiff(targetNodeId, targetWorktreePath, liveMode, activeBaseRef, {
         silent,
+        sessionId: session?.id ?? null,
       });
     }
   }
@@ -354,7 +780,7 @@ export function InspectorDiffPane({
       : diffMode === "staged"
         ? "暂存区 (Staged) 暂无已暂存改动。"
         : diffMode === "vs_base"
-          ? `当前分支相对 ${effectiveBaseRef} 暂无差异。`
+          ? `当前分支相对 ${activeBaseRef} 暂无差异。`
           : "当前两个快照之间无文件变更。";
 
   const reviewSessionId =
@@ -366,16 +792,471 @@ export function InspectorDiffPane({
       : diffMode === "staged"
         ? "已暂存 (Staged)"
         : diffMode === "vs_base"
-          ? `相对 ${effectiveBaseRef}`
+          ? `相对 ${activeBaseRef}`
           : fromRef && toRef
             ? `快照 ${fromRef} → ${toRef}`
             : "快照对比";
 
+  const activeOriginBadge = activeWorkspace
+    ? formatWorkspaceOriginBadge(activeWorkspace.origin, activeWorkspace.isPrimary)
+    : null;
+
+  const bindWorkspaceForm = session ? (
+    <div
+      data-testid="diff-bind-workspace-panel"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: 8,
+        padding: 10,
+        borderRadius: "var(--radius-md)",
+        border: "1px solid var(--border-hairline)",
+        background: "var(--bg-surface)",
+      }}
+    >
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+        <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-primary)" }}>
+          绑定 Git 工作区到当前会话
+        </span>
+        <button
+          type="button"
+          className="ui-btn ui-btn-ghost ui-btn-xs"
+          onClick={() => setBindPanelOpen(false)}
+        >
+          收起
+        </button>
+      </div>
+
+      {projectsLoading ? (
+        <div style={{ fontSize: 11.5, color: "var(--text-muted)", display: "flex", alignItems: "center", gap: 6 }}>
+          <Loader2 size={12} className="animate-spin" />
+          <span>加载节点项目…</span>
+        </div>
+      ) : projects.length > 0 ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>快速选择已注册项目</span>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+            {projects.map((proj) => (
+              <button
+                key={proj.id}
+                type="button"
+                className="ui-btn ui-btn-xs"
+                disabled={bindingWorkspace}
+                title={proj.repoPath}
+                onClick={() => void handleBindWorkspace({ projectId: proj.id })}
+              >
+                <FolderGit2 size={11} />
+                <span>{proj.name}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>或输入节点上的 Git 工作目录路径</span>
+        <input
+          type="text"
+          className="ui-input mono"
+          style={{ fontSize: 11.5, padding: "5px 8px" }}
+          placeholder="/path/to/repo-or-worktree"
+          value={bindPathDraft}
+          onChange={(e) => setBindPathDraft(e.target.value)}
+          {...bindPathIme.compositionProps}
+          onKeyDown={(e) => {
+            if (bindPathIme.isImeEnterOrComposing(e)) return;
+            if (e.key === "Enter" && bindPathDraft.trim()) {
+              e.preventDefault();
+              void handleBindWorkspace({
+                worktreePath: bindPathDraft.trim(),
+                ...(bindBaseRefDraft.trim() ? { baseRef: bindBaseRefDraft.trim() } : {}),
+              });
+            }
+          }}
+        />
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <input
+            type="text"
+            className="ui-input mono"
+            style={{ fontSize: 11.5, padding: "5px 8px", flex: 1 }}
+            placeholder="可选基线 Ref（如 main / origin/release/...）"
+            value={bindBaseRefDraft}
+            onChange={(e) => setBindBaseRefDraft(e.target.value)}
+            {...bindBaseIme.compositionProps}
+            onKeyDown={(e) => {
+              if (bindBaseIme.isImeEnterOrComposing(e)) return;
+              if (e.key === "Enter" && bindPathDraft.trim()) {
+                e.preventDefault();
+                void handleBindWorkspace({
+                  worktreePath: bindPathDraft.trim(),
+                  ...(bindBaseRefDraft.trim() ? { baseRef: bindBaseRefDraft.trim() } : {}),
+                });
+              }
+            }}
+          />
+          <button
+            type="button"
+            className="ui-btn ui-btn-primary ui-btn-xs"
+            disabled={!bindPathDraft.trim() || bindingWorkspace}
+            onClick={() =>
+              void handleBindWorkspace({
+                worktreePath: bindPathDraft.trim(),
+                ...(bindBaseRefDraft.trim() ? { baseRef: bindBaseRefDraft.trim() } : {}),
+              })
+            }
+          >
+            {bindingWorkspace ? <Loader2 size={11} className="animate-spin" /> : <Link2 size={11} />}
+            <span>绑定</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   return (
     <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
-      {!effectiveWorktreePath || !effectiveNodeId ? (
-        <div style={{ padding: 20, fontSize: 13, color: "var(--text-muted)", lineHeight: 1.7 }}>
-          当前视图未关联 Git 工作目录。请打开一个绑定了项目的会话，或进入左侧 <strong>Projects 项目</strong> 选择任意 Worktree 查看实时 Diff 与时光机回滚。
+      {/* Persistent Multi-Repo / Worktree + Live Branch + Base Ref Top Bar */}
+      {(session || targetWorktreePath) && (
+        <div
+          data-testid="inspector-diff-workspace-bar"
+          style={{
+            padding: "7px 12px",
+            borderBottom: "1px solid var(--border-hairline)",
+            background: "var(--bg-subtle)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 6,
+            flexShrink: 0,
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 6,
+              flexWrap: "wrap",
+            }}
+          >
+            {/* 1. Repo / Worktree Switcher */}
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
+              {activeWorkspace ? (
+                <Popover.Root open={switcherOpen} onOpenChange={setSwitcherOpen}>
+                  <Popover.Trigger asChild>
+                    <button
+                      type="button"
+                      data-testid="diff-workspace-switcher"
+                      className="ui-btn ui-btn-xs"
+                      title={`${activeWorkspace.worktreePath}${activeWorkspace.repoPath !== activeWorkspace.worktreePath ? ` (仓库: ${activeWorkspace.repoPath})` : ""}`}
+                      style={{ maxWidth: 240, gap: 5 }}
+                    >
+                      <FolderGit2 size={12} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                      <span
+                        style={{
+                          fontWeight: 600,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {activeWorkspace.repoName}
+                      </span>
+                      {activeOriginBadge && activeWorkspace.origin !== "session" && (
+                        <span className={activeOriginBadge.className} style={{ fontSize: 10 }}>
+                          {activeOriginBadge.label}
+                        </span>
+                      )}
+                      {workspaces.length > 1 && (
+                        <span className="mono" style={{ fontSize: 10, color: "var(--text-faint)" }}>
+                          ({workspaces.length})
+                        </span>
+                      )}
+                      <ChevronDown size={11} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                    </button>
+                  </Popover.Trigger>
+                  <Popover.Portal>
+                    <Popover.Content
+                      className="radix-menu"
+                      sideOffset={5}
+                      align="start"
+                      style={{
+                        width: 340,
+                        maxWidth: "calc(100vw - 24px)",
+                        padding: 6,
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 4,
+                        zIndex: 75,
+                      }}
+                    >
+                      <div
+                        style={{
+                          padding: "3px 6px 5px",
+                          fontSize: 11,
+                          fontWeight: 600,
+                          color: "var(--text-muted)",
+                          borderBottom: "1px solid var(--border-hairline)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                        }}
+                      >
+                        <span>关联仓库与 Worktree ({Math.max(workspaces.length, 1)})</span>
+                        {workspacesLoading && <Loader2 size={11} className="animate-spin" />}
+                      </div>
+
+                      <div style={{ maxHeight: 260, overflowY: "auto", display: "flex", flexDirection: "column", gap: 2 }}>
+                        {(workspaces.length > 0 ? workspaces : [activeWorkspace]).map((ws) => {
+                          const key = workspaceSelectionKey(ws.nodeId, ws.worktreePath);
+                          const isSelected = key === targetWorkspaceKey;
+                          const badge = formatWorkspaceOriginBadge(ws.origin, ws.isPrimary);
+                          const branchLabel =
+                            ws.currentBranch ?? ws.liveGit?.currentBranch ?? ws.branchName ?? "HEAD";
+                          const dirty = ws.liveGit?.dirtyCount ?? ws.dirtyCount ?? 0;
+                          return (
+                            <button
+                              key={key}
+                              type="button"
+                              data-testid="diff-workspace-option"
+                              title={ws.worktreePath}
+                              onClick={() => {
+                                setSelectedWorkspaceKey(key);
+                                setSwitcherOpen(false);
+                              }}
+                              style={{
+                                border: "none",
+                                borderRadius: "var(--radius-sm)",
+                                padding: "6px 8px",
+                                textAlign: "left",
+                                cursor: "pointer",
+                                background: isSelected ? "var(--accent-soft)" : "transparent",
+                                color: "var(--text-primary)",
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 3,
+                              }}
+                            >
+                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                                  {isSelected ? (
+                                    <Check size={12} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+                                  ) : (
+                                    <FolderGit2 size={12} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+                                  )}
+                                  <span
+                                    style={{
+                                      fontSize: 12,
+                                      fontWeight: 600,
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {ws.repoName}
+                                  </span>
+                                  <span className={badge.className} style={{ fontSize: 10, flexShrink: 0 }}>
+                                    {badge.label}
+                                  </span>
+                                </div>
+                                <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                                  <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                                    {branchLabel}
+                                  </span>
+                                  {dirty > 0 && (
+                                    <span className="ui-badge ui-badge-warn mono" style={{ fontSize: 10 }}>
+                                      {dirty}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              <div
+                                className="mono"
+                                style={{
+                                  fontSize: 10.5,
+                                  color: "var(--text-faint)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {ws.worktreePath}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {session && (
+                        <div style={{ borderTop: "1px solid var(--border-hairline)", paddingTop: 5 }}>
+                          <button
+                            type="button"
+                            data-testid="diff-bind-workspace-btn"
+                            className="ui-btn ui-btn-ghost ui-btn-xs"
+                            style={{ width: "100%", justifyContent: "flex-start" }}
+                            onClick={() => {
+                              setSwitcherOpen(false);
+                              setBindPanelOpen((v) => !v);
+                            }}
+                          >
+                            <Link2 size={12} />
+                            <span>绑定或切换主工作区…</span>
+                          </button>
+                        </div>
+                      )}
+                    </Popover.Content>
+                  </Popover.Portal>
+                </Popover.Root>
+              ) : (
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>未绑定工作区</span>
+                  {session && (
+                    <button
+                      type="button"
+                      data-testid="diff-bind-workspace-btn"
+                      className="ui-btn ui-btn-primary ui-btn-xs"
+                      onClick={() => setBindPanelOpen((v) => !v)}
+                    >
+                      <Link2 size={11} />
+                      <span>绑定工作区</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* 2. Live Git Branch + Ahead/Behind Pill */}
+              {activeWorkspace && (
+                <span
+                  data-testid="diff-live-branch-pill"
+                  className="ui-badge mono"
+                  title={
+                    activeWorkspace.liveGit?.upstream
+                      ? `当前分支 ${liveBranchName ?? "HEAD"} · 上游 ${activeWorkspace.liveGit.upstream}`
+                      : `当前实时分支 ${liveBranchName ?? "HEAD"}（对比基线 ${activeBaseRef}）`
+                  }
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    fontSize: 11,
+                    maxWidth: 210,
+                  }}
+                >
+                  <GitBranch size={11} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                  <span
+                    style={{
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {liveBranchName || "HEAD"}
+                  </span>
+                  {liveAhead > 0 && (
+                    <span style={{ color: "var(--status-ok)", fontWeight: 600 }}>↑{liveAhead}</span>
+                  )}
+                  {liveBehind > 0 && (
+                    <span style={{ color: "var(--status-warn)", fontWeight: 600 }}>↓{liveBehind}</span>
+                  )}
+                  {liveDirtyCount > 0 && (
+                    <span
+                      title={`${liveDirtyCount} 个未提交变更文件`}
+                      style={{ color: "var(--accent-primary)", fontWeight: 600 }}
+                    >
+                      · {liveDirtyCount}
+                    </span>
+                  )}
+                </span>
+              )}
+            </div>
+
+            {/* 3. Compare Base Ref Selector */}
+            {activeWorkspace && (
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                <GitCompare size={11} color="var(--text-muted)" />
+                <select
+                  aria-label="对比基线 Ref"
+                  data-testid="diff-base-ref-selector"
+                  className="ui-select mono"
+                  style={{
+                    width: "auto",
+                    maxWidth: 180,
+                    padding: "2px 24px 2px 7px",
+                    fontSize: 11,
+                    height: 24,
+                  }}
+                  value={activeBaseRef}
+                  onChange={(e) => handleSelectBaseRef(e.target.value)}
+                >
+                  {baseRefOptions.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                  <option value={CUSTOM_REF_SENTINEL}>自定义 Ref…</option>
+                </select>
+              </div>
+            )}
+          </div>
+
+          {customRefOpen && (
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <input
+                type="text"
+                data-testid="diff-custom-ref-input"
+                className="ui-input mono"
+                style={{ fontSize: 11.5, padding: "4px 8px", flex: 1 }}
+                placeholder="输入任意分支、Tag 或 Commit SHA（如 origin/release/v1.0）"
+                value={customRefDraft}
+                onChange={(e) => setCustomRefDraft(e.target.value)}
+                {...customRefIme.compositionProps}
+                onKeyDown={(e) => {
+                  if (customRefIme.isImeEnterOrComposing(e)) return;
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleApplyCustomRef();
+                  } else if (e.key === "Escape") {
+                    setCustomRefOpen(false);
+                  }
+                }}
+                autoFocus
+              />
+              <button
+                type="button"
+                className="ui-btn ui-btn-primary ui-btn-xs"
+                disabled={!customRefDraft.trim()}
+                onClick={handleApplyCustomRef}
+              >
+                应用
+              </button>
+              <button
+                type="button"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                onClick={() => setCustomRefOpen(false)}
+              >
+                取消
+              </button>
+            </div>
+          )}
+
+          {bindPanelOpen && bindWorkspaceForm}
+        </div>
+      )}
+
+      {!targetWorktreePath || !targetNodeId ? (
+        <div
+          style={{
+            padding: 20,
+            fontSize: 13,
+            color: "var(--text-muted)",
+            lineHeight: 1.7,
+            display: "flex",
+            flexDirection: "column",
+            gap: 10,
+          }}
+        >
+          <div>
+            当前会话尚未绑定 Git 工作目录。你可以点击上方 <strong>绑定工作区</strong> 按钮选择项目或工作目录，或在对话中由 Agent 调用 <code>nous_worktree_create</code> 自动绑定并开启每轮快照。
+          </div>
         </div>
       ) : (
         <>
@@ -405,7 +1286,7 @@ export function InspectorDiffPane({
                   [
                     { id: "working_tree", label: "工作区实时" },
                     { id: "staged", label: "已暂存" },
-                    { id: "vs_base", label: `相对 ${effectiveBaseRef}` },
+                    { id: "vs_base", label: `相对 ${activeBaseRef}` },
                     ...(hasSessionCheckpointsSupport
                       ? [{ id: "checkpoint" as const, label: `快照 (${checkpoints.length})` }]
                       : []),
@@ -428,17 +1309,20 @@ export function InspectorDiffPane({
                 type="button"
                 className="ui-btn ui-btn-xs"
                 onClick={handleManualRefreshDiff}
-                title="刷新 Diff"
+                title="刷新 Diff 与工作区状态"
               >
-                <RefreshCw size={12} className={diffLoading || diffRefreshing ? "animate-spin" : ""} />
+                <RefreshCw
+                  size={12}
+                  className={diffLoading || diffRefreshing || workspacesLoading ? "animate-spin" : ""}
+                />
               </button>
             </div>
 
-            {/* Worktree path breadcrumb (when inspecting project/custom worktree) */}
-            {(initialWorktreePath || !session) && (
+            {/* Worktree path breadcrumb (when inspecting secondary/custom worktree) */}
+            {(initialWorktreePath || !isPrimarySessionWorktree || !session) && (
               <div
                 className="mono"
-                title={effectiveWorktreePath}
+                title={targetWorktreePath}
                 style={{
                   fontSize: 11,
                   color: "var(--text-muted)",
@@ -447,7 +1331,7 @@ export function InspectorDiffPane({
                   whiteSpace: "nowrap",
                 }}
               >
-                目录：{effectiveWorktreePath}
+                目录：{targetWorktreePath}
               </div>
             )}
 
@@ -513,6 +1397,7 @@ export function InspectorDiffPane({
               error={diffError}
               emptyMessage={emptyDiffMessage}
               mergeBaseOid={diffMode === "vs_base" ? liveDiffMergeBaseOid : null}
+              baseRefLabel={diffMode === "vs_base" ? activeBaseRef : null}
               targetTurnIndex={canRollbackCurrent ? rollbackTargetTurnIndex : null}
               targetRefName={canRollbackCurrent ? toRef : null}
               onRollback={canRollbackCurrent ? handleRollbackToRef : undefined}
@@ -521,7 +1406,7 @@ export function InspectorDiffPane({
               reviewHubUrl={hubUrl}
               reviewSessionRunning={reviewSessionRunning}
               reviewContextLabel={reviewContextLabel}
-              reviewBranchName={session?.branchName ?? null}
+              reviewBranchName={liveBranchName}
               onSendReviewComments={reviewSessionId ? onSendReviewComments : undefined}
             />
           </div>

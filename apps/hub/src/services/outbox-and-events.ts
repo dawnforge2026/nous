@@ -26,10 +26,20 @@ import type {
   McpServerConfig,
   OutboundResponse,
 } from "@nous/protocol";
-import type { HubContext, OutboxAndEventsServiceFacade } from "../context.js";
+import type {
+  HubContext,
+  LiveThinkingSnapshot,
+  OutboxAndEventsServiceFacade,
+} from "../context.js";
 import { sanitizeDesktopCuaToolInput } from "../desktop-cua-helpers.js";
-import { extractBindingChannelMeta, isWildcardBindHost } from "../utils/http-helpers.js";
+import {
+  extractBindingChannelMeta,
+  isWildcardBindHost,
+  truncateToUtf8Bytes,
+} from "../utils/http-helpers.js";
 import { NodeNotConnectedError } from "../ws/node-bridge.js";
+
+export const MAX_LIVE_THINKING_SNAPSHOT_BYTES = 16 * 1024;
 
 export function broadcastWorkstreamUpdate(
   broadcastUi: HubContext["broadcastUi"],
@@ -92,6 +102,15 @@ export function broadcastNodeStatus(
  */
 export function wireUiEventBridges(ctx: HubContext): () => void {
   const unsubEphemeral = ctx.eventBus.onDelta((evt) => {
+    if (evt.delta.type === "thinking_delta" && evt.delta.text) {
+      ctx.services.outboxAndEvents.appendLiveThinkingDelta({
+        sessionId: evt.sessionId,
+        runId: evt.runId,
+        generation: evt.generation,
+        text: evt.delta.text,
+        timestamp: evt.timestamp,
+      });
+    }
     const rootSessionId =
       evt.rootSessionId ?? ctx.orchestrator.getSession(evt.sessionId)?.rootSessionId;
     ctx.broadcastUi({
@@ -101,6 +120,23 @@ export function wireUiEventBridges(ctx: HubContext): () => void {
   });
 
   const unsubDurable = ctx.eventBus.onDurable((evt) => {
+    if (
+      evt.kind === "user_msg" ||
+      evt.kind === "child_report" ||
+      evt.kind === "assistant_final" ||
+      evt.kind === "error" ||
+      evt.kind === "cancelled" ||
+      evt.kind === "session_rolled_over" ||
+      evt.kind === "rollback" ||
+      evt.kind === "session_deleted" ||
+      (evt.kind === "job_state" &&
+        typeof evt.payload === "object" &&
+        evt.payload !== null &&
+        !Array.isArray(evt.payload) &&
+        (evt.payload as { state?: unknown }).state === "cancelled")
+    ) {
+      ctx.services.outboxAndEvents.clearLiveThinkingSnapshot(evt.sessionId);
+    }
     if (evt.kind === "browser_takeover_req") {
       ctx.broadcastUi({
         scope: "durable",
@@ -179,10 +215,23 @@ export function wireUiEventBridges(ctx: HubContext): () => void {
     });
   });
 
+  const unsubSessionMetrics = ctx.orchestrator.onSessionMetricsUpdated((info) => {
+    ctx.broadcastUi({
+      scope: "durable",
+      event: {
+        kind: "session_metrics_updated",
+        sessionId: info.sessionId,
+        payload: info,
+        createdAt: info.timestamp,
+      },
+    });
+  });
+
   return () => {
     unsubEphemeral();
     unsubDurable();
     unsubJobsAutoDismissed();
+    unsubSessionMetrics();
   };
 }
 
@@ -425,7 +474,64 @@ export function enrichApprovalCardMarkdown(
 }
 
 export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
+  private readonly liveThinkingSnapshots = new Map<string, LiveThinkingSnapshot>();
+
   constructor(private readonly ctx: HubContext) {}
+
+  public appendLiveThinkingDelta(params: {
+    sessionId: string;
+    runId: string;
+    generation: number;
+    text: string;
+    timestamp: number;
+  }): LiveThinkingSnapshot | null {
+    if (!params.text) return null;
+    const existing = this.liveThinkingSnapshots.get(params.sessionId);
+    const sameRun =
+      existing &&
+      existing.generation === params.generation &&
+      (!params.runId || !existing.runId || existing.runId === params.runId);
+    const prevText = sameRun ? existing.thinkingText : "";
+    const prevBytes = Buffer.byteLength(prevText, "utf-8");
+    let nextText = prevText;
+    if (prevBytes < MAX_LIVE_THINKING_SNAPSHOT_BYTES) {
+      const combined = prevText + params.text;
+      nextText =
+        Buffer.byteLength(combined, "utf-8") <= MAX_LIVE_THINKING_SNAPSHOT_BYTES
+          ? combined
+          : truncateToUtf8Bytes(combined, MAX_LIVE_THINKING_SNAPSHOT_BYTES);
+    }
+    const activeTurnStartedAt = sameRun
+      ? existing.activeTurnStartedAt
+      : (this.ctx.orchestrator.getActiveTurnStartedAt(params.sessionId) ?? params.timestamp);
+    const snapshot: LiveThinkingSnapshot = {
+      sessionId: params.sessionId,
+      runId: params.runId || existing?.runId || "",
+      generation: params.generation,
+      thinkingText: nextText,
+      activeTurnStartedAt,
+      updatedAt: params.timestamp,
+    };
+    if (!this.liveThinkingSnapshots.has(params.sessionId) && this.liveThinkingSnapshots.size >= 256) {
+      const oldest = this.liveThinkingSnapshots.keys().next().value;
+      if (oldest !== undefined) this.liveThinkingSnapshots.delete(oldest);
+    }
+    this.liveThinkingSnapshots.set(params.sessionId, snapshot);
+    return { ...snapshot };
+  }
+
+  public getLiveThinkingSnapshot(sessionId: string): LiveThinkingSnapshot | null {
+    const snap = this.liveThinkingSnapshots.get(sessionId);
+    return snap ? { ...snap } : null;
+  }
+
+  public listLiveThinkingSnapshots(): LiveThinkingSnapshot[] {
+    return [...this.liveThinkingSnapshots.values()].map((s) => ({ ...s }));
+  }
+
+  public clearLiveThinkingSnapshot(sessionId: string): void {
+    this.liveThinkingSnapshots.delete(sessionId);
+  }
 
   public sanitizeApprovalRequestForPersistence(req: ApprovalRequest): ApprovalRequest {
     return sanitizeApprovalRequestForPersistence(req);
@@ -479,7 +585,9 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
       }
 
       if (evt.kind === "session_rolled_over") {
-        this.ctx.services.turnLifecycle.cleanupDeletedSessionMemory(evt.sessionId);
+        this.ctx.services.turnLifecycle.cleanupDeletedSessionMemory(evt.sessionId, {
+          preserveLaneGrants: true,
+        });
         return;
       }
 
@@ -610,14 +718,26 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
       let cwd = job.cwd;
 
       if (job.sessionId) {
-        const existing = this.ctx.orchestrator.getSession(job.sessionId);
-        if (existing && existing.status !== "closed" && existing.rolledOverTo === null) {
-          sessionId = existing.id;
-          const bot = this.ctx.orchestrator.getBot(existing.botId);
+        let target = this.ctx.orchestrator.getSession(job.sessionId);
+        // Follow rollover chain if a one-shot wakeup was bound to a rolled-over predecessor
+        if (target && target.rolledOverTo !== null) {
+          try {
+            const chain = this.ctx.orchestrator.getSessionRolloverChain(target.id);
+            const latestGen = chain.generations[chain.generations.length - 1];
+            if (latestGen) {
+              target = this.ctx.orchestrator.getSession(latestGen.sessionId);
+            }
+          } catch {
+            // Fall back to existing behavior
+          }
+        }
+        if (target && target.status !== "closed" && target.rolledOverTo === null) {
+          sessionId = target.id;
+          const bot = this.ctx.orchestrator.getBot(target.botId);
           cwd =
             cwd ??
-            this.ctx.sessionLastCwd.get(existing.id) ??
-            existing.worktreePath ??
+            this.ctx.sessionLastCwd.get(target.id) ??
+            target.worktreePath ??
             bot?.homeDir;
         }
       }
@@ -656,6 +776,20 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         userPrompt,
         useSandbox: this.ctx.defaultUseSandbox,
       });
+      this.ctx.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "cron_updated",
+          sessionId: receipt.sessionId,
+          payload: {
+            action: "fired",
+            cronJobId: job.id,
+            scheduleMode: job.scheduleMode,
+            sessionId: receipt.sessionId,
+          },
+          createdAt: now.getTime(),
+        },
+      });
       return { sessionId: receipt.sessionId, runId: receipt.runId };
     }
     return {};
@@ -665,7 +799,23 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
     this.ctx.outbox.register("node.run_turn", async (effect) => {
       const payload = { ...(effect.payload as Record<string, unknown>) };
       const sess = this.ctx.orchestrator.getSession(effect.sessionId);
-      const bot = sess ? this.ctx.orchestrator.getBot(sess.botId) : null;
+      if (!sess) {
+        throw new Error(`SESSION_NOT_READY: Session ${effect.sessionId} is not readable before dispatch`);
+      }
+      const bot = this.ctx.orchestrator.getBot(sess.botId);
+
+      // Ensure session row & frozen effectiveToolGroups are committed and readable by ControlledToolGateway
+      // BEFORE dispatching `session.run_turn` (prevents fresh/rollover MCP tools/list race).
+      if (sess.effectiveToolGroups === null && bot) {
+        const computedGroups = this.ctx.orchestrator.computeEffectiveToolGroups(bot);
+        if (computedGroups.length > 0) {
+          this.ctx.coreDb.db
+            .prepare("UPDATE sessions SET effective_tool_groups_json = ? WHERE id = ? AND effective_tool_groups_json IS NULL")
+            .run(JSON.stringify(computedGroups), sess.id);
+        }
+      }
+      // Pre-verify tool catalog resolution for this session before launching ACP session/new
+      this.ctx.tools.listToolsForSession(effect.sessionId);
 
       // Merge static MCP servers (Hub profile -> Bot -> Turn) and always inject Hub's protected `nous-hub` MCP endpoint
       const byName = new Map<string, McpServerConfig>();
@@ -764,6 +914,26 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
       }
       if (typeof payload.cwd === "string" && payload.cwd) {
         this.ctx.sessionLastCwd.set(effect.sessionId, payload.cwd);
+      }
+
+      // Sync logical lane / root tree / workstream identity, Bot-level approvalRules, and active SQLite Soft L2 grants
+      // onto `session.run_turn` so grants survive Auto-Rollover, delegated child sessions, and NodeAgent restarts.
+      if (sess) {
+        payload.logicalLaneId = sess.logicalLaneId || sess.id;
+        payload.rootSessionId = sess.rootSessionId;
+        if (sess.workstreamId) {
+          payload.workstreamId = sess.workstreamId;
+        }
+        if (sess.branchName) {
+          payload.currentBranch = sess.branchName;
+        }
+        if (bot?.approvalRules) {
+          payload.approvalRules = bot.approvalRules;
+        }
+        const activeGrants = this.ctx.orchestrator.listActiveWireApprovalGrantsForSession(sess.id);
+        if (activeGrants.length > 0) {
+          payload.activeApprovalGrants = activeGrants;
+        }
       }
 
       await this.ctx.nodeBridge.callNodeRpc(effect.target, "session.run_turn", payload, {

@@ -13,10 +13,12 @@ import type {
   DurableEventRecord,
   LiveStepUsage,
   NodeSummary,
+  PendingApprovalRecord,
   PermissionCapability,
   ProjectSummary,
   RolloverChainGeneration,
   SessionSummary,
+  SkillDraftRecord,
   TokenQuadrant,
   UploadedArtifactRef,
   WorkstreamSummary,
@@ -116,10 +118,16 @@ export interface ConversationStageProps {
   onOpenSession?: (sessionId: string) => void;
   onOpenWorkstream?: (workstreamId: string) => void;
   onPromoteToWorkstream?: (session: SessionSummary) => void;
+  /** Optional live pending L2 approvals from inbox for in-session SessionActionDock. */
+  pendingApprovals?: PendingApprovalRecord[];
   /** Optional live open browser takeovers from inbox for instant waiting_human -> in_progress status sync. */
   pendingTakeovers?: BrowserTakeoverRecord[];
   /** Optional live pending decision cards from inbox for instant status sync. */
   pendingDecisions?: DecisionRequestRecord[];
+  /** Optional live pending knowledge drafts from inbox for in-session SessionActionDock. */
+  pendingDrafts?: SkillDraftRecord[];
+  /** Optional full session list for descendant/rollover aggregation inside SessionActionDock. */
+  allSessions?: SessionSummary[];
   /** Optional handler to deep-link into BrowserTakeoverView for a specific takeover/profile. */
   onOpenBrowserTakeover?: (params: BrowserTakeoverRouteParams) => void;
   onRefresh: () => void;
@@ -1079,4 +1087,26 @@ export interface InPlaceRolloverTransition {
     stepCount: number;
     tokens: TokenQuadrant;
   };
+}
+
+export function computeRolloverPriorPlanProgress(
+  session: SessionSummary,
+  segments: readonly SessionSummary[],
+): { count: number; summaries: string[] } {
+  if (session.latestPlan?.priorCompletedCount && session.latestPlan.priorCompletedCount > 0) {
+    return {
+      count: session.latestPlan.priorCompletedCount,
+      summaries: session.latestPlan.priorCompletedSummaries ?? [],
+    };
+  }
+  if (segments.length <= 1) return { count: 0, summaries: [] };
+  const idx = segments.findIndex((s) => s.id === session.id);
+  const priorSegs = idx > 0 ? segments.slice(0, idx) : [];
+  const summaries: string[] = [];
+  for (const seg of priorSegs) {
+    for (const e of seg.latestPlan?.entries ?? []) {
+      if (e.status === "completed") summaries.push(e.content);
+    }
+  }
+  return { count: summaries.length, summaries };
 }

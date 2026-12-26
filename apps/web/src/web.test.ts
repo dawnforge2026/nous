@@ -2787,9 +2787,10 @@ describe("@nous/web cockpit utilities", () => {
     expect(stageSrc).toContain("disabled={rollingBackTurn !== null || isRunning || sending}");
     expect(stageSrc).toContain("onRollbackAndResend: actions.handleRollbackAndResend");
 
-    // Every JSX call site of onRollbackAndResend MUST pass turn.userEvent?.artifacts
+    // Every JSX Retry/Re-execute call site of onRollbackAndResend MUST pass turn.userEvent?.artifacts
+    // (Edit-from-Here now submits through ConversationComposer rollback-edit mode with edited artifactRefs)
     const callSiteMatches = [...stageSrc.matchAll(/void onRollbackAndResend\([\s\S]*?\)/g)];
-    expect(callSiteMatches).toHaveLength(4);
+    expect(callSiteMatches).toHaveLength(3);
     for (const m of callSiteMatches) {
       expect(m[0]).toContain("turn.userEvent?.artifacts");
     }

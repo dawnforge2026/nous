@@ -306,7 +306,7 @@ export function registerSessionCommands(ctx: CliContext): void {
     .command("approve")
     .requiredOption("--approval <approvalId>")
     .requiredOption("--session <sessionId>")
-    .requiredOption("--decision <decision>", "allow_once|allow_session|reject")
+    .requiredOption("--decision <decision>", "allow_once|allow_session|allow_tree|reject")
     .option("--by <actor>", "Approver identity", "owner-cli")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
@@ -318,6 +318,40 @@ export function registerSessionCommands(ctx: CliContext): void {
             decision: opts.decision,
             resolvedBy: opts.by,
           }),
+        }),
+        g.json,
+      );
+    });
+
+  const grantsCmd = program
+    .command("approval-grants")
+    .description("List or revoke persisted Soft L2 approval grants (lane / tree / bot)");
+  grantsCmd
+    .command("list")
+    .option("--session <sessionId>", "List active grants applicable to a session")
+    .option("--bot <botId>", "Filter grants by Bot ID or name")
+    .option("--scope-kind <kind>", "Filter by scope kind: lane|tree|bot")
+    .option("--scope-id <id>", "Filter by exact scope ID")
+    .option("--include-expired", "Include expired grants", false)
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const qs = new URLSearchParams();
+      if (opts.session) qs.set("sessionId", String(opts.session).trim());
+      if (opts.bot) qs.set("botId", String(opts.bot).trim());
+      if (opts.scopeKind) qs.set("scopeKind", String(opts.scopeKind).trim());
+      if (opts.scopeId) qs.set("scopeId", String(opts.scopeId).trim());
+      if (opts.includeExpired) qs.set("includeExpired", "true");
+      const query = qs.toString();
+      printOut(await hubApi(`/api/v1/approval-grants${query ? `?${query}` : ""}`), g.json);
+    });
+  grantsCmd
+    .command("revoke <grantId>")
+    .description("Revoke an active Soft L2 approval grant by ID")
+    .action(async (grantId: string) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/approval-grants/${encodeURIComponent(grantId)}`, {
+          method: "DELETE",
         }),
         g.json,
       );

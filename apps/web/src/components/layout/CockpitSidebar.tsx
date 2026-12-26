@@ -41,16 +41,45 @@ import {
   macDragRegionProps,
 } from "../../lib/platform.js";
 import {
+  resolveChainAttention,
+  type SessionAttentionSummary,
+  type WorkstreamAttentionSummary,
+} from "../../hooks/useCockpitSessions.js";
+import {
   filterActiveFoldedChains,
   foldRolloverChains,
   formatRolloverBadge,
+  getSessionDerivedStateMeta,
   getSessionStatusMeta,
+  resolveEffectiveDerivedState,
   type FoldedSessionChain,
 } from "../../lib/rollover-chains.js";
 import type { LocalProfileSummary } from "../../lib/tauri-bridge.js";
 import type { BotHubSubTab } from "../../views/BotHubView.js";
 import { HubSwitcherPopover } from "./HubSwitcherPopover.js";
-import { PlanMiniBadge, SidebarSessionRow } from "./SidebarSessionRow.js";
+import { PlanMiniBadge, SidebarAttentionBadge, SidebarSessionRow } from "./SidebarSessionRow.js";
+
+/**
+ * Pure navigation-mode resolver for the top-left "待你处理" entry:
+ * When the user is inside any non-inbox route (e.g. an active conversation), clicking
+ * opens the non-disruptive slide-over Drawer WITHOUT changing the active route or
+ * unmounting ConversationStage.
+ */
+export function resolveSidebarInboxClick(params: {
+  routeKind: MainRoute["kind"];
+  isMobileViewport?: boolean;
+  onOpenNeedsYouDrawer?: () => void;
+  onCloseMobileDrawer?: () => void;
+  onNavigate: (next: MainRoute) => void;
+}): "drawer" | "navigate" {
+  if (params.onOpenNeedsYouDrawer && params.routeKind !== "inbox") {
+    params.onOpenNeedsYouDrawer();
+    if (params.isMobileViewport) params.onCloseMobileDrawer?.();
+    return "drawer";
+  }
+  params.onNavigate({ kind: "inbox" });
+  return "navigate";
+}
 
 export interface CockpitSidebarProps {
   hubUrl: string;
@@ -79,9 +108,14 @@ export interface CockpitSidebarProps {
   botById: Map<string, BotSummary>;
   inboxBadgeCount: number;
   pendingTakeoverCount: number;
+  attentionBySessionId?: Map<string, SessionAttentionSummary>;
+  attentionByWorkstreamId?: Map<string, WorkstreamAttentionSummary>;
+  totalWorkstreamAttention?: number;
   pendingApprovalsByWorkstreamId: Map<string, number>;
   pendingApprovalSessionIds: Set<string>;
   totalWorkstreamPendingApprovals: number;
+  needsYouDrawerOpen?: boolean;
+  onOpenNeedsYouDrawer?: () => void;
   wsConnected: boolean;
   onlineNodes: number;
   renamingSessionId: string | null;
@@ -134,9 +168,14 @@ export function CockpitSidebar({
   botById,
   inboxBadgeCount,
   pendingTakeoverCount,
+  attentionBySessionId,
+  attentionByWorkstreamId,
+  totalWorkstreamAttention,
   pendingApprovalsByWorkstreamId,
   pendingApprovalSessionIds,
   totalWorkstreamPendingApprovals,
+  needsYouDrawerOpen = false,
+  onOpenNeedsYouDrawer,
   wsConnected,
   onlineNodes,
   renamingSessionId,
@@ -296,14 +335,22 @@ export function CockpitSidebar({
           )}
         </button>
 
-        {/* 待你处理 (Needs You Unified Inbox) */}
+        {/* 待你处理 (Needs You Unified Inbox — opens non-disruptive drawer when inside another route) */}
         <button
           id="nav-inbox"
           type="button"
           className="sidebar-nav-item"
-          data-active={route.kind === "inbox"}
+          data-active={route.kind === "inbox" || Boolean(needsYouDrawerOpen)}
           style={{ padding: "6px 10px" }}
-          onClick={() => onNavigate({ kind: "inbox" })}
+          onClick={() =>
+            resolveSidebarInboxClick({
+              routeKind: route.kind,
+              isMobileViewport,
+              onOpenNeedsYouDrawer,
+              onCloseMobileDrawer,
+              onNavigate,
+            })
+          }
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
             <Inbox size={15} />
@@ -328,14 +375,14 @@ export function CockpitSidebar({
             </span>
           </span>
           <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-            {totalWorkstreamPendingApprovals > 0 && (
+            {(totalWorkstreamAttention ?? totalWorkstreamPendingApprovals) > 0 && (
               <span
                 className="ui-badge ui-badge-warn"
                 style={{ padding: "0 5px", fontSize: 10.5, display: "inline-flex", alignItems: "center", gap: 2 }}
-                title={`${totalWorkstreamPendingApprovals} 条需求相关待审批`}
+                title={`${totalWorkstreamAttention ?? totalWorkstreamPendingApprovals} 条需求相关待你处理`}
               >
                 <ShieldAlert size={10} />
-                {totalWorkstreamPendingApprovals}
+                {totalWorkstreamAttention ?? totalWorkstreamPendingApprovals}
               </span>
             )}
             <span className="ui-badge" style={{ padding: "0 5px", fontSize: 10.5 }}>
@@ -408,6 +455,7 @@ export function CockpitSidebar({
               {activeWorkstreams.map((ws) => {
                 const wsRawSessions = nonArchivedSessions.filter((s) => s.workstreamId === ws.id);
                 const wsChains = filterActiveFoldedChains(foldRolloverChains(wsRawSessions));
+                const wsAttention = attentionByWorkstreamId?.get(ws.id) ?? null;
                 const wsPendingApprovals = pendingApprovalsByWorkstreamId.get(ws.id) ?? 0;
                 const isWsActive = route.kind === "workstream" && route.workstreamId === ws.id;
                 const isActiveSessionWs =
@@ -456,7 +504,11 @@ export function CockpitSidebar({
                       <button
                         type="button"
                         onClick={() => onNavigate({ kind: "workstream", workstreamId: ws.id })}
-                        title={ws.title}
+                        title={
+                          wsAttention && wsAttention.total > 0
+                            ? `${ws.title} · ${wsAttention.breakdownText}`
+                            : ws.title
+                        }
                         style={{
                           flex: 1,
                           minWidth: 0,
@@ -485,7 +537,13 @@ export function CockpitSidebar({
                           </span>
                         </span>
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                          {wsPendingApprovals > 0 && (
+                          {wsAttention && wsAttention.total > 0 ? (
+                            <SidebarAttentionBadge
+                              attention={wsAttention}
+                              compact={true}
+                              testId="sidebar-workstream-attention-badge"
+                            />
+                          ) : wsPendingApprovals > 0 ? (
                             <span
                               className="ui-badge ui-badge-warn"
                               style={{ padding: "0 4px", fontSize: 10, display: "inline-flex", alignItems: "center", gap: 2 }}
@@ -494,7 +552,7 @@ export function CockpitSidebar({
                               <span className="status-dot warn" style={{ width: 5, height: 5 }} />
                               {wsPendingApprovals}
                             </span>
-                          )}
+                          ) : null}
                           {activeLogicalCount > 0 && (
                             <span className="ui-badge" style={{ padding: "0 5px", fontSize: 10.5 }}>
                               {activeLogicalCount}
@@ -512,13 +570,27 @@ export function CockpitSidebar({
                             route.kind === "session" &&
                             effectiveHighlightedSection === "workstream" &&
                             chain.allIds.includes(route.sessionId);
-                          const statusMeta = getSessionStatusMeta(ss.status);
+                          const chainAttention = resolveChainAttention(
+                            chain.allIds,
+                            attentionBySessionId,
+                          );
+                          const hasChainAttention = Boolean(chainAttention && chainAttention.total > 0);
+                          const baseDerived = resolveEffectiveDerivedState(ss);
+                          const effectiveDerived =
+                            hasChainAttention && baseDerived !== "closed" ? "needs_you" : baseDerived;
+                          const derivedMeta = getSessionDerivedStateMeta(effectiveDerived);
                           const botName = botById.get(ss.botId)?.name;
                           const hasChainApproval = chain.allIds.some((id) =>
                             pendingApprovalSessionIds.has(id),
                           );
                           const rolloverBadge = formatRolloverBadge(chain.rolloverCount);
                           const wsSessTitle = getSessionDisplayTitle(ss, botName);
+                          const statusLabel =
+                            hasChainAttention && chainAttention
+                              ? `${derivedMeta.label} (${chainAttention.breakdownText})`
+                              : effectiveDerived === "closed"
+                                ? getSessionStatusMeta(ss.status).label
+                                : derivedMeta.label;
                           return (
                             <button
                               key={`${ws.id}-${chain.logicalLaneId}`}
@@ -534,15 +606,15 @@ export function CockpitSidebar({
                               }
                               title={
                                 chain.rolloverCount > 0
-                                  ? `${wsSessTitle} · ${statusMeta.label} · Gen#${chain.generationIndex} (${rolloverBadge})`
-                                  : `${wsSessTitle} · ${statusMeta.label}`
+                                  ? `${wsSessTitle} · ${statusLabel} · Gen#${chain.generationIndex} (${rolloverBadge})`
+                                  : `${wsSessTitle} · ${statusLabel}`
                               }
                             >
                               <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
                                 <span
-                                  className={`status-dot ${statusMeta.dotClass}`}
+                                  className={`status-dot ${derivedMeta.dotClass}`}
                                   style={{ flexShrink: 0 }}
-                                  title={statusMeta.label}
+                                  title={statusLabel}
                                 />
                                 {ss.stageTag && (
                                   <span
@@ -557,7 +629,12 @@ export function CockpitSidebar({
                                 </span>
                               </span>
                               <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                                {hasChainApproval && (
+                                {hasChainAttention && chainAttention ? (
+                                  <SidebarAttentionBadge
+                                    attention={chainAttention}
+                                    derivedStateAttr={effectiveDerived}
+                                  />
+                                ) : hasChainApproval ? (
                                   <span
                                     className="ui-badge ui-badge-warn"
                                     style={{ padding: "0 4px", fontSize: 10 }}
@@ -565,7 +642,15 @@ export function CockpitSidebar({
                                   >
                                     待审
                                   </span>
-                                )}
+                                ) : derivedMeta.showPillInSidebar ? (
+                                  <span
+                                    className={`ui-badge ${derivedMeta.badgeClass}`}
+                                    style={{ padding: "0 4px", fontSize: 10 }}
+                                    title={statusLabel}
+                                  >
+                                    {derivedMeta.shortLabel}
+                                  </span>
+                                ) : null}
                                 <PlanMiniBadge sess={ss} />
                                 {chain.rolloverCount > 0 && (
                                   <span
@@ -709,6 +794,7 @@ export function CockpitSidebar({
                         chain.allIds.includes(route.sessionId)
                       }
                       botName={botById.get(sess.botId)?.name}
+                      attention={resolveChainAttention(chain.allIds, attentionBySessionId)}
                       isRenaming={renamingSessionId === sess.id}
                       renameDraft={renameDraft}
                       onChangeRenameDraft={onChangeRenameDraft}
@@ -791,9 +877,19 @@ export function CockpitSidebar({
                 const runningCount = botChains.filter(
                   (c) => c.latest.status === "running" || c.latest.status === "checkpointing",
                 ).length;
-                const waitingCount = botChains.filter(
-                  (c) => c.latest.status === "awaiting_approval",
-                ).length;
+                const botAllIds = botChains.flatMap((c) => c.allIds);
+                const botAttention = resolveChainAttention(botAllIds, attentionBySessionId);
+                let attentionChainCount = 0;
+                for (const chain of botChains) {
+                  const chainAttn = resolveChainAttention(chain.allIds, attentionBySessionId);
+                  if (
+                    (chainAttn && chainAttn.total > 0) ||
+                    resolveEffectiveDerivedState(chain.latest) === "needs_you"
+                  ) {
+                    attentionChainCount += 1;
+                  }
+                }
+                const waitingCount = attentionChainCount;
                 const interruptedCount = botChains.filter(
                   (c) => c.latest.status === "interrupted_unknown",
                 ).length;
@@ -879,7 +975,14 @@ export function CockpitSidebar({
                             {bot.name}
                           </span>
                         </span>
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                          {botAttention && botAttention.total > 0 && (
+                            <SidebarAttentionBadge
+                              attention={botAttention}
+                              compact={true}
+                              testId="sidebar-bot-attention-badge"
+                            />
+                          )}
                           {bNode && (
                             <span style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
                               {formatPlatformShort(bNode.platform)}
@@ -928,6 +1031,7 @@ export function CockpitSidebar({
                                 chain.allIds.includes(route.sessionId)
                               }
                               botName={botById.get(sess.botId)?.name}
+                              attention={resolveChainAttention(chain.allIds, attentionBySessionId)}
                               isRenaming={renamingSessionId === sess.id}
                               renameDraft={renameDraft}
                               onChangeRenameDraft={onChangeRenameDraft}
@@ -1026,6 +1130,10 @@ export function CockpitSidebar({
                 const projChains = filterActiveFoldedChains(
                   foldRolloverChains(nonArchivedSessions.filter((s) => s.projectId === proj.id)),
                 );
+                const projAttention = resolveChainAttention(
+                  projChains.flatMap((c) => c.allIds),
+                  attentionBySessionId,
+                );
                 const isProjActive = route.kind === "project" && route.projectId === proj.id;
                 const isExpanded = expandedProjectIds[proj.id] ?? false;
                 const pNode = nodeById.get(proj.nodeId);
@@ -1096,6 +1204,13 @@ export function CockpitSidebar({
                           </span>
                         </span>
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                          {projAttention && projAttention.total > 0 && (
+                            <SidebarAttentionBadge
+                              attention={projAttention}
+                              compact={true}
+                              testId="sidebar-project-attention-badge"
+                            />
+                          )}
                           {pNode && (
                             <span style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
                               {formatPlatformShort(pNode.platform)}
@@ -1118,9 +1233,23 @@ export function CockpitSidebar({
                             route.kind === "session" &&
                             effectiveHighlightedSection === "project" &&
                             chain.allIds.includes(route.sessionId);
-                          const statusMeta = getSessionStatusMeta(ps.status);
+                          const chainAttention = resolveChainAttention(
+                            chain.allIds,
+                            attentionBySessionId,
+                          );
+                          const hasChainAttention = Boolean(chainAttention && chainAttention.total > 0);
+                          const baseDerived = resolveEffectiveDerivedState(ps);
+                          const effectiveDerived =
+                            hasChainAttention && baseDerived !== "closed" ? "needs_you" : baseDerived;
+                          const derivedMeta = getSessionDerivedStateMeta(effectiveDerived);
                           const rolloverBadge = formatRolloverBadge(chain.rolloverCount);
                           const projSessLabel = ps.branchName || getSessionDisplayTitle(ps);
+                          const statusLabel =
+                            hasChainAttention && chainAttention
+                              ? `${derivedMeta.label} (${chainAttention.breakdownText})`
+                              : effectiveDerived === "closed"
+                                ? getSessionStatusMeta(ps.status).label
+                                : derivedMeta.label;
                           return (
                             <button
                               key={`${proj.id}-${chain.logicalLaneId}`}
@@ -1136,15 +1265,15 @@ export function CockpitSidebar({
                               }
                               title={
                                 chain.rolloverCount > 0
-                                  ? `${projSessLabel} · ${statusMeta.label} · Gen#${chain.generationIndex} (${rolloverBadge})`
-                                  : `${projSessLabel} · ${statusMeta.label}`
+                                  ? `${projSessLabel} · ${statusLabel} · Gen#${chain.generationIndex} (${rolloverBadge})`
+                                  : `${projSessLabel} · ${statusLabel}`
                               }
                             >
                               <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                                 <span
-                                  className={`status-dot ${statusMeta.dotClass}`}
+                                  className={`status-dot ${derivedMeta.dotClass}`}
                                   style={{ flexShrink: 0 }}
-                                  title={statusMeta.label}
+                                  title={statusLabel}
                                 />
                                 <GitBranch size={11} style={{ flexShrink: 0 }} />
                                 <span
@@ -1155,6 +1284,12 @@ export function CockpitSidebar({
                                 </span>
                               </span>
                               <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                                {hasChainAttention && chainAttention && (
+                                  <SidebarAttentionBadge
+                                    attention={chainAttention}
+                                    derivedStateAttr={effectiveDerived}
+                                  />
+                                )}
                                 <PlanMiniBadge sess={ps} />
                                 {chain.rolloverCount > 0 && (
                                   <span
@@ -1341,12 +1476,15 @@ export interface CollapsedSidebarRailProps {
   isMacOverlay: boolean;
   route: MainRoute;
   inboxBadgeCount: number;
+  totalWorkstreamAttention?: number;
   totalWorkstreamPendingApprovals: number;
   pendingTakeoverCount: number;
   wsConnected: boolean;
   onlineNodes: number;
   totalNodes: number;
   inspectorOpen: boolean;
+  needsYouDrawerOpen?: boolean;
+  onOpenNeedsYouDrawer?: () => void;
   onExpandSidebar: () => void;
   onOpenCmdk: () => void;
   onNavigate: (next: MainRoute) => void;
@@ -1361,12 +1499,15 @@ export function CollapsedSidebarRail({
   isMacOverlay,
   route,
   inboxBadgeCount,
+  totalWorkstreamAttention,
   totalWorkstreamPendingApprovals,
   pendingTakeoverCount,
   wsConnected,
   onlineNodes,
   totalNodes,
   inspectorOpen,
+  needsYouDrawerOpen = false,
+  onOpenNeedsYouDrawer,
   onExpandSidebar,
   onOpenCmdk,
   onNavigate,
@@ -1418,16 +1559,24 @@ export function CollapsedSidebarRail({
         <button
           type="button"
           className="ui-btn ui-btn-ghost ui-btn-xs"
-          data-active={route.kind === "inbox"}
+          data-active={route.kind === "inbox" || Boolean(needsYouDrawerOpen)}
           style={{
             width: 30,
             height: 30,
             padding: 0,
             position: "relative",
-            background: route.kind === "inbox" ? "var(--bg-active)" : undefined,
-            color: route.kind === "inbox" ? "var(--accent-primary)" : undefined,
+            background:
+              route.kind === "inbox" || needsYouDrawerOpen ? "var(--bg-active)" : undefined,
+            color:
+              route.kind === "inbox" || needsYouDrawerOpen ? "var(--accent-primary)" : undefined,
           }}
-          onClick={() => onNavigate({ kind: "inbox" })}
+          onClick={() =>
+            resolveSidebarInboxClick({
+              routeKind: route.kind,
+              onOpenNeedsYouDrawer,
+              onNavigate,
+            })
+          }
           title="待你处理"
           aria-label="待你处理"
         >
@@ -1469,7 +1618,7 @@ export function CollapsedSidebarRail({
           aria-label="需求"
         >
           <Layers size={14} />
-          {totalWorkstreamPendingApprovals > 0 && (
+          {(totalWorkstreamAttention ?? totalWorkstreamPendingApprovals) > 0 && (
             <span
               style={{
                 position: "absolute",

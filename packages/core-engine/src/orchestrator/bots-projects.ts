@@ -1,12 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   AcpPermissionPolicySchema,
+  ApprovalRulesConfigSchema,
   DEFAULT_MCP_TOOL_GROUPS,
+  inspectApprovalRuleOverrides,
   McpServerConfigSchema,
   McpToolGroupSchema,
   ProjectCreateInputSchema,
   ProjectUpdateInputSchema,
   type AcpPermissionPolicy,
+  type ApprovalRulesConfig,
+  type ApprovalRulesConfigInput,
   type EffortLevel,
   type FailoverPolicy,
   type FallbackProviderTarget,
@@ -55,6 +59,7 @@ export class BotProjectService {
     defaultEffort?: EffortLevel;
     permissionPolicy?: PermissionLevel;
     acpPermissionPolicy?: AcpPermissionPolicy;
+    approvalRules?: ApprovalRulesConfigInput | null;
     maxDelegationDepth?: number;
     tokenBudgetPerRoot?: number;
     homeDir: string;
@@ -92,6 +97,31 @@ export class BotProjectService {
       params.acpPermissionPolicy !== undefined
         ? AcpPermissionPolicySchema.parse(params.acpPermissionPolicy)
         : undefined;
+    let validatedApprovalRules: ApprovalRulesConfig | undefined;
+    if (params.approvalRules !== undefined && params.approvalRules !== null) {
+      const parsedRules = ApprovalRulesConfigSchema.safeParse(params.approvalRules);
+      if (!parsedRules.success) {
+        throw new GuardrailError(
+          "INVALID_APPROVAL_RULES",
+          parsedRules.error.issues.map((i) => `${i.path.join(".") || "approvalRules"}: ${i.message}`).join("; "),
+        );
+      }
+      const checked = inspectApprovalRuleOverrides(parsedRules.data.ruleOverrides);
+      if (checked.blockedHardL2Downgrades.length > 0) {
+        throw new GuardrailError(
+          "HARD_L2_DOWNGRADE_FORBIDDEN",
+          `Cannot downgrade immutable Hard L2 rule(s): ${checked.blockedHardL2Downgrades.join(", ")}`,
+        );
+      }
+      validatedApprovalRules = {
+        ...parsedRules.data,
+        safeCleanRoots: [...new Set(parsedRules.data.safeCleanRoots.map((r) => r.trim()).filter(Boolean))],
+        protectedBranchPatterns: [
+          ...new Set(parsedRules.data.protectedBranchPatterns.map((p) => p.trim()).filter(Boolean)),
+        ],
+        ruleOverrides: checked.sanitized,
+      };
+    }
     const validatedMcpServers = (params.mcpServers ?? []).map((srv) =>
       McpServerConfigSchema.parse(srv),
     );
@@ -133,6 +163,7 @@ export class BotProjectService {
       slug,
       skillPacks: params.skillPacks ?? [],
       ...(validatedAcpPolicy ? { acpPermissionPolicy: validatedAcpPolicy } : {}),
+      ...(validatedApprovalRules ? { approvalRules: validatedApprovalRules } : {}),
       ...(validatedMcpServers.length > 0 ? { mcpServers: validatedMcpServers } : {}),
       ...(validatedToolGroups && validatedToolGroups.length > 0 ? { toolGroups: validatedToolGroups } : {}),
       ...(normalizedDescription ? { description: normalizedDescription } : {}),
@@ -182,6 +213,7 @@ export class BotProjectService {
       defaultEffort?: EffortLevel;
       permissionPolicy?: PermissionLevel;
       acpPermissionPolicy?: AcpPermissionPolicy | null;
+      approvalRules?: ApprovalRulesConfigInput | null;
       maxDelegationDepth?: number;
       tokenBudgetPerRoot?: number;
       homeDir?: string;
@@ -235,6 +267,34 @@ export class BotProjectService {
         );
       }
       nextAcpPolicy = parsed.data;
+    }
+
+    let nextApprovalRules: ApprovalRulesConfig | undefined = existing.approvalRules;
+    if (patch.approvalRules === null) {
+      nextApprovalRules = undefined;
+    } else if (patch.approvalRules !== undefined) {
+      const parsedRules = ApprovalRulesConfigSchema.safeParse(patch.approvalRules);
+      if (!parsedRules.success) {
+        throw new GuardrailError(
+          "INVALID_APPROVAL_RULES",
+          parsedRules.error.issues.map((i) => `${i.path.join(".") || "approvalRules"}: ${i.message}`).join("; "),
+        );
+      }
+      const checked = inspectApprovalRuleOverrides(parsedRules.data.ruleOverrides);
+      if (checked.blockedHardL2Downgrades.length > 0) {
+        throw new GuardrailError(
+          "HARD_L2_DOWNGRADE_FORBIDDEN",
+          `Cannot downgrade immutable Hard L2 rule(s): ${checked.blockedHardL2Downgrades.join(", ")}`,
+        );
+      }
+      nextApprovalRules = {
+        ...parsedRules.data,
+        safeCleanRoots: [...new Set(parsedRules.data.safeCleanRoots.map((r) => r.trim()).filter(Boolean))],
+        protectedBranchPatterns: [
+          ...new Set(parsedRules.data.protectedBranchPatterns.map((p) => p.trim()).filter(Boolean)),
+        ],
+        ruleOverrides: checked.sanitized,
+      };
     }
 
     let nextMcpServers = existing.mcpServers;
@@ -318,6 +378,7 @@ export class BotProjectService {
       slug: nextSlug,
       skillPacks: nextSkillPacks,
       ...(nextAcpPolicy ? { acpPermissionPolicy: nextAcpPolicy } : {}),
+      ...(nextApprovalRules ? { approvalRules: nextApprovalRules } : {}),
       ...(nextMcpServers.length > 0 ? { mcpServers: nextMcpServers } : {}),
       ...(nextToolGroups && nextToolGroups.length > 0 ? { toolGroups: nextToolGroups } : {}),
       ...(nextDescription ? { description: nextDescription } : {}),
@@ -416,6 +477,9 @@ export class BotProjectService {
       this.ctx.coreDb.db
         .prepare("DELETE FROM decision_requests WHERE bot_id = ?")
         .run(existing.id);
+      this.ctx.coreDb.db
+        .prepare("DELETE FROM approval_grants WHERE bot_id = ? OR (scope_kind = 'bot' AND scope_id = ?)")
+        .run(existing.id, existing.id);
       this.ctx.coreDb.db.prepare("DELETE FROM bots WHERE id = ?").run(existing.id);
     });
 
@@ -457,6 +521,7 @@ export class BotProjectService {
       slug?: string;
       skillPacks?: string[];
       acpPermissionPolicy?: AcpPermissionPolicy;
+      approvalRules?: ApprovalRulesConfig;
       mcpServers?: McpServerConfig[];
       toolGroups?: McpToolGroup[];
       description?: string;
@@ -476,6 +541,17 @@ export class BotProjectService {
     const acpPolicyParsed = parsedCfg.acpPermissionPolicy
       ? AcpPermissionPolicySchema.safeParse(parsedCfg.acpPermissionPolicy)
       : null;
+    let approvalRules: ApprovalRulesConfig | undefined;
+    if (parsedCfg.approvalRules && typeof parsedCfg.approvalRules === "object") {
+      const parsedRules = ApprovalRulesConfigSchema.safeParse(parsedCfg.approvalRules);
+      if (parsedRules.success) {
+        const checked = inspectApprovalRuleOverrides(parsedRules.data.ruleOverrides);
+        approvalRules = {
+          ...parsedRules.data,
+          ruleOverrides: checked.sanitized,
+        };
+      }
+    }
     const mcpServers: McpServerConfig[] = [];
     if (Array.isArray(parsedCfg.mcpServers)) {
       for (const srv of parsedCfg.mcpServers) {
@@ -519,6 +595,7 @@ export class BotProjectService {
       defaultEffort: row.default_effort,
       permissionPolicy: row.permission_policy,
       ...(acpPolicyParsed?.success ? { acpPermissionPolicy: acpPolicyParsed.data } : {}),
+      ...(approvalRules ? { approvalRules } : {}),
       maxDelegationDepth: row.max_delegation_depth,
       tokenBudgetPerRoot: row.token_budget_per_root,
       homeDir: row.home_dir,

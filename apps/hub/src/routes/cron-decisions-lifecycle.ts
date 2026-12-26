@@ -347,18 +347,38 @@ export function registerCronDecisionsLifecycleRoutes(app: Hono, ctx: HubContext)
 
   // Hub Cron & One-Shot Wakeup API
   app.get("/api/v1/cron", (c) => {
-    const modeParam = c.req.query("mode")?.trim() || c.req.query("scheduleMode")?.trim();
+    const modeParam = c.req.query("scheduleMode")?.trim() || c.req.query("mode")?.trim();
     const scheduleMode: CronScheduleMode | undefined =
       modeParam === "once" || modeParam === "recurring" ? modeParam : undefined;
     const sessionId = c.req.query("sessionId")?.trim() || undefined;
+    const includeRolloverChainParam = c.req.query("includeRolloverChain");
+    const includeRolloverChain =
+      includeRolloverChainParam === "true" || includeRolloverChainParam === "1";
     const botId = c.req.query("botId")?.trim() || undefined;
     const activeOnlyParam = c.req.query("activeOnly");
     const activeOnly = activeOnlyParam === "true" || activeOnlyParam === "1";
-    const hasFilter = Boolean(scheduleMode || sessionId || botId || activeOnly);
+    const includeCompletedParam = c.req.query("includeCompleted");
+    const includeCompleted = includeCompletedParam === "true" || includeCompletedParam === "1";
+
+    let sessionIds: string[] | undefined;
+    if (sessionId && includeRolloverChain) {
+      try {
+        const chain = ctx.orchestrator.getSessionRolloverChain(sessionId);
+        sessionIds = chain.generations.map((g) => g.sessionId);
+      } catch {
+        sessionIds = [sessionId];
+      }
+    }
+
+    const excludeFiredOnce = !activeOnly && !includeCompleted;
     return c.json({
-      jobs: ctx.orchestrator.listCronJobs(
-        hasFilter ? { scheduleMode, sessionId, botId, activeOnly } : undefined,
-      ),
+      jobs: ctx.orchestrator.listCronJobs({
+        ...(scheduleMode ? { scheduleMode } : {}),
+        ...(sessionIds ? { sessionIds } : sessionId ? { sessionId } : {}),
+        ...(botId ? { botId } : {}),
+        ...(activeOnly ? { activeOnly } : {}),
+        ...(excludeFiredOnce ? { excludeFiredOnce } : {}),
+      }),
     });
   });
 
@@ -408,6 +428,20 @@ export function registerCronDecisionsLifecycleRoutes(app: Hono, ctx: HubContext)
         ...(typeof raw.prompt === "string" ? { prompt: raw.prompt } : {}),
         ...(typeof raw.enabled === "boolean" ? { enabled: raw.enabled } : {}),
       });
+      ctx.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "cron_updated",
+          ...(job.sessionId ? { sessionId: job.sessionId } : {}),
+          payload: {
+            action: "created",
+            cronJobId: job.id,
+            scheduleMode: job.scheduleMode,
+            ...(job.sessionId ? { sessionId: job.sessionId } : {}),
+          },
+          createdAt: Date.now(),
+        },
+      });
       return c.json({ job }, 201);
     } catch (err) {
       if (err instanceof GuardrailError) {
@@ -425,6 +459,20 @@ export function registerCronDecisionsLifecycleRoutes(app: Hono, ctx: HubContext)
       if (!job) {
         return c.json({ error: "CRON_NOT_FOUND", message: `Unknown cron job: ${id}` }, 404);
       }
+      ctx.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "cron_updated",
+          ...(job.sessionId ? { sessionId: job.sessionId } : {}),
+          payload: {
+            action: "updated",
+            cronJobId: job.id,
+            scheduleMode: job.scheduleMode,
+            ...(job.sessionId ? { sessionId: job.sessionId } : {}),
+          },
+          createdAt: Date.now(),
+        },
+      });
       return c.json({ job });
     } catch (err) {
       if (err instanceof GuardrailError) {
@@ -441,11 +489,32 @@ export function registerCronDecisionsLifecycleRoutes(app: Hono, ctx: HubContext)
       return c.json({ error: "CRON_NOT_FOUND", message: `Unknown cron job: ${id}` }, 404);
     }
     const now = new Date();
-    ctx.orchestrator.markCronJobRan(job.id, now.getTime());
+    let deleted = false;
+    if (job.scheduleMode === "once" && job.enabled && (job.firedAt === null || job.firedAt === undefined)) {
+      const claimed = ctx.orchestrator.claimManualOneShotCronJob(job.id, now.getTime());
+      deleted = claimed.deleted;
+    } else {
+      ctx.orchestrator.markCronJobRan(job.id, now.getTime());
+    }
     const runInfo = await ctx.services.outboxAndEvents.executeCronJob(job, now, { manual: true });
+    ctx.broadcastUi({
+      scope: "durable",
+      event: {
+        kind: "cron_updated",
+        ...(runInfo.sessionId ?? job.sessionId ? { sessionId: runInfo.sessionId ?? job.sessionId } : {}),
+        payload: {
+          action: "triggered",
+          cronJobId: job.id,
+          scheduleMode: job.scheduleMode,
+          ...(runInfo.sessionId ?? job.sessionId ? { sessionId: runInfo.sessionId ?? job.sessionId } : {}),
+        },
+        createdAt: now.getTime(),
+      },
+    });
     return c.json({
       ok: true,
       job: ctx.orchestrator.getCronJob(id),
+      ...(deleted ? { deleted: true } : {}),
       ...runInfo,
     });
   });
@@ -456,7 +525,25 @@ export function registerCronDecisionsLifecycleRoutes(app: Hono, ctx: HubContext)
   });
 
   app.delete("/api/v1/cron/:id", (c) => {
-    const ok = ctx.orchestrator.deleteCronJob(c.req.param("id"));
+    const id = c.req.param("id");
+    const existing = ctx.orchestrator.getCronJob(id);
+    const ok = ctx.orchestrator.deleteCronJob(id);
+    if (ok) {
+      ctx.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "cron_updated",
+          ...(existing?.sessionId ? { sessionId: existing.sessionId } : {}),
+          payload: {
+            action: "deleted",
+            cronJobId: id,
+            ...(existing ? { scheduleMode: existing.scheduleMode } : {}),
+            ...(existing?.sessionId ? { sessionId: existing.sessionId } : {}),
+          },
+          createdAt: Date.now(),
+        },
+      });
+    }
     return c.json({ deleted: ok });
   });
 }

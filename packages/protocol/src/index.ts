@@ -10,6 +10,7 @@ export * from "./desktop-cua.js";
 export * from "./profile.js";
 export * from "./workstream.js";
 export * from "./trace.js";
+export * from "./federation.js";
 export * from "./failover.js";
 export * from "./session-fork.js";
 export * from "./anomaly.js";

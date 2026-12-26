@@ -95,21 +95,83 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
     if (!ctx.tools.verifySessionToken(sessionId, token)) {
       return c.json({ error: "UNAUTHORIZED_MCP_SESSION" }, 401);
     }
-    const body = (await c.req.json()) as {
-      jsonrpc?: string;
-      id?: string | number | null;
-      method?: string;
-      params?: Record<string, unknown>;
-    };
-    const response = await ctx.tools.handleMcpJsonRpc(sessionId, body);
+    const rawBody = (await c.req.json()) as
+      | {
+          jsonrpc?: string;
+          id?: string | number | null;
+          method?: string;
+          params?: Record<string, unknown>;
+        }
+      | Array<{
+          jsonrpc?: string;
+          id?: string | number | null;
+          method?: string;
+          params?: Record<string, unknown>;
+        }>;
+    if (Array.isArray(rawBody)) {
+      const responses: Array<Record<string, unknown>> = [];
+      for (const item of rawBody) {
+        const res = await ctx.tools.handleMcpJsonRpc(sessionId, item);
+        if (
+          !(
+            item.id === undefined &&
+            typeof item.method === "string" &&
+            item.method.startsWith("notifications/")
+          )
+        ) {
+          responses.push(res);
+        }
+      }
+      if (responses.length === 0) return c.body(null, 202);
+      return c.json(responses);
+    }
+    const response = await ctx.tools.handleMcpJsonRpc(sessionId, rawBody);
     if (
-      body.id === undefined &&
-      typeof body.method === "string" &&
-      body.method.startsWith("notifications/")
+      rawBody.id === undefined &&
+      typeof rawBody.method === "string" &&
+      rawBody.method.startsWith("notifications/")
     ) {
       return c.body(null, 202);
     }
     return c.json(response);
+  });
+
+  // MCP Streamable HTTP compliance: return 405 on GET (no SSE stream) and 204 on DELETE
+  // instead of falling through to the SPA catch-all HTML response.
+  app.get("/mcp/v1/sessions/:sessionId", (c) => {
+    const sessionId = c.req.param("sessionId");
+    const auth = c.req.header("authorization") ?? "";
+    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    if (!ctx.tools.verifySessionToken(sessionId, token)) {
+      return c.json({ error: "UNAUTHORIZED_MCP_SESSION" }, 401);
+    }
+    c.header("Allow", "POST, DELETE");
+    return c.json({ error: "METHOD_NOT_ALLOWED" }, 405);
+  });
+
+  app.delete("/mcp/v1/sessions/:sessionId", (c) => {
+    const sessionId = c.req.param("sessionId");
+    const auth = c.req.header("authorization") ?? "";
+    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    if (!ctx.tools.verifySessionToken(sessionId, token)) {
+      return c.json({ error: "UNAUTHORIZED_MCP_SESSION" }, 401);
+    }
+    return c.body(null, 204);
+  });
+
+  // Lightweight session-scoped MCP readiness probe used by ACP adapter after session/new
+  app.get("/mcp/v1/sessions/:sessionId/ready", (c) => {
+    const sessionId = c.req.param("sessionId");
+    const auth = c.req.header("authorization") ?? "";
+    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    if (!ctx.tools.verifySessionToken(sessionId, token)) {
+      return c.json({ error: "UNAUTHORIZED_MCP_SESSION" }, 401);
+    }
+    const readiness = ctx.tools.getMcpSessionReadiness(sessionId);
+    if (!readiness.sessionExists) {
+      return c.json({ ok: false, error: "SESSION_NOT_FOUND", ...readiness }, 404);
+    }
+    return c.json({ ok: true, sessionId, ...readiness });
   });
 
   // One-time Token -> HttpOnly Session Cookie login endpoint for Web PWA / Tauri

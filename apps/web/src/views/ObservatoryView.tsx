@@ -52,6 +52,7 @@ import { computeCacheHitPercent } from "../lib/chat-stream.js";
 import { macDragRegionProps } from "../lib/platform.js";
 import {
   formatDurationHuman,
+  formatLocalDateTimeCompact,
   formatRelativeTime,
   formatRolloverBadge,
   formatTokenCompact,
@@ -66,6 +67,55 @@ type ObservatorySubTab = "usage" | "anomalies" | "cron" | "drafts";
 export type ObservatoryWindowRange = Extract<ObservatoryRange, "today" | "7d" | "30d">;
 export type DailyChartMode = "net" | "gross";
 export type ObservatoryRecentRunFilter = "all" | "delegation" | "rollover" | "abnormal";
+export type CronScopeFilter = "recurring" | "once" | "all";
+
+export function filterCronJobsByScope(
+  jobs: readonly CronJobRecord[],
+  scope: CronScopeFilter = "recurring",
+): CronJobRecord[] {
+  if (scope === "recurring") {
+    return jobs.filter((j) => j.scheduleMode !== "once");
+  }
+  if (scope === "once") {
+    return jobs.filter((j) => j.scheduleMode === "once" && j.enabled && !j.firedAt);
+  }
+  return jobs.filter(
+    (j) => j.scheduleMode !== "once" || (j.enabled && !j.firedAt),
+  );
+}
+
+export interface ObservatoryCronDisplayMeta {
+  isOnce: boolean;
+  scheduleBadge: string;
+  specBadge: string | null;
+  statusLabel: string;
+  statusBadgeClass: string;
+}
+
+export function formatObservatoryCronDisplay(job: CronJobRecord): ObservatoryCronDisplayMeta {
+  const isOnce = job.scheduleMode === "once";
+  if (isOnce) {
+    const scheduleBadge = job.runAt
+      ? `一次性唤醒 · ${formatLocalDateTimeCompact(job.runAt)}`
+      : "一次性唤醒";
+    const statusLabel = job.firedAt ? "已触发" : job.enabled ? "待触发" : "已取消";
+    const statusBadgeClass = job.firedAt ? "" : job.enabled ? "ui-badge-info" : "";
+    return {
+      isOnce: true,
+      scheduleBadge,
+      specBadge: null,
+      statusLabel,
+      statusBadgeClass,
+    };
+  }
+  return {
+    isOnce: false,
+    scheduleBadge: describeCronExpression(job.cronExpr),
+    specBadge: `${job.cronExpr} · ${job.timezone || "UTC"}`,
+    statusLabel: job.enabled ? "已启用" : "已暂停",
+    statusBadgeClass: job.enabled ? "ui-badge-ok" : "",
+  };
+}
 
 /**
  * Strictly generic open-source AgentOps anomaly metadata (all 9 platform anti-pattern kinds).
@@ -338,6 +388,18 @@ export function ObservatoryView({
   const [busyDraftId, setBusyDraftId] = useState<string | null>(null);
   const [runningCronId, setRunningCronId] = useState<string | null>(null);
   const [expandedCronPrompts, setExpandedCronPrompts] = useState<Record<string, boolean>>({});
+  const [cronScopeFilter, setCronScopeFilter] = useState<CronScopeFilter>("recurring");
+
+  const recurringCrons = useMemo(() => filterCronJobsByScope(cronJobs, "recurring"), [cronJobs]);
+  const activeOnceWakeups = useMemo(() => filterCronJobsByScope(cronJobs, "once"), [cronJobs]);
+  const filteredCronJobs = useMemo(
+    () => filterCronJobsByScope(cronJobs, cronScopeFilter),
+    [cronJobs, cronScopeFilter],
+  );
+  const sessionById = useMemo(
+    () => new Map((sessions ?? []).map((s) => [s.id, s])),
+    [sessions],
+  );
 
   // AgentOps Anomalies state
   const [anomalies, setAnomalies] = useState<AgentAnomalyRecord[]>([]);
@@ -562,11 +624,15 @@ export function ObservatoryView({
   }
 
   async function handleDeleteCron(job: CronJobRecord) {
+    const display = formatObservatoryCronDisplay(job);
     const ok = await confirm({
-      title: `删除定时任务 "${job.name}"？`,
-      description: "删除后将不再按计划自动调度执行。",
-      detail: `${job.cronExpr} · ${describeCronExpression(job.cronExpr)}`,
-      confirmLabel: "确认删除",
+      title: job.scheduleMode === "once" ? `取消定时唤醒 "${job.name}"？` : `删除定时任务 "${job.name}"？`,
+      description:
+        job.scheduleMode === "once"
+          ? "取消后该一次性唤醒不会再自动触发。"
+          : "删除后将不再按计划自动调度执行。",
+      detail: display.specBadge ? `${display.specBadge} · ${display.scheduleBadge}` : display.scheduleBadge,
+      confirmLabel: job.scheduleMode === "once" ? "确认取消" : "确认删除",
       variant: "danger",
     });
     if (!ok) return;
@@ -787,7 +853,13 @@ export function ObservatoryView({
                         ? "ui-badge-danger"
                         : "ui-badge-warn",
                   },
-                  { id: "cron", label: `定时任务 (${cronJobs.length})`, icon: Clock, badge: null, badgeClass: "ui-badge-warn" },
+                  {
+                    id: "cron",
+                    label: `定时任务 (${recurringCrons.length})`,
+                    icon: Clock,
+                    badge: activeOnceWakeups.length > 0 ? `+${activeOnceWakeups.length} 唤醒` : null,
+                    badgeClass: "ui-badge-info",
+                  },
                   {
                     id: "drafts",
                     label: `知识提案 (${drafts.length})`,
@@ -2272,25 +2344,74 @@ export function ObservatoryView({
                 gap: 10,
               }}
             >
-              <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                <Clock size={15} color="var(--accent-primary)" />
-                <h2 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>
-                  定时任务 ({cronJobs.length})
-                </h2>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                  <Clock size={15} color="var(--accent-primary)" />
+                  <h2 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>
+                    {cronScopeFilter === "once"
+                      ? `一次性定时唤醒 (${activeOnceWakeups.length})`
+                      : cronScopeFilter === "all"
+                        ? `全部定时调度 (${filteredCronJobs.length})`
+                        : `Bot 周期定时任务 (${recurringCrons.length})`}
+                  </h2>
+                </div>
+                <div className="nous-segmented" role="group" aria-label="定时任务类型筛选">
+                  <button
+                    type="button"
+                    data-testid="obs-cron-filter-recurring"
+                    className="nous-segmented-item"
+                    data-active={cronScopeFilter === "recurring"}
+                    onClick={() => setCronScopeFilter("recurring")}
+                  >
+                    周期定时 ({recurringCrons.length})
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="obs-cron-filter-once"
+                    className="nous-segmented-item"
+                    data-active={cronScopeFilter === "once"}
+                    onClick={() => setCronScopeFilter("once")}
+                  >
+                    一次性唤醒 ({activeOnceWakeups.length})
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="obs-cron-filter-all"
+                    className="nous-segmented-item"
+                    data-active={cronScopeFilter === "all"}
+                    onClick={() => setCronScopeFilter("all")}
+                  >
+                    全部 ({recurringCrons.length + activeOnceWakeups.length})
+                  </button>
+                </div>
               </div>
-              {cronJobs.length === 0 ? (
+              {filteredCronJobs.length === 0 ? (
                 <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
-                  暂无定时任务。可在任意 Bot 页面的“定时任务”子页中创建。
+                  {cronScopeFilter === "once"
+                    ? "当前暂无待触发的一次性定时唤醒。"
+                    : "暂无周期定时任务。可在任意 Bot 页面的“定时任务”子页中创建。"}
                 </div>
               ) : (
-                cronJobs.map((job) => {
+                filteredCronJobs.map((job) => {
                   const promptText = job.prompt ?? "";
                   const isLong = promptText.length > 120 || promptText.includes("\n");
                   const expanded = Boolean(expandedCronPrompts[job.id]);
+                  const display = formatObservatoryCronDisplay(job);
+                  const linkedSession = job.sessionId ? sessionById.get(job.sessionId) : undefined;
 
                   return (
                     <div
                       key={job.id}
+                      data-testid="observatory-cron-row"
+                      data-schedule-mode={display.isOnce ? "once" : "recurring"}
                       style={{
                         border: "1px solid var(--border-hairline)",
                         borderRadius: "var(--radius-md)",
@@ -2324,27 +2445,57 @@ export function ObservatoryView({
                                 {botById.get(job.botId)?.name ?? job.botId}
                               </span>
                             )}
-                            <span className="ui-badge ui-badge-accent">
-                              {describeCronExpression(job.cronExpr)}
-                            </span>
                             <span
-                              className="ui-badge mono"
-                              style={{
-                                maxWidth: "100%",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                              }}
+                              className={`ui-badge ${display.isOnce ? "ui-badge-info" : "ui-badge-accent"}`}
                             >
-                              {job.cronExpr} · {job.timezone || "UTC"}
+                              {display.scheduleBadge}
                             </span>
-                            <span className={`ui-badge ${job.enabled ? "ui-badge-ok" : ""}`}>
-                              {job.enabled ? "已启用" : "已暂停"}
+                            {display.specBadge && (
+                              <span
+                                className="ui-badge mono"
+                                style={{
+                                  maxWidth: "100%",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                }}
+                              >
+                                {display.specBadge}
+                              </span>
+                            )}
+                            <span className={`ui-badge ${display.statusBadgeClass}`}>
+                              {display.statusLabel}
                             </span>
+                            {job.sessionId && (
+                              <button
+                                type="button"
+                                className="ui-badge mono"
+                                style={{
+                                  border: "none",
+                                  cursor: onOpenSession ? "pointer" : "default",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 3,
+                                }}
+                                onClick={() => onOpenSession?.(job.sessionId!)}
+                                title={`跳转到目标会话 ${job.sessionId}`}
+                              >
+                                <span>
+                                  {linkedSession?.title
+                                    ? `会话：${sanitizeSessionTitle(linkedSession.title, 24)}`
+                                    : job.sessionId}
+                                </span>
+                                {onOpenSession && <ArrowUpRight size={10} />}
+                              </button>
+                            )}
                           </div>
                           <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 3 }}>
-                            {job.lastRunAt
-                              ? `上次执行：${formatRelativeTime(job.lastRunAt)}`
-                              : "尚未执行"}
+                            {display.isOnce
+                              ? job.firedAt
+                                ? `触发于：${formatRelativeTime(job.firedAt)}`
+                                : `创建于：${formatRelativeTime(job.createdAt)}`
+                              : job.lastRunAt
+                                ? `上次执行：${formatRelativeTime(job.lastRunAt)}`
+                                : "尚未执行"}
                           </div>
                         </div>
 
@@ -2354,24 +2505,32 @@ export function ObservatoryView({
                             className="ui-btn ui-btn-xs"
                             disabled={runningCronId === job.id}
                             onClick={() => void handleRunCronNow(job)}
-                            title="立即试跑此定时任务并自动进入会话"
+                            title={display.isOnce ? "立即唤醒目标会话" : "立即试跑此定时任务并自动进入会话"}
                           >
                             <Rocket size={11} />
-                            <span>{runningCronId === job.id ? "触发中..." : "试跑"}</span>
+                            <span>
+                              {runningCronId === job.id
+                                ? "触发中..."
+                                : display.isOnce
+                                  ? "立即触发"
+                                  : "试跑"}
+                            </span>
                           </button>
-                          <button
-                            type="button"
-                            className="ui-btn ui-btn-xs"
-                            onClick={() => void handleToggleCron(job)}
-                          >
-                            {job.enabled ? <Pause size={11} /> : <Play size={11} />}
-                            <span>{job.enabled ? "暂停" : "启用"}</span>
-                          </button>
+                          {!display.isOnce && (
+                            <button
+                              type="button"
+                              className="ui-btn ui-btn-xs"
+                              onClick={() => void handleToggleCron(job)}
+                            >
+                              {job.enabled ? <Pause size={11} /> : <Play size={11} />}
+                              <span>{job.enabled ? "暂停" : "启用"}</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="ui-btn ui-btn-danger-ghost ui-btn-xs"
                             onClick={() => void handleDeleteCron(job)}
-                            aria-label={`删除定时任务 ${job.name}`}
+                            aria-label={display.isOnce ? `取消定时唤醒 ${job.name}` : `删除定时任务 ${job.name}`}
                           >
                             <Trash2 size={11} />
                           </button>

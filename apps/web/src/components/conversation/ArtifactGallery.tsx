@@ -1,0 +1,721 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  ImageOff,
+  Maximize2,
+  Paperclip,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
+import type { UploadedArtifactRef } from "../../lib/api.js";
+
+const RASTER_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+  "image/bmp",
+]);
+
+const RASTER_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|avif|bmp)$/i;
+const SVG_EXT_RE = /\.svg$/i;
+
+export const LIGHTBOX_MIN_ZOOM = 1;
+export const LIGHTBOX_MAX_ZOOM = 3;
+export const LIGHTBOX_ZOOM_STEP = 0.5;
+
+export interface LightboxState {
+  openIndex: number | null;
+  zoom: number;
+}
+
+export type LightboxAction =
+  | { type: "open"; index: number; total: number }
+  | { type: "close" }
+  | { type: "next"; total: number }
+  | { type: "prev"; total: number }
+  | { type: "zoomIn" }
+  | { type: "zoomOut" }
+  | { type: "toggleZoom" }
+  | { type: "resetZoom" };
+
+export const INITIAL_LIGHTBOX_STATE: LightboxState = {
+  openIndex: null,
+  zoom: 1,
+};
+
+/**
+ * Pure state machine for the ArtifactGallery full-screen Lightbox modal.
+ * Keeps index bounds, wrap-around navigation, and zoom clamping deterministic and unit-testable.
+ */
+export function lightboxReducer(state: LightboxState, action: LightboxAction): LightboxState {
+  switch (action.type) {
+    case "open": {
+      if (action.total <= 0) return INITIAL_LIGHTBOX_STATE;
+      const clamped = Math.max(0, Math.min(action.total - 1, Math.trunc(action.index)));
+      return { openIndex: clamped, zoom: 1 };
+    }
+    case "close":
+      return INITIAL_LIGHTBOX_STATE;
+    case "next": {
+      if (state.openIndex === null || action.total <= 1) return state;
+      return { openIndex: (state.openIndex + 1) % action.total, zoom: 1 };
+    }
+    case "prev": {
+      if (state.openIndex === null || action.total <= 1) return state;
+      return { openIndex: (state.openIndex - 1 + action.total) % action.total, zoom: 1 };
+    }
+    case "zoomIn": {
+      if (state.openIndex === null) return state;
+      const nextZoom = Math.min(
+        LIGHTBOX_MAX_ZOOM,
+        Math.round((state.zoom + LIGHTBOX_ZOOM_STEP) * 100) / 100,
+      );
+      return { ...state, zoom: nextZoom };
+    }
+    case "zoomOut": {
+      if (state.openIndex === null) return state;
+      const nextZoom = Math.max(
+        LIGHTBOX_MIN_ZOOM,
+        Math.round((state.zoom - LIGHTBOX_ZOOM_STEP) * 100) / 100,
+      );
+      return { ...state, zoom: nextZoom };
+    }
+    case "toggleZoom": {
+      if (state.openIndex === null) return state;
+      return { ...state, zoom: state.zoom > 1 ? 1 : 2 };
+    }
+    case "resetZoom": {
+      if (state.openIndex === null) return state;
+      return { ...state, zoom: 1 };
+    }
+  }
+}
+
+/**
+ * Classifies whether an artifact should render as an inline raster image preview.
+ * Explicitly keeps `image/svg+xml` / `.svg` as downloadable file chips to match Hub's
+ * anti-XSS raster-only inline serving policy.
+ */
+export function isImageArtifact(
+  art: Pick<UploadedArtifactRef, "mime" | "filename">,
+): boolean {
+  const baseMime = (art.mime || "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (baseMime === "image/svg+xml") return false;
+  if (RASTER_IMAGE_MIMES.has(baseMime)) return true;
+  const filename = (art.filename || "").trim();
+  if (SVG_EXT_RE.test(filename)) return false;
+  if ((!baseMime || baseMime === "application/octet-stream") && RASTER_IMAGE_EXT_RE.test(filename)) {
+    return true;
+  }
+  return false;
+}
+
+export function resolveArtifactDownloadUrl(
+  art: Pick<UploadedArtifactRef, "artifactId" | "downloadUrl">,
+  hubUrl?: string,
+): string | null {
+  const raw = art.downloadUrl?.trim();
+  if (!raw) return null;
+  if (/^(?:https?:|blob:|data:)/i.test(raw)) {
+    return raw;
+  }
+  if (raw.startsWith("/") && hubUrl?.trim()) {
+    return `${hubUrl.trim().replace(/\/+$/, "")}${raw}`;
+  }
+  return raw;
+}
+
+export function partitionArtifacts(artifacts: readonly UploadedArtifactRef[]): {
+  images: UploadedArtifactRef[];
+  files: UploadedArtifactRef[];
+} {
+  const images: UploadedArtifactRef[] = [];
+  const files: UploadedArtifactRef[] = [];
+  for (const art of artifacts) {
+    if (isImageArtifact(art)) {
+      images.push(art);
+    } else {
+      files.push(art);
+    }
+  }
+  return { images, files };
+}
+
+export function formatArtifactByteSize(bytes?: number): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "";
+  if (bytes < 1024) return `${Math.trunc(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export interface ArtifactGalleryProps {
+  artifacts: readonly UploadedArtifactRef[];
+  hubUrl?: string;
+  align?: "start" | "end";
+  compact?: boolean;
+}
+
+export function ArtifactGallery({
+  artifacts,
+  hubUrl,
+  align = "start",
+  compact = false,
+}: ArtifactGalleryProps) {
+  const { images, files } = useMemo(() => partitionArtifacts(artifacts), [artifacts]);
+  const [failedIds, setFailedIds] = useState<Record<string, boolean>>({});
+  const [lightbox, setLightbox] = useState<LightboxState>(INITIAL_LIGHTBOX_STATE);
+
+  const imageCount = images.length;
+  const activeImage =
+    lightbox.openIndex !== null && lightbox.openIndex >= 0 && lightbox.openIndex < imageCount
+      ? images[lightbox.openIndex]!
+      : null;
+
+  const closeLightbox = useCallback(() => {
+    setLightbox((prev) => lightboxReducer(prev, { type: "close" }));
+  }, []);
+
+  const showPrev = useCallback(() => {
+    setLightbox((prev) => lightboxReducer(prev, { type: "prev", total: imageCount }));
+  }, [imageCount]);
+
+  const showNext = useCallback(() => {
+    setLightbox((prev) => lightboxReducer(prev, { type: "next", total: imageCount }));
+  }, [imageCount]);
+
+  useEffect(() => {
+    if (lightbox.openIndex === null) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeLightbox();
+      } else if (e.key === "ArrowLeft" && imageCount > 1) {
+        e.preventDefault();
+        showPrev();
+      } else if (e.key === "ArrowRight" && imageCount > 1) {
+        e.preventDefault();
+        showNext();
+      } else if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        setLightbox((prev) => lightboxReducer(prev, { type: "zoomIn" }));
+      } else if (e.key === "-") {
+        e.preventDefault();
+        setLightbox((prev) => lightboxReducer(prev, { type: "zoomOut" }));
+      } else if (e.key === "0") {
+        e.preventDefault();
+        setLightbox((prev) => lightboxReducer(prev, { type: "resetZoom" }));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightbox.openIndex, imageCount, closeLightbox, showPrev, showNext]);
+
+  // Keep lightbox index valid if artifacts array shrinks
+  useEffect(() => {
+    if (lightbox.openIndex !== null && lightbox.openIndex >= imageCount) {
+      setLightbox(INITIAL_LIGHTBOX_STATE);
+    }
+  }, [lightbox.openIndex, imageCount]);
+
+  if (artifacts.length === 0) return null;
+
+  const justifyContent = align === "end" ? "flex-end" : "flex-start";
+  const activeImageUrl = activeImage ? resolveArtifactDownloadUrl(activeImage, hubUrl) : null;
+  const activeImageLabel = activeImage?.filename || activeImage?.artifactId || "image";
+  const activeSizeLabel = activeImage ? formatArtifactByteSize(activeImage.byteSize) : "";
+
+  const lightboxModal =
+    activeImage && typeof document !== "undefined"
+      ? createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`图片预览：${activeImageLabel}`}
+            data-testid="artifact-lightbox"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) {
+                closeLightbox();
+              }
+            }}
+            style={{
+              position: "fixed",
+              inset: 0,
+              zIndex: 120,
+              background: "rgba(10, 12, 16, 0.88)",
+              backdropFilter: "blur(6px)",
+              display: "flex",
+              flexDirection: "column",
+              color: "#f8fafc",
+            }}
+          >
+            {/* Top Toolbar */}
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                padding: "12px 16px",
+                background: "linear-gradient(to bottom, rgba(0,0,0,0.45), transparent)",
+                flexShrink: 0,
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                <span
+                  style={{
+                    fontSize: 13,
+                    fontWeight: 600,
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    maxWidth: "42vw",
+                  }}
+                  title={activeImageLabel}
+                >
+                  {activeImageLabel}
+                </span>
+                {imageCount > 1 && lightbox.openIndex !== null && (
+                  <span
+                    className="mono"
+                    data-testid="artifact-lightbox-counter"
+                    style={{
+                      fontSize: 11.5,
+                      padding: "2px 7px",
+                      borderRadius: 999,
+                      background: "rgba(255,255,255,0.12)",
+                      color: "#e2e8f0",
+                    }}
+                  >
+                    {lightbox.openIndex + 1} / {imageCount}
+                  </span>
+                )}
+                {activeSizeLabel && (
+                  <span className="mono" style={{ fontSize: 11, color: "rgba(226,232,240,0.75)" }}>
+                    {activeSizeLabel}
+                  </span>
+                )}
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  data-testid="artifact-lightbox-zoom-out"
+                  disabled={lightbox.zoom <= LIGHTBOX_MIN_ZOOM}
+                  onClick={() => setLightbox((prev) => lightboxReducer(prev, { type: "zoomOut" }))}
+                  title="缩小 (-)"
+                  style={lightboxIconBtnStyle(lightbox.zoom <= LIGHTBOX_MIN_ZOOM)}
+                >
+                  <ZoomOut size={15} />
+                </button>
+                <button
+                  type="button"
+                  data-testid="artifact-lightbox-zoom-reset"
+                  onClick={() => setLightbox((prev) => lightboxReducer(prev, { type: "toggleZoom" }))}
+                  title="切换适配 / 放大 (0)"
+                  style={{
+                    ...lightboxIconBtnStyle(false),
+                    padding: "0 9px",
+                    minWidth: 52,
+                    fontSize: 11.5,
+                  }}
+                  className="mono"
+                >
+                  {Math.round(lightbox.zoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  data-testid="artifact-lightbox-zoom-in"
+                  disabled={lightbox.zoom >= LIGHTBOX_MAX_ZOOM}
+                  onClick={() => setLightbox((prev) => lightboxReducer(prev, { type: "zoomIn" }))}
+                  title="放大 (+)"
+                  style={lightboxIconBtnStyle(lightbox.zoom >= LIGHTBOX_MAX_ZOOM)}
+                >
+                  <ZoomIn size={15} />
+                </button>
+                {activeImageUrl && (
+                  <a
+                    href={activeImageUrl}
+                    download={activeImageLabel}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="artifact-lightbox-download"
+                    title="下载原图"
+                    style={{ ...lightboxIconBtnStyle(false), textDecoration: "none" }}
+                  >
+                    <Download size={15} />
+                  </a>
+                )}
+                <button
+                  type="button"
+                  data-testid="artifact-lightbox-close"
+                  onClick={closeLightbox}
+                  title="关闭 (Esc)"
+                  aria-label="关闭图片预览"
+                  style={lightboxIconBtnStyle(false)}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+
+            {/* Main Viewport */}
+            <div
+              onClick={(e) => {
+                if (e.target === e.currentTarget) {
+                  closeLightbox();
+                }
+              }}
+              style={{
+                flex: 1,
+                minHeight: 0,
+                position: "relative",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                overflow: "auto",
+                padding: "12px 56px 24px",
+              }}
+            >
+              {imageCount > 1 && (
+                <button
+                  type="button"
+                  data-testid="artifact-lightbox-prev"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    showPrev();
+                  }}
+                  aria-label="上一张"
+                  title="上一张 (←)"
+                  style={{
+                    ...lightboxNavBtnStyle,
+                    left: 16,
+                  }}
+                >
+                  <ChevronLeft size={22} />
+                </button>
+              )}
+
+              {activeImageUrl ? (
+                <img
+                  src={activeImageUrl}
+                  alt={activeImageLabel}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setLightbox((prev) => lightboxReducer(prev, { type: "toggleZoom" }));
+                  }}
+                  style={{
+                    maxWidth: lightbox.zoom > 1 ? "none" : "100%",
+                    maxHeight: lightbox.zoom > 1 ? "none" : "calc(100vh - 110px)",
+                    objectFit: "contain",
+                    borderRadius: 8,
+                    boxShadow: "0 18px 48px rgba(0, 0, 0, 0.55)",
+                    transform: `scale(${lightbox.zoom})`,
+                    transformOrigin: "center center",
+                    transition: "transform 160ms ease",
+                    cursor: lightbox.zoom > 1 ? "zoom-out" : "zoom-in",
+                  }}
+                />
+              ) : (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    alignItems: "center",
+                    gap: 8,
+                    color: "rgba(226,232,240,0.8)",
+                    fontSize: 13,
+                  }}
+                >
+                  <ImageOff size={28} />
+                  <span>无法加载图片预览（链接不可用）</span>
+                </div>
+              )}
+
+              {imageCount > 1 && (
+                <button
+                  type="button"
+                  data-testid="artifact-lightbox-next"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    showNext();
+                  }}
+                  aria-label="下一张"
+                  title="下一张 (→)"
+                  style={{
+                    ...lightboxNavBtnStyle,
+                    right: 16,
+                  }}
+                >
+                  <ChevronRight size={22} />
+                </button>
+              )}
+            </div>
+          </div>,
+          document.body,
+        )
+      : null;
+
+  return (
+    <div
+      data-testid="artifact-gallery"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: 6,
+        marginTop: compact ? 6 : 8,
+      }}
+    >
+      {images.length > 0 && (
+        <div
+          data-testid="artifact-image-grid"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            gap: 8,
+            justifyContent,
+          }}
+        >
+          {images.map((art, idx) => {
+            const url = resolveArtifactDownloadUrl(art, hubUrl);
+            const label = art.filename || art.mime || "image";
+            const failed = Boolean(failedIds[art.artifactId]) || !url;
+            const isSingle = images.length === 1 && !compact;
+
+            if (failed) {
+              return (
+                <div
+                  key={art.artifactId}
+                  data-testid="artifact-image-fallback"
+                  title={`${label}（图片加载失败或已过期）`}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    padding: "6px 10px",
+                    borderRadius: 10,
+                    border: "1px dashed var(--border-subtle, var(--border-hairline))",
+                    background: "var(--bg-surface)",
+                    color: "var(--text-muted)",
+                    fontSize: 11.5,
+                    maxWidth: 240,
+                  }}
+                >
+                  <ImageOff size={13} style={{ flexShrink: 0 }} />
+                  <span
+                    style={{
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {label}
+                  </span>
+                </div>
+              );
+            }
+
+            return (
+              <button
+                key={art.artifactId}
+                type="button"
+                data-testid="artifact-image-thumb"
+                onClick={() =>
+                  setLightbox((prev) =>
+                    lightboxReducer(prev, { type: "open", index: idx, total: imageCount }),
+                  )
+                }
+                title={`点击放大预览：${label}`}
+                style={{
+                  position: "relative",
+                  padding: 0,
+                  border: "1px solid var(--border-hairline)",
+                  borderRadius: 10,
+                  overflow: "hidden",
+                  background: "var(--bg-surface)",
+                  cursor: "zoom-in",
+                  display: "block",
+                  width: isSingle ? "auto" : compact ? 76 : 124,
+                  height: isSingle ? "auto" : compact ? 76 : 104,
+                  maxWidth: isSingle ? 280 : undefined,
+                  maxHeight: isSingle ? 210 : undefined,
+                  boxShadow: "var(--shadow-xs)",
+                }}
+              >
+                <img
+                  src={url}
+                  alt={label}
+                  loading="lazy"
+                  decoding="async"
+                  onError={() =>
+                    setFailedIds((prev) =>
+                      prev[art.artifactId] ? prev : { ...prev, [art.artifactId]: true },
+                    )
+                  }
+                  style={{
+                    display: "block",
+                    width: isSingle ? "auto" : "100%",
+                    height: isSingle ? "auto" : "100%",
+                    maxWidth: isSingle ? 280 : "100%",
+                    maxHeight: isSingle ? 210 : "100%",
+                    minWidth: isSingle ? 64 : undefined,
+                    minHeight: isSingle ? 64 : undefined,
+                    objectFit: isSingle ? "contain" : "cover",
+                  }}
+                />
+                <span
+                  aria-hidden="true"
+                  style={{
+                    position: "absolute",
+                    right: 6,
+                    bottom: 6,
+                    width: 22,
+                    height: 22,
+                    borderRadius: 6,
+                    background: "rgba(15, 23, 42, 0.62)",
+                    color: "#f8fafc",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    pointerEvents: "none",
+                  }}
+                >
+                  <Maximize2 size={11} />
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {files.length > 0 && (
+        <div
+          data-testid="artifact-file-list"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            gap: 6,
+            justifyContent,
+          }}
+        >
+          {files.map((art) => {
+            const url = resolveArtifactDownloadUrl(art, hubUrl);
+            const label = art.filename || art.mime || art.artifactId;
+            const sizeText = formatArtifactByteSize(art.byteSize);
+            if (url) {
+              return (
+                <a
+                  key={art.artifactId}
+                  href={url}
+                  download={art.filename || art.artifactId}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="artifact-file-chip"
+                  className="ui-badge"
+                  title={`下载附件：${label}${sizeText ? ` (${sizeText})` : ""}`}
+                  style={{
+                    textDecoration: "none",
+                    color: "var(--text-primary)",
+                    cursor: "pointer",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 5,
+                    maxWidth: 260,
+                  }}
+                >
+                  <Paperclip size={11} style={{ flexShrink: 0 }} />
+                  <span
+                    style={{
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {label}
+                  </span>
+                  {sizeText && (
+                    <span className="mono" style={{ fontSize: 10, color: "var(--text-faint)", flexShrink: 0 }}>
+                      {sizeText}
+                    </span>
+                  )}
+                  <Download size={10} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                </a>
+              );
+            }
+            return (
+              <span
+                key={art.artifactId}
+                data-testid="artifact-file-chip"
+                className="ui-badge"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  maxWidth: 260,
+                }}
+              >
+                <Paperclip size={11} style={{ flexShrink: 0 }} />
+                <span
+                  style={{
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {label}
+                </span>
+                {sizeText && (
+                  <span className="mono" style={{ fontSize: 10, color: "var(--text-faint)", flexShrink: 0 }}>
+                    {sizeText}
+                  </span>
+                )}
+              </span>
+            );
+          })}
+        </div>
+      )}
+
+      {lightboxModal}
+    </div>
+  );
+}
+
+function lightboxIconBtnStyle(disabled: boolean): React.CSSProperties {
+  return {
+    height: 30,
+    minWidth: 30,
+    padding: "0 7px",
+    borderRadius: 7,
+    border: "1px solid rgba(255,255,255,0.16)",
+    background: "rgba(255,255,255,0.08)",
+    color: disabled ? "rgba(255,255,255,0.35)" : "#f8fafc",
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    cursor: disabled ? "not-allowed" : "pointer",
+  };
+}
+
+const lightboxNavBtnStyle: React.CSSProperties = {
+  position: "absolute",
+  top: "50%",
+  transform: "translateY(-50%)",
+  width: 38,
+  height: 38,
+  borderRadius: 999,
+  border: "1px solid rgba(255,255,255,0.2)",
+  background: "rgba(15, 23, 42, 0.72)",
+  color: "#f8fafc",
+  display: "inline-flex",
+  alignItems: "center",
+  justifyContent: "center",
+  cursor: "pointer",
+  zIndex: 2,
+};

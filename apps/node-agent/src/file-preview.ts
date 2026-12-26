@@ -1,0 +1,776 @@
+import { spawn as nodeSpawn } from "node:child_process";
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
+import { basename, extname, isAbsolute, join, resolve } from "node:path";
+import { isSensitiveRepoFile } from "@nous/git-workspace";
+import { findExecutableOnPath } from "@nous/node-runtimes";
+import { assertPathWithinAllowedRoots } from "./allowed-roots.js";
+
+export const MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const MAX_RAW_PREVIEW_BYTES = 10 * 1024 * 1024; // 10 MiB
+const BINARY_PROBE_BYTES = 8 * 1024; // 8 KiB
+
+export type FilePreviewKind = "markdown" | "text" | "image" | "pdf" | "binary";
+export type FilePreviewMode = "preview" | "raw";
+export type FileExternalApp = "vscode" | "default";
+
+export type FilePreviewErrorCode =
+  | "PATH_OUTSIDE_ALLOWED_ROOTS"
+  | "SENSITIVE_FILE_BLOCKED"
+  | "FILE_NOT_FOUND"
+  | "FILE_TOO_LARGE"
+  | "NOT_A_FILE"
+  | "INVALID_PATH";
+
+export class FilePreviewError extends Error {
+  constructor(
+    public readonly code: FilePreviewErrorCode,
+    message: string,
+  ) {
+    super(message.startsWith(`${code}:`) ? message : `${code}: ${message}`);
+    this.name = "FilePreviewError";
+  }
+}
+
+export interface FilePreviewReadParams {
+  path: string;
+  cwd?: string;
+  allowedBaseRoots?: string[];
+  mode?: FilePreviewMode;
+  maxTextBytes?: number;
+  maxRawBytes?: number;
+}
+
+export interface FilePreviewResult {
+  /** Canonical realpath of the file on the node. */
+  path: string;
+  name: string;
+  ext: string;
+  kind: FilePreviewKind;
+  mimeType: string;
+  language?: string;
+  size: number;
+  mtimeMs: number;
+  truncated: boolean;
+  tooLarge: boolean;
+  maxBytes: number;
+  lineCount?: number;
+  content?: string;
+  rawBase64?: string;
+}
+
+export interface FileOpenExternalParams {
+  path: string;
+  cwd?: string;
+  allowedBaseRoots?: string[];
+  app?: FileExternalApp;
+  line?: number;
+  column?: number;
+}
+
+export interface FileOpenExternalResult {
+  ok: boolean;
+  opened: boolean;
+  path: string;
+  app: FileExternalApp;
+  command?: string;
+  reason?: "HEADLESS_NODE" | "APP_NOT_FOUND" | "SPAWN_FAILED";
+  message?: string;
+}
+
+export interface FilePreviewRuntimeOptions {
+  allowedRoots: string[];
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  exists?: (p: string) => boolean;
+  findExecutable?: (name: string) => string | null;
+  spawnDetached?: (command: string, args: string[]) => Promise<void>;
+}
+
+const MARKDOWN_EXTENSIONS = new Set([".md", ".markdown", ".mdx", ".mkd"]);
+
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".svg": "image/svg+xml",
+  ".bmp": "image/bmp",
+  ".ico": "image/x-icon",
+  ".avif": "image/avif",
+};
+
+const TEXT_MIME_BY_EXT: Record<string, string> = {
+  ".txt": "text/plain; charset=utf-8",
+  ".log": "text/plain; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8",
+  ".tsv": "text/tab-separated-values; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".jsonc": "application/json; charset=utf-8",
+  ".jsonl": "application/x-ndjson; charset=utf-8",
+  ".yaml": "text/yaml; charset=utf-8",
+  ".yml": "text/yaml; charset=utf-8",
+  ".toml": "text/plain; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".scss": "text/plain; charset=utf-8",
+  ".less": "text/plain; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".cjs": "text/javascript; charset=utf-8",
+  ".jsx": "text/javascript; charset=utf-8",
+  ".ts": "text/typescript; charset=utf-8",
+  ".mts": "text/typescript; charset=utf-8",
+  ".cts": "text/typescript; charset=utf-8",
+  ".tsx": "text/typescript; charset=utf-8",
+};
+
+const LANGUAGE_BY_EXT: Record<string, string> = {
+  ".md": "markdown",
+  ".markdown": "markdown",
+  ".mdx": "markdown",
+  ".mkd": "markdown",
+  ".ts": "typescript",
+  ".tsx": "tsx",
+  ".mts": "typescript",
+  ".cts": "typescript",
+  ".js": "javascript",
+  ".jsx": "jsx",
+  ".mjs": "javascript",
+  ".cjs": "javascript",
+  ".json": "json",
+  ".jsonc": "json",
+  ".jsonl": "json",
+  ".yaml": "yaml",
+  ".yml": "yaml",
+  ".toml": "toml",
+  ".rs": "rust",
+  ".py": "python",
+  ".go": "go",
+  ".java": "java",
+  ".kt": "kotlin",
+  ".kts": "kotlin",
+  ".swift": "swift",
+  ".c": "c",
+  ".h": "c",
+  ".cc": "cpp",
+  ".cpp": "cpp",
+  ".hpp": "cpp",
+  ".cs": "csharp",
+  ".rb": "ruby",
+  ".php": "php",
+  ".sh": "bash",
+  ".bash": "bash",
+  ".zsh": "bash",
+  ".ps1": "powershell",
+  ".sql": "sql",
+  ".html": "html",
+  ".htm": "html",
+  ".xml": "xml",
+  ".css": "css",
+  ".scss": "scss",
+  ".less": "less",
+  ".graphql": "graphql",
+  ".proto": "protobuf",
+  ".ini": "ini",
+  ".conf": "ini",
+  ".diff": "diff",
+  ".patch": "diff",
+};
+
+function hasGitSegment(filePath: string): boolean {
+  return filePath
+    .split(/[\\/]+/)
+    .filter(Boolean)
+    .some((seg) => seg.toLowerCase() === ".git");
+}
+
+function isAbsoluteAnyPlatform(p: string): boolean {
+  return isAbsolute(p) || p.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(p) || p.startsWith("\\\\");
+}
+
+function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf;
+  let i = buf.length - 1;
+  let cont = 0;
+  while (i >= 0 && cont < 3 && (buf[i]! & 0xc0) === 0x80) {
+    i -= 1;
+    cont += 1;
+  }
+  if (i < 0) return buf;
+  const lead = buf[i]!;
+  let expectedLen = 1;
+  if ((lead & 0x80) === 0) expectedLen = 1;
+  else if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+  else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+  else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+  else return buf;
+  const actualLen = buf.length - i;
+  return actualLen < expectedLen ? buf.subarray(0, i) : buf;
+}
+
+function readBoundedBytes(realPath: string, byteCount: number): Buffer {
+  if (byteCount <= 0) return Buffer.alloc(0);
+  const fd = openSync(realPath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(byteCount);
+    let offset = 0;
+    while (offset < byteCount) {
+      const read = readSync(fd, buf, offset, byteCount - offset, offset);
+      if (read <= 0) break;
+      offset += read;
+    }
+    return offset === byteCount ? buf : buf.subarray(0, offset);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function parseFilePreviewReadParams(raw: unknown): FilePreviewReadParams {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new FilePreviewError("INVALID_PATH", "Invalid fs.read_preview params: expected an object");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.path !== "string" || !obj.path.trim()) {
+    throw new FilePreviewError("INVALID_PATH", "path must be a non-empty string");
+  }
+  const cwd =
+    typeof obj.cwd === "string" && obj.cwd.trim() ? obj.cwd.trim() : undefined;
+  let allowedBaseRoots: string[] | undefined;
+  if (obj.allowedBaseRoots !== undefined) {
+    if (
+      !Array.isArray(obj.allowedBaseRoots) ||
+      obj.allowedBaseRoots.some((item) => typeof item !== "string")
+    ) {
+      throw new FilePreviewError("INVALID_PATH", "allowedBaseRoots must be an array of strings");
+    }
+    allowedBaseRoots = obj.allowedBaseRoots.map((s) => s.trim()).filter(Boolean);
+  }
+  const mode: FilePreviewMode =
+    obj.mode === "raw" ? "raw" : obj.mode === undefined || obj.mode === "preview"
+      ? "preview"
+      : (() => {
+          throw new FilePreviewError("INVALID_PATH", `Unsupported preview mode: ${String(obj.mode)}`);
+        })();
+
+  const parseBoundedPositiveInt = (val: unknown, max: number): number | undefined => {
+    if (val === undefined) return undefined;
+    if (typeof val !== "number" || !Number.isFinite(val) || val <= 0) {
+      throw new FilePreviewError("INVALID_PATH", "Byte limit must be a positive number");
+    }
+    return Math.min(max, Math.max(1, Math.trunc(val)));
+  };
+
+  return {
+    path: obj.path.trim(),
+    ...(cwd ? { cwd } : {}),
+    ...(allowedBaseRoots !== undefined ? { allowedBaseRoots } : {}),
+    mode,
+    ...(obj.maxTextBytes !== undefined
+      ? { maxTextBytes: parseBoundedPositiveInt(obj.maxTextBytes, MAX_TEXT_PREVIEW_BYTES) }
+      : {}),
+    ...(obj.maxRawBytes !== undefined
+      ? { maxRawBytes: parseBoundedPositiveInt(obj.maxRawBytes, MAX_RAW_PREVIEW_BYTES) }
+      : {}),
+  };
+}
+
+export function parseFileOpenExternalParams(raw: unknown): FileOpenExternalParams {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new FilePreviewError("INVALID_PATH", "Invalid fs.open_external params: expected an object");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.path !== "string" || !obj.path.trim()) {
+    throw new FilePreviewError("INVALID_PATH", "path must be a non-empty string");
+  }
+  const cwd =
+    typeof obj.cwd === "string" && obj.cwd.trim() ? obj.cwd.trim() : undefined;
+  let allowedBaseRoots: string[] | undefined;
+  if (obj.allowedBaseRoots !== undefined) {
+    if (
+      !Array.isArray(obj.allowedBaseRoots) ||
+      obj.allowedBaseRoots.some((item) => typeof item !== "string")
+    ) {
+      throw new FilePreviewError("INVALID_PATH", "allowedBaseRoots must be an array of strings");
+    }
+    allowedBaseRoots = obj.allowedBaseRoots.map((s) => s.trim()).filter(Boolean);
+  }
+  const app: FileExternalApp =
+    obj.app === "vscode" ? "vscode" : obj.app === undefined || obj.app === "default"
+      ? "default"
+      : (() => {
+          throw new FilePreviewError("INVALID_PATH", `Unsupported external app: ${String(obj.app)}`);
+        })();
+
+  const parseOptLine = (val: unknown, max: number): number | undefined => {
+    if (val === undefined || val === null) return undefined;
+    if (typeof val !== "number" || !Number.isFinite(val) || val < 1) {
+      throw new FilePreviewError("INVALID_PATH", "line/column must be positive integers");
+    }
+    return Math.min(max, Math.trunc(val));
+  };
+
+  return {
+    path: obj.path.trim(),
+    ...(cwd ? { cwd } : {}),
+    ...(allowedBaseRoots !== undefined ? { allowedBaseRoots } : {}),
+    app,
+    ...(obj.line !== undefined ? { line: parseOptLine(obj.line, 10_000_000) } : {}),
+    ...(obj.column !== undefined ? { column: parseOptLine(obj.column, 100_000) } : {}),
+  };
+}
+
+function enforceAllowedRootsStrict(
+  candidatePath: string,
+  nodeAllowedRoots: string[],
+  allowedBaseRoots: string[] | undefined,
+): void {
+  const cleanNodeRoots = nodeAllowedRoots.map((r) => r.trim()).filter(Boolean);
+  if (cleanNodeRoots.length > 0) {
+    try {
+      assertPathWithinAllowedRoots(candidatePath, cleanNodeRoots);
+    } catch (err) {
+      throw new FilePreviewError(
+        "PATH_OUTSIDE_ALLOWED_ROOTS",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+  if (allowedBaseRoots !== undefined) {
+    const cleanBaseRoots = allowedBaseRoots.map((r) => r.trim()).filter(Boolean);
+    if (cleanBaseRoots.length === 0) {
+      throw new FilePreviewError(
+        "PATH_OUTSIDE_ALLOWED_ROOTS",
+        `Path "${candidatePath}" is outside allowedRoots`,
+      );
+    }
+    try {
+      assertPathWithinAllowedRoots(candidatePath, cleanBaseRoots);
+    } catch (err) {
+      throw new FilePreviewError(
+        "PATH_OUTSIDE_ALLOWED_ROOTS",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+}
+
+function resolveSafePreviewTarget(
+  rawPath: string,
+  cwd: string | undefined,
+  nodeAllowedRoots: string[],
+  allowedBaseRoots: string[] | undefined,
+): { realPath: string; size: number; mtimeMs: number } {
+  const trimmedPath = rawPath.trim();
+  if (!trimmedPath || trimmedPath.includes("\0")) {
+    throw new FilePreviewError("INVALID_PATH", "Path must be a non-empty string without NUL bytes");
+  }
+  if (cwd !== undefined && cwd.includes("\0")) {
+    throw new FilePreviewError("INVALID_PATH", "cwd must not contain NUL bytes");
+  }
+  if (/^(?:javascript|data|vbscript|http|https|mailto|blob|tel):/i.test(trimmedPath)) {
+    throw new FilePreviewError("INVALID_PATH", `Disallowed URI scheme in file path: "${trimmedPath}"`);
+  }
+
+  let candidate: string;
+  if (isAbsoluteAnyPlatform(trimmedPath)) {
+    candidate = resolve(trimmedPath);
+  } else {
+    if (!cwd || !cwd.trim()) {
+      throw new FilePreviewError(
+        "INVALID_PATH",
+        `Relative file path "${trimmedPath}" requires a session/repository working directory`,
+      );
+    }
+    candidate = resolve(cwd.trim(), trimmedPath);
+  }
+
+  // First containment check (resolves symlinks on deepest existing ancestor)
+  enforceAllowedRootsStrict(candidate, nodeAllowedRoots, allowedBaseRoots);
+
+  // Verify entry exists and resolve canonical realpath
+  try {
+    lstatSync(candidate);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      throw new FilePreviewError("FILE_NOT_FOUND", `File not found: "${trimmedPath}"`);
+    }
+    throw new FilePreviewError(
+      "INVALID_PATH",
+      err instanceof Error ? err.message : `Unable to inspect path "${trimmedPath}"`,
+    );
+  }
+
+  let realPath: string;
+  try {
+    realPath = realpathSync(candidate);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      throw new FilePreviewError("FILE_NOT_FOUND", `Broken symlink or missing file: "${trimmedPath}"`);
+    }
+    throw new FilePreviewError(
+      "INVALID_PATH",
+      err instanceof Error ? err.message : `Unable to resolve path "${trimmedPath}"`,
+    );
+  }
+
+  // Second containment check on exact canonical realpath (strict symlink-escape defense)
+  enforceAllowedRootsStrict(realPath, nodeAllowedRoots, allowedBaseRoots);
+
+  if (hasGitSegment(candidate) || hasGitSegment(realPath)) {
+    throw new FilePreviewError(
+      "SENSITIVE_FILE_BLOCKED",
+      `Access to ".git" internal metadata is not allowed: "${trimmedPath}"`,
+    );
+  }
+  if (isSensitiveRepoFile(candidate) || isSensitiveRepoFile(realPath)) {
+    throw new FilePreviewError(
+      "SENSITIVE_FILE_BLOCKED",
+      `Reading sensitive credential or database file is not allowed: "${basename(realPath)}"`,
+    );
+  }
+
+  let st;
+  try {
+    st = statSync(realPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      throw new FilePreviewError("FILE_NOT_FOUND", `File not found: "${trimmedPath}"`);
+    }
+    throw new FilePreviewError(
+      "INVALID_PATH",
+      err instanceof Error ? err.message : `Unable to stat file "${trimmedPath}"`,
+    );
+  }
+  if (!st.isFile()) {
+    throw new FilePreviewError("NOT_A_FILE", `Path is not a regular file: "${trimmedPath}"`);
+  }
+
+  return {
+    realPath,
+    size: st.size,
+    mtimeMs: st.mtimeMs,
+  };
+}
+
+export function detectFilePreviewKind(
+  filePath: string,
+  probeBuf: Buffer,
+): { kind: FilePreviewKind; mimeType: string; language?: string } {
+  const name = basename(filePath);
+  const ext = extname(name).toLowerCase();
+
+  if (MARKDOWN_EXTENSIONS.has(ext)) {
+    return {
+      kind: "markdown",
+      mimeType: "text/markdown; charset=utf-8",
+      language: "markdown",
+    };
+  }
+  const imageMime = IMAGE_MIME_BY_EXT[ext];
+  if (imageMime) {
+    return { kind: "image", mimeType: imageMime };
+  }
+  if (ext === ".pdf") {
+    return { kind: "pdf", mimeType: "application/pdf" };
+  }
+
+  const probeLen = Math.min(probeBuf.length, BINARY_PROBE_BYTES);
+  for (let i = 0; i < probeLen; i += 1) {
+    if (probeBuf[i] === 0) {
+      return { kind: "binary", mimeType: "application/octet-stream" };
+    }
+  }
+
+  const lowerName = name.toLowerCase();
+  const language =
+    LANGUAGE_BY_EXT[ext] ??
+    (lowerName === "dockerfile"
+      ? "dockerfile"
+      : lowerName === "makefile"
+        ? "makefile"
+        : undefined);
+  const mimeType = TEXT_MIME_BY_EXT[ext] ?? "text/plain; charset=utf-8";
+  return {
+    kind: "text",
+    mimeType,
+    ...(language ? { language } : {}),
+  };
+}
+
+/**
+ * Safely reads preview metadata (and bounded UTF-8 content or raw base64 payload) for any
+ * regular file strictly within `allowedRoots` (with `realpathSync` symlink-escape protection).
+ */
+export function readFilePreview(
+  rawParams: FilePreviewReadParams | unknown,
+  opts: Pick<FilePreviewRuntimeOptions, "allowedRoots">,
+): FilePreviewResult {
+  const params = parseFilePreviewReadParams(rawParams);
+  const { realPath, size, mtimeMs } = resolveSafePreviewTarget(
+    params.path,
+    params.cwd,
+    opts.allowedRoots,
+    params.allowedBaseRoots,
+  );
+
+  const mode = params.mode ?? "preview";
+  const maxTextBytes = params.maxTextBytes ?? MAX_TEXT_PREVIEW_BYTES;
+  const maxRawBytes = params.maxRawBytes ?? MAX_RAW_PREVIEW_BYTES;
+  const name = basename(realPath);
+  const ext = extname(name).toLowerCase();
+
+  const probeSize = Math.min(size, BINARY_PROBE_BYTES);
+  const probeBuf = readBoundedBytes(realPath, probeSize);
+  const detected = detectFilePreviewKind(realPath, probeBuf);
+
+  if (mode === "raw") {
+    if (size > maxRawBytes) {
+      throw new FilePreviewError(
+        "FILE_TOO_LARGE",
+        `File "${name}" (${size} bytes) exceeds raw preview limit (${maxRawBytes} bytes)`,
+      );
+    }
+    const rawBuf = size <= probeBuf.length ? probeBuf : readBoundedBytes(realPath, size);
+    return {
+      path: realPath,
+      name,
+      ext,
+      kind: detected.kind,
+      mimeType: detected.mimeType,
+      ...(detected.language ? { language: detected.language } : {}),
+      size,
+      mtimeMs,
+      truncated: false,
+      tooLarge: false,
+      maxBytes: maxRawBytes,
+      rawBase64: rawBuf.toString("base64"),
+    };
+  }
+
+  if (detected.kind === "image" || detected.kind === "pdf" || detected.kind === "binary") {
+    return {
+      path: realPath,
+      name,
+      ext,
+      kind: detected.kind,
+      mimeType: detected.mimeType,
+      size,
+      mtimeMs,
+      truncated: false,
+      tooLarge: size > maxRawBytes,
+      maxBytes: maxRawBytes,
+    };
+  }
+
+  const readLen = Math.min(size, maxTextBytes);
+  const textBuf = readLen <= probeBuf.length ? probeBuf.subarray(0, readLen) : readBoundedBytes(realPath, readLen);
+  const truncated = size > maxTextBytes;
+  const safeBuf = truncated ? trimIncompleteUtf8Tail(textBuf) : textBuf;
+  const content = safeBuf.toString("utf-8");
+  const lineCount = content.length === 0 ? 0 : content.replace(/\r\n/g, "\n").split("\n").length;
+
+  return {
+    path: realPath,
+    name,
+    ext,
+    kind: detected.kind,
+    mimeType: detected.mimeType,
+    ...(detected.language ? { language: detected.language } : {}),
+    size,
+    mtimeMs,
+    truncated,
+    tooLarge: false,
+    maxBytes: maxTextBytes,
+    lineCount,
+    content,
+  };
+}
+
+function defaultSpawnDetached(command: string, args: string[]): Promise<void> {
+  return new Promise<void>((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const child = nodeSpawn(command, args, {
+      detached: true,
+      stdio: "ignore",
+      shell: false,
+      windowsHide: true,
+    });
+    child.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      rejectPromise(err);
+    });
+    child.once("spawn", () => {
+      if (settled) return;
+      settled = true;
+      child.unref();
+      resolvePromise();
+    });
+  });
+}
+
+function resolveVsCodeExecutable(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  findExe: (name: string) => string | null,
+  exists: (p: string) => boolean,
+): string | null {
+  if (platform === "win32") {
+    const candidates: string[] = [];
+    if (env.LOCALAPPDATA) {
+      candidates.push(join(env.LOCALAPPDATA, "Programs", "Microsoft VS Code", "Code.exe"));
+    }
+    if (env.ProgramFiles) {
+      candidates.push(join(env.ProgramFiles, "Microsoft VS Code", "Code.exe"));
+    }
+    if (env["ProgramFiles(x86)"]) {
+      candidates.push(join(env["ProgramFiles(x86)"], "Microsoft VS Code", "Code.exe"));
+    }
+    for (const c of candidates) {
+      if (exists(c)) return c;
+    }
+    return findExe("Code.exe");
+  }
+  if (platform === "darwin") {
+    const onPath = findExe("code");
+    if (onPath) return onPath;
+    for (const c of [
+      "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
+      "/opt/homebrew/bin/code",
+      "/usr/local/bin/code",
+    ]) {
+      if (exists(c)) return c;
+    }
+    return null;
+  }
+  const onPath = findExe("code");
+  if (onPath) return onPath;
+  for (const c of ["/usr/bin/code", "/usr/local/bin/code", "/snap/bin/code"]) {
+    if (exists(c)) return c;
+  }
+  return null;
+}
+
+/**
+ * Controlled local-open helper for files strictly inside `allowedRoots`.
+ * Launches VS Code (`--goto path:line`) or the OS default handler using `shell: false` (zero shell interpolation),
+ * and degrades gracefully on headless Linux servers with `reason: "HEADLESS_NODE"`.
+ */
+export async function openFileExternally(
+  rawParams: FileOpenExternalParams | unknown,
+  opts: FilePreviewRuntimeOptions,
+): Promise<FileOpenExternalResult> {
+  const params = parseFileOpenExternalParams(rawParams);
+  const { realPath } = resolveSafePreviewTarget(
+    params.path,
+    params.cwd,
+    opts.allowedRoots,
+    params.allowedBaseRoots,
+  );
+
+  const app = params.app ?? "default";
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const exists = opts.exists ?? existsSync;
+  const findExe = opts.findExecutable ?? findExecutableOnPath;
+  const spawnDetached = opts.spawnDetached ?? defaultSpawnDetached;
+
+  if (platform === "linux" && !env.DISPLAY?.trim() && !env.WAYLAND_DISPLAY?.trim()) {
+    return {
+      ok: false,
+      opened: false,
+      path: realPath,
+      app,
+      reason: "HEADLESS_NODE",
+      message: "该节点无图形桌面环境（headless Linux），请复制文件路径在本地打开",
+    };
+  }
+
+  let command: string | null = null;
+  let args: string[] = [];
+
+  if (app === "vscode") {
+    const codeExe = resolveVsCodeExecutable(platform, env, findExe, exists);
+    if (codeExe) {
+      command = codeExe;
+      if (params.line) {
+        const gotoTarget = params.column
+          ? `${realPath}:${params.line}:${params.column}`
+          : `${realPath}:${params.line}`;
+        args = ["--goto", gotoTarget];
+      } else {
+        args = [realPath];
+      }
+    } else if (platform === "darwin") {
+      const macOpen = exists("/usr/bin/open") ? "/usr/bin/open" : findExe("open");
+      if (macOpen) {
+        command = macOpen;
+        args = ["-a", "Visual Studio Code", realPath];
+      }
+    }
+    if (!command) {
+      return {
+        ok: false,
+        opened: false,
+        path: realPath,
+        app,
+        reason: "APP_NOT_FOUND",
+        message: "未在节点上找到 VS Code（code CLI），请先安装或复制路径手动打开",
+      };
+    }
+  } else {
+    if (platform === "darwin") {
+      command = exists("/usr/bin/open") ? "/usr/bin/open" : (findExe("open") ?? "open");
+      args = [realPath];
+    } else if (platform === "win32") {
+      command = "rundll32.exe";
+      args = ["url.dll,FileProtocolHandler", realPath];
+    } else {
+      const xdgOpen = findExe("xdg-open") ?? (exists("/usr/bin/xdg-open") ? "/usr/bin/xdg-open" : null);
+      if (!xdgOpen) {
+        return {
+          ok: false,
+          opened: false,
+          path: realPath,
+          app,
+          reason: "APP_NOT_FOUND",
+          message: "未在节点上找到 xdg-open，请复制文件路径手动打开",
+        };
+      }
+      command = xdgOpen;
+      args = [realPath];
+    }
+  }
+
+  try {
+    await spawnDetached(command, args);
+    return {
+      ok: true,
+      opened: true,
+      path: realPath,
+      app,
+      command,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      opened: false,
+      path: realPath,
+      app,
+      command,
+      reason: "SPAWN_FAILED",
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+}

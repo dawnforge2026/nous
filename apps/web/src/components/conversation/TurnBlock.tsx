@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   FolderGit2,
   GitCompare,
@@ -10,7 +11,6 @@ import {
   Loader2,
   MessageSquareShare,
   OctagonX,
-  Paperclip,
   Pencil,
   RefreshCw,
   RotateCcw,
@@ -21,6 +21,7 @@ import {
   formatCompactNumber,
   formatNodeDisplay,
   getSessionDisplayTitle,
+  type ApprovalDecision,
   type BotSummary,
   type BrowserTakeoverRecord,
   type DecisionRequestRecord,
@@ -31,6 +32,7 @@ import {
 } from "../../lib/api.js";
 import type { BrowserTakeoverRouteParams } from "../../lib/browser-takeover-ux.js";
 import {
+  buildPhasedChronologicalBlocks,
   computeCacheHitPercent,
   extractQuickReplyOptions,
   formatDurationHuman,
@@ -42,12 +44,15 @@ import {
 } from "../../lib/chat-stream.js";
 import { DecisionCard } from "../DecisionCard.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
-import { canForkSessionAtTurn } from "../../lib/rollback-ux.js";
+import {
+  canForkSessionAtTurn,
+  getTurnRollbackPreviewState,
+} from "../../lib/rollback-ux.js";
 import type { InspectorTab } from "../RightInspector.js";
+import { ArtifactGallery } from "./ArtifactGallery.js";
 import { BrowserTakeoverCard } from "./BrowserTakeoverCard.js";
 import { ChildReportCard } from "./ChildReportCard.js";
 import {
-  buildChronologicalWorkBlocks,
   classifyUserBubbleSource,
   formatClockTime,
   groupChildReportsForTurn,
@@ -211,8 +216,15 @@ export interface ConversationTurnBlockProps {
   childSessionById: Map<string, SessionSummary>;
   activeStreamSessionId: string;
   flashedTurn: number | null;
-  editingTurn: { turnIndex: number; text: string } | null;
-  setEditingTurn: (next: { turnIndex: number; text: string } | null) => void;
+  editingTurn?: { turnIndex: number; text: string } | null;
+  setEditingTurn?: (next: { turnIndex: number; text: string } | null) => void;
+  rollbackEditTurnIndex?: number | null;
+  onStartRollbackEdit?: (target: {
+    turnIndex: number;
+    text: string;
+    artifacts: UploadedArtifactRef[];
+  }) => void;
+  onRollbackOnlyTurn?: (turnIndex: number) => void;
   liveAttachesToLastTurn: boolean;
   lastTurnIndex: number | null;
   latestFinalTurnIndex: number | null;
@@ -236,7 +248,7 @@ export interface ConversationTurnBlockProps {
   onQuickReply: (optionText: string) => Promise<void>;
   onResolveApproval: (
     approvalId: string,
-    decision: "allow_once" | "allow_session" | "reject",
+    decision: ApprovalDecision,
   ) => Promise<void>;
   onCancelTakeover: (takeoverId: string) => Promise<void>;
   onAnswerDecision: (
@@ -270,8 +282,11 @@ export function ConversationTurnBlock({
   childSessionById,
   activeStreamSessionId,
   flashedTurn,
-  editingTurn,
+  editingTurn = null,
   setEditingTurn,
+  rollbackEditTurnIndex = null,
+  onStartRollbackEdit,
+  onRollbackOnlyTurn,
   liveAttachesToLastTurn,
   lastTurnIndex,
   latestFinalTurnIndex,
@@ -334,12 +349,27 @@ export function ConversationTurnBlock({
     ? computeCacheHitPercent(turn.usage.inputTokens, turn.usage.cachedTokens)
     : 0;
   const isHighlighted = isCurrentSegment && flashedTurn === turn.turnIndex;
-  const isEditingThisTurn =
-    isCurrentSegment && !readOnly && editingTurn?.turnIndex === turn.turnIndex;
+  const effectiveRollbackEditTurnIndex = rollbackEditTurnIndex ?? editingTurn?.turnIndex ?? null;
+  const rollbackPreviewState = getTurnRollbackPreviewState(
+    turn.turnIndex,
+    effectiveRollbackEditTurnIndex,
+    isCurrentSegment && !readOnly,
+  );
+  const isEditingThisTurn = rollbackPreviewState === "editing_target";
+  const isQueuedForRollback = rollbackPreviewState === "will_rollback";
   const isStreamingThisTurn =
     isCurrentSegment && liveAttachesToLastTurn && turn.turnIndex === lastTurnIndex;
 
-  const chronologicalBlocks = buildChronologicalWorkBlocks(turn, turnEvents);
+  const phasedTimeline = buildPhasedChronologicalBlocks(turn, turnEvents);
+  const chronologicalBlocks = phasedTimeline.blocks;
+  const inlineChronologicalBlocks = chronologicalBlocks.filter(
+    (block): block is Exclude<(typeof chronologicalBlocks)[number], { kind: "decision" }> =>
+      block.kind !== "decision",
+  );
+  const postSummaryDecisionBlocks = chronologicalBlocks.filter(
+    (block): block is Extract<(typeof chronologicalBlocks)[number], { kind: "decision" }> =>
+      block.kind === "decision",
+  );
   const extractedFinal = turn.assistantFinal
     ? extractQuickReplyOptions(turn.assistantFinal.finalText)
     : null;
@@ -355,6 +385,7 @@ export function ConversationTurnBlock({
   const hasAssistantShell = Boolean(
     turn.thinkingText ||
       turn.tools.length > 0 ||
+      (turn.narrationSegments?.length ?? 0) > 0 ||
       (turn.failovers?.length ?? 0) > 0 ||
       (turn.acpExtensions?.length ?? 0) > 0 ||
       turn.delegations.length > 0 ||
@@ -387,6 +418,7 @@ export function ConversationTurnBlock({
   return (
     <div
       data-turn-index={isCurrentSegment ? turn.turnIndex : undefined}
+      data-rollback-preview={rollbackPreviewState}
       style={{
         display: "flex",
         flexDirection: "column",
@@ -394,9 +426,33 @@ export function ConversationTurnBlock({
         borderRadius: 12,
         padding: isHighlighted ? 8 : 0,
         background: isHighlighted ? "var(--accent-soft)" : undefined,
-        transition: "background-color 300ms ease",
+        opacity: isQueuedForRollback ? 0.44 : 1,
+        filter: isQueuedForRollback ? "saturate(0.6)" : undefined,
+        transition: "background-color 300ms ease, opacity 180ms ease, filter 180ms ease",
       }}
     >
+      {isQueuedForRollback && (
+        <div
+          data-testid="turn-rollback-preview-badge"
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 5,
+            alignSelf: "flex-start",
+            padding: "2px 8px",
+            borderRadius: 999,
+            border: "1px dashed var(--status-warn)",
+            background: "color-mix(in srgb, var(--status-warn) 10%, var(--bg-subtle))",
+            color: "var(--status-warn)",
+            fontSize: 11,
+            fontWeight: 600,
+          }}
+        >
+          <RotateCcw size={11} />
+          <span>第 {turn.turnIndex} 轮 · 发送后将被回退</span>
+        </div>
+      )}
+
       {/* Grouped Child Report Cards (final summary + collapsible heartbeats + safe Markdown truncation — PR-B-3 #3) */}
       {groupedChildReports.map((rep) => {
         const focusBotId = resolveBotIdForChildReport(rep);
@@ -422,93 +478,67 @@ export function ConversationTurnBlock({
         <div
           data-testid="user-message-bubble"
           data-source-kind={bubbleSource?.kind ?? "human"}
+          data-editing-in-composer={isEditingThisTurn ? "true" : undefined}
           style={{
             alignSelf: "flex-end",
             maxWidth: "88%",
-            minWidth: isEditingThisTurn ? "min(520px, 88%)" : undefined,
             background: "var(--bg-user-bubble)",
-            border: "1px solid var(--border-hairline)",
+            border: isEditingThisTurn
+              ? "1.5px solid var(--status-warn)"
+              : "1px solid var(--border-hairline)",
             borderRadius: "14px 14px 4px 14px",
             padding: "10px 14px",
+            boxShadow: isEditingThisTurn
+              ? "0 0 0 2px color-mix(in srgb, var(--status-warn) 18%, transparent)"
+              : undefined,
           }}
         >
-          {bubbleSource?.badgeLabel && (
-            <div style={{ marginBottom: 6, display: "flex", alignItems: "center", gap: 6 }}>
-              <span
-                className={`ui-badge ${bubbleSource.kind === "delegation" ? "ui-badge-accent" : ""}`}
-                style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
-              >
-                {bubbleSource.kind === "delegation" ? (
-                  <Sparkles size={11} />
-                ) : (
-                  <MessageSquareShare size={11} />
-                )}
-                <span>{bubbleSource.badgeLabel}</span>
-              </span>
+          {(bubbleSource?.badgeLabel || isEditingThisTurn) && (
+            <div style={{ marginBottom: 6, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              {bubbleSource?.badgeLabel && (
+                <span
+                  className={`ui-badge ${bubbleSource.kind === "delegation" ? "ui-badge-accent" : ""}`}
+                  style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                >
+                  {bubbleSource.kind === "delegation" ? (
+                    <Sparkles size={11} />
+                  ) : (
+                    <MessageSquareShare size={11} />
+                  )}
+                  <span>{bubbleSource.badgeLabel}</span>
+                </span>
+              )}
+              {isEditingThisTurn && (
+                <span
+                  data-testid="turn-editing-in-composer-badge"
+                  className="ui-badge ui-badge-warn"
+                  style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                >
+                  <Pencil size={10} />
+                  <span>正在底部输入框编辑</span>
+                </span>
+              )}
             </div>
           )}
 
-          {isEditingThisTurn && editingTurn ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <textarea
-                className="ui-textarea"
-                rows={3}
-                value={editingTurn.text}
-                onChange={(e) =>
-                  setEditingTurn({ turnIndex: turn.turnIndex, text: e.target.value })
-                }
-                autoFocus
-              />
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-                <button
-                  type="button"
-                  className="ui-btn ui-btn-xs"
-                  onClick={() => setEditingTurn(null)}
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  className="ui-btn ui-btn-primary ui-btn-xs"
-                  disabled={!editingTurn.text.trim() || sending || isRunning || rollingBackTurn !== null}
-                  onClick={() =>
-                    void onRollbackAndResend(
-                      turn.turnIndex,
-                      editingTurn.text,
-                      "编辑重发",
-                      turn.userEvent?.artifacts,
-                    )
-                  }
-                >
-                  回退并重发
-                </button>
-              </div>
-            </div>
-          ) : (
-            <>
-              <CollapsibleUserMessageBody
-                body={parsedChannel.body}
-                eventId={turn.userEvent.eventId}
-                theme={theme}
-                renderAsMarkdown={shouldRenderUserAsMarkdown}
-                defaultCollapsedIfLong={shouldCollapseUserBubble}
-                onOpenFile={onOpenFile}
-              />
-              {parsedChannel.bridgeContext && (
-                <ChannelBridgeContextToggle context={parsedChannel.bridgeContext} />
-              )}
-            </>
+          <CollapsibleUserMessageBody
+            body={parsedChannel.body}
+            eventId={turn.userEvent.eventId}
+            theme={theme}
+            renderAsMarkdown={shouldRenderUserAsMarkdown}
+            defaultCollapsedIfLong={shouldCollapseUserBubble}
+            onOpenFile={onOpenFile}
+          />
+          {parsedChannel.bridgeContext && (
+            <ChannelBridgeContextToggle context={parsedChannel.bridgeContext} />
           )}
 
           {turn.userEvent.artifacts.length > 0 && (
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
-              {turn.userEvent.artifacts.map((art) => (
-                <span key={art.artifactId} className="ui-badge">
-                  <Paperclip size={11} />
-                  {art.filename || art.mime}
-                </span>
-              ))}
-            </div>
+            <ArtifactGallery
+              artifacts={turn.userEvent.artifacts}
+              hubUrl={hubUrl}
+              align="end"
+            />
           )}
 
           <div
@@ -546,16 +576,39 @@ export function ConversationTurnBlock({
             {!readOnly && !isRunning && !isEditingThisTurn && (
               <button
                 type="button"
+                data-testid="edit-resend-turn-btn"
                 className="ui-btn ui-btn-ghost ui-btn-xs"
                 disabled={sending || rollingBackTurn !== null}
                 style={{ height: 20, padding: "0 5px", fontSize: 11 }}
-                onClick={() =>
-                  setEditingTurn({ turnIndex: turn.turnIndex, text: parsedChannel.body })
-                }
-                title="从此轮编辑并重发 (Edit from Here — 将回滚后续对话)"
+                onClick={() => {
+                  if (onStartRollbackEdit) {
+                    onStartRollbackEdit({
+                      turnIndex: turn.turnIndex,
+                      text: parsedChannel.body,
+                      artifacts: turn.userEvent?.artifacts ?? [],
+                    });
+                  } else {
+                    setEditingTurn?.({ turnIndex: turn.turnIndex, text: parsedChannel.body });
+                  }
+                }}
+                title="回填至底部主输入框编辑并重发（完整支持附件、模型与快捷键）"
               >
                 <Pencil size={11} />
                 <span>编辑重发</span>
+              </button>
+            )}
+            {!readOnly && !isRunning && onRollbackOnlyTurn && (
+              <button
+                type="button"
+                data-testid="rollback-only-turn-btn"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                disabled={sending || rollingBackTurn !== null}
+                style={{ height: 20, padding: "0 5px", fontSize: 11 }}
+                onClick={() => onRollbackOnlyTurn(turn.turnIndex)}
+                title="仅回退此轮及后续对话（可选将撤回消息回填至输入框）"
+              >
+                <RotateCcw size={11} />
+                <span>仅回退</span>
               </button>
             )}
             {isCurrentSegment &&
@@ -590,23 +643,62 @@ export function ConversationTurnBlock({
             background: "var(--accent-soft)",
             color: "var(--accent-primary)",
             fontSize: 12.5,
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 6,
+            display: "flex",
+            flexDirection: "column",
+            gap: 4,
           }}
         >
-          <Zap size={12} style={{ flexShrink: 0 }} />
-          <span>中途纠偏：{st.text}</span>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <Zap size={12} style={{ flexShrink: 0 }} />
+            <span>中途纠偏：{st.text}</span>
+          </div>
+          {st.artifacts && st.artifacts.length > 0 && (
+            <ArtifactGallery
+              artifacts={st.artifacts}
+              hubUrl={hubUrl}
+              align="end"
+              compact={true}
+            />
+          )}
         </div>
       ))}
 
-      {/* Unified Assistant Message Shell: Header FIRST, then chronological Thinking -> Tools/Approvals -> Delegations -> Text (PR-B-3 #1) */}
+      {/* Unified Assistant Message Shell: Header FIRST, then chronological Thinking -> Tools/Narrations/Approvals -> Delegations -> Text (PR-B-3 #1) */}
       {hasAssistantShell && (
         <div
           data-testid="assistant-turn-shell"
           data-streaming={isStreamingThisTurn ? "true" : "false"}
-          style={{ display: "flex", flexDirection: "column", gap: 9 }}
+          data-rollback-preview={isEditingThisTurn ? "response" : undefined}
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 9,
+            opacity: isEditingThisTurn ? 0.44 : 1,
+            filter: isEditingThisTurn ? "saturate(0.6)" : undefined,
+            transition: "opacity 180ms ease, filter 180ms ease",
+          }}
         >
+          {isEditingThisTurn && (
+            <div
+              data-testid="turn-rollback-preview-badge"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                alignSelf: "flex-start",
+                padding: "2px 8px",
+                borderRadius: 999,
+                border: "1px dashed var(--status-warn)",
+                background: "color-mix(in srgb, var(--status-warn) 10%, var(--bg-subtle))",
+                color: "var(--status-warn)",
+                fontSize: 11,
+                fontWeight: 600,
+              }}
+            >
+              <RotateCcw size={11} />
+              <span>发送后将被回退</span>
+            </div>
+          )}
           {/* Fixed Top Shell Header with SINGLE live indicator & SINGLE stopwatch */}
           <div
             style={{
@@ -682,10 +774,65 @@ export function ConversationTurnBlock({
             <AcpExtensionChipList items={turn.acpExtensions} />
           )}
 
-          {/* 2. Chronologically Interleaved Tool Groups, L2 Approval Cards & Browser Takeover Cards */}
-          {chronologicalBlocks.map((block) =>
+          {/* 2. Chronologically Interleaved Tool Groups, Phased Narration Segments, L2 Approval Cards & Browser Takeover Cards */}
+          {inlineChronologicalBlocks.map((block) =>
             block.kind === "tools" ? (
               <ToolTimelineGroup key={block.key} tools={block.tools} />
+            ) : block.kind === "narration" ? (
+              <div
+                key={block.key}
+                data-testid="phased-narration-segment"
+                data-phase-index={block.phaseIndex}
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                }}
+              >
+                <div
+                  data-testid="phased-narration-anchor"
+                  data-phase-kind="narration"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    fontSize: 11,
+                    color: "var(--text-muted)",
+                  }}
+                >
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 5,
+                      padding: "2px 8px",
+                      borderRadius: 999,
+                      border: "1px solid var(--border-hairline)",
+                      background: "var(--bg-subtle)",
+                      fontWeight: 500,
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    <Clock size={10} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                    <span>{block.segment.phaseLabel || `阶段 ${block.phaseIndex}`}</span>
+                    {block.anchor.combined && (
+                      <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
+                        · {block.anchor.combined}
+                      </span>
+                    )}
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    style={{ flex: 1, height: 1, background: "var(--border-hairline)" }}
+                  />
+                </div>
+                <MarkdownRenderer
+                  content={block.segment.text}
+                  eventId={`narr_${block.segment.id}`}
+                  theme={theme}
+                  onFileClick={onOpenFile}
+                />
+              </div>
             ) : block.kind === "approval" ? (
               <StructuredApprovalCard
                 key={block.key}
@@ -697,7 +844,7 @@ export function ConversationTurnBlock({
                 )}
                 onResolve={(id, decision) => void onResolveApproval(id, decision)}
               />
-            ) : block.kind === "takeover" ? (
+            ) : (
               <BrowserTakeoverCard
                 key={block.key}
                 hubUrl={hubUrl}
@@ -714,31 +861,6 @@ export function ConversationTurnBlock({
                 cancelling={cancellingTakeoverId === block.takeover.takeoverId}
                 onTakeover={onOpenBrowserTakeover}
                 onCancel={(id) => void onCancelTakeover(id)}
-              />
-            ) : (
-              <DecisionCard
-                key={block.key}
-                theme={theme}
-                busy={busyDecisionId === block.decision.decisionId}
-                decision={{
-                  id: block.decision.decisionId,
-                  sessionId: segmentSessionId,
-                  title: block.decision.title,
-                  contextMd: block.decision.contextMd,
-                  question: block.decision.question,
-                  options: block.decision.options,
-                  multiSelect: block.decision.multiSelect,
-                  allowCustomText: block.decision.allowCustomText,
-                  status: liveDecisionById.get(block.decision.decisionId)?.status ?? block.decision.status,
-                  selectedOptionIds: block.decision.selectedOptionIds,
-                  selectedLabels: block.decision.selectedLabels,
-                  customText: block.decision.customText,
-                  answeredBy: block.decision.answeredBy,
-                  createdAt: block.decision.createdAt,
-                  answeredAt: block.decision.answeredAt,
-                }}
-                onAnswer={(id, payload) => void onAnswerDecision(id, payload)}
-                onDismiss={(id) => void onDismissDecision(id)}
               />
             ),
           )}
@@ -829,12 +951,66 @@ export function ConversationTurnBlock({
             )
           ) : turn.assistantFinal && extractedFinal ? (
             <>
+              {phasedTimeline.shouldShowFinalPhaseAnchor && phasedTimeline.finalPhaseAnchor && (
+                <div
+                  data-testid="phased-narration-anchor"
+                  data-phase-kind="final"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    fontSize: 11,
+                    color: "var(--text-muted)",
+                  }}
+                >
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 5,
+                      padding: "2px 8px",
+                      borderRadius: 999,
+                      border: "1px solid var(--border-hairline)",
+                      background: "var(--bg-subtle)",
+                      fontWeight: 500,
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    <Clock size={10} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                    <span>
+                      {phasedTimeline.narrationCount > 0 ? "最终答复" : "阶段回复"}
+                    </span>
+                    {phasedTimeline.finalPhaseAnchor.combined && (
+                      <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
+                        · {phasedTimeline.finalPhaseAnchor.combined}
+                      </span>
+                    )}
+                    {phasedTimeline.toolBurstCount >= 2 && (
+                      <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
+                        · {phasedTimeline.toolBurstCount} 组工具后
+                      </span>
+                    )}
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    style={{ flex: 1, height: 1, background: "var(--border-hairline)" }}
+                  />
+                </div>
+              )}
               <MarkdownRenderer
                 content={extractedFinal.cleanedMarkdown}
                 eventId={turn.assistantFinal.eventId}
                 theme={theme}
                 onFileClick={onOpenFile}
               />
+
+              {turn.assistantFinal.artifacts && turn.assistantFinal.artifacts.length > 0 && (
+                <ArtifactGallery
+                  artifacts={turn.assistantFinal.artifacts}
+                  hubUrl={hubUrl}
+                  align="start"
+                />
+              )}
 
               {/* Native Quick Reply Pills stripped from trailing `[OPTIONS: A | B | C]` (PR-B-3 #4) */}
               {showQuickReplies && (
@@ -1011,6 +1187,43 @@ export function ConversationTurnBlock({
               </div>
             </>
           ) : null}
+
+          {/* 5. Post-Summary Decision Cards rendered BELOW assistant_final so long summaries never push pending cards above the fold */}
+          {postSummaryDecisionBlocks.length > 0 && (
+            <div
+              data-testid="turn-post-summary-decisions"
+              style={{ display: "flex", flexDirection: "column", gap: 9 }}
+            >
+              {postSummaryDecisionBlocks.map((block) => (
+                <DecisionCard
+                  key={block.key}
+                  theme={theme}
+                  busy={busyDecisionId === block.decision.decisionId}
+                  decision={{
+                    id: block.decision.decisionId,
+                    sessionId: segmentSessionId,
+                    title: block.decision.title,
+                    contextMd: block.decision.contextMd,
+                    question: block.decision.question,
+                    options: block.decision.options,
+                    multiSelect: block.decision.multiSelect,
+                    allowCustomText: block.decision.allowCustomText,
+                    status:
+                      liveDecisionById.get(block.decision.decisionId)?.status ??
+                      block.decision.status,
+                    selectedOptionIds: block.decision.selectedOptionIds,
+                    selectedLabels: block.decision.selectedLabels,
+                    customText: block.decision.customText,
+                    answeredBy: block.decision.answeredBy,
+                    createdAt: block.decision.createdAt,
+                    answeredAt: block.decision.answeredAt,
+                  }}
+                  onAnswer={(id, payload) => void onAnswerDecision(id, payload)}
+                  onDismiss={(id) => void onDismissDecision(id)}
+                />
+              ))}
+            </div>
+          )}
 
           {/* Cancelled Turn Notice (when no final text & no error) */}
           {turn.cancelled && !turn.assistantFinal && !turn.error && (

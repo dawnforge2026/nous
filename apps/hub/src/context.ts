@@ -103,6 +103,8 @@ export interface DelegatedTaskInput {
   baseRef?: string;
   worktreePath?: string;
   useSandbox?: boolean;
+  /** Optional Soft L2 rule IDs to inherit from caller session (strictly intersection-checked against owner-approved caller grants). */
+  inheritedSoftGrants?: string[];
 }
 
 export interface PreparedDelegatedTask {
@@ -112,6 +114,7 @@ export interface PreparedDelegatedTask {
   cwd: string;
   useSandbox: boolean;
   createdNewSession: boolean;
+  inheritedSoftGrants?: string[];
   createdNewWorktree?: {
     nodeId: string;
     repoPath: string;
@@ -297,7 +300,10 @@ export interface TurnLifecycleServiceFacade {
     reqBaseUrl?: string,
     opts?: { skipUnknown?: boolean },
   ): ArtifactRef[];
-  cleanupDeletedSessionMemory(sessionId: string): void;
+  cleanupDeletedSessionMemory(
+    sessionId: string,
+    opts?: { preserveLaneGrants?: boolean },
+  ): void;
   buildProviderModelCatalog(): ProviderCatalogEntry[];
 }
 
@@ -566,6 +572,15 @@ export interface LifecycleServiceFacade {
   stopTimers(): void;
 }
 
+export interface LiveThinkingSnapshot {
+  sessionId: string;
+  runId: string;
+  generation: number;
+  thinkingText: string;
+  activeTurnStartedAt: number;
+  updatedAt: number;
+}
+
 export interface OutboxAndEventsServiceFacade {
   registerOutboxHandlers(): void;
   wireDurableEventListeners(): () => void;
@@ -576,6 +591,16 @@ export interface OutboxAndEventsServiceFacade {
   ): Promise<{ sessionId?: string; runId?: string; compacted?: number }>;
   sanitizeApprovalRequestForPersistence(req: ApprovalRequest): ApprovalRequest;
   enrichApprovalCardMarkdown(card: OutboundResponse, req: ApprovalRequest): OutboundResponse;
+  appendLiveThinkingDelta(params: {
+    sessionId: string;
+    runId: string;
+    generation: number;
+    text: string;
+    timestamp: number;
+  }): LiveThinkingSnapshot | null;
+  getLiveThinkingSnapshot(sessionId: string): LiveThinkingSnapshot | null;
+  listLiveThinkingSnapshots(): LiveThinkingSnapshot[];
+  clearLiveThinkingSnapshot(sessionId: string): void;
 }
 
 export interface FailoverServiceFacade {
