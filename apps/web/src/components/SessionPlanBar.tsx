@@ -72,6 +72,77 @@ export function summarizeSessionPlan(
   };
 }
 
+export interface SessionPlanHeaderState {
+  mode: "idle_complete" | "completed" | "running" | "incomplete";
+  isRunning: boolean;
+  label: string;
+  stepPrefix: string | null;
+  stepText: string;
+}
+
+/**
+ * Resolves header state and copy for `<SessionPlanBar />`:
+ * - Distinguishes active turns (`进行中 {completed}/{total} · 当前：...`) from idle/stopped
+ *   sessions with incomplete steps (`未完成 {completed}/{total} · 停在：...`).
+ * - When `sessionStatus` is explicitly provided, defers to session lifecycle state rather than
+ *   stale `in_progress` plan entries left behind after a turn stops early.
+ */
+export function resolveSessionPlanHeaderState(
+  summary: SessionPlanSummary,
+  sessionStatus?: string,
+): SessionPlanHeaderState {
+  const normalizedStatus = typeof sessionStatus === "string" ? sessionStatus.trim() : "";
+  const isRunning = normalizedStatus
+    ? normalizedStatus === "running" ||
+      normalizedStatus === "checkpointing" ||
+      normalizedStatus === "awaiting_approval"
+    : summary.inProgress > 0;
+
+  if (summary.isIdleComplete) {
+    return {
+      mode: "idle_complete",
+      isRunning: false,
+      label: `已完成 ${summary.completed}/${summary.total}`,
+      stepPrefix: null,
+      stepText: "",
+    };
+  }
+
+  if (summary.allCompleted) {
+    return {
+      mode: "completed",
+      isRunning,
+      label: `已完成 ${summary.completed}/${summary.total}`,
+      stepPrefix: null,
+      stepText: "",
+    };
+  }
+
+  if (isRunning) {
+    const stepText = summary.currentEntry
+      ? summary.currentEntry.activeForm?.trim() || summary.currentEntry.content
+      : "";
+    return {
+      mode: "running",
+      isRunning: true,
+      label: `进行中 ${summary.completed}/${summary.total}`,
+      stepPrefix: stepText ? "· 当前：" : null,
+      stepText,
+    };
+  }
+
+  const stepText = summary.currentEntry
+    ? summary.currentEntry.content?.trim() || summary.currentEntry.activeForm?.trim() || ""
+    : "";
+  return {
+    mode: "incomplete",
+    isRunning: false,
+    label: `未完成 ${summary.completed}/${summary.total}`,
+    stepPrefix: stepText ? "· 停在：" : null,
+    stepText,
+  };
+}
+
 export interface SessionPlanBarProps {
   plan: SessionPlanSnapshot | null | undefined;
   sessionStatus?: string;
@@ -96,10 +167,8 @@ export function SessionPlanBar({
   const summary = summarizeSessionPlan(plan, sessionStatus);
   if (!plan || !summary) return null;
 
-  const isRunning = sessionStatus === "running" || summary.inProgress > 0;
-  const activeStepText = summary.currentEntry
-    ? summary.currentEntry.activeForm?.trim() || summary.currentEntry.content
-    : "";
+  const headerState = resolveSessionPlanHeaderState(summary, sessionStatus);
+  const { isRunning } = headerState;
   const hasRawMarkdown = Boolean(plan.markdown && plan.markdown.trim().length > 0);
 
   return (
@@ -108,6 +177,7 @@ export function SessionPlanBar({
       data-testid="session-plan-bar"
       data-expanded={expanded ? "true" : "false"}
       data-complete={summary.isIdleComplete ? "true" : "false"}
+      data-state={headerState.mode}
     >
       <button
         type="button"
@@ -133,10 +203,10 @@ export function SessionPlanBar({
               style={{ color: "var(--accent-primary)", flexShrink: 0 }}
             />
           ) : (
-            <ListChecks size={14} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+            <ListChecks size={14} style={{ color: "var(--status-warn)", flexShrink: 0 }} />
           )}
 
-          {summary.isIdleComplete ? (
+          {headerState.mode === "idle_complete" ? (
             <span
               style={{
                 fontSize: 12,
@@ -145,9 +215,9 @@ export function SessionPlanBar({
                 fontVariantNumeric: "tabular-nums",
               }}
             >
-              已完成 {summary.completed}/{summary.total}
+              {headerState.label}
             </span>
-          ) : summary.allCompleted ? (
+          ) : headerState.mode === "completed" ? (
             <span
               style={{
                 fontSize: 12,
@@ -156,7 +226,7 @@ export function SessionPlanBar({
                 fontVariantNumeric: "tabular-nums",
               }}
             >
-              已完成 {summary.completed}/{summary.total}
+              {headerState.label}
             </span>
           ) : (
             <span
@@ -171,25 +241,26 @@ export function SessionPlanBar({
               <span
                 style={{
                   fontWeight: 600,
-                  color: "var(--text-primary)",
+                  color: isRunning ? "var(--text-primary)" : "var(--status-warn)",
                   flexShrink: 0,
                   fontVariantNumeric: "tabular-nums",
                 }}
               >
-                进行中 {summary.completed}/{summary.total}
+                {headerState.label}
               </span>
-              {activeStepText && (
+              {headerState.stepText && headerState.stepPrefix && (
                 <span
                   style={{
-                    color: "var(--text-secondary)",
+                    color: isRunning ? "var(--text-secondary)" : "var(--text-muted)",
                     overflow: "hidden",
                     textOverflow: "ellipsis",
                     whiteSpace: "nowrap",
                     minWidth: 0,
                   }}
-                  title={activeStepText}
+                  title={headerState.stepText}
                 >
-                  · 当前：{activeStepText}
+                  {headerState.stepPrefix}
+                  {headerState.stepText}
                 </span>
               )}
             </span>
@@ -203,7 +274,11 @@ export function SessionPlanBar({
                 className="nous-plan-progress-fill"
                 style={{
                   width: `${summary.pct}%`,
-                  background: summary.allCompleted ? "var(--status-ok)" : "var(--accent-primary)",
+                  background: summary.allCompleted
+                    ? "var(--status-ok)"
+                    : isRunning
+                      ? "var(--accent-primary)"
+                      : "var(--status-warn)",
                 }}
               />
             </div>
@@ -280,7 +355,11 @@ export function SessionPlanBar({
               {plan.entries.map((entry, idx) => {
                 const isDone = entry.status === "completed";
                 const isActive = entry.status === "in_progress";
-                const text = isActive && entry.activeForm?.trim() ? entry.activeForm.trim() : entry.content;
+                const isActivelyRunning = isActive && isRunning;
+                const text =
+                  isActivelyRunning && entry.activeForm?.trim()
+                    ? entry.activeForm.trim()
+                    : entry.content;
 
                 return (
                   <li
@@ -296,12 +375,14 @@ export function SessionPlanBar({
                     <span style={{ marginTop: 2, flexShrink: 0, display: "inline-flex" }}>
                       {isDone ? (
                         <CheckCircle2 size={13} style={{ color: "var(--status-ok)" }} />
-                      ) : isActive ? (
+                      ) : isActivelyRunning ? (
                         <Loader2
                           size={13}
                           className="animate-spin"
                           style={{ color: "var(--accent-primary)" }}
                         />
+                      ) : isActive ? (
+                        <Circle size={13} style={{ color: "var(--status-warn)" }} />
                       ) : (
                         <Circle size={13} style={{ color: "var(--text-faint)" }} />
                       )}
