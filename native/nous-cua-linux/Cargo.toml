@@ -1,6 +1,6 @@
 [package]
 name = "nous-cua-linux"
-version = "0.7.5"
+version = "0.8.0"
 description = "Standalone Linux Native Desktop CUA helper (pure-Rust X11 EWMH/XTest + AT-SPI2 D-Bus)"
 authors = ["Nous Contributors"]
 edition = "2021"

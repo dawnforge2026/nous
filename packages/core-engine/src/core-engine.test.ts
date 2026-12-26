@@ -6468,4 +6468,120 @@ describe("@nous/core-engine", () => {
     expect(orch2.getSession(fresh.id)?.effectiveToolGroups).toEqual(fresh.effectiveToolGroups);
     reopened.close();
   });
+
+  it("v0.8.0 Wave 2 [DB v14]: migrates pending_lifecycle_reports, enforces atomic consumption, and isolates opt-in lifecycle toolGroup", () => {
+    const dbPath = join(tmpdir(), `nous-v14-lifecycle-${Date.now()}-${Math.random().toString(16).slice(2)}.sqlite`);
+    tempDirs.push(dbPath, `${dbPath}-wal`, `${dbPath}-shm`);
+    const now = Date.now();
+
+    // Seed a v13 schema database WITHOUT pending_lifecycle_reports
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '13');
+      CREATE TABLE nodes (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, arch TEXT NOT NULL,
+        public_key TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'offline', capabilities TEXT NOT NULL DEFAULT '{}',
+        allowed_roots TEXT NOT NULL DEFAULT '[]', last_heartbeat INTEGER NOT NULL,
+        cpu_load_pct REAL, memory_used_mb REAL, agent_version TEXT, offline_dismissed_at INTEGER,
+        meta_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE TABLE bots (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, default_node_id TEXT NOT NULL,
+        default_provider TEXT NOT NULL, default_model TEXT NOT NULL, default_effort TEXT NOT NULL DEFAULT 'medium',
+        permission_policy TEXT NOT NULL DEFAULT 'L1', max_delegation_depth INTEGER NOT NULL DEFAULT 3,
+        token_budget_per_root INTEGER NOT NULL DEFAULT 10000000, home_dir TEXT NOT NULL,
+        enabled_skills TEXT NOT NULL DEFAULT '[]', config_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL
+      );
+    `);
+    raw
+      .prepare("INSERT INTO nodes (id, name, platform, arch, public_key, status, last_heartbeat) VALUES ('n1', 'Node1', 'linux', 'x64', 'pk', 'online', ?)")
+      .run(now);
+    raw
+      .prepare("INSERT INTO bots (id, name, default_node_id, default_provider, default_model, home_dir, updated_at) VALUES ('b_default', 'DefaultBot', 'n1', 'codex-acp', 'gpt-5', '/tmp', ?)")
+      .run(now);
+    raw.close();
+
+    // Upgrade v13 -> v14
+    const migrated = new CoreDatabase(dbPath);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(14);
+    const meta = migrated.db
+      .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+      .get() as { value: string };
+    expect(meta.value).toBe(String(SCHEMA_VERSION));
+
+    const orch = new CoreOrchestrator(migrated, new CoreEventBus());
+
+    // 1. Default bot session does NOT include opt-in `lifecycle` group
+    const defaultSess = orch.createSession({ botId: "b_default" });
+    expect(defaultSess.effectiveToolGroups).not.toContain("lifecycle");
+
+    // Explicit opt-in maintenance bot DOES include `lifecycle`
+    const maintBot = orch.createBot({
+      id: "b_maint",
+      name: "MaintenanceBot",
+      defaultNodeId: "n1",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5",
+      homeDir: "/tmp",
+      toolGroups: ["core", "lifecycle"],
+    });
+    const maintSess = orch.createSession({ botId: maintBot.id });
+    expect(maintSess.effectiveToolGroups).toEqual(["core", "lifecycle"]);
+
+    // 2. pending_lifecycle_reports CRUD + atomic consumption
+    const created = orch.createPendingLifecycleReport({
+      action: "upgrade",
+      profile: "work",
+      sourceKind: "release",
+      fromVersion: "0.7.5",
+      targetRef: "v0.8.0",
+      originSessionId: maintSess.id,
+      originBotId: maintBot.id,
+      logPath: "/var/log/nous-lifecycle.log",
+    });
+    expect(created.id.startsWith("lcr_")).toBe(true);
+    expect(created.status).toBe("pending");
+    expect(created.consumedAt).toBeNull();
+
+    // Unreconciled pending report cannot be claimed without reconcileStatus
+    expect(orch.claimLifecycleReportForConsumption(created.id)).toBeNull();
+
+    // Update to terminal status ('succeeded') then claim atomically -> exact once!
+    const updated = orch.updatePendingLifecycleReport(created.id, {
+      status: "succeeded",
+      summaryMd: "Upgrade verified 0.7.5 -> 0.8.0",
+    });
+    expect(updated?.status).toBe("succeeded");
+    expect(updated?.completedAt).not.toBeNull();
+
+    const claimed1 = orch.claimLifecycleReportForConsumption(created.id, { now: now + 5_000 });
+    expect(claimed1).not.toBeNull();
+    expect(claimed1?.status).toBe("succeeded");
+    expect(claimed1?.consumedAt).toBe(now + 5_000);
+
+    // Second claim attempt MUST return null (exact-once consumption!)
+    expect(orch.claimLifecycleReportForConsumption(created.id, { now: now + 6_000 })).toBeNull();
+    expect(orch.listUnconsumedLifecycleReports()).toHaveLength(0);
+
+    // 3. Reconciling an in-flight pending report atomically sets status + consumed_at
+    const pending2 = orch.createPendingLifecycleReport({
+      action: "restart",
+      profile: "work",
+      sourceKind: "restart_only",
+      fromVersion: "0.7.5",
+      targetRef: "0.7.5",
+      originSessionId: maintSess.id,
+    });
+    const reconciled = orch.claimLifecycleReportForConsumption(pending2.id, {
+      now: now + 10_000,
+      reconcileStatus: "rolled_back",
+      summaryMd: "Health check failed; rolled back to 0.7.5",
+    });
+    expect(reconciled?.status).toBe("rolled_back");
+    expect(reconciled?.consumedAt).toBe(now + 10_000);
+    expect(orch.claimLifecycleReportForConsumption(pending2.id, { reconcileStatus: "succeeded" })).toBeNull();
+
+    migrated.close();
+  });
 });

@@ -1,7 +1,13 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import type { CoreEventBus, CoreOrchestrator } from "@nous/core-engine";
 import { redactSecrets, redactUnknownPayload } from "@nous/knowledge";
-import type { ApprovalDecision, ControlledToolSpec, McpToolGroup, PermissionLevel } from "@nous/protocol";
+import {
+  isOptInMcpToolGroup,
+  type ApprovalDecision,
+  type ControlledToolSpec,
+  type McpToolGroup,
+  type PermissionLevel,
+} from "@nous/protocol";
 
 export interface ControlledToolContext {
   sessionId: string;
@@ -161,7 +167,11 @@ export class ControlledToolGateway {
     const visible: ControlledToolSpec[] = [];
     for (const { spec } of this.tools.values()) {
       const toolGroup: McpToolGroup = spec.group ?? "core";
-      if (allowedGroups !== null && !allowedGroups.has(toolGroup)) {
+      if (isOptInMcpToolGroup(toolGroup)) {
+        if (allowedGroups === null || !allowedGroups.has(toolGroup)) {
+          continue;
+        }
+      } else if (allowedGroups !== null && !allowedGroups.has(toolGroup)) {
         continue;
       }
       if (isReadOnlyL0 && PERM_RANK[spec.level] > 0) {
@@ -231,8 +241,13 @@ export class ControlledToolGateway {
     }
 
     // Double defense: reject calls to tools outside the session's frozen effectiveToolGroups
+    // (opt-in groups like `lifecycle` are NEVER enabled for legacy null sessions either!)
     const toolGroup: McpToolGroup = registered.spec.group ?? "core";
-    if (sess.effectiveToolGroups !== null && !sess.effectiveToolGroups.includes(toolGroup)) {
+    if (
+      isOptInMcpToolGroup(toolGroup)
+        ? sess.effectiveToolGroups === null || !sess.effectiveToolGroups.includes(toolGroup)
+        : sess.effectiveToolGroups !== null && !sess.effectiveToolGroups.includes(toolGroup)
+    ) {
       return {
         ok: false,
         error: `TOOL_NOT_ENABLED_FOR_SESSION: Tool "${toolName}" (group "${toolGroup}") is not enabled for session "${sessionId}"`,

@@ -1,4 +1,4 @@
-export const CLI_VERSION = "0.7.5";
+export const CLI_VERSION = "0.8.0";
 
 export const CLI_SKILLS_MANUAL = `# Nous Agent OS CLI Skill Manual (v${CLI_VERSION})
 
@@ -20,6 +20,10 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous deploy render --profile work|home --os linux|macos|windows --role hub|node|all-in-one [--cli-entry <path>] [--node-bin <path>]\` — Render 3-OS daemon definitions.
 - \`nous all-in-one --profile home --web-dist apps/web/dist [--public-base-url <url>]\` — Start Hub + local Node Agent + Web PWA together.
 - \`nous hub start --profile work --web-dist apps/web/dist [--public-base-url <url>]\` / \`nous node start --profile work [--enroll-token <token>]\`.
+- \`nous lifecycle restart [--profile <name>] [--target hub|node|all] [--detached] [--report-session <id>] [--health-timeout-sec 30] --json\` — Cross-platform detached self-restart (Linux \`systemd-run --user\`, macOS detached/LaunchAgent, Windows detached/Scheduled Task) with post-restart session resume.
+- \`nous lifecycle upgrade --from-release <vX.Y.Z> | --from-local <dir-or-ref> [--profile <name>] [--target hub|node|all] [--detached] [--report-session <id>] [--health-timeout-sec 30] [--no-rollback] --json\` — Safe self-upgrade with online SQLite \`.backup()\`, strict \`SHA256SUMS.txt\` verification, 30s anti-brick auto-rollback watchdog, and durable post-restart session resume.
+- \`nous lifecycle status [<operationId>] [--profile <name>] [--local] --json\` — Inspect lifecycle progress & rollback diagnostics (queries Hub API with local status JSON + SQLite fallback during restarts).
+- **Controlled Self-Lifecycle MCP Tool (\`nous_lifecycle_manage\`)**: Privileged opt-in tool gated behind \`toolGroups: ["lifecycle"]\` (never exposed to regular bots or default presets), hard-blocked for \`L0\`, with mandatory per-call Owner \`L2\` approval for \`restart\` and \`upgrade\` (\`status\` read-only) returning an \`async_handoff\` receipt for automatic post-restart resume.
 
 ## Sessions, Bots, Projects, Workstreams, Inbox & Execution
 
@@ -33,7 +37,7 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous bots list --json\`
 - \`nous bots create --name dev --node node-local --provider codex-acp --model gpt-5.4 --home ~/.nous/bots/dev [--description "<role>"] [--default-project <projectId>] [--policy L0|L1] [--acp-policy auto_l1|strict_ask|bypass] [--token-budget <n>] [--tool-groups <csv|preset>] --json\`
 - \`nous bots update <idOrName> [--description "<role>"] [--default-project <projectId|clear>] [--model <model>] [--effort <effort>] [--node <nodeId>] [--policy L0|L1] [--acp-policy auto_l1|strict_ask|bypass|clear] [--token-budget <n>] [--tool-groups <csv|preset|clear>] [--skills <csv>] --json\`
-- **Cache-Safe MCP Tool Pruning (\`toolGroups\`)**: Configure per-Bot MCP tool groups (\`core,delegation,workstream,git,browser,computer,channel,scheduling,decisions\`) or role presets (\`all\`, \`coordinator\`, \`coder\`, \`ops-cua\`, \`readonly\`). Effective groups are frozen onto each session at creation time, intersected with \`L0\` read-only bounds and cluster \`desktopCua\` capability, and serialized in deterministic ASCII order with \`listChanged: false\` so LLM KV Prefix Cache hit rates stay optimal.
+- **Cache-Safe MCP Tool Pruning (\`toolGroups\`)**: Configure per-Bot MCP tool groups (\`core,delegation,workstream,git,browser,computer,channel,scheduling,decisions\`, plus privileged opt-in \`lifecycle\`) or role presets (\`all\`, \`coordinator\`, \`coder\`, \`ops-cua\`, \`readonly\`). Effective groups are frozen onto each session at creation time, intersected with \`L0\` read-only bounds and cluster \`desktopCua\` capability, and serialized in deterministic ASCII order with \`listChanged: false\` so LLM KV Prefix Cache hit rates stay optimal.
 - \`nous bots delete <idOrName> --json\`
 - **Plan B Permissions**: Bot capability is two-state (\`L0\` hard read-only vs \`L1\` read/write with mandatory Owner approval on all \`L2\` high-risk actions; legacy \`L2\` behaves identically to \`L1\`). Local \`--acp-policy bypass\` never overrides \`L0\` read-only bounds or Hub \`L2\` tools, and delegations monotonically narrow permissions.
 - **Root Token Budget & Recovery**: Bots default to \`--token-budget 10000000\` (\`0 = unlimited\`) using cache-weighted effective token billing where cached prompt tokens count at \`0.1x\`. When a session tree hits \`ROOT_TOKEN_BUDGET_EXCEEDED\`, pass \`nous session send ... --allow-new-root\` to rotate cleanly to a fresh root session while preserving unconsumed child reports and IM channel bindings.
