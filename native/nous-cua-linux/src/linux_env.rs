@@ -346,6 +346,21 @@ fn scale_channel(val: u32, max_val: u32) -> u8 {
     }
 }
 
+/// Checks whether an AT-SPI2 `GetInterfaces()` list advertises `full_name` (e.g.
+/// `"org.a11y.atspi.Action"`) or short name (`"Action"`). Returns `true` when `ifaces`
+/// is `None` or empty so toolkits that omit `GetInterfaces` still fall back gracefully.
+pub fn has_atspi_interface(ifaces: Option<&[String]>, full_name: &str, short_name: &str) -> bool {
+    let Some(list) = ifaces else {
+        return true;
+    };
+    if list.is_empty() {
+        return true;
+    }
+    let suffix = format!(".{short_name}");
+    list.iter()
+        .any(|item| item == full_name || item == short_name || item.ends_with(&suffix))
+}
+
 /// Maps AT-SPI2 numeric role ID (`AtspiRole` from `atspi-constants.h`) and/or role name string
 /// to `(canonical_nous_role, interactive, is_password)`.
 pub fn map_atspi_role(role_id: u32, role_name: &str) -> (&'static str, bool, bool) {
@@ -593,6 +608,34 @@ mod tests {
         assert_eq!(map_atspi_role(39, "panel"), ("group", false, false));
         assert_eq!(map_atspi_role(43, "push button"), ("button", true, false));
         assert_eq!(map_atspi_role(79, "entry"), ("text_field", true, false));
+
+        // AT-SPI2 interface matching (both full D-Bus names and short names)
+        let full_ifaces = vec![
+            "org.a11y.atspi.Accessible".to_string(),
+            "org.a11y.atspi.Action".to_string(),
+            "org.a11y.atspi.Component".to_string(),
+        ];
+        assert!(has_atspi_interface(
+            Some(&full_ifaces),
+            "org.a11y.atspi.Action",
+            "Action"
+        ));
+        assert!(!has_atspi_interface(
+            Some(&full_ifaces),
+            "org.a11y.atspi.EditableText",
+            "EditableText"
+        ));
+        let short_ifaces = vec!["Accessible".to_string(), "EditableText".to_string()];
+        assert!(has_atspi_interface(
+            Some(&short_ifaces),
+            "org.a11y.atspi.EditableText",
+            "EditableText"
+        ));
+        assert!(has_atspi_interface(
+            None,
+            "org.a11y.atspi.Action",
+            "Action"
+        ));
 
         // KeySyms
         assert_eq!(map_key_name_to_x11_keysym("Control").unwrap(), 0xffe3);

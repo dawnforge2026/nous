@@ -915,3 +915,20 @@ fn linux_launch_app_resolves_path_and_desktop_files_and_rejects_injection_and_de
     .expect_err("denylisted resolved executable must be blocked");
     assert_eq!(denied.error_code, Some(DesktopCuaErrorCode::AppDenylisted));
 }
+
+#[test]
+fn linux_backend_never_invokes_atspi_action_get_actions() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let backend_src = fs::read_to_string(manifest_dir.join("src").join("linux_backend.rs"))
+        .expect("linux_backend.rs must be readable");
+    assert!(
+        !backend_src.contains("\"GetActions\""),
+        "linux_backend.rs must NEVER call org.a11y.atspi.Action.GetActions (crashes Ubuntu 22.04 GTK3 at-spi2-atk with SIGABRT)"
+    );
+    assert!(
+        backend_src.contains("\"GetInterfaces\"")
+            && backend_src.contains("\"NActions\"")
+            && backend_src.contains("\"GetName\""),
+        "linux_backend.rs must use GetInterfaces + NActions + GetName instead of GetActions"
+    );
+}

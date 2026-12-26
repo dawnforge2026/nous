@@ -3,10 +3,10 @@
 use crate::cache::{AtspiNodeRef, CachedNode, MAX_NODES_PER_WINDOW};
 use crate::linux_env::{
     discover_at_spi_socket_fallback, discover_dbus_session_address, discover_display,
-    discover_xauthority, format_x11_window_id, map_atspi_role, map_key_name_to_x11_keysym,
-    parse_proc_boot_time_secs, parse_proc_stat_start_ticks, parse_proc_status_euid,
-    parse_wm_class, parse_x11_window_id, parse_xft_dpi_scale, x11_zpixmap_to_rgba,
-    DiscoveredLinuxEnv,
+    discover_xauthority, format_x11_window_id, has_atspi_interface, map_atspi_role,
+    map_key_name_to_x11_keysym, parse_proc_boot_time_secs, parse_proc_stat_start_ticks,
+    parse_proc_status_euid, parse_wm_class, parse_x11_window_id, parse_xft_dpi_scale,
+    x11_zpixmap_to_rgba, DiscoveredLinuxEnv,
 };
 use crate::policy::{
     canonical_executable_basename, classify_sensitive_category, extract_desktop_entry_exec,
@@ -56,6 +56,8 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 const DBUS_METHOD_TIMEOUT: Duration = Duration::from_millis(1_500);
 const ATSPI_SNAPSHOT_BUDGET: Duration = Duration::from_millis(3_500);
+const MAX_ATSPI_RAW_DEPTH: u32 = 24;
+const MAX_ATSPI_ACTIONS: i32 = 16;
 
 // Standard AT-SPI2 state bit indices (`AtspiStateType` from atspi-constants.h).
 const ATSPI_STATE_EDITABLE: u32 = 7;
@@ -63,7 +65,6 @@ const ATSPI_STATE_ENABLED: u32 = 8;
 const ATSPI_STATE_FOCUSED: u32 = 12;
 const ATSPI_STATE_SENSITIVE: u32 = 24;
 const ATSPI_STATE_SHOWING: u32 = 25;
-const ATSPI_STATE_VISIBLE: u32 = 30;
 
 // EWMH `_NET_WM_STATE` action constants.
 const NET_WM_STATE_REMOVE: u32 = 0;
@@ -335,7 +336,10 @@ struct X11Atoms {
     wm_state: Atom,
     clipboard: Atom,
     targets: Atom,
+    timestamp: Atom,
     text: Atom,
+    text_plain: Atom,
+    text_plain_utf8: Atom,
     nous_clip_prop: Atom,
 }
 
@@ -380,7 +384,10 @@ impl X11Atoms {
             wm_state: intern(b"WM_STATE")?,
             clipboard: intern(b"CLIPBOARD")?,
             targets: intern(b"TARGETS")?,
+            timestamp: intern(b"TIMESTAMP")?,
             text: intern(b"TEXT")?,
+            text_plain: intern(b"text/plain")?,
+            text_plain_utf8: intern(b"text/plain;charset=utf-8")?,
             nous_clip_prop: intern(b"NOUS_CUA_CLIPBOARD_DATA")?,
         })
     }
@@ -1077,8 +1084,9 @@ impl X11State {
         }
 
         let shift_kc = self.lookup_keysym(0xffe1).map(|(kc, _)| kc);
-        let mut pressed: Vec<u8> = Vec::with_capacity(resolved.len() + 1);
-        for (kc, needs_shift) in resolved {
+        let total = resolved.len();
+        let mut pressed: Vec<u8> = Vec::with_capacity(total + 1);
+        for (idx, (kc, needs_shift)) in resolved.into_iter().enumerate() {
             if needs_shift {
                 if let Some(skc) = shift_kc {
                     if !pressed.contains(&skc) {
@@ -1093,6 +1101,15 @@ impl X11State {
                 .xtest_fake_input(KEY_PRESS_EVENT, kc, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)
                 .map_err(|e| HelperError::rpc(-32603, format!("XTest key press failed: {e}")))?;
             pressed.push(kc);
+            if idx + 1 < total {
+                let _ = self.conn.flush();
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        if total > 1 {
+            let _ = self.conn.flush();
+            thread::sleep(Duration::from_millis(5));
         }
 
         for kc in pressed.into_iter().rev() {
@@ -1259,7 +1276,8 @@ struct ClipboardOwnerHandle {
 struct ClipboardShared {
     payload: Vec<u8>,
     ready: bool,
-    pasted: bool,
+    owner_acquired: bool,
+    serve_count: u64,
     stop: bool,
 }
 
@@ -1269,7 +1287,8 @@ impl ClipboardOwnerHandle {
             Mutex::new(ClipboardShared {
                 payload,
                 ready: false,
-                pasted: false,
+                owner_acquired: false,
+                serve_count: 0,
                 stop: false,
             }),
             Condvar::new(),
@@ -1277,16 +1296,22 @@ impl ClipboardOwnerHandle {
         let state_bg = Arc::clone(&state);
 
         let handle = thread::spawn(move || {
-            let Ok(x11) = X11State::connect(display.as_deref()) else {
+            let signal_failed = || {
                 let (lock, cv) = &*state_bg;
                 if let Ok(mut g) = lock.lock() {
                     g.ready = true;
+                    g.owner_acquired = false;
                     g.stop = true;
                     cv.notify_all();
                 }
+            };
+
+            let Ok(x11) = X11State::connect(display.as_deref()) else {
+                signal_failed();
                 return;
             };
             let Ok(win) = x11.conn.generate_id() else {
+                signal_failed();
                 return;
             };
             if x11
@@ -1302,23 +1327,73 @@ impl ClipboardOwnerHandle {
                     0,
                     WindowClass::INPUT_OUTPUT,
                     0,
-                    &CreateWindowAux::new(),
+                    &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
                 )
                 .is_err()
             {
+                signal_failed();
                 return;
             }
+
+            // Acquire a genuine X11 server timestamp per ICCCM 2.1 via a zero-length PropertyNotify.
+            let mut owner_ts = x11rb::CURRENT_TIME;
+            if x11
+                .conn
+                .change_property8(
+                    PropMode::APPEND,
+                    win,
+                    x11.atoms.nous_clip_prop,
+                    AtomEnum::STRING,
+                    &[],
+                )
+                .is_ok()
+                && x11.conn.flush().is_ok()
+            {
+                let ts_deadline = Instant::now() + Duration::from_millis(80);
+                while Instant::now() < ts_deadline {
+                    match x11.conn.poll_for_event() {
+                        Ok(Some(X11Event::PropertyNotify(ev))) if ev.window == win => {
+                            owner_ts = ev.time;
+                            break;
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => thread::sleep(Duration::from_millis(2)),
+                        Err(_) => break,
+                    }
+                }
+            }
+
             let _ = x11
                 .conn
-                .set_selection_owner(win, x11.atoms.clipboard, x11rb::CURRENT_TIME);
+                .set_selection_owner(win, x11.atoms.clipboard, owner_ts);
             let _ = x11.conn.flush();
+
+            // Synchronize via GetSelectionOwner round-trip so ownership is guaranteed on the X server
+            // before the caller injects Ctrl+V.
+            let acquired = x11
+                .conn
+                .get_selection_owner(x11.atoms.clipboard)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.owner == win)
+                .unwrap_or(false);
 
             {
                 let (lock, cv) = &*state_bg;
                 if let Ok(mut g) = lock.lock() {
                     g.ready = true;
+                    g.owner_acquired = acquired;
+                    if !acquired {
+                        g.stop = true;
+                    }
                     cv.notify_all();
                 }
+            }
+
+            if !acquired {
+                let _ = x11.conn.destroy_window(win);
+                let _ = x11.conn.flush();
+                return;
             }
 
             let max_lifetime = Instant::now() + Duration::from_secs(60);
@@ -1342,7 +1417,10 @@ impl ClipboardOwnerHandle {
                         if req.target == x11.atoms.targets {
                             let supported = [
                                 x11.atoms.targets,
+                                x11.atoms.timestamp,
                                 x11.atoms.utf8_string,
+                                x11.atoms.text_plain_utf8,
+                                x11.atoms.text_plain,
                                 x11.atoms.text,
                                 Atom::from(AtomEnum::STRING),
                             ];
@@ -1359,7 +1437,23 @@ impl ClipboardOwnerHandle {
                             {
                                 delivered_prop = prop;
                             }
+                        } else if req.target == x11.atoms.timestamp {
+                            if x11
+                                .conn
+                                .change_property32(
+                                    PropMode::REPLACE,
+                                    req.requestor,
+                                    prop,
+                                    AtomEnum::INTEGER,
+                                    &[owner_ts],
+                                )
+                                .is_ok()
+                            {
+                                delivered_prop = prop;
+                            }
                         } else if req.target == x11.atoms.utf8_string
+                            || req.target == x11.atoms.text_plain_utf8
+                            || req.target == x11.atoms.text_plain
                             || req.target == x11.atoms.text
                             || req.target == Atom::from(AtomEnum::STRING)
                         {
@@ -1382,7 +1476,7 @@ impl ClipboardOwnerHandle {
                                 delivered_prop = prop;
                                 let (lock, cv) = &*state_bg;
                                 if let Ok(mut g) = lock.lock() {
-                                    g.pasted = true;
+                                    g.serve_count = g.serve_count.saturating_add(1);
                                     cv.notify_all();
                                 }
                             }
@@ -1412,21 +1506,46 @@ impl ClipboardOwnerHandle {
             let _ = x11.conn.flush();
         });
 
-        // Wait up to 300ms for clipboard owner to claim CLIPBOARD selection.
-        let (lock, cv) = &*state;
-        let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = cv.wait_timeout_while(guard, Duration::from_millis(300), |g| !g.ready);
+        // Wait up to 400ms for clipboard owner to claim CLIPBOARD selection on the X server.
+        let acquired = {
+            let (lock, cv) = &*state;
+            let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let (guard, _) = cv
+                .wait_timeout_while(guard, Duration::from_millis(400), |g| !g.ready)
+                .unwrap_or_else(|p| p.into_inner());
+            guard.owner_acquired
+        };
 
-        Ok(Self {
+        let owner = Self {
             state,
             thread: Some(handle),
-        })
+        };
+        if !acquired {
+            owner.stop();
+            return Err(HelperError::rpc(
+                -32603,
+                "Failed to acquire X11 CLIPBOARD selection ownership.",
+            ));
+        }
+
+        Ok(owner)
     }
 
-    fn wait_until_pasted(&self, timeout: Duration) {
+    fn serve_count(&self) -> u64 {
+        self.state
+            .0
+            .lock()
+            .map(|g| g.serve_count)
+            .unwrap_or(0)
+    }
+
+    fn wait_for_serve_after(&self, before: u64, timeout: Duration) -> bool {
         let (lock, cv) = &*self.state;
         let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = cv.wait_timeout_while(guard, timeout, |g| !g.pasted && !g.stop);
+        let (guard, _) = cv
+            .wait_timeout_while(guard, timeout, |g| g.serve_count <= before && !g.stop)
+            .unwrap_or_else(|p| p.into_inner());
+        guard.serve_count > before
     }
 
     fn swap_payload(&self, new_payload: Vec<u8>) {
@@ -1500,6 +1619,17 @@ fn inspect_linux_process_identity(
                 s.strip_suffix(" (deleted)").unwrap_or(&s).to_string()
             })
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                fs::read(format!("/proc/{pid}/cmdline"))
+                    .ok()
+                    .and_then(|bytes| {
+                        bytes
+                            .split(|&b| b == 0)
+                            .next()
+                            .map(|s| String::from_utf8_lossy(s).trim().to_string())
+                    })
+                    .filter(|s| s.starts_with('/'))
+            })
     } else {
         None
     };
@@ -1523,22 +1653,28 @@ fn inspect_linux_process_identity(
         false
     };
 
+    let exe_basename = executable_path
+        .as_deref()
+        .and_then(canonical_executable_basename);
+
     let app_id = gtk_app_id
         .map(normalize_app_id)
         .filter(|s| !s.is_empty())
         .or_else(|| wm_class.map(normalize_app_id).filter(|s| !s.is_empty()))
         .or_else(|| wm_instance.map(normalize_app_id).filter(|s| !s.is_empty()))
-        .or_else(|| {
-            executable_path
-                .as_deref()
-                .and_then(canonical_executable_basename)
-        })
+        .or_else(|| exe_basename.clone())
         .or_else(|| comm.as_deref().map(normalize_app_id))
         .unwrap_or_else(|| format!("pid:{pid}"));
 
     let bundle_id = gtk_app_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .or_else(|| wm_class.map(ToOwned::to_owned));
+        .or_else(|| wm_class.map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned))
+        .or_else(|| wm_instance.map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned))
+        .or_else(|| exe_basename.clone())
+        .or_else(|| comm.clone())
+        .or_else(|| Some(app_id.clone()));
 
     let mut identity = DesktopCuaVerifiedAppIdentity {
         app_id,
@@ -1677,24 +1813,101 @@ fn atspi_get_screen_extents(
     Some((x, y, w, h))
 }
 
-fn atspi_get_actions(conn: &DbusConnection, dest: &str, path: &str) -> Vec<String> {
-    let Ok(reply) = conn.call_method(
-        Some(dest),
+fn dbus_get_i32_prop(
+    conn: &DbusConnection,
+    dest: &str,
+    path: &str,
+    iface: &str,
+    primary_prop: &str,
+    fallback_prop: &str,
+) -> Option<i32> {
+    for prop in [primary_prop, fallback_prop] {
+        if let Ok(reply) = conn.call_method(
+            Some(dest),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(iface, prop),
+        ) {
+            if let Ok(val) = reply.body().deserialize::<OwnedValue>() {
+                if let Ok(n) = i32::try_from(val) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn atspi_get_interfaces(conn: &DbusConnection, dest: &str, path: &str) -> Option<Vec<String>> {
+    let reply = conn
+        .call_method(
+            Some(dest),
+            path,
+            Some("org.a11y.atspi.Accessible"),
+            "GetInterfaces",
+            &(),
+        )
+        .ok()?;
+    let ifaces: Vec<String> = reply.body().deserialize().ok()?;
+    if ifaces.is_empty() {
+        None
+    } else {
+        Some(ifaces)
+    }
+}
+
+fn atspi_get_actions(
+    conn: &DbusConnection,
+    dest: &str,
+    path: &str,
+    ifaces: Option<&[String]>,
+) -> Vec<String> {
+    if !has_atspi_interface(ifaces, "org.a11y.atspi.Action", "Action") {
+        return Vec::new();
+    }
+
+    // IMPORTANT: Never call `org.a11y.atspi.Action.GetActions` (`a(sss)`).
+    // Ubuntu 22.04 `at-spi2-atk` (libatk-bridge-2.0) has a known D-Bus struct serialization
+    // bug in `GetActions` that triggers `SIGABRT` inside the target GTK3 application.
+    // Query scalar `NActions` + `GetName(i32) -> String` instead.
+    let n_actions = dbus_get_i32_prop(
+        conn,
+        dest,
         path,
-        Some("org.a11y.atspi.Action"),
-        "GetActions",
-        &(),
-    ) else {
+        "org.a11y.atspi.Action",
+        "NActions",
+        "nActions",
+    )
+    .unwrap_or(0)
+    .clamp(0, MAX_ATSPI_ACTIONS);
+
+    if n_actions <= 0 {
         return Vec::new();
-    };
-    let Ok(items) = reply.body().deserialize::<Vec<(String, String, String)>>() else {
-        return Vec::new();
-    };
-    items
-        .into_iter()
-        .map(|(name, _, _)| name)
-        .filter(|n| !n.is_empty())
-        .collect()
+    }
+
+    let mut names = Vec::with_capacity(n_actions as usize);
+    for idx in 0..n_actions {
+        if let Ok(reply) = conn.call_method(
+            Some(dest),
+            path,
+            Some("org.a11y.atspi.Action"),
+            "GetName",
+            &(idx,),
+        ) {
+            if let Ok(name) = reply.body().deserialize::<String>() {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    names.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    if names.is_empty() {
+        names.push("activate".to_string());
+    }
+    names
 }
 
 fn atspi_do_action(conn: &DbusConnection, dest: &str, path: &str, index: i32) -> bool {
@@ -1710,14 +1923,36 @@ fn atspi_do_action(conn: &DbusConnection, dest: &str, path: &str, index: i32) ->
     .unwrap_or(false)
 }
 
-fn atspi_get_text_value(conn: &DbusConnection, dest: &str, path: &str) -> Option<String> {
+fn atspi_get_text_value(
+    conn: &DbusConnection,
+    dest: &str,
+    path: &str,
+    ifaces: Option<&[String]>,
+) -> Option<String> {
+    if !has_atspi_interface(ifaces, "org.a11y.atspi.Text", "Text") {
+        return None;
+    }
+    let char_count = dbus_get_i32_prop(
+        conn,
+        dest,
+        path,
+        "org.a11y.atspi.Text",
+        "CharacterCount",
+        "characterCount",
+    );
+    if let Some(count) = char_count {
+        if count <= 0 {
+            return Some(String::new());
+        }
+    }
+    let end_offset = char_count.map(|c| c.min(512)).unwrap_or(512);
     let reply = conn
         .call_method(
             Some(dest),
             path,
             Some("org.a11y.atspi.Text"),
             "GetText",
-            &(0i32, 512i32),
+            &(0i32, end_offset),
         )
         .ok()?;
     let text: String = reply.body().deserialize().ok()?;
@@ -1737,7 +1972,15 @@ fn atspi_set_text_contents(conn: &DbusConnection, dest: &str, path: &str, text: 
     .unwrap_or(false)
 }
 
-fn atspi_get_numeric_value(conn: &DbusConnection, dest: &str, path: &str) -> Option<String> {
+fn atspi_get_numeric_value(
+    conn: &DbusConnection,
+    dest: &str,
+    path: &str,
+    ifaces: Option<&[String]>,
+) -> Option<String> {
+    if !has_atspi_interface(ifaces, "org.a11y.atspi.Value", "Value") {
+        return None;
+    }
     let reply = conn
         .call_method(
             Some(dest),
@@ -1896,27 +2139,29 @@ fn walk_atspi_subtree(
     obj_path: &str,
     win_phys: (i32, i32, u32, u32),
     dpi_scale: f64,
-    depth: u32,
+    logical_depth: u32,
+    raw_depth: u32,
     max_depth: u32,
     interactive_only: bool,
     budget: &mut usize,
     deadline: Instant,
 ) -> Option<RawAtspiNode> {
-    if *budget == 0 || Instant::now() >= deadline {
+    if *budget == 0 || raw_depth > MAX_ATSPI_RAW_DEPTH || Instant::now() >= deadline {
         return None;
     }
     *budget -= 1;
 
-    let (role_id, role_name) = atspi_get_role(conn, bus_name, obj_path);
-    let (canonical_role, mut interactive, is_password) = map_atspi_role(role_id, &role_name);
     let states = atspi_get_states(conn, bus_name, obj_path);
-
-    let visible = states.is_empty()
-        || has_atspi_state(&states, ATSPI_STATE_VISIBLE)
-        || has_atspi_state(&states, ATSPI_STATE_SHOWING);
-    if depth > 0 && !visible {
+    // Filter out offscreen / closed popovers & hidden tabs: GTK sets VISIBLE even on hidden
+    // popovers, whereas SHOWING is true only for widgets currently presented on screen.
+    if raw_depth > 0 && !states.is_empty() && !has_atspi_state(&states, ATSPI_STATE_SHOWING) {
         return None;
     }
+
+    let (role_id, role_name) = atspi_get_role(conn, bus_name, obj_path);
+    let (canonical_role, mut interactive, is_password) = map_atspi_role(role_id, &role_name);
+    let ifaces = atspi_get_interfaces(conn, bus_name, obj_path);
+    let ifaces_ref = ifaces.as_deref();
 
     let enabled = states.is_empty()
         || has_atspi_state(&states, ATSPI_STATE_ENABLED)
@@ -1926,7 +2171,8 @@ fn walk_atspi_subtree(
     } else {
         Some(has_atspi_state(&states, ATSPI_STATE_FOCUSED))
     };
-    let editable = has_atspi_state(&states, ATSPI_STATE_EDITABLE);
+    let editable = has_atspi_state(&states, ATSPI_STATE_EDITABLE)
+        || has_atspi_interface(ifaces_ref, "org.a11y.atspi.EditableText", "EditableText");
     if editable {
         interactive = true;
     }
@@ -1951,31 +2197,39 @@ fn walk_atspi_subtree(
     .filter(|s| !s.is_empty());
 
     let scale = if dpi_scale > 0.0 { dpi_scale } else { 1.0 };
-    let bounds = atspi_get_screen_extents(conn, bus_name, obj_path).and_then(|(x, y, w, h)| {
-        if w <= 0 || h <= 0 {
-            None
-        } else {
-            Some(DesktopCuaRect::new(
-                f64::from(x - win_phys.0) / scale,
-                f64::from(y - win_phys.1) / scale,
-                f64::from(w) / scale,
-                f64::from(h) / scale,
-            ))
-        }
-    });
+    let bounds = if has_atspi_interface(ifaces_ref, "org.a11y.atspi.Component", "Component") {
+        atspi_get_screen_extents(conn, bus_name, obj_path).and_then(|(x, y, w, h)| {
+            if w <= 0 || h <= 0 {
+                None
+            } else {
+                Some(DesktopCuaRect::new(
+                    f64::from(x - win_phys.0) / scale,
+                    f64::from(y - win_phys.1) / scale,
+                    f64::from(w) / scale,
+                    f64::from(h) / scale,
+                ))
+            }
+        })
+    } else {
+        None
+    };
 
     // SECURITY REDLINE: NEVER read text/value of a password-text node from AT-SPI2!
     let value = if is_password {
         Some(PASSWORD_REDACTED.to_string())
     } else if editable || matches!(canonical_role, "text_field" | "spinner" | "slider") {
-        atspi_get_text_value(conn, bus_name, obj_path)
-            .or_else(|| atspi_get_numeric_value(conn, bus_name, obj_path))
+        atspi_get_text_value(conn, bus_name, obj_path, ifaces_ref)
+            .or_else(|| atspi_get_numeric_value(conn, bus_name, obj_path, ifaces_ref))
     } else {
         None
     };
 
-    let actions = if interactive && !is_password {
-        let list = atspi_get_actions(conn, bus_name, obj_path);
+    let actions = if !is_password
+        && (interactive
+            || (ifaces_ref.is_some()
+                && has_atspi_interface(ifaces_ref, "org.a11y.atspi.Action", "Action")))
+    {
+        let list = atspi_get_actions(conn, bus_name, obj_path, ifaces_ref);
         if list.is_empty() {
             None
         } else {
@@ -1988,8 +2242,24 @@ fn walk_atspi_subtree(
         interactive = true;
     }
 
+    // GTK3/Qt wrap interactive controls (like gedit's main `text` editor at raw depth 15)
+    // inside many anonymous `panel`/`filler`/`scroll pane`/`page tab` containers.
+    // Do not charge `max_depth` for transparent layout wrappers, and flatten them when
+    // `interactive_only == true` so deeply nested controls remain reachable at default `maxDepth=6`.
+    let is_transparent_wrapper = raw_depth > 0
+        && !interactive
+        && !is_password
+        && name.is_none()
+        && matches!(canonical_role, "group" | "tab" | "tab_item");
+
+    let next_logical_depth = if is_transparent_wrapper {
+        logical_depth
+    } else {
+        logical_depth + 1
+    };
+
     let mut children_vec = Vec::new();
-    if depth < max_depth && *budget > 0 && Instant::now() < deadline {
+    if logical_depth < max_depth && raw_depth < MAX_ATSPI_RAW_DEPTH && *budget > 0 && Instant::now() < deadline {
         for (cb, cp) in atspi_get_children(conn, bus_name, obj_path) {
             if *budget == 0 || Instant::now() >= deadline {
                 break;
@@ -2000,18 +2270,30 @@ fn walk_atspi_subtree(
                 &cp,
                 win_phys,
                 dpi_scale,
-                depth + 1,
+                next_logical_depth,
+                raw_depth + 1,
                 max_depth,
                 interactive_only,
                 budget,
                 deadline,
             ) {
-                let keep = !interactive_only
-                    || child_raw.node.interactive == Some(true)
-                    || child_raw.node.is_password == Some(true)
-                    || !child_raw.children.is_empty();
-                if keep {
-                    children_vec.push(child_raw);
+                let child_is_transparent = interactive_only
+                    && child_raw.node.interactive != Some(true)
+                    && child_raw.node.is_password != Some(true)
+                    && child_raw.node.name.is_none()
+                    && matches!(child_raw.node.role.as_str(), "group" | "tab" | "tab_item");
+
+                if child_is_transparent {
+                    // Hoist kept interactive descendants directly so the snapshot stays compact.
+                    children_vec.extend(child_raw.children);
+                } else {
+                    let keep = !interactive_only
+                        || child_raw.node.interactive == Some(true)
+                        || child_raw.node.is_password == Some(true)
+                        || !child_raw.children.is_empty();
+                    if keep {
+                        children_vec.push(child_raw);
+                    }
                 }
             }
         }
@@ -2051,10 +2333,15 @@ fn collect_atspi_password_rects_recursive(
     deadline: Instant,
     out: &mut Vec<DesktopCuaRect>,
 ) {
-    if *budget == 0 || depth > 8 || Instant::now() >= deadline {
+    if *budget == 0 || depth > MAX_ATSPI_RAW_DEPTH || Instant::now() >= deadline {
         return;
     }
     *budget -= 1;
+
+    let states = atspi_get_states(conn, bus_name, obj_path);
+    if depth > 0 && !states.is_empty() && !has_atspi_state(&states, ATSPI_STATE_SHOWING) {
+        return;
+    }
 
     let (role_id, role_name) = atspi_get_role(conn, bus_name, obj_path);
     let (_, _, is_password) = map_atspi_role(role_id, &role_name);
@@ -2099,12 +2386,15 @@ fn find_focused_password_in_window(
     budget: &mut usize,
     deadline: Instant,
 ) -> bool {
-    if *budget == 0 || depth > 8 || Instant::now() >= deadline {
+    if *budget == 0 || depth > MAX_ATSPI_RAW_DEPTH || Instant::now() >= deadline {
         return false;
     }
     *budget -= 1;
 
     let states = atspi_get_states(conn, bus_name, obj_path);
+    if depth > 0 && !states.is_empty() && !has_atspi_state(&states, ATSPI_STATE_SHOWING) {
+        return false;
+    }
     if has_atspi_state(&states, ATSPI_STATE_FOCUSED) {
         let (role_id, role_name) = atspi_get_role(conn, bus_name, obj_path);
         let (_, _, is_password) = map_atspi_role(role_id, &role_name);
@@ -2370,7 +2660,11 @@ impl LinuxDesktopCuaDriver {
             .or_else(|| self.x11.as_ref().and_then(|x| x.read_clipboard_utf8()));
 
         let holder = ClipboardOwnerHandle::start(display.clone(), text.as_bytes().to_vec())?;
-        thread::sleep(Duration::from_millis(25));
+        // Allow any passive desktop clipboard manager (e.g. GNOME Shell / Mutter) to finish its
+        // initial XFixes probe BEFORE we inject the paste shortcut, then snapshot `serve_count`
+        // so we wait specifically for the target application's post-Ctrl+V SelectionRequest.
+        thread::sleep(Duration::from_millis(30));
+        let before_paste = holder.serve_count();
 
         let paste_keys: Vec<String> = if is_terminal {
             vec![
@@ -2385,9 +2679,9 @@ impl LinuxDesktopCuaDriver {
         let x11 = self.ensure_x11()?;
         x11.send_key_combo(&paste_keys)?;
 
-        // Wait for target application to read our CLIPBOARD selection + settle.
-        holder.wait_until_pasted(Duration::from_millis(250));
-        thread::sleep(Duration::from_millis(60));
+        // Wait for target application to fetch our CLIPBOARD selection after Ctrl+V + settle.
+        holder.wait_for_serve_after(before_paste, Duration::from_millis(450));
+        thread::sleep(Duration::from_millis(80));
 
         if let Some(prev_bytes) = prev_saved.filter(|b| !b.is_empty()) {
             // Keep serving the restored clipboard in the existing background owner!
@@ -2640,6 +2934,7 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
                     &frame_path,
                     win_phys,
                     window.dpi_scale,
+                    0,
                     0,
                     params.max_depth.clamp(1, 16),
                     params.interactive_only,
@@ -2985,9 +3280,18 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
         if let Some(cached) = target {
             if let Some(ref atspi_ref) = cached.atspi_ref {
                 if let Some(atspi_conn) = self.ensure_atspi().cloned() {
+                    let ifaces = atspi_get_interfaces(
+                        &atspi_conn,
+                        &atspi_ref.bus_name,
+                        &atspi_ref.object_path,
+                    );
                     if params.action == DesktopCuaActionName::Click {
-                        let actions =
-                            atspi_get_actions(&atspi_conn, &atspi_ref.bus_name, &atspi_ref.object_path);
+                        let actions = atspi_get_actions(
+                            &atspi_conn,
+                            &atspi_ref.bus_name,
+                            &atspi_ref.object_path,
+                            ifaces.as_deref(),
+                        );
                         if !actions.is_empty() {
                             let preferred_idx = actions
                                 .iter()
@@ -3028,7 +3332,11 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
                             .with_target(&cached.ref_id));
                         }
                         let text = params.text.as_deref().unwrap_or("");
-                        if atspi_set_text_contents(
+                        if has_atspi_interface(
+                            ifaces.as_deref(),
+                            "org.a11y.atspi.EditableText",
+                            "EditableText",
+                        ) && atspi_set_text_contents(
                             &atspi_conn,
                             &atspi_ref.bus_name,
                             &atspi_ref.object_path,
@@ -3185,13 +3493,16 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
                         classify_sensitive_category(&win_info.app),
                         DesktopCuaSensitiveCategory::Terminal
                     );
-                    // ASCII single-line can go directly via XTest; UTF-8 / Chinese / multiline
-                    // uses our pure-Rust X11 UTF-8 CLIPBOARD paste (Ctrl+Shift+V on terminals, Ctrl+V on GUI).
-                    let direct_res = self.ensure_x11()?.try_type_ascii_direct(text);
-                    match direct_res {
-                        Some(Ok(())) => {}
-                        Some(Err(e)) => return Err(e),
-                        None => self.paste_utf8_via_clipboard(text, is_terminal)?,
+                    // Always prefer pure-Rust X11 UTF-8 CLIPBOARD paste (Ctrl+Shift+V on terminals,
+                    // Ctrl+V on GUI apps) so active CJK Input Methods (IBus/Fcitx) never hijack
+                    // ASCII keystrokes into Pinyin/Kana candidates and UTF-8/multiline work identically.
+                    // Fall back to direct XTest ASCII typing only if CLIPBOARD ownership fails.
+                    if let Err(clip_err) = self.paste_utf8_via_clipboard(text, is_terminal) {
+                        match self.ensure_x11()?.try_type_ascii_direct(text) {
+                            Some(Ok(())) => {}
+                            Some(Err(e)) => return Err(e),
+                            None => return Err(clip_err),
+                        }
                     }
                 }
             }
