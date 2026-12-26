@@ -513,6 +513,10 @@ export function classifyDurableWsEvent(event: {
     kind === "approvals_updated" ||
     kind === "approval_req" ||
     kind === "approval_res" ||
+    kind === "decision_requested" ||
+    kind === "decision_answered" ||
+    kind === "decision_dismissed" ||
+    kind === "decisions_updated" ||
     kind === "browser_takeover_req" ||
     kind === "browser_takeover_res" ||
     kind === "browser_takeovers_updated"
@@ -1860,6 +1864,7 @@ function AppShell() {
     ? Math.max(
         inbox.totalCount ?? 0,
         (inbox.pendingApprovals?.length ?? 0) +
+          (inbox.pendingDecisions?.length ?? 0) +
           pendingTakeoverCount +
           (inbox.pendingDrafts?.length ?? 0) +
           (inbox.offlineNodes?.length ?? 0) +
@@ -2577,6 +2582,9 @@ function AppShell() {
                 rolloverCount?: number;
                 rootSessionId?: string;
                 takeoverId?: string;
+                decisionId?: string;
+                title?: string;
+                question?: string;
                 id?: string;
                 nodeId?: string;
                 profileId?: string;
@@ -2763,6 +2771,23 @@ function AppShell() {
               // Native OS notification when running in desktop or backgrounded tab (P1-05)
               if (isTauriDesktop() || document.hidden) {
                 void sendNativeNotification("Nous · 待你审批 (L2)", String(summary).slice(0, 120));
+              }
+            } else if (kind === "decision_requested") {
+              const payload = parsed.event?.payload;
+              const titleText = String(payload?.title || "Bot 需要你做决策");
+              const questionText = String(payload?.question || titleText);
+              toast.info("Bot 发起结构化决策请求", {
+                description: questionText.slice(0, 110),
+                action: {
+                  label: "立即查看",
+                  onClick: () =>
+                    void navigateGuardedRef.current(
+                      sid ? { kind: "session", sessionId: sid } : { kind: "inbox" },
+                    ),
+                },
+              });
+              if (isTauriDesktop() || document.hidden) {
+                void sendNativeNotification("Nous · 待你决策", questionText.slice(0, 120));
               }
             } else if (kind === "browser_takeover_req") {
               setTakeoverEventTick((t) => t + 1);
@@ -5046,6 +5071,7 @@ function AppShell() {
             inspectorOpen={inspectorOpen}
             rolloverSegments={activeRolloverSegments}
             pendingTakeovers={inbox?.pendingTakeovers ?? []}
+            pendingDecisions={inbox?.pendingDecisions ?? []}
             onOpenFile={handleOpenInspectorFile}
             onClearHighlightTurn={() => setHighlightTurnIndex(null)}
             onSeamlessSessionRollover={handleSeamlessSessionRollover}

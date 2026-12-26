@@ -47,6 +47,61 @@ export interface NodeSummary {
 
 export type NodeRecord = NodeSummary;
 
+export type McpToolGroup =
+  | "core"
+  | "delegation"
+  | "workstream"
+  | "git"
+  | "browser"
+  | "computer"
+  | "channel"
+  | "scheduling"
+  | "decisions";
+
+export const MCP_TOOL_GROUPS: readonly McpToolGroup[] = [
+  "core",
+  "delegation",
+  "workstream",
+  "git",
+  "browser",
+  "computer",
+  "channel",
+  "scheduling",
+  "decisions",
+];
+
+export const MCP_TOOL_GROUP_META: Record<McpToolGroup, { label: string; description: string }> = {
+  core: { label: "Core", description: "知识检索、Skill 加载、草案提案、Bot/会话状态（始终包含）" },
+  delegation: { label: "Delegation", description: "多 Bot 委派与会话消息发送" },
+  workstream: { label: "Workstream", description: "事项容器、Brief 与按需文档读写" },
+  git: { label: "Git", description: "Worktree 列表、创建与清理" },
+  browser: { label: "Browser", description: "远端浏览器操控与人工接管" },
+  computer: { label: "Computer", description: "原生桌面 CUA 操控（需集群节点可用）" },
+  channel: { label: "Channel", description: "IM 外部通道消息外发（L2 审批）" },
+  scheduling: { label: "Scheduling", description: "一次性延迟自唤醒定时器" },
+  decisions: { label: "Decisions", description: "结构化人工决策卡片 (nous_ask_decision)" },
+};
+
+export const MCP_TOOL_GROUP_PRESETS: Record<
+  "all" | "coordinator" | "coder" | "ops-cua" | "readonly",
+  { label: string; groups: readonly McpToolGroup[] }
+> = {
+  all: { label: "全部 (All)", groups: MCP_TOOL_GROUPS },
+  coordinator: {
+    label: "Coordinator",
+    groups: ["core", "delegation", "workstream", "channel", "scheduling", "decisions"],
+  },
+  coder: {
+    label: "Coder",
+    groups: ["core", "workstream", "git", "scheduling", "decisions"],
+  },
+  "ops-cua": {
+    label: "Ops / CUA",
+    groups: ["core", "browser", "computer", "channel", "scheduling", "decisions"],
+  },
+  readonly: { label: "Read-only", groups: ["core"] },
+};
+
 export interface BotSummary {
   id: string;
   name: string;
@@ -64,6 +119,7 @@ export interface BotSummary {
   homeDir: string;
   enabledSkills?: string[];
   skillPacks?: string[];
+  toolGroups?: McpToolGroup[];
   mcpServers?: Array<{ type: string; name: string; url?: string; command?: string; args?: string[] }>;
   updatedAt?: number;
 }
@@ -124,6 +180,7 @@ export interface SessionSummary {
   peakContextTokens?: number;
   rolledOverTo?: string | null;
   latestPlan?: SessionPlanSnapshot | null;
+  effectiveToolGroups?: McpToolGroup[] | null;
   generation: number;
   status: string;
   turnCount: number;
@@ -690,9 +747,42 @@ export interface NodeDoctorSyncResult {
   durationMs?: number;
 }
 
+export type DecisionStatus = "pending" | "answered" | "dismissed" | "superseded";
+
+export interface DecisionOption {
+  id: string;
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface DecisionRequestRecord {
+  id: string;
+  sessionId: string;
+  botId: string;
+  botName?: string | null;
+  sessionTitle?: string | null;
+  title: string;
+  contextMd?: string | null;
+  question: string;
+  options: DecisionOption[];
+  multiSelect: boolean;
+  allowCustomText: boolean;
+  status: DecisionStatus;
+  selectedOptionIds?: string[] | null;
+  customText?: string | null;
+  answeredBy?: string | null;
+  requestedGeneration: number;
+  turnIndex?: number | null;
+  resumeDispatchedAt?: number | null;
+  createdAt: number;
+  answeredAt?: number | null;
+}
+
 export interface InboxPayload {
   generatedAt: number;
   pendingApprovals: PendingApprovalRecord[];
+  pendingDecisions?: DecisionRequestRecord[];
   pendingTakeovers?: BrowserTakeoverRecord[];
   pendingDrafts: SkillDraftRecord[];
   offlineNodes: NodeSummary[];
@@ -703,8 +793,12 @@ export interface InboxPayload {
 export interface CronJobRecord {
   id: string;
   name: string;
+  scheduleMode?: "recurring" | "once";
   cronExpr: string;
   timezone?: string;
+  runAt?: number | null;
+  autoDelete?: boolean;
+  firedAt?: number | null;
   kind: "turn" | "compaction" | "webhook_ping";
   botId?: string;
   sessionId?: string;
@@ -2279,6 +2373,71 @@ export async function cancelBrowserTakeover(
       body: JSON.stringify(body ?? {}),
     },
   );
+}
+
+export async function fetchDecisions(
+  hubUrl: string,
+  filter?: {
+    status?: DecisionStatus | "all";
+    sessionId?: string;
+    botId?: string;
+    signal?: AbortSignal;
+  },
+): Promise<{ decisions: DecisionRequestRecord[] }> {
+  const qs = new URLSearchParams();
+  if (filter?.status) qs.set("status", filter.status);
+  if (filter?.sessionId) qs.set("sessionId", filter.sessionId);
+  if (filter?.botId) qs.set("botId", filter.botId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<{ decisions: DecisionRequestRecord[] }>(
+    hubUrl,
+    `/api/v1/decisions${suffix}`,
+    filter?.signal ? { signal: filter.signal } : undefined,
+  );
+}
+
+export async function answerDecision(
+  hubUrl: string,
+  decisionId: string,
+  body: {
+    selectedOptionIds?: string[];
+    customText?: string;
+    answeredBy?: string;
+  },
+): Promise<{
+  ok: boolean;
+  decision: DecisionRequestRecord;
+  resumed: boolean;
+  supersededReason?: string;
+}> {
+  return await hubFetch<{
+    ok: boolean;
+    decision: DecisionRequestRecord;
+    resumed: boolean;
+    supersededReason?: string;
+  }>(hubUrl, `/api/v1/decisions/${encodeURIComponent(decisionId)}/answer`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export async function dismissDecision(
+  hubUrl: string,
+  decisionId: string,
+  body?: { reason?: string; dismissedBy?: string },
+): Promise<{
+  ok: boolean;
+  decision: DecisionRequestRecord;
+  resumed: boolean;
+}> {
+  return await hubFetch<{
+    ok: boolean;
+    decision: DecisionRequestRecord;
+    resumed: boolean;
+  }>(hubUrl, `/api/v1/decisions/${encodeURIComponent(decisionId)}/dismiss`, {
+    method: "POST",
+    body: JSON.stringify(body ?? {}),
+  });
 }
 
 export async function fetchNodeBrowserProfiles(

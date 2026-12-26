@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   AcpPermissionPolicySchema,
+  AskDecisionInputSchema,
   BrowserProfileMetaUpsertSchema,
   BrowserSsoStatusSchema,
   BrowserTakeoverOriginSchema,
@@ -8,8 +9,13 @@ import {
   classifyToolCategory,
   computeTokenQuadrant,
   CowStrategySchema,
+  CronScheduleModeSchema,
+  DecisionAnswerInputSchema,
+  DecisionStatusSchema,
   DelegationWakePolicySchema,
+  MCP_TOOL_GROUPS,
   McpServerConfigSchema,
+  McpToolGroupSchema,
   ProjectCreateInputSchema,
   ProjectUpdateInputSchema,
   SessionContextModeSchema,
@@ -37,9 +43,15 @@ import {
   type CanonicalTurnEvent,
   type CowStrategy,
   type CronJob,
+  type CronScheduleMode,
+  type DecisionOption,
+  type DecisionOptionInput,
+  type DecisionRequestRecord,
+  type DecisionStatus,
   type DelegationWakePolicy,
   type EffortLevel,
   type McpServerConfig,
+  type McpToolGroup,
   type NodeCapabilities,
   type ObservatoryBotUsage,
   type ObservatoryCategoryLatency,
@@ -145,6 +157,8 @@ export function cleanSessionPreviewText(raw: string): string {
     s = s.replace(/^\s*\[TIER:[^\]]*\]\s*/i, "");
     s = s.replace(/^\s*\[turn:[^\]]*\]\s*/i, "");
     s = s.replace(/^\s*\[CHILD_REPORT[^\]]*\]\s*/i, "");
+    s = s.replace(/^\s*\[SCHEDULED_WAKEUP[^\]]*\]\s*/i, "");
+    s = s.replace(/^\s*\[DECISION_ANSWERED[^\]]*\]\s*/i, "");
     s = s.replace(/^\s*【来自[^】]*】\s*[:：]?\s*/u, "");
     s = s.replace(/^\s*\[From\s+[^\]]+\]\s*[:：]?\s*/i, "");
   }
@@ -527,6 +541,7 @@ export interface BotRecord {
   enabledSkills: string[];
   skillPacks: string[];
   mcpServers: McpServerConfig[];
+  toolGroups?: McpToolGroup[];
   updatedAt: number;
 }
 
@@ -567,6 +582,7 @@ export interface SessionRecord {
   continuityBrief: string | null;
   rolledOverTo: string | null;
   latestPlan: SessionPlanSnapshot | null;
+  effectiveToolGroups: McpToolGroup[] | null;
   archived: boolean;
   pinned: boolean;
   firstUserPreview: string | null;
@@ -620,6 +636,44 @@ export interface RolloverAssessment {
 }
 
 export const DEFAULT_BROWSER_TAKEOVER_TTL_MS = 24 * 60 * 60_000;
+export const MAX_PENDING_WAKEUPS_PER_SESSION = 20;
+
+export interface CreateDecisionRequestParams {
+  id?: string;
+  sessionId: string;
+  botId?: string;
+  title: string;
+  contextMd?: string;
+  question: string;
+  options: DecisionOptionInput[];
+  multiSelect?: boolean;
+  allowCustomText?: boolean;
+  turnIndex?: number;
+}
+
+export interface AnswerDecisionParams {
+  selectedOptionIds?: string[];
+  customText?: string;
+  answeredBy?: string;
+}
+
+export interface AnswerDecisionResult {
+  decision: DecisionRequestRecord;
+  shouldResume: boolean;
+  supersededReason?: string;
+}
+
+export interface DismissDecisionParams {
+  dismissedBy?: string;
+  reason?: string;
+}
+
+export interface DecisionListFilter {
+  status?: DecisionStatus | "all";
+  sessionId?: string;
+  botId?: string;
+  limit?: number;
+}
 
 export interface CreateBrowserTakeoverParams {
   id?: string;
@@ -1255,6 +1309,7 @@ export class CoreOrchestrator {
     enabledSkills?: string[];
     skillPacks?: string[];
     mcpServers?: McpServerConfig[];
+    toolGroups?: McpToolGroup[] | null;
   }): BotRecord {
     const id = params.id ?? `bot_${randomUUID().slice(0, 8)}`;
     let slug: string;
@@ -1286,6 +1341,18 @@ export class CoreOrchestrator {
     const validatedMcpServers = (params.mcpServers ?? []).map((srv) =>
       McpServerConfigSchema.parse(srv),
     );
+    let validatedToolGroups: McpToolGroup[] | undefined;
+    if (Array.isArray(params.toolGroups) && params.toolGroups.length > 0) {
+      const unique = new Set<McpToolGroup>();
+      for (const grp of params.toolGroups) {
+        const parsedGrp = McpToolGroupSchema.safeParse(grp);
+        if (!parsedGrp.success) {
+          throw new GuardrailError("INVALID_TOOL_GROUPS", `Invalid MCP tool group: ${String(grp)}`);
+        }
+        unique.add(parsedGrp.data);
+      }
+      validatedToolGroups = [...unique].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    }
     const normalizedDescription =
       typeof params.description === "string" && params.description.trim().length > 0
         ? params.description.trim()
@@ -1313,6 +1380,7 @@ export class CoreOrchestrator {
       skillPacks: params.skillPacks ?? [],
       ...(validatedAcpPolicy ? { acpPermissionPolicy: validatedAcpPolicy } : {}),
       ...(validatedMcpServers.length > 0 ? { mcpServers: validatedMcpServers } : {}),
+      ...(validatedToolGroups && validatedToolGroups.length > 0 ? { toolGroups: validatedToolGroups } : {}),
       ...(normalizedDescription ? { description: normalizedDescription } : {}),
       ...(normalizedDefaultProjectId ? { defaultProjectId: normalizedDefaultProjectId } : {}),
     });
@@ -1361,6 +1429,7 @@ export class CoreOrchestrator {
       enabledSkills?: string[];
       skillPacks?: string[];
       mcpServers?: McpServerConfig[];
+      toolGroups?: McpToolGroup[] | null;
     },
   ): BotRecord | null {
     const existing = this.getBotByNameOrId(idOrName);
@@ -1419,6 +1488,28 @@ export class CoreOrchestrator {
       }
     }
 
+    let nextToolGroups: McpToolGroup[] | undefined = existing.toolGroups;
+    if (patch.toolGroups === null) {
+      nextToolGroups = undefined;
+    } else if (patch.toolGroups !== undefined) {
+      if (!Array.isArray(patch.toolGroups)) {
+        throw new GuardrailError("INVALID_TOOL_GROUPS", "toolGroups must be an array of MCP tool group names or null");
+      }
+      if (patch.toolGroups.length === 0) {
+        nextToolGroups = undefined;
+      } else {
+        const unique = new Set<McpToolGroup>();
+        for (const grp of patch.toolGroups) {
+          const parsedGrp = McpToolGroupSchema.safeParse(grp);
+          if (!parsedGrp.success) {
+            throw new GuardrailError("INVALID_TOOL_GROUPS", `Invalid MCP tool group: ${String(grp)}`);
+          }
+          unique.add(parsedGrp.data);
+        }
+        nextToolGroups = [...unique].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      }
+    }
+
     let nextDescription: string | undefined = existing.description;
     if (patch.description === null) {
       nextDescription = undefined;
@@ -1467,6 +1558,7 @@ export class CoreOrchestrator {
       skillPacks: nextSkillPacks,
       ...(nextAcpPolicy ? { acpPermissionPolicy: nextAcpPolicy } : {}),
       ...(nextMcpServers.length > 0 ? { mcpServers: nextMcpServers } : {}),
+      ...(nextToolGroups && nextToolGroups.length > 0 ? { toolGroups: nextToolGroups } : {}),
       ...(nextDescription ? { description: nextDescription } : {}),
       ...(nextDefaultProjectId ? { defaultProjectId: nextDefaultProjectId } : {}),
     });
@@ -1551,6 +1643,9 @@ export class CoreOrchestrator {
       this.coreDb.db
         .prepare("UPDATE browser_takeovers SET bot_id = NULL WHERE bot_id = ?")
         .run(existing.id);
+      this.coreDb.db
+        .prepare("DELETE FROM decision_requests WHERE bot_id = ?")
+        .run(existing.id);
       this.coreDb.db.prepare("DELETE FROM bots WHERE id = ?").run(existing.id);
     });
 
@@ -1593,6 +1688,7 @@ export class CoreOrchestrator {
       skillPacks?: string[];
       acpPermissionPolicy?: AcpPermissionPolicy;
       mcpServers?: McpServerConfig[];
+      toolGroups?: McpToolGroup[];
       description?: string;
       defaultProjectId?: string | null;
     } = {};
@@ -1615,6 +1711,17 @@ export class CoreOrchestrator {
       for (const srv of parsedCfg.mcpServers) {
         const parsed = McpServerConfigSchema.safeParse(srv);
         if (parsed.success) mcpServers.push(parsed.data);
+      }
+    }
+    let toolGroups: McpToolGroup[] | undefined;
+    if (Array.isArray(parsedCfg.toolGroups) && parsedCfg.toolGroups.length > 0) {
+      const validGroups = new Set<McpToolGroup>();
+      for (const grp of parsedCfg.toolGroups) {
+        const parsed = McpToolGroupSchema.safeParse(grp);
+        if (parsed.success) validGroups.add(parsed.data);
+      }
+      if (validGroups.size > 0) {
+        toolGroups = [...validGroups].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
       }
     }
     const description =
@@ -1647,6 +1754,7 @@ export class CoreOrchestrator {
       enabledSkills: JSON.parse(row.enabled_skills) as string[],
       skillPacks: Array.isArray(parsedCfg.skillPacks) ? parsedCfg.skillPacks : [],
       mcpServers,
+      ...(toolGroups ? { toolGroups } : {}),
       updatedAt: row.updated_at,
     };
   }
@@ -2051,8 +2159,16 @@ export class CoreOrchestrator {
                  updated_at = ?
              WHERE session_id = ? AND status IN ('waiting_human', 'in_progress')`,
           );
+          const supersedeDecision = this.coreDb.db.prepare(
+            `UPDATE decision_requests
+             SET status = 'superseded',
+                 answered_by = COALESCE(answered_by, 'system:workstream_archived'),
+                 answered_at = COALESCE(answered_at, ?)
+             WHERE session_id = ? AND status = 'pending'`,
+          );
           for (const sid of archivedSessionIds) {
             supersedeTakeover.run(now, sid);
+            supersedeDecision.run(now, sid);
           }
         }
       }
@@ -2698,6 +2814,30 @@ export class CoreOrchestrator {
 
   // ---------- Sessions & Guardrails ----------
 
+  /**
+   * Returns true if at least one registered node currently reports Desktop CUA as available.
+   */
+  public hasClusterDesktopCuaCapability(): boolean {
+    return this.listNodes().some((n) => {
+      const dc = n.capabilities?.desktopCua;
+      return Boolean(dc && dc.available === true && dc.provider !== "none");
+    });
+  }
+
+  /**
+   * Computes the deterministic, ASCII-sorted MCP tool group list to freeze onto a session
+   * at creation time (preserving KV Prompt Cache prefix stability for the session lifetime).
+   */
+  public computeEffectiveToolGroups(bot: BotRecord): McpToolGroup[] {
+    const groups = new Set<McpToolGroup>(
+      bot.toolGroups && bot.toolGroups.length > 0 ? ["core", ...bot.toolGroups] : MCP_TOOL_GROUPS,
+    );
+    if (!this.hasClusterDesktopCuaCapability()) {
+      groups.delete("computer");
+    }
+    return [...groups].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  }
+
   public createSession(params: {
     id?: string;
     botId: string;
@@ -2798,6 +2938,8 @@ export class CoreOrchestrator {
         ? Math.trunc(params.contextWindowTokens)
         : resolveDefaultContextWindowTokens(resolvedProvider, resolvedModel);
 
+    const effectiveToolGroups = this.computeEffectiveToolGroups(bot);
+
     this.coreDb.db
       .prepare(
         `INSERT INTO sessions (
@@ -2805,8 +2947,8 @@ export class CoreOrchestrator {
           entity_key, title, source, project_id, workstream_id, stage_tag, context_mode,
           worktree_id, worktree_path, branch_name,
           provider, model, effort, context_window_tokens, peak_context_tokens,
-          continuity_brief, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          continuity_brief, effective_tool_groups_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -2833,6 +2975,7 @@ export class CoreOrchestrator {
         resolvedContextWindowTokens,
         0,
         params.continuityBrief ?? null,
+        JSON.stringify(effectiveToolGroups),
         now,
         now,
       );
@@ -2918,6 +3061,15 @@ export class CoreOrchestrator {
                  resolution_note = COALESCE(resolution_note, 'Session archived'),
                  updated_at = ?
              WHERE session_id = ? AND status IN ('waiting_human', 'in_progress')`,
+          )
+          .run(now, sessionId);
+        this.coreDb.db
+          .prepare(
+            `UPDATE decision_requests
+             SET status = 'superseded',
+                 answered_by = COALESCE(answered_by, 'system:session_archived'),
+                 answered_at = COALESCE(answered_at, ?)
+             WHERE session_id = ? AND status = 'pending'`,
           )
           .run(now, sessionId);
       }
@@ -3107,6 +3259,7 @@ export class CoreOrchestrator {
     );
     const delBatches = this.coreDb.db.prepare("DELETE FROM delegation_batches WHERE parent_session_id = ?");
     const delTakeovers = this.coreDb.db.prepare("DELETE FROM browser_takeovers WHERE session_id = ?");
+    const delDecisions = this.coreDb.db.prepare("DELETE FROM decision_requests WHERE session_id = ?");
     const clearArtifacts = this.coreDb.db.prepare("UPDATE artifacts SET session_id = NULL WHERE session_id = ?");
     const clearCron = this.coreDb.db.prepare("UPDATE cron_jobs SET session_id = NULL WHERE session_id = ?");
     const clearRolledOverTo = this.coreDb.db.prepare(
@@ -3123,6 +3276,7 @@ export class CoreOrchestrator {
       delReports.run(id, id);
       delBatches.run(id);
       delTakeovers.run(id);
+      delDecisions.run(id);
       clearArtifacts.run(id);
       clearCron.run(id);
       clearRolledOverTo.run(id);
@@ -3934,6 +4088,11 @@ export class CoreOrchestrator {
     const nextDelegationDepth = newRoot ? 0 : initialSess.delegationDepth;
     const nextLogicalLaneId = initialSess.logicalLaneId || initialSess.id;
 
+    const rolloverBot = this.getBot(initialSess.botId);
+    const nextEffectiveToolGroups = rolloverBot
+      ? this.computeEffectiveToolGroups(rolloverBot)
+      : initialSess.effectiveToolGroups;
+
     this.coreDb.db
       .prepare(
         `INSERT INTO sessions (
@@ -3941,8 +4100,8 @@ export class CoreOrchestrator {
           entity_key, title, source, project_id, workstream_id, stage_tag, context_mode,
           worktree_id, worktree_path, branch_name,
           provider, model, effort, context_window_tokens, peak_context_tokens,
-          continuity_brief, latest_plan_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          continuity_brief, latest_plan_json, effective_tool_groups_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         nextSessionId,
@@ -3970,6 +4129,7 @@ export class CoreOrchestrator {
         0,
         brief,
         carriedPlan ? JSON.stringify(carriedPlan) : null,
+        nextEffectiveToolGroups ? JSON.stringify(nextEffectiveToolGroups) : null,
         now,
         now,
       );
@@ -4062,6 +4222,15 @@ export class CoreOrchestrator {
          WHERE session_id = ? AND status IN ('waiting_human', 'in_progress')`,
       )
       .run(`Superseded by rollover to ${nextSessionId}`, now, initialSess.id);
+    this.coreDb.db
+      .prepare(
+        `UPDATE decision_requests
+         SET status = 'superseded',
+             answered_by = COALESCE(answered_by, 'system:session_rollover'),
+             answered_at = COALESCE(answered_at, ?)
+         WHERE session_id = ? AND status = 'pending'`,
+      )
+      .run(now, initialSess.id);
     this.liveStepUsageBySession.delete(initialSess.id);
 
     const event = this.appendEventInTx(
@@ -4373,6 +4542,50 @@ export class CoreOrchestrator {
           now,
           now,
         );
+
+      // Auto-supersede any pending decision cards if the owner replies directly in the session chat
+      const isDirectOwnerReply =
+        eventKind === "user_msg" &&
+        !params.callerId.startsWith("hub:decision_resume") &&
+        !params.callerId.startsWith("hub:browser_takeover") &&
+        !params.callerId.startsWith("cron:");
+      if (isDirectOwnerReply) {
+        const pendingDecisions = this.coreDb.db
+          .prepare(
+            `SELECT id, turn_index FROM decision_requests
+             WHERE session_id = ? AND status = 'pending'
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(activeSess.id) as Array<{ id: string; turn_index: number | null }>;
+        if (pendingDecisions.length > 0) {
+          this.coreDb.db
+            .prepare(
+              `UPDATE decision_requests
+               SET status = 'superseded',
+                   answered_by = 'owner:direct_reply',
+                   answered_at = ?
+               WHERE session_id = ? AND status = 'pending'`,
+            )
+            .run(now, activeSess.id);
+          for (const pd of pendingDecisions) {
+            published.push(
+              this.appendEventInTx(
+                activeSess.id,
+                pd.turn_index ?? activeSess.turnCount,
+                activeSess.generation,
+                "decision_dismissed",
+                {
+                  decisionId: pd.id,
+                  status: "superseded",
+                  answeredBy: "owner:direct_reply",
+                  reason: "owner_direct_reply",
+                },
+                now,
+              ),
+            );
+          }
+        }
+      }
 
       // Append durable prompt event (`user_msg` or `child_report`) + index in FTS5
       published.push(
@@ -5164,6 +5377,19 @@ export class CoreOrchestrator {
         )
         .run(`Superseded by rollback to turn ${params.targetTurn}`, now, sess.id, params.targetTurn);
 
+      // Supersede any pending decision_requests belonging to rolled-back turns (or unturned)
+      this.coreDb.db
+        .prepare(
+          `UPDATE decision_requests
+           SET status = 'superseded',
+               answered_by = COALESCE(answered_by, 'system:rollback'),
+               answered_at = COALESCE(answered_at, ?)
+           WHERE session_id = ?
+             AND status = 'pending'
+             AND (turn_index IS NULL OR turn_index > ?)`,
+        )
+        .run(now, sess.id, params.targetTurn);
+
       // Detect whether an active run exists before cancelling jobs so we can emit a control-lane node.cancel
       const activeRunRow = this.coreDb.db
         .prepare(
@@ -5475,6 +5701,43 @@ export class CoreOrchestrator {
                   status: "cancelled",
                   resolvedBy: "system:session_cancel",
                   resolutionNote: reason,
+                },
+                now,
+              ),
+            );
+          }
+        }
+
+        const pendingDecisions = this.coreDb.db
+          .prepare(
+            `SELECT id, turn_index
+             FROM decision_requests
+             WHERE session_id = ? AND status = 'pending'
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(s.id) as Array<{ id: string; turn_index: number | null }>;
+        if (pendingDecisions.length > 0) {
+          this.coreDb.db
+            .prepare(
+              `UPDATE decision_requests
+               SET status = 'superseded',
+                   answered_by = 'system:session_cancel',
+                   answered_at = ?
+               WHERE session_id = ? AND status = 'pending'`,
+            )
+            .run(now, s.id);
+          for (const pd of pendingDecisions) {
+            published.push(
+              this.appendEventInTx(
+                s.id,
+                pd.turn_index ?? s.turn_count,
+                nextGen,
+                "decision_dismissed",
+                {
+                  decisionId: pd.id,
+                  status: "superseded",
+                  answeredBy: "system:session_cancel",
+                  reason,
                 },
                 now,
               ),
@@ -6206,14 +6469,19 @@ export class CoreOrchestrator {
     return this.getSkillDraft(id);
   }
 
-  // ---------- Hub Cron Jobs ----------
+  // ---------- Hub Cron Jobs (Recurring & One-Shot Delayed Wakeups) ----------
 
   private mapCronJobRow(r: Record<string, unknown>): CronJob {
+    const scheduleMode: CronScheduleMode = r.schedule_mode === "once" ? "once" : "recurring";
     return {
       id: String(r.id),
       name: String(r.name),
-      cronExpr: String(r.cron_expression),
+      scheduleMode,
+      cronExpr: String(r.cron_expression ?? ""),
       timezone: (r.timezone as string | null) ?? undefined,
+      runAt: r.run_at !== null && r.run_at !== undefined ? Number(r.run_at) : null,
+      autoDelete: Number(r.auto_delete ?? 0) === 1,
+      firedAt: r.fired_at !== null && r.fired_at !== undefined ? Number(r.fired_at) : null,
       kind: r.kind as CronJob["kind"],
       botId: (r.bot_id as string | null) ?? undefined,
       sessionId: (r.session_id as string | null) ?? undefined,
@@ -6225,52 +6493,128 @@ export class CoreOrchestrator {
     };
   }
 
+  public countPendingOneShotWakeups(filter: { sessionId?: string; botId?: string }): number {
+    const conditions: string[] = ["schedule_mode = 'once'", "enabled = 1", "fired_at IS NULL"];
+    const args: Array<string | number> = [];
+    if (filter.sessionId) {
+      conditions.push("session_id = ?");
+      args.push(filter.sessionId);
+    }
+    if (filter.botId) {
+      conditions.push("bot_id = ?");
+      args.push(filter.botId);
+    }
+    const row = this.coreDb.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM cron_jobs WHERE ${conditions.join(" AND ")}`)
+      .get(...args) as { cnt: number };
+    return Number(row?.cnt ?? 0);
+  }
+
   public createCronJob(params: {
     id?: string;
     name: string;
-    cronExpr: string;
+    scheduleMode?: CronScheduleMode;
+    mode?: CronScheduleMode;
+    cronExpr?: string;
     timezone?: string;
-    kind: CronJob["kind"];
+    runAt?: number | null;
+    autoDelete?: boolean;
+    kind?: CronJob["kind"];
     botId?: string;
     sessionId?: string;
     cwd?: string;
     prompt?: string;
     enabled?: boolean;
   }): CronJob {
-    try {
-      validateCronExpression(params.cronExpr);
-    } catch (err) {
-      throw new GuardrailError(
-        "INVALID_CRON_EXPRESSION",
-        err instanceof Error ? err.message : String(err),
-      );
+    const rawMode = params.scheduleMode ?? params.mode ?? "recurring";
+    const parsedMode = CronScheduleModeSchema.safeParse(rawMode);
+    if (!parsedMode.success) {
+      throw new GuardrailError("INVALID_SCHEDULE_MODE", `Invalid schedule mode: "${String(rawMode)}"`);
     }
+    const scheduleMode = parsedMode.data;
+    const now = Date.now();
+    const kind: CronJob["kind"] = params.kind ?? (scheduleMode === "once" ? "turn" : "turn");
+
+    let normalizedCronExpr = (params.cronExpr ?? "").trim();
     let normalizedTimezone: string | undefined;
-    if (params.timezone !== undefined && params.timezone.trim()) {
+    let normalizedRunAt: number | null = null;
+
+    if (scheduleMode === "recurring") {
+      if (!normalizedCronExpr) {
+        throw new GuardrailError(
+          "INVALID_CRON_EXPRESSION",
+          "Recurring cron jobs require a valid 5-field cronExpr",
+        );
+      }
       try {
-        normalizedTimezone = validateCronTimezone(params.timezone);
+        validateCronExpression(normalizedCronExpr);
       } catch (err) {
         throw new GuardrailError(
-          "INVALID_TIMEZONE",
+          "INVALID_CRON_EXPRESSION",
           err instanceof Error ? err.message : String(err),
         );
       }
+      if (params.timezone !== undefined && params.timezone.trim()) {
+        try {
+          normalizedTimezone = validateCronTimezone(params.timezone);
+        } catch (err) {
+          throw new GuardrailError(
+            "INVALID_TIMEZONE",
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      }
+    } else {
+      // One-shot delayed wakeup: requires future runAt; cronExpr may be empty or "@once"
+      if (
+        typeof params.runAt !== "number" ||
+        !Number.isFinite(params.runAt) ||
+        Math.trunc(params.runAt) <= now
+      ) {
+        throw new GuardrailError(
+          "INVALID_RUN_AT",
+          `One-shot wakeup requires a future runAt epoch timestamp (> ${now})`,
+        );
+      }
+      normalizedRunAt = Math.trunc(params.runAt);
+      if (normalizedCronExpr && normalizedCronExpr !== "@once") {
+        // Ignore arbitrary cron expression or normalize sentinel cleanly
+        normalizedCronExpr = "@once";
+      }
+      if (params.sessionId) {
+        const activeCount = this.countPendingOneShotWakeups({ sessionId: params.sessionId });
+        if (activeCount >= MAX_PENDING_WAKEUPS_PER_SESSION) {
+          throw new GuardrailError(
+            "WAKEUP_LIMIT_EXCEEDED",
+            `Session ${params.sessionId} reached maximum pending one-shot wakeups (${MAX_PENDING_WAKEUPS_PER_SESSION})`,
+          );
+        }
+      }
     }
 
-    const id = params.id ?? `cron_${randomUUID().replaceAll("-", "").slice(0, 10)}`;
-    const now = Date.now();
+    const id =
+      params.id ??
+      `${scheduleMode === "once" ? "wkp" : "cron"}_${randomUUID().replaceAll("-", "").slice(0, 10)}`;
     const enabled = params.enabled ?? true;
+    const autoDelete = Boolean(params.autoDelete);
+
     this.coreDb.db
       .prepare(
-        `INSERT INTO cron_jobs (id, name, cron_expression, timezone, kind, bot_id, session_id, cwd, prompt, enabled, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO cron_jobs (
+           id, name, schedule_mode, cron_expression, timezone, run_at, auto_delete, fired_at,
+           kind, bot_id, session_id, cwd, prompt, enabled, created_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         params.name,
-        params.cronExpr.trim(),
+        scheduleMode,
+        normalizedCronExpr,
         normalizedTimezone ?? null,
-        params.kind,
+        normalizedRunAt,
+        autoDelete ? 1 : 0,
+        kind,
         params.botId ?? null,
         params.sessionId ?? null,
         params.cwd ?? null,
@@ -6278,20 +6622,7 @@ export class CoreOrchestrator {
         enabled ? 1 : 0,
         now,
       );
-    return {
-      id,
-      name: params.name,
-      cronExpr: params.cronExpr.trim(),
-      timezone: normalizedTimezone,
-      kind: params.kind,
-      botId: params.botId,
-      sessionId: params.sessionId,
-      cwd: params.cwd,
-      prompt: params.prompt,
-      enabled,
-      lastRunAt: null,
-      createdAt: now,
-    };
+    return this.getCronJob(id)!;
   }
 
   public getCronJob(id: string): CronJob | null {
@@ -6308,6 +6639,8 @@ export class CoreOrchestrator {
       enabled?: boolean;
       cronExpr?: string;
       timezone?: string | null;
+      runAt?: number | null;
+      autoDelete?: boolean;
       prompt?: string | null;
       cwd?: string | null;
       botId?: string | null;
@@ -6318,7 +6651,7 @@ export class CoreOrchestrator {
     if (!existing) return null;
 
     let nextCronExpr = existing.cronExpr;
-    if (patch.cronExpr !== undefined) {
+    if (patch.cronExpr !== undefined && existing.scheduleMode === "recurring") {
       try {
         validateCronExpression(patch.cronExpr);
       } catch (err) {
@@ -6328,6 +6661,18 @@ export class CoreOrchestrator {
         );
       }
       nextCronExpr = patch.cronExpr.trim();
+    }
+
+    let nextRunAt: number | null = existing.runAt ?? null;
+    if (patch.runAt !== undefined && existing.scheduleMode === "once") {
+      if (
+        typeof patch.runAt !== "number" ||
+        !Number.isFinite(patch.runAt) ||
+        Math.trunc(patch.runAt) <= Date.now()
+      ) {
+        throw new GuardrailError("INVALID_RUN_AT", "One-shot wakeup runAt must be a future epoch timestamp");
+      }
+      nextRunAt = Math.trunc(patch.runAt);
     }
 
     let nextTimezone: string | null = existing.timezone ?? null;
@@ -6348,6 +6693,7 @@ export class CoreOrchestrator {
 
     const nextName = patch.name !== undefined ? patch.name.trim() || existing.name : existing.name;
     const nextEnabled = patch.enabled !== undefined ? patch.enabled : existing.enabled;
+    const nextAutoDelete = patch.autoDelete !== undefined ? patch.autoDelete : existing.autoDelete;
     const nextPrompt = patch.prompt !== undefined ? patch.prompt : (existing.prompt ?? null);
     const nextCwd = patch.cwd !== undefined ? patch.cwd : (existing.cwd ?? null);
     const nextBotId = patch.botId !== undefined ? patch.botId : (existing.botId ?? null);
@@ -6359,6 +6705,8 @@ export class CoreOrchestrator {
            name = ?,
            cron_expression = ?,
            timezone = ?,
+           run_at = ?,
+           auto_delete = ?,
            bot_id = ?,
            session_id = ?,
            cwd = ?,
@@ -6370,6 +6718,8 @@ export class CoreOrchestrator {
         nextName,
         nextCronExpr,
         nextTimezone,
+        nextRunAt,
+        nextAutoDelete ? 1 : 0,
         nextBotId,
         nextSessionId,
         nextCwd,
@@ -6381,11 +6731,108 @@ export class CoreOrchestrator {
     return this.getCronJob(id);
   }
 
-  public listCronJobs(): CronJob[] {
+  public listCronJobs(filter?: {
+    scheduleMode?: CronScheduleMode;
+    sessionId?: string;
+    botId?: string;
+    activeOnly?: boolean;
+  }): CronJob[] {
+    const conditions: string[] = [];
+    const args: Array<string | number> = [];
+    if (filter?.scheduleMode) {
+      conditions.push("schedule_mode = ?");
+      args.push(filter.scheduleMode);
+    }
+    if (filter?.sessionId) {
+      conditions.push("session_id = ?");
+      args.push(filter.sessionId);
+    }
+    if (filter?.botId) {
+      conditions.push("bot_id = ?");
+      args.push(filter.botId);
+    }
+    if (filter?.activeOnly) {
+      conditions.push("enabled = 1");
+      conditions.push("fired_at IS NULL");
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const rows = this.coreDb.db
-      .prepare("SELECT * FROM cron_jobs ORDER BY created_at DESC")
-      .all() as Array<Record<string, unknown>>;
+      .prepare(`SELECT * FROM cron_jobs ${whereClause} ORDER BY created_at DESC`)
+      .all(...args) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapCronJobRow(r));
+  }
+
+  /**
+   * Atomically claims a due `schedule_mode = 'once'` job before turn dispatch so concurrent
+   * ticks or restarts can NEVER double-fire a one-shot wakeup.
+   */
+  public claimOneShotCronJob(id: string, now = Date.now()): boolean {
+    return this.coreDb.transaction(() => {
+      const row = this.coreDb.db
+        .prepare(
+          `SELECT auto_delete FROM cron_jobs
+           WHERE id = ?
+             AND schedule_mode = 'once'
+             AND enabled = 1
+             AND fired_at IS NULL
+             AND run_at IS NOT NULL
+             AND run_at <= ?`,
+        )
+        .get(id, now) as { auto_delete: number } | undefined;
+      if (!row) return false;
+      if (Number(row.auto_delete) === 1) {
+        const info = this.coreDb.db
+          .prepare(
+            `DELETE FROM cron_jobs
+             WHERE id = ? AND schedule_mode = 'once' AND enabled = 1 AND fired_at IS NULL`,
+          )
+          .run(id);
+        return Number(info.changes) > 0;
+      }
+      const info = this.coreDb.db
+        .prepare(
+          `UPDATE cron_jobs
+           SET enabled = 0, fired_at = ?, last_run_at = ?
+           WHERE id = ? AND schedule_mode = 'once' AND enabled = 1 AND fired_at IS NULL`,
+        )
+        .run(now, now, id);
+      return Number(info.changes) > 0;
+    });
+  }
+
+  public cancelOneShotWakeup(
+    id: string,
+    scope?: { sessionId?: string; botId?: string },
+  ): { cancelled: boolean; alreadyFired?: boolean; job: CronJob } {
+    return this.coreDb.transaction(() => {
+      const existing = this.getCronJob(id);
+      if (!existing || existing.scheduleMode !== "once") {
+        throw new GuardrailError("WAKEUP_NOT_FOUND", `Unknown one-shot wakeup: "${id}"`);
+      }
+      if (scope?.sessionId || scope?.botId) {
+        const sameSession = Boolean(scope.sessionId && existing.sessionId === scope.sessionId);
+        const sameBot = Boolean(scope.botId && existing.botId === scope.botId);
+        if (!sameSession && !sameBot) {
+          throw new GuardrailError(
+            "FORBIDDEN_WAKEUP_SCOPE",
+            `One-shot wakeup "${id}" does not belong to the caller's session or bot`,
+          );
+        }
+      }
+      if (existing.firedAt !== null && existing.firedAt !== undefined) {
+        return { cancelled: false, alreadyFired: true, job: existing };
+      }
+      if (!existing.enabled) {
+        return { cancelled: false, job: existing };
+      }
+      const info = this.coreDb.db
+        .prepare(
+          `UPDATE cron_jobs SET enabled = 0
+           WHERE id = ? AND schedule_mode = 'once' AND enabled = 1 AND fired_at IS NULL`,
+        )
+        .run(id);
+      return { cancelled: Number(info.changes) > 0, job: this.getCronJob(id)! };
+    });
   }
 
   public setCronJobEnabled(id: string, enabled: boolean): boolean {
@@ -9015,7 +9462,7 @@ export class CoreOrchestrator {
          WHERE id = ? AND status = 'paused' AND rolled_over_to IS NULL`,
       );
       for (const sessionId of affectedSessionIds) {
-        if (!this.hasOpenBrowserTakeover(sessionId)) {
+        if (!this.hasOpenBrowserTakeover(sessionId) && !this.hasPendingDecision(sessionId)) {
           resumeSessionStmt.run(now, sessionId);
         }
       }
@@ -9026,6 +9473,487 @@ export class CoreOrchestrator {
     }
 
     return expiredRecords;
+  }
+
+  // ---------- Structured Decision Cards (nous_ask_decision) ----------
+
+  private mapDecisionRow(row: Record<string, unknown>): DecisionRequestRecord {
+    let options: DecisionOption[] = [];
+    try {
+      const parsed = JSON.parse(String(row.options_json ?? "[]"));
+      if (Array.isArray(parsed)) options = parsed as DecisionOption[];
+    } catch {
+      options = [];
+    }
+    let selectedOptionIds: string[] | null = null;
+    if (typeof row.selected_option_ids_json === "string" && row.selected_option_ids_json.trim()) {
+      try {
+        const parsed = JSON.parse(row.selected_option_ids_json);
+        if (Array.isArray(parsed)) {
+          selectedOptionIds = parsed.filter((x): x is string => typeof x === "string");
+        }
+      } catch {
+        selectedOptionIds = null;
+      }
+    }
+    return {
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      botId: String(row.bot_id),
+      title: String(row.title),
+      contextMd: (row.context_md as string | null) ?? null,
+      question: String(row.question),
+      options,
+      multiSelect: Number(row.multi_select ?? 0) === 1,
+      allowCustomText: Number(row.allow_custom_text ?? 1) === 1,
+      status: row.status as DecisionStatus,
+      selectedOptionIds,
+      customText: (row.custom_text as string | null) ?? null,
+      answeredBy: (row.answered_by as string | null) ?? null,
+      requestedGeneration: Number(row.requested_generation ?? 1),
+      turnIndex:
+        row.turn_index !== null && row.turn_index !== undefined ? Number(row.turn_index) : null,
+      resumeDispatchedAt:
+        row.resume_dispatched_at !== null && row.resume_dispatched_at !== undefined
+          ? Number(row.resume_dispatched_at)
+          : null,
+      createdAt: Number(row.created_at),
+      answeredAt:
+        row.answered_at !== null && row.answered_at !== undefined ? Number(row.answered_at) : null,
+    };
+  }
+
+  public createDecisionRequest(params: CreateDecisionRequestParams): DecisionRequestRecord {
+    const validated = AskDecisionInputSchema.safeParse({
+      title: params.title,
+      question: params.question,
+      contextMd: params.contextMd,
+      options: params.options,
+      multiSelect: params.multiSelect ?? false,
+      allowCustomText: params.allowCustomText ?? true,
+    });
+    if (!validated.success) {
+      throw new GuardrailError(
+        "INVALID_DECISION_PARAMS",
+        validated.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; "),
+      );
+    }
+
+    const input = validated.data;
+    const usedIds = new Set<string>();
+    const normalizedOptions: DecisionOption[] = input.options.map((opt, idx) => {
+      let optId = opt.id?.trim() || `opt_${idx + 1}`;
+      if (opt.id?.trim() && usedIds.has(optId)) {
+        throw new GuardrailError("DUPLICATE_DECISION_OPTION_ID", `Duplicate decision option id: "${optId}"`);
+      }
+      while (usedIds.has(optId)) {
+        optId = `opt_${idx + 1}_${usedIds.size + 1}`;
+      }
+      usedIds.add(optId);
+      return {
+        id: optId,
+        label: opt.label,
+        ...(opt.description !== undefined && opt.description.trim()
+          ? { description: opt.description.trim() }
+          : {}),
+        ...(opt.recommended === true ? { recommended: true } : {}),
+      };
+    });
+
+    let published: DurableEventBroadcast | null = null;
+    const record = this.coreDb.transaction(() => {
+      const sess = this.getSession(params.sessionId);
+      if (!sess) {
+        throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
+      }
+      if (sess.status === "closed" || sess.rolledOverTo !== null) {
+        throw new GuardrailError(
+          "SESSION_CLOSED",
+          sess.rolledOverTo !== null
+            ? `Session ${sess.id} has already rolled over to ${sess.rolledOverTo}`
+            : `Session ${sess.id} is closed`,
+        );
+      }
+
+      const now = Date.now();
+      const id = params.id?.trim() || `dec_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      const botId = params.botId?.trim() || sess.botId;
+      const contextMd = input.contextMd?.trim() ? input.contextMd.trim() : null;
+      const requestedGeneration = sess.generation;
+      const turnIndex =
+        params.turnIndex !== undefined && Number.isFinite(params.turnIndex)
+          ? Math.max(0, Math.trunc(params.turnIndex))
+          : sess.turnCount;
+
+      this.coreDb.db
+        .prepare(
+          `INSERT INTO decision_requests (
+             id, session_id, bot_id, title, context_md, question, options_json,
+             multi_select, allow_custom_text, status, requested_generation, turn_index, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+        )
+        .run(
+          id,
+          sess.id,
+          botId,
+          input.title,
+          contextMd,
+          input.question,
+          JSON.stringify(normalizedOptions),
+          input.multiSelect ? 1 : 0,
+          input.allowCustomText ? 1 : 0,
+          requestedGeneration,
+          turnIndex,
+          now,
+        );
+
+      published = this.appendEventInTx(
+        sess.id,
+        turnIndex,
+        requestedGeneration,
+        "decision_requested",
+        {
+          decisionId: id,
+          title: input.title,
+          ...(contextMd ? { contextMd } : {}),
+          question: input.question,
+          options: normalizedOptions,
+          multiSelect: input.multiSelect,
+          allowCustomText: input.allowCustomText,
+          status: "pending",
+          requestedGeneration,
+        },
+        now,
+      );
+
+      return this.getDecisionRequest(id)!;
+    });
+
+    if (published) {
+      this.eventBus.emitDurable(published);
+    }
+
+    return record;
+  }
+
+  public getDecisionRequest(decisionId: string): DecisionRequestRecord | null {
+    const row = this.coreDb.db
+      .prepare("SELECT * FROM decision_requests WHERE id = ?")
+      .get(decisionId) as Record<string, unknown> | undefined;
+    return row ? this.mapDecisionRow(row) : null;
+  }
+
+  public listDecisionRequests(filter?: DecisionListFilter): DecisionRequestRecord[] {
+    const conditions: string[] = [];
+    const args: Array<string | number> = [];
+    if (filter?.status && filter.status !== "all") {
+      const valid = DecisionStatusSchema.parse(filter.status);
+      conditions.push("status = ?");
+      args.push(valid);
+    }
+    if (filter?.sessionId) {
+      conditions.push("session_id = ?");
+      args.push(filter.sessionId);
+    }
+    if (filter?.botId) {
+      conditions.push("bot_id = ?");
+      args.push(filter.botId);
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const orderClause =
+      filter?.status === "pending"
+        ? "ORDER BY created_at ASC, rowid ASC"
+        : "ORDER BY created_at DESC, rowid DESC";
+    const limit =
+      filter?.limit !== undefined && Number.isFinite(filter.limit)
+        ? Math.max(1, Math.min(1000, Math.trunc(filter.limit)))
+        : 200;
+    args.push(limit);
+
+    const rows = this.coreDb.db
+      .prepare(`SELECT * FROM decision_requests ${whereClause} ${orderClause} LIMIT ?`)
+      .all(...args) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapDecisionRow(row));
+  }
+
+  public listPendingDecisions(filter?: {
+    sessionId?: string;
+    botId?: string;
+    limit?: number;
+  }): DecisionRequestRecord[] {
+    return this.listDecisionRequests({ ...filter, status: "pending" });
+  }
+
+  public hasPendingDecision(sessionId: string): boolean {
+    const row = this.coreDb.db
+      .prepare(
+        `SELECT 1 AS has_pending
+         FROM decision_requests
+         WHERE session_id = ? AND status = 'pending'
+         LIMIT 1`,
+      )
+      .get(sessionId) as { has_pending: number } | undefined;
+    return Boolean(row);
+  }
+
+  public transitionSessionToPausedIfDecisionPending(sessionId: string): boolean {
+    return this.coreDb.transaction(() => {
+      if (!this.hasPendingDecision(sessionId)) {
+        return false;
+      }
+      const now = Date.now();
+      const info = this.coreDb.db
+        .prepare(
+          `UPDATE sessions
+           SET status = 'paused', updated_at = ?
+           WHERE id = ? AND status IN ('idle', 'running') AND rolled_over_to IS NULL`,
+        )
+        .run(now, sessionId);
+      return Number(info.changes) > 0;
+    });
+  }
+
+  public answerDecisionRequest(
+    decisionId: string,
+    rawParams: AnswerDecisionParams,
+  ): AnswerDecisionResult {
+    const parsed = DecisionAnswerInputSchema.safeParse(rawParams);
+    if (!parsed.success) {
+      throw new GuardrailError(
+        "INVALID_DECISION_ANSWER",
+        parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; "),
+      );
+    }
+    const selectedOptionIds = [...new Set((parsed.data.selectedOptionIds ?? []).map((s) => s.trim()).filter(Boolean))];
+    const customText = parsed.data.customText?.trim() ? parsed.data.customText.trim() : null;
+    const answeredBy = parsed.data.answeredBy?.trim() || "owner";
+
+    if (selectedOptionIds.length === 0 && !customText) {
+      throw new GuardrailError(
+        "EMPTY_DECISION_ANSWER",
+        "Decision answer requires at least one selected option or non-empty customText",
+      );
+    }
+
+    let published: DurableEventBroadcast | null = null;
+    const result = this.coreDb.transaction((): AnswerDecisionResult => {
+      const existing = this.getDecisionRequest(decisionId);
+      if (!existing) {
+        throw new GuardrailError("DECISION_NOT_FOUND", `Unknown decision request: ${decisionId}`);
+      }
+      if (existing.status !== "pending") {
+        throw new GuardrailError(
+          "DECISION_ALREADY_RESOLVED",
+          `Decision request ${decisionId} is already resolved (${existing.status})`,
+        );
+      }
+
+      if (!existing.multiSelect && selectedOptionIds.length > 1) {
+        throw new GuardrailError(
+          "INVALID_DECISION_ANSWER",
+          "Single-select decision accepts at most one selectedOptionId",
+        );
+      }
+      if (!existing.allowCustomText && customText) {
+        throw new GuardrailError(
+          "CUSTOM_TEXT_NOT_ALLOWED",
+          `Decision request ${decisionId} does not allow custom text responses`,
+        );
+      }
+      const optionById = new Map(existing.options.map((o) => [o.id, o]));
+      for (const optId of selectedOptionIds) {
+        if (!optionById.has(optId)) {
+          throw new GuardrailError(
+            "INVALID_DECISION_OPTION",
+            `Unknown option id "${optId}" for decision ${decisionId}`,
+          );
+        }
+      }
+
+      const now = Date.now();
+      const sess = this.getSession(existing.sessionId);
+      let supersededReason: string | undefined;
+      if (!sess) {
+        supersededReason = "session_not_found";
+      } else if (sess.rolledOverTo !== null) {
+        supersededReason = "session_rolled_over";
+      } else if (sess.status === "closed") {
+        supersededReason = "session_closed";
+      } else if (sess.generation > existing.requestedGeneration) {
+        supersededReason = "generation_advanced";
+      }
+
+      const nextStatus: DecisionStatus = supersededReason ? "superseded" : "answered";
+      const info = this.coreDb.db
+        .prepare(
+          `UPDATE decision_requests
+           SET status = ?,
+               selected_option_ids_json = ?,
+               custom_text = ?,
+               answered_by = ?,
+               answered_at = ?
+           WHERE id = ? AND status = 'pending'`,
+        )
+        .run(
+          nextStatus,
+          selectedOptionIds.length > 0 ? JSON.stringify(selectedOptionIds) : null,
+          customText,
+          answeredBy,
+          now,
+          decisionId,
+        );
+
+      if (Number(info.changes) === 0) {
+        throw new GuardrailError(
+          "DECISION_ALREADY_RESOLVED",
+          `Decision request ${decisionId} is already resolved`,
+        );
+      }
+
+      const decision = this.getDecisionRequest(decisionId)!;
+      if (supersededReason) {
+        return { decision, shouldResume: false, supersededReason };
+      }
+
+      const selectedLabels = selectedOptionIds
+        .map((id) => optionById.get(id)?.label)
+        .filter((l): l is string => Boolean(l));
+
+      published = this.appendEventInTx(
+        sess!.id,
+        decision.turnIndex ?? sess!.turnCount,
+        sess!.generation,
+        "decision_answered",
+        {
+          decisionId: decision.id,
+          status: "answered",
+          selectedOptionIds,
+          selectedLabels,
+          ...(customText ? { customText } : {}),
+          answeredBy,
+          answeredAt: now,
+        },
+        now,
+      );
+
+      return { decision, shouldResume: true };
+    });
+
+    if (published) {
+      this.eventBus.emitDurable(published);
+    }
+
+    return result;
+  }
+
+  public dismissDecisionRequest(
+    decisionId: string,
+    params?: DismissDecisionParams,
+  ): DecisionRequestRecord {
+    const dismissedBy = params?.dismissedBy?.trim() || "owner";
+    const reason = params?.reason?.trim() || undefined;
+    let published: DurableEventBroadcast | null = null;
+
+    const record = this.coreDb.transaction(() => {
+      const existing = this.getDecisionRequest(decisionId);
+      if (!existing) {
+        throw new GuardrailError("DECISION_NOT_FOUND", `Unknown decision request: ${decisionId}`);
+      }
+      if (existing.status !== "pending") {
+        throw new GuardrailError(
+          "DECISION_ALREADY_RESOLVED",
+          `Decision request ${decisionId} is already resolved (${existing.status})`,
+        );
+      }
+      const now = Date.now();
+      const info = this.coreDb.db
+        .prepare(
+          `UPDATE decision_requests
+           SET status = 'dismissed',
+               answered_by = ?,
+               answered_at = ?
+           WHERE id = ? AND status = 'pending'`,
+        )
+        .run(dismissedBy, now, decisionId);
+      if (Number(info.changes) === 0) {
+        throw new GuardrailError(
+          "DECISION_ALREADY_RESOLVED",
+          `Decision request ${decisionId} is already resolved`,
+        );
+      }
+
+      const updated = this.getDecisionRequest(decisionId)!;
+      const sess = this.getSession(updated.sessionId);
+      if (sess) {
+        if (
+          sess.status === "paused" &&
+          sess.rolledOverTo === null &&
+          !this.hasOpenBrowserTakeover(sess.id) &&
+          !this.hasPendingDecision(sess.id)
+        ) {
+          this.coreDb.db
+            .prepare(
+              `UPDATE sessions
+               SET status = CASE WHEN archived = 1 THEN 'closed' ELSE 'idle' END,
+                   updated_at = ?
+               WHERE id = ? AND status = 'paused'`,
+            )
+            .run(now, sess.id);
+        }
+        published = this.appendEventInTx(
+          sess.id,
+          updated.turnIndex ?? sess.turnCount,
+          sess.generation,
+          "decision_dismissed",
+          {
+            decisionId: updated.id,
+            status: "dismissed",
+            answeredBy: dismissedBy,
+            ...(reason ? { reason } : {}),
+            answeredAt: now,
+          },
+          now,
+        );
+      }
+      return updated;
+    });
+
+    if (published) {
+      this.eventBus.emitDurable(published);
+    }
+
+    return record;
+  }
+
+  public peekUndispatchedDecisionResumes(sessionId: string): DecisionRequestRecord[] {
+    const sess = this.getSession(sessionId);
+    if (!sess || sess.status === "closed" || sess.rolledOverTo !== null) {
+      return [];
+    }
+    const rows = this.coreDb.db
+      .prepare(
+        `SELECT *
+         FROM decision_requests
+         WHERE session_id = ?
+           AND status = 'answered'
+           AND resume_dispatched_at IS NULL
+           AND requested_generation = ?
+         ORDER BY answered_at ASC, created_at ASC, rowid ASC`,
+      )
+      .all(sess.id, sess.generation) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapDecisionRow(row));
+  }
+
+  public markDecisionResumeDispatched(decisionId: string): boolean {
+    const now = Date.now();
+    const info = this.coreDb.db
+      .prepare(
+        `UPDATE decision_requests
+         SET resume_dispatched_at = ?
+         WHERE id = ? AND resume_dispatched_at IS NULL`,
+      )
+      .run(now, decisionId);
+    return Number(info.changes) > 0;
   }
 
   public upsertBrowserProfileMeta(
@@ -9476,6 +10404,25 @@ export class CoreOrchestrator {
         latestPlan = null;
       }
     }
+    let effectiveToolGroups: McpToolGroup[] | null = null;
+    if (
+      typeof row.effective_tool_groups_json === "string" &&
+      row.effective_tool_groups_json.trim().length > 0
+    ) {
+      try {
+        const parsed = JSON.parse(row.effective_tool_groups_json);
+        if (Array.isArray(parsed)) {
+          const valid: McpToolGroup[] = [];
+          for (const g of parsed) {
+            const p = McpToolGroupSchema.safeParse(g);
+            if (p.success) valid.push(p.data);
+          }
+          effectiveToolGroups = valid;
+        }
+      } catch {
+        effectiveToolGroups = null;
+      }
+    }
     return {
       id: String(row.id),
       botId: String(row.bot_id),
@@ -9520,6 +10467,7 @@ export class CoreOrchestrator {
       continuityBrief: (row.continuity_brief as string | null) ?? null,
       rolledOverTo: (row.rolled_over_to as string | null) ?? null,
       latestPlan,
+      effectiveToolGroups,
       archived: Boolean(row.archived),
       pinned: Boolean(row.pinned),
       firstUserPreview: null,

@@ -125,6 +125,34 @@ describe("v0.7.4 HubSnapshotCache, safe route resolution & out-of-order switch c
       kind: "inbox",
     });
 
+    const withPendingDecision = {
+      ...hubBData,
+      inbox: makeEmptyInbox({
+        pendingDecisions: [
+          {
+            id: "dec_1",
+            sessionId: "sess-b-latest",
+            botId: "bot-b",
+            title: "Choose DB",
+            question: "SQLite or Postgres?",
+            options: [
+              { id: "sqlite", label: "SQLite" },
+              { id: "pg", label: "Postgres" },
+            ],
+            multiSelect: false,
+            allowCustomText: true,
+            status: "pending",
+            requestedGeneration: 1,
+            createdAt: Date.now(),
+          },
+        ],
+        totalCount: 1,
+      }),
+    };
+    expect(resolveSafeHubRoute(null, withPendingDecision)).toEqual({
+      kind: "inbox",
+    });
+
     // 4. When Hub has no active sessions -> falls back to first bot, then inbox if no bots
     expect(
       resolveSafeHubRoute(null, {

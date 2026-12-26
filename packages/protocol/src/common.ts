@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { DesktopCuaCapabilitiesSchema } from "./desktop-cua.js";
+import { McpToolGroupSchema } from "./knowledge.js";
 
 export const PlatformSchema = z.enum(["linux", "darwin", "win32"]);
 export type Platform = z.infer<typeof PlatformSchema>;
@@ -416,6 +417,7 @@ export const SessionRecordSchema = z.object({
   continuityBrief: z.string().nullable(),
   rolledOverTo: z.string().nullable().optional(),
   latestPlan: SessionPlanSnapshotSchema.nullable().optional(),
+  effectiveToolGroups: z.array(McpToolGroupSchema).nullable().optional(),
   archived: z.boolean(),
   pinned: z.boolean(),
   firstUserPreview: z.string().nullable(),

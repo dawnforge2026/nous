@@ -3868,4 +3868,151 @@ describe("@nous/cli", () => {
       }
     }
   }, 20_000);
+
+  it("v0.8.0 Wave 1: routes --tool-groups on bots, --once --in/--at on cron add, inbox/decisions answer & dismiss, and keeps skills docs in parity", async () => {
+    const requests: Array<{ method: string; url: string; body: Record<string, unknown> | null }> = [];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(Buffer.from(c)));
+      req.on("end", () => {
+        const rawBody = Buffer.concat(chunks).toString("utf-8").trim();
+        let parsed: Record<string, unknown> | null = null;
+        if (rawBody) {
+          try {
+            parsed = JSON.parse(rawBody) as Record<string, unknown>;
+          } catch {
+            parsed = null;
+          }
+        }
+        requests.push({ method: req.method ?? "GET", url: req.url ?? "/", body: parsed });
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address() as AddressInfo;
+    const hubUrl = `http://127.0.0.1:${addr.port}`;
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    try {
+      const runCli = async (argv: string[]) => {
+        const cli = buildCli();
+        cli.exitOverride();
+        await cli.parseAsync(["node", "nous", "--hub", hubUrl, "--json", ...argv]);
+      };
+
+      // 1. bots create & update with --tool-groups preset & clear
+      await runCli([
+        "bots",
+        "create",
+        "--name",
+        "coder-bot",
+        "--node",
+        "node-1",
+        "--provider",
+        "codex-acp",
+        "--model",
+        "gpt-5.4",
+        "--home",
+        "/tmp/coder",
+        "--tool-groups",
+        "coder",
+      ]);
+      expect(requests.at(-1)).toMatchObject({
+        method: "POST",
+        url: "/api/v1/bots",
+        body: {
+          name: "coder-bot",
+          toolGroups: ["core", "decisions", "git", "scheduling", "workstream"],
+        },
+      });
+
+      await runCli(["bots", "update", "coder-bot", "--tool-groups", "clear"]);
+      expect(requests.at(-1)).toMatchObject({
+        method: "PATCH",
+        url: "/api/v1/bots/coder-bot",
+        body: { toolGroups: null },
+      });
+
+      // 2. cron add --once --in 5m --session sess_1
+      await runCli([
+        "cron",
+        "add",
+        "--name",
+        "check-ci",
+        "--once",
+        "--in",
+        "5m",
+        "--session",
+        "sess_1",
+        "--prompt",
+        "Check CI status",
+      ]);
+      expect(requests.at(-1)).toMatchObject({
+        method: "POST",
+        url: "/api/v1/cron",
+        body: {
+          name: "check-ci",
+          mode: "once",
+          delaySeconds: 300,
+          sessionId: "sess_1",
+          prompt: "Check CI status",
+        },
+      });
+
+      // 3. cron list --mode once --active
+      await runCli(["cron", "list", "--mode", "once", "--active"]);
+      expect(requests.at(-1)).toMatchObject({
+        method: "GET",
+        url: "/api/v1/cron?mode=once&activeOnly=true",
+      });
+
+      // 4. decisions list, inbox answer, decisions dismiss
+      await runCli(["decisions", "list", "--status", "pending", "--session", "sess_1"]);
+      expect(requests.at(-1)?.url).toContain("/api/v1/decisions?");
+      expect(requests.at(-1)?.url).toContain("status=pending");
+      expect(requests.at(-1)?.url).toContain("sessionId=sess_1");
+
+      await runCli([
+        "inbox",
+        "answer",
+        "dec_123",
+        "--option",
+        "opt_1",
+        "--option",
+        "opt_2",
+        "--text",
+        "Ship it",
+      ]);
+      expect(requests.at(-1)).toMatchObject({
+        method: "POST",
+        url: "/api/v1/decisions/dec_123/answer",
+        body: {
+          selectedOptionIds: ["opt_1", "opt_2"],
+          customText: "Ship it",
+        },
+      });
+
+      await runCli(["decisions", "dismiss", "dec_123", "--reason", "Skip"]);
+      expect(requests.at(-1)).toMatchObject({
+        method: "POST",
+        url: "/api/v1/decisions/dec_123/dismiss",
+        body: { reason: "Skip" },
+      });
+
+      // 5. Parity checks in CLI_SKILLS_MANUAL and ops.md
+      expect(CLI_SKILLS_MANUAL).toContain("--tool-groups");
+      expect(CLI_SKILLS_MANUAL).toContain("nous_ask_decision");
+      expect(CLI_SKILLS_MANUAL).toContain("nous_schedule_wakeup");
+      expect(CLI_SKILLS_MANUAL).toContain("nous decisions list");
+      const opsRef = readBundledSkill("nous/ops");
+      expect(opsRef?.markdown).toContain("--tool-groups");
+      expect(opsRef?.markdown).toContain("nous decisions answer");
+      expect(opsRef?.markdown).toContain("--once --in");
+    } finally {
+      logSpy.mockRestore();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

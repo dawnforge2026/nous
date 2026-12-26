@@ -157,16 +157,21 @@ export function matchesCronExpression(expr: string, date: Date, timezone?: strin
 export interface CronSchedulerDeps {
   listJobs: () => CronJob[];
   markJobRan: (jobId: string, now: number) => void;
+  /** Atomic claim callback for `scheduleMode === "once"` jobs; returns true iff this caller won exact-once fire. */
+  claimOneShotJob?: (jobId: string, now: number) => boolean;
   onTrigger: (job: CronJob, now: Date) => Promise<void>;
 }
 
 /**
- * Lightweight Hub-side Cron Scheduler (zero external dependencies, evaluates 5-field cron in UTC or IANA timezone).
- * Prevents duplicate firing within the same minute via persisted `lastRunAt`.
+ * Lightweight Hub-side Cron Scheduler (zero external dependencies, evaluates 5-field cron in UTC or IANA timezone,
+ * plus exact-once delayed wakeups when `scheduleMode === "once"`).
+ * Prevents duplicate firing within the same minute via persisted `lastRunAt`, and prevents duplicate
+ * one-shot firing via atomic `claimOneShotJob`.
  */
 export class HubCronScheduler {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
+  private readonly fallbackClaimedOnce = new Set<string>();
 
   constructor(
     private readonly deps: CronSchedulerDeps,
@@ -192,16 +197,37 @@ export class HubCronScheduler {
     if (this.running) return [];
     this.running = true;
     const triggered: string[] = [];
-    const minuteBucket = Math.floor(now.getTime() / 60_000);
+    const nowMs = now.getTime();
+    const minuteBucket = Math.floor(nowMs / 60_000);
 
     try {
       for (const job of this.deps.listJobs()) {
         if (!job.enabled) continue;
+
+        if (job.scheduleMode === "once") {
+          if (job.firedAt !== null && job.firedAt !== undefined) continue;
+          if (typeof job.runAt !== "number" || !Number.isFinite(job.runAt) || job.runAt > nowMs) {
+            continue;
+          }
+          if (this.deps.claimOneShotJob) {
+            if (!this.deps.claimOneShotJob(job.id, nowMs)) {
+              continue;
+            }
+          } else {
+            if (this.fallbackClaimedOnce.has(job.id)) continue;
+            this.fallbackClaimedOnce.add(job.id);
+            this.deps.markJobRan(job.id, nowMs);
+          }
+          await this.deps.onTrigger(job, now);
+          triggered.push(job.id);
+          continue;
+        }
+
         if (job.lastRunAt && Math.floor(job.lastRunAt / 60_000) === minuteBucket) {
           continue;
         }
         if (matchesCronExpression(job.cronExpr, now, job.timezone)) {
-          this.deps.markJobRan(job.id, now.getTime());
+          this.deps.markJobRan(job.id, nowMs);
           await this.deps.onTrigger(job, now);
           triggered.push(job.id);
         }

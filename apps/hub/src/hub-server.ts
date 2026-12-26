@@ -61,6 +61,7 @@ import {
   ApprovalRequestSchema,
   ApprovalResolutionSchema,
   ArtifactRefSchema,
+  AskDecisionInputSchema,
   BrowserActionNameSchema,
   BrowserActionParamsSchema,
   BrowserCloseTabParamsSchema,
@@ -78,6 +79,8 @@ import {
   BrowserTakeoverCompleteInputSchema,
   BrowserTakeoverRequestInputSchema,
   classifyToolCategory,
+  DecisionAnswerInputSchema,
+  DecisionDismissInputSchema,
   DelegationWakePolicySchema,
   DesktopCuaActionParamsSchema,
   DesktopCuaActionResultSchema,
@@ -116,6 +119,7 @@ import {
   RepoReadFileParamsSchema,
   RollbackSessionRequestSchema,
   RpcFrameSchema,
+  ScheduleWakeupInputSchema,
   SessionContextModeSchema,
   SessionEventPushSchema,
   SessionUpdateInputSchema,
@@ -146,6 +150,9 @@ import {
   type ChannelRouteRule,
   type CowStrategy,
   type CronJob,
+  type CronScheduleMode,
+  type DecisionRequestRecord,
+  type DecisionStatus,
   type DelegationWakePolicy,
   type DesktopCuaActionResult,
   type DesktopCuaAppsResult,
@@ -1504,6 +1511,7 @@ export class HubServer {
   private readonly doctorSyncInFlight = new Set<string>();
   /** Guards concurrent async browser takeover resume turn dispatches per session */
   private readonly takeoverResumeInFlight = new Set<string>();
+  private readonly decisionResumeInFlight = new Set<string>();
   /** Key: `${nodeId}::${name}` -> set of interactive PTY WebSocket clients */
   private readonly ptyClients = new Map<string, Set<WebSocket>>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
@@ -1894,11 +1902,12 @@ export class HubServer {
       {
         listJobs: () => this.orchestrator.listCronJobs(),
         markJobRan: (id, now) => this.orchestrator.markCronJobRan(id, now),
+        claimOneShotJob: (id, now) => this.orchestrator.claimOneShotCronJob(id, now),
         onTrigger: async (job, now) => {
           await this.executeCronJob(job, now);
         },
       },
-      opts.cronTickMs ?? 30_000,
+      opts.cronTickMs ?? 10_000,
     );
 
     this.registerBuiltinControlledTools();
@@ -2531,6 +2540,7 @@ export class HubServer {
     this.pausedLeases.clear();
     this.doctorSyncInFlight.clear();
     this.takeoverResumeInFlight.clear();
+    this.decisionResumeInFlight.clear();
     this.browserLeases.clear();
 
     for (const set of this.ptyClients.values()) {
@@ -3874,6 +3884,7 @@ export class HubServer {
     this.tools.clearSessionState(sessionId);
     this.reclaimSessionBrowserLeases(sessionId);
     this.cleanupSessionTakeoverRuntimeState(sessionId, { unpauseOnNode: false });
+    this.decisionResumeInFlight.delete(sessionId);
   }
 
   public hasActiveBrowserStream(nodeId: string, profileId: string): boolean {
@@ -4261,14 +4272,122 @@ export class HubServer {
     }
   }
 
+  private enrichDecisionRequest(decision: DecisionRequestRecord): DecisionRequestRecord {
+    const bot = decision.botId ? this.orchestrator.getBot(decision.botId) : null;
+    const sess = this.orchestrator.getSession(decision.sessionId);
+    return {
+      ...decision,
+      botName: bot?.name ?? decision.botName ?? null,
+      sessionTitle: sess?.title ?? decision.sessionTitle ?? null,
+    };
+  }
+
+  private broadcastDecisionsUpdated(
+    action: string,
+    decision?: DecisionRequestRecord,
+    extra?: Record<string, unknown>,
+  ): void {
+    const enriched = decision ? this.enrichDecisionRequest(decision) : undefined;
+    this.broadcastUi({
+      scope: "durable",
+      event: {
+        kind: "decisions_updated",
+        ...(enriched ? { sessionId: enriched.sessionId } : {}),
+        payload: {
+          action,
+          ...(enriched
+            ? {
+                decision: enriched,
+                decisionId: enriched.id,
+                sessionId: enriched.sessionId,
+                status: enriched.status,
+              }
+            : {}),
+          ...(extra ?? {}),
+        },
+        createdAt: Date.now(),
+      },
+    });
+  }
+
+  private buildDecisionResumePrompt(decision: DecisionRequestRecord): string {
+    const optionMap = new Map(decision.options.map((o) => [o.id, o]));
+    const selectedIds = decision.selectedOptionIds ?? [];
+    const lines: string[] = [
+      `[DECISION_ANSWERED decisionId=${decision.id}]`,
+      `Title: ${decision.title}`,
+      `Question: ${decision.question}`,
+    ];
+    if (selectedIds.length > 0) {
+      lines.push("Selected option(s):");
+      for (const id of selectedIds) {
+        const opt = optionMap.get(id);
+        lines.push(opt ? `- ${opt.label} (${opt.id})` : `- ${id}`);
+      }
+    }
+    if (decision.customText?.trim()) {
+      lines.push(`Custom answer: ${decision.customText.trim()}`);
+    }
+    if (decision.answeredBy) {
+      lines.push(`Answered by: ${decision.answeredBy}`);
+    }
+    lines.push("", "Continue execution using the owner's decision above.");
+    return lines.join("\n");
+  }
+
+  public async dispatchPendingDecisionResumes(sessionId: string): Promise<boolean> {
+    if (this.decisionResumeInFlight.has(sessionId)) return false;
+    const sess = this.orchestrator.getSession(sessionId);
+    if (!sess || (sess.status !== "idle" && sess.status !== "paused") || sess.rolledOverTo !== null) {
+      return false;
+    }
+
+    const pending = this.orchestrator.peekUndispatchedDecisionResumes(sessionId);
+    if (pending.length === 0) return false;
+
+    const dec = pending[0]!;
+    this.decisionResumeInFlight.add(sessionId);
+    try {
+      const bot = this.orchestrator.getBot(sess.botId);
+      const cwd =
+        this.sessionLastCwd.get(sess.id) ??
+        (sess.worktreePath?.trim() || undefined) ??
+        (bot?.homeDir?.trim() || undefined) ??
+        this.defaultCwd ??
+        process.cwd();
+      const userPrompt = this.buildDecisionResumePrompt(dec);
+
+      await this.submitTurnWithBriefRefreshAsync({
+        callerId: "hub:decision_resume",
+        requestId: `decision_resume_${dec.id}`,
+        sessionId: sess.id,
+        cwd,
+        userPrompt,
+        useSandbox: this.defaultUseSandbox,
+      });
+
+      this.orchestrator.markDecisionResumeDispatched(dec.id);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      this.decisionResumeInFlight.delete(sessionId);
+    }
+  }
+
   private handleSessionBecameIdleForTakeovers(sessionId: string): boolean {
-    const undispatched = this.orchestrator.peekUndispatchedTakeoverResumes(sessionId);
-    if (undispatched.length > 0) {
+    const undispatchedTakeovers = this.orchestrator.peekUndispatchedTakeoverResumes(sessionId);
+    if (undispatchedTakeovers.length > 0) {
       void this.dispatchPendingTakeoverResumes(sessionId);
       return true;
     }
-    const paused = this.orchestrator.transitionSessionToPausedIfTakeoverOpen(sessionId);
-    if (paused) {
+    const undispatchedDecisions = this.orchestrator.peekUndispatchedDecisionResumes(sessionId);
+    if (undispatchedDecisions.length > 0) {
+      void this.dispatchPendingDecisionResumes(sessionId);
+      return true;
+    }
+    const pausedTakeover = this.orchestrator.transitionSessionToPausedIfTakeoverOpen(sessionId);
+    if (pausedTakeover) {
       this.broadcastUi({
         scope: "durable",
         event: {
@@ -4283,6 +4402,27 @@ export class HubServer {
         },
       });
       this.broadcastBrowserTakeoversUpdated("session_paused", undefined, {
+        sessionId,
+        status: "paused",
+      });
+      return true;
+    }
+    const pausedDecision = this.orchestrator.transitionSessionToPausedIfDecisionPending(sessionId);
+    if (pausedDecision) {
+      this.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "session_status",
+          sessionId,
+          payload: {
+            sessionId,
+            status: "paused",
+            reason: "decision_pending",
+          },
+          createdAt: Date.now(),
+        },
+      });
+      this.broadcastDecisionsUpdated("session_paused", undefined, {
         sessionId,
         status: "paused",
       });
@@ -5855,6 +5995,7 @@ export class HubServer {
         description:
           "Search historical session_fts (Chinese/English/code) scoped to `bot` (default), `workstream`, or `all`, plus the Bot's enabled L3 skill index.",
         level: "L0",
+        group: "core",
         inputSchema: {
           type: "object",
           properties: {
@@ -5990,6 +6131,7 @@ export class HubServer {
         description:
           "Load full SKILL.md body (+ scripts[] and references[]) or a specific on-demand reference file (`reference`) for a skill.",
         level: "L0",
+        group: "core",
         inputSchema: {
           type: "object",
           properties: {
@@ -6034,6 +6176,7 @@ export class HubServer {
         description:
           "Delegate a task non-blocking to another Bot (on any connected Node) by creating or reusing a child session linked to the caller session. Inherits workstreamId, optionally provisions/reuses project worktrees, enforces monotonic permission narrowing, and wakes the parent when done.",
         level: "L1",
+        group: "delegation",
         inputSchema: {
           type: "object",
           properties: {
@@ -6135,6 +6278,7 @@ export class HubServer {
         description:
           "Fan out multiple delegated Bot tasks in parallel as a coordinated batch. Controls parent wakeup with `wakePolicy` (`wait_all_or_error` default, `wait_all`, or `immediate`) and enforces monotonic permission narrowing.",
         level: "L1",
+        group: "delegation",
         inputSchema: {
           type: "object",
           properties: {
@@ -6326,6 +6470,7 @@ export class HubServer {
         description:
           "Send a follow-up message to an existing session in the same session tree or workstream (steers live if running, otherwise submits a follow-up turn).",
         level: "L1",
+        group: "delegation",
         inputSchema: {
           type: "object",
           properties: {
@@ -6428,6 +6573,7 @@ export class HubServer {
         description:
           "Read-only status, token usage, and latest summary for a specific sessionId or all sessions in the current root tree (survives Auto-Rollover) and active workstream.",
         level: "L0",
+        group: "core",
         inputSchema: {
           type: "object",
           properties: {
@@ -6523,6 +6669,7 @@ export class HubServer {
         description:
           "Read-only list of all configured Bots (id, name, slug, description, defaultProjectId, defaultNodeId, nodeStatus, defaultProvider, defaultModel, defaultEffort, permissionPolicy, acpPermissionPolicy, homeDir, enabledSkills, skillPacks).",
         level: "L0",
+        group: "core",
         inputSchema: {
           type: "object",
           properties: {},
@@ -6576,6 +6723,7 @@ export class HubServer {
             homeDir: b.homeDir,
             enabledSkills: b.enabledSkills,
             skillPacks: b.skillPacks,
+            toolGroups: b.toolGroups ?? null,
           };
         });
         return { bots };
@@ -6589,6 +6737,7 @@ export class HubServer {
         description:
           "Read-only inspection of a Workstream (defaults to the caller session's workstreamId): returns briefMd, docs index, linked sessions, and cross-node worktrees.",
         level: "L0",
+        group: "workstream",
         inputSchema: {
           type: "object",
           properties: {
@@ -6642,6 +6791,7 @@ export class HubServer {
         description:
           "Read a specific on-demand Markdown document (`slug`) from a Workstream (defaults to caller session's workstreamId).",
         level: "L0",
+        group: "workstream",
         inputSchema: {
           type: "object",
           properties: {
@@ -6687,6 +6837,7 @@ export class HubServer {
         description:
           "Two-hop cold retrieval step 1: search active and archived Workstreams by title, briefMd, and closureSummary.",
         level: "L0",
+        group: "workstream",
         inputSchema: {
           type: "object",
           properties: {
@@ -6725,6 +6876,7 @@ export class HubServer {
         description:
           "Create an active Workstream container (zero secrets). Defaults `coordinatorBotId` to caller's Bot and optionally binds the current session (and its delegation subtree) to the new Workstream.",
         level: "L1",
+        group: "workstream",
         inputSchema: {
           type: "object",
           properties: {
@@ -6796,6 +6948,7 @@ export class HubServer {
         description:
           "Bind a session (defaults to caller's session) and optionally its delegation/rollover subtree to an active Workstream. Enforces workstream authorization, subtree isolation, and L0/non-owner protection.",
         level: "L1",
+        group: "workstream",
         inputSchema: {
           type: "object",
           properties: {
@@ -6907,6 +7060,7 @@ export class HubServer {
         description:
           "Update an active Workstream's shared `briefMd` (<= 8 KiB, zero secrets) or `phase`. Enforces strict single-writer rule when `coordinatorBotId` is configured.",
         level: "L1",
+        group: "workstream",
         inputSchema: {
           type: "object",
           properties: {
@@ -6959,6 +7113,7 @@ export class HubServer {
         description:
           "Create or update an on-demand Workstream Markdown document (`slug`, `title`, `contentMd` <= 64 KiB, zero secrets). Any L1+ Bot bound to the active Workstream can author its own docs; existing docs owned by another Bot or Human Owner cannot be overwritten except by their author or the coordinator Bot.",
         level: "L1",
+        group: "workstream",
         inputSchema: {
           type: "object",
           properties: {
@@ -7009,6 +7164,7 @@ export class HubServer {
         description:
           "Archive an active Workstream with an optional `closureSummary` (<= 8 KiB, zero secrets). Rejects if other sessions in the Workstream are still running unless `forceRunning: true` is passed (which requires L2 Owner approval).",
         level: "L1",
+        group: "workstream",
         inputSchema: {
           type: "object",
           properties: {
@@ -7156,6 +7312,7 @@ export class HubServer {
         name: "nous_worktree_list",
         description: "List managed Git worktrees for a repository on a Node (defaults to the caller session's Node).",
         level: "L0",
+        group: "git",
         inputSchema: {
           type: "object",
           properties: {
@@ -7194,6 +7351,7 @@ export class HubServer {
         description:
           "Create an isolated Git worktree (with optional CoW/sparse paths) on a Node (defaults to the caller session's Node) and record it in Hub's SQLite worktrees ledger.",
         level: "L1",
+        group: "git",
         inputSchema: {
           type: "object",
           properties: {
@@ -7288,6 +7446,7 @@ export class HubServer {
         description:
           "Remove a managed Git worktree on a Node (defaults to the caller session's Node) and mark it cleaned in Hub's SQLite worktrees ledger. Setting `force: true` escalates to L2 owner approval.",
         level: "L1",
+        group: "git",
         inputSchema: {
           type: "object",
           properties: {
@@ -7361,6 +7520,7 @@ export class HubServer {
         name: "nous_knowledge_propose_draft",
         description: "Propose a skill_draft, invariant, or bot_blueprint draft for owner review and Git commit.",
         level: "L1",
+        group: "core",
         inputSchema: {
           type: "object",
           properties: {
@@ -7392,6 +7552,7 @@ export class HubServer {
         description:
           "Send an outbound message to a registered IM channel using Hub-isolated credentials. Always requires Owner L2 approval.",
         level: "L2",
+        group: "channel",
         inputSchema: {
           type: "object",
           properties: {
@@ -7446,6 +7607,7 @@ export class HubServer {
         description:
           "Open a URL in a session-scoped browser tab lease on a Node (defaults to caller session's Node), reusing an identical (nodeId, profileId, allowedDomains, ephemeral) lease when present, and return an interactive accessibility snapshot (`snapshot -i`).",
         level: "L1",
+        group: "browser",
         inputSchema: {
           type: "object",
           properties: {
@@ -7612,6 +7774,7 @@ export class HubServer {
         description:
           "Execute a structured browser action on a session-owned browser lease (defaults to the caller session's most recently used active lease). Local file upload (`action: 'upload'`) escalates to Owner L2 approval.",
         level: "L1",
+        group: "browser",
         inputSchema: {
           type: "object",
           properties: {
@@ -7765,6 +7928,7 @@ export class HubServer {
         description:
           "Inspect an owned browser lease: 'snapshot', 'screenshot' (stored in ArtifactStore returning compact ArtifactRef, never raw base64), 'errors', 'console', 'network' (redacted summaries), or 'url'.",
         level: "L1",
+        group: "browser",
         inputSchema: {
           type: "object",
           properties: {
@@ -7869,6 +8033,7 @@ export class HubServer {
         description:
           "Probe whether a persistent browser profile's SSO session is healthy or expired on a Node (defaults to caller session's Node).",
         level: "L1",
+        group: "browser",
         inputSchema: {
           type: "object",
           properties: {
@@ -7919,6 +8084,7 @@ export class HubServer {
         description:
           "Release one session-owned browser tab lease (by leaseId or most recent active lease) or all leases owned by the current session (`closeAll: true`).",
         level: "L1",
+        group: "browser",
         inputSchema: {
           type: "object",
           properties: {
@@ -7982,6 +8148,7 @@ export class HubServer {
         description:
           "Request durable async human takeover of a browser profile/tab (e.g. for SSO login, QR scan, 2FA, or CAPTCHA). Returns immediately with an async_handoff receipt; stop browser calls and end your turn so Hub pauses the session and resumes automatically once the human hands back control.",
         level: "L1",
+        group: "browser",
         inputSchema: {
           type: "object",
           properties: {
@@ -8235,6 +8402,7 @@ export class HubServer {
         description:
           "Inspect Native Desktop CUA capabilities, OS helper availability, session lock state, and Accessibility/Screen Recording permissions on a Node (defaults to caller session's Node).",
         level: "L1",
+        group: "computer",
         inputSchema: {
           type: "object",
           properties: {
@@ -8266,6 +8434,7 @@ export class HubServer {
         description:
           "List running desktop applications with OS-verified identities (bundleId / canonical executablePath / PID) on a Node.",
         level: "L1",
+        group: "computer",
         inputSchema: {
           type: "object",
           properties: {
@@ -8297,6 +8466,7 @@ export class HubServer {
         description:
           "List open desktop windows with OS-verified app identities, logical bounds, DPI scale, and focus/elevation state.",
         level: "L1",
+        group: "computer",
         inputSchema: {
           type: "object",
           properties: {
@@ -8338,6 +8508,7 @@ export class HubServer {
         description:
           "Read a password-redacted Accessibility tree snapshot (with @uN element refs and optional delta treeDiff) for a desktop window. Allowlisted apps run at L1; unlisted apps escalate to per-app L2 approval or are denied.",
         level: "L1",
+        group: "computer",
         inputSchema: {
           type: "object",
           properties: {
@@ -8388,6 +8559,7 @@ export class HubServer {
         description:
           "Capture a password-masked screenshot of a desktop window. Stores image bytes in Hub ArtifactStore with a 15-minute TTL and returns compact metadata + ArtifactRef (never raw base64).",
         level: "L1",
+        group: "computer",
         inputSchema: {
           type: "object",
           properties: {
@@ -8438,6 +8610,7 @@ export class HubServer {
         description:
           "Click (left, double, or right) a desktop UI element by @uN target ref or screenshot/window coordinates.",
         level: "L1",
+        group: "computer",
         inputSchema: {
           type: "object",
           properties: {
@@ -8526,6 +8699,7 @@ export class HubServer {
         description:
           "Type or set text in a non-password desktop UI control (`type_text` or `set_value`). Password fields are blocked (`PASSWORD_FIELD_BLOCKED`) and raw text is never written to approval summaries or SQLite logs.",
         level: "L1",
+        group: "computer",
         inputSchema: {
           type: "object",
           properties: {
@@ -8630,6 +8804,7 @@ export class HubServer {
         name: "nous_computer_press_key",
         description: "Send a keyboard key or shortcut chord (e.g. ['Enter'] or ['Meta', 's']) to a desktop window.",
         level: "L1",
+        group: "computer",
         inputSchema: {
           type: "object",
           properties: {
@@ -8705,6 +8880,7 @@ export class HubServer {
         name: "nous_computer_scroll",
         description: "Scroll a desktop window or target element in a given direction.",
         level: "L1",
+        group: "computer",
         inputSchema: {
           type: "object",
           properties: {
@@ -8776,6 +8952,7 @@ export class HubServer {
         name: "nous_computer_focus",
         description: "Focus / bring a desktop window to the foreground.",
         level: "L1",
+        group: "computer",
         inputSchema: {
           type: "object",
           properties: {
@@ -8816,6 +8993,7 @@ export class HubServer {
         name: "nous_computer_move_resize",
         description: "Move and/or resize a desktop window to the specified logical bounds.",
         level: "L1",
+        group: "computer",
         inputSchema: {
           type: "object",
           properties: {
@@ -8880,6 +9058,7 @@ export class HubServer {
         description:
           "Launch a desktop application by appId (app name, macOS Bundle ID, Linux .desktop ID, or executable path). Allowlisted apps with allowWrite=true run at L1; unlisted or read-only allowlisted apps escalate to per-app L2 approval or are denied; hard-denylisted apps are unconditionally blocked.",
         level: "L1",
+        group: "computer",
         inputSchema: {
           type: "object",
           properties: {
@@ -8926,6 +9105,329 @@ export class HubServer {
             targetKind: "app",
             detail: "launch_app",
           }),
+      },
+    );
+
+    // ---------- Scheduling Tools (One-Shot Delayed Wakeups) ----------
+
+    this.tools.registerTool(
+      {
+        name: "nous_schedule_wakeup",
+        description:
+          "Schedule a one-shot delayed self-wakeup turn for the current session (or another active session in the same bot/tree) after an external async operation (CI, deploy, delayed check) without burning turns polling. Provide exactly one of delaySeconds (10..604800) or runAt (ISO-8601).",
+        level: "L1",
+        group: "scheduling",
+        inputSchema: {
+          type: "object",
+          properties: {
+            delaySeconds: {
+              type: "number",
+              minimum: 10,
+              maximum: 604800,
+              description: "Delay in seconds (10 to 604800 / 7 days). Mutually exclusive with runAt.",
+            },
+            runAt: {
+              type: "string",
+              description: "Future ISO-8601 timestamp (e.g. '2026-12-26T18:00:00Z'). Mutually exclusive with delaySeconds.",
+            },
+            prompt: {
+              type: "string",
+              description: "Wakeup prompt injected when the timer fires.",
+            },
+            title: {
+              type: "string",
+              description: "Optional concise label for this wakeup.",
+            },
+            targetSessionId: {
+              type: "string",
+              description: "Optional target session ID (defaults to current session).",
+            },
+            autoDelete: {
+              type: "boolean",
+              description: "Optional: remove row automatically after firing (default false, keeps audit history).",
+            },
+          },
+          required: ["prompt"],
+        },
+      },
+      async (args, ctx) => {
+        const parsed = ScheduleWakeupInputSchema.safeParse(args);
+        if (!parsed.success) {
+          throw new Error(
+            `INVALID_ARGUMENT: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}`,
+          );
+        }
+        const input = parsed.data;
+        const now = Date.now();
+        let runAtMs: number;
+        if (input.delaySeconds !== undefined) {
+          runAtMs = now + Math.round(input.delaySeconds * 1000);
+        } else {
+          const parsedMs = Date.parse(input.runAt!);
+          if (!Number.isFinite(parsedMs)) {
+            throw new Error(`INVALID_RUN_AT: Unable to parse ISO-8601 timestamp "${input.runAt}"`);
+          }
+          if (parsedMs <= now) {
+            throw new Error(`INVALID_RUN_AT: runAt must be in the future (got "${input.runAt}")`);
+          }
+          runAtMs = Math.trunc(parsedMs);
+        }
+
+        const callerSess = this.orchestrator.getSession(ctx.sessionId);
+        if (!callerSess) {
+          throw new Error(`SESSION_NOT_FOUND: Unknown caller session "${ctx.sessionId}"`);
+        }
+
+        const targetSessionId = input.targetSessionId?.trim() || ctx.sessionId;
+        const targetSess = this.orchestrator.getSession(targetSessionId);
+        if (!targetSess) {
+          throw new Error(`SESSION_NOT_FOUND: Unknown target session "${targetSessionId}"`);
+        }
+        if (targetSess.status === "closed" || targetSess.rolledOverTo !== null) {
+          throw new Error(`SESSION_CLOSED: Target session "${targetSessionId}" is closed or rolled over`);
+        }
+        if (
+          targetSess.id !== callerSess.id &&
+          targetSess.botId !== callerSess.botId &&
+          targetSess.rootSessionId !== callerSess.rootSessionId
+        ) {
+          throw new Error(
+            `FORBIDDEN_TARGET_SESSION: Cannot schedule wakeup for unrelated session "${targetSessionId}"`,
+          );
+        }
+        if (this.orchestrator.isReadOnlyOrNonOwnerSession(targetSess.id)) {
+          throw new Error(
+            `FORBIDDEN_BY_L0_POLICY: Cannot schedule wakeup into L0 read-only session "${targetSessionId}"`,
+          );
+        }
+
+        const targetBot = this.orchestrator.getBot(targetSess.botId);
+        const cwd =
+          this.sessionLastCwd.get(targetSess.id) ??
+          targetSess.worktreePath ??
+          targetBot?.homeDir;
+        const derivedTitle =
+          input.title?.trim() ||
+          input.prompt.trim().replace(/\s+/g, " ").slice(0, 64) ||
+          "Scheduled wakeup";
+
+        try {
+          const job = this.orchestrator.createCronJob({
+            name: derivedTitle,
+            scheduleMode: "once",
+            cronExpr: "",
+            runAt: runAtMs,
+            autoDelete: input.autoDelete ?? false,
+            kind: "turn",
+            botId: targetSess.botId,
+            sessionId: targetSess.id,
+            ...(cwd ? { cwd } : {}),
+            prompt: input.prompt,
+          });
+
+          return {
+            ok: true,
+            wakeupId: job.id,
+            runAt: new Date(job.runAt!).toISOString(),
+            runAtMs: job.runAt,
+            targetSessionId: job.sessionId ?? targetSess.id,
+            mode: "once" as const,
+          };
+        } catch (err) {
+          if (err instanceof GuardrailError) {
+            throw new Error(`${err.code}: ${err.message}`);
+          }
+          throw err;
+        }
+      },
+    );
+
+    this.tools.registerTool(
+      {
+        name: "nous_schedule_list",
+        description:
+          "List one-shot delayed wakeups scheduled for the current session (default) or bot. Defaults to active pending wakeups only.",
+        level: "L0",
+        group: "scheduling",
+        inputSchema: {
+          type: "object",
+          properties: {
+            scope: {
+              type: "string",
+              enum: ["session", "bot"],
+              description: "Scope of wakeups to list ('session' default, or 'bot').",
+            },
+            includeCompleted: {
+              type: "boolean",
+              description: "Include already fired or cancelled one-shot wakeups (default false).",
+            },
+          },
+        },
+      },
+      async (args, ctx) => {
+        const scope = args.scope === "bot" ? "bot" : "session";
+        const includeCompleted = args.includeCompleted === true;
+        const jobs = this.orchestrator.listCronJobs({
+          scheduleMode: "once",
+          ...(scope === "bot" ? { botId: ctx.botId } : { sessionId: ctx.sessionId }),
+          activeOnly: !includeCompleted,
+        });
+        return {
+          ok: true,
+          scope,
+          wakeups: jobs.map((j) => ({
+            wakeupId: j.id,
+            title: j.name,
+            prompt: j.prompt ?? "",
+            runAt: j.runAt ? new Date(j.runAt).toISOString() : null,
+            runAtMs: j.runAt ?? null,
+            targetSessionId: j.sessionId ?? null,
+            botId: j.botId ?? null,
+            enabled: j.enabled,
+            firedAt: j.firedAt ? new Date(j.firedAt).toISOString() : null,
+            firedAtMs: j.firedAt ?? null,
+            mode: j.scheduleMode,
+            createdAt: j.createdAt,
+          })),
+        };
+      },
+    );
+
+    this.tools.registerTool(
+      {
+        name: "nous_schedule_cancel",
+        description:
+          "Cancel a pending one-shot delayed wakeup by wakeupId (scoped to the caller's session or bot).",
+        level: "L1",
+        group: "scheduling",
+        inputSchema: {
+          type: "object",
+          properties: {
+            wakeupId: {
+              type: "string",
+              description: "The wakeupId returned by nous_schedule_wakeup.",
+            },
+          },
+          required: ["wakeupId"],
+        },
+      },
+      async (args, ctx) => {
+        const wakeupId = typeof args.wakeupId === "string" ? args.wakeupId.trim() : "";
+        if (!wakeupId) {
+          throw new Error("INVALID_ARGUMENT: wakeupId is required");
+        }
+        try {
+          const res = this.orchestrator.cancelOneShotWakeup(wakeupId, {
+            sessionId: ctx.sessionId,
+            botId: ctx.botId,
+          });
+          return {
+            ok: true,
+            wakeupId: res.job.id,
+            cancelled: res.cancelled,
+            ...(res.alreadyFired ? { alreadyFired: true } : {}),
+          };
+        } catch (err) {
+          if (err instanceof GuardrailError) {
+            throw new Error(`${err.code}: ${err.message}`);
+          }
+          throw err;
+        }
+      },
+    );
+
+    // ---------- Structured Decision Cards Tool ----------
+
+    this.tools.registerTool(
+      {
+        name: "nous_ask_decision",
+        description:
+          "Ask the human owner a structured single-select or multi-select question (2..8 options, with optional custom text fallback) via an interactive Decision Card in both chat and the Needs You inbox. Returns immediately with an async_handoff receipt; stop further tool calls and end your turn so Hub pauses the session and resumes automatically once answered.",
+        level: "L1",
+        group: "decisions",
+        inputSchema: {
+          type: "object",
+          properties: {
+            title: { type: "string", description: "Concise card heading (max 160 chars)." },
+            question: { type: "string", description: "Single focused question for the owner (max 300 chars)." },
+            contextMd: {
+              type: "string",
+              description: "Optional concise Markdown summary providing decision context.",
+            },
+            options: {
+              type: "array",
+              minItems: 2,
+              maxItems: 8,
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string", description: "Optional stable option identifier." },
+                  label: { type: "string", description: "Short option label shown on button/checkbox." },
+                  description: { type: "string", description: "Optional concise tradeoff or explanation." },
+                  recommended: { type: "boolean", description: "Highlight as the recommended option." },
+                },
+                required: ["label"],
+              },
+            },
+            multiSelect: {
+              type: "boolean",
+              description: "Allow selecting multiple options (default false).",
+            },
+            allowCustomText: {
+              type: "boolean",
+              description: "Allow the owner to provide a freeform custom text answer (default true).",
+            },
+          },
+          required: ["title", "question", "options"],
+        },
+      },
+      async (args, ctx) => {
+        const parsed = AskDecisionInputSchema.safeParse(args);
+        if (!parsed.success) {
+          throw new Error(
+            `INVALID_ARGUMENT: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}`,
+          );
+        }
+        const input = parsed.data;
+        const safeTitle = redactSecrets(input.title);
+        const safeQuestion = redactSecrets(input.question);
+        const safeContextMd = input.contextMd ? redactSecrets(input.contextMd) : undefined;
+        const safeOptions = input.options.map((opt) => ({
+          ...(opt.id ? { id: opt.id } : {}),
+          label: redactSecrets(opt.label),
+          ...(opt.description ? { description: redactSecrets(opt.description) } : {}),
+          ...(opt.recommended === true ? { recommended: true } : {}),
+        }));
+
+        let decision: DecisionRequestRecord;
+        try {
+          decision = this.orchestrator.createDecisionRequest({
+            sessionId: ctx.sessionId,
+            botId: ctx.botId,
+            title: safeTitle,
+            ...(safeContextMd ? { contextMd: safeContextMd } : {}),
+            question: safeQuestion,
+            options: safeOptions,
+            multiSelect: input.multiSelect,
+            allowCustomText: input.allowCustomText,
+          });
+        } catch (err) {
+          if (err instanceof GuardrailError) {
+            throw new Error(`${err.code}: ${err.message}`);
+          }
+          throw err;
+        }
+
+        this.broadcastDecisionsUpdated("created", decision);
+
+        return {
+          ok: true,
+          mode: "async_handoff" as const,
+          decisionId: decision.id,
+          status: decision.status,
+          instruction:
+            "Decision card sent to owner. Stop further tool calls and end your turn; Hub will automatically resume this session once the owner answers.",
+        };
       },
     );
   }
@@ -9330,8 +9832,23 @@ export class HubServer {
       return { compacted };
     }
     if (job.kind === "turn" && job.prompt) {
-      let sessionId = job.sessionId;
+      const isOnce = job.scheduleMode === "once";
+      let sessionId: string | undefined;
       let cwd = job.cwd;
+
+      if (job.sessionId) {
+        const existing = this.orchestrator.getSession(job.sessionId);
+        if (existing && existing.status !== "closed" && existing.rolledOverTo === null) {
+          sessionId = existing.id;
+          const bot = this.orchestrator.getBot(existing.botId);
+          cwd =
+            cwd ??
+            this.sessionLastCwd.get(existing.id) ??
+            existing.worktreePath ??
+            bot?.homeDir;
+        }
+      }
+
       if (!sessionId) {
         const bot =
           (job.botId ? this.orchestrator.getBot(job.botId) : null) ??
@@ -9339,22 +9856,31 @@ export class HubServer {
         if (!bot) return {};
         const created = this.orchestrator.createSession({
           botId: bot.id,
-          entityKey: `cron:${job.id}`,
-          title: `定时任务 · ${job.name}`,
+          entityKey: `${isOnce ? "wakeup" : "cron"}:${job.id}`,
+          title: isOnce ? `定时唤醒 · ${job.name}` : `定时任务 · ${job.name}`,
           source: "cron",
         });
         sessionId = created.id;
         cwd = cwd ?? bot.homeDir;
       }
+
+      const userPrompt = isOnce
+        ? `[SCHEDULED_WAKEUP id=${job.id} title=${JSON.stringify(job.name)} scheduledAt=${
+            job.runAt ? new Date(job.runAt).toISOString() : now.toISOString()
+          } firedAt=${now.toISOString()}]\n${job.prompt}`
+        : job.prompt;
+
       const receipt = await this.submitTurnWithBriefRefreshAsync({
         callerId: `cron:${job.id}`,
         cronJobId: job.id,
         requestId: opts?.manual
           ? `${job.id}_manual_${randomUUID().slice(0, 8)}`
-          : `${job.id}_${Math.floor(now.getTime() / 60_000)}`,
+          : isOnce
+            ? `${job.id}_once_${job.runAt ?? now.getTime()}`
+            : `${job.id}_${Math.floor(now.getTime() / 60_000)}`,
         sessionId,
-        cwd: cwd ?? process.cwd(),
-        userPrompt: job.prompt,
+        cwd: cwd ?? this.defaultCwd ?? process.cwd(),
+        userPrompt,
         useSandbox: this.defaultUseSandbox,
       });
       return { sessionId: receipt.sessionId, runId: receipt.runId };
@@ -11860,9 +12386,12 @@ export class HubServer {
       });
     };
 
-    // Unified "Needs You" Inbox (L2 approvals + knowledge drafts + browser takeovers + offline nodes + non-dismissed failed jobs)
+    // Unified "Needs You" Inbox (L2 approvals + pending decisions + knowledge drafts + browser takeovers + offline nodes + non-dismissed failed jobs)
     const buildInboxPayload = () => {
       const pendingApprovals = this.orchestrator.listPendingApprovals(100);
+      const pendingDecisions = this.orchestrator
+        .listPendingDecisions({ limit: 100 })
+        .map((d) => this.enrichDecisionRequest(d));
       const pendingDrafts = this.orchestrator
         .listSkillDrafts("proposed")
         .map((d) => this.enrichDraftWithSourceBot(d));
@@ -11874,12 +12403,14 @@ export class HubServer {
       return {
         generatedAt: Date.now(),
         pendingApprovals,
+        pendingDecisions,
         pendingDrafts,
         pendingTakeovers,
         offlineNodes,
         failedJobs,
         totalCount:
           pendingApprovals.length +
+          pendingDecisions.length +
           pendingDrafts.length +
           pendingTakeovers.length +
           offlineNodes.length +
@@ -11921,6 +12452,110 @@ export class HubServer {
 
     app.get("/api/v1/inbox", (c) => c.json(buildInboxPayload()));
     app.get("/api/v1/needs-you", (c) => c.json(buildInboxPayload()));
+
+    // Structured Decision Cards API (`nous_ask_decision`)
+    app.get("/api/v1/decisions", (c) => {
+      try {
+        const rawStatus = c.req.query("status")?.trim();
+        const status = (rawStatus && rawStatus.length > 0 ? rawStatus : "all") as
+          | DecisionStatus
+          | "all";
+        const sessionId = c.req.query("sessionId")?.trim() || undefined;
+        const botId = c.req.query("botId")?.trim() || undefined;
+        const rawLimit = c.req.query("limit");
+        const limit = rawLimit !== undefined ? Number(rawLimit) : undefined;
+        const decisions = this.orchestrator
+          .listDecisionRequests({ status, sessionId, botId, limit })
+          .map((d) => this.enrichDecisionRequest(d));
+        return c.json({ decisions });
+      } catch (err) {
+        if (err instanceof Error && err.name === "ZodError") {
+          return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+        }
+        throw err;
+      }
+    });
+
+    app.get("/api/v1/decisions/:id", (c) => {
+      const dec = this.orchestrator.getDecisionRequest(c.req.param("id"));
+      if (!dec) {
+        return c.json(
+          { error: "DECISION_NOT_FOUND", message: `Unknown decision request: ${c.req.param("id")}` },
+          404,
+        );
+      }
+      return c.json({ decision: this.enrichDecisionRequest(dec) });
+    });
+
+    app.post("/api/v1/decisions/:id/answer", async (c) => {
+      try {
+        const decisionId = c.req.param("id");
+        const raw = (await c.req.json().catch(() => ({}))) as unknown;
+        const parsed = DecisionAnswerInputSchema.parse(raw ?? {});
+        const resolved = this.orchestrator.answerDecisionRequest(decisionId, {
+          selectedOptionIds: parsed.selectedOptionIds,
+          customText: parsed.customText,
+          answeredBy: parsed.answeredBy ?? "owner",
+        });
+        this.broadcastDecisionsUpdated("answered", resolved.decision);
+        let resumed = false;
+        if (resolved.shouldResume) {
+          resumed = await this.dispatchPendingDecisionResumes(resolved.decision.sessionId);
+        }
+        return c.json({
+          ok: true,
+          decision: this.enrichDecisionRequest(resolved.decision),
+          resumed,
+          ...(resolved.supersededReason ? { supersededReason: resolved.supersededReason } : {}),
+        });
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          const status =
+            err.code === "DECISION_NOT_FOUND"
+              ? 404
+              : err.code === "DECISION_ALREADY_RESOLVED"
+                ? 409
+                : 400;
+          return c.json({ error: err.code, message: err.message }, status);
+        }
+        if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+          return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+        }
+        throw err;
+      }
+    });
+
+    app.post("/api/v1/decisions/:id/dismiss", async (c) => {
+      try {
+        const decisionId = c.req.param("id");
+        const raw = (await c.req.json().catch(() => ({}))) as unknown;
+        const parsed = DecisionDismissInputSchema.parse(raw ?? {});
+        const dismissed = this.orchestrator.dismissDecisionRequest(decisionId, {
+          dismissedBy: parsed.dismissedBy ?? "owner",
+          reason: parsed.reason,
+        });
+        this.broadcastDecisionsUpdated("dismissed", dismissed);
+        return c.json({
+          ok: true,
+          decision: this.enrichDecisionRequest(dismissed),
+          resumed: false,
+        });
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          const status =
+            err.code === "DECISION_NOT_FOUND"
+              ? 404
+              : err.code === "DECISION_ALREADY_RESOLVED"
+                ? 409
+                : 400;
+          return c.json({ error: err.code, message: err.message }, status);
+        }
+        if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+          return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+        }
+        throw err;
+      }
+    });
 
     app.post("/api/v1/jobs/dismiss-failed", async (c) => {
       try {
@@ -12179,13 +12814,66 @@ export class HubServer {
       return c.json(res);
     });
 
-    // Hub Cron API
-    app.get("/api/v1/cron", (c) => c.json({ jobs: this.orchestrator.listCronJobs() }));
+    // Hub Cron & One-Shot Wakeup API
+    app.get("/api/v1/cron", (c) => {
+      const modeParam = c.req.query("mode")?.trim() || c.req.query("scheduleMode")?.trim();
+      const scheduleMode: CronScheduleMode | undefined =
+        modeParam === "once" || modeParam === "recurring" ? modeParam : undefined;
+      const sessionId = c.req.query("sessionId")?.trim() || undefined;
+      const botId = c.req.query("botId")?.trim() || undefined;
+      const activeOnlyParam = c.req.query("activeOnly");
+      const activeOnly = activeOnlyParam === "true" || activeOnlyParam === "1";
+      const hasFilter = Boolean(scheduleMode || sessionId || botId || activeOnly);
+      return c.json({
+        jobs: this.orchestrator.listCronJobs(
+          hasFilter ? { scheduleMode, sessionId, botId, activeOnly } : undefined,
+        ),
+      });
+    });
 
     app.post("/api/v1/cron", async (c) => {
       try {
-        const body = (await c.req.json()) as Parameters<CoreOrchestrator["createCronJob"]>[0];
-        const job = this.orchestrator.createCronJob(body);
+        const raw = (await c.req.json()) as Record<string, unknown>;
+        const scheduleMode = (raw.scheduleMode ?? raw.mode ?? "recurring") as CronScheduleMode;
+        let resolvedRunAt: number | undefined;
+        if (typeof raw.runAt === "number" && Number.isFinite(raw.runAt)) {
+          resolvedRunAt = Math.trunc(raw.runAt);
+        } else if (typeof raw.runAt === "string" && raw.runAt.trim()) {
+          const parsedMs = Date.parse(raw.runAt.trim());
+          if (!Number.isFinite(parsedMs)) {
+            return c.json(
+              { error: "INVALID_RUN_AT", message: `Invalid ISO-8601 runAt timestamp: "${raw.runAt}"` },
+              400,
+            );
+          }
+          resolvedRunAt = parsedMs;
+        } else if (typeof raw.delaySeconds === "number" && Number.isFinite(raw.delaySeconds)) {
+          if (raw.delaySeconds < 1 || raw.delaySeconds > 604_800) {
+            return c.json(
+              { error: "INVALID_DELAY_SECONDS", message: "delaySeconds must be between 1 and 604800" },
+              400,
+            );
+          }
+          resolvedRunAt = Date.now() + Math.round(raw.delaySeconds * 1000);
+        }
+        const job = this.orchestrator.createCronJob({
+          ...(typeof raw.id === "string" ? { id: raw.id } : {}),
+          name: String(raw.name ?? (scheduleMode === "once" ? "Scheduled wakeup" : "")),
+          scheduleMode,
+          cronExpr: typeof raw.cronExpr === "string" ? raw.cronExpr : "",
+          ...(typeof raw.timezone === "string" ? { timezone: raw.timezone } : {}),
+          ...(resolvedRunAt !== undefined ? { runAt: resolvedRunAt } : {}),
+          ...(typeof raw.autoDelete === "boolean" ? { autoDelete: raw.autoDelete } : {}),
+          kind:
+            raw.kind === "turn" || raw.kind === "compaction" || raw.kind === "webhook_ping"
+              ? raw.kind
+              : "turn",
+          ...(typeof raw.botId === "string" ? { botId: raw.botId } : {}),
+          ...(typeof raw.sessionId === "string" ? { sessionId: raw.sessionId } : {}),
+          ...(typeof raw.cwd === "string" ? { cwd: raw.cwd } : {}),
+          ...(typeof raw.prompt === "string" ? { prompt: raw.prompt } : {}),
+          ...(typeof raw.enabled === "boolean" ? { enabled: raw.enabled } : {}),
+        });
         return c.json({ job }, 201);
       } catch (err) {
         if (err instanceof GuardrailError) {

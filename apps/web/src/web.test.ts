@@ -34,6 +34,7 @@ import {
   WORKSTREAM_CLOSURE_MAX_BYTES,
   WORKSTREAM_DOC_MAX_BYTES,
   WORKSTREAM_DOC_SLUG_RE,
+  type DurableEventRecord,
   type SessionSummary,
   type UploadedArtifactRef,
   type WorkstreamWorktreeHealth,
@@ -3220,6 +3221,145 @@ describe("@nous/web cockpit utilities", () => {
     expect(panelSrc).toContain("当前 Hub 暂无在线的 macOS 节点");
     // Recheck button must remain visible even when node is null
     expect(panelSrc).not.toMatch(/\{node\s*&&\s*\(\s*<button[^>]*onClick=\{[^}]*handleRecheckPermissions/);
+  });
+
+  it("v0.8.0 Wave 1: chat-stream builds TurnDecisionItem from decision_requested/answered/dismissed and settles pending decisions on cancel", () => {
+    const events: DurableEventRecord[] = [
+      {
+        seq: 1,
+        eventId: "e_u1",
+        sessionId: "sess_dec",
+        turnIndex: 1,
+        generation: 1,
+        kind: "user_msg",
+        payload: { text: "Deploy release", permissionLevel: "L1" },
+        createdAt: 1000,
+      },
+      {
+        seq: 2,
+        eventId: "e_d1",
+        sessionId: "sess_dec",
+        turnIndex: 1,
+        generation: 1,
+        kind: "decision_requested",
+        payload: {
+          decisionId: "dec_001",
+          title: "Rollout Strategy",
+          contextMd: "Staging green",
+          question: "Canary or full?",
+          options: [
+            { id: "canary", label: "Canary 10%", recommended: true },
+            { id: "full", label: "Full 100%" },
+          ],
+          multiSelect: false,
+          allowCustomText: true,
+        },
+        createdAt: 2000,
+      },
+      {
+        seq: 3,
+        eventId: "e_da1",
+        sessionId: "sess_dec",
+        turnIndex: 1,
+        generation: 1,
+        kind: "decision_answered",
+        payload: {
+          decisionId: "dec_001",
+          status: "answered",
+          selectedOptionIds: ["canary"],
+          selectedLabels: ["Canary 10%"],
+          customText: "Watch metrics",
+          answeredBy: "owner",
+          answeredAt: 4000,
+        },
+        createdAt: 4000,
+      },
+      {
+        seq: 4,
+        eventId: "e_u2",
+        sessionId: "sess_dec",
+        turnIndex: 2,
+        generation: 1,
+        kind: "user_msg",
+        payload: { text: "Next step", permissionLevel: "L1" },
+        createdAt: 5000,
+      },
+      {
+        seq: 5,
+        eventId: "e_d2",
+        sessionId: "sess_dec",
+        turnIndex: 2,
+        generation: 1,
+        kind: "decision_requested",
+        payload: {
+          decisionId: "dec_002",
+          title: "Cleanup",
+          question: "Delete old branch?",
+          options: [
+            { id: "yes", label: "Yes" },
+            { id: "no", label: "No" },
+          ],
+          multiSelect: false,
+          allowCustomText: false,
+        },
+        createdAt: 6000,
+      },
+      {
+        seq: 6,
+        eventId: "e_cancel",
+        sessionId: "sess_dec",
+        turnIndex: 2,
+        generation: 2,
+        kind: "cancelled",
+        payload: { reason: "user_cancelled" },
+        createdAt: 7000,
+      },
+    ];
+
+    const timeline = buildConversationTimeline(events, []);
+    expect(timeline).toHaveLength(2);
+    expect(timeline[0]!.decisions).toHaveLength(1);
+    expect(timeline[0]!.decisions[0]).toMatchObject({
+      decisionId: "dec_001",
+      title: "Rollout Strategy",
+      status: "answered",
+      selectedOptionIds: ["canary"],
+      selectedLabels: ["Canary 10%"],
+      customText: "Watch metrics",
+      answeredBy: "owner",
+      answeredAt: 4000,
+    });
+    expect(timeline[1]!.decisions).toHaveLength(1);
+    expect(timeline[1]!.decisions[0]?.decisionId).toBe("dec_002");
+    expect(timeline[1]!.decisions[0]?.status).toBe("superseded");
+
+    // Verify classifyDurableWsEvent routes all decision events to inbox + sessions
+    for (const kind of [
+      "decision_requested",
+      "decision_answered",
+      "decision_dismissed",
+      "decisions_updated",
+    ]) {
+      const cls = classifyDurableWsEvent({ kind, sessionId: "sess_dec" });
+      expect(cls.scopes).toContain("inbox");
+      expect(cls.scopes).toContain("sessions");
+      expect(cls.incrementEventTick).toBe(true);
+    }
+
+    // Verify DecisionCard, NeedsYouView, ConversationStage, and BotHubView wire Wave 1 features cleanly
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const decisionCardSrc = readFileSync(join(srcRoot, "components", "DecisionCard.tsx"), "utf8");
+    expect(decisionCardSrc).toContain("data-testid=\"decision-card\"");
+    expect(decisionCardSrc).toContain("decision-option-btn");
+    expect(decisionCardSrc).toContain("decision-custom-input");
+
+    const needsYouSrc = readFileSync(join(srcRoot, "views", "NeedsYouView.tsx"), "utf8");
+    expect(needsYouSrc).toContain("needs-you-decisions-section");
+    expect(needsYouSrc).toContain("pendingDecisions");
+
+    const botHubSrc = readFileSync(join(srcRoot, "views", "BotHubView.tsx"), "utf8");
+    expect(botHubSrc).toContain("bot-tool-groups-section");
+    expect(botHubSrc).toContain("MCP_TOOL_GROUP_PRESETS");
   });
 });
 

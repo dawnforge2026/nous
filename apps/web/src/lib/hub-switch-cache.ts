@@ -158,6 +158,7 @@ export function resolveSafeHubRoute<TRoute extends SwitchableRoute>(
 
   const pendingActionCount =
     (data.inbox?.pendingApprovals.length ?? 0) +
+    (data.inbox?.pendingDecisions?.length ?? 0) +
     (data.inbox?.pendingTakeovers?.length ?? 0) +
     (data.inbox?.pendingDrafts.length ?? 0);
   if (pendingActionCount > 0) {

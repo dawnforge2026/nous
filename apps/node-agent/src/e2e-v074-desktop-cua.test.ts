@@ -664,7 +664,8 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
     expect(winsRest.status).toBe(403);
     expect(await winsRest.json()).toMatchObject({ error: "DESKTOP_CUA_DISABLED" });
 
-    // MCP nous_computer_apps rejected with DESKTOP_CUA_DISABLED
+    // MCP: when no node in cluster has desktopCua available, v0.8.0 toolGroups pruning hides all 12
+    // nous_computer_* tools and blocks calls with TOOL_NOT_ENABLED_FOR_SESSION before touching the node.
     const bot = hub.orchestrator.createBot({
       name: "cua-disabled-bot",
       defaultNodeId: "node-cua-disabled",
@@ -674,15 +675,47 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
       permissionPolicy: "L1",
     });
     const sess = hub.orchestrator.createSession({ botId: bot.id });
+    expect(sess.effectiveToolGroups).not.toContain("computer");
 
-    const mcpCaps = await callMcpTool(hub, baseUrl, sess.id, "nous_computer_capabilities", {});
+    const prunedCaps = await callMcpTool(hub, baseUrl, sess.id, "nous_computer_capabilities", {});
+    expect(prunedCaps.isError).toBe(true);
+    expect(prunedCaps.text).toContain("TOOL_NOT_ENABLED_FOR_SESSION");
+
+    // When a session DOES have the `computer` group enabled (e.g., legacy session or multi-node cluster
+    // with another CUA-enabled node), targeting `node-cua-disabled` still enforces DESKTOP_CUA_DISABLED!
+    const peerCuaNodeKey = "pk-peer-cua";
+    hub.orchestrator.upsertNode({
+      id: "node-cua-peer-enabled",
+      name: "Peer CUA Node",
+      platform: "darwin",
+      arch: "arm64",
+      publicKey: peerCuaNodeKey,
+      status: "online",
+      capabilities: {
+        acpProviders: [],
+        herdrCore: false,
+        agentBrowser: false,
+        osSandbox: "none",
+        cow: "none",
+        desktopCua: { available: true, provider: "macos-ax", backgroundInput: true },
+      },
+      allowedRoots: [workRoot],
+    });
+    const sessWithComputer = hub.orchestrator.createSession({ botId: bot.id });
+    expect(sessWithComputer.effectiveToolGroups).toContain("computer");
+
+    const mcpCaps = await callMcpTool(hub, baseUrl, sessWithComputer.id, "nous_computer_capabilities", {
+      nodeId: "node-cua-disabled",
+    });
     expect(mcpCaps.isError).toBe(false);
     expect(mcpCaps.data).toMatchObject({
       available: false,
       unavailableReason: "DESKTOP_CUA_DISABLED",
     });
 
-    const mcpApps = await callMcpTool(hub, baseUrl, sess.id, "nous_computer_apps", {});
+    const mcpApps = await callMcpTool(hub, baseUrl, sessWithComputer.id, "nous_computer_apps", {
+      nodeId: "node-cua-disabled",
+    });
     expect(mcpApps.isError).toBe(true);
     expect(mcpApps.text).toContain("DESKTOP_CUA_DISABLED");
 

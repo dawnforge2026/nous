@@ -6,6 +6,7 @@ import {
   formatByteSize,
   formatNodeDisplay,
   hubFetch,
+  MCP_TOOL_GROUP_PRESETS,
   parseWorkstreamTags,
   utf8ByteLength,
   WORKSTREAM_BRIEF_MAX_BYTES,
@@ -52,6 +53,9 @@ export function CreateBotDialog({
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState<"low" | "medium" | "high" | "xhigh">("medium");
   const [permissionPolicy, setPermissionPolicy] = useState<PermissionCapability>("L1");
+  const [toolGroupPreset, setToolGroupPreset] = useState<
+    "default" | keyof typeof MCP_TOOL_GROUP_PRESETS
+  >("default");
   const [homeDir, setHomeDir] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [catalog, setCatalog] = useState<ProviderCatalogEntry[]>([]);
@@ -85,6 +89,7 @@ export function CreateBotDialog({
       setModel("");
       setEffort("medium");
       setPermissionPolicy("L1");
+      setToolGroupPreset("default");
       setHomeDir("");
       return;
     }
@@ -158,6 +163,9 @@ export function CreateBotDialog({
           defaultModel: resolvedModel,
           defaultEffort: effort,
           permissionPolicy,
+          ...(toolGroupPreset !== "default"
+            ? { toolGroups: [...MCP_TOOL_GROUP_PRESETS[toolGroupPreset].groups] }
+            : {}),
           homeDir: resolvedHomeDir,
         }),
       });
@@ -283,6 +291,26 @@ export function CreateBotDialog({
               >
                 <option value="L1">L1 · 可读写（高危操作强制审批）</option>
                 <option value="L0">L0 · 只读（禁止写文件/执行命令）</option>
+              </select>
+            </div>
+
+            <div>
+              <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
+                MCP 工具分组预设 (toolGroups)
+              </label>
+              <select
+                className="ui-select"
+                value={toolGroupPreset}
+                onChange={(e) =>
+                  setToolGroupPreset(e.target.value as "default" | keyof typeof MCP_TOOL_GROUP_PRESETS)
+                }
+              >
+                <option value="default">默认 · 自动检测（无桌面 CUA 节点时自动隐藏 computer）</option>
+                <option value="coordinator">Coordinator · 协调者（委派/事项/通道/定时/决策）</option>
+                <option value="coder">Coder · 研发（事项/Git Worktree/定时/决策）</option>
+                <option value="ops-cua">Ops / CUA · 运维操控（浏览器/桌面 CUA/通道/定时/决策）</option>
+                <option value="readonly">Read-only · 最小核心只读集合 (core)</option>
+                <option value="all">All · 全部工具组</option>
               </select>
             </div>
 
