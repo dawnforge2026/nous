@@ -11,7 +11,11 @@ describe("PR #14 Hub hardening (P0-1 defaultUseSandbox, P1-1 bot.slug API, P1-3 
   afterEach(async () => {
     delete process.env.NOUS_DEFAULT_USE_SANDBOX;
     for (const fn of cleanups.splice(0).reverse()) {
-      await fn();
+      try {
+        await fn();
+      } catch {
+        // Ensure remaining teardown steps (hub.stop, rmSync) still run
+      }
     }
   });
 
@@ -73,8 +77,8 @@ describe("PR #14 Hub hardening (P0-1 defaultUseSandbox, P1-1 bot.slug API, P1-3 
       port: 0,
       outboxPollMs: 60_000,
     });
+    cleanups.push(() => hubEnv.stop());
     expect(hubEnv.defaultUseSandboxEnabled).toBe(true);
-    hubEnv.coreDb.close();
 
     // 3. Explicit constructor option overrides env
     const hubExplicit = new HubServer({
@@ -84,8 +88,8 @@ describe("PR #14 Hub hardening (P0-1 defaultUseSandbox, P1-1 bot.slug API, P1-3 
       defaultUseSandbox: false,
       outboxPollMs: 60_000,
     });
+    cleanups.push(() => hubExplicit.stop());
     expect(hubExplicit.defaultUseSandboxEnabled).toBe(false);
-    hubExplicit.coreDb.close();
   });
 
   it("P1-1, P1-3 & P1-4: rejects traversal bot slugs with HTTP 400, maps malformed Webhook JSON to HTTP 400, and silently accepts MCP notifications/* with HTTP 202", async () => {

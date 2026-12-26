@@ -6,7 +6,7 @@ Use Nous Native Desktop CUA for opt-in accessibility tree inspection, redacted w
 
 ## Native MCP Tools for Bots (`nous_computer_*`)
 
-Agents running inside Nous sessions receive 11 native Hub-controlled MCP tools via `ControlledToolGateway`:
+Agents running inside Nous sessions receive 12 native Hub-controlled MCP tools via `ControlledToolGateway`:
 
 | MCP Tool | Key Parameters | Backing RPC | Security & Lifecycle |
 | :--- | :--- | :--- | :--- |
@@ -21,11 +21,12 @@ Agents running inside Nous sessions receive 11 native Hub-controlled MCP tools v
 | `nous_computer_scroll` | `{ nodeId?, windowId, target?, snapshotId?, point?, direction, amount?, focusPolicy? }` | `computer.action` (`scroll`) | Base **`L1`** + async `computer.preflight` (`write`). Scrolls `up\|down\|left\|right` (`amount`: `1..20000`). |
 | `nous_computer_focus` | `{ nodeId?, windowId }` | `computer.action` (`focus`) | Base **`L1`** + async `computer.preflight` (`write`). Brings the target window to focus. |
 | `nous_computer_move_resize` | `{ nodeId?, windowId, bounds }` | `computer.action` (`move_resize`) | Base **`L1`** + async `computer.preflight` (`write`). Updates window `{ x, y, width, height }`. |
+| `nous_computer_launch_app` | `{ nodeId?, appId }` | `computer.action` (`launch_app`) | Base **`L1`** + async `computer.preflight` (`write`, `appId` policy check): launches a desktop app by app name / Bundle ID / `.desktop` ID / executable path. **`L1`** on explicit `allowlistApps` with `allowWrite: true`, **`L2`** (per-app scoped) on other/unlisted apps in `allowlist_with_l2` mode, hard-denied on `APP_DENYLISTED` or unlisted in `allowlist_only`. |
 
 ## Security, Policy & Isolation Invariants
 
 - **Default Disabled (`enabled: false`)**: `profile.json` `node.desktopCua.enabled` defaults to `false`; all desktop CUA operations fail closed with `DESKTOP_CUA_DISABLED` until explicitly enabled.
-- **`L0` Hard-Blocked**: All 11 `nous_computer_*` MCP tools have base level `L1`, so `L0` (non-owner / read-only) sessions are unconditionally blocked by `ControlledToolGateway`.
+- **`L0` Hard-Blocked**: All 12 `nous_computer_*` MCP tools have base level `L1`, so `L0` (non-owner / read-only) sessions are unconditionally blocked by `ControlledToolGateway`.
 - **OS-Verified App Identity Only**: Policy matching inspects only OS-verified `bundleId` + canonical `executablePath` + `signingTeamId`/`codeSignValid` (macOS) or canonical `executablePath` + `packageFamilyName` (Windows) — **never** mutable window titles.
 - **`L1` Explicit `allowlistApps` vs Per-App `L2` Scoping**:
   - Apps in `node.desktopCua.allowlistApps` allow `read`/`screenshot` at `L1` (and `write` at `L1` only when `allowWrite: true`; otherwise writes require `L2`).

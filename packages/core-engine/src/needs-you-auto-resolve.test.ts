@@ -11,10 +11,22 @@ import {
 
 describe("v0.7.4 Needs-You auto-resolution of stale failed jobs", () => {
   const dirs: string[] = [];
+  const dbs: CoreDatabase[] = [];
 
   afterEach(() => {
+    for (const db of dbs.splice(0)) {
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+    }
     for (const d of dirs.splice(0)) {
-      rmSync(d, { recursive: true, force: true });
+      try {
+        rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      } catch {
+        // ignore
+      }
     }
   });
 
@@ -22,6 +34,7 @@ describe("v0.7.4 Needs-You auto-resolution of stale failed jobs", () => {
     const dir = mkdtempSync(join(tmpdir(), "nous-auto-dismiss-"));
     dirs.push(dir);
     const db = new CoreDatabase(join(dir, "core.db"));
+    dbs.push(db);
     const bus = new CoreEventBus();
     const orch = new CoreOrchestrator(db, bus);
     orch.upsertNode({

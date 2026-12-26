@@ -73,7 +73,11 @@ describe("@nous/core-engine", () => {
 
   afterEach(() => {
     for (const d of tempDirs.splice(0)) {
-      rmSync(d, { recursive: true, force: true });
+      try {
+        rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      } catch {
+        // Ensure remaining temp dirs still get cleaned up
+      }
     }
   });
 

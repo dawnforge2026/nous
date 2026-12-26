@@ -449,10 +449,18 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
 
   afterEach(async () => {
     for (const bridge of activeBridges.splice(0)) {
-      await bridge.dispose();
+      try {
+        await bridge.dispose();
+      } catch {
+        // Ensure remaining bridges and temp dirs are still cleaned up
+      }
     }
     for (const dir of cleanupDirs.splice(0)) {
-      rmSync(dir, { recursive: true, force: true });
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      } catch {
+        // Best-effort temp cleanup
+      }
     }
   });
 
@@ -1622,6 +1630,11 @@ process.exit(0);
     await new Promise((r) => setTimeout(r, 80));
     expect(bridge.getDaemonPid()).toBeNull();
     expect(isProcessAlive(daemonPid!)).toBe(false);
+    // Verify any `/tmp/nous-cua-*` fallback socket dir created for `profileDir` was cleaned up
+    const resolvedFallbackDir = dirname(resolveProfileDesktopCuaSocketPath(profileDir, { platform: "darwin" }));
+    if (/^\/tmp\/nous-cua-[a-f0-9]{12}$/.test(resolvedFallbackDir)) {
+      expect(existsSync(resolvedFallbackDir)).toBe(false);
+    }
 
     // 3. Failing LaunchServices launcher that echoes `--token` on stderr MUST scrub the token from errors!
     const failingOpenPath = join(dir, "mock-open-fail.sh");

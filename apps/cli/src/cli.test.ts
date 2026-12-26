@@ -3658,7 +3658,7 @@ describe("@nous/cli", () => {
       expect(schemaJson.rpcMethods).toContain(rpc);
     }
 
-    // 2. `CLI_SKILLS_MANUAL` documents all 11 `nous_computer_*` MCP tools & all 6 CLI commands
+    // 2. `CLI_SKILLS_MANUAL` documents all 12 `nous_computer_*` MCP tools & all 6 CLI commands
     const expectedMcpTools = [
       "nous_computer_capabilities",
       "nous_computer_apps",
@@ -3671,6 +3671,7 @@ describe("@nous/cli", () => {
       "nous_computer_scroll",
       "nous_computer_focus",
       "nous_computer_move_resize",
+      "nous_computer_launch_app",
     ];
     for (const tool of expectedMcpTools) {
       expect(CLI_SKILLS_MANUAL).toContain(tool);

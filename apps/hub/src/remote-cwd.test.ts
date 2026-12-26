@@ -9,14 +9,20 @@ describe("HubServer cross-OS remote Bot cwd preservation (Fix 2)", () => {
 
   afterEach(async () => {
     for (const fn of cleanups.splice(0).reverse()) {
-      await fn();
+      try {
+        await fn();
+      } catch {
+        // Ensure remaining teardown steps (hub.stop, rmSync) still run
+      }
     }
   });
 
   it("preserves remote macOS and Windows bot.homeDir paths during delegation and parent wakeup without local Hub existsSync", async () => {
     const workRoot = join(tmpdir(), `nous-hub-remote-cwd-${Date.now()}`);
+    cleanups.push(() => rmSync(workRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
     const hub = new HubServer({
       dbPath: ":memory:",
+      artifactDir: join(workRoot, "artifacts"),
       knowledgeDir: join(workRoot, "knowledge"),
       port: 0,
       outboxPollMs: 60_000, // Keep effects inspectable in pending outbox without needing live remote nodes
@@ -24,7 +30,6 @@ describe("HubServer cross-OS remote Bot cwd preservation (Fix 2)", () => {
       defaultUseSandbox: false,
     });
     cleanups.push(() => hub.stop());
-    cleanups.push(() => rmSync(workRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     // Register Linux coordinator, macOS remote worker, and Windows remote worker
     hub.orchestrator.upsertNode({

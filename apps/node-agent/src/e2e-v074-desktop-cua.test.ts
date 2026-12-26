@@ -336,8 +336,12 @@ function handleRequest(req) {
     const result = structuredClone(caseByName.get(caseName).response.result);
     result.action = params.action;
     if (params.windowId) result.windowId = params.windowId;
-    if (params.action === "focus" || params.action === "move_resize") {
+    if (params.action === "focus" || params.action === "move_resize" || params.action === "launch_app") {
       result.tierUsed = "window_api";
+    }
+    if (params.action === "launch_app") {
+      result.windowId = "win_sim_101";
+      result.detail = "launched " + String(params.appId || "");
     }
     return { jsonrpc: "2.0", id, result };
   }
@@ -704,7 +708,7 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
     expect(missingNode?.capabilities.desktopCua?.unavailableReason).toBe("HELPER_UNAVAILABLE");
   }, 25_000);
 
-  it("2. L0 non-owner session is hard-blocked on ALL 11 nous_computer_* tools (including capabilities/apps/windows/snapshot/screenshot)", async () => {
+  it("2. L0 non-owner session is hard-blocked on ALL 12 nous_computer_* tools (including capabilities/apps/windows/snapshot/screenshot/launch_app)", async () => {
     const workRoot = makeWorkRoot("nous-v074-l0");
     const tracePath = join(workRoot, "helper-trace.jsonl");
     const helperScript = createMockDesktopCuaHelperScript(workRoot, tracePath);
@@ -735,7 +739,7 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
     });
     const sessL0 = hub.orchestrator.createSession({ botId: l0Bot.id });
 
-    const allElevenCalls: Array<{ name: string; args: Record<string, unknown> }> = [
+    const allTwelveCalls: Array<{ name: string; args: Record<string, unknown> }> = [
       { name: "nous_computer_capabilities", args: {} },
       { name: "nous_computer_apps", args: {} },
       { name: "nous_computer_windows", args: { appId: "com.apple.iphonesimulator" } },
@@ -750,9 +754,10 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
         name: "nous_computer_move_resize",
         args: { windowId: "win_sim_101", bounds: { x: 0, y: 0, width: 800, height: 600 } },
       },
+      { name: "nous_computer_launch_app", args: { appId: "com.apple.iphonesimulator" } },
     ];
 
-    for (const call of allElevenCalls) {
+    for (const call of allTwelveCalls) {
       const res = await callMcpTool(hub, baseUrl, sessL0.id, call.name, call.args);
       expect(res.isError, `Expected ${call.name} to be blocked in L0`).toBe(true);
       expect(res.text).toContain("FORBIDDEN_BY_L0_POLICY");
@@ -929,6 +934,17 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
       bounds: { x: 100, y: 100, width: 1024, height: 768 },
     });
     expect(moveRes.isError).toBe(false);
+
+    const launchRes = await callMcpTool(hub, baseUrl, sess.id, "nous_computer_launch_app", {
+      appId: "com.apple.iphonesimulator",
+    });
+    expect(launchRes.isError).toBe(false);
+    expect(launchRes.data).toMatchObject({
+      ok: true,
+      action: "launch_app",
+      tierUsed: "window_api",
+      detail: "launched com.apple.iphonesimulator",
+    });
 
     // 6. type_text executed via real ACP turn -> Hub MCP -> NodeAgent -> Helper:
     // verify raw text is redacted in SQLite session_events AND never leaked alongside screenshot base64!
@@ -1118,6 +1134,17 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
     expect(apprTerm2.summary).toContain("com.apple.Terminal");
     await resolveApproval(apprTerm2.approvalId, "allow_once");
     expect((await termClick2).isError).toBe(false);
+
+    // Part D: `nous_computer_launch_app` on unlisted app triggers L2 with commandPreview & summary
+    const launchUnlisted = callMcpTool(hub, baseUrl, sess.id, "nous_computer_launch_app", {
+      appId: "com.example.unlisted",
+    });
+    const apprLaunch = await waitForNextApproval("L2 approval for unlisted launch_app");
+    expect(apprLaunch.toolName).toBe("nous_computer_launch_app");
+    expect(apprLaunch.summary).toContain("com.example.unlisted");
+    expect(apprLaunch.summary).toContain("launch_app");
+    await resolveApproval(apprLaunch.approvalId, "allow_once");
+    expect((await launchUnlisted).isError).toBe(false);
   }, 30_000);
 
   it("5. Immutable hard-denylist (Keychain Access & CredentialUIBroker.exe) blocks with APP_DENYLISTED even with spoofed 'Xcode Simulator' title and explicit allowlistApps, and NEVER prompts L2", async () => {
@@ -1185,6 +1212,14 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
       expect(await restSnap.json()).toMatchObject({ error: "APP_DENYLISTED" });
     }
 
+    for (const deniedAppId of ["com.apple.keychainaccess", "C:\\Windows\\System32\\CredentialUIBroker.exe"]) {
+      const launchDenied = await callMcpTool(hub, baseUrl, sess.id, "nous_computer_launch_app", {
+        appId: deniedAppId,
+      });
+      expect(launchDenied.isError).toBe(true);
+      expect(launchDenied.text).toContain("APP_DENYLISTED");
+    }
+
     // Hard-denylist MUST NEVER prompt L2 and MUST block before reaching the helper
     const events = hub.orchestrator.listSessionEvents(sess.id);
     expect(events.filter((e) => e.kind === "approval_req")).toHaveLength(0);
@@ -1194,7 +1229,9 @@ describe("v0.7.4 Part D Multi-Component E2E: Native Desktop CUA (HubServer + Nod
         (t) =>
           t.kind === "rpc" &&
           (t.method === "snapshot" || t.method === "screenshot" || t.method === "action") &&
-          (t.windowId === "win_keychain_401" || t.windowId === "win_credui_402"),
+          (t.windowId === "win_keychain_401" ||
+            t.windowId === "win_credui_402" ||
+            t.action === "launch_app"),
       ),
     ).toHaveLength(0);
   }, 25_000);

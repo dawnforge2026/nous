@@ -14,7 +14,11 @@ describe("PR #13 NodeAgent security hardening: allowedRoots (P0-5) & non-loopbac
 
   afterEach(async () => {
     for (const fn of cleanups.splice(0).reverse()) {
-      await fn();
+      try {
+        await fn();
+      } catch {
+        // Ensure remaining teardown steps still run
+      }
     }
   });
 
@@ -81,6 +85,7 @@ describe("PR #13 NodeAgent security hardening: allowedRoots (P0-5) & non-loopbac
 
     const hub = new HubServer({
       dbPath: ":memory:",
+      artifactDir: join(base, "artifacts"),
       knowledgeDir: join(base, "knowledge"),
       port: 0,
       outboxPollMs: 60_000,
@@ -157,6 +162,7 @@ describe("PR #13 NodeAgent security hardening: allowedRoots (P0-5) & non-loopbac
       host: "0.0.0.0",
       port: 0,
       dbPath: ":memory:",
+      artifactDir: join(base, "artifacts"),
       knowledgeDir: join(base, "knowledge"),
       outboxPollMs: 60_000,
     });
