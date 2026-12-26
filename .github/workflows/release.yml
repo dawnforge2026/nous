@@ -332,6 +332,9 @@ jobs:
           - label: windows-x64
             os: windows-latest
             rust_target: x86_64-pc-windows-msvc
+          - label: linux-x64
+            os: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -573,6 +576,36 @@ jobs:
           Compress-Archive -Path $exePath -DestinationPath $zipPath -CompressionLevel Optimal
           Get-ChildItem release-out/
 
+      - name: Ensure Rust target installed (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: rustup target add ${{ matrix.rust_target }}
+
+      - name: Restore Linux CUA Rust Cargo cache
+        if: runner.os == 'Linux'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/nous-cua-linux
+          shared-key: release-cua-rust-${{ matrix.label }}
+
+      - name: Build & archive Linux native CUA helper (x86_64-unknown-linux-gnu)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="${INPUT_RELEASE_TAG:-${GITHUB_REF_NAME#refs/tags/}}"
+          cargo build --release --manifest-path native/nous-cua-linux/Cargo.toml --target ${{ matrix.rust_target }}
+          BIN_DIR="native/nous-cua-linux/target/${{ matrix.rust_target }}/release"
+          if [ ! -f "${BIN_DIR}/nous-cua-linux" ]; then
+            echo "::error::Expected Linux CUA helper binary not found at ${BIN_DIR}/nous-cua-linux"
+            exit 1
+          fi
+          mkdir -p release-out
+          tar -czf "release-out/nous-cua-linux-x64-${TAG_NAME}.tar.gz" -C "${BIN_DIR}" nous-cua-linux
+          ls -lh release-out/
+
       - name: Upload ${{ matrix.label }} CUA helper archive(s)
         uses: actions/upload-artifact@v7
         with:
@@ -629,6 +662,7 @@ jobs:
               { target: "macos-aarch64", file: `nous-cua-macos-arm64-${tag}.tar.gz`, format: "tar.gz", binaryRelativePath: "NousCuaHelper.app/Contents/MacOS/nous-cua-macos" },
               { target: "macos-x86_64", file: `nous-cua-macos-x64-${tag}.tar.gz`, format: "tar.gz", binaryRelativePath: "NousCuaHelper.app/Contents/MacOS/nous-cua-macos" },
               { target: "windows-x86_64", file: `nous-cua-windows-x64-${tag}.zip`, format: "zip", binaryRelativePath: "nous-cua-win.exe" },
+              { target: "linux-x86_64", file: `nous-cua-linux-x64-${tag}.tar.gz`, format: "tar.gz", binaryRelativePath: "nous-cua-linux" },
             ];
             const targets = {};
             const missing = [];

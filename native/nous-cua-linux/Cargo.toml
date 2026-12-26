@@ -1,0 +1,17 @@
+[package]
+name = "nous-cua-linux"
+version = "0.7.5"
+description = "Standalone Linux Native Desktop CUA helper (pure-Rust X11 EWMH/XTest + AT-SPI2 D-Bus)"
+authors = ["Nous Contributors"]
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", default-features = false, features = ["xtest", "randr"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }

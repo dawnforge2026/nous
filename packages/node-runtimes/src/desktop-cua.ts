@@ -102,6 +102,24 @@ export const HARD_DENYLIST_APP_IDS = Object.freeze([
   "keepass.exe",
   "keepassxc.exe",
   "dashlane.exe",
+  // Linux password managers, keyrings & credential prompts
+  "1password",
+  "bitwarden",
+  "keepass",
+  "keepass2",
+  "keepassxc",
+  "seahorse",
+  "org.gnome.seahorse",
+  "org.gnome.seahorse.application",
+  "gnome-keyring",
+  "gnome-keyring-daemon",
+  "kwalletmanager",
+  "kwalletmanager5",
+  "org.kde.kwalletmanager",
+  "org.gnome.world.secrets",
+  "gcr-prompter",
+  "polkit-gnome-authentication-agent-1",
+  "polkit-kde-authentication-agent-1",
 ] as const);
 
 const HARD_DENYLIST_SET = new Set<string>(HARD_DENYLIST_APP_IDS);
@@ -119,14 +137,42 @@ const PASSWORD_MANAGER_EXACT_IDS = new Set<string>([
   "keepass.exe",
   "keepassxc.exe",
   "dashlane.exe",
+  "1password",
+  "bitwarden",
+  "keepass",
+  "keepass2",
+  "keepassxc",
+  "seahorse",
+  "org.gnome.seahorse",
+  "org.gnome.seahorse.application",
+  "gnome-keyring",
+  "gnome-keyring-daemon",
+  "kwalletmanager",
+  "kwalletmanager5",
+  "org.kde.kwalletmanager",
+  "kwalletd5",
+  "kwalletd6",
+  "org.gnome.world.secrets",
 ]);
 
 const PASSWORD_MANAGER_STEMS = new Set<string>([
   "1password",
+  "1password-cli",
   "bitwarden",
+  "bitwarden-desktop",
   "keepass",
+  "keepass2",
   "keepassxc",
   "dashlane",
+  "enpass",
+  "buttercup",
+  "seahorse",
+  "gnome-keyring",
+  "gnome-keyring-daemon",
+  "kwalletmanager",
+  "kwalletmanager5",
+  "kwalletd5",
+  "kwalletd6",
   "keychain access",
   "keychainaccess",
   "passwords",
@@ -137,6 +183,9 @@ const PASSWORD_MANAGER_PREFIXES = [
   "com.agilebits.onepassword",
   "com.bitwarden.",
   "org.keepassxc.",
+  "org.gnome.seahorse",
+  "org.gnome.world.secrets",
+  "org.kde.kwallet",
   "com.dashlane.",
   "agilebits.1password",
   "8bitsolutionsllc.bitwarden",
@@ -148,6 +197,18 @@ const SECURITY_AGENT_EXACT_IDS = new Set<string>([
   "credentialuibroker.exe",
   "consent.exe",
   "logonui.exe",
+  "gcr-prompter",
+  "polkit-gnome-authentication-agent-1",
+  "polkit-kde-authentication-agent-1",
+  "polkit-mate-authentication-agent-1",
+  "lxpolkit",
+  "xfce-polkit",
+  "pinentry",
+  "pinentry-gtk-2",
+  "pinentry-gnome3",
+  "pinentry-qt",
+  "ssh-askpass",
+  "ksshaskpass",
 ]);
 
 const SECURITY_AGENT_STEMS = new Set<string>([
@@ -156,6 +217,18 @@ const SECURITY_AGENT_STEMS = new Set<string>([
   "logonui",
   "securityagent",
   "coreauthui",
+  "gcr-prompter",
+  "polkit-gnome-authentication-agent-1",
+  "polkit-kde-authentication-agent-1",
+  "polkit-mate-authentication-agent-1",
+  "lxpolkit",
+  "xfce-polkit",
+  "pinentry",
+  "pinentry-gtk-2",
+  "pinentry-gnome3",
+  "pinentry-qt",
+  "ssh-askpass",
+  "ksshaskpass",
 ]);
 
 const SYSTEM_SETTINGS_EXACT_IDS = new Set<string>([
@@ -163,14 +236,25 @@ const SYSTEM_SETTINGS_EXACT_IDS = new Set<string>([
   "com.apple.systemsettings",
   "systemsettings.exe",
   "control.exe",
+  "gnome-control-center",
+  "org.gnome.settings",
+  "systemsettings",
+  "systemsettings5",
+  "org.kde.systemsettings",
+  "xfce4-settings-manager",
+  "nm-connection-editor",
 ]);
 
 const SYSTEM_SETTINGS_STEMS = new Set<string>([
   "systemsettings",
+  "systemsettings5",
   "system settings",
   "system preferences",
   "systempreferences",
   "control",
+  "gnome-control-center",
+  "xfce4-settings-manager",
+  "nm-connection-editor",
 ]);
 
 const SYSTEM_SETTINGS_PREFIXES = ["windows.immersivecontrolpanel"] as const;
@@ -191,6 +275,18 @@ const TERMINAL_EXACT_IDS = new Set<string>([
   "cmd.exe",
   "powershell.exe",
   "pwsh.exe",
+  "gnome-terminal",
+  "gnome-terminal-server",
+  "org.gnome.terminal",
+  "org.gnome.console",
+  "kgx",
+  "konsole",
+  "org.kde.konsole",
+  "xfce4-terminal",
+  "mate-terminal",
+  "tilix",
+  "terminator",
+  "xterm",
 ]);
 
 const TERMINAL_STEMS = new Set<string>([
@@ -210,6 +306,18 @@ const TERMINAL_STEMS = new Set<string>([
   "pwsh",
   "conhost",
   "openconsole",
+  "gnome-terminal",
+  "gnome-terminal-server",
+  "kgx",
+  "konsole",
+  "xfce4-terminal",
+  "mate-terminal",
+  "tilix",
+  "terminator",
+  "xterm",
+  "uxterm",
+  "urxvt",
+  "foot",
 ]);
 
 const TERMINAL_PREFIXES = ["microsoft.windowsterminal"] as const;
@@ -237,21 +345,36 @@ const BROWSER_EXACT_IDS = new Set<string>([
   "chromium.exe",
   "opera.exe",
   "vivaldi.exe",
+  "google-chrome",
+  "google-chrome-stable",
+  "chromium",
+  "chromium-browser",
+  "firefox",
+  "firefox-esr",
+  "brave-browser",
+  "microsoft-edge",
 ]);
 
 const BROWSER_STEMS = new Set<string>([
   "safari",
   "chrome",
   "google chrome",
+  "google-chrome",
+  "google-chrome-stable",
   "chromium",
+  "chromium-browser",
   "msedge",
   "microsoft edge",
+  "microsoft-edge",
   "firefox",
+  "firefox-esr",
   "arc",
   "brave",
   "brave browser",
+  "brave-browser",
   "opera",
   "vivaldi",
+  "vivaldi-bin",
 ]);
 
 const IM_MAIL_EXACT_IDS = new Set<string>([
@@ -281,6 +404,14 @@ const IM_MAIL_EXACT_IDS = new Set<string>([
   "discord.exe",
   "messages.exe",
   "thunderbird.exe",
+  "thunderbird",
+  "evolution",
+  "geary",
+  "slack",
+  "telegram-desktop",
+  "discord",
+  "signal-desktop",
+  "element-desktop",
 ]);
 
 const IM_MAIL_STEMS = new Set<string>([
@@ -295,8 +426,13 @@ const IM_MAIL_STEMS = new Set<string>([
   "wechat",
   "weixin",
   "telegram",
+  "telegram-desktop",
   "discord",
   "thunderbird",
+  "evolution",
+  "geary",
+  "signal-desktop",
+  "element-desktop",
 ]);
 
 const IM_MAIL_PREFIXES = [
@@ -579,6 +715,7 @@ function sleepUnref(ms: number): Promise<void> {
 function defaultProviderForPlatform(platform: NodeJS.Platform): DesktopCuaProvider {
   if (platform === "darwin") return "macos-ax";
   if (platform === "win32") return "windows-uia";
+  if (platform === "linux") return "linux-atspi";
   return "none";
 }
 
@@ -587,8 +724,10 @@ function extractNormalizedBasename(normalizedPathOrId: string): string {
   return idx >= 0 ? normalizedPathOrId.slice(idx + 1) : normalizedPathOrId;
 }
 
-function stripExeSuffix(name: string): string {
-  return name.endsWith(".exe") ? name.slice(0, -4) : name;
+function stripExeOrDesktopSuffix(name: string): string {
+  if (name.endsWith(".exe")) return name.slice(0, -4);
+  if (name.endsWith(".desktop")) return name.slice(0, -8);
+  return name;
 }
 
 /**
@@ -606,11 +745,15 @@ function extractVerifiedIdentityTokens(app: DesktopCuaVerifiedAppIdentity): Veri
     const norm = normalizeDesktopCuaAppId(raw);
     if (!norm) return;
     fullSet.add(norm);
-    if (extractBase || norm.includes("/") || norm.endsWith(".exe")) {
+    const stripped = stripExeOrDesktopSuffix(norm);
+    if (stripped && stripped !== norm) {
+      fullSet.add(stripped);
+    }
+    if (extractBase || norm.includes("/") || norm.endsWith(".exe") || norm.endsWith(".desktop")) {
       const base = extractNormalizedBasename(norm);
       if (base) {
         baseSet.add(base);
-        stemSet.add(stripExeSuffix(base));
+        stemSet.add(stripExeOrDesktopSuffix(base));
       }
     }
   };
@@ -1054,13 +1197,14 @@ function joinForPlatform(platform: NodeJS.Platform, ...parts: string[]): string 
  *   -> `<repo>/native/nous-cua-macos/.build/release/nous-cua-macos` -> `PATH`
  * - Windows: explicit override -> `~/.nous/tools/nous-cua-win.exe` -> `~/.local/bin/nous-cua-win.exe`
  *   -> `<repo>/native/nous-cua-win/target/release/nous-cua-win.exe` -> `PATH`
- * - Linux: returns `null` (`provider: "none"`).
+ * - Linux: explicit override -> `~/.nous/tools/nous-cua-linux` -> `~/.local/bin/nous-cua-linux`
+ *   -> `<repo>/native/nous-cua-linux/target/release/nous-cua-linux` -> `PATH`
  */
 export function resolveDesktopCuaHelperBinary(
   opts: ResolveDesktopCuaHelperOptions = {},
 ): string | null {
   const platform = opts.platform ?? process.platform;
-  if (platform !== "darwin" && platform !== "win32") {
+  if (platform !== "darwin" && platform !== "win32" && platform !== "linux") {
     return null;
   }
 
@@ -1101,6 +1245,18 @@ export function resolveDesktopCuaHelperBinary(
       if (exists(candidate)) return candidate;
     }
     return lookupOnPath("nous-cua-macos", extraBinDirs);
+  }
+
+  if (platform === "linux") {
+    const linuxCandidates = [
+      joinForPlatform(platform, home, ".nous", "tools", "nous-cua-linux"),
+      joinForPlatform(platform, home, ".local", "bin", "nous-cua-linux"),
+      joinForPlatform(platform, repoRoot, "native", "nous-cua-linux", "target", "release", "nous-cua-linux"),
+    ];
+    for (const candidate of linuxCandidates) {
+      if (exists(candidate)) return candidate;
+    }
+    return lookupOnPath("nous-cua-linux", extraBinDirs);
   }
 
   const winCandidates = [

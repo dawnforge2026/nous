@@ -413,8 +413,8 @@ export async function runDoctor(opts: {
     path: desktopCuaBin,
     note: desktopCuaCaps.available
       ? undefined
-      : process.platform === "linux" && opts.desktopCuaHelperPath === undefined
-        ? "Native Desktop CUA helper targets macOS/Windows (provider: none); Web CUA & CLI tools remain available"
+      : process.platform === "linux" && !desktopCuaBin
+        ? "Linux Native Desktop CUA helper (`nous-cua-linux`) not installed; install to ~/.nous/tools/nous-cua-linux or build native/nous-cua-linux (optional, disabled by default)"
         : `Native Desktop CUA unavailable (${desktopCuaCaps.unavailableReason ?? "HELPER_UNAVAILABLE"}); optional and disabled by default`,
   });
 

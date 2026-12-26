@@ -487,6 +487,20 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
         sensitiveCategory: "none",
       }),
     ).toBe(true);
+    // Linux password managers & keyrings
+    for (const linuxBlocked of [
+      { appId: "1password", pid: 210 },
+      { appId: "bitwarden", pid: 211 },
+      { appId: "keepassxc", pid: 212 },
+      { appId: "seahorse", pid: 213 },
+      { appId: "org.gnome.seahorse.Application", pid: 214 },
+      { appId: "org.keepassxc.KeePassXC.desktop", pid: 215 },
+      { appId: "gnome-keyring", pid: 216 },
+      { appId: "generic-linux", pid: 217, executablePath: "/usr/bin/keepassxc" },
+      { appId: "generic-linux", pid: 218, executablePath: "/usr/libexec/gcr-prompter" },
+    ]) {
+      expect(isHardDenylistedApp(linuxBlocked)).toBe(true);
+    }
     expect(
       isHardDenylistedApp({
         appId: "com.example.editor",
@@ -496,12 +510,15 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
       }),
     ).toBe(false);
 
-    // Classification across all 7 DesktopCuaSensitiveCategory values
+    // Classification across all 7 DesktopCuaSensitiveCategory values (macOS, Windows, Linux)
     expect(classifySensitiveDesktopApp({ appId: "com.1password.1password", pid: 1 })).toBe("password_manager");
     expect(classifySensitiveDesktopApp({ appId: "com.apple.keychainaccess", pid: 1 })).toBe("password_manager");
+    expect(classifySensitiveDesktopApp({ appId: "seahorse", pid: 1 })).toBe("password_manager");
     expect(classifySensitiveDesktopApp({ appId: "C:\\Windows\\System32\\consent.exe", pid: 1 })).toBe("security_agent");
     expect(classifySensitiveDesktopApp({ appId: "com.apple.securityagent", pid: 1 })).toBe("security_agent");
+    expect(classifySensitiveDesktopApp({ appId: "gcr-prompter", pid: 1 })).toBe("security_agent");
     expect(classifySensitiveDesktopApp({ appId: "com.apple.Terminal", pid: 1 })).toBe("terminal");
+    expect(classifySensitiveDesktopApp({ appId: "gnome-terminal-server", pid: 1 })).toBe("terminal");
     expect(classifySensitiveDesktopApp({ appId: "com.mitchellh.ghostty", pid: 1 })).toBe("terminal");
     expect(
       classifySensitiveDesktopApp({
@@ -653,9 +670,68 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
     }
   });
 
-  it("discovers helper binaries in deterministic OS priority order and returns null on Linux", () => {
-    // Linux always returns null
-    expect(resolveDesktopCuaHelperBinary({ platform: "linux" })).toBeNull();
+  it("discovers helper binaries in deterministic OS priority order across macOS, Windows, and Linux", () => {
+    // Linux priority order: explicit -> ~/.nous/tools -> ~/.local/bin -> repo target/release -> PATH
+    const linuxToolsPath = "/home/alice/.nous/tools/nous-cua-linux";
+    const linuxLocalBin = "/home/alice/.local/bin/nous-cua-linux";
+    const linuxRepoPath = "/repo/native/nous-cua-linux/target/release/nous-cua-linux";
+
+    expect(
+      resolveDesktopCuaHelperBinary({
+        platform: "linux",
+        explicitPath: "/custom/nous-cua-linux",
+        homeDir: "/home/alice",
+        repoRootDir: "/repo",
+        exists: (p) => p === "/custom/nous-cua-linux" || p === linuxToolsPath,
+      }),
+    ).toBe("/custom/nous-cua-linux");
+
+    expect(
+      resolveDesktopCuaHelperBinary({
+        platform: "linux",
+        homeDir: "/home/alice",
+        repoRootDir: "/repo",
+        exists: (p) => p === linuxToolsPath || p === linuxLocalBin,
+      }),
+    ).toBe(linuxToolsPath);
+
+    expect(
+      resolveDesktopCuaHelperBinary({
+        platform: "linux",
+        homeDir: "/home/alice",
+        repoRootDir: "/repo",
+        exists: (p) => p === linuxLocalBin || p === linuxRepoPath,
+      }),
+    ).toBe(linuxLocalBin);
+
+    expect(
+      resolveDesktopCuaHelperBinary({
+        platform: "linux",
+        homeDir: "/home/alice",
+        repoRootDir: "/repo",
+        exists: (p) => p === linuxRepoPath,
+      }),
+    ).toBe(linuxRepoPath);
+
+    expect(
+      resolveDesktopCuaHelperBinary({
+        platform: "linux",
+        homeDir: "/home/alice",
+        repoRootDir: "/repo",
+        exists: () => false,
+        lookupOnPath: (name) => (name === "nous-cua-linux" ? "/usr/local/bin/nous-cua-linux" : null),
+      }),
+    ).toBe("/usr/local/bin/nous-cua-linux");
+
+    expect(
+      resolveDesktopCuaHelperBinary({
+        platform: "linux",
+        homeDir: "/home/alice",
+        repoRootDir: "/repo",
+        exists: () => false,
+        lookupOnPath: () => null,
+      }),
+    ).toBeNull();
 
     // macOS priority order
     const macAppPath = "/Applications/Nous.app/Contents/Helpers/NousCuaHelper.app/Contents/MacOS/nous-cua-macos";
@@ -1314,11 +1390,45 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
     expect(defaultReport.checks.find((c) => c.name === "desktop-cua")).toBeDefined();
 
     if (process.platform === "linux") {
-      expect(defaultReport.capabilities.desktopCua).toEqual({
+      expect(defaultReport.capabilities.desktopCua?.provider).toBe("linux-atspi");
+
+      // Explicitly missing Linux helper -> clear unavailable diagnostic & install hint
+      const missingLinuxReport = await runDoctor({
+        manifestPath: join(REPO_ROOT, "binary-manifest.json"),
+        desktopCuaHelperPath: null,
+      });
+      expect(missingLinuxReport.capabilities.desktopCua).toEqual({
         available: false,
-        provider: "none",
+        provider: "linux-atspi",
         backgroundInput: false,
         unavailableReason: "HELPER_UNAVAILABLE",
+      });
+      const linuxCheck = missingLinuxReport.checks.find((c) => c.name === "desktop-cua");
+      expect(linuxCheck?.status).toBe("warn");
+      expect(linuxCheck?.note).toContain("nous-cua-linux");
+
+      // Installed Linux helper -> status "ok" and helper version reported
+      const linuxDir = makeTempDir("doctor-linux");
+      const mockLinuxBin = join(linuxDir, "nous-cua-linux");
+      writeFileSync(
+        mockLinuxBin,
+        `#!/usr/bin/env bash\necho '{"available":true,"provider":"linux-atspi","backgroundInput":true,"helperVersion":"0.7.5","responsibleProcess":"nous-cua-linux","sessionState":"active"}'\n`,
+        "utf8",
+      );
+      chmodSync(mockLinuxBin, 0o755);
+      const healthyLinuxReport = await runDoctor({
+        manifestPath: join(REPO_ROOT, "binary-manifest.json"),
+        desktopCuaHelperPath: mockLinuxBin,
+      });
+      expect(healthyLinuxReport.capabilities.desktopCua).toMatchObject({
+        available: true,
+        provider: "linux-atspi",
+        helperVersion: "0.7.5",
+      });
+      expect(healthyLinuxReport.checks.find((c) => c.name === "desktop-cua")).toMatchObject({
+        status: "ok",
+        detectedVersion: "0.7.5",
+        path: mockLinuxBin,
       });
     }
 

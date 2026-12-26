@@ -2051,4 +2051,318 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     expect(bridge.listLeases("ctrl-prof")).toHaveLength(0);
     expect(bridge.isLeasePaused(lease.leaseId)).toBe(false);
   });
+
+  it("skips redundant tab switches on same lease to preserve @eN refs while strictly switching on interleaved leases, focusTab, closeTab, releaseTabLease, probeSsoHealth, and daemon errors", async () => {
+    const profilesDir = join(tmpdir(), `nous-bp-tab-track-${Date.now()}`);
+    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true }));
+
+    const cmds: string[][] = [];
+    const labelByLeaseUrl = new Map<string, string>();
+    const tabMap = new Map<string, { tabId: string; targetId: string; label: string; url: string; active: boolean }>();
+    let seq = 0;
+    let failNextActionWithDaemonError = false;
+
+    const stripSessionPrefix = (args: string[]): string[] => {
+      let i = 0;
+      while (i < args.length) {
+        if (args[i] === "--session" || args[i] === "--profile" || args[i] === "--allowed-domains") {
+          i += 2;
+        } else {
+          break;
+        }
+      }
+      return args.slice(i);
+    };
+
+    const bridge = new BrowserBridge({
+      binaryPath: "mock-agent-browser",
+      profilesDir,
+      executor: {
+        async run(args) {
+          const cmd = stripSessionPrefix(args);
+          cmds.push(cmd);
+          if (cmd[0] === "get" && cmd[1] === "cdp-url") {
+            return { stdout: JSON.stringify({ success: true, data: { cdpUrl: "ws://127.0.0.1:9222/1" } }), stderr: "" };
+          }
+          if (cmd[0] === "tab" && cmd[1] === "new") {
+            const label = cmd[cmd.indexOf("--label") + 1]!;
+            const url = cmd[cmd.length - 1]!;
+            seq += 1;
+            labelByLeaseUrl.set(url, label);
+            for (const t of tabMap.values()) t.active = false;
+            tabMap.set(label, { tabId: `t${seq}`, targetId: `T_${seq}`, label, url, active: true });
+            return { stdout: "OK", stderr: "" };
+          }
+          if (cmd[0] === "tab" && cmd[1] === "list") {
+            return { stdout: JSON.stringify({ success: true, data: { tabs: [...tabMap.values()] } }), stderr: "" };
+          }
+          if (cmd[0] === "tab" && cmd[1] === "close") {
+            const handle = cmd[2]!;
+            for (const [k, v] of tabMap.entries()) {
+              if (k === handle || v.targetId === handle || v.tabId === handle) {
+                tabMap.delete(k);
+              }
+            }
+            return { stdout: "OK", stderr: "" };
+          }
+          if (cmd[0] === "tab") {
+            const target = cmd[1]!;
+            for (const t of tabMap.values()) {
+              t.active = t.label === target || t.targetId === target || t.tabId === target;
+            }
+            return { stdout: "OK", stderr: "" };
+          }
+          if (cmd[0] === "get" && cmd[1] === "url") {
+            const active = [...tabMap.values()].find((t) => t.active);
+            return { stdout: active?.url ?? "https://app.example.com/", stderr: "" };
+          }
+          if (failNextActionWithDaemonError) {
+            failNextActionWithDaemonError = false;
+            throw new Error("agent-browser failed (1): daemon socket disconnected");
+          }
+          if (cmd[0] === "snapshot") {
+            return { stdout: '- textbox "Name" [ref=e1]\n- button "Save" [ref=e2]', stderr: "" };
+          }
+          return { stdout: "OK", stderr: "" };
+        },
+      },
+    });
+    cleanups.push(() => bridge.dispose());
+
+    // 1. Single lease: snapshot -> fill @e1 -> click @e2 MUST emit ZERO redundant `tab <label>` calls
+    const leaseA = await bridge.acquireTabLease({
+      profileId: "shared-prof",
+      sessionId: "sess-a",
+      initialUrl: "https://app.example.com/a",
+    });
+    const labelA = labelByLeaseUrl.get("https://app.example.com/a")!;
+    expect(labelA).toBeTruthy();
+
+    cmds.length = 0;
+    await bridge.executeAction({ leaseId: leaseA.leaseId, action: "snapshot" });
+    await bridge.executeAction({ leaseId: leaseA.leaseId, action: "fill", target: "@e1", value: "hello", observe: false });
+    await bridge.executeAction({ leaseId: leaseA.leaseId, action: "click", target: "@e2", observe: false });
+    expect(cmds).toEqual([
+      ["snapshot", "-i"],
+      ["fill", "@e1", "--", "hello"],
+      ["click", "--", "@e2"],
+    ]);
+
+    // 2. Acquire leaseB on the SAME profile -> active tab becomes labelB
+    const leaseB = await bridge.acquireTabLease({
+      profileId: "shared-prof",
+      sessionId: "sess-b",
+      initialUrl: "https://app.example.com/b",
+    });
+    const labelB = labelByLeaseUrl.get("https://app.example.com/b")!;
+    expect(labelB).toBeTruthy();
+    expect(labelB).not.toBe(labelA);
+
+    // Consecutive actions on leaseB skip redundant tab switch
+    cmds.length = 0;
+    await bridge.executeAction({ leaseId: leaseB.leaseId, action: "snapshot" });
+    await bridge.executeAction({ leaseId: leaseB.leaseId, action: "click", target: "@e2", observe: false });
+    expect(cmds).toEqual([
+      ["snapshot", "-i"],
+      ["click", "--", "@e2"],
+    ]);
+
+    // Switching back to leaseA MUST emit `tab <labelA>` once, then subsequent fill/click skip it
+    cmds.length = 0;
+    await bridge.executeAction({ leaseId: leaseA.leaseId, action: "snapshot" });
+    await bridge.executeAction({ leaseId: leaseA.leaseId, action: "fill", target: "@e1", value: "world", observe: false });
+    expect(cmds).toEqual([
+      ["tab", labelA],
+      ["snapshot", "-i"],
+      ["fill", "@e1", "--", "world"],
+    ]);
+
+    // Interleaving back to leaseB MUST emit `tab <labelB>` once
+    cmds.length = 0;
+    await bridge.executeAction({ leaseId: leaseB.leaseId, action: "fill", target: "@e1", value: "b-val", observe: false });
+    expect(cmds).toEqual([
+      ["tab", labelB],
+      ["fill", "@e1", "--", "b-val"],
+    ]);
+
+    // 3. focusTab to a leased tab updates tracker; focusTab to an unmanaged tab invalidates tracker
+    cmds.length = 0;
+    await bridge.focusTab("shared-prof", leaseA.leaseId);
+    await bridge.executeAction({ leaseId: leaseA.leaseId, action: "snapshot" });
+    expect(cmds).toEqual([
+      ["tab", labelA],
+      ["snapshot", "-i"],
+    ]);
+
+    cmds.length = 0;
+    await bridge.focusTab("shared-prof", "unmanaged_tab_99");
+    await bridge.executeAction({ leaseId: leaseA.leaseId, action: "snapshot" });
+    expect(cmds).toEqual([
+      ["tab", "unmanaged_tab_99"],
+      ["tab", labelA],
+      ["snapshot", "-i"],
+    ]);
+
+    // 4. probeSsoHealth (in-place on leaseB while leaseA is focused) switches tracker to leaseB
+    cmds.length = 0;
+    await bridge.probeSsoHealth({
+      profileId: "shared-prof",
+      leaseId: leaseB.leaseId,
+      checkUrl: "https://app.example.com/b",
+      loginUrlPattern: "/login",
+    });
+    // leaseB is now active so acting on leaseB skips tab switch; acting on leaseA must switch back
+    await bridge.executeAction({ leaseId: leaseB.leaseId, action: "snapshot" });
+    await bridge.executeAction({ leaseId: leaseA.leaseId, action: "snapshot" });
+    expect(cmds.filter((c) => c[0] === "tab" && c[1] === labelB)).toHaveLength(1);
+    expect(cmds.filter((c) => c[0] === "tab" && c[1] === labelA)).toHaveLength(1);
+
+    // 5. probeSsoHealth (temporary probe tab without leaseId) clears tracker after closing probe tab
+    await bridge.probeSsoHealth({
+      profileId: "shared-prof",
+      checkUrl: "https://app.example.com/sso-check",
+      loginUrlPattern: "/login",
+    });
+    cmds.length = 0;
+    await bridge.executeAction({ leaseId: leaseA.leaseId, action: "snapshot" });
+    expect(cmds).toEqual([
+      ["tab", labelA],
+      ["snapshot", "-i"],
+    ]);
+
+    // 6. closeTab invalidates tracker so next action on remaining leaseA re-focuses explicitly
+    cmds.length = 0;
+    await bridge.closeTab("shared-prof", "unmanaged_tab_99");
+    await bridge.executeAction({ leaseId: leaseA.leaseId, action: "snapshot" });
+    expect(cmds).toEqual([
+      ["tab", "close", "unmanaged_tab_99"],
+      ["tab", labelA],
+      ["snapshot", "-i"],
+    ]);
+
+    // 7. releaseTabLease invalidates tracker so next action on remaining leaseA re-focuses explicitly
+    await bridge.releaseTabLease(leaseB.leaseId, false);
+    cmds.length = 0;
+    await bridge.executeAction({ leaseId: leaseA.leaseId, action: "snapshot" });
+    expect(cmds).toEqual([
+      ["tab", labelA],
+      ["snapshot", "-i"],
+    ]);
+
+    // 8. Daemon disconnect error clears tracker so recovery action re-focuses explicitly
+    failNextActionWithDaemonError = true;
+    await expect(
+      bridge.executeAction({ leaseId: leaseA.leaseId, action: "click", target: "@e2", observe: false }),
+    ).rejects.toThrow(/disconnected/);
+    cmds.length = 0;
+    await bridge.executeAction({ leaseId: leaseA.leaseId, action: "snapshot" });
+    expect(cmds).toEqual([
+      ["tab", labelA],
+      ["snapshot", "-i"],
+    ]);
+
+    // 9. Ephemeral lease also skips redundant tab switches across snapshot -> fill -> click
+    const ephLease = await bridge.acquireTabLease({
+      profileId: "eph-prof",
+      sessionId: "sess-eph",
+      initialUrl: "https://app.example.com/eph",
+      ephemeral: true,
+    });
+    cmds.length = 0;
+    await bridge.executeAction({ leaseId: ephLease.leaseId, action: "snapshot" });
+    await bridge.executeAction({ leaseId: ephLease.leaseId, action: "fill", target: "@e1", value: "eph", observe: false });
+    await bridge.executeAction({ leaseId: ephLease.leaseId, action: "click", target: "@e2", observe: false });
+    expect(cmds).toEqual([
+      ["snapshot", "-i"],
+      ["fill", "@e1", "--", "eph"],
+      ["click", "--", "@e2"],
+    ]);
+  });
+
+  it("real Chrome @eN ref lifecycle: snapshot -> fill @eN (Chinese) -> click @eM preserves refs without redundant tab switches", async () => {
+    const abBin = resolveAgentBrowserBinary([join(REPO_ROOT, "spikes", "node_modules", ".bin")]);
+    const chromeBin = findBrowserExecutable();
+    if (!abBin || !chromeBin) return;
+
+    const profilesDir = join(tmpdir(), `nous-bp-refs-real-${Date.now()}`);
+    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true }));
+
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html><html><head><title>Ref Test</title></head><body>
+        <label for="cn-input">Message Input</label>
+        <input id="cn-input" type="text" aria-label="Message Input" placeholder="Type here" />
+        <button id="submit-btn" type="button">Submit Form</button>
+        <div id="dom-result">INITIAL</div>
+        <script>
+          document.getElementById('submit-btn').addEventListener('click', () => {
+            const val = document.getElementById('cn-input').value;
+            document.getElementById('dom-result').textContent = 'SUBMITTED:' + val;
+          });
+        </script>
+      </body></html>`);
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const pagePort = (server.address() as { port: number }).port;
+    const pageUrl = `http://127.0.0.1:${pagePort}/`;
+    cleanups.push(() => new Promise<void>((r) => server.close(() => r())));
+
+    const bridge = new BrowserBridge({ binaryPath: abBin, profilesDir });
+    cleanups.push(() => bridge.dispose());
+
+    const profileId = `real_refs_${Date.now().toString(36)}`;
+    const leaseA = await bridge.acquireTabLease({
+      profileId,
+      sessionId: "sess-refs-a",
+      initialUrl: pageUrl,
+    });
+    // Also acquire a sibling lease on the same profile to exercise switching back to leaseA
+    const leaseB = await bridge.acquireTabLease({
+      profileId,
+      sessionId: "sess-refs-b",
+      initialUrl: "about:blank",
+    });
+
+    // Snapshot leaseA (switches from leaseB -> leaseA once), then use @eN refs directly
+    const snap = await bridge.executeAction({
+      leaseId: leaseA.leaseId,
+      action: "snapshot",
+    });
+
+    const inputRefMatch = /textbox[^\n]*\[ref=(e\d+)\]/i.exec(snap.output);
+    const buttonRefMatch = /button[^\n]*Submit Form[^\n]*\[ref=(e\d+)\]/i.exec(snap.output);
+    expect(inputRefMatch?.[1]).toBeTruthy();
+    expect(buttonRefMatch?.[1]).toBeTruthy();
+
+    const inputRef = `@${inputRefMatch![1]}`;
+    const buttonRef = `@${buttonRefMatch![1]}`;
+
+    // Fill using @eN ref with Chinese text — would 100% fail if a redundant `tab <label>` wiped refs!
+    await bridge.executeAction({
+      leaseId: leaseA.leaseId,
+      action: "fill",
+      target: inputRef,
+      value: "中文引用保活测试_2026",
+      observe: false,
+    });
+
+    // Click submit button using @eM ref from the SAME snapshot!
+    await bridge.executeAction({
+      leaseId: leaseA.leaseId,
+      action: "click",
+      target: buttonRef,
+      observe: false,
+    });
+
+    const domRes = await bridge.executeAction({
+      leaseId: leaseA.leaseId,
+      action: "get_text",
+      target: "#dom-result",
+      observe: false,
+    });
+    expect(domRes.output).toContain("SUBMITTED:中文引用保活测试_2026");
+
+    await bridge.releaseTabLease(leaseB.leaseId, false);
+    await bridge.releaseTabLease(leaseA.leaseId, true);
+  }, 45_000);
 });
