@@ -28,7 +28,11 @@ describe("Phase 1 End-to-End: Hub <-> Outbound Ed25519 NodeAgent <-> ACP + L2 + 
 
   afterEach(async () => {
     for (const fn of cleanups.splice(0).reverse()) {
-      await fn();
+      try {
+        await fn();
+      } catch {
+        // Ensure remaining teardown steps (hub.stop, rmSync) still run
+      }
     }
   });
 
@@ -37,7 +41,7 @@ describe("Phase 1 End-to-End: Hub <-> Outbound Ed25519 NodeAgent <-> ACP + L2 + 
     const repoDir = join(workRoot, "repo");
     const keyDir = join(workRoot, "keys");
     mkdirSync(repoDir, { recursive: true });
-    cleanups.push(() => rmSync(workRoot, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(workRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     // Init real git repo so NodeAgent automatically triggers Hidden Git Ref checkpoint on turn completion
     const gitEnv = {
@@ -259,7 +263,7 @@ describe("Phase 1 End-to-End: Hub <-> Outbound Ed25519 NodeAgent <-> ACP + L2 + 
     const dbPath = join(workRoot, "hub.sqlite");
     const keyDir = join(workRoot, "keys");
     mkdirSync(workRoot, { recursive: true });
-    cleanups.push(() => rmSync(workRoot, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(workRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     // Start Hub #1
     const hub1 = new HubServer({ dbPath, port: 0, outboxPollMs: 20 });

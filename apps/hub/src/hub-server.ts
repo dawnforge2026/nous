@@ -1,7 +1,7 @@
 import { serve, type ServerType } from "@hono/node-server";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { isIP, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -1543,6 +1543,7 @@ export class HubServer {
   private readonly interactiveProfileLockTtlMs: number;
   private readonly allowInsecureDesktopCuaTransport: boolean;
   private readonly maxArtifactUploadBytes: number;
+  private readonly ephemeralTempDirs: string[] = [];
   private readonly staticMcpServers: McpServerConfig[];
   private readonly host: string;
   private readonly configuredPublicBaseUrl?: string;
@@ -1691,21 +1692,27 @@ export class HubServer {
         }
       },
     });
-    this.artifacts = new ArtifactStore(
-      this.coreDb,
+    const resolvedArtifactDir =
       opts.artifactDir ??
-        (opts.dbPath === ":memory:"
-          ? join(tmpdir(), `nous-artifacts-${randomUUID().slice(0, 8)}`)
-          : `${opts.dbPath}.artifacts`),
-      hmacSecret,
-    );
-    this.knowledge = new KnowledgeRegistry(
+      (opts.dbPath === ":memory:"
+        ? join(tmpdir(), `nous-artifacts-${randomUUID().slice(0, 8)}`)
+        : `${opts.dbPath}.artifacts`);
+    if (!opts.artifactDir && opts.dbPath === ":memory:") {
+      this.ephemeralTempDirs.push(resolvedArtifactDir);
+    }
+    this.artifacts = new ArtifactStore(this.coreDb, resolvedArtifactDir, hmacSecret);
+
+    const resolvedKnowledgeDir =
       opts.knowledgeDir ??
-        (opts.dbPath === ":memory:"
-          ? join(tmpdir(), `nous-knowledge-${randomUUID().slice(0, 8)}`)
-          : `${opts.dbPath}.knowledge`),
-      { externalSkillDirs: opts.externalSkillDirs },
-    );
+      (opts.dbPath === ":memory:"
+        ? join(tmpdir(), `nous-knowledge-${randomUUID().slice(0, 8)}`)
+        : `${opts.dbPath}.knowledge`);
+    if (!opts.knowledgeDir && opts.dbPath === ":memory:") {
+      this.ephemeralTempDirs.push(resolvedKnowledgeDir);
+    }
+    this.knowledge = new KnowledgeRegistry(resolvedKnowledgeDir, {
+      externalSkillDirs: opts.externalSkillDirs,
+    });
     const sanitizedToolOrchestrator = new Proxy(this.orchestrator, {
       get: (target, prop, receiver) => {
         if (prop === "recordApprovalRequest") {
@@ -2560,6 +2567,13 @@ export class HubServer {
       this.server = null;
     }
     this.coreDb.close();
+    for (const dir of this.ephemeralTempDirs.splice(0)) {
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // Best-effort cleanup of ephemeral :memory: temp directories
+      }
+    }
   }
 
   public isNodeConnected(nodeId: string): boolean {
@@ -8114,7 +8128,7 @@ export class HubServer {
       },
     );
 
-    // ---------- Part D (v0.7.4): Native Desktop CUA MCP Tools (11 L1 tools with async per-app L2 scoping) ----------
+    // ---------- Part D (v0.7.4): Native Desktop CUA MCP Tools (12 L1 tools with async per-app L2 scoping) ----------
 
     const resolveComputerNodeId = (args: Record<string, unknown>, sessionId: string): string => {
       const sess = this.orchestrator.getSession(sessionId);
@@ -8142,25 +8156,35 @@ export class HubServer {
       args: Record<string, unknown>,
       ctx: { sessionId: string; isReadOnlyL0: boolean },
       operation: DesktopCuaOperation,
-      opts?: { detail?: string; validateArgs?: () => void },
+      opts?: { detail?: string; validateArgs?: () => void; targetKind?: "window" | "app" },
     ): Promise<ControlledToolLevelDecision> => {
       // Hard L0 ceiling must never trigger node preflight RPCs; ControlledToolGateway blocks L1/L2 for L0.
       if (ctx.isReadOnlyL0) {
         return { level: "L1" };
       }
       opts?.validateArgs?.();
-      const windowId = typeof args.windowId === "string" ? args.windowId.trim() : "";
-      if (!windowId) {
-        throw new Error("INVALID_ARGUMENT: `windowId` must be a non-empty string");
-      }
+      const targetKind = opts?.targetKind ?? "window";
+      const windowId =
+        targetKind === "window" && typeof args.windowId === "string" ? args.windowId.trim() : "";
       const appId =
         typeof args.appId === "string" && args.appId.trim().length > 0 ? args.appId.trim() : undefined;
+      if (targetKind === "app") {
+        if (!appId) {
+          throw new Error("INVALID_ARGUMENT: `appId` must be a non-empty string");
+        }
+      } else if (!windowId) {
+        throw new Error("INVALID_ARGUMENT: `windowId` must be a non-empty string");
+      }
       const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
-      const preflightParams = DesktopCuaPreflightParamsSchema.parse({
-        windowId,
-        ...(appId ? { appId } : {}),
-        operation,
-      });
+      const preflightParams = DesktopCuaPreflightParamsSchema.parse(
+        targetKind === "app"
+          ? { appId, operation }
+          : {
+              windowId,
+              ...(appId ? { appId } : {}),
+              operation,
+            },
+      );
       const rawPreflight = await this.callDesktopCuaRpc<unknown>(
         targetNodeId,
         "computer.preflight",
@@ -8171,11 +8195,18 @@ export class HubServer {
 
       if (preflight.policyDecision === "deny" || !preflight.allowed) {
         const reason: DesktopCuaErrorCode = preflight.reason ?? "APP_NOT_ALLOWLISTED";
-        const targetLabel = preflight.app?.appId ?? windowId;
+        const targetLabel = preflight.app?.appId ?? (targetKind === "app" ? appId! : windowId);
         throw new DesktopCuaHubError(
           reason,
           `Desktop CUA ${operation} blocked for "${targetLabel}"`,
-          { windowId, ...(preflight.app?.appId ? { appId: preflight.app.appId } : {}) },
+          {
+            ...(windowId ? { windowId } : {}),
+            ...(preflight.app?.appId
+              ? { appId: preflight.app.appId }
+              : appId
+                ? { appId }
+                : {}),
+          },
         );
       }
 
@@ -8838,6 +8869,62 @@ export class HubServer {
                 );
               }
             },
+          }),
+      },
+    );
+
+    // 12. L1 / per-app L2: Launch a desktop application by appId (app name / Bundle ID / .desktop ID / executable path)
+    this.tools.registerTool(
+      {
+        name: "nous_computer_launch_app",
+        description:
+          "Launch a desktop application by appId (app name, macOS Bundle ID, Linux .desktop ID, or executable path). Allowlisted apps with allowWrite=true run at L1; unlisted or read-only allowlisted apps escalate to per-app L2 approval or are denied; hard-denylisted apps are unconditionally blocked.",
+        level: "L1",
+        inputSchema: {
+          type: "object",
+          properties: {
+            nodeId: { type: "string", description: "Optional target Node ID (defaults to current session's Node)" },
+            appId: {
+              type: "string",
+              description:
+                "Target application identifier to launch (app name, macOS Bundle ID, Linux .desktop ID, or executable path)",
+            },
+          },
+          required: ["appId"],
+        },
+      },
+      async (args, ctx) => {
+        const targetNodeId = resolveComputerNodeId(args, ctx.sessionId);
+        const appId = typeof args.appId === "string" ? args.appId.trim() : "";
+        if (!appId) {
+          throw new Error("INVALID_ARGUMENT: `appId` must be a non-empty string");
+        }
+        const params = DesktopCuaActionParamsSchema.parse({
+          action: "launch_app",
+          appId,
+        });
+        const raw = await this.callDesktopCuaRpc<DesktopCuaActionResult>(
+          targetNodeId,
+          "computer.action",
+          params,
+          { timeoutMs: 30_000 },
+        );
+        const parsed = DesktopCuaActionResultSchema.parse(raw);
+        return { nodeId: targetNodeId, ...parsed };
+      },
+      (args) => {
+        const safeAppId = typeof args.appId === "string" ? args.appId.trim() : "";
+        return {
+          summary: `Desktop CUA launch_app "${safeAppId}"`,
+          commandPreview: `nous_computer_launch_app(appId=${safeAppId})`,
+          matchedSnippet: `launch_app:${safeAppId}`,
+        };
+      },
+      {
+        resolveLevel: (args, ctx) =>
+          resolveDesktopCuaLevel(args, ctx, "write", {
+            targetKind: "app",
+            detail: "launch_app",
           }),
       },
     );

@@ -1,3 +1,6 @@
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import WebSocket from "ws";
 import { describe, expect, it } from "vitest";
 import {
@@ -59,8 +62,11 @@ describe("@nous/hub", () => {
   });
 
   it("enforces minimal /health, mandatory Bearer & HttpOnly cookie auth on /api/v1/* and /ws/ui, and strict CORS allowlist", async () => {
+    const workRoot = mkdtempSync(join(tmpdir(), "nous-hub-auth-"));
     const hub = new HubServer({
       dbPath: ":memory:",
+      artifactDir: join(workRoot, "artifacts"),
+      knowledgeDir: join(workRoot, "knowledge"),
       apiToken: "nous_test_secret_token_12345",
       allowedOrigins: ["http://192.168.10.20:8787"],
     });
@@ -171,6 +177,25 @@ describe("@nous/hub", () => {
       expect(wsCookieHello.scope).toBe("system");
     } finally {
       await hub.stop();
+      rmSync(workRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
+  });
+
+  it("cleans up ephemeral :memory: artifact and knowledge temp dirs on HubServer.stop()", async () => {
+    const hub = new HubServer({
+      dbPath: ":memory:",
+      port: 0,
+      outboxPollMs: 60_000,
+    });
+    const knowledgeDir = hub.knowledge.rootDir;
+    await hub.start();
+    const stored = hub.artifacts.put({ data: Buffer.from("tmp-check"), mimeType: "text/plain" });
+    const artifactDir = dirname(stored.storagePath);
+    expect(existsSync(artifactDir)).toBe(true);
+    expect(existsSync(knowledgeDir)).toBe(true);
+
+    await hub.stop();
+    expect(existsSync(artifactDir)).toBe(false);
+    expect(existsSync(knowledgeDir)).toBe(false);
   });
 });

@@ -45,7 +45,11 @@ describe("Hub Web Bundle manifest & file distribution endpoints", () => {
       await s.stop().catch(() => undefined);
     }
     for (const d of dirs.splice(0)) {
-      rmSync(d, { recursive: true, force: true });
+      try {
+        rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      } catch {
+        // ignore
+      }
     }
   });
 

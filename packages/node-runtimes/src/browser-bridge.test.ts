@@ -24,13 +24,17 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
 
   afterEach(async () => {
     for (const fn of cleanups.splice(0).reverse()) {
-      await fn();
+      try {
+        await fn();
+      } catch {
+        // Ensure remaining teardown steps (bridge.dispose, rmSync) still run
+      }
     }
   });
 
   it("manages 1-Profile Multi-Tab Lease Pool, SSO health probes, and STRICT end-to-end ack forwarding (offline)", async () => {
     const profilesDir = join(tmpdir(), `nous-bp-mock-${Date.now()}`);
-    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     // Spin up a local fake agent-browser stream WS server that checks ack pacing!
     const receivedOnStream: Array<Record<string, unknown>> = [];
@@ -172,7 +176,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     if (!abBin || !chromeBin) return;
 
     const profilesDir = join(tmpdir(), `nous-bp-real-${Date.now()}`);
-    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     // Tiny local test page for real Chrome
     const server = createServer((_req, res) => {
@@ -382,7 +386,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
 
   it("v0.7.3 B2: acquires first tab via about:blank without duplicating startUrl, closes ONLY blank tab, preserves active tabs when daemon alive, and assigns monotonic tabIndex", async () => {
     const profilesDir = join(tmpdir(), `nous-bp-b2-${Date.now()}`);
-    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     let daemonRunning = false;
     let nextTargetSeq = 1;
@@ -527,7 +531,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     if (!abBin || !chromeBin) return;
 
     const profilesDir = join(tmpdir(), `nous-bp-b2-real-${Date.now()}`);
-    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     let hitCount = 0;
     const server = createServer((req, res) => {
@@ -578,7 +582,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
 
   it("v0.7.3 B3: validates all 23 structured actions argv shapes, Step 0 quirks, screenshot cleanup/limit, network safe-projection, and flag injection guards", async () => {
     const profilesDir = join(tmpdir(), `nous-bp-23-${Date.now()}`);
-    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     const actionCalls: string[][] = [];
     let lastScreenshotPath: string | null = null;
@@ -899,7 +903,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     const base = join(tmpdir(), `nous-bp-sec-${Date.now()}`);
     const workProfiles = join(base, "work", "browser-profiles");
     const homeProfiles = join(base, "home", "browser-profiles");
-    cleanups.push(() => rmSync(base, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     // 1. Dual-instance physical isolation: work vs home with identical profileId get distinct --session hashes
     const workBridge = new BrowserBridge({ binaryPath: "mock", profilesDir: workProfiles });
@@ -1087,7 +1091,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     const profilesDir = join(base, "profiles");
     mkdirSync(join(profilesDir, "alpha"), { recursive: true });
     writeFileSync(join(profilesDir, "alpha", "Cookies"), Buffer.alloc(1024, 1));
-    cleanups.push(() => rmSync(base, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     // 1. Redaction helpers
     const redactedUrl = redactBrowserUrl(
@@ -1289,7 +1293,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
 
   it("v0.7.3 PR-2: supports multi-viewer independent real-ack streaming, enriched tabs/url/status/pointer/frame_clear, viewer cap, and last-viewer stream disable", async () => {
     const profilesDir = join(tmpdir(), `nous-bp-mv-${Date.now()}`);
-    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     const perClientAcks = new Map<number, number[]>();
     let clientCounter = 0;
@@ -1563,7 +1567,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
 
   it("v0.7.3 PR-2 security: strictly drops upstream command/result/clipboard/console/page_error/unknown WS frames", async () => {
     const profilesDir = join(tmpdir(), `nous-bp-allowlist-${Date.now()}`);
-    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     await new Promise<void>((r) => wss.once("listening", () => r()));
@@ -1648,7 +1652,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     const base = join(tmpdir(), `nous-bp-insert-${Date.now()}`);
     const profilesDir = join(base, "profiles");
     mkdirSync(base, { recursive: true });
-    cleanups.push(() => rmSync(base, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     const receivedWs: Array<Record<string, unknown>> = [];
     const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
@@ -1859,7 +1863,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
 
   it("v0.7.3 PR-2 control: lock-free pauseLease/resumeLease, focusTab, closeTab, navigateProfile, and same-tab probeSsoHealth", async () => {
     const profilesDir = join(tmpdir(), `nous-bp-ctrl-${Date.now()}`);
-    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     let releaseSlowAction!: () => void;
     let slowActionStarted!: () => void;
@@ -2054,7 +2058,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
 
   it("skips redundant tab switches on same lease to preserve @eN refs while strictly switching on interleaved leases, focusTab, closeTab, releaseTabLease, probeSsoHealth, and daemon errors", async () => {
     const profilesDir = join(tmpdir(), `nous-bp-tab-track-${Date.now()}`);
-    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     const cmds: string[][] = [];
     const labelByLeaseUrl = new Map<string, string>();
@@ -2285,7 +2289,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
     if (!abBin || !chromeBin) return;
 
     const profilesDir = join(tmpdir(), `nous-bp-refs-real-${Date.now()}`);
-    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(profilesDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     const server = createServer((_req, res) => {
       // Simulate a slight response delay (like busy CI runners / real network) to verify

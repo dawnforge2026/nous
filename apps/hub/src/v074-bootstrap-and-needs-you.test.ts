@@ -36,7 +36,11 @@ describe("v0.7.4 Hub /api/v1/bootstrap, gzip compression, auto-dismiss WS & job 
       await s.stop().catch(() => undefined);
     }
     for (const d of dirs.splice(0)) {
-      rmSync(d, { recursive: true, force: true });
+      try {
+        rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      } catch {
+        // ignore
+      }
     }
   });
 

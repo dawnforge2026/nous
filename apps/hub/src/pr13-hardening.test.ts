@@ -11,12 +11,17 @@ describe("PR #13 HubServer multi-machine hardening (P0-1, P0-2, P0-3, P0-4, P1-4
 
   afterEach(async () => {
     for (const fn of cleanups.splice(0).reverse()) {
-      await fn();
+      try {
+        await fn();
+      } catch {
+        // Ensure remaining teardown steps (hub.stop, rmSync) still run
+      }
     }
   });
 
   it("P0-1: advertises publicBaseUrl (never 0.0.0.0) in MCP config, sandbox allowedDomains, and Artifact downloadUrl", async () => {
     const workRoot = join(tmpdir(), `nous-pr13-p01-${Date.now()}`);
+    cleanups.push(() => rmSync(workRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
     const hub = new HubServer({
       host: "0.0.0.0",
       port: 0,
@@ -27,7 +32,6 @@ describe("PR #13 HubServer multi-machine hardening (P0-1, P0-2, P0-3, P0-4, P1-4
       outboxPollMs: 60_000,
     });
     cleanups.push(() => hub.stop());
-    cleanups.push(() => rmSync(workRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     const started = await hub.start();
     expect(started.baseUrl).toBe("http://198.51.100.10:8787");
@@ -100,6 +104,7 @@ describe("PR #13 HubServer multi-machine hardening (P0-1, P0-2, P0-3, P0-4, P1-4
       host: "0.0.0.0",
       port: 0,
       dbPath: ":memory:",
+      artifactDir: join(workRoot, "artifacts-2"),
       knowledgeDir: join(workRoot, "knowledge-2"),
       outboxPollMs: 60_000,
     });
@@ -293,6 +298,7 @@ describe("PR #13 HubServer multi-machine hardening (P0-1, P0-2, P0-3, P0-4, P1-4
 
   it("P0-3 & P1-4: allows LAN same-origin Host WS/CORS while rejecting cross-origin evil sites, and blocks sibling static dir prefixes", async () => {
     const workRoot = join(tmpdir(), `nous-pr13-p03-${Date.now()}`);
+    cleanups.push(() => rmSync(workRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
     const webDist = join(workRoot, "dist");
     const siblingSecretDir = join(workRoot, "dist-secret");
     mkdirSync(webDist, { recursive: true });
@@ -304,12 +310,12 @@ describe("PR #13 HubServer multi-machine hardening (P0-1, P0-2, P0-3, P0-4, P1-4
       host: "0.0.0.0",
       port: 0,
       dbPath: ":memory:",
+      artifactDir: join(workRoot, "artifacts"),
       knowledgeDir: join(workRoot, "knowledge"),
       webDistDir: webDist,
       outboxPollMs: 60_000,
     });
     cleanups.push(() => hub.stop());
-    cleanups.push(() => rmSync(workRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
 
     const started = await hub.start();
 

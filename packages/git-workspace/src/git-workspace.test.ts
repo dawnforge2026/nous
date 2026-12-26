@@ -48,7 +48,11 @@ describe("@nous/git-workspace", () => {
 
   afterEach(() => {
     for (const d of dirs.splice(0)) {
-      rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      try {
+        rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      } catch {
+        // Ensure remaining temp dirs still get cleaned up
+      }
     }
   });
 

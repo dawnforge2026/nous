@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, rmdirSync, rmSync, statSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, posix as pathPosix, resolve, win32 as pathWin32 } from "node:path";
@@ -652,6 +652,17 @@ function resolveManagedAppBundleSocket(
     socketPath: pathPosix.join(ephemeralDir, "cua.sock"),
     cleanupSocketDir: ephemeralDir,
   };
+}
+
+function cleanupEmptyManagedTmpSocketDir(socketPath: string): void {
+  const dir = dirname(socketPath);
+  if (/^\/tmp\/nous-cua-[a-f0-9]{12}$/.test(dir)) {
+    try {
+      rmdirSync(dir);
+    } catch {
+      // Ignore if non-empty (another daemon using the same fallback dir) or already removed
+    }
+  }
 }
 
 function isPidAlive(pid: number): boolean {
@@ -2463,6 +2474,7 @@ export class DesktopCuaBridge {
           } catch {
             // ignore
           }
+          cleanupEmptyManagedTmpSocketDir(socketPath);
         }
         if (spec.cleanupSocketDir) {
           try {
@@ -2825,6 +2837,7 @@ export class DesktopCuaBridge {
         } catch {
           // ignore
         }
+        cleanupEmptyManagedTmpSocketDir(daemon.socketPath);
       }
       if (daemon.cleanupSocketDir) {
         try {
