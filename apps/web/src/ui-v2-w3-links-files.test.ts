@@ -523,8 +523,10 @@ describe("UI v2 Wave 3C: No Terminal UI + Cloud Links & Focus-First File Preview
     const filesPaneSrc = readFileSync(
       join(SRC_ROOT, "components", "inspector", "InspectorFilesPane.tsx"),
       "utf8",
+    ).replace(/\r\n/g, "\n");
+    const actionsBlockMatch = /data-testid="file-preview-header-actions"[\s\S]{0,500}?\}\}\s*>/.exec(
+      filesPaneSrc,
     );
-    const actionsBlockMatch = /data-testid="file-preview-header-actions"[\s\S]{0,260}/.exec(filesPaneSrc);
     expect(actionsBlockMatch?.[0]).toContain('maxWidth: "100%"');
     expect(actionsBlockMatch?.[0]).toContain('flexWrap: "wrap"');
     expect(actionsBlockMatch?.[0]).not.toContain("flexShrink: 0");

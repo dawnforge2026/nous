@@ -146,7 +146,10 @@ describe("UI v2 Wave 3B — Widescreen Rail, Scroll Stability, macOS Chrome & Co
   // =========================================================================
 
   it("removes active content-visibility: auto and negative breakout hack from conversation-v2.css", () => {
-    const rawCss = readFileSync(join(SRC_ROOT, "styles", "conversation-v2.css"), "utf8");
+    const rawCss = readFileSync(join(SRC_ROOT, "styles", "conversation-v2.css"), "utf8").replace(
+      /\r\n/g,
+      "\n",
+    );
     const activeCss = stripCssComments(rawCss);
 
     // Zero active paint containment or intrinsic-size eviction on turns
