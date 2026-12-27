@@ -485,6 +485,9 @@ export const BrowserNavigateParamsSchema = z
   });
 export type BrowserNavigateParams = z.infer<typeof BrowserNavigateParamsSchema>;
 
+export const NodeDoctorParamsSchema = z.object({}).default({});
+export type NodeDoctorParams = z.infer<typeof NodeDoctorParamsSchema>;
+
 export const NodeDoctorSyncScopeSchema = z.enum(["browser", "all"]);
 export type NodeDoctorSyncScope = z.infer<typeof NodeDoctorSyncScopeSchema>;
 
@@ -666,6 +669,8 @@ export const ObservatoryOverviewSchema = z.object({
       capabilities: NodeCapabilitiesSchema,
       cpuLoadPct: z.number().min(0).max(100).nullable().optional(),
       memoryUsedMb: z.number().nonnegative().nullable().optional(),
+      memoryTotalMb: z.number().nonnegative().nullable().optional(),
+      readOnlyRoots: z.array(z.string()).optional(),
       agentVersion: z.string().nullable().optional(),
     }),
   ),

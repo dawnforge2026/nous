@@ -1060,9 +1060,13 @@ export function CenterStage({
             hubUrl={hubUrl}
             nodes={nodes}
             projects={projects}
+            sessions={sessions}
             isMacOverlay={isMacOverlay}
             topBarLeftInset={centerTopBarLeftInset}
             onOpenProject={(pid) => onNavigateAndCloseDrawer({ kind: "project", projectId: pid })}
+            onOpenSession={(sid) =>
+              void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
+            }
             onRefreshNodes={onRefreshNodes}
           />
         )}

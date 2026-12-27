@@ -3,7 +3,10 @@ import type { Hono } from "hono";
 import { GuardrailError } from "@nous/core-engine";
 import { redactSecrets } from "@nous/knowledge";
 import { HostExecParamsSchema, NodeDoctorSyncParamsSchema } from "@nous/protocol";
-import { extractDoctorSyncResponse } from "../browser-takeover-helpers.js";
+import {
+  extractDoctorReportResponse,
+  extractDoctorSyncResponse,
+} from "../browser-takeover-helpers.js";
 import type { HubContext } from "../context.js";
 import { NodeRpcError } from "../desktop-cua-helpers.js";
 import { BROWSER_TIMEOUT_RE } from "../utils/browser-lease-registry.js";
@@ -150,6 +153,47 @@ export function registerNodeRoutes(app: Hono, ctx: HubContext): void {
       timeoutMs: body.timeoutMs + 5000,
     });
     return c.json(result);
+  });
+
+  // Owner-only control plane REST API (NEVER registered in ControlledToolGateway / MCP!)
+  app.post("/api/v1/nodes/:nodeId/doctor", async (c) => {
+    const nodeId = c.req.param("nodeId");
+    if (!ctx.nodeBridge.isNodeConnected(nodeId)) {
+      return c.json({ error: "NODE_OFFLINE", message: `Node "${nodeId}" is offline` }, 503);
+    }
+    try {
+      const raw = await ctx.nodeBridge.callNodeRpc<unknown>(nodeId, "node.doctor", {}, {
+        priority: "control",
+        timeoutMs: 60_000,
+      });
+      const extracted = extractDoctorReportResponse(raw);
+      let latestCaps = extracted.capabilities;
+      if (extracted.capabilities) {
+        const updated = ctx.services.browser.applyNodeCapabilitiesUpdate(
+          nodeId,
+          extracted.capabilities,
+        );
+        if (updated) {
+          latestCaps = updated.capabilities;
+        }
+      }
+      return c.json({
+        ok: true,
+        report: extracted.report,
+        ...(latestCaps ? { capabilities: latestCaps } : {}),
+      });
+    } catch (err) {
+      if (err instanceof NodeNotConnectedError) {
+        return c.json({ error: "NODE_OFFLINE", message: redactSecrets(err.message) }, 503);
+      }
+      if (err instanceof Error && BROWSER_TIMEOUT_RE.test(err.message)) {
+        return c.json({ error: "DOCTOR_TIMEOUT", message: redactSecrets(err.message) }, 504);
+      }
+      if (err instanceof NodeRpcError) {
+        return c.json({ error: "DOCTOR_FAILED", message: redactSecrets(err.message) }, 502);
+      }
+      throw err;
+    }
   });
 
   // Owner-only control plane REST API (NEVER registered in ControlledToolGateway / MCP!)

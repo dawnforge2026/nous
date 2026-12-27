@@ -537,9 +537,11 @@ export class CoreOrchestrator {
     publicKey: string;
     capabilities: NodeCapabilities;
     allowedRoots?: string[];
+    readOnlyRoots?: string[];
     status?: "online" | "offline" | "draining";
     cpuLoadPct?: number | null;
     memoryUsedMb?: number | null;
+    memoryTotalMb?: number | null;
     agentVersion?: string | null;
   }): NodeRecord {
     return this.nodes.upsertNode(params);

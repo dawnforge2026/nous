@@ -150,6 +150,8 @@ export interface NodeWsBridgeCallbacks {
       lastHeartbeat?: number;
       cpuLoadPct?: number | null;
       memoryUsedMb?: number | null;
+      memoryTotalMb?: number | null;
+      readOnlyRoots?: string[];
       agentVersion?: string | null;
       action?: string;
       offlineDismissedAt?: number | null;
@@ -608,7 +610,11 @@ export class NodeWsBridge implements NodeTransportBridge {
           publicKey: expectedPubKey,
           capabilities: reg.data.capabilities,
           allowedRoots: reg.data.allowedRoots,
+          readOnlyRoots: reg.data.readOnlyRoots,
           status: "online",
+          ...(reg.data.memoryTotalMb !== undefined
+            ? { memoryTotalMb: reg.data.memoryTotalMb }
+            : {}),
           ...(reg.data.agentVersion ? { agentVersion: reg.data.agentVersion } : {}),
         });
 
@@ -659,6 +665,8 @@ export class NodeWsBridge implements NodeTransportBridge {
           lastHeartbeat: registeredNode.lastHeartbeat,
           cpuLoadPct: registeredNode.cpuLoadPct ?? null,
           memoryUsedMb: registeredNode.memoryUsedMb ?? null,
+          memoryTotalMb: registeredNode.memoryTotalMb ?? null,
+          readOnlyRoots: registeredNode.readOnlyRoots ?? [],
           agentVersion: registeredNode.agentVersion ?? null,
         });
 
@@ -714,6 +722,9 @@ export class NodeWsBridge implements NodeTransportBridge {
             this.opts.orchestrator.touchNodeHeartbeat(authedNodeId, now, {
               ...(hb.data.cpuLoadPct !== undefined ? { cpuLoadPct: hb.data.cpuLoadPct } : {}),
               ...(hb.data.memoryUsedMb !== undefined ? { memoryUsedMb: hb.data.memoryUsedMb } : {}),
+              ...(hb.data.memoryTotalMb !== undefined
+                ? { memoryTotalMb: hb.data.memoryTotalMb }
+                : {}),
               ...(hb.data.agentVersion !== undefined ? { agentVersion: hb.data.agentVersion } : {}),
             });
             const updatedNode = this.opts.orchestrator.getNode(authedNodeId);
@@ -721,6 +732,7 @@ export class NodeWsBridge implements NodeTransportBridge {
               lastHeartbeat: updatedNode?.lastHeartbeat ?? now,
               cpuLoadPct: updatedNode?.cpuLoadPct ?? null,
               memoryUsedMb: updatedNode?.memoryUsedMb ?? null,
+              memoryTotalMb: updatedNode?.memoryTotalMb ?? null,
               agentVersion: updatedNode?.agentVersion ?? null,
             });
           }

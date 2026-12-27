@@ -37,6 +37,7 @@ import {
   normalizeHerdrTerminalState,
   probeBrowserCapabilities,
   redactBrowserText,
+  runDoctor,
   syncManifestDependencies,
   type BrowserBridgeOptions,
   type DesktopCuaPolicyInput,
@@ -71,6 +72,7 @@ import {
   HostExecParamsSchema,
   isToolCallMutating,
   mergeApprovalRulesConfig,
+  NodeDoctorParamsSchema,
   NodeDoctorSyncParamsSchema,
   parseApprovalTargetScope,
   PtyAttachParamsSchema,
@@ -856,6 +858,12 @@ export class NodeAgent {
       }
     }
 
+    const rawTotalMem = totalmem();
+    const memoryTotalMb =
+      Number.isFinite(rawTotalMem) && rawTotalMem > 0
+        ? Math.round(rawTotalMem / (1024 * 1024))
+        : undefined;
+
     this.sendJson({
       jsonrpc: "2.0",
       id: "register-handshake",
@@ -876,6 +884,7 @@ export class NodeAgent {
         activeBrowserLeases: this.browser.listLeases(),
         challengeSignature: sig,
         agentVersion: this.agentVersion,
+        ...(memoryTotalMb !== undefined ? { memoryTotalMb } : {}),
         ...(this.enrollToken ? { enrollToken: this.enrollToken } : {}),
       },
     });
@@ -894,7 +903,11 @@ export class NodeAgent {
     }, delay);
   }
 
-  private sampleSystemTelemetry(): { cpuLoadPct?: number; memoryUsedMb?: number } {
+  private sampleSystemTelemetry(): {
+    cpuLoadPct?: number;
+    memoryUsedMb?: number;
+    memoryTotalMb?: number;
+  } {
     let cpuLoadPct: number | undefined;
     const currCpu = readCpuTimesSnapshot();
     const prevCpu = this.lastCpuSample;
@@ -923,6 +936,10 @@ export class NodeAgent {
 
     const totalMem = totalmem();
     const freeMem = freemem();
+    const memoryTotalMb =
+      Number.isFinite(totalMem) && totalMem > 0
+        ? Math.round(totalMem / (1024 * 1024))
+        : undefined;
     const memoryUsedMb =
       Number.isFinite(totalMem) && Number.isFinite(freeMem) && totalMem >= freeMem
         ? Math.round((totalMem - freeMem) / (1024 * 1024))
@@ -931,6 +948,7 @@ export class NodeAgent {
     return {
       ...(cpuLoadPct !== undefined ? { cpuLoadPct } : {}),
       ...(Number.isFinite(memoryUsedMb) && memoryUsedMb >= 0 ? { memoryUsedMb } : {}),
+      ...(memoryTotalMb !== undefined ? { memoryTotalMb } : {}),
     };
   }
 
@@ -945,6 +963,7 @@ export class NodeAgent {
         timestamp: Date.now(),
         ...(telemetry.cpuLoadPct !== undefined ? { cpuLoadPct: telemetry.cpuLoadPct } : {}),
         ...(telemetry.memoryUsedMb !== undefined ? { memoryUsedMb: telemetry.memoryUsedMb } : {}),
+        ...(telemetry.memoryTotalMb !== undefined ? { memoryTotalMb: telemetry.memoryTotalMb } : {}),
         agentVersion: this.agentVersion,
         activeRuns: this.listActiveRuns(),
       },
@@ -2519,7 +2538,31 @@ export class NodeAgent {
           return;
         }
 
-        // ---------- Owner-only Node Doctor Dependency Sync RPC ----------
+        // ---------- Owner-only Node Doctor Diagnostics & Dependency Sync RPC ----------
+
+        case "node.doctor": {
+          NodeDoctorParamsSchema.parse(params ?? {});
+          const report = await runDoctor({
+            ...(this.browserExtraBinDirs.length > 0
+              ? { extraBinDirs: this.browserExtraBinDirs }
+              : {}),
+          });
+          const capabilities = await this.buildLiveCapabilities({ refreshDesktopCua: true });
+          if (!this.stopped && this.ws === ws && ws.readyState === WebSocket.OPEN) {
+            this.sendJson({
+              jsonrpc: "2.0",
+              priority: "control",
+              method: "node.capabilities_update",
+              params: {
+                nodeId: this.identity.nodeId,
+                capabilities,
+                timestamp: Date.now(),
+              },
+            });
+          }
+          replyOk({ report, capabilities });
+          return;
+        }
 
         case "node.doctor_sync": {
           const parsed = NodeDoctorSyncParamsSchema.parse(params ?? {});

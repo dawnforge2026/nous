@@ -166,6 +166,7 @@ export interface SubmitTurnResult {
 export interface NodeTelemetryUpdate {
   cpuLoadPct?: number | null;
   memoryUsedMb?: number | null;
+  memoryTotalMb?: number | null;
   agentVersion?: string | null;
 }
 
@@ -284,9 +285,11 @@ export interface NodeRecord {
   status: "online" | "offline" | "draining";
   capabilities: NodeCapabilities;
   allowedRoots: string[];
+  readOnlyRoots?: string[];
   lastHeartbeat: number;
   cpuLoadPct?: number | null;
   memoryUsedMb?: number | null;
+  memoryTotalMb?: number | null;
   agentVersion?: string | null;
   offlineDismissedAt?: number | null;
 }

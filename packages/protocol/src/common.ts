@@ -392,9 +392,11 @@ export const NodeRecordSchema = z.object({
   status: NodeStatusSchema,
   capabilities: NodeCapabilitiesSchema,
   allowedRoots: z.array(z.string()).default([]),
+  readOnlyRoots: z.array(z.string()).optional(),
   lastHeartbeat: z.number().int().nonnegative(),
   cpuLoadPct: z.number().min(0).max(100).nullable().optional(),
   memoryUsedMb: z.number().nonnegative().nullable().optional(),
+  memoryTotalMb: z.number().nonnegative().nullable().optional(),
   agentVersion: z.string().nullable().optional(),
   offlineDismissedAt: z.number().int().positive().nullable().optional(),
 });
