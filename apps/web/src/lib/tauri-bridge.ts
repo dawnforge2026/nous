@@ -136,6 +136,23 @@ export function isTauriDesktop(): boolean {
   return Boolean(getTauriInternals()?.invoke);
 }
 
+/**
+ * Returns `true` when primary-window-only desktop effects (tray status/pending count,
+ * dock/taskbar badge count, and OS native notifications) must be suppressed:
+ * - While on Tauri desktop before `getDesktopRuntimeInfo()` resolves (`desktopInfo === null`),
+ *   preventing secondary pop-out windows from emitting mount-time IPC writes before
+ *   `isSecondaryWindow` is known.
+ * - Whenever `desktopInfo?.isSecondaryWindow === true`.
+ */
+export function shouldSuppressPrimaryDesktopEffects(
+  desktopInfo: Pick<DesktopRuntimeInfo, "isSecondaryWindow"> | null | undefined,
+  isDesktop: boolean = isTauriDesktop(),
+): boolean {
+  if (desktopInfo?.isSecondaryWindow) return true;
+  if (isDesktop && !desktopInfo) return true;
+  return false;
+}
+
 export async function getDesktopRuntimeInfo(): Promise<DesktopRuntimeInfo | null> {
   const internals = getTauriInternals();
   if (!internals?.invoke) return null;

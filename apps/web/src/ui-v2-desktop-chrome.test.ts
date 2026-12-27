@@ -33,6 +33,7 @@ import {
   openRouteWindow,
   setTrayStatus,
   setWindowAlwaysOnTop,
+  shouldSuppressPrimaryDesktopEffects,
   startDesktopWindowDragging,
   subscribeDesktopNavigateRoute,
   toggleMaximizeDesktopWindow,
@@ -329,7 +330,14 @@ describe("UI v2 Desktop Native Chrome (Windows Custom Titlebar, macOS Vibrancy, 
     const invoke = vi.fn(async () => true);
     restoreWindow = mockTauriWindow(invoke);
 
-    // Secondary window (`isSecondaryWindow: true`) suppresses all global desktop writes
+    // Secondary window (`isSecondaryWindow: true`) AND unresolved Tauri boot (`desktopInfo === null`)
+    // suppress all global desktop writes so pop-out windows never leak mount-time tray/badge IPCs
+    expect(shouldSuppressPrimaryDesktopEffects(null, true)).toBe(true);
+    expect(shouldSuppressPrimaryDesktopEffects({ isSecondaryWindow: true }, true)).toBe(true);
+    expect(shouldSuppressPrimaryDesktopEffects({ isSecondaryWindow: false }, true)).toBe(false);
+    expect(shouldSuppressPrimaryDesktopEffects({}, true)).toBe(false);
+    expect(shouldSuppressPrimaryDesktopEffects(null, false)).toBe(false);
+
     expect(dispatchPrimaryNativeNotification(true, "Nous · 待你审批", "L2")).toBe(false);
     expect(
       syncPrimaryWindowBadgeCount({

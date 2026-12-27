@@ -28,7 +28,7 @@ import {
   type UiWsRefreshScope,
 } from "./lib/app-routing.js";
 import { macDragRegionProps } from "./lib/platform.js";
-import { isTauriDesktop } from "./lib/tauri-bridge.js";
+import { isTauriDesktop, shouldSuppressPrimaryDesktopEffects } from "./lib/tauri-bridge.js";
 import { ConfirmProvider } from "./components/ConfirmDialog.js";
 import { ConnectHubScreen } from "./components/ConnectHubScreen.js";
 import { RightInspector } from "./components/RightInspector.js";
@@ -119,7 +119,7 @@ function AppShell() {
     onClearLiveOnHubSwitchRef,
   });
 
-  const isSecondaryWindow = Boolean(conn.desktopInfo?.isSecondaryWindow);
+  const isSecondaryWindow = shouldSuppressPrimaryDesktopEffects(conn.desktopInfo);
 
   const ws = useHubWebSocket({
     hubUrl: conn.hubUrl,
