@@ -380,6 +380,7 @@ function AppShell() {
       liveThinkingBySession={ws.liveThinkingBySession}
       liveStepUsageBySession={ws.liveStepUsageBySession}
       liveStreamRateBySession={ws.liveStreamRateBySession}
+      liveDurableEventsBySession={ws.liveDurableEventsBySession}
       liveRolloverEvent={ws.liveRolloverEvent}
       eventTick={ws.eventTick}
       takeoverEventTick={ws.takeoverEventTick}

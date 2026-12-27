@@ -1,5 +1,6 @@
 import { memo, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
@@ -8,12 +9,14 @@ import {
   FolderGit2,
   GitCompare,
   GitFork,
+  Info,
   Loader2,
   MessageSquareShare,
   OctagonX,
   Pencil,
   RefreshCw,
   RotateCcw,
+  ShieldAlert,
   Sparkles,
   Zap,
 } from "lucide-react";
@@ -43,6 +46,7 @@ import {
   computeCacheHitPercent,
   extractQuickReplyOptions,
   formatDurationHuman,
+  formatPolicyRejectionLabel,
   getSessionStatusMeta,
   parseChannelMessage,
   parseChildReport,
@@ -588,7 +592,10 @@ function ConversationTurnBlockInner({
   const isStreamingThisTurn =
     isCurrentSegment && liveAttachesToLastTurn && turn.turnIndex === lastTurnIndex;
 
-  const phasedTimeline = buildPhasedChronologicalBlocks(turn, turnEvents);
+  const phasedTimeline = buildPhasedChronologicalBlocks(turn, turnEvents, {
+    isStreamingLiveText: Boolean(isStreamingThisTurn && liveText.trim().length > 0),
+    streamingElapsedMs: runningElapsedMs,
+  });
   const chronologicalBlocks = phasedTimeline.blocks;
   const inlineChronologicalBlocks = chronologicalBlocks.filter(
     (block): block is Exclude<(typeof chronologicalBlocks)[number], { kind: "decision" }> =>
@@ -601,6 +608,28 @@ function ConversationTurnBlockInner({
   const extractedFinal = turn.assistantFinal
     ? extractQuickReplyOptions(turn.assistantFinal.finalText)
     : null;
+  const hasSettledFinalText = Boolean(
+    turn.assistantFinal && extractedFinal && extractedFinal.cleanedMarkdown.trim().length > 0,
+  );
+  const hasSettledFinalArtifacts = Boolean(
+    turn.assistantFinal?.artifacts && turn.assistantFinal.artifacts.length > 0,
+  );
+  const isEmptySettledFinal = Boolean(
+    !isStreamingThisTurn &&
+      turn.assistantFinal &&
+      !hasSettledFinalText &&
+      !hasSettledFinalArtifacts &&
+      !turn.error &&
+      !turn.cancelled,
+  );
+  const policyRejections = turn.assistantFinal?.policyRejections ?? [];
+  const hasErroredTools = turn.tools.some((t) => Boolean(t.isError));
+  const emptyDiagnosticKind: "policy_rejection" | "tool_error" | "empty" =
+    policyRejections.length > 0
+      ? "policy_rejection"
+      : hasErroredTools
+        ? "tool_error"
+        : "empty";
   const showQuickReplies = Boolean(
     isCurrentSegment &&
       !readOnly &&
@@ -1296,19 +1325,23 @@ function ConversationTurnBlockInner({
           )}
 
           {/* 4. Assistant Text (stable in-place Markdown handoff from live streaming -> persisted final) */}
-          {!isStreamingThisTurn &&
-            turn.assistantFinal &&
-            extractedFinal &&
-            phasedTimeline.shouldShowFinalPhaseAnchor &&
-            phasedTimeline.finalPhaseAnchor && (
+          {phasedTimeline.shouldShowFinalPhaseAnchor &&
+            ((isStreamingThisTurn && liveText.trim().length > 0) ||
+              (!isStreamingThisTurn &&
+                Boolean(turn.assistantFinal) &&
+                (hasSettledFinalText || hasSettledFinalArtifacts))) && (
               <div
+                key="turn-final-phase-anchor"
                 data-testid="phased-narration-anchor"
-                data-phase-kind="final"
+                data-phase-kind={isStreamingThisTurn ? "streaming" : "final"}
                 style={{
                   display: "flex",
                   alignItems: "center",
                   gap: 8,
+                  height: 24,
+                  minHeight: 24,
                   fontSize: 11,
+                  lineHeight: "16px",
                   color: "var(--text-muted)",
                 }}
               >
@@ -1317,19 +1350,25 @@ function ConversationTurnBlockInner({
                     display: "inline-flex",
                     alignItems: "center",
                     gap: 5,
-                    padding: "2px 8px",
+                    height: 24,
+                    padding: "0 8px",
                     borderRadius: 999,
                     border: "1px solid var(--border-hairline)",
                     background: "var(--bg-subtle)",
                     fontWeight: 500,
                     whiteSpace: "nowrap",
+                    boxSizing: "border-box",
                   }}
                 >
                   <Clock size={10} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
                   <span>
-                    {phasedTimeline.narrationCount > 0 ? "最终答复" : "阶段回复"}
+                    {isStreamingThisTurn
+                      ? "正在回复"
+                      : phasedTimeline.narrationCount > 0
+                        ? "最终答复"
+                        : "阶段回复"}
                   </span>
-                  {phasedTimeline.finalPhaseAnchor.combined && (
+                  {!isStreamingThisTurn && phasedTimeline.finalPhaseAnchor?.combined && (
                     <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
                       · {phasedTimeline.finalPhaseAnchor.combined}
                     </span>
@@ -1358,7 +1397,7 @@ function ConversationTurnBlockInner({
                 linkContext={linkContext}
               />
             </div>
-          ) : !isStreamingThisTurn && turn.assistantFinal && extractedFinal ? (
+          ) : !isStreamingThisTurn && turn.assistantFinal && extractedFinal && hasSettledFinalText ? (
             <div key="turn-assistant-body" className="nous-assistant-body">
               <MarkdownRenderer
                 content={extractedFinal.cleanedMarkdown}
@@ -1367,6 +1406,172 @@ function ConversationTurnBlockInner({
                 onFileClick={onOpenFile}
                 linkContext={linkContext}
               />
+            </div>
+          ) : isEmptySettledFinal ? (
+            <div
+              key="turn-empty-diagnostic"
+              data-testid="empty-turn-diagnostic-card"
+              data-diagnostic-kind={emptyDiagnosticKind}
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 7,
+                padding: "10px 13px",
+                borderRadius: 10,
+                border:
+                  emptyDiagnosticKind === "empty"
+                    ? "1px solid var(--border-hairline)"
+                    : "1px solid color-mix(in srgb, var(--status-warn) 34%, var(--border-hairline))",
+                background:
+                  emptyDiagnosticKind === "empty"
+                    ? "var(--bg-subtle)"
+                    : "color-mix(in srgb, var(--status-warn) 7%, var(--bg-subtle))",
+                color: "var(--text-secondary)",
+                fontSize: 12.5,
+                lineHeight: 1.55,
+              }}
+            >
+              {emptyDiagnosticKind === "policy_rejection" ? (
+                <>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 7,
+                      color: "var(--status-warn)",
+                      fontWeight: 600,
+                    }}
+                  >
+                    <ShieldAlert size={14} style={{ flexShrink: 0 }} />
+                    <span>触发安全策略拦截，本轮提前结束且未返回正文回复</span>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {policyRejections.map((rej, idx) => (
+                      <div
+                        key={`${rej.reason}_${rej.timestamp ?? idx}_${idx}`}
+                        data-testid="empty-turn-policy-rejection-item"
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 3,
+                          padding: "6px 9px",
+                          borderRadius: 8,
+                          background: "var(--bg-surface)",
+                          border: "1px solid var(--border-hairline)",
+                          fontSize: 12,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 6,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                            {formatPolicyRejectionLabel(rej.reason)}
+                          </span>
+                          <span
+                            className="mono"
+                            style={{
+                              fontSize: 10.5,
+                              padding: "1px 6px",
+                              borderRadius: 999,
+                              background: "var(--bg-subtle)",
+                              border: "1px solid var(--border-hairline)",
+                              color: "var(--text-muted)",
+                            }}
+                          >
+                            {rej.reason}
+                          </span>
+                          {rej.toolName && (
+                            <span
+                              className="mono"
+                              style={{ fontSize: 10.5, color: "var(--text-faint)" }}
+                            >
+                              · {rej.toolName}
+                            </span>
+                          )}
+                        </div>
+                        {rej.summary && (
+                          <div
+                            className="mono"
+                            style={{
+                              fontSize: 11.5,
+                              color: "var(--text-secondary)",
+                              wordBreak: "break-word",
+                            }}
+                          >
+                            {rej.summary}
+                          </div>
+                        )}
+                        {rej.matchedPath && (
+                          <div
+                            className="mono"
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              wordBreak: "break-all",
+                            }}
+                          >
+                            受保护路径：{rej.matchedPath}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    你可以展开上方工具执行记录排查详情，或在调整指令与目录权限后点击下方「重试」。
+                  </div>
+                </>
+              ) : emptyDiagnosticKind === "tool_error" ? (
+                <>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 7,
+                      color: "var(--status-warn)",
+                      fontWeight: 600,
+                    }}
+                  >
+                    <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                    <span>本轮因工具执行报错提前结束，未返回正文回复</span>
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    你可以展开上方工具详情查看报错输出，或点击下方「重试」重新执行。
+                  </div>
+                </>
+              ) : (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 7,
+                    color: "var(--text-muted)",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <Info size={14} style={{ flexShrink: 0 }} />
+                  <span>本轮执行已结束，未返回正文内容</span>
+                  {turn.assistantFinal?.stopReason && (
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 10.5,
+                        padding: "1px 6px",
+                        borderRadius: 999,
+                        background: "var(--bg-surface)",
+                        border: "1px solid var(--border-hairline)",
+                        color: "var(--text-faint)",
+                      }}
+                    >
+                      {turn.assistantFinal.stopReason}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           ) : isStreamingThisTurn && !liveThinking && chronologicalBlocks.length === 0 ? (
             <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
@@ -1492,25 +1697,27 @@ function ConversationTurnBlockInner({
                   flexWrap: "wrap",
                 }}
               >
-                <button
-                  type="button"
-                  className="ui-btn ui-btn-ghost ui-btn-xs"
-                  onClick={() =>
-                    void onCopyText(
-                      `${copyPrefix}a_${turn.turnIndex}`,
-                      extractedFinal.cleanedMarkdown,
-                    )
-                  }
-                >
-                  {copiedKey === `${copyPrefix}a_${turn.turnIndex}` ? (
-                    <Check size={12} />
-                  ) : (
-                    <Copy size={12} />
-                  )}
-                  <span>
-                    {copiedKey === `${copyPrefix}a_${turn.turnIndex}` ? "已复制" : "复制"}
-                  </span>
-                </button>
+                {hasSettledFinalText && (
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    onClick={() =>
+                      void onCopyText(
+                        `${copyPrefix}a_${turn.turnIndex}`,
+                        extractedFinal.cleanedMarkdown,
+                      )
+                    }
+                  >
+                    {copiedKey === `${copyPrefix}a_${turn.turnIndex}` ? (
+                      <Check size={12} />
+                    ) : (
+                      <Copy size={12} />
+                    )}
+                    <span>
+                      {copiedKey === `${copyPrefix}a_${turn.turnIndex}` ? "已复制" : "复制"}
+                    </span>
+                  </button>
+                )}
 
                 {!readOnly && !isRunning && parsedChannel && (
                   <button

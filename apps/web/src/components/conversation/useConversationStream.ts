@@ -40,6 +40,8 @@ export interface UseConversationStreamParams {
   childSessions: SessionSummary[];
   liveText: string;
   liveThinking: string;
+  /** Optional terminal durable events hydrated directly from `/ws/ui` before HTTP catch-up resolves. */
+  liveDurableEvents?: readonly DurableEventRecord[];
   eventTick: number;
   lastEventSessionId?: string | null;
   reconnectTick?: number;
@@ -327,9 +329,99 @@ export interface RetainedLiveSnapshot {
 }
 
 /**
+ * Merges directly hydrated WS terminal durable events (`assistant_final`, `usage`, `error`,
+ * `cancelled`) on top of server-fetched `events` for `activeStreamSessionId`.
+ * - Preserves exact array reference when nothing needs merging (zero idle churn).
+ * - Deduplicates by `seq` and `eventId`, giving server-fetched records precedence once HTTP catches up.
+ * - Ignores hydrated events whose `seq <= maxServerSeq` so rolled-back/superseded turns are never re-injected.
+ */
+export function mergeHydratedDurableEvents(
+  serverEvents: readonly DurableEventRecord[],
+  hydratedEvents: readonly DurableEventRecord[] | undefined,
+  activeStreamSessionId: string,
+): DurableEventRecord[] {
+  if (!hydratedEvents || hydratedEvents.length === 0) {
+    return serverEvents as DurableEventRecord[];
+  }
+  const seenSeq = new Set<number>();
+  const seenEventId = new Set<string>();
+  let maxServerSeq = -1;
+  for (const evt of serverEvents) {
+    seenSeq.add(evt.seq);
+    seenEventId.add(evt.eventId);
+    if (evt.seq > maxServerSeq) {
+      maxServerSeq = evt.seq;
+    }
+  }
+  const toAddBySeq = new Map<number, DurableEventRecord>();
+  const addedEventIds = new Set<string>();
+  for (const evt of hydratedEvents) {
+    if (evt.sessionId !== activeStreamSessionId) continue;
+    if (evt.seq <= maxServerSeq) continue;
+    if (seenSeq.has(evt.seq) || seenEventId.has(evt.eventId) || addedEventIds.has(evt.eventId)) {
+      continue;
+    }
+    toAddBySeq.set(evt.seq, evt);
+    addedEventIds.add(evt.eventId);
+  }
+  if (toAddBySeq.size === 0) {
+    return serverEvents as DurableEventRecord[];
+  }
+  return [...serverEvents, ...toAddBySeq.values()].sort((a, b) => a.seq - b.seq);
+}
+
+export interface TurnSettlementSnapshot {
+  sessionId: string;
+  turnIndex: number | null;
+  settled: boolean;
+  wasActive: boolean;
+}
+
+/**
+ * Pure transition guard determining whether the viewport should execute ONE final
+ * bottom-pin (`scrollTop = scrollHeight`) when the active turn transitions from
+ * unsettled -> settled (`assistantFinal`, `error`, or `cancelled`), even after
+ * `isRunning` has already flipped `false`. Strictly returns `false` when the user
+ * is reading history (`userLockedReading`) or scrolled away from the bottom.
+ */
+export function shouldPinBottomOnTurnSettlement(params: {
+  loadingEvents: boolean;
+  prev: TurnSettlementSnapshot | null;
+  activeStreamSessionId: string;
+  currentTurnIndex: number | null;
+  currentSettled: boolean;
+  userAtBottom: boolean;
+  userLockedReading: boolean;
+}): boolean {
+  const {
+    loadingEvents,
+    prev,
+    activeStreamSessionId,
+    currentTurnIndex,
+    currentSettled,
+    userAtBottom,
+    userLockedReading,
+  } = params;
+  if (loadingEvents || !currentSettled || !prev) return false;
+  if (prev.sessionId !== activeStreamSessionId) return false;
+  if (userLockedReading || !userAtBottom) return false;
+  if (prev.turnIndex === currentTurnIndex && !prev.settled) {
+    return true;
+  }
+  if (prev.wasActive && currentTurnIndex !== null && currentTurnIndex !== prev.turnIndex) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Resolves the effective live streaming text/thinking during the async handoff window
  * between WS `assistant_final` clearing live buffers and `fetchSessionEvents` hydrating
- * the durable `turn.assistantFinal`. Prevents any 1-frame empty collapse or layout jump.
+ * the durable `turn.assistantFinal`.
+ *
+ * `text` and `thinking` retention are completely independent:
+ * - Non-empty `liveThinking` / `replayedLiveThinking` NEVER suppresses `retained.text`.
+ * - Non-empty `liveText` NEVER suppresses `retained.thinking`.
  */
 export function resolveRetainedLiveBuffers(params: {
   activeStreamSessionId: string;
@@ -354,34 +446,26 @@ export function resolveRetainedLiveBuffers(params: {
   const isTurnSettled = Boolean(
     lastTurn && (lastTurn.assistantFinal || lastTurn.error || lastTurn.cancelled),
   );
-
-  if (liveText || liveThinking) {
-    return {
-      effectiveLiveText: liveText,
-      effectiveLiveThinking: liveThinking,
-      shouldClearRetained: false,
-    };
-  }
-
-  if (!retained) {
-    return { effectiveLiveText: "", effectiveLiveThinking: "", shouldClearRetained: false };
-  }
-
-  const sameSession = retained.sessionId === activeStreamSessionId;
   const currentTurnIdx = lastTurn ? lastTurn.turnIndex : null;
-  const turnAdvanced =
-    retained.turnIndex !== null &&
-    currentTurnIdx !== null &&
-    currentTurnIdx !== retained.turnIndex;
+  const sameSession = Boolean(retained && retained.sessionId === activeStreamSessionId);
+  const turnAdvanced = Boolean(
+    retained &&
+      retained.turnIndex !== null &&
+      currentTurnIdx !== null &&
+      currentTurnIdx !== retained.turnIndex,
+  );
 
-  if (!sameSession || hasOptimisticMsg || isTurnSettled || turnAdvanced) {
-    return { effectiveLiveText: "", effectiveLiveThinking: "", shouldClearRetained: true };
-  }
+  const canUseRetained = Boolean(
+    retained && sameSession && !hasOptimisticMsg && !isTurnSettled && !turnAdvanced,
+  );
+  const shouldClearRetained = Boolean(
+    retained && (!sameSession || hasOptimisticMsg || isTurnSettled || turnAdvanced),
+  );
 
   return {
-    effectiveLiveText: retained.text,
-    effectiveLiveThinking: retained.thinking,
-    shouldClearRetained: false,
+    effectiveLiveText: liveText || (canUseRetained ? retained!.text : ""),
+    effectiveLiveThinking: liveThinking || (canUseRetained ? retained!.thinking : ""),
+    shouldClearRetained,
   };
 }
 
@@ -391,6 +475,7 @@ export function useConversationStream({
   childSessions,
   liveText,
   liveThinking,
+  liveDurableEvents,
   eventTick,
   lastEventSessionId,
   reconnectTick,
@@ -427,8 +512,12 @@ export function useConversationStream({
   const lastProcessedLiveRolloverKeyRef = useRef<string>("");
 
   const [events, setEvents] = useState<DurableEventRecord[]>([]);
-  const eventsRef = useRef<DurableEventRecord[]>(events);
-  eventsRef.current = events;
+  const effectiveEvents = useMemo(
+    () => mergeHydratedDurableEvents(events, liveDurableEvents, activeStreamSessionId),
+    [events, liveDurableEvents, activeStreamSessionId],
+  );
+  const eventsRef = useRef<DurableEventRecord[]>(effectiveEvents);
+  eventsRef.current = effectiveEvents;
   const [loadingEvents, setLoadingEvents] = useState(true);
   const [hasMoreEvents, setHasMoreEvents] = useState(false);
   const [loadingEarlierEvents, setLoadingEarlierEvents] = useState(false);
@@ -444,6 +533,8 @@ export function useConversationStream({
   const [serverActiveTurnStartedAt, setServerActiveTurnStartedAt] = useState<number | null>(null);
   const [replayedLiveThinking, setReplayedLiveThinking] = useState<string>("");
   const [retainedLive, setRetainedLive] = useState<RetainedLiveSnapshot | null>(null);
+  const retainedLiveRef = useRef<RetainedLiveSnapshot | null>(null);
+  const prevLastTurnSettlementRef = useRef<TurnSettlementSnapshot | null>(null);
   const [flashedTurn, setFlashedTurn] = useState<number | null>(null);
 
   // Smart scroll controller state (fixes StickToBottom hijack & WKWebView scroll jumps)
@@ -456,18 +547,7 @@ export function useConversationStream({
   const initialScrollDoneRef = useRef(false);
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
   const runningStartRef = useRef<number | null>(null);
-
-  const isRunning =
-    isSessionTurnActive(session.status) ||
-    (activeStreamSessionId !== session.id &&
-      Boolean(optimisticMsg || liveText || liveThinking || replayedLiveThinking));
-  const isRunningRef = useRef(isRunning);
-  isRunningRef.current = isRunning;
-
-  const rawLiveThinking = useMemo(
-    () => (isRunning ? mergeLiveThinkingSnapshot(replayedLiveThinking, liveThinking) : liveThinking),
-    [isRunning, replayedLiveThinking, liveThinking],
-  );
+  const isRunningRef = useRef(false);
 
   // Rollover segment awareness for predecessor dropdown & read-only banner (PR-A-P0-3)
   const rolloverChainInfo: RolloverChainInfo = useMemo(() => {
@@ -667,6 +747,9 @@ export function useConversationStream({
       setLoadingEvents(false);
       setActiveStreamSessionId(toSessionId);
       setEvents([]);
+      retainedLiveRef.current = null;
+      setRetainedLive(null);
+      prevLastTurnSettlementRef.current = null;
       userAtBottomRef.current = true;
       userLockedReadingRef.current = false;
 
@@ -731,7 +814,9 @@ export function useConversationStream({
     setOptimisticMsg(null);
     setServerActiveTurnStartedAt(null);
     setReplayedLiveThinking("");
+    retainedLiveRef.current = null;
     setRetainedLive(null);
+    prevLastTurnSettlementRef.current = null;
     runningStartRef.current = null;
     onCleanSessionResetRef.current();
     setShowScrollBottomBtn(false);
@@ -1088,14 +1173,6 @@ export function useConversationStream({
     currentChainGen?.tokens.grossInput,
   ]);
 
-  // Clear replayed live thinking & turn start anchor once the session settles to idle/closed
-  useEffect(() => {
-    if (!isRunning) {
-      setReplayedLiveThinking("");
-      setServerActiveTurnStartedAt(null);
-    }
-  }, [isRunning]);
-
   // Exclude any session belonging to the SAME rollover chain from inline「跨机委派」cards (FE-P1-5)
   const delegationChildSessions = useMemo(
     () =>
@@ -1109,19 +1186,19 @@ export function useConversationStream({
   );
 
   const turns = useMemo(
-    () => buildConversationTimeline(events, delegationChildSessions),
-    [events, delegationChildSessions],
+    () => buildConversationTimeline(effectiveEvents, delegationChildSessions),
+    [effectiveEvents, delegationChildSessions],
   );
 
   const eventsByTurn = useMemo(() => {
     const map = new Map<number, DurableEventRecord[]>();
-    for (const evt of events) {
+    for (const evt of effectiveEvents) {
       const list = map.get(evt.turnIndex);
       if (list) list.push(evt);
       else map.set(evt.turnIndex, [evt]);
     }
     return map;
-  }, [events]);
+  }, [effectiveEvents]);
 
   // Pre-build structured timelines for stitched prior generations
   const priorSegmentTimelines = useMemo(() => {
@@ -1138,6 +1215,77 @@ export function useConversationStream({
   }, [loadedPriorSegments, delegationChildSessions]);
 
   const lastTurn = turns.length > 0 ? turns[turns.length - 1]! : null;
+  const isLastTurnSettled = Boolean(
+    lastTurn && (lastTurn.assistantFinal || lastTurn.error || lastTurn.cancelled),
+  );
+  const currentLastTurnIdx = lastTurn ? lastTurn.turnIndex : null;
+
+  // When a terminal durable event (`assistant_final` / `error` / `cancelled`) hydrates directly
+  // from WS ahead of the debounced `refreshSessions`, `session.status` can still be `"running"`
+  // for 250-400ms. Guard against spawning a ghost standalone streaming shell or leaking stale
+  // `replayedLiveThinking` for a turn that has already settled at the current `session.turnCount`.
+  const isTurnAlreadySettledAtCurrentCount = Boolean(
+    isLastTurnSettled &&
+      lastTurn &&
+      !optimisticMsg &&
+      !liveText &&
+      !liveThinking &&
+      (activeStreamSessionId !== session.id ||
+        session.turnCount <= 0 ||
+        lastTurn.turnIndex >= session.turnCount),
+  );
+  const isSessionRunningRaw =
+    isSessionTurnActive(session.status) ||
+    (activeStreamSessionId !== session.id &&
+      Boolean(optimisticMsg || liveText || liveThinking || replayedLiveThinking));
+  const isRunning = isSessionRunningRaw && !isTurnAlreadySettledAtCurrentCount;
+  isRunningRef.current = isRunning;
+
+  const rawLiveThinking = useMemo(
+    () => (isRunning ? mergeLiveThinkingSnapshot(replayedLiveThinking, liveThinking) : liveThinking),
+    [isRunning, replayedLiveThinking, liveThinking],
+  );
+
+  // Clear replayed live thinking & turn start anchor once the session settles to idle/closed
+  useEffect(() => {
+    if (!isRunning) {
+      setReplayedLiveThinking("");
+      setServerActiveTurnStartedAt(null);
+    }
+  }, [isRunning]);
+
+  // Synchronously capture latest non-empty liveText & rawLiveThinking in a ref during render
+  // (independently!) so even a single-frame burst before WS clear / refreshSessions prune
+  // produces ZERO white-flash frames and non-empty thinking NEVER erases retained text.
+  const prevRetainedRef = retainedLiveRef.current;
+  const prevRetainedMatchesTurn = Boolean(
+    prevRetainedRef &&
+      prevRetainedRef.sessionId === activeStreamSessionId &&
+      !optimisticMsg &&
+      !isLastTurnSettled &&
+      !(
+        prevRetainedRef.turnIndex !== null &&
+        currentLastTurnIdx !== null &&
+        currentLastTurnIdx !== prevRetainedRef.turnIndex
+      ),
+  );
+  if (!prevRetainedMatchesTurn && prevRetainedRef !== null) {
+    retainedLiveRef.current = null;
+  }
+  if (!isLastTurnSettled && !optimisticMsg && (liveText || rawLiveThinking)) {
+    const base = retainedLiveRef.current;
+    const sameBase = Boolean(base && base.sessionId === activeStreamSessionId);
+    const nextText = liveText || (sameBase ? base!.text : "");
+    const nextThinking = rawLiveThinking || (sameBase ? base!.thinking : "");
+    retainedLiveRef.current = {
+      sessionId: activeStreamSessionId,
+      turnIndex: currentLastTurnIdx,
+      text: nextText,
+      thinking: nextThinking,
+    };
+  }
+
+  const effectiveRetainedSnapshot = retainedLiveRef.current ?? retainedLive;
   const {
     effectiveLiveText,
     effectiveLiveThinking,
@@ -1150,43 +1298,45 @@ export function useConversationStream({
         hasOptimisticMsg: Boolean(optimisticMsg),
         liveText,
         liveThinking: rawLiveThinking,
-        retained: retainedLive,
+        retained: effectiveRetainedSnapshot,
       }),
-    [activeStreamSessionId, lastTurn, optimisticMsg, liveText, rawLiveThinking, retainedLive],
+    [
+      activeStreamSessionId,
+      lastTurn,
+      optimisticMsg,
+      liveText,
+      rawLiveThinking,
+      effectiveRetainedSnapshot,
+    ],
   );
 
-  // Capture live buffers while streaming so turn-completion WS->HTTP handoff has ZERO empty frame
+  // Mirror synchronous ref capture into React state solely so the 8s safety guard can clear
+  // genuinely orphaned buffers if durable events were permanently dropped.
   useEffect(() => {
-    const isSettled = Boolean(
-      lastTurn && (lastTurn.assistantFinal || lastTurn.error || lastTurn.cancelled),
-    );
-    if ((liveText || rawLiveThinking) && !isSettled && !optimisticMsg) {
-      const nextTurnIdx = lastTurn ? lastTurn.turnIndex : null;
+    const snap = retainedLiveRef.current;
+    if (snap && !isLastTurnSettled && !optimisticMsg) {
       setRetainedLive((prev) => {
         if (
           prev &&
-          prev.sessionId === activeStreamSessionId &&
-          prev.turnIndex === nextTurnIdx &&
-          prev.text === liveText &&
-          prev.thinking === rawLiveThinking
+          prev.sessionId === snap.sessionId &&
+          prev.turnIndex === snap.turnIndex &&
+          prev.text === snap.text &&
+          prev.thinking === snap.thinking
         ) {
           return prev;
         }
-        return {
-          sessionId: activeStreamSessionId,
-          turnIndex: nextTurnIdx,
-          text: liveText,
-          thinking: rawLiveThinking,
-        };
+        return snap;
       });
       return;
     }
     if (shouldClearRetained && retainedLive !== null) {
+      retainedLiveRef.current = null;
       setRetainedLive(null);
     }
   }, [
     activeStreamSessionId,
-    lastTurn,
+    isLastTurnSettled,
+    currentLastTurnIdx,
     liveText,
     rawLiveThinking,
     optimisticMsg,
@@ -1198,6 +1348,7 @@ export function useConversationStream({
   useEffect(() => {
     if (!retainedLive || isRunning || liveText || rawLiveThinking) return;
     const timer = window.setTimeout(() => {
+      retainedLiveRef.current = null;
       setRetainedLive(null);
     }, 8_000);
     return () => window.clearTimeout(timer);
@@ -1479,6 +1630,45 @@ export function useConversationStream({
     return undefined;
   }, [loadingEvents, highlightTurnIndex, turns.length, onClearHighlightTurn]);
 
+  // Final bottom-pin on active turn settlement (`unsettled -> settled`):
+  // runs synchronously before paint so newly mounted footer actions/telemetry never push a
+  // bottom-pinned user away from the bottom or flash the scroll-to-bottom button, while
+  // preserving strictly 0px scroll drift when the user is reading earlier history.
+  useLayoutEffect(() => {
+    if (loadingEvents) return;
+    const prev = prevLastTurnSettlementRef.current;
+    const shouldPin = shouldPinBottomOnTurnSettlement({
+      loadingEvents,
+      prev,
+      activeStreamSessionId,
+      currentTurnIndex: currentLastTurnIdx,
+      currentSettled: isLastTurnSettled,
+      userAtBottom: userAtBottomRef.current,
+      userLockedReading: userLockedReadingRef.current,
+    });
+    prevLastTurnSettlementRef.current = {
+      sessionId: activeStreamSessionId,
+      turnIndex: currentLastTurnIdx,
+      settled: isLastTurnSettled,
+      wasActive: Boolean(isRunning || optimisticMsg || effectiveLiveText || effectiveLiveThinking),
+    };
+    if (!shouldPin) return;
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    userAtBottomRef.current = true;
+    setShowScrollBottomBtn(false);
+  }, [
+    loadingEvents,
+    activeStreamSessionId,
+    currentLastTurnIdx,
+    isLastTurnSettled,
+    isRunning,
+    optimisticMsg,
+    effectiveLiveText,
+    effectiveLiveThinking,
+  ]);
+
   // ONLY auto-follow scroll during ACTIVE streaming or new optimistic turn — NEVER on idle sessions or while reading
   useEffect(() => {
     if (
@@ -1496,7 +1686,7 @@ export function useConversationStream({
     const el = scrollContainerRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [isRunning, effectiveLiveText, effectiveLiveThinking, optimisticMsg, turns.length, events.length]);
+  }, [isRunning, effectiveLiveText, effectiveLiveThinking, optimisticMsg, turns.length, effectiveEvents.length]);
 
   const effectiveRolloverCount = Math.max(
     rolloverChain?.rolloverCount ?? 0,
@@ -1557,7 +1747,7 @@ export function useConversationStream({
     rolloverChainRef,
     loadedPriorSegments,
     loadingPriorGen,
-    events,
+    events: effectiveEvents,
     loadingEvents,
     hasMoreEvents,
     loadingEarlierEvents,

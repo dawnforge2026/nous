@@ -142,6 +142,19 @@ export const PlanUpdateEventSchema = z.object({
 export type PlanUpdateEvent = z.infer<typeof PlanUpdateEventSchema>;
 
 /**
+ * Bounded diagnostic record for an automated hard policy rejection (e.g. `readonly_root_write_denied`,
+ * `l0_write_or_exec_denied`) attached to the terminal `done` event so UI surfaces why a turn ended early.
+ */
+export const PolicyRejectionRecordSchema = z.object({
+  reason: z.string().min(1).max(128),
+  toolName: z.string().min(1).max(128).optional(),
+  summary: z.string().max(240).optional(),
+  matchedPath: z.string().max(512).optional(),
+  timestamp: z.number().int().positive().optional(),
+});
+export type PolicyRejectionRecord = z.infer<typeof PolicyRejectionRecordSchema>;
+
+/**
  * Canonical turn events (`text_delta`, `thinking_delta`, `step_usage` are ephemeral hot-path only;
  * all other events are durably persisted in SQLite `session_events`).
  */
@@ -184,6 +197,10 @@ export const CanonicalTurnEventSchema = z.discriminatedUnion("type", [
     /** Optional capped final reasoning summary persisted once at turn completion (never chunk-by-chunk). */
     thinkingText: z.string().max(16_384).optional(),
     thinkingDurationMs: z.number().int().nonnegative().optional(),
+    /** Optional bounded list of automated hard policy rejections recorded during this turn. */
+    policyRejections: z.array(PolicyRejectionRecordSchema).max(10).optional(),
+    /** Optional provider stop reason (e.g. end_turn, max_tokens, policy_rejected). */
+    stopReason: z.string().max(128).optional(),
   }),
   z.object({
     type: z.literal("error"),

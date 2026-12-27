@@ -750,6 +750,29 @@ export interface TurnSteerItem {
   createdAt: number;
 }
 
+export interface TurnPolicyRejectionItem {
+  reason: string;
+  toolName?: string;
+  summary?: string;
+  matchedPath?: string;
+  timestamp?: number;
+}
+
+/**
+ * Maps machine-readable hard policy rejection reason codes to concise Chinese UI labels.
+ */
+export function formatPolicyRejectionLabel(reason: string): string {
+  switch (reason.trim().toLowerCase()) {
+    case "readonly_root_write_denied":
+      return "只读目录写保护拦截";
+    case "l0_write_denied":
+    case "l0_write_or_exec_denied":
+      return "L0 只读模式写入拦截";
+    default:
+      return "安全策略保护拦截";
+  }
+}
+
 export interface ConversationTurn {
   turnIndex: number;
   generation?: number;
@@ -778,6 +801,8 @@ export interface ConversationTurn {
     seq: number;
     finalText: string;
     artifacts?: UploadedArtifactRef[];
+    policyRejections?: TurnPolicyRejectionItem[];
+    stopReason?: string;
     createdAt: number;
   };
   error?: {
@@ -2036,11 +2061,52 @@ export function buildConversationTimeline(
             turn.narrationSegments = parsedSegments;
           }
         }
+        const parsedPolicyRejections: TurnPolicyRejectionItem[] = [];
+        if (Array.isArray(p.policyRejections)) {
+          for (const rawItem of p.policyRejections) {
+            if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+            const rec = rawItem as Record<string, unknown>;
+            const reason = typeof rec.reason === "string" ? rec.reason.trim() : "";
+            if (!reason) continue;
+            const toolName =
+              typeof rec.toolName === "string" && rec.toolName.trim()
+                ? rec.toolName.trim()
+                : undefined;
+            const summary =
+              typeof rec.summary === "string" && rec.summary.trim()
+                ? rec.summary.trim()
+                : undefined;
+            const matchedPath =
+              typeof rec.matchedPath === "string" && rec.matchedPath.trim()
+                ? rec.matchedPath.trim()
+                : undefined;
+            const timestamp =
+              typeof rec.timestamp === "number" && Number.isFinite(rec.timestamp)
+                ? rec.timestamp
+                : undefined;
+            parsedPolicyRejections.push({
+              reason,
+              ...(toolName ? { toolName } : {}),
+              ...(summary ? { summary } : {}),
+              ...(matchedPath ? { matchedPath } : {}),
+              ...(timestamp !== undefined ? { timestamp } : {}),
+            });
+            if (parsedPolicyRejections.length >= 10) break;
+          }
+        }
+        const stopReason =
+          typeof p.stopReason === "string" && p.stopReason.trim()
+            ? p.stopReason.trim()
+            : undefined;
         turn.assistantFinal = {
           eventId: evt.eventId,
           seq: evt.seq,
           finalText: String(p.finalText ?? ""),
           ...(rawArtifacts && rawArtifacts.length > 0 ? { artifacts: rawArtifacts } : {}),
+          ...(parsedPolicyRejections.length > 0
+            ? { policyRejections: parsedPolicyRejections }
+            : {}),
+          ...(stopReason ? { stopReason } : {}),
           createdAt: evt.createdAt,
         };
         if (typeof p.thinkingText === "string" && p.thinkingText.trim()) {
@@ -2292,6 +2358,13 @@ export interface PhasedTurnTimeline {
   finalPhaseAnchor: PhaseTimeAnchor | null;
 }
 
+export interface BuildPhasedChronologicalBlocksOptions {
+  /** True when the turn is actively streaming non-empty live assistant text before `assistantFinal` lands. */
+  isStreamingLiveText?: boolean;
+  /** Elapsed turn duration (ms) while streaming, preserving parity with the settled `>= 5_000ms` threshold. */
+  streamingElapsedMs?: number;
+}
+
 /**
  * Interleaves tool execution batches, phased narration segments, L2 approval cards,
  * browser takeover cards, and decision cards in strict chronological `seq` order while
@@ -2300,6 +2373,7 @@ export interface PhasedTurnTimeline {
 export function buildPhasedChronologicalBlocks(
   turn: ConversationTurn,
   turnEvents: readonly DurableEventRecord[],
+  opts?: BuildPhasedChronologicalBlocksOptions,
 ): PhasedTurnTimeline {
   const narrations = turn.narrationSegments ?? [];
   const takeovers = turn.takeovers ?? [];
@@ -2466,19 +2540,47 @@ export function buildPhasedChronologicalBlocks(
   }
   flushTools();
 
-  const turnDurationMs =
+  const settledFinalText = turn.assistantFinal?.finalText.trim() ?? "";
+  const settledHasArtifacts = Boolean(
+    turn.assistantFinal?.artifacts && turn.assistantFinal.artifacts.length > 0,
+  );
+  const hasSettledBody = Boolean(
+    turn.assistantFinal && (settledFinalText.length > 0 || settledHasArtifacts),
+  );
+  const isStreamingBody = Boolean(!turn.assistantFinal && opts?.isStreamingLiveText);
+
+  const settledDurationMs =
     turnStartAt && turn.assistantFinal?.createdAt
       ? Math.max(0, turn.assistantFinal.createdAt - turnStartAt)
       : 0;
+  let lastBlockEndedAt = 0;
+  for (const b of blocks) {
+    if (b.kind === "tools") {
+      const t = b.endedAt ?? b.startedAt ?? 0;
+      if (t > lastBlockEndedAt) lastBlockEndedAt = t;
+    } else if (b.kind === "narration") {
+      if (b.segment.createdAt > lastBlockEndedAt) lastBlockEndedAt = b.segment.createdAt;
+    }
+  }
+  const blockSpanMs =
+    turnStartAt && lastBlockEndedAt > turnStartAt ? lastBlockEndedAt - turnStartAt : 0;
+  const effectiveElapsedMs = hasSettledBody
+    ? settledDurationMs
+    : isStreamingBody
+      ? Math.max(0, opts?.streamingElapsedMs ?? 0, blockSpanMs)
+      : 0;
+
+  const qualifiesForFinalPhaseAnchor =
+    narrationCount > 0 ||
+    toolBurstCount >= 2 ||
+    (blocks.length >= 2 && turn.tools.length > 0) ||
+    (turn.tools.length >= 2 && effectiveElapsedMs >= 5_000);
+
   const shouldShowFinalPhaseAnchor = Boolean(
-    turn.assistantFinal &&
-      (narrationCount > 0 ||
-        toolBurstCount >= 2 ||
-        (blocks.length >= 2 && turn.tools.length > 0) ||
-        (turn.tools.length >= 2 && turnDurationMs >= 5_000)),
+    (hasSettledBody || isStreamingBody) && qualifiesForFinalPhaseAnchor,
   );
   const finalPhaseAnchor =
-    shouldShowFinalPhaseAnchor && turn.assistantFinal
+    shouldShowFinalPhaseAnchor && hasSettledBody && turn.assistantFinal
       ? formatPhaseTimeAnchor(turn.assistantFinal.createdAt, turnStartAt)
       : null;
 

@@ -42,7 +42,14 @@ export interface AcpPermissionEvaluationInput {
 
 export type AcpPermissionVerdict =
   | { action: "allow"; decision: ApprovalDecision; reason: string }
-  | { action: "reject"; decision: "reject"; reason: string }
+  | {
+      action: "reject";
+      decision: "reject";
+      reason: string;
+      commandPreview?: string;
+      matchedPath?: string;
+      detail?: string;
+    }
   | {
       action: "ask_l2";
       commandPreview?: string;
@@ -2142,7 +2149,12 @@ export function evaluateAcpPermissionRequest(
     if (isReadOnlyAcpTool(req)) {
       return { action: "allow", decision: "allow_once", reason: "l0_readonly_allowed" };
     }
-    return { action: "reject", decision: "reject", reason: "l0_write_or_exec_denied" };
+    return {
+      action: "reject",
+      decision: "reject",
+      reason: "l0_write_or_exec_denied",
+      ...(commandPreview ? { commandPreview } : {}),
+    };
   }
 
   // 2b. Profile-level `readOnlyRoots` Hard Deny (cannot be bypassed by `bypass` or L2 approval)
@@ -2154,7 +2166,14 @@ export function evaluateAcpPermissionRequest(
       pathOpts,
     });
     if (roVerdict.blocked) {
-      return { action: "reject", decision: "reject", reason: "readonly_root_write_denied" };
+      return {
+        action: "reject",
+        decision: "reject",
+        reason: "readonly_root_write_denied",
+        ...(commandPreview ? { commandPreview } : {}),
+        ...(roVerdict.targetPath ? { matchedPath: roVerdict.targetPath } : {}),
+        ...(roVerdict.detail ? { detail: roVerdict.detail } : {}),
+      };
     }
   }
 

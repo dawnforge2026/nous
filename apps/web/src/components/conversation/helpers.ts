@@ -82,6 +82,8 @@ export interface ConversationStageProps {
   childSessions: SessionSummary[];
   liveText: string;
   liveThinking: string;
+  /** Optional terminal durable events hydrated directly from `/ws/ui` before HTTP catch-up resolves. */
+  liveDurableEvents?: readonly DurableEventRecord[];
   eventTick: number;
   /** Session ID associated with the latest durable WS `eventTick` (isolates reloads to active session — FE-P1-1). */
   lastEventSessionId?: string | null;

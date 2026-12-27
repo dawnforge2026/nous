@@ -7,6 +7,7 @@ import {
   getSessionDisplayTitle,
   isCrossOriginHub,
   toWsUrl,
+  type DurableEventRecord,
   type LiveStepUsage,
   type NodeSummary,
   type SessionDerivedState,
@@ -83,6 +84,93 @@ export interface UseHubWebSocketParams {
   refreshObservatory: () => Promise<void>;
 }
 
+export const HYDRATABLE_TERMINAL_DURABLE_KINDS = new Set([
+  "assistant_final",
+  "usage",
+  "error",
+  "cancelled",
+]);
+
+const MAX_HYDRATED_DURABLE_EVENTS_PER_SESSION = 24;
+
+/**
+ * Extracts a validated `DurableEventRecord` from an incoming `/ws/ui` durable frame
+ * for immediate in-place hydration of terminal turn events (`assistant_final`, `usage`,
+ * `error`, `cancelled`) without waiting for the 250ms debounced HTTP `fetchSessionEvents`.
+ */
+export function extractHydratableDurableEvent(raw: unknown): DurableEventRecord | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const e = raw as Record<string, unknown>;
+  const kind = typeof e.kind === "string" ? e.kind : "";
+  if (!HYDRATABLE_TERMINAL_DURABLE_KINDS.has(kind)) return null;
+  const seq = e.seq;
+  const eventId = e.eventId;
+  const sessionId = e.sessionId;
+  const turnIndex = e.turnIndex;
+  if (
+    typeof seq !== "number" ||
+    !Number.isFinite(seq) ||
+    seq < 0 ||
+    typeof eventId !== "string" ||
+    eventId.length === 0 ||
+    typeof sessionId !== "string" ||
+    sessionId.length === 0 ||
+    typeof turnIndex !== "number" ||
+    !Number.isFinite(turnIndex) ||
+    turnIndex < 0
+  ) {
+    return null;
+  }
+  const generation =
+    typeof e.generation === "number" && Number.isFinite(e.generation) && e.generation > 0
+      ? e.generation
+      : 1;
+  const payload =
+    e.payload && typeof e.payload === "object" && !Array.isArray(e.payload)
+      ? (e.payload as Record<string, unknown>)
+      : {};
+  const createdAt =
+    typeof e.createdAt === "number" && Number.isFinite(e.createdAt) && e.createdAt > 0
+      ? e.createdAt
+      : Date.now();
+  return {
+    seq,
+    eventId,
+    sessionId,
+    turnIndex,
+    generation,
+    kind,
+    payload,
+    createdAt,
+  };
+}
+
+/**
+ * Appends a hydrated terminal `DurableEventRecord` to the per-session map, deduplicated by
+ * `seq` / `eventId` and kept in ascending `seq` order. Leaves all other session keys untouched
+ * so idle `ConversationStage` instances receive identical prop references and never re-render.
+ */
+export function appendHydratedDurableEvent(
+  prev: Record<string, DurableEventRecord[]>,
+  record: DurableEventRecord,
+  maxPerSession: number = MAX_HYDRATED_DURABLE_EVENTS_PER_SESSION,
+): Record<string, DurableEventRecord[]> {
+  const existing = prev[record.sessionId];
+  if (existing && existing.some((item) => item.seq === record.seq && item.eventId === record.eventId)) {
+    return prev;
+  }
+  const deduped = (existing ?? []).filter(
+    (item) => item.seq !== record.seq && item.eventId !== record.eventId,
+  );
+  deduped.push(record);
+  deduped.sort((a, b) => a.seq - b.seq);
+  const bounded = deduped.length > maxPerSession ? deduped.slice(-maxPerSession) : deduped;
+  return {
+    ...prev,
+    [record.sessionId]: bounded,
+  };
+}
+
 export function useHubWebSocket({
   hubUrl,
   connState,
@@ -113,6 +201,9 @@ export function useHubWebSocket({
   const [liveStepUsageBySession, setLiveStepUsageBySession] = useState<Record<string, LiveStepUsage>>({});
   const [liveStreamRateBySession, setLiveStreamRateBySession] = useState<
     Record<string, LiveStreamRateSnapshot>
+  >({});
+  const [liveDurableEventsBySession, setLiveDurableEventsBySession] = useState<
+    Record<string, DurableEventRecord[]>
   >({});
   const [liveRolloverEvent, setLiveRolloverEvent] = useState<LiveRolloverEvent | null>(null);
   const [eventTick, setEventTick] = useState(0);
@@ -153,6 +244,19 @@ export function useHubWebSocket({
       const next = pruneInactiveLiveSessionMap(prev, nextSessions);
       return next === prev ? prev : next;
     });
+    const knownIds = new Set(nextSessions.map((s) => s.id));
+    setLiveDurableEventsBySession((prev) => {
+      let changed = false;
+      const next: Record<string, DurableEventRecord[]> = {};
+      for (const [sid, list] of Object.entries(prev)) {
+        if (knownIds.has(sid)) {
+          next[sid] = list;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
   }, []);
 
   const triggerSessionReload = useCallback((sessionId: string) => {
@@ -166,6 +270,7 @@ export function useHubWebSocket({
     setLiveStepUsageBySession({});
     streamRateTrackerRef.current.clearAll();
     setLiveStreamRateBySession({});
+    setLiveDurableEventsBySession({});
     lastSessionWsFrameAtRef.current.clear();
     turnStartedAtBySessionRef.current.clear();
     resumedFromAsyncBySessionRef.current.clear();
@@ -429,6 +534,7 @@ export function useHubWebSocket({
           setLiveThinkingBySession({});
           setLiveStepUsageBySession({});
           setLiveStreamRateBySession({});
+          setLiveDurableEventsBySession({});
           setReconnectTick((t) => t + 1);
           setCronEventTick((t) => t + 1);
           void refreshAll(undefined, {
@@ -460,6 +566,9 @@ export function useHubWebSocket({
             event?: {
               type?: string;
               supportsPing?: boolean;
+              seq?: number;
+              eventId?: string;
+              generation?: number;
               sessionId?: string;
               workstreamId?: string | null;
               rootSessionId?: string;
@@ -572,6 +681,24 @@ export function useHubWebSocket({
           } else if (parsed.scope === "durable") {
             const sid = parsed.event?.sessionId;
             const kind = parsed.event?.kind;
+            const hydratedDurable = extractHydratableDurableEvent(parsed.event);
+            if (hydratedDurable) {
+              setLiveDurableEventsBySession((prev) =>
+                appendHydratedDurableEvent(prev, hydratedDurable),
+              );
+            } else if (
+              sid &&
+              (kind === "rollback" ||
+                kind === "session_deleted" ||
+                kind === "session_rolled_over")
+            ) {
+              setLiveDurableEventsBySession((prev) => {
+                if (!(sid in prev)) return prev;
+                const next = { ...prev };
+                delete next[sid];
+                return next;
+              });
+            }
             const classification = classifyDurableWsEvent(parsed.event ?? {});
 
             for (const scope of classification.scopes) {
@@ -1177,6 +1304,7 @@ export function useHubWebSocket({
     liveThinkingBySession,
     liveStepUsageBySession,
     liveStreamRateBySession,
+    liveDurableEventsBySession,
     setLiveStepUsageBySession,
     liveRolloverEvent,
     setLiveRolloverEvent,

@@ -34,9 +34,10 @@ export {
   type SessionPropSyncAction,
 } from "./conversation/helpers.js";
 export {
-  computePrependRestoredScrollTop, mergeLiveThinkingSnapshot, resolveResizeScrollAdjustment,
-  resolveRunningTurnStartMs, resolveRetainedLiveBuffers, resolveScrollLockStateOnScroll,
-  resolveScrollStateOnUserSubmit, shouldAutoFollowScroll,
+  computePrependRestoredScrollTop, mergeHydratedDurableEvents, mergeLiveThinkingSnapshot,
+  resolveResizeScrollAdjustment, resolveRunningTurnStartMs, resolveRetainedLiveBuffers,
+  resolveScrollLockStateOnScroll, resolveScrollStateOnUserSubmit, shouldAutoFollowScroll,
+  shouldPinBottomOnTurnSettlement,
 } from "./conversation/useConversationStream.js";
 
 const EMPTY_LIST: never[] = [];
@@ -54,6 +55,7 @@ function ConversationStageInner({
   childSessions,
   liveText,
   liveThinking,
+  liveDurableEvents,
   eventTick,
   lastEventSessionId,
   reconnectTick,
@@ -84,6 +86,7 @@ function ConversationStageInner({
     childSessions,
     liveText,
     liveThinking,
+    liveDurableEvents,
     eventTick,
     lastEventSessionId,
     reconnectTick,

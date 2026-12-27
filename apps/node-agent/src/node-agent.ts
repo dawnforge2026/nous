@@ -105,6 +105,7 @@ import {
   type ApprovalRulesConfig,
   type McpServerConfig,
   type NodeCapabilities,
+  type PolicyRejectionRecord,
   type WirePriority,
 } from "@nous/protocol";
 import {
@@ -1013,6 +1014,7 @@ export class NodeAgent {
           const mergedMcpServers = mergeMcpServers(this.staticMcpServers, parsed.mcpServers);
           const thinkingTimer = new ThinkingTimer();
           const mutatingToolCallIds = new Set<string>();
+          const policyRejections: PolicyRejectionRecord[] = [];
 
           runState.completion = adapter
             .runTurn({
@@ -1051,11 +1053,25 @@ export class NodeAgent {
                   thinkingTimer.onThinkingDelta(event.text);
                 } else if (event.type === "done") {
                   const finalized = thinkingTimer.finalize();
-                  if (finalized && event.thinkingText === undefined) {
+                  const mergedRejections =
+                    policyRejections.length > 0
+                      ? [...(event.policyRejections ?? []), ...policyRejections].slice(0, 10)
+                      : event.policyRejections;
+                  if (
+                    (finalized && event.thinkingText === undefined) ||
+                    (mergedRejections && mergedRejections.length > 0)
+                  ) {
                     outboundEvent = {
                       ...event,
-                      thinkingText: finalized.thinkingText,
-                      thinkingDurationMs: finalized.thinkingDurationMs,
+                      ...(finalized && event.thinkingText === undefined
+                        ? {
+                            thinkingText: finalized.thinkingText,
+                            thinkingDurationMs: finalized.thinkingDurationMs,
+                          }
+                        : {}),
+                      ...(mergedRejections && mergedRejections.length > 0
+                        ? { policyRejections: mergedRejections }
+                        : {}),
                     };
                   }
                 }
@@ -1113,6 +1129,20 @@ export class NodeAgent {
                   return verdict.decision;
                 }
                 if (verdict.action === "reject") {
+                  if (policyRejections.length < 10) {
+                    const rawSummary = verdict.commandPreview || req.title || "";
+                    const redactedSummary = redactPolicySnippet(rawSummary).trim().slice(0, 200);
+                    const redactedMatchedPath = verdict.matchedPath
+                      ? redactPolicySnippet(verdict.matchedPath).trim().slice(0, 512)
+                      : undefined;
+                    policyRejections.push({
+                      reason: verdict.reason.slice(0, 128),
+                      toolName: (req.kind?.trim() || "execute").slice(0, 128),
+                      ...(redactedSummary ? { summary: redactedSummary } : {}),
+                      ...(redactedMatchedPath ? { matchedPath: redactedMatchedPath } : {}),
+                      timestamp: Date.now(),
+                    });
+                  }
                   return "reject";
                 }
 

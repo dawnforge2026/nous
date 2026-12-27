@@ -3,6 +3,7 @@ import { ArrowLeftRight, ArrowUpLeft, Columns2, X } from "lucide-react";
 import {
   getSessionDisplayTitle,
   type BotSummary,
+  type DurableEventRecord,
   type InboxPayload,
   type LiveStepUsage,
   type NodeSummary,
@@ -61,6 +62,7 @@ export interface SplitSessionPaneProps {
   liveThinkingBySession: Record<string, string>;
   liveStepUsageBySession: Record<string, LiveStepUsage>;
   liveStreamRateBySession?: Record<string, LiveStreamRateSnapshot>;
+  liveDurableEventsBySession?: Record<string, DurableEventRecord[]>;
   liveRolloverEvent: LiveRolloverEvent | null;
   eventTick: number;
   lastEventSessionId: string | null;
@@ -98,6 +100,7 @@ export function SplitSessionPane({
   liveThinkingBySession,
   liveStepUsageBySession,
   liveStreamRateBySession,
+  liveDurableEventsBySession,
   liveRolloverEvent,
   eventTick,
   lastEventSessionId,
@@ -260,6 +263,7 @@ export function SplitSessionPane({
           childSessions={splitChildSessions}
           liveText={liveTextBySession[session.id] ?? ""}
           liveThinking={liveThinkingBySession[session.id] ?? ""}
+          liveDurableEvents={liveDurableEventsBySession?.[session.id]}
           liveStepUsage={liveStepUsageBySession[session.id] ?? null}
           liveStreamRate={liveStreamRateBySession?.[session.id] ?? null}
           liveRolloverEvent={scopedLiveRollover}

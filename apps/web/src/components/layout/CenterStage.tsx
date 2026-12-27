@@ -18,6 +18,7 @@ import {
   saveSavedHub,
   type BotSummary,
   type CronJobRecord,
+  type DurableEventRecord,
   type InboxPayload,
   type LiveStepUsage,
   type NodeSummary,
@@ -105,6 +106,7 @@ export interface CenterStageProps {
   liveThinkingBySession: Record<string, string>;
   liveStepUsageBySession: Record<string, LiveStepUsage>;
   liveStreamRateBySession?: Record<string, LiveStreamRateSnapshot>;
+  liveDurableEventsBySession?: Record<string, DurableEventRecord[]>;
   liveRolloverEvent: LiveRolloverEvent | null;
   eventTick: number;
   takeoverEventTick: number;
@@ -211,6 +213,7 @@ export function CenterStage({
   liveThinkingBySession,
   liveStepUsageBySession,
   liveStreamRateBySession,
+  liveDurableEventsBySession,
   liveRolloverEvent,
   eventTick,
   takeoverEventTick,
@@ -818,6 +821,7 @@ export function CenterStage({
                   childSessions={childSessionsForActive}
                   liveText={liveTextBySession[activeSession.id] ?? ""}
                   liveThinking={liveThinkingBySession[activeSession.id] ?? ""}
+                  liveDurableEvents={liveDurableEventsBySession?.[activeSession.id]}
                   liveStepUsage={activeSession ? liveStepUsageBySession[activeSession.id] ?? null : null}
                   liveStreamRate={activeSession ? (liveStreamRateBySession?.[activeSession.id] ?? null) : null}
                   liveRolloverEvent={liveRolloverEvent}
@@ -879,6 +883,7 @@ export function CenterStage({
                     liveThinkingBySession={liveThinkingBySession}
                     liveStepUsageBySession={liveStepUsageBySession}
                     liveStreamRateBySession={liveStreamRateBySession}
+                    liveDurableEventsBySession={liveDurableEventsBySession}
                     liveRolloverEvent={liveRolloverEvent}
                     eventTick={eventTick}
                     lastEventSessionId={lastEventSessionId}
