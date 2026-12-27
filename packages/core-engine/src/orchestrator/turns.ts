@@ -82,6 +82,12 @@ export interface TurnServiceDeps {
     expiresAt?: number | null;
     now?: number;
   }): ApprovalGrantRecord;
+  registerSessionCompletionCallbackInTx?(params: {
+    sessionId: string;
+    url: string;
+    token: string;
+    now?: number;
+  }): void;
 }
 
 export class TurnService {
@@ -89,6 +95,21 @@ export class TurnService {
     private readonly ctx: OrchestratorContext,
     private readonly deps: TurnServiceDeps,
   ) {}
+
+  private isSessionRecordBusy(sess: SessionRecord): boolean {
+    return (
+      sess.status === "running" ||
+      sess.status === "awaiting_approval" ||
+      sess.status === "checkpointing" ||
+      this.getActiveRun(sess.id) !== null
+    );
+  }
+
+  public isSessionBusy(sessionId: string): boolean {
+    const sess = this.deps.getSession(sessionId);
+    if (!sess) return false;
+    return this.isSessionRecordBusy(sess);
+  }
 
   /**
    * Async wrapper around `submitTurn` that invokes the optional Fast-Tier `generateContinuityBrief`
@@ -98,7 +119,12 @@ export class TurnService {
     let precomputedContinuityBrief = params.precomputedContinuityBrief;
     if (!precomputedContinuityBrief && this.ctx.options.generateContinuityBrief) {
       const initialSess = this.deps.getSession(params.sessionId);
-      if (initialSess && initialSess.status !== "closed") {
+      if (
+        initialSess &&
+        initialSess.status !== "closed" &&
+        initialSess.rolledOverTo === null &&
+        !this.isSessionRecordBusy(initialSess)
+      ) {
         const bot = this.deps.getBot(initialSess.botId);
         const rootTokens =
           bot && bot.tokenBudgetPerRoot > 0 ? this.deps.getRootTreeTokenUsage(initialSess.rootSessionId) : 0;
@@ -173,9 +199,11 @@ export class TurnService {
 
       const initialSess = this.deps.getSession(params.sessionId);
       if (!initialSess) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.sessionId}`);
-      if (initialSess.status === "closed") {
+      if (initialSess.status === "closed" || initialSess.rolledOverTo !== null) {
         throw new GuardrailError("SESSION_CLOSED", `Session ${initialSess.id} is closed`);
       }
+
+      const hasActiveRun = this.isSessionRecordBusy(initialSess);
 
       const bot = this.deps.getBot(initialSess.botId)!;
       const effectivePermission = narrowPermissionLevel(params.permissionLevel, bot.permissionPolicy);
@@ -199,8 +227,15 @@ export class TurnService {
       let handoffInjected = false;
       let dispatchedUserPrompt = params.userPrompt;
 
-      // 2. Budget-triggered fresh-root rollover (when explicitly allowed) OR normal Auto-Rollover
+      // 2. Budget-triggered fresh-root rollover (when explicitly allowed) OR normal Auto-Rollover.
+      //    NEVER roll over or close a session while it still has an active run in flight!
       if (budgetExceeded && params.allowNewRootOnBudgetExceeded === true) {
+        if (hasActiveRun) {
+          throw new GuardrailError(
+            "SESSION_BUSY",
+            `Session ${initialSess.id} currently has an active run (${initialSess.status}); defer rollover until idle`,
+          );
+        }
         const reason = "budget_new_root";
         const rolled = this.deps.rolloverSessionInTx({
           initialSess,
@@ -225,7 +260,7 @@ export class TurnService {
         handoffInjected = true;
       } else {
         const rollover = this.deps.assessRollover(initialSess.id);
-        if (rollover.level === "soft_warn") {
+        if (rollover.level === "soft_warn" && !hasActiveRun) {
           published.push(
             this.ctx.appendEventInTx(
               initialSess.id,
@@ -241,6 +276,12 @@ export class TurnService {
             ),
           );
         } else if (rollover.level === "hard_rollover") {
+          if (hasActiveRun) {
+            throw new GuardrailError(
+              "SESSION_BUSY",
+              `Session ${initialSess.id} currently has an active run (${initialSess.status}); defer rollover until idle`,
+            );
+          }
           const reason = rollover.reason ?? "hard_rollover";
           const rolled = this.deps.rolloverSessionInTx({
             initialSess,
@@ -340,10 +381,16 @@ export class TurnService {
           ? deriveAutoSessionTitle(params.userPrompt)
           : null;
 
-      // Update session projection (auto-fill readable title on first human turn when unset)
+      // Update session projection (auto-fill readable title on first human turn when unset;
+      // never clobber an active awaiting_approval/checkpointing status when queueing a follow-up turn)
       this.ctx.coreDb.db
         .prepare(
-          `UPDATE sessions SET status = 'running', turn_count = ?, title = COALESCE(title, ?), updated_at = ? WHERE id = ?`,
+          `UPDATE sessions
+           SET status = CASE WHEN status IN ('awaiting_approval', 'checkpointing') THEN status ELSE 'running' END,
+               turn_count = ?,
+               title = COALESCE(title, ?),
+               updated_at = ?
+           WHERE id = ?`,
         )
         .run(nextTurn, autoTitle, now, activeSess.id);
 
@@ -441,6 +488,15 @@ export class TurnService {
         eventKind === "child_report" ? "child_report" : "user",
         params.userPrompt,
       );
+
+      if (params.completionCallback && this.deps.registerSessionCompletionCallbackInTx) {
+        this.deps.registerSessionCompletionCallbackInTx({
+          sessionId: activeSess.id,
+          url: params.completionCallback.url,
+          token: params.completionCallback.token,
+          now,
+        });
+      }
 
       // Enqueue outbox effect in 'turn' lane
       const cleanContextUpdate =
@@ -1109,10 +1165,12 @@ export class TurnService {
 
         case "done": {
           const checkpointWorktreePath = params.worktreePath ?? locked.worktreePath ?? undefined;
-          const needsCheckpoint = Boolean(checkpointWorktreePath);
+          const alreadyClosed = locked.status === "closed" || locked.rolledOverTo !== null;
+          const preserveClosed = locked.archived || alreadyClosed;
+          const needsCheckpoint = Boolean(checkpointWorktreePath) && !alreadyClosed;
           const nextStatus: SessionStatus = needsCheckpoint
             ? "checkpointing"
-            : locked.archived
+            : preserveClosed
               ? "closed"
               : "idle";
           const nextJobState = needsCheckpoint ? "checkpointing" : "succeeded";
@@ -1191,7 +1249,10 @@ export class TurnService {
           this.ctx.coreDb.db
             .prepare(
               `UPDATE sessions
-               SET status = CASE WHEN archived = 1 THEN 'closed' ELSE 'idle' END,
+               SET status = CASE
+                              WHEN archived = 1 OR status = 'closed' OR rolled_over_to IS NOT NULL THEN 'closed'
+                              ELSE 'idle'
+                            END,
                    updated_at = ?
                WHERE id = ? AND status = 'checkpointing'`,
             )
@@ -1218,7 +1279,10 @@ export class TurnService {
           this.ctx.coreDb.db
             .prepare(
               `UPDATE sessions
-               SET status = CASE WHEN archived = 1 THEN 'closed' ELSE 'idle' END,
+               SET status = CASE
+                              WHEN archived = 1 OR status = 'closed' OR rolled_over_to IS NOT NULL THEN 'closed'
+                              ELSE 'idle'
+                            END,
                    updated_at = ?
                WHERE id = ?`,
             )
@@ -1259,12 +1323,16 @@ export class TurnService {
 
   public recordApprovalRequest(req: ApprovalRequest): boolean {
     const sess = this.deps.getSession(req.sessionId);
-    if (!sess || req.generation < sess.generation) return false;
+    if (!sess || req.generation < sess.generation || sess.status === "closed" || sess.rolledOverTo !== null) {
+      return false;
+    }
     const now = Date.now();
     let published: DurableEventBroadcast | null = null;
     this.ctx.coreDb.transaction(() => {
       this.ctx.coreDb.db
-        .prepare("UPDATE sessions SET status = 'awaiting_approval', updated_at = ? WHERE id = ?")
+        .prepare(
+          "UPDATE sessions SET status = 'awaiting_approval', updated_at = ? WHERE id = ? AND status != 'closed' AND rolled_over_to IS NULL",
+        )
         .run(now, sess.id);
       this.ctx.coreDb.db
         .prepare("UPDATE jobs SET state = 'waiting_approval', last_activity_at = ? WHERE run_id = ?")

@@ -1,21 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { ArrowUpCircle, ExternalLink, Loader2, X } from "lucide-react";
+import { ArrowUpCircle, ExternalLink, Loader2, RefreshCw, X } from "lucide-react";
 import { fetchLatestUpdate } from "../lib/api.js";
 import { macDragRegionProps } from "../lib/platform.js";
 import {
   checkDesktopUpdate,
+  checkLocalBinaryUpdate,
   getConfiguredUpdaterEndpoint,
   installDesktopUpdate,
   isTauriDesktop,
   openExternalUrl,
   relaunchDesktopApp,
+  subscribeNativeAction,
   subscribeNativeCheckUpdates,
   subscribeNativeUpdateProgress,
+  type LocalBinaryUpdateStatus,
 } from "../lib/tauri-bridge.js";
 
 export const WEB_APP_VERSION = "0.8.0";
 export const RELEASES_REPO = "dawnforge2026/nous";
+export const LOCAL_BINARY_CHECK_THROTTLE_MS = 30_000;
 const GITHUB_RELEASES_URL = `https://github.com/${RELEASES_REPO}/releases/latest`;
 
 function formatChineseUpdateError(err: unknown): string {
@@ -70,13 +74,73 @@ export function isNewerSemver(latest: string, current: string): boolean {
   return a.prerelease > b.prerelease;
 }
 
-type UpdatePhase = "idle" | "available" | "downloading" | "installing";
+export type UpdatePhase = "idle" | "available" | "downloading" | "installing";
 
-interface AvailableUpdateInfo {
+export interface AvailableUpdateInfo {
   version: string;
   notes?: string;
   url?: string;
   canNativeInstall: boolean;
+}
+
+export type UpdateBannerDisplayMode =
+  | "remote_progress"
+  | "local_relaunching"
+  | "local_binary"
+  | "remote_available"
+  | "hidden";
+
+/**
+ * Decides whether a local desktop binary replacement check should run now,
+ * enforcing in-flight mutual exclusion, per-session dismissal, and a 30s throttle
+ * for passive foreground (`visibilitychange` / `focus`) checks.
+ */
+export function shouldRunLocalBinaryCheck(opts: {
+  force?: boolean;
+  inFlight: boolean;
+  dismissed: boolean;
+  lastCheckedAt: number | null;
+  now?: number;
+  throttleMs?: number;
+}): boolean {
+  if (opts.inFlight || opts.dismissed) return false;
+  if (opts.force) return true;
+  if (opts.lastCheckedAt === null) return true;
+  const now = opts.now ?? Date.now();
+  const throttleMs = opts.throttleMs ?? LOCAL_BINARY_CHECK_THROTTLE_MS;
+  return now - opts.lastCheckedAt >= throttleMs;
+}
+
+/**
+ * Resolves which top update banner (if any) should be shown.
+ * Active download/install progress takes top priority, followed by an already-replaced
+ * local binary awaiting restart, then remote release availability.
+ */
+export function resolveUpdateBannerMode(opts: {
+  phase: UpdatePhase;
+  updateInfo: AvailableUpdateInfo | null;
+  dismissedVersion: string | null;
+  localBinaryUpdated: boolean;
+  localBinaryDismissed: boolean;
+  localBinaryRelaunching: boolean;
+}): UpdateBannerDisplayMode {
+  if (opts.phase === "downloading" || opts.phase === "installing") {
+    return "remote_progress";
+  }
+  if (opts.localBinaryRelaunching) {
+    return "local_relaunching";
+  }
+  if (opts.localBinaryUpdated && !opts.localBinaryDismissed) {
+    return "local_binary";
+  }
+  if (
+    opts.phase === "available" &&
+    opts.updateInfo &&
+    opts.dismissedVersion !== opts.updateInfo.version
+  ) {
+    return "remote_available";
+  }
+  return "hidden";
 }
 
 export interface UpdateBannerProps {
@@ -125,11 +189,44 @@ export function UpdateBanner({
   const [updateInfo, setUpdateInfo] = useState<AvailableUpdateInfo | null>(null);
   const [progressPct, setProgressPct] = useState<number | null>(null);
   const [dismissedVersion, setDismissedVersion] = useState<string | null>(null);
+  const [localBinaryInfo, setLocalBinaryInfo] = useState<LocalBinaryUpdateStatus | null>(null);
+  const [localBinaryDismissed, setLocalBinaryDismissed] = useState(false);
+  const [localBinaryRelaunching, setLocalBinaryRelaunching] = useState(false);
 
   const inFlightRef = useRef(false);
   const checkEpochRef = useRef(0);
   const lastHandledTickRef = useRef(0);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const localBinaryInFlightRef = useRef(false);
+  const localBinaryLastCheckedAtRef = useRef<number | null>(null);
+  const localBinaryDismissedRef = useRef(false);
+  localBinaryDismissedRef.current = localBinaryDismissed;
+
+  const runLocalBinaryCheck = useCallback(async (opts?: { force?: boolean }) => {
+    if (!isTauriDesktop()) return;
+    const now = Date.now();
+    if (
+      !shouldRunLocalBinaryCheck({
+        force: opts?.force,
+        inFlight: localBinaryInFlightRef.current,
+        dismissed: localBinaryDismissedRef.current,
+        lastCheckedAt: localBinaryLastCheckedAtRef.current,
+        now,
+      })
+    ) {
+      return;
+    }
+    localBinaryInFlightRef.current = true;
+    localBinaryLastCheckedAtRef.current = now;
+    try {
+      const status = await checkLocalBinaryUpdate();
+      if (status?.updated) {
+        setLocalBinaryInfo(status);
+      }
+    } finally {
+      localBinaryInFlightRef.current = false;
+    }
+  }, []);
 
   const cancelActiveCheck = useCallback(() => {
     checkEpochRef.current += 1;
@@ -314,15 +411,55 @@ export function UpdateBanner({
     if (checkRequestTick > 0 && checkRequestTick !== lastHandledTickRef.current) {
       lastHandledTickRef.current = checkRequestTick;
       void runCheck(true);
+      void runLocalBinaryCheck({ force: true });
     }
-  }, [checkRequestTick, runCheck]);
+  }, [checkRequestTick, runCheck, runLocalBinaryCheck]);
 
   // Manual check triggered from native Tauri system tray / menu bar
   useEffect(() => {
     return subscribeNativeCheckUpdates(() => {
       void runCheck(true);
+      void runLocalBinaryCheck({ force: true });
     });
-  }, [runCheck]);
+  }, [runCheck, runLocalBinaryCheck]);
+
+  // Detect on-disk local desktop binary replacement on mount, foreground (throttled >= 30s),
+  // native menu `reload-data`, and `Cmd+R` / `Ctrl+R`.
+  useEffect(() => {
+    if (!isTauriDesktop()) return;
+    void runLocalBinaryCheck({ force: true });
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void runLocalBinaryCheck({ force: false });
+      }
+    };
+    const onFocus = () => {
+      if (document.visibilityState === "visible") {
+        void runLocalBinaryCheck({ force: false });
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "r") {
+        void runLocalBinaryCheck({ force: true });
+      }
+    };
+    const unsubAction = subscribeNativeAction((action) => {
+      if (action === "reload-data") {
+        void runLocalBinaryCheck({ force: true });
+      }
+    });
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      unsubAction();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [runLocalBinaryCheck]);
 
   // Subscribe to native Tauri updater download progress events
   useEffect(() => {
@@ -359,9 +496,30 @@ export function UpdateBanner({
     }
   }
 
-  // Only render top banner when a newer version is available or actively downloading/installing
-  if (phase === "idle") return null;
-  if (phase === "available" && updateInfo && dismissedVersion === updateInfo.version) return null;
+  async function handleLocalBinaryRelaunch() {
+    setLocalBinaryRelaunching(true);
+    try {
+      const relaunched = await relaunchDesktopApp();
+      if (!relaunched) {
+        const { relaunch } = await import("@tauri-apps/plugin-process");
+        await relaunch();
+      }
+    } catch (err) {
+      setLocalBinaryRelaunching(false);
+      toast.error(`重启客户端失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  const bannerMode = resolveUpdateBannerMode({
+    phase,
+    updateInfo,
+    dismissedVersion,
+    localBinaryUpdated: Boolean(localBinaryInfo?.updated),
+    localBinaryDismissed,
+    localBinaryRelaunching,
+  });
+
+  if (bannerMode === "hidden") return null;
 
   return (
     <div
@@ -384,7 +542,23 @@ export function UpdateBanner({
       }}
     >
       <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-        {phase === "available" && updateInfo && (
+        {bannerMode === "local_binary" && (
+          <>
+            <RefreshCw size={15} style={{ color: "var(--accent-primary)", flexShrink: 0 }} />
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              <strong>检测到本地客户端已更新，重启后生效</strong>
+            </span>
+          </>
+        )}
+
+        {bannerMode === "local_relaunching" && (
+          <>
+            <Loader2 size={14} className="animate-spin" style={{ color: "var(--accent-primary)", flexShrink: 0 }} />
+            <span>正在重启 Nous 应用本地更新…</span>
+          </>
+        )}
+
+        {bannerMode === "remote_available" && updateInfo && (
           <>
             <ArrowUpCircle size={15} style={{ color: "var(--accent-primary)", flexShrink: 0 }} />
             <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -394,7 +568,7 @@ export function UpdateBanner({
           </>
         )}
 
-        {phase === "downloading" && updateInfo && (
+        {bannerMode === "remote_progress" && phase === "downloading" && updateInfo && (
           <>
             <Loader2 size={14} className="animate-spin" style={{ color: "var(--accent-primary)", flexShrink: 0 }} />
             <span>
@@ -422,7 +596,7 @@ export function UpdateBanner({
           </>
         )}
 
-        {phase === "installing" && (
+        {bannerMode === "remote_progress" && phase === "installing" && (
           <>
             <Loader2 size={14} className="animate-spin" style={{ color: "var(--accent-primary)", flexShrink: 0 }} />
             <span>签名校验通过 · 正在重启 Nous 完成更新…</span>
@@ -431,7 +605,28 @@ export function UpdateBanner({
       </div>
 
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-        {phase === "available" && updateInfo?.canNativeInstall && (
+        {bannerMode === "local_binary" && (
+          <>
+            <button
+              id="local-binary-relaunch-btn"
+              type="button"
+              className="ui-btn ui-btn-primary ui-btn-xs"
+              onClick={() => void handleLocalBinaryRelaunch()}
+            >
+              立即重启
+            </button>
+            <button
+              id="local-binary-dismiss-btn"
+              type="button"
+              className="ui-btn ui-btn-xs"
+              onClick={() => setLocalBinaryDismissed(true)}
+            >
+              稍后
+            </button>
+          </>
+        )}
+
+        {bannerMode === "remote_available" && updateInfo?.canNativeInstall && (
           <button
             id="update-install-btn"
             type="button"
@@ -442,7 +637,7 @@ export function UpdateBanner({
           </button>
         )}
 
-        {phase === "available" && !updateInfo?.canNativeInstall && updateInfo?.url && (
+        {bannerMode === "remote_available" && !updateInfo?.canNativeInstall && updateInfo?.url && (
           <a
             id="update-release-link"
             href={updateInfo.url}
@@ -461,7 +656,7 @@ export function UpdateBanner({
           </a>
         )}
 
-        {phase === "available" && (
+        {bannerMode === "remote_available" && (
           <button
             id="update-dismiss-btn"
             type="button"

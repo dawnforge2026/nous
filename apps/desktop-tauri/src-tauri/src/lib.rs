@@ -2,6 +2,8 @@ pub mod web_bundle;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -51,6 +53,9 @@ pub const INLINE_VISUAL_CSP: &str =
 pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 pub const DWMWA_CAPTION_COLOR: u32 = 35;
 pub const QUIT_ACK_TIMEOUT_MS: u64 = 1_500;
+pub const FULLSCREEN_EXIT_POLL_INTERVAL_MS: u64 = 40;
+pub const FULLSCREEN_EXIT_TIMEOUT_MS: u64 = 1_500;
+pub const FULLSCREEN_SPACE_SETTLE_DELAY_MS: u64 = 120;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -636,6 +641,132 @@ impl WebPreviewAllowlist {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchBinaryFingerprint {
+    pub exe_path: PathBuf,
+    pub app_bundle_path: Option<PathBuf>,
+    pub size: u64,
+    pub modified_ms: u128,
+    #[cfg(unix)]
+    pub ino: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalBinaryUpdateStatus {
+    pub updated: bool,
+    pub current_version: String,
+    pub on_disk_path: Option<String>,
+}
+
+fn metadata_modified_ms(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// Resolves `<X>.app` when `exe_path` resides inside `<X>.app/Contents/MacOS/<bin>`.
+pub fn extract_macos_app_bundle_path(exe_path: &Path) -> Option<PathBuf> {
+    let macos_dir = exe_path.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let bundle_dir = contents_dir.parent()?;
+    let bundle_name = bundle_dir.file_name()?.to_str()?;
+    if bundle_name.ends_with(".app") && bundle_name.len() > 4 {
+        Some(bundle_dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Captures a binary fingerprint for `exe_path` (resolving `<X>.app` when `target_os == "macos"`).
+pub fn capture_binary_fingerprint_for_path(
+    exe_path: PathBuf,
+    target_os: &str,
+) -> Option<LaunchBinaryFingerprint> {
+    let meta = fs::metadata(&exe_path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let app_bundle_path = if target_os == "macos" {
+        extract_macos_app_bundle_path(&exe_path)
+    } else {
+        None
+    };
+    Some(LaunchBinaryFingerprint {
+        exe_path,
+        app_bundle_path,
+        size: meta.len(),
+        modified_ms: metadata_modified_ms(&meta),
+        #[cfg(unix)]
+        ino: meta.ino(),
+    })
+}
+
+fn capture_current_binary_fingerprint() -> Option<LaunchBinaryFingerprint> {
+    let exe_path = std::env::current_exe().ok()?;
+    capture_binary_fingerprint_for_path(exe_path, std::env::consts::OS)
+}
+
+/// Checks whether the on-disk desktop executable / `.app` bundle has been replaced since launch.
+/// Safely returns `updated: false` when missing, zero-sized (mid-copy), or lacking `Contents/Info.plist`
+/// on macOS `.app` bundles so partial copies never trigger a false alarm.
+pub fn detect_local_binary_update(
+    launch_fp: Option<&LaunchBinaryFingerprint>,
+    current_version: &str,
+) -> LocalBinaryUpdateStatus {
+    let on_disk_path = launch_fp.map(|fp| {
+        fp.app_bundle_path
+            .as_ref()
+            .unwrap_or(&fp.exe_path)
+            .to_string_lossy()
+            .into_owned()
+    });
+    let not_updated = LocalBinaryUpdateStatus {
+        updated: false,
+        current_version: current_version.to_string(),
+        on_disk_path: on_disk_path.clone(),
+    };
+
+    let Some(fp) = launch_fp else {
+        return not_updated;
+    };
+
+    let Ok(meta) = fs::metadata(&fp.exe_path) else {
+        return not_updated;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return not_updated;
+    }
+
+    if let Some(bundle_path) = &fp.app_bundle_path {
+        let info_plist = bundle_path.join("Contents").join("Info.plist");
+        if !info_plist.is_file() {
+            return not_updated;
+        }
+    }
+
+    let cur_size = meta.len();
+    let cur_modified_ms = metadata_modified_ms(&meta);
+    #[cfg(unix)]
+    let changed = cur_size != fp.size || cur_modified_ms != fp.modified_ms || meta.ino() != fp.ino;
+    #[cfg(not(unix))]
+    let changed = cur_size != fp.size || cur_modified_ms != fp.modified_ms;
+
+    LocalBinaryUpdateStatus {
+        updated: changed,
+        current_version: current_version.to_string(),
+        on_disk_path,
+    }
+}
+
 pub struct DesktopState {
     profile: Mutex<String>,
     hub_url: Mutex<String>,
@@ -644,7 +775,62 @@ pub struct DesktopState {
     web_preview_allowlist: WebPreviewAllowlist,
     drag_hover_active: AtomicBool,
     is_quitting: AtomicBool,
+    hide_seq: AtomicU64,
+    launch_binary: Option<LaunchBinaryFingerprint>,
     pending_update: Mutex<Option<PendingUpdate>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainWindowHidePlan {
+    HideImmediately,
+    ExitFullscreenThenDeferHide,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredHidePollAction {
+    ContinuePolling,
+    ReadyToSettleAndHide,
+    Abort,
+}
+
+/// Decides whether hiding the main window can happen immediately or must first exit
+/// native macOS Fullscreen so AppKit/WindowServer does not leave a black unresponsive Space.
+pub fn plan_main_window_hide(target_os: &str, is_fullscreen: bool) -> MainWindowHidePlan {
+    if target_os == "macos" && is_fullscreen {
+        MainWindowHidePlan::ExitFullscreenThenDeferHide
+    } else {
+        MainWindowHidePlan::HideImmediately
+    }
+}
+
+/// Evaluates one polling tick while waiting for macOS native fullscreen exit to complete.
+pub fn evaluate_deferred_hide_poll(
+    expected_seq: u64,
+    current_seq: u64,
+    is_quitting: bool,
+    is_fullscreen: bool,
+    elapsed_ms: u64,
+) -> DeferredHidePollAction {
+    if current_seq != expected_seq || is_quitting {
+        return DeferredHidePollAction::Abort;
+    }
+    if !is_fullscreen {
+        return DeferredHidePollAction::ReadyToSettleAndHide;
+    }
+    if elapsed_ms >= FULLSCREEN_EXIT_TIMEOUT_MS {
+        return DeferredHidePollAction::Abort;
+    }
+    DeferredHidePollAction::ContinuePolling
+}
+
+/// Final main-thread guard right before calling `window.hide()` after fullscreen exit settles.
+pub fn should_commit_deferred_hide(
+    expected_seq: u64,
+    current_seq: u64,
+    is_quitting: bool,
+    is_fullscreen: bool,
+) -> bool {
+    current_seq == expected_seq && !is_quitting && !is_fullscreen
 }
 
 #[derive(Debug, Default)]
@@ -1395,7 +1581,96 @@ pub fn build_update_progress_dispatch_js(payload: &Value) -> String {
     )
 }
 
+fn cancel_pending_main_window_hide(app: &AppHandle) {
+    if let Some(state) = app.try_state::<DesktopState>() {
+        state.hide_seq.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn hide_main_window_safely(app: &AppHandle, win: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        let is_fullscreen = win.is_fullscreen().unwrap_or(false);
+        if plan_main_window_hide(std::env::consts::OS, is_fullscreen)
+            == MainWindowHidePlan::ExitFullscreenThenDeferHide
+        {
+            let seq = app
+                .try_state::<DesktopState>()
+                .map(|s| s.hide_seq.fetch_add(1, Ordering::SeqCst) + 1)
+                .unwrap_or(1);
+            let _ = win.set_fullscreen(false);
+
+            let app_handle = app.clone();
+            let label = win.label().to_string();
+            std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                loop {
+                    std::thread::sleep(Duration::from_millis(FULLSCREEN_EXIT_POLL_INTERVAL_MS));
+                    let (current_seq, is_quitting) = app_handle
+                        .try_state::<DesktopState>()
+                        .map(|s| {
+                            (
+                                s.hide_seq.load(Ordering::SeqCst),
+                                s.is_quitting.load(Ordering::SeqCst),
+                            )
+                        })
+                        .unwrap_or((seq, false));
+                    let still_fullscreen = app_handle
+                        .get_webview_window(&label)
+                        .map(|w| w.is_fullscreen().unwrap_or(true))
+                        .unwrap_or(true);
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+
+                    match evaluate_deferred_hide_poll(
+                        seq,
+                        current_seq,
+                        is_quitting,
+                        still_fullscreen,
+                        elapsed_ms,
+                    ) {
+                        DeferredHidePollAction::ContinuePolling => continue,
+                        DeferredHidePollAction::Abort => return,
+                        DeferredHidePollAction::ReadyToSettleAndHide => break,
+                    }
+                }
+
+                std::thread::sleep(Duration::from_millis(FULLSCREEN_SPACE_SETTLE_DELAY_MS));
+                let app_for_main = app_handle.clone();
+                let label_for_main = label.clone();
+                let _ = app_handle.run_on_main_thread(move || {
+                    let (current_seq, is_quitting) = app_for_main
+                        .try_state::<DesktopState>()
+                        .map(|s| {
+                            (
+                                s.hide_seq.load(Ordering::SeqCst),
+                                s.is_quitting.load(Ordering::SeqCst),
+                            )
+                        })
+                        .unwrap_or((seq, false));
+                    if let Some(target_win) = app_for_main.get_webview_window(&label_for_main) {
+                        let still_fullscreen = target_win.is_fullscreen().unwrap_or(true);
+                        if should_commit_deferred_hide(
+                            seq,
+                            current_seq,
+                            is_quitting,
+                            still_fullscreen,
+                        ) {
+                            let _ = target_win.hide();
+                        }
+                    }
+                });
+            });
+            return;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
+
+    let _ = win.hide();
+}
+
 fn focus_window_and_webview(win: &WebviewWindow) {
+    cancel_pending_main_window_hide(win.app_handle());
     let _ = win.unminimize();
     let _ = win.show();
     let _ = win.set_focus();
@@ -1404,6 +1679,7 @@ fn focus_window_and_webview(win: &WebviewWindow) {
 }
 
 fn focus_main_window(app: &AppHandle) {
+    cancel_pending_main_window_hide(app);
     if let Some(win) = app.get_webview_window("main") {
         focus_window_and_webview(&win);
     }
@@ -1592,8 +1868,9 @@ fn toggle_main_window(app: AppHandle) -> Result<(), String> {
         let visible = win.is_visible().unwrap_or(true);
         let minimized = win.is_minimized().unwrap_or(false);
         if visible && !minimized {
-            win.hide().map_err(|e| e.to_string())?;
+            hide_main_window_safely(&app, &win);
         } else {
+            cancel_pending_main_window_hide(&app);
             let _ = win.unminimize();
             win.show().map_err(|e| e.to_string())?;
             win.set_focus().map_err(|e| e.to_string())?;
@@ -1773,6 +2050,7 @@ fn confirm_app_quit(
     quit_guard: State<'_, QuitGuardState>,
 ) {
     quit_guard.ack();
+    state.hide_seq.fetch_add(1, Ordering::SeqCst);
     state.is_quitting.store(true, Ordering::SeqCst);
     app.exit(0);
 }
@@ -2051,7 +2329,44 @@ async fn install_update(
 }
 
 #[tauri::command]
+fn check_local_binary_update(state: State<'_, DesktopState>) -> LocalBinaryUpdateStatus {
+    detect_local_binary_update(state.launch_binary.as_ref(), env!("CARGO_PKG_VERSION"))
+}
+
+#[tauri::command]
 fn relaunch_desktop_app(app: AppHandle) {
+    cancel_pending_main_window_hide(&app);
+    if let Some(guard) = app.try_state::<QuitGuardState>() {
+        guard.ack();
+    }
+    if let Some(state) = app.try_state::<DesktopState>() {
+        state.is_quitting.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let bundle_path = app
+            .try_state::<DesktopState>()
+            .and_then(|s| s.launch_binary.as_ref().and_then(|fp| fp.app_bundle_path.clone()));
+        if let Some(path) = bundle_path {
+            if path.is_dir() && path.join("Contents").join("Info.plist").is_file() {
+                let spawned = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg("sleep 0.45 && /usr/bin/open -a \"$1\"")
+                    .arg("_")
+                    .arg(&path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                if spawned.is_ok() {
+                    app.exit(0);
+                    return;
+                }
+            }
+        }
+    }
+
     app.restart();
 }
 
@@ -2757,6 +3072,7 @@ fn build_app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
 }
 
 fn request_app_quit(app: &AppHandle) {
+    cancel_pending_main_window_hide(app);
     if app
         .try_state::<DesktopState>()
         .is_some_and(|s| s.is_quitting.load(Ordering::SeqCst))
@@ -2784,7 +3100,10 @@ fn request_app_quit(app: &AppHandle) {
                     if should_fallback {
                         let already_started_exit = app_handle
                             .try_state::<DesktopState>()
-                            .is_some_and(|s| s.is_quitting.swap(true, Ordering::SeqCst));
+                            .is_some_and(|s| {
+                                s.hide_seq.fetch_add(1, Ordering::SeqCst);
+                                s.is_quitting.swap(true, Ordering::SeqCst)
+                            });
                         if !already_started_exit {
                             if let Some(guard) = app_handle.try_state::<QuitGuardState>() {
                                 guard.ack();
@@ -2801,6 +3120,7 @@ fn request_app_quit(app: &AppHandle) {
         guard.ack();
     }
     if let Some(state) = app.try_state::<DesktopState>() {
+        state.hide_seq.fetch_add(1, Ordering::SeqCst);
         state.is_quitting.store(true, Ordering::SeqCst);
     }
     app.exit(0);
@@ -2886,6 +3206,8 @@ pub fn run() {
             web_preview_allowlist: WebPreviewAllowlist::new(),
             drag_hover_active: AtomicBool::new(false),
             is_quitting: AtomicBool::new(false),
+            hide_seq: AtomicU64::new(0),
+            launch_binary: capture_current_binary_fingerprint(),
             pending_update: Mutex::new(None),
         })
         .manage(QuitGuardState::new())
@@ -2915,6 +3237,7 @@ pub fn run() {
             read_dropped_file_base64,
             check_custom_updater,
             check_for_update,
+            check_local_binary_update,
             install_pending_update,
             install_update,
             relaunch_desktop_app,
@@ -3127,13 +3450,17 @@ pub fn run() {
             }
             // Hide to tray on close unless confirmed quit or NOUS_QUIT_ON_CLOSE=1
             WindowEvent::CloseRequested { api, .. } => {
-                let quitting = window
-                    .app_handle()
+                let app = window.app_handle();
+                let quitting = app
                     .try_state::<DesktopState>()
                     .is_some_and(|s| s.is_quitting.load(Ordering::SeqCst));
                 if !quitting && std::env::var("NOUS_QUIT_ON_CLOSE").as_deref() != Ok("1") {
                     api.prevent_close();
-                    let _ = window.hide();
+                    if let Some(webview_win) = app.get_webview_window(window.label()) {
+                        hide_main_window_safely(app, &webview_win);
+                    } else {
+                        let _ = window.hide();
+                    }
                 }
             }
             _ => {}
@@ -4188,5 +4515,226 @@ mod tests {
 
         list.clear();
         assert!(list.is_empty());
+    }
+
+    #[test]
+    fn macos_fullscreen_hide_plan_defers_only_on_macos_fullscreen() {
+        assert_eq!(
+            plan_main_window_hide("macos", true),
+            MainWindowHidePlan::ExitFullscreenThenDeferHide
+        );
+        assert_eq!(
+            plan_main_window_hide("macos", false),
+            MainWindowHidePlan::HideImmediately
+        );
+        assert_eq!(
+            plan_main_window_hide("linux", true),
+            MainWindowHidePlan::HideImmediately
+        );
+        assert_eq!(
+            plan_main_window_hide("windows", true),
+            MainWindowHidePlan::HideImmediately
+        );
+    }
+
+    #[test]
+    fn deferred_fullscreen_hide_poll_respects_exit_timeout_quit_and_hide_seq_cancellation() {
+        // Still exiting fullscreen within timeout -> keep polling
+        assert_eq!(
+            evaluate_deferred_hide_poll(1, 1, false, true, 0),
+            DeferredHidePollAction::ContinuePolling
+        );
+        assert_eq!(
+            evaluate_deferred_hide_poll(1, 1, false, true, FULLSCREEN_EXIT_TIMEOUT_MS - 1),
+            DeferredHidePollAction::ContinuePolling
+        );
+
+        // Fullscreen exited before timeout -> settle and hide
+        assert_eq!(
+            evaluate_deferred_hide_poll(1, 1, false, false, 240),
+            DeferredHidePollAction::ReadyToSettleAndHide
+        );
+
+        // Still fullscreen when timeout expires -> abort (NEVER hide a fullscreen NSWindow!)
+        assert_eq!(
+            evaluate_deferred_hide_poll(1, 1, false, true, FULLSCREEN_EXIT_TIMEOUT_MS),
+            DeferredHidePollAction::Abort
+        );
+
+        // Newer show/focus/reopen/hide incremented hide_seq -> abort immediately
+        assert_eq!(
+            evaluate_deferred_hide_poll(1, 2, false, true, 80),
+            DeferredHidePollAction::Abort
+        );
+        assert_eq!(
+            evaluate_deferred_hide_poll(1, 2, false, false, 80),
+            DeferredHidePollAction::Abort
+        );
+
+        // App started quitting -> abort immediately
+        assert_eq!(
+            evaluate_deferred_hide_poll(1, 1, true, false, 80),
+            DeferredHidePollAction::Abort
+        );
+    }
+
+    #[test]
+    fn deferred_fullscreen_hide_commit_guard_prevents_stale_or_fullscreen_hide() {
+        let hide_seq = AtomicU64::new(0);
+        let seq1 = hide_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(should_commit_deferred_hide(
+            seq1,
+            hide_seq.load(Ordering::SeqCst),
+            false,
+            false
+        ));
+
+        // Refuses to hide if window somehow re-entered fullscreen during the 120ms settle delay
+        assert!(!should_commit_deferred_hide(
+            seq1,
+            hide_seq.load(Ordering::SeqCst),
+            false,
+            true
+        ));
+
+        // Refuses to hide if app started quitting during the 120ms settle delay
+        assert!(!should_commit_deferred_hide(
+            seq1,
+            hide_seq.load(Ordering::SeqCst),
+            true,
+            false
+        ));
+
+        // Simulated focus_window_and_webview / reopen bumps hide_seq -> stale deferred hide cancelled
+        hide_seq.fetch_add(1, Ordering::SeqCst);
+        assert!(!should_commit_deferred_hide(
+            seq1,
+            hide_seq.load(Ordering::SeqCst),
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn extracts_macos_app_bundle_path_only_from_valid_contents_macos_layout() {
+        assert_eq!(
+            extract_macos_app_bundle_path(Path::new("/Applications/Nous.app/Contents/MacOS/nous")),
+            Some(PathBuf::from("/Applications/Nous.app"))
+        );
+        assert_eq!(
+            extract_macos_app_bundle_path(Path::new(
+                "/Users/dev/Desktop/My Nous.app/Contents/MacOS/Nous"
+            )),
+            Some(PathBuf::from("/Users/dev/Desktop/My Nous.app"))
+        );
+        assert_eq!(
+            extract_macos_app_bundle_path(Path::new("/usr/local/bin/nous")),
+            None
+        );
+        assert_eq!(
+            extract_macos_app_bundle_path(Path::new(
+                "/Applications/Nous.app/Contents/Resources/nous"
+            )),
+            None
+        );
+        assert_eq!(
+            extract_macos_app_bundle_path(Path::new("/Applications/.app/Contents/MacOS/nous")),
+            None
+        );
+    }
+
+    #[test]
+    fn detects_local_binary_replacement_and_ignores_missing_or_mid_copy_files() {
+        let dir = make_temp_dir("local-bin-update");
+        let bin_path = dir.join("nous-desktop");
+        fs::write(&bin_path, b"binary-v1-payload").unwrap();
+
+        let fp = capture_binary_fingerprint_for_path(bin_path.clone(), "linux").unwrap();
+        assert_eq!(fp.app_bundle_path, None);
+
+        // 1. Unchanged binary -> updated: false
+        let unchanged = detect_local_binary_update(Some(&fp), "0.9.1");
+        assert!(!unchanged.updated);
+        assert_eq!(unchanged.current_version, "0.9.1");
+        assert_eq!(
+            unchanged.on_disk_path.as_deref(),
+            Some(bin_path.to_string_lossy().as_ref())
+        );
+
+        // 2. Missing file (mid-replacement unlink) -> updated: false (no false alarm)
+        fs::remove_file(&bin_path).unwrap();
+        let missing = detect_local_binary_update(Some(&fp), "0.9.1");
+        assert!(!missing.updated);
+
+        // 3. Zero-byte truncated file (mid-copy) -> updated: false
+        fs::write(&bin_path, b"").unwrap();
+        let empty = detect_local_binary_update(Some(&fp), "0.9.1");
+        assert!(!empty.updated);
+
+        // 4. Replaced binary with different size -> updated: true
+        fs::write(&bin_path, b"binary-v2-payload-longer").unwrap();
+        let replaced_size = detect_local_binary_update(Some(&fp), "0.9.1");
+        assert!(replaced_size.updated);
+        assert_eq!(replaced_size.current_version, "0.9.1");
+
+        // 5. Same-size atomic swap via temp file rename -> inode/mtime change -> updated: true
+        let fp2 = capture_binary_fingerprint_for_path(bin_path.clone(), "linux").unwrap();
+        assert!(!detect_local_binary_update(Some(&fp2), "0.9.1").updated);
+        let staging = dir.join("nous-desktop.new");
+        fs::write(&staging, b"BINARY-V3-PAYLOAD-LONGER").unwrap();
+        fs::rename(&staging, &bin_path).unwrap();
+        let replaced_atomic = detect_local_binary_update(Some(&fp2), "0.9.1");
+        #[cfg(unix)]
+        assert!(replaced_atomic.updated);
+        #[cfg(not(unix))]
+        let _ = replaced_atomic;
+
+        // 6. None fingerprint -> updated: false
+        let none_res = detect_local_binary_update(None, "0.9.1");
+        assert!(!none_res.updated);
+        assert_eq!(none_res.on_disk_path, None);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn macos_app_bundle_detection_requires_info_plist_before_reporting_update() {
+        let dir = make_temp_dir("macos-app-bundle");
+        let app_dir = dir.join("Nous.app");
+        let contents_dir = app_dir.join("Contents");
+        let macos_dir = contents_dir.join("MacOS");
+        fs::create_dir_all(&macos_dir).unwrap();
+        let exe_path = macos_dir.join("nous");
+        let plist_path = contents_dir.join("Info.plist");
+        fs::write(&exe_path, b"mach-o-v1").unwrap();
+        fs::write(&plist_path, b"<plist/>").unwrap();
+
+        let fp = capture_binary_fingerprint_for_path(exe_path.clone(), "macos").unwrap();
+        assert_eq!(fp.app_bundle_path.as_deref(), Some(app_dir.as_path()));
+
+        // Unchanged bundle -> updated: false
+        let unchanged = detect_local_binary_update(Some(&fp), "0.9.1");
+        assert!(!unchanged.updated);
+        assert_eq!(
+            unchanged.on_disk_path.as_deref(),
+            Some(app_dir.to_string_lossy().as_ref())
+        );
+
+        // Simulate mid-copy bundle replacement where executable landed before Info.plist
+        fs::remove_file(&plist_path).unwrap();
+        fs::write(&exe_path, b"mach-o-v2-rebuilt").unwrap();
+        let partial = detect_local_binary_update(Some(&fp), "0.9.1");
+        assert!(!partial.updated);
+
+        // Once Info.plist is in place -> updated: true
+        fs::write(&plist_path, b"<plist>v2</plist>").unwrap();
+        let ready = detect_local_binary_update(Some(&fp), "0.9.1");
+        assert!(ready.updated);
+        assert_eq!(
+            ready.on_disk_path.as_deref(),
+            Some(app_dir.to_string_lossy().as_ref())
+        );
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

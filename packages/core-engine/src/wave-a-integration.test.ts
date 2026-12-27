@@ -87,14 +87,14 @@ describe("Wave A/B Integration: SQLite v18 -> v19 -> v20 -> v21 chain & A1-A4/B4
         seedDb.close();
       }
 
-      // 2. Open with CoreDatabase -> runs v18 -> v19 -> v20 -> v21 migration chain automatically
+      // 2. Open with CoreDatabase -> runs v18 -> v19 -> v20 -> v21 -> v22 migration chain automatically
       const upgraded = new CoreDatabase(dbPath);
       try {
-        expect(SCHEMA_VERSION).toBe(21);
+        expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(21);
         const meta = upgraded.db
           .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
           .get() as { value: string };
-        expect(meta.value).toBe("21");
+        expect(meta.value).toBe(String(SCHEMA_VERSION));
 
         const fkViolations = upgraded.db.prepare("PRAGMA foreign_key_check").all();
         expect(fkViolations).toEqual([]);

@@ -14,6 +14,7 @@ import {
   isTauriDesktop,
   subscribeNativeAction,
 } from "../lib/tauri-bridge.js";
+import type { WebBundleCheckTrigger } from "../lib/web-bundle-sync.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 
 export interface UseCockpitShortcutsParams {
@@ -34,7 +35,13 @@ export interface UseCockpitShortcutsParams {
   handleCreateSessionForBot: (botId: string) => Promise<void>;
   confirmLeaveUnsavedDrafts: (next?: MainRoute) => Promise<boolean>;
   navigateGuarded: (next: MainRoute) => Promise<boolean>;
-  refreshAll: () => Promise<"connected" | "auth_required" | "connection_error" | "aborted">;
+  refreshAll: (
+    targetUrl?: string,
+    opts?: {
+      checkWebBundleOnLegacyHub?: boolean;
+      webBundleTrigger?: WebBundleCheckTrigger;
+    },
+  ) => Promise<"connected" | "auth_required" | "connection_error" | "aborted">;
   hasUnsavedDrafts: () => boolean;
   knowledgeDirtyRef: MutableRefObject<boolean>;
   workstreamDirtyRef: MutableRefObject<boolean>;
@@ -106,7 +113,10 @@ export function useCockpitShortcuts({
           });
         }
       } else if (action === "reload-data") {
-        void refreshAll().then((st) => {
+        void refreshAll(undefined, {
+          checkWebBundleOnLegacyHub: true,
+          webBundleTrigger: "manual",
+        }).then((st) => {
           if (st === "connected") toast.success("已同步最新数据");
         });
       } else if (action === "quit-requested") {
@@ -225,7 +235,10 @@ export function useCockpitShortcuts({
         }
       } else if (isTauriDesktop() && key === "r") {
         e.preventDefault();
-        void refreshAll().then((st) => {
+        void refreshAll(undefined, {
+          checkWebBundleOnLegacyHub: true,
+          webBundleTrigger: "manual",
+        }).then((st) => {
           if (st === "connected") toast.success("已同步最新数据");
         });
       }

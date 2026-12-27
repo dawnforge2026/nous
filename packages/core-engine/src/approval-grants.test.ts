@@ -105,6 +105,14 @@ describe("Wave A1: SQLite v19 Approval Grants, Rollover Continuity & Bot Approva
     expect(res1.grant?.scopeKind).toBe("lane");
     expect(res1.grant?.scopeId).toBe(rootSess.logicalLaneId);
 
+    // Finish the simulated turn cleanly so the session returns to idle before Auto-Rollover
+    orch.ingestTurnEvent({
+      sessionId: rootSess.id,
+      runId: "run-1",
+      generation: rootSess.generation,
+      event: { type: "done", finalText: "Cleaned ./dist" },
+    });
+
     // 2. Simulate Auto-Rollover (set high context occupancy >= 80% so next turn rolls over!)
     coreDb.db
       .prepare("UPDATE sessions SET peak_context_tokens = 190000, context_window_tokens = 200000 WHERE id = ?")

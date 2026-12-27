@@ -83,6 +83,14 @@ import {
 import { BotProjectService } from "./orchestrator/bots-projects.js";
 import { BrowserTakeoverService } from "./orchestrator/browser-takeovers.js";
 import { ChannelCronDraftService } from "./orchestrator/channels-cron-drafts.js";
+import {
+  DEFAULT_FEDERATION_PROGRESS_INTERVAL_MS,
+  SessionCompletionCallbackService,
+  type FederationCallbackDeliveryBody,
+  type FederationNotifyCallbackOutboxPayload,
+  type RegisterSessionCompletionCallbackParams,
+  type SessionCompletionCallbackRecord,
+} from "./orchestrator/completion-callbacks.js";
 import { OrchestratorContext } from "./orchestrator/context.js";
 import { DecisionService } from "./orchestrator/decisions.js";
 import { DelegationService } from "./orchestrator/delegations.js";
@@ -238,6 +246,13 @@ export {
   type UpsertSessionWorktreeResult,
 } from "./orchestrator/session-worktrees.js";
 export {
+  DEFAULT_FEDERATION_PROGRESS_INTERVAL_MS,
+  type FederationCallbackDeliveryBody,
+  type FederationNotifyCallbackOutboxPayload,
+  type RegisterSessionCompletionCallbackParams,
+  type SessionCompletionCallbackRecord,
+} from "./orchestrator/completion-callbacks.js";
+export {
   generateExternalCallbackToken,
   hashExternalCallbackToken,
   verifyExternalCallbackTokenHash,
@@ -270,6 +285,7 @@ export class CoreOrchestrator {
   private readonly workstreams: WorkstreamService;
   private readonly delegations: DelegationService;
   private readonly externalDelegations: ExternalDelegationService;
+  private readonly completionCallbacks: SessionCompletionCallbackService;
   private readonly sessions: SessionService;
   private readonly sessionDerivedState: SessionDerivedStateService;
   private readonly sessionTitle: SessionTitleService;
@@ -331,6 +347,9 @@ export class CoreOrchestrator {
       getSession: (sessionId) => this.sessions.getSession(sessionId),
       getWorkstream: (id) => this.workstreams.getWorkstream(id),
     });
+    this.completionCallbacks = new SessionCompletionCallbackService(this.ctx, {
+      getSession: (sessionId) => this.sessions.getSession(sessionId),
+    });
     this.sessions = new SessionService(this.ctx, {
       advanceOpenBatchesForDisruptedChildInTx: (childSessionId, reason, opts) => this.delegations.advanceOpenBatchesForDisruptedChildInTx(childSessionId, reason, opts),
       attachDerivedStates: (sessions) => this.sessionDerivedState.attachDerivedStates(sessions),
@@ -391,6 +410,7 @@ export class CoreOrchestrator {
       rolloverSessionInTx: (params) => this.rollover.rolloverSessionInTx(params),
       submitTurn: (params) => this.submitTurn(params),
       upsertApprovalGrantInTx: (params) => this.approvalGrants.upsertGrantInTx(params),
+      registerSessionCompletionCallbackInTx: (params) => this.completionCallbacks.registerInTx(params),
     });
     this.sessionControl = new SessionControlService(this.ctx, {
       advanceOpenBatchesForDisruptedChildInTx: (childSessionId, reason, opts) => this.delegations.advanceOpenBatchesForDisruptedChildInTx(childSessionId, reason, opts),
@@ -1177,6 +1197,10 @@ export class CoreOrchestrator {
     return this.turns.getActiveRun(sessionId);
   }
 
+  public isSessionBusy(sessionId: string): boolean {
+    return this.turns.isSessionBusy(sessionId);
+  }
+
   public getActiveTurnStartedAt(sessionId: string): number | null {
     return this.turns.getActiveTurnStartedAt(sessionId);
   }
@@ -1382,6 +1406,22 @@ export class CoreOrchestrator {
 
   public claimOneShotCronJob(id: string, now = Date.now()): boolean {
     return this.channelsCronDrafts.claimOneShotCronJob(id, now);
+  }
+
+  public reschedulePendingOneShotWakeup(
+    id: string,
+    nextRunAt: number,
+    opts?: { sessionId?: string },
+  ): CronJob | null {
+    return this.channelsCronDrafts.reschedulePendingOneShotWakeup(id, nextRunAt, opts);
+  }
+
+  public deferOneShotCronJob(
+    job: CronJob,
+    nextRunAt: number,
+    opts?: { sessionId?: string },
+  ): CronJob {
+    return this.channelsCronDrafts.deferOneShotCronJob(job, nextRunAt, opts);
   }
 
   public claimManualOneShotCronJob(
@@ -1953,5 +1993,52 @@ export class CoreOrchestrator {
 
   public resolveActiveExternalDelegationParent(parentSessionId: string): SessionRecord | null {
     return this.externalDelegations.resolveActiveParentSession(parentSessionId);
+  }
+
+  // ---------- Target-Hub Session Completion Callbacks (SQLite v22) ----------
+
+  public registerSessionCompletionCallback(
+    params: RegisterSessionCompletionCallbackParams,
+  ): SessionCompletionCallbackRecord {
+    return this.completionCallbacks.register(params);
+  }
+
+  public getSessionCompletionCallback(id: string): SessionCompletionCallbackRecord | null {
+    return this.completionCallbacks.get(id);
+  }
+
+  public listSessionCompletionCallbacks(
+    sessionId: string,
+    opts?: { activeOnly?: boolean },
+  ): SessionCompletionCallbackRecord[] {
+    return this.completionCallbacks.listBySession(sessionId, opts);
+  }
+
+  public markSessionCompletionCallbackTerminalDelivered(id: string, now = Date.now()): boolean {
+    return this.completionCallbacks.markTerminalDelivered(id, now);
+  }
+
+  public enqueueFederationProgressCallbacksIfDue(params: {
+    sessionId: string;
+    generation: number;
+    stepCount: number;
+    branchName?: string;
+    minIntervalMs?: number;
+    now?: number;
+  }): string[] {
+    return this.completionCallbacks.enqueueProgressCallbacksIfDue(params);
+  }
+
+  public enqueueFederationTerminalCallbacksForSession(params: {
+    sessionId: string;
+    generation: number;
+    status: "completed" | "failed" | "cancelled";
+    stepCount: number;
+    summary?: string;
+    branchName?: string;
+    prUrl?: string;
+    now?: number;
+  }): string[] {
+    return this.completionCallbacks.enqueueTerminalCallbacksForSession(params);
   }
 }

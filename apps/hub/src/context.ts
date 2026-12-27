@@ -26,6 +26,10 @@ import type {
   CronJob,
   DecisionRequestRecord,
   DraftApprovalScope,
+  ExternalDelegationRecord,
+  FederationDelegateInputRaw,
+  FederationPeerConfigInput,
+  FederationPeerSummary,
   HubRelayConfigInput,
   LifecycleAction,
   LifecycleSourceKind,
@@ -244,6 +248,14 @@ export interface HubServerOptions {
   keysDir?: string;
   /** Optional fetch implementation for webhook Lifecycle Hooks (useful for deterministic testing). */
   hookWebhookFetch?: typeof fetch;
+  /** Optional unidirectional cross-Hub federation peer registry (never persisted with plaintext tokens). */
+  federationPeers?: HubFederationPeerRuntimeConfig[];
+  /** Optional in-memory credentials map (e.g. from 0600 credentials.env) used to resolve peer `tokenEnv`. */
+  federationPeerCredentials?: Record<string, string>;
+  /** Optional custom fetch implementation for outbound federation peer RPCs and completion callbacks (for tests). */
+  federationFetch?: typeof fetch;
+  /** Optional throttle interval (ms) for target-Hub running progress callbacks. Default 15_000ms. */
+  federationProgressCallbackIntervalMs?: number;
   /** Optional profile logs directory for reading detached runner status JSON files (`lifecycle-<id>.status.json`). */
   profileLogsDir?: string;
   /** Override reported Hub version (defaults to HUB_VERSION; useful for deterministic lifecycle tests). */
@@ -584,11 +596,13 @@ export interface LiveThinkingSnapshot {
 export interface OutboxAndEventsServiceFacade {
   registerOutboxHandlers(): void;
   wireDurableEventListeners(): () => void;
+  shouldDeferOneShotWakeup(job: CronJob, nowMs: number): boolean;
+  drainDeferredWakeupsIfIdle(sessionId: string): Promise<void>;
   executeCronJob(
     job: CronJob,
     now: Date,
     opts?: { manual?: boolean },
-  ): Promise<{ sessionId?: string; runId?: string; compacted?: number }>;
+  ): Promise<{ sessionId?: string; runId?: string; compacted?: number; deferred?: boolean }>;
   sanitizeApprovalRequestForPersistence(req: ApprovalRequest): ApprovalRequest;
   enrichApprovalCardMarkdown(card: OutboundResponse, req: ApprovalRequest): OutboundResponse;
   appendLiveThinkingDelta(params: {
@@ -640,10 +654,47 @@ export interface SessionForkServiceFacade {
   ): Promise<SessionForkResponse & { session: SessionRecord }>;
 }
 
+export interface HubFederationPeerRuntimeConfig extends FederationPeerConfigInput {
+  /**
+   * Optional in-memory resolved peer API token (never written to profile.json, never logged,
+   * never exposed via HTTP/MCP APIs).
+   */
+  resolvedToken?: string;
+}
+
+export interface FederationDelegateResult {
+  toolCategory: "delegate";
+  peerId: string;
+  targetHubLabel: string;
+  targetProfile: string | null;
+  targetBotId: string;
+  targetBotName: string;
+  remoteSessionId: string;
+  remoteRunId?: string;
+  remoteJobId?: string;
+  externalDelegationId: string;
+  callbackUrl: string;
+  delegation: ExternalDelegationRecord;
+}
+
+export interface FederationServiceFacade {
+  readonly progressCallbackIntervalMs: number;
+  listSanitizedPeers(): FederationPeerSummary[];
+  delegateToPeer(params: {
+    callerSessionId: string;
+    input: FederationDelegateInputRaw;
+    requestHeaders?: { host?: string; xForwardedProto?: string };
+  }): Promise<FederationDelegateResult>;
+  deliverCompletionCallback(
+    payload: import("@nous/core-engine").FederationNotifyCallbackOutboxPayload,
+  ): Promise<void>;
+}
+
 export interface HubServices {
   turnLifecycle: TurnLifecycleServiceFacade;
   failover: FailoverServiceFacade;
   delegation: DelegationServiceFacade;
+  federation: FederationServiceFacade;
   workstream: WorkstreamServiceFacade;
   browser: BrowserServiceFacade;
   decisions: DecisionServiceFacade;

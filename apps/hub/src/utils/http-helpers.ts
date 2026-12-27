@@ -9,6 +9,7 @@ import {
   McpServerConfigSchema,
   ObservatoryRangeSchema,
   PermissionLevelSchema,
+  SessionCompletionCallbackInputSchema,
   type ObservatoryRange,
 } from "@nous/protocol";
 
@@ -48,6 +49,7 @@ export const SubmitTurnRequestSchema = z.object({
   artifacts: z.array(z.unknown()).optional(),
   mcpServers: z.array(McpServerConfigSchema).optional(),
   useSandbox: z.boolean().optional(),
+  completionCallback: SessionCompletionCallbackInputSchema.optional(),
 });
 
 export const WorkstreamBindSessionBodySchema = z.object({

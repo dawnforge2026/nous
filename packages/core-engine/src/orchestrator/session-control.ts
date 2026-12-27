@@ -486,7 +486,16 @@ export class SessionControlService {
         cancelledSessionIds.push(s.id);
 
         this.ctx.coreDb.db
-          .prepare("UPDATE sessions SET generation = ?, status = 'idle', updated_at = ? WHERE id = ?")
+          .prepare(
+            `UPDATE sessions
+             SET generation = ?,
+                 status = CASE
+                            WHEN archived = 1 OR status = 'closed' OR rolled_over_to IS NOT NULL THEN 'closed'
+                            ELSE 'idle'
+                          END,
+                 updated_at = ?
+             WHERE id = ?`,
+          )
           .run(nextGen, now, s.id);
         this.ctx.clearLiveStepState(s.id);
 

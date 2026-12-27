@@ -115,8 +115,18 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
     });
     const workstreams = ctx.orchestrator.listWorkstreams({ status: "all" });
     const inbox = buildInboxPayload();
+    let webBundleId: string | null = null;
+    try {
+      const manifest = ctx.webBundles.getManifest();
+      if (manifest.available) {
+        webBundleId = manifest.bundleId;
+      }
+    } catch {
+      webBundleId = null;
+    }
     return c.json({
       authenticated: true,
+      webBundleId,
       nodes,
       bots,
       sessions,

@@ -302,4 +302,26 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
       expect(libRs).toContain(cmd);
     }
   });
+
+  it("exits macOS native fullscreen safely via hide_seq before hiding in both CloseRequested and toggle_main_window", () => {
+    const libRs = readFileSync(join(TAURI_DIR, "src", "lib.rs"), "utf-8");
+    expect(libRs).toContain("hide_seq: AtomicU64");
+    expect(libRs).toContain("fn hide_main_window_safely(app: &AppHandle, win: &WebviewWindow)");
+    expect(libRs).toContain("fn cancel_pending_main_window_hide(app: &AppHandle)");
+    expect(libRs).toContain("let _ = win.set_fullscreen(false);");
+    expect(libRs).toContain("app_handle.run_on_main_thread");
+    const safeHideCalls = libRs.match(/hide_main_window_safely\(/g) ?? [];
+    // Declaration + toggle_main_window + WindowEvent::CloseRequested = at least 3 occurrences
+    expect(safeHideCalls.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("registers check_local_binary_update IPC and hardens relaunch_desktop_app for replaced macOS .app bundles", () => {
+    const libRs = readFileSync(join(TAURI_DIR, "src", "lib.rs"), "utf-8");
+    expect(libRs).toContain("pub struct LaunchBinaryFingerprint");
+    expect(libRs).toContain("launch_binary: Option<LaunchBinaryFingerprint>");
+    expect(libRs).toContain("fn check_local_binary_update(");
+    expect(libRs).toContain("check_local_binary_update,");
+    expect(libRs).toContain('sleep 0.45 && /usr/bin/open -a \\"$1\\"');
+    expect(libRs).toContain("cancel_pending_main_window_hide(&app);");
+  });
 });

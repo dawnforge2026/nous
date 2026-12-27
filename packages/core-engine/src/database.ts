@@ -9,8 +9,9 @@ import { applyMigrationV18 } from "./migrations/v18-hooks-and-relay.js";
 import { applyMigrationV19 } from "./migrations/v19-approval-grants.js";
 import { applyMigrationV20 } from "./migrations/v20-session-worktrees.js";
 import { applyMigrationV21 } from "./migrations/v21-external-delegations.js";
+import { applyMigrationV22 } from "./migrations/v22-session-completion-callbacks.js";
 
-export const SCHEMA_VERSION = 21;
+export const SCHEMA_VERSION = 22;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -843,6 +844,8 @@ export class CoreDatabase {
     applyMigrationV20(this.db);
     // Idempotent v21 migration: external_delegations for cross-profile / cross-hub federation tracking
     applyMigrationV21(this.db);
+    // Idempotent v22 migration: session_completion_callbacks for native target-Hub outbound callbacks
+    applyMigrationV22(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

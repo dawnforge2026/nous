@@ -10,6 +10,7 @@ import {
   GuardrailError,
   isSilentNoReply,
   OUTBOX_MAX_BACKOFF_MS,
+  type FederationNotifyCallbackOutboxPayload,
 } from "@nous/core-engine";
 import {
   distillSkillDraftFromFriction,
@@ -19,12 +20,13 @@ import {
   redactSecrets,
   redactUnknownPayload,
 } from "@nous/knowledge";
-import type {
-  ApprovalRequest,
-  ChannelRouteRule,
-  CronJob,
-  McpServerConfig,
-  OutboundResponse,
+import {
+  EXTERNAL_DELEGATION_SUMMARY_MAX_CHARS,
+  type ApprovalRequest,
+  type ChannelRouteRule,
+  type CronJob,
+  type McpServerConfig,
+  type OutboundResponse,
 } from "@nous/protocol";
 import type {
   HubContext,
@@ -32,6 +34,7 @@ import type {
   OutboxAndEventsServiceFacade,
 } from "../context.js";
 import { sanitizeDesktopCuaToolInput } from "../desktop-cua-helpers.js";
+import { extractFirstSafePullRequestUrl } from "./federation.js";
 import {
   extractBindingChannelMeta,
   isWildcardBindHost,
@@ -40,6 +43,7 @@ import {
 import { NodeNotConnectedError } from "../ws/node-bridge.js";
 
 export const MAX_LIVE_THINKING_SNAPSHOT_BYTES = 16 * 1024;
+export const WAKEUP_BUSY_DEFER_MS = 15_000;
 
 export function broadcastWorkstreamUpdate(
   broadcastUi: HubContext["broadcastUi"],
@@ -475,8 +479,142 @@ export function enrichApprovalCardMarkdown(
 
 export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
   private readonly liveThinkingSnapshots = new Map<string, LiveThinkingSnapshot>();
+  private readonly deferredWakeupsBySession = new Map<string, Set<string>>();
+  private readonly wakeupDrainInFlight = new Set<string>();
 
   constructor(private readonly ctx: HubContext) {}
+
+  private trackDeferredWakeup(sessionId: string, wakeupId: string): void {
+    let set = this.deferredWakeupsBySession.get(sessionId);
+    if (!set) {
+      set = new Set<string>();
+      this.deferredWakeupsBySession.set(sessionId, set);
+    }
+    set.add(wakeupId);
+  }
+
+  private transferDeferredWakeups(fromSessionId: string, toSessionId: string): void {
+    if (!fromSessionId || !toSessionId || fromSessionId === toSessionId) return;
+    const existing = this.deferredWakeupsBySession.get(fromSessionId);
+    if (!existing || existing.size === 0) return;
+    this.deferredWakeupsBySession.delete(fromSessionId);
+    let target = this.deferredWakeupsBySession.get(toSessionId);
+    if (!target) {
+      target = new Set<string>();
+      this.deferredWakeupsBySession.set(toSessionId, target);
+    }
+    for (const id of existing) {
+      target.add(id);
+    }
+  }
+
+  private resolveWakeupTargetSession(job: CronJob) {
+    if (!job.sessionId) return null;
+    let target = this.ctx.orchestrator.getSession(job.sessionId);
+    const visited = new Set<string>();
+    while (target && target.rolledOverTo !== null && !visited.has(target.id)) {
+      visited.add(target.id);
+      const next = this.ctx.orchestrator.getSession(target.rolledOverTo);
+      if (!next) break;
+      target = next;
+    }
+    if (target && target.rolledOverTo !== null) {
+      try {
+        const chain = this.ctx.orchestrator.getSessionRolloverChain(target.id);
+        const latestGen = chain.generations[chain.generations.length - 1];
+        if (latestGen) {
+          target = this.ctx.orchestrator.getSession(latestGen.sessionId);
+        }
+      } catch {
+        // Fall back to resolved target
+      }
+    }
+    if (target && target.status !== "closed" && target.rolledOverTo === null) {
+      return target;
+    }
+    return null;
+  }
+
+  public shouldDeferOneShotWakeup(job: CronJob, nowMs: number): boolean {
+    if (job.scheduleMode !== "once" || job.kind !== "turn" || !job.sessionId) {
+      return false;
+    }
+    const target = this.resolveWakeupTargetSession(job);
+    if (!target) return false;
+    if (!this.ctx.orchestrator.isSessionBusy(target.id)) {
+      return false;
+    }
+    const nextRunAt = nowMs + WAKEUP_BUSY_DEFER_MS;
+    this.ctx.orchestrator.reschedulePendingOneShotWakeup(job.id, nextRunAt, {
+      sessionId: target.id,
+    });
+    this.trackDeferredWakeup(target.id, job.id);
+    this.ctx.broadcastUi({
+      scope: "durable",
+      event: {
+        kind: "cron_updated",
+        sessionId: target.id,
+        payload: {
+          action: "deferred",
+          cronJobId: job.id,
+          scheduleMode: job.scheduleMode,
+          sessionId: target.id,
+          nextRunAt,
+        },
+        createdAt: nowMs,
+      },
+    });
+    return true;
+  }
+
+  public async drainDeferredWakeupsIfIdle(sessionId: string): Promise<void> {
+    if (this.wakeupDrainInFlight.has(sessionId)) return;
+    const pendingIds = this.deferredWakeupsBySession.get(sessionId);
+    if (!pendingIds || pendingIds.size === 0) return;
+
+    const sess = this.ctx.orchestrator.getSession(sessionId);
+    if (!sess || sess.status !== "idle" || sess.rolledOverTo !== null) return;
+    if (this.ctx.orchestrator.isSessionBusy(sess.id)) return;
+
+    this.wakeupDrainInFlight.add(sessionId);
+    try {
+      while (pendingIds.size > 0) {
+        const nextId = pendingIds.values().next().value as string | undefined;
+        if (!nextId) break;
+        pendingIds.delete(nextId);
+        if (pendingIds.size === 0) {
+          this.deferredWakeupsBySession.delete(sessionId);
+        }
+
+        const existing = this.ctx.orchestrator.getCronJob(nextId);
+        if (
+          !existing ||
+          existing.scheduleMode !== "once" ||
+          !existing.enabled ||
+          (existing.firedAt !== null && existing.firedAt !== undefined)
+        ) {
+          continue;
+        }
+
+        const nowMs = Date.now();
+        const claimed = this.ctx.orchestrator.claimManualOneShotCronJob(existing.id, nowMs);
+        if (!claimed.claimed) {
+          continue;
+        }
+
+        const result = await this.executeCronJob(existing, new Date(nowMs));
+        if (result.sessionId && result.sessionId !== sessionId) {
+          this.transferDeferredWakeups(sessionId, result.sessionId);
+        }
+        // Only dispatch one deferred wakeup per idle transition; subsequent wakeups run after this turn completes.
+        break;
+      }
+    } catch {
+      // Errors are surfaced via session/outbox state; never leak unhandled rejections from durable listeners
+    } finally {
+      this.wakeupDrainInFlight.delete(sessionId);
+    }
+  }
 
   public appendLiveThinkingDelta(params: {
     sessionId: string;
@@ -544,8 +682,80 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
     return enrichApprovalCardMarkdown(card, req);
   }
 
+  private resolveSessionBranchName(sessionId: string): string | undefined {
+    const sess = this.ctx.orchestrator.getSession(sessionId);
+    if (!sess) return undefined;
+    if (sess.branchName && sess.branchName.trim().length > 0) {
+      return sess.branchName.trim();
+    }
+    const worktrees = this.ctx.orchestrator.listSessionWorktrees(sessionId);
+    const primary = worktrees.find((w) => w.isPrimary && w.branchName?.trim()) ??
+      worktrees.find((w) => w.branchName?.trim());
+    return primary?.branchName?.trim() || undefined;
+  }
+
+  private enqueueFederationProgressIfDue(sessionId: string, generation: number): void {
+    try {
+      const active = this.ctx.orchestrator.listSessionCompletionCallbacks(sessionId, {
+        activeOnly: true,
+      });
+      if (active.length === 0) return;
+      const sess = this.ctx.orchestrator.getSession(sessionId);
+      if (!sess) return;
+      const branchName = this.resolveSessionBranchName(sessionId);
+      this.ctx.orchestrator.enqueueFederationProgressCallbacksIfDue({
+        sessionId,
+        generation,
+        stepCount: sess.stepCount,
+        ...(branchName ? { branchName } : {}),
+        minIntervalMs: this.ctx.services.federation.progressCallbackIntervalMs,
+      });
+    } catch {
+      // Progress callbacks are strictly best-effort and must never disrupt turn execution
+    }
+  }
+
+  private enqueueFederationTerminalCallback(params: {
+    sessionId: string;
+    generation: number;
+    status: "completed" | "failed" | "cancelled";
+    rawSummary?: string;
+    extractPrUrl?: boolean;
+  }): void {
+    try {
+      const active = this.ctx.orchestrator.listSessionCompletionCallbacks(params.sessionId, {
+        activeOnly: true,
+      });
+      if (active.length === 0) return;
+      const sess = this.ctx.orchestrator.getSession(params.sessionId);
+      const stepCount = sess?.stepCount ?? 0;
+      const branchName = this.resolveSessionBranchName(params.sessionId);
+      const rawText = params.rawSummary ?? "";
+      const summary = rawText.trim()
+        ? redactSecrets(rawText).trim().slice(0, EXTERNAL_DELEGATION_SUMMARY_MAX_CHARS)
+        : undefined;
+      const prUrl = params.extractPrUrl ? extractFirstSafePullRequestUrl(rawText) : undefined;
+      this.ctx.orchestrator.enqueueFederationTerminalCallbacksForSession({
+        sessionId: params.sessionId,
+        generation: params.generation,
+        status: params.status,
+        stepCount,
+        ...(summary ? { summary } : {}),
+        ...(branchName ? { branchName } : {}),
+        ...(prUrl ? { prUrl } : {}),
+      });
+    } catch {
+      // Never throw inside EventBus durable listeners
+    }
+  }
+
   public wireDurableEventListeners(): () => void {
     return this.ctx.eventBus.onDurable((evt) => {
+      if (evt.kind === "tool_call") {
+        this.enqueueFederationProgressIfDue(evt.sessionId, evt.generation);
+        return;
+      }
+
       if (evt.kind === "approval_req") {
         const req = evt.payload as ApprovalRequest;
         const bindings = this.ctx.orchestrator.listChannelBindingsBySession(evt.sessionId);
@@ -569,6 +779,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
       if (evt.kind === "checkpoint") {
         if (!this.ctx.services.decisions.handleSessionBecameIdleForTakeovers(evt.sessionId)) {
           this.ctx.services.delegation.flushQueuedChildReportsIfIdle(evt.sessionId);
+          void this.drainDeferredWakeupsIfIdle(evt.sessionId);
         }
         return;
       }
@@ -576,15 +787,34 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
       // [BE-P0-3] Also wake queued child reports if permanent checkpoint failure/recovery unlocked the session
       if (evt.kind === "job_state") {
         const payload = evt.payload as { reason?: string; state?: string };
+        if (payload.state === "cancelled") {
+          this.enqueueFederationTerminalCallback({
+            sessionId: evt.sessionId,
+            generation: evt.generation,
+            status: "cancelled",
+            rawSummary: payload.reason || "Session cancelled",
+          });
+        }
         if (payload.reason === "checkpoint_failed_unlocked") {
           if (!this.ctx.services.decisions.handleSessionBecameIdleForTakeovers(evt.sessionId)) {
             this.ctx.services.delegation.flushQueuedChildReportsIfIdle(evt.sessionId);
+            void this.drainDeferredWakeupsIfIdle(evt.sessionId);
           }
         }
         return;
       }
 
       if (evt.kind === "session_rolled_over") {
+        const payload = evt.payload as { successorSessionId?: unknown; toSessionId?: unknown };
+        const successorId =
+          typeof payload.successorSessionId === "string"
+            ? payload.successorSessionId
+            : typeof payload.toSessionId === "string"
+              ? payload.toSessionId
+              : null;
+        if (successorId) {
+          this.transferDeferredWakeups(evt.sessionId, successorId);
+        }
         this.ctx.services.turnLifecycle.cleanupDeletedSessionMemory(evt.sessionId, {
           preserveLaneGrants: true,
         });
@@ -592,6 +822,13 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
       }
 
       if (evt.kind === "cancelled") {
+        const payload = evt.payload as { reason?: string } | undefined;
+        this.enqueueFederationTerminalCallback({
+          sessionId: evt.sessionId,
+          generation: evt.generation,
+          status: "cancelled",
+          rawSummary: payload?.reason || "Session cancelled",
+        });
         this.ctx.services.browser.reclaimSessionBrowserLeases(evt.sessionId);
         if (
           this.ctx.services.browser.cleanupSessionTakeoverRuntimeState(evt.sessionId, {
@@ -629,6 +866,15 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           }
         }
 
+        // 1b. Native cross-Hub Target-Hub terminal completion callback via SQLite Outbox
+        this.enqueueFederationTerminalCallback({
+          sessionId: evt.sessionId,
+          generation: evt.generation,
+          status: "completed",
+          rawSummary: finalText,
+          extractPrUrl: true,
+        });
+
         // 2. Meta-Evolution Friction Distillation (strictly explicit `## Friction` H2 + dedup; blocked for L0!)
         const effPerm = this.ctx.orchestrator.getSessionEffectivePermission(evt.sessionId);
         if (effPerm !== "L0" && hasExplicitFrictionHeading(finalText)) {
@@ -656,13 +902,14 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           return;
         }
 
-        // 4. Parent-child async wakeup + drain any child reports queued while this session was running
+        // 4. Parent-child async wakeup + drain any child reports / deferred one-shot wakeups queued while running
         this.ctx.services.delegation.handleChildSessionTerminalEvent(
           evt.sessionId,
           "succeeded",
           finalText,
         );
         this.ctx.services.delegation.flushQueuedChildReportsIfIdle(evt.sessionId);
+        void this.drainDeferredWakeupsIfIdle(evt.sessionId);
         return;
       }
 
@@ -685,6 +932,16 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           });
         }
 
+        // Native cross-Hub Target-Hub terminal failure callback via SQLite Outbox
+        if (payload.source !== "child_wakeup") {
+          this.enqueueFederationTerminalCallback({
+            sessionId: evt.sessionId,
+            generation: evt.generation,
+            status: "failed",
+            rawSummary: msg,
+          });
+        }
+
         // [BE-P0-1] CRITICAL RECURSION GUARD: never re-trigger child wakeup from a child_wakeup or budget error!
         if (payload.source !== "child_wakeup") {
           this.ctx.services.delegation.handleChildSessionTerminalEvent(
@@ -695,6 +952,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         }
         if (payload.source !== "child_wakeup" && payload.code !== "ROOT_TOKEN_BUDGET_EXCEEDED") {
           this.ctx.services.delegation.flushQueuedChildReportsIfIdle(evt.sessionId);
+          void this.drainDeferredWakeupsIfIdle(evt.sessionId);
         }
       }
     });
@@ -704,7 +962,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
     job: CronJob,
     now: Date,
     opts?: { manual?: boolean },
-  ): Promise<{ sessionId?: string; runId?: string; compacted?: number }> {
+  ): Promise<{ sessionId?: string; runId?: string; compacted?: number; deferred?: boolean }> {
     if (job.kind === "compaction") {
       const compacted = this.ctx.orchestrator.compactColdToolResults(
         30 * 24 * 60 * 60 * 1000,
@@ -717,29 +975,36 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
       let sessionId: string | undefined;
       let cwd = job.cwd;
 
-      if (job.sessionId) {
-        let target = this.ctx.orchestrator.getSession(job.sessionId);
-        // Follow rollover chain if a one-shot wakeup was bound to a rolled-over predecessor
-        if (target && target.rolledOverTo !== null) {
-          try {
-            const chain = this.ctx.orchestrator.getSessionRolloverChain(target.id);
-            const latestGen = chain.generations[chain.generations.length - 1];
-            if (latestGen) {
-              target = this.ctx.orchestrator.getSession(latestGen.sessionId);
-            }
-          } catch {
-            // Fall back to existing behavior
-          }
+      const target = this.resolveWakeupTargetSession(job);
+      if (target) {
+        if (isOnce && this.ctx.orchestrator.isSessionBusy(target.id)) {
+          const nextRunAt = now.getTime() + WAKEUP_BUSY_DEFER_MS;
+          this.ctx.orchestrator.deferOneShotCronJob(job, nextRunAt, { sessionId: target.id });
+          this.trackDeferredWakeup(target.id, job.id);
+          this.ctx.broadcastUi({
+            scope: "durable",
+            event: {
+              kind: "cron_updated",
+              sessionId: target.id,
+              payload: {
+                action: "deferred",
+                cronJobId: job.id,
+                scheduleMode: job.scheduleMode,
+                sessionId: target.id,
+                nextRunAt,
+              },
+              createdAt: now.getTime(),
+            },
+          });
+          return { sessionId: target.id, deferred: true };
         }
-        if (target && target.status !== "closed" && target.rolledOverTo === null) {
-          sessionId = target.id;
-          const bot = this.ctx.orchestrator.getBot(target.botId);
-          cwd =
-            cwd ??
-            this.ctx.sessionLastCwd.get(target.id) ??
-            target.worktreePath ??
-            bot?.homeDir;
-        }
+        sessionId = target.id;
+        const bot = this.ctx.orchestrator.getBot(target.botId);
+        cwd =
+          cwd ??
+          this.ctx.sessionLastCwd.get(target.id) ??
+          target.worktreePath ??
+          bot?.homeDir;
       }
 
       if (!sessionId) {
@@ -763,19 +1028,45 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           } firedAt=${now.toISOString()}]\n${job.prompt}`
         : job.prompt;
 
-      const receipt = await this.ctx.services.turnLifecycle.submitTurnWithBriefRefreshAsync({
-        callerId: `cron:${job.id}`,
-        cronJobId: job.id,
-        requestId: opts?.manual
-          ? `${job.id}_manual_${randomUUID().slice(0, 8)}`
-          : isOnce
-            ? `${job.id}_once_${job.runAt ?? now.getTime()}`
-            : `${job.id}_${Math.floor(now.getTime() / 60_000)}`,
-        sessionId,
-        cwd: cwd ?? this.ctx.defaultCwd ?? process.cwd(),
-        userPrompt,
-        useSandbox: this.ctx.defaultUseSandbox,
-      });
+      let receipt;
+      try {
+        receipt = await this.ctx.services.turnLifecycle.submitTurnWithBriefRefreshAsync({
+          callerId: `cron:${job.id}`,
+          cronJobId: job.id,
+          requestId: opts?.manual
+            ? `${job.id}_manual_${randomUUID().slice(0, 8)}`
+            : isOnce
+              ? `${job.id}_once_${job.runAt ?? now.getTime()}`
+              : `${job.id}_${Math.floor(now.getTime() / 60_000)}`,
+          sessionId,
+          cwd: cwd ?? this.ctx.defaultCwd ?? process.cwd(),
+          userPrompt,
+          useSandbox: this.ctx.defaultUseSandbox,
+        });
+      } catch (err) {
+        if (isOnce && err instanceof GuardrailError && err.code === "SESSION_BUSY") {
+          const nextRunAt = now.getTime() + WAKEUP_BUSY_DEFER_MS;
+          this.ctx.orchestrator.deferOneShotCronJob(job, nextRunAt, { sessionId });
+          this.trackDeferredWakeup(sessionId, job.id);
+          this.ctx.broadcastUi({
+            scope: "durable",
+            event: {
+              kind: "cron_updated",
+              sessionId,
+              payload: {
+                action: "deferred",
+                cronJobId: job.id,
+                scheduleMode: job.scheduleMode,
+                sessionId,
+                nextRunAt,
+              },
+              createdAt: now.getTime(),
+            },
+          });
+          return { sessionId, deferred: true };
+        }
+        throw err;
+      }
       this.ctx.broadcastUi({
         scope: "durable",
         event: {
@@ -1055,6 +1346,12 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         return {};
       }
       await this.ctx.channels.send(effect.target, effect.payload as OutboundResponse);
+      return {};
+    });
+
+    this.ctx.outbox.register("federation.notify_callback", async (effect) => {
+      const payload = effect.payload as FederationNotifyCallbackOutboxPayload;
+      await this.ctx.services.federation.deliverCompletionCallback(payload);
       return {};
     });
   }

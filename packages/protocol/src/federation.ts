@@ -122,3 +122,62 @@ export const ExternalDelegationCallbackInputSchema = z.object({
   prUrl: FederationHttpUrlSchema.nullable().optional(),
 });
 export type ExternalDelegationCallbackInput = z.infer<typeof ExternalDelegationCallbackInputSchema>;
+
+/**
+ * Target-Hub session/turn completion callback registration payload.
+ * `token` is strictly write-only (never echoed in HTTP responses, events, or logs)
+ * and wiped from SQLite immediately upon terminal callback delivery.
+ */
+export const SessionCompletionCallbackInputSchema = z.object({
+  url: FederationHttpUrlSchema,
+  token: z
+    .string()
+    .trim()
+    .min(1, "completionCallback.token must be a non-empty string")
+    .max(512),
+});
+export type SessionCompletionCallbackInput = z.infer<typeof SessionCompletionCallbackInputSchema>;
+
+/**
+ * Sanitized read-only metadata returned by `GET /api/v1/federation/peers` and
+ * `nous_federation_list_peers`. Strictly excludes tokenEnv, tokenFile, tokens,
+ * and DLP blockPatterns.
+ */
+export const FederationPeerSummarySchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  targetProfile: z.string().min(1).nullable().optional(),
+  hubUrl: FederationHttpUrlSchema,
+  allowedBots: z.array(z.string().min(1)),
+  allowedCallerBots: z.array(z.string().min(1)),
+  dlpEnabled: z.boolean(),
+});
+export type FederationPeerSummary = z.infer<typeof FederationPeerSummarySchema>;
+
+/**
+ * Caller-Hub native cross-Hub delegation input shared by
+ * `POST /api/v1/sessions/:id/federation/delegate` and `nous_federation_delegate`.
+ */
+export const FederationDelegateInputSchema = z.object({
+  peerId: z
+    .string()
+    .trim()
+    .regex(
+      /^[a-z0-9][a-z0-9_-]{0,63}$/,
+      "peerId must be a lowercase slug (^[a-z0-9][a-z0-9_-]{0,63}$)",
+    ),
+  targetBot: z.string().trim().min(1, "targetBot is required").max(120),
+  prompt: z.string().trim().min(1, "prompt must be a non-empty string"),
+  title: z.string().trim().min(1).max(EXTERNAL_DELEGATION_TITLE_MAX_CHARS).optional(),
+  cwd: z.string().trim().min(1).optional(),
+  remoteSessionId: z.string().trim().min(1).max(200).optional(),
+  branchName: z.string().trim().min(1).max(200).optional(),
+  workstreamId: z.string().trim().min(1).nullable().optional(),
+  batchKey: z.string().trim().min(1).max(128).nullable().optional(),
+  wakePolicy: ExternalDelegationWakePolicySchema.optional().default("immediate"),
+  wakeParentOnComplete: z.boolean().optional().default(true),
+  summary: z.string().nullable().optional(),
+  useSandbox: z.boolean().optional(),
+});
+export type FederationDelegateInput = z.infer<typeof FederationDelegateInputSchema>;
+export type FederationDelegateInputRaw = z.input<typeof FederationDelegateInputSchema>;

@@ -2499,6 +2499,7 @@ export async function deleteNode(
 
 export interface HubBootstrapPayload {
   authenticated: boolean;
+  webBundleId?: string | null;
   nodes: NodeSummary[];
   bots: BotSummary[];
   sessions: SessionSummary[];

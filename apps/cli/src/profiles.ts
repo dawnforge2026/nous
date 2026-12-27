@@ -10,6 +10,7 @@ import { WebhookChannelAdapter } from "@nous/channel-webhook";
 import {
   assertProfilesPhysicallyIsolated,
   buildDefaultProfileConfig,
+  isUrlMatchingProfileHub,
   NousProfileConfigSchema,
   type NousProfileConfig,
   type ProfileIsolationReport,
@@ -551,6 +552,29 @@ export function validateProfilesIsolation(
             );
           }
         }
+      }
+
+      // Warn when two co-resident non-intranet profiles form a bidirectional federation cycle
+      // (intranet_only bidirectional cycles are already hard violations in assertProfilesPhysicallyIsolated)
+      const aPointsToB = (a.hub.federationPeers ?? []).some(
+        (p) =>
+          isUrlMatchingProfileHub(p.hubUrl, b) ||
+          (p.targetProfile && p.targetProfile.trim().toLowerCase() === b.profile.toLowerCase()),
+      );
+      const bPointsToA = (b.hub.federationPeers ?? []).some(
+        (p) =>
+          isUrlMatchingProfileHub(p.hubUrl, a) ||
+          (p.targetProfile && p.targetProfile.trim().toLowerCase() === a.profile.toLowerCase()),
+      );
+      if (
+        aPointsToB &&
+        bPointsToA &&
+        a.networkBoundary !== "intranet_only" &&
+        b.networkBoundary !== "intranet_only"
+      ) {
+        warnings.push(
+          `[${a.profile} <-> ${b.profile}] bidirectional federation cycle between co-resident profiles; prefer unidirectional delegation to prevent routing loops`,
+        );
       }
     }
   }

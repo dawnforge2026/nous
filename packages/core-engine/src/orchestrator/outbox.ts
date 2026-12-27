@@ -29,6 +29,7 @@ export class OutboxService {
         .all(lane, now, limit) as Array<Record<string, unknown>>;
 
       const claimed: OutboxEffectRow[] = [];
+      const claimedCallbackSessions = new Set<string>();
       const markInflight = this.ctx.coreDb.db.prepare(
         "UPDATE outbox_effects SET status = 'inflight', attempts = attempts + 1, updated_at = ? WHERE id = ?",
       );
@@ -38,6 +39,7 @@ export class OutboxService {
 
       for (const r of rows) {
         const sessionId = String(r.session_id);
+        const effectType = String(r.effect_type);
         // Per-session ordering barrier across 'turn' and 'checkpoint' lanes
         if (lane === "turn" || lane === "checkpoint") {
           const busy = this.ctx.coreDb.db
@@ -48,8 +50,21 @@ export class OutboxService {
             .get(sessionId);
           if (busy) continue;
         }
+        // Per-session ordering barrier for outbound federation callbacks so progress and
+        // terminal callbacks never race concurrently in the channel lane.
+        if (effectType === "federation.notify_callback") {
+          if (claimedCallbackSessions.has(sessionId)) continue;
+          const busyCallback = this.ctx.coreDb.db
+            .prepare(
+              `SELECT 1 FROM outbox_effects
+               WHERE session_id = ? AND effect_type = 'federation.notify_callback' AND status = 'inflight' LIMIT 1`,
+            )
+            .get(sessionId);
+          if (busyCallback) continue;
+          claimedCallbackSessions.add(sessionId);
+        }
         markInflight.run(now, String(r.id));
-        if (String(r.effect_type) === "node.run_turn" && r.run_id) {
+        if (effectType === "node.run_turn" && r.run_id) {
           markJobRunning.run(now, String(r.run_id));
         }
         claimed.push({
@@ -58,7 +73,7 @@ export class OutboxService {
           sessionId,
           runId: (r.run_id as string | null) ?? null,
           generation: Number(r.generation),
-          effectType: String(r.effect_type),
+          effectType,
           target: String(r.target),
           payload: JSON.parse(String(r.payload_json)),
           status: "inflight",
@@ -129,7 +144,7 @@ export class OutboxService {
           }
 
           const sess = this.deps.getSession(row.session_id);
-          if (sess && sess.status !== "closed") {
+          if (sess && sess.status !== "closed" && sess.rolledOverTo === null) {
             const otherActive = this.ctx.coreDb.db
               .prepare(
                 `SELECT 1 FROM jobs
@@ -141,7 +156,10 @@ export class OutboxService {
               this.ctx.coreDb.db
                 .prepare(
                   `UPDATE sessions
-                   SET status = CASE WHEN archived = 1 THEN 'closed' ELSE 'idle' END,
+                   SET status = CASE
+                                  WHEN archived = 1 OR status = 'closed' OR rolled_over_to IS NOT NULL THEN 'closed'
+                                  ELSE 'idle'
+                                END,
                        updated_at = ?
                    WHERE id = ?`,
                 )
@@ -185,7 +203,10 @@ export class OutboxService {
           const unlockInfo = this.ctx.coreDb.db
             .prepare(
               `UPDATE sessions
-               SET status = CASE WHEN archived = 1 THEN 'closed' ELSE 'idle' END,
+               SET status = CASE
+                              WHEN archived = 1 OR status = 'closed' OR rolled_over_to IS NOT NULL THEN 'closed'
+                              ELSE 'idle'
+                            END,
                    updated_at = ?
                WHERE id = ? AND status = 'checkpointing'`,
             )
@@ -330,7 +351,10 @@ export class OutboxService {
             const unlockInfo = this.ctx.coreDb.db
               .prepare(
                 `UPDATE sessions
-                 SET status = CASE WHEN archived = 1 THEN 'closed' ELSE 'idle' END,
+                 SET status = CASE
+                                WHEN archived = 1 OR status = 'closed' OR rolled_over_to IS NOT NULL THEN 'closed'
+                                ELSE 'idle'
+                              END,
                      updated_at = ?
                  WHERE id = ? AND status = 'checkpointing'`,
               )

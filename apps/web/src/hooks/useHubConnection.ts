@@ -51,6 +51,11 @@ import {
   type LocalProfileSummary,
   type WebBundleStatus,
 } from "../lib/tauri-bridge.js";
+import {
+  WebBundleAutoSyncController,
+  type WebBundleCheckOutcome,
+  type WebBundleCheckTrigger,
+} from "../lib/web-bundle-sync.js";
 import { detectSessionReconciliationChange } from "../lib/ws-self-heal.js";
 
 export interface HubStateSnapshot {
@@ -73,6 +78,7 @@ export interface UseHubConnectionParams {
   hasInitialRoutedRef: MutableRefObject<boolean>;
   setHubSwitcherOpen: Dispatch<SetStateAction<boolean>>;
   confirmLeaveUnsavedDrafts: (next?: MainRoute) => Promise<boolean>;
+  hasUnsavedDrafts: () => boolean;
   onPruneLiveForSessionsRef: MutableRefObject<(nextSessions: SessionSummary[]) => void>;
   onTriggerSessionReloadRef: MutableRefObject<(sessionId: string) => void>;
   onClearLiveOnHubSwitchRef: MutableRefObject<() => void>;
@@ -85,6 +91,7 @@ export function useHubConnection({
   hasInitialRoutedRef,
   setHubSwitcherOpen,
   confirmLeaveUnsavedDrafts,
+  hasUnsavedDrafts,
   onPruneLiveForSessionsRef,
   onTriggerSessionReloadRef,
   onClearLiveOnHubSwitchRef,
@@ -113,8 +120,14 @@ export function useHubConnection({
   const [cronJobs, setCronJobs] = useState<CronJobRecord[]>([]);
 
   const [webBundleStatus, setWebBundleStatus] = useState<WebBundleStatus | null>(null);
+  const webBundleStatusRef = useRef<WebBundleStatus | null>(null);
+  webBundleStatusRef.current = webBundleStatus;
   const webBundleRollbackToastedRef = useRef(false);
-  const webBundleAutoCheckKeyRef = useRef<string | null>(null);
+  const webBundleSyncControllerRef = useRef<WebBundleAutoSyncController>(
+    new WebBundleAutoSyncController(),
+  );
+  const lastBootstrapBundleIdByHubRef = useRef<Map<string, string | null>>(new Map());
+  const prevConnStateRef = useRef<ConnectionState>(connState);
 
   const hubCacheRef = useRef<HubSnapshotCache<MainRoute>>(new HubSnapshotCache<MainRoute>(12));
   const switchGuardRef = useRef<SwitchSequenceGuard>(new SwitchSequenceGuard());
@@ -351,6 +364,73 @@ export function useHubConnection({
     [],
   );
 
+  const checkHubWebBundleUpdate = useCallback(
+    async (
+      targetHubUrl: string,
+      opts?: {
+        trigger?: WebBundleCheckTrigger;
+        remoteBundleId?: string | null;
+        token?: string | null;
+        ignoreDirtyDrafts?: boolean;
+      },
+    ): Promise<WebBundleCheckOutcome | null> => {
+      if (!isTauriDesktop()) return null;
+      const normalizedHub = normalizeHubCacheKey(targetHubUrl);
+      if (!normalizedHub) return null;
+
+      const outcome = await webBundleSyncControllerRef.current.check(
+        normalizedHub,
+        {
+          trigger: opts?.trigger ?? "manual",
+          remoteBundleId: opts?.remoteBundleId,
+          token: opts && "token" in opts ? opts.token : getHubApiToken(),
+          activeStatus: webBundleStatusRef.current,
+          hasUnsavedDrafts: hasUnsavedDrafts(),
+          ignoreDirtyDrafts: opts?.ignoreDirtyDrafts,
+        },
+        syncHubWebBundle,
+      );
+
+      if (outcome.kind === "synced") {
+        if (outcome.result.bundleStatus) {
+          setWebBundleStatus(outcome.result.bundleStatus);
+        }
+        if (outcome.result.reloaded) {
+          toast.info(outcome.result.message);
+        }
+      } else if (outcome.kind === "deferred_dirty_drafts" && outcome.shouldNotify) {
+        toast.info("检测到 Hub 前端已更新，当前有未保存草稿，已暂缓自动刷新", {
+          duration: 10_000,
+          action: {
+            label: "立即刷新",
+            onClick: () => {
+              void checkHubWebBundleUpdate(normalizedHub, {
+                trigger: "manual",
+                remoteBundleId: outcome.remoteBundleId,
+                ignoreDirtyDrafts: true,
+              });
+            },
+          },
+        });
+      }
+      return outcome;
+    },
+    [hasUnsavedDrafts],
+  );
+
+  const flushDeferredWebBundleUpdate = useCallback(() => {
+    if (!isTauriDesktop() || connStateRef.current !== "connected") return;
+    if (hasUnsavedDrafts()) return;
+    const normalizedHub = normalizeHubCacheKey(hubUrlRef.current);
+    if (!normalizedHub) return;
+    const pending = webBundleSyncControllerRef.current.getPendingDeferredUpdate(normalizedHub);
+    if (!pending) return;
+    void checkHubWebBundleUpdate(pending.hubUrl, {
+      trigger: pending.remoteBundleId ? "bootstrap" : "foreground",
+      remoteBundleId: pending.remoteBundleId ?? undefined,
+    });
+  }, [checkHubWebBundleUpdate, hasUnsavedDrafts]);
+
   const refreshAll = useCallback(
     async (
       targetUrl?: string,
@@ -364,6 +444,8 @@ export function useHubConnection({
         profileLabel?: string;
         tokenToCache?: string | null;
         onSuccessBeforeCommit?: () => void;
+        checkWebBundleOnLegacyHub?: boolean;
+        webBundleTrigger?: WebBundleCheckTrigger;
       },
     ): Promise<"connected" | "auth_required" | "connection_error" | "aborted"> => {
       const base = normalizeHubCacheKey(targetUrl ?? hubUrlRef.current);
@@ -430,6 +512,13 @@ export function useHubConnection({
           setRoute(committedRoute);
         }
 
+        const effectiveToken =
+          opts && "tokenToCache" in opts
+            ? (opts.tokenToCache ?? null)
+            : opts && "explicitToken" in opts
+              ? (opts.explicitToken ?? null)
+              : getHubApiToken();
+
         hubCacheRef.current.set(base, {
           profile: opts?.profileLabel ?? prevCached?.profile ?? stateSnapshotRef.current.activeProfile,
           nodes: nextNodes,
@@ -442,14 +531,35 @@ export function useHubConnection({
           drafts: prevCached?.drafts ?? [],
           cronJobs: prevCached?.cronJobs ?? [],
           lastRoute: committedRoute,
-          cachedToken:
-            opts && "tokenToCache" in opts
-              ? (opts.tokenToCache ?? null)
-              : opts && "explicitToken" in opts
-                ? (opts.explicitToken ?? null)
-                : getHubApiToken(),
+          cachedToken: effectiveToken,
           updatedAt: Date.now(),
         });
+
+        if (typeof bootRes.webBundleId === "string" && bootRes.webBundleId.trim().length > 0) {
+          const remoteBundleId = bootRes.webBundleId.trim();
+          lastBootstrapBundleIdByHubRef.current.set(base, remoteBundleId);
+          if (isTauriDesktop() && webBundleStatusRef.current?.followHub) {
+            void checkHubWebBundleUpdate(base, {
+              trigger: "bootstrap",
+              remoteBundleId,
+              token: effectiveToken,
+            });
+          }
+        } else if (bootRes.webBundleId === null) {
+          lastBootstrapBundleIdByHubRef.current.set(base, null);
+        } else {
+          lastBootstrapBundleIdByHubRef.current.delete(base);
+          if (
+            opts?.checkWebBundleOnLegacyHub &&
+            isTauriDesktop() &&
+            webBundleStatusRef.current?.followHub
+          ) {
+            void checkHubWebBundleUpdate(base, {
+              trigger: opts.webBundleTrigger ?? "reconnect",
+              token: effectiveToken,
+            });
+          }
+        }
 
         void refreshSecondaryAsync(base, {
           ...(opts && "explicitToken" in opts ? { explicitToken: opts.explicitToken } : {}),
@@ -486,7 +596,14 @@ export function useHubConnection({
         return "connection_error";
       }
     },
-    [hasInitialRoutedRef, reconcileFreshSessions, refreshSecondaryAsync, routeRef, setRoute],
+    [
+      checkHubWebBundleUpdate,
+      hasInitialRoutedRef,
+      reconcileFreshSessions,
+      refreshSecondaryAsync,
+      routeRef,
+      setRoute,
+    ],
   );
 
   const resolveHubSwitchToken = useCallback(
@@ -853,34 +970,48 @@ export function useHubConnection({
     };
   }, []);
 
-  // Auto-follow connected Hub Web bundle when user opted in (`followHub === true`).
+  // Auto-follow connected Hub Web bundle on initial connect, reconnect recovery, Hub switch,
+  // or when `followHub` transitions on (without caching a one-shot key that prevents live re-checks).
   useEffect(() => {
+    const prevConn = prevConnStateRef.current;
+    prevConnStateRef.current = connState;
     if (!isTauriDesktop()) return;
     if (connState !== "connected" || !webBundleStatus?.followHub) return;
     const normalizedHub = normalizeHubCacheKey(hubUrl);
     if (!normalizedHub) return;
-    const checkKey = `${normalizedHub}::${webBundleStatus.activeBundleId ?? "builtin"}`;
-    if (webBundleAutoCheckKeyRef.current === checkKey) return;
-    webBundleAutoCheckKeyRef.current = checkKey;
+    const recoveredFromDisconnect = prevConn !== "connected" && prevConn !== "booting";
+    const cachedBootstrapId = lastBootstrapBundleIdByHubRef.current.get(normalizedHub);
+    void checkHubWebBundleUpdate(normalizedHub, {
+      trigger: recoveredFromDisconnect ? "reconnect" : "initial",
+      remoteBundleId: cachedBootstrapId,
+    });
+  }, [connState, hubUrl, webBundleStatus?.followHub, checkHubWebBundleUpdate]);
 
-    let cancelled = false;
-    void syncHubWebBundle(normalizedHub, getHubApiToken(), false)
-      .then((res) => {
-        if (cancelled) return;
-        if (res.bundleStatus) {
-          setWebBundleStatus(res.bundleStatus);
-        }
-        if (res.reloaded) {
-          toast.info(res.message);
-        }
-      })
-      .catch(() => {
-        // Silent degradation if target Hub does not expose /api/v1/web-bundle/* or is temporarily unreachable
-      });
-    return () => {
-      cancelled = true;
+  // Throttled foreground (`visibilitychange` visible / `focus`) Web bundle check (max once per 60s).
+  useEffect(() => {
+    if (!isTauriDesktop()) return;
+    if (connState !== "connected" || !webBundleStatus?.followHub) return;
+    const triggerForegroundCheck = () => {
+      if (document.visibilityState !== "visible") return;
+      const normalizedHub = normalizeHubCacheKey(hubUrlRef.current);
+      if (!normalizedHub) return;
+      void checkHubWebBundleUpdate(normalizedHub, { trigger: "foreground" });
     };
-  }, [connState, hubUrl, webBundleStatus?.followHub, webBundleStatus?.activeBundleId]);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        triggerForegroundCheck();
+      }
+    };
+    const onWindowFocus = () => {
+      triggerForegroundCheck();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("focus", onWindowFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", onWindowFocus);
+    };
+  }, [connState, webBundleStatus?.followHub, checkHubWebBundleUpdate]);
 
   // Native Tauri Tray profile switching — instant cached switch + race-safe revalidation
   useEffect(() => {
@@ -1055,6 +1186,8 @@ export function useHubConnection({
     cronJobs,
     webBundleStatus,
     setWebBundleStatus,
+    checkHubWebBundleUpdate,
+    flushDeferredWebBundleUpdate,
     stateSnapshotRef,
     refreshSessions,
     refreshInbox,

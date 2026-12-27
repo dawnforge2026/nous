@@ -19,11 +19,13 @@ import {
 } from "../routes/federation.js";
 
 /**
- * Registers the 4 `delegation` MCP tools:
+ * Registers the 6 `delegation` MCP tools:
  * - `nous_bot_delegate`
  * - `nous_bot_delegate_batch`
  * - `nous_session_send`
  * - `nous_external_delegation_track`
+ * - `nous_federation_list_peers`
+ * - `nous_federation_delegate`
  */
 export function registerDelegationMcpTools(ctx: HubContext): void {
   // L1: Cross-Bot non-blocking task delegation with workstream inheritance, worktree provisioning & monotonic permission narrowing
@@ -688,6 +690,133 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
         callbackToken: created.callbackToken,
         delegation: created.record,
       };
+    },
+  );
+
+  // L0: Discover configured unidirectional federation peer Hubs (sanitized metadata only)
+  ctx.tools.registerTool(
+    {
+      name: "nous_federation_list_peers",
+      description:
+        "List configured unidirectional cross-Hub federation peers (sanitized metadata only: id, label, targetProfile, hubUrl, allowedBots, allowedCallerBots, dlpEnabled). Never exposes tokens or DLP rules.",
+      level: "L0",
+      group: "delegation",
+      inputSchema: {
+        type: "object",
+        properties: {},
+      },
+    },
+    async () => {
+      return {
+        peers: ctx.services.federation.listSanitizedPeers(),
+      };
+    },
+  );
+
+  // L1: Native cross-Hub delegation with outbound DLP gate, allowlists, auto-tracking & Outbox callback wakeup
+  ctx.tools.registerTool(
+    {
+      name: "nous_federation_delegate",
+      description:
+        "Dispatch a new task or follow-up turn directly to a configured peer Hub Bot. Enforces outbound DLP boundary gate and peer allowlists before any network call, automatically registers an external_delegations ledger entry, and wires a scoped one-way completionCallback so the target Hub pushes progress and wakes this session upon completion.",
+      level: "L1",
+      group: "delegation",
+      inputSchema: {
+        type: "object",
+        properties: {
+          peerId: {
+            type: "string",
+            description:
+              "Configured federation peer ID (discoverable via nous_federation_list_peers).",
+          },
+          targetBot: {
+            type: "string",
+            description: "Target Bot ID, slug, or name on the peer Hub.",
+          },
+          prompt: {
+            type: "string",
+            description: "Sanitized task prompt to send to the remote Bot (checked by DLP gate).",
+          },
+          title: {
+            type: "string",
+            description: "Optional concise task title (defaults to first line of prompt).",
+          },
+          cwd: {
+            type: "string",
+            description: "Optional working directory override on the peer Hub.",
+          },
+          remoteSessionId: {
+            type: "string",
+            description:
+              "Optional existing remote session ID on the peer Hub to send a follow-up turn instead of creating a new session.",
+          },
+          branchName: {
+            type: "string",
+            description: "Optional Git branch name label for the federated task.",
+          },
+          workstreamId: {
+            type: "string",
+            description: "Optional local workstream ID override (defaults to caller session workstreamId).",
+          },
+          batchKey: {
+            type: "string",
+            description:
+              "Optional batch key to group concurrent cross-Hub delegations for `wait_all` wakeup.",
+          },
+          wakePolicy: {
+            type: "string",
+            enum: ["immediate", "wait_all"],
+            default: "immediate",
+          },
+          wakeParentOnComplete: {
+            type: "boolean",
+            default: true,
+          },
+          summary: {
+            type: "string",
+            description: "Optional initial sanitized task summary.",
+          },
+          useSandbox: {
+            type: "boolean",
+            description: "Optional sandbox flag forwarded to the remote turn.",
+          },
+        },
+        required: ["peerId", "targetBot", "prompt"],
+      },
+    },
+    async (args, toolCtx) => {
+      return ctx.services.federation.delegateToPeer({
+        callerSessionId: toolCtx.sessionId,
+        input: {
+          peerId: String(args.peerId ?? ""),
+          targetBot: String(args.targetBot ?? ""),
+          prompt: String(args.prompt ?? ""),
+          ...(typeof args.title === "string" ? { title: args.title } : {}),
+          ...(typeof args.cwd === "string" ? { cwd: args.cwd } : {}),
+          ...(typeof args.remoteSessionId === "string"
+            ? { remoteSessionId: args.remoteSessionId }
+            : {}),
+          ...(typeof args.branchName === "string" ? { branchName: args.branchName } : {}),
+          ...(args.workstreamId !== undefined
+            ? {
+                workstreamId: args.workstreamId === null ? null : String(args.workstreamId),
+              }
+            : {}),
+          ...(args.batchKey !== undefined
+            ? { batchKey: args.batchKey === null ? null : String(args.batchKey) }
+            : {}),
+          ...(args.wakePolicy === "immediate" || args.wakePolicy === "wait_all"
+            ? { wakePolicy: args.wakePolicy }
+            : {}),
+          ...(typeof args.wakeParentOnComplete === "boolean"
+            ? { wakeParentOnComplete: args.wakeParentOnComplete }
+            : {}),
+          ...(args.summary !== undefined
+            ? { summary: args.summary === null ? null : String(args.summary) }
+            : {}),
+          ...(typeof args.useSandbox === "boolean" ? { useSandbox: args.useSandbox } : {}),
+        },
+      });
     },
   );
 }

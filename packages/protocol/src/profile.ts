@@ -7,6 +7,7 @@ import {
   isCloudPortAllowedForBoundary,
 } from "./cloud-port.js";
 import { DesktopCuaPolicySchema, normalizeDesktopCuaAppId } from "./desktop-cua.js";
+import { FederationHttpUrlSchema, isSafeFederationHttpUrl } from "./federation.js";
 import { McpServerConfigSchema } from "./knowledge.js";
 import { AcpPermissionPolicySchema, ApprovalRulesConfigSchema } from "./policy.js";
 
@@ -78,6 +79,58 @@ export const NodeSandboxPolicySchema = z.object({
 });
 export type NodeSandboxPolicy = z.infer<typeof NodeSandboxPolicySchema>;
 
+export const FederationPeerIdSchema = z
+  .string()
+  .regex(
+    /^[a-z0-9][a-z0-9_-]{0,63}$/,
+    "Federation peer id must be a lowercase slug (^[a-z0-9][a-z0-9_-]{0,63}$)",
+  );
+export type FederationPeerId = z.infer<typeof FederationPeerIdSchema>;
+
+export const FederationPeerDlpConfigSchema = z
+  .object({
+    enabled: z.boolean().default(true),
+    blockPatterns: z.array(z.string().min(1)).default([]),
+    maxPromptChars: z.number().int().positive().optional(),
+  })
+  .superRefine((dlp, ctx) => {
+    for (let i = 0; i < dlp.blockPatterns.length; i++) {
+      const pattern = dlp.blockPatterns[i]!;
+      try {
+        new RegExp(pattern, "i");
+      } catch (err) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["blockPatterns", i],
+          message: `Invalid DLP regex pattern "${pattern}": ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    }
+  });
+export type FederationPeerDlpConfig = z.infer<typeof FederationPeerDlpConfigSchema>;
+export type FederationPeerDlpConfigInput = z.input<typeof FederationPeerDlpConfigSchema>;
+
+export const FederationPeerConfigSchema = z.object({
+  id: FederationPeerIdSchema,
+  label: z.string().trim().min(1, "Federation peer label must be non-empty").max(120),
+  hubUrl: FederationHttpUrlSchema.transform((u) => u.replace(/\/+$/, "")),
+  targetProfile: z.string().trim().min(1).max(120).optional(),
+  /** Environment variable name holding the peer API token (resolved from 0600 credentials.env / process env; never plaintext token in profile.json). */
+  tokenEnv: z.string().trim().min(1).optional(),
+  /** Optional path to a 0600 .env file containing NOUS_API_TOKEN (or matching tokenEnv). */
+  tokenFile: z.string().trim().min(1).optional(),
+  /** Allowlist of target bot IDs/names/slugs on the peer Hub (empty = unrestricted on that peer). */
+  allowedBots: z.array(z.string().trim().min(1)).default([]),
+  /** Allowlist of local caller bot IDs/names/slugs permitted to invoke this peer (empty = any local bot with delegation tool group). */
+  allowedCallerBots: z.array(z.string().trim().min(1)).default([]),
+  /** Optional default remote working directory used when caller does not specify cwd. */
+  defaultCwd: z.string().trim().min(1).optional(),
+  /** Optional outbound DLP boundary gate configuration (defaults to enabled=true). */
+  dlp: FederationPeerDlpConfigSchema.optional(),
+});
+export type FederationPeerConfig = z.infer<typeof FederationPeerConfigSchema>;
+export type FederationPeerConfigInput = z.input<typeof FederationPeerConfigSchema>;
+
 export const NousProfileConfigSchema = z.object({
   schemaVersion: z.literal(1).default(1),
   profile: ProfileNameSchema,
@@ -98,6 +151,8 @@ export const NousProfileConfigSchema = z.object({
     allowedOrigins: z.array(z.string().min(1)).default([]),
     /** Optional self-hosted E2EE blind relay (`home` / non-work profiles ONLY; strictly forbidden on `work` / `intranet_only`). */
     relay: HubRelayConfigSchema.optional(),
+    /** Optional unidirectional cross-Hub federation peer registry (never stores plaintext tokens). */
+    federationPeers: z.array(FederationPeerConfigSchema).default([]),
   }),
   node: z.object({
     nodeId: z.string().min(1),
@@ -149,6 +204,20 @@ export const NousProfileConfigSchema = z.object({
       path: ["hub", "relay", "enabled"],
       message: `${CLOUD_PORT_FORBIDDEN_BY_BOUNDARY}: E2EE CloudPort relay cannot be enabled on profile "${cfg.profile}" with networkBoundary "${cfg.networkBoundary}"`,
     });
+  }
+
+  const seenPeerIds = new Set<string>();
+  for (let i = 0; i < cfg.hub.federationPeers.length; i++) {
+    const peer = cfg.hub.federationPeers[i]!;
+    if (seenPeerIds.has(peer.id)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["hub", "federationPeers", i, "id"],
+        message: `Duplicate federation peer id "${peer.id}" in hub.federationPeers`,
+      });
+    } else {
+      seenPeerIds.add(peer.id);
+    }
   }
 });
 export type NousProfileConfig = z.infer<typeof NousProfileConfigSchema>;
@@ -267,6 +336,68 @@ function pathsOverlap(a: string, b: string): boolean {
   const bInsideA = relAB !== "" && !relAB.startsWith("..") && !isAbsolute(relAB);
   const aInsideB = relBA !== "" && !relBA.startsWith("..") && !isAbsolute(relBA);
   return bInsideA || aInsideB;
+}
+
+function normalizeHostForCompare(host: string): string {
+  const lower = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return lower;
+}
+
+function isLoopbackOrWildcardHost(host: string): boolean {
+  const norm = normalizeHostForCompare(host);
+  return norm === "127.0.0.1" || norm === "localhost" || norm === "::1" || norm === "0.0.0.0" || norm === "::";
+}
+
+function isLoopbackHost(host: string): boolean {
+  const norm = normalizeHostForCompare(host);
+  return norm === "127.0.0.1" || norm === "localhost" || norm === "::1";
+}
+
+function parseNormalizedEndpoint(rawUrl: string): { protocol: string; host: string; port: number } | null {
+  if (!isSafeFederationHttpUrl(rawUrl)) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const protocol = parsed.protocol.toLowerCase();
+    const host = normalizeHostForCompare(parsed.hostname);
+    const port = parsed.port
+      ? Number.parseInt(parsed.port, 10)
+      : protocol === "https:"
+        ? 443
+        : 80;
+    if (!Number.isInteger(port) || port <= 0) return null;
+    return { protocol, host, port };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns true if `candidateUrl` targets `profile`'s own Hub HTTP endpoint
+ * (matching either `hub.host:hub.port`, loopback aliases when bound on loopback/wildcard,
+ * or `hub.publicBaseUrl`).
+ */
+export function isUrlMatchingProfileHub(candidateUrl: string, profile: NousProfileConfig): boolean {
+  const target = parseNormalizedEndpoint(candidateUrl);
+  if (!target) return false;
+
+  if (profile.hub.publicBaseUrl) {
+    const pub = parseNormalizedEndpoint(profile.hub.publicBaseUrl);
+    if (
+      pub &&
+      pub.protocol === target.protocol &&
+      pub.port === target.port &&
+      (pub.host === target.host || (isLoopbackHost(pub.host) && isLoopbackHost(target.host)))
+    ) {
+      return true;
+    }
+  }
+
+  const hubHost = normalizeHostForCompare(profile.hub.host);
+  if (target.port === profile.hub.port) {
+    if (target.host === hubHost) return true;
+    if (isLoopbackOrWildcardHost(hubHost) && isLoopbackHost(target.host)) return true;
+  }
+  return false;
 }
 
 /**
@@ -434,6 +565,74 @@ export function assertProfilesPhysicallyIsolated(
         if (overlapping.length > 0) {
           violations.push(
             `[${a.profile} <-> ${b.profile}] overlapping node.desktopCua.allowlistApps: ${overlapping.sort().join(", ")}`,
+          );
+        }
+      }
+    }
+  }
+
+  // Unidirectional cross-Hub federation peer hygiene & boundary isolation:
+  // 1. No duplicate peer IDs, no invalid DLP regexes, and no self-loop URLs matching a profile's own Hub URL.
+  // 2. No bidirectional federation cycle between co-resident profiles when either profile is `intranet_only`.
+  for (const prof of profiles) {
+    const peers = prof.hub.federationPeers ?? [];
+    const seenIds = new Set<string>();
+    for (const peer of peers) {
+      if (seenIds.has(peer.id)) {
+        violations.push(
+          `[${prof.profile}] duplicate hub.federationPeers id "${peer.id}"`,
+        );
+      } else {
+        seenIds.add(peer.id);
+      }
+
+      if (!isSafeFederationHttpUrl(peer.hubUrl)) {
+        violations.push(
+          `[${prof.profile}] hub.federationPeers["${peer.id}"].hubUrl must be a safe http(s):// URL without embedded credentials`,
+        );
+      } else if (isUrlMatchingProfileHub(peer.hubUrl, prof)) {
+        violations.push(
+          `[${prof.profile}] hub.federationPeers["${peer.id}"].hubUrl "${peer.hubUrl}" self-loops to profile "${prof.profile}"'s own Hub endpoint`,
+        );
+      }
+
+      for (const pattern of peer.dlp?.blockPatterns ?? []) {
+        try {
+          new RegExp(pattern, "i");
+        } catch (err) {
+          violations.push(
+            `[${prof.profile}] hub.federationPeers["${peer.id}"].dlp.blockPatterns contains invalid regex "${pattern}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    }
+  }
+
+  const profileFederatesTo = (src: NousProfileConfig, dst: NousProfileConfig): boolean => {
+    return (src.hub.federationPeers ?? []).some((peer) => {
+      if (isUrlMatchingProfileHub(peer.hubUrl, dst)) return true;
+      if (
+        peer.targetProfile &&
+        peer.targetProfile.trim().toLowerCase() === dst.profile.toLowerCase()
+      ) {
+        return true;
+      }
+      return false;
+    });
+  };
+
+  for (let i = 0; i < profiles.length; i++) {
+    for (let j = i + 1; j < profiles.length; j++) {
+      const a = profiles[i]!;
+      const b = profiles[j]!;
+      if (profileFederatesTo(a, b) && profileFederatesTo(b, a)) {
+        if (a.networkBoundary === "intranet_only" || b.networkBoundary === "intranet_only") {
+          const intranetNames = [a, b]
+            .filter((p) => p.networkBoundary === "intranet_only")
+            .map((p) => `"${p.profile}"`)
+            .join(", ");
+          violations.push(
+            `[${a.profile} <-> ${b.profile}] bidirectional federation cycle crosses intranet_only boundary (${intranetNames}): unidirectional isolation requires removing the reverse hub.federationPeers entry`,
           );
         }
       }
